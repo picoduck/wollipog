@@ -26,11 +26,15 @@ separate `--profile-root` inspect/repair mode, which is the same pinned operatio
 repair uses. For `.agent-manager` and then `profiles`, the helper inspects the root through
 no-follow descriptors and reports its group and mode with a snapshot identity that binds them.
 When the root is owned by this account, group-writable, not world-writable, free of POSIX ACLs and
-special bits, and the runner trusts its group (Personal Machine, or a proven user-private group),
-the runner asks the helper to remove group/other write from that exact snapshot. Contents are
-untouched. A changed snapshot, an untrusted or unprovable group, or any error leaves the root as
-it is. Creation then judges every component as it is now, so those cases keep the `0775`
-refusal. Darwin roots are never tightened, because Darwin repair remains unsupported.
+special bits beneath an OS home (and, for `profiles`, a manager root) without special bits, and the
+runner trusts its group (Personal Machine, or a proven user-private group), the runner asks the
+helper to remove group/other write from that exact snapshot. Contents are untouched. An untrusted
+or unprovable group, an inspection error, or a repair the helper refuses before changing anything
+(such as a changed snapshot) leaves the root as it is. Creation then judges every component as it
+is now, so those cases keep the `0775` refusal. Once a repair was requested, only a verified
+`repaired` result continues to creation. An uncertain, lost or malformed result reports
+`may_have_changed` for that root and stops Add Account, keeping the change, like any other uncertain
+creation step. Darwin roots are never tightened, because Darwin repair remains unsupported.
 Unlike the old pathname mkdir sequence, the OS home itself must also be expected-owner,
 non-writable by group/others and free of special mode bits and unverified ACL grants.
 This conservative ancestry requirement can refuse operator-managed ACL layouts even when the
