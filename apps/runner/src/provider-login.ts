@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { agentContextKey, type AgentContext, type AgentDefinition, type ProviderCredentialImportCode, type ProviderCredentialImportSource, type ProviderLoginView } from "@wollipog/protocol";
+import { agentContextKey, providerLoginInstallationMissing, type AgentContext, type AgentDefinition, type ProviderCredentialImportCode, type ProviderCredentialImportSource, type ProviderLoginView } from "@wollipog/protocol";
 import type { CodexCredentialLayout } from "./provider-credential-import.js";
 import { LEASE_WORKER_ERRORS, ProviderHomeLeaseError } from "./provider-home-lease-worker-protocol.js";
 import type { RunnerProviderAccount } from "./config.js";
@@ -116,6 +116,9 @@ export interface ProviderLoginProfileOptions {
   /** `~/.agent-manager/profiles`: new managed HOMEs are created here. Their location and profile
    * identity do not prove exclusive retirement authority, so cleanup retains them. */
   root: string;
+  /** Whether a group-writable root this account owns, with group `gid`, may be tightened rather
+   * than refused (see `ManagedProfileRootOptions`). Absent, such roots are refused. */
+  groupWriteRepair?: (uid: number, gid: number) => boolean;
   /** Write the new HOME's first marker, identity `profileId` with this control plane's grant, under
    * the HOME's lease, and make the grant usable for this sign-in. */
   create(home: string, provider: "claude" | "codex", profileId: string, grantId: string): Promise<void>;
@@ -415,7 +418,7 @@ export class ProviderLoginSupervisor {
   }
 
   async startAccount(
-    input: { provider: "claude" | "codex"; label: string; profileGrantId?: string } | { accountId: string },
+    input: { provider: "claude" | "codex"; label: string; profileGrantId?: string; newAccountId?: string } | { accountId: string },
     installationSelections: Array<{ context: AgentContext; installationId: string }> = [],
   ): Promise<ProviderLoginView> {
     let account: RunnerProviderAccount;
@@ -431,7 +434,11 @@ export class ProviderLoginSupervisor {
       if (input.profileGrantId !== undefined && !isProviderProfileGrantId(input.profileGrantId)) {
         throw new Error("The profile grant is invalid.");
       }
-      const id = this.newAccountId(label);
+      if (input.newAccountId !== undefined && (typeof input.newAccountId !== "string" ||
+          !/^login-[0-9a-f]{8}$/u.test(input.newAccountId) || this.accountIdInUse(input.newAccountId))) {
+        throw new Error("The new account's id is unavailable on this Machine.");
+      }
+      const id = input.newAccountId ?? this.newAccountId(label);
       // #3239: with this control plane's grant the account becomes a managed profile at the
       // SSH-account-level root; markers cannot be verified on Windows, which keeps today's path.
       const profiles = (this.options.platform ?? process.platform) !== "win32" ? this.options.profiles : undefined;
@@ -445,7 +452,8 @@ export class ProviderLoginSupervisor {
       };
       persistAccount = true;
     }
-    const eligibleAgents = agentsMatchingHarnessInstallationSelections(this.options.agents(), installationSelections);
+    const eligibleAgents = agentsMatchingHarnessInstallationSelections(this.options.agents(), installationSelections)
+      .filter((agent) => !providerLoginInstallationMissing(agent));
     const agent = agentForProviderAccount(eligibleAgents, account, [
       "claude-code", "codex", "codex-app-server",
     ]);
@@ -521,8 +529,14 @@ export class ProviderLoginSupervisor {
   private newAccountId(label: string): string {
     let id: string;
     do id = `${accountSlug(label)}-${randomUUID().slice(0, 8)}`;
-    while (this.options.accounts.some((candidate) => candidate.id === id) || this.importing.has(id));
+    while (this.accountIdInUse(id));
     return id;
+  }
+
+  private accountIdInUse(id: string): boolean {
+    return this.options.accounts.some((candidate) => candidate.id === id) ||
+      this.reserved.has(id) || this.pending.has(id) || this.importing.has(id) ||
+      [...this.active.values()].some((operation) => operation.resolved.accountId === id);
   }
 
   /**
@@ -579,7 +593,7 @@ export class ProviderLoginSupervisor {
       throw new ProviderCredentialImportError("LABEL_IN_USE", error instanceof Error ? error.message : "The account label is unavailable.");
     }
     if (input.accountId !== undefined && (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u.test(input.accountId) ||
-        this.options.accounts.some((candidate) => candidate.id === input.accountId) || this.importing.has(input.accountId))) {
+        this.accountIdInUse(input.accountId))) {
       throw new ProviderCredentialImportError("FAILED", "The new account's id is unavailable on this Machine.");
     }
     const accountId = input.accountId ?? this.newAccountId(label);
@@ -803,7 +817,13 @@ export class ProviderLoginSupervisor {
 
   cancel(operationId: string): ProviderLoginView {
     const operation = this.active.get(operationId);
-    if (!operation || operation.settled) throw new Error("This sign-in is no longer running.");
+    if (!operation || operation.settled) {
+      // The control plane still shows a sign-in this runner already ended, for example because
+      // it refused the update that ended it. Republish the authoritative inventory so the
+      // stale card is replaced by the real ending (or dropped) instead of staying stuck.
+      this.publish();
+      throw new Error("This sign-in is no longer running.");
+    }
     operation.cancelled = true;
     this.update(operation, {
       status: "cancelled",
