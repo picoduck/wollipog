@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { execFileSync } from "@wollipog/test-support/bounded-child-process";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
@@ -121,7 +121,14 @@ test("a root that changes after its trusted inspection is not repaired, and crea
   assert.equal(existsSync(managedProviderProfileRoot(home)), false);
 });
 
-for (const outcome of ["uncertain", "lost", "malformed"] as const) {
+const unverifiedReplies: Record<string, unknown> = {
+  malformed: { ok: "yes" },
+  "a refusal without a component": { ok: false, reason: "identity_changed", repairable: false },
+  "a refusal naming another root": { ok: false, component: "profiles_root", reason: "identity_changed", repairable: false },
+  "a contradictory refusal": { ok: false, component: "manager_root", reason: "identity_changed", repairable: true },
+  "a repaired reply still repairable": { ok: true, component: "manager_root", reason: "repaired", repairable: true },
+};
+for (const outcome of ["uncertain", "lost", ...Object.keys(unverifiedReplies)]) {
   test(`a repair whose result is ${outcome} after it changed the root stops Add Account with uncertainty`, { skip: process.platform !== "linux" }, (t) => {
     const home = mkdtempSync(join(tmpdir(), "wollipog-root-uncertain-"));
     t.after(() => rmSync(home, { force: true, recursive: true }));
@@ -132,7 +139,7 @@ for (const outcome of ["uncertain", "lost", "malformed"] as const) {
       if (operation !== "repair") return result;
       assert.deepEqual(result, { ok: true, component: "manager_root", reason: "repaired", repairable: false });
       if (outcome === "lost") throw new Error("Profile root metadata could not be verified");
-      return outcome === "uncertain" ? { ok: false, component, reason: "may_have_changed", repairable: false } : { ok: "yes" };
+      return outcome === "uncertain" ? { ok: false, component, reason: "may_have_changed", repairable: false } : unverifiedReplies[outcome];
     };
     assert.throws(() => createTrusting(managedProviderProfileRoot(home), "linux", () => true, unsure), (error: unknown) => {
       assert.deepEqual(JSON.parse(JSON.stringify(error)), { code: "managed_profile_directory", component: "manager_root", reason: "may_have_changed" });
@@ -143,6 +150,26 @@ for (const outcome of ["uncertain", "lost", "malformed"] as const) {
     assert.equal(existsSync(managedProviderProfileRoot(home)), false, "creation does not proceed after an unverified repair");
   });
 }
+
+test("an OS home that disappears before repair opens it is a clean refusal, and creation judges the current state", { skip: process.platform !== "linux" }, (t) => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-root-vanish-"));
+  t.after(() => rmSync(root, { force: true, recursive: true }));
+  const home = join(root, "home"), moved = join(root, "moved"); mkdirSync(home, { mode: 0o700 });
+  const manager = join(home, ".agent-manager"); mkdirSync(manager); chmodSync(manager, 0o775);
+  const outcomes: unknown[] = [];
+  const vanishing: typeof runProfileRootMetadataHelper = (operation, osHome, component, identity) => {
+    if (operation === "repair") renameSync(home, moved);
+    const result = rootMetadata(operation, osHome, component, identity);
+    if (operation === "repair") { outcomes.push(result); renameSync(moved, home); }
+    return result;
+  };
+  assert.throws(() => createTrusting(managedProviderProfileRoot(home), "linux", () => true, vanishing), (error: unknown) => {
+    assert.deepEqual(JSON.parse(JSON.stringify(error)), { code: "managed_profile_directory", component: "manager_root", reason: "group_or_other_write" });
+    return true;
+  });
+  assert.deepEqual(outcomes, [{ ok: false, component: "os_home", reason: "unavailable", repairable: false }]);
+  assert.equal(statSync(manager).mode & 0o777, 0o775);
+});
 
 for (const parent of ["os_home", "manager_root"] as const) {
   test(`a trusted root beneath a special-bit ${parent} is never tightened`, { skip: process.platform !== "linux" }, (t) => {

@@ -100,10 +100,13 @@ function tightenTrustedGroupWrite(osHome: string, trust: (uid: number, gid: numb
     let repaired: Record<string, unknown> | null;
     try { repaired = metadata("repair", osHome, component, row.identity) as Record<string, unknown> | null; }
     catch { throw new ManagedProfileDirectoryError(component, "may_have_changed"); }
-    if (repaired?.ok === true && repaired.component === component && repaired.reason === "repaired") continue;
-    // The helper reports these only before it changes anything; any other answer may follow a change.
-    if (repaired?.ok === false && repaired.reason !== "may_have_changed" && typeof repaired.reason === "string" &&
-        REPAIR_REFUSALS.has(repaired.reason)) continue;
+    if (repaired?.ok === true && repaired.component === component && repaired.reason === "repaired" && repaired.repairable === false) continue;
+    // The helper reports these only before it changes anything, about this root or an ancestor it
+    // checks first. Any other answer, including a malformed one, may follow a change.
+    if (repaired?.ok === false && repaired.repairable === false && typeof repaired.reason === "string" &&
+        REPAIR_REFUSALS.has(repaired.reason) && typeof repaired.component === "string" &&
+        (repaired.component === component || repaired.component === "os_home" ||
+         (component === "profiles_root" && repaired.component === "manager_root"))) continue;
     throw new ManagedProfileDirectoryError(component, "may_have_changed");
   }
 }

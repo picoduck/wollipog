@@ -374,6 +374,7 @@ static int profile_root_barrier(const char *stage) {
 #endif
   return 1;
 }
+static int profile_create_open_home(const char *path);
 static int profile_root_command(int argc, char **argv) {
   /* Only the two fixed components under the supplied OS home can ever be selected. */
   const char *component = "manager_root";
@@ -383,7 +384,10 @@ static int profile_root_command(int argc, char **argv) {
   int repair = !strcmp(argv[2], "repair");
   if ((!repair && strcmp(argv[2], "inspect")) || argc != (repair ? 6 : 5))
     return profile_root_result(component, "unsupported_layout");
-  parent = getppid(); root_path = argv[3]; root_fd = open_root(root_path);
+  /* A structured refusal, not a binary-error exit: the caller treats an unexplained exit from a
+   * repair as a possible change, and nothing has been touched yet. */
+  parent = getppid(); root_path = argv[3]; root_fd = profile_create_open_home(root_path);
+  if (root_fd < 0) return profile_root_result("os_home", "unavailable");
   if (fstat(root_fd, &root_identity) || root_identity.st_uid != getuid() || (root_identity.st_mode & 0022))
     return profile_root_result("os_home", "unsafe_ancestry");
   /* Refuse every parent layout that profile creation refuses, so a repair never changes a root
