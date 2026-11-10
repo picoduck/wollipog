@@ -386,6 +386,9 @@ static int profile_root_command(int argc, char **argv) {
   parent = getppid(); root_path = argv[3]; root_fd = open_root(root_path);
   if (fstat(root_fd, &root_identity) || root_identity.st_uid != getuid() || (root_identity.st_mode & 0022))
     return profile_root_result("os_home", "unsafe_ancestry");
+  /* Refuse every parent layout that profile creation refuses, so a repair never changes a root
+   * beneath an ancestry that creation would reject anyway. */
+  if (root_identity.st_mode & 07000) return profile_root_result("os_home", "unsupported_layout");
   if (!profile_root_acl_clear(root_fd)) return profile_root_result("os_home", "unsupported_acl");
   struct stat manager, target;
   if (fstatat(root_fd, ".agent-manager", &manager, AT_SYMLINK_NOFOLLOW)) return profile_root_result(component, "unavailable");
@@ -400,6 +403,7 @@ static int profile_root_command(int argc, char **argv) {
   int target_fd = manager_fd, container_fd = root_fd; const char *name = ".agent-manager";
   if (!strcmp(component, "profiles_root")) {
     if (manager.st_mode & 0022) return profile_root_result("manager_root", "group_or_other_write");
+    if (manager.st_mode & 07000) return profile_root_result("manager_root", "unsupported_layout");
     if (!profile_root_acl_clear(manager_fd)) return profile_root_result("manager_root", "unsupported_acl");
     container_fd = manager_fd; name = "profiles";
     if (fstatat(container_fd, name, &target, AT_SYMLINK_NOFOLLOW)) return profile_root_result(component, "unavailable");

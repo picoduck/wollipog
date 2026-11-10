@@ -75,9 +75,12 @@ export interface ManagedProfileRootOptions {
  * Before creation, remove group/other write from `.agent-manager` and then `profiles` when each is
  * group-writable (never world-writable) and `trust` accepts its owner and group. The native helper
  * inspects each root through pinned no-follow descriptors and repairs only the exact snapshot it
- * reported, which binds the owner, group and mode trusted here. Any other state, doubt or error
- * leaves the root as it is: creation then judges every component as it is now and keeps its
- * refusal. Linux only, like operator repair; Darwin roots are never changed.
+ * reported, which binds the owner, group and mode trusted here. A state that does not qualify, an
+ * untrusted group, or a repair refused before any change leaves the root as it is: creation then
+ * judges every component as it is now and keeps its refusal. Once a repair was requested, only a
+ * verified `repaired` result continues; an uncertain, lost or malformed result throws
+ * `may_have_changed` for that root, so Add Account stops and the change stays visible.
+ * Linux only, like operator repair; Darwin roots are never changed.
  */
 function tightenTrustedGroupWrite(osHome: string, trust: (uid: number, gid: number) => boolean,
   metadata: typeof runProfileRootMetadataHelper): void {
@@ -85,17 +88,27 @@ function tightenTrustedGroupWrite(osHome: string, trust: (uid: number, gid: numb
   const uid = process.getuid?.();
   if (uid === undefined) return;
   for (const component of ["manager_root", "profiles_root"] as const) {
+    let row: Record<string, unknown> | null;
     try {
       // While `.agent-manager` stays group-writable, a profiles_root inspection reports it instead.
-      const row = metadata("inspect", osHome, component) as Record<string, unknown> | null;
+      row = metadata("inspect", osHome, component) as Record<string, unknown> | null;
       if (!row || row.ok !== false || row.component !== component || row.reason !== "group_or_other_write" ||
           row.repairable !== true || typeof row.identity !== "string" || !Number.isSafeInteger(row.gid) ||
           !Number.isSafeInteger(row.mode) || ((row.mode as number) & 0o002) !== 0 || ((row.mode as number) & 0o020) === 0) continue;
       if (!trust(uid, row.gid as number)) continue;
-      metadata("repair", osHome, component, row.identity);
-    } catch { /* leave the root as it is; creation reports its current state */ }
+    } catch { continue; /* nothing was changed; creation reports the root's current state */ }
+    let repaired: Record<string, unknown> | null;
+    try { repaired = metadata("repair", osHome, component, row.identity) as Record<string, unknown> | null; }
+    catch { throw new ManagedProfileDirectoryError(component, "may_have_changed"); }
+    if (repaired?.ok === true && repaired.component === component && repaired.reason === "repaired") continue;
+    // The helper reports these only before it changes anything; any other answer may follow a change.
+    if (repaired?.ok === false && repaired.reason !== "may_have_changed" && typeof repaired.reason === "string" &&
+        REPAIR_REFUSALS.has(repaired.reason)) continue;
+    throw new ManagedProfileDirectoryError(component, "may_have_changed");
   }
 }
+const REPAIR_REFUSALS = new Set(["symlink", "not_directory", "wrong_owner", "group_or_other_write", "unavailable", "unsafe_ancestry",
+  "unsupported_acl", "unsupported_layout", "identity_changed"]);
 
 /**
  * Create the HOME of a new managed profile: `.agent-manager` and `profiles` are created 0700 when

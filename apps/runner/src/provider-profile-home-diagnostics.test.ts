@@ -121,6 +121,50 @@ test("a root that changes after its trusted inspection is not repaired, and crea
   assert.equal(existsSync(managedProviderProfileRoot(home)), false);
 });
 
+for (const outcome of ["uncertain", "lost", "malformed"] as const) {
+  test(`a repair whose result is ${outcome} after it changed the root stops Add Account with uncertainty`, { skip: process.platform !== "linux" }, (t) => {
+    const home = mkdtempSync(join(tmpdir(), "wollipog-root-uncertain-"));
+    t.after(() => rmSync(home, { force: true, recursive: true }));
+    const manager = join(home, ".agent-manager"); mkdirSync(manager); chmodSync(manager, 0o775);
+    writeFileSync(join(manager, "preserved"), "private-data");
+    const unsure: typeof runProfileRootMetadataHelper = (operation, osHome, component, identity) => {
+      const result = rootMetadata(operation, osHome, component, identity);
+      if (operation !== "repair") return result;
+      assert.deepEqual(result, { ok: true, component: "manager_root", reason: "repaired", repairable: false });
+      if (outcome === "lost") throw new Error("Profile root metadata could not be verified");
+      return outcome === "uncertain" ? { ok: false, component, reason: "may_have_changed", repairable: false } : { ok: "yes" };
+    };
+    assert.throws(() => createTrusting(managedProviderProfileRoot(home), "linux", () => true, unsure), (error: unknown) => {
+      assert.deepEqual(JSON.parse(JSON.stringify(error)), { code: "managed_profile_directory", component: "manager_root", reason: "may_have_changed" });
+      return true;
+    });
+    assert.equal(statSync(manager).mode & 0o777, 0o755, "the change is kept, never rolled back");
+    assert.equal(readFileSync(join(manager, "preserved"), "utf8"), "private-data");
+    assert.equal(existsSync(managedProviderProfileRoot(home)), false, "creation does not proceed after an unverified repair");
+  });
+}
+
+for (const parent of ["os_home", "manager_root"] as const) {
+  test(`a trusted root beneath a special-bit ${parent} is never tightened`, { skip: process.platform !== "linux" }, (t) => {
+    const home = mkdtempSync(join(tmpdir(), "wollipog-root-special-"));
+    t.after(() => rmSync(home, { force: true, recursive: true }));
+    const manager = join(home, ".agent-manager"), profiles = managedProviderProfileRoot(home);
+    const target = parent === "os_home" ? manager : profiles;
+    if (parent === "manager_root") { mkdirSync(manager); chmodSync(manager, 0o2755); }
+    else chmodSync(home, 0o2700);
+    const special = parent === "os_home" ? home : manager;
+    if ((statSync(special).mode & 0o2000) === 0) return t.skip("this filesystem does not keep setgid on directories");
+    mkdirSync(target); chmodSync(target, 0o775);
+    let asked = 0;
+    assert.throws(() => createTrusting(profiles, "linux", () => { asked++; return true; }), (error: unknown) => {
+      assert.deepEqual(JSON.parse(JSON.stringify(error)), { code: "managed_profile_directory", component: parent, reason: "unsupported_layout" });
+      return true;
+    });
+    assert.equal(asked, 0, "the parent is refused before the group is even considered");
+    assert.equal(statSync(target).mode & 0o777, 0o775);
+  });
+}
+
 test("Darwin never tightens a group-writable root, even when its group is trusted", { skip: process.platform !== "darwin" && process.platform !== "linux" }, (t) => {
   const home = mkdtempSync(join(tmpdir(), "wollipog-root-darwin-"));
   t.after(() => rmSync(home, { force: true, recursive: true }));
