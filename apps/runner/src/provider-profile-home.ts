@@ -1,7 +1,8 @@
-import { closeSync, constants as fsConstants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, realpathSync, type Stats } from "node:fs";
+import { lstatSync, realpathSync, type Stats } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { isProviderProfileId } from "./provider-profile.js";
+import { runManagedProfileCreationHelper, type ProfileCreationComponent, type ProfileCreationReason } from "./provider-home-lease-io.js";
 
 /**
  * Managed provider profile HOMEs (#3239). An account created through Add Account for a control
@@ -14,24 +15,23 @@ export function managedProviderProfileRoot(home = homedir()): string {
   return join(home, ".agent-manager", "profiles");
 }
 
-function errorCode(error: unknown): string | undefined {
-  return (error as NodeJS.ErrnoException | undefined)?.code;
-}
-
-export type ManagedProfileDirectoryComponent = "manager_root" | "profiles_root" | "profile_home";
-export type ManagedProfileDirectoryReason = "symlink" | "not_directory" | "wrong_owner" | "group_or_other_write" | "unavailable";
+export type ManagedProfileDirectoryComponent = ProfileCreationComponent;
+export type ManagedProfileDirectoryReason = Exclude<ProfileCreationReason, "created">;
 
 /** Safe metadata for account setup diagnostics. Never retain a filesystem error as its cause:
  * those errors carry paths. Callers may serialize only this fixed vocabulary. */
 export class ManagedProfileDirectoryError extends Error {
   readonly code = "managed_profile_directory";
-  constructor(readonly component: ManagedProfileDirectoryComponent, readonly reason: ManagedProfileDirectoryReason) {
-    super(reason === "unavailable"
-      ? "The managed provider profile directory could not be created."
+  constructor(readonly component: ManagedProfileDirectoryComponent, readonly reason: ManagedProfileDirectoryReason,
+    readonly failureReason?: ProfileCreationReason) {
+    super(reason === "already_exists" ? "A managed provider profile with this identity already exists."
+      : reason === "may_have_changed" ? "Managed profile directories may have been created. Preserve them and request operator guidance; do not retry automatically."
+      : reason.startsWith("unsupported_") ? "Managed provider profile creation could not be verified on this Machine. Preserve the directories and request operator guidance."
+      : reason === "unavailable" ? "The managed provider profile directory could not be created."
       : "The managed provider profile directory is not a private directory.");
   }
-  toJSON(): { code: string; component: ManagedProfileDirectoryComponent; reason: ManagedProfileDirectoryReason } {
-    return { code: this.code, component: this.component, reason: this.reason };
+  toJSON(): { code: string; component: ManagedProfileDirectoryComponent; reason: ManagedProfileDirectoryReason; failureReason?: ProfileCreationReason } {
+    return { code: this.code, component: this.component, reason: this.reason, ...(this.failureReason ? { failureReason: this.failureReason } : {}) };
   }
 }
 
@@ -49,56 +49,6 @@ function privateDirectory(stat: Stats): boolean {
   return privateDirectoryReason(stat) === undefined;
 }
 
-/** How managed profile creation may treat Wollipog's own roots when they are group-writable. */
-export interface ManagedProfileRootOptions {
-  /**
-   * Whether a root owned by `uid` whose group `gid` may write it can be tightened in place
-   * (group and other write removed) instead of refused. Return true only when that group grants
-   * no one the runner does not already trust: a proven user-private group, or a Machine whose
-   * owner chose Personal Machine. A throw counts as false. Absent, such roots are refused.
-   */
-  groupWriteRepair?: (uid: number, gid: number) => boolean;
-}
-
-/**
- * Remove group and other write from a group-writable (never world-writable) root this account
- * owns when `groupWriteRepair` trusts its group. Removing write permission grants nothing; the
- * descriptor is opened without following links and must be the directory just inspected.
- * Returns whether the root was tightened; on any doubt it is left as it was.
- */
-function tightenTrustedGroupWrite(path: string, stat: Stats, options: ManagedProfileRootOptions): boolean {
-  if (!options.groupWriteRepair || typeof process.getuid !== "function") return false;
-  if ((stat.mode & 0o002) !== 0 || (stat.mode & 0o020) === 0) return false;
-  try { if (!options.groupWriteRepair(stat.uid, stat.gid)) return false; } catch { return false; }
-  let fd: number | undefined;
-  try {
-    fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW);
-    const opened = fstatSync(fd);
-    if (opened.dev !== stat.dev || opened.ino !== stat.ino || opened.uid !== process.getuid() || opened.mode !== stat.mode) return false;
-    fchmodSync(fd, opened.mode & 0o7777 & ~0o022);
-    return true;
-  } catch {
-    return false;
-  } finally {
-    if (fd !== undefined) try { closeSync(fd); } catch { /* the descriptor is already gone */ }
-  }
-}
-
-function ensurePrivateDirectory(path: string, component: ManagedProfileDirectoryComponent, options: ManagedProfileRootOptions = {}): void {
-  try { mkdirSync(path, { mode: 0o700 }); } catch (error) {
-    if (errorCode(error) !== "EEXIST") throw new ManagedProfileDirectoryError(component, "unavailable");
-  }
-  let stat: Stats;
-  try { stat = lstatSync(path); } catch { throw new ManagedProfileDirectoryError(component, "unavailable"); }
-  let reason = privateDirectoryReason(stat);
-  if (reason === "group_or_other_write" && tightenTrustedGroupWrite(path, stat, options)) {
-    // Judge the directory as it is now, never as the repair intended it to be.
-    try { stat = lstatSync(path); } catch { throw new ManagedProfileDirectoryError(component, "unavailable"); }
-    reason = privateDirectoryReason(stat);
-  }
-  if (reason) throw new ManagedProfileDirectoryError(component, reason);
-}
-
 /** The two components Wollipog owns, `.agent-manager` and `profiles`, are private real
  * directories; the SSH account's home above them is the operator's. */
 function verifiedRoot(root: string): boolean {
@@ -112,25 +62,20 @@ function verifiedRoot(root: string): boolean {
 /**
  * Create the HOME of a new managed profile: `.agent-manager` and `profiles` are created 0700 when
  * missing and must be private real directories, and `<profileId>` itself must not exist yet. POSIX
- * only: profile markers cannot be verified on Windows. Returns the HOME path.
+ * only after a capability-checked, descriptor-relative helper operation. Linux is the currently
+ * validated platform. `root` is trusted runner context (production constructs it from homedir),
+ * never a wire/CLI path: even in synthetic contexts it must have the exact fixed layout.
+ * The final argument is an in-process test seam, not a runtime configuration option.
  */
 export function createManagedProviderProfileHome(root: string, profileId: string, platform: NodeJS.Platform = process.platform,
-  options: ManagedProfileRootOptions = {}): string {
-  if (platform === "win32") throw new Error("Managed provider profiles are not supported on this Machine.");
-  if (!isAbsolute(root) || !isProviderProfileId(profileId)) throw new Error("The managed provider profile path is invalid.");
-  ensurePrivateDirectory(dirname(root), "manager_root", options);
-  ensurePrivateDirectory(root, "profiles_root", options);
-  const home = join(root, profileId);
-  try { mkdirSync(home, { mode: 0o700 }); } catch (error) {
-    throw new Error(errorCode(error) === "EEXIST"
-      ? "A managed provider profile with this identity already exists."
-      : "The managed provider profile directory could not be created.");
-  }
-  let stat: Stats;
-  try { stat = lstatSync(home); } catch { throw new ManagedProfileDirectoryError("profile_home", "unavailable"); }
-  const reason = privateDirectoryReason(stat);
-  if (reason) throw new ManagedProfileDirectoryError("profile_home", reason);
-  return home;
+  create = runManagedProfileCreationHelper): string {
+  if (platform !== "linux") throw new ManagedProfileDirectoryError("profile_home", "unsupported_platform");
+  const osHome = dirname(dirname(root));
+  if (!isAbsolute(root) || root !== resolve(root) || root !== managedProviderProfileRoot(osHome) || !isProviderProfileId(profileId))
+    throw new ManagedProfileDirectoryError("profile_home", "unsupported_layout");
+  const result = create(osHome, profileId);
+  if (!result.ok) throw new ManagedProfileDirectoryError(result.component, result.reason === "created" ? "may_have_changed" : result.reason, result.failureReason);
+  return join(root, profileId);
 }
 
 /**
