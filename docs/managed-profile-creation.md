@@ -17,8 +17,20 @@ among owned components are still refused. Each component is opened relative to i
 symlink following, checked for expected
 UID, directory type, group/other write bits and unsupported ACLs, and rechecked before the next
 mkdir and before success. Existing `0750` and `0755` roots remain accepted; `0775` roots remain
-refused. Fresh directories use `0700` subject to the process umask. Existing payloads are never
-read, moved, removed or modified. Creation never chmods, chowns or repairs anything.
+refused unless tightened first as described below. Fresh directories use `0700` subject to the
+process umask. Existing payloads are never read, moved, removed or modified. The creation
+operation itself never chmods, chowns or repairs anything.
+
+Trusted group-write tightening (#4654) runs before creation, on Linux only, through the helper's
+separate `--profile-root` inspect/repair mode, which is the same pinned operation the local operator
+repair uses. For `.agent-manager` and then `profiles`, the helper inspects the root through
+no-follow descriptors and reports its group and mode with a snapshot identity that binds them.
+When the root is owned by this account, group-writable, not world-writable, free of POSIX ACLs and
+special bits, and the runner trusts its group (Personal Machine, or a proven user-private group),
+the runner asks the helper to remove group/other write from that exact snapshot. Contents are
+untouched. A changed snapshot, an untrusted or unprovable group, or any error leaves the root as
+it is. Creation then judges every component as it is now, so those cases keep the `0775`
+refusal. Darwin roots are never tightened, because Darwin repair remains unsupported.
 Unlike the old pathname mkdir sequence, the OS home itself must also be expected-owner,
 non-writable by group/others and free of special mode bits and unverified ACL grants.
 This conservative ancestry requirement can refuse operator-managed ACL layouts even when the
@@ -61,5 +73,6 @@ provider launcher, transport, readiness projection, consent or remote authorizat
 Synthetic regression tests exercise actual compiled native code and the runner adapter, ACL
 refusals, stale bindings, partial creation, substitutions before and after the final mkdir, mixed
 helper versions and response loss. Compile-time barriers are absent from packaged helpers.
-Fresh SSH bootstrap under ambient `0002` is a separate required fix (PR #4444); this slice retains
-its existing `0775` refusal and does not make an unsafe bootstrap succeed.
+Fresh SSH bootstrap under ambient `0002` is a separate required fix (PR #5144); apart from trusted
+group-write tightening, this slice retains the `0775` refusal and does not make an unsafe bootstrap
+succeed.

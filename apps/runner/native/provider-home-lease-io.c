@@ -348,10 +348,11 @@ static const char *profile_root_stat_reason(const struct stat *info) {
   if (info->st_uid != getuid()) return "wrong_owner";
   return NULL;
 }
+/* The group is part of the snapshot: a caller may decide a repair from the inspected gid. */
 static void profile_root_token(const struct stat *info, char token[320]) {
   char time[160]; stamp(info, time);
-  snprintf(token, 320, "%" PRIu64 ":%" PRIu64 ":%u:%u:%s", (uint64_t)info->st_dev,
-    (uint64_t)info->st_ino, (unsigned)info->st_uid, (unsigned)(info->st_mode & 07777), time);
+  snprintf(token, 320, "%" PRIu64 ":%" PRIu64 ":%u:%u:%u:%s", (uint64_t)info->st_dev,
+    (uint64_t)info->st_ino, (unsigned)info->st_uid, (unsigned)info->st_gid, (unsigned)(info->st_mode & 07777), time);
 }
 static int profile_root_pinned(void) {
   struct stat current;
@@ -417,9 +418,10 @@ static int profile_root_command(int argc, char **argv) {
   if (target.st_mode & 07000) return profile_root_result(component, "unsupported_layout");
   if (!profile_root_acl_clear(target_fd)) return profile_root_result(component, "unsupported_acl");
   if (!repair) {
-    printf("{\"ok\":%s,\"component\":\"%s\",\"reason\":\"%s\",\"repairable\":%s,\"identity\":\"%s\"}\n",
+    printf("{\"ok\":%s,\"component\":\"%s\",\"reason\":\"%s\",\"repairable\":%s,\"identity\":\"%s\",\"gid\":%u,\"mode\":%u}\n",
       target.st_mode & 0022 ? "false" : "true", component,
-      target.st_mode & 0022 ? "group_or_other_write" : "private", target.st_mode & 0022 ? "true" : "false", identity);
+      target.st_mode & 0022 ? "group_or_other_write" : "private", target.st_mode & 0022 ? "true" : "false", identity,
+      (unsigned)target.st_gid, (unsigned)(target.st_mode & 07777));
     return 0;
   }
   if (!(target.st_mode & 0022)) return profile_root_result(component, "identity_changed");

@@ -2,7 +2,7 @@ import { lstatSync, realpathSync, type BigIntStats, type Stats } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { isProviderProfileId } from "./provider-profile.js";
-import { runManagedProfileCreationHelper, withLeaseIoOptions, type ProfileCreationComponent, type ProfileCreationReason } from "./provider-home-lease-io.js";
+import { runManagedProfileCreationHelper, runProfileRootMetadataHelper, withLeaseIoOptions, type ProfileCreationComponent, type ProfileCreationReason } from "./provider-home-lease-io.js";
 
 /**
  * Managed provider profile HOMEs (#3239). An account created through Add Account for a control
@@ -60,16 +60,55 @@ function verifiedRoot(root: string): boolean {
   }
 }
 
+/** How managed profile creation may treat Wollipog's own roots when they are group-writable. */
+export interface ManagedProfileRootOptions {
+  /**
+   * Whether a root owned by `uid` whose group `gid` may write it can be tightened in place
+   * (group and other write removed) instead of refused. Return true only when that group grants
+   * no one the runner does not already trust: a proven user-private group, or a Machine whose
+   * owner chose Personal Machine. A throw counts as false. Absent, such roots are refused.
+   */
+  groupWriteRepair?: (uid: number, gid: number) => boolean;
+}
+
+/**
+ * Before creation, remove group/other write from `.agent-manager` and then `profiles` when each is
+ * group-writable (never world-writable) and `trust` accepts its owner and group. The native helper
+ * inspects each root through pinned no-follow descriptors and repairs only the exact snapshot it
+ * reported, which binds the owner, group and mode trusted here. Any other state, doubt or error
+ * leaves the root as it is: creation then judges every component as it is now and keeps its
+ * refusal. Linux only, like operator repair; Darwin roots are never changed.
+ */
+function tightenTrustedGroupWrite(osHome: string, trust: (uid: number, gid: number) => boolean,
+  metadata: typeof runProfileRootMetadataHelper): void {
+  // The helper refuses any root this account does not own, so the trusted owner is this account.
+  const uid = process.getuid?.();
+  if (uid === undefined) return;
+  for (const component of ["manager_root", "profiles_root"] as const) {
+    try {
+      // While `.agent-manager` stays group-writable, a profiles_root inspection reports it instead.
+      const row = metadata("inspect", osHome, component) as Record<string, unknown> | null;
+      if (!row || row.ok !== false || row.component !== component || row.reason !== "group_or_other_write" ||
+          row.repairable !== true || typeof row.identity !== "string" || !Number.isSafeInteger(row.gid) ||
+          !Number.isSafeInteger(row.mode) || ((row.mode as number) & 0o002) !== 0 || ((row.mode as number) & 0o020) === 0) continue;
+      if (!trust(uid, row.gid as number)) continue;
+      metadata("repair", osHome, component, row.identity);
+    } catch { /* leave the root as it is; creation reports its current state */ }
+  }
+}
+
 /**
  * Create the HOME of a new managed profile: `.agent-manager` and `profiles` are created 0700 when
  * missing and must be private real directories, and `<profileId>` itself must not exist yet. POSIX
  * only after a capability-checked, descriptor-relative Linux/Darwin helper operation.
  * `root` is trusted runner context (production constructs it from homedir),
  * never a wire/CLI path: even in synthetic contexts it must have the exact fixed layout.
- * Options carry the trusted runner staging directory; `create` is an in-process test seam.
+ * Options carry the trusted runner staging directory and group-write trust; `create` and
+ * `rootMetadata` are in-process test seams.
  */
 export function createManagedProviderProfileHome(root: string, profileId: string, platform: NodeJS.Platform = process.platform,
-  options: { helperDataDir?: string; create?: typeof runManagedProfileCreationHelper } = {}): string {
+  options: ManagedProfileRootOptions & { helperDataDir?: string; create?: typeof runManagedProfileCreationHelper;
+    rootMetadata?: typeof runProfileRootMetadataHelper } = {}): string {
   if (platform !== "linux" && platform !== "darwin") throw new ManagedProfileDirectoryError("profile_home", "unsupported_platform");
   const osHome = dirname(dirname(root));
   if (!isAbsolute(root) || root !== resolve(root) || root !== managedProviderProfileRoot(osHome) || !isProviderProfileId(profileId))
@@ -83,7 +122,11 @@ export function createManagedProviderProfileHome(root: string, profileId: string
   if (!homeIdentity.isDirectory() || homeIdentity.isSymbolicLink()) throw new ManagedProfileDirectoryError("os_home", "identity_changed");
   const result = withLeaseIoOptions({ ...(options.helperDataDir === undefined ? {} : { helperDataDir: options.helperDataDir }),
     providerHome: join(managedProviderProfileRoot(canonicalOsHome), profileId) },
-  () => (options.create ?? runManagedProfileCreationHelper)(canonicalOsHome, profileId));
+  () => {
+    if (platform === "linux" && options.groupWriteRepair)
+      tightenTrustedGroupWrite(canonicalOsHome, options.groupWriteRepair, options.rootMetadata ?? runProfileRootMetadataHelper);
+    return (options.create ?? runManagedProfileCreationHelper)(canonicalOsHome, profileId);
+  });
   if (!result.ok) throw new ManagedProfileDirectoryError(result.component, result.reason === "created" ? "may_have_changed" : result.reason, result.failureReason);
   // A concurrent alias rename cannot claim a clean refusal: the canonical target may now hold
   // new directories. Keep the primary helper failure above if one was reported.

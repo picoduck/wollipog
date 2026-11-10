@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { createManagedProviderProfileHome, managedProviderProfileRoot } from "./provider-profile-home.js";
-import { runManagedProfileCreationHelper } from "./provider-home-lease-io.js";
+import { runManagedProfileCreationHelper, runProfileRootMetadataHelper } from "./provider-home-lease-io.js";
 
 // Exercise the real creation helper independently of the packaging resolver (covered by the
 // helper installation suite), including in namespaces that correctly refuse shared cache roots.
@@ -72,26 +72,68 @@ test("an unavailable OS home reports its safe component without retaining the ra
   });
 });
 
-for (const component of ["manager_root", "profiles_root"] as const) {
-  test(`a trusted group-writable ${component} owned by this account is tightened, not refused`, { skip: process.platform === "win32" }, (t) => {
+// Trusted group-write tightening (#4654) runs through the helper's pinned inspect/repair mode.
+const rootMetadata: typeof runProfileRootMetadataHelper = (operation, home, component, identity) =>
+  runProfileRootMetadataHelper(operation, home, component, identity, () => binary);
+const createTrusting = (root: string, platform: NodeJS.Platform, groupWriteRepair: (uid: number, gid: number) => boolean,
+  metadata = rootMetadata) => createManagedProviderProfileHome(root, id, platform, {
+  groupWriteRepair, rootMetadata: metadata, create: (home, identity) => runManagedProfileCreationHelper(home, identity, () => binary),
+});
+
+for (const component of ["manager_root", "profiles_root", "both"] as const) {
+  test(`a trusted group-writable ${component} owned by this account is tightened, not refused`, { skip: process.platform !== "linux" }, (t) => {
     const home = mkdtempSync(join(tmpdir(), "wollipog-root-tighten-"));
     t.after(() => rmSync(home, { force: true, recursive: true }));
     const manager = join(home, ".agent-manager");
-    const target = component === "manager_root" ? manager : managedProviderProfileRoot(home);
+    const targets = component === "manager_root" ? [manager] : component === "profiles_root" ? [managedProviderProfileRoot(home)]
+      : [manager, managedProviderProfileRoot(home)];
     if (component === "profiles_root") mkdirSync(manager, { mode: 0o700 });
-    mkdirSync(target); chmodSync(target, 0o775);
-    const sentinel = join(target, "preserved");
-    writeFileSync(sentinel, "private-data");
+    for (const target of targets) { mkdirSync(target); chmodSync(target, 0o775); writeFileSync(join(target, "preserved"), "private-data"); }
     const asked: Array<[number, number]> = [];
-    const profile = createManagedProviderProfileHome(managedProviderProfileRoot(home), id, process.platform, {
-      groupWriteRepair: (uid, gid) => { asked.push([uid, gid]); return true; },
-    });
-    assert.deepEqual(asked, [[process.getuid!(), statSync(target).gid]]);
-    assert.equal(statSync(target).mode & 0o777, 0o755);
-    assert.equal(readFileSync(sentinel, "utf8"), "private-data");
+    const profile = createTrusting(managedProviderProfileRoot(home), "linux", (uid, gid) => { asked.push([uid, gid]); return true; });
+    assert.deepEqual(asked, targets.map((target) => [process.getuid!(), statSync(target).gid]));
+    for (const target of targets) {
+      assert.equal(statSync(target).mode & 0o777, 0o755);
+      assert.equal(readFileSync(join(target, "preserved"), "utf8"), "private-data");
+    }
     assert.equal(statSync(profile).mode & 0o777, 0o700);
   });
 }
+
+test("a root that changes after its trusted inspection is not repaired, and creation still refuses it", { skip: process.platform !== "linux" }, (t) => {
+  const home = mkdtempSync(join(tmpdir(), "wollipog-root-snapshot-"));
+  t.after(() => rmSync(home, { force: true, recursive: true }));
+  const manager = join(home, ".agent-manager"); mkdirSync(manager); chmodSync(manager, 0o775);
+  const outcomes: unknown[] = [];
+  const racing: typeof runProfileRootMetadataHelper = (operation, osHome, component, identity) => {
+    // The mode the caller trusted is no longer the directory's: the repair must not apply to it.
+    if (operation === "repair") chmodSync(manager, 0o770);
+    const result = rootMetadata(operation, osHome, component, identity);
+    if (operation === "repair") outcomes.push(result);
+    return result;
+  };
+  assert.throws(() => createTrusting(managedProviderProfileRoot(home), "linux", () => true, racing), (error: unknown) => {
+    assert.deepEqual(JSON.parse(JSON.stringify(error)), { code: "managed_profile_directory", component: "manager_root", reason: "group_or_other_write" });
+    return true;
+  });
+  assert.deepEqual(outcomes, [{ ok: false, component: "manager_root", reason: "identity_changed", repairable: false }]);
+  assert.equal(statSync(manager).mode & 0o777, 0o770);
+  assert.equal(existsSync(managedProviderProfileRoot(home)), false);
+});
+
+test("Darwin never tightens a group-writable root, even when its group is trusted", { skip: process.platform !== "darwin" && process.platform !== "linux" }, (t) => {
+  const home = mkdtempSync(join(tmpdir(), "wollipog-root-darwin-"));
+  t.after(() => rmSync(home, { force: true, recursive: true }));
+  const manager = join(home, ".agent-manager"); mkdirSync(manager); chmodSync(manager, 0o775);
+  let asked = 0, inspected = 0;
+  assert.throws(() => createTrusting(managedProviderProfileRoot(home), "darwin", () => { asked++; return true; },
+    (...args) => { inspected++; return rootMetadata(...args); }), (error: unknown) => {
+    assert.deepEqual(JSON.parse(JSON.stringify(error)), { code: "managed_profile_directory", component: "manager_root", reason: "group_or_other_write" });
+    return true;
+  });
+  assert.equal(asked + inspected, 0);
+  assert.equal(statSync(manager).mode & 0o777, 0o775);
+});
 
 test("an untrusted group, a world-writable root or a throwing proof keeps the refusal and the mode", { skip: process.platform === "win32" }, (t) => {
   const cases: Array<[number, (uid: number, gid: number) => boolean]> = [
@@ -103,7 +145,7 @@ test("an untrusted group, a world-writable root or a throwing proof keeps the re
     const home = mkdtempSync(join(tmpdir(), "wollipog-root-untrusted-"));
     t.after(() => rmSync(home, { force: true, recursive: true }));
     const manager = join(home, ".agent-manager"); mkdirSync(manager); chmodSync(manager, mode);
-    assert.throws(() => createManagedProviderProfileHome(managedProviderProfileRoot(home), id, process.platform, { groupWriteRepair }),
+    assert.throws(() => createTrusting(managedProviderProfileRoot(home), "linux", groupWriteRepair),
       (error: unknown) => {
         assert.deepEqual(JSON.parse(JSON.stringify(error)), { code: "managed_profile_directory", component: "manager_root", reason: "group_or_other_write" });
         return true;
