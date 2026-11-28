@@ -59,7 +59,7 @@ export function prepareAutomationCreationSpec(
   for (const target of targets) {
     if (!deps.db.canAccessRunner(principal, target.runnerId) ||
         !deps.db.canAccessWorkspace(principal, target.runnerId, target.workspaceId)) return fail("Automation target is outside this session's audience", 404);
-    const runner = deps.db.getRunner(target.runnerId);
+    const runner = deps.db.getRunner(target.runnerId, { assumeOnline: true });
     const workspace = runner?.workspaces.find((w) => w.id === target.workspaceId);
     if (!runner || !workspace || !runnerSupportsProtocol(runner.protocolVersion, "automationCommandReceipts")) return fail("Automation target is unavailable or needs an update");
     if (action.kind !== "prompt_session" && target.projectId === undefined) {
@@ -89,19 +89,11 @@ export function prepareAutomationCreationSpec(
         if (action.request.executionTargetId && !runnerSupportsProtocol(runner.protocolVersion, "executionTargets")) {
           return fail("Update this automation's machine before selecting an execution target");
         }
-        // Online/offline host availability is transient for a recurring schedule (wait/alternate
-        // policies handle offline runners), so evaluate host targets as if online while still
-        // enforcing unknown IDs, strategy conflicts, agent compatibility and non-host availability.
-        const targetRunner = runner.status === "online" ? runner : {
-          ...runner,
-          status: "online" as const,
-          ...(runner.executionTargets ? {
-            executionTargets: runner.executionTargets.map((candidate) =>
-              candidate.adapter === "host" && candidate.unavailableReason === "runner is offline"
-                ? { ...candidate, available: true, unavailableReason: undefined }
-                : candidate),
-          } : {}),
-        };
+        // Runner offline status is transient for a recurring schedule (wait/alternate policies
+        // handle offline runners), so `getRunner(..., { assumeOnline: true })` preserves each
+        // target's last-reported availability while still rejecting broken/unavailable targets,
+        // unknown IDs, strategy conflicts, and agent/worktree incompatibilities.
+        const targetRunner = runner.status === "online" ? runner : { ...runner, status: "online" as const };
         const resolvedTarget = resolveExecutionTarget(
           targetRunner,
           deps.db.boxIdForRunner(target.runnerId) !== null,

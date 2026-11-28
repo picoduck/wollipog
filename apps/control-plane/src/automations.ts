@@ -733,6 +733,7 @@ export class AutomationsService {
       recorded = this.db.recordAutomationTriggerInvocation({
         invocationId: shortId("ati_"), triggerId, eventId: body.eventId, bodySha256,
         ...(body.senderHash ? { senderHash: body.senderHash } : {}),
+        expectedTriggerGeneration: trigger.generation,
         expectedAutomationRevision: current.revision,
         specSnapshot: materialized.data!.spec,
         ...(materialized.data!.delivery ? { delivery: materialized.data!.delivery } : {}),
@@ -1639,7 +1640,7 @@ export class AutomationsService {
       if (assistant) {
         auditAssistantAutomationOccurrence(this.db, automation.automationId, execution.executionId, "authorized");
       } else {
-        const humanRefusal = scheduledHumanAuthorRefusal(this.db, automation, execution.executionId);
+        const humanRefusal = scheduledHumanAuthorRefusal(this.db, automation, execution);
         if (humanRefusal) throw new AssistantRefusal(humanRefusal);
       }
     } catch (error) {

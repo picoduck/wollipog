@@ -2203,6 +2203,9 @@ CREATE TABLE IF NOT EXISTS automation_trigger_invocations (
   spec_json     TEXT NOT NULL,
   delivery_metadata_json TEXT,
   accepted_parameters_json TEXT,
+  trigger_generation INTEGER,
+  trigger_issuer_kind TEXT,
+  trigger_issuer_id TEXT,
   state         TEXT NOT NULL CHECK (state IN ('pending','dispatched','skipped','expired','rejected')),
   execution_id  TEXT,
   received_at   INTEGER NOT NULL,
@@ -2216,6 +2219,8 @@ CREATE INDEX IF NOT EXISTS idx_automation_trigger_invocations_pending
   ON automation_trigger_invocations(received_at, invocation_id) WHERE state='pending';
 CREATE INDEX IF NOT EXISTS idx_automation_trigger_invocations_trigger
   ON automation_trigger_invocations(trigger_id, received_at DESC, invocation_id DESC);
+CREATE INDEX IF NOT EXISTS idx_automation_trigger_invocations_execution
+  ON automation_trigger_invocations(execution_id);
 
 -- Accepted trigger parameters become durable session provenance before a created session is
 -- observable. They are already policy-validated strings; raw signed bodies and rendered prompts
@@ -4418,6 +4423,7 @@ interface AutomationTriggerInvocationRow {
   invocation_id: string; trigger_id: string; automation_id: string; event_id: string; body_sha256: string;
   sender_hash: string | null; automation_revision: number; spec_json: string; delivery_metadata_json: string | null;
   accepted_parameters_json: string | null;
+  trigger_generation: number | null; trigger_issuer_kind: GovernanceActor["kind"] | null; trigger_issuer_id: string | null;
   state: AutomationTriggerInvocationState; execution_id: string | null; received_at: number; updated_at: number;
 }
 
@@ -7535,6 +7541,9 @@ export class ControlPlaneDb {
       ["automation_triggers", "delivery_policy_json TEXT"],
       ["automation_trigger_invocations", "delivery_metadata_json TEXT"],
       ["automation_trigger_invocations", "accepted_parameters_json TEXT"],
+      ["automation_trigger_invocations", "trigger_generation INTEGER"],
+      ["automation_trigger_invocations", "trigger_issuer_kind TEXT"],
+      ["automation_trigger_invocations", "trigger_issuer_id TEXT"],
     ] as const) {
       try {
         db.exec(`ALTER TABLE ${table} ADD COLUMN ${column}`);
@@ -10860,12 +10869,12 @@ export class ControlPlaneDb {
       .run(now, now, runnerId);
   }
 
-  getRunner(runnerId: string): RunnerView | null {
+  getRunner(runnerId: string, options?: { assumeOnline?: boolean }): RunnerView | null {
     const row = this.stmt(
         "SELECT runner_id, hostname, os, version, status, connected_at, last_seen, protocol_version, agents_refreshed_at, editors, runtime, container_targets, capacity_status, provider_accounts, provider_logins, antigravity_setup FROM runners WHERE runner_id=?",
       )
       .get(runnerId) as unknown as RunnerRow | undefined;
-    return row ? this.runnerView(row) : null;
+    return row ? this.runnerView(row, options?.assumeOnline === true) : null;
   }
 
   listRunners(): RunnerView[] {
@@ -15978,7 +15987,7 @@ export class ControlPlaneDb {
     ).get(sshTarget.trim(), sshPort) as unknown as LegacySshAccountAdoptionRow | undefined) ?? null;
   }
 
-  private runnerView(row: RunnerRow): RunnerView {
+  private runnerView(row: RunnerRow, assumeOnline = false): RunnerView {
     // "Rename project" overrides win over the runner-reported names.
     const overrides = new Map(
       (
@@ -16164,15 +16173,19 @@ export class ControlPlaneDb {
       };
     }
     if (runnerSupportsProtocol(row.protocol_version, "executionTargets")) {
-      const hostTargets = executionTargetsForRunner(view, this.boxIdForRunner(row.runner_id) !== null);
+      const targetsOnline = assumeOnline || row.status === "online";
+      const hostTargets = executionTargetsForRunner(
+        targetsOnline && view.status !== "online" ? { ...view, status: "online" } : view,
+        this.boxIdForRunner(row.runner_id) !== null,
+      );
       let runnerTargets: ExecutionTargetDefinition[] = [];
       if (runnerSupportsProtocol(row.protocol_version, "containerExecutionTargets")) {
         try {
           const persisted = parseJson<ExecutionTargetDefinition[]>(row.container_targets) ?? [];
           runnerTargets = [
-            ...validateRunnerContainerTargets(row.runner_id, persisted.filter((target) => target.adapter === "container"), row.status === "online"),
+            ...validateRunnerContainerTargets(row.runner_id, persisted.filter((target) => target.adapter === "container"), targetsOnline),
             ...(runnerSupportsProtocol(row.protocol_version, "cloudExecutionHandoffs")
-              ? validateRunnerCloudTargets(row.runner_id, persisted.filter((target) => target.adapter === "cloud"), row.status === "online")
+              ? validateRunnerCloudTargets(row.runner_id, persisted.filter((target) => target.adapter === "cloud"), targetsOnline)
               : []),
           ];
         } catch {
@@ -33984,6 +33997,7 @@ export class ControlPlaneDb {
     eventId: string;
     bodySha256: string;
     senderHash?: string;
+    expectedTriggerGeneration?: number;
     expectedAutomationRevision: number;
     specSnapshot: AutomationSpec;
     delivery?: AutomationTriggerDeliveryMetadata;
@@ -33994,10 +34008,18 @@ export class ControlPlaneDb {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const trigger = this.stmt(
-        `SELECT automation.* FROM automation_triggers trigger JOIN automations automation ON automation.automation_id=trigger.automation_id
+        `SELECT automation.*, trigger.generation AS trigger_generation,
+                trigger.created_by_kind AS trigger_created_by_kind,
+                trigger.created_by_id AS trigger_created_by_id
+         FROM automation_triggers trigger JOIN automations automation ON automation.automation_id=trigger.automation_id
          WHERE trigger.trigger_id=? AND trigger.deleted_at IS NULL AND automation.deleted_at IS NULL`,
-      ).get(input.triggerId) as unknown as AutomationRow | undefined;
-      if (!trigger) {
+      ).get(input.triggerId) as unknown as (AutomationRow & {
+        trigger_generation: number;
+        trigger_created_by_kind: GovernanceActor["kind"];
+        trigger_created_by_id: string | null;
+      }) | undefined;
+      if (!trigger || (input.expectedTriggerGeneration !== undefined &&
+          trigger.trigger_generation !== input.expectedTriggerGeneration)) {
         this.db.exec("ROLLBACK");
         return null;
       }
@@ -34042,15 +34064,24 @@ export class ControlPlaneDb {
         this.db.exec("ROLLBACK");
         return { duplicate: false, conflict: false, limited: true };
       }
+      const issuerEvent = this.stmt(
+        `SELECT actor_kind, actor_id FROM automation_events
+         WHERE automation_id=? AND kind IN ('trigger_created','trigger_rotated')
+         AND json_extract(detail,'$.triggerId')=? ORDER BY event_id DESC LIMIT 1`,
+      ).get(schedule.automationId, input.triggerId) as { actor_kind: GovernanceActor["kind"]; actor_id: string | null } | undefined;
+      const triggerIssuerKind = issuerEvent?.actor_kind ?? trigger.trigger_created_by_kind;
+      const triggerIssuerId = issuerEvent ? issuerEvent.actor_id : trigger.trigger_created_by_id;
       this.stmt(
         `INSERT INTO automation_trigger_invocations
          (invocation_id,trigger_id,automation_id,event_id,body_sha256,sender_hash,automation_revision,spec_json,
-          delivery_metadata_json,accepted_parameters_json,state,received_at,updated_at)
-         VALUES (?,?,?,?,?,?,?,?,?,?,'pending',?,?)`,
+          delivery_metadata_json,accepted_parameters_json,trigger_generation,trigger_issuer_kind,trigger_issuer_id,
+          state,received_at,updated_at)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',?,?)`,
       ).run(input.invocationId, input.triggerId, schedule.automationId, input.eventId, input.bodySha256,
         input.senderHash ?? null, schedule.revision, JSON.stringify(input.specSnapshot),
         input.delivery ? JSON.stringify(input.delivery) : null,
-        input.acceptedParameters ? JSON.stringify(input.acceptedParameters) : null, input.now, input.now);
+        input.acceptedParameters ? JSON.stringify(input.acceptedParameters) : null,
+        trigger.trigger_generation, triggerIssuerKind, triggerIssuerId, input.now, input.now);
       this.stmt(
         `UPDATE automation_triggers SET invocation_count=invocation_count+1,
          last_invoked_at=MAX(COALESCE(last_invoked_at,?),?) WHERE trigger_id=?`,

@@ -1,4 +1,4 @@
-import type { AutomationSpec, AutomationSchedule } from "@wollipog/protocol";
+import type { AutomationExecution, AutomationSpec, AutomationSchedule } from "@wollipog/protocol";
 import type { DatabaseSync } from "node:sqlite";
 import type { ControlPlaneDb } from "./db.js";
 import { PERSONAL_ORGANIZATION_ID, type HumanPrincipal } from "./identity.js";
@@ -151,12 +151,13 @@ function humanAuthorRefusal(
  * recorded human user (including owner-approved Assistant thread schedules, #4976). Legacy
  * synthetic actors with no identity_users record keep existing behavior; a recorded user or
  * owner-approved schedule fails closed if the author is suspended, demoted, removed, or loses
- * access to any schedule target. Signed trigger deliveries also check the trigger credential's
- * current issuer/rotator so a suspended admin's webhook secret cannot dispatch work. */
+ * access to any schedule target. Signed trigger deliveries also check the exact issuer of the
+ * credential generation that signed the delivery so rotating a secret cannot retroactively
+ * authorize a delivery queued under a suspended issuer's key. */
 export function scheduledHumanAuthorRefusal(
   db: ControlPlaneDb,
   schedule: Pick<AutomationSchedule, "automationId" | "action" | "runnerPolicy">,
-  executionId?: string,
+  execution?: Pick<AutomationExecution, "executionId" | "idempotencyKey">,
 ): string | null {
   // Only events that define or re-enable the recurring schedule establish its authorizing human
   // owner; creating or rotating an inbound trigger never re-authorizes the cron definition.
@@ -180,17 +181,34 @@ export function scheduledHumanAuthorRefusal(
     const scheduleRefusal = humanAuthorRefusal(db, schedule, event.actor_id, ownerApproved);
     if (scheduleRefusal) return scheduleRefusal;
   }
-  if (executionId) {
+  if (execution && execution.idempotencyKey.startsWith("trigger:")) {
     const triggerRow = db.raw().prepare(
-      "SELECT trigger_id FROM automation_trigger_invocations WHERE execution_id=? LIMIT 1",
-    ).get(executionId) as { trigger_id: string } | undefined;
+      "SELECT trigger_id, trigger_issuer_kind, trigger_issuer_id, received_at FROM automation_trigger_invocations WHERE execution_id=? LIMIT 1",
+    ).get(execution.executionId) as {
+      trigger_id: string;
+      trigger_issuer_kind: string | null;
+      trigger_issuer_id: string | null;
+      received_at: number;
+    } | undefined;
     if (triggerRow) {
-      const triggerEvent = db.raw().prepare(`SELECT actor_kind, actor_id FROM automation_events
-        WHERE automation_id=? AND kind IN ('trigger_created','trigger_rotated')
-        AND json_extract(detail,'$.triggerId')=? ORDER BY event_id DESC LIMIT 1`)
-        .get(schedule.automationId, triggerRow.trigger_id) as { actor_kind: string; actor_id: string | null } | undefined;
-      if (triggerEvent?.actor_kind === "human" && triggerEvent.actor_id) {
-        const issuerRefusal = humanAuthorRefusal(db, schedule, triggerEvent.actor_id, false);
+      let issuerKind = triggerRow.trigger_issuer_kind;
+      let issuerId = triggerRow.trigger_issuer_id;
+      if (!issuerKind) {
+        // Legacy pre-upgrade invocation rows have no stored issuer column; resolve the credential
+        // issuer active when the delivery was received so later rotation cannot re-authorize it.
+        const triggerEvent = (db.raw().prepare(`SELECT actor_kind, actor_id FROM automation_events
+          WHERE automation_id=? AND kind IN ('trigger_created','trigger_rotated')
+          AND json_extract(detail,'$.triggerId')=? AND created_at<=? ORDER BY event_id DESC LIMIT 1`)
+          .get(schedule.automationId, triggerRow.trigger_id, triggerRow.received_at) ??
+          db.raw().prepare(`SELECT actor_kind, actor_id FROM automation_events
+          WHERE automation_id=? AND kind IN ('trigger_created','trigger_rotated')
+          AND json_extract(detail,'$.triggerId')=? ORDER BY event_id DESC LIMIT 1`)
+          .get(schedule.automationId, triggerRow.trigger_id)) as { actor_kind: string; actor_id: string | null } | undefined;
+        issuerKind = triggerEvent?.actor_kind ?? null;
+        issuerId = triggerEvent?.actor_id ?? null;
+      }
+      if (issuerKind === "human" && issuerId) {
+        const issuerRefusal = humanAuthorRefusal(db, schedule, issuerId, false);
         if (issuerRefusal) return issuerRefusal;
       }
     }

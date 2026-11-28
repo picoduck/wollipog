@@ -835,6 +835,101 @@ test("review fixes: retry never discloses re-targeted schedule; suspended author
     assert.ok(nextCronAt);
     h.automations.tick(nextCronAt);
     assert.ok(h.sent.length > sentBeforeTrigger, "active schedule owner's cron occurrence still dispatches");
+
+    // 8. Finding 1 (R4): A delivery signed by a suspended issuer and queued while the runner is
+    // offline cannot be retroactively authorized by an active owner rotating the trigger secret,
+    // while a delivery signed with the owner's rotated secret dispatches normally.
+    // Settle the active cron execution and its un-ACKed command so concurrencyPolicy:'skip' doesn't
+    // short-circuit before runner wait and the outbox doesn't retry the prior cron command.
+    const activeCron = h.db.activeAutomationExecution(worktreeAutoId);
+    if (activeCron) {
+      for (const cmd of h.db.listAutomationCommands(activeCron.executionId)) {
+        h.db.raw().prepare("UPDATE automation_commands SET state='completed', updated_at=? WHERE command_id=?")
+          .run(nextCronAt + 1_000, cmd.commandId);
+      }
+      h.db.settleAutomationExecution({
+        executionId: activeCron.executionId,
+        status: "succeeded",
+        actor: { kind: "system", id: `automation:${worktreeAutoId}` },
+        now: nextCronAt + 1_000,
+      });
+    }
+    const queuedAt = nextCronAt + 60_000;
+    const queuedBody = Buffer.from(JSON.stringify({ eventId: "evt-queued-before-rotation" }));
+    const queuedTs = String(Math.floor(queuedAt / 1000));
+    const queuedNonce = "nonce-queued-before-rotation-1";
+    const queuedSig = signAutomationTrigger(triggerSecret, triggerId, queuedTs, queuedNonce, queuedBody);
+    h.hub.isRunnerOnline = () => false;
+    const queuedDelivery = h.automations.receiveTrigger(
+      triggerId,
+      { timestamp: queuedTs, nonce: queuedNonce, signature: queuedSig },
+      queuedBody,
+      queuedAt,
+    );
+    assert.equal(queuedDelivery.ok, true);
+    assert.equal(queuedDelivery.status, 202);
+    assert.equal(queuedDelivery.data!.invocation.state, "pending");
+
+    const ownerRotated = h.automations.rotateTrigger(
+      worktreeAutoId,
+      triggerId,
+      { kind: "human", id: h.owner.userId },
+      queuedAt + 1_000,
+    );
+    assert.equal(ownerRotated.ok, true);
+
+    h.hub.isRunnerOnline = () => true;
+    const sentBeforeReconnect = h.sent.length;
+    h.automations.tick(queuedAt + 2_000);
+    const queuedExec = h.db.listAutomationExecutions(worktreeAutoId)
+      .find((e) => e.idempotencyKey === `trigger:${triggerId}:evt-queued-before-rotation`);
+    assert.ok(queuedExec);
+    assert.equal(queuedExec.status, "failed");
+    assert.match(queuedExec.error ?? "", /automation_author_inactive/u);
+    assert.equal(h.db.listAutomationCommands(queuedExec.executionId).length, 0);
+    assert.equal(
+      h.sent.slice(sentBeforeReconnect).some((m) => m.type === "durable_session_command" && m.executionId === queuedExec.executionId),
+      false,
+      "rotation must not authorize a delivery signed by a suspended issuer",
+    );
+
+    // A delivery signed with the active owner's rotated secret dispatches normally.
+    const freshAt = queuedAt + 5_000;
+    const freshBody = Buffer.from(JSON.stringify({ eventId: "evt-after-owner-rotation" }));
+    const freshTs = String(Math.floor(freshAt / 1000));
+    const freshNonce = "nonce-after-owner-rotation-1";
+    const freshSig = signAutomationTrigger(ownerRotated.data!.secret, triggerId, freshTs, freshNonce, freshBody);
+    const freshDelivery = h.automations.receiveTrigger(
+      triggerId,
+      { timestamp: freshTs, nonce: freshNonce, signature: freshSig },
+      freshBody,
+      freshAt,
+    );
+    assert.equal(freshDelivery.ok, true);
+    const freshExec = h.db.listAutomationExecutions(worktreeAutoId)
+      .find((e) => e.idempotencyKey === `trigger:${triggerId}:evt-after-owner-rotation`);
+    assert.ok(freshExec);
+    assert.notEqual(freshExec.status, "failed");
+    assert.equal(h.db.listAutomationCommands(freshExec.executionId).length, 1);
+    assert.equal(
+      h.sent.slice(sentBeforeReconnect).some((m) => m.type === "durable_session_command" && m.executionId === freshExec.executionId),
+      true,
+      "delivery signed with the active owner's rotated secret dispatches",
+    );
+
+    // 9. Finding 3 (R4): Trigger-invocation lookup by execution_id uses an index rather than scanning history.
+    const queryPlan = h.db.raw().prepare(
+      "EXPLAIN QUERY PLAN SELECT trigger_id, trigger_issuer_kind, trigger_issuer_id, received_at FROM automation_trigger_invocations WHERE execution_id=? LIMIT 1",
+    ).all(queuedExec.executionId) as Array<{ detail: string }>;
+    assert.ok(
+      queryPlan.some((step) => step.detail.includes("idx_automation_trigger_invocations_execution")),
+      `expected indexed lookup for trigger invocation by execution_id, got: ${JSON.stringify(queryPlan)}`,
+    );
+    assert.equal(
+      queryPlan.some((step) => step.detail.startsWith("SCAN ")),
+      false,
+      `unexpected table scan in query plan: ${JSON.stringify(queryPlan)}`,
+    );
   } finally {
     await h.close();
   }
