@@ -20078,6 +20078,7 @@ export class SessionsService {
     const origin = decision.assistantDelegation ? { kind: "delegation_notice" as const } : undefined;
     if (!runnerSupportsProtocol(this.db.getRunner(child.runnerId)?.protocolVersion, "worktreeRecovery")) {
       const delivered = this.promptWollipogNotice(child.id, text, origin);
+      if (from === "held" && delivered.errorDetails?.code === "session_model_effort_unavailable") return false;
       if (!delivered.ok) {
         this.log.warn(`workflow decision ${decision.occurrenceId} resolution not delivered to ${child.id}: ${delivered.error}`);
       }
@@ -20137,6 +20138,8 @@ export class SessionsService {
       return false;
     }
     if (!delivered.ok) {
+      // An unchanged discovery snapshot is an expected hold, not a fresh failure each sweep.
+      if (from === "held" && delivered.errorDetails?.code === "session_model_effort_unavailable") return false;
       // Rediscovery or an explicit model repair can make this refusal admissible again.
       // Retain the owed answer; all other unstaged admission failures remain terminal.
       if (!staged) this.db.setWorkflowDecisionResume(decision.occurrenceId,

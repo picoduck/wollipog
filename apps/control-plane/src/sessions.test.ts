@@ -27560,6 +27560,8 @@ test("workflow-decision answers preserve Codex configuration and refuse a missin
         agents.find((agent) => agent.id === CODEX_APP_AGENT_ID)!.capabilities!.models = [{ id: "gpt-5-codex", default: true }];
         f.db.updateRunnerAgents(RUNNER_ID, agents, Date.now());
       }
+      const warnings: string[] = [];
+      (f.svc as unknown as { log: { warn: (message: string) => void } }).log.warn = (message) => { warnings.push(message); };
       f.approve(decision.occurrenceId);
       assert.equal(f.db.getSession(f.child.id)!.model, "image-model");
       assert.equal(f.db.getSession(f.child.id)!.effort, "high");
@@ -27567,6 +27569,15 @@ test("workflow-decision answers preserve Codex configuration and refuse a missin
       assert.equal(prompts.length, missing ? 0 : 1);
       if (missing) {
         assert.equal(f.resumeState(decision.occurrenceId), "held");
+        const resumeUpdatedAt = () => (f.db.raw().prepare(
+          "SELECT resume_updated_at AS at FROM workflow_decisions WHERE occurrence_id=?",
+        ).get(decision.occurrenceId) as { at: number }).at;
+        const heldAt = resumeUpdatedAt();
+        const warningCount = warnings.length;
+        f.svc.retryDuePrompts(Date.now() + 1_000);
+        f.svc.retryDuePrompts(Date.now() + 2_000);
+        assert.equal(resumeUpdatedAt(), heldAt, "unchanged refusal does not rewrite the hold");
+        assert.equal(warnings.length, warningCount, "unchanged refusal does not repeat warnings");
         f.db.updateRunnerAgents(RUNNER_ID, runnerMeta().agents, Date.now());
         f.svc.retryDuePrompts();
         assert.equal(resolutions(decision.occurrenceId).length, 1, "rediscovery delivers the owed answer");
