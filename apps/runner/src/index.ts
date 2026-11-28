@@ -1529,6 +1529,9 @@ const sessions: SessionManager = new SessionManager(() => {}, log, store, config
   attestation.instanceId,
 );
 sessions.onProviderAccountCooldown = publishProviderAccountInventory;
+sessions.onTurnCompleted = ({ agentId, driver, context, providerAccountId }) => {
+  if (agentId) subscriptionUsage.noteTurnCompleted(agentId, driver, context, providerAccountId);
+};
 sessions.setDetachedClaudeEnvironment(sessionAgentEnvironment);
 // The same set prepareAntigravityLaunch consults: a configured agent with Antigravity's id gets no
 // Antigravity profile, so a managed worktree refuses it as it does any other ACP agent (#4901).
@@ -3527,11 +3530,14 @@ function handleCommand(msg: ControlPlaneToRunner): void {
         });
         break;
       }
+      const refreshOptions = msg.staleOnly === true
+        ? { staleOnly: true, ...(typeof msg.maxAgeMs === "number" ? { maxAgeMs: msg.maxAgeMs } : {}) }
+        : undefined;
       void (msg.providerAccountId
-        ? subscriptionUsage.refreshAccount(msg.providerAccountId)
+        ? subscriptionUsage.refreshAccount(msg.providerAccountId, refreshOptions)
         : msg.sourceId
-          ? subscriptionUsage.refreshSourceById(msg.sourceId)
-          : subscriptionUsage.refreshAll())
+          ? subscriptionUsage.refreshSourceById(msg.sourceId, refreshOptions)
+          : subscriptionUsage.refreshAll(refreshOptions))
         .then((snapshots) => sendUp({
           type: "subscription_usage_refresh_result",
           requestId: msg.requestId,

@@ -431,7 +431,7 @@ export function UsageView({ tab: routeTab, onSelectTab, onOpenConnections }: {
   const [usersError, setUsersError] = useState<string | null>(null);
   // Budget and History (#3015): open, and whether Change Budget… opened it at the budget field.
   const [budgetHistory, setBudgetHistory] = useState<{ focusBudget: boolean } | null>(null);
-  const subscriptions = useSubscriptionUsage();
+  const subscriptions = useSubscriptionUsage(tab !== "api");
   // §12.5: while the control plane is unreachable the last figures stay, dimmed, under Reconnecting…
   const { offline } = useSnapshotState();
   const navigate = useOptionalNavigate();

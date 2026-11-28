@@ -555,3 +555,97 @@ test("subscription refresh supports Google Antigravity in Refresh All and source
   await app.close();
   db.close();
 });
+
+test("staleOnly subscription refresh skips fresh runners, coalesces concurrent requests, and falls back on pre-v418 runners (#4984)", async () => {
+  const db = ControlPlaneDb.open(":memory:");
+  const now = Date.now();
+  const codexAgent = {
+    id: "codex",
+    name: "Codex",
+    command: "codex",
+    args: [],
+    env: {},
+    driver: "codex-app-server" as const,
+    context: { kind: "native" as const },
+    available: true,
+    codexAppServer: { status: "supported" as const, appServerAvailable: true, transport: "stdio" as const, contractFingerprint: "test" },
+  };
+  const owner = { organizationId: "org_personal", owner: { kind: "user" as const, userId: "operator-user" } };
+  db.registerRunner({
+    runnerId: "fresh-runner", hostname: "fresh-runner", os: "linux", version: "1",
+    agents: [codexAgent], workspaces: [],
+    providerAccounts: [{ id: "work", label: "Work", provider: "codex", authStatus: "authenticated" }],
+  }, now, PROTOCOL_VERSION, owner);
+  db.registerRunner({
+    runnerId: "stale-v418", hostname: "stale-v418", os: "linux", version: "1",
+    agents: [codexAgent], workspaces: [],
+    providerAccounts: [{ id: "work", label: "Work", provider: "codex", authStatus: "authenticated" }],
+  }, now, PROTOCOL_VERSION, owner);
+  db.registerRunner({
+    runnerId: "stale-legacy", hostname: "stale-legacy", os: "linux", version: "1",
+    agents: [codexAgent], workspaces: [],
+    providerAccounts: [{ id: "work", label: "Work", provider: "codex", authStatus: "authenticated" }],
+  }, now, 417, owner);
+
+  const acctSourceId = (runnerId: string) => createHash("sha256")
+    .update(JSON.stringify({ runnerId, provider: "codex", providerAccountId: "work" }))
+    .digest("hex")
+    .slice(0, 32);
+
+  db.upsertSubscriptionUsageSnapshot({
+    sourceId: acctSourceId("fresh-runner"), runnerId: "fresh-runner", agentId: "codex",
+    provider: "codex", providerAccountId: "work", state: "available", fetchedAt: now,
+    buckets: [{ id: "codex:primary", label: "Five-Hour Window", usedPercent: 10, remainingPercent: 90, resetsAt: now + 3_600_000, status: "available" }],
+  }, now);
+  db.upsertSubscriptionUsageSnapshot({
+    sourceId: acctSourceId("stale-v418"), runnerId: "stale-v418", agentId: "codex",
+    provider: "codex", providerAccountId: "work", state: "available", fetchedAt: now - 30_000,
+    // Fresh fetchedAt, but bucket resetsAt has already elapsed!
+    buckets: [{ id: "codex:primary", label: "Five-Hour Window", usedPercent: 100, remainingPercent: 0, resetsAt: now - 1_000, status: "exhausted" }],
+  }, now);
+  db.upsertSubscriptionUsageSnapshot({
+    sourceId: acctSourceId("stale-legacy"), runnerId: "stale-legacy", agentId: "codex",
+    provider: "codex", providerAccountId: "work", state: "available", fetchedAt: now - 20 * 60_000,
+    buckets: [{ id: "codex:primary", label: "Five-Hour Window", usedPercent: 50, remainingPercent: 50, resetsAt: now + 3_600_000, status: "available" }],
+  }, now);
+
+  let releaseRpc!: () => void;
+  const gate = new Promise<void>((resolve) => { releaseRpc = resolve; });
+  const sent: Array<{ runnerId: string; message: ControlPlaneToRunner }> = [];
+  const app = Fastify();
+  registerUsageRoutes(app, db, () => human("operator"), {
+    requestFromRunner: async (runnerId, requestId, message) => {
+      sent.push({ runnerId, message });
+      await gate;
+      return { type: "subscription_usage_refresh_result", requestId, ok: true, snapshots: [] };
+    },
+  });
+
+  // Invalid non-boolean staleOnly is rejected.
+  assert.equal((await app.inject({
+    method: "POST", url: "/api/usage/subscriptions/refresh", payload: { staleOnly: "yes" },
+  })).statusCode, 400);
+
+  // Two concurrent staleOnly requests coalesce per runner and skip fresh-runner entirely.
+  const first = app.inject({ method: "POST", url: "/api/usage/subscriptions/refresh", payload: { staleOnly: true } });
+  const second = app.inject({ method: "POST", url: "/api/usage/subscriptions/refresh", payload: { staleOnly: true } });
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  releaseRpc();
+  const [r1, r2] = await Promise.all([first, second]);
+  assert.equal(r1.statusCode, 200);
+  assert.equal(r2.statusCode, 200);
+
+  assert.equal(sent.length, 2, "concurrent calls coalesce into one RPC per stale runner and skip fresh-runner");
+  const v418Call = sent.find((item) => item.runnerId === "stale-v418");
+  assert.ok(v418Call && v418Call.message.type === "refresh_subscription_usage");
+  assert.equal(v418Call.message.staleOnly, true);
+  assert.equal(typeof v418Call.message.maxAgeMs, "number");
+
+  const legacyCall = sent.find((item) => item.runnerId === "stale-legacy");
+  assert.ok(legacyCall && legacyCall.message.type === "refresh_subscription_usage");
+  assert.equal(legacyCall.message.staleOnly, undefined, "pre-v418 runner falls back to targeted account refresh");
+  assert.equal(legacyCall.message.providerAccountId, "work");
+
+  await app.close();
+  db.close();
+});

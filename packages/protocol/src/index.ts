@@ -470,6 +470,8 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
   claudeSubscriptionUsageRefresh: 342,
   /** v413 (Refs #4922): Google Antigravity subscription usage snapshots and source-targeted refresh. */
   antigravitySubscriptionUsage: 413,
+  /** v418 (Refs #4984): Stale-only automatic subscription usage refresh with per-source backoff. */
+  subscriptionUsageAutoRefresh: 418,
   /** The native Antigravity profile can arm a merge and prove its exact merged head. */
   antigravityMergeReconciliation: 416,
   managedBackgroundDelivery: 82,
@@ -11441,6 +11443,45 @@ export interface RefreshSubscriptionUsageMessage {
   providerAccountId?: string;
   /** Protocol v413: opaque source coordinate for providers without multi-account providerAccountId. */
   sourceId?: string;
+  /** Protocol v418: probe only stale or reset-elapsed sources and respect per-source automatic backoff. */
+  staleOnly?: boolean;
+  /** Protocol v418: soft freshness ceiling in milliseconds for staleOnly refreshes. */
+  maxAgeMs?: number;
+}
+
+/** Soft freshness window for automatic stale-while-revalidate subscription usage refreshes. */
+export const SUBSCRIPTION_USAGE_AUTO_REFRESH_MAX_AGE_MS = 5 * 60_000;
+
+/** True when any recorded usage window's reset time has already elapsed. */
+export function subscriptionUsageBucketResetElapsed(
+  buckets: readonly Pick<SubscriptionUsageBucket, "resetsAt">[],
+  now: number,
+): boolean {
+  return buckets.some((bucket) => bucket.resetsAt !== undefined && bucket.resetsAt <= now);
+}
+
+/** True when an online, refreshable subscription usage source is past its soft freshness window
+ * or has a usage bucket whose reset time has already elapsed. */
+export function subscriptionUsageSourceNeedsRefresh(
+  source: Pick<
+    SubscriptionUsageSourceView,
+    "runnerStatus" | "state" | "freshness" | "fetchedAt" | "buckets" | "refreshable" | "provider" | "providerAccountId"
+  >,
+  now: number,
+  maxAgeMs = SUBSCRIPTION_USAGE_AUTO_REFRESH_MAX_AGE_MS,
+): boolean {
+  if (source.runnerStatus !== "online") return false;
+  if (source.state === "unauthenticated" || source.state === "unsupported" || source.state === "not_applicable") {
+    return false;
+  }
+  const canRefresh = source.refreshable ?? (source.provider === "codex" && Boolean(source.providerAccountId));
+  if (!canRefresh) return false;
+  if (source.state !== "available" || source.buckets.length === 0) {
+    return source.freshness === "stale" || now - source.fetchedAt >= maxAgeMs;
+  }
+  return source.freshness === "stale" ||
+    now - source.fetchedAt >= maxAgeMs ||
+    subscriptionUsageBucketResetElapsed(source.buckets, now);
 }
 
 export interface SessionNamingPromptMessage {

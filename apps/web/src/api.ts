@@ -436,10 +436,18 @@ export function createApiClient(transport: ApiTransport) {
   refreshUsagePricing: () => req<{ pricing: UsagePricingStatus }>("/api/usage/pricing/refresh", { method: "POST" }),
   subscriptionUsage: () => req<SubscriptionUsageResponse>("/api/usage/subscriptions"),
 
-  refreshSubscriptionUsage: (target?: { runnerId: string; providerAccountId: string } | { runnerId: string; sourceId: string }) => req<SubscriptionUsageResponse>("/api/usage/subscriptions/refresh", {
-    method: "POST",
-    body: target ? JSON.stringify(target) : undefined,
-  }),
+  refreshSubscriptionUsage: (
+    target?: { runnerId: string; providerAccountId: string } | { runnerId: string; sourceId: string },
+    options?: { staleOnly?: boolean },
+  ) => {
+    const payload = target || options?.staleOnly !== undefined
+      ? { ...(target ?? {}), ...(options?.staleOnly !== undefined ? { staleOnly: options.staleOnly } : {}) }
+      : undefined;
+    return req<SubscriptionUsageResponse>("/api/usage/subscriptions/refresh", {
+      method: "POST",
+      body: payload ? JSON.stringify(payload) : undefined,
+    });
+  },
 
   usageDailyBudget: () => req<{ dailyBudget: UsageDailyBudgetPolicy }>("/api/usage/daily-budget"),
   updateUsageDailyBudget: (perUserUsd: number | null) =>

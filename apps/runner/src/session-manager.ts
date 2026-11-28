@@ -1879,6 +1879,13 @@ export class SessionManager {
    * but keep a distinct lane so neither operation can accidentally consume the other's target. */
   /** Tells the control plane an account's selection cooldown changed (#4353). */
   onProviderAccountCooldown: (() => void) | undefined;
+  /** Called after a provider turn settles so non-streaming providers can refresh usage (#4984). */
+  onTurnCompleted: ((info: {
+    agentId?: string;
+    driver: AgentDriverKind;
+    context: AgentContext;
+    providerAccountId?: string;
+  }) => void) | undefined;
   private readonly providerAccountSwitches = new Map<string, {
     entry: ActiveSession;
     promise: Promise<void>;
@@ -15098,6 +15105,7 @@ export class SessionManager {
           this.failQueuedPrompt(next, `session queue drain failed: ${errText(error)}`, "INVALID_COMMAND");
           throw error;
         } finally {
+          const completedProviderTurn = entry.providerPromptSubmitted === true;
           // This is the universal manager-side turn boundary. Individual prompt/command paths
           // settle earlier when they need to classify Interrupted, but a pre-provider resolver or
           // checkpoint failure can return before those sites. Never leave its accepted Stop Turn
@@ -15117,6 +15125,17 @@ export class SessionManager {
           entry.activeTurnId = undefined;
           entry.activeTurnConfig = undefined;
           entry.activeTurnSupersededByProviderWakeup = false;
+          if (completedProviderTurn) {
+            const completedMeta = this.store.readMeta(sessionId);
+            if (completedMeta) {
+              this.onTurnCompleted?.({
+                agentId: completedMeta.agentId ?? undefined,
+                driver: completedMeta.driver,
+                context: completedMeta.context,
+                providerAccountId: completedMeta.providerAccountId,
+              });
+            }
+          }
         }
         if (entry.pendingProviderAccountSwitch || this.requestRetiredWorktreeRebind(sessionId, entry) ||
             this.projectMemoryChanged(sessionId, entry)) break;
