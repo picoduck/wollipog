@@ -14945,6 +14945,10 @@ test("Codex continuation refuses a missing configured model without substituting
   assert.equal(db.getSession(id)!.status, "idle");
   assert.equal(sentPromptCommands(hub).length, 0);
 
+  const guardrailChange = svc.setConfig(id, { maxToolCalls: 4 });
+  assert.equal(guardrailChange.status, 200);
+  assert.equal(db.getSession(id)!.model, "image-model", "guardrail edits cannot substitute a model either");
+
   // A supported, explicit change can repair the session after rediscovery narrows the catalog.
   assert.ok(svc.setConfig(id, { model: "gpt-5-codex", effort: "high" }).ok);
   assert.ok(svc.prompt(id, "continue after explicit repair").ok);
@@ -27538,8 +27542,13 @@ function worktreeRecoveryCampaign(protocolVersion = PROTOCOL_VERSION) {
 }
 
 test("workflow-decision answers preserve Codex configuration and refuse a missing model (#4989)", () => {
-  for (const missing of [false, true]) {
-    const f = worktreeRecoveryCampaign();
+  for (const [protocol, missing] of [[PROTOCOL_VERSION, false], [PROTOCOL_VERSION, true], [160, true]] as const) {
+    const f = worktreeRecoveryCampaign(protocol);
+    const resolutions = (occurrenceId: string) => [
+      ...f.resolutionPrompts(occurrenceId),
+      ...f.hub.sentOfType("prompt_session").filter((message) => message.sessionId === f.child.id &&
+        message.text.includes(`[Wollipog Workflow Decision — ${occurrenceId}]`)),
+    ];
     try {
       f.db.raw().prepare("UPDATE sessions SET driver='codex-app-server', agent_id=? WHERE id=?")
         .run(CODEX_APP_AGENT_ID, f.child.id);
@@ -27554,10 +27563,21 @@ test("workflow-decision answers preserve Codex configuration and refuse a missin
       f.approve(decision.occurrenceId);
       assert.equal(f.db.getSession(f.child.id)!.model, "image-model");
       assert.equal(f.db.getSession(f.child.id)!.effort, "high");
-      const prompts = f.resolutionPrompts(decision.occurrenceId);
+      const prompts = resolutions(decision.occurrenceId);
       assert.equal(prompts.length, missing ? 0 : 1);
+      if (missing) {
+        assert.equal(f.resumeState(decision.occurrenceId), "held");
+        f.db.updateRunnerAgents(RUNNER_ID, runnerMeta().agents, Date.now());
+        f.svc.retryDuePrompts();
+        assert.equal(resolutions(decision.occurrenceId).length, 1, "rediscovery delivers the owed answer");
+        f.svc.retryDuePrompts();
+        assert.equal(resolutions(decision.occurrenceId).length, 1, "recovery stages the answer only once");
+      }
       if (!missing) {
-        const command = prompts[0]!.command;
+        const message = prompts[0]!;
+        assert.equal(message.type, "durable_session_command");
+        if (message.type !== "durable_session_command") throw new Error("expected durable continuation");
+        const command = message.command;
         assert.equal(command.type, "prompt_session");
         if (command.type === "prompt_session") assert.deepEqual(command.config,
           { model: "image-model", effort: "high" });

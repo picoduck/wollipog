@@ -2109,6 +2109,22 @@ export function capabilityConfigError(
   return null;
 }
 
+/** A persisted Codex selection must not be healed through creation-default resolution. */
+function codexConfiguredModelEffortError(
+  config: Pick<SessionConfig, "model" | "effort">,
+  capabilities: AgentCapabilities | undefined,
+  driver: AgentDriverKind,
+): string | null {
+  if (driver !== "codex-app-server") return null;
+  if (config.model && !capabilities?.models.length) {
+    return `Cannot validate model ${JSON.stringify(config.model)}: no model capabilities are available. Rediscover the runner before continuing.`;
+  }
+  const error = capabilityConfigError(config, capabilities);
+  return error
+    ? `${error} (configured model ${JSON.stringify(config.model)}). Rediscover the runner or explicitly choose a supported configuration.`
+    : null;
+}
+
 /** A CLI update can legitimately narrow discovery after a session was persisted. Explicit new
  * values are rejected above, but stale Claude values are healed so old sessions remain usable. */
 export function normalizeClaudePersistedConfig(
@@ -7028,19 +7044,14 @@ export class SessionsService {
           if (last?.payload !== JSON.stringify(payload)) {
             this.hub.sessionEvent(this.db.appendEvent(sessionId, payload, Date.now()));
           }
-          return fail(message, 409);
+          return { ...fail<PromptAdmissionView>(message, 409), errorDetails: { code: "session_model_effort_unavailable" } };
         };
         const turnConfig = {
           model: effectiveConfig?.model ?? session.model ?? undefined,
           effort: effectiveConfig?.effort ?? (effectiveConfig?.model ? undefined : session.effort ?? undefined),
         };
-        if (turnConfig.model && !agentCapabilities?.models.length) {
-          return refuseTurnConfig(`Cannot validate model ${JSON.stringify(turnConfig.model)}: no model capabilities are available. Rediscover the runner before continuing.`);
-        }
-        const turnConfigError = capabilityConfigError(turnConfig, agentCapabilities);
-        if (turnConfigError) {
-          return refuseTurnConfig(`${turnConfigError} (configured model ${JSON.stringify(turnConfig.model)}). Rediscover the runner or explicitly choose a supported configuration.`);
-        }
+        const turnConfigError = codexConfiguredModelEffortError(turnConfig, agentCapabilities, session.driver);
+        if (turnConfigError) return refuseTurnConfig(turnConfigError);
       }
       const resolved = resolveEffectiveModelEffort({
         model: resolvedEffectiveConfig?.model ?? session.model ?? undefined,
@@ -8074,12 +8085,19 @@ export class SessionsService {
       }, agentCapabilities);
       if (serviceTierError) return fail(serviceTierError, 409);
     }
-    const resolvedModelEffort = resolveEffectiveModelEffort({
-      model: config.model ?? session.model ?? undefined,
-      effort: config.effort ?? (config.model ? undefined : session.effort ?? undefined),
-    }, agentCapabilities, session.driver);
-    if (resolvedModelEffort.error) return fail(resolvedModelEffort.error, 409);
-    if (resolvedModelEffort.value) config = { ...config, ...resolvedModelEffort.value };
+    // Guardrail/permission edits do not request a new model or effort. In particular,
+    // allow owners to arm budgets even when model discovery is stale, without healing the pair.
+    if (session.driver !== "codex-app-server" || config.model !== undefined || config.effort !== undefined) {
+      const pair = {
+        model: config.model ?? session.model ?? undefined,
+        effort: config.effort ?? (config.model ? undefined : session.effort ?? undefined),
+      };
+      const configuredPairError = codexConfiguredModelEffortError(pair, agentCapabilities, session.driver);
+      if (configuredPairError) return fail(configuredPairError, 409);
+      const resolvedModelEffort = resolveEffectiveModelEffort(pair, agentCapabilities, session.driver);
+      if (resolvedModelEffort.error) return fail(resolvedModelEffort.error, 409);
+      if (resolvedModelEffort.value) config = { ...config, ...resolvedModelEffort.value };
+    }
     const supportsServiceTiers = runnerSupportsProtocol(
       this.db.getRunner(session.runnerId)?.protocolVersion,
       "codexServiceTiers",
@@ -20063,6 +20081,10 @@ export class SessionsService {
       if (!delivered.ok) {
         this.log.warn(`workflow decision ${decision.occurrenceId} resolution not delivered to ${child.id}: ${delivered.error}`);
       }
+      if (delivered.errorDetails?.code === "session_model_effort_unavailable") {
+        this.db.setWorkflowDecisionResume(decision.occurrenceId, "held", null, now);
+        return false;
+      }
       // A resume held under a newer runner is settled here either way: the ordinary prompt has no
       // receipt to follow, and leaving it held would send it again on every sweep.
       if (from !== null) {
@@ -20115,7 +20137,10 @@ export class SessionsService {
       return false;
     }
     if (!delivered.ok) {
-      if (!staged) this.db.setWorkflowDecisionResume(decision.occurrenceId, "failed", null, now);
+      // Rediscovery or an explicit model repair can make this refusal admissible again.
+      // Retain the owed answer; all other unstaged admission failures remain terminal.
+      if (!staged) this.db.setWorkflowDecisionResume(decision.occurrenceId,
+        delivered.errorDetails?.code === "session_model_effort_unavailable" ? "held" : "failed", null, now);
       this.log.warn(`workflow decision ${decision.occurrenceId} resolution not delivered to ${child.id}: ${delivered.error}`);
     }
     return delivered.ok;
