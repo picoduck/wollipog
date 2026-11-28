@@ -407,3 +407,112 @@ test("visible polling discovers a reconnected offline runner and an initially em
     domWindow.clearInterval = realClearInterval;
   }
 });
+
+test("unmapped lockdown-capable Claude source triggers staleOnly sweep while keeping Refresh Account hidden (#4984)", async () => {
+  setVisibility("visible");
+  const now = Date.now();
+  const unmappedClaude = makeSource({
+    agentId: "claude",
+    agentName: "Claude Code",
+    provider: "claude",
+    plan: "max",
+    refreshable: false,
+    autoRefreshable: true,
+    freshness: "stale",
+    fetchedAt: now - 20 * 60_000,
+    buckets: [{ id: "claude:five_hour", label: "Five-Hour Window", usedPercent: 50, remainingPercent: 50, status: "available" }],
+  });
+  const calls: Array<{ target: unknown; options: unknown }> = [];
+  const view = await mountUsage({
+    subscriptionUsage: async () => makeResponse([unmappedClaude]),
+    refreshSubscriptionUsage: async (target, options) => {
+      calls.push({ target, options });
+      return makeResponse([{ ...unmappedClaude, freshness: "fresh", fetchedAt: now }]);
+    },
+  });
+  try {
+    assert.deepEqual(calls, [{ target: undefined, options: { staleOnly: true } }]);
+    assert.equal(view.container.querySelector("button[aria-label='Refresh Account']"), null);
+  } finally {
+    await view.unmount();
+  }
+});
+
+test("a deferred visible polling GET does not trigger a probe after switching to API Usage until returning (#4984)", async () => {
+  setVisibility("visible");
+  const realDateNow = Date.now;
+  const realSetInterval = domWindow.setInterval.bind(domWindow);
+  const realClearInterval = domWindow.clearInterval.bind(domWindow);
+  let clock = 1_800_000_200_000;
+  const intervalCallbacks: Array<() => void> = [];
+  Date.now = () => clock;
+  domWindow.setInterval = ((cb: () => void) => {
+    intervalCallbacks.push(cb);
+    return intervalCallbacks.length as unknown as ReturnType<typeof setInterval>;
+  }) as typeof domWindow.setInterval;
+  domWindow.clearInterval = (() => undefined) as typeof domWindow.clearInterval;
+
+  try {
+    let getCount = 0;
+    let resolveDeferredGet!: (res: SubscriptionUsageResponse) => void;
+    const postCalls: Array<{ target: unknown; options: unknown }> = [];
+    const view = await mountUsage({
+      subscriptionUsage: () => {
+        getCount += 1;
+        if (getCount === 1) return Promise.resolve(makeResponse([makeSource({ fetchedAt: clock })]));
+        return new Promise((resolve) => { resolveDeferredGet = resolve; });
+      },
+      refreshSubscriptionUsage: async (target, options) => {
+        postCalls.push({ target, options });
+        return makeResponse([makeSource({ fetchedAt: clock })]);
+      },
+    });
+    try {
+      assert.deepEqual(postCalls, []);
+      // Trigger a visible polling tick (starts deferred GET #2).
+      clock += SUBSCRIPTION_USAGE_AUTO_REFRESH_MAX_AGE_MS + 10_000;
+      await act(async () => {
+        for (const cb of intervalCallbacks) cb();
+        await Promise.resolve();
+      });
+      assert.equal(getCount, 2);
+
+      // Switch to API Usage tab while GET #2 is still in flight.
+      const apiTab = [...view.container.querySelectorAll("[role='tab']")]
+        .find((el) => el.textContent?.includes("API Usage")) as HTMLElement;
+      await act(async () => {
+        apiTab.click();
+        await Promise.resolve();
+      });
+
+      // Now resolve GET #2 with a stale online source: must NOT fire a refresh POST while inactive.
+      await act(async () => {
+        resolveDeferredGet(makeResponse([makeSource({
+          freshness: "stale",
+          fetchedAt: clock - SUBSCRIPTION_USAGE_AUTO_REFRESH_MAX_AGE_MS - 60_000,
+        })]));
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      assert.deepEqual(postCalls, [], "no staleOnly POST fires while on API Usage tab");
+
+      // Switching back to Subscriptions triggers the staleOnly refresh.
+      const subTab = [...view.container.querySelectorAll("[role='tab']")]
+        .find((el) => el.textContent?.includes("Subscriptions")) as HTMLElement;
+      await act(async () => {
+        subTab.click();
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      assert.deepEqual(postCalls, [{ target: undefined, options: { staleOnly: true } }]);
+    } finally {
+      await view.unmount();
+    }
+  } finally {
+    Date.now = realDateNow;
+    domWindow.setInterval = realSetInterval;
+    domWindow.clearInterval = realClearInterval;
+  }
+});

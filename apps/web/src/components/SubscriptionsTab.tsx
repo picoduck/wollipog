@@ -103,6 +103,8 @@ export function useSubscriptionUsage(active = true) {
   const loadInFlight = useRef(false);
   const syncInFlight = useRef(false);
   const manualRefreshSeq = useRef(0);
+  const activeRef = useRef(active);
+  activeRef.current = active;
   const mounted = useRef(true);
   const dataRef = useRef<SubscriptionUsageResponse | null>(null);
   dataRef.current = data;
@@ -136,7 +138,7 @@ export function useSubscriptionUsage(active = true) {
   }, [load]);
 
   const refreshStale = useCallback(async () => {
-    if (inFlight.current || autoInFlight.current) return;
+    if (!activeRef.current || inFlight.current || autoInFlight.current) return;
     if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
     const current = dataRef.current;
     if (!current || current.sources.length === 0) return;
@@ -171,7 +173,7 @@ export function useSubscriptionUsage(active = true) {
   /** Quietly re-reads cached control-plane snapshots to discover reconnected runners, new accounts,
    * or live session updates, then probes stale/reset-elapsed sources if any remain. */
   const pollVisible = useCallback(async () => {
-    if (inFlight.current || loadInFlight.current || syncInFlight.current || autoInFlight.current) return;
+    if (!activeRef.current || inFlight.current || loadInFlight.current || syncInFlight.current || autoInFlight.current) return;
     if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
     const startedManualSeq = manualRefreshSeq.current;
     syncInFlight.current = true;
@@ -188,7 +190,7 @@ export function useSubscriptionUsage(active = true) {
     } finally {
       syncInFlight.current = false;
     }
-    if (!mounted.current || manualRefreshSeq.current !== startedManualSeq) return;
+    if (!mounted.current || !activeRef.current || manualRefreshSeq.current !== startedManualSeq) return;
     await refreshStale();
   }, [api, refreshStale]);
 

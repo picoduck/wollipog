@@ -17928,6 +17928,17 @@ export class ControlPlaneDb {
               detail: projectedBase.detail ?? displayAgent.unavailableReason ?? `${displayAgent.name} is not available on this runner.`,
             }
           : projectedBase;
+        const refreshable = provider === "antigravity"
+          ? runnerSupportsProtocol(runner.protocolVersion, "antigravitySubscriptionUsage") &&
+            antigravityUsageProbeable(displayAgent)
+          : Boolean(account) && (provider === "codex" ||
+            (runnerSupportsProtocol(runner.protocolVersion, "claudeSubscriptionUsageRefresh") &&
+              claudeUsageProbeable(displayAgent)));
+        const sweepRefreshable = refreshable || (!account && (
+          (provider === "codex" && runnerSupportsProtocol(runner.protocolVersion, "subscriptionUsage")) ||
+          (provider === "claude" && runnerSupportsProtocol(runner.protocolVersion, "claudeSubscriptionUsageRefresh") &&
+            claudeUsageProbeable(displayAgent))
+        ));
         sources.push({
           ...projected,
           ...(subscriptionIdentity === undefined ? {} : {
@@ -17942,12 +17953,8 @@ export class ControlPlaneDb {
           freshness: runner.status === "offline" || now - fetchedAt > staleAfterMs ? "stale" : "fresh",
           // Refresh Account targets a provider account for Codex/Claude, or the opaque sourceId
           // for Antigravity's runner-shared Google sign-in (v413).
-          refreshable: provider === "antigravity"
-            ? runnerSupportsProtocol(runner.protocolVersion, "antigravitySubscriptionUsage") &&
-              antigravityUsageProbeable(displayAgent)
-            : Boolean(account) && (provider === "codex" ||
-              (runnerSupportsProtocol(runner.protocolVersion, "claudeSubscriptionUsageRefresh") &&
-                claudeUsageProbeable(displayAgent))),
+          refreshable,
+          ...(sweepRefreshable && !refreshable ? { autoRefreshable: true } : {}),
         });
       }
     }

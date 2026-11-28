@@ -7578,6 +7578,11 @@ export interface SubscriptionUsageSourceView extends Omit<SubscriptionUsageSnaps
    * runner can read its provider on request. Absent from an older control plane, where only a Codex
    * account could be. */
   refreshable?: boolean;
+  /** Protocol v418: true when an online runner can probe this source in a stale-only sweep even
+   * without a per-account Refresh Account target (such as unmapped legacy Codex or lockdown-capable
+   * Claude installations). Absent when `refreshable` already captures eligibility or the source is
+   * not sweep-probeable. */
+  autoRefreshable?: boolean;
 }
 
 export interface SubscriptionUsageResponse {
@@ -11465,7 +11470,7 @@ export function subscriptionUsageBucketResetElapsed(
 export function subscriptionUsageSourceNeedsRefresh(
   source: Pick<
     SubscriptionUsageSourceView,
-    "runnerStatus" | "state" | "freshness" | "fetchedAt" | "buckets" | "refreshable" | "provider" | "providerAccountId"
+    "runnerStatus" | "state" | "freshness" | "fetchedAt" | "buckets" | "refreshable" | "autoRefreshable" | "provider" | "providerAccountId"
   >,
   now: number,
   maxAgeMs = SUBSCRIPTION_USAGE_AUTO_REFRESH_MAX_AGE_MS,
@@ -11478,6 +11483,7 @@ export function subscriptionUsageSourceNeedsRefresh(
   const canRefresh = options?.targeted
     ? (source.refreshable ?? (source.provider === "codex" && Boolean(source.providerAccountId)))
     : (source.refreshable === true ||
+      source.autoRefreshable === true ||
       (source.refreshable === undefined && source.provider === "codex") ||
       (source.provider === "codex" && !source.providerAccountId));
   if (!canRefresh) return false;

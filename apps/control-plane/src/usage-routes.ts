@@ -254,26 +254,16 @@ export function registerUsageRoutes(
       if (target.provider === "claude" && target.refreshable) targetBudgets = CLAUDE_PROBE_BUDGETS;
       else if (target.provider === "antigravity" && target.refreshable) targetBudgets = ANTIGRAVITY_PROBE_BUDGETS;
     }
-    const allRunners = db.listRunnersForPrincipal(principal);
-    const runnerById = new Map(allRunners.map((runner) => [runner.runnerId, runner]));
     const staleSourcesByRunner = new Map<string, typeof visibleSources>();
     if (staleOnly && !targeted) {
       for (const source of visibleSources) {
-        const runner = runnerById.get(source.runnerId);
-        // Unmapped legacy Claude installations have refreshable=false (no per-account button), but
-        // v418+ runners can still probe them in a stale-only sweep when Claude lockdown is available.
-        const unmappedProbeableClaude = source.provider === "claude" && !source.providerAccountId &&
-          runner !== undefined &&
-          runnerSupportsProtocol(runner.protocolVersion, "claudeSubscriptionUsageRefresh") &&
-          runner.agents.some((agent) => agent.id === source.agentId && claudeUsageProbeable(agent));
-        const candidate = unmappedProbeableClaude ? { ...source, refreshable: true } : source;
-        if (!subscriptionUsageSourceNeedsRefresh(candidate, now, SUBSCRIPTION_USAGE_AUTO_REFRESH_MAX_AGE_MS)) continue;
+        if (!subscriptionUsageSourceNeedsRefresh(source, now, SUBSCRIPTION_USAGE_AUTO_REFRESH_MAX_AGE_MS)) continue;
         const list = staleSourcesByRunner.get(source.runnerId) ?? [];
         list.push(source);
         staleSourcesByRunner.set(source.runnerId, list);
       }
     }
-    const runners = allRunners.filter((runner) =>
+    const runners = db.listRunnersForPrincipal(principal).filter((runner) =>
       runner.status === "online" &&
       (!targeted || runner.runnerId === body!.runnerId) &&
       (!staleOnly || targeted || staleSourcesByRunner.has(runner.runnerId)) &&

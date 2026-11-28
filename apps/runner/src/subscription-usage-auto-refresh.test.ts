@@ -274,6 +274,7 @@ test("staleOnly skips unauthenticated/not_applicable sources, joins concurrent R
     providerAccounts: () => [
       { id: "acct-stale-1", label: "Work 1", provider: "codex", authStatus: "authenticated" },
       { id: "acct-stale-2", label: "Work 2", provider: "codex", authStatus: "authenticated" },
+      { id: "acct-stale-3", label: "Work 3", provider: "codex", authStatus: "authenticated" },
       { id: "acct-fresh", label: "Fresh", provider: "codex", authStatus: "authenticated" },
       { id: "acct-api", label: "API", provider: "codex", authStatus: "authenticated" },
       { id: "acct-unauth", label: "Signed Out", provider: "codex", authStatus: "unauthenticated" },
@@ -303,9 +304,9 @@ test("staleOnly skips unauthenticated/not_applicable sources, joins concurrent R
     },
   });
 
-  // Initial manual refresh populates acct-stale-1, acct-stale-2, acct-fresh, and records not_applicable/unauthenticated.
+  // Initial manual refresh populates stale accounts, acct-fresh, and records not_applicable/unauthenticated.
   await manager.refreshAll();
-  assert.deepEqual(probedAccounts, ["acct-stale-1", "acct-stale-2", "acct-fresh"]);
+  assert.deepEqual(probedAccounts, ["acct-stale-1", "acct-stale-2", "acct-stale-3", "acct-fresh"]);
   assert.equal(manager.inventory().find((s) => s.providerAccountId === "acct-api")?.state, "not_applicable");
   assert.equal(manager.inventory().find((s) => s.providerAccountId === "acct-unauth")?.state, "unauthenticated");
 
@@ -342,9 +343,93 @@ test("staleOnly skips unauthenticated/not_applicable sources, joins concurrent R
     42,
     "Refresh Account returns the newly probed reading after joining the active probe",
   );
-  // acct-stale-1 & acct-stale-2 were probed once by staleSweep and NOT re-probed by manualAll;
-  // manualAll still covered acct-fresh which staleSweep skipped!
-  assert.deepEqual(probedAccounts, ["acct-stale-1", "acct-stale-2", "acct-fresh"]);
+  // acct-stale-1..3 were probed once by staleSweep (>15s elapsed between acct-stale-1 completion and
+  // sweep end) and NOT re-probed by manualAll; manualAll still covered acct-fresh which staleSweep skipped!
+  assert.deepEqual(probedAccounts, ["acct-stale-1", "acct-stale-2", "acct-stale-3", "acct-fresh"]);
+  manager.shutdown();
+});
+
+test("joining an in-flight Antigravity probe retries against a newly committed launch target (#4984)", async () => {
+  let clock = 50_000_000;
+  let currentCommand = "/opt/agy-a/agy";
+  let releaseTargetA!: () => void;
+  const targetAGate = new Promise<void>((resolve) => { releaseTargetA = resolve; });
+  const probedCommands: string[] = [];
+
+  const manager = new SubscriptionUsageManager({
+    runnerId: "runner-1",
+    agents: () => [{ ...antigravityAgent(), command: currentCommand }],
+    antigravityLaunchTarget: () => ({ command: currentCommand, version: "1.5.14" }),
+    resolveEnv: () => ({}),
+    authorizeProbe: () => ({ cwd: process.cwd() }),
+    publish: () => {},
+    now: () => clock,
+    probeAntigravity: async ({ command }) => {
+      probedCommands.push(command);
+      if (command === "/opt/agy-a/agy") {
+        await targetAGate;
+        return {
+          state: "available",
+          buckets: [{ id: "gemini:five_hour", label: "Gemini Models — Five-Hour Window", usedPercent: 90, remainingPercent: 10, status: "available" }],
+        };
+      }
+      return {
+        state: "available",
+        buckets: [{ id: "gemini:five_hour", label: "Gemini Models — Five-Hour Window", usedPercent: 12, remainingPercent: 88, status: "available" }],
+      };
+    },
+  });
+
+  const first = manager.refreshAntigravitySources();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+
+  // Commit launch target B without calling selectionChanged(); syncSources() bumps sourceGeneration.
+  currentCommand = "/opt/agy-b/agy";
+  manager.syncSources();
+  const second = manager.refreshAntigravitySources();
+  releaseTargetA();
+  const [, secondInventory] = await Promise.all([first, second]);
+
+  assert.deepEqual(probedCommands, ["/opt/agy-a/agy", "/opt/agy-b/agy"]);
+  assert.equal(secondInventory[0]?.buckets[0]?.usedPercent, 12, "second refresh returns target B's reading");
+  manager.shutdown();
+});
+
+test("manual Refresh All probes a replacement installation when selectionChanged invalidates an in-flight stale sweep (#4984)", async () => {
+  let clock = 60_000_000;
+  let activeInstall = "codex-old";
+  let releaseOld!: () => void;
+  const oldGate = new Promise<void>((resolve) => { releaseOld = resolve; });
+  const probedCommands: string[] = [];
+
+  const manager = new SubscriptionUsageManager({
+    runnerId: "runner-1",
+    agents: () => [{ ...codexAgent(activeInstall), command: activeInstall }],
+    providerAccounts: () => [{ id: "work", label: "Work", provider: "codex", authStatus: "authenticated" }],
+    resolveEnv: () => ({}),
+    authorizeProbe: () => ({ cwd: process.cwd() }),
+    publish: () => {},
+    now: () => clock,
+    probeCodex: async (agent) => {
+      probedCommands.push(agent.command);
+      if (agent.command === "codex-old") {
+        await oldGate;
+        return { state: "available", plan: "pro", rateLimits: { limitId: "codex", primary: { usedPercent: 95 } } };
+      }
+      return { state: "available", plan: "pro", rateLimits: { limitId: "codex", primary: { usedPercent: 18 } } };
+    },
+  });
+
+  const staleSweep = manager.refreshAll({ staleOnly: true });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  const manualAll = manager.refreshAll();
+  activeInstall = "codex-new";
+  manager.selectionChanged();
+  releaseOld();
+  const [, manualInventory] = await Promise.all([staleSweep, manualAll]);
+
+  assert.deepEqual(probedCommands, ["codex-old", "codex-new"]);
+  assert.equal(manualInventory[0]?.buckets[0]?.usedPercent, 18, "Refresh All probes replacement installation after invalidation");
   manager.shutdown();
 });
 

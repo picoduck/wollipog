@@ -1078,10 +1078,14 @@ export class SubscriptionUsageManager {
   private readonly identities = new Map<string, string>();
   private readonly lastIdentityReadAt = new Map<string, number>();
   private identityRefresh: Promise<void> = Promise.resolve();
-  private readonly activeSourceProbes = new Map<string, { selectionGeneration: number; promise: Promise<void> }>();
+  private readonly activeSourceProbes = new Map<string, {
+    selectionGeneration: number;
+    sourceGeneration: number;
+    promise: Promise<void>;
+  }>();
   private refreshPromise: Promise<SubscriptionUsageSnapshot[]> | null = null;
   private staleRefreshPromise: Promise<SubscriptionUsageSnapshot[]> | null = null;
-  private staleRefreshProbed: Set<string> | null = null;
+  private staleRefreshState: { probed: Set<string>; selectionGeneration: number } | null = null;
   private shuttingDown = false;
   private selectionGeneration = 0;
 
@@ -1700,22 +1704,27 @@ export class SubscriptionUsageManager {
     if (this.refreshPromise) return this.refreshPromise;
     if (options?.staleOnly) {
       if (this.staleRefreshPromise) return this.staleRefreshPromise;
-      const probed = new Set<string>();
-      this.staleRefreshProbed = probed;
-      this.staleRefreshPromise = this.refreshAllNow(options, undefined, probed).finally(() => {
+      const state = { probed: new Set<string>(), selectionGeneration: this.selectionGeneration };
+      this.staleRefreshState = state;
+      this.staleRefreshPromise = this.refreshAllNow(options, undefined, state.probed).finally(() => {
         this.staleRefreshPromise = null;
-        if (this.staleRefreshProbed === probed) this.staleRefreshProbed = null;
+        if (this.staleRefreshState === state) this.staleRefreshState = null;
       });
       return this.staleRefreshPromise;
     }
     const pendingStale = this.staleRefreshPromise;
-    const pendingStaleProbed = this.staleRefreshProbed;
+    const pendingStaleState = this.staleRefreshState;
     this.refreshPromise = (async () => {
       if (pendingStale) await pendingStale.catch(() => undefined);
       if (this.shuttingDown) throw new Error("subscription usage manager is shutting down");
-      // Skip sources the just-finished stale-only sweep already probed so manual Refresh All
-      // finishes within its RPC deadline while still probing every source the sweep skipped.
-      return this.refreshAllNow(options, pendingStaleProbed ?? undefined);
+      // Skip sources the just-finished stale-only sweep validly probed under the current selection
+      // so manual Refresh All finishes within its RPC deadline while still probing skipped or
+      // invalidated sources.
+      const skipSourceIds = pendingStaleState &&
+        pendingStaleState.selectionGeneration === this.selectionGeneration
+        ? pendingStaleState.probed
+        : undefined;
+      return this.refreshAllNow(options, skipSourceIds);
     })().finally(() => {
       this.refreshPromise = null;
     });
@@ -1788,11 +1797,18 @@ export class SubscriptionUsageManager {
   ): Promise<void> {
     if (!this.probed(source)) return;
     while (true) {
+      const sourceGen = this.sourceGeneration.get(source.sourceId) ?? 0;
       const active = this.activeSourceProbes.get(source.sourceId);
       if (active) {
-        probedOut?.add(source.sourceId);
         await active.promise;
-        if (active.selectionGeneration === selectionGeneration) return;
+        if (active.selectionGeneration === selectionGeneration && active.sourceGeneration === sourceGen) {
+          if (!this.shuttingDown &&
+              this.selectionGeneration === selectionGeneration &&
+              (this.sourceGeneration.get(source.sourceId) ?? 0) === sourceGen) {
+            probedOut?.add(source.sourceId);
+          }
+          return;
+        }
         if (this.shuttingDown || selectionGeneration !== this.selectionGeneration) return;
         const live = this.sources().find((candidate) => candidate.sourceId === source.sourceId);
         if (!live || !this.probed(live)) return;
@@ -1800,16 +1816,20 @@ export class SubscriptionUsageManager {
         continue;
       }
       if (!this.shouldProbeSource(source, options)) return;
-      probedOut?.add(source.sourceId);
       const run = (async () => {
         if (source.provider === "codex") await this.refreshCodex(source, selectionGeneration);
         else if (source.provider === "antigravity") await this.refreshAntigravity(source, selectionGeneration);
         else await this.refreshClaude(source, selectionGeneration);
       })();
-      const entry = { selectionGeneration, promise: run };
+      const entry = { selectionGeneration, sourceGeneration: sourceGen, promise: run };
       this.activeSourceProbes.set(source.sourceId, entry);
       try {
         await run;
+        if (!this.shuttingDown &&
+            this.selectionGeneration === selectionGeneration &&
+            (this.sourceGeneration.get(source.sourceId) ?? 0) === sourceGen) {
+          probedOut?.add(source.sourceId);
+        }
       } finally {
         if (this.activeSourceProbes.get(source.sourceId) === entry) {
           this.activeSourceProbes.delete(source.sourceId);

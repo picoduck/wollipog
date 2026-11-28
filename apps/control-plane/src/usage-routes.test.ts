@@ -696,6 +696,46 @@ test("staleOnly subscription refresh includes unmapped legacy Codex sources with
   assert.equal(sent[0]?.message.type, "refresh_subscription_usage");
   assert.equal(sent[0]?.message.type === "refresh_subscription_usage" ? sent[0].message.staleOnly : undefined, true);
 
+  // Also cover an unmapped lockdown-capable Claude runner with no provider accounts.
+  const claudeAgent = {
+    id: "claude",
+    name: "Claude Code",
+    command: "claude",
+    args: [],
+    env: {},
+    driver: "claude-code" as const,
+    context: { kind: "native" as const },
+    available: true,
+    claudeCode: { streamJsonInput: true, controlProtocol: true, sessionNaming: true },
+  };
+  db.registerRunner({
+    runnerId: "legacy-claude-runner", hostname: "legacy-claude-runner", os: "linux", version: "1",
+    agents: [claudeAgent], workspaces: [],
+  }, now, PROTOCOL_VERSION, owner);
+  const claudeSourceId = createHash("sha256")
+    .update(JSON.stringify({ runnerId: "legacy-claude-runner", agentId: "claude", provider: "claude", context: "native" }))
+    .digest("hex")
+    .slice(0, 32);
+  db.upsertSubscriptionUsageSnapshot({
+    sourceId: claudeSourceId, runnerId: "legacy-claude-runner", agentId: "claude",
+    provider: "claude", state: "available", fetchedAt: now - 20 * 60_000,
+    buckets: [{ id: "claude:five_hour", label: "Five-Hour Window", usedPercent: 30, remainingPercent: 70, resetsAt: now + 3_600_000, status: "available" }],
+  }, now);
+
+  const getRes = await app.inject({ method: "GET", url: "/api/usage/subscriptions" });
+  assert.equal(getRes.statusCode, 200);
+  const projectedClaude = (getRes.json() as { sources: Array<{ runnerId: string; refreshable?: boolean; autoRefreshable?: boolean }> })
+    .sources.find((source) => source.runnerId === "legacy-claude-runner");
+  assert.equal(projectedClaude?.refreshable, false, "unmapped Claude hides per-account Refresh Account");
+  assert.equal(projectedClaude?.autoRefreshable, true, "unmapped lockdown-capable Claude is eligible for stale-only sweeps");
+
+  sent.length = 0;
+  const claudeSweep = await app.inject({ method: "POST", url: "/api/usage/subscriptions/refresh", payload: { staleOnly: true } });
+  assert.equal(claudeSweep.statusCode, 200);
+  const claudeCall = sent.find((item) => item.runnerId === "legacy-claude-runner");
+  assert.ok(claudeCall && claudeCall.message.type === "refresh_subscription_usage");
+  assert.equal(claudeCall.message.staleOnly, true);
+
   await app.close();
   db.close();
 });
