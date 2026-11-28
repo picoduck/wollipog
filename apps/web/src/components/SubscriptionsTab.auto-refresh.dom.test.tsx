@@ -10,6 +10,7 @@ import {
 } from "@wollipog/protocol";
 import { api, type ApiClient } from "../api.js";
 import { ApiProvider } from "../api-context.js";
+import { assertNoDomNode } from "../dom-test-assertions.js";
 import { installDomTestCleanup } from "../dom-test-cleanup.js";
 import { FeedbackContext } from "./FeedbackProvider.js";
 import { UsageView } from "./UsageView.js";
@@ -432,7 +433,10 @@ test("unmapped lockdown-capable Claude source triggers staleOnly sweep while kee
   });
   try {
     assert.deepEqual(calls, [{ target: undefined, options: { staleOnly: true } }]);
-    assert.equal(view.container.querySelector("button[aria-label='Refresh Account']"), null);
+    assertNoDomNode(
+      view.container.querySelector("button[aria-label='Refresh Account']"),
+      "unmapped Claude source hides Refresh Account",
+    );
   } finally {
     await view.unmount();
   }

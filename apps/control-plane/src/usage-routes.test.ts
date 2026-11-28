@@ -736,21 +736,30 @@ test("staleOnly subscription refresh includes unmapped legacy Codex sources with
   assert.ok(claudeCall && claudeCall.message.type === "refresh_subscription_usage");
   assert.equal(claudeCall.message.staleOnly, true);
 
-  // Pre-v413 runner (v412) with an unmapped Claude source cannot receive sourceId or staleOnly probes:
+  // Pre-v413 runner (v412) with unmapped Claude and Codex sources cannot receive sourceId or staleOnly probes:
   // GET must not advertise autoRefreshable, and POST staleOnly must report zero attempts.
   const dbOld = ControlPlaneDb.open(":memory:");
   dbOld.registerRunner({
-    runnerId: "legacy-claude-v412", hostname: "legacy-claude-v412", os: "linux", version: "1",
-    agents: [claudeAgent], workspaces: [],
+    runnerId: "legacy-v412", hostname: "legacy-v412", os: "linux", version: "1",
+    agents: [claudeAgent, codexAgent], workspaces: [],
   }, now, 412, owner);
-  const oldSourceId = createHash("sha256")
-    .update(JSON.stringify({ runnerId: "legacy-claude-v412", agentId: "claude", provider: "claude", context: "native" }))
+  const oldClaudeSourceId = createHash("sha256")
+    .update(JSON.stringify({ runnerId: "legacy-v412", agentId: "claude", provider: "claude", context: "native" }))
+    .digest("hex")
+    .slice(0, 32);
+  const oldCodexSourceId = createHash("sha256")
+    .update(JSON.stringify({ runnerId: "legacy-v412", agentId: "codex", provider: "codex", context: "native" }))
     .digest("hex")
     .slice(0, 32);
   dbOld.upsertSubscriptionUsageSnapshot({
-    sourceId: oldSourceId, runnerId: "legacy-claude-v412", agentId: "claude",
+    sourceId: oldClaudeSourceId, runnerId: "legacy-v412", agentId: "claude",
     provider: "claude", state: "available", fetchedAt: now - 20 * 60_000,
     buckets: [{ id: "claude:five_hour", label: "Five-Hour Window", usedPercent: 30, remainingPercent: 70, resetsAt: now + 3_600_000, status: "available" }],
+  }, now);
+  dbOld.upsertSubscriptionUsageSnapshot({
+    sourceId: oldCodexSourceId, runnerId: "legacy-v412", agentId: "codex",
+    provider: "codex", state: "available", fetchedAt: now - 20 * 60_000,
+    buckets: [{ id: "codex:primary", label: "Five-Hour Window", usedPercent: 40, remainingPercent: 60, resetsAt: now + 3_600_000, status: "available" }],
   }, now);
   const oldSent: string[] = [];
   const oldApp = Fastify();
@@ -762,14 +771,16 @@ test("staleOnly subscription refresh includes unmapped legacy Codex sources with
   });
   const oldGet = await oldApp.inject({ method: "GET", url: "/api/usage/subscriptions" });
   assert.equal(oldGet.statusCode, 200);
-  const oldProjected = (oldGet.json() as { sources: Array<{ runnerId: string; refreshable?: boolean; autoRefreshable?: boolean }> })
-    .sources[0];
-  assert.equal(oldProjected?.refreshable, false);
-  assert.equal(oldProjected?.autoRefreshable, undefined, "v412 unmapped Claude runner must not advertise autoRefreshable");
+  const oldSources = (oldGet.json() as { sources: Array<{ provider: string; refreshable?: boolean; autoRefreshable?: boolean }> }).sources;
+  assert.equal(oldSources.length, 2);
+  for (const oldProjected of oldSources) {
+    assert.equal(oldProjected.refreshable, false);
+    assert.equal(oldProjected.autoRefreshable, undefined, `v412 unmapped ${oldProjected.provider} runner must not advertise autoRefreshable`);
+  }
 
   const oldPost = await oldApp.inject({ method: "POST", url: "/api/usage/subscriptions/refresh", payload: { staleOnly: true } });
   assert.equal(oldPost.statusCode, 200);
-  assert.deepEqual(oldSent, [], "v412 unmapped Claude runner receives no incompatible RPC");
+  assert.deepEqual(oldSent, [], "v412 unmapped runner receives no incompatible RPC");
   assert.deepEqual((oldPost.json() as { refresh?: { attempted: number; failed: number } }).refresh, { attempted: 0, failed: 0 });
   await oldApp.close();
   dbOld.close();
