@@ -39,7 +39,7 @@ import { nextCronFire, parseCron, validateTimeZone } from "@wollipog/protocol/cr
 import { automationCommandDigest, AutomationCommandOutbox } from "./automation-command-outbox.js";
 import { automationCampaignError, type ScheduledCampaignPreview, type ScheduledCampaignRuntime } from "./scheduled-campaigns.js";
 import type { HumanPrincipal } from "./identity.js";
-import { authorizeAssistantAutomation, scheduledAssistantOwner,
+import { authorizeAssistantAutomation, scheduledAssistantOwner, scheduledHumanAuthorRefusal,
   auditAssistantAutomationOccurrence, type AssistantAutomationOperation } from "./assistant-automation-authority.js";
 import { AssistantRefusal } from "./assistant-connections.js";
 import {
@@ -733,6 +733,7 @@ export class AutomationsService {
       recorded = this.db.recordAutomationTriggerInvocation({
         invocationId: shortId("ati_"), triggerId, eventId: body.eventId, bodySha256,
         ...(body.senderHash ? { senderHash: body.senderHash } : {}),
+        expectedTriggerGeneration: trigger.generation,
         expectedAutomationRevision: current.revision,
         specSnapshot: materialized.data!.spec,
         ...(materialized.data!.delivery ? { delivery: materialized.data!.delivery } : {}),
@@ -1635,8 +1636,12 @@ export class AutomationsService {
       return;
     }
     try {
-      if (scheduledAssistantOwner(this.db, automation, execution.executionId)) {
+      const assistant = scheduledAssistantOwner(this.db, automation, execution.executionId);
+      if (assistant) {
         auditAssistantAutomationOccurrence(this.db, automation.automationId, execution.executionId, "authorized");
+      } else {
+        const humanRefusal = scheduledHumanAuthorRefusal(this.db, automation, execution);
+        if (humanRefusal) throw new AssistantRefusal(humanRefusal);
       }
     } catch (error) {
       if (!(error instanceof AssistantRefusal)) throw error;

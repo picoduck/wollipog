@@ -1,7 +1,7 @@
-import type { AutomationSpec, AutomationSchedule } from "@wollipog/protocol";
+import type { AutomationExecution, AutomationSpec, AutomationSchedule } from "@wollipog/protocol";
 import type { DatabaseSync } from "node:sqlite";
 import type { ControlPlaneDb } from "./db.js";
-import type { HumanPrincipal } from "./identity.js";
+import { PERSONAL_ORGANIZATION_ID, type HumanPrincipal } from "./identity.js";
 import { AssistantRefusal, type AssistantTarget } from "./assistant-connections.js";
 
 export type AssistantAutomationOperation = "auto_create" | "auto_update" | "auto_enable" | "auto_pause";
@@ -127,4 +127,94 @@ export function auditAssistantAutomationOccurrence(db: ControlPlaneDb, automatio
   db.raw().prepare("INSERT INTO assistant_automation_occurrence_audit(automation_id,execution_id,connection_id,grant_revision,owner_user_id,operation,outcome,reason,created_at) VALUES (?,?,?,?,?,?,?,?,?)")
     .run(automationId, executionId, authorization.connectionId, connection?.revision ?? null,
       authorization.ownerUserId, authorization.operation, outcome, reason?.split(":", 1)[0] ?? null, Date.now());
+}
+
+function humanAuthorRefusal(
+  db: ControlPlaneDb,
+  schedule: Pick<AutomationSchedule, "automationId" | "action" | "runnerPolicy">,
+  actorId: string,
+  requireKnownOrApproved: boolean,
+): string | null {
+  const knownUser = Boolean(db.raw().prepare("SELECT 1 FROM identity_users WHERE user_id=?").get(actorId));
+  if (!requireKnownOrApproved && !knownUser) return null;
+  const human = db.automationCreationHuman(actorId, PERSONAL_ORGANIZATION_ID);
+  if (!human) {
+    return "automation_author_inactive: The schedule's authorizing owner is no longer an active owner or admin. Re-authorize the schedule.";
+  }
+  if (!ownerCanAccessAutomation(db, human, schedule)) {
+    return "automation_author_target_excluded: A schedule target exceeds its authorizing owner's current access. Restore access or update the schedule.";
+  }
+  return null;
+}
+
+/** Rechecks current owner authority and target access for standalone schedules authored by a
+ * recorded human user (including owner-approved Assistant thread schedules, #4976). Legacy
+ * synthetic actors with no identity_users record keep existing behavior; a recorded user or
+ * owner-approved schedule fails closed if the author is suspended, demoted, removed, or loses
+ * access to any schedule target. Signed trigger deliveries also check the exact issuer of the
+ * credential generation that signed the delivery so rotating a secret cannot retroactively
+ * authorize a delivery queued under a suspended issuer's key. */
+export function scheduledHumanAuthorRefusal(
+  db: ControlPlaneDb,
+  schedule: Pick<AutomationSchedule, "automationId" | "action" | "runnerPolicy">,
+  execution?: Pick<AutomationExecution, "executionId" | "idempotencyKey">,
+): string | null {
+  // Only events that define or re-enable the recurring schedule establish its authorizing human
+  // owner; creating or rotating an inbound trigger never re-authorizes the cron definition.
+  const event = db.raw().prepare(`SELECT actor_kind, actor_id FROM automation_events WHERE automation_id=?
+    AND kind IN ('created','updated','enabled','disabled')
+    AND NOT(kind='updated' AND actor_kind='system' AND actor_id=('automation:' || automation_id)
+      AND COALESCE(json_extract(detail,'$.installationPinned'),0)=1)
+    ORDER BY event_id DESC LIMIT 1`).get(schedule.automationId) as
+    { actor_kind: string; actor_id: string | null } | undefined;
+  if (event?.actor_kind === "human" && event.actor_id) {
+    const created = db.raw().prepare(`SELECT detail FROM automation_events
+      WHERE automation_id=? AND kind='created' ORDER BY event_id LIMIT 1`).get(schedule.automationId) as
+      { detail: string | null } | undefined;
+    let ownerApproved = false;
+    if (created?.detail) {
+      try {
+        const parsed = JSON.parse(created.detail) as { ownerConfirmationId?: unknown; occurrenceId?: unknown };
+        ownerApproved = typeof parsed.ownerConfirmationId === "string" || typeof parsed.occurrenceId === "string";
+      } catch { /* ignore malformed detail */ }
+    }
+    const scheduleRefusal = humanAuthorRefusal(db, schedule, event.actor_id, ownerApproved);
+    if (scheduleRefusal) return scheduleRefusal;
+  }
+  if (execution && execution.idempotencyKey.startsWith("trigger:")) {
+    const triggerRow = db.raw().prepare(
+      "SELECT trigger_id, trigger_issuer_kind, trigger_issuer_id FROM automation_trigger_invocations WHERE execution_id=? LIMIT 1",
+    ).get(execution.executionId) as {
+      trigger_id: string;
+      trigger_issuer_kind: string | null;
+      trigger_issuer_id: string | null;
+    } | undefined;
+    if (triggerRow) {
+      let issuerKind = triggerRow.trigger_issuer_kind;
+      let issuerId = triggerRow.trigger_issuer_id;
+      if (!issuerKind) {
+        // Legacy pre-upgrade invocation rows lack stored issuer provenance. Only an unrotated
+        // trigger (generation = 1) uniquely identifies the signing credential's issuer from
+        // durable state; once rotated, wall-clock ordering cannot prove which key signed the
+        // delivery, so fail closed.
+        const trigger = db.raw().prepare(
+          "SELECT generation, created_by_kind, created_by_id FROM automation_triggers WHERE trigger_id=?",
+        ).get(triggerRow.trigger_id) as {
+          generation: number;
+          created_by_kind: string;
+          created_by_id: string | null;
+        } | undefined;
+        if (!trigger || trigger.generation !== 1) {
+          return "automation_trigger_issuer_unknown: This queued trigger delivery predates credential-issuer tracking and was followed by a secret rotation; re-send it with the current trigger secret.";
+        }
+        issuerKind = trigger.created_by_kind;
+        issuerId = trigger.created_by_id;
+      }
+      if (issuerKind === "human" && issuerId) {
+        const issuerRefusal = humanAuthorRefusal(db, schedule, issuerId, false);
+        if (issuerRefusal) return issuerRefusal;
+      }
+    }
+  }
+  return null;
 }
