@@ -183,29 +183,32 @@ export function scheduledHumanAuthorRefusal(
   }
   if (execution && execution.idempotencyKey.startsWith("trigger:")) {
     const triggerRow = db.raw().prepare(
-      "SELECT trigger_id, trigger_issuer_kind, trigger_issuer_id, received_at FROM automation_trigger_invocations WHERE execution_id=? LIMIT 1",
+      "SELECT trigger_id, trigger_issuer_kind, trigger_issuer_id FROM automation_trigger_invocations WHERE execution_id=? LIMIT 1",
     ).get(execution.executionId) as {
       trigger_id: string;
       trigger_issuer_kind: string | null;
       trigger_issuer_id: string | null;
-      received_at: number;
     } | undefined;
     if (triggerRow) {
       let issuerKind = triggerRow.trigger_issuer_kind;
       let issuerId = triggerRow.trigger_issuer_id;
       if (!issuerKind) {
-        // Legacy pre-upgrade invocation rows have no stored issuer column; resolve the credential
-        // issuer active when the delivery was received so later rotation cannot re-authorize it.
-        const triggerEvent = (db.raw().prepare(`SELECT actor_kind, actor_id FROM automation_events
-          WHERE automation_id=? AND kind IN ('trigger_created','trigger_rotated')
-          AND json_extract(detail,'$.triggerId')=? AND created_at<=? ORDER BY event_id DESC LIMIT 1`)
-          .get(schedule.automationId, triggerRow.trigger_id, triggerRow.received_at) ??
-          db.raw().prepare(`SELECT actor_kind, actor_id FROM automation_events
-          WHERE automation_id=? AND kind IN ('trigger_created','trigger_rotated')
-          AND json_extract(detail,'$.triggerId')=? ORDER BY event_id DESC LIMIT 1`)
-          .get(schedule.automationId, triggerRow.trigger_id)) as { actor_kind: string; actor_id: string | null } | undefined;
-        issuerKind = triggerEvent?.actor_kind ?? null;
-        issuerId = triggerEvent?.actor_id ?? null;
+        // Legacy pre-upgrade invocation rows lack stored issuer provenance. Only an unrotated
+        // trigger (generation = 1) uniquely identifies the signing credential's issuer from
+        // durable state; once rotated, wall-clock ordering cannot prove which key signed the
+        // delivery, so fail closed.
+        const trigger = db.raw().prepare(
+          "SELECT generation, created_by_kind, created_by_id FROM automation_triggers WHERE trigger_id=?",
+        ).get(triggerRow.trigger_id) as {
+          generation: number;
+          created_by_kind: string;
+          created_by_id: string | null;
+        } | undefined;
+        if (!trigger || trigger.generation !== 1) {
+          return "automation_trigger_issuer_unknown: This queued trigger delivery predates credential-issuer tracking and was followed by a secret rotation; re-send it with the current trigger secret.";
+        }
+        issuerKind = trigger.created_by_kind;
+        issuerId = trigger.created_by_id;
       }
       if (issuerKind === "human" && issuerId) {
         const issuerRefusal = humanAuthorRefusal(db, schedule, issuerId, false);

@@ -870,13 +870,36 @@ test("review fixes: retry never discloses re-targeted schedule; suspended author
     assert.equal(queuedDelivery.status, 202);
     assert.equal(queuedDelivery.data!.invocation.state, "pending");
 
+    // Also queue a legacy pre-upgrade invocation (null provenance columns) and rotate at the exact
+    // same wall-clock timestamp so timestamp-based fallback could never distinguish key generations.
+    const legacyBody = Buffer.from(JSON.stringify({ eventId: "evt-legacy-before-rotation" }));
+    const legacyNonce = "nonce-legacy-before-rotation-1";
+    const legacySig = signAutomationTrigger(triggerSecret, triggerId, queuedTs, legacyNonce, legacyBody);
+    const legacyDelivery = h.automations.receiveTrigger(
+      triggerId,
+      { timestamp: queuedTs, nonce: legacyNonce, signature: legacySig },
+      legacyBody,
+      queuedAt,
+    );
+    assert.equal(legacyDelivery.ok, true);
+    assert.equal(legacyDelivery.status, 202);
+    h.db.raw().prepare(
+      "UPDATE automation_trigger_invocations SET trigger_generation=NULL, trigger_issuer_kind=NULL, trigger_issuer_id=NULL WHERE invocation_id=?",
+    ).run(legacyDelivery.data!.invocation.invocationId);
+
+    // Rotate as the active owner in the exact same millisecond as receipt.
     const ownerRotated = h.automations.rotateTrigger(
       worktreeAutoId,
       triggerId,
       { kind: "human", id: h.owner.userId },
-      queuedAt + 1_000,
+      queuedAt,
     );
     assert.equal(ownerRotated.ok, true);
+    const triggerIssuerRow = h.db.raw().prepare(
+      "SELECT issuer_kind, issuer_id FROM automation_triggers WHERE trigger_id=?",
+    ).get(triggerId) as { issuer_kind: string; issuer_id: string };
+    assert.equal(triggerIssuerRow.issuer_kind, "human");
+    assert.equal(triggerIssuerRow.issuer_id, h.owner.userId);
 
     h.hub.isRunnerOnline = () => true;
     const sentBeforeReconnect = h.sent.length;
@@ -891,6 +914,18 @@ test("review fixes: retry never discloses re-targeted schedule; suspended author
       h.sent.slice(sentBeforeReconnect).some((m) => m.type === "durable_session_command" && m.executionId === queuedExec.executionId),
       false,
       "rotation must not authorize a delivery signed by a suspended issuer",
+    );
+
+    const legacyExec = h.db.listAutomationExecutions(worktreeAutoId)
+      .find((e) => e.idempotencyKey === `trigger:${triggerId}:evt-legacy-before-rotation`);
+    assert.ok(legacyExec);
+    assert.equal(legacyExec.status, "failed");
+    assert.match(legacyExec.error ?? "", /automation_trigger_issuer_unknown/u);
+    assert.equal(h.db.listAutomationCommands(legacyExec.executionId).length, 0);
+    assert.equal(
+      h.sent.slice(sentBeforeReconnect).some((m) => m.type === "durable_session_command" && m.executionId === legacyExec.executionId),
+      false,
+      "same-timestamp rotation must not authorize a pre-upgrade delivery lacking issuer provenance",
     );
 
     // A delivery signed with the active owner's rotated secret dispatches normally.
@@ -917,9 +952,10 @@ test("review fixes: retry never discloses re-targeted schedule; suspended author
       "delivery signed with the active owner's rotated secret dispatches",
     );
 
-    // 9. Finding 3 (R4): Trigger-invocation lookup by execution_id uses an index rather than scanning history.
+    // 9. Finding 3 (R4) + Finding 2 (R5): Trigger invocation lookup and webhook-ingress issuer
+    // resolution use indexed/PK lookups and never scan retained webhook or audit history.
     const queryPlan = h.db.raw().prepare(
-      "EXPLAIN QUERY PLAN SELECT trigger_id, trigger_issuer_kind, trigger_issuer_id, received_at FROM automation_trigger_invocations WHERE execution_id=? LIMIT 1",
+      "EXPLAIN QUERY PLAN SELECT trigger_id, trigger_issuer_kind, trigger_issuer_id FROM automation_trigger_invocations WHERE execution_id=? LIMIT 1",
     ).all(queuedExec.executionId) as Array<{ detail: string }>;
     assert.ok(
       queryPlan.some((step) => step.detail.includes("idx_automation_trigger_invocations_execution")),
@@ -929,6 +965,18 @@ test("review fixes: retry never discloses re-targeted schedule; suspended author
       queryPlan.some((step) => step.detail.startsWith("SCAN ")),
       false,
       `unexpected table scan in query plan: ${JSON.stringify(queryPlan)}`,
+    );
+    const ingressPlan = h.db.raw().prepare(
+      `EXPLAIN QUERY PLAN SELECT automation.*, trigger.generation AS trigger_generation,
+         COALESCE(trigger.issuer_kind, trigger.created_by_kind) AS trigger_issuer_kind,
+         CASE WHEN trigger.issuer_kind IS NOT NULL THEN trigger.issuer_id ELSE trigger.created_by_id END AS trigger_issuer_id
+       FROM automation_triggers trigger JOIN automations automation ON automation.automation_id=trigger.automation_id
+       WHERE trigger.trigger_id=? AND trigger.deleted_at IS NULL AND automation.deleted_at IS NULL`,
+    ).all(triggerId) as Array<{ detail: string }>;
+    assert.equal(
+      ingressPlan.some((step) => step.detail.startsWith("SCAN ") || step.detail.includes("automation_events")),
+      false,
+      `webhook ingress issuer lookup must use primary keys without scanning audit history: ${JSON.stringify(ingressPlan)}`,
     );
   } finally {
     await h.close();

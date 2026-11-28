@@ -2184,6 +2184,8 @@ CREATE TABLE IF NOT EXISTS automation_triggers (
   delivery_policy_json TEXT,
   created_by_kind  TEXT NOT NULL,
   created_by_id    TEXT,
+  issuer_kind      TEXT,
+  issuer_id        TEXT,
   created_at       INTEGER NOT NULL,
   updated_at       INTEGER NOT NULL,
   deleted_at       INTEGER,
@@ -4416,6 +4418,7 @@ interface AutomationTriggerRow {
   generation: number; invocation_count: number; last_invoked_at: number | null;
   delivery_policy_json: string | null;
   created_by_kind: GovernanceActor["kind"]; created_by_id: string | null;
+  issuer_kind?: GovernanceActor["kind"] | null; issuer_id?: string | null;
   created_at: number; updated_at: number; deleted_at: number | null;
 }
 
@@ -7539,6 +7542,8 @@ export class ControlPlaneDb {
       ["automation_commands", "superseded_by TEXT"],
       ["automation_commands", "delivery_deadline_at INTEGER"],
       ["automation_triggers", "delivery_policy_json TEXT"],
+      ["automation_triggers", "issuer_kind TEXT"],
+      ["automation_triggers", "issuer_id TEXT"],
       ["automation_trigger_invocations", "delivery_metadata_json TEXT"],
       ["automation_trigger_invocations", "accepted_parameters_json TEXT"],
       ["automation_trigger_invocations", "trigger_generation INTEGER"],
@@ -7572,6 +7577,34 @@ export class ControlPlaneDb {
              WHERE invocation.trigger_id=automation_triggers.trigger_id)`,
       );
     }
+    // Backfill current trigger credential issuer once for triggers created before issuer_kind existed.
+    db.exec(
+      `UPDATE automation_triggers SET
+         issuer_kind=COALESCE(
+           (SELECT e.actor_kind FROM automation_events e
+            WHERE e.automation_id=automation_triggers.automation_id
+              AND e.kind IN ('trigger_created','trigger_rotated')
+              AND json_extract(e.detail,'$.triggerId')=automation_triggers.trigger_id
+            ORDER BY e.event_id DESC LIMIT 1),
+           created_by_kind
+         ),
+         issuer_id=CASE
+           WHEN EXISTS (
+             SELECT 1 FROM automation_events e
+             WHERE e.automation_id=automation_triggers.automation_id
+               AND e.kind IN ('trigger_created','trigger_rotated')
+               AND json_extract(e.detail,'$.triggerId')=automation_triggers.trigger_id
+           ) THEN (
+             SELECT e.actor_id FROM automation_events e
+             WHERE e.automation_id=automation_triggers.automation_id
+               AND e.kind IN ('trigger_created','trigger_rotated')
+               AND json_extract(e.detail,'$.triggerId')=automation_triggers.trigger_id
+             ORDER BY e.event_id DESC LIMIT 1
+           )
+           ELSE created_by_id
+         END
+       WHERE issuer_kind IS NULL`,
+    );
     // Drop dependent tables first, with foreign-key enforcement still enabled.
     db.exec(`
       BEGIN IMMEDIATE;
@@ -33874,11 +33907,11 @@ export class ControlPlaneDb {
       this.stmt(
         `INSERT INTO automation_triggers
          (trigger_id,automation_id,kind,name,secret_key,generation,delivery_policy_json,
-          created_by_kind,created_by_id,created_at,updated_at)
-         VALUES (?,?,?,?,?,1,?,?,?,?,?)`,
+          created_by_kind,created_by_id,issuer_kind,issuer_id,created_at,updated_at)
+         VALUES (?,?,?,?,?,1,?,?,?,?,?,?,?)`,
       ).run(input.triggerId, input.automationId, input.kind, input.name, input.secret,
         input.deliveryPolicy ? JSON.stringify(input.deliveryPolicy) : null,
-        input.actor.kind, input.actor.id ?? null, input.now, input.now);
+        input.actor.kind, input.actor.id ?? null, input.actor.kind, input.actor.id ?? null, input.now, input.now);
       this.insertAutomationEvent({
         automationId: input.automationId, kind: "trigger_created", actor: input.actor,
         detail: {
@@ -33938,9 +33971,9 @@ export class ControlPlaneDb {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const changed = this.stmt(
-        `UPDATE automation_triggers SET secret_key=?, generation=generation+1, updated_at=?
+        `UPDATE automation_triggers SET secret_key=?, generation=generation+1, issuer_kind=?, issuer_id=?, updated_at=?
          WHERE trigger_id=? AND automation_id=? AND deleted_at IS NULL`,
-      ).run(input.secret, input.now, input.triggerId, input.automationId);
+      ).run(input.secret, input.actor.kind, input.actor.id ?? null, input.now, input.triggerId, input.automationId);
       if (Number(changed.changes) !== 1) {
         this.db.exec("ROLLBACK");
         return null;
@@ -34009,14 +34042,14 @@ export class ControlPlaneDb {
     try {
       const trigger = this.stmt(
         `SELECT automation.*, trigger.generation AS trigger_generation,
-                trigger.created_by_kind AS trigger_created_by_kind,
-                trigger.created_by_id AS trigger_created_by_id
+                COALESCE(trigger.issuer_kind, trigger.created_by_kind) AS trigger_issuer_kind,
+                CASE WHEN trigger.issuer_kind IS NOT NULL THEN trigger.issuer_id ELSE trigger.created_by_id END AS trigger_issuer_id
          FROM automation_triggers trigger JOIN automations automation ON automation.automation_id=trigger.automation_id
          WHERE trigger.trigger_id=? AND trigger.deleted_at IS NULL AND automation.deleted_at IS NULL`,
       ).get(input.triggerId) as unknown as (AutomationRow & {
         trigger_generation: number;
-        trigger_created_by_kind: GovernanceActor["kind"];
-        trigger_created_by_id: string | null;
+        trigger_issuer_kind: GovernanceActor["kind"];
+        trigger_issuer_id: string | null;
       }) | undefined;
       if (!trigger || (input.expectedTriggerGeneration !== undefined &&
           trigger.trigger_generation !== input.expectedTriggerGeneration)) {
@@ -34064,13 +34097,6 @@ export class ControlPlaneDb {
         this.db.exec("ROLLBACK");
         return { duplicate: false, conflict: false, limited: true };
       }
-      const issuerEvent = this.stmt(
-        `SELECT actor_kind, actor_id FROM automation_events
-         WHERE automation_id=? AND kind IN ('trigger_created','trigger_rotated')
-         AND json_extract(detail,'$.triggerId')=? ORDER BY event_id DESC LIMIT 1`,
-      ).get(schedule.automationId, input.triggerId) as { actor_kind: GovernanceActor["kind"]; actor_id: string | null } | undefined;
-      const triggerIssuerKind = issuerEvent?.actor_kind ?? trigger.trigger_created_by_kind;
-      const triggerIssuerId = issuerEvent ? issuerEvent.actor_id : trigger.trigger_created_by_id;
       this.stmt(
         `INSERT INTO automation_trigger_invocations
          (invocation_id,trigger_id,automation_id,event_id,body_sha256,sender_hash,automation_revision,spec_json,
@@ -34081,7 +34107,7 @@ export class ControlPlaneDb {
         input.senderHash ?? null, schedule.revision, JSON.stringify(input.specSnapshot),
         input.delivery ? JSON.stringify(input.delivery) : null,
         input.acceptedParameters ? JSON.stringify(input.acceptedParameters) : null,
-        trigger.trigger_generation, triggerIssuerKind, triggerIssuerId, input.now, input.now);
+        trigger.trigger_generation, trigger.trigger_issuer_kind, trigger.trigger_issuer_id, input.now, input.now);
       this.stmt(
         `UPDATE automation_triggers SET invocation_count=invocation_count+1,
          last_invoked_at=MAX(COALESCE(last_invoked_at,?),?) WHERE trigger_id=?`,
