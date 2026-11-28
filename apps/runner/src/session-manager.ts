@@ -938,6 +938,8 @@ interface ActiveSession {
   providerCapacityFailure?: boolean;
   /** A runner prompt has crossed its provider boundary in this logical turn. */
   providerPromptSubmitted?: boolean;
+  /** Latched once a provider prompt is submitted in the current queued turn; cleared at queue drain end. */
+  turnSubmittedToProvider?: boolean;
   /** Only an interrupted runner prompt, rather than an idle process or manual command, resumes. */
   authenticationInterruptedPrompt?: boolean;
   /** The provider rejected its own stored conversation history. Unlike an authentication block
@@ -15097,6 +15099,7 @@ export class SessionManager {
           !next.recoveredQuestion && !next.syntheticRecovery && !next.providerRecovery && !next.backgroundJobIds?.length);
         entry.currentSessionCommand = next.sessionCommand?.lifecycle;
         entry.sessionCommandProviderStarted = false;
+        entry.turnSubmittedToProvider = false;
         try {
           await this.runPrompt(sessionId, next);
         } catch (error) {
@@ -15105,7 +15108,8 @@ export class SessionManager {
           this.failQueuedPrompt(next, `session queue drain failed: ${errText(error)}`, "INVALID_COMMAND");
           throw error;
         } finally {
-          const completedProviderTurn = entry.providerPromptSubmitted === true;
+          const completedProviderTurn = Boolean(entry.turnSubmittedToProvider);
+          entry.turnSubmittedToProvider = false;
           // This is the universal manager-side turn boundary. Individual prompt/command paths
           // settle earlier when they need to classify Interrupted, but a pre-provider resolver or
           // checkpoint failure can return before those sites. Never leave its accepted Stop Turn
@@ -18046,6 +18050,7 @@ export class SessionManager {
         let caughtCapacityError = false;
         try {
           entry.providerPromptSubmitted = true;
+          entry.turnSubmittedToProvider = true;
           stop = await entry.client.prompt(
             retryOriginalInput ? `${text}${workspaceReferenceText}` : PROVIDER_RETRY_CONTINUATION,
             retryOriginalInput ? images : undefined,

@@ -11460,7 +11460,7 @@ export function subscriptionUsageBucketResetElapsed(
   return buckets.some((bucket) => bucket.resetsAt !== undefined && bucket.resetsAt <= now);
 }
 
-/** True when an online, refreshable subscription usage source is past its soft freshness window
+/** True when an online, probeable subscription usage source is past its soft freshness window
  * or has a usage bucket whose reset time has already elapsed. */
 export function subscriptionUsageSourceNeedsRefresh(
   source: Pick<
@@ -11469,12 +11469,17 @@ export function subscriptionUsageSourceNeedsRefresh(
   >,
   now: number,
   maxAgeMs = SUBSCRIPTION_USAGE_AUTO_REFRESH_MAX_AGE_MS,
+  options?: { targeted?: boolean },
 ): boolean {
   if (source.runnerStatus !== "online") return false;
   if (source.state === "unauthenticated" || source.state === "unsupported" || source.state === "not_applicable") {
     return false;
   }
-  const canRefresh = source.refreshable ?? (source.provider === "codex" && Boolean(source.providerAccountId));
+  const canRefresh = options?.targeted
+    ? (source.refreshable ?? (source.provider === "codex" && Boolean(source.providerAccountId)))
+    : (source.refreshable === true ||
+      (source.refreshable === undefined && source.provider === "codex") ||
+      (source.provider === "codex" && !source.providerAccountId));
   if (!canRefresh) return false;
   if (source.state !== "available" || source.buckets.length === 0) {
     return source.freshness === "stale" || now - source.fetchedAt >= maxAgeMs;

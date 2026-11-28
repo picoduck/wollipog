@@ -245,7 +245,7 @@ export function registerUsageRoutes(
         : visibleSources.find((source) => source.runnerId === body!.runnerId &&
             source.sourceId === body!.sourceId);
       if (!target) return reply.code(404).send({ error: "subscription account source not found" });
-      if (staleOnly && !subscriptionUsageSourceNeedsRefresh(target, now, SUBSCRIPTION_USAGE_AUTO_REFRESH_MAX_AGE_MS)) {
+      if (staleOnly && !subscriptionUsageSourceNeedsRefresh(target, now, SUBSCRIPTION_USAGE_AUTO_REFRESH_MAX_AGE_MS, { targeted: true })) {
         return {
           ...db.subscriptionUsageForPrincipal(principal, Date.now(), SUBSCRIPTION_USAGE_STALE_AFTER_MS),
           refresh: { attempted: 0, failed: 0 },
@@ -254,16 +254,26 @@ export function registerUsageRoutes(
       if (target.provider === "claude" && target.refreshable) targetBudgets = CLAUDE_PROBE_BUDGETS;
       else if (target.provider === "antigravity" && target.refreshable) targetBudgets = ANTIGRAVITY_PROBE_BUDGETS;
     }
+    const allRunners = db.listRunnersForPrincipal(principal);
+    const runnerById = new Map(allRunners.map((runner) => [runner.runnerId, runner]));
     const staleSourcesByRunner = new Map<string, typeof visibleSources>();
     if (staleOnly && !targeted) {
       for (const source of visibleSources) {
-        if (!subscriptionUsageSourceNeedsRefresh(source, now, SUBSCRIPTION_USAGE_AUTO_REFRESH_MAX_AGE_MS)) continue;
+        const runner = runnerById.get(source.runnerId);
+        // Unmapped legacy Claude installations have refreshable=false (no per-account button), but
+        // v418+ runners can still probe them in a stale-only sweep when Claude lockdown is available.
+        const unmappedProbeableClaude = source.provider === "claude" && !source.providerAccountId &&
+          runner !== undefined &&
+          runnerSupportsProtocol(runner.protocolVersion, "claudeSubscriptionUsageRefresh") &&
+          runner.agents.some((agent) => agent.id === source.agentId && claudeUsageProbeable(agent));
+        const candidate = unmappedProbeableClaude ? { ...source, refreshable: true } : source;
+        if (!subscriptionUsageSourceNeedsRefresh(candidate, now, SUBSCRIPTION_USAGE_AUTO_REFRESH_MAX_AGE_MS)) continue;
         const list = staleSourcesByRunner.get(source.runnerId) ?? [];
         list.push(source);
         staleSourcesByRunner.set(source.runnerId, list);
       }
     }
-    const runners = db.listRunnersForPrincipal(principal).filter((runner) =>
+    const runners = allRunners.filter((runner) =>
       runner.status === "online" &&
       (!targeted || runner.runnerId === body!.runnerId) &&
       (!staleOnly || targeted || staleSourcesByRunner.has(runner.runnerId)) &&

@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import {
   ANTIGRAVITY_AGENT_ID,
@@ -6,6 +9,8 @@ import {
   type AgentDefinition,
   type SubscriptionUsageSnapshot,
 } from "@wollipog/protocol";
+import { SessionManager } from "./session-manager.js";
+import { SessionStore, type SessionMeta } from "./session-store.js";
 import {
   SUBSCRIPTION_USAGE_AUTO_BACKOFF_INITIAL_MS,
   SUBSCRIPTION_USAGE_AUTO_BACKOFF_MAX_MS,
@@ -253,60 +258,201 @@ test("noteTurnCompleted schedules a debounced, cooldown-bounded background probe
   manager.shutdown();
 });
 
-test("staleOnly skips unauthenticated/not_applicable sources and serializes behind manual refreshAll", async () => {
+test("staleOnly skips unauthenticated/not_applicable sources, joins concurrent Refresh Account, and avoids re-probing in manual Refresh All", async () => {
   let clock = 30_000_000;
   let activeProbes = 0;
   let maxConcurrentProbes = 0;
-  let probes = 0;
-  let releaseFirst!: () => void;
-  const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+  const probedAccounts: string[] = [];
+  let gateAccount: string | null = null;
+  let releaseGate!: () => void;
+  let gate = new Promise<void>((resolve) => { releaseGate = resolve; });
+  let nextPercent = 15;
 
   const manager = new SubscriptionUsageManager({
     runnerId: "runner-1",
     agents: () => [codexAgent()],
     providerAccounts: () => [
-      { id: "acct-ok", label: "Work", provider: "codex", authStatus: "authenticated" },
+      { id: "acct-stale-1", label: "Work 1", provider: "codex", authStatus: "authenticated" },
+      { id: "acct-stale-2", label: "Work 2", provider: "codex", authStatus: "authenticated" },
+      { id: "acct-fresh", label: "Fresh", provider: "codex", authStatus: "authenticated" },
       { id: "acct-api", label: "API", provider: "codex", authStatus: "authenticated" },
       { id: "acct-unauth", label: "Signed Out", provider: "codex", authStatus: "unauthenticated" },
     ],
     resolveEnv: (_agentId, _driver, _context, providerAccountId): Record<string, string> =>
-      providerAccountId === "acct-api" ? { OPENAI_API_KEY: "sk-test" } : {},
+      providerAccountId === "acct-api" ? { OPENAI_API_KEY: "sk-test" } : { TEST_ACCOUNT: providerAccountId ?? "" },
     authorizeProbe: () => ({ cwd: process.cwd() }),
     publish: () => {},
     now: () => clock,
-    probeCodex: async () => {
-      probes += 1;
+    probeCodex: async (_agent, env) => {
+      const account = env.TEST_ACCOUNT ?? "";
+      probedAccounts.push(account);
       activeProbes += 1;
       maxConcurrentProbes = Math.max(maxConcurrentProbes, activeProbes);
-      if (probes === 2) await firstGate;
+      if (gateAccount === account) await gate;
+      // Simulate an 8-second probe so two stale accounts exceed the 15s dedupe window from start.
+      clock += 8_000;
       activeProbes -= 1;
       return {
         state: "available",
         plan: "pro",
         rateLimits: {
           limitId: "codex",
-          primary: { usedPercent: 15, windowDurationMins: 300, resetsAt: Math.floor((clock + 3_600_000) / 1_000) },
+          primary: { usedPercent: nextPercent, windowDurationMins: 300, resetsAt: Math.floor((clock + 3_600_000) / 1_000) },
         },
       };
     },
   });
 
-  // Initial manual refresh probes acct-ok (1) and records acct-api as not_applicable, acct-unauth as unauthenticated.
+  // Initial manual refresh populates acct-stale-1, acct-stale-2, acct-fresh, and records not_applicable/unauthenticated.
   await manager.refreshAll();
-  assert.equal(probes, 1);
+  assert.deepEqual(probedAccounts, ["acct-stale-1", "acct-stale-2", "acct-fresh"]);
   assert.equal(manager.inventory().find((s) => s.providerAccountId === "acct-api")?.state, "not_applicable");
   assert.equal(manager.inventory().find((s) => s.providerAccountId === "acct-unauth")?.state, "unauthenticated");
 
-  // Past soft TTL, staleOnly probes only acct-ok (skips not_applicable and unauthenticated).
-  // A manual refreshAll started concurrently waits for the in-flight staleOnly sweep rather than overlapping it.
-  clock += SUBSCRIPTION_USAGE_AUTO_REFRESH_MAX_AGE_MS + 60_000;
+  // Refresh acct-fresh alone later so only acct-stale-1 and acct-stale-2 are stale.
+  clock += SUBSCRIPTION_USAGE_AUTO_REFRESH_MAX_AGE_MS - 60_000;
+  probedAccounts.length = 0;
+  await manager.refreshAccount("acct-fresh");
+  assert.deepEqual(probedAccounts, ["acct-fresh"]);
+  clock += 120_000; // acct-stale-1 & 2 are > 5m old; acct-fresh is 2m old.
+
+  // Start a gated staleOnly sweep, then issue BOTH Refresh Account (for acct-stale-1) and manual Refresh All.
+  probedAccounts.length = 0;
+  nextPercent = 42;
+  gateAccount = "acct-stale-1";
+  gate = new Promise<void>((resolve) => { releaseGate = resolve; });
   const staleSweep = manager.refreshAll({ staleOnly: true });
   await new Promise((resolve) => setTimeout(resolve, 10));
-  clock += SUBSCRIPTION_USAGE_REFRESH_DEDUPE_MS + 1_000;
-  const manualSweep = manager.refreshAll();
-  releaseFirst();
-  await Promise.all([staleSweep, manualSweep]);
-  assert.equal(maxConcurrentProbes, 1, "manual and staleOnly sweeps never probe concurrently");
-  assert.equal(probes, 3, "staleOnly probed acct-ok once and manual refresh probed acct-ok once");
+
+  let accountSettledEarly = false;
+  const targetedManual = manager.refreshAccount("acct-stale-1").then((inv) => {
+    accountSettledEarly = true;
+    return inv;
+  });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(accountSettledEarly, false, "Refresh Account waits for the active stale-only probe to finish");
+
+  const manualAll = manager.refreshAll();
+  releaseGate();
+  const [, accountInventory] = await Promise.all([staleSweep, targetedManual, manualAll]);
+
+  assert.equal(maxConcurrentProbes, 1, "probes never overlap concurrently");
+  assert.equal(
+    accountInventory.find((s) => s.providerAccountId === "acct-stale-1")?.buckets[0]?.usedPercent,
+    42,
+    "Refresh Account returns the newly probed reading after joining the active probe",
+  );
+  // acct-stale-1 & acct-stale-2 were probed once by staleSweep and NOT re-probed by manualAll;
+  // manualAll still covered acct-fresh which staleSweep skipped!
+  assert.deepEqual(probedAccounts, ["acct-stale-1", "acct-stale-2", "acct-fresh"]);
   manager.shutdown();
+});
+
+test("failed initial probe preserves placeholder fetchedAt while recording backoff (#4984)", async () => {
+  let clock = 40_000_000;
+  let probes = 0;
+  const published: SubscriptionUsageSnapshot[] = [];
+  const manager = new SubscriptionUsageManager({
+    runnerId: "runner-1",
+    agents: () => [codexAgent()],
+    resolveEnv: () => ({}),
+    authorizeProbe: () => ({ cwd: process.cwd() }),
+    publish: (snapshot) => published.push(snapshot),
+    now: () => clock,
+    probeCodex: async () => {
+      probes += 1;
+      throw new Error("HTTP 429 rate limited");
+    },
+  });
+
+  // Sync creates an unprobed placeholder at T0 = 40_000_000.
+  manager.syncSources();
+  const placeholderFetchedAt = manager.inventory()[0]!.fetchedAt;
+  assert.equal(placeholderFetchedAt, 40_000_000);
+
+  // First staleOnly probe fails at T1 = T0 + 60_000: fetchedAt stays at T0 and backoff suppresses immediate retry.
+  clock += 60_000;
+  await manager.refreshAll({ staleOnly: true });
+  assert.equal(probes, 1);
+  assert.equal(manager.inventory()[0]!.fetchedAt, placeholderFetchedAt, "failed empty probe preserves placeholder fetchedAt");
+  assert.match(manager.inventory()[0]!.detail ?? "", /could not be refreshed/i);
+
+  clock += 60_000;
+  await manager.refreshAll({ staleOnly: true });
+  assert.equal(probes, 1, "backoff prevents immediate retry after failed initial probe");
+  manager.shutdown();
+});
+
+test("SessionManager invokes onTurnCompleted after a submitted Antigravity turn and skips pre-submission failures (#4984)", async () => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-sm-turn-completed-"));
+  try {
+    const store = new SessionStore(root);
+    const baseMeta: SessionMeta = {
+      sessionId: "s_agy",
+      agentId: ANTIGRAVITY_AGENT_ID,
+      workspaceId: "repo",
+      repoPath: "/home/me/repo",
+      worktreePath: null,
+      driver: "acp",
+      command: "/usr/local/bin/agy",
+      args: ["acp"],
+      env: {},
+      context: { kind: "native" },
+      agentSessionId: null,
+      status: "idle",
+      title: "Antigravity turn completion",
+      config: {},
+      tokensIn: 0,
+      tokensOut: 0,
+      costUsd: 0,
+      preview: null,
+      pendingApproval: null,
+      seq: 0,
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+    store.create(baseMeta);
+    const sm = new SessionManager(() => {}, () => {}, store, "test-runner");
+    const completed: Array<{ agentId?: string; driver: string; context: unknown; providerAccountId?: string }> = [];
+    sm.onTurnCompleted = (info) => { completed.push(info); };
+
+    let failConfig = false;
+    const stub = {
+      resolvePermission: () => false,
+      cancel: () => {},
+      dispose: () => {},
+      prompt: async () => "end_turn" as const,
+      setConfig: async () => {
+        if (failConfig) throw new Error("rejected config before submission");
+      },
+      agentSessionId: () => "agy-session-1",
+    };
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (sm as any).active.set("s_agy", {
+      sessionId: "s_agy",
+      client: stub,
+      repoPath: "/home/me/repo",
+      cwd: "/home/me/repo",
+      worktree: null,
+      status: "idle",
+      running: false,
+      queue: [],
+    });
+
+    // 1. Pre-submission failure (config rejected before client.prompt) fires zero callbacks.
+    failConfig = true;
+    sm.prompt("s_agy", "hello before submission failure", [], undefined, { model: "bad-model" });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(completed.length, 0, "pre-submission failure does not trigger onTurnCompleted");
+
+    // 2. Normal submitted Antigravity turn invokes onTurnCompleted exactly once.
+    failConfig = false;
+    sm.prompt("s_agy", "normal Antigravity prompt");
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(completed.length, 1, "completed Antigravity turn triggers onTurnCompleted once");
+    assert.equal(completed[0]?.agentId, ANTIGRAVITY_AGENT_ID);
+    assert.equal(completed[0]?.driver, "acp");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

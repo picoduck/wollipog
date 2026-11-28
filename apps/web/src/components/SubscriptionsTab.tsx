@@ -100,6 +100,8 @@ export function useSubscriptionUsage(active = true) {
   // One manual refresh at a time: a second press while one runs would only race the first.
   const inFlight = useRef(false);
   const autoInFlight = useRef(false);
+  const loadInFlight = useRef(false);
+  const syncInFlight = useRef(false);
   const manualRefreshSeq = useRef(0);
   const mounted = useRef(true);
   const dataRef = useRef<SubscriptionUsageResponse | null>(null);
@@ -112,6 +114,7 @@ export function useSubscriptionUsage(active = true) {
   }, []);
 
   const load = useCallback(async () => {
+    loadInFlight.current = true;
     setLoading(true);
     setError(null);
     try {
@@ -123,6 +126,7 @@ export function useSubscriptionUsage(active = true) {
       if (!mounted.current) return;
       setError(cause instanceof Error ? cause.message : "Unable to load subscription usage");
     } finally {
+      loadInFlight.current = false;
       if (mounted.current) setLoading(false);
     }
   }, [api]);
@@ -164,17 +168,41 @@ export function useSubscriptionUsage(active = true) {
     }
   }, [api]);
 
+  /** Quietly re-reads cached control-plane snapshots to discover reconnected runners, new accounts,
+   * or live session updates, then probes stale/reset-elapsed sources if any remain. */
+  const pollVisible = useCallback(async () => {
+    if (inFlight.current || loadInFlight.current || syncInFlight.current || autoInFlight.current) return;
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+    const startedManualSeq = manualRefreshSeq.current;
+    syncInFlight.current = true;
+    try {
+      const latest = await api.subscriptionUsage();
+      if (!mounted.current || manualRefreshSeq.current !== startedManualSeq) return;
+      if (!dataRef.current || latest.generatedAt >= dataRef.current.generatedAt) {
+        dataRef.current = latest;
+        setData(latest);
+        setError(null);
+      }
+    } catch {
+      // Fall back to checking existing cached sources without disruptive toasts.
+    } finally {
+      syncInFlight.current = false;
+    }
+    if (!mounted.current || manualRefreshSeq.current !== startedManualSeq) return;
+    await refreshStale();
+  }, [api, refreshStale]);
+
   // Trigger stale-while-revalidate when data arrives on an active, visible Subscriptions tab.
   useEffect(() => {
     if (!active || !data) return;
     void refreshStale();
   }, [active, data, refreshStale]);
 
-  // While Subscriptions is visible, check locally on a gentle cadence and on tab return.
+  // While Subscriptions is visible, check on a gentle cadence and on tab return.
   useEffect(() => {
     if (!active) return;
-    return startVisiblePolling(() => { void refreshStale(); }, SUBSCRIPTION_USAGE_VISIBLE_CHECK_MS);
-  }, [active, refreshStale]);
+    return startVisiblePolling(() => { void pollVisible(); }, SUBSCRIPTION_USAGE_VISIBLE_CHECK_MS);
+  }, [active, pollVisible]);
 
   const refresh = useCallback(async (account?: SubscriptionRefreshAccount) => {
     if (inFlight.current) return;

@@ -290,9 +290,10 @@ test("visible periodic polling refreshes once a fresh source ages past the soft 
   domWindow.clearInterval = (() => undefined) as typeof domWindow.clearInterval;
 
   try {
+    const initialFetchedAt = clock;
     const calls: Array<{ target: unknown; options: unknown }> = [];
     const view = await mountUsage({
-      subscriptionUsage: async () => makeResponse([makeSource({ fetchedAt: clock })]),
+      subscriptionUsage: async () => makeResponse([makeSource({ fetchedAt: initialFetchedAt })]),
       refreshSubscriptionUsage: async (target, options) => {
         calls.push({ target, options });
         return makeResponse([makeSource({ fetchedAt: clock })]);
@@ -320,6 +321,85 @@ test("visible periodic polling refreshes once a fresh source ages past the soft 
       assert.deepEqual(calls, [{ target: undefined, options: { staleOnly: true } }]);
     } finally {
       await view.unmount();
+    }
+  } finally {
+    Date.now = realDateNow;
+    domWindow.setInterval = realSetInterval;
+    domWindow.clearInterval = realClearInterval;
+  }
+});
+
+test("visible polling discovers a reconnected offline runner and an initially empty source list without manual refresh (#4984)", async () => {
+  setVisibility("visible");
+  const realDateNow = Date.now;
+  const realSetInterval = domWindow.setInterval.bind(domWindow);
+  const realClearInterval = domWindow.clearInterval.bind(domWindow);
+  let clock = 1_800_000_100_000;
+  const intervalCallbacks: Array<() => void> = [];
+  Date.now = () => clock;
+  domWindow.setInterval = ((cb: () => void) => {
+    intervalCallbacks.push(cb);
+    return intervalCallbacks.length as unknown as ReturnType<typeof setInterval>;
+  }) as typeof domWindow.setInterval;
+  domWindow.clearInterval = (() => undefined) as typeof domWindow.clearInterval;
+
+  try {
+    // 1. Offline source reconnects on the control plane while Subscriptions stays open.
+    let currentSources: SubscriptionUsageSourceView[] = [
+      makeSource({
+        runnerStatus: "offline",
+        freshness: "stale",
+        fetchedAt: clock - 20 * 60_000,
+        buckets: [{ id: "gemini:five_hour", label: "Gemini Models — Five-Hour Window", usedPercent: 80, remainingPercent: 20, status: "available" }],
+      }),
+    ];
+    const offlineView = await mountUsage({
+      subscriptionUsage: async () => makeResponse(currentSources),
+      refreshSubscriptionUsage: async () => makeResponse(currentSources),
+    });
+    try {
+      assert.match(offlineView.container.textContent ?? "", /20% left/);
+      clock += 60_000;
+      currentSources = [
+        makeSource({
+          runnerStatus: "online",
+          freshness: "fresh",
+          fetchedAt: clock,
+          buckets: [{ id: "gemini:five_hour", label: "Gemini Models — Five-Hour Window", usedPercent: 5, remainingPercent: 95, status: "available" }],
+        }),
+      ];
+      await act(async () => {
+        for (const cb of intervalCallbacks) cb();
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      assert.match(offlineView.container.textContent ?? "", /95% left/);
+    } finally {
+      await offlineView.unmount();
+    }
+
+    // 2. Initially empty source list discovers a newly connected account on the next visible tick.
+    intervalCallbacks.length = 0;
+    let emptySources: SubscriptionUsageSourceView[] = [];
+    const emptyView = await mountUsage({
+      subscriptionUsage: async () => makeResponse(emptySources),
+      refreshSubscriptionUsage: async () => makeResponse(emptySources),
+    });
+    try {
+      assert.match(emptyView.container.textContent ?? "", /No Subscriptions Connected/);
+      clock += 60_000;
+      emptySources = [makeSource({ fetchedAt: clock })];
+      await act(async () => {
+        for (const cb of intervalCallbacks) cb();
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      assert.doesNotMatch(emptyView.container.textContent ?? "", /No Subscriptions Connected/);
+      assert.match(emptyView.container.textContent ?? "", /90% left/);
+    } finally {
+      await emptyView.unmount();
     }
   } finally {
     Date.now = realDateNow;

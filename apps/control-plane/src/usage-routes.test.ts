@@ -649,3 +649,53 @@ test("staleOnly subscription refresh skips fresh runners, coalesces concurrent r
   await app.close();
   db.close();
 });
+
+test("staleOnly subscription refresh includes unmapped legacy Codex sources without a provider account (#4984)", async () => {
+  const db = ControlPlaneDb.open(":memory:");
+  const now = Date.now();
+  const codexAgent = {
+    id: "codex",
+    name: "Codex",
+    command: "codex",
+    args: [],
+    env: {},
+    driver: "codex-app-server" as const,
+    context: { kind: "native" as const },
+    available: true,
+    codexAppServer: { status: "supported" as const, appServerAvailable: true, transport: "stdio" as const, contractFingerprint: "test" },
+  };
+  const owner = { organizationId: "org_personal", owner: { kind: "user" as const, userId: "operator-user" } };
+  db.registerRunner({
+    runnerId: "legacy-codex-runner", hostname: "legacy-codex-runner", os: "linux", version: "1",
+    agents: [codexAgent], workspaces: [],
+  }, now, PROTOCOL_VERSION, owner);
+
+  const sourceId = createHash("sha256")
+    .update(JSON.stringify({ runnerId: "legacy-codex-runner", agentId: "codex", provider: "codex", context: "native" }))
+    .digest("hex")
+    .slice(0, 32);
+  db.upsertSubscriptionUsageSnapshot({
+    sourceId, runnerId: "legacy-codex-runner", agentId: "codex",
+    provider: "codex", state: "available", fetchedAt: now - 20 * 60_000,
+    buckets: [{ id: "codex:primary", label: "Five-Hour Window", usedPercent: 40, remainingPercent: 60, resetsAt: now + 3_600_000, status: "available" }],
+  }, now);
+
+  const sent: Array<{ runnerId: string; message: ControlPlaneToRunner }> = [];
+  const app = Fastify();
+  registerUsageRoutes(app, db, () => human("operator"), {
+    requestFromRunner: async (runnerId, requestId, message) => {
+      sent.push({ runnerId, message });
+      return { type: "subscription_usage_refresh_result", requestId, ok: true, snapshots: [] };
+    },
+  });
+
+  const res = await app.inject({ method: "POST", url: "/api/usage/subscriptions/refresh", payload: { staleOnly: true } });
+  assert.equal(res.statusCode, 200);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0]?.runnerId, "legacy-codex-runner");
+  assert.equal(sent[0]?.message.type, "refresh_subscription_usage");
+  assert.equal(sent[0]?.message.type === "refresh_subscription_usage" ? sent[0].message.staleOnly : undefined, true);
+
+  await app.close();
+  db.close();
+});
