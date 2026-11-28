@@ -7015,6 +7015,33 @@ export class SessionsService {
           if (serviceTierError) return fail(serviceTierError, 409);
         }
       }
+      // Defaults resolve at creation, but a later turn must not turn a stale capability
+      // snapshot into consent to change an existing Codex model or reasoning effort (#4989).
+      // Review and workflow-decision continuations both enter here without explicit config.
+      if (session.driver === "codex-app-server") {
+        const refuseTurnConfig = (message: string): ServiceResult<PromptAdmissionView> => {
+          // Automatic callers have no HTTP reader. Leave an actionable timeline error,
+          // without flooding it every time a held review retries the same refusal.
+          const payload = { kind: "error" as const, nonFatal: true as const, message };
+          const last = this.db.raw().prepare("SELECT payload FROM session_events WHERE session_id=? ORDER BY seq DESC LIMIT 1")
+            .get(sessionId) as { payload: string } | undefined;
+          if (last?.payload !== JSON.stringify(payload)) {
+            this.hub.sessionEvent(this.db.appendEvent(sessionId, payload, Date.now()));
+          }
+          return fail(message, 409);
+        };
+        const turnConfig = {
+          model: effectiveConfig?.model ?? session.model ?? undefined,
+          effort: effectiveConfig?.effort ?? (effectiveConfig?.model ? undefined : session.effort ?? undefined),
+        };
+        if (turnConfig.model && !agentCapabilities?.models.length) {
+          return refuseTurnConfig(`Cannot validate model ${JSON.stringify(turnConfig.model)}: no model capabilities are available. Rediscover the runner before continuing.`);
+        }
+        const turnConfigError = capabilityConfigError(turnConfig, agentCapabilities);
+        if (turnConfigError) {
+          return refuseTurnConfig(`${turnConfigError} (configured model ${JSON.stringify(turnConfig.model)}). Rediscover the runner or explicitly choose a supported configuration.`);
+        }
+      }
       const resolved = resolveEffectiveModelEffort({
         model: resolvedEffectiveConfig?.model ?? session.model ?? undefined,
         effort: effectiveConfig?.effort ?? (effectiveConfig?.model ? undefined : session.effort ?? undefined),

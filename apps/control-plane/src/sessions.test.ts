@@ -14925,6 +14925,56 @@ test("prompt with a config arg merges + persists it BEFORE sending (atomic chang
   assert.equal(msg.config!.maxToolCalls, 4);
 });
 
+test("Codex continuation refuses a missing configured model without substituting a catalog model (#4989)", () => {
+  const { db, hub, svc } = makeHarness();
+  const created = svc.createSession({ runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID,
+    agentId: CODEX_APP_AGENT_ID, config: { model: "image-model", effort: "high" } });
+  assert.ok(created.ok, created.error);
+  const id = created.data!.id;
+  db.updateSessionStatus(id, "idle", Date.now());
+  const agents = runnerMeta().agents;
+  const agent = agents.find((row) => row.id === CODEX_APP_AGENT_ID)!;
+  agent.capabilities!.models = [{ id: "gpt-5-codex", default: true }];
+  db.updateRunnerAgents(RUNNER_ID, agents, Date.now());
+  hub.sentToRunner.length = 0;
+  const result = svc.prompt(id, "automatic continuation");
+  assert.equal(result.status, 409);
+  assert.match(result.error ?? "", /image-model.*not supported/);
+  assert.equal(db.getSession(id)!.model, "image-model");
+  assert.equal(db.getSession(id)!.effort, "high");
+  assert.equal(db.getSession(id)!.status, "idle");
+  assert.equal(sentPromptCommands(hub).length, 0);
+
+  // A supported, explicit change can repair the session after rediscovery narrows the catalog.
+  assert.ok(svc.setConfig(id, { model: "gpt-5-codex", effort: "high" }).ok);
+  assert.ok(svc.prompt(id, "continue after explicit repair").ok);
+  assert.equal(sentPromptCommands(hub)[0]!.config!.model, "gpt-5-codex");
+});
+
+test("Codex continuation refuses unavailable capabilities or stale effort and preserves configuration (#4989)", () => {
+  for (const unavailable of ["absent", "empty", "effort"] as const) {
+    const { db, hub, svc } = makeHarness();
+    try {
+      const id = seedSession(svc, hub, { agentId: CODEX_APP_AGENT_ID,
+        config: { model: "image-model", effort: "high" } });
+      db.updateSessionStatus(id, "idle", Date.now());
+      const agents = runnerMeta().agents;
+      const agent = agents.find((row) => row.id === CODEX_APP_AGENT_ID)!;
+      if (unavailable === "absent") delete agent.capabilities;
+      else if (unavailable === "empty") agent.capabilities!.models = [];
+      else agent.capabilities!.effortLevels = ["low"];
+      db.updateRunnerAgents(RUNNER_ID, agents, Date.now());
+      hub.sentToRunner.length = 0;
+      const result = svc.prompt(id, "continue");
+      assert.equal(result.status, 409);
+      assert.match(result.error ?? "", /image-model.*Rediscover/);
+      assert.equal(db.getSession(id)!.model, "image-model");
+      assert.equal(db.getSession(id)!.effort, "high");
+      assert.equal(sentPromptCommands(hub).length, 0);
+    } finally { db.close(); }
+  }
+});
+
 test("prompt heals persisted Claude knobs without rewriting a compatible model alias", () => {
   const { db, hub, svc } = makeHarness();
   // Pre-v30 creation accepted this catalog value. A later CLI update narrows effort/modes.
@@ -27486,6 +27536,35 @@ function worktreeRecoveryCampaign(protocolVersion = PROTOCOL_VERSION) {
   return { ...harness, root, child, recovery, worktreePath, requestMerge, approve, runnerReports, resolutionPrompts,
     receipt, resumeState, parentOnOtherRunner };
 }
+
+test("workflow-decision answers preserve Codex configuration and refuse a missing model (#4989)", () => {
+  for (const missing of [false, true]) {
+    const f = worktreeRecoveryCampaign();
+    try {
+      f.db.raw().prepare("UPDATE sessions SET driver='codex-app-server', agent_id=? WHERE id=?")
+        .run(CODEX_APP_AGENT_ID, f.child.id);
+      f.db.updateSessionConfig(f.child.id, { model: "image-model", effort: "high" }, Date.now());
+      const decision = f.requestMerge(4989);
+      f.db.updateSessionStatus(f.child.id, "idle", Date.now());
+      if (missing) {
+        const agents = runnerMeta().agents;
+        agents.find((agent) => agent.id === CODEX_APP_AGENT_ID)!.capabilities!.models = [{ id: "gpt-5-codex", default: true }];
+        f.db.updateRunnerAgents(RUNNER_ID, agents, Date.now());
+      }
+      f.approve(decision.occurrenceId);
+      assert.equal(f.db.getSession(f.child.id)!.model, "image-model");
+      assert.equal(f.db.getSession(f.child.id)!.effort, "high");
+      const prompts = f.resolutionPrompts(decision.occurrenceId);
+      assert.equal(prompts.length, missing ? 0 : 1);
+      if (!missing) {
+        const command = prompts[0]!.command;
+        assert.equal(command.type, "prompt_session");
+        if (command.type === "prompt_session") assert.deepEqual(command.config,
+          { model: "image-model", effort: "high" });
+      }
+    } finally { f.db.close(); }
+  }
+});
 
 test("a child that consumes its decision inside the resolving turn is not resumed by it afterwards (#3982)", async () => {
   const f = worktreeRecoveryCampaign();
