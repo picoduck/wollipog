@@ -380,7 +380,7 @@ export function MachineSettingsDialog({
               return (
                 <div className="field" key={group.key}>
                   <span className="machine-installation-group-label" id={labelId}>
-                    <AgentIcon agentName={group.label} size={14} />
+                    <AgentIcon driver={group.driver} agentName={group.harnessName} size={14} />
                     <span>{group.label}</span>
                   </span>
                   <ChoiceRows<string>

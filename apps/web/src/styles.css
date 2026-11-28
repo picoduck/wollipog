@@ -18337,11 +18337,20 @@ button.review-finding-location {
 }
 .subscription-plan-heading {
   display: flex;
+  flex-wrap: wrap;
   grid-column: 1;
+  align-items: center;
+  gap: var(--space-1) var(--space-2);
+  min-width: 0;
+}
+.subscription-plan-title-group {
+  display: inline-flex;
   align-items: center;
   gap: var(--space-2);
   min-width: 0;
+  max-width: 100%;
 }
+.subscription-plan-title-group > svg { flex: none; }
 .subscription-plan-title {
   min-width: 0;
   margin: 0;
@@ -18491,10 +18500,15 @@ button.review-finding-location {
   min-width: 0;
 }
 .subscription-unavailable-name {
-  display: inline-flex;
+  display: flex;
   align-items: center;
   gap: var(--space-1);
+  min-width: 0;
   font: var(--type-body-strong);
+}
+.subscription-unavailable-name > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .subscription-unavailable-reason {
   overflow-wrap: anywhere;

@@ -2,6 +2,7 @@ import {
   agentContextKey,
   type AgentContext,
   type AgentDefinition,
+  type AgentDriverKind,
   type BoxView,
   type HarnessInstallationSelection,
   type RunnerView,
@@ -95,6 +96,10 @@ export type InstallationGroup = {
   key: string;
   /** Title Case: "Codex", "Claude Code in WSL (Ubuntu)", "Codex in Alpha Image". */
   label: string;
+  /** Unqualified harness name used to resolve the vendor mark without target/distro names. */
+  harnessName: string;
+  /** Harness driver when known from discovered agents or a saved family. */
+  driver?: AgentDriverKind;
   rows: InstallationRow[];
   /** The saved installation id, or null when nothing is saved. */
   saved: string | null;
@@ -189,10 +194,14 @@ export function installationGroups(runner: RunnerView): InstallationGroup[] {
     const missing = !!selection && selection.agentId === null &&
       !agents.some((agent) => agent.installation!.id === selection.installationId);
     if (agents.length < 2 && !missing) continue;
+    const driver: AgentDriverKind | undefined = agents[0]?.driver ??
+      (family === "codex" ? "codex-app-server" : family === "claude" ? "claude-code" : family === "pi" ? "pi" : undefined);
     groups.push({
       kind: "native",
       key,
       label: withContext(label, context),
+      harnessName: label,
+      ...(driver ? { driver } : {}),
       saved: selection?.installationId ?? null,
       rows: [
         ...agents.map((agent) => ({
@@ -211,9 +220,12 @@ export function installationGroups(runner: RunnerView): InstallationGroup[] {
   const targetSelections = runner.targetHarnessSelections ?? [];
   /** Target and agent pairs a group already lists, so a saved choice is shown once. */
   const listed = new Set<string>();
-  const agentLabel = (agentId: string) => {
+  const agentInfo = (agentId: string) => {
     const agent = runner.agents.find((candidate) => candidate.id === agentId);
-    return agent ? harnessLabel(agent) : agentId;
+    return {
+      harnessName: agent ? harnessLabel(agent) : agentId,
+      ...(agent?.driver ? { driver: agent.driver } : {}),
+    };
   };
   for (const target of runner.executionTargets ?? []) {
     if ((target.adapter !== "container" && target.adapter !== "cloud") || !target.harnessInstallations?.length) continue;
@@ -223,12 +235,15 @@ export function installationGroups(runner: RunnerView): InstallationGroup[] {
       const installations = target.harnessInstallations.filter((installation) => installation.agentId === agentId);
       const selection = targetSelections.find((item) => item.targetId === target.id && item.agentId === agentId);
       const missing = !!selection && !installations.some((installation) => installation.id === selection.installationId);
+      const info = agentInfo(agentId);
       groups.push({
         kind: "target",
         key: `target:${target.id}:${agentId}`,
         targetId: target.id,
         agentId,
-        label: `${agentLabel(agentId)} in ${target.name}`,
+        label: `${info.harnessName} in ${target.name}`,
+        harnessName: info.harnessName,
+        ...(info.driver ? { driver: info.driver } : {}),
         saved: selection?.installationId ?? null,
         rows: [
           ...installations.map((installation) => ({
@@ -248,12 +263,15 @@ export function installationGroups(runner: RunnerView): InstallationGroup[] {
   // until another is chosen.
   for (const selection of targetSelections) {
     if (listed.has(JSON.stringify([selection.targetId, selection.agentId]))) continue;
+    const info = agentInfo(selection.agentId);
     groups.push({
       kind: "target",
       key: `target:${selection.targetId}:${selection.agentId}`,
       targetId: selection.targetId,
       agentId: selection.agentId,
-      label: `${agentLabel(selection.agentId)} in ${selection.targetName}`,
+      label: `${info.harnessName} in ${selection.targetName}`,
+      harnessName: info.harnessName,
+      ...(info.driver ? { driver: info.driver } : {}),
       saved: selection.installationId,
       rows: [missingRow(selection)],
     });

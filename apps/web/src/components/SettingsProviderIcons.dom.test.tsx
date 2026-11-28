@@ -325,7 +325,34 @@ test("Provider Accounts, Provider Login Card, Machine Settings, and Subscription
         available: true,
         installation: { id: "i2", path: "/opt/codex", via: "path" },
       },
+      {
+        id: "custom-tool",
+        name: "Custom Tool",
+        command: "custom-tool",
+        args: [],
+        env: {},
+        driver: "acp",
+        available: true,
+      },
     ],
+    executionTargets: [
+      {
+        id: "t-claude",
+        name: "Claude Sandbox",
+        adapter: "container",
+        harnessInstallations: [
+          { id: "ti-1", agentId: "codex-1", path: "/usr/bin/codex", available: true },
+        ],
+      },
+      {
+        id: "t-google",
+        name: "Google Sandbox",
+        adapter: "container",
+        harnessInstallations: [
+          { id: "ti-2", agentId: "custom-tool", path: "/usr/bin/custom-tool", available: true },
+        ],
+      },
+    ] as unknown as RunnerView["executionTargets"],
     providerAccounts: [
       { id: "a1", label: "Work", provider: "claude", authStatus: "authenticated" },
       { id: "a2", label: "Personal", provider: "codex", authStatus: "authenticated" },
@@ -364,7 +391,11 @@ test("Provider Accounts, Provider Login Card, Machine Settings, and Subscription
     />,
   );
   try {
-    assert.ok(domWindow.document.querySelector(".machine-installation-group-label svg.agent-openai[aria-hidden='true']"));
+    const labels = [...domWindow.document.querySelectorAll(".machine-installation-group-label")];
+    const codexTarget = labels.find((el) => el.textContent === "Codex in Claude Sandbox");
+    const customTarget = labels.find((el) => el.textContent === "Custom Tool in Google Sandbox");
+    assert.ok(codexTarget?.querySelector("svg.agent-openai[aria-hidden='true']"));
+    assert.ok(customTarget?.querySelector("svg.agent-other[aria-hidden='true']"));
   } finally {
     await machineSettings.unmount();
   }

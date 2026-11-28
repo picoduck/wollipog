@@ -330,10 +330,12 @@ function SubscriptionAccount({ group, now, refreshing, onRefresh }: {
     <section className="surface subscription-plan" aria-labelledby={titleId}>
       <header className="subscription-plan-head">
         <div className="subscription-plan-heading">
-          <AgentIcon provider={source.provider} agentName={source.agentName} size={16} />
-          <h3 className="subscription-plan-title" id={titleId}>
-            {subscriptionCardTitle(source)}
-          </h3>
+          <span className="subscription-plan-title-group">
+            <AgentIcon provider={source.provider} agentName={source.agentName} size={16} />
+            <h3 className="subscription-plan-title" id={titleId}>
+              {subscriptionCardTitle(source)}
+            </h3>
+          </span>
           {badge && (
             <StatusBadge
               meta={badge}
