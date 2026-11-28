@@ -21,6 +21,7 @@ import { AccountIdentifier } from "./AccountIdentifier.js";
 import { conflictCurrent, RunningSessionAccountSettings } from "./ProviderAccountSettings.js";
 import { Modal } from "./common.js";
 import { AddProviderAccountDialog, providerLoginRunning, providerName, type ProviderCredentialImportOffer } from "./AddProviderAccountDialog.js";
+import { AgentIcon } from "./AgentIcon.js";
 import { ArrowDownIcon, ArrowUpIcon, MoreHorizontalIcon, SignInIcon } from "./Icons.js";
 import { SegmentedControl } from "./ui/ChoiceControls.js";
 import { ExpectedProviderAccount, providerAccountGroupRefusalSentence, providerAccountSelectionRefreshKey, providerAccountSkipLabel, useProviderAccountSelection } from "./ProviderAccountSelection.js";
@@ -421,7 +422,7 @@ function ProviderAccountGroup({ runner, online, provider, policy, canEdit, savin
   const fixedId = providerAccountPolicyFixedId(policy);
   return <div className="provider-account-group">
     <div className="provider-settings-heading">
-      <h4>{providerName(provider)}</h4>
+      <h4><AgentIcon provider={provider} size={14} /><span>{providerName(provider)}</span></h4>
       {offerModes ? (
         <SegmentedControl<"fixed" | "priority">
           className="sm"

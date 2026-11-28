@@ -18,6 +18,7 @@ import {
 } from "../subscription-account-groups.js";
 import { subscriptionPlanLabel } from "../usage-view-model.js";
 import { usageLeftPercent, usageMeterClass, usageWindowAttention, usageWindowAttentionDetail } from "./AccountChoice.js";
+import { AgentIcon } from "./AgentIcon.js";
 import { useFeedback } from "./FeedbackProvider.js";
 import { AccountIcon, ChevronRightIcon, ComputerIcon, RefreshIcon } from "./Icons.js";
 import { PersonalIdentifierRevealButton, PersonalIdentifierText, usePersonalIdentifierReveal } from "./PersonalIdentifier.js";
@@ -289,7 +290,10 @@ function SubscriptionMachine({ source, hide }: { source: SubscriptionUsageSource
   return (
     <li className="subscription-unavailable-row">
       <span className="subscription-unavailable-text">
-        <span className="subscription-unavailable-name">{source.agentName} on {source.runnerName}</span>
+        <span className="subscription-unavailable-name">
+          <AgentIcon provider={source.provider} agentName={source.agentName} size={14} />
+          <span>{source.agentName} on {source.runnerName}</span>
+        </span>
         <span className="subscription-unavailable-reason">
           {reporting && !offline ? `Last update ${shortTime(source.fetchedAt)}.` : unavailableReason(source, hide)}
         </span>
@@ -326,6 +330,7 @@ function SubscriptionAccount({ group, now, refreshing, onRefresh }: {
     <section className="surface subscription-plan" aria-labelledby={titleId}>
       <header className="subscription-plan-head">
         <div className="subscription-plan-heading">
+          <AgentIcon provider={source.provider} agentName={source.agentName} size={16} />
           <h3 className="subscription-plan-title" id={titleId}>
             {subscriptionCardTitle(source)}
           </h3>
@@ -432,7 +437,10 @@ function UnavailableSources({ sources, refreshing, onRefresh }: {
             return (
               <li className="subscription-unavailable-row" key={rowKey}>
                 <span className="subscription-unavailable-text">
-                  <span className="subscription-unavailable-name">{source.agentName} on {source.runnerName}</span>
+                  <span className="subscription-unavailable-name">
+                    <AgentIcon provider={source.provider} agentName={source.agentName} size={14} />
+                    <span>{source.agentName} on {source.runnerName}</span>
+                  </span>
                   <span className="subscription-unavailable-reason">{unavailableReason(source, privacy.hide)}</span>
                 </span>
                 <StatusBadge tone="neutral" label={unavailableLabel(source)} />

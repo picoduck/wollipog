@@ -115,6 +115,7 @@ const noopSubscribe = () => () => undefined;
 
 export function Modal({
   title,
+  icon,
   description,
   onClose,
   children,
@@ -134,6 +135,8 @@ export function Modal({
   grows = false,
 }: {
   title: string;
+  /** Decorative leading icon beside the title (for example, a provider mark). */
+  icon?: ReactNode;
   /** Optional one-line description under the title, in `--text-dim` (§7.2). Phrasing content only:
    * it renders inside a paragraph. */
   description?: ReactNode;
@@ -420,7 +423,10 @@ export function Modal({
           <span className="modal-tone-icon" aria-hidden="true"><WarningIcon size={20} /></span>
         )}
         <div className="modal-heading">
-          <h2 id={titleId} className="modal-title">{title}</h2>
+          <h2 id={titleId} className={icon ? "modal-title modal-title-with-icon" : "modal-title"}>
+            {icon && <span className="modal-title-icon" aria-hidden="true">{icon}</span>}
+            {title}
+          </h2>
           {description && <p id={descriptionId} className="modal-desc">{description}</p>}
         </div>
         {headerActions}

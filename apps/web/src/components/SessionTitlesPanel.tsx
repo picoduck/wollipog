@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import type { SessionNamingMode, SessionNamingSettingsView } from "@wollipog/protocol";
 import { useApi } from "../api-context.js";
+import { AgentIcon } from "./AgentIcon.js";
 import { ActionRow, SAVED_MS, SelectRow, SettingsGroup, type RowFailure } from "./ui/SettingsRows.js";
 import { TitleAgentDialog } from "./TitleAgentDialog.js";
 import { TitleEndpointDialog } from "./TitleEndpointDialog.js";
@@ -173,6 +174,9 @@ export function SessionTitlesPanel() {
         {settings && summary && (
           <ActionRow
             title={summary.title}
+            icon={settings.mode === "session_agent_account" && settings.harnessTarget
+              ? <AgentIcon driver={settings.harnessTarget.driver} provider={settings.harnessTarget.provider} agentName={settings.harnessTarget.harnessName} size={16} />
+              : undefined}
             description={fallback ?? summary.description}
             actionLabel="Edit…"
             hasPopup="dialog"
