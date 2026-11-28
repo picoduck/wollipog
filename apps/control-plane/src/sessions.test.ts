@@ -11656,38 +11656,49 @@ test("Codex service tiers fail closed on explicit pre-v126 input while implicit 
   assert.equal(db.getSession(current.data!.id)!.effort, "high", "tier changes preserve reasoning effort");
 });
 
-test("Codex service-tier drift heals without blocking unrelated config changes or restart", () => {
-  const { db, hub, svc } = makeHarness();
-  const meta = runnerMeta();
-  const codex = meta.agents.find((agent) => agent.id === CODEX_APP_AGENT_ID)!;
-  codex.capabilities!.models = [{
-    id: "retired-model", default: true, efforts: ["low", "high"],
-    serviceTiers: [{ id: "fast", name: "Fast" }], defaultServiceTier: "fast",
-  }];
-  db.registerRunner(meta, Date.now(), 126);
-  const created = svc.createSession({
-    runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentId: CODEX_APP_AGENT_ID,
-    config: { model: "retired-model", serviceTier: "fast" },
-  });
-  assert.ok(created.ok, created.error);
+test("Codex service-tier drift heals while a missing model requires explicit repair (#4989)", () => {
+  for (const missingModel of [false, true]) {
+    const { db, hub, svc } = makeHarness();
+    const meta = runnerMeta();
+    const codex = meta.agents.find((agent) => agent.id === CODEX_APP_AGENT_ID)!;
+    codex.capabilities!.models = [{
+      id: "retired-model", default: true, efforts: ["low", "high"],
+      serviceTiers: [{ id: "fast", name: "Fast" }], defaultServiceTier: "fast",
+    }];
+    db.registerRunner(meta, Date.now(), 126);
+    const created = svc.createSession({
+      runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentId: CODEX_APP_AGENT_ID,
+      config: { model: "retired-model", serviceTier: "fast" },
+    });
+    assert.ok(created.ok, created.error);
 
-  const drifted = runnerMeta();
-  const driftedCodex = drifted.agents.find((agent) => agent.id === CODEX_APP_AGENT_ID)!;
-  driftedCodex.capabilities!.models = [{
-    id: "replacement-model", default: true, efforts: ["low", "high"],
-    serviceTiers: [{ id: "flex", name: "Flex" }], defaultServiceTier: "flex",
-  }];
-  db.registerRunner(drifted, Date.now(), 126);
+    const drifted = runnerMeta();
+    const driftedCodex = drifted.agents.find((agent) => agent.id === CODEX_APP_AGENT_ID)!;
+    driftedCodex.capabilities!.models = [{
+      id: missingModel ? "replacement-model" : "retired-model", default: true, efforts: ["low", "high"],
+      serviceTiers: [{ id: "flex", name: "Flex" }], defaultServiceTier: "flex",
+    }];
+    db.registerRunner(drifted, Date.now(), 126);
 
-  const updated = svc.setConfig(created.data!.id, { effort: "high" });
-  assert.ok(updated.ok, updated.error);
-  assert.equal(updated.data!.model, "replacement-model");
-  assert.equal(updated.data!.serviceTier, "flex");
+    const effortChange = svc.setConfig(created.data!.id, { effort: "high" });
+    if (missingModel) {
+      assert.equal(effortChange.status, 409);
+      assert.match(effortChange.error ?? "", /retired-model.*not supported/);
+      assert.equal(db.getSession(created.data!.id)!.model, "retired-model");
+      assert.equal(db.getSession(created.data!.id)!.serviceTier, "fast", "a refused edit preserves the tier too");
+    }
+    const updated = missingModel
+      ? svc.setConfig(created.data!.id, { model: "replacement-model", effort: "high" })
+      : effortChange;
+    assert.ok(updated.ok, updated.error);
+    assert.equal(updated.data!.model, missingModel ? "replacement-model" : "retired-model");
+    assert.equal(updated.data!.serviceTier, "flex");
 
-  const restarted = svc.restart(created.data!.id);
-  assert.ok(restarted.ok, restarted.error);
-  assert.equal(db.getSession(created.data!.id)!.serviceTier, "flex");
-  assert.equal(hub.sentOfType("start_session").at(-1)!.spec.config.serviceTier, "flex");
+    const restarted = svc.restart(created.data!.id);
+    assert.ok(restarted.ok, restarted.error);
+    assert.equal(db.getSession(created.data!.id)!.serviceTier, "flex");
+    assert.equal(hub.sentOfType("start_session").at(-1)!.spec.config.serviceTier, "flex");
+  }
 });
 
 test("inherited service tiers respect rolling runner compatibility", () => {
@@ -14923,6 +14934,60 @@ test("prompt with a config arg merges + persists it BEFORE sending (atomic chang
   assert.equal(msg.config!.effort, "low");
   assert.equal(msg.config!.costBudgetUsd, 8);
   assert.equal(msg.config!.maxToolCalls, 4);
+});
+
+test("Codex continuation refuses a missing configured model without substituting a catalog model (#4989)", () => {
+  const { db, hub, svc } = makeHarness();
+  const created = svc.createSession({ runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID,
+    agentId: CODEX_APP_AGENT_ID, config: { model: "image-model", effort: "high" } });
+  assert.ok(created.ok, created.error);
+  const id = created.data!.id;
+  db.updateSessionStatus(id, "idle", Date.now());
+  const agents = runnerMeta().agents;
+  const agent = agents.find((row) => row.id === CODEX_APP_AGENT_ID)!;
+  agent.capabilities!.models = [{ id: "gpt-5-codex", default: true }];
+  db.updateRunnerAgents(RUNNER_ID, agents, Date.now());
+  hub.sentToRunner.length = 0;
+  const result = svc.prompt(id, "automatic continuation");
+  assert.equal(result.status, 409);
+  assert.match(result.error ?? "", /image-model.*not supported/);
+  assert.equal(db.getSession(id)!.model, "image-model");
+  assert.equal(db.getSession(id)!.effort, "high");
+  assert.equal(db.getSession(id)!.status, "idle");
+  assert.equal(sentPromptCommands(hub).length, 0);
+
+  const guardrailChange = svc.setConfig(id, { maxToolCalls: 4 });
+  assert.equal(guardrailChange.status, 200);
+  assert.equal(db.getSession(id)!.model, "image-model", "guardrail edits cannot substitute a model either");
+
+  // A supported, explicit change can repair the session after rediscovery narrows the catalog.
+  assert.ok(svc.setConfig(id, { model: "gpt-5-codex", effort: "high" }).ok);
+  assert.ok(svc.prompt(id, "continue after explicit repair").ok);
+  assert.equal(sentPromptCommands(hub)[0]!.config!.model, "gpt-5-codex");
+});
+
+test("Codex continuation refuses unavailable capabilities or stale effort and preserves configuration (#4989)", () => {
+  for (const unavailable of ["absent", "empty", "effort"] as const) {
+    const { db, hub, svc } = makeHarness();
+    try {
+      const id = seedSession(svc, hub, { agentId: CODEX_APP_AGENT_ID,
+        config: { model: "image-model", effort: "high" } });
+      db.updateSessionStatus(id, "idle", Date.now());
+      const agents = runnerMeta().agents;
+      const agent = agents.find((row) => row.id === CODEX_APP_AGENT_ID)!;
+      if (unavailable === "absent") delete agent.capabilities;
+      else if (unavailable === "empty") agent.capabilities!.models = [];
+      else agent.capabilities!.effortLevels = ["low"];
+      db.updateRunnerAgents(RUNNER_ID, agents, Date.now());
+      hub.sentToRunner.length = 0;
+      const result = svc.prompt(id, "continue");
+      assert.equal(result.status, 409);
+      assert.match(result.error ?? "", /image-model.*Rediscover/);
+      assert.equal(db.getSession(id)!.model, "image-model");
+      assert.equal(db.getSession(id)!.effort, "high");
+      assert.equal(sentPromptCommands(hub).length, 0);
+    } finally { db.close(); }
+  }
 });
 
 test("prompt heals persisted Claude knobs without rewriting a compatible model alias", () => {
@@ -27486,6 +27551,62 @@ function worktreeRecoveryCampaign(protocolVersion = PROTOCOL_VERSION) {
   return { ...harness, root, child, recovery, worktreePath, requestMerge, approve, runnerReports, resolutionPrompts,
     receipt, resumeState, parentOnOtherRunner };
 }
+
+test("workflow-decision answers preserve Codex configuration and refuse a missing model (#4989)", () => {
+  for (const [protocol, missing] of [[PROTOCOL_VERSION, false], [PROTOCOL_VERSION, true], [160, true]] as const) {
+    const f = worktreeRecoveryCampaign(protocol);
+    const resolutions = (occurrenceId: string) => [
+      ...f.resolutionPrompts(occurrenceId),
+      ...f.hub.sentOfType("prompt_session").filter((message) => message.sessionId === f.child.id &&
+        message.text.includes(`[Wollipog Workflow Decision — ${occurrenceId}]`)),
+    ];
+    try {
+      f.db.raw().prepare("UPDATE sessions SET driver='codex-app-server', agent_id=? WHERE id=?")
+        .run(CODEX_APP_AGENT_ID, f.child.id);
+      f.db.updateSessionConfig(f.child.id, { model: "image-model", effort: "high" }, Date.now());
+      const decision = f.requestMerge(4989);
+      f.db.updateSessionStatus(f.child.id, "idle", Date.now());
+      if (missing) {
+        const agents = runnerMeta().agents;
+        agents.find((agent) => agent.id === CODEX_APP_AGENT_ID)!.capabilities!.models = [{ id: "gpt-5-codex", default: true }];
+        f.db.updateRunnerAgents(RUNNER_ID, agents, Date.now());
+      }
+      const warnings: string[] = [];
+      (f.svc as unknown as { log: { warn: (message: string) => void } }).log.warn = (message) => { warnings.push(message); };
+      f.approve(decision.occurrenceId);
+      assert.equal(f.db.getSession(f.child.id)!.model, "image-model");
+      assert.equal(f.db.getSession(f.child.id)!.effort, "high");
+      const prompts = resolutions(decision.occurrenceId);
+      assert.equal(prompts.length, missing ? 0 : 1);
+      if (missing) {
+        assert.equal(f.resumeState(decision.occurrenceId), "held");
+        const resumeUpdatedAt = () => (f.db.raw().prepare(
+          "SELECT resume_updated_at AS at FROM workflow_decisions WHERE occurrence_id=?",
+        ).get(decision.occurrenceId) as { at: number }).at;
+        const heldAt = resumeUpdatedAt();
+        const warningCount = warnings.length;
+        f.svc.retryDuePrompts(Date.now() + 1_000);
+        f.svc.retryDuePrompts(Date.now() + 2_000);
+        assert.equal(resumeUpdatedAt(), heldAt, "unchanged refusal does not rewrite the hold");
+        assert.equal(warnings.length, warningCount, "unchanged refusal does not repeat warnings");
+        f.db.updateRunnerAgents(RUNNER_ID, runnerMeta().agents, Date.now());
+        f.svc.retryDuePrompts();
+        assert.equal(resolutions(decision.occurrenceId).length, 1, "rediscovery delivers the owed answer");
+        f.svc.retryDuePrompts();
+        assert.equal(resolutions(decision.occurrenceId).length, 1, "recovery stages the answer only once");
+      }
+      if (!missing) {
+        const message = prompts[0]!;
+        assert.equal(message.type, "durable_session_command");
+        if (message.type !== "durable_session_command") throw new Error("expected durable continuation");
+        const command = message.command;
+        assert.equal(command.type, "prompt_session");
+        if (command.type === "prompt_session") assert.deepEqual(command.config,
+          { model: "image-model", effort: "high" });
+      }
+    } finally { f.db.close(); }
+  }
+});
 
 test("a child that consumes its decision inside the resolving turn is not resumed by it afterwards (#3982)", async () => {
   const f = worktreeRecoveryCampaign();
