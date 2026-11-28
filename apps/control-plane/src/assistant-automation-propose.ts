@@ -189,7 +189,7 @@ export function registerAssistantAutomationPropose(
 
       const prepared = prepareAutomationCreationSpec({ db, campaigns }, human, submittedSpec);
       if (!prepared.ok) throw new AssistantRefusal(prepared.error ?? "Automation configuration is invalid.");
-      const { spec, targetDigest, effectiveTargets } = prepared.data!;
+      const { spec, targetDigest, executionTargetDigest, effectiveTargets } = prepared.data!;
       const resolvedTargets = authorizeTargets(spec);
       const target: AssistantTarget = {
         kind: "automation",
@@ -251,6 +251,7 @@ export function registerAssistantAutomationPropose(
       const { display: targetDisplay, label: targetLabel } = buildTargetDisplay(db, spec);
       const bindingDigest = auditDigest({
         targetDigest,
+        executionTargetDigest,
         specDigest: auditDigest(spec),
         nextFireAt: spec.enabled ? previewNextFireAt : null,
         campaignDecisions: campaignDecisions ?? null,

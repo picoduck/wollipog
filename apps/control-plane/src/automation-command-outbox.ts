@@ -99,7 +99,7 @@ export class AutomationCommandOutbox {
           const snapshot = {...schedule, ...execution?.specSnapshot};
           const assistant = scheduledAssistantOwner(this.db, snapshot, row.executionId);
           if (!assistant) {
-            const humanRefusal = scheduledHumanAuthorRefusal(this.db, snapshot);
+            const humanRefusal = scheduledHumanAuthorRefusal(this.db, snapshot, row.executionId);
             if (humanRefusal) throw new AssistantRefusal(humanRefusal);
           }
         }

@@ -29,6 +29,7 @@ import { ASSISTANT_DISCOVERY_MAX_BYTES, createAssistantOperations } from "./assi
 import { registerAssistantSessionOperations } from "./assistant-session-operations.js";
 import { createAssistantOwnerConfirmationService, createAssistantThreads } from "./assistant-threads.js";
 import { registerAssistantThreadRoutes } from "./assistant-thread-routes.js";
+import { signAutomationTrigger } from "./automation-trigger-ingress.js";
 import { executionTargetsForRunner } from "./execution-targets.js";
 import type { HumanPrincipal } from "./identity.js";
 
@@ -801,6 +802,39 @@ test("review fixes: retry never discloses re-targeted schedule; suspended author
     const settledCmd = h.db.listAutomationCommands(stagedExec.executionId)[0]!;
     assert.equal(settledCmd.state, "rejected");
     assert.match(settledCmd.lastError ?? "", /automation_author_inactive/u);
+
+    // 7. Finding 1 (R3): Active schedule owner + suspended trigger issuer -> signed delivery produces
+    // no runner command while the active owner's cron occurrence still dispatches.
+    h.db.raw().prepare("UPDATE identity_users SET status='active' WHERE user_id=?").run(h.owner.userId);
+    h.db.raw().prepare("UPDATE identity_users SET status='suspended' WHERE user_id=?").run(secondAdminId);
+    const triggerSecret = rotatedRes.data!.secret;
+    const triggerId = rotatedRes.data!.trigger.triggerId;
+    const rawBody = Buffer.from(JSON.stringify({ eventId: "evt-suspended-issuer" }));
+    const ts = String(Math.floor((savedBeforeStaged.nextFireAt! + 120_000) / 1000));
+    const nonce = "nonce-suspended-issuer-1";
+    const sig = signAutomationTrigger(triggerSecret, triggerId, ts, nonce, rawBody);
+    const sentBeforeTrigger = h.sent.length;
+    const delivered = h.automations.receiveTrigger(
+      triggerId,
+      { timestamp: ts, nonce, signature: sig },
+      rawBody,
+      savedBeforeStaged.nextFireAt! + 120_000,
+    );
+    assert.equal(delivered.ok, true);
+    h.automations.tick(savedBeforeStaged.nextFireAt! + 120_000);
+    assert.equal(h.sent.length, sentBeforeTrigger, "suspended trigger issuer's signed delivery must not dispatch");
+    const triggerExecs = h.db.listAutomationExecutions(worktreeAutoId);
+    const triggerExec = triggerExecs.find((e) => e.idempotencyKey === `trigger:${triggerId}:evt-suspended-issuer`);
+    assert.ok(triggerExec);
+    assert.equal(triggerExec.status, "failed");
+    assert.match(triggerExec.error ?? "", /automation_author_inactive/u);
+    assert.equal(h.db.listAutomationCommands(triggerExec.executionId).length, 0);
+
+    // Meanwhile, the active schedule owner's next cron occurrence still dispatches normally.
+    const nextCronAt = h.db.getAutomation(worktreeAutoId)!.nextFireAt!;
+    assert.ok(nextCronAt);
+    h.automations.tick(nextCronAt);
+    assert.ok(h.sent.length > sentBeforeTrigger, "active schedule owner's cron occurrence still dispatches");
   } finally {
     await h.close();
   }

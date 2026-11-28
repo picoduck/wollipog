@@ -1639,7 +1639,7 @@ export class AutomationsService {
       if (assistant) {
         auditAssistantAutomationOccurrence(this.db, automation.automationId, execution.executionId, "authorized");
       } else {
-        const humanRefusal = scheduledHumanAuthorRefusal(this.db, automation);
+        const humanRefusal = scheduledHumanAuthorRefusal(this.db, automation, execution.executionId);
         if (humanRefusal) throw new AssistantRefusal(humanRefusal);
       }
     } catch (error) {

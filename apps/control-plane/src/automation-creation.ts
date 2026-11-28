@@ -25,13 +25,16 @@ export function prepareAutomationCreationSpec(
   principal: AuthPrincipal,
   input: AutomationSpec,
   requesterId?: string,
-): ServiceResult<Pick<AutomationCreationSnapshot, "spec" | "targetDigest" | "effectiveTargets">> {
+): ServiceResult<Pick<AutomationCreationSnapshot, "spec" | "targetDigest" | "effectiveTargets"> & { executionTargetDigest: string }> {
   const parsed = validateAutomationSpec(input);
   if (!parsed.ok) return fail(parsed.error ?? "Invalid automation configuration", 400);
   const spec = pinAutomationSpec(deps.db, structuredClone(parsed.data!));
   const states: unknown[] = requesterId
     ? [deps.db.sessionScope(requesterId)]
     : [principal.kind === "human" ? { ownerUserId: principal.userId, organizationId: principal.organizationId } : { kind: principal.kind }];
+  // Keep execution-target state in a separate digest so pre-upgrade session workflow decisions
+  // retain their existing targetDigest while still enforcing current target & worktree validation.
+  const executionTargetStates: unknown[] = [];
   const effectiveTargets: AutomationCreationSnapshot["effectiveTargets"] = [];
   let inheritedConfig: SessionConfig | undefined;
   const placementIdentity = (location: NonNullable<ReturnType<ControlPlaneDb["projectLocation"]>>) => ({
@@ -135,7 +138,7 @@ export function prepareAutomationCreationSpec(
           }
         }
         if (target === targets[0]) action.request.useWorktree = resolvedTarget.useWorktree;
-        states.push({
+        executionTargetStates.push({
           executionTargetId: resolvedTarget.target.id,
           adapter: resolvedTarget.target.adapter,
           workspaceStrategy: resolvedTarget.target.workspaceStrategy,
@@ -176,7 +179,7 @@ export function prepareAutomationCreationSpec(
   }
   const normalizedSpec = validateAutomationSpec(spec);
   if (!normalizedSpec.ok) return fail(normalizedSpec.error ?? "Prepared automation configuration is invalid", 400);
-  return ok({ spec, targetDigest: auditDigest(states)!, effectiveTargets });
+  return ok({ spec, targetDigest: auditDigest(states)!, executionTargetDigest: auditDigest(executionTargetStates)!, effectiveTargets });
 }
 
 /** Session credentials propose, humans resolve, and only this service consumes the exact grant.
@@ -197,7 +200,10 @@ export class AutomationCreationService {
 
   /** All referenced targets must be in the requester's audience. Runtime admission still applies. */
   private prepare(principal: AuthPrincipal, input: AutomationSpec, requesterId: string): ServiceResult<Pick<AutomationCreationSnapshot, "spec" | "targetDigest" | "effectiveTargets">> {
-    return prepareAutomationCreationSpec({ db: this.db, campaigns: this.campaigns }, principal, input, requesterId);
+    const result = prepareAutomationCreationSpec({ db: this.db, campaigns: this.campaigns }, principal, input, requesterId);
+    if (!result.ok) return fail(result.error!, result.status);
+    const { spec, targetDigest, effectiveTargets } = result.data!;
+    return ok({ spec, targetDigest, effectiveTargets });
   }
 
   request(sessionId: string, input: AutomationCreationRequest, principal: AgentPrincipal, now = Date.now()): ServiceResult<WorkflowDecisionView> {

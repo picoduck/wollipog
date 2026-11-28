@@ -129,14 +129,34 @@ export function auditAssistantAutomationOccurrence(db: ControlPlaneDb, automatio
       authorization.ownerUserId, authorization.operation, outcome, reason?.split(":", 1)[0] ?? null, Date.now());
 }
 
+function humanAuthorRefusal(
+  db: ControlPlaneDb,
+  schedule: Pick<AutomationSchedule, "automationId" | "action" | "runnerPolicy">,
+  actorId: string,
+  requireKnownOrApproved: boolean,
+): string | null {
+  const knownUser = Boolean(db.raw().prepare("SELECT 1 FROM identity_users WHERE user_id=?").get(actorId));
+  if (!requireKnownOrApproved && !knownUser) return null;
+  const human = db.automationCreationHuman(actorId, PERSONAL_ORGANIZATION_ID);
+  if (!human) {
+    return "automation_author_inactive: The schedule's authorizing owner is no longer an active owner or admin. Re-authorize the schedule.";
+  }
+  if (!ownerCanAccessAutomation(db, human, schedule)) {
+    return "automation_author_target_excluded: A schedule target exceeds its authorizing owner's current access. Restore access or update the schedule.";
+  }
+  return null;
+}
+
 /** Rechecks current owner authority and target access for standalone schedules authored by a
  * recorded human user (including owner-approved Assistant thread schedules, #4976). Legacy
  * synthetic actors with no identity_users record keep existing behavior; a recorded user or
  * owner-approved schedule fails closed if the author is suspended, demoted, removed, or loses
- * access to any schedule target. */
+ * access to any schedule target. Signed trigger deliveries also check the trigger credential's
+ * current issuer/rotator so a suspended admin's webhook secret cannot dispatch work. */
 export function scheduledHumanAuthorRefusal(
   db: ControlPlaneDb,
   schedule: Pick<AutomationSchedule, "automationId" | "action" | "runnerPolicy">,
+  executionId?: string,
 ): string | null {
   // Only events that define or re-enable the recurring schedule establish its authorizing human
   // owner; creating or rotating an inbound trigger never re-authorizes the cron definition.
@@ -146,25 +166,34 @@ export function scheduledHumanAuthorRefusal(
       AND COALESCE(json_extract(detail,'$.installationPinned'),0)=1)
     ORDER BY event_id DESC LIMIT 1`).get(schedule.automationId) as
     { actor_kind: string; actor_id: string | null } | undefined;
-  if (!event || event.actor_kind !== "human" || !event.actor_id) return null;
-  const created = db.raw().prepare(`SELECT detail FROM automation_events
-    WHERE automation_id=? AND kind='created' ORDER BY event_id LIMIT 1`).get(schedule.automationId) as
-    { detail: string | null } | undefined;
-  let ownerApproved = false;
-  if (created?.detail) {
-    try {
-      const parsed = JSON.parse(created.detail) as { ownerConfirmationId?: unknown; occurrenceId?: unknown };
-      ownerApproved = typeof parsed.ownerConfirmationId === "string" || typeof parsed.occurrenceId === "string";
-    } catch { /* ignore malformed detail */ }
+  if (event?.actor_kind === "human" && event.actor_id) {
+    const created = db.raw().prepare(`SELECT detail FROM automation_events
+      WHERE automation_id=? AND kind='created' ORDER BY event_id LIMIT 1`).get(schedule.automationId) as
+      { detail: string | null } | undefined;
+    let ownerApproved = false;
+    if (created?.detail) {
+      try {
+        const parsed = JSON.parse(created.detail) as { ownerConfirmationId?: unknown; occurrenceId?: unknown };
+        ownerApproved = typeof parsed.ownerConfirmationId === "string" || typeof parsed.occurrenceId === "string";
+      } catch { /* ignore malformed detail */ }
+    }
+    const scheduleRefusal = humanAuthorRefusal(db, schedule, event.actor_id, ownerApproved);
+    if (scheduleRefusal) return scheduleRefusal;
   }
-  const knownUser = Boolean(db.raw().prepare("SELECT 1 FROM identity_users WHERE user_id=?").get(event.actor_id));
-  if (!ownerApproved && !knownUser) return null;
-  const human = db.automationCreationHuman(event.actor_id, PERSONAL_ORGANIZATION_ID);
-  if (!human) {
-    return "automation_author_inactive: The schedule's authorizing owner is no longer an active owner or admin. Re-authorize the schedule.";
-  }
-  if (!ownerCanAccessAutomation(db, human, schedule)) {
-    return "automation_author_target_excluded: A schedule target exceeds its authorizing owner's current access. Restore access or update the schedule.";
+  if (executionId) {
+    const triggerRow = db.raw().prepare(
+      "SELECT trigger_id FROM automation_trigger_invocations WHERE execution_id=? LIMIT 1",
+    ).get(executionId) as { trigger_id: string } | undefined;
+    if (triggerRow) {
+      const triggerEvent = db.raw().prepare(`SELECT actor_kind, actor_id FROM automation_events
+        WHERE automation_id=? AND kind IN ('trigger_created','trigger_rotated')
+        AND json_extract(detail,'$.triggerId')=? ORDER BY event_id DESC LIMIT 1`)
+        .get(schedule.automationId, triggerRow.trigger_id) as { actor_kind: string; actor_id: string | null } | undefined;
+      if (triggerEvent?.actor_kind === "human" && triggerEvent.actor_id) {
+        const issuerRefusal = humanAuthorRefusal(db, schedule, triggerEvent.actor_id, false);
+        if (issuerRefusal) return issuerRefusal;
+      }
+    }
   }
   return null;
 }
