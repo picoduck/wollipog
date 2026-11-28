@@ -11461,6 +11461,13 @@ textarea {
   padding: var(--space-1) var(--space-3);
   background: var(--bg-elev-2);
 }
+@media (max-width: 480px) {
+  /* Keep the provider icon/heading and Default Account | Priority Order segmented control on one
+     row down to 320px even in wider CI fallback fonts (DejaVu Sans), while keeping wrap as fallback. */
+  .provider-settings-heading { padding-inline: var(--space-2); }
+  .provider-settings-heading .seg { grid-auto-columns: auto; }
+  .provider-settings-heading .seg.sm .seg-option { padding-inline: var(--space-1); }
+}
 .provider-settings-heading h4 {
   display: inline-flex;
   align-items: center;
