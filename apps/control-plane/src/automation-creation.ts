@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { isTerminal, runnerSupportsProtocol, type AutomationCreationRequest, type AutomationCreationSnapshot,
+import { isTerminal, managedWorktreeUnsupportedReason, runnerSupportsProtocol, type AutomationCreationRequest, type AutomationCreationSnapshot,
   type AutomationCreationResult, type AutomationSpec, type AutomationRunnerTarget, type SessionConfig,
   type WorkflowDecisionView } from "@wollipog/protocol";
 import type { ControlPlaneDb } from "./db.js";
@@ -110,6 +110,17 @@ export function prepareAutomationCreationSpec(
           },
         );
         if ("error" in resolvedTarget) return fail(resolvedTarget.error, 400);
+        const managedWorktreeRefusal = resolvedTarget.useWorktree ? managedWorktreeUnsupportedReason({
+          os: runner.os,
+          isolationMode: runner.runtime?.executionIsolation?.mode,
+          driver: agent.driver ?? "acp",
+          agentId,
+          agentName: agent.name,
+          agentSource: agent.source,
+          contextKind: agent.context?.kind,
+          targetAdapter: resolvedTarget.target.adapter,
+        }) : null;
+        if (managedWorktreeRefusal) return fail(managedWorktreeRefusal, 409);
         const targetSelection = runner.targetHarnessSelections?.find((selection) =>
           selection.targetId === resolvedTarget.target.id && selection.agentId === agentId);
         const selectedInstallationId = targetSelection?.installationId;
@@ -128,6 +139,9 @@ export function prepareAutomationCreationSpec(
           executionTargetId: resolvedTarget.target.id,
           adapter: resolvedTarget.target.adapter,
           workspaceStrategy: resolvedTarget.target.workspaceStrategy,
+          os: runner.os ?? null,
+          isolationMode: runner.runtime?.executionIsolation?.mode ?? null,
+          agentSource: agent.source ?? null,
           selectedInstallationId: selectedInstallationId ?? null,
         });
       }

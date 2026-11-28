@@ -629,10 +629,13 @@ test("review fixes: retry never discloses re-targeted schedule; suspended author
       operations: "all", projects: "all", destructiveConfirmation: "confirm",
     });
 
-    // 2. Finding 3: Approved custom campaign keeps its reviewed delegation even after owner defaults change.
+    // 2. Finding 3 (R1) + Finding 2 (R2): Approved custom campaign keeps its reviewed delegation AND allowance
+    // (concurrency & accepted follow-ups) even after owner Orchestrator defaults change.
     await h.call("auto_propose", { commandId: "pinned-delegation", payload: h.campaignSpec("custom") });
     const [campaignCard] = h.pending();
     assert.equal(campaignCard!.automation!.campaignDecisions!.decisions.follow_up_issue_publication, "human");
+    const reviewedConcurrency = campaignCard!.automation!.campaignDecisions!.budget.concurrency;
+    const reviewedFollowUps = campaignCard!.automation!.campaignDecisions!.budget.acceptedFollowUps;
     const approvedCampaign = await h.ownerCall("POST", `/api/assistant-threads/${h.thread.id}/confirmations/${campaignCard!.id}/approve-automation`, {
       digest: campaignCard!.automation!.digest,
     });
@@ -640,7 +643,11 @@ test("review fixes: retry never discloses re-targeted schedule; suspended author
     const defaultsBefore = h.orchestratorSettings.view(h.owner).defaults;
     h.orchestratorSettings.update(h.owner, {
       defaults: {
-        behavior: defaultsBefore.behavior,
+        behavior: {
+          ...defaultsBefore.behavior,
+          maximumConcurrentChildren: 8,
+          followUps: "execute_approved",
+        },
         execution: defaultsBefore.execution,
         delegation: {
           ...defaultsBefore.delegation,
@@ -650,6 +657,9 @@ test("review fixes: retry never discloses re-targeted schedule; suspended author
     });
     const campaignReadback = await h.call("auto_get", { automationId: campaignAutoId });
     assert.equal(campaignReadback.effectiveCampaign.delegation.decisions.follow_up_issue_publication, "human");
+    assert.equal(campaignReadback.effectiveCampaign.budget.concurrency, reviewedConcurrency);
+    assert.equal(campaignReadback.effectiveCampaign.budget.acceptedFollowUps, reviewedFollowUps);
+    assert.equal(campaignReadback.effectiveCampaign.behavior.followUps, "recommend_only");
 
     // 3. Finding 4: Crossing the reviewed first-occurrence cron boundary before approval refuses.
     // Clock is 08:00 UTC; propose a schedule firing at 08:05 UTC, then advance to 08:06 UTC before approval.
@@ -712,8 +722,53 @@ test("review fixes: retry never discloses re-targeted schedule; suspended author
     assert.equal(savedWorktree.action.request.useWorktree, true);
     assert.equal(savedWorktree.action.request.executionTargetId, worktreeTargetId);
 
-    // 5. Finding 2: Suspending the approving owner stops standalone schedule dispatch after thread closes.
+    // 5. Finding 3 (R2): Generic ACP agent on Linux provider-isolation host worktree refuses before creating a card.
+    const geminiAgent: AgentDefinition = {
+      id: "gemini", name: "Gemini CLI", driver: "acp", context: { kind: "native" }, source: "discovered",
+      command: "gemini", args: ["--acp"], env: {}, available: true,
+      capabilities: { models: [], effortLevels: [], slashCommands: [], supportsImages: false, supportsApprovals: true, permissionModes: ["default"] },
+    };
+    h.db.registerRunner({
+      runnerId: "r-provider-iso", hostname: "linux-provider", os: "linux", version: "fixture",
+      workspaces: [{ id: "w-iso", name: "Iso Repo", path: "/srv/iso-repo" }],
+      agents: [geminiAgent],
+      runtime: {
+        dataDir: "/fixture", worktreeRoot: "/fixture/worktrees", maxConcurrentSessions: 4,
+        executionIsolation: { mode: "provider", network: "inherit" },
+      },
+    }, h.now(), PROTOCOL_VERSION);
+    const isoWorktreeTargetId = executionTargetsForRunner(h.db.getRunner("r-provider-iso")!, false)
+      .find((candidate) => candidate.workspaceStrategy === "worktree")!.id;
+    await assert.rejects(
+      h.call("auto_propose", {
+        commandId: "acp-worktree-refused",
+        payload: h.standaloneSpec({
+          action: {
+            kind: "create_session",
+            request: {
+              runnerId: "r-provider-iso", workspaceId: "w-iso", agentId: "gemini",
+              executionTargetId: isoWorktreeTargetId, prompt: "Run in unsupported managed worktree.",
+            },
+          },
+        }),
+      }),
+      /can't run in a managed worktree on this machine/u,
+    );
+    assert.equal(h.pending().length, 0);
+
+    // 6. Finding 2 (R1) + Finding 1 (R2): Suspending the approving owner stops standalone schedule dispatch
+    // AND outbox delivery after thread closes, even when a second active admin created/rotated a trigger.
     h.threads.archive(h.owner, h.thread.id);
+    const secondAdminId = "user-second-admin";
+    h.db.raw().prepare("INSERT INTO identity_users (user_id, display_name, status, created_at, updated_at, default_name) VALUES (?, ?, 'active', ?, ?, 0)")
+      .run(secondAdminId, "Second Admin", h.now(), h.now());
+    h.db.raw().prepare("INSERT INTO identity_memberships (organization_id, user_id, role, created_at, updated_at) VALUES (?, ?, 'admin', ?, ?)")
+      .run(h.owner.organizationId, secondAdminId, h.now(), h.now());
+    const triggerRes = h.automations.createTrigger(worktreeAutoId, { kind: "webhook", name: "CI Hook" }, { kind: "human", id: secondAdminId }, h.now());
+    assert.equal(triggerRes.ok, true);
+    const rotatedRes = h.automations.rotateTrigger(worktreeAutoId, triggerRes.data!.trigger.triggerId, { kind: "human", id: secondAdminId }, h.now());
+    assert.equal(rotatedRes.ok, true);
+
     h.db.raw().prepare("UPDATE identity_users SET status='suspended' WHERE user_id=?").run(h.owner.userId);
     const sentBefore = h.sent.length;
     h.automations.tick(savedWorktree.nextFireAt!);
@@ -724,6 +779,28 @@ test("review fixes: retry never discloses re-targeted schedule; suspended author
     assert.equal(executions[0]!.sessionId, undefined);
     assert.equal(h.db.listAutomationCommands(executions[0]!.executionId).length, 0);
     assert.equal(h.sent.length, sentBefore);
+
+    // Also verify outbox recovery rejects an already-staged command when the approving owner is suspended
+    // despite the second active admin's trigger rotation.
+    h.db.raw().prepare("UPDATE identity_users SET status='active' WHERE user_id=?").run(h.owner.userId);
+    const savedBeforeStaged = h.db.getAutomation(worktreeAutoId)!;
+    const stagedStartSent = h.sent.length;
+    h.hub.sendToRunner = () => false; // Keep staged/queued without delivery
+    h.automations.tick(savedBeforeStaged.nextFireAt!);
+    const afterStageExecs = h.db.listAutomationExecutions(worktreeAutoId);
+    const stagedExec = afterStageExecs.find((e) => e.executionId !== executions[0]!.executionId)!;
+    assert.ok(stagedExec);
+    const stagedCmds = h.db.listAutomationCommands(stagedExec.executionId);
+    assert.equal(stagedCmds.length, 1);
+    // Simulate a command that was staged/queued before any send occurred, then owner is suspended before delivery.
+    h.db.raw().prepare("UPDATE automation_commands SET state='pending' WHERE command_id=?").run(stagedCmds[0]!.commandId);
+    h.db.raw().prepare("UPDATE identity_users SET status='suspended' WHERE user_id=?").run(h.owner.userId);
+    h.hub.sendToRunner = (_id, message) => { h.sent.push(message); return true; };
+    h.automations.tick(savedBeforeStaged.nextFireAt! + 60_000);
+    assert.equal(h.sent.length, stagedStartSent, "suspended approving owner's queued command must never be sent");
+    const settledCmd = h.db.listAutomationCommands(stagedExec.executionId)[0]!;
+    assert.equal(settledCmd.state, "rejected");
+    assert.match(settledCmd.lastError ?? "", /automation_author_inactive/u);
   } finally {
     await h.close();
   }

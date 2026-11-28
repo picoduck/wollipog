@@ -138,7 +138,14 @@ export function scheduledHumanAuthorRefusal(
   db: ControlPlaneDb,
   schedule: Pick<AutomationSchedule, "automationId" | "action" | "runnerPolicy">,
 ): string | null {
-  const event = definingEvent(db, schedule.automationId);
+  // Only events that define or re-enable the recurring schedule establish its authorizing human
+  // owner; creating or rotating an inbound trigger never re-authorizes the cron definition.
+  const event = db.raw().prepare(`SELECT actor_kind, actor_id FROM automation_events WHERE automation_id=?
+    AND kind IN ('created','updated','enabled','disabled')
+    AND NOT(kind='updated' AND actor_kind='system' AND actor_id=('automation:' || automation_id)
+      AND COALESCE(json_extract(detail,'$.installationPinned'),0)=1)
+    ORDER BY event_id DESC LIMIT 1`).get(schedule.automationId) as
+    { actor_kind: string; actor_id: string | null } | undefined;
   if (!event || event.actor_kind !== "human" || !event.actor_id) return null;
   const created = db.raw().prepare(`SELECT detail FROM automation_events
     WHERE automation_id=? AND kind='created' ORDER BY event_id LIMIT 1`).get(schedule.automationId) as

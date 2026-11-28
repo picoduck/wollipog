@@ -212,12 +212,18 @@ export function registerAssistantAutomationPropose(
         throw new AssistantRefusal(campaignDecisionsRaw.error);
       }
       const campaignDecisions = campaignDecisionsRaw ?? undefined;
-      // Pin the exact reviewed delegation policy (and Full Control operations when applicable)
-      // into the saved spec so later changes to the owner's general Orchestrator defaults cannot
-      // grant decisions or operations that were not approved in this review (#4976).
+      // Pin the exact reviewed delegation policy and allowance settings into the saved spec so
+      // later changes to the owner's general Orchestrator defaults cannot grant decisions,
+      // concurrency or follow-up authority that were not approved in this review (#4976).
       if (campaignDecisions && spec.action.kind === "create_session" && spec.action.request.campaign) {
         spec.action.request.orchestrator = {
           ...spec.action.request.orchestrator,
+          behavior: {
+            ...spec.action.request.orchestrator?.behavior,
+            ...(campaignDecisions.maximumConcurrentChildren !== undefined
+              ? { maximumConcurrentChildren: campaignDecisions.maximumConcurrentChildren } : {}),
+            ...(campaignDecisions.followUps !== undefined ? { followUps: campaignDecisions.followUps } : {}),
+          },
           delegation: {
             parentControl: campaignDecisions.parentControl,
             decisions: { ...campaignDecisions.decisions },
@@ -227,6 +233,13 @@ export function registerAssistantAutomationPropose(
           spec.action.request.campaign.fullControl = {
             ...spec.action.request.campaign.fullControl,
             operations: [...campaignDecisions.fullControlOperations],
+            budget: {
+              ...spec.action.request.campaign.fullControl?.budget,
+              costUsd: campaignDecisions.budget.costUsd,
+              toolCalls: campaignDecisions.budget.toolCalls,
+              concurrency: campaignDecisions.budget.concurrency,
+              acceptedFollowUps: campaignDecisions.budget.acceptedFollowUps,
+            },
           };
         }
         const pinnedCampaignSpec = validateAutomationSpec(spec);

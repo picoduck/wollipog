@@ -356,6 +356,8 @@ export interface AssistantAutomationCampaignDecisionsPreview {
   controlMode: "custom" | "full_control";
   parentControl: "off" | "questions" | "questions_and_approvals";
   decisions: Record<string, "human" | "orchestrator">;
+  maximumConcurrentChildren?: number;
+  followUps?: "recommend_only" | "execute_approved";
   fullControlOperations?: import("./index.js").CampaignAuthorityOperation[];
   delegatablePolicyIds?: string[];
   budget: {

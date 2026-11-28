@@ -357,6 +357,8 @@ export class ScheduledCampaignRuntime {
       controlMode: campaign.controlMode,
       parentControl: launch.policy.delegation.parentControl,
       decisions: { ...launch.policy.delegation.decisions },
+      maximumConcurrentChildren: launch.policy.behavior.maximumConcurrentChildren,
+      followUps: launch.policy.behavior.followUps,
       ...(fullControlOperations ? { fullControlOperations: [...fullControlOperations] } : {}),
       ...(delegatablePolicyIds ? { delegatablePolicyIds: [...delegatablePolicyIds] } : {}),
       budget,
