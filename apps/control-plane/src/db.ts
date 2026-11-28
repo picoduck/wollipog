@@ -17934,7 +17934,10 @@ export class ControlPlaneDb {
           : Boolean(account) && (provider === "codex" ||
             (runnerSupportsProtocol(runner.protocolVersion, "claudeSubscriptionUsageRefresh") &&
               claudeUsageProbeable(displayAgent)));
-        const sweepRefreshable = refreshable || (!account && (
+        const canReceiveUnmappedAutoProbe =
+          runnerSupportsProtocol(runner.protocolVersion, "subscriptionUsageAutoRefresh") ||
+          runnerSupportsProtocol(runner.protocolVersion, "antigravitySubscriptionUsage");
+        const sweepRefreshable = refreshable || (!account && canReceiveUnmappedAutoProbe && (
           (provider === "codex" && runnerSupportsProtocol(runner.protocolVersion, "subscriptionUsage")) ||
           (provider === "claude" && runnerSupportsProtocol(runner.protocolVersion, "claudeSubscriptionUsageRefresh") &&
             claudeUsageProbeable(displayAgent))

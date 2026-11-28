@@ -433,6 +433,58 @@ test("manual Refresh All probes a replacement installation when selectionChanged
   manager.shutdown();
 });
 
+test("manual Refresh All probes a source whose sourceGeneration changed later in a stale sweep (#4984)", async () => {
+  let clock = 70_000_000;
+  let currentCommand = "/opt/agy-a/agy";
+  let releaseCodex!: () => void;
+  const codexGate = new Promise<void>((resolve) => { releaseCodex = resolve; });
+  const probedAgy: string[] = [];
+
+  const manager = new SubscriptionUsageManager({
+    runnerId: "runner-1",
+    agents: () => [{ ...antigravityAgent(), command: currentCommand }, codexAgent()],
+    antigravityLaunchTarget: () => ({ command: currentCommand, version: "1.5.14" }),
+    resolveEnv: () => ({}),
+    authorizeProbe: () => ({ cwd: process.cwd() }),
+    publish: () => {},
+    now: () => clock,
+    probeAntigravity: async ({ command }) => {
+      probedAgy.push(command);
+      return {
+        state: "available",
+        buckets: [{
+          id: "gemini:five_hour",
+          label: "Gemini Models — Five-Hour Window",
+          usedPercent: command === "/opt/agy-a/agy" ? 80 : 9,
+          remainingPercent: command === "/opt/agy-a/agy" ? 20 : 91,
+          status: "available",
+        }],
+      };
+    },
+    probeCodex: async () => {
+      await codexGate;
+      return { state: "available", plan: "pro", rateLimits: { limitId: "codex", primary: { usedPercent: 25 } } };
+    },
+  });
+
+  // Stale sweep completes Antigravity target A, then blocks on the later Codex probe.
+  const staleSweep = manager.refreshAll({ staleOnly: true });
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  assert.deepEqual(probedAgy, ["/opt/agy-a/agy"]);
+
+  // Queue manual Refresh All while staleSweep is blocked on Codex, then commit Antigravity target B.
+  const manualAll = manager.refreshAll();
+  currentCommand = "/opt/agy-b/agy";
+  manager.syncSources();
+  releaseCodex();
+
+  const [, manualInventory] = await Promise.all([staleSweep, manualAll]);
+  assert.deepEqual(probedAgy, ["/opt/agy-a/agy", "/opt/agy-b/agy"]);
+  const agy = manualInventory.find((s) => s.provider === "antigravity");
+  assert.equal(agy?.buckets[0]?.usedPercent, 9, "Refresh All probes target B and returns B's reading");
+  manager.shutdown();
+});
+
 test("failed initial probe preserves placeholder fetchedAt while recording backoff (#4984)", async () => {
   let clock = 40_000_000;
   let probes = 0;

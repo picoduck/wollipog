@@ -11484,8 +11484,7 @@ export function subscriptionUsageSourceNeedsRefresh(
     ? (source.refreshable ?? (source.provider === "codex" && Boolean(source.providerAccountId)))
     : (source.refreshable === true ||
       source.autoRefreshable === true ||
-      (source.refreshable === undefined && source.provider === "codex") ||
-      (source.provider === "codex" && !source.providerAccountId));
+      (source.refreshable === undefined && source.provider === "codex"));
   if (!canRefresh) return false;
   if (source.state !== "available" || source.buckets.length === 0) {
     return source.freshness === "stale" || now - source.fetchedAt >= maxAgeMs;

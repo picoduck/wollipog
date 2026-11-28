@@ -1085,7 +1085,7 @@ export class SubscriptionUsageManager {
   }>();
   private refreshPromise: Promise<SubscriptionUsageSnapshot[]> | null = null;
   private staleRefreshPromise: Promise<SubscriptionUsageSnapshot[]> | null = null;
-  private staleRefreshState: { probed: Set<string>; selectionGeneration: number } | null = null;
+  private staleRefreshState: { probed: Map<string, number>; selectionGeneration: number } | null = null;
   private shuttingDown = false;
   private selectionGeneration = 0;
 
@@ -1704,7 +1704,7 @@ export class SubscriptionUsageManager {
     if (this.refreshPromise) return this.refreshPromise;
     if (options?.staleOnly) {
       if (this.staleRefreshPromise) return this.staleRefreshPromise;
-      const state = { probed: new Set<string>(), selectionGeneration: this.selectionGeneration };
+      const state = { probed: new Map<string, number>(), selectionGeneration: this.selectionGeneration };
       this.staleRefreshState = state;
       this.staleRefreshPromise = this.refreshAllNow(options, undefined, state.probed).finally(() => {
         this.staleRefreshPromise = null;
@@ -1773,8 +1773,8 @@ export class SubscriptionUsageManager {
 
   private async refreshAllNow(
     options?: SubscriptionUsageRefreshOptions,
-    skipSourceIds?: ReadonlySet<string>,
-    probedOut?: Set<string>,
+    skipSourceGenerations?: ReadonlyMap<string, number>,
+    probedOut?: Map<string, number>,
   ): Promise<SubscriptionUsageSnapshot[]> {
     this.syncSources();
     const selectionGeneration = this.selectionGeneration;
@@ -1783,7 +1783,8 @@ export class SubscriptionUsageManager {
     // one provider HOME; the control plane derives a bounded deadline from this source count.
     // Duplicate manual requests share refreshPromise and each source has its own minimum interval.
     for (const source of this.sources()) {
-      if (skipSourceIds?.has(source.sourceId)) continue;
+      const currentSourceGen = this.sourceGeneration.get(source.sourceId) ?? 0;
+      if (skipSourceGenerations?.get(source.sourceId) === currentSourceGen) continue;
       await this.refreshSource(source, selectionGeneration, options, probedOut);
     }
     return this.inventory();
@@ -1793,7 +1794,7 @@ export class SubscriptionUsageManager {
     source: SubscriptionSource,
     selectionGeneration: number,
     options?: SubscriptionUsageRefreshOptions,
-    probedOut?: Set<string>,
+    probedOut?: Map<string, number>,
   ): Promise<void> {
     if (!this.probed(source)) return;
     while (true) {
@@ -1805,7 +1806,7 @@ export class SubscriptionUsageManager {
           if (!this.shuttingDown &&
               this.selectionGeneration === selectionGeneration &&
               (this.sourceGeneration.get(source.sourceId) ?? 0) === sourceGen) {
-            probedOut?.add(source.sourceId);
+            probedOut?.set(source.sourceId, sourceGen);
           }
           return;
         }
@@ -1828,7 +1829,7 @@ export class SubscriptionUsageManager {
         if (!this.shuttingDown &&
             this.selectionGeneration === selectionGeneration &&
             (this.sourceGeneration.get(source.sourceId) ?? 0) === sourceGen) {
-          probedOut?.add(source.sourceId);
+          probedOut?.set(source.sourceId, sourceGen);
         }
       } finally {
         if (this.activeSourceProbes.get(source.sourceId) === entry) {
