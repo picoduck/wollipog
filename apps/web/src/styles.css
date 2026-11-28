@@ -11428,9 +11428,15 @@ textarea {
   row-gap: var(--space-1);
 }
 .provider-account-signing-title {
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
   overflow: visible;
+  white-space: normal;
+  overflow-wrap: break-word;
 }
+.provider-account-signing-title > svg { flex: none; }
+.provider-account-signing-title > span { min-width: 0; }
 .provider-account-actions {
   display: flex;
   flex: none;
