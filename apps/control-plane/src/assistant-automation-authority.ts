@@ -1,7 +1,7 @@
 import type { AutomationSpec, AutomationSchedule } from "@wollipog/protocol";
 import type { DatabaseSync } from "node:sqlite";
 import type { ControlPlaneDb } from "./db.js";
-import type { HumanPrincipal } from "./identity.js";
+import { PERSONAL_ORGANIZATION_ID, type HumanPrincipal } from "./identity.js";
 import { AssistantRefusal, type AssistantTarget } from "./assistant-connections.js";
 
 export type AssistantAutomationOperation = "auto_create" | "auto_update" | "auto_enable" | "auto_pause";
@@ -127,4 +127,37 @@ export function auditAssistantAutomationOccurrence(db: ControlPlaneDb, automatio
   db.raw().prepare("INSERT INTO assistant_automation_occurrence_audit(automation_id,execution_id,connection_id,grant_revision,owner_user_id,operation,outcome,reason,created_at) VALUES (?,?,?,?,?,?,?,?,?)")
     .run(automationId, executionId, authorization.connectionId, connection?.revision ?? null,
       authorization.ownerUserId, authorization.operation, outcome, reason?.split(":", 1)[0] ?? null, Date.now());
+}
+
+/** Rechecks current owner authority and target access for standalone schedules authored by a
+ * recorded human user (including owner-approved Assistant thread schedules, #4976). Legacy
+ * synthetic actors with no identity_users record keep existing behavior; a recorded user or
+ * owner-approved schedule fails closed if the author is suspended, demoted, removed, or loses
+ * access to any schedule target. */
+export function scheduledHumanAuthorRefusal(
+  db: ControlPlaneDb,
+  schedule: Pick<AutomationSchedule, "automationId" | "action" | "runnerPolicy">,
+): string | null {
+  const event = definingEvent(db, schedule.automationId);
+  if (!event || event.actor_kind !== "human" || !event.actor_id) return null;
+  const created = db.raw().prepare(`SELECT detail FROM automation_events
+    WHERE automation_id=? AND kind='created' ORDER BY event_id LIMIT 1`).get(schedule.automationId) as
+    { detail: string | null } | undefined;
+  let ownerApproved = false;
+  if (created?.detail) {
+    try {
+      const parsed = JSON.parse(created.detail) as { ownerConfirmationId?: unknown; occurrenceId?: unknown };
+      ownerApproved = typeof parsed.ownerConfirmationId === "string" || typeof parsed.occurrenceId === "string";
+    } catch { /* ignore malformed detail */ }
+  }
+  const knownUser = Boolean(db.raw().prepare("SELECT 1 FROM identity_users WHERE user_id=?").get(event.actor_id));
+  if (!ownerApproved && !knownUser) return null;
+  const human = db.automationCreationHuman(event.actor_id, PERSONAL_ORGANIZATION_ID);
+  if (!human) {
+    return "automation_author_inactive: The schedule's authorizing owner is no longer an active owner or admin. Re-authorize the schedule.";
+  }
+  if (!ownerCanAccessAutomation(db, human, schedule)) {
+    return "automation_author_target_excluded: A schedule target exceeds its authorizing owner's current access. Restore access or update the schedule.";
+  }
+  return null;
 }

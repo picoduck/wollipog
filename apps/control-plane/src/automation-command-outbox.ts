@@ -15,7 +15,7 @@ import {
 import type { ControlPlaneDb } from "./db.js";
 import type { Hub } from "./hub.js";
 import { isTransientProviderError } from "./provider-error.js";
-import { scheduledAssistantOwner, auditAssistantAutomationOccurrence } from "./assistant-automation-authority.js";
+import { scheduledAssistantOwner, scheduledHumanAuthorRefusal, auditAssistantAutomationOccurrence } from "./assistant-automation-authority.js";
 import { AssistantRefusal } from "./assistant-connections.js";
 
 type Logger = { warn: (message: string) => void };
@@ -95,7 +95,14 @@ export class AutomationCommandOutbox {
       const execution = this.db.getAutomationExecution(row.executionId);
       const schedule = execution && this.db.getAutomation(execution.automationId, true);
       if (schedule) {
-        try { scheduledAssistantOwner(this.db, {...schedule, ...execution?.specSnapshot}, row.executionId); }
+        try {
+          const snapshot = {...schedule, ...execution?.specSnapshot};
+          const assistant = scheduledAssistantOwner(this.db, snapshot, row.executionId);
+          if (!assistant) {
+            const humanRefusal = scheduledHumanAuthorRefusal(this.db, snapshot);
+            if (humanRefusal) throw new AssistantRefusal(humanRefusal);
+          }
+        }
         catch (error) {
           if (!(error instanceof AssistantRefusal)) throw error;
           auditAssistantAutomationOccurrence(this.db, schedule.automationId, row.executionId, "refused", error.message);

@@ -6,6 +6,7 @@ import type { ControlPlaneDb } from "./db.js";
 import type { AgentPrincipal, AuthPrincipal } from "./identity.js";
 import type { Hub } from "./hub.js";
 import { automationCapabilityError, pinAutomationSpec, validateAutomationSpec } from "./automations.js";
+import { resolveExecutionTarget } from "./execution-targets.js";
 import { nextCronFire } from "@wollipog/protocol/cron-schedule";
 import { auditDigest, capabilityConfigError, claudeModelConfigForValidation, defaultPermissionModeForNewSession, resolveEffectiveModelEffort, type ServiceResult, type SessionsService } from "./sessions.js";
 import { AUTOMATION_PROPOSAL_TTL_MS, AUTOMATION_APPROVAL_TTL_MS } from "./automation-creation-lifecycle.js";
@@ -39,7 +40,6 @@ export function prepareAutomationCreationSpec(
   });
   const targets: AutomationRunnerTarget[] = [];
   const action = spec.action;
-  if (action.kind !== "prompt_session") action.request.useWorktree ??= false;
   if (action.kind === "prompt_session") {
     if (!deps.db.canAccessSession(principal, action.sessionId)) return fail("Target session is outside this session's audience", 404);
     const target = deps.db.getSession(action.sessionId);
@@ -82,6 +82,55 @@ export function prepareAutomationCreationSpec(
       const agentId = pin ? deps.db.resolveSavedHarnessInstallation(target.runnerId, pin) : target.agentId;
       const agent = runner.agents.find((a) => a.id === agentId && a.available);
       if (!agentId || !agent || !deps.db.getAgentLaunch(target.runnerId, agentId)) return fail("The selected agent installation is unavailable");
+      if (action.kind === "create_session") {
+        if (action.request.executionTargetId && !runnerSupportsProtocol(runner.protocolVersion, "executionTargets")) {
+          return fail("Update this automation's machine before selecting an execution target");
+        }
+        // Online/offline host availability is transient for a recurring schedule (wait/alternate
+        // policies handle offline runners), so evaluate host targets as if online while still
+        // enforcing unknown IDs, strategy conflicts, agent compatibility and non-host availability.
+        const targetRunner = runner.status === "online" ? runner : {
+          ...runner,
+          status: "online" as const,
+          ...(runner.executionTargets ? {
+            executionTargets: runner.executionTargets.map((candidate) =>
+              candidate.adapter === "host" && candidate.unavailableReason === "runner is offline"
+                ? { ...candidate, available: true, unavailableReason: undefined }
+                : candidate),
+          } : {}),
+        };
+        const resolvedTarget = resolveExecutionTarget(
+          targetRunner,
+          deps.db.boxIdForRunner(target.runnerId) !== null,
+          {
+            executionTargetId: action.request.executionTargetId,
+            useWorktree: action.request.useWorktree,
+            agentId,
+            agentContext: agent.context,
+          },
+        );
+        if ("error" in resolvedTarget) return fail(resolvedTarget.error, 400);
+        const targetSelection = runner.targetHarnessSelections?.find((selection) =>
+          selection.targetId === resolvedTarget.target.id && selection.agentId === agentId);
+        const selectedInstallationId = targetSelection?.installationId;
+        if (selectedInstallationId) {
+          if (!runnerSupportsProtocol(runner.protocolVersion, "targetHarnessInstallations")) {
+            return fail("Selected target harness installation requires a newer runner");
+          }
+          const candidate = resolvedTarget.target.harnessInstallations?.find((item) =>
+            item.agentId === agentId && item.id === selectedInstallationId && item.available);
+          if (!candidate || !targetSelection?.available) {
+            return fail("Selected target harness installation is unavailable; choose another installation in Machine settings");
+          }
+        }
+        if (target === targets[0]) action.request.useWorktree = resolvedTarget.useWorktree;
+        states.push({
+          executionTargetId: resolvedTarget.target.id,
+          adapter: resolvedTarget.target.adapter,
+          workspaceStrategy: resolvedTarget.target.workspaceStrategy,
+          selectedInstallationId: selectedInstallationId ?? null,
+        });
+      }
       const config: SessionConfig = { ...inheritedConfig, ...action.request.config };
       const configError = capabilityConfigError(claudeModelConfigForValidation(config, agent.capabilities, agent.driver ?? "acp"), agent.capabilities);
       if (configError) return fail(configError);

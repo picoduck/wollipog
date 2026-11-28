@@ -155,10 +155,8 @@ export function registerAssistantAutomationPropose(
         if (prior.operation !== ASSISTANT_AUTOMATION_PROPOSE || prior.argumentsDigest !== argumentsDigest) {
           throw new AssistantRefusal("This command ID already belongs to another request. Read command_get before retrying.");
         }
-        const automation = prior.resourceId ? db.getAutomation(prior.resourceId) : null;
         return {
           receipt: prior,
-          ...(automation ? { automation } : {}),
           recovery: "This automation proposal already ran. Read command_get and auto_get to inspect the saved schedule; do not submit it again.",
         };
       }
@@ -214,11 +212,34 @@ export function registerAssistantAutomationPropose(
         throw new AssistantRefusal(campaignDecisionsRaw.error);
       }
       const campaignDecisions = campaignDecisionsRaw ?? undefined;
+      // Pin the exact reviewed delegation policy (and Full Control operations when applicable)
+      // into the saved spec so later changes to the owner's general Orchestrator defaults cannot
+      // grant decisions or operations that were not approved in this review (#4976).
+      if (campaignDecisions && spec.action.kind === "create_session" && spec.action.request.campaign) {
+        spec.action.request.orchestrator = {
+          ...spec.action.request.orchestrator,
+          delegation: {
+            parentControl: campaignDecisions.parentControl,
+            decisions: { ...campaignDecisions.decisions },
+          },
+        };
+        if (campaignDecisions.controlMode === "full_control" && campaignDecisions.fullControlOperations) {
+          spec.action.request.campaign.fullControl = {
+            ...spec.action.request.campaign.fullControl,
+            operations: [...campaignDecisions.fullControlOperations],
+          };
+        }
+        const pinnedCampaignSpec = validateAutomationSpec(spec);
+        if (!pinnedCampaignSpec.ok) {
+          throw new AssistantRefusal(pinnedCampaignSpec.error ?? "Prepared campaign automation configuration is invalid.");
+        }
+      }
 
       const { display: targetDisplay, label: targetLabel } = buildTargetDisplay(db, spec);
       const bindingDigest = auditDigest({
         targetDigest,
         specDigest: auditDigest(spec),
+        nextFireAt: spec.enabled ? previewNextFireAt : null,
         campaignDecisions: campaignDecisions ?? null,
       })!;
       const binding: OwnerConfirmationBinding = {
@@ -300,8 +321,7 @@ export function registerAssistantAutomationPropose(
         return { receipt: receipts.get(live.id, args.commandId), automation: saved };
       } catch (error) {
         if (error instanceof AlreadyReserved) {
-          const automation = error.receipt.resourceId ? db.getAutomation(error.receipt.resourceId) : null;
-          return { receipt: error.receipt, ...(automation ? { automation } : {}) };
+          return { receipt: error.receipt };
         }
         throw error;
       }

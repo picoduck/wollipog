@@ -356,7 +356,7 @@ export interface AssistantAutomationCampaignDecisionsPreview {
   controlMode: "custom" | "full_control";
   parentControl: "off" | "questions" | "questions_and_approvals";
   decisions: Record<string, "human" | "orchestrator">;
-  fullControlOperations?: string[];
+  fullControlOperations?: import("./index.js").CampaignAuthorityOperation[];
   delegatablePolicyIds?: string[];
   budget: {
     costUsd: number;

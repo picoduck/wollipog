@@ -29,6 +29,7 @@ import { ASSISTANT_DISCOVERY_MAX_BYTES, createAssistantOperations } from "./assi
 import { registerAssistantSessionOperations } from "./assistant-session-operations.js";
 import { createAssistantOwnerConfirmationService, createAssistantThreads } from "./assistant-threads.js";
 import { registerAssistantThreadRoutes } from "./assistant-thread-routes.js";
+import { executionTargetsForRunner } from "./execution-targets.js";
 import type { HumanPrincipal } from "./identity.js";
 
 const claude: AgentDefinition = {
@@ -357,11 +358,11 @@ test("AC2 & AC3: standalone automation approval saves exact owner-authorized sch
       0,
     );
 
-    // Retrying auto_propose with same commandId after approval reconciles receipt, no duplicate.
+    // Retrying auto_propose with same commandId after approval reconciles receipt only, no duplicate or live content leak.
     const retry = await h.call("auto_propose", { commandId: "review-1", payload: spec });
     assert.equal(retry.receipt.status, "succeeded");
     assert.equal(retry.receipt.resourceId, automationId);
-    assert.equal(retry.automation.automationId, automationId);
+    assert.equal(retry.automation, undefined, "retry returns receipt only; use auto_get for authorized readback");
     assert.equal(h.db.listAutomations().length, 1);
 
     // Reusing the same commandId with different arguments refuses.
@@ -587,6 +588,142 @@ test("AC3 & AC4: paused schedule stays paused and restart recovery finishes an i
     // Running resumeInterrupted again does nothing.
     await h.confirmations.resumeInterrupted();
     assert.equal(h.db.listAutomations().length, 1);
+  } finally {
+    await h.close();
+  }
+});
+
+test("review fixes: retry never discloses re-targeted schedule; suspended author stops standalone dispatch; campaign delegation stays pinned; cron boundary drift refuses; execution targets validate", async () => {
+  const h = await harness();
+  try {
+    // 1. Finding 1: Project-scoped retry must not disclose an edited schedule moved to another project.
+    h.db.assistantConnections.configure(h.thread.connectionId!, {
+      operations: "all", projects: [h.projectA.id], destructiveConfirmation: "confirm",
+    });
+    const projectASpec = h.standaloneSpec();
+    await h.call("auto_propose", { commandId: "retarget-1", payload: projectASpec });
+    const [retargetCard] = h.pending();
+    const approvedRetarget = await h.ownerCall("POST", `/api/assistant-threads/${h.thread.id}/confirmations/${retargetCard!.id}/approve-automation`, {
+      digest: retargetCard!.automation!.digest,
+    });
+    const retargetAutoId = approvedRetarget.body.confirmation.outcome.automationId as string;
+    const editedToB = h.automations.update(retargetAutoId, h.standaloneSpec({
+      action: {
+        kind: "create_session",
+        request: {
+          runnerId: "r-primary", workspaceId: "w-other",
+          projectId: h.projectB.id, projectLocationId: h.locationB.id,
+          agentId: "claude", useWorktree: true, prompt: "SECRET PROJECT B PROMPT",
+        },
+      },
+    }), { kind: "human", id: h.owner.userId }, h.now());
+    assert.equal(editedToB.ok, true);
+    await assert.rejects(h.call("auto_get", { automationId: retargetAutoId }), /excluded|selected projects/u);
+    const retryRetarget = await h.call("auto_propose", { commandId: "retarget-1", payload: projectASpec });
+    assert.equal(retryRetarget.receipt.resourceId, retargetAutoId);
+    assert.equal(retryRetarget.automation, undefined);
+    assert.ok(!JSON.stringify(retryRetarget).includes("SECRET PROJECT B PROMPT"));
+
+    // Restore Full Access for the remaining checks.
+    h.db.assistantConnections.configure(h.thread.connectionId!, {
+      operations: "all", projects: "all", destructiveConfirmation: "confirm",
+    });
+
+    // 2. Finding 3: Approved custom campaign keeps its reviewed delegation even after owner defaults change.
+    await h.call("auto_propose", { commandId: "pinned-delegation", payload: h.campaignSpec("custom") });
+    const [campaignCard] = h.pending();
+    assert.equal(campaignCard!.automation!.campaignDecisions!.decisions.follow_up_issue_publication, "human");
+    const approvedCampaign = await h.ownerCall("POST", `/api/assistant-threads/${h.thread.id}/confirmations/${campaignCard!.id}/approve-automation`, {
+      digest: campaignCard!.automation!.digest,
+    });
+    const campaignAutoId = approvedCampaign.body.confirmation.outcome.automationId as string;
+    const defaultsBefore = h.orchestratorSettings.view(h.owner).defaults;
+    h.orchestratorSettings.update(h.owner, {
+      defaults: {
+        behavior: defaultsBefore.behavior,
+        execution: defaultsBefore.execution,
+        delegation: {
+          ...defaultsBefore.delegation,
+          decisions: { ...defaultsBefore.delegation.decisions, follow_up_issue_publication: "orchestrator" },
+        },
+      },
+    });
+    const campaignReadback = await h.call("auto_get", { automationId: campaignAutoId });
+    assert.equal(campaignReadback.effectiveCampaign.delegation.decisions.follow_up_issue_publication, "human");
+
+    // 3. Finding 4: Crossing the reviewed first-occurrence cron boundary before approval refuses.
+    // Clock is 08:00 UTC; propose a schedule firing at 08:05 UTC, then advance to 08:06 UTC before approval.
+    const boundarySpec = h.standaloneSpec({ cron: "5 8 * * *", name: "Boundary Review" });
+    await h.call("auto_propose", { commandId: "boundary-1", payload: boundarySpec });
+    const [boundaryCard] = h.pending();
+    const countBeforeBoundary = h.db.listAutomations().length;
+    h.advance(6 * 60_000);
+    const boundaryRes = await h.ownerCall("POST", `/api/assistant-threads/${h.thread.id}/confirmations/${boundaryCard!.id}/approve-automation`, {
+      digest: boundaryCard!.automation!.digest,
+    });
+    assert.equal(boundaryRes.status, 200);
+    assert.equal(boundaryRes.body.confirmation.status, "refused");
+    assert.equal(h.db.listAutomations().length, countBeforeBoundary);
+
+    // 4. Finding 5: Unknown executionTargetId refuses before creating a card; valid worktree target with omitted useWorktree resolves useWorktree: true.
+    await assert.rejects(
+      h.call("auto_propose", {
+        commandId: "bad-target",
+        payload: h.standaloneSpec({
+          action: {
+            kind: "create_session",
+            request: {
+              runnerId: "r-primary", workspaceId: "w-main",
+              projectId: h.projectA.id, projectLocationId: h.locationA.id,
+              agentId: "claude", executionTargetId: "host:r-primary:nonexistent",
+              prompt: "Should refuse.",
+            },
+          },
+        }),
+      }),
+      /execution target is unknown/u,
+    );
+    assert.equal(h.pending().length, 0);
+
+    const worktreeTargetId = executionTargetsForRunner(h.db.getRunner("r-primary")!, false)
+      .find((candidate) => candidate.workspaceStrategy === "worktree")!.id;
+    const worktreeTargetSpec: AutomationSpec = {
+      ...h.standaloneSpec({ name: "Explicit Worktree Target" }),
+      action: {
+        kind: "create_session",
+        request: {
+          runnerId: "r-primary", workspaceId: "w-main",
+          projectId: h.projectA.id, projectLocationId: h.locationA.id,
+          agentId: "claude", executionTargetId: worktreeTargetId,
+          prompt: "Use explicit worktree target without specifying useWorktree.",
+        },
+      },
+    };
+    await h.call("auto_propose", { commandId: "worktree-target-1", payload: worktreeTargetSpec });
+    const [worktreeCard] = h.pending();
+    assert.equal(worktreeCard!.automation!.snapshot.spec.action.kind, "create_session");
+    assert.equal(worktreeCard!.automation!.snapshot.spec.action.request.useWorktree, true);
+    const approvedWorktree = await h.ownerCall("POST", `/api/assistant-threads/${h.thread.id}/confirmations/${worktreeCard!.id}/approve-automation`, {
+      digest: worktreeCard!.automation!.digest,
+    });
+    const worktreeAutoId = approvedWorktree.body.confirmation.outcome.automationId as string;
+    const savedWorktree = h.db.getAutomation(worktreeAutoId)!;
+    assert.equal(savedWorktree.action.kind, "create_session");
+    assert.equal(savedWorktree.action.request.useWorktree, true);
+    assert.equal(savedWorktree.action.request.executionTargetId, worktreeTargetId);
+
+    // 5. Finding 2: Suspending the approving owner stops standalone schedule dispatch after thread closes.
+    h.threads.archive(h.owner, h.thread.id);
+    h.db.raw().prepare("UPDATE identity_users SET status='suspended' WHERE user_id=?").run(h.owner.userId);
+    const sentBefore = h.sent.length;
+    h.automations.tick(savedWorktree.nextFireAt!);
+    const executions = h.db.listAutomationExecutions(worktreeAutoId);
+    assert.equal(executions.length, 1);
+    assert.equal(executions[0]!.status, "failed");
+    assert.match(executions[0]!.error ?? "", /automation_author_inactive/u);
+    assert.equal(executions[0]!.sessionId, undefined);
+    assert.equal(h.db.listAutomationCommands(executions[0]!.executionId).length, 0);
+    assert.equal(h.sent.length, sentBefore);
   } finally {
     await h.close();
   }
