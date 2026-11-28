@@ -11656,38 +11656,49 @@ test("Codex service tiers fail closed on explicit pre-v126 input while implicit 
   assert.equal(db.getSession(current.data!.id)!.effort, "high", "tier changes preserve reasoning effort");
 });
 
-test("Codex service-tier drift heals without blocking unrelated config changes or restart", () => {
-  const { db, hub, svc } = makeHarness();
-  const meta = runnerMeta();
-  const codex = meta.agents.find((agent) => agent.id === CODEX_APP_AGENT_ID)!;
-  codex.capabilities!.models = [{
-    id: "retired-model", default: true, efforts: ["low", "high"],
-    serviceTiers: [{ id: "fast", name: "Fast" }], defaultServiceTier: "fast",
-  }];
-  db.registerRunner(meta, Date.now(), 126);
-  const created = svc.createSession({
-    runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentId: CODEX_APP_AGENT_ID,
-    config: { model: "retired-model", serviceTier: "fast" },
-  });
-  assert.ok(created.ok, created.error);
+test("Codex service-tier drift heals while a missing model requires explicit repair (#4989)", () => {
+  for (const missingModel of [false, true]) {
+    const { db, hub, svc } = makeHarness();
+    const meta = runnerMeta();
+    const codex = meta.agents.find((agent) => agent.id === CODEX_APP_AGENT_ID)!;
+    codex.capabilities!.models = [{
+      id: "retired-model", default: true, efforts: ["low", "high"],
+      serviceTiers: [{ id: "fast", name: "Fast" }], defaultServiceTier: "fast",
+    }];
+    db.registerRunner(meta, Date.now(), 126);
+    const created = svc.createSession({
+      runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentId: CODEX_APP_AGENT_ID,
+      config: { model: "retired-model", serviceTier: "fast" },
+    });
+    assert.ok(created.ok, created.error);
 
-  const drifted = runnerMeta();
-  const driftedCodex = drifted.agents.find((agent) => agent.id === CODEX_APP_AGENT_ID)!;
-  driftedCodex.capabilities!.models = [{
-    id: "replacement-model", default: true, efforts: ["low", "high"],
-    serviceTiers: [{ id: "flex", name: "Flex" }], defaultServiceTier: "flex",
-  }];
-  db.registerRunner(drifted, Date.now(), 126);
+    const drifted = runnerMeta();
+    const driftedCodex = drifted.agents.find((agent) => agent.id === CODEX_APP_AGENT_ID)!;
+    driftedCodex.capabilities!.models = [{
+      id: missingModel ? "replacement-model" : "retired-model", default: true, efforts: ["low", "high"],
+      serviceTiers: [{ id: "flex", name: "Flex" }], defaultServiceTier: "flex",
+    }];
+    db.registerRunner(drifted, Date.now(), 126);
 
-  const updated = svc.setConfig(created.data!.id, { effort: "high" });
-  assert.ok(updated.ok, updated.error);
-  assert.equal(updated.data!.model, "replacement-model");
-  assert.equal(updated.data!.serviceTier, "flex");
+    const effortChange = svc.setConfig(created.data!.id, { effort: "high" });
+    if (missingModel) {
+      assert.equal(effortChange.status, 409);
+      assert.match(effortChange.error ?? "", /retired-model.*not supported/);
+      assert.equal(db.getSession(created.data!.id)!.model, "retired-model");
+      assert.equal(db.getSession(created.data!.id)!.serviceTier, "fast", "a refused edit preserves the tier too");
+    }
+    const updated = missingModel
+      ? svc.setConfig(created.data!.id, { model: "replacement-model", effort: "high" })
+      : effortChange;
+    assert.ok(updated.ok, updated.error);
+    assert.equal(updated.data!.model, missingModel ? "replacement-model" : "retired-model");
+    assert.equal(updated.data!.serviceTier, "flex");
 
-  const restarted = svc.restart(created.data!.id);
-  assert.ok(restarted.ok, restarted.error);
-  assert.equal(db.getSession(created.data!.id)!.serviceTier, "flex");
-  assert.equal(hub.sentOfType("start_session").at(-1)!.spec.config.serviceTier, "flex");
+    const restarted = svc.restart(created.data!.id);
+    assert.ok(restarted.ok, restarted.error);
+    assert.equal(db.getSession(created.data!.id)!.serviceTier, "flex");
+    assert.equal(hub.sentOfType("start_session").at(-1)!.spec.config.serviceTier, "flex");
+  }
 });
 
 test("inherited service tiers respect rolling runner compatibility", () => {
