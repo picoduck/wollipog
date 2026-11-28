@@ -11,8 +11,8 @@ should surface automatically.
 
 Establish a clean baseline first: confirm the analysis tree matches the pinned `origin/main`
 commit before running. If the shared checkout is dirty or differs from `origin/main`, use the
-shared skill's detached analysis-worktree exception and install preflight; leave the shared
-checkout untouched.
+shared skill's detached or managed pinned analysis-worktree route and install preflight; leave
+the shared checkout untouched.
 
 Run the suite three times: `pnpm test`. Compare the failure sets. Then run the Playwright suite
 three times: `pnpm test:e2e`, from the repository root (the config and baseURL live there). Every
