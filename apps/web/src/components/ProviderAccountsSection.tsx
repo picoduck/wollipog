@@ -21,6 +21,7 @@ import { AccountIdentifier } from "./AccountIdentifier.js";
 import { conflictCurrent, RunningSessionAccountSettings } from "./ProviderAccountSettings.js";
 import { Modal } from "./common.js";
 import { AddProviderAccountDialog, providerLoginRunning, providerName, type ProviderCredentialImportOffer } from "./AddProviderAccountDialog.js";
+import { AgentIcon } from "./AgentIcon.js";
 import { ArrowDownIcon, ArrowUpIcon, MoreHorizontalIcon, SignInIcon } from "./Icons.js";
 import { SegmentedControl } from "./ui/ChoiceControls.js";
 import { ExpectedProviderAccount, providerAccountGroupRefusalSentence, providerAccountSelectionRefreshKey, providerAccountSkipLabel, useProviderAccountSelection } from "./ProviderAccountSelection.js";
@@ -317,7 +318,7 @@ function AccountMenu({ name, heading, busy, items }: {
  * expansion under it: its sign-in's steps or ending (#2996). While a sign-in runs for a label that is
  * a hidden email, `hiddenTitle` ("Signing In to Codex") replaces the mask, with "Email hidden" as line 2.
  */
-function ProviderAccountRow({ identity, label, hiddenTitle, profile, lease, status, actions, children, marker, rank, skip, usage, readinessNote }: {
+function ProviderAccountRow({ identity, provider, label, hiddenTitle, profile, lease, status, actions, children, marker, rank, skip, usage, readinessNote }: {
   /** "Default", or "Next Session" for the account Priority Order expects to use. */
   marker?: string;
   /** The account's place in the Priority Order, leading its name. */
@@ -326,6 +327,7 @@ function ProviderAccountRow({ identity, label, hiddenTitle, profile, lease, stat
   skip?: string;
   usage?: ReactNode;
   identity: string;
+  provider?: ProviderAccountDefinition["provider"];
   label: string;
   hiddenTitle?: string | null;
   profile?: string;
@@ -344,8 +346,12 @@ function ProviderAccountRow({ identity, label, hiddenTitle, profile, lease, stat
         <span className="row-body">
           <span className="row-line">
             {rank !== undefined && <span className="provider-account-rank"><span className="sr-only">Priority </span>{rank}</span>}
-            {hiddenTitle ? <span className="row-title provider-account-signing-title">{hiddenTitle}</span>
-              : <AccountIdentifier identity={identity} className="row-title" value={label} label="Account Email" />}
+            {hiddenTitle ? (
+              <span className="row-title provider-account-signing-title provider-label-inline">
+                {provider && <AgentIcon provider={provider} size={14} />}
+                <span>{hiddenTitle}</span>
+              </span>
+            ) : <AccountIdentifier identity={identity} className="row-title" value={label} label="Account Email" />}
             {marker && <span className="provider-default-marker">{marker}</span>}
             {meta && <StatusBadge meta={meta} />}
           </span>
@@ -421,7 +427,7 @@ function ProviderAccountGroup({ runner, online, provider, policy, canEdit, savin
   const fixedId = providerAccountPolicyFixedId(policy);
   return <div className="provider-account-group">
     <div className="provider-settings-heading">
-      <h4>{providerName(provider)}</h4>
+      <h4><AgentIcon provider={provider} size={14} /><span>{providerName(provider)}</span></h4>
       {offerModes ? (
         <SegmentedControl<"fixed" | "priority">
           className="sm"
@@ -1078,6 +1084,7 @@ export function ProviderAccountsSection({ runner, online, machineName, canManage
               <ProviderAccountRow
                 key={account.id}
                 identity={`${runner.runnerId}:${account.id}`}
+                provider={account.provider}
                 label={account.label}
                 hiddenTitle={login && providerSignInHiddenTitle(login, privacy.hide)}
                 profile={account.profile ? PROFILE_ACCESS[account.profile.access] : undefined}
@@ -1128,6 +1135,7 @@ export function ProviderAccountsSection({ runner, online, machineName, canManage
               <ProviderAccountRow
                 key={login.operationId}
                 identity={`${runner.runnerId}:${login.accountId}`}
+                provider={login.provider}
                 label={login.label}
                 hiddenTitle={providerSignInHiddenTitle(login, privacy.hide)}
                 status={running ? "signing_in" : providerSignInAlreadyOnMachine(login) ? "not_added" : null}

@@ -4,6 +4,7 @@ import { useAccountEmailPrivacy } from "../account-email-privacy.js";
 import { useApi } from "../api-context.js";
 import { AccountIdentifier, AccountIdentifierRevealButton, useAccountIdentifierReveal } from "./AccountIdentifier.js";
 import { isPersonalIdentifier } from "../personal-identifiers.js";
+import { AgentIcon } from "./AgentIcon.js";
 import { Modal } from "./common.js";
 import { useFeedback } from "./FeedbackProvider.js";
 import { FieldError } from "./FieldError.js";
@@ -218,7 +219,10 @@ export function AddProviderAccountDialog({ runnerId, machineName, accounts, logi
           <SegmentedControl<Provider>
             label="Provider"
             value={provider}
-            options={[{ value: "claude", label: "Claude" }, { value: "codex", label: "Codex" }]}
+            options={[
+              { value: "claude", label: <><AgentIcon provider="claude" size={14} /><span>Claude</span></>, ariaLabel: "Claude" },
+              { value: "codex", label: <><AgentIcon provider="codex" size={14} /><span>Codex</span></>, ariaLabel: "Codex" },
+            ]}
             onChange={(next) => {
               setProvider(next);
               setError(null);

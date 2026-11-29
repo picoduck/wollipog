@@ -6,6 +6,7 @@ import { statusMeta } from "../status-meta.js";
 import { useAccountEmailPrivacy } from "../account-email-privacy.js";
 import { AccountIdentifier } from "./AccountIdentifier.js";
 import { providerLoginRunning, providerName } from "./AddProviderAccountDialog.js";
+import { AgentIcon } from "./AgentIcon.js";
 import { CopyButton, Spinner } from "./common.js";
 import { FieldError } from "./FieldError.js";
 import { ExternalLinkIcon } from "./Icons.js";
@@ -281,12 +282,18 @@ export function ProviderLoginCard({ runnerId, login, revealScope = "", embedded 
       <div className="signin-head">
         <span className="signin-head-text">
           <strong className="signin-head-title">
-            {hiddenTitle ?? (
+            {hiddenTitle ? (
+              <span className="provider-label-inline"><AgentIcon provider={login.provider} size={14} /><span>{hiddenTitle}</span></span>
+            ) : (
               <AccountIdentifier identity={JSON.stringify([runnerId, login.accountId, login.operationId, revealScope])}
                 value={login.label} label="Account Email" />
             )}
           </strong>
-          <span className="signin-head-sub">{hiddenTitle ? "Email hidden" : providerName(login.provider)}</span>
+          <span className="signin-head-sub">
+            {hiddenTitle ? "Email hidden" : (
+              <span className="provider-label-inline"><AgentIcon provider={login.provider} size={14} /><span>{providerName(login.provider)}</span></span>
+            )}
+          </span>
         </span>
         {running && <StatusBadge meta={statusMeta("provider_account", "signing_in")} />}
         {running && (

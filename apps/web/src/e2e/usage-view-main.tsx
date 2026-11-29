@@ -295,6 +295,44 @@ if (params.get("claudeRefreshable") === "1") {
   subscription.sources = subscription.sources.map((source) =>
     source.providerAccountId === "claude-work" ? { ...source, refreshable: true } : source);
 }
+if (params.get("antigravityLayout") === "1") {
+  subscription.sources = [
+    {
+      runnerId: "r-build-box",
+      runnerName: "build-box",
+      runnerStatus: "online",
+      provider: "antigravity",
+      freshness: "stale",
+      plan: "google_ai_ultra",
+      fetchedAt: SUBSCRIPTION_NOW - 20 * 60_000,
+      sourceId: "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+      agentId: "google-antigravity",
+      agentName: "Google Antigravity",
+      state: "available",
+      accountLabel: "antigravity@example.com",
+      refreshable: true,
+      buckets: [
+        { id: "gemini:five_hour", label: "Gemini Models — Five-Hour Window", usedPercent: 0, remainingPercent: 100, status: "available" },
+      ],
+      credits: { hasCredits: false, balance: "0" },
+    },
+    {
+      runnerId: "r-long-box",
+      runnerName: "averylongunbrokenmachinenamewithoutspacesorhyphens0123456789",
+      runnerStatus: "online",
+      provider: "antigravity",
+      freshness: "stale",
+      fetchedAt: SUBSCRIPTION_NOW - 20 * 60_000,
+      sourceId: "b2c3d4e5f60718293a4b5c6d7e8f90a1",
+      agentId: "google-antigravity",
+      agentName: "Google Antigravity",
+      state: "unavailable",
+      refreshable: true,
+      detail: "No allowance windows were reported.",
+      buckets: [],
+    },
+  ];
+}
 if (params.get("sharedSubscription") === "1") {
   const shared = { provider: "claude" as const, agentId: "claude", agentName: "Claude Code", plan: "max",
     accountLabel: "primary@example.com", subscriptionKey: "shared-claude-max" };

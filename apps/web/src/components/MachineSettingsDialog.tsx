@@ -23,6 +23,7 @@ import {
 } from "../machine-settings.js";
 import { machineSettingsMutationError, runnerDisplay } from "../runners.js";
 import { Modal } from "./common.js";
+import { AgentIcon } from "./AgentIcon.js";
 import { useFeedback } from "./FeedbackProvider.js";
 import { FieldError } from "./FieldError.js";
 import { confirmDeleteMachine } from "./MachineDetail.js";
@@ -378,7 +379,10 @@ export function MachineSettingsDialog({
               const labelId = `${ids}-installations-${index}`;
               return (
                 <div className="field" key={group.key}>
-                  <span id={labelId}>{group.label}</span>
+                  <span className="machine-installation-group-label" id={labelId}>
+                    <AgentIcon driver={group.driver} agentName={group.harnessName} size={14} />
+                    <span>{group.label}</span>
+                  </span>
                   <ChoiceRows<string>
                     label={group.label}
                     labelledBy={labelId}

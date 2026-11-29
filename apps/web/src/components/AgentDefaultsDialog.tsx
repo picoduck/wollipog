@@ -8,6 +8,7 @@ import {
 } from "@wollipog/protocol";
 import { effortLabel } from "../format.js";
 import { modelOptionLabel } from "../agent-presentation.js";
+import { AgentIcon } from "./AgentIcon.js";
 import { Modal } from "./common.js";
 import { FieldError } from "./FieldError.js";
 import { Notice } from "./Notice.js";
@@ -186,6 +187,7 @@ export function AgentDefaultsDialog({
   return (
     <Modal
       title={`${option.name} Defaults`}
+      icon={<AgentIcon driver={option.driver} agentName={option.name} size={16} />}
       onClose={close}
       {...(returnFocusRef ? { returnFocusRef } : {})}
       tertiary={option.preference ? (

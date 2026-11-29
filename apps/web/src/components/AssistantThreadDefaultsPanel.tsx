@@ -32,6 +32,7 @@ import { useLeaveGuard } from "../leave-guard.js";
 import { maskedAccountTitles } from "../personal-identifiers.js";
 import { useOptionalStoreSelector } from "../store.js";
 import { AssistantDecisionDelegationDialog } from "./AssistantDecisionDelegationDialog.js";
+import { AgentIcon } from "./AgentIcon.js";
 import { MACHINE_ACCOUNT_POLICY, assistantAccountOptions } from "./AssistantThreadAccountField.js";
 import { useFeedback } from "./FeedbackProvider.js";
 import { SaveBar } from "./SaveBar.js";
@@ -354,11 +355,15 @@ function AssistantThreadDefaultsForm() {
     }
   };
 
-  const harnessOptions = (defaults?.harnesses ?? []).map((candidate) => ({
-    value: candidate.id,
-    label: assistantThreadHarnessLabel(candidate.id, defaults!.harnesses),
-    ...(candidate.available ? {} : { description: candidate.reason ?? "Not available on your machines." }),
-  }));
+  const harnessOptions = (defaults?.harnesses ?? []).map((candidate) => {
+    const label = assistantThreadHarnessLabel(candidate.id, defaults!.harnesses);
+    return {
+      value: candidate.id,
+      label,
+      swatch: <AgentIcon driver={candidate.id} agentName={label} size={14} />,
+      ...(candidate.available ? {} : { description: candidate.reason ?? "Not available on your machines." }),
+    };
+  });
   const modeDescription = MODE_OPTIONS.find((candidate) => candidate.value === draft.mode)?.description;
 
   return <>

@@ -5,6 +5,7 @@ import { useLeaveGuard } from "../leave-guard.js";
 import { useFeedback } from "./FeedbackProvider.js";
 import { useApi } from "../api-context.js";
 import { modelOptionLabel } from "../agent-presentation.js";
+import { AgentIcon } from "./AgentIcon.js";
 import { Notice } from "./Notice.js";
 import { SaveBar } from "./SaveBar.js";
 import { useSettingsPanelHead } from "./SettingsView.js";
@@ -83,10 +84,21 @@ export function ReviewSettingsPanel() {
         const model = r.capabilities.models.find(m => m.id === rule.model);
         return model?.efforts?.length ? model.efforts : r.capabilities.effortLevels;
       }))];
-      const harnesses = [...new Map(view.reviewers.map(r => [r.harness, { value: r.harness, label: r.name }])).values()];
-      if (!harnesses.some(h => h.value === rule.harness)) harnesses.push({ value: rule.harness, label: `${rule.harness === "codex" ? "Codex" : "Claude Code"} (Unavailable)` });
+      const harnesses = [...new Map(view.reviewers.map(r => [r.harness, {
+        value: r.harness,
+        label: r.name,
+        swatch: <AgentIcon driver={r.harness} agentName={r.name} size={14} />,
+      }])).values()];
+      if (!harnesses.some(h => h.value === rule.harness)) {
+        harnesses.push({
+          value: rule.harness,
+          label: `${rule.harness === "codex" ? "Codex" : "Claude Code"} (Unavailable)`,
+          swatch: <AgentIcon driver={rule.harness} size={14} />,
+        });
+      }
       const refused = !rule.allowSameFamily && sameReviewFamily(implementer.driver, null, rule.harness, rule.model);
       return <SettingsGroup key={agentHarnessIdentityKey(implementer)} title={`${implementer.name} Reviewer`}
+        icon={<AgentIcon driver={implementer.driver} agentName={implementer.name} size={16} />}
         intro={`Reviews sessions implemented with ${implementer.name}${implementer.context.kind === "wsl" ? ` in WSL ${implementer.context.distro}` : ""}.`}>
         <SelectRow title="Reviewer Harness" options={harnesses} value={rule.harness} disabled={busy}
           error={refused ? "This reviewer belongs to the implementer's model family. Choose another harness or explicitly allow it below." : null}
