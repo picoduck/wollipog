@@ -534,6 +534,7 @@ test("a sign-in whose label is a hidden email reads Signing In to Codex with Ema
     try {
       const row = ui.rows().at(-1)!;
       assert.equal(row.querySelector(".row-title")?.textContent, "Signing In to Codex");
+      assert.ok(row.querySelector(".row-title svg.agent-openai[aria-hidden='true']"));
       assert.deepEqual([...row.querySelectorAll(".provider-account-sub > span")].map((part) => part.textContent), ["Email hidden"]);
       assert.doesNotMatch(ui.container.innerHTML, /morgan@example\.com/);
     } finally {

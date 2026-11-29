@@ -11428,9 +11428,15 @@ textarea {
   row-gap: var(--space-1);
 }
 .provider-account-signing-title {
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
   overflow: visible;
+  white-space: normal;
+  overflow-wrap: break-word;
 }
+.provider-account-signing-title > svg { flex: none; }
+.provider-account-signing-title > span { min-width: 0; }
 .provider-account-actions {
   display: flex;
   flex: none;
@@ -11447,14 +11453,40 @@ textarea {
 .provider-account-group { min-width: 0; }
 .provider-settings-heading {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: var(--space-2);
+  gap: var(--space-1) var(--space-2);
   min-height: calc(var(--space-8) - var(--space-1));
   padding: var(--space-1) var(--space-3);
   background: var(--bg-elev-2);
 }
-.provider-settings-heading h4 { margin: 0; font: var(--type-small); }
+@media (max-width: 480px) {
+  /* Keep the provider icon/heading and Default Account | Priority Order segmented control on one
+     row down to 320px even in wider CI fallback fonts (DejaVu Sans), while keeping wrap as fallback. */
+  .provider-settings-heading {
+    gap: var(--space-1);
+    padding-inline: var(--space-2);
+  }
+  .provider-settings-heading .seg { grid-auto-columns: auto; }
+  .provider-settings-heading .seg.sm .seg-option {
+    padding-inline: var(--space-1);
+    font-size: var(--text-xs);
+  }
+}
+.provider-settings-heading h4 {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  margin: 0;
+  font: var(--type-small);
+}
+.provider-label-inline,
+.machine-installation-group-label {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+}
 .provider-account-group + .provider-account-group { border-top: 1px solid var(--border); }
 .provider-accounts-list > .row + .row { box-shadow: inset 0 1px 0 var(--border); }
 .provider-accounts-surface > .provider-account-group:first-child > .provider-settings-heading { border-top-left-radius: var(--radius-md); border-top-right-radius: var(--radius-md); }
@@ -12008,6 +12040,15 @@ button.chip[aria-pressed="true"] { background: var(--surface-selected); }
   font: var(--type-title);
   color: var(--text);
   overflow-wrap: anywhere;
+}
+.modal-title-with-icon {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+.modal-title-icon {
+  display: inline-flex;
+  flex: none;
 }
 .modal-desc {
   margin: 0;
@@ -18323,11 +18364,20 @@ button.review-finding-location {
 }
 .subscription-plan-heading {
   display: flex;
+  flex-wrap: wrap;
   grid-column: 1;
+  align-items: center;
+  gap: var(--space-1) var(--space-2);
+  min-width: 0;
+}
+.subscription-plan-title-group {
+  display: inline-flex;
   align-items: center;
   gap: var(--space-2);
   min-width: 0;
+  max-width: 100%;
 }
+.subscription-plan-title-group > svg { flex: none; }
 .subscription-plan-title {
   min-width: 0;
   margin: 0;
@@ -18476,7 +18526,17 @@ button.review-finding-location {
   gap: var(--space-0-5);
   min-width: 0;
 }
-.subscription-unavailable-name { font: var(--type-body-strong); }
+.subscription-unavailable-name {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+  font: var(--type-body-strong);
+}
+.subscription-unavailable-name > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
 .subscription-unavailable-reason {
   overflow-wrap: anywhere;
   color: var(--text-dim);
@@ -18890,7 +18950,18 @@ button.setting-row { cursor: pointer; }
 
 /* A group of settings (§5.1): a head, one sentence, one surface of rows, one foot line. */
 .settings-group-head { display: flex; align-items: center; gap: var(--space-3); min-width: 0; }
-.settings-group-title { margin: 0; color: var(--text); font: var(--type-section); }
+.settings-group-title {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin: 0;
+  color: var(--text);
+  font: var(--type-section);
+}
+.settings-group-icon {
+  display: inline-flex;
+  flex: none;
+}
 .settings-group-scope { color: var(--text-dim); font: var(--type-small); }
 .settings-group-action { margin-inline-start: auto; }
 .settings-group-desc,

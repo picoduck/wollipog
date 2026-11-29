@@ -2,15 +2,31 @@ import type { AgentDriverKind } from "@wollipog/protocol";
 
 export type AgentProvider = "openai" | "anthropic" | "google" | "other";
 
-/** Which vendor drives a session — by driver first, then the agent name as a fallback (for the
- * generic ACP driver, where the name carries the provider, e.g. "Claude Code" / "Gemini"). */
-export function agentProvider(driver: AgentDriverKind, agentName?: string | null): AgentProvider {
+export type AgentProviderHint =
+  | AgentProvider
+  | "codex"
+  | "claude"
+  | "antigravity"
+  | "gemini"
+  | "pi";
+
+/** Which vendor drives a session or setting — by explicit provider or driver first, then the
+ * agent name as a fallback (for the generic ACP driver, where the name carries the provider, e.g.
+ * "Claude Code", "Gemini", or "Google Antigravity"). */
+export function agentProvider(
+  driver?: AgentDriverKind | null,
+  agentName?: string | null,
+  provider?: AgentProviderHint | null,
+): AgentProvider {
+  if (provider === "openai" || provider === "codex") return "openai";
+  if (provider === "anthropic" || provider === "claude") return "anthropic";
+  if (provider === "google" || provider === "gemini" || provider === "antigravity") return "google";
   if (driver === "codex" || driver === "codex-app-server") return "openai";
   if (driver === "claude-code") return "anthropic";
   const n = (agentName ?? "").toLowerCase();
   if (/claude|anthropic/.test(n)) return "anthropic";
   if (/codex|gpt|openai/.test(n)) return "openai";
-  if (/gemini|google/.test(n)) return "google";
+  if (/gemini|google|antigravity/.test(n)) return "google";
   return "other";
 }
 
@@ -21,9 +37,19 @@ const ANTHROPIC =
   "M17.3041 3.541h-3.6718l6.696 16.918H24Zm-10.6082 0L0 20.459h3.7442l1.3693-3.5527h7.0052l1.3693 3.5528h3.7442L10.6041 3.541Zm-.3712 10.2232 2.2914-5.9456 2.2914 5.9456Z";
 const GEMINI = "M12 24A14.304 14.304 0 0 0 0 12 14.304 14.304 0 0 0 12 0a14.305 14.305 0 0 0 12 12 14.305 14.305 0 0 0-12 12";
 
-/** Small vendor logo for a session row (OpenAI/Codex, Anthropic, Gemini, or a generic dot). */
-export function AgentIcon({ driver, agentName, size = 14 }: { driver: AgentDriverKind; agentName?: string | null; size?: number }) {
-  const p = agentProvider(driver, agentName);
+/** Small vendor logo for a session row, heading, or picker (OpenAI/Codex, Anthropic, Google, or a generic dot). */
+export function AgentIcon({
+  driver,
+  provider,
+  agentName,
+  size = 14,
+}: {
+  driver?: AgentDriverKind;
+  provider?: AgentProviderHint | null;
+  agentName?: string | null;
+  size?: number;
+}) {
+  const p = agentProvider(driver, agentName, provider);
   const common = { className: `agent-icon agent-${p}`, viewBox: "0 0 24 24", width: size, height: size, fill: "currentColor", "aria-hidden": true } as const;
   if (p === "openai") return <svg {...common}><path d={OPENAI} /></svg>;
   if (p === "anthropic") return <svg {...common}><path d={ANTHROPIC} /></svg>;

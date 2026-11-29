@@ -121,3 +121,65 @@ test.describe("touch", () => {
     await expect(surface.locator(".pid-value")).toHaveText("codex@example.com");
   });
 });
+
+test("stale Antigravity header and long unavailable-source names keep icon, badge, and controls unobstructed (#4983)", async ({ page }) => {
+  for (const width of [320, 390, 640]) {
+    await page.setViewportSize({ width, height: 900 });
+    await page.goto("/usage-view-e2e.html?tab=subscriptions&subscriptions=1&antigravityLayout=1");
+
+    const surface = page.locator(".subscription-plan").first();
+    await expect(surface).toBeVisible();
+    const header = await surface.evaluate((element) => {
+      const bounds = element.getBoundingClientRect();
+      const icon = element.querySelector(".subscription-plan-title-group > svg.agent-google")?.getBoundingClientRect();
+      const title = element.querySelector(".subscription-plan-title")?.getBoundingClientRect();
+      const badge = element.querySelector(".subscription-plan-heading .status")?.getBoundingClientRect();
+      const controls = [...element.querySelectorAll(".subscription-plan-actions > button")].map((b) => b.getBoundingClientRect());
+      const overlaps = (a: DOMRect, b: DOMRect) =>
+        a.right > b.left + 0.5 && a.left < b.right - 0.5 && a.bottom > b.top + 0.5 && a.top < b.bottom - 0.5;
+      return {
+        iconVisible: Boolean(icon && icon.width >= 14 && icon.left >= bounds.left && icon.right <= bounds.right),
+        titleVisible: Boolean(title && title.width >= 80 && title.left >= bounds.left && title.right <= bounds.right),
+        badgeInside: Boolean(badge && badge.left >= bounds.left && badge.right <= bounds.right),
+        controlsInside: controls.length === 2 && controls.every((c) => c.left >= bounds.left && c.right <= bounds.right),
+        badgeOverlapsControl: Boolean(badge && controls.some((c) => overlaps(badge, c))),
+        badgeOverlapsTitle: Boolean(badge && title && overlaps(badge, title)),
+        iconOverlapsTitle: Boolean(icon && title && overlaps(icon, title)),
+        documentWidth: document.documentElement.scrollWidth,
+      };
+    });
+    expect(header.iconVisible, `icon at ${width}px`).toBe(true);
+    expect(header.titleVisible, `title at ${width}px`).toBe(true);
+    expect(header.badgeInside, `badge at ${width}px`).toBe(true);
+    expect(header.controlsInside, `controls at ${width}px`).toBe(true);
+    expect(header.badgeOverlapsControl, `badge vs controls at ${width}px`).toBe(false);
+    expect(header.badgeOverlapsTitle, `badge vs title at ${width}px`).toBe(false);
+    expect(header.iconOverlapsTitle, `icon vs title at ${width}px`).toBe(false);
+    expect(header.documentWidth, `scrollWidth at ${width}px`).toBeLessThanOrEqual(width);
+
+    await page.locator("#usage-subscriptions-panel details.disclosure > summary").click();
+    const unavailableRow = page.locator(".subscription-unavailable-row").first();
+    await expect(unavailableRow).toBeVisible();
+    const rowGeometry = await unavailableRow.evaluate((row) => {
+      const bounds = row.getBoundingClientRect();
+      const text = row.querySelector(".subscription-unavailable-text")!.getBoundingClientRect();
+      const name = row.querySelector(".subscription-unavailable-name")!.getBoundingClientRect();
+      const badge = row.querySelector(".status")!.getBoundingClientRect();
+      const refresh = row.querySelector("button[aria-label='Refresh Account']")!.getBoundingClientRect();
+      const overlaps = (a: DOMRect, b: DOMRect) =>
+        a.right > b.left + 0.5 && a.left < b.right - 0.5 && a.bottom > b.top + 0.5 && a.top < b.bottom - 0.5;
+      return {
+        nameWithinText: name.right <= text.right + 0.5,
+        nameOverlapsBadge: overlaps(name, badge),
+        badgeInside: badge.left >= bounds.left && badge.right <= bounds.right + 0.5,
+        refreshInside: refresh.left >= bounds.left && refresh.right <= bounds.right + 0.5,
+        documentWidth: document.documentElement.scrollWidth,
+      };
+    });
+    expect(rowGeometry.nameWithinText, `name within text column at ${width}px`).toBe(true);
+    expect(rowGeometry.nameOverlapsBadge, `name overlaps badge at ${width}px`).toBe(false);
+    expect(rowGeometry.badgeInside, `unavailable badge inside at ${width}px`).toBe(true);
+    expect(rowGeometry.refreshInside, `unavailable refresh inside at ${width}px`).toBe(true);
+    expect(rowGeometry.documentWidth, `scrollWidth after disclosure at ${width}px`).toBeLessThanOrEqual(width);
+  }
+});

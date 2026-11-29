@@ -34,6 +34,7 @@ import {
 import { useOptionalNavigate } from "../store.js";
 import { DELEGATED_UI_EVIDENCE_RETENTION_DISCLOSURE } from "../ui-evidence-disclosure.js";
 import { useFeedback } from "./FeedbackProvider.js";
+import { AgentIcon } from "./AgentIcon.js";
 import { ChevronRightIcon, LockIcon } from "./Icons.js";
 import { Notice } from "./Notice.js";
 import { SkeletonRows } from "./QuestionPoliciesPanel.js";
@@ -266,7 +267,7 @@ export function OrchestratorSettingsPanel({ discoveryRevision }: { discoveryRevi
     : undefined;
   const candidateHarnesses = selectedHarness ? (selectedHarnessCapability ? [selectedHarnessCapability] : []) : harnesses;
   const harnessOptions = useMemo(() => {
-    const options = [{
+    const options: Array<{ value: string; label: string; description: string; swatch?: React.ReactNode }> = [{
       value: AUTO,
       label: "Automatic",
       description: harnessPolicySupported
@@ -277,6 +278,7 @@ export function OrchestratorSettingsPanel({ discoveryRevision }: { discoveryRevi
       options.push({
         value: agentHarnessIdentityKey(harness),
         label: harness.installations > 0 ? agentHarnessOptionLabel(harness) : `${agentHarnessOptionLabel(harness)} (Unavailable)`,
+        swatch: <AgentIcon driver={harness.driver} agentName={harness.name} size={14} />,
         description: harness.installations > 0
           ? agentHarnessMachinesDescription(harness)
           : "No current installation advertises this saved Agent Harness. Connect it or choose Automatic.",

@@ -3,6 +3,7 @@ import React, { useId, useRef, useState } from "react";
 import type { ConfigureSessionNamingHarnessRequest, SessionNamingHarnessMachine } from "@wollipog/protocol";
 import { effortLabel } from "../format.js";
 import { modelOptionLabel } from "../agent-presentation.js";
+import { AgentIcon } from "./AgentIcon.js";
 import { Modal } from "./common.js";
 import { FieldError } from "./FieldError.js";
 import { Notice } from "./Notice.js";
@@ -207,6 +208,7 @@ export function HarnessTargetDialog({
                 options={(machine?.harnesses ?? []).map((candidate) => ({
                   value: candidate.agentId,
                   label: candidate.name,
+                  swatch: <AgentIcon driver={candidate.driver} provider={candidate.provider} agentName={candidate.name} size={14} />,
                   description: agentDescription(candidate),
                 }))}
                 onChange={(agentId) => update({ ...draft, agentId, model: "", effort: "" }, ["agent", "model", "effort"])}

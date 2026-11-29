@@ -741,6 +741,37 @@ test("a hidden email's sign-in head and badge remain unclipped at 390px (#2996)"
   }
 });
 
+test("a ranked hidden-email sign-in title with provider icon stays inside its column at narrow widths (#4983)", async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem("wollipog.hide-account-emails", "true"));
+  await page.goto("/machine-management-e2e.html?priority=on&signIn=code&emailLabels&machine=native-t14s");
+  const row = page.locator(".provider-account-hidden-title").filter({ hasText: "Signing In to Claude" });
+  await row.locator("[data-move]").first().waitFor();
+  for (const width of [320, 360, 390, 412, 440]) {
+    await page.setViewportSize({ width, height: 900 });
+    const geometry = await row.evaluate((el) => {
+      const title = el.querySelector<HTMLElement>(".row-title")!;
+      const icon = title.querySelector("svg")!.getBoundingClientRect();
+      const body = el.querySelector<HTMLElement>(".row-body")!.getBoundingClientRect();
+      const actions = el.querySelector<HTMLElement>(".provider-account-actions")!.getBoundingClientRect();
+      const titleBox = title.getBoundingClientRect();
+      const overlaps = titleBox.right > actions.left + 0.5 && titleBox.left < actions.right - 0.5 &&
+        titleBox.bottom > actions.top + 0.5 && titleBox.top < actions.bottom - 0.5;
+      return {
+        withinBody: titleBox.right <= body.right + 0.5,
+        overlapsActions: overlaps,
+        iconVisible: icon.width >= 12 && icon.left >= body.left - 0.5 && icon.right <= body.right + 0.5,
+        clipped: title.scrollWidth > title.clientWidth + 1,
+        documentWidth: document.documentElement.scrollWidth,
+      };
+    });
+    expect(geometry.withinBody, `title within body at ${width}px`).toBe(true);
+    expect(geometry.overlapsActions, `title vs actions at ${width}px`).toBe(false);
+    expect(geometry.iconVisible, `icon visible at ${width}px`).toBe(true);
+    expect(geometry.clipped, `title clipped at ${width}px`).toBe(false);
+    expect(geometry.documentWidth, `scrollWidth at ${width}px`).toBeLessThanOrEqual(width);
+  }
+});
+
 test("Add Account refuses an empty or duplicate label under the field, and shows a request failure above the footer", async ({ page }) => {
   await page.goto(`/machine-management-e2e.html?providerSetup=installed&${DESIGN_WORKSTATION}`);
   await providerAccounts(page).getByRole("button", { name: "Add Separate Sign-In…" }).click();

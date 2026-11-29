@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import type { DecisionModelSettingsView, DecisionModelTestResult } from "@wollipog/protocol";
 import { useApi } from "../api-context.js";
+import { AgentIcon } from "./AgentIcon.js";
 import { HarnessTargetDialog } from "./HarnessTargetDialog.js";
 import { ActionRow, SAVED_MS, SelectRow, SettingsGroup, type RowFailure } from "./ui/SettingsRows.js";
 import {
@@ -174,6 +175,9 @@ export function DecisionModelPanel() {
         {settings && summary && (
           <ActionRow
             title={summary.title}
+            icon={settings.target
+              ? <AgentIcon driver={settings.target.driver} agentName={settings.target.harnessName} size={16} />
+              : undefined}
             description={summary.description}
             actionLabel="Edit…"
             hasPopup="dialog"

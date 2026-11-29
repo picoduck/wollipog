@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { AgentHarnessDefaultConfig, AgentHarnessDefaultOption, AgentHarnessDefaultsView } from "@wollipog/protocol";
 import { useApi } from "../api-context.js";
 import { AgentDefaultsDialog } from "./AgentDefaultsDialog.js";
+import { AgentIcon } from "./AgentIcon.js";
 import { Spinner } from "./common.js";
 import { RefreshIcon } from "./Icons.js";
 import { Notice } from "./Notice.js";
@@ -264,11 +265,13 @@ export function AgentDefaultsPanel({
   } else if (view) {
     rows = view.defaults.map((option) => {
       const key = harnessIdentityKey(option);
+      const icon = <AgentIcon driver={option.driver} agentName={option.name} size={16} />;
       if (!hasEdit(option)) {
         return (
           <SettingRow
             key={key}
             title={option.name}
+            icon={icon}
             description="This agent has no model or permission choices."
             trailing
             control={<span className="setting-row-link-word">Not Configurable</span>}
@@ -279,6 +282,7 @@ export function AgentDefaultsPanel({
         <ActionRow
           key={key}
           title={option.name}
+          icon={icon}
           description={agentDefaultsDescription(option)}
           actionLabel="Edit…"
           hasPopup="dialog"

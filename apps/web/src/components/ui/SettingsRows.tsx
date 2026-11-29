@@ -932,6 +932,7 @@ export function SwitchRow({
  */
 export function SettingsGroup({
   title,
+  icon,
   scope,
   action,
   intro,
@@ -943,6 +944,8 @@ export function SettingsGroup({
   children,
 }: {
   title?: string;
+  /** Decorative 16px icon before the group title (for example, a provider mark). */
+  icon?: ReactNode;
   /** For a caller that moves focus to the group: the title becomes a programmatic focus target. */
   headingRef?: Ref<HTMLHeadingElement>;
   /** Who or what the group's settings apply to, in Title Case. */
@@ -966,7 +969,10 @@ export function SettingsGroup({
       {(title || scope || action) && (
         <div className="settings-group-head">
           {title && (
-            <h3 ref={headingRef} className="settings-group-title" id={titleId} tabIndex={headingRef ? -1 : undefined}>{title}</h3>
+            <h3 ref={headingRef} className="settings-group-title" id={titleId} tabIndex={headingRef ? -1 : undefined}>
+              {icon && <span className="settings-group-icon" aria-hidden="true">{icon}</span>}
+              {title}
+            </h3>
           )}
           {scope && <span className="settings-group-scope">{scope}</span>}
           {action && <span className="settings-group-action">{action}</span>}

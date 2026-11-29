@@ -615,3 +615,77 @@ test("route and credential boundaries reject impersonation and configuration ove
     assert.equal((await app.inject({ method: "GET", url: `/api/sessions/self/automation-proposals/${decision.occurrenceId}` })).statusCode, 403);
   } finally { await app.close(); h.db.close(); }
 });
+
+test("approved container worktree automation executes during a runner outage while unavailable targets still refuse", () => {
+  const h = harness();
+  try {
+    const healthyTargetId = "runner:runner:container:dev-box";
+    const brokenTargetId = "runner:runner:container:broken-box";
+    h.db.registerRunner({
+      ...metadata,
+      executionTargets: [
+        {
+          id: healthyTargetId,
+          runnerId: "runner",
+          name: "Dev Container",
+          kind: "container",
+          adapter: "container",
+          workspaceStrategy: "worktree",
+          boundaries: { filesystem: "container", network: "deny", secrets: "none", billing: "none" },
+          environment: {
+            id: "dev-box",
+            revision: 1,
+            image: `ghcr.io/picoduck/dev@sha256:${"a".repeat(64)}`,
+            setupCheckDigest: "b".repeat(64),
+          },
+          compatibleAgentIds: ["agent"],
+          available: true,
+        },
+        {
+          id: brokenTargetId,
+          runnerId: "runner",
+          name: "Broken Container",
+          kind: "container",
+          adapter: "container",
+          workspaceStrategy: "worktree",
+          boundaries: { filesystem: "container", network: "deny", secrets: "none", billing: "none" },
+          environment: {
+            id: "broken-box",
+            revision: 1,
+            image: `ghcr.io/picoduck/broken@sha256:${"c".repeat(64)}`,
+            setupCheckDigest: "d".repeat(64),
+          },
+          compatibleAgentIds: ["agent"],
+          available: false,
+          unavailableReason: "docker daemon unavailable",
+        },
+      ],
+    }, Date.now(), PROTOCOL_VERSION);
+
+    const containerSpec = spec();
+    if (containerSpec.action.kind !== "create_session") assert.fail();
+    containerSpec.action.request.executionTargetId = healthyTargetId;
+    const proposed = h.request("container-offline-ok", "weekly-container", containerSpec);
+    assert.equal(proposed.status, 201, proposed.error ?? "Container automation proposal should be admitted");
+    const decision = proposed.data!;
+    assert.equal(h.resolve(decision.occurrenceId).ok, true);
+
+    // Runner disconnects before the approved decision is consumed; the unchanged schedule must still save.
+    h.db.markOffline("runner", Date.now());
+    const executed = h.service.execute("self", decision.occurrenceId, decision.resourceDigest, h.principal);
+    assert.equal(executed.status, 201, executed.error ?? "Approved container worktree automation should save while runner is offline");
+    assert.equal(executed.data!.status, "consumed");
+    const saved = h.db.getAutomation(executed.data!.automationCreationResult!.automationId)!;
+    assert.equal(saved.action.kind, "create_session");
+    assert.equal(saved.action.request.executionTargetId, healthyTargetId);
+    assert.equal(saved.action.request.useWorktree, true);
+
+    // A genuinely unavailable container target must still be rejected even while the runner is offline.
+    const brokenSpec = spec();
+    if (brokenSpec.action.kind !== "create_session") assert.fail();
+    brokenSpec.action.request.executionTargetId = brokenTargetId;
+    const brokenProposed = h.request("container-offline-broken", "weekly-broken", brokenSpec);
+    assert.equal(brokenProposed.ok, false);
+    assert.match(brokenProposed.error ?? "", /docker daemon unavailable/u);
+  } finally { h.db.close(); }
+});

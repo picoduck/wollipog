@@ -1203,6 +1203,39 @@ for (const delivery of ["uncertain", "user-event", "human-cancelled"] as const) 
   } finally { h.db.close(); }
 });
 
+test("review continuations preserve a campaign Codex model or hold when discovery loses it (#4989)", () => {
+  for (const missing of [false, true]) {
+    const h = harness({ driver: "codex-app-server", campaign: true });
+    try {
+      h.db.updateSessionConfig("s1", { model: "gpt-6.1-sol", effort: "high" }, 4);
+      const view = requested(h);
+      if (missing) {
+        h.metadata.agents.find((agent) => agent.id === "codex")!.capabilities!.models = [
+          { id: "gpt-5-codex", default: true },
+        ];
+        h.db.updateRunnerAgents("r", h.metadata.agents, 5);
+      }
+      h.db.updateSessionStatus("s1", "idle", 6);
+      h.svc.onReviewSessionUpdate("r", { type: "review_session_update", sessionId: view.reviewSessionId,
+        state: "completed", output: report(), round: ROUND, verdict: VALID } as never);
+      assert.equal(h.db.getSession("s1")!.model, "gpt-6.1-sol");
+      assert.equal(h.db.getSession("s1")!.effort, "high");
+      assert.equal(continuationCommands(h).size, missing ? 0 : 1);
+      if (missing) {
+        assert.equal(h.db.reviewSessions.view(view.reviewSessionId)!.continuation, "pending");
+        const errors = () => h.db.listEvents("s1").filter((event) => event.payload.kind === "error");
+        assert.match(JSON.stringify(errors()), /gpt-6.1-sol.*Rediscover/);
+        h.svc.retryDuePrompts();
+        h.svc.retryDuePrompts();
+        assert.equal(errors().length, 1, "retries do not repeat the visible refusal");
+      } else {
+        const commands = h.sent.filter((message) => message.type === "durable_session_command");
+        assert.ok(commands.some((message) => JSON.stringify(message).includes('"model":"gpt-6.1-sol"')));
+      }
+    } finally { h.db.close(); }
+  }
+});
+
 test("a finished review owes its idle requester exactly one continuation, delivered durably", () => {
   const h = harness();
   try {
