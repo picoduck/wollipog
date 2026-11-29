@@ -9814,6 +9814,9 @@ test("a worktree removed during turn snapshot is still Not Sent", { skip: !haveG
 test("a selection changed during live verification never sends in the old provider cwd", { skip: !haveGit() }, async () => {
   const root = mkdtempSync(join(tmpdir(), "wollipog-selection-during-proof-"));
   let manager: SessionManager | undefined;
+  let releaseProof: (() => void) | undefined;
+  let releaseRebind: (() => void) | undefined;
+  let promptOperation: Promise<void> | undefined;
   try {
     const { repo } = initRepoWithOrigin(root);
     const store = new SessionStore(join(root, "sessions"));
@@ -9833,10 +9836,27 @@ test("a selection changed during live verification never sends in the old provid
     assert.equal(await manager.start(spec), true);
     let proofStarted!: () => void;
     const started = new Promise<void>((resolve) => { proofStarted = resolve; });
-    let releaseProof!: () => void;
     const gate = new Promise<void>((resolve) => { releaseProof = resolve; });
+    let rebindStarted!: () => void;
+    const rebinding = new Promise<void>((resolve) => { rebindStarted = resolve; });
+    const rebindGate = new Promise<void>((resolve) => { releaseRebind = resolve; });
     const internals = manager as unknown as {
+      drain: (sessionId: string) => Promise<void>;
+      rebindSelectedWorktree: (sessionId: string, entry: never) => Promise<void>;
       persistedWorktreeFailure: (meta: SessionMeta, path: string, branch?: string) => Promise<string | null>;
+    };
+    const realDrain = internals.drain.bind(manager);
+    let promptFinished = false;
+    internals.drain = (sessionId) => {
+      const operation = realDrain(sessionId);
+      promptOperation ??= operation.finally(() => { promptFinished = true; });
+      return operation;
+    };
+    const realRebind = internals.rebindSelectedWorktree.bind(manager);
+    internals.rebindSelectedWorktree = async (sessionId, entry) => {
+      rebindStarted();
+      await rebindGate;
+      return realRebind(sessionId, entry);
     };
     const realProof = internals.persistedWorktreeFailure.bind(manager);
     let held = false;
@@ -9855,13 +9875,24 @@ test("a selection changed during live verification never sends in the old provid
     });
     await started;
     await manager.requestWorktree(spec.sessionId, { baseRef: "HEAD", branch: "fix/new-selection" });
-    releaseProof();
+    releaseProof!();
     await waitForCondition(() => failures.length > 0, "the superseded prompt was not settled");
     assert.equal(failures[0]?.code, "COMMAND_CANCELLED");
+    await rebinding;
+    assert.equal(promptFinished, false, "the cancelled receipt does not settle replacement verification");
+    // The cancelled receipt precedes drain's finally, which rebinds the provider and verifies
+    // the replacement worktree (including an asynchronous mkdir of its runner boundary).
+    releaseRebind!();
+    await promptOperation;
+    assert.equal(promptFinished, true);
     assert.deepEqual(providerPrompts, [], "the old provider never receives the superseded prompt");
     assert.equal(store.readMeta(spec.sessionId)?.worktreeRecovery, undefined,
       "a healthy replacement is not mislabeled as invalid");
   } finally {
+    // Release and join even when a race assertion fails, before removing the proof's filesystem.
+    releaseProof?.();
+    releaseRebind?.();
+    await promptOperation;
     manager?.shutdownAll();
     rmSync(root, { recursive: true, force: true });
   }
