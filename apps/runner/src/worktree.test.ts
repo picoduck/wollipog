@@ -9847,9 +9847,11 @@ test("a selection changed during live verification never sends in the old provid
     };
     const realDrain = internals.drain.bind(manager);
     let promptFinished = false;
+    let drainError: unknown;
     internals.drain = (sessionId) => {
       const operation = realDrain(sessionId);
-      promptOperation ??= operation.finally(() => { promptFinished = true; });
+      promptOperation ??= operation.catch((error: unknown) => { drainError = error; })
+        .finally(() => { promptFinished = true; });
       return operation;
     };
     const realRebind = internals.rebindSelectedWorktree.bind(manager);
@@ -9885,6 +9887,7 @@ test("a selection changed during live verification never sends in the old provid
     releaseRebind!();
     await promptOperation;
     assert.equal(promptFinished, true);
+    assert.equal(drainError, undefined, "replacement verification must finish without a drain error");
     assert.deepEqual(providerPrompts, [], "the old provider never receives the superseded prompt");
     assert.equal(store.readMeta(spec.sessionId)?.worktreeRecovery, undefined,
       "a healthy replacement is not mislabeled as invalid");
