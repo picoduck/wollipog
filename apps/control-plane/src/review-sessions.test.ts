@@ -2374,12 +2374,13 @@ function campaignReviewChild(h: ReturnType<typeof harness>, id = "snapshot-child
   return result.data;
 }
 
-for (const scenario of ["mapped alias", "pinned model", "unpriced mapping", "missing mapping", "incompatible pin"] as const) {
+for (const scenario of ["mapped alias", "pinned model", "unpriced mapping", "missing mapping", "incompatible pin", "contributor selection"] as const) {
   test(`cost-protected review admission: ${scenario}`, () => {
     const pricedPin = "claude-opus-5-5";
     const pin = scenario === "unpriced mapping" || scenario === "pinned model" ? "claude-opus-99" : pricedPin;
     const model = scenario === "pinned model" ? pricedPin : "opus";
-    const h = harness({ campaign: true, configuration: true, driver: "codex-app-server" });
+    const h = harness({ campaign: true, configuration: true, driver: "codex-app-server",
+      reviewSession: { ...CAPABILITY, configuration: true, contributorReviews: true } });
     try {
       h.enableCampaign();
       const caps = h.metadata.agents.find(agent => agent.id === "claude")!.capabilities!;
@@ -2398,12 +2399,25 @@ for (const scenario of ["mapped alias", "pinned model", "unpriced mapping", "mis
       if (scenario !== "missing mapping") caps.models.find(entry => entry.id === "opus")!.providerResolvedModelId = pin;
       if (pin !== pricedPin) caps.models.push({ id: pin, efforts: ["high"] });
       if (scenario === "incompatible pin") caps.models.find(entry => entry.id === pin)!.efforts = ["low"];
+      const otherPricedModel = `${pricedPin}[1m]`;
+      caps.models.push({ id: otherPricedModel, efforts: ["high"] });
       h.db.registerRunner(h.metadata, 5, PROTOCOL_VERSION);
 
       const before = h.db.campaignBudgets.view("root")!;
       const starts = h.starts().length;
-      const review = h.svc.requestReviewSession(child.id, request());
-      if (scenario !== "mapped alias" && scenario !== "pinned model") {
+      const reviewer = { harness: "claude-code" as const, model, effort: "high" };
+      if (scenario === "contributor selection") {
+        const conflict = h.svc.requestReviewSession(child.id, request({
+          mode: "contributor", reviewer: { ...reviewer, model: otherPricedModel },
+        }));
+        assert.equal(conflict.status, 409);
+        assert.match(conflict.error!, /conflicts with the session's captured/);
+        assert.equal(h.starts().length, starts);
+        assert.deepEqual(h.db.campaignBudgets.view("root")!.outstanding, before.outstanding);
+      }
+      const review = h.svc.requestReviewSession(child.id,
+        scenario === "contributor selection" ? request({ mode: "contributor", reviewer }) : request());
+      if (scenario === "unpriced mapping" || scenario === "missing mapping" || scenario === "incompatible pin") {
         assert.equal(review.status, 409);
         const refused = scenario === "unpriced mapping" ? pin : model;
         assert.ok(review.error?.includes(`unpriced for model "${refused}"`), review.error ?? "missing pricing refusal");
