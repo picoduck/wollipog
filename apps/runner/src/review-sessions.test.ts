@@ -1436,6 +1436,7 @@ test("a failed snapshot forge fetch reports only the classified cause and a matc
     ["ssh: Could not resolve hostname forge.invalid: Temporary failure in name resolution", "dns", true],
     ["fatal: Failed to connect to forge.invalid port 443 after 0 ms: Couldn't connect to server", "connection_failed", true],
     ["fatal: the requested URL returned error: 503", "http_5xx", true],
+    ["HTTP/1.1 200 Connection established\nfatal: the requested URL returned error: 503", "http_5xx", true],
     ["fatal: the requested URL returned error: 401", "http_401", false],
     ["fatal: the requested URL returned error: 403", "http_403", false],
     ["fatal: the requested URL returned error: 404", "unexpected", false],

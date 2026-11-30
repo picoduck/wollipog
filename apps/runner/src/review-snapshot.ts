@@ -114,7 +114,11 @@ function forgeSnapshotFailure(stage: "forge_read" | "mirror_fetch", error: unkno
       /could not resolve (?:host|hostname|proxy)|temporary failure in name resolution|no such host/iu.test(detail)) {
     return new ReviewSnapshotPreparationError(stage, "dns");
   }
-  const status = /\b(?:HTTP(?:\/\d+(?:\.\d+)?)? |requested URL returned error: )(\d{3})\b/iu.exec(detail)?.[1];
+  // Transport setup (for example a proxy CONNECT) can report a status before the failed request.
+  let status: string | undefined;
+  for (const match of detail.matchAll(/\b(?:HTTP(?:\/\d+(?:\.\d+)?)? |requested URL returned error: )(\d{3})\b/giu)) {
+    status = match[1];
+  }
   if (status === "401") return new ReviewSnapshotPreparationError(stage, "http_401");
   if (status === "403") return new ReviewSnapshotPreparationError(stage, "http_403");
   if (status?.startsWith("5")) return new ReviewSnapshotPreparationError(stage, "http_5xx");
