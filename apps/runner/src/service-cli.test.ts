@@ -786,7 +786,10 @@ test("upgrading a legacy runner unit preserves settings, enables delegation, and
 });
 
 test("upgrade restores the pre-migration database after a later runner failure", { skip: process.platform !== "linux" }, async t => {
-  for (const outcome of ["restored", "stop refused", "restore refused", "snapshot refused"]) await t.test(outcome, async t => {
+  for (const outcome of [
+    "restored", "stop refused", "restore refused", "snapshot refused", "initial stop failed",
+    "first start", "different database", "executable restore refused", "unused snapshot cleanup failed",
+  ]) await t.test(outcome, async t => {
     const f = fake(t);
     assert.equal(await runServiceCli(["service", "install", ...bins(f), "--json"], f.host, f.io), 0);
     const path = f.layout.controlPlaneDb;
@@ -800,8 +803,8 @@ test("upgrade restores the pre-migration database after a later runner failure",
       assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
     };
     if (outcome === "snapshot refused") writeFileSync(path, "invalid SQLite database");
-    else withDb(path, db => db.exec("PRAGMA journal_mode=WAL; CREATE TABLE rehearsal (run_id TEXT, data TEXT); INSERT INTO rehearsal VALUES ('pre-upgrade', 'original')"));
-    chmodSync(path, 0o600);
+    else if (outcome !== "first start") withDb(path, db => db.exec("PRAGMA journal_mode=WAL; CREATE TABLE rehearsal (run_id TEXT, data TEXT); INSERT INTO rehearsal VALUES ('pre-upgrade', 'original')"));
+    if (existsSync(path)) chmodSync(path, 0o600);
 
     const fixture = releaseFixture(f);
     let cpVersion = "0.22.0";
@@ -810,17 +813,28 @@ test("upgrade restores the pre-migration database after a later runner failure",
     const liveCp = join(f.root, "control-plane");
     const host: ServiceHost = {
       ...fixture.host,
+      move: (from, to) => {
+        if (outcome === "executable restore refused" && from === `${liveCp}.previous`) throw new Error("forced executable restore failure");
+        fixture.host.move(from, to);
+      },
+      removeTree: (target) => {
+        if (outcome === "unused snapshot cleanup failed" && target.startsWith(`${path}.upgrade-`)) throw new Error("forced database backup cleanup failure");
+        fixture.host.removeTree(target);
+      },
       exec: async (command, args, options) => {
         if (args[0] === "--version") return { code: 0, stdout: command.includes("/upgrades/") ? fixture.version : cpVersion, stderr: "" };
         if (command === "systemctl" && args.includes("restart")) {
           if (args.includes(CONTROL_PLANE_UNIT)) {
             if (readFileSync(liveCp, "utf8") === "control plane 9.9.9") {
               cpVersion = fixture.version;
-              withDb(path, db => db.exec("ALTER TABLE rehearsal DROP COLUMN run_id; UPDATE rehearsal SET data = 'candidate write'"));
+              withDb(path, db => db.exec(outcome === "first start"
+                ? "CREATE TABLE rehearsal (data TEXT); INSERT INTO rehearsal VALUES ('candidate write')"
+                : "ALTER TABLE rehearsal DROP COLUMN run_id; UPDATE rehearsal SET data = 'candidate write'"));
             } else {
               previousRestarted = true;
               cpVersion = "0.22.0";
-              withDb(path, assertPreviousSchema, true);
+              if (outcome === "first start") assert.ok(!existsSync(path), "rollback removed the newly created database");
+              else withDb(path, assertPreviousSchema, true);
             }
           } else if (args.includes(RUNNER_UNIT) && cpVersion === fixture.version) {
             assert.equal(healthyAfterMigration, true, "the control plane passed health and version checks before the failure");
@@ -834,6 +848,13 @@ test("upgrade restores the pre-migration database after a later runner failure",
         if (command === "systemctl" && args.includes("stop") && cpVersion === fixture.version && outcome === "stop refused") {
           return { code: 1, stdout: "", stderr: "forced stop failure" };
         }
+        if (command === "systemctl" && args.includes("stop") && outcome === "initial stop failed") {
+          await fixture.host.exec(command, args, options);
+          return { code: 1, stdout: "", stderr: "forced failure after stopping the units" };
+        }
+        if (command === "systemctl" && args.includes("--property=Delegate") && outcome === "unused snapshot cleanup failed") {
+          return { code: 0, stdout: "no", stderr: "" };
+        }
         return fixture.host.exec(command, args, options);
       },
       fetch: async (url, init) => {
@@ -841,20 +862,44 @@ test("upgrade restores the pre-migration database after a later runner failure",
         if (!response.ok || !url.endsWith("/api/admin/status")) return response;
         if (cpVersion === fixture.version) healthyAfterMigration = true;
         const body = JSON.parse(await response.text());
+        if (cpVersion === fixture.version && outcome === "different database") body.database.path = join(f.root, "different.db");
         return { ...response, text: async () => JSON.stringify({ ...body, appVersion: cpVersion }) };
       },
     };
     const { io, stdout } = makeIo();
     assert.equal(await runServiceCli(["service", "upgrade", "--yes", "--json"], host, io), 1, stdout());
     const report = JSON.parse(stdout());
-    assert.equal(previousRestarted, outcome === "restored");
-    if (outcome === "snapshot refused") {
-      assert.match(report.error, /could not snapshot the control-plane database before upgrade/u);
+    const restarted = ["restored", "first start", "unused snapshot cleanup failed"].includes(outcome);
+    assert.equal(previousRestarted, restarted);
+    if (outcome === "snapshot refused" || outcome === "initial stop failed") {
+      assert.match(report.error, outcome === "snapshot refused"
+        ? /could not snapshot the control-plane database before upgrade.*file is not a database/us
+        : /could not stop services for the pre-upgrade database snapshot.*forced failure/us);
       assert.equal(healthyAfterMigration, false);
       assert.equal(readFileSync(liveCp, "utf8"), "#!/bin/sh\n");
+      assert.ok(f.execs.includes(`systemctl --user start ${CONTROL_PLANE_UNIT} ${RUNNER_UNIT}`), "starts the previous units that were running");
+      return;
+    }
+    if (outcome === "unused snapshot cleanup failed") {
+      assert.match(report.error, /control plane healthy again.*forced database backup cleanup failure/us);
+      assert.equal(healthyAfterMigration, false);
+      return;
+    }
+    if (outcome === "different database") {
+      assert.match(report.error, /database rollback stopped.*the backup covers only/us);
+      assert.equal(readFileSync(liveCp, "utf8"), "control plane 9.9.9");
+      withDb(report.databaseBackup, assertPreviousSchema, true);
       return;
     }
     assert.match(report.error, /forced runner restart failure/u);
+    if (outcome === "first start") {
+      assert.equal(report.databaseBackup, null);
+      assert.match(report.error, /control plane healthy again/u);
+      withDb(join(report.databaseRecoveryDirectory, "attempted.db"), db => {
+        assert.equal(db.prepare("SELECT data FROM rehearsal").get()?.data, "candidate write");
+      }, true);
+      return;
+    }
     withDb(report.databaseBackup, assertPreviousSchema, true);
     if (outcome === "restored") {
       assert.match(report.error, /control plane healthy again/u);
@@ -865,6 +910,9 @@ test("upgrade restores the pre-migration database after a later runner failure",
         assert.equal(db.prepare("SELECT data FROM rehearsal").get()?.data, "candidate write");
         assert.throws(() => db.prepare("SELECT run_id FROM rehearsal"), /no such column/u);
       }, true);
+    } else if (outcome === "executable restore refused") {
+      assert.match(report.error, /executable rollback incomplete.*forced executable restore failure/us);
+      withDb(path, assertPreviousSchema, true);
     } else {
       assert.match(report.error, /database rollback stopped/u);
       assert.ok(report.error.includes(report.databaseBackup));

@@ -55,7 +55,6 @@ export async function snapshotUpgradeDatabase(path: string) {
   return {
     snapshot: original ? snapshot : null,
     directory,
-    discard: () => rmSync(directory, { recursive: true, force: true }),
     restore() {
       const replacement = join(directory, "restore.db");
       if (original) {

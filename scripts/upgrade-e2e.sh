@@ -180,7 +180,8 @@ PY
   echo "$rollback_out" | jq -c '{error, databaseBackup, databaseRecoveryDirectory}'
   [ "$rollback_code" -eq 1 ] || fail "forced schema rollback should exit 1, got $rollback_code"
   [ -f "$marker" ] || fail "the forced failure did not observe healthy v0.37.0 with migrated data"
-  echo "$rollback_out" | jq -e '.error | test("could not restart wollipog-runner.service.*control plane healthy again")' >/dev/null
+  echo "$rollback_out" | jq -e '.error | contains("could not restart wollipog-runner.service") and contains("control plane healthy again")' >/dev/null ||
+    fail "the updater did not report the forced runner failure and a healthy rollback"
   wait_until 60 "v0.36.1 to be healthy after rollback" healthy
   [ "$(admin_status | jq -r .appVersion)" = "$from_version" ] || fail "rollback did not restart v0.36.1"
   wait_until 90 "the restored runner to be online" runner_online

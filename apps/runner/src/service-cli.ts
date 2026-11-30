@@ -1018,6 +1018,11 @@ async function upgrade(args: string[], host: ServiceHost, io: ServiceIo, emit: (
     const aliasPartial = (alias: string) => `${alias}.upgrade-${release.tag}`;
     const rollBack = async (reason: string): Promise<CliError> => {
       const problems: string[] = [];
+      const warnings: string[] = [];
+      const databaseDetails = newControlPlaneMayHaveStarted && databaseBackup
+        ? { databaseBackup: databaseBackup.snapshot, databaseRecoveryDirectory: databaseBackup.directory }
+        : undefined;
+      const warningText = () => warnings.length ? ` Cleanup warnings: ${warnings.join("; ")}` : "";
       let databaseRecovery = "";
       if (newControlPlaneMayHaveStarted && databaseBackup) {
         const source = databaseBackup.snapshot
@@ -1030,11 +1035,11 @@ async function upgrade(args: string[], host: ServiceHost, io: ServiceIo, emit: (
         } catch (error) {
           const detail = `${reason}; database rollback stopped: ${(error as Error).message}. The updater did not restart the previous executables. ${source} See the headless deployment recovery instructions. Recovery directory: ${databaseBackup.directory}`;
           journal.note("failed", detail);
-          return new CliError(detail, 1, { databaseBackup: databaseBackup.snapshot, databaseRecoveryDirectory: databaseBackup.directory });
+          return new CliError(detail, 1, databaseDetails);
         }
         databaseRecovery = ` Database restored to its pre-upgrade state. The attempted database files and any backup are in ${databaseBackup.directory}.`;
-      } else {
-        try { databaseBackup?.discard(); } catch (error) { problems.push(`could not remove the unused database snapshot: ${(error as Error).message}`); }
+      } else if (databaseBackup) {
+        try { host.removeTree(databaseBackup.directory); } catch (error) { warnings.push(`could not remove the unused database snapshot: ${(error as Error).message}`); }
       }
       if (unitBackup) {
         try {
@@ -1054,12 +1059,12 @@ async function upgrade(args: string[], host: ServiceHost, io: ServiceIo, emit: (
         }
       }
       for (const alias of aliases) {
-        try { host.removeFile(aliasPartial(alias)); } catch (error) { problems.push(`could not clean up ${alias}: ${(error as Error).message}`); }
+        try { host.removeFile(aliasPartial(alias)); } catch (error) { warnings.push(`could not clean up ${alias}: ${(error as Error).message}`); }
       }
       if (problems.length) {
-        const detail = `${reason}; executable rollback incomplete: ${problems.join("; ")}. No services were restarted.${databaseRecovery}`;
+        const detail = `${reason}; executable rollback incomplete: ${problems.join("; ")}. No services were restarted.${databaseRecovery}${warningText()}`;
         journal.note("failed", detail);
-        return new CliError(detail);
+        return new CliError(detail, 1, databaseDetails);
       }
       for (const target of targets) {
         const restarted = await systemctl(host, mode, ["restart", target.unit]);
@@ -1067,21 +1072,28 @@ async function upgrade(args: string[], host: ServiceHost, io: ServiceIo, emit: (
       }
       const healthy = controlPlane ? await waitFor(host, 60_000, async () => (await probeHealth(host, effective.port)).ok) : true;
       if (!healthy) problems.push("the control plane is still not healthy: inspect with `wollipog service logs control-plane`");
-      journal.note("rolled-back", `${reason}${problems.length ? `; rollback problems: ${problems.join("; ")}` : ""}${databaseRecovery}`);
-      return new CliError(`${reason}; rolled back to the previous executables${problems.length ? `, with problems: ${problems.join("; ")}` : controlPlane ? " (control plane healthy again)" : ""}${databaseRecovery}`, 1,
-        databaseBackup && newControlPlaneMayHaveStarted ? { databaseBackup: databaseBackup.snapshot, databaseRecoveryDirectory: databaseBackup.directory } : undefined);
+      journal.note("rolled-back", `${reason}${problems.length ? `; rollback problems: ${problems.join("; ")}` : ""}${databaseRecovery}${warningText()}`);
+      return new CliError(`${reason}; rolled back to the previous executables${problems.length ? `, with problems: ${problems.join("; ")}` : controlPlane ? " (control plane healthy again)" : ""}${databaseRecovery}${warningText()}`, 1, databaseDetails);
     };
 
     journal.note("staged");
     if (controlPlane) {
       const states = await Promise.all(targets.map(target => unitState(host, mode, target.unit)));
       const running = states.filter(state => state.activeState === "active").map(state => state.unit);
-      await stopDatabaseUsers();
+      let stage = "stop services for the pre-upgrade database snapshot";
       try {
+        await stopDatabaseUsers();
+        stage = "snapshot the control-plane database before upgrade";
         databaseBackup = await snapshotUpgradeDatabase(effective.db);
       } catch (error) {
-        const start = running.length ? await systemctl(host, mode, ["start", ...running]) : null;
-        throw new CliError(`could not snapshot the control-plane database before upgrade: ${(error as Error).message}; installed executables were not changed${start && start.code !== 0 ? `; could not restart services: ${start.stderr.trim()}` : ""}`);
+        let restartProblem = "";
+        try {
+          const start = running.length ? await systemctl(host, mode, ["start", ...running]) : null;
+          if (start && start.code !== 0) throw new Error(start.stderr.trim() || `exit ${start.code}`);
+        } catch (restartError) {
+          restartProblem = `; could not restart services: ${(restartError as Error).message}`;
+        }
+        throw new CliError(`could not ${stage}: ${(error as Error).message}; installed executables were not changed${restartProblem}`);
       }
     }
     installing = true;
@@ -1172,8 +1184,10 @@ async function upgrade(args: string[], host: ServiceHost, io: ServiceIo, emit: (
       }
     } catch (error) { throw await rollBack((error as Error).message); }
     journal.note("verified", readinessWarnings.join(" ") || undefined);
-    try { databaseBackup?.discard(); } catch (error) {
-      readinessWarnings.push(`Could not remove the pre-upgrade database backup in ${databaseBackup?.directory}: ${(error as Error).message}`);
+    if (databaseBackup) {
+      try { host.removeTree(databaseBackup.directory); } catch (error) {
+        readinessWarnings.push(`Could not remove the pre-upgrade database backup in ${databaseBackup.directory}: ${(error as Error).message}`);
+      }
     }
     const cleanup = finishStaging();
     if (cleanup) {
@@ -1203,7 +1217,7 @@ async function upgrade(args: string[], host: ServiceHost, io: ServiceIo, emit: (
   } catch (error) {
     if (!installing && !finished) journal.note("failed", (error as Error).message);
     const cleanup = finishStaging();
-    if (cleanup) throw new CliError(`${(error as Error).message}; ${cleanup}\nNext: wollipog service staging inspect ${modeFlag(mode)}  (read-only).`);
+    if (cleanup) throw new CliError(`${(error as Error).message}; ${cleanup}\nNext: wollipog service staging inspect ${modeFlag(mode)}  (read-only).`, 1, error instanceof CliError ? error.details : undefined);
     throw error;
   }
 }
