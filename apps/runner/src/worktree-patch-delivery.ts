@@ -2,6 +2,7 @@ import type { AgentContext } from "@wollipog/protocol";
 import { runContextCommand } from "./context-command.js";
 import { parseForgeRemote } from "./git-ops.js";
 import { CONTAINMENT_FETCH_GIT_CONFIG, CONTAINMENT_FETCH_GIT_ENV } from "./worktree-forge-fetch.js";
+import { runWorktreeHistoryGit } from "./worktree-history-git.js";
 
 export interface WorktreePatchDeliveryProof {
   tipOid: string;
@@ -19,9 +20,7 @@ export type WorktreePatchDeliveryResult =
 const OID = /^[a-f0-9]{40,64}$/u;
 const LOCAL_LIMIT = 128;
 const MERGED_LIMIT = 512;
-const SAFE_GIT = ["--no-replace-objects", "-c", "core.commitGraph=false", "-c", "core.fsmonitor=false",
-  "-c", "core.hooksPath=/dev/null"];
-const ENV = { GIT_GRAFT_FILE: "/dev/null" };
+const SAFE_GIT = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"];
 
 /** Test behavior, not a version string: distribution backports differ. Run only fixed patch
  * material through Git, with no repository writes or helper execution. */
@@ -32,8 +31,8 @@ async function supportsModePatchIds(cwd: string, context: AgentContext, signal: 
   const mode = "diff --git a/f b/f\nold mode 100644\nnew mode 100755\nindex " +
     "1".repeat(40) + ".." + "2".repeat(40) + "\n" + body;
   try {
-    const id = async (stdin: string) => (await runGit(context, "git", [...SAFE_GIT, "patch-id", "--verbatim"],
-      { cwd, stdin, env: ENV, signal, timeoutMs: 15_000, maxBuffer: 1024 })).stdout.trim().split(" ")[0];
+    const id = async (stdin: string) => (await runWorktreeHistoryGit(context, [...SAFE_GIT, "patch-id", "--verbatim"],
+      { cwd, stdin, signal, timeoutMs: 15_000, maxBuffer: 1024 }, runGit)).stdout.trim().split(" ")[0];
     const before = await id(plain), after = await id(mode);
     return typeof before === "string" && typeof after === "string" && OID.test(before) && OID.test(after) && before !== after;
   } catch (error) {
@@ -48,8 +47,8 @@ async function supportsModePatchIds(cwd: string, context: AgentContext, signal: 
  * --verbatim is essential: stable patch IDs alone erase whitespace, including Python indentation. */
 async function patchIds(cwd: string, context: AgentContext, base: string, tip: string, limit: number,
   signal: AbortSignal): Promise<Set<string> | null> {
-  const git = (args: string[], stdin?: string) => runContextCommand(context, "git", [...SAFE_GIT, ...args],
-    { cwd, env: ENV, stdin, signal, timeoutMs: 15_000, maxBuffer: 8 * 1024 * 1024 });
+  const git = (args: string[], stdin?: string) => runWorktreeHistoryGit(context, [...SAFE_GIT, ...args],
+    { cwd, stdin, signal, timeoutMs: 15_000, maxBuffer: 8 * 1024 * 1024 });
   const rows = (await git(["rev-list", "--parents", `--max-count=${limit + 1}`, `${base}..${tip}`]))
     .stdout.trim().split("\n").filter(Boolean);
   if (!rows.length || rows.length > limit) return null;
@@ -101,7 +100,7 @@ export async function proveWorktreePatchDelivery(
   if (!candidates.length) return { state: "ineligible", reason: "no_candidates" };
   const { context } = options;
   const signal = AbortSignal.timeout(90_000);
-  const git = (args: string[], env = ENV) => runContextCommand(context, "git", [...SAFE_GIT, ...args],
+  const git = (args: string[], env?: Record<string, string>) => runWorktreeHistoryGit(context, [...SAFE_GIT, ...args],
     { cwd, signal, env, timeoutMs: 30_000, maxBuffer: 1024 * 1024 });
   let unavailable = false;
   const localSets = new Map<string, Set<string> | null>();
@@ -146,7 +145,7 @@ export async function proveWorktreePatchDelivery(
           options.forgeFetchRepository ?? `https://github.com/${remote.project}.git`,
           // Named refs force a remote read even when both observed objects are cached locally.
           // Fetching raw OIDs can succeed without contacting an unavailable endpoint.
-          `refs/pull/${candidate.number}/head`, `refs/heads/${defaultBranch}`], { ...ENV, ...CONTAINMENT_FETCH_GIT_ENV });
+          `refs/pull/${candidate.number}/head`, `refs/heads/${defaultBranch}`], CONTAINMENT_FETCH_GIT_ENV);
         const proof = { tipOid, mergedHeadOid: candidate.headSha, defaultHeadOid,
           repository: candidate.repository, pullRequest: candidate.number };
         if (!localSets.has(defaultHeadOid)) {

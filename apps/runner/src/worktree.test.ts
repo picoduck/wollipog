@@ -15,6 +15,7 @@ import { WorktreePortAllocator } from "./worktree-port-allocator.js";
 import { WorktreeSetupTrustStore } from "./worktree-setup.js";
 import { anchorTurnRef, captureWorktreeTree, setGitRunnerForTests, type GitRunOpts } from "./git-ops.js";
 import { sessionBranchState } from "../../web/src/worktree-identity.js";
+import { worktreeHoldsUnsharedWork } from "./worktree.js";
 
 /** The branch a session card names, read as InboxRow and SessionPreviewBar read it: through
  * `sessionBranchState`. A session without a named branch reports its state's kind instead. */
@@ -48,6 +49,35 @@ function initRepoWithOrigin(root: string): { repo: string; remote: string } {
   execFileSync("git", ["-C", repo, "remote", "add", "origin", remote]);
   execFileSync("git", ["-C", repo, "push", "-u", "origin", "main"]);
   return { repo, remote };
+}
+
+function proofGit(cwd: string, ...args: string[]): string {
+  return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" }).trim();
+}
+
+async function checkWithRewrittenHistory(
+  repo: string, base: string, tip: string, check: () => Promise<void>, alsoGraftFile = false,
+): Promise<void> {
+  const parent = proofGit(repo, "rev-parse", `${base}^`);
+  assert.equal(proofGit(repo, "rev-list", "--count", `${base}..${tip}`), "1");
+  await check();
+  proofGit(repo, "replace", "--graft", base, parent, tip);
+  try {
+    assert.equal(proofGit(repo, "rev-list", "--count", `${base}..${tip}`), "0");
+    await check();
+  } finally {
+    proofGit(repo, "replace", "-d", base);
+  }
+  if (alsoGraftFile) {
+    const graftFile = join(proofGit(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"), "info", "grafts");
+    writeFileSync(graftFile, `${base} ${parent} ${tip}\n`);
+    try {
+      assert.equal(proofGit(repo, "rev-list", "--count", `${base}..${tip}`), "0");
+      await check();
+    } finally {
+      rmSync(graftFile);
+    }
+  }
 }
 
 test("change-request lifecycle parsing requires an exact forge URL and terminal vocabulary", () => {
@@ -545,6 +575,23 @@ for (const relation of ["equal", "ahead", "diverged", "no-origin"] as const) {
     await removeWorktree(repo, handle, { dataDir });
   });
 }
+
+test("automatic worktree keeps the local starting point when a rewrite masks divergence",
+  { skip: !haveGit() }, async (t) => {
+    const root = mkdtempSync(join(tmpdir(), "wollipog-wt-local-history-"));
+    const dataDir = join(root, "runner-data");
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const { repo, remoteTip } = primaryBehindRemote(root, 1);
+    proofGit(repo, "fetch", "origin");
+    proofGit(repo, "commit", "--allow-empty", "-m", "local work");
+    const localHead = proofGit(repo, "rev-parse", "HEAD");
+    await checkWithRewrittenHistory(repo, remoteTip, localHead, async () => {
+      const handle = await createWorktree(repo, "s_local_history", { dataDir });
+      assert.equal(handle.baseRef, undefined);
+      assert.equal(proofGit(handle.path, "rev-parse", "HEAD"), localHead);
+      await removeWorktree(repo, handle, { dataDir });
+    }, true);
+  });
 
 for (const step of ["lookup", "fetch"] as const) {
   test(`launch with a failed remote ${step} records a HEAD fallback and emits a safe warning`, { skip: !haveGit() }, async (t) => {
@@ -1365,6 +1412,104 @@ test("attach preserves a bare primary record while permitting its linked worktre
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+const discardHistoryCases = [
+  { proof: "changed branch", expected: { removed: false, reason: "branch_changed", checkedOutBranch: "replacement" } },
+  { proof: "upstream", expected: { removed: false, reason: "unpushed" } },
+  { proof: "default without upstream", expected: { removed: false, reason: "no_upstream" } },
+  { proof: "archive delivery", expected: { removed: false, reason: "not_delivered" } },
+] as const;
+
+for (const { proof, expected } of discardHistoryCases) {
+  test(`discard ${proof} refuses undelivered commits under rewritten history`, { skip: !haveGit() }, async (t) => {
+    const root = mkdtempSync(join(tmpdir(), "wollipog-discard-history-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const dataDir = join(root, "data");
+    const { repo } = initRepoWithOrigin(root);
+    proofGit(repo, "remote", "set-head", "origin", "main");
+    const sessionId = "s_history";
+    const worktree = await createRequestedWorktree(repo, sessionId,
+      { baseRef: "HEAD", branch: "feature" }, { dataDir });
+    proofGit(repo, "commit", "--allow-empty", "-m", "remote tip");
+    proofGit(repo, "push", "origin", "main");
+    const base = proofGit(repo, "rev-parse", "origin/main");
+    if (proof === "changed branch") proofGit(worktree.path, "switch", "-c", "replacement");
+    if (proof === "upstream") proofGit(worktree.path, "branch", "--set-upstream-to=origin/main");
+    proofGit(worktree.path, "commit", "--allow-empty", "-m", "undelivered");
+    if (proof === "archive delivery") proofGit(worktree.path, "push", "-u", "origin", worktree.branch);
+    const tip = proofGit(worktree.path, "rev-parse", "HEAD");
+    await checkWithRewrittenHistory(repo, base, tip, async () => {
+      assert.deepEqual(await discardWorktreeIfSafe(repo, sessionId, { ...worktree, source: "created" },
+        { dataDir, requireDelivered: proof === "archive delivery" }), expected);
+      assert.equal(existsSync(worktree.path), true);
+      assert.equal(proofGit(repo, "rev-parse", `refs/heads/${proof === "changed branch" ? "replacement" : worktree.branch}`), tip);
+    }, proof === "default without upstream");
+  });
+}
+
+for (const hasUpstream of [false, true]) {
+  test(`retained ref ${hasUpstream ? "upstream" : "default"} refuses undelivered commits under rewritten history`,
+    { skip: !haveGit() }, async (t) => {
+      const root = mkdtempSync(join(tmpdir(), "wollipog-retained-history-"));
+      t.after(() => rmSync(root, { recursive: true, force: true }));
+      const { repo } = initRepoWithOrigin(root);
+      proofGit(repo, "remote", "set-head", "origin", "main");
+      const branch = "feature";
+      const ref = `refs/heads/${branch}`;
+      proofGit(repo, "switch", "-c", branch);
+      proofGit(repo, "commit", "--allow-empty", "-m", "undelivered");
+      const tip = proofGit(repo, "rev-parse", "HEAD");
+      proofGit(repo, "switch", "main");
+      if (hasUpstream) proofGit(repo, "switch", "-c", "published");
+      const published = hasUpstream ? "published" : "main";
+      proofGit(repo, "commit", "--allow-empty", "-m", "remote tip");
+      proofGit(repo, "push", "origin", published);
+      if (hasUpstream) proofGit(repo, "branch", "--set-upstream-to=origin/published", branch);
+      const base = proofGit(repo, "rev-parse", `origin/${published}`);
+      const reflog = execFileSync("git", ["-C", repo, "reflog", "show", "--max-count=1", "--date=raw",
+        "--format=%H%x00%gD%x00%gs", ref], { encoding: "utf8" });
+      const commonDir = proofGit(repo, "rev-parse", "--path-format=absolute", "--git-common-dir");
+      const stat = statSync(join(commonDir, "logs", "refs", "heads", branch));
+      const record: RetainedWorktreeRefRecord = {
+        sessionId: "s_history", repoPath: repo, branch, expectedOid: tip, context: { kind: "native" },
+        identityToken: createHash("sha256").update(reflog).update("\0")
+          .update(`${stat.dev}:${stat.ino}:${stat.birthtimeMs}:${stat.ctimeMs}:${stat.size}`).digest("hex"),
+        reasons: ["recorded_branch"], state: "pending", armedAt: 1, createdAt: 1, updatedAt: 1,
+      };
+      await checkWithRewrittenHistory(repo, base, tip, async () => {
+        assert.deepEqual(await reclaimRetainedWorktreeRef(record), { state: "retained", reason: "delivery_unproved" });
+        assert.equal(proofGit(repo, "rev-parse", ref), tip);
+      }, true);
+    });
+}
+
+test("a rewritten remote tip cannot hide unshared legacy work or reset an existing session branch",
+  { skip: !haveGit() }, async (t) => {
+    const root = mkdtempSync(join(tmpdir(), "wollipog-legacy-history-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const { repo, remote } = initRepoWithOrigin(root);
+    proofGit(remote, "symbolic-ref", "HEAD", "refs/heads/main");
+    const sessionId = "s_history";
+    const branch = `agent/${sessionId}`;
+    const start = proofGit(repo, "rev-parse", "HEAD");
+    proofGit(repo, "switch", "-c", branch);
+    proofGit(repo, "commit", "--allow-empty", "-m", "undelivered");
+    const tip = proofGit(repo, "rev-parse", "HEAD");
+    proofGit(repo, "switch", "main");
+    proofGit(repo, "commit", "--allow-empty", "-m", "remote tip");
+    proofGit(repo, "push", "origin", "main");
+    const base = proofGit(repo, "rev-parse", "origin/main");
+    await checkWithRewrittenHistory(repo, base, tip, async () => {
+      const worktree = await createWorktree(repo, sessionId, { dataDir: join(root, "data") });
+      try {
+        assert.equal(worktree.branchPreexisted, true);
+        assert.equal(proofGit(worktree.path, "rev-parse", "HEAD"), tip);
+        assert.equal(await worktreeHoldsUnsharedWork(worktree.path, start), true);
+      } finally {
+        proofGit(repo, "worktree", "remove", worktree.path);
+      }
+    }, true);
+  });
 
 test("archive retirement requires delivery beyond a push while preserving dirty and unpushed worktrees", { skip: !haveGit() }, async () => {
   const root = mkdtempSync(join(tmpdir(), "wollipog-archive-retirement-"));
