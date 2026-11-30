@@ -1955,7 +1955,7 @@ test("campaign reviews require accounting-aware runners and priced models, while
     unpriced.enableCampaign();
     unpriced.db.setUsageRateTable(new Map([["claude-opus-5-5", { inputCostPerToken: 0.000001, outputCostPerToken: 0.000001,
       cacheReadCostPerToken: 0.000001, cacheCreationCostPerToken: 0.000001 }]]));
-    assert.match(unpriced.svc.requestReviewSession("s1", request()).error!, /unavailable or unpriced/);
+    assert.match(unpriced.svc.requestReviewSession("s1", request()).error!, /unpriced for model "gpt-6\.1-sol"/);
     assert.equal(unpriced.db.campaignBudgets.members("root").length, 3);
     assert.equal(unpriced.starts().length, 0);
   } finally { unpriced.db.close(); }
@@ -2365,12 +2365,81 @@ test("Automatic reviewer models resolve catalog placeholders before the immutabl
 });
 
 
-function campaignReviewChild(h: ReturnType<typeof harness>, id = "snapshot-child") {
-  const result = h.svc.createSession({ runnerId: "r", workspaceId: "w", agentId: "claude", title: id, useWorktree: true,
-    config: { model: "claude-opus-5-5", effort: "high" } }, undefined, undefined, false, false, false, { parentSessionId: "root" });
+function campaignReviewChild(h: ReturnType<typeof harness>, id = "snapshot-child", agentId = "claude") {
+  const result = h.svc.createSession({ runnerId: "r", workspaceId: "w", agentId, title: id, useWorktree: true,
+    config: { model: agentId === "claude" ? "claude-opus-5-5" : "gpt-6.1-sol", effort: "high" } },
+    undefined, undefined, false, false, false, { parentSessionId: "root" });
   assert.ok(result.ok && result.data, result.error ?? "child creation refused");
   h.db.updateSessionStatus(result.data.id, "running", Date.now());
   return result.data;
+}
+
+for (const scenario of ["mapped alias", "pinned model", "unpriced mapping", "missing mapping", "incompatible pin", "contributor selection"] as const) {
+  test(`cost-protected review admission: ${scenario}`, () => {
+    const pricedPin = "claude-opus-5-5";
+    const pin = scenario === "unpriced mapping" || scenario === "pinned model" ? "claude-opus-99" : pricedPin;
+    const model = scenario === "pinned model" ? pricedPin : "opus";
+    const h = harness({ campaign: true, configuration: true, driver: "codex-app-server",
+      reviewSession: { ...CAPABILITY, configuration: true, contributorReviews: true } });
+    try {
+      h.enableCampaign();
+      const caps = h.metadata.agents.find(agent => agent.id === "claude")!.capabilities!;
+      caps.models.push({ id: "opus", displayName: "Opus 5.5", efforts: ["high"] });
+      h.db.registerRunner(h.metadata, 4, PROTOCOL_VERSION);
+      const user = h.db.localIdentityContext().userId;
+      h.db.reviewSettings.set(user, null, { version: 1, roundBudget: 4, reviewers: [{
+        implementer: { driver: "codex-app-server", agentId: "codex", context: { kind: "native" } },
+        harness: "claude-code", model, effort: "high", allowSameFamily: false,
+      }] });
+      const child = campaignReviewChild(h, "snapshot-child", "codex");
+      assert.equal(child.reviewPolicy?.reviewModel, model);
+      assert.equal(child.reviewPolicy?.source, "user_default");
+      // Update runner discovery after this child has already captured the alias.
+      caps.modelSource = "live";
+      if (scenario !== "missing mapping") caps.models.find(entry => entry.id === "opus")!.providerResolvedModelId = pin;
+      if (pin !== pricedPin) caps.models.push({ id: pin, efforts: ["high"] });
+      if (scenario === "incompatible pin") caps.models.find(entry => entry.id === pin)!.efforts = ["low"];
+      const otherPricedModel = `${pricedPin}[1m]`;
+      caps.models.push({ id: otherPricedModel, efforts: ["high"] });
+      h.db.registerRunner(h.metadata, 5, PROTOCOL_VERSION);
+
+      const before = h.db.campaignBudgets.view("root")!;
+      const starts = h.starts().length;
+      const reviewer = { harness: "claude-code" as const, model, effort: "high" };
+      if (scenario === "contributor selection") {
+        const conflict = h.svc.requestReviewSession(child.id, request({
+          mode: "contributor", reviewer: { ...reviewer, model: otherPricedModel },
+        }));
+        assert.equal(conflict.status, 409);
+        assert.match(conflict.error!, /conflicts with the session's captured/);
+        assert.equal(h.starts().length, starts);
+        assert.deepEqual(h.db.campaignBudgets.view("root")!.outstanding, before.outstanding);
+      }
+      const review = h.svc.requestReviewSession(child.id,
+        scenario === "contributor selection" ? request({ mode: "contributor", reviewer }) : request());
+      if (scenario === "unpriced mapping" || scenario === "missing mapping" || scenario === "incompatible pin") {
+        assert.equal(review.status, 409);
+        const refused = scenario === "unpriced mapping" ? pin : model;
+        assert.ok(review.error?.includes(`unpriced for model "${refused}"`), review.error ?? "missing pricing refusal");
+        assert.equal(h.starts().length, starts);
+        assert.deepEqual(h.db.campaignBudgets.view("root")!.outstanding, before.outstanding);
+        return;
+      }
+      assert.ok(review.ok && review.data, review.error ?? "review was not admitted");
+      const reviewId = review.data.reviewSessionId;
+      const start = h.starts().at(-1)!;
+      const allocation = h.db.campaignBudgets.allocation(reviewId)!;
+      assert.equal(start.spec.config?.model, pricedPin);
+      assert.equal(start.spec.review?.configuration?.model, pricedPin);
+      assert.equal(start.spec.review?.configuration?.effort, "high");
+      assert.equal(start.spec.config?.costBudgetUsd, allocation.costUsd);
+      assert.ok(allocation.costUsd! > 0);
+      assert.equal(h.db.campaignBudgets.view("root")!.outstanding.costUsd, before.outstanding.costUsd + allocation.costUsd!);
+      h.svc.onSessionEvent(reviewId, { kind: "token_usage", model: pricedPin, inputTokens: 2_000_000 }, 1, 6, "r");
+      assert.equal(h.db.campaignBudgets.view("root")!.actual.costUsd, 2);
+      assert.equal(h.db.getSession(child.id)?.reviewPolicy?.reviewModel, model);
+    } finally { h.db.close(); }
+  });
 }
 
 test("contributor reviewer selection cannot replace captured campaign or Automatic policy", () => {
