@@ -195,7 +195,7 @@ import { BoxAdmission, type AdmissionObservation, type AdmissionRequest } from "
 import {
   REVIEW_EQUIVALENCE_OUTPUT, REVIEW_SESSION_OUTPUT_LIMIT_BYTES, sanitizedReviewSessionReason, type ReviewSessionUpdate,
 } from "@wollipog/protocol";
-import { ReviewScopeRefusal } from "./review-snapshot.js";
+import { ReviewScopeRefusal, ReviewSnapshotPreparationError } from "./review-snapshot.js";
 import type { ReviewObservation, ReviewSessionHooks } from "./review-sessions.js";
 
 /** A reviewer's time limit, as the cross-model-review skill sets it, and the grace after it. */
@@ -2659,9 +2659,10 @@ export class SessionManager {
       this.send({ type: "session_status", sessionId: spec.sessionId, status, detail: update.reason,
         ...(checkpoint ? { campaignBudgetCheckpoint: checkpoint } : {}) });
     };
-    const refuse = (reason: string) => {
+    const refuse = (reason: string, snapshotFailure?: ReviewSessionUpdate["snapshotFailure"]) => {
       const sanitized = sanitizedReviewSessionReason(reason);
-      const update: ReviewSessionUpdate = { type: "review_session_update", sessionId: spec.sessionId, state: "failed", reason: sanitized };
+      const update: ReviewSessionUpdate = { type: "review_session_update", sessionId: spec.sessionId, state: "failed", reason: sanitized,
+        ...(snapshotFailure ? { snapshotFailure } : {}) };
       endBeforeLaunch(update, "failed");
       return { error: sanitized };
     };
@@ -2700,7 +2701,8 @@ export class SessionManager {
     } catch (error) {
       this.reviewsStoppedBeforeLaunch.delete(spec.sessionId);
       if (!(error instanceof ReviewScopeRefusal)) this.log(`review session ${spec.sessionId} preparation failed: ${errText(error)}`);
-      return refuse(error instanceof ReviewScopeRefusal ? error.message : "the review snapshot could not be prepared");
+      return refuse(error instanceof ReviewScopeRefusal ? error.message : "the review snapshot could not be prepared",
+        error instanceof ReviewSnapshotPreparationError ? error.failure : undefined);
     } finally {
       this.reviewsPreparing.delete(spec.sessionId);
     }

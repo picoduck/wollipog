@@ -1596,6 +1596,8 @@ const PROTOCOL_VERSION_HISTORY: readonly number[] = [
   // 419: Optional AgentModel.providerResolvedModelId links a discovered Claude alias to its concrete launch ID (Refs #4961).
   419,
   // v420 slot
+  // 420: Report sanitized managed review snapshot failures with a retryability flag and correlation ID (Refs #4966).
+  420,
   // v421 slot
   // v422 slot
   // v423 slot

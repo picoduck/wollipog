@@ -7,6 +7,7 @@ import {
   type CampaignBudgetAuthority,
   type ReviewAttemptRound, type ReviewAttemptVerdictView, type ReviewReportFinding, type ReviewRunHistory,
   type ReviewSessionCapability, type ReviewSessionRequest, type RunnerMetadata, type StartSessionMessage,
+  type ReviewSnapshotFailure,
 } from "@wollipog/protocol";
 import { ControlPlaneDb } from "./db.js";
 import { ReviewSessions } from "./review-sessions.js";
@@ -1682,7 +1683,32 @@ test("an authenticated prelaunch review checkpoint returns the reservation witho
     const review = requested(h);
     const id = review.reviewSessionId;
     const checkpoint = { generation: h.starts()[0]!.spec.campaignBudgetDispatch!.generation, historyEpoch: 0, throughSeq: 0, costUsd: 0 };
-    h.svc.onReviewSessionUpdate("r", { type: "review_session_update", sessionId: id, state: "failed", reason: "the review snapshot could not be prepared" });
+    const snapshotFailure: ReviewSnapshotFailure = {
+      stage: "mirror_fetch", cause: "timeout", retryable: true, correlationId: "16a693ed-dfff-4377-85d8-490566856bbf",
+    };
+    const report = { type: "review_session_update", sessionId: id, state: "failed", reason: "the review snapshot could not be prepared",
+      snapshotFailure: { ...snapshotFailure, detail: "https://user:fixture-password@forge.invalid /private/path" } } as const;
+    h.svc.onReviewSessionUpdate("other-runner", report);
+    assert.equal(h.svc.reviewSessionView("s1", id).data?.snapshotFailure, undefined);
+    h.svc.onReviewSessionUpdate("r", report);
+    h.svc.onReviewSessionUpdate("r", report);
+    const result = h.svc.reviewSessionView("s1", id).data!;
+    assert.deepEqual(result.snapshotFailure, snapshotFailure);
+    assert.equal(result.verdict, null);
+    assert.equal(result.round, null);
+    assert.equal(result.reason, report.reason);
+    const events = h.db.listEvents("s1").filter((event) => event.payload.kind === "error");
+    assert.equal(events.length, 1, "one event is visible while the continuation is held, including after a replay");
+    const diagnosis = /mirror fetch \(the forge connection timed out\)\. Retryable: yes\. Correlation ID: 16a693ed-dfff-4377-85d8-490566856bbf/u;
+    assert.match(JSON.stringify(events), diagnosis);
+    assert.equal(continuationCommands(h).size, 0);
+    h.db.setWorktreePath("s1", "/repo/worktrees/s1");
+    h.db.updateSessionStatus("s1", "idle", 10);
+    h.svc.retryDuePrompts();
+    const continuations = [...continuationCommands(h).values()];
+    assert.equal(continuations.length, 1);
+    assert.match(continuations[0]!, diagnosis);
+    assert.doesNotMatch(JSON.stringify({ result, events, continuations }), /fixture-password|forge\.invalid|private\/path/u);
     h.db.reconcileRunnerHistory(id, 0, 0);
     h.svc.onSessionStatus(id, "failed", undefined, undefined, "other-runner", undefined, undefined, checkpoint);
     await new Promise((resolve) => setImmediate(resolve));
@@ -1697,6 +1723,25 @@ test("an authenticated prelaunch review checkpoint returns the reservation witho
     h.svc.recoverCampaignBudgetAllocations("r");
     assert.equal(h.db.campaignBudgets.active(id), false, "recovery cannot mint a new reservation for a finished review");
     assert.ok(h.svc.requestReviewSession("s1", request()).ok);
+  } finally { h.db.close(); }
+});
+
+test("the control plane retains the generic reason for legacy or malformed snapshot failure details", () => {
+  const h = harness();
+  try {
+    for (const snapshotFailure of [undefined,
+      { stage: "mirror_fetch", cause: "/private/path", retryable: false, correlationId: "16a693ed-dfff-4377-85d8-490566856bbf" },
+      { stage: "mirror_fetch", cause: "timeout", retryable: true, correlationId: "https://user:secret@forge.invalid" },
+    ]) {
+      const id = requested(h).reviewSessionId;
+      h.svc.onReviewSessionUpdate("r", { type: "review_session_update", sessionId: id, state: "failed",
+        reason: "the review snapshot could not be prepared", snapshotFailure: snapshotFailure as ReviewSnapshotFailure | undefined });
+      const result = h.svc.reviewSessionView("s1", id).data!;
+      assert.equal(result.state, "failed");
+      assert.equal(result.reason, "the review snapshot could not be prepared");
+      assert.equal(result.snapshotFailure, undefined);
+    }
+    assert.deepEqual(h.db.listEvents("s1").filter((event) => event.payload.kind === "error"), []);
   } finally { h.db.close(); }
 });
 

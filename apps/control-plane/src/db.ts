@@ -264,7 +264,10 @@ import {
   type ProjectLocationView,
   type ProjectView,
   type ProviderLoginView,
+  formatReviewSnapshotFailure,
   type ReviewSessionCapability,
+  type ReviewSessionUpdate,
+  type ReviewSessionView,
   type RunnerMetadata,
   type RunnerCapacityBlocker,
   type RunnerCapacityConfiguration,
@@ -19718,6 +19721,24 @@ export class ControlPlaneDb {
       this.linkReviewSession(input.id);
       return this.getSession(input.id)!;
     });
+  }
+
+  /** Commit the outcome and the Orchestrator-visible notice together. A duplicate runner report
+   * cannot append another notice, and a restart cannot retain just the outcome. */
+  acceptReviewSessionUpdate(runnerId: string, update: ReviewSessionUpdate, now: number):
+    { view: ReviewSessionView; notice?: SessionEvent } | null {
+    const accepted = this.atomic(() => {
+      if (!this.reviewSessions.accept(runnerId, update, now)) return null;
+      const view = this.reviewSessions.view(update.sessionId)!;
+      if (!view.snapshotFailure || !this.stmt("SELECT 1 FROM sessions WHERE id=?").get(view.requesterSessionId)) return { view };
+      const notice = this.appendEventTransaction(view.requesterSessionId, {
+        kind: "error", nonFatal: true,
+        message: `Review ${view.reviewSessionId}. ${formatReviewSnapshotFailure(view.snapshotFailure)}`,
+      }, now);
+      return { view, notice };
+    });
+    if (accepted?.notice) this.noteCommittedIngest(accepted.view.requesterSessionId, undefined, false);
+    return accepted;
   }
 
   /** A delegated image reviewer (#4074) exists only together with the review that makes it one. */

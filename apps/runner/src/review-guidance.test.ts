@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { readReviewGuidance, REVIEW_GUIDANCE_LIMIT_BYTES } from "./review-guidance.js";
+import { ReviewSnapshotPreparationError } from "./review-snapshot.js";
 
 test("guidance comes from the pinned commit, preserves bytes, and records provenance", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "review-guidance-"));
@@ -29,7 +30,10 @@ test("guidance comes from the pinned commit, preserves bytes, and records proven
   });
 });
 
-for (const kind of ["symlink", "directory", "oversized", "binary", "invalid UTF-8"] as const) {
+for (const [kind, cause] of [
+  ["symlink", "guidance_file"], ["directory", "guidance_file"], ["oversized", "guidance_size"],
+  ["binary", "guidance_text"], ["invalid UTF-8", "guidance_text"],
+] as const) {
   test(`guidance refuses a committed ${kind} without following checkout paths`, async (t) => {
     const root = mkdtempSync(join(tmpdir(), "review-guidance-"));
     t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -43,7 +47,9 @@ for (const kind of ["symlink", "directory", "oversized", "binary", "invalid UTF-
       : kind === "invalid UTF-8" ? Buffer.from([0xff, 0xff, 0xff]) : "x".repeat(REVIEW_GUIDANCE_LIMIT_BYTES + 1));
     await git(["add", "REVIEW.md"]);
     await git(["commit", "--quiet", "-m", "invalid policy"]);
-    await assert.rejects(readReviewGuidance(git, (await git(["rev-parse", "HEAD"])).trim()), /REVIEW.md/u);
+    await assert.rejects(readReviewGuidance(git, (await git(["rev-parse", "HEAD"])).trim()),
+      (error) => error instanceof ReviewSnapshotPreparationError &&
+        error.failure.stage === "review_guidance" && error.failure.cause === cause && !error.failure.retryable);
   });
 }
 

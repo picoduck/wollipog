@@ -144,9 +144,9 @@ async function streamThenCrash(root: string, campaign = false): Promise<{
 
 /** After the restart: the control plane writes its own event, then hydration replays the
  * runner's retained events the crash rolled back. */
-function restartThenReplay(db: ControlPlaneDb): void {
+function restartThenReplay(db: ControlPlaneDb, notice = () => db.appendEvent("sess-1", reconnectNotice, 2_001)): void {
   db.registerRunner(runner, 2_000, PROTOCOL_VERSION);
-  db.appendEvent("sess-1", reconnectNotice, 2_001);
+  notice();
   const hydrated = db.getHydratedSeq("sess-1");
   const reconciled = db.reconcileRunnerHistory("sess-1", HISTORY_EPOCH, hydrated + 2)!;
   assert.equal(reconciled.complete, false, "the runner's retained tail is ahead of the rolled-back cache");
@@ -158,6 +158,34 @@ function restartThenReplay(db: ControlPlaneDb): void {
   assert.equal(page.applied, true);
   assert.equal(db.getRunnerHistoryState("sess-1")!.complete, true);
 }
+
+test("a replayed snapshot failure notice advances the event epoch if runner history was rolled back", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-review-ingest-rollback-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const { crashed, store } = await streamThenCrash(root);
+  const db = ControlPlaneDb.open(crashed, { hostBootId: "boot-after-crash" });
+  try {
+    db.createReviewSession(newSession({ id: "review" }), {
+      requesterSessionId: "sess-1", pullRequest: { repository: "acme/widget", number: 1 }, headSha: "a".repeat(40), reviewer: "claude-code",
+    });
+    restartThenReplay(db, () => {
+      const accepted = db.acceptReviewSessionUpdate(runner.runnerId, {
+        type: "review_session_update", sessionId: "review", state: "failed",
+        reason: "the review snapshot could not be prepared",
+        snapshotFailure: {
+          stage: "mirror_fetch", cause: "timeout", retryable: true, correlationId: "16a693ed-dfff-4377-85d8-490566856bbf",
+        },
+      }, 2_001);
+      assert.ok(accepted?.notice);
+      return accepted.notice;
+    });
+    assert.equal(eventEpoch(db), 1);
+    reconnectDashboard(store, db, 1);
+    assert.deepEqual(transcript(store.getState().events.get("sess-1")), ["1:prompt", "2:error", "3:A", "4:B"]);
+  } finally {
+    db.close();
+  }
+});
 
 test("an open dashboard adopts the server's order after a rolled-back event suffix replays behind a control-plane event", async () => {
   const root = mkdtempSync(join(tmpdir(), "wollipog-ingest-rollback-"));

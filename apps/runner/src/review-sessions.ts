@@ -27,16 +27,16 @@ import { basename, dirname, isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
 import {
   compactReviewFinding, evaluateReviewAttempt, planReviewRound, REVIEW_ATTEMPTS_PER_ROUND, REVIEW_CONTRACT,
-  sameReviewFamily, reviewModelSupported,
+  formatReviewSnapshotFailure, sameReviewFamily, reviewModelSupported,
   REVIEW_FULL_REASON_LIMIT, REVIEW_OUTPUT_SCHEMA, REVIEW_ROUND_BUDGET, REVIEW_ROUND_REFUSALS, reviewerHarnessFor,
   type AgentDefinition, type ReviewAttemptEvidence, type ReviewAttemptRound, type ReviewAttemptVerdictView,
   type ReviewLaunchPolicy, type ReviewReportFinding, type ReviewRunHistory, type ReviewSessionCapability,
-  type ReviewSessionUpdate, type SessionReviewHarness, type ReviewBaseMerge,
+  type ReviewSessionUpdate, type ReviewSnapshotFailure, type SessionReviewHarness, type ReviewBaseMerge,
 } from "@wollipog/protocol";
 import { classifyBaseMerge } from "./review-base-merge.js";
 import { readReviewGuidance, type ReviewGuidance } from "./review-guidance.js";
 import {
-  bindPullRequestScope, PUSHED_HEAD, refuseReview, reviewRepository, ReviewScopeRefusal, SAFE_GIT, SESSION_IDENTITY,
+  bindPullRequestScope, PUSHED_HEAD, refuseReview, reviewRepository, ReviewScopeRefusal, ReviewSnapshotPreparationError, SAFE_GIT, SESSION_IDENTITY,
   type PullRequestFacts, type ReviewExec, type ReviewSnapshotter,
 } from "./review-snapshot.js";
 import {
@@ -662,16 +662,20 @@ export class ReviewSessionLauncher {
     const tools = this.deps.tools();
     if ("unavailable" in tools) refuseReview("the runner is missing a trusted git or gh for reviews");
     const verified = tools as ReviewTools;
-    const env = this.snapshots.helperEnvironment(verified);
-    const scope = await bindPullRequestScope({
-      meta: requester, tools: verified, env, exec: this.deps.exec, pullRequest: this.deps.pullRequest,
-      mergeRequest: this.deps.mergeRequest,
-      gitlabHostConfigured: this.deps.gitlabHostConfigured,
-      request: { repository: policy.pullRequest.repository, number: policy.pullRequest.number, headSha: policy.headSha,
-        ...(policy.mode ? { mode: policy.mode } : {}) },
-    });
+    let stage: ReviewSnapshotFailure["stage"] = "helper_setup";
     try {
+      const env = this.snapshots.helperEnvironment(verified);
+      stage = "scope_binding";
+      const scope = await bindPullRequestScope({
+        meta: requester, tools: verified, env, exec: this.deps.exec, pullRequest: this.deps.pullRequest,
+        mergeRequest: this.deps.mergeRequest,
+        gitlabHostConfigured: this.deps.gitlabHostConfigured,
+        request: { repository: policy.pullRequest.repository, number: policy.pullRequest.number, headSha: policy.headSha,
+          ...(policy.mode ? { mode: policy.mode } : {}) },
+      });
+      stage = "mirror_fetch";
       const mirror = await this.snapshots.syncScope(verified, env, policy.pullRequest.repository, scope, policy.headSha);
+      stage = "checkout";
       const checkout = this.checkoutPath(sessionId);
       rmSync(checkout, { recursive: true, force: true });
       mkdirSync(join(this.root, "checkouts"), { recursive: true, mode: 0o700 });
@@ -684,8 +688,12 @@ export class ReviewSessionLauncher {
         git(["diff", "--no-color", "--no-ext-diff", "--no-textconv", ...args, "--end-of-options", ...revisions]);
       const names = async (...revisions: string[]) =>
         (await diff(["--name-only", "-z", "--diff-filter=ACDMRTUXB"], ...revisions)).split("\0").filter(Boolean);
+      const mergeBase = async (revision: string) =>
+        (await git(["merge-base", "--end-of-options", baseSha, revision], 30_000)
+          .catch(() => { throw new ReviewSnapshotPreparationError("base_resolution"); })).trim();
 
       // Plan the attempt from the run's history; ancestry is proven here, from the mirror.
+      stage = "base_resolution";
       const history = policy.history ?? { ...EMPTY_HISTORY, roundBudget: configured?.roundBudget ?? EMPTY_HISTORY.roundBudget };
       const reference = history.lastValid ?? history.lastAttempt;
       let descends: boolean | null = null;
@@ -713,7 +721,9 @@ export class ReviewSessionLauncher {
           baseMerge: true, equivalentTo: planned.equivalentTo!,
         } };
       }
+      stage = "review_guidance";
       const reviewGuidance = await readReviewGuidance(git, baseSha);
+      stage = "diff";
       // A rebase round needs the earlier history; without it the new epoch reviews in full.
       if (mode === "rebase" && !(planned.rebasedFrom && await has(planned.rebasedFrom.baseSha) && await has(planned.rebasedFrom.headSha))) {
         mode = "full";
@@ -728,8 +738,6 @@ export class ReviewSessionLauncher {
       let mergedBase = false;
       if (mode === "delta") {
         const since = planned.since!;
-        const mergeBase = async (revision: string) =>
-          (await git(["merge-base", "--end-of-options", baseSha, revision], 30_000)).trim();
         const sinceBase = await mergeBase(since).catch(() => null);
         const headBase = await mergeBase(policy.headSha);
         if (!sinceBase || sinceBase === headBase) {
@@ -767,9 +775,9 @@ export class ReviewSessionLauncher {
       } else if (mode === "rebase") {
         const touched = new Set(await names(planned.rebasedFrom!.headSha, policy.headSha));
         scopeFiles = prFiles.filter((path) => touched.has(path));
-        const mergeBase = (await git(["merge-base", "--end-of-options", baseSha, policy.headSha], 30_000)).trim();
+        const headBase = await mergeBase(policy.headSha);
         patch = await git(["range-diff", "--no-color",
-          `${planned.rebasedFrom!.baseSha}..${planned.rebasedFrom!.headSha}`, `${mergeBase}..${policy.headSha}`]).catch(() => null);
+          `${planned.rebasedFrom!.baseSha}..${planned.rebasedFrom!.headSha}`, `${headBase}..${policy.headSha}`]).catch(() => null);
       } else {
         patch = await diff([], `${baseSha}...${policy.headSha}`).catch(() => null);
       }
@@ -805,9 +813,11 @@ export class ReviewSessionLauncher {
     } catch (error) {
       // The intent stays until the caller has recorded this refusal's outcome.
       this.removeCheckout(sessionId);
-      if (error instanceof ReviewScopeRefusal) throw error;
-      this.deps.log(`review session ${sessionId} snapshot failed: ${(error as Error).message}`);
-      return refuseReview("the review snapshot could not be prepared");
+      if (error instanceof ReviewScopeRefusal && !(error instanceof ReviewSnapshotPreparationError)) throw error;
+      const failure = error instanceof ReviewSnapshotPreparationError ? error : new ReviewSnapshotPreparationError(stage);
+      this.deps.log(JSON.stringify({ event: "review_snapshot_failed", reviewSessionId: sessionId, ...failure.failure,
+        message: formatReviewSnapshotFailure(failure.failure) }));
+      throw failure;
     }
   }
 

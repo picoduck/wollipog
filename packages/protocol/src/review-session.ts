@@ -116,6 +116,8 @@ export interface ReviewSessionView {
   output: string | null;
   outputTruncated: boolean;
   reason: string | null;
+  /** v420: bounded diagnostics from a failure before the reviewer launched. */
+  snapshotFailure?: ReviewSnapshotFailure;
   cancelRequested: boolean;
   createdAt: number;
   updatedAt: number;
@@ -178,6 +180,8 @@ export interface ReviewSessionUpdate {
   outputTruncated?: boolean;
   /** A fixed, path-free reason when the review did not complete. */
   reason?: string;
+  /** v420: optional so an older peer keeps the existing generic refusal. */
+  snapshotFailure?: ReviewSnapshotFailure;
   /** v228: the planned attempt, sent with `running` and again with the outcome. */
   round?: ReviewAttemptRound;
   /** v228: the contract verdict on a reviewer that ran. */
@@ -188,6 +192,64 @@ export const REVIEW_SESSION_OUTPUT_LIMIT_BYTES = 256 * 1024;
 export const REVIEW_SESSION_BRIEF_LIMIT_BYTES = 100 * 1024;
 /** The longest reason a requester may give for a full review instead of a delta (#3369). */
 export const REVIEW_FULL_REASON_LIMIT = 500;
+
+export const REVIEW_SNAPSHOT_REFUSAL = "the review snapshot could not be prepared";
+
+const SNAPSHOT_STAGES = {
+  helper_setup: "helper setup",
+  scope_binding: "scope binding",
+  forge_read: "forge read",
+  mirror_fetch: "mirror fetch",
+  checkout: "checkout",
+  base_resolution: "base resolution",
+  review_guidance: "review guidance",
+  diff: "diff",
+} as const;
+
+const SNAPSHOT_CAUSES = {
+  timeout: "the forge connection timed out",
+  connection_refused: "the forge connection was refused",
+  connection_failed: "the forge connection could not be established",
+  dns: "the forge hostname could not be resolved",
+  http_5xx: "the forge returned an HTTP 5xx error",
+  http_401: "the forge rejected authentication (HTTP 401)",
+  http_403: "the forge refused access (HTTP 403)",
+  missing_base: "the forge did not report a valid base commit",
+  invalid_repository: "the snapshot source repository could not be verified",
+  guidance_file: "REVIEW.md must be a regular committed file",
+  guidance_size: "REVIEW.md exceeds the review guidance limit",
+  guidance_text: "REVIEW.md must contain UTF-8 text without NUL bytes",
+  unexpected: "the operation failed",
+} as const;
+
+export interface ReviewSnapshotFailure {
+  stage: keyof typeof SNAPSHOT_STAGES;
+  cause: keyof typeof SNAPSHOT_CAUSES;
+  retryable: boolean;
+  correlationId: string;
+}
+
+export function retryableReviewSnapshotFailure(cause: ReviewSnapshotFailure["cause"]): boolean {
+  return cause === "timeout" || cause === "connection_refused" || cause === "connection_failed" ||
+    cause === "dns" || cause === "http_5xx";
+}
+
+/** Strip unknown fields and reject free-form diagnostics before storing or displaying them. */
+export function sanitizedReviewSnapshotFailure(value: unknown): ReviewSnapshotFailure | null {
+  if (!value || typeof value !== "object") return null;
+  const { stage, cause, retryable, correlationId } = value as ReviewSnapshotFailure;
+  if (typeof stage !== "string" || !Object.hasOwn(SNAPSHOT_STAGES, stage) ||
+      typeof cause !== "string" || !Object.hasOwn(SNAPSHOT_CAUSES, cause) ||
+      retryable !== retryableReviewSnapshotFailure(cause) ||
+      typeof correlationId !== "string" ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(correlationId)) return null;
+  return { stage, cause, retryable, correlationId };
+}
+
+export function formatReviewSnapshotFailure(failure: ReviewSnapshotFailure): string {
+  return `Review snapshot preparation failed during ${SNAPSHOT_STAGES[failure.stage]} (${SNAPSHOT_CAUSES[failure.cause]}). ` +
+    `Retryable: ${failure.retryable ? "yes" : "no"}. Correlation ID: ${failure.correlationId}.`;
+}
 
 export function reviewerHarnessFor(driver: string | null | undefined): SessionReviewHarness | null {
   if (driver === "claude-code") return "codex";
@@ -202,7 +264,7 @@ const REVIEW_SESSION_REASONS = new Set([
   "the automatic worktree is no longer registered on this session's expected branch; restore it before requesting a review",
   "the pull request is not this session's open, same-repository pull request",
   "the requested head is not the pull request's pushed head",
-  "the review snapshot could not be prepared",
+  REVIEW_SNAPSHOT_REFUSAL,
   "the runner cannot launch this reviewer",
   "the reviewer command is not trusted: install it where sessions cannot write, outside provider homes and caches",
   "the runner is missing a trusted git or gh for reviews",

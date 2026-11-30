@@ -18,10 +18,15 @@ The shared cross-model-review skill and standalone controller are maintained in 
 For a stacked PR, the source is its target branch's base commit, which may itself be unmerged;
 it is not proof that those criteria have passed review. Review the parent against its own base
 before landing the stack. Invalid base guidance also refuses a PR that repairs that file: a head
-edit cannot bypass the base policy. The runner log records the specific `REVIEW.md` error; the
-protocol reports the existing generic snapshot refusal. Repair requires the repository's existing
-authorized recovery process. Pure base-merge equivalence checks do not launch a reviewer or load
-criteria and retain their existing behavior.
+edit cannot bypass the base policy. Repair requires the repository's existing authorized recovery
+process. Pure base-merge equivalence checks do not launch a reviewer or load criteria.
+
+On current peers, `get_review_session` and the completion prompt include the snapshot failure's
+stage, sanitized cause, retryability and correlation ID. The supervising Orchestrator can read the
+same details in the requester's session events. Match the correlation ID to the runner log.
+Retryable failures indicate likely transient forge connectivity problems. Failed preparation
+ends before the reviewer launches and uses no review attempt or provider usage. Older peers
+retain the generic snapshot refusal.
 
 Record the managed worktree/branch/base, campaign assignment, effective harness/model/effort,
 Custom or Full Control mode, human-established boundary and revisions, exact decision owners,
