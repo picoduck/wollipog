@@ -1590,6 +1590,8 @@ const PROTOCOL_VERSION_HISTORY: readonly number[] = [
   // 417: Native Google Antigravity Full Control child admission and runner-enforced permission and question contract (Refs #4973).
   417,
   // v418 slot
+  // 418: Stale-only automatic subscription usage refresh with per-source backoff and post-turn probes (Refs #4984).
+  418,
   // v419 slot
   // v420 slot
   // v421 slot

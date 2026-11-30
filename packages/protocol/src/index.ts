@@ -470,6 +470,8 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
   claudeSubscriptionUsageRefresh: 342,
   /** v413 (Refs #4922): Google Antigravity subscription usage snapshots and source-targeted refresh. */
   antigravitySubscriptionUsage: 413,
+  /** v418 (Refs #4984): Stale-only automatic subscription usage refresh with per-source backoff. */
+  subscriptionUsageAutoRefresh: 418,
   /** The native Antigravity profile can arm a merge and prove its exact merged head. */
   antigravityMergeReconciliation: 416,
   managedBackgroundDelivery: 82,
@@ -7576,6 +7578,11 @@ export interface SubscriptionUsageSourceView extends Omit<SubscriptionUsageSnaps
    * runner can read its provider on request. Absent from an older control plane, where only a Codex
    * account could be. */
   refreshable?: boolean;
+  /** Protocol v418: true when an online runner can probe this source in a stale-only sweep even
+   * without a per-account Refresh Account target (such as unmapped legacy Codex or lockdown-capable
+   * Claude installations). Absent when `refreshable` already captures eligibility or the source is
+   * not sweep-probeable. */
+  autoRefreshable?: boolean;
 }
 
 export interface SubscriptionUsageResponse {
@@ -11441,6 +11448,50 @@ export interface RefreshSubscriptionUsageMessage {
   providerAccountId?: string;
   /** Protocol v413: opaque source coordinate for providers without multi-account providerAccountId. */
   sourceId?: string;
+  /** Protocol v418: probe only stale or reset-elapsed sources and respect per-source automatic backoff. */
+  staleOnly?: boolean;
+  /** Protocol v418: soft freshness ceiling in milliseconds for staleOnly refreshes. */
+  maxAgeMs?: number;
+}
+
+/** Soft freshness window for automatic stale-while-revalidate subscription usage refreshes. */
+export const SUBSCRIPTION_USAGE_AUTO_REFRESH_MAX_AGE_MS = 5 * 60_000;
+
+/** True when any recorded usage window's reset time has already elapsed. */
+export function subscriptionUsageBucketResetElapsed(
+  buckets: readonly Pick<SubscriptionUsageBucket, "resetsAt">[],
+  now: number,
+): boolean {
+  return buckets.some((bucket) => bucket.resetsAt !== undefined && bucket.resetsAt <= now);
+}
+
+/** True when an online, probeable subscription usage source is past its soft freshness window
+ * or has a usage bucket whose reset time has already elapsed. */
+export function subscriptionUsageSourceNeedsRefresh(
+  source: Pick<
+    SubscriptionUsageSourceView,
+    "runnerStatus" | "state" | "freshness" | "fetchedAt" | "buckets" | "refreshable" | "autoRefreshable" | "provider" | "providerAccountId"
+  >,
+  now: number,
+  maxAgeMs = SUBSCRIPTION_USAGE_AUTO_REFRESH_MAX_AGE_MS,
+  options?: { targeted?: boolean },
+): boolean {
+  if (source.runnerStatus !== "online") return false;
+  if (source.state === "unauthenticated" || source.state === "unsupported" || source.state === "not_applicable") {
+    return false;
+  }
+  const canRefresh = options?.targeted
+    ? (source.refreshable ?? (source.provider === "codex" && Boolean(source.providerAccountId)))
+    : (source.refreshable === true ||
+      source.autoRefreshable === true ||
+      (source.refreshable === undefined && source.provider === "codex"));
+  if (!canRefresh) return false;
+  if (source.state !== "available" || source.buckets.length === 0) {
+    return source.freshness === "stale" || now - source.fetchedAt >= maxAgeMs;
+  }
+  return source.freshness === "stale" ||
+    now - source.fetchedAt >= maxAgeMs ||
+    subscriptionUsageBucketResetElapsed(source.buckets, now);
 }
 
 export interface SessionNamingPromptMessage {

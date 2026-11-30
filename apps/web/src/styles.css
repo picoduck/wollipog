@@ -18341,6 +18341,13 @@ button.review-finding-location {
   font: var(--type-small);
   font-variant-numeric: tabular-nums;
 }
+.subscriptions-updating {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  color: var(--text-dim);
+  font: var(--type-small);
+}
 .subscription-plans {
   display: grid;
   gap: var(--space-3);

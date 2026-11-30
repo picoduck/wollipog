@@ -15,8 +15,10 @@ import type {
 } from "@wollipog/protocol";
 import {
   ANTIGRAVITY_AGENT_ID,
+  SUBSCRIPTION_USAGE_AUTO_REFRESH_MAX_AGE_MS,
   antigravityCliVersionSupportsUsage,
   runnerSupportsProtocol,
+  subscriptionUsageBucketResetElapsed,
 } from "@wollipog/protocol";
 import { JsonRpcPeer } from "./jsonrpc.js";
 import { killTree, spawnAgent, type AgentProcess, type SpawnIsolation } from "./spawn.js";
@@ -32,6 +34,17 @@ type JsonRecord = Record<string, unknown>;
 
 export const SUBSCRIPTION_USAGE_PROBE_TIMEOUT_MS = 8_000;
 export const SUBSCRIPTION_USAGE_REFRESH_DEDUPE_MS = 15_000;
+export const SUBSCRIPTION_USAGE_AUTO_BACKOFF_INITIAL_MS = 5 * 60_000;
+export const SUBSCRIPTION_USAGE_AUTO_BACKOFF_MAX_MS = 30 * 60_000;
+export const SUBSCRIPTION_USAGE_POST_TURN_DEBOUNCE_MS = 3_000;
+export const SUBSCRIPTION_USAGE_POST_TURN_COOLDOWN_MS = 60_000;
+
+export interface SubscriptionUsageRefreshOptions {
+  /** Probe only sources that are stale or have an elapsed bucket reset, respecting failure backoff. */
+  staleOnly?: boolean;
+  /** Soft freshness ceiling in ms for staleOnly refreshes. */
+  maxAgeMs?: number;
+}
 const MAX_PROVIDER_BUCKETS = 64;
 const MAX_WINDOW_DURATION_MINUTES = 2 * 365 * 24 * 60;
 const MAX_RESET_AHEAD_MS = 2 * 365 * 24 * 60 * 60_000;
@@ -1030,11 +1043,17 @@ export interface SubscriptionUsageManagerOptions {
   /** Called when an Antigravity usage probe observes that the shared Google sign-in expired. */
   onAntigravityUnauthenticated?: () => void;
   probeAntigravity?: typeof probeAntigravitySubscriptionUsage;
+  /** Override debounce delay for post-turn probes of non-streaming providers (tests). */
+  postTurnDebounceMs?: number;
+  /** Override cooldown between post-turn probes of non-streaming providers (tests). */
+  postTurnCooldownMs?: number;
 }
 
 export class SubscriptionUsageManager {
   private readonly snapshots = new Map<string, SubscriptionUsageSnapshot>();
   private readonly lastProbeAt = new Map<string, number>();
+  private readonly autoBackoff = new Map<string, { consecutiveFailures: number; retryAfter: number }>();
+  private readonly postTurnTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly sourceGeneration = new Map<string, number>();
   private readonly lastAntigravityTarget = new Map<string, string>();
   private readonly activeAntigravityProbes = new Map<string, {
@@ -1059,7 +1078,14 @@ export class SubscriptionUsageManager {
   private readonly identities = new Map<string, string>();
   private readonly lastIdentityReadAt = new Map<string, number>();
   private identityRefresh: Promise<void> = Promise.resolve();
+  private readonly activeSourceProbes = new Map<string, {
+    selectionGeneration: number;
+    sourceGeneration: number;
+    promise: Promise<void>;
+  }>();
   private refreshPromise: Promise<SubscriptionUsageSnapshot[]> | null = null;
+  private staleRefreshPromise: Promise<SubscriptionUsageSnapshot[]> | null = null;
+  private staleRefreshState: { probed: Map<string, number>; selectionGeneration: number } | null = null;
   private shuttingDown = false;
   private selectionGeneration = 0;
 
@@ -1074,6 +1100,9 @@ export class SubscriptionUsageManager {
     this.selectionGeneration++;
     for (const child of this.activeProbeChildren) (this.options.killProbe ?? killTree)(child);
     this.lastProbeAt.clear();
+    this.autoBackoff.clear();
+    for (const timer of this.postTurnTimers.values()) clearTimeout(timer);
+    this.postTurnTimers.clear();
     this.lastEvent.clear();
     this.pendingDecreases.clear();
     this.responded.clear();
@@ -1195,6 +1224,7 @@ export class SubscriptionUsageManager {
       this.pendingDecreases.delete(source.sourceId);
       this.lastEvent.delete(source.sourceId);
       this.lastProbeAt.delete(source.sourceId);
+      this.autoBackoff.delete(source.sourceId);
       this.snapshots.set(source.sourceId, this.initialSnapshot(source));
     }
     const snapshot = this.snapshots.get(source.sourceId);
@@ -1555,6 +1585,7 @@ export class SubscriptionUsageManager {
     const heldDecrease = [...pendingDecreases].some(([id, bucket]) => heldBefore.get(id) !== bucket);
     this.lastEvent.set(sourceId, { signature, observedAt: normalized.fetchedAt, heldDecrease });
     if (explained === prior) return prior;
+    this.clearAutoBackoff(sourceId);
     this.snapshots.set(sourceId, explained);
     this.publish(explained);
     return explained;
@@ -1589,36 +1620,144 @@ export class SubscriptionUsageManager {
     return updated;
   }
 
-  refreshAll(): Promise<SubscriptionUsageSnapshot[]> {
+  private clearAutoBackoff(sourceId: string): void {
+    this.autoBackoff.delete(sourceId);
+  }
+
+  private recordAutoBackoff(sourceId: string, error: unknown, failedAt: number): void {
+    const prior = this.autoBackoff.get(sourceId);
+    const consecutiveFailures = (prior?.consecutiveFailures ?? 0) + 1;
+    const exponential = Math.min(
+      SUBSCRIPTION_USAGE_AUTO_BACKOFF_MAX_MS,
+      SUBSCRIPTION_USAGE_AUTO_BACKOFF_INITIAL_MS * (2 ** (consecutiveFailures - 1)),
+    );
+    const message = errorText(error);
+    const retryAfterMatch = /retry[- ]after[:\s]+(\d+)/i.exec(message);
+    const hintedMs = retryAfterMatch ? Number(retryAfterMatch[1]) * 1_000 : 0;
+    const delayMs = Math.min(
+      SUBSCRIPTION_USAGE_AUTO_BACKOFF_MAX_MS,
+      Math.max(exponential, Number.isFinite(hintedMs) ? hintedMs : 0),
+    );
+    this.autoBackoff.set(sourceId, { consecutiveFailures, retryAfter: failedAt + delayMs });
+  }
+
+  private shouldProbeSource(source: SubscriptionSource, options?: SubscriptionUsageRefreshOptions): boolean {
+    if (!options?.staleOnly) return true;
+    const now = this.now();
+    const backoff = this.autoBackoff.get(source.sourceId);
+    if (backoff && now < backoff.retryAfter) return false;
+    const maxAgeMs = typeof options.maxAgeMs === "number" && Number.isFinite(options.maxAgeMs) && options.maxAgeMs >= 0
+      ? options.maxAgeMs
+      : SUBSCRIPTION_USAGE_AUTO_REFRESH_MAX_AGE_MS;
+    const prior = this.snapshots.get(source.sourceId);
+    if (!prior) return true;
+    if (prior.state === "unauthenticated" || prior.state === "unsupported" || prior.state === "not_applicable") {
+      return false;
+    }
+    if (prior.state === "available" && prior.buckets.length > 0) {
+      if (subscriptionUsageBucketResetElapsed(prior.buckets, now)) return true;
+      return now - prior.fetchedAt >= maxAgeMs;
+    }
+    // An initial placeholder snapshot created by syncSources() has never been probed yet.
+    if (!this.lastProbeAt.has(source.sourceId)) return true;
+    return now - prior.fetchedAt >= maxAgeMs;
+  }
+
+  /** Schedules a debounced, cooldown-bounded probe after a session turn finishes on a provider
+   * that does not push live usage updates during turns (such as Google Antigravity). */
+  noteTurnCompleted(
+    agentId: string,
+    driver: AgentDefinition["driver"],
+    context: AgentContext,
+    _providerAccountId?: string,
+  ): void {
+    if (this.shuttingDown) return;
+    if (agentId !== ANTIGRAVITY_AGENT_ID || (driver ?? "acp") !== "acp") return;
+    this.syncSources();
+    const sourceId = subscriptionUsageSourceId(this.options.runnerId, agentId, "antigravity", context);
+    const source = this.sources().find((candidate) => candidate.sourceId === sourceId);
+    if (!source || !this.probed(source)) return;
+    const now = this.now();
+    const backoff = this.autoBackoff.get(sourceId);
+    if (backoff && now < backoff.retryAfter) return;
+    const cooldownMs = this.options.postTurnCooldownMs ?? SUBSCRIPTION_USAGE_POST_TURN_COOLDOWN_MS;
+    const lastProbe = this.lastProbeAt.get(sourceId) ?? -Infinity;
+    const prior = this.snapshots.get(sourceId);
+    const resetElapsed = prior?.buckets.length ? subscriptionUsageBucketResetElapsed(prior.buckets, now) : false;
+    if (!resetElapsed && now - lastProbe < cooldownMs) return;
+    const existing = this.postTurnTimers.get(sourceId);
+    if (existing) clearTimeout(existing);
+    const delayMs = this.options.postTurnDebounceMs ?? SUBSCRIPTION_USAGE_POST_TURN_DEBOUNCE_MS;
+    const timer = setTimeout(() => {
+      this.postTurnTimers.delete(sourceId);
+      if (this.shuttingDown) return;
+      void this.refreshSourceById(sourceId, { staleOnly: true, maxAgeMs: cooldownMs }).catch((error) => {
+        this.options.log?.(`post-turn subscription usage refresh failed for ${agentId}: ${errorText(error)}`);
+      });
+    }, delayMs);
+    timer.unref?.();
+    this.postTurnTimers.set(sourceId, timer);
+  }
+
+  refreshAll(options?: SubscriptionUsageRefreshOptions): Promise<SubscriptionUsageSnapshot[]> {
     if (this.shuttingDown) return Promise.reject(new Error("subscription usage manager is shutting down"));
     if (this.refreshPromise) return this.refreshPromise;
-    this.refreshPromise = this.refreshAllNow().finally(() => {
+    if (options?.staleOnly) {
+      if (this.staleRefreshPromise) return this.staleRefreshPromise;
+      const state = { probed: new Map<string, number>(), selectionGeneration: this.selectionGeneration };
+      this.staleRefreshState = state;
+      this.staleRefreshPromise = this.refreshAllNow(options, undefined, state.probed).finally(() => {
+        this.staleRefreshPromise = null;
+        if (this.staleRefreshState === state) this.staleRefreshState = null;
+      });
+      return this.staleRefreshPromise;
+    }
+    const pendingStale = this.staleRefreshPromise;
+    const pendingStaleState = this.staleRefreshState;
+    this.refreshPromise = (async () => {
+      if (pendingStale) await pendingStale.catch(() => undefined);
+      if (this.shuttingDown) throw new Error("subscription usage manager is shutting down");
+      // Skip sources the just-finished stale-only sweep validly probed under the current selection
+      // so manual Refresh All finishes within its RPC deadline while still probing skipped or
+      // invalidated sources.
+      const skipSourceIds = pendingStaleState &&
+        pendingStaleState.selectionGeneration === this.selectionGeneration
+        ? pendingStaleState.probed
+        : undefined;
+      return this.refreshAllNow(options, skipSourceIds);
+    })().finally(() => {
       this.refreshPromise = null;
     });
     return this.refreshPromise;
   }
 
-  async refreshAccount(providerAccountId: string): Promise<SubscriptionUsageSnapshot[]> {
+  async refreshAccount(
+    providerAccountId: string,
+    options?: SubscriptionUsageRefreshOptions,
+  ): Promise<SubscriptionUsageSnapshot[]> {
     if (this.shuttingDown) throw new Error("subscription usage manager is shutting down");
     this.syncSources();
     const selectionGeneration = this.selectionGeneration;
     const sources = this.sources().filter((source) => source.providerAccountId === providerAccountId);
     if (sources.length === 0) throw new Error("provider account is not configured");
-    this.startClaudeIdentityRefresh(providerAccountId);
-    for (const source of sources) await this.refreshSource(source, selectionGeneration);
+    if (!options?.staleOnly) this.startClaudeIdentityRefresh(providerAccountId);
+    for (const source of sources) await this.refreshSource(source, selectionGeneration, options);
     return this.inventory();
   }
 
-  async refreshSourceById(sourceId: string): Promise<SubscriptionUsageSnapshot[]> {
+  async refreshSourceById(
+    sourceId: string,
+    options?: SubscriptionUsageRefreshOptions,
+  ): Promise<SubscriptionUsageSnapshot[]> {
     if (this.shuttingDown) throw new Error("subscription usage manager is shutting down");
     this.syncSources();
     const selectionGeneration = this.selectionGeneration;
     const source = this.sources().find((candidate) => candidate.sourceId === sourceId);
     if (!source) throw new Error("subscription usage source is not configured");
-    if (source.provider === "claude" && !this.probed(source)) {
+    if (!options?.staleOnly && source.provider === "claude" && !this.probed(source)) {
       void this.refreshIdentities((candidate) => candidate.sourceId === sourceId);
     }
-    await this.refreshSource(source, selectionGeneration);
+    await this.refreshSource(source, selectionGeneration, options);
     return this.inventory();
   }
 
@@ -1632,22 +1771,73 @@ export class SubscriptionUsageManager {
     return this.inventory();
   }
 
-  private async refreshAllNow(): Promise<SubscriptionUsageSnapshot[]> {
+  private async refreshAllNow(
+    options?: SubscriptionUsageRefreshOptions,
+    skipSourceGenerations?: ReadonlyMap<string, number>,
+    probedOut?: Map<string, number>,
+  ): Promise<SubscriptionUsageSnapshot[]> {
     this.syncSources();
     const selectionGeneration = this.selectionGeneration;
-    this.startClaudeIdentityRefresh();
+    if (!options?.staleOnly) this.startClaudeIdentityRefresh();
     // A runner may advertise several contexts. Probe sequentially to avoid concurrent mutation of
     // one provider HOME; the control plane derives a bounded deadline from this source count.
     // Duplicate manual requests share refreshPromise and each source has its own minimum interval.
-    for (const source of this.sources()) await this.refreshSource(source, selectionGeneration);
+    for (const source of this.sources()) {
+      const currentSourceGen = this.sourceGeneration.get(source.sourceId) ?? 0;
+      if (skipSourceGenerations?.get(source.sourceId) === currentSourceGen) continue;
+      await this.refreshSource(source, selectionGeneration, options, probedOut);
+    }
     return this.inventory();
   }
 
-  private async refreshSource(source: SubscriptionSource, selectionGeneration: number): Promise<void> {
+  private async refreshSource(
+    source: SubscriptionSource,
+    selectionGeneration: number,
+    options?: SubscriptionUsageRefreshOptions,
+    probedOut?: Map<string, number>,
+  ): Promise<void> {
     if (!this.probed(source)) return;
-    if (source.provider === "codex") await this.refreshCodex(source, selectionGeneration);
-    else if (source.provider === "antigravity") await this.refreshAntigravity(source, selectionGeneration);
-    else await this.refreshClaude(source, selectionGeneration);
+    while (true) {
+      const sourceGen = this.sourceGeneration.get(source.sourceId) ?? 0;
+      const active = this.activeSourceProbes.get(source.sourceId);
+      if (active) {
+        await active.promise;
+        if (active.selectionGeneration === selectionGeneration && active.sourceGeneration === sourceGen) {
+          if (!this.shuttingDown &&
+              this.selectionGeneration === selectionGeneration &&
+              (this.sourceGeneration.get(source.sourceId) ?? 0) === sourceGen) {
+            probedOut?.set(source.sourceId, sourceGen);
+          }
+          return;
+        }
+        if (this.shuttingDown || selectionGeneration !== this.selectionGeneration) return;
+        const live = this.sources().find((candidate) => candidate.sourceId === source.sourceId);
+        if (!live || !this.probed(live)) return;
+        source = live;
+        continue;
+      }
+      if (!this.shouldProbeSource(source, options)) return;
+      const run = (async () => {
+        if (source.provider === "codex") await this.refreshCodex(source, selectionGeneration);
+        else if (source.provider === "antigravity") await this.refreshAntigravity(source, selectionGeneration);
+        else await this.refreshClaude(source, selectionGeneration);
+      })();
+      const entry = { selectionGeneration, sourceGeneration: sourceGen, promise: run };
+      this.activeSourceProbes.set(source.sourceId, entry);
+      try {
+        await run;
+        if (!this.shuttingDown &&
+            this.selectionGeneration === selectionGeneration &&
+            (this.sourceGeneration.get(source.sourceId) ?? 0) === sourceGen) {
+          probedOut?.set(source.sourceId, sourceGen);
+        }
+      } finally {
+        if (this.activeSourceProbes.get(source.sourceId) === entry) {
+          this.activeSourceProbes.delete(source.sourceId);
+        }
+      }
+      return;
+    }
   }
 
   private async refreshAntigravity(source: SubscriptionSource, selectionGeneration: number): Promise<void> {
@@ -1786,6 +1976,7 @@ export class SubscriptionUsageManager {
               ...(plan ? { plan } : {}),
               ...(result.credits ? { credits: result.credits } : {}),
             });
+            this.clearAutoBackoff(source.sourceId);
             this.snapshots.set(source.sourceId, snapshot);
             this.publish(snapshot);
             return;
@@ -1798,6 +1989,7 @@ export class SubscriptionUsageManager {
             buckets: [],
             ...(plan && result.state !== "unauthenticated" ? { plan } : {}),
           };
+          this.clearAutoBackoff(source.sourceId);
           this.snapshots.set(source.sourceId, next);
           this.publish(next);
           if (result.state === "unauthenticated") {
@@ -1807,6 +1999,7 @@ export class SubscriptionUsageManager {
           if (!isCurrent()) return;
           const failedAt = this.now();
           this.lastProbeAt.set(source.sourceId, failedAt);
+          this.recordAutoBackoff(source.sourceId, error, failedAt);
           this.options.log?.(`subscription usage probe failed for ${source.agent.id}: ${errorText(error)}`);
           const prior = this.snapshots.get(source.sourceId);
           const failed: SubscriptionUsageSnapshot = prior?.buckets.length
@@ -1818,7 +2011,7 @@ export class SubscriptionUsageManager {
                 ...initial,
                 state: "unavailable",
                 detail: "Google Antigravity subscription usage could not be refreshed. Try again.",
-                fetchedAt: failedAt,
+                fetchedAt: prior?.fetchedAt ?? failedAt,
               };
           this.snapshots.set(source.sourceId, failed);
           this.publish(failed);
@@ -1879,8 +2072,7 @@ export class SubscriptionUsageManager {
     if (source.agent.available !== true || initial.state === "unsupported" ||
         initial.state === "unauthenticated" || initial.state === "not_applicable") return;
     const now = this.now();
-    if (now - (this.lastProbeAt.get(source.sourceId) ?? 0) < SUBSCRIPTION_USAGE_REFRESH_DEDUPE_MS) return;
-    this.lastProbeAt.set(source.sourceId, now);
+    if (now - (this.lastProbeAt.get(source.sourceId) ?? -Infinity) < SUBSCRIPTION_USAGE_REFRESH_DEDUPE_MS) return;
     const kill = this.options.killProbe ?? killTree;
     let authorization: SubscriptionUsageProbeAuthorization | undefined;
     const probeChildren: AgentProcess[] = [];
@@ -1905,6 +2097,7 @@ export class SubscriptionUsageManager {
       });
       if (!isCurrent()) return;
       const fetchedAt = this.now();
+      this.lastProbeAt.set(source.sourceId, fetchedAt);
       const reading = normalizeClaudeUsageReply(reply, fetchedAt);
       if (!reading) throw new Error("Claude Code answered get_usage without plan readings");
       const base = {
@@ -1946,12 +2139,16 @@ export class SubscriptionUsageManager {
       };
       const pending = this.pendingDecreases.get(source.sourceId);
       for (const id of [...reading.buckets.map((bucket) => bucket.id), ...cleared]) pending?.delete(id);
+      this.clearAutoBackoff(source.sourceId);
       this.snapshots.set(source.sourceId, current);
       this.publish(current);
     } catch (error) {
       if (!isCurrent()) return;
+      const failedAt = this.now();
+      this.lastProbeAt.set(source.sourceId, failedAt);
       const prior = this.snapshots.get(source.sourceId);
       if (error instanceof ClaudeUsageUnsupportedError) {
+        this.recordAutoBackoff(source.sourceId, error, failedAt);
         // What sessions reported stands; only an empty source needs the reason.
         if (prior?.buckets.length) return;
         const unsupported: SubscriptionUsageSnapshot = {
@@ -1959,12 +2156,13 @@ export class SubscriptionUsageManager {
           state: "unavailable",
           detail: "This Claude Code version can't report usage on request. " +
             "Usage appears after the first provider response in a session.",
-          fetchedAt: this.now(),
+          fetchedAt: prior?.fetchedAt ?? failedAt,
         };
         this.snapshots.set(source.sourceId, unsupported);
         this.publish(unsupported);
         return;
       }
+      this.recordAutoBackoff(source.sourceId, error, failedAt);
       this.options.log?.(`subscription usage probe failed for ${source.agent.id}: ${errorText(error)}`);
       const failed: SubscriptionUsageSnapshot = prior?.buckets.length
         ? { ...prior, detail: "The latest Claude refresh failed; showing the last provider snapshot." }
@@ -1972,7 +2170,7 @@ export class SubscriptionUsageManager {
             ...initial,
             state: "unavailable",
             detail: "Claude subscription usage could not be refreshed. Try again.",
-            fetchedAt: this.now(),
+            fetchedAt: prior?.fetchedAt ?? failedAt,
           };
       this.snapshots.set(source.sourceId, failed);
       this.publish(failed);
@@ -2004,9 +2202,8 @@ export class SubscriptionUsageManager {
       return;
     }
     const now = this.now();
-    const lastProbeAt = this.lastProbeAt.get(source.sourceId) ?? 0;
+    const lastProbeAt = this.lastProbeAt.get(source.sourceId) ?? -Infinity;
     if (now - lastProbeAt < SUBSCRIPTION_USAGE_REFRESH_DEDUPE_MS) return;
-    this.lastProbeAt.set(source.sourceId, now);
     let authorization: SubscriptionUsageProbeAuthorization | undefined;
     const probeChildren: AgentProcess[] = [];
     try {
@@ -2017,6 +2214,7 @@ export class SubscriptionUsageManager {
         source.providerAccountId,
       );
       if (env.OPENAI_API_KEY) {
+        this.lastProbeAt.set(source.sourceId, now);
         const notApplicable: SubscriptionUsageSnapshot = {
           ...initial,
           state: "not_applicable",
@@ -2047,6 +2245,8 @@ export class SubscriptionUsageManager {
         authorization,
       );
       if (this.shuttingDown || selectionGeneration !== this.selectionGeneration || !this.isCurrentSource(source)) return;
+      const fetchedAt = this.now();
+      this.lastProbeAt.set(source.sourceId, fetchedAt);
       if (result.state === "available") {
         const normalized = normalizeCodexRateLimits(
           result.rateLimits,
@@ -2056,7 +2256,7 @@ export class SubscriptionUsageManager {
             agentId: source.agent.id,
             ...(source.providerAccountId ? { providerAccountId: source.providerAccountId } : {}),
           },
-          this.now(),
+          fetchedAt,
         );
         if (!normalized) throw new Error("Codex returned no recognizable rate-limit fields");
         const prior = this.snapshots.get(source.sourceId);
@@ -2072,6 +2272,7 @@ export class SubscriptionUsageManager {
         const merged = accountChanged
           ? update
           : mergeSnapshot(prior, update, "plain");
+        this.clearAutoBackoff(source.sourceId);
         this.snapshots.set(source.sourceId, merged);
         this.publish(merged);
         return;
@@ -2080,15 +2281,19 @@ export class SubscriptionUsageManager {
         ...initial,
         state: result.state,
         detail: result.detail ?? initial.detail,
-        fetchedAt: this.now(),
+        fetchedAt,
         ...(result.plan ? { plan: result.plan } : {}),
         ...(source.accountLabel ? { accountLabel: source.accountLabel } :
           result.accountLabel ? { accountLabel: result.accountLabel } : {}),
       };
+      this.clearAutoBackoff(source.sourceId);
       this.snapshots.set(source.sourceId, unavailable);
       this.publish(unavailable);
     } catch (error) {
       if (this.shuttingDown || selectionGeneration !== this.selectionGeneration || !this.isCurrentSource(source)) return;
+      const failedAt = this.now();
+      this.lastProbeAt.set(source.sourceId, failedAt);
+      this.recordAutoBackoff(source.sourceId, error, failedAt);
       this.options.log?.(`subscription usage probe failed for ${source.agent.id}: ${errorText(error)}`);
       const prior = this.snapshots.get(source.sourceId);
       const failed: SubscriptionUsageSnapshot = prior?.buckets.length
@@ -2100,7 +2305,7 @@ export class SubscriptionUsageManager {
             ...initial,
             state: "unavailable",
             detail: "Codex subscription usage could not be refreshed. Try again.",
-            fetchedAt: this.now(),
+            fetchedAt: prior?.fetchedAt ?? failedAt,
           };
       this.snapshots.set(source.sourceId, failed);
       this.publish(failed);
@@ -2115,6 +2320,8 @@ export class SubscriptionUsageManager {
 
   shutdown(): void {
     this.shuttingDown = true;
+    for (const timer of this.postTurnTimers.values()) clearTimeout(timer);
+    this.postTurnTimers.clear();
     for (const child of this.activeProbeChildren) (this.options.killProbe ?? killTree)(child);
   }
 }
