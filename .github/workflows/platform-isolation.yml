@@ -91,6 +91,9 @@ jobs:
       - name: Install Dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Verify Native Git Worktree History
+        run: node --import tsx --test --test-name-pattern="native Git retirement" apps/runner/src/worktree-history-git.test.ts
+
       - name: Verify Native Windows Account-Config Publication
         if: startsWith(matrix.os, 'windows-')
         shell: pwsh
@@ -368,6 +371,9 @@ jobs:
 
             $env:WOLLIPOG_TEST_WSL_DISTRO = "Ubuntu-24.04"
             $env:WOLLIPOG_TEST_WSL_NODE = "/opt/wollipog-node/bin/node"
+            node --import tsx --test --test-name-pattern="WSL Git retirement" apps/runner/src/worktree-history-git.test.ts
+            if ($LASTEXITCODE -ne 0) { throw "WSL Git worktree history test failed" }
+
             $savedSkillsPreference = $ErrorActionPreference
             $ErrorActionPreference = "Continue"
             $wslSkillsOutput = node --import tsx --test --test-isolation=none --test-reporter=tap apps/runner/src/wsl-skills.wsl.test.ts 2>&1 | Out-String
