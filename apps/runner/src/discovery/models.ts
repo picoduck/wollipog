@@ -259,9 +259,12 @@ export function parseClaudeModels(initialization: unknown): AgentModel[] {
     const efforts = Array.isArray(info.supportedEffortLevels)
       ? info.supportedEffortLevels.filter((value): value is string => typeof value === "string" && value.length > 0)
       : [];
+    const resolved = typeof info.resolvedModel === "string" ? info.resolvedModel.trim() : "";
+    const resolvedDisplayName = resolved !== id ? claudeResolvedDisplayName(resolved) : null;
     models.push({
       id,
       displayName: claudeLiveDisplayName(info, id),
+      ...(resolvedDisplayName ? { providerResolvedModelId: resolved } : {}),
       description: typeof info.description === "string" ? info.description : undefined,
       default: id === "default",
       efforts: efforts.length ? [...new Set(efforts)] : undefined,
@@ -271,11 +274,10 @@ export function parseClaudeModels(initialization: unknown): AgentModel[] {
     // The live CLI proves these exact launch IDs. Keep them selectable for pinned campaigns:
     // aliases such as `opus` intentionally cannot be priced for protected budget admission.
     // Never derive an ID from a version label or replace an explicitly advertised entry.
-    const resolved = typeof info.resolvedModel === "string" ? info.resolvedModel.trim() : "";
-    if (resolved !== id && claudeResolvedDisplayName(resolved)) {
+    if (resolvedDisplayName) {
       resolvedModels.push({
         id: resolved,
-        displayName: claudeResolvedDisplayName(resolved)!,
+        displayName: resolvedDisplayName,
         description: `Pinned provider model: ${resolved}`,
         default: false,
         efforts: efforts.length ? [...new Set(efforts)] : undefined,

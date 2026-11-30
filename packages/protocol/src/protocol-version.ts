@@ -1591,6 +1591,8 @@ const PROTOCOL_VERSION_HISTORY: readonly number[] = [
   417,
   // v418 slot
   // v419 slot
+  // 419: Optional AgentModel.providerResolvedModelId links a discovered Claude alias to its concrete launch ID (Refs #4961).
+  419,
   // v420 slot
   // v421 slot
   // v422 slot

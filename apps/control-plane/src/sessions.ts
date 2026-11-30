@@ -11738,7 +11738,9 @@ export class SessionsService {
         runner?.runtime?.reviewSession?.contributorReviews !== true)) {
       return fail("This machine does not support contributor review sessions; update Wollipog before requesting one.", 409);
     }
-    try { configured = configuredReview(this.db, session, runner, resolveEffectiveModelEffort, request.reviewer); }
+    const budgetRoot = this.db.campaignBudgets.governingRoot(session.id);
+    const costProtected = budgetRoot !== null && this.db.campaignBudgets.view(budgetRoot)?.authority.costUsd !== undefined;
+    try { configured = configuredReview(this.db, session, runner, resolveEffectiveModelEffort, request.reviewer, costProtected); }
     catch (error) {
       if (error instanceof ReviewSettingsError) {
         this.log.info(JSON.stringify({ event: "review_configuration_refused", entryPoint: "request_review_session", sessionId: session.id }));
@@ -11747,7 +11749,6 @@ export class SessionsService {
       throw error;
     }
     const harness = configured?.harness ?? reviewerHarnessFor(session.driver);
-    const budgetRoot = this.db.campaignBudgets.governingRoot(session.id);
     if (budgetRoot && !runnerSupportsProtocol(runner?.protocolVersion, "campaignReviewSessions")) {
       return capabilityFail(runnerCapabilityRequirementError(runner?.protocolVersion, "campaignReviewSessions", "review sessions charged to the campaign allowance"));
     }

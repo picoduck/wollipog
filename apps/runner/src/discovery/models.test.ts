@@ -353,12 +353,17 @@ test("parseClaudeModels: retain provider-resolved concrete pins for protected ca
   assert.equal(pin.hidden, undefined, "concrete pins must be selectable by campaign and reviewer settings");
   assert.equal(pin.default, false);
   assert.equal(pin.baseModelId, undefined);
+  assert.equal(pin.providerResolvedModelId, undefined, "a pin is already an exact launch ID");
+  assert.equal(models.find(model => model.id === "opus")?.providerResolvedModelId, pin.id);
   assert.equal(models[0]?.contextWindow, 1_000_000);
   assert.equal(pin.contextWindow, undefined, "an alias's description does not prove the pin's context window");
   assert.equal(models.filter(model => model.id === pin.id).length, 1);
   const variant = models.find(model => model.id === "claude-opus-5-5[1m]");
   assert.equal(variant?.contextWindow, 1_000_000);
   assert.equal(variant?.baseModelId, pin.id);
+  assert.equal(models.find(model => model.id === "opus[1m]")?.providerResolvedModelId, variant?.id);
+  assert.equal(models.find(model => model.id === "sonnet")?.providerResolvedModelId, undefined);
+  assert.equal(models.find(model => model.id === "haiku")?.providerResolvedModelId, undefined);
   assert.equal(models.some(model => model.id === "claude-sonnet-5-5"), false,
     "a display label cannot prove a concrete launch ID");
   assert.deepEqual(models.filter(model => !model.hidden).map(model => model.id),

@@ -1250,6 +1250,8 @@ export function agentContextKey(context: AgentContext | undefined): string {
 export interface AgentModel {
   id: string;
   displayName?: string;
+  /** Exact launch ID reported by live provider discovery for this alias. */
+  providerResolvedModelId?: string;
   default?: boolean;
   /** Hidden models remain addressable for persisted sessions but are omitted from pickers. */
   hidden?: boolean;

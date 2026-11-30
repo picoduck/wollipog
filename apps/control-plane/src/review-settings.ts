@@ -7,6 +7,7 @@ import {
   type OrchestratorReviewPolicy, type SessionReviewPolicySnapshot,
 } from "@wollipog/protocol";
 import { agentHarnessIdentityFor, parseAgentHarnessIdentity } from "./agent-harness-defaults.js";
+import { claudeStableAliasFamily } from "./claude-model-aliases.js";
 import type { ControlPlaneDb } from "./db.js";
 import type { HumanPrincipal } from "./identity.js";
 
@@ -182,7 +183,7 @@ export function resolveConfiguredReviewer(
   runner: RunnerView | null, harness: "codex" | "claude-code", requestedModel: string | null | undefined, effort: string,
   resolveModelEffort: (config: { model?: string; effort?: string }, capabilities: AgentCapabilities | undefined,
     driver: AgentDriverKind) => { value?: { model: string; effort: string }; error?: string },
-  snapshotted = false,
+  { snapshotted = false, pinAlias = false } = {},
 ): string {
   if (runner?.runtime?.reviewSession?.configuration !== true) {
     throw new ReviewSettingsError(`This machine cannot apply the configured ${harness} reviewer (${requestedModel ?? "default model"}, ${effort} effort). Update Wollipog on it before requesting a review.`, 409);
@@ -204,6 +205,14 @@ export function resolveConfiguredReviewer(
       !reviewModelSupported(reviewer.capabilities, model, effort)) {
     throw new ReviewSettingsError(`The configured ${harness} reviewer (${requestedModel ?? "default model"}, ${effort} effort) is unavailable on this session's machine: the discovered installation does not support the requested model and effort. ${snapshotted ? "Launch a new child with an updated review policy." : "Choose a discovered model and effort in Settings → Reviews."}`, 409);
   }
+  // Pin only simple family aliases. Compound modes can change behavior and existing pins must
+  // stay exact. Older catalogs with no explicit mapping still go through the existing price check.
+  if (pinAlias && harness === "claude-code" && claudeStableAliasFamily(model) &&
+      reviewer.capabilities?.modelSource === "live") {
+    const pin = reviewer.capabilities.models.find(entry => entry.id === model)?.providerResolvedModelId;
+    if (typeof pin === "string" && pin.endsWith("[1m]") === model.endsWith("[1m]") &&
+        reviewModelSupported(reviewer.capabilities, pin, effort)) return pin;
+  }
   return model;
 }
 
@@ -211,7 +220,7 @@ export function resolveConfiguredReviewer(
 export function configuredReview(db: ControlPlaneDb, session: SessionView, runner: RunnerView | null,
   resolveModelEffort: (config: { model?: string; effort?: string }, capabilities: AgentCapabilities | undefined,
     driver: AgentDriverKind) => { value?: { model: string; effort: string }; error?: string },
-  selection?: { harness: "codex" | "claude-code"; model: string; effort: string }):
+  selection?: { harness: "codex" | "claude-code"; model: string; effort: string }, pinAlias = false):
   { harness: "codex" | "claude-code"; configuration: ReviewConfiguration } | null {
   const scope = db.sessionScope(session.id);
   const userId = db.reviewSettings.sessionUser(session.id) ?? (scope?.owner.kind === "user" ? scope.owner.userId : null);
@@ -231,8 +240,10 @@ export function configuredReview(db: ControlPlaneDb, session: SessionView, runne
   if (!harness) throw new ReviewSettingsError("Choose a reviewer for this implementing harness in Settings → Reviews.", 409);
   const requestedModel = selectable?.model ?? (snapshot ? snapshot.reviewModel : rule?.model);
   const effort = selectable?.effort ?? (snapshot ? snapshot.reviewEffort : rule?.effort) ?? "high";
-  const model = resolveConfiguredReviewer(runner, harness, requestedModel, effort, resolveModelEffort, !!snapshot);
-  if (pinned && selection && (selection.harness !== harness || selection.model !== model || selection.effort !== effort)) {
+  const model = resolveConfiguredReviewer(runner, harness, requestedModel, effort, resolveModelEffort,
+    { snapshotted: !!snapshot, pinAlias });
+  if (pinned && selection && (selection.harness !== harness ||
+      (selection.model !== model && !(pinAlias && selection.model === requestedModel)) || selection.effort !== effort)) {
     throw new ReviewSettingsError("The requested contributor reviewer conflicts with the session's captured or owner-configured review policy. Select the configured harness, model and effort.", 409);
   }
   const requiresCrossFamily = session.driver === "acp" && db.antigravityFullControlRoot(session.id) !== null;

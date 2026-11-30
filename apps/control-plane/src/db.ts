@@ -6198,7 +6198,7 @@ export class ControlPlaneDb {
     if (driver === "acp") return "Campaign limits cannot admit this ACP worker without verified usage accounting.";
     if (!["claude-code", "codex-app-server"].includes(driver)) return "Campaign limits require metered managed workers; native TUI and external reviewer processes are unsupported.";
     if (costProtected && (!this.usageRateTable || !model || !lookupRate(this.usageRateTable, model))) {
-      return "Campaign cost accounting is unavailable or unpriced for this model; protected admission is refused.";
+      return `Campaign cost accounting is unavailable or unpriced for ${model ? `model ${JSON.stringify(model)}` : "the unspecified model"}; protected admission is refused.`;
     }
     return null;
   }
