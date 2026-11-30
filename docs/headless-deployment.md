@@ -280,22 +280,51 @@ control-plane executables for this host's target and the web bundle into a stagi
 the data directory, and proves every byte: each asset must carry a GitHub publisher digest that
 matches the downloaded SHA-256, and the release's `SHA256SUMS` entry must agree with it (a release
 without a manifest is refused). Each staged executable is run with `--version` and must report the
-release version. Only then are the executables swapped in atomically (the previous generation is
-kept as `<path>.previous`, and the previous `web/` directory beside the new one), the `wollipog`
+release version. On a host with a local control plane, the updater stops the installed services and
+takes a consistent SQLite backup before replacing executables. The previous generation is
+kept as `<path>.previous`, with the previous `web/` directory beside the new one. The `wollipog`
 command and any other sibling that was a hard link or copy of the runner are refreshed from the new
-runner, the control plane is restarted and must become
+runner. The control plane is restarted and must become
 healthy and report the new version through the loopback admin API, and the runner is restarted and
 must re-register as online (on a runner-only host, whose control plane is elsewhere, the runner unit
 must become active instead). A control plane that serves the dashboard is only upgraded to a
 release that also carries the web bundle. A staging or verification failure before the swap leaves
-the installation unchanged. If the swap, service restart, or readiness checks fail, the previous
-executables and bundle are moved back (anything the upgrade introduced without a previous
-generation is removed), the services are restarted again, and the command exits 1 naming the
-failure and any step of the rollback that did not succeed. A cleanup error after a healthy upgrade
-is reported separately, as described below. Configuration, credentials, and stored application
-data are unchanged; temporary upgrade staging follows the ownership rules below. `--force`
+the installation unchanged. If the backup fails, the updater reports the snapshot error and
+attempts to bring the previously running services back without changing their executables.
+A cleanup error after a healthy upgrade is reported separately, as described below. `--force`
 reinstalls the current release. A private repository needs `GH_TOKEN` (Contents: read) in the
 environment.
+
+### Database rollback and recovery
+
+If a swap, restart, or readiness check fails, the updater restores the previous executables, web
+bundle, and any runner unit it changed. If the new control plane might have started, the updater
+first stops the installed services and restores the pre-upgrade SQLite snapshot. This puts the
+live database back at the moment before the candidate could run migrations or accept writes,
+including committed data from SQLite's write-ahead log. For a first start with no prior database,
+rollback restores that absence. A runner-only upgrade has no local database to restore.
+
+After a failed post-start upgrade, a private directory beside the configured database contains
+`pre-upgrade.db` if a database existed and `attempted.db` with any SQLite sidecars that the
+updater could move. The attempted database preserves candidate writes for inspection or recovery
+with the candidate version. Those writes do not appear in the restored database. Credentials,
+configuration, runner state, and separately stored artifact blobs are outside the SQLite backup.
+After a successful upgrade the updater removes its snapshot. Keep an independent backup for
+manual downgrades. Remove retained recovery directories when you no longer need either generation.
+
+If the updater cannot confirm the services stopped or restore the SQLite snapshot, it exits 1
+with the failed step, the recovery directory, and the exact backup and live paths. It leaves the
+candidate executables in place and makes no attempt to restart the previous executables. To recover:
+
+1. Stop the runner and control plane together with `systemctl stop wollipog-runner.service wollipog-control-plane.service`
+   (use `systemctl --user` for a user install and omit an uninstalled unit). Confirm both have stopped.
+2. Preserve the existing database and its `-wal`, `-shm`, and `-journal` files together, away from
+   the live path. Copy the reported `pre-upgrade.db` into the configured database path. If the
+   report says there was no prior database, leave that path absent. Ensure the restored file is
+   private and owned by the control-plane service account.
+3. Restore the matching previous executables and web bundle from their `.previous` generations
+   as needed. Start the control plane first and use `wollipog service status` to verify its health
+   and version. Then start the runner and verify it is online.
 
 ### Generic Upgrade Staging Prerequisites
 
@@ -558,6 +587,12 @@ and purges. It runs automatically when a release is published (from the previous
 and on demand for any pair of tags, including a draft created for a real tag before it is published
 (a branch-dispatched `v0.0.0-test.<run>` throwaway cannot be used: its executables report the
 source version, not the tag).
+
+For the v0.36.1 → v0.37.0 schema rollback, dispatch the workflow with `from_tag=v0.36.1`,
+`to_tag=v0.37.0`, and `schema_rollback=true`. It runs the checked-out updater on the disposable VM
+against those releases. It forces the runner to fail only after v0.37.0 is healthy and the
+`sessions.run_id` column is gone, then verifies that v0.36.1 returns healthy and checks both
+database generations for integrity and the expected rows.
 
 ## Native services versus dashboard-managed SSH runners
 

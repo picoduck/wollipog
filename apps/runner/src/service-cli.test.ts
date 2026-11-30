@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { chmodSync, constants, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { createHash } from "node:crypto";
 import { PROTOCOL_VERSION } from "@wollipog/protocol";
 import type { McpFetch } from "./session-management-mcp.js";
@@ -135,16 +136,20 @@ function fake(t: { after(fn: () => void): void }, options: {
         if (args.includes("enable")) for (const unit of args.slice(args.indexOf("enable") + 1)) { enabled.add(unit); rmSync(join(layout.unitDir, `${unit}.disabled`), { force: true }); }
         if (args.includes("disable")) for (const unit of args.slice(args.indexOf("disable") + 1).filter((a) => a !== "--now")) { enabled.delete(unit); if (existsSync(layout.unitDir)) writeFileSync(join(layout.unitDir, `${unit}.disabled`), ""); }
         if (args.includes("show")) return { code: 0, stdout: args.includes("--property=Delegate") ? "yes\n" : unitState(args[args.length - 1]!), stderr: "" };
+        if (args.includes("stop")) {
+          if (args.includes(CONTROL_PLANE_UNIT)) cpRunning = false;
+          if (args.includes(RUNNER_UNIT)) runnerRunning = false;
+          return { code: 0, stdout: "", stderr: "" };
+        }
         if (args.includes("restart") || args.includes("start")) {
-          const unit = args[args.length - 1]!;
-          if (unit === CONTROL_PLANE_UNIT) {
+          if (args.includes(CONTROL_PLANE_UNIT)) {
             cpRunning = true;
             // The real control plane publishes its local credential on first start.
             const file = tokenPath();
             mkdirSync(join(file, ".."), { recursive: true });
             if (!existsSync(file)) writeFileSync(file, `${LOCAL_TOKEN}\n`, { mode: 0o600 });
           }
-          if (unit === RUNNER_UNIT) { runnerRunning = true; runnerConnections++; }
+          if (args.includes(RUNNER_UNIT)) { runnerRunning = true; runnerConnections++; }
           return { code: 0, stdout: "", stderr: "" };
         }
         if (args.includes("disable")) { cpRunning = false; runnerRunning = false; }
@@ -777,6 +782,143 @@ test("upgrading a legacy runner unit preserves settings, enables delegation, and
     assert.equal(readFileSync(path, "utf8"), fail ? original : `${original.trimEnd()}\n\n[Service]\nDelegate=yes\n`);
     assert.equal(statSync(path).mode & 0o777, 0o640);
     if (fail) assert.equal(readFileSync(join(f.root, "wollipog-runner"), "utf8"), "#!/bin/sh\n");
+  });
+});
+
+test("upgrade restores the pre-migration database after a later runner failure", { skip: process.platform !== "linux" }, async t => {
+  for (const outcome of [
+    "restored", "stop refused", "restore refused", "snapshot refused", "initial stop failed",
+    "first start", "different database", "executable restore refused", "unused snapshot cleanup failed",
+  ]) await t.test(outcome, async t => {
+    const f = fake(t);
+    assert.equal(await runServiceCli(["service", "install", ...bins(f), "--json"], f.host, f.io), 0);
+    const path = f.layout.controlPlaneDb;
+    const withDb = (path: string, work: (db: DatabaseSync) => void, readOnly = false) => {
+      const db = new DatabaseSync(path, { readOnly });
+      try { work(db); } finally { db.close(); }
+    };
+    const assertPreviousSchema = (db: DatabaseSync) => {
+      assert.equal(db.prepare("SELECT run_id FROM rehearsal").get()?.run_id, "pre-upgrade");
+      assert.equal(db.prepare("PRAGMA integrity_check").get()?.integrity_check, "ok");
+      assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
+    };
+    if (outcome === "snapshot refused") writeFileSync(path, "invalid SQLite database");
+    else if (outcome !== "first start") withDb(path, db => db.exec("PRAGMA journal_mode=WAL; CREATE TABLE rehearsal (run_id TEXT, data TEXT); INSERT INTO rehearsal VALUES ('pre-upgrade', 'original')"));
+    if (existsSync(path)) chmodSync(path, 0o600);
+
+    const fixture = releaseFixture(f);
+    let cpVersion = "0.22.0";
+    let healthyAfterMigration = false;
+    let previousRestarted = false;
+    const liveCp = join(f.root, "control-plane");
+    const host: ServiceHost = {
+      ...fixture.host,
+      move: (from, to) => {
+        if (outcome === "executable restore refused" && from === `${liveCp}.previous`) throw new Error("forced executable restore failure");
+        fixture.host.move(from, to);
+      },
+      removeTree: (target) => {
+        if (outcome === "unused snapshot cleanup failed" && target.startsWith(`${path}.upgrade-`)) throw new Error("forced database backup cleanup failure");
+        fixture.host.removeTree(target);
+      },
+      exec: async (command, args, options) => {
+        if (args[0] === "--version") return { code: 0, stdout: command.includes("/upgrades/") ? fixture.version : cpVersion, stderr: "" };
+        if (command === "systemctl" && args.includes("restart")) {
+          if (args.includes(CONTROL_PLANE_UNIT)) {
+            if (readFileSync(liveCp, "utf8") === "control plane 9.9.9") {
+              cpVersion = fixture.version;
+              withDb(path, db => db.exec(outcome === "first start"
+                ? "CREATE TABLE rehearsal (data TEXT); INSERT INTO rehearsal VALUES ('candidate write')"
+                : "ALTER TABLE rehearsal DROP COLUMN run_id; UPDATE rehearsal SET data = 'candidate write'"));
+            } else {
+              previousRestarted = true;
+              cpVersion = "0.22.0";
+              if (outcome === "first start") assert.ok(!existsSync(path), "rollback removed the newly created database");
+              else withDb(path, assertPreviousSchema, true);
+            }
+          } else if (args.includes(RUNNER_UNIT) && cpVersion === fixture.version) {
+            assert.equal(healthyAfterMigration, true, "the control plane passed health and version checks before the failure");
+            if (outcome === "restore refused") {
+              const recovery = readdirSync(f.layout.controlPlaneDataDir).find(name => name.startsWith("control-plane.db.upgrade-"))!;
+              mkdirSync(join(f.layout.controlPlaneDataDir, recovery, "attempted.db"));
+            }
+            return { code: 1, stdout: "", stderr: "forced runner restart failure" };
+          }
+        }
+        if (command === "systemctl" && args.includes("stop") && cpVersion === fixture.version && outcome === "stop refused") {
+          return { code: 1, stdout: "", stderr: "forced stop failure" };
+        }
+        if (command === "systemctl" && args.includes("stop") && outcome === "initial stop failed") {
+          await fixture.host.exec(command, args, options);
+          return { code: 1, stdout: "", stderr: "forced failure after stopping the units" };
+        }
+        if (command === "systemctl" && args.includes("--property=Delegate") && outcome === "unused snapshot cleanup failed") {
+          return { code: 0, stdout: "no", stderr: "" };
+        }
+        return fixture.host.exec(command, args, options);
+      },
+      fetch: async (url, init) => {
+        const response = await fixture.host.fetch(url, init);
+        if (!response.ok || !url.endsWith("/api/admin/status")) return response;
+        if (cpVersion === fixture.version) healthyAfterMigration = true;
+        const body = JSON.parse(await response.text());
+        if (cpVersion === fixture.version && outcome === "different database") body.database.path = join(f.root, "different.db");
+        return { ...response, text: async () => JSON.stringify({ ...body, appVersion: cpVersion }) };
+      },
+    };
+    const { io, stdout } = makeIo();
+    assert.equal(await runServiceCli(["service", "upgrade", "--yes", "--json"], host, io), 1, stdout());
+    const report = JSON.parse(stdout());
+    const restarted = ["restored", "first start", "unused snapshot cleanup failed"].includes(outcome);
+    assert.equal(previousRestarted, restarted);
+    if (outcome === "snapshot refused" || outcome === "initial stop failed") {
+      assert.match(report.error, outcome === "snapshot refused"
+        ? /could not snapshot the control-plane database before upgrade.*file is not a database/us
+        : /could not stop services for the pre-upgrade database snapshot.*forced failure/us);
+      assert.equal(healthyAfterMigration, false);
+      assert.equal(readFileSync(liveCp, "utf8"), "#!/bin/sh\n");
+      assert.ok(f.execs.includes(`systemctl --user start ${CONTROL_PLANE_UNIT} ${RUNNER_UNIT}`), "starts the previous units that were running");
+      return;
+    }
+    if (outcome === "unused snapshot cleanup failed") {
+      assert.match(report.error, /control plane healthy again.*forced database backup cleanup failure/us);
+      assert.equal(healthyAfterMigration, false);
+      return;
+    }
+    if (outcome === "different database") {
+      assert.match(report.error, /database rollback stopped.*the backup covers only/us);
+      assert.equal(readFileSync(liveCp, "utf8"), "control plane 9.9.9");
+      withDb(report.databaseBackup, assertPreviousSchema, true);
+      return;
+    }
+    assert.match(report.error, /forced runner restart failure/u);
+    if (outcome === "first start") {
+      assert.equal(report.databaseBackup, null);
+      assert.match(report.error, /control plane healthy again/u);
+      withDb(join(report.databaseRecoveryDirectory, "attempted.db"), db => {
+        assert.equal(db.prepare("SELECT data FROM rehearsal").get()?.data, "candidate write");
+      }, true);
+      return;
+    }
+    withDb(report.databaseBackup, assertPreviousSchema, true);
+    if (outcome === "restored") {
+      assert.match(report.error, /control plane healthy again/u);
+      withDb(path, assertPreviousSchema, true);
+      assert.equal(statSync(path).mode & 0o777, 0o600);
+      assert.equal(statSync(path).uid, MY_UID);
+      withDb(join(report.databaseRecoveryDirectory, "attempted.db"), db => {
+        assert.equal(db.prepare("SELECT data FROM rehearsal").get()?.data, "candidate write");
+        assert.throws(() => db.prepare("SELECT run_id FROM rehearsal"), /no such column/u);
+      }, true);
+    } else if (outcome === "executable restore refused") {
+      assert.match(report.error, /executable rollback incomplete.*forced executable restore failure/us);
+      withDb(path, assertPreviousSchema, true);
+    } else {
+      assert.match(report.error, /database rollback stopped/u);
+      assert.ok(report.error.includes(report.databaseBackup));
+      assert.equal(readFileSync(liveCp, "utf8"), "control plane 9.9.9");
+      withDb(path, db => assert.throws(() => db.prepare("SELECT run_id FROM rehearsal"), /no such column/u), true);
+    }
   });
 });
 
