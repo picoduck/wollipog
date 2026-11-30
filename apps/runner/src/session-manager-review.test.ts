@@ -8,7 +8,7 @@ import type {
 } from "@wollipog/protocol";
 import { REVIEW_EQUIVALENCE_OUTPUT } from "@wollipog/protocol";
 import type { DriverOptions } from "./drivers/driver.js";
-import { ReviewScopeRefusal } from "./review-snapshot.js";
+import { ReviewScopeRefusal, ReviewSnapshotPreparationError } from "./review-snapshot.js";
 import { reviewLaunchArgs, type ReviewSessionHooks } from "./review-sessions.js";
 import { SessionManager } from "./session-manager.js";
 import { SessionStore, type SessionMeta } from "./session-store.js";
@@ -258,9 +258,12 @@ test("campaign reviews keep fresh provider-account binding and state defaults", 
 
 test("a campaign review refused during preparation durably attests zero usage", async (t) => {
   const dispatch = { rootSessionId: "s_campaign", generation: "refused-generation" };
-  const h = harness(t, { prepare: async () => { throw new ReviewScopeRefusal("the requested head is not the pull request's pushed head"); } });
+  const error = new ReviewSnapshotPreparationError("mirror_fetch", "timeout");
+  const h = harness(t, { prepare: async () => { throw error; } });
   assert.equal(await h.manager.start(reviewSpec({ campaignBudgetDispatch: dispatch }), "brief"), false);
   assert.equal(h.drivers.length, 0);
+  assert.deepEqual(h.updates()[0]?.snapshotFailure, error.failure);
+  assert.deepEqual(h.manager.reviewSessionUpdates()[0]?.snapshotFailure, error.failure, "reconnect replays the same diagnosis");
   const status = h.sent.find((message) => message.type === "session_status" && message.status === "failed");
   assert.ok(status?.type === "session_status" && status.campaignBudgetCheckpoint, "a never-launched review must return its reservation");
   assert.deepEqual(status.campaignBudgetCheckpoint, { generation: dispatch.generation, historyEpoch: 0, throughSeq: 0, costUsd: 0 });

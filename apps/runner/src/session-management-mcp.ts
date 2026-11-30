@@ -3520,7 +3520,7 @@ export const TOOLS: McpTool[] = [
   },
   {
     name: "get_review_session",
-    description: "Read one of this session's review sessions: state (requested, running, completed, failed, cancelled), reviewer, reason, its round (epoch, round, attempt, mode and the files in scope), and once it ends its verdict (valid, consumed, effectiveVote, failureClass, validationErrors), a valid report's findings, and the reviewer's structured output (up to 256 KiB). stale is true once a newer review of the pull request covers another head.",
+    description: "Read one of this session's review sessions: state (requested, running, completed, failed, cancelled), reviewer, reason, its round (epoch, round, attempt, mode and the files in scope), and once it ends its verdict (valid, consumed, effectiveVote, failureClass, validationErrors), a valid report's findings, and the reviewer's structured output (up to 256 KiB). A snapshot preparation failure may include a sanitized stage, cause, retryable flag and correlation ID. stale is true once a newer review of the pull request covers another head.",
     inputSchema: { type: "object", properties: { reviewSessionId: { type: "string" } }, required: ["reviewSessionId"], additionalProperties: false },
     handler: async (args, deps) => {
       if (!deps.selfSessionId || typeof args?.reviewSessionId !== "string") return errorResult("reviewSessionId and a session identity are required");

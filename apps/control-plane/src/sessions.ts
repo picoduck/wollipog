@@ -103,7 +103,7 @@ import { campaignMergeHoldReason } from "@wollipog/protocol";
 const CLAUDE_COMMAND_TOOLS: ReadonlySet<string> = new Set(["Bash", "PowerShell", "Monitor"]);
 import {
   REVIEW_FULL_REASON_LIMIT, REVIEW_SESSION_BRIEF_LIMIT_BYTES, reviewerHarnessFor,
-  compactReviewFinding, REVIEW_ROUND_REFUSALS, type ReviewLaunchPolicy, type ReviewSessionRequest, type ReviewSessionUpdate, type ReviewSessionView, type ReviewSessionsPage,
+  compactReviewFinding, formatReviewSnapshotFailure, REVIEW_ROUND_REFUSALS, type ReviewLaunchPolicy, type ReviewSessionRequest, type ReviewSessionUpdate, type ReviewSessionView, type ReviewSessionsPage,
   type PullRequestWatchOutcome, type PullRequestWatchUpdate, type PullRequestWatchView, type SessionWaitView,
   campaignBoundaryEpics, campaignScopeForRepository, campaignScopeChangeGroups, campaignScopeChangeResult, campaignScopeHolds, campaignScopeIssues, type CampaignIssueScopeRepositoryView,
   CAMPAIGN_ISSUE_SCOPE_MAX, canonicalCampaignIssues, type CampaignIssueRef,
@@ -1230,6 +1230,7 @@ function reviewContinuationOutcome(review: ReviewSessionView, role: LocationSwit
   return [
     `[Wollipog Cross-Model Review — ${review.reviewSessionId}]`,
     `${reviewer} of ${head}${round} ended with ${outcome}.`,
+    ...(review.snapshotFailure ? [formatReviewSnapshotFailure(review.snapshotFailure)] : []),
     ...(atLimit ? [
       "More rounds need a review_round_extension workflow decision (request_workflow_decision) naming this epoch, " +
         "the rounds it used, the open blocking findings of its last valid round, the head to review, 1 to 4 extra " +
@@ -11905,6 +11906,13 @@ export class SessionsService {
   onReviewSessionUpdate(runnerId: string, update: ReviewSessionUpdate): void {
     if (!update || typeof update.sessionId !== "string" || !this.db.reviewSessions.accept(runnerId, update, Date.now())) return;
     const view = this.db.reviewSessions.view(update.sessionId)!;
+    // The supervising Orchestrator can read the requester's events even when the continuation is held.
+    if (view.snapshotFailure) {
+      this.hub.sessionEvent(this.db.appendEvent(view.requesterSessionId, {
+        kind: "error", nonFatal: true,
+        message: `Review ${view.reviewSessionId}. ${formatReviewSnapshotFailure(view.snapshotFailure)}`,
+      }, Date.now()));
+    }
     this.hub.sessionChangedById(view.requesterSessionId);
     this.hub.sessionChangedById(view.reviewSessionId);
     this.log.info(JSON.stringify({ event: "review_session_update", reviewSessionId: view.reviewSessionId,

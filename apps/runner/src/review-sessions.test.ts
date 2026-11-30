@@ -10,7 +10,7 @@ import { test } from "node:test";
 import {
   REVIEW_CONTRACT, REVIEW_OUTPUT_SCHEMA, REVIEW_ROUND_REFUSALS, type AgentDefinition, type ReviewLaunchPolicy, type ReviewRunHistory,
 } from "@wollipog/protocol";
-import { repositoryKey, ReviewScopeRefusal, ReviewSnapshotter, type PullRequestFacts } from "./review-snapshot.js";
+import { repositoryKey, ReviewScopeRefusal, ReviewSnapshotPreparationError, ReviewSnapshotter, type PullRequestFacts } from "./review-snapshot.js";
 import {
   boundedFileDiffs, defaultReviewSessionDependencies, gitlabHostConfigured, gitlabMergeRequestFacts, prepareCodexReviewWorkingDirectory, reviewLaunchArgs, reviewPrompt, reviewPromptPath, ReviewSessionLauncher, verifySpawnedCommand,
   REVIEW_PATCH_LIMIT_BYTES, reviewSessionDiscoveryReason, type ReviewSessionDependencies,
@@ -71,6 +71,7 @@ function fixture(t: { after(fn: () => void): void }, options: {
   contributor?: boolean;
   deletedFile?: boolean;
   reviewGuidance?: string;
+  forgeFetchError?: Error;
   /** Hosts the user's global glab configuration names; `null` leaves out the host gate. */
   gitlabHosts?: string[] | null;
 } = {}): Fixture {
@@ -120,6 +121,7 @@ function fixture(t: { after(fn: () => void): void }, options: {
   const exec: ReviewSessionDependencies["exec"] = async (command, args, execOptions) => {
     // A local stand-in for the verified base forge; a fork URL would not be intercepted.
     const baseUrl = options.gitlab ? `https://${GITLAB}.git` : "https://github.com/acme/widget.git";
+    if (options.forgeFetchError && args.includes("fetch") && args.includes(baseUrl)) throw options.forgeFetchError;
     const redirected = options.contributor ? args.map(a => a === baseUrl ? `file://${repo}` : a) : args;
     return execFileSync(command, redirected, { encoding: "utf8", ...(execOptions?.cwd ? { cwd: execOptions.cwd } : {}), env: execOptions?.env });
   };
@@ -1425,15 +1427,37 @@ test("an attempt is judged against its pinned head and scope, on a checkout noth
   assert.deepEqual([lost.valid, lost.failureClass], [false, "snapshot"]);
 });
 
-test("a snapshot that cannot be prepared is refused with a fixed reason and leaves no checkout", async (t) => {
-  // The pull request names a head the repository does not have, and the forge cannot be reached.
-  const f = fixture(t, { pr: { headSha: "d".repeat(40) } });
-  assert.equal(await refusal(f.launcher.prepare("s_review", f.policy({ headSha: "d".repeat(40) }), CODEX, "b")),
-    "the review snapshot could not be prepared");
-  assert.equal(existsSync(join(f.root, "snapshots", "checkouts", "s_review")), false);
-  assert.ok(f.logs.some((line) => line.includes("snapshot failed")));
+test("a failed snapshot forge fetch reports only the classified cause and a matching log correlation ID", async (t) => {
+  const headSha = "d".repeat(40);
+  const privateDetail = "/private/mirror https://user:secret@forge.invalid/repo?token=sensitive";
+  for (const [detail, cause, retryable] of [
+    ["ssh: connect to host forge.invalid port 22: Connection timed out", "timeout", true],
+    ["ssh: connect to host forge.invalid port 22: Connection refused", "connection_refused", true],
+    ["ssh: Could not resolve hostname forge.invalid: Temporary failure in name resolution", "dns", true],
+    ["fatal: Failed to connect to forge.invalid port 443 after 0 ms: Couldn't connect to server", "connection_failed", true],
+    ["fatal: the requested URL returned error: 503", "http_5xx", true],
+    ["fatal: the requested URL returned error: 403", "unexpected", false],
+  ] as const) {
+    const forgeFetchError = Object.assign(new Error(privateDetail), { stderr: `${detail}\n${privateDetail}` });
+    const f = fixture(t, { pr: { headSha }, forgeFetchError });
+    await assert.rejects(f.launcher.prepare("s_review", f.policy({ headSha }), CODEX, "b"), (error) => {
+      assert.ok(error instanceof ReviewSnapshotPreparationError);
+      assert.equal(error.message, "the review snapshot could not be prepared");
+      const line = f.logs.find((line) => line.includes('"event":"review_snapshot_failed"'));
+      assert.ok(line);
+      const log = JSON.parse(line);
+      assert.match(error.failure.correlationId, /^[0-9a-f-]{36}$/u);
+      assert.deepEqual(error.failure, { stage: "mirror_fetch", cause, retryable, correlationId: log.correlationId });
+      assert.doesNotMatch(JSON.stringify({ error, logs: f.logs }), /private\/mirror|forge\.invalid|secret|sensitive/u);
+      return true;
+    });
+    assert.equal(existsSync(join(f.root, "snapshots", "checkouts", "s_review")), false);
+  }
+});
+
+test("a failed snapshot retains its preparation intent until the outcome is recorded", async (t) => {
   // Until its outcome is recorded, a restart still finds this review and reports it.
-  const marked = fixture(t, { pr: { headSha: "d".repeat(40) } });
+  const marked = fixture(t, { pr: { headSha: "d".repeat(40) }, forgeFetchError: new Error("forge failed") });
   marked.launcher.markPreparing("s_review");
   await refusal(marked.launcher.prepare("s_review", marked.policy({ headSha: "d".repeat(40) }), CODEX, "b"));
   marked.launcher.releaseAll();

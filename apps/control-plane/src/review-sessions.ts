@@ -1,6 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import {
   REVIEW_ATTEMPTS_PER_ROUND, REVIEW_EQUIVALENCE_OUTPUT, REVIEW_ROUND_BUDGET, REVIEW_SESSION_OUTPUT_LIMIT_BYTES, sanitizedReviewSessionReason, validateReviewReport,
+  REVIEW_SNAPSHOT_REFUSAL, sanitizedReviewSnapshotFailure,
   type ReviewAttemptRound, type ReviewAttemptVerdictView, type ReviewContinuationState, type ReviewFailureClass, type ReviewReport, type ReviewReportFinding,
   type ReviewRunHistory, type ReviewSessionAdmission, type ReviewSessionLink, type ReviewSessionState, type ReviewSessionUpdate, type ReviewSessionView,
   type ReviewRunsSummary, type ReviewSessionsPage, type SessionReviewHarness,
@@ -13,6 +14,7 @@ type Row = {
   output_truncated: number; reason: string | null; cancel_requested: number; created_at: number; updated_at: number;
   round_json: string | null; verdict_json: string | null; findings_json: string | null;
   admission_json: string | null;
+  snapshot_failure_json: string | null;
   continuation_state: string | null;
 };
 
@@ -164,7 +166,7 @@ export class ReviewSessions {
     if (!columns.has("round_budget")) sql.exec("ALTER TABLE review_sessions ADD COLUMN round_budget INTEGER NOT NULL DEFAULT 4");
     // #3369: the one continuation each finished review owes its requester, and the durable prompt
     // command that carries it: held -> delivering -> delivered | uncertain | failed, or abandoned.
-    for (const column of ["round_json", "verdict_json", "findings_json", "continuation_state", "continuation_command_id", "admission_json"]) {
+    for (const column of ["round_json", "verdict_json", "findings_json", "continuation_state", "continuation_command_id", "admission_json", "snapshot_failure_json"]) {
       if (!columns.has(column)) sql.exec(`ALTER TABLE review_sessions ADD COLUMN ${column} TEXT`);
     }
     if (!columns.has("continuation_updated_at")) sql.exec("ALTER TABLE review_sessions ADD COLUMN continuation_updated_at INTEGER");
@@ -256,6 +258,7 @@ export class ReviewSessions {
     const row = this.row(reviewSessionId);
     if (!row) return null;
     const verdict = json<ReviewAttemptVerdictView>(row.verdict_json);
+    const snapshotFailure = sanitizedReviewSnapshotFailure(json(row.snapshot_failure_json));
     // A review of a head the pull request has since moved past.
     const stale = !!this.sql.prepare(`SELECT 1 FROM review_sessions WHERE requester_session_id=? AND repository=? AND pr_number=?
       AND rowid>(SELECT rowid FROM review_sessions WHERE review_session_id=?) AND head_sha<>? LIMIT 1`)
@@ -280,6 +283,7 @@ export class ReviewSessions {
       output: row.output,
       outputTruncated: row.output_truncated === 1,
       reason: row.reason,
+      ...(snapshotFailure ? { snapshotFailure } : {}),
       cancelRequested: row.cancel_requested === 1,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
@@ -511,12 +515,15 @@ export class ReviewSessions {
       ? invalidVerdict("evidence_contract", ["the runner's verdict was malformed"]) : parsed;
     const { verdict, findings } = settledVerdict(row, state, round,
       judged, state === "completed" ? { text: output!.text, truncated } : null);
+    const snapshotFailure = state === "failed" && reason === REVIEW_SNAPSHOT_REFUSAL && !round && !verdict
+      ? sanitizedReviewSnapshotFailure(update.snapshotFailure) : null;
     // The requester is owed one continuation, recorded with the outcome so a crash cannot lose it.
     // A cancellation is the requester's own, so it is owed nothing.
     this.sql.prepare(`UPDATE review_sessions SET state=?, output=?, output_truncated=?, reason=?, round_json=?, verdict_json=?,
-      findings_json=?, continuation_state=?, continuation_updated_at=?, updated_at=? WHERE review_session_id=?`).run(
+      findings_json=?, snapshot_failure_json=?, continuation_state=?, continuation_updated_at=?, updated_at=? WHERE review_session_id=?`).run(
       state, state === "completed" ? output!.text : null, truncated ? 1 : 0, reason,
       round ? JSON.stringify(round) : null, verdict ? JSON.stringify(verdict) : null, findings.length ? JSON.stringify(findings) : null,
+      snapshotFailure ? JSON.stringify(snapshotFailure) : null,
       state === "cancelled" ? null : "held", now, now, row.review_session_id,
     );
     return true;
