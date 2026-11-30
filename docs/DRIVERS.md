@@ -1643,10 +1643,10 @@ setup (§4.2), and `apps/runner/src/acp-compatibility.ts` holds the only agent-s
   sign-in and session therefore share one executable, one HOME and one OS-keyring sign-in.
   Worktree, execution-isolation and admission checks are the shared ACP launch's. The one
   provider-home difference: a managed Linux worktree forces bwrap even under `provider` isolation,
-  and normally asks bwrap to keep the provider's own state writable, which no ACP agent can name.
-  An Antigravity launch runs there with HOME read-only and a private temporary mount at
-  `~/.gemini/antigravity-cli/bin` for its generated `agentapi` shell helper (#4896). Its credentials,
-  settings, and conversations stay read-only. Every other ACP agent keeps the refusal. Find Sessions
+  and asks bwrap to keep the provider's own state writable. Antigravity's compatibility profile
+  names `~/.gemini/antigravity-cli`, which stays writable alongside the shared build caches while
+  the rest of HOME stays read-only. A private temporary mount at `~/.gemini/antigravity-cli/bin`
+  holds its generated `agentapi` shell helper (#4896). Every other ACP agent keeps the refusal. Find Sessions
   and adoption never probe the setup-derived row, since they spawn adapters without its context or profile.
 - **Compatibility profile.** The ACP client withholds, for Antigravity only: every advertised auth
   method (they include an API key and Agent Platform ADC, which would change the account or billing;
