@@ -11904,15 +11904,11 @@ export class SessionsService {
   }
 
   onReviewSessionUpdate(runnerId: string, update: ReviewSessionUpdate): void {
-    if (!update || typeof update.sessionId !== "string" || !this.db.reviewSessions.accept(runnerId, update, Date.now())) return;
-    const view = this.db.reviewSessions.view(update.sessionId)!;
-    // The supervising Orchestrator can read the requester's events even when the continuation is held.
-    if (view.snapshotFailure) {
-      this.hub.sessionEvent(this.db.appendEvent(view.requesterSessionId, {
-        kind: "error", nonFatal: true,
-        message: `Review ${view.reviewSessionId}. ${formatReviewSnapshotFailure(view.snapshotFailure)}`,
-      }, Date.now()));
-    }
+    if (!update || typeof update.sessionId !== "string") return;
+    const accepted = this.db.acceptReviewSessionUpdate(runnerId, update, Date.now());
+    if (!accepted) return;
+    const { view, notice } = accepted;
+    if (notice) this.hub.sessionEvent(notice);
     this.hub.sessionChangedById(view.requesterSessionId);
     this.hub.sessionChangedById(view.reviewSessionId);
     this.log.info(JSON.stringify({ event: "review_session_update", reviewSessionId: view.reviewSessionId,
