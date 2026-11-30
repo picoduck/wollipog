@@ -114,9 +114,10 @@ function forgeSnapshotFailure(stage: "forge_read" | "mirror_fetch", error: unkno
       /could not resolve (?:host|hostname|proxy)|temporary failure in name resolution|no such host/iu.test(detail)) {
     return new ReviewSnapshotPreparationError(stage, "dns");
   }
-  if (/\b(?:HTTP(?:\/\d+(?:\.\d+)?)? |requested URL returned error: )5\d\d\b/iu.test(detail)) {
-    return new ReviewSnapshotPreparationError(stage, "http_5xx");
-  }
+  const status = /\b(?:HTTP(?:\/\d+(?:\.\d+)?)? |requested URL returned error: )(\d{3})\b/iu.exec(detail)?.[1];
+  if (status === "401") return new ReviewSnapshotPreparationError(stage, "http_401");
+  if (status === "403") return new ReviewSnapshotPreparationError(stage, "http_403");
+  if (status?.startsWith("5")) return new ReviewSnapshotPreparationError(stage, "http_5xx");
   if (/couldn't connect to server|failed to connect to [^\r\n]+ port \d+/iu.test(detail)) {
     return new ReviewSnapshotPreparationError(stage, "connection_failed");
   }

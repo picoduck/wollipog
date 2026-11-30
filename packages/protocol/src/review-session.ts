@@ -212,6 +212,8 @@ const SNAPSHOT_CAUSES = {
   connection_failed: "the forge connection could not be established",
   dns: "the forge hostname could not be resolved",
   http_5xx: "the forge returned an HTTP 5xx error",
+  http_401: "the forge rejected authentication (HTTP 401)",
+  http_403: "the forge refused access (HTTP 403)",
   missing_base: "the forge did not report a valid base commit",
   invalid_repository: "the snapshot source repository could not be verified",
   guidance_file: "REVIEW.md must be a regular committed file",
