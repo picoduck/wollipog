@@ -21,12 +21,21 @@ async function inspectorOpensOnSignal(hardened: boolean): Promise<boolean> {
       child.once("exit", () => reject(new Error("probe exited early")));
     });
     process.kill(child.pid!, "SIGUSR1");
-    await new Promise((resolve) => setTimeout(resolve, 1_000));
-    return await new Promise<boolean>((resolve) => {
-      const socket = connect(port, "127.0.0.1");
-      socket.once("connect", () => { socket.destroy(); resolve(true); });
-      socket.once("error", () => resolve(false));
-    });
+    const deadline = performance.now() + 5_000;
+    // Retry slow inspector startup; a closed inspector must be observed for the same full window.
+    while (true) {
+      const opened = await new Promise<boolean>((resolve) => {
+        const socket = connect(port, "127.0.0.1");
+        socket.setTimeout(Math.max(1, Math.min(250, deadline - performance.now())));
+        socket.once("connect", () => { socket.destroy(); resolve(true); });
+        socket.once("error", () => { socket.destroy(); resolve(false); });
+        socket.once("timeout", () => { socket.destroy(); resolve(false); });
+      });
+      if (opened) return true;
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) return false;
+      await new Promise((resolve) => setTimeout(resolve, Math.min(50, remaining)));
+    }
   } finally {
     child.kill("SIGKILL");
   }
