@@ -33,6 +33,7 @@ import { VERSION } from "./version.js";
 import type { HostAdminStatusView } from "@wollipog/protocol";
 import { ReleaseStaging, StagingOccupiedError, stagingFilesystem, type StagingFilesystem } from "./release-staging.js";
 import { StagingJournal } from "./release-staging-journal.js";
+import { snapshotUpgradeDatabase } from "./upgrade-database.js";
 import {
   RecoveryRefusedError, inspectStaging, procProcesses, recoverStaging, type StagingInspection, type StagingProcesses,
 } from "./release-staging-recovery.js";
@@ -969,7 +970,10 @@ async function upgrade(args: string[], host: ServiceHost, io: ServiceIo, emit: (
     const controlPlane = targets.find((target) => target.component === "control-plane");
     const runner = targets.find((target) => target.component === "runner");
     const runnerId = runner ? (() => { try { return (JSON.parse(host.readFile(layout.runnerConfigFile)) as { runnerId?: string }).runnerId ?? null; } catch { return null; } })() : null;
-    const before = controlPlane && runnerId ? await adminJson<HostAdminStatusView>(host, effective, ["status"]) : null;
+    const before = controlPlane ? await adminJson<HostAdminStatusView>(host, effective, ["status"]) : null;
+    if (before?.data?.database?.path && before.data.database.path !== effective.db) {
+      throw new CliError(`configured control-plane database ${effective.db} differs from the running database ${before.data.database.path}; correct the service configuration before upgrading`);
+    }
     const previousRunner = before?.data?.runners?.items?.find(item => item.runnerId === runnerId);
     const previouslyReady = new Set(previousRunner?.harnessReadiness?.agents.filter(agent => agent.available).map(agent => agent.id));
     const previouslySignedIn = new Set(previousRunner?.harnessReadiness?.accounts?.filter(account => account.authStatus === "authenticated").map(account => account.id));
@@ -977,6 +981,22 @@ async function upgrade(args: string[], host: ServiceHost, io: ServiceIo, emit: (
     const readinessWarnings: string[] = [];
     const unitPath = join(layout.unitDir, RUNNER_UNIT);
     let unitBackup: { contents: string; mode: number } | null = null;
+    let databaseBackup: Awaited<ReturnType<typeof snapshotUpgradeDatabase>> | null = null;
+    let newControlPlaneMayHaveStarted = false;
+    let unexpectedDatabasePath: string | null = null;
+    const stopDatabaseUsers = async () => {
+      // The runner Wants= the control plane. Stop both in one systemd transaction so a runner
+      // restart cannot pull the control plane back in while its database is being replaced.
+      const units = targets.map(target => target.unit);
+      const stopped = await systemctl(host, mode, ["stop", ...units]);
+      if (stopped.code !== 0) throw new Error(`could not stop services: ${stopped.stderr.trim() || `exit ${stopped.code}`}`);
+      for (const unit of units) {
+        const state = await unitState(host, mode, unit);
+        if (state.mainPid !== null || (state.activeState !== "inactive" && state.activeState !== "failed")) {
+          throw new Error(`could not confirm ${unit} is stopped (state: ${state.activeState})`);
+        }
+      }
+    };
 
     // Swap: keep exactly one previous generation of each executable and of the web bundle. Every path
     // is recorded before its first mutation, so a swap that fails midway is undone as well.
@@ -998,6 +1018,24 @@ async function upgrade(args: string[], host: ServiceHost, io: ServiceIo, emit: (
     const aliasPartial = (alias: string) => `${alias}.upgrade-${release.tag}`;
     const rollBack = async (reason: string): Promise<CliError> => {
       const problems: string[] = [];
+      let databaseRecovery = "";
+      if (newControlPlaneMayHaveStarted && databaseBackup) {
+        const source = databaseBackup.snapshot
+          ? `Restore the pre-upgrade database from ${databaseBackup.snapshot} to ${effective.db}.`
+          : `Before starting the previous version, restore the pre-upgrade state where ${effective.db} did not exist.`;
+        try {
+          await stopDatabaseUsers();
+          if (unexpectedDatabasePath) throw new Error(`the new control plane opened ${unexpectedDatabasePath}; the backup covers only ${effective.db}`);
+          databaseBackup.restore();
+        } catch (error) {
+          const detail = `${reason}; database rollback stopped: ${(error as Error).message}. The updater did not restart the previous executables. ${source} See the headless deployment recovery instructions. Recovery directory: ${databaseBackup.directory}`;
+          journal.note("failed", detail);
+          return new CliError(detail, 1, { databaseBackup: databaseBackup.snapshot, databaseRecoveryDirectory: databaseBackup.directory });
+        }
+        databaseRecovery = ` Database restored to its pre-upgrade state. The attempted database files and any backup are in ${databaseBackup.directory}.`;
+      } else {
+        try { databaseBackup?.discard(); } catch (error) { problems.push(`could not remove the unused database snapshot: ${(error as Error).message}`); }
+      }
       if (unitBackup) {
         try {
           host.writeFile(unitPath, unitBackup.contents, unitBackup.mode);
@@ -1010,25 +1048,44 @@ async function upgrade(args: string[], host: ServiceHost, io: ServiceIo, emit: (
           // A live generation that was never moved aside is still in place: leave it alone.
           if (entry.hadPrevious && !entry.movedAside) continue;
           if (entry.tree) host.removeTree(entry.path); else host.removeFile(entry.path);
-          if (entry.movedAside && host.exists(previous(entry.path))) host.move(previous(entry.path), entry.path);
+          if (entry.movedAside) host.move(previous(entry.path), entry.path);
         } catch (error) {
           problems.push(`could not restore ${entry.path}: ${(error as Error).message}`);
         }
       }
-      for (const alias of aliases) host.removeFile(aliasPartial(alias));
+      for (const alias of aliases) {
+        try { host.removeFile(aliasPartial(alias)); } catch (error) { problems.push(`could not clean up ${alias}: ${(error as Error).message}`); }
+      }
+      if (problems.length) {
+        const detail = `${reason}; executable rollback incomplete: ${problems.join("; ")}. No services were restarted.${databaseRecovery}`;
+        journal.note("failed", detail);
+        return new CliError(detail);
+      }
       for (const target of targets) {
         const restarted = await systemctl(host, mode, ["restart", target.unit]);
         if (restarted.code !== 0) problems.push(`could not restart ${target.unit}: ${restarted.stderr.trim()}`);
       }
       const healthy = controlPlane ? await waitFor(host, 60_000, async () => (await probeHealth(host, effective.port)).ok) : true;
       if (!healthy) problems.push("the control plane is still not healthy: inspect with `wollipog service logs control-plane`");
-      journal.note("rolled-back", `${reason}${problems.length ? `; rollback problems: ${problems.join("; ")}` : ""}`);
-      return new CliError(`${reason}; rolled back to the previous executables${problems.length ? `, with problems: ${problems.join("; ")}` : controlPlane ? " (control plane healthy again)" : ""}`);
+      journal.note("rolled-back", `${reason}${problems.length ? `; rollback problems: ${problems.join("; ")}` : ""}${databaseRecovery}`);
+      return new CliError(`${reason}; rolled back to the previous executables${problems.length ? `, with problems: ${problems.join("; ")}` : controlPlane ? " (control plane healthy again)" : ""}${databaseRecovery}`, 1,
+        databaseBackup && newControlPlaneMayHaveStarted ? { databaseBackup: databaseBackup.snapshot, databaseRecoveryDirectory: databaseBackup.directory } : undefined);
     };
 
     journal.note("staged");
+    if (controlPlane) {
+      const states = await Promise.all(targets.map(target => unitState(host, mode, target.unit)));
+      const running = states.filter(state => state.activeState === "active").map(state => state.unit);
+      await stopDatabaseUsers();
+      try {
+        databaseBackup = await snapshotUpgradeDatabase(effective.db);
+      } catch (error) {
+        const start = running.length ? await systemctl(host, mode, ["start", ...running]) : null;
+        throw new CliError(`could not snapshot the control-plane database before upgrade: ${(error as Error).message}; installed executables were not changed${start && start.code !== 0 ? `; could not restart services: ${start.stderr.trim()}` : ""}`);
+      }
+    }
     installing = true;
-    journal.note("installing");
+    journal.note("installing", databaseBackup?.snapshot ? `Pre-upgrade database backup: ${databaseBackup.snapshot}` : undefined);
     try {
       if (runner) {
         const unit = host.readFile(unitPath);
@@ -1061,52 +1118,63 @@ async function upgrade(args: string[], host: ServiceHost, io: ServiceIo, emit: (
     }
     journal.note("installed");
 
-    if (controlPlane) {
-      const restart = await systemctl(host, mode, ["restart", controlPlane.unit]);
-      if (restart.code !== 0) throw await rollBack(`could not restart ${controlPlane.unit}: ${restart.stderr.trim()}`);
-      const healthy = await waitFor(host, 60_000, async () => (await probeHealth(host, effective.port)).ok);
-      if (!healthy) throw await rollBack(`${controlPlane.unit} did not become healthy within 60s after the upgrade`);
-      const status = await adminJson<{ appVersion?: string }>(host, effective, ["status"]);
-      if (status.data?.appVersion !== release.version) {
-        throw await rollBack(`the restarted control plane reports version ${status.data?.appVersion ?? "unknown"}, not ${release.version}`);
+    try {
+      if (controlPlane) {
+        // Even a restart command that fails or times out may have launched the new executable.
+        newControlPlaneMayHaveStarted = true;
+        const restart = await systemctl(host, mode, ["restart", controlPlane.unit]);
+        if (restart.code !== 0) throw new Error(`could not restart ${controlPlane.unit}: ${restart.stderr.trim()}`);
+        const healthy = await waitFor(host, 60_000, async () => (await probeHealth(host, effective.port)).ok);
+        if (!healthy) throw new Error(`${controlPlane.unit} did not become healthy within 60s after the upgrade`);
+        const status = await adminJson<HostAdminStatusView>(host, effective, ["status"]);
+        if (status.data?.database?.path && status.data.database.path !== effective.db) {
+          unexpectedDatabasePath = status.data.database.path;
+          throw new Error("the restarted control plane opened a different database than expected");
+        }
+        if (status.data?.appVersion !== release.version) {
+          throw new Error(`the restarted control plane reports version ${status.data?.appVersion ?? "unknown"}, not ${release.version}`);
+        }
       }
-    }
-    if (runner) {
-      const runnerRestartStartedAt = host.now();
-      const restart = await systemctl(host, mode, ["restart", runner.unit]);
-      if (restart.code !== 0) throw await rollBack(`could not restart ${runner.unit}: ${restart.stderr.trim()}`);
-      if (controlPlane && runnerId) {
-        let readinessProblem = "runner did not report fresh harness readiness";
-        const online = await waitFor(host, 90_000, async () => {
-          const status = await adminJson<HostAdminStatusView>(host, effective, ["status"]);
-          const current = status.data?.runners?.items?.find(item => item.runnerId === runnerId);
-          if (current?.status !== "online" || current.version !== release.version) return false;
-          const readiness = current.harnessReadiness;
-          if (!readiness?.refreshed || readiness.connectedAt === null || readiness.connectedAt <= runnerRestartStartedAt ||
-              readiness.connectedAt === previousRunner?.harnessReadiness?.connectedAt) return false;
-          if (readiness.agents.some(agent => agent.ownershipBlocked && !previouslyBlocked.has(agent.id))) {
-            readinessProblem = "provider HOME ownership blocks harness discovery"; return false;
-          }
-          if ([...previouslyReady].some(id => !readiness.agents.some(agent => agent.id === id && agent.available))) {
-            readinessProblem = "a previously ready harness became unavailable"; return false;
-          }
-          if ([...previouslySignedIn].some(id => !readiness.accounts?.some(account => account.id === id && account.authStatus === "authenticated"))) {
-            readinessProblem = "a previously signed-in provider account became unavailable"; return false;
-          }
-          if (readiness.agents.some(agent => agent.ownershipBlocked)) {
-            readinessWarnings.push("A pre-existing provider HOME ownership block remains; inspect recovery diagnostics. The update did not restore that harness.");
-          }
-          return true;
-        });
-        if (!online) throw await rollBack(`runner ${runnerId} failed upgrade readiness within 90s: ${readinessProblem}`);
-      } else {
-        // A runner-only host reports to a remote control plane this command cannot query; the unit
-        // staying active is the readiness signal here.
-        const active = await waitFor(host, 30_000, async () => (await unitState(host, mode, runner.unit)).activeState === "active");
-        if (!active) throw await rollBack(`${runner.unit} did not become active within 30s after the upgrade`);
+      if (runner) {
+        const runnerRestartStartedAt = host.now();
+        const restart = await systemctl(host, mode, ["restart", runner.unit]);
+        if (restart.code !== 0) throw new Error(`could not restart ${runner.unit}: ${restart.stderr.trim()}`);
+        if (controlPlane && runnerId) {
+          let readinessProblem = "runner did not report fresh harness readiness";
+          const online = await waitFor(host, 90_000, async () => {
+            const status = await adminJson<HostAdminStatusView>(host, effective, ["status"]);
+            const current = status.data?.runners?.items?.find(item => item.runnerId === runnerId);
+            if (current?.status !== "online" || current.version !== release.version) return false;
+            const readiness = current.harnessReadiness;
+            if (!readiness?.refreshed || readiness.connectedAt === null || readiness.connectedAt <= runnerRestartStartedAt ||
+                readiness.connectedAt === previousRunner?.harnessReadiness?.connectedAt) return false;
+            if (readiness.agents.some(agent => agent.ownershipBlocked && !previouslyBlocked.has(agent.id))) {
+              readinessProblem = "provider HOME ownership blocks harness discovery"; return false;
+            }
+            if ([...previouslyReady].some(id => !readiness.agents.some(agent => agent.id === id && agent.available))) {
+              readinessProblem = "a previously ready harness became unavailable"; return false;
+            }
+            if ([...previouslySignedIn].some(id => !readiness.accounts?.some(account => account.id === id && account.authStatus === "authenticated"))) {
+              readinessProblem = "a previously signed-in provider account became unavailable"; return false;
+            }
+            if (readiness.agents.some(agent => agent.ownershipBlocked)) {
+              readinessWarnings.push("A pre-existing provider HOME ownership block remains; inspect recovery diagnostics. The update did not restore that harness.");
+            }
+            return true;
+          });
+          if (!online) throw new Error(`runner ${runnerId} failed upgrade readiness within 90s: ${readinessProblem}`);
+        } else {
+          // A runner-only host reports to a remote control plane this command cannot query; the unit
+          // staying active is the readiness signal here.
+          const active = await waitFor(host, 30_000, async () => (await unitState(host, mode, runner.unit)).activeState === "active");
+          if (!active) throw new Error(`${runner.unit} did not become active within 30s after the upgrade`);
+        }
       }
-    }
+    } catch (error) { throw await rollBack((error as Error).message); }
     journal.note("verified", readinessWarnings.join(" ") || undefined);
+    try { databaseBackup?.discard(); } catch (error) {
+      readinessWarnings.push(`Could not remove the pre-upgrade database backup in ${databaseBackup?.directory}: ${(error as Error).message}`);
+    }
     const cleanup = finishStaging();
     if (cleanup) {
       throw new CliError(`upgrade to ${release.tag} completed and is healthy, but ${cleanup}\nNext: wollipog service staging inspect ${modeFlag(mode)}  (read-only); the retained staging blocks the next upgrade until it is recovered.`, 1, {
