@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
-import test from "node:test";
-import { playwrightInventory } from "./playwright-inventory.mjs";
+import test, { mock } from "node:test";
+import childProcess from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
+import { existsSync } from "node:fs";
+import { playwrightInventories } from "./playwright-inventory.mjs";
 import { CRITICAL_BROWSER_FILES } from "./ci-pr-browser-policy.mjs";
 
 const files = [...CRITICAL_BROWSER_FILES, "remote-instances.spec.ts"].map((file) => `apps/web/e2e/${file}`);
-const list = (config) => playwrightInventory(config, { PR_BROWSER_FILES: JSON.stringify(files) });
 const identities = (suite) => [
   ...(suite.specs ?? []).flatMap((spec) => spec.tests.map((item) => ({
     file: spec.file, key: JSON.stringify([spec.file, spec.line, spec.column, spec.title, item.expectedStatus]),
@@ -13,7 +15,10 @@ const identities = (suite) => [
 ];
 
 test("PR config retains every selected file's tests and serial fixtures with no incidental matches", async () => {
-  const full = list("playwright.config.ts"), selected = list("playwright.pr.config.ts");
+  const [full, selected] = playwrightInventories(
+    ["playwright.config.ts", "playwright.pr.config.ts"],
+    { PR_BROWSER_FILES: JSON.stringify(files) },
+  );
   const expected = identities(full).filter(({ file }) => files.includes(`apps/web/e2e/${file}`));
   const actual = identities(selected);
   assert.ok(expected.length > files.length);
@@ -30,5 +35,31 @@ test("PR config retains every selected file's tests and serial fixtures with no 
   } finally {
     if (prior === undefined) delete process.env.PR_BROWSER_FILES;
     else process.env.PR_BROWSER_FILES = prior;
+  }
+});
+
+test("inventory batches reuse only their private transform cache and clean up on failure", () => {
+  const caches = [];
+  const reader = mock.method(childProcess, "execFileSync", (_file, _args, options) => {
+    const cache = options.env.PWTEST_CACHE_DIR;
+    assert.ok(existsSync(cache));
+    assert.ok(Number.isFinite(options.timeout) && options.timeout > 30_000);
+    assert.equal(options.killSignal, "SIGKILL");
+    caches.push(cache);
+    if (_args.includes("broken.config.ts")) throw new Error("discovery failed");
+    return JSON.stringify({ config: _args[3] });
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.deepEqual(playwrightInventories(["first.config.ts", "second.config.ts"]),
+      [{ config: "first.config.ts" }, { config: "second.config.ts" }]);
+    assert.equal(caches[0], caches[1]);
+    assert.ok(!existsSync(caches[0]));
+    assert.throws(() => playwrightInventories(["broken.config.ts"]), /discovery failed/);
+    assert.notEqual(caches[0], caches[2]);
+    assert.ok(!existsSync(caches[2]));
+  } finally {
+    reader.mock.restore();
+    syncBuiltinESMExports();
   }
 });
