@@ -93,6 +93,7 @@ test("the pinned CLI's single pre-init UI notice is tolerated in exactly its mea
   assert.equal(new ClaudeMediaReviewerStream(expected).push(line(started)), null);
 
   for (const [label, events] of [
+    ["2.1.333 written_at remains refused (#5023)", [{ ...notice, written_at: "2026-12-01T12:00:00.000Z" }, started]],
     ["a second notice", [notice, notice, started]],
     ["a notice for another session", [notice, init]],
     ["a notice with content", [{ ...notice, message: { content: [{ type: "text", text: "x" }] } }, started]],
