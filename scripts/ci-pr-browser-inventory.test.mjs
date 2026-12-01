@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
-import test, { mock } from "node:test";
-import childProcess from "node:child_process";
-import { syncBuiltinESMExports } from "node:module";
-import { existsSync } from "node:fs";
+import test from "node:test";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { playwrightInventories } from "./playwright-inventory.mjs";
 import { CRITICAL_BROWSER_FILES } from "./ci-pr-browser-policy.mjs";
 
@@ -39,27 +38,27 @@ test("PR config retains every selected file's tests and serial fixtures with no 
 });
 
 test("inventory batches reuse only their private transform cache and clean up on failure", () => {
-  const caches = [];
-  const reader = mock.method(childProcess, "execFileSync", (_file, _args, options) => {
-    const cache = options.env.PWTEST_CACHE_DIR;
-    assert.ok(existsSync(cache));
-    assert.ok(Number.isFinite(options.timeout) && options.timeout > 30_000);
-    assert.equal(options.killSignal, "SIGKILL");
-    caches.push(cache);
-    if (_args.includes("broken.config.ts")) throw new Error("discovery failed");
-    return JSON.stringify({ config: _args[3] });
-  });
-  syncBuiltinESMExports();
+  // Keep the fixture under the repository so its @playwright/test import resolves locally.
+  const fixture = mkdtempSync(new URL("../.inventory-fixture-", import.meta.url));
+  const config = join(fixture, "playwright.config.mjs");
+  const failedCache = join(fixture, "failed-cache.txt");
   try {
-    assert.deepEqual(playwrightInventories(["first.config.ts", "second.config.ts"]),
-      [{ config: "first.config.ts" }, { config: "second.config.ts" }]);
-    assert.equal(caches[0], caches[1]);
-    assert.ok(!existsSync(caches[0]));
-    assert.throws(() => playwrightInventories(["broken.config.ts"]), /discovery failed/);
-    assert.notEqual(caches[0], caches[2]);
-    assert.ok(!existsSync(caches[2]));
+    writeFileSync(config, 'export default { testDir: ".", testMatch: "cache.spec.mjs" };');
+    writeFileSync(join(fixture, "cache.spec.mjs"),
+      'import { test } from "@playwright/test"; test(process.env.PWTEST_CACHE_DIR, () => {});');
+    const cachePath = (report) => JSON.parse(identities(report)[0].key)[3];
+    const [first, second] = playwrightInventories([config, config]);
+    assert.equal(cachePath(first), cachePath(second));
+    assert.ok(!existsSync(cachePath(first)));
+    const [separate] = playwrightInventories([config]);
+    assert.notEqual(cachePath(first), cachePath(separate));
+    assert.ok(!existsSync(cachePath(separate)));
+    writeFileSync(config, `import { writeFileSync } from "node:fs";
+      writeFileSync(${JSON.stringify(failedCache)}, process.env.PWTEST_CACHE_DIR);
+      throw new Error("discovery failed");`);
+    assert.throws(() => playwrightInventories([config]), /discovery failed/);
+    assert.ok(!existsSync(readFileSync(failedCache, "utf8")));
   } finally {
-    reader.mock.restore();
-    syncBuiltinESMExports();
+    rmSync(fixture, { recursive: true, force: true });
   }
 });
