@@ -246,7 +246,7 @@ function isRoutineLeaf(tokens: ShellToken[], context: RoutineContext): boolean {
 /** Pipeline filters consume only stdin. They cannot name files, execute subprocesses, follow a
  * stream indefinitely, or write output, so adding them does not change the source operation's
  * authorization category. */
-function isReadOnlyPipelineFilter(tokens: ShellToken[]): boolean {
+export function isReadOnlyPipelineFilter(tokens: ShellToken[]): boolean {
   if (!tokens.every(isPlainArgument) || tokens.length === 0) return false;
   const args = tokens.slice(1) as string[];
   if (tokens[0] === "head" || tokens[0] === "tail") {
