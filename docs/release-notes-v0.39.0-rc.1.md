@@ -10,11 +10,13 @@ Headless installations can select the candidate with `wollipog update --release 
 
 ## Google Antigravity in Campaigns
 
-- Full Control campaigns can use Google Antigravity as their child harness on compatible runners. Wollipog records the evidence behind each Antigravity tool permission request, routes the request through the campaign's decision owner, and refuses Full Permissions Mode for these workers.
-- Antigravity's own questions reach the Orchestrator as structured requests. Questions that ask for credentials are declined automatically.
-- An Antigravity worker requires a cross-family reviewer for its Machine in Settings → Reviews. Campaign status and session creation explain when one is missing.
-- Antigravity children can arm and complete approved pull request merges through the merge queue.
-- Campaign limits count Antigravity tool calls. Antigravity does not report a priced cost, so campaigns with a cost ceiling cannot admit Antigravity workers.
+- Full Control campaigns can use Google Antigravity as their child harness on compatible runners. Wollipog routes the active session's tool permission requests through campaign policy and attaches containment evidence where it can verify the operation. Full Permissions Mode is unavailable for these workers.
+- Antigravity forms that match a live `ask_question` call reach the Orchestrator as structured questions, and requests for credentials are declined automatically. Forms that do not match a live call keep their external origin.
+- A Full Control Antigravity worker requires a cross-family reviewer for its Machine in Settings → Reviews. Campaign status and session creation explain when one is missing.
+- Antigravity children can arm an approved merge of the exact GitHub head through the merge queue, and Wollipog settles the decision after GitHub reports the pull request merged.
+- Campaign limits count Antigravity tool calls. Wollipog has no verified monetary accounting for Antigravity workers, so a campaign with a cost ceiling cannot admit them.
+
+These paths are covered by automated tests with a simulated Antigravity provider. End-to-end checks with a signed-in Antigravity installation are still in progress for this candidate.
 
 ## Assistants and Automations
 
@@ -22,26 +24,26 @@ Headless installations can select the candidate with `wollipog update --release 
 
 ## Campaigns and Reviews
 
-- A cost-protected campaign can now run reviews configured with a model alias such as `opus`. Wollipog launches the priced model that the reviewer installation maps the alias to and charges it to the campaign. A reviewer model without a known price is still refused, and the refusal names the model.
-- When a managed review cannot prepare its private snapshot, the result now reports the failed stage, its cause, and whether a retry is likely to help. The result also includes a correlation ID that matches the runner log. Local paths, credentials and remote URLs are omitted.
-- Automatic continuations, such as review completions and decision answers, keep a Codex session's configured model.
+- A cost-protected campaign can now run reviews configured with a Claude model alias such as `opus`, when the selected reviewer installation advertises a supported concrete model for that alias. Wollipog launches that priced model and charges it to the campaign. A reviewer model without a known price is still refused, and the refusal names the model.
+- When a managed review cannot prepare its private snapshot, the result now reports the failed stage, its cause, and whether a retry is likely to help. The result also includes a correlation ID that matches the runner log. The requester sees these details in its review result, and its Orchestrator can read them in the requester's timeline. Local paths, credentials and remote URLs are omitted.
+- Automatic continuations, such as review completions and decision answers, keep a Codex session's configured model. If that model or effort is unavailable, Wollipog refuses the turn with an actionable error instead of switching models, and holds workflow-decision answers until the model is available again.
 - Campaign handoff instructions now describe the single Campaign Handoffs status update that the Inbox shows.
 
 ## Worktrees and Upgrades
 
 - Every worktree retirement and branch-reclamation check now reads the original commit history. Git replacement refs and graft files can no longer make undelivered work look delivered.
-- `wollipog service upgrade` and headless `wollipog update` back up the control-plane database before the new version first starts. If the upgrade fails afterward, rollback restores that backup before it restarts the previous version. If the stop or the restore cannot complete, rollback stops without starting the old version on the upgraded database and names the backup to restore. See [Headless Deployment](https://github.com/picoduck/wollipog/blob/v0.39.0-rc.1/docs/headless-deployment.md).
+- The headless updater in this release (`wollipog service upgrade` and `wollipog update`) backs up the control-plane database before the new version first starts. If an upgrade then fails, rollback restores the previous executables and web bundle, and restores that database backup before it restarts the previous version. If the updater cannot confirm the services stopped or cannot restore the backup, it leaves the candidate executables in place without restarting the previous version and reports the recovery paths. This applies to upgrades run by this release's updater or later. See [Headless Deployment](https://github.com/picoduck/wollipog/blob/v0.39.0-rc.1/docs/headless-deployment.md#database-rollback-and-recovery).
 
 ## Usage and Settings
 
-- **Usage and Cost › Subscriptions** refreshes stale subscription usage automatically while you view it, without polling idle machines.
+- **Usage and Cost › Subscriptions** checks for stale subscription usage and refreshes it automatically while the page is visible.
 - Provider and harness names show their provider icons across Settings, Machine and Provider Account configuration, and Subscriptions.
 
 ## Upgrade and Rollback
 
-Upgrade the control plane before standalone or remote runners. Antigravity campaign workers, automatic subscription refresh and review snapshot diagnostics need runners from this release. Before upgrading, stop processes that share a mutable data directory and back up the control-plane database, runner data, and configuration. Retain the previous binaries. To roll back, stop the candidate processes, restore the backup, and start the previous binaries.
+Upgrade the control plane before standalone or remote runners. Antigravity campaign workers and detailed review snapshot diagnostics require compatible updated runners. Subscription auto-refresh can also use targeted refreshes for supported sources on older runners. Before upgrading, stop processes that share a mutable data directory and back up the control-plane database, runner data, and configuration. Retain the previous binaries. To roll back, stop the candidate processes, restore the backup, and start the previous binaries.
 
-Automatic headless rollback restores only the control-plane database it backed up before the upgrade. It does not restore configuration, credentials, runner data, or artifact files. Work written by the candidate after it started is kept beside the restored database for manual recovery and is not part of the restored database.
+Take an independent SQLite backup before upgrading a headless installation from v0.38.0. The upgrade runs the installed updater, so automatic database rollback is available only for upgrades run by the v0.39.0-rc.1 updater or later. That rollback restores only the control-plane database it backed up before the upgrade. It does not restore configuration, credentials, runner data, or separately stored artifact files. Writes the candidate made after it started are kept in a private recovery directory beside the database, as `attempted.db` with any SQLite sidecars the updater could move. They are not part of the restored database.
 
 If your organization has archived-history retention enabled, capable runners trim full logs after completed control-plane pruning, including for previously pruned sessions. Back up the runner data or disable the policy before upgrading if you need to preserve full logs. Reprocess cannot restore trimmed logs, and older runners refuse manifest format 2. See [Archived-History Retention](https://github.com/picoduck/wollipog/blob/v0.39.0-rc.1/docs/archived-history-retention.md#runner-logs-and-upgrades).
 
