@@ -797,13 +797,14 @@ async function probeReviewer(context: Context): Promise<void> {
   });
 
   const streamAssumption = "media reviewer init, scoped tool use and priced usage pass the production stream checks";
+  const streamDocumentation = "docs/claude-assumption-probes.md#reviewer-pin";
   try {
     const disposition = reviewerStreamDisposition(context.version, reviewerWindow().run.events);
-    emit(streamAssumption, disposition ? "optional drift" : "unchanged",
-      disposition ?? "init accepted; 1 scoped tool call; priced result", "docs/claude-assumption-probes.md#reviewer-pin");
+    if (disposition) emit(streamAssumption, "optional drift", disposition, streamDocumentation);
+    else await compare(streamAssumption, streamDocumentation, async () => "init accepted; 1 scoped tool call; priced result");
   } catch (error) {
     // Preserve the below-pin observation policy, including unavailable failures.
-    await compare(streamAssumption, "apps/runner/src/claude-media-reviewer.ts", async () => { throw error; });
+    await compare(streamAssumption, streamDocumentation, async () => { throw error; });
   }
 }
 
