@@ -1786,9 +1786,12 @@ setup (§4.2), and `apps/runner/src/acp-compatibility.ts` holds the only agent-s
   file operations confined to the selected worktree and direct local commands such as `git status`,
   `git add`, and `git commit -m "message"`. Ordinary Git hooks and filters run under the same
   runner isolation. Branch switching and stash writes still ask because branches and the stash are
-  shared across linked worktrees. Remote Git operations, compound shell commands, config overrides,
-  unknown tool inputs, and requests that only offer a lasting grant also ask. The runner never retries a
-  failed command and keeps the same filesystem and network boundary.
+  shared across linked worktrees. The fallback also allows contained read-only commands piped to
+  stdin-only filters, such as `rg -n 'name\(' notes.txt | head -n 20`. Quoted `rg` and `grep`
+  search patterns can include backslashes that the shell passes through literally. Git commands
+  stay standalone. Remote Git operations, command chains, redirections, config overrides, unknown
+  tool inputs, and requests that only offer a lasting grant still require approval. The runner
+  never retries a failed command and keeps the same filesystem and network boundary.
   **Full Permissions Mode** is Wollipog's own live mode, listed after agy's modes for every
   non-Orchestrator session, as T3 Code runs Antigravity full access: agy stays in its `default`
   mode and the runner answers each `session/request_permission` with its allow option. It needs
