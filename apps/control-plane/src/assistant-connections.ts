@@ -22,6 +22,11 @@ export interface AssistantOperationReceipt {
   resourceId?: string;
 }
 export class AssistantRefusal extends Error {}
+/** A command service may explicitly supply content-safe guidance for the activity log. Never
+ * substitute a raw exception or user-supplied text for this reason. */
+export class AssistantAuditedRefusal extends AssistantRefusal {
+  constructor(message: string, readonly refusalReason: string) { super(message); }
+}
 
 /** The Assistant connection whose operation is executing, for services that apply a thread's
  * limits to work it starts (#4663). Absent outside an Assistant call. `ownerConfirmationId` is
@@ -42,7 +47,7 @@ const THREAD_EXCLUDED_OPERATIONS = new Set(["auto_create", "auto_update", "auto_
 export class AssistantConflict extends AssistantRefusal {}
 export interface AssistantActivityRecord {
   connection_id: string; grant_revision: number; operation: string;
-  target_json: string; outcome: string; created_at: number;
+  target_json: string; outcome: string; created_at: number; refusal_reason: string | null;
 }
 export const ASSISTANT_ACTIVITY_LIMIT = 1_000;
 const secret = () => `wollipoga_${randomBytes(32).toString("base64url")}`;
@@ -82,10 +87,13 @@ export class AssistantConnections {
       token_hash TEXT NOT NULL UNIQUE, revoked INTEGER NOT NULL DEFAULT 0);
       CREATE TABLE IF NOT EXISTS assistant_activity (
       id INTEGER PRIMARY KEY, connection_id TEXT NOT NULL, grant_revision INTEGER NOT NULL,
-      operation TEXT NOT NULL, target_json TEXT NOT NULL, outcome TEXT NOT NULL, created_at INTEGER NOT NULL);
+      operation TEXT NOT NULL, target_json TEXT NOT NULL, outcome TEXT NOT NULL, created_at INTEGER NOT NULL, refusal_reason TEXT);
       CREATE INDEX IF NOT EXISTS assistant_activity_connection ON assistant_activity(connection_id, id DESC);
       CREATE TABLE IF NOT EXISTS assistant_installation (singleton INTEGER PRIMARY KEY CHECK(singleton=1), name TEXT NOT NULL);
       INSERT OR IGNORE INTO assistant_installation VALUES (1, 'Wollipog');`);
+    if (!db.prepare("PRAGMA table_info(assistant_activity)").all().some(column => column.name === "refusal_reason")) {
+      db.exec("ALTER TABLE assistant_activity ADD COLUMN refusal_reason TEXT");
+    }
     // v384 (#4663): a Wollipog Assistant thread's own connection. Its credential is minted by the
     // thread's runner proxy and expires unless the proxy registers a fresh one in time.
     for (const column of ["thread_id TEXT", "expires_at INTEGER"]) {
@@ -193,10 +201,11 @@ export class AssistantConnections {
       .get(id) as { created_at: number } | undefined;
     return row?.created_at ?? null;
   }
-  activity(id: string): AssistantActivityRecord[] { return this.db.prepare("SELECT connection_id,grant_revision,operation,target_json,outcome,created_at FROM assistant_activity WHERE connection_id=? ORDER BY id DESC LIMIT 100").all(id) as unknown as AssistantActivityRecord[]; }
-  record(connection: AssistantConnection, operation: string, target: AssistantTarget, outcome: "succeeded" | "refused" | "failed"): void {
-    // Only registered names and resolved resource identifiers. Never arguments or exception messages.
-    this.db.prepare("INSERT INTO assistant_activity(connection_id,grant_revision,operation,target_json,outcome,created_at) VALUES (?,?,?,?,?,?)").run(connection.id, connection.revision, operation, JSON.stringify(target), outcome, Date.now());
+  activity(id: string): AssistantActivityRecord[] { return this.db.prepare("SELECT connection_id,grant_revision,operation,target_json,outcome,created_at,refusal_reason FROM assistant_activity WHERE connection_id=? ORDER BY id DESC LIMIT 100").all(id) as unknown as AssistantActivityRecord[]; }
+  record(connection: AssistantConnection, operation: string, target: AssistantTarget, outcome: "succeeded" | "refused" | "failed", refusalReason?: string): void {
+    // No arguments or raw exceptions. The command service must supply explicitly safe guidance.
+    this.db.prepare("INSERT INTO assistant_activity(connection_id,grant_revision,operation,target_json,outcome,created_at,refusal_reason) VALUES (?,?,?,?,?,?,?)")
+      .run(connection.id, connection.revision, operation, JSON.stringify(target), outcome, Date.now(), refusalReason ?? null);
     this.db.prepare(`DELETE FROM assistant_activity WHERE connection_id=? AND id <= (
       SELECT id FROM assistant_activity WHERE connection_id=? ORDER BY id DESC LIMIT 1 OFFSET ?
     )`).run(connection.id, connection.id, ASSISTANT_ACTIVITY_LIMIT);
@@ -317,7 +326,8 @@ export class AssistantOperations {
       this.connections.record(connection, name, target, failed ? "failed" : "succeeded");
       return result;
     } catch (error) {
-      this.connections.record(connection, name, target, error instanceof AssistantRefusal ? "refused" : "failed");
+      this.connections.record(connection, name, target, error instanceof AssistantRefusal ? "refused" : "failed",
+        error instanceof AssistantAuditedRefusal ? error.refusalReason : undefined);
       throw error;
     }
   }

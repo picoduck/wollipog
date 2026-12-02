@@ -32,4 +32,5 @@ export interface AssistantActivity {
   target_json: string; outcome: string; created_at: number;
   assistant: {id: string; name: string};
   targetLabel: string;
+  refusalReason?: string;
 }

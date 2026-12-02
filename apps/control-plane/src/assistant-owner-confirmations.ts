@@ -337,6 +337,13 @@ export class AssistantOwnerConfirmations {
       ORDER BY created_at, id`).all(threadId, now) as unknown as Row[]).map(row => this.view(row));
   }
 
+  hasOpenCommand(connectionId: string, operation: string, commandId: string, now = Date.now()): boolean {
+    return Boolean(this.db.prepare(`SELECT 1 FROM assistant_owner_confirmations
+      WHERE connection_id=? AND operation=? AND command_id=?
+        AND (status='approved' OR (status='pending' AND expires_at>?)) LIMIT 1`)
+      .get(connectionId, operation, commandId, now));
+  }
+
   /** The owner's answer is recorded before anything runs. Returns whether this request is now
    * approved and not yet run: `pending` moves to `approved`, and an `approved` one left by an
    * interrupted run is returned for its run to finish. */

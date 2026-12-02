@@ -7,6 +7,8 @@ export interface AssistantCommandReceipt extends AssistantOperationReceipt {
   updatedAt: number;
   /** A service resource/receipt identifier, never a cached private result or raw error. */
   resultReference?: string;
+  /** Content-safe validation guidance explicitly supplied by the command service. */
+  refusalReason?: string;
 }
 
 /** JSON object ordering cannot change command identity. Inputs must be JSON values. */
@@ -38,6 +40,14 @@ export class AssistantCommandReceipts {
     return row ? JSON.parse(row.receipt_json) as AssistantCommandReceipt : null;
   }
   reserve(input: Omit<AssistantOperationReceipt, "status">, associate?: (receipt: AssistantCommandReceipt) => void): { created: boolean; receipt: AssistantCommandReceipt } {
+    return this.insert(input, { status: "accepted" }, associate);
+  }
+  refuse(input: Omit<AssistantOperationReceipt, "status">, refusalReason: string): AssistantCommandReceipt {
+    // Insert the terminal verdict directly. No dispatch was attempted, including after a crash.
+    return this.insert(input, { status: "failed", refusalReason }).receipt;
+  }
+  private insert(input: Omit<AssistantOperationReceipt, "status">, verdict: Pick<AssistantCommandReceipt, "status" | "refusalReason">,
+    associate?: (receipt: AssistantCommandReceipt) => void): { created: boolean; receipt: AssistantCommandReceipt } {
     if (!/^[A-Za-z0-9_.:-]{1,128}$/.test(input.operationId)) throw new AssistantRefusal("commandId must contain 1–128 letters, digits, dots, colons, underscores or hyphens. Reconcile that ID before retrying.");
     this.db.exec("SAVEPOINT assistant_command_reserve");
     try {
@@ -48,7 +58,7 @@ export class AssistantCommandReceipts {
         return { created: false, receipt: existing };
       }
       const now = Date.now();
-      const receipt: AssistantCommandReceipt = { ...input, status: "accepted", createdAt: now, updatedAt: now };
+      const receipt: AssistantCommandReceipt = { ...input, ...verdict, createdAt: now, updatedAt: now };
       this.db.prepare("INSERT INTO assistant_command_receipts VALUES (?,?,?,?,?)")
         .run(input.connectionId, input.operationId, input.operation, input.argumentsDigest, JSON.stringify(receipt));
       associate?.(receipt);

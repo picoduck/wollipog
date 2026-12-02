@@ -436,7 +436,7 @@ for (const viewport of viewports) {
       const enable = page.getByRole("button", { name: "Enable Full Control", exact: true });
       await enable.click();
       const alert = page.getByRole("alert").filter({ hasText: "Couldn't Enable Full Control" });
-      await expect(alert).toContainText("This campaign pauses new children; raise Live Child Limit in Guardrails to enable Full Control.");
+      await expect(alert).toContainText("Live Child Limit is 0. Set Maximum Concurrent Children in Orchestrator settings");
       await expect(page.getByText(/Effective Mode: Custom/)).toBeVisible();
       await expectNoFullControlForm(page);
       await expectFullControlOnly(page, { inEffect: false });

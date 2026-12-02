@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import {
   CAMPAIGN_LAUNCH_INSPECTION_ERRORS, campaignAuthorityPreflight, campaignRepositoryLocation, canonicalCampaignIssues, runnerCapabilityRequirementError, runnerSupportsProtocol, validCampaignControl,
+  CAMPAIGN_ISSUE_SCOPE_MAX, MAX_LIVE_CHILD_LIMIT, campaignBudgetAuthorityError, campaignIssueLimitsError,
   FULL_CONTROL_EVIDENCE_EXCEPTIONS, FULL_CONTROL_HUMAN_REQUIRED_LABELS, FULL_CONTROL_STANDING_HUMAN_REQUIRED_REASON,
   FULL_CONTROL_DECLINED_NOTE, fullControlStandingHumanRequired,
   CAMPAIGN_EVIDENCE_PROVIDER_DISCLOSURE_REVISION, CAMPAIGN_EVIDENCE_RETENTION_DISCLOSURE,
@@ -40,7 +41,7 @@ export function parseCampaignLaunchProposal(value: unknown): CampaignLaunchPropo
       !Array.isArray(p.issueAuthority.epics) || !p.issueAuthority.epics.every((n) => p.issueNumbers.includes(n)) ||
       JSON.stringify(p.issueAuthority.otherEpics ?? []) !== JSON.stringify(p.otherIssues ?? []) ||
       !p.budgetAuthority || p.budgetAuthority.concurrency === undefined || p.budgetAuthority.acceptedFollowUps === undefined ||
-      p.budgetAuthority.concurrency > 64) return null;
+      p.budgetAuthority.concurrency > MAX_LIVE_CHILD_LIMIT) return null;
   // Reuse the foundation's exact schema validation. This temporary validation value is never
   // persisted, returned as authority, or used as a principal or a consumable grant.
   if (!validCampaignControl(schemaControl(p))) return null;
@@ -338,7 +339,76 @@ function videoEvidenceCapability(facts: CampaignLaunchFacts, imageDelegated: boo
   return { state: "verified", reason: `MP4 and WebM recordings attached as private Session artifacts are reviewed by the certified ${reviewer.driver} ${reviewer.model} (${reviewer.effort} effort) media-only reviewer, and the Orchestrator decides from its verdict. Children must also run on an attested agent. The live proof expires ${new Date(certification.proofExpiresAt).toISOString()}.` };
 }
 
-export function campaignLaunchPreflight(facts: CampaignLaunchFacts): { preflight: CampaignLaunchPreflight; proposal: CampaignLaunchProposal | null } {
+// These diagnostics also appear in Assistant command history. Only render known enums and bounded
+// numeric/boolean values, including within lists. Settings can contain malformed legacy values.
+function describeLimit(value: unknown): string {
+  if (value === undefined) return "is unset";
+  const scalar = (item: unknown) => typeof item === "number" || typeof item === "boolean" || item === "completed" || item === "not_planned"
+    ? String(item) : "invalid value";
+  if (Array.isArray(value)) {
+    const entries = value.slice(0, 5).map(scalar).join(", ");
+    return value.length > 5 ? `is [${entries}, …] (${value.length} entries)` : `is [${entries}]`;
+  }
+  const description = scalar(value);
+  return description === "invalid value" ? "has an invalid value" : `is ${description}`;
+}
+
+function campaignLaunchLimitRefusal(proposal: CampaignLaunchProposal, overrides: FullControlLaunchOverrides): string | null {
+  const budget = proposal.budgetAuthority;
+  const issues = proposal.issueAuthority;
+  const requestOverride = "the request override";
+  const savedDefault = "the saved Full Control default";
+  const describe = (label: string, value: unknown, source: string, change: string) =>
+    `${label} ${describeLimit(value)} from ${source}. ${change}`;
+  const budgetError = campaignBudgetAuthorityError(budget);
+  if (budget.concurrency === undefined || budget.concurrency > MAX_LIVE_CHILD_LIMIT || budgetError === "concurrency") {
+    const overridden = overrides.budget?.concurrency != null || overrides.session?.orchestrator?.behavior?.maximumConcurrentChildren != null;
+    const range = `a whole number from 1 to ${MAX_LIVE_CHILD_LIMIT}`;
+    return overridden ? describe("Concurrency", budget.concurrency, requestOverride, `Set the concurrency override to ${range}.`)
+      : `Live Child Limit ${describeLimit(budget.concurrency)}. Set Maximum Concurrent Children in Orchestrator settings (Live Child Limit in a running session's Guardrails) to ${range}.`;
+  }
+  switch (budgetError) {
+    case "costUsd":
+      return describe("Cost Limit", budget.costUsd, overrides.budget?.costUsd != null ? requestOverride : savedDefault,
+        "Set a finite, positive Cost Limit in the launch override or Campaign Cost Limit in Orchestrator settings.");
+    case "toolCalls":
+      return describe("Tool Call Limit", budget.toolCalls, overrides.budget?.toolCalls != null ? requestOverride : savedDefault,
+        "Set a positive whole number for Tool Call Limit in the launch override or Campaign Tool Call Limit in Orchestrator settings.");
+    case "acceptedFollowUps":
+      return describe("Follow-Ups Without Approval", budget.acceptedFollowUps, requestOverride,
+        "Set Follow-Ups Without Approval to a nonnegative whole number within the safe integer range.");
+    case "checkpointsUsd":
+      return describe("Cost Checkpoints", budget.checkpointsUsd, requestOverride, budget.costUsd === undefined
+        ? "Set a Cost Limit or remove Cost Checkpoints."
+        : "Set Cost Checkpoints to a list of up to 100 positive, strictly increasing amounts within the Cost Limit.");
+    case "controlledReview": {
+      // The runner's identifiers, digests and profile fields are not suitable for command history.
+      const version = budget.controlledReview?.cliVersion;
+      const detail = typeof version === "string" && /^\d{1,4}\.\d{1,4}\.\d{1,4}$/u.test(version) ? ` (Claude Code CLI ${version})` : "";
+      return `The selected Machine advertised incompatible Controlled Cross-Model Review settings${detail}. Select a different Machine or ask its operator to correct the runner's controlled reviewer configuration.`;
+    }
+    case "schema":
+      return "The campaign budget format could not be validated. Ask the control plane operator to inspect the launch configuration.";
+  }
+  const issueCount = proposal.issueNumbers.length + (proposal.otherIssues?.length ?? 0);
+  const issueError = campaignIssueLimitsError(issues);
+  if (issueError === "maxIssues" || issues.maxIssues < issueCount) {
+    const rule = issueCount > CAMPAIGN_ISSUE_SCOPE_MAX ? `Select at most ${CAMPAIGN_ISSUE_SCOPE_MAX} initial issues.`
+      : `Set Maximum Issues to a whole number from 1 to ${CAMPAIGN_ISSUE_SCOPE_MAX} and at least ${issueCount} to cover the selected issues.`;
+    return describe("Maximum Issues", issues.maxIssues, overrides.issues?.maxIssues != null ? requestOverride : "the selected issues and follow-up allowance", rule);
+  }
+  if (issueError === "relatedFollowUps") {
+    return describe("Related Follow-Ups", issues.relatedFollowUps, requestOverride, "Set Related Follow-Ups to true or false.");
+  }
+  if (issueError === "closureReasons") {
+    return describe("Closure Reasons", issues.closureReasons, requestOverride, "Set Closure Reasons to a list of distinct reasons, each completed or not_planned.");
+  }
+  return null;
+}
+
+export function campaignLaunchPreflight(facts: CampaignLaunchFacts): {
+  preflight: CampaignLaunchPreflight; proposal: CampaignLaunchProposal | null; limitRefusal: string | null;
+} {
   const { request, plan, runner, inspection, campaignScope } = facts;
   const overrides = request.overrides ?? {};
   const issueNumbers = [...(campaignScope ? campaignScope.issueNumbers : request.issueNumbers ?? [])].sort((a, b) => a - b);
@@ -365,7 +435,7 @@ export function campaignLaunchPreflight(facts: CampaignLaunchFacts): { preflight
 
   const acceptedFollowUps = overrides.budget?.acceptedFollowUps ??
     (behavior.followUps === "execute_approved" ? Math.min(MAX_DERIVED_FOLLOW_UPS, Math.max(1, issueNumbers.length + otherIssues.length)) : 0);
-  const concurrency =overrides.budget?.concurrency ?? behavior.maximumConcurrentChildren;
+  const concurrency = overrides.budget?.concurrency ?? behavior.maximumConcurrentChildren;
   // The envelope is a Human amount: this request's override or the Human's saved Full Control
   // default. Saved per-session limits (root ceilings, Project child-session defaults) are tighter
   // ceilings, never the envelope, and controlled review refuses to run under them.
@@ -402,7 +472,7 @@ export function campaignLaunchPreflight(facts: CampaignLaunchFacts): { preflight
   const operations = overrides.operations ?? defaultOperations;
   const delegatablePolicyIds = overrides.delegatablePolicyIds ?? [];
 
-  const proposal = repository ? parseCampaignLaunchProposal({
+  const proposalInput: CampaignLaunchProposal | null = repository ? {
     repository, ...(boundary ? { repositories: boundary.repositories } : {}), issueNumbers, ...(otherIssues.length ? { otherIssues } : {}),
     objective, operations, delegatablePolicyIds,
     issueAuthority: { epics: issueNumbers, ...(otherIssues.length ? { otherEpics: otherIssues } : {}), relatedFollowUps, maxIssues, closureReasons },
@@ -410,7 +480,9 @@ export function campaignLaunchPreflight(facts: CampaignLaunchFacts): { preflight
       concurrency, acceptedFollowUps,
       ...(overrides.budget?.checkpointsUsd?.length ? { checkpointsUsd: overrides.budget.checkpointsUsd } : {}),
       accounting: "managed_workers_only", unpriced: "stop", ...(controlledReview ? { controlledReview } : {}) },
-  }) : null;
+  } : null;
+  const proposal = parseCampaignLaunchProposal(proposalInput);
+  const limitRefusal = proposalInput && !proposal ? campaignLaunchLimitRefusal(proposalInput, overrides) : null;
 
   const capabilities: CampaignLaunchCapability[] = [];
   const add = (id: CampaignLaunchCapability["id"], capability: string, state: CampaignLaunchCapability["state"], reason: string, mandatory = true) =>
@@ -451,21 +523,17 @@ export function campaignLaunchPreflight(facts: CampaignLaunchFacts): { preflight
   const accountingError = facts.accountingError(costUsd !== undefined);
   // Without a cost ceiling an unpriced model can still launch: tool calls are counted, cost is not.
   const priced = costUsd !== undefined || !facts.accountingError(true);
-  const limitsInvalid = Boolean(repository) && !proposal;
+  const proposalInvalid = proposalInput !== null && !proposal;
   const limitText = [costUsd !== undefined ? `$${costUsd}` : null, toolCalls !== undefined ? `${toolCalls} tool calls` : null]
     .filter(Boolean).join(" and ");
   const metering = priced ? "Managed workers are metered and priced"
     : "Managed workers' tool calls are counted, but this model's cost is not priced";
-  // Checkpoints are amounts within a cost ceiling, so without one they are refused, never dropped.
-  const checkpointsWithoutCost = Boolean(overrides.budget?.checkpointsUsd?.length) && costUsd === undefined;
   const accounting: [CampaignLaunchCapability["state"], string] =
-    limitsInvalid && checkpointsWithoutCost ? ["unsupported", "Cost checkpoints need a cost limit; enter one or remove the checkpoints."]
-    : limitsInvalid && concurrency < 1 ? ["unsupported", "This campaign pauses new children; raise Live Child Limit in Guardrails to enable Full Control."]
-    : limitsInvalid ? ["unsupported", "The derived campaign limits are invalid; adjust the budget, concurrency or issue limits."]
+    proposalInvalid ? ["unsupported", limitRefusal ?? "The campaign proposal could not be validated. Check the task, issue and repository scope, and delegated operations in the launch settings."]
     : accountingError ? ceiling ? ["unsupported", accountingError] : ["informational", `No limit. ${accountingError}`]
     : ceiling ? ["verified", `${metering}; the campaign is limited to ${limitText}.`]
     : [priced ? "verified" : "informational", `No limit. ${metering}, and Campaign Status shows the campaign's usage.`];
-  add("accounting_budget", "Campaign Accounting and Budget", ...accounting, ceiling || limitsInvalid);
+  add("accounting_budget", "Campaign Accounting and Budget", ...accounting, ceiling || proposalInvalid);
 
   if (facts.antigravityChildReview) {
     const review = facts.antigravityChildReview;
@@ -567,6 +635,6 @@ export function campaignLaunchPreflight(facts: CampaignLaunchFacts): { preflight
   };
   const inspectionCancellation = inspectionVersion >= 2 ? "supported" as const : "unsupported" as const;
   const view = { ready, summary, capabilities, inspectionCancellation, advanced };
-  return { proposal: ready ? proposal : null, preflight: { ...view, digest: campaignLaunchDigest({ ...view,
+  return { proposal: ready ? proposal : null, limitRefusal, preflight: { ...view, digest: campaignLaunchDigest({ ...view,
     runnerGeneration: runner.connectedAt, runtime: runner.runtime, protocolVersion: runner.protocolVersion }) } };
 }
