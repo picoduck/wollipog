@@ -53,7 +53,7 @@ exec /bin/cp "$src" "$2"
     }
     const env = { ...process.env, HOME: dir, RUNNER_TEMP: dir, GITHUB_OUTPUT: output,
       PATH: `${dir}${delimiter}${process.env.PATH}`, ImageOS: "ubuntu24", ImageVersion: "20261020.1",
-      PLAYWRIGHT_VERSION: "1.63.0", CACHE_TEST_CALLS: calls, CACHE_TEST_DEPOT: depot,
+      PLAYWRIGHT_VERSION: "1.63.0", SYSTEM_CACHE_EXACT: "true", CACHE_TEST_CALLS: calls, CACHE_TEST_DEPOT: depot,
       CACHE_TEST_REPORT: report, CACHE_TEST_ARCHIVES: archives };
     function execute(phase, browser = "chromium", mode = "system", overrides = {}) {
       writeFileSync(calls, "");
@@ -114,8 +114,8 @@ test("hits forbid apt archive downloads in both browser paths; misses preserve P
       const hit = execute("install", browser, mode, { SYSTEM_CACHE_HIT: "true" });
       assert.equal(hit.status, 0, hit.stderr);
       assert.equal(hit.calls[0], "sudo pkill -KILL -x apt-get");
-      assert.equal(hit.calls[1], `pnpm exec playwright install-deps --dry-run ${browser}`);
-      assert.match(hit.calls[2], /^sudo cp .*\.deb \/var\/cache\/apt\/archives\/$/);
+      assert.match(hit.calls[1], /^sudo cp .*\.deb \/var\/cache\/apt\/archives\/$/);
+      assert.equal(hit.calls[2], `pnpm exec playwright install-deps --dry-run ${browser}`);
       assert.equal(hit.calls[3], "sudo apt-get install -y --no-install-recommends --no-download --no-remove libexample1 example-data");
       assert.deepEqual(hit.calls.slice(4), mode === "browser" ? [`pnpm exec playwright install ${browser}`] : []);
       for (const cacheHit of ["false", ""]) {
@@ -166,6 +166,27 @@ test("collect keeps exactly the resolved archives and rejects an incomplete coll
   assert.throws(() => readFileSync(join(cache, "unrelated.deb")));
   rmSync(join(dir, "depot/libexample1_1_amd64.deb"));
   assert.notEqual(execute("collect").status, 0);
+}));
+
+test("resolved prefix hits seed apt before network installs and collect only the new exact set", linuxOnly, () => fixture(({ dir, execute }) => {
+  for (const browser of ["chromium", "webkit"]) {
+    assert.equal(execute("resolve", browser).status, 0);
+    const cache = join(dir, `.cache/playwright-${browser}-packages`);
+    mkdirSync(cache, { recursive: true });
+    writeFileSync(join(cache, "old-version.deb"), "old archive");
+    for (const mode of ["browser", "system"]) {
+      const seeded = execute("install", browser, mode, {
+        SYSTEM_CACHE_HIT: "true", SYSTEM_CACHE_EXACT: "false", SYSTEM_CACHE_FALLBACK: "false",
+      });
+      assert.equal(seeded.status, 0, seeded.stderr);
+      assert.deepEqual(seeded.calls, ["sudo pkill -KILL -x apt-get",
+        `sudo cp ${cache}/old-version.deb /var/cache/apt/archives/`,
+        mode === "browser" ? `pnpm exec playwright install --with-deps ${browser}` : `pnpm exec playwright install-deps ${browser}`]);
+    }
+    assert.equal(execute("collect", browser).status, 0);
+    assert.ok(!existsSync(join(cache, "old-version.deb")));
+    assert.ok(existsSync(join(cache, "example-data_2_all.deb")));
+  }
 }));
 
 test("apt's real dependency solver selects local cached versions over stale metadata without installing", {
