@@ -765,6 +765,9 @@ test("Antigravity recovers a missing cwd only from consistent earlier updates fo
     `Antigravity permission ${conflictingEarlierUpdates.requestId} lacks containment evidence: prior tool update is unavailable or ambiguous`)));
   const extraOmission = await request([{ rawInput: full }], { CommandLine: "pwd" });
   assert.equal(extraOmission.context?.operation, undefined, "cwd recovery cannot fill other omitted arguments");
+  const { CommandLine: _command, ...withoutCommand } = full;
+  const missingCommand = await request([{ rawInput: full }], withoutCommand);
+  assert.equal(missingCommand.context?.operation, undefined, "a complete cwd cannot stand in for a missing command");
   const unknown = await request([{ rawInput: { ...full, RunPersistent: true } }], { ...partial, RunPersistent: true });
   assert.equal(unknown.context?.operation, undefined);
   assert.ok(seen.stderr.some((line) => line.includes(

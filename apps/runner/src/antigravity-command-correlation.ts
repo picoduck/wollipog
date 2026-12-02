@@ -14,6 +14,7 @@ function reconcileFrames(earlier: Record<string, unknown>, later: Record<string,
   const a = earlier.rawInput ?? {};
   const b = later.rawInput ?? {};
   if (!antigravityToolRecord(a) || !antigravityToolRecord(b)) return null;
+  let rawInput = source === "update" ? later.rawInput ?? earlier.rawInput : later.rawInput;
   try {
     if (Object.keys(a).some((key) => Object.hasOwn(b, key) && !isDeepStrictEqual(a[key], b[key]))) return null;
     for (const key of ["name", "kind", "locations"]) {
@@ -24,12 +25,15 @@ function reconcileFrames(earlier: Record<string, unknown>, later: Record<string,
     if (source === "permission" && later.rawInput != null && Object.hasOwn(a, "Cwd") && !Object.hasOwn(b, "Cwd")) {
       const { Cwd: _cwd, ...previousArguments } = a;
       if (!isDeepStrictEqual(previousArguments, b)) return null;
+      rawInput = { ...b, Cwd: a.Cwd };
+    } else if (source === "permission" && later.rawInput != null && Object.keys(a).some((key) => !Object.hasOwn(b, key))) {
+      // Do not silently discard a previously observed argument, especially an unknown selector.
+      return null;
     }
   } catch { return null; } // An uncomparable payload cannot supply evidence.
   // Keep unknown keys from the latest update or permission frame for the decoder to reject.
   return { ...later, name: later.name ?? earlier.name, kind: later.kind ?? earlier.kind,
-    locations: later.locations ?? earlier.locations,
-    rawInput: source === "update" ? later.rawInput ?? earlier.rawInput : { ...a, ...b } };
+    locations: later.locations ?? earlier.locations, rawInput };
 }
 
 function bounded(update: Record<string, unknown>): boolean {
@@ -94,6 +98,6 @@ export class AntigravityCommandCorrelation {
     // Keep the permission frame's tool identity and kind requirements. Recover only arguments
     // and previously reported locations, which the same attestation checks still validate.
     return { tool: { ...tool, rawInput: merged.rawInput, locations: merged.locations }, diagnostic,
-      ...(!hasCwd(tool) && hasCwd(earlier) ? { cwdFromUpdate: true } : {}) };
+      ...(!hasCwd(tool) && hasCwd(merged) ? { cwdFromUpdate: true } : {}) };
   }
 }
