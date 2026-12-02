@@ -143,6 +143,19 @@ export function writtenForRepository(text: string, n: number, repository: string
 const NUMBER_WORDS = ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve",
   "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty"];
 
+/** Common explicit and qualitative count markers. A match retains the semantic count question,
+ * even when the marker might refer to something other than issue selection. */
+const POSSIBLE_COUNT = new RegExp(
+  String.raw`\p{N}|(?<!\p{L})(?:${NUMBER_WORDS.join("|")}|zero|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|` +
+    String.raw`both|couple|pair|dozen|half|single|all|every|each|none|few|several|handful|some|many|most|first|last|top|` +
+    String.raw`only|except|limit(?:ed|s)?|max(?:imum)?|minimum|up\s+to|no\s+(?:more|fewer|less)\s+than)(?!\p{L})`,
+  "iu",
+);
+
+export function hasPossibleCountOutsideIssueReferences(text: string): boolean {
+  return POSSIBLE_COUNT.test(text.replace(/#[0-9]+/gu, " "));
+}
+
 /** Whether the message states `n` as a count: its digits, or for up to twenty its English word. */
 export function writtenAsCount(text: string, n: number): boolean {
   if (writtenAsDigits(text, n)) return true;

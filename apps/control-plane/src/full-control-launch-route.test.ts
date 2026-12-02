@@ -2021,6 +2021,74 @@ test("\"Fix #12 and #13\": exactly #12 and #13 are admitted after the floors wit
   } finally { await server.close(); f.db.close(); }
 });
 
+test("an exact issue list with execution guidance needs no inferred count (#5038)", async () => {
+  const f = fixture();
+  const { server } = await app(f);
+  try {
+    const message = "Implement, verify, merge, and close #31, #32, and #33 in owner/repo.\nLand in the listed order and run the required checks.";
+    const campaign = await proposalCampaign(f, server, message);
+    f.db.appendEvent(campaign.id, { kind: "user_message", text: message }, Date.now());
+    f.decision.state.check = (message) => scopeCheckAnswer(message, (question) =>
+      question === "count_consistent" ? { value: "inconsistent", evidence: "The list names three issues." } : undefined);
+
+    const issues = [31, 32, 33].map((number) => named(number));
+    const result = await campaign.propose(issues);
+    assert.ok(result.ok, result.error);
+    assert.equal(result.data!.authority, "orchestrator");
+    assert.equal(campaign.ownerRequests().length, 0);
+    assert.equal(f.decision.checkCalls.length, 1);
+    const questions = (f.decision.checkCalls[0]!.outputSchema as { properties: object }).properties;
+    assert.equal(Object.hasOwn(questions, "count_consistent"), false);
+    assert.ok(Object.hasOwn(questions, "constraints_complete"));
+    const snapshot = result.data!.resourceSnapshot as CampaignIssueScopeSnapshot;
+    assert.equal(snapshot.scopeProposal!.constraintCheck!.verdict, "admit");
+    assert.equal(snapshot.scopeProposal!.requestedCount, null);
+    assert.ok(campaign.apply(result.data!.occurrenceId).ok);
+    assert.deepEqual(f.db.getSession(campaign.id)!.orchestratorPolicy!.issueScope!.issueNumbers, [31, 32, 33]);
+  } finally { await server.close(); f.db.close(); }
+});
+
+test("guided issue lists still check additions, omissions and withheld operations and reject invented counts (#5038)", async () => {
+  const f = fixture();
+  const { server } = await app(f);
+  try {
+    const campaign = await proposalCampaign(f, server,
+      "Implement #31, #32, and #33 in owner/repo. Run the required checks. Do not merge.");
+    const issues = [31, 32, 33].map((number) => named(number));
+    assert.equal((await campaign.propose([...issues, named(34)])).errorDetails?.code, "owner_named_not_in_message");
+    assert.equal((await campaign.propose(issues, { requestedCount: 3 })).errorDetails?.code, "requested_count_not_in_message");
+    assert.equal((await campaign.propose(issues, { requestedCount: "all" })).errorDetails?.code, "requested_all_not_in_message");
+    assert.equal(f.decision.checkCalls.length, 0);
+
+    f.decision.state.check = (message) => scopeCheckAnswer(message, (question) =>
+      question === "nothing_omitted" ? { value: "omits_requested", evidence: "The proposal leaves out #33." } : undefined);
+    assert.equal((await campaign.propose(issues.slice(0, 2))).errorDetails?.question, "nothing_omitted");
+
+    f.decision.state.check = (message) => scopeCheckAnswer(message, (question) =>
+      question === "nothing_omitted" ? { value: "adds_an_unrequested_issue", evidence: "The owner only asks to implement #31, #32, and #33." } : undefined);
+    assert.equal((await campaign.propose([...issues, chosen(34)])).errorDetails?.question, "nothing_omitted");
+
+    f.decision.state.check = (message) => scopeCheckAnswer(message, (question) =>
+      question === "operations_respected" ? { value: "not_respected", evidence: "Do not merge." } : undefined);
+    assert.equal((await campaign.propose(issues)).errorDetails?.question, "operations_respected");
+  } finally { await server.close(); f.db.close(); }
+});
+
+test("an exact issue list still checks a separately written count or limit (#5038)", async () => {
+  const f = fixture();
+  const { server } = await app(f);
+  try {
+    for (const limit of ["do two of them", "do a few of them"]) {
+      const campaign = await proposalCampaign(f, server,
+        `Implement #31, #32, and #33 in owner/repo, but ${limit}. Run the required checks.`);
+      f.decision.state.check = (message) => scopeCheckAnswer(message, (question) =>
+        question === "count_consistent" ? { value: "inconsistent", evidence: limit } : undefined);
+      const result = await campaign.propose([31, 32, 33].map((number) => named(number)));
+      assert.equal(result.errorDetails?.question, "count_consistent", limit);
+    }
+  } finally { await server.close(); f.db.close(); }
+});
+
 test("an admitted initial proposal with withheld operations survives idle repair and the root's own resolution (#4427)", async () => {
   const f = fixture();
   const { server } = await app(f);
