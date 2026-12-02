@@ -385,8 +385,8 @@ jobs:
       # and is fetched and cached again. On a hit the first attempt installs with --no-download,
       # which fails rather than touch the mirror if anything is missing, and the retry then fetches
       # as before. The cache steps cannot fail the job: each continues on error, and a resolve or
-      # restore that fails or misses falls back to the two bounded attempts. Without an exact key,
-      # restore the newest archives for this image. A partial set fails --no-download and retries.
+      # restore that fails or misses falls back to the two bounded attempts. Prefix hits seed apt
+      # on a resolved miss; without a key they install offline, with a retry on an incomplete set.
       # A timed-out resolve leaves root apt-get holding the lists lock; clear it on hits too.
       # Main saves what pull requests and merge groups restore, right after the install so a later
       # test failure or a cancelled main run still keeps it.
@@ -410,7 +410,7 @@ jobs:
         with:
           path: ~/.cache/video-decoder-packages
           key: ${{ steps.video-decoder-packages.outputs.key || format('video-decoder-{0}-unresolved', steps.apt-cache-image.outputs.image) }}
-          restore-keys: ${{ steps.video-decoder-packages.outputs.key == '' && format('video-decoder-{0}-', steps.apt-cache-image.outputs.image) || '' }}
+          restore-keys: ${{ format('video-decoder-{0}-', steps.apt-cache-image.outputs.image) }}
       - name: Install Isolated Video Decoder for Unit Tests
         id: video-decoder
         continue-on-error: true
@@ -418,10 +418,13 @@ jobs:
         env:
           CACHE_HIT: ${{ steps.video-decoder-cache.outcome == 'success' && steps.video-decoder-cache.outputs.cache-matched-key != '' }}
           CACHE_FALLBACK: ${{ steps.video-decoder-packages.outputs.key == '' }}
+          CACHE_EXACT: ${{ steps.video-decoder-cache.outputs.cache-hit == 'true' }}
         run: |
           sudo pkill -KILL -x apt-get || true
           if [ "$CACHE_HIT" = true ]; then
             sudo cp ~/.cache/video-decoder-packages/*.deb /var/cache/apt/archives/
+          fi
+          if [ "$CACHE_HIT" = true ] && { [ "$CACHE_EXACT" = true ] || [ "$CACHE_FALLBACK" = true ]; }; then
             archives=()
             if [ "$CACHE_FALLBACK" = true ]; then
               archives=(~/.cache/video-decoder-packages/*.deb)
@@ -615,7 +618,8 @@ jobs:
       # Cache Playwright's exact resolved archives as in #2345 (#3649). Keys follow the image,
       # Playwright version and archive names/sizes/checksums. Optional cache failures use #2123's
       # bounded install and retry; a broken offline install enters the network-enabled retry.
-      # Without an exact key, use the newest cache for this image and Playwright version.
+      # Restore the newest compatible cache on an exact miss too (#5042). With a resolved
+      # key, seed apt and fetch only changed archives; without a key, install offline.
       - name: Resolve Playwright Chromium System Packages
         id: playwright-chromium-packages-resolve
         continue-on-error: true
@@ -631,7 +635,7 @@ jobs:
         with:
           path: ~/.cache/playwright-chromium-packages
           key: ${{ steps.playwright-chromium-packages-resolve.outputs.key || format('playwright-system-v1-chromium-{0}-{1}-unresolved', steps.playwright-version.outputs.image, steps.playwright-version.outputs.version) }}
-          restore-keys: ${{ steps.playwright-chromium-packages-resolve.outputs.key == '' && format('playwright-system-v1-chromium-{0}-{1}-', steps.playwright-version.outputs.image, steps.playwright-version.outputs.version) || '' }}
+          restore-keys: ${{ format('playwright-system-v1-chromium-{0}-{1}-', steps.playwright-version.outputs.image, steps.playwright-version.outputs.version) }}
       - name: Install Playwright Browser
         id: playwright-browser
         if: steps.playwright-cache.outputs.cache-hit != 'true'
@@ -640,6 +644,7 @@ jobs:
         env:
           SYSTEM_CACHE_HIT: ${{ steps.playwright-chromium-packages-cache.outcome == 'success' && steps.playwright-chromium-packages-cache.outputs.cache-matched-key != '' }}
           SYSTEM_CACHE_FALLBACK: ${{ steps.playwright-chromium-packages-resolve.outputs.key == '' }}
+          SYSTEM_CACHE_EXACT: ${{ steps.playwright-chromium-packages-cache.outputs.cache-hit == 'true' }}
         run: bash scripts/playwright-system-packages.sh install chromium browser
       - name: Retry Install Playwright Browser
         if: ${{ !cancelled() && steps.playwright-browser.outcome == 'failure' }}
@@ -658,6 +663,7 @@ jobs:
         env:
           SYSTEM_CACHE_HIT: ${{ steps.playwright-chromium-packages-cache.outcome == 'success' && steps.playwright-chromium-packages-cache.outputs.cache-matched-key != '' }}
           SYSTEM_CACHE_FALLBACK: ${{ steps.playwright-chromium-packages-resolve.outputs.key == '' }}
+          SYSTEM_CACHE_EXACT: ${{ steps.playwright-chromium-packages-cache.outputs.cache-hit == 'true' }}
         run: bash scripts/playwright-system-packages.sh install chromium system
       - name: Retry Install Playwright System Dependencies
         if: ${{ !cancelled() && steps.playwright-system-dependencies.outcome == 'failure' }}
@@ -950,7 +956,8 @@ jobs:
       # Cache Playwright's exact resolved archives as in #2345 (#3649). Keys follow the image,
       # Playwright version and archive names/sizes/checksums. Optional cache failures use #2123's
       # bounded install and retry; a broken offline install enters the network-enabled retry.
-      # Without an exact key, use the newest cache for this image and Playwright version.
+      # Restore the newest compatible cache on an exact miss too (#5042). With a resolved
+      # key, seed apt and fetch only changed archives; without a key, install offline.
       - name: Resolve Playwright WebKit System Packages
         id: playwright-webkit-packages-resolve
         continue-on-error: true
@@ -966,7 +973,7 @@ jobs:
         with:
           path: ~/.cache/playwright-webkit-packages
           key: ${{ steps.playwright-webkit-packages-resolve.outputs.key || format('playwright-system-v1-webkit-{0}-{1}-unresolved', steps.playwright-version.outputs.image, steps.playwright-version.outputs.version) }}
-          restore-keys: ${{ steps.playwright-webkit-packages-resolve.outputs.key == '' && format('playwright-system-v1-webkit-{0}-{1}-', steps.playwright-version.outputs.image, steps.playwright-version.outputs.version) || '' }}
+          restore-keys: ${{ format('playwright-system-v1-webkit-{0}-{1}-', steps.playwright-version.outputs.image, steps.playwright-version.outputs.version) }}
       - name: Install Playwright WebKit
         id: playwright-webkit
         if: steps.playwright-webkit-cache.outputs.cache-hit != 'true'
@@ -975,6 +982,7 @@ jobs:
         env:
           SYSTEM_CACHE_HIT: ${{ steps.playwright-webkit-packages-cache.outcome == 'success' && steps.playwright-webkit-packages-cache.outputs.cache-matched-key != '' }}
           SYSTEM_CACHE_FALLBACK: ${{ steps.playwright-webkit-packages-resolve.outputs.key == '' }}
+          SYSTEM_CACHE_EXACT: ${{ steps.playwright-webkit-packages-cache.outputs.cache-hit == 'true' }}
         run: bash scripts/playwright-system-packages.sh install webkit browser
       - name: Retry Install Playwright WebKit
         if: ${{ !cancelled() && steps.playwright-webkit.outcome == 'failure' }}
@@ -993,6 +1001,7 @@ jobs:
         env:
           SYSTEM_CACHE_HIT: ${{ steps.playwright-webkit-packages-cache.outcome == 'success' && steps.playwright-webkit-packages-cache.outputs.cache-matched-key != '' }}
           SYSTEM_CACHE_FALLBACK: ${{ steps.playwright-webkit-packages-resolve.outputs.key == '' }}
+          SYSTEM_CACHE_EXACT: ${{ steps.playwright-webkit-packages-cache.outputs.cache-hit == 'true' }}
         run: bash scripts/playwright-system-packages.sh install webkit system
       - name: Retry Install Playwright WebKit System Dependencies
         if: ${{ !cancelled() && steps.playwright-webkit-system-dependencies.outcome == 'failure' }}

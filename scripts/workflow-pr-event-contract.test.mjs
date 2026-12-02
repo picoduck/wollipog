@@ -666,6 +666,7 @@ test("both Playwright installs time out and retry once after clearing the stalle
       "        env:",
       `          SYSTEM_CACHE_HIT: \${{ steps.playwright-${browser}-packages-cache.outcome == 'success' && steps.playwright-${browser}-packages-cache.outputs.cache-matched-key != '' }}`,
       `          SYSTEM_CACHE_FALLBACK: \${{ steps.playwright-${browser}-packages-resolve.outputs.key == '' }}`,
+      `          SYSTEM_CACHE_EXACT: \${{ steps.playwright-${browser}-packages-cache.outputs.cache-hit == 'true' }}`,
       `        run: bash scripts/playwright-system-packages.sh install ${browser} ${cacheHit === "!=" ? "browser" : "system"}`,
     ].join("\n"), `${name}: first attempt must be bounded and allow one retry`);
     assert.equal(steps[index + 1], [
@@ -721,7 +722,7 @@ test("Playwright system package caches pin exact keys, optional failures and ver
         `        uses: actions/cache/restore@${action} # v6.1.0`, "        with:",
         `          path: ${path}`,
         `          key: \${{ steps.${id}-resolve.outputs.key || format('playwright-system-v1-${browser}-{0}-{1}-unresolved', steps.playwright-version.outputs.image, steps.playwright-version.outputs.version) }}`,
-        `          restore-keys: \${{ steps.${id}-resolve.outputs.key == '' && format('playwright-system-v1-${browser}-{0}-{1}-', steps.playwright-version.outputs.image, steps.playwright-version.outputs.version) || '' }}`],
+        `          restore-keys: \${{ format('playwright-system-v1-${browser}-{0}-{1}-', steps.playwright-version.outputs.image, steps.playwright-version.outputs.version) }}`],
       [names[6], "        timeout-minutes: 1", `        run: node scripts/verify-playwright-browser.mjs ${browser}`],
       [names[7], `        id: ${id}-collect`,
         `        if: steps.${id}-resolve.outputs.key != '' && (steps.${id}-cache.outcome != 'success' || steps.${id}-cache.outputs.cache-hit != 'true')`,
@@ -823,8 +824,8 @@ test("the unit-test job's video decoder install is cached, retries once, and eve
     "        with:",
     `          path: ${path}`,
     "          key: ${{ steps.video-decoder-packages.outputs.key || format('video-decoder-{0}-unresolved', steps.apt-cache-image.outputs.image) }}",
-    "          restore-keys: ${{ steps.video-decoder-packages.outputs.key == '' && format('video-decoder-{0}-', steps.apt-cache-image.outputs.image) || '' }}",
-  ].join("\n"), `${names[1]}: must prefer an exact key and use an image prefix only when resolution failed`);
+    "          restore-keys: ${{ format('video-decoder-{0}-', steps.apt-cache-image.outputs.image) }}",
+  ].join("\n"), `${names[1]}: must prefer an exact key and restore an image prefix on every miss`);
   assert.equal(steps[index], [
     name,
     "        id: video-decoder",
@@ -833,10 +834,13 @@ test("the unit-test job's video decoder install is cached, retries once, and eve
     "        env:",
     "          CACHE_HIT: ${{ steps.video-decoder-cache.outcome == 'success' && steps.video-decoder-cache.outputs.cache-matched-key != '' }}",
     "          CACHE_FALLBACK: ${{ steps.video-decoder-packages.outputs.key == '' }}",
+    "          CACHE_EXACT: ${{ steps.video-decoder-cache.outputs.cache-hit == 'true' }}",
     "        run: |",
     "          sudo pkill -KILL -x apt-get || true",
     '          if [ "$CACHE_HIT" = true ]; then',
     `            sudo cp ${path}/*.deb /var/cache/apt/archives/`,
+    "          fi",
+    '          if [ "$CACHE_HIT" = true ] && { [ "$CACHE_EXACT" = true ] || [ "$CACHE_FALLBACK" = true ]; }; then',
     "            archives=()",
     '            if [ "$CACHE_FALLBACK" = true ]; then',
     "              archives=(~/.cache/video-decoder-packages/*.deb)",
@@ -912,23 +916,26 @@ if [[ "$1" == cp ]]; then exit 0; fi
 if [[ "$*" == *--no-download* ]]; then exit "$CACHE_TEST_OFFLINE_STATUS"; fi
 exit 0
 `, { mode: 0o755 });
-    for (const [cacheHit, cacheFallback] of [["true", "true"], ["true", "false"], ["false", "true"]]) {
+    for (const [cacheHit, cacheFallback, cacheExact] of [["true", "true", "false"], ["true", "false", "true"], ["false", "true", "false"], ["true", "false", "false"]]) {
       for (const offlineStatus of ["0", "23"]) {
         const callsPath = resolve(dir, "calls");
         writeFileSync(callsPath, "");
         const result = spawnSync("bash", ["-e", "-c", shell], { encoding: "utf8", env: {
           ...process.env, HOME: dir, PATH: `${dir}:${process.env.PATH}`, CACHE_HIT: cacheHit, CACHE_FALLBACK: cacheFallback,
+          CACHE_EXACT: cacheExact,
           CACHE_TEST_CALLS: callsPath, CACHE_TEST_OFFLINE_STATUS: offlineStatus,
         } });
         assert.equal(result.error, undefined);
-        assert.equal(result.status, cacheHit === "true" ? Number(offlineStatus) : 0);
+        const offline = cacheHit === "true" && (cacheExact === "true" || cacheFallback === "true");
+        assert.equal(result.status, offline ? Number(offlineStatus) : 0);
         const calls = readFileSync(callsPath, "utf8").trim().split("\n");
         assert.equal(calls[0], "pkill -KILL -x apt-get");
-        if (cacheHit === "true") {
+        if (offline) {
           assert.equal(calls.at(-1), `apt-get install -y --no-install-recommends --no-download --no-remove bubblewrap ffmpeg${cacheFallback === "true" ? ` ${archive}` : ""}`);
           assert.ok(!calls.some((call) => call.startsWith("apt-get update")));
         } else {
-          assert.deepEqual(calls.slice(1), ["apt-get update -qq", "apt-get install -y --no-install-recommends bubblewrap ffmpeg"]);
+          assert.deepEqual(calls.slice(cacheHit === "true" ? 2 : 1), ["apt-get update -qq", "apt-get install -y --no-install-recommends bubblewrap ffmpeg"]);
+          if (cacheHit === "true") assert.equal(calls[1], `cp ${archive} /var/cache/apt/archives/`);
         }
       }
     }

@@ -36,10 +36,14 @@ case "$phase" in
     case "$mode" in browser|system) ;; *) exit 2 ;; esac
     # A timed-out resolve can leave root apt holding the lists lock, even on a hit.
     sudo pkill -KILL -x apt-get || true
+    # A resolved prefix hit seeds apt's archive directory. The normal install below
+    # selects current versions and downloads only archives absent from that seed.
     if [ "${SYSTEM_CACHE_HIT:-false}" = true ]; then
+      sudo cp "$cache"/*.deb /var/cache/apt/archives/
+    fi
+    if [ "${SYSTEM_CACHE_HIT:-false}" = true ] && { [ "${SYSTEM_CACHE_EXACT:-false}" = true ] || [ "${SYSTEM_CACHE_FALLBACK:-false}" = true ]; }; then
       resolve_packages
       test "${#packages[@]}" -gt 0
-      sudo cp "$cache"/*.deb /var/cache/apt/archives/
       archives=()
       if [ "${SYSTEM_CACHE_FALLBACK:-false}" = true ]; then
         # The image's older lists may select versions absent from the restored set.
