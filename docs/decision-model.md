@@ -347,9 +347,9 @@ anything checkable is asked the `scope_check` kind's typed questions (#4283) in 
   admitted count, constraints and withheld operations).
 - **Questions** (`SCOPE_CHECK_TYPED`, threshold 0.8): `count_consistent` is omitted for an initial
   proposal that exactly matches the named references in the complete first message, leaves the count
-  unset, and has no possible count outside those references. The other questions still apply.
-  `named_asked_for` is asked once per
-  owner-named issue; `constraint_met`, one per chosen issue and stated constraint, so a refusal names
+  unset, and has no count markers outside those references. The other questions still apply,
+  including the completeness check for qualitative limits. `named_asked_for` is asked once per
+  owner-named issue. `constraint_met` is asked once per chosen issue and stated constraint, so a refusal names
   both; `constraints_complete`; `nothing_omitted`, which also rejects extra chosen issues when the
   owner requests only specific issues in the initial scope; and `operations_respected`. Each is a choice with a
   `cannot_tell` answer that never admits or refuses. None asks about priority, importance, impact or

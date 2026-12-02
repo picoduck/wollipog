@@ -7,7 +7,7 @@ import { test } from "node:test";
 import type { CampaignAuthorityBoundary } from "@wollipog/protocol";
 import { DECISION_KINDS, decisionOutputSchema, renderDecisionInput, validateDecisionOutput } from "./decision-kinds.js";
 import {
-  boundaryRepositories, exactNamedRepositoryLimit, grantOperations, grantReviewMaxIssues, grantSelection, messageNamesRepository, onlyOtherRepositories, repositoryNameInMessage, resolveGrantRepository, resolveRepositoryName,
+  boundaryRepositories, exactNamedRepositoryLimit, grantOperations, grantReviewMaxIssues, grantSelection, hasPossibleCountOutsideIssueReferences, messageNamesRepository, onlyOtherRepositories, repositoryNameInMessage, resolveGrantRepository, resolveRepositoryName,
   writtenAsCount, writtenAsDigits, writtenAsRange, writtenForRepository, writtenRangeMembersForRepository,
 } from "./scope-grant.js";
 import { issueReferencesAcrossRepositories } from "./campaign-launch-admission.js";
@@ -129,6 +129,14 @@ test("range and count spelling floors keep separate numbers separate", () => {
   assert.equal(writtenAsCount("Find the five highest-priority issues", 5), true);
   assert.equal(writtenAsCount("Find the 5 highest-priority issues", 5), true);
   assert.equal(writtenAsCount("Find the highest-priority issues", 50), false);
+});
+
+test("scope count markers ignore hash references and retain separate counts and limits", () => {
+  assert.equal(hasPossibleCountOutsideIssueReferences("Fix #31, #32, and owner/repo#33. Run the required checks."), false);
+  for (const text of ["Fix #3 and two more", "Fix #3 and 2 more", "Fix all open issues", "Fix #3, #4 and #5, but do a few this week.",
+    "Fix #3 through #5, but stop at the first blocker", "Fix owner/repo2#3"]) {
+    assert.equal(hasPossibleCountOutsideIssueReferences(text), true, text);
+  }
 });
 
 test("operations are only ever intersected with the launch's", () => {

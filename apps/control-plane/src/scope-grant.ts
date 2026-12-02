@@ -143,9 +143,12 @@ export function writtenForRepository(text: string, n: number, repository: string
 const NUMBER_WORDS = ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve",
   "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty"];
 
-/** Preserve the semantic count check whenever prose outside the issue references could state a count. */
+/** Common explicit and qualitative count markers. A match retains the semantic count question,
+ * even when the marker might refer to something other than issue selection. */
 const POSSIBLE_COUNT = new RegExp(
-  String.raw`\p{N}|(?<!\p{L})(?:${NUMBER_WORDS.join("|")}|zero|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|both|couple|pair|dozen|half|single|all|every|each|none)(?!\p{L})`,
+  String.raw`\p{N}|(?<!\p{L})(?:${NUMBER_WORDS.join("|")}|zero|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|` +
+    String.raw`both|couple|pair|dozen|half|single|all|every|each|none|few|several|handful|some|many|most|first|last|top|` +
+    String.raw`only|except|limit(?:ed|s)?|max(?:imum)?|minimum|up\s+to|no\s+(?:more|fewer|less)\s+than)(?!\p{L})`,
   "iu",
 );
 

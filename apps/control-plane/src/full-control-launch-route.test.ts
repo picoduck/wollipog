@@ -2065,7 +2065,7 @@ test("guided issue lists still check additions, omissions and withheld operation
     assert.equal((await campaign.propose(issues.slice(0, 2))).errorDetails?.question, "nothing_omitted");
 
     f.decision.state.check = (message) => scopeCheckAnswer(message, (question) =>
-      question === "nothing_omitted" ? { value: "adds_unrequested", evidence: "The owner only asks to implement #31, #32, and #33." } : undefined);
+      question === "nothing_omitted" ? { value: "adds_an_unrequested_issue", evidence: "The owner only asks to implement #31, #32, and #33." } : undefined);
     assert.equal((await campaign.propose([...issues, chosen(34)])).errorDetails?.question, "nothing_omitted");
 
     f.decision.state.check = (message) => scopeCheckAnswer(message, (question) =>
@@ -2074,16 +2074,18 @@ test("guided issue lists still check additions, omissions and withheld operation
   } finally { await server.close(); f.db.close(); }
 });
 
-test("an exact issue list still checks a separately written count (#5038)", async () => {
+test("an exact issue list still checks a separately written count or limit (#5038)", async () => {
   const f = fixture();
   const { server } = await app(f);
   try {
-    const campaign = await proposalCampaign(f, server,
-      "Implement #31, #32, and #33 in owner/repo, with a limit of two issues. Run the required checks.");
-    f.decision.state.check = (message) => scopeCheckAnswer(message, (question) =>
-      question === "count_consistent" ? { value: "inconsistent", evidence: "The proposal ignores the limit of two." } : undefined);
-    const result = await campaign.propose([31, 32, 33].map((number) => named(number)));
-    assert.equal(result.errorDetails?.question, "count_consistent");
+    for (const limit of ["do two of them", "do a few of them"]) {
+      const campaign = await proposalCampaign(f, server,
+        `Implement #31, #32, and #33 in owner/repo, but ${limit}. Run the required checks.`);
+      f.decision.state.check = (message) => scopeCheckAnswer(message, (question) =>
+        question === "count_consistent" ? { value: "inconsistent", evidence: limit } : undefined);
+      const result = await campaign.propose([31, 32, 33].map((number) => named(number)));
+      assert.equal(result.errorDetails?.question, "count_consistent", limit);
+    }
   } finally { await server.close(); f.db.close(); }
 });
 

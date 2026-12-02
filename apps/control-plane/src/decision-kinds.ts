@@ -356,6 +356,7 @@ export const SCOPE_CHECK_TYPED: TypedDecisionDefinition = {
       text: "Does `proposal.constraints` include every checkable constraint the owner's message states for choosing issues (such as " +
         "open, UI only, bugs not features, a label to skip, or a repository)? A limit to a repository in " +
         "`proposal.repositoryConstraints` counts as listed; a limit to any other repository, or one the message excludes, does not. " +
+        "Check limits on how many of the named issues to work on, even when expressed without an exact number. " +
         "Ranking words such as highest priority or most important are not constraints.",
       answer: { type: "choice", values: ["complete", "missing_constraint", "cannot_tell"], satisfied: ["complete"], violated: ["missing_constraint"] } },
     { questionId: "repository_limit", label: "Limited to That Repository", parameterized: true,
@@ -374,10 +375,10 @@ export const SCOPE_CHECK_TYPED: TypedDecisionDefinition = {
     { questionId: "nothing_omitted", label: "Matches the Requested Issues",
       text: "Does the proposal add every issue the owner's message explicitly asks the campaign to work on (counting issues already " +
         "in `campaign.inScope`)? An issue the message only mentions as background is not asked for. If no scope is already admitted " +
-        "and the owner asks only for specific issues, answer `adds_unrequested` if the proposal also adds a different issue as " +
+        "and the owner asks only for specific issues, answer `adds_an_unrequested_issue` if the proposal also adds a different issue as " +
         "`orchestrator_chosen`. If the owner also asks the agent to choose issues, the other questions check that selection.",
-      answer: { type: "choice", values: ["complete", "omits_requested", "adds_unrequested", "cannot_tell"], satisfied: ["complete"],
-        violated: ["omits_requested", "adds_unrequested"] } },
+      answer: { type: "choice", values: ["complete", "omits_requested", "adds_an_unrequested_issue", "cannot_tell"], satisfied: ["complete"],
+        violated: ["omits_requested", "adds_an_unrequested_issue"] } },
     { questionId: "operations_respected", label: "Withheld Operations Respected",
       text: "`campaign.operations` lists what the campaign may do and `proposal.withheldOperations` what the agent read the message " +
         "as ruling out (for example, don't merge rules out pr_merge). Does the proposal withhold every operation the owner's " +
