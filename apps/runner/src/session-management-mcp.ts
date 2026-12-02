@@ -2,6 +2,7 @@ import { PROVIDER_ACCOUNT_CHOICE_REQUIRED, PROVIDER_ACCOUNT_MODEL_UNKNOWN_SENTEN
 import { RETIRED_REVIEW_TOOL_NAMES, REVIEW_JOBS_RETIRED_REASON } from "@wollipog/protocol";
 import { normalizeWorkflowDecisionOwnerRule, WORKFLOW_DECISION_OWNER_RULE_QUOTE_MAX_CHARS, WORKFLOW_DECISION_OWNER_RULE_SOURCE_MAX_CHARS } from "@wollipog/protocol";
 import { sessionCredentialRefusal } from "./session-credential-error.js";
+import { AgentControlRelayNotSentError } from "./agent-control-relay.js";
 /** Shared session-management tools for the session-scoped CLI and MCP server. */
 
 import { createHash, randomUUID } from "node:crypto";
@@ -241,7 +242,13 @@ async function cpFetch(
   path: string,
   body?: unknown,
   timeoutMs = deps.requestTimeoutMs ?? CP_TIMEOUT_MS,
-): Promise<{ ok: true; data: Json } | { ok: false; message: string; status?: number }> {
+): Promise<{ ok: true; data: Json } | {
+  ok: false;
+  message: string;
+  status?: number;
+  data?: Json;
+  notSent?: true;
+}> {
   const headers: Record<string, string> = {};
   if (body !== undefined) headers["content-type"] = "application/json";
   if (deps.token) headers["authorization"] = `Bearer ${deps.token}`;
@@ -259,6 +266,10 @@ async function cpFetch(
       signal: deps.signal ? AbortSignal.any([deps.signal, timeoutSignal]) : timeoutSignal,
     });
   } catch (err) {
+    if (err instanceof AgentControlRelayNotSentError) {
+      const message = deps.signal?.aborted ? "request cancelled" : `control plane request failed: ${err.message}`;
+      return { ok: false, message, notSent: true };
+    }
     if (deps.signal?.aborted) return { ok: false, message: method === "GET"
       ? "request cancelled"
       : "request cancelled; the control plane may already have applied it — inspect current state before retrying" };
@@ -282,7 +293,7 @@ async function cpFetch(
       detail = sessionCredentialRefusal(detail);
     }
     detail += providerAccountChoiceSuffix(data);
-    return { ok: false, message: `HTTP ${res.status}: ${detail}`, status: res.status };
+    return { ok: false, message: `HTTP ${res.status}: ${detail}`, status: res.status, data };
   }
   return { ok: true, data };
 }
@@ -3742,23 +3753,49 @@ export const TOOLS: McpTool[] = [
       const body: Json = { branch: args.branch, progress: true };
       if (typeof args.baseRef === "string") body.baseRef = args.baseRef;
       const path = `/api/sessions/${encodeURIComponent(sessionId)}/worktrees`;
-      let result = await cpFetch(deps, "POST", path, body, SESSION_WORKTREE_CREATE_CLIENT_TIMEOUT_MS);
-      while (result.ok && result.data?.operation?.status === "in_progress") {
-        if (!await cancellableSleep(deps, 1_000)) {
-          return errorResult(
-            "request cancelled after the control plane acknowledged the worktree operation; " +
-            "it may still complete — inspect current state before retrying",
-          );
+      let acknowledgedId: string | undefined;
+      const unknown = (detail: string) => errorResult(JSON.stringify({
+        outcome: "unknown",
+        error: `Worktree creation outcome unknown. ${detail} Check the target session's worktrees in Wollipog ` +
+          "or run git worktree list in its repository before retrying.",
+      }));
+      for (;;) {
+        const result = await cpFetch(deps, "POST", path, body, SESSION_WORKTREE_CREATE_CLIENT_TIMEOUT_MS);
+        const operation = result.data?.operation;
+        if (!result.ok) {
+          // An unsent poll (for example, a FIFO that never opened) says nothing about the
+          // acknowledged create. Only a correlated terminal failure can settle it.
+          const correlatedFailure = operation?.status === "failed" && operation.id === acknowledgedId;
+          const uncertain = !result.notSent && (result.status === undefined || result.status >= 500);
+          // Older control planes also returned 409 for an unconfirmed runner reply.
+          const legacyUnconfirmed = result.status === 409 && operation?.status === "failed" && [
+            "runner did not respond in time",
+            "runner disconnected before the request completed (it may or may not have run)",
+            "unexpected runner reply",
+            "mismatched runner worktree reply",
+          ].includes(operation.error);
+          return uncertain || legacyUnconfirmed || (acknowledgedId && !correlatedFailure)
+            ? unknown(result.message)
+            : errorResult(result.message);
         }
-        // Repeating the exact coordinates joins the existing v113 operation. Against an older
-        // control plane the first response remains the complete legacy result and never loops.
-        result = await cpFetch(deps, "POST", path, body, SESSION_WORKTREE_CREATE_CLIENT_TIMEOUT_MS);
+        if (acknowledgedId && operation?.id !== acknowledgedId) {
+          return unknown("The control plane did not return the acknowledged operation.");
+        }
+        if (operation?.status === "failed") {
+          return errorResult(operation.error ?? "worktree operation failed");
+        }
+        if (operation?.status !== "in_progress" || typeof operation.id !== "string") {
+          return result.data?.worktree?.branch === args.branch && typeof result.data.worktree.path === "string"
+            ? textResult(mapWorktreeResult(result.data))
+            : unknown("The control plane did not return a worktree result.");
+        }
+        acknowledgedId = operation.id;
+        if (!await cancellableSleep(deps, 1_000)) {
+          return unknown("Request cancelled after the control plane acknowledged the worktree operation. It may still complete.");
+        }
+        // Repeating the exact coordinates joins the existing progress-aware operation. A legacy
+        // synchronous response already carries the full result, so it never enters this loop.
       }
-      if (!result.ok) return errorResult(result.message);
-      if (result.data?.operation?.status === "failed") {
-        return errorResult(result.data.operation.error ?? "worktree operation failed");
-      }
-      return textResult(mapWorktreeResult(result.data));
     },
   },
   {

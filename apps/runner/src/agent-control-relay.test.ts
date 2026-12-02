@@ -3,6 +3,7 @@ import { test } from "node:test";
 import {
   AGENT_CONTROL_RELAY_ENDPOINT_ENV,
   AGENT_CONTROL_RELAY_KEY_ENV,
+  AgentControlRelayNotSentError,
   AgentControlRelaySockets,
   agentControlRelayFetch,
   type AgentControlRelayRequest,
@@ -41,6 +42,16 @@ test("the Agent Control relay carries one bounded round-trip without a bearer", 
   } finally {
     await sockets.closeAll();
   }
+});
+
+test("a socket refused before connection cannot have delivered the request", async () => {
+  const sockets = new AgentControlRelaySockets(async () => assert.fail("the relay is closed"));
+  const endpoint = await sockets.ensure("s_closed");
+  await sockets.closeAll();
+  await assert.rejects(
+    agentControlRelayFetch(endpoint, "k".repeat(32))("http://127.0.0.1/api/test", { method: "POST" }),
+    AgentControlRelayNotSentError,
+  );
 });
 
 test("the relay carries a video-sized JSON upload beyond the old 16 MiB frame bound", async () => {

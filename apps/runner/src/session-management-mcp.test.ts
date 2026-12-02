@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { PassThrough } from "node:stream";
+import { AgentControlRelayNotSentError } from "./agent-control-relay.js";
 import {
   PROTOCOL_VERSION,
   RUNNER_CAPABILITY_MIN_PROTOCOL,
@@ -208,7 +209,10 @@ test("decision inspection targets descendants without changing mutation identity
 });
 
 test("orchestrator MCP lists only management tools and leaves self-worktree policy to the control plane", async () => {
-  const { deps, calls } = makeDeps();
+  const { deps, calls } = makeDeps(() => ({
+    status: 200,
+    body: { worktree: { id: "wt_self", branch: "fix/self", path: "/repo/self", source: "created" } },
+  }));
   deps.orchestrator = true;
   const response = await dispatch({ jsonrpc: "2.0", id: 3, method: "tools/list" }, deps);
   const names = (response!.result as { tools: { name: string }[] }).tools.map((tool) => tool.name);
@@ -2542,26 +2546,64 @@ test("cancelling an acknowledged create_worktree reports that the operation may 
   const result = await pending;
 
   assert.equal(result.isError, true);
-  assert.match(resultText(result), /acknowledged the worktree operation/u);
-  assert.match(resultText(result), /may still complete/u);
-  assert.match(resultText(result), /inspect current state before retrying/u);
+  assert.equal(resultJson(result).outcome, "unknown");
+  assert.match(resultJson(result).error, /acknowledged the worktree operation.*may still complete.*git worktree list/u);
   assert.equal(calls.length, 1, "cancellation does not resubmit an already acknowledged operation");
 });
 
-test("create_worktree reports a bounded progress-aware stall as a terminal error", async () => {
-  let attempt = 0;
-  const { deps } = makeDeps(() => {
-    attempt += 1;
-    return attempt === 1
-      ? { status: 202, body: { operation: { id: "worktree_stalled", status: "in_progress", phase: "materializing" } } }
-      : { status: 409, body: { operation: { id: "worktree_stalled", status: "failed" }, error: "runner request timed out" } };
-  });
-  deps.sleep = async () => {};
+test("create_worktree distinguishes losing the runner result from a confirmed runner refusal", async () => {
+  for (const [status, message, outcome] of [
+    [502, "runner request timed out", "unknown"],
+    [409, "runner did not respond in time", "unknown"],
+    [409, "invalid branch name", "refused"],
+  ] as const) {
+    let attempt = 0;
+    const { deps } = makeDeps(() => ++attempt === 1
+      ? { status: 202, body: { operation: { id: "worktree_1", status: "in_progress" } } }
+      : { status, body: { operation: { id: "worktree_1", status: "failed", error: message }, error: message } });
+    deps.sleep = async () => {};
 
-  const result = await callTool(deps, "create_worktree", { branch: "fix/stalled" });
+    const result = await callTool(deps, "create_worktree", { branch: "fix/stalled" });
 
+    assert.equal(result.isError, true);
+    if (outcome === "unknown") {
+      assert.equal(resultJson(result).outcome, "unknown");
+      assert.ok(resultJson(result).error.includes(message));
+      assert.match(resultJson(result).error, /git worktree list/u);
+    } else {
+      assert.equal(resultText(result), "HTTP 409: invalid branch name");
+    }
+  }
+});
+
+test("cancelling before the first create_worktree request is sent reports cancellation", async () => {
+  const { deps } = makeDeps();
+  const controller = new AbortController();
+  deps.signal = controller.signal;
+  deps.fetch = async () => {
+    controller.abort();
+    throw new AgentControlRelayNotSentError("Agent Control relay request aborted");
+  };
+  const result = await callTool(deps, "create_worktree", { branch: "fix/cancelled-before-send" });
   assert.equal(result.isError, true);
-  assert.match(resultText(result), /runner request timed out/);
+  assert.equal(resultText(result), "request cancelled");
+});
+
+test("create_worktree reports unknown when its first response is lost after creation", async () => {
+  const { deps } = makeDeps();
+  let created = false;
+  deps.fetch = async () => {
+    assert.equal(created, false, "the request is never automatically replayed after losing its reply");
+    created = true;
+    throw new Error("Agent Control relay closed without a response");
+  };
+
+  const result = await callTool(deps, "create_worktree", { branch: "fix/lost-reply" });
+
+  assert.equal(created, true);
+  assert.equal(result.isError, true);
+  assert.equal(resultJson(result).outcome, "unknown");
+  assert.match(resultJson(result).error, /relay closed without a response.*git worktree list/u);
 });
 
 test("an exact-session MCP credential cannot manage another session's worktrees", async () => {
