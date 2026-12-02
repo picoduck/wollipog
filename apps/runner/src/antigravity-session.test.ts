@@ -32,7 +32,6 @@ import { AntigravitySetupSupervisor, antigravityCredentialContext } from "./anti
 import { AcpDriver } from "./drivers/acp-driver.js";
 import type { DriverOptions } from "./drivers/driver.js";
 import { spawnAgent } from "./spawn.js";
-import { campaignOperationEvidence } from "./campaign-operation-evidence.js";
 
 // Google's CLI is the credential-free fixture fixtures/antigravity/fake-agy.mjs, which models the
 // ACP behavior observed from real agy 1.5.14 (see DRIVERS.md §4.3).
@@ -647,8 +646,8 @@ test("opted-in Antigravity attests only bounded effects from the ACP permission 
     return { ...request, kind: "permission" as const };
   }
   for (const [name, kind, input, target] of [
-    ["read_file", "read", { path: inside }, inside],
-    ["view_file", "read", { TargetFile: inside, StartLine: 1 }, inside],
+    ["read_file", "read", { Path: inside, StartLine: 1, EndLine: 2 }, inside],
+    ["view_file", "read", { AbsolutePath: inside, StartLine: 1 }, inside],
     ["write_file", "edit", { file_path: missing, content: "fixture" }, missing],
     ["write_to_file", "edit", { TargetFile: missing, CodeContent: "fixture" }, missing],
     ["replace_file_content", "edit", { target_file: inside, TargetContent: "fixture", ReplacementContent: "edited" }, inside],
@@ -658,10 +657,21 @@ test("opted-in Antigravity attests only bounded effects from the ACP permission 
     assert.equal(request.context?.operation?.filesystem?.targets[0]?.resolvedPath, target, name);
     assert.equal(campaignContainedOperation(request, cwd), true, name);
   }
-  const command = { kind: "command", input: "cat source.ts", cwd } as const;
-  const run = await requestPermission("run_command", "execute", { CommandLine: command.input, Cwd: cwd });
-  assert.deepEqual(run.context?.operation, campaignOperationEvidence("Bash", command, cwd));
-  assert.equal(campaignContainedOperation(run, cwd), true);
+  const commandInput = (CommandLine: string) => ({
+    CommandLine, Cwd: cwd, Blocking: true, WaitMsBeforeAsync: 0, explanation: "Inspect the worktree",
+    toolSummary: "Repository inspection",
+  });
+  for (const [input, paths] of [["pwd", []], ["cat source.ts", [inside]]] as const) {
+    const run = await requestPermission("run_command", "execute", commandInput(input));
+    assert.equal(run.context?.operation?.filesystem?.cwd, cwd);
+    assert.deepEqual(run.context?.operation?.filesystem?.targets.map((target) => target.resolvedPath), paths);
+    assert.equal(campaignContainedOperation(run, cwd), true);
+  }
+  for (const input of ["cat source.ts && pwd", "node script.js", "git status"]) {
+    const run = await requestPermission("run_command", "execute", commandInput(input));
+    assert.deepEqual(run.context?.operation, { kind: "command", input, cwd });
+    assert.equal(campaignContainedOperation(run, cwd), false);
+  }
 
   for (const target of [outside, link]) {
     const request = await requestPermission("read_file", "read", { path: target });
@@ -671,19 +681,114 @@ test("opted-in Antigravity attests only bounded effects from the ACP permission 
   for (const [name, kind, input, permissionTool] of [
     ["unknown_tool", "read", { path: inside }, undefined],
     ["read_file", "read", { path: inside, TargetFile: outside }, undefined],
+    ["view_file", "read", { AbsolutePath: inside, TargetFile: outside }, undefined],
     ["read_file", "read", { path: inside, destination: outside }, undefined],
     ["read_file", "read", { path: "source.ts" }, undefined],
     ["write_file", "read", { path: inside }, undefined],
     ["read_file", "read", { path: inside }, { rawInput: null }],
     ["read_file", "read", { path: inside }, { locations: [{ path: outside }] }],
-    ["run_command", "execute", { CommandLine: command.input, Cwd: 1 }, undefined],
-    ["run_command", "execute", { CommandLine: command.input, Cwd: cwd, Extra: true }, undefined],
+    ["run_command", "execute", { ...commandInput("pwd"), Cwd: 1 }, undefined],
+    ["run_command", "execute", { ...commandInput("pwd"), Cwd: "." }, undefined],
+    ["run_command", "execute", { ...commandInput("pwd"), Blocking: "true" }, undefined],
+    ["run_command", "execute", { ...commandInput("pwd"), Extra: true }, undefined],
+    ["run_command", "execute", commandInput("pwd"), { locations: [{ path: inside }] }],
   ] as const) {
     const request = await requestPermission(name, kind, input, permissionTool);
     assert.equal(request.context?.operation, undefined, name);
   }
   const absentCwd = await requestPermission("run_command", "execute", { CommandLine: `cat ${inside}` });
   assert.equal(absentCwd.context?.operation?.filesystem, undefined);
+  assert.ok(seen.stderr.includes(`Antigravity permission ${absentCwd.requestId} lacks containment evidence: missing Cwd. ` +
+    "Cwd in permission frame: absent. Cwd in matched tool update: absent."));
+  for (const [key, value] of [["RunPersistent", true], ["RequestedTerminalID", "private-terminal-id"],
+    ["BypassSandbox", false]] as const) {
+    const request = await requestPermission("run_command", "execute", { ...commandInput("pwd"), [key]: value });
+    assert.equal(request.context?.operation, undefined, key);
+    assert.ok(seen.stderr.some((line) => line.startsWith(
+      `Antigravity permission ${request.requestId} lacks containment evidence: unsupported execution selector (${key}).`)));
+  }
+  const unexpected = await requestPermission("read_file", "read", { path: inside, "private-field-name": "private-field-value" });
+  assert.ok(seen.stderr.includes(
+    `Antigravity permission ${unexpected.requestId} lacks containment evidence: unexpected file argument.`));
+  assert.ok(seen.stderr.every((line) => !/private-(terminal-id|field-name|field-value)/u.test(line)));
+});
+
+test("Antigravity recovers a missing cwd only from consistent earlier updates for the active ACP call", {
+  skip: process.platform === "win32", timeout: 15_000,
+}, async () => {
+  signIn();
+  const cwd = realpathSync.native(mkdtempSync(join(root, "correlated-cwd-")));
+  const { driver, seen } = launchDriver(setup({ executable: { path: agy } }), PROVIDER, cwd, undefined,
+    { campaignOperationAttestation: true });
+  await driver.initialize();
+  await driver.newSession(cwd);
+  const partial = { CommandLine: "pwd", Blocking: true, explanation: "Inspect working directory" };
+  const full = { ...partial, Cwd: cwd };
+
+  async function request(priorUpdates: object[], input: object = partial) {
+    const from = seen.events.length;
+    const turn = driver.prompt(`Fixture permission ${JSON.stringify({ name: "run_command", kind: "execute", priorUpdates, input })}`);
+    const permission = await waitFor(() => seen.events.slice(from).find((event) => event.kind === "permission_request"));
+    assert.equal(permission.requestSource, "provider_tool");
+    assert.equal(driver.resolvePermission(permission.requestId, "deny"), true);
+    assert.equal(await turn, "end_turn");
+    return { ...permission, kind: "permission" as const };
+  }
+
+  for (const priorUpdates of [
+    [{ rawInput: full }],
+    [{ name: null, rawInput: full }],
+    [{ rawInput: partial }, { sessionUpdate: "tool_call_update", rawInput: full }],
+  ]) {
+    const permitted = await request(priorUpdates);
+    const operation = permitted.context?.operation;
+    assert.equal(operation?.kind, "command");
+    assert.equal(operation.cwdSource, "acp_tool_update");
+    assert.ok(campaignContainedOperation(permitted, cwd));
+    assert.ok(seen.stderr.includes(`Antigravity permission ${permitted.requestId} attested cwd from its matched tool update. ` +
+      "Cwd in permission frame: absent. Cwd in matched tool update: present."));
+  }
+
+  for (const input of [{ ...full, Cwd: root }, { ...full, Blocking: false }, { ...full, CommandLine: "cat file.txt" }]) {
+    const conflict = await request([{ rawInput: full }], input);
+    assert.equal(conflict.context?.operation, undefined);
+    assert.equal(conflict.context?.toolName, "run_command");
+    assert.ok(seen.stderr.some((line) => line.startsWith(
+      `Antigravity permission ${conflict.requestId} lacks containment evidence: permission frame disagrees`)));
+  }
+  const conflictingEarlierUpdates = await request([
+    { rawInput: full },
+    { sessionUpdate: "tool_call_update", rawInput: { Cwd: root } },
+  ], full);
+  assert.equal(conflictingEarlierUpdates.context?.operation, undefined);
+  assert.ok(seen.stderr.some((line) => line.startsWith(
+    `Antigravity permission ${conflictingEarlierUpdates.requestId} lacks containment evidence: prior tool update is unavailable or ambiguous`)));
+  const extraOmission = await request([{ rawInput: full }], { CommandLine: "pwd" });
+  assert.equal(extraOmission.context?.operation, undefined, "cwd recovery cannot fill other omitted arguments");
+  const { CommandLine: _command, ...withoutCommand } = full;
+  const missingCommand = await request([{ rawInput: full }], withoutCommand);
+  assert.equal(missingCommand.context?.operation, undefined, "a complete cwd cannot stand in for a missing command");
+  const unknown = await request([{ rawInput: { ...full, RunPersistent: true } }], { ...partial, RunPersistent: true });
+  assert.equal(unknown.context?.operation, undefined);
+  assert.ok(seen.stderr.some((line) => line.includes(
+    `Antigravity permission ${unknown.requestId} lacks containment evidence: unsupported execution selector (RunPersistent)`)));
+
+  for (const priorUpdates of [
+    [{ foreignSession: true, rawInput: full }],
+    [{ toolCallId: "different-tool", rawInput: full }],
+    [{ rawInput: full }, { sessionUpdate: "tool_call_update", rawInput: partial }],
+    [], // The fixture reuses call IDs across turns. Settled turns contribute no evidence.
+  ]) {
+    const unmatched = await request(priorUpdates);
+    assert.equal(unmatched.context?.operation?.filesystem, undefined);
+    assert.ok(seen.stderr.includes(`Antigravity permission ${unmatched.requestId} lacks containment evidence: missing Cwd. ` +
+      "Cwd in permission frame: absent. Cwd in matched tool update: absent."));
+  }
+  const saturated = Array.from({ length: 129 }, (_, index) => ({ toolCallId: `unrelated-${index}`, rawInput: full }));
+  const independent = await request(saturated, full);
+  assert.ok(campaignContainedOperation(independent, cwd), "the complete permission frame can stand on its own");
+  assert.equal(independent.context?.operation?.kind === "command" && independent.context.operation.cwdSource, undefined);
+  assert.equal((await request(saturated)).context?.operation, undefined, "a partial request still needs matching evidence");
 });
 
 test("Antigravity tool IDs deduplicate updates within a conversation and differ across conversations", async () => {

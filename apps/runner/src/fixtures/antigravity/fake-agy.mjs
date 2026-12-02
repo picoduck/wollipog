@@ -157,17 +157,27 @@ if (args[0] === "acp" && args[1] === "--login") {
   const runCommand = (sessionId, cwd, fixture = null) => {
     const toolCallId = "call_fixture_command";
     const title = fixture?.title ?? "touch fixture-command-ran";
-    const args = fixture?.input ?? { CommandLine: title, Cwd: cwd, WaitMsBeforeAsync: 5000, toolSummary: "Create a marker file" };
+    const args = fixture?.input ?? {
+      CommandLine: title, Cwd: cwd, Blocking: true, WaitMsBeforeAsync: 0,
+      explanation: "Create a marker file", toolSummary: "Create a marker file",
+    };
     const kind = fixture?.kind ?? "execute";
     const tool = { toolCallId, name: fixture?.name ?? "run_command", args, kind, title, rawInput: args };
-    update(sessionId, { sessionUpdate: "tool_call", ...tool, status: "in_progress" });
+    if (fixture?.priorUpdates) {
+      for (const { foreignSession, ...fields } of fixture.priorUpdates) {
+        update(foreignSession ? "foreign-fixture-session" : sessionId,
+          { sessionUpdate: "tool_call", ...tool, status: "pending", ...fields });
+      }
+    } else {
+      update(sessionId, { sessionUpdate: "tool_call", ...tool, status: "in_progress" });
+    }
     if (modes.has("auto_sandbox_denied") && config.mode === "auto" && kind === "execute") {
       const output = `Created At: 2026-11-23T12:00:00Z\nCompleted At: 2026-11-23T12:00:01Z\nCommand failed to run: fork/exec ${process.env.FAKE_AGY_EXECUTABLE}: operation not permitted.\n\nNo output from the command.`;
       update(sessionId, { sessionUpdate: "tool_call_update", toolCallId, status: "completed", rawOutput: { output },
         content: [{ type: "content", content: { type: "text", text: output } }] });
       return endTurn("end_turn");
     }
-    update(sessionId, { sessionUpdate: "tool_call_update", ...tool, status: "pending" });
+    if (!fixture?.priorUpdates) update(sessionId, { sessionUpdate: "tool_call_update", ...tool, status: "pending" });
     const permissionId = String(++permissionCounter);
     turn.permission = { id: permissionId, settle: (outcome) => {
       turn.permission = null;

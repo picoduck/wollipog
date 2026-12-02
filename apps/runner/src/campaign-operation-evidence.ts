@@ -162,6 +162,7 @@ function operationEvidence(toolName: string, operation: NonNullable<ApprovalCont
     if (cwd && PSEUDO_FILESYSTEM.test(cwd)) return concrete;
   }
   if (selectors.cwd && !cwd) return concrete;
+  if (!selectors.paths.length && (!cwd || campaignCredentialTarget(cwd))) return concrete;
   const targets: Array<{ path: string; resolvedPath: string; identity: string; credentialStore?: true }> = [];
   const allowMissing = concrete.kind === "file" && (antigravityFileOperationKind(toolName) === "edit" ||
     ["Write", "Edit", "MultiEdit", "applyPatch", "fileChange"].includes(toolName));
