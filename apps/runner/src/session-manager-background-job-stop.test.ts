@@ -748,7 +748,10 @@ test("a restored model stop gets its own continuation, not one already queued fo
       if (text === "watch CI and run the suite") {
         fake.live.set("monitor-1", { id: "monitor-1", launchType: "monitor", startedAt: Date.now() });
         fake.live.set("shell-2", { id: "shell-2", launchType: "shell", startedAt: Date.now() });
-        fake.report(provider);
+        fake.report(provider, [{
+          id: "early-shell", launchType: "shell", startedAt: Date.now(), status: "completed",
+          terminalAt: Date.now(), continuationRequired: false,
+        }]);
       } else if (text === "stop the monitor") {
         // The suite finishes during the stopping turn, and the model's stop then completes the
         // barrier, so the suite's continuation is queued before the turn fails.
@@ -777,6 +780,12 @@ test("a restored model stop gets its own continuation, not one already queued fo
     assert.ok(job("monitor-1")?.continuationId);
     assert.notEqual(job("monitor-1")?.continuationId, job("shell-2")?.continuationId,
       "delivery of the suite's continuation cannot count as delivery of the stop");
+    const continuations = () => fake.prompts.filter(prompt => prompt.text.startsWith(CONTINUATION_PREFIX));
+    await waitFor(() => continuations().length === 2, "the restored stop did not get its own continuation");
+    const [suitePrompt, restoredStopPrompt] = continuations();
+    assert.match(suitePrompt!.text, /"early-shell"/);
+    assert.doesNotMatch(restoredStopPrompt!.text, /"early-shell"/,
+      "the early result was already named in the first continuation");
   } finally {
     manager?.shutdownAll();
     rmSync(root, { recursive: true, force: true });

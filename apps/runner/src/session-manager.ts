@@ -24516,14 +24516,27 @@ export class SessionManager {
       const restarted = selected.some((job) => job.restartedAt !== undefined);
       // Name siblings that finished in the launching turn or were ended by Wollipog (#1778).
       const parents = new Set(selected.map((job) => job.parentTurnId));
+      const continuationId = selected[0]!.continuationId!;
       const endedSiblings = (meta.backgroundJobs ?? []).filter((job) => {
         if (jobIds.includes(job.id)) return false;
         if (restarted) return job.endedBy?.reason === "session_restart" && !job.assistantResultPersistedAt;
         if (!parents.has(job.parentTurnId)) return false;
-        return job.terminalInParentTurn === true || (!!job.endedBy && !job.assistantResultPersistedAt);
-      });
-      // Bound extra siblings separately so a full selection cannot crowd them out.
-      const resultSummary = [...selected, ...endedSiblings.slice(0, MAX_CONTINUATION_JOBS)]
+        if (job.endedBy && !job.assistantResultPersistedAt) return true;
+        return job.terminalInParentTurn === true &&
+          (job.terminalSummaryContinuationId === undefined || job.terminalSummaryContinuationId === continuationId);
+      }).slice(0, MAX_CONTINUATION_JOBS);
+      const newlyNamed = new Set(endedSiblings
+        .filter(job => job.terminalInParentTurn && job.terminalSummaryContinuationId === undefined)
+        .map(job => job.id));
+      if (newlyNamed.size > 0) {
+        // Pin these records to the first continuation that names them, including its retries.
+        const current = this.store.readMeta(sessionId) ?? meta;
+        this.store.patchMeta(sessionId, {
+          backgroundJobs: current.backgroundJobs?.map(job =>
+            newlyNamed.has(job.id) ? { ...job, terminalSummaryContinuationId: continuationId } : job),
+        });
+      }
+      const resultSummary = [...selected, ...endedSiblings]
         .filter((job) => job.terminalStatus && job.terminalObservedAt).map((job) => ({
         id: job.id,
         launchType: job.launchType,
