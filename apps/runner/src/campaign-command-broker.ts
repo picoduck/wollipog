@@ -17,9 +17,18 @@ function contained(root: string, path: string): boolean {
 // or ambient Git configuration. The worktree's registration files stay read-only.
 export function prepareCampaignCommand(input: CampaignCommandInput, isolation: BwrapSpawnIsolation) {
   const worktree = isolation.protectedWorktree;
-  if (process.platform !== "linux" || !process.getuid?.() || !worktree ||
-      isolation.command !== "/usr/bin/bwrap" || isolation.args.length !== 0 || isolation.wslAgentControl ||
-      !resolveTrustedExecutable(isolation.command)) throw new Error(REFUSAL);
+  if (process.platform !== "linux" || !process.getuid?.() || !worktree || isolation.wslAgentControl) {
+    throw new Error("The broker requires a protected native Linux worktree.");
+  }
+  // The provider resolver preserves the discovered spelling, which can be /bin/bwrap on
+  // merged-/usr systems. Prove both paths select the same trusted system binary and launch it
+  // by its fixed name, independent of the provider's PATH.
+  const executable = "/usr/bin/bwrap";
+  const trusted = resolveTrustedExecutable(executable);
+  const selected = resolveTrustedExecutable(isolation.command);
+  if (!trusted || selected?.target !== trusted.target || isolation.args.length !== 0) {
+    throw new Error("The selected runner launcher does not resolve to the trusted system bubblewrap.");
+  }
 
   const source = (path: string, directory: boolean) => {
     const info = lstatSync(path);
@@ -78,7 +87,7 @@ export function prepareCampaignCommand(input: CampaignCommandInput, isolation: B
     "--setenv", "GIT_CONFIG_KEY_2", "filter.lfs.clean", "--setenv", "GIT_CONFIG_VALUE_2", "false",
     "--remount-ro", "/",
     "--chdir", cwd, "--", "/bin/sh", "-c", input.command);
-  return { executable: isolation.command, args };
+  return { executable, args };
 }
 
 export async function runCampaignCommand(input: CampaignCommandInput, isolation: BwrapSpawnIsolation, signal?: AbortSignal): Promise<CampaignCommandResult> {
