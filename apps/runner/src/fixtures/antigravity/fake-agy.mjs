@@ -412,8 +412,13 @@ if (args[0] === "acp" && args[1] === "--login") {
         return createWorktree(sessionId);
       }
       if (/schedule fixture question/iu.test(text)) {
+        // Deliver the response and unsolicited request in the same pipe write. The client
+        // must settle the prompt first even when both frames arrive in one stdout chunk.
+        process.stdout.cork();
         endTurn("end_turn");
-        return askQuestion(sessionId, "form");
+        askQuestion(sessionId, "form");
+        process.stdout.uncork();
+        return;
       }
       const operation = /fixture worktree (read|edit|status|add|commit|push)/u.exec(text)?.[1] ??
         (/Wollipog relaunched this session in the worktree you switched to:|Continue the task in the current worktree/u.test(text)

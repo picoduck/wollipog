@@ -937,26 +937,23 @@ export class AcpClient {
       !this.delegatesAntigravityPermissions);
     this.antigravitySandboxDeniedInTurn = false;
     this.promptInFlight = true;
+    // Await the RPC promise directly. A deferred provider request arriving in the same stdout
+    // chunk as the response must run after this prompt settles. An async wrapper adds a hop.
+    const submit = (prompt: Array<Record<string, unknown>>) =>
+      this.peer.request<PromptResponse>("session/prompt", { sessionId: this.sessionId, prompt });
+    const promptFailure = (error: unknown) => {
+      if (!this.compatibility || this.transportClosed) return error;
+      return isAgentAuthRequiredError(error) ? this.signInRequired()
+        : this.compatibilityError("turn", errorMessage(error)) ?? error;
+    };
     try {
-      const submit = async (prompt: Array<Record<string, unknown>>): Promise<PromptResponse> => {
-        try {
-          return await this.peer.request("session/prompt", {
-            sessionId: this.sessionId,
-            prompt,
-          }) as PromptResponse;
-        } catch (error) {
-          if (!this.compatibility || this.transportClosed) throw error;
-          throw isAgentAuthRequiredError(error) ? this.signInRequired()
-            : this.compatibilityError("turn", errorMessage(error)) ?? error;
-        }
-      };
       let res: PromptResponse;
       try {
         res = await submit(content);
       } catch (error) {
         // Not accepted: the next ordinary prompt carries the handoff again.
         if (handoff) this.conversationHandoff = handoff;
-        throw error;
+        throw promptFailure(error);
       }
       // The agent answered this prompt, so it has the conversation so far. Recording that is the
       // runner's bookkeeping: a failure there never fails the accepted turn or re-sends the seed.
@@ -972,8 +969,12 @@ export class AcpClient {
       if (res.stopReason === "end_turn" && this.handoffQuiet && !this.streamedAgentResponse &&
           !this.promptCancelling && !this.closingSession && !this.disposed && !this.transportClosed) {
         this.handoffQuiet = false;
-        res = await submit([{ type: "text", text: "Continue the task in the current worktree. " +
-          "Start with a brief progress update, then proceed with the latest request." }]);
+        try {
+          res = await submit([{ type: "text", text: "Continue the task in the current worktree. " +
+            "Start with a brief progress update, then proceed with the latest request." }]);
+        } catch (error) {
+          throw promptFailure(error);
+        }
       }
       const stopReason = res.stopReason as StopReason;
       // ACP publishes response text only as chunks. Mirror the native streaming drivers' durable,
