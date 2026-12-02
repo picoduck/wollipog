@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   ARCHIVE_SESSION_PAGE_SIZE,
   archiveSessionPage,
+  decodeArchiveCursor,
   parseArchiveSessionPageQuery,
   type ArchiveSessionCandidate,
 } from "./archive-session-page.js";
@@ -31,6 +32,7 @@ test("large authorized catalogs return bounded, complete cursor pages", () => {
   assert.ok(!("error" in first));
   assert.equal(first.sessionIds.length, ARCHIVE_SESSION_PAGE_SIZE);
   assert.equal(first.hasMore, true);
+  assert.equal(first.totalCount, 125);
   assert.ok(first.nextCursor);
 
   const second = archiveSessionPage({ sessions, query: { cursor: first.nextCursor! } });
@@ -39,6 +41,7 @@ test("large authorized catalogs return bounded, complete cursor pages", () => {
   assert.ok(!("error" in third));
   assert.equal(third.sessionIds.length, 25);
   assert.equal(third.nextCursor, null);
+  assert.equal(third.totalCount, 125);
   assert.equal(new Set([...first.sessionIds, ...second.sessionIds, ...third.sessionIds]).size, 125);
 });
 
@@ -119,4 +122,30 @@ test("repeated query parameters fail closed before filter evaluation", () => {
     q: "one",
     archive: "archived",
   });
+  assert.deepEqual(parseArchiveSessionPageQuery({ sort: ["created_at", "archived_at"] }), {
+    error: "sort must be specified at most once",
+  });
+});
+
+test("version 2 binds sort and values, and a version 1 cursor is usable in created-date order", () => {
+  const sessions = Array.from({ length: 60 }, (_, index) => session(index, {
+    archivedAt: 1_500 + index, updatedAt: 2_000 + index,
+  }));
+  const first = archiveSessionPage({ sessions, query: { sort: "created_at" } });
+  assert.ok(!("error" in first) && first.nextCursor);
+  const cursor = decodeArchiveCursor(first.nextCursor);
+  assert.ok(cursor);
+  assert.equal(cursor.version, 2);
+  assert.equal(cursor.sort, "created_at");
+  assert.equal(cursor.anchorValue, sessions[0]!.createdAt);
+  assert.equal(cursor.afterValue, sessions[49]!.createdAt);
+  const legacy = Buffer.from(JSON.stringify({
+    version: 1, filterKey: cursor.filterKey,
+    anchorCreatedAt: cursor.anchorValue, anchorId: cursor.anchorId,
+    afterCreatedAt: cursor.afterValue, afterId: cursor.afterId,
+  })).toString("base64url");
+  const second = archiveSessionPage({ sessions, query: { sort: "created_at", cursor: legacy } });
+  assert.ok(!("error" in second));
+  assert.deepEqual(second.sessionIds, sessions.slice(50).map((item) => item.id));
+  assert.deepEqual(archiveSessionPage({ sessions, query: { cursor: legacy } }), { error: "cursor does not match sort" });
 });

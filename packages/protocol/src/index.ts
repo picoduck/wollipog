@@ -6940,6 +6940,23 @@ export interface ArchiveSessionMetadata {
   agent: string;
 }
 
+export const ARCHIVE_SESSION_SORTS = ["archived_at", "updated_at", "created_at"] as const;
+export const ARCHIVE_SESSION_PAGE_SIZE = 50;
+export type ArchiveSessionSort = typeof ARCHIVE_SESSION_SORTS[number];
+export const DEFAULT_ARCHIVE_SESSION_SORT: ArchiveSessionSort = "archived_at";
+
+export function isArchiveSessionSort(value: unknown): value is ArchiveSessionSort {
+  return ARCHIVE_SESSION_SORTS.some((sort) => sort === value);
+}
+
+type ArchiveSessionTimes = { archivedAt?: number; updatedAt?: number; createdAt: number };
+
+export function archiveSessionSortTime(session: ArchiveSessionTimes, sort: ArchiveSessionSort): number {
+  if (sort === "created_at") return session.createdAt;
+  const fallback = session.updatedAt ?? session.createdAt;
+  return sort === "archived_at" ? session.archivedAt ?? fallback : fallback;
+}
+
 /** Archived-history retention (#2777): bounds, in whole days after archiving. */
 export const ARCHIVED_HISTORY_RETENTION_LIMITS = { minDays: 7, maxDays: 3650, suggestedDays: 90 } as const;
 /** Turning retention on or shortening it takes effect only after this delay, so it can be undone. */

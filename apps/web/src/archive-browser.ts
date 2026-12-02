@@ -1,4 +1,7 @@
-import type { ArchiveSessionMetadata, SessionStatus, SessionView } from "@wollipog/protocol";
+import {
+  archiveSessionSortTime, DEFAULT_ARCHIVE_SESSION_SORT,
+  type ArchiveSessionMetadata, type ArchiveSessionSort, type SessionStatus, type SessionView,
+} from "@wollipog/protocol";
 import { sessionAgentLabel } from "./components/agent-options.js";
 import { statusMeta } from "./status-meta.js";
 
@@ -60,13 +63,24 @@ export function archiveSessionMetadata(
   };
 }
 
-export function stableArchiveOrder(left: SessionView, right: SessionView): number {
-  return right.updatedAt - left.updatedAt || left.id.localeCompare(right.id);
+const idEncoder = new TextEncoder();
+
+export function stableArchiveOrder(left: SessionView, right: SessionView, sort = DEFAULT_ARCHIVE_SESSION_SORT): number {
+  const byTime = archiveSessionSortTime(right, sort) - archiveSessionSortTime(left, sort);
+  if (byTime) return byTime;
+  // SQLite orders equal timestamps by the UTF-8 bytes of the session ID (BINARY collation).
+  const a = idEncoder.encode(left.id);
+  const b = idEncoder.encode(right.id);
+  for (let index = 0; index < Math.min(a.length, b.length); index++) {
+    if (a[index] !== b[index]) return a[index]! - b[index]!;
+  }
+  return a.length - b.length;
 }
 
 export function filterArchiveSessions(input: {
   sessions: Iterable<SessionView>;
   filters: ArchiveBrowserFilters;
+  sort?: ArchiveSessionSort;
   locationNames?: ReadonlyMap<string, string>;
   transcriptSessionIds?: ReadonlySet<string>;
 }): SessionView[] {
@@ -97,7 +111,7 @@ export function filterArchiveSessions(input: {
       session.archived ? "Archived" : "Not Archived",
     ].join("\n").toLocaleLowerCase();
     return localText.includes(query) || Boolean(input.transcriptSessionIds?.has(session.id));
-  }).sort(stableArchiveOrder);
+  }).sort((left, right) => stableArchiveOrder(left, right, input.sort));
 }
 
 /** Merge websocket upserts into the REST catalog without making ordering depend on arrival order.

@@ -9629,6 +9629,7 @@ test("archive page SQL bounds candidate materialization before cursor hydration"
   assert.ok(!("error" in firstCandidates));
   if ("error" in firstCandidates) throw new Error(firstCandidates.error);
   assert.equal(firstCandidates.sessions.length, 51, "SQLite returns one bounded page plus lookahead");
+  assert.equal(firstCandidates.totalCount, 60);
   const first = archiveSessionPage({ sessions: firstCandidates.sessions, query: {} });
   assert.ok(!("error" in first));
   if ("error" in first) throw new Error(first.error);
@@ -9640,12 +9641,80 @@ test("archive page SQL bounds candidate materialization before cursor hydration"
   assert.ok(!("error" in secondCandidates));
   if ("error" in secondCandidates) throw new Error(secondCandidates.error);
   assert.equal(secondCandidates.sessions.length, 10);
+  assert.equal(secondCandidates.totalCount, 60);
   const second = archiveSessionPage({ sessions: secondCandidates.sessions, query: secondQuery });
   assert.ok(!("error" in second));
   if ("error" in second) throw new Error(second.error);
   assert.equal(second.sessionIds.length, 10);
   assert.equal(second.hasMore, false);
   assert.equal(new Set([...first.sessionIds, ...second.sessionIds]).size, 60);
+});
+
+test("archive SQL counts matching rows within the principal and assistant project scopes", () => {
+  const db = withRunner();
+  const owner = localOwner();
+  const reader = { ...owner, userId: "reader", role: "viewer" as const, localBootstrap: false };
+  const first = db.createProject({ name: "First" });
+  const second = db.createProject({ name: "Second" });
+  for (const [id, projectId, status] of [
+    ["waiting", first.id, "input_required"],
+    ["resting", second.id, "idle"],
+    ["private", first.id, "input_required"],
+  ] as const) {
+    db.createSession(newSession({ id, projectId, title: "Shared search terms" }));
+    db.updateSessionStatus(id, status, 1_500);
+    db.setSessionArchived(id, true, 2_000);
+  }
+  db.setResourceScope({ resource: "session", resourceId: "private",
+    scope: { organizationId: owner.organizationId, owner: { kind: "user", userId: owner.userId } }, now: 2_100 });
+  const matches = (q: string, projectIds?: string[]) => {
+    const result = db.archiveSessionCandidatePageForPrincipal(reader, { q }, projectIds);
+    if ("error" in result) throw new Error(result.error);
+    assert.equal(result.totalCount, result.sessions.length);
+    return result.sessions.map((session) => session.id);
+  };
+  assert.deepEqual(matches("Awaiting Input"), ["waiting"]);
+  assert.deepEqual(matches("Input Required"), ["waiting"]);
+  assert.deepEqual(matches("Awaiting Prompt"), ["resting"]);
+  assert.deepEqual(matches("Idle"), ["resting"]);
+  assert.deepEqual(matches("shared search", [first.id]), ["waiting"]);
+  assert.deepEqual(matches("shared search", []), []);
+});
+
+test("each archive sort paginates in SQLite with an ID tie-break and a matching cursor", () => {
+  const db = withRunner();
+  const variants = [
+    { id: "by-created", created: 30, updated: 20, archived: 20 },
+    { id: "by-updated", created: 20, updated: 50, archived: 20 },
+    { id: "by-archived", created: 10, updated: 35, archived: 40 },
+    { id: "by-fallback", created: 5, updated: 30, archived: null },
+  ];
+  for (const id of [...variants.map((item) => item.id), ...Array.from({ length: 50 }, (_, i) => `tie-${String(i).padStart(2, "0")}`)]) {
+    db.createSession(newSession({ id }));
+    const value = variants.find((item) => item.id === id);
+    db.raw().prepare("UPDATE sessions SET archived=1, created_at=?, updated_at=?, archived_at=? WHERE id=?")
+      .run(value?.created ?? 1, value?.updated ?? 1, value ? value.archived : 1, id);
+  }
+  for (const [sort, expected] of [
+    ["archived_at", ["by-archived", "by-fallback", "by-created", "by-updated"]],
+    ["created_at", ["by-created", "by-updated", "by-archived", "by-fallback"]],
+    ["updated_at", ["by-updated", "by-archived", "by-fallback", "by-created"]],
+  ] as const) {
+    const query = { sort };
+    const first = db.archiveSessionCandidatePageForPrincipal(localOwner(), query);
+    if ("error" in first) throw new Error(first.error);
+    assert.equal(first.totalCount, 54);
+    assert.deepEqual(first.sessions.slice(0, 4).map((row) => row.id), expected);
+    const page = archiveSessionPage({ sessions: first.sessions, query });
+    assert.ok(!("error" in page) && page.nextCursor);
+    const second = db.archiveSessionCandidatePageForPrincipal(localOwner(), { sort, cursor: page.nextCursor });
+    if ("error" in second) throw new Error(second.error);
+    assert.equal(second.totalCount, 54);
+    assert.deepEqual(second.sessions.map((row) => row.id), ["tie-46", "tie-47", "tie-48", "tie-49"]);
+    const wrongSort = sort === "created_at" ? "archived_at" : "created_at";
+    assert.deepEqual(db.archiveSessionCandidatePageForPrincipal(localOwner(), { sort: wrongSort, cursor: page.nextCursor }),
+      { error: "cursor does not match sort" });
+  }
 });
 
 test("archive page SQL uses the canonical Codex App Server facet and filter", () => {

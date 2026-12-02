@@ -8,6 +8,7 @@ import type { ControlPlaneToUi, SessionCommandPermissions, SessionView, UiSnapsh
 import { api, ApiError, type ApiClient } from "../api.js";
 import { ApiProvider } from "../api-context.js";
 import { writeArchiveBrowse } from "../archive-browse-history.js";
+import { ARCHIVE_BROWSE_HISTORY_KEY } from "../history-position.js";
 import { deleteSessionMessage, stopArchivedSessionMessage } from "../session-confirmation-copy.js";
 import { viewPath, type View, type ViewNavigation } from "../navigation.js";
 import { StoreProvider } from "../store.js";
@@ -111,6 +112,7 @@ function archiveResponse(rows: SessionView[]): Awaited<ReturnType<ApiClient["arc
     }])),
     nextCursor: null,
     hasMore: false,
+    totalCount: rows.length,
     facets: {
       projects: [...new Set(rows.map((item) => item.projectName ?? "No Project"))].sort(),
       locations: [...new Set(rows.map((item) => item.workspaceName ?? "No Location"))].sort(),
@@ -182,6 +184,7 @@ async function mount(
         }])),
         nextCursor,
         hasMore: nextCursor !== null,
+        totalCount: ordered.length,
         facets: {
           projects: [...new Set(sessions.map((item) => item.projectName ?? "No Project"))].sort(),
           locations: [...new Set(sessions.map((item) => item.workspaceName ?? "No Location"))].sort(),
@@ -233,7 +236,8 @@ async function mount(
 }
 
 function button(container: HTMLElement, label: string): HTMLButtonElement {
-  const result = [...container.querySelectorAll("button")].find((candidate) => candidate.textContent?.trim() === label);
+  const result = [...container.querySelectorAll("button")]
+    .find((candidate) => (candidate.getAttribute("aria-label") ?? candidate.textContent?.trim()) === label);
   assert.ok(result, `${label} button exists`);
   return result;
 }
@@ -446,7 +450,7 @@ test("empty archives expose labelled choice filters and a screen-reader status",
   const fixture = await mount([]);
   assert.match(fixture.container.textContent ?? "", /No Archived Sessions/);
   assert.equal(fixture.container.querySelector('[role="status"]')?.textContent?.trim(), "0 sessions");
-  assert.ok(fixture.container.querySelector('input[aria-label="Search Titles and Transcripts"]'));
+  assert.ok(fixture.container.querySelector('input[aria-label="Search Sessions"]'));
   assert.ok(fixture.container.querySelector('[role="radiogroup"][aria-label="Show"]'));
   assertNoDomNode(fixture.container.querySelector('[aria-label="Archived Sessions Pagination"]'), "single-page archives have no pager");
   for (const expected of ["Project", "Location", "Agent", "Status"]) {
@@ -554,15 +558,23 @@ test("Filters applies choices immediately, includes searchable long facets, and 
   await fixture.unmount();
 });
 
-test("search input debounces to one request and preserves server row order", async () => {
+test("search input debounces to one request and applies the active sort to row order and time", async () => {
   const fixture = await mount([
-    session(1, { id: "older", title: "Older", createdAt: 1, updatedAt: 999 }),
-    session(2, { id: "newer", title: "Newer", createdAt: 2, updatedAt: 1 }),
+    session(1, { id: "older", title: "Older", createdAt: 1_000, updatedAt: 9_000, archivedAt: 6_000 }),
+    session(2, { id: "newer", title: "Newer", createdAt: 2_000, updatedAt: 7_000, archivedAt: 8_000 }),
   ]);
+  const rowTitles = () => [...fixture.container.querySelectorAll(".archive-item-heading a")].map((link) => link.textContent);
+  const firstTime = () => fixture.container.querySelector(".archive-item time")?.getAttribute("datetime");
+  assert.deepEqual(rowTitles(), ["Newer", "Older"]);
+  assert.equal(firstTime(), new Date(8_000).toISOString());
+  await act(async () => { fireDomEvent.click(button(fixture.container, "Sort: Recently Archived")); });
+  const lastActivity = [...fixture.container.querySelectorAll<HTMLElement>('[role="option"]')]
+    .find((option) => option.textContent === "Last Activity")!;
+  await act(async () => { fireDomEvent.click(lastActivity); });
+  assert.equal(fixture.archiveInputs.at(-1)?.sort, "updated_at");
+  assert.deepEqual(rowTitles(), ["Older", "Newer"]);
+  assert.equal(firstTime(), new Date(9_000).toISOString());
   const initialCalls = fixture.archivePageCalls();
-  const links = [...fixture.container.querySelectorAll<HTMLAnchorElement>(".archive-item-heading a")];
-  assert.deepEqual(links.map((link) => link.textContent), ["Newer", "Older"],
-    "the browser preserves the server's immutable createdAt cursor order");
   const input = fixture.container.querySelector<HTMLInputElement>('input[type="search"]')!;
   await act(async () => {
     for (const value of ["n", "ne", "new", "newe", "newer"]) {
@@ -970,7 +982,7 @@ test("Stop Session names the session by its one-line title and mentions queued m
 
 test("Stop Session for an unarchived session names Sessions as its destination (#3006)", async () => {
   writeArchiveBrowse({ filters: { query: "", project: "", location: "", agent: "", lifecycle: "all", archive: "all" },
-    page: 1, cursors: [null], scrollTop: 0, rowId: null });
+    sort: "archived_at", page: 1, cursors: [null], scrollTop: 0, rowId: null });
   const fixture = await mount([session(7, { title: "Active Work", status: "running", archived: false })], {}, { restoreBrowse: true });
   try {
     const body = await confirmationBody(fixture.container, "Stop Session…");
@@ -1704,7 +1716,8 @@ test("an empty archive stays offline through a reconnect retry instead of claimi
 test("history restore requests the stored page once without disclosing transcript search in the URL", async () => {
   const beforeUrl = domWindow.location.href;
   writeArchiveBrowse({ filters: { query: "private transcript words", project: "Wollipog", location: "Local Checkout",
-    agent: "Codex App Server", lifecycle: "completed", archive: "all" }, page: 2, cursors: [null, "50"], scrollTop: 120, rowId: "session-65" });
+    agent: "Codex App Server", lifecycle: "completed", archive: "all" }, sort: "updated_at",
+    page: 2, cursors: [null, "50"], scrollTop: 120, rowId: "session-65" });
   const fixture = await mount([], {}, { restoreBrowse: true });
   try {
     assert.equal(fixture.archiveInputs.length, 1);
@@ -1715,13 +1728,34 @@ test("history restore requests the stored page once without disclosing transcrip
     assert.equal(fixture.archiveInputs[0]?.agent, "Codex App Server");
     assert.equal(fixture.archiveInputs[0]?.lifecycle, "completed");
     assert.equal(fixture.archiveInputs[0]?.archive, "all");
+    assert.equal(fixture.archiveInputs[0]?.sort, "updated_at");
     assert.equal(domWindow.location.href, beforeUrl);
+  } finally { await fixture.unmount(); }
+});
+
+test("a legacy archive history entry with a version 1 cursor recovers under the new default sort", async () => {
+  domWindow.history.replaceState({ [ARCHIVE_BROWSE_HISTORY_KEY]: {
+    filters: { query: "", project: null, location: null, agent: null, lifecycle: "all", archive: "archived" },
+    page: 2, cursors: [null, "legacy-token"], scrollTop: 0, rowId: null,
+  } }, "");
+  const requests: Array<Parameters<ApiClient["archiveSessionPage"]>[0]> = [];
+  const fixture = await mount([], { archiveSessionPage: async (input) => {
+    requests.push(input);
+    if (input.cursor) throw new ApiError("cursor does not match sort", 400);
+    return archiveResponse([session(1)]);
+  } }, { restoreBrowse: true });
+  try {
+    assert.deepEqual(requests.map(({ cursor, sort }) => [cursor, sort]), [
+      ["legacy-token", "archived_at"], [undefined, "archived_at"],
+    ]);
+    assert.match(fixture.container.textContent!, /That page changed. Showing page 1\./);
   } finally { await fixture.unmount(); }
 });
 
 test("typing during a slow restore cancels its later focus rescue", async () => {
   writeArchiveBrowse({ filters: { query: "", project: null, location: null, agent: null,
-    lifecycle: "all", archive: "archived" }, page: 2, cursors: [null, "50"], scrollTop: 0, rowId: "session-1" });
+    lifecycle: "all", archive: "archived" }, sort: "archived_at",
+    page: 2, cursors: [null, "50"], scrollTop: 0, rowId: "session-1" });
   const pending: Array<(value: ReturnType<typeof archiveResponse>) => void> = [];
   const originalMatchMedia = domWindow.matchMedia.bind(domWindow);
   domWindow.matchMedia = ((query: string) => {

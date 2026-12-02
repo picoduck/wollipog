@@ -1,5 +1,8 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { isTerminal, type ArchiveSessionMetadata, type SessionView } from "@wollipog/protocol";
+import {
+  ARCHIVE_SESSION_PAGE_SIZE, archiveSessionSortTime, DEFAULT_ARCHIVE_SESSION_SORT, isTerminal,
+  type ArchiveSessionMetadata, type ArchiveSessionSort, type SessionView,
+} from "@wollipog/protocol";
 import { useApi } from "../api-context.js";
 import { ApiError } from "../api.js";
 import { readArchiveBrowse, writeArchiveBrowse } from "../archive-browse-history.js";
@@ -13,12 +16,14 @@ import {
   filterArchiveSessions,
   mergeArchiveSessionCatalog,
   SESSION_LIFECYCLE_STATES,
+  stableArchiveOrder,
   type ArchiveBrowserFilters,
 } from "../archive-browser.js";
 import { discardComposerDraft } from "../composer-drafts.js";
 import { historyPrunedTitle } from "../archived-history-retention.js";
 import { formatRecordedRelativeTime, formatRecordedTimestamp } from "../format.js";
 import { statusMeta } from "../status-meta.js";
+import { matchesShortcut, shortcutLayerActive } from "../shortcuts.js";
 import { useInstanceScope } from "../instance-scope.js";
 import { destination, viewPath } from "../navigation.js";
 import { removeFromInstanceKeySet, SESSION_PIN_KEY } from "../pins.js";
@@ -47,6 +52,11 @@ const DEFAULT_FILTERS: ArchiveBrowserFilters = {
   lifecycle: "all",
 };
 const FACET_VALUE_PREFIX = "facet:";
+const SORT_OPTIONS: ReadonlyArray<{ value: ArchiveSessionSort; label: string }> = [
+  { value: "archived_at", label: "Recently Archived" },
+  { value: "updated_at", label: "Last Activity" },
+  { value: "created_at", label: "Newest Created" },
+];
 
 function facetValue(value: string): string {
   return FACET_VALUE_PREFIX + encodeURIComponent(value);
@@ -148,13 +158,19 @@ export function ArchivedSessionsView({ restoreBrowse = false, initialSearch }: {
   const lastRowRef = useRef(restored?.rowId ?? null);
   const [pageChanged, setPageChanged] = useState(false);
   const [filters, setFilters] = useState(() => restored?.filters ?? { ...DEFAULT_FILTERS, query: initialSearch ?? "" });
+  const [sort, setSort] = useState(restored?.sort ?? DEFAULT_ARCHIVE_SESSION_SORT);
+  const [loadedSort, setLoadedSort] = useState(sort);
   const [queryInput, setQueryInput] = useState(() => restored?.filters.query ?? initialSearch ?? "");
   const [filtersOpen, setFiltersOpen] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
+  const focusResultQueryRef = useRef<string | null>(null);
   const filtersDoneRef = useRef<HTMLButtonElement>(null);
   const [page, setPage] = useState(restored?.page ?? 1);
   const [cursors, setCursors] = useState<Array<string | null>>(restored?.cursors ?? [null]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
+  // The server owns the total. Track the off-page portion so locally removed rows also
+  // disappear from the displayed count.
+  const [offPageCount, setOffPageCount] = useState<number | null>(null);
   const [facets, setFacets] = useState({ projects: [] as string[], locations: [] as string[], agents: [] as string[] });
   const [pageMetadata, setPageMetadata] = useState<Record<string, ArchiveSessionMetadata>>({});
   const [loading, setLoading] = useState(true);
@@ -173,7 +189,7 @@ export function ArchivedSessionsView({ restoreBrowse = false, initialSearch }: {
 
   const catalogRef = useRef(catalog);
   catalogRef.current = catalog;
-  const requestKey = JSON.stringify([filters, page, cursors[page - 1] ?? null]);
+  const requestKey = JSON.stringify([filters, sort, page, cursors[page - 1] ?? null]);
   const refreshCatalog = useCallback(async () => {
     const requestSequence = ++requestSequenceRef.current;
     const replacement = loadedKeyRef.current !== requestKey;
@@ -188,6 +204,7 @@ export function ArchivedSessionsView({ restoreBrowse = false, initialSearch }: {
         agent: filters.agent ?? undefined,
         archive: filters.archive,
         lifecycle: filters.lifecycle,
+        sort,
         q: filters.query.trim() || undefined,
       });
       if (requestSequence !== requestSequenceRef.current) return;
@@ -214,6 +231,10 @@ export function ArchivedSessionsView({ restoreBrowse = false, initialSearch }: {
         next.delete(sessionId);
       }
       setCatalog(next);
+      setLoadedSort(sort);
+      setOffPageCount(typeof response.totalCount === "number"
+        ? Math.max(0, response.totalCount - response.sessions.length)
+        : null);
       setTranscriptHits(new Map(Object.entries(response.snippets)));
       setPageMetadata(response.metadata);
       setNextCursor(response.nextCursor);
@@ -242,14 +263,14 @@ export function ArchivedSessionsView({ restoreBrowse = false, initialSearch }: {
     } finally {
       if (requestSequence === requestSequenceRef.current) setLoading(false);
     }
-  }, [api, cursors, filters, page, requestKey]);
+  }, [api, cursors, filters, page, requestKey, sort]);
   refreshCatalogRef.current = refreshCatalog;
 
   const saveBrowse = useCallback((rowId = lastRowRef.current) => {
     lastRowRef.current = rowId;
-    writeArchiveBrowse({ filters, page, cursors,
+    writeArchiveBrowse({ filters, sort, page, cursors,
       scrollTop: sectionRef.current?.closest(".main-body")?.scrollTop ?? 0, rowId });
-  }, [filters, page, cursors]);
+  }, [filters, sort, page, cursors]);
   useEffect(() => {
     if (!restorePositionRef.current) saveBrowse();
     const scroller = sectionRef.current?.closest(".main-body");
@@ -389,7 +410,8 @@ export function ArchivedSessionsView({ restoreBrowse = false, initialSearch }: {
     void refreshCatalog();
   }, [conn, loading, refreshCatalog]);
 
-  const pageSessions = useMemo(() => [...catalog.values()], [catalog]);
+  const pageSessions = useMemo(() => [...catalog.values()]
+    .sort((left, right) => stableArchiveOrder(left, right, loadedSort)), [catalog, loadedSort]);
   const hasActiveFilters = Boolean(queryInput.trim()) || filters.project !== null || filters.location !== null ||
     filters.agent !== null || filters.lifecycle !== "all" || filters.archive !== "archived";
   const offline = conn === "offline" || conn === "unauthorized" || (conn === "connecting" && hasBeenOnlineRef.current);
@@ -397,6 +419,28 @@ export function ArchivedSessionsView({ restoreBrowse = false, initialSearch }: {
   const replacing = loadedKey !== null && (loadedKey !== requestKey || queryInput !== filters.query);
   const pending = !error && (replacing || loading && (loadedKey === null || pageSessions.length === 0));
   const noMatches = !offline && !pending && !error && pageSessions.length === 0 && hasActiveFilters;
+  const focusFirstResult = useCallback(() => {
+    sectionRef.current?.querySelector<HTMLElement>("[data-archive-row]")?.focus();
+  }, []);
+  useEffect(() => {
+    if (pending || focusResultQueryRef.current === null) return;
+    const query = focusResultQueryRef.current;
+    focusResultQueryRef.current = null;
+    if (!offline && !error && query === queryInput && document.activeElement === searchRef.current) {
+      focusFirstResult();
+    }
+  }, [error, focusFirstResult, offline, pending, queryInput]);
+  useEffect(() => {
+    const focusSearch = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || !matchesShortcut(event, "focus-inbox-search") ||
+          shortcutLayerActive(document, false, event)) return;
+      event.preventDefault();
+      searchRef.current?.focus();
+    };
+    // Handle the local shortcut before App's window listener can navigate to Sessions.
+    document.addEventListener("keydown", focusSearch);
+    return () => document.removeEventListener("keydown", focusSearch);
+  }, []);
   useEffect(() => {
     setShowSkeleton(false);
     if (!pending || pageSessions.length > 0 || offline) return;
@@ -410,6 +454,19 @@ export function ArchivedSessionsView({ restoreBrowse = false, initialSearch }: {
     setFilters((current) => ({ ...current, [key]: value }));
     setPage(1);
     setCursors([null]);
+  };
+  const changeSort = (value: ArchiveSessionSort) => {
+    if (value === sort) return;
+    restorePositionRef.current = null;
+    setPageChanged(false);
+    setSort(value);
+    setPage(1);
+    setCursors([null]);
+  };
+  const editSearch = (value: string) => {
+    focusResultQueryRef.current = null;
+    restorePositionRef.current = null;
+    setQueryInput(value);
   };
 
   const appliedFilters = [
@@ -457,11 +514,23 @@ export function ArchivedSessionsView({ restoreBrowse = false, initialSearch }: {
         onChange={(value) => changeFilter("lifecycle", value)} />
     </div>
   </>;
+  const sortField = (toolbar: boolean) => (
+    <div className={toolbar ? "archive-sort" : "field"}>
+      <span className="field-label">Sort</span>
+      <Select label="Sort" value={sort} options={SORT_OPTIONS} onChange={changeSort} />
+    </div>
+  );
   const searchingStatus = "Searching…";
   const reconnectingStatus = "Reconnecting…";
+  const count = (offPageCount ?? 0) + pageSessions.length;
+  const firstResult = (page - 1) * ARCHIVE_SESSION_PAGE_SIZE + 1;
+  const lastResult = firstResult + pageSessions.length - 1;
+  const countLabel = `${count.toLocaleString()} session${count === 1 ? "" : "s"}`;
   const resultSummary = offline ? (pageSessions.length > 0 ? reconnectingStatus : "") : pending ? (pageSessions.length > 0 ? searchingStatus : "") : error ? ""
-    : page > 1 || nextCursor ? `Page ${page}`
-    : `${pageSessions.length} session${pageSessions.length === 1 ? "" : "s"}${filters.query.trim() ? ` ${pageSessions.length === 1 ? "matches" : "match"} “${filters.query.trim()}”` : ""}`;
+    : (page > 1 || nextCursor) && offPageCount === null ? `Page ${page}`
+    : (page > 1 || nextCursor) && pageSessions.length > 0
+      ? `${countLabel} · Showing ${firstResult.toLocaleString()}–${lastResult.toLocaleString()}`
+      : `${countLabel}${filters.query.trim() ? ` ${count === 1 ? "matches" : "match"} “${filters.query.trim()}”` : ""}`;
 
   const setBusy = (id: string, value: boolean) => {
     setBusyIds((current) => {
@@ -596,24 +665,43 @@ export function ArchivedSessionsView({ restoreBrowse = false, initialSearch }: {
   return (
     <section ref={sectionRef} className="page archive-view" aria-labelledby="page-title">
       <PageHeader title={destination("archived").name} description={destination("archived").description} />
-      <div className="toolbar">
-        <div className="archive-query">
-          <SearchIcon size={16} aria-hidden="true" />
-          <input ref={searchRef} type="search" aria-label="Search Titles and Transcripts" value={queryInput}
-            onChange={(event) => { restorePositionRef.current = null; setQueryInput(event.target.value); }} placeholder="Search titles and transcripts" />
-          {queryInput && !noMatches && <button type="button" className="icon-btn sm" aria-label="Clear Search"
-            onClick={() => { restorePositionRef.current = null; setQueryInput(""); searchRef.current?.focus(); }}><CloseIcon size={14} /></button>}
+      <div className="archive-tools">
+        <div className="toolbar">
+          <div className="archive-query">
+            <SearchIcon size={16} aria-hidden="true" />
+            <input ref={searchRef} type="search" aria-label="Search Sessions" aria-keyshortcuts="/" value={queryInput}
+              title="Searches session titles, IDs, metadata, and transcripts."
+              placeholder="Titles, IDs, metadata, transcripts"
+              onChange={(event) => editSearch(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.nativeEvent.isComposing) return;
+                if (event.key === "Escape" && queryInput) {
+                  event.preventDefault();
+                  editSearch("");
+                } else if (event.key === "Enter") {
+                  event.preventDefault();
+                  if (pending) focusResultQueryRef.current = queryInput;
+                  else if (!offline && !error) focusFirstResult();
+                }
+              }} />
+            <kbd aria-hidden="true">/</kbd>
+            {queryInput && <button type="button" className="icon-btn" aria-label="Clear Search" title="Clear Search"
+              onClick={() => { editSearch(""); searchRef.current?.focus(); }}><CloseIcon size={14} /></button>}
+          </div>
+          <div className="archive-show"><span className="field-label">Show</span>{showSegments}</div>
+          <div className="archive-sheet-trigger"><FilterButton applied={appliedFilters.length}
+            expanded={filtersOpen} onClick={() => setFiltersOpen(true)} /></div>
         </div>
-        <div className="archive-show"><span className="field-label">Show:</span>{showSegments}</div>
-        <div className="archive-desktop-facets">{filterFields(true)}</div>
-        <div className="archive-sheet-trigger"><FilterButton applied={appliedFilters.length}
-          expanded={filtersOpen} onClick={() => setFiltersOpen(true)} /></div>
+        <div className="toolbar archive-desktop-facets">
+          {filterFields(true)}
+          {sortField(true)}
+        </div>
       </div>
       {appliedFilters.length > 0 && <div className="chips" aria-label="Applied Filters">
         {appliedFilters.map(({ key, label, value }) => <button type="button" className="chip" key={key}
           aria-label={`Remove ${label}: ${value}`}
           onClick={() => { searchRef.current?.focus(); changeFilter(key, DEFAULT_FILTERS[key]); }}>
-          {label}: {value} <CloseIcon size={14} />
+          <span>{label}: {value}</span> <CloseIcon size={14} />
         </button>)}
         {!noMatches && <button type="button" className="btn ghost sm" onClick={clearFilters}>Clear Filters</button>}
       </div>}
@@ -623,6 +711,7 @@ export function ArchivedSessionsView({ restoreBrowse = false, initialSearch }: {
         <p role="status" aria-live="polite" aria-atomic="true">{resultSummary}</p>
         <div className="archive-sheet-show field"><span>Show</span>{showSegments}</div>
         {filterFields(false)}
+        {sortField(false)}
       </Modal>}
 
       <div role={filtersOpen ? undefined : "status"} aria-live={filtersOpen ? undefined : "polite"} aria-atomic="true">
@@ -659,12 +748,12 @@ export function ArchivedSessionsView({ restoreBrowse = false, initialSearch }: {
           variant={hasActiveFilters ? "no-results" : "empty"}
           pageLevel={!hasActiveFilters}
           live={false}
-          title={hasActiveFilters ? undefined : `No ${destination("archived").name}`}
+          title={hasActiveFilters ? "No Matches" : `No ${destination("archived").name}`}
+          headingLevel={2}
           icon={hasActiveFilters ? <SearchOffIcon /> : <ArchiveIcon />}
-          actions={hasActiveFilters ? <>
-            {queryInput.trim() && <button type="button" className="btn ghost sm" onClick={() => { restorePositionRef.current = null; setPageChanged(false); setQueryInput(""); searchRef.current?.focus(); }}>Clear Search</button>}
-            {appliedFilters.length > 0 && <button type="button" className="btn ghost sm" onClick={clearFilters}>Clear Filters</button>}
-          </> : <button type="button" className="btn sm" onClick={() => navigate({ name: "inbox" })}>Go to Sessions</button>}
+          actions={hasActiveFilters
+            ? (appliedFilters.length > 0 && <button type="button" className="btn ghost sm" onClick={clearFilters}>Clear Filters</button>)
+            : <button type="button" className="btn sm" onClick={() => navigate({ name: "inbox" })}>Go to Sessions</button>}
         >
           {hasActiveFilters
             ? `No archived sessions match${queryInput.trim() ? ` “${queryInput.trim()}”` : ""}${filters.project ? ` in ${filters.project}` : ""}${filters.location ? ` at ${filters.location}` : ""}${filters.agent ? ` with ${filters.agent}` : ""}${filters.lifecycle !== "all" ? ` with status ${canonicalLifecycleLabel(filters.lifecycle)}` : ""}${filters.archive !== "archived" ? ` in ${filters.archive === "all" ? "All" : "Not Archived"}` : ""}.`
@@ -675,7 +764,8 @@ export function ArchivedSessionsView({ restoreBrowse = false, initialSearch }: {
           {pageSessions.map((session) => {
             const metadata = pageMetadata[session.id] ?? archiveSessionMetadata(session, locationNames);
             const title = session.title || session.id;
-            const timestamp = formatRecordedTimestamp(session.createdAt);
+            const sortTime = archiveSessionSortTime(session, loadedSort);
+            const timestamp = formatRecordedTimestamp(sortTime);
             const snippet = transcriptHits.get(session.id);
             const target = { name: "session" as const, id: session.id };
             const openSession = () => { saveBrowse(session.id); loadSession(session); navigate(target); };
@@ -721,11 +811,11 @@ export function ArchivedSessionsView({ restoreBrowse = false, initialSearch }: {
                 {snippet && <div className="archive-item-snippet">Transcript: <HighlightedSnippet snippet={snippet} /></div>}
                 <div className="archive-item-meta">
                   <span className="archive-project" title={metadata.project === metadata.location ? metadata.project : `${metadata.project} › ${metadata.location}`}><ProjectsIcon size={14} /> <span>{metadata.project}{metadata.project !== metadata.location && ` › ${metadata.location}`}</span></span>
-                  <span className="archive-agent"><BotIcon size={14} />{metadata.agent}</span>
+                  <span className="archive-agent" title={metadata.agent}><BotIcon size={14} /><span>{metadata.agent}</span></span>
                   {prunedDetail && <span className="archive-history" role="img" aria-label="History Pruned" title={prunedDetail}><HistoryIcon size={14} /><span>History Pruned</span></span>}
                 </div>
               </div>
-              <time dateTime={timestamp?.dateTime} title={timestamp?.title}>{formatRecordedRelativeTime(session.createdAt)}</time>
+              <time dateTime={timestamp?.dateTime} title={timestamp?.title}>{formatRecordedRelativeTime(sortTime)}</time>
               <ArchiveRowActions sessionId={session.id} title={title} actions={actions} inline={stopFailed ? retry : restore} busy={busyIds.has(session.id)} />
             </div>;
           })}

@@ -1022,9 +1022,16 @@ A row of tools above the content they act on: search, filters, view switches and
 - `.filter-btn` (`FilterButton`) is the phone "Filters" button that opens the filter sheet (§15.1):
   a `.btn` that says "Filters", with `aria-haspopup="dialog"`. While any filter is applied it is
   `.is-set`, which gives it the `--control-outline` edge of a chosen control (§3.1), and it shows
-  the number applied. Archived Sessions also uses it in a main column narrower than 1100px.
+  the number applied.
   Desktop filter menu triggers use `.filter-btn` too: they keep their field name visible and
   take `.is-set` while applied; the accessible name and removable chip include the chosen value.
+- Archived Sessions stacks two `.toolbar` rows in its 960px page column. Search and the Show
+  segmented control share the first row. Facets start the second row and Sort sits at its trailing
+  edge. When the main column is narrower than 960px, the second row moves into the Filters sheet.
+  On phones the sheet also contains Show. The composite search matches titles, IDs, metadata and
+  transcripts. It shows a `/` keycap on fine pointers and keeps Clear Search visible whenever
+  there is text. Press `/` outside an editable field to focus search, Escape in the field to clear
+  it, or Enter to focus the first result.
 - Replaces `.agent-defaults-toolbar`, `.archive-toolbar`, `.board-toolbar`, `.connections-toolbar`
   with `.view-toolbar`, `.inbox-toolbar`, `.usage-toolbar-controls`, and Usage and Cost's API Usage
   card with its `.usage-desktop-controls` and `.usage-mobile-controls` (#3010).
@@ -3698,8 +3705,11 @@ so it is the Restart to Install Update confirmation (§13.1), never a banner or 
 - Archived Sessions uses a 960px list of two-line, 56px rows (§5.2), or 76px with a labelled,
   highlighted search snippet. Each row opens on click or Enter; its title is also a link.
   Project and Location form one fact, with Location omitted when equal to Project. One exception
-  badge follows the title, moving before the meta on phones. Time and the fixed action slot stay
-  trailing on desktop; phones keep only More Actions. It never folds table columns.
+  badge follows the title, moving before the meta on phones. Time and the action slot stay
+  trailing, with only More Actions on phones. The row timestamp and its full tooltip follow Sort
+  (Recently Archived, Last Activity, or Newest Created). Recently Archived falls back to last
+  activity or creation for sessions with no archive time. The list reports the matching total
+  and the visible range when paginated. Sort and search are restored from `history.state`.
 
 ---
 

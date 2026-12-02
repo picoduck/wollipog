@@ -62,79 +62,141 @@ for (const theme of ["light", "dark"]) {
   });
 }
 
-for (const width of [1440, 834, 390]) {
+test.describe("archive toolbar with long values on a touch phone", () => {
+  test.use({ viewport: { width: 390, height: 844 }, hasTouch: true });
   for (const theme of ["light", "dark"]) {
-    test(`archive toolbar at ${width}px in ${theme}`, async ({ page }) => {
-      await page.setViewportSize({ width, height: 900 });
-      await page.goto(`/archived-sessions-e2e.html?toolbar&theme=${theme}`);
-      await expect(page.locator(".archive-item")).toHaveCount(4);
-      await expect(page.getByRole("navigation", { name: "Archived Sessions Pagination" })).toHaveCount(0);
-      const toolbar = page.locator(".archive-view > .toolbar");
-      const initialWidth = await toolbar.evaluate((node) => node.getBoundingClientRect().width);
-      const compact = width < 1100;
-      const filters = page.getByRole("button", { name: /^Filters/ });
-      if (compact) {
-        await expect(filters).toBeVisible();
-        if (width === 390) {
-          await expect(page.getByRole("radiogroup", { name: "Show" })).toBeHidden();
-          const offset = await page.locator(".archive-item").first().evaluate((row) => row.getBoundingClientRect().top - row.closest(".main-body")!.getBoundingClientRect().top);
-          expect(offset).toBeLessThan(200);
+    test(`all applied filters fit with readable rows in ${theme}`, async ({ page }) => {
+      await page.goto(`/archived-sessions-e2e.html?stress&theme=${theme}`);
+      const filter = page.getByRole("button", { name: /^Filters/ });
+      await filter.tap();
+      const dialog = page.getByRole("dialog", { name: "Filters" });
+      await dialog.getByRole("radio", { name: "All", exact: true }).tap();
+      for (const [label, value] of [
+        ["Project", /^A long Project/],
+        ["Location", "Release Checkout"],
+        ["Agent", /^A long Agent/],
+        ["Status", "Completed"],
+      ] as const) {
+        await dialog.getByRole("button", { name: new RegExp(`^${label}:`) }).tap();
+        await page.getByRole("option", { name: value }).tap();
+      }
+      await dialog.getByRole("button", { name: "Done" }).tap();
+      await expect(page.locator(".chips .chip")).toHaveCount(5);
+      await expect(page.locator(".archive-item")).toHaveCount(50);
+      await page.getByRole("searchbox").fill("usage");
+      await expect(page.getByRole("button", { name: "Clear Search", exact: true })).toBeVisible();
+      await expect(page.locator(".archive-item").first().locator("mark")).toBeVisible();
+      expect(await page.locator(".main-body").evaluate((node) => node.scrollWidth - node.clientWidth)).toBe(0);
+      const chipBoxes = await page.locator(".chips button").evaluateAll((buttons) => buttons.map((button) => {
+        const rect = button.getBoundingClientRect();
+        const style = getComputedStyle(button);
+        const inset = parseFloat(getComputedStyle(button, "::after").left) + parseFloat(style.borderLeftWidth);
+        return { x: rect.x + inset, y: rect.y + inset, w: rect.width - 2 * inset, h: rect.height - 2 * inset };
+      }));
+      for (const [i, box] of chipBoxes.entries()) {
+        expect(Math.min(box.w, box.h)).toBeGreaterThanOrEqual(44);
+        for (const next of chipBoxes.slice(i + 1)) {
+          expect(Math.max(next.x - box.x - box.w, box.x - next.x - next.w, next.y - box.y - box.h)).toBeGreaterThanOrEqual(3.9);
         }
-        await filters.click();
-      } else {
-        expect(await page.locator(".archive-query").evaluate((node) => node.getBoundingClientRect().width)).toBeGreaterThanOrEqual(240);
-        expect(await toolbar.evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true);
       }
-      const scope = compact ? page.getByRole("dialog", { name: "Filters", exact: true }) : toolbar;
-      await scope.getByRole("button", { name: "Project: All Projects", exact: true }).click();
-      await expect(page.getByRole("combobox", { name: "Search Project Options" })).toBeVisible();
-      await page.getByRole("combobox", { name: "Search Project Options" }).fill("Wolli");
-      await page.getByRole("option", { name: "Wollipog", exact: true }).click();
-      await scope.getByRole("button", { name: "Status: Any Status", exact: true }).click();
-      await page.getByRole("option", { name: "Completed", exact: true }).click();
-      if (compact) {
-        await expect(scope.getByRole("status")).toHaveText("2 sessions");
-        await scope.getByRole("button", { name: "Done", exact: true }).click();
-        await expect(filters).toBeFocused();
-        await expect(filters).toHaveAccessibleName(/Filters\s*, 2 applied/);
-      }
-      await expect(page.locator(".chips")).toContainText("Project: Wollipog");
-      if (!compact) {
-        // Move off the controls so hover cannot masquerade as a chosen filter's edge.
-        await page.mouse.move(1400, 850);
-        const border = (name: string) => scope.getByRole("button", { name, exact: true })
-          .evaluate((node) => getComputedStyle(node).borderTopColor);
-        const unset = await border("Location: All Locations");
-        const chosen = await scope.evaluate((node) => {
-          const probe = document.createElement("span");
-          probe.style.color = "var(--control-outline)";
-          node.append(probe);
-          const color = getComputedStyle(probe).color;
-          probe.remove();
-          return color;
-        });
-        await expect.poll(() => border("Project: Wollipog")).toBe(chosen);
-        await expect.poll(() => border("Status: Completed")).toBe(chosen);
-        expect(await border("Project: Wollipog")).not.toBe(unset);
-        expect(await border("Status: Completed")).not.toBe(unset);
-        expect(await border("Agent: All Agents")).toBe(unset);
-      }
-      expect(await toolbar.evaluate((node) => node.getBoundingClientRect().width)).toBe(initialWidth);
-      await page.getByRole("searchbox").fill("UI");
-      await expect(page.locator(".archive-view > [role=status]")).toContainText("match “UI”");
-      await page.getByRole("button", { name: "Remove Project: Wollipog", exact: true }).click();
-      await expect(page.getByRole("button", { name: "Remove Status: Completed", exact: true })).toBeVisible();
-      await page.getByRole("button", { name: "Clear Filters", exact: true }).click();
-      await expect(page.getByRole("searchbox")).toHaveValue("UI");
-      await expect(page.locator(".chips")).toHaveCount(0);
-      await page.getByRole("button", { name: "Clear Search", exact: true }).click();
-      await expect(page.getByRole("searchbox")).toHaveValue("");
-      await expect(page.getByRole("searchbox")).toBeFocused();
-      await page.goto(`/archived-sessions-e2e.html?toolbar&paged&theme=${theme}`);
-      await expect(page.getByRole("button", { name: "Next", exact: true })).toBeEnabled();
-      await expect(page.getByRole("button", { name: "Previous", exact: true })).toBeDisabled();
-      await page.getByRole("button", { name: "Next", exact: true }).click();
-      await expect(page.getByRole("button", { name: "Previous", exact: true })).toBeEnabled();
     });
   }
+});
+
+for (const [width, height] of [[1440, 900], [1100, 800], [834, 1112], [390, 844]] as const) {
+  test.describe(`Archive toolbar at ${width}×${height}`, () => {
+    test.use({ viewport: { width, height }, hasTouch: width < 1000 });
+    for (const theme of ["light", "dark"]) {
+      test(`archive toolbar at ${width}px in ${theme}`, async ({ page }) => {
+        await page.goto(`/archived-sessions-e2e.html?toolbar&theme=${theme}`);
+        await expect(page.locator(".archive-item")).toHaveCount(4);
+        await expect(page.getByRole("navigation", { name: "Archived Sessions Pagination" })).toHaveCount(0);
+        const toolbar = page.locator(".archive-tools");
+        const initialWidth = await toolbar.evaluate((node) => node.getBoundingClientRect().width);
+        const compact = width < 1000;
+        const toolbarRows = toolbar.locator(".toolbar:visible");
+        await expect(toolbarRows).toHaveCount(compact ? 1 : 2);
+        expect(initialWidth).toBeLessThanOrEqual(960);
+        expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width);
+        const filters = page.getByRole("button", { name: /^Filters/ });
+        if (compact) {
+          await expect(filters).toBeVisible();
+          if (width === 390) {
+            await expect(page.getByRole("radiogroup", { name: "Show" })).toBeHidden();
+            const offset = await page.locator(".archive-item").first().evaluate((row) => row.getBoundingClientRect().top - row.closest(".main-body")!.getBoundingClientRect().top);
+            expect(offset).toBeLessThan(200);
+          }
+          await filters.click();
+        } else {
+          await expect(filters).toBeHidden();
+          expect(await page.locator(".archive-query").evaluate((node) => node.getBoundingClientRect().width)).toBeGreaterThanOrEqual(240);
+          expect(await toolbar.evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true);
+          const centers = await toolbarRows.evaluateAll((rows) => rows.map((row) =>
+            [...row.children].filter((child) => child.getClientRects().length).map((child) => {
+              const box = child.getBoundingClientRect();
+              return box.y + box.height / 2;
+            })));
+          expect(centers.every((row) => Math.max(...row) - Math.min(...row) <= 1)).toBe(true);
+        }
+        const scope = compact ? page.getByRole("dialog", { name: "Filters", exact: true }) : toolbar;
+        await scope.getByRole("button", { name: "Project: All Projects", exact: true }).click();
+        await expect(page.getByRole("combobox", { name: "Search Project Options" })).toBeVisible();
+        await page.getByRole("combobox", { name: "Search Project Options" }).fill("Wolli");
+        await page.getByRole("option", { name: "Wollipog", exact: true }).click();
+        await scope.getByRole("button", { name: "Status: Any Status", exact: true }).click();
+        await page.getByRole("option", { name: "Completed", exact: true }).click();
+        await scope.getByRole("button", { name: "Sort: Recently Archived" }).click();
+        for (const name of ["Recently Archived", "Last Activity", "Newest Created"]) {
+          await expect(page.getByRole("option", { name, exact: true })).toBeVisible();
+        }
+        await page.getByRole("option", { name: "Last Activity", exact: true }).click();
+        await expect(scope.getByRole("button", { name: "Sort: Last Activity" })).toBeVisible();
+        if (compact) {
+          await expect(scope.getByRole("status")).toHaveText("2 sessions");
+          await scope.getByRole("button", { name: "Done", exact: true }).click();
+          await expect(filters).toBeFocused();
+          await expect(filters).toHaveAccessibleName(/Filters\s*, 2 applied/);
+        }
+        await expect(page.locator(".chips")).toContainText("Project: Wollipog");
+        if (!compact) {
+          // Move off the controls so hover cannot masquerade as a chosen filter's edge.
+          await page.mouse.move(1400, 850);
+          const border = (name: string) => scope.getByRole("button", { name, exact: true })
+            .evaluate((node) => getComputedStyle(node).borderTopColor);
+          const unset = await border("Location: All Locations");
+          const chosen = await scope.evaluate((node) => {
+            const probe = document.createElement("span");
+            probe.style.color = "var(--control-outline)";
+            node.append(probe);
+            const color = getComputedStyle(probe).color;
+            probe.remove();
+            return color;
+          });
+          await expect.poll(() => border("Project: Wollipog")).toBe(chosen);
+          await expect.poll(() => border("Status: Completed")).toBe(chosen);
+          expect(await border("Project: Wollipog")).not.toBe(unset);
+          expect(await border("Status: Completed")).not.toBe(unset);
+          expect(await border("Agent: All Agents")).toBe(unset);
+        }
+        expect(await toolbar.evaluate((node) => node.getBoundingClientRect().width)).toBe(initialWidth);
+        await page.getByRole("searchbox").fill("UI");
+        await expect(page.locator(".archive-view > [role=status]")).toContainText("match “UI”");
+        await page.getByRole("button", { name: "Remove Project: Wollipog", exact: true }).click();
+        await expect(page.getByRole("button", { name: "Remove Status: Completed", exact: true })).toBeVisible();
+        await page.getByRole("button", { name: "Clear Filters", exact: true }).click();
+        await expect(page.getByRole("searchbox")).toHaveValue("UI");
+        await expect(page.locator(".chips")).toHaveCount(0);
+        await page.getByRole("button", { name: "Clear Search", exact: true }).click();
+        await expect(page.getByRole("searchbox")).toHaveValue("");
+        await expect(page.getByRole("searchbox")).toBeFocused();
+        await page.goto(`/archived-sessions-e2e.html?toolbar&paged&theme=${theme}`);
+        await expect(page.locator(".archive-view > [role=status]")).toHaveText("70 sessions · Showing 1–50");
+        await expect(page.getByRole("button", { name: "Next", exact: true })).toBeEnabled();
+        await expect(page.getByRole("button", { name: "Previous", exact: true })).toBeDisabled();
+        await page.getByRole("button", { name: "Next", exact: true }).click();
+        await expect(page.locator(".archive-view > [role=status]")).toHaveText("70 sessions · Showing 51–70");
+        await expect(page.getByRole("button", { name: "Previous", exact: true })).toBeEnabled();
+      });
+    }
+  });
 }

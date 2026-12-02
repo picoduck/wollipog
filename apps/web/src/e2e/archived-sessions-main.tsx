@@ -1,6 +1,7 @@
 import React from "react";
 import { createRoot } from "react-dom/client";
 import type { ControlPlaneToUi, SessionView } from "@wollipog/protocol";
+import { stableArchiveOrder } from "../archive-browser.js";
 import { api, ApiError, type ApiClient } from "../api.js";
 import { ApiProvider } from "../api-context.js";
 import type { ViewNavigation } from "../navigation.js";
@@ -23,18 +24,29 @@ const DAY = 86_400_000;
 const NOW = Date.UTC(2026, 9, 16, 12);
 
 function session(index: number, title: string, overrides: Partial<SessionView> = {}): SessionView {
+  const archivedAt = NOW - (index + 15) * DAY;
   return {
     id: `archived-${index}`, runnerId: "runner-1", workspaceId: "workspace-1", workspaceName: "wollipog",
     projectId: "project-1", projectName: "Wollipog", projectLocationId: null, agentId: "claude", agentName: "Claude Code",
     title, status: "completed", column: "done", useWorktree: false, worktreePath: null,
-    archived: true, archivedAt: NOW - (200 - index * 30) * DAY, createdAt: NOW - (210 - index * 30) * DAY,
-    updatedAt: NOW - (200 - index * 30) * DAY, lastEventAt: NOW - (200 - index * 30) * DAY, messageCount: 40, eventEpoch: 1,
+    archived: true, archivedAt, createdAt: archivedAt - 30 * DAY,
+    updatedAt: archivedAt, lastEventAt: archivedAt, messageCount: 40, eventEpoch: 1,
     preview: null, pendingApproval: null, driver: "claude-code", model: "claude-opus-5-5", effort: null, permissionMode: null,
     tokensIn: 0, tokensOut: 0, costUsd: 0, adopted: false, ...overrides,
   } as SessionView;
 }
 
-const sessions = params.has("browse") ? Array.from({ length: 70 }, (_, index) => session(index + 1, `Review Changelog ${index + 1}`)) : [
+const longProject = "A long Project name for the Archived Sessions layout stress fixture";
+const longAgent = "A long Agent name for the Archived Sessions layout stress fixture";
+const sessions = params.has("stress")
+  ? Array.from({ length: 70 }, (_, index) => session(index + 1,
+    index === 0
+      ? "Review the deployment checklist, status report, and release notes for all integrations ahead of the next quarterly planning cycle and handoff"
+      : `Review Changelog ${index + 1}`,
+    { projectName: longProject, agentName: longAgent, workspaceName: "Release Checkout" }))
+  : params.has("browse") || params.has("paged")
+    ? Array.from({ length: 70 }, (_, index) => session(index + 1, `Review Changelog ${index + 1}`))
+    : [
   session(1, "Migrate the Usage Dashboard to Daily Buckets",
     { historyPruned: { prunedAt: NOW - 20 * DAY, eventCount: 18_402, retentionDays: 90 } }),
   session(2, "Fix Flaky Checkpoint Restore Test",
@@ -48,6 +60,10 @@ const sessions = params.has("browse") ? Array.from({ length: 70 }, (_, index) =>
     session(6, "Review the Active Release", { archived: false, status: "running" }),
   ] : []),
 ];
+if (params.has("sort-order")) {
+  sessions[1]!.updatedAt = NOW;
+  sessions[2]!.createdAt = NOW - 20 * DAY;
+}
 
 class FixtureSocket implements UiSocket {
   readonly readyState = UI_SOCKET_OPEN;
@@ -122,21 +138,36 @@ const client = {
     if (scenario === "revalidation" && document.visibilityState === "visible" && refreshRequested) throw new Error("Refresh unavailable.");
     browse.requests++;
     if (browse.invalid && input.cursor) throw new ApiError("cursor is invalid", 400);
-    const matched = sessions.filter((item) => (input.archive === "all" || (input.archive === "unarchived" ? !item.archived : item.archived))
+    const matched = (scenario === "empty" || scenario === "no-matches" ? [] : sessions)
+      .filter((item) => (input.archive === "all" || (input.archive === "unarchived" ? !item.archived : item.archived))
       && (!input.q || scenario !== "replacement" || item.title.toLowerCase().includes(input.q.toLowerCase()))
-      && (!input.project || input.project === "Wollipog")
-      && (!input.location || input.location === "wollipog")
-      && (!input.agent || input.agent === "Claude Code")
+      && (!params.has("stress") || input.q !== "no matches")
+      && (!input.project || input.project === item.projectName)
+      && (!input.location || input.location === item.workspaceName)
+      && (!input.agent || input.agent === item.agentName)
       && (input.lifecycle === "all" || input.lifecycle === item.status)
-      && !(browse.deleted && item.id === "archived-65"));
-    return ({
-    sessions: scenario === "empty" || scenario === "no-matches" ? [] : params.has("browse") ? matched.slice(input.cursor ? 50 : 0, input.cursor ? 100 : 50) : matched,
-    snippets: input.q ? { "archived-1": "The ⟪UI⟫ now groups usage by day." } : {},
-    metadata: Object.fromEntries(sessions.map((item, index) => [item.id, { project: "Wollipog", location: index % 2 === 0 ? "Wollipog" : "Release Checkout", agent: "Claude Code" }])),
-    nextCursor: params.has("paged") && !input.cursor ? "page-2" : null,
-    hasMore: params.has("paged") && !input.cursor,
-    facets: { projects: ["Wollipog", ...(params.has("toolbar") ? Array.from({ length: 13 }, (_, i) => `Project ${i + 1}`) : [])], locations: ["wollipog"], agents: ["Claude Code"] },
-  }); },
+      && !(browse.deleted && item.id === "archived-65"))
+      .sort((left, right) => stableArchiveOrder(left, right, input.sort));
+    const offset = input.cursor ? 50 : 0;
+    const hasMore = matched.length > offset + 50;
+    return {
+      sessions: matched.slice(offset, offset + 50),
+      snippets: input.q ? { "archived-1": "The ⟪UI⟫ now groups usage by day." } : {},
+      metadata: Object.fromEntries(sessions.map((item, index) => [item.id, {
+        project: item.projectName!,
+        location: params.has("stress") || index % 2 !== 0 ? "Release Checkout" : "Wollipog",
+        agent: item.agentName!,
+      }])),
+      nextCursor: hasMore ? "page-2" : null,
+      hasMore,
+      totalCount: matched.length,
+      facets: {
+        projects: [params.has("stress") ? longProject : "Wollipog", ...(params.has("toolbar") ? Array.from({ length: 13 }, (_, i) => `Project ${i + 1}`) : [])],
+        locations: [params.has("stress") ? "Release Checkout" : "wollipog"],
+        agents: [params.has("stress") ? longAgent : "Claude Code"],
+      },
+    };
+  },
   stop: async (id: string) => ({ ...sessions.find((item) => item.id === id)!, status: "stopped" }),
   deleteSession: async () => { throw new Error("The server refused this deletion."); },
 } as unknown as ApiClient;
