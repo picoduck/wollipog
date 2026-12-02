@@ -1031,6 +1031,7 @@ test("tools/list returns the curated session and typed decision tools with schem
     [
       "run_campaign_command",
       "install_campaign_packages",
+      "run_campaign_forge",
       "request_location_switch",
       "get_location_switch",
       "execute_location_switch",
@@ -1101,6 +1102,19 @@ test("the offline package tool dispatches only a self-scoped fixed install", asy
   assert.deepEqual(resultJson(await callTool(deps, "install_campaign_packages")), response);
   assert.equal(calls[0]?.url, `${CP_URL}/api/sessions/${SELF_ID}/campaign-command`);
   assert.deepEqual(calls[0]?.body, { operation: "install_packages" });
+});
+
+test("the forge broker tool accepts only typed operations without caller-selected destinations", async () => {
+  const response = { outcome: "forge_completed", operation: "push", branch: "agent/s_child", headSha: "a".repeat(40) };
+  const { deps, calls } = makeDeps(() => ({ status: 200, body: response }));
+  for (const extra of [{ force: true }, { remote: "fork" }, { branch: "main" }, { repository: "outside/repo" }, { number: 7 }]) {
+    assert.equal((await callTool(deps, "run_campaign_forge", { operation: "push", ...extra })).isError, true);
+  }
+  assert.equal((await callTool(deps, "run_campaign_forge", { operation: "merge" })).isError, true);
+  assert.equal(calls.length, 0);
+  assert.deepEqual(resultJson(await callTool(deps, "run_campaign_forge", { operation: "push" })), response);
+  assert.equal(calls[0]?.url, `${CP_URL}/api/sessions/${SELF_ID}/campaign-command`);
+  assert.deepEqual(calls[0]?.body, { operation: "push" });
 });
 
 test("park_on_pull_request registers this session's own watch and tells it to end its turn (#4071)", async () => {

@@ -9,7 +9,9 @@ import { createHash, randomUUID } from "node:crypto";
 import { basename } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import {
+  CAMPAIGN_FORGE_OPERATIONS,
   campaignRepositoryLocation,
+  parseCampaignForge,
   DELEGATED_IMAGE_REVIEW_BRIEF_MAX_CHARS,
   DELEGATED_IMAGE_REVIEW_DEFECT_MAX_CHARS,
   DELEGATED_IMAGE_REVIEW_MAX_DEFECTS,
@@ -1659,6 +1661,23 @@ export const TOOLS: McpTool[] = [
         `/api/sessions/${encodeURIComponent(deps.selfSessionId)}/campaign-command`, { operation: "install_packages" }, 130_000);
       if (!result.ok) return errorResult(result.message);
       return result.data.outcome === "refused" ? errorResult(result.data.reason) : textResult(result.data);
+    },
+  },
+  {
+    name: "run_campaign_forge",
+    description: "Use the runner's GitHub login for the selected Full Control Antigravity worktree. Fetch the default and assigned branch into origin tracking refs, push only your assigned branch by fast-forward, or open, view, or check its own pull request. Supply title and body only when opening a pull request. The repository, branch, and PR are resolved by Wollipog.",
+    inputSchema: { type: "object", properties: {
+      operation: { type: "string", enum: [...CAMPAIGN_FORGE_OPERATIONS] },
+      title: { type: "string", maxLength: 256 },
+      body: { type: "string", maxLength: 16000 },
+    }, required: ["operation"], additionalProperties: false },
+    handler: async (args, deps) => {
+      const input = parseCampaignForge(args);
+      if (!input) return errorResult("Supply an operation and, only when opening a pull request, its title and body.");
+      const result = await cpFetch(deps, "POST",
+        `/api/sessions/${encodeURIComponent(deps.selfSessionId)}/campaign-command`, input, 130_000);
+      if (!result.ok) return errorResult(result.message);
+      return result.data.outcome === "forge_completed" ? textResult(result.data) : errorResult(result.data.reason);
     },
   },
   {

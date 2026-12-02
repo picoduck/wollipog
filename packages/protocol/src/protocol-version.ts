@@ -1605,6 +1605,8 @@ const PROTOCOL_VERSION_HISTORY: readonly number[] = [
   // 422: Install locked campaign packages offline from a worktree-scoped store (Refs #4973).
   422,
   // v423 slot
+  // 423: Broker GitHub operations pinned to a Full Control Antigravity child's repository and branch (Refs #4973).
+  423,
   // v424 slot
   // v425 slot
   // v426 slot

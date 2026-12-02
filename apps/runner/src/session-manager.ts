@@ -20,7 +20,8 @@ import { ciRerunResourceKey, releaseDecisionResourceKey, sameForgeMergeQueueFact
 import { githubMergeQueueFacts } from "./pull-request-queue.js";
 import { executeBranchDeletion, executeCiRerun, executeReleaseDecision, inspectCiRerunJob, executeTemporaryBranch, executeIssuePublication, executePullRequestEnqueue, observeIssuePublication, observePullRequestMerge, observePullRequestRetirement } from "./forge-decision-action.js";
 import { campaignPackageStore, runCampaignCommand } from "./campaign-command-broker.js";
-import { parseCampaignCommand, type CampaignCommandResultMessage, type RunCampaignCommandMessage } from "@wollipog/protocol";
+import { parseCampaignCommand, parseCampaignForge, type CampaignCommandResultMessage, type RunCampaignCommandMessage } from "@wollipog/protocol";
+import { runCampaignForge } from "./campaign-forge-broker.js";
 import { githubSlug } from "./git-ops.js";
 import { proveWorktreePatchDelivery, type CampaignDeliveredPullRequest, type WorktreePatchDeliveryResult } from "./worktree-patch-delivery.js";
 import { contextGlabRunner, type GlabRunner } from "./campaign-gitlab-status.js";
@@ -23133,44 +23134,70 @@ export class SessionManager {
     }
   }
 
-  async runConfinedCampaignCommand(message: RunCampaignCommandMessage): Promise<CampaignCommandResultMessage> {
+  async runConfinedCampaignCommand(message: RunCampaignCommandMessage,
+    options: { gh?: GhRunner; agentEnv?: (meta: SessionMeta) => Record<string, string> } = {},
+  ): Promise<CampaignCommandResultMessage> {
     const { requestId, sessionId, worktreePath } = message;
     const response = { type: "campaign_command_result" as const, requestId, sessionId };
     const refuse = (reason: string): CampaignCommandResultMessage => ({ ...response, result: { outcome: "refused", reason } });
     const input = parseCampaignCommand(message.input);
     const meta = this.store.readMeta(sessionId);
     const entry = this.active.get(sessionId);
-    if (!input || !meta?.antigravityFullControlChild || meta.context.kind !== "native" ||
+    const repository = message.repository;
+    const forge = typeof repository === "string" ? parseCampaignForge(message.input) : null;
+    if ((!input && !forge) || (input && repository !== undefined) || !meta?.antigravityFullControlChild || meta.context.kind !== "native" ||
         meta.worktreePath !== worktreePath || !entry?.providerReady || entry.cwd !== worktreePath ||
         (!entry.running && !entry.providerInitiatedTurnActive) || this.backgroundRecoveryHeld(meta) ||
         !runnerSupportsProtocol(this.controlPlaneProtocolVersion(), "campaignCommandBroker")) {
       return refuse("A current native Full Control Antigravity launch in the selected worktree is required.");
     }
-    if ("operation" in input && !runnerSupportsProtocol(this.controlPlaneProtocolVersion(), "campaignPackageInstall")) {
+    if (input && "operation" in input && !runnerSupportsProtocol(this.controlPlaneProtocolVersion(), "campaignPackageInstall")) {
       return refuse("The control plane does not support offline campaign package installation.");
+    }
+    if (forge && !runnerSupportsProtocol(this.controlPlaneProtocolVersion(), "campaignForgeBroker")) {
+      return refuse("The control plane does not support campaign forge operations.");
+    }
+    const selected = this.attributedWorktrees(meta).find((worktree) => worktree.path === worktreePath);
+    // A requested worktree can use a name that exists on the remote but was never fetched.
+    // The generated session branch has its own reserved name and a runner-recorded base.
+    if (forge && (!selected || selected.branch !== `agent/${sessionId}` || selected.source === "attached" ||
+        selected.branchPreexisted || !selected.baseCommit)) {
+      return refuse("Campaign forge operations require this session's generated branch and its recorded base.");
     }
     if (this.runningCampaignCommands.has(sessionId)) return refuse("A confined command is already running in this session.");
     const abort = new AbortController();
     this.runningCampaignCommands.set(sessionId, abort);
     try {
       const isolation = await this.resolveLaunchIsolation(meta, worktreePath);
-      const current = this.store.readMeta(sessionId);
-      if (abort.signal.aborted || this.active.get(sessionId) !== entry || !entry.providerReady ||
-          (!entry.running && !entry.providerInitiatedTurnActive) || current?.worktreePath !== worktreePath ||
-          this.backgroundRecoveryHeld(current) ||
+      const current = () => {
+        const latest = this.store.readMeta(sessionId);
+        const sameWorktree = !forge || latest && this.attributedWorktrees(latest).some((worktree) =>
+          worktree.id === selected?.id && worktree.path === worktreePath && worktree.branch === selected.branch &&
+          worktree.baseCommit === selected.baseCommit && worktree.source === selected.source && !worktree.branchPreexisted);
+        return !abort.signal.aborted && this.active.get(sessionId) === entry && entry.providerReady === true &&
+          (entry.running || entry.providerInitiatedTurnActive === true) && latest?.antigravityFullControlChild === true &&
+          latest.worktreePath === worktreePath &&
+          sameWorktree === true && !this.backgroundRecoveryHeld(latest);
+      };
+      if (!current() ||
           isolation?.backend !== "bwrap" || isolation.protectedWorktree?.path !== worktreePath) {
         return refuse("The runner could not prove confinement in the selected worktree.");
       }
       // Count execution even if a client invokes the MCP route without an ACP tool notification.
       // History records the operation and result, without retaining command text or output.
       const tool = { kind: "tool_call" as const, toolCallId: `campaign-command:${requestId}`,
-        title: "operation" in input ? "Install Locked Campaign Packages" : "Run Confined Campaign Command", toolKind: "execute" };
+        title: forge ? "Run Pinned Campaign Forge Operation" :
+          input && "operation" in input ? "Install Locked Campaign Packages" : "Run Confined Campaign Command", toolKind: "execute" };
       this.onDriverEvent(sessionId, { ...tool, status: "in_progress" });
-      const result = this.backgroundRecoveryHeld(current)
+      const result = !current()
         ? { outcome: "refused" as const, reason: "A runner guardrail paused the command before execution." }
-        : await runCampaignCommand(input, isolation, abort.signal);
+        : forge && repository && selected?.baseCommit
+          ? await runCampaignForge(forge, { repository, branch: selected.branch, baseCommit: selected.baseCommit, isolation, current },
+              options.gh ?? contextGhRunner(meta.context, "/", options.agentEnv?.(meta)), abort.signal)
+          : await runCampaignCommand(input!, isolation, abort.signal);
       if (this.active.get(sessionId) === entry) {
-        this.onDriverEvent(sessionId, { ...tool, status: result.outcome === "finished" && result.exitCode === 0 ? "completed" : "failed" });
+        const success = result.outcome === "forge_completed" || (result.outcome === "finished" && result.exitCode === 0);
+        this.onDriverEvent(sessionId, { ...tool, status: success ? "completed" : "failed" });
       }
       return { ...response, result };
     } catch {
