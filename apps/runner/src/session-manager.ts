@@ -11109,8 +11109,10 @@ export class SessionManager {
           server.name = `${launchPreparation.antigravityMcp.name}-${++suffix}`;
         }
         acpSessionContext = { ...acpSessionContext, mcpServers: [...servers, server] };
-        agentControlGuidance = `Use create_worktree from the ${server.name} MCP server to create a managed Wollipog worktree. ` +
-          "Follow the tool's nextStep before editing or running commands there.";
+        if (!worktree) {
+          agentControlGuidance = `When the task calls for a separate managed worktree, use create_worktree from the ${server.name} MCP server. ` +
+            "Follow the tool's nextStep before editing or running commands there.";
+        }
       }
       client = this.createDriver(
         meta.driver,

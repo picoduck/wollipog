@@ -242,7 +242,11 @@ async function antigravityWorktreeAutoScenario(simulateBoundary: boolean, restri
       readFileSync(join(state, "calls.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
     const prompts = calls.filter(({ method }) => method === "session/prompt");
     assert.deepEqual(prompts.map(({ activeMode }) => activeMode), restricted ? ["auto", "default", "default"] : ["auto", "auto"]);
+    assert.match(prompts[0]?.promptTexts?.join("\n") ?? "", /create_worktree from the wollipog MCP server/u);
     assert.match(prompts[1]?.promptTexts?.join("\n") ?? "", /Conversation so far:.*writableNow.*false/su);
+    assert.ok(prompts.slice(1).every(({ promptTexts }) =>
+      !promptTexts?.some((text) => text.includes("create_worktree from the wollipog MCP server"))),
+    "worktree creation guidance stops once the session is in the worktree");
     if (restricted) {
       assert.ok(events().some((event) => event.kind === "agent_message" && event.text === "completed"));
       assert.equal(events().some((event) => event.kind === "tool_call_update" && event.status === "failed"), false);
