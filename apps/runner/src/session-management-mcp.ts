@@ -1624,7 +1624,7 @@ async function repositoryAdditionCall(deps: McpDeps, method: "GET" | "POST", suf
 export const TOOLS: McpTool[] = [
   {
     name: "run_campaign_command",
-    description: "Run a local command in your protected Full Control Antigravity worktree, without provider or forge credentials. Use this for scripts, tests, and local Git. The runner refuses execution when it cannot confine the command.",
+    description: "Run a local command in your protected Full Control Antigravity worktree, without provider or forge credentials. Use this for scripts, tests, and local Git. Supply your assigned commit identity explicitly using Git's -c user.name and -c user.email. Host Git configuration and LFS are unavailable. The runner refuses execution when it cannot confine the command.",
     inputSchema: { type: "object", properties: {
       command: { type: "string", minLength: 1, maxLength: 8192 },
       directory: { type: "string", description: "Working directory relative to the selected worktree." },

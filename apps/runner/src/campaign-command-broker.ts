@@ -60,7 +60,7 @@ export function prepareCampaignCommand(input: CampaignCommandInput, isolation: B
   const node = source(realpathSync.native(process.execPath), false);
   if ([root, admin, objects, refs, logs, ...((isolation.writableBinds ?? []).map((bind) => bind.source))]
     .some((path) => contained(path, node))) throw new Error(REFUSAL);
-  args.push("--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--dir", "/command-home",
+  args.push("--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/command-home",
     "--ro-bind", node, "/command-runtime/node",
     "--bind", root, root);
   for (const path of [admin, objects, refs, logs]) args.push("--bind", source(path, true), path);
@@ -72,8 +72,11 @@ export function prepareCampaignCommand(input: CampaignCommandInput, isolation: B
   args.push("--setenv", "HOME", "/command-home", "--setenv", "TMPDIR", "/tmp",
     "--setenv", "PATH", "/command-runtime:/usr/bin:/bin", "--setenv", "LANG", "C.UTF-8",
     "--setenv", "GIT_CONFIG_NOSYSTEM", "1", "--setenv", "GIT_TERMINAL_PROMPT", "0",
-    "--setenv", "GIT_ALLOW_PROTOCOL", "", "--setenv", "GIT_CONFIG_COUNT", "1",
+    "--setenv", "GIT_ALLOW_PROTOCOL", "", "--setenv", "GIT_CONFIG_COUNT", "3",
     "--setenv", "GIT_CONFIG_KEY_0", "core.hooksPath", "--setenv", "GIT_CONFIG_VALUE_0", "/dev/null",
+    "--setenv", "GIT_CONFIG_KEY_1", "filter.lfs.required", "--setenv", "GIT_CONFIG_VALUE_1", "true",
+    "--setenv", "GIT_CONFIG_KEY_2", "filter.lfs.clean", "--setenv", "GIT_CONFIG_VALUE_2", "false",
+    "--remount-ro", "/",
     "--chdir", cwd, "--", "/bin/sh", "-c", input.command);
   return { executable: isolation.command, args };
 }

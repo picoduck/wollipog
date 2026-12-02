@@ -7,8 +7,8 @@ import { test } from "node:test";
 import { spawnSync } from "@wollipog/test-support/bounded-child-process";
 import { runCampaignCommand } from "./campaign-command-broker.js";
 import { setCampaignCredentialRoots } from "./campaign-operation-evidence.js";
+import { resolveExecutionIsolation } from "./execution-isolation.js";
 import { managedWorktreeGitWritableRoots, managedWorktreeReadOnlyPaths } from "./managed-worktree-sandbox.js";
-import type { BwrapSpawnIsolation } from "./spawn.js";
 
 const bwrap = "/usr/bin/bwrap";
 const namespaceUsable = process.platform === "linux" && spawnSync(bwrap, [
@@ -40,11 +40,15 @@ test("the local broker runs project code and Git without ambient credentials or 
   symlinkSync(secret, join(worktreePath, "credential-link"));
   symlinkSync(credentials, join(worktreePath, "outside"));
   const paths = [{ repoPath, worktreePath }];
-  const isolation: BwrapSpawnIsolation = { backend: "bwrap", network: "inherit", command: bwrap, args: [],
-    protectedWorktree: { parent: root, path: worktreePath, gitWritableRoots: managedWorktreeGitWritableRoots(worktreePath, paths) },
-    readOnlyBinds: managedWorktreeReadOnlyPaths(paths, true),
-    writableBinds: [{ source: credentials, target: credentials }],
-  };
+  const readOnlyPaths = managedWorktreeReadOnlyPaths(paths, true);
+  const isolation = await resolveExecutionIsolation({ mode: "bwrap", network: "inherit" }, { kind: "native" }, {}, {
+    driver: "acp", dataDir: join(root, "state"), env: {}, sessionId: "broker-test", cwd: worktreePath,
+    readOnlyPaths,
+    protectedWorktree: { path: worktreePath, gitWritableRoots: managedWorktreeGitWritableRoots(worktreePath, paths),
+      requiredReadOnlyPaths: readOnlyPaths },
+  });
+  assert.ok(isolation?.backend === "bwrap");
+  isolation.writableBinds = [{ source: credentials, target: credentials }];
   const listener = createServer((socket) => socket.end());
   await new Promise<void>((resolve) => listener.listen(0, "127.0.0.1", resolve));
   t.after(() => listener.close());
@@ -63,6 +67,9 @@ test("the local broker runs project code and Git without ambient credentials or 
     "node -e 'require(\"fs\").writeFileSync(\"local.txt\", \"local\")'",
     "git add local.txt",
     "git -c user.email=fixture@example.invalid -c user.name=Fixture commit -m confined",
+    "printf '*.bin filter=lfs\n' > .gitattributes",
+    "touch artifact.bin",
+    "! git add artifact.bin",
   ].join(" && ") }, isolation);
   assert.equal(result.outcome, "finished", JSON.stringify(result));
   assert.equal(result.exitCode, 0, result.output);
