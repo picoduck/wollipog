@@ -42,6 +42,11 @@ function buildServingApp(t: { after: (fn: () => void) => void }): { app: Fastify
   writeFileSync(join(root, "sw.js.br"), brotliCompressSync("self.oldWorker = true;"));
   writeFileSync(join(root, "sw.js.gz"), gzipSync("self.oldWorker = true;"));
   writeFileSync(join(root, "secret.txt"), "not a navigation target");
+  writeFileSync(join(root, ".env"), "PRIVATE_STATIC_FIXTURE");
+  mkdirSync(join(root, ".well-known"));
+  writeFileSync(join(root, ".well-known", "probe.json"), "PRIVATE_STATIC_FIXTURE");
+  writeFileSync(join(root, "assets", ".hidden.js"), "PRIVATE_STATIC_FIXTURE");
+  writeFileSync(join(root, "assets", ".hidden.js.br"), brotliCompressSync("PRIVATE_STATIC_FIXTURE"));
   // The PWA assets the web build now emits (public/ passthrough).
   writeFileSync(join(root, "manifest.webmanifest"), JSON.stringify({ name: "t", start_url: "/" }));
   writeFileSync(join(root, "sw.js"), "self.addEventListener('install', () => {});");
@@ -91,6 +96,8 @@ test("every app-shell route carries the same-origin marker", async (t) => {
   ]) {
     const res = await app.inject({ method: "GET", url });
     assert.ok(isShell(res), `${url} should render the shell`);
+    assert.equal(res.body, injectSameOriginMarker(INDEX));
+    assert.equal(res.headers["cache-control"], APP_SHELL_CACHE_CONTROL);
     assert.ok(res.body.includes("window.__WOLLIPOG_SAME_ORIGIN__=1"), `${url} must carry the marker`);
     assert.equal(res.headers["x-content-type-options"], "nosniff");
     const csp = String(res.headers["content-security-policy"]);
@@ -162,6 +169,17 @@ test("REGRESSION: an encoded token key on a client route is a redacted 404, not 
   assert.equal(res.statusCode, 404);
   assert.ok(!isShell(res));
   assert.ok(logged.some((u) => u.includes("<redacted>")) && !logged.some((u) => u.includes("SECRET")));
+});
+
+test("dotfiles in both static roots are refused, including precompressed assets", async (t) => {
+  const { app } = buildServingApp(t);
+  for (const url of ["/.env", "/.well-known/probe.json", "/assets/.hidden.js"]) {
+    const res = await app.inject({ method: "GET", url, headers: { "accept-encoding": "br, gzip" } });
+    assert.equal(res.statusCode, 404, `${url} must be refused`);
+    assert.equal(res.headers["content-encoding"], undefined);
+    assert.ok(!res.body.includes("PRIVATE_STATIC_FIXTURE"));
+    assert.ok(!isShell(res));
+  }
 });
 
 test("assets serve; a missing asset 404s instead of returning HTML", async (t) => {
@@ -248,6 +266,7 @@ test("hashed assets are served precompressed when accepted, and cached immutably
 
   // Chromium over plain HTTP (a phone on the LAN) advertises gzip but not brotli.
   const gz = await app.inject({ method: "GET", url, headers: { "accept-encoding": "gzip, deflate" } });
+  assert.equal(gz.statusCode, 200);
   assert.equal(gz.headers["content-encoding"], "gzip");
   assert.equal(gunzipSync(gz.rawPayload).toString(), ENTRY_JS);
   assert.equal(gz.headers["cache-control"], HASHED_ASSET_CACHE_CONTROL);
@@ -256,6 +275,7 @@ test("hashed assets are served precompressed when accepted, and cached immutably
   // The uncompressed fallback varies too, or a shared cache could hand it to a client that
   // accepts compression (or a compressed body to one that does not).
   const identity = await app.inject({ method: "GET", url, headers: { "accept-encoding": "identity" } });
+  assert.equal(identity.statusCode, 200);
   assert.equal(identity.headers["content-encoding"], undefined);
   assert.equal(identity.body, ENTRY_JS);
   assert.equal(identity.headers["cache-control"], HASHED_ASSET_CACHE_CONTROL);
