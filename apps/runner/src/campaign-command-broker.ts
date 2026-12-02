@@ -8,6 +8,12 @@ import type { BwrapSpawnIsolation } from "./spawn.js";
 
 const REFUSAL = "A confined command requires a protected native Linux worktree and a usable runner sandbox.";
 
+class CommandPreparationRefusal extends Error {}
+
+function refusePreparation(predicate: string): never {
+  throw new CommandPreparationRefusal(`${REFUSAL} Check: ${predicate}.`);
+}
+
 function contained(root: string, path: string): boolean {
   const rel = relative(root, path);
   return rel !== ".." && !rel.startsWith("../") && !isAbsolute(rel);
@@ -18,7 +24,7 @@ function contained(root: string, path: string): boolean {
 export function prepareCampaignCommand(input: CampaignCommandInput, isolation: BwrapSpawnIsolation) {
   const worktree = isolation.protectedWorktree;
   if (process.platform !== "linux" || !process.getuid?.() || !worktree || isolation.wslAgentControl) {
-    throw new Error("The broker requires a protected native Linux worktree.");
+    refusePreparation("protected_native_linux_worktree");
   }
   // The provider resolver preserves the discovered spelling, which can be /bin/bwrap on
   // merged-/usr systems. Prove both paths select the same trusted system binary and launch it
@@ -27,48 +33,53 @@ export function prepareCampaignCommand(input: CampaignCommandInput, isolation: B
   const trusted = resolveTrustedExecutable(executable);
   const selected = resolveTrustedExecutable(isolation.command);
   if (!trusted || selected?.target !== trusted.target || isolation.args.length !== 0) {
-    throw new Error("The selected runner launcher does not resolve to the trusted system bubblewrap.");
+    refusePreparation("trusted_system_bubblewrap");
   }
 
   const source = (path: string, directory: boolean) => {
     const info = lstatSync(path);
-    if (!isAbsolute(path) || realpathSync.native(path) !== path ||
-        (directory ? !info.isDirectory() || mountPointsWithin(path)?.length !== 0 : !info.isFile() || info.nlink !== 1) ||
-        campaignCredentialMount(path)) throw new Error(REFUSAL);
+    if (!isAbsolute(path) || realpathSync.native(path) !== path) refusePreparation("canonical_mount_source");
+    if (directory ? !info.isDirectory() || mountPointsWithin(path)?.length !== 0 : !info.isFile() || info.nlink !== 1) {
+      refusePreparation("unaliased_mount_source");
+    }
+    if (campaignCredentialMount(path)) refusePreparation("credential_free_mount_source");
     return path;
   };
   const root = source(worktree.path, true);
   const cwd = realpathSync.native(join(root, input.directory ?? "."));
   const [admin, objects, refs, logs] = worktree.gitWritableRoots;
   if (!contained(root, cwd) || !lstatSync(cwd).isDirectory() || !admin || !objects || !refs || !logs ||
-      !isolation.readOnlyBinds?.includes(join(root, ".git"))) throw new Error(REFUSAL);
+      !isolation.readOnlyBinds?.includes(join(root, ".git"))) refusePreparation("protected_worktree_layout");
   const common = dirname(objects);
   if (objects !== join(common, "objects") || refs !== join(common, "refs") || logs !== join(common, "logs")) {
-    throw new Error(REFUSAL);
+    refusePreparation("git_admin_layout");
   }
 
   if ([root, admin, common].some((path) =>
     ["/usr", "/bin", "/lib", "/lib64", "/etc", "/proc", "/dev", "/command-home", "/command-runtime"]
-      .some((reserved) => contained(reserved, path) || contained(path, reserved)))) throw new Error(REFUSAL);
+      .some((reserved) => contained(reserved, path) || contained(path, reserved)))) refusePreparation("disjoint_runtime_and_worktree");
   // Local shell execution cannot expose inherited network to package scripts or Git. A separate
   // typed operation may use network only within the runner's policy and its operation's scope.
   const args = ["--die-with-parent", "--new-session", "--unshare-all", "--unshare-user", "--unshare-net", "--disable-userns",
     "--cap-drop", "ALL", "--clearenv", "--info-fd", "3"];
-  const runtime = ["/usr/bin", "/usr/lib", "/usr/lib64", "/usr/share/git-core", "/usr/share/nodejs", "/bin", "/lib", "/lib64"];
+  // Git's local commands use /usr/lib/git-core. The broker mounts its exact Node executable,
+  // so distro Node packages and Git templates under /usr/share are unnecessary.
+  const runtime = ["/usr/bin", "/usr/lib", "/usr/lib64", "/bin", "/lib", "/lib64"];
   for (const path of runtime) {
     if (!lstatSync(path, { throwIfNoEntry: false })) continue;
     const actual = realpathSync.native(path);
     const info = lstatSync(actual);
-    if (info.uid !== 0 || (info.mode & 0o022) !== 0) throw new Error(REFUSAL);
+    if (info.uid !== 0) refusePreparation(`root_owned_runtime(${path})`);
+    if ((info.mode & 0o022) !== 0) refusePreparation(`non_owner_readonly_runtime(${path})`);
     if (actual === path) args.push("--ro-bind", source(actual, true), path);
     else if (runtime.includes(actual)) args.push("--symlink", actual, path);
-    else throw new Error(REFUSAL);
+    else refusePreparation(`approved_runtime_alias(${path})`);
   }
   // Reuse the exact Node already executing this runner. Never mount its installation or HOME.
   // A provider-writable executable cannot serve as the workspace's trusted entry point.
   const node = source(realpathSync.native(process.execPath), false);
   if ([root, admin, objects, refs, logs, ...((isolation.writableBinds ?? []).map((bind) => bind.source))]
-    .some((path) => contained(path, node))) throw new Error(REFUSAL);
+    .some((path) => contained(path, node))) refusePreparation("node_outside_provider_writable_roots");
   args.push("--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/command-home",
     "--ro-bind", node, "/command-runtime/node",
     "--bind", root, root);
@@ -128,7 +139,8 @@ export async function runCampaignCommand(input: CampaignCommandInput, isolation:
         resolve({ outcome: "finished", exitCode, signal, output: Buffer.concat(buffers).toString("utf8"), truncated });
       });
     });
-  } catch {
-    return { outcome: "refused", reason: REFUSAL };
+  } catch (error) {
+    return { outcome: "refused", reason: error instanceof CommandPreparationRefusal
+      ? error.message : `${REFUSAL} Check: mount_metadata_available.` };
   }
 }
