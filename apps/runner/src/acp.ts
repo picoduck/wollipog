@@ -90,6 +90,7 @@ import {
 import { materializeAcpMcpServers } from "./acp-session-context.js";
 import { antigravityAppArmorFix } from "./antigravity-apparmor.js";
 import { antigravityWorktreeAutoAllows, ANTIGRAVITY_WORKTREE_AUTO_NOTICE } from "./antigravity-worktree-auto.js";
+import { AntigravityCommandCorrelation } from "./antigravity-command-correlation.js";
 import { antigravityPermissionContext } from "./antigravity-tool-operation.js";
 import {
   assertClaudeAgentAcpOrchestratorIdentity,
@@ -156,6 +157,7 @@ export class AcpClient {
   private readonly offersFormElicitation: boolean;
   /** Raw ACP identities for this turn. A false entry cannot be promoted or reused. */
   private readonly antigravityQuestionCalls = new Map<string, boolean>();
+  private readonly antigravityCommandCorrelation = new AntigravityCommandCorrelation();
   private readonly delegatesAntigravityPermissions: boolean;
   private promptCancelling = false;
   private closingSession = false;
@@ -430,6 +432,7 @@ export class AcpClient {
   async newSession(cwd: string): Promise<string> {
     this.sessionCwd = cwd;
     this.antigravityQuestionCalls.clear();
+    this.antigravityCommandCorrelation.clear();
     this.antigravityWorktreeAutoSelected = false;
     if (this.sessionId) this.terminals.releaseSession(this.sessionId);
     this.terminalEventOutput.clear();
@@ -466,6 +469,7 @@ export class AcpClient {
   async resumeSession(sessionId: string, cwd: string): Promise<string> {
     this.sessionCwd = cwd;
     this.antigravityQuestionCalls.clear();
+    this.antigravityCommandCorrelation.clear();
     this.antigravityWorktreeAutoSelected = false;
     // The caller supplies the durable ACP id, so establish the notification boundary before the
     // request. Agents may publish same-session state immediately around the resume/load response.
@@ -1034,6 +1038,7 @@ export class AcpClient {
 
   private cancelElicitations(): void {
     this.antigravityQuestionCalls.clear();
+    this.antigravityCommandCorrelation.clear();
     for (const [requestId, { reply }] of this.pendingElicitations) {
       this.pendingElicitations.delete(requestId);
       reply({ action: "cancel" });
@@ -1319,6 +1324,7 @@ export class AcpClient {
         const toolCallId = this.transcriptToolCallId(params.sessionId, u.toolCallId ?? "tool");
         const status = u.status ?? "pending";
         if (!this.promptInFlight) this.noteProviderTurnUpdate("tool_call", { id: toolCallId, status });
+        this.observeAntigravityCommandUpdate(u);
         if (this.delegatesAntigravityPermissions && !this.promptCancelling && !this.providerTurnCancelling &&
             (this.promptInFlight || this.providerTurnId !== null) &&
             typeof u.toolCallId === "string" && u.toolCallId.length > 0 && u.toolCallId.length <= 256 &&
@@ -1346,6 +1352,7 @@ export class AcpClient {
           this.antigravitySandboxDeniedInTurn = true;
         }
         if (!this.promptInFlight) this.noteProviderTurnUpdate("tool_call_update", { id: toolCallId, status: u.status });
+        this.observeAntigravityCommandUpdate(u);
         if (this.antigravityQuestionCalls.has(u.toolCallId) &&
             ((u.status != null && u.status !== "pending" && u.status !== "in_progress") ||
               ("name" in u && u.name != null && u.name !== "ask_question"))) {
@@ -1411,6 +1418,13 @@ export class AcpClient {
     // ACP IDs are unique within a conversation. A worktree relaunch or restart can start another
     // conversation in the same Wollipog session, whose tool budget spans both conversations.
     return createHash("sha256").update(JSON.stringify([sessionId, toolCallId])).digest("hex");
+  }
+
+  private observeAntigravityCommandUpdate(tool: Record<string, unknown>): void {
+    if (this.delegatesAntigravityPermissions && !this.promptCancelling && !this.providerTurnCancelling &&
+        (this.promptInFlight || this.providerTurnId !== null)) {
+      this.antigravityCommandCorrelation.observe(tool);
+    }
   }
 
   private replayPendingSessionState(sessionId: string): void {
@@ -1520,11 +1534,8 @@ export class AcpClient {
       this.providerTurnLastWasMessage = false;
       this.refreshProviderTurnSettleTimer();
     }
-    // The permission payload is already correlated to a tool call by ACP. Do not combine a
-    // partial payload with title text or cached updates that might describe another effect.
     const attestationRoot = this.delegatesAntigravityPermissions ? this.sessionCwd : undefined;
-    const context = attestationRoot ? antigravityPermissionContext(params.toolCall, attestationRoot,
-      (reason) => this.ev.onStderr(`Antigravity permission ${requestId} lacks containment evidence: ${reason}.`)) : undefined;
+    const context = attestationRoot ? this.attestAntigravityPermission(params.toolCall, attestationRoot, requestId) : undefined;
     this.ev.onEvent({
       kind: "permission_request",
       requestId,
@@ -1534,6 +1545,25 @@ export class AcpClient {
       ...(context ? { context } : {}),
     });
     return result;
+  }
+
+  private attestAntigravityPermission(toolCall: unknown, root: string, requestId: string) {
+    const { tool, cwdFromUpdate, diagnostic, refusal } = this.antigravityCommandCorrelation.permission(toolCall);
+    const suffix = diagnostic ? ` ${diagnostic}` : "";
+    const reportDrop = (reason: string) =>
+      this.ev.onStderr(`Antigravity permission ${requestId} lacks containment evidence: ${reason}.${suffix}`);
+    if (refusal) {
+      reportDrop(refusal);
+      return undefined;
+    }
+    const context = antigravityPermissionContext(tool, root, reportDrop);
+    const operation = context?.operation;
+    if (diagnostic && operation?.kind === "command" && operation.filesystem?.containment) {
+      if (cwdFromUpdate) operation.cwdSource = "acp_tool_update";
+      const source = cwdFromUpdate ? "matched tool update" : "permission frame";
+      this.ev.onStderr(`Antigravity permission ${requestId} attested cwd from its ${source}.${suffix}`);
+    }
+    return context;
   }
 
   private handleElicitation(params: unknown, reply: (response: CreateElicitationResponse) => void): void {
