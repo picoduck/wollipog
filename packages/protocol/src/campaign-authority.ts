@@ -289,13 +289,17 @@ export function campaignResolvedOperationTargets(request: PendingApproval): stri
   const operation = request.context?.operation;
   const selectors = campaignCodeOperationTargets(request.context?.toolName, operation);
   const evidence = operation?.filesystem;
-  if (!selectors || !selectors.paths.length || !evidence || !Array.isArray(evidence.targets) ||
+  if (!selectors || !evidence || !Array.isArray(evidence.targets) ||
       evidence.targets.length !== selectors.paths.length) return null;
   // `jump/..` resolves after the symlink before it; a lexical reading would name another file.
   const parentSegment = (path: string | undefined) => Boolean(path?.split(/[\\/]+/u).includes(".."));
   if (selectors.paths.some(parentSegment) || parentSegment(selectors.cwd)) return null;
   const normalize = (value: string | undefined) => value?.replaceAll("\\", "/").replace(/\/+$/u, "");
   const absolute = (path: string) => path.startsWith("/") || /^[a-z]:[\\/]/iu.test(path);
+  // A cwd-only operation still needs positive evidence of its canonical working directory.
+  if (!selectors.paths.length) {
+    return selectors.cwd && absolute(selectors.cwd) && typeof evidence.cwd === "string" && absolute(evidence.cwd) ? [] : null;
+  }
   if (selectors.paths.some((path) => !absolute(path)) &&
       (!selectors.cwd || !evidence.cwd || normalize(selectors.cwd) !== normalize(evidence.cwd))) return null;
   const resolved = selectors.paths.map((path, index) => {
@@ -356,6 +360,9 @@ export function campaignCodeOperationTargets(toolName: string | undefined, opera
   if (toolName === "run_command" && (!operation.cwd || /[^\S \t]|[\x00-\x08\x0e-\x1f\x7f]/u.test(command))) return null;
   const words = command.trim().split(/\s+/u);
   if (words.length > 32) return null;
+  if (toolName === "run_command" && words.length === 1 && words[0] === "pwd") {
+    return { cwd: operation.cwd, paths: [] };
+  }
   // Git inspection can execute repository-configured helpers (including clean filters even
   // with external diff/textconv disabled). Command flags alone do not prove bounded effects.
   if (words[0] === "cat") return words.length > 1 ? { cwd: operation.cwd, paths: words.slice(1) } : null;
@@ -437,7 +444,11 @@ function protectedRequestClass(request: PendingApproval, verifiedCodeOperation: 
   // A benign-looking path can still resolve into a credential store, for example through a
   // repository symlink. The runner-resolved targets decide, not the name the command used.
   const operation = request.context?.operation;
-  if ((operation?.kind === "file" && protectedPath.test(operation.path)) || (operation?.kind === "command" && protectedPath.test(operation.input)) ||
+  // For an operation that prints only its cwd, the cwd itself is a protected-path subject.
+  const credentialsInPwd = operation?.kind === "command" && request.context?.toolName === "run_command" &&
+    operation.input.trim() === "pwd" && [operation.cwd, operation.filesystem?.cwd].some((cwd) => cwd && protectedPath.test(cwd));
+  if (credentialsInPwd || (operation?.kind === "file" && protectedPath.test(operation.path)) ||
+      (operation?.kind === "command" && protectedPath.test(operation.input)) ||
       operation?.filesystem?.targets?.some((target) => target.credentialStore === true ||
         protectedPath.test(target.path) || protectedPath.test(target.resolvedPath))) return "secrets_and_sign_in";
   // Envelope facts apply to every request kind, so no form can carry access or a grant past them.

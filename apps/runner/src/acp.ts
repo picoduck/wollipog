@@ -1523,7 +1523,8 @@ export class AcpClient {
     // The permission payload is already correlated to a tool call by ACP. Do not combine a
     // partial payload with title text or cached updates that might describe another effect.
     const attestationRoot = this.delegatesAntigravityPermissions ? this.sessionCwd : undefined;
-    const context = attestationRoot ? antigravityPermissionContext(params.toolCall, attestationRoot) : undefined;
+    const context = attestationRoot ? antigravityPermissionContext(params.toolCall, attestationRoot,
+      (reason) => this.ev.onStderr(`Antigravity permission ${requestId} lacks containment evidence: ${reason}.`)) : undefined;
     this.ev.onEvent({
       kind: "permission_request",
       requestId,

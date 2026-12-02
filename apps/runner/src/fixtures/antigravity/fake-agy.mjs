@@ -157,7 +157,10 @@ if (args[0] === "acp" && args[1] === "--login") {
   const runCommand = (sessionId, cwd, fixture = null) => {
     const toolCallId = "call_fixture_command";
     const title = fixture?.title ?? "touch fixture-command-ran";
-    const args = fixture?.input ?? { CommandLine: title, Cwd: cwd, WaitMsBeforeAsync: 5000, toolSummary: "Create a marker file" };
+    const args = fixture?.input ?? {
+      CommandLine: title, Cwd: cwd, Blocking: true, WaitMsBeforeAsync: 0,
+      explanation: "Create a marker file", toolSummary: "Create a marker file",
+    };
     const kind = fixture?.kind ?? "execute";
     const tool = { toolCallId, name: fixture?.name ?? "run_command", args, kind, title, rawInput: args };
     update(sessionId, { sessionUpdate: "tool_call", ...tool, status: "in_progress" });

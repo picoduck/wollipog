@@ -120,6 +120,26 @@ test("Antigravity commands use the Bash authority classes", () => {
   unresolved(evaluate({ ...tool, context: { toolName: "unknown_tool" } }), "unverified_tool_effects");
 });
 
+test("Antigravity pwd is decidable only with an attested working directory", () => {
+  const operation = { kind: "command" as const, input: "pwd", cwd: "/repo",
+    filesystem: { cwd: "/repo", targets: [], containment } };
+  const request = (changes: Partial<typeof operation> = {}) =>
+    ({ ...tool, context: { toolName: "run_command", operation: { ...operation, ...changes } } });
+  assert.equal(evaluate(request()).reason, "authorized_operation");
+  for (const input of ["pwd -L", "pwd && pwd", "/bin/pwd"]) {
+    unresolved(evaluate(request({ input })), "script_execution_without_bounded_effect_proof", input);
+  }
+  for (const filesystem of [
+    { ...operation.filesystem, cwd: "" },
+    { ...operation.filesystem, cwd: "/outside" },
+  ]) {
+    assert.equal(evaluate(request({ filesystem })).reason, "unresolved_effects");
+  }
+  declined(evaluate(request({
+    cwd: "/repo/.gemini", filesystem: { ...operation.filesystem, cwd: "/repo/.gemini" },
+  })), "secrets_and_sign_in");
+});
+
 test("Gemini and Antigravity provider paths are protected even inside the worktree", () => {
   for (const path of ["/repo/.gemini/antigravity-cli/state.json", "/repo/.gemini/other-provider/state.json"]) {
     const request: PendingApproval = { ...tool, context: { toolName: "view_file", operation: {
