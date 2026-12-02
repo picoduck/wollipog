@@ -216,7 +216,7 @@ test("a phone keeps the Archived Sessions table's own rows, with the project on 
   const row = page.locator(".archive-item").first();
   await expect(row.locator(".archive-item-meta")).toBeVisible();
   await expect(row.locator(".archive-project")).toBeVisible();
-  await expect(row.locator("time")).toBeHidden();
+  await expect(row.locator("time")).toBeVisible();
 });
 
 test.describe("Archived Sessions rows across compact and desktop widths", () => {
