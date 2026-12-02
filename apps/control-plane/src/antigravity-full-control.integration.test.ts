@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,6 +9,7 @@ import {
   ANTIGRAVITY_AGENT_ID, DEFAULT_ORCHESTRATOR_DEFAULTS, DEFAULT_REVIEW_SETTINGS, HUMAN_ONLY_PARENT_CONTROL_POLICY,
   PROTOCOL_VERSION, RUNNER_CAPABILITY_MIN_PROTOCOL, type AgentDefinition, type ControlPlaneToRunner, type RunnerMetadata, type SessionConfig,
 } from "@wollipog/protocol";
+import { execFileSync } from "@wollipog/test-support/bounded-child-process";
 import { AcpDriver } from "../../runner/src/drivers/acp-driver.js";
 import { SessionManager } from "../../runner/src/session-manager.js";
 import { SessionStore } from "../../runner/src/session-store.js";

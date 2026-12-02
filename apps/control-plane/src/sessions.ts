@@ -12658,7 +12658,7 @@ export class SessionsService {
     }
     if (!runnerSupportsProtocol(runner.protocolVersion, "antigravityCampaignBrokerAdmission")) {
       return { ready: false, reason: runnerCapabilityRequirementError(runner.protocolVersion, "antigravityCampaignBrokerAdmission",
-        "the Google Antigravity Full Control command broker").error };
+        "the Google Antigravity command broker").error };
     }
     const brokerRefusal = this.antigravityBrokerHostRefusal(runner);
     if (brokerRefusal) return { ready: false, reason: brokerRefusal };

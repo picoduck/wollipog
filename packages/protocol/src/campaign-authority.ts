@@ -822,7 +822,7 @@ export function campaignAuthorityPreflight(control: CampaignControl | undefined,
   }
   if (driver === "acp" && antigravityChild) {
     return runnerSupportsProtocol(protocolVersion, "antigravityCampaignBrokerAdmission") ? { supported: true }
-      : olderRunner(runnerCapabilityRequirementError(protocolVersion, "antigravityCampaignBrokerAdmission", "the Google Antigravity Full Control command broker"));
+      : olderRunner(runnerCapabilityRequirementError(protocolVersion, "antigravityCampaignBrokerAdmission", "the Google Antigravity command broker"));
   }
   const authorityFloor = control.boundary.issueAuthority ? "fullControlIssueAuthority" : "fullControlAuthority";
   if (driver === "acp") return { supported: false, reason: "Full Control supports ACP only for a runner-discovered native Google Antigravity worker. Choose that worker or use Custom." };
