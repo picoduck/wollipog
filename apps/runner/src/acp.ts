@@ -88,6 +88,7 @@ import {
   type AcpCompatibility,
 } from "./acp-compatibility.js";
 import { materializeAcpMcpServers } from "./acp-session-context.js";
+import { AGENT_CONTROL_RELAY_KEY_ENV } from "./agent-control-relay.js";
 import { antigravityAppArmorFix, antigravityAppArmorRestrictsUserNamespaces } from "./antigravity-apparmor.js";
 import { antigravityWorktreeAutoAllows, ANTIGRAVITY_WORKTREE_AUTO_NOTICE } from "./antigravity-worktree-auto.js";
 import { AntigravityCommandCorrelation } from "./antigravity-command-correlation.js";
@@ -294,8 +295,9 @@ export class AcpClient {
     this.sessionContext = opts.sessionContext;
     const env = compatibleAcpEnvironment(opts.env, launch.compatibility);
     this.mcpEnvironment = { ...process.env, ...env };
-    for (const name of opts.scrubInheritedEnv ?? []) {
-      if (!(name in env)) delete this.mcpEnvironment[name];
+    if (launch.compatibility?.profile === "antigravity") {
+      delete this.mcpEnvironment[AGENT_CONTROL_RELAY_KEY_ENV];
+      delete this.mcpEnvironment.WOLLIPOG_TOKEN;
     }
     const context = opts.context ?? { kind: "native" as const };
     this.filesystem = new AcpFilesystemService(opts.cwd, context);
@@ -322,10 +324,10 @@ export class AcpClient {
       if (!acpStderrMirrored(this.compatibility)) {
         // agy's stderr can contain account data. Recognize its MCP failure diagnostic while
         // emitting only runner-authored text. Never copy the provider's failure detail.
-        if (!reportedWollipogMcpFailure && this.compatibility?.profile === "antigravity" &&
-            this.sessionContext?.mcpServers?.some((server) => server.type === "stdio" &&
-              /^wollipog(?:-\d+)?$/u.test(server.name) && server.args?.includes("--agent-control-mcp")) &&
-            /MCP server "?wollipog(?:-\d+)?"? failed:/iu.test(t)) {
+        const failure = /MCP server "?(wollipog(?:-\d+)?)"? failed:/iu.exec(t);
+        if (!reportedWollipogMcpFailure && this.compatibility?.profile === "antigravity" && failure &&
+            this.sessionContext?.mcpServers?.some((server) => server.name === failure[1] &&
+              server.type === "stdio" && server.args?.includes("--agent-control-mcp"))) {
           reportedWollipogMcpFailure = true;
           this.ev.onStderr("Google Antigravity reported that it could not start the Wollipog MCP server. Wollipog session tools may be unavailable.");
         }

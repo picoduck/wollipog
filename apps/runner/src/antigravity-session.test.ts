@@ -518,15 +518,18 @@ test("Antigravity applies the saved effort after switching to its saved startup 
   assert.deepEqual(seen.state.at(-1)?.capabilities.effortLevels, ["quick", "adaptive"]);
 });
 
-test("Antigravity starts and resumes with stdio MCP when configured remote transports are unsupported", async () => {
+test("Antigravity starts and resumes with stdio MCP when configured remote transports are unsupported", async (t) => {
   signIn();
+  process.env.GOOGLE_CLOUD_FIXTURE_MCP_PROJECT = "operator-configured-mcp-project";
+  t.after(() => { delete process.env.GOOGLE_CLOUD_FIXTURE_MCP_PROJECT; });
   const cwd = mkdtempSync(join(root, "worktree-"));
   const view = setup({ executable: { path: agy } });
   const sessionContext = resolveAcpSessionContext({
     runner: [
       { type: "http", name: "remote-docs", url: "https://docs.example/mcp",
         headers: { Authorization: { fromEnv: "UNSET_ANTIGRAVITY_TEST_MCP_TOKEN" } } },
-      { type: "stdio", name: "local-tools", command: process.execPath },
+      { type: "stdio", name: "local-tools", command: process.execPath,
+        env: { PROJECT: { fromEnv: "GOOGLE_CLOUD_FIXTURE_MCP_PROJECT" } } },
     ],
     workspace: [{ type: "sse", name: "activity", url: "https://activity.example/events" }],
   });
@@ -640,10 +643,16 @@ test("Antigravity reports a Wollipog MCP startup failure with provider details w
   signIn();
   process.env.FAKE_AGY_MODE = "mcp_start_failure";
   const { driver, seen } = launchDriver(setup({ executable: { path: agy } }), PROVIDER, root, undefined, {
-    sessionContext: { mcpServers: [{ type: "stdio", name: "wollipog", command: process.execPath, args: ["--agent-control-mcp"] }] },
+    sessionContext: { mcpServers: [
+      { type: "stdio", name: "wollipog", command: process.execPath },
+      { type: "stdio", name: "wollipog-2", command: process.execPath, args: ["--agent-control-mcp"] },
+    ] },
   });
   await driver.initialize();
   await driver.newSession(root);
+  await driver.prompt("Say hello.");
+  assert.ok(!seen.stderr.some((line) => line.includes("could not start the Wollipog MCP server")));
+  await driver.prompt("Fixture report Wollipog MCP failure");
   await waitFor(() => seen.stderr.find((line) => line.includes("could not start the Wollipog MCP server")));
   assert.doesNotMatch(serialized(seen), /private provider detail|fixture-user@example\.com/u);
   driver.dispose();

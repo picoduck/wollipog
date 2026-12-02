@@ -430,6 +430,9 @@ if (args[0] === "acp" && args[1] === "--login") {
       if (modes.has("worktree_auto_fixture") && text.startsWith("Fixture create managed worktree")) {
         return callWollipogMcp(sessionId, false);
       }
+      if (modes.has("mcp_start_failure") && text.startsWith("Fixture report Wollipog MCP failure")) {
+        process.stderr.write("MCP server wollipog-2 failed: private provider detail for fixture-user@example.com\n");
+      }
       if (modes.has("inspect_mcp") && text.startsWith("Fixture inspect Wollipog MCP")) {
         return callWollipogMcp(sessionId, true);
       }
