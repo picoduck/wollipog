@@ -2812,11 +2812,11 @@ function inspectsAncestorOnly(
  *
  *  1. STRIPPABLE HEREDOC (`matchStrippableHeredoc`). The body is dropped only when the command's
  *     first line matches one anchored regex over a tiny charset — `cat`/`tee`/`tee -a`, one `>`/`>>`
- *     optional redirect (cat) or target (tee) from `[A-Za-z0-9._/@+-]`, one `<<[-]'DELIM'` with a plain
- *     single-quoted word, single spaces only — AND the body is terminated by a line equal to DELIM
- *     that is the last line (bar one trailing newline). Any `#`, `\`, `$`, backtick, extra quote,
- *     brace, glob, `;&|()<>` beyond the exact operators, or odd whitespace disqualifies it. The
- *     target is classified normally, so a target in the hook dir is refused.
+ *     optional redirect (cat) or target (tee) from `[A-Za-z0-9._/@+-]`, one `<<[-]` with a plain
+ *     single- or double-quoted delimiter, with spaces or tabs at the supported token boundaries.
+ *     The first delimiter line must be the last line (bar one trailing newline). Any `#`, `\`, `$`,
+ *     backtick, extra quote, brace, glob, `;&|()<>` beyond the exact operators, or other whitespace
+ *     disqualifies it. The target is classified normally, so a target in the hook dir is refused.
  *  2. NON-REACHING ANCESTOR / AC1 (the gate in `commandTargetsGuardState`). A single simple command
  *     whose command word is literal `echo`, `true`, `false`, `:`, or fixed-format `printf`,
  *     with no redirect and every character whitelisted
@@ -2872,7 +2872,7 @@ function ac1CommandWhitelisted(command: string): boolean {
   return true;
 }
 
-/** The command line of a strippable heredoc, as one anchored whitelist. A target is
+/** The canonical command line of a copy heredoc, as one anchored whitelist. A target is
  *  `[A-Za-z0-9._/@+-]+` (no `$`, quotes, spaces, or metacharacters); the delimiter is a plain
  *  single-quoted word; the redirect may precede or follow the `<<`. Single spaces only. */
 const GUARD_STATE_STRIPPABLE_HEREDOC_LINE = new RegExp(
@@ -2885,6 +2885,22 @@ const GUARD_STATE_STRIPPABLE_HEREDOC_LINE = new RegExp(
   "u",
 );
 
+/** Recognize a literal copy body shared by the path and quoted-substitution scans. Use the
+ * normalized header only for validation and retain the original offsets and target spelling. */
+function guardStateCopyHeredoc(command: string): { headerEnd: number; bodyEnd: number } | null {
+  const headerEnd = command.indexOf("\n");
+  if (headerEnd < 0) return null;
+  const header = command.slice(0, headerEnd);
+  const delimiter = /<<(-)?[ \t]*(['"])([A-Za-z_][A-Za-z0-9_]*)\2/u.exec(header);
+  if (delimiter === null) return null;
+  const [operatorAndDelimiter, dash, , word] = delimiter;
+  const copyHeader = header.replace(operatorAndDelimiter, `<<${dash ?? ""}'${word}'`)
+    .replace(/[ \t]+/gu, " ").replace(/^ | $/gu, "");
+  if (!GUARD_STATE_STRIPPABLE_HEREDOC_LINE.test(copyHeader)) return null;
+  const bodyEnd = guardStateHeredocTerminator(command, headerEnd + 1, word!, dash !== undefined);
+  return bodyEnd === null ? null : { headerEnd, bodyEnd };
+}
+
 /**
  * If the command's first line is exactly a `cat`/`tee` heredoc of the whitelisted shape, the body is
  * terminated by a line equal to the delimiter that is the last line (bar one trailing newline), and
@@ -2893,19 +2909,9 @@ const GUARD_STATE_STRIPPABLE_HEREDOC_LINE = new RegExp(
  * a `#`, `\`, `$`, substitution, brace, glob, second command, or process substitution all fail it.
  */
 function matchStrippableHeredoc(command: string): string | null {
-  const newline = command.indexOf("\n");
-  if (newline < 0) return null; // a heredoc needs a body on later lines
-  const commandLine = command.slice(0, newline);
-  if (!GUARD_STATE_STRIPPABLE_HEREDOC_LINE.test(commandLine)) return null;
-  const delimiter = /<<-?'([A-Za-z_][A-Za-z0-9_]*)'/u.exec(commandLine)?.[1];
-  if (delimiter === undefined) return null;
-  const lines = command.slice(newline + 1).split("\n").map((line) =>
-    commandLine.includes("<<-") ? line.replace(/^\t+/u, "") : line);
-  const terminator = lines.indexOf(delimiter); // bash: the first body line equal to the delimiter
-  if (terminator < 0) return null; // unterminated → keep the body
-  const last = lines.length - 1;
-  if (terminator !== last && !(terminator === last - 1 && lines[last] === "")) return null; // content after → keep
-  return commandLine;
+  const heredoc = guardStateCopyHeredoc(command);
+  if (heredoc === null || heredoc.bodyEnd < command.length - 1) return null;
+  return command.slice(0, heredoc.headerEnd);
 }
 
 /** A complete positive whitelist, not a shell rewrite. Code passed on stdin has the same reach as
@@ -3110,31 +3116,14 @@ function guardStateSubstitutionEnd(command: string, start: number, close: ")" | 
   return end !== null && command[end + 1] === ")" ? end + 1 : null;
 }
 
-/** Find literal copy input for the substitution scan only. The original header and body still go
- * through the path and token checks when they do not qualify for the stricter #1734 pre-pass. */
-function guardStateCopyHeredocEnd(command: string): number | null {
-  const headerEnd = command.indexOf("\n");
-  if (headerEnd < 0) return null;
-  const header = command.slice(0, headerEnd);
-  const delimiter = /<<(-)?[ \t]*(['"])([A-Za-z_][A-Za-z0-9_]*)\2/u.exec(header);
-  if (delimiter === null) return null;
-  const [, dash, , word] = delimiter;
-  // Validate the same cat/tee operands and redirects as the pre-pass, allowing horizontal blanks
-  // and either spelling of a quoted plain delimiter. No other shell syntax is rewritten.
-  const copyHeader = header.replace(delimiter[0], `<<${dash ?? ""}'${word}'`)
-    .replace(/[ \t]+/gu, " ").replace(/^ | $/gu, "");
-  if (!GUARD_STATE_STRIPPABLE_HEREDOC_LINE.test(copyHeader)) return null;
-  return guardStateHeredocTerminator(command, headerEnd + 1, word!, dash !== undefined);
-}
-
 /** Inspect extra command readings from the source text. The outer command keeps every existing
  * reading, including the original shell-quote tokens and raw path scan. */
 function quotedGuardStateSubstitutionRefusal(command: string, cwd: string, directory: string): string | null {
   if (!command.includes('"') || (!command.includes("$(") && !command.includes("`"))) return null;
   // These specific commands consume a quoted heredoc as data. A shell or another unknown
-  // consumer may execute that input. The original path scan still receives the full source.
+  // consumer may execute that input. If there is a suffix, start scanning after the first terminator.
   const heredoc = /^(?::|git commit -F -|gh pr create --body-file -)[ \t]+<<(-)?[ \t]*(['"])([A-Za-z_][A-Za-z0-9_]*)\2[ \t]*\n/u.exec(command);
-  const bodyEnd = heredoc === null ? guardStateCopyHeredocEnd(command) :
+  const bodyEnd = heredoc === null ? guardStateCopyHeredoc(command)?.bodyEnd ?? null :
     guardStateHeredocTerminator(command, heredoc[0].length, heredoc[3]!, heredoc[1] !== undefined);
   const arithmetic = /\(\([A-Za-z0-9_$*/%~^&|<>=?:, \t+-]+\)\)/uy;
   let quote: "'" | '"' | "ansi" | null = null;

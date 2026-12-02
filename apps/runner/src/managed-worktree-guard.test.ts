@@ -1432,6 +1432,34 @@ test("quoted cat and tee heredocs copy substitution-like Markdown literally (Ref
   assert.equal(judge(`cat > out.md <<"EOF"\n${body}\nEOF\necho "$( : ${target} )"`), GUARD_STATE_REFUSAL);
 });
 
+test("quoted copy heredoc bodies can mention a guard-state ancestor (Refs #5054)", (t) => {
+  const { project, data, directory } = guardLayout(t);
+  const body = `Mention ${data.replaceAll("\\", "/")} in \`the docs\`.`;
+  const judge = (command: string) => commandTargetsGuardState(command, project, directory);
+
+  const copies = [
+    ["cat >/tmp/t.md << 'EOF'", "EOF"],
+    ["cat > /tmp/t.md <<'EOF'", "EOF"],
+    ['\tcat\t<< "EOF"\t>>\tout.md ', "EOF"],
+    ["tee\t out.md << 'EOF'", "EOF"],
+    ['tee\t-a\t<<- "EOF"\tout.md', "\tEOF"],
+  ] as const;
+  for (const [header, terminator] of copies) {
+    assert.equal(judge(`${header}\n${body}\n${terminator}\n`), null, header);
+  }
+
+  const protectedTarget = "../.wollipog-data/hooks/fixture.txt";
+  for (const header of [`cat\t>${protectedTarget} << "EOF"`, `tee\t-a <<- 'EOF' ${protectedTarget}`]) {
+    assert.equal(judge(`${header}\nplain text\nEOF`), GUARD_STATE_REFUSAL, header);
+  }
+  assertGuardRefused(judge(`cat >/tmp/t.md <<- "EOF"\nplain text\n\tEOF\ncat ${protectedTarget}\nEOF`),
+    "a command between two delimiter lines");
+
+  for (const header of ["cat >/tmp/t.md << EOF", "tee out.md <<- EOF"]) {
+    assertGuardRefused(judge(`${header}\n${body}\nEOF`), header);
+  }
+});
+
 test("quoted command substitutions are checked for guard-state operands", async (t) => {
   const { project, directory } = guardLayout(t);
   const relative = "../.wollipog-data/hooks/fixture.txt";
@@ -1726,7 +1754,7 @@ test("injecting any forbidden character into a strippable shape falls back to sc
   // character no whitelisted shape recognises (comment, escape, substitution, brace, glob, operator,
   // quote, odd whitespace, tilde) — exactly the syntax classes that produced the round 1–3 bypasses.
   const forbidden = fc.constantFrom("#", "\\", "$", "`", "(", ")", "{", "}", "*", "?", "[", "]",
-    ";", "&", "|", '"', "  ", "\t", "\r", "~");
+    ";", "&", "|", '"', "\r", "~");
   const shape = fc.constantFrom(
     (x: string) => `cat > t${x}gt <<'EOF'\n/bin/cat ${abs}\nEOF`,
     (x: string) => `cat ${x}> tgt <<'EOF'\n/bin/cat ${abs}\nEOF`,
@@ -1735,6 +1763,17 @@ test("injecting any forbidden character into a strippable shape falls back to sc
   );
   fc.assert(fc.property(forbidden, shape, (ch, make) =>
     commandTargetsGuardState(make(ch), project, directory) !== null), { numRuns: 2000 });
+  // Horizontal blanks may separate tokens, but cannot turn a split word into a literal token.
+  for (const blank of [" ", "  ", "\t"]) {
+    for (const [header, terminator] of [
+      [`cat > t${blank}gt << 'EOF'`, "EOF"],
+      [`tee -${blank}a tgt << "EOF"`, "EOF"],
+      [`cat > tgt << 'EO${blank}F'`, `EO${blank}F`],
+    ]) {
+      assert.equal(commandTargetsGuardState(`${header}\n${abs}\n${terminator}`, project, directory),
+        GUARD_STATE_REFUSAL, header);
+    }
+  }
   // Control: the same shapes WITHOUT a forbidden character strip the body (a worktree file write),
   // so a benign body is allowed — confirming the fallback above is caused by the injected character.
   for (const make of [
