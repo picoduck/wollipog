@@ -7,7 +7,7 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { spawnSync } from "@wollipog/test-support/bounded-child-process";
 import { campaignPackageStore, prepareCampaignCommand, runCampaignCommand } from "./campaign-command-broker.js";
-import { runCampaignForge } from "./campaign-forge-broker.js";
+import { executeCampaignForgeGit, runCampaignForge } from "./campaign-forge-broker.js";
 import type { GhRunner } from "./campaign-forge-status.js";
 import { setCampaignCredentialRoots } from "./campaign-operation-evidence.js";
 import { resolveExecutionIsolation } from "./execution-isolation.js";
@@ -142,8 +142,11 @@ test("the local broker runs project code and Git without ambient credentials or 
       return response(pr);
     };
     let pushes = 0;
-    const gitProcess: NonNullable<Parameters<typeof runCampaignForge>[4]> = async (file, args, env, _signal, stdin) => {
-      const fetchScratch = env.GIT_CONFIG_KEY_0 && args.includes("fetch") ? args[1] : undefined;
+    let olderHistoryFetches = 0;
+    let expectedPush = worker;
+    const gitProcess: typeof executeCampaignForgeGit = async (file, args, env, signal, stdin) => {
+      const unshallow = args.includes("--unshallow");
+      const shallowScratch = env.GIT_CONFIG_KEY_0 && args.includes("fetch") && !unshallow ? args[1] : undefined;
       if (file === bwrap) {
         assert.deepEqual(env, {});
         assert.ok(args.includes("--unshare-net"));
@@ -155,24 +158,27 @@ test("the local broker runs project code and Git without ambient credentials or 
         assert.ok(args.includes("http.followRedirects=false"));
         assert.equal(env.GIT_CONFIG_KEY_0, "http." + remoteUrl + ".extraHeader");
         assert.ok(args.includes(remoteUrl));
+        if (unshallow) {
+          olderHistoryFetches++;
+          assert.equal(args.at(-1), baseCommit + ":refs/wollipog/base");
+        }
         if (args.includes("push")) {
           assert.ok(args.includes("--no-force"));
           assert.ok(args.includes("--no-follow-tags"));
-          assert.equal(args.at(-1), worker + ":refs/heads/worker");
+          assert.equal(args.at(-1), expectedPush + ":refs/heads/worker");
           pushes++;
         }
         // Only the fixture replaces the network transport. It uses a real isolated bare repo.
         args = ["-c", "protocol.file.allow=always", ...args.map((arg) => arg === remoteUrl ? remote : arg)];
         env = { PATH: "/usr/bin:/bin", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
       }
-      const result = spawnSync(file, args, { cwd: "/", env, input: stdin, timeout: 10_000 });
-      assert.equal(result.status, 0, result.stderr?.toString() || result.error?.message);
-      if (fetchScratch) {
-        const history = spawnSync(file, ["--git-dir", fetchScratch, "cat-file", "-e", earlierCommit], { cwd: "/", env, timeout: 10_000 });
+      const result = await executeCampaignForgeGit(file, args, env, signal, stdin);
+      if (shallowScratch) {
+        const history = spawnSync(file, ["--git-dir", shallowScratch, "cat-file", "-e", earlierCommit], { cwd: "/", env, timeout: 10_000 });
         assert.notEqual(history.status, 0, "The scratch repository should never fetch history before the recorded base.");
       }
       if (pauseAfterAncestry && args.includes("--is-ancestor")) current = false;
-      return result.stdout;
+      return result;
     };
     const run = (input: Parameters<typeof runCampaignForge>[0]) => runCampaignForge(input, target, gh, cancel.signal, gitProcess);
     const failIfCalled = async () => { assert.fail("the refusal must occur before reaching GitHub"); };
@@ -213,6 +219,20 @@ test("the local broker runs project code and Git without ambient credentials or 
     assert.match((await run({ operation: "push" }) as { reason: string }).reason, /only pushes fast-forwards/u);
     assert.equal(pushes, 1);
     assert.equal(git("--git-dir=" + remote, "rev-parse", "refs/heads/worker").trim(), advanced);
+    assert.equal(olderHistoryFetches, 0);
+
+    git("--git-dir=" + remote, "update-ref", "refs/heads/worker", worker);
+    git("switch", "-c", "side", earlierCommit);
+    git("-c", "user.email=fixture@example.invalid", "-c", "user.name=Fixture", "commit", "--allow-empty", "-m", "side commit");
+    git("switch", "main");
+    git("-C", worktreePath, "-c", "user.email=fixture@example.invalid", "-c", "user.name=Fixture",
+      "merge", "--no-ff", "-m", "merge earlier side branch", "side");
+    expectedPush = git("rev-parse", "worker").trim();
+    assert.deepEqual(await run({ operation: "push" }), { outcome: "forge_completed", operation: "push",
+      branch: "worker", headSha: expectedPush });
+    assert.equal(olderHistoryFetches, 1);
+    assert.equal(pushes, 2);
+    assert.equal(git("--git-dir=" + remote, "rev-parse", "refs/heads/worker").trim(), expectedPush);
   });
 
   await t.test("offline package install uses the worktree store, suppresses scripts and preserves the lockfile", async () => {

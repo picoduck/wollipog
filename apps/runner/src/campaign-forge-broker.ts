@@ -14,7 +14,7 @@ const SHA = /^[0-9a-f]{40}$/u;
 const MAX_PACK_BYTES = 32 * 1024 * 1024;
 const GIT_ENV = {
   PATH: "/usr/bin:/bin", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null",
-  GIT_TERMINAL_PROMPT: "0", GIT_NO_REPLACE_OBJECTS: "1",
+  GIT_TERMINAL_PROMPT: "0", GIT_NO_REPLACE_OBJECTS: "1", LC_ALL: "C",
 };
 const FORGE_CONFIG = [
   "-c", "protocol.allow=never", "-c", "protocol.https.allow=always",
@@ -31,6 +31,7 @@ interface ForgeWorktree {
 }
 
 class ForgeRefusal extends Error {}
+class MissingPackObject extends Error {}
 
 function requireProof(condition: unknown, reason: string): asserts condition {
   if (!condition) throw new ForgeRefusal(reason);
@@ -40,11 +41,14 @@ function record(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 }
 
-function executeGit(file: string, args: string[], env: NodeJS.ProcessEnv, signal: AbortSignal, stdin?: Buffer | string): Promise<Buffer> {
+export function executeCampaignForgeGit(file: string, args: string[], env: NodeJS.ProcessEnv, signal: AbortSignal, stdin?: Buffer | string): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const child = execFile(file, args, { cwd: "/", env, encoding: "buffer", signal,
-      maxBuffer: MAX_PACK_BYTES, killSignal: "SIGKILL" }, (error, stdout) => {
-      if (error) reject(new Error("Git could not complete the bounded transfer."));
+      maxBuffer: MAX_PACK_BYTES, killSignal: "SIGKILL" }, (error, stdout, stderr) => {
+      if (error && args.includes("index-pack") && !signal.aborted &&
+          /^fatal: did not receive expected object [0-9a-f]{40}\r?$/mu.test(stderr.toString("utf8"))) {
+        reject(new MissingPackObject());
+      } else if (error) reject(new Error("Git could not complete the bounded transfer."));
       else resolve(stdout);
     });
     child.stdin!.on("error", () => {});
@@ -60,9 +64,8 @@ async function commitAt(git: Git, ref: string): Promise<string> {
   return sha;
 }
 
-async function transfer(source: Git, destination: Git, base: string, commits: string[]): Promise<void> {
-  const pack = await source(["pack-objects", "--stdout", "--revs"], [...commits, "^" + base, ""].join("\n"));
-  await destination(["index-pack", "--stdin", "--strict"], pack);
+function packObjects(git: Git, base: string, commits: string[]): Promise<Buffer> {
+  return git(["pack-objects", "--stdout", "--revs"], [...commits, "^" + base, ""].join("\n"));
 }
 
 function ownedPullRequest(value: unknown, repository: string, branch: string, baseBranch: string) {
@@ -85,7 +88,7 @@ function ownedPullRequest(value: unknown, repository: string, branch: string, ba
  * runner-owned bare repository. Authenticated Git cannot read workspace config or paths. */
 export async function runCampaignForge(
   input: CampaignForgeInput, target: ForgeWorktree, gh: GhRunner, cancellation: AbortSignal,
-  gitProcess = executeGit,
+  gitProcess = executeCampaignForgeGit,
 ): Promise<CampaignForgeResult> {
   const { isolation, branch, baseCommit } = target;
   const repository = target.repository.toLowerCase();
@@ -216,7 +219,7 @@ export async function runCampaignForge(
     const defaultHeadSha = refs.get(defaultRef)!;
     if (input.operation === "fetch") {
       await local(["cat-file", "-e", baseCommit + "^{commit}"]);
-      await transfer(staging, local, baseCommit, [...refs.values()]);
+      await local(["index-pack", "--stdin", "--strict"], await packObjects(staging, baseCommit, [...refs.values()]));
       const updates = [...refs].map(([ref, sha]) => `update refs/remotes/origin/${ref.slice("refs/heads/".length)} ${sha}`);
       await local(["update-ref", "--stdin"], ["start", ...updates, "prepare", "commit", ""].join("\n"));
       return { outcome: "forge_completed", operation: "fetch", defaultBranch, defaultHeadSha, branch, branchHeadSha };
@@ -224,7 +227,16 @@ export async function runCampaignForge(
 
     const sha = await commitAt(local, headRef);
     if (sha !== branchHeadSha) {
-      await transfer(local, staging, baseCommit, [sha]);
+      const pack = await packObjects(local, baseCommit, [sha]);
+      try {
+        await staging(["index-pack", "--stdin", "--strict"], pack);
+      } catch (error) {
+        // The pack excludes objects reachable from the base. A side merge or a reused
+        // historic blob can depend on one of those objects before the shallow boundary.
+        if (!(error instanceof MissingPackObject)) throw error;
+        await network([...fetch, "--unshallow", remote, `${baseCommit}:${baseRef}`]);
+        await staging(["index-pack", "--stdin", "--strict"], pack);
+      }
       requireProof(await commitAt(staging, sha) === sha, "The local pack did not contain the selected commit.");
       try { await staging(["merge-base", "--is-ancestor", baseCommit, sha]); }
       catch { throw new ForgeRefusal("The selected branch is no longer based on its recorded campaign commit."); }
