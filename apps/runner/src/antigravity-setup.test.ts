@@ -119,6 +119,41 @@ test("a missing executable reports missing_runtime", async () => {
   assertAllValid(published);
 });
 
+test("after a check finds no agy, discovery re-checks once agy reappears and the agent row returns", async () => {
+  // dev-mini-1: ~/.local/bin/agy was a dangling symlink for 90 minutes. Once it was restored the
+  // setup still said missing_runtime, so restarting a session failed with "unknown agent" until
+  // someone pressed Check Again.
+  let found: string | null = null;
+  let lookups = 0;
+  const { setup, published } = supervisor({ resolveExecutable: async () => { lookups += 1; return found; } });
+  assert.equal((await setup.check()).status, "missing_runtime");
+  const settled = published.length;
+
+  // Still missing: the pass only looks; it neither publishes Checking nor changes the setup.
+  assert.equal(await setup.recheckIfRuntimeAppeared(), undefined);
+  assert.equal(lookups, 2);
+  assert.equal(published.length, settled);
+  assert.equal(setup.current().status, "missing_runtime");
+
+  found = agy;
+  const view = await setup.recheckIfRuntimeAppeared();
+  assert.ok(view);
+  assert.notEqual(view.status, "missing_runtime");
+  assert.equal(view.executable?.path, agy);
+  assert.ok(antigravityAgentDefinition(setup.current(), antigravityCredentialContext({}), { mode: "provider", network: "inherit" }));
+  assertAllValid(published);
+});
+
+test("discovery leaves any setup but missing_runtime to its own checks", async () => {
+  let lookups = 0;
+  const { setup, published } = supervisor({ resolveExecutable: async () => { lookups += 1; return agy; } });
+  const view = await setup.check();
+  assert.notEqual(view.status, "missing_runtime");
+  const before = { lookups, published: published.length };
+  assert.equal(await setup.recheckIfRuntimeAppeared(), undefined);
+  assert.deepEqual({ lookups, published: published.length }, before);
+});
+
 test("an unsupported platform reports guidance without running anything", async () => {
   let resolved = false;
   const { setup } = supervisor({ platform: "win32", resolveExecutable: async () => { resolved = true; return agy; } });

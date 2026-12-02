@@ -2439,6 +2439,10 @@ function runDiscovery(refreshModels = false, refreshSubscriptionUsage = true): P
 }
 
 async function discoverAndPublish(refreshModels: boolean, refreshSubscriptionUsage: boolean): Promise<readonly AgentDefinition[]> {
+  // Google Antigravity's row comes from its setup, not from this pass. A setup that found no agy
+  // re-checks here once one appears; its outcome publishes the row as Check Again's does.
+  void antigravitySetup.recheckIfRuntimeAppeared().catch((error) =>
+    log(`Google Antigravity setup re-check after agy reappeared failed: ${errText(error)}`));
   const registryPromise = config.features.acpRegistry
     ? discoverRegistryAgents({
         dataDir: config.dataDir,

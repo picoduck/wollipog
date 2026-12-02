@@ -704,6 +704,27 @@ export class AntigravitySetupSupervisor {
     return this.checking;
   }
 
+  /** Re-check a setup whose last check found no runtime, once one has appeared: on PATH (outside
+   * the managed folder) or as a managed copy. Each discovery pass calls this, because nothing else
+   * would notice. The usage poller skips an agent that is not available, and a missing runtime
+   * publishes no agent row at all. So an agy that was gone briefly (a failed reinstall or a broken
+   * symlink) used to stay "unknown" until Check Again or a runner restart. While nothing is found it
+   * neither publishes nor spawns, so a machine without Antigravity does not see the setup flip to
+   * Checking every pass. Resolves to the new setup when it started a check, or undefined. */
+  async recheckIfRuntimeAppeared(): Promise<AntigravitySetupView | undefined> {
+    const idle = () => this.view.status === "missing_runtime" && !this.stopped && !this.checking && !this.installing &&
+      !(this.signIn && !this.signIn.ended);
+    if (!idle()) return undefined;
+    const managed = this.releasePlatform() ? this.store.read("current") : null;
+    if (!managed) {
+      const paths = await this.resolvePathCandidates().catch(() => [] as string[]);
+      if (!paths.some((path) => !this.insideManagedStore(path))) return undefined;
+      // Another check or an install may have started while PATH was read; it decides instead.
+      if (!idle()) return undefined;
+    }
+    return this.check();
+  }
+
   /** Install Google's latest release as the managed copy, or update it. Requires a supported
    * platform with a Google release and no running check, sign-in or install. The install runs in
    * the background; its progress and outcome are published as the setup's `managedInstall`. */
