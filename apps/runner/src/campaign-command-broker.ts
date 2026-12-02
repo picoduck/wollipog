@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { lstatSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, relative } from "node:path";
 import { isSea } from "node:sea";
-import type { CampaignCommandInput, CampaignCommandResult } from "@wollipog/protocol";
+import type { CampaignCommandInput, LocalCampaignCommandResult } from "@wollipog/protocol";
 import { campaignCredentialMount, mountPointsWithin } from "./campaign-operation-evidence.js";
 import { resolveTrustedExecutable } from "./codex-sandbox-probe-command.js";
 import type { BwrapSpawnIsolation } from "./spawn.js";
@@ -31,6 +31,21 @@ function contained(root: string, path: string): boolean {
 // Start a sibling namespace from the runner, without the host root, provider binds,
 // or ambient Git configuration. The worktree's registration files stay read-only.
 export function prepareCampaignCommand(input: CampaignCommandInput, isolation: BwrapSpawnIsolation) {
+  return prepareCampaignNamespace(isolation, "directory" in input ? input.directory : undefined,
+    "operation" in input ? { install: true } : { argv: ["/bin/sh", "-c", input.command], reportLaunch: true });
+}
+
+/** Internal, inert Git argv for pack transfers. The authenticated process runs in separate
+ * runner-owned storage. No credentials or extra mounts are added to this namespace. */
+export function prepareCampaignGit(isolation: BwrapSpawnIsolation, args: readonly string[]) {
+  return prepareCampaignNamespace(isolation, undefined, { argv: ["/usr/bin/git", ...args], reportLaunch: false });
+}
+
+function prepareCampaignNamespace(
+  isolation: BwrapSpawnIsolation,
+  directory: string | undefined,
+  command: { install: true } | { argv: string[]; reportLaunch: boolean },
+) {
   const worktree = isolation.protectedWorktree;
   if (process.platform !== "linux" || !process.getuid?.() || !worktree || isolation.wslAgentControl) {
     refusePreparation("protected_native_linux_worktree");
@@ -55,8 +70,8 @@ export function prepareCampaignCommand(input: CampaignCommandInput, isolation: B
     return path;
   };
   const root = source(worktree.path, true);
-  const installing = "operation" in input;
-  const cwd = realpathSync.native(join(root, "directory" in input ? input.directory ?? "." : "."));
+  const installing = "install" in command;
+  const cwd = realpathSync.native(join(root, directory ?? "."));
   const [admin, objects, refs, logs] = worktree.gitWritableRoots;
   if (!contained(root, cwd) || !lstatSync(cwd).isDirectory() || !admin || !objects || !refs || !logs ||
       !isolation.readOnlyBinds?.includes(join(root, ".git"))) refusePreparation("protected_worktree_layout");
@@ -71,7 +86,8 @@ export function prepareCampaignCommand(input: CampaignCommandInput, isolation: B
   // Local shell execution cannot expose inherited network to package scripts or Git. A separate
   // typed operation may use network only within the runner's policy and its operation's scope.
   const args = ["--die-with-parent", "--new-session", "--unshare-all", "--unshare-user", "--unshare-net", "--disable-userns",
-    "--cap-drop", "ALL", "--clearenv", "--info-fd", "3"];
+    "--cap-drop", "ALL", "--clearenv"];
+  if (installing || command.reportLaunch) args.push("--info-fd", "3");
   // Git's local commands use /usr/lib/git-core. The broker mounts its exact Node executable,
   // so distro Node packages and Git templates under /usr/share are unnecessary.
   const runtime = ["/usr/bin", "/usr/lib", "/usr/lib64", "/bin", "/lib", "/lib64"];
@@ -126,11 +142,11 @@ export function prepareCampaignCommand(input: CampaignCommandInput, isolation: B
     "--setenv", "GIT_CONFIG_KEY_1", "filter.lfs.required", "--setenv", "GIT_CONFIG_VALUE_1", "true",
     "--setenv", "GIT_CONFIG_KEY_2", "filter.lfs.clean", "--setenv", "GIT_CONFIG_VALUE_2", "false",
     "--remount-ro", "/", "--chdir", cwd, "--",
-    ...(installing ? [...OFFLINE_INSTALL, "--store-dir", campaignPackageStore(root)] : ["/bin/sh", "-c", input.command]));
+    ...(installing ? [...OFFLINE_INSTALL, "--store-dir", campaignPackageStore(root)] : command.argv));
   return { executable, args };
 }
 
-export async function runCampaignCommand(input: CampaignCommandInput, isolation: BwrapSpawnIsolation, signal?: AbortSignal): Promise<CampaignCommandResult> {
+export async function runCampaignCommand(input: CampaignCommandInput, isolation: BwrapSpawnIsolation, signal?: AbortSignal): Promise<LocalCampaignCommandResult> {
   try {
     if (signal?.aborted) return { outcome: "refused", reason: REFUSAL };
     const plan = prepareCampaignCommand(input, isolation);

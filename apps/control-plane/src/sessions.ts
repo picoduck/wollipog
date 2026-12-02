@@ -130,7 +130,7 @@ import { issueClosureDeliveryFailure, issueClosureDeliveryGap, issueClosureProof
  */
 
 import { createHash, randomUUID } from "node:crypto";
-import { parseCampaignCommand } from "@wollipog/protocol";
+import { parseCampaignCommand, parseCampaignForge } from "@wollipog/protocol";
 import type { PromptSessionMessage } from "@wollipog/protocol";
 import { posix, win32 } from "node:path";
 import { type PolicyDecision, type PolicyRule, type PolicyRuleKind, type RunnerGuardrailKind,
@@ -12678,25 +12678,32 @@ export class SessionsService {
 
   async runConfinedCampaignCommand(sessionId: string, rawInput: unknown) {
     const input = parseCampaignCommand(rawInput);
-    if (!input) return { ok: false, status: 400, error: "Supply a command and optional relative working directory, or request a locked package install." };
+    const forge = parseCampaignForge(rawInput);
+    if (!input && !forge) return { ok: false, status: 400, error: "Supply a confined command, locked package install, or supported forge operation." };
     const child = this.db.getSession(sessionId);
     const root = child && this.orchestratorCampaignController(child);
     if (!child?.worktreePath || !root || root === "refused" || root.id === child.id ||
         root.orchestratorPolicy?.control?.mode !== "full_control" || !campaignBoundaryCurrent(root) ||
-        !this.db.campaignAntigravityRequester(child.id, root.id) ||
-        !this.campaignPlaced(root, child).boundaryRepository) {
+        !this.db.campaignAntigravityRequester(child.id, root.id)) {
       return { ok: false, status: 403, error: "This command requires a Full Control Antigravity child in its campaign worktree." };
     }
+    const repository = campaignBoundaryRepositoryAt(this.db, root, child);
+    if (!repository) return { ok: false, status: 403, error: "This worktree's repository is outside the current campaign boundary." };
     if (!runnerSupportsProtocol(this.runnerProtocolVersion(child.runnerId), "campaignCommandBroker")) {
       return { ok: false, status: 409, error: "The runner does not support confined campaign commands." };
     }
-    if ("operation" in input && !runnerSupportsProtocol(this.runnerProtocolVersion(child.runnerId), "campaignPackageInstall")) {
+    if (input && "operation" in input && !runnerSupportsProtocol(this.runnerProtocolVersion(child.runnerId), "campaignPackageInstall")) {
       return { ok: false, status: 409, error: "The runner does not support offline campaign package installation." };
+    }
+    if (forge && (!runnerSupportsProtocol(this.runnerProtocolVersion(child.runnerId), "campaignForgeBroker") ||
+        campaignRepositoryLocation(repository)?.forge !== "github")) {
+      return { ok: false, status: 409, error: "Campaign forge operations require a current runner and a verified github.com Location." };
     }
     const requestId = randomUUID();
     try {
       const answer = await this.hub.requestFromRunner(child.runnerId, requestId, {
-        type: "run_campaign_command", requestId, sessionId, worktreePath: child.worktreePath, input,
+        type: "run_campaign_command", requestId, sessionId, worktreePath: child.worktreePath,
+        ...(forge ? { input: forge, repository } : { input: input! }),
       }, 125_000);
       if (answer?.type === "campaign_command_result" && answer.sessionId === sessionId) {
         return { ok: true, status: 200, data: answer.result };

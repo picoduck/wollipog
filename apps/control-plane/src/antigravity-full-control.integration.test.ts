@@ -125,6 +125,11 @@ test("the broker dispatches only the admitted child's command and selected workt
     assert.equal((await h.svc.runConfinedCampaignCommand(child.data.id, input)).status, 409);
     h.db.registerRunner(h.runner, Date.now(), RUNNER_CAPABILITY_MIN_PROTOCOL.campaignPackageInstall - 1);
     assert.equal((await h.svc.runConfinedCampaignCommand(child.data.id, { operation: "install_packages" })).status, 409);
+    const push = { operation: "push" as const };
+    h.db.registerRunner(h.runner, Date.now(), RUNNER_CAPABILITY_MIN_PROTOCOL.campaignForgeBroker - 1);
+    assert.equal((await h.svc.runConfinedCampaignCommand(child.data.id, push)).status, 409);
+    assert.equal((await h.svc.runConfinedCampaignCommand(child.data.id, { ...push, repository: "other/repository" })).status, 400);
+    assert.equal((await h.svc.runConfinedCampaignCommand(standalone.data.id, push)).status, 403);
     h.db.registerRunner(h.runner, Date.now(), PROTOCOL_VERSION);
     let dispatched = false;
     h.hub.requestFromRunner = async (runnerId, requestId, message) => {
@@ -137,6 +142,14 @@ test("the broker dispatches only the admitted child's command and selected workt
     const response = await h.svc.runConfinedCampaignCommand(child.data.id, input);
     assert.equal(dispatched, true);
     assert.equal(response.data?.outcome, "finished");
+    h.hub.requestFromRunner = async (runnerId, requestId, message) => {
+      assert.equal(runnerId, h.runner.runnerId);
+      assert.deepEqual(message, { type: "run_campaign_command", requestId, sessionId: child.data!.id,
+        worktreePath: path, input: push, repository: "fixture/antigravity" });
+      return { type: "campaign_command_result", requestId, sessionId: child.data!.id,
+        result: { outcome: "forge_completed", operation: "push", branch: "agent/" + child.data!.id, headSha: "a".repeat(40) } };
+    };
+    assert.equal((await h.svc.runConfinedCampaignCommand(child.data.id, push)).data?.outcome, "forge_completed");
   } finally { h.close(); }
 });
 

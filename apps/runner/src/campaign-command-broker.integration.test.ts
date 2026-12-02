@@ -7,6 +7,8 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { spawnSync } from "@wollipog/test-support/bounded-child-process";
 import { campaignPackageStore, prepareCampaignCommand, runCampaignCommand } from "./campaign-command-broker.js";
+import { runCampaignForge } from "./campaign-forge-broker.js";
+import type { GhRunner } from "./campaign-forge-status.js";
 import { setCampaignCredentialRoots } from "./campaign-operation-evidence.js";
 import { resolveExecutionIsolation } from "./execution-isolation.js";
 import { managedWorktreeGitWritableRoots, managedWorktreeReadOnlyPaths } from "./managed-worktree-sandbox.js";
@@ -84,6 +86,117 @@ test("the local broker runs project code and Git without ambient credentials or 
   assert.equal(readFileSync(join(worktreePath, "local.txt"), "utf8"), "local");
   assert.equal(git("log", "-1", "--format=%s", "worker").trim(), "confined");
   assert.equal((await runCampaignCommand({ command: "true", directory: "outside" }, isolation)).outcome, "refused");
+
+  await t.test("forge operations transfer Git objects and pin every write to the selected branch", async () => {
+    const repository = "fixture/antigravity";
+    const baseCommit = git("rev-parse", "main").trim();
+    const worker = git("rev-parse", "worker").trim();
+    const remote = join(root, "fixture-remote");
+    const remoteUrl = "https://github.com/fixture/antigravity.git";
+    git("init", "--bare", remote);
+    git("push", remote, "main:main");
+    git("remote", "add", "origin", "git@github.com:fixture/antigravity.git");
+    // A shared checkout may have URL rewrites. The authenticated process works in its own
+    // empty repository and only receives the pinned endpoint, never this configuration.
+    git("config", "url.https://example.invalid/escape.insteadOf", remoteUrl);
+
+    const target = { repository, branch: "worker", baseCommit, isolation, current: () => true };
+    const cancel = new AbortController();
+    const response = (data: unknown) => ({ code: null, timedOut: false, stdout: JSON.stringify(data), stderr: "" });
+    const pr = { number: 1, state: "open", html_url: "https://github.com/fixture/antigravity/pull/1",
+      base: { ref: "main", repo: { full_name: repository } },
+      head: { ref: "worker", repo: { full_name: repository }, sha: worker } };
+    let savedPr: object | undefined;
+    let posts = 0;
+    const gh: GhRunner = async (args, _signal, body) => {
+      if (args[0] === "auth") {
+        assert.deepEqual(args, ["auth", "token", "--hostname", "github.com"]);
+        return { code: null, timedOut: false, stdout: "synthetic-fixture-token", stderr: "" };
+      }
+      if (args[1] === "graphql") {
+        assert.match(args.at(-1)!, /repository\(owner:"fixture",name:"antigravity"\).*\s+defaultBranchRef/u);
+        return response({ data: { r0: { defaultBranchRef: { name: "main" }, pullRequest: {
+          state: "OPEN", isDraft: false, headRefOid: worker, baseRefName: "main", reviewDecision: null,
+          mergeStateStatus: "UNKNOWN", headRefName: "worker", isCrossRepository: false, headRef: { target: { oid: worker } },
+          mergeCommit: null, commits: { nodes: [] },
+        } } } });
+      }
+      assert.deepEqual(args.slice(0, 4), ["api", "--hostname", "github.com", "--method"]);
+      const endpoint = args[5];
+      if (endpoint === "repos/fixture/antigravity") return response({ full_name: repository, default_branch: "main" });
+      if (endpoint === "repos/fixture/antigravity/pulls?state=open&per_page=2&head=fixture%3Aworker") {
+        return response(savedPr ? [savedPr] : []);
+      }
+      if (endpoint === "repos/fixture/antigravity/git/ref/heads/worker") {
+        return response({ ref: "refs/heads/worker", object: { sha: worker } });
+      }
+      assert.equal(endpoint, "repos/fixture/antigravity/pulls");
+      assert.equal(args[4], "POST");
+      assert.deepEqual(JSON.parse(body!), { title: "Change", body: "Refs #123", head: "worker", base: "main" });
+      posts++;
+      savedPr = pr;
+      return response(pr);
+    };
+    let pushes = 0;
+    const gitProcess: NonNullable<Parameters<typeof runCampaignForge>[4]> = async (file, args, env, _signal, stdin) => {
+      if (file === bwrap) {
+        assert.deepEqual(env, {});
+        assert.ok(args.includes("--unshare-net"));
+        assert.ok(!args.includes("synthetic-fixture-token"));
+      }
+      if (env.GIT_CONFIG_KEY_0) {
+        assert.deepEqual(args.slice(0, 1), ["--git-dir"]);
+        assert.match(args[1]!, /^\/tmp\/wollipog-campaign-forge-/u);
+        assert.ok(args.includes("http.followRedirects=false"));
+        assert.equal(env.GIT_CONFIG_KEY_0, "http." + remoteUrl + ".extraHeader");
+        assert.ok(args.includes(remoteUrl));
+        if (args.includes("push")) {
+          assert.ok(args.includes("--no-force"));
+          assert.ok(args.includes("--no-follow-tags"));
+          assert.equal(args.at(-1), worker + ":refs/heads/worker");
+          pushes++;
+        }
+        // Only the fixture replaces the network transport. It uses a real isolated bare repo.
+        args = ["-c", "protocol.file.allow=always", ...args.map((arg) => arg === remoteUrl ? remote : arg)];
+        env = { PATH: "/usr/bin:/bin", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
+      }
+      const result = spawnSync(file, args, { cwd: "/", env, input: stdin, timeout: 10_000 });
+      assert.equal(result.status, 0, result.stderr?.toString() || result.error?.message);
+      return result.stdout;
+    };
+    const run = (input: Parameters<typeof runCampaignForge>[0]) => runCampaignForge(input, target, gh, cancel.signal, gitProcess);
+    const failIfCalled = async () => { assert.fail("the refusal must occur before reaching GitHub"); };
+    assert.match((await runCampaignForge({ operation: "push" }, { ...target, isolation: { ...isolation, network: "deny" } },
+      failIfCalled, cancel.signal, gitProcess) as { reason: string }).reason, /network policy/u);
+    assert.match((await runCampaignForge({ operation: "push" }, { ...target, repository: "outside/repo" },
+      failIfCalled, cancel.signal, gitProcess) as { reason: string }).reason, /origin does not match/u);
+    assert.match((await runCampaignForge({ operation: "push" }, { ...target, branch: "main" },
+      failIfCalled, cancel.signal, gitProcess) as { reason: string }).reason, /registered branch/u);
+
+    assert.deepEqual(await run({ operation: "push" }), { outcome: "forge_completed", operation: "push", branch: "worker", headSha: worker });
+    assert.equal(git("--git-dir=" + remote, "rev-parse", "refs/heads/worker").trim(), worker);
+    git("-c", "user.email=fixture@example.invalid", "-c", "user.name=Fixture", "commit", "--allow-empty", "-m", "advance main");
+    const advanced = git("rev-parse", "main").trim();
+    git("push", remote, "main:main");
+    assert.deepEqual(await run({ operation: "fetch" }), { outcome: "forge_completed", operation: "fetch", branch: "worker",
+      branchHeadSha: worker, defaultBranch: "main", defaultHeadSha: advanced });
+    assert.equal(git("rev-parse", "refs/remotes/origin/main").trim(), advanced);
+
+    const open = { operation: "open_pull_request", title: "Change", body: "Refs #123" } as const;
+    assert.equal((await run({ ...open, body: "Closes #123" })).outcome, "refused");
+    assert.equal((await run(open)).outcome, "forge_completed");
+    assert.equal((await run(open)).outcome, "forge_completed");
+    assert.equal((await run({ operation: "view_pull_request" })).outcome, "forge_completed");
+    assert.equal((await run({ operation: "check_pull_request" })).outcome, "forge_completed");
+    assert.equal(posts, 1);
+    savedPr = { ...pr, head: { ...pr.head, repo: { full_name: "outside/repo" } } };
+    assert.equal((await run({ operation: "view_pull_request" })).outcome, "refused");
+
+    git("--git-dir=" + remote, "update-ref", "refs/heads/worker", advanced);
+    assert.match((await run({ operation: "push" }) as { reason: string }).reason, /only pushes fast-forwards/u);
+    assert.equal(pushes, 1);
+    assert.equal(git("--git-dir=" + remote, "rev-parse", "refs/heads/worker").trim(), advanced);
+  });
 
   await t.test("offline package install uses the worktree store, suppresses scripts and preserves the lockfile", async () => {
     const install = { operation: "install_packages" as const };

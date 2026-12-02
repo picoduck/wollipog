@@ -2924,7 +2924,9 @@ function handleCommand(msg: ControlPlaneToRunner): void {
       break;
     }
     case "run_campaign_command": {
-      runCommandTask("run_campaign_command", sessions.runConfinedCampaignCommand(msg).then(sendUp));
+      runCommandTask("run_campaign_command", sessions.runConfinedCampaignCommand(msg, {
+        agentEnv: (meta) => runnerLocalAgentEnv(meta.agentId, meta.driver, meta.context),
+      }).then(sendUp));
       break;
     }
     case "reconcile_workflow_action": {
