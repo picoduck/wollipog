@@ -37,6 +37,22 @@ test("Antigravity credential roots cover user and configured shared homes, inclu
   }
 });
 
+test("Antigravity pwd cannot attest a cwd inside a configured credential root", {
+  skip: process.platform === "win32",
+}, (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "campaign-pwd-")));
+  t.after(() => {
+    setCampaignCredentialRoots(() => ({ roots: [], except: [] }));
+    rmSync(root, { recursive: true, force: true });
+  });
+  const cwd = join(root, "provider-data");
+  mkdirSync(cwd);
+  const operation = { kind: "command", input: "pwd", cwd } as const;
+  assert.ok(campaignOperationEvidence("run_command", operation, root).filesystem?.containment);
+  setCampaignCredentialRoots(() => ({ roots: [cwd], except: [] }));
+  assert.equal(campaignOperationEvidence("run_command", operation, root).filesystem, undefined);
+});
+
 test("worktree containment is attested only when every canonical target and the cwd lie inside the session root (#2940)", () => {
   const directory = realpathSync(mkdtempSync(join(tmpdir(), "campaign-containment-")));
   try {

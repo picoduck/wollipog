@@ -13,7 +13,7 @@
     "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json"
   },
   "dependencies": {
-    "@tanstack/react-virtual": "3.14.26",
+    "@tanstack/react-virtual": "3.14.28",
     "@tauri-apps/api": "^2.12.5",
     "@wollipog/protocol": "workspace:*",
     "@xterm/addon-fit": "^0.11.0",
@@ -38,6 +38,6 @@
     "happy-dom": "^21.0.4",
     "postcss": "^8.5.34",
     "typescript": "^5.7.3",
-    "vite": "^8.3.8"
+    "vite": "^8.4.0"
   }
 }

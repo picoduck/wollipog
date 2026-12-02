@@ -4206,7 +4206,9 @@ export interface ApprovalContext {
   providerPermissionExpansion?: boolean;
   /** Concrete operation recovered by the provider bridge. Display reasons and tool input's
    * claimed intent never populate it. Missing/truncated operation stays unverified. */
-  operation?: ({ kind: "command"; input: string; cwd?: string } | { kind: "file"; path: string } |
+  operation?: ({ kind: "command"; input: string; cwd?: string;
+    /** Runner observation for diagnostics only. Authorization still requires filesystem evidence. */
+    cwdSource?: "acp_tool_update" } | { kind: "file"; path: string } |
     { kind: "permission_grant"; lifetime: "session" }) & {
       /** Runner-derived physical targets. Provider-authored claims never populate this evidence. */
       filesystem?: { cwd?: string; targets: Array<{ path: string; resolvedPath: string;

@@ -9,6 +9,8 @@ const FILE_ARGUMENT_KEYS = new Set([
   "TargetContent", "ReplacementContent", "ReplacementChunks", "AllowMultiple",
 ]);
 const COMMAND_ARGUMENT_KEYS = new Set(["CommandLine", "Cwd", "WaitMsBeforeAsync", "toolSummary", "SafeToAutoRun"]);
+// These are schema terms, so they can be reported without copying provider-supplied field names.
+const EXECUTION_SELECTORS = ["RunPersistent", "RequestedTerminalID", "BypassSandbox", "IsDaemon"];
 
 export function antigravityToolRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -17,39 +19,85 @@ export function antigravityToolRecord(value: unknown): value is Record<string, u
 /** Decode the effect selectors in agy's ACP extension. The permission request's toolCall is
  * itself the correlated ToolCallUpdate. Titles, rendered content and partial updates cannot
  * supply missing selectors. Keep content arguments out of the normalized operation. */
-export function antigravityToolOperation(tool: Record<string, unknown>): ApprovalContext["operation"] {
-  if (typeof tool.name !== "string" || !antigravityToolRecord(tool.rawInput)) return undefined;
+export function antigravityToolOperation(tool: Record<string, unknown>,
+  attestation?: { reportDrop: (reason: string) => void }): ApprovalContext["operation"] {
+  const drop = (reason: string) => { attestation?.reportDrop(reason); return undefined; };
+  if (!antigravityToolRecord(tool.rawInput)) return drop("missing or invalid raw input");
   const raw = tool.rawInput;
+  // Accept the 1.5.x schema variants for delegated requests only. Worktree Auto's local
+  // permission path uses the original decoder and does not inherit these new shapes.
   if (tool.name === "run_command") {
     const { CommandLine: input, Cwd: cwd } = raw;
-    if (tool.kind !== "execute" || typeof input !== "string" ||
-        (cwd !== undefined && typeof cwd !== "string") ||
-        Object.keys(raw).some((key) => !COMMAND_ARGUMENT_KEYS.has(key))) return undefined;
+    if (tool.kind !== "execute") return drop("unexpected command tool kind");
+    if (typeof input !== "string") return drop("missing or invalid CommandLine");
+    if (cwd !== undefined && typeof cwd !== "string") return drop("invalid Cwd");
+    if (Object.keys(raw).some((key) => !COMMAND_ARGUMENT_KEYS.has(key) && !(attestation && (
+        (key === "explanation" && typeof raw.explanation === "string") ||
+        (key === "Blocking" && typeof raw.Blocking === "boolean"))))) {
+      const selectors = EXECUTION_SELECTORS.filter((key) => Object.hasOwn(raw, key));
+      return drop(selectors.length ? `unsupported execution selector (${selectors.join(", ")})` :
+        "unexpected command argument or invalid metadata");
+    }
     return { kind: "command", input, ...(cwd !== undefined ? { cwd } : {}) };
   }
-  const kind = antigravityFileOperationKind(tool.name);
-  if (!kind || tool.kind !== kind || Object.keys(raw).some((key) => !FILE_ARGUMENT_KEYS.has(key))) return undefined;
-  const targets = FILE_TARGET_KEYS.map((key) => raw[key]).filter((path) => path !== undefined);
-  return targets.length === 1 && typeof targets[0] === "string" ? { kind: "file", path: targets[0] } : undefined;
+  const kind = antigravityFileOperationKind(typeof tool.name === "string" ? tool.name : undefined);
+  if (!kind) return drop("unsupported native tool");
+  if (tool.kind !== kind) return drop("unexpected file tool kind");
+  const nativeTargetKey = attestation ?
+    (tool.name === "view_file" ? "AbsolutePath" : tool.name === "read_file" ? "Path" : undefined) : undefined;
+  if (Object.keys(raw).some((key) => !FILE_ARGUMENT_KEYS.has(key) && key !== nativeTargetKey)) {
+    return drop("unexpected file argument");
+  }
+  const targetKeys = nativeTargetKey ? [...FILE_TARGET_KEYS, nativeTargetKey] : FILE_TARGET_KEYS;
+  const targets = targetKeys.map((key) => raw[key]).filter((path) => path !== undefined);
+  return targets.length === 1 && typeof targets[0] === "string" ? { kind: "file", path: targets[0] } :
+    drop("missing or ambiguous file target");
 }
 
 /** Only explicit absolute file paths and working directories can be attested on this ACP path. */
-export function antigravityPermissionContext(tool: unknown, sessionRoot: string): ApprovalContext | undefined {
+export function antigravityPermissionContext(tool: unknown, sessionRoot: string,
+  reportDrop: (reason: string) => void): ApprovalContext | undefined {
   if (!antigravityToolRecord(tool) || typeof tool.toolCallId !== "string" || !tool.toolCallId ||
-      typeof tool.name !== "string" || !/^[a-z][a-z0-9_]{0,63}$/u.test(tool.name)) return undefined;
+      typeof tool.name !== "string" || !/^[a-z][a-z0-9_]{0,63}$/u.test(tool.name)) {
+    reportDrop("missing or invalid tool identity");
+    return undefined;
+  }
   const toolName = tool.name;
-  const operation = antigravityToolOperation(tool);
+  const operation = antigravityToolOperation(tool, { reportDrop });
+  if (!operation) return { toolName };
   const boundedAbsolutePath = (path: string) =>
     isAbsolute(path) && path.length <= 1024 && !/[\x00-\x1f\x7f]/u.test(path);
-  if (operation?.kind === "file" && boundedAbsolutePath(operation.path) &&
-      (tool.locations == null || (Array.isArray(tool.locations) && tool.locations.every((location) =>
-        antigravityToolRecord(location) && location.path === operation.path)))) {
-    return { toolName, operation: campaignOperationEvidence(toolName, operation, sessionRoot) };
+  if (operation.kind === "file") {
+    if (!boundedAbsolutePath(operation.path)) {
+      reportDrop("file target must be a bounded absolute path");
+      return { toolName };
+    }
+    if (tool.locations != null && !(Array.isArray(tool.locations) && tool.locations.every((location) =>
+      antigravityToolRecord(location) && location.path === operation.path))) {
+      reportDrop("locations disagree with the file target");
+      return { toolName };
+    }
   }
-  if (operation?.kind === "command" && operation.input.trim() && operation.input.length <= 2000 &&
-      (operation.cwd === undefined || boundedAbsolutePath(operation.cwd)) &&
-      (tool.locations == null || (Array.isArray(tool.locations) && tool.locations.length === 0))) {
-    return { toolName, operation: campaignOperationEvidence(toolName, operation, sessionRoot) };
+  if (operation.kind === "command") {
+    if (!operation.input.trim() || operation.input.length > 2000) {
+      reportDrop("missing or oversized CommandLine");
+      return { toolName };
+    }
+    if (operation.cwd !== undefined && !boundedAbsolutePath(operation.cwd)) {
+      reportDrop("Cwd must be a bounded absolute path");
+      return { toolName };
+    }
+    if (tool.locations != null && !(Array.isArray(tool.locations) && tool.locations.length === 0)) {
+      reportDrop("command has unexpected file locations");
+      return { toolName };
+    }
+    if (operation.cwd === undefined) {
+      reportDrop("missing Cwd");
+      return { toolName, operation };
+    }
   }
-  return { toolName };
+  const attested = campaignOperationEvidence(toolName, operation, sessionRoot);
+  if (!attested.filesystem) reportDrop("operation has no resolved filesystem evidence");
+  else if (!attested.filesystem.containment) reportDrop("operation is not proven inside the worktree");
+  return { toolName, operation: attested };
 }
