@@ -1025,6 +1025,7 @@ test("tools/list returns the curated session and typed decision tools with schem
   assert.deepEqual(
     tools.map((t) => t.name),
     [
+      "run_campaign_command",
       "request_location_switch",
       "get_location_switch",
       "execute_location_switch",

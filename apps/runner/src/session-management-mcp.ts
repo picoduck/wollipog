@@ -1623,6 +1623,20 @@ async function repositoryAdditionCall(deps: McpDeps, method: "GET" | "POST", suf
 
 export const TOOLS: McpTool[] = [
   {
+    name: "run_campaign_command",
+    description: "Run a local command in your protected Full Control Antigravity worktree, without provider or forge credentials. Use this for scripts, tests, and local Git. Supply your assigned commit identity explicitly using Git's -c user.name and -c user.email. Host Git configuration and LFS are unavailable. The runner refuses execution when it cannot confine the command.",
+    inputSchema: { type: "object", properties: {
+      command: { type: "string", minLength: 1, maxLength: 8192 },
+      directory: { type: "string", description: "Working directory relative to the selected worktree." },
+    }, required: ["command"], additionalProperties: false },
+    handler: async (args, deps) => {
+      const result = await cpFetch(deps, "POST",
+        `/api/sessions/${encodeURIComponent(deps.selfSessionId)}/campaign-command`, args, 130_000);
+      if (!result.ok) return errorResult(result.message);
+      return result.data.outcome === "refused" ? errorResult(result.data.reason) : textResult(result.data);
+    },
+  },
+  {
     name: "request_campaign_repository_addition",
     description: "Ask your campaign's owner to add one Location of the campaign's Project, and so its repository, to the campaign, " +
       "when recorded work needs a Project repository the campaign does not cover (most often a follow-up in another repository), " +

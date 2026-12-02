@@ -39,6 +39,7 @@ export const CAMPAIGN_SESSION_PROTOCOL_ROUTES = [
 export const RESIDUAL_SESSION_PROTOCOL_ROUTES = [
   "POST /api/sessions/:id/automation-proposals",
   "POST /api/sessions/:id/automation-proposals/:occurrenceId/execute",
+  "POST /api/sessions/:id/campaign-command",
   "POST /api/sessions/:id/cross-model-reviews",
   "POST /api/sessions/:id/cross-model-reviews/:jobId/cancel",
   "POST /api/sessions/:id/delegated-image-review/acknowledge",

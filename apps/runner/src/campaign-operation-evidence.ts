@@ -119,6 +119,14 @@ export function campaignCredentialTarget(resolvedPath: string): boolean {
   });
 }
 
+/** A recursive namespace bind must also exclude credential roots nested inside its source. */
+export function campaignCredentialMount(path: string): boolean {
+  return campaignCredentialTarget(path) || credentialRoots().roots.some((root) => {
+    const canonical = canonicalDirectory(root);
+    return canonical !== null && within(canonical, path);
+  });
+}
+
 /** Provider input can name an operation but cannot attest its physical effect. Only the runner
  * constructs filesystem evidence; unknown selectors and resolution errors keep it absent.
  * `sessionRoot` is the session's worktree (its launch cwd): containment is attested only when every

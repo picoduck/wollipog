@@ -536,7 +536,7 @@ test("native Linux isolation CI proves the managed-worktree read-only rule again
 
   assert.match(platform, /apt-get install -y bubblewrap\r?$/mu,
     "the Linux leg must install the sandbox it claims to enforce");
-  assert.match(platform, /node --import tsx --test --test-reporter=tap apps\/runner\/src\/managed-worktree-sandbox\.integration\.test\.ts apps\/runner\/src\/managed-worktree-guard-sandbox\.integration\.test\.ts < \/dev\/null/u,
+  assert.match(platform, /node --import tsx --test --test-reporter=tap apps\/runner\/src\/managed-worktree-sandbox\.integration\.test\.ts apps\/runner\/src\/managed-worktree-guard-sandbox\.integration\.test\.ts apps\/runner\/src\/campaign-command-broker\.integration\.test\.ts < \/dev\/null\)/u,
     "the enforcement tests must run with stdin closed so a sandboxed child cannot block the job");
   assert.match(platform, /node --import tsx --test --test-reporter=tap apps\/runner\/src\/managed-worktree-guard-seatbelt\.integration\.test\.ts < \/dev\/null/u,
     "the Seatbelt hook-state mask (#1336) can only be verified on the macOS leg, so it must run there");

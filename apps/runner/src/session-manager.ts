@@ -19,6 +19,8 @@ import { contextGhRunner, observeForgeStatus, type GhRunner } from "./campaign-f
 import { ciRerunResourceKey, releaseDecisionResourceKey, sameForgeMergeQueueFacts } from "@wollipog/protocol";
 import { githubMergeQueueFacts } from "./pull-request-queue.js";
 import { executeBranchDeletion, executeCiRerun, executeReleaseDecision, inspectCiRerunJob, executeTemporaryBranch, executeIssuePublication, executePullRequestEnqueue, observeIssuePublication, observePullRequestMerge, observePullRequestRetirement } from "./forge-decision-action.js";
+import { runCampaignCommand } from "./campaign-command-broker.js";
+import { parseCampaignCommand, type CampaignCommandResultMessage, type RunCampaignCommandMessage } from "@wollipog/protocol";
 import { githubSlug } from "./git-ops.js";
 import { proveWorktreePatchDelivery, type CampaignDeliveredPullRequest, type WorktreePatchDeliveryResult } from "./worktree-patch-delivery.js";
 import { contextGlabRunner, type GlabRunner } from "./campaign-gitlab-status.js";
@@ -1778,6 +1780,7 @@ export class SessionManager {
    * process must still fail closed instead of matching the replacement generation. */
   private readonly queueEditGeneration = randomUUID();
   private readonly active = new Map<string, ActiveSession>();
+  private readonly runningCampaignCommands = new Map<string, AbortController>();
   /** The runner's own environment, which every native provider inherits beneath its launch
    * environment; a provider-HOME lease reads it through `providerHomeLeaseEnv`. */
   private readonly runnerEnvironment: NodeJS.ProcessEnv = process.env;
@@ -4585,6 +4588,7 @@ export class SessionManager {
   ): boolean {
     const active = this.active.get(sessionId);
     if (!active || (expected && active !== expected)) return false;
+    this.runningCampaignCommands.get(sessionId)?.abort();
     this.closeTextDeltas(sessionId);
     clearTimeout(active.assistantUsageHold?.timer);
     if (releaseLease) this.releaseActiveWorktreeLease(active);
@@ -19532,6 +19536,7 @@ export class SessionManager {
     this.cancelApprovalTelemetry(sessionId);
     const priorProviderCancelled = entry.providerInitiatedTurnCancelled;
     entry.interruptRequested = true;
+    this.runningCampaignCommands.get(sessionId)?.abort();
     if (providerTurnId !== undefined) entry.providerInitiatedTurnCancelled = true;
     entry.worktreeRebindContinuation = undefined;
     entry.lastNormallyCompletedTurnId = undefined;
@@ -23122,6 +23127,50 @@ export class SessionManager {
     }
   }
 
+  async runConfinedCampaignCommand(message: RunCampaignCommandMessage): Promise<CampaignCommandResultMessage> {
+    const { requestId, sessionId, worktreePath } = message;
+    const response = { type: "campaign_command_result" as const, requestId, sessionId };
+    const refuse = (reason: string): CampaignCommandResultMessage => ({ ...response, result: { outcome: "refused", reason } });
+    const input = parseCampaignCommand(message.input);
+    const meta = this.store.readMeta(sessionId);
+    const entry = this.active.get(sessionId);
+    if (!input || !meta?.antigravityFullControlChild || meta.context.kind !== "native" ||
+        meta.worktreePath !== worktreePath || !entry?.providerReady || entry.cwd !== worktreePath ||
+        (!entry.running && !entry.providerInitiatedTurnActive) || this.backgroundRecoveryHeld(meta) ||
+        !runnerSupportsProtocol(this.controlPlaneProtocolVersion(), "campaignCommandBroker")) {
+      return refuse("A current native Full Control Antigravity launch in the selected worktree is required.");
+    }
+    if (this.runningCampaignCommands.has(sessionId)) return refuse("A confined command is already running in this session.");
+    const abort = new AbortController();
+    this.runningCampaignCommands.set(sessionId, abort);
+    try {
+      const isolation = await this.resolveLaunchIsolation(meta, worktreePath);
+      const current = this.store.readMeta(sessionId);
+      if (abort.signal.aborted || this.active.get(sessionId) !== entry || !entry.providerReady ||
+          (!entry.running && !entry.providerInitiatedTurnActive) || current?.worktreePath !== worktreePath ||
+          this.backgroundRecoveryHeld(current) ||
+          isolation?.backend !== "bwrap" || isolation.protectedWorktree?.path !== worktreePath) {
+        return refuse("The runner could not prove confinement in the selected worktree.");
+      }
+      // Count execution even if a client invokes the MCP route without an ACP tool notification.
+      // History records the operation and result, without retaining command text or output.
+      const tool = { kind: "tool_call" as const, toolCallId: `campaign-command:${requestId}`,
+        title: "Run Confined Campaign Command", toolKind: "execute" };
+      this.onDriverEvent(sessionId, { ...tool, status: "in_progress" });
+      const result = this.backgroundRecoveryHeld(current)
+        ? { outcome: "refused" as const, reason: "A runner guardrail paused the command before execution." }
+        : await runCampaignCommand(input, isolation, abort.signal);
+      if (this.active.get(sessionId) === entry) {
+        this.onDriverEvent(sessionId, { ...tool, status: result.outcome === "finished" && result.exitCode === 0 ? "completed" : "failed" });
+      }
+      return { ...response, result };
+    } catch {
+      return refuse("The runner could not prepare confined execution.");
+    } finally {
+      this.runningCampaignCommands.delete(sessionId);
+    }
+  }
+
   /** v284 (#4067): perform one approved forge action the control plane checked, through the
    * requesting session's own `gh` login and context. A fixed outcome, never tool output. `gh` runs
    * from the filesystem root, never from the session's worktree, so no repository configuration the
@@ -25332,6 +25381,7 @@ export class SessionManager {
     tripped: NonNullable<ActiveSession["governanceTripped"]>,
   ): void {
     entry.governanceTripped = tripped;
+    this.runningCampaignCommands.get(sessionId)?.abort();
     const threshold = tripped === "cost_budget" ? meta.config.costBudgetUsd : meta.config.maxToolCalls;
     if (threshold != null) {
       entry.governanceTrip = {

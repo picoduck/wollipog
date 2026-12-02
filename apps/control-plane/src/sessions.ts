@@ -130,6 +130,7 @@ import { issueClosureDeliveryFailure, issueClosureDeliveryGap, issueClosureProof
  */
 
 import { createHash, randomUUID } from "node:crypto";
+import { parseCampaignCommand } from "@wollipog/protocol";
 import type { PromptSessionMessage } from "@wollipog/protocol";
 import { posix, win32 } from "node:path";
 import { type PolicyDecision, type PolicyRule, type PolicyRuleKind, type RunnerGuardrailKind,
@@ -12673,6 +12674,32 @@ export class SessionsService {
       }
     }
     return null;
+  }
+
+  async runConfinedCampaignCommand(sessionId: string, rawInput: unknown) {
+    const input = parseCampaignCommand(rawInput);
+    if (!input) return { ok: false, status: 400, error: "A command and optional relative working directory are required." };
+    const child = this.db.getSession(sessionId);
+    const root = child && this.orchestratorCampaignController(child);
+    if (!child?.worktreePath || !root || root === "refused" || root.id === child.id ||
+        root.orchestratorPolicy?.control?.mode !== "full_control" || !campaignBoundaryCurrent(root) ||
+        !this.db.campaignAntigravityRequester(child.id, root.id) ||
+        !this.campaignPlaced(root, child).boundaryRepository) {
+      return { ok: false, status: 403, error: "This command requires a Full Control Antigravity child in its campaign worktree." };
+    }
+    if (!runnerSupportsProtocol(this.runnerProtocolVersion(child.runnerId), "campaignCommandBroker")) {
+      return { ok: false, status: 409, error: "The runner does not support confined campaign commands." };
+    }
+    const requestId = randomUUID();
+    try {
+      const answer = await this.hub.requestFromRunner(child.runnerId, requestId, {
+        type: "run_campaign_command", requestId, sessionId, worktreePath: child.worktreePath, input,
+      }, 125_000);
+      if (answer?.type === "campaign_command_result" && answer.sessionId === sessionId) {
+        return { ok: true, status: 200, data: answer.result };
+      }
+    } catch { /* Lost acknowledgement cannot prove whether the command ran. */ }
+    return { ok: false, status: 503, error: "The runner did not report the command result. Check worktree state before retrying." };
   }
 
   private campaignChildBehaviorError(session: SessionView, config: SessionConfig | undefined): CampaignRefusal | null {

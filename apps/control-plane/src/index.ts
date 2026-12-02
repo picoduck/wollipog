@@ -1663,6 +1663,7 @@ app.register(async (instance) => {
       case "github_merge_preflight_result":
       case "gitlab_merge_closures_result":
       case "forge_decision_action_result":
+      case "campaign_command_result":
       case "merge_closure_watch_result":
         if (runnerId) hub.resolveRunnerRequest(msg, runnerId);
         break;
@@ -4282,6 +4283,15 @@ const locationSwitchService = new LocationSwitchService(db, svc, hub, {
   },
 });
 registerLocationSwitchRoutes(app, { requestPrincipal, service: locationSwitchService });
+
+app.post("/api/sessions/:id/campaign-command", async (req, reply) => {
+  const { id } = req.params as { id: string };
+  const principal = requestPrincipal(req);
+  if (principal?.kind !== "agent" || principal.credentialSessionId !== id) {
+    return reply.code(403).send({ error: "A matching session credential is required." });
+  }
+  return respond(reply, await svc.runConfinedCampaignCommand(id, req.body));
+});
 
 app.post("/api/sessions/:id/github-issue-closures", async (req, reply) => {
   const { id } = req.params as { id: string };

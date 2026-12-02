@@ -163,6 +163,7 @@ const AGENT_CONTROL_API_ROUTES = new Set([
   "POST /api/sessions/:id/cross-model-reviews/:jobId/cancel",
   // A session's own runner-managed ref deletion (#3316); the route refuses other sessions.
   "POST /api/sessions/:id/worktrees/delete-refs",
+  "POST /api/sessions/:id/campaign-command",
   // A session's own review sessions (#3368); the routes refuse other sessions.
   "POST /api/sessions/:id/review-sessions",
   "GET /api/sessions/:id/review-sessions",
