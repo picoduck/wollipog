@@ -33,6 +33,15 @@ interface HostDeps {
   stat?: (path: string) => { uid: number; mode: number };
 }
 
+export function antigravityAppArmorRestrictsUserNamespaces(deps: HostDeps = {}): boolean {
+  if ((deps.platform ?? process.platform) !== "linux") return false;
+  try {
+    return (deps.readFile ?? ((path) => readFileSync(path, "utf8")))(USERNS_RESTRICTION).trim() === "1";
+  } catch {
+    return false;
+  }
+}
+
 /** Whether only root can replace `path`: root owns it and every directory above it, and none is
  * group- or world-writable. */
 function rootOwned(path: string, stat: NonNullable<HostDeps["stat"]>): boolean {
@@ -47,11 +56,9 @@ function rootOwned(path: string, stat: NonNullable<HostDeps["stat"]>): boolean {
  * namespaces without letting another program claim them, or undefined where that is not this
  * host's problem or cannot be done safely. */
 export function antigravityAppArmorFix(executable: string | undefined, deps: HostDeps = {}): string | undefined {
-  if ((deps.platform ?? process.platform) !== "linux" || !executable) return undefined;
+  if (!executable || !antigravityAppArmorRestrictsUserNamespaces(deps)) return undefined;
   if (!isAbsolute(executable) || UNSAFE_PATH.test(executable)) return undefined;
   try {
-    const restriction = (deps.readFile ?? ((path) => readFileSync(path, "utf8")))(USERNS_RESTRICTION).trim();
-    if (restriction !== "1") return undefined;
     const granted = rootOwned(executable, deps.stat ?? ((path) => statSync(path)));
     if (!granted && MANAGED_GENERATION.test(executable)) return undefined;
     const target = granted ? executable : ANTIGRAVITY_ROOT_OWNED_COPY;

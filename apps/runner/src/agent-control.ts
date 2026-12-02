@@ -507,6 +507,9 @@ export function provisionAgentControl(
     /** The same relay's FIFO channel directory, for a CLI inside a provider sandbox that refuses
      * every socket (#3270). Absent where the runner did not establish one. */
     providerRelayFifo?: string;
+    /** Native Antigravity only. Supply the stdio server for this launch without persisting it in
+     * the session's ACP configuration. The provider starts it outside its own terminal sandbox. */
+    onAntigravityMcp?: (server: AcpMcpStdioServer) => void;
     /** Operator-configured Project Locations exposed read-only to an Orchestrator. */
     orchestratorProjectPaths?: string[];
     /** The runner's Assistant thread proxies (#4663). Required to launch an `assistant` session. */
@@ -883,6 +886,15 @@ export function provisionAgentControl(
         spec.env[PI_ORCHESTRATOR_PRESET_TOOLS_ENV] = "1";
       }
     }
+  } else if (spec.driver === "acp" && config.onAntigravityMcp) {
+    config.onAntigravityMcp({
+      type: "stdio",
+      name: "wollipog",
+      ...runnerReentryCommand(host, "--agent-control-mcp"),
+      // The stdio process uses the same session credential and control-plane policies as the
+      // CLI. Do not pass the FIFO: that transport is for a command under the provider's sandbox.
+      env: Object.fromEntries(Object.keys(transportEnv).map((name) => [name, { fromEnv: name }])),
+    });
   }
 
   if (spec.driver === "claude-code") {
@@ -905,7 +917,8 @@ export function provisionAgentControl(
       ...(memory ? { forwardEnv: true } : {}),
     }, host.readCodexMcpInventory, log, config.onProcess);
   }
-  log(`agent control ${spec.sessionId}: CLI${["claude-code", "pi"].includes(spec.driver ?? "") || (orchestrator && spec.driver === "acp") ? " and MCP" : ""} provisioned`);
+  log(`agent control ${spec.sessionId}: CLI${["claude-code", "pi"].includes(spec.driver ?? "") ||
+    (spec.driver === "acp" && (orchestrator || config.onAntigravityMcp)) ? " and MCP" : ""} provisioned`);
   if (codexDriver && orchestrator && host.readCodexMcpInventory) {
     return provisionOrchestratorCodexDirectTools(spec, presetPermissions && strictProjectIsolation,
       host.readCodexMcpInventory, log, config.onProcess);

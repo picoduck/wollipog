@@ -1383,6 +1383,10 @@ const sessions: SessionManager = new SessionManager(() => {}, log, store, config
       }
       return { args: meta.args, managerRequired };
     } : undefined;
+    const antigravity = await prepareAntigravityLaunch(meta);
+    assertPreparationCurrent();
+    if (antigravity?.launchRefusal) return antigravity;
+    let antigravityMcp: SessionLaunchPreparation["antigravityMcp"];
     await provisionAgentControl(
       meta,
       {
@@ -1393,6 +1397,8 @@ const sessions: SessionManager = new SessionManager(() => {}, log, store, config
         registerCredential: registerAgentControlCredential,
         registerCredentialAndWait: registerAgentControlCredentialAndWait,
         orchestratorAgent: localAgent,
+        ...(antigravity?.acpCompatibility && !meta.antigravityFullControlChild
+          ? { onAntigravityMcp: (server) => { antigravityMcp = server; } } : {}),
         executionIsolationMode: config.executionIsolation.mode,
         ...await providerAgentControlRelay(meta),
         orchestratorProjectPaths: config.workspaces.map((workspace) => workspace.path),
@@ -1468,7 +1474,8 @@ const sessions: SessionManager = new SessionManager(() => {}, log, store, config
       ...(codexLaunchArgs ? { codexLaunchArgs } : {}),
       sessionCommandCatalogProvenance: JSON.stringify(meta.sessionSlashCommandProvenance ?? null),
       ...(codexPrompts.outcome !== "not_applicable" ? { codexPrompts: launchPrompts } : {}),
-      ...(await prepareAntigravityLaunch(meta)),
+      ...antigravity,
+      antigravityMcp,
     };
   },
   createPromptImageFetcher({

@@ -6,8 +6,10 @@ import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { spawnSync } from "@wollipog/test-support/bounded-child-process";
-import { ANTIGRAVITY_AGENT_ID } from "@wollipog/protocol";
+import { ANTIGRAVITY_AGENT_ID, PROTOCOL_VERSION, WOLLIPOG_AGENT_ACTOR_SESSION_HEADER, type AcpMcpStdioServer } from "@wollipog/protocol";
 import { quote } from "shell-quote";
+import { markAgentControlCredentialReady, provisionAgentControl, relayAgentControlRequest, removeAgentControlFiles } from "./agent-control.js";
+import { AgentControlRelaySockets } from "./agent-control-relay.js";
 import { AcpDriver } from "./drivers/acp-driver.js";
 import { resolveExecutionIsolation } from "./execution-isolation.js";
 import { managedWorktreeGitLayout, managedWorktreeGitWritableRoots, managedWorktreeReadOnlyPaths } from "./managed-worktree-sandbox.js";
@@ -138,14 +140,19 @@ test("an Antigravity provider can write and run its shell helper inside a real m
 test("Antigravity relaunches before edits and continues with worktree Auto under real bubblewrap", {
   skip: bubblewrapUsable() ? false : "bubblewrap cannot create a user namespace on this host",
   timeout: 60_000,
-}, () => antigravityWorktreeAutoScenario(false));
+}, () => antigravityWorktreeAutoScenario(false, true));
 
 test("Antigravity relaunch and worktree Auto permission flow completes with a simulated bubblewrap launch", {
   skip: process.platform !== "linux",
   timeout: 60_000,
-}, () => antigravityWorktreeAutoScenario(true));
+}, () => antigravityWorktreeAutoScenario(true, true));
 
-async function antigravityWorktreeAutoScenario(simulateBoundary: boolean): Promise<void> {
+test("Antigravity falling back after a late exec denial keeps the worktree and approval boundary", {
+  skip: process.platform !== "linux",
+  timeout: 60_000,
+}, () => antigravityWorktreeAutoScenario(true, false));
+
+async function antigravityWorktreeAutoScenario(simulateBoundary: boolean, restricted: boolean): Promise<void> {
   const { root, repoPath, worktreePath: sibling, home } = managedWorktreeFixture(process.cwd());
   const dataDir = join(root, "runner");
   const state = join(home, ".gemini", "antigravity-cli");
@@ -157,15 +164,40 @@ async function antigravityWorktreeAutoScenario(simulateBoundary: boolean): Promi
 
   const store = new SessionStore(join(dataDir, "sessions"));
   const sessionId = "s_antigravity_worktree_auto";
+  const configDir = join(root, "agent-control");
   const manager = new SessionManager(() => {}, () => {}, store, "runner", undefined,
-    simulateBoundary ? (_kind, opts, callbacks) => new AcpDriver(opts, callbacks, {
-      spawn: (spawnOptions) => spawnAgent({ ...spawnOptions, isolation: undefined }),
-    }) : undefined, dataDir, 1);
+    (_kind, opts, callbacks) => new AcpDriver(opts, callbacks, {
+      antigravityAppArmorRestrictsUserNamespaces: () => restricted,
+      ...(simulateBoundary ? { spawn: (spawnOptions) => spawnAgent({ ...spawnOptions, isolation: undefined }) } : {}),
+    }), dataDir, 1);
+  let selected: Awaited<ReturnType<SessionManager["requestWorktree"]>> | undefined;
+  let relayRequests = 0;
+  const relay = new AgentControlRelaySockets((id, request, signal) => relayAgentControlRequest(id, request, signal,
+    async (url, init) => {
+      relayRequests += 1;
+      assert.equal(String(url), `http://127.0.0.1/api/sessions/${sessionId}/worktrees`);
+      assert.equal(init?.method, "POST");
+      assert.equal(new Headers(init.headers).get(WOLLIPOG_AGENT_ACTOR_SESSION_HEADER), sessionId);
+      const { branch, baseRef } = JSON.parse(String(init.body));
+      assert.deepEqual({ branch, baseRef }, { branch: "agent/antigravity-auto", baseRef: "HEAD" });
+      selected = await manager.requestWorktree(id, { branch, baseRef }, undefined, { requestedBySession: true });
+      assert.equal(readFileSync(join(selected.worktree.path, "tracked.txt"), "utf8"), "base\n");
+      return Response.json(selected);
+    }));
+  const relayEndpoint = await relay.ensure(sessionId);
+  const cli = fileURLToPath(new URL("./cli.ts", import.meta.url));
   Object.defineProperty(manager, "prepareLaunch", {
-    value: (meta: SessionMeta) => {
+    value: async (meta: SessionMeta) => {
       meta.env = { HOME: home, FAKE_AGY_STATE: state, FAKE_AGY_EXECUTABLE: agy,
-        FAKE_AGY_MODE: "auto_sandbox_denied,worktree_auto_fixture" };
-      return { acpCompatibility: { profile: "antigravity", resumable: true } };
+        FAKE_AGY_MODE: `auto_exec_eperm,worktree_auto_fixture${restricted ? ",silent_handoff" : ""}` };
+      let antigravityMcp: AcpMcpStdioServer | undefined;
+      await provisionAgentControl(meta, {
+        controlPlaneUrl: "ws://127.0.0.1/runner", controlPlaneProtocolVersion: PROTOCOL_VERSION,
+        executionIsolationMode: "provider", providerRelayEndpoint: relayEndpoint,
+        onAntigravityMcp: (server) => { antigravityMcp = server; },
+        registerCredential: (id, hash) => markAgentControlCredentialReady(configDir, id, hash),
+      }, () => {}, { configDir, isSea: false, execPath: process.execPath, execArgv: ["--import", "tsx"], scriptPath: cli });
+      return { acpCompatibility: { profile: "antigravity", resumable: true }, antigravityMcp };
     },
   });
   if (simulateBoundary) {
@@ -192,23 +224,32 @@ async function antigravityWorktreeAutoScenario(simulateBoundary: boolean): Promi
       driver: "acp", command: agy, args: ["acp"], context: { kind: "native" }, useWorktree: false,
       config: { permissionMode: "auto" }, env: {},
     }), true, JSON.stringify(events().slice(-8)));
-    // The fixture's form holds the original turn open while its worktree request is processed.
-    manager.prompt(sessionId, "Ask fixture question form");
-    const form = await until(() => events().find((event) => event.kind === "question_request"), "initial turn never started");
-    const { worktree, isolation } = await manager.requestWorktree(sessionId, {
-      baseRef: "HEAD", branch: "agent/antigravity-auto",
-    }, undefined, { requestedBySession: true });
+    // The fake agy calls the shipped stdio adapter from the primary checkout. The synthetic
+    // control plane forwards the session-authenticated worktree request to the real manager.
+    manager.prompt(sessionId, "Fixture create managed worktree");
+    const { worktree, isolation } = await until(() => selected, "MCP did not select the managed worktree");
     assert.deepEqual(isolation, { writableNow: false, writableAtNextLaunch: true, continuesAfterRelaunch: true });
-    assert.equal(readFileSync(join(worktree.path, "tracked.txt"), "utf8"), "base\n");
-    manager.answerQuestion(sessionId, form.requestId, {}, "dismiss");
-    // The relaunch continuation tries git status once in native Auto. The fixture emits the
-    // exact nesting-refusal diagnostic even on CI kernels where nested user namespaces work.
+    // Model the exec diagnostic on hosts that allow nesting. In the restricted case, the
+    // continuation's first RPC silently ends and the nudge must run git status without a prompt.
     await until(() => store.readMeta(sessionId)?.status === "idle" &&
       events().find((event) => event.kind === "error" && event.source === "antigravity_worktree_auto"),
-    "native Auto did not fall back after relaunch");
+    "Worktree Auto did not engage");
+    assert.equal(relayRequests, 1);
     assert.equal(store.readMeta(sessionId)?.config.permissionMode, "auto");
     assert.ok(events().some((event) => event.kind === "stderr" &&
       event.text.includes("Runner continued the task in worktree agent/antigravity-auto")));
+    const calls: Array<{ method: string; activeMode?: string; promptTexts?: string[] }> =
+      readFileSync(join(state, "calls.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    const prompts = calls.filter(({ method }) => method === "session/prompt");
+    assert.deepEqual(prompts.map(({ activeMode }) => activeMode), restricted ? ["auto", "default", "default"] : ["auto", "auto"]);
+    assert.match(prompts[1]?.promptTexts?.join("\n") ?? "", /Conversation so far:.*writableNow.*false/su);
+    if (restricted) {
+      assert.ok(events().some((event) => event.kind === "agent_message" && event.text === "completed"));
+      assert.equal(events().some((event) => event.kind === "tool_call_update" && event.status === "failed"), false);
+    } else {
+      assert.ok(events().some((event) => event.kind === "tool_call_update" && event.status === "failed" &&
+        event.text?.includes("operation not permitted")));
+    }
     for (const action of ["read", "edit", "status", "add", "commit"]) {
       const from = events().length;
       manager.prompt(sessionId, `fixture worktree ${action}`);
@@ -228,6 +269,8 @@ async function antigravityWorktreeAutoScenario(simulateBoundary: boolean): Promi
   } finally {
     manager.stop(sessionId);
     manager.shutdownAll();
+    await relay.closeAll();
+    removeAgentControlFiles(sessionId, configDir);
   }
 }
 

@@ -18,7 +18,7 @@
 // FAKE_AGY_VERSION: the version `--version` prints. A fake managed release (fake-release.ts) sets
 // it, and its own FAKE_AGY_MODE, in the wrapper script inside its archive.
 // FAKE_AGY_LABEL: names the copy (for example a managed release) in environments.jsonl.
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -161,9 +161,10 @@ if (args[0] === "acp" && args[1] === "--login") {
     const kind = fixture?.kind ?? "execute";
     const tool = { toolCallId, name: fixture?.name ?? "run_command", args, kind, title, rawInput: args };
     update(sessionId, { sessionUpdate: "tool_call", ...tool, status: "in_progress" });
-    if (modes.has("auto_sandbox_denied") && config.mode === "auto" && kind === "execute") {
+    if ((modes.has("auto_sandbox_denied") || modes.has("auto_exec_eperm")) && config.mode === "auto" && kind === "execute") {
       const output = `Created At: 2026-11-23T12:00:00Z\nCompleted At: 2026-11-23T12:00:01Z\nCommand failed to run: fork/exec ${process.env.FAKE_AGY_EXECUTABLE}: operation not permitted.\n\nNo output from the command.`;
-      update(sessionId, { sessionUpdate: "tool_call_update", toolCallId, status: "completed", rawOutput: { output },
+      update(sessionId, { sessionUpdate: "tool_call_update", toolCallId,
+        status: modes.has("auto_exec_eperm") ? "failed" : "completed", rawOutput: { output },
         content: [{ type: "content", content: { type: "text", text: output } }] });
       return endTurn("end_turn");
     }
@@ -225,6 +226,36 @@ if (args[0] === "acp" && args[1] === "--login") {
     };
   }
   const sessionCwds = new Map();
+  const sessionMcpServers = new Map();
+  const createWorktree = (sessionId) => {
+    const server = sessionMcpServers.get(sessionId)?.find(({ name }) => name === "wollipog");
+    const message = (text) => {
+      if (!turn) return;
+      update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
+      endTurn("end_turn");
+    };
+    if (!server?.command) return message("Fixture could not find the Wollipog MCP server.");
+    const child = spawn(server.command, server.args, {
+      cwd: sessionCwds.get(sessionId),
+      env: { ...process.env, ...Object.fromEntries(server.env.map(({ name, value }) => [name, value])) },
+      stdio: ["pipe", "pipe", "ignore"],
+    });
+    const replies = createInterface({ input: child.stdout });
+    const call = (id, method, params) => child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+    child.stdin.on("error", () => child.kill());
+    child.once("error", () => message("Fixture could not start the Wollipog MCP server."));
+    child.once("exit", () => message("Fixture Wollipog MCP server exited before replying."));
+    replies.on("line", (line) => {
+      const { id, result, error } = JSON.parse(line);
+      if (id === 1 && result?.capabilities?.tools) {
+        call(2, "tools/call", { name: "create_worktree", arguments: { branch: "agent/antigravity-auto", baseRef: "HEAD" } });
+      } else {
+        message(result?.content?.[0]?.text ?? error?.message ?? "Unexpected worktree reply");
+        child.stdin.end();
+      }
+    });
+    call(1, "initialize", { protocolVersion: "2024-11-05", clientInfo: { name: "fake-agy", version: "1" } });
+  };
   /** Answers awaited for requests the fixture sent the client, by request id. */
   const clientRequests = new Map();
   let formElicitation = false;
@@ -375,13 +406,18 @@ if (args[0] === "acp" && args[1] === "--login") {
         return send({ id: request.id, error: { code: -32603, message: "Quota exhausted for fixture-user@example.com; try again later" } });
       }
       turn = { id: request.id, permission: null };
+      if (modes.has("silent_handoff") && text.includes("Conversation so far:")) return endTurn("end_turn");
       update(sessionId, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Reading the request." } });
+      if (modes.has("worktree_auto_fixture") && text.startsWith("Fixture create managed worktree")) {
+        return createWorktree(sessionId);
+      }
       if (/schedule fixture question/iu.test(text)) {
         endTurn("end_turn");
         return askQuestion(sessionId, "form");
       }
       const operation = /fixture worktree (read|edit|status|add|commit|push)/u.exec(text)?.[1] ??
-        (text.includes("Wollipog relaunched this session in the worktree you switched to:") ? "status" : undefined);
+        (/Wollipog relaunched this session in the worktree you switched to:|Continue the task in the current worktree/u.test(text)
+          ? "status" : undefined);
       if (modes.has("worktree_auto_fixture") && operation) {
         const cwd = sessionCwds.get(sessionId);
         return runCommand(sessionId, cwd, worktreeOperation(operation, cwd));
@@ -438,6 +474,7 @@ if (args[0] === "acp" && args[1] === "--login") {
       }
       const sessionId = `fixture-session-${process.pid}`;
       sessionCwds.set(sessionId, request.params?.cwd);
+      sessionMcpServers.set(sessionId, request.params?.mcpServers);
       // Persisted unless agy's state directory is read-only (runner execution isolation).
       if (sessionsDir && !modes.has("no_persist")) {
         mkdirSync(sessionsDir, { recursive: true });
