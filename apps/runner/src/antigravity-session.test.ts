@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { after, before, beforeEach, test } from "node:test";
-import type { AcpRuntimeCapabilities, AgentCapabilities, AgentDefinition, AntigravitySetupView, SessionConfig, SessionEventPayload } from "@wollipog/protocol";
-import { campaignContainedOperation, HUMAN_ONLY_PARENT_CONTROL_POLICY, resolveCampaignAuthority } from "@wollipog/protocol";
+import type { AcpMcpStdioServer, AcpRuntimeCapabilities, AgentCapabilities, AgentDefinition, AntigravitySetupView, SessionConfig, SessionEventPayload, SessionLaunchSpec } from "@wollipog/protocol";
+import { campaignContainedOperation, HUMAN_ONLY_PARENT_CONTROL_POLICY, PROTOCOL_VERSION, resolveCampaignAuthority, WOLLIPOG_AGENT_ACTOR_SESSION_HEADER } from "@wollipog/protocol";
+import { agentControlTokenPath, markAgentControlCredentialReady, provisionAgentControl, relayAgentControlRequest, removeAgentControlFiles } from "./agent-control.js";
+import { AGENT_CONTROL_RELAY_KEY_ENV, AGENT_CONTROL_RELAY_KEY_FILE_ENV, AgentControlRelaySockets } from "./agent-control-relay.js";
 import { negotiateAcpInitialize } from "./acp-contract.js";
 import { resolveAcpSessionContext } from "./acp-session-context.js";
 import {
@@ -76,6 +78,8 @@ const BWRAP = { mode: "bwrap", network: "inherit" } as const;
 
 function calls(): Array<{ method: string; clientInfo?: { name?: string } | null; outcome?: unknown;
   mcpServerNames?: string[]; fullPermissions?: boolean; activeMode?: string; promptTexts?: string[];
+  wollipogMcp?: { command: string; args: string[]; env: Array<{ name: string; value: string }>; type?: string };
+  inheritedRawRelayKey?: boolean; tools?: string[];
   clientCapabilities?: { elicitation?: unknown }; result?: unknown; error?: { code: number } }> {
   const path = join(state, "calls.jsonl");
   return existsSync(path) ? readFileSync(path, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)) : [];
@@ -419,13 +423,13 @@ test("a launch uses the setup's executable and exact credential context, and res
   assert.equal(provider.command, "/opt/agy/bin/agy");
   assert.deepEqual(provider.args, ["acp"]);
   assert.deepEqual(provider.env, context.env);
-  assert.deepEqual(provider.scrubInheritedEnv, context.scrubInheritedEnv);
+  assert.deepEqual(provider.scrubInheritedEnv, [...context.scrubInheritedEnv, AGENT_CONTROL_RELAY_KEY_ENV, "WOLLIPOG_TOKEN"]);
   assert.ok(provider.scrubInheritedEnv.includes("GEMINI_API_KEY") && provider.scrubInheritedEnv.includes("GOOGLE_CLOUD_PROJECT"));
   assert.equal(provider.acpCompatibility.profile, "antigravity");
   assert.equal(provider.acpCompatibility.resumable, true);
   assert.deepEqual(provider.acpCompatibility.withheldEnvironment, {
     names: ["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL", "AGY_ADC_AUTH", "GOOGLE_APPLICATION_CREDENTIALS",
-      "GOOGLE_GENAI_USE_VERTEXAI"],
+      "GOOGLE_GENAI_USE_VERTEXAI", AGENT_CONTROL_RELAY_KEY_ENV, "WOLLIPOG_TOKEN"],
     prefixes: ["GOOGLE_CLOUD_"],
   });
   assert.equal(antigravitySessionLaunch(setup({}), context, BWRAP).acpCompatibility.resumable, false);
@@ -543,6 +547,106 @@ test("Antigravity starts and resumes with stdio MCP when configured remote trans
     assert.match(notice ?? "", /remote-docs \(HTTP\).*activity \(SSE\)/);
     assert.doesNotMatch(notice ?? "", /https:|UNSET_ANTIGRAVITY_TEST_MCP_TOKEN/);
   }
+});
+
+test("a Full Control Antigravity child can use session-scoped Wollipog MCP tools on open and resume", { timeout: 25_000 }, async () => {
+  signIn();
+  process.env.FAKE_AGY_MODE = "inspect_mcp";
+  const cwd = mkdtempSync(join(root, "worktree-"));
+  const configDir = join(state, "agent-control");
+  const sessionId = "s_antigravity_mcp";
+  const callsToControlPlane: string[] = [];
+  let bearer = "";
+  const relay = new AgentControlRelaySockets((id, request, signal) => relayAgentControlRequest(id, request, signal,
+    async (url, init) => {
+      callsToControlPlane.push(new URL(String(url)).pathname);
+      const headers = new Headers(init?.headers);
+      assert.equal(headers.get(WOLLIPOG_AGENT_ACTOR_SESSION_HEADER), sessionId);
+      bearer = headers.get("authorization")?.replace(/^Bearer /u, "") ?? "";
+      return Response.json({ session: { id: sessionId, status: "idle" } });
+    }));
+  const view = setup({ executable: { path: agy } });
+  const launchLogs: string[] = [];
+  const cli = fileURLToPath(new URL("./cli.ts", import.meta.url));
+  const staleKey = "fixture-stale-relay-key";
+  try {
+    const providerRelayEndpoint = await relay.ensure(sessionId);
+    let resumeId: string | undefined;
+    let relayKeyFile: string | undefined;
+    for (const method of ["session/new", "session/resume"]) {
+      const spec: SessionLaunchSpec = {
+        sessionId, workspaceId: "fixture", workspacePath: cwd, agentId: ANTIGRAVITY_AGENT_ID, command: agy,
+        args: ["acp"], env: { [AGENT_CONTROL_RELAY_KEY_ENV]: staleKey, WOLLIPOG_PERMISSION_PRESET: "orchestrator" },
+        driver: "acp", context: { kind: "native" }, useWorktree: true, antigravityFullControlChild: true,
+      };
+      let server: AcpMcpStdioServer | undefined;
+      await provisionAgentControl(spec, {
+        controlPlaneUrl: "ws://127.0.0.1/runner", controlPlaneProtocolVersion: PROTOCOL_VERSION,
+        executionIsolationMode: "provider", providerRelayEndpoint,
+        registerCredential: (id, hash) => markAgentControlCredentialReady(configDir, id, hash),
+        onAntigravityMcp: (value) => { server = value; },
+      }, (line) => launchLogs.push(line),
+      { configDir, isSea: false, execPath: process.execPath, execArgv: ["--import", "tsx"], scriptPath: cli });
+      assert.ok(server);
+      relayKeyFile = spec.env[AGENT_CONTROL_RELAY_KEY_FILE_ENV];
+      assert.ok(relayKeyFile);
+      assert.equal(statSync(relayKeyFile).mode & 0o777, 0o600);
+      assert.equal(existsSync(agentControlTokenPath(configDir, sessionId)), false);
+      const sessionContext = resolveAcpSessionContext({ runner: [
+        server,
+        { type: "http", name: "company-docs", url: "https://docs.example/mcp" },
+        { type: "sse", name: "activity", url: "https://activity.example/events" },
+      ] });
+      const { driver, seen } = launchDriver(view, PROVIDER, cwd, resumeId, {
+        layeredEnv: spec.env, sessionContext, campaignOperationAttestation: true,
+      });
+      await driver.initialize();
+      const providerSessionId = await driver.newSession(cwd);
+      if (resumeId) assert.equal(providerSessionId, resumeId);
+      resumeId = providerSessionId;
+      assert.equal(await driver.prompt("Fixture inspect Wollipog MCP"), "end_turn");
+      assert.ok(seen.events.some((event) => event.kind === "agent_message" && event.text.includes(sessionId)));
+      const records = calls();
+      const request = records.find((entry) => entry.method === method);
+      assert.deepEqual(request?.mcpServerNames, ["wollipog"]);
+      assert.equal(request?.wollipogMcp?.type, undefined, "ACP stdio has no wire discriminator");
+      assert.ok(request?.wollipogMcp?.args.includes("--agent-control-mcp"));
+      assert.equal(request?.inheritedRawRelayKey, false);
+      assert.ok(request?.wollipogMcp?.env.some(({ name, value }) => name === AGENT_CONTROL_RELAY_KEY_FILE_ENV && value === relayKeyFile));
+      assert.ok(!request?.wollipogMcp?.env.some(({ name }) => name === AGENT_CONTROL_RELAY_KEY_ENV));
+      const toolNames = records.filter((entry) => entry.method === "mcp/tools/list").at(-1)?.tools ?? [];
+      for (const tool of ["request_workflow_decision", "get_workflow_decision", "consume_workflow_decision",
+        "request_review_session", "park_on_pull_request", "get_session"]) assert.ok(toolNames.includes(tool), tool);
+      assert.ok(!toolNames.includes("get_campaign"), "the child never gets Orchestrator tools");
+      assert.equal(callsToControlPlane.at(-1), `/api/sessions/${sessionId}`);
+      assert.match(bearer, /^wollipoga_/u);
+      const recorded = JSON.stringify({ request, seen, launchLogs, args: spec.args, env: spec.env });
+      for (const credential of [readFileSync(relayKeyFile, "utf8"), bearer, staleKey]) {
+        assert.equal(recorded.includes(credential), false, "a credential entered the launch environment, wire descriptor, or logs");
+      }
+      assert.ok(seen.stderr.some((line) => /company-docs \(HTTP\).*activity \(SSE\)/u.test(line)));
+      driver.dispose();
+    }
+    assert.deepEqual(callsToControlPlane, Array(2).fill(`/api/sessions/${sessionId}`));
+    removeAgentControlFiles(sessionId, configDir);
+    assert.ok(relayKeyFile && !existsSync(relayKeyFile));
+  } finally {
+    removeAgentControlFiles(sessionId, configDir);
+    await relay.closeAll();
+  }
+});
+
+test("Antigravity reports a Wollipog MCP startup failure with provider details withheld", async () => {
+  signIn();
+  process.env.FAKE_AGY_MODE = "mcp_start_failure";
+  const { driver, seen } = launchDriver(setup({ executable: { path: agy } }), PROVIDER, root, undefined, {
+    sessionContext: { mcpServers: [{ type: "stdio", name: "wollipog", command: process.execPath, args: ["--agent-control-mcp"] }] },
+  });
+  await driver.initialize();
+  await driver.newSession(root);
+  await waitFor(() => seen.stderr.find((line) => line.includes("could not start the Wollipog MCP server")));
+  assert.doesNotMatch(serialized(seen), /private provider detail|fixture-user@example\.com/u);
+  driver.dispose();
 });
 
 test("a session streams replies, advertises agy's models, efforts and modes, and keeps its account out of the transcript", async () => {

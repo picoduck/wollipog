@@ -14,6 +14,7 @@ import {
   type AgentDefinition, type AntigravitySetupView,
 } from "@wollipog/protocol";
 import type { AcpCompatibility } from "./acp-compatibility.js";
+import { AGENT_CONTROL_RELAY_KEY_ENV } from "./agent-control-relay.js";
 import {
   ANTIGRAVITY_AMBIENT_CREDENTIAL_ENV,
   ANTIGRAVITY_AMBIENT_CREDENTIAL_PREFIXES,
@@ -150,13 +151,16 @@ export function antigravitySessionLaunch(
   isolation: Pick<RunnerExecutionIsolation, "mode">,
 ): AntigravitySessionLaunch {
   const command = setup.executable?.path;
+  // An agy launch can inherit the runner's environment, including from a nested runner.
+  // The session MCP descriptor and the CLI use protected file paths for their credentials.
+  const withheld = [...ANTIGRAVITY_AMBIENT_CREDENTIAL_ENV, AGENT_CONTROL_RELAY_KEY_ENV, "WOLLIPOG_TOKEN"];
   return {
     ...(command ? { command } : {}),
     args: [...ANTIGRAVITY_ACP_ARGS],
     env: { ...context.env },
-    scrubInheritedEnv: [...context.scrubInheritedEnv],
+    scrubInheritedEnv: [...context.scrubInheritedEnv, AGENT_CONTROL_RELAY_KEY_ENV, "WOLLIPOG_TOKEN"],
     acpCompatibility: { profile: "antigravity", resumable: antigravityResumable(isolation),
-      withheldEnvironment: { names: [...ANTIGRAVITY_AMBIENT_CREDENTIAL_ENV], prefixes: [...ANTIGRAVITY_AMBIENT_CREDENTIAL_PREFIXES] },
+      withheldEnvironment: { names: withheld, prefixes: [...ANTIGRAVITY_AMBIENT_CREDENTIAL_PREFIXES] },
       ...(Object.keys(context.env).length ? { pinnedEnvironment: { ...context.env } } : {}),
       deadlines: { ...ANTIGRAVITY_LAUNCH_DEADLINES } },
   };

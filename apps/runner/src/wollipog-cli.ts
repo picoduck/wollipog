@@ -40,11 +40,24 @@ import { RUNNER_APP_ARGUMENT_INDEX } from "./runner-entry.js";
 import {
   AGENT_CONTROL_RELAY_ENDPOINT_ENV,
   AGENT_CONTROL_RELAY_KEY_ENV,
+  AGENT_CONTROL_RELAY_KEY_FILE_ENV,
   agentControlRelayFetch,
 } from "./agent-control-relay.js";
 import { AGENT_CONTROL_RELAY_FIFO_ENV, agentControlFifoRelayFetch } from "./agent-control-fifo-relay.js";
 
 type Write = (text: string) => void;
+
+function readRelayKey(env: NodeJS.ProcessEnv): string | undefined {
+  const file = env[AGENT_CONTROL_RELAY_KEY_FILE_ENV];
+  if (!file) return env[AGENT_CONTROL_RELAY_KEY_ENV];
+  try {
+    const key = readFileSync(file, "utf8").trim();
+    if (/^[A-Za-z0-9_-]{43}$/u.test(key)) return key;
+  } catch {
+    // Keep the path and file contents out of CLI and MCP startup errors.
+  }
+  throw new Error("runner relay key file is missing or invalid");
+}
 
 function readToken(env: NodeJS.ProcessEnv, tokenFile?: string): string {
   const file = tokenFile ?? env.WOLLIPOG_SESSION_TOKEN_FILE ?? env.WOLLIPOG_TOKEN_FILE;
@@ -1076,14 +1089,14 @@ export async function runWollipogCli(
   const cpUrl = (option(args, "--url") ?? env.WOLLIPOG_CONTROL_PLANE_URL ?? "").replace(/\/+$/, "");
   const sessionId = env.WOLLIPOG_SESSION_ID ?? "";
   const relayEndpoint = env[AGENT_CONTROL_RELAY_ENDPOINT_ENV];
-  const relayKey = env[AGENT_CONTROL_RELAY_KEY_ENV];
   const explicitTokenFile = option(args, "--token-file");
   let activeFetch = fetchImpl;
   let token = "";
   try {
     if (explicitTokenFile) {
       token = readToken(env, explicitTokenFile);
-    } else if (relayEndpoint || relayKey) {
+    } else if (relayEndpoint || env[AGENT_CONTROL_RELAY_KEY_ENV] || env[AGENT_CONTROL_RELAY_KEY_FILE_ENV]) {
+      const relayKey = readRelayKey(env);
       if (!relayEndpoint || !relayKey) throw new Error("incomplete runner relay configuration");
       // A shell command may run inside a provider sandbox that refuses every socket, so the CLI
       // takes the session's FIFO channel when the runner injected one (#3270). The MCP adapter
@@ -1205,10 +1218,10 @@ export async function runAgentControlMcp(env: NodeJS.ProcessEnv): Promise<void> 
   const cpUrl = (env.WOLLIPOG_CONTROL_PLANE_URL ?? "").replace(/\/+$/, "");
   const selfSessionId = env.WOLLIPOG_SESSION_ID ?? "";
   const relayEndpoint = env[AGENT_CONTROL_RELAY_ENDPOINT_ENV];
-  const relayKey = env[AGENT_CONTROL_RELAY_KEY_ENV];
   let fetchImpl: McpFetch = globalThis.fetch;
   let token = "";
   try {
+    const relayKey = readRelayKey(env);
     if (relayEndpoint || relayKey) {
       if (!relayEndpoint || !relayKey) throw new Error("incomplete runner relay configuration");
       fetchImpl = agentControlRelayFetch(relayEndpoint, relayKey);

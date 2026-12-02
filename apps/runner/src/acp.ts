@@ -294,6 +294,9 @@ export class AcpClient {
     this.sessionContext = opts.sessionContext;
     const env = compatibleAcpEnvironment(opts.env, launch.compatibility);
     this.mcpEnvironment = { ...process.env, ...env };
+    for (const name of opts.scrubInheritedEnv ?? []) {
+      if (!(name in env)) delete this.mcpEnvironment[name];
+    }
     const context = opts.context ?? { kind: "native" as const };
     this.filesystem = new AcpFilesystemService(opts.cwd, context);
     this.terminals = new AcpTerminalService(this.filesystem, context, opts.isolation, { cgroup: opts.reviewWriterCgroup });
@@ -313,8 +316,21 @@ export class AcpClient {
     );
 
     this.child.stderr.setEncoding("utf8");
+    let reportedWollipogMcpFailure = false;
     this.child.stderr.on("data", (t: string) => {
-      if (this.disposed || !acpStderrMirrored(this.compatibility)) return;
+      if (this.disposed) return;
+      if (!acpStderrMirrored(this.compatibility)) {
+        // agy's stderr can contain account data. Recognize its MCP failure diagnostic while
+        // emitting only runner-authored text. Never copy the provider's failure detail.
+        if (!reportedWollipogMcpFailure && this.compatibility?.profile === "antigravity" &&
+            this.sessionContext?.mcpServers?.some((server) => server.type === "stdio" &&
+              /^wollipog(?:-\d+)?$/u.test(server.name) && server.args?.includes("--agent-control-mcp")) &&
+            /MCP server "?wollipog(?:-\d+)?"? failed:/iu.test(t)) {
+          reportedWollipogMcpFailure = true;
+          this.ev.onStderr("Google Antigravity reported that it could not start the Wollipog MCP server. Wollipog session tools may be unavailable.");
+        }
+        return;
+      }
       const text = String(t).trim();
       if (text) this.ev.onStderr(text);
     });
