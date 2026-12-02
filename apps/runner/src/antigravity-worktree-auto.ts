@@ -3,16 +3,17 @@ import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { parse } from "shell-quote";
 import type { ApprovalContext } from "@wollipog/protocol";
 import { antigravityToolOperation, antigravityToolRecord } from "./antigravity-tool-operation.js";
+import { isReadOnlyPipelineFilter } from "./orchestrator-provider-permissions.js";
 
 export const ANTIGRAVITY_WORKTREE_AUTO_NOTICE =
   "Google Antigravity’s terminal sandbox could not start inside this managed worktree. " +
-  "Wollipog’s Auto Mode approves routine file operations and local Git commands inside this worktree. " +
-  "Other requests, including remote Git operations and compound shell commands, still need approval.";
+  "Wollipog’s Auto Mode approves routine file operations, local Git commands, and certain read-only pipelines inside this worktree. " +
+  "Other requests, including remote Git operations, command chains, and redirections, still need approval.";
 
-/** Only a single invocation with literal words. Quoting supports paths with spaces, search
- * patterns, and commit messages. Expansions, shell operators, and escapes stay interactive. */
-const WORD = "[A-Za-z0-9_./:=+%@,^-]+|'[^'\\\\`$!\\x00-\\x1f]*'|\"[^\"\\\\`$!\\x00-\\x1f]*\"";
-const SINGLE_COMMAND = new RegExp(`^(?:${WORD})(?:[ \\t]+(?:${WORD}))*$`, "u");
+// Only whole literal words and plain pipes. Inside double quotes, permit only backslashes
+// that the shell preserves, so stripping the surrounding quotes yields the expected argv.
+const TOKEN = /([ \t]*)(\||[A-Za-z0-9_./:=+%@,^-]+|'[^'\x00-\x1f]*'|"(?:[^"\\`$!\x00-\x1f]|\\[^"\\`$\x00-\x1f])*")/gyu;
+const RESTRICTED_WORD = /[\\`$!]/u;
 const REVISION = /^[A-Za-z0-9_][A-Za-z0-9_./^@-]*$/u;
 
 function withinWorktree(root: string, cwd: string, value: unknown, allowMissing = false): boolean {
@@ -51,15 +52,18 @@ function revisions(args: string[], ...flags: string[]): boolean {
     (REVISION.test(arg) && !arg.includes("..") && !arg.split("/").includes(".git")));
 }
 
-/** Ordinary Git hooks and filters may run. Git and its children stay in the existing runner
- * boundary with the same mounts and network policy. Match exact option spellings so config
- * overrides, external tools, and remote operations stay interactive. */
-const COMMANDS = new Map<string, CommandRule>([
+const READ_ONLY_COMMANDS = new Map<string, CommandRule>([
   ["pwd", (args) => args.length === 0],
   ["ls", (args, { paths }) => paths(args, ["-a", "-l", "-al", "-la", "-lh", "-lah"])],
   ["cat", (args, { paths }) => args.length > 0 && paths(args)],
   ["rg", (args, { paths }) => search(args, paths, ["-n", "-i", "-F", "-l", "--line-number", "--fixed-strings", "--files"])],
   ["grep", (args, { paths }) => search(args, paths, ["-n", "-i", "-F", "-l", "-r"])],
+]);
+
+/** Ordinary Git hooks and filters may run. Git and its children stay in the existing runner
+ * boundary with the same mounts and network policy. Keep Git operations standalone, and match
+ * exact option spellings so config overrides, external tools, and remote operations stay interactive. */
+const GIT_COMMANDS = new Map<string, CommandRule>([
   ["git status", (args) => flagsOnly(args, "-s", "-b", "-sb", "--short", "--branch", "--porcelain", "--porcelain=v1", "--porcelain=v2")],
   ["git diff", (args, { gitPaths }) => gitPaths(args, ["--cached", "--staged", "--stat", "--name-only", "--name-status", "--no-ext-diff", "--no-textconv", "--check"])],
   ["git log", (args) => revisions(args, "--oneline", "--stat", "--no-decorate") ||
@@ -90,6 +94,7 @@ function search(args: string[], paths: OperandRule, flags: string[]): boolean {
   const rest = args.slice(positional + (delimiter ? 1 : 0));
   if (hasPattern && (!rest[0] || (!delimiter && rest[0].startsWith("-")))) return false;
   const operands = hasPattern ? rest.slice(1) : rest;
+  if (operands.some((arg) => RESTRICTED_WORD.test(arg))) return false;
   return paths(delimiter ? ["--", ...operands] : operands);
 }
 
@@ -111,16 +116,53 @@ function pathOperands(args: string[], flags: string[], valid: (path: string) => 
   return true;
 }
 
+function literalPipeline(source: string): [string[], ...string[][]] | undefined {
+  const expected: (string | null)[] = [];
+  let end = 0;
+  for (const [match, space, token] of source.matchAll(TOKEN)) {
+    end += match.length;
+    if (token === "|") {
+      expected.push(null);
+    } else {
+      if (!token || (!space && expected.length > 0 && expected.at(-1) !== null)) return;
+      const quoted = token.startsWith("'") || token.startsWith('"');
+      // zsh expands a bare leading equals sign to an executable path.
+      if (!quoted && token.startsWith("=")) return;
+      expected.push(quoted ? token.slice(1, -1) : token);
+    }
+  }
+  if (end !== source.length) return;
+
+  // shell-quote can consume syntax or transform escapes. Require the exact words and
+  // operator positions proven by the restricted grammar before using its result.
+  const parsed = parse(source);
+  if (parsed.length !== expected.length) return;
+  const stages: [string[], ...string[][]] = [[]];
+  for (const [index, token] of parsed.entries()) {
+    const stage = stages.at(-1)!;
+    if (typeof token === "string" && token === expected[index]) {
+      stage.push(token);
+    } else if (expected[index] === null && typeof token === "object" && "op" in token && token.op === "|" && stage.length) {
+      stages.push([]);
+    } else {
+      return;
+    }
+  }
+  if (stages.at(-1)!.length) return stages;
+}
+
 function commandAllowed(root: string, { input: command, cwd = root }: Extract<ApprovalContext["operation"], { kind: "command" }>): boolean {
   if (typeof cwd !== "string" || !isAbsolute(cwd) || !withinWorktree(root, root, cwd) ||
       typeof command !== "string" || command.length > 8192 || /[\x00-\x08\x0a-\x1f]/u.test(command)) return false;
-  const source = command.replace(/^[ \t]+|(?<=[^ \t])[ \t]+$/gu, "");
-  if (!SINGLE_COMMAND.test(source)) return false;
-  const words = parse(source);
-  if (!words.every((word): word is string => typeof word === "string")) return false;
-  const [binary, ...args] = words;
-  if (binary === "git" && (resolve(cwd) !== root || !args.length)) return false;
-  const rule = binary === "git" ? COMMANDS.get(`git ${args.shift()}`) : COMMANDS.get(binary ?? "");
+  const stages = literalPipeline(command.replace(/^[ \t]+|(?<=[^ \t])[ \t]+$/gu, ""));
+  if (!stages) return false;
+  const [[binary, ...args], ...filters] = stages;
+  // awk's narrowly allowed field reference contains a literal dollar sign in single quotes.
+  if (!filters.every((stage) =>
+    (stage[0] === "awk" || stage.every((arg) => !RESTRICTED_WORD.test(arg))) && isReadOnlyPipelineFilter(stage))) return false;
+  if (binary !== "rg" && binary !== "grep" && args.some((arg) => RESTRICTED_WORD.test(arg))) return false;
+  if (binary === "git" && (filters.length > 0 || resolve(cwd) !== root || !args.length)) return false;
+  const rule = binary === "git" ? GIT_COMMANDS.get(`git ${args.shift()}`) : READ_ONLY_COMMANDS.get(binary ?? "");
   return rule?.(args, {
     paths: (operands, flags = []) => pathOperands(operands, flags, (path) => withinWorktree(root, cwd, path)),
     gitPaths: (operands, flags = []) => pathOperands(operands, flags, (path) => withinWorktree(root, root, path, true)),

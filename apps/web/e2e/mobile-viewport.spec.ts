@@ -2,7 +2,6 @@ import { devices, expect, test, type Locator, type Page } from "@playwright/test
 import { GLOBAL_VIEW_ITEMS, viewPath, viewTitle, type View } from "../src/navigation.js";
 import { RAIL_PREFERENCES_STORAGE_KEY, defaultRailPreferences, phoneBarViews } from "../src/rail-preferences.js";
 import { instanceStorageKey } from "../src/instance-storage.js";
-import { DEFAULT_EXPERIMENT_FLAGS } from "../src/experiments.js";
 import { KEYBOARD_DISMISS_BLUR_EVENT } from "../src/mobile-viewport.js";
 import { dialogMotionSettled } from "./dialog-motion.js";
 import { glyphUnderMark } from "./rail-marks.js";

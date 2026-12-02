@@ -755,7 +755,10 @@ test("SkillsView recommends a built-in skill in the notice slot, assigns it in o
   await view.click(view.menuItem("Choose Agents…"));
   const dialog = view.container.querySelector('[role="dialog"]');
   assert.match(dialog?.textContent ?? "", /Add Assignment/);
-  await view.click(view.button("Cancel", dialog!));
+  await view.click(view.button("Add Assignment", dialog!));
+  assert.deepEqual(calls.at(-1), { skillId: "skill-builtin", scopeKind: "instance", agentSelector: { kind: "all" }, invocation: "agent" });
+  assertNoDomNode(view.container.querySelector('[role="dialog"]'));
+  await removeFirstAssignment(view);
 
   // The close button dismisses it without asking, and focus moves to the skill's heading.
   const callCount = calls.length;
@@ -1365,19 +1368,33 @@ test("SkillsView keeps following the selection when a mutation finishes after th
   const other = { id: "skill-b", name: "code-review", latestVersion: { id: "vb", digest: "db" } };
   let finishDismissal!: () => void;
   const dismissal = new Promise<void>((resolve) => { finishDismissal = resolve; });
+  let finishAssignment!: () => void;
+  const assignment = new Promise<void>((resolve) => { finishAssignment = resolve; });
+  const detailReads: string[] = [];
+  let assignmentWrites = 0;
+  let runnerReads = 0;
   const client = {
     ...api,
     listSkills: async () => ({ skills: [builtIn, other] }),
     listSkillGroups: async () => ({ groups: [] }),
     getSkill: async (id: string) => {
+      detailReads.push(id);
       const skill = id === builtIn.id ? builtIn : other;
       return { skill, latestVersion: { ...skill.latestVersion, files: [] } };
     },
     listSkillAssignments: async () => ({ assignments: [] }),
-    runnerSkills: async () => ({ desired: [], reported: null }),
+    runnerSkills: async () => {
+      runnerReads += 1;
+      return { desired: [], reported: null };
+    },
     setSkillRecommendationDismissed: async () => {
       await dismissal;
       return { skill: { ...builtIn, recommendation: { dismissed: true } } };
+    },
+    createSkillAssignment: async (body: Record<string, unknown>) => {
+      assignmentWrites += 1;
+      await assignment;
+      return { assignment: { id: "a1", enabled: true, ...body } };
     },
   } as unknown as ApiClient;
   let route!: (id: string | undefined) => void;
@@ -1421,6 +1438,21 @@ test("SkillsView keeps following the selection when a mutation finishes after th
   await act(async () => { finishDismissal(); await dismissal; });
   await act(settle);
   assert.equal(heading(), "code-review", "the finished mutation does not bring back the skill the user left");
+
+  await act(async () => { route(builtIn.id); });
+  await act(settle);
+  const assign = buttonNamed(container.querySelector(".skill-notice-slot")!, "Assign to All Machines")[0]!;
+  await act(async () => { assign.click(); });
+  assert.equal(assignmentWrites, 1);
+  await act(async () => { route(other.id); });
+  await act(settle);
+  const beforeAssignmentFinishes = detailReads.length;
+  const beforeRunnerReads = runnerReads;
+  await act(async () => { finishAssignment(); });
+  await act(settle);
+  assert.deepEqual(detailReads.slice(beforeAssignmentFinishes), [], "the completed assignment reads neither the old nor the new detail");
+  assert.equal(runnerReads, beforeRunnerReads + 1, "the completed assignment still refreshes runner status");
+  assert.equal(heading(), "code-review");
   await act(async () => root.unmount());
   mountPoint.remove();
 });
@@ -2440,9 +2472,24 @@ test("Recommended by Wollipog assigns from a menu or dismisses, and never counts
       recommendation: { dismissed: false }, assignmentCount: 0, latestVersion: versionAt(daysAgo(2)) },
   ];
   const calls: unknown[] = [];
+  const requests: string[] = [];
   const view = await mountRouted(oneSkillClient({
-    listSkills: async () => ({ skills: structuredClone(skills) }),
+    listSkills: async () => {
+      requests.push("library");
+      return { skills: structuredClone(skills) };
+    },
+    listSkillGroups: async () => {
+      requests.push("groups");
+      return { groups: [] };
+    },
+    getSkill: async () => { assert.fail("assigning from the overview should not fetch skill detail"); },
+    listSkillAssignments: async () => { assert.fail("assigning from the overview should not fetch detail assignments"); },
+    runnerSkills: async () => {
+      requests.push("runner status");
+      return { desired: [], reported: null };
+    },
     createSkillAssignment: async (body: { skillId: string }) => {
+      requests.push("write");
       calls.push(body);
       skills.find((entry) => entry.id === body.skillId)!.assignmentCount += 1;
       return { assignment: { id: "a1", enabled: true, ...body } };
@@ -2477,9 +2524,11 @@ test("Recommended by Wollipog assigns from a menu or dismisses, and never counts
       ["Dismiss Recommendation", null],
     ]);
     assert.ok(container.querySelector('[role="menu"] [role="separator"]'), "a separator before Dismiss Recommendation");
+    requests.length = 0;
     await act(async () => items[0]!.click());
     await act(settle);
     assert.deepEqual(calls.at(-1), { skillId: "s-using", scopeKind: "instance", agentSelector: { kind: "all" }, invocation: "agent" });
+    assert.deepEqual(requests, ["write", "library", "groups", "runner status"]);
     assert.deepEqual(names(), ["orchestrate-issues"], "the assigned skill leaves the section after the refresh");
     assert.notEqual(
       container.querySelector('.skill-list-group[aria-label="Recommended"]')?.textContent?.includes("using-wollipog"), true,
@@ -3024,6 +3073,55 @@ test("a declined Remove Assignment… changes nothing, and a failed change shows
     assert.equal(row().querySelector('button[role="switch"]')!.getAttribute("aria-checked"), "true");
     assertNoDomNode(row().querySelector(".setting-row-saved"));
     assert.match(container.querySelector('[role="alert"]')?.textContent ?? "", /Assignment could not be saved\./);
+  } finally {
+    await view.unmount();
+  }
+});
+
+test("a saved assignment reports a detail refresh failure without retrying the write", async () => {
+  const fixture = assignmentsClient();
+  fixture.release();
+  const requests: string[] = [];
+  const client = {
+    ...fixture.client,
+    updateSkillAssignment: async (...args: Parameters<ApiClient["updateSkillAssignment"]>) => {
+      requests.push("write");
+      return fixture.client.updateSkillAssignment(...args);
+    },
+    listSkills: async () => {
+      requests.push("library");
+      return fixture.client.listSkills();
+    },
+    listSkillGroups: async () => {
+      requests.push("groups");
+      return fixture.client.listSkillGroups();
+    },
+    getSkill: async (id: string) => {
+      requests.push(`detail ${id}`);
+      return fixture.client.getSkill(id);
+    },
+    listSkillAssignments: async (id?: string) => {
+      requests.push(`assignments ${id}`);
+      if (fixture.calls.length > 0) throw new Error("Could not reload the assignment rows.");
+      return fixture.client.listSkillAssignments(id);
+    },
+    runnerSkills: async (id: string) => {
+      requests.push("runner status");
+      return fixture.client.runnerSkills(id);
+    },
+  };
+  const view = await mountRouted(client, "skills-assignment-refresh-failed", { name: "skills", id: "skill-1" }, false,
+    undefined, [fixture.machine]);
+  try {
+    requests.length = 0;
+    const row = () => view.container.querySelector<HTMLElement>('[data-assignment-id="a-all"]')!;
+    await act(async () => row().querySelector<HTMLButtonElement>('button[role="switch"]')!.click());
+    await act(settle);
+    assert.deepEqual(requests, ["write", "library", "groups", "detail skill-1", "assignments skill-1"]);
+    assert.deepEqual(fixture.calls, [["update", "a-all", { enabled: false }]]);
+    assert.match(view.container.querySelector('[role="alert"]')?.textContent ?? "", /Could not reload the assignment rows\./);
+    assert.equal(row().querySelector(".setting-row-saved")?.textContent, "Saved");
+    assert.equal(row().querySelector(':scope > [role="status"]')?.textContent, "All Agents on All Machines saved");
   } finally {
     await view.unmount();
   }

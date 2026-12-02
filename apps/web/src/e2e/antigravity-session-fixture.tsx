@@ -184,8 +184,8 @@ switch (state) {
       kind: "error", nonFatal: true, source: worktreeAuto ? "antigravity_worktree_auto" : "antigravity_auto_mode_fallback",
       message: "Google Antigravity’s terminal sandbox could not start inside this managed worktree. " +
         (worktreeAuto
-          ? "Wollipog’s Auto Mode approves routine file operations and local Git commands inside this worktree. " +
-            "Other requests, including remote Git operations and compound shell commands, still need approval."
+          ? "Wollipog’s Auto Mode approves routine file operations, local Git commands, and certain read-only pipelines inside this worktree. " +
+            "Other requests, including remote Git operations, command chains, and redirections, still need approval."
           : "This session switched to Default mode and uses the provider’s approval settings."),
     });
     break;
