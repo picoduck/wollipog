@@ -1397,7 +1397,7 @@ const sessions: SessionManager = new SessionManager(() => {}, log, store, config
         registerCredential: registerAgentControlCredential,
         registerCredentialAndWait: registerAgentControlCredentialAndWait,
         orchestratorAgent: localAgent,
-        ...(antigravity?.acpCompatibility && !meta.antigravityFullControlChild
+        ...(antigravity?.acpCompatibility
           ? { onAntigravityMcp: (server) => { antigravityMcp = server; } } : {}),
         executionIsolationMode: config.executionIsolation.mode,
         ...await providerAgentControlRelay(meta),
@@ -1408,6 +1408,10 @@ const sessions: SessionManager = new SessionManager(() => {}, log, store, config
       log,
       agentControlHost,
     );
+    if (antigravity?.acpCompatibility && !antigravityMcp) {
+      sessions.noticeSessionLaunch(meta.sessionId,
+        "Wollipog MCP tools are unavailable for Antigravity. The current control plane or execution target does not support session Agent Control.");
+    }
     // #1499: a structured Codex launch carries the same `PreToolUse` guard a Codex TUI has had
     // since #1377. Without it the managed-worktree veto lives only in the driver's approval
     // handling, which is reachable only while every escalation is routed to the human — so

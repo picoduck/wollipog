@@ -82,6 +82,7 @@ import {
 import {
   AGENT_CONTROL_RELAY_ENDPOINT_ENV,
   AGENT_CONTROL_RELAY_KEY_ENV,
+  AGENT_CONTROL_RELAY_KEY_FILE_ENV,
   type AgentControlRelayRequest,
   type AgentControlRelayResponse,
 } from "./agent-control-relay.js";
@@ -102,6 +103,7 @@ const AGENT_CONTROL_ENV_KEYS = [
   "WOLLIPOG_SESSION_CREDENTIAL_READY_FILE",
   AGENT_CONTROL_RELAY_ENDPOINT_ENV,
   AGENT_CONTROL_RELAY_KEY_ENV,
+  AGENT_CONTROL_RELAY_KEY_FILE_ENV,
   AGENT_CONTROL_RELAY_FIFO_ENV,
   "WOLLIPOG_CLI",
   "WOLLIPOG_CLI_ARGS",
@@ -279,6 +281,11 @@ async function installWslHelper(distro: string): Promise<void> {
 export function agentControlTokenPath(configDir: string, sessionId: string): string {
   assertSafeSessionFileId(sessionId);
   return join(configDir, `${sessionId}.token`);
+}
+
+function agentControlRelayKeyPath(configDir: string, sessionId: string): string {
+  assertSafeSessionFileId(sessionId);
+  return join(configDir, `${sessionId}.relay-key`);
 }
 
 export function agentControlMcpConfigPath(configDir: string, sessionId: string): string {
@@ -704,12 +711,15 @@ export function provisionAgentControl(
   const cpUrl = deriveControlPlaneHttpUrl(config.controlPlaneUrl, config.allowInsecureTransport);
   const tokenFile = agentControlTokenPath(host.configDir, spec.sessionId);
   const readyFile = agentControlReadyPath(host.configDir, spec.sessionId);
+  const relayKeyFile = agentControlRelayKeyPath(host.configDir, spec.sessionId);
   const providerRelay = config.executionIsolationMode === "provider" && nativeHostExecution;
   if (providerRelay && !config.providerRelayEndpoint) {
     throw new Error("provider-mode Agent Control requires a runner relay endpoint");
   }
   if (!providerRelay) agentControlMemory.delete(spec.sessionId);
   const memory = providerRelay ? ensureAgentControlMemory(spec.sessionId, cpUrl) : null;
+  const fileBackedRelay = providerRelay && spec.driver === "acp" && config.onAntigravityMcp !== undefined;
+  if (!fileBackedRelay) rmSync(relayKeyFile, { force: true });
   const token = memory?.token ?? (wslOrchestrator ? rotateSessionToken(tokenFile) : sessionToken(tokenFile));
   const tokenHash = memory?.tokenHash ?? createHash("sha256").update(token).digest("hex");
   // Every registration gets a fresh positive-ack fence, including reconnect/resume with the same
@@ -788,12 +798,24 @@ export function provisionAgentControl(
   const cliPath = agentControlCliPath(host.configDir, spec.sessionId);
   const nativeWindows = (host.platform ?? process.platform) === "win32";
   if (!nativeWindows) writeCliLauncher(cliPath, cli.command, cli.args);
+  if (memory && fileBackedRelay) {
+    // ACP serializes MCP environment values in the session request. Keep both the request and
+    // agy's environment free of credential bytes. This file grants only the existing relay
+    // authority. The registered control-plane bearer stays in runner memory.
+    try {
+      protectedWrite(relayKeyFile, memory.relayKey);
+    } catch {
+      throw new Error("Wollipog MCP tools could not be attached because the runner could not prepare the session relay credential.");
+    }
+  }
   const transportEnv: Record<string, string> = memory
     ? {
         WOLLIPOG_CONTROL_PLANE_URL: cpUrl,
         WOLLIPOG_SESSION_ID: spec.sessionId,
         [AGENT_CONTROL_RELAY_ENDPOINT_ENV]: config.providerRelayEndpoint!,
-        [AGENT_CONTROL_RELAY_KEY_ENV]: memory.relayKey,
+        ...(fileBackedRelay
+          ? { [AGENT_CONTROL_RELAY_KEY_FILE_ENV]: relayKeyFile }
+          : { [AGENT_CONTROL_RELAY_KEY_ENV]: memory.relayKey }),
       }
     : {
         WOLLIPOG_CONTROL_PLANE_URL: cpUrl,
@@ -887,13 +909,15 @@ export function provisionAgentControl(
       }
     }
   } else if (spec.driver === "acp" && config.onAntigravityMcp) {
+    // The general adapter reads its role from the environment. Override any inherited marker.
+    spec.env[ORCHESTRATOR_ENV_KEY] = "";
     config.onAntigravityMcp({
       type: "stdio",
       name: "wollipog",
       ...runnerReentryCommand(host, "--agent-control-mcp"),
       // The stdio process uses the same session credential and control-plane policies as the
       // CLI. Do not pass the FIFO: that transport is for a command under the provider's sandbox.
-      env: Object.fromEntries(Object.keys(transportEnv).map((name) => [name, { fromEnv: name }])),
+      env: Object.fromEntries([...Object.keys(transportEnv), ORCHESTRATOR_ENV_KEY].map((name) => [name, { fromEnv: name }])),
     });
   }
 
@@ -1101,6 +1125,7 @@ export function removeAgentControlFiles(sessionId: string, configDir: string): v
   registrationAnswers.delete(sessionId);
   for (const file of [
     agentControlTokenPath(configDir, sessionId),
+    agentControlRelayKeyPath(configDir, sessionId),
     agentControlMcpConfigPath(configDir, sessionId),
     agentControlReadyPath(configDir, sessionId),
     piAgentControlExtensionPath(configDir, sessionId),
@@ -1118,7 +1143,7 @@ export function sweepAgentControlFiles(configDir: string): number {
   let removed = sweepAgentControlFifoRelays(agentControlFifoRelayBase(configDir));
   for (const entry of readdirSync(configDir, { withFileTypes: true })) {
     if (!entry.isFile() ||
-        !([".token", ".mcp.json", ".assistant-mcp.json", ".ready", ".cli", PI_AGENT_CONTROL_EXTENSION_SUFFIX].some((suffix) => entry.name.endsWith(suffix)) ||
+        !([".token", ".relay-key", ".mcp.json", ".assistant-mcp.json", ".ready", ".cli", PI_AGENT_CONTROL_EXTENSION_SUFFIX].some((suffix) => entry.name.endsWith(suffix)) ||
           STAGED_AGENT_CONTROL_FILE_PATTERN.test(entry.name))) continue;
     rmSync(join(configDir, entry.name), { force: true });
     removed++;

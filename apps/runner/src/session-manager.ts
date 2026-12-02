@@ -11113,7 +11113,9 @@ export class SessionManager {
           server.name = `${launchPreparation.antigravityMcp.name}-${++suffix}`;
         }
         acpSessionContext = { ...acpSessionContext, mcpServers: [...servers, server] };
-        if (!worktree) {
+        if (meta.antigravityFullControlChild) {
+          agentControlGuidance = `Use the ${server.name} MCP server for Wollipog workflow decisions, reviews, and pull request checks.`;
+        } else if (!worktree) {
           agentControlGuidance = `When the task calls for a separate managed worktree, use create_worktree from the ${server.name} MCP server. ` +
             "Follow the tool's nextStep before editing or running commands there.";
         }

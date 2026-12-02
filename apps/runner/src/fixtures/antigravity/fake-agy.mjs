@@ -237,7 +237,7 @@ if (args[0] === "acp" && args[1] === "--login") {
   }
   const sessionCwds = new Map();
   const sessionMcpServers = new Map();
-  const createWorktree = (sessionId) => {
+  const callWollipogMcp = (sessionId, inspectTools) => {
     const server = sessionMcpServers.get(sessionId)?.find(({ name }) => name === "wollipog");
     const message = (text) => {
       if (!turn) return;
@@ -258,7 +258,11 @@ if (args[0] === "acp" && args[1] === "--login") {
     replies.on("line", (line) => {
       const { id, result, error } = JSON.parse(line);
       if (id === 1 && result?.capabilities?.tools) {
-        call(2, "tools/call", { name: "create_worktree", arguments: { branch: "agent/antigravity-auto", baseRef: "HEAD" } });
+        if (inspectTools) call(2, "tools/list");
+        else call(2, "tools/call", { name: "create_worktree", arguments: { branch: "agent/antigravity-auto", baseRef: "HEAD" } });
+      } else if (inspectTools && id === 2 && Array.isArray(result?.tools)) {
+        record({ method: "mcp/tools/list", tools: result.tools.map(({ name }) => name) });
+        call(3, "tools/call", { name: "get_session", arguments: { sessionId: process.env.WOLLIPOG_SESSION_ID } });
       } else {
         message(result?.content?.[0]?.text ?? error?.message ?? "Unexpected worktree reply");
         child.stdin.end();
@@ -347,7 +351,11 @@ if (args[0] === "acp" && args[1] === "--login") {
       ...(request.method === "session/set_config_option" ? { configId: request.params?.configId, value: request.params?.value } : {}),
       ...(request.params?.sessionId ? { sessionId: request.params.sessionId } : {}),
       ...(Array.isArray(request.params?.mcpServers)
-        ? { mcpServerNames: request.params.mcpServers.map((server) => server.name) } : {}) });
+        ? { mcpServerNames: request.params.mcpServers.map((server) => server.name),
+          ...(modes.has("inspect_mcp") ? {
+            wollipogMcp: request.params.mcpServers.find(({ name }) => name === "wollipog"),
+            inheritedRawRelayKey: "WOLLIPOG_AGENT_CONTROL_RELAY_KEY" in process.env,
+          } : {}) } : {}) });
     if (request.method === "initialize") {
       formElicitation = Boolean(request.params?.clientCapabilities?.elicitation?.form);
       // Valid JSON that is not a JSON-RPC message.
@@ -385,6 +393,7 @@ if (args[0] === "acp" && args[1] === "--login") {
       // Real agy loads an unknown id as an empty session rather than failing.
       if (modes.has("resume_native_auto")) config.mode = "auto";
       sessionCwds.set(sessionId, request.params?.cwd);
+      sessionMcpServers.set(sessionId, request.params?.mcpServers);
       return send({ id: request.id, result: { sessionId, ...sessionState() } });
     }
     if ((request.method === "session/set_config_option" || request.method === "session/set_mode") && modes.has("config_hang")) return;
@@ -419,7 +428,13 @@ if (args[0] === "acp" && args[1] === "--login") {
       if (modes.has("silent_handoff") && text.includes("Conversation so far:")) return endTurn("end_turn");
       update(sessionId, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Reading the request." } });
       if (modes.has("worktree_auto_fixture") && text.startsWith("Fixture create managed worktree")) {
-        return createWorktree(sessionId);
+        return callWollipogMcp(sessionId, false);
+      }
+      if (modes.has("mcp_start_failure") && text.startsWith("Fixture report Wollipog MCP failure")) {
+        process.stderr.write("MCP server wollipog-2 failed: private provider detail for fixture-user@example.com\n");
+      }
+      if (modes.has("inspect_mcp") && text.startsWith("Fixture inspect Wollipog MCP")) {
+        return callWollipogMcp(sessionId, true);
       }
       if (/schedule fixture question/iu.test(text)) {
         // Deliver the response and unsolicited request in the same pipe write. The client
@@ -465,6 +480,9 @@ if (args[0] === "acp" && args[1] === "--login") {
       return endTurn("end_turn");
     }
     if (request.method === "session/new") {
+      if (modes.has("mcp_start_failure")) {
+        process.stderr.write("MCP server wollipog failed: private provider detail for fixture-user@example.com\n");
+      }
       if (modes.has("session_hang")) return;
       // A one-time service interruption: the next session request, from any copy, goes unanswered.
       const hangOnce = state ? join(state, "hang-next-session") : undefined;

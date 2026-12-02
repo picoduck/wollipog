@@ -35,6 +35,12 @@ listener. Launch and resume re-register the
 memory-held credential behind a fresh positive-acknowledgement fence. A runner restart forgets it,
 mints and registers a new credential during the next launch, and publishes a new relay endpoint.
 
+Native Antigravity uses a mode-0600 relay key file in runner state. The ACP stdio descriptor
+and the provider process environment carry its path. The subprocess uses the same loopback relay
+as other MCP adapters, and the CLI can still use the FIFO. Session cleanup and runner startup
+remove the file. The file is readable by the runner's OS user in provider isolation, and its key
+authenticates only to that session's runner relay.
+
 A registration can be lost in transit, for example in a control-plane reconnect. Until the control
 plane acknowledges or rejects the session's current credential, the runner re-sends that
 registration every two seconds and again each time it registers with a control plane (#1841). A
