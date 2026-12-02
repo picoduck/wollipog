@@ -19,7 +19,7 @@ import { contextGhRunner, observeForgeStatus, type GhRunner } from "./campaign-f
 import { ciRerunResourceKey, releaseDecisionResourceKey, sameForgeMergeQueueFacts } from "@wollipog/protocol";
 import { githubMergeQueueFacts } from "./pull-request-queue.js";
 import { executeBranchDeletion, executeCiRerun, executeReleaseDecision, inspectCiRerunJob, executeTemporaryBranch, executeIssuePublication, executePullRequestEnqueue, observeIssuePublication, observePullRequestMerge, observePullRequestRetirement } from "./forge-decision-action.js";
-import { runCampaignCommand } from "./campaign-command-broker.js";
+import { campaignPackageStore, runCampaignCommand } from "./campaign-command-broker.js";
 import { parseCampaignCommand, type CampaignCommandResultMessage, type RunCampaignCommandMessage } from "@wollipog/protocol";
 import { githubSlug } from "./git-ops.js";
 import { proveWorktreePatchDelivery, type CampaignDeliveredPullRequest, type WorktreePatchDeliveryResult } from "./worktree-patch-delivery.js";
@@ -3633,6 +3633,10 @@ export class SessionManager {
         config: loaded.config,
         configHash: loaded.hash,
         environment: hostSetupEnvironment,
+        // The already trust-approved frozen install is the only online bootstrap. Seed its
+        // packages inside this worktree so the broker never mounts a shared store.
+        ...(meta.antigravityFullControlChild && meta.context.kind === "native" && process.platform === "linux"
+          ? { campaignPnpmStore: campaignPackageStore(worktree.path) } : {}),
         signal,
         descendantMarker: processMarker,
         ...(existing?.configHash === loaded.hash && existing.status === "failed" ? { prior: existing } : {}),
@@ -23140,6 +23144,9 @@ export class SessionManager {
         !runnerSupportsProtocol(this.controlPlaneProtocolVersion(), "campaignCommandBroker")) {
       return refuse("A current native Full Control Antigravity launch in the selected worktree is required.");
     }
+    if ("operation" in input && !runnerSupportsProtocol(this.controlPlaneProtocolVersion(), "campaignPackageInstall")) {
+      return refuse("The control plane does not support offline campaign package installation.");
+    }
     if (this.runningCampaignCommands.has(sessionId)) return refuse("A confined command is already running in this session.");
     const abort = new AbortController();
     this.runningCampaignCommands.set(sessionId, abort);
@@ -23155,7 +23162,7 @@ export class SessionManager {
       // Count execution even if a client invokes the MCP route without an ACP tool notification.
       // History records the operation and result, without retaining command text or output.
       const tool = { kind: "tool_call" as const, toolCallId: `campaign-command:${requestId}`,
-        title: "Run Confined Campaign Command", toolKind: "execute" };
+        title: "operation" in input ? "Install Locked Campaign Packages" : "Run Confined Campaign Command", toolKind: "execute" };
       this.onDriverEvent(sessionId, { ...tool, status: "in_progress" });
       const result = this.backgroundRecoveryHeld(current)
         ? { outcome: "refused" as const, reason: "A runner guardrail paused the command before execution." }

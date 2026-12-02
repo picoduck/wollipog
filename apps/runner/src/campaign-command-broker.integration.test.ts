@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { spawnSync } from "@wollipog/test-support/bounded-child-process";
-import { prepareCampaignCommand, runCampaignCommand } from "./campaign-command-broker.js";
+import { campaignPackageStore, prepareCampaignCommand, runCampaignCommand } from "./campaign-command-broker.js";
 import { setCampaignCredentialRoots } from "./campaign-operation-evidence.js";
 import { resolveExecutionIsolation } from "./execution-isolation.js";
 import { managedWorktreeGitWritableRoots, managedWorktreeReadOnlyPaths } from "./managed-worktree-sandbox.js";
@@ -83,6 +84,52 @@ test("the local broker runs project code and Git without ambient credentials or 
   assert.equal(readFileSync(join(worktreePath, "local.txt"), "utf8"), "local");
   assert.equal(git("log", "-1", "--format=%s", "worker").trim(), "confined");
   assert.equal((await runCampaignCommand({ command: "true", directory: "outside" }, isolation)).outcome, "refused");
+
+  await t.test("offline package install uses the worktree store, suppresses scripts and preserves the lockfile", async () => {
+    const install = { operation: "install_packages" as const };
+    const missing = await runCampaignCommand(install, isolation);
+    assert.equal(missing.outcome, "refused");
+    assert.match(missing.reason, /worktree_pnpm_lockfile/u);
+
+    const fixturePackage = join(root, "package");
+    mkdirSync(fixturePackage);
+    writeFileSync(join(fixturePackage, "package.json"), JSON.stringify({ name: "broker-fixture", version: "1.0.0" }));
+    const pack = spawnSync("tar", ["-czf", join(worktreePath, "fixture.tgz"), "-C", root, "package"], { encoding: "utf8", timeout: 10_000 });
+    assert.equal(pack.status, 0, pack.stderr);
+    const packageJson = join(worktreePath, "package.json");
+    const manifest = { name: "broker-project", private: true,
+      dependencies: { "broker-fixture": "file:fixture.tgz" }, scripts: { postinstall: "touch package-script-ran" } };
+    writeFileSync(packageJson, JSON.stringify(manifest));
+
+    // Model the approved bootstrap using only a synthetic local tarball. The CI worktree
+    // already has the real pnpm package through the workflow's frozen dependency setup.
+    const pnpm = dirname(createRequire(import.meta.url).resolve("pnpm"));
+    const seeded = spawnSync(process.execPath, [join(pnpm, "bin/pnpm.mjs"), "install", "--offline",
+      "--ignore-scripts", "--store-dir", campaignPackageStore(worktreePath)], {
+      cwd: worktreePath, encoding: "utf8", timeout: 30_000,
+    });
+    assert.equal(seeded.status, 0, seeded.stdout + seeded.stderr);
+    cpSync(pnpm, join(worktreePath, "node_modules/fixture-pnpm"), { recursive: true });
+    mkdirSync(join(worktreePath, "node_modules/.bin"), { recursive: true });
+    symlinkSync("../fixture-pnpm/bin/pnpm.mjs", join(worktreePath, "node_modules/.bin/pnpm"));
+    const lockfile = join(worktreePath, "pnpm-lock.yaml");
+    const locked = readFileSync(lockfile, "utf8");
+
+    rmSync(join(worktreePath, "node_modules/broker-fixture"));
+    const restored = await runCampaignCommand(install, isolation);
+    assert.equal(restored.outcome, "finished", JSON.stringify(restored));
+    assert.equal(restored.exitCode, 0, restored.output);
+    assert.ok(existsSync(join(worktreePath, "node_modules/broker-fixture/package.json")));
+    assert.equal(existsSync(join(worktreePath, "package-script-ran")), false);
+    assert.equal(readFileSync(lockfile, "utf8"), locked);
+
+    writeFileSync(packageJson, JSON.stringify({ ...manifest, dependencies: { "broker-fixture": "9.0.0" } }));
+    const drift = await runCampaignCommand(install, isolation);
+    assert.equal(drift.outcome, "finished", JSON.stringify(drift));
+    assert.notEqual(drift.exitCode, 0);
+    assert.match(drift.output, /OUTDATED_LOCKFILE/u);
+    assert.equal(readFileSync(lockfile, "utf8"), locked);
+  });
 });
 
 test("an unproved command namespace never falls back to the runner shell", async () => {

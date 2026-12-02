@@ -123,6 +123,8 @@ test("the broker dispatches only the admitted child's command and selected workt
     assert.equal((await h.svc.runConfinedCampaignCommand(child.data.id, { ...input, directory: "../outside" })).status, 400);
     h.db.registerRunner(h.runner, Date.now(), RUNNER_CAPABILITY_MIN_PROTOCOL.campaignCommandBroker - 1);
     assert.equal((await h.svc.runConfinedCampaignCommand(child.data.id, input)).status, 409);
+    h.db.registerRunner(h.runner, Date.now(), RUNNER_CAPABILITY_MIN_PROTOCOL.campaignPackageInstall - 1);
+    assert.equal((await h.svc.runConfinedCampaignCommand(child.data.id, { operation: "install_packages" })).status, 409);
     h.db.registerRunner(h.runner, Date.now(), PROTOCOL_VERSION);
     let dispatched = false;
     h.hub.requestFromRunner = async (runnerId, requestId, message) => {

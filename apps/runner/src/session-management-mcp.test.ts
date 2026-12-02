@@ -1026,6 +1026,7 @@ test("tools/list returns the curated session and typed decision tools with schem
     tools.map((t) => t.name),
     [
       "run_campaign_command",
+      "install_campaign_packages",
       "request_location_switch",
       "get_location_switch",
       "execute_location_switch",
@@ -1086,6 +1087,16 @@ test("tools/list returns the curated session and typed decision tools with schem
     assert.ok(t.description.length > 10, `${t.name} has a description`);
     assert.ok(t.inputSchema, `${t.name} has an input schema`);
   }
+});
+
+test("the offline package tool dispatches only a self-scoped fixed install", async () => {
+  const response = { outcome: "finished", exitCode: 0, signal: null, output: "", truncated: false };
+  const { deps, calls } = makeDeps(() => ({ status: 200, body: response }));
+  assert.equal((await callTool(deps, "install_campaign_packages", { registry: "https://example.invalid" })).isError, true);
+  assert.equal(calls.length, 0);
+  assert.deepEqual(resultJson(await callTool(deps, "install_campaign_packages")), response);
+  assert.equal(calls[0]?.url, `${CP_URL}/api/sessions/${SELF_ID}/campaign-command`);
+  assert.deepEqual(calls[0]?.body, { operation: "install_packages" });
 });
 
 test("park_on_pull_request registers this session's own watch and tells it to end its turn (#4071)", async () => {
