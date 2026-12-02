@@ -267,7 +267,8 @@ async function cpFetch(
     });
   } catch (err) {
     if (err instanceof AgentControlRelayNotSentError) {
-      return { ok: false, message: `control plane request failed: ${err.message}`, notSent: true };
+      const message = deps.signal?.aborted ? "request cancelled" : `control plane request failed: ${err.message}`;
+      return { ok: false, message, notSent: true };
     }
     if (deps.signal?.aborted) return { ok: false, message: method === "GET"
       ? "request cancelled"
@@ -3752,7 +3753,14 @@ export const TOOLS: McpTool[] = [
           // acknowledged create. Only a correlated terminal failure can settle it.
           const correlatedFailure = operation?.status === "failed" && operation.id === acknowledgedId;
           const uncertain = !result.notSent && (result.status === undefined || result.status >= 500);
-          return uncertain || (acknowledgedId && !correlatedFailure)
+          // Older control planes also returned 409 for an unconfirmed runner reply.
+          const legacyUnconfirmed = result.status === 409 && operation?.status === "failed" && [
+            "runner did not respond in time",
+            "runner disconnected before the request completed (it may or may not have run)",
+            "unexpected runner reply",
+            "mismatched runner worktree reply",
+          ].includes(operation.error);
+          return uncertain || legacyUnconfirmed || (acknowledgedId && !correlatedFailure)
             ? unknown(result.message)
             : errorResult(result.message);
         }

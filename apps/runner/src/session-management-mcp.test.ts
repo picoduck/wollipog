@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { PassThrough } from "node:stream";
+import { AgentControlRelayNotSentError } from "./agent-control-relay.js";
 import {
   PROTOCOL_VERSION,
   RUNNER_CAPABILITY_MIN_PROTOCOL,
@@ -2550,23 +2551,41 @@ test("cancelling an acknowledged create_worktree reports that the operation may 
 });
 
 test("create_worktree distinguishes losing the runner result from a confirmed runner refusal", async () => {
-  for (const [status, message] of [[502, "runner request timed out"], [409, "invalid branch name"]] as const) {
+  for (const [status, message, outcome] of [
+    [502, "runner request timed out", "unknown"],
+    [409, "runner did not respond in time", "unknown"],
+    [409, "invalid branch name", "refused"],
+  ] as const) {
     let attempt = 0;
     const { deps } = makeDeps(() => ++attempt === 1
       ? { status: 202, body: { operation: { id: "worktree_1", status: "in_progress" } } }
-      : { status, body: { operation: { id: "worktree_1", status: "failed" }, error: message } });
+      : { status, body: { operation: { id: "worktree_1", status: "failed", error: message }, error: message } });
     deps.sleep = async () => {};
 
     const result = await callTool(deps, "create_worktree", { branch: "fix/stalled" });
 
     assert.equal(result.isError, true);
-    if (status === 502) {
+    if (outcome === "unknown") {
       assert.equal(resultJson(result).outcome, "unknown");
-      assert.match(resultJson(result).error, /runner request timed out.*git worktree list/u);
+      assert.ok(resultJson(result).error.includes(message));
+      assert.match(resultJson(result).error, /git worktree list/u);
     } else {
       assert.equal(resultText(result), "HTTP 409: invalid branch name");
     }
   }
+});
+
+test("cancelling before the first create_worktree request is sent reports cancellation", async () => {
+  const { deps } = makeDeps();
+  const controller = new AbortController();
+  deps.signal = controller.signal;
+  deps.fetch = async () => {
+    controller.abort();
+    throw new AgentControlRelayNotSentError("Agent Control relay request aborted");
+  };
+  const result = await callTool(deps, "create_worktree", { branch: "fix/cancelled-before-send" });
+  assert.equal(result.isError, true);
+  assert.equal(resultText(result), "request cancelled");
 });
 
 test("create_worktree reports unknown when its first response is lost after creation", async () => {
