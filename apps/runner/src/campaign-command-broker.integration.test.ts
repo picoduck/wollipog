@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { spawnSync } from "@wollipog/test-support/bounded-child-process";
-import { runCampaignCommand } from "./campaign-command-broker.js";
+import { prepareCampaignCommand, runCampaignCommand } from "./campaign-command-broker.js";
 import { setCampaignCredentialRoots } from "./campaign-operation-evidence.js";
 import { resolveExecutionIsolation } from "./execution-isolation.js";
 import { managedWorktreeGitWritableRoots, managedWorktreeReadOnlyPaths } from "./managed-worktree-sandbox.js";
@@ -49,6 +49,13 @@ test("the local broker runs project code and Git without ambient credentials or 
   });
   assert.ok(isolation?.backend === "bwrap");
   isolation.writableBinds = [{ source: credentials, target: credentials }];
+  // Keep setup diagnostics limited to this synthetic fixture. The production refusal does not
+  // expose host paths or launcher stderr to the caller.
+  const probe = prepareCampaignCommand({ command: "true" }, isolation);
+  const launch = spawnSync(probe.executable, probe.args, {
+    env: {}, encoding: "utf8", stdio: ["ignore", "pipe", "pipe", "pipe"], timeout: 10_000,
+  });
+  assert.equal(launch.status, 0, launch.stderr || launch.error?.message);
   const listener = createServer((socket) => socket.end());
   await new Promise<void>((resolve) => listener.listen(0, "127.0.0.1", resolve));
   t.after(() => listener.close());
