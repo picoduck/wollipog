@@ -1554,7 +1554,7 @@ export class AcpClient {
       this.ev.onStderr(`Antigravity permission ${requestId} lacks containment evidence: ${reason}.${suffix}`);
     if (refusal) {
       reportDrop(refusal);
-      return undefined;
+      return { toolName: "run_command" };
     }
     const context = antigravityPermissionContext(tool, root, reportDrop);
     const operation = context?.operation;

@@ -9,9 +9,8 @@ function callId(tool: Record<string, unknown>): string | undefined {
   return typeof id === "string" && id.length > 0 && id.length <= 256 ? id : undefined;
 }
 
-/** Omitted and null update fields leave earlier values unchanged per ACP. Unknown argument keys
- * survive the merge so the operation decoder can reject them. */
-function mergeUpdates(earlier: Record<string, unknown>, later: Record<string, unknown>) {
+function reconcileFrames(earlier: Record<string, unknown>, later: Record<string, unknown>,
+  source: "update" | "permission") {
   const a = earlier.rawInput ?? {};
   const b = later.rawInput ?? {};
   if (!antigravityToolRecord(a) || !antigravityToolRecord(b)) return null;
@@ -20,9 +19,17 @@ function mergeUpdates(earlier: Record<string, unknown>, later: Record<string, un
     for (const key of ["name", "kind", "locations"]) {
       if (earlier[key] != null && later[key] != null && !isDeepStrictEqual(earlier[key], later[key])) return null;
     }
+    // ACP updates replace rawInput wholesale. A permission frame is a request referencing this
+    // call. Recover its one missing selector only if the rest of its supplied arguments agree.
+    if (source === "permission" && later.rawInput != null && Object.hasOwn(a, "Cwd") && !Object.hasOwn(b, "Cwd")) {
+      const { Cwd: _cwd, ...previousArguments } = a;
+      if (!isDeepStrictEqual(previousArguments, b)) return null;
+    }
   } catch { return null; } // An uncomparable payload cannot supply evidence.
+  // Keep unknown keys from the latest update or permission frame for the decoder to reject.
   return { ...later, name: later.name ?? earlier.name, kind: later.kind ?? earlier.kind,
-    locations: later.locations ?? earlier.locations, rawInput: { ...a, ...b } };
+    locations: later.locations ?? earlier.locations,
+    rawInput: source === "update" ? later.rawInput ?? earlier.rawInput : { ...a, ...b } };
 }
 
 function bounded(update: Record<string, unknown>): boolean {
@@ -60,7 +67,7 @@ export class AntigravityCommandCorrelation {
     const fields = { name, kind, locations, rawInput };
     const active = tool.status == null || tool.status === "pending" || tool.status === "in_progress";
     const merged = active && !(earlier && tool.sessionUpdate === "tool_call") && bounded(fields) ?
-      mergeUpdates(earlier ?? {}, fields) : null;
+      reconcileFrames(earlier ?? {}, fields, "update") : null;
     // Keep a tombstone for conflicts, completion, or duplicate initial updates until turn end.
     this.updates.set(id, merged && bounded(merged) ? merged : null);
   }
@@ -70,14 +77,19 @@ export class AntigravityCommandCorrelation {
     const id = callId(tool);
     const earlier = id === undefined ? undefined : this.updates.get(id);
     if (id !== undefined && earlier !== undefined) this.updates.set(id, null);
+    const priorUnavailable = earlier === undefined && this.overflow;
     const diagnostic = `Cwd in permission frame: ${hasCwd(tool) ? "present" : "absent"}. ` +
-      `Cwd in matched tool update: ${earlier === null ? "unverifiable" : hasCwd(earlier) ? "present" : "absent"}.`;
-    if (this.overflow || earlier === null) return { tool, diagnostic, refusal: "prior tool update is unavailable or ambiguous" };
+      `Cwd in matched tool update: ${earlier === null || priorUnavailable ? "unverifiable" : hasCwd(earlier) ? "present" : "absent"}.`;
+    // A full frame can stand on its own when the correlation cache has reached its limit.
+    // An observed conflict still refuses evidence, including when the frame supplies Cwd.
+    if (earlier === null || (priorUnavailable && !hasCwd(tool))) {
+      return { tool, diagnostic, refusal: "prior tool update is unavailable or ambiguous" };
+    }
     if (!earlier) return { tool, diagnostic };
 
     const { name, kind, locations, rawInput } = tool;
     const fields = { name, kind, locations, rawInput };
-    const merged = bounded(fields) ? mergeUpdates(earlier, fields) : null;
+    const merged = bounded(fields) ? reconcileFrames(earlier, fields, "permission") : null;
     if (!merged || !bounded(merged)) return { tool, diagnostic, refusal: "permission frame disagrees with the matched tool update or exceeds bounds" };
     // Keep the permission frame's tool identity and kind requirements. Recover only arguments
     // and previously reported locations, which the same attestation checks still validate.

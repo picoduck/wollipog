@@ -738,7 +738,7 @@ test("Antigravity recovers a missing cwd only from consistent earlier updates fo
   for (const priorUpdates of [
     [{ rawInput: full }],
     [{ name: null, rawInput: full }],
-    [{ rawInput: partial }, { sessionUpdate: "tool_call_update", rawInput: { Cwd: cwd } }],
+    [{ rawInput: partial }, { sessionUpdate: "tool_call_update", rawInput: full }],
   ]) {
     const permitted = await request(priorUpdates);
     const operation = permitted.context?.operation;
@@ -752,6 +752,7 @@ test("Antigravity recovers a missing cwd only from consistent earlier updates fo
   for (const input of [{ ...full, Cwd: root }, { ...full, Blocking: false }, { ...full, CommandLine: "cat file.txt" }]) {
     const conflict = await request([{ rawInput: full }], input);
     assert.equal(conflict.context?.operation, undefined);
+    assert.equal(conflict.context?.toolName, "run_command");
     assert.ok(seen.stderr.some((line) => line.startsWith(
       `Antigravity permission ${conflict.requestId} lacks containment evidence: permission frame disagrees`)));
   }
@@ -762,7 +763,9 @@ test("Antigravity recovers a missing cwd only from consistent earlier updates fo
   assert.equal(conflictingEarlierUpdates.context?.operation, undefined);
   assert.ok(seen.stderr.some((line) => line.startsWith(
     `Antigravity permission ${conflictingEarlierUpdates.requestId} lacks containment evidence: prior tool update is unavailable or ambiguous`)));
-  const unknown = await request([{ rawInput: { ...full, RunPersistent: true } }]);
+  const extraOmission = await request([{ rawInput: full }], { CommandLine: "pwd" });
+  assert.equal(extraOmission.context?.operation, undefined, "cwd recovery cannot fill other omitted arguments");
+  const unknown = await request([{ rawInput: { ...full, RunPersistent: true } }], { ...partial, RunPersistent: true });
   assert.equal(unknown.context?.operation, undefined);
   assert.ok(seen.stderr.some((line) => line.includes(
     `Antigravity permission ${unknown.requestId} lacks containment evidence: unsupported execution selector (RunPersistent)`)));
@@ -770,6 +773,7 @@ test("Antigravity recovers a missing cwd only from consistent earlier updates fo
   for (const priorUpdates of [
     [{ foreignSession: true, rawInput: full }],
     [{ toolCallId: "different-tool", rawInput: full }],
+    [{ rawInput: full }, { sessionUpdate: "tool_call_update", rawInput: partial }],
     [], // The fixture reuses call IDs across turns. Settled turns contribute no evidence.
   ]) {
     const unmatched = await request(priorUpdates);
@@ -777,6 +781,11 @@ test("Antigravity recovers a missing cwd only from consistent earlier updates fo
     assert.ok(seen.stderr.includes(`Antigravity permission ${unmatched.requestId} lacks containment evidence: missing Cwd. ` +
       "Cwd in permission frame: absent. Cwd in matched tool update: absent."));
   }
+  const saturated = Array.from({ length: 129 }, (_, index) => ({ toolCallId: `unrelated-${index}`, rawInput: full }));
+  const independent = await request(saturated, full);
+  assert.ok(campaignContainedOperation(independent, cwd), "the complete permission frame can stand on its own");
+  assert.equal(independent.context?.operation?.kind === "command" && independent.context.operation.cwdSource, undefined);
+  assert.equal((await request(saturated)).context?.operation, undefined, "a partial request still needs matching evidence");
 });
 
 test("Antigravity tool IDs deduplicate updates within a conversation and differ across conversations", async () => {
