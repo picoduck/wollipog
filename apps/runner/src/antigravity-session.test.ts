@@ -846,6 +846,11 @@ for (const nativeMode of ["auto_unavailable", "auto_sandbox_denied", "auto_unava
     }
     assert.equal(await read, "end_turn");
     assert.equal(await driver.prompt("fixture worktree edit"), "end_turn");
+    assert.equal(await driver.prompt(`Fixture permission ${JSON.stringify({
+      name: "run_command", kind: "execute", input: { CommandLine: "rg -n edited tracked.txt | wc -l", Cwd: cwd },
+    })}`), "end_turn");
+    assert.deepEqual(calls().filter(({ method }) => method === "permission_response").at(-1)?.outcome,
+      { outcome: "selected", optionId: "allow" });
     assert.equal(readFileSync(join(cwd, "tracked.txt"), "utf8"), "edited after relaunch\n");
     assert.ok(!seen.events.some(({ kind }) => kind === "permission_request"));
 
@@ -999,8 +1004,19 @@ test("Full Control managed Worktree Auto sends even contained operations to the 
     assert.equal(await turn, "end_turn");
     assert.equal(readFileSync(path, "utf8"), decision === "allow" ? "edited after relaunch\n" : "base\n");
   }
+  const from = seen.events.length;
+  const command = "rg -n edited tracked.txt | wc -l";
+  const pipeline = driver.prompt(`Fixture permission ${JSON.stringify({
+    name: "run_command", kind: "execute", input: { CommandLine: command, Cwd: cwd },
+  })}`);
+  const request = await waitFor(() => seen.events.slice(from).find((event) => event.kind === "permission_request"));
+  assert.equal(request.requestSource, "provider_tool");
+  assert.equal(request.context?.toolName, "run_command");
+  assert.deepEqual(request.context?.operation, { kind: "command", input: command, cwd });
+  assert.equal(driver.resolvePermission(request.requestId, "deny"), true);
+  assert.equal(await pipeline, "end_turn");
   assert.deepEqual(calls().filter(({ method }) => method === "session/prompt").map(({ activeMode }) => activeMode),
-    ["default", "default"], "the native Auto mode was never enabled");
+    ["default", "default", "default"], "the native Auto mode was never enabled");
 });
 
 test("a fresh conversation's handoff rides once, ahead of its first prompt", async () => {

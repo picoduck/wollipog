@@ -33,7 +33,7 @@ import type {
   AntigravitySignInFailure,
   AntigravitySignInView,
 } from "@wollipog/protocol";
-import { ANTIGRAVITY_SIGN_IN_ACTIVE_STATUSES, safeAntigravitySignInUrl } from "@wollipog/protocol";
+import { safeAntigravitySignInUrl } from "@wollipog/protocol";
 import {
   ANTIGRAVITY_EXECUTABLE_NAME,
   AntigravityInstallError,
@@ -1265,11 +1265,6 @@ export class AntigravitySetupSupervisor {
   private publish(): void {
     this.options.onUpdate(this.current(), this.modelEfforts);
   }
-}
-
-/** Whether a sign-in is still running. */
-export function antigravitySignInActive(view: AntigravitySetupView): boolean {
-  return !!view.signIn && ANTIGRAVITY_SIGN_IN_ACTIVE_STATUSES.includes(view.signIn.status);
 }
 
 const defaultFetch: AntigravityFetch = (input, init) => fetch(input, init);

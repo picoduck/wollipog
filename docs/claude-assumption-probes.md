@@ -191,6 +191,23 @@ nothing before it is counted or trusted, and any other pre-init event is still r
 records `system/ui_invalidate` as the pin's baseline (`REVIEWER_PIN_PRE_INIT_EVENTS`), reports any
 difference as changed, and feeds the whole stream, notice included, to the production parser.
 
+### Claude Code 2.1.333 Disposition (#5023)
+
+A bounded, credential-free local replay on 2026-12-01 reproduced the scheduled run
+[46527647750](https://github.com/picoduck/wollipog/actions/runs/46527647750/job/142232865686).
+The single pre-init notice has the same five fields as 2.1.296 plus `written_at`, a string
+in ISO UTC millisecond timestamp form. The exact-key production parser intentionally refuses
+this six-field record. This is a measured compatibility change, not a defect in that refusal.
+The retained scheduled artifact 15430558055 recorded the refusal but lacked field details.
+
+Keep the production parser and reviewer pin at 2.1.296. The probe alone recognizes this exact
+2.1.333 notice and reports **optional drift**, explicitly retaining the production refusal.
+It independently replays the stream with only `written_at` removed, substituting only the
+usual version equality, to verify startup, session binding, scoped tool use and priced result.
+Any other release, unknown field or event, repeated notice, session mismatch, widened tool
+surface or missing pricing still fails. Unavailable or incomplete measurements remain failures.
+This disposition does not establish live image understanding or authorize a pin upgrade.
+
 ## Excluded Probes
 
 | Command / Behaviour | Reason |

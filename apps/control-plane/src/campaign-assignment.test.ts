@@ -60,6 +60,11 @@ test("Full Control describes the exact boundary and effective owners without cre
   assert.match(text, /one-shot runner permission completes consumption/);
   assert.match(text, /implementation_question with kind: "question"/);
   assert.match(text, /must never be consumed as an action approval/);
+  const handoffText = text.slice(text.indexOf("Human handoffs on a settled campaign"), text.indexOf("\nFull Control never prompts"));
+  assert.match(handoffText, /^Human handoffs on a settled campaign reach the Inbox in one Campaign Handoffs status update\./);
+  assert.match(handoffText, /The update includes external handoffs when there is a human handoff\./);
+  assert.match(handoffText, /The owner can acknowledge the notice to clear it, and the items and their next steps stay in Campaign Status\./);
+  assert.doesNotMatch(handoffText, /Owner Question|answer/i);
   // #4137: a gate an installed or user-authored rule keeps for a person reaches the owner typed.
   assert.match(text, /File the exact typed decision, such as pr_merge, with request_workflow_decision and name the rule in ownerRule/);
   assert.match(text, /hand_workflow_decision_to_owner/);

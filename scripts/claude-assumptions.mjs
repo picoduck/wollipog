@@ -15,7 +15,7 @@ export { reportExit, reportFresh };
 // never reported as a pass.
 const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const PROBE_SCRIPT = "apps/runner/scripts/claude-assumption-probes.ts";
-const STATUSES = ["unchanged", "changed", "could not run"];
+const STATUSES = ["unchanged", "changed", "could not run", "optional drift"];
 let interrupted = false;
 const cancellation = new AbortController();
 
@@ -53,13 +53,13 @@ export function collectResult(probe, execution) {
     try { const value = JSON.parse(line); return value.event === "claude_assumption" ? [value] : []; } catch { return []; }
   });
   const valid = events.length > 0 && events.every(e => STATUSES.includes(e.status) &&
-    typeof e.assumption === "string" && typeof e.observed === "string" && typeof e.documentation === "string");
+    typeof e.assumption === "string" && typeof e.observed === "string" && typeof e.documentation === "string" && (e.status !== "optional drift" || (probe.id === "reviewer-pin" && e.optional === true)));
   const changed = events.some(e => e.status === "changed");
   // A well-formed changed measurement is evidence even when the probe also failed elsewhere, so
   // changed wins (the shared contract). Anything short of a complete, clean exit-0 run is not a pass.
   const status = valid && changed ? "changed"
     : execution.unavailable || !valid || events.length < (probe.minimum ?? 1) || execution.code !== 0 ||
-      events.some(e => e.status === "could not run") ? "could not run" : "unchanged";
+      events.some(e => e.status === "could not run") ? "could not run" : events.some(e => e.status === "optional drift") ? "optional drift" : "unchanged";
   return { probe: probe.id, status, assumptions: valid ? events.map(({ event, ...value }) => value) : [],
     observed: status === "could not run" ? "missing/incompatible binary, detector, timeout, dependency or incomplete probe result" : "see measured assumptions",
     documentation: probe.documentation };
@@ -69,6 +69,7 @@ export function collectResult(probe, execution) {
 export function reviewerPinResult(version, reviewer) {
   const status = !version || !reviewer || reviewer.status === "could not run" ? "could not run"
     : !claudeVersionAtLeast(version, REVIEWER_PIN) ? "below the pin; the media reviewer refuses this release"
+    : reviewer.status === "optional drift" ? "known difference; production refusal retained (#5023)"
     : reviewer.status === "changed" ? "differs from the pinned behaviour"
       : version === REVIEWER_PIN ? "at the pin" : "matches the pinned behaviour; the pin can move through a reviewed change";
   return { pin: REVIEWER_PIN, version, status,
