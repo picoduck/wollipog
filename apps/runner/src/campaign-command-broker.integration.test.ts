@@ -100,15 +100,19 @@ test("the local broker runs project code and Git without ambient credentials or 
     const manifest = { name: "broker-project", private: true,
       dependencies: { "broker-fixture": "file:fixture.tgz" }, scripts: { postinstall: "touch package-script-ran" } };
     writeFileSync(packageJson, JSON.stringify(manifest));
+    // The fixture lives under the CI checkout, which is a different pnpm workspace.
+    writeFileSync(join(worktreePath, "pnpm-workspace.yaml"), "packages: []\n");
 
     // Model the approved bootstrap using only a synthetic local tarball. The CI worktree
     // already has the real pnpm package through the workflow's frozen dependency setup.
     const pnpm = dirname(createRequire(import.meta.url).resolve("pnpm"));
+    const store = campaignPackageStore(worktreePath);
     const seeded = spawnSync(process.execPath, [join(pnpm, "bin/pnpm.mjs"), "install", "--offline",
-      "--ignore-scripts", "--store-dir", campaignPackageStore(worktreePath)], {
-      cwd: worktreePath, encoding: "utf8", timeout: 30_000,
+      "--no-frozen-lockfile", "--ignore-scripts"], {
+      cwd: worktreePath, env: { CI: "true", PNPM_CONFIG_STORE_DIR: store }, encoding: "utf8", timeout: 30_000,
     });
     assert.equal(seeded.status, 0, seeded.stdout + seeded.stderr);
+    assert.ok(existsSync(store), seeded.stdout + seeded.stderr);
     cpSync(pnpm, join(worktreePath, "node_modules/fixture-pnpm"), { recursive: true });
     mkdirSync(join(worktreePath, "node_modules/.bin"), { recursive: true });
     symlinkSync("../fixture-pnpm/bin/pnpm.mjs", join(worktreePath, "node_modules/.bin/pnpm"));
