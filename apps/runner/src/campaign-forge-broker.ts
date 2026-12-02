@@ -93,6 +93,10 @@ export async function runCampaignForge(
   const ensureCurrent = () => requireProof(!signal.aborted && target.current(), "The session no longer has the selected worktree and an active turn.");
   let scratch: string | undefined;
   let writeAttempted = false;
+  const beginForgeOperation = (writes: boolean) => {
+    ensureCurrent();
+    if (writes) writeAttempted = true;
+  };
   try {
     requireProof(campaignRepositoryLocation(repository)?.forge === "github", "This broker requires a verified github.com Location.");
     requireProof(isolation.network === "inherit", "The runner's network policy denies campaign forge operations.");
@@ -125,8 +129,10 @@ export async function runCampaignForge(
       return gh(args, signal, stdin);
     };
     const api = async (method: "GET" | "POST", path: string, data?: object): Promise<unknown> => {
-      const response = await forge(["api", "--hostname", "github.com", "--method", method, path,
-        ...(data ? ["--input", "-"] : [])], signal, data ? JSON.stringify(data) : undefined);
+      const args = ["api", "--hostname", "github.com", "--method", method, path, ...(data ? ["--input", "-"] : [])];
+      const body = data ? JSON.stringify(data) : undefined;
+      beginForgeOperation(method === "POST");
+      const response = await gh(args, signal, body);
       requireProof(response.code === null && !response.timedOut, "GitHub could not verify or complete the pinned operation.");
       return JSON.parse(response.stdout);
     };
@@ -150,8 +156,6 @@ export async function runCampaignForge(
         const sha = await commitAt(local, headRef);
         const remoteRef = record(await api("GET", `${endpoint}/git/ref/heads/${branch.split("/").map(encodeURIComponent).join("/")}`));
         requireProof(remoteRef?.ref === headRef && record(remoteRef?.object)?.sha === sha, "Push the selected branch before opening a pull request.");
-        ensureCurrent();
-        writeAttempted = true;
         pr = ownedPullRequest(await api("POST", `${endpoint}/pulls`, {
           title: input.title, body: input.body, head: branch, base: defaultBranch,
         }), repository, branch, defaultBranch);
@@ -184,8 +188,8 @@ export async function runCampaignForge(
     const networkEnv = { ...stagingEnv, GIT_CONFIG_COUNT: "1",
       GIT_CONFIG_KEY_0: `http.${remote}.extraHeader`,
       GIT_CONFIG_VALUE_0: "Authorization: Basic " + Buffer.from(`x-access-token:${token}`).toString("base64") };
-    const network: Git = (args) => {
-      ensureCurrent();
+    const network = (args: string[], writes = false) => {
+      beginForgeOperation(writes);
       return gitProcess(GIT, [...gitDir, ...args], networkEnv, signal);
     };
     const defaultRef = `refs/heads/${defaultBranch}`;
@@ -198,13 +202,16 @@ export async function runCampaignForge(
       refs.set(ref, sha);
     }
     requireProof(refs.has(defaultRef), "GitHub's default branch could not be verified.");
-    await network(["fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "--no-auto-maintenance",
-      remote, ...[...refs.keys()].map((ref) => `${ref}:${ref}`)]);
+    const fetch = ["fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "--no-auto-maintenance"];
+    // A shallow snapshot of the worktree's recorded base gives Git a common commit to
+    // negotiate from. Later fetches keep that boundary and transfer the changes since it.
+    const baseRef = "refs/wollipog/base";
+    await network([...fetch, "--depth=1", remote, `${baseCommit}:${baseRef}`]);
+    requireProof(await commitAt(staging, baseRef) === baseCommit, "GitHub could not verify the recorded worktree base.");
+    await network([...fetch, remote, ...[...refs.keys()].map((ref) => `${ref}:${ref}`)]);
     for (const [ref, advertisedSha] of refs) {
       requireProof(await commitAt(staging, ref) === advertisedSha, "A GitHub ref moved during the read. Recheck before retrying.");
     }
-    await staging(["cat-file", "-e", baseCommit + "^{commit}"]);
-
     const branchHeadSha = refs.get(headRef) ?? null;
     const defaultHeadSha = refs.get(defaultRef)!;
     if (input.operation === "fetch") {
@@ -225,9 +232,7 @@ export async function runCampaignForge(
         try { await staging(["merge-base", "--is-ancestor", branchHeadSha, sha]); }
         catch { throw new ForgeRefusal("The remote branch is not an ancestor of this commit. The broker only pushes fast-forwards."); }
       }
-      ensureCurrent();
-      writeAttempted = true;
-      await network(["push", "--no-force", "--no-follow-tags", "--no-recurse-submodules", remote, `${sha}:${headRef}`]);
+      await network(["push", "--no-force", "--no-follow-tags", "--no-recurse-submodules", remote, `${sha}:${headRef}`], true);
     }
     return { outcome: "forge_completed", operation: "push", branch, headSha: sha };
   } catch (error) {

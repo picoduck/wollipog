@@ -38,6 +38,7 @@ test("the local broker runs project code and Git without ambient credentials or 
     return result.stdout;
   };
   git("init", "-b", "main");
+  git("-c", "user.email=fixture@example.invalid", "-c", "user.name=Fixture", "commit", "--allow-empty", "-m", "older history");
   git("-c", "user.email=fixture@example.invalid", "-c", "user.name=Fixture", "commit", "--allow-empty", "-m", "initial");
   git("worktree", "add", "-b", "worker", worktreePath);
   symlinkSync(secret, join(worktreePath, "credential-link"));
@@ -90,6 +91,7 @@ test("the local broker runs project code and Git without ambient credentials or 
   await t.test("forge operations transfer Git objects and pin every write to the selected branch", async () => {
     const repository = "fixture/antigravity";
     const baseCommit = git("rev-parse", "main").trim();
+    const earlierCommit = git("rev-parse", "main^").trim();
     const worker = git("rev-parse", "worker").trim();
     const remote = join(root, "fixture-remote");
     const remoteUrl = "https://github.com/fixture/antigravity.git";
@@ -100,7 +102,9 @@ test("the local broker runs project code and Git without ambient credentials or 
     // empty repository and only receives the pinned endpoint, never this configuration.
     git("config", "url.https://example.invalid/escape.insteadOf", remoteUrl);
 
-    const target = { repository, branch: "worker", baseCommit, isolation, current: () => true };
+    let current = true;
+    let pauseAfterAncestry = false;
+    const target = { repository, branch: "worker", baseCommit, isolation, current: () => current };
     const cancel = new AbortController();
     const response = (data: unknown) => ({ code: null, timedOut: false, stdout: JSON.stringify(data), stderr: "" });
     const pr = { number: 1, state: "open", html_url: "https://github.com/fixture/antigravity/pull/1",
@@ -139,6 +143,7 @@ test("the local broker runs project code and Git without ambient credentials or 
     };
     let pushes = 0;
     const gitProcess: NonNullable<Parameters<typeof runCampaignForge>[4]> = async (file, args, env, _signal, stdin) => {
+      const fetchScratch = env.GIT_CONFIG_KEY_0 && args.includes("fetch") ? args[1] : undefined;
       if (file === bwrap) {
         assert.deepEqual(env, {});
         assert.ok(args.includes("--unshare-net"));
@@ -162,6 +167,11 @@ test("the local broker runs project code and Git without ambient credentials or 
       }
       const result = spawnSync(file, args, { cwd: "/", env, input: stdin, timeout: 10_000 });
       assert.equal(result.status, 0, result.stderr?.toString() || result.error?.message);
+      if (fetchScratch) {
+        const history = spawnSync(file, ["--git-dir", fetchScratch, "cat-file", "-e", earlierCommit], { cwd: "/", env, timeout: 10_000 });
+        assert.notEqual(history.status, 0, "The scratch repository should never fetch history before the recorded base.");
+      }
+      if (pauseAfterAncestry && args.includes("--is-ancestor")) current = false;
       return result.stdout;
     };
     const run = (input: Parameters<typeof runCampaignForge>[0]) => runCampaignForge(input, target, gh, cancel.signal, gitProcess);
@@ -173,6 +183,13 @@ test("the local broker runs project code and Git without ambient credentials or 
     assert.match((await runCampaignForge({ operation: "push" }, { ...target, branch: "main" },
       failIfCalled, cancel.signal, gitProcess) as { reason: string }).reason, /registered branch/u);
 
+    pauseAfterAncestry = true;
+    const paused = await run({ operation: "push" });
+    assert.equal(paused.outcome, "refused");
+    assert.match((paused as { reason: string }).reason, /active turn/u);
+    assert.equal(pushes, 0);
+    pauseAfterAncestry = false;
+    current = true;
     assert.deepEqual(await run({ operation: "push" }), { outcome: "forge_completed", operation: "push", branch: "worker", headSha: worker });
     assert.equal(git("--git-dir=" + remote, "rev-parse", "refs/heads/worker").trim(), worker);
     git("-c", "user.email=fixture@example.invalid", "-c", "user.name=Fixture", "commit", "--allow-empty", "-m", "advance main");
