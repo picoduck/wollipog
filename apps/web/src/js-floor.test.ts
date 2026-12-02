@@ -167,7 +167,9 @@ test("entry evaluation checks patterns assembled in a static dependency with a f
     writeFileSync(join(out, "entry.mjs"), 'import "./shared.mjs";');
     writeFileSync(join(out, "shared.mjs"), 'globalThis.pattern = new RegExp(["(?<=", "a)b"].join(""));');
     assert.deepEqual(evaluateEntryChunks(out, requiredFloor()), []);
-    assert.match(evaluateEntryChunks(out, SAFARI_16_2)[0] ?? "", /Invalid regular expression: .*regex lookbehind/);
+    const failure = evaluateEntryChunks(out, SAFARI_16_2)[0] ?? "";
+    assert.match(failure, /Invalid regular expression: .*regex lookbehind/);
+    assert.match(failure, /shared\.mjs/, "runtime diagnostics must name the dependency that threw");
   } finally {
     rmSync(out, { recursive: true, force: true });
   }

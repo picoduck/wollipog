@@ -47,7 +47,7 @@ globalThis.RegExp = new Proxy(Native, {
 
 const failures: string[] = [];
 await import(pathToFileURL(entry).href)
-  .catch((error: unknown) => failures.push(String((error as Error).message)));
+  .catch((error: unknown) => failures.push((error as Error).stack ?? String((error as Error).message)));
 // Import has evaluated every static dependency. Stop before the app's background work can keep
 // this process alive. writeSync avoids truncating the result when exiting with piped stdout.
 writeSync(1, JSON.stringify(failures));
