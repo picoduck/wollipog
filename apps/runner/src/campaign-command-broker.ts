@@ -1,0 +1,122 @@
+import { spawn } from "node:child_process";
+import { lstatSync, realpathSync } from "node:fs";
+import { dirname, isAbsolute, join, relative } from "node:path";
+import type { CampaignCommandInput, CampaignCommandResult } from "@wollipog/protocol";
+import { campaignCredentialMount, mountPointsWithin } from "./campaign-operation-evidence.js";
+import { resolveTrustedExecutable } from "./codex-sandbox-probe-command.js";
+import type { BwrapSpawnIsolation } from "./spawn.js";
+
+const REFUSAL = "A confined command requires a protected native Linux worktree and a usable runner sandbox.";
+
+function contained(root: string, path: string): boolean {
+  const rel = relative(root, path);
+  return rel !== ".." && !rel.startsWith("../") && !isAbsolute(rel);
+}
+
+// Start a sibling namespace from the runner, without the host root, provider binds,
+// or ambient Git configuration. The worktree's registration files stay read-only.
+export function prepareCampaignCommand(input: CampaignCommandInput, isolation: BwrapSpawnIsolation) {
+  const worktree = isolation.protectedWorktree;
+  if (process.platform !== "linux" || !process.getuid?.() || !worktree ||
+      isolation.command !== "/usr/bin/bwrap" || isolation.args.length !== 0 || isolation.wslAgentControl ||
+      !resolveTrustedExecutable(isolation.command)) throw new Error(REFUSAL);
+
+  const source = (path: string, directory: boolean) => {
+    const info = lstatSync(path);
+    if (!isAbsolute(path) || realpathSync.native(path) !== path ||
+        (directory ? !info.isDirectory() || mountPointsWithin(path)?.length !== 0 : !info.isFile() || info.nlink !== 1) ||
+        campaignCredentialMount(path)) throw new Error(REFUSAL);
+    return path;
+  };
+  const root = source(worktree.path, true);
+  const cwd = realpathSync.native(join(root, input.directory ?? "."));
+  const [admin, objects, refs, logs] = worktree.gitWritableRoots;
+  if (!contained(root, cwd) || !lstatSync(cwd).isDirectory() || !admin || !objects || !refs || !logs ||
+      !isolation.readOnlyBinds?.includes(join(root, ".git"))) throw new Error(REFUSAL);
+  const common = dirname(objects);
+  if (objects !== join(common, "objects") || refs !== join(common, "refs") || logs !== join(common, "logs")) {
+    throw new Error(REFUSAL);
+  }
+
+  if ([root, admin, common].some((path) =>
+    ["/usr", "/bin", "/lib", "/lib64", "/etc", "/proc", "/dev", "/command-home", "/command-runtime"]
+      .some((reserved) => contained(reserved, path) || contained(path, reserved)))) throw new Error(REFUSAL);
+  // Local shell execution cannot expose inherited network to package scripts or Git. A separate
+  // typed operation may use network only within the runner's policy and its operation's scope.
+  const args = ["--die-with-parent", "--new-session", "--unshare-all", "--unshare-user", "--unshare-net", "--disable-userns",
+    "--cap-drop", "ALL", "--clearenv", "--info-fd", "3"];
+  const runtime = ["/usr/bin", "/usr/lib", "/usr/lib64", "/usr/share/git-core", "/usr/share/nodejs", "/bin", "/lib", "/lib64"];
+  for (const path of runtime) {
+    if (!lstatSync(path, { throwIfNoEntry: false })) continue;
+    const actual = realpathSync.native(path);
+    const info = lstatSync(actual);
+    if (info.uid !== 0 || (info.mode & 0o022) !== 0) throw new Error(REFUSAL);
+    if (actual === path) args.push("--ro-bind", source(actual, true), path);
+    else if (runtime.includes(actual)) args.push("--symlink", actual, path);
+    else throw new Error(REFUSAL);
+  }
+  // Reuse the exact Node already executing this runner. Never mount its installation or HOME.
+  // A provider-writable executable cannot serve as the workspace's trusted entry point.
+  const node = source(realpathSync.native(process.execPath), false);
+  if ([root, admin, objects, refs, logs, ...((isolation.writableBinds ?? []).map((bind) => bind.source))]
+    .some((path) => contained(path, node))) throw new Error(REFUSAL);
+  args.push("--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--dir", "/command-home",
+    "--ro-bind", node, "/command-runtime/node",
+    "--bind", root, root);
+  for (const path of [admin, objects, refs, logs]) args.push("--bind", source(path, true), path);
+  for (const path of isolation.readOnlyBinds) {
+    if (path === join(root, ".git") || contained(admin, path)) args.push("--ro-bind", source(path, false), path);
+  }
+  const packedRefs = join(common, "packed-refs");
+  if (lstatSync(packedRefs, { throwIfNoEntry: false })) args.push("--ro-bind", source(packedRefs, false), packedRefs);
+  args.push("--setenv", "HOME", "/command-home", "--setenv", "TMPDIR", "/tmp",
+    "--setenv", "PATH", "/command-runtime:/usr/bin:/bin", "--setenv", "LANG", "C.UTF-8",
+    "--setenv", "GIT_CONFIG_NOSYSTEM", "1", "--setenv", "GIT_TERMINAL_PROMPT", "0",
+    "--setenv", "GIT_ALLOW_PROTOCOL", "", "--setenv", "GIT_CONFIG_COUNT", "1",
+    "--setenv", "GIT_CONFIG_KEY_0", "core.hooksPath", "--setenv", "GIT_CONFIG_VALUE_0", "/dev/null",
+    "--chdir", cwd, "--", "/bin/sh", "-c", input.command);
+  return { executable: isolation.command, args };
+}
+
+export async function runCampaignCommand(input: CampaignCommandInput, isolation: BwrapSpawnIsolation, signal?: AbortSignal): Promise<CampaignCommandResult> {
+  try {
+    if (signal?.aborted) return { outcome: "refused", reason: REFUSAL };
+    const plan = prepareCampaignCommand(input, isolation);
+    return await new Promise((resolve) => {
+      const child = spawn(plan.executable, plan.args, { env: {}, stdio: ["ignore", "pipe", "pipe", "pipe"] });
+      let started = false;
+      child.stdio[3]!.on("data", () => { started = true; });
+      const buffers: Buffer[] = [];
+      let size = 0;
+      let truncated = false;
+      const capture = (data: Buffer) => {
+        const remaining = 64 * 1024 - size;
+        if (data.length > remaining) truncated = true;
+        if (remaining <= 0) return;
+        const retained = data.subarray(0, remaining);
+        buffers.push(retained);
+        size += retained.length;
+      };
+      child.stdio[1]!.on("data", capture);
+      child.stdio[2]!.on("data", capture);
+      const terminate = () => { child.kill("SIGKILL"); };
+      const timer = setTimeout(terminate, 120_000);
+      signal?.addEventListener("abort", terminate, { once: true });
+      const cleanup = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", terminate);
+      };
+      child.once("error", () => {
+        cleanup();
+        resolve({ outcome: "refused", reason: REFUSAL });
+      });
+      child.once("close", (exitCode, signal) => {
+        cleanup();
+        if (!started) return resolve({ outcome: "refused", reason: REFUSAL });
+        resolve({ outcome: "finished", exitCode, signal, output: Buffer.concat(buffers).toString("utf8"), truncated });
+      });
+    });
+  } catch {
+    return { outcome: "refused", reason: REFUSAL };
+  }
+}

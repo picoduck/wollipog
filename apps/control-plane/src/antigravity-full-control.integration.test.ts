@@ -107,6 +107,37 @@ function harness() {
   };
 }
 
+test("the broker dispatches only the admitted child's command and selected worktree", async () => {
+  const h = harness();
+  try {
+    h.reviewer();
+    const child = h.launch("full");
+    const standalone = h.launch();
+    assert.ok(child.data && standalone.data);
+    const path = join(h.directory, "owned-worktree");
+    h.db.setWorktreePath(child.data.id, path);
+    h.db.setWorktreePath(standalone.data.id, path);
+    const input = { command: "git status", directory: "src" };
+    assert.equal((await h.svc.runConfinedCampaignCommand(standalone.data.id, input)).status, 403);
+    assert.equal((await h.svc.runConfinedCampaignCommand(child.data.id, { ...input, worktreePath: "/wrong" })).status, 400);
+    assert.equal((await h.svc.runConfinedCampaignCommand(child.data.id, { ...input, directory: "../outside" })).status, 400);
+    h.db.registerRunner(h.runner, Date.now(), RUNNER_CAPABILITY_MIN_PROTOCOL.campaignCommandBroker - 1);
+    assert.equal((await h.svc.runConfinedCampaignCommand(child.data.id, input)).status, 409);
+    h.db.registerRunner(h.runner, Date.now(), PROTOCOL_VERSION);
+    let dispatched = false;
+    h.hub.requestFromRunner = async (runnerId, requestId, message) => {
+      assert.equal(runnerId, h.runner.runnerId);
+      assert.deepEqual(message, { type: "run_campaign_command", requestId, sessionId: child.data!.id, worktreePath: path, input });
+      dispatched = true;
+      return { type: "campaign_command_result", requestId, sessionId: child.data!.id,
+        result: { outcome: "finished", exitCode: 0, signal: null, output: "working tree clean", truncated: false } };
+    };
+    const response = await h.svc.runConfinedCampaignCommand(child.data.id, input);
+    assert.equal(dispatched, true);
+    assert.equal(response.data?.outcome, "finished");
+  } finally { h.close(); }
+});
+
 test("Full Control Antigravity admission requires its own runner capability, native discovery and reviewer", () => {
   const h = harness();
   try {

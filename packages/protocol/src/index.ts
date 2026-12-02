@@ -67,6 +67,7 @@ export * from "./workspace-removal.js";
 export * from "./antigravity-setup.js";
 export * from "./managed-worktree-agents.js";
 export * from "./forge-decision-action.js";
+export * from "./campaign-command.js";
 export * from "./release-decision.js";
 export * from "./merge-closure-watch.js";
 export * from "./campaign-activity.js";
@@ -495,6 +496,7 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
   campaignBudgetAdmission: 218,
   antigravityCampaignToolAccounting: 415,
   antigravityFullControlChild: 417,
+  campaignCommandBroker: 421,
   /** The runner attests a campaign worker's final checkpoint, and omits it from a reconnect
    * inventory, only once it has proven every provider process tree of that generation gone
    * (#3788, #4257, #4256). 307 is the first protocol on main that carries all three. An older
@@ -10563,6 +10565,7 @@ export type RunnerToControlPlane =
   | GithubMergePreflightResultMessage
   | GitLabMergeClosuresResultMessage
   | import("./forge-decision-action.js").ForgeDecisionActionResultMessage
+  | import("./campaign-command.js").CampaignCommandResultMessage
   | import("./merge-closure-watch.js").MergeClosureWatchResultMessage
   | WorkflowActionReconciliationResultMessage
   | GithubIssueClosureResultMessage
@@ -12824,6 +12827,7 @@ export type ControlPlaneToRunner =
   | GithubMergePreflightMessage
   | GitLabMergeClosuresMessage
   | import("./forge-decision-action.js").ForgeDecisionActionMessage
+  | import("./campaign-command.js").RunCampaignCommandMessage
   | import("./merge-closure-watch.js").MergeClosureWatchMessage
   | ReconcileWorkflowActionMessage
   | GithubIssueClosureMessage

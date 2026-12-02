@@ -1599,6 +1599,8 @@ const PROTOCOL_VERSION_HISTORY: readonly number[] = [
   // 420: Report sanitized managed review snapshot failures with a retryability flag and correlation ID (Refs #4966).
   420,
   // v421 slot
+  // 421: Dispatch confined local commands for native Antigravity Full Control children (Refs #4973).
+  421,
   // v422 slot
   // v423 slot
   // v424 slot
