@@ -91,8 +91,8 @@ function harness() {
   assert.ok(enabled.ok, enabled.error ?? "Full Control authorization failed");
   return {
     directory, workspace, state, db, svc, hub, runner, sent, human,
-    preflight() {
-      return svc.antigravityChildPreflight(policy.behavior, db.getRunner(runner.runnerId)!, identity.userId, null);
+    preflight(repositories: (string | null)[] = [policy.issueScope!.repository]) {
+      return svc.antigravityChildPreflight(policy.behavior, db.getRunner(runner.runnerId)!, identity.userId, null, repositories);
     },
     reviewer(model: string | null = null, allowSameFamily = false) {
       db.reviewSettings.set(identity.userId, null, { ...DEFAULT_REVIEW_SETTINGS,
@@ -166,6 +166,12 @@ test("Full Control Antigravity admission requires its own runner capability, nat
     h.reviewer(null, true);
     assert.equal(h.preflight()?.ready, true);
     assert.match(h.preflight()?.reason ?? "", /Claude Code \(claude-opus-5-5, high effort\)/u);
+    for (const repositories of [[], [null], ["gitlab.com/fixture/antigravity"]]) {
+      const check = h.preflight(repositories);
+      assert.equal(check?.ready, false);
+      assert.match(check?.reason ?? "", /verified github\.com Location/u);
+    }
+    assert.equal(h.preflight(["gitlab.com/fixture/antigravity", "fixture/antigravity"])?.ready, true);
     assert.match(h.launch("full", "older-machine").error ?? "", /Update.*runner/i);
     assert.match(h.launch("full", undefined, undefined, undefined, false).error ?? "", /native host managed worktree/u);
     assert.match(h.launch("full", h.runner.runnerId, "generic-acp").error ?? "", /Choose that worker or use Custom/u);

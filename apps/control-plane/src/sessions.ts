@@ -575,6 +575,8 @@ const CAMPAIGN_REQUEST_SETTLING_OUTCOMES: ReadonlySet<GovernanceAuditOutcome> = 
   "allowed", "denied", "dismissed", "answered", "timed_out", "aborted", "revoked", "superseded",
 ]);
 const CAMPAIGN_EVENT_TEXT_MAX_CHARS = 120;
+const ANTIGRAVITY_BROKER_LOCATION_REFUSAL =
+  "Choose a verified github.com Location for the Full Control Google Antigravity command broker.";
 
 /** Child-authored text (a request title or resource key) bound for an Orchestrator's synthetic
  * turn. It stays on one line inside the JSON metadata, and without brackets it cannot imitate the
@@ -4680,7 +4682,7 @@ export class SessionsService {
         const brokerRefusal = this.antigravityBrokerHostRefusal(runner);
         if (brokerRefusal) return fail(brokerRefusal, 409);
         if (campaignRepositoryLocation(campaignBoundaryRepositoryAt(this.db, campaignController, { runnerId: req.runnerId, workspaceId }))?.forge !== "github") {
-          return fail("Choose a verified github.com Location for the Full Control Google Antigravity command broker.", 409);
+          return fail(ANTIGRAVITY_BROKER_LOCATION_REFUSAL, 409);
         }
       }
       // The paced-video reviewer the root launches for a child, and a review its requester asked for.
@@ -12643,10 +12645,11 @@ export class SessionsService {
     }
   }
 
-  /** Before dispatch, report the host broker prerequisites and reviewer available on the
+  /** Before dispatch, report broker and reviewer readiness for the candidate Locations on the
    * selected machine. Admission repeats the check using the final Location and model. */
   antigravityChildPreflight(behavior: OrchestratorCampaignPolicy["behavior"], runner: RunnerView,
-    userId: string | null, projectId: string | null, fixedOnly = false): { ready: boolean; reason: string } | undefined {
+    userId: string | null, projectId: string | null, repositories: readonly (string | null)[],
+    fixedOnly = false): { ready: boolean; reason: string } | undefined {
     const fixed = behavior.childHarness;
     if ((fixed && (fixed.driver !== "acp" || fixed.agentId !== ANTIGRAVITY_AGENT_ID || fixed.context.kind !== "native")) ||
         (fixedOnly && !fixed)) return undefined;
@@ -12659,6 +12662,9 @@ export class SessionsService {
     }
     const brokerRefusal = this.antigravityBrokerHostRefusal(runner);
     if (brokerRefusal) return { ready: false, reason: brokerRefusal };
+    if (!repositories.some(repository => campaignRepositoryLocation(repository)?.forge === "github")) {
+      return { ready: false, reason: ANTIGRAVITY_BROKER_LOCATION_REFUSAL };
+    }
     const agent = runner.agents.find(entry => entry.id === ANTIGRAVITY_AGENT_ID);
     if (!agent || !agentAvailableForImplicitLaunch(agent)) {
       return { ready: false, reason: "Google Antigravity is unavailable on this machine. Check its setup in Connections before dispatching." };

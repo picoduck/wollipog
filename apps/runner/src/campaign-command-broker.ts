@@ -18,7 +18,16 @@ export function campaignBrokerNodeSupported(version: string): boolean {
 }
 
 function systemCampaignNode(): string | undefined {
-  return resolveTrustedExecutable("/usr/bin/node")?.target ?? resolveTrustedExecutable("/bin/node")?.target;
+  for (const path of ["/usr/bin/node", "/bin/node"]) {
+    const node = resolveTrustedExecutable(path)?.target;
+    if (!node) continue;
+    try {
+      if (!mountSourceRefusal(node, false)) return node;
+    } catch {
+      // The file disappeared or became unreadable after resolution.
+    }
+  }
+  return undefined;
 }
 
 export function campaignBrokerHostReadiness(network: "inherit" | "deny"): AntigravityCampaignBrokerHost {
@@ -59,6 +68,16 @@ function refusePreparation(predicate: string): never {
   throw new CommandPreparationRefusal(`${REFUSAL} Check: ${predicate}.`);
 }
 
+function mountSourceRefusal(path: string, directory: boolean): string | undefined {
+  const info = lstatSync(path);
+  if (!isAbsolute(path) || realpathSync.native(path) !== path) return "canonical_mount_source";
+  if (directory ? !info.isDirectory() || mountPointsWithin(path)?.length !== 0 : !info.isFile() || info.nlink !== 1) {
+    return "unaliased_mount_source";
+  }
+  if (campaignCredentialMount(path)) return "credential_free_mount_source";
+  return undefined;
+}
+
 function contained(root: string, path: string): boolean {
   const rel = relative(root, path);
   return rel !== ".." && !rel.startsWith("../") && !isAbsolute(rel);
@@ -97,12 +116,8 @@ function prepareCampaignNamespace(
   }
 
   const source = (path: string, directory: boolean) => {
-    const info = lstatSync(path);
-    if (!isAbsolute(path) || realpathSync.native(path) !== path) refusePreparation("canonical_mount_source");
-    if (directory ? !info.isDirectory() || mountPointsWithin(path)?.length !== 0 : !info.isFile() || info.nlink !== 1) {
-      refusePreparation("unaliased_mount_source");
-    }
-    if (campaignCredentialMount(path)) refusePreparation("credential_free_mount_source");
+    const refusal = mountSourceRefusal(path, directory);
+    if (refusal) refusePreparation(refusal);
     return path;
   };
   const root = source(worktree.path, true);
