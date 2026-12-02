@@ -33,6 +33,19 @@ predicts every shard's measured mean within 3%; for example, shard 6 is
 shard. Shards vary by about ±150s from run to run, so the
 longest hosted shard is expected above that plan, not at it.
 
+### December 10, 2026 Refresh
+
+The December 1 profile had not landed by December 10, and the suite had moved
+under it: 365 spec files (3 new, 26 modified), and about 3.5% more measured
+file time. On the assignment `main` then ran, the December 1 profile missed
+measured shard means by up to 151s (shard 4: 924s planned, 1075s measured),
+and six files it had not measured now took 16–23s each. Judged by current
+timings, its own plan would have spread 1020–1105s instead of its planned
+1016–1025s. The same command, from merge groups 48550996001, 48493307687,
+48484882289 and 48478296529, measures 204 files. It predicts the shards
+those runs executed within 5% (shard 9 bounded them, at 1173s measured
+and 1175s predicted). Its own plan is 1053–1062s per shard.
+
 ## History
 
 The ten-project candidate and refreshed November 4 source profile are described in
