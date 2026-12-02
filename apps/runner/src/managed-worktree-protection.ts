@@ -3110,6 +3110,23 @@ function guardStateSubstitutionEnd(command: string, start: number, close: ")" | 
   return end !== null && command[end + 1] === ")" ? end + 1 : null;
 }
 
+/** Find literal copy input for the substitution scan only. The original header and body still go
+ * through the path and token checks when they do not qualify for the stricter #1734 pre-pass. */
+function guardStateCopyHeredocEnd(command: string): number | null {
+  const headerEnd = command.indexOf("\n");
+  if (headerEnd < 0) return null;
+  const header = command.slice(0, headerEnd);
+  const delimiter = /<<(-)?[ \t]*(['"])([A-Za-z_][A-Za-z0-9_]*)\2/u.exec(header);
+  if (delimiter === null) return null;
+  const [, dash, , word] = delimiter;
+  // Validate the same cat/tee operands and redirects as the pre-pass, allowing horizontal blanks
+  // and either spelling of a quoted plain delimiter. No other shell syntax is rewritten.
+  const copyHeader = header.replace(delimiter[0], `<<${dash ?? ""}'${word}'`)
+    .replace(/[ \t]+/gu, " ").replace(/^ | $/gu, "");
+  if (!GUARD_STATE_STRIPPABLE_HEREDOC_LINE.test(copyHeader)) return null;
+  return guardStateHeredocTerminator(command, headerEnd + 1, word!, dash !== undefined);
+}
+
 /** Inspect extra command readings from the source text. The outer command keeps every existing
  * reading, including the original shell-quote tokens and raw path scan. */
 function quotedGuardStateSubstitutionRefusal(command: string, cwd: string, directory: string): string | null {
@@ -3117,7 +3134,7 @@ function quotedGuardStateSubstitutionRefusal(command: string, cwd: string, direc
   // These specific commands consume a quoted heredoc as data. A shell or another unknown
   // consumer may execute that input. The original path scan still receives the full source.
   const heredoc = /^(?::|git commit -F -|gh pr create --body-file -)[ \t]+<<(-)?[ \t]*(['"])([A-Za-z_][A-Za-z0-9_]*)\2[ \t]*\n/u.exec(command);
-  const bodyEnd = heredoc === null ? null :
+  const bodyEnd = heredoc === null ? guardStateCopyHeredocEnd(command) :
     guardStateHeredocTerminator(command, heredoc[0].length, heredoc[3]!, heredoc[1] !== undefined);
   const arithmetic = /\(\([A-Za-z0-9_$*/%~^&|<>=?:, \t+-]+\)\)/uy;
   let quote: "'" | '"' | "ansi" | null = null;
