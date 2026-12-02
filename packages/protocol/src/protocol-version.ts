@@ -1602,6 +1602,8 @@ const PROTOCOL_VERSION_HISTORY: readonly number[] = [
   // 421: Dispatch confined local commands for native Antigravity Full Control children (Refs #4973).
   421,
   // v422 slot
+  // 422: Install locked campaign packages offline from a worktree-scoped store (Refs #4973).
+  422,
   // v423 slot
   // v424 slot
   // v425 slot

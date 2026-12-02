@@ -1,12 +1,21 @@
 import { spawn } from "node:child_process";
 import { lstatSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, relative } from "node:path";
+import { isSea } from "node:sea";
 import type { CampaignCommandInput, CampaignCommandResult } from "@wollipog/protocol";
 import { campaignCredentialMount, mountPointsWithin } from "./campaign-operation-evidence.js";
 import { resolveTrustedExecutable } from "./codex-sandbox-probe-command.js";
 import type { BwrapSpawnIsolation } from "./spawn.js";
 
 const REFUSAL = "A confined command requires a protected native Linux worktree and a usable runner sandbox.";
+const PNPM_STORE = "node_modules/.wollipog-pnpm-store";
+
+export function campaignPackageStore(worktree: string): string {
+  return join(worktree, PNPM_STORE);
+}
+
+const OFFLINE_INSTALL = ["./node_modules/.bin/pnpm", "install", "--offline", "--frozen-lockfile",
+  "--ignore-scripts", "--ignore-pnpmfile"];
 
 class CommandPreparationRefusal extends Error {}
 
@@ -46,7 +55,8 @@ export function prepareCampaignCommand(input: CampaignCommandInput, isolation: B
     return path;
   };
   const root = source(worktree.path, true);
-  const cwd = realpathSync.native(join(root, input.directory ?? "."));
+  const installing = "operation" in input;
+  const cwd = realpathSync.native(join(root, "directory" in input ? input.directory ?? "." : "."));
   const [admin, objects, refs, logs] = worktree.gitWritableRoots;
   if (!contained(root, cwd) || !lstatSync(cwd).isDirectory() || !admin || !objects || !refs || !logs ||
       !isolation.readOnlyBinds?.includes(join(root, ".git"))) refusePreparation("protected_worktree_layout");
@@ -77,12 +87,27 @@ export function prepareCampaignCommand(input: CampaignCommandInput, isolation: B
   }
   // Reuse the exact Node already executing this runner. Never mount its installation or HOME.
   // A provider-writable executable cannot serve as the workspace's trusted entry point.
-  const node = source(realpathSync.native(process.execPath), false);
-  if ([root, admin, objects, refs, logs, ...((isolation.writableBinds ?? []).map((bind) => bind.source))]
-    .some((path) => contained(path, node))) refusePreparation("node_outside_provider_writable_roots");
-  args.push("--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/command-home",
-    "--ro-bind", node, "/command-runtime/node",
-    "--bind", root, root);
+  args.push("--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/command-home");
+  // In a packaged runner process.execPath names the runner itself. Use only the system Node
+  // from the runtime mounts there. A source launch can bind its already-selected Node binary.
+  if (!isSea()) {
+    const node = source(realpathSync.native(process.execPath), false);
+    if ([root, admin, objects, refs, logs, ...(isolation.writableBinds ?? []).map((bind) => bind.source)]
+      .some((path) => contained(path, node))) refusePreparation("node_outside_provider_writable_roots");
+    args.push("--ro-bind", node, "/command-runtime/node");
+  }
+  if (installing) {
+    if (!lstatSync(join(root, "pnpm-lock.yaml"), { throwIfNoEntry: false })?.isFile()) {
+      refusePreparation("worktree_pnpm_lockfile");
+    }
+    if (!lstatSync(campaignPackageStore(root), { throwIfNoEntry: false })?.isDirectory()) {
+      refusePreparation("worktree_package_store");
+    }
+    if (!lstatSync(join(root, OFFLINE_INSTALL[0]!), { throwIfNoEntry: false })) {
+      refusePreparation("worktree_pnpm");
+    }
+  }
+  args.push("--bind", root, root);
   for (const path of [admin, objects, refs, logs]) args.push("--bind", source(path, true), path);
   for (const path of isolation.readOnlyBinds) {
     if (path === join(root, ".git") || contained(admin, path)) args.push("--ro-bind", source(path, false), path);
@@ -90,14 +115,18 @@ export function prepareCampaignCommand(input: CampaignCommandInput, isolation: B
   const packedRefs = join(common, "packed-refs");
   if (lstatSync(packedRefs, { throwIfNoEntry: false })) args.push("--ro-bind", source(packedRefs, false), packedRefs);
   args.push("--setenv", "HOME", "/command-home", "--setenv", "TMPDIR", "/tmp",
-    "--setenv", "PATH", "/command-runtime:/usr/bin:/bin", "--setenv", "LANG", "C.UTF-8",
+    "--setenv", "PATH", `/command-runtime:/usr/bin:/bin:${join(root, "node_modules/.bin")}`,
+    "--setenv", "LANG", "C.UTF-8",
+    "--setenv", "PNPM_CONFIG_STORE_DIR", campaignPackageStore(root),
+    "--setenv", "PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS", "false",
+    "--setenv", "PNPM_CONFIG_OFFLINE", "true",
     "--setenv", "GIT_CONFIG_NOSYSTEM", "1", "--setenv", "GIT_TERMINAL_PROMPT", "0",
     "--setenv", "GIT_ALLOW_PROTOCOL", "", "--setenv", "GIT_CONFIG_COUNT", "3",
     "--setenv", "GIT_CONFIG_KEY_0", "core.hooksPath", "--setenv", "GIT_CONFIG_VALUE_0", "/dev/null",
     "--setenv", "GIT_CONFIG_KEY_1", "filter.lfs.required", "--setenv", "GIT_CONFIG_VALUE_1", "true",
     "--setenv", "GIT_CONFIG_KEY_2", "filter.lfs.clean", "--setenv", "GIT_CONFIG_VALUE_2", "false",
-    "--remount-ro", "/",
-    "--chdir", cwd, "--", "/bin/sh", "-c", input.command);
+    "--remount-ro", "/", "--chdir", cwd, "--",
+    ...(installing ? [...OFFLINE_INSTALL, "--store-dir", campaignPackageStore(root)] : ["/bin/sh", "-c", input.command]));
   return { executable, args };
 }
 

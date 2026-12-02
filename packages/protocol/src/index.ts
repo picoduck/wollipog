@@ -497,6 +497,7 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
   antigravityCampaignToolAccounting: 415,
   antigravityFullControlChild: 417,
   campaignCommandBroker: 421,
+  campaignPackageInstall: 422,
   /** The runner attests a campaign worker's final checkpoint, and omits it from a reconnect
    * inventory, only once it has proven every provider process tree of that generation gone
    * (#3788, #4257, #4256). 307 is the first protocol on main that carries all three. An older

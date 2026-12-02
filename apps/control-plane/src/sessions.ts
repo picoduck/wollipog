@@ -12678,7 +12678,7 @@ export class SessionsService {
 
   async runConfinedCampaignCommand(sessionId: string, rawInput: unknown) {
     const input = parseCampaignCommand(rawInput);
-    if (!input) return { ok: false, status: 400, error: "A command and optional relative working directory are required." };
+    if (!input) return { ok: false, status: 400, error: "Supply a command and optional relative working directory, or request a locked package install." };
     const child = this.db.getSession(sessionId);
     const root = child && this.orchestratorCampaignController(child);
     if (!child?.worktreePath || !root || root === "refused" || root.id === child.id ||
@@ -12689,6 +12689,9 @@ export class SessionsService {
     }
     if (!runnerSupportsProtocol(this.runnerProtocolVersion(child.runnerId), "campaignCommandBroker")) {
       return { ok: false, status: 409, error: "The runner does not support confined campaign commands." };
+    }
+    if ("operation" in input && !runnerSupportsProtocol(this.runnerProtocolVersion(child.runnerId), "campaignPackageInstall")) {
+      return { ok: false, status: 409, error: "The runner does not support offline campaign package installation." };
     }
     const requestId = randomUUID();
     try {

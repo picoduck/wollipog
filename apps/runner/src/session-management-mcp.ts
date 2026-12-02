@@ -1648,6 +1648,20 @@ export const TOOLS: McpTool[] = [
     },
   },
   {
+    name: "install_campaign_packages",
+    description: "Install the selected Full Control Antigravity worktree's locked pnpm dependencies offline. Uses only the store seeded by its approved worktree setup, with no package scripts or registry access.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    handler: async (args, deps) => {
+      if (!args || typeof args !== "object" || Array.isArray(args) || Object.keys(args).length !== 0) {
+        return errorResult("This tool accepts no arguments.");
+      }
+      const result = await cpFetch(deps, "POST",
+        `/api/sessions/${encodeURIComponent(deps.selfSessionId)}/campaign-command`, { operation: "install_packages" }, 130_000);
+      if (!result.ok) return errorResult(result.message);
+      return result.data.outcome === "refused" ? errorResult(result.data.reason) : textResult(result.data);
+    },
+  },
+  {
     name: "request_campaign_repository_addition",
     description: "Ask your campaign's owner to add one Location of the campaign's Project, and so its repository, to the campaign, " +
       "when recorded work needs a Project repository the campaign does not cover (most often a follow-up in another repository), " +
