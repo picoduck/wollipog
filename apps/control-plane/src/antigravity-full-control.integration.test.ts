@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -19,7 +20,7 @@ import { Hub } from "./hub.js";
 import { resolveOrchestratorCampaignPolicy } from "./orchestrator-settings.js";
 import { SessionsService } from "./sessions.js";
 
-const floor = RUNNER_CAPABILITY_MIN_PROTOCOL.antigravityFullControlChild;
+const floor = RUNNER_CAPABILITY_MIN_PROTOCOL.antigravityCampaignBrokerAdmission;
 const native = { kind: "native" } as const;
 const implementer = { agentId: ANTIGRAVITY_AGENT_ID, driver: "acp", context: native } as const;
 const fixture = fileURLToPath(new URL("../../runner/src/fixtures/antigravity/fake-agy.mjs", import.meta.url));
@@ -55,6 +56,7 @@ function harness() {
         } },
     ],
     runtime: { dataDir: directory, worktreeRoot: join(directory, "worktrees"), maxConcurrentSessions: 4,
+      antigravityCampaignBroker: "ready",
       reviewSession: { configuration: true, reviewers: [{ harness: "claude-code", agentId: "claude" }] } },
   };
   db.registerRunner(runner, Date.now(), PROTOCOL_VERSION);
@@ -96,8 +98,8 @@ function harness() {
       db.reviewSettings.set(identity.userId, null, { ...DEFAULT_REVIEW_SETTINGS,
         reviewers: [{ implementer, harness: "claude-code", model, effort: "high", allowSameFamily }] });
     },
-    launch(parentSessionId?: string, runnerId = runner.runnerId, agentId = ANTIGRAVITY_AGENT_ID, config?: SessionConfig) {
-      return svc.createSession({ runnerId, workspaceId: "workspace", agentId, useWorktree: false, config },
+    launch(parentSessionId?: string, runnerId = runner.runnerId, agentId = ANTIGRAVITY_AGENT_ID, config?: SessionConfig, useWorktree?: boolean) {
+      return svc.createSession({ runnerId, workspaceId: "workspace", agentId, useWorktree, config },
         undefined, scope, false, false, false, parentSessionId ? { parentSessionId } : undefined);
     },
     startSpec() {
@@ -165,6 +167,7 @@ test("Full Control Antigravity admission requires its own runner capability, nat
     assert.equal(h.preflight()?.ready, true);
     assert.match(h.preflight()?.reason ?? "", /Claude Code \(claude-opus-5-5, high effort\)/u);
     assert.match(h.launch("full", "older-machine").error ?? "", /Update.*runner/i);
+    assert.match(h.launch("full", undefined, undefined, undefined, false).error ?? "", /native host managed worktree/u);
     assert.match(h.launch("full", h.runner.runnerId, "generic-acp").error ?? "", /Choose that worker or use Custom/u);
     assert.match(h.launch("full", undefined, undefined, { permissionMode: "antigravity-full-permissions" }).error ?? "",
       /Default or managed Worktree Auto/u);
@@ -175,6 +178,16 @@ test("Full Control Antigravity admission requires its own runner capability, nat
     h.db.registerRunner(h.runner, Date.now(), PROTOCOL_VERSION);
     assert.match(h.launch("full").error ?? "", /runner-discovered native Google Antigravity/u);
     agent.source = "discovered";
+    for (const [readiness, reason] of [
+      [undefined, /did not report.*readiness/u], ["network_denied", /network policy/u],
+      ["system_tools_missing", /trusted system bubblewrap and Git/u], ["system_node_unsupported", /system Node\.js 22\.13/u],
+    ] as const) {
+      h.runner.runtime!.antigravityCampaignBroker = readiness;
+      h.db.registerRunner(h.runner, Date.now(), PROTOCOL_VERSION);
+      assert.equal(h.preflight()?.ready, false);
+      assert.match(h.launch("full").error ?? "", reason);
+    }
+    h.runner.runtime!.antigravityCampaignBroker = "ready";
     h.db.registerRunner(h.runner, Date.now(), PROTOCOL_VERSION);
     assert.equal(h.sent.filter(message => message.type === "start_session").length, 0);
 
@@ -182,6 +195,7 @@ test("Full Control Antigravity admission requires its own runner capability, nat
     assert.ok(child.ok && child.data, child.error ?? "worker creation failed");
     const id = child.data.id;
     assert.equal(h.startSpec().antigravityFullControlChild, true);
+    assert.equal(h.startSpec().useWorktree, true);
     assert.equal(h.startSpec().config?.permissionMode, "default");
     assert.equal(h.svc.setConfig(id, { permissionMode: "antigravity-full-permissions" }).status, 409);
     assert.match(h.svc.setConfig(id, { model: sameFamilyModel }).error ?? "", /require a cross-family reviewer/u);
@@ -226,9 +240,17 @@ test("the admitted fake Antigravity delegates attested permissions on launch, re
   const h = harness();
   const store = new SessionStore(join(h.directory, "runner-sessions"));
   const capabilities: Array<{ optedIn?: true; resumeId?: string }> = [];
+  const brokerProofs: string[] = [];
+  // This fixture exercises admission, guidance and permission delivery with a fake provider.
+  // The broker integration suite exercises the real namespace independently.
+  class FixtureSessionManager extends SessionManager {
+    protected override async proveAntigravityCampaignBroker(_isolation: unknown, cwd: string): Promise<void> {
+      brokerProofs.push(cwd);
+    }
+  }
   let controlPlaneProtocol = floor - 1;
   function runner() {
-    return new SessionManager((message) => queueMicrotask(() => {
+    return new FixtureSessionManager((message) => queueMicrotask(() => {
       if (message.type === "session_event") {
         h.svc.onSessionEvent(message.sessionId, message.payload, message.seq, message.ts, h.runner.runnerId);
       } else if (message.type === "session_status") {
@@ -236,12 +258,17 @@ test("the admitted fake Antigravity delegates attested permissions on launch, re
       }
     }), () => {}, store, h.runner.runnerId, undefined,
     (_driver, options, callbacks) => {
+      for (const tool of ["run_campaign_command", "install_campaign_packages", "run_campaign_forge"]) {
+        assert.ok(options.artifactGuidance?.includes(tool), `missing ${tool} from the worker's guidance`);
+      }
       capabilities.push({ optedIn: options.acpCompatibility?.campaignOperationAttestation, resumeId: options.resumeId });
       return new AcpDriver(options, callbacks);
-    }, h.directory, 4, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, [],
+    }, h.directory, 4, undefined, undefined, undefined, undefined, async () => undefined,
+    undefined, undefined, undefined, undefined, [],
     meta => {
       meta.env = { FAKE_AGY_STATE: h.state };
-      return { acpCompatibility: { profile: "antigravity", resumable: true } };
+      return { acpCompatibility: { profile: "antigravity", resumable: true },
+        antigravityMcp: { type: "stdio", name: "wollipog", command: process.execPath, args: [], env: {} } };
     }, undefined, undefined, undefined, () => controlPlaneProtocol);
   }
   let manager = runner();
@@ -254,24 +281,31 @@ test("the admitted fake Antigravity delegates attested permissions on launch, re
   };
   try {
     h.reviewer();
-    // In place keeps the fixture portable. The real ACP process, SessionManager, service launch,
-    // authority evaluator, and the runner's approval delivery participate.
+    writeFileSync(join(h.workspace, "source.txt"), "test");
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: h.workspace, stdio: "ignore" });
+    git("init", "-b", "main");
+    git("add", "source.txt");
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "initial");
     const created = h.launch("full");
     assert.ok(created.ok && created.data, created.error ?? "worker creation failed");
     const id = created.data.id;
-    const file = join(h.workspace, "source.txt");
-    writeFileSync(file, "test");
-    const read = "Fixture permission " + JSON.stringify({
-      name: "read_file", kind: "read", title: "Read Source", input: { path: file },
-    });
     async function verifyPermission() {
+      const worktree = store.readMeta(id)?.worktreePath;
+      assert.ok(worktree);
+      const read = "Fixture permission " + JSON.stringify({
+        name: "read_file", kind: "read", title: "Read Source", input: { path: join(worktree, "source.txt") },
+      });
       assert.equal(manager.prompt(id, read), true);
-      await until(() => store.readMeta(id)?.pendingApproval ?? undefined, "the runner's provider permission");
+      try {
+        await until(() => store.readMeta(id)?.pendingApproval ?? undefined, "the runner's provider permission");
+      } catch (error) {
+        assert.fail(`${String(error)}: ${JSON.stringify(store.readEvents(id).slice(-10).map(event => event.payload))}`);
+      }
       const pending = h.db.getSession(id)?.pendingApproval;
       assert.ok(pending, JSON.stringify(store.readEvents(id).map(event => event.payload)));
       assert.equal(pending.requestSource, "provider_tool");
       assert.equal(pending.context?.toolName, "read_file");
-      assert.equal(pending.context?.operation?.filesystem?.containment?.sessionRoot, h.workspace);
+      assert.equal(pending.context?.operation?.filesystem?.containment?.sessionRoot, worktree);
       await until(() => h.db.getSession(id)?.pendingRequestOwners?.orchestrator === 1 ? true : undefined,
         "the Orchestrator-owned request after credential screening");
       assert.equal(h.db.campaignProjection("full")?.pendingRequests?.orchestrator, 1, "campaign projection");
@@ -286,11 +320,14 @@ test("the admitted fake Antigravity delegates attested permissions on launch, re
     }
     assert.equal(await manager.start(h.startSpec()), false);
     assert.equal(capabilities.length, 0, "the older control plane never reaches provider spawn");
+    assert.deepEqual(brokerProofs, []);
     assert.ok(store.readEvents(id).some(({ payload }) =>
       payload.kind === "error" && payload.message.includes("require a current control plane")));
     controlPlaneProtocol = PROTOCOL_VERSION;
     assert.equal(await manager.start(h.startSpec()), true,
       JSON.stringify(store.readEvents(id).map(event => event.payload)));
+    const assignment = store.readMeta(id)?.worktrees?.find(({ branch }) => branch === "agent/" + id);
+    assert.ok(assignment?.baseCommit, "a generated worktree without setup still records the broker's base");
     await verifyPermission();
     assert.ok(h.svc.restart(id).ok);
     assert.equal(await manager.start(h.startSpec()), true);
@@ -298,10 +335,17 @@ test("the admitted fake Antigravity delegates attested permissions on launch, re
 
     const providerSession = store.readMeta(id)?.agentSessionId;
     assert.ok(providerSession);
+    // Both test managers share this live PID. Release the first provider's worktree lease
+    // through its normal retirement before constructing a replacement manager in-process.
+    manager.stop(id);
+    await until(() => store.readWorktreeLease(id) === null ? true : undefined, "worktree lease retirement");
     manager.shutdownAll();
     assert.equal(await waitForPendingKills(5_000), true);
     manager = runner();
     await verifyPermission();
+    assert.equal(brokerProofs.length, 3);
+    assert.ok(store.readMeta(id)?.worktrees?.some(({ branch, baseCommit }) =>
+      branch === assignment.branch && baseCommit === assignment.baseCommit));
     assert.deepEqual(capabilities, [
       { optedIn: true, resumeId: undefined }, { optedIn: true, resumeId: undefined }, { optedIn: true, resumeId: providerSession },
     ]);

@@ -1,8 +1,8 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { lstatSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, relative } from "node:path";
 import { isSea } from "node:sea";
-import type { CampaignCommandInput, LocalCampaignCommandResult } from "@wollipog/protocol";
+import type { AntigravityCampaignBrokerHost, CampaignCommandInput, LocalCampaignCommandResult } from "@wollipog/protocol";
 import { campaignCredentialMount, mountPointsWithin } from "./campaign-operation-evidence.js";
 import { resolveTrustedExecutable } from "./codex-sandbox-probe-command.js";
 import type { BwrapSpawnIsolation } from "./spawn.js";
@@ -10,8 +10,44 @@ import type { BwrapSpawnIsolation } from "./spawn.js";
 const REFUSAL = "A confined command requires a protected native Linux worktree and a usable runner sandbox.";
 const PNPM_STORE = "node_modules/.wollipog-pnpm-store";
 
+export function campaignBrokerNodeSupported(version: string): boolean {
+  const match = /^v?(\d+)\.(\d+)\.\d+$/u.exec(version.trim());
+  if (!match) return false;
+  const major = Number(match[1]);
+  return major > 22 || (major === 22 && Number(match[2]) >= 13);
+}
+
+function systemCampaignNode(): string | undefined {
+  return resolveTrustedExecutable("/usr/bin/node")?.target ?? resolveTrustedExecutable("/bin/node")?.target;
+}
+
+export function campaignBrokerHostReadiness(network: "inherit" | "deny"): AntigravityCampaignBrokerHost {
+  if (process.platform !== "linux" || !process.getuid?.()) return "unsupported_host";
+  if (network !== "inherit") return "network_denied";
+  if (!resolveTrustedExecutable("/usr/bin/bwrap") || !resolveTrustedExecutable("/usr/bin/git")) return "system_tools_missing";
+  if (!isSea()) return "ready";
+  const node = systemCampaignNode();
+  if (!node) return "system_node_unsupported";
+  const probe = spawnSync(node, ["--version"], {
+    cwd: "/", env: {}, stdio: ["ignore", "pipe", "ignore"], encoding: "utf8", timeout: 3_000, maxBuffer: 1024,
+  });
+  return probe.status === 0 && campaignBrokerNodeSupported(probe.stdout) ? "ready" : "system_node_unsupported";
+}
+
 export function campaignPackageStore(worktree: string): string {
   return join(worktree, PNPM_STORE);
+}
+
+export function antigravityCampaignBrokerGuidance(server: string): string {
+  return `Use the ${server} MCP server in your assigned managed worktree. ` +
+    "Use run_campaign_command with a command and optional relative directory for local scripts, tests, and Git staging or commits. " +
+    "Set Git user.name and user.email explicitly when committing. Commands run offline without provider or forge credentials. " +
+    "Use install_campaign_packages with no arguments to install locked pnpm dependencies from the store seeded by approved worktree setup. " +
+    "Use run_campaign_forge for fetch, push, open_pull_request, view_pull_request, and check_pull_request on your generated branch. " +
+    "Push before opening the pull request. Supply its title and body with non-closing issue references such as Refs #123. " +
+    "Use Wollipog's review and typed workflow tools for review, merge, and branch deletion. " +
+    "If a broker call refuses or reports an uncertain write, inspect the named state and report a blocker when needed. " +
+    "Keep native Antigravity operations within campaign approval rules.";
 }
 
 const OFFLINE_INSTALL = ["./node_modules/.bin/pnpm", "install", "--offline", "--frozen-lockfile",
@@ -104,13 +140,16 @@ function prepareCampaignNamespace(
   // Reuse the exact Node already executing this runner. Never mount its installation or HOME.
   // A provider-writable executable cannot serve as the workspace's trusted entry point.
   args.push("--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/command-home");
-  // In a packaged runner process.execPath names the runner itself. Use only the system Node
-  // from the runtime mounts there. A source launch can bind its already-selected Node binary.
-  if (!isSea()) {
-    const node = source(realpathSync.native(process.execPath), false);
+  // In a packaged runner process.execPath names the runner itself. Bind only a trusted
+  // system Node there. A source launch binds its already-selected Node binary.
+  const nodePath = isSea() ? systemCampaignNode() : realpathSync.native(process.execPath);
+  if (nodePath) {
+    const node = source(nodePath, false);
     if ([root, admin, objects, refs, logs, ...(isolation.writableBinds ?? []).map((bind) => bind.source)]
       .some((path) => contained(path, node))) refusePreparation("node_outside_provider_writable_roots");
     args.push("--ro-bind", node, "/command-runtime/node");
+  } else if (installing) {
+    refusePreparation("trusted_system_node");
   }
   if (installing) {
     if (!lstatSync(join(root, "pnpm-lock.yaml"), { throwIfNoEntry: false })?.isFile()) {

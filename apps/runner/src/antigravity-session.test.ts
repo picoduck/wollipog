@@ -619,7 +619,8 @@ test("a Full Control Antigravity child can use session-scoped Wollipog MCP tools
       assert.ok(!request?.wollipogMcp?.env.some(({ name }) => name === AGENT_CONTROL_RELAY_KEY_ENV));
       const toolNames = records.filter((entry) => entry.method === "mcp/tools/list").at(-1)?.tools ?? [];
       for (const tool of ["request_workflow_decision", "get_workflow_decision", "consume_workflow_decision",
-        "request_review_session", "park_on_pull_request", "get_session"]) assert.ok(toolNames.includes(tool), tool);
+        "request_review_session", "park_on_pull_request", "get_session", "run_campaign_command",
+        "install_campaign_packages", "run_campaign_forge"]) assert.ok(toolNames.includes(tool), tool);
       assert.ok(!toolNames.includes("get_campaign"), "the child never gets Orchestrator tools");
       assert.equal(callsToControlPlane.at(-1), `/api/sessions/${sessionId}`);
       assert.match(bearer, /^wollipoga_/u);

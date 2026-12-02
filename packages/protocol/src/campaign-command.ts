@@ -1,5 +1,10 @@
 export const CAMPAIGN_FORGE_OPERATIONS = ["fetch", "push", "open_pull_request", "view_pull_request", "check_pull_request"] as const;
 
+/** Runner-owned host prerequisites for the Antigravity broker. A worktree launch still
+ * has to prove its actual namespace. Omission does not prove readiness. */
+export type AntigravityCampaignBrokerHost =
+  "ready" | "unsupported_host" | "network_denied" | "system_tools_missing" | "system_node_unsupported";
+
 export type CampaignForgeInput =
   | { operation: Exclude<typeof CAMPAIGN_FORGE_OPERATIONS[number], "open_pull_request"> }
   | { operation: "open_pull_request"; title: string; body: string };

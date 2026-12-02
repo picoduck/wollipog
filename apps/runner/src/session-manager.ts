@@ -19,7 +19,7 @@ import { contextGhRunner, observeForgeStatus, type GhRunner } from "./campaign-f
 import { ciRerunResourceKey, releaseDecisionResourceKey, sameForgeMergeQueueFacts } from "@wollipog/protocol";
 import { githubMergeQueueFacts } from "./pull-request-queue.js";
 import { executeBranchDeletion, executeCiRerun, executeReleaseDecision, inspectCiRerunJob, executeTemporaryBranch, executeIssuePublication, executePullRequestEnqueue, observeIssuePublication, observePullRequestMerge, observePullRequestRetirement } from "./forge-decision-action.js";
-import { campaignPackageStore, runCampaignCommand } from "./campaign-command-broker.js";
+import { antigravityCampaignBrokerGuidance, campaignBrokerNodeSupported, campaignPackageStore, runCampaignCommand } from "./campaign-command-broker.js";
 import { parseCampaignCommand, parseCampaignForge, type CampaignCommandResultMessage, type RunCampaignCommandMessage } from "@wollipog/protocol";
 import { runCampaignForge } from "./campaign-forge-broker.js";
 import { githubSlug } from "./git-ops.js";
@@ -8277,7 +8277,7 @@ export class SessionManager {
     if ((admittedAntigravity && spec.antigravityFullControlChild !== true) ||
         (spec.antigravityFullControlChild === true && (spec.driver !== "acp" || spec.agentId !== ANTIGRAVITY_AGENT_ID ||
           spec.context?.kind !== "native" || isOrchestratorLaunch(spec) || spec.review || spec.assistant || spec.uiEvidenceReviewer ||
-          (spec.executionTarget && spec.executionTarget.adapter !== "host")))) {
+          !spec.useWorktree || (spec.executionTarget && spec.executionTarget.adapter !== "host")))) {
       durable?.failed("Google Antigravity Full Control requires its original native worker launch.", "INVALID_COMMAND");
       onMaterialized?.(false);
       return false;
@@ -9040,6 +9040,7 @@ export class SessionManager {
               item.branch === worktree!.branch);
             worktreeIdentity = recordedLegacy ?? {
               id: "legacy", path: worktree.path, branch: worktree.branch, source: "legacy",
+              ...(meta.antigravityFullControlChild && worktree.branchPreexisted ? { branchPreexisted: true } : {}),
             };
           }
           // Claim the exact path this generation will start in before any further await. A
@@ -9100,7 +9101,7 @@ export class SessionManager {
                 this.log(`launch worktree for ${boundedSessionIdForLog(spec.sessionId)} has no snapshot after setup: ${errText(error)}`);
               }
             }
-            if (setup === "none" && worktreeIdentity.source === "legacy") {
+            if (setup === "none" && worktreeIdentity.source === "legacy" && !meta.antigravityFullControlChild) {
               // No config preserves the pre-v141 legacy view byte-for-byte: base coordinates were
               // only resolved transiently to inspect the immutable candidate commit.
               delete worktreeIdentity.baseRef;
@@ -9317,7 +9318,9 @@ export class SessionManager {
       if (selectionChanged && materializedWorktree && materializedIdentity) {
         mergeIdentity({ ...materializedIdentity, path: materializedWorktree.path });
       }
-      if (worktreeIdentity?.source !== "legacy") mergeIdentity(worktreeIdentity);
+      // The forge broker needs the original commit even for an automatic worktree with no
+      // setup config. Do not reconstruct it from a branch after the worker has used the tree.
+      if (worktreeIdentity?.source !== "legacy" || meta.antigravityFullControlChild) mergeIdentity(worktreeIdentity);
 
       if (worktree) {
         meta.worktreePath = worktree.path;
@@ -10812,8 +10815,15 @@ export class SessionManager {
       // Every launch path crosses here, so a session persisted on the retired exec driver (#3259)
       // fails before any provider, lease, or worktree work.
       if (isRetiredCodexExec(meta)) throw new Error(CODEX_EXEC_RETIRED_REASON);
-      if (meta.antigravityFullControlChild && !runnerSupportsProtocol(this.controlPlaneProtocolVersion(), "antigravityFullControlChild")) {
-        throw new Error("Google Antigravity Full Control workers require a current control plane. Update Wollipog before relaunching.");
+      if (meta.antigravityFullControlChild) {
+        if (!runnerSupportsProtocol(this.controlPlaneProtocolVersion(), "antigravityCampaignBrokerAdmission")) {
+          throw new Error("Google Antigravity Full Control workers require a current control plane with the command broker. Update Wollipog before relaunching.");
+        }
+        const selected = worktree && this.attributedWorktreeForPath(meta, worktree.path);
+        if (!selected?.baseCommit || selected.source === "attached" || selected.branchPreexisted ||
+            selected.branch !== `agent/${sessionId}`) {
+          throw new Error("Full Control Google Antigravity requires its generated managed worktree and recorded base.");
+        }
       }
       if (!meta.worktreePath && meta.worktreeRecovery) {
         this.worktreeVerificationRefusals.set(sessionId, launchGeneration);
@@ -10865,9 +10875,11 @@ export class SessionManager {
         (launchPreparation?.acpCompatibility?.profile !== "antigravity" || (meta.config.costBudgetUsd ?? 0) > 0)
         ? "Campaign limits require the verified Google Antigravity profile and cannot enforce an Antigravity cost allowance."
         : undefined;
-      const authorityRefusal = meta.antigravityFullControlChild &&
-        launchPreparation?.acpCompatibility?.profile !== "antigravity"
-        ? "Full Control requires the runner-discovered native Google Antigravity profile." : undefined;
+      const authorityRefusal = meta.antigravityFullControlChild
+        ? launchPreparation?.acpCompatibility?.profile !== "antigravity"
+          ? "Full Control requires the runner-discovered native Google Antigravity profile."
+          : !launchPreparation.antigravityMcp ? "Full Control Google Antigravity requires the Wollipog command broker MCP server." : undefined
+        : undefined;
       const launchRefusal = launchPreparation?.launchRefusal ?? authorityRefusal ?? budgetRefusal;
       if (launchRefusal) {
         // Nothing may be spawned (#4779): fail the launch with the runner's sentence, as a failed
@@ -10996,6 +11008,7 @@ export class SessionManager {
       if (unavailableMemory && meta.projectMemory?.sharing === "separate") this.noticeSessionLaunch(sessionId, unavailableMemory);
       const projectMemoryDirectory = meta.review ? undefined : await prepareProjectMemory(meta, this.stateDir, this.runnerOwnerHash);
       isolation = await this.resolveLaunchIsolation(meta, cwd, launchGeneration, projectMemoryDirectory);
+      if (meta.antigravityFullControlChild) await this.proveAntigravityCampaignBroker(isolation, cwd);
       preparedProjectMemoryDirectory = projectMemoryDirectory;
       if (projectMemoryDirectory) preparedProjectMemoryArgs = await prepareProjectMemoryArgs(meta);
       await this.proveGuardInsideSandbox(meta, isolation, cwd);
@@ -11119,7 +11132,7 @@ export class SessionManager {
         }
         acpSessionContext = { ...acpSessionContext, mcpServers: [...servers, server] };
         if (meta.antigravityFullControlChild) {
-          agentControlGuidance = `Use the ${server.name} MCP server for Wollipog workflow decisions, reviews, and pull request checks.`;
+          agentControlGuidance = antigravityCampaignBrokerGuidance(server.name);
         } else if (!worktree) {
           agentControlGuidance = `When the task calls for a separate managed worktree, use create_worktree from the ${server.name} MCP server. ` +
             "Follow the tool's nextStep before editing or running commands there.";
@@ -11865,6 +11878,19 @@ export class SessionManager {
     // A worktree a Location switch reused in place keeps the boundary a new one would have had, so
     // continuing existing work never runs the provider less confined than the switch would (#4138).
     return !!selected && (selected.source !== "attached" || selected.reusedInPlace === true);
+  }
+
+  protected async proveAntigravityCampaignBroker(isolation: SpawnIsolation | undefined, cwd: string): Promise<void> {
+    if (isolation?.backend !== "bwrap" || isolation.protectedWorktree?.path !== cwd || isolation.network !== "inherit") {
+      throw new Error("Google Antigravity could not verify the managed Linux command broker and its scoped forge network policy.");
+    }
+    const probe = await runCampaignCommand({ command: "exec /command-runtime/node --version" }, isolation, AbortSignal.timeout(5_000));
+    if (probe.outcome !== "finished" || probe.exitCode !== 0) {
+      throw new Error("Google Antigravity could not run the command broker in this worktree. Check system bubblewrap and Node.js.");
+    }
+    if (!campaignBrokerNodeSupported(probe.output)) {
+      throw new Error("The Google Antigravity command broker requires Node.js 22.13 or newer. A packaged runner uses trusted system Node.js.");
+    }
   }
 
   /**

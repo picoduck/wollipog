@@ -1608,6 +1608,8 @@ const PROTOCOL_VERSION_HISTORY: readonly number[] = [
   // 423: Broker GitHub operations pinned to a Full Control Antigravity child's repository and branch (Refs #4973).
   423,
   // v424 slot
+  // 424: Require a ready command broker for Full Control Antigravity worker admission (Refs #4973).
+  424,
   // v425 slot
   // v426 slot
   // v427 slot

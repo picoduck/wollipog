@@ -3557,12 +3557,18 @@ for (const mode of ["Custom", "Custom With Delegated Merges", "Full Control"] as
         driver: "acp" as const, source: "discovered" as const };
       let fullControlPeer = false;
       const register = (protocol: number, source: "discovered" | "config" = "discovered") => {
-        fullControlPeer = protocol >= RUNNER_CAPABILITY_MIN_PROTOCOL.antigravityFullControlChild && source === "discovered";
-        h.db.registerRunner({ ...h.metadata, agents: [...h.metadata.agents, { ...profile, source }] }, Date.now(), protocol);
+        fullControlPeer = protocol >= RUNNER_CAPABILITY_MIN_PROTOCOL.antigravityCampaignBrokerAdmission && source === "discovered";
+        h.db.registerRunner({ ...h.metadata, agents: [...h.metadata.agents, { ...profile, source }],
+          runtime: { dataDir: "/fixture", worktreeRoot: "/fixture/worktrees", maxConcurrentSessions: 4,
+            antigravityCampaignBroker: "ready" } }, Date.now(), protocol);
       };
       register(PROTOCOL_VERSION);
       h.db.raw().prepare("UPDATE sessions SET driver='acp', agent_id=?, antigravity_full_control_root=? WHERE id=?")
         .run(profile.id, mode === "Full Control" ? root : null, child);
+      if (mode === "Full Control") {
+        h.db.raw().prepare("UPDATE sessions SET use_worktree=1 WHERE id=?").run(child);
+        h.db.setWorktreePath(child, "/fixture/worktrees/child");
+      }
 
       const preflights: string[] = [];
       let stale: "head" | "closures" | null = null;
