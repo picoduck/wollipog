@@ -445,6 +445,30 @@ for (const mode of ["custom", "full_control"] as const) {
   });
 }
 
+test("a refused duplicate Assistant preview preserves the existing owner confirmation", async () => {
+  const h = await assistantCampaignFixture();
+  try {
+    saveBudget(h, { costUsd: 40, toolCalls: 400 });
+    const count = Number(sessionCount(h));
+    await h.call(h.args);
+    const [card] = h.pending();
+    const limits = { costUsd: 25, launchedSessions: 1 };
+    h.threads.setLimits(h.human, h.thread.id, { ...limits, launchPaused: true });
+    await assert.rejects(h.call(h.args), /paused new launches/);
+    const activity = new AssistantConnectionManagement(h.db).activity(h.human, h.thread.connectionId!).activity[0]!;
+    assert.equal(activity.outcome, "refused");
+    assert.match(activity.refusalReason!, /paused new launches/);
+    assert.deepEqual(await h.call({ commandId: h.args.commandId }, "command_get"), { receipt: null });
+    assert.equal(h.pending()[0]?.id, card!.id);
+    assert.equal(sessionCount(h), count);
+
+    h.threads.setLimits(h.human, h.thread.id, { ...limits, launchPaused: false });
+    const response = await h.answer(card!.id, "approve-campaign", { digest: card!.campaign!.digest });
+    assert.equal(response.json().confirmation.outcome.receiptStatus, "succeeded", response.body);
+    assert.equal(sessionCount(h), count + 1);
+  } finally { await h.close(); }
+});
+
 test("an Assistant launch pause blocks campaign previews and previously prepared campaign starts", async () => {
   const h = await assistantCampaignFixture();
   try {

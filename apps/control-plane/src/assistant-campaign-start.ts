@@ -241,7 +241,11 @@ export function registerAssistantCampaignStart(operations: AssistantOperations, 
         if (existing) return existing;
         const safeReason = error instanceof AssistantAuditedRefusal ? error.refusalReason
           : "Campaign launch validation refused this command. Check the launch settings and Machine in Wollipog before retrying.";
-        receipts.refuse(receiptInput, safeReason);
+        // A duplicate preview may fail temporarily while the owner still has a live request for
+        // this ID. Audit the refused preview without settling the owner's command prematurely.
+        if (approvedId || !store.hasOpenCommand(context.connection.id, ASSISTANT_CAMPAIGN_START, args.commandId)) {
+          receipts.refuse(receiptInput, safeReason);
+        }
         throw new AssistantAuditedRefusal(error.message, safeReason);
       }
       const settledDuringPreparation = priorResult();
