@@ -50,6 +50,7 @@
     "ci:selection-v3": "node scripts/ci-suite-selection-v3.mjs",
     "ci:suite-inventory": "node --import tsx scripts/ci-suite-inventory.mjs",
     "ci:shadow-report": "node scripts/ci-suite-shadow-report.mjs",
+    "ci:browser-profile": "node --import tsx scripts/browser-shard-profile.mjs",
     "test:e2e": "playwright test",
     "test:e2e:production": "playwright test --config playwright.production.config.ts",
     "test:e2e:webkit": "playwright test --config playwright.webkit.config.ts",

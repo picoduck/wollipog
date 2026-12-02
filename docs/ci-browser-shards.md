@@ -1,5 +1,40 @@
 # Browser Shard Profile and Redistribution
 
+## Refreshing the Profile
+
+Shards are assigned before tests run, from measured whole-file durations in
+`scripts/fixtures/browser-shard-profile.json`. A spec file the profile has not
+measured is planned at `fallbackDurationMs`, so heavy new files can overload
+one shard until the profile is refreshed. Refresh it from recent passing
+merge groups whose tested trees match your checkout:
+
+```sh
+gh run list --workflow ci.yml --event merge_group --status success --limit 4 --json databaseId
+GITHUB_TOKEN=$(gh auth token) pnpm ci:browser-profile --run <id> --run <id> --run <id> --run <id>
+```
+
+The command reads each shard job's API step times and its `ci-timing-v1`
+projection, refuses failed, retried or mismatched evidence, prints the planned
+shard loads before and after, and rewrites the fixture. `--dry-run` only
+prints. Browser projections report every file, with `fileCount` recording the
+total, so a refresh from runs that include them measures the whole inventory.
+Earlier runs report only each shard's 20 slowest files; the rest share the
+measured residual.
+
+### December 1, 2026 Refresh
+
+The November 5 profile measured 202 files, and 162 of today's 362 spec files
+were planned at 9.3s each. The Assistant specs added since then take 40–146s
+each, so shard 6 averaged 1373s of suite time against a 1003s plan, while
+shard 5 averaged 847s. A refresh from merge groups 46675242714, 46655449232,
+46652540090 and 46615376994 measures 205 files. On the old assignment, it
+predicts every shard's measured mean within 3%; for example, shard 6 is
+1338s planned against 1373s measured. Its own plan is 1016–1025s per
+shard. Shards vary by about ±150s from run to run, so the
+longest hosted shard is expected above that plan, not at it.
+
+## History
+
 The ten-project candidate and refreshed November 4 source profile are described in
 [the November 5 evaluation](ci-browser-ten-shards-2026-11-05.md). The five-project
 numbers below describe the historical implementation and its October 22 profile.
