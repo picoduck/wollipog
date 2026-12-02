@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
 import react from "@vitejs/plugin-react";
 import { build, type Plugin } from "vite";
@@ -141,42 +142,36 @@ test("a JavaScript asset held as bytes is decoded, not scanned as a list of numb
 });
 
 /**
- * Evaluates the chunks `index.html` modulepreloads — the shared entry graph — with `RegExp`
- * replaced by one that rejects syntax above `floor`, as such an engine does. Literals are checked
- * statically by the guard; this catches what the guard cannot see, a pattern built at module scope.
+ * Read the actual HTML entry, not a bundler-generated chunk name. Rolldown 1.3 moved the shared
+ * common code into this entry, leaving only its runtime in modulepreload links.
  */
-async function evaluateEntryChunks(out: string, floor: SupportMatrix): Promise<string[]> {
+function entryFile(out: string): string {
   const html = readFileSync(join(out, "index.html"), "utf8");
-  const files = [...html.matchAll(/rel="modulepreload"[^>]*href="\/([^"]+)"/g)].map((match) => match[1]!);
-  assert.ok(files.some((file) => /^assets\/common-/.test(file)), "the shared common chunk must be among them");
-  const Native = globalThis.RegExp;
-  const check = ([source, flags]: unknown[]) => {
-    const pattern = source instanceof Native ? source.source : String(source);
-    const flagText = flags === undefined ? source instanceof Native ? source.flags : "" : String(flags);
-    const problems = aboveFloor(pattern, flagText, floor);
-    if (problems.length > 0) throw new SyntaxError(`Invalid regular expression: /${pattern}/: ${problems.join("; ")}`);
-  };
-  globalThis.RegExp = new Proxy(Native, {
-    construct(target, args, newTarget) {
-      check(args);
-      return Reflect.construct(target, args, newTarget) as object;
-    },
-    apply(target, thisArg, args) {
-      check(args);
-      return Reflect.apply(target, thisArg, args) as unknown;
-    },
-  });
-  const failures: string[] = [];
-  try {
-    for (const file of files) {
-      await import(pathToFileURL(join(out, file)).href)
-        .catch((error: unknown) => failures.push(`${file}: ${String((error as Error).message)}`));
-    }
-  } finally {
-    globalThis.RegExp = Native;
-  }
-  return failures;
+  const entry = html.match(/<script\b[^>]*type="module"[^>]*src="\/([^"]+)"/);
+  assert.ok(entry, "the HTML must load an application module");
+  return entry[1]!;
 }
+
+/** Importing the entry also evaluates its static dependencies, including any shared chunks. */
+function evaluateEntryChunks(out: string, floor: SupportMatrix): string[] {
+  return JSON.parse(execFileSync(process.execPath, [
+    "--import", "tsx", join(WEB, "scripts/evaluate-js-floor.ts"),
+    join(out, entryFile(out)), JSON.stringify(floor),
+  ], { encoding: "utf8", timeout: 30_000 })) as string[];
+}
+
+test("entry evaluation checks patterns assembled in a static dependency with a fresh module cache", () => {
+  const out = mkdtempSync(join(tmpdir(), "wollipog-js-floor-runtime-"));
+  try {
+    writeFileSync(join(out, "index.html"), '<script type="module" src="/entry.mjs"></script>');
+    writeFileSync(join(out, "entry.mjs"), 'import "./shared.mjs";');
+    writeFileSync(join(out, "shared.mjs"), 'globalThis.pattern = new RegExp(["(?<=", "a)b"].join(""));');
+    assert.deepEqual(evaluateEntryChunks(out, requiredFloor()), []);
+    assert.match(evaluateEntryChunks(out, SAFARI_16_2)[0] ?? "", /Invalid regular expression: .*regex lookbehind/);
+  } finally {
+    rmSync(out, { recursive: true, force: true });
+  }
+});
 
 test("the shipped bundle needs nothing above its floor, and loads on an engine at it", { timeout: 300_000 }, async () => {
   const out = mkdtempSync(join(tmpdir(), "wollipog-js-floor-app-"));
@@ -189,7 +184,7 @@ test("the shipped bundle needs nothing above its floor, and loads on an engine a
         `${feature.id} is in JS_FEATURES but the build no longer contains it. Remove it — a feature `
         + "the bundle does not use must not hold the browser floor up.");
     }
-    assert.deepEqual(await evaluateEntryChunks(out, requiredFloor()), []);
+    assert.deepEqual(evaluateEntryChunks(out, requiredFloor()), []);
   } finally {
     rmSync(out, { recursive: true, force: true });
   }
@@ -197,8 +192,8 @@ test("the shipped bundle needs nothing above its floor, and loads on an engine a
 
 test("at the old floor the same checks catch the shipped bug", { timeout: 300_000 }, async () => {
   // The control: compile the real app for safari16.2 as main did, without the guard, and both the
-  // static scan and the floor engine must fail — the latter at module scope in the shared chunk,
-  // which is what kept the app from starting.
+  // static scan and the floor engine must fail in the startup graph, which is what kept the app
+  // from starting. The code can live in the entry itself or in its shared static dependencies.
   const out = mkdtempSync(join(tmpdir(), "wollipog-js-floor-old-"));
   try {
     await build({
@@ -209,10 +204,11 @@ test("at the old floor the same checks catch the shipped bug", { timeout: 300_00
       build: { outDir: out, emptyOutDir: true, target: TARGETS_16_2, cssTarget: TARGETS_16_2 },
     });
     const scan = await scanBuildOutput(out, SAFARI_16_2);
-    assert.ok(scan.violations.some((line) => /^assets\/common-.* uses regex lookbehind/.test(line)),
-      "the static scan must see the lowered lookbehind in the shared chunk");
-    const failures = await evaluateEntryChunks(out, SAFARI_16_2);
-    assert.match(failures[0] ?? "", /^assets\/common-[^:]+: Invalid regular expression: .*regex lookbehind/);
+    const entry = entryFile(out);
+    assert.ok(scan.violations.some((line) => line.startsWith(`${entry}:`) && line.includes(" uses regex lookbehind")),
+      "the static scan must see the lowered lookbehind in the application entry");
+    const failures = evaluateEntryChunks(out, SAFARI_16_2);
+    assert.match(failures[0] ?? "", /Invalid regular expression: .*regex lookbehind/);
   } finally {
     rmSync(out, { recursive: true, force: true });
   }
