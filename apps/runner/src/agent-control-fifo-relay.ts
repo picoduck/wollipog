@@ -49,6 +49,7 @@ import { Socket } from "node:net";
 import { isAbsolute, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
+  AgentControlRelayNotSentError,
   MAX_REQUEST_FRAME_BYTES,
   MAX_RESPONSE_FRAME_BYTES,
   parseRequest,
@@ -489,7 +490,7 @@ async function fifoRoundTrip(
   const requestPath = join(directory, `${nonce}.req`);
   const responsePath = join(directory, `${nonce}.res`);
   const deadline = Date.now() + channelWaitMs;
-  const unavailable = () => new Error(
+  const unavailable = () => new AgentControlRelayNotSentError(
     `the runner did not open an Agent Control relay channel within ${channelWaitMs / 1000} seconds`);
   while (!isFifo(requestPath)) {
     if (signal?.aborted) throw new Error("Agent Control relay request aborted");

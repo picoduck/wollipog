@@ -15,6 +15,10 @@ import { isSafeSessionFileId } from "./session-file-id.js";
 // Keep responses at their previous bound; they return metadata, never video bytes.
 export const MAX_REQUEST_FRAME_BYTES = 48 * 1024 * 1024;
 export const MAX_RESPONSE_FRAME_BYTES = 16 * 1024 * 1024;
+
+/** This exchange failed before any request frame could reach the runner. */
+export class AgentControlRelayNotSentError extends Error {}
+
 const MAX_PATH_BYTES = 16 * 1024;
 export const AGENT_CONTROL_RELAY_ENDPOINT_ENV = "WOLLIPOG_AGENT_CONTROL_RELAY_ENDPOINT";
 export const AGENT_CONTROL_RELAY_KEY_ENV = "WOLLIPOG_AGENT_CONTROL_RELAY_KEY";

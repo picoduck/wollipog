@@ -1,12 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { SESSION_WORKTREE_CREATE_RUNNER_TIMEOUT_MS, runnerSupportsProtocol, locationSwitchRole, sessionRole, withRepositoryMismatchGuidance, type RunnerProtocolCapability } from "@wollipog/protocol";
 import type { ControlPlaneDb } from "./db.js";
-import type { Hub } from "./hub.js";
+import { RunnerRequestNotSentError, type Hub } from "./hub.js";
 import type { SessionsService } from "./sessions.js";
 import { orchestratorSelfWorktreeAuthorizationError, worktreeRequestedBySession, type AuthPrincipal } from "./identity.js";
 import { failureBody, type CapabilityRefusal } from "./capability-refusal.js";
 import { legacyPeerWorktreeRetirement } from "./worktree-retirement.js";
-import type { WorktreeCreateCoordinator } from "./worktree-create-coordinator.js";
+import { WorktreeCreateOutcomeUnknown, type WorktreeCreateCoordinator } from "./worktree-create-coordinator.js";
 import type { OwnerManagementReply } from "./owner-management.js";
 
 export function createSessionWorktreeManagement(deps: {
@@ -76,12 +76,15 @@ export function createSessionWorktreeManagement(deps: {
             requestId,
             { ...wireRequest, ...selfRequest, type: "session_worktree", requestId, sessionId, progress: true },
             SESSION_WORKTREE_CREATE_RUNNER_TIMEOUT_MS,
-          );
-          if (res.type !== "session_worktree_result") throw new Error("unexpected runner reply");
-          if (res.sessionId !== sessionId || res.operation !== "create") {
-            throw new Error("mismatched runner worktree reply");
+          ).catch((error: unknown) => {
+            if (error instanceof RunnerRequestNotSentError) throw error;
+            throw new WorktreeCreateOutcomeUnknown((error as Error).message);
+          });
+          if (res.type !== "session_worktree_result" || res.sessionId !== sessionId || res.operation !== "create") {
+            throw new WorktreeCreateOutcomeUnknown("unexpected runner worktree reply");
           }
-          if (!res.ok || !res.snapshot) throw new Error(res.error ?? "worktree operation failed");
+          if (!res.ok) throw new Error(res.error ?? "worktree operation failed");
+          if (!res.snapshot || !res.worktree) throw new WorktreeCreateOutcomeUnknown("missing runner worktree result");
           db.updateSessionFromSnapshot(sessionId, res.snapshot, Date.now());
           return { snapshot: res.snapshot, worktree: res.worktree, ...(res.isolation ? { isolation: res.isolation } : {}) };
         });
@@ -96,7 +99,7 @@ export function createSessionWorktreeManagement(deps: {
       }
       worktreeCreates.releaseTerminal(operation.id);
       if (operation.status === "failed") {
-        return reply.code(409).send({ operation, error: operation.error });
+        return reply.code(operation.outcome === "unknown" ? 502 : 409).send({ operation, error: operation.error });
       }
       return {
         operation: { id: operation.id, status: operation.status },

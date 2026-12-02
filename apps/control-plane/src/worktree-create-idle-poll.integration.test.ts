@@ -288,7 +288,8 @@ test("an idle session can poll its own in-flight worktree create to completion w
     body: JSON.stringify({ branch: "fix/human-started", progress: true }),
   });
   assert.equal(humanStart.status, 202);
-  await humanForwarded;
+  const humanOperation = (await humanStart.json() as { operation: { id: string } }).operation;
+  const humanRequest = await humanForwarded;
 
   const idlePollOfHumanCreate = await fetch(url + "/api/sessions/s/worktrees", {
     method: "POST",
@@ -297,4 +298,30 @@ test("an idle session can poll its own in-flight worktree create to completion w
     body: JSON.stringify({ branch: "fix/human-started", progress: true }),
   });
   assert.equal(idlePollOfHumanCreate.status, 401);
+
+  // The runner may have applied a dispatched create even if its reply cannot confirm it.
+  socket.send(JSON.stringify({
+    type: "session_worktree_result",
+    requestId: humanRequest.requestId,
+    sessionId: "s",
+    operation: "create",
+    ok: true,
+    snapshot,
+  }));
+  await delay(50);
+  const unconfirmed = await fetch(url + "/api/sessions/s/worktrees", {
+    method: "POST",
+    signal: AbortSignal.timeout(10_000),
+    headers: { authorization: `Bearer ${deviceToken}`, "content-type": "application/json" },
+    body: JSON.stringify({ branch: "fix/human-started", progress: true }),
+  });
+  const unconfirmedBody = await unconfirmed.json();
+  assert.equal(unconfirmed.status, 502, JSON.stringify(unconfirmedBody));
+  assert.deepEqual(unconfirmedBody, {
+    operation: {
+      id: humanOperation.id, status: "failed", error: "missing runner worktree result", outcome: "unknown",
+    },
+    error: "missing runner worktree result",
+  });
+  assert.equal(runnerRequests.length, 2, "reading the unconfirmed result never dispatches another create");
 });

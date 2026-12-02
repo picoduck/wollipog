@@ -31,8 +31,10 @@ export interface WorktreeCreateCompletion {
 export type WorktreeCreateOperation =
   | { id: string; status: "in_progress"; phase?: SessionWorktreeProgressPhase }
   | ({ id: string; status: "completed" } & WorktreeCreateCompletion)
-  | { id: string; status: "failed"; error: string; phase?: SessionWorktreeProgressPhase };
+  | { id: string; status: "failed"; error: string; phase?: SessionWorktreeProgressPhase; outcome?: "unknown" };
 
+/** The control plane could not establish whether the runner applied a dispatched create. */
+export class WorktreeCreateOutcomeUnknown extends Error {}
 
 interface Entry extends WorktreeCreateCoordinates {
   key: string;
@@ -132,6 +134,7 @@ export class WorktreeCreateCoordinator {
           status: "failed",
           error: error instanceof Error ? error.message : String(error),
           ...(phase ? { phase } : {}),
+          ...(error instanceof WorktreeCreateOutcomeUnknown ? { outcome: "unknown" } : {}),
         };
         this.retainTerminal(entry);
       });
