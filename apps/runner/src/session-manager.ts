@@ -1,6 +1,6 @@
 import { OWNER_CONFIRMATION_NOTICE_PREFIX, type PromptSessionMessage, type WollipogPromptOrigin } from "@wollipog/protocol";
 import { AUTOMATIC_TURN_RESTART_CANCELLED_REASON } from "@wollipog/protocol";
-import { ANTIGRAVITY_AGENT_ID, ANTIGRAVITY_AUTO_MODE, managedWorktreeUnsupportedReason } from "@wollipog/protocol";
+import { ANTIGRAVITY_AGENT_ID, ANTIGRAVITY_AUTO_MODE, managedWorktreeUnsupportedReason, type AcpMcpStdioServer } from "@wollipog/protocol";
 import { isProviderCapacityFailure, PROVIDER_RETRY_CONTINUATION } from "./provider-turn-retry.js";
 import { artifactGuidance } from "./artifact-guidance.js";
 import { providerCommandHomeWriteSeparationDiagnostic } from "./provider-command-home-write-separation.js";
@@ -515,6 +515,8 @@ export interface SessionLaunchPreparation {
   scrubInheritedEnv?: string[];
   /** ACP only: narrow handling this launch's agent needs (see `acp-compatibility.ts`). */
   acpCompatibility?: DriverOptions["acpCompatibility"];
+  /** Runner-provisioned Agent Control server for this Antigravity launch. */
+  antigravityMcp?: AcpMcpStdioServer;
   /** The launch must not start a provider (nothing verified to run, #4779). The sentence is the
    * runner's own and becomes the launch failure; no process is spawned. */
   launchRefusal?: string;
@@ -11097,6 +11099,21 @@ export class SessionManager {
       }
       const reviewWriter = this.beginProviderReviewWriter(meta, isolation);
       this.log(providerCommandHomeWriteSeparationDiagnostic(meta));
+      let acpSessionContext = meta.acpSessionContext;
+      let agentControlGuidance: string | undefined;
+      if (launchPreparation?.antigravityMcp) {
+        const servers = acpSessionContext?.mcpServers ?? [];
+        const server = { ...launchPreparation.antigravityMcp };
+        let suffix = 1;
+        while (servers.some(({ name }) => name === server.name)) {
+          server.name = `${launchPreparation.antigravityMcp.name}-${++suffix}`;
+        }
+        acpSessionContext = { ...acpSessionContext, mcpServers: [...servers, server] };
+        if (!worktree) {
+          agentControlGuidance = `When the task calls for a separate managed worktree, use create_worktree from the ${server.name} MCP server. ` +
+            "Follow the tool's nextStep before editing or running commands there.";
+        }
+      }
       client = this.createDriver(
         meta.driver,
         {
@@ -11110,7 +11127,9 @@ export class SessionManager {
           ...(launchPreparation?.scrubInheritedEnv?.length ? { scrubInheritedEnv: launchPreparation.scrubInheritedEnv } : {}),
           ...effectiveAcpCompatibility(launchPreparation?.acpCompatibility, isolation, meta.antigravityFullControlChild),
           config: meta.config,
-          artifactGuidance: meta.review ? "" : [artifactGuidance(meta, this.controlPlaneProtocolVersion()), shellGuidance(meta)].filter(Boolean).join(" "),
+          artifactGuidance: meta.review ? "" : [
+            artifactGuidance(meta, this.controlPlaneProtocolVersion()), shellGuidance(meta), agentControlGuidance,
+          ].filter(Boolean).join(" "),
           ...(conversationHandoff ? { acpConversationHandoff: conversationHandoff } : {}),
           ...(meta.review ? { review: true } : {}),
           ...(preparedProjectMemoryDirectory ? { projectMemoryDirectory: preparedProjectMemoryDirectory } : {}),
@@ -11161,7 +11180,7 @@ export class SessionManager {
             return { ...resumed(), ...(live.length > 0 ? { claudeLiveUsage: live } : {}),
               ...(interrupted ? { claudeRepublicationInterrupted: true } : {}) };
           })(),
-          acpSessionContext: meta.acpSessionContext,
+          acpSessionContext,
           isolation,
           sessionStateDir: this.store.sessionPath(sessionId),
           initialBackgroundTaskIds: meta.orphanedWork?.pendingTaskIds ?? meta.pendingBackgroundTaskIds,

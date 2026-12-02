@@ -1673,6 +1673,10 @@ setup (§4.2), and `apps/runner/src/acp-compatibility.ts` holds the only agent-s
   and SSE servers whose transport the agent did not advertise and lists them by name and transport
   in the session's Agent Log. agy 1.5.14 advertises neither. Stdio servers and any advertised remote
   transports are still passed to the agent. Other ACP agents still refuse unsupported transports.
+  Ordinary native Antigravity sessions receive the runner's Wollipog stdio MCP server when Agent
+  Control is available. Use its `create_worktree` tool from the primary checkout. The server
+  uses the existing session-scoped credential and relay, so worktree creation does not need the
+  CLI shim to be visible to agy's terminal sandbox.
 - **Client file writes.** The profile does not offer the client's `fs/write_text_file` service and
   refuses the request if agy sends it anyway: the runner would perform that write outside agy's
   sandbox, where a managed worktree's runner-owned registration files are not read-only. agy
@@ -1734,7 +1738,9 @@ setup (§4.2), and `apps/runner/src/acp-compatibility.ts` holds the only agent-s
     handoff: the old and new folders and the conversation so far, meaning the person's messages and
     the agent's top-level replies, the newest kept within 24,000 characters. Tool calls are not
     replayed. This follows T3 Code's `create_with_handoff` and Omnigent's Antigravity harness, which
-    seeds a fresh agy conversation the same way.
+    seeds a fresh agy conversation the same way. If an ordinary protected-worktree handoff ends
+    with no reply, tool activity, or request for input, the runner sends one prompt to continue
+    in that conversation, without sending the original input or history again.
   - **Durability.** The new conversation's id, its folder and a pending-handoff marker
     (`pendingConversationHandoffFrom`) are written in one patch, whichever path captures the id
     first, and nothing is written before the conversation exists. Until the agent has accepted the
@@ -1780,9 +1786,13 @@ setup (§4.2), and `apps/runner/src/acp-compatibility.ts` holds the only agent-s
   Unlike setting the sysctl to `0`, the restriction stays on for every other program.
   When an Auto Mode session creates or selects a different worktree, the worktree tool tells the
   session to end its turn so the runner can relaunch it there before it edits. Under the runner's
-  protected Linux worktree boundary, if agy withholds Auto or its nested namespace is refused,
-  Wollipog keeps Auto Mode selected and handles a limited set of ACP permission requests once agy
-  confirms that it is in Default mode. The transcript explains the fallback. It allows routine
+  protected Linux worktree boundary, Wollipog selects Worktree Auto before the first command when
+  AppArmor restricts unprivileged user namespaces. agy can advertise and accept native Auto in
+  this launch even when the stock bwrap AppArmor profile prevents agy from starting its terminal
+  sandbox. Other protected launches continue to prefer native Auto, and fall back if agy
+  withholds Auto or reports the exact nested exec refusal. Wollipog keeps Auto Mode selected and
+  handles a limited set of ACP permission requests once agy confirms that it is in Default mode.
+  The transcript explains the fallback. It allows routine
   file operations confined to the selected worktree and direct local commands such as `git status`,
   `git add`, and `git commit -m "message"`. Ordinary Git hooks and filters run under the same
   runner isolation. Branch switching and stash writes still ask because branches and the stash are

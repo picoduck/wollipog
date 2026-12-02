@@ -300,6 +300,7 @@ function launchDriver(
     resolveLaunch?: AcpCompatibility["resolveLaunch"]; sessionContext?: DriverOptions["acpSessionContext"];
     fixtureIsolation?: DriverOptions["isolation"];
     appArmorFix?: (executable: string | undefined) => string | undefined; handoff?: string;
+    appArmorRestrictsUserNamespaces?: boolean;
     handoffRecordFails?: boolean; providerTurnSettleMs?: number;
     onEvent?: (event: SessionEventPayload) => void } = {},
 ): { driver: AcpDriver; seen: Observed } {
@@ -341,6 +342,7 @@ function launchDriver(
   } as never, {
     // Tests never read the real host's AppArmor setting.
     antigravityAppArmorFix: overrides.appArmorFix ?? (() => undefined),
+    antigravityAppArmorRestrictsUserNamespaces: () => overrides.appArmorRestrictsUserNamespaces === true,
     ...(overrides.providerTurnSettleMs === undefined ? {} : {
       providerTurnSettleMs: overrides.providerTurnSettleMs,
       providerTurnResponseSettleMs: overrides.providerTurnSettleMs,
@@ -918,7 +920,29 @@ test("a denied native Auto sandbox switches to interactive Default mode without 
   }
 });
 
-for (const nativeMode of ["auto_unavailable", "auto_sandbox_denied", "auto_unavailable,allow_always_only"]) {
+test("restricted AppArmor selects bounded Worktree Auto before the first command", async () => {
+  signIn();
+  process.env.FAKE_AGY_MODE = "auto_exec_eperm,worktree_auto_fixture";
+  const cwd = realpathSync.native(mkdtempSync(join(root, "worktree-")));
+  const config = { permissionMode: "auto" };
+  const { driver, seen } = launchDriver(setup({ executable: { path: agy } }), BWRAP, cwd, undefined, {
+    config, appArmorRestrictsUserNamespaces: true,
+    fixtureIsolation: { backend: "bwrap", command: "bwrap", args: [], network: "inherit",
+      antigravityTerminalHelper: join(root, "bin"),
+      protectedWorktree: { parent: dirname(cwd), path: cwd, gitWritableRoots: [] } },
+  });
+  writeFileSync(join(cwd, "tracked.txt"), "base\n");
+  await driver.initialize();
+  await driver.newSession(cwd);
+  assert.equal(seen.state.at(-1)?.config.permissionMode, "auto");
+  assert.ok(seen.events.some((event) => event.kind === "error" && event.source === "antigravity_worktree_auto"));
+  assert.equal(await driver.prompt("fixture worktree edit"), "end_turn");
+  assert.equal(calls().find((call) => call.method === "session/prompt")?.activeMode, "default");
+  assert.equal(readFileSync(join(cwd, "tracked.txt"), "utf8"), "edited after relaunch\n");
+  assert.equal(seen.events.some((event) => event.kind === "permission_request"), false);
+});
+
+for (const nativeMode of ["auto_unavailable", "auto_sandbox_denied", "auto_exec_eperm", "auto_unavailable,allow_always_only"]) {
   test(`managed-worktree Auto keeps bounded permissions when agy reports ${nativeMode}`, { timeout: 15_000 }, async () => {
     signIn();
     process.env.FAKE_AGY_MODE = `${nativeMode},worktree_auto_fixture`;
@@ -932,8 +956,9 @@ for (const nativeMode of ["auto_unavailable", "auto_sandbox_denied", "auto_unava
     });
     await driver.initialize();
     await driver.newSession(cwd);
-    if (nativeMode === "auto_sandbox_denied") {
+    if (nativeMode === "auto_sandbox_denied" || nativeMode === "auto_exec_eperm") {
       await driver.prompt("Please run the command.");
+      assert.equal(calls().find((call) => call.method === "session/prompt")?.activeMode, "auto");
       assert.equal(existsSync(join(cwd, "fixture-command-ran")), false, "do not replay a failed Auto command");
     }
     assert.equal(seen.state.at(-1)?.config.permissionMode, "auto");
@@ -1139,6 +1164,27 @@ test("a fresh conversation's handoff rides once, ahead of its first prompt", asy
   assert.equal(prompts[0]?.[1], "What was the code word?");
   assert.ok(!prompts[1]?.some((text) => text.includes("Conversation so far")), "never repeated");
   assert.equal(seen.handoffDelivered, 1);
+});
+
+test("a silent Antigravity worktree handoff gets one continuation without replay", async () => {
+  signIn();
+  process.env.FAKE_AGY_MODE = "silent_handoff";
+  const cwd = mkdtempSync(join(root, "worktree-"));
+  const handoff = "[Wollipog] Conversation so far:\nuser: remember HERON-42";
+  const { driver, seen } = launchDriver(setup({ executable: { path: agy } }), BWRAP, cwd, undefined, {
+    handoff, fixtureIsolation: { backend: "bwrap", command: "bwrap", args: [], network: "inherit",
+      antigravityTerminalHelper: join(root, "bin"),
+      protectedWorktree: { parent: dirname(cwd), path: cwd, gitWritableRoots: [] } },
+  });
+  await driver.initialize();
+  await driver.newSession(cwd);
+  assert.equal(await driver.prompt("Continue the original task."), "end_turn");
+  const prompts = calls().filter((call) => call.method === "session/prompt");
+  assert.equal(prompts.length, 2);
+  assert.deepEqual(prompts[0]?.promptTexts, [handoff, "Continue the original task."]);
+  assert.doesNotMatch(prompts[1]?.promptTexts?.join("\n") ?? "", /HERON-42|Continue the original task/);
+  assert.equal(seen.handoffDelivered, 1);
+  assert.ok(seen.events.some((event) => event.kind === "agent_message" && event.text.trim()));
 });
 
 test("a failure recording the delivered handoff never fails the accepted turn or re-sends the seed", async () => {

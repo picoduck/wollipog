@@ -88,7 +88,7 @@ import {
   type AcpCompatibility,
 } from "./acp-compatibility.js";
 import { materializeAcpMcpServers } from "./acp-session-context.js";
-import { antigravityAppArmorFix } from "./antigravity-apparmor.js";
+import { antigravityAppArmorFix, antigravityAppArmorRestrictsUserNamespaces } from "./antigravity-apparmor.js";
 import { antigravityWorktreeAutoAllows, ANTIGRAVITY_WORKTREE_AUTO_NOTICE } from "./antigravity-worktree-auto.js";
 import { AntigravityCommandCorrelation } from "./antigravity-command-correlation.js";
 import { antigravityPermissionContext } from "./antigravity-tool-operation.js";
@@ -125,6 +125,7 @@ interface AcpClientDeps {
   kill: typeof killTree;
   /** The host command that would give agy its Auto Mode back (tests inject a host's answer). */
   antigravityAppArmorFix: (executable: string | undefined) => string | undefined;
+  antigravityAppArmorRestrictsUserNamespaces: () => boolean;
   /** Quiet settle window after non-message unsolicited ACP updates (tool completion, thought, plan)
    * with no open tool calls or permissions (#4905). Bridges model TTFB latency. */
   providerTurnSettleMs: number;
@@ -212,6 +213,7 @@ export class AcpClient {
   private sessionCwd?: string;
   private antigravityWorktreeAutoAvailable = false;
   private antigravityWorktreeAutoSelected = false;
+  private handoffQuiet = false;
 
   constructor(
     opts: {
@@ -269,6 +271,10 @@ export class AcpClient {
       catch { /* The provider's spawn reports missing executables. */ }
       if (opts.isolation.protectedWorktree?.path === opts.cwd && !opts.orchestrator && !opts.orchestratorRole) {
         this.antigravityWorktree = opts.cwd;
+        // Under Ubuntu's bwrap AppArmor policy, agy can advertise Auto yet fail to fork its
+        // terminal sandbox. Prefer the existing bounded Auto policy on restricted Linux hosts.
+        this.antigravityWorktreeAutoAvailable = !this.delegatesAntigravityPermissions &&
+          (deps.antigravityAppArmorRestrictsUserNamespaces ?? antigravityAppArmorRestrictsUserNamespaces)();
       }
     }
     // An AppArmor profile attaches to the path the kernel executes. Under bwrap agy runs inside
@@ -681,7 +687,7 @@ export class AcpClient {
       }
     } else if (this.compatibility?.profile === "antigravity" && config.permissionMode === ANTIGRAVITY_AUTO_MODE.id) {
       try {
-        await this.setPermissionMode(ANTIGRAVITY_AUTO_MODE.id);
+        await this.setConfig({ permissionMode: ANTIGRAVITY_AUTO_MODE.id });
       } catch {
         this.antigravityAutoModeRejected = true;
         const withheld = this.modes
@@ -931,21 +937,27 @@ export class AcpClient {
     if (content.length === 0) content.push({ type: "text", text: "" });
     if (this.providerTurnId !== null) this.settleProviderInitiatedTurn(true, true);
     this.streamedAgentResponse = false;
+    this.handoffQuiet = Boolean(handoff && this.antigravityWorktree && this.sessionCwd === this.antigravityWorktree &&
+      !this.delegatesAntigravityPermissions);
     this.antigravitySandboxDeniedInTurn = false;
     this.promptInFlight = true;
+    // Await the RPC promise directly. A deferred provider request arriving in the same stdout
+    // chunk as the response must run after this prompt settles. An async wrapper adds a hop.
+    const submit = (prompt: Array<Record<string, unknown>>) =>
+      this.peer.request<PromptResponse>("session/prompt", { sessionId: this.sessionId, prompt });
+    const promptFailure = (error: unknown) => {
+      if (!this.compatibility || this.transportClosed) return error;
+      return isAgentAuthRequiredError(error) ? this.signInRequired()
+        : this.compatibilityError("turn", errorMessage(error)) ?? error;
+    };
     try {
       let res: PromptResponse;
       try {
-        res = (await this.peer.request("session/prompt", {
-          sessionId: this.sessionId,
-          prompt: content,
-        })) as PromptResponse;
+        res = await submit(content);
       } catch (error) {
         // Not accepted: the next ordinary prompt carries the handoff again.
         if (handoff) this.conversationHandoff = handoff;
-        if (!this.compatibility || this.transportClosed) throw error;
-        throw isAgentAuthRequiredError(error) ? this.signInRequired()
-          : this.compatibilityError("turn", errorMessage(error)) ?? error;
+        throw promptFailure(error);
       }
       // The agent answered this prompt, so it has the conversation so far. Recording that is the
       // runner's bookkeeping: a failure there never fails the accepted turn or re-sends the seed.
@@ -954,6 +966,18 @@ export class AcpClient {
           this.ev.onConversationHandoffDelivered?.();
         } catch (error) {
           this.ev.onStderr(`could not record the delivered conversation handoff: ${errorMessage(error)}`);
+        }
+      }
+      // An empty handoff response can leave the session idle despite a successful relaunch.
+      // Nudge the conversation once, without re-sending the history, input, or any tool call.
+      if (res.stopReason === "end_turn" && this.handoffQuiet && !this.streamedAgentResponse &&
+          !this.promptCancelling && !this.closingSession && !this.disposed && !this.transportClosed) {
+        this.handoffQuiet = false;
+        try {
+          res = await submit([{ type: "text", text: "Continue the task in the current worktree. " +
+            "Start with a brief progress update, then proceed with the latest request." }]);
+        } catch (error) {
+          throw promptFailure(error);
         }
       }
       const stopReason = res.stopReason as StopReason;
@@ -973,6 +997,7 @@ export class AcpClient {
       this.modeBarrier = null;
       this.configBarriers.clear();
       this.streamedAgentResponse = false;
+      this.handoffQuiet = false;
     }
   }
 
@@ -1174,6 +1199,7 @@ export class AcpClient {
   }
 
   private async runProviderTurnClientRequest<T>(fn: () => T | Promise<T>): Promise<T> {
+    this.handoffQuiet = false;
     if (this.promptInFlight || this.providerTurnCancelling || this.disposed) {
       return await fn();
     }
@@ -1321,6 +1347,7 @@ export class AcpClient {
         this.ev.onEvent({ kind: "user_message", text: blockText(u.content as ContentBlock) });
         break;
       case "tool_call": {
+        this.handoffQuiet = false;
         const toolCallId = this.transcriptToolCallId(params.sessionId, u.toolCallId ?? "tool");
         const status = u.status ?? "pending";
         if (!this.promptInFlight) this.noteProviderTurnUpdate("tool_call", { id: toolCallId, status });
@@ -1345,8 +1372,9 @@ export class AcpClient {
         break;
       }
       case "tool_call_update": {
+        this.handoffQuiet = false;
         const toolCallId = this.transcriptToolCallId(params.sessionId, u.toolCallId ?? "tool");
-        if (this.promptInFlight && u.status === "completed" && this.antigravitySandboxExecutable &&
+        if (this.promptInFlight && (u.status === "failed" || u.status === "completed") && this.antigravitySandboxExecutable &&
             this.currentPermissionMode() === ANTIGRAVITY_AUTO_MODE.id &&
             antigravitySandboxSpawnDenied(u.rawOutput, this.antigravitySandboxExecutable)) {
           this.antigravitySandboxDeniedInTurn = true;
@@ -1370,6 +1398,7 @@ export class AcpClient {
         break;
       }
       case "plan":
+        this.handoffQuiet = false;
         if (!this.promptInFlight) this.noteProviderTurnUpdate("plan");
         this.ev.onEvent({
           kind: "plan",
@@ -1486,6 +1515,7 @@ export class AcpClient {
   }
 
   private handlePermission(params: RequestPermissionRequest): Promise<RequestPermissionResponse> {
+    this.handoffQuiet = false;
     if (this.disposed || this.orchestrator) return Promise.resolve({ outcome: { outcome: "cancelled" } });
     if (this.delegatesAntigravityPermissions && (!this.sessionId || params?.sessionId !== this.sessionId)) {
       return Promise.resolve({ outcome: { outcome: "cancelled" } });
@@ -1567,6 +1597,7 @@ export class AcpClient {
   }
 
   private handleElicitation(params: unknown, reply: (response: CreateElicitationResponse) => void): void {
+    this.handoffQuiet = false;
     if (this.disposed || this.transportClosed || this.closingSession || this.promptCancelling ||
         this.providerTurnCancelling || this.establishingSession || this.suppressUpdates ||
         !this.sessionId || !isRecord(params) || params.sessionId !== this.sessionId) {

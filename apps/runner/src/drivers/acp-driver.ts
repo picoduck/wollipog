@@ -32,6 +32,7 @@ export class AcpDriver implements Driver {
     cb: DriverCallbacks,
     deps: { spawn?: typeof spawnAgent; kill?: typeof killTree;
       antigravityAppArmorFix?: (executable: string | undefined) => string | undefined;
+      antigravityAppArmorRestrictsUserNamespaces?: () => boolean;
       providerTurnSettleMs?: number;
       providerTurnResponseSettleMs?: number } = {},
   ) {
@@ -75,6 +76,8 @@ export class AcpDriver implements Driver {
         },
         kill: deps.kill ?? killTree,
         ...(deps.antigravityAppArmorFix ? { antigravityAppArmorFix: deps.antigravityAppArmorFix } : {}),
+        ...(deps.antigravityAppArmorRestrictsUserNamespaces
+          ? { antigravityAppArmorRestrictsUserNamespaces: deps.antigravityAppArmorRestrictsUserNamespaces } : {}),
         ...(deps.providerTurnSettleMs !== undefined ? { providerTurnSettleMs: deps.providerTurnSettleMs } : {}),
         ...(deps.providerTurnResponseSettleMs !== undefined ? { providerTurnResponseSettleMs: deps.providerTurnResponseSettleMs } : {}),
       },
