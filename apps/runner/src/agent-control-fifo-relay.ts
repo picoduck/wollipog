@@ -457,7 +457,7 @@ function ringDoorbell(path: string, nonce: string): void {
     fd = openFifo(path, constants.O_WRONLY);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    throw new Error(code === "ENXIO" || code === "ENOENT"
+    throw new AgentControlRelayNotSentError(code === "ENXIO" || code === "ENOENT"
       ? "the runner's Agent Control relay is not running for this session"
       : `could not reach the runner's Agent Control relay: ${(error as Error).message}`);
   }
@@ -466,7 +466,7 @@ function ringDoorbell(path: string, nonce: string): void {
     // A single write under PIPE_BUF is atomic, so concurrent calls cannot interleave their lines.
     if (writeSync(fd, line) !== line.length) throw new Error("short write");
   } catch (error) {
-    throw new Error((error as NodeJS.ErrnoException).code === "EAGAIN"
+    throw new AgentControlRelayNotSentError((error as NodeJS.ErrnoException).code === "EAGAIN"
       ? "the runner's Agent Control relay is not reading requests"
       : `could not reach the runner's Agent Control relay: ${(error as Error).message}`);
   } finally {

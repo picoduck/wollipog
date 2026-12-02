@@ -272,10 +272,7 @@ async function cpFetch(
     if (deps.signal?.aborted) return { ok: false, message: method === "GET"
       ? "request cancelled"
       : "request cancelled; the control plane may already have applied it — inspect current state before retrying" };
-    const cause = (err as Error)?.message ?? String(err);
-    return { ok: false, message: method === "GET"
-      ? `control plane request failed: ${cause}`
-      : `Request outcome unknown: ${cause}. Inspect current state before retrying.` };
+    return { ok: false, message: `control plane request failed: ${(err as Error)?.message ?? String(err)}` };
   }
   let raw = "";
   try {

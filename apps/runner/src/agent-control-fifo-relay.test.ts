@@ -32,7 +32,9 @@ import {
   type FifoRelayLimits,
 } from "./agent-control-fifo-relay.js";
 import type { AgentControlRelayHandler } from "./agent-control-relay.js";
-import { AGENT_CONTROL_RELAY_ENDPOINT_ENV, AGENT_CONTROL_RELAY_KEY_ENV } from "./agent-control-relay.js";
+import {
+  AGENT_CONTROL_RELAY_ENDPOINT_ENV, AGENT_CONTROL_RELAY_KEY_ENV, AgentControlRelayNotSentError,
+} from "./agent-control-relay.js";
 import { runWollipogCli } from "./wollipog-cli.js";
 import { SessionManager } from "./session-manager.js";
 import { SessionStore } from "./session-store.js";
@@ -352,7 +354,7 @@ test("closeAll also removes a channel that was still being created (review CR-1.
   const directory = await creating;
   assert.equal(existsSync(directory), false, "shutdown leaves no channel behind");
   await assert.rejects(() => agentControlFifoRelayFetch(directory, KEY)("http://127.0.0.1:1/api/x"),
-    /relay is not running for this session/);
+    { constructor: AgentControlRelayNotSentError, message: /relay is not running for this session/ });
 });
 
 test("an exchange that outlives its deadline is abandoned and its handler cancelled", { skip: SKIP }, async () => {

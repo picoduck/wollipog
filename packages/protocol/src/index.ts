@@ -11348,6 +11348,8 @@ export type SessionWorktreeCreateOperationView =
     id: string;
     status: "failed";
     error: string;
+    /** A dispatched request whose result the control plane could not confirm. */
+    outcome?: "unknown";
     phase?: SessionWorktreeProgressPhase;
     setupStep?: SessionWorktreeSetupStepRef;
   };

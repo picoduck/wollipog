@@ -88,10 +88,11 @@ function relayRoundTrip(
 ): Promise<AgentControlRelayResponse> {
   const frame = `${JSON.stringify(request)}\n`;
   if (Buffer.byteLength(frame, "utf8") > MAX_REQUEST_FRAME_BYTES) {
-    return Promise.reject(new Error("Agent Control relay request is too large"));
+    return Promise.reject(new AgentControlRelayNotSentError("Agent Control relay request is too large"));
   }
   return new Promise((resolvePromise, reject) => {
     let settled = false;
+    let writeStarted = false;
     let total = 0;
     const chunks: Buffer[] = [];
     const socket = connect({ host: "127.0.0.1", port: endpointPort(endpoint) });
@@ -100,7 +101,7 @@ function relayRoundTrip(
       settled = true;
       signal?.removeEventListener("abort", aborted);
       socket.destroy();
-      if (error) reject(error);
+      if (error) reject(writeStarted ? error : new AgentControlRelayNotSentError(error.message, { cause: error }));
       else resolvePromise(response!);
     };
     const aborted = () => finish(new Error("Agent Control relay request aborted"));
@@ -109,7 +110,10 @@ function relayRoundTrip(
       return;
     }
     signal?.addEventListener("abort", aborted, { once: true });
-    socket.once("connect", () => socket.write(frame));
+    socket.once("connect", () => {
+      writeStarted = true;
+      socket.write(frame);
+    });
     socket.on("data", (chunk: Buffer) => {
       total += chunk.length;
       if (total > MAX_RESPONSE_FRAME_BYTES) finish(new Error("Agent Control relay response is too large"));
