@@ -24514,15 +24514,15 @@ export class SessionManager {
       // A job whose conversation a Restart replaced has no task notification left to consume
       // (#1779). Its continuation names every job that restart ended, and each finished job's output.
       const restarted = selected.some((job) => job.restartedAt !== undefined);
-      // A sibling Wollipog ended belongs to the same barrier but has no result of its own. Name it,
-      // or the provider may keep waiting for a job that no longer exists (#1778).
+      // Name siblings that finished in the launching turn or were ended by Wollipog (#1778).
       const parents = new Set(selected.map((job) => job.parentTurnId));
-      const endedSiblings = (meta.backgroundJobs ?? []).filter((job) => !jobIds.includes(job.id) &&
-        job.endedBy && !job.assistantResultPersistedAt && (restarted
-          ? job.endedBy.reason === "session_restart"
-          : parents.has(job.parentTurnId)));
-      // Every selected result is named (the selection is already bounded), and the jobs Wollipog
-      // ended get their own bound, so a full selection cannot crowd them out.
+      const endedSiblings = (meta.backgroundJobs ?? []).filter((job) => {
+        if (jobIds.includes(job.id)) return false;
+        if (restarted) return job.endedBy?.reason === "session_restart" && !job.assistantResultPersistedAt;
+        if (!parents.has(job.parentTurnId)) return false;
+        return job.terminalInParentTurn === true || (!!job.endedBy && !job.assistantResultPersistedAt);
+      });
+      // Bound extra siblings separately so a full selection cannot crowd them out.
       const resultSummary = [...selected, ...endedSiblings.slice(0, MAX_CONTINUATION_JOBS)]
         .filter((job) => job.terminalStatus && job.terminalObservedAt).map((job) => ({
         id: job.id,
@@ -24898,7 +24898,14 @@ export class SessionManager {
       if ((job.parentTurnId !== parentTurnId && job.parentTurnId !== "unknown") || !job.terminalObservedAt ||
           job.continuationRequired || job.assistantResultPersistedAt) return job;
       changed = true;
-      return { ...job, assistantResultPersistedAt: persistedAt };
+      return {
+        ...job,
+        assistantResultPersistedAt: persistedAt,
+        // A tool-use placeholder without a provider task id never launched a background job.
+        ...(job.parentTurnId === parentTurnId && job.id !== `tool:${job.toolUseId}`
+          ? { terminalInParentTurn: true as const }
+          : {}),
+      };
     });
     if (changed) this.store.patchMeta(sessionId, { backgroundJobs });
   }

@@ -590,6 +590,8 @@ export interface DurableBackgroundJob {
    * stays owed: Restart, or a person's turn the provider accepts, retries it. Never projected. */
   continuationLaunchHeldAt?: number;
   assistantResultPersistedAt?: number;
+  /** Runner-private. The launching turn itself settled the provider task before it ended. */
+  terminalInParentTurn?: true;
   /** Runner-private proof that v82 structured delivery evidence was durably published. */
   structuredDeliveryPublishedAt?: number;
   /** The provisional record of this job's launch that this one superseded (#3073). */

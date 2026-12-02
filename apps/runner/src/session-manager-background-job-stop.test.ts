@@ -5,6 +5,7 @@ import { EventEmitter } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { ClaudeCodeDriver } from "./drivers/claude-code.js";
@@ -832,6 +833,86 @@ test("a restored model stop keeps its own continuation through a later backgroun
     assert.notEqual(monitorId, shellId, "delivery of the suite's continuation cannot count as delivery of the stop");
   } finally {
     manager?.shutdownAll();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("the Claude terminal barrier waits for all four Agent-tool jobs (#5044)", async () => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-agent-barrier-"));
+  const dataDir = join(root, "data");
+  const store = new SessionStore(join(dataDir, "sessions"));
+  const child = Object.assign(new EventEmitter(), {
+    pid: 123, stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), kill: () => true,
+  });
+  child.stdin.on("finish", () => setImmediate(() => child.emit("close", 0)));
+  const submitted: string[] = [];
+  const lines = createInterface({ input: child.stdin });
+  lines.on("line", (line) => {
+    const value = JSON.parse(line);
+    if (value.type === "user") submitted.push(value.message.content[0].text);
+  });
+  const frame = (value: unknown) => child.stdout.write(JSON.stringify(value) + "\n");
+  const factory = (_kind: unknown, options: DriverOptions, callbacks: DriverCallbacks) =>
+    new ClaudeCodeDriver(options, callbacks, { spawn: () => child, kill: () => {} } as never);
+  const manager = new SessionManager(() => {}, () => {}, store, "runner", undefined, factory as never, dataDir, 1);
+  try {
+    const spec = claudeSpec("s_agent_barrier", root);
+    await manager.start(spec);
+    const meta = () => store.readMeta(spec.sessionId)!;
+    const complete = (id: string) => frame({
+      type: "system", subtype: "task_notification", task_id: id, status: "completed",
+    });
+    manager.prompt(spec.sessionId, "delegate four independent tasks");
+    await waitFor(() => submitted.length === 1, "the launching turn was not submitted");
+
+    const agents = ["agent-a", "agent-b", "agent-c", "agent-d"];
+    frame({ type: "assistant", message: { content: agents.map(id => ({
+      type: "tool_use", id: `toolu_${id}`, name: "Agent", input: { run_in_background: true },
+    })) } });
+    // A start may lack its tool alias. For the other jobs, exercise the launch receipt alone.
+    frame({ type: "system", subtype: "task_started", task_id: "agent-a", task_type: "local_agent",
+      is_backgrounded: true });
+    for (const id of agents) {
+      // Claude Code 2.1.332 puts the launch receipt in envelope metadata, outside the prose.
+      frame({ type: "user", message: { content: [{
+        type: "tool_result", tool_use_id: `toolu_${id}`,
+        content: [{ type: "text", text: "Async agent launched successfully." }],
+      }] }, tool_use_result: { status: "async_launched", agentId: id } });
+    }
+    frame({ type: "assistant", message: { content: [{
+      type: "tool_use", id: "toolu_shell", name: "Bash", input: { run_in_background: true },
+    }] } });
+    frame({ type: "system", subtype: "task_started", task_id: "early-shell", tool_use_id: "toolu_shell" });
+    complete("early-shell");
+    frame({ type: "system", subtype: "task_started", task_id: "unknown-task" });
+    frame({ type: "result", subtype: "success" });
+    await waitFor(() => meta().status === "idle", "the launching turn did not finish");
+
+    complete("agent-a");
+    complete("agent-b");
+    complete("unknown-task");
+    await waitFor(() => meta().backgroundJobs?.some(job => job.id === "unknown-task" && job.terminalStatus === "completed") === true,
+      "the driver did not process the terminal notifications");
+    assert.ok(meta().backgroundJobs?.every(job => job.continuationQueuedAt === undefined),
+      "no continuation was queued while two agents were still running");
+    assert.equal(submitted.length, 1, "no barrier prompt was sent while two agents were still running");
+    assert.deepEqual(meta().pendingBackgroundTaskIds, ["agent-c", "agent-d"]);
+
+    complete("agent-c");
+    complete("agent-d");
+    await waitFor(() => submitted.length === 2, "the terminal barrier did not reach Claude");
+    assert.ok(submitted[1]?.includes(CONTINUATION_PREFIX));
+    const summary = submitted[1]!.match(/Runner-managed terminal results:\n(\[[^\n]*\])/)?.[1];
+    assert.ok(summary);
+    const results = JSON.parse(summary) as Array<{ id: string; launchType: string; status: string }>;
+    assert.deepEqual(results.map(({ id, launchType, status }) => [id, launchType, status]).sort(),
+      [...agents.map(id => [id, "agent", "completed"]), ["early-shell", "shell", "completed"],
+        ["unknown-task", "unknown", "completed"]]);
+    frame({ type: "result", subtype: "success" });
+    await waitFor(() => meta().status === "idle", "the barrier turn did not finish");
+  } finally {
+    lines.close();
+    manager.shutdownAll();
     rmSync(root, { recursive: true, force: true });
   }
 });
