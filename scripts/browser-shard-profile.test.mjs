@@ -21,9 +21,16 @@ function timing(runId, rows, extra = {}) {
     reliability: { tests: [], truncated: false }, ...extra };
 }
 
-function run(id, rowsByShard, override = {}) {
-  return { run: { id, run_attempt: 1, head_sha: SHA(id), run_started_at: at(0) },
-    shards: rowsByShard.map((rows, i) => ({ shard: i + 1, job: job(i + 1), timing: timing(id, rows), ...override[i + 1] })) };
+function run(id, rowsByShard, override = {}, runFields = {}) {
+  return { run: { id, event: "merge_group", conclusion: "success", run_attempt: 1, head_sha: SHA(id), run_started_at: at(0), ...runFields },
+    shards: rowsByShard.map((rows, i) => ({ shard: i + 1, job: job(i + 1), timing: timing(id, rows), projections: 1, logTruncated: false,
+      ...override[i + 1] })) };
+}
+
+function smokeJob() {
+  const shardOne = job(1);
+  shardOne.steps.push({ name: "Rendered Production Browser Smoke", conclusion: "success", started_at: at(150), completed_at: at(150) });
+  return shardOne;
 }
 
 test("phases split API step seconds and refuse unmeasurable jobs", () => {
@@ -72,4 +79,32 @@ test("profiles refuse partial, failing, retried, stale or inconsistent evidence"
   const split = run(2, rows);
   split.shards[1].timing.context.testedSha = SHA(9);
   refuses([run(1, rows), split], /disagree on the tested commit/);
+});
+
+test("profiles refuse repeated, rerun, non-merge-group or off-head runs", () => {
+  const rows = [[["a.spec.ts", 1]], [["b.spec.ts", 1]]];
+  const refuses = (runs, pattern) => assert.throws(() => buildBrowserShardProfile(runs, FILES, 2),
+    (error) => error instanceof ProfileError && pattern.test(error.message));
+  refuses([run(1, rows), run(1, rows)], /distinct runs/);
+  refuses([run(1, rows), run(2, rows, {}, { event: "pull_request" })], /passing first-attempt merge group/);
+  refuses([run(1, rows), run(2, rows, {}, { conclusion: "failure" })], /passing first-attempt merge group/);
+  // A full rerun's shards all pass and report the rerun attempt, so only the run attempt exposes it.
+  const rerun = run(2, rows, {}, { run_attempt: 2 });
+  for (const shard of rerun.shards) shard.timing.context.attempt = 2;
+  refuses([run(1, rows), rerun], /passing first-attempt merge group/);
+  // Every shard agreeing on a commit is not enough; it must be the commit the merge group tested.
+  refuses([run(1, rows), run(2, rows, {}, { head_sha: SHA(9) })], /other than the run's head/);
+});
+
+test("profiles refuse incomplete logs and a shard 1 missing either projection", () => {
+  const rows = [[["a.spec.ts", 1]], [["b.spec.ts", 1]]];
+  const refuses = (runs, pattern) => assert.throws(() => buildBrowserShardProfile(runs, FILES, 2),
+    (error) => error instanceof ProfileError && pattern.test(error.message));
+  refuses([run(1, rows), run(2, rows, { 2: { logTruncated: true } })], /incomplete log read/);
+  refuses([run(1, rows), run(2, rows, { 2: { logTruncated: undefined } })], /incomplete log read/);
+  refuses([run(1, rows), run(2, rows, { 2: { projections: 2 } })], /2 browser timing projections; expected 1/);
+  // With the production smoke, a lone projection could be the smoke's, so shard 1 needs both.
+  refuses([run(1, rows), run(2, rows, { 1: { job: smokeJob(), projections: 1 } })], /1 browser timing projections; expected 2/);
+  const profile = buildBrowserShardProfile([run(1, rows), run(2, rows, { 1: { job: smokeJob(), projections: 2 } })], FILES, 2);
+  assert.equal(profile.sourceRuns.length, 2);
 });

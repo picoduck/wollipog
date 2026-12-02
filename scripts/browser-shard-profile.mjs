@@ -8,13 +8,15 @@ import { listJobs, readTimingLog } from "./merge-queue-wait-report.mjs";
 
 // Rebuilds scripts/fixtures/browser-shard-profile.json from natural, passing CI runs (Refs #3628).
 // Read-only against GitHub: it lists runs and jobs and reads the bounded ci-timing-v1 log line.
-// Every shard job of every selected run must pass, so a profile never mixes in failure timing.
+// Every selected run must be a distinct, passing, first-attempt merge group, so a profile never
+// mixes in failure or rerun timing and never counts one sample twice.
 
 export const PROFILE_PATH = new URL("./fixtures/browser-shard-profile.json", import.meta.url);
 const SHARD_JOB = /^Browser End-to-End Tests \(([1-9][0-9]*)\)$/;
 const SUITE_STEP = "Remote-Instance Browser End-to-End Tests";
 const INSTALL_STEP = "Install Dependencies";
-const PRODUCTION_STEPS = new Set(["Validate Web Production Build", "Rendered Production Browser Smoke"]);
+const SMOKE_STEP = "Rendered Production Browser Smoke";
+const PRODUCTION_STEPS = new Set(["Validate Web Production Build", SMOKE_STEP]);
 
 export class ProfileError extends Error {}
 
@@ -53,23 +55,36 @@ export function fallbackDuration(residualMs, unmeasuredFiles, weights) {
 }
 
 /**
- * Builds the profile from collected runs. Each run is { run, shards: [{ shard, job, timing }] } where
- * `run` and `job` are GitHub API objects and `timing` is that job's parsed ci-timing-v1 projection.
+ * Builds the profile from collected runs. Each run is { run, shards: [{ shard, job, timing,
+ * projections, logTruncated }] } where `run` and `job` are GitHub API objects, `timing` is that job's
+ * development-suite ci-timing-v1 projection, `projections` counts the job's browser projections for
+ * this attempt, and `logTruncated` reports a log read that stopped early.
  * `files` is the current browser inventory; every observed file must still exist in it.
  */
 export function buildBrowserShardProfile(runs, files, shardCount = BROWSER_SHARD_COUNT) {
   if (runs.length < 2) throw new ProfileError("Select at least two runs so every weight is a mean, not one sample");
+  const runIds = runs.map(({ run }) => String(run.id));
+  if (new Set(runIds).size !== runIds.length) throw new ProfileError("Select distinct runs; a repeated run is not a second sample");
   const byId = new Map(files.map((file) => [fileIdentity(file), file]));
   const sources = [];
   const sourceRuns = [];
   for (const { run, shards } of runs) {
     const label = `run ${run.id} attempt ${run.run_attempt}`;
+    // A rerun can pass after a failed first attempt, so it is not natural evidence.
+    if (run.event !== "merge_group" || run.conclusion !== "success" || run.run_attempt !== 1)
+      throw new ProfileError(`${label} must be a passing first-attempt merge group`);
     const ids = shards.map((item) => item.shard).sort((a, b) => a - b);
     if (ids.length !== shardCount || ids.some((id, i) => id !== i + 1))
       throw new ProfileError(`${label} must contribute exactly shards 1–${shardCount}`);
     const tested = new Set();
-    for (const { shard, job, timing } of shards.sort((a, b) => a.shard - b.shard)) {
+    for (const { shard, job, timing, projections, logTruncated } of shards.sort((a, b) => a.shard - b.shard)) {
       if (job.conclusion !== "success") throw new ProfileError(`${label} shard ${shard} did not pass`);
+      if (logTruncated !== false) throw new ProfileError(`${label} shard ${shard} has an incomplete log read`);
+      // Shard 1's production smoke emits a second projection after the development suite. Require
+      // exactly the expected count so a missing development line cannot promote the smoke's.
+      const smoke = shard === 1 && (job.steps ?? []).some((step) => step.name === SMOKE_STEP && step.conclusion !== "skipped");
+      if (projections !== (smoke ? 2 : 1))
+        throw new ProfileError(`${label} shard ${shard} has ${projections} browser timing projections; expected ${smoke ? 2 : 1}`);
       if (!timing || timing.suite !== "browser" || timing.context.runId !== String(run.id) || timing.context.attempt !== run.run_attempt)
         throw new ProfileError(`${label} shard ${shard} has no browser timing projection for this attempt`);
       if (timing.failed || timing.retryOnly || timing.truncated)
@@ -85,6 +100,7 @@ export function buildBrowserShardProfile(runs, files, shardCount = BROWSER_SHARD
         suiteSeconds: phases.suiteSeconds, phases });
     }
     if (tested.size !== 1 || !tested.values().next().value) throw new ProfileError(`${label} shards disagree on the tested commit`);
+    if ([...tested][0] !== run.head_sha) throw new ProfileError(`${label} shards tested a commit other than the run's head`);
     sourceRuns.push({ runId: run.id, attempt: run.run_attempt, sourceHead: run.head_sha, testedSha: [...tested][0],
       sourceWindow: { since: run.run_started_at,
         until: shards.map((item) => item.job.completed_at).sort().at(-1) }, shardCount });
@@ -124,8 +140,9 @@ async function collectRun(api, token, repository, runId) {
     const timing = (log.summaries ?? []).filter((summary) => summary.suite === "browser" &&
       summary.context.runId === String(run.id) && summary.context.attempt === run.run_attempt);
     // The development suite step precedes shard 1's production smoke, which emits a second
-    // projection of production-only tests. Log order identifies the development one.
-    shards.push({ shard, job, timing: timing.length === 1 || shard === 1 && timing.length === 2 ? timing[0] : null });
+    // projection of production-only tests. Log order identifies the development one once the
+    // builder has confirmed the job emitted exactly the projections its steps imply.
+    shards.push({ shard, job, timing: timing[0] ?? null, projections: timing.length, logTruncated: log.truncated === true });
   }
   return { run, shards };
 }

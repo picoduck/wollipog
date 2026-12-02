@@ -14,8 +14,11 @@ GITHUB_TOKEN=$(gh auth token) pnpm ci:browser-profile --run <id> --run <id> --ru
 ```
 
 The command reads each shard job's API step times and its `ci-timing-v1`
-projection, refuses failed, retried or mismatched evidence, prints the planned
-shard loads before and after, and rewrites the fixture. `--dry-run` only
+projection, prints the planned shard loads before and after, and rewrites the
+fixture. It accepts only distinct, passing, first-attempt merge groups whose
+shards all tested the run's head commit. It refuses failed or retried tests,
+incomplete log reads, and a shard 1 that lacks either its development or its
+production-smoke projection. `--dry-run` only
 prints. Browser projections report every file, with `fileCount` recording the
 total, so a refresh from runs that include them measures the whole inventory.
 Earlier runs report only each shard's 20 slowest files; the rest share the
