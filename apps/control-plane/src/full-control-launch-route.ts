@@ -175,7 +175,7 @@ export async function prepareFullControlLaunch(dependencies: FullControlLaunchDe
   }
   const agent = runnerNow.agents.find((candidate) => candidate.id === plan.agentId);
   const policyIds = body.overrides?.delegatablePolicyIds ?? [];
-  const { preflight, proposal } = campaignLaunchPreflight({
+  const { preflight, proposal, limitRefusal } = campaignLaunchPreflight({
     request: body, plan, runner: runnerNow, inspection, organizationId: principal.organizationId, otherIssuesRead,
     projectLocations: survey.settled(),
     projectDefaults: plan.projectId ? db.projectChildSessionDefaults(plan.projectId) : null,
@@ -192,7 +192,7 @@ export async function prepareFullControlLaunch(dependencies: FullControlLaunchDe
     videoCertification: dependencies.videoCertification?.(runnerNow.runnerId) ?? null,
     savedBudget: creationContext.orchestratorDefaults.defaults.campaignBudget ?? null,
   });
-  return { preflight, launch(requestId: string): ServiceResult<import("@wollipog/protocol").SessionView> {
+  return { preflight, limitRefusal, launch(requestId: string): ServiceResult<import("@wollipog/protocol").SessionView> {
     if (!proposal) return { ok: false, status: 409, error: "the campaign preflight is blocked" };
     // The one explicit Human authorization mints scope and authority from the reviewed inspection.
     const now = Date.now();

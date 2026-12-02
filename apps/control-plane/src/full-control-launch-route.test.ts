@@ -46,6 +46,7 @@ const uncertainCheck = (message: RunDecisionMessage): ScopeGrantAnswer =>
 import { scopeGrantDigest, scopeReviewKey, selectionProposalView } from "./scope-selection.js";
 import { createHash } from "node:crypto";
 import { createAssistantOperations } from "./assistant-routes.js";
+import { AssistantConnectionManagement } from "./assistant-connection-management.js";
 import { registerAssistantSessionOperations } from "./assistant-session-operations.js";
 import { registerAssistantCampaignStart } from "./assistant-campaign-start.js";
 import { createAssistantOwnerConfirmationService, createAssistantThreads } from "./assistant-threads.js";
@@ -314,6 +315,71 @@ test("Assistant campaign discovery advertises optional nullable child effort", a
     assert.equal(operation!.name, "campaign_start");
     assert.deepEqual(operation!.inputSchema.properties.childEffort.type, ["string", "null"]);
     assert.ok(!operation!.inputSchema.required.includes("childEffort"));
+  } finally { await h.close(); }
+});
+
+test("Assistant Full Control refusals for an unset live child limit retain a safe command receipt and activity reason", async (t) => {
+  const h = await assistantCampaignFixture();
+  try {
+    const view = h.settings.view.bind(h.settings);
+    let unset = true;
+    t.mock.method(h.settings, "view", (owner: HumanPrincipal) => {
+      const settings = view(owner);
+      if (unset) Reflect.deleteProperty(settings.defaults.behavior, "maximumConcurrentChildren");
+      return settings;
+    });
+    const count = sessionCount(h);
+    const starts = h.starts.length;
+    const cases = [{ ...h.args, commandId: "unset-no-issues", issueNumbers: undefined }, { ...h.args, commandId: "unset-with-issues" }];
+    const activity = new AssistantConnectionManagement(h.db);
+    for (const args of cases) {
+      await assert.rejects(h.call(args), (error: Error) => {
+        assert.match(error.message, /Live Child Limit is unset/);
+        assert.match(error.message, /Maximum Concurrent Children/);
+        assert.match(error.message, /Assistant cannot change/);
+        return true;
+      });
+      const row = activity.activity(h.human, h.thread.connectionId!).activity[0]!;
+      const { receipt } = await h.call({ commandId: args.commandId }, "command_get") as {
+        receipt: { status: string; refusalReason: string; operation: string; resourceId?: string };
+      };
+      assert.equal(receipt.status, "failed");
+      assert.equal(receipt.operation, "campaign_start");
+      assert.equal(receipt.resourceId, undefined);
+      assert.match(receipt.refusalReason, /Live Child Limit is unset/);
+      assert.equal(row.outcome, "refused");
+      assert.equal(row.refusalReason, receipt.refusalReason);
+      assert.doesNotMatch(JSON.stringify({ receipt, row }), /Summarize the current work/);
+    }
+    assert.deepEqual(h.pending(), []);
+    assert.equal(sessionCount(h), count);
+    assert.equal(h.starts.length, starts);
+
+    unset = false;
+    assert.match(JSON.stringify(await h.call(cases[0]!)), /command_get/, "an already refused ID cannot create a preview");
+    await assert.rejects(h.call({ ...cases[0], prompt: "Different prompt with the refused ID" }), /already belongs to another request/);
+    assert.deepEqual(h.pending(), []);
+    assert.equal((await h.call({ ...cases[0], commandId: "new-after-owner-change" }) as { ownerConfirmationRequired: boolean }).ownerConfirmationRequired, true);
+    assert.equal(h.pending().length, 1);
+    h.db.assistantConnections.configure(h.thread.connectionId!, { operations: ["command_get"], projects: "all" });
+    await assert.rejects(h.call({ commandId: cases[0]!.commandId }, "command_get"), /campaign_start is excluded/);
+  } finally { await h.close(); }
+});
+
+test("Assistant campaign refusals distinguish each invalid saved budget value", async (t) => {
+  const h = await assistantCampaignFixture();
+  try {
+    const view = h.settings.view.bind(h.settings);
+    let budget = { costUsd: 0, toolCalls: 7 };
+    t.mock.method(h.settings, "view", (owner: HumanPrincipal) => {
+      const settings = view(owner);
+      settings.defaults.campaignBudget = budget;
+      return settings;
+    });
+    await assert.rejects(h.call(h.args), /Cost Limit is 0 from the saved Full Control default.*Campaign Cost Limit in Orchestrator settings.*Assistant cannot change/);
+    budget = { costUsd: 10, toolCalls: -1.5 };
+    await assert.rejects(h.call({ ...h.args, commandId: "invalid-tools" }), /Tool Call Limit is -1\.5 from the saved Full Control default.*Campaign Tool Call Limit in Orchestrator settings.*Assistant cannot change/);
+    assert.deepEqual(h.pending(), []);
   } finally { await h.close(); }
 });
 
@@ -686,7 +752,7 @@ test("each genuine impossibility blocks launch with a specific reason and create
     { name: "unpriced model under a cost ceiling", options: { priced: false }, id: "accounting_budget", reason: /unpriced/ },
     // Checkpoints are amounts within a cost ceiling; without one they are refused, never dropped.
     { name: "cost checkpoints without a cost limit", body: { ...launch, overrides: { session: launch.overrides!.session, budget: { toolCalls: 400, checkpointsUsd: [5] } } },
-      id: "accounting_budget", reason: /^Cost checkpoints need a cost limit; enter one or remove the checkpoints\.$/ },
+      id: "accounting_budget", reason: /Cost Checkpoints is \[5\] from the request override.*set a Cost Limit or remove Cost Checkpoints/i },
     { name: "old runner", options: { protocolVersion: 217 }, id: "authority_contract",
       reason: /^This machine needs a newer runner for campaign limits\. Update and restart the runner\.$/ },
     { name: "no inspection", options: { runtime: { ...runtime, campaignLaunchInspection: undefined } }, id: "repository_scope", reason: /cannot inspect the authorized project location/ },
@@ -711,6 +777,59 @@ test("each genuine impossibility blocks launch with a specific reason and create
       assert.deepEqual(f.starts, [], item.name);
     } finally { await server.close(); f.db.close(); }
   }
+});
+
+test("Full Control preflight identifies invalid derived limits and their sources", async () => {
+  type Overrides = NonNullable<FullControlLaunchRequest["overrides"]>;
+  const cases: Array<{ budget?: Overrides["budget"]; issues?: Overrides["issues"]; reason: RegExp }> = [
+    { budget: { costUsd: 0 }, reason: /Cost Limit is 0 from the request override.*positive/i },
+    { budget: { toolCalls: 1.5 }, reason: /Tool Call Limit is 1\.5 from the request override.*whole number/i },
+    { budget: { concurrency: 0 }, reason: /Concurrency is 0 from the request override.*1 to 64/i },
+    { budget: { concurrency: 2.5 }, reason: /Concurrency is 2\.5 from the request override.*1 to 64/i },
+    { budget: { concurrency: 65 }, reason: /Concurrency is 65 from the request override.*1 to 64/i },
+    { budget: { acceptedFollowUps: -1 }, reason: /Follow-Ups Without Approval is -1 from the request override.*nonnegative/i },
+    { budget: { acceptedFollowUps: 1.5 }, reason: /Follow-Ups Without Approval is 1\.5 from the request override.*whole number/i },
+    { budget: { checkpointsUsd: [8, 5] }, reason: /Cost Checkpoints is \[8, 5\] from the request override.*increasing/i },
+    { budget: { checkpointsUsd: [0] }, reason: /Cost Checkpoints is \[0\] from the request override.*positive/i },
+    { budget: { checkpointsUsd: [41] }, reason: /Cost Checkpoints is \[41\] from the request override.*within the Cost Limit/i },
+    { budget: { checkpointsUsd: "synthetic-private-value" as never }, reason: /Cost Checkpoints has an invalid value from the request override.*list/i },
+    { budget: { checkpointsUsd: Array.from({ length: 101 }, (_, i) => (i + 1) / 10) },
+      reason: /Cost Checkpoints is \[0\.1, 0\.2, 0\.3, 0\.4, 0\.5, …\] \(101 entries\) from the request override.*100/i },
+    { issues: { maxIssues: 1 }, reason: /Maximum Issues is 1 from the request override.*at least 2/i },
+    { issues: { maxIssues: 101 }, reason: /Maximum Issues is 101 from the request override.*100/i },
+    { issues: { maxIssues: 2.5 }, reason: /Maximum Issues is 2\.5 from the request override.*whole number/i },
+    { issues: { relatedFollowUps: "yes" as never }, reason: /Related Follow-Ups has an invalid value from the request override.*true or false/i },
+    { issues: { closureReasons: ["completed", "completed"] }, reason: /Closure Reasons is \[completed, completed\] from the request override.*distinct/i },
+    { issues: { closureReasons: ["synthetic-private-value"] as never }, reason: /Closure Reasons is \[invalid value\] from the request override.*completed or not_planned/i },
+  ];
+  const f = fixture();
+  const { server } = await app(f);
+  try {
+    for (const { budget, issues, reason } of cases) {
+      const { preflight: checked } = await preflight(server, { ...launch,
+        overrides: { ...launch.overrides, budget: { ...launch.overrides!.budget, ...budget }, issues } });
+      assert.equal(checked!.ready, false, String(reason));
+      const blocker = checked!.summary.blockers.find((item) => item.capability === "Campaign Accounting and Budget");
+      assert.match(blocker!.reason, reason);
+      assert.doesNotMatch(blocker!.reason, /synthetic-private-value/);
+      assert.equal(checked!.advanced.proposal, null);
+    }
+    assert.equal(sessionCount(f), 0);
+    assert.deepEqual(f.starts, []);
+  } finally { await server.close(); f.db.close(); }
+});
+
+test("Full Control preflight names incompatible controlled review metadata without exposing runner identifiers", async () => {
+  const f = fixture({ runtime: { ...runtime, campaignReview: { ...review, cliVersion: "2.1.322" as never, agentId: "synthetic-private-review-agent" } } });
+  const { server } = await app(f);
+  try {
+    const { preflight: checked } = await preflight(server, launch);
+    assert.equal(checked!.ready, false);
+    const reason = checked!.summary.blockers.find(blocker => blocker.capability === "Campaign Accounting and Budget")!.reason;
+    assert.match(reason, /Machine advertised incompatible Controlled Cross-Model Review settings \(Claude Code CLI 2\.1\.322\).*runner's controlled reviewer configuration/);
+    assert.doesNotMatch(reason, /synthetic-private-review-agent/);
+    assert.equal(sessionCount(f), 0);
+  } finally { await server.close(); f.db.close(); }
 });
 
 // A runner-checked container placement the fixture runner also offers, configured for its agent.

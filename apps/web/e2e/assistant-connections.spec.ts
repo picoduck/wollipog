@@ -1,5 +1,6 @@
 import { test, expect, type Locator, type Page } from "@playwright/test";
 import { assistantUiServer } from "../../control-plane/test-support/assistant-ui-server.js";
+import { assistantConnectionsView, viewPath } from "../src/navigation.js";
 import { expectFullyInViewport, expectNoHorizontalOverflow, expectPageNoHorizontalOverflow } from "./layout-invariants.js";
 
 type Server = Awaited<ReturnType<typeof assistantUiServer>>;
@@ -76,7 +77,8 @@ async function checkLegibility(page: Page) {
       const errors: string[] = [];
       if (Number.parseFloat(style.fontSize) < 12) errors.push(label + " is below 12 CSS px");
       const control = element.closest('button, input, [role="menuitem"], .choice-row');
-      if (!control || control.matches(':disabled, [aria-disabled="true"], .is-disabled')) return errors;
+      if ((!control && !element.matches(".assistant-activity-table td:has(.status)")) ||
+          control?.matches(':disabled, [aria-disabled="true"], .is-disabled')) return errors;
       const backgrounds = [];
       for (let node: HTMLElement | null = element; node; node = node.parentElement) {
         backgrounds.unshift(getComputedStyle(node).backgroundColor);
@@ -92,6 +94,64 @@ async function checkLegibility(page: Page) {
     });
   });
   expect(failures).toEqual([]);
+}
+
+for (const width of [1100, 390]) {
+  test.describe(`campaign refusal activity at ${width}px`, () => {
+    test.use({ viewport: { width, height: width === 390 ? 844 : 800 }, hasTouch: width === 390, isMobile: width === 390 });
+    for (const theme of ["light", "dark"] as const) {
+      test(`shows the full refusal reason in ${theme}`, async ({ page }) => {
+        const server = await assistantUiServer();
+        try {
+          const owner = ownerFor(server);
+          const { connection } = server.db.assistantConnections.create(owner, "Studio Assistant", { operations: "all", projects: "all" });
+          const stressProject = server.db.createProject({
+            name: "International Workspace for Long-Running Assistant Work Across Multiple Local and Remote Machines",
+            scope: { organizationId: owner.organizationId, owner: { kind: "user", userId: owner.userId } },
+          });
+          const target = { kind: "project", id: stressProject.id, projectId: stressProject.id };
+          for (let index = 0; index < 24; index++) {
+            server.db.assistantConnections.record(connection, "project_list", target, "succeeded");
+          }
+          await page.emulateMedia({ colorScheme: theme });
+          await visit(page, server, theme, viewPath(assistantConnectionsView({ kind: "detail", id: connection.id })));
+          const table = page.getByRole("table", { name: "Connection Activity" });
+          const rows = table.locator("tbody tr");
+          const activity = page.getByRole("region", { name: "Recent Actions" });
+          const height = (row: Locator) => row.evaluate(element => element.getBoundingClientRect().height);
+          await expect(rows).toHaveCount(24);
+          const ordinaryHeight = await height(rows.first());
+
+          const typicalReason = "Live Child Limit is unset. Set Maximum Concurrent Children in Orchestrator settings.";
+          const longReason = "Cost Limit is 0 from the saved Full Control default. Set a finite, positive Cost Limit in the launch override or Campaign Cost Limit in Orchestrator settings. The Assistant cannot change these settings. Ask the owner to review them before retrying.";
+          server.db.assistantConnections.record(connection, "campaign_start", target, "refused", longReason);
+          server.db.assistantConnections.record(connection, "campaign_start", target, "refused", typicalReason);
+          await page.getByRole("button", { name: "Refresh", exact: true }).click();
+          await expect(rows).toHaveCount(26);
+          await expect(rows.nth(2).getByText("Succeeded", { exact: true })).toBeVisible();
+          expect(await height(rows.nth(2))).toBe(ordinaryHeight);
+          for (const [index, reason] of [typicalReason, longReason].entries()) {
+            const row = rows.nth(index);
+            await expect(row.getByRole("cell")).toHaveCount(4);
+            await expect(row.getByText("Campaign Start", { exact: true })).toBeVisible();
+            const outcome = row.getByRole("cell").filter({ hasText: reason });
+            await expect(outcome.getByText("Refused", { exact: true })).toBeVisible();
+            await expect(outcome.getByText(reason, { exact: true })).toBeVisible();
+            expect(await outcome.getByText(reason, { exact: true }).evaluate(element => {
+              const range = document.createRange();
+              range.selectNodeContents(element);
+              const bounds = element.parentElement!.getBoundingClientRect();
+              const lines = [...range.getClientRects()];
+              return lines.length > 1 && lines.every(line => line.right <= bounds.right && line.bottom <= bounds.bottom);
+            })).toBe(true);
+          }
+          await expectNoHorizontalOverflow(activity);
+          expect(await activity.evaluate(element => element.scrollHeight > element.clientHeight)).toBe(true);
+          await capture(page, theme, "refused", activity, "longreason-scrollw0px");
+        } finally { await server.close(); }
+      });
+    }
+  });
 }
 
 async function targetSize(target: Locator, minimum: number) {

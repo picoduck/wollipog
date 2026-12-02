@@ -3,11 +3,16 @@ import type { ControlPlaneDb } from "./db.js";
 import { PERSONAL_ORGANIZATION_ID, type HumanPrincipal } from "./identity.js";
 import type { OutboundEventsService } from "./outbound-events.js";
 
+function activityTarget(raw: string): { kind: string; id: string } | null {
+  let target: {kind?: unknown; id?: unknown};
+  try { target = JSON.parse(raw); } catch { return null; }
+  return target && typeof target.kind === "string" && typeof target.id === "string" ? { kind: target.kind, id: target.id } : null;
+}
+
 /** Resolve labels only under current owner access; never show malformed historical metadata. */
 export function assistantActivityTargetLabel(db: ControlPlaneDb, owner: HumanPrincipal, raw: string): string {
-  let target: {kind?: unknown; id?: unknown};
-  try { target = JSON.parse(raw); } catch { return "Target Unavailable"; }
-  if (!target || typeof target.kind !== "string" || typeof target.id !== "string") return "Target Unavailable";
+  const target = activityTarget(raw);
+  if (!target) return "Target Unavailable";
   if (target.kind === "control_plane") return target.id === db.instanceId() ? `Control Plane · ${db.assistantConnections.installationName()}` : "Control Plane (Unavailable)";
   if (target.kind === "session") return db.canAccessSession(owner, target.id) ? `Session · ${db.getSession(target.id)?.title ?? "Untitled Session"}` : "Session (Unavailable)";
   if (target.kind === "project") return db.canAccessProject(owner, target.id) ? `Project · ${db.getProject(target.id)?.name ?? "Unnamed Project"}` : "Project (Unavailable)";
@@ -50,8 +55,12 @@ export class AssistantConnectionManagement {
   }
   activity(owner: HumanPrincipal, id: string) {
     const connection = this.connection(owner, id, true);
-    return {activity: this.db.assistantConnections.activity(id).map(row => ({...row,
-      assistant: {id: connection.id, name: connection.name}, targetLabel: assistantActivityTargetLabel(this.db, owner, row.target_json)}))};
+    return {activity: this.db.assistantConnections.activity(id).map(({refusal_reason, ...row}) => {
+      const target = refusal_reason ? activityTarget(row.target_json) : null;
+      return {...row, assistant: {id: connection.id, name: connection.name},
+        targetLabel: assistantActivityTargetLabel(this.db, owner, row.target_json),
+        ...(refusal_reason && target?.kind === "project" && this.db.canAccessProject(owner, target.id) ? {refusalReason: refusal_reason} : {})};
+    })};
   }
   bindings(owner: HumanPrincipal, id: string) {
     this.connection(owner, id);

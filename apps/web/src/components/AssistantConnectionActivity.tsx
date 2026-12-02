@@ -45,7 +45,10 @@ export function AssistantConnectionActivity({ id }: { id: string }) {
               <tr key={index} role="row">
                 <td role="cell">{assistantOperationTitle(item.operation)}</td>
                 <td role="cell"><span className="assistant-activity-target" title={item.targetLabel}>{item.targetLabel}</span></td>
-                <td role="cell"><StatusBadge label={titleCaseLabel(item.outcome)} tone={item.outcome === "succeeded" ? "success" : item.outcome === "refused" ? "warning" : "danger"} /></td>
+                <td role="cell">
+                  <StatusBadge label={titleCaseLabel(item.outcome)} tone={item.outcome === "succeeded" ? "success" : item.outcome === "refused" ? "warning" : "danger"} />
+                  {item.refusalReason && <div>{item.refusalReason}</div>}
+                </td>
                 <td role="cell">
                   <time dateTime={new Date(item.created_at).toISOString()} title={new Date(item.created_at).toLocaleString()}>
                     {relativeTime(item.created_at)}

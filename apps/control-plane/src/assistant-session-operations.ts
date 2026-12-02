@@ -249,7 +249,9 @@ export function registerAssistantSessionOperations(operations: AssistantOperatio
       if (receipt.resourceId && db.getSession(receipt.resourceId)) {
         operations.authorize(ctx.connection.id, receipt.operation, sessionTarget({sessionId: receipt.resourceId}));
       }
-      return {receipt, recovery: receipt.status === "accepted" || receipt.status === "uncertain" ? "Inspect target and owner's command/lifecycle recovery paths. Do not repeat." : "Read resulting resource for current state."};
+      return {receipt, recovery: receipt.refusalReason ? "Address the refusal before submitting a new command ID."
+        : receipt.status === "accepted" || receipt.status === "uncertain" ? "Inspect target and owner's command/lifecycle recovery paths. Do not repeat."
+        : "Read resulting resource for current state."};
     }});
   return receipts;
 }

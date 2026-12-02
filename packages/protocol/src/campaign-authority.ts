@@ -238,10 +238,17 @@ function validIssueAuthority(value: NonNullable<CampaignAuthorityBoundary["issue
   return Boolean(value && Object.keys(value).every((key) => ["epics", "otherEpics", "relatedFollowUps", "maxIssues", "closureReasons"].includes(key)) &&
     Array.isArray(value.epics) && value.epics.length <= 100 && new Set(value.epics).size === value.epics.length &&
     value.epics.every((n) => Number.isSafeInteger(n) && n > 0) && (value.otherEpics === undefined || validOtherEpics(value.otherEpics, boundary)) &&
-    typeof value.relatedFollowUps === "boolean" &&
-    Number.isSafeInteger(value.maxIssues) && value.maxIssues > 0 && value.maxIssues <= 100 &&
-    Array.isArray(value.closureReasons) && new Set(value.closureReasons).size === value.closureReasons.length &&
-    value.closureReasons.every((reason) => ["completed", "not_planned"].includes(reason)));
+    campaignIssueLimitsError(value) === null);
+}
+
+/** Limit and follow-up settings, independently of the issue references admitted to the boundary. */
+export function campaignIssueLimitsError(value: NonNullable<CampaignAuthorityBoundary["issueAuthority"]>):
+  "relatedFollowUps" | "maxIssues" | "closureReasons" | null {
+  if (typeof value.relatedFollowUps !== "boolean") return "relatedFollowUps";
+  if (!Number.isSafeInteger(value.maxIssues) || value.maxIssues < 1 || value.maxIssues > 100) return "maxIssues";
+  if (!Array.isArray(value.closureReasons) || new Set(value.closureReasons).size !== value.closureReasons.length ||
+    !value.closureReasons.every((reason) => ["completed", "not_planned"].includes(reason))) return "closureReasons";
+  return null;
 }
 
 /** The Decision Model's screen of question or tool text that the deterministic floor left open

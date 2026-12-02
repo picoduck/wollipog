@@ -5,7 +5,7 @@ import {
 } from "@wollipog/protocol";
 import { AssistantCommandConfirmations } from "./assistant-command-confirmations.js";
 import { assistantRequestDigest, type AssistantCommandReceipts } from "./assistant-command-receipts.js";
-import { AssistantRefusal, assistantCallContext, type AssistantConnection, type AssistantOperations } from "./assistant-connections.js";
+import { AssistantAuditedRefusal, AssistantRefusal, assistantCallContext, type AssistantConnection, type AssistantOperations } from "./assistant-connections.js";
 import { campaignStartSchema } from "./assistant-management-schemas.js";
 import {
   ASSISTANT_CAMPAIGN_START, assistantCampaignLaunchId, type CampaignConfirmationPreview, type OwnerConfirmationBinding,
@@ -43,6 +43,7 @@ function parseArgs(value: unknown): CampaignArgs {
 
 const label = (value: string) => value.split("_").map(word =>
   word === "pr" || word === "ui" ? word.toUpperCase() : word.charAt(0).toUpperCase() + word.slice(1)).join(" ");
+const auditedRefusal = (reason: string) => new AssistantAuditedRefusal(reason, reason);
 const fact = (label: string, value: string): AssistantOwnerConfirmationDetail => ({ label, value });
 const harnessName = (driver: Parameters<typeof builtInAgentHarnessName>[0], id: string) =>
   `${builtInAgentHarnessName(driver) ?? driver} (${id})`;
@@ -87,13 +88,13 @@ export function registerAssistantCampaignStart(operations: AssistantOperations, 
     const location = locationFor(args);
     const runner = db.getRunner(location.runnerId);
     if (!runner || !db.canAccessRunner(owner, runner.runnerId) || !db.canAccessWorkspace(owner, runner.runnerId, location.workspaceId)) {
-      throw new AssistantRefusal("The owner cannot access this Location's Machine and workspace.");
+      throw auditedRefusal("The owner cannot access this Location's Machine and workspace.");
     }
     if (!runnerSupportsProtocol(runner.protocolVersion, "assistantCampaignLaunch")) {
-      throw new AssistantRefusal("This Location's runner does not support Assistant campaign launches. Upgrade it or start the campaign from New Session.");
+      throw auditedRefusal("This Location's runner does not support Assistant campaign launches. Upgrade it or start the campaign from New Session.");
     }
     const selectedChild = args.childAgentId === undefined ? undefined : runner.agents.find(agent => agent.id === args.childAgentId && agent.available);
-    if (args.childAgentId !== undefined && !selectedChild?.driver) throw new AssistantRefusal("Choose an available child agent on the selected Machine.");
+    if (args.childAgentId !== undefined && !selectedChild?.driver) throw auditedRefusal("Choose an available child agent on the selected Machine.");
     const placement = { runnerId: runner.runnerId, workspaceId: location.workspaceId, projectId: location.projectId, projectLocationId: location.id };
     const session = { agentId: args.agentId,
       config: { model: args.model, effort: args.effort },
@@ -118,13 +119,18 @@ export function registerAssistantCampaignStart(operations: AssistantOperations, 
         ...(args.issueNumbers ? { issueNumbers: args.issueNumbers } : {}),
         overrides: { session, ...(budgetOverride ? { budget: budgetOverride } : {}) },
       }, false);
-      if (!input) throw new AssistantRefusal("The Full Control launch settings are invalid.");
+      if (!input) throw auditedRefusal("The Full Control launch settings are invalid.");
       const prepared = await prepareFullControlLaunch(dependencies, owner, input, new AbortController().signal);
       if (!prepared.preflight) throw new AssistantRefusal(prepared.error);
       const { preflight } = prepared;
       const proposal = preflight.advanced.proposal;
       if (!preflight.ready || !proposal) {
-        throw new AssistantRefusal(preflight.summary.blockers.map(blocker => blocker.reason).join(" ") || "The Full Control launch is blocked.");
+        const reason = preflight.summary.blockers.map(blocker => blocker.reason).join(" ") || "The Full Control launch is blocked.";
+        if (prepared.limitRefusal) {
+          const ownerAction = "The Assistant cannot change these settings. Ask the owner to review them before retrying.";
+          throw new AssistantAuditedRefusal(`${reason} ${ownerAction}`, `${prepared.limitRefusal} ${ownerAction}`);
+        }
+        throw new AssistantRefusal(reason);
       }
       const { summary } = preflight;
       const finalBudget = summary.budget.costUsd !== null && summary.budget.toolCalls !== null
@@ -189,41 +195,63 @@ export function registerAssistantCampaignStart(operations: AssistantOperations, 
       const approvedId = assistantCallContext.getStore()?.ownerConfirmationId;
       if (confirmationId !== undefined && !approvedId) throw new AssistantRefusal("Only the owner can approve this campaign in Wollipog. Nothing ran.");
       const stored = approvedId ? store.command(approvedId) : null;
-      const target = resolveTarget(args);
-      const prior = receipts.get(context.connection.id, args.commandId);
+      const location = locationFor(args);
+      const target = { kind: "project", id: location.projectId, projectId: location.projectId };
       const argumentsDigest = assistantRequestDigest(args);
-      if (prior) {
+      const priorResult = () => {
+        const prior = receipts.get(context.connection.id, args.commandId);
+        if (!prior) return null;
         if (prior.operation !== ASSISTANT_CAMPAIGN_START || prior.argumentsDigest !== argumentsDigest) {
           throw new AssistantRefusal("This command ID already belongs to another request. Read command_get before retrying.");
         }
+        if (approvedId && prior.refusalReason) throw auditedRefusal(prior.refusalReason);
         return { recovery: "This campaign command was already reserved. Read command_get for its result." };
-      }
+      };
+      const prior = priorResult();
+      if (prior) return prior;
       const owner = await context.recheck();
       const revision = db.assistantConnections.get(context.connection.id)!.revision;
+      const receiptInput = { controlPlaneId: db.instanceId(), connectionId: context.connection.id, operationId: args.commandId,
+        operation: ASSISTANT_CAMPAIGN_START, argumentsDigest, grantRevision: revision, target };
+      const assertCurrentTarget = async () => {
+        await context.recheck();
+        const live = db.assistantConnections.get(context.connection.id)!;
+        if (live.revision !== revision || campaignLaunchDigest(locationFor(args)) !== campaignLaunchDigest(location)) {
+          throw new AssistantRefusal("The Location or Assistant grant changed. Ask for a new campaign confirmation.");
+        }
+        return live;
+      };
       // Preparation uses the ordinary Human launch validation. It never creates a session.
-      const proposed = await assistantCallContext.exit(() => prepare(args, owner, context.connection, stored?.campaign?.budgetOverride));
-      await context.recheck();
-      const live = db.assistantConnections.get(context.connection.id)!;
-      const currentLocation = locationFor(args);
-      if (revision !== live.revision || target.id !== currentLocation.projectId ||
-          campaignLaunchDigest(currentLocation) !== campaignLaunchDigest(proposed.location)) {
-        throw new AssistantRefusal("The Location or Assistant grant changed. Ask for a new campaign confirmation.");
+      let proposed: Awaited<ReturnType<typeof prepare>>;
+      let live: AssistantConnection;
+      try {
+        proposed = await assistantCallContext.exit(() => prepare(args, owner, context.connection, stored?.campaign?.budgetOverride));
+        live = await assertCurrentTarget();
+        const thread = db.assistantThreads.forConnection(live.id);
+        if (!thread) throw auditedRefusal("The Assistant thread is no longer active.");
+        const limitRefusal = sessions.assistantThreadLaunchLimitRefusal(thread);
+        if (limitRefusal) throw auditedRefusal(limitRefusal);
+        if (approvedId && args.mode === "full_control" && !proposed.preview.budget) {
+          throw auditedRefusal("The owner must set a campaign budget before starting it.");
+        }
+      } catch (error) {
+        if (!(error instanceof AssistantRefusal)) throw error;
+        await assertCurrentTarget();
+        const existing = priorResult();
+        if (existing) return existing;
+        const safeReason = error instanceof AssistantAuditedRefusal ? error.refusalReason
+          : "Campaign launch validation refused this command. Check the launch settings and Machine in Wollipog before retrying.";
+        receipts.refuse(receiptInput, safeReason);
+        throw new AssistantAuditedRefusal(error.message, safeReason);
       }
-      const thread = db.assistantThreads.forConnection(live.id);
-      if (!thread) throw new AssistantRefusal("The Assistant thread is no longer active.");
-      const limitRefusal = sessions.assistantThreadLaunchLimitRefusal(thread);
-      if (limitRefusal) throw new AssistantRefusal(limitRefusal);
+      const settledDuringPreparation = priorResult();
+      if (settledDuringPreparation) return settledDuringPreparation;
       const binding = bindingFor(live, args, proposed.digest);
       if (!approvedId) {
         return confirmations.preview(binding, { commandId: args.commandId, args, target,
           campaign: proposed.preview, targetLabel: proposed.locationLabel }, { operation: ASSISTANT_CAMPAIGN_START });
       }
-      if (args.mode === "full_control" && !proposed.preview.budget) {
-        throw new AssistantRefusal("The owner must set a campaign budget before starting it.");
-      }
-      const reserved = receipts.reserve({ controlPlaneId: db.instanceId(), connectionId: live.id, operationId: args.commandId,
-        operation: ASSISTANT_CAMPAIGN_START, argumentsDigest, grantRevision: live.revision, target },
-      () => confirmations.consume(String(confirmationId), binding));
+      const reserved = receipts.reserve(receiptInput, () => confirmations.consume(String(confirmationId), binding));
       if (!reserved.created) return { receipt: reserved.receipt };
       // Only this branch runs outside the thread's budget context, after the exact approval and
       // receipt were consumed atomically. The committed root has no parent in the thread tree.
