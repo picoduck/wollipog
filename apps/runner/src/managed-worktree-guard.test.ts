@@ -1399,6 +1399,39 @@ test("a ${...} the tokenizer cannot parse is refused as a documented residual, n
 
 const REFUSED_IN_1696 = new URL("./fixtures/guard-refusals-1632/", import.meta.url);
 
+test("quoted cat and tee heredocs copy substitution-like Markdown literally (Refs #5045)", (t) => {
+  const { project, directory } = guardLayout(t);
+  const reproduction = "Call \"`refund(x)`\" first.";
+  const body = `${reproduction}\nThen write "$(value(x))" and 'quotes'.`;
+  const judge = (command: string) => commandTargetsGuardState(command, project, directory);
+
+  assert.equal(judge(`cat > /tmp/t.md <<'EOF'\n${reproduction}\nEOF`), null);
+  const copies = [
+    ["cat > /tmp/t.md <<'EOF'", "EOF"],
+    ['cat > /tmp/t.md <<"EOF"', "EOF"],
+    ["cat >/tmp/t.md  << 'EOF'", "EOF"],
+    ['cat <<"EOF" > out.md', "EOF"],
+    ['tee out.md <<"EOF"', "EOF"],
+    ['tee -a <<-"EOF" out.md', "\tEOF"],
+  ] as const;
+  for (const [header, terminator] of copies) {
+    assert.equal(judge(`${header}\n${body}\n${terminator}\n`), null, header);
+  }
+
+  const target = "../.wollipog-data/hooks/fixture.txt";
+  for (const quote of ["'", '"']) {
+    for (const prefix of ["cat >", "tee"]) {
+      const header = `${prefix} ${target} <<${quote}EOF${quote}`;
+      assert.equal(judge(`${header}\n${body}\nEOF`), GUARD_STATE_REFUSAL, header);
+    }
+  }
+  for (const header of ["cat > out.md <<EOF", "tee out.md <<EOF"]) {
+    assert.match(judge(`${header}\n${body}\nEOF`) ?? "", /a quoted command substitution cannot be inspected/u);
+  }
+  assert.equal(judge(`tee "$( : ${target} )" <<"EOF"\nplain text\nEOF`), GUARD_STATE_REFUSAL);
+  assert.equal(judge(`cat > out.md <<"EOF"\n${body}\nEOF\necho "$( : ${target} )"`), GUARD_STATE_REFUSAL);
+});
+
 test("quoted command substitutions are checked for guard-state operands", async (t) => {
   const { project, directory } = guardLayout(t);
   const relative = "../.wollipog-data/hooks/fixture.txt";
