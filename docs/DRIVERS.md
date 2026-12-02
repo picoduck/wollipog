@@ -1643,10 +1643,10 @@ setup (§4.2), and `apps/runner/src/acp-compatibility.ts` holds the only agent-s
   sign-in and session therefore share one executable, one HOME and one OS-keyring sign-in.
   Worktree, execution-isolation and admission checks are the shared ACP launch's. The one
   provider-home difference: a managed Linux worktree forces bwrap even under `provider` isolation,
-  and normally asks bwrap to keep the provider's own state writable, which no ACP agent can name.
-  An Antigravity launch runs there with HOME read-only and a private temporary mount at
-  `~/.gemini/antigravity-cli/bin` for its generated `agentapi` shell helper (#4896). Its credentials,
-  settings, and conversations stay read-only. Every other ACP agent keeps the refusal. Find Sessions
+  and asks bwrap to keep the provider's own state writable. Antigravity's compatibility profile
+  names `~/.gemini/antigravity-cli`, which stays writable alongside the shared build caches while
+  the rest of HOME stays read-only. A private temporary mount at `~/.gemini/antigravity-cli/bin`
+  holds its generated `agentapi` shell helper (#4896). Every other ACP agent keeps the refusal. Find Sessions
   and adoption never probe the setup-derived row, since they spawn adapters without its context or profile.
 - **Compatibility profile.** The ACP client withholds, for Antigravity only: every advertised auth
   method (they include an API key and Agent Platform ADC, which would change the account or billing;
@@ -1786,9 +1786,12 @@ setup (§4.2), and `apps/runner/src/acp-compatibility.ts` holds the only agent-s
   file operations confined to the selected worktree and direct local commands such as `git status`,
   `git add`, and `git commit -m "message"`. Ordinary Git hooks and filters run under the same
   runner isolation. Branch switching and stash writes still ask because branches and the stash are
-  shared across linked worktrees. Remote Git operations, compound shell commands, config overrides,
-  unknown tool inputs, and requests that only offer a lasting grant also ask. The runner never retries a
-  failed command and keeps the same filesystem and network boundary.
+  shared across linked worktrees. The fallback also allows contained read-only commands piped to
+  stdin-only filters, such as `rg -n 'name\(' notes.txt | head -n 20`. Quoted `rg` and `grep`
+  search patterns can include backslashes that the shell passes through literally. Git commands
+  stay standalone. Remote Git operations, command chains, redirections, config overrides, unknown
+  tool inputs, and requests that only offer a lasting grant still require approval. The runner
+  never retries a failed command and keeps the same filesystem and network boundary.
   **Full Permissions Mode** is Wollipog's own live mode, listed after agy's modes for every
   non-Orchestrator session, as T3 Code runs Antigravity full access: agy stays in its `default`
   mode and the runner answers each `session/request_permission` with its allow option. It needs

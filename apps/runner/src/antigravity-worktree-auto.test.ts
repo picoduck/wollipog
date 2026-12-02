@@ -48,6 +48,49 @@ test("Antigravity worktree Auto allows literal local commands and keeps other re
   assert.equal(allows("git status", root, { workingDirectory: "/etc" }), false, "unknown input fields fail closed");
 });
 
+test("Antigravity worktree Auto allows contained read-only pipelines and literal search escapes", {
+  skip: process.platform !== "linux",
+}, (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "wollipog-antigravity-pipeline-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const path of ["notes.txt", String.raw`back\slash.txt`, "=sh"]) writeFileSync(join(root, path), "name(");
+  symlinkSync(dirname(root), join(root, "outside"), "dir");
+  const allows = (CommandLine: string, Cwd = root) => antigravityWorktreeAutoAllows(root, {
+    name: "run_command", kind: "execute", rawInput: { CommandLine, Cwd },
+  });
+  const search = 'rg -n "name|fixture" notes.txt';
+  for (const command of [
+    `${search} | head -n 20`, `${search} | wc -l`, `${search}|wc -l`,
+    `${search} | tail -n 5 | grep -F name | wc -l`,
+    `cat notes.txt | tr a-z A-Z | awk '{print $1}'`,
+    String.raw`rg -n 'name\(' notes.txt`, String.raw`rg -n "name\(" notes.txt`,
+    String.raw`rg -n "fixture|name\(" notes.txt | head -n 40`,
+    String.raw`grep -n -- 'name\(' notes.txt`, String.raw`grep -n 'name\\' notes.txt`,
+    String.raw`grep -n 'name\$' notes.txt`, String.raw`grep -n "name\!" notes.txt`,
+  ]) assert.equal(allows(command), true, command);
+
+  for (const suffix of [
+    "| head -n 20 notes.txt", "| grep -f notes.txt", "| tee notes.txt", "| tail -f",
+    "| awk '{system(\"pwd\")}'", "| awk \"{print $1}\"", "| cat", "| wc -l |",
+    "| | wc -l", "|& head -n 20", "; pwd", "&& pwd", "|| pwd", "&", "> /dev/null",
+    "| wc -l > notes.txt", "| grep $PATTERN", "| grep $(pwd)", "| grep `pwd`",
+    "| head -n 20 # comment", "| (wc -l)", "| wc -l \n",
+  ]) assert.equal(allows(`${search} ${suffix}`), false, suffix);
+  for (const command of [
+    "echo name | wc -l", "git add notes.txt | wc -l", "git commit -m note | head -n 20",
+    "cat ../notes.txt | wc -l", "rg name /etc/passwd | wc -l", "rg name outside/file | wc -l",
+    "rg name =sh | wc -l", "| wc -l", "(rg name notes.txt) | wc -l",
+    'rg "name"notes.txt | wc -l', "rg name notes.* | wc -l",
+    String.raw`rg "name\$" notes.txt`, 'rg "name\\`" notes.txt',
+    String.raw`rg "name\"" notes.txt`, String.raw`rg "name\\" notes.txt`,
+    'rg "name\\\n(" notes.txt', String.raw`rg name\( notes.txt`,
+    String.raw`rg name 'back\slash.txt'`, String.raw`rg name "back\slash.txt" | wc -l`,
+    String.raw`rg --files 'back\slash.txt'`, String.raw`rg '-\n' name notes.txt`,
+    String.raw`cat 'back\slash.txt'`, String.raw`git commit -m 'name\('`,
+  ]) assert.equal(allows(command), false, command);
+  assert.equal(allows(`${search} | wc -l`, dirname(root)), false);
+});
+
 test("Antigravity worktree Auto checks tool identity and the physical location of every file", {
   skip: process.platform !== "linux",
 }, (t) => {

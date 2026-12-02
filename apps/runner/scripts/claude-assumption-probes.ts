@@ -19,7 +19,7 @@ import { deflateSync, crc32 } from "node:zlib";
 import { capabilitiesFor } from "../src/catalog.js";
 import { claudeProjectPathKey } from "../src/claude-background-work.js";
 import { CLAUDE_MEDIA_REVIEWER_CLI_VERSION, CLAUDE_MEDIA_REVIEWER_ENV, CLAUDE_MEDIA_REVIEWER_REQUIRED_FLAGS, CLAUDE_MEDIA_REVIEWER_TOOLS, ClaudeMediaReviewerStream,
-  claudeMediaReviewerArgs } from "../src/claude-media-reviewer.js";
+  claudeMediaReviewerArgs, claudeMediaReviewerPreInitNotice } from "../src/claude-media-reviewer.js";
 import { CLAUDE_CONTROL_CONTRACT_MIN_VERSION, CLAUDE_IMAGE_TOOL_RESULT_MIN_VERSION, CLAUDE_STEERING_MIN_VERSION,
   claudeCapabilitiesFromProbe, claudeVersionAtLeast, probeClaudeCode } from "../src/discovery/claude-code.js";
 import type { ExecResult } from "../src/discovery/resolve.js";
@@ -63,10 +63,12 @@ interface Context extends SilenceLedger {
   scratch: string;
 }
 
-const statuses: ProbeStatus[] = [];
-function emit(assumption: string, status: ProbeStatus, observed: string, documentation: string): void {
+type ReviewerProbeStatus = ProbeStatus | "optional drift";
+const statuses: ReviewerProbeStatus[] = [];
+function emit(assumption: string, status: ReviewerProbeStatus, observed: string, documentation: string): void {
   statuses.push(status);
-  probeResult(assumption, status, observed, documentation);
+  if (status === "optional drift") console.log(JSON.stringify({ event: "claude_assumption", assumption, status, observed, documentation, optional: true }));
+  else probeResult(assumption, status, observed, documentation);
 }
 
 /** Run one case; a thrown AssumptionChanged reports "changed", anything else "could not run". */
@@ -709,6 +711,40 @@ export const REVIEWER_PIN = CLAUDE_MEDIA_REVIEWER_CLI_VERSION;
  * release that emits anything else first is reported as changed (see docs/claude-assumption-probes.md). */
 export const REVIEWER_PIN_PRE_INIT_EVENTS: readonly string[] = ["system/ui_invalidate"];
 
+/** Probe-only disposition for #5023. Production continues to refuse this six-field notice.
+ * Recognize only the measured release and shape, then independently verify the rest of the
+ * contract with only written_at removed. Unknown fields, ordering and session changes still fail. */
+export function reviewerStreamDisposition(version: string, events: Record<string, unknown>[]): string | null {
+  const initIndex = events.findIndex(e => e.type === "system" && e.subtype === "init");
+  if (initIndex < 0) throw new CouldNotRun("no startup init event");
+  expect(events[initIndex]!.claude_code_version === version, "init reports another CLI version");
+  const check = (values: Record<string, unknown>[]) => {
+    const stream = new ClaudeMediaReviewerStream({ model: MODEL });
+    for (const event of values) {
+      const checked = event.type === "system" && event.subtype === "init" ? { ...event, claude_code_version: REVIEWER_PIN } : event;
+      const refusal = stream.push(JSON.stringify(checked) + "\n");
+      if (refusal) return { stream, refusal };
+    }
+    return { stream, refusal: null };
+  };
+  const original = check(events);
+  let checked = original;
+  let disposition: string | null = null;
+  const first = events[0]!;
+  const { written_at, ...notice } = first;
+  if (original.refusal === "first provider event is not its startup init" && version === "2.1.333" && initIndex === 1 &&
+      typeof written_at === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u.test(written_at) &&
+      Number.isFinite(Date.parse(written_at)) && claudeMediaReviewerPreInitNotice(notice)) {
+    checked = check([notice, ...events.slice(1)]);
+    disposition = "Known 2.1.333 change (#5023): pre-init system/ui_invalidate adds written_at (ISO timestamp); production intentionally refuses it. With only written_at removed, startup, session binding, scoped tool use and priced usage match. Keep reviewer pin 2.1.296.";
+  }
+  expect(!checked.refusal, `production reviewer stream refused: ${checked.refusal}`);
+  const result = checked.stream.result;
+  expect(result.initialized && result.toolCalls === 1, `scoped tool calls seen: ${result.toolCalls}`);
+  expect(result.priced && result.turns === 1, "the final result was not priced the way the reviewer requires");
+  return disposition;
+}
+
 async function probeReviewer(context: Context): Promise<void> {
   const help = await tracedExec(context, ["--help"]);
   // The media reviewer refuses every release but the pin. A release below it is never a candidate to move
@@ -760,24 +796,16 @@ async function probeReviewer(context: Context): Promise<void> {
     return `pre-init events: ${before.join(", ") || "none"} (same as ${REVIEWER_PIN})`;
   });
 
-  await compare("media reviewer init, scoped tool use and priced usage pass the production stream checks", "apps/runner/src/claude-media-reviewer.ts", async () => {
-    const events = reviewerWindow().run.events;
-    const initIndex = events.findIndex((e) => e.type === "system" && e.subtype === "init");
-    if (initIndex < 0) throw new CouldNotRun("no startup init event");
-    expect(events[initIndex]!.claude_code_version === context.version, `init reports ${String(events[initIndex]!.claude_code_version)}, not ${context.version}`);
-    // The whole stream, pre-init events included, goes to the production parser. One deliberate
-    // substitution: the version equality, which is the pin itself, is checked as the pin.
-    const stream = new ClaudeMediaReviewerStream({ model: MODEL });
-    let refusal: string | null = null;
-    for (const event of events) {
-      const checked = event.type === "system" && event.subtype === "init" ? { ...event, claude_code_version: REVIEWER_PIN } : event;
-      refusal ??= stream.push(JSON.stringify(checked) + "\n");
-    }
-    expect(!refusal, `production reviewer stream refused: ${refusal}`);
-    expect(stream.result.initialized && stream.result.toolCalls === 1, `scoped tool calls seen: ${stream.result.toolCalls}`);
-    expect(stream.result.priced && stream.result.turns === 1, "the final result was not priced the way the reviewer requires");
-    return `init accepted; 1 scoped tool call; priced result (USD ${stream.result.costUsd})`;
-  });
+  const streamAssumption = "media reviewer init, scoped tool use and priced usage pass the production stream checks";
+  const streamDocumentation = "docs/claude-assumption-probes.md#reviewer-pin";
+  try {
+    const disposition = reviewerStreamDisposition(context.version, reviewerWindow().run.events);
+    if (disposition) emit(streamAssumption, "optional drift", disposition, streamDocumentation);
+    else await compare(streamAssumption, streamDocumentation, async () => "init accepted; 1 scoped tool call; priced result");
+  } catch (error) {
+    // Preserve the below-pin observation policy, including unavailable failures.
+    await compare(streamAssumption, streamDocumentation, async () => { throw error; });
+  }
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -294,6 +294,14 @@ export function SkillsView({ route = { name: "skills" } }: { route?: SkillsRoute
     }
   };
 
+  const refreshAfterDirectAssignmentChange = async (skillId: string) => {
+    // The library supplies recommendation counts and Recently Changed. Detail refreshes only
+    // if the affected skill is still selected, before re-reading the machines' deployment status.
+    await refreshList();
+    await refreshDetail(skillId);
+    await refreshMachines();
+  };
+
   const createSkill = async (input: { name: string; description: string; files: SkillFile[] }) => {
     await mutate(async () => {
       const created = skillFromPayload(await api.createSkill({
@@ -319,12 +327,7 @@ export function SkillsView({ route = { name: "skills" } }: { route?: SkillsRoute
     await mutate(async () => {
       await api.createSkillAssignment({ skillId, ...input });
       setDialog(null);
-    }, async () => {
-      // The list's assignment counts decide which built-in skills are still recommended.
-      await refreshList();
-      await refreshDetail(skillId);
-      await refreshMachines();
-    });
+    }, () => refreshAfterDirectAssignmentChange(skillId));
   };
 
   /** One-step assignment of a recommended built-in skill to every supported agent, from its detail
@@ -388,12 +391,7 @@ export function SkillsView({ route = { name: "skills" } }: { route?: SkillsRoute
       await mutate(async () => {
         await api.updateSkillAssignment(assignmentId, patch);
         saved = true;
-      }, async () => {
-        // The library's lastAssignmentChangedAt feeds Recently Changed.
-        await refreshList();
-        await refreshDetail(skillId);
-        await refreshMachines();
-      });
+      }, () => refreshAfterDirectAssignmentChange(skillId));
       return saved;
     });
 
@@ -405,11 +403,7 @@ export function SkillsView({ route = { name: "skills" } }: { route?: SkillsRoute
       tone: "danger",
     });
     if (!confirmed) return;
-    await mutate(() => api.deleteSkillAssignment(assignmentId), async () => {
-      await refreshList();
-      await refreshDetail(skillId);
-      await refreshMachines();
-    });
+    await mutate(() => api.deleteSkillAssignment(assignmentId), () => refreshAfterDirectAssignmentChange(skillId));
   };
 
   /** One atomic change to the rule behind a deployment error. A control plane that predates
@@ -421,11 +415,7 @@ export function SkillsView({ route = { name: "skills" } }: { route?: SkillsRoute
       if (patch.agentSelector && JSON.stringify(updated?.agentSelector) !== JSON.stringify(patch.agentSelector)) {
         throw new Error("This Wollipog server can't change which agents an assignment covers yet, so nothing changed. Update Wollipog, then try again.");
       }
-    }, async () => {
-      await refreshList();
-      await refreshDetail(skillId);
-      await refreshMachines();
-    });
+    }, () => refreshAfterDirectAssignmentChange(skillId));
   };
 
   const deleteSkill = async (skill: SkillSummary) => {

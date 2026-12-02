@@ -32,7 +32,8 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 
 
     await open("worktree-auto");
     const notice = page.locator(".notice").filter({ hasText: "Worktree Auto Mode" });
-    await expect(notice.getByText(/remote Git operations and compound shell commands, still need approval/)).toBeInViewport();
+    await expect(notice.getByText(/certain read-only pipelines inside this worktree/)).toBeInViewport();
+    await expect(notice.getByText(/remote Git operations, command chains, and redirections, still need approval/)).toBeInViewport();
     await expectNoHorizontalOverflow(notice, "Worktree Auto Mode notice");
     await expect(page.getByRole("button", { name: "Copy Command" })).toHaveCount(0);
     await revealComposerControls();
