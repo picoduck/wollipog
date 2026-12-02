@@ -578,6 +578,8 @@ export class ClaudeCodeDriver implements Driver {
   /** Tasks this driver ended (#1778). Their task files never get a completion marker, so a receipt
    * read would otherwise report them as unfinished again. */
   private readonly endedBackgroundTaskIds = new Set<string>();
+  /** Terminal reports received before an Agent launch result supplies the missing tool-use id. */
+  private readonly unaliasedAgentTerminals = new Map<string, DriverBackgroundTerminalJob>();
   /** Tasks the runner asked Claude to stop (#1780), by task id. The provider's own `killed` or
    * `stopped` report for one of them is the proof that it ended. */
   private readonly stoppingBackgroundTasks = new Map<string, PendingBackgroundTaskStop>();
@@ -1239,6 +1241,7 @@ export class ClaudeCodeDriver implements Driver {
     this.turnAnonymousShownOverflow = false;
     this.turnErrorText = null;
     this.turnFailureCategory = null;
+    this.unaliasedAgentTerminals.clear();
   }
 
   async steer({ submissionId, text, images = [], deadlineAt, onLateAccepted }: DriverSteerInput): Promise<DriverSteerResult> {
@@ -1976,7 +1979,7 @@ export class ClaudeCodeDriver implements Driver {
           undefined,
           true,
           true,
-          undefined,
+          msg.task_type === "local_agent" ? "agent" : undefined,
           this.activeProviderTurnId(),
         );
       } else if (msg.subtype === "task_updated" && taskId) {
@@ -2020,12 +2023,14 @@ export class ClaudeCodeDriver implements Driver {
         const stopTarget = taskStopTarget(name, input);
         if (stopTarget) this.modelTaskStops.set(block.id, { taskId: stopTarget, turnId: this.activeProviderTurnId() });
         if (!isBackgroundCapableLaunch(name, input)) continue;
-        // Replayed Monitor launches must not replace their provider identity or revive expiry.
-        if (name === "Monitor") {
+        const launchType = backgroundLaunchType(name);
+        // A Monitor or Agent start can arrive before its tool-use frame. Keep the real id
+        // and terminal-evidence requirement when the frame arrives or is replayed.
+        if (launchType === "monitor" || launchType === "agent") {
           if (this.endedBackgroundTaskIds.has(`tool:${block.id}`)) continue;
           const known = [...this.pendingBackgroundTasks.values()].find(task => task.toolUseId === block.id);
           if (known) {
-            this.recordPendingTask(known.id, block.id, undefined, undefined, true, "monitor");
+            this.recordPendingTask(known.id, block.id, undefined, undefined, true, launchType);
             continue;
           }
         }
@@ -2037,7 +2042,7 @@ export class ClaudeCodeDriver implements Driver {
           undefined,
           false,
           true,
-          backgroundLaunchType(name),
+          launchType,
           this.activeProviderTurnId(),
         );
       }
@@ -2063,7 +2068,10 @@ export class ClaudeCodeDriver implements Driver {
           this.recordPendingTask(monitorTaskId, block.tool_use_id, undefined, true, true, "monitor");
           continue;
         }
-        this.reconcileBackgroundToolResult(block.tool_use_id, block.content, block.is_error === true);
+        this.reconcileBackgroundToolResult(
+          block.tool_use_id, block.content, block.is_error === true,
+          blocks.length === 1 ? msg.tool_use_result : undefined,
+        );
       }
     }
   }
@@ -2097,10 +2105,12 @@ export class ClaudeCodeDriver implements Driver {
     // its trailing `stopped` notification, or an async-launch tool result that trails a stop made
     // while the task was being launched.
     if (this.endedBackgroundTaskIds.has(id)) return;
+    this.unaliasedAgentTerminals.delete(id);
     const fallback = toolUseId
       ? [...this.pendingBackgroundTasks.values()].find((task) => task.toolUseId === toolUseId)
       : undefined;
     const existing = this.pendingBackgroundTasks.get(id);
+    const launchTurnId = existing?.parentPersistentTurnId ?? fallback?.parentPersistentTurnId ?? parentPersistentTurnId;
     const task: PendingBackgroundTask = {
       id,
       startedAt: existing?.startedAt ?? fallback?.startedAt ?? this.deps.now(),
@@ -2109,16 +2119,15 @@ export class ClaudeCodeDriver implements Driver {
       ...(outputFile ? { outputFile } : existing?.outputFile ? { outputFile: existing.outputFile } :
         fallback?.outputFile ? { outputFile: fallback.outputFile } : {}),
       launchType: launchType ?? existing?.launchType ?? fallback?.launchType ?? "unknown",
-      ...((parentPersistentTurnId ?? existing?.parentPersistentTurnId ?? fallback?.parentPersistentTurnId) != null
-        ? { parentPersistentTurnId: parentPersistentTurnId ?? existing?.parentPersistentTurnId ?? fallback?.parentPersistentTurnId }
-        : {}),
+      ...(launchTurnId != null ? { parentPersistentTurnId: launchTurnId } : {}),
       ...((requiresTerminalEvidence ?? existing?.requiresTerminalEvidence ?? fallback?.requiresTerminalEvidence) != null
         ? { requiresTerminalEvidence: requiresTerminalEvidence ?? existing?.requiresTerminalEvidence ?? fallback?.requiresTerminalEvidence }
         : {}),
     };
     const newlyObserved = observed && this.unverifiedBackgroundTaskIds.delete(id);
     if (fallback && fallback.id !== id) this.pendingBackgroundTasks.delete(fallback.id);
-    const changed = newlyObserved || !existing || existing.toolUseId !== task.toolUseId || existing.outputFile !== task.outputFile;
+    const changed = newlyObserved || !existing || existing.toolUseId !== task.toolUseId ||
+      existing.outputFile !== task.outputFile || existing.launchType !== task.launchType;
     if (!observed) this.unverifiedBackgroundTaskIds.add(id);
     this.pendingBackgroundTasks.set(id, task);
     if (changed || (fallback != null && fallback.id !== id)) this.pendingWorkChanged();
@@ -2212,7 +2221,29 @@ export class ClaudeCodeDriver implements Driver {
     this.endedBackgroundTaskIds.add(id);
   }
 
-  private reconcileBackgroundToolResult(toolUseId: string, content: Json, isError: boolean): void {
+  private reconcileBackgroundToolResult(toolUseId: string, content: Json, isError: boolean, providerResult: Json): void {
+    const provisional = [...this.pendingBackgroundTasks.values()].find((task) => task.toolUseId === toolUseId);
+    if (provisional?.launchType === "agent" && !isError) {
+      // Claude sends the Agent launch receipt beside the model-facing prose. Only a result
+      // correlated to one known Agent/Task call can supply this job's identity.
+      const launch = structuredToolResult(providerResult);
+      const id = firstString(launch, ["agentId", "taskId"]);
+      if (id && (launch?.status === "async_launched" || launch?.status === "remote_launched")) {
+        const terminal = this.unaliasedAgentTerminals.get(id);
+        if (terminal && provisional.id === `tool:${toolUseId}` && terminal.terminalAt >= provisional.startedAt) {
+          // Publish the alias with the existing terminal receipt so the durable ledger can
+          // replace the placeholder without registering a new running job.
+          this.unaliasedAgentTerminals.delete(id);
+          this.pendingBackgroundTasks.delete(provisional.id);
+          this.pendingWorkChanged([{ ...terminal, toolUseId, launchType: "agent" }]);
+        } else if (this.endedBackgroundTaskIds.has(id)) {
+          this.completePendingTask(provisional.id, toolUseId);
+        } else {
+          this.recordPendingTask(id, toolUseId, firstString(launch, ["outputFile"]), true, true, "agent");
+        }
+        return;
+      }
+    }
     const result = structuredToolResult(content);
     const status = typeof result?.status === "string" ? result.status.toLowerCase() : null;
     const taskId = firstString(result, ["taskId", "task_id", "backgroundTaskId"]);
@@ -2222,7 +2253,6 @@ export class ClaudeCodeDriver implements Driver {
       this.recordPendingTask(taskId, toolUseId, outputFile, true);
       return;
     }
-    const provisional = [...this.pendingBackgroundTasks.values()].find((task) => task.toolUseId === toolUseId);
     if (isError || status === "completed" || status === "failed" || status === "killed" ||
         provisional?.requiresTerminalEvidence !== true) {
       this.completePendingTask(
@@ -2272,6 +2302,15 @@ export class ClaudeCodeDriver implements Driver {
   }
 
   private pendingWorkChanged(terminalJobs: DriverBackgroundTerminalJob[] = []): void {
+    if (this.activeProviderTurnId() !== undefined && terminalJobs.length > 0 &&
+        [...this.pendingBackgroundTasks.values()].some(task =>
+          task.launchType === "agent" && task.id === `tool:${task.toolUseId}`)) {
+      for (const job of terminalJobs) {
+        if (!job.toolUseId && (job.launchType === "agent" || job.launchType === "unknown")) {
+          this.unaliasedAgentTerminals.set(job.id, job);
+        }
+      }
+    }
     this.clearIdleTimer();
     if (this.pendingBackgroundTasks.size === 0) {
       this.pendingCeilingReached = false;

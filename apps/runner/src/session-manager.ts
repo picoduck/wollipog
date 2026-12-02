@@ -24533,16 +24533,29 @@ export class SessionManager {
       // A job whose conversation a Restart replaced has no task notification left to consume
       // (#1779). Its continuation names every job that restart ended, and each finished job's output.
       const restarted = selected.some((job) => job.restartedAt !== undefined);
-      // A sibling Wollipog ended belongs to the same barrier but has no result of its own. Name it,
-      // or the provider may keep waiting for a job that no longer exists (#1778).
+      // Name siblings that finished in the launching turn or were ended by Wollipog (#1778).
       const parents = new Set(selected.map((job) => job.parentTurnId));
-      const endedSiblings = (meta.backgroundJobs ?? []).filter((job) => !jobIds.includes(job.id) &&
-        job.endedBy && !job.assistantResultPersistedAt && (restarted
-          ? job.endedBy.reason === "session_restart"
-          : parents.has(job.parentTurnId)));
-      // Every selected result is named (the selection is already bounded), and the jobs Wollipog
-      // ended get their own bound, so a full selection cannot crowd them out.
-      const resultSummary = [...selected, ...endedSiblings.slice(0, MAX_CONTINUATION_JOBS)]
+      const continuationId = selected[0]!.continuationId!;
+      const endedSiblings = (meta.backgroundJobs ?? []).filter((job) => {
+        if (jobIds.includes(job.id)) return false;
+        if (restarted) return job.endedBy?.reason === "session_restart" && !job.assistantResultPersistedAt;
+        if (!parents.has(job.parentTurnId)) return false;
+        if (job.endedBy && !job.assistantResultPersistedAt) return true;
+        return job.terminalInParentTurn === true &&
+          (job.terminalSummaryContinuationId === undefined || job.terminalSummaryContinuationId === continuationId);
+      }).slice(0, MAX_CONTINUATION_JOBS);
+      const newlyNamed = new Set(endedSiblings
+        .filter(job => job.terminalInParentTurn && job.terminalSummaryContinuationId === undefined)
+        .map(job => job.id));
+      if (newlyNamed.size > 0) {
+        // Pin these records to the first continuation that names them, including its retries.
+        const current = this.store.readMeta(sessionId) ?? meta;
+        this.store.patchMeta(sessionId, {
+          backgroundJobs: current.backgroundJobs?.map(job =>
+            newlyNamed.has(job.id) ? { ...job, terminalSummaryContinuationId: continuationId } : job),
+        });
+      }
+      const resultSummary = [...selected, ...endedSiblings]
         .filter((job) => job.terminalStatus && job.terminalObservedAt).map((job) => ({
         id: job.id,
         launchType: job.launchType,
@@ -24917,7 +24930,14 @@ export class SessionManager {
       if ((job.parentTurnId !== parentTurnId && job.parentTurnId !== "unknown") || !job.terminalObservedAt ||
           job.continuationRequired || job.assistantResultPersistedAt) return job;
       changed = true;
-      return { ...job, assistantResultPersistedAt: persistedAt };
+      return {
+        ...job,
+        assistantResultPersistedAt: persistedAt,
+        // A tool-use placeholder without a provider task id never launched a background job.
+        ...(job.parentTurnId === parentTurnId && job.id !== `tool:${job.toolUseId}`
+          ? { terminalInParentTurn: true as const }
+          : {}),
+      };
     });
     if (changed) this.store.patchMeta(sessionId, { backgroundJobs });
   }

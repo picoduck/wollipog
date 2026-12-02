@@ -492,6 +492,72 @@ test("an unconfirmed stop reconciles a forgotten job's terminal receipt after it
   } finally { h.driver.dispose({ forceImmediate: true }); }
 });
 
+for (const outcome of ["completed", "runner stop"] as const) {
+  test(`a late Agent receipt correlates the task that ended by ${outcome}`, async () => {
+    const h = harness();
+    try {
+      const turn = h.driver.prompt("launch an agent");
+      await nextTask();
+      const child = h.spawned[0];
+      frame(child, { type: "assistant", message: { content: [
+        { type: "tool_use", id: "toolu_agent", name: "Agent", input: { run_in_background: true } },
+      ] } });
+      frame(child, { type: "system", subtype: "task_started", task_id: "agent", task_type: "local_agent" });
+      if (outcome === "runner stop") {
+        const stop = h.driver.stopBackgroundJob("agent");
+        await nextTask();
+        frame(child, { type: "system", subtype: "task_updated", task_id: "agent", patch: { status: "killed" } });
+        controlResponse(child, stopRequest(h, "agent").request_id);
+        assert.equal((await stop).status, "stopped");
+      } else {
+        frame(child, { type: "system", subtype: "task_notification", task_id: "agent", status: "completed" });
+      }
+      assert.deepEqual(h.background.at(-1)?.pendingTaskIds, ["tool:toolu_agent"]);
+      frame(child, { type: "user", message: { content: [{
+        type: "tool_result", tool_use_id: "toolu_agent", content: "Async agent launched successfully.",
+      }] }, tool_use_result: { status: "async_launched", agentId: "agent" } });
+      assert.deepEqual(h.background.at(-1)?.pendingTaskIds, []);
+      const terminal = h.background.at(-1)?.terminalJobs?.[0];
+      assert.equal(terminal?.id, "agent");
+      assert.equal(terminal?.toolUseId, "toolu_agent");
+      assert.equal(terminal?.status, outcome === "runner stop" ? "killed" : "completed");
+      frame(child, { type: "result", subtype: "success" });
+      assert.equal(await turn, "end_turn");
+    } finally { h.driver.dispose({ forceImmediate: true }); }
+  });
+}
+
+test("an Agent tool-use frame and later-turn progress keep the provider id and launching turn", async () => {
+  const h = harness();
+  try {
+    const turn = h.driver.prompt("launch an agent");
+    await nextTask();
+    const child = h.spawned[0];
+    frame(child, { type: "system", subtype: "task_started", task_id: "agent", tool_use_id: "toolu_agent",
+      task_type: "local_agent" });
+    frame(child, { type: "assistant", message: { content: [
+      { type: "tool_use", id: "toolu_agent", name: "Agent", input: { run_in_background: true } },
+    ] } });
+    frame(child, { type: "user", message: { content: [{
+      type: "tool_result", tool_use_id: "toolu_agent", content: "Async agent launched successfully.",
+    }] } });
+    assert.deepEqual(h.background.at(-1)?.pendingTaskIds, ["agent"]);
+    frame(child, { type: "result", subtype: "success" });
+    assert.equal(await turn, "end_turn");
+
+    const nextTurn = h.driver.prompt("an unrelated prompt");
+    await nextTask();
+    frame(child, { type: "system", subtype: "task_progress", task_id: "agent" });
+    frame(child, { type: "system", subtype: "task_notification", task_id: "agent", status: "completed" });
+    const terminal = h.background.at(-1)?.terminalJobs?.[0];
+    assert.equal(terminal?.id, "agent");
+    assert.equal(terminal?.launchType, "agent");
+    assert.equal(terminal?.continuationRequired, true);
+    frame(child, { type: "result", subtype: "success" });
+    assert.equal(await nextTurn, "end_turn");
+  } finally { h.driver.dispose({ forceImmediate: true }); }
+});
+
 test("an unrequested agent kill still belongs to orphan recovery (#3204)", async () => {
   const h = harness();
   try {
