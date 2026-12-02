@@ -345,9 +345,13 @@ anything checkable is asked the `scope_check` kind's typed questions (#4283) in 
   operations and the overall rationale), `issues` (each issue's number, title, state, labels and a
   body excerpt that shrinks to fit) and `campaign` (repository, operations, issues in scope and any
   admitted count, constraints and withheld operations).
-- **Questions** (`SCOPE_CHECK_TYPED`, threshold 0.8): `count_consistent`; `named_asked_for`, one per
+- **Questions** (`SCOPE_CHECK_TYPED`, threshold 0.8): `count_consistent` is omitted for an initial
+  proposal that exactly matches the named references in the complete first message, leaves the count
+  unset, and has no possible count outside those references. The other questions still apply.
+  `named_asked_for` is asked once per
   owner-named issue; `constraint_met`, one per chosen issue and stated constraint, so a refusal names
-  both; `constraints_complete`; `nothing_omitted`; `operations_respected`. Each is a choice with a
+  both; `constraints_complete`; `nothing_omitted`, which also rejects extra chosen issues when the
+  owner requests only specific issues in the initial scope; and `operations_respected`. Each is a choice with a
   `cannot_tell` answer that never admits or refuses. None asks about priority, importance, impact or
   effort. Too many questions for one call is never checked in part: the proposal is the owner's.
 - **Verdicts.** The server derives `admit`, `refuse` (naming the deciding question and item) or

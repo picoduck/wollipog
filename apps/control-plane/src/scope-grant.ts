@@ -143,6 +143,16 @@ export function writtenForRepository(text: string, n: number, repository: string
 const NUMBER_WORDS = ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve",
   "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty"];
 
+/** Preserve the semantic count check whenever prose outside the issue references could state a count. */
+const POSSIBLE_COUNT = new RegExp(
+  String.raw`\p{N}|(?<!\p{L})(?:${NUMBER_WORDS.join("|")}|zero|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|both|couple|pair|dozen|half|single|all|every|each|none)(?!\p{L})`,
+  "iu",
+);
+
+export function hasPossibleCountOutsideIssueReferences(text: string): boolean {
+  return POSSIBLE_COUNT.test(text.replace(/#[0-9]+/gu, " "));
+}
+
 /** Whether the message states `n` as a count: its digits, or for up to twenty its English word. */
 export function writtenAsCount(text: string, n: number): boolean {
   if (writtenAsDigits(text, n)) return true;

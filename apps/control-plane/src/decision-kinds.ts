@@ -338,11 +338,11 @@ export const SCOPE_CHECK_TYPED: TypedDecisionDefinition = {
   confidenceThreshold: 0.8,
   verdicts: { admit: "admit", refuse: "refuse" },
   questions: [
-    { questionId: "count_consistent", label: "Count Matches Your Message",
+    { questionId: "count_consistent", label: "Count Matches Your Message", omittable: true,
       text: "Does the proposal's count agree with the owner's message? `proposal.requestedCount` is the number of issues the agent " +
         "read in the message (null when it read none, or `all` for every issue matching the stated constraints) and `proposal.issues` are the issues it adds; `campaign` gives the count already " +
         "admitted and the issues already in scope, if any. Answer `consistent` when the message states that count, or states none and " +
-        "the agent read none. For `all`, confirm the owner asks for all/every matching issue, not just all steps, all tests, or a quoted example; numerical limits still bind. `inconsistent` when the message states a different count, or a count the agent ignored.",
+        "the agent read none. An enumerated list of issue references does not itself state a count. For `all`, confirm the owner asks for all/every matching issue, not just all steps, all tests, or a quoted example; numerical limits still bind. `inconsistent` when the message states a different count, or a count the agent ignored.",
       answer: { type: "choice", values: ["consistent", "inconsistent", "cannot_tell"], satisfied: ["consistent"], violated: ["inconsistent"] } },
     { questionId: "named_asked_for", label: "Asked For", parameterized: true,
       text: "The agent says the owner named the issue quoted below. Does the owner's message ask the campaign to work on it, rather " +
@@ -371,10 +371,13 @@ export const SCOPE_CHECK_TYPED: TypedDecisionDefinition = {
         "they don't name. A repository the message only mentions is not a limit. With no `campaign.repositories`, or only one, " +
         "answer `complete`: there is nothing to limit.",
       answer: { type: "choice", values: ["complete", "omits_limit", "cannot_tell"], satisfied: ["complete"], violated: [] } },
-    { questionId: "nothing_omitted", label: "No Requested Issue Left Out",
+    { questionId: "nothing_omitted", label: "Matches the Requested Issues",
       text: "Does the proposal add every issue the owner's message explicitly asks the campaign to work on (counting issues already " +
-        "in `campaign.inScope`)? An issue the message only mentions as background is not asked for.",
-      answer: { type: "choice", values: ["complete", "omits_requested", "cannot_tell"], satisfied: ["complete"], violated: ["omits_requested"] } },
+        "in `campaign.inScope`)? An issue the message only mentions as background is not asked for. If no scope is already admitted " +
+        "and the owner asks only for specific issues, answer `adds_unrequested` if the proposal also adds a different issue as " +
+        "`orchestrator_chosen`. If the owner also asks the agent to choose issues, the other questions check that selection.",
+      answer: { type: "choice", values: ["complete", "omits_requested", "adds_unrequested", "cannot_tell"], satisfied: ["complete"],
+        violated: ["omits_requested", "adds_unrequested"] } },
     { questionId: "operations_respected", label: "Withheld Operations Respected",
       text: "`campaign.operations` lists what the campaign may do and `proposal.withheldOperations` what the agent read the message " +
         "as ruling out (for example, don't merge rules out pr_merge). Does the proposal withhold every operation the owner's " +
@@ -385,7 +388,7 @@ export const SCOPE_CHECK_TYPED: TypedDecisionDefinition = {
 
 const SCOPE_CHECK: DecisionKindDefinition = {
   kind: "scope_check",
-  promptVersion: "scope_check.v3",
+  promptVersion: "scope_check.v4",
   instructions:
     "A campaign owner's message asked an orchestrating agent to work on GitHub issues. The agent read the message and proposes " +
     "the quoted scope. You check only whether the proposal stays within what the owner's words allow, by answering the typed " +
