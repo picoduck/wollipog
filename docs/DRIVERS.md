@@ -1779,6 +1779,11 @@ setup (§4.2), and `apps/runner/src/acp-compatibility.ts` holds the only agent-s
     `/usr/local/lib/wollipog-antigravity/agy`, turns the old path into a symlink to it, and grants
     only the copy. A profile on a user-writable path would let any program running as the user
     gain user namespaces by writing itself there.
+  - The command is one `&&` chain, so no step runs after one fails. It refuses an agy that is
+    already a symlink and copies through a staging name. It replaces the old path only after `cmp`
+    confirms the copy. The copy step avoids `install`: uutils `install` (Ubuntu 26.04's default)
+    deletes a destination its source symlinks to, and an unchained failed copy once left
+    `~/.local/bin/agy` pointing at nothing.
   - A Wollipog-managed copy gets no command, because updates replace it in a user-owned directory.
   - An agy self-update that replaces the symlink drops Auto again, and the warning returns with
     the command.

@@ -11,7 +11,15 @@
  * there and gain user namespaces. An agy the user can replace is therefore first installed as a
  * root-owned copy. Its old path becomes a symlink to that copy, so the same launch reaches it, and
  * only the copy is granted. `flags=(unconfined)` keeps agy's own behaviour unchanged, as Ubuntu's
- * profiles for programs that need user namespaces do. */
+ * profiles for programs that need user namespaces do.
+ *
+ * Replacing the old path deletes the user's only agy, so the command is one `&&` chain: no step
+ * runs after one fails, and the symlink is made only once the copy is in place and matches the
+ * original byte for byte. A failed copy once ran on regardless and left `~/.local/bin/agy` pointing
+ * at nothing. The copy never goes through `install`: given a source that is a symlink to its
+ * destination, as a second run of an older command did, uutils `install` (Ubuntu 26.04's default)
+ * deletes the destination. Instead the command refuses a symlinked source, copies to a staging
+ * name and renames that into place, which also works while the old copy is running. */
 
 import { readFileSync, statSync } from "node:fs";
 import { dirname, isAbsolute } from "node:path";
@@ -63,12 +71,19 @@ export function antigravityAppArmorFix(executable: string | undefined, deps: Hos
     if (!granted && MANAGED_GENERATION.test(executable)) return undefined;
     const target = granted ? executable : ANTIGRAVITY_ROOT_OWNED_COPY;
     const profile = `/etc/apparmor.d/${ANTIGRAVITY_APPARMOR_PROFILE}`;
+    const source = `'${executable}'`;
+    const staged = `${ANTIGRAVITY_ROOT_OWNED_COPY}.new`;
     return [
       ...(granted ? [] : [
-        `sudo install -D -o root -g root -m 0755 '${executable}' ${ANTIGRAVITY_ROOT_OWNED_COPY}`,
-        `ln -sfn ${ANTIGRAVITY_ROOT_OWNED_COPY} '${executable}'`,
+        `test -f ${source} && test ! -L ${source} &&`,
+        `sudo mkdir -p ${dirname(ANTIGRAVITY_ROOT_OWNED_COPY)} &&`,
+        `sudo cp ${source} ${staged} &&`,
+        `sudo chmod 0755 ${staged} &&`,
+        `sudo mv -f ${staged} ${ANTIGRAVITY_ROOT_OWNED_COPY} &&`,
+        `cmp ${source} ${ANTIGRAVITY_ROOT_OWNED_COPY} &&`,
+        `ln -sfn ${ANTIGRAVITY_ROOT_OWNED_COPY} ${source} &&`,
       ]),
-      `sudo tee ${profile} > /dev/null <<'EOF'`,
+      `sudo tee ${profile} > /dev/null <<'EOF' &&`,
       "abi <abi/4.0>,",
       "include <tunables/global>",
       `profile ${ANTIGRAVITY_APPARMOR_PROFILE} "${target}" flags=(unconfined) {`,

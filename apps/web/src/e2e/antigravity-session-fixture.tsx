@@ -195,9 +195,14 @@ switch (state) {
       // What the runner sends on an Ubuntu host (apps/runner/src/antigravity-apparmor.ts).
       message: "Google Antigravity does not offer Auto Mode on this machine: AppArmor blocks the user namespaces its terminal sandbox needs (kernel.apparmor_restrict_unprivileged_userns = 1). To allow them for Antigravity only, run the command below on this machine, then start a new Antigravity session. This session uses Default mode. Choose Full Permissions Mode to skip Antigravity’s approval prompts.",
       fixCommand: [
-        "sudo install -D -o root -g root -m 0755 '/home/user/.local/bin/agy' /usr/local/lib/wollipog-antigravity/agy",
-        "ln -sfn /usr/local/lib/wollipog-antigravity/agy '/home/user/.local/bin/agy'",
-        "sudo tee /etc/apparmor.d/wollipog-antigravity > /dev/null <<'EOF'",
+        "test -f '/home/user/.local/bin/agy' && test ! -L '/home/user/.local/bin/agy' &&",
+        "sudo mkdir -p /usr/local/lib/wollipog-antigravity &&",
+        "sudo cp '/home/user/.local/bin/agy' /usr/local/lib/wollipog-antigravity/agy.new &&",
+        "sudo chmod 0755 /usr/local/lib/wollipog-antigravity/agy.new &&",
+        "sudo mv -f /usr/local/lib/wollipog-antigravity/agy.new /usr/local/lib/wollipog-antigravity/agy &&",
+        "cmp '/home/user/.local/bin/agy' /usr/local/lib/wollipog-antigravity/agy &&",
+        "ln -sfn /usr/local/lib/wollipog-antigravity/agy '/home/user/.local/bin/agy' &&",
+        "sudo tee /etc/apparmor.d/wollipog-antigravity > /dev/null <<'EOF' &&",
         "abi <abi/4.0>,",
         "include <tunables/global>",
         'profile wollipog-antigravity "/usr/local/lib/wollipog-antigravity/agy" flags=(unconfined) {',
