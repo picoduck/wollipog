@@ -33,6 +33,38 @@ async function expectPastedValueFits(search: Locator, minimumWidth: number) {
   expect(textWidth).toBeLessThanOrEqual(inputWidth);
 }
 
+async function expectPhoneFilterFits(filters: Locator, search: Locator) {
+  for (const spacing of ["", "0.5px"]) {
+    await filters.evaluate((node: HTMLButtonElement, spacing) => { node.style.letterSpacing = spacing; }, spacing);
+    try {
+      await expectPastedValueFits(search, 220);
+      const metrics = await filters.evaluate((button) => {
+        const bounds = button.getBoundingClientRect();
+        const text = document.createRange();
+        text.selectNode(button.firstChild!);
+        const label = text.getBoundingClientRect();
+        const count = button.querySelector(".count")?.getBoundingClientRect();
+        return {
+          width: bounds.width,
+          height: bounds.height,
+          scrollWidth: button.scrollWidth,
+          clientWidth: button.clientWidth,
+          labelInside: label.left > bounds.left && label.right < bounds.right,
+          badgeInside: !count || count.left > label.right && count.right < bounds.right &&
+            count.top > bounds.top && count.bottom < bounds.bottom,
+        };
+      });
+      expect(metrics.width).toBeGreaterThanOrEqual(44);
+      expect(metrics.height).toBeGreaterThanOrEqual(44);
+      expect(metrics.scrollWidth).toBeLessThanOrEqual(metrics.clientWidth);
+      expect(metrics.labelInside).toBe(true);
+      expect(metrics.badgeInside).toBe(true);
+    } finally {
+      await filters.evaluate((node: HTMLButtonElement) => { node.style.removeProperty("letter-spacing"); });
+    }
+  }
+}
+
 for (const [width, heightPx] of [[1100, 800], [390, 844]] as const) {
   test.describe(`Archive ID search at ${width}px`, () => {
     test.use({ viewport: { width, height: heightPx }, hasTouch: width === 390 });
@@ -83,7 +115,9 @@ for (const [width, heightPx] of [[1100, 800], [390, 844]] as const) {
         await noHorizontalScroll(page);
 
         await search.fill(archivedId);
+        const filters = page.getByRole("button", { name: /^Filters/ });
         const initialSearchWidth = (await search.boundingBox())!.width;
+        if (width === 390) await expectPhoneFilterFits(filters, search);
         await chooseScope(page, "Titles & Metadata", width === 390);
         await expect(results.locator(".archive-item")).toHaveCount(1);
         await expect(first).toHaveAttribute("data-archive-row", archivedId);
@@ -94,14 +128,9 @@ for (const [width, heightPx] of [[1100, 800], [390, 844]] as const) {
         const transcriptsChip = page.getByRole("button", { name: "Remove Scope: Transcripts", exact: true });
         await expect(transcriptsChip).toHaveText("Scope: Transcripts");
         if (width === 390) {
-          const filters = page.getByRole("button", { name: /^Filters/ });
           await expect(filters).toHaveAccessibleName(/Filters\s*, 1 applied/);
           expect((await search.boundingBox())!.width).toBe(initialSearchWidth);
-          await expectPastedValueFits(search, 220);
-          // CI and developer machines can use different system fonts for the Filters label.
-          await filters.evaluate((node: HTMLButtonElement) => { node.style.letterSpacing = "0.5px"; });
-          await expectPastedValueFits(search, 220);
-          await filters.evaluate((node: HTMLButtonElement) => { node.style.removeProperty("letter-spacing"); });
+          await expectPhoneFilterFits(filters, search);
         }
         await transcriptsChip.click();
         await expect(transcriptsChip).toHaveCount(0);
