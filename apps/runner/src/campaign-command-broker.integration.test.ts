@@ -288,6 +288,11 @@ test("the local broker runs project code and Git without ambient credentials or 
     assert.equal(readFileSync(lockfile, "utf8"), locked);
 
     writeFileSync(packageJson, JSON.stringify({ ...manifest, dependencies: { "broker-fixture": "9.0.0" } }));
+    // pnpm 11.29 prunes the manually seeded shim because this synthetic manifest does not
+    // declare pnpm. Restore it before the separate lockfile-drift probe; real worktrees
+    // keep their declared pnpm dependency and its managed bin link through installation.
+    rmSync(join(worktreePath, "node_modules/.bin/pnpm"), { force: true });
+    symlinkSync("../fixture-pnpm/bin/pnpm.mjs", join(worktreePath, "node_modules/.bin/pnpm"));
     const drift = await runCampaignCommand(install, isolation);
     assert.equal(drift.outcome, "finished", JSON.stringify(drift));
     assert.notEqual(drift.exitCode, 0);
