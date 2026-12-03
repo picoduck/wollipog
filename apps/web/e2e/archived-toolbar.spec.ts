@@ -1,4 +1,21 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Locator } from "@playwright/test";
+
+async function expectInlineFilterCount(trigger: Locator, count: number) {
+  await expect(trigger.locator(".count")).toHaveText(String(count));
+  const { button, label, badge } = await trigger.evaluate((node) => {
+    const label = document.createRange();
+    label.selectNode(node.firstChild!);
+    return {
+      button: node.getBoundingClientRect().toJSON(),
+      label: label.getBoundingClientRect().toJSON(),
+      badge: node.querySelector(".count")!.getBoundingClientRect().toJSON(),
+    };
+  });
+  expect(Math.abs(badge.y + badge.height / 2 - label.y - label.height / 2)).toBeLessThanOrEqual(2);
+  expect(badge.left).toBeGreaterThan(label.right);
+  expect(label.left).toBeGreaterThan(button.left);
+  expect(badge.right).toBeLessThan(button.right);
+}
 
 for (const theme of ["light", "dark"]) {
   test(`desktop archive unset edge after touch in ${theme}`, async ({ browser }) => {
@@ -98,6 +115,7 @@ test.describe("archive toolbar with long values on a touch phone", () => {
       await dialog.getByRole("button", { name: "Done" }).tap();
       await expect(page.locator(".chips .chip")).toHaveCount(7);
       await expect(filter).toHaveAccessibleName(/Filters\s*, 7 applied/);
+      await expectInlineFilterCount(filter, 7);
       const scopeChip = page.getByRole("button", { name: "Remove Scope: Transcripts", exact: true });
       await expect(scopeChip).toHaveText("Scope: Transcripts");
       expect((await scopeChip.boundingBox())?.height).toBe(36);
@@ -234,12 +252,14 @@ for (const [width, height] of [[1440, 900], [1100, 800], [834, 1112], [390, 844]
           await scope.getByRole("button", { name: "Done", exact: true }).click();
           await expect(filters).toBeFocused();
           await expect(filters).toHaveAccessibleName(/Filters\s*, 2 applied/);
+          await expectInlineFilterCount(filters, 2);
         }
         await expect(page.locator(".chips")).toContainText("Project: Wollipog");
         if (width === 834) {
           await toolbar.getByRole("button", { name: "Scope: All", exact: true }).click();
           await page.getByRole("option", { name: "Transcripts", exact: true }).click();
           await expect(filters).toHaveAccessibleName(/Filters\s*, 3 applied/);
+          await expectInlineFilterCount(filters, 3);
           await expect(page.getByRole("button", { name: "Remove Scope: Transcripts", exact: true })).toBeVisible();
         }
         if (!compact) {
