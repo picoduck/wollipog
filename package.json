@@ -15,7 +15,7 @@
   "engines": {
     "node": ">=22.13 <23 || >=23.4"
   },
-  "packageManager": "pnpm@11.9.0",
+  "packageManager": "pnpm@11.29.0",
   "scripts": {
     "dev": "concurrently -k -n cp,web -c blue,green \"pnpm --filter @wollipog/control-plane dev\" \"pnpm --filter @wollipog/web dev\"",
     "predev:all": "pnpm --filter @wollipog/web build",
@@ -87,7 +87,7 @@
     "@wollipog/test-support": "workspace:*",
     "concurrently": "^10.0.7",
     "fast-check": "^4.11.0",
-    "pnpm": "11.9.0",
+    "pnpm": "11.29.0",
     "semver": "7.8.6",
     "tsx": "^4.23.15",
     "typescript": "^5.7.3"
