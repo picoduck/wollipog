@@ -711,8 +711,8 @@ export const REVIEWER_PIN = CLAUDE_MEDIA_REVIEWER_CLI_VERSION;
  * release that emits anything else first is reported as changed (see docs/claude-assumption-probes.md). */
 export const REVIEWER_PIN_PRE_INIT_EVENTS: readonly string[] = ["system/ui_invalidate"];
 
-/** Probe-only disposition for #5023. Production continues to refuse this six-field notice.
- * Recognize only the measured release and shape, then independently verify the rest of the
+/** Probe-only disposition for #5023/#5069. Production continues to refuse this six-field notice.
+ * Recognize the exact measured shape from its first observed release onward, then verify the rest of the
  * contract with only written_at removed. Unknown fields, ordering and session changes still fail. */
 export function reviewerStreamDisposition(version: string, events: Record<string, unknown>[]): string | null {
   const initIndex = events.findIndex(e => e.type === "system" && e.subtype === "init");
@@ -732,11 +732,11 @@ export function reviewerStreamDisposition(version: string, events: Record<string
   let disposition: string | null = null;
   const first = events[0]!;
   const { written_at, ...notice } = first;
-  if (original.refusal === "first provider event is not its startup init" && version === "2.1.333" && initIndex === 1 &&
+  if (original.refusal === "first provider event is not its startup init" && claudeVersionAtLeast(version, "2.1.333") && initIndex === 1 &&
       typeof written_at === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u.test(written_at) &&
       Number.isFinite(Date.parse(written_at)) && claudeMediaReviewerPreInitNotice(notice)) {
     checked = check([notice, ...events.slice(1)]);
-    disposition = "Known 2.1.333 change (#5023): pre-init system/ui_invalidate adds written_at (ISO timestamp); production intentionally refuses it. With only written_at removed, startup, session binding, scoped tool use and priced usage match. Keep reviewer pin 2.1.296.";
+    disposition = "Known change since 2.1.333 (#5023, #5069): pre-init system/ui_invalidate adds written_at (ISO timestamp); production intentionally refuses it. With only written_at removed, startup, session binding, scoped tool use and priced usage match. Keep reviewer pin 2.1.296.";
   }
   expect(!checked.refusal, `production reviewer stream refused: ${checked.refusal}`);
   const result = checked.stream.result;
