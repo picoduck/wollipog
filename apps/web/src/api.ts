@@ -14,6 +14,8 @@ import type {
   AccessScopeChangePreview,
   ArchiveSessionMetadata,
   ArchiveSessionSort,
+  ArchiveSessionFacets,
+  ArchiveSessionTypeFilter,
   ApprovalQueueItem,
   ApprovalQueueRejectRequest,
   ApprovalQueueRejectResult,
@@ -1166,6 +1168,7 @@ export function createApiClient(transport: ApiTransport) {
     lifecycle: SessionView["status"] | "all";
     q?: string;
     sort?: ArchiveSessionSort;
+    type?: ArchiveSessionTypeFilter;
   }) => {
     const query = new URLSearchParams();
     if (input.cursor !== undefined) query.set("cursor", input.cursor);
@@ -1176,6 +1179,7 @@ export function createApiClient(transport: ApiTransport) {
     if (input.lifecycle !== "all") query.set("lifecycle", input.lifecycle);
     if (input.q !== undefined) query.set("q", input.q);
     if (input.sort !== undefined) query.set("sort", input.sort);
+    if (input.type !== undefined && input.type !== "all") query.set("type", input.type);
     return req<{
       sessions: SessionView[];
       snippets: Record<string, string>;
@@ -1183,7 +1187,7 @@ export function createApiClient(transport: ApiTransport) {
       nextCursor: string | null;
       hasMore: boolean;
       totalCount: number;
-      facets: { projects: string[]; locations: string[]; agents: string[] };
+      facets: ArchiveSessionFacets;
     }>(`/api/sessions/archive-page?${query.toString()}`);
   },
 

@@ -1,6 +1,8 @@
 import {
-  ARCHIVE_SESSION_PAGE_SIZE, archiveSessionSortTime, DEFAULT_ARCHIVE_SESSION_SORT, isArchiveSessionSort,
-  type ArchiveSessionMetadata, type ArchiveSessionSort, type SessionStatus, type SessionView,
+  ARCHIVE_SESSION_PAGE_SIZE, ARCHIVE_SESSION_TYPE_LABELS, archiveSessionSortTime,
+  DEFAULT_ARCHIVE_SESSION_SORT, isArchiveSessionSort, isArchiveSessionTypeFilter,
+  type ArchiveSessionFacets, type ArchiveSessionMetadata, type ArchiveSessionSort,
+  type ArchiveSessionType, type ArchiveSessionTypeFilter, type SessionStatus, type SessionView,
 } from "@wollipog/protocol";
 
 export { ARCHIVE_SESSION_PAGE_SIZE };
@@ -14,13 +16,14 @@ export interface ArchiveSessionPageQuery {
   lifecycle?: SessionStatus | "all";
   q?: string;
   sort?: ArchiveSessionSort;
+  type?: ArchiveSessionTypeFilter;
 }
 
 export function parseArchiveSessionPageQuery(
   raw: Record<string, unknown>,
 ): ArchiveSessionPageQuery | { error: string } {
   const query: Record<string, string> = {};
-  for (const key of ["cursor", "project", "location", "agent", "archive", "lifecycle", "q", "sort"]) {
+  for (const key of ["cursor", "project", "location", "agent", "archive", "lifecycle", "q", "sort", "type"]) {
     const value = raw[key];
     if (value === undefined) continue;
     if (typeof value !== "string") return { error: `${key} must be specified at most once` };
@@ -36,7 +39,7 @@ export interface ArchiveSessionPage {
   nextCursor: string | null;
   hasMore: boolean;
   totalCount: number;
-  facets: { projects: string[]; locations: string[]; agents: string[] };
+  facets: ArchiveSessionFacets;
 }
 
 export type ArchiveSessionCandidate = Pick<SessionView,
@@ -46,6 +49,7 @@ export type ArchiveSessionCandidate = Pick<SessionView,
   updatedAt?: number;
   projectName: string | null;
   locationName: string | null;
+  type: ArchiveSessionType;
 };
 
 export interface ArchiveSessionCursor {
@@ -64,6 +68,7 @@ export interface ArchiveSessionCursorWindow {
   filterKey: string;
   cursor: ArchiveSessionCursor | null;
   sort: ArchiveSessionSort;
+  type: ArchiveSessionTypeFilter;
 }
 
 const STATUSES = new Set<SessionStatus>([
@@ -120,34 +125,35 @@ function compareIds(left: string, right: string): number {
   return Buffer.compare(Buffer.from(left, "utf8"), Buffer.from(right, "utf8"));
 }
 
-function cursorFilterKey(query: ArchiveSessionPageQuery, archive: string, lifecycle: string): string {
-  return JSON.stringify({
+export function archiveSessionCursorWindow(
+  query: ArchiveSessionPageQuery,
+): ArchiveSessionCursorWindow | { error: string } {
+  const archive = query.archive ?? "archived";
+  const lifecycle = query.lifecycle ?? "all";
+  const type = query.type ?? "all";
+  if (!(["archived", "unarchived", "all"] as const).includes(archive)) {
+    return { error: "archive filter is invalid" };
+  }
+  if (lifecycle !== "all" && !STATUSES.has(lifecycle)) return { error: "lifecycle filter is invalid" };
+  if (!isArchiveSessionTypeFilter(type)) return { error: "type filter is invalid" };
+  const sort = query.sort ?? DEFAULT_ARCHIVE_SESSION_SORT;
+  if (!isArchiveSessionSort(sort)) return { error: "sort is invalid" };
+  const cursor = query.cursor ? decodeArchiveCursor(query.cursor) : null;
+  if (query.cursor && !cursor) return { error: "cursor is invalid" };
+  const filters = {
     project: query.project ?? "",
     location: query.location ?? "",
     agent: query.agent ?? "",
     archive,
     lifecycle,
     q: (query.q ?? "").trim(),
-  });
-}
-
-export function archiveSessionCursorWindow(
-  query: ArchiveSessionPageQuery,
-): ArchiveSessionCursorWindow | { error: string } {
-  const archive = query.archive ?? "archived";
-  const lifecycle = query.lifecycle ?? "all";
-  if (!(["archived", "unarchived", "all"] as const).includes(archive)) {
-    return { error: "archive filter is invalid" };
-  }
-  if (lifecycle !== "all" && !STATUSES.has(lifecycle)) return { error: "lifecycle filter is invalid" };
-  const sort = query.sort ?? DEFAULT_ARCHIVE_SESSION_SORT;
-  if (!isArchiveSessionSort(sort)) return { error: "sort is invalid" };
-  const cursor = query.cursor ? decodeArchiveCursor(query.cursor) : null;
-  if (query.cursor && !cursor) return { error: "cursor is invalid" };
-  const filterKey = cursorFilterKey(query, archive, lifecycle);
-  if (cursor && cursor.filterKey !== filterKey) return { error: "cursor does not match filters" };
+  };
+  const filterKey = JSON.stringify({ ...filters, type });
+  // A cursor issued before Type existed belongs to All Types.
+  const matchesLegacy = type === "all" && cursor?.filterKey === JSON.stringify(filters);
+  if (cursor && cursor.filterKey !== filterKey && !matchesLegacy) return { error: "cursor does not match filters" };
   if (cursor && cursor.sort !== sort) return { error: "cursor does not match sort" };
-  return { archive, lifecycle, filterKey, cursor, sort };
+  return { archive, lifecycle, filterKey, cursor, sort, type };
 }
 
 export function archiveSessionPage(input: {
@@ -157,7 +163,7 @@ export function archiveSessionPage(input: {
 }): ArchiveSessionPage | { error: string } {
   const window = archiveSessionCursorWindow(input.query);
   if ("error" in window) return window;
-  const { archive, lifecycle, cursor, filterKey, sort } = window;
+  const { archive, lifecycle, cursor, filterKey, sort, type } = window;
 
   const time = (session: ArchiveSessionCandidate) => archiveSessionSortTime(session, sort);
   const ordered = [...input.sessions].sort((left, right) => time(right) - time(left) || compareIds(left.id, right.id));
@@ -177,20 +183,25 @@ export function archiveSessionPage(input: {
     if (archive === "archived" && !session.archived && !pendingArchive) return false;
     if (archive === "unarchived" && (session.archived || pendingArchive)) return false;
     if (lifecycle !== "all" && session.status !== lifecycle) return false;
+    if (type !== "all" && session.type !== type) return false;
     const item = metadata(session);
     if (input.query.project && item.project !== input.query.project) return false;
     if (input.query.location && item.location !== input.query.location) return false;
     if (input.query.agent && item.agent !== input.query.agent) return false;
     if (!query) return true;
     const local = [session.id, session.title, item.project, item.location, item.agent,
-      lifecycleSearchText(session.status), session.archived ? "Archived" : "Not Archived"].join("\n").toLocaleLowerCase();
+      lifecycleSearchText(session.status), ARCHIVE_SESSION_TYPE_LABELS[session.type],
+      session.archived ? "Archived" : "Not Archived"].join("\n").toLocaleLowerCase();
     return local.includes(query) || transcriptIds.has(session.id);
   });
   const facetsSource = ordered;
+  const types: ArchiveSessionFacets["types"] = {};
+  for (const session of facetsSource) types[session.type] = (types[session.type] ?? 0) + 1;
   const facets = {
     projects: [...new Set(facetsSource.map((session) => metadata(session).project))].sort(),
     locations: [...new Set(facetsSource.map((session) => metadata(session).location))].sort(),
     agents: [...new Set(facetsSource.map((session) => metadata(session).agent))].sort(),
+    types,
   };
   const after = cursor ? scoped.filter((session) => {
     const value = time(session);
@@ -202,6 +213,7 @@ export function archiveSessionPage(input: {
   const last = sessions.at(-1);
   const nextCursor = hasMore && anchor && last ? encodeCursor({
     ...anchor,
+    filterKey,
     afterValue: time(last),
     afterId: last.id,
   }) : null;

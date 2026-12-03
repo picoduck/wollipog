@@ -6948,6 +6948,39 @@ export interface ArchiveSessionMetadata {
   agent: string;
 }
 
+export const ARCHIVE_SESSION_TYPE_LABELS = {
+  orchestrator: "Orchestrator",
+  review: "Review",
+  normal: "Normal",
+  assistant: "Assistant",
+} as const;
+export type ArchiveSessionType = keyof typeof ARCHIVE_SESSION_TYPE_LABELS;
+export type ArchiveSessionTypeFilter = ArchiveSessionType | "all";
+
+export interface ArchiveSessionFacets {
+  projects: string[];
+  locations: string[];
+  agents: string[];
+  types: Partial<Record<ArchiveSessionType, number>>;
+}
+
+/** First match wins, with Normal as the fallback. SQLite uses this same precedence. */
+export const ARCHIVE_SESSION_TYPE_PRIORITY = ["assistant", "orchestrator", "review"] as const;
+
+export function isArchiveSessionTypeFilter(value: unknown): value is ArchiveSessionTypeFilter {
+  return typeof value === "string" && (value === "all" || Object.hasOwn(ARCHIVE_SESSION_TYPE_LABELS, value));
+}
+
+export function archiveSessionType(session: Pick<SessionView, "role" | "permissionMode" | "kind">): ArchiveSessionType {
+  const role = sessionRole(session);
+  const matches = {
+    assistant: role === "assistant",
+    orchestrator: role === "orchestrator",
+    review: session.kind === "review",
+  };
+  return ARCHIVE_SESSION_TYPE_PRIORITY.find((type) => matches[type]) ?? "normal";
+}
+
 export const ARCHIVE_SESSION_SORTS = ["archived_at", "updated_at", "created_at"] as const;
 export const ARCHIVE_SESSION_PAGE_SIZE = 50;
 export type ArchiveSessionSort = typeof ARCHIVE_SESSION_SORTS[number];

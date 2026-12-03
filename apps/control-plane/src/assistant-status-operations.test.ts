@@ -59,6 +59,25 @@ test("archive inventory rechecks each returned row after an asynchronous grant c
   } finally {finish(); h.db.close();}
 });
 
+test("archive inventory withholds facet counts when its grant narrows with no rows on the page", async () => {
+  const h = faultFixture();
+  let enter!: () => void, finish!: () => void;
+  const entered = new Promise<void>(resolve => {enter = resolve;});
+  const finished = new Promise<void>(resolve => {finish = resolve;});
+  h.status.define("GET", "/api/sessions/archive-page", async () => {
+    enter();
+    await finished;
+    return {sessions: [], facets: {types: {assistant: 1}}};
+  });
+  try {
+    const pending = h.call("session_archive_list", {query: {type: "assistant"}});
+    await entered;
+    h.db.assistantConnections.configure(h.issued.connection.id, {operations: "all", projects: []});
+    finish();
+    await assert.rejects(pending, /excluded/);
+  } finally {finish(); h.db.close();}
+});
+
 test("a completed mutation with a newly excluded campaign contributor withholds its session body without replay", async () => {
   const h = faultFixture(true);
   let enter!: () => void, finish!: () => void, attempts = 0;

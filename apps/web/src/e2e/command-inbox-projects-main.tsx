@@ -2588,6 +2588,7 @@ const client = {
         projects: [...new Set(sessions.map((value) => projectName(value.projectId)))],
         locations: [...new Set(sessions.map((value) => value.workspaceName ?? ""))],
         agents: [...new Set(sessions.map((value) => value.agentName ?? value.agentId))],
+        types: {},
       },
     });
   },

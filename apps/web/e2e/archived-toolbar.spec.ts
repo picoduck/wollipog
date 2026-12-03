@@ -66,23 +66,37 @@ test.describe("archive toolbar with long values on a touch phone", () => {
   test.use({ viewport: { width: 390, height: 844 }, hasTouch: true });
   for (const theme of ["light", "dark"]) {
     test(`all applied filters fit with readable rows in ${theme}`, async ({ page }) => {
-      await page.goto(`/archived-sessions-e2e.html?stress&theme=${theme}`);
+      await page.goto(`/archived-sessions-e2e.html?stress&types&theme=${theme}`);
       const filter = page.getByRole("button", { name: /^Filters/ });
       await filter.tap();
       const dialog = page.getByRole("dialog", { name: "Filters" });
+      const close = dialog.getByRole("button", { name: "Close", exact: true });
+      await expect(close).toBeVisible();
+      await expect.poll(() => close.evaluate((button) => {
+        const { x, y, width, height } = button.getBoundingClientRect();
+        const glyph = button.querySelector("svg")!.getBoundingClientRect();
+        return width === 44 && height === 44 &&
+          Math.abs(glyph.x + glyph.width / 2 - (x + width / 2)) < 1 &&
+          Math.abs(glyph.y + glyph.height / 2 - (y + height / 2)) < 1 &&
+          button.contains(document.elementFromPoint(x + width / 2, y + height / 2));
+      })).toBe(true);
+      // Chromium's native highlight can paint over the sheet even when hit testing is correct.
+      expect(await filter.evaluate((node) => getComputedStyle(node).webkitTapHighlightColor)).toBe("rgba(0, 0, 0, 0)");
       await dialog.getByRole("radio", { name: "All", exact: true }).tap();
       for (const [label, value] of [
         ["Project", /^A long Project/],
         ["Location", "Release Checkout"],
         ["Agent", /^A long Agent/],
         ["Status", "Completed"],
+        ["Type", "Orchestrator 68"],
       ] as const) {
         await dialog.getByRole("button", { name: new RegExp(`^${label}:`) }).tap();
         await page.getByRole("option", { name: value }).tap();
       }
       await dialog.getByRole("button", { name: "Done" }).tap();
-      await expect(page.locator(".chips .chip")).toHaveCount(5);
+      await expect(page.locator(".chips .chip")).toHaveCount(6);
       await expect(page.locator(".archive-item")).toHaveCount(50);
+      expect(await page.getByRole("searchbox").evaluate((node) => getComputedStyle(node).textOverflow)).toBe("ellipsis");
       await page.getByRole("searchbox").fill("usage");
       await expect(page.getByRole("button", { name: "Clear Search", exact: true })).toBeVisible();
       await expect(page.locator(".archive-item").first().locator("mark")).toBeVisible();
@@ -105,8 +119,63 @@ test.describe("archive toolbar with long values on a touch phone", () => {
 
 for (const [width, height] of [[1440, 900], [1100, 800], [834, 1112], [390, 844]] as const) {
   test.describe(`Archive toolbar at ${width}×${height}`, () => {
-    test.use({ viewport: { width, height }, hasTouch: width < 1000 });
+    test.use({ viewport: { width, height }, hasTouch: width < 1000, reducedMotion: "reduce" });
     for (const theme of ["light", "dark"]) {
+      test(`archive Type filters at ${width}px in ${theme}`, async ({ page }) => {
+        const assistant = theme === "light";
+        await page.goto(`/archived-sessions-e2e.html?stress&types${assistant ? "&assistant" : ""}&theme=${theme}`);
+        await expect(page.locator(".archive-item")).toHaveCount(50);
+        const compact = width < 1100;
+        const filters = page.getByRole("button", { name: /^Filters/ });
+        if (compact) await filters.click();
+        const scope = compact ? page.getByRole("dialog", { name: "Filters" }) : page.locator(".archive-desktop-facets");
+        const type = (value: string) => scope.getByRole("button", { name: `Type: ${value}`, exact: true });
+        await expect(type("All Types")).toHaveClass(/filter-btn/);
+        const typeBox = (await type("All Types").boundingBox())!;
+        expect(typeBox.height).toBe(compact ? 44 : 32);
+        if (compact) {
+          expect(typeBox.width).toBeGreaterThanOrEqual(44);
+          const status = (await scope.getByRole("button", { name: "Status: Any Status", exact: true }).boundingBox())!;
+          const sort = (await scope.getByRole("button", { name: "Sort: Recently Archived", exact: true }).boundingBox())!;
+          expect(typeBox.y - (status.y + status.height)).toBeGreaterThanOrEqual(4);
+          expect(sort.y - (typeBox.y + typeBox.height)).toBeGreaterThanOrEqual(4);
+        }
+        await type("All Types").click();
+        const orchestratorCount = assistant ? 67 : 68;
+        const options = page.getByRole("listbox", { name: "Type", exact: true }).getByRole("option");
+        const expected = ["All Types", `Orchestrator ${orchestratorCount}`, "Review 1", "Normal 1", ...(assistant ? ["Assistant 1"] : [])];
+        await expect(options).toHaveCount(expected.length);
+        for (const [index, name] of expected.entries()) await expect(options.nth(index)).toHaveAccessibleName(name);
+        await expect(options.nth(1).locator("svg")).toHaveCount(1);
+        await expect(options.nth(2).locator("svg")).toHaveCount(1);
+        const count = options.nth(1).locator(".ui-select-option-count");
+        expect(await count.evaluate((node) => parseFloat(getComputedStyle(node).fontSize))).toBeGreaterThanOrEqual(12);
+        await page.getByRole("option", { name: `Orchestrator ${orchestratorCount}`, exact: true }).click();
+        await expect(type("Orchestrator")).toHaveClass(/is-set/);
+        if (compact) await scope.getByRole("button", { name: "Done", exact: true }).click();
+        const chip = page.getByRole("button", { name: "Remove Type: Orchestrator", exact: true });
+        await expect(chip).toBeVisible();
+        await expect(page.locator(".archive-view > [role=status]")).toHaveText(`${orchestratorCount} sessions · Showing 1–50`);
+        await expect(page.locator('.archive-item [aria-label="Orchestrator Session"]')).toHaveCount(50);
+        await expect(page.locator('[data-archive-row="archived-2"]')).toHaveCount(0);
+        await page.getByRole("searchbox").fill("usage");
+        await expect(page.locator(".archive-item.has-snippet")).toHaveCount(1);
+        expect(await page.locator(".archive-item.has-snippet").evaluate((node) => node.getBoundingClientRect().height)).toBe(76);
+        expect(await page.locator(".archive-item:not(.has-snippet)").first().evaluate((node) => node.getBoundingClientRect().height)).toBe(56);
+        await page.getByRole("searchbox").fill("no matches");
+        await expect(page.getByText("No archived sessions match “no matches” with type Orchestrator.")).toBeVisible();
+        await expect(page.getByRole("button", { name: "Clear Search", exact: true })).toBeVisible();
+        await chip.click();
+        await expect(chip).toHaveCount(0);
+        if (compact) await filters.click();
+        await type("All Types").click();
+        await page.getByRole("option", { name: "Review 1", exact: true }).click();
+        if (compact) await scope.getByRole("button", { name: "Done", exact: true }).click();
+        await page.getByRole("button", { name: "Clear Filters", exact: true }).click();
+        await expect(page.getByRole("button", { name: "Remove Type: Review" })).toHaveCount(0);
+        expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBe(0);
+      });
+
       test(`archive toolbar at ${width}px in ${theme}`, async ({ page }) => {
         await page.goto(`/archived-sessions-e2e.html?toolbar&theme=${theme}`);
         await expect(page.locator(".archive-item")).toHaveCount(4);

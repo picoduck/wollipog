@@ -1,6 +1,6 @@
 import {
-  archiveSessionSortTime, DEFAULT_ARCHIVE_SESSION_SORT,
-  type ArchiveSessionMetadata, type ArchiveSessionSort, type SessionStatus, type SessionView,
+  ARCHIVE_SESSION_TYPE_LABELS, archiveSessionSortTime, archiveSessionType, DEFAULT_ARCHIVE_SESSION_SORT,
+  type ArchiveSessionMetadata, type ArchiveSessionSort, type ArchiveSessionTypeFilter, type SessionStatus, type SessionView,
 } from "@wollipog/protocol";
 import { sessionAgentLabel } from "./components/agent-options.js";
 import { statusMeta } from "./status-meta.js";
@@ -14,6 +14,7 @@ export interface ArchiveBrowserFilters {
   agent: string | null;
   archive: ArchiveStateFilter;
   lifecycle: SessionStatus | "all";
+  type: ArchiveSessionTypeFilter;
 }
 
 /** The provider lifecycles a session can be filtered by, in the order the filter lists them. */
@@ -94,8 +95,10 @@ export function filterArchiveSessions(input: {
   };
 
   return [...input.sessions].filter((session) => {
+    const type = archiveSessionType(session);
     if (!matchesArchive(session) ||
-        (input.filters.lifecycle !== "all" && session.status !== input.filters.lifecycle)) return false;
+        (input.filters.lifecycle !== "all" && session.status !== input.filters.lifecycle) ||
+        (input.filters.type !== "all" && type !== input.filters.type)) return false;
     const metadata = archiveSessionMetadata(session, input.locationNames);
     if (input.filters.project !== null && metadata.project !== input.filters.project) return false;
     if (input.filters.location !== null && metadata.location !== input.filters.location) return false;
@@ -108,6 +111,7 @@ export function filterArchiveSessions(input: {
       metadata.location,
       metadata.agent,
       ...lifecycleSearchLabels(session.status),
+      ARCHIVE_SESSION_TYPE_LABELS[type],
       session.archived ? "Archived" : "Not Archived",
     ].join("\n").toLocaleLowerCase();
     return localText.includes(query) || Boolean(input.transcriptSessionIds?.has(session.id));

@@ -3,7 +3,7 @@ import Fastify from "fastify";
 import { sessionCredentialRefusal } from "./session-credential-refusal.js";
 import { registerAuthGate, UNAUTHORIZED } from "./http-auth.js";
 import { hashToken, isAuthenticatedAgentControlClaim } from "./auth.js";
-import { WOLLIPOG_AGENT_ACTOR_SESSION_HEADER } from "@wollipog/protocol";
+import { archiveSessionType, WOLLIPOG_AGENT_ACTOR_SESSION_HEADER } from "@wollipog/protocol";
 import { test } from "node:test";
 import { once } from "node:events";
 import { Worker } from "node:worker_threads";
@@ -9679,6 +9679,56 @@ test("archive SQL counts matching rows within the principal and assistant projec
   assert.deepEqual(matches("Idle"), ["resting"]);
   assert.deepEqual(matches("shared search", [first.id]), ["waiting"]);
   assert.deepEqual(matches("shared search", []), []);
+});
+
+test("archive type filters and metadata search use authorized SQLite rows before paging", () => {
+  const db = withRunner();
+  const owner = localOwner();
+  const otherOwner = { ...owner, userId: "another-owner" };
+  const thread = db.assistantThreads.reserve(owner, "codex", null, 1);
+  const create = (id: string, time: number, input: Partial<NewSessionInput> = {}) => {
+    db.createSession(newSession({ id, title: "Stored Conversation", ...input }));
+    db.setSessionArchived(id, true, time);
+  };
+  for (let i = 0; i < 52; i++) {
+    create(`campaign-${i}`, 1_100 + i, { role: "orchestrator" });
+    // Newer normal rows would fill the first page before a post-SQL filter could see any campaigns.
+    create(`worker-${i}`, 2_100 + i, { role: "normal", config: { permissionMode: "orchestrator" } });
+  }
+  create("legacy", 1_000);
+  db.raw().prepare("UPDATE sessions SET session_role=NULL, permission_mode='orchestrator' WHERE id='legacy'").run();
+  create("inspection", 3_001);
+  db.raw().prepare(`INSERT INTO review_sessions(review_session_id,requester_session_id,runner_id,repository,pr_number,
+    head_sha,reviewer,state,created_at,updated_at) VALUES('inspection','worker-0','runner-1','fixture/repo',1,?,
+    'claude-code','completed',1,2)`).run("a".repeat(40));
+  create("thread-session", 3_002, { role: "assistant", assistantThreadId: thread });
+
+  const read = (principal: HumanPrincipal, query: Parameters<typeof db.archiveSessionCandidatePageForPrincipal>[1]) => {
+    const result = db.archiveSessionCandidatePageForPrincipal(principal, query);
+    assert.ok(!("error" in result));
+    for (const row of result.sessions) assert.equal(row.type, archiveSessionType(db.getSession(row.id)!));
+    return result;
+  };
+  const query = { type: "orchestrator" } as const;
+  const first = read(owner, query);
+  assert.equal(first.sessions.length, 51);
+  assert.equal(first.totalCount, 53);
+  assert.deepEqual(first.facets.types, { orchestrator: 53, review: 1, normal: 52, assistant: 1 });
+  const page = archiveSessionPage({ sessions: first.sessions, query });
+  assert.ok(!("error" in page) && page.nextCursor);
+  const second = read(owner, { ...query, cursor: page.nextCursor });
+  assert.deepEqual(second.sessions.map((row) => row.id), ["campaign-1", "campaign-0", "legacy"]);
+  assert.equal(second.totalCount, 53);
+  assert.deepEqual(db.archiveSessionCandidatePageForPrincipal(owner, { type: "normal", cursor: page.nextCursor }),
+    { error: "cursor does not match filters" });
+  assert.equal(read(owner, { type: "normal" }).totalCount, 52);
+  assert.deepEqual(read(owner, { type: "review" }).sessions.map((row) => row.id), ["inspection"]);
+  assert.deepEqual(read(owner, { type: "assistant" }).sessions.map((row) => row.id), ["thread-session"]);
+  assert.deepEqual(read(owner, { q: "Review" }).sessions.map((row) => row.id), ["inspection"]);
+  assert.equal(read(owner, { q: "orchestrator" }).totalCount, 53);
+  const privateResult = read(otherOwner, { type: "assistant", q: "Assistant" });
+  assert.equal(privateResult.totalCount, 0);
+  assert.deepEqual(privateResult.facets.types, { orchestrator: 53, review: 1, normal: 52 });
 });
 
 test("each archive sort paginates in SQLite with an ID tie-break and a matching cursor", () => {

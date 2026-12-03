@@ -146,12 +146,22 @@ export async function verifyStatus(app: FastifyInstance, operations: AssistantOp
     assert.equal(injectedItems.status, 200);
     assert.deepEqual(injectedItems.body, items.body);
     assert.equal((await call("campaign_items", {sessionId: "status-root", query: {limit: "bad"}})).status, 400);
+    const archiveUrl = "/api/sessions/archive-page";
+    const ownerType = await app.inject({url: `${archiveUrl}?archive=all&type=orchestrator`, headers});
+    const assistantType = await call("session_archive_list", {query: {archive: "all", type: "orchestrator"}});
+    assert.equal(ownerType.statusCode, 200);
+    assert.equal(assistantType.status, 200);
+    assert.deepEqual(assistantType.body.sessions.map((row: {id: string}) => row.id), ["status-root"]);
+    assert.deepEqual(assistantType.body, ownerType.json());
+    assert.equal((await app.inject({url: `${archiveUrl}?type=invalid`, headers})).statusCode, 400);
+    assert.equal((await call("session_archive_list", {query: {type: "invalid"}})).status, 400);
     db.assistantConnections.configure(issued.connection.id, {operations: "all", projects: [granted.id]});
     await assert.rejects(call("session_status", {sessionId: "status-hidden"}), /excluded/);
     const archive = await call("session_archive_list", {query: {archive: "all"}});
     assert.equal(archive.status, 200);
     assert.ok(!JSON.stringify(archive.body).includes("status-hidden"));
     assert.ok(!JSON.stringify(archive.body.facets).includes("Hidden"));
+    assert.equal(archive.body.facets.types.normal, assistantType.body.facets.types.normal - 1);
     assert.equal((await call("campaign_status", {sessionId: "status-root"})).status, 200);
     for (const name of ["campaign_get", "campaign_work_items", "campaign_work_item", "campaign_review_jobs", "campaign_review_job", "campaign_review_report"]) {
       await assert.rejects(call(name, {sessionId: "status-root"}), /not registered/);

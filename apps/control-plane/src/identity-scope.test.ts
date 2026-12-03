@@ -96,12 +96,13 @@ test("identity roles, teams, ownership, suspension, and audit fail closed", () =
   if ("error" in operatorArchive) throw new Error(operatorArchive.error);
   assert.deepEqual(operatorArchive.sessions.map((item) => item.id), ["s_operator"]);
   assert.deepEqual(operatorArchive.transcriptSessionIds, ["s_operator"]);
+  assert.deepEqual(operatorArchive.facets.types, { normal: 1 });
   assert.deepEqual(db.searchEventsForPrincipal("needle", 20, operatorPrincipal).map((hit) => hit.sessionId), ["s_operator"]);
   const viewerArchive = db.archiveSessionCandidatePageForPrincipal(viewerPrincipal, { archive: "all", q: "needle" });
   assert.ok(!("error" in viewerArchive));
   if ("error" in viewerArchive) throw new Error(viewerArchive.error);
   assert.deepEqual(viewerArchive.sessions, []);
-  assert.deepEqual(viewerArchive.facets, { projects: [], locations: [], agents: [] });
+  assert.deepEqual(viewerArchive.facets, { projects: [], locations: [], agents: [], types: {} });
   assert.deepEqual(db.searchEventsForPrincipal("needle", 20, viewerPrincipal), []);
   db.upsertPushSubscription({ endpoint: "https://push.example/operator", p256dh: "p", auth: "a", deviceId: "dev_operator", now: 31 });
   db.upsertPushSubscription({ endpoint: "https://push.example/viewer", p256dh: "p", auth: "a", deviceId: "dev_viewer", now: 32 });
@@ -132,6 +133,7 @@ test("identity roles, teams, ownership, suspension, and audit fail closed", () =
   assert.ok(!("error" in teamArchive));
   if ("error" in teamArchive) throw new Error(teamArchive.error);
   assert.deepEqual(teamArchive.sessions.map((item) => item.id), ["s_operator"]);
+  assert.deepEqual(teamArchive.facets.types, { normal: 1 });
   assert.throws(() => db.deleteIdentityTeam(team.teamId, local.organizationId), /reassign resources/);
   assert.deepEqual(
     db.listPushSubscriptions({ kind: "session", sessionId: "s_operator" }).map((sub) => sub.endpoint),

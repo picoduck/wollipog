@@ -4,6 +4,7 @@ import test from "node:test";
 import React, { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { Window } from "happy-dom";
+import { archiveSessionType, type ArchiveSessionFacets } from "@wollipog/protocol";
 import type { ControlPlaneToUi, SessionCommandPermissions, SessionView, UiSnapshotMessage } from "@wollipog/protocol";
 import { api, ApiError, type ApiClient } from "../api.js";
 import { ApiProvider } from "../api-context.js";
@@ -101,6 +102,15 @@ function snapshot(capabilities: UiSnapshotMessage["capabilities"] = {}): UiSnaps
   };
 }
 
+function typeCounts(rows: SessionView[]): ArchiveSessionFacets["types"] {
+  const counts: ArchiveSessionFacets["types"] = {};
+  for (const row of rows) {
+    const type = archiveSessionType(row);
+    counts[type] = (counts[type] ?? 0) + 1;
+  }
+  return counts;
+}
+
 function archiveResponse(rows: SessionView[]): Awaited<ReturnType<ApiClient["archiveSessionPage"]>> {
   return {
     sessions: rows,
@@ -117,6 +127,7 @@ function archiveResponse(rows: SessionView[]): Awaited<ReturnType<ApiClient["arc
       projects: [...new Set(rows.map((item) => item.projectName ?? "No Project"))].sort(),
       locations: [...new Set(rows.map((item) => item.workspaceName ?? "No Location"))].sort(),
       agents: ["Codex App Server"],
+      types: typeCounts(rows),
     },
   };
 }
@@ -167,6 +178,7 @@ async function mount(
         if (input.archive === "archived" && !item.archived && !pendingArchive) return false;
         if (input.archive === "unarchived" && (item.archived || pendingArchive)) return false;
         if (input.lifecycle !== "all" && item.status !== input.lifecycle) return false;
+        if (input.type && input.type !== "all" && input.type !== archiveSessionType(item)) return false;
         if (input.project && item.projectName !== input.project) return false;
         if (input.location && item.workspaceName !== input.location) return false;
         if (input.agent && input.agent !== "Codex App Server") return false;
@@ -189,6 +201,7 @@ async function mount(
           projects: [...new Set(sessions.map((item) => item.projectName ?? "No Project"))].sort(),
           locations: [...new Set(sessions.map((item) => item.workspaceName ?? "No Location"))].sort(),
           agents: ["Codex App Server"],
+          types: typeCounts(sessions),
         },
       };
     },
@@ -981,7 +994,7 @@ test("Stop Session names the session by its one-line title and mentions queued m
 });
 
 test("Stop Session for an unarchived session names Sessions as its destination (#3006)", async () => {
-  writeArchiveBrowse({ filters: { query: "", project: "", location: "", agent: "", lifecycle: "all", archive: "all" },
+  writeArchiveBrowse({ filters: { query: "", project: "", location: "", agent: "", lifecycle: "all", archive: "all", type: "all" },
     sort: "archived_at", page: 1, cursors: [null], scrollTop: 0, rowId: null });
   const fixture = await mount([session(7, { title: "Active Work", status: "running", archived: false })], {}, { restoreBrowse: true });
   try {
@@ -1173,7 +1186,7 @@ test("an unresolved live Location preserves the server facet match until bounded
     metadata: {
       [current.id]: { project: "Wollipog", location: "Server Location", agent: "Codex App Server" },
     },
-    facets: { projects: ["Wollipog"], locations: ["Server Location"], agents: ["Codex App Server"] },
+    facets: { projects: ["Wollipog"], locations: ["Server Location"], agents: ["Codex App Server"], types: { normal: 1 } },
   });
   const fixture = await mount([], {
     archiveSessionPage: async () => {
@@ -1221,7 +1234,7 @@ test("an unresolved Workspace name preserves the server Location facet until bou
     metadata: {
       [current.id]: { project: "Wollipog", location: "Resolved Workspace", agent: "Codex App Server" },
     },
-    facets: { projects: ["Wollipog"], locations: ["Resolved Workspace"], agents: ["Codex App Server"] },
+    facets: { projects: ["Wollipog"], locations: ["Resolved Workspace"], agents: ["Codex App Server"], types: { normal: 1 } },
   });
   const fixture = await mount([], {
     archiveSessionPage: async () => {
@@ -1716,7 +1729,7 @@ test("an empty archive stays offline through a reconnect retry instead of claimi
 test("history restore requests the stored page once without disclosing transcript search in the URL", async () => {
   const beforeUrl = domWindow.location.href;
   writeArchiveBrowse({ filters: { query: "private transcript words", project: "Wollipog", location: "Local Checkout",
-    agent: "Codex App Server", lifecycle: "completed", archive: "all" }, sort: "updated_at",
+    agent: "Codex App Server", lifecycle: "completed", archive: "all", type: "orchestrator" }, sort: "updated_at",
     page: 2, cursors: [null, "50"], scrollTop: 120, rowId: "session-65" });
   const fixture = await mount([], {}, { restoreBrowse: true });
   try {
@@ -1729,6 +1742,7 @@ test("history restore requests the stored page once without disclosing transcrip
     assert.equal(fixture.archiveInputs[0]?.lifecycle, "completed");
     assert.equal(fixture.archiveInputs[0]?.archive, "all");
     assert.equal(fixture.archiveInputs[0]?.sort, "updated_at");
+    assert.equal(fixture.archiveInputs[0]?.type, "orchestrator");
     assert.equal(domWindow.location.href, beforeUrl);
   } finally { await fixture.unmount(); }
 });
@@ -1745,16 +1759,44 @@ test("a legacy archive history entry with a version 1 cursor recovers under the 
     return archiveResponse([session(1)]);
   } }, { restoreBrowse: true });
   try {
-    assert.deepEqual(requests.map(({ cursor, sort }) => [cursor, sort]), [
-      ["legacy-token", "archived_at"], [undefined, "archived_at"],
+    assert.deepEqual(requests.map(({ cursor, sort, type }) => [cursor, sort, type]), [
+      ["legacy-token", "archived_at", "all"], [undefined, "archived_at", "all"],
     ]);
     assert.match(fixture.container.textContent!, /That page changed. Showing page 1\./);
   } finally { await fixture.unmount(); }
 });
 
+test("live role conversions remove and repopulate the active type page", async () => {
+  const rows = [
+    session(1, { role: "orchestrator", title: "Existing Campaign" }),
+    session(2, { role: "normal", title: "Existing Worker" }),
+  ];
+  const fixture = await mount(rows);
+  const visibleIds = () => [...fixture.container.querySelectorAll("[data-archive-row]")]
+    .map((node) => node.getAttribute("data-archive-row"));
+  try {
+    await act(async () => fireDomEvent.click(button(fixture.container, "Type: All Types")));
+    const orchestrator = fixture.container.querySelectorAll<HTMLButtonElement>('[role="option"]')[1]!;
+    assert.match(orchestrator.textContent!, /Orchestrator1/);
+    await act(async () => fireDomEvent.click(orchestrator));
+    assert.deepEqual(visibleIds(), [rows[0]!.id]);
+    const callsBeforeUpdate = fixture.archivePageCalls();
+    rows[0] = { ...rows[0]!, role: "normal", permissionMode: "orchestrator", updatedAt: 1_000 };
+    rows[1] = { ...rows[1]!, role: "orchestrator", updatedAt: 1_001 };
+    await act(async () => {
+      for (const row of rows) fixture.socket.push({ type: "session_upsert", session: row });
+    });
+    assert.ok(!visibleIds().includes(rows[0]!.id), "the converted Normal row is removed before REST responds");
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 80)); });
+    assert.deepEqual(visibleIds(), [rows[1]!.id]);
+    assert.equal(fixture.archivePageCalls(), callsBeforeUpdate + 1);
+    assert.equal(fixture.archiveInputs.at(-1)?.type, "orchestrator");
+  } finally { await fixture.unmount(); }
+});
+
 test("typing during a slow restore cancels its later focus rescue", async () => {
   writeArchiveBrowse({ filters: { query: "", project: null, location: null, agent: null,
-    lifecycle: "all", archive: "archived" }, sort: "archived_at",
+    lifecycle: "all", archive: "archived", type: "all" }, sort: "archived_at",
     page: 2, cursors: [null, "50"], scrollTop: 0, rowId: "session-1" });
   const pending: Array<(value: ReturnType<typeof archiveResponse>) => void> = [];
   const originalMatchMedia = domWindow.matchMedia.bind(domWindow);
