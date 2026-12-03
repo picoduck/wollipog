@@ -184,6 +184,12 @@ test("scope binds cursors and the old Type-aware filter key belongs only to All 
         { error: "cursor does not match filters" });
     }
   }
+  const fullId = "s_0123456789af";
+  const oldIdCursor = Buffer.from(JSON.stringify({
+    ...cursor, filterKey: JSON.stringify({ ...legacyFilters, q: fullId }),
+  })).toString("base64url");
+  assert.deepEqual(archiveSessionPage({ sessions, query: { ...query, q: fullId, cursor: oldIdCursor } }),
+    { error: "cursor does not match filters" });
   assert.deepEqual(archiveSessionPage({ sessions, query: { scope: "invalid" as "all" } }), { error: "scope is invalid" });
   assert.deepEqual(parseArchiveSessionPageQuery({ scope: ["id", "all"] }), { error: "scope must be specified at most once" });
 });

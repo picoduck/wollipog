@@ -544,6 +544,18 @@ export function ArchivedSessionsView({ restoreBrowse = false, initialSearch }: {
   };
   const clearFilters = () => resetFilters(DEFAULT_FILTERS.archive);
   const searchScope = archiveSessionSearch(queryInput, filters.scope).scope;
+  const scopeField = (toolbar: boolean) => (
+    <Select label="Scope" className={toolbar ? "archive-search-scope archive-toolbar-scope" : "archive-search-scope"}
+      value={searchScope} options={SCOPE_OPTIONS} menuWidth={toolbar ? 205 : undefined}
+      triggerLabel={toolbar && searchScope === "all" ? "Scope" : undefined}
+      triggerClassName={toolbar ? `filter-btn${searchScope !== "all" ? " is-set" : ""}` : undefined}
+      onChange={(value) => {
+        // A deliberate selection can override the inline shortcut without discarding its value.
+        const unprefixed = queryInput.replace(/^\s*id:\s*/i, "");
+        setQueryInput(unprefixed);
+        changeFilter("scope", value, unprefixed);
+      }} />
+  );
   const openArchiveSession = (session: SessionView) => {
     saveBrowse(session.id);
     loadSession(session);
@@ -781,15 +793,7 @@ export function ArchivedSessionsView({ restoreBrowse = false, initialSearch }: {
             {queryInput && <button type="button" className="icon-btn" aria-label="Clear Search" title="Clear Search"
               onClick={() => { editSearch(""); searchRef.current?.focus(); }}><CloseIcon size={14} /></button>}
           </div>
-          <Select label="Scope" className="archive-search-scope" value={searchScope} options={SCOPE_OPTIONS}
-            triggerLabel={searchScope === "all" ? "Scope" : undefined} menuWidth={205}
-            triggerClassName={`filter-btn${searchScope !== "all" ? " is-set" : ""}`}
-            onChange={(value) => {
-              // A deliberate selection can override the inline shortcut without discarding its value.
-              const unprefixed = queryInput.replace(/^\s*id:\s*/i, "");
-              setQueryInput(unprefixed);
-              changeFilter("scope", value, unprefixed);
-            }} />
+          {scopeField(true)}
           <div className="archive-show"><span className="field-label">Show</span>{showSegments}</div>
           <div className="archive-sheet-trigger"><FilterButton applied={appliedFilters.length}
             expanded={filtersOpen} onClick={() => setFiltersOpen(true)} /></div>
@@ -812,6 +816,7 @@ export function ArchivedSessionsView({ restoreBrowse = false, initialSearch }: {
         footer={<button ref={filtersDoneRef} type="button" className="btn primary" onClick={() => setFiltersOpen(false)}>Done</button>}>
         <p role="status" aria-live="polite" aria-atomic="true">{resultSummary}</p>
         <div className="archive-sheet-show field"><span>Show</span>{showSegments}</div>
+        <div className="archive-sheet-scope field"><span>Scope</span>{scopeField(false)}</div>
         {filterFields(false)}
         {sortField(false)}
       </Modal>}

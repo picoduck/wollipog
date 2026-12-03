@@ -194,8 +194,8 @@ export function archiveSessionCursorWindow(
   };
   const search = archiveSessionSearch(filters.q, scope);
   const filterKey = JSON.stringify({ ...filters, type, scope });
-  // Pre-scope cursors used the raw All search. A prefix or normalized path can change membership.
-  const matchesLegacy = scope === "all" && search.scope === "all" && search.text === filters.q &&
+  // Pre-scope cursors used the raw All search. A full ID or an inline scope can change membership.
+  const matchesLegacy = scope === "all" && search.scope === "all" && search.generatedId === undefined &&
     (cursor?.filterKey === JSON.stringify({ ...filters, type }) ||
       (type === "all" && cursor?.filterKey === JSON.stringify(filters)));
   if (cursor && cursor.filterKey !== filterKey && !matchesLegacy) return { error: "cursor does not match filters" };
