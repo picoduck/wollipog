@@ -525,6 +525,13 @@ export function ArchivedSessionsView({ restoreBrowse = false, initialSearch }: {
     setQueryInput(value);
   };
 
+  const searchScope = archiveSessionSearch(queryInput, filters.scope).scope;
+  const queryWithoutIdPrefix = queryInput.replace(/^\s*id:\s*/i, "");
+  const changeScope = (value: ArchiveSessionSearchScope) => {
+    // A deliberate selection can override the inline shortcut without discarding its value.
+    setQueryInput(queryWithoutIdPrefix);
+    changeFilter("scope", value, queryWithoutIdPrefix);
+  };
   const appliedFilters = [
     { key: "project" as const, label: "Project", value: filters.project },
     { key: "location" as const, label: "Location", value: filters.location },
@@ -532,29 +539,29 @@ export function ArchivedSessionsView({ restoreBrowse = false, initialSearch }: {
     { key: "lifecycle" as const, label: "Status", value: filters.lifecycle === "all" ? null : canonicalLifecycleLabel(filters.lifecycle) },
     { key: "type" as const, label: "Type", value: filters.type === "all" ? null : ARCHIVE_SESSION_TYPE_LABELS[filters.type] },
     { key: "archive" as const, label: "Show", value: filters.archive === "archived" ? null : filters.archive === "all" ? "All" : "Not Archived" },
+    { key: "scope" as const, label: "Scope", value: searchScope === "all" ? null : SCOPE_OPTIONS.find((option) => option.value === searchScope)!.label },
   ].filter((filter) => filter.value !== null);
-  const resetFilters = (archive: ArchiveBrowserFilters["archive"]) => {
+  const resetFilters = (
+    archive: ArchiveBrowserFilters["archive"],
+    scope = filters.scope,
+    query = queryInput,
+  ) => {
     restorePositionRef.current = null;
     setPageChanged(false);
     // The Clear Filters button disappears with the last chip; leave focus on a durable control.
     if (filtersOpen) filtersDoneRef.current?.focus();
     else searchRef.current?.focus();
-    setFilters((current) => ({ ...DEFAULT_FILTERS, query: current.query, scope: current.scope, archive }));
+    setQueryInput(query);
+    setFilters({ ...DEFAULT_FILTERS, query, scope, archive });
     setPage(1); setCursors([null]);
   };
-  const clearFilters = () => resetFilters(DEFAULT_FILTERS.archive);
-  const searchScope = archiveSessionSearch(queryInput, filters.scope).scope;
+  const clearFilters = () => resetFilters(DEFAULT_FILTERS.archive, DEFAULT_FILTERS.scope, queryWithoutIdPrefix);
   const scopeField = (toolbar: boolean) => (
     <Select label="Scope" className={toolbar ? "archive-search-scope archive-toolbar-scope" : "archive-search-scope"}
       value={searchScope} options={SCOPE_OPTIONS} menuWidth={toolbar ? 205 : undefined}
       triggerLabel={toolbar && searchScope === "all" ? "Scope" : undefined}
       triggerClassName={toolbar ? `filter-btn${searchScope !== "all" ? " is-set" : ""}` : undefined}
-      onChange={(value) => {
-        // A deliberate selection can override the inline shortcut without discarding its value.
-        const unprefixed = queryInput.replace(/^\s*id:\s*/i, "");
-        setQueryInput(unprefixed);
-        changeFilter("scope", value, unprefixed);
-      }} />
+      onChange={changeScope} />
   );
   const openArchiveSession = (session: SessionView) => {
     saveBrowse(session.id);
@@ -806,7 +813,11 @@ export function ArchivedSessionsView({ restoreBrowse = false, initialSearch }: {
       {appliedFilters.length > 0 && <div className="chips" aria-label="Applied Filters">
         {appliedFilters.map(({ key, label, value }) => <button type="button" className="chip" key={key}
           aria-label={`Remove ${label}: ${value}`}
-          onClick={() => { searchRef.current?.focus(); changeFilter(key, DEFAULT_FILTERS[key]); }}>
+          onClick={() => {
+            searchRef.current?.focus();
+            if (key === "scope") changeScope(DEFAULT_FILTERS.scope);
+            else changeFilter(key, DEFAULT_FILTERS[key]);
+          }}>
           <span>{label}: {value}</span> <CloseIcon size={14} />
         </button>)}
         {!noMatches && <button type="button" className="btn ghost sm" onClick={clearFilters}>Clear Filters</button>}

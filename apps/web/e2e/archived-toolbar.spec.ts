@@ -83,6 +83,8 @@ test.describe("archive toolbar with long values on a touch phone", () => {
       // Chromium's native highlight can paint over the sheet even when hit testing is correct.
       expect(await filter.evaluate((node) => getComputedStyle(node).webkitTapHighlightColor)).toBe("rgba(0, 0, 0, 0)");
       await dialog.getByRole("radio", { name: "All", exact: true }).tap();
+      await dialog.getByRole("button", { name: "Scope: All", exact: true }).tap();
+      await page.getByRole("option", { name: "Transcripts", exact: true }).tap();
       for (const [label, value] of [
         ["Project", /^A long Project/],
         ["Location", "Release Checkout"],
@@ -94,13 +96,15 @@ test.describe("archive toolbar with long values on a touch phone", () => {
         await page.getByRole("option", { name: value }).tap();
       }
       await dialog.getByRole("button", { name: "Done" }).tap();
-      await expect(page.locator(".chips .chip")).toHaveCount(6);
+      await expect(page.locator(".chips .chip")).toHaveCount(7);
+      await expect(filter).toHaveAccessibleName(/Filters\s*, 7 applied/);
+      const scopeChip = page.getByRole("button", { name: "Remove Scope: Transcripts", exact: true });
+      await expect(scopeChip).toHaveText("Scope: Transcripts");
+      expect((await scopeChip.boundingBox())?.height).toBe(36);
       await expect(page.locator(".archive-item")).toHaveCount(50);
       expect(await page.getByRole("searchbox").evaluate((node) => getComputedStyle(node).textOverflow)).toBe("ellipsis");
-      await page.getByRole("searchbox").fill("usage");
-      await expect(page.getByRole("button", { name: "Clear Search", exact: true })).toBeVisible();
-      await expect(page.locator(".archive-item").first().locator("mark")).toBeVisible();
       expect(await page.locator(".main-body").evaluate((node) => node.scrollWidth - node.clientWidth)).toBe(0);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBe(0);
       const chipBoxes = await page.locator(".chips button").evaluateAll((buttons) => buttons.map((button) => {
         const rect = button.getBoundingClientRect();
         const style = getComputedStyle(button);
@@ -113,6 +117,11 @@ test.describe("archive toolbar with long values on a touch phone", () => {
           expect(Math.max(next.x - box.x - box.w, box.x - next.x - next.w, next.y - box.y - box.h)).toBeGreaterThanOrEqual(3.9);
         }
       }
+      await scopeChip.tap();
+      await expect(filter).toHaveAccessibleName(/Filters\s*, 6 applied/);
+      await page.getByRole("searchbox").fill("usage");
+      await expect(page.getByRole("button", { name: "Clear Search", exact: true })).toBeVisible();
+      await expect(page.locator(".archive-item").first().locator("mark")).toBeVisible();
     });
   }
 });
@@ -227,6 +236,12 @@ for (const [width, height] of [[1440, 900], [1100, 800], [834, 1112], [390, 844]
           await expect(filters).toHaveAccessibleName(/Filters\s*, 2 applied/);
         }
         await expect(page.locator(".chips")).toContainText("Project: Wollipog");
+        if (width === 834) {
+          await toolbar.getByRole("button", { name: "Scope: All", exact: true }).click();
+          await page.getByRole("option", { name: "Transcripts", exact: true }).click();
+          await expect(filters).toHaveAccessibleName(/Filters\s*, 3 applied/);
+          await expect(page.getByRole("button", { name: "Remove Scope: Transcripts", exact: true })).toBeVisible();
+        }
         if (!compact) {
           // Move off the controls so hover cannot masquerade as a chosen filter's edge.
           await page.mouse.move(1400, 850);

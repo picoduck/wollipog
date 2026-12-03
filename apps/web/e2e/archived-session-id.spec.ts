@@ -83,6 +83,7 @@ for (const [width, heightPx] of [[1100, 800], [390, 844]] as const) {
         await noHorizontalScroll(page);
 
         await search.fill(archivedId);
+        const initialSearchWidth = (await search.boundingBox())!.width;
         await chooseScope(page, "Titles & Metadata", width === 390);
         await expect(results.locator(".archive-item")).toHaveCount(1);
         await expect(first).toHaveAttribute("data-archive-row", archivedId);
@@ -90,22 +91,41 @@ for (const [width, heightPx] of [[1100, 800], [390, 844]] as const) {
         await chooseScope(page, "Transcripts", width === 390);
         await expect(results.locator(".archive-item")).toHaveCount(2);
         await expect(results.locator(`[data-archive-row="${archivedId}"]`)).toHaveCount(0);
+        const transcriptsChip = page.getByRole("button", { name: "Remove Scope: Transcripts", exact: true });
+        await expect(transcriptsChip).toHaveText("Scope: Transcripts");
+        if (width === 390) {
+          await expect(page.getByRole("button", { name: /^Filters/ })).toHaveAccessibleName(/Filters\s*, 1 applied/);
+          expect((await search.boundingBox())!.width).toBe(initialSearchWidth);
+          await expectPastedValueFits(search, 220);
+        }
+        await transcriptsChip.click();
+        await expect(transcriptsChip).toHaveCount(0);
+        await expect(search).toBeFocused();
+        await expect(direct).toContainText(archivedId);
+        if (width === 390) await expect(page.getByRole("button", { name: "Filters", exact: true })).toBeVisible();
         await chooseScope(page, "Session ID", width === 390);
         await expect(direct).toContainText(archivedId);
         await expect(results.locator(".archive-item")).toHaveCount(0);
         await chooseScope(page, "All", width === 390);
+        await expect(page.locator(".chips")).toHaveCount(0);
+        if (width === 390) await expect(page.getByRole("button", { name: "Filters", exact: true })).toBeVisible();
         await search.fill(`id:${archivedId.slice(0, -1)}`);
-        if (width === 1100) await expect(page.getByRole("button", { name: "Scope: Session ID" })).toBeVisible();
+        if (width === 1100) await expect(page.getByRole("button", { name: "Scope: Session ID", exact: true })).toBeVisible();
+        const idChip = page.getByRole("button", { name: "Remove Scope: Session ID", exact: true });
+        await expect(idChip).toBeVisible();
         await expect(first).toHaveAttribute("data-archive-row", newerMention);
         if (width === 1100) await expect(first.locator(".archive-session-id")).toHaveClass(/is-match/);
         await expect(first.locator("mark")).toHaveCount(0);
+        await idChip.click();
+        await expect(idChip).toHaveCount(0);
+        await expect(search).toHaveValue(archivedId.slice(0, -1));
 
         await search.fill(`/sessions/${activeId}`);
         await expect(direct.getByText("Excluded by Show: Archived.")).toBeVisible();
         if (width === 390) {
           await expect(page.getByRole("button", { name: "Clear Search" })).toBeVisible();
           await expect(page.getByRole("button", { name: /^Filters/ })).toBeVisible();
-          await expectPastedValueFits(search, 218);
+          await expectPastedValueFits(search, 220);
         }
         await noHorizontalScroll(page);
         for (const button of await direct.getByRole("button").all()) {
@@ -119,10 +139,22 @@ for (const [width, heightPx] of [[1100, 800], [390, 844]] as const) {
         await direct.getByRole("button", { name: "Open Session" }).click();
         await expect(page.getByRole("heading", { name: "Session Detail" })).toBeVisible();
         await page.goBack();
-        if (width === 1100) await expect(page.getByRole("button", { name: "Scope: Session ID" })).toBeVisible();
+        if (width === 1100) await expect(page.getByRole("button", { name: "Scope: Session ID", exact: true })).toBeVisible();
+        await expect(idChip).toBeVisible();
         await expect(search).toHaveValue(`/sessions/${activeId}`);
         expect(await page.evaluate(() => history.state.wollipogArchiveBrowse.filters.scope)).toBe("id");
         expect(page.url()).not.toContain(activeId);
+        await page.goForward();
+        await expect(page.getByRole("heading", { name: "Session Detail" })).toBeVisible();
+        await page.getByRole("button", { name: "Archived Sessions", exact: true }).click();
+        await expect(idChip).toHaveCount(0);
+        await chooseScope(page, "Transcripts", width === 390);
+        await expect(transcriptsChip).toBeVisible();
+        await page.goBack();
+        await expect(page.getByRole("heading", { name: "Session Detail" })).toBeVisible();
+        await page.goForward();
+        await expect(transcriptsChip).toBeVisible();
+        if (width === 390) await expect(page.getByRole("button", { name: /^Filters/ })).toHaveAccessibleName(/Filters\s*, 1 applied/);
       });
     }
   });

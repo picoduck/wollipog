@@ -20485,8 +20485,18 @@ a.tab { text-decoration: none; }
   .archive-show { display: none; }
   .archive-desktop-facets { display: none; }
   .archive-sheet-trigger { display: block; }
-  /* Chromium paints its native tap highlight over the sheet this button opens. */
-  .archive-sheet-trigger > .filter-btn { -webkit-tap-highlight-color: transparent; }
+  .archive-sheet-trigger > .filter-btn {
+    position: relative;
+    /* Chromium paints its native tap highlight over the sheet this button opens. */
+    -webkit-tap-highlight-color: transparent;
+  }
+  /* Keep the search field's full width when the phone trigger shows a count. */
+  .archive-sheet-trigger .count {
+    position: absolute;
+    inset-block-start: var(--space-1);
+    inset-inline-end: var(--space-1);
+    line-height: 1;
+  }
   .archive-sheet-show, .archive-sheet-scope { display: grid; }
 }
 @media (pointer: coarse) {
