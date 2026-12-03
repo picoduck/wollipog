@@ -24,8 +24,8 @@ importers:
         specifier: ^4.11.0
         version: 4.11.0
       pnpm:
-        specifier: 11.9.0
-        version: 11.9.0
+        specifier: 11.29.0
+        version: 11.29.0
       semver:
         specifier: 7.8.6
         version: 7.8.6
@@ -1282,8 +1282,8 @@ packages:
     engines: {node: '>=20'}
     hasBin: true
 
-  pnpm@11.9.0:
-    resolution: {integrity: sha512-vWgtXQP+Ul73yf1ngMaITR51asTJyf4AxTh4KCQxDc+Q493E9Tg18G3669UIXkGFXgvLs7YN4qxburieUDbwOw==}
+  pnpm@11.29.0:
+    resolution: {integrity: sha512-2RP5s3zV/meABS6Al3Ttq7e9z2mm5tm4/Ts4vAUvqKfYkbbCAaOPtQSgf/zi5ejCYu9U+49X22LyLTU6MLyKlg==}
     engines: {node: '>=22.13'}
     hasBin: true
 
@@ -2739,7 +2739,7 @@ snapshots:
     dependencies:
       playwright-core: 1.65.1
 
-  pnpm@11.9.0: {}
+  pnpm@11.29.0: {}
 
   postcss@8.5.34:
     dependencies:
