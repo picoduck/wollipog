@@ -94,9 +94,14 @@ for (const [width, heightPx] of [[1100, 800], [390, 844]] as const) {
         const transcriptsChip = page.getByRole("button", { name: "Remove Scope: Transcripts", exact: true });
         await expect(transcriptsChip).toHaveText("Scope: Transcripts");
         if (width === 390) {
-          await expect(page.getByRole("button", { name: /^Filters/ })).toHaveAccessibleName(/Filters\s*, 1 applied/);
+          const filters = page.getByRole("button", { name: /^Filters/ });
+          await expect(filters).toHaveAccessibleName(/Filters\s*, 1 applied/);
           expect((await search.boundingBox())!.width).toBe(initialSearchWidth);
           await expectPastedValueFits(search, 220);
+          // CI and developer machines can use different system fonts for the Filters label.
+          await filters.evaluate((node: HTMLButtonElement) => { node.style.letterSpacing = "0.5px"; });
+          await expectPastedValueFits(search, 220);
+          await filters.evaluate((node: HTMLButtonElement) => { node.style.removeProperty("letter-spacing"); });
         }
         await transcriptsChip.click();
         await expect(transcriptsChip).toHaveCount(0);
