@@ -69,7 +69,7 @@ export function collectResult(probe, execution) {
 export function reviewerPinResult(version, reviewer) {
   const status = !version || !reviewer || reviewer.status === "could not run" ? "could not run"
     : !claudeVersionAtLeast(version, REVIEWER_PIN) ? "below the pin; the media reviewer refuses this release"
-    : reviewer.status === "optional drift" ? "known difference; production refusal retained (#5023)"
+    : reviewer.status === "optional drift" ? "known difference; production refusal retained (#5023, #5069)"
     : reviewer.status === "changed" ? "differs from the pinned behaviour"
       : version === REVIEWER_PIN ? "at the pin" : "matches the pinned behaviour; the pin can move through a reviewed change";
   return { pin: REVIEWER_PIN, version, status,
