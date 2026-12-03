@@ -237,6 +237,7 @@ import { ReviewSettingsService } from "./review-settings.js";
 import { registerFullControlLaunchRoutes } from "./full-control-launch-route.js";
 import { ScheduledCampaignRuntime } from "./scheduled-campaigns.js";
 import { CampaignLocations, registerCampaignLocationRoutes } from "./campaign-locations.js";
+import { campaignBoundaryRepositoryAt } from "./campaign-repository-boundary.js";
 import { CampaignRepositoryAdditions, registerCampaignRepositoryAdditionRoutes } from "./campaign-repository-additions.js";
 import { hostingEvidenceAuthorityDisclosures } from "./hosting-evidence-disclosures.js";
 import { composeHostingVideoEvidence, registerHostingVideoEvidenceRoutes } from "./hosting-video-evidence.js";
@@ -3947,11 +3948,13 @@ async function readCampaignProjection(id: string, principal: AuthPrincipal, repl
   const root = campaignId ? db.getSession(campaignId) : null;
   const control = root?.orchestratorPolicy?.control;
   const behavior = root?.orchestratorPolicy?.behavior;
-  const antigravity = control?.mode === "full_control" && behavior ? runners.flatMap(visible => {
+  const antigravity = root && control?.mode === "full_control" && behavior ? runners.flatMap(visible => {
     const runner = db.getRunner(visible.runnerId);
     if (runner?.status !== "online") return [];
+    const repositories = visible.workspaces.map(workspace =>
+      campaignBoundaryRepositoryAt(db, root, { runnerId: visible.runnerId, workspaceId: workspace.id }));
     const review = svc.antigravityChildPreflight(behavior, runner,
-      db.reviewSettings.sessionUser(id) ?? control.boundary.authorizedByUserId, root?.projectId ?? null);
+      db.reviewSettings.sessionUser(id) ?? control.boundary.authorizedByUserId, root.projectId ?? null, repositories);
     return review ? [{ runnerId: runner.runnerId, ...review }] : [];
   }) : [];
   return respond(reply, projection.ok && projection.data

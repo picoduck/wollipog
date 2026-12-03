@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { spawnSync } from "@wollipog/test-support/bounded-child-process";
-import { campaignPackageStore, prepareCampaignCommand, runCampaignCommand } from "./campaign-command-broker.js";
+import { campaignBrokerNodeSupported, campaignPackageStore, prepareCampaignCommand, runCampaignCommand } from "./campaign-command-broker.js";
 import { executeCampaignForgeGit, runCampaignForge } from "./campaign-forge-broker.js";
 import type { GhRunner } from "./campaign-forge-status.js";
 import { setCampaignCredentialRoots } from "./campaign-operation-evidence.js";
@@ -17,6 +17,13 @@ const bwrap = "/usr/bin/bwrap";
 const namespaceUsable = process.platform === "linux" && spawnSync(bwrap, [
   "--ro-bind", "/", "/", "--unshare-pid", "--", "/bin/true",
 ], { stdio: "ignore", timeout: 5_000 }).status === 0;
+
+test("the campaign broker checks the pnpm Node version floor", () => {
+  assert.equal(campaignBrokerNodeSupported("v22.12.3"), false);
+  assert.equal(campaignBrokerNodeSupported("v22.13.0\n"), true);
+  assert.equal(campaignBrokerNodeSupported("v24.18.1"), true);
+  assert.equal(campaignBrokerNodeSupported("node: command not found"), false);
+});
 
 test("the local broker runs project code and Git without ambient credentials or access to the provider network", {
   skip: namespaceUsable ? false : "bubblewrap cannot create a user namespace on this host",
@@ -60,6 +67,9 @@ test("the local broker runs project code and Git without ambient credentials or 
     env: {}, encoding: "utf8", stdio: ["ignore", "pipe", "pipe", "pipe"], timeout: 10_000,
   });
   assert.equal(launch.status, 0, launch.stderr || launch.error?.message);
+  const nodeVersion = await runCampaignCommand({ command: "exec /command-runtime/node --version" }, isolation);
+  assert.ok(nodeVersion.outcome === "finished" && nodeVersion.exitCode === 0 && campaignBrokerNodeSupported(nodeVersion.output),
+    JSON.stringify(nodeVersion));
   const listener = createServer((socket) => socket.end());
   await new Promise<void>((resolve) => listener.listen(0, "127.0.0.1", resolve));
   t.after(() => listener.close());

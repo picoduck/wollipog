@@ -575,6 +575,8 @@ const CAMPAIGN_REQUEST_SETTLING_OUTCOMES: ReadonlySet<GovernanceAuditOutcome> = 
   "allowed", "denied", "dismissed", "answered", "timed_out", "aborted", "revoked", "superseded",
 ]);
 const CAMPAIGN_EVENT_TEXT_MAX_CHARS = 120;
+const ANTIGRAVITY_BROKER_LOCATION_REFUSAL =
+  "Choose a verified github.com Location for the Full Control Google Antigravity command broker.";
 
 /** Child-authored text (a request title or resource key) bound for an Orchestrator's synthetic
  * turn. It stays on one line inside the JSON metadata, and without brackets it cannot imitate the
@@ -4676,6 +4678,13 @@ export class SessionsService {
       if (!preflight.supported || !campaignBoundaryCurrent(campaignController)) {
         return campaignRefusalFail(preflight.requirement ?? preflight.reason ?? "campaign authority boundary is stale");
       }
+      if (antigravityFullControlChild) {
+        const brokerRefusal = this.antigravityBrokerHostRefusal(runner);
+        if (brokerRefusal) return fail(brokerRefusal, 409);
+        if (campaignRepositoryLocation(campaignBoundaryRepositoryAt(this.db, campaignController, { runnerId: req.runnerId, workspaceId }))?.forge !== "github") {
+          return fail(ANTIGRAVITY_BROKER_LOCATION_REFUSAL, 409);
+        }
+      }
       // The paced-video reviewer the root launches for a child, and a review its requester asked for.
       const misplaced = !imageReview && this.campaignPlacementRefusal(campaignController, parentSession, req,
         creationContext?.[PREPARED_MEDIA_CAPTURE]?.decision.sessionId ?? creationContext?.review?.policy.requesterSessionId);
@@ -4697,7 +4706,8 @@ export class SessionsService {
       this.db.boxIdForRunner(req.runnerId) !== null,
       {
         executionTargetId: snapshotSpec?.executionTarget?.id ?? req.executionTargetId,
-        useWorktree: snapshotSpec?.useWorktree ?? req.useWorktree,
+        useWorktree: snapshotSpec?.useWorktree ?? req.useWorktree ??
+          (antigravityFullControlChild && !req.executionTargetId ? true : undefined),
         agentId: snapshotSpec?.agentId ?? req.agentId,
         agentContext: launch.context,
       },
@@ -4728,8 +4738,8 @@ export class SessionsService {
       launch = { ...launch, version: targetCandidate?.version, capabilities: undefined };
     }
     const useWorktree = resolvedTarget.useWorktree;
-    if (antigravityFullControlChild && executionTarget.adapter !== "host") {
-      return fail("Choose a native host execution target for a Full Control Google Antigravity worker.", 409);
+    if (antigravityFullControlChild && (executionTarget.adapter !== "host" || !useWorktree)) {
+      return fail("Choose a native host managed worktree for a Full Control Google Antigravity worker.", 409);
     }
     // Refused before anything is created (#4901): the runner would make the worktree, then fail
     // the launch and leave it behind.
@@ -12623,19 +12633,37 @@ export class SessionsService {
     }
   }
 
-  /** Before dispatch, report the reviewer available to this worker on the selected machine.
-   * Admission repeats the check using the final project, account settings and model. */
+  private antigravityBrokerHostRefusal(runner: RunnerView | null | undefined): string | null {
+    if (runner?.os !== "linux") return "Choose a native Linux runner for the Full Control Google Antigravity command broker.";
+    switch (runner.runtime?.antigravityCampaignBroker) {
+      case "ready": return null;
+      case "unsupported_host": return "Use a native Linux runner running as a non-root user for the Google Antigravity command broker.";
+      case "network_denied": return "Choose a runner whose network policy allows the scoped Google Antigravity forge broker.";
+      case "system_tools_missing": return "The Google Antigravity command broker requires trusted system bubblewrap and Git on this runner.";
+      case "system_node_unsupported": return "The packaged Google Antigravity command broker requires trusted system Node.js 22.13 or newer in /usr/bin or /bin.";
+      default: return "This runner did not report Google Antigravity command broker readiness. Update or choose another runner.";
+    }
+  }
+
+  /** Before dispatch, report broker and reviewer readiness for the candidate Locations on the
+   * selected machine. Admission repeats the check using the final Location and model. */
   antigravityChildPreflight(behavior: OrchestratorCampaignPolicy["behavior"], runner: RunnerView,
-    userId: string | null, projectId: string | null, fixedOnly = false): { ready: boolean; reason: string } | undefined {
+    userId: string | null, projectId: string | null, repositories: readonly (string | null)[],
+    fixedOnly = false): { ready: boolean; reason: string } | undefined {
     const fixed = behavior.childHarness;
     if ((fixed && (fixed.driver !== "acp" || fixed.agentId !== ANTIGRAVITY_AGENT_ID || fixed.context.kind !== "native")) ||
         (fixedOnly && !fixed)) return undefined;
     if (!this.db.nativeAntigravityProfile(runner.runnerId, ANTIGRAVITY_AGENT_ID)) {
       return fixed ? { ready: false, reason: "Choose a machine with the runner-discovered native Google Antigravity profile." } : undefined;
     }
-    if (!runnerSupportsProtocol(runner.protocolVersion, "antigravityFullControlChild")) {
-      return { ready: false, reason: runnerCapabilityRequirementError(runner.protocolVersion, "antigravityFullControlChild",
-        "Google Antigravity full control children").error };
+    if (!runnerSupportsProtocol(runner.protocolVersion, "antigravityCampaignBrokerAdmission")) {
+      return { ready: false, reason: runnerCapabilityRequirementError(runner.protocolVersion, "antigravityCampaignBrokerAdmission",
+        "the Google Antigravity command broker").error };
+    }
+    const brokerRefusal = this.antigravityBrokerHostRefusal(runner);
+    if (brokerRefusal) return { ready: false, reason: brokerRefusal };
+    if (!repositories.some(repository => campaignRepositoryLocation(repository)?.forge === "github")) {
+      return { ready: false, reason: ANTIGRAVITY_BROKER_LOCATION_REFUSAL };
     }
     const agent = runner.agents.find(entry => entry.id === ANTIGRAVITY_AGENT_ID);
     if (!agent || !agentAvailableForImplicitLaunch(agent)) {
@@ -12660,6 +12688,11 @@ export class SessionsService {
       this.pacedVideoInstallationContract(session.runnerId, session.agentId),
       this.db.campaignAntigravityRequester(session.id, controller!.id));
     if (!preflight.supported) return preflight.requirement ?? preflight.reason!;
+    const brokerRefusal = this.antigravityBrokerHostRefusal(this.db.getRunner(session.runnerId));
+    if (brokerRefusal) return brokerRefusal;
+    if (!session.useWorktree || campaignRepositoryLocation(campaignBoundaryRepositoryAt(this.db, controller!, session))?.forge !== "github") {
+      return "Continue this Full Control Google Antigravity worker in a native managed worktree at its verified github.com Location.";
+    }
     if (config?.permissionMode === ANTIGRAVITY_FULL_PERMISSIONS_MODE.id) {
       return "Full Permissions Mode is unavailable for Full Control Google Antigravity workers. Use Default or managed Worktree Auto.";
     }

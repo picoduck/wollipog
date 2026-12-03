@@ -14,6 +14,7 @@ import { DiscoveryCoordinator } from "./discovery-recovery.js";
 import { PullRequestWatcher } from "./pull-request-watches.js";
 import { removeConfiguredWorkspace, WorkspaceRemovals } from "./workspace-removals.js";
 import { contextGhRunner } from "./campaign-forge-status.js";
+import { campaignBrokerHostReadiness } from "./campaign-command-broker.js";
 import { MediaReviewerDispatcher, installedMediaReviewer } from "./media-reviewer-dispatcher.js";
 import { MediaReviewerAdvertisement } from "./media-reviewer-advertisement.js";
 /**
@@ -677,6 +678,7 @@ const metadata: RunnerMetadata = {
       : {}),
   })),
   runtime: {
+    antigravityCampaignBroker: campaignBrokerHostReadiness(config.executionIsolation.network),
     campaignLaunchInspection: { version: 4 },
     dataDir: config.dataDir,
     worktreeRoot: resolve(config.dataDir, "worktrees"),

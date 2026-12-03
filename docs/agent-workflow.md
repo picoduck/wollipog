@@ -49,6 +49,22 @@ provider, Human Required exceptions, unsupported or degraded capabilities, and e
 mandatory human rule with its exact source and typed route to the owner. It asks nothing and waits
 for nobody; the shipped authority reference lists what it names.
 
+Full Control Google Antigravity workers use their generated managed worktree at a verified
+github.com Location. Before dispatch, confirm the selected runner and control plane support the
+command broker, the machine reports its host prerequisites, and a cross-family reviewer is
+available. The runner uses native Linux, trusted system bubblewrap and Git, and a network policy
+that permits scoped forge operations. A packaged runner also needs trusted system Node.js 22.13
+or newer in `/usr/bin` or `/bin`. Check the project's own Node requirement if it is stricter.
+Each launch verifies the command namespace and requires the session-scoped Wollipog MCP server.
+
+- Run local build, test, and Git commands with `run_campaign_command`. Include the project’s
+  authorized commit identity when setting Git `user.name` and `user.email`.
+- Call `install_campaign_packages` without arguments when the project uses pnpm and approved
+  worktree setup has seeded the worktree-local store. The broker install is offline and frozen.
+- Use `run_campaign_forge` for `fetch`, `push`, `open_pull_request`, `view_pull_request`, and
+  `check_pull_request`. Push before opening. Prefer `Refs #N` for issue references.
+  Continue to use typed decisions for merge and branch deletion.
+
 A root's question to its owner, whatever its topic, must be an Owner Question through
 `request_owner_decision` with `kind: "question"`, never only prose. Never end a turn with a blocker
 that needs the owner without a typed request or a recorded handoff naming the reason and next
