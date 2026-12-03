@@ -135,14 +135,14 @@ export function registerAssistantStatusOperations(operations: AssistantOperation
         };
         if (!mutate) {
           const result = await invoke();
-          const currentOwner = await ctx.recheck();
+          await ctx.recheck();
           authorizeRelated();
           if (inventory && result.status < 400) {
             // Facets and totals can describe projects that have no rows on this page.
             const currentProjects = db.assistantConnections.get(ctx.connection.id)!.grant.projects;
-            if (currentOwner.role !== owner.role || (currentProjects !== "all" &&
-                (projects === "all" || projects.some(project => !currentProjects.includes(project))))) {
-              throw new AssistantRefusal("The archive audience changed or a project was excluded. Refresh session_archive_list.");
+            if (currentProjects !== "all" &&
+                (projects === "all" || projects.some(project => !currentProjects.includes(project)))) {
+              throw new AssistantRefusal("A project was excluded from the archive audience. Refresh session_archive_list.");
             }
             for (const session of (result.body as {sessions: {id: string}[]}).sessions) authorizeRelated(session.id);
           }

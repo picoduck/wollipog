@@ -20476,9 +20476,12 @@ a.tab { text-decoration: none; }
   .archive-sheet-trigger { display: block; }
 }
 @media (max-width: 760px) {
+  .archive-query > input { text-overflow: ellipsis; }
   .archive-show { display: none; }
   .archive-desktop-facets { display: none; }
   .archive-sheet-trigger { display: block; }
+  /* Chromium paints its native tap highlight over the sheet this button opens. */
+  .archive-sheet-trigger > .filter-btn { -webkit-tap-highlight-color: transparent; }
   .archive-sheet-show { display: grid; }
 }
 @media (pointer: coarse) {

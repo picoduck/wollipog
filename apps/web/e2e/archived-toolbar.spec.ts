@@ -70,6 +70,18 @@ test.describe("archive toolbar with long values on a touch phone", () => {
       const filter = page.getByRole("button", { name: /^Filters/ });
       await filter.tap();
       const dialog = page.getByRole("dialog", { name: "Filters" });
+      const close = dialog.getByRole("button", { name: "Close", exact: true });
+      await expect(close).toBeVisible();
+      await expect.poll(() => close.evaluate((button) => {
+        const { x, y, width, height } = button.getBoundingClientRect();
+        const glyph = button.querySelector("svg")!.getBoundingClientRect();
+        return width === 44 && height === 44 &&
+          Math.abs(glyph.x + glyph.width / 2 - (x + width / 2)) < 1 &&
+          Math.abs(glyph.y + glyph.height / 2 - (y + height / 2)) < 1 &&
+          button.contains(document.elementFromPoint(x + width / 2, y + height / 2));
+      })).toBe(true);
+      // Chromium's native highlight can paint over the sheet even when hit testing is correct.
+      expect(await filter.evaluate((node) => getComputedStyle(node).webkitTapHighlightColor)).toBe("rgba(0, 0, 0, 0)");
       await dialog.getByRole("radio", { name: "All", exact: true }).tap();
       for (const [label, value] of [
         ["Project", /^A long Project/],
@@ -84,6 +96,7 @@ test.describe("archive toolbar with long values on a touch phone", () => {
       await dialog.getByRole("button", { name: "Done" }).tap();
       await expect(page.locator(".chips .chip")).toHaveCount(6);
       await expect(page.locator(".archive-item")).toHaveCount(50);
+      expect(await page.getByRole("searchbox").evaluate((node) => getComputedStyle(node).textOverflow)).toBe("ellipsis");
       await page.getByRole("searchbox").fill("usage");
       await expect(page.getByRole("button", { name: "Clear Search", exact: true })).toBeVisible();
       await expect(page.locator(".archive-item").first().locator("mark")).toBeVisible();
