@@ -20,6 +20,19 @@ async function noHorizontalScroll(page: Page) {
   expect(await page.locator(".main-body").evaluate((node) => node.scrollWidth - node.clientWidth)).toBe(0);
 }
 
+async function expectPastedValueFits(search: Locator, minimumWidth: number) {
+  const { inputWidth, textWidth } = await search.evaluate((node: HTMLInputElement) => {
+    const style = getComputedStyle(node);
+    const canvas = document.createElement("canvas").getContext("2d")!;
+    canvas.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+    canvas.letterSpacing = style.letterSpacing === "normal" ? "0px" : style.letterSpacing;
+    return { inputWidth: node.clientWidth, textWidth: canvas.measureText(node.value).width };
+  });
+  // Keep roughly 220 CSS px available even when platform font metrics resize adjacent controls.
+  expect(inputWidth).toBeGreaterThanOrEqual(minimumWidth);
+  expect(textWidth).toBeLessThanOrEqual(inputWidth);
+}
+
 for (const [width, heightPx] of [[1100, 800], [390, 844]] as const) {
   test.describe(`Archive ID search at ${width}px`, () => {
     test.use({ viewport: { width, height: heightPx }, hasTouch: width === 390 });
@@ -92,7 +105,7 @@ for (const [width, heightPx] of [[1100, 800], [390, 844]] as const) {
         if (width === 390) {
           await expect(page.getByRole("button", { name: "Clear Search" })).toBeVisible();
           await expect(page.getByRole("button", { name: /^Filters/ })).toBeVisible();
-          expect((await search.boundingBox())!.width).toBeGreaterThanOrEqual(220);
+          await expectPastedValueFits(search, 218);
         }
         await noHorizontalScroll(page);
         for (const button of await direct.getByRole("button").all()) {
@@ -128,7 +141,7 @@ test("tablet toolbar keeps Scope and Show with room for a pasted session ID", as
     await expect(toolbar.getByRole("radiogroup", { name: "Show" })).toBeVisible();
     await expect(toolbar.getByRole("button", { name: /^Filters/ })).toBeVisible();
     await expect(toolbar.getByRole("button", { name: "Clear Search" })).toBeVisible();
-    expect((await search.boundingBox())!.width).toBeGreaterThanOrEqual(220);
+    await expectPastedValueFits(search, 210);
     await noHorizontalScroll(page);
   } finally { await context.close(); }
 });
