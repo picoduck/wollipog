@@ -1,7 +1,10 @@
 import React from "react";
 import { createRoot } from "react-dom/client";
-import { archiveSessionType, type ArchiveSessionFacets, type ControlPlaneToUi, type SessionView } from "@wollipog/protocol";
-import { stableArchiveOrder } from "../archive-browser.js";
+import {
+  ARCHIVE_SESSION_TYPE_LABELS, archiveSessionSearch, archiveSessionType, type ArchiveSessionExcludingFilter,
+  type ArchiveSessionFacets, type ArchiveSessionMatchSource, type ControlPlaneToUi, type SessionView,
+} from "@wollipog/protocol";
+import { archiveSessionMetadata, lifecycleSearchLabels, stableArchiveOrder } from "../archive-browser.js";
 import { api, ApiError, type ApiClient } from "../api.js";
 import { ApiProvider } from "../api-context.js";
 import type { ViewNavigation } from "../navigation.js";
@@ -38,6 +41,7 @@ function session(index: number, title: string, overrides: Partial<SessionView> =
 
 const longProject = "A long Project name for the Archived Sessions layout stress fixture";
 const longAgent = "A long Agent name for the Archived Sessions layout stress fixture";
+const idLookup = params.has("id-lookup");
 const sessions = params.has("stress")
   ? Array.from({ length: 70 }, (_, index) => session(index + 1,
     index === 0
@@ -60,6 +64,21 @@ const sessions = params.has("stress")
     session(6, "Review the Active Release", { archived: false, status: "running" }),
   ] : []),
 ];
+const transcripts = new Map<string, string>();
+if (idLookup) {
+  sessions[0]!.id = "s_0123456789a0";
+  sessions[1]!.id = "s_0123456789a1";
+  sessions[1]!.title = "Record the launch outcomes";
+  sessions[2]!.id = "s_0123456789a2";
+  sessions[2]!.title = "Confirm rollout readiness";
+  sessions.push(
+    session(60, "Plan the rollout and review the production checklist", { id: "s_0123456789ab" }),
+    session(71, "Investigate a live checkpoint restore", { id: "s_0123456789ac", archived: false, status: "running" }),
+  );
+  transcripts.set(sessions[0]!.id, "For release history, see the rollout plan in s_0123456789ab.");
+  transcripts.set(sessions[1]!.id, "I picked up the rollout checklist from s_0123456789ab.");
+  transcripts.set(sessions[2]!.id, "The launch follow-up references s_0123456789ac.");
+}
 if (params.has("sort-order")) {
   sessions[1]!.updatedAt = NOW;
   sessions[2]!.createdAt = NOW - 20 * DAY;
@@ -151,6 +170,66 @@ const client = {
     if (scenario === "revalidation" && document.visibilityState === "visible" && refreshRequested) throw new Error("Refresh unavailable.");
     browse.requests++;
     if (browse.invalid && input.cursor) throw new ApiError("cursor is invalid", 400);
+    if (idLookup) {
+      // This scenario's displayed snippets come from the seeded transcript that matched the
+      // request. Keep the other scenarios' fixed snippets for their existing layout contracts.
+      const { scope, text, generatedId } = archiveSessionSearch(input.q ?? "", input.scope);
+      const needle = text.toLowerCase();
+      const direct = sessions.find((item) => item.id === (generatedId ?? (scope === "id" ? text : undefined)));
+      const sources = new Map<string, ArchiveSessionMatchSource[]>();
+      const snippets: Record<string, string> = {};
+      const excludes = (item: SessionView): ArchiveSessionExcludingFilter[] => {
+        const type = archiveSessionType(item);
+        return ([
+          ["archive", input.archive !== "all" && item.archived !== (input.archive === "archived")],
+          ["lifecycle", input.lifecycle !== "all" && input.lifecycle !== item.status],
+          ["type", input.type && input.type !== "all" && input.type !== type],
+          ["project", input.project && input.project !== item.projectName],
+          ["location", input.location && input.location !== item.workspaceName],
+          ["agent", input.agent && input.agent !== item.agentName],
+        ] as const).flatMap(([key, selected]) => selected ? [key] : []);
+      };
+      const results = (generatedId && !direct ? [] : sessions).filter((item) => {
+        if (excludes(item).length) return false;
+        if (!needle) return true;
+        const matches: ArchiveSessionMatchSource[] = [];
+        if (scope !== "transcripts" && item.id.toLowerCase().includes(needle)) matches.push("id");
+        if (scope === "all" || scope === "metadata") {
+          if (item.title.toLowerCase().includes(needle)) matches.push("title");
+          if ([...Object.values(archiveSessionMetadata(item)), ...lifecycleSearchLabels(item.status),
+            ARCHIVE_SESSION_TYPE_LABELS[archiveSessionType(item)]].some((label) => label.toLowerCase().includes(needle))) matches.push("metadata");
+        }
+        const transcript = transcripts.get(item.id);
+        const index = transcript?.toLowerCase().indexOf(needle) ?? -1;
+        if ((scope === "all" || scope === "transcripts") && transcript && index >= 0) {
+          matches.push("transcript");
+          snippets[item.id] = transcript.slice(0, index) + "⟪" + transcript.slice(index, index + needle.length) + "⟫" +
+            transcript.slice(index + needle.length);
+        }
+        sources.set(item.id, matches);
+        return matches.length > 0;
+      }).sort((left, right) => stableArchiveOrder(left, right, input.sort));
+      const offset = input.cursor ? 50 : 0;
+      const page = results.slice(offset, offset + 50);
+      const hasMore = results.length > offset + page.length;
+      const excludedBy = direct ? excludes(direct) : [];
+      return {
+        sessions: page,
+        snippets,
+        matchSources: Object.fromEntries(page.map(({ id }) => [id, sources.get(id) ?? []])),
+        metadata: Object.fromEntries(page.map((item) => [item.id, archiveSessionMetadata(item)])),
+        exactIdMatch: direct ? { session: direct, metadata: archiveSessionMetadata(direct), matchesFilters: !excludedBy.length, excludedBy } : null,
+        nextCursor: hasMore ? "page-2" : null,
+        hasMore,
+        totalCount: results.length,
+        facets: {
+          projects: [...new Set(sessions.map((item) => item.projectName!))],
+          locations: [...new Set(sessions.map((item) => item.workspaceName!))],
+          agents: [...new Set(sessions.map((item) => item.agentName!))],
+          types,
+        },
+      };
+    }
     const matched = (scenario === "empty" || scenario === "no-matches" ? [] : sessions)
       .filter((item) => (input.archive === "all" || (input.archive === "unarchived" ? !item.archived : item.archived))
       && (!input.q || scenario !== "replacement" || item.title.toLowerCase().includes(input.q.toLowerCase()))

@@ -14,6 +14,9 @@ import type {
   AccessScopeChangePreview,
   ArchiveSessionMetadata,
   ArchiveSessionSort,
+  ArchiveSessionSearchScope,
+  ArchiveSessionMatchSource,
+  ArchiveExactIdMatch,
   ArchiveSessionFacets,
   ArchiveSessionTypeFilter,
   ApprovalQueueItem,
@@ -1169,6 +1172,7 @@ export function createApiClient(transport: ApiTransport) {
     q?: string;
     sort?: ArchiveSessionSort;
     type?: ArchiveSessionTypeFilter;
+    scope?: ArchiveSessionSearchScope;
   }) => {
     const query = new URLSearchParams();
     if (input.cursor !== undefined) query.set("cursor", input.cursor);
@@ -1180,10 +1184,13 @@ export function createApiClient(transport: ApiTransport) {
     if (input.q !== undefined) query.set("q", input.q);
     if (input.sort !== undefined) query.set("sort", input.sort);
     if (input.type !== undefined && input.type !== "all") query.set("type", input.type);
+    if (input.scope !== undefined && input.scope !== "all") query.set("scope", input.scope);
     return req<{
       sessions: SessionView[];
       snippets: Record<string, string>;
       metadata: Record<string, ArchiveSessionMetadata>;
+      matchSources?: Record<string, ArchiveSessionMatchSource[]>;
+      exactIdMatch?: ArchiveExactIdMatch | null;
       nextCursor: string | null;
       hasMore: boolean;
       totalCount: number;

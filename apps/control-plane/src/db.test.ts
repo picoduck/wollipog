@@ -43,7 +43,7 @@ import {
   type ManagedBackgroundJobSnapshot,
   type OrchestratorCampaignPolicy,
 } from "@wollipog/protocol";
-import { archiveSessionPage } from "./archive-session-page.js";
+import { archiveSessionPage, readArchiveSessionPage, type ArchiveSessionPageQuery } from "./archive-session-page.js";
 import { artifactReadSession, buildAuthorizedArtifactExport } from "./artifact-exports.js";
 import { artifactBlobFilePath } from "./artifact-blob-store.js";
 import { parseRateTable } from "./usage-pricing.js";
@@ -9679,6 +9679,90 @@ test("archive SQL counts matching rows within the principal and assistant projec
   assert.deepEqual(matches("Idle"), ["resting"]);
   assert.deepEqual(matches("shared search", [first.id]), ["waiting"]);
   assert.deepEqual(matches("shared search", []), []);
+});
+
+test("archive exact lookup bypasses filters, reports match sources, and avoids FTS in ID and Metadata scopes", () => {
+  const db = withRunner();
+  const principal = localOwner();
+  const id = "s_0123456789ab";
+  const project = db.createProject({ name: "Release" });
+  db.createSession(newSession({ id, projectId: project.id, title: "Original session" }));
+  db.createSession(newSession({ id: "metadata-only", title: `Title mentions ${id}` }));
+  db.createSession(newSession({ id: "transcript-only", title: "Follow-up session" }));
+  db.setSessionArchived("metadata-only", true, 2_000);
+  db.setSessionArchived("transcript-only", true, 3_000);
+  db.appendEvent("transcript-only", { kind: "agent_message", text: `The earlier discussion was in ${id}.` }, 3_001);
+  const read = (query: ArchiveSessionPageQuery) => {
+    const result = readArchiveSessionPage(db, principal, query);
+    assert.ok(!("error" in result));
+    return result;
+  };
+  const all = read({ q: `agent/${id}` });
+  assert.deepEqual(all.sessions.map((item) => item.id), ["transcript-only", "metadata-only"]);
+  assert.deepEqual(all.matchSources, { "transcript-only": ["transcript"], "metadata-only": ["title"] });
+  assert.match(all.snippets["transcript-only"]!, /⟪s_0123456789ab⟫/);
+  assert.equal(all.exactIdMatch?.session.id, id);
+  assert.equal(all.exactIdMatch?.metadata.project, "Release");
+  assert.equal(all.exactIdMatch?.matchesFilters, false);
+  assert.deepEqual(all.exactIdMatch?.excludedBy, ["archive"]);
+  const excluded = read({ q: id, type: "review", lifecycle: "completed", project: "Other", agent: "Other", location: "Other" });
+  assert.deepEqual(excluded.exactIdMatch?.excludedBy, ["archive", "lifecycle", "type", "project", "location", "agent"]);
+  const transcripts = read({ q: id, scope: "transcripts" });
+  assert.deepEqual(transcripts.sessions.map((item) => item.id), ["transcript-only"]);
+  assert.equal(transcripts.exactIdMatch, null);
+
+  // A candidate or snippet FTS query fails with the index removed, even if it would return zero hits.
+  db.raw().exec("DROP TABLE session_events_fts");
+  assert.throws(() => read({ q: id, scope: "transcripts" }), /no such table: session_events_fts/);
+  const meta = read({ q: id, scope: "metadata", archive: "all" });
+  assert.deepEqual(new Set(meta.sessions.map((item) => item.id)), new Set([id, "metadata-only"]));
+  assert.deepEqual(meta.matchSources, { [id]: ["id"], "metadata-only": ["title"] });
+  assert.deepEqual(meta.snippets, {});
+  assert.equal(meta.exactIdMatch, null);
+  for (const query of [{ q: id, scope: "id" }, { q: `id:${id}` }, { q: "23456789", scope: "id" }] as const) {
+    const result = read({ ...query, archive: "all" });
+    assert.deepEqual(result.sessions.map((item) => item.id), [id]);
+    assert.deepEqual(result.matchSources, { [id]: ["id"] });
+    assert.deepEqual(result.snippets, {});
+  }
+  assert.equal(read({ q: `id:${id}`, archive: "all" }).exactIdMatch?.matchesFilters, true);
+});
+
+test("archive exact-ID responses do not distinguish missing IDs from out-of-scope sessions", () => {
+  const db = withRunner();
+  const owner = localOwner();
+  const viewer = { ...owner, userId: "fixture-reader", role: "viewer" as const, localBootstrap: false };
+  const foreign = { ...owner, organizationId: "org_other", localBootstrap: false };
+  const team = db.createIdentityTeam({ organizationId: owner.organizationId, name: "Private Team",
+    teamId: "private-team", memberUserIds: [owner.userId], now: 1 });
+  const thread = db.assistantThreads.reserve(owner, "codex", null, 1);
+  const project = db.createProject({ name: "Restricted Project" });
+  const orgId = "s_0123456789a1", teamId = "s_0123456789a2", threadId = "s_0123456789a3";
+  db.createSession(newSession({ id: orgId, projectId: project.id }));
+  db.createSession(newSession({ id: teamId, scope: { organizationId: owner.organizationId,
+    owner: { kind: "team", teamId: team.teamId } } }));
+  db.createSession(newSession({ id: threadId, role: "assistant", assistantThreadId: thread }));
+  db.createSession(newSession({ id: "visible-mentions" }));
+  const missingId = "s_0123456789af";
+  db.appendEvent("visible-mentions", { kind: "agent_message", text: `Mentions ${teamId} and ${threadId}.` }, 3_001);
+  const read = (principal: HumanPrincipal, q: string, projectIds?: string[]) => {
+    const result = readArchiveSessionPage(db, principal, { q, archive: "all" }, projectIds);
+    assert.ok(!("error" in result));
+    return result;
+  };
+  for (const id of [orgId, teamId, threadId]) assert.equal(read(owner, id).exactIdMatch?.session.id, id);
+  for (const [principal, id, projectIds] of [
+    [foreign, orgId, undefined], [viewer, teamId, undefined],
+    [{ ...owner, userId: viewer.userId }, threadId, undefined], [owner, orgId, []],
+  ] as const) {
+    const projects = projectIds ? [...projectIds] : undefined;
+    for (const prefix of ["", "id:"]) {
+      const absent = read(principal, prefix + missingId, projects);
+      assert.equal(absent.exactIdMatch, null);
+      assert.deepEqual(absent.sessions, []);
+      assert.deepEqual(read(principal, prefix + id, projects), absent);
+    }
+  }
 });
 
 test("archive type filters and metadata search use authorized SQLite rows before paging", () => {

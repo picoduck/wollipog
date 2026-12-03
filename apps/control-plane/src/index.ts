@@ -35,9 +35,8 @@ import { canMutateQuestionPolicy } from "./question-policy.js";
 import { registerReviewerSecurityRoutes } from "./reviewer-security-route.js";
 import { automaticAccountSwitchForRunner } from "./automatic-account-switch-compatibility.js";
 import {
-  archiveSessionPage,
+  readArchiveSessionPage,
   parseArchiveSessionPageQuery,
-  type ArchiveSessionPageQuery,
 } from "./archive-session-page.js";
 import {
   MAX_RUNNER_CLIENT_MESSAGE_BYTES,
@@ -3847,33 +3846,8 @@ ownerSessionStatus.define("GET", "/api/sessions/archive-page", async (req, reply
   if ("error" in query) return reply.code(400).send(query);
   const q = (query.q ?? "").trim();
   if (q.length > 256) return reply.code(400).send({ error: "q is too long (max 256 characters)" });
-  const principal = req.principal;
-  const candidatePage = principal
-    ? db.archiveSessionCandidatePageForPrincipal(principal, query, req.projectIds)
-    : { sessions: [], transcriptSessionIds: [], totalCount: 0, facets: { projects: [], locations: [], agents: [], types: {} } };
-  if ("error" in candidatePage) return reply.code(400).send(candidatePage);
-  const page = archiveSessionPage({
-    sessions: candidatePage.sessions,
-    query,
-    transcriptHits: new Map(candidatePage.transcriptSessionIds.map((sessionId) => [sessionId, ""])),
-  });
-  if ("error" in page) return reply.code(400).send(page);
-  const sessions = page.sessionIds.flatMap((sessionId) => {
-    const session = db.getSession(sessionId);
-    return session ? [withSessionCommandPermissions(db, principal, session)] : [];
-  });
-  const snippets = q.length >= 2
-    ? Object.fromEntries(db.searchEvents(q, Math.max(1, sessions.length), sessions.map((session) => session.id))
-      .map((hit) => [hit.sessionId, hit.snippet]))
-    : {};
-  const { sessionIds: _sessionIds, ...pagination } = page;
-  return {
-    ...pagination,
-    totalCount: candidatePage.totalCount,
-    facets: candidatePage.facets,
-    sessions,
-    snippets,
-  };
+  const page = readArchiveSessionPage(db, req.principal ?? null, query, req.projectIds);
+  return "error" in page ? reply.code(400).send(page) : page;
 });
 
 registerSessionLookupRoute(app, { db, requestPrincipal,withQueue: (session) => hub.withQueue(session,true) });

@@ -155,7 +155,14 @@ export async function verifyStatus(app: FastifyInstance, operations: AssistantOp
     assert.deepEqual(assistantType.body, ownerType.json());
     assert.equal((await app.inject({url: `${archiveUrl}?type=invalid`, headers})).statusCode, 400);
     assert.equal((await call("session_archive_list", {query: {type: "invalid"}})).status, 400);
+    assert.equal((await call("session_archive_list", {query: {scope: "invalid"}})).status, 400);
     db.assistantConnections.configure(issued.connection.id, {operations: "all", projects: [granted.id]});
+    const direct = await call("session_archive_list", {query: {scope: "id", q: "status-visible"}});
+    assert.equal(direct.body.exactIdMatch.session.id, "status-visible");
+    assert.equal(direct.body.exactIdMatch.matchesFilters, false);
+    const missing = await call("session_archive_list", {query: {scope: "id", q: "status-absent"}});
+    assert.equal(missing.body.exactIdMatch, null);
+    assert.deepEqual((await call("session_archive_list", {query: {scope: "id", q: "status-hidden"}})).body, missing.body);
     await assert.rejects(call("session_status", {sessionId: "status-hidden"}), /excluded/);
     const archive = await call("session_archive_list", {query: {archive: "all"}});
     assert.equal(archive.status, 200);
@@ -172,6 +179,7 @@ export async function verifyStatus(app: FastifyInstance, operations: AssistantOp
     await assert.rejects(call("request_list", {sessionId: "status-root"}), /excluded|outside/);
     // Archive SQL filters root rows, but each root view also embeds campaign children.
     await assert.rejects(call("session_archive_list", {query: {archive: "all"}}), /excluded/);
+    await assert.rejects(call("session_archive_list", {query: {scope: "id", q: "status-root"}}), /excluded/);
     db.appendEvent("status-root", {kind: "agent_message", text: "Root fixture result", final: true}, Date.now());
     db.appendEvent("status-root", {kind: "agent_response_completed"}, Date.now());
     const rootRevision = db.getSession("status-root")!.attention!.result!.revision;

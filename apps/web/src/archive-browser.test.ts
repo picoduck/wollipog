@@ -52,6 +52,7 @@ function session(overrides: Partial<SessionView> = {}): SessionView {
 
 const defaults: ArchiveBrowserFilters = {
   query: "",
+  scope: "all",
   project: null,
   location: null,
   agent: null,

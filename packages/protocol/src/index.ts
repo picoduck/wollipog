@@ -6948,6 +6948,38 @@ export interface ArchiveSessionMetadata {
   agent: string;
 }
 
+export const ARCHIVE_SESSION_SEARCH_SCOPES = ["all", "metadata", "transcripts", "id"] as const;
+export type ArchiveSessionSearchScope = typeof ARCHIVE_SESSION_SEARCH_SCOPES[number];
+export type ArchiveSessionMatchSource = "id" | "title" | "metadata" | "transcript";
+export type ArchiveSessionExcludingFilter = "archive" | "project" | "location" | "agent" | "lifecycle" | "type";
+
+export interface ArchiveExactIdMatch {
+  session: SessionView;
+  metadata: ArchiveSessionMetadata;
+  matchesFilters: boolean;
+  excludedBy: ArchiveSessionExcludingFilter[];
+}
+
+export function isArchiveSessionSearchScope(value: unknown): value is ArchiveSessionSearchScope {
+  return ARCHIVE_SESSION_SEARCH_SCOPES.some((scope) => scope === value);
+}
+
+export function archiveSessionSearch(raw: string, selectedScope: ArchiveSessionSearchScope = "all") {
+  const trimmed = raw.trim();
+  const inlineId = /^id:/i.test(trimmed);
+  const scope = inlineId ? "id" : selectedScope;
+  const value = inlineId ? trimmed.slice(3).trim() : trimmed;
+  const unquoted = value.replace(/^(["'`])([\s\S]*)\1$/, "$2").trim();
+  // Generated IDs have a fixed form. Accept a complete path component, not a mention
+  // embedded in prose or the first 12 characters of an unrelated identifier.
+  const canResolveId = scope === "all" || scope === "id";
+  const generatedId = canResolveId ? (
+    /^(s_[a-f0-9]{12})$/i.exec(unquoted)?.[1] ??
+    /^(?:agent\/|(?:[^\s]*\/)?\.worktrees\/|(?:[^\s]*\/)?sessions\/)(s_[a-f0-9]{12})(?=$|[/?#])/i.exec(unquoted)?.[1]
+  )?.toLowerCase() : undefined;
+  return { scope, text: generatedId ?? (scope === "id" ? unquoted : value), generatedId };
+}
+
 export const ARCHIVE_SESSION_TYPE_LABELS = {
   orchestrator: "Orchestrator",
   review: "Review",
