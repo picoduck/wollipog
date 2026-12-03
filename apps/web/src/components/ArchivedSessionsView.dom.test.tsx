@@ -575,6 +575,66 @@ test("Filters applies choices immediately, includes searchable long facets, and 
   await fixture.unmount();
 });
 
+for (const theme of ["light", "dark"]) {
+  test(`phone shows, removes, clears, and restores the search scope in ${theme}`, async () => {
+    domWindow.happyDOM.setViewport({ width: 390, height: 844 });
+    domWindow.document.documentElement.setAttribute("data-theme", theme);
+    const query = "Release Notes";
+    const name = "Remove Scope: Transcripts";
+    const titleMatch = session(1, { title: query });
+    const transcriptMatch = session(2, { title: "Release Summary" });
+    const requests: Array<Parameters<ApiClient["archiveSessionPage"]>[0]> = [];
+    writeArchiveBrowse({
+      filters: { scope: "transcripts", query, project: null, location: null, agent: null,
+        lifecycle: "all", archive: "archived", type: "all" },
+      sort: "archived_at", page: 1, cursors: [null], scrollTop: 0, rowId: null,
+    });
+    const fixture = await mount([], {
+      archiveSessionPage: async (input) => {
+        requests.push(input);
+        return archiveResponse(input.scope === "transcripts" ? [transcriptMatch] : [transcriptMatch, titleMatch]);
+      },
+    }, { restoreBrowse: true });
+    try {
+      const trigger = fixture.container.querySelector<HTMLButtonElement>(".archive-sheet-trigger button")!;
+      const badge = () => trigger.querySelector(".count")?.textContent;
+      const titles = () => [...fixture.container.querySelectorAll(".archive-item")].map((row) => row.getAttribute("aria-label"));
+      const click = async (target: HTMLButtonElement) => { await act(async () => fireDomEvent.click(target)); };
+      const chooseScope = async (current: string, value: string) => {
+        await click(trigger);
+        const dialog = fixture.container.querySelector<HTMLElement>('[role="dialog"]')!;
+        await click(button(dialog, `Scope: ${current}`));
+        const option = [...dialog.querySelectorAll<HTMLButtonElement>('[role="option"]')]
+          .find((node) => node.textContent?.trim() === value)!;
+        await click(option);
+        await click(button(dialog, "Done"));
+      };
+      assert.equal(button(fixture.container, name).textContent?.trim(), "Scope: Transcripts");
+      assert.equal(badge(), "1");
+      assert.deepEqual(titles(), [transcriptMatch.title]);
+      await click(button(fixture.container, name));
+      assert.equal(badge(), undefined);
+      assert.deepEqual(titles(), [transcriptMatch.title, titleMatch.title]);
+      assert.equal(requests.at(-1)?.scope, "all");
+      await chooseScope("All", "Transcripts");
+      assert.equal(badge(), "1");
+      await chooseScope("Transcripts", "All");
+      assertNoDomNode(fixture.container.querySelector(".chips"), "All removes the scope chip");
+      assert.equal(badge(), undefined);
+      await chooseScope("All", "Transcripts");
+      await click(button(fixture.container, "Clear Filters"));
+      assertNoDomNode(fixture.container.querySelector(".chips"), "Clear Filters resets scope");
+      assert.equal(badge(), undefined);
+      assert.equal(requests.at(-1)?.q, query);
+      assert.equal(requests.at(-1)?.scope, "all");
+    } finally {
+      await fixture.unmount();
+      domWindow.document.documentElement.removeAttribute("data-theme");
+      domWindow.happyDOM.setViewport({ width: 1440, height: 900 });
+    }
+  });
+}
+
 test("search input debounces to one request and applies the active sort to row order and time", async () => {
   const fixture = await mount([
     session(1, { id: "older", title: "Older", createdAt: 1_000, updatedAt: 9_000, archivedAt: 6_000 }),
