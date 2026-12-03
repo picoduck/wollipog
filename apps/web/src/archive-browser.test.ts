@@ -9,6 +9,7 @@ import {
   mergeArchiveSessionCatalog,
   SESSION_LIFECYCLE_STATES,
   sessionArchiveSearchDetail,
+  stableArchiveOrder,
   type ArchiveBrowserFilters,
 } from "./archive-browser.js";
 
@@ -208,6 +209,21 @@ test("large archives have deterministic ordering", () => {
   const filtered = filterArchiveSessions({ sessions, filters: defaults });
   assert.deepEqual(filtered.slice(0, 2).map((item) => item.id), ["session-000", "session-001"],
     "stable id ordering breaks equal-time ties");
+});
+
+test("archive order uses the active timestamp and breaks ties like SQLite BINARY", () => {
+  const sessions = [
+    session({ id: "A", archivedAt: 20, updatedAt: 40, createdAt: 15 }),
+    session({ id: "B", archivedAt: 30, updatedAt: 30, createdAt: 10 }),
+    session({ id: "a", updatedAt: 20, createdAt: 18 }),
+    session({ id: "𐀀", archivedAt: 20, updatedAt: 20, createdAt: 8 }),
+    session({ id: "\uE000", archivedAt: 20, updatedAt: 20, createdAt: 8 }),
+  ];
+  const ids = (sort?: "archived_at" | "updated_at" | "created_at") => [...sessions]
+    .sort((left, right) => stableArchiveOrder(left, right, sort)).map((item) => item.id);
+  assert.deepEqual(ids(), ["B", "A", "a", "\uE000", "𐀀"]);
+  assert.deepEqual(ids("updated_at"), ["A", "B", "a", "\uE000", "𐀀"]);
+  assert.deepEqual(ids("created_at"), ["a", "A", "B", "\uE000", "𐀀"]);
 });
 
 test("multi-client upserts replace catalog rows without duplicating them", () => {

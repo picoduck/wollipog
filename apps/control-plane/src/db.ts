@@ -14496,6 +14496,7 @@ export class ControlPlaneDb {
   ): {
     sessions: ArchiveSessionCandidate[];
     transcriptSessionIds: string[];
+    totalCount: number;
     facets: { projects: string[]; locations: string[]; agents: string[] };
   } | { error: string } {
     const window = archiveSessionCursorWindow(query);
@@ -14545,12 +14546,6 @@ export class ControlPlaneDb {
         params.push(value);
       }
     }
-    if (window.cursor) {
-      where.push("(session.created_at<? OR (session.created_at=? AND session.id>?))");
-      params.push(window.cursor.afterCreatedAt, window.cursor.afterCreatedAt, window.cursor.afterId);
-      where.push("(session.created_at<? OR (session.created_at=? AND session.id>=?))");
-      params.push(window.cursor.anchorCreatedAt, window.cursor.anchorCreatedAt, window.cursor.anchorId);
-    }
     const q = (query.q ?? "").trim().toLocaleLowerCase();
     const match = q.length >= 2
       ? q.split(/\s+/).filter(Boolean).slice(0, 16).map((term) => `"${term.replace(/"/g, '""')}"`).join(" ")
@@ -14560,29 +14555,49 @@ export class ControlPlaneDb {
       const escaped = `%${q.replace(/!/g, "!!").replace(/%/g, "!%").replace(/_/g, "!_")}%`;
       const localSql = `LOWER(session.id || char(10) || session.title || char(10) || ${projectSql} || char(10) ||
         ${locationSql} || char(10) || ${agentSql} || char(10) ||
-        CASE WHEN session.status='input_required' THEN 'Input Required'
+        CASE WHEN session.status='input_required' THEN 'Awaiting Input' || char(10) || 'Input Required'
+             WHEN session.status='idle' THEN 'Awaiting Prompt' || char(10) || 'Idle'
              ELSE UPPER(SUBSTR(session.status, 1, 1)) || SUBSTR(session.status, 2) END || char(10) ||
         CASE WHEN session.archived=1 THEN 'Archived' ELSE 'Not Archived' END) LIKE ? ESCAPE '!'`;
       where.push(match ? `(${localSql} OR ${transcriptSql})` : localSql);
       params.push(escaped);
       if (match) params.push(match);
     }
+    // The count uses the same authorization and matching predicates as the page,
+    // before cursor fences limit which matching rows can be returned.
+    const { total_count: totalCount } = this.stmt(
+      `SELECT COUNT(*) AS total_count ${joins} WHERE ${where.join(" AND ")}`,
+    ).get(...params) as { total_count: number };
+    const sortSql = {
+      archived_at: "COALESCE(session.archived_at, session.updated_at, session.created_at)",
+      updated_at: "session.updated_at",
+      created_at: "session.created_at",
+    }[window.sort];
+    if (window.cursor) {
+      const { afterValue, afterId, anchorValue, anchorId } = window.cursor;
+      where.push(`(${sortSql}<? OR (${sortSql}=? AND session.id>?))`);
+      params.push(afterValue, afterValue, afterId);
+      where.push(`(${sortSql}<? OR (${sortSql}=? AND session.id>=?))`);
+      params.push(anchorValue, anchorValue, anchorId);
+    }
     const rows = this.stmt(
       `SELECT session.id, session.title, session.project_id, project.name AS project_name,
               session.workspace_id, ${locationSql} AS location_name,
               session.agent_id, agent.name AS agent_name, session.driver, session.archived,
-              session.status, session.created_at, ${pendingArchiveSql} AS pending_archive,
+              session.status, session.created_at, session.updated_at, session.archived_at,
+              ${pendingArchiveSql} AS pending_archive,
               ${stopFailedSql} AS stop_failed,
               ${match ? transcriptSql : "0"} AS transcript_match
        ${joins}
        WHERE ${where.join(" AND ")}
-       ORDER BY session.created_at DESC, session.id ASC
+       ORDER BY ${sortSql} DESC, session.id ASC
        LIMIT ${ARCHIVE_SESSION_PAGE_SIZE + 1}`,
     ).all(...(match ? [match, ...params] : params)) as unknown as Array<{
       id: string; title: string; project_id: string | null; project_name: string | null;
       workspace_id: string | null; location_name: string | null; agent_id: string | null;
       agent_name: string | null; driver: SessionView["driver"]; archived: number;
-      status: SessionStatus; created_at: number; pending_archive: number; stop_failed: number;
+      status: SessionStatus; created_at: number; updated_at: number; archived_at: number | null;
+      pending_archive: number; stop_failed: number;
       transcript_match: number;
     }>;
     const sessions = rows.map((row) => ({
@@ -14601,6 +14616,8 @@ export class ControlPlaneDb {
         : {}),
       status: row.status,
       createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      archivedAt: row.archived_at ?? undefined,
     }));
     const facetValues = (expression: string): string[] => (this.stmt(
       `SELECT DISTINCT ${expression} AS value ${joins}
@@ -14608,6 +14625,7 @@ export class ControlPlaneDb {
     ).all(...authorization.params) as unknown as Array<{ value: string }>).map((row) => row.value);
     return {
       sessions,
+      totalCount,
       transcriptSessionIds: rows.filter((row) => row.transcript_match === 1).map((row) => row.id),
       facets: {
         projects: facetValues(projectSql),

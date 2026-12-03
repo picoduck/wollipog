@@ -10,6 +10,10 @@ for (const width of [1440, 1100, 834, 390]) {
       expect(await rows.evaluateAll((items) => items.map((row) => row.getBoundingClientRect().height))).toEqual([56, 56, 56, 56, 56]);
       expect(await rows.evaluateAll((items) => items.every((row) => row.scrollWidth <= row.clientWidth))).toBe(true);
       await expect(rows.first().locator(".status")).toHaveCount(0);
+      const time = rows.first().locator("time");
+      await expect(time).toBeVisible();
+      await expect(time).toHaveAttribute("datetime", "2026-09-30T12:00:00.000Z");
+      await expect(time).toHaveAttribute("title", /2026/);
       const failed = rows.filter({ hasText: "Fix the Half-Cent Rounding Bug" });
       await expect(failed.locator(".status")).toHaveCount(1);
       await expect(failed.locator(".status")).toHaveText("Stop Failed");
@@ -43,6 +47,29 @@ for (const width of [1440, 1100, 834, 390]) {
       await rows.first().focus();
       await page.keyboard.press("Enter");
       await expect(page).toHaveTitle("Session archived-1");
+    });
+  }
+}
+
+for (const width of [1100, 390]) {
+  for (const theme of ["dark", "light"]) {
+    test(`changing sort updates order and timestamps at ${width}px in ${theme}`, async ({ page }) => {
+      await page.setViewportSize({ width, height: 844 });
+      await page.goto(`/archived-sessions-e2e.html?sort-order&theme=${theme}`);
+      const first = page.locator("[data-archive-row]").first();
+      await expect(first).toHaveAttribute("data-archive-row", "archived-1");
+      const sort = page.getByRole("button", { name: /^Sort:/ });
+      for (const [name, row, timestamp] of [
+        ["Last Activity", "archived-2", "2026-10-16T12:00:00.000Z"],
+        ["Newest Created", "archived-3", "2026-09-26T12:00:00.000Z"],
+      ]) {
+        if (width === 390) await page.getByRole("button", { name: /^Filters/ }).click();
+        await sort.click();
+        await page.getByRole("option", { name, exact: true }).click();
+        if (width === 390) await page.getByRole("button", { name: "Done", exact: true }).click();
+        await expect(first).toHaveAttribute("data-archive-row", row!);
+        await expect(first.locator("time")).toHaveAttribute("datetime", timestamp!);
+      }
     });
   }
 }

@@ -1,9 +1,11 @@
+import { DEFAULT_ARCHIVE_SESSION_SORT, isArchiveSessionSort, type ArchiveSessionSort } from "@wollipog/protocol";
 import type { ArchiveBrowserFilters } from "./archive-browser.js";
 import { SESSION_LIFECYCLE_STATES } from "./archive-browser.js";
 import { ARCHIVE_BROWSE_HISTORY_KEY as KEY } from "./history-position.js";
 
 export interface ArchiveBrowseContext {
   filters: ArchiveBrowserFilters;
+  sort: ArchiveSessionSort;
   page: number;
   cursors: Array<string | null>;
   scrollTop: number;
@@ -24,7 +26,10 @@ export function readArchiveBrowse(): ArchiveBrowseContext | null {
       !value.cursors.every((v, i) => i === 0 ? v === null : typeof v === "string") ||
       typeof value.scrollTop !== "number" || !Number.isFinite(value.scrollTop) || value.scrollTop < 0 ||
       !(value.rowId === null || typeof value.rowId === "string")) return null;
-  return value as ArchiveBrowseContext;
+  return {
+    ...value as ArchiveBrowseContext,
+    sort: isArchiveSessionSort(value.sort) ? value.sort : DEFAULT_ARCHIVE_SESSION_SORT,
+  };
 }
 
 export function writeArchiveBrowse(context: ArchiveBrowseContext): void {
