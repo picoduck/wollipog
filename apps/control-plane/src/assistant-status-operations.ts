@@ -1,3 +1,4 @@
+import { ARCHIVE_SESSION_TYPE_LABELS } from "@wollipog/protocol";
 import type { AuthPrincipal } from "./identity.js";
 import type { ControlPlaneDb } from "./db.js";
 import type { SessionsService } from "./sessions.js";
@@ -63,7 +64,9 @@ export function registerAssistantStatusOperations(operations: AssistantOperation
     const resolveTarget = inventory ? () => ({kind: "inventory", id: "archive"}) : target;
     const properties = { ...(!inventory ? {sessionId: string} : {}),
       ...Object.fromEntries(parameters.map(key => [key, string])),
-      query: {type: "object", additionalProperties: {type: "string"}, description: "The owner read API's query fields, including exact paging cursors/epochs. Values are strings."},
+      query: {type: "object", additionalProperties: {type: "string"},
+        ...(inventory ? {properties: {type: {type: "string", enum: ["all", ...Object.keys(ARCHIVE_SESSION_TYPE_LABELS)]}}} : {}),
+        description: "The owner read API's query fields, including exact paging cursors/epochs. Values are strings."},
       ...(mutate ? {commandId: string, confirmationId: string, payload: {type: "object", description: "The owner API's request fields, including exact revision or reminder compare-and-set fields."}} : {})};
     operations.register({name, destructive,
       description: `${mutate ? "Manage" : "Read"} ${name.replaceAll("_", " ")}. ${mutate ? "Use a stable commandId; reconcile command_get after a lost response." : "Uses the owner read service; grants no action authority."}`,
@@ -115,26 +118,32 @@ export function registerAssistantStatusOperations(operations: AssistantOperation
             }
           }
         };
-        await ctx.recheck();
+        const owner = await ctx.recheck();
         authorizeRelated();
+        const projects = db.assistantConnections.get(ctx.connection.id)!.grant.projects;
         const service = [deps.status, deps.campaign, deps.scope, ...(deps.additional ? [deps.additional] : [])].find(s => s.keys().includes(route));
         if (!service && name !== "session_lookup") throw new AssistantRefusal("The shared owner service is unavailable. Upgrade this control plane.");
         const invoke = async () => {
           const result = name === "session_lookup" ? lookupSessionById(db, ctx.owner, params.id, session => deps.hub.withQueue(session, true))
-            : await service!.execute(route, {principal: ctx.owner, params, query,
+            : await service!.execute(route, {principal: owner, params, query,
           body, entryPoint: "assistant",
           log: deps.log?.child({entryPoint: "assistant", operation: name, ...(mutate ? {commandId: coordinate(args, "commandId")} : {})}),
-          projectIds: db.assistantConnections.get(ctx.connection.id)!.grant.projects === "all" ? undefined
-            : db.assistantConnections.get(ctx.connection.id)!.grant.projects as string[]});
+          projectIds: projects === "all" ? undefined : projects});
           // The HTTP owner adapter applies these shared projections before serialization. MCP
           // needs exactly the same reader-specific filtering, without an HTTP/session identity.
           return {...result, body: withCampaignWorkForResponse(db, ctx.owner, withVisibleCampaignChildren(db, ctx.owner, result.body))};
         };
         if (!mutate) {
           const result = await invoke();
-          await ctx.recheck();
+          const currentOwner = await ctx.recheck();
           authorizeRelated();
           if (inventory && result.status < 400) {
+            // Facets and totals can describe projects that have no rows on this page.
+            const currentProjects = db.assistantConnections.get(ctx.connection.id)!.grant.projects;
+            if (currentOwner.role !== owner.role || (currentProjects !== "all" &&
+                (projects === "all" || projects.some(project => !currentProjects.includes(project))))) {
+              throw new AssistantRefusal("The archive audience changed or a project was excluded. Refresh session_archive_list.");
+            }
             for (const session of (result.body as {sessions: {id: string}[]}).sessions) authorizeRelated(session.id);
           }
           return result;

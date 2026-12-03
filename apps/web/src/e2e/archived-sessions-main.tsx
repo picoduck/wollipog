@@ -1,6 +1,6 @@
 import React from "react";
 import { createRoot } from "react-dom/client";
-import type { ControlPlaneToUi, SessionView } from "@wollipog/protocol";
+import { archiveSessionType, type ArchiveSessionFacets, type ControlPlaneToUi, type SessionView } from "@wollipog/protocol";
 import { stableArchiveOrder } from "../archive-browser.js";
 import { api, ApiError, type ApiClient } from "../api.js";
 import { ApiProvider } from "../api-context.js";
@@ -63,6 +63,19 @@ const sessions = params.has("stress")
 if (params.has("sort-order")) {
   sessions[1]!.updatedAt = NOW;
   sessions[2]!.createdAt = NOW - 20 * DAY;
+}
+if (params.has("types")) {
+  for (const [index, item] of sessions.entries()) {
+    if (index === 1) item.kind = "review";
+    else if (index === 2) item.role = "normal";
+    else if (index === 3 && params.has("assistant")) item.role = "assistant";
+    else item.role = "orchestrator";
+  }
+}
+const types: ArchiveSessionFacets["types"] = {};
+for (const item of sessions) {
+  const type = archiveSessionType(item);
+  types[type] = (types[type] ?? 0) + 1;
 }
 
 class FixtureSocket implements UiSocket {
@@ -146,6 +159,7 @@ const client = {
       && (!input.location || input.location === item.workspaceName)
       && (!input.agent || input.agent === item.agentName)
       && (input.lifecycle === "all" || input.lifecycle === item.status)
+      && (!input.type || input.type === "all" || input.type === archiveSessionType(item))
       && !(browse.deleted && item.id === "archived-65"))
       .sort((left, right) => stableArchiveOrder(left, right, input.sort));
     const offset = input.cursor ? 50 : 0;
@@ -165,6 +179,7 @@ const client = {
         projects: [params.has("stress") ? longProject : "Wollipog", ...(params.has("toolbar") ? Array.from({ length: 13 }, (_, i) => `Project ${i + 1}`) : [])],
         locations: [params.has("stress") ? "Release Checkout" : "wollipog"],
         agents: [params.has("stress") ? longAgent : "Claude Code"],
+        types,
       },
     };
   },

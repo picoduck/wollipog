@@ -1,4 +1,4 @@
-import { sessionRole, type SessionView } from "@wollipog/protocol";
+import { archiveSessionType, type SessionView } from "@wollipog/protocol";
 import { OrchestratorIcon, ReviewSessionIcon } from "./Icons.js";
 
 export type SessionTypeLabel = "Orchestrator Session" | "Review Session";
@@ -8,8 +8,9 @@ export type SessionTypeLabel = "Orchestrator Session" | "Review Session";
  * completed conversion changes it; a session that omits `kind` is a standard one.
  */
 export function sessionTypeLabel(session: Pick<SessionView, "role" | "permissionMode" | "kind">): SessionTypeLabel | null {
-  if (sessionRole(session) === "orchestrator") return "Orchestrator Session";
-  return session.kind === "review" ? "Review Session" : null;
+  const type = archiveSessionType(session);
+  if (type === "orchestrator") return "Orchestrator Session";
+  return type === "review" ? "Review Session" : null;
 }
 
 /**

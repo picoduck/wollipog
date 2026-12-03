@@ -1,4 +1,4 @@
-import { DEFAULT_ARCHIVE_SESSION_SORT, isArchiveSessionSort, type ArchiveSessionSort } from "@wollipog/protocol";
+import { DEFAULT_ARCHIVE_SESSION_SORT, isArchiveSessionSort, isArchiveSessionTypeFilter, type ArchiveSessionSort } from "@wollipog/protocol";
 import type { ArchiveBrowserFilters } from "./archive-browser.js";
 import { SESSION_LIFECYCLE_STATES } from "./archive-browser.js";
 import { ARCHIVE_BROWSE_HISTORY_KEY as KEY } from "./history-position.js";
@@ -28,6 +28,7 @@ export function readArchiveBrowse(): ArchiveBrowseContext | null {
       !(value.rowId === null || typeof value.rowId === "string")) return null;
   return {
     ...value as ArchiveBrowseContext,
+    filters: { ...f, type: isArchiveSessionTypeFilter(f.type) ? f.type : "all" },
     sort: isArchiveSessionSort(value.sort) ? value.sort : DEFAULT_ARCHIVE_SESSION_SORT,
   };
 }

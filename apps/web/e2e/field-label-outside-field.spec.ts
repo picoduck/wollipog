@@ -83,7 +83,7 @@ for (const theme of ["dark", "light"] as const) {
         await page.setViewportSize({ width, height: 900 });
         await dialogMotionSettled(page);
         await expectLabelStyle(page, page.getByRole("dialog", { name: "Filters", exact: true }).locator(".field:visible > span:first-child"),
-          [...(width === 390 ? ["Show"] : []), "Project", "Location", "Agent", "Status", "Sort"]);
+          [...(width === 390 ? ["Show"] : []), "Project", "Location", "Agent", "Status", "Type", "Sort"]);
       });
 
       test("New Automation's labels are §8.1 field labels", async ({ page }) => {

@@ -57,7 +57,26 @@ const defaults: ArchiveBrowserFilters = {
   agent: null,
   archive: "archived",
   lifecycle: "all",
+  type: "all",
 };
+
+test("archive live filtering shares type labels, legacy role fallback and explicit role precedence", () => {
+  const sessions = [
+    session({ id: "0", permissionMode: "orchestrator" }),
+    session({ id: "1", role: "normal", permissionMode: "orchestrator" }),
+    session({ id: "2", kind: "review", title: "Generated report" }),
+    session({ id: "3", role: "assistant", permissionMode: "orchestrator" }),
+  ];
+  for (const [type, query, id] of [
+    ["orchestrator", "Orchestrator", "0"],
+    ["normal", "Normal", "1"],
+    ["review", "Review", "2"],
+    ["assistant", "Assistant", "3"],
+  ] as const) {
+    assert.deepEqual(filterArchiveSessions({ sessions, filters: { ...defaults, type } }).map((item) => item.id), [id]);
+    assert.deepEqual(filterArchiveSessions({ sessions, filters: { ...defaults, query } }).map((item) => item.id), [id]);
+  }
+});
 
 test("archive search surfaces archive and every canonical lifecycle label independently", () => {
   const expected: Record<SessionStatus, string> = {

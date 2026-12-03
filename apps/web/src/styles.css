@@ -20001,6 +20001,7 @@ a.tab { text-decoration: none; }
 .ui-searchable-combobox-list .ui-inline-listbox-option.is-selected { color: var(--accent-on-tint); background: color-mix(in srgb, var(--accent) 10%, transparent); }
 /* A label with no break opportunity (a long account name) wraps inside the list, never widens it. */
 .ui-select-option-body { display: flex; flex-direction: column; min-width: 0; flex: 1; overflow-wrap: anywhere; }
+.ui-select-option-count { flex: none; font: var(--type-small); font-variant-numeric: tabular-nums; }
 /* An option's one status badge (an Offline machine, #2967) ends its row, before the chosen check,
    and follows the value in the trigger. */
 .ui-select-option-status,

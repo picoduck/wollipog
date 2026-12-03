@@ -1,7 +1,9 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  ARCHIVE_SESSION_PAGE_SIZE, archiveSessionSortTime, DEFAULT_ARCHIVE_SESSION_SORT, isTerminal,
-  type ArchiveSessionMetadata, type ArchiveSessionSort, type SessionView,
+  ARCHIVE_SESSION_PAGE_SIZE, ARCHIVE_SESSION_TYPE_LABELS, archiveSessionSortTime, archiveSessionType,
+  DEFAULT_ARCHIVE_SESSION_SORT, isTerminal,
+  type ArchiveSessionFacets, type ArchiveSessionMetadata, type ArchiveSessionSort,
+  type ArchiveSessionType, type ArchiveSessionTypeFilter, type SessionView,
 } from "@wollipog/protocol";
 import { useApi } from "../api-context.js";
 import { ApiError } from "../api.js";
@@ -29,7 +31,8 @@ import { destination, viewPath } from "../navigation.js";
 import { removeFromInstanceKeySet, SESSION_PIN_KEY } from "../pins.js";
 import { useStoreActions, useStoreSelector } from "../store.js";
 import { useFeedback } from "./FeedbackProvider.js";
-import { ArchiveIcon, BotIcon, ChevronLeftIcon, ChevronRightIcon, CloseIcon, HistoryIcon, SearchOffIcon, MoreHorizontalIcon, ProjectsIcon, SearchIcon } from "./Icons.js";
+import { ArchiveIcon, BotIcon, ChevronLeftIcon, ChevronRightIcon, CloseIcon, HistoryIcon, SearchOffIcon, MoreHorizontalIcon,
+  OrchestratorIcon, ProjectsIcon, ReviewSessionIcon, SearchIcon } from "./Icons.js";
 import { useAccessibleMenu } from "./interactions.js";
 import { MenuItem, MenuSeparator, MenuSurface } from "./Menu.js";
 import { Spinner } from "./common.js";
@@ -39,7 +42,7 @@ import { SessionTypeIcon } from "./SessionTypeIcon.js";
 import { Notice } from "./Notice.js";
 import { State } from "./State.js";
 import { StaleContent } from "./StaleContent.js";
-import { Select, SegmentedControl } from "./ui/ChoiceControls.js";
+import { Select, SegmentedControl, type SelectOption } from "./ui/ChoiceControls.js";
 import { FilterButton } from "./FilterButton.js";
 import { Modal } from "./Modal.js";
 
@@ -50,7 +53,9 @@ const DEFAULT_FILTERS: ArchiveBrowserFilters = {
   agent: null,
   archive: "archived",
   lifecycle: "all",
+  type: "all",
 };
+const TYPE_OPTIONS = Object.entries(ARCHIVE_SESSION_TYPE_LABELS) as [ArchiveSessionType, string][];
 const FACET_VALUE_PREFIX = "facet:";
 const SORT_OPTIONS: ReadonlyArray<{ value: ArchiveSessionSort; label: string }> = [
   { value: "archived_at", label: "Recently Archived" },
@@ -90,12 +95,14 @@ type LocalReconciliation = "match" | "exclude" | "revalidate";
 function liveRevalidationKey(session: SessionView, filters: ArchiveBrowserFilters): string {
   return JSON.stringify([
     session.updatedAt,
+    archiveSessionType(session),
     filters.query.trim(),
     filters.project,
     filters.location,
     filters.agent,
     filters.archive,
     filters.lifecycle,
+    filters.type,
   ]);
 }
 
@@ -144,6 +151,7 @@ export function ArchivedSessionsView({ restoreBrowse = false, initialSearch }: {
   const unarchiveAndRestartSupported = useStoreSelector((state) => state.unarchiveAndRestartSupported);
   const deletedSessionIdsRef = useRef(new Set<string>());
   const liveSessionsRef = useRef(liveSessions);
+  const previousLiveSessionsRef = useRef(liveSessions);
   const requestSequenceRef = useRef(0);
   liveSessionsRef.current = liveSessions;
 
@@ -171,7 +179,7 @@ export function ArchivedSessionsView({ restoreBrowse = false, initialSearch }: {
   // The server owns the total. Track the off-page portion so locally removed rows also
   // disappear from the displayed count.
   const [offPageCount, setOffPageCount] = useState<number | null>(null);
-  const [facets, setFacets] = useState({ projects: [] as string[], locations: [] as string[], agents: [] as string[] });
+  const [facets, setFacets] = useState<ArchiveSessionFacets>({ projects: [], locations: [], agents: [], types: {} });
   const [pageMetadata, setPageMetadata] = useState<Record<string, ArchiveSessionMetadata>>({});
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -204,6 +212,7 @@ export function ArchivedSessionsView({ restoreBrowse = false, initialSearch }: {
         agent: filters.agent ?? undefined,
         archive: filters.archive,
         lifecycle: filters.lifecycle,
+        type: filters.type,
         sort,
         q: filters.query.trim() || undefined,
       });
@@ -221,7 +230,7 @@ export function ArchivedSessionsView({ restoreBrowse = false, initialSearch }: {
           next.delete(session.id);
         }
         const revalidationKey = liveRevalidationKey(session, filters);
-        if (reconciliation === "revalidate" &&
+        if ((reconciliation === "revalidate" || archiveSessionType(session) !== archiveSessionType(responseSession)) &&
             revalidatedLiveVersionsRef.current.get(session.id) !== revalidationKey) {
           revalidatedLiveVersionsRef.current.set(session.id, revalidationKey);
           revalidateAfterLoadRef.current = true;
@@ -320,18 +329,28 @@ export function ArchivedSessionsView({ restoreBrowse = false, initialSearch }: {
     return () => window.clearTimeout(timer);
   }, [filters.query, queryInput]);
 
-  // Update rows already present in this bounded page. New rows are incorporated by the visibility
-  // and reconnect reconciliation below so websocket arrival order cannot alter cursor membership.
+  // Remove scope misses immediately. Let the server place any newly eligible rows against the
+  // cursor fences, since the live inventory does not include the full archived catalog.
   useEffect(() => {
     const currentCatalog = catalogRef.current;
-    const pageUpserts = [...liveSessions.values()].filter((session) => {
-      const catalogSession = currentCatalog.get(session.id);
-      return catalogSession !== undefined && session.updatedAt > catalogSession.updatedAt;
-    });
+    const previousLive = previousLiveSessionsRef.current;
+    previousLiveSessionsRef.current = liveSessions;
     const transcriptSessionIds = new Set(transcriptHits.keys());
+    const pageUpserts: Array<{ session: SessionView; reconciliation: LocalReconciliation }> = [];
     let needsRevalidation = false;
-    for (const session of pageUpserts) {
-      if (reconcileLocally(session, filters, locationNames, transcriptSessionIds) === "match") continue;
+    for (const session of liveSessions.values()) {
+      const catalogSession = currentCatalog.get(session.id);
+      const previous = previousLive.get(session.id);
+      const isPageUpsert = catalogSession !== undefined && session.updatedAt > catalogSession.updatedAt;
+      const oldSession = catalogSession ?? previous;
+      const changedType = oldSession !== undefined && archiveSessionType(session) !== archiveSessionType(oldSession);
+      const possiblyEntered = !catalogSession && session !== previous &&
+        (changedType || (!previous && session.archived && filters.type !== "all"));
+      if (!isPageUpsert && !possiblyEntered) continue;
+      const reconciliation = reconcileLocally(session, filters, locationNames, transcriptSessionIds);
+      if (isPageUpsert) pageUpserts.push({ session, reconciliation });
+      const refresh = isPageUpsert ? (changedType || reconciliation !== "match") : reconciliation !== "exclude";
+      if (!refresh) continue;
       const revalidationKey = liveRevalidationKey(session, filters);
       if (revalidatedLiveVersionsRef.current.get(session.id) === revalidationKey) continue;
       revalidatedLiveVersionsRef.current.set(session.id, revalidationKey);
@@ -340,8 +359,7 @@ export function ArchivedSessionsView({ restoreBrowse = false, initialSearch }: {
     setCatalog((current) => {
       const next = new Map(current);
       let changed = false;
-      for (const session of pageUpserts) {
-        const reconciliation = reconcileLocally(session, filters, locationNames, transcriptSessionIds);
+      for (const { session, reconciliation } of pageUpserts) {
         if (reconciliation === "exclude") {
           changed = next.delete(session.id) || changed;
         } else if (next.get(session.id) !== session) {
@@ -357,8 +375,8 @@ export function ArchivedSessionsView({ restoreBrowse = false, initialSearch }: {
     if (pageUpserts.length > 0) {
       setPageMetadata((current) => {
         const next = { ...current };
-        for (const session of pageUpserts) {
-          if (reconcileLocally(session, filters, locationNames, transcriptSessionIds) === "match") {
+        for (const { session, reconciliation } of pageUpserts) {
+          if (reconciliation === "match") {
             next[session.id] = archiveSessionMetadata(session, locationNames);
           }
         }
@@ -413,7 +431,7 @@ export function ArchivedSessionsView({ restoreBrowse = false, initialSearch }: {
   const pageSessions = useMemo(() => [...catalog.values()]
     .sort((left, right) => stableArchiveOrder(left, right, loadedSort)), [catalog, loadedSort]);
   const hasActiveFilters = Boolean(queryInput.trim()) || filters.project !== null || filters.location !== null ||
-    filters.agent !== null || filters.lifecycle !== "all" || filters.archive !== "archived";
+    filters.agent !== null || filters.lifecycle !== "all" || filters.type !== "all" || filters.archive !== "archived";
   const offline = conn === "offline" || conn === "unauthorized" || (conn === "connecting" && hasBeenOnlineRef.current);
   // Mark rows as stale immediately, including the search debounce interval.
   const replacing = loadedKey !== null && (loadedKey !== requestKey || queryInput !== filters.query);
@@ -474,6 +492,7 @@ export function ArchivedSessionsView({ restoreBrowse = false, initialSearch }: {
     { key: "location" as const, label: "Location", value: filters.location },
     { key: "agent" as const, label: "Agent", value: filters.agent },
     { key: "lifecycle" as const, label: "Status", value: filters.lifecycle === "all" ? null : canonicalLifecycleLabel(filters.lifecycle) },
+    { key: "type" as const, label: "Type", value: filters.type === "all" ? null : ARCHIVE_SESSION_TYPE_LABELS[filters.type] },
     { key: "archive" as const, label: "Show", value: filters.archive === "archived" ? null : filters.archive === "all" ? "All" : "Not Archived" },
   ].filter((filter) => filter.value !== null);
   const clearFilters = () => {
@@ -488,6 +507,18 @@ export function ArchivedSessionsView({ restoreBrowse = false, initialSearch }: {
   const showSegments = <SegmentedControl label="Show" value={filters.archive}
     options={[{ value: "archived", label: "Archived" }, { value: "unarchived", label: "Not Archived" }, { value: "all", label: "All" }]}
     onChange={(value) => changeFilter("archive", value)} />;
+  const typeCounts = facets.types;
+  const typeOptions: SelectOption<ArchiveSessionTypeFilter>[] = [
+    { value: "all", label: "All Types" },
+    ...TYPE_OPTIONS.filter(([value]) => value !== "assistant" || (typeCounts?.assistant ?? 0) > 0)
+      .map(([value, label]) => ({
+        value, label, count: typeCounts ? typeCounts[value] ?? 0 : undefined,
+        swatch: value === "orchestrator" ? <OrchestratorIcon size={14} aria-hidden="true" />
+          : value === "review" ? <ReviewSessionIcon size={14} aria-hidden="true" /> : undefined,
+      })),
+  ];
+  // Preserve the selected value for back/forward and for a filter whose last row was removed.
+  const selectedTypeLabel = filters.type === "all" ? undefined : ARCHIVE_SESSION_TYPE_LABELS[filters.type];
   const filterFields = (toolbar: boolean) => <>
     {(["project", "location", "agent"] as const).map((key) => {
       const label = { project: "Project", location: "Location", agent: "Agent" }[key];
@@ -512,6 +543,14 @@ export function ArchivedSessionsView({ restoreBrowse = false, initialSearch }: {
         triggerLabel={toolbar ? "Status" : undefined}
         triggerClassName={toolbar ? `filter-btn${filters.lifecycle !== "all" ? " is-set" : ""}` : undefined}
         onChange={(value) => changeFilter("lifecycle", value)} />
+    </div>
+    <div className={toolbar ? undefined : "field"}>
+      {!toolbar && <span>Type</span>}
+      <Select label="Type" value={filters.type} options={typeOptions}
+        placeholder={selectedTypeLabel}
+        triggerLabel={toolbar ? "Type" : undefined}
+        triggerClassName={`filter-btn${filters.type !== "all" ? " is-set" : ""}`}
+        onChange={(value) => changeFilter("type", value)} />
     </div>
   </>;
   const sortField = (toolbar: boolean) => (
@@ -756,7 +795,7 @@ export function ArchivedSessionsView({ restoreBrowse = false, initialSearch }: {
             : <button type="button" className="btn sm" onClick={() => navigate({ name: "inbox" })}>Go to Sessions</button>}
         >
           {hasActiveFilters
-            ? `No archived sessions match${queryInput.trim() ? ` “${queryInput.trim()}”` : ""}${filters.project ? ` in ${filters.project}` : ""}${filters.location ? ` at ${filters.location}` : ""}${filters.agent ? ` with ${filters.agent}` : ""}${filters.lifecycle !== "all" ? ` with status ${canonicalLifecycleLabel(filters.lifecycle)}` : ""}${filters.archive !== "archived" ? ` in ${filters.archive === "all" ? "All" : "Not Archived"}` : ""}.`
+            ? `No archived sessions match${queryInput.trim() ? ` “${queryInput.trim()}”` : ""}${filters.project ? ` in ${filters.project}` : ""}${filters.location ? ` at ${filters.location}` : ""}${filters.agent ? ` with ${filters.agent}` : ""}${filters.lifecycle !== "all" ? ` with status ${canonicalLifecycleLabel(filters.lifecycle)}` : ""}${selectedTypeLabel ? ` with type ${selectedTypeLabel}` : ""}${filters.archive !== "archived" ? ` in ${filters.archive === "all" ? "All" : "Not Archived"}` : ""}.`
             : "Sessions you archive are kept here with their transcripts. Open one to read it, or restore it to keep working."}
         </State>
       ) : (

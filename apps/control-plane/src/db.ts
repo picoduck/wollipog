@@ -15,6 +15,10 @@ import { preserveSkillRemoval } from "./skill-removal-history.js";
 import { installSkillManagementRevisions } from "./skill-management-revisions.js";
 import { installAssistantAutomationAuthority, bindAssistantAutomation, type AssistantAutomationOperation } from "./assistant-automation-authority.js";
 import { safeProviderReadiness } from "@wollipog/protocol";
+import {
+  ARCHIVE_SESSION_TYPE_LABELS, ARCHIVE_SESSION_TYPE_PRIORITY, ORCHESTRATOR_PRESET_PERMISSION_MODE,
+  type ArchiveSessionFacets, type ArchiveSessionType,
+} from "@wollipog/protocol";
 import { projectBackgroundRetryExhaustionForUi } from "./background-retry-exhaustion-compatibility.js";
 import { projectCampaignStatusForUi } from "./campaign-status-compatibility.js";
 /**
@@ -14497,7 +14501,7 @@ export class ControlPlaneDb {
     sessions: ArchiveSessionCandidate[];
     transcriptSessionIds: string[];
     totalCount: number;
-    facets: { projects: string[]; locations: string[]; agents: string[] };
+    facets: ArchiveSessionFacets;
   } | { error: string } {
     const window = archiveSessionCursorWindow(query);
     if ("error" in window) return window;
@@ -14516,6 +14520,14 @@ export class ControlPlaneDb {
       WHEN session.driver='codex' THEN 'Codex — Non-Interactive (codex exec)'
       ELSE COALESCE(agent.name, session.agent_id, session.driver)
     END`;
+    const typePredicates = {
+      assistant: "session.assistant_thread_id IS NOT NULL",
+      orchestrator: `session.session_role='orchestrator' OR
+        (session.session_role IS NULL AND session.permission_mode='${ORCHESTRATOR_PRESET_PERMISSION_MODE}')`,
+      review: "EXISTS (SELECT 1 FROM review_sessions review WHERE review.review_session_id=session.id)",
+    };
+    const sessionTypeSql = `CASE ${ARCHIVE_SESSION_TYPE_PRIORITY.map((type) =>
+      `WHEN ${typePredicates[type]} THEN '${type}'`).join(" ")} ELSE 'normal' END`;
     const pendingArchiveSql = `EXISTS(SELECT 1 FROM session_stop_intents intent
       WHERE intent.session_id=session.id AND intent.archive_after_stop=1)`;
     const stopFailedSql = `EXISTS(SELECT 1 FROM session_stop_intents intent
@@ -14540,6 +14552,10 @@ export class ControlPlaneDb {
       where.push("session.status=?");
       params.push(window.lifecycle);
     }
+    if (window.type !== "all") {
+      where.push(`${sessionTypeSql}=?`);
+      params.push(window.type);
+    }
     for (const [value, sql] of [[query.project, projectSql], [query.location, locationSql], [query.agent, agentSql]] as const) {
       if (value) {
         where.push(`${sql}=?`);
@@ -14553,11 +14569,14 @@ export class ControlPlaneDb {
     const transcriptSql = "session.id IN (SELECT session_id FROM session_events_fts WHERE session_events_fts MATCH ?)";
     if (q) {
       const escaped = `%${q.replace(/!/g, "!!").replace(/%/g, "!%").replace(/_/g, "!_")}%`;
+      const typeLabelSql = `CASE ${sessionTypeSql} ${Object.entries(ARCHIVE_SESSION_TYPE_LABELS)
+        .map(([type, label]) => `WHEN '${type}' THEN '${label}'`).join(" ")} END`;
       const localSql = `LOWER(session.id || char(10) || session.title || char(10) || ${projectSql} || char(10) ||
         ${locationSql} || char(10) || ${agentSql} || char(10) ||
         CASE WHEN session.status='input_required' THEN 'Awaiting Input' || char(10) || 'Input Required'
              WHEN session.status='idle' THEN 'Awaiting Prompt' || char(10) || 'Idle'
              ELSE UPPER(SUBSTR(session.status, 1, 1)) || SUBSTR(session.status, 2) END || char(10) ||
+        ${typeLabelSql} || char(10) ||
         CASE WHEN session.archived=1 THEN 'Archived' ELSE 'Not Archived' END) LIKE ? ESCAPE '!'`;
       where.push(match ? `(${localSql} OR ${transcriptSql})` : localSql);
       params.push(escaped);
@@ -14585,6 +14604,7 @@ export class ControlPlaneDb {
               session.workspace_id, ${locationSql} AS location_name,
               session.agent_id, agent.name AS agent_name, session.driver, session.archived,
               session.status, session.created_at, session.updated_at, session.archived_at,
+              ${sessionTypeSql} AS session_type,
               ${pendingArchiveSql} AS pending_archive,
               ${stopFailedSql} AS stop_failed,
               ${match ? transcriptSql : "0"} AS transcript_match
@@ -14598,6 +14618,7 @@ export class ControlPlaneDb {
       agent_name: string | null; driver: SessionView["driver"]; archived: number;
       status: SessionStatus; created_at: number; updated_at: number; archived_at: number | null;
       pending_archive: number; stop_failed: number;
+      session_type: ArchiveSessionType;
       transcript_match: number;
     }>;
     const sessions = rows.map((row) => ({
@@ -14615,6 +14636,7 @@ export class ControlPlaneDb {
         ? { archiveStatus: row.stop_failed === 1 ? "stop_failed" as const : "stop_pending" as const }
         : {}),
       status: row.status,
+      type: row.session_type,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
       archivedAt: row.archived_at ?? undefined,
@@ -14623,6 +14645,11 @@ export class ControlPlaneDb {
       `SELECT DISTINCT ${expression} AS value ${joins}
        WHERE ${authorization.sql} ORDER BY value LIMIT 500`,
     ).all(...authorization.params) as unknown as Array<{ value: string }>).map((row) => row.value);
+    // Like the other facets, Types describe the accessible catalog across all Show states.
+    const typeCounts = this.stmt(
+      `SELECT ${sessionTypeSql} AS session_type, COUNT(*) AS count
+       ${joins} WHERE ${authorization.sql} GROUP BY session_type`,
+    ).all(...authorization.params) as unknown as Array<{ session_type: ArchiveSessionType; count: number }>;
     return {
       sessions,
       totalCount,
@@ -14631,6 +14658,7 @@ export class ControlPlaneDb {
         projects: facetValues(projectSql),
         locations: facetValues(locationSql),
         agents: facetValues(agentSql),
+        types: Object.fromEntries(typeCounts.map((row) => [row.session_type, row.count])),
       },
     };
   }

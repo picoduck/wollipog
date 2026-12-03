@@ -3850,7 +3850,7 @@ ownerSessionStatus.define("GET", "/api/sessions/archive-page", async (req, reply
   const principal = req.principal;
   const candidatePage = principal
     ? db.archiveSessionCandidatePageForPrincipal(principal, query, req.projectIds)
-    : { sessions: [], transcriptSessionIds: [], totalCount: 0, facets: { projects: [], locations: [], agents: [] } };
+    : { sessions: [], transcriptSessionIds: [], totalCount: 0, facets: { projects: [], locations: [], agents: [], types: {} } };
   if ("error" in candidatePage) return reply.code(400).send(candidatePage);
   const page = archiveSessionPage({
     sessions: candidatePage.sessions,

@@ -22,6 +22,7 @@ function session(index: number, overrides: Partial<ArchiveSessionCandidate> = {}
     archived: true,
     createdAt: 1_000 - index,
     driver: "codex-app-server",
+    type: "normal",
     ...overrides,
   };
 }
@@ -139,8 +140,9 @@ test("version 2 binds sort and values, and a version 1 cursor is usable in creat
   assert.equal(cursor.sort, "created_at");
   assert.equal(cursor.anchorValue, sessions[0]!.createdAt);
   assert.equal(cursor.afterValue, sessions[49]!.createdAt);
+  const { type: _type, ...legacyFilters } = JSON.parse(cursor.filterKey);
   const legacy = Buffer.from(JSON.stringify({
-    version: 1, filterKey: cursor.filterKey,
+    version: 1, filterKey: JSON.stringify(legacyFilters),
     anchorCreatedAt: cursor.anchorValue, anchorId: cursor.anchorId,
     afterCreatedAt: cursor.afterValue, afterId: cursor.afterId,
   })).toString("base64url");
@@ -148,4 +150,23 @@ test("version 2 binds sort and values, and a version 1 cursor is usable in creat
   assert.ok(!("error" in second));
   assert.deepEqual(second.sessionIds, sessions.slice(50).map((item) => item.id));
   assert.deepEqual(archiveSessionPage({ sessions, query: { cursor: legacy } }), { error: "cursor does not match sort" });
+  assert.deepEqual(archiveSessionPage({ sessions, query: { sort: "created_at", type: "normal", cursor: legacy } }),
+    { error: "cursor does not match filters" });
+});
+
+test("archive page filters on type and binds it to the cursor", () => {
+  const sessions = [session(0, { type: "review" }), ...Array.from({ length: 52 }, (_, i) =>
+    session(i + 1, { type: "orchestrator" }))];
+  const query = { type: "orchestrator", q: "Orchestrator" } as const;
+  const first = archiveSessionPage({ sessions, query });
+  assert.ok(!("error" in first) && first.nextCursor);
+  assert.equal(first.totalCount, 52);
+  assert.deepEqual(first.facets.types, { orchestrator: 52, review: 1 });
+  assert.equal(first.sessionIds.length, 50);
+  const second = archiveSessionPage({ sessions, query: { ...query, cursor: first.nextCursor } });
+  assert.ok(!("error" in second));
+  assert.deepEqual(second.sessionIds, ["session-051", "session-052"]);
+  assert.deepEqual(archiveSessionPage({ sessions, query: { ...query, type: "review", cursor: first.nextCursor } }),
+    { error: "cursor does not match filters" });
+  assert.deepEqual(parseArchiveSessionPageQuery({ type: ["review", "normal"] }), { error: "type must be specified at most once" });
 });

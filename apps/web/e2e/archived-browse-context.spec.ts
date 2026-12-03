@@ -10,6 +10,8 @@ async function prepare(page: Page, width = 1440, theme = "dark") {
   await scope.getByRole("radio", { name: "All", exact: true }).click();
   await scope.getByRole("button", { name: "Project: All Projects", exact: true }).click();
   await page.getByRole("option", { name: "Wollipog", exact: true }).click();
+  await scope.getByRole("button", { name: "Type: All Types", exact: true }).click();
+  await page.getByRole("option", { name: "Normal 70", exact: true }).click();
   await scope.getByRole("button", { name: "Sort: Recently Archived" }).click();
   await page.getByRole("option", { name: "Newest Created", exact: true }).click();
   if (compact) await scope.getByRole("button", { name: "Done", exact: true }).click();
@@ -34,12 +36,15 @@ for (const width of [1440, 390]) {
         await expect(page.getByRole("searchbox")).toHaveValue("changelog");
         await expect(page.locator(".chips")).toContainText("Project: Wollipog");
         await expect(page.locator(".chips")).toContainText("Show: All");
+        await expect(page.getByRole("button", { name: "Remove Type: Normal", exact: true })).toBeVisible();
+        expect(await page.evaluate(() => history.state?.wollipogArchiveBrowse?.filters.type)).toBe("normal");
         if (width === 1440) await expect(page.locator('[data-archive-row="archived-65"]')).toBeFocused();
         else await expect(page.locator('[data-archive-row="archived-65"]')).not.toBeFocused();
         expect(await page.evaluate(() => history.length)).toBe(before.length);
         expect(await page.evaluate(() => (window as any).archiveBrowseFixture.requests)).toBe(before.requests + 1);
         expect(page.url()).not.toContain("changelog");
         expect(page.url()).not.toContain("created_at");
+        expect(page.url()).not.toContain("normal");
         await page.goForward();
         await expect(page.getByRole("heading", { name: "Session Detail" })).toBeVisible();
         await page.goBack();

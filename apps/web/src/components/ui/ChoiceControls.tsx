@@ -1511,6 +1511,8 @@ export function SearchableCombobox<T extends string>({
 export interface SelectOption<T extends string> {
   value: T;
   label: string;
+  /** A count displayed and announced with the option, omitted from the trigger. */
+  count?: number;
   description?: string;
   /** What the trigger shows once this option is chosen, as SearchableComboboxOption's. */
   selectedLabel?: string;
@@ -2134,6 +2136,7 @@ export function Select<T extends string>({
       reason: option.disabled ? option.disabledReason : undefined,
     });
     const statusId = `${id}-status`;
+    const countId = `${id}-count`;
     const button = (
       <button
         key={option.value}
@@ -2142,7 +2145,7 @@ export function Select<T extends string>({
         role="option"
         aria-selected={option.value === value}
         aria-disabled={option.disabled || undefined}
-        aria-labelledby={option.status ? `${text.labelledBy} ${statusId}` : text.labelledBy}
+        aria-labelledby={[text.labelledBy, option.count !== undefined && countId, option.status && statusId].filter(Boolean).join(" ")}
         aria-describedby={text.describedBy}
         tabIndex={-1}
         className={`ui-select-option${option.value === value ? " is-selected" : ""}`
@@ -2152,6 +2155,9 @@ export function Select<T extends string>({
       >
         {option.swatch}
         {text.body}
+        {option.count !== undefined && (
+          <span id={countId} className="ui-select-option-count">{option.count.toLocaleString()}</span>
+        )}
         {option.status && (
           <span className="ui-select-option-status" id={statusId}><StatusBadge inline meta={option.status} /></span>
         )}
