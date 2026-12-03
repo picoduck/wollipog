@@ -574,8 +574,8 @@ export function ArchivedSessionsView({ restoreBrowse = false, initialSearch }: {
     onChange={(value) => changeFilter("archive", value)} />;
   const typeCounts = facets.types;
   const typeOptions: SelectOption<ArchiveSessionTypeFilter>[] = [
-    { value: "all", label: "All Types" },
-    ...TYPE_OPTIONS.filter(([value]) => value !== "assistant" || (typeCounts?.assistant ?? 0) > 0)
+    { value: "all", label: "All Types", count: typeCounts ? Object.values(typeCounts).reduce((sum, count) => sum + count, 0) : undefined },
+    ...TYPE_OPTIONS.filter(([value]) => value !== "assistant" || typeCounts?.assistant !== undefined)
       .map(([value, label]) => ({
         value, label, count: typeCounts ? typeCounts[value] ?? 0 : undefined,
         swatch: value === "orchestrator" ? <OrchestratorIcon size={14} aria-hidden="true" />

@@ -16,6 +16,7 @@ import { DatabaseSync } from "node:sqlite";
 import { createHash, randomUUID } from "node:crypto";
 import type {
   AgentDefinition,
+  ArchiveSessionFacets,
   ExecutionTargetDefinition,
   AutomationSpec,
   PendingApproval,
@@ -9803,6 +9804,7 @@ test("archive type filters and metadata search use authorized SQLite rows before
   const second = read(owner, { ...query, cursor: page.nextCursor });
   assert.deepEqual(second.sessions.map((row) => row.id), ["campaign-1", "campaign-0", "legacy"]);
   assert.equal(second.totalCount, 53);
+  assert.deepEqual(second.facets.types, first.facets.types);
   assert.deepEqual(db.archiveSessionCandidatePageForPrincipal(owner, { type: "normal", cursor: page.nextCursor }),
     { error: "cursor does not match filters" });
   assert.equal(read(owner, { type: "normal" }).totalCount, 52);
@@ -9812,7 +9814,58 @@ test("archive type filters and metadata search use authorized SQLite rows before
   assert.equal(read(owner, { q: "orchestrator" }).totalCount, 53);
   const privateResult = read(otherOwner, { type: "assistant", q: "Assistant" });
   assert.equal(privateResult.totalCount, 0);
-  assert.deepEqual(privateResult.facets.types, { orchestrator: 53, review: 1, normal: 52 });
+  assert.deepEqual(privateResult.facets.types, {});
+});
+
+test("archive type counts honor all other filters and preserve accessible Assistant visibility", () => {
+  const db = withRunner();
+  const owner = localOwner();
+  const project = db.createProject({ name: "Release Project" });
+  const thread = db.assistantThreads.reserve(owner, "codex", null, 1);
+  const create = (id: string, archived: boolean, overrides: Partial<NewSessionInput> = {}) => {
+    db.createSession(newSession({ id, title: "Release checklist", workspaceId: null, projectId: project.id, ...overrides }));
+    if (archived) db.setSessionArchived(id, true, 2_000);
+    db.updateSessionStatus(id, "completed", 3_000);
+  };
+  create("normal-archived", true);
+  create("normal-active", false);
+  create("campaign-archived", true, { role: "orchestrator" });
+  create("thread-active", false, { role: "assistant", assistantThreadId: thread });
+  create("other-project", true, { projectId: null });
+  create("other-location", true, { workspaceId: "ws-1" });
+  create("other-agent", true, { agentId: null });
+  create("other-status", true);
+  db.updateSessionStatus("other-status", "failed", 4_000);
+  create("transcript-only", true, { title: "Planning meeting" });
+  db.appendEvent("transcript-only", { kind: "agent_message", text: "Release checklist" }, 5_000);
+
+  type Query = Parameters<typeof db.archiveSessionCandidatePageForPrincipal>[1];
+  const read = (query: Query, principal = owner, projectIds?: string[]) => {
+    const result = db.archiveSessionCandidatePageForPrincipal(principal, query, projectIds);
+    assert.ok(!("error" in result));
+    return result;
+  };
+  const filters = { project: project.name, location: "No Location", agent: "ACP Agent", lifecycle: "completed", q: "checklist" } as const;
+  for (const [query, expected] of [
+    [{ ...filters, archive: "archived", scope: "metadata" }, { normal: 1, orchestrator: 1, assistant: 0 }],
+    [{ ...filters, archive: "unarchived" }, { normal: 1, assistant: 1 }],
+    [{ ...filters, archive: "all" }, { normal: 3, orchestrator: 1, assistant: 1 }],
+    [{ ...filters, archive: "archived", scope: "transcripts" }, { normal: 1, assistant: 0 }],
+    [{ ...filters, archive: "all", scope: "id" }, { assistant: 0 }],
+    [{ archive: "archived", q: "no matching rows" }, { assistant: 0 }],
+  ] satisfies Array<[Query, ArchiveSessionFacets["types"]]>) {
+    const all = read(query);
+    assert.deepEqual(all.facets.types, expected, JSON.stringify(query));
+    assert.equal(all.totalCount, Object.values(expected).reduce((sum, count) => sum + count, 0));
+    for (const type of ["normal", "orchestrator", "review", "assistant"] as const) {
+      const selected = read({ ...query, type });
+      assert.equal(selected.totalCount, all.facets.types[type] ?? 0);
+      assert.deepEqual(selected.facets.types, all.facets.types);
+    }
+  }
+  assert.deepEqual(read({}, { ...owner, userId: "different-owner" }).facets.types, { normal: 6, orchestrator: 1 });
+  assert.deepEqual(read({ archive: "all" }, owner, [project.id]).facets.types, { normal: 6, orchestrator: 1, assistant: 1 });
+  assert.deepEqual(read({ archive: "all" }, owner, []).facets.types, {});
 });
 
 test("each archive sort paginates in SQLite with an ID tie-break and a matching cursor", () => {

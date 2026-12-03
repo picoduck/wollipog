@@ -224,19 +224,23 @@ export function archiveSessionPage(input: {
     afterId: ordered[0].id,
   } : null);
   const sources = new Map<string, ArchiveSessionMatchSource[]>();
-  const scoped = ordered.filter((session) => {
-    if (excludedFilters(session, input.query, window).length) return false;
-    const matches = searchSources(session, search, input.transcriptHits?.has(session.id) ?? false);
-    sources.set(session.id, matches);
-    return !search.text || matches.length > 0;
-  });
-  const facetsSource = ordered;
   const types: ArchiveSessionFacets["types"] = {};
-  for (const session of facetsSource) types[session.type] = (types[session.type] ?? 0) + 1;
+  const scoped: ArchiveSessionCandidate[] = [];
+  for (const session of ordered) {
+    if (session.type === "assistant") types.assistant ??= 0;
+    const excluded = excludedFilters(session, input.query, window);
+    if (excluded.some((filter) => filter !== "type")) continue;
+    const matches = searchSources(session, search, input.transcriptHits?.has(session.id) ?? false);
+    if (search.text && !matches.length) continue;
+    types[session.type] = (types[session.type] ?? 0) + 1;
+    if (excluded.length) continue;
+    sources.set(session.id, matches);
+    scoped.push(session);
+  }
   const facets = {
-    projects: [...new Set(facetsSource.map((session) => metadata(session).project))].sort(),
-    locations: [...new Set(facetsSource.map((session) => metadata(session).location))].sort(),
-    agents: [...new Set(facetsSource.map((session) => metadata(session).agent))].sort(),
+    projects: [...new Set(ordered.map((session) => metadata(session).project))].sort(),
+    locations: [...new Set(ordered.map((session) => metadata(session).location))].sort(),
+    agents: [...new Set(ordered.map((session) => metadata(session).agent))].sort(),
     types,
   };
   const after = cursor ? scoped.filter((session) => {

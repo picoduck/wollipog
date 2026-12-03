@@ -173,17 +173,21 @@ async function mount(
       archivePageCalls += 1;
       archiveInputs.push(input);
       const offset = Number(input.cursor ?? "0");
-      const ordered = [...sessions].filter((item) => {
+      const matchesBeforeType = sessions.filter((item) => {
         const pendingArchive = item.archiveStatus === "stop_pending" || item.archiveStatus === "stop_failed";
         if (input.archive === "archived" && !item.archived && !pendingArchive) return false;
         if (input.archive === "unarchived" && (item.archived || pendingArchive)) return false;
         if (input.lifecycle !== "all" && item.status !== input.lifecycle) return false;
-        if (input.type && input.type !== "all" && input.type !== archiveSessionType(item)) return false;
         if (input.project && item.projectName !== input.project) return false;
         if (input.location && item.workspaceName !== input.location) return false;
         if (input.agent && input.agent !== "Codex App Server") return false;
         return !input.q || [item.id, item.title].join("\n").toLocaleLowerCase().includes(input.q.toLocaleLowerCase());
-      }).sort((left, right) => right.createdAt - left.createdAt || left.id.localeCompare(right.id));
+      });
+      const ordered = matchesBeforeType
+        .filter((item) => !input.type || input.type === "all" || input.type === archiveSessionType(item))
+        .sort((left, right) => right.createdAt - left.createdAt || left.id.localeCompare(right.id));
+      const types = typeCounts(matchesBeforeType);
+      if (sessions.some((item) => archiveSessionType(item) === "assistant")) types.assistant ??= 0;
       const pageSessions = ordered.slice(offset, offset + 50);
       const nextCursor = offset + pageSessions.length < ordered.length ? String(offset + pageSessions.length) : null;
       return {
@@ -201,7 +205,7 @@ async function mount(
           projects: [...new Set(sessions.map((item) => item.projectName ?? "No Project"))].sort(),
           locations: [...new Set(sessions.map((item) => item.workspaceName ?? "No Location"))].sort(),
           agents: ["Codex App Server"],
-          types: typeCounts(sessions),
+          types,
         },
       };
     },
@@ -1796,6 +1800,19 @@ test("archive pins an exact match separately from transcript rows and resets the
     assert.equal(fixture.container.querySelectorAll(`[data-archive-row="${direct.id}"]`).length, 1);
     await act(async () => fireDomEvent.click(button(resetCard, "Open Session")));
     assert.equal(fixture.navigated.at(-1)?.name, "session");
+  } finally { await fixture.unmount(); }
+});
+
+test("archive Type menu includes an accessible Assistant at zero and sums only matching rows", async () => {
+  const rows = [session(1), session(2, { role: "assistant", archived: false })];
+  const fixture = await mount(rows);
+  try {
+    await act(async () => fireDomEvent.click(button(fixture.container, "Type: All Types")));
+    const counts = () => Array.from(fixture.container.querySelectorAll('[role="option"]'), (option) => option.textContent);
+    assert.deepEqual(counts(), ["All Types1", "Orchestrator0", "Review0", "Normal1", "Assistant0"]);
+    const assistant = fixture.container.querySelectorAll<HTMLButtonElement>('[role="option"]')[4]!;
+    await act(async () => fireDomEvent.click(assistant));
+    assert.equal(fixture.container.querySelectorAll("[data-archive-row]").length, 0);
   } finally { await fixture.unmount(); }
 });
 
