@@ -201,7 +201,7 @@ test("archive page filters on type and binds it to the cursor", () => {
   const first = archiveSessionPage({ sessions, query });
   assert.ok(!("error" in first) && first.nextCursor);
   assert.equal(first.totalCount, 52);
-  assert.deepEqual(first.facets.types, { orchestrator: 52, review: 1 });
+  assert.deepEqual(first.facets.types, { orchestrator: 52 });
   assert.equal(first.sessionIds.length, 50);
   const second = archiveSessionPage({ sessions, query: { ...query, cursor: first.nextCursor } });
   assert.ok(!("error" in second));

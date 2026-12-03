@@ -14571,10 +14571,6 @@ export class ControlPlaneDb {
       where.push("session.status=?");
       params.push(window.lifecycle);
     }
-    if (window.type !== "all") {
-      where.push(`${sessionTypeSql}=?`);
-      params.push(window.type);
-    }
     for (const [value, sql] of [[query.project, projectSql], [query.location, locationSql], [query.agent, agentSql]] as const) {
       if (value) {
         where.push(`${sql}=?`);
@@ -14613,11 +14609,27 @@ export class ControlPlaneDb {
         if (match) params.push(match);
       }
     }
-    // The count uses the same authorization and matching predicates as the page,
-    // before cursor fences limit which matching rows can be returned.
-    const { total_count: totalCount } = this.stmt(
-      `SELECT COUNT(*) AS total_count ${joins} WHERE ${where.join(" AND ")}`,
-    ).get(...params) as { total_count: number };
+    // Count every Type under the page's authorization and filters, before applying Type
+    // or cursor fences. The same grouped result supplies the selected Type's page total.
+    const typeCounts = this.stmt(
+      `SELECT ${sessionTypeSql} AS session_type, COUNT(*) AS count
+       ${joins} WHERE ${where.join(" AND ")} GROUP BY session_type`,
+    ).all(...params) as unknown as Array<{ session_type: ArchiveSessionType; count: number }>;
+    const types: ArchiveSessionFacets["types"] = Object.fromEntries(
+      typeCounts.map((row) => [row.session_type, row.count]),
+    );
+    const totalCount = window.type === "all"
+      ? typeCounts.reduce((sum, row) => sum + row.count, 0)
+      : types[window.type] ?? 0;
+    // Assistant visibility is catalog-wide but still bound by the same audience.
+    if (types.assistant === undefined && this.stmt(
+      `SELECT 1 FROM sessions session JOIN session_ownership ownership ON ownership.session_id=session.id
+       WHERE ${authorization.sql} AND ${typePredicates.assistant} LIMIT 1`,
+    ).get(...authorization.params)) types.assistant = 0;
+    if (window.type !== "all") {
+      where.push(`${sessionTypeSql}=?`);
+      params.push(window.type);
+    }
     const sortSql = {
       archived_at: "COALESCE(session.archived_at, session.updated_at, session.created_at)",
       updated_at: "session.updated_at",
@@ -14662,11 +14674,6 @@ export class ControlPlaneDb {
       `SELECT DISTINCT ${expression} AS value ${joins}
        WHERE ${authorization.sql} ORDER BY value LIMIT 500`,
     ).all(...authorization.params) as unknown as Array<{ value: string }>).map((row) => row.value);
-    // Like the other facets, Types describe the accessible catalog across all Show states.
-    const typeCounts = this.stmt(
-      `SELECT ${sessionTypeSql} AS session_type, COUNT(*) AS count
-       ${joins} WHERE ${authorization.sql} GROUP BY session_type`,
-    ).all(...authorization.params) as unknown as Array<{ session_type: ArchiveSessionType; count: number }>;
     return {
       sessions: rows.map(toCandidate),
       exactIdCandidate: exact ? toCandidate(exact) : null,
@@ -14676,7 +14683,7 @@ export class ControlPlaneDb {
         projects: facetValues(projectSql),
         locations: facetValues(locationSql),
         agents: facetValues(agentSql),
-        types: Object.fromEntries(typeCounts.map((row) => [row.session_type, row.count])),
+        types,
       },
     };
   }

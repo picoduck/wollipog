@@ -123,7 +123,7 @@ for (const [width, height] of [[1440, 900], [1100, 800], [834, 1112], [390, 844]
     for (const theme of ["light", "dark"]) {
       test(`archive Type filters at ${width}px in ${theme}`, async ({ page }) => {
         const assistant = theme === "light";
-        await page.goto(`/archived-sessions-e2e.html?stress&types${assistant ? "&assistant" : ""}&theme=${theme}`);
+        await page.goto(`/archived-sessions-e2e.html?stress&types&active-types${assistant ? "&assistant" : ""}&theme=${theme}`);
         await expect(page.locator(".archive-item")).toHaveCount(50);
         const compact = width < 1100;
         const filters = page.getByRole("button", { name: /^Filters/ });
@@ -143,7 +143,7 @@ for (const [width, height] of [[1440, 900], [1100, 800], [834, 1112], [390, 844]
         await type("All Types").click();
         const orchestratorCount = assistant ? 67 : 68;
         const options = page.getByRole("listbox", { name: "Type", exact: true }).getByRole("option");
-        const expected = ["All Types", `Orchestrator ${orchestratorCount}`, "Review 1", "Normal 1", ...(assistant ? ["Assistant 1"] : [])];
+        const expected = ["All Types 70", `Orchestrator ${orchestratorCount}`, "Review 1", "Normal 1", ...(assistant ? ["Assistant 1"] : [])];
         await expect(options).toHaveCount(expected.length);
         for (const [index, name] of expected.entries()) await expect(options.nth(index)).toHaveAccessibleName(name);
         await expect(options.nth(1).locator("svg")).toHaveCount(1);
@@ -169,7 +169,10 @@ for (const [width, height] of [[1440, 900], [1100, 800], [834, 1112], [390, 844]
         await expect(chip).toHaveCount(0);
         if (compact) await filters.click();
         await type("All Types").click();
-        await page.getByRole("option", { name: "Review 1", exact: true }).click();
+        await expect(options.first()).toHaveAccessibleName("All Types 0");
+        await expect(options).toHaveCount(expected.length);
+        if (assistant) await expect(options.last()).toHaveAccessibleName("Assistant 0");
+        await page.getByRole("option", { name: "Review 0", exact: true }).click();
         if (compact) await scope.getByRole("button", { name: "Done", exact: true }).click();
         await page.getByRole("button", { name: "Clear Filters", exact: true }).click();
         await expect(page.getByRole("button", { name: "Remove Type: Review" })).toHaveCount(0);

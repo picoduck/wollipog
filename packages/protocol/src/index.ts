@@ -6993,6 +6993,7 @@ export interface ArchiveSessionFacets {
   projects: string[];
   locations: string[];
   agents: string[];
+  /** Counts under all filters except Type. Assistant is present even at zero if accessible. */
   types: Partial<Record<ArchiveSessionType, number>>;
 }
 

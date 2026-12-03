@@ -153,6 +153,13 @@ export async function verifyStatus(app: FastifyInstance, operations: AssistantOp
     assert.equal(assistantType.status, 200);
     assert.deepEqual(assistantType.body.sessions.map((row: {id: string}) => row.id), ["status-root"]);
     assert.deepEqual(assistantType.body, ownerType.json());
+    const filteredQuery = {archive: "unarchived", type: "orchestrator", scope: "metadata", q: "status-root"};
+    const filteredOwner = await app.inject({url: `${archiveUrl}?${new URLSearchParams(filteredQuery)}`, headers});
+    const filteredAssistant = await call("session_archive_list", {query: filteredQuery});
+    assert.equal(filteredOwner.statusCode, 200);
+    assert.equal(filteredAssistant.status, 200);
+    assert.deepEqual(filteredOwner.json().facets.types, {orchestrator: 1});
+    assert.deepEqual(filteredAssistant.body.facets.types, filteredOwner.json().facets.types);
     assert.equal((await app.inject({url: `${archiveUrl}?type=invalid`, headers})).statusCode, 400);
     assert.equal((await call("session_archive_list", {query: {type: "invalid"}})).status, 400);
     assert.equal((await call("session_archive_list", {query: {scope: "invalid"}})).status, 400);

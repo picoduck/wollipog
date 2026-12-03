@@ -91,10 +91,22 @@ if (params.has("types")) {
     else item.role = "orchestrator";
   }
 }
-const types: ArchiveSessionFacets["types"] = {};
-for (const item of sessions) {
-  const type = archiveSessionType(item);
-  types[type] = (types[type] ?? 0) + 1;
+if (params.has("active-types")) {
+  sessions.push(
+    session(71, "Active Release Orchestrator", { archived: false, status: "running", role: "orchestrator" }),
+    ...(params.has("assistant")
+      ? [session(72, "Active Release Assistant", { archived: false, status: "running", role: "assistant" })]
+      : []),
+  );
+}
+const showAssistant = sessions.some((item) => archiveSessionType(item) === "assistant");
+function countTypes(matches: SessionView[]): ArchiveSessionFacets["types"] {
+  const types: ArchiveSessionFacets["types"] = showAssistant ? { assistant: 0 } : {};
+  for (const item of matches) {
+    const type = archiveSessionType(item);
+    types[type] = (types[type] ?? 0) + 1;
+  }
+  return types;
 }
 
 class FixtureSocket implements UiSocket {
@@ -189,8 +201,8 @@ const client = {
           ["agent", input.agent && input.agent !== item.agentName],
         ] as const).flatMap(([key, selected]) => selected ? [key] : []);
       };
-      const results = (generatedId && !direct ? [] : sessions).filter((item) => {
-        if (excludes(item).length) return false;
+      const matchesBeforeType = (generatedId && !direct ? [] : sessions).filter((item) => {
+        if (excludes(item).some((filter) => filter !== "type")) return false;
         if (!needle) return true;
         const matches: ArchiveSessionMatchSource[] = [];
         if (scope !== "transcripts" && item.id.toLowerCase().includes(needle)) matches.push("id");
@@ -208,14 +220,16 @@ const client = {
         }
         sources.set(item.id, matches);
         return matches.length > 0;
-      }).sort((left, right) => stableArchiveOrder(left, right, input.sort));
+      });
+      const results = matchesBeforeType.filter((item) => !excludes(item).includes("type"))
+        .sort((left, right) => stableArchiveOrder(left, right, input.sort));
       const offset = input.cursor ? 50 : 0;
       const page = results.slice(offset, offset + 50);
       const hasMore = results.length > offset + page.length;
       const excludedBy = direct ? excludes(direct) : [];
       return {
         sessions: page,
-        snippets,
+        snippets: Object.fromEntries(page.flatMap(({ id }) => snippets[id] ? [[id, snippets[id]]] : [])),
         matchSources: Object.fromEntries(page.map(({ id }) => [id, sources.get(id) ?? []])),
         metadata: Object.fromEntries(page.map((item) => [item.id, archiveSessionMetadata(item)])),
         exactIdMatch: direct ? { session: direct, metadata: archiveSessionMetadata(direct), matchesFilters: !excludedBy.length, excludedBy } : null,
@@ -226,11 +240,11 @@ const client = {
           projects: [...new Set(sessions.map((item) => item.projectName!))],
           locations: [...new Set(sessions.map((item) => item.workspaceName!))],
           agents: [...new Set(sessions.map((item) => item.agentName!))],
-          types,
+          types: countTypes(matchesBeforeType),
         },
       };
     }
-    const matched = (scenario === "empty" || scenario === "no-matches" ? [] : sessions)
+    const matchesBeforeType = (scenario === "empty" || scenario === "no-matches" ? [] : sessions)
       .filter((item) => (input.archive === "all" || (input.archive === "unarchived" ? !item.archived : item.archived))
       && (!input.q || scenario !== "replacement" || item.title.toLowerCase().includes(input.q.toLowerCase()))
       && (!params.has("stress") || input.q !== "no matches")
@@ -238,8 +252,9 @@ const client = {
       && (!input.location || input.location === item.workspaceName)
       && (!input.agent || input.agent === item.agentName)
       && (input.lifecycle === "all" || input.lifecycle === item.status)
-      && (!input.type || input.type === "all" || input.type === archiveSessionType(item))
-      && !(browse.deleted && item.id === "archived-65"))
+      && !(browse.deleted && item.id === "archived-65"));
+    const matched = matchesBeforeType
+      .filter((item) => !input.type || input.type === "all" || input.type === archiveSessionType(item))
       .sort((left, right) => stableArchiveOrder(left, right, input.sort));
     const offset = input.cursor ? 50 : 0;
     const hasMore = matched.length > offset + 50;
@@ -258,7 +273,7 @@ const client = {
         projects: [params.has("stress") ? longProject : "Wollipog", ...(params.has("toolbar") ? Array.from({ length: 13 }, (_, i) => `Project ${i + 1}`) : [])],
         locations: [params.has("stress") ? "Release Checkout" : "wollipog"],
         agents: [params.has("stress") ? longAgent : "Claude Code"],
-        types,
+        types: countTypes(matchesBeforeType),
       },
     };
   },
