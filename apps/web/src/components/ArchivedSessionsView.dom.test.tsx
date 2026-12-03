@@ -994,7 +994,7 @@ test("Stop Session names the session by its one-line title and mentions queued m
 });
 
 test("Stop Session for an unarchived session names Sessions as its destination (#3006)", async () => {
-  writeArchiveBrowse({ filters: { query: "", project: "", location: "", agent: "", lifecycle: "all", archive: "all", type: "all" },
+  writeArchiveBrowse({ filters: { scope: "all", query: "", project: "", location: "", agent: "", lifecycle: "all", archive: "all", type: "all" },
     sort: "archived_at", page: 1, cursors: [null], scrollTop: 0, rowId: null });
   const fixture = await mount([session(7, { title: "Active Work", status: "running", archived: false })], {}, { restoreBrowse: true });
   try {
@@ -1592,8 +1592,8 @@ test("a Viewer sees every refused row action disabled with its reason, and nothi
       const restore = unarchiveAndRestart ? "Unarchive and Restart" : "Unarchive";
       const refused: string[] = [];
       await eachRowAction(fixture.container, async (action, label, inMenu) => {
-        if (label === "Open Session") {
-          assert.equal(action.disabled, false, "Open still works");
+        if (label === "Open Session" || label === "Copy Session ID") {
+          assert.equal(action.disabled, false, `${label} is a read action`);
           return;
         }
         refused.push(label);
@@ -1629,7 +1629,8 @@ test("each row has one inline action and ⋯ for the rest, with Delete last afte
     const doc = domWindow.document as unknown as Document;
     const menu = doc.querySelector('[role="menu"]')!;
     assert.deepEqual([...menu.querySelectorAll('[role="menuitem"], [role="separator"]')]
-      .map((node) => node.getAttribute("role") === "separator" ? "—" : itemLabel(node)), ["Open Session", "Unarchive", "Stop Session…", "—", "Delete Session…"]);
+      .map((node) => node.getAttribute("role") === "separator" ? "—" : itemLabel(node)),
+    ["Open Session", "Unarchive", "Stop Session…", "Copy Session ID", "—", "Delete Session…"]);
     assert.ok(menu.querySelector('[role="menuitem"]:last-of-type')?.classList.contains("danger"));
     await act(async () => { fireDomEvent.keyDown(menu.querySelector('[role="menuitem"]')!, { key: "Escape" }); });
     // The trigger takes focus back on the next task, after the menu has unmounted.
@@ -1728,7 +1729,7 @@ test("an empty archive stays offline through a reconnect retry instead of claimi
 
 test("history restore requests the stored page once without disclosing transcript search in the URL", async () => {
   const beforeUrl = domWindow.location.href;
-  writeArchiveBrowse({ filters: { query: "private transcript words", project: "Wollipog", location: "Local Checkout",
+  writeArchiveBrowse({ filters: { scope: "transcripts", query: "private transcript words", project: "Wollipog", location: "Local Checkout",
     agent: "Codex App Server", lifecycle: "completed", archive: "all", type: "orchestrator" }, sort: "updated_at",
     page: 2, cursors: [null, "50"], scrollTop: 120, rowId: "session-65" });
   const fixture = await mount([], {}, { restoreBrowse: true });
@@ -1743,6 +1744,7 @@ test("history restore requests the stored page once without disclosing transcrip
     assert.equal(fixture.archiveInputs[0]?.archive, "all");
     assert.equal(fixture.archiveInputs[0]?.sort, "updated_at");
     assert.equal(fixture.archiveInputs[0]?.type, "orchestrator");
+    assert.equal(fixture.archiveInputs[0]?.scope, "transcripts");
     assert.equal(domWindow.location.href, beforeUrl);
   } finally { await fixture.unmount(); }
 });
@@ -1759,10 +1761,41 @@ test("a legacy archive history entry with a version 1 cursor recovers under the 
     return archiveResponse([session(1)]);
   } }, { restoreBrowse: true });
   try {
-    assert.deepEqual(requests.map(({ cursor, sort, type }) => [cursor, sort, type]), [
-      ["legacy-token", "archived_at", "all"], [undefined, "archived_at", "all"],
+    assert.deepEqual(requests.map(({ cursor, sort, type, scope }) => [cursor, sort, type, scope]), [
+      ["legacy-token", "archived_at", "all", "all"], [undefined, "archived_at", "all", "all"],
     ]);
     assert.match(fixture.container.textContent!, /That page changed. Showing page 1\./);
+  } finally { await fixture.unmount(); }
+});
+
+test("archive pins an exact match separately from transcript rows and resets the filters that exclude it", async () => {
+  const direct = session(1, { id: "s_000000000001", archived: false, title: "Target Session" });
+  const mention = session(2, { title: "Transcript Mention" });
+  const requests: Parameters<ApiClient["archiveSessionPage"]>[0][] = [];
+  const fixture = await mount([], { archiveSessionPage: async (input) => {
+    requests.push(input);
+    const archivedOnly = input.archive === "archived";
+    return {
+      ...archiveResponse(archivedOnly ? [mention] : [mention, direct]),
+      exactIdMatch: { session: direct, metadata: { project: "Wollipog", location: "Local Checkout", agent: "Codex App Server" },
+        matchesFilters: !archivedOnly, excludedBy: archivedOnly ? ["archive"] : [] },
+      matchSources: { [mention.id]: ["transcript"], [direct.id]: ["id"] },
+      snippets: { [mention.id]: `See ⟪${direct.id}⟫` },
+    };
+  } }, { initialSearch: direct.id });
+  try {
+    const card = fixture.container.querySelector<HTMLElement>(".archive-direct")!;
+    assert.match(card.textContent!, /Direct Session Match.*Excluded by Show: Archived/);
+    assert.match(fixture.container.textContent!, /Mentioned in Transcripts/);
+    assert.ok(card.compareDocumentPosition(fixture.container.querySelector(".archive-list")!) & Node.DOCUMENT_POSITION_FOLLOWING);
+    await act(async () => fireDomEvent.click(button(card, "Reset Filters")));
+    assert.equal(requests.at(-1)?.archive, "all");
+    assert.equal(requests.at(-1)?.q, direct.id);
+    const resetCard = fixture.container.querySelector<HTMLElement>(".archive-direct")!;
+    assert.doesNotMatch(resetCard.textContent!, /Excluded/);
+    assert.equal(fixture.container.querySelectorAll(`[data-archive-row="${direct.id}"]`).length, 1);
+    await act(async () => fireDomEvent.click(button(resetCard, "Open Session")));
+    assert.equal(fixture.navigated.at(-1)?.name, "session");
   } finally { await fixture.unmount(); }
 });
 
@@ -1795,7 +1828,7 @@ test("live role conversions remove and repopulate the active type page", async (
 });
 
 test("typing during a slow restore cancels its later focus rescue", async () => {
-  writeArchiveBrowse({ filters: { query: "", project: null, location: null, agent: null,
+  writeArchiveBrowse({ filters: { scope: "all", query: "", project: null, location: null, agent: null,
     lifecycle: "all", archive: "archived", type: "all" }, sort: "archived_at",
     page: 2, cursors: [null, "50"], scrollTop: 0, rowId: "session-1" });
   const pending: Array<(value: ReturnType<typeof archiveResponse>) => void> = [];

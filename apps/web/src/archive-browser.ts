@@ -1,6 +1,7 @@
 import {
-  ARCHIVE_SESSION_TYPE_LABELS, archiveSessionSortTime, archiveSessionType, DEFAULT_ARCHIVE_SESSION_SORT,
-  type ArchiveSessionMetadata, type ArchiveSessionSort, type ArchiveSessionTypeFilter, type SessionStatus, type SessionView,
+  ARCHIVE_SESSION_TYPE_LABELS, archiveSessionSearch, archiveSessionSortTime, archiveSessionType, DEFAULT_ARCHIVE_SESSION_SORT,
+  type ArchiveSessionMetadata, type ArchiveSessionSearchScope, type ArchiveSessionSort, type ArchiveSessionTypeFilter,
+  type SessionStatus, type SessionView,
 } from "@wollipog/protocol";
 import { sessionAgentLabel } from "./components/agent-options.js";
 import { statusMeta } from "./status-meta.js";
@@ -9,6 +10,7 @@ export type ArchiveStateFilter = "archived" | "unarchived" | "all";
 
 export interface ArchiveBrowserFilters {
   query: string;
+  scope: ArchiveSessionSearchScope;
   project: string | null;
   location: string | null;
   agent: string | null;
@@ -85,7 +87,8 @@ export function filterArchiveSessions(input: {
   locationNames?: ReadonlyMap<string, string>;
   transcriptSessionIds?: ReadonlySet<string>;
 }): SessionView[] {
-  const query = input.filters.query.trim().toLocaleLowerCase();
+  const { scope, text } = archiveSessionSearch(input.filters.query, input.filters.scope);
+  const query = text.toLowerCase();
   const matchesArchive = (session: SessionView) => {
     if (input.filters.archive === "all") return true;
     const pendingArchive = session.archiveStatus === "stop_pending" || session.archiveStatus === "stop_failed";
@@ -104,6 +107,9 @@ export function filterArchiveSessions(input: {
     if (input.filters.location !== null && metadata.location !== input.filters.location) return false;
     if (input.filters.agent !== null && metadata.agent !== input.filters.agent) return false;
     if (!query) return true;
+    if (scope === "id") return session.id.toLowerCase().includes(query);
+    const transcript = input.transcriptSessionIds?.has(session.id) ?? false;
+    if (scope === "transcripts") return transcript;
     const localText = [
       session.id,
       session.title,
@@ -114,7 +120,7 @@ export function filterArchiveSessions(input: {
       ARCHIVE_SESSION_TYPE_LABELS[type],
       session.archived ? "Archived" : "Not Archived",
     ].join("\n").toLocaleLowerCase();
-    return localText.includes(query) || Boolean(input.transcriptSessionIds?.has(session.id));
+    return localText.includes(query) || (scope === "all" && transcript);
   }).sort((left, right) => stableArchiveOrder(left, right, input.sort));
 }
 

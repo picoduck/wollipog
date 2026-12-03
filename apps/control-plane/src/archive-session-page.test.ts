@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { archiveSessionSearch } from "@wollipog/protocol";
 import {
   ARCHIVE_SESSION_PAGE_SIZE,
   archiveSessionPage,
@@ -140,7 +141,7 @@ test("version 2 binds sort and values, and a version 1 cursor is usable in creat
   assert.equal(cursor.sort, "created_at");
   assert.equal(cursor.anchorValue, sessions[0]!.createdAt);
   assert.equal(cursor.afterValue, sessions[49]!.createdAt);
-  const { type: _type, ...legacyFilters } = JSON.parse(cursor.filterKey);
+  const { type: _type, scope: _scope, ...legacyFilters } = JSON.parse(cursor.filterKey);
   const legacy = Buffer.from(JSON.stringify({
     version: 1, filterKey: JSON.stringify(legacyFilters),
     anchorCreatedAt: cursor.anchorValue, anchorId: cursor.anchorId,
@@ -152,6 +153,39 @@ test("version 2 binds sort and values, and a version 1 cursor is usable in creat
   assert.deepEqual(archiveSessionPage({ sessions, query: { cursor: legacy } }), { error: "cursor does not match sort" });
   assert.deepEqual(archiveSessionPage({ sessions, query: { sort: "created_at", type: "normal", cursor: legacy } }),
     { error: "cursor does not match filters" });
+});
+
+test("archive search extracts generated IDs from supported paste forms and leaves ordinary searches alone", () => {
+  const id = "s_0123456789ab";
+  for (const raw of [id, `  "${id}"  `, ` '${id}'\n`, "`" + id + "`",
+    `agent/${id}`, `/home/me/.worktrees/${id}/src`, `.worktrees/${id}`, `/sessions/${id}`,
+    `'https://example.test/sessions/${id}?view=history'`]) {
+    assert.deepEqual(archiveSessionSearch(raw), { scope: "all", text: id, generatedId: id }, raw);
+  }
+  assert.deepEqual(archiveSessionSearch(`ID:  "${id}"`, "transcripts"), { scope: "id", text: id, generatedId: id });
+  assert.deepEqual(archiveSessionSearch("id:s_0123"), { scope: "id", text: "s_0123", generatedId: undefined });
+  assert.equal(archiveSessionSearch(`/sessions/${id}c`).generatedId, undefined);
+  assert.equal(archiveSessionSearch(`mentioned ${id}`).generatedId, undefined);
+  assert.equal(archiveSessionSearch(`agent/${id}`, "transcripts").text, `agent/${id}`);
+});
+
+test("scope binds cursors and the old Type-aware filter key belongs only to All scope", () => {
+  const sessions = Array.from({ length: 60 }, (_, index) => session(index));
+  const query = { q: "session", type: "normal" } as const;
+  const first = archiveSessionPage({ sessions, query });
+  assert.ok(!("error" in first) && first.nextCursor);
+  const cursor = decodeArchiveCursor(first.nextCursor)!;
+  const { scope: _scope, ...legacyFilters } = JSON.parse(cursor.filterKey);
+  const legacy = Buffer.from(JSON.stringify({ ...cursor, filterKey: JSON.stringify(legacyFilters) })).toString("base64url");
+  assert.ok(!("error" in archiveSessionPage({ sessions, query: { ...query, cursor: legacy, scope: "all" } })));
+  for (const token of [first.nextCursor, legacy]) {
+    for (const scope of ["metadata", "transcripts", "id"] as const) {
+      assert.deepEqual(archiveSessionPage({ sessions, query: { ...query, cursor: token, scope } }),
+        { error: "cursor does not match filters" });
+    }
+  }
+  assert.deepEqual(archiveSessionPage({ sessions, query: { scope: "invalid" as "all" } }), { error: "scope is invalid" });
+  assert.deepEqual(parseArchiveSessionPageQuery({ scope: ["id", "all"] }), { error: "scope must be specified at most once" });
 });
 
 test("archive page filters on type and binds it to the cursor", () => {

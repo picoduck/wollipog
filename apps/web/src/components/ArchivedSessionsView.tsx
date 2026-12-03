@@ -1,13 +1,15 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  ARCHIVE_SESSION_PAGE_SIZE, ARCHIVE_SESSION_TYPE_LABELS, archiveSessionSortTime, archiveSessionType,
+  ARCHIVE_SESSION_PAGE_SIZE, ARCHIVE_SESSION_TYPE_LABELS, archiveSessionSearch, archiveSessionSortTime, archiveSessionType,
   DEFAULT_ARCHIVE_SESSION_SORT, isTerminal,
-  type ArchiveSessionFacets, type ArchiveSessionMetadata, type ArchiveSessionSort,
+  type ArchiveExactIdMatch, type ArchiveSessionFacets, type ArchiveSessionMatchSource,
+  type ArchiveSessionMetadata, type ArchiveSessionSearchScope, type ArchiveSessionSort,
   type ArchiveSessionType, type ArchiveSessionTypeFilter, type SessionView,
 } from "@wollipog/protocol";
 import { useApi } from "../api-context.js";
 import { ApiError } from "../api.js";
 import { readArchiveBrowse, writeArchiveBrowse } from "../archive-browse-history.js";
+import { writeClipboardText } from "../clipboard.js";
 import { sessionUnarchiveRestarts, unarchiveAndRestartFailureMessage } from "../archive-actions.js";
 import { pendingQueuedPromptCount } from "../session-actions.js";
 import { sessionCommandRefusal } from "../session-command-permissions.js";
@@ -48,6 +50,7 @@ import { Modal } from "./Modal.js";
 
 const DEFAULT_FILTERS: ArchiveBrowserFilters = {
   query: "",
+  scope: "all",
   project: null,
   location: null,
   agent: null,
@@ -57,6 +60,12 @@ const DEFAULT_FILTERS: ArchiveBrowserFilters = {
 };
 const TYPE_OPTIONS = Object.entries(ARCHIVE_SESSION_TYPE_LABELS) as [ArchiveSessionType, string][];
 const FACET_VALUE_PREFIX = "facet:";
+const SCOPE_OPTIONS: ReadonlyArray<SelectOption<ArchiveSessionSearchScope>> = [
+  { value: "all", label: "All" },
+  { value: "metadata", label: "Titles & Metadata" },
+  { value: "transcripts", label: "Transcripts" },
+  { value: "id", label: "Session ID" },
+];
 const SORT_OPTIONS: ReadonlyArray<{ value: ArchiveSessionSort; label: string }> = [
   { value: "archived_at", label: "Recently Archived" },
   { value: "updated_at", label: "Last Activity" },
@@ -97,6 +106,7 @@ function liveRevalidationKey(session: SessionView, filters: ArchiveBrowserFilter
     session.updatedAt,
     archiveSessionType(session),
     filters.query.trim(),
+    filters.scope,
     filters.project,
     filters.location,
     filters.agent,
@@ -181,6 +191,8 @@ export function ArchivedSessionsView({ restoreBrowse = false, initialSearch }: {
   const [offPageCount, setOffPageCount] = useState<number | null>(null);
   const [facets, setFacets] = useState<ArchiveSessionFacets>({ projects: [], locations: [], agents: [], types: {} });
   const [pageMetadata, setPageMetadata] = useState<Record<string, ArchiveSessionMetadata>>({});
+  const [matchSources, setMatchSources] = useState<Record<string, ArchiveSessionMatchSource[]>>({});
+  const [exactIdMatch, setExactIdMatch] = useState<ArchiveExactIdMatch | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [refreshError, setRefreshError] = useState(false);
@@ -213,13 +225,25 @@ export function ArchivedSessionsView({ restoreBrowse = false, initialSearch }: {
         archive: filters.archive,
         lifecycle: filters.lifecycle,
         type: filters.type,
+        scope: filters.scope,
         sort,
         q: filters.query.trim() || undefined,
       });
       if (requestSequence !== requestSequenceRef.current) return;
       const responseSessions = new Map(response.sessions.map((session) => [session.id, session]));
       const next = new Map(responseSessions);
-      const transcriptSessionIds = new Set(Object.keys(response.snippets));
+      const transcriptSessionIds = new Set(response.matchSources
+        ? Object.entries(response.matchSources).filter(([, sources]) => sources.includes("transcript")).map(([id]) => id)
+        : Object.keys(response.snippets));
+      const exact = response.exactIdMatch;
+      const liveExact = exact && liveSessionsRef.current.get(exact.session.id);
+      if (exact && liveExact && liveExact.updatedAt > exact.session.updatedAt) {
+        const key = liveRevalidationKey(liveExact, filters);
+        if (revalidatedLiveVersionsRef.current.get(liveExact.id) !== key) {
+          revalidatedLiveVersionsRef.current.set(liveExact.id, key);
+          revalidateAfterLoadRef.current = true;
+        }
+      }
       for (const session of liveSessionsRef.current.values()) {
         const responseSession = responseSessions.get(session.id);
         if (responseSession === undefined || session.updatedAt <= responseSession.updatedAt) continue;
@@ -246,6 +270,8 @@ export function ArchivedSessionsView({ restoreBrowse = false, initialSearch }: {
         : null);
       setTranscriptHits(new Map(Object.entries(response.snippets)));
       setPageMetadata(response.metadata);
+      setMatchSources(response.matchSources ?? {});
+      setExactIdMatch(exact && !deletedSessionIdsRef.current.has(exact.session.id) ? exact : null);
       setNextCursor(response.nextCursor);
       setFacets(response.facets);
       loadedKeyRef.current = requestKey;
@@ -266,6 +292,7 @@ export function ArchivedSessionsView({ restoreBrowse = false, initialSearch }: {
       if (!replacement && catalogRef.current.size > 0) setRefreshError(true);
       else {
         setCatalog(new Map());
+        setExactIdMatch(null);
         setNextCursor(null);
         setError((cause as Error).message);
       }
@@ -335,9 +362,17 @@ export function ArchivedSessionsView({ restoreBrowse = false, initialSearch }: {
     const currentCatalog = catalogRef.current;
     const previousLive = previousLiveSessionsRef.current;
     previousLiveSessionsRef.current = liveSessions;
-    const transcriptSessionIds = new Set(transcriptHits.keys());
+    const transcriptSessionIds = new Set([...transcriptHits.keys(),
+      ...Object.entries(matchSources).filter(([, sources]) => sources.includes("transcript")).map(([id]) => id)]);
     const pageUpserts: Array<{ session: SessionView; reconciliation: LocalReconciliation }> = [];
     let needsRevalidation = false;
+    if (exactIdMatch) {
+      const id = exactIdMatch.session.id;
+      const live = liveSessions.get(id);
+      if (live ? live.updatedAt > exactIdMatch.session.updatedAt && live !== previousLive.get(id) : previousLive.has(id)) {
+        needsRevalidation = true;
+      }
+    }
     for (const session of liveSessions.values()) {
       const catalogSession = currentCatalog.get(session.id);
       const previous = previousLive.get(session.id);
@@ -384,7 +419,7 @@ export function ArchivedSessionsView({ restoreBrowse = false, initialSearch }: {
       });
     }
     if (needsRevalidation) scheduleLiveRevalidation();
-  }, [filters, liveSessions, locationNames, scheduleLiveRevalidation, transcriptHits]);
+  }, [exactIdMatch, filters, liveSessions, locationNames, matchSources, scheduleLiveRevalidation, transcriptHits]);
 
   useEffect(() => () => {
     if (liveRevalidationTimerRef.current !== null) {
@@ -436,7 +471,10 @@ export function ArchivedSessionsView({ restoreBrowse = false, initialSearch }: {
   // Mark rows as stale immediately, including the search debounce interval.
   const replacing = loadedKey !== null && (loadedKey !== requestKey || queryInput !== filters.query);
   const pending = !error && (replacing || loading && (loadedKey === null || pageSessions.length === 0));
-  const noMatches = !offline && !pending && !error && pageSessions.length === 0 && hasActiveFilters;
+  const directMatch = !offline && !replacing ? exactIdMatch : null;
+  const listSessions = directMatch ? pageSessions.filter((session) => session.id !== directMatch.session.id) : pageSessions;
+  const mentions = directMatch && listSessions.some(({ id }) => matchSources[id]?.includes("transcript"));
+  const noMatches = !offline && !pending && !error && !directMatch && pageSessions.length === 0 && hasActiveFilters;
   const focusFirstResult = useCallback(() => {
     sectionRef.current?.querySelector<HTMLElement>("[data-archive-row]")?.focus();
   }, []);
@@ -466,10 +504,10 @@ export function ArchivedSessionsView({ restoreBrowse = false, initialSearch }: {
     return () => window.clearTimeout(timer);
   }, [pending, pageSessions.length, offline]);
 
-  const changeFilter = <K extends keyof ArchiveBrowserFilters>(key: K, value: ArchiveBrowserFilters[K]) => {
+  const changeFilter = <K extends keyof ArchiveBrowserFilters>(key: K, value: ArchiveBrowserFilters[K], search?: string) => {
     restorePositionRef.current = null;
     setPageChanged(false);
-    setFilters((current) => ({ ...current, [key]: value }));
+    setFilters((current) => ({ ...current, query: search ?? current.query, [key]: value }));
     setPage(1);
     setCursors([null]);
   };
@@ -495,14 +533,29 @@ export function ArchivedSessionsView({ restoreBrowse = false, initialSearch }: {
     { key: "type" as const, label: "Type", value: filters.type === "all" ? null : ARCHIVE_SESSION_TYPE_LABELS[filters.type] },
     { key: "archive" as const, label: "Show", value: filters.archive === "archived" ? null : filters.archive === "all" ? "All" : "Not Archived" },
   ].filter((filter) => filter.value !== null);
-  const clearFilters = () => {
+  const resetFilters = (archive: ArchiveBrowserFilters["archive"]) => {
     restorePositionRef.current = null;
     setPageChanged(false);
     // The Clear Filters button disappears with the last chip; leave focus on a durable control.
     if (filtersOpen) filtersDoneRef.current?.focus();
     else searchRef.current?.focus();
-    setFilters((current) => ({ ...DEFAULT_FILTERS, query: current.query }));
+    setFilters((current) => ({ ...DEFAULT_FILTERS, query: current.query, scope: current.scope, archive }));
     setPage(1); setCursors([null]);
+  };
+  const clearFilters = () => resetFilters(DEFAULT_FILTERS.archive);
+  const searchScope = archiveSessionSearch(queryInput, filters.scope).scope;
+  const openArchiveSession = (session: SessionView) => {
+    saveBrowse(session.id);
+    loadSession(session);
+    navigate({ name: "session", id: session.id });
+  };
+  const copySessionId = async (id: string) => {
+    const trigger = document.activeElement;
+    const copied = await writeClipboardText(id, () => Boolean(sectionRef.current) && document.activeElement === trigger);
+    if (copied === null) return;
+    if (document.activeElement === document.body && trigger instanceof HTMLElement) trigger.focus();
+    if (copied) showToast("Session ID copied.");
+    else showToast("Couldn't copy the session ID.", { tone: "error" });
   };
   const showSegments = <SegmentedControl label="Show" value={filters.archive}
     options={[{ value: "archived", label: "Archived" }, { value: "unarchived", label: "Not Archived" }, { value: "all", label: "All" }]}
@@ -566,6 +619,7 @@ export function ArchivedSessionsView({ restoreBrowse = false, initialSearch }: {
   const lastResult = firstResult + pageSessions.length - 1;
   const countLabel = `${count.toLocaleString()} session${count === 1 ? "" : "s"}`;
   const resultSummary = offline ? (pageSessions.length > 0 ? reconnectingStatus : "") : pending ? (pageSessions.length > 0 ? searchingStatus : "") : error ? ""
+    : directMatch && count === 0 ? ""
     : (page > 1 || nextCursor) && offPageCount === null ? `Page ${page}`
     : (page > 1 || nextCursor) && pageSessions.length > 0
       ? `${countLabel} · Showing ${firstResult.toLocaleString()}–${lastResult.toLocaleString()}`
@@ -727,6 +781,15 @@ export function ArchivedSessionsView({ restoreBrowse = false, initialSearch }: {
             {queryInput && <button type="button" className="icon-btn" aria-label="Clear Search" title="Clear Search"
               onClick={() => { editSearch(""); searchRef.current?.focus(); }}><CloseIcon size={14} /></button>}
           </div>
+          <Select label="Scope" className="archive-search-scope" value={searchScope} options={SCOPE_OPTIONS}
+            triggerLabel={searchScope === "all" ? "Scope" : undefined} menuWidth={205}
+            triggerClassName={`filter-btn${searchScope !== "all" ? " is-set" : ""}`}
+            onChange={(value) => {
+              // A deliberate selection can override the inline shortcut without discarding its value.
+              const unprefixed = queryInput.replace(/^\s*id:\s*/i, "");
+              setQueryInput(unprefixed);
+              changeFilter("scope", value, unprefixed);
+            }} />
           <div className="archive-show"><span className="field-label">Show</span>{showSegments}</div>
           <div className="archive-sheet-trigger"><FilterButton applied={appliedFilters.length}
             expanded={filtersOpen} onClick={() => setFiltersOpen(true)} /></div>
@@ -765,6 +828,26 @@ export function ArchivedSessionsView({ restoreBrowse = false, initialSearch }: {
         </Notice>
       )}
       <div role="region" aria-label="Archived Session Results" aria-busy={pending}>
+      {directMatch && <section className="surface archive-direct" aria-label="Direct Session Match">
+        <h2>Direct Session Match</h2>
+        <div className="archive-direct-details">
+          <strong>{directMatch.session.title || directMatch.session.id}</strong>
+          <code>{directMatch.session.id}</code>
+          <span>{directMatch.metadata.project} · {directMatch.metadata.agent}</span>
+        </div>
+        {!directMatch.matchesFilters && <p>{`Excluded by ${directMatch.excludedBy.map((key) => {
+          if (key === "archive") return `Show: ${filters.archive === "archived" ? "Archived" : "Not Archived"}`;
+          const filter = appliedFilters.find((item) => item.key === key);
+          return filter ? `${filter.label}: ${filter.value}` : key;
+        }).join(", ")}.`}</p>}
+        <div className="archive-direct-actions">
+          <button type="button" className="btn" data-archive-row={directMatch.session.id}
+            onClick={() => openArchiveSession(directMatch.session)}>Open Session</button>
+          {!directMatch.matchesFilters && <button type="button" className="btn ghost"
+            onClick={() => resetFilters("all")}>Reset Filters</button>}
+          <button type="button" className="btn ghost" onClick={() => void copySessionId(directMatch.session.id)}>Copy Session ID</button>
+        </div>
+      </section>}
       {offline && pageSessions.length === 0 ? (
         <State variant="offline">Reconnecting…</State>
       ) : pending && pageSessions.length === 0 ? (
@@ -782,7 +865,7 @@ export function ArchivedSessionsView({ restoreBrowse = false, initialSearch }: {
           actions={<button className="btn sm" type="button" onClick={() => void refreshCatalog()}>Retry</button>}>
           Wollipog didn't answer. Your archived sessions are unchanged.
         </State>
-      ) : pageSessions.length === 0 ? (
+      ) : listSessions.length === 0 && directMatch ? null : pageSessions.length === 0 ? (
         <State
           variant={hasActiveFilters ? "no-results" : "empty"}
           pageLevel={!hasActiveFilters}
@@ -800,14 +883,15 @@ export function ArchivedSessionsView({ restoreBrowse = false, initialSearch }: {
         </State>
       ) : (
         <StaleContent stale={offline || replacing} className="surface archive-list">
-          {pageSessions.map((session) => {
+          {mentions && <h2 className="archive-mentions">Mentioned in Transcripts</h2>}
+          {listSessions.map((session) => {
             const metadata = pageMetadata[session.id] ?? archiveSessionMetadata(session, locationNames);
             const title = session.title || session.id;
             const sortTime = archiveSessionSortTime(session, loadedSort);
             const timestamp = formatRecordedTimestamp(sortTime);
             const snippet = transcriptHits.get(session.id);
             const target = { name: "session" as const, id: session.id };
-            const openSession = () => { saveBrowse(session.id); loadSession(session); navigate(target); };
+            const openSession = () => openArchiveSession(session);
             const stopPending = session.archiveStatus === "stop_pending";
             const stopFailed = session.archiveStatus === "stop_failed";
             const showStop = stopPending || stopFailed || !isTerminal(session.status);
@@ -830,6 +914,7 @@ export function ArchivedSessionsView({ restoreBrowse = false, initialSearch }: {
             if (restore) actions.push(restore);
             if (stopPending || stopFailed) actions.push(retry);
             else if (showStop) actions.push({ label: "Stop Session…", refusal: sessionCommandRefusal(session, "stop"), run: (back) => void stop(session, back) });
+            actions.push({ label: "Copy Session ID", refusal: null, run: () => void copySessionId(session.id) });
             if (session.archived) actions.push({ label: "Delete Session…", danger: true, refusal: sessionCommandRefusal(session, "delete"), run: (back) => void deleteSession(session, back) });
             return <div key={session.id} className={`row row-2 archive-item${snippet ? " has-snippet" : ""}`}
               data-archive-row={session.id}
@@ -851,6 +936,8 @@ export function ArchivedSessionsView({ restoreBrowse = false, initialSearch }: {
                 <div className="archive-item-meta">
                   <span className="archive-project" title={metadata.project === metadata.location ? metadata.project : `${metadata.project} › ${metadata.location}`}><ProjectsIcon size={14} /> <span>{metadata.project}{metadata.project !== metadata.location && ` › ${metadata.location}`}</span></span>
                   <span className="archive-agent" title={metadata.agent}><BotIcon size={14} /><span>{metadata.agent}</span></span>
+                  <code className={`archive-session-id${matchSources[session.id]?.includes("id") ? " is-match" : ""}`}
+                    title={session.id}>{session.id}</code>
                   {prunedDetail && <span className="archive-history" role="img" aria-label="History Pruned" title={prunedDetail}><HistoryIcon size={14} /><span>History Pruned</span></span>}
                 </div>
               </div>

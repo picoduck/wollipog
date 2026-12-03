@@ -14500,6 +14500,7 @@ export class ControlPlaneDb {
   ): {
     sessions: ArchiveSessionCandidate[];
     transcriptSessionIds: string[];
+    exactIdCandidate: ArchiveSessionCandidate | null;
     totalCount: number;
     facets: ArchiveSessionFacets;
   } | { error: string } {
@@ -14544,6 +14545,24 @@ export class ControlPlaneDb {
       LEFT JOIN workspace_extras workspace_extra
         ON workspace_extra.runner_id=session.runner_id AND workspace_extra.id=session.workspace_id
       LEFT JOIN agent_definitions agent ON agent.id=session.agent_id`;
+    const select = `session.id, session.title, session.project_id, project.name AS project_name,
+      session.workspace_id, ${locationSql} AS location_name,
+      session.agent_id, agent.name AS agent_name, session.driver, session.archived,
+      session.status, session.created_at, session.updated_at, session.archived_at,
+      ${sessionTypeSql} AS session_type,
+      ${pendingArchiveSql} AS pending_archive, ${stopFailedSql} AS stop_failed`;
+    type CandidateRow = {
+      id: string; title: string; project_id: string | null; project_name: string | null;
+      workspace_id: string | null; location_name: string | null; agent_id: string | null;
+      agent_name: string | null; driver: SessionView["driver"]; archived: number;
+      status: SessionStatus; created_at: number; updated_at: number; archived_at: number | null;
+      pending_archive: number; stop_failed: number; session_type: ArchiveSessionType;
+    };
+    const { scope, text, generatedId } = window.search;
+    const probeId = generatedId ?? (scope === "id" ? text : "");
+    const exact = probeId ? this.stmt(
+      `SELECT ${select} ${joins} WHERE session.id=? AND (${authorization.sql})`,
+    ).get(probeId, ...authorization.params) as CandidateRow | undefined : undefined;
     const where = [authorization.sql];
     const params: Array<string | number> = [...authorization.params];
     if (window.archive === "archived") where.push(`(session.archived=1 OR ${pendingArchiveSql})`);
@@ -14562,12 +14581,18 @@ export class ControlPlaneDb {
         params.push(value);
       }
     }
-    const q = (query.q ?? "").trim().toLocaleLowerCase();
-    const match = q.length >= 2
+    const q = text.toLowerCase();
+    const transcriptSearch = scope === "transcripts" || (scope === "all" && q.length >= 2);
+    const match = transcriptSearch
       ? q.split(/\s+/).filter(Boolean).slice(0, 16).map((term) => `"${term.replace(/"/g, '""')}"`).join(" ")
       : "";
     const transcriptSql = "session.id IN (SELECT session_id FROM session_events_fts WHERE session_events_fts MATCH ?)";
-    if (q) {
+    const missingFullId = generatedId !== undefined && !exact;
+    if (missingFullId) {
+      // Full-ID lookups have the same empty result for inaccessible and nonexistent sessions,
+      // even when the requested ID appears in an otherwise visible transcript.
+      where.push("0");
+    } else if (q) {
       const escaped = `%${q.replace(/!/g, "!!").replace(/%/g, "!%").replace(/_/g, "!_")}%`;
       const typeLabelSql = `CASE ${sessionTypeSql} ${Object.entries(ARCHIVE_SESSION_TYPE_LABELS)
         .map(([type, label]) => `WHEN '${type}' THEN '${label}'`).join(" ")} END`;
@@ -14578,9 +14603,15 @@ export class ControlPlaneDb {
              ELSE UPPER(SUBSTR(session.status, 1, 1)) || SUBSTR(session.status, 2) END || char(10) ||
         ${typeLabelSql} || char(10) ||
         CASE WHEN session.archived=1 THEN 'Archived' ELSE 'Not Archived' END) LIKE ? ESCAPE '!'`;
-      where.push(match ? `(${localSql} OR ${transcriptSql})` : localSql);
-      params.push(escaped);
-      if (match) params.push(match);
+      if (scope === "transcripts") {
+        where.push(transcriptSql);
+        params.push(match);
+      } else {
+        const metadataSearch = scope === "id" ? "LOWER(session.id) LIKE ? ESCAPE '!'" : localSql;
+        where.push(match ? `(${metadataSearch} OR ${transcriptSql})` : metadataSearch);
+        params.push(escaped);
+        if (match) params.push(match);
+      }
     }
     // The count uses the same authorization and matching predicates as the page,
     // before cursor fences limit which matching rows can be returned.
@@ -14599,29 +14630,15 @@ export class ControlPlaneDb {
       where.push(`(${sortSql}<? OR (${sortSql}=? AND session.id>=?))`);
       params.push(anchorValue, anchorValue, anchorId);
     }
+    const includeTranscript = Boolean(match) && !missingFullId;
     const rows = this.stmt(
-      `SELECT session.id, session.title, session.project_id, project.name AS project_name,
-              session.workspace_id, ${locationSql} AS location_name,
-              session.agent_id, agent.name AS agent_name, session.driver, session.archived,
-              session.status, session.created_at, session.updated_at, session.archived_at,
-              ${sessionTypeSql} AS session_type,
-              ${pendingArchiveSql} AS pending_archive,
-              ${stopFailedSql} AS stop_failed,
-              ${match ? transcriptSql : "0"} AS transcript_match
+      `SELECT ${select}, ${includeTranscript ? transcriptSql : "0"} AS transcript_match
        ${joins}
        WHERE ${where.join(" AND ")}
        ORDER BY ${sortSql} DESC, session.id ASC
        LIMIT ${ARCHIVE_SESSION_PAGE_SIZE + 1}`,
-    ).all(...(match ? [match, ...params] : params)) as unknown as Array<{
-      id: string; title: string; project_id: string | null; project_name: string | null;
-      workspace_id: string | null; location_name: string | null; agent_id: string | null;
-      agent_name: string | null; driver: SessionView["driver"]; archived: number;
-      status: SessionStatus; created_at: number; updated_at: number; archived_at: number | null;
-      pending_archive: number; stop_failed: number;
-      session_type: ArchiveSessionType;
-      transcript_match: number;
-    }>;
-    const sessions = rows.map((row) => ({
+    ).all(...(includeTranscript ? [match, ...params] : params)) as unknown as Array<CandidateRow & { transcript_match: number }>;
+    const toCandidate = (row: CandidateRow): ArchiveSessionCandidate => ({
       id: row.id,
       title: row.title,
       projectId: row.project_id,
@@ -14640,7 +14657,7 @@ export class ControlPlaneDb {
       createdAt: row.created_at,
       updatedAt: row.updated_at,
       archivedAt: row.archived_at ?? undefined,
-    }));
+    });
     const facetValues = (expression: string): string[] => (this.stmt(
       `SELECT DISTINCT ${expression} AS value ${joins}
        WHERE ${authorization.sql} ORDER BY value LIMIT 500`,
@@ -14651,7 +14668,8 @@ export class ControlPlaneDb {
        ${joins} WHERE ${authorization.sql} GROUP BY session_type`,
     ).all(...authorization.params) as unknown as Array<{ session_type: ArchiveSessionType; count: number }>;
     return {
-      sessions,
+      sessions: rows.map(toCandidate),
+      exactIdCandidate: exact ? toCandidate(exact) : null,
       totalCount,
       transcriptSessionIds: rows.filter((row) => row.transcript_match === 1).map((row) => row.id),
       facets: {

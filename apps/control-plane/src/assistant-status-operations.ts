@@ -1,4 +1,4 @@
-import { ARCHIVE_SESSION_TYPE_LABELS } from "@wollipog/protocol";
+import { ARCHIVE_SESSION_SEARCH_SCOPES, ARCHIVE_SESSION_TYPE_LABELS, type ArchiveExactIdMatch } from "@wollipog/protocol";
 import type { AuthPrincipal } from "./identity.js";
 import type { ControlPlaneDb } from "./db.js";
 import type { SessionsService } from "./sessions.js";
@@ -65,7 +65,10 @@ export function registerAssistantStatusOperations(operations: AssistantOperation
     const properties = { ...(!inventory ? {sessionId: string} : {}),
       ...Object.fromEntries(parameters.map(key => [key, string])),
       query: {type: "object", additionalProperties: {type: "string"},
-        ...(inventory ? {properties: {type: {type: "string", enum: ["all", ...Object.keys(ARCHIVE_SESSION_TYPE_LABELS)]}}} : {}),
+        ...(inventory ? {properties: {
+          type: {type: "string", enum: ["all", ...Object.keys(ARCHIVE_SESSION_TYPE_LABELS)]},
+          scope: {type: "string", enum: ARCHIVE_SESSION_SEARCH_SCOPES},
+        }} : {}),
         description: "The owner read API's query fields, including exact paging cursors/epochs. Values are strings."},
       ...(mutate ? {commandId: string, confirmationId: string, payload: {type: "object", description: "The owner API's request fields, including exact revision or reminder compare-and-set fields."}} : {})};
     operations.register({name, destructive,
@@ -144,7 +147,10 @@ export function registerAssistantStatusOperations(operations: AssistantOperation
                 (projects === "all" || projects.some(project => !currentProjects.includes(project)))) {
               throw new AssistantRefusal("A project was excluded from the archive audience. Refresh session_archive_list.");
             }
-            for (const session of (result.body as {sessions: {id: string}[]}).sessions) authorizeRelated(session.id);
+            const archive = result.body as {sessions: {id: string}[]; exactIdMatch?: ArchiveExactIdMatch | null};
+            const ids = new Set(archive.sessions.map(({ id }) => id));
+            if (archive.exactIdMatch) ids.add(archive.exactIdMatch.session.id);
+            for (const id of ids) authorizeRelated(id);
           }
           return result;
         }
