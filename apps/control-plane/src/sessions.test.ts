@@ -31774,6 +31774,190 @@ test("GitLab campaign scope and issue closure require a v249 runner and then rea
   } finally { db.close(); }
 });
 
+test("Custom campaign with seed-granted issue numbers accepts explicit launch repository on issue closure and refuses other repositories (#5084)", async () => {
+  const { db, hub, svc } = makeHarness();
+  try {
+    const meta = runnerMeta();
+    meta.agents.find((agent) => agent.id === "test-orchestrator")!.capabilities = {
+      models: [], effortLevels: [], slashCommands: [], supportsImages: false, supportsApprovals: true, permissionModes: ["default", "orchestrator"],
+    };
+    db.registerRunner(meta, Date.now(), PROTOCOL_VERSION);
+    const created = await createWithIssueListReading(svc, db, hub, [5084], () =>
+      svc.createSession({ runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentId: "test-orchestrator",
+        config: { permissionMode: "orchestrator" }, prompt: "Fix issue #5084." }, undefined, undefined, false, false, false, { defaultOwnerUserId: "owner" }));
+    assert.ok(created.ok && created.data, created.error);
+    const id = created.data.id;
+    db.updateSessionStatus(id, "running", Date.now());
+    const policy = db.getSession(id)!.orchestratorPolicy!;
+    assert.deepEqual(policy.issueNumbers, [5084]);
+    assert.equal(policy.issueNumbersSource, "human_launch_request");
+    assert.equal(policy.issueScope, undefined);
+    assert.equal(policy.repositories, undefined);
+    assert.equal(policy.control, undefined);
+
+    const closureInspects: number[] = [];
+    let inspectedRepository = "team/repo";
+    hub.requestHandler = (message) => {
+      if (message.type === "campaign_issue_scope" && message.operation === "inspect") {
+        return { type: "campaign_issue_scope_result", requestId: message.requestId, sessionId: message.sessionId, ok: true, repository: "team/repo" };
+      }
+      if (message.type === "github_issue_closure" && message.operation === "inspect") {
+        closureInspects.push(message.issue);
+        return { type: "github_issue_closure_result", requestId: message.requestId, sessionId: id, ok: true,
+          inspection: { repository: inspectedRepository, issue: message.issue, title: "Bug #5084",
+            url: `https://github.com/${inspectedRepository}/issues/${message.issue}`,
+            state: "OPEN", forgeDigest: "a".repeat(64), openPullRequests: [] } };
+      }
+      throw new Error(`unexpected fixture command: ${message.type}`);
+    };
+
+    const scope = await svc.campaignIssueScope(id);
+    assert.ok(scope.ok && scope.data, scope.error);
+    assert.equal(scope.data.repository, "team/repo");
+    assert.deepEqual(scope.data.repositories, [{ repository: "team/repo", issueNumbers: [5084], state: "verified" }]);
+
+    const base = { issue: 5084, reason: "completed" as const, explanation: "Delivered and verified", evidence: ["Merged PR"] };
+    const implicit = await svc.requestGithubIssueClosure(id, { ...base, requestId: "closure-implicit" });
+    assert.ok(implicit.ok && implicit.data?.decision, implicit.error);
+    const explicit = await svc.requestGithubIssueClosure(id, { ...base, requestId: "closure-explicit", repository: "Team/Repo" });
+    assert.ok(explicit.ok && explicit.data?.decision, explicit.error);
+    assert.equal(explicit.data.decision.resourceKey, implicit.data.decision.resourceKey);
+    assert.equal(explicit.data.decision.resourceDigest, implicit.data.decision.resourceDigest);
+    assert.deepEqual(explicit.data.decision.resourceSnapshot, implicit.data.decision.resourceSnapshot);
+    assert.equal(explicit.data.decision.authority, implicit.data.decision.authority);
+    assert.equal(explicit.data.decision.status, implicit.data.decision.status);
+
+    const inspectsBeforeRefusals = closureInspects.length;
+    const foreign = await svc.requestGithubIssueClosure(id, { ...base, requestId: "closure-foreign", repository: "other/repo" });
+    assert.equal(foreign.ok, false);
+    assert.equal(foreign.status, 409);
+    assert.deepEqual(foreign.errorDetails, { code: "repository_outside_boundary", repository: "other/repo" });
+
+    const outOfScope = await svc.requestGithubIssueClosure(id, { ...base, issue: 9999, requestId: "closure-unscoped", repository: "team/repo" });
+    assert.equal(outOfScope.ok, false);
+    assert.equal(outOfScope.status, 403);
+    assert.equal(outOfScope.errorDetails?.code, "campaign_issue_outside_scope");
+    assert.equal(closureInspects.length, inspectsBeforeRefusals, "refusals do not inspect the issue for closure");
+
+    inspectedRepository = "other/repo";
+    const drifted = await svc.requestGithubIssueClosure(id, { ...base, requestId: "closure-drifted", repository: "team/repo" });
+    assert.equal(drifted.ok, false);
+    assert.equal(drifted.status, 409);
+    assert.match(drifted.error!, /repository changed/);
+  } finally { db.close(); }
+});
+
+test("issue closure with explicit repository refuses clearly when a campaign's launch repository is unknown (#5084)", async () => {
+  const { db, hub, svc } = makeHarness();
+  try {
+    const meta = runnerMeta();
+    meta.agents.find((agent) => agent.id === "test-orchestrator")!.capabilities = {
+      models: [], effortLevels: [], slashCommands: [], supportsImages: false, supportsApprovals: true, permissionModes: ["default", "orchestrator"],
+    };
+    db.registerRunner(meta, Date.now(), PROTOCOL_VERSION);
+    const created = await createWithIssueListReading(svc, db, hub, [5084], () =>
+      svc.createSession({ runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentId: "test-orchestrator",
+        config: { permissionMode: "orchestrator" }, prompt: "Fix issue #5084." }, undefined, undefined, false, false, false, { defaultOwnerUserId: "owner" }));
+    assert.ok(created.ok && created.data, created.error);
+    const id = created.data.id;
+    db.updateSessionStatus(id, "running", Date.now());
+
+    const request = (requestId: string) => ({ requestId, issue: 5084, repository: "team/repo",
+      reason: "completed" as const, explanation: "Delivered", evidence: ["Merged PR"] });
+
+    // Offline runner: cannot verify the campaign's launch repository.
+    hub.online = false;
+    let runnerCalls = 0;
+    hub.requestHandler = () => { runnerCalls += 1; throw new Error("offline runner must not be queried"); };
+    const offline = await svc.requestGithubIssueClosure(id, request("unknown-offline"));
+    assert.equal(offline.ok, false);
+    assert.equal(offline.status, 409);
+    assert.equal(offline.errorDetails?.code, "launch_repository_unknown");
+    assert.match(offline.error!, /launch repository/i);
+    assert.doesNotMatch(offline.error!, /request_campaign_repository_addition/);
+    assert.equal(runnerCalls, 0);
+
+    // Online runner that fails to read its checkout repository.
+    hub.online = true;
+    hub.requestHandler = (message) => {
+      runnerCalls += 1;
+      if (message.type === "campaign_issue_scope" && message.operation === "inspect") {
+        return { type: "campaign_issue_scope_result", requestId: message.requestId, sessionId: message.sessionId, ok: false, error: "not a git repository" };
+      }
+      throw new Error(`unexpected fixture command: ${message.type}`);
+    };
+    const unreadable = await svc.requestGithubIssueClosure(id, request("unknown-unreadable"));
+    assert.equal(unreadable.ok, false);
+    assert.equal(unreadable.status, 409);
+    assert.equal(unreadable.errorDetails?.code, "launch_repository_unknown");
+    assert.match(unreadable.error!, /launch repository/i);
+    assert.doesNotMatch(unreadable.error!, /request_campaign_repository_addition/);
+    assert.equal(runnerCalls, 1);
+
+    // Runner too old to inspect campaign repository.
+    db.registerRunner(meta, Date.now(), 207);
+    const callsBeforeOld = runnerCalls;
+    const oldRunner = await svc.requestGithubIssueClosure(id, request("unknown-old-runner"));
+    assert.equal(oldRunner.ok, false);
+    assert.equal(oldRunner.status, 409);
+    assert.equal(oldRunner.errorDetails?.code, "launch_repository_unknown");
+    assert.match(oldRunner.error!, /launch repository/i);
+    assert.doesNotMatch(oldRunner.error!, /request_campaign_repository_addition/);
+    assert.equal(runnerCalls, callsBeforeOld);
+  } finally { db.close(); }
+});
+
+test("Custom campaign with recorded repositories and seed-granted issue numbers keeps other repositories out of launch issue scope (#5084)", async () => {
+  const { db, hub, svc } = makeHarness();
+  try {
+    const meta = runnerMeta();
+    meta.agents.find((agent) => agent.id === "test-orchestrator")!.capabilities = {
+      models: [], effortLevels: [], slashCommands: [], supportsImages: false, supportsApprovals: true, permissionModes: ["default", "orchestrator"],
+    };
+    db.registerRunner(meta, Date.now(), PROTOCOL_VERSION);
+    const created = await createWithIssueListReading(svc, db, hub, [5084], () =>
+      svc.createSession({ runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentId: "test-orchestrator",
+        config: { permissionMode: "orchestrator" }, prompt: "Fix issue #5084." }, undefined, undefined, false, false, false, { defaultOwnerUserId: "owner" }));
+    assert.ok(created.ok && created.data, created.error);
+    const id = created.data.id;
+    db.updateSessionStatus(id, "running", Date.now());
+    const storedPolicy = db.getSession(id)!.orchestratorPolicy!;
+    storedPolicy.repositories = [
+      { repository: "team/repo", locationIds: ["loc_launch"] },
+      { repository: "other/repo", locationIds: ["loc_other"] },
+    ];
+    db.raw().prepare("UPDATE sessions SET orchestrator_policy=? WHERE id=?").run(JSON.stringify(storedPolicy), id);
+
+    const commands: string[] = [];
+    hub.requestHandler = (message) => {
+      commands.push(message.type);
+      if (message.type === "github_issue_closure" && message.operation === "inspect") {
+        return { type: "github_issue_closure_result", requestId: message.requestId, sessionId: id, ok: true,
+          inspection: { repository: "team/repo", issue: message.issue, title: "Bug #5084",
+            url: `https://github.com/team/repo/issues/${message.issue}`,
+            state: "OPEN", forgeDigest: "a".repeat(64), openPullRequests: [] } };
+      }
+      throw new Error(`unexpected fixture command: ${message.type}`);
+    };
+
+    const base = { issue: 5084, reason: "completed" as const, explanation: "Delivered", evidence: ["Merged PR"] };
+    const own = await svc.requestGithubIssueClosure(id, { ...base, requestId: "multi-own", repository: "team/repo" });
+    assert.ok(own.ok && own.data?.decision, own.error);
+    assert.deepEqual(commands, ["github_issue_closure"], "recorded launch repository resolves without a scope inspect RPC");
+
+    const otherRepo = await svc.requestGithubIssueClosure(id, { ...base, requestId: "multi-other", repository: "other/repo" });
+    assert.equal(otherRepo.ok, false);
+    assert.equal(otherRepo.status, 403);
+    assert.equal(otherRepo.errorDetails?.code, "campaign_issue_scope_missing");
+
+    const foreign = await svc.requestGithubIssueClosure(id, { ...base, requestId: "multi-foreign", repository: "third/repo" });
+    assert.equal(foreign.ok, false);
+    assert.equal(foreign.status, 409);
+    assert.deepEqual(foreign.errorDetails, { code: "repository_outside_boundary", repository: "third/repo" });
+    assert.deepEqual(commands, ["github_issue_closure"], "refusals dispatch no runner RPCs");
+  } finally { db.close(); }
+});
+
 test("armed merge retirement removes authority, preserves evidence and reconciles a later merge (#4533)", async () => {
   for (const callerKind of ["child", "root"] as const) {
     const { db, svc, root, child, hub, requestMerge, approve } = withdrawalCampaign();

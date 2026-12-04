@@ -96,11 +96,11 @@ function scopeChangeUnavailable(db: ControlPlaneDb, root: SessionView): string |
  * `grantReview` is the cause `proposeCampaignIssueScope` would give an addition without lineage
  * (the first message's scope grant failed, was uncertain, or asked the campaign to select issues). */
 export function issueClosureScopeRefusal(db: ControlPlaneDb, root: SessionView, issue: number,
-  grantReview?: CampaignScopeGrantReview["cause"], repository?: string): IssueClosureRequestRefusal | null {
+  grantReview?: CampaignScopeGrantReview["cause"], repository?: string, otherRepository?: string | null): IssueClosureRequestRefusal | null {
   const scope = root.orchestratorPolicy?.issueScope;
   // Another repository's issue is read from the repository-qualified scope (#4119).
-  const other = campaignOtherRepository(root, repository);
-  const numbers = other && scope ? campaignScopeForRepository(scope, other).issueNumbers : root.orchestratorPolicy?.issueNumbers ?? [];
+  const other = otherRepository !== undefined ? otherRepository : campaignOtherRepository(root, repository);
+  const numbers = other ? (scope ? campaignScopeForRepository(scope, other).issueNumbers : []) : root.orchestratorPolicy?.issueNumbers ?? [];
   if (numbers.includes(issue)) return null;
   const revision = scope?.revision ?? 0;
   const code: IssueClosureRequestRefusalCode = numbers.length ? "campaign_issue_outside_scope" : "campaign_issue_scope_missing";

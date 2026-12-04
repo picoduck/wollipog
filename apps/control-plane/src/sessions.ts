@@ -14673,8 +14673,8 @@ export class SessionsService {
    * root's own checkout; another's runs in the first of that repository's Locations that is in the
    * campaign's Project, online, and on a runner that closes issues through a Location, with that
    * runner's own forge login. Null when none is, so nothing is ever sent to a runner that can't. */
-  private closureTarget(root: SessionView, repository: string | undefined): { runnerId: string; location?: GithubIssueClosureLocation } | null {
-    const other = campaignOtherRepository(root, repository);
+  private closureTarget(root: SessionView, repository: string | undefined, otherRepository?: string | null): { runnerId: string; location?: GithubIssueClosureLocation } | null {
+    const other = otherRepository !== undefined ? otherRepository : campaignOtherRepository(root, repository);
     if (!other) return { runnerId: root.runnerId };
     const entry = campaignScopeRepositories(root).find((candidate) => candidate.repository === other);
     const place = entry && campaignRepositoryPlaces(this.db, root, entry).find((candidate) => this.hub.isRunnerOnline(candidate.runnerId) &&
@@ -14748,7 +14748,7 @@ export class SessionsService {
     request: GithubIssueClosureRequest,
     canAccess: (id: string) => boolean = () => true,
   ): Promise<ServiceResult<{ decision?: WorkflowDecisionView; outcome?: "already_closed"; url?: string; proofGaps?: IssueClosureProofGapNotice }>> {
-    const session = this.db.getSession(sessionId);
+    let session = this.db.getSession(sessionId);
     if (!session || !canAccess(sessionId)) return fail("session not found", 404);
     if (this.decisionControllerRoot(session) === "refused") return fail(MALFORMED_ANCESTRY_DECISION_REFUSAL, 409);
     const standalone = this.standaloneDirectOwnerSession(session);
@@ -14826,7 +14826,7 @@ export class SessionsService {
         return fail("issue inspection failed or the runner did not respond; no closure was attempted", 409);
       }
     }
-    const orchestratorPolicy = session.orchestratorPolicy;
+    let orchestratorPolicy = session.orchestratorPolicy;
     if (!orchestratorPolicy) return fail("Issue closure requires a root campaign Orchestrator or standalone Normal session.", 403);
     // #3539: closing a GitLab issue needs a runner that reads and closes GitLab issues.
     const gitlabUnsupported = gitlabIssueCompatibility(this.db, session, campaignOtherRepository(session, typeof request?.repository === "string" ? request.repository : undefined) ?? orchestratorPolicy.issueScope?.repository);
@@ -14840,17 +14840,49 @@ export class SessionsService {
     // apart (#3382), and a scope refusal stops here: no synchronization, inspection or decision.
     const invalidFields = issueClosureRequestInvalidFields(request);
     if (invalidFields.length) return issueClosureRequestInvalid(invalidFields);
-    // #4119: another repository's issue is that repository's. One the campaign has no entry for stays
-    // with a person: nothing here can inspect it, and an owner's approved addition is the way in.
-    const otherRepository = campaignOtherRepository(session, request.repository);
-    if (request.repository !== undefined && !campaignLaunchRepository(session)) return { ok: false, ...repositoryOutsideBoundary(request.repository.toLowerCase()) };
+    // #4119, #5084: another repository's issue is that repository's. When a Custom campaign holds
+    // seed-granted issue numbers without an issueScope (or recorded repositories), resolve its launch
+    // repository from the root runner the same way campaignIssueScope does.
+    let launchRepository = campaignLaunchRepository(session) || orchestratorPolicy.repositories?.[0]?.repository.toLowerCase() || "";
+    if (request.repository !== undefined && !launchRepository) {
+      const inspectedLaunch = this.hub.isRunnerOnline(session.runnerId) &&
+        runnerSupportsProtocol(this.db.getRunner(session.runnerId)?.protocolVersion, "campaignIssueScopeChanges")
+        ? await this.inspectCampaignRepository(session) : null;
+      const refreshed = this.db.getSession(sessionId);
+      if (!refreshed?.orchestratorPolicy || isTerminal(refreshed.status)) {
+        return fail("Issue closure requires a running root campaign Orchestrator; this session has ended.", 409);
+      }
+      session = refreshed;
+      orchestratorPolicy = refreshed.orchestratorPolicy;
+      if (issueBoundary(session)) {
+        const compatibility = scopeCompatibility(this.db, session);
+        if (compatibility) return capabilityFail(compatibility);
+      }
+      launchRepository = campaignLaunchRepository(session) || orchestratorPolicy.repositories?.[0]?.repository.toLowerCase() || inspectedLaunch || "";
+      if (!launchRepository) {
+        const requestedRepository = request.repository.toLowerCase();
+        this.log.info(JSON.stringify({ event: "campaign_issue_closure_refused", entryPoint: "closure_proposal", sessionId, requestId: request.requestId,
+          issue: request.issue, reason: "launch_repository_unknown", repository: requestedRepository }));
+        return {
+          ok: false,
+          status: 409,
+          errorDetails: { code: "launch_repository_unknown", repository: requestedRepository },
+          error: "This campaign's launch repository is unknown and could not be verified, so an explicit repository cannot be checked against it. " +
+            "Omit repository to close an issue in the campaign's checkout, or reconnect a supported runner and retry.",
+        };
+      }
+    }
+    const requestedRepository = request.repository?.toLowerCase();
+    const otherRepository = requestedRepository && launchRepository && requestedRepository !== launchRepository ? requestedRepository : null;
     if (otherRepository && !campaignScopeRepositories(session).some((entry) => entry.repository === otherRepository)) {
       this.log.info(JSON.stringify({ event: "campaign_issue_closure_refused", entryPoint: "closure_proposal", sessionId, requestId: request.requestId,
         issue: request.issue, reason: "repository_outside_boundary", repository: otherRepository }));
       const excluded = this.excludedRepositorySentence(session, otherRepository, session);
       return { ok: false, ...repositoryOutsideBoundary(otherRepository), ...(excluded ? { error: excluded } : {}) };
     }
-    const scopeRefusal = issueClosureScopeRefusal(this.db, session, request.issue, this.scopeGrantReview(session)?.cause, request.repository);
+    const resolvedGitlabUnsupported = gitlabIssueCompatibility(this.db, session, otherRepository ?? (launchRepository || undefined));
+    if (resolvedGitlabUnsupported) return capabilityFail(resolvedGitlabUnsupported);
+    const scopeRefusal = issueClosureScopeRefusal(this.db, session, request.issue, this.scopeGrantReview(session)?.cause, request.repository, otherRepository);
     if (scopeRefusal) {
       this.log.info(JSON.stringify({ event: "campaign_issue_closure_refused", entryPoint: "closure_proposal", sessionId, requestId: request.requestId,
         issue: request.issue, reason: scopeRefusal.errorDetails.code, scopeRevision: scopeRefusal.errorDetails.scopeRevision, recovery: scopeRefusal.errorDetails.recovery }));
@@ -14860,7 +14892,7 @@ export class SessionsService {
       if (orchestratorPolicy.issueScope && !await this.synchronizeCampaignIssueScope(sessionId)) return fail("Campaign scope synchronization is pending; reconnect every participating runner and retry.", 409);
       const requestId = `issue_closure_inspect_${randomUUID()}`;
       const fullBoundary = issueBoundary(session);
-      const target = this.closureTarget(session, request.repository);
+      const target = this.closureTarget(session, request.repository, otherRepository);
       if (!target) return fail(`No Location of ${otherRepository} is online on a runner that can close its issues, so no closure was requested. Retry once one is.`, 409);
       const routed = target.location ? { location: target.location } : {};
       const repository = otherRepository ?? orchestratorPolicy.issueScope?.repository;
@@ -14876,7 +14908,8 @@ export class SessionsService {
         return fail(inspected.type === "github_issue_closure_result" && inspected.error
           ? inspected.error : "runner could not inspect the issue and its related open pull requests", 409);
       }
-      if (orchestratorPolicy.issueScope && inspected.inspection.repository.toLowerCase() !== (otherRepository ?? orchestratorPolicy.issueScope.repository)) return fail("The runner repository changed from the authorized campaign scope; restore the repository and retry.", 409);
+      const expectedRepository = otherRepository ?? (orchestratorPolicy.issueScope?.repository.toLowerCase() || (request.repository !== undefined ? launchRepository : ""));
+      if (expectedRepository && inspected.inspection.repository.toLowerCase() !== expectedRepository) return fail("The runner repository changed from the authorized campaign scope; restore the repository and retry.", 409);
       const inspectedGitlab = gitlabIssueCompatibility(this.db, session, inspected.inspection.repository);
       if (inspectedGitlab) return capabilityFail(inspectedGitlab);
       if (inspected.inspection.state === "CLOSED") return ok({ outcome: "already_closed", url: inspected.inspection.url });
