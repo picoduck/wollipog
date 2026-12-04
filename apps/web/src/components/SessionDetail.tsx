@@ -290,7 +290,7 @@ import { useMarkResultReviewed } from "../useMarkResultReviewed.js";
 import { useSessionReadingKeys, type SessionReadingKeyActions } from "../useSessionReadingKeys.js";
 import { VIRTUAL_VIEWPORT_INTENT_EVENT, virtualViewportIntentDirection } from "../viewport-intent.js";
 import { inTypingContext, isMacPlatform, matchesShortcut, shortcutDisplay, shortcutLayerActive } from "../shortcuts.js";
-import { useIsCompact, useIsMobile, useIsTouchPhone } from "./useIsMobile.js";
+import { useIsCompact, useIsMobile, useIsMobileInEitherOrientation, useIsTouchOnly, useIsTouchPhone } from "./useIsMobile.js";
 import {
   usePreviewNavigationRegistration,
   type PreviewNavigationControls,
@@ -1213,6 +1213,14 @@ function SessionDetailLoaded({
   const isMobile = useIsMobile();
   const isMobileRef = useRef(isMobile);
   isMobileRef.current = isMobile;
+  const composerCollapsible = useIsMobileInEitherOrientation();
+  const composerCollapsibleRef = useRef(composerCollapsible);
+  composerCollapsibleRef.current = composerCollapsible;
+  const isTouchPhone = useIsTouchPhone();
+  const isTouchOnly = useIsTouchOnly();
+  // On touch-only / touch-phone layouts, focusing the composer after resolving a request summons
+  // the software keyboard and collapses the transcript. Focus the transcript reader instead (#5083).
+  const preferTranscriptAfterRequestResolution = isTouchPhone || isTouchOnly;
   const modeRef = useRef(mode);
   modeRef.current = mode;
   // False once this view has been left, so a late callback cannot reach the shell's shared state.
@@ -1868,7 +1876,7 @@ function SessionDetailLoaded({
         pendingComposerFocusRestoreRef.current = null;
       } else {
         pendingComposerFocusRestoreRef.current = remembered;
-        if (isMobileRef.current) {
+        if (composerCollapsibleRef.current) {
           // The idle phone capsule removes the textarea from layout. Reveal it in a commit before
           // restoring focus, otherwise browsers correctly reject focus on the hidden control.
           setComposerExpanded(true);
@@ -1904,7 +1912,7 @@ function SessionDetailLoaded({
     const pending = pendingComposerFocusRestoreRef.current;
     const element = inputRef.current;
     if (!pending || !element || composerComposingRef.current) return;
-    if (isMobile && !composerExpanded) return;
+    if (composerCollapsible && !composerExpanded) return;
     const active = element.ownerDocument.activeElement;
     if (active && active !== element.ownerDocument.body && active !== element) {
       pendingComposerFocusRestoreRef.current = null;
@@ -1919,7 +1927,7 @@ function SessionDetailLoaded({
   };
   useLayoutEffect(() => {
     restorePendingComposerFocusRef.current();
-  }, [composerExpanded, isMobile, sessionId]);
+  }, [composerCollapsible, composerExpanded, sessionId]);
 
   useEffect(() => {
     let clearExplicitTransferTimer: ReturnType<typeof setTimeout> | null = null;
@@ -2073,14 +2081,26 @@ function SessionDetailLoaded({
     };
     // A collapsed phone composer hides its textarea. Retry after React commits the expanded
     // state; desktop and already-expanded composers retain the immediate focus path.
-    if (!focus() && isMobile) window.requestAnimationFrame(focus);
-  }, [isMobile, revealComposerFromTerminal, sessionId]);
+    if (!focus() && composerCollapsible) window.requestAnimationFrame(focus);
+  }, [composerCollapsible, revealComposerFromTerminal, sessionId]);
+
+  const focusTranscriptAfterRequestResolution = useCallback(() => {
+    pendingRequestFallbackFocusRef.current = null;
+    setComposerExpanded(false);
+    const reader = scrollRef.current;
+    if (!reader) return false;
+    reader.focus({ preventScroll: true });
+    return reader.ownerDocument.activeElement === reader;
+  }, []);
 
   const focusComposerAfterRequestResolution = useCallback(() => {
+    if (preferTranscriptAfterRequestResolution) {
+      return focusTranscriptAfterRequestResolution();
+    }
     const element = inputRef.current;
     if (!element) return false;
     if (element.disabled) return false;
-    if (!isMobile || composerExpanded) {
+    if (!composerCollapsible || composerExpanded) {
       element.focus({ preventScroll: true });
       return element.ownerDocument.activeElement === element;
     }
@@ -2089,14 +2109,18 @@ function SessionDetailLoaded({
     pendingRequestFallbackFocusRef.current = sessionId;
     setComposerExpanded(true);
     return true;
-  }, [composerExpanded, isMobile, sessionId]);
+  }, [composerCollapsible, composerExpanded, focusTranscriptAfterRequestResolution, preferTranscriptAfterRequestResolution, sessionId]);
 
   useLayoutEffect(() => {
     if (pendingRequestFallbackFocusRef.current !== sessionId) return;
-    if (isMobile && !composerExpanded) return;
+    if (preferTranscriptAfterRequestResolution) {
+      pendingRequestFallbackFocusRef.current = null;
+      return;
+    }
+    if (composerCollapsible && !composerExpanded) return;
     pendingRequestFallbackFocusRef.current = null;
     inputRef.current?.focus({ preventScroll: true });
-  }, [composerExpanded, isMobile, sessionId]);
+  }, [composerCollapsible, composerExpanded, preferTranscriptAfterRequestResolution, sessionId]);
 
   const expandIdleComposer = useCallback(() => {
     // Keep expansion and focus inside the activating gesture so iOS is allowed to open its
@@ -2117,7 +2141,7 @@ function SessionDetailLoaded({
       retitleFocusRestoreRef.current = null;
       return;
     }
-    if (isMobile && !composerExpanded) {
+    if (composerCollapsible && !composerExpanded) {
       setComposerExpanded(true);
       return;
     }
@@ -2125,7 +2149,7 @@ function SessionDetailLoaded({
     if (restoreComposerFocus(input, pending.composer)) {
       reportComposerFocus(sessionId, "restore", input, false);
     }
-  }, [composerExpanded, isMobile, retitleFeedback, sessionId]);
+  }, [composerCollapsible, composerExpanded, retitleFeedback, sessionId]);
 
   useLayoutEffect(() => {
     if (mode !== "expanded" || focusComposerRequestedRef.current || attentionTarget) return;
@@ -3865,7 +3889,7 @@ function SessionDetailLoaded({
     style: questionResponseStyle,
     answerable: false,
   });
-  const answerModeFocusRequestRef = useRef<"answer" | "message" | null>(null);
+  const answerModeFocusRequestRef = useRef<"answer" | "message" | "transcript" | null>(null);
   const answerFocusRequestIdRef = useRef<string | null>(pendingQuestion?.requestId ?? null);
   const composerAnswerActive = canAnswerPendingQuestion && answerModeRequestId === pendingQuestion.requestId;
   // The composer, and with it Answer Mode, shows only in the expanded session; a preview keeps the
@@ -3875,8 +3899,12 @@ function SessionDetailLoaded({
   const activeAnswerModeRequestRef = useRef<string | null>(composerAnswerActive ? answerModeRequestId : null);
   activeAnswerModeRequestRef.current = composerAnswerActive ? answerModeRequestId : null;
   const answerModeRegion = answerInputRef.current?.closest<HTMLElement>(".composer-answer") ?? null;
+  const answerDoc = answerInputRef.current?.ownerDocument ?? null;
+  const answerActiveElement = answerDoc?.activeElement ?? null;
+  const answerFocusLostToBodyWhileBusy = answerModeRegion?.getAttribute("aria-busy") === "true" &&
+    (answerActiveElement === null || answerActiveElement === answerDoc?.body || answerActiveElement === answerDoc?.documentElement);
   const answerFocusOwnedBeforeRender = answerModeRegion !== null &&
-    answerModeRegion.contains(answerInputRef.current!.ownerDocument.activeElement);
+    (answerModeRegion.contains(answerActiveElement) || answerFocusLostToBodyWhileBusy);
 
   const revealOrdinaryComposer = useCallback((focus: "always" | "answer-owned") => {
     if (focus === "always") revealComposerFromTerminal();
@@ -3891,10 +3919,26 @@ function SessionDetailLoaded({
   }, [composerAnswerActive, focusComposerAtDraftEnd, revealComposerFromTerminal]);
   revealOrdinaryComposerRef.current = revealOrdinaryComposer;
 
-  const exitAnswerMode = useCallback(() => {
+  const exitAnswerMode = useCallback((reason?: "resolved") => {
     if (!answerModeRequestId || activeAnswerModeRequestRef.current !== answerModeRequestId) return;
+    if (reason === "resolved") {
+      const input = answerInputRef.current;
+      const doc = input?.ownerDocument ?? null;
+      const activeElement = doc?.activeElement ?? null;
+      const region = input?.closest<HTMLElement>(".composer-answer") ?? null;
+      const focusMovedElsewhere = activeElement !== null &&
+        activeElement !== doc?.body &&
+        activeElement !== doc?.documentElement &&
+        !(region !== null && region.contains(activeElement));
+      answerModeExplicitRequestRef.current = null;
+      answerModeFocusRequestRef.current = focusMovedElsewhere
+        ? null
+        : preferTranscriptAfterRequestResolution ? "transcript" : "message";
+      setAnswerModeRequestId(null);
+      return;
+    }
     revealOrdinaryComposer("always");
-  }, [answerModeRequestId, revealOrdinaryComposer]);
+  }, [answerModeRequestId, preferTranscriptAfterRequestResolution, revealOrdinaryComposer]);
   const enterAnswerMode = useCallback(() => {
     revealComposerFromTerminal();
     if (!canAnswerPendingQuestion) {
@@ -3951,19 +3995,28 @@ function SessionDetailLoaded({
       answerModeFocusRequestRef.current = null;
     }
     if (!composerAnswerActive && answerFocusOwnedBeforeRender) {
+      const requested = answerModeFocusRequestRef.current;
       answerModeFocusRequestRef.current = null;
-      focusComposerAtDraftEnd();
+      if (preferTranscriptAfterRequestResolution && (requestChanged || requested === "transcript")) {
+        focusTranscriptAfterRequestResolution();
+      } else {
+        focusComposerAtDraftEnd();
+      }
       return;
     }
     const requested = answerModeFocusRequestRef.current;
     if (composerAnswerActive && requested === "answer") {
       answerModeFocusRequestRef.current = null;
       answerInputRef.current?.focus();
+    } else if (!composerAnswerActive && requested === "transcript") {
+      answerModeFocusRequestRef.current = null;
+      focusTranscriptAfterRequestResolution();
     } else if (!composerAnswerActive && requested === "message") {
       answerModeFocusRequestRef.current = null;
       focusComposerAtDraftEnd();
     }
-  }, [answerFocusOwnedBeforeRender, composerAnswerActive, focusComposerAtDraftEnd, pendingQuestion?.requestId]);
+  }, [answerFocusOwnedBeforeRender, composerAnswerActive, focusComposerAtDraftEnd, focusTranscriptAfterRequestResolution,
+    pendingQuestion?.requestId, preferTranscriptAfterRequestResolution]);
 
   useEffect(() => {
     const previous = answerModeArrivalRef.current;
@@ -6095,7 +6148,7 @@ function SessionDetailLoaded({
     requestKeys: dockedRequests.map((request) => `${request.requestId}:${request.occurrenceId ?? ""}`),
     onFailure: showHiddenColumnFailure,
   });
-  const composerIdleCollapsed = isMobile && !composerExpanded && !composerMultiline &&
+  const composerIdleCollapsed = composerCollapsible && !composerExpanded && !composerMultiline &&
     images.length === 0 && session.pendingApproval == null && queuedPromptControls.length === 0 &&
     !historyQuarantine && !queuedEdit && composerErrorEntries.length === 0 && !retitleFeedback && !dictation.recording &&
     !dragActive && !paletteOpen && !workspacePickerOpen;
@@ -6110,6 +6163,10 @@ function SessionDetailLoaded({
       : input;
     target?.focus({ preventScroll: true });
     if (!target || target.ownerDocument.activeElement !== target) document.getElementById("page-title")?.focus();
+  };
+  const focusAfterRequestResolution = () => {
+    if (preferTranscriptAfterRequestResolution && focusTranscriptAfterRequestResolution()) return;
+    focusComposerOrTitle();
   };
   // The phone capsule's preview (#2154): the draft's first line to edit, or who a new message goes
   // to. A composer that cannot send says why instead.
@@ -6994,7 +7051,6 @@ function SessionDetailLoaded({
   // The tooltip advertises whichever binding actually sends under the Enter-key setting; on a
   // touch phone in newline mode it stays plain "Send" — the software keyboard has no Shift+Enter
   // to advertise, and the button itself is the affordance there.
-  const isTouchPhone = useIsTouchPhone();
   const enterKeySetting = useEnterKeyBehavior();
 
   const onKeyDown = (e: KeyboardEvent) => {
@@ -7204,7 +7260,8 @@ function SessionDetailLoaded({
     const composerShown = mode === "expanded" && !phoneTerminalOpen;
     if (composerShown && focusComposerAfterRequestResolution()) return;
     const composer = inputRef.current;
-    (composer && !composer.disabled && composerShown ? composer : scrollRef.current)?.focus();
+    (composer && !composer.disabled && composerShown && !preferTranscriptAfterRequestResolution
+      ? composer : scrollRef.current)?.focus({ preventScroll: true });
   });
 
   // The request dock (#2179), as the notice slot's lead while the session has a request of its own.
@@ -7523,8 +7580,8 @@ function SessionDetailLoaded({
           <SessionApprovalRegion
             session={session}
             runnerOnline={runnerOnline}
-            fallbackFocusRef={mode === "expanded" ? inputRef : scrollRef}
-            alternateFallbackFocusRef={mode === "expanded" ? scrollRef : undefined}
+            fallbackFocusRef={mode === "expanded" && !preferTranscriptAfterRequestResolution ? inputRef : scrollRef}
+            alternateFallbackFocusRef={mode === "expanded" && !preferTranscriptAfterRequestResolution ? scrollRef : undefined}
             onFallbackFocus={mode === "expanded" ? focusComposerAfterRequestResolution : undefined}
           />
           {/* The reading column (#2179): the transcript, then the request dock directly above the
@@ -7809,7 +7866,7 @@ function SessionDetailLoaded({
             {/* The one polite live region for recovery, whatever the control is showing. */}
             <span className="sr-only" role="status" data-transcript-recovery-status>{recoveryAnnouncement}</span>
           </div>
-          {assistantRequestDock?.(focusComposerOrTitle)}
+          {assistantRequestDock?.(focusAfterRequestResolution)}
           {/* In Assistant threads requests stay above the composer's notice slot. */}
           {mode === "expanded" && requestDockLead && !archivedAssistantThread && (
             <SessionNoticeSlot
