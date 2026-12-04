@@ -1,6 +1,6 @@
 # Wollipog v0.39.0-rc.2 — Release Candidate
 
-This second release candidate for v0.39.0 gives Full Control Google Antigravity workers confined commands, offline package installs and branch-pinned GitHub operations. It also adds type filters, direct session lookup and new sort orders to Archived Sessions, and lets the owner approve one more recovery instruction for a campaign pull request that has exhausted its recovery attempts. These notes cover changes since [v0.39.0-rc.1](https://github.com/picoduck/wollipog/releases/tag/v0.39.0-rc.1). The [v0.39.0-rc.1 notes](https://github.com/picoduck/wollipog/releases/tag/v0.39.0-rc.1) cover the changes since v0.38.0.
+This second release candidate for v0.39.0 gives Full Control Google Antigravity workers confined commands, offline package installs and branch-pinned GitHub operations, and makes the Antigravity AppArmor setup command safe to rerun. It also adds type filters, direct session lookup and new sort orders to Archived Sessions, and lets the owner approve one more recovery instruction for a campaign pull request that has exhausted its recovery attempts. These notes cover changes since [v0.39.0-rc.1](https://github.com/picoduck/wollipog/releases/tag/v0.39.0-rc.1). The [v0.39.0-rc.1 notes](https://github.com/picoduck/wollipog/releases/tag/v0.39.0-rc.1) cover the changes since v0.38.0.
 
 ## Install the Prerelease
 
@@ -20,6 +20,11 @@ Headless installations can select the candidate with `wollipog update --release 
 - Worktree Auto allows plain read-only search pipelines, such as `rg` or `grep` piped into stdin-only filters, without asking for approval.
 
 These paths are covered by automated tests with a simulated Antigravity provider. End-to-end checks with a signed-in Antigravity installation continue on this candidate.
+
+## Google Antigravity Setup
+
+- The host command in the **Auto Mode Unavailable** notice, shown when AppArmor restricts unprivileged user namespaces, is now a single chain that stops at the first failed step. Previously, a failed copy could still replace `agy` with a link to a missing file, and on some systems running the command a second time deleted `agy`. The command now refuses an `agy` that is already a link, copies it into a private staging file and compares it byte for byte before installing the copy, and loads the AppArmor profile before it replaces `agy` with a link to the copy. If it stops, the same command can be run again. If an earlier version of the command left `agy` pointing at a missing file, reinstall Antigravity before running the new command.
+- When a setup check found no `agy` and it later reappears on PATH or as a managed copy, the runner's agent discovery, every five minutes and on rediscovery, runs the setup check again. Google Antigravity becomes available again without **Check Again** or a runner restart.
 
 ## Archived Sessions
 
