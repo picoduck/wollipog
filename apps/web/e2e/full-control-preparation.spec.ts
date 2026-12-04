@@ -166,6 +166,7 @@ async function expectNoFullControlForm(page: Page) {
 }
 
 const FULL_CONTROL_LINE = "The Orchestrator runs this campaign end to end.";
+const antigravityCostReason = "Google Antigravity cannot run under a cost allowance because its ACP usage cannot be reliably priced.";
 
 for (const theme of themes) {
   for (const viewport of [{ width: 1100, height: 800 }, { width: 390, height: 844 }]) {
@@ -173,7 +174,6 @@ for (const theme of themes) {
     test(`New Session preflight blocks incompatible child costs at ${key}`, async ({ page }) => {
       await page.setViewportSize(viewport);
       const budget = { costUsd: 25, toolCalls: 200 };
-      const reason = "Google Antigravity cannot run under a cost allowance because its ACP usage cannot be reliably priced.";
       await routeSettings(page, [], { campaignBudget: budget, antigravityChild: true });
       let admissions = 0;
       let preflights = 0;
@@ -181,7 +181,7 @@ for (const theme of themes) {
         preflights++;
         const launch = route.request().postDataJSON() as FullControlLaunchRequest;
         await route.fulfill({ json: { preflight: serverPreflight({ ...launch, overrides: { ...launch.overrides, budget } },
-          true, false, 3, true, "not_repository", reason) } });
+          true, false, 3, true, "not_repository", antigravityCostReason) } });
       });
       await page.route("**/api/full-control-campaigns", async (route) => {
         admissions++;
@@ -196,11 +196,11 @@ for (const theme of themes) {
       await openFullControl();
       const start = page.getByRole("button", { name: "Create Session", exact: true });
       const dir = process.env.ASSISTANT_CAMPAIGN_EVIDENCE_DIR;
-      const blocker = page.getByText(`The campaign has a $25 USD cost limit. ${reason}`, { exact: true });
+      const blocker = page.getByText(`The campaign has a $25 USD cost limit. ${antigravityCostReason}`, { exact: true });
       const firstMessage = page.getByText("Name Issues in Your First Message", { exact: true });
       await expect(blocker).toBeInViewport({ ratio: 1 });
       await expect(start).toBeDisabled();
-      await expect(start).toHaveAccessibleDescription(`The campaign has a $25 USD cost limit. ${reason}`);
+      await expect(start).toHaveAccessibleDescription(`The campaign has a $25 USD cost limit. ${antigravityCostReason}`);
       await expect(start).toBeInViewport({ ratio: 1 });
       await expectPageNoHorizontalOverflow(page);
       await expectTextContrast(blocker);
@@ -218,6 +218,55 @@ for (const theme of themes) {
     });
   }
 }
+
+test("New Session checks a changed child harness and safely recovers when read-ahead fails", async ({ page }) => {
+  const budget = { costUsd: 25, toolCalls: 200 };
+  await routeSettings(page, [], { campaignBudget: budget, antigravityChild: true });
+  const checks: FullControlLaunchRequest[] = [];
+  let admissions = 0;
+  await page.route("**/api/full-control-campaigns/preflight", async (route) => {
+    const launch = route.request().postDataJSON() as FullControlLaunchRequest;
+    checks.push(launch);
+    if (checks.length === 3) {
+      await route.abort("failed");
+      return;
+    }
+    const harness = launch.overrides?.session?.orchestrator?.behavior?.childHarness ?? antigravityHarness;
+    const reason = harness.driver === "acp" ? antigravityCostReason : undefined;
+    await route.fulfill({ json: { preflight: serverPreflight({ ...launch, overrides: { ...launch.overrides, budget } },
+      true, false, 3, true, "not_repository", reason) } });
+  });
+  await page.route("**/api/full-control-campaigns", async (route) => {
+    admissions++;
+    await route.fulfill({ status: 201, json: { id: "never" } });
+  });
+  await page.goto("/new-session-choices-e2e.html?defaults=orchestrator&openedView=1&antigravity=ready");
+  await openSessionOptions(page);
+  await editSessionPolicy(page, "Decisions", (policy) =>
+    policy.getByRole("radiogroup", { name: "Orchestrator Control" }).getByRole("radio", { name: "Full Control", exact: true }).click());
+  const start = page.getByRole("button", { name: "Create Session", exact: true });
+  const blocker = page.getByText(antigravityCostReason, { exact: false });
+  await expect(blocker).toBeVisible();
+  await expect(start).toBeDisabled();
+
+  const chooseHarness = (name: RegExp) => editSessionPolicy(page, "Behavior", async (policy) => {
+    await policy.getByRole("button", { name: /^Child Harness:/ }).click();
+    await page.getByRole("option", { name }).click();
+  });
+  await chooseHarness(/^Claude Code/);
+  await expect(start).toBeEnabled();
+  await expect(blocker).toHaveCount(0);
+  expect(checks).toHaveLength(2);
+  expect(checks[1]!.overrides?.session?.orchestrator?.behavior?.childHarness?.driver).toBe("claude-code");
+
+  await chooseHarness(/^Google Antigravity/);
+  await expect(start).toBeEnabled();
+  expect(checks).toHaveLength(3);
+  await start.click();
+  await expect(page.getByRole("alert").getByText(antigravityCostReason, { exact: true })).toBeVisible();
+  expect(checks).toHaveLength(4);
+  expect(admissions).toBe(0);
+});
 
 for (const viewport of viewports) {
   for (const theme of themes) {
