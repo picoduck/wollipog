@@ -93,7 +93,7 @@ export function registerFullControlLaunchRoutes(app: FastifyInstance, dependenci
 /** Read-only preparation. The caller must authenticate the owner and verify their consent to
  * this exact preflight before calling launch. Call launch synchronously after that check. */
 export async function prepareFullControlLaunch(dependencies: FullControlLaunchDependencies, principal: HumanPrincipal,
-  input: FullControlLaunchRequest, signal: AbortSignal) {
+  input: FullControlLaunchRequest, signal: AbortSignal, deliverTaskAsPrompt = false) {
   const { db, hub, sessions, settings } = dependencies;
   const body = structuredClone(input);
   const currentRunner = () => db.listRunnersForPrincipal(principal).find((candidate) =>
@@ -175,7 +175,7 @@ export async function prepareFullControlLaunch(dependencies: FullControlLaunchDe
   }
   const agent = runnerNow.agents.find((candidate) => candidate.id === plan.agentId);
   const policyIds = body.overrides?.delegatablePolicyIds ?? [];
-  const { preflight, proposal, limitRefusal } = campaignLaunchPreflight({
+  const { preflight, proposal, limitRefusal, boundaryRefusal } = campaignLaunchPreflight({
     request: body, plan, runner: runnerNow, inspection, organizationId: principal.organizationId, otherIssuesRead,
     projectLocations: survey.settled(),
     projectDefaults: plan.projectId ? db.projectChildSessionDefaults(plan.projectId) : null,
@@ -193,7 +193,7 @@ export async function prepareFullControlLaunch(dependencies: FullControlLaunchDe
     videoCertification: dependencies.videoCertification?.(runnerNow.runnerId) ?? null,
     savedBudget: creationContext.orchestratorDefaults.defaults.campaignBudget ?? null,
   });
-  return { preflight, limitRefusal, launch(requestId: string): ServiceResult<import("@wollipog/protocol").SessionView> {
+  return { preflight, limitRefusal, boundaryRefusal, launch(requestId: string): ServiceResult<import("@wollipog/protocol").SessionView> {
     if (!proposal) return { ok: false, status: 409, error: "the campaign preflight is blocked" };
     // The one explicit Human authorization mints scope and authority from the reviewed inspection.
     const now = Date.now();
@@ -206,6 +206,8 @@ export async function prepareFullControlLaunch(dependencies: FullControlLaunchDe
     return sessions.createSession(ownership.body, undefined, scope, false, false, false, {
       ...creationContext,
       humanCampaignLaunch: { principal, requestId, digest: preflight.digest, control, issueScope,
+        // For the Assistant, the task is also the exact first message bound by owner confirmation.
+        ...(deliverTaskAsPrompt && body.task !== undefined ? { initialPrompt: body.task } : {}),
         ...(preflight.summary.excludedLocations?.length ? { excludedLocations: preflight.summary.excludedLocations } : {}),
         // What the reviewed preflight disclosed, for Campaign Status after launch (#2940).
         launchDisclosure: campaignLaunchDisclosure(preflight, "launch", now),

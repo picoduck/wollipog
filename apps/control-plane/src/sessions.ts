@@ -4444,6 +4444,8 @@ export class SessionsService {
         customBudget?: never;
         control: Extract<import("@wollipog/protocol").CampaignControl, { mode: "full_control" }>;
         issueScope: import("@wollipog/protocol").CampaignIssueScope;
+        /** Exact first prompt bound by the Assistant's owner confirmation. */
+        initialPrompt?: string;
         /** Project Locations the reviewed launch inspection left out of the boundary (#4117). */
         excludedLocations?: import("@wollipog/protocol").CampaignExcludedLocation[];
         /** What the reviewed preflight disclosed about capabilities and evidence (#2940), kept for
@@ -5555,7 +5557,7 @@ export class SessionsService {
       orchestratorPolicy.issueNumbers = [...humanLaunch.issueScope.issueNumbers];
       if (humanLaunch.firstMessage) orchestratorPolicy.firstMessageScope = { state: "pending", derivedLimits: { ...humanLaunch.firstMessage.derivedLimits } };
       parentControlPolicy = { decisions: structuredClone(orchestratorPolicy.delegation.decisions) };
-      text = humanLaunch.firstMessage ? "" : requestedText || control.boundary.objective;
+      text = humanLaunch.firstMessage ? "" : humanLaunch.initialPrompt ?? (requestedText || control.boundary.objective);
     }
     const commandSpec: SessionLaunchSpec = {
       sessionId: id,
