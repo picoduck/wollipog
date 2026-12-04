@@ -51,7 +51,7 @@ import { isAgentAuthRequiredError } from "./acp.js";
 import { normalizeAcpConfigOptions, optionForCategory } from "./acp-session-state.js";
 import { executableTargetIdentity, resolveNativeCandidates } from "./discovery/resolve.js";
 import { JsonRpcPeer } from "./jsonrpc.js";
-import { killTreeAndWait, spawnAgent, type AgentProcess } from "./spawn.js";
+import { killTreeAndWait, spawnAgent, trackPendingKill, type AgentProcess } from "./spawn.js";
 import { AntigravityLaunchLedger, type VerifiedAntigravityLaunch } from "./antigravity-launch-ledger.js";
 
 /** Ambient settings that would let the CLI pick another account or billing route than the
@@ -567,9 +567,23 @@ export class AntigravitySetupSupervisor {
   private readonly kill: typeof killTreeAndWait;
   private readonly now: () => number;
   private readonly platform: NodeJS.Platform;
+  /** Every `agy` this supervisor started that has not closed yet (checks, sign-in, validation). */
+  private readonly running = new Set<AgentProcess>();
 
   constructor(private readonly options: AntigravitySetupSupervisorOptions) {
-    this.spawn = options.spawn ?? spawnAgent;
+    const spawn = options.spawn ?? spawnAgent;
+    // A check awaits between its probes and shutdown cannot cancel it, so the probes themselves
+    // stop: none starts after shutdown (the launch throws and the check settles as failed), and
+    // shutdown hands every one still running to the runner's kill drain.
+    this.spawn = ((...args: Parameters<typeof spawnAgent>) => {
+      if (this.stopped) throw new Error("The runner is shutting down.");
+      const child = spawn(...args);
+      this.running.add(child);
+      const settled = () => this.running.delete(child);
+      child.once("close", settled);
+      child.once("error", settled);
+      return child;
+    }) as typeof spawnAgent;
     this.kill = options.kill ?? killTreeAndWait;
     this.now = options.now ?? Date.now;
     this.platform = options.platform ?? process.platform;
@@ -848,6 +862,7 @@ export class AntigravitySetupSupervisor {
     this.stopped = true;
     if (this.signIn && !this.signIn.ended) this.endSignIn(this.signIn, "cancelled");
     this.installAbort?.abort();
+    for (const child of this.running) trackPendingKill(this.kill(child));
   }
 
   /** Google's release platform for this machine, or null when Google publishes none. */

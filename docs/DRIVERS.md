@@ -1472,8 +1472,11 @@ Protocol v403 (Refs #4780) lets a person who can manage a Machine set up Google'
   rediscovery) looks for `agy` on PATH and for a managed copy, without publishing anything. Once
   it finds one, it runs the ordinary check
   (`AntigravitySetupSupervisor.recheckIfRuntimeAppeared()`). An `agy` that was installed or restored
-  outside Wollipog therefore comes back without Check Again or a runner restart. Other states are
-  re-checked only by Check Again, a runner start, or a changed executable.
+  outside Wollipog therefore comes back without Check Again or a runner restart. Discovery leaves
+  every other setup state alone; those keep their own triggers (Check Again, a runner start, a
+  changed executable, or a session reporting the sign-in gone). A check still running when the
+  runner shuts down starts no further `agy`, and shutdown hands any `agy` it started to the
+  runner's kill drain.
 - **Resolution (v404).** A working managed copy (below) is preferred. The operator-installed copy on
   PATH is used when there is no managed copy, or when the managed copy fails its version check, and
   Wollipog never changes it. The setup names the executable in use (`executable.source`: `managed`

@@ -2541,6 +2541,11 @@ async function discoverAndPublish(refreshModels: boolean, refreshSubscriptionUsa
     uninspected: metadata.agents.filter((agent) => agent.providerReadiness?.reason === "unknown").length,
     available: metadata.agents.filter((agent) => agent.available === true).length,
     signInRequired: metadata.agents.filter((agent) => agent.authStatus === "unauthenticated").length }));
+  // The setup can settle while this pass awaits after its merge above (for example the re-check
+  // this pass started). Before the first pass completes, publishAntigravityAgent only records the
+  // row, so take the latest one here or the list this pass sends would omit it until the next pass.
+  metadata.agents = overlayAcpAuthStatus(withAntigravityAgent(metadata.agents, antigravityAgentRow, configuredAgentIds),
+    acpAuthStatus);
   discoveryDone = true;
   const extra = metadata.agents.length - configAgents.length;
   log(
