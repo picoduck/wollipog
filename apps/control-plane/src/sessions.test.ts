@@ -31952,6 +31952,48 @@ test("Custom campaign with seed-granted issue numbers accepts explicit launch re
 
     assert.equal(db.unconsumedWorkflowDecisionsForSession(id).filter((d) => d.category === "issue_closure").length, decisionsBeforeDrift,
       "no closure decision is stored after checkout origin drift or repository addition");
+
+    // An existing owner-approved issueScope for team/repo stays authoritative even if a stale
+    // pre-upgrade Custom repository list has another repository first (#5084 review round 4).
+    const scopedPolicy = db.getSession(id)!.orchestratorPolicy!;
+    delete scopedPolicy.issueNumbersRepository;
+    scopedPolicy.issueScope = {
+      repository: "team/repo", issueNumbers: [5084],
+      issues: [{ repository: "team/repo", number: 5084 }],
+      revision: 1, authorizedByUserId: local.userId, authorizedAt: Date.now(),
+    };
+    scopedPolicy.repositories = [
+      { repository: "other/repo", locationIds: [launchLoc.id] },
+      { repository: "third/repo", locationIds: [thirdLoc.id] },
+    ];
+    db.raw().prepare("UPDATE sessions SET orchestrator_policy=? WHERE id=?").run(JSON.stringify(scopedPolicy), id);
+    checkoutOrigin = "team/repo";
+    const prevHandler = hub.requestHandler!;
+    hub.requestHandler = (message) => {
+      if (message.type === "campaign_issue_scope" && message.operation === "synchronize") {
+        return { type: "campaign_issue_scope_result", requestId: message.requestId, sessionId: message.sessionId, ok: true, repository: "team/repo", revision: message.scope.revision };
+      }
+      if (message.type === "campaign_issue_scope" && message.operation === "inspect" && message.issues) {
+        return { type: "campaign_issue_scope_result", requestId: message.requestId, sessionId: message.sessionId, ok: true, repository: checkoutOrigin,
+          candidates: message.issues.map((number) => ({ issue: { repository: checkoutOrigin, number }, title: `Issue ${number}`, source: "member_checklist" as const })) };
+      }
+      return prevHandler(message);
+    };
+    const scopedClosure = await svc.requestGithubIssueClosure(id, { ...base, requestId: "closure-scoped-with-stale-list", repository: "team/repo" });
+    assert.ok(scopedClosure.ok && scopedClosure.data?.decision, scopedClosure.error);
+    const staleListOther = await svc.requestGithubIssueClosure(id, { ...base, requestId: "closure-stale-list-other", repository: "other/repo" });
+    assert.equal(staleListOther.ok, false);
+    assert.equal(staleListOther.status, 403);
+    assert.equal(staleListOther.errorDetails?.code, "campaign_issue_scope_missing");
+    const scopedEdit = await svc.proposeCampaignIssueScope(id, {
+      requestId: "scope-edit-with-stale-list", expectedRevision: 1,
+      additions: [{ repository: "team/repo", number: 5085 }], removals: [], explanation: "Add #5085 in team/repo",
+    });
+    assert.ok(scopedEdit.ok && scopedEdit.data, scopedEdit.error);
+    const approvedEdit = svc.resolveWorkflowDecision(id, id, scopedEdit.data.occurrenceId, { outcome: "approve" }, "human",
+      { kind: "human", id: local.userId }, () => true);
+    assert.ok(approvedEdit.ok, approvedEdit.error);
+    assert.deepEqual(db.getSession(id)!.orchestratorPolicy!.issueScope!.issueNumbers, [5084, 5085]);
   } finally { db.close(); }
 });
 
