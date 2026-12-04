@@ -10,7 +10,7 @@ import { campaignStartSchema } from "./assistant-management-schemas.js";
 import {
   ASSISTANT_CAMPAIGN_START, assistantCampaignLaunchId, type CampaignConfirmationPreview, type OwnerConfirmationBinding,
 } from "./assistant-owner-confirmations.js";
-import { parseFullControlLaunchRequest, campaignLaunchDigest } from "./campaign-launch-admission.js";
+import { parseFullControlLaunchRequest, campaignLaunchDigest, firstMessageObjective } from "./campaign-launch-admission.js";
 import { prepareFullControlLaunch, type FullControlLaunchDependencies } from "./full-control-launch-route.js";
 import type { HumanPrincipal } from "./identity.js";
 import { resolveSessionCreationOwnership } from "./session-creation-route.js";
@@ -117,7 +117,7 @@ export function registerAssistantCampaignStart(operations: AssistantOperations, 
     if (args.mode === "full_control") {
       const input = parseFullControlLaunchRequest({ ...placement, task: args.prompt,
         ...(args.issueNumbers ? { issueNumbers: args.issueNumbers } : {}),
-        overrides: { session, ...(budgetOverride ? { budget: budgetOverride } : {}) },
+        overrides: { session, objective: firstMessageObjective(args.prompt), ...(budgetOverride ? { budget: budgetOverride } : {}) },
       }, false);
       if (!input) throw auditedRefusal("The Full Control launch settings are invalid.");
       const prepared = await prepareFullControlLaunch(dependencies, owner, input, new AbortController().signal, true);

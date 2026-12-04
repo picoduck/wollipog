@@ -452,7 +452,7 @@ export function campaignLaunchPreflight(facts: CampaignLaunchFacts): {
   const maxIssues = overrides.issues?.maxIssues ?? Math.min(100, Math.max(1, issueNumbers.length + otherIssues.length + acceptedFollowUps));
   const closureReasons = overrides.issues?.closureReasons ?? ["completed" as const];
   const otherNames = otherIssues.map((issue) => `${issue.repository}#${issue.number}`);
-  const objective = overrides.objective ?? (request.task === undefined ? undefined : firstMessageObjective(request.task)) ?? (issueNumbers.length || otherNames.length
+  const objective = overrides.objective ?? request.task?.trim() ?? (issueNumbers.length || otherNames.length
     ? `Deliver ${[...(issueNumbers.length ? [`${repository ?? "the selected repository"} ${issueNumbers.map((n) => `#${n}`).join(", ")}`] : []), ...otherNames].join(", ")}.`
     : FULL_CONTROL_FIRST_MESSAGE_OBJECTIVE);
   const advertisedReview = runner.runtime?.campaignReview;
@@ -490,11 +490,13 @@ export function campaignLaunchPreflight(facts: CampaignLaunchFacts): {
     ? "The repository or its Locations do not meet the Full Control boundary requirements." : null;
   const ciRerunUnsupported = operations.includes("ci_rerun") && !ciRerunSupported
     ? runnerCapabilityRequirementError(runner.protocolVersion, "fullControlCiRerun", "delegated CI reruns").error : null;
+  const invalidPolicyAsk = !invalidField && !ciRerunUnsupported && facts.invalidPolicyIds.length > 0;
+  const policyAskRefusal = "Named policy asks are unknown, disabled, built in or Human Required";
   const authorityFieldRefusal = invalidField === "objective" ? "The campaign objective must be a single line of 1 to 4,000 characters without control characters."
     : invalidField === "operations" ? "Delegated operations must be distinct operations supported by Full Control."
     : invalidField === "delegatablePolicyIds" ? "Policy asks must have distinct, valid policy IDs."
     : ciRerunUnsupported ? `Delegated operations include CI reruns, which this Machine cannot enforce. ${ciRerunUnsupported}`
-    : facts.invalidPolicyIds.length ? "Named policy asks are unknown, disabled, built in or Human Required."
+    : invalidPolicyAsk ? `${policyAskRefusal}.`
     : null;
 
   const capabilities: CampaignLaunchCapability[] = [];
@@ -531,8 +533,10 @@ export function campaignLaunchPreflight(facts: CampaignLaunchFacts): {
     issueAuthority: { epics: [], relatedFollowUps: false, maxIssues: 1, closureReasons: ["completed"] },
     budgetAuthority: { version: 1, costUsd: 1, toolCalls: 1, concurrency: 1, acceptedFollowUps: 0, accounting: "managed_workers_only", unpriced: "stop" },
   }), plan.driver, runner.protocolVersion);
+  const authorityReason = invalidPolicyAsk
+    ? `${policyAskRefusal}: ${facts.invalidPolicyIds.join(", ")}.` : authorityFieldRefusal;
   add("authority_contract", "Full Control Authority", authority.supported && !authorityFieldRefusal ? "verified" : "unsupported",
-    authorityFieldRefusal ?? (!authority.supported ? authority.reason ?? "This provider path cannot enforce Full Control."
+    authorityReason ?? (!authority.supported ? authority.reason ?? "This provider path cannot enforce Full Control."
       : `The ${plan.driver} root's runner enforces the Full Control authority contract.`));
 
   // Only limits the Human set must be enforceable, so only then is this row mandatory: an explicit

@@ -25,7 +25,7 @@ import { hostingEvidenceAuthorityDisclosures } from "./hosting-evidence-disclosu
 import { composeHostingVideoEvidence } from "./hosting-video-evidence.js";
 import { syntheticInspectedVideoRuns, syntheticMediaReviewerAttestation, syntheticVideoReviewerTarget } from "./video-live-validation-test-fixture.js";
 import type { AgentPrincipal, AuthPrincipal, HumanPrincipal } from "./identity.js";
-import { registerFullControlLaunchRoutes } from "./full-control-launch-route.js";
+import { prepareFullControlLaunch, registerFullControlLaunchRoutes } from "./full-control-launch-route.js";
 import { campaignBoundaryRepositoryAt } from "./campaign-repository-boundary.js";
 import { CampaignForgeObserver } from "./campaign-forge-observations.js";
 import { registerCampaignStatusRoutes } from "./campaign-status-routes.js";
@@ -282,8 +282,9 @@ test("an Assistant campaign uses the reviewed New Session settings and its own f
       assert.equal(sessionCount(h), Number(count) + 1, "repeating approval does not create another campaign");
       const control = root.orchestratorPolicy?.control;
       if (mode === "full_control") {
+        const objective = "Summarize the current work - Include issue #7.";
         const ordinary = await preflight(h.server, { runnerId: "r", workspaceId: root.workspaceId!, projectId: root.projectId,
-          projectLocationId: args.locationId, task: args.prompt, issueNumbers: [7],
+          projectLocationId: args.locationId, task: objective, issueNumbers: [7],
           overrides: { session: { agentId: args.agentId, config: { model: args.model, effort: args.effort },
             orchestrator: { behavior: { childHarness: { agentId: "claude", context: { kind: "native" }, driver: "claude-code" },
               childModel: args.childModel, childEffort: args.childEffort } } } } });
@@ -292,7 +293,7 @@ test("an Assistant campaign uses the reviewed New Session settings and its own f
         assert.equal(control?.mode, "full_control");
         if (control?.mode !== "full_control") throw new Error("expected Full Control");
         assert.equal(control.boundary.authorizedByUserId, h.human.userId);
-        assert.equal(control.boundary.objective, "Summarize the current work - Include issue #7.");
+        assert.equal(control.boundary.objective, objective);
         assert.equal(control.boundary.objective, proposal.objective);
         assert.deepEqual(control.boundary.budgetAuthority, proposal.budgetAuthority);
         assert.deepEqual(control.boundary.operations, proposal.operations);
@@ -819,10 +820,12 @@ test("each genuine impossibility blocks launch with a specific reason and create
     { name: "no inspection", options: { runtime: { ...runtime, campaignLaunchInspection: undefined } }, id: "repository_scope", reason: /cannot inspect the authorized project location/ },
     { name: "invalid objective", body: { ...launch, overrides: { ...launch.overrides, objective: "Line one\nLine two" } },
       id: "authority_contract", reason: /campaign objective must be a single line/ },
+    { name: "multiline task from ordinary launch", body: { ...launch, task: "Line one\nLine two" },
+      id: "authority_contract", reason: /campaign objective must be a single line/ },
     { name: "duplicate policy asks", body: { ...launch, overrides: { ...launch.overrides, delegatablePolicyIds: ["duplicate", "duplicate"] } },
       id: "authority_contract", reason: /Policy asks must have distinct, valid policy IDs/ },
     { name: "unknown policy ask", body: { ...launch, overrides: { ...launch.overrides, delegatablePolicyIds: ["missing"] } },
-      id: "authority_contract", reason: /policy asks are unknown/ },
+      id: "authority_contract", reason: /policy asks are unknown.*: missing\./ },
   ];
   for (const item of cases) {
     const f = fixture(item.options);
@@ -843,6 +846,36 @@ test("each genuine impossibility blocks launch with a specific reason and create
       assert.deepEqual(f.starts, [], item.name);
     } finally { await server.close(); f.db.close(); }
   }
+});
+
+test("Full Control preparation gives each invalid boundary field a safe refusal and identifies who can retry", async () => {
+  const f = fixture();
+  const cases: Array<{ request: FullControlLaunchRequest; reason: string; ownerReason?: string; assistantCanRetry: boolean }> = [
+    { request: { ...launch, overrides: { ...launch.overrides, objective: "Line one\nLine two" } },
+      reason: "The campaign objective must be a single line of 1 to 4,000 characters without control characters.", assistantCanRetry: false },
+    { request: { ...launch, task: "\n\t " },
+      reason: "The campaign objective must be a single line of 1 to 4,000 characters without control characters.", assistantCanRetry: true },
+    // HTTP request validation rejects duplicate operations. Exercise the boundary validator
+    // directly so an invalid server-derived proposal also fails with a field-specific reason.
+    { request: { ...launch, overrides: { ...launch.overrides, operations: ["pr_merge", "pr_merge"] } },
+      reason: "Delegated operations must be distinct operations supported by Full Control.", assistantCanRetry: false },
+    { request: { ...launch, overrides: { ...launch.overrides, delegatablePolicyIds: ["private-id", "private-id"] } },
+      reason: "Policy asks must have distinct, valid policy IDs.", assistantCanRetry: false },
+    { request: { ...launch, overrides: { ...launch.overrides, delegatablePolicyIds: ["private-id"] } },
+      reason: "Named policy asks are unknown, disabled, built in or Human Required.",
+      ownerReason: "Named policy asks are unknown, disabled, built in or Human Required: private-id.", assistantCanRetry: false },
+  ];
+  try {
+    for (const { request, reason, ownerReason = reason, assistantCanRetry } of cases) {
+      const prepared = await prepareFullControlLaunch(f, f.human, request, new AbortController().signal);
+      assert.ok(prepared.preflight, prepared.error);
+      assert.equal(prepared.preflight.ready, false);
+      assert.deepEqual(prepared.boundaryRefusal, { reason, assistantCanRetry });
+      assert.ok(prepared.preflight.summary.blockers.some(blocker => blocker.reason === ownerReason));
+    }
+    assert.equal(sessionCount(f), 0);
+    assert.deepEqual(f.starts, []);
+  } finally { f.db.close(); }
 });
 
 test("Full Control preflight identifies invalid derived limits and their sources", async () => {
