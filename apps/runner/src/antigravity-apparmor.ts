@@ -11,7 +11,29 @@
  * there and gain user namespaces. An agy the user can replace is therefore first installed as a
  * root-owned copy. Its old path becomes a symlink to that copy, so the same launch reaches it, and
  * only the copy is granted. `flags=(unconfined)` keeps agy's own behaviour unchanged, as Ubuntu's
- * profiles for programs that need user namespaces do. */
+ * profiles for programs that need user namespaces do.
+ *
+ * Replacing the old path deletes the user's only agy, so the command is one `&&` chain: no step
+ * runs after one fails. A failed copy once ran on regardless and left `~/.local/bin/agy` pointing
+ * at nothing. The order keeps every stop recoverable by pasting the same command again:
+ * - It refuses a source that is already a symlink. The copy never goes through `install`: given a
+ *   source that is a symlink to its destination, uutils `install` (Ubuntu 26.04's default) deletes
+ *   the destination.
+ * - It sets the directory's owner and mode itself. sudo can apply the caller's umask, and a
+ *   `0700` directory would hide the copy from its own user, while a writable one would let others
+ *   replace the granted path. A new directory gets its mode at creation (`mkdir -m`), so it is
+ *   never writable by others even briefly, and an existing one is corrected.
+ * - The rename refuses a directory at the copy's path (`mv -T`), which `mv` would otherwise move
+ *   the copy into, leaving the old path linked to a directory.
+ * - The user's own shell opens the source and root only writes what it is given
+ *   (`sudo tee stage < source`). Root never opens a path the user controls, so a program that swaps
+ *   the source for a symlink to a root-only file after the `test` gets nothing it couldn't read.
+ * - It copies into a staging file of its own (`mktemp`), so two runs never share one, and compares
+ *   that with the source before renaming it over the shared copy. Another user's agy may already
+ *   point at that copy, so a bad copy must never replace it. The rename also works while the old
+ *   copy runs.
+ * - It loads the profile before it replaces the old path, which is last. A failed profile load
+ *   leaves the old path a regular file, so the same command can simply be run again. */
 
 import { readFileSync, statSync } from "node:fs";
 import { dirname, isAbsolute } from "node:path";
@@ -63,19 +85,27 @@ export function antigravityAppArmorFix(executable: string | undefined, deps: Hos
     if (!granted && MANAGED_GENERATION.test(executable)) return undefined;
     const target = granted ? executable : ANTIGRAVITY_ROOT_OWNED_COPY;
     const profile = `/etc/apparmor.d/${ANTIGRAVITY_APPARMOR_PROFILE}`;
+    const source = `'${executable}'`;
+    const directory = dirname(ANTIGRAVITY_ROOT_OWNED_COPY);
     return [
       ...(granted ? [] : [
-        `sudo install -D -o root -g root -m 0755 '${executable}' ${ANTIGRAVITY_ROOT_OWNED_COPY}`,
-        `ln -sfn ${ANTIGRAVITY_ROOT_OWNED_COPY} '${executable}'`,
+        `test -f ${source} && test ! -L ${source} &&`,
+        `sudo mkdir -p -m 0755 ${directory} && sudo chown root:root ${directory} && sudo chmod 0755 ${directory} &&`,
+        `wollipog_agy_stage=$(sudo mktemp ${ANTIGRAVITY_ROOT_OWNED_COPY}.XXXXXX) &&`,
+        `sudo tee "$wollipog_agy_stage" < ${source} > /dev/null &&`,
+        `sudo chmod 0755 "$wollipog_agy_stage" &&`,
+        `cmp ${source} "$wollipog_agy_stage" &&`,
+        `sudo mv -fT "$wollipog_agy_stage" ${ANTIGRAVITY_ROOT_OWNED_COPY} &&`,
       ]),
-      `sudo tee ${profile} > /dev/null <<'EOF'`,
+      `sudo tee ${profile} > /dev/null <<'EOF' &&`,
       "abi <abi/4.0>,",
       "include <tunables/global>",
       `profile ${ANTIGRAVITY_APPARMOR_PROFILE} "${target}" flags=(unconfined) {`,
       "  userns,",
       "}",
       "EOF",
-      `sudo apparmor_parser -r ${profile}`,
+      `sudo apparmor_parser -r ${profile}${granted ? "" : " &&"}`,
+      ...(granted ? [] : [`ln -sfn ${ANTIGRAVITY_ROOT_OWNED_COPY} ${source}`]),
     ].join("\n");
   } catch {
     return undefined;

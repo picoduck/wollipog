@@ -1468,6 +1468,15 @@ Protocol v403 (Refs #4780) lets a person who can manage a Machine set up Google'
 - **Runtime.** The runner resolves `agy` for its own user (PATH, `~/.local/bin` and the other
   discovery locations) and runs `agy --version`. A missing runtime shows Google's documented install
   command for a person to run in the machine's terminal, and, from protocol v404, an Install action.
+  While the setup reports a missing runtime, each agent discovery pass (every five minutes and on
+  rediscovery) looks for `agy` on PATH and for a managed copy, without publishing anything. Once
+  it finds one, it runs the ordinary check
+  (`AntigravitySetupSupervisor.recheckIfRuntimeAppeared()`). An `agy` that was installed or restored
+  outside Wollipog therefore comes back without Check Again or a runner restart. Discovery leaves
+  every other setup state alone; those keep their own triggers (Check Again, a runner start, a
+  changed executable, or a session reporting the sign-in gone). A check still running when the
+  runner shuts down starts no further `agy`, and shutdown hands any `agy` it started to the
+  runner's kill drain.
 - **Resolution (v404).** A working managed copy (below) is preferred. The operator-installed copy on
   PATH is used when there is no managed copy, or when the managed copy fails its version check, and
   Wollipog never changes it. The setup names the executable in use (`executable.source`: `managed`
@@ -1779,6 +1788,19 @@ setup (§4.2), and `apps/runner/src/acp-compatibility.ts` holds the only agent-s
     `/usr/local/lib/wollipog-antigravity/agy`, turns the old path into a symlink to it, and grants
     only the copy. A profile on a user-writable path would let any program running as the user
     gain user namespaces by writing itself there.
+  - The command is one `&&` chain, so no step runs after one fails, and every stop can be retried
+    by pasting the same command. An unchained failed copy once left `~/.local/bin/agy` pointing at
+    nothing.
+    - It refuses an agy that is already a symlink. It also avoids `install`: uutils `install`
+      (Ubuntu 26.04's default) deletes a destination its source symlinks to.
+    - It sets the directory to `root:root` `0755` whatever the caller's umask. A new directory
+      gets that mode at creation (`mkdir -m`), so it is never writable by others, even briefly.
+    - The rename refuses a directory at the copy's path (`mv -T`) instead of moving into it.
+    - The user's shell reads the source (`sudo tee stage < source`), so root never opens a path
+      the user controls and cannot be redirected to a root-only file after the `test`.
+    - It copies into a private `mktemp` staging file, `cmp`s that against the source, and only
+      then renames it over the shared copy, which another user's agy may already run.
+    - It loads the profile, and only then replaces the old path with the symlink.
   - A Wollipog-managed copy gets no command, because updates replace it in a user-owned directory.
   - An agy self-update that replaces the symlink drops Auto again, and the warning returns with
     the command.

@@ -195,16 +195,22 @@ switch (state) {
       // What the runner sends on an Ubuntu host (apps/runner/src/antigravity-apparmor.ts).
       message: "Google Antigravity does not offer Auto Mode on this machine: AppArmor blocks the user namespaces its terminal sandbox needs (kernel.apparmor_restrict_unprivileged_userns = 1). To allow them for Antigravity only, run the command below on this machine, then start a new Antigravity session. This session uses Default mode. Choose Full Permissions Mode to skip Antigravity’s approval prompts.",
       fixCommand: [
-        "sudo install -D -o root -g root -m 0755 '/home/user/.local/bin/agy' /usr/local/lib/wollipog-antigravity/agy",
-        "ln -sfn /usr/local/lib/wollipog-antigravity/agy '/home/user/.local/bin/agy'",
-        "sudo tee /etc/apparmor.d/wollipog-antigravity > /dev/null <<'EOF'",
+        "test -f '/home/user/.local/bin/agy' && test ! -L '/home/user/.local/bin/agy' &&",
+        "sudo mkdir -p -m 0755 /usr/local/lib/wollipog-antigravity && sudo chown root:root /usr/local/lib/wollipog-antigravity && sudo chmod 0755 /usr/local/lib/wollipog-antigravity &&",
+        "wollipog_agy_stage=$(sudo mktemp /usr/local/lib/wollipog-antigravity/agy.XXXXXX) &&",
+        "sudo tee \"$wollipog_agy_stage\" < '/home/user/.local/bin/agy' > /dev/null &&",
+        "sudo chmod 0755 \"$wollipog_agy_stage\" &&",
+        "cmp '/home/user/.local/bin/agy' \"$wollipog_agy_stage\" &&",
+        "sudo mv -fT \"$wollipog_agy_stage\" /usr/local/lib/wollipog-antigravity/agy &&",
+        "sudo tee /etc/apparmor.d/wollipog-antigravity > /dev/null <<'EOF' &&",
         "abi <abi/4.0>,",
         "include <tunables/global>",
         'profile wollipog-antigravity "/usr/local/lib/wollipog-antigravity/agy" flags=(unconfined) {',
         "  userns,",
         "}",
         "EOF",
-        "sudo apparmor_parser -r /etc/apparmor.d/wollipog-antigravity",
+        "sudo apparmor_parser -r /etc/apparmor.d/wollipog-antigravity &&",
+        "ln -sfn /usr/local/lib/wollipog-antigravity/agy '/home/user/.local/bin/agy'",
       ].join("\n"),
     });
     break;
