@@ -229,7 +229,8 @@ test("an Assistant campaign uses the reviewed New Session settings and its own f
       const budget = { costUsd: 40, toolCalls: 400 };
       saveBudget(h, budget);
       h.threads.setLimits(h.human, h.thread.id, { costUsd: 2, launchedSessions: 1 });
-      const args = { ...h.args, mode, ...(mode === "custom" ? { issueNumbers: undefined } : {}) };
+      const args = { ...h.args, mode, ...(mode === "custom" ? { issueNumbers: undefined }
+        : { prompt: "  Summarize the current work\r\n\r\n\t- Include issue #7.\n  " }) };
       const count = sessionCount(h);
       assert.equal((await h.call(args) as { ownerConfirmationRequired: boolean }).ownerConfirmationRequired, true);
       const [card] = h.pending();
@@ -291,6 +292,7 @@ test("an Assistant campaign uses the reviewed New Session settings and its own f
         assert.equal(control?.mode, "full_control");
         if (control?.mode !== "full_control") throw new Error("expected Full Control");
         assert.equal(control.boundary.authorizedByUserId, h.human.userId);
+        assert.equal(control.boundary.objective, "Summarize the current work - Include issue #7.");
         assert.equal(control.boundary.objective, proposal.objective);
         assert.deepEqual(control.boundary.budgetAuthority, proposal.budgetAuthority);
         assert.deepEqual(control.boundary.operations, proposal.operations);
@@ -315,6 +317,41 @@ test("Assistant campaign discovery advertises optional nullable child effort", a
     assert.equal(operation!.name, "campaign_start");
     assert.deepEqual(operation!.inputSchema.properties.childEffort.type, ["string", "null"]);
     assert.ok(!operation!.inputSchema.required.includes("childEffort"));
+  } finally { await h.close(); }
+});
+
+test("Assistant Full Control names repository and issue refusals and records the exact safe recovery text", async () => {
+  const h = await assistantCampaignFixture();
+  try {
+    const inspect = h.state.inspect;
+    const count = sessionCount(h);
+    const activity = new AssistantConnectionManagement(h.db);
+    const cases: Array<{ commandId: string; inspect: typeof inspect; reason: RegExp }> = [
+      { commandId: "invalid-repository", inspect: message => ({ ...inspect(message)!, repository: "unsafe private repository value" }),
+        reason: /repository or its Locations.*The owner needs to review/ },
+      { commandId: "unknown-issue", inspect: message => ({ ...inspect(message)!, ok: false, failure: "issue_read_failed" }),
+        reason: /Repository and issue scope.*selected issues.*The Assistant can revise the request/ },
+    ];
+    for (const item of cases) {
+      h.state.inspect = item.inspect;
+      let refusal: string | undefined;
+      await assert.rejects(h.call({ ...h.args, commandId: item.commandId }), (error: Error) => {
+        refusal = error.message;
+        assert.match(refusal, item.reason);
+        return true;
+      });
+      const { receipt } = await h.call({ commandId: item.commandId }, "command_get") as {
+        receipt: { status: string; refusalReason: string };
+      };
+      assert.equal(receipt.status, "failed");
+      assert.equal(receipt.refusalReason, refusal);
+      const row = activity.activity(h.human, h.thread.connectionId!).activity.find(item => item.refusalReason === refusal)!;
+      assert.equal(row.outcome, "refused");
+      assert.equal(row.refusalReason, refusal);
+      assert.doesNotMatch(JSON.stringify({ receipt, row }), /unsafe private repository value|Summarize the current work/);
+    }
+    assert.deepEqual(h.pending(), []);
+    assert.equal(sessionCount(h), count);
   } finally { await h.close(); }
 });
 
@@ -780,7 +817,12 @@ test("each genuine impossibility blocks launch with a specific reason and create
     { name: "old runner", options: { protocolVersion: 217 }, id: "authority_contract",
       reason: /^This machine needs a newer runner for campaign limits\. Update and restart the runner\.$/ },
     { name: "no inspection", options: { runtime: { ...runtime, campaignLaunchInspection: undefined } }, id: "repository_scope", reason: /cannot inspect the authorized project location/ },
-    { name: "unknown policy ask", body: { ...launch, overrides: { ...launch.overrides, delegatablePolicyIds: ["missing"] } }, id: "authority_contract", reason: /missing/ },
+    { name: "invalid objective", body: { ...launch, overrides: { ...launch.overrides, objective: "Line one\nLine two" } },
+      id: "authority_contract", reason: /campaign objective must be a single line/ },
+    { name: "duplicate policy asks", body: { ...launch, overrides: { ...launch.overrides, delegatablePolicyIds: ["duplicate", "duplicate"] } },
+      id: "authority_contract", reason: /Policy asks must have distinct, valid policy IDs/ },
+    { name: "unknown policy ask", body: { ...launch, overrides: { ...launch.overrides, delegatablePolicyIds: ["missing"] } },
+      id: "authority_contract", reason: /policy asks are unknown/ },
   ];
   for (const item of cases) {
     const f = fixture(item.options);
@@ -4552,7 +4594,7 @@ test("Full Control launch preflight omits ci_rerun on pre-v414 runners and rejec
     assert.equal(explicit!.ready, false);
     const authorityCap = explicit!.capabilities.find((item) => item.id === "authority_contract");
     assert.equal(authorityCap?.state, "unsupported");
-    assert.match(authorityCap?.reason ?? "", /delegated CI reruns/u);
+    assert.match(authorityCap?.reason ?? "", /Delegated operations include CI reruns/u);
   } finally { await server.close(); f.db.close(); }
 });
 

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import {
-  CAMPAIGN_LAUNCH_INSPECTION_ERRORS, campaignAuthorityPreflight, campaignRepositoryLocation, canonicalCampaignIssues, runnerCapabilityRequirementError, runnerSupportsProtocol, validCampaignControl,
+  CAMPAIGN_LAUNCH_INSPECTION_ERRORS, campaignAuthorityPreflight, campaignBoundaryFieldError, campaignRepositoryLocation, canonicalCampaignIssues, runnerCapabilityRequirementError, runnerSupportsProtocol, validCampaignControl,
   CAMPAIGN_ISSUE_SCOPE_MAX, MAX_LIVE_CHILD_LIMIT, campaignBudgetAuthorityError, campaignIssueLimitsError,
   FULL_CONTROL_EVIDENCE_EXCEPTIONS, FULL_CONTROL_HUMAN_REQUIRED_LABELS, FULL_CONTROL_STANDING_HUMAN_REQUIRED_REASON,
   FULL_CONTROL_DECLINED_NOTE, fullControlStandingHumanRequired,
@@ -409,6 +409,7 @@ function campaignLaunchLimitRefusal(proposal: CampaignLaunchProposal, overrides:
 
 export function campaignLaunchPreflight(facts: CampaignLaunchFacts): {
   preflight: CampaignLaunchPreflight; proposal: CampaignLaunchProposal | null; limitRefusal: string | null;
+  boundaryRefusal: { reason: string; assistantCanRetry: boolean } | null;
 } {
   const { request, plan, runner, inspection, campaignScope } = facts;
   const overrides = request.overrides ?? {};
@@ -451,7 +452,7 @@ export function campaignLaunchPreflight(facts: CampaignLaunchFacts): {
   const maxIssues = overrides.issues?.maxIssues ?? Math.min(100, Math.max(1, issueNumbers.length + otherIssues.length + acceptedFollowUps));
   const closureReasons = overrides.issues?.closureReasons ?? ["completed" as const];
   const otherNames = otherIssues.map((issue) => `${issue.repository}#${issue.number}`);
-  const objective = overrides.objective ?? request.task?.trim() ?? (issueNumbers.length || otherNames.length
+  const objective = overrides.objective ?? (request.task === undefined ? undefined : firstMessageObjective(request.task)) ?? (issueNumbers.length || otherNames.length
     ? `Deliver ${[...(issueNumbers.length ? [`${repository ?? "the selected repository"} ${issueNumbers.map((n) => `#${n}`).join(", ")}`] : []), ...otherNames].join(", ")}.`
     : FULL_CONTROL_FIRST_MESSAGE_OBJECTIVE);
   const advertisedReview = runner.runtime?.campaignReview;
@@ -473,7 +474,7 @@ export function campaignLaunchPreflight(facts: CampaignLaunchFacts): {
   const operations = overrides.operations ?? defaultOperations;
   const delegatablePolicyIds = overrides.delegatablePolicyIds ?? [];
 
-  const proposalInput: CampaignLaunchProposal | null = repository ? {
+  const proposalInput: CampaignLaunchProposal | null = repository !== null ? {
     repository, ...(boundary ? { repositories: boundary.repositories } : {}), issueNumbers, ...(otherIssues.length ? { otherIssues } : {}),
     objective, operations, delegatablePolicyIds,
     issueAuthority: { epics: issueNumbers, ...(otherIssues.length ? { otherEpics: otherIssues } : {}), relatedFollowUps, maxIssues, closureReasons },
@@ -484,13 +485,24 @@ export function campaignLaunchPreflight(facts: CampaignLaunchFacts): {
   } : null;
   const proposal = parseCampaignLaunchProposal(proposalInput);
   const limitRefusal = proposalInput && !proposal ? campaignLaunchLimitRefusal(proposalInput, overrides) : null;
+  const invalidField = proposalInput && !proposal ? campaignBoundaryFieldError(proposalInput) : null;
+  const repositoryFieldRefusal = invalidField === "repository"
+    ? "The repository or its Locations do not meet the Full Control boundary requirements." : null;
+  const ciRerunUnsupported = operations.includes("ci_rerun") && !ciRerunSupported
+    ? runnerCapabilityRequirementError(runner.protocolVersion, "fullControlCiRerun", "delegated CI reruns").error : null;
+  const authorityFieldRefusal = invalidField === "objective" ? "The campaign objective must be a single line of 1 to 4,000 characters without control characters."
+    : invalidField === "operations" ? "Delegated operations must be distinct operations supported by Full Control."
+    : invalidField === "delegatablePolicyIds" ? "Policy asks must have distinct, valid policy IDs."
+    : ciRerunUnsupported ? `Delegated operations include CI reruns, which this Machine cannot enforce. ${ciRerunUnsupported}`
+    : facts.invalidPolicyIds.length ? "Named policy asks are unknown, disabled, built in or Human Required."
+    : null;
 
   const capabilities: CampaignLaunchCapability[] = [];
   const add = (id: CampaignLaunchCapability["id"], capability: string, state: CampaignLaunchCapability["state"], reason: string, mandatory = true) =>
     capabilities.push({ id, capability, state, reason, mandatory });
 
   const participantRefusal = boundary ? facts.participantRefusal?.(boundary) ?? null : null;
-  add("repository_scope", "Repository and Issue Scope", verified && otherIssuesVerified && !participantRefusal ? "verified" : "unsupported", participantRefusal ?? (verified && !otherIssuesVerified
+  const repositoryReason = repositoryFieldRefusal ?? participantRefusal ?? (verified && !otherIssuesVerified
     ? "An issue this launch names in another repository could not be read through a Location of that repository in this Project. Check that a Location of each repository is online on an up-to-date runner, or leave the issue out."
     : campaignScope ? verified
     ? `This campaign's Human-established scope is ${repository}${issueNumbers.length ? ` with issues ${issueNumbers.map((n) => `#${n}`).join(", ")}` : " with no issues yet"}.`
@@ -504,18 +516,23 @@ export function campaignLaunchPreflight(facts: CampaignLaunchFacts): {
     : inspection?.failure && Object.hasOwn(CAMPAIGN_LAUNCH_INSPECTION_ERRORS, inspection.failure)
       ? CAMPAIGN_LAUNCH_INSPECTION_ERRORS[inspection.failure]
     : inspection ? "The project location inspection failed; refresh the preflight."
-    : "The runner did not answer the workspace inspection in time; refresh the preflight."));
+    : "The runner did not answer the workspace inspection in time; refresh the preflight.");
+  add("repository_scope", "Repository and Issue Scope", verified && otherIssuesVerified && !participantRefusal && !repositoryFieldRefusal ? "verified" : "unsupported",
+    repositoryReason);
+  // Assistant receipts and activity must never echo a malformed value or a policy ID.
+  const boundaryRefusal = repositoryFieldRefusal ? { reason: repositoryFieldRefusal, assistantCanRetry: false }
+    : !verified && !campaignScope ? { reason: `Repository and issue scope could not be verified. ${repositoryReason}`,
+      assistantCanRetry: inspection?.failure === "issue_read_failed" }
+    : authorityFieldRefusal ? { reason: authorityFieldRefusal, assistantCanRetry: invalidField === "objective" && overrides.objective === undefined }
+    : null;
 
   const authority = campaignAuthorityPreflight(proposal ? schemaControl(proposal) : schemaControl({
-    repository: "schema/validation", issueNumbers: [], objective: "schema validation", operations, delegatablePolicyIds: [],
+    repository: "schema/validation", issueNumbers: [], objective: "schema validation", operations: defaultOperations, delegatablePolicyIds: [],
     issueAuthority: { epics: [], relatedFollowUps: false, maxIssues: 1, closureReasons: ["completed"] },
     budgetAuthority: { version: 1, costUsd: 1, toolCalls: 1, concurrency: 1, acceptedFollowUps: 0, accounting: "managed_workers_only", unpriced: "stop" },
   }), plan.driver, runner.protocolVersion);
-  const ciRerunUnsupported = operations.includes("ci_rerun") && !ciRerunSupported
-    ? runnerCapabilityRequirementError(runner.protocolVersion, "fullControlCiRerun", "delegated CI reruns").error : null;
-  add("authority_contract", "Full Control Authority", authority.supported && !ciRerunUnsupported && !facts.invalidPolicyIds.length ? "verified" : "unsupported",
-    !authority.supported ? authority.reason ?? "This provider path cannot enforce Full Control."
-      : ciRerunUnsupported ?? (facts.invalidPolicyIds.length ? `Named policy asks are unknown, disabled, built in or Human Required: ${facts.invalidPolicyIds.join(", ")}.`
+  add("authority_contract", "Full Control Authority", authority.supported && !authorityFieldRefusal ? "verified" : "unsupported",
+    authorityFieldRefusal ?? (!authority.supported ? authority.reason ?? "This provider path cannot enforce Full Control."
       : `The ${plan.driver} root's runner enforces the Full Control authority contract.`));
 
   // Only limits the Human set must be enforceable, so only then is this row mandatory: an explicit
@@ -524,13 +541,13 @@ export function campaignLaunchPreflight(facts: CampaignLaunchFacts): {
   const accountingError = facts.accountingError(costUsd !== undefined);
   // Without a cost ceiling an unpriced model can still launch: tool calls are counted, cost is not.
   const priced = costUsd !== undefined || !facts.accountingError(true);
-  const proposalInvalid = proposalInput !== null && !proposal;
+  const proposalInvalid = proposalInput !== null && !proposal && (limitRefusal !== null || invalidField === null);
   const limitText = [costUsd !== undefined ? `$${costUsd}` : null, toolCalls !== undefined ? `${toolCalls} tool calls` : null]
     .filter(Boolean).join(" and ");
   const metering = priced ? "Managed workers are metered and priced"
     : "Managed workers' tool calls are counted, but this model's cost is not priced";
   const accounting: [CampaignLaunchCapability["state"], string] =
-    proposalInvalid ? ["unsupported", limitRefusal ?? "The campaign proposal could not be validated. Check the task, issue and repository scope, and delegated operations in the launch settings."]
+    proposalInvalid ? ["unsupported", limitRefusal ?? "The campaign issue and budget limits could not be validated."]
     : accountingError ? ceiling ? ["unsupported", accountingError] : ["informational", `No limit. ${accountingError}`]
     : ceiling ? ["verified", `${metering}; the campaign is limited to ${limitText}.`]
     : [priced ? "verified" : "informational", `No limit. ${metering}, and Campaign Status shows the campaign's usage.`];
@@ -637,6 +654,6 @@ export function campaignLaunchPreflight(facts: CampaignLaunchFacts): {
   };
   const inspectionCancellation = inspectionVersion >= 2 ? "supported" as const : "unsupported" as const;
   const view = { ready, summary, capabilities, inspectionCancellation, advanced };
-  return { proposal: ready ? proposal : null, limitRefusal, preflight: { ...view, digest: campaignLaunchDigest({ ...view,
+  return { proposal: ready ? proposal : null, limitRefusal, boundaryRefusal, preflight: { ...view, digest: campaignLaunchDigest({ ...view,
     runnerGeneration: runner.connectedAt, runtime: runner.runtime, protocolVersion: runner.protocolVersion }) } };
 }

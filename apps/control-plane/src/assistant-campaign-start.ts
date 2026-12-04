@@ -38,7 +38,7 @@ function parseArgs(value: unknown): CampaignArgs {
         args.issueNumbers.some(n => !Number.isSafeInteger(n) || n < 1) || new Set(args.issueNumbers).size !== args.issueNumbers.length))) {
     throw new AssistantRefusal("Specify a Location, Orchestrator agent, first message and Custom or Full Control mode. Only Full Control accepts explicit issue numbers. The owner sets budgets and authority.");
   }
-  return { ...args, prompt: args.prompt.trim() };
+  return args.mode === "full_control" ? { ...args } : { ...args, prompt: args.prompt.trim() };
 }
 
 const label = (value: string) => value.split("_").map(word =>
@@ -120,7 +120,7 @@ export function registerAssistantCampaignStart(operations: AssistantOperations, 
         overrides: { session, ...(budgetOverride ? { budget: budgetOverride } : {}) },
       }, false);
       if (!input) throw auditedRefusal("The Full Control launch settings are invalid.");
-      const prepared = await prepareFullControlLaunch(dependencies, owner, input, new AbortController().signal);
+      const prepared = await prepareFullControlLaunch(dependencies, owner, input, new AbortController().signal, true);
       if (!prepared.preflight) throw new AssistantRefusal(prepared.error);
       const { preflight } = prepared;
       const proposal = preflight.advanced.proposal;
@@ -129,6 +129,12 @@ export function registerAssistantCampaignStart(operations: AssistantOperations, 
         if (prepared.limitRefusal) {
           const ownerAction = "The Assistant cannot change these settings. Ask the owner to review them before retrying.";
           throw new AssistantAuditedRefusal(`${reason} ${ownerAction}`, `${prepared.limitRefusal} ${ownerAction}`);
+        }
+        if (prepared.boundaryRefusal) {
+          const { reason, assistantCanRetry } = prepared.boundaryRefusal;
+          const action = assistantCanRetry ? "The Assistant can revise the request and retry with a new command ID."
+            : "The owner needs to review the Full Control launch settings before the Assistant retries with a new command ID.";
+          throw auditedRefusal(`${reason} ${action}`);
         }
         throw new AssistantRefusal(reason);
       }

@@ -122,7 +122,7 @@ for (const width of [1100, 390]) {
           await expect(rows).toHaveCount(24);
           const ordinaryHeight = await height(rows.first());
 
-          const typicalReason = "Live Child Limit is unset. Set Maximum Concurrent Children in Orchestrator settings.";
+          const typicalReason = "The repository or its Locations do not meet the Full Control boundary requirements. The owner needs to review the Full Control launch settings before the Assistant retries with a new command ID.";
           const longReason = "Cost Limit is 0 from the saved Full Control default. Set a finite, positive Cost Limit in the launch override or Campaign Cost Limit in Orchestrator settings. The Assistant cannot change these settings. Ask the owner to review them before retrying.";
           server.db.assistantConnections.record(connection, "campaign_start", target, "refused", longReason);
           server.db.assistantConnections.record(connection, "campaign_start", target, "refused", typicalReason);
