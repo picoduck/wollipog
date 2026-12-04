@@ -1784,7 +1784,9 @@ setup (§4.2), and `apps/runner/src/acp-compatibility.ts` holds the only agent-s
     nothing.
     - It refuses an agy that is already a symlink. It also avoids `install`: uutils `install`
       (Ubuntu 26.04's default) deletes a destination its source symlinks to.
-    - It sets the directory to `root:root` `0755` whatever the caller's umask.
+    - It sets the directory to `root:root` `0755` whatever the caller's umask. A new directory
+      gets that mode at creation (`mkdir -m`), so it is never writable by others, even briefly.
+    - The rename refuses a directory at the copy's path (`mv -T`) instead of moving into it.
     - The user's shell reads the source (`sudo tee stage < source`), so root never opens a path
       the user controls and cannot be redirected to a root-only file after the `test`.
     - It copies into a private `mktemp` staging file, `cmp`s that against the source, and only

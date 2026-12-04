@@ -21,7 +21,10 @@
  *   the destination.
  * - It sets the directory's owner and mode itself. sudo can apply the caller's umask, and a
  *   `0700` directory would hide the copy from its own user, while a writable one would let others
- *   replace the granted path.
+ *   replace the granted path. A new directory gets its mode at creation (`mkdir -m`), so it is
+ *   never writable by others even briefly, and an existing one is corrected.
+ * - The rename refuses a directory at the copy's path (`mv -T`), which `mv` would otherwise move
+ *   the copy into, leaving the old path linked to a directory.
  * - The user's own shell opens the source and root only writes what it is given
  *   (`sudo tee stage < source`). Root never opens a path the user controls, so a program that swaps
  *   the source for a symlink to a root-only file after the `test` gets nothing it couldn't read.
@@ -87,12 +90,12 @@ export function antigravityAppArmorFix(executable: string | undefined, deps: Hos
     return [
       ...(granted ? [] : [
         `test -f ${source} && test ! -L ${source} &&`,
-        `sudo mkdir -p ${directory} && sudo chown root:root ${directory} && sudo chmod 0755 ${directory} &&`,
+        `sudo mkdir -p -m 0755 ${directory} && sudo chown root:root ${directory} && sudo chmod 0755 ${directory} &&`,
         `wollipog_agy_stage=$(sudo mktemp ${ANTIGRAVITY_ROOT_OWNED_COPY}.XXXXXX) &&`,
         `sudo tee "$wollipog_agy_stage" < ${source} > /dev/null &&`,
         `sudo chmod 0755 "$wollipog_agy_stage" &&`,
         `cmp ${source} "$wollipog_agy_stage" &&`,
-        `sudo mv -f "$wollipog_agy_stage" ${ANTIGRAVITY_ROOT_OWNED_COPY} &&`,
+        `sudo mv -fT "$wollipog_agy_stage" ${ANTIGRAVITY_ROOT_OWNED_COPY} &&`,
       ]),
       `sudo tee ${profile} > /dev/null <<'EOF' &&`,
       "abi <abi/4.0>,",

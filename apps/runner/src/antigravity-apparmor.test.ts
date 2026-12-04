@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import {
-  existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync,
+  chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync,
   symlinkSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -41,12 +41,12 @@ test("an agy the user can replace is first installed as a root-owned copy, and o
   // namespaces by writing itself there, which is what the AppArmor restriction prevents.
   assert.equal(antigravityAppArmorFix("/home/user/.local/bin/agy", host(["/home", "/"])), [
     "test -f '/home/user/.local/bin/agy' && test ! -L '/home/user/.local/bin/agy' &&",
-    "sudo mkdir -p /usr/local/lib/wollipog-antigravity && sudo chown root:root /usr/local/lib/wollipog-antigravity && sudo chmod 0755 /usr/local/lib/wollipog-antigravity &&",
+    "sudo mkdir -p -m 0755 /usr/local/lib/wollipog-antigravity && sudo chown root:root /usr/local/lib/wollipog-antigravity && sudo chmod 0755 /usr/local/lib/wollipog-antigravity &&",
     "wollipog_agy_stage=$(sudo mktemp /usr/local/lib/wollipog-antigravity/agy.XXXXXX) &&",
     "sudo tee \"$wollipog_agy_stage\" < '/home/user/.local/bin/agy' > /dev/null &&",
     "sudo chmod 0755 \"$wollipog_agy_stage\" &&",
     "cmp '/home/user/.local/bin/agy' \"$wollipog_agy_stage\" &&",
-    "sudo mv -f \"$wollipog_agy_stage\" /usr/local/lib/wollipog-antigravity/agy &&",
+    "sudo mv -fT \"$wollipog_agy_stage\" /usr/local/lib/wollipog-antigravity/agy &&",
     "sudo tee /etc/apparmor.d/wollipog-antigravity > /dev/null <<'EOF' &&",
     "abi <abi/4.0>,",
     "include <tunables/global>",
@@ -192,6 +192,55 @@ for (const shell of SHELLS) {
       } finally {
         rmSync(scratch.root, { recursive: true, force: true });
       }
+    }
+  });
+
+  test(`${shell}: an existing copy directory with the wrong mode is corrected`, () => {
+    for (const mode of [0o700, 0o777]) {
+      const scratch = scratchHost();
+      try {
+        mkdirSync(scratch.lib);
+        chmodSync(scratch.lib, mode);
+        const result = scratch.run(shell);
+        assert.equal(result.status, 0, result.stderr);
+        assert.equal(statSync(scratch.lib).mode & 0o777, 0o755, mode.toString(8));
+      } finally {
+        rmSync(scratch.root, { recursive: true, force: true });
+      }
+    }
+  });
+
+  test(`${shell}: the copy's directory is never writable by others, even before its mode is corrected`, () => {
+    // Under umask 000 a plain `mkdir` would leave the directory world-writable until the `chmod`
+    // after it, long enough for another program to plant a file there. The stub records the mode
+    // the directory has right after it is created.
+    const scratch = scratchHost();
+    try {
+      writeFileSync(join(scratch.root, "bin", "mkdir"),
+        `#!/bin/sh\nPATH='${process.env.PATH ?? ""}' mkdir "$@" || exit\nfor last; do :; done\nstat -c %a "$last" >> '${scratch.root}/created-mode'\n`,
+        { mode: 0o755 });
+      const result = scratch.run(shell, "000");
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(readFileSync(join(scratch.root, "created-mode"), "utf8"), "755\n");
+    } finally {
+      rmSync(scratch.root, { recursive: true, force: true });
+    }
+  });
+
+  test(`${shell}: a directory where the copy belongs stops the command before it touches the user's agy`, () => {
+    // `mv` would move the staged copy into such a directory and the old path would then be linked
+    // to a directory.
+    const scratch = scratchHost();
+    try {
+      mkdirSync(scratch.copy, { recursive: true });
+      assert.notEqual(scratch.run(shell).status, 0);
+      assert.deepEqual(readdirSync(scratch.copy), []);
+      assert.ok(lstatSync(scratch.agy).isFile());
+      assert.equal(readFileSync(scratch.agy, "utf8"), AGY_BYTES);
+      assert.equal(existsSync(scratch.profile), false);
+      assert.equal(scratch.parsed(), "");
+    } finally {
+      rmSync(scratch.root, { recursive: true, force: true });
     }
   });
 
