@@ -1,5 +1,5 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
-import { CAMPAIGN_LAUNCH_INSPECTION_ERRORS, CONTROLLED_REVIEW_PROFILE, DEFAULT_ORCHESTRATOR_DEFAULTS, PROTOCOL_VERSION,
+import { ANTIGRAVITY_AGENT_ID, CAMPAIGN_LAUNCH_INSPECTION_ERRORS, CONTROLLED_REVIEW_PROFILE, DEFAULT_ORCHESTRATOR_DEFAULTS, PROTOCOL_VERSION,
   type CampaignLaunchInspectionFailure, type FullControlLaunchRequest, type OrchestratorCampaignPolicy, type RunnerView } from "@wollipog/protocol";
 import { execFileSync } from "node:child_process";
 import { campaignLaunchPreflight, fullControlRootPlacementRefusal } from "../../control-plane/src/campaign-launch-admission.js";
@@ -43,17 +43,24 @@ function serverPreflight(launch: FullControlLaunchRequest, runnerReady: boolean,
     pacedVideoPeer: false, disclosuresAvailable: true, savedBudget: null }).preflight;
 }
 
-async function routeSettings(page: Page, writes: unknown[], options: { answered?: Promise<void>; campaignBudget?: { costUsd: number; toolCalls: number } } = {}) {
+const antigravityHarness = { agentId: ANTIGRAVITY_AGENT_ID, driver: "acp", context: { kind: "native" } } as const;
+
+async function routeSettings(page: Page, writes: unknown[], options: {
+  answered?: Promise<void>; campaignBudget?: { costUsd: number; toolCalls: number }; antigravityChild?: boolean;
+} = {}) {
   let saved = { ...structuredClone(DEFAULT_ORCHESTRATOR_DEFAULTS), ...(options.campaignBudget ? { campaignBudget: options.campaignBudget } : {}) };
   await page.route("**/api/orchestrator-settings", async (route) => {
     await options.answered;
     if (route.request().method() !== "GET") { writes.push(route.request().postDataJSON()); saved = route.request().postDataJSON().defaults; }
     const defaults = structuredClone(saved);
-    defaults.behavior.childHarness = null; defaults.behavior.childModel = null; defaults.behavior.childEffort = null;
+    defaults.behavior.childHarness = options.antigravityChild ? antigravityHarness : null;
+    defaults.behavior.childModel = null; defaults.behavior.childEffort = null;
     await route.fulfill({ json: { defaults, source: "system_default", controlModeSupported: true,
       capabilities: { harnesses: [{ agentId: "claude", driver: "claude-code", context: { kind: "native" },
         name: "Source Fixture Harness", models: [{ id: "source-fixture-model", efforts: ["high"] }], effortLevels: ["high"],
-        supportedPairs: [{ modelId: "source-fixture-model", effortLevels: ["high"] }], installations: 1 }],
+        supportedPairs: [{ modelId: "source-fixture-model", effortLevels: ["high"] }], installations: 1 },
+      ...(options.antigravityChild ? [{ ...antigravityHarness, name: "Google Antigravity", models: [], effortLevels: [],
+        supportedPairs: [], installations: 1 }] : [])],
         models: [{ id: "source-fixture-model", efforts: ["high"] }], effortLevels: ["high"],
         installations: 1, compatibleInstallations: 1, status: "available" } } });
   });
@@ -167,9 +174,11 @@ for (const theme of themes) {
       await page.setViewportSize(viewport);
       const budget = { costUsd: 25, toolCalls: 200 };
       const reason = "Google Antigravity cannot run under a cost allowance because its ACP usage cannot be reliably priced.";
-      await routeSettings(page, [], { campaignBudget: budget });
+      await routeSettings(page, [], { campaignBudget: budget, antigravityChild: true });
       let admissions = 0;
+      let preflights = 0;
       await page.route("**/api/full-control-campaigns/preflight", async (route) => {
+        preflights++;
         const launch = route.request().postDataJSON() as FullControlLaunchRequest;
         await route.fulfill({ json: { preflight: serverPreflight({ ...launch, overrides: { ...launch.overrides, budget } },
           true, false, 3, true, "not_repository", reason) } });
@@ -178,23 +187,34 @@ for (const theme of themes) {
         admissions++;
         await route.fulfill({ status: 201, json: { id: "never" } });
       });
-      await page.goto(`/new-session-choices-e2e.html?defaults=orchestrator&openedView=1&theme=${theme}`);
-      await openSessionOptions(page);
-      await editSessionPolicy(page, "Decisions", (policy) =>
-        policy.getByRole("radiogroup", { name: "Orchestrator Control" }).getByRole("radio", { name: "Full Control", exact: true }).click());
+      const openFullControl = async () => {
+        await page.goto(`/new-session-choices-e2e.html?defaults=orchestrator&openedView=1&antigravity=ready&theme=${theme}`);
+        await openSessionOptions(page);
+        await editSessionPolicy(page, "Decisions", (policy) =>
+          policy.getByRole("radiogroup", { name: "Orchestrator Control" }).getByRole("radio", { name: "Full Control", exact: true }).click());
+      };
+      await openFullControl();
       const start = page.getByRole("button", { name: "Create Session", exact: true });
       const dir = process.env.ASSISTANT_CAMPAIGN_EVIDENCE_DIR;
-      if (dir) await shoot(page, page.getByText("Name Issues in Your First Message", { exact: true }), `${dir}/before-preflight-${key}-conflict.png`);
-      await start.click();
-      const alert = page.getByRole("alert").filter({ hasText: "Couldn't Start the Session" });
-      await expect(alert.getByText(reason, { exact: true })).toBeVisible();
-      await alert.scrollIntoViewIfNeeded();
-      await expect(alert.getByText(reason, { exact: true })).toBeInViewport({ ratio: 1 });
+      const blocker = page.getByText(`The campaign has a $25 USD cost limit. ${reason}`, { exact: true });
+      const firstMessage = page.getByText("Name Issues in Your First Message", { exact: true });
+      await expect(blocker).toBeInViewport({ ratio: 1 });
+      await expect(start).toBeDisabled();
+      await expect(start).toHaveAccessibleDescription(`The campaign has a $25 USD cost limit. ${reason}`);
       await expect(start).toBeInViewport({ ratio: 1 });
       await expectPageNoHorizontalOverflow(page);
-      await expectTextContrast(alert);
+      await expectTextContrast(blocker);
+      await page.keyboard.press("Control+Enter");
+      expect(preflights).toBe(1);
       expect(admissions).toBe(0);
-      if (dir) await shoot(page, alert, `${dir}/after-preflight-${key}-conflict.png`);
+      if (dir) await shoot(page, firstMessage, `${dir}/after-preflight-${key}-conflict.png`);
+
+      await page.unroute("**/api/orchestrator-settings");
+      await routeSettings(page, [], { antigravityChild: true });
+      await openFullControl();
+      await expect(blocker).toHaveCount(0);
+      await expect(start).toBeEnabled();
+      if (dir) await shoot(page, firstMessage, `${dir}/after-preflight-${key}-no-budget.png`);
     });
   }
 }
