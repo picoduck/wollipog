@@ -176,17 +176,21 @@ test.describe("desktop expanded question scroll preservation", () => {
     await card(page).getByRole("button", { name: "Show Full Question" }).click();
     await expectExpanded(page);
 
-    const approveRow = card(page).locator(".choice-row", { hasText: "Approve Publish" });
+    const stageRow = card(page).locator(".choice-row", { hasText: "Stage Longer Verification" });
+    const stageDesc = stageRow.locator(".choice-row-desc");
     const otherRow = card(page).locator(".choice-row", { hasText: "Something Else…" });
 
     await card(page).evaluate((element) => { element.scrollTop = element.scrollHeight; });
-    await expect(approveRow).toBeInViewport();
+    await expect(stageRow).toBeInViewport();
     const scrolledBefore = await card(page).evaluate((element) => element.scrollTop);
+    const descHeightBefore = (await stageDesc.boundingBox())!.height;
     expect(scrolledBefore).toBeGreaterThan(200);
 
-    await approveRow.click();
-    await expect(card(page).getByRole("radio", { name: "Approve Publish" })).toBeChecked();
-    await expect(approveRow).toBeInViewport();
+    await stageRow.click();
+    await expect(card(page).getByRole("radio", { name: "Stage Longer Verification" })).toBeChecked();
+    const descHeightAfter = (await stageDesc.boundingBox())!.height;
+    expect(descHeightAfter).toBeGreaterThan(descHeightBefore);
+    await expect(stageRow).toBeInViewport();
     expect(await card(page).evaluate((element) => element.scrollTop)).toBeGreaterThan(scrolledBefore - 80);
 
     await otherRow.click();
