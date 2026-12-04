@@ -203,6 +203,22 @@ test("at 390px Unarchive and Restart from the keyboard hands focus to the collap
   await expect(page.locator(".composer-box textarea")).toBeFocused();
 });
 
+test.describe("touch phone notice focus handoff (#5083)", () => {
+  test.use({ hasTouch: true, isMobile: true });
+
+  test("at 390px Unarchive and Restart from the keyboard still hands focus to the collapsed composer", async ({ page }) => {
+    await openArchived(page, 390);
+    const action = page.locator(".session-notice-slot").getByRole("button", { name: "Unarchive and Restart" });
+    await action.focus();
+    await page.keyboard.press("Enter");
+    await expect(page.locator(".session-notice-slot")).toHaveCount(0);
+    const edit = page.locator(".composer-idle-preview");
+    await expect(edit).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(page.locator(".composer-box textarea")).toBeFocused();
+  });
+});
+
 test("an older control plane offers Unarchive, and a Viewer sees it disabled with the reason", async ({ page }) => {
   await openArchived(page, 390, "");
   await expect(page.locator(".session-notice-slot").getByRole("button", { name: "Unarchive", exact: true })).toBeEnabled();

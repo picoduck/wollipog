@@ -18,6 +18,7 @@ import { staticPinnedSummary } from "../components/pinned-summary-state.js";
 declare global {
   interface Window {
     resolveSessionUsageQuestion(): void;
+    finishSessionUsageAnswer(): void;
     setSessionUsageRunnerOnline(online: boolean): void;
     publishLiveSessionUsage(): void;
   }
@@ -613,6 +614,7 @@ if (params.get("approval") === "checkpoint") {
   } : {
     id: "target",
     question: "Which environment should receive the release?",
+    ...(params.get("other") === "1" ? { allowOther: true } : {}),
     options: [{ label: "Staging" }, { label: "Production" }],
   };
   session.pendingApproval = {
@@ -676,6 +678,7 @@ class FixtureSocket implements UiSocket {
   close() {}
 }
 
+let pendingAnswerResolve: ((updated: SessionView) => void) | null = null;
 window.resolveSessionUsageQuestion = () => {
   session.status = "idle";
   session.pendingApproval = null;
@@ -683,6 +686,14 @@ window.resolveSessionUsageQuestion = () => {
     type: "session_upsert",
     session: { ...session },
   } satisfies ControlPlaneToUi) });
+};
+window.finishSessionUsageAnswer = () => {
+  session.status = "idle";
+  session.pendingApproval = null;
+  const updated = { ...session };
+  const resolve = pendingAnswerResolve;
+  pendingAnswerResolve = null;
+  resolve?.(updated);
 };
 
 window.setSessionUsageRunnerOnline = (online) => {
@@ -842,6 +853,16 @@ const client = {
   restart: async () => {
     document.body.dataset.composerAction = "restart";
     return { ...session, status: "starting" as const };
+  },
+  answerQuestion: async () => {
+    if (params.get("answerDelay") === "manual") {
+      return new Promise<SessionView>((resolve) => {
+        pendingAnswerResolve = resolve;
+      });
+    }
+    session.status = "idle";
+    session.pendingApproval = null;
+    return { ...session };
   },
   sessionUsage: async () => {
     if (usageDetail === "pending") return new Promise<never>(() => {});

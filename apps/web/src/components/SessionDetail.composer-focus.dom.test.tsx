@@ -7940,3 +7940,192 @@ test("on a touch phone resolving a dock request or Answer Mode question focuses 
     domWindow.matchMedia = priorMatchMedia;
   }
 });
+
+test("on a touch phone deferred Answer Mode submit and dismiss focus the transcript while preserving explicit exit and deliberate outside focus (#5083)", { timeout: 5_000 }, async () => {
+  setQuestionResponseStyle("composer", domWindow as never);
+  const priorMatchMedia = domWindow.matchMedia;
+  domWindow.matchMedia = ((query: string) => ({
+    matches: query === TOUCH_PHONE_MEDIA || query === "(max-width: 760px)",
+    media: query,
+    onchange: null,
+    addEventListener() {},
+    removeEventListener() {},
+    addListener() {},
+    removeListener() {},
+    dispatchEvent: () => false,
+  })) as never;
+  let answerDeferred = deferred<SessionView>();
+  const draft = deferred<ComposerDraft | null>();
+  const fixture = await mountFixture(draft, {
+    client: {
+      answerQuestion: async () => answerDeferred.promise,
+    },
+  });
+  const transcript = () => fixture.container.querySelector<HTMLElement>(".detail-scroll")!;
+  const box = () => fixture.container.querySelector<HTMLElement>(".composer-box")!;
+  const questions = [{
+    id: "next",
+    question: "How should we proceed?",
+    options: [{ label: "Continue" }, { label: "Pause" }],
+    allowOther: true,
+  }];
+  const openQuestion = async (requestId: string) => {
+    await fixture.pushSession({
+      status: "input_required",
+      pendingApproval: { requestId, title: questions[0]!.question, options: [], kind: "question", questions },
+    });
+    await act(async () => { flushFrames(); });
+  };
+  try {
+    await resolveDraft(draft, "");
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      flushFrames();
+    });
+
+    // 1. Deferred Submit Answers via Something Else + Enter while busy disables the focused answer field.
+    answerDeferred = deferred<SessionView>();
+    await openQuestion("ask-touch-submit-1");
+    const somethingElse = [...fixture.container.querySelectorAll<HTMLElement>(".composer-answer .choice-row")]
+      .find((row) => row.querySelector(".choice-row-title")?.textContent === "Something Else…")
+      ?.querySelector<HTMLInputElement>("input");
+    assert.ok(somethingElse);
+    await act(async () => {
+      somethingElse.click();
+      flushFrames();
+    });
+    const submitField = fixture.container.querySelector<HTMLTextAreaElement>(".composer-answer-input")!;
+    assert.equal(submitField.tagName, "TEXTAREA");
+    await act(async () => {
+      submitField.focus();
+      fireDomEvent.change(submitField, { target: { value: "Use the staging build" } });
+      flushFrames();
+    });
+    await act(async () => {
+      submitField.dispatchEvent(new domWindow.KeyboardEvent("keydown", { key: "Enter", bubbles: true }) as never);
+      flushFrames();
+    });
+    assert.equal(fixture.container.querySelector(".composer-answer")?.getAttribute("aria-busy"), "true");
+    assert.equal(submitField.disabled, true);
+    await act(async () => {
+      answerDeferred.resolve({ ...session(fixture.sessionId), status: "running", pendingApproval: null });
+      await answerDeferred.promise;
+      await Promise.resolve();
+      flushFrames();
+    });
+    assert.equal(domWindow.document.activeElement, transcript(), "deferred Submit focuses Session Activity");
+    assert.equal(box().classList.contains("idle-collapsed"), true, "composer collapses after deferred Submit");
+
+    // 2. Deferred Dismiss while the answer field holds focus.
+    answerDeferred = deferred<SessionView>();
+    await openQuestion("ask-touch-dismiss-1");
+    const dismissField = fixture.container.querySelector<HTMLInputElement | HTMLTextAreaElement>(".composer-answer-input")!;
+    const dismissButton = [...fixture.container.querySelectorAll<HTMLButtonElement>(".composer-answer button")]
+      .find((button) => button.textContent?.trim() === "Dismiss");
+    assert.ok(dismissButton);
+    await act(async () => {
+      dismissField.focus();
+      dismissButton.click();
+      flushFrames();
+    });
+    assert.equal(fixture.container.querySelector(".composer-answer")?.getAttribute("aria-busy"), "true");
+    assert.equal(dismissField.disabled, true);
+    await act(async () => {
+      answerDeferred.resolve({ ...session(fixture.sessionId), status: "running", pendingApproval: null });
+      await answerDeferred.promise;
+      await Promise.resolve();
+      flushFrames();
+    });
+    assert.equal(domWindow.document.activeElement, transcript(), "deferred Dismiss focuses Session Activity");
+    assert.equal(box().classList.contains("idle-collapsed"), true, "composer collapses after deferred Dismiss");
+
+    // 3. Explicit Exit Answer Mode still focuses the ordinary composer textarea.
+    await openQuestion("ask-touch-exit-1");
+    const exitButton = fixture.container.querySelector<HTMLButtonElement>('button[aria-label="Exit Answer Mode"]');
+    assert.ok(exitButton);
+    await act(async () => {
+      exitButton.click();
+      flushFrames();
+    });
+    assert.equal(domWindow.document.activeElement, fixture.container.querySelector(".composer-input"),
+      "explicit Exit Answer Mode still focuses the ordinary composer");
+    await fixture.pushSession({ status: "running", pendingApproval: null });
+    await act(async () => { flushFrames(); });
+
+    // 4. Focus deliberately moved outside Answer Mode while the response is in flight is preserved.
+    answerDeferred = deferred<SessionView>();
+    await openQuestion("ask-touch-outside-1");
+    const outsideField = fixture.container.querySelector<HTMLInputElement | HTMLTextAreaElement>(".composer-answer-input")!;
+    await act(async () => {
+      outsideField.focus();
+      fireDomEvent.change(outsideField, { target: { value: "Continue" } });
+      flushFrames();
+    });
+    await act(async () => {
+      outsideField.dispatchEvent(new domWindow.KeyboardEvent("keydown", { key: "Enter", bubbles: true }) as never);
+      flushFrames();
+    });
+    assert.equal(fixture.container.querySelector(".composer-answer")?.getAttribute("aria-busy"), "true");
+    const headerButton = fixture.container.querySelector<HTMLButtonElement>("header.session-bar button");
+    assert.ok(headerButton);
+    await act(async () => {
+      headerButton.focus();
+      answerDeferred.resolve({ ...session(fixture.sessionId), status: "running", pendingApproval: null });
+      await answerDeferred.promise;
+      await Promise.resolve();
+      flushFrames();
+    });
+    assert.equal(domWindow.document.activeElement, headerButton,
+      "deliberate focus moved outside Answer Mode while in flight is preserved");
+  } finally {
+    await unmountFixture(fixture);
+    setQuestionResponseStyle("interactive", domWindow as never);
+    domWindow.matchMedia = priorMatchMedia;
+  }
+});
+
+test("on a landscape touch phone resolving a request focuses Session Activity and collapses the idle composer (#5083)", { timeout: 5_000 }, async () => {
+  const priorMatchMedia = domWindow.matchMedia;
+  domWindow.matchMedia = ((query: string) => ({
+    matches: query === "(hover: none) and (pointer: coarse)" ||
+      query === "(max-width: 1099px) and (max-height: 760px) and (pointer: coarse)",
+    media: query,
+    onchange: null,
+    addEventListener() {},
+    removeEventListener() {},
+    addListener() {},
+    removeListener() {},
+    dispatchEvent: () => false,
+  })) as never;
+  const draft = deferred<ComposerDraft | null>();
+  const fixture = await mountFixture(draft);
+  const transcript = () => fixture.container.querySelector<HTMLElement>(".detail-scroll")!;
+  const box = () => fixture.container.querySelector<HTMLElement>(".composer-box")!;
+  try {
+    await resolveDraft(draft, "");
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      flushFrames();
+    });
+    await fixture.pushSession({
+      status: "input_required",
+      pendingApproval: {
+        requestId: "perm-landscape-1",
+        title: "Run tests",
+        kind: "permission",
+        options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+      },
+    });
+    await act(async () => { flushFrames(); });
+    const allow = fixture.container.querySelector<HTMLButtonElement>(".request-dock .request-card-foot button");
+    assert.ok(allow);
+    await act(async () => { allow.focus(); });
+    await fixture.pushSession({ status: "running", pendingApproval: null });
+    await act(async () => { flushFrames(); });
+    assert.equal(domWindow.document.activeElement, transcript(), "landscape touch resolution focuses Session Activity");
+    assert.equal(box().classList.contains("idle-collapsed"), true, "landscape touch composer collapses to the idle capsule");
+  } finally {
+    await unmountFixture(fixture);
+    domWindow.matchMedia = priorMatchMedia;
+  }
+});

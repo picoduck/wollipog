@@ -8306,6 +8306,48 @@ textarea.composer-answer-input {
 .composer-idle-preview {
   display: none;
 }
+/* The idle capsule (#2174): the card's own 12px corners and side insets, so expanding it changes
+   only its height, and one bar row with 4px above and below counting the edge: 44px on touch,
+   around the 36px +, mic and Send, whose hit areas are 44px too. Applied on phone-width and
+   landscape touch-phone viewports whenever SessionDetail marks `.idle-collapsed` (#5083). */
+.composer-box.idle-collapsed {
+  justify-content: center;
+  height: calc(var(--composer-ctl) + 2 * var(--space-1));
+  gap: 0;
+  padding-block: 0;
+  border-radius: var(--radius-lg);
+}
+.composer-box.idle-collapsed > .composer-input {
+  display: none;
+}
+.composer-box.idle-collapsed .composer-bar {
+  width: 100%;
+}
+.composer-box.idle-collapsed .cbar-left > .permission-mode-menu,
+.composer-box.idle-collapsed .cbar-left > .cbar-permission-badge,
+.composer-box.idle-collapsed .cbar-left > .plan-toggle,
+.composer-box.idle-collapsed .cbar-left > .model-settings-menu {
+  display: none;
+}
+.composer-box.idle-collapsed .composer-idle-preview {
+  display: block;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 30px;
+  padding: var(--space-1) var(--space-0-5);
+  overflow: hidden;
+  border: 0;
+  background: transparent;
+  color: var(--text-dim);
+  font: inherit;
+  line-height: 1.35;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: text;
+}
+/* An empty capsule names the agent in the placeholder's tier (#2154). */
+.composer-box.idle-collapsed .composer-idle-preview.is-empty { color: var(--text-faint); }
 .cbar-left,
 .cbar-right {
   display: flex;
@@ -16611,47 +16653,6 @@ button.review-finding-location {
 
   /* Composer: six lines at most, above the software keyboard. */
   .composer-input { max-height: calc(6 * 22px); }
-  /* The idle capsule (#2174): the card's own 12px corners and side insets, so expanding it changes
-     only its height, and one bar row with 4px above and below counting the edge: 44px on touch,
-     around the 36px +, mic and Send, whose hit areas are 44px too. */
-  .composer-box.idle-collapsed {
-    justify-content: center;
-    height: calc(var(--composer-ctl) + 2 * var(--space-1));
-    gap: 0;
-    padding-block: 0;
-    border-radius: var(--radius-lg);
-  }
-  .composer-box.idle-collapsed > .composer-input {
-    display: none;
-  }
-  .composer-box.idle-collapsed .composer-bar {
-    width: 100%;
-  }
-  .composer-box.idle-collapsed .cbar-left > .permission-mode-menu,
-  .composer-box.idle-collapsed .cbar-left > .cbar-permission-badge,
-  .composer-box.idle-collapsed .cbar-left > .plan-toggle,
-  .composer-box.idle-collapsed .cbar-left > .model-settings-menu {
-    display: none;
-  }
-  .composer-box.idle-collapsed .composer-idle-preview {
-    display: block;
-    flex: 1 1 auto;
-    min-width: 0;
-    min-height: 30px;
-    padding: 4px 2px;
-    overflow: hidden;
-    border: 0;
-    background: transparent;
-    color: var(--text-dim);
-    font: inherit;
-    line-height: 1.35;
-    text-align: left;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    cursor: text;
-  }
-  /* An empty capsule names the agent in the placeholder's tier (#2154). */
-  .composer-box.idle-collapsed .composer-idle-preview.is-empty { color: var(--text-faint); }
 
   /* The palette fills the screen (§15.1), inside the safe areas so its edge controls stay
      tappable, with 48px rows so two-line results fit a finger. */

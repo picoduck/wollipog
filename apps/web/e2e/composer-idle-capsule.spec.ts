@@ -276,12 +276,21 @@ test("desktop request and Answer Mode resolution preserve composer focus (#5083)
   await expect(page.locator(".request-dock .request-card")).toBeVisible();
   await page.locator(".request-dock .request-card-foot").getByRole("button", { name: "Stop" }).focus();
   await page.evaluate(() => window.resolveSessionUsageQuestion());
+  await expect(page.locator(".composer-box")).not.toHaveClass(/idle-collapsed/);
+  await expect(page.locator(".composer-idle-preview")).toBeHidden();
+  await expect(page.locator(".composer-input")).toBeVisible();
   await expect(page.locator(".composer-input")).toBeFocused();
 
-  await page.goto("/session-usage-e2e.html?width=1280&height=760&composer=codex&approval=question&draft=Preserved");
+  await page.goto("/session-usage-e2e.html?width=1280&height=760&composer=codex&approval=question&other=1&answerDelay=manual&draft=Preserved");
   await page.locator(".request-dock").getByRole("button", { name: "Answer", exact: true }).click();
-  await expect(page.locator(".composer-answer-input")).toBeFocused();
-  await page.evaluate(() => window.resolveSessionUsageQuestion());
+  const field = page.locator(".composer-answer-input");
+  await expect(field).toBeFocused();
+  await field.fill("Ship to canary");
+  await page.keyboard.press("Enter");
+  await expect(page.locator(".composer-answer")).toHaveAttribute("aria-busy", "true");
+  await page.evaluate(() => window.finishSessionUsageAnswer());
+  await expect(page.locator(".composer-box")).not.toHaveClass(/idle-collapsed/);
+  await expect(page.locator(".composer-input")).toBeVisible();
   await expect(page.locator(".composer-input")).toBeFocused();
 });
 
@@ -296,22 +305,74 @@ test.describe("touch phone request resolution focuses the transcript (#5083)", (
 
     await expect(page.locator(".detail-scroll")).toBeFocused();
     await expect(page.locator(".composer-box")).toHaveClass(/idle-collapsed/);
+    await expect(page.locator(".composer-idle-preview")).toBeVisible();
+    await expect(page.locator(".composer-input")).toBeHidden();
     await expect(page.locator(".composer-input")).not.toBeFocused();
   });
 
-  test("resolving a question in Answer Mode focuses Session Activity and leaves the composer collapsed", async ({ page }) => {
-    await openComposer(page, 393, "&approval=question&draft=Preserved");
+  test("resolving a question in Answer Mode via deferred Submit and Dismiss focuses Session Activity and leaves the composer collapsed", async ({ page }) => {
+    // 1. Real Submit Answers (Something Else + Enter) through a delayed API response while busy disables the input.
+    await openComposer(page, 393, "&approval=question&other=1&answerDelay=manual&draft=Preserved");
     await openMobileQuestion(page);
     await page.locator(".request-dock").getByRole("button", { name: "Answer", exact: true }).tap();
-    await expect(page.locator(".composer-answer-input")).toBeFocused();
-    await page.evaluate(() => window.resolveSessionUsageQuestion());
+    await page.locator(".composer-answer").getByText("Something Else…", { exact: true }).tap();
+    const field = page.locator(".composer-answer-input");
+    await expect(field).toBeFocused();
+    await field.fill("Run on staging first");
+    await page.keyboard.press("Enter");
+    await expect(page.locator(".composer-answer")).toHaveAttribute("aria-busy", "true");
+    await expect(field).toBeDisabled();
+    await page.evaluate(() => window.finishSessionUsageAnswer());
 
     await expect(page.locator(".detail-scroll")).toBeFocused();
     await expect(page.locator(".composer-box")).toHaveClass(/idle-collapsed/);
+    await expect(page.locator(".composer-idle-preview")).toBeVisible();
+    await expect(page.locator(".composer-input")).toBeHidden();
     await expect(page.locator(".composer-input")).not.toBeFocused();
+
+    // 2. Real Dismiss through a delayed API response while the answer field holds focus.
+    await openComposer(page, 393, "&approval=question&other=1&answerDelay=manual&draft=Preserved");
+    await openMobileQuestion(page);
+    await page.locator(".request-dock").getByRole("button", { name: "Answer", exact: true }).tap();
+    const dismissField = page.locator(".composer-answer-input");
+    await expect(dismissField).toBeFocused();
+    await page.locator(".composer-answer").getByRole("button", { name: "Dismiss", exact: true }).tap();
+    await expect(page.locator(".composer-answer")).toHaveAttribute("aria-busy", "true");
+    await expect(dismissField).toBeDisabled();
+    await page.evaluate(() => window.finishSessionUsageAnswer());
+
+    await expect(page.locator(".detail-scroll")).toBeFocused();
+    await expect(page.locator(".composer-box")).toHaveClass(/idle-collapsed/);
+    await expect(page.locator(".composer-idle-preview")).toBeVisible();
+    await expect(page.locator(".composer-input")).toBeHidden();
+    await expect(page.locator(".composer-input")).not.toBeFocused();
+
+    // 3. Explicit Exit Answer Mode still returns focus to the ordinary composer.
+    await openComposer(page, 393, "&approval=question&other=1&answerDelay=manual&draft=Preserved");
+    await openMobileQuestion(page);
+    await page.locator(".request-dock").getByRole("button", { name: "Answer", exact: true }).tap();
+    await page.locator(".composer-answer").getByRole("button", { name: "Exit Answer Mode" }).tap();
+    await expect(page.locator(".composer-input")).toBeVisible();
+    await expect(page.locator(".composer-input")).toBeFocused();
+
+    // 4. Deliberate focus moved outside Answer Mode while the response is in flight is preserved.
+    await openComposer(page, 393, "&approval=question&other=1&answerDelay=manual&draft=Preserved");
+    await openMobileQuestion(page);
+    await page.locator(".request-dock").getByRole("button", { name: "Answer", exact: true }).tap();
+    await page.locator(".composer-answer").getByText("Something Else…", { exact: true }).tap();
+    const inFlightField = page.locator(".composer-answer-input");
+    await expect(inFlightField).toBeFocused();
+    await inFlightField.fill("Canary");
+    await page.keyboard.press("Enter");
+    await expect(page.locator(".composer-answer")).toHaveAttribute("aria-busy", "true");
+    const statusButton = page.locator("header.session-bar .session-status-button");
+    await statusButton.focus();
+    await page.evaluate(() => window.finishSessionUsageAnswer());
+    await expect(statusButton).toBeFocused();
+    await expect(page.locator(".composer-box")).toHaveClass(/idle-collapsed/);
   });
 
-  test("resolving a dock request on a landscape touch phone also focuses Session Activity", async ({ page }) => {
+  test("resolving a dock request on a landscape touch phone focuses Session Activity and collapses the composer", async ({ page }) => {
     await page.setViewportSize({ width: 844, height: 390 });
     await page.goto("/session-usage-e2e.html?width=844&height=350&composer=codex&approval=checkpoint");
     await expect(page.locator(".request-dock .request-card")).toBeVisible();
@@ -319,6 +380,9 @@ test.describe("touch phone request resolution focuses the transcript (#5083)", (
     await page.evaluate(() => window.resolveSessionUsageQuestion());
 
     await expect(page.locator(".detail-scroll")).toBeFocused();
+    await expect(page.locator(".composer-box")).toHaveClass(/idle-collapsed/);
+    await expect(page.locator(".composer-idle-preview")).toBeVisible();
+    await expect(page.locator(".composer-input")).toBeHidden();
     await expect(page.locator(".composer-input")).not.toBeFocused();
   });
 });
