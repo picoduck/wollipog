@@ -178,6 +178,16 @@ const longTextQuestions: AgentQuestion[] = [{
   options: [{ label: "Proceed" }, { label: "Hold" }],
 }];
 
+// A long question whose options have multi-line descriptions that expand when selected (#5082).
+const longTextDescriptionQuestions: AgentQuestion[] = [{
+  ...longTextQuestions[0]!,
+  options: [
+    { label: "Approve Publish", description: longDescription },
+    { label: "Hold", description: "Leave the verified draft unpublished." },
+    { label: "Stage Longer Verification", description: `${longDescription} Keep reviewing every check before continuing.` },
+  ],
+}];
+
 // The same question with enough answers that, expanded, the first can scroll up under the head line
 // (#2786).
 const longChoiceQuestions: AgentQuestion[] = [{
@@ -442,6 +452,8 @@ function Fixture() {
       ? longQuestions
       : params.get("set") === "long-text"
         ? longTextQuestions
+      : params.get("set") === "long-text-descriptions"
+        ? longTextDescriptionQuestions
       : params.get("set") === "long-choices"
         ? longChoiceQuestions
         : params.get("set") === "long-label"

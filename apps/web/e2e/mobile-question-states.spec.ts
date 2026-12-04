@@ -126,3 +126,76 @@ test("choosing another question opens it fully and collapsing preserves the sele
   await expectCollapsed(page);
   await expect(dock(page).locator(".dock-strip-title")).toHaveText("Workflow Decision");
 });
+
+test("selecting options with multi-line descriptions in an expanded mobile question preserves scroll position (#5082)", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/agent-questions-e2e.html?set=long-text-descriptions&after=40");
+  await expectCollapsed(page);
+  await expand(page).tap();
+  await expectExpanded(page);
+
+  const approveRow = card(page).locator(".choice-row", { hasText: "Approve Publish" });
+  const holdRow = card(page).locator(".choice-row", { hasText: "Hold" });
+  const stageRow = card(page).locator(".choice-row", { hasText: "Stage Longer Verification" });
+
+  await card(page).evaluate((element) => { element.scrollTop = element.scrollHeight; });
+  await expect(approveRow).toBeInViewport();
+  const scrolledBefore = await card(page).evaluate((element) => element.scrollTop);
+  expect(scrolledBefore).toBeGreaterThan(200);
+
+  await approveRow.tap();
+  await expect(card(page).getByRole("radio", { name: "Approve Publish" })).toBeChecked();
+  await expect(approveRow).toBeInViewport();
+  await expect(holdRow).toBeInViewport();
+  const afterApprove = await card(page).evaluate((element) => ({
+    scrollTop: element.scrollTop,
+    horizontalOverflow: element.scrollWidth > element.clientWidth + 1,
+  }));
+  expect(afterApprove.scrollTop).toBeGreaterThan(scrolledBefore - 80);
+  expect(afterApprove.horizontalOverflow).toBe(false);
+
+  // Switching to a shorter description and then an even longer description keeps the options visible.
+  await holdRow.tap();
+  await expect(card(page).getByRole("radio", { name: "Hold" })).toBeChecked();
+  await expect(holdRow).toBeInViewport();
+  expect(await card(page).evaluate((element) => element.scrollTop)).toBeGreaterThan(scrolledBefore - 80);
+
+  await stageRow.tap();
+  await expect(card(page).getByRole("radio", { name: "Stage Longer Verification" })).toBeChecked();
+  await expect(stageRow).toBeInViewport();
+  expect(await card(page).evaluate((element) => element.scrollTop)).toBeGreaterThan(scrolledBefore - 80);
+  await expect(card(page).getByRole("button", { name: "Submit Answers" })).toBeInViewport();
+});
+
+test.describe("desktop expanded question scroll preservation", () => {
+  test.use({ hasTouch: false });
+
+  test("selecting multi-line descriptions and inline Something Else preserves scroll position (#5082)", async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 600 });
+    await page.goto("/agent-questions-e2e.html?set=long-text-descriptions&after=40");
+    await card(page).getByRole("button", { name: "Show Full Question" }).click();
+    await expectExpanded(page);
+
+    const approveRow = card(page).locator(".choice-row", { hasText: "Approve Publish" });
+    const otherRow = card(page).locator(".choice-row", { hasText: "Something Else…" });
+
+    await card(page).evaluate((element) => { element.scrollTop = element.scrollHeight; });
+    await expect(approveRow).toBeInViewport();
+    const scrolledBefore = await card(page).evaluate((element) => element.scrollTop);
+    expect(scrolledBefore).toBeGreaterThan(200);
+
+    await approveRow.click();
+    await expect(card(page).getByRole("radio", { name: "Approve Publish" })).toBeChecked();
+    await expect(approveRow).toBeInViewport();
+    expect(await card(page).evaluate((element) => element.scrollTop)).toBeGreaterThan(scrolledBefore - 80);
+
+    await otherRow.click();
+    await expect(card(page).getByRole("radio", { name: "Something Else…" })).toBeChecked();
+    await expect(card(page).locator(".question-input")).toBeVisible();
+    await expect(otherRow).toBeInViewport();
+    expect(await card(page).evaluate((element) => element.scrollTop)).toBeGreaterThan(scrolledBefore - 80);
+
+    await card(page).getByRole("button", { name: "Collapse Question" }).click();
+    await expect(card(page).getByRole("button", { name: "Show Full Question" })).toBeVisible();
+  });
+});

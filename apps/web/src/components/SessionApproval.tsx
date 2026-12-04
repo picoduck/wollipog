@@ -535,9 +535,25 @@ export function SessionQuestionBanner({
     const body = stepRef.current;
     if (!title || !card) return;
     const measure = () => {
-      title.classList.add("is-clamped");
-      const hidden = title.scrollHeight > title.clientHeight + 1;
-      if (titleExpanded) title.classList.remove("is-clamped");
+      let hidden: boolean;
+      if (titleExpanded) {
+        // Temporarily re-clamping an expanded question shrinks the card during layout, which would
+        // clamp the browser's scroll offset back toward 0 (#5082). Save and restore every scrolled
+        // container around the measurement so nothing jumps.
+        const savedScrolls: Array<[HTMLElement, number]> = [];
+        for (let current: HTMLElement | null = card; current; current = current.parentElement) {
+          if (current.scrollTop > 0) savedScrolls.push([current, current.scrollTop]);
+        }
+        title.classList.add("is-clamped");
+        hidden = title.scrollHeight > title.clientHeight + 1;
+        title.classList.remove("is-clamped");
+        for (const [scroller, top] of savedScrolls) {
+          if (scroller.scrollTop !== top) scroller.scrollTop = top;
+        }
+      } else {
+        title.classList.add("is-clamped");
+        hidden = title.scrollHeight > title.clientHeight + 1;
+      }
       // A toggle that is about to disappear hands its focus to the question it controlled (§16.1).
       const toggle = titleToggleRef.current;
       const headerToggle = headerToggleRef.current;
@@ -557,8 +573,17 @@ export function SessionQuestionBanner({
     if (typeof ResizeObserver === "undefined") return;
     // The body is observed too: a notice or a reason that appears above the footer squeezes it without
     // resizing the title or a capped card. Switching layouts resizes the body once, and the room it
-    // then reads is the same less the scrolling footer's padding, so the choice holds.
-    const observer = new ResizeObserver(measure);
+    // then reads is the same less the scrolling footer's padding, so the choice holds. While the
+    // question is expanded the card already scrolls as a whole, so a body-only resize (expanding a
+    // selected option's description or mounting Something Else) cannot change truncation or scroll
+    // mode and skips temporary re-clamping altogether (#5082).
+    const observer = new ResizeObserver((entries) => {
+      if (titleExpanded && Array.isArray(entries) && entries.length > 0 &&
+          entries.every((entry) => entry.target === body)) {
+        return;
+      }
+      measure();
+    });
     observer.observe(title);
     observer.observe(card);
     if (body) observer.observe(body);
