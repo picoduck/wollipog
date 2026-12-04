@@ -31781,10 +31781,17 @@ test("Custom campaign with seed-granted issue numbers accepts explicit launch re
     meta.agents.find((agent) => agent.id === "test-orchestrator")!.capabilities = {
       models: [], effortLevels: [], slashCommands: [], supportsImages: false, supportsApprovals: true, permissionModes: ["default", "orchestrator"],
     };
+    meta.workspaces.push({ id: "ws-third", name: "Third", path: "/tmp/third" });
     db.registerRunner(meta, Date.now(), PROTOCOL_VERSION);
+    const local = db.localIdentityContext();
+    const ownerScope = { organizationId: local.organizationId, owner: { kind: "user" as const, userId: local.userId } };
+    const project = db.createProject({ name: "Seed Drift Project", scope: ownerScope });
+    const launchLoc = db.addProjectLocation(project.id, { runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, addedByUserId: local.userId });
+    const thirdLoc = db.addProjectLocation(project.id, { runnerId: RUNNER_ID, workspaceId: "ws-third", addedByUserId: local.userId });
     const created = await createWithIssueListReading(svc, db, hub, [5084], () =>
-      svc.createSession({ runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentId: "test-orchestrator",
-        config: { permissionMode: "orchestrator" }, prompt: "Fix issue #5084." }, undefined, undefined, false, false, false, { defaultOwnerUserId: "owner" }));
+      svc.createSession({ runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, projectId: project.id, projectLocationId: launchLoc.id,
+        agentId: "test-orchestrator", config: { permissionMode: "orchestrator" }, prompt: "Fix issue #5084." },
+      undefined, ownerScope, false, false, false, { defaultOwnerUserId: local.userId }));
     assert.ok(created.ok && created.data, created.error);
     const id = created.data.id;
     db.updateSessionStatus(id, "running", Date.now());
@@ -31881,11 +31888,70 @@ test("Custom campaign with seed-granted issue numbers accepts explicit launch re
       },
     }, () => true, { trustedIssueScope: true });
     assert.ok(forgedScope.ok && forgedScope.data, forgedScope.error);
-    const forgedApproval = db.approveCampaignIssueScope(forgedScope.data.occurrenceId, "owner", Date.now());
+    const forgedApproval = db.approveCampaignIssueScope(forgedScope.data.occurrenceId, local.userId, Date.now());
     assert.ok("refusal" in forgedApproval, "DB approval refuses transferring bound seed repository");
     assert.equal(db.getSession(id)!.orchestratorPolicy!.issueScope, undefined);
+
+    // A later repository addition after checkout drift cannot replace the settled seed grant's
+    // repository with the drifted checkout (#5084 review round 3).
+    const { CampaignRepositoryAdditions } = await import("./campaign-repository-additions.js");
+    const plan = svc.recordCampaignPlan(id, { items: [{ key: "third-work", title: "Third Repo Work" }], planComplete: true });
+    assert.ok(plan.ok && plan.data, plan.error);
+    const workItemId = plan.data.items[0]!.workItemId;
+    const additions = new CampaignRepositoryAdditions({
+      db, hub: hub as unknown as Hub, sessions: svc, synchronize: async () => true,
+      inspect: async (locationId) => ({
+        ok: true,
+        location: {
+          locationId, runnerId: RUNNER_ID, workspaceId: locationId === launchLoc.id ? WORKSPACE_ID : "ws-third",
+          repository: locationId === launchLoc.id ? checkoutOrigin : "third/repo",
+          forge: "github", digest: "b".repeat(64), verifiedAt: Date.now(),
+        },
+      }),
+    });
+    const agentPrincipal = {
+      kind: "agent" as const, actorId: id, credentialSessionId: id, orchestrator: true,
+      organizationId: local.organizationId, organizationName: local.organizationName, delegatedScope: ownerScope,
+    };
+    const addReq = await additions.request(id, {
+      requestId: "add-third-after-drift", locationId: thirdLoc.id, reason: "Needs third/repo.",
+      work: { kind: "work_item", id: workItemId },
+    }, agentPrincipal);
+    assert.ok(addReq.ok && addReq.data, addReq.error);
+    assert.ok(svc.resolveWorkflowDecision(id, id, addReq.data.occurrenceId, { outcome: "approve" }, "human",
+      { kind: "human", id: local.userId }, () => true).ok);
+    const executedAdd = await additions.execute(id, addReq.data.occurrenceId, addReq.data.resourceDigest, agentPrincipal);
+    assert.equal(executedAdd.ok, false, "drifted launch checkout cannot establish a conflicting repository list");
+    assert.equal(executedAdd.status, 409);
+    assert.equal(db.getSession(id)!.orchestratorPolicy!.repositories, undefined);
+    // DB guards also refuse conflicting repository writes directly.
+    assert.equal(db.recordCustomCampaignRepositories(id, { projectId: project.id, projectLocationId: launchLoc.id },
+      [{ repository: "other/repo", locationIds: [launchLoc.id] }, { repository: "third/repo", locationIds: [thirdLoc.id] }],
+      [], Date.now()), false);
+    const dbAdd = db.recordCampaignLocations(id, local.userId, {
+      joins: [{ locationId: thirdLoc.id, name: "Third", repository: "third/repo", source: "addition_approved" }],
+      excluded: [], pending: [],
+    }, Date.now(), {
+      consume: { occurrenceId: addReq.data.occurrenceId, resourceDigest: addReq.data.resourceDigest },
+      customBase: { repository: "other/repo", locationIds: [launchLoc.id] },
+    });
+    assert.equal(dbAdd.ok, false);
+    // Even if a conflicting list were present on disk, closure and scope approval fail closed.
+    const conflictedPolicy = db.getSession(id)!.orchestratorPolicy!;
+    conflictedPolicy.repositories = [
+      { repository: "other/repo", locationIds: [launchLoc.id] },
+      { repository: "third/repo", locationIds: [thirdLoc.id] },
+    ];
+    db.raw().prepare("UPDATE sessions SET orchestrator_policy=? WHERE id=?").run(JSON.stringify(conflictedPolicy), id);
+    const conflictedClosure = await svc.requestGithubIssueClosure(id, { ...base, requestId: "closure-conflicted", repository: "other/repo" });
+    assert.equal(conflictedClosure.ok, false);
+    assert.equal(conflictedClosure.status, 409);
+    assert.equal(conflictedClosure.errorDetails?.code, "launch_repository_unknown");
+    const conflictedScopeApproval = db.approveCampaignIssueScope(forgedScope.data.occurrenceId, local.userId, Date.now());
+    assert.ok("refusal" in conflictedScopeApproval, "conflicting launch repositories fail closed on scope approval");
+
     assert.equal(db.unconsumedWorkflowDecisionsForSession(id).filter((d) => d.category === "issue_closure").length, decisionsBeforeDrift,
-      "no closure decision is stored after checkout origin drift");
+      "no closure decision is stored after checkout origin drift or repository addition");
   } finally { db.close(); }
 });
 

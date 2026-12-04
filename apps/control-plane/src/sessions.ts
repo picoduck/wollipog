@@ -61,7 +61,7 @@ import { acknowledgementRepairFrame } from "./claude-cost-repair.js";
 import type { AgentPrincipal, HumanPrincipal } from "./identity.js";
 import type { PreparedCampaignLaunch } from "@wollipog/protocol";
 import type { CampaignDeliveryEvidence, CampaignWorkLedgerStore } from "./campaign-work-ledger-store.js";
-import { evaluateCampaignAuthority, campaignBoundaryCurrent, authorizeFullControl, campaignClosureIssueHeld, campaignRepositoryLimits, campaignControlForRunner, campaignControlRevisionForRunner, campaignLaunchRepository, campaignOtherRepository, campaignScopeRepositories, carriedCampaignRepositories } from "./campaign-authority.js";
+import { evaluateCampaignAuthority, campaignBoundaryCurrent, authorizeFullControl, campaignClosureIssueHeld, campaignRepositoryLimits, campaignControlForRunner, campaignControlRevisionForRunner, campaignLaunchRepository, campaignOtherRepository, campaignScopeRepositories, carriedCampaignRepositories, resolvedCampaignLaunchRepository } from "./campaign-authority.js";
 import { campaignRefusedRepositories, campaignRepositoryOutsideLimit, campaignUnreadLocations } from "./campaign-authority.js";
 import { campaignBoundaryRepositoryAt, campaignRepositoryPlaces, launchBoundaryRepositories, type CampaignRepositoryPlace } from "./campaign-repository-boundary.js";
 import { CAMPAIGN_LOCATION_GATES_MIN_PROTOCOL, type CampaignBoundaryRepository, type CampaignExcludedLocation } from "@wollipog/protocol";
@@ -6190,6 +6190,8 @@ export class SessionsService {
           !gitlabIssueCompatibility(this.db, root, response.repository)) repository = response.repository.toLowerCase();
     } catch { /* An unreachable runner verifies no repository. */ }
     if (!repository) return null;
+    const boundLaunch = resolvedCampaignLaunchRepository(root);
+    if (boundLaunch === null || (boundLaunch !== "" && boundLaunch !== repository)) return null;
     // Transcript messages record no author, and a restart's reading reads the transcript, so only
     // numbers the Decision Model's reading of the Human's own launch request granted count (#4259).
     // Anything else, including a reading that failed or was uncertain, grants no issue here.
@@ -13586,9 +13588,8 @@ export class SessionsService {
     this.settleInterruptedIssueScopeSeed(root);
     const compatibility = scopeCompatibility(this.db, root);
     const stored = root.orchestratorPolicy.issueScope;
-    const boundRepository = stored?.repository.toLowerCase() ||
-      root.orchestratorPolicy.repositories?.[0]?.repository.toLowerCase() ||
-      root.orchestratorPolicy.issueNumbersRepository?.toLowerCase() || "";
+    const boundRepository = resolvedCampaignLaunchRepository(root);
+    if (boundRepository === null) return fail("This campaign's recorded launch repositories disagree; inspect and restore the campaign before changing scope.", 409);
     if (compatibility) return ok({ ...scopeView(this.db, root, boundRepository), supported: false, ...compatibilityFields(compatibility) });
     if (!this.hub.isRunnerOnline(root.runnerId)) return ok({
       ...scopeView(this.db, root, boundRepository), supported: false, runnerDisconnected: true,
@@ -14836,12 +14837,11 @@ export class SessionsService {
     const orchestratorPolicy = session.orchestratorPolicy;
     if (!orchestratorPolicy) return fail("Issue closure requires a root campaign Orchestrator or standalone Normal session.", 403);
     // #4119, #5084: resolve the stored launch repository from the boundary/scope, recorded Custom
-    // repository list, or seed grant. Never re-read the live checkout to guess it, which would let
-    // a changed git origin rebind bare seed-granted issue numbers to another repository and add a
-    // second runner RPC inside the closure tool's deadline.
-    const launchRepository = campaignLaunchRepository(session) ||
-      orchestratorPolicy.repositories?.[0]?.repository.toLowerCase() ||
-      orchestratorPolicy.issueNumbersRepository?.toLowerCase() || "";
+    // repository list, and seed grant. Conflicting sources fail closed, and we never re-read the
+    // live checkout to guess it, which would let a changed git origin rebind bare seed-granted
+    // issue numbers to another repository and add a second runner RPC inside the closure deadline.
+    const resolvedLaunch = resolvedCampaignLaunchRepository(session);
+    const launchRepository = resolvedLaunch ?? "";
     const requestedRepository = typeof request?.repository === "string" ? request.repository.toLowerCase() : undefined;
     const otherRepository = requestedRepository && launchRepository && requestedRepository !== launchRepository ? requestedRepository : null;
     // #3539: closing a GitLab issue needs a runner that reads and closes GitLab issues.

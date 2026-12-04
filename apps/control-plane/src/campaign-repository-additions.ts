@@ -203,6 +203,11 @@ export class CampaignRepositoryAdditions {
         ownBefore = root.projectLocationId ? db.getProjectLocation(root.projectLocationId) : null;
         const own = ownBefore ? await this.deps.inspect(ownBefore.id, { projectId: root.projectId! }) : null;
         if (!own?.ok) return fail("This campaign's own Location could not be verified, so its repositories can't be extended yet");
+        const boundLaunch = root.orchestratorPolicy?.issueScope?.repository.toLowerCase() ??
+          root.orchestratorPolicy?.issueNumbersRepository?.toLowerCase();
+        if (boundLaunch && own.location.repository.toLowerCase() !== boundLaunch) {
+          return fail("This campaign's own Location no longer verifies as its recorded launch repository; restore it and retry");
+        }
         customBase = { repository: own.location.repository.toLowerCase(), locationIds: [own.location.locationId] };
       }
       // Every inspection ran on another machine: record only if the campaign, its owner, the
