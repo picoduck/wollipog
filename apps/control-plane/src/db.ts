@@ -62,7 +62,7 @@ import {
   validProviderHomeLaunchRefusal, validProviderHomeWait, validWorktreeSwitch,
 } from "@wollipog/protocol";
 import { sessionCommandPermissions, withHoldAdviceFor } from "./session-command-permissions.js";
-import { evaluateCampaignAuthority, boundaryWithScopedEpics, campaignAwaitsFirstMessageOrInitialScope, campaignDispatchScopeRefusal, campaignBoundaryCurrent, campaignIssueInScope, campaignLaunchRepository, campaignOtherRepository, campaignRefusedRepositories, campaignRepositoryLimits, campaignRepositoryOutsideLimit, campaignScopeRepositories, campaignOwnerId, campaignUnreadLocations, remintCampaignBoundary, rememberRefusedRepositories } from "./campaign-authority.js";
+import { evaluateCampaignAuthority, boundaryWithScopedEpics, campaignAwaitsFirstMessageOrInitialScope, campaignDispatchScopeRefusal, campaignBoundaryCurrent, campaignIssueInScope, campaignLaunchRepository, campaignOtherRepository, campaignRefusedRepositories, campaignRepositoryLimits, campaignRepositoryOutsideLimit, campaignScopeRepositories, campaignOwnerId, campaignUnreadLocations, remintCampaignBoundary, rememberRefusedRepositories, resolvedCampaignLaunchRepository } from "./campaign-authority.js";
 import { campaignBoundaryRepositoryAt, campaignLocationRepository, campaignRepositoryPlaces, limitedLaunchLocations } from "./campaign-repository-boundary.js";
 import { genericRequestScreenData, storedCredentialScreenFact } from "./credential-screen.js";
 import { scopeSettlements } from "./campaign-issue-authority.js";
@@ -18516,20 +18516,25 @@ export class ControlPlaneDb {
    * a recorded transcript message is never marked. */
   settleCampaignIssueScopeSeed(id: string, messageDigest: string,
     next: { state: "seeded"; epic: number; occurrenceId?: string }
-      | { state: "none"; occurrenceId?: string; grant?: { issueNumbers: readonly number[]; launchRequest: boolean } }
+      | { state: "none"; occurrenceId?: string; grant?: { issueNumbers: readonly number[]; launchRequest: boolean; repository?: string } }
       | { state: "owner"; occurrenceId?: string }, now: number,
     from: "pending" | "owner" = "pending"): boolean {
     const policy = this.sessionOrchestratorPolicy(id);
     if (!policy || policy.issueScope || policy.issueScopeSeed?.state !== from || policy.issueScopeSeed.messageDigest !== messageDigest) return false;
     const grant = next.state === "none" ? next.grant : undefined;
+    const recordedLaunch = policy.repositories?.[0]?.repository.toLowerCase();
     if (grant && (from !== "pending" || policy.control?.mode === "full_control" || policy.issueNumbers?.length ||
         grant.issueNumbers.length < 1 || grant.issueNumbers.length > 100 || new Set(grant.issueNumbers).size !== grant.issueNumbers.length ||
-        grant.issueNumbers.some((n) => !Number.isSafeInteger(n) || n < 1))) return false;
+        grant.issueNumbers.some((n) => !Number.isSafeInteger(n) || n < 1) ||
+        (grant.repository !== undefined && (!campaignRepositoryLocation(grant.repository) ||
+          (recordedLaunch !== undefined && grant.repository.toLowerCase() !== recordedLaunch))))) return false;
     const previous = JSON.stringify(policy);
     policy.issueScopeSeed = { state: next.state, messageDigest, ...(next.occurrenceId ? { occurrenceId: next.occurrenceId } : {}) };
     if (next.state === "seeded") policy.issueScopeProposalEpic = next.epic;
     if (grant) {
       policy.issueNumbers = [...grant.issueNumbers];
+      if (grant.repository !== undefined) policy.issueNumbersRepository = grant.repository.toLowerCase();
+      else delete policy.issueNumbersRepository;
       if (grant.launchRequest) policy.issueNumbersSource = "human_launch_request";
       else delete policy.issueNumbersSource;
     }
@@ -19112,9 +19117,11 @@ export class ControlPlaneDb {
     try {
       const session = this.getSession(rootId);
       const policy = this.sessionOrchestratorPolicy(rootId);
+      const boundLaunch = policy?.issueScope?.repository.toLowerCase() ?? policy?.issueNumbersRepository?.toLowerCase();
       if (!session || !policy || (session.archived && !this.campaignRootBindsRunningMembers(rootId)) || session.parentSessionId || policy.control?.mode === "full_control" || policy.repositories ||
           session.projectId !== inspected.projectId || session.projectLocationId !== inspected.projectLocationId ||
-          !validCampaignRepositoryList(repositories)) {
+          !validCampaignRepositoryList(repositories) ||
+          (boundLaunch !== undefined && repositories[0]!.repository.toLowerCase() !== boundLaunch)) {
         this.db.exec("ROLLBACK");
         return false;
       }
@@ -19219,6 +19226,10 @@ export class ControlPlaneDb {
           else repositories.push({ repository: join.repository.toLowerCase(), locationIds: [join.locationId] });
         }
         if (!validCampaignRepositoryList(repositories)) return refuse(409, "The campaign cannot hold more repositories or Locations.");
+        const boundLaunch = policy.issueScope?.repository.toLowerCase() ?? policy.issueNumbersRepository?.toLowerCase();
+        if (boundLaunch !== undefined && repositories[0]?.repository.toLowerCase() !== boundLaunch) {
+          return refuse(409, "This campaign's own Location no longer verifies as its recorded launch repository; restore it and retry.");
+        }
         // With no list, the own Location's base is recorded only when another Location joins it.
         if (!listed || policy.repositories) policy.repositories = repositories;
         if (!listed) {
@@ -19260,6 +19271,10 @@ export class ControlPlaneDb {
           else repositories.push({ repository: name, locationIds: [join.locationId] });
         }
         if (!validCampaignRepositoryList(repositories)) return refuse(409, "The campaign cannot hold more repositories or Locations.");
+        const boundLaunch = policy.issueScope?.repository.toLowerCase() ?? policy.issueNumbersRepository?.toLowerCase();
+        if (boundLaunch !== undefined && repositories[0]?.repository.toLowerCase() !== boundLaunch) {
+          return refuse(409, "This campaign's own Location no longer verifies as its recorded launch repository; restore it and retry.");
+        }
         policy.repositories = repositories;
         if (joins.length) {
           policy.locationJoins = [...(policy.locationJoins ?? []), ...joins.map((join) => ({ locationId: join.locationId, name: join.name,
@@ -19464,10 +19479,11 @@ export class ControlPlaneDb {
       // The change starts from exactly the scope the campaign holds, in every repository (#4118).
       const held = policy?.issueScope ? campaignScopeIssues(policy.issueScope)
         : (policy?.issueNumbers ?? []).map((number) => ({ repository: snapshot?.category === "campaign_issue_scope" ? snapshot.repository : "", number }));
+      const boundRepository = root ? resolvedCampaignLaunchRepository(root) : "";
       if (!decision || decision.status !== "pending" || decision.authority !== (agentSessionId ? "orchestrator" : "human") || snapshot?.category !== "campaign_issue_scope" ||
           !root || !policy || (policy.issueScope?.revision ?? 0) !== snapshot.expectedRevision ||
           JSON.stringify([...(policy.issueNumbers ?? [])].sort((a,b) => a-b)) !== JSON.stringify(snapshot.before) ||
-          (policy.issueScope && policy.issueScope.repository.toLowerCase() !== snapshot.repository) ||
+          boundRepository === null || (boundRepository !== "" && boundRepository !== snapshot.repository) ||
           JSON.stringify(canonicalCampaignIssues(held)) !== JSON.stringify(campaignScopeChangeBefore(snapshot))) {
         return refuse("Scope revision, repository, held issues or pending decision authority changed");
       }
@@ -36398,6 +36414,10 @@ function orchestratorCampaignPolicyFromJson(raw: string | null): OrchestratorCam
         /^first_message_[a-f0-9-]{36}$/.test(first.deliveryId) && limits(first.derivedLimits) && context(first.contextIssueNumbers) ||
       first.state === "established" && digest(first.messageDigest) && Number.isSafeInteger(first.establishedAt) && context(first.contextIssueNumbers)))) return null;
   if (value.issueNumbersSource !== undefined && value.issueNumbersSource !== "human_launch_request") return null;
+  if (value.issueNumbersRepository !== undefined) {
+    if (typeof value.issueNumbersRepository !== "string" || !campaignRepositoryLocation(value.issueNumbersRepository)) return null;
+    value.issueNumbersRepository = value.issueNumbersRepository.toLowerCase();
+  }
   // Informational only (#4117): a malformed list is dropped instead of discarding the policy.
   // Each item stands alone (#4319 follow-on C): a malformed one no longer drops the rest, with any
   // refusal they hold that the durable record hasn't copied yet. A malformed item that still names a

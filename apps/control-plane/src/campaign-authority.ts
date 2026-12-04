@@ -161,6 +161,20 @@ export function campaignLaunchRepository(root: Pick<SessionView, "orchestratorPo
   return (control?.mode === "full_control" ? control.boundary.repository : root.orchestratorPolicy?.issueScope?.repository ?? "").toLowerCase();
 }
 
+/** The launch repository recorded on a campaign's policy (#5084): explicit authority (`control` or
+ * `issueScope`) takes precedence, and without it the recorded Custom repository list and seed-grant
+ * repository must agree. Returns `""` when none is recorded, or `null` when unscoped sources
+ * disagree so callers fail closed. */
+export function resolvedCampaignLaunchRepository(root: Pick<SessionView, "orchestratorPolicy">): string | null {
+  const policy = root.orchestratorPolicy;
+  const primary = campaignLaunchRepository(root);
+  if (primary) return primary;
+  const listed = policy?.control?.mode === "full_control" ? "" : policy?.repositories?.[0]?.repository.toLowerCase() ?? "";
+  const seeded = policy?.issueNumbersRepository?.toLowerCase() ?? "";
+  if (listed && seeded) return listed === seeded ? listed : null;
+  return listed || seeded;
+}
+
 /** The repository named here, in lower case, when it is not the campaign's launch repository (#4119):
  * the launch repository's gates stay in the root's own checkout. Null for the launch repository, for
  * no repository, and for a legacy campaign that never recorded one. */
