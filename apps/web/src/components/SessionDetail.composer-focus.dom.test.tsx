@@ -7863,3 +7863,80 @@ test("on a touch phone the form's Something Else opens Answer Mode on a growing 
     domWindow.matchMedia = priorMatchMedia;
   }
 });
+
+test("on a touch phone resolving a dock request or Answer Mode question focuses the transcript without expanding the composer (#5083)", { timeout: 5_000 }, async () => {
+  setQuestionResponseStyle("interactive", domWindow as never);
+  const priorMatchMedia = domWindow.matchMedia;
+  domWindow.matchMedia = ((query: string) => ({
+    matches: query === TOUCH_PHONE_MEDIA || query === "(max-width: 760px)",
+    media: query,
+    onchange: null,
+    addEventListener() {},
+    removeEventListener() {},
+    addListener() {},
+    removeListener() {},
+    dispatchEvent: () => false,
+  })) as never;
+  const draft = deferred<ComposerDraft | null>();
+  const fixture = await mountFixture(draft);
+  const transcript = () => fixture.container.querySelector<HTMLElement>(".detail-scroll")!;
+  const box = () => fixture.container.querySelector<HTMLElement>(".composer-box")!;
+  try {
+    await resolveDraft(draft, "");
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      flushFrames();
+    });
+
+    // 1. Dock request resolution moves focus to Session Activity and leaves the composer collapsed.
+    await fixture.pushSession({
+      status: "input_required",
+      pendingApproval: {
+        requestId: "perm-touch-1",
+        title: "Run tests",
+        kind: "permission",
+        options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+      },
+    });
+    await act(async () => { flushFrames(); });
+    const allow = fixture.container.querySelector<HTMLButtonElement>(".request-dock .request-card-foot button");
+    assert.ok(allow);
+    await act(async () => { allow.focus(); });
+    await fixture.pushSession({ status: "running", pendingApproval: null });
+    await act(async () => { flushFrames(); });
+    assert.equal(domWindow.document.activeElement, transcript(), "touch dock resolution focuses Session Activity");
+    assert.equal(box().classList.contains("idle-collapsed"), true, "idle composer stays collapsed on touch phones");
+
+    // 2. Answer Mode question resolution (including touch-phone Something Else handoff) focuses Session Activity.
+    const questions = [{
+      id: "next",
+      question: "How should we proceed?",
+      options: [{ label: "Continue" }, { label: "Pause" }],
+      allowOther: true,
+    }];
+    await fixture.pushEvent({ kind: "question_request", requestId: "ask-touch-1", questions });
+    await fixture.pushSession({
+      status: "input_required",
+      pendingApproval: { requestId: "ask-touch-1", title: questions[0]!.question, options: [], kind: "question", questions },
+    });
+    await act(async () => { flushFrames(); });
+    const expandStrip = fixture.container.querySelector<HTMLButtonElement>(".request-dock .dock-strip-expand");
+    if (expandStrip) await act(async () => { expandStrip.click(); flushFrames(); });
+    const somethingElse = [...fixture.container.querySelectorAll<HTMLElement>(".request-dock .choice-row")]
+      .find((row) => row.querySelector(".choice-row-title")?.textContent === "Something Else…")
+      ?.querySelector<HTMLInputElement>("input");
+    assert.ok(somethingElse);
+    await act(async () => { somethingElse.click(); flushFrames(); });
+    const answerField = fixture.container.querySelector<HTMLTextAreaElement>(".composer-answer-input");
+    assert.ok(answerField);
+    assert.equal(domWindow.document.activeElement, answerField);
+
+    await fixture.pushSession({ status: "running", pendingApproval: null });
+    await act(async () => { flushFrames(); });
+    assert.equal(domWindow.document.activeElement, transcript(), "touch Answer Mode resolution focuses Session Activity");
+    assert.equal(box().classList.contains("idle-collapsed"), true, "composer returns to collapsed capsule on touch phones");
+  } finally {
+    await unmountFixture(fixture);
+    domWindow.matchMedia = priorMatchMedia;
+  }
+});

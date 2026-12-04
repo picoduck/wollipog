@@ -269,3 +269,56 @@ test("desktop keeps the expanded composer", async ({ page }) => {
   await expect(page.locator(".composer-input")).toBeVisible();
   await expect(page.locator(".composer-idle-preview")).toBeHidden();
 });
+
+test("desktop request and Answer Mode resolution preserve composer focus (#5083)", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto("/session-usage-e2e.html?width=1280&height=760&composer=codex&approval=checkpoint");
+  await expect(page.locator(".request-dock .request-card")).toBeVisible();
+  await page.locator(".request-dock .request-card-foot").getByRole("button", { name: "Stop" }).focus();
+  await page.evaluate(() => window.resolveSessionUsageQuestion());
+  await expect(page.locator(".composer-input")).toBeFocused();
+
+  await page.goto("/session-usage-e2e.html?width=1280&height=760&composer=codex&approval=question&draft=Preserved");
+  await page.locator(".request-dock").getByRole("button", { name: "Answer", exact: true }).click();
+  await expect(page.locator(".composer-answer-input")).toBeFocused();
+  await page.evaluate(() => window.resolveSessionUsageQuestion());
+  await expect(page.locator(".composer-input")).toBeFocused();
+});
+
+test.describe("touch phone request resolution focuses the transcript (#5083)", () => {
+  test.use({ viewport: { width: 393, height: 844 }, hasTouch: true, isMobile: true });
+
+  test("resolving a dock request focuses Session Activity and keeps the composer collapsed", async ({ page }) => {
+    await openComposer(page, 393, "&approval=checkpoint");
+    await expect(page.locator(".request-dock .request-card")).toBeVisible();
+    await page.locator(".request-dock .request-card-foot").getByRole("button", { name: "Stop" }).focus();
+    await page.evaluate(() => window.resolveSessionUsageQuestion());
+
+    await expect(page.locator(".detail-scroll")).toBeFocused();
+    await expect(page.locator(".composer-box")).toHaveClass(/idle-collapsed/);
+    await expect(page.locator(".composer-input")).not.toBeFocused();
+  });
+
+  test("resolving a question in Answer Mode focuses Session Activity and leaves the composer collapsed", async ({ page }) => {
+    await openComposer(page, 393, "&approval=question&draft=Preserved");
+    await openMobileQuestion(page);
+    await page.locator(".request-dock").getByRole("button", { name: "Answer", exact: true }).tap();
+    await expect(page.locator(".composer-answer-input")).toBeFocused();
+    await page.evaluate(() => window.resolveSessionUsageQuestion());
+
+    await expect(page.locator(".detail-scroll")).toBeFocused();
+    await expect(page.locator(".composer-box")).toHaveClass(/idle-collapsed/);
+    await expect(page.locator(".composer-input")).not.toBeFocused();
+  });
+
+  test("resolving a dock request on a landscape touch phone also focuses Session Activity", async ({ page }) => {
+    await page.setViewportSize({ width: 844, height: 390 });
+    await page.goto("/session-usage-e2e.html?width=844&height=350&composer=codex&approval=checkpoint");
+    await expect(page.locator(".request-dock .request-card")).toBeVisible();
+    await page.locator(".request-dock .request-card-foot").getByRole("button", { name: "Stop" }).focus();
+    await page.evaluate(() => window.resolveSessionUsageQuestion());
+
+    await expect(page.locator(".detail-scroll")).toBeFocused();
+    await expect(page.locator(".composer-input")).not.toBeFocused();
+  });
+});

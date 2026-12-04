@@ -290,7 +290,7 @@ import { useMarkResultReviewed } from "../useMarkResultReviewed.js";
 import { useSessionReadingKeys, type SessionReadingKeyActions } from "../useSessionReadingKeys.js";
 import { VIRTUAL_VIEWPORT_INTENT_EVENT, virtualViewportIntentDirection } from "../viewport-intent.js";
 import { inTypingContext, isMacPlatform, matchesShortcut, shortcutDisplay, shortcutLayerActive } from "../shortcuts.js";
-import { useIsCompact, useIsMobile, useIsTouchPhone } from "./useIsMobile.js";
+import { useIsCompact, useIsMobile, useIsTouchOnly, useIsTouchPhone } from "./useIsMobile.js";
 import {
   usePreviewNavigationRegistration,
   type PreviewNavigationControls,
@@ -1213,6 +1213,11 @@ function SessionDetailLoaded({
   const isMobile = useIsMobile();
   const isMobileRef = useRef(isMobile);
   isMobileRef.current = isMobile;
+  const isTouchPhone = useIsTouchPhone();
+  const isTouchOnly = useIsTouchOnly();
+  // On touch-only / touch-phone layouts, focusing the composer after resolving a request summons
+  // the software keyboard and collapses the transcript. Focus the transcript reader instead (#5083).
+  const preferTranscriptAfterRequestResolution = isTouchPhone || isTouchOnly;
   const modeRef = useRef(mode);
   modeRef.current = mode;
   // False once this view has been left, so a late callback cannot reach the shell's shared state.
@@ -2076,7 +2081,19 @@ function SessionDetailLoaded({
     if (!focus() && isMobile) window.requestAnimationFrame(focus);
   }, [isMobile, revealComposerFromTerminal, sessionId]);
 
+  const focusTranscriptAfterRequestResolution = useCallback(() => {
+    pendingRequestFallbackFocusRef.current = null;
+    setComposerExpanded(false);
+    const reader = scrollRef.current;
+    if (!reader) return false;
+    reader.focus({ preventScroll: true });
+    return reader.ownerDocument.activeElement === reader;
+  }, []);
+
   const focusComposerAfterRequestResolution = useCallback(() => {
+    if (preferTranscriptAfterRequestResolution) {
+      return focusTranscriptAfterRequestResolution();
+    }
     const element = inputRef.current;
     if (!element) return false;
     if (element.disabled) return false;
@@ -2089,14 +2106,18 @@ function SessionDetailLoaded({
     pendingRequestFallbackFocusRef.current = sessionId;
     setComposerExpanded(true);
     return true;
-  }, [composerExpanded, isMobile, sessionId]);
+  }, [composerExpanded, focusTranscriptAfterRequestResolution, isMobile, preferTranscriptAfterRequestResolution, sessionId]);
 
   useLayoutEffect(() => {
     if (pendingRequestFallbackFocusRef.current !== sessionId) return;
+    if (preferTranscriptAfterRequestResolution) {
+      pendingRequestFallbackFocusRef.current = null;
+      return;
+    }
     if (isMobile && !composerExpanded) return;
     pendingRequestFallbackFocusRef.current = null;
     inputRef.current?.focus({ preventScroll: true });
-  }, [composerExpanded, isMobile, sessionId]);
+  }, [composerExpanded, isMobile, preferTranscriptAfterRequestResolution, sessionId]);
 
   const expandIdleComposer = useCallback(() => {
     // Keep expansion and focus inside the activating gesture so iOS is allowed to open its
@@ -3952,7 +3973,11 @@ function SessionDetailLoaded({
     }
     if (!composerAnswerActive && answerFocusOwnedBeforeRender) {
       answerModeFocusRequestRef.current = null;
-      focusComposerAtDraftEnd();
+      if (preferTranscriptAfterRequestResolution && requestChanged) {
+        focusTranscriptAfterRequestResolution();
+      } else {
+        focusComposerAtDraftEnd();
+      }
       return;
     }
     const requested = answerModeFocusRequestRef.current;
@@ -3963,7 +3988,8 @@ function SessionDetailLoaded({
       answerModeFocusRequestRef.current = null;
       focusComposerAtDraftEnd();
     }
-  }, [answerFocusOwnedBeforeRender, composerAnswerActive, focusComposerAtDraftEnd, pendingQuestion?.requestId]);
+  }, [answerFocusOwnedBeforeRender, composerAnswerActive, focusComposerAtDraftEnd, focusTranscriptAfterRequestResolution,
+    pendingQuestion?.requestId, preferTranscriptAfterRequestResolution]);
 
   useEffect(() => {
     const previous = answerModeArrivalRef.current;
@@ -6104,6 +6130,7 @@ function SessionDetailLoaded({
   // the layout does not change under the person. A composer that still refuses a message (a plain
   // Unarchive leaves the session stopped) cannot hold focus, so the page title takes it (#2202).
   const focusComposerOrTitle = () => {
+    if (preferTranscriptAfterRequestResolution && focusTranscriptAfterRequestResolution()) return;
     const input = inputRef.current;
     const target = !input || input.disabled ? null
       : composerIdleCollapsed ? input.closest(".composer-box")?.querySelector<HTMLElement>(".composer-idle-preview")
@@ -6994,7 +7021,6 @@ function SessionDetailLoaded({
   // The tooltip advertises whichever binding actually sends under the Enter-key setting; on a
   // touch phone in newline mode it stays plain "Send" — the software keyboard has no Shift+Enter
   // to advertise, and the button itself is the affordance there.
-  const isTouchPhone = useIsTouchPhone();
   const enterKeySetting = useEnterKeyBehavior();
 
   const onKeyDown = (e: KeyboardEvent) => {
@@ -7204,7 +7230,8 @@ function SessionDetailLoaded({
     const composerShown = mode === "expanded" && !phoneTerminalOpen;
     if (composerShown && focusComposerAfterRequestResolution()) return;
     const composer = inputRef.current;
-    (composer && !composer.disabled && composerShown ? composer : scrollRef.current)?.focus();
+    (composer && !composer.disabled && composerShown && !preferTranscriptAfterRequestResolution
+      ? composer : scrollRef.current)?.focus({ preventScroll: true });
   });
 
   // The request dock (#2179), as the notice slot's lead while the session has a request of its own.
@@ -7523,8 +7550,8 @@ function SessionDetailLoaded({
           <SessionApprovalRegion
             session={session}
             runnerOnline={runnerOnline}
-            fallbackFocusRef={mode === "expanded" ? inputRef : scrollRef}
-            alternateFallbackFocusRef={mode === "expanded" ? scrollRef : undefined}
+            fallbackFocusRef={mode === "expanded" && !preferTranscriptAfterRequestResolution ? inputRef : scrollRef}
+            alternateFallbackFocusRef={mode === "expanded" && !preferTranscriptAfterRequestResolution ? scrollRef : undefined}
             onFallbackFocus={mode === "expanded" ? focusComposerAfterRequestResolution : undefined}
           />
           {/* The reading column (#2179): the transcript, then the request dock directly above the
