@@ -252,6 +252,8 @@ export interface CampaignLaunchFacts {
   /** `campaignBudgetAccountingError` for the root's driver and model; `costProtected` when the
    * launch has a cost ceiling, which needs priced usage. */
   accountingError: (costProtected: boolean) => string | null;
+  /** A fixed child must be compatible with a campaign cost ceiling. */
+  childCostAccountingError?: () => string | null;
   /** Receives the launch Location's verified repository, or null if verification failed. */
   antigravityChildReview?: (launchRepository: string | null) => { ready: boolean; reason: string } | undefined;
   /** The owner's organization enforces a per-user daily limit native review cannot honor. */
@@ -556,6 +558,8 @@ export function campaignLaunchPreflight(facts: CampaignLaunchFacts): {
     : ceiling ? ["verified", `${metering}; the campaign is limited to ${limitText}.`]
     : [priced ? "verified" : "informational", `No limit. ${metering}, and Campaign Status shows the campaign's usage.`];
   add("accounting_budget", "Campaign Accounting and Budget", ...accounting, ceiling || proposalInvalid);
+  const childCostError = costUsd !== undefined ? facts.childCostAccountingError?.() : null;
+  if (childCostError) add("child_cost_accounting", "Child Cost Accounting", "unsupported", childCostError);
 
   const antigravityChildReview = facts.antigravityChildReview?.(repository);
   if (antigravityChildReview) {

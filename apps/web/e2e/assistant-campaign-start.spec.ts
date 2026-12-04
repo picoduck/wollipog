@@ -7,6 +7,7 @@ const dir = process.env.ASSISTANT_CAMPAIGN_EVIDENCE_DIR;
 const cards = (page: Page) => page.getByRole("listitem", { name: "Start Campaign", exact: true });
 const reviewButton = (card: Locator) => card.getByRole("button", { name: "Review Campaign" });
 const reviewDialog = (page: Page) => page.getByRole("dialog", { name: "Start Campaign" });
+const antigravityCostRefusal = "Google Antigravity cannot run under a cost allowance because its ACP usage cannot be reliably priced.";
 
 async function capture(page: Page, name: string) {
   if (!dir) return;
@@ -29,6 +30,70 @@ async function checkCustomConfirmation(dialog: Locator) {
     await expect(action).toBeInViewport({ ratio: 1 });
   }
   await expectTextContrast(dialog);
+}
+
+for (const theme of ["light", "dark"]) {
+  for (const viewport of [{ width: 1100, height: 800 }, { width: 390, height: 844 }]) {
+    const key = `${viewport.width}x${viewport.height}-${theme}`;
+    test(`Full Control confirmation shows the applied budget and blocks incompatible child costs at ${key}`, async ({ page }) => {
+      await page.setViewportSize(viewport);
+      async function review(scenario: string, fromInbox = false) {
+        await open(page, theme, fromInbox ? "/inbox" : threadPath, 1, scenario);
+        if (fromInbox) {
+          await page.getByRole("region", { name: "Assistant Approvals" }).getByRole("button", { name: "Review", exact: true }).click();
+        }
+        await reviewButton(cards(page).first()).click();
+        return reviewDialog(page);
+      }
+      async function checkLayout(dialog: Locator, budgetAction: string) {
+        await expectPageNoHorizontalOverflow(page);
+        await expectNoHorizontalOverflow(dialog);
+        for (const name of ["Approve Once", "Deny", budgetAction]) {
+          await expect(dialog.getByRole("button", { name, exact: true })).toBeInViewport({ ratio: 1 });
+        }
+        await expectTextContrast(dialog);
+      }
+
+      const unlimited = await review("full-unlimited");
+      await expect(unlimited.getByText("No campaign budget applies.", { exact: true })).toBeInViewport({ ratio: 1 });
+      await expect(unlimited.getByRole("button", { name: "Approve Once" })).toBeEnabled();
+      await checkLayout(unlimited, "Set Budget");
+      await capture(page, `after-card-${key}-no-budget`);
+
+      await unlimited.getByRole("button", { name: "Set Budget", exact: true }).click();
+      const editor = page.getByRole("dialog", { name: "Campaign Budget" });
+      async function setBudget() {
+        await editor.getByRole("spinbutton", { name: "Cost Budget (USD)" }).fill("25");
+        await editor.getByRole("spinbutton", { name: "Tool Call Limit" }).fill("200");
+        await editor.getByRole("button", { name: "Update Preview" }).click();
+      }
+      await setBudget();
+      await expect(unlimited.getByText("$25 USD · 200 tool calls", { exact: true })).toBeInViewport({ ratio: 1 });
+      await checkLayout(unlimited, "Change Budget");
+      await capture(page, `after-card-${key}-set-budget`);
+      await unlimited.getByRole("button", { name: "Approve Once" }).click();
+      await expect(page.getByText("Start Campaign ran once.", { exact: true })).toBeVisible();
+
+      const blocked = await review("antigravity-saved", true);
+      await expect(blocked.getByText(antigravityCostRefusal, { exact: true })).toBeInViewport({ ratio: 1 });
+      await expect(blocked.getByText("$20 USD · 150 tool calls", { exact: true })).toBeInViewport({ ratio: 1 });
+      await expect(blocked.getByRole("button", { name: "Approve Once" })).toBeDisabled();
+      await checkLayout(blocked, "Change Budget");
+      await capture(page, `after-card-${key}-conflict-stress`);
+      await blocked.getByRole("button", { name: "Deny", exact: true }).click();
+      await expect(blocked).toHaveCount(0);
+
+      const budgetlessAntigravity = await review("antigravity");
+      await budgetlessAntigravity.getByRole("button", { name: "Set Budget", exact: true }).click();
+      await setBudget();
+      await expect(editor.getByRole("alert")).toHaveText(antigravityCostRefusal);
+      await editor.getByRole("button", { name: "Cancel", exact: true }).click();
+      await expect(budgetlessAntigravity.getByText("No campaign budget applies.", { exact: true })).toBeVisible();
+      await expect(budgetlessAntigravity.getByRole("button", { name: "Approve Once" })).toBeEnabled();
+      await budgetlessAntigravity.getByRole("button", { name: "Approve Once" }).click();
+      await expect(page.getByText("Start Campaign ran once.", { exact: true })).toBeVisible();
+    });
+  }
 }
 
 async function captureCustom(page: Page, viewport: { width: number; height: number }, state: string) {

@@ -171,13 +171,18 @@ function fullControlLaunchRequest(request: CreateSessionRequest): FullControlLau
   };
 }
 
-/** The same server check, read ahead of Start so the person sees its Locations first. It authorizes
- * nothing, and any failure says nothing: Start runs the check again and reports what it finds. */
-export async function checkFullControlLocations(api: ApiClient, request: CreateSessionRequest, signal: AbortSignal): Promise<FullControlLocationReport | null> {
+/** The same server check, read ahead of Start for Location disclosures and child cost conflicts. */
+export async function checkFullControlLaunch(api: ApiClient, request: CreateSessionRequest, signal: AbortSignal) {
   const launch = fullControlLaunchRequest(request);
-  if (!launch) return null;
+  if (!launch) return { locations: null, childCostBlocker: null };
   const { preflight } = await api.fullControlLaunchPreflight(launch, signal);
-  return fullControlLocationReport(preflight);
+  const blocker = preflight.capabilities.find(item =>
+    item.id === "child_cost_accounting" && item.mandatory && item.state === "unsupported");
+  const costUsd = preflight.summary.budget.costUsd;
+  const childCostBlocker = blocker && costUsd !== null
+    ? `The campaign has a $${costUsd} USD cost limit. ${blocker.reason}`
+    : blocker?.reason ?? null;
+  return { locations: fullControlLocationReport(preflight), childCostBlocker };
 }
 
 /** Enable Full Control on a live root campaign: one action, the same server check, stopping only to

@@ -174,12 +174,20 @@ export async function prepareFullControlLaunch(dependencies: FullControlLaunchDe
     return { status: 409, error: "project location changed during inspection; refresh the preflight" };
   }
   const agent = runnerNow.agents.find((candidate) => candidate.id === plan.agentId);
+  const { childHarness, childModel } = plan.policy.behavior;
   const policyIds = body.overrides?.delegatablePolicyIds ?? [];
   const { preflight, proposal, limitRefusal, boundaryRefusal } = campaignLaunchPreflight({
     request: body, plan, runner: runnerNow, inspection, organizationId: principal.organizationId, otherIssuesRead,
     projectLocations: survey.settled(),
     projectDefaults: plan.projectId ? db.projectChildSessionDefaults(plan.projectId) : null,
     accountingError: (costProtected) => db.campaignBudgetAccountingError(plan.driver, plan.config.model, costProtected),
+    childCostAccountingError: () => {
+      if (!childHarness) return null;
+      // Managed workers with an automatic model can select a priced one at dispatch.
+      if (!childModel && (childHarness.driver === "claude-code" || childHarness.driver === "codex-app-server")) return null;
+      return db.campaignChildBudgetAccountingError({ ...childHarness, runnerId: plan.runnerId, executionTarget: undefined },
+        { model: childModel ?? undefined }, true);
+    },
     antigravityChildReview: repository =>
       sessions.antigravityChildPreflight(plan.policy.behavior, runnerNow, principal.userId, projectId, [repository], true),
     dailyLimit: db.getUsageDailyBudget(plan.scope.organizationId).perUserUsd !== null,

@@ -147,7 +147,7 @@ export function CampaignReviewDialog({ confirmation, onClose, onAnswered }: {
         {campaign.budget ? "Change Budget" : "Set Budget"}
       </button>}
       footer={!editingBudget && <ConfirmationActions busy={busy} answer={answer}
-        approveDisabled={campaign.mode !== "custom" && !campaign.budget} />}>
+        approveDisabled={Boolean(campaign.blockingReason) || (campaign.mode === undefined && !campaign.budget)} />}>
       {editingBudget ? (
         <CampaignBudgetEditor confirmation={{ ...shown, campaign }} onCancel={() => setEditingBudget(false)} onSaved={response => {
           setChanged({ previousDigest: confirmation.campaign?.digest ?? campaign.digest, confirmation: response.confirmation });
@@ -155,6 +155,9 @@ export function CampaignReviewDialog({ confirmation, onClose, onAnswered }: {
         }} />
       ) : (
         <div className="assistant-campaign-review">
+          {campaign.blockingReason && <Notice tone="danger" title="Campaign Can't Start">
+            {campaign.blockingReason}
+          </Notice>}
           {failure && <Notice tone="danger" role="alert" details={<div className="code-well"><pre>{failure.detail}</pre></div>}>
             {failure.message}
           </Notice>}

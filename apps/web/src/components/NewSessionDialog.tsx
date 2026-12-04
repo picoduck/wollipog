@@ -85,7 +85,7 @@ import { BusyButton } from "./ui/BusyButton.js";
 import { FieldError } from "./FieldError.js";
 import { FieldWarning } from "./FieldWarning.js";
 import { Notice } from "./Notice.js";
-import { checkFullControlLocations, FullControlBlockedError, FullControlFirstMessageNotice, FullControlLocationNotices, FullControlLocationsToReview, launchFullControlCampaign, type FullControlLocationReport } from "./FullControlPreparation.js";
+import { checkFullControlLaunch, FullControlBlockedError, FullControlFirstMessageNotice, FullControlLocationNotices, FullControlLocationsToReview, launchFullControlCampaign, type FullControlLocationReport } from "./FullControlPreparation.js";
 import {
   evaluateOrchestratorPolicy,
   policyDraftFromDefaults,
@@ -409,6 +409,7 @@ export function NewSessionDialog({
   } | null>(null);
   const [requestFailure, setRequestFailure] = useState<{ sentence: string; detail: string } | null>(null);
   const [locationReport, setLocationReport] = useState<FullControlLocationReport | null>(null);
+  const [childCostCheck, setChildCostCheck] = useState<{ key: string; blocker: string | null } | null>(null);
   const locationNoticesRef = useRef<HTMLDivElement | null>(null);
   const [retainedSessionId, setRetainedSessionId] = useState<string | null>(null);
   const formRef = useRef<HTMLFormElement>(null);
@@ -1022,7 +1023,7 @@ export function NewSessionDialog({
     : null;
   // Create Session is disabled only for what nothing further down the form can fix (§7.3, §8.5), and
   // the footer says what that is. Anything else leaves it enabled: pressing it lands on the field.
-  const blockedReason = online.length === 0 ? "Connect a machine to continue."
+  const selectionBlockedReason = online.length === 0 ? "Connect a machine to continue."
     : projectsSupported && selectedProject && selectedProject.locations.length === 0 ? "Add a location to continue."
       : projectsSupported && selectedProject &&
           (selectedProjectLocation ? !projectLocationLaunchable : projectLocationsAvailable.length === 0)
@@ -1116,23 +1117,6 @@ export function NewSessionDialog({
     return "create";
   };
 
-  // The person sees which Locations Full Control would leave out before Start (#4319), from the same
-  // server check Start runs. A Project with one Location has nothing to leave out, so nothing is asked.
-  const locationCheckPlace = fullControlLaunch && selectedProject && selectedProject.locations.length > 1 && projectLocationId
-    ? `${selectedProject.id}/${projectLocationId}/${agentId}` : null;
-  const locationCheckRequest = useRef<() => CreateSessionRequest>(() => { throw new Error("no request yet"); });
-  useEffect(() => {
-    setLocationReport(null);
-    if (!locationCheckPlace) return;
-    const controller = new AbortController();
-    const timer = setTimeout(() => {
-      void checkFullControlLocations(api, locationCheckRequest.current(), controller.signal)
-        .then((report) => { if (!controller.signal.aborted) setLocationReport(report); })
-        .catch(() => undefined);
-    }, 300);
-    return () => { clearTimeout(timer); controller.abort(); };
-  }, [api, locationCheckPlace]);
-
   const buildSessionRequest = (): CreateSessionRequest => {
     const placement = projectSessionPlacement(
       projectsSupported,
@@ -1200,12 +1184,44 @@ export function NewSessionDialog({
       ...(launchSurface === "native_tui" ? { launchSurface: "native_tui" as const } : {}),
     };
   };
-  locationCheckRequest.current = buildSessionRequest;
+  // Check possible child cost conflicts alongside the read-ahead for Location disclosures.
+  // Key the result to the draft so an obsolete refusal cannot block a different launch.
+  const savedCostLimit = orchestratorPolicyView?.defaults.campaignBudget?.costUsd;
+  const checkChildCost = fullControlLaunch && valid && Boolean(workspaceId && savedCostLimit &&
+    policyDraft.values.behavior.childHarness);
+  const checkLocations = fullControlLaunch && selectedProject && selectedProject.locations.length > 1 && projectLocationId;
+  const preflightKey = checkChildCost || checkLocations ? JSON.stringify([buildSessionRequest(), savedCostLimit]) : null;
+  const childCostReason = checkChildCost
+    ? childCostCheck?.key === preflightKey ? childCostCheck.blocker : "Checking whether the child harness can run under this campaign’s cost limit."
+    : null;
+  const blockedReason = selectionBlockedReason ?? childCostReason;
+  useEffect(() => {
+    setLocationReport(null);
+    if (!preflightKey) {
+      setChildCostCheck(null);
+      return;
+    }
+    const [request] = JSON.parse(preflightKey) as [CreateSessionRequest, number | null];
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      void checkFullControlLaunch(api, request, controller.signal)
+        .then(({ locations, childCostBlocker }) => {
+          if (controller.signal.aborted) return;
+          setLocationReport(locations);
+          setChildCostCheck({ key: preflightKey, blocker: childCostBlocker });
+        })
+        .catch(() => {
+          // Submit still rechecks the server if the read-ahead fails.
+          if (!controller.signal.aborted) setChildCostCheck({ key: preflightKey, blocker: null });
+        });
+    }, 300);
+    return () => { clearTimeout(timer); controller.abort(); };
+  }, [api, preflightKey]);
 
   const submit = async () => {
     // Re-entrancy guard: the Enter path bypasses the footer button's disabled attribute, and a
     // second submit while createSession is in flight would spawn a duplicate session.
-    if (busyRef.current) return;
+    if (busyRef.current || childCostReason) return;
     setFieldProblem(null);
     // A kept session's failure stays: its Open Session is the way forward.
     if (!retainedSessionId) setRequestFailure(null);
@@ -1608,7 +1624,7 @@ export function NewSessionDialog({
       tertiary={runnerId ? <button type="button" className="btn ghost" onClick={openAccountSetup}>Account Setup…</button> : undefined}
       footer={
         <>
-          {blockedReason && <p className="new-session-reason" id={blockedReasonId}>{blockedReason}</p>}
+          {blockedReason && <p className="new-session-reason" id={blockedReasonId} role={childCostReason ? "status" : undefined}>{blockedReason}</p>}
           <button type="button" className="btn" onClick={onClose}>
             Cancel
           </button>
