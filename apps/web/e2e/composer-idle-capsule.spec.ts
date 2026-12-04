@@ -370,6 +370,30 @@ test.describe("touch phone request resolution focuses the transcript (#5083)", (
     await page.evaluate(() => window.finishSessionUsageAnswer());
     await expect(statusButton).toBeFocused();
     await expect(page.locator(".composer-box")).toHaveClass(/idle-collapsed/);
+    // 5. Live session update removing the question while busy has dropped focus to body before the API resolves.
+    await openComposer(page, 393, "&approval=question&other=1&answerDelay=manual&draft=Preserved");
+    await openMobileQuestion(page);
+    await page.locator(".request-dock").getByRole("button", { name: "Answer", exact: true }).tap();
+    await page.locator(".composer-answer").getByText("Something Else…", { exact: true }).tap();
+    const liveField = page.locator(".composer-answer-input");
+    await expect(liveField).toBeFocused();
+    await liveField.fill("Run canary first");
+    await page.keyboard.press("Enter");
+    await expect(page.locator(".composer-answer")).toHaveAttribute("aria-busy", "true");
+    await expect(liveField).toBeDisabled();
+    await expect.poll(() => page.evaluate(() => document.activeElement === document.body)).toBe(true);
+    await page.evaluate(() => window.resolveSessionUsageQuestion());
+
+    await expect(page.locator(".detail-scroll")).toBeFocused();
+    await expect(page.locator(".composer-box")).toHaveClass(/idle-collapsed/);
+    await expect(page.locator(".composer-idle-preview")).toBeVisible();
+    await expect(page.locator(".composer-input")).toBeHidden();
+    await expect(page.locator(".composer-input")).not.toBeFocused();
+
+    // Settling the superseded API response afterward must keep focus on Session Activity.
+    await page.evaluate(() => window.finishSessionUsageAnswer());
+    await expect(page.locator(".detail-scroll")).toBeFocused();
+    await expect(page.locator(".composer-box")).toHaveClass(/idle-collapsed/);
   });
 
   test("resolving a dock request on a landscape touch phone focuses Session Activity and collapses the composer", async ({ page }) => {
