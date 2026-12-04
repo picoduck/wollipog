@@ -342,7 +342,7 @@ for (const viewport of VIEWPORTS) test.describe(`${viewport.width}x${viewport.he
     await expect(page.getByText(/Choose Full Permissions Mode/)).toBeVisible();
     // The exact host fix, whole and copyable, never only described.
     await expect(page.getByText(/^test -f '\/home\/user\/\.local\/bin\/agy' && test ! -L '\/home\/user\/\.local\/bin\/agy' &&/)).toBeVisible();
-    await expect(page.getByText(/sudo apparmor_parser -r \/etc\/apparmor\.d\/wollipog-antigravity$/)).toBeVisible();
+    await expect(page.getByText(/sudo apparmor_parser -r \/etc\/apparmor\.d\/wollipog-antigravity &&\s+ln -sfn \/usr\/local\/lib\/wollipog-antigravity\/agy '\/home\/user\/\.local\/bin\/agy'$/)).toBeVisible();
     await expect(page.getByRole("button", { name: "Copy Command" })).toBeVisible();
     await expectNoHorizontalOverflow(page.locator(".notice").filter({ hasText: "Auto Mode Unavailable" }), "The Auto Mode notice");
     await capture(page, "auto-mode-fallback", size, "body");

@@ -1,16 +1,18 @@
 import assert from "node:assert/strict";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync,
+  symlinkSync, writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { spawnSync } from "@wollipog/test-support/bounded-child-process";
 import { antigravityAppArmorFix, ANTIGRAVITY_ROOT_OWNED_COPY } from "./antigravity-apparmor.js";
 
-const PROFILE_TAIL = [
+const PROFILE_BODY = [
   "  userns,",
   "}",
   "EOF",
-  "sudo apparmor_parser -r /etc/apparmor.d/wollipog-antigravity",
 ];
 
 /** A host whose AppArmor restricts user namespaces, with `owned` naming the paths root owns
@@ -29,7 +31,8 @@ test("a root-owned agy gets a profile on its own path, which no unprivileged pro
     "abi <abi/4.0>,",
     "include <tunables/global>",
     'profile wollipog-antigravity "/usr/local/bin/agy" flags=(unconfined) {',
-    ...PROFILE_TAIL,
+    ...PROFILE_BODY,
+    "sudo apparmor_parser -r /etc/apparmor.d/wollipog-antigravity",
   ].join("\n"));
 });
 
@@ -38,17 +41,19 @@ test("an agy the user can replace is first installed as a root-owned copy, and o
   // namespaces by writing itself there, which is what the AppArmor restriction prevents.
   assert.equal(antigravityAppArmorFix("/home/user/.local/bin/agy", host(["/home", "/"])), [
     "test -f '/home/user/.local/bin/agy' && test ! -L '/home/user/.local/bin/agy' &&",
-    "sudo mkdir -p /usr/local/lib/wollipog-antigravity &&",
-    "sudo cp '/home/user/.local/bin/agy' /usr/local/lib/wollipog-antigravity/agy.new &&",
-    "sudo chmod 0755 /usr/local/lib/wollipog-antigravity/agy.new &&",
-    "sudo mv -f /usr/local/lib/wollipog-antigravity/agy.new /usr/local/lib/wollipog-antigravity/agy &&",
-    "cmp '/home/user/.local/bin/agy' /usr/local/lib/wollipog-antigravity/agy &&",
-    "ln -sfn /usr/local/lib/wollipog-antigravity/agy '/home/user/.local/bin/agy' &&",
+    "sudo mkdir -p /usr/local/lib/wollipog-antigravity && sudo chown root:root /usr/local/lib/wollipog-antigravity && sudo chmod 0755 /usr/local/lib/wollipog-antigravity &&",
+    "wollipog_agy_stage=$(sudo mktemp /usr/local/lib/wollipog-antigravity/agy.XXXXXX) &&",
+    "sudo cp '/home/user/.local/bin/agy' \"$wollipog_agy_stage\" &&",
+    "sudo chmod 0755 \"$wollipog_agy_stage\" &&",
+    "cmp '/home/user/.local/bin/agy' \"$wollipog_agy_stage\" &&",
+    "sudo mv -f \"$wollipog_agy_stage\" /usr/local/lib/wollipog-antigravity/agy &&",
     "sudo tee /etc/apparmor.d/wollipog-antigravity > /dev/null <<'EOF' &&",
     "abi <abi/4.0>,",
     "include <tunables/global>",
     'profile wollipog-antigravity "/usr/local/lib/wollipog-antigravity/agy" flags=(unconfined) {',
-    ...PROFILE_TAIL,
+    ...PROFILE_BODY,
+    "sudo apparmor_parser -r /etc/apparmor.d/wollipog-antigravity &&",
+    "ln -sfn /usr/local/lib/wollipog-antigravity/agy '/home/user/.local/bin/agy'",
   ].join("\n"));
 });
 
@@ -79,7 +84,8 @@ const AGY_BYTES = "agy binary\n";
 
 /** A scratch host for running the generated command for real: the user's agy at `home/agy`, the
  * root-owned copy's directory and `/etc/apparmor.d/` moved under the scratch root, and `sudo`,
- * `apparmor_parser` and any `overrides` as stub commands ahead of the real ones on PATH. */
+ * `chown` (an unprivileged test cannot give files to root; calls are recorded), `apparmor_parser`
+ * and any `overrides` as stub commands ahead of the real ones on PATH. */
 function scratchHost(overrides: Record<string, string> = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "wollipog-apparmor-fix-")));
   const bin = join(root, "bin");
@@ -88,6 +94,7 @@ function scratchHost(overrides: Record<string, string> = {}) {
   writeFileSync(agy, AGY_BYTES, { mode: 0o755 });
   const stubs: Record<string, string> = {
     sudo: 'exec "$@"',
+    chown: `echo "$@" >> '${root}/chowned'`,
     apparmor_parser: `echo "$@" >> '${root}/parsed'`,
     ...overrides,
   };
@@ -96,16 +103,21 @@ function scratchHost(overrides: Record<string, string> = {}) {
   assert.ok(command);
   const copyDir = ANTIGRAVITY_ROOT_OWNED_COPY.slice(0, -"/agy".length);
   const script = command.replaceAll(copyDir, join(root, "lib")).replaceAll("/etc/apparmor.d/", `${root}/etc/`);
+  const read = (name: string) => existsSync(join(root, name)) ? readFileSync(join(root, name), "utf8") : "";
   return {
-    root, agy, copy: join(root, "lib", "agy"), profile: join(root, "etc", "wollipog-antigravity"),
-    parsed: () => existsSync(join(root, "parsed")) ? readFileSync(join(root, "parsed"), "utf8") : "",
-    run: (shell: string) => spawnSync(shell, ["-c", script], {
+    root, agy, lib: join(root, "lib"), copy: join(root, "lib", "agy"), profile: join(root, "etc", "wollipog-antigravity"),
+    parsed: () => read("parsed"),
+    chowned: () => read("chowned"),
+    run: (shell: string, umask = "022") => spawnSync(shell, ["-c", `umask ${umask}\n${script}`], {
       encoding: "utf8", env: { ...process.env, PATH: `${bin}:${process.env.PATH ?? ""}` },
     }),
   };
 }
 
-for (const shell of ["sh", "bash"]) {
+// People paste the command into their own shell; zsh (Ubuntu desktops, macOS) runs where installed.
+const SHELLS = ["sh", "bash", ...(spawnSync("zsh", ["-c", "true"]).status === 0 ? ["zsh"] : [])];
+
+for (const shell of SHELLS) {
   test(`${shell}: the command copies agy, points the old path at the copy and grants only the copy`, () => {
     const scratch = scratchHost();
     try {
@@ -113,7 +125,8 @@ for (const shell of ["sh", "bash"]) {
       assert.equal(result.status, 0, result.stderr);
       assert.equal(readFileSync(scratch.copy, "utf8"), AGY_BYTES);
       assert.equal(statSync(scratch.copy).mode & 0o777, 0o755);
-      assert.equal(existsSync(`${scratch.copy}.new`), false);
+      assert.deepEqual(readdirSync(scratch.lib), ["agy"], "no staging file is left behind");
+      assert.equal(scratch.chowned(), `root:root ${scratch.lib}\n`);
       assert.ok(lstatSync(scratch.agy).isSymbolicLink());
       assert.equal(readlinkSync(scratch.agy), scratch.copy);
       assert.match(readFileSync(scratch.profile, "utf8"), /^abi <abi\/4\.0>,\n[\s\S]*\{\n {2}userns,\n\}\n$/u);
@@ -138,6 +151,61 @@ for (const shell of ["sh", "bash"]) {
       } finally {
         rmSync(scratch.root, { recursive: true, force: true });
       }
+    }
+  });
+
+  test(`${shell}: a bad copy never replaces a copy another user's agy already runs from`, () => {
+    // The root-owned copy is shared by the whole host. The staged bytes are compared before the
+    // rename, so a mismatch stops with the existing copy untouched.
+    const scratch = scratchHost({ cp: 'echo corrupted > "$2"' });
+    try {
+      mkdirSync(scratch.lib);
+      writeFileSync(scratch.copy, "other user's agy\n", { mode: 0o755 });
+      const other = join(scratch.root, "home", "other-agy");
+      symlinkSync(scratch.copy, other);
+      assert.notEqual(scratch.run(shell).status, 0);
+      assert.equal(readFileSync(other, "utf8"), "other user's agy\n");
+      assert.equal(readFileSync(scratch.agy, "utf8"), AGY_BYTES);
+      assert.ok(lstatSync(scratch.agy).isFile());
+    } finally {
+      rmSync(scratch.root, { recursive: true, force: true });
+    }
+  });
+
+  test(`${shell}: the copy's directory is traversable and not writable whatever the caller's umask`, () => {
+    // sudo can apply the caller's umask: 077 would leave a 0700 directory that hides the copy from
+    // its own user, and 000 one that others could write into.
+    for (const umask of ["077", "000"]) {
+      const scratch = scratchHost();
+      try {
+        const result = scratch.run(shell, umask);
+        assert.equal(result.status, 0, result.stderr);
+        assert.equal(statSync(scratch.lib).mode & 0o777, 0o755, umask);
+        assert.equal(statSync(scratch.copy).mode & 0o777, 0o755, umask);
+      } finally {
+        rmSync(scratch.root, { recursive: true, force: true });
+      }
+    }
+  });
+
+  test(`${shell}: after a failed profile load, the same command can be run again`, () => {
+    // The old path is replaced last, so a stop before it leaves agy a regular file and the retry
+    // is not refused as an already finished run.
+    const scratch = scratchHost();
+    try {
+      writeFileSync(join(scratch.root, "bin", "apparmor_parser"),
+        `#!/bin/sh\nif [ ! -e '${scratch.root}/failed-once' ]; then : > '${scratch.root}/failed-once'; exit 1; fi\necho "$@" >> '${scratch.root}/parsed'\n`,
+        { mode: 0o755 });
+      assert.notEqual(scratch.run(shell).status, 0);
+      assert.ok(lstatSync(scratch.agy).isFile());
+      assert.equal(readFileSync(scratch.agy, "utf8"), AGY_BYTES);
+      const retry = scratch.run(shell);
+      assert.equal(retry.status, 0, retry.stderr);
+      assert.equal(scratch.parsed(), `-r ${scratch.profile}\n`);
+      assert.equal(readlinkSync(scratch.agy), scratch.copy);
+      assert.equal(readFileSync(scratch.agy, "utf8"), AGY_BYTES);
+    } finally {
+      rmSync(scratch.root, { recursive: true, force: true });
     }
   });
 

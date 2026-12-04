@@ -14,12 +14,20 @@
  * profiles for programs that need user namespaces do.
  *
  * Replacing the old path deletes the user's only agy, so the command is one `&&` chain: no step
- * runs after one fails, and the symlink is made only once the copy is in place and matches the
- * original byte for byte. A failed copy once ran on regardless and left `~/.local/bin/agy` pointing
- * at nothing. The copy never goes through `install`: given a source that is a symlink to its
- * destination, as a second run of an older command did, uutils `install` (Ubuntu 26.04's default)
- * deletes the destination. Instead the command refuses a symlinked source, copies to a staging
- * name and renames that into place, which also works while the old copy is running. */
+ * runs after one fails. A failed copy once ran on regardless and left `~/.local/bin/agy` pointing
+ * at nothing. The order keeps every stop recoverable by pasting the same command again:
+ * - It refuses a source that is already a symlink. The copy never goes through `install`: given a
+ *   source that is a symlink to its destination, uutils `install` (Ubuntu 26.04's default) deletes
+ *   the destination.
+ * - It sets the directory's owner and mode itself. sudo can apply the caller's umask, and a
+ *   `0700` directory would hide the copy from its own user, while a writable one would let others
+ *   replace the granted path.
+ * - It copies into a staging file of its own (`mktemp`), so two runs never share one, and compares
+ *   that with the source before renaming it over the shared copy. Another user's agy may already
+ *   point at that copy, so a bad copy must never replace it. The rename also works while the old
+ *   copy runs.
+ * - It loads the profile before it replaces the old path, which is last. A failed profile load
+ *   leaves the old path a regular file, so the same command can simply be run again. */
 
 import { readFileSync, statSync } from "node:fs";
 import { dirname, isAbsolute } from "node:path";
@@ -72,16 +80,16 @@ export function antigravityAppArmorFix(executable: string | undefined, deps: Hos
     const target = granted ? executable : ANTIGRAVITY_ROOT_OWNED_COPY;
     const profile = `/etc/apparmor.d/${ANTIGRAVITY_APPARMOR_PROFILE}`;
     const source = `'${executable}'`;
-    const staged = `${ANTIGRAVITY_ROOT_OWNED_COPY}.new`;
+    const directory = dirname(ANTIGRAVITY_ROOT_OWNED_COPY);
     return [
       ...(granted ? [] : [
         `test -f ${source} && test ! -L ${source} &&`,
-        `sudo mkdir -p ${dirname(ANTIGRAVITY_ROOT_OWNED_COPY)} &&`,
-        `sudo cp ${source} ${staged} &&`,
-        `sudo chmod 0755 ${staged} &&`,
-        `sudo mv -f ${staged} ${ANTIGRAVITY_ROOT_OWNED_COPY} &&`,
-        `cmp ${source} ${ANTIGRAVITY_ROOT_OWNED_COPY} &&`,
-        `ln -sfn ${ANTIGRAVITY_ROOT_OWNED_COPY} ${source} &&`,
+        `sudo mkdir -p ${directory} && sudo chown root:root ${directory} && sudo chmod 0755 ${directory} &&`,
+        `wollipog_agy_stage=$(sudo mktemp ${ANTIGRAVITY_ROOT_OWNED_COPY}.XXXXXX) &&`,
+        `sudo cp ${source} "$wollipog_agy_stage" &&`,
+        `sudo chmod 0755 "$wollipog_agy_stage" &&`,
+        `cmp ${source} "$wollipog_agy_stage" &&`,
+        `sudo mv -f "$wollipog_agy_stage" ${ANTIGRAVITY_ROOT_OWNED_COPY} &&`,
       ]),
       `sudo tee ${profile} > /dev/null <<'EOF' &&`,
       "abi <abi/4.0>,",
@@ -90,7 +98,8 @@ export function antigravityAppArmorFix(executable: string | undefined, deps: Hos
       "  userns,",
       "}",
       "EOF",
-      `sudo apparmor_parser -r ${profile}`,
+      `sudo apparmor_parser -r ${profile}${granted ? "" : " &&"}`,
+      ...(granted ? [] : [`ln -sfn ${ANTIGRAVITY_ROOT_OWNED_COPY} ${source}`]),
     ].join("\n");
   } catch {
     return undefined;

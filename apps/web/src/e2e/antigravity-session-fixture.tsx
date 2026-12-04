@@ -196,12 +196,12 @@ switch (state) {
       message: "Google Antigravity does not offer Auto Mode on this machine: AppArmor blocks the user namespaces its terminal sandbox needs (kernel.apparmor_restrict_unprivileged_userns = 1). To allow them for Antigravity only, run the command below on this machine, then start a new Antigravity session. This session uses Default mode. Choose Full Permissions Mode to skip Antigravity’s approval prompts.",
       fixCommand: [
         "test -f '/home/user/.local/bin/agy' && test ! -L '/home/user/.local/bin/agy' &&",
-        "sudo mkdir -p /usr/local/lib/wollipog-antigravity &&",
-        "sudo cp '/home/user/.local/bin/agy' /usr/local/lib/wollipog-antigravity/agy.new &&",
-        "sudo chmod 0755 /usr/local/lib/wollipog-antigravity/agy.new &&",
-        "sudo mv -f /usr/local/lib/wollipog-antigravity/agy.new /usr/local/lib/wollipog-antigravity/agy &&",
-        "cmp '/home/user/.local/bin/agy' /usr/local/lib/wollipog-antigravity/agy &&",
-        "ln -sfn /usr/local/lib/wollipog-antigravity/agy '/home/user/.local/bin/agy' &&",
+        "sudo mkdir -p /usr/local/lib/wollipog-antigravity && sudo chown root:root /usr/local/lib/wollipog-antigravity && sudo chmod 0755 /usr/local/lib/wollipog-antigravity &&",
+        "wollipog_agy_stage=$(sudo mktemp /usr/local/lib/wollipog-antigravity/agy.XXXXXX) &&",
+        "sudo cp '/home/user/.local/bin/agy' \"$wollipog_agy_stage\" &&",
+        "sudo chmod 0755 \"$wollipog_agy_stage\" &&",
+        "cmp '/home/user/.local/bin/agy' \"$wollipog_agy_stage\" &&",
+        "sudo mv -f \"$wollipog_agy_stage\" /usr/local/lib/wollipog-antigravity/agy &&",
         "sudo tee /etc/apparmor.d/wollipog-antigravity > /dev/null <<'EOF' &&",
         "abi <abi/4.0>,",
         "include <tunables/global>",
@@ -209,7 +209,8 @@ switch (state) {
         "  userns,",
         "}",
         "EOF",
-        "sudo apparmor_parser -r /etc/apparmor.d/wollipog-antigravity",
+        "sudo apparmor_parser -r /etc/apparmor.d/wollipog-antigravity &&",
+        "ln -sfn /usr/local/lib/wollipog-antigravity/agy '/home/user/.local/bin/agy'",
       ].join("\n"),
     });
     break;
