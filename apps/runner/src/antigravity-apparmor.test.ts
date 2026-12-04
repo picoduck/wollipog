@@ -116,8 +116,15 @@ function scratchHost(overrides: Record<string, string> = {}) {
   };
 }
 
-// People paste the command into their own shell; zsh (Ubuntu desktops, macOS) runs where installed.
-const SHELLS = ["sh", "bash", ...(spawnSync("zsh", ["-c", "true"]).status === 0 ? ["zsh"] : [])];
+// People paste the command into their own shell; zsh runs where installed. The command is only
+// offered on Linux (AppArmor) and uses Linux `mv -T`, which macOS's BSD utilities lack, so the
+// shell runs (and the stubs' `stat -c`) are Linux-only.
+const SHELLS = process.platform !== "linux"
+  ? []
+  : ["sh", "bash", ...(spawnSync("zsh", ["-c", "true"]).status === 0 ? ["zsh"] : [])];
+if (SHELLS.length === 0) {
+  test("the command runs under sh, bash and zsh", { skip: "the command and its utilities are Linux-only" }, () => {});
+}
 
 for (const shell of SHELLS) {
   test(`${shell}: the command copies agy, points the old path at the copy and grants only the copy`, () => {
