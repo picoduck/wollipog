@@ -22,6 +22,9 @@
  * - It sets the directory's owner and mode itself. sudo can apply the caller's umask, and a
  *   `0700` directory would hide the copy from its own user, while a writable one would let others
  *   replace the granted path.
+ * - The user's own shell opens the source and root only writes what it is given
+ *   (`sudo tee stage < source`). Root never opens a path the user controls, so a program that swaps
+ *   the source for a symlink to a root-only file after the `test` gets nothing it couldn't read.
  * - It copies into a staging file of its own (`mktemp`), so two runs never share one, and compares
  *   that with the source before renaming it over the shared copy. Another user's agy may already
  *   point at that copy, so a bad copy must never replace it. The rename also works while the old
@@ -86,7 +89,7 @@ export function antigravityAppArmorFix(executable: string | undefined, deps: Hos
         `test -f ${source} && test ! -L ${source} &&`,
         `sudo mkdir -p ${directory} && sudo chown root:root ${directory} && sudo chmod 0755 ${directory} &&`,
         `wollipog_agy_stage=$(sudo mktemp ${ANTIGRAVITY_ROOT_OWNED_COPY}.XXXXXX) &&`,
-        `sudo cp ${source} "$wollipog_agy_stage" &&`,
+        `sudo tee "$wollipog_agy_stage" < ${source} > /dev/null &&`,
         `sudo chmod 0755 "$wollipog_agy_stage" &&`,
         `cmp ${source} "$wollipog_agy_stage" &&`,
         `sudo mv -f "$wollipog_agy_stage" ${ANTIGRAVITY_ROOT_OWNED_COPY} &&`,

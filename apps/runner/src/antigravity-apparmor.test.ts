@@ -43,7 +43,7 @@ test("an agy the user can replace is first installed as a root-owned copy, and o
     "test -f '/home/user/.local/bin/agy' && test ! -L '/home/user/.local/bin/agy' &&",
     "sudo mkdir -p /usr/local/lib/wollipog-antigravity && sudo chown root:root /usr/local/lib/wollipog-antigravity && sudo chmod 0755 /usr/local/lib/wollipog-antigravity &&",
     "wollipog_agy_stage=$(sudo mktemp /usr/local/lib/wollipog-antigravity/agy.XXXXXX) &&",
-    "sudo cp '/home/user/.local/bin/agy' \"$wollipog_agy_stage\" &&",
+    "sudo tee \"$wollipog_agy_stage\" < '/home/user/.local/bin/agy' > /dev/null &&",
     "sudo chmod 0755 \"$wollipog_agy_stage\" &&",
     "cmp '/home/user/.local/bin/agy' \"$wollipog_agy_stage\" &&",
     "sudo mv -f \"$wollipog_agy_stage\" /usr/local/lib/wollipog-antigravity/agy &&",
@@ -93,7 +93,8 @@ function scratchHost(overrides: Record<string, string> = {}) {
   const agy = join(root, "home", "agy");
   writeFileSync(agy, AGY_BYTES, { mode: 0o755 });
   const stubs: Record<string, string> = {
-    sudo: 'exec "$@"',
+    // Records every argument list root would receive, one per line.
+    sudo: `printf '%s\\n' "$*" >> '${root}/sudo-argv'\nexec "$@"`,
     chown: `echo "$@" >> '${root}/chowned'`,
     apparmor_parser: `echo "$@" >> '${root}/parsed'`,
     ...overrides,
@@ -108,6 +109,7 @@ function scratchHost(overrides: Record<string, string> = {}) {
     root, agy, lib: join(root, "lib"), copy: join(root, "lib", "agy"), profile: join(root, "etc", "wollipog-antigravity"),
     parsed: () => read("parsed"),
     chowned: () => read("chowned"),
+    sudoArgv: () => read("sudo-argv").split("\n").filter(Boolean),
     run: (shell: string, umask = "022") => spawnSync(shell, ["-c", `umask ${umask}\n${script}`], {
       encoding: "utf8", env: { ...process.env, PATH: `${bin}:${process.env.PATH ?? ""}` },
     }),
@@ -131,6 +133,11 @@ for (const shell of SHELLS) {
       assert.equal(readlinkSync(scratch.agy), scratch.copy);
       assert.match(readFileSync(scratch.profile, "utf8"), /^abi <abi\/4\.0>,\n[\s\S]*\{\n {2}userns,\n\}\n$/u);
       assert.equal(scratch.parsed(), `-r ${scratch.profile}\n`);
+      // Root never opens the path the user controls: a program running as the user could swap it
+      // for a symlink to a root-only file after `test` checks it. The user's shell reads it instead.
+      const sudoArgv = scratch.sudoArgv();
+      assert.ok(sudoArgv.some((argv) => argv.startsWith("tee ")), "the staged copy is written through sudo tee");
+      for (const argv of sudoArgv) assert.ok(!argv.includes(scratch.agy), `sudo was given the user's path: ${argv}`);
     } finally {
       rmSync(scratch.root, { recursive: true, force: true });
     }
@@ -139,12 +146,12 @@ for (const shell of SHELLS) {
   test(`${shell}: a failed copy stops the command before it touches the user's agy`, () => {
     // On dev-mini-1 (Ubuntu 26.04, uutils coreutils) the copy step failed, the symlink still
     // replaced agy, and agy was gone. Each step must stop everything after it.
-    for (const cp of ['echo "cp: simulated failure" >&2; exit 1', 'echo corrupted > "$2"']) {
-      const scratch = scratchHost({ cp });
+    for (const tee of ['echo "tee: simulated failure" >&2; exit 1', 'echo corrupted > "$1"']) {
+      const scratch = scratchHost({ tee });
       try {
         const result = scratch.run(shell);
         assert.notEqual(result.status, 0);
-        assert.ok(lstatSync(scratch.agy).isFile(), cp);
+        assert.ok(lstatSync(scratch.agy).isFile(), tee);
         assert.equal(readFileSync(scratch.agy, "utf8"), AGY_BYTES);
         assert.equal(existsSync(scratch.profile), false);
         assert.equal(scratch.parsed(), "");
@@ -157,7 +164,7 @@ for (const shell of SHELLS) {
   test(`${shell}: a bad copy never replaces a copy another user's agy already runs from`, () => {
     // The root-owned copy is shared by the whole host. The staged bytes are compared before the
     // rename, so a mismatch stops with the existing copy untouched.
-    const scratch = scratchHost({ cp: 'echo corrupted > "$2"' });
+    const scratch = scratchHost({ tee: 'echo corrupted > "$1"' });
     try {
       mkdirSync(scratch.lib);
       writeFileSync(scratch.copy, "other user's agy\n", { mode: 0o755 });

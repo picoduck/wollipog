@@ -1785,6 +1785,8 @@ setup (§4.2), and `apps/runner/src/acp-compatibility.ts` holds the only agent-s
     - It refuses an agy that is already a symlink. It also avoids `install`: uutils `install`
       (Ubuntu 26.04's default) deletes a destination its source symlinks to.
     - It sets the directory to `root:root` `0755` whatever the caller's umask.
+    - The user's shell reads the source (`sudo tee stage < source`), so root never opens a path
+      the user controls and cannot be redirected to a root-only file after the `test`.
     - It copies into a private `mktemp` staging file, `cmp`s that against the source, and only
       then renames it over the shared copy, which another user's agy may already run.
     - It loads the profile, and only then replaces the old path with the symlink.

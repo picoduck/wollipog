@@ -198,7 +198,7 @@ switch (state) {
         "test -f '/home/user/.local/bin/agy' && test ! -L '/home/user/.local/bin/agy' &&",
         "sudo mkdir -p /usr/local/lib/wollipog-antigravity && sudo chown root:root /usr/local/lib/wollipog-antigravity && sudo chmod 0755 /usr/local/lib/wollipog-antigravity &&",
         "wollipog_agy_stage=$(sudo mktemp /usr/local/lib/wollipog-antigravity/agy.XXXXXX) &&",
-        "sudo cp '/home/user/.local/bin/agy' \"$wollipog_agy_stage\" &&",
+        "sudo tee \"$wollipog_agy_stage\" < '/home/user/.local/bin/agy' > /dev/null &&",
         "sudo chmod 0755 \"$wollipog_agy_stage\" &&",
         "cmp '/home/user/.local/bin/agy' \"$wollipog_agy_stage\" &&",
         "sudo mv -f \"$wollipog_agy_stage\" /usr/local/lib/wollipog-antigravity/agy &&",
