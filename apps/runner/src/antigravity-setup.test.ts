@@ -14,6 +14,7 @@ import {
   parseAntigravityVersion,
   type AntigravitySetupSupervisorOptions,
 } from "./antigravity-setup.js";
+import { spawnAgent, waitForPendingKills, type AgentProcess } from "./spawn.js";
 
 // Every test runs Google's CLI as a credential-free fixture (fixtures/antigravity/fake-agy.mjs).
 const FIXTURE = fileURLToPath(new URL("./fixtures/antigravity/fake-agy.mjs", import.meta.url));
@@ -117,6 +118,91 @@ test("a missing executable reports missing_runtime", async () => {
   assert.equal(view.executable, undefined);
   assert.throws(() => setup.startSignIn(), /not installed/);
   assertAllValid(published);
+});
+
+test("after a check finds no agy, discovery re-checks once agy reappears and the agent row returns", async () => {
+  // dev-mini-1: ~/.local/bin/agy was a dangling symlink for 90 minutes. Once it was restored the
+  // setup still said missing_runtime, so restarting a session failed with "unknown agent" until
+  // someone pressed Check Again.
+  let found: string | null = null;
+  let lookups = 0;
+  const { setup, published } = supervisor({ resolveExecutable: async () => { lookups += 1; return found; } });
+  assert.equal((await setup.check()).status, "missing_runtime");
+  const settled = published.length;
+
+  // Still missing: the pass only looks; it neither publishes Checking nor changes the setup.
+  assert.equal(await setup.recheckIfRuntimeAppeared(), undefined);
+  assert.equal(lookups, 2);
+  assert.equal(published.length, settled);
+  assert.equal(setup.current().status, "missing_runtime");
+
+  found = agy;
+  const view = await setup.recheckIfRuntimeAppeared();
+  assert.ok(view);
+  assert.notEqual(view.status, "missing_runtime");
+  assert.equal(view.executable?.path, agy);
+  assert.ok(antigravityAgentDefinition(setup.current(), antigravityCredentialContext({}), { mode: "provider", network: "inherit" }));
+  assertAllValid(published);
+});
+
+test("a re-check in flight when the runner shuts down starts no agy afterwards", async () => {
+  let lookups = 0;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  let launches = 0;
+  const { setup } = supervisor({
+    resolveExecutable: async () => {
+      lookups += 1;
+      if (lookups === 1) return null;
+      if (lookups === 3) await gate; // the check's own PATH lookup, after the probe found agy
+      return agy;
+    },
+    spawn: ((...args: Parameters<typeof spawnAgent>) => { launches += 1; return spawnAgent(...args); }) as typeof spawnAgent,
+  });
+  assert.equal((await setup.check()).status, "missing_runtime");
+  const recheck = setup.recheckIfRuntimeAppeared();
+  while (lookups < 3) await new Promise((resolve) => setTimeout(resolve, 5));
+  setup.shutdown();
+  release();
+  await recheck;
+  assert.equal(launches, 0);
+});
+
+test("shutdown hands an agy probe that is still running to the runner's kill drain", async () => {
+  writeFileSync(join(state, "hang-next-version"), "");
+  const children: AgentProcess[] = [];
+  const { setup } = supervisor({
+    versionTimeoutMs: 60_000,
+    spawn: ((...args: Parameters<typeof spawnAgent>) => {
+      const child = spawnAgent(...args);
+      children.push(child);
+      return child;
+    }) as typeof spawnAgent,
+  });
+  const check = setup.check();
+  while (children.length === 0) await new Promise((resolve) => setTimeout(resolve, 5));
+  const [probe] = children;
+  const closed = new Promise<void>((resolve) => probe!.once("close", () => resolve()));
+  setup.shutdown();
+  assert.equal(await waitForPendingKills(10_000), true);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const outcome = await Promise.race([
+    closed.then(() => "closed"),
+    new Promise<string>((resolve) => { timer = setTimeout(() => resolve("still running"), 10_000); }),
+  ]);
+  clearTimeout(timer);
+  assert.equal(outcome, "closed");
+  await check;
+});
+
+test("discovery leaves any setup but missing_runtime to its own checks", async () => {
+  let lookups = 0;
+  const { setup, published } = supervisor({ resolveExecutable: async () => { lookups += 1; return agy; } });
+  const view = await setup.check();
+  assert.notEqual(view.status, "missing_runtime");
+  const before = { lookups, published: published.length };
+  assert.equal(await setup.recheckIfRuntimeAppeared(), undefined);
+  assert.deepEqual({ lookups, published: published.length }, before);
 });
 
 test("an unsupported platform reports guidance without running anything", async () => {

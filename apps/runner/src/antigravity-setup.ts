@@ -51,7 +51,7 @@ import { isAgentAuthRequiredError } from "./acp.js";
 import { normalizeAcpConfigOptions, optionForCategory } from "./acp-session-state.js";
 import { executableTargetIdentity, resolveNativeCandidates } from "./discovery/resolve.js";
 import { JsonRpcPeer } from "./jsonrpc.js";
-import { killTreeAndWait, spawnAgent, type AgentProcess } from "./spawn.js";
+import { killTreeAndWait, spawnAgent, trackPendingKill, type AgentProcess } from "./spawn.js";
 import { AntigravityLaunchLedger, type VerifiedAntigravityLaunch } from "./antigravity-launch-ledger.js";
 
 /** Ambient settings that would let the CLI pick another account or billing route than the
@@ -567,9 +567,23 @@ export class AntigravitySetupSupervisor {
   private readonly kill: typeof killTreeAndWait;
   private readonly now: () => number;
   private readonly platform: NodeJS.Platform;
+  /** Every `agy` this supervisor started that has not closed yet (checks, sign-in, validation). */
+  private readonly running = new Set<AgentProcess>();
 
   constructor(private readonly options: AntigravitySetupSupervisorOptions) {
-    this.spawn = options.spawn ?? spawnAgent;
+    const spawn = options.spawn ?? spawnAgent;
+    // A check awaits between its probes and shutdown cannot cancel it, so the probes themselves
+    // stop: none starts after shutdown (the launch throws and the check settles as failed), and
+    // shutdown hands every one still running to the runner's kill drain.
+    this.spawn = ((...args: Parameters<typeof spawnAgent>) => {
+      if (this.stopped) throw new Error("The runner is shutting down.");
+      const child = spawn(...args);
+      this.running.add(child);
+      const settled = () => this.running.delete(child);
+      child.once("close", settled);
+      child.once("error", settled);
+      return child;
+    }) as typeof spawnAgent;
     this.kill = options.kill ?? killTreeAndWait;
     this.now = options.now ?? Date.now;
     this.platform = options.platform ?? process.platform;
@@ -704,6 +718,27 @@ export class AntigravitySetupSupervisor {
     return this.checking;
   }
 
+  /** Re-check a setup whose last check found no runtime, once one has appeared: on PATH (outside
+   * the managed folder) or as a managed copy. Each discovery pass calls this, because nothing else
+   * would notice. The usage poller skips an agent that is not available, and a missing runtime
+   * publishes no agent row at all. So an agy that was gone briefly (a failed reinstall or a broken
+   * symlink) used to stay "unknown" until Check Again or a runner restart. While nothing is found it
+   * neither publishes nor spawns, so a machine without Antigravity does not see the setup flip to
+   * Checking every pass. Resolves to the new setup when it started a check, or undefined. */
+  async recheckIfRuntimeAppeared(): Promise<AntigravitySetupView | undefined> {
+    const idle = () => this.view.status === "missing_runtime" && !this.stopped && !this.checking && !this.installing &&
+      !(this.signIn && !this.signIn.ended);
+    if (!idle()) return undefined;
+    const managed = this.releasePlatform() ? this.store.read("current") : null;
+    if (!managed) {
+      const paths = await this.resolvePathCandidates().catch(() => [] as string[]);
+      if (!paths.some((path) => !this.insideManagedStore(path))) return undefined;
+      // Another check or an install may have started while PATH was read; it decides instead.
+      if (!idle()) return undefined;
+    }
+    return this.check();
+  }
+
   /** Install Google's latest release as the managed copy, or update it. Requires a supported
    * platform with a Google release and no running check, sign-in or install. The install runs in
    * the background; its progress and outcome are published as the setup's `managedInstall`. */
@@ -827,6 +862,7 @@ export class AntigravitySetupSupervisor {
     this.stopped = true;
     if (this.signIn && !this.signIn.ended) this.endSignIn(this.signIn, "cancelled");
     this.installAbort?.abort();
+    for (const child of this.running) trackPendingKill(this.kill(child));
   }
 
   /** Google's release platform for this machine, or null when Google publishes none. */
