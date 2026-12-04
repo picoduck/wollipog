@@ -51,7 +51,7 @@ function planFacts(plan: PreparedCampaignLaunch, budget: CampaignBudgetAuthority
   const { behavior, execution } = plan.policy;
   const child = behavior.childHarness;
   return [
-    fact("Campaign Budget", `${budget.costUsd === undefined ? "Budget required" : `$${budget.costUsd} USD · ${budget.toolCalls} tool calls`}`),
+    fact("Campaign Budget", budget.costUsd === undefined ? "No campaign budget applies." : `$${budget.costUsd} USD · ${budget.toolCalls} tool calls`),
     fact("Orchestrator Harness", harnessName(plan.driver, plan.agentId)),
     fact("Orchestrator Model", plan.config.model ?? "Automatic"),
     fact("Orchestrator Effort", plan.config.effort ?? "Automatic"),
@@ -124,7 +124,9 @@ export function registerAssistantCampaignStart(operations: AssistantOperations, 
       if (!prepared.preflight) throw new AssistantRefusal(prepared.error);
       const { preflight } = prepared;
       const proposal = preflight.advanced.proposal;
-      if (!preflight.ready || !proposal) {
+      const blockers = preflight.capabilities.filter(capability => capability.mandatory && capability.state !== "verified");
+      const childCostBlocker = blockers.length === 1 && blockers[0]?.id === "child_cost_accounting" ? blockers[0] : undefined;
+      if ((!preflight.ready && !childCostBlocker) || !proposal) {
         const reason = preflight.summary.blockers.map(blocker => blocker.reason).join(" ") || "The Full Control launch is blocked.";
         if (prepared.limitRefusal) {
           const ownerAction = "The Assistant cannot change these settings. Ask the owner to review them before retrying.";
@@ -155,6 +157,7 @@ export function registerAssistantCampaignStart(operations: AssistantOperations, 
         fact("Human-Required Gates", summary.humanRequired.map(item => `${item.exception}: ${item.reason}`).join("\n")),
       ]);
       plan.preview.budget = finalBudget;
+      if (childCostBlocker) plan.preview.blockingReason = childCostBlocker.reason;
       return { ...plan, launch: prepared.launch };
     }
     const request: CreateSessionRequest = { ...placement, ...session, role: "orchestrator", prompt: args.prompt };
@@ -237,9 +240,7 @@ export function registerAssistantCampaignStart(operations: AssistantOperations, 
         if (!thread) throw auditedRefusal("The Assistant thread is no longer active.");
         const limitRefusal = sessions.assistantThreadLaunchLimitRefusal(thread);
         if (limitRefusal) throw auditedRefusal(limitRefusal);
-        if (approvedId && args.mode === "full_control" && !proposed.preview.budget) {
-          throw auditedRefusal("The owner must set a campaign budget before starting it.");
-        }
+        if (approvedId && proposed.preview.blockingReason) throw auditedRefusal(proposed.preview.blockingReason);
       } catch (error) {
         if (!(error instanceof AssistantRefusal)) throw error;
         await assertCurrentTarget();
@@ -283,6 +284,8 @@ export function registerAssistantCampaignStart(operations: AssistantOperations, 
     if (!connection) return null;
     operations.authorize(connection.id, ASSISTANT_CAMPAIGN_START, resolveTarget(args));
     const proposed = await prepare(args, owner, connection, budget);
+    // A rejected edit leaves the previously reviewed budget intact.
+    if (proposed.preview.blockingReason) throw new AssistantRefusal(proposed.preview.blockingReason);
     operations.authorize(connection.id, ASSISTANT_CAMPAIGN_START, resolveTarget(args));
     if (db.assistantConnections.get(connection.id)?.revision !== connection.revision ||
         campaignLaunchDigest(locationFor(args)) !== campaignLaunchDigest(proposed.location) ||

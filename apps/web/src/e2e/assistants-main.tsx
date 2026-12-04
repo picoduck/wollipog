@@ -348,13 +348,16 @@ if (attentionCount > 1) {
 }
 
 const access = { level: "full_access", destructive: "ask" } as const;
+const antigravityCostRefusal = "Google Antigravity cannot run under a cost allowance because its ACP usage cannot be reliably priced.";
 
 /** `?confirm=N` (#4665): the first thread's assistant asked for N destructive commands (1–8) and waits
  * for its owner: stop a session it launched, archive another, then stop a third, and so on round the
  * three. Approve Once and Deny settle one and republish the thread. */
 function confirmation(index: number): AssistantOwnerConfirmation {
   const customCampaign = campaignScenario === "custom" || campaignScenario === "custom-saved";
-  const budget = campaignScenario === "custom" ? null : { costUsd: 20, toolCalls: 150 };
+  const antigravity = campaignScenario === "antigravity" || campaignScenario === "antigravity-saved";
+  const budget = ["custom", "full-unlimited", "antigravity"].includes(campaignScenario ?? "") ? null : { costUsd: 20, toolCalls: 150 };
+  const blockingReason = antigravity && budget ? antigravityCostRefusal : undefined;
   if (params.get("automation") !== null) {
     const campaignMode = params.get("automation") === "campaign";
     const digest = index.toString(16).repeat(64);
@@ -486,8 +489,8 @@ function confirmation(index: number): AssistantOwnerConfirmation {
       { label: "Orchestrator Harness", value: "Codex (App Server)" },
       { label: "Orchestrator Model", value: "gpt-6.2-sol" },
       { label: "Orchestrator Effort", value: "high" },
-      { label: "Child Harness", value: "Claude Code" },
-      { label: "Child Model", value: index === 0
+      { label: "Child Harness", value: antigravity ? "Google Antigravity (google-antigravity)" : "Claude Code" },
+      { label: "Child Model", value: antigravity ? "Gemini" : index === 0
         ? "claude-opus-5-5-release-engineering-long-context-verification-preview-fixture"
         : "claude-opus-5-5" },
       { label: "Child Effort", value: customCampaign ? "Automatic" : "high" },
@@ -514,7 +517,7 @@ function confirmation(index: number): AssistantOwnerConfirmation {
       ? "Plan the release and check issues #38 and #41. Run the existing verification on the disposable Release Engineering project, then report the checks that passed and any fixes that need review. Match the results against ReleaseEngineeringCrossPlatformPackagingReadinessChecklistWithoutAdditionalSeparators."
       : customCampaign ? "Audit the release checklist and report the verification results."
         : `Audit the release checklist for issue #38. ${"LongUnbrokenReleaseChecklistIdentifier".repeat(20)}` }],
-    campaign: { digest: index.toString(16).repeat(64), budget, mode: customCampaign ? "custom" : "full_control" },
+    campaign: { digest: index.toString(16).repeat(64), budget, mode: customCampaign ? "custom" : "full_control", blockingReason },
     status: "pending", createdAt: NOW - minute + index, expiresAt: NOW + 59 * minute, resolvedAt: null,
   };
   const stop = index % 3 !== 1;
@@ -1286,6 +1289,7 @@ const client = {
     const current = found(threadId);
     const previous = current.confirmations?.find(candidate => candidate.id === confirmationId);
     if (!previous?.campaign || previous.campaign.digest !== digest) throw new Error("Review the campaign again.");
+    if (campaignScenario === "antigravity" || campaignScenario === "antigravity-saved") throw new Error(antigravityCostRefusal);
     const confirmation = { ...previous, campaign: { ...previous.campaign, digest: "e".repeat(64), budget },
       summary: "Starts an independent Orchestrator campaign with the settings and authority shown here. Its usage is charged to its own campaign allowance.",
       impact: previous.impact.map(line => line.label === "Campaign Budget"

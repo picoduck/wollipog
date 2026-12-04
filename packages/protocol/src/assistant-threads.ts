@@ -403,6 +403,8 @@ export interface AssistantOwnerConfirmation {
     budget: OrchestratorCampaignBudgetDefault | null;
     /** Older control planes omit this and require a budget in both modes. */
     mode?: "custom" | "full_control";
+    /** This exact preview cannot be approved. */
+    blockingReason?: string;
   };
   /** Automation-proposal-only fields (#4976). Approval sends the digest of the exact owner-visible schedule. */
   automation?: AssistantAutomationConfirmationPreview;

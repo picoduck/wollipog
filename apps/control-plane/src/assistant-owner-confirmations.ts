@@ -38,6 +38,7 @@ export interface CampaignConfirmationPreview {
   facts: AssistantOwnerConfirmationDetail[];
   budget: OrchestratorCampaignBudgetDefault | null;
   budgetOverride?: OrchestratorCampaignBudgetDefault;
+  blockingReason?: string;
 }
 
 /** Pending requests one thread may hold at once, so an assistant cannot flood its owner. */
@@ -413,9 +414,9 @@ export class AssistantOwnerConfirmations {
     const automation = row.operation === ASSISTANT_AUTOMATION_PROPOSE && row.impact_json ? JSON.parse(row.impact_json) as AssistantAutomationConfirmationPreview : undefined;
     const args = JSON.parse(row.arguments_json) as Record<string, unknown>;
     const mode = args.mode === "custom" || args.mode === "full_control" ? args.mode : undefined;
-    const budgetlessCustom = campaign && mode === "custom" && !campaign.budget;
-    // Pending previews saved before budgetless Custom approval still have the old budget copy.
-    const facts = budgetlessCustom
+    const budgetless = campaign && !campaign.budget;
+    // Pending previews saved before budgetless approval still have the old budget copy.
+    const facts = budgetless
       ? campaign.facts.map(fact => fact.label === "Campaign Budget" ? { ...fact, value: "No campaign budget applies." } : fact)
       : campaign?.facts ?? (automation ? [
         { label: "Name", value: automation.snapshot.spec.name },
@@ -431,12 +432,13 @@ export class AssistantOwnerConfirmations {
       threadId: row.thread_id,
       operation: row.operation,
       title: ownerConfirmationTitle(row.operation),
-      summary: budgetlessCustom ? "Starts an independent Orchestrator campaign with the settings and authority shown here."
+      summary: budgetless ? "Starts an independent Orchestrator campaign with the settings and authority shown here."
         : ownerConfirmationSummary(row.operation),
       target: { kind: target.kind, id: target.id, label: row.target_label },
       impact: facts ?? impactLines(row.impact_json === null ? undefined : JSON.parse(row.impact_json)),
       arguments: campaign ? [{ label: "First Message", value: String(args.prompt) }] : automation ? [] : argumentLines(args),
-      ...(campaign ? { campaign: { digest: (JSON.parse(row.binding_json) as OwnerConfirmationBinding).targetDigest, budget: campaign.budget, mode } } : {}),
+      ...(campaign ? { campaign: { digest: (JSON.parse(row.binding_json) as OwnerConfirmationBinding).targetDigest, budget: campaign.budget, mode,
+        ...(campaign.blockingReason ? { blockingReason: campaign.blockingReason } : {}) } } : {}),
       ...(automation ? { automation } : {}),
       status: row.status,
       createdAt: row.created_at,
@@ -498,8 +500,8 @@ export class AssistantOwnerConfirmationService {
       if (approval?.kind !== "campaign" || !current.campaign || current.campaign.digest !== approval.digest) {
         throw new AssistantOwnerConfirmationRefusal("Review the current campaign settings before approving this launch.", 409);
       }
-      if (current.campaign.mode !== "custom" && !current.campaign.budget) {
-        throw new AssistantOwnerConfirmationRefusal("Set a campaign budget before approving this launch.", 409);
+      if (current.status === "pending" && current.campaign.blockingReason) {
+        throw new AssistantOwnerConfirmationRefusal(current.campaign.blockingReason, 409);
       }
     } else if (current.operation === ASSISTANT_AUTOMATION_PROPOSE || current.automation) {
       if (approval?.kind !== "automation" || !current.automation || current.automation.digest !== approval.digest) {

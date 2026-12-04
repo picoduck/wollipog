@@ -3,6 +3,7 @@ import { CAMPAIGN_LAUNCH_INSPECTION_ERRORS, CONTROLLED_REVIEW_PROFILE, DEFAULT_O
   type CampaignLaunchInspectionFailure, type FullControlLaunchRequest, type OrchestratorCampaignPolicy, type RunnerView } from "@wollipog/protocol";
 import { execFileSync } from "node:child_process";
 import { campaignLaunchPreflight, fullControlRootPlacementRefusal } from "../../control-plane/src/campaign-launch-admission.js";
+import { expectPageNoHorizontalOverflow, expectTextContrast } from "./layout-invariants.js";
 
 const sourceHead = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim();
 const captures = `test-results/full-control-source-fixture-${sourceHead}`;
@@ -14,7 +15,7 @@ const themes = ["dark", "light"];
  * without the controlled reviewer, or provider isolation with the audited reviewer profile, and
  * whether its origin verified. Enabling an existing campaign uses its own Human-established scope. */
 function serverPreflight(launch: FullControlLaunchRequest, runnerReady: boolean, existingCampaign = false, storedChildren = 3, verified = true,
-  failure: CampaignLaunchInspectionFailure = "not_repository") {
+  failure: CampaignLaunchInspectionFailure = "not_repository", childCostError?: string) {
   const runner = { runnerId: "runner-1", connectedAt: 1, protocolVersion: PROTOCOL_VERSION, agents: [], workspaces: [],
     runtime: { dataDir: "/fixture", worktreeRoot: "/fixture/worktrees", maxConcurrentSessions: 4, campaignLaunchInspection: { version: 3 },
       executionIsolation: runnerReady ? { mode: "provider", network: "inherit" } : { mode: "bwrap", network: "deny" },
@@ -37,7 +38,8 @@ function serverPreflight(launch: FullControlLaunchRequest, runnerReady: boolean,
       : { inspection: verified ? { type: "campaign_launch_inspection_result" as const, requestId: "fixture", workspaceId: launch.workspaceId, ok: true,
         repository: "example/full-control-fixture", issueNumbers, digest: "d".repeat(64) }
         : { type: "campaign_launch_inspection_result" as const, requestId: "fixture", workspaceId: launch.workspaceId, ok: false, failure } }),
-    accountingError: () => null, dailyLimit: false, invalidPolicyIds: [], imageReview: { effectiveOwner: "orchestrator" }, humanRequiredRules: false,
+    accountingError: () => null, ...(childCostError ? { childCostAccountingError: () => childCostError } : {}),
+    dailyLimit: false, invalidPolicyIds: [], imageReview: { effectiveOwner: "orchestrator" }, humanRequiredRules: false,
     pacedVideoPeer: false, disclosuresAvailable: true, savedBudget: null }).preflight;
 }
 
@@ -157,6 +159,45 @@ async function expectNoFullControlForm(page: Page) {
 }
 
 const FULL_CONTROL_LINE = "The Orchestrator runs this campaign end to end.";
+
+for (const theme of themes) {
+  for (const viewport of [{ width: 1100, height: 800 }, { width: 390, height: 844 }]) {
+    const key = `${viewport.width}x${viewport.height}-${theme}`;
+    test(`New Session preflight blocks incompatible child costs at ${key}`, async ({ page }) => {
+      await page.setViewportSize(viewport);
+      const budget = { costUsd: 25, toolCalls: 200 };
+      const reason = "Google Antigravity cannot run under a cost allowance because its ACP usage cannot be reliably priced.";
+      await routeSettings(page, [], { campaignBudget: budget });
+      let admissions = 0;
+      await page.route("**/api/full-control-campaigns/preflight", async (route) => {
+        const launch = route.request().postDataJSON() as FullControlLaunchRequest;
+        await route.fulfill({ json: { preflight: serverPreflight({ ...launch, overrides: { ...launch.overrides, budget } },
+          true, false, 3, true, "not_repository", reason) } });
+      });
+      await page.route("**/api/full-control-campaigns", async (route) => {
+        admissions++;
+        await route.fulfill({ status: 201, json: { id: "never" } });
+      });
+      await page.goto(`/new-session-choices-e2e.html?defaults=orchestrator&openedView=1&theme=${theme}`);
+      await openSessionOptions(page);
+      await editSessionPolicy(page, "Decisions", (policy) =>
+        policy.getByRole("radiogroup", { name: "Orchestrator Control" }).getByRole("radio", { name: "Full Control", exact: true }).click());
+      const start = page.getByRole("button", { name: "Create Session", exact: true });
+      const dir = process.env.ASSISTANT_CAMPAIGN_EVIDENCE_DIR;
+      if (dir) await shoot(page, page.getByText("Name Issues in Your First Message", { exact: true }), `${dir}/before-preflight-${key}-conflict.png`);
+      await start.click();
+      const alert = page.getByRole("alert").filter({ hasText: "Couldn't Start the Session" });
+      await expect(alert.getByText(reason, { exact: true })).toBeVisible();
+      await alert.scrollIntoViewIfNeeded();
+      await expect(alert.getByText(reason, { exact: true })).toBeInViewport({ ratio: 1 });
+      await expect(start).toBeInViewport({ ratio: 1 });
+      await expectPageNoHorizontalOverflow(page);
+      await expectTextContrast(alert);
+      expect(admissions).toBe(0);
+      if (dir) await shoot(page, alert, `${dir}/after-preflight-${key}-conflict.png`);
+    });
+  }
+}
 
 for (const viewport of viewports) {
   for (const theme of themes) {
