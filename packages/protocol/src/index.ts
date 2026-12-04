@@ -2424,6 +2424,10 @@ export interface OrchestratorCampaignPolicy extends OrchestratorDefaults {
   /** Set only when `issueNumbers` came from the authenticated Human's own launch request at
    * creation. A restart backfill, a child or a transcript never sets it (#2940). */
   issueNumbersSource?: "human_launch_request";
+  /** The verified launch repository that `issueNumbers` were granted in when no `issueScope` exists
+   * (#5084). Server-owned and lower-cased; binds seed-granted numbers so a later checkout-origin
+   * change cannot rebind them to another repository. */
+  issueNumbersRepository?: string;
   /** A Full Control boundary whose objective and issue scope come from its owner's first message
    * (#2940). `pending` until that message arrives, `delivering` (durably fenced) while it is being
    * delivered, then `established`, keeping the digest of the exact message. Server-owned: never

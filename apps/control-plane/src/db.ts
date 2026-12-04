@@ -18516,7 +18516,7 @@ export class ControlPlaneDb {
    * a recorded transcript message is never marked. */
   settleCampaignIssueScopeSeed(id: string, messageDigest: string,
     next: { state: "seeded"; epic: number; occurrenceId?: string }
-      | { state: "none"; occurrenceId?: string; grant?: { issueNumbers: readonly number[]; launchRequest: boolean } }
+      | { state: "none"; occurrenceId?: string; grant?: { issueNumbers: readonly number[]; launchRequest: boolean; repository?: string } }
       | { state: "owner"; occurrenceId?: string }, now: number,
     from: "pending" | "owner" = "pending"): boolean {
     const policy = this.sessionOrchestratorPolicy(id);
@@ -18524,12 +18524,15 @@ export class ControlPlaneDb {
     const grant = next.state === "none" ? next.grant : undefined;
     if (grant && (from !== "pending" || policy.control?.mode === "full_control" || policy.issueNumbers?.length ||
         grant.issueNumbers.length < 1 || grant.issueNumbers.length > 100 || new Set(grant.issueNumbers).size !== grant.issueNumbers.length ||
-        grant.issueNumbers.some((n) => !Number.isSafeInteger(n) || n < 1))) return false;
+        grant.issueNumbers.some((n) => !Number.isSafeInteger(n) || n < 1) ||
+        (grant.repository !== undefined && !campaignRepositoryLocation(grant.repository)))) return false;
     const previous = JSON.stringify(policy);
     policy.issueScopeSeed = { state: next.state, messageDigest, ...(next.occurrenceId ? { occurrenceId: next.occurrenceId } : {}) };
     if (next.state === "seeded") policy.issueScopeProposalEpic = next.epic;
     if (grant) {
       policy.issueNumbers = [...grant.issueNumbers];
+      if (grant.repository !== undefined) policy.issueNumbersRepository = grant.repository.toLowerCase();
+      else delete policy.issueNumbersRepository;
       if (grant.launchRequest) policy.issueNumbersSource = "human_launch_request";
       else delete policy.issueNumbersSource;
     }
@@ -36398,6 +36401,10 @@ function orchestratorCampaignPolicyFromJson(raw: string | null): OrchestratorCam
         /^first_message_[a-f0-9-]{36}$/.test(first.deliveryId) && limits(first.derivedLimits) && context(first.contextIssueNumbers) ||
       first.state === "established" && digest(first.messageDigest) && Number.isSafeInteger(first.establishedAt) && context(first.contextIssueNumbers)))) return null;
   if (value.issueNumbersSource !== undefined && value.issueNumbersSource !== "human_launch_request") return null;
+  if (value.issueNumbersRepository !== undefined) {
+    if (typeof value.issueNumbersRepository !== "string" || !campaignRepositoryLocation(value.issueNumbersRepository)) return null;
+    value.issueNumbersRepository = value.issueNumbersRepository.toLowerCase();
+  }
   // Informational only (#4117): a malformed list is dropped instead of discarding the policy.
   // Each item stands alone (#4319 follow-on C): a malformed one no longer drops the rest, with any
   // refusal they hold that the durable record hasn't copied yet. A malformed item that still names a

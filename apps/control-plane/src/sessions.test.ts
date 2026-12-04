@@ -137,7 +137,7 @@ async function proposeSeedEpic(svc: SessionsService, db: ControlPlaneDb, hub: Fa
  * runtime and runner handler restored.
  */
 async function createWithIssueListReading<T extends { ok: boolean; data?: { id: string } }>(
-  svc: SessionsService, db: ControlPlaneDb, hub: FakeHub, numbers: number[], create: () => T): Promise<T> {
+  svc: SessionsService, db: ControlPlaneDb, hub: FakeHub, numbers: number[], create: () => T, repository = "team/repo"): Promise<T> {
   const internals = svc as unknown as { decisionRuntime: DecisionRuntime };
   const previousRuntime = internals.decisionRuntime;
   const previousHandler = hub.requestHandler;
@@ -147,8 +147,8 @@ async function createWithIssueListReading<T extends { ok: boolean; data?: { id: 
   hub.requestHandler = (message) => {
     if (message.type === "campaign_issue_scope" && message.operation === "inspect") {
       const issues = message.issues ?? [];
-      return { type: "campaign_issue_scope_result", requestId: message.requestId, sessionId: message.sessionId, ok: true, repository: "team/repo",
-        candidates: issues.map((number) => ({ issue: { repository: "team/repo", number }, title: `Issue ${number}`, source: "member_checklist" as const })),
+      return { type: "campaign_issue_scope_result", requestId: message.requestId, sessionId: message.sessionId, ok: true, repository,
+        candidates: issues.map((number) => ({ issue: { repository, number }, title: `Issue ${number}`, source: "member_checklist" as const })),
         ...(message.facts ? { issueFacts: issues.map((number) => ({ number, kind: "issue" as const, state: "open" as const, labels: [], assignees: [],
           title: `Issue ${number}`, bodyExcerpt: "" })) } : {}) };
     }
@@ -166,8 +166,8 @@ async function createWithIssueListReading<T extends { ok: boolean; data?: { id: 
       const prompt = hub.sentOfType("start_session").filter((message) => message.spec.sessionId === id).at(-1)?.initialPrompt;
       if (db.initialUserMessageText(id) === null && prompt) db.appendEvent(id, { kind: "user_message", text: prompt }, Date.now());
       await svc.proposeCampaignSeedScope(id, { requestId: `seed-${id}`, expectedRevision: 0, removals: [],
-        additions: numbers.map((number) => ({ repository: "team/repo", number })), explanation: "The issues the message names.",
-        proposal: { issues: numbers.map((number) => ({ repository: "team/repo", number, origin: "owner_named" as const, rationale: "Named." })),
+        additions: numbers.map((number) => ({ repository, number })), explanation: "The issues the message names.",
+        proposal: { issues: numbers.map((number) => ({ repository, number, origin: "owner_named" as const, rationale: "Named." })),
           requestedCount: null, constraints: [], withheldOperations: [] } });
     }
     return created;
@@ -1819,7 +1819,7 @@ async function stopAndArchiveCampaignFixture(completion: "retain" | "stop_and_ar
       },
     },
     validateOrchestratorDefaults: () => null,
-  }));
+  }), "picoduck/wollipog");
   assert.ok(created.ok && created.data, created.error);
   assert.deepEqual(db.getSession(created.data.id)!.orchestratorPolicy!.issueNumbers, [1440], "the reading granted the named issue");
   const parent = db.getSession(created.data.id)!;
@@ -31791,21 +31791,22 @@ test("Custom campaign with seed-granted issue numbers accepts explicit launch re
     const policy = db.getSession(id)!.orchestratorPolicy!;
     assert.deepEqual(policy.issueNumbers, [5084]);
     assert.equal(policy.issueNumbersSource, "human_launch_request");
+    assert.equal(policy.issueNumbersRepository, "team/repo");
     assert.equal(policy.issueScope, undefined);
     assert.equal(policy.repositories, undefined);
     assert.equal(policy.control, undefined);
 
-    const closureInspects: number[] = [];
-    let inspectedRepository = "team/repo";
+    const commands: string[] = [];
+    let checkoutOrigin = "team/repo";
     hub.requestHandler = (message) => {
+      commands.push(message.type);
       if (message.type === "campaign_issue_scope" && message.operation === "inspect") {
-        return { type: "campaign_issue_scope_result", requestId: message.requestId, sessionId: message.sessionId, ok: true, repository: "team/repo" };
+        return { type: "campaign_issue_scope_result", requestId: message.requestId, sessionId: message.sessionId, ok: true, repository: checkoutOrigin };
       }
       if (message.type === "github_issue_closure" && message.operation === "inspect") {
-        closureInspects.push(message.issue);
         return { type: "github_issue_closure_result", requestId: message.requestId, sessionId: id, ok: true,
-          inspection: { repository: inspectedRepository, issue: message.issue, title: "Bug #5084",
-            url: `https://github.com/${inspectedRepository}/issues/${message.issue}`,
+          inspection: { repository: checkoutOrigin, issue: message.issue, title: "Bug #5084",
+            url: `https://github.com/${checkoutOrigin}/issues/${message.issue}`,
             state: "OPEN", forgeDigest: "a".repeat(64), openPullRequests: [] } };
       }
       throw new Error(`unexpected fixture command: ${message.type}`);
@@ -31816,18 +31817,21 @@ test("Custom campaign with seed-granted issue numbers accepts explicit launch re
     assert.equal(scope.data.repository, "team/repo");
     assert.deepEqual(scope.data.repositories, [{ repository: "team/repo", issueNumbers: [5084], state: "verified" }]);
 
+    commands.length = 0;
     const base = { issue: 5084, reason: "completed" as const, explanation: "Delivered and verified", evidence: ["Merged PR"] };
     const implicit = await svc.requestGithubIssueClosure(id, { ...base, requestId: "closure-implicit" });
     assert.ok(implicit.ok && implicit.data?.decision, implicit.error);
     const explicit = await svc.requestGithubIssueClosure(id, { ...base, requestId: "closure-explicit", repository: "Team/Repo" });
     assert.ok(explicit.ok && explicit.data?.decision, explicit.error);
+    assert.deepEqual(commands, ["github_issue_closure", "github_issue_closure"],
+      "explicit launch-repository closure uses the stored seed repository with one runner RPC");
     assert.equal(explicit.data.decision.resourceKey, implicit.data.decision.resourceKey);
     assert.equal(explicit.data.decision.resourceDigest, implicit.data.decision.resourceDigest);
     assert.deepEqual(explicit.data.decision.resourceSnapshot, implicit.data.decision.resourceSnapshot);
     assert.equal(explicit.data.decision.authority, implicit.data.decision.authority);
     assert.equal(explicit.data.decision.status, implicit.data.decision.status);
 
-    const inspectsBeforeRefusals = closureInspects.length;
+    const commandsBeforeRefusals = commands.length;
     const foreign = await svc.requestGithubIssueClosure(id, { ...base, requestId: "closure-foreign", repository: "other/repo" });
     assert.equal(foreign.ok, false);
     assert.equal(foreign.status, 409);
@@ -31837,13 +31841,29 @@ test("Custom campaign with seed-granted issue numbers accepts explicit launch re
     assert.equal(outOfScope.ok, false);
     assert.equal(outOfScope.status, 403);
     assert.equal(outOfScope.errorDetails?.code, "campaign_issue_outside_scope");
-    assert.equal(closureInspects.length, inspectsBeforeRefusals, "refusals do not inspect the issue for closure");
+    assert.equal(commands.length, commandsBeforeRefusals, "refusals dispatch no runner RPCs");
 
-    inspectedRepository = "other/repo";
-    const drifted = await svc.requestGithubIssueClosure(id, { ...base, requestId: "closure-drifted", repository: "team/repo" });
-    assert.equal(drifted.ok, false);
-    assert.equal(drifted.status, 409);
-    assert.match(drifted.error!, /repository changed/);
+    // If the checkout origin changes after the seed grant, bare seed-granted numbers cannot be
+    // rebound to the new origin, and closure against the drifted checkout is refused.
+    checkoutOrigin = "other/repo";
+    const decisionsBeforeDrift = db.unconsumedWorkflowDecisionsForSession(id).length;
+    const rebound = await svc.requestGithubIssueClosure(id, { ...base, requestId: "closure-rebound", repository: "other/repo" });
+    assert.equal(rebound.ok, false);
+    assert.equal(rebound.status, 409);
+    assert.deepEqual(rebound.errorDetails, { code: "repository_outside_boundary", repository: "other/repo" });
+    assert.equal(commands.length, commandsBeforeRefusals, "rebind attempt is refused before any runner call");
+
+    const driftedExplicit = await svc.requestGithubIssueClosure(id, { ...base, requestId: "closure-drifted-explicit", repository: "team/repo" });
+    assert.equal(driftedExplicit.ok, false);
+    assert.equal(driftedExplicit.status, 409);
+    assert.match(driftedExplicit.error!, /repository changed/);
+
+    const driftedImplicit = await svc.requestGithubIssueClosure(id, { ...base, requestId: "closure-drifted-implicit" });
+    assert.equal(driftedImplicit.ok, false);
+    assert.equal(driftedImplicit.status, 409);
+    assert.match(driftedImplicit.error!, /repository changed/);
+    assert.equal(db.unconsumedWorkflowDecisionsForSession(id).length, decisionsBeforeDrift,
+      "no closure decision is stored after checkout origin drift");
   } finally { db.close(); }
 });
 
@@ -31861,49 +31881,36 @@ test("issue closure with explicit repository refuses clearly when a campaign's l
     assert.ok(created.ok && created.data, created.error);
     const id = created.data.id;
     db.updateSessionStatus(id, "running", Date.now());
+    // Simulate a legacy or pre-upgrade campaign that recorded bare issueNumbers without any repository.
+    const legacyPolicy = db.getSession(id)!.orchestratorPolicy!;
+    delete legacyPolicy.issueNumbersRepository;
+    db.raw().prepare("UPDATE sessions SET orchestrator_policy=? WHERE id=?").run(JSON.stringify(legacyPolicy), id);
 
-    const request = (requestId: string) => ({ requestId, issue: 5084, repository: "team/repo",
-      reason: "completed" as const, explanation: "Delivered", evidence: ["Merged PR"] });
-
-    // Offline runner: cannot verify the campaign's launch repository.
-    hub.online = false;
     let runnerCalls = 0;
-    hub.requestHandler = () => { runnerCalls += 1; throw new Error("offline runner must not be queried"); };
-    const offline = await svc.requestGithubIssueClosure(id, request("unknown-offline"));
-    assert.equal(offline.ok, false);
-    assert.equal(offline.status, 409);
-    assert.equal(offline.errorDetails?.code, "launch_repository_unknown");
-    assert.match(offline.error!, /launch repository/i);
-    assert.doesNotMatch(offline.error!, /request_campaign_repository_addition/);
-    assert.equal(runnerCalls, 0);
-
-    // Online runner that fails to read its checkout repository.
-    hub.online = true;
     hub.requestHandler = (message) => {
       runnerCalls += 1;
-      if (message.type === "campaign_issue_scope" && message.operation === "inspect") {
-        return { type: "campaign_issue_scope_result", requestId: message.requestId, sessionId: message.sessionId, ok: false, error: "not a git repository" };
+      if (message.type === "github_issue_closure" && message.operation === "inspect") {
+        return { type: "github_issue_closure_result", requestId: message.requestId, sessionId: id, ok: true,
+          inspection: { repository: "team/repo", issue: message.issue, title: "Bug #5084",
+            url: `https://github.com/team/repo/issues/${message.issue}`,
+            state: "OPEN", forgeDigest: "a".repeat(64), openPullRequests: [] } };
       }
       throw new Error(`unexpected fixture command: ${message.type}`);
     };
-    const unreadable = await svc.requestGithubIssueClosure(id, request("unknown-unreadable"));
-    assert.equal(unreadable.ok, false);
-    assert.equal(unreadable.status, 409);
-    assert.equal(unreadable.errorDetails?.code, "launch_repository_unknown");
-    assert.match(unreadable.error!, /launch repository/i);
-    assert.doesNotMatch(unreadable.error!, /request_campaign_repository_addition/);
-    assert.equal(runnerCalls, 1);
 
-    // Runner too old to inspect campaign repository.
-    db.registerRunner(meta, Date.now(), 207);
-    const callsBeforeOld = runnerCalls;
-    const oldRunner = await svc.requestGithubIssueClosure(id, request("unknown-old-runner"));
-    assert.equal(oldRunner.ok, false);
-    assert.equal(oldRunner.status, 409);
-    assert.equal(oldRunner.errorDetails?.code, "launch_repository_unknown");
-    assert.match(oldRunner.error!, /launch repository/i);
-    assert.doesNotMatch(oldRunner.error!, /request_campaign_repository_addition/);
-    assert.equal(runnerCalls, callsBeforeOld);
+    const explicit = await svc.requestGithubIssueClosure(id, { requestId: "unknown-explicit", issue: 5084, repository: "team/repo",
+      reason: "completed", explanation: "Delivered", evidence: ["Merged PR"] });
+    assert.equal(explicit.ok, false);
+    assert.equal(explicit.status, 409);
+    assert.deepEqual(explicit.errorDetails, { code: "launch_repository_unknown", repository: "team/repo" });
+    assert.match(explicit.error!, /launch repository is unknown/i);
+    assert.doesNotMatch(explicit.error!, /request_campaign_repository_addition/);
+    assert.equal(runnerCalls, 0, "unknown launch repository refuses without trusting live checkout origin");
+
+    const implicit = await svc.requestGithubIssueClosure(id, { requestId: "unknown-implicit", issue: 5084,
+      reason: "completed", explanation: "Delivered", evidence: ["Merged PR"] });
+    assert.ok(implicit.ok && implicit.data?.decision, implicit.error);
+    assert.equal(runnerCalls, 1);
   } finally { db.close(); }
 });
 
@@ -31922,6 +31929,7 @@ test("Custom campaign with recorded repositories and seed-granted issue numbers 
     const id = created.data.id;
     db.updateSessionStatus(id, "running", Date.now());
     const storedPolicy = db.getSession(id)!.orchestratorPolicy!;
+    delete storedPolicy.issueNumbersRepository;
     storedPolicy.repositories = [
       { repository: "team/repo", locationIds: ["loc_launch"] },
       { repository: "other/repo", locationIds: ["loc_other"] },
