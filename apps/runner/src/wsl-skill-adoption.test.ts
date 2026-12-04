@@ -14,7 +14,7 @@ import {
 } from "./skill-adoption-recovery.js";
 import { MachineSkillSnapshots } from "./skill-snapshots.js";
 import { cacheSkillSyncEntry, skillsStoreRoot } from "./skills.js";
-import { adoptWslSkill, type WslAdoptionEnvironment } from "./wsl-skill-adoption.js";
+import { adoptWslSkill, type WslAdoptionEnvironment, type WslRecoveryDiagnostic } from "./wsl-skill-adoption.js";
 import { reconcileWslSkills, type WslRun } from "./wsl-skills.js";
 
 // The in-distro helper is Linux Python. Linux CI runs it directly against a temporary HOME; the
@@ -364,6 +364,48 @@ test("a WSL distro that cannot be inspected makes the list incomplete and blocks
     }
     assert.equal(fs.readlinkSync(f.source), f.target, "nothing was restored");
   });
+
+for (const scenario of ["bootstrap", "translation", "execution", "json", "schema", "truncated", "complete"] as const) {
+  test(`WSL recovery diagnostics characterize ${scenario} without exposing helper data`, local, async (t) => {
+    const f = fixture(t);
+    const logs: string[] = [];
+    t.mock.method(console, "warn", (line: string) => logs.push(line));
+    const observed: WslRecoveryDiagnostic[] = [];
+    const privateText = "/private/home/skill-content";
+    const run: WslRun = async (_context, command, args) => {
+      if (args[0] === "-c") {
+        if (scenario === "bootstrap") throw new Error(privateText);
+        return { stdout: "/private/helper.py", stderr: "" };
+      }
+      if (command === "wslpath") {
+        if (scenario === "translation") throw new Error(privateText);
+        return { stdout: "/private/store", stderr: "" };
+      }
+      if (scenario === "execution") throw Object.assign(new Error(privateText), { stdout: privateText });
+      return { stdout: scenario === "json" ? privateText : scenario === "schema" ? "{}" :
+        JSON.stringify({ parentIdentity: "1:2", journals: [], truncated: scenario === "truncated" }), stderr: privateText };
+    };
+    const listed = await listSkillAdoptionRecoveryWithWsl(join(f.root, "native"), f.dataDir, agents, [], {
+      ownerHash, dataDir: f.dataDir, run, onRecoveryDiagnostic: diagnostic => observed.push(diagnostic),
+    });
+    assert.deepEqual(listed, { operations: [], truncated: scenario !== "complete" });
+    const reason = scenario === "bootstrap" || scenario === "translation" ? "helper_preparation_failed"
+      : scenario === "execution" ? "helper_execution_failed"
+        : scenario === "truncated" ? "scan_truncated" : "invalid_response";
+    // Both WSL harness scopes are inspected. Success is silent; incomplete scopes each record why.
+    const expected = scenario === "complete" ? [] : Array.from({ length: 2 }, () => ({
+      reason, inspectionFailed: scenario !== "truncated",
+    }));
+    assert.deepEqual(observed.map(({ inspectionId, ...diagnostic }) => {
+      assert.match(inspectionId, /^[0-9a-f-]{36}$/u);
+      return diagnostic;
+    }), expected);
+    assert.deepEqual(logs.map(line => JSON.parse(line)), observed.map(diagnostic => ({
+      event: "wsl_skill_recovery_inspection", ...diagnostic,
+    })));
+    assert.equal(logs.join("").includes(privateText), false);
+  });
+}
 
 test("an unreadable WSL harness directory, journal, or intent record fails inspection instead of looking empty",
   { skip: local.skip || process.getuid?.() === 0 }, async (t) => {

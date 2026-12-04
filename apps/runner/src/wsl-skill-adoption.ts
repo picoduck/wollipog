@@ -21,6 +21,21 @@ export interface WslAdoptionEnvironment {
   run?: WslRun;
   /** Test seam; production translates the canonical native store with wslpath. */
   storeRoot?: (distro: string) => Promise<string>;
+  /** Optional local observer; receives fixed categories, never helper output. */
+  onRecoveryDiagnostic?: (diagnostic: WslRecoveryDiagnostic) => void;
+}
+
+export interface WslRecoveryDiagnostic {
+  inspectionId: string;
+  reason: "helper_preparation_failed" | "helper_execution_failed" | "invalid_response" | "scan_truncated";
+  inspectionFailed: boolean;
+}
+
+/** Never log helper output, distro names, skill content or filesystem paths. Observation must
+ * not change inspection results or turn an incomplete scan into an empty success. */
+function reportRecoveryDiagnostic(environment: WslAdoptionEnvironment, diagnostic: WslRecoveryDiagnostic): void {
+  console.warn(JSON.stringify({ event: "wsl_skill_recovery_inspection", ...diagnostic }));
+  try { environment.onRecoveryDiagnostic?.(diagnostic); } catch { /* observation only */ }
 }
 
 /** Harness directories an agent in this distro reads; `.agents/skills` is always canonical. */
@@ -120,11 +135,22 @@ export async function adoptWslSkill(options: WslAdoptionOptions): Promise<SkillA
 
 export async function inspectWslSkillRecovery(environment: WslAdoptionEnvironment, distro: string,
   sourceDirectory: string, operationId?: string): Promise<RecoveryDirectoryFacts> {
-  const prepared = await helper(environment, distro);
-  const run = await prepared.call({ operation: "inspect", localSourceDirectory: sourceDirectory,
-    ...(operationId ? { operationId } : {}) });
-  if (!run.succeeded) throw new Error("WSL recovery inspection failed");
-  return parseRecoveryInspection(JSON.parse(run.stdout));
+  const inspectionId = randomUUID();
+  let reason: WslRecoveryDiagnostic["reason"] = "helper_preparation_failed";
+  try {
+    const prepared = await helper(environment, distro);
+    reason = "helper_execution_failed";
+    const run = await prepared.call({ operation: "inspect", localSourceDirectory: sourceDirectory,
+      ...(operationId ? { operationId } : {}) });
+    if (!run.succeeded) throw new Error("WSL recovery inspection failed");
+    reason = "invalid_response";
+    const facts = parseRecoveryInspection(JSON.parse(run.stdout));
+    if (facts.truncated) reportRecoveryDiagnostic(environment, { inspectionId, reason: "scan_truncated", inspectionFailed: false });
+    return facts;
+  } catch {
+    reportRecoveryDiagnostic(environment, { inspectionId, reason, inspectionFailed: true });
+    throw new Error(`WSL recovery inspection failed (${reason})`);
+  }
 }
 
 export async function restoreWslSkillRecovery(environment: WslAdoptionEnvironment, distro: string, request: {

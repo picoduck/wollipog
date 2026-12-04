@@ -10,7 +10,7 @@ import { skillVersionDigest } from "@wollipog/protocol/skills-digest";
 import { listSkillAdoptionRecoveryWithWsl, restoreSkillAdoptionRecoveryWithWsl } from "./skill-adoption-recovery.js";
 import { cacheSkillSyncEntry, skillsStoreRoot } from "./skills.js";
 import { listWindowsSkillCandidates, readWindowsSkillCandidate } from "./windows-skill-snapshots.js";
-import { adoptWslSkill } from "./wsl-skill-adoption.js";
+import { adoptWslSkill, type WslRecoveryDiagnostic } from "./wsl-skill-adoption.js";
 import { resolveWslHomeUnc } from "./wsl-skill-snapshots.js";
 import { reconcileWslSkills } from "./wsl-skills.js";
 
@@ -135,7 +135,9 @@ test("the Windows runner adopts and restores a WSL skill inside the distro", { s
     "set -euC",
     "printf '%s\\n' '---' \"name: $1\" '---' 'Adopted inside WSL' > \"$HOME/.codex/skills/$1/SKILL.md\"",
   ].join("; "), "sh", name]);
-  const environment = { ownerHash: "d".repeat(64), dataDir: root };
+  const inspectionDiagnostics: WslRecoveryDiagnostic[] = [];
+  const environment = { ownerHash: "d".repeat(64), dataDir: root,
+    onRecoveryDiagnostic: (diagnostic: WslRecoveryDiagnostic) => inspectionDiagnostics.push(diagnostic) };
   const candidate: MachineSkillCandidate = { id: "real-wsl", name, sourceDirectory: ".codex/skills",
     generation: "a".repeat(64), context: { kind: "wsl", distro: distro! } };
   const adopted = await adoptWslSkill({ ...environment, agents: [agent], candidate, digest,
@@ -150,7 +152,12 @@ test("the Windows runner adopts and restores a WSL skill inside the distro", { s
 
   const listed = await listSkillAdoptionRecoveryWithWsl(nativeHome, root, [agent], [], environment);
   const operation = listed.operations.find((entry) => entry.operationId === adopted.operationId);
-  assert.deepEqual([operation?.state, operation?.context], ["managed_linked", { kind: "wsl", distro }]);
+  // The full listing contains skill names and paths; report only IDs, states and categories.
+  const listingDiagnostic = JSON.stringify({ truncated: listed.truncated,
+    inspectionFailed: inspectionDiagnostics.some((entry) => entry.inspectionFailed),
+    inspectionDiagnostics, operations: listed.operations.map(({ operationId, state }) => ({ operationId, state })) });
+  assert.equal(listed.truncated, false, listingDiagnostic);
+  assert.deepEqual([operation?.state, operation?.context], ["managed_linked", { kind: "wsl", distro }], listingDiagnostic);
   const restored = await restoreSkillAdoptionRecoveryWithWsl({ home: nativeHome, dataDir: root, agents: [agent],
     operationId: adopted.operationId, acquireProviderHomeLease: () => assert.fail("WSL leases in-distro") }, environment);
   assert.equal(restored.status, "restored", JSON.stringify(restored));
