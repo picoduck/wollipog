@@ -1,13 +1,17 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, copyFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { PROTOCOL_VERSION, type StartSessionMessage } from "@wollipog/protocol";
 import { transportRunnerEnvironment, waitForTransportRunnerProbe } from "./fixtures/transport-runner-environment.js";
 import { startFakeControlPlane, withTimeout } from "./fixtures/fake-control-plane.js";
+import { agentControlFifoRelayBase, sweepAgentControlFifoRelays } from "./agent-control-fifo-relay.js";
+import { acquireRunnerDataDirLease } from "./runner-data-dir.js";
+import { SessionStore } from "./session-store.js";
 const REPO_ROOT = resolve(fileURLToPath(new URL("../../..", import.meta.url)));
 
 async function stopChild(child: ChildProcess): Promise<void> {
@@ -137,3 +141,125 @@ test(
     assert.doesNotMatch(output, /control plane heartbeat unanswered/, output);
   },
 );
+
+test("an accepted Orchestrator relaunch waits for registration after a disconnect", {
+  timeout: 45_000,
+}, async (t) => {
+  const registrations = new Set<number>();
+  let credentialConnection: number | undefined;
+  const cp = await startFakeControlPlane({
+    manualRegistration: true,
+    pongAfterPingCount: 1,
+    onMessage: (socket, message, connection) => {
+      if (message.type === "register") registrations.add(connection);
+      if (message.type === "runner_processing_barrier") {
+        socket.send(JSON.stringify({ type: "runner_processing_ack", barrierId: message.barrierId }));
+      }
+      if (message.type === "agent_control_credential" && message.sessionId === "relaunch") {
+        credentialConnection = connection;
+      }
+    },
+  });
+  const temp = mkdtempSync(join(tmpdir(), "wollipog-relaunch-registration-"));
+  const dataDir = join(temp, "runner-data");
+  const runnerId = "relaunch-registration";
+  const controlPlaneUrl = `ws://127.0.0.1:${cp.port}/runner`;
+  const gate = join(temp, "continue-launch");
+  const preload = join(temp, "pause-launch.mjs");
+  const config = join(temp, "runner.json");
+  const fixture = fileURLToPath(new URL("./drivers/fixtures/fake-claude-code-question.mjs", import.meta.url));
+  const command = join(temp, process.platform === "win32" ? "claude.cmd" : "claude");
+  if (process.platform === "win32") {
+    writeFileSync(command, `@"${process.execPath}" "${fixture}" %*\r\n`);
+  } else {
+    copyFileSync(fixture, command);
+    chmodSync(command, 0o755);
+  }
+  const agent = {
+    id: "fixture-claude",
+    name: "Fixture Claude",
+    command,
+    args: [],
+    driver: "claude-code" as const,
+    context: { kind: "native" as const },
+    env: { WOLLIPOG_FAKE_CLAUDE_RECEIPT: join(temp, "receipt") },
+  };
+  writeFileSync(config, JSON.stringify({
+    runnerId, controlPlaneUrl, dataDir, token: "fixture-runner",
+    agents: [agent],
+    workspaces: [{ id: "fixture", name: "Fixture", path: temp }],
+  }));
+  const relaunch: StartSessionMessage = {
+    type: "start_session",
+    spec: {
+      sessionId: "relaunch", agentId: agent.id, workspaceId: "fixture", workspacePath: temp,
+      command: agent.command, args: agent.args, driver: agent.driver, context: agent.context,
+      env: {}, useWorktree: false, config: { permissionMode: "default" },
+      orchestrator: { strictProjectIsolation: false, integrationIsolation: false },
+    },
+  };
+  acquireRunnerDataDirLease(dataDir, { runnerId, controlPlaneUrl, controlPlaneInstanceId: cp.instanceId }).release();
+  new SessionStore(join(dataDir, "sessions")).create({
+    ...relaunch.spec, driver: agent.driver, context: agent.context, config: relaunch.spec.config!,
+    repoPath: temp, worktreePath: null, agentSessionId: null, status: "stopped", title: "Relaunch",
+    tokensIn: 0, tokensOut: 0, costUsd: 0, preview: null, pendingApproval: null, seq: 0, createdAt: 1, updatedAt: 1,
+  });
+  // Hold the accepted command across a real close event, before its normal preparation runs.
+  writeFileSync(preload, `
+import { existsSync } from "node:fs";
+import { setTimeout as delay } from "node:timers/promises";
+import { SessionManager } from ${JSON.stringify(new URL("./session-manager.ts", import.meta.url).href)};
+const start = SessionManager.prototype.start;
+SessionManager.prototype.start = async function(...args) {
+  if (args[0].sessionId === "relaunch") {
+    console.error("TEST_RELAUNCH_DISPATCHED");
+    while (!existsSync(${JSON.stringify(gate)})) await delay(10);
+  }
+  return Reflect.apply(start, this, args);
+};
+`);
+  let output = "";
+  const child = spawn(process.execPath, ["--import", "tsx", "--import", preload, "apps/runner/src/cli.ts", "--config", config], {
+    cwd: REPO_ROOT, env: transportRunnerEnvironment(temp), stdio: ["ignore", "pipe", "pipe"], windowsHide: true,
+  });
+  const capture = (chunk: unknown) => { output = (output + String(chunk)).slice(-65_536); };
+  child.stdout?.on("data", capture);
+  child.stderr?.on("data", capture);
+  t.after(async () => {
+    try { await waitForTransportRunnerProbe(child, dataDir); }
+    finally {
+      await stopChild(child);
+      await cp.close();
+      sweepAgentControlFifoRelays(agentControlFifoRelayBase(join(dataDir, "agent-control")));
+      rmSync(temp, { recursive: true, force: true });
+    }
+  });
+  const until = async (condition: () => boolean, message: string) => {
+    const deadline = performance.now() + 12_000;
+    while (!condition()) {
+      assert.equal(child.exitCode, null, output);
+      if (performance.now() >= deadline) throw new Error(`${message}\n${output}`);
+      await delay(20);
+    }
+  };
+  const register = (socket: import("ws").WebSocket) => socket.send(JSON.stringify({
+    type: "registered", ok: true, serverTime: Date.now(), heartbeatIntervalMs: 250, protocolVersion: PROTOCOL_VERSION,
+  }));
+
+  const first = await cp.waitForConnection(0, 12_000, () => output);
+  await until(() => registrations.has(0), "initial registration not received");
+  register(first);
+  await until(() => output.includes("discovery:"), "configured fixture was not discovered");
+  first.send(JSON.stringify(relaunch));
+  await until(() => output.includes("TEST_RELAUNCH_DISPATCHED"), "relaunch not dispatched");
+  first.terminate();
+  const second = await cp.waitForConnection(1, 12_000, () => output);
+  await until(() => registrations.has(1), "reconnect registration not received");
+  writeFileSync(gate, "");
+  await until(() => /Orchestrator launch is waiting|control plane protocol unknown/.test(output),
+    "launch did not reach the registration boundary");
+  assert.doesNotMatch(output, /control plane protocol unknown/);
+  assert.equal(credentialConnection, undefined);
+  register(second);
+  await until(() => credentialConnection === 1, "relaunch did not register its credential on the new connection");
+});
