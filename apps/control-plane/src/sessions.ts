@@ -6413,6 +6413,10 @@ export class SessionsService {
     if (outside) return outsideRepositories(outside);
     const repository = await this.inspectCampaignRepository(root);
     if (!repository) return refused("repository_unverified", "The runner couldn't read the campaign repository from its checkout. Check its GitHub access, then propose again.");
+    const recordedLaunch = root.orchestratorPolicy?.repositories?.[0]?.repository.toLowerCase();
+    if (recordedLaunch && repository !== recordedLaunch) {
+      return refused("repository_unverified", "The runner's checkout repository does not match this campaign's recorded launch repository. Restore the checkout and propose again.");
+    }
     const scopeEntries = campaignScopeRepositories(root).map((entry) => ({ repository: entry.repository,
       locationNames: entry.locationIds.flatMap((id) => this.db.getProjectLocation(id)?.name ?? []) }));
     const repositories = [...new Set([repository, ...scopeEntries.map((entry) => entry.repository)])];
@@ -13582,9 +13586,12 @@ export class SessionsService {
     this.settleInterruptedIssueScopeSeed(root);
     const compatibility = scopeCompatibility(this.db, root);
     const stored = root.orchestratorPolicy.issueScope;
-    if (compatibility) return ok({ ...scopeView(this.db, root, stored?.repository ?? ""), supported: false, ...compatibilityFields(compatibility) });
+    const boundRepository = stored?.repository.toLowerCase() ||
+      root.orchestratorPolicy.repositories?.[0]?.repository.toLowerCase() ||
+      root.orchestratorPolicy.issueNumbersRepository?.toLowerCase() || "";
+    if (compatibility) return ok({ ...scopeView(this.db, root, boundRepository), supported: false, ...compatibilityFields(compatibility) });
     if (!this.hub.isRunnerOnline(root.runnerId)) return ok({
-      ...scopeView(this.db, root, stored?.repository ?? ""), supported: false, runnerDisconnected: true,
+      ...scopeView(this.db, root, boundRepository), supported: false, runnerDisconnected: true,
       compatibilityMessage: "The campaign runner is disconnected. Saved issue scope is shown; reconnect the runner to verify the repository and request changes.",
     });
     try {
@@ -13606,7 +13613,7 @@ export class SessionsService {
       }
       if (response.type !== "campaign_issue_scope_result" || response.sessionId !== root.id || !response.ok ||
           !response.repository || !campaignRepositoryLocation(response.repository) ||
-          stored && stored.repository.toLowerCase() !== response.repository.toLowerCase()) return fail("Cannot verify the campaign repository and members. Check the runner's GitHub or GitLab origin and gh or glab authentication, then retry.", 409);
+          boundRepository && boundRepository !== response.repository.toLowerCase()) return fail("Cannot verify the campaign repository and members. Check the runner's GitHub or GitLab origin and gh or glab authentication, then retry.", 409);
       // #3539: a GitLab repository needs every participating runner to read GitLab issues.
       const gitlab = gitlabIssueCompatibility(this.db, root, response.repository);
       if (gitlab) return ok({ ...scopeView(this.db, root, response.repository.toLowerCase()), supported: false, ...compatibilityFields(gitlab) });
@@ -14828,13 +14835,13 @@ export class SessionsService {
     }
     const orchestratorPolicy = session.orchestratorPolicy;
     if (!orchestratorPolicy) return fail("Issue closure requires a root campaign Orchestrator or standalone Normal session.", 403);
-    // #4119, #5084: resolve the stored launch repository from the boundary/scope, seed grant, or
-    // recorded Custom repository list. Never re-read the live checkout to guess it, which would
-    // let a changed git origin rebind bare seed-granted issue numbers to another repository and
-    // add a second runner RPC inside the closure tool's deadline.
+    // #4119, #5084: resolve the stored launch repository from the boundary/scope, recorded Custom
+    // repository list, or seed grant. Never re-read the live checkout to guess it, which would let
+    // a changed git origin rebind bare seed-granted issue numbers to another repository and add a
+    // second runner RPC inside the closure tool's deadline.
     const launchRepository = campaignLaunchRepository(session) ||
-      orchestratorPolicy.issueNumbersRepository?.toLowerCase() ||
-      orchestratorPolicy.repositories?.[0]?.repository.toLowerCase() || "";
+      orchestratorPolicy.repositories?.[0]?.repository.toLowerCase() ||
+      orchestratorPolicy.issueNumbersRepository?.toLowerCase() || "";
     const requestedRepository = typeof request?.repository === "string" ? request.repository.toLowerCase() : undefined;
     const otherRepository = requestedRepository && launchRepository && requestedRepository !== launchRepository ? requestedRepository : null;
     // #3539: closing a GitLab issue needs a runner that reads and closes GitLab issues.
@@ -14857,7 +14864,7 @@ export class SessionsService {
         status: 409,
         errorDetails: { code: "launch_repository_unknown", repository: requestedRepository! },
         error: "This campaign's launch repository is unknown, so an explicit repository cannot be checked against it. " +
-          "Omit repository to close an issue in the campaign's checkout, or establish an issue scope in Campaign Status and retry.",
+          "Establish an issue scope in Campaign Status and retry.",
       };
     }
     if (otherRepository && !campaignScopeRepositories(session).some((entry) => entry.repository === otherRepository)) {
@@ -14871,6 +14878,17 @@ export class SessionsService {
       this.log.info(JSON.stringify({ event: "campaign_issue_closure_refused", entryPoint: "closure_proposal", sessionId, requestId: request.requestId,
         issue: request.issue, reason: scopeRefusal.errorDetails.code, scopeRevision: scopeRefusal.errorDetails.scopeRevision, recovery: scopeRefusal.errorDetails.recovery }));
       return scopeRefusal;
+    }
+    if (!launchRepository) {
+      this.log.info(JSON.stringify({ event: "campaign_issue_closure_refused", entryPoint: "closure_proposal", sessionId, requestId: request.requestId,
+        issue: request.issue, reason: "launch_repository_unknown" }));
+      return {
+        ok: false,
+        status: 409,
+        errorDetails: { code: "launch_repository_unknown" },
+        error: "This campaign's launch repository is unknown, so its bare issue numbers cannot be verified against a repository. " +
+          "Establish an issue scope in Campaign Status and retry.",
+      };
     }
     try {
       if (orchestratorPolicy.issueScope && !await this.synchronizeCampaignIssueScope(sessionId)) return fail("Campaign scope synchronization is pending; reconnect every participating runner and retry.", 409);

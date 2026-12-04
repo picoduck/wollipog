@@ -18522,10 +18522,12 @@ export class ControlPlaneDb {
     const policy = this.sessionOrchestratorPolicy(id);
     if (!policy || policy.issueScope || policy.issueScopeSeed?.state !== from || policy.issueScopeSeed.messageDigest !== messageDigest) return false;
     const grant = next.state === "none" ? next.grant : undefined;
+    const recordedLaunch = policy.repositories?.[0]?.repository.toLowerCase();
     if (grant && (from !== "pending" || policy.control?.mode === "full_control" || policy.issueNumbers?.length ||
         grant.issueNumbers.length < 1 || grant.issueNumbers.length > 100 || new Set(grant.issueNumbers).size !== grant.issueNumbers.length ||
         grant.issueNumbers.some((n) => !Number.isSafeInteger(n) || n < 1) ||
-        (grant.repository !== undefined && !campaignRepositoryLocation(grant.repository)))) return false;
+        (grant.repository !== undefined && (!campaignRepositoryLocation(grant.repository) ||
+          (recordedLaunch !== undefined && grant.repository.toLowerCase() !== recordedLaunch))))) return false;
     const previous = JSON.stringify(policy);
     policy.issueScopeSeed = { state: next.state, messageDigest, ...(next.occurrenceId ? { occurrenceId: next.occurrenceId } : {}) };
     if (next.state === "seeded") policy.issueScopeProposalEpic = next.epic;
@@ -19467,10 +19469,13 @@ export class ControlPlaneDb {
       // The change starts from exactly the scope the campaign holds, in every repository (#4118).
       const held = policy?.issueScope ? campaignScopeIssues(policy.issueScope)
         : (policy?.issueNumbers ?? []).map((number) => ({ repository: snapshot?.category === "campaign_issue_scope" ? snapshot.repository : "", number }));
+      const boundRepository = policy?.issueScope?.repository.toLowerCase() ||
+        policy?.repositories?.[0]?.repository.toLowerCase() ||
+        policy?.issueNumbersRepository?.toLowerCase();
       if (!decision || decision.status !== "pending" || decision.authority !== (agentSessionId ? "orchestrator" : "human") || snapshot?.category !== "campaign_issue_scope" ||
           !root || !policy || (policy.issueScope?.revision ?? 0) !== snapshot.expectedRevision ||
           JSON.stringify([...(policy.issueNumbers ?? [])].sort((a,b) => a-b)) !== JSON.stringify(snapshot.before) ||
-          (policy.issueScope && policy.issueScope.repository.toLowerCase() !== snapshot.repository) ||
+          (boundRepository && boundRepository !== snapshot.repository) ||
           JSON.stringify(canonicalCampaignIssues(held)) !== JSON.stringify(campaignScopeChangeBefore(snapshot))) {
         return refuse("Scope revision, repository, held issues or pending decision authority changed");
       }
