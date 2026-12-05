@@ -58,6 +58,7 @@ export class AcpDriver implements Driver {
         context: opts.context,
         initialCommands: opts.resumeId ? opts.capabilities?.slashCommands : undefined,
         sessionContext: opts.acpSessionContext,
+        agentControlServerName: opts.acpAgentControlServerName,
         artifactGuidance: opts.artifactGuidance,
         ...(opts.acpConversationHandoff ? { conversationHandoff: opts.acpConversationHandoff } : {}),
         isolation: opts.isolation,
