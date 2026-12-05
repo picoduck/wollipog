@@ -26,6 +26,7 @@ function gitlab(options: { host?: string; path?: string; remote?: string } = {})
   let remote = options.remote ?? `git@${host.replace(/:\d+$/u, "")}:${path.toLowerCase()}.git`;
   let failPut = false;
   let leaveOpen = false;
+  let onQuery: ((target: string) => void) | undefined;
   const base = `projects/${encodeURIComponent(path)}`.toLowerCase();
   const run = async (command: string, args: string[]) => {
     calls.push({ command, args });
@@ -35,6 +36,7 @@ function gitlab(options: { host?: string; path?: string; remote?: string } = {})
     assert.equal(args[args.indexOf("--hostname") + 1], host, "every glab call names the origin's host");
     const method = args[1] === "--method" ? args[2] : "GET";
     const target = (method === "GET" ? args[1]! : args[3]!).toLowerCase();
+    onQuery?.(target);
     if (method === "POST") {
       assert.equal(target, `${base}/issues/123/notes`);
       return JSON.stringify({ id: 1 });
@@ -52,6 +54,16 @@ function gitlab(options: { host?: string; path?: string; remote?: string } = {})
     if (target === `${base}/issues/123/closed_by?per_page=100`) return JSON.stringify(lists.closedBy);
     if (target === `${base}/merge_requests?state=opened&per_page=100`) return JSON.stringify(lists.open);
     if (target === `${base}/merge_requests?state=locked&per_page=100`) return JSON.stringify(lists.locked);
+    if (target.startsWith(`${base}/merge_requests?state=all&`)) {
+      const params = new URLSearchParams(target.slice(target.indexOf("?") + 1));
+      assert.equal(params.get("per_page"), "100");
+      const iids = params.getAll("iids[]").map(Number);
+      const byIid = new Map<number, Record<string, unknown>>();
+      for (const raw of [...lists.open, ...lists.locked, ...mergeRequests.values()] as Array<Record<string, unknown>>) {
+        if (typeof raw.iid === "number" && !byIid.has(raw.iid)) byIid.set(raw.iid, raw);
+      }
+      return JSON.stringify(iids.flatMap((iid) => (byIid.has(iid) ? [byIid.get(iid)!] : [])));
+    }
     const mr = /\/merge_requests\/(\d+)$/u.exec(target);
     if (mr && mergeRequests.has(Number(mr[1]))) return JSON.stringify(mergeRequests.get(Number(mr[1])));
     const bases = /\/repository\/merge_base\?refs\[\]=([0-9a-f]{40})&refs\[\]=main$/u.exec(target);
@@ -65,7 +77,8 @@ function gitlab(options: { host?: string; path?: string; remote?: string } = {})
   });
   return { host, path, web, project, issue, lists, mergeRequests, mergeRequest, calls, run,
     setRemote: (value: string) => { remote = value; }, setMergeBase: (value: (commit: string) => string) => { mergeBase = value; },
-    failPut: () => { failPut = true; }, leaveOpen: () => { leaveOpen = true; } };
+    failPut: () => { failPut = true; }, leaveOpen: () => { leaveOpen = true; },
+    setOnQuery: (value: ((target: string) => void) | undefined) => { onQuery = value; } };
 }
 
 const mutations = (f: ReturnType<typeof gitlab>) => f.calls.filter((call) => call.args[1] === "--method");
@@ -309,7 +322,10 @@ test("#5100 GitLab closure inspection applies campaignPullRequests, scans locked
 
   const fullLocked = gitlab();
   fullLocked.lists.locked = Array.from({ length: 100 }, (_, i) => fullLocked.mergeRequest(i + 2000, { state: "locked" }));
-  await assert.rejects(inspectGithubIssueClosure(123, fullLocked.run, undefined, false, [92]), /GitLab's bounded inspection limit was exceeded/);
+  await assert.rejects(inspectGithubIssueClosure(123, fullLocked.run, undefined, false, null), /GitLab's bounded inspection limit was exceeded/);
+
+  const tooManyCampaign = Array.from({ length: 1_001 }, (_, i) => i + 1);
+  await assert.rejects(inspectGithubIssueClosure(123, f.run, undefined, false, tooManyCampaign), /GitLab's bounded inspection limit was exceeded/);
 
   await assert.rejects(inspectGithubIssueClosure(123, f.run, undefined, false, [0]), /identities are incomplete/u);
 });
@@ -408,4 +424,41 @@ test("#5100 GitLab campaign approvals bind a distinct forgeDigest so a legacy ru
   assert.equal(result.refusal?.forgeWritten, false);
   assert.equal(begun, false);
   assert.equal(mutations(f).length, 0);
+});
+
+test("#5100 GitLab closure execution catches an unmentioned MR that unlocks mid-inspection", async () => {
+  for (const mode of ["explicit", "null"] as const) {
+    const f = gitlab();
+    const { state: _state, ...inspection } = await inspectGithubIssueClosure(123, f.run, undefined, false, []);
+    const approved: GithubIssueClosureSnapshot = {
+      ...inspection,
+      category: "issue_closure",
+      reason: "not_planned",
+      explanation: "Retire obsolete work.",
+      evidence: ["Verified"],
+      activeChildren: [],
+    };
+    // MR 80 starts locked (absent from `state=opened`) and unlocks to opened before `state=locked` runs.
+    const locked80 = f.mergeRequest(80, { state: "locked", title: "Unmentioned campaign MR", description: "No ref" });
+    const opened80 = f.mergeRequest(80, { state: "opened", title: "Unmentioned campaign MR", description: "No ref" });
+    f.lists.locked = [locked80];
+    let openedReads = 0;
+    f.setOnQuery((target) => {
+      if (target.includes("state=opened")) {
+        openedReads++;
+      } else if (target.includes("state=locked") && openedReads === 1) {
+        f.lists.locked = [];
+        f.lists.open = [opened80];
+      }
+    });
+    let begun = false;
+    const context = mode === "explicit" ? [80] : null;
+    const result = await executeGithubIssueClosure(approved, f.run, () => { begun = true; return true; }, context);
+    assert.equal(result.outcome, "refused", mode);
+    assert.equal(result.refusal?.reason, "related_pull_requests_changed", mode);
+    assert.deepEqual(result.refusal?.pullRequests, [80], mode);
+    assert.equal(result.refusal?.forgeWritten, false, mode);
+    assert.equal(begun, false, mode);
+    assert.equal(mutations(f).length, 0, mode);
+  }
 });

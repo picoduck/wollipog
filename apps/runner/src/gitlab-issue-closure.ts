@@ -16,6 +16,10 @@ type Run = (command: string, args: string[]) => Promise<string>;
 
 /** GitLab lists are read one page of 100; a full page cannot prove the list is complete. */
 const PAGE = 100;
+/** Explicit campaign MR lookups use `state=all&iids[]=...` in bounded batches so an MR cannot
+ * fall between disjoint `state=opened` and `state=locked` scans. */
+const CAMPAIGN_MR_BATCH = 50;
+const MAX_CAMPAIGN_MRS = 1_000;
 const SHA = /^[0-9a-f]{40}$/u;
 
 /** A non-GitHub origin that can name a host-qualified GitLab project, or null. The host is lower
@@ -156,16 +160,8 @@ export async function inspectGitlabIssueClosure(
   const project = await readGitlabProject(run, origin, closureError);
   const target = await readGitlabIssue(run, project, issue, closureError);
   const base = `projects/${project.encoded}`;
-  // Merge requests GitLab links to the issue, those that close it on merge, and every open merge
-  // request of the project. With `campaignPullRequests` (#5100), relatedness matches GitHub (#4403):
-  // closing MRs and campaign MRs are related; a null list keeps every open MR conservatively.
-  const related = await boundedList(run, project, `${base}/issues/${issue}/related_merge_requests?per_page=${PAGE}`);
+  // Merge requests that close the issue on merge (returned across all states without a state filter).
   const closing = await boundedList(run, project, `${base}/issues/${issue}/closed_by?per_page=${PAGE}`);
-  const open = await boundedList(run, project, `${base}/merge_requests?state=opened&per_page=${PAGE}`);
-  // Locked MRs are mid-merge and absent from `state=opened`; include them project-wide when
-  // campaign relatedness is active so an unmentioned locked campaign MR cannot slip past closure.
-  const locked = campaignPullRequests === undefined
-    ? [] : await boundedList(run, project, `${base}/merge_requests?state=locked&per_page=${PAGE}`);
   const invalidMr = () => closureError("GitLab merge-request evidence is invalid");
   const evidence = (raw: unknown): Relevant | null => {
     const mr = record(raw, invalidMr);
@@ -178,25 +174,60 @@ export async function inspectGitlabIssueClosure(
     return { number: mr.iid as number, title: mr.title, url: mr.web_url as string, headSha: mr.sha,
       body: (mr.description ?? "") as string, updatedAt: mr.updated_at };
   };
-  const mention = new RegExp(`(?:^|[^A-Za-z0-9_/])#${issue}(?![0-9])`, "u");
   const relevant = new Map<number, Relevant>();
   const listed = new Map<number, Relevant>();
-  for (const raw of [...open, ...locked]) {
-    const mr = evidence(raw);
-    if (!mr) continue;
-    if (!listed.has(mr.number)) listed.set(mr.number, mr);
-    const text = `${mr.title}\n${mr.body}`;
-    const isRelated = campaignPullRequests === undefined
-      ? mention.test(text) || text.includes(target.url)
-      : campaignPullRequests === null || campaignPullRequests.includes(mr.number);
-    if (isRelated && !relevant.has(mr.number)) relevant.set(mr.number, listed.get(mr.number) ?? mr);
-  }
-  for (const raw of related) {
-    const mr = evidence(raw);
-    if (!mr) continue;
-    // The project list's row is preferred, so one merge request has one digest input.
-    if ((campaignPullRequests === undefined || campaignPullRequests === null || campaignPullRequests.includes(mr.number)) &&
-        !relevant.has(mr.number)) relevant.set(mr.number, listed.get(mr.number) ?? mr);
+  if (campaignPullRequests === undefined) {
+    // Legacy/standalone relatedness: issue-linked, closing, and mentioning open MRs.
+    const related = await boundedList(run, project, `${base}/issues/${issue}/related_merge_requests?per_page=${PAGE}`);
+    const open = await boundedList(run, project, `${base}/merge_requests?state=opened&per_page=${PAGE}`);
+    const mention = new RegExp(`(?:^|[^A-Za-z0-9_/])#${issue}(?![0-9])`, "u");
+    for (const raw of open) {
+      const mr = evidence(raw);
+      if (!mr) continue;
+      listed.set(mr.number, mr);
+      const text = `${mr.title}\n${mr.body}`;
+      if (mention.test(text) || text.includes(target.url)) relevant.set(mr.number, mr);
+    }
+    for (const raw of related) {
+      const mr = evidence(raw);
+      // The project list's row is preferred, so one merge request has one digest input.
+      if (mr && !relevant.has(mr.number)) relevant.set(mr.number, listed.get(mr.number) ?? mr);
+    }
+  } else if (campaignPullRequests === null) {
+    // Unknown/unreadable campaign ledger: conservative project-wide scan across `opened` and
+    // `locked`. Re-read `opened` after `locked` so an MR that unlocks between reads is observed.
+    const related = await boundedList(run, project, `${base}/issues/${issue}/related_merge_requests?per_page=${PAGE}`);
+    const openFirst = await boundedList(run, project, `${base}/merge_requests?state=opened&per_page=${PAGE}`);
+    const locked = await boundedList(run, project, `${base}/merge_requests?state=locked&per_page=${PAGE}`);
+    const openSecond = await boundedList(run, project, `${base}/merge_requests?state=opened&per_page=${PAGE}`);
+    for (const raw of [...openFirst, ...locked, ...openSecond]) {
+      const mr = evidence(raw);
+      if (!mr) continue;
+      if (!listed.has(mr.number)) listed.set(mr.number, mr);
+      if (!relevant.has(mr.number)) relevant.set(mr.number, listed.get(mr.number) ?? mr);
+    }
+    for (const raw of related) {
+      const mr = evidence(raw);
+      if (mr && !relevant.has(mr.number)) relevant.set(mr.number, listed.get(mr.number) ?? mr);
+    }
+  } else {
+    // Explicit campaign MRs (#5100): read each IID with `state=all` so `opened` and `locked` MRs
+    // are observed atomically without a disjoint state-filter race.
+    const uniqueCampaign = [...new Set(campaignPullRequests)].sort((a, b) => a - b);
+    if (uniqueCampaign.length > MAX_CAMPAIGN_MRS) {
+      throw closureError("Issue closure requires complete evidence; GitLab's bounded inspection limit was exceeded");
+    }
+    for (let offset = 0; offset < uniqueCampaign.length; offset += CAMPAIGN_MR_BATCH) {
+      const batch = uniqueCampaign.slice(offset, offset + CAMPAIGN_MR_BATCH);
+      const query = batch.map((iid) => `iids[]=${iid}`).join("&");
+      const rows = await boundedList(run, project, `${base}/merge_requests?state=all&${query}&per_page=${PAGE}`);
+      for (const raw of rows) {
+        const mr = evidence(raw);
+        if (!mr || !batch.includes(mr.number)) continue;
+        if (!listed.has(mr.number)) listed.set(mr.number, mr);
+        if (!relevant.has(mr.number)) relevant.set(mr.number, listed.get(mr.number) ?? mr);
+      }
+    }
   }
   for (const raw of closing) {
     const mr = evidence(raw);
