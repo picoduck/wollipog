@@ -31,7 +31,7 @@ function legacyScope(m: SessionMeta): string {
 }
 
 for (const mode of ["commit", "restart", "changed", "account", "context", "credential", "env-launcher", "node-launcher", "unsupported", "malformed", "ephemeral", "restore",
-  "revoked", "cancel", "anonymous", "old-plane"] as const) {
+  "revoked", "cancel", "anonymous", "old-plane", "old-plane-mismatch"] as const) {
   test(`explicit persisted-block baseline transition: ${mode}`, async () => {
     const root = mkdtempSync(join(tmpdir(), "baseline-transition-"));
     let store = new SessionStore(join(root, "sessions"));
@@ -70,6 +70,7 @@ for (const mode of ["commit", "restart", "changed", "account", "context", "crede
         person?: { kind: "user"; userId: string }, owner?: string): Promise<void>;
     };
     manager = createManager();
+    if (mode === "old-plane-mismatch") Object.assign(manager, { controlPlaneProtocolVersion: () => 424 });
     if (mode === "ephemeral") Object.assign(manager, { prepareLaunch: async (prepared: SessionMeta) => {
       prepared.env.EPHEMERAL_RELAY = String(probes);
     } });
@@ -79,6 +80,14 @@ for (const mode of ["commit", "restart", "changed", "account", "context", "crede
       mode === "anonymous" ? undefined : { kind: "user", userId: "owner" },
       mode === "old-plane" ? undefined : "owner");
     try {
+      if (mode === "old-plane-mismatch") {
+        await act("auth:revalidate");
+        assert.equal(probes, 0);
+        assert.equal(store.readMeta(m.sessionId)!.providerAuthBlock!.credentialScopeId, original.credentialScopeId);
+        assert.equal(store.readMeta(m.sessionId)!.pendingApproval!.options.some(option => option.optionId.startsWith("auth:baseline:")), false);
+        assert.match(store.readMeta(m.sessionId)!.pendingApproval!.context!.input!, /control plane cannot authorize/);
+        return;
+      }
       await act("auth:baseline:preview");
       if (["anonymous", "old-plane", "unsupported", "malformed"].includes(mode)) {
         assert.equal(probes, 0);

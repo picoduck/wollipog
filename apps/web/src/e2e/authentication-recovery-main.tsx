@@ -238,6 +238,7 @@ const pendingApproval = {
   options,
   ...(methods ? {} : {
     context: {
+      ...(baseline ? { providerRecoveryBaseline: true as const } : {}),
       toolName: baseline ? "Codex" : "Claude Code",
       input: baseline ? reason : [
         "Provider: Claude Code",

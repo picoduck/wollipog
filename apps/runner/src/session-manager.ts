@@ -26050,26 +26050,29 @@ export class SessionManager {
   ): NonNullable<SessionMeta["pendingApproval"]> {
     const provider = providerDisplayName(meta.driver);
     const baseline = !!(block.baselineTransitionRequired || block.baselinePreview);
+    const baselineSupported = runnerSupportsProtocol(this.controlPlaneProtocolVersion(), "providerAuthenticationBaselineTransition");
     return {
       requestId: providerAuthenticationRequestId(block),
       title: inProgress ? `Signing In — ${provider}` : `Authentication Required — ${provider}`,
       options: !inProgress && baseline
         ? [
-            { optionId: block.baselinePreview ? `auth:baseline:${block.baselinePreview.id}` : "auth:baseline:review",
+            ...(baselineSupported ? [{ optionId: block.baselinePreview ? `auth:baseline:${block.baselinePreview.id}` : "auth:baseline:review",
               name: block.baselinePreview ? "Establish Recovery Baseline" : "Review Recovery Baseline",
-              description: "Only the session owner can explicitly establish a baseline for the current installation.", kind: "allow_once" },
+              description: "Only the session owner can explicitly establish a baseline for the current installation.", kind: "allow_once" }] : []),
             { optionId: "auth:dismiss", name: "Dismiss Recovery", description: "Dismiss without retrying provider work.", kind: "reject_once" },
             { optionId: "auth:revalidate", name: "Retry", description: "Recheck after restoring the recorded installation.", kind: "allow_once" },
           ]
         : [ ...this.providerAuthenticationOptions(block, inProgress),
-            ...(!inProgress && runnerSupportsProtocol(this.controlPlaneProtocolVersion(), "providerAuthenticationBaselineTransition") &&
+            ...(!inProgress && baselineSupported &&
               (meta.driver === "codex" || meta.driver === "codex-app-server")
               ? [{ optionId: "auth:baseline:preview", name: "Review Recovery Baseline",
                   description: "If the launcher changed, the session owner can review an explicit baseline transition.", kind: "allow_once" }]
               : []),
           ],
       kind: "authentication",
-      context: { toolName: provider, input: baseline
+      context: { toolName: provider, ...(baseline ? { providerRecoveryBaseline: true as const } : {}), input: baseline && !baselineSupported
+          ? "This control plane cannot authorize a recovery baseline transition. Update it, or restore the recorded installation and choose Retry. No baseline was changed."
+          : baseline
           ? (block.baselinePreview
               ? "Establish Recovery Baseline accepts the current installation and sign-in for this session only. "
               : "Review checks this installation. Only the owner can confirm a new baseline for this session. ") +
@@ -26567,6 +26570,11 @@ export class SessionManager {
   ): Promise<void> {
     const block = stored.providerAuthBlock!;
     const controller = this.providerAuthRecovery!;
+    if (!ownerUserId || decidedBy?.kind !== "user" || decidedBy.userId !== ownerUserId) {
+      this.emitProviderAuthenticationCard(stored, block,
+        "Current session owner authorization is unavailable. No baseline was changed. Use a current control plane and the session owner's account.");
+      return;
+    }
     if (block.version !== 1 || !/^[a-f0-9]{64}$/.test(block.credentialScopeId) ||
         !block.recoveryId || block.recoveryId.length > 256 ||
         !["launch", "turn"].includes(block.phase) || !["not_delivered", "uncertain"].includes(block.delivery) ||
@@ -26577,8 +26585,7 @@ export class SessionManager {
         "This evidence or execution boundary cannot be migrated. Restore a supported installation or update the runner.");
       return;
     }
-    if (!ownerUserId || decidedBy?.kind !== "user" || decidedBy.userId !== ownerUserId ||
-        stored.status === "stopped" || block.resolution ||
+    if (stored.status === "stopped" || block.resolution ||
         !stored.pendingApproval?.options.some(option => option.optionId === optionId) ||
         this.providerAuthOperations.has(block.credentialScopeId)) return;
     const binding = (meta: SessionMeta, prepared = false) => createHash("sha256").update(JSON.stringify([

@@ -4213,6 +4213,9 @@ export type StructuredRequestResolutionReason =
 /** Bounded rendering of WHAT is being approved (tool name + its input) — the trust surface:
  * an Allow button without the command/diff it authorizes defeats confirm-before-apply. */
 export interface ApprovalContext {
+  /** v425: display the runner's recovery-baseline consent/guidance instead of account facts.
+   * Presentation only; this marker grants no action or baseline authority. */
+  providerRecoveryBaseline?: true;
   /** Trusted bridge reports requested provider access expansion; never a delegatable code intent. */
   providerPermissionExpansion?: boolean;
   /** Concrete operation recovered by the provider bridge. Display reasons and tool input's

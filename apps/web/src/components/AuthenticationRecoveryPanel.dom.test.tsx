@@ -66,6 +66,8 @@ function session(overrides: Partial<SessionView> = {}): SessionView {
 
 test("baseline decisions keep their consent explanation instead of the ordinary sign-in panel", () => {
   const codex = session({ driver: "codex-app-server" });
+  assert.equal(authenticationRecoveryPanelApplies(codex,
+    { ...approval, context: { providerRecoveryBaseline: true } }), false);
   for (const optionId of ["auth:baseline:review", "auth:baseline:opaque-confirmation"]) {
     const baseline = { ...approval, options: [...approval.options,
       { optionId, name: "Review Recovery Baseline", kind: "allow_once" }] };
