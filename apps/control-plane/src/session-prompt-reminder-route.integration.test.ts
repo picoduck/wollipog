@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { startControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
+import { startControlPlaneProcess, type StartedControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
 import {
   DEFAULT_ORCHESTRATOR_DEFAULTS,
   PROTOCOL_VERSION,
@@ -225,7 +225,14 @@ test("prompt route acknowledges fired reminders only for accepted human principa
     workspaces: [],
   };
   const seeded = seed(database, runner);
-  const cp = await startControlPlaneProcess({
+  const sockets = new Set<WebSocket>();
+  let cp: StartedControlPlaneProcess | undefined;
+  t.after(async () => {
+    for (const socket of sockets) socket.close();
+    await cp?.stop();
+    rmSync(temp, { recursive: true, force: true });
+  });
+  cp = await startControlPlaneProcess({
     cwd: REPO_ROOT,
     env: {
       ...process.env,
@@ -234,12 +241,6 @@ test("prompt route acknowledges fired reminders only for accepted human principa
     timeoutMs: 20_000,
   });
   const { port } = cp;
-  const sockets = new Set<WebSocket>();
-  t.after(async () => {
-    for (const socket of sockets) socket.close();
-    await cp.stop();
-    rmSync(temp, { recursive: true, force: true });
-  });
 
   const baseUrl = cp.origin;
   const liveDb = new DatabaseSync(database);

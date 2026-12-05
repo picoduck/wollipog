@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { startControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
+import { startControlPlaneProcess, type StartedControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
 import {
   PROTOCOL_VERSION,
   WOLLIPOG_AGENT_ACTOR_SESSION_HEADER,
@@ -64,7 +64,13 @@ test("an idle session can poll its own in-flight worktree create to completion w
   }
 
   let socket: WebSocket | undefined;
-  const cp = await startControlPlaneProcess({
+  let cp: StartedControlPlaneProcess | undefined;
+  t.after(async () => {
+    socket?.close();
+    await cp?.stop();
+    rmSync(root, { recursive: true, force: true });
+  });
+  cp = await startControlPlaneProcess({
     cwd: resolve(fileURLToPath(new URL("../../..", import.meta.url))),
     env: {
       ...process.env,
@@ -74,11 +80,6 @@ test("an idle session can poll its own in-flight worktree create to completion w
     logLimit: 8_192,
   });
   const { port, origin: url } = cp;
-  t.after(async () => {
-    socket?.close();
-    await cp.stop();
-    rmSync(root, { recursive: true, force: true });
-  });
 
   socket = new WebSocket(`ws://127.0.0.1:${port}/runner`);
   const runnerRequests: Array<Record<string, unknown>> = [];

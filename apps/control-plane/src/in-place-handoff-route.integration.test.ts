@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { startControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
+import { startControlPlaneProcess, type StartedControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
 import { RUNNER_CAPABILITY_MIN_PROTOCOL, type RunnerMetadata, type SessionSnapshot } from "@wollipog/protocol";
 import { hashToken } from "./auth.js";
 import { ControlPlaneDb } from "./db.js";
@@ -47,17 +47,18 @@ test("fork route admits an in-place handoff, retains native and protocol gates, 
   });
   db.close();
   const sockets: WebSocket[] = [];
-  const cp = await startControlPlaneProcess({
+  let cp: StartedControlPlaneProcess | undefined;
+  t.after(async () => {
+    for (const socket of sockets) socket.close();
+    await cp?.stop();
+    rmSync(root, { recursive: true, force: true });
+  });
+  cp = await startControlPlaneProcess({
     cwd: fileURLToPath(new URL("../../..", import.meta.url)),
     env: { ...process.env, CONTROL_PLANE_DB: database },
     timeoutMs: 15_000,
   });
   const { port, origin: base } = cp;
-  t.after(async () => {
-    for (const socket of sockets) socket.close();
-    await cp.stop();
-    rmSync(root, { recursive: true, force: true });
-  });
   const post = async (body: object) => {
     const response = await fetch(`${base}/api/sessions/${source.id}/fork`, {
       method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },

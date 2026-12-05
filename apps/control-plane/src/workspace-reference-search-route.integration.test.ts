@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { startControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
+import { startControlPlaneProcess, type StartedControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
 import { PROTOCOL_VERSION, RUNNER_CAPABILITY_MIN_PROTOCOL, type RunnerMetadata } from "@wollipog/protocol";
 import { hashToken } from "./auth.js";
 import { ControlPlaneDb } from "./db.js";
@@ -87,17 +87,18 @@ test("workspace search route validates, forwards and echoes its options and keep
     }
   } finally { seed.close(); }
 
-  const cp = await startControlPlaneProcess({
+  const sockets: WebSocket[] = [];
+  let cp: StartedControlPlaneProcess | undefined;
+  t.after(async () => {
+    for (const socket of sockets) socket.close();
+    await cp?.stop();
+    rmSync(root, { recursive: true, force: true });
+  });
+  cp = await startControlPlaneProcess({
     cwd: resolve(fileURLToPath(new URL("../../..", import.meta.url))),
     env: { ...process.env, CONTROL_PLANE_DB: database, CONTROL_PLANE_TOKEN: "workspace-search-fixture-token" },
     timeoutMs: 20_000,
     logLimit: 8_192,
-  });
-  const sockets: WebSocket[] = [];
-  t.after(async () => {
-    for (const socket of sockets) socket.close();
-    await cp.stop();
-    rmSync(root, { recursive: true, force: true });
   });
 
   const url = cp.origin;

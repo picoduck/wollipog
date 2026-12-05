@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { startControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
+import { startControlPlaneProcess, type StartedControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
 import { PROTOCOL_VERSION, WOLLIPOG_AGENT_ACTOR_SESSION_HEADER } from "@wollipog/protocol";
 import { hashToken } from "./auth.js";
 import { ControlPlaneDb } from "./db.js";
@@ -35,18 +35,19 @@ test("HTTP orchestrator TUI authentication follows the online runner's live shel
     }
   } finally { seed.close(); }
   let socket: WebSocket | undefined;
-  const cp = await startControlPlaneProcess({
+  let cp: StartedControlPlaneProcess | undefined;
+  t.after(async () => {
+    socket?.close();
+    await cp?.stop();
+    rmSync(root, { recursive: true, force: true });
+  });
+  cp = await startControlPlaneProcess({
     cwd: resolve(fileURLToPath(new URL("../../..", import.meta.url))),
     env: { ...process.env, CONTROL_PLANE_DB: database, CONTROL_PLANE_TOKEN: "tui-fixture-device-token" },
     timeoutMs: 15_000,
     logLimit: 8_192,
   });
   const { port, origin: url } = cp;
-  t.after(async () => {
-    socket?.close();
-    await cp.stop();
-    rmSync(root, { recursive: true, force: true });
-  });
   socket = new WebSocket(`ws://127.0.0.1:${port}/runner`);
   const waitFrame = (type: string, sessionId?: string) => new Promise<Record<string, unknown>>((done, reject) => {
     const timer = setTimeout(() => { cleanup(); reject(new Error(`missing ${type}: ${cp.logs()}`)); }, 5000);

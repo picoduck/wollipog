@@ -6,7 +6,7 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { startControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
+import { startControlPlaneProcess, type StartedControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
 import { PROTOCOL_VERSION, type RunnerView, type SessionView } from "@wollipog/protocol";
 import { hashToken } from "./auth.js";
 import { ControlPlaneDb } from "./db.js";
@@ -143,7 +143,14 @@ test(
     });
     seed.close();
 
-    const cp = await startControlPlaneProcess({
+    let socket: StrictSocket | undefined;
+    let cp: StartedControlPlaneProcess | undefined;
+    t.after(async () => {
+      if (socket && socket.readyState < 2) socket.close();
+      await cp?.stop();
+      rmSync(temp, { recursive: true, force: true });
+    });
+    cp = await startControlPlaneProcess({
       cwd: REPO_ROOT,
       env: {
         ...process.env,
@@ -153,13 +160,6 @@ test(
         CONTROL_PLANE_HEARTBEAT_MS: "250",
       },
       timeoutMs: 20_000,
-    });
-
-    let socket: StrictSocket | undefined;
-    t.after(async () => {
-      if (socket && socket.readyState < 2) socket.close();
-      await cp.stop();
-      rmSync(temp, { recursive: true, force: true });
     });
 
     const httpBase = cp.origin;

@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { startControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
+import { startControlPlaneProcess, type StartedControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
 import { defaultLocalDeviceTokenPath, loadOrCreateLocalDeviceToken } from "./local-device-credential.js";
 
 const REPO_ROOT = resolve(fileURLToPath(new URL("../../..", import.meta.url)));
@@ -26,7 +26,9 @@ test("control plane binds an OS-assigned ephemeral port when CONTROL_PLANE_PORT=
   const blockerAddress = blocker.address();
   assert.ok(blockerAddress && typeof blockerAddress === "object");
   const occupiedPort = blockerAddress.port;
+  let cp: StartedControlPlaneProcess | undefined;
   t.after(async () => {
+    await cp?.stop();
     await new Promise<void>((resolvePromise) => blocker.close(() => resolvePromise()));
     rmSync(temp, { recursive: true, force: true });
   });
@@ -56,7 +58,7 @@ test("control plane binds an OS-assigned ephemeral port when CONTROL_PLANE_PORT=
 
   // Ephemeral startup (CONTROL_PLANE_PORT=0) never depends on a pre-reserved port, even when an
   // ambient CONTROL_PLANE_PORT in the environment points at the occupied port.
-  const cp = await startControlPlaneProcess({
+  cp = await startControlPlaneProcess({
     cwd: REPO_ROOT,
     env: {
       ...process.env,
@@ -66,7 +68,6 @@ test("control plane binds an OS-assigned ephemeral port when CONTROL_PLANE_PORT=
     },
     timeoutMs: 12_000,
   });
-  t.after(() => cp.stop());
 
   assert.ok(cp.port > 0 && cp.port <= 65_535);
   assert.notEqual(cp.port, occupiedPort);
@@ -99,13 +100,14 @@ test("control plane rejects malformed CONTROL_PLANE_PORT values before opening i
 
   for (const invalidPort of ["", "not-a-port", "-1", "70000"]) {
     let stderr = "";
+    const dbPath = join(temp, `invalid-${invalidPort || "empty"}.db`);
     const child = spawn(process.execPath, ["--import", "tsx", "apps/control-plane/src/index.ts"], {
       cwd: REPO_ROOT,
       env: {
         ...process.env,
         CONTROL_PLANE_HOST: "127.0.0.1",
         CONTROL_PLANE_PORT: invalidPort,
-        CONTROL_PLANE_DB: join(temp, `invalid-${invalidPort || "empty"}.db`),
+        CONTROL_PLANE_DB: dbPath,
         CONTROL_PLANE_USAGE_PRICING_URL: "off",
       },
       stdio: ["ignore", "pipe", "pipe"],
@@ -118,5 +120,6 @@ test("control plane rejects malformed CONTROL_PLANE_PORT values before opening i
     });
     assert.notEqual(exitCode, 0, `expected failure for CONTROL_PLANE_PORT=${JSON.stringify(invalidPort)}`);
     assert.match(stderr, /invalid CONTROL_PLANE_PORT/u);
+    assert.equal(existsSync(dbPath), false, `database should not be created for CONTROL_PLANE_PORT=${JSON.stringify(invalidPort)}`);
   }
 });

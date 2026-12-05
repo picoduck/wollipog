@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { startControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
+import { startControlPlaneProcess, type StartedControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
 import { PROTOCOL_VERSION } from "@wollipog/protocol";
 import { hashToken } from "./auth.js";
 import { ControlPlaneDb } from "./db.js";
@@ -116,24 +116,24 @@ test(
       agentId: "claude", driver: "claude-code", title: "Before lock", useWorktree: false, config: {}, now });
     seed.close();
 
-    const cp = await startControlPlaneProcess({
+    const sockets = new Set<StrictSocket>();
+    let inspectionDb: DatabaseSync | undefined;
+    let cp: StartedControlPlaneProcess | undefined;
+    t.after(async () => {
+      for (const socket of sockets) {
+        if (socket.readyState < 2) socket.close();
+      }
+      await cp?.stop();
+      inspectionDb?.close();
+      rmSync(temp, { recursive: true, force: true });
+    });
+    cp = await startControlPlaneProcess({
       cwd: REPO_ROOT,
       env: {
         ...process.env,
         CONTROL_PLANE_DB: databasePath,
       },
       timeoutMs: 20_000,
-    });
-
-    const sockets = new Set<StrictSocket>();
-    let inspectionDb: DatabaseSync | undefined;
-    t.after(async () => {
-      for (const socket of sockets) {
-        if (socket.readyState < 2) socket.close();
-      }
-      await cp.stop();
-      inspectionDb?.close();
-      rmSync(temp, { recursive: true, force: true });
     });
 
     const { child, origin: httpBase, wsOrigin: wsBase } = cp;

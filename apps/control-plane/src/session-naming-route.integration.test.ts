@@ -7,7 +7,7 @@ import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { startControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
+import { startControlPlaneProcess, type StartedControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
 import { hashToken } from "./auth.js";
 import { ControlPlaneDb } from "./db.js";
 import { defaultLocalDeviceTokenPath, loadOrCreateLocalDeviceToken } from "./local-device-credential.js";
@@ -76,7 +76,12 @@ test("the real auth gate admits organization members and non-personal administra
   });
   reseed.close();
 
-  const cp = await startControlPlaneProcess({
+  let cp: StartedControlPlaneProcess | undefined;
+  t.after(async () => {
+    await cp?.stop();
+    rmSync(temp, { recursive: true, force: true });
+  });
+  cp = await startControlPlaneProcess({
     cwd: REPO_ROOT,
     env: {
       ...process.env,
@@ -87,10 +92,6 @@ test("the real auth gate admits organization members and non-personal administra
       WOLLIPOG_TITLE_MODEL_API_KEY: "",
     },
     timeoutMs: 20_000,
-  });
-  t.after(async () => {
-    await cp.stop();
-    rmSync(temp, { recursive: true, force: true });
   });
 
   const base = cp.origin;

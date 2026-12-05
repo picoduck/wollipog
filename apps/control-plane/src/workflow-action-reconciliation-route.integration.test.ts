@@ -6,7 +6,7 @@ import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import { startControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
+import { startControlPlaneProcess, type StartedControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
 import {
   PROTOCOL_VERSION,
   WOLLIPOG_AGENT_ACTOR_SESSION_HEADER,
@@ -314,8 +314,15 @@ function sessionSnapshot(id: string, agentId: string, driver: "claude-code" | "c
 async function startControlPlane(t: TestContext, childDriver: ChildDriver) {
   const temp = mkdtempSync(join(tmpdir(), "wollipog-workflow-action-reconciliation-"));
   const database = join(temp, "control-plane.db");
+  let cp: StartedControlPlaneProcess | undefined;
+  let runner: WebSocket | null = null;
+  t.after(async () => {
+    runner?.close();
+    await cp?.stop();
+    rmSync(temp, { recursive: true, force: true });
+  });
   const command = seed(database, childDriver);
-  const cp = await startControlPlaneProcess({
+  cp = await startControlPlaneProcess({
     cwd: REPO_ROOT,
     env: {
       ...process.env,
@@ -325,12 +332,6 @@ async function startControlPlane(t: TestContext, childDriver: ChildDriver) {
     timeoutMs: 15_000,
   });
   const { port } = cp;
-  let runner: WebSocket | null = null;
-  t.after(async () => {
-    runner?.close();
-    await cp.stop();
-    rmSync(temp, { recursive: true, force: true });
-  });
 
   runner = new WebSocket(`ws://127.0.0.1:${port}/runner`);
   const inbox = new JsonInbox(runner);

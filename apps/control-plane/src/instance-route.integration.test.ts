@@ -7,7 +7,11 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { startControlPlaneProcess, stopControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
+import {
+  startControlPlaneProcess,
+  stopControlPlaneProcess,
+  type StartedControlPlaneProcess,
+} from "@wollipog/test-support/control-plane-process";
 import {
   CONTROL_PLANE_API_VERSION,
   PROTOCOL_VERSION,
@@ -426,12 +430,17 @@ test("two real control planes isolate identical ids and persist identity and dat
   seedControlPlane(firstDb, firstSeed);
   seedControlPlane(secondDb, secondSeed);
 
+  // Track each child as soon as its individual startup settles so a partial Promise.all failure
+  // still tears down the healthy sibling.
+  const startTracked = (database: string) =>
+    startControlPlane(database).then((started) => {
+      children.add(started.child);
+      return started;
+    });
   const [first, second] = await Promise.all([
-    startControlPlane(firstDb),
-    startControlPlane(secondDb),
+    startTracked(firstDb),
+    startTracked(secondDb),
   ]);
-  children.add(first.child);
-  children.add(second.child);
   const firstPort = first.port;
   const secondPort = second.port;
   assert.notEqual(firstPort, secondPort);
@@ -760,11 +769,12 @@ test("a cold start still recovers stale live runner, box, session, and shell sta
   assert.equal(stale.boxes[0]?.status, "online");
   assert.equal(stale.sessions[0]?.status, "running");
   assert.equal(stale.session_shells[0]?.status, "running");
-  const server = await startControlPlane(database);
+  let server: StartedControlPlaneProcess | undefined;
   t.after(async () => {
-    await server.stop();
+    await server?.stop();
     rmSync(temp, { recursive: true, force: true });
   });
+  server = await startControlPlane(database);
   await waitForInstance(server.port, seed.deviceToken, server.child, server.logs);
   const recovered = sharedRows(database);
   assert.equal(recovered.runners[0]?.status, "offline");

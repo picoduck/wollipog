@@ -24,7 +24,7 @@ import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { startControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
+import { startControlPlaneProcess, type StartedControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
 import { PROTOCOL_VERSION } from "@wollipog/protocol";
 import { hashToken } from "./auth.js";
 import { ControlPlaneDb } from "./db.js";
@@ -205,7 +205,16 @@ test("skill routes are member-scoped and agents_updated refreshes the skills_syn
   });
   reseed.close();
 
-  const cp = await startControlPlaneProcess({
+  const sockets = new Set<WebSocket>();
+  let cp: StartedControlPlaneProcess | undefined;
+  t.after(async () => {
+    for (const socket of sockets) {
+      if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) socket.close();
+    }
+    await cp?.stop();
+    rmSync(temp, { recursive: true, force: true });
+  });
+  cp = await startControlPlaneProcess({
     cwd: REPO_ROOT,
     env: {
       ...process.env,
@@ -214,14 +223,6 @@ test("skill routes are member-scoped and agents_updated refreshes the skills_syn
     timeoutMs: 20_000,
   });
   const { port } = cp;
-  const sockets = new Set<WebSocket>();
-  t.after(async () => {
-    for (const socket of sockets) {
-      if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) socket.close();
-    }
-    await cp.stop();
-    rmSync(temp, { recursive: true, force: true });
-  });
 
   const httpBase = cp.origin;
 

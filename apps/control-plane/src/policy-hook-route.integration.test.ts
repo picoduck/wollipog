@@ -8,7 +8,11 @@ import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
-import { startControlPlaneProcess, stopControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
+import {
+  startControlPlaneProcess,
+  stopControlPlaneProcess,
+  type StartedControlPlaneProcess,
+} from "@wollipog/test-support/control-plane-process";
 import { hashToken } from "./auth.js";
 import { ATTACHED_DB_BUSY_TIMEOUT_MS, ControlPlaneDb } from "./db.js";
 import {
@@ -107,19 +111,20 @@ function seed(database: string): void {
 test("real policy-hook route enforces the per-session credential, lifecycle, driver, and route", async () => {
   const root = mkdtempSync(join(tmpdir(), "wollipog-hook-route-"));
   const database = join(root, "control-plane.db");
-  seed(database);
-  const cp = await startControlPlaneProcess({
-    cwd: REPO_ROOT,
-    env: {
-      ...process.env,
-      CONTROL_PLANE_DB: database,
-      CONTROL_PLANE_LOCAL_TOKEN_FILE: join(root, "local-device.token"),
-    },
-    timeoutMs: 15_000,
-  });
-  const { port } = cp;
+  let cp: StartedControlPlaneProcess | undefined;
   let hookChild: ChildProcess | null = null;
   try {
+    seed(database);
+    cp = await startControlPlaneProcess({
+      cwd: REPO_ROOT,
+      env: {
+        ...process.env,
+        CONTROL_PLANE_DB: database,
+        CONTROL_PLANE_LOCAL_TOKEN_FILE: join(root, "local-device.token"),
+      },
+      timeoutMs: 15_000,
+    });
+    const { port } = cp;
     const live = new DatabaseSync(database, { timeout: ATTACHED_DB_BUSY_TIMEOUT_MS });
     live.prepare(
       "UPDATE sessions SET status=CASE WHEN id='session-idle' THEN 'idle' ELSE 'running' END",
@@ -340,7 +345,7 @@ test("real policy-hook route enforces the per-session credential, lifecycle, dri
     })).status, 401, "a hook token is not a general API credential");
   } finally {
     if (hookChild) await stopControlPlaneProcess(hookChild);
-    await cp.stop();
+    await cp?.stop();
     rmSync(root, { recursive: true, force: true });
   }
 });

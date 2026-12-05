@@ -9,7 +9,7 @@ import { join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { startControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
+import { startControlPlaneProcess, type StartedControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
 import { DEFAULT_ORCHESTRATOR_DEFAULTS, HUMAN_ONLY_PARENT_CONTROL_POLICY, PROTOCOL_VERSION, WOLLIPOG_AGENT_ACTOR_SESSION_HEADER, pendingRequests,
   type CampaignControl, type RunnerMetadata, type SessionView, type WorkflowDecisionView } from "@wollipog/protocol";
 import { hashToken } from "./auth.js";
@@ -71,15 +71,16 @@ function seed(database: string): void {
 async function startControlPlane(t: TestContext) {
   const temp = mkdtempSync(join(tmpdir(), "wollipog-follow-up-limit-"));
   const database = join(temp, "control-plane.db");
+  let cp: StartedControlPlaneProcess | undefined;
+  let runner: WebSocket | null = null;
+  t.after(async () => { runner?.close(); await cp?.stop(); rmSync(temp, { recursive: true, force: true }); });
   seed(database);
-  const cp = await startControlPlaneProcess({
+  cp = await startControlPlaneProcess({
     cwd: REPO_ROOT,
     env: { ...process.env, CONTROL_PLANE_DB: database, CONTROL_PLANE_LOCAL_TOKEN_FILE: join(temp, "local-device.token") },
     timeoutMs: 15_000,
   });
   const { port } = cp;
-  let runner: WebSocket | null = null;
-  t.after(async () => { runner?.close(); await cp.stop(); rmSync(temp, { recursive: true, force: true }); });
   runner = new WebSocket(`ws://127.0.0.1:${port}/runner`);
   const messages: Array<Record<string, unknown>> = [];
   runner.addEventListener("message", (event) => {

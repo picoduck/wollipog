@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { startControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
+import { startControlPlaneProcess, type StartedControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
 import {
   RUNNER_CAPABILITY_MIN_PROTOCOL,
   runnerCapabilityRequirement,
@@ -41,18 +41,19 @@ test("a legacy runner's discard refusal returns the shared sentence and structur
     seed.updateSessionStatus("s", "idle", Date.now());
   } finally { seed.close(); }
   let socket: WebSocket | undefined;
-  const cp = await startControlPlaneProcess({
+  let cp: StartedControlPlaneProcess | undefined;
+  t.after(async () => {
+    socket?.close();
+    await cp?.stop();
+    rmSync(root, { recursive: true, force: true });
+  });
+  cp = await startControlPlaneProcess({
     cwd: resolve(fileURLToPath(new URL("../../..", import.meta.url))),
     env: { ...process.env, CONTROL_PLANE_DB: database },
     timeoutMs: 15_000,
     logLimit: 8_192,
   });
   const { port, origin: url } = cp;
-  t.after(async () => {
-    socket?.close();
-    await cp.stop();
-    rmSync(root, { recursive: true, force: true });
-  });
   socket = new WebSocket(`ws://127.0.0.1:${port}/runner`);
   const waitFrame = (type: string) => new Promise<Record<string, unknown>>((done, reject) => {
     const timer = setTimeout(() => { cleanup(); reject(new Error(`missing ${type}: ${cp.logs()}`)); }, 5000);
