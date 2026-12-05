@@ -44,7 +44,8 @@ export function antigravityToolOperation(tool: Record<string, unknown>,
   if (!kind) return drop("unsupported native tool");
   if (tool.kind !== kind) return drop("unexpected file tool kind");
   const nativeTargetKey = tool.name === "view_file" ? "AbsolutePath" : tool.name === "read_file" ? "Path" : undefined;
-  if (Object.keys(raw).some((key) => !FILE_ARGUMENT_KEYS.has(key) && !explanation(key) && key !== nativeTargetKey)) {
+  if (Object.keys(raw).some((key) => !FILE_ARGUMENT_KEYS.has(key) && !explanation(key) && key !== nativeTargetKey &&
+      !(key === "Append" && tool.name === "write_to_file" && typeof raw.Append === "boolean"))) {
     return drop("unexpected file argument");
   }
   const targetKeys = nativeTargetKey ? [...FILE_TARGET_KEYS, nativeTargetKey] : FILE_TARGET_KEYS;

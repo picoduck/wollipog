@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { after, before, beforeEach, test } from "node:test";
-import type { AcpMcpStdioServer, AcpRuntimeCapabilities, AgentCapabilities, AgentDefinition, AntigravitySetupView, SessionConfig, SessionEventPayload, SessionLaunchSpec } from "@wollipog/protocol";
+import type { AcpMcpStdioServer, AcpRuntimeCapabilities, AgentDefinition, AntigravitySetupView, SessionConfig, SessionEventPayload, SessionLaunchSpec } from "@wollipog/protocol";
 import { campaignContainedOperation, HUMAN_ONLY_PARENT_CONTROL_POLICY, PROTOCOL_VERSION, resolveCampaignAuthority, WOLLIPOG_AGENT_ACTOR_SESSION_HEADER } from "@wollipog/protocol";
 import { agentControlTokenPath, markAgentControlCredentialReady, provisionAgentControl, relayAgentControlRequest, removeAgentControlFiles } from "./agent-control.js";
 import { AGENT_CONTROL_RELAY_KEY_ENV, AGENT_CONTROL_RELAY_KEY_FILE_ENV, AgentControlRelaySockets } from "./agent-control-relay.js";
@@ -32,7 +32,7 @@ import {
 import { effectiveAcpCompatibility } from "./session-manager.js";
 import { AntigravitySetupSupervisor, antigravityCredentialContext } from "./antigravity-setup.js";
 import { AcpDriver } from "./drivers/acp-driver.js";
-import type { DriverOptions } from "./drivers/driver.js";
+import type { AcpSessionState, DriverOptions } from "./drivers/driver.js";
 import { spawnAgent } from "./spawn.js";
 
 // Google's CLI is the credential-free fixture fixtures/antigravity/fake-agy.mjs, which models the
@@ -288,7 +288,7 @@ interface Observed {
   stderr: string[];
   auth: string[];
   acp: AcpRuntimeCapabilities[];
-  state: Array<{ capabilities: AgentCapabilities; config: SessionConfig }>;
+  state: AcpSessionState[];
   handoffDelivered: number;
   providerTurns: Array<["started" | "settled", string]>;
 }
@@ -338,7 +338,7 @@ function launchDriver(
     onProviderInitiatedTurn: (state: "started" | "settled", id: string) => seen.providerTurns.push([state, id]),
     onAuthStatus: (status: string) => seen.auth.push(status),
     onAcpCapabilities: (capabilities: AcpRuntimeCapabilities) => seen.acp.push(capabilities),
-    onAcpSessionState: (update: { capabilities: AgentCapabilities; config: SessionConfig }) => seen.state.push(update),
+    onAcpSessionState: (update: AcpSessionState) => seen.state.push(update),
     onConversationHandoffDelivered: () => {
       seen.handoffDelivered += 1;
       if (overrides.handoffRecordFails) throw new Error("EIO: metadata write failed");
@@ -972,6 +972,7 @@ test("Auto Mode is restored on resume and falls back visibly when Antigravity wi
   await fallback.driver.initialize();
   assert.equal(await fallback.driver.newSession(cwd), id);
   assert.equal(fallback.seen.state.at(-1)?.config.permissionMode, "default");
+  assert.equal(fallback.seen.state.at(-1)?.antigravityAutoFallback, true);
   assert.ok(fallback.seen.state.at(-1)?.capabilities.permissionModes?.includes("antigravity-full-permissions"),
     "Full Permissions Mode stays available where Auto is not");
   const warning = fallback.seen.events.find((event) => event.kind === "error" && event.nonFatal &&
@@ -984,6 +985,10 @@ test("Auto Mode is restored on resume and falls back visibly when Antigravity wi
   fallback.driver.resolvePermission(request.requestId, "deny");
   assert.equal(await prompt, "end_turn");
   assert.equal(existsSync(join(cwd, "fixture-command-ran")), false);
+  await fallback.driver.setConfig({ permissionMode: "plan" });
+  await fallback.driver.setConfig({ permissionMode: "default" });
+  assert.equal(fallback.seen.state.at(-1)?.config.permissionMode, "default");
+  assert.equal(fallback.seen.state.at(-1)?.antigravityAutoFallback, undefined, "an explicit mode change supersedes the fallback");
 });
 
 test("where AppArmor withholds Auto, the warning carries the exact host command for the agy this session launched", async () => {

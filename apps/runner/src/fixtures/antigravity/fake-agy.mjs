@@ -215,7 +215,7 @@ if (args[0] === "acp" && args[1] === "--login") {
         // Its view_file AbsolutePath selector also appears in the #5040 decoder fixtures.
         name: action === "read" ? "view_file" : "write_to_file",
         input: action === "read" ? { AbsolutePath: path, StartLine: 1 } : {
-          TargetFile: path, CodeContent: "edited after relaunch\n", Overwrite: true,
+          TargetFile: path, CodeContent: "edited after relaunch\n", Overwrite: true, Append: false,
           explanation: "Update the worktree fixture.",
         },
         kind: action, title: `File tracked.txt`,

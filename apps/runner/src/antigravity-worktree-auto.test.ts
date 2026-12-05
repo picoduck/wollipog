@@ -134,7 +134,7 @@ test("Antigravity worktree Auto checks tool identity and the physical location o
     name: "view_file", kind: "read", rawInput: { AbsolutePath: join(root, "inside"), StartLine: 1 },
   }), true);
   for (const [name, rawInput] of [
-    ["write_to_file", { TargetFile: join(root, "new"), CodeContent: "notes", Overwrite: true }],
+    ["write_to_file", { TargetFile: join(root, "new"), CodeContent: "notes", Append: true }],
     ["replace_file_content", { target_file: join(root, "inside"), TargetContent: "note", ReplacementContent: "notes" }],
     ["multi_replace_file_content", { TargetFile: join(root, "inside"), ReplacementChunks: [] }],
   ] as const) {
@@ -148,6 +148,7 @@ test("Antigravity worktree Auto checks tool identity and the physical location o
   assert.equal(allowsEdit("inside", { locations: [{ path: outside }] }), false);
   assert.equal(allowsEdit("inside", { locations: [{ path: "other-inside" }] }), false);
   assert.equal(allowsEdit("inside", { rawInput: { path: "inside", explanation: { path: outside } } }), false);
+  assert.equal(allowsEdit("inside", { name: "write_to_file", rawInput: { path: "inside", Append: "true" } }), false);
   assert.equal(allowsEdit("inside", { rawInput: { path: "inside", TargetFile: outside } }), false);
   assert.equal(allowsEdit("inside", { rawInput: { path: "inside", destination: outside } }), false);
   assert.equal(allowsEdit("inside", { kind: "execute" }), false);
