@@ -12892,7 +12892,7 @@ export class SessionsService {
         if (scopeRepos.length > 0 && !scopeRepos.some((entry) => entry.repository === repo.toLowerCase())) {
           return fail("The requested repository is outside this campaign's authorized repositories", 403);
         }
-        if (scopeRepos.length === 0 && this.requesterForgeDecisionLocation(requesting)) {
+        if (this.customRootPublicationNeedsLiveLocation(requesting) && this.requesterForgeDecisionLocation(requesting)) {
           if (!canAccess(requesting.id)) return fail("session not found", 404);
           if (isTerminal(requesting.status)) return fail("a terminal session cannot request a workflow decision", 409);
           const verified = await this.verifyStandaloneRepositoryLocation(requesting, repo, null);
@@ -18845,6 +18845,14 @@ export class SessionsService {
       this.directOwnerSelfControlled(child, decision.category);
   }
 
+  /** Whether a Custom campaign root has neither an explicit `issueScope` nor a recorded
+   * `repositories` list, so its direct follow-up publications must verify its registered checkout
+   * Location live (including when `issueNumbersRepository` is recorded, #4894, #5088). */
+  private customRootPublicationNeedsLiveLocation(session: SessionView): boolean {
+    const policy = session.orchestratorPolicy;
+    return Boolean(policy && policy.control?.mode !== "full_control" && !policy.issueScope && !policy.repositories?.length);
+  }
+
   private requiresDirectLocationVerification(
     session: SessionView,
     category: WorkflowDecisionCategory,
@@ -18859,7 +18867,7 @@ export class SessionsService {
     if (category !== "follow_up_issue_publication") return false;
     if (resolvedCampaignLaunchRepository(session) === null) return false;
     if (decision?.authorityEvaluation?.verifiedLocationId) return true;
-    return campaignScopeRepositories(session).length === 0 &&
+    return this.customRootPublicationNeedsLiveLocation(session) &&
       Boolean(this.requesterForgeDecisionLocation(session));
   }
 
