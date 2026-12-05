@@ -19,7 +19,7 @@ function gitlab(options: { host?: string; path?: string; remote?: string } = {})
     id: 9001, iid: 123, project_id: 42, title: "Obsolete task", description: "Original description", state: "opened",
     web_url: `${web}/-/issues/123`, updated_at: "2026-10-01T10:00:00Z", assignees: [{ username: "worker" }], labels: ["enhancement"],
   };
-  const lists = { related: [] as unknown[], closedBy: [] as unknown[], open: [] as unknown[] };
+  const lists = { related: [] as unknown[], closedBy: [] as unknown[], open: [] as unknown[], locked: [] as unknown[] };
   const mergeRequests = new Map<number, Record<string, unknown>>();
   let mergeBase: (commit: string) => string = (commit) => commit;
   const calls: Array<{ command: string; args: string[] }> = [];
@@ -51,6 +51,7 @@ function gitlab(options: { host?: string; path?: string; remote?: string } = {})
     if (target === `${base}/issues/123/related_merge_requests?per_page=100`) return JSON.stringify(lists.related);
     if (target === `${base}/issues/123/closed_by?per_page=100`) return JSON.stringify(lists.closedBy);
     if (target === `${base}/merge_requests?state=opened&per_page=100`) return JSON.stringify(lists.open);
+    if (target === `${base}/merge_requests?state=locked&per_page=100`) return JSON.stringify(lists.locked);
     const mr = /\/merge_requests\/(\d+)$/u.exec(target);
     if (mr && mergeRequests.has(Number(mr[1]))) return JSON.stringify(mergeRequests.get(Number(mr[1])));
     const bases = /\/repository\/merge_base\?refs\[\]=([0-9a-f]{40})&refs\[\]=main$/u.exec(target);
@@ -267,7 +268,7 @@ test("GitLab closure refuses digest drift before any mutation and never retries 
   }
 });
 
-test("#5100 GitLab closure inspection applies campaignPullRequests and retains conservative null fallback", async () => {
+test("#5100 GitLab closure inspection applies campaignPullRequests, scans locked MRs, and retains conservative null fallback", async () => {
   const f = gitlab();
   f.lists.open = [
     f.mergeRequest(77, { title: "Refs #123" }),
@@ -276,11 +277,14 @@ test("#5100 GitLab closure inspection applies campaignPullRequests and retains c
     f.mergeRequest(80, { title: "Campaign work for #123" }),
     f.mergeRequest(81, { title: "Outside work without mention" }),
   ];
+  f.lists.locked = [
+    f.mergeRequest(92, { state: "locked", title: "Campaign locked MR without mention" }),
+    f.mergeRequest(93, { state: "locked", title: "Outside locked MR without mention" }),
+  ];
   f.lists.related = [
     f.mergeRequest(77, { title: "Refs #123" }),
     f.mergeRequest(80, { title: "Campaign work for #123" }),
     f.mergeRequest(91, { state: "locked", title: "Outside locked mention #123" }),
-    f.mergeRequest(92, { state: "locked", title: "Campaign locked MR" }),
   ];
   f.lists.closedBy = [f.mergeRequest(78, { description: "Closes #123" })];
 
@@ -292,14 +296,20 @@ test("#5100 GitLab closure inspection applies campaignPullRequests and retains c
     [78, true], [79, false], [80, false], [92, false],
   ]);
 
+  const legacyCallsBefore = f.calls.length;
   const legacy = await inspectGithubIssueClosure(123, f.run);
   assert.equal(legacy.campaignPullRequests, undefined);
-  assert.deepEqual(legacy.openPullRequests.map((mr) => mr.number), [77, 78, 80, 91, 92]);
+  assert.deepEqual(legacy.openPullRequests.map((mr) => mr.number), [77, 78, 80, 91]);
+  assert.equal(f.calls.slice(legacyCallsBefore).some((call) => call.args.some((arg) => arg.includes("state=locked"))), false);
 
   const conservative = await inspectGithubIssueClosure(123, f.run, undefined, false, null);
   assert.equal(conservative.campaignPullRequests, null);
-  assert.deepEqual(conservative.openPullRequests.map((mr) => mr.number), [77, 78, 79, 80, 81, 91, 92],
-    "a null campaign list cannot exclude even a merge request without a mention");
+  assert.deepEqual(conservative.openPullRequests.map((mr) => mr.number), [77, 78, 79, 80, 81, 91, 92, 93],
+    "a null campaign list cannot exclude even an open or locked merge request without a mention");
+
+  const fullLocked = gitlab();
+  fullLocked.lists.locked = Array.from({ length: 100 }, (_, i) => fullLocked.mergeRequest(i + 2000, { state: "locked" }));
+  await assert.rejects(inspectGithubIssueClosure(123, fullLocked.run, undefined, false, [92]), /GitLab's bounded inspection limit was exceeded/);
 
   await assert.rejects(inspectGithubIssueClosure(123, f.run, undefined, false, [0]), /identities are incomplete/u);
 });
@@ -309,6 +319,7 @@ test("#5100 GitLab closure execution enforces campaignPullRequests and refuses b
     "shrunk-history",
     "new-campaign-no-mention",
     "new-campaign-mention",
+    "new-campaign-locked",
     "outside-closing",
     "missing-ledger",
     "closed-history",
@@ -330,6 +341,8 @@ test("#5100 GitLab closure execution enforces campaignPullRequests and refuses b
     } else if (mode === "new-campaign-mention") {
       f.lists.open = [f.mergeRequest(80, { title: "Refs #123" })];
       f.lists.related = [f.mergeRequest(80, { title: "Refs #123" })];
+    } else if (mode === "new-campaign-locked") {
+      f.lists.locked = [f.mergeRequest(80, { state: "locked", title: "Mid-merge campaign MR", description: "No mention" })];
     } else if (mode === "outside-closing") {
       f.lists.open = [f.mergeRequest(78, { description: "Closes #123" })];
       f.lists.closedBy = [f.mergeRequest(78, { description: "Closes #123" })];
@@ -363,4 +376,36 @@ test("#5100 GitLab closure execution enforces campaignPullRequests and refuses b
       }
     }
   }
+});
+
+test("#5100 GitLab campaign approvals bind a distinct forgeDigest so a legacy runner refuses across rollback", async () => {
+  const f = gitlab();
+  const legacy = await inspectGithubIssueClosure(123, f.run);
+  const { state: _state, ...filtered } = await inspectGithubIssueClosure(123, f.run, undefined, false, []);
+  assert.deepEqual(filtered.openPullRequests, []);
+  assert.deepEqual(filtered.campaignPullRequests, []);
+  assert.notEqual(filtered.forgeDigest, legacy.forgeDigest, "campaign-relatedness digest must differ from legacy digest even when both related sets are empty");
+
+  // Simulate rollback to a legacy runner after an unmentioned campaign MR opens: its shrink check
+  // passes on `[]`, and its GitLab inspection ignores `campaignPullRequests` (equivalent to legacy
+  // `undefined`), producing the legacy digest while retaining the v426 approval's `forgeDigest`.
+  // Execution must refuse before any GitLab mutation.
+  f.lists.open = [f.mergeRequest(80, { title: "Unmentioned campaign work", description: "No issue ref" })];
+  const approved: GithubIssueClosureSnapshot = {
+    ...filtered,
+    category: "issue_closure",
+    reason: "not_planned",
+    explanation: "Retire obsolete work.",
+    evidence: ["Verified"],
+    activeChildren: [],
+  };
+  const legacyReinspect = await inspectGithubIssueClosure(123, f.run);
+  assert.deepEqual(legacyReinspect.openPullRequests, []);
+  assert.notEqual(legacyReinspect.forgeDigest, approved.forgeDigest);
+  let begun = false;
+  const result = await executeGithubIssueClosure({ ...approved, campaignPullRequests: undefined }, f.run, () => { begun = true; return true; });
+  assert.equal(result.outcome, "refused");
+  assert.equal(result.refusal?.forgeWritten, false);
+  assert.equal(begun, false);
+  assert.equal(mutations(f).length, 0);
 });

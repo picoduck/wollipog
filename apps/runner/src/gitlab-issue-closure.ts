@@ -162,6 +162,10 @@ export async function inspectGitlabIssueClosure(
   const related = await boundedList(run, project, `${base}/issues/${issue}/related_merge_requests?per_page=${PAGE}`);
   const closing = await boundedList(run, project, `${base}/issues/${issue}/closed_by?per_page=${PAGE}`);
   const open = await boundedList(run, project, `${base}/merge_requests?state=opened&per_page=${PAGE}`);
+  // Locked MRs are mid-merge and absent from `state=opened`; include them project-wide when
+  // campaign relatedness is active so an unmentioned locked campaign MR cannot slip past closure.
+  const locked = campaignPullRequests === undefined
+    ? [] : await boundedList(run, project, `${base}/merge_requests?state=locked&per_page=${PAGE}`);
   const invalidMr = () => closureError("GitLab merge-request evidence is invalid");
   const evidence = (raw: unknown): Relevant | null => {
     const mr = record(raw, invalidMr);
@@ -177,15 +181,15 @@ export async function inspectGitlabIssueClosure(
   const mention = new RegExp(`(?:^|[^A-Za-z0-9_/])#${issue}(?![0-9])`, "u");
   const relevant = new Map<number, Relevant>();
   const listed = new Map<number, Relevant>();
-  for (const raw of open) {
+  for (const raw of [...open, ...locked]) {
     const mr = evidence(raw);
     if (!mr) continue;
-    listed.set(mr.number, mr);
+    if (!listed.has(mr.number)) listed.set(mr.number, mr);
     const text = `${mr.title}\n${mr.body}`;
     const isRelated = campaignPullRequests === undefined
       ? mention.test(text) || text.includes(target.url)
       : campaignPullRequests === null || campaignPullRequests.includes(mr.number);
-    if (isRelated) relevant.set(mr.number, mr);
+    if (isRelated && !relevant.has(mr.number)) relevant.set(mr.number, listed.get(mr.number) ?? mr);
   }
   for (const raw of related) {
     const mr = evidence(raw);
@@ -220,10 +224,13 @@ export async function inspectGitlabIssueClosure(
       delivery.push({ number: ref.number, headSha: ref.headSha, mergeCommitSha });
     }
   }
+  // Bind campaign-relatedness approvals to a distinct digest domain (#5100) so a legacy runner
+  // (which ignores `campaignPullRequests` on GitLab) cannot validate an approval across rollback.
   const forgeDigest = createHash("sha256").update(JSON.stringify({
     repository: project.repository, issue, id: String(target.id), title: target.title, body: target.description,
     state: target.state, updatedAt: target.updatedAt, assignees: target.assignees, labels: target.labels,
     relevant: sorted.map(closureDigestPullRequest),
+    ...(campaignPullRequests === undefined ? {} : { campaignRelatedness: true }),
   })).digest("hex");
   return { repository: project.repository, issue, title: target.title, url: target.url, state: target.state, forgeDigest,
     ...(campaignPullRequests === undefined ? {} : { campaignPullRequests: campaignPullRequests === null ? null : [...campaignPullRequests] }),
