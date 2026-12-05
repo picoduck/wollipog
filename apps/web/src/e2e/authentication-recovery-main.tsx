@@ -218,7 +218,10 @@ const options = baseline ? [{
   : [OPTION.acceptCurrent, OPTION.revalidate, OPTION.dismiss];
 
 const reason = baseline
-  ? "The recorded launcher evidence cannot prove continuity with the current installation. The session owner can review and explicitly establish a new recovery baseline. This does not prove the account changed. Establish Recovery Baseline explicitly accepts the selected installation and its current authenticated state for this session only. Changed inputs require another confirmation."
+  ? "The recorded launcher evidence cannot prove continuity with the current installation. The session owner can review and explicitly establish a new recovery baseline. This does not prove the account changed. Unsupported installations require restoring a supported installation. The interrupted prompt will not be replayed because delivery was uncertain. " +
+    (scenario === "baseline-preview"
+      ? "Review Recovery Baseline validates the selected installation before offering confirmation."
+      : "Establish Recovery Baseline explicitly accepts the selected installation and its current authenticated state for this session only. Changed inputs require another confirmation.")
   : signedOut
   ? "Claude Code reported that no account is signed in."
   : "Provider account identity mismatch: email differed. Account values are redacted.";

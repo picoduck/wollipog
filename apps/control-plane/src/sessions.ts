@@ -21679,6 +21679,8 @@ export class SessionsService {
   authorizeProviderAuthenticationBaseline(runnerId: string, request: {
     sessionId: string; recoveryRequestId: string; optionId: string; ownerUserId: string;
   }): boolean {
+    if (![request.sessionId, request.recoveryRequestId, request.optionId, request.ownerUserId].every(
+      value => typeof value === "string" && value.length > 0 && value.length <= 256)) return false;
     const session = this.db.getSession(request.sessionId);
     const owner = this.db.sessionOwnerUser(request.sessionId);
     const principal = owner && this.db.operatingHumanPrincipal(owner.userId, owner.organizationId);

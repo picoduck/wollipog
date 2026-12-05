@@ -30,7 +30,7 @@ function legacyScope(m: SessionMeta): string {
   });
 }
 
-for (const mode of ["commit", "restart", "changed", "account", "context", "credential", "env-launcher", "node-launcher",
+for (const mode of ["commit", "restart", "changed", "account", "context", "credential", "env-launcher", "node-launcher", "unsupported", "malformed",
   "revoked", "cancel", "anonymous", "old-plane"] as const) {
   test(`explicit persisted-block baseline transition: ${mode}`, async () => {
     const root = mkdtempSync(join(tmpdir(), "baseline-transition-"));
@@ -42,6 +42,8 @@ for (const mode of ["commit", "restart", "changed", "account", "context", "crede
       detectedAt: 1, phase: "turn" as const, delivery: "uncertain" as const,
       canStartLogin: true, configuredCredential: false,
       retry: { text: "must never replay", images: [] } };
+    if (mode === "unsupported") m.args = ["--call", "synthetic-unsupported"];
+    if (mode === "malformed") original.credentialScopeId = "malformed";
     store.create({ ...m, providerAuthBlock: original, pendingApproval: {
       kind: "authentication", requestId: "provider-auth:baseline-recovery", title: "Authentication Required",
       options: [{ optionId: "auth:baseline:preview", name: "Review Recovery Baseline", kind: "allow_once" }],
@@ -73,7 +75,7 @@ for (const mode of ["commit", "restart", "changed", "account", "context", "crede
       mode === "old-plane" ? undefined : "owner");
     try {
       await act("auth:baseline:preview");
-      if (mode === "anonymous" || mode === "old-plane") {
+      if (["anonymous", "old-plane", "unsupported", "malformed"].includes(mode)) {
         assert.equal(probes, 0);
         assert.deepEqual(store.readMeta(m.sessionId)!.providerAuthBlock, original);
         return;
