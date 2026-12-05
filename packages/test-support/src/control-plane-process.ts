@@ -198,6 +198,8 @@ export interface StartControlPlaneOptions {
   /** Optional streaming hooks attached synchronously before any output can arrive. */
   onStdout?: (chunk: string) => void;
   onStderr?: (chunk: string) => void;
+  /** Optional hook called synchronously right after `spawn()`, before readiness resolves. */
+  onSpawn?: (child: ChildProcess) => void;
 }
 
 export interface StartedControlPlaneProcess {
@@ -248,6 +250,7 @@ export async function startControlPlaneProcess(
   child.stderr?.on("data", (chunk) => capture(chunk, options.onStderr));
 
   try {
+    options.onSpawn?.(child);
     const port = await waitForControlPlaneListeningPort(child, {
       host,
       timeoutMs,

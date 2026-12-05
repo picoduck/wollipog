@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import {
   parseControlPlaneListeningPort,
+  startControlPlaneProcess,
   stopControlPlaneProcess,
   waitForControlPlaneListeningPort,
 } from "./control-plane-process.js";
@@ -74,4 +78,26 @@ test("waitForControlPlaneListeningPort surfaces early exit diagnostics including
     () => waitForControlPlaneListeningPort(child, { verifyHealth: false, timeoutMs: 5_000, getLogs: () => logs }),
     /control plane exited early \(1\)[\s\S]*EADDRINUSE/u,
   );
+});
+
+test("startControlPlaneProcess invokes onSpawn synchronously so teardown can stop an in-flight child", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "wollipog-cp-spawn-hook-"));
+  const entrypoint = join(dir, "never-ready.mjs");
+  writeFileSync(entrypoint, "setInterval(() => {}, 10_000);\n");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  let spawned: ReturnType<typeof spawn> | undefined;
+  const starting = startControlPlaneProcess({
+    cwd: dir,
+    entrypoint,
+    verifyHealth: false,
+    timeoutMs: 10_000,
+    onSpawn: (child) => { spawned = child; },
+  });
+  assert.ok(spawned, "onSpawn must fire synchronously before awaiting readiness");
+  assert.equal(spawned.exitCode, null);
+
+  await stopControlPlaneProcess(spawned);
+  await assert.rejects(() => starting, /control plane exited early/u);
+  assert.ok(spawned.exitCode !== null || spawned.signalCode !== null);
 });

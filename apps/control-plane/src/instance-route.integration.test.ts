@@ -136,7 +136,7 @@ function spawnControlPlaneOnPort(port: number, database: string): { child: Child
   return { child, logs: () => output };
 }
 
-function startControlPlane(database: string) {
+function startControlPlane(database: string, onSpawn?: (child: ChildProcess) => void) {
   return startControlPlaneProcess({
     cwd: REPO_ROOT,
     env: {
@@ -146,6 +146,7 @@ function startControlPlane(database: string) {
       CONTROL_PLANE_USAGE_PRICING_URL: "off",
     },
     timeoutMs: 20_000,
+    onSpawn,
   });
 }
 
@@ -412,7 +413,10 @@ test("two real control planes isolate identical ids and persist identity and dat
     agentToken: "second-agent-token",
   };
   const children = new Set<ChildProcess>();
+  const pendingStarts = new Set<Promise<unknown>>();
   t.after(async () => {
+    await Promise.all([...children].map((child) => stopControlPlaneProcess(child)));
+    await Promise.allSettled([...pendingStarts]);
     await Promise.all([...children].map((child) => stopControlPlaneProcess(child)));
     rmSync(temp, { recursive: true, force: true });
   });
@@ -430,13 +434,17 @@ test("two real control planes isolate identical ids and persist identity and dat
   seedControlPlane(firstDb, firstSeed);
   seedControlPlane(secondDb, secondSeed);
 
-  // Track each child as soon as its individual startup settles so a partial Promise.all failure
-  // still tears down the healthy sibling.
-  const startTracked = (database: string) =>
-    startControlPlane(database).then((started) => {
-      children.add(started.child);
-      return started;
-    });
+  // Register each child synchronously at spawn time and track in-flight start promises so a
+  // partial Promise.all failure stops any still-starting sibling before teardown removes `temp`.
+  const startTracked = (database: string) => {
+    const started = startControlPlane(database, (child) => { children.add(child); });
+    pendingStarts.add(started);
+    void started.then(
+      () => { pendingStarts.delete(started); },
+      () => { pendingStarts.delete(started); },
+    );
+    return started;
+  };
   const [first, second] = await Promise.all([
     startTracked(firstDb),
     startTracked(secondDb),
@@ -544,8 +552,7 @@ test("two real control planes isolate identical ids and persist identity and dat
 
   await first.stop();
   children.delete(first.child);
-  const restarted = await startControlPlane(firstDb);
-  children.add(restarted.child);
+  const restarted = await startTracked(firstDb);
   const restartedInfo = await waitForInstance(restarted.port, firstSeed.deviceToken, restarted.child, restarted.logs);
   assert.equal(restartedInfo.instanceId, firstInfo.instanceId);
   assert.notEqual(restartedInfo.instanceId, secondInfo.instanceId);
