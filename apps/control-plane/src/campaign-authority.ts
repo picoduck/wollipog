@@ -146,19 +146,23 @@ export function campaignIssueInScope(policy: SessionView["orchestratorPolicy"], 
   return issue.repository.toLowerCase() !== scope.repository.toLowerCase() || Boolean(policy?.issueNumbers?.includes(issue.number));
 }
 
-/** Whether a closure's issue is one the campaign holds (#4119): another repository's issue by the
- * repository-qualified scope, and the launch repository's by the numbers its runner enforces. */
+/** Whether a closure's issue is one the campaign holds (#4119, #5088): another repository's issue by
+ * the repository-qualified scope, and the launch repository's by the numbers its runner enforces.
+ * Conflicting recorded launch sources fail closed. */
 export function campaignClosureIssueHeld(policy: SessionView["orchestratorPolicy"], issue: { repository: string; number: number }): boolean {
   const scope = policy?.issueScope;
   if (scope && issue.repository.toLowerCase() !== scope.repository.toLowerCase()) return campaignScopeHolds(scope, issue);
+  const launch = resolvedCampaignLaunchRepository({ orchestratorPolicy: policy });
+  if (launch === null) return false;
+  if (launch && issue.repository.toLowerCase() !== launch) return false;
   return Boolean(policy?.issueNumbers?.includes(issue.number));
 }
 
-/** The campaign's launch repository: its Full Control boundary's, or the one its scope recorded.
- * Empty when neither is known, as for a legacy campaign that never saved one (#2664). */
-export function campaignLaunchRepository(root: Pick<SessionView, "orchestratorPolicy">): string {
-  const control = root.orchestratorPolicy?.control;
-  return (control?.mode === "full_control" ? control.boundary.repository : root.orchestratorPolicy?.issueScope?.repository ?? "").toLowerCase();
+/** Explicit authority launch repository recorded by Full Control or `issueScope`, lower-cased, or
+ * empty when neither is set. */
+function explicitCampaignLaunchRepository(policy: OrchestratorCampaignPolicy | undefined): string {
+  const control = policy?.control;
+  return (control?.mode === "full_control" ? control.boundary.repository : policy?.issueScope?.repository ?? "").toLowerCase();
 }
 
 /** The launch repository recorded on a campaign's policy (#5084): explicit authority (`control` or
@@ -167,7 +171,7 @@ export function campaignLaunchRepository(root: Pick<SessionView, "orchestratorPo
  * disagree so callers fail closed. */
 export function resolvedCampaignLaunchRepository(root: Pick<SessionView, "orchestratorPolicy">): string | null {
   const policy = root.orchestratorPolicy;
-  const primary = campaignLaunchRepository(root);
+  const primary = explicitCampaignLaunchRepository(policy);
   if (primary) return primary;
   const listed = policy?.control?.mode === "full_control" ? "" : policy?.repositories?.[0]?.repository.toLowerCase() ?? "";
   const seeded = policy?.issueNumbersRepository?.toLowerCase() ?? "";
@@ -175,24 +179,38 @@ export function resolvedCampaignLaunchRepository(root: Pick<SessionView, "orches
   return listed || seeded;
 }
 
-/** The repository named here, in lower case, when it is not the campaign's launch repository (#4119):
- * the launch repository's gates stay in the root's own checkout. Null for the launch repository, for
- * no repository, and for a legacy campaign that never recorded one. */
-export function campaignOtherRepository(root: Pick<SessionView, "orchestratorPolicy">, repository: string | undefined): string | null {
-  const launch = campaignLaunchRepository(root);
-  const named = repository?.toLowerCase();
-  return named && launch && named !== launch ? named : null;
+/** The campaign's launch repository, lower-cased: its Full Control boundary's, its scope's, or its
+ * agreeing Custom recorded repository / seed-grant repository (#5084, #5088). Empty when none is
+ * known (as for a legacy campaign, #2664) or when unscoped sources disagree. Callers that must
+ * distinguish legacy campaigns from conflicting sources read {@link resolvedCampaignLaunchRepository}. */
+export function campaignLaunchRepository(root: Pick<SessionView, "orchestratorPolicy">): string {
+  return resolvedCampaignLaunchRepository(root) ?? "";
 }
 
-/** The repositories the campaign's issue scope may hold, the launch repository first (#4118): a
- * Full Control boundary's entries, each with its verified Locations in order. A Custom campaign's
- * entries are the launch repository its scope recorded and the list its owner's approved additions
- * grew (#4117). */
+/** The repository named here, in lower case, when it is not the campaign's launch repository (#4119,
+ * #5088): the launch repository's gates stay in the root's own checkout. Returns the named
+ * repository when unscoped launch sources disagree so callers never treat it as the launch
+ * repository. Null for the launch repository, for no repository, and for a legacy campaign that
+ * never recorded one. */
+export function campaignOtherRepository(root: Pick<SessionView, "orchestratorPolicy">, repository: string | undefined): string | null {
+  const launch = resolvedCampaignLaunchRepository(root);
+  const named = repository?.toLowerCase();
+  if (!named) return null;
+  if (launch === null) return named;
+  return launch && named !== launch ? named : null;
+}
+
+/** The repositories the campaign's issue scope may hold, the launch repository first (#4118, #5088):
+ * a Full Control boundary's entries, each with its verified Locations in order. A Custom campaign's
+ * entries are its recorded launch repository (from `issueScope`, `issueNumbersRepository`, or
+ * `repositories`) and the list its owner's approved additions grew (#4117). Returns `[]` when
+ * unscoped launch sources disagree so callers fail closed. */
 export function campaignScopeRepositories(root: Pick<SessionView, "orchestratorPolicy">): CampaignBoundaryRepository[] {
   const control = root.orchestratorPolicy?.control;
   if (control?.mode === "full_control") return campaignBoundaryRepositories(control.boundary)
     .map((entry) => ({ repository: entry.repository.toLowerCase(), locationIds: entry.locationIds }));
-  const launch = campaignLaunchRepository(root);
+  const launch = resolvedCampaignLaunchRepository(root);
+  if (launch === null) return [];
   const listed = (root.orchestratorPolicy?.repositories ?? []).map((entry) => ({ repository: entry.repository.toLowerCase(), locationIds: entry.locationIds }));
   const own = listed.find((entry) => entry.repository === launch);
   return [...(launch ? [own ?? { repository: launch, locationIds: [] }] : []), ...listed.filter((entry) => entry.repository !== launch)];
