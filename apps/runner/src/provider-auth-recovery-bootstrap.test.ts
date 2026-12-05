@@ -30,6 +30,91 @@ function legacyScope(m: SessionMeta): string {
   });
 }
 
+for (const mode of ["commit", "restart", "changed", "account", "context", "credential", "env-launcher", "node-launcher",
+  "revoked", "cancel", "anonymous", "old-plane"] as const) {
+  test(`explicit persisted-block baseline transition: ${mode}`, async () => {
+    const root = mkdtempSync(join(tmpdir(), "baseline-transition-"));
+    let store = new SessionStore(join(root, "sessions"));
+    const m = meta({ command: mode === "env-launcher" ? "env" : mode === "node-launcher" ? "node" : "npx",
+      args: mode === "env-launcher" ? ["--", "/fixture/codex"] : mode === "node-launcher"
+        ? ["--no-warnings", "/fixture/codex.js"] : ["-y", "@openai/codex@1"], repoPath: root });
+    const original = { version: 1 as const, recoveryId: "baseline-recovery", credentialScopeId: legacyScope(m),
+      detectedAt: 1, phase: "turn" as const, delivery: "uncertain" as const,
+      canStartLogin: true, configuredCredential: false,
+      retry: { text: "must never replay", images: [] } };
+    store.create({ ...m, providerAuthBlock: original, pendingApproval: {
+      kind: "authentication", requestId: "provider-auth:baseline-recovery", title: "Authentication Required",
+      options: [{ optionId: "auth:baseline:preview", name: "Review Recovery Baseline", kind: "allow_once" }],
+    } });
+    let manager: SessionManager;
+    let probes = 0;
+    const controller = createTestProviderAuthRecovery(async () => {
+      probes++;
+      if (mode === "cancel" && probes === 2)
+        await internal().resolveProviderAuthentication(m.sessionId, "provider-auth:baseline-recovery", null);
+      return { stdout: "Logged in using ChatGPT", stderr: "" };
+    });
+    const sent: unknown[] = [];
+    const createManager = () => new SessionManager(message => {
+      sent.push(message);
+      if (message.type === "provider_baseline_authorization")
+        queueMicrotask(() => manager.resolveProviderBaselineAuthorization(message.requestId, mode !== "revoked"));
+    }, () => {}, store, "runner", undefined, (() => { assert.fail("provider launched"); }) as never,
+    undefined, 4, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+    undefined, [], undefined, undefined, undefined, undefined, undefined, undefined, controller);
+    const internal = () => manager as unknown as {
+      resolveProviderAuthentication(session: string, request: string, option: string | null,
+        person?: { kind: "user"; userId: string }, owner?: string): Promise<void>;
+    };
+    manager = createManager();
+    const act = (option: string) => internal().resolveProviderAuthentication(m.sessionId,
+      "provider-auth:baseline-recovery", option,
+      mode === "anonymous" ? undefined : { kind: "user", userId: "owner" },
+      mode === "old-plane" ? undefined : "owner");
+    try {
+      await act("auth:baseline:preview");
+      if (mode === "anonymous" || mode === "old-plane") {
+        assert.equal(probes, 0);
+        assert.deepEqual(store.readMeta(m.sessionId)!.providerAuthBlock, original);
+        return;
+      }
+      const preview = store.readMeta(m.sessionId)!.providerAuthBlock!.baselinePreview!;
+      assert.ok(preview?.id);
+      assert.equal(store.readMeta(m.sessionId)!.providerAuthBlock!.credentialScopeId, original.credentialScopeId);
+      assert.equal(store.readMeta(m.sessionId)!.providerAuthBaselineTransitions, undefined);
+      if (mode === "restart") {
+        store.flush(m.sessionId); manager.shutdownAll();
+        store = new SessionStore(join(root, "sessions")); manager = createManager();
+      }
+      if (mode === "changed") store.patchMeta(m.sessionId, { args: ["-y", "@openai/codex@2"] });
+      if (mode === "account") store.patchMeta(m.sessionId, { providerAccountId: "different-account" });
+      if (mode === "context") store.patchMeta(m.sessionId, { context: { kind: "wsl", distro: "synthetic" } });
+      if (mode === "credential") store.patchMeta(m.sessionId, { providerCredentialHome: "/fixture/different" });
+      const option = `auth:baseline:${preview.id}`;
+      await act(option);
+      const after = store.readMeta(m.sessionId)!;
+      if (["changed", "account", "context", "credential", "revoked", "cancel"].includes(mode)) {
+        assert.equal(after.providerAuthBlock!.credentialScopeId, original.credentialScopeId);
+        assert.equal(after.providerAuthBaselineTransitions, undefined);
+        if (["changed", "account", "context", "credential"].includes(mode))
+          assert.notEqual(after.providerAuthBlock!.baselinePreview!.id, preview.id);
+      } else {
+        assert.equal(after.providerAuthBlock, undefined);
+        assert.equal(after.providerCredentialScopeId, controller.describe(m)!.id);
+        assert.deepEqual(after.providerAuthBaselineTransitions?.map(receipt => [receipt.previewId, receipt.previousScopeId]),
+          [[preview.id, original.credentialScopeId]]);
+        assert.match(JSON.stringify(sent), /original input was not replayed/);
+        await act(option);
+        assert.equal(store.readMeta(m.sessionId)!.providerAuthBaselineTransitions?.length, 1);
+        store.flush(m.sessionId);
+        const disk = new SessionStore(join(root, "sessions")).readMeta(m.sessionId)!;
+        assert.equal(disk.providerCredentialScopeId, controller.describe(m)!.id);
+        assert.equal(disk.providerAuthBaselineTransitions?.length, 1);
+      }
+    } finally { manager.shutdownAll(); rmSync(root, { recursive: true, force: true }); }
+  });
+}
+
 const supported: [string, string[]][] = [
   ["codex", []], ["/fixture/codex", []], ["codex.cmd", []],
   ["node", ["codex-entry.js"]], ["node", ["--no-warnings", "--enable-source-maps", "--", "codex-entry.js"]],
@@ -220,7 +305,7 @@ test("persisted incompatible blocks refuse actual production recovery actions on
         };
         await internal.resolveProviderAuthentication(m.sessionId, "provider-auth:recovery", option!);
         assert.match(JSON.stringify(sent), /provider installation or credential context changed/);
-        assert.deepEqual(store.readMeta(m.sessionId)!.providerAuthBlock, before);
+        assert.deepEqual(store.readMeta(m.sessionId)!.providerAuthBlock, { ...before, baselineTransitionRequired: true });
         assert.equal(store.readMeta(m.sessionId)!.providerAuthBlock?.resolution, undefined);
         const inspected = await manager.inspectProviderAuthentication(m.sessionId, "provider-auth:recovery");
         assert.deepEqual(inspected, { ok: false, error: "the provider installation or credential context changed" });

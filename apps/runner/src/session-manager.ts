@@ -21431,6 +21431,7 @@ export class SessionManager {
     resolvedByParentSessionId?: string,
     resolvedBy?: unknown,
     automaticResponse?: unknown,
+    providerBaselineOwnerUserId?: string,
   ): void {
     // Who decided (#2628), recorded on this exact resolution. A Parent Control decision names its
     // parent session instead, and a malformed value is dropped rather than recorded.
@@ -21444,7 +21445,7 @@ export class SessionManager {
       return;
     }
     if (requestId.startsWith("provider-auth:")) {
-      void this.resolveProviderAuthentication(sessionId, requestId, optionId, decidedBy).catch(() => {
+      void this.resolveProviderAuthentication(sessionId, requestId, optionId, decidedBy, providerBaselineOwnerUserId).catch(() => {
         const meta = this.store.readMeta(sessionId);
         if (meta?.providerAuthBlock) {
           this.emitProviderAuthenticationCard(
@@ -26048,12 +26049,33 @@ export class SessionManager {
     inProgress = false,
   ): NonNullable<SessionMeta["pendingApproval"]> {
     const provider = providerDisplayName(meta.driver);
+    const baseline = !!(block.baselineTransitionRequired || block.baselinePreview);
     return {
       requestId: providerAuthenticationRequestId(block),
       title: inProgress ? `Signing In — ${provider}` : `Authentication Required — ${provider}`,
-      options: this.providerAuthenticationOptions(block, inProgress),
+      options: !inProgress && baseline
+        ? [
+            { optionId: block.baselinePreview ? `auth:baseline:${block.baselinePreview.id}` : "auth:baseline:preview",
+              name: block.baselinePreview ? "Establish Recovery Baseline" : "Review Recovery Baseline",
+              description: "Only the session owner can explicitly establish a baseline for the current installation.", kind: "allow_once" },
+            { optionId: "auth:dismiss", name: "Dismiss Recovery", description: "Dismiss without retrying provider work.", kind: "reject_once" },
+          ]
+        : [ ...this.providerAuthenticationOptions(block, inProgress),
+            ...(!inProgress && (meta.driver === "codex" || meta.driver === "codex-app-server")
+              ? [{ optionId: "auth:baseline:preview", name: "Review Recovery Baseline",
+                  description: "If the launcher changed, the session owner can review an explicit baseline transition.", kind: "allow_once" }]
+              : []),
+          ],
       kind: "authentication",
-      context: { toolName: provider, input: providerAuthenticationGuidance(meta, block, detail ?? block.reason) },
+      context: { toolName: provider, input: baseline
+          ? "The recorded launcher evidence cannot prove continuity with the current installation. " +
+            "The session owner can review and explicitly establish a new recovery baseline. " +
+            "This does not prove the account changed. Unsupported installations require restoring a supported installation. " +
+            (block.delivery === "uncertain" ? "The interrupted prompt will not be replayed because delivery was uncertain. " : "") +
+            (detail ?? (block.baselinePreview
+              ? "Establish Recovery Baseline explicitly accepts the selected installation and its current authenticated state for this session only. Changed inputs require another confirmation."
+              : "Review Recovery Baseline validates the selected installation before offering confirmation."))
+          : providerAuthenticationGuidance(meta, block, detail ?? block.reason) },
     };
   }
 
@@ -26311,6 +26333,7 @@ export class SessionManager {
     requestId: string,
     optionId: string | null,
     decidedBy?: PermissionResolver,
+    baselineOwnerUserId?: string,
   ): Promise<void> {
     const stored = this.store.readMeta(sessionId);
     if (!stored || stored.pendingApproval?.requestId !== requestId ||
@@ -26399,6 +26422,10 @@ export class SessionManager {
       this.emitProviderAuthenticationCard(stored, block, "The runner-owned sign-in was canceled. No prompt was retried.");
       return;
     }
+    if (optionId?.startsWith("auth:baseline:")) {
+      await this.transitionProviderAuthenticationBaseline(stored, requestId, optionId, decidedBy, baselineOwnerUserId);
+      return;
+    }
     if (!["auth:login", "auth:revalidate", "auth:accept-current"].includes(optionId) ||
         this.providerAuthOperations.has(block.credentialScopeId)) {
       this.emitProviderAuthenticationCard(stored, block, "An authentication operation is already in progress for this credential scope.");
@@ -26429,6 +26456,9 @@ export class SessionManager {
         if (!isCurrent()) return;
         const currentScope = controller.describe(meta);
         if (!currentScope || currentScope.id !== block.credentialScopeId) {
+          block = { ...block, baselineTransitionRequired: true };
+          this.store.patchMeta(sessionId, { providerAuthBlock: block });
+          this.store.flush(sessionId);
           this.emitProviderAuthenticationCard(meta, block, "The provider installation or credential context changed. Start recovery from the current session card.");
           return;
         }
@@ -26494,6 +26524,129 @@ export class SessionManager {
     } finally {
       this.providerAuthOperations.delete(block.credentialScopeId);
       this.surfaceProviderAuthentication(block.credentialScopeId);
+    }
+  }
+
+  private readonly providerBaselineAuthorizations = new Map<string, (allowed: boolean) => void>();
+
+  resolveProviderBaselineAuthorization(requestId: string, allowed: boolean): void {
+    this.providerBaselineAuthorizations.get(requestId)?.(allowed === true);
+  }
+
+  private authorizeProviderBaseline(sessionId: string, recoveryRequestId: string, optionId: string,
+    ownerUserId: string): Promise<boolean> {
+    return new Promise(resolve => {
+      const requestId = randomUUID();
+      const timer = setTimeout(() => finish(false), 10_000);
+      const finish = (allowed: boolean) => {
+        clearTimeout(timer);
+        this.providerBaselineAuthorizations.delete(requestId);
+        resolve(allowed);
+      };
+      this.providerBaselineAuthorizations.set(requestId, finish);
+      this.send({ type: "provider_baseline_authorization", requestId, sessionId,
+        recoveryRequestId, optionId, ownerUserId });
+    });
+  }
+
+  /** A proposal is never launch authority. Old control planes cannot supply the owner stamp. */
+  private async transitionProviderAuthenticationBaseline(
+    stored: SessionMeta, requestId: string, optionId: string,
+    decidedBy: PermissionResolver | undefined, ownerUserId: string | undefined,
+  ): Promise<void> {
+    const block = stored.providerAuthBlock!;
+    const controller = this.providerAuthRecovery!;
+    if (block.version !== 1 || !/^[a-f0-9]{64}$/.test(block.credentialScopeId) ||
+        !block.recoveryId || block.recoveryId.length > 256 ||
+        !["launch", "turn"].includes(block.phase) || !["not_delivered", "uncertain"].includes(block.delivery) ||
+        (block.expectedIdentityId !== undefined && !/^[a-f0-9]{64}$/.test(block.expectedIdentityId)) ||
+        (this.executionIsolation.mode === "bwrap" && stored.context.kind === "wsl" &&
+          this.authorizeSafeWslLaunch?.(stored) === true)) {
+      this.emitProviderAuthenticationCard(stored, block,
+        "This evidence or execution boundary cannot be migrated. Restore a supported installation or update the runner.");
+      return;
+    }
+    if (!ownerUserId || decidedBy?.kind !== "user" || decidedBy.userId !== ownerUserId ||
+        stored.status === "stopped" || block.resolution ||
+        !stored.pendingApproval?.options.some(option => option.optionId === optionId) ||
+        this.providerAuthOperations.has(block.credentialScopeId)) return;
+    const binding = (meta: SessionMeta) => createHash("sha256").update(JSON.stringify([
+      meta.sessionId, meta.providerAuthBlock?.recoveryId, meta.driver, meta.command, meta.args,
+      meta.env, meta.context, meta.executionTarget, meta.providerAccountId, meta.providerAccountProvider,
+      meta.providerCredentialHome, meta.providerConversationHome, meta.providerProfileId,
+    ])).digest("hex");
+    const sourceBinding = binding(stored);
+    const preparation = { sessionId: stored.sessionId, requestId, controller: new AbortController() };
+    const cardCurrent = this.providerAuthenticationPreparationCurrent(stored);
+    const current = () => !preparation.controller.signal.aborted && cardCurrent() &&
+      binding(this.store.readMeta(stored.sessionId)!) === sourceBinding;
+    this.providerAuthOperations.add(block.credentialScopeId);
+    this.providerAuthPreparations.set(block.credentialScopeId, preparation);
+    const home = this.launchPreparationProviderHome();
+    try {
+      const meta = structuredClone(stored);
+      await this.prepareLaunch?.(meta, { signal: preparation.controller.signal, isCurrent: current, providerHome: home });
+      if (!current()) return;
+      const scope = controller.describe(meta);
+      if (!scope?.baselineTransitionSupported || scope.id === block.credentialScopeId) {
+        this.emitProviderAuthenticationCard(stored, block,
+          "This runner cannot migrate this evidence. Restore a supported installation or update the runner, then review again.");
+        return;
+      }
+      const observation = await controller.revalidate(meta, home);
+      if (!current()) return;
+      if (observation.status !== "authenticated") {
+        this.emitProviderAuthenticationCard(stored, block, "The selected installation could not prove authentication. No baseline was changed.");
+        return;
+      }
+      const preview = block.baselinePreview;
+      const preparedBinding = binding(meta);
+      if (optionId === "auth:baseline:preview" || !preview || preview.id !== optionId.slice("auth:baseline:".length) ||
+          preview.ownerUserId !== ownerUserId || preview.sourceBinding !== sourceBinding ||
+          preview.preparedBinding !== preparedBinding || preview.scopeId !== scope.id ||
+          JSON.stringify(preview.observation) !== JSON.stringify({ status: observation.status,
+            ...(observation.identityId ? { identityId: observation.identityId } : {}),
+            ...(observation.identityEvidence ? { identityEvidence: observation.identityEvidence } : {}) })) {
+        const updated = { ...block, baselineTransitionRequired: true as const, baselinePreview: { id: randomUUID(), ownerUserId, sourceBinding,
+          preparedBinding, scopeId: scope.id, observation: { status: "authenticated" as const,
+            ...(observation.identityId ? { identityId: observation.identityId } : {}),
+            ...(observation.identityEvidence ? { identityEvidence: observation.identityEvidence } : {}) } } };
+        this.store.patchMeta(stored.sessionId, { providerAuthBlock: updated });
+        this.store.flush(stored.sessionId);
+        this.emitProviderAuthenticationCard(stored, updated,
+          "Review complete. Establish Recovery Baseline explicitly accepts the selected installation and its current authenticated state for this session only. Changed inputs require another confirmation.");
+        return;
+      }
+      if (!await this.waitForAuthenticationTurnSettlement(stored.sessionId, 100, 25, current) || !current()) return;
+      if (!await this.authorizeProviderBaseline(stored.sessionId, requestId, optionId, ownerUserId) || !current()) {
+        if (current()) this.emitProviderAuthenticationCard(stored, block,
+          "Current owner authorization could not be confirmed. No baseline was changed. Review the latest card and retry.");
+        return;
+      }
+      // No asynchronous boundary between final checks and this durable transition. Preserve the
+      // original evidence, retry coordinates, and uncertain-delivery marker in one metadata write.
+      const next = { ...block, credentialScopeId: scope.id, baselinePreview: undefined, baselineTransitionRequired: undefined,
+        expectedIdentityId: observation.identityId, expectedIdentityEvidence: observation.identityEvidence,
+        identityMismatch: false, reason: undefined, canStartLogin: scope.canStartLogin,
+        configuredCredential: scope.configuredCredential };
+      const latest = this.store.readMeta(stored.sessionId)!;
+      this.store.patchMeta(stored.sessionId, {
+        providerAuthBaselineTransitions: [...(latest.providerAuthBaselineTransitions ?? []), {
+          previewId: preview.id, recoveryId: block.recoveryId, ownerUserId, committedAt: Date.now(),
+          previousScopeId: block.credentialScopeId, previousIdentityId: block.expectedIdentityId,
+          previousIdentityEvidence: block.expectedIdentityEvidence, scopeId: scope.id,
+        }],
+        providerCredentialScopeId: scope.id, providerCredentialIdentityId: observation.identityId,
+        providerCredentialIdentityEvidence: observation.identityEvidence, providerAuthBlock: next,
+      });
+      this.store.flush(stored.sessionId);
+      await this.completeProviderAuthentication(stored.sessionId, next, observation, true, optionId, true, decidedBy);
+    } finally {
+      preparation.controller.abort();
+      if (this.providerAuthPreparations.get(block.credentialScopeId) === preparation)
+        this.providerAuthPreparations.delete(block.credentialScopeId);
+      await home.settle();
+      this.providerAuthOperations.delete(block.credentialScopeId);
     }
   }
 

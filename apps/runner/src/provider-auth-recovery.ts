@@ -44,6 +44,8 @@ export interface ProviderCredentialScope {
   provider: "claude" | "codex";
   canStartLogin: boolean;
   configuredCredential: boolean;
+  /** Only validated Codex launch grammar supports an explicit scope transition. */
+  baselineTransitionSupported?: boolean;
 }
 
 export interface ProviderAuthObservation {
@@ -329,6 +331,7 @@ export function describeProviderCredentialScope(
     id,
     provider,
     configuredCredential,
+    baselineTransitionSupported: provider === "codex" && !("unsupported" in launchFingerprint(meta)),
     canStartLogin: loginAvailable && !configuredCredential && meta.context.kind === "native" &&
       !("unsupported" in launchFingerprint(meta)),
   };

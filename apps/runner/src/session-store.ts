@@ -349,7 +349,20 @@ export interface SessionMeta {
   providerCredentialIdentityEvidence?: ProviderAuthIdentityEvidence;
   /** Durable authentication recovery state. Never projected into SessionSnapshot; the browser sees
    * only the bounded pendingApproval card and its random recovery request id. */
+  /** Runner-local audit; never projected to snapshots. Prior evidence is never reinterpreted. */
+  providerAuthBaselineTransitions?: Array<{
+    previewId: string; recoveryId: string; ownerUserId: string; committedAt: number;
+    previousScopeId: string; previousIdentityId?: string;
+    previousIdentityEvidence?: ProviderAuthIdentityEvidence;
+    scopeId: string;
+  }>;
   providerAuthBlock?: {
+    baselineTransitionRequired?: true;
+    baselinePreview?: {
+      id: string; ownerUserId: string; sourceBinding: string; preparedBinding: string;
+      scopeId: string; observation: { status: "authenticated"; identityId?: string;
+        identityEvidence?: ProviderAuthIdentityEvidence };
+    };
     version: 1;
     recoveryId: string;
     credentialScopeId: string;

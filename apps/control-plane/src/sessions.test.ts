@@ -16785,6 +16785,35 @@ test("a member's permission decision names them to the runner, and nothing else 
   assert.equal(parent.resolvedBy, undefined, "a Parent Control decision names its parent session instead");
 });
 
+test("baseline transitions require current owner authority at dispatch and commit", () => {
+  const { db, hub, svc } = makeHarness();
+  const id = seedSession(svc, hub);
+  db.raw().prepare("UPDATE session_ownership SET owner_kind='user', owner_id='usr_local_owner' WHERE session_id=?").run(id);
+  const owner = db.sessionOwnerUser(id)!;
+  assert.ok(owner);
+  const requestId = "provider-auth:baseline";
+  const optionId = "auth:baseline:preview";
+  db.setPendingApproval(id, { requestId, title: "Authentication Required", kind: "authentication",
+    options: [{ optionId, name: "Review Recovery Baseline", kind: "allow_once" }] });
+  const request = { sessionId: id, recoveryRequestId: requestId, optionId, ownerUserId: owner.userId };
+  const before = hub.sentOfType("resolve_permission").length;
+  for (const actor of [{ kind: "agent" as const, id: "agent" }, { kind: "human" as const },
+    { kind: "human" as const, id: "other" }]) {
+    assert.equal(svc.approve(id, requestId, optionId, actor).status, 403);
+  }
+  assert.equal(svc.approve(id, requestId, optionId, { kind: "human", id: owner.userId }, "parent").status, 403);
+  assert.equal(svc.approve(id, requestId, optionId, { kind: "human", id: owner.userId }, undefined, () => false).status, 403);
+  assert.equal(hub.sentOfType("resolve_permission").length, before);
+  assert.ok(svc.approve(id, requestId, optionId, { kind: "human", id: owner.userId }).ok);
+  assert.equal(hub.sentOfType("resolve_permission").at(-1)!.providerBaselineOwnerUserId, owner.userId);
+  assert.equal(svc.authorizeProviderAuthenticationBaseline(RUNNER_ID, request), true);
+  assert.equal(svc.authorizeProviderAuthenticationBaseline("other-runner", request), false);
+  assert.equal(svc.authorizeProviderAuthenticationBaseline(RUNNER_ID, { ...request, ownerUserId: "other" }), false);
+  assert.equal(svc.authorizeProviderAuthenticationBaseline(RUNNER_ID, { ...request, optionId: "auth:baseline:old" }), false);
+  db.setPendingApproval(id, null);
+  assert.equal(svc.authorizeProviderAuthenticationBaseline(RUNNER_ID, request), false);
+});
+
 test("authentication actions remain parked until the runner reports their outcome", () => {
   const { db, hub, svc } = makeHarness();
   const id = seedSession(svc, hub);

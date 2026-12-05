@@ -3297,9 +3297,12 @@ function handleCommand(msg: ControlPlaneToRunner): void {
       void agentControlFifoRelays?.close(msg.sessionId);
       void assistantProxies.revoke(msg.sessionId);
       break;
+    case "provider_baseline_authorization_result":
+      sessions.resolveProviderBaselineAuthorization(msg.requestId, msg.allowed);
+      break;
     case "resolve_permission":
       sessions.resolvePermission(msg.sessionId, msg.requestId, msg.optionId, msg.resolvedByParentSessionId, msg.resolvedBy,
-        msg.automaticResponse);
+        msg.automaticResponse, msg.providerBaselineOwnerUserId);
       break;
     case "answer_question":
       sessions.answerQuestion(msg.sessionId, msg.requestId, msg.answers, msg.action, msg.resolvedByParentSessionId,

@@ -325,6 +325,7 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
   sessionProviderAccountSwitch: 171,
   /** v180 current-identity inspection and account selection from an Authentication Required card. */
   providerAuthenticationAccountRecovery: 180,
+  providerAuthenticationBaselineTransition: 425,
   providerAccounts: 170,
   providerSetupReadiness: 357,
   /** v334 (#4353): a runner reports each account's billing and cooldown and rechecks a policy-chosen
@@ -10634,6 +10635,7 @@ export interface RunnerProcessingAckMessage {
 }
 
 export type RunnerToControlPlane =
+  | { type: "provider_baseline_authorization"; requestId: string; sessionId: string; recoveryRequestId: string; optionId: string; ownerUserId: string }
   | RunnerProcessingBarrierMessage
   | AssistantCredentialMessage
   | { type: "media_review_stop_acknowledged"; receipt: import("./media-active-stop.js").MediaActiveStopAcknowledgement }
@@ -11245,6 +11247,8 @@ export type PermissionResolver =
   | { kind: "policy"; policyId: string };
 
 export interface ResolvePermissionMessage {
+  /** v425: stamped only after the control plane verifies current session ownership. */
+  providerBaselineOwnerUserId?: string;
   type: "resolve_permission";
   sessionId: string;
   requestId: string;
@@ -12898,6 +12902,7 @@ export interface GitActionResultMessage {
 }
 
 export type ControlPlaneToRunner =
+  | { type: "provider_baseline_authorization_result"; requestId: string; allowed: boolean }
   | RunnerProcessingAckMessage
   | AssistantCredentialRegisteredMessage
   | AssistantCredentialRevokedMessage

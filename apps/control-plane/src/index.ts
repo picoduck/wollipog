@@ -1950,6 +1950,11 @@ app.register(async (instance) => {
         }
         break;
       }
+      case "provider_baseline_authorization": {
+        const allowed = svc.authorizeProviderAuthenticationBaseline(runnerId!, msg);
+        hub.sendToRunner(runnerId!, { type: "provider_baseline_authorization_result", requestId: msg.requestId, allowed });
+        break;
+      }
       case "durable_session_command_result":
       case "durable_session_command_update":
         if (!svc.onDurablePromptReceipt(runnerId!, msg)) {
