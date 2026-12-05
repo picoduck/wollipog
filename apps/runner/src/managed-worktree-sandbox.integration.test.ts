@@ -178,6 +178,7 @@ async function antigravityWorktreeAutoScenario(simulateBoundary: boolean, restri
   let selected: Awaited<ReturnType<SessionManager["requestWorktree"]>> | undefined;
   let relayRequests = 0;
   let inspectionRequests = 0;
+  let withholdsNativeAuto = withholdsAuto;
   const relay = new AgentControlRelaySockets((id, request, signal) => relayAgentControlRequest(id, request, signal,
     async (url, init) => {
       assert.equal(new Headers(init.headers).get(WOLLIPOG_AGENT_ACTOR_SESSION_HEADER), sessionId);
@@ -200,7 +201,7 @@ async function antigravityWorktreeAutoScenario(simulateBoundary: boolean, restri
   Object.defineProperty(manager, "prepareLaunch", {
     value: async (meta: SessionMeta) => {
       meta.env = { HOME: home, FAKE_AGY_STATE: state, FAKE_AGY_EXECUTABLE: agy,
-        FAKE_AGY_MODE: `auto_exec_eperm,worktree_auto_fixture${restricted ? ",silent_handoff" : ""}${withholdsAuto ? ",auto_unavailable" : ""}` };
+        FAKE_AGY_MODE: `auto_exec_eperm,worktree_auto_fixture${restricted ? ",silent_handoff" : ""}${withholdsNativeAuto ? ",auto_unavailable" : ""}` };
       let antigravityMcp: AcpMcpStdioServer | undefined;
       await provisionAgentControl(meta, {
         controlPlaneUrl: "ws://127.0.0.1/runner", controlPlaneProtocolVersion: PROTOCOL_VERSION,
@@ -230,14 +231,25 @@ async function antigravityWorktreeAutoScenario(simulateBoundary: boolean, restri
     assert.fail(`${description}: ${JSON.stringify(events().slice(-8))}`);
   }
   try {
-    assert.equal(await manager.start({
+    const spec = {
       sessionId, workspaceId: "repo", workspacePath: repoPath, agentId: ANTIGRAVITY_AGENT_ID,
-      driver: "acp", command: agy, args: ["acp"], context: { kind: "native" }, useWorktree: false,
+      driver: "acp" as const, command: agy, args: ["acp"], context: { kind: "native" as const }, useWorktree: false,
       config: { permissionMode: "auto" }, env: {},
-    }), true, JSON.stringify(events().slice(-8)));
+    };
+    assert.equal(await manager.start(spec), true, JSON.stringify(events().slice(-8)));
     if (withholdsAuto) {
       assert.equal(store.readMeta(sessionId)?.config.permissionMode, "default");
       assert.ok(events().some((event) => event.kind === "error" && event.source === "antigravity_auto_mode_fallback"));
+      // A fresh primary-checkout process advertises native Auto again. Keep that process in
+      // Default, even when an inherited prompt is queued, and retain the worktree-only choice.
+      withholdsNativeAuto = false;
+      assert.equal(await manager.start({ ...spec, config: { permissionMode: "default" } }), true);
+      assert.ok(store.readMeta(sessionId)?.capabilities?.permissionModes?.includes("auto"));
+      manager.prompt(sessionId, "Say hello before creating the worktree.");
+      await until(() => store.readMeta(sessionId)?.status === "idle" &&
+        events().some((event) => event.kind === "agent_response_completed"), "Primary-checkout prompt did not complete");
+      assert.equal(store.readMeta(sessionId)?.config.permissionMode, "default");
+      assert.equal(store.readMeta(sessionId)?.antigravityAutoFallback, true);
     }
     // The fake agy calls the shipped stdio adapter from the primary checkout. The synthetic
     // control plane forwards the session-authenticated worktree request to the real manager.
@@ -256,7 +268,9 @@ async function antigravityWorktreeAutoScenario(simulateBoundary: boolean, restri
       event.text.includes("Runner continued the task in worktree agent/antigravity-auto")));
     const calls: Array<{ method: string; activeMode?: string; promptTexts?: string[] }> =
       readFileSync(join(state, "calls.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
-    const prompts = calls.filter(({ method }) => method === "session/prompt");
+    const allPrompts = calls.filter(({ method }) => method === "session/prompt");
+    if (withholdsAuto) assert.equal(allPrompts[0]?.activeMode, "default");
+    const prompts = allPrompts.slice(withholdsAuto ? 1 : 0);
     assert.deepEqual(prompts.map(({ activeMode }) => activeMode),
       restricted ? [withholdsAuto ? "default" : "auto", "default", "default"] : ["auto", "auto"]);
     assert.match(prompts[0]?.promptTexts?.join("\n") ?? "", /create_worktree from the wollipog MCP server/u);

@@ -670,6 +670,7 @@ export class AcpClient {
       return;
     }
     await this.setPermissionMode(permissionMode);
+    this.antigravityAutoFallback = false;
     if (this.antigravityFullPermissions || this.antigravityWorktreeAutoSelected) {
       this.antigravityFullPermissions = false;
       this.antigravityWorktreeAutoSelected = false;

@@ -8699,6 +8699,9 @@ export class SessionManager {
       title: spec.title ?? "",
       titleSource: spec.titleSource ?? "generated",
       config: spec.config ?? {},
+      antigravityAutoFallback: driver === "acp" && spec.agentId === ANTIGRAVITY_AGENT_ID &&
+        prior?.agentId === spec.agentId && (spec.config?.permissionMode ?? "default") === "default"
+        ? prior.antigravityAutoFallback : undefined,
       antigravityFullControlChild: spec.antigravityFullControlChild,
       campaignBudgetDispatch: spec.campaignBudgetDispatch,
       campaignBudgetCheckpoint: undefined,
@@ -11162,7 +11165,7 @@ export class SessionManager {
           env: meta.env,
           ...(launchPreparation?.scrubInheritedEnv?.length ? { scrubInheritedEnv: launchPreparation.scrubInheritedEnv } : {}),
           ...effectiveAcpCompatibility(launchPreparation?.acpCompatibility, isolation, meta.antigravityFullControlChild),
-          config: canUseWorktreeAuto && meta.antigravityAutoFallback && meta.config.permissionMode === "default"
+          config: canUseWorktreeAuto && meta.antigravityAutoFallback && (meta.config.permissionMode ?? "default") === "default"
             ? { ...meta.config, permissionMode: ANTIGRAVITY_AUTO_MODE.id }
             : meta.config,
           artifactGuidance: meta.review ? "" : [
@@ -12175,9 +12178,9 @@ export class SessionManager {
     const meta = this.store.readMeta(sessionId);
     return normalizedConfig({
       ...normalizedConfig(meta?.config),
-      // A queued prompt may cross the worktree handoff. Carry the selected mode forward
-      // unless the caller chose another one. Drain reconciles this against the live catalog.
-      ...(meta?.antigravityAutoFallback ? { permissionMode: ANTIGRAVITY_AUTO_MODE.id } : {}),
+      // An inherited Default is just the current fallback. Leave mode selection to the launch
+      // so a prompt can cross a worktree rebind without requesting either Default or native Auto.
+      ...(meta?.antigravityAutoFallback ? { permissionMode: undefined } : {}),
       ...normalizedConfig(config),
     });
   }
@@ -14592,7 +14595,12 @@ export class SessionManager {
       durable?.failed("provider session cannot resume by id", "INVALID_COMMAND");
       return;
     }
-    if (config) this.patchSessionConfig(sessionId, config);
+    if (config) {
+      this.patchSessionConfig(sessionId, config);
+      if (meta.antigravityAutoFallback && config.permissionMode === "default") {
+        this.store.patchMeta(sessionId, { antigravityAutoFallback: undefined });
+      }
+    }
     let fresh = this.store.readMeta(sessionId)!;
     const pendingAccount = this.pendingProviderAccount(fresh);
     let switchedAccount: BoundProviderAccount | undefined;
@@ -15125,18 +15133,26 @@ export class SessionManager {
           entry.policyHookDecisionEvents = new Map();
         }
         const current = this.store.readMeta(sessionId);
+        // ACP can negotiate its effective mode after the prompt was queued. For an inherited
+        // mode, persist that negotiated value without sending a mode change to the provider.
+        const inheritedAntigravityMode = current?.driver === "acp" && current.agentId === ANTIGRAVITY_AGENT_ID &&
+          next.config && next.config.permissionMode === undefined;
+        const configuredDefault = current?.antigravityAutoFallback && next.config?.permissionMode === "default";
         if (next.config?.permissionMode === ANTIGRAVITY_AUTO_MODE.id &&
             current?.driver === "acp" && current.agentId === ANTIGRAVITY_AGENT_ID &&
             current.capabilities && !current.capabilities.permissionModes?.includes(ANTIGRAVITY_AUTO_MODE.id)) {
           // A prompt queued during launch may still carry the pre-negotiation Auto default.
           next.config = { ...next.config, permissionMode: current.config.permissionMode };
         }
-        if (next.config && !configsEqual(next.config, current?.config)) {
+        const effectiveConfig = inheritedAntigravityMode
+          ? { ...next.config, permissionMode: current.config.permissionMode } : next.config;
+        if (next.config && effectiveConfig && (configuredDefault || !configsEqual(effectiveConfig, current?.config))) {
           // Apply the config THIS prompt was sent with (see QueuedPrompt.config). Drivers pick
           // config up at turn start, so setting it here is exactly "this turn runs under it".
           try {
             await entry.client.setConfig(next.config);
-            this.patchSessionConfig(sessionId, next.config);
+            this.patchSessionConfig(sessionId, effectiveConfig);
+            if (configuredDefault) this.store.patchMeta(sessionId, { antigravityAutoFallback: undefined });
             if (next.config.maxToolCalls && !entry.toolCallIds) {
               entry.toolCallIds = new Set(
                 this.store.toolCallIds(sessionId),
@@ -15173,7 +15189,7 @@ export class SessionManager {
             continue;
           }
         }
-        entry.activeTurnConfig = normalizedConfig(next.config ?? this.store.readMeta(sessionId)?.config);
+        entry.activeTurnConfig = normalizedConfig(effectiveConfig ?? this.store.readMeta(sessionId)?.config);
         entry.currentDurable = next.durable;
         entry.currentDurablePromptSteerable = Boolean(next.durable && !next.sessionCommand &&
           !next.recoveredQuestion && !next.syntheticRecovery && !next.providerRecovery && !next.backgroundJobIds?.length);
