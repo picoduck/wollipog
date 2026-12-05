@@ -5,6 +5,7 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "apps/runner/src/agent-control-sandbox-cli*"
+      - "apps/runner/src/codex-app-worktree-sandbox.integration.test.ts"
       - "apps/runner/src/fixtures/sandboxed-cli-probe.mjs"
       - "apps/runner/src/review-sessions*"
       - "apps/runner/src/drivers/codex-app-server*"
@@ -89,6 +90,20 @@ jobs:
           }
           verify clean || exit $?
           verify invalid || exit $?
+      - name: Verify Managed Worktree Sandbox
+        env:
+          CODEX_BIN: ${{ runner.temp }}/codex/node_modules/.bin/codex
+        shell: bash
+        run: |
+          set -euo pipefail
+          output="$RUNNER_TEMP/codex-worktree-sandbox.tap"
+          rc=0
+          node --import tsx --test --test-reporter=tap --test-timeout=180000 apps/runner/src/codex-app-worktree-sandbox.integration.test.ts > "$output" 2>&1 || rc=$?
+          cat "$output"
+          if [ "$rc" -ne 0 ]; then exit "$rc"; fi
+          for expected in '# pass 2' '# fail 0' '# cancelled 0' '# skipped 0'; do
+            grep -qx "$expected" "$output" || exit 1
+          done
   review-skills:
     name: Codex Review Skills (${{ matrix.codex }})
     runs-on: ubuntu-24.04
