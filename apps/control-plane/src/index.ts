@@ -389,7 +389,13 @@ import {
 
 // Consume inherited launch material before initialization can create any descendants.
 const MANAGED_DESKTOP_IDENTITY = takeManagedDesktopIdentity();
-const PORT = Number(process.env.CONTROL_PLANE_PORT ?? 4317);
+const RAW_CONTROL_PLANE_PORT = process.env.CONTROL_PLANE_PORT;
+const CONFIGURED_PORT = RAW_CONTROL_PLANE_PORT === undefined
+  ? 4317
+  : /^\d+$/u.test(RAW_CONTROL_PLANE_PORT.trim())
+    ? Number(RAW_CONTROL_PLANE_PORT.trim())
+    : Number.NaN;
+let boundPort = CONFIGURED_PORT;
 const HOST = process.env.CONTROL_PLANE_HOST ?? "127.0.0.1";
 const TAILNET_ONLY = process.env.CONTROL_PLANE_TAILNET_ONLY === "1";
 const TOKEN = process.env.CONTROL_PLANE_TOKEN ?? "dev-local-token";
@@ -428,7 +434,7 @@ if (process.argv.includes("--version")) {
 if (process.argv.includes("--print-pair-url")) {
   try {
     const token = readLocalDeviceToken(LOCAL_DEVICE_TOKEN_PATH);
-    writeSync(1, `${localPairingUrl(PORT, token)}\n`);
+    writeSync(1, `${localPairingUrl(CONFIGURED_PORT, token)}\n`);
     process.exit(0);
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
@@ -450,6 +456,10 @@ if (PUBLIC_ORIGIN.error) {
   writeSync(2, `[control-plane] ${PUBLIC_ORIGIN.error}\n`);
   process.exit(1);
 }
+if (!Number.isInteger(CONFIGURED_PORT) || CONFIGURED_PORT < 0 || CONFIGURED_PORT > 65_535) {
+  writeSync(2, `[control-plane] invalid CONTROL_PLANE_PORT: ${RAW_CONTROL_PLANE_PORT}\n`);
+  process.exit(1);
+}
 
 const LOCAL_DEVICE_TOKEN = (() => {
   try {
@@ -461,7 +471,6 @@ const LOCAL_DEVICE_TOKEN = (() => {
   }
 })();
 const LOCAL_DEVICE_TOKEN_HASH = hashToken(LOCAL_DEVICE_TOKEN);
-const LOCAL_PAIRING_URL = localPairingUrl(PORT, LOCAL_DEVICE_TOKEN);
 
 const db = ControlPlaneDb.open(DB_PATH, {
   ...(ARTIFACT_BLOB_DIR ? { artifactBlobDir: ARTIFACT_BLOB_DIR } : {}),
@@ -549,7 +558,9 @@ app.addContentTypeParser("application/json", { parseAs: "string" }, (_req, body,
 registerAutomationTriggerContentTypeParser(app);
 
 const remoteAccess = new RemoteAccess({
-  statePath: `${DB_PATH}.remote-access.json`, port: PORT, instanceId: db.instanceId(),
+  statePath: `${DB_PATH}.remote-access.json`,
+  get port() { return boundPort; },
+  instanceId: db.instanceId(),
   configuredOrigin: PUBLIC_ORIGIN.origin,
   log: (data) => app.log.info(data, "remote access operation completed"),
 });
@@ -1277,7 +1288,7 @@ const pushSkillsSync = makeSkillsSyncPusher({
 const orchestrator = new BoxOrchestrator({
   db,
   hub,
-  cpPort: PORT,
+  get cpPort() { return boundPort; },
   issueCredential: makeManagedBoxRunnerCredentialIssuer(db),
   resolveBinary: makeBinaryResolver({
     repo: "picoduck/wollipog",
@@ -2523,7 +2534,7 @@ registerInstanceRoute(app, {
 registerHostAdminRoute(app, {
   localBootstrapPrincipal: (req) => authedLocalBootstrap(req),
   startedAt: STARTED_AT,
-  bind: { host: HOST, port: PORT, tailnetOnly: TAILNET_ONLY },
+  bind: { host: HOST, get port() { return boundPort; }, tailnetOnly: TAILNET_ONLY },
   get publicOrigin() { return remoteAccess.publicOrigin(); },
   publicOriginWarning: PUBLIC_ORIGIN.warning,
   webServed: () => webDist !== null,
@@ -2554,9 +2565,9 @@ registerRunnerAttestationRoute(app, db);
 app.get("/api/onboarding", async (): Promise<OnboardingInfo> => {
   const reachableIps = TAILNET_ONLY ? tailnetIpv4(lanIpv4()) : lanIpv4();
   return {
-    runnerWsUrl: buildRunnerWsUrl(HOST, PORT),
+    runnerWsUrl: buildRunnerWsUrl(HOST, boundPort),
     host: HOST,
-    port: PORT,
+    port: boundPort,
     lanIps: reachableIps,
     existingRunnerIds: db.listRunners().map((r) => r.runnerId),
   };
@@ -2657,7 +2668,7 @@ app.post("/api/devices", async (req, reply) => {
     token,
     pairing: {
       hosts: pairingHosts(HOST, TAILNET_ONLY ? tailnetIpv4(lanIpv4()) : lanIpv4()),
-      port: PORT,
+      port: boundPort,
       webServed: webDist !== null,
       boundBeyondLoopback: !isLoopbackBindHost(HOST),
       // Protocol v114+: the operator-configured dashboard origin, so a host CLI can print a
@@ -6162,7 +6173,11 @@ void (async () => {
     // Records are priced at ingestion and never re-priced, so on a first boot with no disk cache
     // give the rate table a bounded head start before runners reconnect and replay usage.
     await Promise.race([usagePricingReady, new Promise((resolve) => setTimeout(resolve, 5_000))]);
-    await app.listen({ port: PORT, host: HOST });
+    await app.listen({ port: CONFIGURED_PORT, host: HOST });
+    const listeningAddress = app.server.address();
+    if (listeningAddress && typeof listeningAddress === "object" && listeningAddress.port > 0) {
+      boundPort = listeningAddress.port;
+    }
     // Shell reconciliation is connection-owned state like the reset above: a duplicate process
     // that loses the port race must not flip the survivor's running shells to reconnecting.
     db.settleStartupState(Date.now());
@@ -6171,12 +6186,12 @@ void (async () => {
     db.campaignWorkLedger.openAttemptsChanged(Date.now());
     shellRegistry.reconcileStartup(Date.now());
     markStartupReady();
-    app.log.info(`control plane listening on http://${HOST}:${PORT}`);
+    app.log.info({ host: HOST, port: boundPort }, `control plane listening on http://${HOST}:${boundPort}`);
     if (PUBLIC_ORIGIN.origin) app.log.info(`public dashboard origin for pairing links: ${PUBLIC_ORIGIN.origin}`);
     if (PUBLIC_ORIGIN.warning) app.log.warn(PUBLIC_ORIGIN.warning);
     // Normal service stdout is commonly captured as a log. Reveal the credential automatically
     // only to an interactive terminal; `--print-pair-url` is the explicit non-interactive path.
-    if (process.stdout.isTTY) process.stdout.write(`[control-plane] Pair This Device: ${LOCAL_PAIRING_URL}\n`);
+    if (process.stdout.isTTY) process.stdout.write(`[control-plane] Pair This Device: ${localPairingUrl(boundPort, LOCAL_DEVICE_TOKEN)}\n`);
     // Re-bootstrap persisted boxes (auto_reconnect) now the control plane is up.
     orchestrator.rehydrate();
   } catch (err) {

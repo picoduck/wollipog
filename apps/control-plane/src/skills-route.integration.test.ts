@@ -18,15 +18,13 @@
  */
 
 import assert from "node:assert/strict";
-import { spawn, type ChildProcess } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { startControlPlaneProcess, type StartedControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
 import { PROTOCOL_VERSION } from "@wollipog/protocol";
 import { hashToken } from "./auth.js";
 import { ControlPlaneDb } from "./db.js";
@@ -91,18 +89,6 @@ class JsonInbox {
   }
 }
 
-async function reservePort(): Promise<number> {
-  const server = createServer();
-  await new Promise<void>((resolvePromise, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", resolvePromise);
-  });
-  const address = server.address();
-  assert.ok(address && typeof address === "object");
-  await new Promise<void>((resolvePromise, reject) => server.close((error) => error ? reject(error) : resolvePromise()));
-  return address.port;
-}
-
 async function openSocketWithInbox(url: string): Promise<{ socket: WebSocket; inbox: JsonInbox }> {
   const socket = new WebSocket(url);
   const inbox = new JsonInbox(socket);
@@ -119,29 +105,6 @@ async function openSocketWithInbox(url: string): Promise<{ socket: WebSocket; in
     socket.addEventListener("error", onError, { once: true });
   });
   return { socket, inbox };
-}
-
-async function stopChild(child: ChildProcess): Promise<void> {
-  if (child.exitCode !== null || child.signalCode !== null) return;
-  child.kill("SIGTERM");
-  const exited = new Promise<void>((resolvePromise) => child.once("exit", () => resolvePromise()));
-  if (await Promise.race([exited.then(() => true), delay(3_000).then(() => false)])) return;
-  child.kill("SIGKILL");
-  await Promise.race([exited, delay(3_000)]);
-}
-
-async function waitForHealth(baseUrl: string, child: ChildProcess, logs: () => string): Promise<void> {
-  for (let attempt = 0; attempt < 400; attempt++) {
-    if (child.exitCode !== null) throw new Error(`control plane exited early (${child.exitCode})\n${logs()}`);
-    try {
-      const response = await fetch(`${baseUrl}/healthz`);
-      if (response.ok) return;
-    } catch {
-      /* listen has not completed */
-    }
-    await delay(50);
-  }
-  throw new Error(`control plane did not become healthy\n${logs()}`);
 }
 
 function api(base: string, token: string, path: string, init: RequestInit = {}): Promise<Response> {
@@ -163,7 +126,6 @@ function skillPayload(name: string): string {
 }
 
 test("skill routes are member-scoped and agents_updated refreshes the skills_sync", { timeout: 60_000 }, async (t) => {
-  const port = await reservePort();
   const temp = mkdtempSync(join(tmpdir(), "wollipog-skills-route-"));
   const databasePath = join(temp, "control-plane.db");
   const ownerToken = loadOrCreateLocalDeviceToken(defaultLocalDeviceTokenPath(databasePath));
@@ -243,32 +205,26 @@ test("skill routes are member-scoped and agents_updated refreshes the skills_syn
   });
   reseed.close();
 
-  let output = "";
-  const child = spawn(process.execPath, ["--import", "tsx", "apps/control-plane/src/index.ts"], {
-    cwd: REPO_ROOT,
-    env: {
-      ...process.env,
-      CONTROL_PLANE_HOST: "127.0.0.1",
-      CONTROL_PLANE_PORT: String(port),
-      CONTROL_PLANE_DB: databasePath,
-    },
-    stdio: ["ignore", "pipe", "pipe"],
-    windowsHide: true,
-  });
-  const capture = (chunk: unknown) => { output = (output + String(chunk)).slice(-32_768); };
-  child.stdout?.on("data", capture);
-  child.stderr?.on("data", capture);
   const sockets = new Set<WebSocket>();
+  let cp: StartedControlPlaneProcess | undefined;
   t.after(async () => {
     for (const socket of sockets) {
       if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) socket.close();
     }
-    await stopChild(child);
+    await cp?.stop();
     rmSync(temp, { recursive: true, force: true });
   });
+  cp = await startControlPlaneProcess({
+    cwd: REPO_ROOT,
+    env: {
+      ...process.env,
+      CONTROL_PLANE_DB: databasePath,
+    },
+    timeoutMs: 20_000,
+  });
+  const { port } = cp;
 
-  const httpBase = `http://127.0.0.1:${port}`;
-  await waitForHealth(httpBase, child, () => output);
+  const httpBase = cp.origin;
 
   /* ---------- P1: skill routes are reachable by ordinary members (like /api/projects) ---------- */
 
@@ -575,5 +531,5 @@ test("skill routes are member-scoped and agents_updated refreshes the skills_syn
   runner.send(JSON.stringify({ type: "skill_adoption_recovery_result", runnerId: RUNNER_ID,
     requestId: restoreFrame.requestId, status: "restored", operation: { ...operation, state: "restored" } }));
   assert.equal((await restoreRequest).status, 200);
-  assert.equal(child.exitCode, null, `control plane exited during the skills scenario\n${output}`);
+  assert.equal(cp.child.exitCode, null, `control plane exited during the skills scenario\n${cp.logs()}`);
 });

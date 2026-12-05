@@ -1,14 +1,13 @@
 import assert from "node:assert/strict";
-import { spawn, type ChildProcess } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { startControlPlaneProcess, type StartedControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
 import { PROTOCOL_VERSION } from "@wollipog/protocol";
 import { hashToken } from "./auth.js";
 import { ControlPlaneDb } from "./db.js";
@@ -28,41 +27,6 @@ interface StrictSocket {
   once(event: "open", listener: () => void): void;
   once(event: "error", listener: (error: Error) => void): void;
   once(event: "close", listener: (code: number, reason: Buffer) => void): void;
-}
-
-async function reservePort(): Promise<number> {
-  const server = createServer();
-  await new Promise<void>((resolvePromise, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", resolvePromise);
-  });
-  const address = server.address();
-  assert.ok(address && typeof address === "object");
-  await new Promise<void>((resolvePromise, reject) => server.close((error) => error ? reject(error) : resolvePromise()));
-  return address.port;
-}
-
-async function stopChild(child: ChildProcess): Promise<void> {
-  if (child.exitCode !== null || child.signalCode !== null) return;
-  child.kill("SIGTERM");
-  const exited = new Promise<void>((resolvePromise) => child.once("exit", () => resolvePromise()));
-  if (await Promise.race([exited.then(() => true), delay(3_000).then(() => false)])) return;
-  child.kill("SIGKILL");
-  await Promise.race([exited, delay(3_000)]);
-}
-
-async function waitForHealth(baseUrl: string, child: ChildProcess, logs: () => string): Promise<void> {
-  for (let attempt = 0; attempt < 400; attempt++) {
-    if (child.exitCode !== null) throw new Error(`control plane exited early (${child.exitCode})\n${logs()}`);
-    try {
-      const response = await fetch(`${baseUrl}/healthz`);
-      if (response.ok) return;
-    } catch {
-      /* listen has not completed */
-    }
-    await delay(50);
-  }
-  throw new Error(`control plane did not become healthy\n${logs()}`);
 }
 
 function registerFrame(runnerId: string, token: string): string {
@@ -128,7 +92,6 @@ test(
   "runner persistence recovery is bounded and FIFO while malformed frames remain socket-isolated",
   { timeout: 60_000 },
   async (t) => {
-    const port = await reservePort();
     const temp = mkdtempSync(join(tmpdir(), "wollipog-frame-isolation-"));
     const databasePath = join(temp, "control-plane.db");
     const runnerToken = `wollipogr_${"a".repeat(43)}`;
@@ -153,36 +116,27 @@ test(
       agentId: "claude", driver: "claude-code", title: "Before lock", useWorktree: false, config: {}, now });
     seed.close();
 
-    let output = "";
-    const child = spawn(process.execPath, ["--import", "tsx", "apps/control-plane/src/index.ts"], {
-      cwd: REPO_ROOT,
-      env: {
-        ...process.env,
-        CONTROL_PLANE_HOST: "127.0.0.1",
-        CONTROL_PLANE_PORT: String(port),
-        CONTROL_PLANE_DB: databasePath,
-      },
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
-    });
-    const capture = (chunk: unknown) => { output = (output + String(chunk)).slice(-32_768); };
-    child.stdout?.on("data", capture);
-    child.stderr?.on("data", capture);
-
     const sockets = new Set<StrictSocket>();
     let inspectionDb: DatabaseSync | undefined;
+    let cp: StartedControlPlaneProcess | undefined;
     t.after(async () => {
       for (const socket of sockets) {
         if (socket.readyState < 2) socket.close();
       }
-      await stopChild(child);
+      await cp?.stop();
       inspectionDb?.close();
       rmSync(temp, { recursive: true, force: true });
     });
+    cp = await startControlPlaneProcess({
+      cwd: REPO_ROOT,
+      env: {
+        ...process.env,
+        CONTROL_PLANE_DB: databasePath,
+      },
+      timeoutMs: 20_000,
+    });
 
-    const httpBase = `http://127.0.0.1:${port}`;
-    const wsBase = `ws://127.0.0.1:${port}`;
-    await waitForHealth(httpBase, child, () => output);
+    const { child, origin: httpBase, wsOrigin: wsBase } = cp;
 
     const lock = inspectionDb = new DatabaseSync(databasePath);
     // Acquire the fixture’s write intent after any in-flight control-plane writer finishes.
@@ -196,7 +150,7 @@ test(
         if (predicate()) return;
         await delay(20);
       }
-      assert.fail(`condition did not become true\n${output}`);
+      assert.fail(`condition did not become true\n${cp.logs()}`);
     };
     const invalid = new StrictWebSocket(`${wsBase}/runner`);
     sockets.add(invalid);
@@ -231,15 +185,15 @@ test(
     await waitUntil(() => lock.prepare("SELECT title FROM sessions WHERE id=?").get(snapshot.id)?.title === "After lock");
     assert.equal(contender.readyState, 1, "registration survives a real lock longer than the busy timeout");
     child.stdout?.resume();
-    await waitUntil(() => output.includes("runner_persistence_contention"));
-    await waitUntil(() => output.includes("runner online: runner-frame-isolation"));
+    await waitUntil(() => cp.logs().includes("runner_persistence_contention"));
+    await waitUntil(() => cp.logs().includes("runner online: runner-frame-isolation"));
 
     lock.exec("BEGIN IMMEDIATE");
     contender.send(JSON.stringify({ type: "session_event", sessionId: snapshot.id, seq: 1,
       ts: Date.now(), payload: { kind: "assistant_message", text: "After event lock" } }));
     await delay(550);
     lock.exec("COMMIT");
-    assert.equal(contender.readyState, 1, `event ingest survives a deferred-transaction lock upgrade\n${output}`);
+    assert.equal(contender.readyState, 1, `event ingest survives a deferred-transaction lock upgrade\n${cp.logs()}`);
     await waitUntil(() => Boolean(lock.prepare("SELECT 1 FROM session_events WHERE session_id=? AND runner_seq=1")
       .get(snapshot.id)));
 
@@ -261,7 +215,7 @@ test(
     await delay(550);
     lock.exec("COMMIT");
     await waitUntil(() => lock.prepare("SELECT title FROM sessions WHERE id=?").get(snapshot.id)?.title === "Last update");
-    assert.equal(contender.readyState, 1, `runtime updates survive contention and remain FIFO\n${output}`);
+    assert.equal(contender.readyState, 1, `runtime updates survive contention and remain FIFO\n${cp.logs()}`);
 
     lock.exec("BEGIN IMMEDIATE");
     const exhausted = waitForClose(contender);
@@ -276,9 +230,9 @@ test(
     lock.exec("COMMIT");
     assert.equal(exhaustedClose.code, 1011);
     assert.equal(exhaustedClose.reason, "runner persistence unavailable");
-    await waitUntil(() => output.includes("runner_persistence_exhausted"));
+    await waitUntil(() => cp.logs().includes("runner_persistence_exhausted"));
     assert.ok(exhaustionMs >= 700 && exhaustionMs < 3000, `bounded persistence close took ${exhaustionMs}ms`);
-    assert.doesNotMatch(output, /malformed runner frame|runner frame handler threw/);
+    assert.doesNotMatch(cp.logs(), /malformed runner frame|runner frame handler threw/);
     sockets.delete(contender);
 
     // Each frame parses cleanly (cast-only parseMessage) but omits required fields, so the dispatch
@@ -302,7 +256,7 @@ test(
       sockets.delete(socket);
 
       // The server process must still be alive and serving after the poisoned frame.
-      assert.equal(child.exitCode, null, `control plane exited after frame ${frame}\n${output}`);
+      assert.equal(cp.child.exitCode, null, `control plane exited after frame ${frame}\n${cp.logs()}`);
       const health = await fetch(`${httpBase}/healthz`);
       assert.equal(health.status, 200, `healthz failed after frame ${frame}`);
     }

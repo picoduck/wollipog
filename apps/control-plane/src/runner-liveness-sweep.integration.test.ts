@@ -1,13 +1,12 @@
 import assert from "node:assert/strict";
-import { spawn, type ChildProcess } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { startControlPlaneProcess, type StartedControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
 import { PROTOCOL_VERSION, type RunnerView, type SessionView } from "@wollipog/protocol";
 import { hashToken } from "./auth.js";
 import { ControlPlaneDb } from "./db.js";
@@ -32,41 +31,6 @@ interface StrictSocket {
   once(event: "open", listener: () => void): void;
   once(event: "error", listener: (error: Error) => void): void;
   once(event: "close", listener: (code: number, reason: Buffer) => void): void;
-}
-
-async function reservePort(): Promise<number> {
-  const server = createServer();
-  await new Promise<void>((resolvePromise, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", resolvePromise);
-  });
-  const address = server.address();
-  assert.ok(address && typeof address === "object");
-  await new Promise<void>((resolvePromise, reject) => server.close((error) => error ? reject(error) : resolvePromise()));
-  return address.port;
-}
-
-async function stopChild(child: ChildProcess): Promise<void> {
-  if (child.exitCode !== null || child.signalCode !== null) return;
-  child.kill("SIGTERM");
-  const exited = new Promise<void>((resolvePromise) => child.once("exit", () => resolvePromise()));
-  if (await Promise.race([exited.then(() => true), delay(3_000).then(() => false)])) return;
-  child.kill("SIGKILL");
-  await Promise.race([exited, delay(3_000)]);
-}
-
-async function waitForHealth(baseUrl: string, child: ChildProcess, logs: () => string): Promise<void> {
-  for (let attempt = 0; attempt < 400; attempt++) {
-    if (child.exitCode !== null) throw new Error(`control plane exited early (${child.exitCode})\n${logs()}`);
-    try {
-      const response = await fetch(`${baseUrl}/healthz`);
-      if (response.ok) return;
-    } catch {
-      /* listen has not completed */
-    }
-    await delay(50);
-  }
-  throw new Error(`control plane did not become healthy\n${logs()}`);
 }
 
 async function fetchAsPairedDevice<T>(baseUrl: string, path: string): Promise<T> {
@@ -133,7 +97,6 @@ test(
   "the control plane sweeps a runner offline when its heartbeats stop, without a clean socket close",
   { timeout: 60_000 },
   async (t) => {
-    const port = await reservePort();
     const temp = mkdtempSync(join(tmpdir(), "wollipog-liveness-sweep-"));
     const databasePath = join(temp, "control-plane.db");
 
@@ -180,35 +143,27 @@ test(
     });
     seed.close();
 
-    let output = "";
-    const child = spawn(process.execPath, ["--import", "tsx", "apps/control-plane/src/index.ts"], {
+    let socket: StrictSocket | undefined;
+    let cp: StartedControlPlaneProcess | undefined;
+    t.after(async () => {
+      if (socket && socket.readyState < 2) socket.close();
+      await cp?.stop();
+      rmSync(temp, { recursive: true, force: true });
+    });
+    cp = await startControlPlaneProcess({
       cwd: REPO_ROOT,
       env: {
         ...process.env,
-        CONTROL_PLANE_HOST: "127.0.0.1",
-        CONTROL_PLANE_PORT: String(port),
         CONTROL_PLANE_DB: databasePath,
         // Short heartbeat ⇒ the sweep runs every 250ms and its 3× staleness threshold is 750ms, so a
         // runner that never heartbeats is reaped within ~1s instead of the production ~30s.
         CONTROL_PLANE_HEARTBEAT_MS: "250",
       },
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
-    });
-    const capture = (chunk: unknown) => { output = (output + String(chunk)).slice(-32_768); };
-    child.stdout?.on("data", capture);
-    child.stderr?.on("data", capture);
-
-    let socket: StrictSocket | undefined;
-    t.after(async () => {
-      if (socket && socket.readyState < 2) socket.close();
-      await stopChild(child);
-      rmSync(temp, { recursive: true, force: true });
+      timeoutMs: 20_000,
     });
 
-    const httpBase = `http://127.0.0.1:${port}`;
-    const wsBase = `ws://127.0.0.1:${port}`;
-    await waitForHealth(httpBase, child, () => output);
+    const httpBase = cp.origin;
+    const wsBase = cp.wsOrigin;
 
     // Register the runner (marks it online) but NEVER send a heartbeat, mimicking a socket that went
     // half-open after a sleep/Wi-Fi drop: readyState stays OPEN and no FIN/RST ever arrives.
@@ -224,7 +179,7 @@ test(
     // if closeRunner ever regresses to a graceful close that a dead peer would never acknowledge.
     const closeResult = await Promise.race([
       closed,
-      delay(15_000).then(() => { throw new Error(`sweep never closed the runner socket\n${output}`); }),
+      delay(15_000).then(() => { throw new Error(`sweep never closed the runner socket\n${cp.logs()}`); }),
     ]);
     assert.equal(closeResult.code, 1006, `expected a forced terminate (abnormal 1006), got ${closeResult.code}`);
 
@@ -244,12 +199,12 @@ test(
       if (runnerOffline && sessionStopped) break;
       await delay(100);
     }
-    assert.ok(runnerOffline, `runner never transitioned offline via the sweep\n${output}`);
-    assert.ok(sessionStopped, `runner's session was never failed by the sweep\n${output}`);
-    assert.match(output, /runner heartbeat timed out/, `the sweep did not log the stale runner\n${output}`);
+    assert.ok(runnerOffline, `runner never transitioned offline via the sweep\n${cp.logs()}`);
+    assert.ok(sessionStopped, `runner's session was never failed by the sweep\n${cp.logs()}`);
+    assert.match(cp.logs(), /runner heartbeat timed out/, `the sweep did not log the stale runner\n${cp.logs()}`);
 
     // The control plane must still be serving after reaping the dead socket.
-    assert.equal(child.exitCode, null, `control plane exited after the sweep\n${output}`);
+    assert.equal(cp.child.exitCode, null, `control plane exited after the sweep\n${cp.logs()}`);
     const health = await fetch(`${httpBase}/healthz`);
     assert.equal(health.status, 200, "healthz still serves after the sweep");
 
@@ -268,7 +223,7 @@ test(
     await delay(2_500);
     clearInterval(replay);
     assert.equal(replaySocket.readyState, 1,
-      `the sweep terminated a runner that was continuously sending authenticated replay frames\n${output}`);
+      `the sweep terminated a runner that was continuously sending authenticated replay frames\n${cp.logs()}`);
 
     // Activity extends the same finite deadline, not a permanent exemption: once replay and
     // heartbeats both stop, the ordinary half-open termination still applies.

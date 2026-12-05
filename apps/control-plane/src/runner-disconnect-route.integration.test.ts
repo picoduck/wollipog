@@ -1,12 +1,11 @@
 import assert from "node:assert/strict";
-import { spawn, type ChildProcess } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { startControlPlaneProcess, type StartedControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
 import {
   type RunnerMetadata,
   type RunnerView,
@@ -69,41 +68,6 @@ class JsonInbox {
       this.waiters.add(waiter);
     });
   }
-}
-
-async function reservePort(): Promise<number> {
-  const server = createServer();
-  await new Promise<void>((resolvePromise, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", resolvePromise);
-  });
-  const address = server.address();
-  assert.ok(address && typeof address === "object");
-  await new Promise<void>((resolvePromise, reject) => server.close((error) => error ? reject(error) : resolvePromise()));
-  return address.port;
-}
-
-async function stopChild(child: ChildProcess): Promise<void> {
-  if (child.exitCode !== null || child.signalCode !== null) return;
-  child.kill("SIGTERM");
-  const exited = new Promise<void>((resolvePromise) => child.once("exit", () => resolvePromise()));
-  if (await Promise.race([exited.then(() => true), delay(3_000).then(() => false)])) return;
-  child.kill("SIGKILL");
-  await Promise.race([exited, delay(3_000)]);
-}
-
-async function waitForHealth(baseUrl: string, child: ChildProcess, logs: () => string): Promise<void> {
-  for (let attempt = 0; attempt < 400; attempt++) {
-    if (child.exitCode !== null) throw new Error(`control plane exited early (${child.exitCode})\n${logs()}`);
-    try {
-      const response = await fetch(`${baseUrl}/healthz`);
-      if (response.ok) return;
-    } catch {
-      /* listen has not completed */
-    }
-    await delay(50);
-  }
-  throw new Error(`control plane did not become healthy\n${logs()}`);
 }
 
 async function waitForLog(logs: () => string, needle: string): Promise<void> {
@@ -225,7 +189,6 @@ function runnerMetadata(runnerId: string, workspaceId: string): RunnerMetadata {
 }
 
 test("real /runner disconnect applies protocol-gated cleanup and ignores a replaced socket", { timeout: 45_000 }, async (t) => {
-  const port = await reservePort();
   const temp = mkdtempSync(join(tmpdir(), "wollipog-runner-disconnect-"));
   const databasePath = join(temp, "control-plane.db");
   const modernRunner = runnerMetadata("runner-modern-disconnect", "workspace-modern-disconnect");
@@ -271,33 +234,26 @@ test("real /runner disconnect applies protocol-gated cleanup and ignores a repla
   }
   seed.close();
 
-  let output = "";
-  const child = spawn(process.execPath, ["--import", "tsx", "apps/control-plane/src/index.ts"], {
-    cwd: REPO_ROOT,
-    env: {
-      ...process.env,
-      CONTROL_PLANE_HOST: "127.0.0.1",
-      CONTROL_PLANE_PORT: String(port),
-      CONTROL_PLANE_DB: databasePath,
-    },
-    stdio: ["ignore", "pipe", "pipe"],
-    windowsHide: true,
-  });
-  const capture = (chunk: unknown) => { output = (output + String(chunk)).slice(-32_768); };
-  child.stdout?.on("data", capture);
-  child.stderr?.on("data", capture);
   const sockets = new Set<WebSocket>();
+  let cp: StartedControlPlaneProcess | undefined;
   t.after(async () => {
     for (const socket of sockets) {
       if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) socket.close();
     }
-    await stopChild(child);
+    await cp?.stop();
     rmSync(temp, { recursive: true, force: true });
   });
+  cp = await startControlPlaneProcess({
+    cwd: REPO_ROOT,
+    env: {
+      ...process.env,
+      CONTROL_PLANE_DB: databasePath,
+    },
+    timeoutMs: 20_000,
+  });
 
-  const httpBase = `http://127.0.0.1:${port}`;
-  const wsBase = `ws://127.0.0.1:${port}`;
-  await waitForHealth(httpBase, child, () => output);
+  const httpBase = cp.origin;
+  const wsBase = cp.wsOrigin;
 
   const firstModern = await openRegisteredRunner(
     wsBase,
@@ -324,7 +280,7 @@ test("real /runner disconnect applies protocol-gated cleanup and ignores a repla
   );
   sockets.add(replacementModern);
   await firstModernClosed;
-  await waitForLog(() => output, `stale socket closed for ${modernRunner.runnerId}`);
+  await waitForLog(cp.logs, `stale socket closed for ${modernRunner.runnerId}`);
   assert.deepEqual(
     await readRouteState(httpBase, modernRunner.runnerId, "session-modern-disconnect", "shell-modern-disconnect"),
     { runnerStatus: "online", sessionStatus: "idle", shellStatus: "running" },

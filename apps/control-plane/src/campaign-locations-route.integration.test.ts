@@ -3,15 +3,14 @@
  * campaign's boundary, and a session credential can't add a Location at all. Removing the calls in
  * index.ts that connect those routes to CampaignLocations fails these. */
 import assert from "node:assert/strict";
-import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { startControlPlaneProcess, type StartedControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
 import { CAMPAIGN_LOCATION_GATES_MIN_PROTOCOL, DEFAULT_ORCHESTRATOR_DEFAULTS, HUMAN_ONLY_PARENT_CONTROL_POLICY, PROJECT_LOCATION_INSPECTION_FAILURES, PROTOCOL_VERSION, WOLLIPOG_AGENT_ACTOR_SESSION_HEADER,
   type CampaignControl, type RegisteredLocationSwitchLookupMessage, type RunnerMetadata, type RunnerToControlPlane, type WorkflowDecisionView } from "@wollipog/protocol";
 import { hashToken } from "./auth.js";
@@ -92,41 +91,19 @@ function seed(database: string): { projectId: string; awayLocationId: string; sp
   } finally { db.close(); }
 }
 
-async function reservePort(): Promise<number> {
-  const server = createServer();
-  await new Promise<void>((done, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", done); });
-  const address = server.address();
-  assert.ok(address && typeof address === "object");
-  await new Promise<void>((done, reject) => server.close((error) => error ? reject(error) : done()));
-  return address.port;
-}
-
-async function stopChild(child: ChildProcess): Promise<void> {
-  if (child.exitCode !== null || child.signalCode !== null) return;
-  child.kill("SIGTERM");
-  await Promise.race([new Promise<void>((done) => child.once("exit", () => done())), delay(3_000)]);
-}
-
 async function startControlPlane(t: TestContext) {
   const temp = mkdtempSync(join(tmpdir(), "wollipog-campaign-locations-"));
   const database = join(temp, "control-plane.db");
-  const port = await reservePort();
-  const seeded = seed(database);
-  let logs = "";
-  const child = spawn(process.execPath, ["--import", "tsx", "apps/control-plane/src/index.ts"], { cwd: REPO_ROOT, stdio: ["ignore", "pipe", "pipe"], windowsHide: true,
-    env: { ...process.env, CONTROL_PLANE_HOST: "127.0.0.1", CONTROL_PLANE_PORT: String(port), CONTROL_PLANE_DB: database, CONTROL_PLANE_LOCAL_TOKEN_FILE: join(temp, "local-device.token") } });
-  const capture = (chunk: unknown) => { logs = (logs + String(chunk)).slice(-32_768); };
-  child.stdout?.on("data", capture);
-  child.stderr?.on("data", capture);
+  let cp: StartedControlPlaneProcess | undefined;
   const sockets: WebSocket[] = [];
-  t.after(async () => { for (const socket of sockets) socket.close(); await stopChild(child); rmSync(temp, { recursive: true, force: true }); });
-  const deadline = Date.now() + 15_000;
-  for (;;) {
-    if (child.exitCode !== null) throw new Error(`control plane exited early (${child.exitCode})\n${logs}`);
-    try { if ((await fetch(`http://127.0.0.1:${port}/healthz`)).ok) break; } catch { /* Startup races are expected. */ }
-    if (Date.now() > deadline) throw new Error(`control plane did not become healthy:\n${logs}`);
-    await delay(50);
-  }
+  t.after(async () => { for (const socket of sockets) socket.close(); await cp?.stop(); rmSync(temp, { recursive: true, force: true }); });
+  const seeded = seed(database);
+  cp = await startControlPlaneProcess({
+    cwd: REPO_ROOT,
+    env: { ...process.env, CONTROL_PLANE_DB: database, CONTROL_PLANE_LOCAL_TOKEN_FILE: join(temp, "local-device.token") },
+    timeoutMs: 15_000,
+  });
+  const { port } = cp;
   /** A runner that answers inspections from ORIGINS and accepts every scope synchronization. */
   const connect = async (metadata: RunnerMetadata, token: string, snapshots: unknown[], protocolVersion = PROTOCOL_VERSION) => {
     const socket = new WebSocket(`ws://127.0.0.1:${port}/runner`);
@@ -153,7 +130,7 @@ async function startControlPlane(t: TestContext) {
     });
     socket.send(JSON.stringify({ type: "register", token, protocolVersion, runner: metadata, sessionSnapshots: snapshots }));
     for (let waited = 0; !messages.some((message) => message.type === "registered"); waited += 25) {
-      if (waited > 10_000) throw new Error(`runner was not registered:\n${logs}`);
+      if (waited > 10_000) throw new Error(`runner was not registered:\n${cp.logs()}`);
       await delay(25);
     }
     return messages;
@@ -176,7 +153,7 @@ async function startControlPlane(t: TestContext) {
   const until = async (what: string, predicate: () => boolean) => {
     for (let waited = 0; ; waited += 25) {
       if (predicate()) return;
-      if (waited > 15_000) throw new Error(`timed out waiting for ${what}:\n${logs}`);
+      if (waited > 15_000) throw new Error(`timed out waiting for ${what}:\n${cp.logs()}`);
       await delay(25);
     }
   };

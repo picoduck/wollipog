@@ -1,14 +1,12 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { spawn, type ChildProcess } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { startControlPlaneProcess, type StartedControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
 import {
   PROTOCOL_VERSION,
   WOLLIPOG_AGENT_ACTOR_SESSION_HEADER,
@@ -93,42 +91,6 @@ class JsonInbox {
 
 function digest(value: unknown): string {
   return createHash("sha256").update(JSON.stringify(value), "utf8").digest("hex");
-}
-
-async function reservePort(): Promise<number> {
-  const server = createServer();
-  await new Promise<void>((resolvePromise, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", resolvePromise);
-  });
-  const address = server.address();
-  assert.ok(address && typeof address === "object");
-  await new Promise<void>((resolvePromise, reject) =>
-    server.close((error) => error ? reject(error) : resolvePromise()));
-  return address.port;
-}
-
-async function stopChild(child: ChildProcess): Promise<void> {
-  if (child.exitCode !== null || child.signalCode !== null) return;
-  child.kill("SIGTERM");
-  await Promise.race([
-    new Promise<void>((resolvePromise) => child.once("exit", () => resolvePromise())),
-    delay(3_000),
-  ]);
-}
-
-async function waitForHealth(port: number, child: ChildProcess, logs: () => string): Promise<void> {
-  const deadline = Date.now() + 15_000;
-  while (Date.now() < deadline) {
-    if (child.exitCode !== null) throw new Error(`control plane exited early (${child.exitCode})\n${logs()}`);
-    try {
-      if ((await fetch(`http://127.0.0.1:${port}/healthz`)).ok) return;
-    } catch {
-      // Startup races are expected.
-    }
-    await delay(50);
-  }
-  throw new Error(`control plane did not become healthy:\n${logs()}`);
 }
 
 function runnerMetadata(): RunnerMetadata {
@@ -352,32 +314,25 @@ function sessionSnapshot(id: string, agentId: string, driver: "claude-code" | "c
 async function startControlPlane(t: TestContext, childDriver: ChildDriver) {
   const temp = mkdtempSync(join(tmpdir(), "wollipog-workflow-action-reconciliation-"));
   const database = join(temp, "control-plane.db");
-  const port = await reservePort();
-  const command = seed(database, childDriver);
-  let logs = "";
-  const child = spawn(process.execPath, ["--import", "tsx", "apps/control-plane/src/index.ts"], {
-    cwd: REPO_ROOT,
-    env: {
-      ...process.env,
-      CONTROL_PLANE_HOST: "127.0.0.1",
-      CONTROL_PLANE_PORT: String(port),
-      CONTROL_PLANE_DB: database,
-      CONTROL_PLANE_LOCAL_TOKEN_FILE: join(temp, "local-device.token"),
-    },
-    stdio: ["ignore", "pipe", "pipe"],
-    windowsHide: true,
-  });
-  const capture = (chunk: unknown) => { logs = (logs + String(chunk)).slice(-32_768); };
-  child.stdout?.on("data", capture);
-  child.stderr?.on("data", capture);
+  let cp: StartedControlPlaneProcess | undefined;
   let runner: WebSocket | null = null;
   t.after(async () => {
     runner?.close();
-    await stopChild(child);
+    await cp?.stop();
     rmSync(temp, { recursive: true, force: true });
   });
+  const command = seed(database, childDriver);
+  cp = await startControlPlaneProcess({
+    cwd: REPO_ROOT,
+    env: {
+      ...process.env,
+      CONTROL_PLANE_DB: database,
+      CONTROL_PLANE_LOCAL_TOKEN_FILE: join(temp, "local-device.token"),
+    },
+    timeoutMs: 15_000,
+  });
+  const { port } = cp;
 
-  await waitForHealth(port, child, () => logs);
   runner = new WebSocket(`ws://127.0.0.1:${port}/runner`);
   const inbox = new JsonInbox(runner);
   await new Promise<void>((resolvePromise, reject) => {

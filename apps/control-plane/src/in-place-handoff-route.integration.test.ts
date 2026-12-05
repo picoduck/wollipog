@@ -1,12 +1,10 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { startControlPlaneProcess, type StartedControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
 import { RUNNER_CAPABILITY_MIN_PROTOCOL, type RunnerMetadata, type SessionSnapshot } from "@wollipog/protocol";
 import { hashToken } from "./auth.js";
 import { ControlPlaneDb } from "./db.js";
@@ -14,12 +12,6 @@ import { ControlPlaneDb } from "./db.js";
 test("fork route admits an in-place handoff, retains native and protocol gates, and explains legacy runner refusal", { timeout: 30_000 }, async (t) => {
   const root = mkdtempSync(join(tmpdir(), "wollipog-in-place-route-"));
   const database = join(root, "control-plane.db");
-  const listener = createServer();
-  await new Promise<void>((resolve) => listener.listen(0, "127.0.0.1", resolve));
-  const address = listener.address();
-  assert.ok(address && typeof address === "object");
-  const port = address.port;
-  await new Promise<void>((resolve, reject) => listener.close((error) => error ? reject(error) : resolve()));
   const token = "in-place-handoff-owner-token";
   const runnerToken = `wollipogr_${"h".repeat(43)}`;
   const floor = RUNNER_CAPABILITY_MIN_PROTOCOL.conversationHandoff;
@@ -54,34 +46,19 @@ test("fork route admits an in-place handoff, retains native and protocol gates, 
     organizationId: identity.organizationId, owner: { kind: "organization", organizationId: identity.organizationId },
   });
   db.close();
-  let output = "";
-  const child = spawn(process.execPath, ["--import", "tsx", "apps/control-plane/src/index.ts"], {
-    cwd: fileURLToPath(new URL("../../..", import.meta.url)),
-    env: { ...process.env, CONTROL_PLANE_HOST: "127.0.0.1", CONTROL_PLANE_PORT: String(port), CONTROL_PLANE_DB: database },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  const capture = (chunk: unknown) => { output = (output + String(chunk)).slice(-32_768); };
-  child.stdout?.on("data", capture); child.stderr?.on("data", capture);
   const sockets: WebSocket[] = [];
+  let cp: StartedControlPlaneProcess | undefined;
   t.after(async () => {
     for (const socket of sockets) socket.close();
-    if (child.exitCode === null && child.signalCode === null) {
-      const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
-      child.kill("SIGTERM");
-      if (!await Promise.race([exited.then(() => true), delay(3_000).then(() => false)])) {
-        child.kill("SIGKILL"); await exited;
-      }
-    }
+    await cp?.stop();
     rmSync(root, { recursive: true, force: true });
   });
-  const base = `http://127.0.0.1:${port}`;
-  let healthy = false;
-  for (let attempt = 0; attempt < 300; attempt++) {
-    if (child.exitCode !== null) assert.fail(output);
-    try { if ((await fetch(`${base}/healthz`)).ok) { healthy = true; break; } } catch { /* starting */ }
-    await delay(50);
-  }
-  assert.equal(healthy, true, output);
+  cp = await startControlPlaneProcess({
+    cwd: fileURLToPath(new URL("../../..", import.meta.url)),
+    env: { ...process.env, CONTROL_PLANE_DB: database },
+    timeoutMs: 15_000,
+  });
+  const { port, origin: base } = cp;
   const post = async (body: object) => {
     const response = await fetch(`${base}/api/sessions/${source.id}/fork`, {
       method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },

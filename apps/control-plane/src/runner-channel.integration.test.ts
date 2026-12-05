@@ -1,15 +1,19 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { connect, createServer } from "node:net";
+import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import {
+  stopControlPlaneProcess,
+  waitForControlPlaneListeningPort,
+} from "@wollipog/test-support/control-plane-process";
 import { PROTOCOL_VERSION } from "@wollipog/protocol";
 import { DEFAULT_ORCHESTRATOR_DEFAULTS, type SessionSnapshot } from "@wollipog/protocol";
 import { DatabaseSync } from "node:sqlite";
@@ -43,18 +47,6 @@ interface StrictSocket {
   once(event: "open", listener: () => void): void;
   once(event: "error", listener: (error: Error) => void): void;
   once(event: "close", listener: (code: number, reason: Buffer) => void): void;
-}
-
-async function reservePort(): Promise<number> {
-  const server = createServer();
-  await new Promise<void>((resolvePromise, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", resolvePromise);
-  });
-  const address = server.address();
-  assert.ok(address && typeof address === "object");
-  await new Promise<void>((resolvePromise, reject) => server.close((error) => error ? reject(error) : resolvePromise()));
-  return address.port;
 }
 
 async function openSocket(url: string): Promise<StrictSocket> {
@@ -213,7 +205,6 @@ test("1500 retained campaign children reconcile while real HTTP and heartbeat po
 test("1500 retained campaign children acknowledge credentials before a slow first inventory write", { timeout: 180_000 }, (t) => retainedCampaignChildren(t, true));
 
 async function retainedCampaignChildren(t: TestContext, slowFirstWrite = false): Promise<void> {
-  const port = await reservePort();
   const temp = mkdtempSync(join(tmpdir(), "wollipog-reconcile-responsive-"));
   const databasePath = join(temp, "control-plane.db");
   const seed = ControlPlaneDb.open(databasePath);
@@ -269,7 +260,7 @@ ControlPlaneDb.prototype.updateSessionsFromSnapshots = function(...args) {
   t.after(() => clientLoopDelay.disable());
   const child = spawn(process.execPath, ["--import", "tsx", ...(slowFirstWrite ? ["--import", preload] : []), "apps/control-plane/src/index.ts"], {
     cwd: REPO_ROOT, env: { ...process.env, CONTROL_PLANE_HOST: "127.0.0.1",
-      CONTROL_PLANE_PORT: String(port), CONTROL_PLANE_DB: databasePath },
+      CONTROL_PLANE_PORT: "0", CONTROL_PLANE_DB: databasePath },
     stdio: ["ignore", "pipe", "pipe"], windowsHide: true,
   });
   child.stdout?.on("data", (chunk) => {
@@ -282,12 +273,12 @@ ControlPlaneDb.prototype.updateSessionsFromSnapshots = function(...args) {
   let read: DatabaseSync | undefined;
   t.after(async () => {
     for (const socket of sockets) if (socket.readyState < 2) socket.close();
-    await stopChild(child);
+    await stopControlPlaneProcess(child);
     read?.close();
     rmSync(temp, { recursive: true, force: true });
   });
+  const port = await waitForControlPlaneListeningPort(child, { getLogs: () => output });
   const url = `http://127.0.0.1:${port}`;
-  await waitForHealth(url, child, () => output);
   read = new DatabaseSync(databasePath, { readOnly: true });
   let maxHealthMs = 0;
   let maxPongMs = 0;
@@ -439,7 +430,6 @@ test("2444 retained children with small reconnect queue frames keep pongs and th
 test("4000 durable receipts and 64 invocation receipts with 2444 retained children keep replay responsive", { timeout: 180_000 }, (t) => retainedBulk(t, true, true));
 
 async function retainedBulk(t: TestContext, smallFrames = false, receiptReplay = false): Promise<void> {
-  const port = await reservePort();
   const temp = mkdtempSync(join(tmpdir(), "wollipog-reconcile-responsive-"));
   const databasePath = join(temp, "control-plane.db");
   const seed = ControlPlaneDb.open(databasePath);
@@ -606,7 +596,7 @@ RunnerFrameQueue.prototype.enqueue = function(message,bytes) {
   t.after(() => clientLoopDelay.disable());
   const child = spawn(process.execPath, ["--import", "tsx", "--import", preloadPath, "apps/control-plane/src/index.ts"], {
     cwd: REPO_ROOT, env: { ...process.env, CONTROL_PLANE_HOST: "127.0.0.1",
-      CONTROL_PLANE_PORT: String(port), CONTROL_PLANE_DB: databasePath },
+      CONTROL_PLANE_PORT: "0", CONTROL_PLANE_DB: databasePath },
     stdio: ["ignore", "pipe", "pipe"], windowsHide: true,
   });
   child.stdout?.on("data", (chunk) => {
@@ -626,12 +616,12 @@ RunnerFrameQueue.prototype.enqueue = function(message,bytes) {
   let read: DatabaseSync | undefined;
   t.after(async () => {
     for (const socket of sockets) if (socket.readyState < 2) socket.close();
-    await stopChild(child);
+    await stopControlPlaneProcess(child);
     read?.close();
     rmSync(temp, { recursive: true, force: true });
   });
+  const port = await waitForControlPlaneListeningPort(child, { getLogs: () => output });
   const url = `http://127.0.0.1:${port}`;
-  await waitForHealth(url, child, () => output);
   read = new DatabaseSync(databasePath, { readOnly: true });
   let maxHealthMs = 0;
   let maxPongMs = 0;
@@ -857,7 +847,6 @@ RunnerFrameQueue.prototype.enqueue = function(message,bytes) {
 }
 
 test("a receive-paused runner stays online while authenticated replay advances, then expires when idle", { timeout: 60_000 }, async (t) => {
-  const port = await reservePort();
   const temp = mkdtempSync(join(tmpdir(), "wollipog-replay-liveness-"));
   const databasePath = join(temp, "control-plane.db");
   const seed = ControlPlaneDb.open(databasePath);
@@ -930,7 +919,7 @@ RunnerFrameQueue.prototype.enqueue = function(message, bytes) {
   let output = "";
   const child = spawn(process.execPath, ["--import", "tsx", "--import", preloadPath, "apps/control-plane/src/index.ts"], {
     cwd: REPO_ROOT, env: { ...process.env, CONTROL_PLANE_HOST: "127.0.0.1",
-      CONTROL_PLANE_PORT: String(port), CONTROL_PLANE_DB: databasePath, CONTROL_PLANE_HEARTBEAT_MS: "500" },
+      CONTROL_PLANE_PORT: "0", CONTROL_PLANE_DB: databasePath, CONTROL_PLANE_HEARTBEAT_MS: "500" },
     stdio: ["ignore", "pipe", "pipe", "ipc"], windowsHide: true,
   });
   const drained = new Promise<Record<string, unknown>>((resolvePromise) => {
@@ -946,12 +935,11 @@ RunnerFrameQueue.prototype.enqueue = function(message, bytes) {
   let read: DatabaseSync | undefined;
   t.after(async () => {
     socket?.terminate();
-    await stopChild(child);
+    await stopControlPlaneProcess(child);
     read?.close();
     rmSync(temp, { recursive: true, force: true });
   });
-  const url = `http://127.0.0.1:${port}`;
-  await waitForHealth(url, child, () => output);
+  const port = await waitForControlPlaneListeningPort(child, { getLogs: () => output });
   read = new DatabaseSync(databasePath, { readOnly: true });
   socket = await openSocket(`ws://127.0.0.1:${port}/runner`);
   const registered = new Promise<void>((resolvePromise) => socket!.on("message", (raw) => {
@@ -1075,31 +1063,7 @@ async function closeCodeForDeclaredFrame(port: number, payloadBytes: number, tim
   }
 }
 
-async function stopChild(child: ChildProcess): Promise<void> {
-  if (child.exitCode !== null || child.signalCode !== null) return;
-  child.kill("SIGTERM");
-  const exited = new Promise<void>((resolvePromise) => child.once("exit", () => resolvePromise()));
-  if (await Promise.race([exited.then(() => true), delay(3_000).then(() => false)])) return;
-  child.kill("SIGKILL");
-  await Promise.race([exited, delay(3_000)]);
-}
-
-async function waitForHealth(baseUrl: string, child: ChildProcess, logs: () => string): Promise<void> {
-  for (let attempt = 0; attempt < 400; attempt++) {
-    if (child.exitCode !== null) throw new Error(`control plane exited early (${child.exitCode})\n${logs()}`);
-    try {
-      const response = await fetch(`${baseUrl}/healthz`);
-      if (response.ok) return;
-    } catch {
-      /* listen has not completed */
-    }
-    await delay(50);
-  }
-  throw new Error(`control plane did not become healthy\n${logs()}`);
-}
-
 test("the real /runner route bounds unauthenticated sockets and payloads", { timeout: 45_000 }, async (t) => {
-  const port = await reservePort();
   const temp = mkdtempSync(join(tmpdir(), "wollipog-runner-limits-"));
   const databasePath = join(temp, "control-plane.db");
   const seed = ControlPlaneDb.open(databasePath);
@@ -1126,7 +1090,7 @@ test("the real /runner route bounds unauthenticated sockets and payloads", { tim
     env: {
       ...process.env,
       CONTROL_PLANE_HOST: "127.0.0.1",
-      CONTROL_PLANE_PORT: String(port),
+      CONTROL_PLANE_PORT: "0",
       CONTROL_PLANE_DB: databasePath,
       CONTROL_PLANE_RUNNER_AUTH_TIMEOUT_MS: "2000",
     },
@@ -1139,13 +1103,13 @@ test("the real /runner route bounds unauthenticated sockets and payloads", { tim
   const sockets = new Set<StrictSocket>();
   t.after(async () => {
     for (const socket of sockets) if (socket.readyState < 2) socket.close();
-    await stopChild(child);
+    await stopControlPlaneProcess(child);
     rmSync(temp, { recursive: true, force: true });
   });
 
+  const port = await waitForControlPlaneListeningPort(child, { getLogs: () => output });
   const httpBase = `http://127.0.0.1:${port}`;
   const runnerUrl = `ws://127.0.0.1:${port}/runner`;
-  await waitForHealth(httpBase, child, () => output);
 
   // Managed SSH runners reverse-tunnel into the control plane and therefore share loopback as
   // their transport source. Successful authentication must release only that pre-auth IP slot.

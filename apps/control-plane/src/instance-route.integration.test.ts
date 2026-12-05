@@ -1,13 +1,17 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
-import { createServer } from "node:net";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import {
+  startControlPlaneProcess,
+  stopControlPlaneProcess,
+  type StartedControlPlaneProcess,
+} from "@wollipog/test-support/control-plane-process";
 import {
   CONTROL_PLANE_API_VERSION,
   PROTOCOL_VERSION,
@@ -111,29 +115,7 @@ function seedControlPlane(database: string, seed: SeededControlPlane, includeBox
   }
 }
 
-async function reservePort(): Promise<number> {
-  const server = createServer();
-  await new Promise<void>((resolvePromise, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", resolvePromise);
-  });
-  const address = server.address();
-  assert.ok(address && typeof address === "object");
-  await new Promise<void>((resolvePromise, reject) =>
-    server.close((error) => error ? reject(error) : resolvePromise()));
-  return address.port;
-}
-
-async function stopChild(child: ChildProcess): Promise<void> {
-  if (child.exitCode !== null || child.signalCode !== null) return;
-  child.kill("SIGTERM");
-  const exited = new Promise<void>((resolvePromise) => child.once("exit", () => resolvePromise()));
-  if (await Promise.race([exited.then(() => true), delay(3_000).then(() => false)])) return;
-  child.kill("SIGKILL");
-  await Promise.race([exited, delay(3_000)]);
-}
-
-function startControlPlane(port: number, database: string): { child: ChildProcess; logs: () => string } {
+function spawnControlPlaneOnPort(port: number, database: string): { child: ChildProcess; logs: () => string } {
   let output = "";
   const child = spawn(process.execPath, ["--import", "tsx", "apps/control-plane/src/index.ts"], {
     cwd: REPO_ROOT,
@@ -152,6 +134,20 @@ function startControlPlane(port: number, database: string): { child: ChildProces
   child.stdout?.on("data", capture);
   child.stderr?.on("data", capture);
   return { child, logs: () => output };
+}
+
+function startControlPlane(database: string, onSpawn?: (child: ChildProcess) => void) {
+  return startControlPlaneProcess({
+    cwd: REPO_ROOT,
+    env: {
+      ...process.env,
+      CONTROL_PLANE_DB: database,
+      CONTROL_PLANE_TOKEN,
+      CONTROL_PLANE_USAGE_PRICING_URL: "off",
+    },
+    timeoutMs: 20_000,
+    onSpawn,
+  });
 }
 
 async function waitForChildExit(child: ChildProcess, logs: () => string, timeoutMs = 10_000): Promise<number | null> {
@@ -398,9 +394,6 @@ async function assertSeededPayload(port: number, seed: SeededControlPlane): Prom
 
 test("two real control planes isolate identical ids and persist identity and data", { timeout: 60_000 }, async (t) => {
   const temp = mkdtempSync(join(tmpdir(), "wollipog-instance-pair-"));
-  const firstPort = await reservePort();
-  let secondPort = await reservePort();
-  while (secondPort === firstPort) secondPort = await reservePort();
   const firstDb = join(temp, "first.db");
   const secondDb = join(temp, "second.db");
   const firstSeed: SeededControlPlane = {
@@ -420,13 +413,16 @@ test("two real control planes isolate identical ids and persist identity and dat
     agentToken: "second-agent-token",
   };
   const children = new Set<ChildProcess>();
+  const pendingStarts = new Set<Promise<unknown>>();
   t.after(async () => {
-    await Promise.all([...children].map(stopChild));
+    await Promise.all([...children].map((child) => stopControlPlaneProcess(child)));
+    await Promise.allSettled([...pendingStarts]);
+    await Promise.all([...children].map((child) => stopControlPlaneProcess(child)));
     rmSync(temp, { recursive: true, force: true });
   });
 
   const missingDb = join(temp, "missing.db");
-  const missingPrint = await printPairingUrl(firstPort, missingDb);
+  const missingPrint = await printPairingUrl(4317, missingDb);
   assert.notEqual(missingPrint.code, 0);
   assert.equal(missingPrint.stdout, "");
   assert.match(missingPrint.stderr, /Start the control plane once/);
@@ -438,10 +434,24 @@ test("two real control planes isolate identical ids and persist identity and dat
   seedControlPlane(firstDb, firstSeed);
   seedControlPlane(secondDb, secondSeed);
 
-  const first = startControlPlane(firstPort, firstDb);
-  const second = startControlPlane(secondPort, secondDb);
-  children.add(first.child);
-  children.add(second.child);
+  // Register each child synchronously at spawn time and track in-flight start promises so a
+  // partial Promise.all failure stops any still-starting sibling before teardown removes `temp`.
+  const startTracked = (database: string) => {
+    const started = startControlPlane(database, (child) => { children.add(child); });
+    pendingStarts.add(started);
+    void started.then(
+      () => { pendingStarts.delete(started); },
+      () => { pendingStarts.delete(started); },
+    );
+    return started;
+  };
+  const [first, second] = await Promise.all([
+    startTracked(firstDb),
+    startTracked(secondDb),
+  ]);
+  const firstPort = first.port;
+  const secondPort = second.port;
+  assert.notEqual(firstPort, secondPort);
   const [firstInfo, secondInfo] = await Promise.all([
     waitForInstance(firstPort, firstSeed.deviceToken, first.child, first.logs),
     waitForInstance(secondPort, secondSeed.deviceToken, second.child, second.logs),
@@ -540,14 +550,13 @@ test("two real control planes isolate identical ids and persist identity and dat
     assertSeededPayload(secondPort, secondSeed),
   ]);
 
-  await stopChild(first.child);
+  await first.stop();
   children.delete(first.child);
-  const restarted = startControlPlane(firstPort, firstDb);
-  children.add(restarted.child);
-  const restartedInfo = await waitForInstance(firstPort, firstSeed.deviceToken, restarted.child, restarted.logs);
+  const restarted = await startTracked(firstDb);
+  const restartedInfo = await waitForInstance(restarted.port, firstSeed.deviceToken, restarted.child, restarted.logs);
   assert.equal(restartedInfo.instanceId, firstInfo.instanceId);
   assert.notEqual(restartedInfo.instanceId, secondInfo.instanceId);
-  await assertSeededPayload(firstPort, firstSeed);
+  await assertSeededPayload(restarted.port, firstSeed);
 
   // The untouched second process still resolves the same shared ids to its own distinct data.
   await assertSeededPayload(secondPort, secondSeed);
@@ -556,7 +565,6 @@ test("two real control planes isolate identical ids and persist identity and dat
 for (const failureMode of ["shared database", "occupied port", "SQLite contention"] as const) {
 test(`a duplicate start with ${failureMode} leaves the live control plane's runner, box, session, and shells untouched`, { timeout: 60_000 }, async (t) => {
   const temp = mkdtempSync(join(tmpdir(), "wollipog-duplicate-start-"));
-  const port = await reservePort();
   const database = join(temp, "control-plane.db");
   const seed: SeededControlPlane = {
     hostname: "shared-host",
@@ -592,11 +600,12 @@ test(`a duplicate start with ${failureMode} leaves the live control plane's runn
     for (const socket of sockets) {
       if (socket.readyState < WebSocket.CLOSING) socket.close();
     }
-    await Promise.all([...children].map(stopChild));
+    await Promise.all([...children].map((child) => stopControlPlaneProcess(child)));
     rmSync(temp, { recursive: true, force: true });
   });
 
-  const first = startControlPlane(port, database);
+  const first = await startControlPlane(database);
+  const port = first.port;
   children.add(first.child);
   await waitForInstance(port, seed.deviceToken, first.child, first.logs);
 
@@ -680,7 +689,7 @@ test(`a duplicate start with ${failureMode} leaves the live control plane's runn
       }
       assert.match(first.logs(), /"msg":"automation tick deferred"/, "automation timer observed the held writer lock");
     }
-    const duplicate = startControlPlane(port, duplicateDatabase);
+    const duplicate = spawnControlPlaneOnPort(port, duplicateDatabase);
     children.add(duplicate.child);
     duplicateExit = await waitForChildExit(duplicate.child, duplicate.logs);
     children.delete(duplicate.child);
@@ -767,13 +776,13 @@ test("a cold start still recovers stale live runner, box, session, and shell sta
   assert.equal(stale.boxes[0]?.status, "online");
   assert.equal(stale.sessions[0]?.status, "running");
   assert.equal(stale.session_shells[0]?.status, "running");
-  const port = await reservePort();
-  const server = startControlPlane(port, database);
+  let server: StartedControlPlaneProcess | undefined;
   t.after(async () => {
-    await stopChild(server.child);
+    await server?.stop();
     rmSync(temp, { recursive: true, force: true });
   });
-  await waitForInstance(port, seed.deviceToken, server.child, server.logs);
+  server = await startControlPlane(database);
+  await waitForInstance(server.port, seed.deviceToken, server.child, server.logs);
   const recovered = sharedRows(database);
   assert.equal(recovered.runners[0]?.status, "offline");
   assert.equal(recovered.runners[0]?.connected_at, null);

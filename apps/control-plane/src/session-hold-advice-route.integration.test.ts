@@ -1,13 +1,11 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
-import { createServer } from "node:net";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { startControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
 import {
   DEFAULT_ORCHESTRATOR_DEFAULTS,
   PROTOCOL_VERSION,
@@ -51,12 +49,6 @@ const WORKTREE_RECOVERY: WorktreeRecoveryView = {
 test("hold advice an agent credential reads names exactly the tools its routes admit (#1863)", { timeout: 60_000 }, async () => {
   const root = mkdtempSync(join(tmpdir(), "hold-advice-route-"));
   const database = join(root, "control-plane.db");
-  const listener = createServer();
-  await new Promise<void>((done) => listener.listen(0, "127.0.0.1", done));
-  const address = listener.address();
-  assert.ok(address && typeof address === "object");
-  const port = address.port;
-  await new Promise<void>((done) => listener.close(() => done()));
 
   // worker ─┬─ worker-queue  (restart-only queue hold)
   //         └─ worker-wt     (worktree recovery)
@@ -95,23 +87,15 @@ test("hold advice an agent credential reads names exactly the tools its routes a
     }
   } finally { raw.close(); }
 
-  let logs = "";
-  const child = spawn(process.execPath, ["--import", "tsx", "apps/control-plane/src/index.ts"], {
-    cwd: resolve(fileURLToPath(new URL("../../..", import.meta.url))),
-    env: { ...process.env, CONTROL_PLANE_HOST: "127.0.0.1", CONTROL_PLANE_PORT: String(port),
-      CONTROL_PLANE_DB: database, CONTROL_PLANE_TOKEN: "hold-advice-fixture-token" },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  const capture = (chunk: unknown) => { logs = (logs + String(chunk)).slice(-8192); };
-  child.stdout.on("data", capture); child.stderr.on("data", capture);
+  let cp: Awaited<ReturnType<typeof startControlPlaneProcess>> | null = null;
   try {
-    const deadline = Date.now() + 20_000;
-    let healthy = false;
-    while (Date.now() < deadline) {
-      try { if ((await fetch(`http://127.0.0.1:${port}/healthz`, { signal: AbortSignal.timeout(1000) })).ok) { healthy = true; break; } } catch {}
-      await delay(50);
-    }
-    assert.ok(healthy, logs);
+    cp = await startControlPlaneProcess({
+      cwd: resolve(fileURLToPath(new URL("../../..", import.meta.url))),
+      env: { ...process.env, CONTROL_PLANE_DB: database, CONTROL_PLANE_TOKEN: "hold-advice-fixture-token" },
+      timeoutMs: 20_000,
+      logLimit: 8_192,
+    });
+    const { port } = cp;
     const live = ControlPlaneDb.attach(database);
     try {
       for (const [id] of sessions) {
@@ -229,8 +213,7 @@ test("hold advice an agent credential reads names exactly the tools its routes a
     assert.match(advice.get("worker-wt>worker-wt")!, /select_worktree/u);
     assert.doesNotMatch(advice.get("worker>worker-wt")!, /select_worktree/u);
   } finally {
-    child.kill();
-    await new Promise((done) => child.once("exit", done));
+    await cp?.stop();
     rmSync(root, { recursive: true, force: true });
   }
 });
