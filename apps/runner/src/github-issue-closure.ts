@@ -6,7 +6,7 @@ import { campaignRepositoryLocation, githubIssueClosureRefusal } from "@wollipog
 import { runContextCommand } from "./context-command.js";
 import { githubSlug } from "./git-ops.js";
 import { readEpicMemberStates } from "./campaign-issue-scope.js";
-import { closeGitlabIssue, gitlabIssueOrigin, inspectGitlabIssueClosure } from "./gitlab-issue-closure.js";
+import { closeGitlabIssue, gitlabIssueOrigin, inspectGitlabIssueClosure, verifyGitlabIssueClosed } from "./gitlab-issue-closure.js";
 
 /** Bounded authoritative reads; incomplete conflict evidence is a refusal, never an empty list. */
 const INSPECTION_QUERY = `query($owner:String!,$repo:String!,$number:Int!){
@@ -249,8 +249,11 @@ export async function executeGithubIssueClosure(
   }
   if (!await begin()) return refused(githubIssueClosureRefusal("mutation_fence_unavailable"));
   try {
-    if (campaignRepositoryLocation(current.repository)?.forge === "gitlab") await closeGitlabIssue(run, snapshot);
-    else await run("gh", ["issue", "close", current.url, "--reason", snapshot.reason === "completed" ? "completed" : "not planned",
+    if (campaignRepositoryLocation(current.repository)?.forge === "gitlab") {
+      await closeGitlabIssue(run, snapshot);
+      return result(await verifyGitlabIssueClosed(run, snapshot) ? "closed" : "uncertain");
+    }
+    await run("gh", ["issue", "close", current.url, "--reason", snapshot.reason === "completed" ? "completed" : "not planned",
       ...(snapshot.comment === undefined ? [] : ["--comment", snapshot.comment])]);
     const verified = await inspectGithubIssueClosure(snapshot.issue, run);
     return result(verified.repository === snapshot.repository && verified.state === "CLOSED" ? "closed" : "uncertain");

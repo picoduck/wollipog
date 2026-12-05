@@ -17,9 +17,13 @@ type Run = (command: string, args: string[]) => Promise<string>;
 /** GitLab lists are read one page of 100; a full page cannot prove the list is complete. */
 const PAGE = 100;
 /** Explicit campaign MR lookups use `state=all&iids[]=...` in bounded batches so an MR cannot
- * fall between disjoint `state=opened` and `state=locked` scans. */
+ * fall between disjoint `state=opened` and `state=locked` scans. Above `MAX_CAMPAIGN_MRS`,
+ * inspection falls back to the project-wide unresolved scan filtered by the campaign set. */
 const CAMPAIGN_MR_BATCH = 50;
 const MAX_CAMPAIGN_MRS = 1_000;
+/** Minimum server-timestamp span required on a full `state=all&order_by=updated_at&sort=desc`
+ * page (plus elapsed scan time) to prove every MR that transitioned during the scan is included. */
+const RECENT_SPAN_BUFFER_MS = 60_000;
 const SHA = /^[0-9a-f]{40}$/u;
 
 /** A non-GitHub origin that can name a host-qualified GitLab project, or null. The host is lower
@@ -176,6 +180,28 @@ export async function inspectGitlabIssueClosure(
   };
   const relevant = new Map<number, Relevant>();
   const listed = new Map<number, Relevant>();
+  /** Project-wide scan for `opened` and `locked` MRs that also observes any MR transitioning
+   * between those states (including unlock+relock) via a trailing `state=all` read ordered by
+   * `updated_at` descending. When the `state=all` page is full (100 rows), its server-timestamp
+   * span must exceed the scan's elapsed duration plus a safety buffer or inspection fails closed. */
+  const scanProjectUnresolved = async (): Promise<unknown[]> => {
+    const startedAt = Date.now();
+    const open = await boundedList(run, project, `${base}/merge_requests?state=opened&per_page=${PAGE}`);
+    const locked = await boundedList(run, project, `${base}/merge_requests?state=locked&per_page=${PAGE}`);
+    const recent = await glabRead(run, project.host, `${base}/merge_requests?state=all&order_by=updated_at&sort=desc&per_page=${PAGE}`, closureError);
+    if (!Array.isArray(recent)) throw closureError("GitLab returned incomplete issue evidence");
+    if (recent.length >= PAGE) {
+      const first = record(recent[0], invalidMr);
+      const last = record(recent[recent.length - 1], invalidMr);
+      const firstTs = typeof first.updated_at === "string" ? Date.parse(first.updated_at) : Number.NaN;
+      const lastTs = typeof last.updated_at === "string" ? Date.parse(last.updated_at) : Number.NaN;
+      const elapsedMs = Math.max(0, Date.now() - startedAt);
+      if (!Number.isFinite(firstTs) || !Number.isFinite(lastTs) || firstTs - lastTs <= elapsedMs + RECENT_SPAN_BUFFER_MS) {
+        throw closureError("Issue closure requires complete evidence; GitLab's bounded inspection limit was exceeded");
+      }
+    }
+    return [...open, ...locked, ...recent];
+  };
   if (campaignPullRequests === undefined) {
     // Legacy/standalone relatedness: issue-linked, closing, and mentioning open MRs.
     const related = await boundedList(run, project, `${base}/issues/${issue}/related_merge_requests?per_page=${PAGE}`);
@@ -194,13 +220,9 @@ export async function inspectGitlabIssueClosure(
       if (mr && !relevant.has(mr.number)) relevant.set(mr.number, listed.get(mr.number) ?? mr);
     }
   } else if (campaignPullRequests === null) {
-    // Unknown/unreadable campaign ledger: conservative project-wide scan across `opened` and
-    // `locked`. Re-read `opened` after `locked` so an MR that unlocks between reads is observed.
+    // Unknown/unreadable campaign ledger: conservative project-wide scan across `opened` and `locked`.
     const related = await boundedList(run, project, `${base}/issues/${issue}/related_merge_requests?per_page=${PAGE}`);
-    const openFirst = await boundedList(run, project, `${base}/merge_requests?state=opened&per_page=${PAGE}`);
-    const locked = await boundedList(run, project, `${base}/merge_requests?state=locked&per_page=${PAGE}`);
-    const openSecond = await boundedList(run, project, `${base}/merge_requests?state=opened&per_page=${PAGE}`);
-    for (const raw of [...openFirst, ...locked, ...openSecond]) {
+    for (const raw of await scanProjectUnresolved()) {
       const mr = evidence(raw);
       if (!mr) continue;
       if (!listed.has(mr.number)) listed.set(mr.number, mr);
@@ -211,19 +233,27 @@ export async function inspectGitlabIssueClosure(
       if (mr && !relevant.has(mr.number)) relevant.set(mr.number, listed.get(mr.number) ?? mr);
     }
   } else {
-    // Explicit campaign MRs (#5100): read each IID with `state=all` so `opened` and `locked` MRs
-    // are observed atomically without a disjoint state-filter race.
+    // Explicit campaign MRs (#5100): read up to `MAX_CAMPAIGN_MRS` IIDs directly with `state=all`
+    // so `opened` and `locked` MRs are observed atomically. Larger retained histories fall back
+    // to the project-wide unresolved scan filtered to the campaign set so closure stays usable.
     const uniqueCampaign = [...new Set(campaignPullRequests)].sort((a, b) => a - b);
-    if (uniqueCampaign.length > MAX_CAMPAIGN_MRS) {
-      throw closureError("Issue closure requires complete evidence; GitLab's bounded inspection limit was exceeded");
-    }
-    for (let offset = 0; offset < uniqueCampaign.length; offset += CAMPAIGN_MR_BATCH) {
-      const batch = uniqueCampaign.slice(offset, offset + CAMPAIGN_MR_BATCH);
-      const query = batch.map((iid) => `iids[]=${iid}`).join("&");
-      const rows = await boundedList(run, project, `${base}/merge_requests?state=all&${query}&per_page=${PAGE}`);
-      for (const raw of rows) {
+    if (uniqueCampaign.length <= MAX_CAMPAIGN_MRS) {
+      for (let offset = 0; offset < uniqueCampaign.length; offset += CAMPAIGN_MR_BATCH) {
+        const batch = uniqueCampaign.slice(offset, offset + CAMPAIGN_MR_BATCH);
+        const query = batch.map((iid) => `iids[]=${iid}`).join("&");
+        const rows = await boundedList(run, project, `${base}/merge_requests?state=all&${query}&per_page=${PAGE}`);
+        for (const raw of rows) {
+          const mr = evidence(raw);
+          if (!mr || !batch.includes(mr.number)) continue;
+          if (!listed.has(mr.number)) listed.set(mr.number, mr);
+          if (!relevant.has(mr.number)) relevant.set(mr.number, listed.get(mr.number) ?? mr);
+        }
+      }
+    } else {
+      const campaignSet = new Set(uniqueCampaign);
+      for (const raw of await scanProjectUnresolved()) {
         const mr = evidence(raw);
-        if (!mr || !batch.includes(mr.number)) continue;
+        if (!mr || !campaignSet.has(mr.number)) continue;
         if (!listed.has(mr.number)) listed.set(mr.number, mr);
         if (!relevant.has(mr.number)) relevant.set(mr.number, listed.get(mr.number) ?? mr);
       }
@@ -275,6 +305,17 @@ export function gitlabClosureNote(snapshot: Pick<GithubIssueClosureSnapshot, "re
     return `Closed as not planned: ${snapshot.explanation}${snapshot.comment === undefined ? "" : `\n\n${snapshot.comment}`}`;
   }
   return snapshot.comment;
+}
+
+/** Verify the GitLab issue state after closing without re-scanning project merge-request lists
+ * (#5100), so a busy project with >= 100 unrelated open MRs cannot turn a closed issue uncertain. */
+export async function verifyGitlabIssueClosed(run: Run, snapshot: Pick<GithubIssueClosureSnapshot, "repository" | "issue">): Promise<boolean> {
+  const origin = gitlabIssueOrigin((await run("git", ["remote", "get-url", "origin"])).trim());
+  if (!origin) return false;
+  const project = await readGitlabProject(run, origin, closureError);
+  if (project.repository !== snapshot.repository) return false;
+  const target = await readGitlabIssue(run, project, snapshot.issue, closureError);
+  return target.state === "CLOSED";
 }
 
 /** The GitLab mutation: the note (if any), then the close. Each runs once; a failure propagates to
