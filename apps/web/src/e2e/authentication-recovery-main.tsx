@@ -199,7 +199,7 @@ const options = baseline ? [{
   name: scenario === "baseline-preview" ? "Review Recovery Baseline" : "Establish Recovery Baseline",
   description: "Only the session owner can explicitly establish a baseline for the current installation.",
   kind: "allow_once",
-}, OPTION.dismiss] : methods
+}, OPTION.dismiss, OPTION.revalidate] : methods
   ? [
     { optionId: "auth_1_method_1", name: "OpenCode Zen", description: "Sign in at opencode.ai in a browser, then return here.",
       kind: "allow_once" },

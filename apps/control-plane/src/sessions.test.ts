@@ -16810,6 +16810,8 @@ test("baseline transitions require current owner authority at dispatch and commi
   assert.equal(svc.authorizeProviderAuthenticationBaseline("other-runner", request), false);
   assert.equal(svc.authorizeProviderAuthenticationBaseline(RUNNER_ID, { ...request, ownerUserId: "other" }), false);
   assert.equal(svc.authorizeProviderAuthenticationBaseline(RUNNER_ID, { ...request, optionId: "auth:baseline:old" }), false);
+  db.raw().prepare("UPDATE session_ownership SET owner_kind='organization', owner_id=organization_id WHERE session_id=?").run(id);
+  assert.equal(svc.authorizeProviderAuthenticationBaseline(RUNNER_ID, request), false);
   db.setPendingApproval(id, null);
   assert.equal(svc.authorizeProviderAuthenticationBaseline(RUNNER_ID, request), false);
 });

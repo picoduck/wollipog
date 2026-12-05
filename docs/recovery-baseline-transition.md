@@ -57,6 +57,13 @@ a scope mismatch from the stored environment: Review Recovery Baseline is availa
 on Codex cards, and only prepared runtime context can establish incompatibility.
 The Codex provider-home status observation has no stable account identifier; consent
 accepts the authenticated state at commit, without asserting account continuity.
+Prepared bindings include stable launch/account/profile coordinates and the credential
+scope, plus the authenticated observation. They exclude transient relay secrets that
+preparation legitimately rotates; stored user-supplied environment changes still
+invalidate the preview. Both the previous and selected scopes are locked against
+concurrent recovery during validation. Retry remains available on the migration card;
+restoring the recorded installation clears the proposal and returns to ordinary
+recovery without replacing any baseline. Claude never acquires a Codex migration flag.
 
 Synthetic production-seam tests should cover package, env and flagged-Node scopes;
 direct controls; persistence/restart; owner/access rejection; wrong session, card,

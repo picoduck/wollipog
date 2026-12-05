@@ -30,7 +30,7 @@ function legacyScope(m: SessionMeta): string {
   });
 }
 
-for (const mode of ["commit", "restart", "changed", "account", "context", "credential", "env-launcher", "node-launcher", "unsupported", "malformed",
+for (const mode of ["commit", "restart", "changed", "account", "context", "credential", "env-launcher", "node-launcher", "unsupported", "malformed", "ephemeral", "restore",
   "revoked", "cancel", "anonymous", "old-plane"] as const) {
   test(`explicit persisted-block baseline transition: ${mode}`, async () => {
     const root = mkdtempSync(join(tmpdir(), "baseline-transition-"));
@@ -44,6 +44,7 @@ for (const mode of ["commit", "restart", "changed", "account", "context", "crede
       retry: { text: "must never replay", images: [] } };
     if (mode === "unsupported") m.args = ["--call", "synthetic-unsupported"];
     if (mode === "malformed") original.credentialScopeId = "malformed";
+    if (mode === "restore") original.credentialScopeId = describeProviderCredentialScope(m)!.id;
     store.create({ ...m, providerAuthBlock: original, pendingApproval: {
       kind: "authentication", requestId: "provider-auth:baseline-recovery", title: "Authentication Required",
       options: [{ optionId: "auth:baseline:preview", name: "Review Recovery Baseline", kind: "allow_once" }],
@@ -69,6 +70,10 @@ for (const mode of ["commit", "restart", "changed", "account", "context", "crede
         person?: { kind: "user"; userId: string }, owner?: string): Promise<void>;
     };
     manager = createManager();
+    if (mode === "ephemeral") Object.assign(manager, { prepareLaunch: async (prepared: SessionMeta) => {
+      prepared.env.EPHEMERAL_RELAY = String(probes);
+    } });
+    if (mode === "restore") store.patchMeta(m.sessionId, { args: ["-y", "@openai/codex@2"] });
     const act = (option: string) => internal().resolveProviderAuthentication(m.sessionId,
       "provider-auth:baseline-recovery", option,
       mode === "anonymous" ? undefined : { kind: "user", userId: "owner" },
@@ -92,9 +97,18 @@ for (const mode of ["commit", "restart", "changed", "account", "context", "crede
       if (mode === "account") store.patchMeta(m.sessionId, { providerAccountId: "different-account" });
       if (mode === "context") store.patchMeta(m.sessionId, { context: { kind: "wsl", distro: "synthetic" } });
       if (mode === "credential") store.patchMeta(m.sessionId, { providerCredentialHome: "/fixture/different" });
+      if (mode === "restore") store.patchMeta(m.sessionId, { args: m.args });
       const option = `auth:baseline:${preview.id}`;
       await act(option);
       const after = store.readMeta(m.sessionId)!;
+      if (mode === "restore") {
+        assert.equal(after.providerAuthBlock!.credentialScopeId, original.credentialScopeId);
+        assert.equal(after.providerAuthBlock!.baselineTransitionRequired, undefined);
+        assert.equal(after.providerAuthBlock!.baselinePreview, undefined);
+        assert.ok(after.pendingApproval?.options.some(option => option.optionId === "auth:revalidate"));
+        assert.equal(after.providerAuthBaselineTransitions, undefined);
+        return;
+      }
       if (["changed", "account", "context", "credential", "revoked", "cancel"].includes(mode)) {
         assert.equal(after.providerAuthBlock!.credentialScopeId, original.credentialScopeId);
         assert.equal(after.providerAuthBaselineTransitions, undefined);
@@ -273,11 +287,12 @@ test("persisted incompatible blocks refuse actual production recovery actions on
   const otherScope = describeProviderCredentialScope({ ...changed, args: ["-y", "@openai/codex@2"] })!.id;
   for (const [name, persisted, live] of [
     ["upgrade", oldScope, currentScope], ["rollback", currentScope, oldScope], ["mixed", currentScope, otherScope],
-  ]) for (const option of ["auth:revalidate", "auth:login", "auth:accept-current"]) {
-    await t.test(`${name} ${option}`, async () => {
+  ]) for (const driver of ["codex", "claude-code"] as const)
+    for (const option of ["auth:revalidate", "auth:login", "auth:accept-current"]) {
+    await t.test(`${driver} ${name} ${option}`, async () => {
       const root = mkdtempSync(join(tmpdir(), "recovery-compat-"));
       let store = new SessionStore(join(root, "sessions"));
-      const m = meta({ ...changed, repoPath: root, providerCredentialScopeId: persisted,
+      const m = meta({ ...changed, driver, repoPath: root, providerCredentialScopeId: persisted,
         providerAuthBlock: { version: 1, recoveryId: "recovery", credentialScopeId: persisted!, detectedAt: 1,
           phase: "turn", delivery: "uncertain", canStartLogin: true, configuredCredential: false },
         pendingApproval: { kind: "authentication", requestId: "provider-auth:recovery", title: "Authentication Required",
@@ -307,7 +322,9 @@ test("persisted incompatible blocks refuse actual production recovery actions on
         };
         await internal.resolveProviderAuthentication(m.sessionId, "provider-auth:recovery", option!);
         assert.match(JSON.stringify(sent), /provider installation or credential context changed/);
-        assert.deepEqual(store.readMeta(m.sessionId)!.providerAuthBlock, { ...before, baselineTransitionRequired: true });
+        assert.deepEqual(store.readMeta(m.sessionId)!.providerAuthBlock,
+          name === "rollback" || driver === "claude-code" ? before : { ...before, baselineTransitionRequired: true });
+        assert.ok(store.readMeta(m.sessionId)!.pendingApproval?.options.some(option => option.optionId === "auth:revalidate"));
         assert.equal(store.readMeta(m.sessionId)!.providerAuthBlock?.resolution, undefined);
         const inspected = await manager.inspectProviderAuthentication(m.sessionId, "provider-auth:recovery");
         assert.deepEqual(inspected, { ok: false, error: "the provider installation or credential context changed" });

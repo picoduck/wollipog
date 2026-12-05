@@ -26059,9 +26059,11 @@ export class SessionManager {
               name: block.baselinePreview ? "Establish Recovery Baseline" : "Review Recovery Baseline",
               description: "Only the session owner can explicitly establish a baseline for the current installation.", kind: "allow_once" },
             { optionId: "auth:dismiss", name: "Dismiss Recovery", description: "Dismiss without retrying provider work.", kind: "reject_once" },
+            { optionId: "auth:revalidate", name: "Retry", description: "Recheck after restoring the recorded installation.", kind: "allow_once" },
           ]
         : [ ...this.providerAuthenticationOptions(block, inProgress),
-            ...(!inProgress && (meta.driver === "codex" || meta.driver === "codex-app-server")
+            ...(!inProgress && runnerSupportsProtocol(this.controlPlaneProtocolVersion(), "providerAuthenticationBaselineTransition") &&
+              (meta.driver === "codex" || meta.driver === "codex-app-server")
               ? [{ optionId: "auth:baseline:preview", name: "Review Recovery Baseline",
                   description: "If the launcher changed, the session owner can review an explicit baseline transition.", kind: "allow_once" }]
               : []),
@@ -26456,11 +26458,16 @@ export class SessionManager {
         if (!isCurrent()) return;
         const currentScope = controller.describe(meta);
         if (!currentScope || currentScope.id !== block.credentialScopeId) {
-          block = { ...block, baselineTransitionRequired: true };
+          block = { ...block, ...(currentScope?.baselineTransitionSupported ? { baselineTransitionRequired: true as const } : {}) };
           this.store.patchMeta(sessionId, { providerAuthBlock: block });
           this.store.flush(sessionId);
           this.emitProviderAuthenticationCard(meta, block, "The provider installation or credential context changed. Start recovery from the current session card.");
           return;
+        }
+        if (block.baselineTransitionRequired || block.baselinePreview) {
+          block = { ...block, baselineTransitionRequired: undefined, baselinePreview: undefined };
+          this.store.patchMeta(sessionId, { providerAuthBlock: block });
+          this.store.flush(sessionId);
         }
         if (optionId === "auth:login") {
           block = { ...block, loginOperationId: randomUUID() };
@@ -26570,9 +26577,9 @@ export class SessionManager {
         stored.status === "stopped" || block.resolution ||
         !stored.pendingApproval?.options.some(option => option.optionId === optionId) ||
         this.providerAuthOperations.has(block.credentialScopeId)) return;
-    const binding = (meta: SessionMeta) => createHash("sha256").update(JSON.stringify([
+    const binding = (meta: SessionMeta, prepared = false) => createHash("sha256").update(JSON.stringify([
       meta.sessionId, meta.providerAuthBlock?.recoveryId, meta.driver, meta.command, meta.args,
-      meta.env, meta.context, meta.executionTarget, meta.providerAccountId, meta.providerAccountProvider,
+      prepared ? undefined : meta.env, meta.context, meta.executionTarget, meta.providerAccountId, meta.providerAccountProvider,
       meta.providerCredentialHome, meta.providerConversationHome, meta.providerProfileId,
     ])).digest("hex");
     const sourceBinding = binding(stored);
@@ -26583,16 +26590,31 @@ export class SessionManager {
     this.providerAuthOperations.add(block.credentialScopeId);
     this.providerAuthPreparations.set(block.credentialScopeId, preparation);
     const home = this.launchPreparationProviderHome();
+    let preparedScopeId: string | undefined;
     try {
       const meta = structuredClone(stored);
       await this.prepareLaunch?.(meta, { signal: preparation.controller.signal, isCurrent: current, providerHome: home });
       if (!current()) return;
       const scope = controller.describe(meta);
-      if (!scope?.baselineTransitionSupported || scope.id === block.credentialScopeId) {
+      if (scope?.id === block.credentialScopeId) {
+        const restored = { ...block, baselineTransitionRequired: undefined, baselinePreview: undefined };
+        this.store.patchMeta(stored.sessionId, { providerAuthBlock: restored });
+        this.store.flush(stored.sessionId);
+        this.emitProviderAuthenticationCard(stored, restored,
+          "The recorded installation is restored. Choose Retry to verify authentication; no new baseline is needed.");
+        return;
+      }
+      if (!scope?.baselineTransitionSupported) {
         this.emitProviderAuthenticationCard(stored, block,
           "This runner cannot migrate this evidence. Restore a supported installation or update the runner, then review again.");
         return;
       }
+      if (this.providerAuthOperations.has(scope.id)) {
+        this.emitProviderAuthenticationCard(stored, block, "Recovery is already in progress for the selected credential context. Retry after it finishes.");
+        return;
+      }
+      preparedScopeId = scope.id;
+      this.providerAuthOperations.add(scope.id);
       const observation = await controller.revalidate(meta, home);
       if (!current()) return;
       if (observation.status !== "authenticated") {
@@ -26600,7 +26622,9 @@ export class SessionManager {
         return;
       }
       const preview = block.baselinePreview;
-      const preparedBinding = binding(meta);
+      // Scope binds credential HOME/source and the observation binds configured credentials.
+      // Exclude ephemeral relay tokens that launch preparation legitimately rotates each time.
+      const preparedBinding = binding(meta, true);
       if (optionId === "auth:baseline:preview" || !preview || preview.id !== optionId.slice("auth:baseline:".length) ||
           preview.ownerUserId !== ownerUserId || preview.sourceBinding !== sourceBinding ||
           preview.preparedBinding !== preparedBinding || preview.scopeId !== scope.id ||
@@ -26647,6 +26671,7 @@ export class SessionManager {
         this.providerAuthPreparations.delete(block.credentialScopeId);
       await home.settle();
       this.providerAuthOperations.delete(block.credentialScopeId);
+      if (preparedScopeId) this.providerAuthOperations.delete(preparedScopeId);
     }
   }
 
