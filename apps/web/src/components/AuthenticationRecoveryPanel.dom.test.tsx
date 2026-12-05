@@ -64,6 +64,21 @@ function session(overrides: Partial<SessionView> = {}): SessionView {
   } as SessionView;
 }
 
+test("baseline decisions keep their consent explanation instead of the ordinary sign-in panel", () => {
+  const codex = session({ driver: "codex-app-server" });
+  assert.equal(authenticationRecoveryPanelApplies(codex,
+    { ...approval, context: { providerRecoveryBaseline: true } }), false);
+  for (const optionId of ["auth:baseline:review", "auth:baseline:opaque-confirmation"]) {
+    const baseline = { ...approval, options: [...approval.options,
+      { optionId, name: "Review Recovery Baseline", kind: "allow_once" }] };
+    assert.equal(authenticationRecoveryPanelApplies(codex, baseline), false);
+    assert.equal(authenticationAccountChoiceApplies(codex, baseline, runner()), false);
+  }
+  const ordinary = { ...approval, options: [...approval.options,
+    { optionId: "auth:baseline:preview", name: "Review Recovery Baseline", kind: "allow_once" }] };
+  assert.equal(authenticationRecoveryPanelApplies(codex, ordinary), true);
+});
+
 function runner(overrides: Partial<RunnerView> = {}): RunnerView {
   return {
     runnerId: "runner-1",

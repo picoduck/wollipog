@@ -1611,6 +1611,8 @@ const PROTOCOL_VERSION_HISTORY: readonly number[] = [
   // 424: Require a ready command broker for Full Control Antigravity worker admission (Refs #4973).
   424,
   // v425 slot
+  // 425: Owner-authorized explicit provider recovery baseline transitions (#4450).
+  425,
   // v426 slot
   // v427 slot
   // v428 slot

@@ -21675,6 +21675,24 @@ export class SessionsService {
     }
   }
 
+  /** Fresh authorization at the runner's commit boundary, never inferred from a prior preview. */
+  authorizeProviderAuthenticationBaseline(runnerId: string, request: {
+    sessionId: string; recoveryRequestId: string; optionId: string; ownerUserId: string;
+  }): boolean {
+    if (![request.sessionId, request.recoveryRequestId, request.optionId, request.ownerUserId].every(
+      value => typeof value === "string" && value.length > 0 && value.length <= 256)) return false;
+    const session = this.db.getSession(request.sessionId);
+    const owner = this.db.sessionOwnerUser(request.sessionId);
+    const principal = owner && this.db.operatingHumanPrincipal(owner.userId, owner.organizationId);
+    return runnerSupportsProtocol(this.db.getRunner(runnerId)?.protocolVersion,
+      "providerAuthenticationBaselineTransition") && session?.runnerId === runnerId &&
+      session.status !== "stopped" && owner?.userId === request.ownerUserId && !!principal &&
+      this.db.canAccessSession(principal, request.sessionId) && session.pendingApproval?.kind === "authentication" &&
+      session.pendingApproval.requestId === request.recoveryRequestId &&
+      session.pendingApproval.options.some(option => option.optionId === request.optionId &&
+        option.optionId.startsWith("auth:baseline:"));
+  }
+
   approve(
     sessionId: string,
     requestId: string,
@@ -21845,6 +21863,17 @@ export class SessionsService {
       if (optionId !== null && !pending.options.some((option) => option.optionId === optionId)) {
         return fail("authentication action is not offered by the current recovery request", 409);
       }
+      const baselineAction = optionId?.startsWith("auth:baseline:") === true;
+      if (baselineAction) {
+        const owner = this.db.sessionOwnerUser(sessionId);
+        if (actor.kind !== "human" || !actor.id || resolvedByParentSessionId ||
+            owner?.userId !== actor.id || !canAccess(sessionId)) {
+          return fail("Only the current session owner can establish a recovery baseline.", 403);
+        }
+        const unsupported = this.capabilityFailure(session.runnerId,
+          "providerAuthenticationBaselineTransition", "explicit recovery baseline transitions");
+        if (unsupported) return unsupported;
+      }
       // Who chose this sign-in action (#2742): the runner names them on this session's outcome only,
       // never on the other sessions the same recovery completes automatically.
       const resolvedBy: PermissionResolver | undefined = actor.kind === "human" && actor.id && !resolvedByParentSessionId
@@ -21856,6 +21885,7 @@ export class SessionsService {
         requestId,
         optionId,
         ...(resolvedBy ? { resolvedBy } : {}),
+        ...(baselineAction && actor.id ? { providerBaselineOwnerUserId: actor.id } : {}),
       });
       if (!sent) return fail("runner is offline", 409);
       this.recordGovernanceAudit(session, pending, "resolution", optionId === null ? "dismissed" : "allowed", actor, now, { optionId });
