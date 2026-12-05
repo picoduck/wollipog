@@ -36,10 +36,22 @@ function isolatedEnv() {
     !key.startsWith("CONTROL_PLANE_") && !key.startsWith("CODEX_") && !key.startsWith("CLAUDE_")));
 }
 
+function isLegacyReadyLine(line: string, origin: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith("{")) return false;
+  try {
+    const parsed = JSON.parse(trimmed) as { msg?: unknown };
+    return parsed?.msg === `control plane listening on ${origin}`;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Starts a historical pre-#5093 reference control plane that rejects `CONTROL_PLANE_PORT=0`
- * (via `localPairingUrl(0, ...)`). Retries on `EADDRINUSE` across random ephemeral ports without
- * a reserve-then-release listener.
+ * (via `localPairingUrl(0, ...)`). Waits for the child itself to log post-settlement readiness
+ * for the selected port before probing `/healthz`, retrying on `EADDRINUSE` across random
+ * ephemeral ports without a reserve-then-release listener.
  */
 async function startLegacyReferenceControlPlane(
   cwd: string,
@@ -48,9 +60,12 @@ async function startLegacyReferenceControlPlane(
   logLimit: number,
 ): Promise<Pick<StartedControlPlaneProcess, "origin" | "stop">> {
   const maxAttempts = 8;
+  const triedPorts = new Set<number>();
   let lastError: Error | undefined;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    const port = randomInt(32_768, 61_000);
+    let port = randomInt(32_768, 61_000);
+    while (triedPorts.has(port)) port = randomInt(32_768, 61_000);
+    triedPorts.add(port);
     const origin = `http://127.0.0.1:${port}`;
     let logs = "";
     const child = spawn(process.execPath, ["--import", "tsx", CONTROL_PLANE_ENTRYPOINT], {
@@ -65,6 +80,63 @@ async function startLegacyReferenceControlPlane(
     child.stderr?.on("data", capture);
     try {
       const deadline = Date.now() + timeoutMs;
+      const stdout = child.stdout;
+      if (!stdout) throw new Error("legacy reference control plane child must pipe stdout");
+      await new Promise<void>((resolveReady, rejectReady) => {
+        let buffer = "";
+        let settled = false;
+        const cleanup = () => {
+          clearTimeout(timer);
+          stdout.off("data", onData);
+          stdout.off("end", onEnd);
+          child.off("error", onError);
+          child.off("close", onClose);
+        };
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolveReady();
+        };
+        const fail = (error: Error) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          rejectReady(error);
+        };
+        const onData = (chunk: Buffer | string) => {
+          buffer += String(chunk);
+          for (;;) {
+            const newline = buffer.indexOf("\n");
+            if (newline === -1) break;
+            const line = buffer.slice(0, newline);
+            buffer = buffer.slice(newline + 1);
+            if (isLegacyReadyLine(line, origin)) {
+              finish();
+              return;
+            }
+          }
+        };
+        const onEnd = () => {
+          if (buffer.length > 0) {
+            const tail = buffer;
+            buffer = "";
+            if (isLegacyReadyLine(tail, origin)) finish();
+          }
+        };
+        const onError = (error: Error) =>
+          fail(new Error(`legacy reference control plane failed to spawn: ${error.message}\n${logs}`));
+        const onClose = (code: number | null, signal: NodeJS.Signals | null) =>
+          fail(new Error(`legacy reference control plane exited early (${code ?? signal}):\n${logs}`));
+        const timer = setTimeout(
+          () => fail(new Error(`legacy reference control plane did not log readiness on ${origin} within ${timeoutMs}ms:\n${logs}`)),
+          timeoutMs,
+        );
+        stdout.on("data", onData);
+        stdout.on("end", onEnd);
+        child.once("error", onError);
+        child.once("close", onClose);
+      });
       for (;;) {
         if (child.exitCode !== null || child.signalCode !== null) {
           throw new Error(`legacy reference control plane exited early (${child.exitCode ?? child.signalCode}):\n${logs}`);
