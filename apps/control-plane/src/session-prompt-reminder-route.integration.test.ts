@@ -1,13 +1,11 @@
 import assert from "node:assert/strict";
-import { spawn, type ChildProcess } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
-import { createServer } from "node:net";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { startControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
 import {
   DEFAULT_ORCHESTRATOR_DEFAULTS,
   PROTOCOL_VERSION,
@@ -73,39 +71,6 @@ class JsonInbox {
       this.waiters.add(waiter);
     });
   }
-}
-
-async function reservePort(): Promise<number> {
-  const server = createServer();
-  await new Promise<void>((resolvePromise, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", resolvePromise);
-  });
-  const address = server.address();
-  assert.ok(address && typeof address === "object");
-  await new Promise<void>((resolvePromise, reject) =>
-    server.close((error) => error ? reject(error) : resolvePromise()));
-  return address.port;
-}
-
-async function stopChild(child: ChildProcess): Promise<void> {
-  if (child.exitCode !== null || child.signalCode !== null) return;
-  child.kill("SIGTERM");
-  const exited = new Promise<void>((resolvePromise) => child.once("exit", () => resolvePromise()));
-  if (await Promise.race([exited.then(() => true), delay(3_000).then(() => false)])) return;
-  child.kill("SIGKILL");
-  await Promise.race([exited, delay(3_000)]);
-}
-
-async function waitForHealth(baseUrl: string, child: ChildProcess, logs: () => string): Promise<void> {
-  for (let attempt = 0; attempt < 400; attempt++) {
-    if (child.exitCode !== null) throw new Error(`control plane exited early (${child.exitCode})\n${logs()}`);
-    try {
-      if ((await fetch(`${baseUrl}/healthz`)).ok) return;
-    } catch { /* listen has not completed */ }
-    await delay(50);
-  }
-  throw new Error(`control plane did not become healthy\n${logs()}`);
 }
 
 function storedReminder(database: string, userId: string): { reminderId: string; state: string } | null {
@@ -251,7 +216,6 @@ function seed(database: string, runner: RunnerMetadata): { ownerUserId: string; 
 test("prompt route acknowledges fired reminders only for accepted human principals", { timeout: 30_000 }, async (t) => {
   const temp = mkdtempSync(join(tmpdir(), "wollipog-prompt-reminder-route-"));
   const database = join(temp, "control-plane.db");
-  const port = await reservePort();
   const runner: RunnerMetadata = {
     runnerId: RUNNER_ID,
     hostname: "prompt-reminder-host",
@@ -261,30 +225,23 @@ test("prompt route acknowledges fired reminders only for accepted human principa
     workspaces: [],
   };
   const seeded = seed(database, runner);
-  let output = "";
-  const child = spawn(process.execPath, ["--import", "tsx", "apps/control-plane/src/index.ts"], {
+  const cp = await startControlPlaneProcess({
     cwd: REPO_ROOT,
     env: {
       ...process.env,
-      CONTROL_PLANE_HOST: "127.0.0.1",
-      CONTROL_PLANE_PORT: String(port),
       CONTROL_PLANE_DB: database,
     },
-    stdio: ["ignore", "pipe", "pipe"],
-    windowsHide: true,
+    timeoutMs: 20_000,
   });
-  const capture = (chunk: unknown) => { output = (output + String(chunk)).slice(-32_768); };
-  child.stdout?.on("data", capture);
-  child.stderr?.on("data", capture);
+  const { port } = cp;
   const sockets = new Set<WebSocket>();
   t.after(async () => {
     for (const socket of sockets) socket.close();
-    await stopChild(child);
+    await cp.stop();
     rmSync(temp, { recursive: true, force: true });
   });
 
-  const baseUrl = `http://127.0.0.1:${port}`;
-  await waitForHealth(baseUrl, child, () => output);
+  const baseUrl = cp.origin;
   const liveDb = new DatabaseSync(database);
   liveDb.exec("PRAGMA busy_timeout=5000");
   liveDb.prepare("UPDATE sessions SET status='running',updated_at=? WHERE id IN (?,?)")
@@ -442,7 +399,7 @@ test("prompt route acknowledges fired reminders only for accepted human principa
     const responseBody = await response.text();
     if (response.status !== 200) void delivery.catch(() => {});
     assert.equal(response.status, 200, responseBody);
-    return await delivery.catch((error: Error) => { throw new Error(`${text}: ${error.message}; response=${responseBody}; server=${output}`); });
+    return await delivery.catch((error: Error) => { throw new Error(`${text}: ${error.message}; response=${responseBody}; server=${cp.logs()}`); });
   };
 
   const agentDelivery = await deliverPrompt({

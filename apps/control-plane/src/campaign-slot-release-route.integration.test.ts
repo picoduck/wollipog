@@ -2,14 +2,13 @@
  * only by a person. This drives the real control plane process and HTTP route with a synthetic runner,
  * the Orchestrator's own session credential under Full Control, and the owner's device. */
 import assert from "node:assert/strict";
-import { spawn, type ChildProcess } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { startControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
 import { DEFAULT_ORCHESTRATOR_DEFAULTS, HUMAN_ONLY_PARENT_CONTROL_POLICY, PROTOCOL_VERSION, RUNNER_CAPABILITY_MIN_PROTOCOL,
   WOLLIPOG_AGENT_ACTOR_SESSION_HEADER, type CampaignControl, type RunnerMetadata } from "@wollipog/protocol";
 import { hashToken } from "./auth.js";
@@ -76,55 +75,18 @@ function seed(database: string): { generation: string; userId: string } {
   } finally { db.close(); }
 }
 
-async function reservePort(): Promise<number> {
-  const server = createServer();
-  // Playwright owns offsets 0 and 1. Keep this isolated control plane inside our block.
-  const blockStart = process.env.WOLLIPOG_PORT_BLOCK_START;
-  let port = 0;
-  if (blockStart) {
-    const blockEnd = process.env.WOLLIPOG_PORT_BLOCK_END ?? "";
-    assert.match(blockStart, /^\d+$/u, "port block start must be numeric");
-    assert.match(blockEnd, /^\d+$/u, "port block end must be numeric");
-    port = Number(blockStart) + 2;
-    assert.ok(Number(blockStart) >= 1024 && port <= Number(blockEnd) && Number(blockEnd) <= 65535,
-      "port block must contain an integration-test port after the two Playwright ports");
-  }
-  await new Promise<void>((done, reject) => { server.once("error", reject); server.listen(port, "127.0.0.1", done); });
-  const address = server.address();
-  assert.ok(address && typeof address === "object");
-  await new Promise<void>((done, reject) => server.close((error) => error ? reject(error) : done()));
-  return address.port;
-}
-
-async function stopChild(child: ChildProcess): Promise<void> {
-  if (child.exitCode !== null || child.signalCode !== null) return;
-  child.kill("SIGTERM");
-  await Promise.race([new Promise<void>((done) => child.once("exit", () => done())), delay(3_000)]);
-}
-
 async function startControlPlane(t: TestContext) {
   const temp = mkdtempSync(join(tmpdir(), "wollipog-slot-release-"));
   const database = join(temp, "control-plane.db");
-  const port = await reservePort();
   const seeded = seed(database);
-  let logs = "";
-  const child = spawn(process.execPath, ["--import", "tsx", "apps/control-plane/src/index.ts"], {
-    cwd: REPO_ROOT, stdio: ["ignore", "pipe", "pipe"], windowsHide: true,
-    env: { ...process.env, CONTROL_PLANE_HOST: "127.0.0.1", CONTROL_PLANE_PORT: String(port), CONTROL_PLANE_DB: database,
-      CONTROL_PLANE_LOCAL_TOKEN_FILE: join(temp, "local-device.token") },
+  const cp = await startControlPlaneProcess({
+    cwd: REPO_ROOT,
+    env: { ...process.env, CONTROL_PLANE_DB: database, CONTROL_PLANE_LOCAL_TOKEN_FILE: join(temp, "local-device.token") },
+    timeoutMs: 15_000,
   });
-  const capture = (chunk: unknown) => { logs = (logs + String(chunk)).slice(-32_768); };
-  child.stdout?.on("data", capture);
-  child.stderr?.on("data", capture);
+  const { port } = cp;
   let runner: WebSocket | null = null;
-  t.after(async () => { runner?.close(); await stopChild(child); rmSync(temp, { recursive: true, force: true }); });
-  const deadline = Date.now() + 15_000;
-  for (;;) {
-    if (child.exitCode !== null) throw new Error(`control plane exited early (${child.exitCode})\n${logs}`);
-    try { if ((await fetch(`http://127.0.0.1:${port}/healthz`)).ok) break; } catch { /* Startup races are expected. */ }
-    if (Date.now() > deadline) throw new Error(`control plane did not become healthy:\n${logs}`);
-    await delay(50);
-  }
+  t.after(async () => { runner?.close(); await cp.stop(); rmSync(temp, { recursive: true, force: true }); });
   // The runner reconnects with the Orchestrator live and the ended worker gone from its inventory.
   runner = new WebSocket(`ws://127.0.0.1:${port}/runner`);
   const messages: Array<Record<string, unknown>> = [];
@@ -140,7 +102,7 @@ async function startControlPlane(t: TestContext) {
       useWorktree: false, worktreePath: null, config: { permissionMode: "orchestrator" }, preview: null, pendingApproval: null,
       tokensIn: 0, tokensOut: 0, costUsd: 0, seq: 0, historyEpoch: 0, createdAt: 1, updatedAt: 1 }] }));
   for (let waited = 0; !messages.some((message) => message.type === "registered"); waited += 25) {
-    if (waited > 10_000) throw new Error(`runner was not registered:\n${logs}`);
+    if (waited > 10_000) throw new Error(`runner was not registered:\n${cp.logs()}`);
     await delay(25);
   }
   const call = (token: string, agent: boolean) => async (path: string, body: unknown) => {
@@ -152,7 +114,7 @@ async function startControlPlane(t: TestContext) {
     try { json = JSON.parse(text) as Record<string, unknown>; } catch { /* Not every refusal has a body. */ }
     return { status: response.status, json, text };
   };
-  return { database, ...seeded, human: call(DEVICE_TOKEN, false), orchestrator: call(AGENT_TOKEN, true), logs: () => logs };
+  return { database, ...seeded, human: call(DEVICE_TOKEN, false), orchestrator: call(AGENT_TOKEN, true), logs: cp.logs };
 }
 
 function budget(database: string) {

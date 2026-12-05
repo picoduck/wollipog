@@ -1,12 +1,11 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { startControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
 import {
   PROTOCOL_VERSION,
   WOLLIPOG_AGENT_ACTOR_SESSION_HEADER,
@@ -19,12 +18,6 @@ import { ControlPlaneDb } from "./db.js";
 test("an idle session can poll its own in-flight worktree create to completion while unrelated idle routes and new creates remain 401 (#4904)", { timeout: 45_000 }, async (t) => {
   const root = mkdtempSync(join(tmpdir(), "worktree-idle-poll-route-"));
   const database = join(root, "control-plane.db");
-  const listener = createServer();
-  await new Promise<void>((done) => listener.listen(0, "127.0.0.1", done));
-  const address = listener.address();
-  assert.ok(address && typeof address === "object");
-  const port = address.port;
-  await new Promise<void>((done) => listener.close(() => done()));
 
   const runnerToken = "wollipogr_" + "p".repeat(43);
   const deviceToken = "worktree-idle-poll-device-token";
@@ -70,48 +63,28 @@ test("an idle session can poll its own in-flight worktree create to completion w
     seed.close();
   }
 
-  let logs = "";
   let socket: WebSocket | undefined;
-  const child = spawn(process.execPath, ["--import", "tsx", "apps/control-plane/src/index.ts"], {
+  const cp = await startControlPlaneProcess({
     cwd: resolve(fileURLToPath(new URL("../../..", import.meta.url))),
     env: {
       ...process.env,
-      CONTROL_PLANE_HOST: "127.0.0.1",
-      CONTROL_PLANE_PORT: String(port),
       CONTROL_PLANE_DB: database,
     },
-    stdio: ["ignore", "pipe", "pipe"],
+    timeoutMs: 15_000,
+    logLimit: 8_192,
   });
-  const capture = (chunk: unknown) => { logs = (logs + String(chunk)).slice(-8192); };
-  child.stdout.on("data", capture);
-  child.stderr.on("data", capture);
+  const { port, origin: url } = cp;
   t.after(async () => {
     socket?.close();
-    if (child.exitCode === null && child.signalCode === null) {
-      const exited = new Promise<void>((done) => child.once("exit", () => done()));
-      child.kill("SIGTERM");
-      if (!await Promise.race([exited.then(() => true), delay(3000).then(() => false)])) {
-        child.kill("SIGKILL");
-        await exited;
-      }
-    }
+    await cp.stop();
     rmSync(root, { recursive: true, force: true });
   });
-
-  const url = `http://127.0.0.1:${port}`;
-  let healthy = false;
-  for (let i = 0; i < 150; i++) {
-    try { healthy = (await fetch(url + "/healthz", { signal: AbortSignal.timeout(1000) })).ok; } catch {}
-    if (healthy) break;
-    await delay(50);
-  }
-  assert.ok(healthy, logs);
 
   socket = new WebSocket(`ws://127.0.0.1:${port}/runner`);
   const runnerRequests: Array<Record<string, unknown>> = [];
   let activeWaitCleanup: (() => void) | undefined;
   const waitFrame = (type: string) => new Promise<Record<string, unknown>>((done, reject) => {
-    const timer = setTimeout(() => { cleanup(); reject(new Error(`missing ${type}: ${logs}`)); }, 5000);
+    const timer = setTimeout(() => { cleanup(); reject(new Error(`missing ${type}: ${cp.logs()}`)); }, 5000);
     const read = (event: MessageEvent) => {
       const value = JSON.parse(String(event.data));
       if (value.type === "session_worktree") runnerRequests.push(value);

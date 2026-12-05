@@ -1,15 +1,13 @@
 /** Production-process coverage for session-naming route classification through the real auth gate. */
 
 import assert from "node:assert/strict";
-import { spawn, type ChildProcess } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { startControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
 import { hashToken } from "./auth.js";
 import { ControlPlaneDb } from "./db.js";
 import { defaultLocalDeviceTokenPath, loadOrCreateLocalDeviceToken } from "./local-device-credential.js";
@@ -18,41 +16,6 @@ const REPO_ROOT = resolve(fileURLToPath(new URL("../../..", import.meta.url)));
 const MEMBER_TOKEN = "session-naming-integration-member-token";
 const FOREIGN_ADMIN_TOKEN = "session-naming-integration-foreign-admin-token";
 const FOREIGN_ORGANIZATION_ID = "org_session_naming_integration_other";
-
-async function reservePort(): Promise<number> {
-  const server = createServer();
-  await new Promise<void>((resolvePromise, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", resolvePromise);
-  });
-  const address = server.address();
-  assert.ok(address && typeof address === "object");
-  await new Promise<void>((resolvePromise, reject) => server.close((error) => error ? reject(error) : resolvePromise()));
-  return address.port;
-}
-
-async function stopChild(child: ChildProcess): Promise<void> {
-  if (child.exitCode !== null || child.signalCode !== null) return;
-  child.kill("SIGTERM");
-  const exited = new Promise<void>((resolvePromise) => child.once("exit", () => resolvePromise()));
-  if (await Promise.race([exited.then(() => true), delay(3_000).then(() => false)])) return;
-  child.kill("SIGKILL");
-  await Promise.race([exited, delay(3_000)]);
-}
-
-async function waitForHealth(baseUrl: string, child: ChildProcess, logs: () => string): Promise<void> {
-  for (let attempt = 0; attempt < 400; attempt++) {
-    if (child.exitCode !== null) throw new Error(`control plane exited early (${child.exitCode})\n${logs()}`);
-    try {
-      const response = await fetch(`${baseUrl}/healthz`);
-      if (response.ok) return;
-    } catch {
-      /* listen has not completed */
-    }
-    await delay(50);
-  }
-  throw new Error(`control plane did not become healthy\n${logs()}`);
-}
 
 function api(base: string, token: string, method: string): Promise<Response> {
   return fetch(`${base}/api/session-naming`, {
@@ -66,7 +29,6 @@ function api(base: string, token: string, method: string): Promise<Response> {
 }
 
 test("the real auth gate admits organization members and non-personal administrators", { timeout: 30_000 }, async (t) => {
-  const port = await reservePort();
   const temp = mkdtempSync(join(tmpdir(), "wollipog-session-naming-route-"));
   const databasePath = join(temp, "control-plane.db");
   loadOrCreateLocalDeviceToken(defaultLocalDeviceTokenPath(databasePath));
@@ -114,32 +76,24 @@ test("the real auth gate admits organization members and non-personal administra
   });
   reseed.close();
 
-  let output = "";
-  const child = spawn(process.execPath, ["--import", "tsx", "apps/control-plane/src/index.ts"], {
+  const cp = await startControlPlaneProcess({
     cwd: REPO_ROOT,
     env: {
       ...process.env,
       NO_COLOR: undefined,
-      CONTROL_PLANE_HOST: "127.0.0.1",
-      CONTROL_PLANE_PORT: String(port),
       CONTROL_PLANE_DB: databasePath,
       WOLLIPOG_TITLE_MODEL_URL: "",
       WOLLIPOG_TITLE_MODEL: "",
       WOLLIPOG_TITLE_MODEL_API_KEY: "",
     },
-    stdio: ["ignore", "pipe", "pipe"],
-    windowsHide: true,
+    timeoutMs: 20_000,
   });
-  const capture = (chunk: unknown) => { output = (output + String(chunk)).slice(-32_768); };
-  child.stdout?.on("data", capture);
-  child.stderr?.on("data", capture);
   t.after(async () => {
-    await stopChild(child);
+    await cp.stop();
     rmSync(temp, { recursive: true, force: true });
   });
 
-  const base = `http://127.0.0.1:${port}`;
-  await waitForHealth(base, child, () => output);
+  const base = cp.origin;
 
   const memberRead = await api(base, MEMBER_TOKEN, "GET");
   assert.equal(memberRead.status, 200, "an ordinary organization member can read the settings");
