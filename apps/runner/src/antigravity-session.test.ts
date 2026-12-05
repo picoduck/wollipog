@@ -1241,7 +1241,7 @@ test("Full Control managed Worktree Auto sends even contained operations to the 
     const turn = driver.prompt("fixture worktree edit");
     const request = await waitFor(() => seen.events.slice(from).find((event) => event.kind === "permission_request"));
     assert.equal(request.requestSource, "provider_tool");
-    assert.equal(request.context?.toolName, "write_file");
+    assert.equal(request.context?.toolName, "write_to_file");
     assert.ok(campaignContainedOperation({ ...request, kind: "permission" }, cwd));
     assert.equal(readFileSync(path, "utf8"), "base\n", "the edit is still pending");
     assert.equal(driver.resolvePermission(request.requestId, decision), true);

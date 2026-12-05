@@ -24,16 +24,16 @@ export function antigravityToolOperation(tool: Record<string, unknown>,
   const drop = (reason: string) => { attestation?.reportDrop(reason); return undefined; };
   if (!antigravityToolRecord(tool.rawInput)) return drop("missing or invalid raw input");
   const raw = tool.rawInput;
-  // Accept the 1.5.x schema variants for delegated requests only. Worktree Auto's local
-  // permission path uses the original decoder and does not inherit these new shapes.
+  // agy 1.5.x includes descriptive metadata on both commands and file writes. Check its
+  // type separately from effect selectors, which still require exact known keys.
+  const explanation = (key: string) => key === "explanation" && typeof raw.explanation === "string";
   if (tool.name === "run_command") {
     const { CommandLine: input, Cwd: cwd } = raw;
     if (tool.kind !== "execute") return drop("unexpected command tool kind");
     if (typeof input !== "string") return drop("missing or invalid CommandLine");
     if (cwd !== undefined && typeof cwd !== "string") return drop("invalid Cwd");
-    if (Object.keys(raw).some((key) => !COMMAND_ARGUMENT_KEYS.has(key) && !(attestation && (
-        (key === "explanation" && typeof raw.explanation === "string") ||
-        (key === "Blocking" && typeof raw.Blocking === "boolean"))))) {
+    if (Object.keys(raw).some((key) => !COMMAND_ARGUMENT_KEYS.has(key) && !explanation(key) &&
+        !(key === "Blocking" && typeof raw.Blocking === "boolean"))) {
       const selectors = EXECUTION_SELECTORS.filter((key) => Object.hasOwn(raw, key));
       return drop(selectors.length ? `unsupported execution selector (${selectors.join(", ")})` :
         "unexpected command argument or invalid metadata");
@@ -43,9 +43,8 @@ export function antigravityToolOperation(tool: Record<string, unknown>,
   const kind = antigravityFileOperationKind(typeof tool.name === "string" ? tool.name : undefined);
   if (!kind) return drop("unsupported native tool");
   if (tool.kind !== kind) return drop("unexpected file tool kind");
-  const nativeTargetKey = attestation ?
-    (tool.name === "view_file" ? "AbsolutePath" : tool.name === "read_file" ? "Path" : undefined) : undefined;
-  if (Object.keys(raw).some((key) => !FILE_ARGUMENT_KEYS.has(key) && key !== nativeTargetKey)) {
+  const nativeTargetKey = tool.name === "view_file" ? "AbsolutePath" : tool.name === "read_file" ? "Path" : undefined;
+  if (Object.keys(raw).some((key) => !FILE_ARGUMENT_KEYS.has(key) && !explanation(key) && key !== nativeTargetKey)) {
     return drop("unexpected file argument");
   }
   const targetKeys = nativeTargetKey ? [...FILE_TARGET_KEYS, nativeTargetKey] : FILE_TARGET_KEYS;

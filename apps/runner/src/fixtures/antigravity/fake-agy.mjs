@@ -183,6 +183,7 @@ if (args[0] === "acp" && args[1] === "--login") {
     turn.permission = { id: permissionId, settle: (outcome) => {
       turn.permission = null;
       if (outcome?.outcome === "selected" && outcome.optionId === "allow") {
+        if (fixture?.afterAllow) return fixture.afterAllow();
         if (!fixture) writeFileSync(join(cwd, "fixture-command-ran"), "");
         const execution = fixture?.run(cwd) ?? { status: 0, output: "" };
         const output = modes.has("long_tool_output") ? "output line ".repeat(2_000) : execution.output;
@@ -210,8 +211,14 @@ if (args[0] === "acp" && args[1] === "--login") {
     const path = join(cwd, "tracked.txt");
     if (action === "read" || action === "edit") {
       return {
-        name: action === "read" ? "read_file" : "write_file",
-        input: { path }, kind: action, title: `${action} tracked.txt`,
+        // agy 1.5.24 embeds the write_to_file TargetFile/CodeContent/explanation example.
+        // Its view_file AbsolutePath selector also appears in the #5040 decoder fixtures.
+        name: action === "read" ? "view_file" : "write_to_file",
+        input: action === "read" ? { AbsolutePath: path, StartLine: 1 } : {
+          TargetFile: path, CodeContent: "edited after relaunch\n", Overwrite: true,
+          explanation: "Update the worktree fixture.",
+        },
+        kind: action, title: `File tracked.txt`,
         run: () => {
           if (action === "edit") writeFileSync(path, "edited after relaunch\n");
           return { status: 0, output: readFileSync(path, "utf8") };
@@ -237,8 +244,8 @@ if (args[0] === "acp" && args[1] === "--login") {
   }
   const sessionCwds = new Map();
   const sessionMcpServers = new Map();
-  const callWollipogMcp = (sessionId, inspectTools) => {
-    const server = sessionMcpServers.get(sessionId)?.find(({ name }) => name === "wollipog");
+  const callWollipogMcp = (sessionId, inspectTools, serverName = "wollipog") => {
+    const server = sessionMcpServers.get(sessionId)?.find(({ name }) => name === serverName);
     const message = (text) => {
       if (!turn) return;
       update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
@@ -429,6 +436,18 @@ if (args[0] === "acp" && args[1] === "--login") {
       update(sessionId, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Reading the request." } });
       if (modes.has("worktree_auto_fixture") && text.startsWith("Fixture create managed worktree")) {
         return callWollipogMcp(sessionId, false);
+      }
+      if (modes.has("worktree_auto_fixture") && text.startsWith("Fixture inspect worktree through Agent Control")) {
+        const server = sessionMcpServers.get(sessionId)?.find(({ name }) => /^wollipog[0-9a-f]{16}$/u.test(name));
+        const name = server?.name ?? "wollipog";
+        const lazy = text.endsWith("(lazy)");
+        const input = { sessionId: process.env.WOLLIPOG_SESSION_ID };
+        return runCommand(sessionId, sessionCwds.get(sessionId), {
+          name: lazy ? "call_mcp_tool" : `mcp_${name}_get_session`, kind: lazy ? "execute" : "other",
+          title: "MCP Tool get_session",
+          input: lazy ? { ServerName: name, ToolName: "get_session", Arguments: input } : input,
+          afterAllow: () => callWollipogMcp(sessionId, true, name),
+        });
       }
       if (modes.has("mcp_start_failure") && text.startsWith("Fixture report Wollipog MCP failure")) {
         process.stderr.write("MCP server wollipog-2 failed: private provider detail for fixture-user@example.com\n");

@@ -316,6 +316,9 @@ export interface SessionMeta {
   resolvedModel?: string | null;
   /** Secret references only; actual MCP credentials are never written to meta.json. */
   acpSessionContext?: AcpSessionContextConfig;
+  /** Retain the requested Auto Mode for a protected worktree relaunch while the live primary
+   * checkout advertises and runs Default. Runner-local, never part of the session snapshot. */
+  antigravityAutoFallback?: true;
   /** Original session-scope overrides, kept separate so explicit CP restarts can re-merge current
    * runner/workspace/agent config without freezing or resurrecting operator definitions. */
   acpSessionOverrides?: AcpSessionContextConfig;

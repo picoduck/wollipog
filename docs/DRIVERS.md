@@ -1814,14 +1814,18 @@ setup (§4.2), and `apps/runner/src/acp-compatibility.ts` holds the only agent-s
   sandbox. Other protected launches continue to prefer native Auto, and fall back if agy
   withholds Auto or reports the exact nested exec refusal. Wollipog keeps Auto Mode selected and
   handles a limited set of ACP permission requests once agy confirms that it is in Default mode.
-  The transcript explains the fallback. It allows routine
+  If agy withholds Auto in the primary checkout, Wollipog runs in Default there and remembers
+  the Auto choice for a later protected worktree relaunch. The transcript explains the fallback.
+  It allows routine
   file operations confined to the selected worktree and direct local commands such as `git status`,
   `git add`, and `git commit -m "message"`. Ordinary Git hooks and filters run under the same
   runner isolation. Branch switching and stash writes still ask because branches and the stash are
   shared across linked worktrees. The fallback also allows contained read-only commands piped to
-  stdin-only filters, such as `rg -n 'name\(' notes.txt | head -n 20`. Quoted `rg` and `grep`
-  search patterns can include backslashes that the shell passes through literally. Git commands
-  stay standalone. Remote Git operations, command chains, redirections, config overrides, unknown
+  stdin-only filters, such as `find apps -name '*.test.ts' | sort` and
+  `rg -n -A 2 --glob '!*.test.ts' 'name\(' apps | head -n 20`.
+  Standalone `git grep` and `git show` can take paths after `--`. Worktree Auto also allows calls
+  to the runner-provisioned Agent Control MCP server, whose tools still require their own
+  control-plane authorization. Remote Git operations, command chains, redirections, config overrides, unknown
   tool inputs, and requests that only offer a lasting grant still require approval. The runner
   never retries a failed command and keeps the same filesystem and network boundary.
   **Full Permissions Mode** is Wollipog's own live mode, listed after agy's modes for every

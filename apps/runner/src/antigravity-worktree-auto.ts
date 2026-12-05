@@ -15,8 +15,9 @@ export const ANTIGRAVITY_WORKTREE_AUTO_NOTICE =
 const TOKEN = /([ \t]*)(\||[A-Za-z0-9_./:=+%@,^-]+|'[^'\x00-\x1f]*'|"(?:[^"\\`$!\x00-\x1f]|\\[^"\\`$\x00-\x1f])*")/gyu;
 const RESTRICTED_WORD = /[\\`$!]/u;
 const REVISION = /^[A-Za-z0-9_][A-Za-z0-9_./^@-]*$/u;
+const SEARCH_GLOB = /^!?[A-Za-z0-9_./*?\[\],{}+-]+$/u;
 
-function withinWorktree(root: string, cwd: string, value: unknown, allowMissing = false): boolean {
+function withinWorktree(root: string, cwd: string, value: unknown, target: "existing" | "new" | "directory" = "existing"): boolean {
   if (typeof value !== "string" || !value || value.length > 4096 || /[:*?\[\]\\\x00-\x1f]/u.test(value) ||
       value.split("/").includes("..")) return false;
   const path = resolve(cwd, value);
@@ -27,9 +28,9 @@ function withinWorktree(root: string, cwd: string, value: unknown, allowMissing 
     // component from a dangling symlink, which cannot prove confinement.
     for (let current = path; ; current = dirname(current)) {
       const entry = lstatSync(current, { throwIfNoEntry: false });
-      if (entry) return !entry.isSymbolicLink() && (current === path || entry.isDirectory()) &&
+      if (entry) return !entry.isSymbolicLink() && ((current === path && target !== "directory") || entry.isDirectory()) &&
         realpathSync.native(current) === current;
-      if (!allowMissing || current === root) return false;
+      if (target !== "new" || current === root) return false;
     }
   } catch {
     return false;
@@ -40,6 +41,7 @@ type OperandRule = (args: string[], flags?: string[]) => boolean;
 interface CommandScope {
   paths: OperandRule;
   gitPaths: OperandRule;
+  directory: (path: string) => boolean;
 }
 type CommandRule = (args: string[], scope: CommandScope) => boolean;
 
@@ -56,8 +58,9 @@ const READ_ONLY_COMMANDS = new Map<string, CommandRule>([
   ["pwd", (args) => args.length === 0],
   ["ls", (args, { paths }) => paths(args, ["-a", "-l", "-al", "-la", "-lh", "-lah"])],
   ["cat", (args, { paths }) => args.length > 0 && paths(args)],
-  ["rg", (args, { paths }) => search(args, paths, ["-n", "-i", "-F", "-l", "--line-number", "--fixed-strings", "--files"])],
+  ["rg", (args, { paths }) => ripgrep(args, paths)],
   ["grep", (args, { paths }) => search(args, paths, ["-n", "-i", "-F", "-l", "-r"])],
+  ["find", (args, { directory }) => find(args, directory)],
 ]);
 
 /** Ordinary Git hooks and filters may run. Git and its children stay in the existing runner
@@ -68,7 +71,20 @@ const GIT_COMMANDS = new Map<string, CommandRule>([
   ["git diff", (args, { gitPaths }) => gitPaths(args, ["--cached", "--staged", "--stat", "--name-only", "--name-status", "--no-ext-diff", "--no-textconv", "--check"])],
   ["git log", (args) => revisions(args, "--oneline", "--stat", "--no-decorate") ||
     (/^-[1-9][0-9]{0,3}$/u.test(args[0] ?? "") && revisions(args.slice(1), "--oneline", "--stat"))],
-  ["git show", (args) => revisions(args, "--oneline", "--stat", "--name-only", "--no-ext-diff", "--no-textconv")],
+  ["git show", (args, { gitPaths }) => {
+    const delimiter = args.indexOf("--");
+    return revisions(delimiter < 0 ? args : args.slice(0, delimiter),
+      "--oneline", "--stat", "--name-only", "--no-ext-diff", "--no-textconv") &&
+      (delimiter < 0 || gitPaths(args.slice(delimiter)));
+  }],
+  ["git grep", (args, { gitPaths }) => {
+    const delimiter = args.indexOf("--");
+    const searchArgs = delimiter < 0 ? args : args.slice(0, delimiter);
+    const pattern = searchArgs.at(-1);
+    return !!pattern && !pattern.startsWith("-") &&
+      flagsOnly(searchArgs.slice(0, -1), "-n", "-i", "-F", "-l", "--line-number", "--fixed-strings") &&
+      (delimiter < 0 || gitPaths(args.slice(delimiter)));
+  }],
   ["git branch", (args) => flagsOnly(args, "--list", "--show-current", "-l")],
   ["git rev-parse", (args) => args.length > 0 && revisions(args, "--show-toplevel", "--abbrev-ref", "--verify", "--short", "--is-inside-work-tree")],
   ["git ls-files", (args, { gitPaths }) => gitPaths(args, ["--cached", "--modified", "--others", "--exclude-standard", "--stage"])],
@@ -85,6 +101,43 @@ const GIT_COMMANDS = new Map<string, CommandRule>([
   ["git rm", (args, { gitPaths }) => gitPaths(args, ["--cached", "-r"])],
   ["git mv", (args, { gitPaths }) => args.length === 2 && !args.includes("--") && gitPaths(args)],
 ]);
+
+function ripgrep(args: string[], paths: OperandRule): boolean {
+  const flags = ["-n", "-i", "-F", "-l", "--line-number", "--fixed-strings", "--files"];
+  const options: string[] = [];
+  const operands: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === "--") {
+      // A delimiter before the pattern allows patterns beginning with a hyphen. One after
+      // the pattern ends option parsing and takes only literal paths.
+      if (!operands.length) return search([...options, ...args.slice(i)], paths, flags);
+      return search([...options, "--", ...operands, ...args.slice(i + 1)], paths, flags);
+    }
+    if (flags.includes(arg)) options.push(arg);
+    else if (["-A", "-B", "-C", "--after-context", "--before-context", "--context"].includes(arg)) {
+      if (!/^[0-9]{1,6}$/u.test(args[++i] ?? "")) return false;
+    } else if (arg === "--glob" || arg === "-g") {
+      const pattern = args[++i] ?? "";
+      const glob = pattern.replace(/^!/u, "");
+      if (!SEARCH_GLOB.test(pattern) || isAbsolute(glob) || glob.split("/").includes("..")) return false;
+    } else if (arg.startsWith("-")) return false;
+    else operands.push(arg);
+  }
+  return search([...options, ...operands], paths, flags);
+}
+
+function find(args: string[], directory: (path: string) => boolean): boolean {
+  const [path, ...predicates] = args;
+  if (!path || path.startsWith("-") || !directory(path) || !predicates.length) return false;
+  // Implicit AND and implicit print only. Every predicate consumes exactly one operand.
+  for (let i = 0; i < predicates.length; i += 2) {
+    const [predicate, value] = [predicates[i], predicates[i + 1]];
+    if (!value || !(predicate === "-name" ? !value.includes("/") :
+      predicate === "-type" && /^[bcdflps]$/u.test(value))) return false;
+  }
+  return true;
+}
 
 function search(args: string[], paths: OperandRule, flags: string[]): boolean {
   const positional = args.findIndex((arg) => !flags.includes(arg));
@@ -159,13 +212,15 @@ function commandAllowed(root: string, { input: command, cwd = root }: Extract<Ap
   const [[binary, ...args], ...filters] = stages;
   // awk's narrowly allowed field reference contains a literal dollar sign in single quotes.
   if (!filters.every((stage) =>
-    (stage[0] === "awk" || stage.every((arg) => !RESTRICTED_WORD.test(arg))) && isReadOnlyPipelineFilter(stage))) return false;
+    (stage.length === 1 && stage[0] === "sort") ||
+    ((stage[0] === "awk" || stage.every((arg) => !RESTRICTED_WORD.test(arg))) && isReadOnlyPipelineFilter(stage)))) return false;
   if (binary !== "rg" && binary !== "grep" && args.some((arg) => RESTRICTED_WORD.test(arg))) return false;
   if (binary === "git" && (filters.length > 0 || resolve(cwd) !== root || !args.length)) return false;
   const rule = binary === "git" ? GIT_COMMANDS.get(`git ${args.shift()}`) : READ_ONLY_COMMANDS.get(binary ?? "");
   return rule?.(args, {
     paths: (operands, flags = []) => pathOperands(operands, flags, (path) => withinWorktree(root, cwd, path)),
-    gitPaths: (operands, flags = []) => pathOperands(operands, flags, (path) => withinWorktree(root, root, path, true)),
+    gitPaths: (operands, flags = []) => pathOperands(operands, flags, (path) => withinWorktree(root, root, path, "new")),
+    directory: (path) => withinWorktree(root, cwd, path, "directory"),
   }) ?? false;
 }
 
@@ -174,8 +229,25 @@ export function antigravityWorktreeAutoAllows(root: string, tool: unknown): bool
   if (!antigravityToolRecord(tool)) return false;
   const operation = antigravityToolOperation(tool);
   if (operation?.kind === "command") return commandAllowed(root, operation);
-  const edit = tool.kind === "edit";
-  if (operation?.kind !== "file" || !withinWorktree(root, root, operation.path, edit)) return false;
+  const target = tool.kind === "edit" ? "new" : "existing";
+  if (operation?.kind !== "file" || !withinWorktree(root, root, operation.path, target)) return false;
   return tool.locations == null || (Array.isArray(tool.locations) &&
-    tool.locations.every((location) => antigravityToolRecord(location) && withinWorktree(root, root, location.path, edit)));
+    tool.locations.every((location) => antigravityToolRecord(location) && typeof location.path === "string" &&
+      withinWorktree(root, root, location.path, target) && resolve(root, location.path) === resolve(root, operation.path)));
+}
+
+/** agy 1.5.24 has a named MCP tool form and a lazy call_mcp_tool wrapper with an explicit
+ * ServerName selector. Only use the runner's own per-launch registration for either form. */
+export function antigravityWorktreeAgentControlCall(tool: unknown, server: string | undefined): boolean {
+  if (!server || !antigravityToolRecord(tool) || typeof tool.name !== "string" ||
+      (tool.locations != null && !(Array.isArray(tool.locations) && tool.locations.length === 0))) return false;
+  const validTool = (name: unknown) => typeof name === "string" && /^[a-z][a-z0-9_]{0,63}$/u.test(name);
+  if (tool.name === "call_mcp_tool") {
+    const raw = tool.rawInput;
+    return tool.kind === "execute" && antigravityToolRecord(raw) && raw.ServerName === server &&
+      validTool(raw.ToolName) && antigravityToolRecord(raw.Arguments) &&
+      Object.keys(raw).every((key) => ["ServerName", "ToolName", "Arguments"].includes(key));
+  }
+  const prefix = `mcp_${server}_`;
+  return tool.kind === "other" && tool.name.startsWith(prefix) && validTool(tool.name.slice(prefix.length));
 }

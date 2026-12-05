@@ -4351,7 +4351,8 @@ export class SessionManager {
     // Antigravity Auto Mode scopes edits to the workspace it was launched in, even when the
     // outer isolation already allows writes (such as a second worktree bound at launch).
     if (meta.driver === "acp" && meta.agentId === ANTIGRAVITY_AGENT_ID &&
-        meta.config.permissionMode === ANTIGRAVITY_AUTO_MODE.id && !sameWorktreePath(meta.context, path, live.cwd)) {
+        (meta.config.permissionMode === ANTIGRAVITY_AUTO_MODE.id || meta.antigravityAutoFallback) &&
+        !sameWorktreePath(meta.context, path, live.cwd)) {
       return { writableNow: false, writableAtNextLaunch };
     }
     // A provider launched in a runner-created worktree runs in this bwrap boundary whatever mode the
@@ -11123,12 +11124,23 @@ export class SessionManager {
       this.log(providerCommandHomeWriteSeparationDiagnostic(meta));
       let acpSessionContext = meta.acpSessionContext;
       let agentControlGuidance: string | undefined;
+      let acpAgentControlServerName: string | undefined;
+      const canUseWorktreeAuto = launchPreparation?.acpCompatibility?.profile === "antigravity" &&
+        !meta.orchestrator && meta.config.permissionMode !== "orchestrator" &&
+        !meta.antigravityFullControlChild && isolation?.backend === "bwrap" &&
+        !!isolation.antigravityTerminalHelper && isolation.protectedWorktree?.path === cwd;
       if (launchPreparation?.antigravityMcp) {
         const servers = acpSessionContext?.mcpServers ?? [];
         const server = { ...launchPreparation.antigravityMcp };
         let suffix = 1;
         while (servers.some(({ name }) => name === server.name)) {
           server.name = `${launchPreparation.antigravityMcp.name}-${++suffix}`;
+        }
+        if (canUseWorktreeAuto) {
+          // ACP tool names flatten server and tool names with underscores. Reserve a fresh
+          // alphanumeric namespace for the auto-approved registration, distinct from ambient
+          // servers and any normalized names they brought into the provider.
+          server.name = acpAgentControlServerName = `wollipog${randomUUID().replaceAll("-", "").slice(0, 16)}`;
         }
         acpSessionContext = { ...acpSessionContext, mcpServers: [...servers, server] };
         if (meta.antigravityFullControlChild) {
@@ -11150,7 +11162,9 @@ export class SessionManager {
           env: meta.env,
           ...(launchPreparation?.scrubInheritedEnv?.length ? { scrubInheritedEnv: launchPreparation.scrubInheritedEnv } : {}),
           ...effectiveAcpCompatibility(launchPreparation?.acpCompatibility, isolation, meta.antigravityFullControlChild),
-          config: meta.config,
+          config: canUseWorktreeAuto && meta.antigravityAutoFallback && meta.config.permissionMode === "default"
+            ? { ...meta.config, permissionMode: ANTIGRAVITY_AUTO_MODE.id }
+            : meta.config,
           artifactGuidance: meta.review ? "" : [
             artifactGuidance(meta, this.controlPlaneProtocolVersion()), shellGuidance(meta), agentControlGuidance,
           ].filter(Boolean).join(" "),
@@ -11205,6 +11219,7 @@ export class SessionManager {
               ...(interrupted ? { claudeRepublicationInterrupted: true } : {}) };
           })(),
           acpSessionContext,
+          acpAgentControlServerName,
           isolation,
           sessionStateDir: this.store.sessionPath(sessionId),
           initialBackgroundTaskIds: meta.orphanedWork?.pendingTaskIds ?? meta.pendingBackgroundTaskIds,
@@ -11346,6 +11361,8 @@ export class SessionManager {
           this.store.patchMeta(sessionId, {
             capabilities,
             config: preserved.config,
+            antigravityAutoFallback: preserved.config.permissionMode === "default" || !preserved.config.permissionMode
+              ? state.antigravityAutoFallback ?? current.antigravityAutoFallback : undefined,
           });
           const updated = this.store.readMeta(sessionId);
           if (updated) this.send({ type: "session_runtime_updated", snapshot: this.snapshot(updated) });
@@ -12155,8 +12172,12 @@ export class SessionManager {
   }
 
   private snapshotQueuedConfig(sessionId: string, config?: SessionConfig): SessionConfig {
+    const meta = this.store.readMeta(sessionId);
     return normalizedConfig({
-      ...normalizedConfig(this.store.readMeta(sessionId)?.config),
+      ...normalizedConfig(meta?.config),
+      // A queued prompt may cross the worktree handoff. Carry the selected mode forward
+      // unless the caller chose another one. Drain reconciles this against the live catalog.
+      ...(meta?.antigravityAutoFallback ? { permissionMode: ANTIGRAVITY_AUTO_MODE.id } : {}),
       ...normalizedConfig(config),
     });
   }
@@ -14951,6 +14972,7 @@ export class SessionManager {
     const modelChanged = current?.config.model !== config.model;
     this.store.patchMeta(sessionId, {
       config,
+      ...(config.permissionMode && config.permissionMode !== "default" ? { antigravityAutoFallback: undefined } : {}),
       ...(modelChanged ? { resolvedModel: null, contextWindow: undefined } : {}),
     });
   }

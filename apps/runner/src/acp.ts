@@ -90,9 +90,12 @@ import {
 import { materializeAcpMcpServers } from "./acp-session-context.js";
 import { AGENT_CONTROL_RELAY_KEY_ENV } from "./agent-control-relay.js";
 import { antigravityAppArmorFix, antigravityAppArmorRestrictsUserNamespaces } from "./antigravity-apparmor.js";
-import { antigravityWorktreeAutoAllows, ANTIGRAVITY_WORKTREE_AUTO_NOTICE } from "./antigravity-worktree-auto.js";
+import {
+  antigravityWorktreeAgentControlCall, antigravityWorktreeAutoAllows, ANTIGRAVITY_WORKTREE_AUTO_NOTICE,
+} from "./antigravity-worktree-auto.js";
 import { AntigravityCommandCorrelation } from "./antigravity-command-correlation.js";
 import { antigravityPermissionContext } from "./antigravity-tool-operation.js";
+import type { AcpSessionState } from "./drivers/driver.js";
 import {
   assertClaudeAgentAcpOrchestratorIdentity,
   orchestratorAcpSessionMeta,
@@ -114,7 +117,7 @@ export interface AcpEvents {
   onProviderInitiatedTurn?: (state: "started" | "settled", turnId: string) => void;
   onAuthStatus?: (status: "authenticated" | "unauthenticated") => void;
   onAcpCapabilities?: (capabilities: AcpRuntimeCapabilities) => void;
-  onAcpSessionState?: (state: { capabilities: AgentCapabilities; config: SessionConfig }) => void;
+  onAcpSessionState?: (state: AcpSessionState) => void;
   /** The agent accepted the prompt that carried `conversationHandoff`. */
   onConversationHandoffDelivered?: () => void;
   onAcpUsage?: (usage: { contextTokensUsed: number; contextWindow: number; costUsd?: number }) => void;
@@ -210,7 +213,10 @@ export class AcpClient {
   private readonly appArmorFix: AcpClientDeps["antigravityAppArmorFix"];
   private antigravitySandboxDeniedInTurn = false;
   private antigravityAutoModeRejected = false;
+  private antigravityAutoFallback = false;
   private readonly antigravityWorktree?: string;
+  private readonly agentControlServerName?: string;
+  private registeredAgentControlServer?: string;
   private sessionCwd?: string;
   private antigravityWorktreeAutoAvailable = false;
   private antigravityWorktreeAutoSelected = false;
@@ -248,6 +254,7 @@ export class AcpClient {
       /** Narrow handling for one agent (see `acp-compatibility.ts`). */
       compatibility?: AcpCompatibility;
       initialPermissionMode?: string;
+      agentControlServerName?: string;
     },
     private readonly ev: AcpEvents,
     deps: Partial<AcpClientDeps> = {},
@@ -261,6 +268,7 @@ export class AcpClient {
     // when it was prepared. A refusal throws before anything is spawned.
     const launch = resolveAcpLaunch(opts.command, opts.compatibility);
     this.compatibility = launch.compatibility;
+    this.agentControlServerName = opts.agentControlServerName;
     this.offersFormElicitation = launch.compatibility?.profile === "antigravity" &&
       !opts.initializeOnly && !opts.orchestrator && !opts.orchestratorRole;
     this.antigravityFullPermissions = !this.delegatesAntigravityPermissions && launch.compatibility?.profile === "antigravity" &&
@@ -324,7 +332,7 @@ export class AcpClient {
       if (!acpStderrMirrored(this.compatibility)) {
         // agy's stderr can contain account data. Recognize its MCP failure diagnostic while
         // emitting only runner-authored text. Never copy the provider's failure detail.
-        const failure = /MCP server "?(wollipog(?:-\d+)?)"? failed:/iu.exec(t);
+        const failure = /MCP server "?(wollipog(?:-\d+|[0-9a-f]{16})?)"? failed:/iu.exec(t);
         if (!reportedWollipogMcpFailure && this.compatibility?.profile === "antigravity" && failure &&
             this.sessionContext?.mcpServers?.some((server) => server.name === failure[1] &&
               server.type === "stdio" && server.args?.includes("--agent-control-mcp"))) {
@@ -552,6 +560,9 @@ export class AcpClient {
         ? (name, transport) => omitted.push(`${name} (${transport})`)
         : undefined,
     );
+    const ownServer = this.agentControlServerName;
+    this.registeredAgentControlServer = mcpServers.some((server) => server.name === ownServer && "command" in server)
+      ? ownServer : undefined;
     if (omitted.length) {
       this.ev.onStderr(`Google Antigravity skipped ${omitted.join(", ")} because it does not advertise support for their MCP transports.`);
     }
@@ -777,6 +788,7 @@ export class AcpClient {
   }
 
   private reportAntigravityAutoUnavailable(withheld: boolean): void {
+    this.antigravityAutoFallback = !this.orchestratorRole && this.currentPermissionMode() === "default";
     this.emitSessionState();
     const fixCommand = withheld ? this.appArmorFix(this.antigravityHostExecutable) : undefined;
     const meanwhile = "This session uses Default mode. Choose Full Permissions Mode to skip Antigravity’s approval prompts.";
@@ -1311,7 +1323,9 @@ export class AcpClient {
         if (this.antigravityFullPermissions) state.config.permissionMode = full.id;
       }
     }
-    this.ev.onAcpSessionState?.(state);
+    if (state.config.permissionMode && state.config.permissionMode !== "default") this.antigravityAutoFallback = false;
+    this.ev.onAcpSessionState?.(this.antigravityAutoFallback && state.config.permissionMode === "default"
+      ? { ...state, antigravityAutoFallback: true } : state);
   }
 
   private handleUpdate(params: SessionNotification): void {
@@ -1468,7 +1482,8 @@ export class AcpClient {
   }
 
   private observeAntigravityCommandUpdate(tool: Record<string, unknown>): void {
-    if (this.delegatesAntigravityPermissions && !this.promptCancelling && !this.providerTurnCancelling &&
+    if ((this.delegatesAntigravityPermissions || this.antigravityWorktreeAutoSelected) &&
+        !this.promptCancelling && !this.providerTurnCancelling &&
         (this.promptInFlight || this.providerTurnId !== null)) {
       this.antigravityCommandCorrelation.observe(tool);
     }
@@ -1551,7 +1566,7 @@ export class AcpClient {
     const worktreeAuto = !this.delegatesAntigravityPermissions && this.antigravityWorktreeAutoSelected && this.antigravityWorktree &&
       this.sessionCwd === this.antigravityWorktree && this.currentPermissionMode() === "default" &&
       this.promptInFlight && !this.promptCancelling && params.sessionId === this.sessionId &&
-      antigravityWorktreeAutoAllows(this.antigravityWorktree, params.toolCall);
+      this.allowsAntigravityWorktreeTool(this.antigravityWorktree, params.toolCall);
     if (full || worktreeAuto) {
       const allow = params.options?.find((option) => option.kind === "allow_once") ??
         (full ? params.options?.find((option) => option.kind === "allow_always") : undefined);
@@ -1593,6 +1608,12 @@ export class AcpClient {
       ...(context ? { context } : {}),
     });
     return result;
+  }
+
+  private allowsAntigravityWorktreeTool(root: string, toolCall: unknown): boolean {
+    if (antigravityWorktreeAgentControlCall(toolCall, this.registeredAgentControlServer)) return true;
+    const { tool, refusal } = this.antigravityCommandCorrelation.permission(toolCall);
+    return !refusal && antigravityWorktreeAutoAllows(root, tool);
   }
 
   private attestAntigravityPermission(toolCall: unknown, root: string, requestId: string) {

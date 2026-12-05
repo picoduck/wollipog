@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { antigravityWorktreeAutoAllows } from "./antigravity-worktree-auto.js";
+import { antigravityWorktreeAgentControlCall, antigravityWorktreeAutoAllows } from "./antigravity-worktree-auto.js";
 
 test("Antigravity worktree Auto allows literal local commands and keeps other requests interactive", {
   skip: process.platform !== "linux",
@@ -13,6 +13,7 @@ test("Antigravity worktree Auto allows literal local commands and keeps other re
   writeFileSync(join(root, "notes.txt"), "fixture");
   writeFileSync(join(root, "space name.txt"), "fixture");
   mkdirSync(join(root, "subdir"));
+  symlinkSync(dirname(root), join(root, "outside"), "dir");
   const allows = (CommandLine: string, Cwd = root, extra = {}) => antigravityWorktreeAutoAllows(root, {
     name: "run_command", kind: "execute", title: "git status", rawInput: { CommandLine, Cwd, ...extra },
   });
@@ -20,6 +21,11 @@ test("Antigravity worktree Auto allows literal local commands and keeps other re
     "pwd", "ls -lah", 'cat "space name.txt"', "rg -n 'note|text' notes.txt", "rg --files subdir",
     "grep -r fixture subdir", "git status", "git status --short", "git diff --cached -- notes.txt",
     "git log -3 --oneline", "git show HEAD", "git branch --list", "git rev-parse --show-toplevel",
+    "git grep -n 'note|text' -- subdir", 'git grep -F fixture -- "space name.txt"',
+    'git show HEAD -- notes.txt "space name.txt"', "git show HEAD -- historical.txt",
+    "rg -n -A 2 -B 1 -C 3 --glob '!*.test.ts' fixture subdir",
+    "rg fixture --glob '*.txt' -- notes.txt", "rg --context 2 --files --glob '*.txt' subdir",
+    "find subdir -name '*.test.ts' | sort", "find . -type f -name 'notes*'",
     "git ls-files --others --exclude-standard", "git add -A", 'git add -- "space name.txt"',
     'git commit -m "Update the notes (Refs #123)"', "git restore --staged notes.txt", "git stash list",
     "git checkout -- notes.txt", "git reset",
@@ -35,13 +41,27 @@ test("Antigravity worktree Auto allows literal local commands and keeps other re
     "git stash", "git stash push -u", "git stash apply", "git stash pop", "git stash drop", "git stash show",
     "git commit --no-verify -m test", "git commit -F /etc/passwd", "git add --pathspec-from-file=notes.txt",
     "git diff --output=../other", "git diff --no-index notes.txt /etc/passwd", "git show --ext-diff HEAD",
+    "git grep -f /etc/passwd -- notes.txt", "git grep fixture HEAD -- notes.txt",
+    "git grep --recurse-submodules fixture", "git grep fixture -- ../outside", "git grep fixture -- outside/file",
+    "git show HEAD -- ../outside", "git show HEAD -- outside/file", "git show HEAD:/etc/passwd",
+    "git show HEAD -- ':(glob)*'", "rg -A --pre fixture subdir", "rg -B -1 fixture subdir",
+    "rg --glob '../*.txt' fixture .", "rg --glob '!/etc/*' fixture .", "rg --glob *.txt fixture .",
+    "rg --glob '*.txt' fixture outside", "rg fixture --follow .",
+    "find -L . -name '*.txt'", "find ../ -name '*.txt'", "find outside -name '*.txt'",
+    "find notes.txt -type f", "find . -exec cat /etc/passwd ';'", "find . -delete",
+    "find . -name '*.ts' -fprint notes.txt", "find . -ok cat '{}' ';'", "find . -print",
+    "find . -name '*.ts' -o -type f", "find . -type -exec",
     "git rev-parse --sq", "git add -- .git", "git add -- ../outside", "git add -- ':(glob)*'",
     "git status && git push", "git status; pwd", "pwd | cat", "git status > ../outside",
     "git status\nls", "git status # comment", "GIT_DIR=/tmp git status", "bash -c 'git status'",
     'git commit -m "$(pwd)"', 'git commit -m "`pwd`"', "git add notes*", "git add 'notes*'",
     "git add -- ./subdir/../../outside", "rg --pre=sh test notes.txt", "rg test notes.txt --pre=sh",
     "ls -R", "cat /etc/passwd", "cat ../notes.txt", "cat .git", "curl https://example.invalid",
+    "pnpm test", "node script.js", "gh pr view", "wollipog session get",
   ]) assert.equal(allows(command), false, command);
+  assert.equal(allows("git grep -n fixture -- notes.txt", root, { Blocking: true, explanation: "Search notes." }), true);
+  assert.equal(allows("git status", root, { Blocking: "true" }), false);
+  assert.equal(allows("git status", root, { BypassSandbox: true }), false);
   assert.equal(allows("git status", join(root, "subdir")), false, "Git must run at the protected repository root");
   assert.equal(allows("ls", join(root, "subdir")), true);
   assert.equal(allows("git status", dirname(root)), false);
@@ -99,6 +119,7 @@ test("Antigravity worktree Auto checks tool identity and the physical location o
   const root = join(dir, "worktree");
   mkdirSync(root);
   writeFileSync(join(root, "inside"), "");
+  writeFileSync(join(root, "other-inside"), "");
   const outside = join(dir, "outside");
   writeFileSync(outside, "");
   symlinkSync(outside, join(root, "alias"), "file");
@@ -110,12 +131,23 @@ test("Antigravity worktree Auto checks tool identity and the physical location o
   assert.equal(allowsEdit("new"), true);
   assert.equal(allowsEdit("new/subdir/file"), true);
   assert.equal(antigravityWorktreeAutoAllows(root, {
-    name: "view_file", kind: "read", rawInput: { TargetFile: join(root, "inside") },
+    name: "view_file", kind: "read", rawInput: { AbsolutePath: join(root, "inside"), StartLine: 1 },
   }), true);
+  for (const [name, rawInput] of [
+    ["write_to_file", { TargetFile: join(root, "new"), CodeContent: "notes", Overwrite: true }],
+    ["replace_file_content", { target_file: join(root, "inside"), TargetContent: "note", ReplacementContent: "notes" }],
+    ["multi_replace_file_content", { TargetFile: join(root, "inside"), ReplacementChunks: [] }],
+  ] as const) {
+    assert.equal(antigravityWorktreeAutoAllows(root, {
+      name, kind: "edit", rawInput: { ...rawInput, explanation: "Update notes." },
+    }), true, name);
+  }
   for (const path of [".git", outside, "../outside", "alias", "dangling", "dangling/new", "*"]) {
     assert.equal(allowsEdit(path), false, path);
   }
   assert.equal(allowsEdit("inside", { locations: [{ path: outside }] }), false);
+  assert.equal(allowsEdit("inside", { locations: [{ path: "other-inside" }] }), false);
+  assert.equal(allowsEdit("inside", { rawInput: { path: "inside", explanation: { path: outside } } }), false);
   assert.equal(allowsEdit("inside", { rawInput: { path: "inside", TargetFile: outside } }), false);
   assert.equal(allowsEdit("inside", { rawInput: { path: "inside", destination: outside } }), false);
   assert.equal(allowsEdit("inside", { kind: "execute" }), false);
@@ -124,4 +156,22 @@ test("Antigravity worktree Auto checks tool identity and the physical location o
   assert.equal(antigravityWorktreeAutoAllows(root, {
     name: "run_command", kind: "execute", rawInput: { CommandLine: "cat alias" },
   }), false);
+});
+
+test("Worktree Auto identifies MCP calls by the registered server prefix, independent of the title", () => {
+  const server = "wollipog0123456789abcdef";
+  const prefix = `mcp_${server}_`;
+  const tool = { name: `${prefix}get_session`, kind: "other", title: "MCP Tool get_session on Wollipog" };
+  assert.equal(antigravityWorktreeAgentControlCall({ ...tool, title: "arbitrary title" }, server), true);
+  assert.equal(antigravityWorktreeAgentControlCall(tool, undefined), false);
+  assert.equal(antigravityWorktreeAgentControlCall({ ...tool, name: "mcp_wollipog_get_session" }, server), false);
+  assert.equal(antigravityWorktreeAgentControlCall({ ...tool, name: "mcp_other_get_session" }, server), false);
+  assert.equal(antigravityWorktreeAgentControlCall({ ...tool, name: prefix }, server), false);
+  assert.equal(antigravityWorktreeAgentControlCall({ ...tool, kind: "execute" }, server), false);
+  assert.equal(antigravityWorktreeAgentControlCall({ ...tool, locations: [{ path: "/somewhere" }] }, server), false);
+  const rawInput = { ServerName: server, ToolName: "get_session", Arguments: { sessionId: "fixture" } };
+  const lazy = { name: "call_mcp_tool", kind: "execute", rawInput };
+  assert.equal(antigravityWorktreeAgentControlCall(lazy, server), true);
+  assert.equal(antigravityWorktreeAgentControlCall({ ...lazy, rawInput: { ...rawInput, ServerName: "other" } }, server), false);
+  assert.equal(antigravityWorktreeAgentControlCall({ ...lazy, rawInput: { ...rawInput, serverName: "other" } }, server), false);
 });
