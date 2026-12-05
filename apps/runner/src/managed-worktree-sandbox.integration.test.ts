@@ -157,7 +157,16 @@ test("Antigravity withholding native Auto in the primary checkout retains it for
   timeout: 60_000,
 }, () => antigravityWorktreeAutoScenario(true, true, true));
 
-async function antigravityWorktreeAutoScenario(simulateBoundary: boolean, restricted: boolean, withholdsAuto = false): Promise<void> {
+for (const lane of ["live", "resume"] as const) {
+  test(`Antigravity explicit Default clears the worktree Auto preference on the ${lane} prompt path`, {
+    skip: process.platform !== "linux",
+    timeout: 60_000,
+  }, () => antigravityWorktreeAutoScenario(true, true, true, lane));
+}
+
+async function antigravityWorktreeAutoScenario(
+  simulateBoundary: boolean, restricted: boolean, withholdsAuto = false, chooseDefault?: "live" | "resume",
+): Promise<void> {
   const { root, repoPath, worktreePath: sibling, home } = managedWorktreeFixture(process.cwd());
   const dataDir = join(root, "runner");
   const state = join(home, ".gemini", "antigravity-cli");
@@ -251,10 +260,32 @@ async function antigravityWorktreeAutoScenario(simulateBoundary: boolean, restri
       assert.equal(store.readMeta(sessionId)?.config.permissionMode, "default");
       assert.equal(store.readMeta(sessionId)?.antigravityAutoFallback, true);
     }
+    if (chooseDefault) {
+      if (chooseDefault === "resume") {
+        manager.stop(sessionId);
+        await manager["closing"].get(sessionId)?.promise;
+      }
+      const from = events().length;
+      assert.equal(manager.prompt(sessionId, "Say hello in Default.", [], undefined, { permissionMode: "default" }), true);
+      await until(() => store.readMeta(sessionId)?.status === "idle" &&
+        events().slice(from).some((event) => event.kind === "agent_response_completed"), "Explicit Default prompt did not complete");
+      assert.equal(store.readMeta(sessionId)?.antigravityAutoFallback, undefined);
+    }
     // The fake agy calls the shipped stdio adapter from the primary checkout. The synthetic
     // control plane forwards the session-authenticated worktree request to the real manager.
+    const primaryConversation = store.readMeta(sessionId)?.agentSessionId;
     manager.prompt(sessionId, "Fixture create managed worktree");
     const { worktree, isolation } = await until(() => selected, "MCP did not select the managed worktree");
+    if (chooseDefault) {
+      assert.equal(isolation.writableNow, true);
+      await until(() => {
+        const meta = store.readMeta(sessionId);
+        return meta?.status === "idle" && !!meta.agentSessionId && meta.agentSessionId !== primaryConversation;
+      }, "Managed worktree did not relaunch");
+      assert.equal(store.readMeta(sessionId)?.config.permissionMode, "default");
+      assert.ok(!events().some((event) => event.kind === "error" && event.source === "antigravity_worktree_auto"));
+      return;
+    }
     assert.deepEqual(isolation, { writableNow: false, writableAtNextLaunch: true, continuesAfterRelaunch: true });
     // Model the exec diagnostic on hosts that allow nesting. In the restricted case, the
     // continuation's first RPC silently ends and the nudge must run git status without a prompt.
