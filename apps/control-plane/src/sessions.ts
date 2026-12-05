@@ -14908,6 +14908,9 @@ export class SessionsService {
       const target = this.closureTarget(session, request.repository, otherRepository);
       if (!target) return fail(`No Location of ${otherRepository} is online on a runner that can close its issues, so no closure was requested. Retry once one is.`, 409);
       const routed = target.location ? { location: target.location } : {};
+      // Pass the resolved launch repository for parity with scoped campaigns (#5095). GitHub
+      // runners apply and echo `campaignPullRequests`; GitLab runners do not yet apply it and
+      // retain their existing conservative MR-matching rule (pre-existing #4453 scope).
       const repository = otherRepository ?? launchRepository;
       const campaignPullRequests = repository && runnerSupportsProtocol(this.db.getRunner(target.runnerId)?.protocolVersion, "closureCampaignPullRequests")
         ? closureCampaignPullRequests(this.db, session, repository) ?? null : undefined;
