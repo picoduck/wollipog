@@ -150,7 +150,6 @@ test("stopControlPlaneProcess still escalates to SIGKILL if a non-exit child err
     ["-e", "process.on('SIGTERM', () => {}); process.stdout.write('READY\\n'); setInterval(() => {}, 1000);"],
     { signal: controller.signal, stdio: ["ignore", "pipe", "pipe"] },
   );
-  child.on("error", () => {});
   try {
     await once(child.stdout!, "data");
     const stopping = stopControlPlaneProcess(child, 100);

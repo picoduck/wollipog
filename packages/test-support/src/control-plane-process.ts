@@ -167,6 +167,7 @@ export async function stopControlPlaneProcess(
   if (child.exitCode !== null || child.signalCode !== null || child.pid === undefined) return;
   let settled = false;
   let cleanup = () => {};
+  const ignoreError = () => {};
   const exited = new Promise<void>((resolve) => {
     const finish = () => {
       if (settled) return;
@@ -177,9 +178,13 @@ export async function stopControlPlaneProcess(
     cleanup = () => {
       child.off("exit", finish);
       child.off("close", finish);
+      child.off("error", ignoreError);
     };
     child.once("exit", finish);
     child.once("close", finish);
+    // Keep a teardown-scoped error listener so non-exit errors (such as AbortError from a
+    // spawn AbortSignal) cannot crash the parent, without treating them as process termination.
+    child.on("error", ignoreError);
   });
   try {
     child.kill("SIGTERM");
