@@ -26055,7 +26055,7 @@ export class SessionManager {
       title: inProgress ? `Signing In — ${provider}` : `Authentication Required — ${provider}`,
       options: !inProgress && baseline
         ? [
-            { optionId: block.baselinePreview ? `auth:baseline:${block.baselinePreview.id}` : "auth:baseline:preview",
+            { optionId: block.baselinePreview ? `auth:baseline:${block.baselinePreview.id}` : "auth:baseline:review",
               name: block.baselinePreview ? "Establish Recovery Baseline" : "Review Recovery Baseline",
               description: "Only the session owner can explicitly establish a baseline for the current installation.", kind: "allow_once" },
             { optionId: "auth:dismiss", name: "Dismiss Recovery", description: "Dismiss without retrying provider work.", kind: "reject_once" },
@@ -26070,7 +26070,11 @@ export class SessionManager {
           ],
       kind: "authentication",
       context: { toolName: provider, input: baseline
-          ? "The recorded launcher evidence cannot prove continuity with the current installation. " +
+          ? (block.baselinePreview
+              ? "Establish Recovery Baseline accepts the current installation and sign-in for this session only. "
+              : "Review checks this installation. Only the owner can confirm a new baseline for this session. ") +
+            (block.delivery === "uncertain" ? "The interrupted prompt will not be replayed.\n\n" : "No provider prompt is sent during review.\n\n") +
+            "The recorded launcher evidence cannot prove continuity with the current installation. " +
             "The session owner can review and explicitly establish a new recovery baseline. " +
             "This does not prove the account changed. Unsupported installations require restoring a supported installation. " +
             (block.delivery === "uncertain" ? "The interrupted prompt will not be replayed because delivery was uncertain. " : "") +

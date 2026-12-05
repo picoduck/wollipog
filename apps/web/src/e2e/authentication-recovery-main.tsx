@@ -195,7 +195,7 @@ const methods = scenario === "methods";
 const baseline = scenario === "baseline-preview" || scenario === "baseline-confirm";
 const signedOut = scenario === "signed-out" || scenario === "not-manager" || scenario === "readonly";
 const options = baseline ? [{
-  optionId: scenario === "baseline-preview" ? "auth:baseline:preview" : "auth:baseline:synthetic-preview",
+  optionId: scenario === "baseline-preview" ? "auth:baseline:review" : "auth:baseline:synthetic-preview",
   name: scenario === "baseline-preview" ? "Review Recovery Baseline" : "Establish Recovery Baseline",
   description: "Only the session owner can explicitly establish a baseline for the current installation.",
   kind: "allow_once",
@@ -218,7 +218,11 @@ const options = baseline ? [{
   : [OPTION.acceptCurrent, OPTION.revalidate, OPTION.dismiss];
 
 const reason = baseline
-  ? "The recorded launcher evidence cannot prove continuity with the current installation. The session owner can review and explicitly establish a new recovery baseline. This does not prove the account changed. Unsupported installations require restoring a supported installation. The interrupted prompt will not be replayed because delivery was uncertain. " +
+  ? (scenario === "baseline-preview"
+      ? "Review checks this installation. Only the owner can confirm a new baseline for this session. "
+      : "Establish Recovery Baseline accepts the current installation and sign-in for this session only. ") +
+    "The interrupted prompt will not be replayed.\n\n" +
+    "The recorded launcher evidence cannot prove continuity with the current installation. The session owner can review and explicitly establish a new recovery baseline. This does not prove the account changed. Unsupported installations require restoring a supported installation. The interrupted prompt will not be replayed because delivery was uncertain. " +
     (scenario === "baseline-preview"
       ? "Review Recovery Baseline validates the selected installation before offering confirmation."
       : "Establish Recovery Baseline explicitly accepts the selected installation and its current authenticated state for this session only. Changed inputs require another confirmation.")
