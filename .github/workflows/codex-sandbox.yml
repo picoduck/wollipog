@@ -6,6 +6,9 @@ on:
     paths:
       - "apps/runner/src/agent-control-sandbox-cli*"
       - "apps/runner/src/codex-app-worktree-sandbox.integration.test.ts"
+      - "apps/runner/src/hook-settings*"
+      - "apps/runner/src/managed-worktree-guard*"
+      - "apps/runner/src/codex-managed-worktree-guard*"
       - "apps/runner/src/fixtures/sandboxed-cli-probe.mjs"
       - "apps/runner/src/review-sessions*"
       - "apps/runner/src/drivers/codex-app-server*"
