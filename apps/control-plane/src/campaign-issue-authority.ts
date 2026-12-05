@@ -4,7 +4,7 @@ import { campaignBoundaryRepository, runnerSupportsProtocol, campaignPublication
   ISSUE_CLOSURE_DELIVERY_GAPS_MAX, issueClosureDeliveryGap, type IssueClosureDeliveryGap, type IssueClosureDeliveryGapCode,
   type IssueClosureEpicMembers, type CampaignForgeChangeRequestObservation } from "@wollipog/protocol";
 import type { ControlPlaneDb } from "./db.js";
-import { campaignBoundaryCurrent, campaignClosureIssueHeld, campaignIssueInScope, campaignScopeRepositories } from "./campaign-authority.js";
+import { campaignBoundaryCurrent, campaignClosureIssueHeld, campaignIssueInScope, campaignScopeRepositories, resolvedCampaignLaunchRepository } from "./campaign-authority.js";
 import { forgeRefKey, type ForgeFactEntry } from "./campaign-forge-observations.js";
 
 export const issueEvidenceDigest = (value: unknown): string => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -68,8 +68,10 @@ export function issueBoundary(root: SessionView) {
   return control?.mode === "full_control" && campaignBoundaryCurrent(root) && control.boundary.issueAuthority ? control.boundary : null;
 }
 
+/** Production callers pass `repository` explicitly inside Full Control boundary paths; the default
+ * falls back to the resolved launch repository (failing closed on conflicting sources). */
 export function issueWork(db: ControlPlaneDb, root: SessionView, issue: number,
-  repository: string | undefined = root.orchestratorPolicy?.issueScope?.repository): CampaignWorkItemDetail[] {
+  repository: string | undefined = resolvedCampaignLaunchRepository(root) || undefined): CampaignWorkItemDetail[] {
   const fixedBy = repository && db.campaignWorkLedger.fixedBy(root.id, repository, issue);
   const items: CampaignWorkItemDetail[] = [];
   if (fixedBy) {
@@ -344,7 +346,7 @@ function deliveryCandidates(db: ControlPlaneDb, root: SessionView, item: Campaig
  * a repository outside the proof's (#4120) is left out: no runner holding a Location of that
  * repository could read it, and the root's login never stands in. The proof still names it as a gap. */
 export function closureCandidateRefs(db: ControlPlaneDb, root: SessionView, issue: number,
-  repository: string | undefined = root.orchestratorPolicy?.issueScope?.repository): CampaignPullRequestRef[] {
+  repository: string | undefined = resolvedCampaignLaunchRepository(root) || undefined): CampaignPullRequestRef[] {
   const proof = proofRepositories(root, repository?.toLowerCase());
   const refs = new Map<string, CampaignPullRequestRef>();
   for (const item of issueWork(db, root, issue, repository)) for (const { ref } of deliveryCandidates(db, root, item, issue, repository)) {
@@ -361,7 +363,7 @@ export function closureExcludedRefs(proof: ReturnType<typeof closureEvidence>): 
 
 /** The candidates freshly observed merged, for the runner to re-verify at their exact heads. */
 export function closureDeliveryPullRequests(db: ControlPlaneDb, root: SessionView, issue: number,
-  repository: string | undefined = root.orchestratorPolicy?.issueScope?.repository) {
+  repository: string | undefined = resolvedCampaignLaunchRepository(root) || undefined) {
   const delivery = new Map<number, { number: number; headSha: string; mergeCommitSha: string }>();
   for (const item of issueWork(db, root, issue, repository)) for (const { ref, fact } of deliveryCandidates(db, root, item, issue, repository)) {
     // The closure repository's runner verifies only its own repository's pull requests (#4120).
@@ -376,7 +378,7 @@ export function closureDeliveryPullRequests(db: ControlPlaneDb, root: SessionVie
 /** #4120: the candidates in the campaign's other repositories freshly observed merged, for an
  * authoritative read through a Location of each one's own repository. */
 export function closureCrossRepositoryPullRequests(db: ControlPlaneDb, root: SessionView, issue: number,
-  repository: string | undefined = root.orchestratorPolicy?.issueScope?.repository): CampaignPullRequestRef[] {
+  repository: string | undefined = resolvedCampaignLaunchRepository(root) || undefined): CampaignPullRequestRef[] {
   const proof = proofRepositories(root, repository);
   const own = repository?.toLowerCase();
   const refs = new Map<string, CampaignPullRequestRef>();

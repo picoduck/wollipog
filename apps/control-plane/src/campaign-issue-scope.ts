@@ -62,9 +62,10 @@ export function gitlabIssueCompatibility(db: ControlPlaneDb, root: SessionView, 
 
 /** The runner floor that blocks issue scope work, as the shared sentence plus the versions of the
  * first participant below it, or null when every participating Orchestrator runner is current.
- * `repository` defaults to the stored scope's; a GitLab one also needs `gitlabCampaignIssues`. */
+ * `repository` defaults to the resolved launch repository; a GitLab one also needs
+ * `gitlabCampaignIssues`. */
 export function scopeCompatibility(db: ControlPlaneDb, root: SessionView,
-  repository: string | undefined = root.orchestratorPolicy?.issueScope?.repository): ({ error: string } & RunnerCapabilityRequirementDetails) | null {
+  repository: string | undefined = resolvedCampaignLaunchRepository(root) || undefined): ({ error: string } & RunnerCapabilityRequirementDetails) | null {
   const participants = scopeParticipants(db, root);
   if (root.orchestratorPolicy?.control?.mode === "full_control" && root.orchestratorPolicy.control.boundary.issueAuthority) {
     const outdated = participants.find((s) =>

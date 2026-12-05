@@ -13,7 +13,7 @@ import { Hub, RunnerRequestNotSentError } from "./hub.js";
 import { SessionsService, canonicalPrMergeEnqueueCommand } from "./sessions.js";
 import { resolveOrchestratorCampaignPolicy } from "./orchestrator-settings.js";
 import { campaignBoundaryCurrent, evaluateCampaignAuthority } from "./campaign-authority.js";
-import { closureCampaignPullRequests, closureEvidence, closureDeliveryGaps, issueEvidenceDigest, followUpOriginEvidence, publicationEvidence } from "./campaign-issue-authority.js";
+import { closureCampaignPullRequests, closureCandidateRefs, closureEvidence, closureDeliveryGaps, issueEvidenceDigest, issueWork, followUpOriginEvidence, publicationEvidence } from "./campaign-issue-authority.js";
 import { CampaignRecoveryService, recoveryCoordinate } from "./campaign-recovery.js";
 import { CampaignForgeObserver } from "./campaign-forge-observations.js";
 import type { AgentPrincipal, HumanPrincipal } from "./identity.js";
@@ -123,6 +123,87 @@ test("#4991 a thrown ledger read returns unknown campaign PRs despite retained h
     assert.deepEqual(closureCampaignPullRequests(h.db, root, "team/repo"), [77, 88], "a successful read returns the complete retained history");
     h.db.campaignWorkLedger.page = () => { throw new Error("Ledger page unavailable"); };
     assert.equal(closureCampaignPullRequests(h.db, root, "team/repo"), undefined, "a thrown read cannot return partial history or an empty array");
+  } finally { h.db.close(); }
+});
+
+test("#5095 seed-granted Custom campaign includes campaignPullRequests on launch-repository closure and fails closed on conflicting sources", async () => {
+  const h = harness(false, 5, [5095]);
+  try {
+    const policy = h.db.getSession("root")!.orchestratorPolicy!;
+    delete policy.issueScope;
+    policy.issueNumbers = [5095];
+    policy.issueNumbersSource = "human_launch_request";
+    policy.issueNumbersRepository = "Team/Repo";
+    h.db.raw().prepare("UPDATE sessions SET orchestrator_policy=? WHERE id=?").run(JSON.stringify(policy), "root");
+    assert.ok(h.svc.recordCampaignPlan("root", {
+      items: [{ key: "issue:5095", issue: { repository: "team/repo", number: 5095 } }], planComplete: true,
+    }).ok);
+    const page = h.db.campaignWorkLedger.page("root", { state: "all", limit: 100 }, Date.now());
+    assert.ok(page.ok);
+    const workItem = page.data.items.find((item) => item.issue?.number === 5095)!;
+    assert.ok(workItem);
+    assert.ok(h.svc.updateCampaignWorkItem("root", { workItemId: workItem.id,
+      stage: { stage: "in_review", pullRequests: [{ repository: "team/repo", number: 77 }] } }).ok);
+
+    const seedRoot = h.db.getSession("root")!;
+    assert.deepEqual(issueWork(h.db, seedRoot, 5095).map((item) => item.id), [workItem.id],
+      "issueWork default resolves the seed-granted launch repository");
+    assert.deepEqual(closureCandidateRefs(h.db, seedRoot, 5095), [{ repository: "team/repo", number: 77 }],
+      "closureCandidateRefs default resolves the seed-granted launch repository");
+
+    assert.ok(h.svc.updateCampaignWorkItem("root", { workItemId: workItem.id, stage: null }).ok);
+
+    const implicit = await h.svc.requestGithubIssueClosure("root", {
+      requestId: "seed-5095-implicit", issue: 5095, reason: "completed",
+      explanation: "Delivered", evidence: ["PR #77"],
+    });
+    assert.ok(implicit.ok && implicit.data?.decision, implicit.error);
+    assert.deepEqual(closureSnapshot(implicit.data.decision).campaignPullRequests, [77]);
+
+    const explicit = await h.svc.requestGithubIssueClosure("root", {
+      requestId: "seed-5095-explicit", issue: 5095, repository: "Team/Repo", reason: "completed",
+      explanation: "Delivered", evidence: ["PR #77"],
+    });
+    assert.ok(explicit.ok && explicit.data?.decision, explicit.error);
+    assert.deepEqual(closureSnapshot(explicit.data.decision).campaignPullRequests, [77]);
+
+    const inspectMessages = h.state.closureMessages.filter((raw) => (raw as { operation: string }).operation === "inspect") as Array<{
+      campaignPullRequests?: number[] | null }>;
+    assert.equal(inspectMessages.length, 2);
+    assert.deepEqual(inspectMessages.map((msg) => msg.campaignPullRequests), [[77], [77]]);
+
+    assert.ok(h.approve(explicit.data.decision).ok);
+    const executed = await h.svc.executeGithubIssueClosure("root", explicit.data.decision.occurrenceId, explicit.data.decision.resourceDigest);
+    assert.ok(executed.ok, executed.error);
+    const executeMessage = h.state.closureMessages.find((raw) => (raw as { operation: string }).operation === "execute") as {
+      prepare?: boolean; campaignPullRequests?: number[] | null; snapshot: { campaignPullRequests?: number[] | null } };
+    assert.equal(executeMessage.prepare, true);
+    assert.deepEqual(executeMessage.campaignPullRequests, [77]);
+    assert.deepEqual(executeMessage.snapshot.campaignPullRequests, [77]);
+
+    // Conflicting recorded launch sources fail closed without dispatching runner RPCs.
+    const conflicted = structuredClone(policy);
+    conflicted.repositories = [{ repository: "other/repo", locationIds: ["loc_other"] }];
+    h.db.raw().prepare("UPDATE sessions SET orchestrator_policy=? WHERE id=?").run(JSON.stringify(conflicted), "root");
+    const conflictedRoot = h.db.getSession("root")!;
+    assert.deepEqual(issueWork(h.db, conflictedRoot, 5095), []);
+    assert.deepEqual(closureCandidateRefs(h.db, conflictedRoot, 5095), []);
+
+    const beforeConflict = h.state.closureMessages.length;
+    for (const [requestId, repository] of [
+      ["conflict-omitted", undefined],
+      ["conflict-seeded", "team/repo"],
+      ["conflict-listed", "other/repo"],
+    ] as const) {
+      const refused = await h.svc.requestGithubIssueClosure("root", {
+        requestId, issue: 5095, ...(repository ? { repository } : {}), reason: "completed",
+        explanation: "Delivered", evidence: ["PR #77"],
+      });
+      assert.equal(refused.ok, false);
+      assert.equal(refused.status, 409);
+      assert.equal(refused.errorDetails?.code, "launch_repository_unknown");
+    }
+    assert.equal(h.state.closureMessages.length, beforeConflict, "conflicting sources dispatch no runner RPCs");
   } finally { h.db.close(); }
 });
 
