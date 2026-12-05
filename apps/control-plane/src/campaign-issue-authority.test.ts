@@ -464,6 +464,25 @@ test("#4403 a bound child can leave for unrelated work, but new issue work, deci
   }
 });
 
+test("#5101 a thrown reassignment ledger read refuses an unchanged approved child binding", async () => {
+  const h = harness(false);
+  try {
+    h.db.appendEvent("child", { kind: "user_message", text: "Implement issue 100" }, Date.now());
+    assert.ok(h.svc.assignCampaignWorkItem("root", { workItemId: h.item.id, childSessionId: "child" }).ok);
+    const requested = await h.svc.requestGithubIssueClosure("root", { requestId: "reassignment-read-error", issue: 100, reason: "completed",
+      explanation: "Owner reviews exact work state", evidence: ["Report"] });
+    assert.ok(requested.ok, requested.error);
+    const decision = requested.data!.decision!;
+    const snapshot = closureSnapshot(decision);
+    assert.ok(snapshot.activeChildren.find((child) => child.sessionId === "child")?.issueWorkDigest);
+    assert.ok(h.approve(decision).ok);
+    assert.equal(issueClosureActiveChildrenMatch(h.db, "root", snapshot), true, "the unchanged approved binding matches");
+
+    h.db.campaignWorkLedger.closureReassignedSessions = () => { throw new Error("Reassignment ledger unavailable"); };
+    assert.equal(issueClosureActiveChildrenMatch(h.db, "root", snapshot), false, "a thrown ledger read refuses without propagating");
+  } finally { h.db.close(); }
+});
+
 test("#4164 real runner inspection admits a merge-queue squash delivery and rejects invalid merges", async () => {
   const { inspectGithubIssueClosure, issueClosureRun, IssueClosureInspectionError } = await import("../../runner/src/github-issue-closure.js");
   for (const mode of ["merged", "not_merged", "wrong_head", "wrong_base"] as const) {
