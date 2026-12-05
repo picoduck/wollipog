@@ -1614,6 +1614,8 @@ const PROTOCOL_VERSION_HISTORY: readonly number[] = [
   // 425: Owner-authorized explicit provider recovery baseline transitions (#4450).
   425,
   // v426 slot
+  // 426: GitLab issue closure applies and records campaignPullRequests with the related-PR fence (Refs #5100).
+  426,
   // v427 slot
   // v428 slot
   // v429 slot

@@ -107,7 +107,7 @@ export async function inspectGithubIssueClosure(issue: number, run: Run, deliver
   const repository = githubSlug(origin);
   if (!repository) {
     const gitlab = gitlabIssueOrigin(origin);
-    if (gitlab) return inspectGitlabIssueClosure(issue, run, gitlab, deliveryPullRequests);
+    if (gitlab) return inspectGitlabIssueClosure(issue, run, gitlab, deliveryPullRequests, campaignPullRequests);
     throw new IssueClosureInspectionError("Issue closure requires an exact github.com or GitLab origin remote");
   }
   const [owner, repo] = repository.split("/");

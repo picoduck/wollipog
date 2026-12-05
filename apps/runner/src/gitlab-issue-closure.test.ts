@@ -266,3 +266,101 @@ test("GitLab closure refuses digest drift before any mutation and never retries 
     assert.deepEqual(mutations(f).map((call) => call.args[2]), ["POST", "PUT"], "the note and close each run once");
   }
 });
+
+test("#5100 GitLab closure inspection applies campaignPullRequests and retains conservative null fallback", async () => {
+  const f = gitlab();
+  f.lists.open = [
+    f.mergeRequest(77, { title: "Refs #123" }),
+    f.mergeRequest(78, { description: "Closes #123" }),
+    f.mergeRequest(79, { title: "Campaign work without issue mention", description: "Unrelated prose" }),
+    f.mergeRequest(80, { title: "Campaign work for #123" }),
+    f.mergeRequest(81, { title: "Outside work without mention" }),
+  ];
+  f.lists.related = [
+    f.mergeRequest(77, { title: "Refs #123" }),
+    f.mergeRequest(80, { title: "Campaign work for #123" }),
+    f.mergeRequest(91, { state: "locked", title: "Outside locked mention #123" }),
+    f.mergeRequest(92, { state: "locked", title: "Campaign locked MR" }),
+  ];
+  f.lists.closedBy = [f.mergeRequest(78, { description: "Closes #123" })];
+
+  const input = [79, 80, 92];
+  const filtered = await inspectGithubIssueClosure(123, f.run, undefined, false, input);
+  input.push(999);
+  assert.deepEqual(filtered.campaignPullRequests, [79, 80, 92]);
+  assert.deepEqual(filtered.openPullRequests.map((mr) => [mr.number, mr.closesIssue]), [
+    [78, true], [79, false], [80, false], [92, false],
+  ]);
+
+  const legacy = await inspectGithubIssueClosure(123, f.run);
+  assert.equal(legacy.campaignPullRequests, undefined);
+  assert.deepEqual(legacy.openPullRequests.map((mr) => mr.number), [77, 78, 80, 91, 92]);
+
+  const conservative = await inspectGithubIssueClosure(123, f.run, undefined, false, null);
+  assert.equal(conservative.campaignPullRequests, null);
+  assert.deepEqual(conservative.openPullRequests.map((mr) => mr.number), [77, 78, 79, 80, 81, 91, 92],
+    "a null campaign list cannot exclude even a merge request without a mention");
+
+  await assert.rejects(inspectGithubIssueClosure(123, f.run, undefined, false, [0]), /identities are incomplete/u);
+});
+
+test("#5100 GitLab closure execution enforces campaignPullRequests and refuses before any forge write", async () => {
+  for (const mode of [
+    "shrunk-history",
+    "new-campaign-no-mention",
+    "new-campaign-mention",
+    "outside-closing",
+    "missing-ledger",
+    "closed-history",
+    "outside-mention",
+  ] as const) {
+    const f = gitlab();
+    const { state: _state, ...inspection } = await inspectGithubIssueClosure(123, f.run, undefined, false, [79]);
+    assert.deepEqual(inspection.campaignPullRequests, [79], mode);
+    const approved: GithubIssueClosureSnapshot = {
+      ...inspection,
+      category: "issue_closure",
+      reason: "not_planned",
+      explanation: "Retire obsolete work.",
+      evidence: ["Verified"],
+      activeChildren: [],
+    };
+    if (mode === "new-campaign-no-mention") {
+      f.lists.open = [f.mergeRequest(80, { title: "Unrelated prose", description: "No mention" })];
+    } else if (mode === "new-campaign-mention") {
+      f.lists.open = [f.mergeRequest(80, { title: "Refs #123" })];
+      f.lists.related = [f.mergeRequest(80, { title: "Refs #123" })];
+    } else if (mode === "outside-closing") {
+      f.lists.open = [f.mergeRequest(78, { description: "Closes #123" })];
+      f.lists.closedBy = [f.mergeRequest(78, { description: "Closes #123" })];
+    } else if (mode === "missing-ledger") {
+      f.lists.open = [f.mergeRequest(80, { title: "Unrelated prose", description: "No mention" })];
+    } else if (mode === "outside-mention") {
+      f.lists.open = [f.mergeRequest(77, { title: "Refs #123" })];
+      f.lists.related = [f.mergeRequest(77, { title: "Refs #123" })];
+    }
+    const context = mode === "shrunk-history" ? []
+      : mode === "missing-ledger" ? null
+      : mode === "outside-mention" || mode === "outside-closing" ? [79]
+      : [79, 80];
+    const callsBefore = f.calls.length;
+    let begun = false;
+    const result = await executeGithubIssueClosure(approved, f.run, () => { begun = true; return true; }, context);
+    const allowed = mode === "closed-history" || mode === "outside-mention";
+    assert.equal(result.outcome, allowed ? "closed" : "refused", mode);
+    assert.equal(begun, allowed, mode);
+    assert.equal(mutations(f).length, allowed ? 2 : 0, mode);
+    if (!allowed) {
+      assert.equal(result.refusal?.reason, "related_pull_requests_changed", mode);
+      assert.equal(result.refusal?.forgeWritten, false, mode);
+      assert.deepEqual(
+        result.refusal?.pullRequests,
+        mode === "shrunk-history" ? [79] : mode === "outside-closing" ? [78] : [80],
+        mode,
+      );
+      if (mode === "shrunk-history") {
+        assert.equal(f.calls.length, callsBefore, "shrunk campaign list refuses before any forge read or write");
+      }
+    }
+  }
+});

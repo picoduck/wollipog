@@ -570,6 +570,8 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
    * state (#4060). Without it an epic's completed closure has only the work-item proof. */
   epicClosureMembers: 278,
   closureCampaignPullRequests: 360,
+  /** v426 runner applies and echoes `campaignPullRequests` on GitLab issue closures (#5100). */
+  gitlabClosureCampaignPullRequests: 426,
   closureApprovalSteering: 360,
   /** v282 runner delivers a Full Control standing dismissal or decline with text naming the policy
    * rather than a person (#4063). Older runners keep the fixed text and the separate notices. */

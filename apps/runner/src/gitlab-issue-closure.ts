@@ -147,12 +147,18 @@ export async function inspectGitlabIssueClosure(
   run: Run,
   origin: { host: string; project: string },
   deliveryPullRequests?: Array<{ number: number; headSha: string }>,
+  campaignPullRequests?: number[] | null,
 ): Promise<GithubIssueClosureInspection> {
+  if (campaignPullRequests !== undefined && campaignPullRequests !== null && (!Array.isArray(campaignPullRequests) || campaignPullRequests.length > 10_000 ||
+      campaignPullRequests.some((number) => !Number.isSafeInteger(number) || number < 1))) {
+    throw closureError("Campaign pull-request identities are incomplete");
+  }
   const project = await readGitlabProject(run, origin, closureError);
   const target = await readGitlabIssue(run, project, issue, closureError);
   const base = `projects/${project.encoded}`;
   // Merge requests GitLab links to the issue, those that close it on merge, and every open merge
-  // request of the project, of which only those naming the issue count.
+  // request of the project. With `campaignPullRequests` (#5100), relatedness matches GitHub (#4403):
+  // closing MRs and campaign MRs are related; a null list keeps every open MR conservatively.
   const related = await boundedList(run, project, `${base}/issues/${issue}/related_merge_requests?per_page=${PAGE}`);
   const closing = await boundedList(run, project, `${base}/issues/${issue}/closed_by?per_page=${PAGE}`);
   const open = await boundedList(run, project, `${base}/merge_requests?state=opened&per_page=${PAGE}`);
@@ -176,11 +182,20 @@ export async function inspectGitlabIssueClosure(
     if (!mr) continue;
     listed.set(mr.number, mr);
     const text = `${mr.title}\n${mr.body}`;
-    if (mention.test(text) || text.includes(target.url)) relevant.set(mr.number, mr);
+    const isRelated = campaignPullRequests === undefined
+      ? mention.test(text) || text.includes(target.url)
+      : campaignPullRequests === null || campaignPullRequests.includes(mr.number);
+    if (isRelated) relevant.set(mr.number, mr);
   }
-  for (const raw of [...related, ...closing]) {
+  for (const raw of related) {
     const mr = evidence(raw);
+    if (!mr) continue;
     // The project list's row is preferred, so one merge request has one digest input.
+    if ((campaignPullRequests === undefined || campaignPullRequests === null || campaignPullRequests.includes(mr.number)) &&
+        !relevant.has(mr.number)) relevant.set(mr.number, listed.get(mr.number) ?? mr);
+  }
+  for (const raw of closing) {
+    const mr = evidence(raw);
     if (mr && !relevant.has(mr.number)) relevant.set(mr.number, listed.get(mr.number) ?? mr);
   }
   // GitLab's `closed_by` lists the merge requests that close the issue when merged.
@@ -211,6 +226,7 @@ export async function inspectGitlabIssueClosure(
     relevant: sorted.map(closureDigestPullRequest),
   })).digest("hex");
   return { repository: project.repository, issue, title: target.title, url: target.url, state: target.state, forgeDigest,
+    ...(campaignPullRequests === undefined ? {} : { campaignPullRequests: campaignPullRequests === null ? null : [...campaignPullRequests] }),
     openPullRequests: sorted, ...(deliveryPullRequests === undefined ? {} : { delivery }) };
 }
 

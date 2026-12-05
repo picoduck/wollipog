@@ -14908,11 +14908,13 @@ export class SessionsService {
       const target = this.closureTarget(session, request.repository, otherRepository);
       if (!target) return fail(`No Location of ${otherRepository} is online on a runner that can close its issues, so no closure was requested. Retry once one is.`, 409);
       const routed = target.location ? { location: target.location } : {};
-      // Pass the resolved launch repository for parity with scoped campaigns (#5095). GitHub
-      // runners apply and echo `campaignPullRequests`; GitLab runners do not yet apply it and
-      // retain their existing conservative MR-matching rule (pre-existing #4453 scope).
+      // Pass the resolved launch repository for parity with scoped campaigns (#5095). GitLab
+      // runners apply and echo `campaignPullRequests` from `gitlabClosureCampaignPullRequests`
+      // (#5100); older runners omit it and retain their conservative MR-matching rule.
       const repository = otherRepository ?? launchRepository;
-      const campaignPullRequests = repository && runnerSupportsProtocol(this.db.getRunner(target.runnerId)?.protocolVersion, "closureCampaignPullRequests")
+      const campaignPullRequestsCapability = repository && campaignRepositoryLocation(repository)?.forge === "gitlab"
+        ? "gitlabClosureCampaignPullRequests" : "closureCampaignPullRequests";
+      const campaignPullRequests = repository && runnerSupportsProtocol(this.db.getRunner(target.runnerId)?.protocolVersion, campaignPullRequestsCapability)
         ? closureCampaignPullRequests(this.db, session, repository) ?? null : undefined;
       const inspected = await this.hub.requestFromRunner(target.runnerId, requestId, {
         type: "github_issue_closure", operation: "inspect", requestId, sessionId, issue: request.issue, ...routed,
@@ -15217,7 +15219,9 @@ export class SessionsService {
     const campaignPullRequests = snapshot.campaignPullRequests === undefined ? undefined
       : closureCampaignPullRequests(this.db, freshSession, snapshot.repository) ?? null;
     const prepare = snapshot.campaignPullRequests !== undefined;
-    if (prepare && !runnerSupportsProtocol(this.db.getRunner(target.runnerId)?.protocolVersion, "closureCampaignPullRequests")) {
+    const campaignPullRequestsCapability = campaignRepositoryLocation(snapshot.repository)?.forge === "gitlab"
+      ? "gitlabClosureCampaignPullRequests" : "closureCampaignPullRequests";
+    if (prepare && !runnerSupportsProtocol(this.db.getRunner(target.runnerId)?.protocolVersion, campaignPullRequestsCapability)) {
       return fail("This approved closure requires a runner supporting fresh campaign PR context and the commit fence; no closure was attempted", 409);
     }
     const consumed = this.db.consumeGithubIssueClosure(occurrenceId, now);
