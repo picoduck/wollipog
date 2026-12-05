@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { mkdtempSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -140,4 +141,27 @@ test("startControlPlaneProcess absorbs async spawn errors when onSpawn throws", 
   // not crash the parent process on a subsequent tick.
   assert.ok(Date.now() - startedAt < 2_000, "failed spawn cleanup should return immediately");
   await delay(50);
+});
+
+test("stopControlPlaneProcess still escalates to SIGKILL if a non-exit child error fires during teardown", { skip: process.platform === "win32" }, async () => {
+  const controller = new AbortController();
+  const child = spawn(
+    process.execPath,
+    ["-e", "process.on('SIGTERM', () => {}); process.stdout.write('READY\\n'); setInterval(() => {}, 1000);"],
+    { signal: controller.signal, stdio: ["ignore", "pipe", "pipe"] },
+  );
+  child.on("error", () => {});
+  try {
+    await once(child.stdout!, "data");
+    const stopping = stopControlPlaneProcess(child, 100);
+    controller.abort();
+    await stopping;
+    assert.equal(child.signalCode, "SIGKILL");
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) {
+      const exited = once(child, "exit");
+      child.kill("SIGKILL");
+      await exited;
+    }
+  }
 });

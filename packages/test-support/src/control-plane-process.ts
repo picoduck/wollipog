@@ -166,25 +166,31 @@ export async function stopControlPlaneProcess(
 ): Promise<void> {
   if (child.exitCode !== null || child.signalCode !== null || child.pid === undefined) return;
   let settled = false;
+  let cleanup = () => {};
   const exited = new Promise<void>((resolve) => {
     const finish = () => {
       if (settled) return;
       settled = true;
+      cleanup();
+      resolve();
+    };
+    cleanup = () => {
       child.off("exit", finish);
       child.off("close", finish);
-      child.off("error", finish);
-      resolve();
     };
     child.once("exit", finish);
     child.once("close", finish);
-    child.once("error", finish);
   });
-  child.kill("SIGTERM");
-  if (await Promise.race([exited.then(() => true), delay(timeoutMs).then(() => false)])) return;
-  if (child.exitCode === null && child.signalCode === null) {
-    child.kill("SIGKILL");
+  try {
+    child.kill("SIGTERM");
+    if (await Promise.race([exited.then(() => true), delay(timeoutMs).then(() => false)])) return;
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill("SIGKILL");
+    }
+    await Promise.race([exited, delay(timeoutMs)]);
+  } finally {
+    cleanup();
   }
-  await Promise.race([exited, delay(timeoutMs)]);
 }
 
 export interface StartControlPlaneOptions {
