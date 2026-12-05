@@ -777,11 +777,12 @@ still covers a stale boundary, another repository, an issue outside the scope, a
 operation the boundary does not delegate (whose `deliveryFailure` reads `outside_boundary`, with no
 gaps), and an admission bound to another boundary revision.
 
-**Closure relatedness uses closing references and campaign history (#4403).** On runner protocol
-360+, the server supplies append-only campaign PR identities. Every open campaign PR remains a
-gap, even without an issue mention. An outside PR is related only when its forge closing references
+**Closure relatedness uses closing references and campaign history (#4403, #5100).** On runner
+protocol 360+ (426+ for GitLab, `gitlabClosureCampaignPullRequests`), the server supplies
+append-only campaign PR/MR identities. Every open campaign PR/MR remains a
+gap, even without an issue mention. An outside PR/MR is related only when its forge closing references
 include the issue. An unreadable closing-reference connection counts that PR as related; incomplete
-or unreadable campaign history counts every open PR as related. A bare outside mention or retained
+or unreadable campaign history counts every open PR/MR as related. A bare outside mention or retained
 timeline event is not a gap when both facts are known. Older peers retain the conservative mention
 and timeline rule.
 

@@ -540,6 +540,10 @@ test("public runner capability floors retain their recorded version boundaries",
   // A v248 runner cannot inspect, close or scope GitLab issues (#3539).
   assert.equal(runnerSupportsProtocol(248, "gitlabCampaignIssues"), false);
   assert.equal(runnerSupportsProtocol(249, "gitlabCampaignIssues"), true);
+  // A v425 runner silently ignores campaignPullRequests on GitLab issue closures (#5100).
+  assert.equal(RUNNER_CAPABILITY_MIN_PROTOCOL.gitlabClosureCampaignPullRequests, 426);
+  assert.equal(runnerSupportsProtocol(425, "gitlabClosureCampaignPullRequests"), false);
+  assert.equal(runnerSupportsProtocol(426, "gitlabClosureCampaignPullRequests"), true);
   assert.equal(runnerSupportsProtocol(235, "agentAutomationCreation"), false);
   assert.equal(runnerSupportsProtocol(236, "agentAutomationCreation"), true);
   // A v238 runner cannot answer the GitLab merge preflight (#3602).
