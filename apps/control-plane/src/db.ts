@@ -6808,6 +6808,7 @@ export class ControlPlaneDb {
     // known, since a Custom campaign may have none. While an excluded Location's repository is still
     // unnamed, that is every repository without an entry.
     if (root) {
+      if (resolvedCampaignLaunchRepository(root) === null) return null;
       const named = repository!.toLowerCase();
       if (campaignRefusedRepositories(root).some((item) => item.repository === named)) return null;
       if (!campaignScopeRepositories(root).some((entry) => entry.repository === named) &&

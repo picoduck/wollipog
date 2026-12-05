@@ -7,7 +7,7 @@ import { boundedIssueNumbers, campaignIssueLimitsRequirement, campaignIssueScope
 import type { ControlPlaneDb } from "./db.js";
 import { issueClosureActiveChildren } from "./github-issue-closure.js";
 import { campaignSeedHoldsDelegation } from "./campaign-issue-scope-seed.js";
-import { campaignLaunchRepository, campaignScopeRepositories } from "./campaign-authority.js";
+import { campaignLaunchRepository, campaignScopeRepositories, resolvedCampaignLaunchRepository } from "./campaign-authority.js";
 import { scopeCheckView } from "./scope-check.js";
 
 export function scopeParticipants(db: ControlPlaneDb, root: SessionView): SessionView[] {
@@ -18,6 +18,9 @@ export function scopeParticipants(db: ControlPlaneDb, root: SessionView): Sessio
  * a Location of a boundary repository; outside the launch repository its runner needs v313. */
 export function participantScopeRefusal(db: ControlPlaneDb, root: SessionView, member: Pick<SessionView, "id" | "runnerId" | "workspaceId">):
   { error: string; status: number; capability?: RunnerCapabilityRequirementDetails } | null {
+  if (resolvedCampaignLaunchRepository(root) === null) {
+    return { status: 409, error: "This campaign's recorded launch repositories disagree; inspect and restore the campaign before changing scope." };
+  }
   // The root's own workspace always qualifies, even before the campaign records its repository.
   if (db.campaignSharesRepositoryWorkspace(root, member)) return null;
   const repository = db.campaignParticipantRepository(root, member);

@@ -12864,6 +12864,9 @@ export class SessionsService {
         if (isTerminal(requesting.status)) return fail("a terminal session cannot request a workflow decision", 409);
         const unsupported = this.capabilityFailure(requesting.runnerId, "standaloneOwnerDecisions", "custom campaign root own-work approvals");
         if (unsupported) return unsupported;
+        if (resolvedCampaignLaunchRepository(requesting) === null) {
+          return fail("This campaign's recorded launch repositories disagree; inspect and restore the campaign before requesting forge decisions.", 409);
+        }
         const repo = normalized.data.repository;
         const scopeRepos = campaignScopeRepositories(requesting);
         if (scopeRepos.length > 0 && !scopeRepos.some((entry) => entry.repository === repo.toLowerCase())) {
@@ -12881,12 +12884,15 @@ export class SessionsService {
         if (unsupported) return unsupported;
       }
       if (normalized.data.category === "follow_up_issue_publication") {
+        if (resolvedCampaignLaunchRepository(requesting) === null) {
+          return fail("This campaign's recorded launch repositories disagree; inspect and restore the campaign before requesting forge decisions.", 409);
+        }
         const repo = normalized.data.repository;
         const scopeRepos = campaignScopeRepositories(requesting);
         if (scopeRepos.length > 0 && !scopeRepos.some((entry) => entry.repository === repo.toLowerCase())) {
           return fail("The requested repository is outside this campaign's authorized repositories", 403);
         }
-        if (scopeRepos.length === 0 && this.requesterForgeDecisionLocation(requesting)) {
+        if (this.customRootPublicationNeedsLiveLocation(requesting) && this.requesterForgeDecisionLocation(requesting)) {
           if (!canAccess(requesting.id)) return fail("session not found", 404);
           if (isTerminal(requesting.status)) return fail("a terminal session cannot request a workflow decision", 409);
           const verified = await this.verifyStandaloneRepositoryLocation(requesting, repo, null);
@@ -13433,11 +13439,12 @@ export class SessionsService {
     { root: SessionView; entry: CampaignBoundaryRepository; requester?: SessionView } | null {
     const rootId = this.db.campaignRootForMember(requester.id);
     const root = (rootId ? this.db.getSession(rootId) : null) ?? controller;
+    if (resolvedCampaignLaunchRepository(root) === null) return null;
     const entries = campaignScopeRepositories(root);
     const repository = snapshot.repository.toLowerCase();
     const entry = entries.find((candidate) => candidate.repository === repository);
     if (!entry) {
-      if (includeOwn && requester.id === controller.id && this.directOwnerSelfControlled(requester, "follow_up_issue_publication")) {
+      if (includeOwn && !entries.length && requester.id === controller.id && this.directOwnerSelfControlled(requester, "follow_up_issue_publication")) {
         const location = this.requesterForgeDecisionLocation(requester);
         if (location) {
           return { root, entry: { repository, locationIds: [location.id] }, requester };
@@ -13542,13 +13549,16 @@ export class SessionsService {
 
   private async readPublishedIssuePayload(root: SessionView,
     publication: Extract<WorkflowDecisionResourceSnapshot, { category: "follow_up_issue_publication" }>, issue: number): Promise<PublishedIssueFailure | null> {
+    const launch = resolvedCampaignLaunchRepository(root);
+    if (launch === null) return "read_failed";
+    const repository = publication.repository.toLowerCase();
     // An issue published in another boundary repository (or a standalone session's Location) is read through its Location (#4119, #4894).
-    if (publication.repository !== campaignLaunchRepository(root)) {
-      const entry = campaignScopeRepositories(root).find((candidate) => candidate.repository === publication.repository) ??
-        (() => {
+    if (repository !== launch) {
+      const entry = campaignScopeRepositories(root).find((candidate) => candidate.repository === repository) ??
+        (!launch ? (() => {
           const location = this.requesterForgeDecisionLocation(root);
-          return location ? { repository: publication.repository, locationIds: [location.id] } : undefined;
-        })();
+          return location ? { repository, locationIds: [location.id] } : undefined;
+        })() : undefined);
       return entry ? verifyBoundaryPublishedIssue({ db: this.db, hub: this.hub }, root, entry,
         { sanitizedTitle: publication.sanitizedTitle, sanitizedBody: publication.sanitizedBody, labels: publication.labels }, issue) : "read_failed";
     }
@@ -13558,8 +13568,8 @@ export class SessionsService {
         sessionId: root.id, issues: [issue], publication: { sanitizedTitle: publication.sanitizedTitle, sanitizedBody: publication.sanitizedBody, labels: publication.labels } }, 60_000);
       if (inspected.type !== "campaign_issue_scope_result" || inspected.sessionId !== root.id) return "read_failed";
       if (!inspected.ok) return publishedIssueFailure(inspected.publicationFailure);
-      if (inspected.publicationFailure !== undefined || inspected.repository?.toLowerCase() !== publication.repository) return "read_failed";
-      const candidate = inspected.candidates?.find((c) => c.issue.number === issue && c.issue.repository.toLowerCase() === publication.repository);
+      if (inspected.publicationFailure !== undefined || inspected.repository?.toLowerCase() !== repository) return "read_failed";
+      const candidate = inspected.candidates?.find((c) => c.issue.number === issue && c.issue.repository.toLowerCase() === repository);
       if (!candidate) return "read_failed";
       return candidate.title === publication.sanitizedTitle ? null : "title";
     } catch { return "read_failed"; }
@@ -14682,6 +14692,7 @@ export class SessionsService {
    * campaign's Project, online, and on a runner that closes issues through a Location, with that
    * runner's own forge login. Null when none is, so nothing is ever sent to a runner that can't. */
   private closureTarget(root: SessionView, repository: string | undefined, otherRepository?: string | null): { runnerId: string; location?: GithubIssueClosureLocation } | null {
+    if (resolvedCampaignLaunchRepository(root) === null) return null;
     const other = otherRepository !== undefined ? otherRepository : campaignOtherRepository(root, repository);
     if (!other) return { runnerId: root.runnerId };
     const entry = campaignScopeRepositories(root).find((candidate) => candidate.repository === other);
@@ -17491,6 +17502,11 @@ export class SessionsService {
       if (held) return this.mergeHeld(child, occurrenceId, held);
     }
     if (normalized.data.category === "follow_up_issue_publication") {
+      const rootId = this.db.campaignRootForMember(child.id);
+      const publicationRoot = (rootId ? this.db.getSession(rootId) : null) ?? parent;
+      if (resolvedCampaignLaunchRepository(publicationRoot) === null) {
+        return fail("This campaign's recorded launch repositories disagree; inspect and restore the campaign before publishing.", 409);
+      }
       // Consuming is what hands an issue's creation to the requester's own login, so a publication
       // in another of the campaign's repositories never gets it (#4119). The approval still stands.
       if (this.publicationRoute(child, parent, normalized.data)) {
@@ -18829,6 +18845,14 @@ export class SessionsService {
       this.directOwnerSelfControlled(child, decision.category);
   }
 
+  /** Whether a Custom campaign root has neither an explicit `issueScope` nor a recorded
+   * `repositories` list (including a legacy root with a missing or unreadable campaign policy), so
+   * its direct follow-up publications must verify its registered checkout Location live (#4894, #5088). */
+  private customRootPublicationNeedsLiveLocation(session: SessionView): boolean {
+    const policy = session.orchestratorPolicy;
+    return policy?.control?.mode !== "full_control" && !policy?.issueScope && !policy?.repositories?.length;
+  }
+
   private requiresDirectLocationVerification(
     session: SessionView,
     category: WorkflowDecisionCategory,
@@ -18841,8 +18865,9 @@ export class SessionsService {
     if (!this.customRootOwnWorkSession(session, category)) return false;
     if (category === "pr_merge" || category === "merged_branch_deletion") return true;
     if (category !== "follow_up_issue_publication") return false;
+    if (resolvedCampaignLaunchRepository(session) === null) return false;
     if (decision?.authorityEvaluation?.verifiedLocationId) return true;
-    return campaignScopeRepositories(session).length === 0 &&
+    return this.customRootPublicationNeedsLiveLocation(session) &&
       Boolean(this.requesterForgeDecisionLocation(session));
   }
 

@@ -14,7 +14,11 @@ import { Hub } from "./hub.js";
 import { SessionsService, canonicalPrMergeEnqueueCommand, normalizeWorkflowDecisionSnapshot, auditDigest } from "./sessions.js";
 import { resolveOrchestratorCampaignPolicy, parseOrchestratorOverrides } from "./orchestrator-settings.js";
 import type { HumanPrincipal } from "./identity.js";
-import { campaignBoundaryCurrent, evaluateCampaignAuthority } from "./campaign-authority.js";
+import {
+  campaignBoundaryCurrent, campaignClosureIssueHeld, campaignLaunchRepository, campaignOtherRepository,
+  campaignScopeRepositories, evaluateCampaignAuthority, resolvedCampaignLaunchRepository,
+} from "./campaign-authority.js";
+import { participantScopeRefusal } from "./campaign-issue-scope.js";
 import { runnerCredentialRoots, setCampaignCredentialRoots } from "../../runner/src/campaign-operation-evidence.js";
 import { fakeScreenRuntime, settleScreens } from "./credential-screen-test-fixture.js";
 import { CampaignRecoveryService, recoveryCoordinate } from "./campaign-recovery.js";
@@ -1060,4 +1064,372 @@ test("a real parked root NDJSON provider resumes after its dismissed question an
     assert.equal(h.sent.filter((m) => (m as { type: string }).type === "resolve_permission").length, 1);
     assert.ok(h.db.listGovernanceAudit("root").filter((a) => a.stage === "resolution").every((a) => a.actor.kind === "system"));
   } finally { driver.dispose(); h.db.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test("seed-granted Custom campaign helpers resolve launch repository, other repositories, and scope repositories, and fail closed on conflicts (#5088)", () => {
+  const basePolicy = () => resolveOrchestratorCampaignPolicy(DEFAULT_ORCHESTRATOR_DEFAULTS, "system_default");
+
+  // 1. Seed-granted Custom without recorded repositories.
+  const seedOnly = basePolicy();
+  seedOnly.issueNumbers = [5088];
+  seedOnly.issueNumbersSource = "human_launch_request";
+  seedOnly.issueNumbersRepository = "Team/Repo";
+  const seedOnlyRoot = { orchestratorPolicy: seedOnly };
+  assert.equal(resolvedCampaignLaunchRepository(seedOnlyRoot), "team/repo");
+  assert.equal(campaignLaunchRepository(seedOnlyRoot), "team/repo");
+  assert.equal(campaignOtherRepository(seedOnlyRoot, "team/repo"), null);
+  assert.equal(campaignOtherRepository(seedOnlyRoot, "Team/Repo"), null);
+  assert.equal(campaignOtherRepository(seedOnlyRoot, "Other/Repo"), "other/repo");
+  assert.equal(campaignOtherRepository(seedOnlyRoot, undefined), null);
+  assert.deepEqual(campaignScopeRepositories(seedOnlyRoot), [{ repository: "team/repo", locationIds: [] }]);
+  assert.equal(campaignClosureIssueHeld(seedOnly, { repository: "team/repo", number: 5088 }), true);
+  assert.equal(campaignClosureIssueHeld(seedOnly, { repository: "other/repo", number: 5088 }), false);
+
+  // 2. Seed-granted Custom with an owner-approved repository addition.
+  const seedWithAddition = structuredClone(seedOnly);
+  seedWithAddition.repositories = [
+    { repository: "Team/Repo", locationIds: ["loc_launch"] },
+    { repository: "Other/Repo", locationIds: ["loc_other"] },
+  ];
+  const seedWithAdditionRoot = { orchestratorPolicy: seedWithAddition };
+  assert.equal(resolvedCampaignLaunchRepository(seedWithAdditionRoot), "team/repo");
+  assert.equal(campaignLaunchRepository(seedWithAdditionRoot), "team/repo");
+  assert.equal(campaignOtherRepository(seedWithAdditionRoot, "team/repo"), null);
+  assert.equal(campaignOtherRepository(seedWithAdditionRoot, "other/repo"), "other/repo");
+  assert.equal(campaignOtherRepository(seedWithAdditionRoot, "third/repo"), "third/repo");
+  assert.deepEqual(campaignScopeRepositories(seedWithAdditionRoot), [
+    { repository: "team/repo", locationIds: ["loc_launch"] },
+    { repository: "other/repo", locationIds: ["loc_other"] },
+  ]);
+
+  // 3. Conflicting recorded launch sources fail closed instead of falling back to legacy behavior.
+  const conflicted = structuredClone(seedOnly);
+  conflicted.repositories = [
+    { repository: "other/repo", locationIds: ["loc_other"] },
+    { repository: "third/repo", locationIds: ["loc_third"] },
+  ];
+  const conflictedRoot = { orchestratorPolicy: conflicted };
+  assert.equal(resolvedCampaignLaunchRepository(conflictedRoot), null);
+  assert.equal(campaignLaunchRepository(conflictedRoot), "");
+  assert.equal(campaignOtherRepository(conflictedRoot, "team/repo"), "team/repo");
+  assert.equal(campaignOtherRepository(conflictedRoot, "other/repo"), "other/repo");
+  assert.equal(campaignOtherRepository(conflictedRoot, "third/repo"), "third/repo");
+  assert.equal(campaignOtherRepository(conflictedRoot, undefined), null);
+  assert.deepEqual(campaignScopeRepositories(conflictedRoot), []);
+  assert.equal(campaignClosureIssueHeld(conflicted, { repository: "team/repo", number: 5088 }), false);
+  assert.equal(campaignClosureIssueHeld(conflicted, { repository: "other/repo", number: 5088 }), false);
+
+  // 4. Legacy Custom campaign with no recorded repository keeps legacy behavior.
+  const legacy = basePolicy();
+  legacy.issueNumbers = [5088];
+  const legacyRoot = { orchestratorPolicy: legacy };
+  assert.equal(resolvedCampaignLaunchRepository(legacyRoot), "");
+  assert.equal(campaignLaunchRepository(legacyRoot), "");
+  assert.equal(campaignOtherRepository(legacyRoot, "other/repo"), null);
+  assert.deepEqual(campaignScopeRepositories(legacyRoot), []);
+  assert.equal(campaignClosureIssueHeld(legacy, { repository: "other/repo", number: 5088 }), true);
+
+  // 5. Explicit issueScope stays authoritative even with a stale Custom repository list.
+  const scoped = basePolicy();
+  scoped.issueNumbers = [5088];
+  scoped.issueScope = { repository: "team/repo", issueNumbers: [5088], revision: 1, authorizedByUserId: "u1", authorizedAt: 1 };
+  scoped.repositories = [{ repository: "other/repo", locationIds: ["loc_other"] }];
+  const scopedRoot = { orchestratorPolicy: scoped };
+  assert.equal(resolvedCampaignLaunchRepository(scopedRoot), "team/repo");
+  assert.equal(campaignLaunchRepository(scopedRoot), "team/repo");
+  assert.equal(campaignOtherRepository(scopedRoot, "team/repo"), null);
+  assert.equal(campaignOtherRepository(scopedRoot, "other/repo"), "other/repo");
+  assert.deepEqual(campaignScopeRepositories(scopedRoot), [
+    { repository: "team/repo", locationIds: [] },
+    { repository: "other/repo", locationIds: ["loc_other"] },
+  ]);
+});
+
+test("seed-granted Custom campaign routes forge observation, participant repository, scope refusal, and limited launch locations using recorded launch repository and fails closed on conflicts (#5088)", () => {
+  const db = ControlPlaneDb.open(":memory:");
+  try {
+    const identity = db.localIdentityContext();
+    const scope = { organizationId: identity.organizationId, owner: { kind: "user" as const, userId: identity.userId } };
+    const agent = { id: "claude", name: "Claude", command: "claude", args: [], env: {}, driver: "claude-code" as const, context: { kind: "native" as const }, available: true };
+    const metaLaunch: RunnerMetadata = { runnerId: "r-launch", hostname: "launch", os: "linux", version: "test",
+      workspaces: [{ id: "w-launch", name: "Launch", path: "/repos/launch" }], agents: [agent] };
+    const metaLaunch2: RunnerMetadata = { runnerId: "r-launch2", hostname: "launch2", os: "linux", version: "test",
+      workspaces: [{ id: "w-launch2", name: "Launch 2", path: "/repos/launch2" }], agents: [agent] };
+    const metaOther: RunnerMetadata = { runnerId: "r-other", hostname: "other", os: "linux", version: "test",
+      runtime: { dataDir: "/tmp/other", worktreeRoot: "/tmp/other/worktrees", maxConcurrentSessions: 4, campaignLaunchInspection: { version: 4 } },
+      workspaces: [{ id: "w-other", name: "Other", path: "/repos/other" }], agents: [agent] };
+    db.registerRunner(metaLaunch, 1, PROTOCOL_VERSION);
+    db.registerRunner(metaLaunch2, 1, RUNNER_CAPABILITY_MIN_PROTOCOL.repositoryQualifiedIssueScope - 1);
+    db.registerRunner(metaOther, 1, PROTOCOL_VERSION);
+
+    const project = db.createProject({ name: "Seed Callers Project", scope });
+    const locLaunch = db.addProjectLocation(project.id, { runnerId: "r-launch", workspaceId: "w-launch", addedByUserId: identity.userId });
+    const locLaunch2 = db.addProjectLocation(project.id, { runnerId: "r-launch2", workspaceId: "w-launch2", addedByUserId: identity.userId });
+    const locOther = db.addProjectLocation(project.id, { runnerId: "r-other", workspaceId: "w-other", addedByUserId: identity.userId });
+
+    const seedPolicy = resolveOrchestratorCampaignPolicy(DEFAULT_ORCHESTRATOR_DEFAULTS, "system_default");
+    seedPolicy.issueNumbers = [5088];
+    seedPolicy.issueNumbersSource = "human_launch_request";
+    seedPolicy.issueNumbersRepository = "team/repo";
+    db.createSession({
+      id: "root", runnerId: "r-launch", workspaceId: "w-launch", projectId: project.id, projectLocationId: locLaunch.id,
+      agentId: "claude", title: "root", useWorktree: false, driver: "claude-code", now: 1, config: {}, scope,
+      role: "orchestrator", orchestratorPolicy: seedPolicy,
+      parentControlPolicy: { decisions: { ...HUMAN_ONLY_PARENT_CONTROL_POLICY } },
+    });
+    db.updateSessionStatus("root", "running", 2);
+
+    const setPolicy = (policy: typeof seedPolicy) => {
+      db.raw().prepare("UPDATE sessions SET orchestrator_policy=? WHERE id=?").run(JSON.stringify(policy), "root");
+      return db.getSession("root")!;
+    };
+
+    // Seed-only Custom (no repositories list yet).
+    let root = db.getSession("root")!;
+    assert.equal(db.campaignParticipantRepository(root, root), "team/repo");
+    assert.equal(db.campaignForgeObservingRunner("root", "team/repo")?.runnerId, "r-launch");
+    assert.equal(db.campaignForgeObservingRunner("root", "team/repo")?.location, undefined);
+
+    // Seed-granted Custom with agreeing repository addition.
+    const withAddition = structuredClone(seedPolicy);
+    withAddition.repositories = [
+      { repository: "team/repo", locationIds: [locLaunch.id, locLaunch2.id] },
+      { repository: "other/repo", locationIds: [locOther.id] },
+    ];
+    root = setPolicy(withAddition);
+    const launchObserver = db.campaignForgeObservingRunner("root", "team/repo");
+    assert.equal(launchObserver?.runnerId, "r-launch");
+    assert.equal(launchObserver?.location, undefined);
+    const otherObserver = db.campaignForgeObservingRunner("root", "other/repo");
+    assert.equal(otherObserver?.runnerId, "r-other");
+    assert.equal(otherObserver?.location?.repository, "other/repo");
+    assert.equal(otherObserver?.location?.workspaceId, "w-other");
+
+    const memberLaunch2 = { id: "m-launch2", runnerId: "r-launch2", workspaceId: "w-launch2" };
+    const memberOther = { id: "m-other", runnerId: "r-other", workspaceId: "w-other" };
+    assert.equal(db.campaignParticipantRepository(root, memberLaunch2), "team/repo");
+    assert.equal(db.campaignParticipantRepository(root, memberOther), "other/repo");
+    // A second Location of the launch repository does not require repositoryQualifiedIssueScope,
+    // while another repository's Location does.
+    assert.equal(participantScopeRefusal(db, root, memberLaunch2), null);
+    assert.equal(participantScopeRefusal(db, root, memberOther), null);
+    db.registerRunner(metaOther, 2, RUNNER_CAPABILITY_MIN_PROTOCOL.repositoryQualifiedIssueScope - 1);
+    const otherRefusal = participantScopeRefusal(db, root, memberOther);
+    assert.ok(otherRefusal?.capability, "other repository participant requires repositoryQualifiedIssueScope");
+    assert.equal(otherRefusal.capability.requiredRunnerProtocolVersion, RUNNER_CAPABILITY_MIN_PROTOCOL.repositoryQualifiedIssueScope);
+
+    // limitedLaunchLocations checks the launch repository entry when launch runner is below locationIssuePublication.
+    db.registerRunner(metaLaunch, 2, RUNNER_CAPABILITY_MIN_PROTOCOL.locationIssuePublication - 1);
+    db.registerRunner(metaLaunch2, 2, PROTOCOL_VERSION);
+    assert.equal(db.campaignRepositoryBoundaryView("root", withAddition)!.limitedLocations, undefined,
+      "another publishing Location of team/repo prevents false limited-launch warning");
+    db.registerRunner(metaLaunch2, 3, RUNNER_CAPABILITY_MIN_PROTOCOL.locationIssuePublication - 1);
+    assert.deepEqual(db.campaignRepositoryBoundaryView("root", withAddition)!.limitedLocations?.map((l) => l.locationId), [locLaunch.id]);
+
+    // Conflicting recorded sources fail closed across forge observer, participant lookup, and scope refusal.
+    const conflicted = structuredClone(seedPolicy);
+    conflicted.repositories = [
+      { repository: "other/repo", locationIds: [locOther.id] },
+      { repository: "third/repo", locationIds: [locLaunch2.id] },
+    ];
+    root = setPolicy(conflicted);
+    assert.equal(db.campaignForgeObservingRunner("root", "team/repo"), null);
+    assert.equal(db.campaignForgeObservingRunner("root", "other/repo"), null);
+    assert.equal(db.campaignParticipantRepository(root, root), null);
+    assert.equal(db.campaignParticipantRepository(root, memberOther), null);
+    const conflictRefusal = participantScopeRefusal(db, root, root);
+    assert.equal(conflictRefusal?.status, 409);
+  } finally { db.close(); }
+});
+
+test("seed-granted Custom campaign routes issue-closure reconciliation and follow-up publication verification by recorded launch repository and fails closed on conflicts (#5088)", async () => {
+  const db = ControlPlaneDb.open(":memory:");
+  try {
+    const identity = db.localIdentityContext();
+    const scope = { organizationId: identity.organizationId, owner: { kind: "user" as const, userId: identity.userId } };
+    const agent = { id: "claude", name: "Claude", command: "claude", args: [], env: {}, driver: "claude-code" as const, context: { kind: "native" as const }, available: true };
+    const metaLaunch: RunnerMetadata = { runnerId: "r-launch", hostname: "launch", os: "linux", version: "test",
+      workspaces: [{ id: "w-launch", name: "Launch", path: "/repos/launch" }], agents: [agent] };
+    const metaOther: RunnerMetadata = { runnerId: "r-other", hostname: "other", os: "linux", version: "test",
+      runtime: { dataDir: "/tmp/other", worktreeRoot: "/tmp/other/worktrees", maxConcurrentSessions: 4, campaignLaunchInspection: { version: 4 } },
+      workspaces: [{ id: "w-other", name: "Other", path: "/repos/other" }], agents: [agent] };
+    db.registerRunner(metaLaunch, 1, PROTOCOL_VERSION);
+    db.registerRunner(metaOther, 1, PROTOCOL_VERSION);
+
+    const project = db.createProject({ name: "Seed Routing Project", scope });
+    const locLaunch = db.addProjectLocation(project.id, { runnerId: "r-launch", workspaceId: "w-launch", addedByUserId: identity.userId });
+    const locOther = db.addProjectLocation(project.id, { runnerId: "r-other", workspaceId: "w-other", addedByUserId: identity.userId });
+
+    const seedPolicy = resolveOrchestratorCampaignPolicy(DEFAULT_ORCHESTRATOR_DEFAULTS, "system_default");
+    seedPolicy.issueNumbers = [5088];
+    seedPolicy.issueNumbersSource = "human_launch_request";
+    seedPolicy.issueNumbersRepository = "team/repo";
+    db.createSession({
+      id: "root", runnerId: "r-launch", workspaceId: "w-launch", projectId: project.id,
+      agentId: "claude", title: "root", useWorktree: false, driver: "claude-code", now: 1, config: {}, scope,
+      role: "orchestrator", orchestratorPolicy: seedPolicy,
+      parentControlPolicy: { decisions: { ...HUMAN_ONLY_PARENT_CONTROL_POLICY } },
+    });
+    db.updateSessionStatus("root", "running", 2);
+
+    const hub = new Hub(db);
+    hub.isRunnerOnline = () => true;
+    hub.sessionChangedById = () => {};
+    hub.sendToRunner = () => true;
+    const svc = new SessionsService(db, hub, { info() {}, warn() {}, error() {} });
+
+    const setPolicy = (policy: typeof seedPolicy) => {
+      db.raw().prepare("UPDATE sessions SET orchestrator_policy=? WHERE id=?").run(JSON.stringify(policy), "root");
+    };
+
+    const recordedCalls: Array<{ runnerId: string; type: string; operation?: string; locationRepo?: string; actionKind?: string }> = [];
+    hub.requestFromRunner = async (runnerId, requestId, message) => {
+      if (message.type === "github_issue_closure") {
+        recordedCalls.push({ runnerId, type: message.type, operation: message.operation, locationRepo: message.location?.repository });
+        return { type: "github_issue_closure_result", requestId, sessionId: message.sessionId, ok: true, reconciled: true };
+      }
+      if (message.type === "forge_decision_action") {
+        recordedCalls.push({ runnerId, type: message.type, actionKind: message.action.kind, locationRepo: message.location?.repository });
+        return { type: "forge_decision_action_result", requestId, sessionId: message.sessionId, occurrenceId: message.occurrenceId,
+          outcome: "published", issue: 77 };
+      }
+      if (message.type === "campaign_issue_scope" && message.operation === "inspect") {
+        recordedCalls.push({ runnerId, type: message.type, operation: message.operation });
+        return { type: "campaign_issue_scope_result", requestId, sessionId: message.sessionId, ok: true, repository: "team/repo",
+          candidates: [{ issue: { repository: "team/repo", number: 77 }, title: "Seed follow-up", source: "member_checklist" }] };
+      }
+      if (message.type === "campaign_launch_inspect") {
+        recordedCalls.push({ runnerId, type: message.type });
+        return { type: "campaign_launch_inspection_result", requestId, workspaceId: message.workspaceId, ok: true,
+          repository: "other/repo", issueNumbers: message.issueNumbers ?? [] };
+      }
+      throw new Error(`unexpected runner RPC: ${message.type}`);
+    };
+
+    // 1. Seed-only Custom (no projectLocationId, no repositories): follow-up publication in team/repo
+    // verifies through the root's campaign_issue_scope inspect, not the other-repository branch.
+    const ownPub = svc.createWorkflowDecision("root", {
+      requestId: "pub-seed-own", resourceKey: "pub:seed-own",
+      resourceSnapshot: {
+        category: "follow_up_issue_publication", repository: "team/repo",
+        sanitizedTitle: "Seed follow-up", sanitizedBody: "Details", labels: ["bug"],
+      },
+    });
+    assert.ok(ownPub.ok && ownPub.data, ownPub.error);
+    assert.ok(svc.resolveWorkflowDecision("root", "root", ownPub.data.occurrenceId, { outcome: "approve" }, "human",
+      { kind: "human", id: identity.userId }, () => true).ok);
+    const executedOwn = await svc.executeWorkflowDecision("root", ownPub.data.occurrenceId, { resourceDigest: ownPub.data.resourceDigest });
+    assert.ok(executedOwn.ok && executedOwn.data?.status === "consumed", executedOwn.error ?? JSON.stringify(executedOwn.data));
+    assert.deepEqual(recordedCalls, [
+      { runnerId: "r-launch", type: "forge_decision_action", actionKind: "issue_publication", locationRepo: "team/repo" },
+      { runnerId: "r-launch", type: "campaign_issue_scope", operation: "inspect" },
+    ]);
+
+    // 2. Seed-granted Custom with agreeing repositories addition:
+    //    (a) root consuming own launch-repo publication succeeds directly;
+    //    (b) root consuming other-repo publication is refused in favor of routed execute_workflow_decision;
+    //    (c) execute_workflow_decision for other-repo routes publication + readback to r-other.
+    const withAddition = structuredClone(seedPolicy);
+    withAddition.repositories = [
+      { repository: "team/repo", locationIds: [locLaunch.id] },
+      { repository: "other/repo", locationIds: [locOther.id] },
+    ];
+    setPolicy(withAddition);
+    recordedCalls.length = 0;
+
+    const ownConsume = svc.createWorkflowDecision("root", {
+      requestId: "pub-own-consume", resourceKey: "pub:own-consume",
+      resourceSnapshot: {
+        category: "follow_up_issue_publication", repository: "team/repo",
+        sanitizedTitle: "Own direct", sanitizedBody: "Details", labels: [],
+      },
+    });
+    assert.ok(ownConsume.ok && ownConsume.data, ownConsume.error);
+    assert.ok(svc.resolveWorkflowDecision("root", "root", ownConsume.data.occurrenceId, { outcome: "approve" }, "human",
+      { kind: "human", id: identity.userId }, () => true).ok);
+    const consumedOwn = await svc.consumeWorkflowDecision("root", ownConsume.data.occurrenceId, { resourceSnapshot: ownConsume.data.resourceSnapshot });
+    assert.ok(consumedOwn.ok, consumedOwn.error);
+
+    const otherPub = svc.createWorkflowDecision("root", {
+      requestId: "pub-other-routed", resourceKey: "pub:other-routed",
+      resourceSnapshot: {
+        category: "follow_up_issue_publication", repository: "other/repo",
+        sanitizedTitle: "Other repo follow-up", sanitizedBody: "Details", labels: [],
+      },
+    });
+    assert.ok(otherPub.ok && otherPub.data, otherPub.error);
+    assert.ok(svc.resolveWorkflowDecision("root", "root", otherPub.data.occurrenceId, { outcome: "approve" }, "human",
+      { kind: "human", id: identity.userId }, () => true).ok);
+    const refusedOtherConsume = await svc.consumeWorkflowDecision("root", otherPub.data.occurrenceId, { resourceSnapshot: otherPub.data.resourceSnapshot });
+    assert.equal(refusedOtherConsume.ok, false);
+    assert.equal(refusedOtherConsume.status, 409);
+    const executedOther = await svc.executeWorkflowDecision("root", otherPub.data.occurrenceId, { resourceDigest: otherPub.data.resourceDigest });
+    assert.ok(executedOther.ok && executedOther.data?.status === "consumed", executedOther.error ?? JSON.stringify(executedOther.data));
+    assert.deepEqual(recordedCalls, [
+      { runnerId: "r-other", type: "forge_decision_action", actionKind: "issue_publication", locationRepo: "other/repo" },
+      { runnerId: "r-other", type: "campaign_launch_inspect" },
+    ]);
+
+    // 3. Issue-closure reconciliation on seed-granted Custom:
+    //    (a) other/repo closure reconciles through r-other with location.repository === "other/repo";
+    //    (b) removed third/repo closure immediately escalates to Owner Question without dispatching to r-launch;
+    //    (c) conflicted recorded sources fail closed immediately without dispatching to any runner.
+    const insertUncertainClosure = (occurrenceId: string, repository: string, issue: number) => {
+      const snapshot: WorkflowDecisionResourceSnapshot = {
+        category: "issue_closure", repository, issue, title: `Issue #${issue}`,
+        url: `https://github.com/${repository}/issues/${issue}`,
+        reason: "completed", explanation: "Done", evidence: ["Merged PR"],
+        forgeDigest: "a".repeat(64), openPullRequests: [], activeChildren: [],
+      };
+      const digest = auditDigest(snapshot)!;
+      db.raw().prepare(`INSERT INTO workflow_decisions (occurrence_id, session_id, controlling_session_id, request_id, category,
+        resource_key, resource_snapshot, resource_digest, authority, policy_revision, status, created_at, resolved_at, consumed_at, issue_closure_result)
+        VALUES (?, 'root', 'root', ?, 'issue_closure', ?, ?, ?, 'human', 0, 'consumed', 10, 11, 12, ?)`)
+        .run(occurrenceId, occurrenceId, `issue_closure:${repository}#${issue}`, JSON.stringify(snapshot), digest,
+          JSON.stringify({ outcome: "uncertain", completedAt: 12 }));
+    };
+
+    recordedCalls.length = 0;
+    insertUncertainClosure("reconcile-other", "other/repo", 91);
+    await svc.reconcileUncertainIssueClosures("root");
+    assert.deepEqual(recordedCalls, [
+      { runnerId: "r-other", type: "github_issue_closure", operation: "reconcile", locationRepo: "other/repo" },
+    ]);
+    assert.equal(db.workflowDecisionByOccurrence("reconcile-other")!.issueClosureResult!.outcome, "closed");
+
+    recordedCalls.length = 0;
+    insertUncertainClosure("reconcile-removed", "third/repo", 92);
+    await svc.reconcileUncertainIssueClosures("root");
+    assert.deepEqual(recordedCalls, [], "removed repository never dispatches reconciliation to root runner");
+    const removedQuestion = db.workflowDecisionByOccurrence("reconcile-removed")!.issueClosureResult!.reconciliation?.ownerDecisionOccurrenceId;
+    assert.ok(removedQuestion, "removed repository immediately escalates to an Owner Question without waiting");
+    assert.equal(db.workflowDecisionByOccurrence(removedQuestion)!.status, "pending");
+
+    // 4. Conflicting recorded sources fail closed for both reconciliation and follow-up publication.
+    const conflicted = structuredClone(seedPolicy);
+    conflicted.repositories = [{ repository: "other/repo", locationIds: [locOther.id] }];
+    setPolicy(conflicted);
+    recordedCalls.length = 0;
+    insertUncertainClosure("reconcile-conflict", "other/repo", 93);
+    await svc.reconcileUncertainIssueClosures("root");
+    assert.deepEqual(recordedCalls, [], "conflicting launch sources never dispatch reconciliation");
+    const conflictQuestion = db.workflowDecisionByOccurrence("reconcile-conflict")!.issueClosureResult!.reconciliation?.ownerDecisionOccurrenceId;
+    assert.ok(conflictQuestion, "conflicting launch sources immediately escalate reconciliation to Owner Question");
+
+    const conflictPub = svc.createWorkflowDecision("root", {
+      requestId: "pub-conflict", resourceKey: "pub:conflict",
+      resourceSnapshot: {
+        category: "follow_up_issue_publication", repository: "other/repo",
+        sanitizedTitle: "Conflicted", sanitizedBody: "Details", labels: [],
+      },
+    });
+    assert.ok(conflictPub.ok && conflictPub.data, conflictPub.error);
+    assert.ok(svc.resolveWorkflowDecision("root", "root", conflictPub.data.occurrenceId, { outcome: "approve" }, "human",
+      { kind: "human", id: identity.userId }, () => true).ok);
+    const conflictConsume = await svc.consumeWorkflowDecision("root", conflictPub.data.occurrenceId, { resourceSnapshot: conflictPub.data.resourceSnapshot });
+    assert.equal(conflictConsume.ok, false);
+    const conflictExecute = await svc.executeWorkflowDecision("root", conflictPub.data.occurrenceId, { resourceDigest: conflictPub.data.resourceDigest });
+    assert.equal(conflictExecute.ok, false);
+    assert.deepEqual(recordedCalls, [], "conflicting launch sources dispatch zero runner RPCs");
+  } finally { db.close(); }
 });
