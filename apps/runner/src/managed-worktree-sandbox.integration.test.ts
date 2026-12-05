@@ -210,7 +210,7 @@ async function antigravityWorktreeAutoScenario(
   Object.defineProperty(manager, "prepareLaunch", {
     value: async (meta: SessionMeta) => {
       meta.env = { HOME: home, FAKE_AGY_STATE: state, FAKE_AGY_EXECUTABLE: agy,
-        FAKE_AGY_MODE: `auto_exec_eperm,worktree_auto_fixture${restricted ? ",silent_handoff" : ""}${withholdsNativeAuto ? ",auto_unavailable" : ""}` };
+        FAKE_AGY_MODE: `auto_exec_eperm,worktree_auto_fixture${restricted && chooseDefault !== "resume" ? ",silent_handoff" : ""}${withholdsNativeAuto ? ",auto_unavailable" : ""}` };
       let antigravityMcp: AcpMcpStdioServer | undefined;
       await provisionAgentControl(meta, {
         controlPlaneUrl: "ws://127.0.0.1/runner", controlPlaneProtocolVersion: PROTOCOL_VERSION,
@@ -264,12 +264,19 @@ async function antigravityWorktreeAutoScenario(
       if (chooseDefault === "resume") {
         manager.stop(sessionId);
         await manager["closing"].get(sessionId)?.promise;
+        // Select while stopped, so the resume config itself controls the protected launch.
+        await manager.requestWorktree(sessionId, { branch: "agent/antigravity-auto", baseRef: "HEAD" });
       }
       const from = events().length;
       assert.equal(manager.prompt(sessionId, "Say hello in Default.", [], undefined, { permissionMode: "default" }), true);
       await until(() => store.readMeta(sessionId)?.status === "idle" &&
         events().slice(from).some((event) => event.kind === "agent_response_completed"), "Explicit Default prompt did not complete");
       assert.equal(store.readMeta(sessionId)?.antigravityAutoFallback, undefined);
+      if (chooseDefault === "resume") {
+        assert.equal(store.readMeta(sessionId)?.config.permissionMode, "default");
+        assert.ok(!events().some((event) => event.kind === "error" && event.source === "antigravity_worktree_auto"));
+        return;
+      }
     }
     // The fake agy calls the shipped stdio adapter from the primary checkout. The synthetic
     // control plane forwards the session-authenticated worktree request to the real manager.
