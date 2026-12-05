@@ -22,8 +22,6 @@ const projectsView = readFileSync(new URL("./components/ProjectsView.tsx", impor
 const projectList = readFileSync(new URL("./components/ProjectList.tsx", import.meta.url), "utf8");
 const projectLocationRow = readFileSync(new URL("./components/ProjectLocationRow.tsx", import.meta.url), "utf8");
 const pageHeader = readFileSync(new URL("./components/PageHeader.tsx", import.meta.url), "utf8");
-const runsView = readFileSync(new URL("./components/RunsView.tsx", import.meta.url), "utf8");
-const podsView = readFileSync(new URL("./components/PodsView.tsx", import.meta.url), "utf8");
 const createProjectDialog = readFileSync(new URL("./components/CreateProjectDialog.tsx", import.meta.url), "utf8");
 const commandPalette = readFileSync(new URL("./components/CommandPalette.tsx", import.meta.url), "utf8");
 const projectLocationDialog = readFileSync(new URL("./components/ProjectLocationDialog.tsx", import.meta.url), "utf8");
@@ -67,7 +65,7 @@ test("the application shell is rail-first and the legacy sidebar is fully retire
   // Rail.dom.test.tsx.
   assert.match(rail, /const entries: RailEntry\[\] = \[...visibleItems\];[\s\S]*?entries\.map\(/);
   assert.match(rail, /const itemFor = [^\n]*GLOBAL_VIEW_ITEMS/);
-  assert.match(rail, /const barNames = isMobile \? phoneBarViews\(preferences, flags\) : visibleNames;/);
+  assert.match(rail, /const barNames = isMobile \? phoneBarViews\(preferences\) : visibleNames;/);
   assert.match(rail, /overflowItems = isMobile \? visibleNames\.filter\(\(name\) => !barNames\.includes\(name\)\)/);
   // Creation is an Inbox action, never a navigation destination or breakpoint-specific shell action.
   assert.match(rail, /export const RAIL_ICON_SIZE = 20;[\s\S]*const TAB_ICON_SIZE = 24;[\s\S]*<Icon size=\{isMobile \? TAB_ICON_SIZE : RAIL_ICON_SIZE\}/);
@@ -159,8 +157,10 @@ test("heartbeat activity feeds cards, preview, split counts, and independent rai
   assert.doesNotMatch(detail, /<ActivityStrip\b/, "the preview bar has no activity strip");
   assert.match(app, /sessionVisibleForReminderMode\(session, reminders\.get\(session\.id\), "ordinary"\)[\s\S]*activeSessions\.filter\(isInboxBlocked\)/,
     "the rail's Blocked and Stalled badges must derive from the same Active membership as Sessions");
-  assert.match(rail, /const attentionState = \{ blocked: blockedCount, machines \};/,
-    "the Sessions badge derives from the same Blocked and Stalled counts");
+  assert.match(app, /assistantAttentionCount=\{assistantAttention\.count\}/,
+    "the shell passes an independently derived Assistant thread count to the rail");
+  assert.match(rail, /const attentionState = \{ blocked: blockedCount, machines, assistantThreads: assistantAttentionCount \};/,
+    "Sessions, Connections and Assistants retain their own attention inputs");
   assert.match(css, /prefers-reduced-motion: reduce[\s\S]*activity-strip/);
 });
 
@@ -170,8 +170,8 @@ test("the transcript's lower edge has one floating tail control, and context and
   // to the composer column, and context, cost and the Reply hint moved into the composer.
   // #2179: the reading column then ends with the request dock, the notice slot's lead, directly
   // above the composer.
-  assert.match(detail, /<div className="detail-reader">[\s\S]*<TranscriptTailControl[\s\S]*role="status" data-transcript-recovery-status>\{recoveryAnnouncement\}<\/span>\s*<\/div>\s*\{\/\*[\s\S]*?\*\/\}\s*\{mode === "expanded" && requestDockLead && \(\s*<SessionNoticeSlot[\s\S]*?lead=\{requestDockLead\}[\s\S]*?\/>\s*\)\}\s*<\/div>\s*\{\/\*[\s\S]*?\*\/\}\s*\{mode === "expanded" && \(\s*<div\s+className="composer"\s+hidden=\{composerHiddenOnPhone\}/,
-    "the anchor and the one recovery live region end the reader, and the request dock alone sits between it and the composer");
+  assert.match(detail, /<div className="detail-reader">[\s\S]*<TranscriptTailControl[\s\S]*role="status" data-transcript-recovery-status>\{recoveryAnnouncement\}<\/span>\s*<\/div>\s*\{assistantRequestDock\?\.\(focusAfterRequestResolution\)\}\s*\{\/\*[\s\S]*?\*\/\}\s*\{mode === "expanded" && requestDockLead && !archivedAssistantThread && \(\s*<SessionNoticeSlot[\s\S]*?lead=\{requestDockLead\}[\s\S]*?\/>\s*\)\}\s*<\/div>\s*\{\/\*[\s\S]*?\*\/\}\s*\{archivedAssistantThread && \(\s*<Notice[^>]*>[^<]*<\/Notice>\s*\)\}\s*\{mode === "expanded" && !archivedAssistantThread && \(\s*<div\s+className="composer"\s+hidden=\{composerHiddenOnPhone\}/,
+    "the anchor and recovery live region end the reader, followed by the request surfaces and composer");
   // #2210: a preview has no composer, so its dock heads the chat column instead.
   assert.match(detail, /<div className="detail-chat" ref=\{detailChatRef\}>\s*\{\/\*[\s\S]*?\*\/\}\s*\{mode === "preview" && requestDockLead && \(\s*<SessionNoticeSlot/,
     "the preview's request dock is the first thing in its chat column");
@@ -221,8 +221,8 @@ test("the global keyboard layer wires rail navigation, Inbox search, creation, a
     "digit handling shares the bare-key gating with every other binding");
   assert.match(app, /railViewForDigit\(visibleRailNamesRef\.current, digit\)/,
     "the digit resolves against the CURRENT visible order");
-  assert.match(app, /const visibleRailNames = visibleRailViews\(railPreferences, experiments\.flags\)/,
-    "visibility folds preferences and experiment flags together");
+  assert.match(app, /const visibleRailNames = visibleRailViews\(railPreferences\)/,
+    "visibility follows the saved rail preferences");
   assert.doesNotMatch(app, /matchesShortcut\(event, "navigate-/,
     "no static digit table may survive beside the derived mapping");
   for (const id of [
@@ -580,23 +580,6 @@ test("the desktop app never reaches the phone layout, which is why no phone bar 
       assert.ok((window.minWidth ?? 0) > MOBILE_BREAKPOINT_PX, `${config}: minWidth ${window.minWidth}`);
     }
   }
-});
-
-test("the Multi-Agent Run and Pod create actions are page header primaries", () => {
-  // Runs hides its primary while the empty state offers the one New Run (#2974); the dialog keeps
-  // its title, New Multi-Agent Run.
-  assert.match(runsView, /<PageHeader\s+title=\{runsDestination\.name\}\s+description=\{runsDestination\.description\}\s+primary=\{empty \? undefined : \{ label: "New Run", onClick: onNewRun \}\}\s+\/>/);
-  // One verb per action (§17.2): the primary and the dialog it opens are both "New Pod". Pods also
-  // hides its primary while the empty state offers the one New Pod (#2979).
-  assert.match(podsView, /<PageHeader\s+title=\{podsDestination\.name\}\s+description=\{podsDestination\.description\}\s+primary=\{empty \? undefined : \{ label: "New Pod", onClick: onNewPod \}\}\s+\/>/);
-  assert.match(readFileSync(new URL("./components/NewPodDialog.tsx", import.meta.url), "utf8"),
-    /<Modal\s+title="New Pod"/);
-  assert.doesNotMatch(app, /topbar-create|NewPodHeaderButton/, "the top bar holds no create action");
-  // One `.btn.primary` with a `+` icon; on a phone it is the quiet `+` icon button alone, and its
-  // label stays in the accessibility tree (clipped, never display: none) so the name still matches.
-  assert.match(pageHeader, /className=\{phone \? "icon-btn page-primary" : "btn primary page-primary"\}[\s\S]*?<PlusIcon \/>\s*<span className="page-primary-label">\{primary\.label\}<\/span>/);
-  assert.match(css, /@media \(max-width: 760px\)[\s\S]*?\.page-primary-label \{[^}]*clip-path: inset\(50%\)/);
-  assert.doesNotMatch(css, /\.page-primary-label \{[^}]*display: none/);
 });
 
 test("keyboard reachability does not depend on optional viewport metadata alone", () => {

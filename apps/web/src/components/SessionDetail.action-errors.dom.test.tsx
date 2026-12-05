@@ -79,7 +79,7 @@ function sessionView(overrides: Partial<SessionView>): SessionView {
   return {
     id: `action-errors-${fixtureSequence}`, runnerId: runner.runnerId, workspaceId: null, workspaceName: null,
     projectId: null, agentId: "codex", agentName: "Codex", title: "Action Errors Fixture", status: "idle",
-    column: "review", runId: null, useWorktree: true, worktreePath: "/repos/demo/wt",
+    column: "review", useWorktree: true, worktreePath: "/repos/demo/wt",
     archived: false, createdAt: 1, updatedAt: 1, lastEventAt: null, messageCount: 0,
     eventEpoch: 0, preview: null, pendingApproval: null, driver: "codex-app-server",
     model: "gpt-5.6-sol", effort: "high", permissionMode: null, tokensIn: 0, tokensOut: 0,
@@ -186,14 +186,14 @@ async function mount(current: SessionView, { client: overrides = {}, events, exp
   await act(async () => render());
   await act(async () => socket.push({
     type: "snapshot",
-    capabilities: { sessionSubscriptions: false, boundedDelivery: false, paginatedSessionHistory: false, projects: true },
+    capabilities: { sessionSubscriptionsV2: false, boundedDelivery: false, paginatedSessionHistory: false, projects: true },
     // The machine's agent reports what the session's own capabilities say, as a live runner does.
     runners: [current.agentCapabilities
       ? { ...runner, agents: runner.agents.map((agent) => ({
         ...agent, capabilities: current.agentCapabilities as RunnerView["agents"][number]["capabilities"],
       })) }
       : runner],
-    boxes: [], projects: [], sessions: [current], runs: [], pods: [],
+    boxes: [], projects: [], sessions: [current]
   }));
   await flush();
   const slot = () => container.querySelector(".session-notice-slot") as HTMLElement | null;
@@ -677,3 +677,45 @@ test("a session opened from its preview restores an expanded panel for a failure
     await fixture.unmount();
   }
 });
+
+for (const state of ["rejected", "uncertain"] as const) {
+test(`${state} slash command receipts can be dismissed and stay dismissed after reopening`, async () => {
+  const command = {
+    invocationId: "reload-rejected", submissionId: "reload-submission", sessionId: `dismiss-command-${state}`,
+    providerCommandId: "reload-skills", catalogRevision: "old-catalog", commandName: "reload-skills",
+    argumentText: "", executionMode: "passthrough" as const, state,
+    revision: 1, createdAt: 1, updatedAt: 1, code: "COMMAND_CATALOG_STALE" as const,
+    error: "The provider command catalog changed.",
+  };
+  const current = sessionView({ id: command.sessionId, commandInvocations: [command] });
+  let fixture = await mount(current);
+  try {
+    assert.ok(fixture.container.querySelector('[data-testid="provider-command-reload-submission"]'));
+    assert.ok(fixture.container.querySelector(
+      '[data-testid="provider-command-reload-submission"] .tl-receipt-buttons button:not(:disabled)',
+    ), "the offscreen failure jump can find the dismissal action to focus");
+    await fixture.click("Dismiss Command Message");
+    assertNoDomNode(fixture.container.querySelector('[data-testid="provider-command-reload-submission"]'));
+    assert.doesNotMatch(fixture.container.textContent ?? "", /Message Not Sent/);
+  } finally { await fixture.unmount(); }
+  fixture = await mount(current);
+  try {
+    assertNoDomNode(fixture.container.querySelector('[data-testid="provider-command-reload-submission"]'));
+  } finally { await fixture.unmount(); }
+  // A new attempt at the same command still needs attention.
+  fixture = await mount({ ...current, commandInvocations: [command, {
+    ...command, invocationId: "reload-second", submissionId: "reload-second-submission",
+  }] });
+  try {
+    assert.ok(fixture.container.querySelector('[data-testid="provider-command-reload-second-submission"]'));
+    assertNoDomNode(fixture.container.querySelector('[data-testid="provider-command-reload-submission"]'));
+  } finally { await fixture.unmount(); }
+  if (state === "uncertain") {
+    fixture = await mount({ ...current, commandInvocations: [{ ...command, state: "rejected", revision: 2 }] });
+    try {
+      assert.ok(fixture.container.querySelector('[data-testid="provider-command-reload-submission"]'),
+        "a definitive rejection after uncertainty is new information");
+    } finally { await fixture.unmount(); }
+  }
+});
+}

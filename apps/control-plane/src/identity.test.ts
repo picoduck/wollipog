@@ -7,9 +7,11 @@ import {
   orchestratorSelfWorktreeAuthorizationError,
   agentDelegationAuthorizationError,
   boundedTargetId,
+  forkInheritedLocationSwitchError,
   forkProjectAssignment,
   forkSnapshotIdentityError,
   mutationAuthorizationError,
+  isOrganizationAdministrationRoute,
   providerForkCleanupTarget,
   providerForkNeedsCleanup,
   providerForkSnapshotIdError,
@@ -18,6 +20,26 @@ import {
   type AgentPrincipal,
   type HumanPrincipal,
 } from "./identity.js";
+
+test("temporary branch publication credentials are confined to their exact member, including Orchestrators (#4535)", () => {
+  for (const orchestrator of [false, true]) {
+    const principal: AgentPrincipal = { kind: "agent", actorId: "member", credentialSessionId: "member", orchestrator,
+      organizationId: "org_1", delegatedScope: { organizationId: "org_1", owner: { kind: "user", userId: "usr_1" } } };
+    assert.equal(agentCredentialSessionTargetError("/api/sessions/:id/temporary-branches", principal, "member"), null);
+    assert.notEqual(agentCredentialSessionTargetError("/api/sessions/:id/temporary-branches", principal, "sibling", true), null);
+    assert.notEqual(agentCredentialSessionTargetError("/api/sessions/:id/temporary-branches", { ...principal, credentialSessionId: undefined }, "member"), null);
+  }
+});
+
+test("Assistant administration belongs to the authenticated organization with exact route boundaries", () => {
+  for (const route of ["/api/assistant-connections", "/api/assistant-connections/:id/configure", "/api/assistant-connections/:id/rotate", "/api/assistant-connections/:id/revoke", "/api/assistant-connections/:id/activity"]) {
+    assert.equal(isOrganizationAdministrationRoute(route), true);
+    assert.equal(mutationAuthorizationError("POST", route, human("owner")), null);
+    assert.match(mutationAuthorizationError("POST", route, human("viewer"))!, /read-only/);
+  }
+  assert.equal(isOrganizationAdministrationRoute("/api/assistant-connections-foreign"), false);
+  assert.equal(isOrganizationAdministrationRoute("/api/automations"), false);
+});
 
 function human(role: HumanPrincipal["role"]): HumanPrincipal {
   return {
@@ -49,13 +71,13 @@ test("organization roles centrally gate mutations while reads remain available",
 });
 
 test("agent mutations pass only after the separate agent-control route allowlist authenticates them", () => {
-  assert.equal(mutationAuthorizationError("POST", "/api/workflows", {
+  assert.equal(mutationAuthorizationError("PUT", "/api/governance/policies/:policyId", {
     kind: "agent",
     actorId: "s_agent",
     organizationId: "org_1",
     delegatedScope: { organizationId: "org_1", owner: { kind: "organization", organizationId: "org_1" } },
   }), null);
-  assert.match(mutationAuthorizationError("POST", "/api/workflows", null)!, /authentication/);
+  assert.match(mutationAuthorizationError("PUT", "/api/governance/policies/:policyId", null)!, /authentication/);
   assert.equal(mutationAuthorizationError("POST", "/hooks/v1/example", null), null);
 });
 
@@ -80,8 +102,8 @@ test("a user- or team-scoped agent session cannot mutate organization-global res
   };
   assert.equal(agentDelegationAuthorizationError("/api/compatibility", userAgent), null);
   assert.equal(agentDelegationAuthorizationError("/api/sessions/s_1/prompt", userAgent), null);
-  assert.match(agentDelegationAuthorizationError("/api/workflows", userAgent)!, /organization-wide/);
-  assert.equal(agentDelegationAuthorizationError("/api/workflows", {
+  assert.match(agentDelegationAuthorizationError("/api/governance/policies/:policyId", userAgent)!, /organization-wide/);
+  assert.equal(agentDelegationAuthorizationError("/api/governance/policies/:policyId", {
     ...userAgent,
     delegatedScope: { organizationId: "org_1", owner: { kind: "organization", organizationId: "org_1" } },
   }), null);
@@ -226,6 +248,15 @@ test("a runner cannot change a fork's agent, driver, or workspace identity", () 
       workspacePath: "/repos/other",
     },
   )!, /different agent or workspace identity/);
+});
+
+test("a fork reporting a Location switch in progress took its source's and is refused; a failed one is only shown", () => {
+  const view = { repository: "acme/docs", workspaceId: "docs", locationName: "Docs", at: 1 };
+  assert.match(forkInheritedLocationSwitchError({ locationSwitch: { ...view, state: "pending" } })!,
+    /carrying its source's approved Location switch; update the runner/);
+  assert.equal(forkInheritedLocationSwitchError({ locationSwitch: { ...view, state: "failed", reason: "refused" } }), null);
+  assert.equal(forkInheritedLocationSwitchError({ locationSwitch: null }), null);
+  assert.equal(forkInheritedLocationSwitchError({}), null);
 });
 
 test("provider fork timeouts require cleanup even before the runner confirms creation", () => {

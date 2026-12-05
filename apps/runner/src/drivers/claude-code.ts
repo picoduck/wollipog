@@ -19,11 +19,12 @@
 
 import { ClaudeUsageAccounting, claudeRestoresUsage, claudeUsageCheckpoint } from "./claude-usage-accounting.js";
 import { parseClaudeInitCatalog } from "../discovery/claude-slash-catalog.js";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { claudeFailureCategory, type ProviderFailureCategory } from "./provider-failure.js";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { BACKGROUND_HANDOFF_WAIT_MAX_MS, fullControlAutomaticResponseText, type AgentQuestion, type FullControlAutomaticResponse, type PlanEntry, type PromptImage, type SessionConfig } from "@wollipog/protocol";
+import { ASSISTANT_MCP_SERVER_NAME, BACKGROUND_HANDOFF_WAIT_MAX_MS, fullControlAutomaticResponseText, type AgentQuestion, type FullControlAutomaticResponse, type PlanEntry, type PromptImage, type SessionConfig } from "@wollipog/protocol";
+import { assistantTranscriptReceiptKey } from "./assistant-tool-result.js";
 import { approvalScopeContext } from "../approval-scope.js";
 import { campaignOperationEvidence } from "../campaign-operation-evidence.js";
 import { BoundedNdjsonBuffer } from "../bounded-ndjson.js";
@@ -75,6 +76,10 @@ import { readCompatibleEnv, type Environment } from "../env-compat.js";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 type Json = any;
+
+// Hash only the literal GitHub commands that the control plane can correlate to an approval.
+// Command output and unrelated arguments never enter the refusal evidence.
+const APPROVED_FORGE_COMMAND = /^(?:gh pr merge https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/[1-9][0-9]* --squash --match-head-commit [a-f0-9]{40}|git push origin --delete [\w./+@-]+|gh api (?:-X|--method) DELETE (?:repos\/[\w.-]+\/[\w.-]+\/git\/refs\/heads\/[\w./+@-]+|'repos\/[\w.-]+\/[\w.-]+\/git\/refs\/heads\/[^'\r\n]+'))$/u;
 
 export const CLAUDE_PERSISTENT_FLAG = "WOLLIPOG_CLAUDE_PERSISTENT";
 export const CLAUDE_PERSISTENT_IDLE_MS = "WOLLIPOG_CLAUDE_PERSISTENT_IDLE_MS";
@@ -573,6 +578,8 @@ export class ClaudeCodeDriver implements Driver {
   /** Tasks this driver ended (#1778). Their task files never get a completion marker, so a receipt
    * read would otherwise report them as unfinished again. */
   private readonly endedBackgroundTaskIds = new Set<string>();
+  /** Terminal reports received before an Agent launch result supplies the missing tool-use id. */
+  private readonly unaliasedAgentTerminals = new Map<string, DriverBackgroundTerminalJob>();
   /** Tasks the runner asked Claude to stop (#1780), by task id. The provider's own `killed` or
    * `stopped` report for one of them is the proof that it ended. */
   private readonly stoppingBackgroundTasks = new Map<string, PendingBackgroundTaskStop>();
@@ -674,6 +681,7 @@ export class ClaudeCodeDriver implements Driver {
   private launchedRoutineControlChannelMode: string | null = null;
   /** requestId -> the tool input to echo back on allow (stdio control protocol). */
   private readonly pendingApprovals = new Map<string, Json>();
+  private readonly assistantToolCalls = new Set<string>();
   private readonly pendingAttentionOwners = new Map<string, { owner: string; question: boolean }>();
   /** Claude's message_start id scoped by parent Task. Entries close on message_stop/result, so
    * provider block identity never becomes transcript-lifetime state. */
@@ -715,7 +723,7 @@ export class ClaudeCodeDriver implements Driver {
     private readonly cb: DriverCallbacks,
     deps: Partial<ClaudeDriverDeps> = {},
   ) {
-    this.processes = new ProviderProcessLedger({ cgroup: opts.reviewWriterCgroup });
+    this.processes = new ProviderProcessLedger({ cgroup: opts.reviewWriterCgroup, processOwnership: opts.processOwnership });
     this.usageAccounting = new ClaudeUsageAccounting(claudeRestoresUsage(opts.agentVersion), opts.claudeUsageCheckpoint,
       opts.claudeLiveUsage, opts.claudeRepublicationInterrupted === true);
     this.cwd = opts.cwd;
@@ -1233,6 +1241,7 @@ export class ClaudeCodeDriver implements Driver {
     this.turnAnonymousShownOverflow = false;
     this.turnErrorText = null;
     this.turnFailureCategory = null;
+    this.unaliasedAgentTerminals.clear();
   }
 
   async steer({ submissionId, text, images = [], deadlineAt, onLateAccepted }: DriverSteerInput): Promise<DriverSteerResult> {
@@ -1970,7 +1979,7 @@ export class ClaudeCodeDriver implements Driver {
           undefined,
           true,
           true,
-          undefined,
+          msg.task_type === "local_agent" ? "agent" : undefined,
           this.activeProviderTurnId(),
         );
       } else if (msg.subtype === "task_updated" && taskId) {
@@ -2014,12 +2023,14 @@ export class ClaudeCodeDriver implements Driver {
         const stopTarget = taskStopTarget(name, input);
         if (stopTarget) this.modelTaskStops.set(block.id, { taskId: stopTarget, turnId: this.activeProviderTurnId() });
         if (!isBackgroundCapableLaunch(name, input)) continue;
-        // Replayed Monitor launches must not replace their provider identity or revive expiry.
-        if (name === "Monitor") {
+        const launchType = backgroundLaunchType(name);
+        // A Monitor or Agent start can arrive before its tool-use frame. Keep the real id
+        // and terminal-evidence requirement when the frame arrives or is replayed.
+        if (launchType === "monitor" || launchType === "agent") {
           if (this.endedBackgroundTaskIds.has(`tool:${block.id}`)) continue;
           const known = [...this.pendingBackgroundTasks.values()].find(task => task.toolUseId === block.id);
           if (known) {
-            this.recordPendingTask(known.id, block.id, undefined, undefined, true, "monitor");
+            this.recordPendingTask(known.id, block.id, undefined, undefined, true, launchType);
             continue;
           }
         }
@@ -2031,7 +2042,7 @@ export class ClaudeCodeDriver implements Driver {
           undefined,
           false,
           true,
-          backgroundLaunchType(name),
+          launchType,
           this.activeProviderTurnId(),
         );
       }
@@ -2057,7 +2068,10 @@ export class ClaudeCodeDriver implements Driver {
           this.recordPendingTask(monitorTaskId, block.tool_use_id, undefined, true, true, "monitor");
           continue;
         }
-        this.reconcileBackgroundToolResult(block.tool_use_id, block.content, block.is_error === true);
+        this.reconcileBackgroundToolResult(
+          block.tool_use_id, block.content, block.is_error === true,
+          blocks.length === 1 ? msg.tool_use_result : undefined,
+        );
       }
     }
   }
@@ -2091,10 +2105,12 @@ export class ClaudeCodeDriver implements Driver {
     // its trailing `stopped` notification, or an async-launch tool result that trails a stop made
     // while the task was being launched.
     if (this.endedBackgroundTaskIds.has(id)) return;
+    this.unaliasedAgentTerminals.delete(id);
     const fallback = toolUseId
       ? [...this.pendingBackgroundTasks.values()].find((task) => task.toolUseId === toolUseId)
       : undefined;
     const existing = this.pendingBackgroundTasks.get(id);
+    const launchTurnId = existing?.parentPersistentTurnId ?? fallback?.parentPersistentTurnId ?? parentPersistentTurnId;
     const task: PendingBackgroundTask = {
       id,
       startedAt: existing?.startedAt ?? fallback?.startedAt ?? this.deps.now(),
@@ -2103,16 +2119,15 @@ export class ClaudeCodeDriver implements Driver {
       ...(outputFile ? { outputFile } : existing?.outputFile ? { outputFile: existing.outputFile } :
         fallback?.outputFile ? { outputFile: fallback.outputFile } : {}),
       launchType: launchType ?? existing?.launchType ?? fallback?.launchType ?? "unknown",
-      ...((parentPersistentTurnId ?? existing?.parentPersistentTurnId ?? fallback?.parentPersistentTurnId) != null
-        ? { parentPersistentTurnId: parentPersistentTurnId ?? existing?.parentPersistentTurnId ?? fallback?.parentPersistentTurnId }
-        : {}),
+      ...(launchTurnId != null ? { parentPersistentTurnId: launchTurnId } : {}),
       ...((requiresTerminalEvidence ?? existing?.requiresTerminalEvidence ?? fallback?.requiresTerminalEvidence) != null
         ? { requiresTerminalEvidence: requiresTerminalEvidence ?? existing?.requiresTerminalEvidence ?? fallback?.requiresTerminalEvidence }
         : {}),
     };
     const newlyObserved = observed && this.unverifiedBackgroundTaskIds.delete(id);
     if (fallback && fallback.id !== id) this.pendingBackgroundTasks.delete(fallback.id);
-    const changed = newlyObserved || !existing || existing.toolUseId !== task.toolUseId || existing.outputFile !== task.outputFile;
+    const changed = newlyObserved || !existing || existing.toolUseId !== task.toolUseId ||
+      existing.outputFile !== task.outputFile || existing.launchType !== task.launchType;
     if (!observed) this.unverifiedBackgroundTaskIds.add(id);
     this.pendingBackgroundTasks.set(id, task);
     if (changed || (fallback != null && fallback.id !== id)) this.pendingWorkChanged();
@@ -2206,7 +2221,29 @@ export class ClaudeCodeDriver implements Driver {
     this.endedBackgroundTaskIds.add(id);
   }
 
-  private reconcileBackgroundToolResult(toolUseId: string, content: Json, isError: boolean): void {
+  private reconcileBackgroundToolResult(toolUseId: string, content: Json, isError: boolean, providerResult: Json): void {
+    const provisional = [...this.pendingBackgroundTasks.values()].find((task) => task.toolUseId === toolUseId);
+    if (provisional?.launchType === "agent" && !isError) {
+      // Claude sends the Agent launch receipt beside the model-facing prose. Only a result
+      // correlated to one known Agent/Task call can supply this job's identity.
+      const launch = structuredToolResult(providerResult);
+      const id = firstString(launch, ["agentId", "taskId"]);
+      if (id && (launch?.status === "async_launched" || launch?.status === "remote_launched")) {
+        const terminal = this.unaliasedAgentTerminals.get(id);
+        if (terminal && provisional.id === `tool:${toolUseId}` && terminal.terminalAt >= provisional.startedAt) {
+          // Publish the alias with the existing terminal receipt so the durable ledger can
+          // replace the placeholder without registering a new running job.
+          this.unaliasedAgentTerminals.delete(id);
+          this.pendingBackgroundTasks.delete(provisional.id);
+          this.pendingWorkChanged([{ ...terminal, toolUseId, launchType: "agent" }]);
+        } else if (this.endedBackgroundTaskIds.has(id)) {
+          this.completePendingTask(provisional.id, toolUseId);
+        } else {
+          this.recordPendingTask(id, toolUseId, firstString(launch, ["outputFile"]), true, true, "agent");
+        }
+        return;
+      }
+    }
     const result = structuredToolResult(content);
     const status = typeof result?.status === "string" ? result.status.toLowerCase() : null;
     const taskId = firstString(result, ["taskId", "task_id", "backgroundTaskId"]);
@@ -2216,7 +2253,6 @@ export class ClaudeCodeDriver implements Driver {
       this.recordPendingTask(taskId, toolUseId, outputFile, true);
       return;
     }
-    const provisional = [...this.pendingBackgroundTasks.values()].find((task) => task.toolUseId === toolUseId);
     if (isError || status === "completed" || status === "failed" || status === "killed" ||
         provisional?.requiresTerminalEvidence !== true) {
       this.completePendingTask(
@@ -2266,6 +2302,15 @@ export class ClaudeCodeDriver implements Driver {
   }
 
   private pendingWorkChanged(terminalJobs: DriverBackgroundTerminalJob[] = []): void {
+    if (this.activeProviderTurnId() !== undefined && terminalJobs.length > 0 &&
+        [...this.pendingBackgroundTasks.values()].some(task =>
+          task.launchType === "agent" && task.id === `tool:${task.toolUseId}`)) {
+      for (const job of terminalJobs) {
+        if (!job.toolUseId && (job.launchType === "agent" || job.launchType === "unknown")) {
+          this.unaliasedAgentTerminals.set(job.id, job);
+        }
+      }
+    }
     this.clearIdleTimer();
     if (this.pendingBackgroundTasks.size === 0) {
       this.pendingCeilingReached = false;
@@ -3432,6 +3477,9 @@ export class ClaudeCodeDriver implements Driver {
         for (const b of blocks) {
           if (b?.type !== "tool_use") continue;
           const name: string = b.name ?? "tool";
+          if (name.startsWith(`mcp__${ASSISTANT_MCP_SERVER_NAME}__`) && typeof b.id === "string") {
+            this.assistantToolCalls.add(b.id);
+          }
           const input = b.input as Record<string, Json> | undefined;
           if (name === "TodoWrite" && Array.isArray(input?.todos)) {
             const entries: PlanEntry[] = (input!.todos as Json[]).map((t) => ({
@@ -3493,11 +3541,15 @@ export class ClaudeCodeDriver implements Driver {
             }
             this.pendingAttentionOwners.delete(requestId);
           }
+          const text = contentToText(b.content);
+          const receiptKey = this.assistantToolCalls.delete(b.tool_use_id) && !b.is_error
+            ? assistantTranscriptReceiptKey(text) : undefined;
           this.cb.onEvent({
             kind: "tool_call_update",
             toolCallId: b.tool_use_id ?? "tool",
             status: b.is_error ? "failed" : "completed",
-            text: truncate(contentToText(b.content), 400),
+            text: truncate(text, 400),
+            ...(receiptKey ? { assistantReceiptKey: receiptKey } : {}),
             ...pp,
           });
         }
@@ -3506,6 +3558,7 @@ export class ClaudeCodeDriver implements Driver {
 
       case "result": {
         this.streamingMessageIds.clear();
+        if (!parentId) this.assistantToolCalls.clear();
         // A request without `message_stop` was cut off; the result's totals are authoritative.
         if (!parentId) this.liveRequest = null;
         // A stop call never outlives its turn; one left without a tool result proves nothing later.
@@ -3559,6 +3612,24 @@ export class ClaudeCodeDriver implements Driver {
           // whether or not the turn then ended in an error.
           const denials = (msg as { permission_denials?: unknown }).permission_denials;
           this.lastPermissionDenials = Array.isArray(denials) ? denials.length : denials === undefined ? 0 : 1;
+        }
+        if (!parentId && !this.opts.review && Array.isArray(msg.permission_denials)) {
+          for (const denial of msg.permission_denials.slice(0, 64)) {
+            const toolCallId = denial?.tool_use_id;
+            const input = denial?.tool_input;
+            if (typeof toolCallId !== "string" || !/^[\w-]{1,128}$/u.test(toolCallId) || !input) continue;
+            const command = input.command;
+            if (denial.tool_name === "Bash" && typeof command === "string" && command.length <= 2048 &&
+                APPROVED_FORGE_COMMAND.test(command)) {
+              this.cb.onEvent({ kind: "tool_call_update", toolCallId, status: "failed",
+                providerForgeRefusal: { kind: "command", commandSha256: createHash("sha256").update(command).digest("hex") } });
+            } else if (denial.tool_name === "mcp__wollipog__execute_workflow_decision" &&
+                typeof input.occurrenceId === "string" && /^workflow_[\w-]{1,80}$/u.test(input.occurrenceId) &&
+                typeof input.resourceDigest === "string" && /^[a-f0-9]{64}$/u.test(input.resourceDigest)) {
+              this.cb.onEvent({ kind: "tool_call_update", toolCallId, status: "failed",
+                providerForgeRefusal: { kind: "managed", occurrenceId: input.occurrenceId, resourceDigest: input.resourceDigest } });
+            }
+          }
         }
         if (msg.is_error || msg.subtype === "error_during_execution") {
           if (!parentId) {

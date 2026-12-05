@@ -1,4 +1,5 @@
 import { ControlPlaneDb } from "../../control-plane/src/db.js";
+import { waitForLiveStackHealth } from "../src/e2e/live-stack-health.js";
 import { openMobileQuestion } from "./open-mobile-question.js";
 import { expect, test, type Page } from "@playwright/test";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -9,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import type { SessionEventsResponse, SessionView } from "@wollipog/protocol";
+import { ANTIGRAVITY_AGENT_ID, type SessionEventsResponse, type SessionView } from "@wollipog/protocol";
 import { readSessionEventHistory } from "../src/e2e/read-session-event-history.js";
 import {
   defaultLocalDeviceTokenPath,
@@ -25,6 +26,7 @@ const FAKE_CODEX = fileURLToPath(new URL(
   "../../runner/src/drivers/fixtures/fake-codex-app-server.mjs",
   import.meta.url,
 ));
+const FAKE_AGY = fileURLToPath(new URL("../../runner/src/fixtures/antigravity/fake-agy.mjs", import.meta.url));
 const RUNNER_ID = "agent-question-live-e2e-runner";
 const CONTROL_PLANE_TOKEN = "agent-question-live-e2e-control-plane-token";
 
@@ -80,20 +82,6 @@ async function stopChild(child: ChildProcess | null): Promise<void> {
     new Promise<void>((resolvePromise) => child.once("exit", () => resolvePromise())),
     delay(3_000),
   ]);
-}
-
-async function waitForHealth(baseUrl: string, child: ChildProcess, logs: () => string): Promise<void> {
-  for (let attempt = 0; attempt < 400; attempt += 1) {
-    if (child.exitCode !== null) throw new Error(`control plane exited early (${child.exitCode})\n${logs()}`);
-    try {
-      const response = await fetch(`${baseUrl}/healthz`);
-      if (response.ok) return;
-    } catch {
-      // The listener is not ready yet.
-    }
-    await delay(50);
-  }
-  throw new Error(`control plane did not become healthy\n${logs()}`);
 }
 
 async function fetchSession(stack: Pick<LiveStack, "httpBase" | "ownerToken" | "sessionId">): Promise<SessionView> {
@@ -170,7 +158,7 @@ async function expectQuestionControlsInsideCard(page: Page): Promise<void> {
 }
 
 async function startLiveStack(
-  provider: "claude" | "codex" = "claude",
+  provider: "claude" | "codex" | "antigravity" = "claude",
   codexScenario: "question" | "custom-question" | "dogfood-question" | "async-question" = "question",
   restartRecovery = false,
   asyncDelivery?: "accepted" | "rejected",
@@ -187,11 +175,17 @@ async function startLiveStack(
   const runnerHome = join(temp, "home");
   const runnerBin = join(temp, "bin");
   const configPath = join(temp, "runner.config.json");
-  const receiptPath = join(temp, "provider-receipt.json");
+  const receiptPath = join(temp, provider === "antigravity" ? "calls.jsonl" : "provider-receipt.json");
   const recoveryStatePath = join(temp, "provider-recovery-state.json");
+  const prompt = { antigravity: "Ask fixture question form", codex: "Ask the Codex release questions", claude: "Ask the release questions" }[provider];
   mkdirSync(workspaceDir, { recursive: true });
   mkdirSync(runnerHome, { recursive: true });
   mkdirSync(runnerBin, { recursive: true });
+  if (provider === "antigravity") {
+    const fakeAgyCommand = join(runnerBin, "agy");
+    writeFileSync(fakeAgyCommand, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(FAKE_AGY)} "$@"\n`, { mode: 0o755 });
+    writeFileSync(join(temp, "signed-in"), "fixture");
+  }
   if (provider === "codex") {
     mkdirSync(join(runnerHome, ".codex"), { recursive: true });
     writeFileSync(join(runnerHome, ".codex", "auth.json"), "{}");
@@ -210,6 +204,7 @@ async function startLiveStack(
 
   const ownerToken = loadOrCreateLocalDeviceToken(defaultLocalDeviceTokenPath(databasePath));
 
+  const startupSecrets = [ownerToken, CONTROL_PLANE_TOKEN];
   let controlPlaneOutput = "";
   let runnerOutput = "";
   let controlPlane: ChildProcess | null = null;
@@ -247,6 +242,7 @@ async function startLiveStack(
     XDG_STATE_HOME: join(runnerHome, ".local", "state"),
     PATH: `${runnerBin}${process.platform === "win32" ? ";" : ":"}${process.env.PATH ?? ""}`,
     XDG_CACHE_HOME: join(runnerHome, ".cache"),
+    ...(provider === "antigravity" ? { FAKE_AGY_STATE: temp, DBUS_SESSION_BUS_ADDRESS: "", XDG_RUNTIME_DIR: "" } : {}),
     ...(journalFault ? { WOLLIPOG_TEST_JOURNAL_FAULT_MARKER: receiptPath + ".journal-fault" } : {}),
   });
   const spawnRunner = () => {
@@ -263,6 +259,7 @@ async function startLiveStack(
     return child;
   };
   const logs = () => `=== CONTROL PLANE ===\n${controlPlaneOutput}\n=== RUNNER ===\n${runnerOutput}`;
+  const startupOutput = () => ({ controlPlane: controlPlaneOutput, runner: runnerOutput });
   const stop = async () => {
     await stopChild(runner);
     await stopChild(controlPlane);
@@ -271,7 +268,7 @@ async function startLiveStack(
 
   try {
     const initialControlPlane = spawnControlPlane();
-    await waitForHealth(httpBase, initialControlPlane, logs);
+    await waitForLiveStackHealth(httpBase, initialControlPlane, startupOutput, { phase: "initial startup", secrets: startupSecrets, repoRoot: REPO_ROOT });
     const credentialResponse = await fetch(`${httpBase}/api/runner-credentials`, {
       method: "POST",
       headers: { authorization: `Bearer ${ownerToken}`, "content-type": "application/json" },
@@ -281,6 +278,7 @@ async function startLiveStack(
       throw new Error(`runner credential creation failed: ${credentialResponse.status}\n${logs()}`);
     }
     const runnerToken = ((await credentialResponse.json()) as { token: string }).token;
+    startupSecrets.push(runnerToken);
 
     const agent = provider === "codex"
       ? {
@@ -318,7 +316,8 @@ async function startLiveStack(
       token: runnerToken,
       dataDir: runnerDataDir,
       workspaces: [{ id: "repo", name: "Repo", path: workspaceDir }],
-      agents: [agent],
+      // Let the runner discover agy and apply the same compatibility profile as a real session.
+      agents: provider === "antigravity" ? [] : [agent],
     }));
 
     const initialRunner = spawnRunner();
@@ -333,10 +332,10 @@ async function startLiveStack(
         body: JSON.stringify({
           runnerId: RUNNER_ID,
           workspaceId: "repo",
-          agentId: provider === "codex" ? "codex-question" : "claude-question",
-          prompt: provider === "codex" ? "Ask the Codex release questions" : "Ask the release questions",
+          agentId: provider === "antigravity" ? ANTIGRAVITY_AGENT_ID : agent.id,
+          prompt,
           useWorktree: false,
-          config: { permissionMode: provider === "codex" ? "on-request" : "default" },
+          config: { permissionMode: { antigravity: "auto", codex: "on-request", claude: "default" }[provider] },
         }),
       });
       if (created.status === 201) {
@@ -356,7 +355,7 @@ async function startLiveStack(
       await stopChild(controlPlane);
       controlPlane = null;
       const restartedControlPlane = spawnControlPlane();
-      await waitForHealth(httpBase, restartedControlPlane, logs);
+      await waitForLiveStackHealth(httpBase, restartedControlPlane, startupOutput, { phase: "restart", secrets: startupSecrets, repoRoot: REPO_ROOT });
       const restartedRunner = restartRunner ? spawnRunner() : runner!;
       let lastSession: SessionView | null = null;
       for (let attempt = 0; attempt < 100; attempt += 1) {
@@ -405,7 +404,7 @@ async function startLiveStack(
       }
       await delay(100);
     }
-    throw new Error(`${provider === "codex" ? "Codex" : "Claude"} question never reached the control plane` +
+    throw new Error(`${provider} question never reached the control plane` +
       `${awaitIdle ? " with the session idle" : ""}\n` +
       `session: ${JSON.stringify(lastSession)}\nevents: ${JSON.stringify(await fetchEvents(stack).catch(String))}\n${logs()}`);
   } catch (error) {
@@ -413,6 +412,49 @@ async function startLiveStack(
     throw error;
   }
 }
+
+test("Antigravity form questions cross the live stack and resume the same turn", async ({ page }) => {
+  test.skip(process.platform !== "linux" && process.platform !== "darwin", "Antigravity runner setup requires Linux or macOS");
+  test.setTimeout(120_000);
+  const stack = await startLiveStack("antigravity");
+  try {
+    await expect.poll(() => fetchSession(stack)).toMatchObject({
+      status: "input_required", pendingApproval: { kind: "question" },
+    });
+    expect((await fetchEvents(stack)).events.map(({ payload }) => payload)).toContainEqual(expect.objectContaining({
+      kind: "question_request", requestSource: "provider_elicitation",
+    }));
+    const fragment = new URLSearchParams({ origin: stack.httpBase, token: stack.ownerToken, sessionId: stack.sessionId });
+    await page.addInitScript(() => localStorage.setItem("wollipog.question-response-style", "interactive"));
+    await page.goto(`/agent-questions-live-e2e.html#${fragment}`);
+    const card = page.getByRole("region", { name: "Agent Questions" });
+    await page.locator(".request-dock").waitFor();
+    await openMobileQuestion(page);
+    await card.getByRole("radio", { name: "Blue", exact: true }).click();
+    await card.getByRole("button", { name: "Next", exact: true }).click();
+    await card.getByRole("textbox").fill("Purple is also fine");
+    await card.getByRole("button", { name: "Next", exact: true }).click();
+    await card.getByRole("checkbox", { name: "Gold", exact: true }).click();
+    await card.getByRole("checkbox", { name: "Silver", exact: true }).click();
+    await card.getByRole("button", { name: "Submit Answers", exact: true }).click();
+
+    await expect(page.getByText("Question Answered", { exact: true })).toBeVisible();
+    await expect(card).toHaveCount(0);
+    await expect.poll(async () => {
+      const session = await fetchSession(stack);
+      return [session.status, session.pendingApproval];
+    }).toEqual(["idle", null]);
+    await expect.poll(async () => (await fetchSession(stack)).preview).toContain("Question answers received by Antigravity.");
+    const records = (await readFile(stack.receiptPath, "utf8")).trim().split("\n")
+      .map((line) => JSON.parse(line) as { method: string; result?: unknown });
+    expect(records.filter(({ method }) => method === "session/prompt")).toHaveLength(1);
+    expect(records.find(({ method }) => method === "elicitation_response")?.result).toEqual({
+      action: "accept", content: { q1: "2", q1_other: "Purple is also fine", q2: ["G", "S"] },
+    });
+  } finally {
+    await stack.stop();
+  }
+});
 
 for (const viewport of [
   { name: "desktop", width: 1280, height: 800 },
@@ -809,8 +851,8 @@ for (const viewport of [
           await expect(page.getByRole("region", { name: "Agent Questions" })).toHaveCount(0);
           await expect(page.locator(".composer-input")).toBeVisible();
           if (delivery !== "accepted") {
-            await expect(page.locator(".queue-row")).toHaveCount(1);
-            await expect(page.locator(".queue-row")).toContainText("Answer: Patch");
+            await expect(page.locator(".composer-queue .queue-row")).toHaveCount(1);
+            await expect(page.locator(".composer-queue .queue-row")).toContainText("Answer: Patch");
             expect(existsSync(stack.receiptPath)).toBe(false);
           } else {
             expect(JSON.parse(await readFile(stack.receiptPath, "utf8"))).toMatchObject({ delivery: "steer", answer: "Patch" });
@@ -824,7 +866,7 @@ for (const viewport of [
             await stack.restart(false);
             await page.reload();
             await expect(answer).toHaveCount(0);
-            await expect(page.locator(".queue-row")).toHaveCount(1);
+            await expect(page.locator(".composer-queue .queue-row")).toHaveCount(1);
             writeFileSync(stack.receiptPath + ".release", "release");
             await expect.poll(async () => existsSync(stack.receiptPath)).toBe(true);
             expect(JSON.parse(await readFile(stack.receiptPath, "utf8"))).toMatchObject({ delivery: "queue", answer: "Patch" });
@@ -1100,8 +1142,8 @@ for (const viewport of [
         await expect(card
           .locator("xpath=ancestor::*[contains(concat(' ', normalize-space(@class), ' '), ' request-dock ')][1]"))
           .toHaveCount(1);
-        await expect(page.getByLabel("Queued Messages").locator(".queue-row")).toHaveCount(queuedMessages.length);
-        await expect(page.getByLabel("Queued Messages").locator(".queue-text")).toHaveText(queuedMessages);
+        await expect(page.locator(".composer-box").getByRole("region", { name: "Queued Messages" }).locator(".queue-row")).toHaveCount(queuedMessages.length);
+        await expect(page.locator(".composer-box").getByRole("region", { name: "Queued Messages" }).locator(".queue-text")).toHaveText(queuedMessages);
         await expectQuestionControlsInsideCard(page);
         await expect(card.getByText("Should I squash-merge pull request #342 now?", { exact: false })).toBeVisible();
         await expect(card.locator(".question-step-note")).toContainText("Question 1 of 2");

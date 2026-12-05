@@ -14,7 +14,8 @@
     "rootDir": "../.."
   },
   "include": [
-    "src"
+    "src",
+    "test-support"
   ],
   "exclude": [
     "src/auth.test.ts",
@@ -54,8 +55,6 @@
     "src/usage-routes.test.ts",
     "src/web-dist.test.ts",
     "src/wire-compat.test.ts",
-    "src/workflow-action-reconciliation-route.integration.test.ts",
-    "src/workflow-graphs.test.ts",
-    "src/workflow-persistence.test.ts"
+    "src/workflow-action-reconciliation-route.integration.test.ts"
   ]
 }

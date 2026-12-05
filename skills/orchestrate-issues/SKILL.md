@@ -20,7 +20,7 @@ If the current session is restricted by the Orchestrator permission preset and c
 ## Inputs and Setup
 
 - `count`: any positive integer, the number of initial issues to select. Infer it from the request; if omitted, use 5 and state that assumption. An explicit issue list replaces priority selection and determines the count.
-- `concurrency`: optional ceiling, independent of count. Default to the smallest of count, the policy's `maximumConcurrentChildren`, and available live-child capacity. Queue excess issues; never raise platform limits to fit the count.
+- `concurrency`: optional ceiling, independent of count. Choose a dispatch target within the request, issue count, policy's `maximumConcurrentChildren`, any campaign budget concurrency limit, and available live-child capacity. Queue excess issues. See [Choose Dispatch Concurrency](#choose-dispatch-concurrency).
 - Child harness, model, and effort come from the campaign's Wollipog Orchestrator policy (`childHarness`, `childModel`, `childEffort` in `get_campaign.behavior`); this skill has no defaults of its own. Each value is either fixed or Automatic (`null`). See [Resolve Child Model and Effort](#resolve-child-model-and-effort).
 - Reviewers retain the model specified by the repository's review workflow.
 - Optional user-specified cost, time, total-issue, or follow-up-depth limits. Preserve inherited guardrails. Do not invent budget values or an arbitrary successful stopping round.
@@ -28,6 +28,14 @@ If the current session is restricted by the Orchestrator permission preset and c
 Read `using-wollipog`, the repository instructions, and any issue workflow, review, and issue-reporting skills or policies the repository or user provides. Only `using-wollipog` is required; when the repository defines no issue workflow, children follow its contribution guidelines and the gates in this skill. Children must have the same skills available in their execution environment. Resolve skill paths from that environment's catalog; do not assume this machine's home paths exist elsewhere. Read the repository's issue-reporting policy before preparing publication payloads.
 
 Discover the current runner, repository/workspace, available worker harnesses and model/effort capabilities, child capacity, and supported session tools. Select a harness advertising the chosen model; do not assume every model belongs to Codex. Inspect the current session and live child list before creating anything. Use only allowed Orchestrator operations; project writes and implementation belong in children. Keep the campaign ledger in persistent session artifacts or permitted scratch, never in the primary checkout. Summarize its latest state in conversation before yielding or compaction.
+
+### Choose Dispatch Concurrency
+
+For subscription-limited accounts, start below the policy maximum when there is room, for example
+with two or three children. Use one if the cap is two, or if dependencies or overlap leave only one
+issue ready. Increase the dispatch target within the existing limits only while merges are flowing
+and usage and reviewer capacity can support more work. Keep the target low when work queues up at
+review or merge. Adjust how many slots you fill without changing any caps or settings.
 
 ### Resolve Child Model and Effort
 
@@ -72,13 +80,17 @@ server-established authority permitted by repository policy. Custom preserves ex
 requirements. A changed policy must pass its own explicitly authorized contribution workflow.
 Under Full Control, which launches with no form or question, the root makes this record visible
 after launch in one first report before its first child; the reference says what it names. The
-report asks nothing and waits for nobody.
+report asks nothing and waits for nobody. When the budget is unlimited or accounting is unpriced,
+include the [campaign usage disclosure](../using-wollipog/references/campaign-authority.md#first-report)
+in that report. In Custom, put the disclosure in the first selection or status report before dispatch.
 
-Carry forward the user's actual campaign authorization and repository rules. Routine claims, isolated worktrees, testing, pushing, opening PRs, and required reviews need no repeated permission. Existing rules may still require per-PR merge authorization, UI evidence review, remote-branch deletion authorization, and approval of each exact sanitized issue payload. Do not silently convert a request for this workflow into a waiver of those gates.
+Carry forward the user's actual campaign authorization and repository rules. Routine claims, isolated worktrees, testing, pushing, opening PRs, and required reviews need no repeated permission. Repository rules, installed third-party skills and Human Required rules retain their approval requirements. Do not silently convert a request for this workflow into a waiver of those gates.
 
 Read the authoritative current campaign state and server-derived policy with `get_campaign` before dispatch and again before resolving a workflow decision; do not rely on a prompt copy when the server state is available. For typed action decisions such as `pr_merge`, `merged_branch_deletion`, `follow_up_issue_publication`, `ui_evidence_approval`, and `review_round_extension`, the child must use `request_workflow_decision`, `get_workflow_decision`, and `consume_workflow_decision` for the exact occurrence immediately before the matching action. The parent must not create or consume a child's gate on its behalf. Discover pending occurrences with `list_descendant_requests` and resolve only a currently Orchestrator-owned exact occurrence with `resolve_descendant_workflow_decision`. A child's clarification or design choice uses `implementation_question` with `kind: "question"` (protocol v332): a normal question with suggested options and free text, never a consumable action approval. Answer an owned occurrence with `resolve_descendant_workflow_decision`, putting free text in `childMessage`, optionally with `selectedOptionId`; `outcome: "approve"` delivers an answer, not authority. Legacy implementation requests without `kind` retain their fixed-choice approval behavior. Use `answer_descendant_question` and `resolve_descendant_approval` only for applicable non-workflow requests; they never substitute for a typed workflow gate. An ordinary prompt, a stale approval, or Parent Control availability is not authorization for a typed gate.
 
-When you own a `ui_evidence_approval` decision with several images, prefer `prepare_descendant_ui_evidence_review`. It hands every image to a managed reviewer Session with a fresh context, so the images never enter your own conversation. Write its brief from the child's stated claims and the issue's UI acceptance criteria. While the reviewer works, end your turn or wait on its session instead of polling, then read the verdict with `get_descendant_ui_evidence_review`. Approve only with the exact `delegatedImageReview` reference it returns, listing every evidence id in `evidenceReviewed`. On a deny recommendation, deny with a `childMessage` that names the observed defects. Keep `review_descendant_ui_evidence` for a decision with one image, or for a targeted look at one image when the verdict leaves something unclear. Where the reviewer path is unavailable, it refuses with the reason; review directly instead. A reviewer is a campaign child like any other: verify its report and include it in cleanup.
+When you own a `ui_evidence_approval` decision with several images, prefer `prepare_descendant_ui_evidence_review`. It hands every image to a managed reviewer Session with a fresh context, so the images never enter your own conversation. Write its brief from the child's stated claims and the issue's UI acceptance criteria. While the reviewer works, end your turn or wait on its session instead of polling, then read the verdict with `get_descendant_ui_evidence_review`. Approve only with the exact `delegatedImageReview` reference it returns, listing every evidence id in `evidenceReviewed`. On a deny recommendation, deny with a `childMessage` that names the observed defects. Keep `review_descendant_ui_evidence` for a decision with one image, or for a targeted look at one image when the verdict leaves something unclear. Where the reviewer path is unavailable, it refuses with the reason; review directly instead. Wollipog automatically stops and archives the reviewer after its review is consumed or ended; do not verify its report or archive it yourself. Live reviews still block campaign completion. Unconfirmed retirement appears as pending cleanup, and its cost and review record remain available.
+
+Whoever reviews UI evidence, you or a reviewer, check more than the child's tidy screenshot. Require a stress state (many items, long text) for anything that can grow, and a capture of every existing view the change adds content to, at desktop and narrow widths. Deny evidence that shows sideways scrolling, a primary action out of view, or new content crowding out a view's existing primary content. Deny evidence that leaves those states unshown.
 
 Before approving a child's `pr_merge`, GitHub or GitLab, read what it closes: the decision's `closingReferenceCheck` lists every issue the forge would close on merge, and the server created the decision only because they match the snapshot's `intendedClosures`. Approve a closure only when the campaign means that merge to close the issue; deny with a child message otherwise, so the child rewords the reference as "Refs #N". Where the check is absent (the child's runner predates it: v242 for GitHub, v295 for GitLab), run `wollipog pr closures <pr-or-mr-url> --json` yourself before approving. GitLab closes more than GitHub: "closing" and "implements" count, and one keyword closes every reference in a list. Closing keywords bypass a typed `issue_closure` gate, so where the campaign closes issues through that route, a child's merge should normally close none.
 
@@ -86,10 +98,76 @@ Never change campaign control settings, approve a human-owned request, impersona
 
 For unattended campaigns, explain up front which gates still need the user. A user may explicitly delegate eligible decisions for a campaign, subject to higher-priority and platform restrictions; record the exact scope and exceptions. Do not modify standing policies as part of execution.
 
+## UI Evidence Rubric
+
+Before dispatching UI work, write one versioned rubric in the root's supplementary campaign
+notes so it survives turn changes. Set it before the first capture and copy the current text
+verbatim into every UI child assignment and every brief for a reviewer evaluating that UI
+evidence. Use the repository's requirements and the issue's acceptance criteria to set the
+values. Mark criteria that do not apply to a surface.
+
+- List the viewports by width, height and orientation, the surfaces and states to capture,
+  and the stress cases above.
+- Specify minimum interactive target sizes and gaps, minimum numeral size and contrast ratio,
+  and which elements each measurement covers.
+- Define how to count, place and space invitation rings and a demonstration hand where present.
+  State the fill and centring expectations for the content within its available area and how to
+  measure them.
+- Include these standard exemptions in every reviewer brief as part of the rubric. A demo
+  hand may touch the control it invites. The contrast threshold for enabled controls does not
+  apply to disabled controls. A button's normal outline does not count as an extra invitation
+  ring. Picture-only cells without an action are exempt from tap-target sizing.
+- Set a convention for measured claims in evidence IDs. Identify the surface, viewport and
+  state, then name each claimed measurement with its value and unit, for example
+  `picker-360x640-dense-target44csspx-gap8csspx`. Give the measurement method in the brief,
+  including whether sizes come from layout measurements or image pixels.
+
+Children raise any conflict between the rubric and the task's constraints at claim time through
+an `implementation_question` with `kind: "question"`. Settle the conflict before capture. When a
+criterion changes, record the new version, what changed and why in the campaign notes, and give
+affected children the updated text before their next capture. Apply the change going forward. If
+a denial reverses an earlier pass, name the item, its earlier pass and the reason for the
+reversal explicitly in the denial.
+
+### Evidence Rounds
+
+Set a per-pull-request evidence round limit in the rubric (default three). Count each submitted
+set for review, including preliminary sets staged in a worktree. Track the round and the
+rubric version used for each pull request in the campaign notes. Review from the child's stated
+claims, the issue's UI acceptance criteria and the verbatim rubric. At the limit, stop the
+routine re-file loop. Consolidate all remaining disagreements, the rubric clauses at issue and
+the choice to settle into one question to the child, or one typed Owner Question when the owner
+kept the decision. Record the resolution and the agreed remaining captures before asking for
+another capture. Keep the gate pending or deny it if the disagreement is unresolved.
+
+Have the child submit only changed images as new captures and mark the rest unchanged. When a
+successor approval covers the full set, refer to unchanged items with their existing evidence
+IDs, artifact IDs and digests so the server can reuse exact-byte receipts. In direct review on
+supported peers, inspect only the items for which the server needs fresh delivery. Reuse requires
+the same controlling Orchestrator, reviewer Session, child Session, artifact, verified SHA-256
+and policy revision, with an acknowledged, unexpired receipt. For revision feedback that does not
+require a denial, give the child the defects while the decision is pending so a successor can
+supersede it and reuse eligible receipts. If you deny, the next round needs fresh review for items
+whose only receipts came from the denied round, even when their bytes did not change. Explicitly
+revoked or mismatched receipts also require fresh review. Older peers use per-occurrence review,
+and video has its own rules. A delegated review can reuse the original approving verdict for an
+identical set and brief with eligible receipts. A changed set or brief needs a fresh delegated
+review.
+
+Have children reserve room under their session's artifact count and byte limits for the final
+required set. When the remaining allowance is less than about one review round, or another upload
+would eat into that reserve, stage preliminary captures privately in the child's worktree with a
+manifest of evidence IDs, relative paths and SHA-256 checksums. Use staged captures for local
+checks and for preliminary feedback only where the reviewer already has authorized access. Keep
+the files out of commits and attach only the final passing set through the normal evidence route,
+checking that the returned digests match the staged files. Staging cannot supply exact-byte
+delivery receipts or a verdict for a typed approval. If the final set cannot be attached and
+reviewed through an authorized route, report the evidence gate as blocked.
+
 ## Select and Schedule
 
 1. Read the repository's priority conventions and enough paginated open-issue data to identify the highest priorities. Inspect candidate bodies, acceptance criteria, assignments, linked PRs, and dependencies. Use explicit priority first, then severity/user impact and dependency-unblocking value; break remaining ties by age and issue number. Label inferred priorities as judgments.
-2. Publish a concise selection table with issue links, priority rationale, dependencies, and planned order. Record skipped claimed or blocked issues and reasons. If fewer than `count` eligible issues exist, report the shortfall rather than invent work. A specifically requested contested issue requires direction; for open-ended selection, choose the next eligible issue and disclose the substitution.
+2. Publish a concise selection table with issue links, priority rationale, dependencies, and planned order. State the chosen campaign concurrency and why in the table. Record skipped claimed or blocked issues and reasons. If fewer than `count` eligible issues exist, report the shortfall rather than invent work. A specifically requested contested issue requires direction; for open-ended selection, choose the next eligible issue and disclose the substitution.
 3. Check active sessions, claims, worktrees, and overlapping open PRs. Assignment to the same GitHub account is not proof that this campaign owns an issue. Let exactly one child claim each issue after rechecking ownership immediately before work.
 4. Schedule independent issues concurrently within the available cap. Preserve high-priority selection even when overlapping files require serial execution. Do not duplicate claims or skip a selected blocker merely to fill slots. Start dependents after their prerequisites land unless a deliberate stack is justified.
 
@@ -123,6 +201,38 @@ Continue safe work in other children while one child waits at a human-owned gate
 `idle`, `completed`, and a successful enqueue are not issue completion. Independently verify the PR is merged into its intended base, the acceptance criteria are delivered, tracker updates are present, and cleanup is accounted for. If a slice leaves acceptance criteria incomplete, schedule the remaining work under that issue; do not hide it as optional follow-up work. Keep the exact review, check, and authorization snapshot rules from the repository's issue workflow.
 
 For failures, inspect evidence and resume from the last verified step. Retry transient provider failures with backoff; stop repeating identical non-transient failures and report the specific blocker. Do not replace children while their ownership or mutation outcome is uncertain. A guardrail or required decision pauses affected work; it is not success or a reason to archive unfinished sessions.
+
+### Report and Bound Usage
+
+Include a usage summary in the root's status after each confirmed merge, after every three
+actionable continuations without a merge, and in the final report. Read `get_campaign` for current
+limits and budget accounting, and the work ledger (`get_campaign_work_items`) for campaign totals
+and attempt costs grouped by child session. Include finished items and prior attempts. Show
+campaign cost, cost per child, coordination cost when reported, and the main observed drivers
+since the last summary. Distinguish estimates from settled usage and unpriced or unavailable
+amounts from zero. For subscription accounts, label any API-equivalent estimates and report
+provider quota usage only when the provider supplies it.
+
+Watch for repeated evidence re-captures, reviewer sessions, and review rounds beyond the initial
+cap. Use the UI evidence guidance above to keep re-captures focused. Check the evidence or review
+brief for completeness before starting a reviewer session. Adjudicate findings together, use a
+delta review after material changes, and stop at an upvote on the current head. Extra rounds need
+the existing exact extension decision and a concrete unresolved blocker. Preserve mandatory
+evidence coverage and review gates.
+
+### Respond to a Provider Usage Limit
+
+If the provider reports a usage limit for the root or any child, stop dispatching new or replacement
+work as soon as you can act. Record the dispatch hold in the ledger so it survives continuations.
+Report the affected work, the provider's reason, and its reset time with time zone if supplied.
+If the provider gives no reset time, say it is unknown. Ask the owner a typed question about whether
+to pause the campaign or resume dispatch once the limit clears. In Custom, use the harness's
+structured question tool. In Full Control, use
+[`request_owner_decision` with `kind: "question"`](../using-wollipog/references/campaign-authority.md#decisions-the-owner-kept)
+because ordinary root questions are dismissed. If the typed route is unavailable, record a handoff
+with the reason and next action. Keep dispatch stopped pending the owner's direction and available
+provider capacity. An answer grants no new authority. Never switch accounts or change caps to
+recover from the limit.
 
 ## Review and Execute Follow-Ups
 
@@ -190,8 +300,10 @@ carries `proofGaps`: each gap names its work item and pull requests and an `acti
 can (verify the child with `verify_campaign_child`, record the delivery pull request in the item's
 reported stage, or wait for a named open pull request to merge or close) and request the closure
 again: a request that passes the proof is Orchestrator-owned and supersedes the person's. An open
-pull request that GitHub still cross-references keeps blocking even after its mention is edited
-out. Leave a `person_decides` gap to the person, and never ask a person to approve a closure you
+pull request that closes the issue or belongs to the campaign keeps blocking until it merges or
+closes. On protocol 360+, a bare mention by an outside PR is not a gap; unreadable closing references
+or campaign history count it as related. Older runners retain the conservative mention and timeline
+rule. Leave a `person_decides` gap to the person, and never ask a person to approve a closure you
 could make Orchestrator-owned yourself.
 
 An issue delivered across repositories is proven by every work item that tracks it, wherever each
@@ -202,9 +314,12 @@ campaign's boundary never counts (`pull_request_outside_repository`).
 
 An in-scope epic needs no fixed-by plan: when its completed closure has no other proof, the server
 has the runner read its members on the forge (sub-issues and the member checklist) and proves it
-from them. Every member must be in scope and closed as completed, and every dispatched work item
-of the epic must still be delivered; a placeholder item that was never dispatched neither blocks
-the closure nor, once the epic closes this way, the campaign's completion. A gap names each member
+from them. Every member must be in scope and closed as completed. The epic's own delivery work must
+still be delivered. With tracking history on the control plane, server-derived epic tracking items may have ended tracking
+attempts, but no open attempts, delivered attempts, verifications, deliveries, PRs or recorded
+delivery-stage activity. Titles do not qualify items, and incomplete migrated history retains the
+ordinary proof. These items neither block the closure nor, once the epic closes this way, the
+campaign's completion or Campaign Status counts. A gap names each member
 that is open (close it through its own closure request first), closed another way, outside scope
 or unreadable. This needs runner protocol 278 on GitHub; elsewhere the epic's closure stays with
 the person. It never applies to a not-planned closure or to an issue with a fixed-by plan.
@@ -217,8 +332,13 @@ wollipog decision get <occurrence-id> --json
 wollipog issue-closure execute <occurrence-id> --digest <resource-digest> --json
 ```
 
-Approval expires 30 minutes after resolution. Changed issue evidence, policy, or included child
-work requires renewed review, as does a child moving into or out of the included set.
+An approved closure does not expire on age alone. Payload, scope, policy revision, authority,
+issue-bound child work and freshly read forge evidence must still match; refusals name changed
+bindings. On protocol 360+, a bound child moving to unrelated recorded work preserves unchanged
+issue work. New issue-bound children or unconsumed decisions still invalidate it; incomplete history
+retains strict binding. Human-owned closures stay human-owned. Mid-turn approvals use the durable
+steering lane at a safe tool boundary, falling back to the queued continuation on rejection;
+uncertain delivery is never replayed. Older runners keep queued delivery.
 Never substitute a shell command or generic approval, and never
 approve a human-owned request. A root may resolve an eligible Full Control occurrence only from
 its server-recorded standing authorization; the server rechecks it when the root resolves. Under
@@ -226,6 +346,13 @@ Full Control nobody sees the root's own questions: the server dismisses them una
 the root to decide with these typed tools. When the root genuinely needs its owner's input on a
 design choice, clarification or preference, it asks an Owner Question with `request_owner_decision`
 and `kind: "question"`: the owner answers in their own words and the root keeps working meanwhile.
+A root's question to its owner, whatever the topic, always uses that Owner Question route, never
+only prose. Never end a turn with a blocker needing the owner without a typed request or a recorded
+handoff with the reason and next action. Decide what is yours, including Orchestrator-owned
+implementation questions and whether to accept, reject or defer a follow-up. Human handoffs on a
+settled Full Control campaign create one Campaign Handoffs status update in the Inbox. The update
+includes external handoffs when there is a human handoff. The owner can acknowledge the notice,
+and the work items stay recorded in Campaign Status.
 Reserve Owner Approvals (`kind: "approval"`, or a typed decision handed over with
 `hand_workflow_decision_to_owner`) for exact actions the owner kept. Read `issueClosureResult`: `closed` and `already_closed`
 are verified outcomes. `refused` wrote nothing and used up the approval: its `refusal.reason` and
@@ -263,7 +390,7 @@ its scope; the server reads nothing from it. The campaign starts with an empty s
 nothing until your initial proposal is admitted, so proposing it is your first campaign action, after
 `get_campaign` and the preflight report. Send the issues as `additions` with `proposal`: for each
 issue its `origin`, `owner_named` when its number is in the owner's message or `orchestrator_chosen`,
-and a one-line `rationale`; `requestedCount`, the number the owner asked for or `null`;
+and a one-line `rationale`; `requestedCount`, the number the owner asked for, `"all"` when they asked for all/every matching issue, or `null`;
 `constraints`, each checkable limit you read ("open", "UI only", "skip anything labeled security");
 and `withheldOperations`, operations the message rules out ("fix but don't merge" withholds
 `pr_merge`). A proposal may add issues in any of the campaign's repositories. A bare `#12` means the
@@ -295,8 +422,17 @@ the question and issue: revise and propose again, since the same issues with ano
 the same answer. When it is uncertain or fails, the proposal becomes the owner's one approval, asked
 as an Owner Question with your proposal and rationale; proposing the same issues again returns that
 same request, and an answer in the owner's own words declines it and reaches you as a prompt. A
-stated count must be one the message writes, your chosen issues stay within it (3 when none is
-stated), and later additions take the same route within the admitted count.
+stated count must be one the message writes. `"all"` requires all/every in that exact message and
+the check confirming it means every matching issue; it uses the explicit Maximum Issues, otherwise
+the derived ceiling of at most 100. More matches than that ceiling need the owner's approval.
+Your chosen issues stay within the count (3 when none is stated), and later additions take the
+same route within the numeric ceiling recorded on admission.
+For the initial proposal, a literal issue range of at most 100 members (hyphen, en dash, em dash,
+`..`, "to", "through" or "thru") spends no choice slots: the server normalizes its members to `owner_named` even if you
+propose interiors as `orchestrator_chosen`. Both endpoints must be written together for the same
+repository; a bare last endpoint inherits the first one's repository. Every proposed range member
+still needs the per-issue intent check, or one owner approval if the check cannot decide. Never
+include withheld or context-only members. Explicit Maximum Issues and every other floor still apply.
 
 A Custom campaign's first message gets the same propose-then-check treatment, with the authority it
 always had and no new person step. When the first message writes an issue number, `create_session`
@@ -367,12 +503,17 @@ resolving. Duplicate/sanitation and lineage checks repeat before one-shot consum
 published issue back and record it on that recommendation before proposing its scope addition.
 Missing issue-boundary authority never turns ledger acceptance or ordinary prose into a grant.
 One relatedness refusal is not a precedent for deferring other follow-ups. Record and adjudicate
-each independently. Include a specific GitHub Actions job URL (`/actions/runs/RUN/job/JOB`) and
+each independently. A relatedness refusal on one follow-up is not a reason to stop repairing a
+campaign pull request's own failing CI within its authorized scope. Include a specific GitHub
+Actions job URL (`/actions/runs/RUN/job/JOB`) and
 its check's exact forge name in the sanitized title or body: supporting servers verify the job's
 failed check in a merge group or required check against the origin work item's recorded PR and
 owned head, and compare the payload against the forge-read name. Only that verified link skips
 the relatedness model; all other floors remain. This proves the named failure, not causality;
 accept/adjudicate and exact-payload publication review remain the semantic gate.
+With runner protocol 378, a failed non-required job also qualifies when a required check in the
+same pull request run at the owned head failed; admission records both check runs. Passing or
+pending required checks do not qualify.
 Unverifiable links and older runners retain the ordinary relatedness check.
 Record a follow-up with the repository it belongs to, which may differ from its origin's: in a
 boundary repository it is reviewed under the same floors, with its duplicate search in that
@@ -380,3 +521,13 @@ repository and lineage naming both, and it joins the scope as one repository-qua
 with its follow-up lineage. Outside the boundary it is a person's
 (`target_outside_boundary`): for a repository of the campaign's Project, request its addition with
 `request_campaign_repository_addition` naming the follow-up, and publish only after the addition.
+
+
+### Personal Instructions in Full Control
+
+For the authenticated, campaign-scoped personal-rule Owner Approval alternative (v364), follow
+[Personal Instructions in Full Control](../using-wollipog/references/campaign-authority.md#personal-instructions-in-full-control).
+Never infer authorship from a path. Repository rules, installed skills, Human Required rules,
+Custom and unverifiable sources retain their human gates. The root first reports every exact
+rule set aside, its source/quote, categories and approval occurrence; report later confirmations
+before relying on them. Each action still requires its own exact typed approval and consumption.

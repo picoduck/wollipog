@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { projectBackgroundRetryExhaustionForUi } from "./background-retry-exhaustion-compatibility.js";
 import { projectCampaignStatusForUi } from "./campaign-status-compatibility.js";
 /**
@@ -11,7 +12,7 @@ import { projectCampaignStatusForUi } from "./campaign-status-compatibility.js";
  */
 
 import { MAX_SKILL_REPORT_REQUESTS, SKILL_REPORT_REQUEST_LIFETIME_MS, runnerSupportsProtocol, PROJECT_MEMORY_MIN_PROTOCOL, SESSION_SUMMARY_UI_PROTOCOL, isTerminal, isTerminalDurableDeliveryState,
-  MAX_UI_SUBSCRIPTION_UPDATES_PER_WINDOW, UI_SUBSCRIPTION_RATE_WINDOW_MS } from "@wollipog/protocol";
+  MAX_UI_SUBSCRIPTION_UPDATES_PER_WINDOW, SESSION_UPSERT_BACKGROUND_REUSE_UI_PROTOCOL, UI_SUBSCRIPTION_RATE_WINDOW_MS } from "@wollipog/protocol";
 import type {
   ControlPlaneToRunner,
   ControlPlaneToUi,
@@ -32,6 +33,7 @@ import type {
   ListSessionFilesResultMessage,
   LogoutAgentResultMessage,
   SwitchSessionProviderAccountResultMessage,
+  AssistantHarnessReadinessResult,
   SessionRoleResultMessage,
   InspectProviderAuthenticationResultMessage,
   SelectProviderAuthenticationAccountResultMessage,
@@ -52,9 +54,6 @@ import type {
   SkillAdoptionRecoveryResultMessage,
   SkillDriftResultMessage,
   SkillKeptAsideResultMessage,
-  PodContextEntry,
-  RunView,
-  PodView,
   ProjectView,
   PolicyHookDecisionRecordedMessage,
   ProviderLoginResultMessage,
@@ -74,8 +73,10 @@ import type {
   SessionReminderWakeReason,
   SessionView,
   UiSnapshotMessage,
+  UiSessionUpsertMessage,
   SubscriptionUsageRefreshResultMessage,
   SteerSessionResultMessage,
+  AssistantThread,
 } from "@wollipog/protocol";
 import type { ControlPlaneDb } from "./db.js";
 import type { AuthPrincipal } from "./identity.js";
@@ -275,6 +276,37 @@ interface OutboundFrame {
   data: string;
   bytes: number;
   coalesceKey?: string;
+  sessionUpsert?: SessionUpsertIdentity;
+  removedSessionId?: string;
+}
+
+interface SessionUpsertIdentity {
+  id: string;
+  digest: string;
+  inventoryDigest?: string;
+}
+
+const MAX_SENT_SESSION_UPSERTS = 1024;
+
+function frameDigest(data: string): string {
+  return createHash("sha256").update(data).digest("base64url");
+}
+
+function prepareSessionUpsert(message: UiSessionUpsertMessage, reuseInventory: boolean) {
+  const { id } = message.session;
+  let full: string | undefined;
+  const fullData = () => full ??= JSON.stringify(message);
+  if (!reuseInventory) {
+    return { identity: { id, digest: frameDigest(fullData()) }, fullData };
+  }
+  const { backgroundJobs, backgroundJobsTruncated, backgroundDeliveries, ...session } = message.session;
+  const inventory = JSON.stringify({ backgroundJobs, backgroundJobsTruncated, backgroundDeliveries });
+  if (inventory === "{}") {
+    return { identity: { id, digest: frameDigest(fullData()) }, fullData };
+  }
+  const inventoryDigest = frameDigest(inventory);
+  const compactData = JSON.stringify({ ...message, session, reuseBackgroundInventory: true } satisfies UiSessionUpsertMessage);
+  return { identity: { id, inventoryDigest, digest: frameDigest(inventoryDigest + compactData) }, fullData, compactData };
 }
 
 /** Per-UI-client metadata: which paired device (if any) authenticated the socket, and how to
@@ -288,7 +320,6 @@ interface UiClientInfo {
   visibleRunnerIds?: Set<string>;
   visibleProjectIds?: Set<string>;
   subscribedSessionIds?: Set<string>;
-  subscribedPodIds?: Set<string>;
   close: (code?: number, reason?: string) => void;
   outbound?: OutboundFrame[];
   queuedBytes?: number;
@@ -310,6 +341,8 @@ interface UiClientInfo {
   /** The command-permission verdict and hold advice last sent for each session (#1843, #1875), so
    * a scope change can resend only the sessions whose verdict or advice it changed. */
   sentCommandPermissions?: Map<string, string>;
+  /** Only dispatched frames are inventory bases. A queued frame can still be coalesced away. */
+  sentSessionUpserts?: Map<string, SessionUpsertIdentity>;
   backgroundObservationWindowStartedAt?: number;
   backgroundObservationsInWindow?: number;
   /** This client's session access decisions, valid only at the database access revision they were
@@ -339,7 +372,7 @@ export interface HubOptions {
 }
 
 export type UiSubscriptionApplyResult =
-  | { ok: true; sessionIds: string[]; podIds: string[] }
+  | { ok: true; sessionIds: string[] }
   | { ok: false; reason: "client_missing" | "stale_revision" | "rate_limited" };
 
 /** Correlated runner replies the hub awaits (all carry `requestId`). A skills_state is only
@@ -365,6 +398,7 @@ export type RunnerRequestResult =
   | ListSessionFilesResultMessage
   | LogoutAgentResultMessage
   | SwitchSessionProviderAccountResultMessage
+  | AssistantHarnessReadinessResult
   | SessionRoleResultMessage
   | InspectProviderAuthenticationResultMessage
   | SelectProviderAuthenticationAccountResultMessage
@@ -394,12 +428,14 @@ export type RunnerRequestResult =
   | GithubMergePreflightResultMessage
   | GitLabMergeClosuresResultMessage
   | import("@wollipog/protocol").ForgeDecisionActionResultMessage
+  | import("@wollipog/protocol").CampaignCommandResultMessage
   | import("@wollipog/protocol").MergeClosureWatchResultMessage
   | WorkflowActionReconciliationResultMessage
   | import("@wollipog/protocol").CampaignIssueScopeResultMessage
   | GithubIssueClosureResultMessage
   | CampaignForgeObserveResultMessage
   | ProviderLoginResultMessage
+  | import("@wollipog/protocol").AntigravitySetupResultMessage
   | RemoveProviderAccountResultMessage
   | import("@wollipog/protocol").RemoveWorkspaceResultMessage
   | import("@wollipog/protocol").AdoptProviderProfileResultMessage
@@ -937,7 +973,7 @@ export class Hub {
     const snapshot: UiSnapshotMessage = {
       type: "snapshot",
       capabilities: {
-        sessionSubscriptions: true,
+        sessionSubscriptionsV2: true,
         boundedDelivery: true,
         paginatedSessionHistory: true,
         currentTurnOpening: true,
@@ -950,6 +986,8 @@ export class Hub {
         stopFailureRecovery: true,
         unarchiveAndRestart: true,
         sessionReminders: true,
+        ...(!info.principal || info.principal.kind === "human" && info.principal.role === "owner"
+          ? { assistantDecisionHistory: true, assistantCiRerunDecisions: true, assistantReleaseDecisions: true, assistantThreadHarnessChange: true } : {}),
         indefiniteSessionReminders: true,
         worktreeSetupConfig: true,
         renameProjectLocations: true,
@@ -962,8 +1000,6 @@ export class Hub {
       projects,
       reminders,
       worktreeSetupNoticeDismissals,
-      runs: globalAdmin ? this.db.listRuns() : [],
-      pods: globalAdmin ? this.db.listPods() : [],
     };
     return snapshot;
   }
@@ -1031,9 +1067,9 @@ export class Hub {
     info.visibleRunnerIds?.clear();
     info.visibleProjectIds?.clear();
     info.subscribedSessionIds?.clear();
-    info.subscribedPodIds?.clear();
     info.observedBackgroundDeliveryKeys?.clear();
     info.hiddenIndefiniteReminderSessionIds?.clear();
+    info.sentSessionUpserts?.clear();
   }
 
   /** Replace the high-volume live stream selection. Undefined means a pre-subscription dashboard
@@ -1043,7 +1079,6 @@ export class Hub {
     client: Socket,
     revision: number,
     sessionIds: readonly string[],
-    podIds: readonly string[],
     now = Date.now(),
   ): UiSubscriptionApplyResult {
     const info = this.uiClients.get(client);
@@ -1058,17 +1093,14 @@ export class Hub {
     const acceptedSessionIds = [...new Set(info.principal
       ? sessionIds.filter((sessionId) => this.db.canAccessSession(info.principal!, sessionId))
       : sessionIds)].filter((sessionId) => !info.hiddenIndefiniteReminderSessionIds?.has(sessionId)).sort();
-    const acceptedPodIds = [...new Set(info.principal && !this.isGlobalAdmin(info.principal) ? [] : podIds)].sort();
     info.subscribedSessionIds = new Set(acceptedSessionIds);
-    info.subscribedPodIds = new Set(acceptedPodIds);
     info.lastSubscriptionRevision = revision;
     this.safeSend(client, {
       type: "session_subscriptions_applied",
       revision,
       sessionIds: acceptedSessionIds,
-      podIds: acceptedPodIds,
     });
-    return { ok: true, sessionIds: acceptedSessionIds, podIds: acceptedPodIds };
+    return { ok: true, sessionIds: acceptedSessionIds };
   }
 
   /** Record receipt of a durable continuation projection by this authenticated dashboard. This
@@ -1367,7 +1399,13 @@ export class Hub {
     const now = Date.now();
     this.pruneSessionUpsertPacing(now);
     const pacing = this.sessionUpsertPacing.get(view.id);
-    if (pacing?.sent.transition === keys.transition && pacing.sent.streaming !== keys.streaming) {
+    if (pacing?.sent.transition === keys.transition) {
+      if (pacing.sent.streaming === keys.streaming) {
+        // The shared view is unchanged, but a viewer's permissions or attention may have moved.
+        // Compare the projected frames without resetting the streaming clock or its trailing send.
+        this.broadcastSessionUpsert(view);
+        return;
+      }
       if (pacing.timer) return;
       // Clamped, so a wall clock stepped backwards cannot hold a paced update past one interval.
       const wait = Math.min(pacing.sentAt + SESSION_STREAMING_UPSERT_INTERVAL_MS - now, SESSION_STREAMING_UPSERT_INTERVAL_MS);
@@ -1391,7 +1429,12 @@ export class Hub {
         return;
       }
       const view = this.withQueue(session);
-      this.sendSessionUpsert(view, sessionPacingKeys(view), Date.now());
+      const keys = sessionPacingKeys(view);
+      if (pacing.sent.transition === keys.transition && pacing.sent.streaming === keys.streaming) {
+        this.broadcastSessionUpsert(view);
+      } else {
+        this.sendSessionUpsert(view, keys, Date.now());
+      }
     } catch {
       // A timer has no caller to report to, and a throw here would end the process; the database
       // is closing at shutdown. Forgetting the entry sends the next change of this session at once.
@@ -1403,7 +1446,20 @@ export class Hub {
     // The newest view supersedes any pending flush, and re-insertion keeps send order for pruning.
     this.forgetSessionUpsertPacing(view.id);
     this.sessionUpsertPacing.set(view.id, { sent: keys, sentAt: now });
+    this.broadcastSessionUpsert(view);
+  }
+
+  private broadcastSessionUpsert(view: SessionView): void {
     this.broadcast({ type: "session_upsert", session: view });
+    if (view.role === "assistant") {
+      try { this.assistantSessionListener?.(view); } catch { /* A thread republish never blocks the session's own. */ }
+    }
+  }
+
+  private assistantSessionListener?: (view: SessionView) => void;
+  /** Called with each published view of an Assistant thread's session, so its thread follows. */
+  onAssistantSessionUpsert(listener: (view: SessionView) => void): void {
+    this.assistantSessionListener = listener;
   }
 
   private forgetSessionUpsertPacing(sessionId: string): void {
@@ -1589,6 +1645,10 @@ export class Hub {
     this.broadcast({ type: "session_reminder_removed", userId, sessionId });
   }
 
+  assistantThreadChanged(userId: string, thread: AssistantThread): void {
+    this.broadcast({ type: "assistant_thread_upsert", userId, thread });
+  }
+
   worktreeSetupNoticeDismissed(userId: string, projectId: string): void {
     this.broadcast({ type: "worktree_setup_notice_dismissed", userId, projectId });
   }
@@ -1646,26 +1706,6 @@ export class Hub {
     this.broadcast({ type: "session_events_reset", sessionId, events, eventEpoch });
   }
 
-  runChanged(run: RunView): void {
-    this.broadcast({ type: "run_upsert", run });
-  }
-
-  runRemoved(runId: string): void {
-    this.broadcast({ type: "run_removed", runId });
-  }
-
-  podChanged(pod: PodView): void {
-    this.broadcast({ type: "pod_upsert", pod });
-  }
-
-  podRemoved(podId: string): void {
-    this.broadcast({ type: "pod_removed", podId });
-  }
-
-  podContextEntry(entry: PodContextEntry): void {
-    this.broadcast({ type: "pod_context_entry", entry });
-  }
-
   private isOrganizationAdmin(principal: AuthPrincipal): boolean {
     return principal.kind === "human" && (principal.role === "owner" || principal.role === "admin");
   }
@@ -1702,6 +1742,14 @@ export class Hub {
       return this.reminderPrincipalMatches(msg.userId, principal) &&
         (principal === undefined || this.db.canAccessProject(principal, msg.projectId));
     }
+    // A thread is its owner's conversation; even another owner of the organization never sees it.
+    if (msg.type === "assistant_thread_upsert") {
+      if (!this.reminderPrincipalMatches(msg.userId, principal)) return false;
+      const thread = this.db.assistantThreads.get(msg.thread.id);
+      return thread !== null && thread.owner_user_id === msg.userId && (principal === undefined
+        ? thread.organization_id === PERSONAL_ORGANIZATION_ID
+        : principal.kind === "human" && principal.role === "owner" && principal.organizationId === thread.organization_id);
+    }
     if (principal === undefined) return true;
     switch (msg.type) {
       case "runner_upsert":
@@ -1726,11 +1774,6 @@ export class Hub {
         return msg.sessionIds.every((sessionId) => this.clientCanAccessSession(principal, sessionId, info));
       case "box_upsert":
       case "box_removed":
-      case "run_upsert":
-      case "run_removed":
-      case "pod_upsert":
-      case "pod_removed":
-      case "pod_context_entry":
         return this.isGlobalAdmin(principal);
       case "snapshot":
       case "session_snapshot_page":
@@ -1754,8 +1797,6 @@ export class Hub {
         return info.subscribedSessionIds.has(msg.sessionId);
       case "shell_registry_reconciled":
         return msg.sessionIds.some((sessionId) => info.subscribedSessionIds!.has(sessionId));
-      case "pod_context_entry":
-        return info.subscribedPodIds?.has(msg.entry.podId) ?? false;
       default:
         return true;
     }
@@ -1765,20 +1806,32 @@ export class Hub {
     msg: ControlPlaneToUi,
     predicate?: (principal: AuthPrincipal | undefined, info: UiClientInfo) => boolean,
   ): void {
-    // Serialize ONCE per broadcast — stringifying per client made fan-out cost
-    // O(clients × payload) on the streamed-delta hot path.
     if (this.uiClients.size === 0) return;
-    const data = JSON.stringify(msg);
-    // Reuse a projected session only for the same principal and verdict: campaign request
-    // visibility and personal attention can differ even when command permissions match.
-    const sessionDataByPermissions = new Map<string, string>();
+    let data: string | undefined;
+    const preparedUpserts = new Map<string, ReturnType<typeof prepareSessionUpsert>>();
     for (const [client, info] of this.uiClients) {
       if (!this.isSubscribed(info, msg)) continue;
       if (!(predicate ? predicate(info.principal, info) : this.canReceive(info.principal, msg, info))) continue;
       const projectedMessages = this.compatibilityProjection(info, msg);
       for (const compatible of projectedMessages) {
         const projected = projectCampaignStatusForUi(projectBackgroundRetryExhaustionForUi(compatible, info.uiProtocolVersion), info.uiProtocolVersion);
-        let clientData = projected === msg ? data : JSON.stringify(projected);
+        if (projected.type === "session_upsert") {
+          const session = withSessionCommandPermissions(this.db, info.principal, projected.session);
+          const permissions = permissionsKey(session);
+          const reuseInventory = (info.uiProtocolVersion ?? 0) >= SESSION_UPSERT_BACKGROUND_REUSE_UI_PROTOCOL;
+          // Share serialization only for the same principal and verdict, since permissions,
+          // campaign visibility and personal attention can differ.
+          const key = JSON.stringify([info.principal, permissions, session.attention, reuseInventory]);
+          const shared = projected === msg ? preparedUpserts.get(key) : undefined;
+          const prepared = shared ?? prepareSessionUpsert({ ...projected, session }, reuseInventory);
+          if (projected === msg && !shared) preparedUpserts.set(key, prepared);
+          if (info.principal !== undefined) (info.sentCommandPermissions ??= new Map()).set(session.id, permissions);
+          info.visibleSessionIds?.add(session.id);
+          info.snapshotVisibilityChanges?.sessions.set(session.id, true);
+          this.sendSessionUpsertFrame(client, info, prepared);
+          continue;
+        }
+        let clientData = projected === msg ? (data ??= JSON.stringify(msg)) : JSON.stringify(projected);
         if (projected.type === "runner_upsert" && info.principal !== undefined) {
           const runner = this.db.listRunnersForPrincipal(info.principal)
             .find((item) => item.runnerId === projected.runner.runnerId);
@@ -1790,18 +1843,8 @@ export class Hub {
           if (!project) continue;
           clientData = JSON.stringify({ type: "project_upsert", project } satisfies ControlPlaneToUi);
         }
-        if (projected.type === "session_upsert" && info.principal !== undefined) {
-          const session = withSessionCommandPermissions(this.db, info.principal, projected.session);
-          const key = JSON.stringify(info.principal) + permissionsKey(session) + JSON.stringify(session.attention);
-          const shared = projected === msg ? sessionDataByPermissions.get(key) : undefined;
-          clientData = shared ?? JSON.stringify({ ...projected, session } satisfies ControlPlaneToUi);
-          if (projected === msg && shared === undefined) sessionDataByPermissions.set(key, clientData);
-          (info.sentCommandPermissions ??= new Map()).set(session.id, permissionsKey(session));
-        }
-        if (projected.type === "session_removed") info.sentCommandPermissions?.delete(projected.sessionId);
-        if (projected.type === "session_upsert") {
-          info.visibleSessionIds?.add(projected.session.id);
-          info.snapshotVisibilityChanges?.sessions.set(projected.session.id,true);
+        if (projected.type === "session_removed") {
+          info.sentCommandPermissions?.delete(projected.sessionId);
         }
         if (projected.type === "runner_upsert") {
           info.visibleRunnerIds?.add(projected.runner.runnerId);
@@ -1811,7 +1854,8 @@ export class Hub {
           info.visibleProjectIds?.add(projected.project.id);
           info.snapshotVisibilityChanges?.projects.set(projected.project.id,true);
         }
-        this.sendRaw(client, clientData, this.coalesceKey(projected));
+        this.sendRaw(client, clientData, this.coalesceKey(projected), undefined,
+          projected.type === "session_removed" ? projected.sessionId : undefined);
       }
     }
   }
@@ -1870,22 +1914,38 @@ export class Hub {
   }
 
   private safeSend(client: Socket, msg: ControlPlaneToUi): void {
-    const uiProtocolVersion = this.uiClients.get(client)?.uiProtocolVersion;
+    const info = this.uiClients.get(client);
+    if (!info) return;
+    const { uiProtocolVersion } = info;
     const projected = projectCampaignStatusForUi(projectBackgroundRetryExhaustionForUi(msg, uiProtocolVersion), uiProtocolVersion);
+    if (projected.type === "session_upsert") {
+      this.sendSessionUpsertFrame(client, info, prepareSessionUpsert(projected,
+        (uiProtocolVersion ?? 0) >= SESSION_UPSERT_BACKGROUND_REUSE_UI_PROTOCOL));
+      return;
+    }
     this.sendRaw(client, JSON.stringify(projected), this.coalesceKey(projected));
+  }
+
+  private sendSessionUpsertFrame(client: Socket, info: UiClientInfo, prepared: ReturnType<typeof prepareSessionUpsert>): void {
+    const { identity, compactData, fullData } = prepared;
+    const key = `session:${identity.id}`;
+    const removing = info.outbound?.some((frame) => frame.removedSessionId === identity.id);
+    const sent = removing ? undefined : info.sentSessionUpserts?.get(identity.id);
+    const queued = info.outbound?.find((frame) => frame.coalesceKey === key)?.sessionUpsert;
+    if (!removing && (queued ?? sent)?.digest === identity.digest) return;
+    const data = compactData && sent?.inventoryDigest === identity.inventoryDigest ? compactData : fullData();
+    this.sendRaw(client, data, key, identity);
   }
 
   private coalesceKey(msg: ControlPlaneToUi): string | undefined {
     switch (msg.type) {
       case "runner_upsert": return `runner:${msg.runner.runnerId}`;
       case "box_upsert": return `box:${msg.box.boxId}`;
-      case "session_upsert": return `session:${msg.session.id}`;
       case "session_reminder_upsert": return `reminder:${msg.reminder.sessionId}`;
       case "session_reminder_removed": return `reminder:${msg.sessionId}`;
       case "worktree_setup_notice_dismissed": return `worktree-setup-notice:${msg.projectId}`;
+      case "assistant_thread_upsert": return `assistant-thread:${msg.thread.id}`;
       case "project_upsert": return `project:${msg.project.id}`;
-      case "run_upsert": return `run:${msg.run.id}`;
-      case "pod_upsert": return `pod:${msg.pod.id}`;
       default: return undefined;
     }
   }
@@ -1899,10 +1959,11 @@ export class Hub {
     }
   }
 
-  private sendRaw(client: Socket, data: string, coalesceKey?: string): void {
+  private sendRaw(client: Socket, data: string, coalesceKey?: string, sessionUpsert?: SessionUpsertIdentity,
+    removedSessionId?: string): void {
     const info = this.uiClients.get(client);
     if (!info) return;
-    const frame: OutboundFrame = { data, bytes: Buffer.byteLength(data, "utf8"), ...(coalesceKey ? { coalesceKey } : {}) };
+    const frame: OutboundFrame = { data, bytes: Buffer.byteLength(data, "utf8"), coalesceKey, sessionUpsert, removedSessionId };
     const outbound = info.outbound ??= [];
     const queuedBytes = info.queuedBytes ?? 0;
     const replaceIndex = coalesceKey === undefined
@@ -1937,7 +1998,7 @@ export class Hub {
         info.snapshotAccessRevision = revision;
       }
     }
-    const frame = initial === undefined ? info.outbound?.shift() : { data: initial, bytes: Buffer.byteLength(initial) };
+    const frame: OutboundFrame | undefined = initial === undefined ? info.outbound?.shift() : { data: initial, bytes: Buffer.byteLength(initial) };
     if (!frame) return;
     if (initial !== undefined) {
       info.initialFrameIndex = (info.initialFrameIndex ?? 0)+1;
@@ -1949,6 +2010,14 @@ export class Hub {
     if ((client.bufferedAmount ?? 0)+frame.bytes > MAX_UI_BUFFERED_BYTES) {
       this.evictUiClient(client,info,1013,"client is too slow; reconnect for fresh state");
       return;
+    }
+    if (frame.removedSessionId) info.sentSessionUpserts?.delete(frame.removedSessionId);
+    if (frame.sessionUpsert) {
+      const upserts = info.sentSessionUpserts ??= new Map();
+      const { id } = frame.sessionUpsert;
+      upserts.delete(id);
+      upserts.set(id, frame.sessionUpsert);
+      if (upserts.size > MAX_SENT_SESSION_UPSERTS) upserts.delete(upserts.keys().next().value!);
     }
     info.sending = true;
     const complete = (error?: Error) => {

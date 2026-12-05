@@ -53,7 +53,6 @@ const session: SessionView = {
   title: "Destination Fixture",
   status: "idle",
   column: "review",
-  runId: null,
   useWorktree: false,
   worktreePath: null,
   archived: false,
@@ -77,7 +76,7 @@ const session: SessionView = {
 const snapshot: UiSnapshotMessage = {
   type: "snapshot",
   capabilities: {
-    sessionSubscriptions: false,
+    sessionSubscriptionsV2: false,
     boundedDelivery: false,
     paginatedSessionHistory: false,
     projects: true,
@@ -86,8 +85,6 @@ const snapshot: UiSnapshotMessage = {
   boxes: [],
   projects: [],
   sessions: [session],
-  runs: [],
-  pods: [],
 };
 
 class FakeSocket implements UiSocket {

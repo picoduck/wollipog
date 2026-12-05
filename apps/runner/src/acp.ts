@@ -6,12 +6,15 @@
  * See docs/ACP-NOTES.md for the exact wire shapes.
  */
 
+import { createHash, randomUUID } from "node:crypto";
+import { realpathSync } from "node:fs";
 import type {
   AuthenticateRequest,
   CloseSessionRequest,
   ContentBlock,
   CreateTerminalRequest,
   CreateTerminalResponse,
+  CreateElicitationResponse,
   KillTerminalRequest,
   LoadSessionRequest,
   LoadSessionResponse,
@@ -41,7 +44,13 @@ import type {
   McpServer,
   NewSessionRequest,
 } from "@agentclientprotocol/sdk";
-import type { AcpRuntimeCapabilities, AcpSessionContextConfig, AgentCapabilities, AgentContext, AgentSlashCommand, PermissionOption, PromptImage, SessionConfig, SessionEventPayload } from "@wollipog/protocol";
+import {
+  ANTIGRAVITY_AUTO_MODE,
+  ANTIGRAVITY_FULL_PERMISSIONS_MODE,
+  validateQuestionAnswers,
+  type AcpRuntimeCapabilities, type AcpSessionContextConfig, type AgentCapabilities, type AgentContext,
+  type AgentSlashCommand, type PermissionOption, type PromptImage, type SessionConfig, type SessionEventPayload,
+} from "@wollipog/protocol";
 import {
   acpInitializeRequest,
   negotiateAcpInitialize,
@@ -50,6 +59,7 @@ import {
 } from "./acp-contract.js";
 import type { RpcError } from "./jsonrpc.js";
 import { JsonRpcPeer } from "./jsonrpc.js";
+import { normalizeAcpFormElicitation } from "./form-elicitation.js";
 import { spawnAgent, killTree, provenProcessTreeExit, type AgentProcess, type SpawnIsolation } from "./spawn.js";
 import {
   acpSessionPresentation,
@@ -64,7 +74,25 @@ import {
   type SafeAcpModeState,
 } from "./acp-session-state.js";
 import { AcpFilesystemService, AcpTerminalService } from "./acp-client-services.js";
+import {
+  acpCompatibilityFailure,
+  acpClientFileWritesOffered,
+  acpLaunchRequestOptions,
+  acpRequestTimedOut,
+  antigravitySandboxSpawnDenied,
+  compatibleAcpInitializeRequest,
+  acpStderrMirrored,
+  compatibleAcpEnvironment,
+  compatibleAcpNegotiation,
+  resolveAcpLaunch,
+  type AcpCompatibility,
+} from "./acp-compatibility.js";
 import { materializeAcpMcpServers } from "./acp-session-context.js";
+import { AGENT_CONTROL_RELAY_KEY_ENV } from "./agent-control-relay.js";
+import { antigravityAppArmorFix, antigravityAppArmorRestrictsUserNamespaces } from "./antigravity-apparmor.js";
+import { antigravityWorktreeAutoAllows, ANTIGRAVITY_WORKTREE_AUTO_NOTICE } from "./antigravity-worktree-auto.js";
+import { AntigravityCommandCorrelation } from "./antigravity-command-correlation.js";
+import { antigravityPermissionContext } from "./antigravity-tool-operation.js";
 import {
   assertClaudeAgentAcpOrchestratorIdentity,
   orchestratorAcpSessionMeta,
@@ -81,9 +109,14 @@ export interface AcpEvents {
   onEvent: (payload: SessionEventPayload) => void;
   onStderr: (text: string) => void;
   onExit: (code: number | null) => void;
+  /** The ACP adapter emitted unsolicited turn activity after `session/prompt` returned
+   * (for example, a background-task completion wakeup in `agy acp`, #4905). */
+  onProviderInitiatedTurn?: (state: "started" | "settled", turnId: string) => void;
   onAuthStatus?: (status: "authenticated" | "unauthenticated") => void;
   onAcpCapabilities?: (capabilities: AcpRuntimeCapabilities) => void;
   onAcpSessionState?: (state: { capabilities: AgentCapabilities; config: SessionConfig }) => void;
+  /** The agent accepted the prompt that carried `conversationHandoff`. */
+  onConversationHandoffDelivered?: () => void;
   onAcpUsage?: (usage: { contextTokensUsed: number; contextWindow: number; costUsd?: number }) => void;
   onAcpSessionInfo?: (info: { title?: string | null; providerUpdatedAt?: string }) => void;
 }
@@ -91,7 +124,21 @@ export interface AcpEvents {
 interface AcpClientDeps {
   spawn: typeof spawnAgent;
   kill: typeof killTree;
+  /** The host command that would give agy its Auto Mode back (tests inject a host's answer). */
+  antigravityAppArmorFix: (executable: string | undefined) => string | undefined;
+  antigravityAppArmorRestrictsUserNamespaces: () => boolean;
+  /** Quiet settle window after non-message unsolicited ACP updates (tool completion, thought, plan)
+   * with no open tool calls or permissions (#4905). Bridges model TTFB latency. */
+  providerTurnSettleMs: number;
+  /** Shorter quiet settle window once an unsolicited ACP wakeup has streamed assistant text and
+   * has no open tool calls or permissions (#4905). */
+  providerTurnResponseSettleMs: number;
 }
+
+const DEFAULT_ACP_PROVIDER_TURN_SETTLE_MS = 8_000;
+const DEFAULT_ACP_PROVIDER_TURN_RESPONSE_SETTLE_MS = 2_000;
+const FULL_CONTROL_ANTIGRAVITY_MODE_ERROR =
+  "Full Control Google Antigravity sessions require Default mode or managed Worktree Auto.";
 
 export interface AcpListedSession {
   sessionId: string;
@@ -105,11 +152,24 @@ export class AcpClient {
   private readonly child: AgentProcess;
   private sessionId: string | null = null;
   private readonly permPending = new Map<string, (optionId: string | null) => void>();
+  private readonly pendingElicitations = new Map<string, {
+    form: NonNullable<ReturnType<typeof normalizeAcpFormElicitation>>;
+    reply: (response: CreateElicitationResponse) => void;
+  }>();
+  private readonly offersFormElicitation: boolean;
+  /** Raw ACP identities for this turn. A false entry cannot be promoted or reused. */
+  private readonly antigravityQuestionCalls = new Map<string, boolean>();
+  private readonly antigravityCommandCorrelation = new AntigravityCommandCorrelation();
+  private readonly delegatesAntigravityPermissions: boolean;
+  private promptCancelling = false;
+  private closingSession = false;
   private permCounter = 0;
   private disposed = false;
   private transportClosed = false;
   private supportsImages = false;
   private readonly artifactGuidance?: string;
+  /** Pending until the first ordinary prompt carries it, then cleared. */
+  private conversationHandoff?: string;
   private suppressUpdates = false;
   private negotiation: AcpNegotiation | null = null;
   private modes: SafeAcpModeState | null = null;
@@ -121,10 +181,40 @@ export class AcpClient {
   private pendingSessionStateUpdates: SessionNotification[] = [];
   private replaySuppressedStateUpdates: SessionNotification[] = [];
   private streamedAgentResponse = false;
+  private promptInFlight = false;
+  /** Unsolicited post-`end_turn` ACP wakeup turn tracking (#4905). ACP v1 defines no explicit
+   * turn-end notification outside `session/prompt`, so unsolicited execution updates open a
+   * provider-initiated turn that stays active while tool calls, permissions, or client requests
+   * remain in flight and settles after a bounded quiet window. */
+  private providerTurnCounter = 0;
+  private providerTurnId: string | null = null;
+  private providerTurnStreamedResponse = false;
+  private providerTurnLastWasMessage = false;
+  private providerTurnCancelling = false;
+  private readonly providerTurnToolCalls = new Set<string>();
+  private readonly providerTurnInFlightRequests = new Set<symbol>();
+  private providerTurnSettleTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly providerTurnSettleMs: number;
+  private readonly providerTurnResponseSettleMs: number;
   private readonly filesystem: AcpFilesystemService;
   private readonly terminals: AcpTerminalService;
   private readonly terminalEventOutput = new Map<string, { cursor: number }>();
   private readonly kill: typeof killTree;
+  /** Wollipog's Full Permissions Mode for Antigravity, as T3 Code runs full access: agy stays in its
+   * Default mode and this client approves each request it sends, so the mode changes between turns
+   * without a relaunch. agy has no ACP mode for it, and its Auto mode needs a terminal sandbox that
+   * many Linux hosts withhold (AppArmor-restricted user namespaces). */
+  private antigravityFullPermissions: boolean;
+  private readonly antigravitySandboxExecutable?: string;
+  private readonly antigravityHostExecutable?: string;
+  private readonly appArmorFix: AcpClientDeps["antigravityAppArmorFix"];
+  private antigravitySandboxDeniedInTurn = false;
+  private antigravityAutoModeRejected = false;
+  private readonly antigravityWorktree?: string;
+  private sessionCwd?: string;
+  private antigravityWorktreeAutoAvailable = false;
+  private antigravityWorktreeAutoSelected = false;
+  private handoffQuiet = false;
 
   constructor(
     opts: {
@@ -135,6 +225,8 @@ export class AcpClient {
       context?: AgentContext;
       initialCommands?: AgentSlashCommand[];
       artifactGuidance?: string;
+      /** See `DriverOptions.acpConversationHandoff`: sent once, ahead of the first prompt. */
+      conversationHandoff?: string;
       sessionContext?: AcpSessionContextConfig;
       isolation?: SpawnIsolation;
       reviewWriterCgroup?: import("./linux-cgroup.js").LinuxCgroupGroup;
@@ -151,30 +243,96 @@ export class AcpClient {
       /** Discovery probes negotiate only the ACP initialize response and must not expose client
        * filesystem, terminal, permission, or session-update services to the launched adapter. */
       initializeOnly?: boolean;
+      /** Inherited variables the agent process must not see (an agent's credential context). */
+      scrubInheritedEnv?: string[];
+      /** Narrow handling for one agent (see `acp-compatibility.ts`). */
+      compatibility?: AcpCompatibility;
+      initialPermissionMode?: string;
     },
     private readonly ev: AcpEvents,
     deps: Partial<AcpClientDeps> = {},
   ) {
     this.artifactGuidance = opts.artifactGuidance;
+    this.conversationHandoff = opts.conversationHandoff;
+    this.delegatesAntigravityPermissions = opts.compatibility?.profile === "antigravity" &&
+      opts.compatibility.campaignOperationAttestation === true;
+    this.assertAntigravityCampaignMode(opts.initialPermissionMode);
+    // Resolved at the spawn below, with no await between: what the launch runs is decided now, not
+    // when it was prepared. A refusal throws before anything is spawned.
+    const launch = resolveAcpLaunch(opts.command, opts.compatibility);
+    this.compatibility = launch.compatibility;
+    this.offersFormElicitation = launch.compatibility?.profile === "antigravity" &&
+      !opts.initializeOnly && !opts.orchestrator && !opts.orchestratorRole;
+    this.antigravityFullPermissions = !this.delegatesAntigravityPermissions && launch.compatibility?.profile === "antigravity" &&
+      !opts.orchestrator && !opts.orchestratorRole &&
+      opts.initialPermissionMode === ANTIGRAVITY_FULL_PERMISSIONS_MODE.id;
+    if (launch.compatibility?.profile === "antigravity" &&
+        opts.isolation?.backend === "bwrap" && opts.isolation.antigravityTerminalHelper) {
+      try { this.antigravitySandboxExecutable = realpathSync.native(launch.command); }
+      catch { /* The provider's spawn reports missing executables. */ }
+      if (opts.isolation.protectedWorktree?.path === opts.cwd && !opts.orchestrator && !opts.orchestratorRole) {
+        this.antigravityWorktree = opts.cwd;
+        // Under Ubuntu's bwrap AppArmor policy, agy can advertise Auto yet fail to fork its
+        // terminal sandbox. Prefer the existing bounded Auto policy on restricted Linux hosts.
+        this.antigravityWorktreeAutoAvailable = !this.delegatesAntigravityPermissions &&
+          (deps.antigravityAppArmorRestrictsUserNamespaces ?? antigravityAppArmorRestrictsUserNamespaces)();
+      }
+    }
+    // An AppArmor profile attaches to the path the kernel executes. Under bwrap agy runs inside
+    // bwrap's own profile, which that host fix would not change, so it is offered only outside it.
+    if (launch.compatibility?.profile === "antigravity" && opts.isolation?.backend !== "bwrap") {
+      try { this.antigravityHostExecutable = realpathSync.native(launch.command); }
+      catch { /* The provider's spawn reports missing executables. */ }
+    }
+    // The resolved executable is held until the agent answers the handshake (it has then opened
+    // it), so a launcher that opens it after this spawn (bwrap, the cgroup helper) still finds it.
+    this.releaseLaunch = launch.release;
     this.orchestrator = opts.orchestrator === true;
     // `||`, not `??`: the role can only ever widen the assertion. An explicit `false` alongside the
     // coupled preset must not be able to switch the pinned-identity check off.
     this.orchestratorRole = opts.orchestratorRole === true || this.orchestrator;
     this.commands = this.orchestrator ? [] : normalizeAcpCommands(opts.initialCommands);
     this.sessionContext = opts.sessionContext;
-    this.mcpEnvironment = { ...process.env, ...opts.env };
+    const env = compatibleAcpEnvironment(opts.env, launch.compatibility);
+    this.mcpEnvironment = { ...process.env, ...env };
+    if (launch.compatibility?.profile === "antigravity") {
+      delete this.mcpEnvironment[AGENT_CONTROL_RELAY_KEY_ENV];
+      delete this.mcpEnvironment.WOLLIPOG_TOKEN;
+    }
     const context = opts.context ?? { kind: "native" as const };
     this.filesystem = new AcpFilesystemService(opts.cwd, context);
     this.terminals = new AcpTerminalService(this.filesystem, context, opts.isolation, { cgroup: opts.reviewWriterCgroup });
     this.kill = deps.kill ?? killTree;
-    this.child = (deps.spawn ?? spawnAgent)(opts);
+    this.appArmorFix = deps.antigravityAppArmorFix ?? ((executable) => antigravityAppArmorFix(executable));
+    this.providerTurnSettleMs = deps.providerTurnSettleMs ?? DEFAULT_ACP_PROVIDER_TURN_SETTLE_MS;
+    this.providerTurnResponseSettleMs = deps.providerTurnResponseSettleMs ?? DEFAULT_ACP_PROVIDER_TURN_RESPONSE_SETTLE_MS;
+    try {
+      this.child = (deps.spawn ?? spawnAgent)({ ...opts, command: launch.command, env });
+    } catch (error) {
+      this.finishLaunch();
+      throw error;
+    }
+    this.child.once("close", () => this.finishLaunch());
     this.peer = new JsonRpcPeer(this.child.stdin, this.child.stdout, (err) =>
       this.ev.onStderr(`transport: ${err.message}`),
     );
 
     this.child.stderr.setEncoding("utf8");
+    let reportedWollipogMcpFailure = false;
     this.child.stderr.on("data", (t: string) => {
       if (this.disposed) return;
+      if (!acpStderrMirrored(this.compatibility)) {
+        // agy's stderr can contain account data. Recognize its MCP failure diagnostic while
+        // emitting only runner-authored text. Never copy the provider's failure detail.
+        const failure = /MCP server "?(wollipog(?:-\d+)?)"? failed:/iu.exec(t);
+        if (!reportedWollipogMcpFailure && this.compatibility?.profile === "antigravity" && failure &&
+            this.sessionContext?.mcpServers?.some((server) => server.name === failure[1] &&
+              server.type === "stdio" && server.args?.includes("--agent-control-mcp"))) {
+          reportedWollipogMcpFailure = true;
+          this.ev.onStderr("Google Antigravity reported that it could not start the Wollipog MCP server. Wollipog session tools may be unavailable.");
+        }
+        return;
+      }
       const text = String(t).trim();
       if (text) this.ev.onStderr(text);
     });
@@ -185,6 +343,8 @@ export class AcpClient {
       this.terminals.dispose();
       this.peer.dispose("agent process exited");
       this.settlePendingPermissions();
+      this.cancelElicitations();
+      this.settleProviderInitiatedTurn(false, !this.disposed);
       if (!this.disposed) this.ev.onExit(code);
     });
     this.child.on("error", (err) => {
@@ -197,6 +357,8 @@ export class AcpClient {
       this.terminals.dispose();
       this.peer.dispose(`spawn error: ${err.message}`);
       this.settlePendingPermissions();
+      this.cancelElicitations();
+      this.settleProviderInitiatedTurn(false, false);
       this.ev.onExit(null);
     });
 
@@ -204,6 +366,8 @@ export class AcpClient {
   }
 
   private readonly sessionContext: AcpSessionContextConfig | undefined;
+  private readonly compatibility: AcpCompatibility | undefined;
+  private releaseLaunch: (() => void) | undefined;
   private readonly mcpEnvironment: NodeJS.ProcessEnv;
   private readonly orchestrator: boolean;
   private readonly orchestratorRole: boolean;
@@ -219,6 +383,9 @@ export class AcpClient {
     this.peer.onRequest("session/request_permission", (params) =>
       this.handlePermission(params as RequestPermissionRequest),
     );
+    if (this.offersFormElicitation) {
+      this.peer.onDeferredRequest("elicitation/create", (params, reply) => this.handleElicitation(params, reply));
+    }
     this.peer.onRequest("fs/read_text_file", (params) =>
       this.handleRead(params as ReadTextFileRequest),
     );
@@ -245,8 +412,17 @@ export class AcpClient {
   /* ----------------------------- Lifecycle ------------------------------- */
 
   async initialize(): Promise<void> {
-    const res = await this.peer.request("initialize", acpInitializeRequest());
-    this.negotiation = negotiateAcpInitialize(res);
+    try {
+      const request = acpInitializeRequest({ formElicitation: this.offersFormElicitation });
+      const res = await this.peer.request("initialize", compatibleAcpInitializeRequest(request, this.compatibility),
+        acpLaunchRequestOptions(this.compatibility, "handshake"));
+      this.negotiation = compatibleAcpNegotiation(negotiateAcpInitialize(res), this.compatibility);
+    } catch (error) {
+      // A profiled agent that cannot complete the handshake is an installation problem.
+      throw this.compatibilityError("start") ?? error;
+    } finally {
+      this.finishLaunch();
+    }
     // Keyed on the role, not the preset: only the exact audited adapter release may ever carry
     // Orchestrator authority, whichever launch shape asked for it.
     if (this.orchestratorRole) assertClaudeAgentAcpOrchestratorIdentity(this.negotiation.agentInfo);
@@ -254,11 +430,34 @@ export class AcpClient {
     this.ev.onAcpCapabilities?.(runtimeCapabilities(this.negotiation));
   }
 
+  /** The launch no longer needs its resolved executable kept (answered, failed or gone). */
+  private finishLaunch(): void {
+    const release = this.releaseLaunch;
+    this.releaseLaunch = undefined;
+    release?.();
+  }
+
+  private compatibilityError(stage: "start" | "resume" | "turn", detail?: string): Error | undefined {
+    const message = acpCompatibilityFailure(this.compatibility, stage, detail);
+    return message ? new Error(message) : undefined;
+  }
+
+  /** A profiled agent signs in from the machine's setup, never from a session: report the
+   * session's agent as signed out and say where to sign in. */
+  private signInRequired(): Error {
+    this.ev.onAuthStatus?.("unauthenticated");
+    return new Error(acpCompatibilityFailure(this.compatibility, "sign_in"));
+  }
+
   negotiatedCapabilities(): AcpNegotiation | null {
     return this.negotiation;
   }
 
   async newSession(cwd: string): Promise<string> {
+    this.sessionCwd = cwd;
+    this.antigravityQuestionCalls.clear();
+    this.antigravityCommandCorrelation.clear();
+    this.antigravityWorktreeAutoSelected = false;
     if (this.sessionId) this.terminals.releaseSession(this.sessionId);
     this.terminalEventOutput.clear();
     this.filesystem.setRoot(cwd);
@@ -271,7 +470,8 @@ export class AcpClient {
       this.establishingSession = true;
       this.pendingSessionStateUpdates = [];
       try {
-        const res = (await this.peer.request("session/new", this.sessionRequest(cwd))) as NewSessionResponse;
+        const res = (await this.peer.request("session/new", this.sessionRequest(cwd),
+          acpLaunchRequestOptions(this.compatibility, "session"))) as NewSessionResponse;
         this.sessionId = res.sessionId;
         this.establishingSession = false;
         this.acceptSessionState(res.modes, res.configOptions);
@@ -281,6 +481,9 @@ export class AcpClient {
       } catch (error) {
         this.establishingSession = false;
         this.pendingSessionStateUpdates = [];
+        if (this.compatibility && !this.transportClosed && isAgentAuthRequiredError(error)) throw this.signInRequired();
+        // A profiled agent that never opens the session is a start failure, not a hang.
+        if (this.compatibility && acpRequestTimedOut(error)) throw this.compatibilityError("start")!;
         if (this.transportClosed || !isAgentAuthRequiredError(error) || !this.negotiation?.authMethods.length) throw error;
         await this.authenticate();
       }
@@ -288,6 +491,10 @@ export class AcpClient {
   }
 
   async resumeSession(sessionId: string, cwd: string): Promise<string> {
+    this.sessionCwd = cwd;
+    this.antigravityQuestionCalls.clear();
+    this.antigravityCommandCorrelation.clear();
+    this.antigravityWorktreeAutoSelected = false;
     // The caller supplies the durable ACP id, so establish the notification boundary before the
     // request. Agents may publish same-session state immediately around the resume/load response.
     if (this.sessionId) this.terminals.releaseSession(this.sessionId);
@@ -298,7 +505,8 @@ export class AcpClient {
     try {
       if (this.negotiation?.stable.sessionResume) {
         const request: ResumeSessionRequest = { sessionId, ...this.sessionRequest(cwd) };
-        const response = await this.peer.request("session/resume", request) as ResumeSessionResponse;
+        const response = await this.peer.request("session/resume", request,
+          acpLaunchRequestOptions(this.compatibility, "session")) as ResumeSessionResponse;
         this.acceptSessionState(response.modes, response.configOptions);
       } else if (this.negotiation?.stable.loadSession) {
         const request: LoadSessionRequest = { sessionId, ...this.sessionRequest(cwd) };
@@ -320,6 +528,9 @@ export class AcpClient {
       this.sessionId = null;
       this.replaySuppressedStateUpdates = [];
       if (error instanceof Error && error.message.startsWith("ACP agent does not advertise")) throw error;
+      if (this.compatibility) {
+        throw isAgentAuthRequiredError(error) && !this.transportClosed ? this.signInRequired() : this.compatibilityError("resume");
+      }
       throw new Error(this.negotiation?.stable.sessionResume ? "ACP session resume failed" : "ACP session load failed");
     }
     this.reportAuthenticated();
@@ -332,7 +543,18 @@ export class AcpClient {
     if (additionalDirectories?.length && !this.negotiation.stable.sessionAdditionalDirectories) {
       throw new Error("ACP agent does not advertise additional-directory support");
     }
-    const mcpServers: McpServer[] = materializeAcpMcpServers(this.sessionContext?.mcpServers, this.negotiation, this.mcpEnvironment);
+    const omitted: string[] = [];
+    const mcpServers: McpServer[] = materializeAcpMcpServers(
+      this.sessionContext?.mcpServers,
+      this.negotiation,
+      this.mcpEnvironment,
+      this.compatibility?.profile === "antigravity"
+        ? (name, transport) => omitted.push(`${name} (${transport})`)
+        : undefined,
+    );
+    if (omitted.length) {
+      this.ev.onStderr(`Google Antigravity skipped ${omitted.join(", ")} because it does not advertise support for their MCP transports.`);
+    }
     return {
       cwd,
       mcpServers,
@@ -342,6 +564,9 @@ export class AcpClient {
   }
 
   async closeSession(): Promise<boolean> {
+    this.closingSession = true;
+    // A provider may wait on the form before acknowledging session/close.
+    this.cancelElicitations();
     if (!this.sessionId) return false;
     if (!this.negotiation?.stable.sessionClose) {
       return false;
@@ -409,12 +634,57 @@ export class AcpClient {
 
   async setConfig(config: SessionConfig): Promise<void> {
     if (!this.sessionId) throw new Error("ACP session is not established");
+    const permissionMode = config.permissionMode;
+    this.assertAntigravityCampaignMode(permissionMode);
+    if (this.delegatesAntigravityPermissions && permissionMode === ANTIGRAVITY_AUTO_MODE.id &&
+        this.sessionCwd !== this.antigravityWorktree) {
+      throw new Error(FULL_CONTROL_ANTIGRAVITY_MODE_ERROR);
+    }
     if (config.model !== undefined) await this.setSelectConfig("model", config.model);
     if (config.effort !== undefined) await this.setSelectConfig("thought_level", config.effort);
-    if (config.permissionMode !== undefined) {
-      if (this.modes) await this.setMode(config.permissionMode);
-      else await this.setSelectConfig("mode", config.permissionMode);
+    if (permissionMode === undefined) return;
+    if (permissionMode === ANTIGRAVITY_AUTO_MODE.id) {
+      if ((this.delegatesAntigravityPermissions || this.antigravityWorktreeAutoAvailable) &&
+          await this.enableAntigravityWorktreeAuto()) return;
+      if (this.delegatesAntigravityPermissions) throw new Error(FULL_CONTROL_ANTIGRAVITY_MODE_ERROR);
     }
+    if (permissionMode === ANTIGRAVITY_FULL_PERMISSIONS_MODE.id) {
+      if (!this.offersAntigravityFullPermissions()) {
+        throw new Error("Full Permissions Mode is available only for normal Google Antigravity sessions");
+      }
+      await this.setPermissionMode("default");
+      this.antigravityFullPermissions = true;
+      this.antigravityWorktreeAutoSelected = false;
+      this.emitSessionState();
+      return;
+    }
+    await this.setPermissionMode(permissionMode);
+    if (this.antigravityFullPermissions || this.antigravityWorktreeAutoSelected) {
+      this.antigravityFullPermissions = false;
+      this.antigravityWorktreeAutoSelected = false;
+      this.emitSessionState();
+    }
+  }
+
+  private offersAntigravityFullPermissions(): boolean {
+    return this.compatibility?.profile === "antigravity" && !this.orchestratorRole && !this.delegatesAntigravityPermissions;
+  }
+
+  private assertAntigravityCampaignMode(mode: string | undefined): void {
+    if (this.delegatesAntigravityPermissions && mode !== undefined && mode !== "default" &&
+        mode !== ANTIGRAVITY_AUTO_MODE.id) {
+      throw new Error(FULL_CONTROL_ANTIGRAVITY_MODE_ERROR);
+    }
+  }
+
+  private setPermissionMode(mode: string): Promise<void> {
+    if (this.delegatesAntigravityPermissions && mode !== "default") {
+      return Promise.reject(new Error(FULL_CONTROL_ANTIGRAVITY_MODE_ERROR));
+    }
+    if (mode === ANTIGRAVITY_AUTO_MODE.id && this.antigravityAutoModeRejected) {
+      return Promise.reject(new Error("Auto Mode is unavailable in this Google Antigravity session"));
+    }
+    return this.modes ? this.setMode(mode) : this.setSelectConfig("mode", mode);
   }
 
   /** Reconcile persisted controls after new/resume/load. A provider may omit or narrow controls
@@ -422,25 +692,52 @@ export class AcpClient {
    * unlaunchable. Prompt-time setConfig remains strict and fail-closed. */
   async restoreInitialConfig(config: SessionConfig): Promise<void> {
     const supported: SessionConfig = {};
-    const model = optionForCategory(this.configOptions, "model");
-    if (config.model && model?.options.some((candidate) => candidate.value === config.model)) {
-      supported.model = config.model;
-    }
-    const effort = optionForCategory(this.configOptions, "thought_level");
-    if (config.effort && effort?.options.some((candidate) => candidate.value === config.effort)) {
-      supported.effort = config.effort;
-    }
     const modeOption = optionForCategory(this.configOptions, "mode");
-    if (
+    // Set Auto independently of model and effort so a rejected model change cannot skip it.
+    if (this.delegatesAntigravityPermissions) {
+      this.assertAntigravityCampaignMode(config.permissionMode);
+      // A resumed conversation may report a native mode that can approve actions in the provider.
+      // Establish Default before prompting. Worktree Auto here is only a runner-side selection.
+      if (config.permissionMode === ANTIGRAVITY_AUTO_MODE.id) {
+        if (!await this.enableAntigravityWorktreeAuto()) throw new Error(FULL_CONTROL_ANTIGRAVITY_MODE_ERROR);
+      } else if (this.currentPermissionMode() !== "default") {
+        await this.setPermissionMode("default");
+      }
+    } else if (this.compatibility?.profile === "antigravity" && config.permissionMode === ANTIGRAVITY_AUTO_MODE.id) {
+      try {
+        await this.setConfig({ permissionMode: ANTIGRAVITY_AUTO_MODE.id });
+      } catch {
+        this.antigravityAutoModeRejected = true;
+        const withheld = this.modes
+          ? !this.modes.availableModes.some((mode) => mode.id === ANTIGRAVITY_AUTO_MODE.id)
+          : !modeOption?.options.some((mode) => mode.value === ANTIGRAVITY_AUTO_MODE.id);
+        const bounded = (withheld || this.antigravityWorktreeAutoAvailable) && await this.enableAntigravityWorktreeAuto();
+        if (!bounded) this.reportAntigravityAutoUnavailable(withheld);
+      }
+    } else if (this.antigravityFullPermissions) {
+      // A provider process always starts in agy's Default mode; only a resumed conversation may not.
+      try { await this.setPermissionMode("default"); }
+      catch { this.ev.onStderr("Google Antigravity kept its own mode; Wollipog still approves its requests"); }
+      this.emitSessionState();
+    } else if (
       config.permissionMode &&
       (this.modes?.availableModes.some((candidate) => candidate.id === config.permissionMode) ||
         (!this.modes && modeOption?.options.some((candidate) => candidate.value === config.permissionMode)))
     ) {
       supported.permissionMode = config.permissionMode;
     }
-    if (!supported.model && !supported.effort && !supported.permissionMode) return;
     try {
-      await this.setConfig(supported);
+      // A model change can replace thought_level. Validate the saved effort against the
+      // provider's confirmed config for that model, before the first prompt.
+      const model = optionForCategory(this.configOptions, "model");
+      if (config.model && model?.options.some((candidate) => candidate.value === config.model)) {
+        await this.setSelectConfig("model", config.model);
+      }
+      const effort = optionForCategory(this.configOptions, "thought_level");
+      if (config.effort && effort?.options.some((candidate) => candidate.value === config.effort)) {
+        supported.effort = config.effort;
+      }
+      if (supported.effort || supported.permissionMode) await this.setConfig(supported);
     } catch {
       // The setup response/update already published the provider's confirmed live values. A
       // restoration race must not make an otherwise resumable session fatal or expose its error.
@@ -456,7 +753,7 @@ export class AcpClient {
     this.modeBarrier = modeId;
     const request: SetSessionModeRequest = { sessionId: this.sessionId, modeId };
     try {
-      await this.peer.request("session/set_mode", request);
+      await this.peer.request("session/set_mode", request, acpLaunchRequestOptions(this.compatibility, "session"));
       this.modes = { ...this.modes, currentModeId: modeId };
       if (this.modeBarrier === modeId) this.modeBarrier = null;
       this.emitSessionState();
@@ -464,6 +761,65 @@ export class AcpClient {
       this.modeBarrier = null;
       throw new Error("ACP session mode update failed");
     }
+  }
+
+  private async fallBackFromAntigravitySandbox(): Promise<void> {
+    this.antigravityAutoModeRejected = true;
+    if (await this.enableAntigravityWorktreeAuto()) return;
+    let message = "Google Antigravity’s terminal sandbox could not start inside this managed worktree.";
+    try {
+      await this.setPermissionMode("default");
+      message += " This session switched to Default mode and uses the provider’s approval settings.";
+    } catch {
+      message += " The provider could not switch this session to Default mode.";
+    }
+    this.ev.onEvent({ kind: "error", nonFatal: true, source: "antigravity_auto_mode_fallback", message });
+  }
+
+  private reportAntigravityAutoUnavailable(withheld: boolean): void {
+    this.emitSessionState();
+    const fixCommand = withheld ? this.appArmorFix(this.antigravityHostExecutable) : undefined;
+    const meanwhile = "This session uses Default mode. Choose Full Permissions Mode to skip Antigravity’s approval prompts.";
+    this.ev.onEvent({
+      kind: "error",
+      nonFatal: true,
+      source: "antigravity_auto_mode_fallback",
+      message: fixCommand
+        ? "Google Antigravity does not offer Auto Mode on this machine: AppArmor blocks the user namespaces its terminal sandbox needs (kernel.apparmor_restrict_unprivileged_userns = 1). To allow them for Antigravity only, run the command below on this machine, then start a new Antigravity session. " + meanwhile
+        : withheld
+          ? "Google Antigravity does not offer Auto Mode on this machine: it needs Antigravity’s terminal sandbox, which this host does not provide. " + meanwhile
+          : "Google Antigravity could not enable Auto Mode. " + meanwhile,
+      ...(fixCommand ? { fixCommand } : {}),
+    });
+  }
+
+  private currentPermissionMode(): string | undefined {
+    return this.modes?.currentModeId ?? optionForCategory(this.configOptions, "mode")?.currentValue;
+  }
+
+  /** The initial mode refusal or the exact nested-sandbox diagnostic precedes this call. The
+   * launched process already has the protected worktree boundary; changing agy's mode does not
+   * spawn a new process or replace any part of that boundary. */
+  private async enableAntigravityWorktreeAuto(): Promise<boolean> {
+    if (!this.antigravityWorktree || this.sessionCwd !== this.antigravityWorktree) return false;
+    try {
+      await this.setPermissionMode("default");
+    } catch {
+      return false;
+    }
+    if (this.currentPermissionMode() !== "default") return false;
+    const alreadySelected = this.antigravityWorktreeAutoSelected;
+    this.antigravityWorktreeAutoAvailable = true;
+    this.antigravityWorktreeAutoSelected = true;
+    this.antigravityFullPermissions = false;
+    this.emitSessionState();
+    if (!alreadySelected && !this.delegatesAntigravityPermissions) {
+      this.ev.onEvent({
+        kind: "error", nonFatal: true, source: "antigravity_worktree_auto",
+        message: ANTIGRAVITY_WORKTREE_AUTO_NOTICE,
+      });
+    }
+    return true;
   }
 
   private async setSelectConfig(
@@ -483,7 +839,8 @@ export class AcpClient {
       value,
     };
     try {
-      const response = await this.peer.request("session/set_config_option", request) as SetSessionConfigOptionResponse;
+      const response = await this.peer.request("session/set_config_option", request,
+        acpLaunchRequestOptions(this.compatibility, "session")) as SetSessionConfigOptionResponse;
       const next = normalizeAcpConfigOptions(response.configOptions);
       if (optionForCategory(next, category)?.currentValue !== value) {
         throw new Error("unconfirmed ACP session configuration");
@@ -563,11 +920,21 @@ export class AcpClient {
   }
 
   async prompt(text: string, images: PromptImage[] = [], slashCommand?: string): Promise<StopReason> {
+    if (this.delegatesAntigravityPermissions && this.currentPermissionMode() !== "default") {
+      throw new Error(FULL_CONTROL_ANTIGRAVITY_MODE_ERROR);
+    }
     const content: Array<Record<string, unknown>> = [];
     if (slashCommand && !this.commands.some((command) => command.name === slashCommand)) {
       throw new Error("ACP command is not available in this session");
     }
     const promptText = slashCommand ? `/${slashCommand}${text ? ` ${text}` : ""}` : text;
+    // The conversation so far, ahead of the first ordinary prompt only: a slash command keeps its
+    // native parse, so the handoff waits for the next prompt.
+    const handoff = !slashCommand && !promptText.trimStart().startsWith("/") ? this.conversationHandoff : undefined;
+    if (handoff) {
+      content.push({ type: "text", text: handoff });
+      this.conversationHandoff = undefined;
+    }
     if (promptText) content.push({ type: "text", text: promptText });
     // ACP providers differ in native slash parsing; command turns are not instruction updates.
     if (this.artifactGuidance && !slashCommand && !promptText.trimStart().startsWith("/")) {
@@ -586,24 +953,69 @@ export class AcpClient {
       }
     }
     if (content.length === 0) content.push({ type: "text", text: "" });
+    if (this.providerTurnId !== null) this.settleProviderInitiatedTurn(true, true);
     this.streamedAgentResponse = false;
+    this.handoffQuiet = Boolean(handoff && this.antigravityWorktree && this.sessionCwd === this.antigravityWorktree &&
+      !this.delegatesAntigravityPermissions);
+    this.antigravitySandboxDeniedInTurn = false;
+    this.promptInFlight = true;
+    // Await the RPC promise directly. A deferred provider request arriving in the same stdout
+    // chunk as the response must run after this prompt settles. An async wrapper adds a hop.
+    const submit = (prompt: Array<Record<string, unknown>>) =>
+      this.peer.request<PromptResponse>("session/prompt", { sessionId: this.sessionId, prompt });
+    const promptFailure = (error: unknown) => {
+      if (!this.compatibility || this.transportClosed) return error;
+      return isAgentAuthRequiredError(error) ? this.signInRequired()
+        : this.compatibilityError("turn", errorMessage(error)) ?? error;
+    };
     try {
-      const res = (await this.peer.request("session/prompt", {
-        sessionId: this.sessionId,
-        prompt: content,
-      })) as PromptResponse;
+      let res: PromptResponse;
+      try {
+        res = await submit(content);
+      } catch (error) {
+        // Not accepted: the next ordinary prompt carries the handoff again.
+        if (handoff) this.conversationHandoff = handoff;
+        throw promptFailure(error);
+      }
+      // The agent answered this prompt, so it has the conversation so far. Recording that is the
+      // runner's bookkeeping: a failure there never fails the accepted turn or re-sends the seed.
+      if (handoff) {
+        try {
+          this.ev.onConversationHandoffDelivered?.();
+        } catch (error) {
+          this.ev.onStderr(`could not record the delivered conversation handoff: ${errorMessage(error)}`);
+        }
+      }
+      // An empty handoff response can leave the session idle despite a successful relaunch.
+      // Nudge the conversation once, without re-sending the history, input, or any tool call.
+      if (res.stopReason === "end_turn" && this.handoffQuiet && !this.streamedAgentResponse &&
+          !this.promptCancelling && !this.closingSession && !this.disposed && !this.transportClosed) {
+        this.handoffQuiet = false;
+        try {
+          res = await submit([{ type: "text", text: "Continue the task in the current worktree. " +
+            "Start with a brief progress update, then proceed with the latest request." }]);
+        } catch (error) {
+          throw promptFailure(error);
+        }
+      }
       const stopReason = res.stopReason as StopReason;
       // ACP publishes response text only as chunks. Mirror the native streaming drivers' durable,
       // content-free completion fence so transcript consumers can settle the last text item.
       if (stopReason === "end_turn" && this.streamedAgentResponse) {
         this.ev.onEvent({ kind: "agent_response_completed" });
       }
+      // Wait for the turn to settle before changing mode. Never replay the failed command.
+      if (this.antigravitySandboxDeniedInTurn && stopReason !== "cancelled") await this.fallBackFromAntigravitySandbox();
       return stopReason;
     } finally {
       // User-write barriers exist only to reject stale notifications racing the write/next turn.
+      this.cancelElicitations();
+      this.promptInFlight = false;
+      this.promptCancelling = false;
       this.modeBarrier = null;
       this.configBarriers.clear();
       this.streamedAgentResponse = false;
+      this.handoffQuiet = false;
     }
   }
 
@@ -615,7 +1027,30 @@ export class AcpClient {
   }
 
   cancel(): void {
+    this.promptCancelling = this.promptInFlight;
     if (this.sessionId) this.peer.notify("session/cancel", { sessionId: this.sessionId });
+    this.cancelElicitations();
+    // ACP: after session/cancel the client answers every pending permission request as
+    // `cancelled`, so the agent never waits on an approval for a stopped turn. Like the native
+    // drivers, nothing is emitted here: settling the turn settles its approval card. A sign-in
+    // choice is not part of a turn and stays pending.
+    for (const [requestId, resolve] of [...this.permPending]) {
+      if (!requestId.startsWith("perm_")) continue;
+      this.permPending.delete(requestId);
+      resolve(null);
+    }
+    if (this.providerTurnId !== null && !this.providerTurnCancelling) {
+      this.providerTurnCancelling = true;
+      this.clearProviderTurnSettleTimer();
+      this.providerTurnToolCalls.clear();
+      const cancelledTurnId = this.providerTurnId;
+      // Defer settlement to the next turn of the event loop so a synchronous cancel() triggered
+      // inside SessionManager.onProviderInitiatedTurn("started") (e.g. Active Turn Capacity
+      // rejection) settles after the started callback records providerInitiatedTurnId.
+      setImmediate(() => {
+        if (this.providerTurnId === cancelledTurnId) this.settleProviderInitiatedTurn(false, true);
+      });
+    }
   }
 
   resolvePermission(requestId: string, optionId: string | null): boolean {
@@ -623,15 +1058,50 @@ export class AcpClient {
     if (!resolve) return false;
     this.permPending.delete(requestId);
     resolve(optionId);
+    if (!this.promptInFlight && this.providerTurnId !== null && !this.providerTurnCancelling) {
+      this.providerTurnLastWasMessage = false;
+      this.refreshProviderTurnSettleTimer();
+    }
     return true;
+  }
+
+  answerQuestion(requestId: string, answers: Record<string, string | string[]>, action?: "submit" | "dismiss"): boolean {
+    const pending = this.pendingElicitations.get(requestId);
+    if (!pending) return false;
+    const answerAction = action ?? (Object.keys(answers).length > 0 ? "submit" : "dismiss");
+    if (validateQuestionAnswers(pending.form.questions, answers, answerAction)) return false;
+    this.pendingElicitations.delete(requestId);
+    pending.reply(answerAction === "submit" ? pending.form.accept(answers) : { action: "decline" });
+    if (!this.promptInFlight && this.providerTurnId !== null) {
+      this.providerTurnLastWasMessage = false;
+      this.refreshProviderTurnSettleTimer();
+    }
+    return true;
+  }
+
+  private cancelElicitations(): void {
+    this.antigravityQuestionCalls.clear();
+    this.antigravityCommandCorrelation.clear();
+    for (const [requestId, { reply }] of this.pendingElicitations) {
+      this.pendingElicitations.delete(requestId);
+      reply({ action: "cancel" });
+      // Disposing the process during runner shutdown leaves the durable question available for
+      // provider-restart recovery. Turn cancellation and session/close resolve it normally.
+      if (!this.disposed) {
+        this.ev.onEvent({ kind: "question_resolved", requestId, answered: false, resolutionReason: "provider_resolved" });
+      }
+    }
   }
 
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.finishLaunch();
     this.transportClosed = true;
     this.terminals.dispose();
     this.settlePendingPermissions();
+    this.cancelElicitations();
+    this.settleProviderInitiatedTurn(false, false);
     this.peer.dispose("client disposed");
     this.kill(this.child);
   }
@@ -653,6 +1123,120 @@ export class AcpClient {
   private settlePendingPermissions(): void {
     for (const [, resolve] of this.permPending) resolve(null);
     this.permPending.clear();
+  }
+
+  private clearProviderTurnSettleTimer(): void {
+    if (!this.providerTurnSettleTimer) return;
+    clearTimeout(this.providerTurnSettleTimer);
+    this.providerTurnSettleTimer = null;
+  }
+
+  private hasPendingTurnPermission(): boolean {
+    for (const requestId of this.permPending.keys()) {
+      if (requestId.startsWith("perm_")) return true;
+    }
+    return false;
+  }
+
+  private hasActiveProviderTurnWork(): boolean {
+    return this.providerTurnToolCalls.size > 0 ||
+      this.providerTurnInFlightRequests.size > 0 ||
+      this.pendingElicitations.size > 0 ||
+      this.hasPendingTurnPermission();
+  }
+
+  private ensureProviderInitiatedTurnStarted(): boolean {
+    if (this.disposed || this.promptInFlight || this.suppressUpdates || !this.sessionId || this.providerTurnCancelling) {
+      return false;
+    }
+    if (this.providerTurnId !== null) return true;
+    const turnId = `acp-provider:${++this.providerTurnCounter}`;
+    this.providerTurnId = turnId;
+    this.providerTurnStreamedResponse = false;
+    this.providerTurnLastWasMessage = false;
+    this.providerTurnToolCalls.clear();
+    this.ev.onProviderInitiatedTurn?.("started", turnId);
+    return !this.disposed && !this.providerTurnCancelling && this.providerTurnId === turnId;
+  }
+
+  private refreshProviderTurnSettleTimer(): void {
+    this.clearProviderTurnSettleTimer();
+    if (this.providerTurnId === null || this.providerTurnCancelling || this.disposed) return;
+    if (this.hasActiveProviderTurnWork()) return;
+    const delayMs = this.providerTurnLastWasMessage
+      ? this.providerTurnResponseSettleMs
+      : this.providerTurnSettleMs;
+    this.providerTurnSettleTimer = setTimeout(() => {
+      this.providerTurnSettleTimer = null;
+      this.settleProviderInitiatedTurn(true, true);
+    }, delayMs);
+  }
+
+  private settleProviderInitiatedTurn(emitResponseCompleted: boolean, notify: boolean): void {
+    this.clearProviderTurnSettleTimer();
+    const turnId = this.providerTurnId;
+    if (turnId) this.cancelElicitations();
+    const streamed = this.providerTurnStreamedResponse;
+    this.providerTurnId = null;
+    this.providerTurnStreamedResponse = false;
+    this.providerTurnLastWasMessage = false;
+    this.providerTurnCancelling = false;
+    this.providerTurnToolCalls.clear();
+    this.providerTurnInFlightRequests.clear();
+    if (!turnId || !notify || this.disposed) return;
+    if (emitResponseCompleted && streamed) {
+      this.ev.onEvent({ kind: "agent_response_completed" });
+    }
+    this.ev.onProviderInitiatedTurn?.("settled", turnId);
+  }
+
+  private noteProviderTurnUpdate(
+    kind: "thought" | "message" | "plan" | "tool_call" | "tool_call_update",
+    tool?: { id: string; status: string | null | undefined },
+  ): void {
+    if (this.promptInFlight || this.providerTurnCancelling) return;
+    if (kind === "tool_call_update" && tool?.status === "cancelled" && this.providerTurnId === null) {
+      // A trailing cancelled tool update after an interrupted turn is not a new wakeup.
+      return;
+    }
+    if (!this.ensureProviderInitiatedTurnStarted()) return;
+    if (tool) {
+      if (tool.status === "completed" || tool.status === "failed" || tool.status === "cancelled") {
+        this.providerTurnToolCalls.delete(tool.id);
+      } else if (tool.status === "pending" || tool.status === "in_progress") {
+        this.providerTurnToolCalls.add(tool.id);
+      }
+    }
+    if (kind === "message") {
+      this.providerTurnStreamedResponse = true;
+      this.providerTurnLastWasMessage = true;
+    } else {
+      this.providerTurnLastWasMessage = false;
+    }
+    this.refreshProviderTurnSettleTimer();
+  }
+
+  private async runProviderTurnClientRequest<T>(fn: () => T | Promise<T>): Promise<T> {
+    this.handoffQuiet = false;
+    if (this.promptInFlight || this.providerTurnCancelling || this.disposed) {
+      return await fn();
+    }
+    const tracked = this.ensureProviderInitiatedTurnStarted();
+    if (!tracked) return await fn();
+    const requestToken = Symbol("acp-client-request");
+    const ownerTurnId = this.providerTurnId;
+    this.providerTurnInFlightRequests.add(requestToken);
+    this.providerTurnLastWasMessage = false;
+    this.refreshProviderTurnSettleTimer();
+    try {
+      return await fn();
+    } finally {
+      const removed = this.providerTurnInFlightRequests.delete(requestToken);
+      if (removed && this.providerTurnId === ownerTurnId && !this.providerTurnCancelling) {
+        this.providerTurnLastWasMessage = false;
+        this.refreshProviderTurnSettleTimer();
+      }
+    }
   }
 
   /* ----------------------- Inbound translation --------------------------- */
@@ -685,9 +1269,49 @@ export class AcpClient {
   }
 
   private emitSessionState(): void {
-    this.ev.onAcpSessionState?.(
-      acpSessionPresentation(this.modes, this.configOptions, this.commands, this.supportsImages),
-    );
+    const state = acpSessionPresentation(this.modes, this.configOptions, this.commands, this.supportsImages);
+    if (this.compatibility?.profile === "antigravity") {
+      if (this.delegatesAntigravityPermissions) {
+        state.capabilities.permissionModes = state.capabilities.permissionModes?.filter((mode) => mode === "default");
+        state.capabilities.agentPermissionModes = state.capabilities.agentPermissionModes?.filter((mode) => mode.id === "default");
+        if (state.capabilities.elicitation) {
+          const defaults = state.capabilities.elicitation.default;
+          state.capabilities.elicitation = defaults ? { default: defaults } : {};
+        }
+      }
+      const offersWorktreeAuto = this.antigravityWorktree && this.sessionCwd === this.antigravityWorktree &&
+        (this.delegatesAntigravityPermissions || this.antigravityWorktreeAutoAvailable);
+      if (offersWorktreeAuto) {
+        const auto = { ...ANTIGRAVITY_AUTO_MODE, source: "runner" as const,
+          description: this.delegatesAntigravityPermissions
+            ? "Wollipog sends every permission request to the campaign for a decision."
+            : "Wollipog approves routine worktree actions and asks about the rest." };
+        state.capabilities.permissionModes = [...new Set([...(state.capabilities.permissionModes ?? []), auto.id])];
+        state.capabilities.agentPermissionModes = [...(state.capabilities.agentPermissionModes ?? [])
+          .filter((mode) => mode.id !== auto.id), auto];
+        state.capabilities.elicitation = { ...state.capabilities.elicitation, [auto.id]: ["acp-permission"] };
+        if (this.antigravityWorktreeAutoSelected && this.currentPermissionMode() === "default") {
+          state.config.permissionMode = auto.id;
+        }
+      } else if (this.antigravityAutoModeRejected && state.config.permissionMode !== ANTIGRAVITY_AUTO_MODE.id) {
+        const autoId = ANTIGRAVITY_AUTO_MODE.id;
+        state.capabilities.permissionModes = state.capabilities.permissionModes?.filter((mode) => mode !== autoId);
+        state.capabilities.agentPermissionModes = state.capabilities.agentPermissionModes?.filter((mode) => mode.id !== autoId);
+        if (state.capabilities.elicitation) delete state.capabilities.elicitation[autoId];
+      }
+      const auto = state.capabilities.agentPermissionModes?.find((mode) => mode.id === ANTIGRAVITY_AUTO_MODE.id);
+      if (auto) auto.name = ANTIGRAVITY_AUTO_MODE.name;
+      if (this.offersAntigravityFullPermissions()) {
+        const full = ANTIGRAVITY_FULL_PERMISSIONS_MODE;
+        state.capabilities.permissionModes = [...(state.capabilities.permissionModes ?? []), full.id];
+        state.capabilities.agentPermissionModes = [...(state.capabilities.agentPermissionModes ?? []), {
+          ...full, description: "Approve every Antigravity action without asking. Runner isolation still applies.",
+        }];
+        state.capabilities.elicitation = { ...state.capabilities.elicitation, [full.id]: ["none"] };
+        if (this.antigravityFullPermissions) state.config.permissionMode = full.id;
+      }
+    }
+    this.ev.onAcpSessionState?.(state);
   }
 
   private handleUpdate(params: SessionNotification): void {
@@ -716,7 +1340,10 @@ export class AcpClient {
     switch (u.sessionUpdate) {
       case "agent_message_chunk": {
         const text = blockText(u.content as ContentBlock);
-        if (text) this.streamedAgentResponse = true;
+        if (text) {
+          if (this.promptInFlight) this.streamedAgentResponse = true;
+          else this.noteProviderTurnUpdate("message");
+        }
         this.ev.onEvent({
           kind: "agent_message",
           text,
@@ -724,32 +1351,62 @@ export class AcpClient {
         });
         break;
       }
-      case "agent_thought_chunk":
+      case "agent_thought_chunk": {
+        const text = blockText(u.content as ContentBlock);
+        if (text && !this.promptInFlight) this.noteProviderTurnUpdate("thought");
         this.ev.onEvent({
           kind: "agent_thought",
-          text: blockText(u.content as ContentBlock),
+          text,
           ...(typeof u.messageId === "string" && u.messageId ? { messageId: u.messageId } : {}),
         });
         break;
+      }
       case "user_message_chunk":
         this.ev.onEvent({ kind: "user_message", text: blockText(u.content as ContentBlock) });
         break;
-      case "tool_call":
+      case "tool_call": {
+        this.handoffQuiet = false;
+        const toolCallId = this.transcriptToolCallId(params.sessionId, u.toolCallId ?? "tool");
+        const status = u.status ?? "pending";
+        if (!this.promptInFlight) this.noteProviderTurnUpdate("tool_call", { id: toolCallId, status });
+        this.observeAntigravityCommandUpdate(u);
+        if (this.delegatesAntigravityPermissions && !this.promptCancelling && !this.providerTurnCancelling &&
+            (this.promptInFlight || this.providerTurnId !== null) &&
+            typeof u.toolCallId === "string" && u.toolCallId.length > 0 && u.toolCallId.length <= 256 &&
+            (this.antigravityQuestionCalls.has(u.toolCallId) || this.antigravityQuestionCalls.size < 128)) {
+          this.antigravityQuestionCalls.set(u.toolCallId, !this.antigravityQuestionCalls.has(u.toolCallId) &&
+            "name" in u && u.name === "ask_question" && (status === "pending" || status === "in_progress"));
+        }
         this.ev.onEvent({
           kind: "tool_call",
-          toolCallId: u.toolCallId ?? "tool",
+          toolCallId,
           title: u.title ?? "tool",
           toolKind: u.kind,
-          status: u.status ?? "pending",
+          status,
           text: toolText(u.content),
         });
         this.emitDiffs(u.content);
         this.emitTerminalOutputs(u.content);
         break;
-      case "tool_call_update":
+      }
+      case "tool_call_update": {
+        this.handoffQuiet = false;
+        const toolCallId = this.transcriptToolCallId(params.sessionId, u.toolCallId ?? "tool");
+        if (this.promptInFlight && (u.status === "failed" || u.status === "completed") && this.antigravitySandboxExecutable &&
+            this.currentPermissionMode() === ANTIGRAVITY_AUTO_MODE.id &&
+            antigravitySandboxSpawnDenied(u.rawOutput, this.antigravitySandboxExecutable)) {
+          this.antigravitySandboxDeniedInTurn = true;
+        }
+        if (!this.promptInFlight) this.noteProviderTurnUpdate("tool_call_update", { id: toolCallId, status: u.status });
+        this.observeAntigravityCommandUpdate(u);
+        if (this.antigravityQuestionCalls.has(u.toolCallId) &&
+            ((u.status != null && u.status !== "pending" && u.status !== "in_progress") ||
+              ("name" in u && u.name != null && u.name !== "ask_question"))) {
+          this.antigravityQuestionCalls.set(u.toolCallId, false);
+        }
         this.ev.onEvent({
           kind: "tool_call_update",
-          toolCallId: u.toolCallId ?? "tool",
+          toolCallId,
           status: u.status ?? "in_progress",
           title: u.title ?? undefined,
           text: toolText(u.content ?? undefined),
@@ -757,7 +1414,10 @@ export class AcpClient {
         this.emitDiffs(u.content ?? undefined);
         this.emitTerminalOutputs(u.content ?? undefined);
         break;
+      }
       case "plan":
+        this.handoffQuiet = false;
+        if (!this.promptInFlight) this.noteProviderTurnUpdate("plan");
         this.ev.onEvent({
           kind: "plan",
           entries: (u.entries ?? []).map((e) => ({
@@ -766,6 +1426,10 @@ export class AcpClient {
             priority: e.priority as "low" | "medium" | "high" | undefined,
           })),
         });
+        break;
+      case "plan_update":
+      case "plan_removed":
+        if (!this.promptInFlight) this.noteProviderTurnUpdate("plan");
         break;
       case "available_commands_update":
         this.commands = this.orchestrator ? [] : normalizeAcpCommands(u.availableCommands);
@@ -793,6 +1457,20 @@ export class AcpClient {
         if (info) this.ev.onAcpSessionInfo?.(info);
         break;
       }
+    }
+  }
+
+  private transcriptToolCallId(sessionId: string, toolCallId: string): string {
+    if (this.compatibility?.profile !== "antigravity") return toolCallId;
+    // ACP IDs are unique within a conversation. A worktree relaunch or restart can start another
+    // conversation in the same Wollipog session, whose tool budget spans both conversations.
+    return createHash("sha256").update(JSON.stringify([sessionId, toolCallId])).digest("hex");
+  }
+
+  private observeAntigravityCommandUpdate(tool: Record<string, unknown>): void {
+    if (this.delegatesAntigravityPermissions && !this.promptCancelling && !this.providerTurnCancelling &&
+        (this.promptInFlight || this.providerTurnId !== null)) {
+      this.antigravityCommandCorrelation.observe(tool);
     }
   }
 
@@ -855,7 +1533,36 @@ export class AcpClient {
   }
 
   private handlePermission(params: RequestPermissionRequest): Promise<RequestPermissionResponse> {
+    this.handoffQuiet = false;
     if (this.disposed || this.orchestrator) return Promise.resolve({ outcome: { outcome: "cancelled" } });
+    if (this.delegatesAntigravityPermissions && (!this.sessionId || params?.sessionId !== this.sessionId)) {
+      return Promise.resolve({ outcome: { outcome: "cancelled" } });
+    }
+    // A tool_call notification can trip the runner's local tool guardrail before the next
+    // permission RPC arrives in the same prompt. Its cancellation covers that request too.
+    if (this.compatibility?.profile === "antigravity" && (this.promptCancelling || this.providerTurnCancelling)) {
+      return Promise.resolve({ outcome: { outcome: "cancelled" } });
+    }
+    const trackedProviderTurn = !this.promptInFlight;
+    if (trackedProviderTurn && !this.ensureProviderInitiatedTurnStarted()) {
+      return Promise.resolve({ outcome: { outcome: "cancelled" } });
+    }
+    const full = this.antigravityFullPermissions && this.offersAntigravityFullPermissions();
+    const worktreeAuto = !this.delegatesAntigravityPermissions && this.antigravityWorktreeAutoSelected && this.antigravityWorktree &&
+      this.sessionCwd === this.antigravityWorktree && this.currentPermissionMode() === "default" &&
+      this.promptInFlight && !this.promptCancelling && params.sessionId === this.sessionId &&
+      antigravityWorktreeAutoAllows(this.antigravityWorktree, params.toolCall);
+    if (full || worktreeAuto) {
+      const allow = params.options?.find((option) => option.kind === "allow_once") ??
+        (full ? params.options?.find((option) => option.kind === "allow_always") : undefined);
+      if (allow) {
+        if (trackedProviderTurn) {
+          this.providerTurnLastWasMessage = false;
+          this.refreshProviderTurnSettleTimer();
+        }
+        return Promise.resolve({ outcome: { outcome: "selected", optionId: allow.optionId } });
+      }
+    }
     const requestId = `perm_${++this.permCounter}`;
     const options: PermissionOption[] = (params.options ?? []).map((o) => ({
       optionId: o.optionId,
@@ -871,60 +1578,132 @@ export class AcpClient {
         ),
       );
     });
+    if (trackedProviderTurn) {
+      this.providerTurnLastWasMessage = false;
+      this.refreshProviderTurnSettleTimer();
+    }
+    const attestationRoot = this.delegatesAntigravityPermissions ? this.sessionCwd : undefined;
+    const context = attestationRoot ? this.attestAntigravityPermission(params.toolCall, attestationRoot, requestId) : undefined;
     this.ev.onEvent({
       kind: "permission_request",
       requestId,
       title: params.toolCall?.title ?? "Permission requested",
       options,
+      ...(attestationRoot ? { requestSource: "provider_tool" as const } : {}),
+      ...(context ? { context } : {}),
     });
     return result;
+  }
+
+  private attestAntigravityPermission(toolCall: unknown, root: string, requestId: string) {
+    const { tool, cwdFromUpdate, diagnostic, refusal } = this.antigravityCommandCorrelation.permission(toolCall);
+    const suffix = diagnostic ? ` ${diagnostic}` : "";
+    const reportDrop = (reason: string) =>
+      this.ev.onStderr(`Antigravity permission ${requestId} lacks containment evidence: ${reason}.${suffix}`);
+    if (refusal) {
+      reportDrop(refusal);
+      return { toolName: "run_command" };
+    }
+    const context = antigravityPermissionContext(tool, root, reportDrop);
+    const operation = context?.operation;
+    if (diagnostic && operation?.kind === "command" && operation.filesystem?.containment) {
+      if (cwdFromUpdate) operation.cwdSource = "acp_tool_update";
+      const source = cwdFromUpdate ? "matched tool update" : "permission frame";
+      this.ev.onStderr(`Antigravity permission ${requestId} attested cwd from its ${source}.${suffix}`);
+    }
+    return context;
+  }
+
+  private handleElicitation(params: unknown, reply: (response: CreateElicitationResponse) => void): void {
+    this.handoffQuiet = false;
+    if (this.disposed || this.transportClosed || this.closingSession || this.promptCancelling ||
+        this.providerTurnCancelling || this.establishingSession || this.suppressUpdates ||
+        !this.sessionId || !isRecord(params) || params.sessionId !== this.sessionId) {
+      reply({ action: "cancel" });
+      return;
+    }
+    const form = normalizeAcpFormElicitation(params);
+    if (!form || this.pendingElicitations.size >= 16) {
+      this.ev.onEvent({
+        kind: "error", nonFatal: true,
+        message: "Google Antigravity's question was declined because Wollipog could not display the form.",
+      });
+      reply({ action: "decline" });
+      return;
+    }
+    const providerTurn = !this.promptInFlight;
+    if (providerTurn && !this.ensureProviderInitiatedTurnStarted()) {
+      reply({ action: "cancel" });
+      return;
+    }
+    const requestId = `acp-elicitation:${randomUUID()}`;
+    // ACP session scope links the form to a specific call. Match the structured provider tool
+    // name observed on that call, never the form's text, the rendered title or the last tool seen.
+    const toolCallId = params.toolCallId;
+    const ownQuestion = typeof toolCallId === "string" && this.antigravityQuestionCalls.get(toolCallId) === true;
+    if (ownQuestion) this.antigravityQuestionCalls.set(toolCallId, false);
+    this.pendingElicitations.set(requestId, { form, reply });
+    if (providerTurn) this.refreshProviderTurnSettleTimer();
+    this.ev.onEvent({ kind: "question_request", requestId, questions: form.questions,
+      requestSource: ownQuestion ? "provider_question" : "provider_elicitation" });
   }
 
   private async handleRead(params: ReadTextFileRequest): Promise<ReadTextFileResponse> {
     this.assertActiveSession(params.sessionId);
     this.assertOrchestratorClientServiceRefused("filesystem reads");
-    return { content: await this.filesystem.read(params.path, params.line ?? undefined, params.limit ?? undefined) };
+    return this.runProviderTurnClientRequest(async () => ({
+      content: await this.filesystem.read(params.path, params.line ?? undefined, params.limit ?? undefined),
+    }));
   }
 
   private async handleWrite(params: WriteTextFileRequest): Promise<WriteTextFileResponse> {
     this.assertActiveSession(params.sessionId);
     this.assertOrchestratorClientServiceRefused("filesystem writes");
-    await this.filesystem.write(params.path, params.content);
-    this.ev.onEvent({ kind: "file_edit", path: params.path });
-    return {};
+    // The runner writes outside the agent's sandbox; a profile that withholds the service (it was
+    // never advertised to that agent) refuses any write the agent asks for anyway.
+    if (!acpClientFileWritesOffered(this.compatibility)) throw new Error("ACP filesystem writes are not offered to this agent");
+    return this.runProviderTurnClientRequest(async () => {
+      await this.filesystem.write(params.path, params.content);
+      this.ev.onEvent({ kind: "file_edit", path: params.path });
+      return {};
+    });
   }
 
   private async handleTerminalCreate(params: CreateTerminalRequest): Promise<CreateTerminalResponse> {
     this.assertActiveSession(params.sessionId);
     this.assertOrchestratorClientServiceRefused("terminal commands");
-    return this.terminals.create(params);
+    return this.runProviderTurnClientRequest(() => this.terminals.create(params));
   }
 
-  private handleTerminalOutput(params: TerminalOutputRequest): TerminalOutputResponse {
+  private handleTerminalOutput(params: TerminalOutputRequest): Promise<TerminalOutputResponse> {
     this.assertActiveSession(params.sessionId);
     this.assertOrchestratorClientServiceRefused("terminal commands");
-    return this.terminals.output(params.sessionId, params.terminalId);
+    return this.runProviderTurnClientRequest(() => this.terminals.output(params.sessionId, params.terminalId));
   }
 
   private handleTerminalWait(params: WaitForTerminalExitRequest): Promise<WaitForTerminalExitResponse> {
     this.assertActiveSession(params.sessionId);
     this.assertOrchestratorClientServiceRefused("terminal commands");
-    return this.terminals.wait(params.sessionId, params.terminalId);
+    return this.runProviderTurnClientRequest(() => this.terminals.wait(params.sessionId, params.terminalId));
   }
 
-  private handleTerminalKill(params: KillTerminalRequest): Record<string, never> {
+  private handleTerminalKill(params: KillTerminalRequest): Promise<Record<string, never>> {
     this.assertActiveSession(params.sessionId);
     this.assertOrchestratorClientServiceRefused("terminal commands");
-    this.terminals.kill(params.sessionId, params.terminalId);
-    return {};
+    return this.runProviderTurnClientRequest(() => {
+      this.terminals.kill(params.sessionId, params.terminalId);
+      return {};
+    });
   }
 
-  private handleTerminalRelease(params: ReleaseTerminalRequest): Record<string, never> {
+  private handleTerminalRelease(params: ReleaseTerminalRequest): Promise<Record<string, never>> {
     this.assertActiveSession(params.sessionId);
     this.assertOrchestratorClientServiceRefused("terminal commands");
-    this.terminals.release(params.sessionId, params.terminalId);
-    this.terminalEventOutput.delete(params.terminalId);
-    return {};
+    return this.runProviderTurnClientRequest(() => {
+      this.terminals.release(params.sessionId, params.terminalId);
+      this.terminalEventOutput.delete(params.terminalId);
+      return {};
+    });
   }
 
   private assertActiveSession(sessionId: unknown): asserts sessionId is string {
@@ -952,6 +1731,12 @@ export function isAgentAuthRequiredError(value: unknown): value is RpcError {
     (value as RpcError).code === -32000 &&
     (value as RpcError).transportFailure !== true
   );
+}
+
+/** The message of a thrown Error or JSON-RPC error object. */
+function errorMessage(error: unknown): string | undefined {
+  const message = error && typeof error === "object" ? (error as { message?: unknown }).message : undefined;
+  return typeof message === "string" ? message : undefined;
 }
 
 function runtimeCapabilities(negotiation: AcpNegotiation): AcpRuntimeCapabilities {

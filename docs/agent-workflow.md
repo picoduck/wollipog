@@ -7,6 +7,27 @@ review workflows, and `.github/ISSUE_REPORTING.md`. Repository workflows belong 
 
 ## Preflight and External Rules
 
+Read `IMPLEMENTATION.md` before changing code. Root `REVIEW.md` supplies repository-specific
+engineering criteria. Hosted reviews load its regular Git blob from the forge-reported base
+commit into the review prompt, recording the source commit and SHA-256 of its exact contents.
+For GitLab this is the merge request's pinned diff base. Missing guidance preserves the default
+contract; unreadable, non-text, non-regular or over-64-KiB guidance refuses snapshot preparation
+rather than silently dropping criteria. The PR's own guidance edits are reviewed as code changes,
+not applied as criteria. Criteria cannot change the fixed reviewer contract or approval gates.
+The shared cross-model-review skill and standalone controller are maintained in dev-box-setup.
+For a stacked PR, the source is its target branch's base commit, which may itself be unmerged;
+it is not proof that those criteria have passed review. Review the parent against its own base
+before landing the stack. Invalid base guidance also refuses a PR that repairs that file: a head
+edit cannot bypass the base policy. Repair requires the repository's existing authorized recovery
+process. Pure base-merge equivalence checks do not launch a reviewer or load criteria.
+
+On current peers, `get_review_session` and the completion prompt include the snapshot failure's
+stage, sanitized cause, retryability and correlation ID. The supervising Orchestrator can read the
+same details in the requester's session events. Match the correlation ID to the runner log.
+Retryable failures indicate likely transient forge connectivity problems. Failed preparation
+ends before the reviewer launches and uses no review attempt or provider usage. Older peers
+retain the generic snapshot refusal.
+
 Record the managed worktree/branch/base, campaign assignment, effective harness/model/effort,
 Custom or Full Control mode, human-established boundary and revisions, exact decision owners,
 compatibility, Human Required exceptions, evidence hosting/retention and reviewer provider/model.
@@ -28,9 +49,33 @@ provider, Human Required exceptions, unsupported or degraded capabilities, and e
 mandatory human rule with its exact source and typed route to the owner. It asks nothing and waits
 for nobody; the shipped authority reference lists what it names.
 
+Full Control Google Antigravity workers use their generated managed worktree at a verified
+github.com Location. Before dispatch, confirm the selected runner and control plane support the
+command broker, the machine reports its host prerequisites, and a cross-family reviewer is
+available. The runner uses native Linux, trusted system bubblewrap and Git, and a network policy
+that permits scoped forge operations. A packaged runner also needs trusted system Node.js 22.13
+or newer in `/usr/bin` or `/bin`. Check the project's own Node requirement if it is stricter.
+Each launch verifies the command namespace and requires the session-scoped Wollipog MCP server.
+
+- Run local build, test, and Git commands with `run_campaign_command`. Include the project’s
+  authorized commit identity when setting Git `user.name` and `user.email`.
+- Call `install_campaign_packages` without arguments when the project uses pnpm and approved
+  worktree setup has seeded the worktree-local store. The broker install is offline and frozen.
+- Use `run_campaign_forge` for `fetch`, `push`, `open_pull_request`, `view_pull_request`, and
+  `check_pull_request`. Push before opening. Prefer `Refs #N` for issue references.
+  Continue to use typed decisions for merge and branch deletion.
+
+A root's question to its owner, whatever its topic, must be an Owner Question through
+`request_owner_decision` with `kind: "question"`, never only prose. Never end a turn with a blocker
+that needs the owner without a typed request or a recorded handoff naming the reason and next
+action. Decide Orchestrator-owned implementation questions and follow-up acceptance, rejection or
+deferral yourself. On settlement, human handoffs reach the Inbox in one Campaign Handoffs status
+update. The update includes external handoffs when there is a human handoff. Acknowledge clears the
+notice, and the items and their next steps stay in Campaign Status.
+
 Installed or user-authored workflows are independent instructions. Name any unresolved mandatory
 human rule with its exact file, quoted requirement and affected action before proceeding to that
-gate. For example, an installed issue-workflow may require per-PR user merge/deletion approval,
+gate. For example, an installed third-party workflow may require consent to a disputed scope change,
 external private-bucket uploads or human evidence review; an installed issue-reporting skill may
 require user payload review. Those instructions are not changed by this repository's Full Control
 policy. Do not edit installed skills or live provider configuration to remove the conflict.
@@ -43,8 +88,7 @@ only as prose (#4137):
 - The child still files the exact typed decision, such as `pr_merge`, with
   `request_workflow_decision` and names the rule in `ownerRule` (`source`: the file; `quote`: the
   requirement, on one line), or with `wollipog decision request ... --owner-rule-source <path>
-  --owner-rule-quote <text>`. The occurrence is created human-owned (`owner_kept`) under any mode
-  or grant, reaches the owner's Inbox and Campaign Status under Waiting for You with the rule, and
+  --owner-rule-quote <text>`. The occurrence is created human-owned (`owner_kept`) unless an authenticated campaign-scoped personal-rule approval applies, reaches the owner's Inbox and Campaign Status under Waiting for You with the rule, and
   later requests for the same resource stay the owner's. The rule only narrows authority.
 - The root hands any occurrence already filed without the rule to the owner with
   `hand_workflow_decision_to_owner`.
@@ -96,8 +140,14 @@ claim. Before requesting a merge and again before enqueueing, run `pnpm check:pr
 against freshly fetched main. CI runs the same check on the pull request's merge commit and on
 each merge-group commit. If the claim is no longer greater than the commit it lands on, renumber
 to the version the check names. A pull request that claims no version is never affected. A renumber
-changes the pull request's own diff, so its next review round counts against the epoch's budget,
-even when it arrives inside a merge of main. A merge that keeps a claim above main needs no renumber.
+normally changes the pull request's own diff and spends an ordinary review round. The narrow
+exception is a qualifying two-parent base merge directly on the last valid reviewed head: if the
+runner proves that changes outside conflict hunks are only the exact declared protocol renumber,
+it can retain the base-merge round or reviewed-head equivalence treatment. See
+[Review Runs](agent-control.md#review-runs) for the proof requirements, generated-output checks,
+equivalence limits and peer-version requirements. Other commits, mixed edits, unsupported
+declarations and real or unproven changes still use the normal review-round budget and extension
+rules. A merge that keeps a claim above main needs no renumber.
 
 ## Decisions and Delivery
 
@@ -121,16 +171,21 @@ the forge at request time from the sources scope admission accepts (GitHub sub-i
 epic body's member checklist), never from agent text, and binds that read into the closure. The
 closure is Orchestrator-owned when every member is in the campaign's scope and closed as
 completed, and every work item of the epic itself is either delivered under the existing proof or
-a placeholder that was never dispatched. Anything else keeps the closure human-owned and names the
+server-derived epic tracking work. A tracking item has no open attempt, delivered attempt,
+verification, delivery, PR or recorded delivery-stage activity; ended tracking attempts alone do
+not disqualify it. Titles do not establish this fact. Incomplete migrated history retains ordinary
+delivery proof. Anything else keeps the closure human-owned and names the
 member: open (`epic_member_open`; close it through its own closure request first, then ask again),
 closed another way, outside scope (including a member added after launch that scope never
 admitted), or unreadable. An epic never closes while a member is open on the forge, even one whose
 own closure would pass. If a member joins, leaves or changes state before execution, the runner
-refuses the approval with `epic_members_changed`. A placeholder item of an epic closed this way no
-longer holds the campaign's completion, so the root need not mark it `scope_removed`; any epic
-item with an attempt still needs its own delivery. Not-planned closures, issues with a fixed-by
+refuses the approval with `epic_members_changed`. A tracking item of an epic closed this way no
+longer holds the campaign's completion, so the root need not mark it `scope_removed`. Campaign
+Status uses the same tracking predicate and closure receipt for item states, counts and recovery.
+An item with delivery activity or an open attempt still needs its own delivery. Not-planned closures, issues with a fixed-by
 plan and issues without members are unchanged. The member read needs runner protocol 278 and a
-GitHub repository; elsewhere the epic keeps the own-work proof and its closure stays human-owned.
+GitHub repository; the expanded tracking rule needs a control plane with the tracking history. Elsewhere the epic keeps the
+own-work proof and its closure stays human-owned.
 
 Custom preserves existing user approval rules. Full Control delegates an eligible exact decision
 only when the server-established human boundary, current occurrence owner and repository rules
@@ -148,7 +203,9 @@ own evidence. With runner protocol 351, a specific GitHub Actions job URL
 server matches the origin item's recorded PR to a head admitted for
 that item's child through a valid completed review session or consumed merge gate. Its runner reads GitHub to
 prove a failed merge-group run with that PR/head queue ref and ancestry, or a failed required check
-whose run names that PR/head. The exact job must belong to that run and point to the exact failed
+whose run names that PR/head. With protocol 378, a non-required failed job also qualifies when a
+failed required check belongs to that same run, PR and head; admission records both check runs.
+Passing or pending required checks retain the Decision Model fallback. The exact job must belong to that run and point to the exact failed
 check run; cancelled, skipped and passing jobs/checks do not qualify. The sanitized title or body
 must contain the check name verbatim, compared server-side to the name the runner reads from the
 forge. Only relatedness skips the Decision Model. Structural floors and
@@ -162,6 +219,13 @@ per read; a failed read immediately returns to the ordinary check. No agent-writ
 supplied admission can establish this basis. This proves the follow-up names a real failed check
 of the campaign's own PR, not causality. The Orchestrator's accept/adjudicate step and exact-payload
 publication review remain the semantic gate; all structural floors remain required.
+Follow-up origins may include issue-less investigation items when the server ledger proves this
+campaign's root created them, including its server-scheduled tasks. Protocol 371 is required on
+the root and publication requester's runners; older runners retain the refusal. Items with unknown
+history, child-created items, foreign items and items whose issue was cleared cannot establish
+this basis. Publication and scope admission record `issue-less campaign origin` with the proven
+item ids. Accepted recommendations, exact consumed publication lineage, related-follow-up
+authority and capacity limits still apply to every origin mix.
 Scope and closure use their dedicated exact typed routes. Current hosts without eligible issue
 authority retain human review even when the campaign requests Full Control. Use non-closing PR
 references in campaigns so merge cannot bypass the closure gate: write "Refs #N", and never put
@@ -175,6 +239,12 @@ accepts implement and "-ing" forms ("closing", "implements"), closes every refer
 one keyword, reads code and the title, and may differ per instance, so GitLab's own list of the issues
 a merge request closes decides where it disagrees with Wollipog's match. Delivery comments compare every
 acceptance criterion and cite the actual merge commit; report remaining original work candidly.
+
+An approved issue closure does not expire on age alone. Execution rechecks its payload digest,
+issue scope, policy revision, authority, bound child work, delivery proof and forge evidence.
+A changed binding refuses the approval; the refusal identifies the condition that changed.
+Human-owned closures remain human-owned. Offline runners and temporary evidence-read failures
+retain their existing retry and recovery rules; an approval is never proof of forge execution.
 
 An uncertain consumed issue closure is recovered by the server's read-only forge reconciliation
 (runner protocol 355+). It never repeats the comment or closure. The issue must read closed with
@@ -193,13 +263,15 @@ cross-model review, including from an isolated campaign child. Follow the shippe
 skill: provide the brief, let the completion continuation arrive when idle, read the full verdict
 and report, adjudicate findings, and push fixes before delta rounds. A rewritten head starts a new
 review epoch. One plain merge of the moved base branch directly on the last valid head, changing
-nothing outside its conflict blocks, gets a reviewed round that does not use the epoch's budget. If
-that head was upvoted and the merge leaves the pull request's own diff byte-identical, the run records
-an equivalence and no reviewer runs (protocol 277, #4075; the proof is in `docs/agent-control.md`).
-Anything the runner cannot prove counts against the budget: a second merge before the first one's
-review, any commit after the merge, and any edit outside a conflict block, including a protocol
-renumber's changes to the ledger, capability floors, comments or docs. Those change the pull
-request's own diff, so a review has to cover them. Exhausted rounds require the exact
+nothing outside its conflict blocks except a strictly proven protocol renumber, gets a reviewed
+round that does not use the epoch's budget. If that head was upvoted and the merge leaves the pull
+request's own diff unchanged under the runner's equivalence proof (which permits that same proven
+renumber), the run records an equivalence and no reviewer runs (protocol 277, #4075; the renumber
+exception requires runner v354, #4399). See [Review Runs](agent-control.md#review-runs) for the
+proof and compatibility requirements. Anything the runner cannot prove counts against the budget:
+a second merge before the first one's review, any commit after the merge, and edits outside a
+conflict block other than the proven renumber. Real or unproven changes to the ledger, capability
+floors, comments or docs still require ordinary review. Exhausted rounds require the exact
 `review_round_extension` decision; its
 default owner is human. Full Control owns it only within a server-enforced cap per pull request of
 the run's configured round budget once more (the owner approved this change to the #3369 decision);
@@ -238,7 +310,10 @@ Wollipog; report provider-exit deferrals. Parent verification, rather than idlen
 
 For a failed child, use `verify_campaign_child` with its exact last completed top-level report.
 The report must still stand: a newer completed report, a real later prompt or a later campaign
-assignment supersedes it. A system notice that produced no completed response does not supersede
+assignment supersedes it. An assignment supersedes it while its attempt is open. After the
+attempt ends it stops superseding only while the child's history has not moved since the attempt
+opened, as when a delivery record closes it at once; any later event of any kind supersedes it
+again. A system notice that produced no completed response does not supersede
 it only when durable server-recorded command provenance proves it was an informational restart
 notice. Decision resumes, review continuations, PR-watch wakes and campaign continuations can
 carry work, so they still supersede reports. Unknown legacy
@@ -304,3 +379,13 @@ The hosting-stack restriction remains absolute for a hosted agent, including det
 Deployment is a separately authorized handoff to an operator proven to be outside that stack.
 Do not refresh primary main while its file watcher would deploy code. Report the deployed commit
 when known; a merge does not prove deployment.
+
+
+### Personal Instructions in Full Control
+
+For the authenticated, campaign-scoped personal-rule Owner Approval alternative (v364), follow
+[Personal Instructions in Full Control](../skills/using-wollipog/references/campaign-authority.md#personal-instructions-in-full-control).
+Never infer authorship from a path. Repository rules, installed skills, Human Required rules,
+Custom and unverifiable sources retain their human gates. The root first reports every exact
+rule set aside, its source/quote, categories and approval occurrence; report later confirmations
+before relying on them. Each action still requires its own exact typed approval and consumption.

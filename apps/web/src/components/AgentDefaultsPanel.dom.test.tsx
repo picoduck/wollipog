@@ -141,7 +141,7 @@ async function choose(label: string, option: string): Promise<void> {
   const trigger = body().querySelector<HTMLButtonElement>(`[role="dialog"] [aria-label^="${label}:"]`);
   assert.ok(trigger, `expected ${label} select`);
   await act(async () => trigger.click());
-  const choice = [...body().querySelectorAll<HTMLButtonElement>('[role="option"]')].find((candidate) =>
+  const choice = [...body().querySelectorAll<HTMLButtonElement>('[role="option"], [data-model-choice]')].find((candidate) =>
     (candidate.textContent ?? "").startsWith(option));
   assert.ok(choice, `expected ${option} option in ${label}`);
   await act(async () => choice.click());
@@ -275,6 +275,99 @@ test("Edit… opens the agent's dialog; Save Defaults saves, closes, updates the
     assert.equal(row(fixture.container, "Codex App Server").querySelector(".setting-row-desc")?.textContent,
       "Luna, high effort, Full Access (No Sandbox)");
     assert.ok(focused() === edit, "focus is on Edit…");
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("Antigravity shows each selected model's advertised efforts and can save a model with no efforts", async () => {
+  const option = view().defaults[2]!;
+  option.agentId = "google-antigravity";
+  option.name = "Google Antigravity";
+  option.installations[0]!.models = [
+    { id: "pro", displayName: "Fixture Pro", efforts: ["low", "xhigh"] },
+    { id: "flash", displayName: "Fixture Flash", efforts: ["quick", "adaptive"] },
+    { id: "experimental", displayName: "Fixture Experimental" },
+  ];
+  const saved: unknown[] = [];
+  const fixture = await renderPanel(transport(async (_path, init) => {
+    if (init?.method === "PUT") saved.push(JSON.parse(String(init.body)).config);
+    return json({ defaults: [option] });
+  }));
+  try {
+    await openEditor(fixture.container, option.name);
+    await choose("Model", "Fixture Pro");
+    await choose("Reasoning Effort", "Extra High");
+    await choose("Model", "Fixture Flash");
+    const effort = buttonNamed(/^Reasoning Effort:/, dialog());
+    assert.match(effort.getAttribute("aria-label") ?? "", /Wollipog Default/);
+    const readChoices = async () => {
+      await act(async () => effort.click());
+      return [...body().querySelectorAll('[role="listbox"][aria-label="Reasoning Effort"] [role="option"]')]
+        .map((node) => node.querySelector(".ui-select-option-body > span")?.textContent);
+    };
+    assert.deepEqual(await readChoices(), ["Wollipog Default", "Quick", "Adaptive"]);
+    await act(async () => effort.click());
+    await choose("Model", "Fixture Experimental");
+    assert.deepEqual(await readChoices(), ["Wollipog Default"]);
+    await act(async () => effort.click());
+    await act(async () => buttonNamed("Save Defaults").click());
+    assert.deepEqual(saved, [{ model: "experimental" }]);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("saving unsupported Antigravity Full Permissions Mode leaves the preference intact", async () => {
+  const option = {
+    ...view().defaults[2]!,
+    agentId: "google-antigravity",
+    name: "Google Antigravity",
+    preference: { permissionMode: "antigravity-full-permissions" },
+    compatibleInstallations: 0,
+  };
+  option.installations[0]!.permissionModes = ["auto"];
+  const methods: string[] = [];
+  const fixture = await renderPanel(transport(async (_path, init) => {
+    methods.push(init?.method ?? "GET");
+    return json({ defaults: [option] });
+  }));
+  try {
+    await openEditor(fixture.container, option.name);
+    const mode = buttonNamed("Permission Mode: Full Permissions Mode", dialog());
+    await act(async () => buttonNamed("Save Defaults").click());
+    await settle();
+    assert.deepEqual(methods, ["GET"], "the editor neither writes nor resets the preference");
+    assert.ok(focused() === mode, "Save Defaults moves focus to the incompatible selection");
+    assert.equal(mode.getAttribute("aria-invalid"), "true");
+    assert.match(row(fixture.container, option.name).textContent ?? "", /Full Permissions Mode.*Not available on any machine/);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("Antigravity explains when Full Permissions Mode is unavailable with the selected model", async () => {
+  const base = view().defaults[2]!;
+  const permissionMode = "antigravity-full-permissions";
+  const fixture = await renderPanel(transport(async () => json({ defaults: [{
+    ...base,
+    agentId: "google-antigravity",
+    name: "Google Antigravity",
+    installations: [
+      { ...base.installations[0]!, models: [{ id: "a", displayName: "Model A" }], permissionModes: ["auto", permissionMode] },
+      { ...base.installations[0]!, runnerId: "other", models: [{ id: "b", displayName: "Model B" }], permissionModes: ["auto"] },
+    ],
+    preference: { permissionMode },
+    compatibleInstallations: 1,
+  }] })));
+  try {
+    await openEditor(fixture.container, "Google Antigravity");
+    await choose("Model", "Model B");
+    const mode = buttonNamed("Permission Mode: Full Permissions Mode", dialog());
+    assert.equal(mode.getAttribute("aria-invalid"), "true");
+    assert.match(dialog().textContent ?? "", /Not available on any machine with the selected model and reasoning effort/);
+    await choose("Model", "Model A");
+    assert.equal(mode.getAttribute("aria-invalid"), null);
   } finally {
     await fixture.cleanup();
   }

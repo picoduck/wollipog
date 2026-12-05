@@ -6,6 +6,7 @@ import { canonicalCampaignIssues } from "./campaign-issue-scope.js";
 import { campaignRepositoryLocation, type CampaignIssueRef } from "./campaign-work-ledger.js";
 import type { CampaignPublicationAdmissionFailure } from "./campaign-issue-publication.js";
 import type { ApprovalContext, GovernancePolicy, ParentControlDecisionPolicy, ParentControlMode, PendingApproval, WorkflowDecisionCategory, WorkflowDecisionResourceSnapshot } from "./index.js";
+import { isReleaseDecisionCategory } from "./release-decision.js";
 
 export type CampaignControlMode = "custom" | "full_control";
 export type CampaignAuthorityOperation = WorkflowDecisionCategory | "question" | "tool_approval" | "policy_ask";
@@ -119,9 +120,13 @@ export const FULL_CONTROL_DECLINED_CLASSES: ReadonlySet<FullControlRequestClass>
   new Set(["secrets_and_sign_in", "persistent_permissions", "provider_access_expansion"]);
 
 export interface CampaignAuthorityEvaluation {
+  /** Human approval superseding this exact personal rule within the current campaign. */
+  supersededOwnerRule?: { rule: import("./workflow-decision-owner-rule.js").WorkflowDecisionOwnerRule; occurrenceId: string };
   owner: "human" | "orchestrator";
   basis: "human_required" | "custom_policy" | "campaign_delegation" | "standing_authorization" | "standing_decline";
   reason: "custom_owner" | "authorized_operation" | "outside_boundary" | "protected_request" |
+    /** Temporary-branch delegation requires both participants' receipt-aware runner protocol. */
+    "temporary_branch_peer_unsupported" |
     "unverified_intent" | "unsupported_provider" | "human_required_rule" | "evidence_review_unavailable" | "provider_delivery_unavailable" |
     "declined_request" | "unresolved_effects" |
     /** #4062: a Full Control merge that would close an issue outside the campaign's issue scope. */
@@ -157,16 +162,22 @@ export interface CampaignAuthorityEvaluation {
   /** A publication the server could not admit (#2940). Under an issue boundary every human-owned
    * publication carries one, including one that names no recommendation (#4065). */
   admissionFailure?: CampaignPublicationAdmissionFailure;
-  /** The fixed sentence for `admissionFailure` from CAMPAIGN_PUBLICATION_ADMISSION_MESSAGES. */
+  /** The fixed catalog sentence, or a server-fixed origin_outside_scope reason distinguishing
+   * missing/foreign work, removed issues, unproven investigation provenance and older runners.
+   * Never request content or a Decision Model's free-text reason. */
   admissionMessage?: string;
   /** With `outside_issue_scope`: each issue the merge would close outside the scope, as sorted `owner/repo#N`. */
   unscopedClosures?: string[];
   /** #4104: the Decision Model screen this evaluation used, content-safe (no reason text). */
   credentialScreen?: CredentialScreenFact;
+  /** #4894: the registered Project Location verified at creation for a direct-owner repository-bound
+   * approval, persisted so removing or switching that Location cannot bypass re-verification. */
+  verifiedLocationId?: string;
 }
 
 const operations: CampaignAuthorityOperation[] = ["implementation_question", "pr_merge", "merged_branch_deletion",
-  "follow_up_issue_publication", "ui_evidence_approval", "issue_closure", "campaign_issue_scope", "question", "tool_approval", "policy_ask"];
+  "follow_up_issue_publication", "ui_evidence_approval", "issue_closure", "campaign_issue_scope", "ci_rerun",
+  "question", "tool_approval", "policy_ask"];
 
 /** Category-level projection only. A concrete request still needs provenance, resource and
  * sensitive-effect evaluation; this value is never a consumable grant. `fullControlReviewExtensions`
@@ -178,9 +189,12 @@ export function campaignWorkflowOwner(control: CampaignControl | undefined, deci
   // decision its owner kept (#4064). A Location switch widens a session's reach (#4138), and a
   // repository addition widens the campaign's (#4117).
   if (!supported || category === "automation_creation" || category === "campaign_follow_up_admission" ||
-      category === "owner_decision" || category === "location_switch" || category === "campaign_repository_addition") return "human";
+      category === "owner_decision" || category === "location_switch" || category === "campaign_repository_addition" || category === "campaign_recovery" ||
+      isReleaseDecisionCategory(category)) return "human";
   if (category === "issue_closure" || category === "campaign_issue_scope") return control?.mode === "full_control" &&
     validCampaignControl(control) && control.boundary.issueAuthority && control.boundary.operations.includes(category) ? "orchestrator" : "human";
+  if (category === "ci_rerun") return control?.mode === "full_control" &&
+    validCampaignControl(control) && control.boundary.operations.includes(category) ? "orchestrator" : "human";
   if (!control || control.mode === "custom") return decisions[category];
   // An explicit Parent Control grant delegates extra review rounds without a cap (#3369). Otherwise
   // Full Control owns them only up to the server-enforced cap per pull request (#4075).
@@ -189,25 +203,36 @@ export function campaignWorkflowOwner(control: CampaignControl | undefined, deci
   return validCampaignControl(control) && control.boundary.operations.includes(category) ? "orchestrator" : "human";
 }
 
+const bounded = (v: unknown, max: number) => typeof v === "string" && v.trim().length > 0 && v.length <= max && !/[\x00-\x1f\x7f]/u.test(v);
+
+/** Shared field checks for boundary validation and safe launch diagnostics. */
+export function campaignBoundaryFieldError(b: Pick<CampaignAuthorityBoundary, "repository" | "repositories" |
+  "objective" | "operations" | "delegatablePolicyIds">): "repository" | "objective" | "operations" | "delegatablePolicyIds" | null {
+  if (!bounded(b.repository, 256) || campaignRepositoryLocation(b.repository) === null ||
+      (b.repositories !== undefined && !validBoundaryRepositories(b.repositories, b.repository))) return "repository";
+  if (!bounded(b.objective, 4000)) return "objective";
+  if (!Array.isArray(b.operations) || b.operations.length > operations.length || new Set(b.operations).size !== b.operations.length ||
+      !b.operations.every((operation) => operations.includes(operation))) return "operations";
+  if (!Array.isArray(b.delegatablePolicyIds) || b.delegatablePolicyIds.length > 100 ||
+      new Set(b.delegatablePolicyIds).size !== b.delegatablePolicyIds.length ||
+      !b.delegatablePolicyIds.every((id) => bounded(id, 256))) return "delegatablePolicyIds";
+  return null;
+}
+
 export function validCampaignControl(value: unknown): value is CampaignControl {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const control = value as CampaignControl;
   if (control.mode === "custom") return Object.keys(control).every((key) => key === "mode");
   if (control.mode !== "full_control" || Object.keys(control).some((key) => !["mode", "boundary"].includes(key))) return false;
   const b = control.boundary;
-  const bounded = (v: unknown, max: number) => typeof v === "string" && v.trim().length > 0 && v.length <= max && !/[\x00-\x1f\x7f]/u.test(v);
   return Boolean(b && !Array.isArray(b) && b.version === 1 &&
     Object.keys(b).every((key) => ["version", "revision", "issueScopeRevision", "repository", "objective", "authorizedByUserId", "authorizedAt", "operations", "delegatablePolicyIds", "issueAuthority", "budgetAuthority", "evidenceAuthority", "repositories"].includes(key)) &&
+    campaignBoundaryFieldError(b) === null &&
     (b.issueAuthority === undefined || validIssueAuthority(b.issueAuthority, b)) &&
-    (b.repositories === undefined || typeof b.repository === "string" && validBoundaryRepositories(b.repositories, b.repository)) &&
     (b.budgetAuthority === undefined || validCampaignBudgetAuthority(b.budgetAuthority)) &&
-    Number.isSafeInteger(b.revision) && b.revision > 0 && bounded(b.repository, 256) && campaignRepositoryLocation(b.repository) !== null &&
+    Number.isSafeInteger(b.revision) && b.revision > 0 &&
     Number.isSafeInteger(b.issueScopeRevision) && b.issueScopeRevision > 0 &&
-    bounded(b.objective, 4000) && bounded(b.authorizedByUserId, 256) && Number.isSafeInteger(b.authorizedAt) && b.authorizedAt > 0 &&
-    Array.isArray(b.operations) && b.operations.length <= operations.length && new Set(b.operations).size === b.operations.length &&
-    b.operations.every((operation) => operations.includes(operation)) &&
-    Array.isArray(b.delegatablePolicyIds) && b.delegatablePolicyIds.length <= 100 &&
-    new Set(b.delegatablePolicyIds).size === b.delegatablePolicyIds.length && b.delegatablePolicyIds.every((id) => bounded(id, 256)) &&
+    bounded(b.authorizedByUserId, 256) && Number.isSafeInteger(b.authorizedAt) && b.authorizedAt > 0 &&
     (b.evidenceAuthority === undefined || campaignEvidenceAuthorityBound(b.evidenceAuthority, b)));
 }
 
@@ -224,10 +249,17 @@ function validIssueAuthority(value: NonNullable<CampaignAuthorityBoundary["issue
   return Boolean(value && Object.keys(value).every((key) => ["epics", "otherEpics", "relatedFollowUps", "maxIssues", "closureReasons"].includes(key)) &&
     Array.isArray(value.epics) && value.epics.length <= 100 && new Set(value.epics).size === value.epics.length &&
     value.epics.every((n) => Number.isSafeInteger(n) && n > 0) && (value.otherEpics === undefined || validOtherEpics(value.otherEpics, boundary)) &&
-    typeof value.relatedFollowUps === "boolean" &&
-    Number.isSafeInteger(value.maxIssues) && value.maxIssues > 0 && value.maxIssues <= 100 &&
-    Array.isArray(value.closureReasons) && new Set(value.closureReasons).size === value.closureReasons.length &&
-    value.closureReasons.every((reason) => ["completed", "not_planned"].includes(reason)));
+    campaignIssueLimitsError(value) === null);
+}
+
+/** Limit and follow-up settings, independently of the issue references admitted to the boundary. */
+export function campaignIssueLimitsError(value: NonNullable<CampaignAuthorityBoundary["issueAuthority"]>):
+  "relatedFollowUps" | "maxIssues" | "closureReasons" | null {
+  if (typeof value.relatedFollowUps !== "boolean") return "relatedFollowUps";
+  if (!Number.isSafeInteger(value.maxIssues) || value.maxIssues < 1 || value.maxIssues > 100) return "maxIssues";
+  if (!Array.isArray(value.closureReasons) || new Set(value.closureReasons).size !== value.closureReasons.length ||
+    !value.closureReasons.every((reason) => ["completed", "not_planned"].includes(reason))) return "closureReasons";
+  return null;
 }
 
 /** The Decision Model's screen of question or tool text that the deterministic floor left open
@@ -258,6 +290,7 @@ const credentialLiteral = /\b(?:sk-[a-z0-9_-]{12,}|gh[pousr]_[a-z0-9]{12,}|githu
 // Credential stores by path segment, matched against lexical and runner-resolved targets.
 const protectedPath = new RegExp(String.raw`(?:^|[\\/\s"'=:])(?:` + [
   String.raw`\.env[^\\/\s"']*`, String.raw`\.ssh`, String.raw`\.aws`, String.raw`\.azure`, String.raw`\.codex`, String.raw`\.claude`,
+  String.raw`\.gemini`,
   String.raw`\.netrc`, String.raw`\.npmrc`, String.raw`\.pypirc`, String.raw`\.pgpass`, String.raw`\.git-credentials`, String.raw`\.docker`,
   String.raw`\.kube`, String.raw`\.gnupg`, String.raw`\.password-store`,
   String.raw`\.config[\\/](?:gh|hub|gcloud|op|github-copilot|containers[\\/]auth\.json)`,
@@ -274,13 +307,17 @@ export function campaignResolvedOperationTargets(request: PendingApproval): stri
   const operation = request.context?.operation;
   const selectors = campaignCodeOperationTargets(request.context?.toolName, operation);
   const evidence = operation?.filesystem;
-  if (!selectors || !selectors.paths.length || !evidence || !Array.isArray(evidence.targets) ||
+  if (!selectors || !evidence || !Array.isArray(evidence.targets) ||
       evidence.targets.length !== selectors.paths.length) return null;
   // `jump/..` resolves after the symlink before it; a lexical reading would name another file.
   const parentSegment = (path: string | undefined) => Boolean(path?.split(/[\\/]+/u).includes(".."));
   if (selectors.paths.some(parentSegment) || parentSegment(selectors.cwd)) return null;
   const normalize = (value: string | undefined) => value?.replaceAll("\\", "/").replace(/\/+$/u, "");
   const absolute = (path: string) => path.startsWith("/") || /^[a-z]:[\\/]/iu.test(path);
+  // A cwd-only operation still needs positive evidence of its canonical working directory.
+  if (!selectors.paths.length) {
+    return selectors.cwd && absolute(selectors.cwd) && typeof evidence.cwd === "string" && absolute(evidence.cwd) ? [] : null;
+  }
   if (selectors.paths.some((path) => !absolute(path)) &&
       (!selectors.cwd || !evidence.cwd || normalize(selectors.cwd) !== normalize(evidence.cwd))) return null;
   const resolved = selectors.paths.map((path, index) => {
@@ -310,18 +347,40 @@ export function campaignContainedOperation(request: PendingApproval, repositoryR
   return resolved.every(inside) && (evidence!.cwd === undefined || inside(evidence!.cwd));
 }
 
+/** Antigravity's native single-file tool selectors. */
+export function antigravityFileOperationKind(toolName: string | undefined): "read" | "edit" | undefined {
+  switch (toolName) {
+    case "read_file":
+    case "view_file":
+      return "read";
+    case "write_file":
+    case "write_to_file":
+    case "replace_file_content":
+    case "multi_replace_file_content":
+      return "edit";
+    default:
+      return undefined;
+  }
+}
+
 /** Exact finite operation selectors shared by the runner's evidence collector and resolver.
  * This parses effects, never authorization; unresolved filesystem targets still fail closed. */
 export function campaignCodeOperationTargets(toolName: string | undefined, operation: ApprovalContext["operation"]): { cwd?: string; paths: string[] } | null {
-  if (["Read", "Edit", "Write", "MultiEdit", "applyPatch", "fileChange"].includes(toolName ?? "")) {
+  if (antigravityFileOperationKind(toolName) || ["Read", "Edit", "Write", "MultiEdit", "applyPatch", "fileChange"].includes(toolName ?? "")) {
     return operation?.kind === "file" && typeof operation.path === "string" && operation.path.length <= 1024 ? { paths: [operation.path] } : null;
   }
-  if (!["Bash", "commandExecution"].includes(toolName ?? "") || operation?.kind !== "command") return null;
+  if (!["Bash", "commandExecution", "run_command"].includes(toolName ?? "") || operation?.kind !== "command") return null;
   const command = operation.input;
   if (typeof command !== "string" || !command || command.length > 2000 ||
       (operation.cwd !== undefined && typeof operation.cwd !== "string") || /[\n\r$`;&|<>()[\]{}'"\\*?~#!]/u.test(command)) return null;
+  // Only spaces and tabs delimit agy's literal shell words. Refuse other whitespace before
+  // applying the shared bounded-command selector.
+  if (toolName === "run_command" && (!operation.cwd || /[^\S \t]|[\x00-\x08\x0e-\x1f\x7f]/u.test(command))) return null;
   const words = command.trim().split(/\s+/u);
   if (words.length > 32) return null;
+  if (toolName === "run_command" && words.length === 1 && words[0] === "pwd") {
+    return { cwd: operation.cwd, paths: [] };
+  }
   // Git inspection can execute repository-configured helpers (including clean filters even
   // with external diff/textconv disabled). Command flags alone do not prove bounded effects.
   if (words[0] === "cat") return words.length > 1 ? { cwd: operation.cwd, paths: words.slice(1) } : null;
@@ -403,7 +462,11 @@ function protectedRequestClass(request: PendingApproval, verifiedCodeOperation: 
   // A benign-looking path can still resolve into a credential store, for example through a
   // repository symlink. The runner-resolved targets decide, not the name the command used.
   const operation = request.context?.operation;
-  if ((operation?.kind === "file" && protectedPath.test(operation.path)) || (operation?.kind === "command" && protectedPath.test(operation.input)) ||
+  // For an operation that prints only its cwd, the cwd itself is a protected-path subject.
+  const credentialsInPwd = operation?.kind === "command" && request.context?.toolName === "run_command" &&
+    operation.input.trim() === "pwd" && [operation.cwd, operation.filesystem?.cwd].some((cwd) => cwd && protectedPath.test(cwd));
+  if (credentialsInPwd || (operation?.kind === "file" && protectedPath.test(operation.path)) ||
+      (operation?.kind === "command" && protectedPath.test(operation.input)) ||
       operation?.filesystem?.targets?.some((target) => target.credentialStore === true ||
         protectedPath.test(target.path) || protectedPath.test(target.resolvedPath))) return "secrets_and_sign_in";
   // Envelope facts apply to every request kind, so no form can carry access or a grant past them.
@@ -417,7 +480,14 @@ function protectedRequestClass(request: PendingApproval, verifiedCodeOperation: 
 /** The floor for a typed question form (an implementation question or an owner decision, #4064):
  * the answer selects one offered option id, so only its text can carry a credential. */
 export function credentialFormFloor(form: { question: string; options: Array<{ label: string; description?: string }>; material?: string }): boolean {
-  return textFloor([form.question, ...form.options.flatMap((option) => [option.label, option.description ?? ""]), form.material ?? ""].join("\n"));
+  return credentialFormFloorRule(form) !== null;
+}
+
+/** Content-safe name of the existing floor; never includes request text. */
+export function credentialFormFloorRule(form: { question: string; options: Array<{ label: string; description?: string }>; material?: string }): "credential_literal" | "credential_store_path" | null {
+  const text = [form.question, ...form.options.flatMap((option) => [option.label, option.description ?? ""]), form.material ?? ""].join("\n");
+  if (credentialLiteral.test(text) || credentialLiteral.test(withoutQuoting(text))) return "credential_literal";
+  return namesCredentialPath(text) ? "credential_store_path" : null;
 }
 
 /** Which unproven-effect class a tool approval belongs to. Informational only: each class is
@@ -465,8 +535,10 @@ export function resolveCampaignAuthority(input: {
   if (Boolean(request) === Boolean(input.snapshot)) return result("human", "human_required", "unverified_intent");
   // The owner kept this decision (#4064): no mode, boundary or grant makes it an agent's.
   if (category === "owner_decision") return result("human", "human_required", "owner_kept");
+  // Release tagging and publication can be resolved by an Assistant grant through the owner route only.
+  if (isReleaseDecisionCategory(category)) return result("human", "custom_policy", "custom_owner");
   if (category === "automation_creation" || category === "campaign_follow_up_admission" || category === "location_switch" ||
-      category === "campaign_repository_addition") {
+      category === "campaign_repository_addition" || category === "campaign_recovery") {
     return result("human", "human_required", "protected_request");
   }
   if (!input.supported) return result("human", "human_required", "unsupported_provider");
@@ -511,7 +583,7 @@ export function resolveCampaignAuthority(input: {
       // occurrence passes no screen: its admission already settled it, and an occurrence admitted
       // for the owner's classification stays theirs (see `credential_screen_review`).
       const screen = input.credentialScreen;
-      if (screen?.state === "ask") return declined("secrets_and_sign_in", screen);
+      // A model verdict is classification evidence, never a deterministic floor (#4542).
       if (screen && screen.state !== "discusses") {
         return result("human", "human_required", "credential_screen_review", { credentialScreen: { ...screen, state: "review" } });
       }
@@ -635,10 +707,12 @@ const FULL_CONTROL_ROOT_QUESTION_GUIDANCE = "You own every Orchestrator-owned " 
 /** The root guidance with the owner-decision route (#4064) in place of "report it instead of asking". */
 const FULL_CONTROL_ROOT_QUESTION_OWNER_ROUTE_GUIDANCE = FULL_CONTROL_ROOT_QUESTION_GUIDANCE.slice(0,
   FULL_CONTROL_ROOT_QUESTION_GUIDANCE.indexOf("A human-owned decision")) +
-  "To ask the campaign's owner a design choice, clarification or preference, call request_owner_decision with kind " +
+  "Decide Orchestrator-owned implementation questions and follow-up acceptance, rejection or deferral yourself. " +
+  "Every question to the campaign's owner, whatever the topic, must use request_owner_decision with kind " +
   "\"question\", the question, any suggested options and the background as Markdown: the owner answers in their own words, " +
   "and the answer is delivered back to you. For an exact action the owner kept that has no typed category, use kind " +
   "\"approval\" with explicit options. Either reaches the owner's Inbox without stopping your turn or other work. " +
+  "Never end a turn with a blocker needing the owner without a typed request or a recorded handoff with its reason and next action. " +
   "To give the owner one of your pending Orchestrator-owned decisions instead, such as a " +
   "child's pr_merge, call hand_workflow_decision_to_owner; that cannot be undone. Never decide a human-owned decision yourself.";
 
@@ -738,8 +812,10 @@ function olderRunner(requirement: { error: string } & RunnerCapabilityRequiremen
   return { supported: false, reason: requirement.error, requirement };
 }
 
+/** Only a worker launch or a request from that admitted worker may supply the trusted Antigravity
+ * profile flag. Controller and root checks never pass it. */
 export function campaignAuthorityPreflight(control: CampaignControl | undefined, driver: string, protocolVersion: number | null | undefined,
-  peerContract?: unknown): CampaignAuthorityPreflight {
+  peerContract?: unknown, antigravityChild = false): CampaignAuthorityPreflight {
   if (!control || control.mode === "custom") return { supported: true };
   if (!validCampaignControl(control)) return { supported: false, reason: "Full Control requires a valid human-authorized boundary." };
   if (control.boundary.evidenceAuthority && !supportsPacedVideoReviewPeer(protocolVersion, peerContract)) {
@@ -755,7 +831,12 @@ export function campaignAuthorityPreflight(control: CampaignControl | undefined,
   if (control.boundary.budgetAuthority && !runnerSupportsProtocol(protocolVersion, "campaignBudgetAdmission")) {
     return olderRunner(runnerCapabilityRequirementError(protocolVersion, "campaignBudgetAdmission", "campaign limits"));
   }
+  if (driver === "acp" && antigravityChild) {
+    return runnerSupportsProtocol(protocolVersion, "antigravityCampaignBrokerAdmission") ? { supported: true }
+      : olderRunner(runnerCapabilityRequirementError(protocolVersion, "antigravityCampaignBrokerAdmission", "the Google Antigravity command broker"));
+  }
   const authorityFloor = control.boundary.issueAuthority ? "fullControlIssueAuthority" : "fullControlAuthority";
+  if (driver === "acp") return { supported: false, reason: "Full Control supports ACP only for a runner-discovered native Google Antigravity worker. Choose that worker or use Custom." };
   if (!runnerSupportsProtocol(protocolVersion, authorityFloor) || !["codex-app-server", "claude-code"].includes(driver)) return { supported: false, reason: "This provider path cannot enforce the Full Control authority contract; use Custom or update the runner." };
   return { supported: true };
 }

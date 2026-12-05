@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import fc from "fast-check";
 import type {
@@ -11,8 +13,6 @@ import type {
   DurableSessionCommand,
   GitSummaryInfo,
   ManagedBackgroundJobSnapshot,
-  PodContextEntry,
-  PodView,
   ProjectView,
   QueuedPromptView,
   ReconcileWorkflowActionMessage,
@@ -20,7 +20,6 @@ import type {
   type ForgeDecisionActionResultMessage,
   ResourceScope,
   RunnerMetadata,
-  RunView,
   SessionEvent,
   SessionNamingRunnerErrorCode,
   SessionReminderView,
@@ -36,7 +35,6 @@ import type {
   SteerSessionMessage,
   SteerSessionResultMessage,
   WorkspaceReference,
-  WorkflowDefinitionSpec,
   ProviderAccountDefinition,
 } from "@wollipog/protocol";
 import { PROVIDER_ACCOUNT_CHOICE_REQUIRED, supportsClaudeProjectMemory } from "@wollipog/protocol";
@@ -139,7 +137,7 @@ async function proposeSeedEpic(svc: SessionsService, db: ControlPlaneDb, hub: Fa
  * runtime and runner handler restored.
  */
 async function createWithIssueListReading<T extends { ok: boolean; data?: { id: string } }>(
-  svc: SessionsService, db: ControlPlaneDb, hub: FakeHub, numbers: number[], create: () => T): Promise<T> {
+  svc: SessionsService, db: ControlPlaneDb, hub: FakeHub, numbers: number[], create: () => T, repository = "team/repo"): Promise<T> {
   const internals = svc as unknown as { decisionRuntime: DecisionRuntime };
   const previousRuntime = internals.decisionRuntime;
   const previousHandler = hub.requestHandler;
@@ -149,8 +147,8 @@ async function createWithIssueListReading<T extends { ok: boolean; data?: { id: 
   hub.requestHandler = (message) => {
     if (message.type === "campaign_issue_scope" && message.operation === "inspect") {
       const issues = message.issues ?? [];
-      return { type: "campaign_issue_scope_result", requestId: message.requestId, sessionId: message.sessionId, ok: true, repository: "team/repo",
-        candidates: issues.map((number) => ({ issue: { repository: "team/repo", number }, title: `Issue ${number}`, source: "member_checklist" as const })),
+      return { type: "campaign_issue_scope_result", requestId: message.requestId, sessionId: message.sessionId, ok: true, repository,
+        candidates: issues.map((number) => ({ issue: { repository, number }, title: `Issue ${number}`, source: "member_checklist" as const })),
         ...(message.facts ? { issueFacts: issues.map((number) => ({ number, kind: "issue" as const, state: "open" as const, labels: [], assignees: [],
           title: `Issue ${number}`, bodyExcerpt: "" })) } : {}) };
     }
@@ -168,8 +166,8 @@ async function createWithIssueListReading<T extends { ok: boolean; data?: { id: 
       const prompt = hub.sentOfType("start_session").filter((message) => message.spec.sessionId === id).at(-1)?.initialPrompt;
       if (db.initialUserMessageText(id) === null && prompt) db.appendEvent(id, { kind: "user_message", text: prompt }, Date.now());
       await svc.proposeCampaignSeedScope(id, { requestId: `seed-${id}`, expectedRevision: 0, removals: [],
-        additions: numbers.map((number) => ({ repository: "team/repo", number })), explanation: "The issues the message names.",
-        proposal: { issues: numbers.map((number) => ({ repository: "team/repo", number, origin: "owner_named" as const, rationale: "Named." })),
+        additions: numbers.map((number) => ({ repository, number })), explanation: "The issues the message names.",
+        proposal: { issues: numbers.map((number) => ({ repository, number, origin: "owner_named" as const, rationale: "Named." })),
           requestedCount: null, constraints: [], withheldOperations: [] } });
     }
     return created;
@@ -442,9 +440,6 @@ class FakeHub {
   suppressedReminderEvents: SessionEvent[] = [];
   sessionEventsResetCalls: { sessionId: string; events: SessionEvent[]; eventEpoch?: number }[] = [];
   sessionRemovedCalls: string[] = [];
-  runChangedCalls: RunView[] = [];
-  podChangedCalls: PodView[] = [];
-  podContextEntryCalls: PodContextEntry[] = [];
   projectChangedByIdCalls: string[] = [];
   runnerChangedCalls: string[] = [];
   deliveryHandler?: (runnerId: string, msg: ControlPlaneToRunner) => boolean;
@@ -569,21 +564,6 @@ class FakeHub {
   sessionRemoved(sessionId: string): void {
     this.calls.push({ method: "sessionRemoved", args: [sessionId] });
     this.sessionRemovedCalls.push(sessionId);
-  }
-
-  runChanged(run: RunView): void {
-    this.calls.push({ method: "runChanged", args: [run] });
-    this.runChangedCalls.push(run);
-  }
-
-  podChanged(pod: PodView): void {
-    this.calls.push({ method: "podChanged", args: [pod] });
-    this.podChangedCalls.push(pod);
-  }
-
-  podContextEntry(entry: PodContextEntry): void {
-    this.calls.push({ method: "podContextEntry", args: [entry] });
-    this.podContextEntryCalls.push(entry);
   }
 
   projectChanged(_project: ProjectView): void {}
@@ -716,8 +696,9 @@ function makeHarness(
   titleGenerationTimeoutMs = 1_000,
   titleGenerationEnabled?: (sessionId: string) => boolean,
   titleGenerationRevision?: (sessionId: string) => string,
+  dbPath = ":memory:",
 ) {
-  const db = ControlPlaneDb.open(":memory:");
+  const db = ControlPlaneDb.open(dbPath);
   db.registerRunner(runnerMeta(), Date.now(), PROTOCOL_VERSION);
   const hub = new FakeHub();
   hub.requestHandler = (message) => {
@@ -1231,24 +1212,6 @@ test("Orchestrator campaign policy resolves precedence, isolates active sessions
     assert.equal(wrongHarness.status, 409);
     assert.match(wrongHarness.error ?? "", /child harness is fixed by campaign policy/,
       "the complete fixed harness/model/effort policy is checked before child launch");
-    const wrongRunHarness = svc.createRun({
-      runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentIds: [AGENT_ID], task: "Bypass through a run",
-    }, { parentSessionId: parent.id });
-    assert.equal(wrongRunHarness.status, 409);
-    assert.match(wrongRunHarness.error ?? "", /child harness is fixed by campaign policy/);
-    const wrongWorkflowHarness = svc.createWorkflowRun({
-      runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, workflowId: "builtin:build-review",
-      task: "Bypass through a workflow", agentBindings: { claude: AGENT_ID, codex: CODEX_APP_AGENT_ID },
-    }, { kind: "agent", id: parent.id }, undefined, { parentSessionId: parent.id });
-    assert.equal(wrongWorkflowHarness.status, 409);
-    assert.match(wrongWorkflowHarness.error ?? "", /child harness is fixed by campaign policy/);
-    const wrongRunPair = svc.createRun({
-      runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentIds: [CODEX_APP_AGENT_ID],
-      task: "Bypass the fixed pair", config: { model: "image-model", effort: "low" },
-    }, { parentSessionId: parent.id });
-    assert.equal(wrongRunPair.status, 409);
-    assert.match(wrongRunPair.error ?? "", /child model is fixed by campaign policy/);
-    assert.equal(db.listRuns().length, 0, "rejected campaign fan-outs are atomic");
     assert.equal(svc.createSession({
       runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentId: CODEX_APP_AGENT_ID,
       config: { model: "image-model", effort: "low" },
@@ -1541,14 +1504,14 @@ test("Orchestrator campaign policy resolves precedence, isolates active sessions
     }]);
     assert.notEqual(db.campaignProjection(parent.id)?.status, "verified_complete",
       "a stopped child with a retained worktree is not campaign-complete");
-    // #4146: Cleanup never offers a removal that could discard the changes, and names the next step in
-    // words rather than a command to run inside the agent-managed worktree.
+    // Cleanup names the person-only inspection path and refuses uncommitted changes, without
+    // suggesting a command inside the agent-managed worktree (#4146, #4535).
     const dirty = db.campaignProjection(parent.id)?.cleanup?.items.find((item) => item.kind === "worktree");
     assert.ok(dirty, "the refused worktree is listed under Cleanup");
     assert.equal(dirty.reason, "The worktree has uncommitted changes.");
     assert.deepEqual(dirty.action, { kind: "person", text: "Review the child's work from its session in Wollipog. " +
-      "Ask its session or the Orchestrator to commit and push the changes you want to keep, or confirm they are not needed. " +
-      "Then ask the Orchestrator to retire the worktree through Wollipog." });
+      "Ask its session to save the changes you want to keep. Retirement refuses uncommitted changes. " +
+      "Choose Inspect Worktree in Campaign Status to review a clean checkout and confirm retirement yourself. Local branch refs are kept." });
     db.raw().prepare("UPDATE sessions SET archived=1, worktree_path=NULL, worktrees='[]' WHERE id=?")
       .run(child.data.id);
     // #4067, #4146: the grandchild's merged pull request still owes its branch until the forge reports it
@@ -1856,7 +1819,7 @@ async function stopAndArchiveCampaignFixture(completion: "retain" | "stop_and_ar
       },
     },
     validateOrchestratorDefaults: () => null,
-  }));
+  }), "picoduck/wollipog");
   assert.ok(created.ok && created.data, created.error);
   assert.deepEqual(db.getSession(created.data.id)!.orchestratorPolicy!.issueNumbers, [1440], "the reading granted the named issue");
   const parent = db.getSession(created.data.id)!;
@@ -1983,6 +1946,307 @@ test("Stop and Archive leaves old runners pending and retries an undelivered arc
     await new Promise<void>((resolve) => setImmediate(resolve));
     assert.equal(hub.sentOfType("session_worktree").length, 1);
     db.updateSessionStatus(parent.id, "idle", Date.now()); // The root's own turn is live work (#4146).
+    assert.equal(db.campaignProjection(parent.id)?.status, "verified_complete");
+  } finally {
+    db.close();
+  }
+});
+
+for (const failure of ["git", "forge"] as const) test(`archive retirement backs off and only publishes changes: ${failure}`, async (t) => {
+  const { db, svc, hub, parent, spawn, report, verify } = await stopAndArchiveCampaignFixture();
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+  try {
+    const child = spawn(parent.id, "Deliver issue");
+    const path = `/worktrees/${child}/original`;
+    db.setWorktreePath(child, path);
+    db.raw().prepare("UPDATE sessions SET worktrees=? WHERE id=?").run(JSON.stringify([
+      { id: "original", path, branch: "agent/original", source: "created" },
+    ]), child);
+    let attempts = 0;
+    let recovered = false;
+    hub.requestHandler = (message) => {
+      assert.equal(message.type, "session_worktree");
+      assert.equal(message.operation, "discard");
+      attempts++;
+      const reply = { type: "session_worktree_result", requestId: message.requestId,
+        sessionId: child, operation: "discard" } as const;
+      return recovered
+        ? { ...reply, ok: true, retirement: { status: "removed" },
+          snapshot: snapshot({ id: child, status: "stopped", worktreePath: null, worktrees: [] }) }
+        : { ...reply, ok: false, error: failure === "forge"
+          ? "worktree retained: forge state is temporarily unavailable"
+          : "worktree retained: Git state is unavailable or changed during cleanup" };
+    };
+    svc.onSessionStatus(child, "idle");
+    assert.ok(verify(child, report(child, "Delivered")).ok);
+    svc.onSessionStatus(child, "stopped");
+    const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+    hub.sessionChangedByIdCalls.length = 0;
+    await settle();
+    assert.equal(attempts, 1);
+    assert.deepEqual(hub.sessionChangedByIdCalls, failure === "forge" ? [child, parent.id] : [],
+      "only the first forge error changes the pending cleanup reason");
+    hub.sessionChangedByIdCalls.length = 0;
+
+    const delays = failure === "forge" ? [5, 10, 20, 40, 60, 60] : [1, 2, 4, 8, 16, 32, 60, 60];
+    for (const [index, minutes] of delays.entries()) {
+      t.mock.timers.tick(minutes * 60_000 - 1);
+      svc.reconcileArchivedCampaignWorktrees(RUNNER_ID);
+      assert.equal(attempts, index + 1, "reconnect cannot bypass the scheduled retry");
+      t.mock.timers.tick(1);
+      await settle();
+      assert.equal(attempts, index + 2);
+    }
+    assert.deepEqual(hub.sessionChangedByIdCalls, [], "unchanged failures publish neither child nor campaign upserts");
+    t.diagnostic(`${delays.length} unchanged retry attempts, 0 child/campaign publish calls (previously 2 per failure)`);
+
+    recovered = true;
+    t.mock.timers.tick(60 * 60_000);
+    await settle();
+    assert.deepEqual(hub.sessionChangedByIdCalls, [child, parent.id], "successful cleanup still publishes");
+    assert.deepEqual(db.campaignWorktreeCleanup(child), []);
+    t.mock.timers.tick(60 * 60_000);
+    assert.equal(attempts, delays.length + 2, "successful cleanup stops retrying");
+  } finally {
+    t.mock.timers.reset();
+    db.close();
+  }
+});
+
+test("retirement backoff leaves refused reconciliation and runner-owned deferred replay independent", async (t) => {
+  const { db, svc, hub, parent, spawn, report, verify } = await stopAndArchiveCampaignFixture();
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+  try {
+    const child = spawn(parent.id, "Deliver issue");
+    const worktree = (id: string) => ({
+      id, path: `/worktrees/${child}/${id}`, branch: `agent/${id}`, source: "created" as const,
+    });
+    const pending = worktree("pending"), deferred = worktree("deferred"), refused = worktree("refused");
+    const worktrees = [pending, deferred, refused];
+    db.setWorktreePath(child, pending.path);
+    db.raw().prepare("UPDATE sessions SET worktrees=? WHERE id=?").run(JSON.stringify(worktrees), child);
+    svc.onSessionStatus(child, "idle");
+    assert.ok(verify(child, report(child, "Delivered")).ok);
+    hub.online = false;
+    svc.onSessionStatus(child, "stopped");
+    db.recordCampaignWorktreeCleanup(child, deferred.path, deferred.id, "deferred", "provider_active", Date.now());
+    db.recordCampaignWorktreeCleanup(child, refused.path, refused.id, "refused", "uncommitted changes", Date.now());
+    hub.online = true;
+
+    let completeReconciliation: (() => void) | undefined;
+    let operatorRemoved = false;
+    const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+    hub.requestHandler = (message) => {
+      assert.equal(message.type, "session_worktree");
+      const base = { type: "session_worktree_result", requestId: message.requestId, sessionId: child } as const;
+      const view = (remaining: typeof worktrees) => snapshot({
+        id: child, status: "stopped", worktreePath: pending.path, worktrees: remaining,
+      });
+      if (message.operation === "reconcile_removal") {
+        assert.equal(message.path, refused.path);
+        const reply = { ...base, operation: "reconcile_removal", ok: true,
+          snapshot: view(operatorRemoved ? [pending, deferred] : worktrees) } as const;
+        if (!operatorRemoved) return reply;
+        return new Promise<RunnerRequestResult>((resolve) => {
+          completeReconciliation = () => resolve(reply);
+        });
+      }
+      assert.equal(message.operation, "discard");
+      return message.path === deferred.path
+        ? { ...base, operation: "discard", ok: true, retirement: { status: "deferred", reason: "provider_active" },
+          snapshot: view(worktrees) }
+        : { ...base, operation: "discard", ok: false, error: "worktree retained: Git state is unavailable or changed during cleanup" };
+    };
+    svc.reconcileArchivedCampaignWorktrees(RUNNER_ID);
+    await settle();
+    const requests = () => hub.sentOfType("session_worktree").map((message) => [message.operation, message.path]);
+    assert.deepEqual(requests(), [
+      ["discard", pending.path], ["discard", deferred.path], ["reconcile_removal", refused.path],
+    ]);
+    hub.sentToRunner.length = 0;
+
+    operatorRemoved = true;
+    t.mock.timers.tick(30_000);
+    svc.campaignProjection(parent.id);
+    await settle();
+    assert.deepEqual(requests(), [["reconcile_removal", refused.path]], "refusal reconciliation remains available during backoff");
+    t.mock.timers.tick(30_000);
+    assert.equal(requests().length, 1, "a due retry waits for the in-flight reconciliation");
+    assert.ok(completeReconciliation);
+    completeReconciliation();
+    await settle();
+    assert.deepEqual(requests(), [["reconcile_removal", refused.path], ["discard", pending.path]],
+      "the timed retry resumes without replaying the deferred worktree");
+    assert.deepEqual(db.campaignWorktreeCleanup(child).map((item) => item.status), ["pending", "deferred"]);
+  } finally {
+    t.mock.timers.reset();
+    db.close();
+  }
+});
+
+for (const trigger of ["campaign_read", "maintenance", "stopped_root", "archived_root"] as const) test(`Campaign Status reconciles refused external removal without retrying deletion: ${trigger}`, async () => {
+  const { db, svc, hub, parent, spawn, report, verify } = await stopAndArchiveCampaignFixture();
+  try {
+    const child = spawn(parent.id, "Deliver work with refused cleanup");
+    const path = `/worktrees/${child}/original`;
+    const worktrees = [{ id: "original", path, branch: "fix/local-only", source: "created" as const }];
+    db.setWorktreePath(child, path);
+    db.raw().prepare("UPDATE sessions SET worktrees=? WHERE id=?").run(JSON.stringify(worktrees), child);
+    hub.requestHandler = message => {
+      assert.equal(message.type, "session_worktree");
+      assert.equal(message.operation, "discard");
+      return { type: "session_worktree_result", requestId: message.requestId, sessionId: child,
+        operation: "discard", ok: false, error: "worktree retained: the worktree has uncommitted changes" };
+    };
+    svc.onSessionStatus(child, "idle");
+    assert.ok(verify(child, report(child, "Delivered work")).ok);
+    svc.onSessionStatus(child, "stopped");
+    await new Promise<void>(resolve => setImmediate(resolve));
+    db.updateSessionStatus(parent.id, "idle", Date.now());
+    assert.equal(db.campaignProjection(parent.id)?.cleanupWorktrees?.[0]?.status, "refused");
+    for (const unreadable of ["not json", '["invalid",null,7]', '{"invalid":{}}']) {
+      db.raw().prepare("UPDATE sessions SET worktrees=? WHERE id=?").run(unreadable, child);
+      assert.deepEqual(db.archivedChildrenWithRefusedWorktrees(""), [], "unproven inventory never becomes a sweep candidate");
+    }
+    db.raw().prepare("UPDATE sessions SET worktrees=? WHERE id=?").run(JSON.stringify(worktrees), child);
+    if (trigger === "stopped_root") db.updateSessionStatus(parent.id, "stopped", Date.now());
+    if (trigger === "archived_root") db.setSessionArchived(parent.id, true, Date.now());
+    hub.sentToRunner.length = 0;
+    db.registerRunner(runnerMeta(), Date.now(), 373);
+    if (trigger !== "campaign_read") svc.retryDuePrompts(Date.now(), RUNNER_ID);
+    else svc.campaignProjection(parent.id);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(hub.sentOfType("session_worktree").length, 0, "old runners never receive the new operation or a deletion retry");
+
+    db.registerRunner(runnerMeta(), Date.now(), PROTOCOL_VERSION);
+    let externallyRemoved = false;
+    hub.requestHandler = message => {
+      assert.equal(message.type, "session_worktree");
+      assert.equal(message.operation, "reconcile_removal");
+      assert.equal(message.worktreeId, "original");
+      assert.equal(message.path, path);
+      assert.equal("requireDelivered" in message, false, "the refusal is not a discard retry");
+      return { type: "session_worktree_result", requestId: message.requestId, sessionId: child,
+        operation: "reconcile_removal", ok: true, snapshot: snapshot({ id: child, status: "stopped",
+          worktreePath: externallyRemoved ? null : path, worktrees: externallyRemoved ? [] : worktrees,
+          ...(externallyRemoved ? { worktreeRecovery: { recoveryId: "external-removal", selectedPath: path,
+            expectedBranch: "fix/local-only", detectedAt: Date.now(), detail: "Select a worktree before resuming." } } : {}),
+        }) };
+    };
+    if (trigger !== "campaign_read") svc.retryDuePrompts(Date.now() + 30_000, RUNNER_ID);
+    else svc.campaignProjection(parent.id);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(hub.sentOfType("session_worktree").length, 1);
+    // Existing campaign repair may wake the root while a surviving refusal remains. Finish that
+    // independent synthetic turn through its real receipt path before judging cleanup settlement.
+    const continuation = db.activeCampaignContinuation(parent.id);
+    if (continuation) {
+      const delivery = hub.sentOfType("durable_session_command").find(item => item.commandId === continuation.commandId)!;
+      assert.ok(delivery);
+      assert.equal(svc.onDurablePromptReceipt(RUNNER_ID, {
+        type: "durable_session_command_result", requestId: delivery.requestId, commandId: delivery.commandId,
+        sessionId: parent.id, state: "accepted", revision: 1, duplicate: false,
+      }), true);
+      assert.equal(svc.onDurablePromptReceipt(RUNNER_ID, {
+        type: "durable_session_command_update", commandId: delivery.commandId,
+        sessionId: parent.id, state: "completed", revision: 2,
+      }), true);
+    }
+    if (trigger === "maintenance" || trigger === "campaign_read") db.updateSessionStatus(parent.id, "idle", Date.now());
+    assert.equal(db.campaignProjection(parent.id)?.status, "complete_needs_cleanup", "a surviving checkout keeps its refusal");
+    svc.campaignProjection(parent.id);
+    assert.equal(hub.sentOfType("session_worktree").length, 1, "repeated reads are throttled");
+    externallyRemoved = true;
+    if (trigger === "campaign_read") svc.reconcileArchivedCampaignWorktrees(RUNNER_ID);
+    else svc.retryDuePrompts(Date.now() + 60_000, RUNNER_ID);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.deepEqual(db.campaignWorktreeCleanup(child), []);
+    assert.deepEqual(db.archivedChildrenWithRefusedWorktrees(""), [], "retired generations no longer occupy sweep batches");
+    assert.equal(db.campaignProjection(parent.id)?.status, "verified_complete");
+    assert.equal(db.getSession(child)?.worktreeRecovery?.selectedPath, path, "future resume still has recovery coordinates");
+    if (trigger === "stopped_root") assert.equal(db.getSession(parent.id)?.status, "stopped");
+    if (trigger === "archived_root") assert.equal(db.getSession(parent.id)?.archived, true);
+  } finally {
+    db.close();
+  }
+});
+
+test("patch retirement candidates require this exact child's consumed campaign merge record", async () => {
+  const { db, svc, hub, parent, spawn, report, verify } = await stopAndArchiveCampaignFixture();
+  try {
+    const child = spawn(parent.id, "Deliver patch work");
+    const sibling = spawn(parent.id, "Other work");
+    const record = (sessionId: string, occurrenceId: string, number: number, consumed: boolean) => {
+      const headSha = number.toString(16).padStart(40, "0");
+      db.createWorkflowDecision({ sessionId, controllingSessionId: parent.id, requestId: occurrenceId, occurrenceId,
+        category: "pr_merge", resourceKey: occurrenceId, resourceDigest: occurrenceId, policyRevision: 1,
+        authority: "human", createdAt: Date.now(), resourceSnapshot: {
+          category: "pr_merge", repository: "picoduck/wollipog", pullRequest: number, headSha,
+          reviewResult: "merge", requiredChecks: { headSha, status: "passed", checkedAt: Date.now(), checks: [] },
+        } });
+      if (consumed) db.raw().prepare("UPDATE workflow_decisions SET status='consumed', consumed_at=? WHERE occurrence_id=?")
+        .run(Date.now(), occurrenceId);
+      return { repository: "picoduck/wollipog", number, headSha };
+    };
+    const own = record(child, "own_merge", 700, true);
+    record(sibling, "sibling_merge", 701, true);
+    record(child, "pending_merge", 702, false);
+    record(parent.id, "root_merge", 703, true);
+    assert.deepEqual(db.campaignChildDeliveredPullRequests(child), [own]);
+    assert.deepEqual(db.campaignChildDeliveredPullRequests(parent.id), []);
+    assert.deepEqual(db.campaignChildDeliveredPullRequests("nonexistent"), []);
+    db.raw().prepare("UPDATE workflow_decisions SET status='denied' WHERE occurrence_id='pending_merge'").run();
+    const path = `/worktrees/${child}/checkpoint`;
+    db.setWorktreePath(child, path);
+    db.raw().prepare("UPDATE sessions SET worktrees=? WHERE id=?").run(JSON.stringify([
+      { id: "checkpoint", path, branch: "agent/checkpoint", source: "created" },
+    ]), child);
+    let requested = false;
+    hub.requestHandler = (message) => {
+      assert.equal(message.type, "session_worktree");
+      assert.equal(message.operation, "discard");
+      assert.deepEqual(message.campaignDeliveredPullRequests, [own]);
+      requested = true;
+      return { type: "session_worktree_result", requestId: message.requestId,
+        sessionId: child, operation: "discard", ok: false,
+        error: "worktree retained: the branch has no upstream" };
+    };
+    svc.onSessionStatus(child, "idle");
+    const verified = verify(child, report(child, "Delivered work"));
+    assert.ok(verified.ok, verified.error);
+    svc.onSessionStatus(child, "stopped");
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(requested, true, "archive retirement receives the same server-derived provenance");
+  } finally { db.close(); }
+});
+
+test("runner inventory reconciliation clears refused cleanup and verifies a completed campaign", async () => {
+  const { db, svc, hub, parent, spawn, report, verify } = await stopAndArchiveCampaignFixture();
+  try {
+    const child = spawn(parent.id, "Deliver the issue");
+    const path = `/worktrees/${child}/removed`;
+    db.setWorktreePath(child, path);
+    db.raw().prepare("UPDATE sessions SET worktrees=? WHERE id=?").run(JSON.stringify([
+      { id: "removed", path, branch: "agent/removed", source: "created" },
+    ]), child);
+    hub.requestHandler = (message) => {
+      assert.equal(message.type, "session_worktree");
+      return { type: "session_worktree_result", requestId: message.requestId,
+        sessionId: child, operation: "discard", ok: false,
+        error: "worktree retained: the branch has no upstream" };
+    };
+    svc.onSessionStatus(child, "idle");
+    assert.ok(verify(child, report(child, "Delivered issue")).ok);
+    svc.onSessionStatus(child, "stopped");
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    db.updateSessionStatus(parent.id, "idle", Date.now());
+    assert.equal(db.campaignProjection(parent.id)?.status, "complete_needs_cleanup");
+    assert.equal(db.campaignProjection(parent.id)?.cleanupWorktrees?.[0]?.status, "refused");
+    svc.applySessionRuntimeUpdate(RUNNER_ID, snapshot({
+      id: child, status: "stopped", worktreePath: null, worktrees: [],
+    }));
+    assert.equal(db.campaignProjection(parent.id)?.cleanupWorktrees?.length ?? 0, 0);
+    assert.equal(db.campaignProjection(parent.id)?.children.cleanupPending, 0);
     assert.equal(db.campaignProjection(parent.id)?.status, "verified_complete");
   } finally {
     db.close();
@@ -2582,6 +2846,7 @@ test("the controlling Orchestrator withdraws an approved, unconsumed grant so it
     });
     const blocked = verify();
     assert.equal(blocked.status, 409);
+    assert.match(blocked.error!, /retire_workflow_decision/u);
     assert.ok(blocked.error?.includes(`${stale.occurrenceId} (pr_merge, approved)`), blocked.error);
 
     const unrelated = svc.createSession({ runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentId: AGENT_ID }).data!;
@@ -3898,8 +4163,8 @@ test("session spawn policy parks the exact child request and creates only after 
   }
 });
 
-/** A live parent asking for approval to create one child, one run fan-out, or one workflow run. */
-function pendingSpawnFixture(kind: "session" | "run" | "workflow") {
+/** A live parent asking for approval to create one child. */
+function pendingSpawnFixture() {
   const harness = makeHarness();
   const { db, svc } = harness;
   const parent = svc.createSession({ runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentId: AGENT_ID }).data!;
@@ -3909,56 +4174,44 @@ function pendingSpawnFixture(kind: "session" | "run" | "workflow") {
     enabled: true, scope: { toolName: "wollipog.create_session" },
   }).ok);
   const sessionRequest = { runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentId: AGENT_ID, title: "Requested Child" };
-  const batchRequest = { runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, task: "Build and review", title: "Requested Batch" };
-  const create = (): { ok: boolean; status: number; error?: string } => kind === "session"
-    ? svc.createSession(sessionRequest, undefined, undefined, false, false, false, { parentSessionId: parent.id })
-    : kind === "run"
-      ? svc.createRun({ ...batchRequest, agentIds: [AGENT_ID, CODEX_APP_AGENT_ID] }, { parentSessionId: parent.id })
-      : svc.createWorkflowRun({ ...batchRequest, workflowId: "builtin:build-review",
-          agentBindings: { claude: AGENT_ID, codex: CODEX_APP_AGENT_ID } },
-        { kind: "agent", id: parent.id }, undefined, { parentSessionId: parent.id });
+  const create = () => svc.createSession(sessionRequest, undefined, undefined, false, false, false, { parentSessionId: parent.id });
   const asked = create();
   assert.equal(asked.status, 428, asked.error);
   const requestId = db.getSession(parent.id)!.pendingApproval!.requestId;
   const approval = () => db.getPolicyHookApproval(parent.id, requestId)!;
-  return { ...harness, parent, create, requestId, approval, sessionRequest, children: kind === "session" ? 1 : 2 };
+  return { ...harness, parent, create, requestId, approval, sessionRequest };
 }
 
-for (const kind of ["session", "run", "workflow"] as const) {
-  test(`a pending ${kind} spawn approval survives a 60 s gap between identical calls and creates only on the next one`, () => {
-    const { db, svc, hub, parent, create, requestId, approval, sessionRequest, children } = pendingSpawnFixture(kind);
-    try {
-      if (kind === "session") {
-        assert.equal(requestId, `spawn_${createHash("sha256").update(canonicalAutomationCommandJson({
-          request: sessionRequest,
-          parentSessionId: parent.id,
-          ordinal: 0,
-        })).digest("hex")}`, "the request fingerprint is the canonical form of the request");
-      }
-      const returnedAt = approval().lastPolledAt;
-      assert.equal(svc.reconcilePolicyHookTimeouts(returnedAt + 60_000), 0,
-        "sixty seconds of agent turn-around does not abandon a live parent's spawn approval");
-      assert.equal(approval().status, "pending");
-      assert.equal(create().status, 428, "the identical call still finds the approval pending");
-      assert.equal(db.getSession(parent.id)!.pendingApproval!.requestId, requestId);
+test(`a pending child spawn approval survives a 60 s gap between identical calls and creates only on the next one`, () => {
+  const { db, svc, hub, parent, create, requestId, approval, sessionRequest } = pendingSpawnFixture();
+  try {
+    assert.equal(requestId, `spawn_${createHash("sha256").update(canonicalAutomationCommandJson({
+      request: sessionRequest,
+      parentSessionId: parent.id,
+      ordinal: 0,
+    })).digest("hex")}`, "the request fingerprint is the canonical form of the request");
+    const returnedAt = approval().lastPolledAt;
+    assert.equal(svc.reconcilePolicyHookTimeouts(returnedAt + 60_000), 0,
+      "sixty seconds of agent turn-around does not abandon a live parent's spawn approval");
+    assert.equal(approval().status, "pending");
+    assert.equal(create().status, 428, "the identical call still finds the approval pending");
+    assert.equal(db.getSession(parent.id)!.pendingApproval!.requestId, requestId);
 
-      const launched = hub.sentOfType("start_session").length;
-      const refreshedAt = approval().lastPolledAt;
-      assert.ok(svc.approve(parent.id, requestId, "allow").ok);
-      assert.equal(svc.reconcilePolicyHookTimeouts(refreshedAt + 60_000), 0);
-      assert.equal(db.childSessionAllocations(parent.id).count, 0, "approval between calls creates no child");
-      assert.equal(hub.sentOfType("start_session").length, launched);
-      assert.equal(db.listRuns().length, 0);
+    const launched = hub.sentOfType("start_session").length;
+    const refreshedAt = approval().lastPolledAt;
+    assert.ok(svc.approve(parent.id, requestId, "allow").ok);
+    assert.equal(svc.reconcilePolicyHookTimeouts(refreshedAt + 60_000), 0);
+    assert.equal(db.childSessionAllocations(parent.id).count, 0, "approval between calls creates no child");
+    assert.equal(hub.sentOfType("start_session").length, launched);
 
-      const created = create();
-      assert.ok(created.ok, created.error);
-      assert.equal(db.childSessionAllocations(parent.id).count, children, "the identical call creates exactly once");
-      assert.equal(hub.sentOfType("start_session").length, launched + children);
-      assert.equal(create().status, 428, "the approval authorized one creation only");
-      assert.equal(db.childSessionAllocations(parent.id).count, children);
-    } finally { db.close(); }
-  });
-}
+    const created = create();
+    assert.ok(created.ok, created.error);
+    assert.equal(db.childSessionAllocations(parent.id).count, 1, "the identical call creates exactly once");
+    assert.equal(hub.sentOfType("start_session").length, launched + 1);
+    assert.equal(create().status, 428, "the approval authorized one creation only");
+    assert.equal(db.childSessionAllocations(parent.id).count, 1);
+  } finally { db.close(); }
+});
 
 /** One child request as a REST client orders it and as the MCP `create_session` tool orders it,
  * with a nested object whose keys are reordered too. */
@@ -4297,7 +4550,7 @@ function enableOrchestratorFixture(db: ControlPlaneDb): void {
   db.registerRunner(meta, Date.now(), PROTOCOL_VERSION);
 }
 
-test("human-created Orchestrators authorize direct and batched children for every ownership audience", () => {
+test("human-created Orchestrators authorize multiple children for every ownership audience", () => {
   for (const audience of ["organization", "user"] as const) {
     const { db, svc } = makeHarness();
     try {
@@ -4319,14 +4572,10 @@ test("human-created Orchestrators authorize direct and batched children for ever
       });
       assert.equal(child.ok, true, child.error);
       assert.equal(child.data!.parentSessionId, parent.id);
-      const run = svc.createRun({
-        runnerId: RUNNER_ID,
-        workspaceId: WORKSPACE_ID,
-        agentIds: [AGENT_ID],
-        task: "Inspect policy consistency",
-      }, { parentSessionId: parent.id });
-      assert.equal(run.ok, true, run.error);
-      assert.equal(run.data!.sessions[0]!.parentSessionId, parent.id);
+      const second = svc.createSession({ ...request, title: "Inspect Policy Consistency" },
+        undefined, undefined, false, false, false, { parentSessionId: parent.id });
+      assert.ok(second.ok, second.error);
+      assert.equal(second.data!.parentSessionId, parent.id);
       const decisions = svc.governanceAudit(parent.id).filter((entry) => entry.stage === "policy_decision");
       assert.equal(decisions.length, 2);
       assert.ok(decisions.every((entry) =>
@@ -4895,171 +5144,6 @@ test("a live owner can raise the concurrent child cap and restarts consume the s
     assert.equal(svc.restart(child.id).status, 409, "restart cannot exceed the parent's live cap");
   } finally { db.close(); }
 });
-
-for (const kind of ["run", "workflow"] as const) {
-  test(`agent-created ${kind} inherits its parent Project and applies Project defaults`, () => {
-    const { db, svc, hub } = makeHarness();
-    try {
-      const owner = db.localIdentityContext();
-      const scope = { organizationId: owner.organizationId, owner: { kind: "user" as const, userId: owner.userId } };
-      const project = db.createProject({ name: "Parent Allowances", scope });
-      const location = db.addProjectLocation(project.id, { runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID });
-      db.updateProject(project.id, { childSessionDefaults: { costBudgetUsd: 2.5, maxToolCalls: 30 } });
-      const parent = svc.createSession({ runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentId: AGENT_ID,
-        projectId: project.id, projectLocationId: location.id }, undefined, scope).data!;
-      db.updateSessionStatus(parent.id, "running", Date.now());
-      const create = (overrides: { costBudgetUsd?: number; maxToolCalls?: number; config?: { maxChildSessions: number } } = {}) => {
-        const request = { runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, task: "Build and review", ...overrides };
-        return kind === "run"
-          ? svc.createRun({ ...request, agentIds: [AGENT_ID, CODEX_APP_AGENT_ID] }, { parentSessionId: parent.id })
-          : svc.createWorkflowRun({ ...request, workflowId: "builtin:build-review", agentBindings: { claude: AGENT_ID, codex: CODEX_APP_AGENT_ID } },
-            { kind: "agent", id: parent.id }, undefined, { parentSessionId: parent.id });
-      };
-      const before = hub.sentOfType("start_session").length;
-      hub.online = false;
-      const offline = create();
-      assert.equal(offline.status, 409);
-      assert.match(offline.error ?? "", /runner .* is offline/);
-      hub.online = true;
-      for (const invalid of [{ costBudgetUsd: -1 }, { maxToolCalls: -1 }, { maxToolCalls: 0.5 }, { config: { maxChildSessions: 65 } }]) {
-        assert.equal(create(invalid).ok, false);
-        assert.equal(db.listRuns().length, 0);
-        assert.equal(db.childSessionAllocations(parent.id).count, 0);
-        assert.equal(hub.sentOfType("start_session").length, before);
-      }
-      const created = create();
-      assert.ok(created.ok, created.error);
-      for (const child of created.data!.sessions) {
-        assert.equal(child.costBudgetUsd, 2.5);
-        assert.equal(child.maxToolCalls, 30);
-        assert.equal(child.projectId, project.id);
-        assert.equal(child.projectLocationId, location.id);
-        assert.deepEqual(db.sessionScope(child.id), scope);
-        db.updateSessionStatus(child.id, "completed", Date.now());
-      }
-      const unlimited = create({ costBudgetUsd: 0, maxToolCalls: 0 });
-      assert.ok(unlimited.ok, unlimited.error);
-      for (const child of unlimited.data!.sessions) {
-        assert.equal(child.costBudgetUsd, null, "explicit zero opts out of an unbounded parent's Project default");
-        assert.equal(child.maxToolCalls, null);
-      }
-      db.updateSessionStatus(parent.id, "completed", Date.now());
-      assert.equal(create().status, 409);
-    } finally { db.close(); }
-  });
-
-  test(`agent-created ${kind} preflights the whole batch and reserves each child's allowance`, () => {
-    const { db, svc, hub } = makeHarness();
-    try {
-      const owner = db.localIdentityContext();
-      const parent = svc.createSession({ runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentId: AGENT_ID,
-        projectId: null, config: { costBudgetUsd: 20, maxToolCalls: 400, maxChildSessions: 3 } }, undefined,
-      { organizationId: owner.organizationId, owner: { kind: "user", userId: owner.userId } }).data!;
-      db.updateSessionStatus(parent.id, "running", Date.now());
-      const request = { runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, task: "Build and review" };
-      const create = () => kind === "run"
-        ? svc.createRun({ ...request, agentIds: [AGENT_ID, CODEX_APP_AGENT_ID] }, { parentSessionId: parent.id })
-        : svc.createWorkflowRun({ ...request, workflowId: "builtin:build-review",
-            agentBindings: { claude: AGENT_ID, codex: CODEX_APP_AGENT_ID } },
-          { kind: "agent", id: parent.id }, undefined, { parentSessionId: parent.id });
-      const before = hub.sentOfType("start_session").length;
-      const created = create();
-      assert.ok(created.ok, created.error);
-      assert.equal(created.data!.sessions.length, 2);
-      for (const child of created.data!.sessions) {
-        assert.equal(child.parentSessionId, parent.id);
-        assert.ok(child.costBudgetUsd! > 0 && child.costBudgetUsd! <= 20 / 3);
-        assert.equal(child.maxToolCalls, 133);
-        const start = hub.sentOfType("start_session").find((message) => message.spec.sessionId === child.id)!;
-        assert.equal(start.spec.config.costBudgetUsd, child.costBudgetUsd);
-        assert.equal(start.spec.config.maxToolCalls, child.maxToolCalls);
-      }
-      assert.equal(db.childSessionAllocations(parent.id).count, 2);
-      assert.equal(hub.sentOfType("start_session").length, before + 2);
-      const denied = create();
-      assert.equal(denied.status, 409);
-      assert.match(denied.error!, /remaining live child slot/);
-      assert.equal(db.listRuns().length, 1, "a rejected fan-out must not persist an empty or partial run");
-      assert.equal(db.childSessionAllocations(parent.id).count, 2);
-      assert.equal(hub.sentOfType("start_session").length, before + 2);
-    } finally { db.close(); }
-  });
-
-  test(`agent-created ${kind} waits for exact batch approval without launching workers`, () => {
-    const { db, svc, hub } = makeHarness();
-    try {
-      const parent = svc.createSession({ runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentId: AGENT_ID }).data!;
-      db.updateSessionStatus(parent.id, "running", Date.now());
-      assert.ok(svc.upsertGovernancePolicy({ policyId: "ask-batch", name: "Review Child Sessions",
-        effect: "ask", priority: 100, enabled: true, scope: { toolName: "wollipog.create_session" } }).ok);
-      const request = { runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, task: "Build and review", title: "Requested Batch" };
-      const create = (task = request.task) => kind === "run"
-        ? svc.createRun({ ...request, task, agentIds: [AGENT_ID, CODEX_APP_AGENT_ID] }, { parentSessionId: parent.id })
-        : svc.createWorkflowRun({ ...request, task, workflowId: "builtin:build-review",
-            agentBindings: { claude: AGENT_ID, codex: CODEX_APP_AGENT_ID } },
-          { kind: "agent", id: parent.id }, undefined, { parentSessionId: parent.id });
-      const before = hub.sentOfType("start_session").length;
-      assert.equal(create().status, 428);
-      const approval = db.getSession(parent.id)!.pendingApproval!;
-      assert.match(approval.title, /2 children: Requested Batch/);
-      assert.equal(create().status, 428);
-      assert.equal(db.getSession(parent.id)!.pendingApproval!.requestId, approval.requestId);
-      assert.equal(db.listRuns().length, 0);
-      assert.equal(db.childSessionAllocations(parent.id).count, 0);
-      assert.equal(hub.sentOfType("start_session").length, before);
-      assert.ok(svc.approve(parent.id, approval.requestId, "allow").ok);
-      assert.equal(create("Different task").status, 428, "approval cannot authorize a changed task");
-      const created = create();
-      assert.ok(created.ok, created.error);
-      for (const child of created.data!.sessions) {
-        assert.equal(child.parentSessionId, parent.id);
-        assert.equal(child.costBudgetUsd, null);
-        assert.equal(child.maxToolCalls, null);
-      }
-      assert.equal(db.childSessionAllocations(parent.id).count, 2);
-    } finally { db.close(); }
-  });
-}
-
-for (const kind of ["run", "workflow"] as const) {
-  test(`agent-created ${kind} releases its whole fan-out from the concurrent child cap`, () => {
-    const { db, svc } = makeHarness();
-    try {
-      const owner = db.localIdentityContext();
-      const scope = { organizationId: owner.organizationId, owner: { kind: "user" as const, userId: owner.userId } };
-      const parent = svc.createSession({
-        runnerId: RUNNER_ID,
-        workspaceId: WORKSPACE_ID,
-        agentId: AGENT_ID,
-        config: { maxChildSessions: 2 },
-      }, undefined, scope).data!;
-      db.updateSessionStatus(parent.id, "running", Date.now());
-      const create = () => kind === "run"
-        ? svc.createRun({
-            runnerId: RUNNER_ID,
-            workspaceId: WORKSPACE_ID,
-            agentIds: [AGENT_ID, CODEX_APP_AGENT_ID],
-            task: "Build and review",
-          }, { parentSessionId: parent.id })
-        : svc.createWorkflowRun({
-            runnerId: RUNNER_ID,
-            workspaceId: WORKSPACE_ID,
-            workflowId: "builtin:build-review",
-            task: "Build and review",
-            agentBindings: { claude: AGENT_ID, codex: CODEX_APP_AGENT_ID },
-          }, { kind: "agent", id: parent.id }, undefined, { parentSessionId: parent.id });
-      const first = create();
-      assert.ok(first.ok, first.error);
-      assert.equal(db.childSessionAllocations(parent.id).liveCount, 2);
-      assert.match(create().error ?? "", /0 remaining live child slots/);
-      for (const child of first.data!.sessions) db.updateSessionStatus(child.id, "completed", Date.now());
-      const second = create();
-      assert.ok(second.ok, second.error);
-      assert.equal(db.childSessionAllocations(parent.id).liveCount, 2);
-      assert.equal(db.childSessionAllocations(parent.id).count, 4);
-    } finally { db.close(); }
-  });
-}
 
 /** Create a session through the service (runner online) and return its id. */
 function seedSession(
@@ -7086,8 +7170,8 @@ test("resolving any Orchestrator-owned typed decision resumes the idle child wit
 });
 
 test("Guardian-direct merge receipts consume once and fail closed across every correlation boundary", async (t) => {
-  const setup = (agentId = CODEX_APP_AGENT_ID) => {
-    const { db, hub, svc } = makeHarness();
+  const setup = (agentId = CODEX_APP_AGENT_ID, dbPath?: string) => {
+    const { db, hub, svc } = makeHarness(undefined, undefined, undefined, undefined, dbPath);
     const meta = runnerMeta();
     const orchestrator = meta.agents.find((agent) => agent.id === "test-orchestrator")!;
     orchestrator.capabilities = {
@@ -7614,6 +7698,206 @@ test("Guardian-direct merge receipts consume once and fail closed across every c
     return db.workflowDecisionByOccurrence(occurrenceId)?.status;
   };
 
+  await t.test("a same-head replacement without an admission leaves the original enqueue reconcilable", async () => {
+    const { db, hub, svc, child, arm } = setup(AGENT_ID);
+    try {
+      const original = await arm(4192);
+      const retry = svc.createWorkflowDecision(child.id, {
+        requestId: "retry-4192", resourceKey: original.decision.resourceKey, resourceSnapshot: original.snapshot,
+      });
+      assert.ok(retry.ok && retry.data, retry.error);
+      assert.equal(db.workflowDecisionByOccurrence(original.decision.occurrenceId)?.status, "superseded");
+      const reconcile = (occurrenceId: string) => svc.reconcileWorkflowDecision(child.id, occurrenceId,
+        { resourceSnapshot: original.snapshot });
+
+      let merged = false;
+      const proof = forgeProof(child, original, () => merged);
+      hub.requestHandler = proof;
+      assert.equal((await reconcile(original.decision.occurrenceId)).status, 409);
+      assert.equal((await reconcile(retry.data.occurrenceId)).status, 409);
+      assert.equal((await svc.consumeWorkflowDecision(child.id, original.decision.occurrenceId, {
+        resourceSnapshot: original.snapshot, action: { kind: "pr_merge_enqueue", command: original.command },
+      })).status, 409);
+
+      merged = true;
+      hub.requestHandler = (message) => ({ ...proof(message), forgeHeadSha: "f".repeat(40) });
+      assert.equal((await reconcile(original.decision.occurrenceId)).status, 409);
+      hub.requestHandler = proof;
+      const landed = await reconcile(original.decision.occurrenceId);
+      assert.equal(landed.data?.status, "consumed", landed.error);
+      const superseded = db.workflowDecisionByOccurrence(retry.data.occurrenceId);
+      assert.equal(superseded?.status, "superseded");
+      assert.equal(superseded?.supersededBy, original.decision.occurrenceId);
+      assert.equal((await reconcile(original.decision.occurrenceId)).status, 409);
+      assert.equal(svc.governanceAudit(child.id).filter((entry) =>
+        entry.requestId === original.decision.occurrenceId && entry.outcome === "consumed").length, 1);
+    } finally { db.close(); }
+  });
+
+  await t.test("a later armed same-key retry still has precedence over the superseded admission", async () => {
+    const { db, hub, svc, child, arm } = setup(AGENT_ID);
+    try {
+      const original = await arm(4193);
+      const retry = await arm(4193);
+      const seen: ReconcileWorkflowActionMessage[] = [];
+      hub.requestHandler = forgeProof(child, retry, () => true, seen);
+      const old = await svc.reconcileWorkflowDecision(child.id, original.decision.occurrenceId,
+        { resourceSnapshot: original.snapshot });
+      assert.equal(old.errorDetails?.code, "workflow_decision_superseded");
+      assert.equal(seen.length, 0);
+      const latest = await svc.reconcileWorkflowDecision(child.id, retry.decision.occurrenceId,
+        { resourceSnapshot: retry.snapshot });
+      assert.equal(latest.data?.status, "consumed", latest.error);
+    } finally { db.close(); }
+  });
+
+  const mergeObservation = (state: "open" | "merged" | "closed", headSha: string, mergedAt?: number) => ({
+    state, headSha, draft: false, baseRef: "main", reviewDecision: "approved" as const,
+    checks: { state: "passing" as const, passing: 1, failing: 0, pending: 0 },
+    requiredChecks: { state: "passing" as const, passing: 1, failing: 0, pending: 0 },
+    mergeQueue: state === "open" ? { state: "awaiting_checks" as const, position: 1 } : null,
+    mergeCommitSha: state === "merged" ? "c".repeat(40) : null, mergedAt,
+  });
+
+  await t.test("a human-run enqueue settles a Codex approval without a provider receipt or forge write", async () => {
+    const { db, hub, svc, parent, child, arm } = setup();
+    try {
+      const original = await arm(3492);
+      const occurrenceId = original.decision.occurrenceId;
+      const approved = db.workflowDecisionByOccurrence(occurrenceId)!;
+      const { headSha, repository, pullRequest } = original.snapshot;
+      const ref = { repository, number: pullRequest };
+      const reconcile = () => svc.reconcileWorkflowDecision(child.id, occurrenceId,
+        { resourceSnapshot: original.snapshot, externalMerge: true });
+      hub.requestHandler = (message) => {
+        assert.equal(message.type, "reconcile_workflow_action");
+        return { type: "workflow_action_reconciliation_result", requestId: message.requestId,
+          sessionId: child.id, occurrenceId, accepted: false, error: "no successful provider command" };
+      };
+      assert.equal((await svc.reconcileWorkflowDecision(child.id, occurrenceId, {
+        resourceSnapshot: original.snapshot,
+      })).status, 409, "normal reconciliation still requires a provider receipt");
+      hub.requestHandler = (message) => { throw new Error(`unexpected runner action ${message.type}`); };
+      let observation = mergeObservation("open", headSha);
+      svc.campaignForgeReadNow = async (_campaign, refs) => {
+        assert.deepEqual(refs, [ref]);
+        return [{ ref, observation }];
+      };
+
+      assert.equal((await reconcile()).status, 409, "an open pull request is not an external merge");
+      observation = mergeObservation("merged", "f".repeat(40), approved.resolvedAt);
+      assert.equal((await reconcile()).status, 409, "a different merged head is not the approved one");
+      observation = mergeObservation("merged", headSha, approved.resolvedAt! - 1);
+      assert.equal((await reconcile()).status, 409, "the approval cannot be credited for a prior merge");
+      observation = mergeObservation("merged", headSha, approved.resolvedAt! + 1_000);
+      const recorded = await reconcile();
+      assert.equal(recorded.data?.status, "consumed", recorded.error);
+      assert.deepEqual(recorded.data?.actionAdmission, approved.actionAdmission, "settlement does not re-arm");
+      assert.equal((await reconcile()).status, 409, "a later request cannot reuse the settlement");
+      assert.ok(svc.governanceAudit(child.id).some((entry) => entry.requestId === occurrenceId &&
+        entry.outcome === "consumed" && entry.actor.id === "workflow-decision-external-merge-reconciliation"));
+      svc.onSessionStatus(child.id, "idle");
+      const report = db.appendEvent(child.id, { kind: "agent_message", text: "Delivered.", final: true }, Date.now());
+      const verified = svc.verifyCampaignChild(parent.id, { childSessionId: child.id,
+        reportEventSeq: report.seq, followUpsAccounted: true });
+      assert.ok(verified.ok, verified.error);
+    } finally { db.close(); }
+  });
+
+  await t.test("a superseded Codex admission cannot also claim a merge recorded on its replacement", async () => {
+    const { db, hub, svc, parent, child, arm } = setup();
+    try {
+      const original = await arm(3492);
+      const retry = svc.createWorkflowDecision(child.id, {
+        requestId: "external-retry", resourceKey: original.decision.resourceKey, resourceSnapshot: original.snapshot,
+      });
+      assert.ok(retry.ok && retry.data, retry.error);
+      assert.ok(svc.resolveDescendantRequest(parent.id, child.id, retry.data.occurrenceId,
+        { action: "resolve_workflow_decision", outcome: "approve" }, () => true).ok);
+      const approved = db.workflowDecisionByOccurrence(retry.data.occurrenceId)!;
+      svc.campaignForgeReadNow = async (_campaign, [ref]) => [{ ref: ref!,
+        observation: mergeObservation("merged", original.snapshot.headSha, approved.resolvedAt! + 1_000) }];
+      const recorded = await svc.reconcileWorkflowDecision(child.id, approved.occurrenceId, {
+        resourceSnapshot: original.snapshot, externalMerge: true,
+      });
+      assert.equal(recorded.data?.status, "consumed", recorded.error);
+      let providerReads = 0;
+      hub.requestHandler = (message) => {
+        providerReads += 1;
+        assert.equal(message.type, "reconcile_workflow_action");
+        return { type: "workflow_action_reconciliation_result", requestId: message.requestId,
+          sessionId: child.id, occurrenceId: original.decision.occurrenceId, accepted: true,
+          commandDigest: createHash("sha256").update(original.command, "utf8").digest("hex"),
+          providerThreadId: "thread-1", providerTurnId: "provider-session-turn-1",
+          providerAdmissionItemId: "original-admission", providerItemId: "original-command",
+          forgeHeadSha: original.snapshot.headSha };
+      };
+      const replay = await svc.reconcileWorkflowDecision(child.id, original.decision.occurrenceId, {
+        resourceSnapshot: original.snapshot,
+      });
+      assert.equal(replay.errorDetails?.code, "workflow_decision_superseded");
+      assert.equal(providerReads, 0);
+    } finally { db.close(); }
+  });
+
+  await t.test("archiving a provisionally stopped child does not schedule unrecoverable merge checks", async () => {
+    const { db, hub, svc, child, arm } = setup(AGENT_ID);
+    try {
+      const original = await arm(1449);
+      hub.requestHandler = forgeProof(child, original, () => false);
+      db.updateSessionStatus(child.id, "stopped", Date.now());
+      assert.ok(svc.setArchived(child.id, true).ok);
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(db.workflowDecisionByOccurrence(original.decision.occurrenceId)?.status, "revoked");
+      assert.deepEqual(db.dueLifecycleMergeChecks(Date.now() + 5 * 60_000), []);
+    } finally { db.close(); }
+  });
+
+  await t.test("lifecycle merge observation survives a service restart and never restores the grant", async () => {
+    for (const outcome of ["merged", "closed", "moved", "expired"] as const) {
+      const directory = mkdtempSync(join(tmpdir(), "wollipog-merge-settlement-"));
+      const path = join(directory, "control-plane.sqlite");
+      const { db, hub, svc, child, arm } = setup(AGENT_ID, path);
+      let openDb = db;
+      try {
+        const original = await arm(1449);
+        const occurrenceId = original.decision.occurrenceId;
+        const { repository, pullRequest, headSha } = original.snapshot;
+        const seen: ReconcileWorkflowActionMessage[] = [];
+        hub.requestHandler = forgeProof(child, original, () => false, seen);
+        assert.ok(svc.stop(child.id).ok);
+        assert.equal(db.workflowDecisionByOccurrence(occurrenceId)?.status, "revoked");
+        assert.equal(seen.length, 1, "the read at stop saw an open pull request");
+        await new Promise((resolve) => setImmediate(resolve));
+
+        db.close();
+        openDb = ControlPlaneDb.open(path);
+        const restarted = new SessionsService(openDb, hub as unknown as Hub, NOOP_LOG);
+        const now = Date.now();
+        const state = outcome === "closed" ? "closed" : "merged";
+        const observation = mergeObservation(state, outcome === "moved" ? "f".repeat(40) : headSha, now);
+        let reads = 0;
+        restarted.campaignForgeReadNow = async (_campaign, refs) => {
+          const ref = { repository, number: pullRequest };
+          assert.deepEqual(refs, [ref]);
+          reads += 1;
+          return [{ ref, observation }];
+        };
+        const due = outcome === "expired" ? now + 48 * 60 * 60_000 : now + 5 * 60_000;
+        await restarted.retryLifecycleMergeSettlements(due);
+        await restarted.retryLifecycleMergeSettlements(due + 5 * 60_000);
+        assert.equal(reads, outcome === "expired" ? 0 : 1);
+        assert.equal(openDb.workflowDecisionByOccurrence(occurrenceId)?.status, outcome === "merged" ? "consumed" : "revoked");
+        assert.equal((await restarted.consumeWorkflowDecision(child.id, occurrenceId, {
+          resourceSnapshot: original.snapshot, action: { kind: "pr_merge_enqueue", command: original.command },
+        })).status, 409);
+      } finally {
+        openDb.close();
+        rmSync(directory, { recursive: true, force: true });
+      }
+    }
+  });
+
   await t.test("a Claude Code child's receipt-less merge is consumed by forge reconciliation (#1351)", async () => {
     const { db, hub, svc, child, createChild, arm } = setup(AGENT_ID);
     try {
@@ -7684,6 +7968,44 @@ test("Guardian-direct merge receipts consume once and fail closed across every c
     return { type: "forge_decision_action_result", requestId: message.requestId, sessionId: child.id,
       occurrenceId: message.occurrenceId, ...answer(message) };
   };
+
+  await t.test("a durable recheck cannot record the merge a newer provider admission settled", async () => {
+    const { db, hub, svc, child, arm } = setup();
+    try {
+      const original = await arm(1449);
+      const armOnRunner = hub.requestHandler;
+      hub.requestHandler = forgeAction(child, () => ({ outcome: "uncertain" }));
+      const uncertain = await svc.executeWorkflowDecision(child.id, original.decision.occurrenceId,
+        { resourceDigest: original.decision.resourceDigest });
+      assert.equal(uncertain.data?.forgeAction?.outcome, "uncertain", uncertain.error);
+      hub.requestHandler = forgeAction(child, () => ({ outcome: "refused" }));
+      assert.ok(svc.restart(child.id).ok);
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(db.workflowDecisionByOccurrence(original.decision.occurrenceId)?.status, "revoked");
+
+      db.updateSessionStatus(child.id, "running", Date.now());
+      hub.setSessionQueue(child.id, [], false, "session-turn-2");
+      hub.requestHandler = armOnRunner;
+      const replacement = await arm(1449);
+      hub.requestHandler = (message) => {
+        assert.equal(message.type, "reconcile_workflow_action");
+        return { type: "workflow_action_reconciliation_result", requestId: message.requestId,
+          sessionId: child.id, occurrenceId: replacement.decision.occurrenceId, accepted: true,
+          commandDigest: createHash("sha256").update(replacement.command, "utf8").digest("hex"),
+          providerThreadId: "thread-1", providerTurnId: "provider-session-turn-2",
+          providerAdmissionItemId: "replacement-admission", providerItemId: "replacement-command",
+          forgeHeadSha: replacement.snapshot.headSha };
+      };
+      const reconciled = await svc.reconcileWorkflowDecision(child.id, replacement.decision.occurrenceId,
+        { resourceSnapshot: replacement.snapshot });
+      assert.equal(reconciled.data?.status, "consumed", reconciled.error);
+
+      svc.campaignForgeReadNow = async (_campaign, [ref]) => [{ ref: ref!,
+        observation: mergeObservation("merged", original.snapshot.headSha, Date.now()) }];
+      await svc.retryLifecycleMergeSettlements(Date.now() + 5 * 60_000);
+      assert.equal(db.workflowDecisionByOccurrence(original.decision.occurrenceId)?.status, "revoked");
+    } finally { db.close(); }
+  });
 
   await t.test("an approved enqueue the provider refused is performed once by Wollipog itself (#4067)", async () => {
     const { db, hub, svc, child, arm } = setup(AGENT_ID);
@@ -9410,18 +9732,6 @@ test("unmatched, foreign-owned, and undeliverable question policies retain the o
   }
 });
 
-function seedReadyPodSession(
-  db: ControlPlaneDb,
-  svc: SessionsService,
-  hub: FakeHub,
-  title: string,
-): string {
-  const id = seedSession(svc, hub, { useWorktree: true, title });
-  db.setWorktreePath(id, `/worktrees/${id}`);
-  db.updateSessionStatus(id, "idle", Date.now());
-  return id;
-}
-
 test("fired reminder policy edits and removal Undo can restore their observed past instant", () => {
   const { db, hub, svc } = makeHarness();
   const sessionId = seedSession(svc, hub);
@@ -10422,25 +10732,6 @@ test("createSession fails closed when the runner disconnects after preflight", (
   assert.equal(persisted[0]!.status, "stopped");
 });
 
-test("partial workflow launch rollback retains legacy cancel_session semantics", () => {
-  const { hub, svc, db } = makeHarness();
-  let starts = 0;
-  hub.deliveryHandler = (_runnerId, message) => message.type !== "start_session" || (starts += 1) === 1;
-
-  const result = svc.createWorkflowRun({
-    runnerId: RUNNER_ID,
-    workspaceId: WORKSPACE_ID,
-    workflowId: "builtin:build-review",
-    task: "Rollback a partial launch",
-    agentBindings: { claude: AGENT_ID, codex: CODEX_APP_AGENT_ID },
-  });
-
-  assert.equal(result.status, 409);
-  assert.equal(hub.sentOfType("cancel_session").length, 1);
-  assert.equal(hub.sentOfType("interrupt_turn").length, 0);
-  assert.equal(db.listSessions({ includeArchived: true }).every((session) => session.status === "stopped"), true);
-});
-
 test("ACP context is validated, persisted as references, forwarded, and restored on restart", () => {
   const { db, hub, svc } = makeHarness();
   const acpSessionContext = {
@@ -10857,68 +11148,6 @@ test("a restart keeps the session's account whatever the policy says now (#4353)
   assert.equal(db.getSession(created.data.id)?.providerAccountId, "first-person-example-com");
 });
 
-test("a run's members resolve accounts the way a session does, before anything is created (#4353)", () => {
-  const { db, hub, svc, request, setAccounts, meta } = priorityHarness();
-  const run = svc.createRun({ runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentIds: [AGENT_ID, CODEX_APP_AGENT_ID], task: "Compare" });
-  assert.ok(run.ok && run.data, run.error);
-  const byAgent = new Map(run.data.sessions.map((session) => [session.agentId, session]));
-  assert.equal(byAgent.get(AGENT_ID)?.providerAccountId, "first-person-example-com", "the policy applies to its provider");
-  assert.equal(byAgent.get(AGENT_ID)?.providerAccountSelection?.source, "priority");
-  assert.equal(byAgent.get(CODEX_APP_AGENT_ID)?.providerAccountId, "codex-account", "never across providers");
-  const specs = hub.sentOfType("start_session").slice(-2).map((message) => message.spec.providerAccountId).sort();
-  assert.deepEqual(specs, ["codex-account", "first-person-example-com"]);
-
-  setAccounts(meta.providerAccounts!.map((account) => account.provider === "claude" ? { ...account, billing: "api" } : account));
-  const runsBefore = db.listRuns().length;
-  const refused = svc.createRun({ runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentIds: [AGENT_ID, CODEX_APP_AGENT_ID], task: "Compare" });
-  assert.equal(refused.status, 409);
-  assert.equal(refused.errorDetails?.code, PROVIDER_ACCOUNT_CHOICE_REQUIRED, "API credits are never spent automatically");
-  assert.equal(db.listRuns().length, runsBefore, "one member without an account refuses the whole run");
-});
-
-test("a run or workflow with no ready ranked account gets the structured refusal, not an unknown agent (#4353)", () => {
-  const { db, svc, meta } = priorityHarness();
-  meta.agents = meta.agents.map((agent) => agent.id === AGENT_ID
-    ? { ...agent, providerAccountReadiness: { defaultAuthStatus: "unauthenticated", readyAccountIds: [] } } : agent);
-  db.registerRunner(meta, Date.now(), PROTOCOL_VERSION);
-  const run = svc.createRun({ runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentIds: [AGENT_ID], task: "Compare" });
-  assert.equal(run.status, 409, run.error);
-  assert.equal(run.errorDetails?.code, PROVIDER_ACCOUNT_CHOICE_REQUIRED);
-  const workflow = svc.createWorkflowRun({ runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, task: "Build it",
-    workflowId: "builtin:build-review", agentBindings: { claude: AGENT_ID, codex: CODEX_APP_AGENT_ID } });
-  assert.equal(workflow.status, 409, workflow.error);
-  assert.equal(workflow.errorDetails?.code, PROVIDER_ACCOUNT_CHOICE_REQUIRED);
-  assert.equal(db.listRuns().length, 0);
-});
-
-test("a run honors a fixed Default Account, which it used to ignore (#4353)", () => {
-  const { db, hub, svc } = makeHarness();
-  const meta = runnerMeta();
-  meta.providerAccounts = [
-    { id: "work", label: "Work", provider: "claude", authStatus: "authenticated" },
-    { id: "personal", label: "Personal", provider: "claude", authStatus: "authenticated" },
-  ];
-  db.registerRunner(meta, Date.now(), PROTOCOL_VERSION);
-  db.setMachineProviderAccountDefault(RUNNER_ID, "claude", "personal", 0, Date.now());
-  const run = svc.createRun({ runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentIds: [AGENT_ID], task: "Check" });
-  assert.ok(run.ok && run.data, run.error);
-  assert.equal(run.data.sessions[0]?.providerAccountId, "personal");
-  assert.equal(run.data.sessions[0]?.providerAccountSelection?.source, "fixed_default");
-  assert.equal(hub.sentOfType("start_session").at(-1)?.spec.providerAccountId, "personal");
-});
-
-test("a workflow's members resolve accounts the way a session does (#4353)", () => {
-  const { hub, svc } = priorityHarness();
-  const run = svc.createWorkflowRun({ runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, task: "Build it",
-    workflowId: "builtin:build-review", agentBindings: { claude: AGENT_ID, codex: CODEX_APP_AGENT_ID } });
-  assert.ok(run.ok && run.data, run.error);
-  const claude = run.data.sessions.find((session) => session.agentId === AGENT_ID);
-  assert.equal(claude?.providerAccountId, "first-person-example-com");
-  assert.equal(claude?.providerAccountSelection?.source, "priority");
-  assert.ok(hub.sentOfType("start_session").some((message) => message.spec.agentId === AGENT_ID &&
-    message.spec.providerAccountId === "first-person-example-com"));
-});
-
 test("a child session resolves its account the same way (#4353)", () => {
   const { db, svc, request } = priorityHarness();
   const parent = svc.createSession(request);
@@ -11074,91 +11303,6 @@ test("an agent names an account by reference, and only one it could actually use
   assert.ok(asChild(cooling.accountRef).ok);
 });
 
-test("a run names an account per member, under the same rules as a session (#4353)", () => {
-  const { db, hub, svc, meta, setAccounts } = priorityHarness();
-  const run = { runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentIds: [AGENT_ID, CODEX_APP_AGENT_ID], task: "Do it" };
-
-  // A named member overrides the policy; the other still follows it, and each records which applied.
-  const named = svc.createRun({ ...run, providerAccountIds: { [AGENT_ID]: "second" } });
-  assert.ok(named.ok && named.data, named.error);
-  const member = (id: string) => named.data!.sessions.find((session) => session.agentId === id)!;
-  assert.equal(member(AGENT_ID).providerAccountId, "second");
-  assert.equal(member(AGENT_ID).providerAccountSelection?.source, "explicit");
-  assert.equal(member(AGENT_ID).providerAccountSelection?.revalidateAtLaunch, undefined, "a named account is not rechecked as a policy's choice");
-  assert.notEqual(member(CODEX_APP_AGENT_ID).providerAccountSelection?.source, "explicit");
-  const spec = hub.sentOfType("start_session").find((start) => start.spec.sessionId === member(AGENT_ID).id)!.spec;
-  assert.equal(spec.providerAccountId, "second", "the runner receives the named account");
-  assert.equal(db.getSession(member(AGENT_ID).id)?.providerAccountId, "second", "and a retry finds it on the session");
-
-  // Wrong provider, unknown account, a key that is no member, a bad shape: refused, and nothing starts.
-  const before = db.listRuns().length;
-  const wrongProvider = svc.createRun({ ...run, providerAccountIds: { [AGENT_ID]: "codex-account" } });
-  assert.equal(wrongProvider.status, 409);
-  assert.match(wrongProvider.error ?? "", new RegExp(`^${AGENT_ID}: The chosen provider account is not available`, "u"));
-  assert.equal(svc.createRun({ ...run, providerAccountIds: { [AGENT_ID]: "no-such-account" } }).status, 409);
-  const stranger = svc.createRun({ ...run, providerAccountIds: { stranger: "second" } });
-  assert.equal(stranger.status, 400);
-  assert.match(stranger.error ?? "", /names 'stranger'/u);
-  assert.equal(svc.createRun({ ...run, providerAccountIds: { [AGENT_ID]: "not valid!" } }).status, 400);
-  assert.equal(svc.createRun({ ...run, providerAccountIds: ["second"] as unknown as Record<string, string> }).status, 400);
-  assert.equal(db.listRuns().length, before, "a refused account starts no member");
-
-  // With every ranked account used up the run has no account of its own, and naming one is the way past.
-  setAccounts(meta.providerAccounts!.map((account) => account.provider === "claude" ? { ...account, selectionCooldownUntil: Date.now() + 60_000 } : account));
-  const refused = svc.createRun(run);
-  assert.equal(refused.errorDetails?.code, "PROVIDER_ACCOUNT_CHOICE_REQUIRED", refused.error);
-  assert.equal(refused.providerAccountSelection?.refusal, "no_eligible_account");
-  assert.ok(svc.createRun({ ...run, providerAccountIds: { [AGENT_ID]: "third" } }).ok, "a person's explicit choice overrides a cooldown");
-});
-
-test("an agent names a run member's account by reference, and only one it could use (#4353)", () => {
-  const { db, svc, request, setAccounts, meta } = priorityHarness();
-  const owner = db.localIdentityContext();
-  const parent = svc.createSession(request, undefined, { organizationId: owner.organizationId, owner: { kind: "user", userId: owner.userId } });
-  assert.ok(parent.ok && parent.data, parent.error);
-  db.updateSessionStatus(parent.data.id, "running", Date.now());
-  const context = { parentSessionId: parent.data.id };
-  const run = { runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentIds: [AGENT_ID], task: "Do it" };
-  const refOf = (position: number) => svc.providerAccountSelectionPreview(RUNNER_ID, { agentId: AGENT_ID, parentSessionId: context.parentSessionId })
-    .data!.choices!.find((choice) => choice.position === position)!.accountRef;
-
-  const named = svc.createRun({ ...run, providerAccountIds: { [AGENT_ID]: refOf(2) } }, context);
-  assert.ok(named.ok && named.data, named.error);
-  assert.equal(named.data.sessions[0]?.providerAccountId, "second");
-
-  setAccounts(meta.providerAccounts!.map((account) => account.id === "second" ? { ...account, authStatus: "unauthenticated" } : account));
-  const signedOut = svc.createRun({ ...run, providerAccountIds: { [AGENT_ID]: refOf(2) } }, context);
-  assert.equal(signedOut.status, 409);
-  assert.match(signedOut.error ?? "", /needs sign-in, so an agent can't start a session with it/u);
-  assert.ok(!(signedOut.error ?? "").includes("example.com"), signedOut.error);
-  const codexRef = svc.providerAccountSelectionPreview(RUNNER_ID, { provider: "codex" }).data!.choices![0]!.accountRef;
-  assert.match(svc.createRun({ ...run, providerAccountIds: { [AGENT_ID]: codexRef } }, context).error ?? "", /not available for the selected agent/u);
-  assert.ok(svc.createRun({ ...run, providerAccountIds: { [AGENT_ID]: "second" } }).ok, "a person keeps the sign-in decision");
-});
-
-test("a workflow names an account per role and for its orchestrator (#4353)", () => {
-  const { svc, setAccounts, meta } = priorityHarness();
-  const request = { runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, workflowId: "builtin:build-review", task: "Build and review",
-    agentBindings: { claude: AGENT_ID, codex: CODEX_APP_AGENT_ID } };
-  const named = svc.createWorkflowRun({ ...request, providerAccountBindings: { claude: "second" } });
-  assert.ok(named.ok && named.data, named.error);
-  const builder = named.data.sessions.find((session) => session.agentId === AGENT_ID)!;
-  assert.equal(builder.providerAccountId, "second");
-  assert.equal(builder.providerAccountSelection?.source, "explicit");
-  assert.notEqual(named.data.sessions.find((session) => session.agentId === CODEX_APP_AGENT_ID)?.providerAccountSelection?.source, "explicit");
-
-  const wrongProvider = svc.createWorkflowRun({ ...request, providerAccountBindings: { claude: "codex-account" } });
-  assert.equal(wrongProvider.status, 409);
-  assert.match(wrongProvider.error ?? "", /^claude: The chosen provider account is not available/u);
-  assert.equal(svc.createWorkflowRun({ ...request, providerAccountBindings: { nobody: "second" } }).status, 400);
-  assert.equal(svc.createWorkflowRun({ ...request, orchestratorProviderAccountId: "second" }).status, 400, "there is no orchestrator to give it to");
-
-  setAccounts(meta.providerAccounts!.map((account) => account.provider === "claude" ? { ...account, selectionCooldownUntil: Date.now() + 60_000 } : account));
-  assert.equal(svc.createWorkflowRun(request).providerAccountSelection?.refusal, "no_eligible_account");
-  const chosen = svc.createWorkflowRun({ ...request, providerAccountBindings: { claude: "third" } });
-  assert.ok(chosen.ok, chosen.error);
-});
-
 test("a launch and its preview follow the project a Location infers, not only a chosen one (#4353)", () => {
   const { db, svc, request, meta } = priorityHarness();
   // A registered workspace has one Location, so a session naming no project joins that one.
@@ -11172,9 +11316,6 @@ test("a launch and its preview follow the project a Location infers, not only a 
   assert.equal(inferred.providerAccountSelection?.refusal, "account_memory", inferred.error);
   const preview = svc.providerAccountSelectionPreview(RUNNER_ID, { agentId: AGENT_ID, workspaceId: WORKSPACE_ID });
   assert.equal(preview.data?.refusal, "account_memory", "the preview says what the launch will say");
-  const run = svc.createRun({ runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentIds: [AGENT_ID], task: "Do it" });
-  assert.equal(run.providerAccountSelection?.refusal, "account_memory", run.error);
-
   // No Project is a choice: nothing is inferred on either side.
   const noProject = svc.providerAccountSelectionPreview(RUNNER_ID, { agentId: AGENT_ID, workspaceId: WORKSPACE_ID, projectId: null });
   assert.equal(noProject.data?.status, "selected");
@@ -11206,32 +11347,6 @@ test("only a launch naming a model under a policy is told its plan wasn't checke
   const explicit = svc.createSession({ ...request, providerAccountId: "second", config: { model: "chosen-model" } });
   assert.ok(explicit.ok && explicit.data, explicit.error);
   assert.equal(explicit.data.providerAccountSelection?.modelCompatibility, undefined);
-});
-
-test("a workflow's orchestrator answers for the project it joins, not its workers' (#4353)", () => {
-  const { db, svc } = priorityHarness();
-  // Project memory is fine on the workers' Claude Code; `test-orchestrator` reports no such version.
-  const request = { runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, workflowId: "builtin:build-review", task: "Build and review",
-    agentBindings: { claude: AGENT_ID, codex: CODEX_APP_AGENT_ID }, orchestratorAgentId: "test-orchestrator" };
-
-  // Everyone in the organization can reach the workspace's project, so the orchestrator joins it too.
-  const shared = svc.createWorkflowRun(request);
-  assert.equal(shared.providerAccountSelection?.refusal, "account_memory", shared.error);
-
-  // A narrower project keeps the organization-scoped orchestrator out, whether named or inferred, so
-  // it has no project memory to move. Its workers still join.
-  const { project, location, scope } = makeTeamOwnedProject(db);
-  assert.equal(db.setResourceScope({ resource: "workspace", runnerId: RUNNER_ID, resourceId: WORKSPACE_ID, scope, now: 3 }), true);
-  for (const placement of [{}, { projectId: project.id, projectLocationId: location.id }]) {
-    const run = svc.createWorkflowRun({ ...request, ...placement });
-    assert.ok(run.ok && run.data, run.error);
-    const orchestrator = run.data.sessions.find((session) => session.agentId === "test-orchestrator")!;
-    assert.equal(orchestrator.projectId, null);
-    assert.equal(orchestrator.providerAccountSelection?.source, "priority");
-    for (const worker of run.data.sessions.filter((session) => session.agentId !== "test-orchestrator")) {
-      assert.equal(worker.projectId, project.id);
-    }
-  }
 });
 
 test("an account reference and a configured id can never be each other (#4353)", () => {
@@ -11541,41 +11656,52 @@ test("Codex service tiers fail closed on explicit pre-v126 input while implicit 
   assert.equal(db.getSession(current.data!.id)!.effort, "high", "tier changes preserve reasoning effort");
 });
 
-test("Codex service-tier drift heals without blocking unrelated config changes or restart", () => {
-  const { db, hub, svc } = makeHarness();
-  const meta = runnerMeta();
-  const codex = meta.agents.find((agent) => agent.id === CODEX_APP_AGENT_ID)!;
-  codex.capabilities!.models = [{
-    id: "retired-model", default: true, efforts: ["low", "high"],
-    serviceTiers: [{ id: "fast", name: "Fast" }], defaultServiceTier: "fast",
-  }];
-  db.registerRunner(meta, Date.now(), 126);
-  const created = svc.createSession({
-    runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentId: CODEX_APP_AGENT_ID,
-    config: { model: "retired-model", serviceTier: "fast" },
-  });
-  assert.ok(created.ok, created.error);
+test("Codex service-tier drift heals while a missing model requires explicit repair (#4989)", () => {
+  for (const missingModel of [false, true]) {
+    const { db, hub, svc } = makeHarness();
+    const meta = runnerMeta();
+    const codex = meta.agents.find((agent) => agent.id === CODEX_APP_AGENT_ID)!;
+    codex.capabilities!.models = [{
+      id: "retired-model", default: true, efforts: ["low", "high"],
+      serviceTiers: [{ id: "fast", name: "Fast" }], defaultServiceTier: "fast",
+    }];
+    db.registerRunner(meta, Date.now(), 126);
+    const created = svc.createSession({
+      runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentId: CODEX_APP_AGENT_ID,
+      config: { model: "retired-model", serviceTier: "fast" },
+    });
+    assert.ok(created.ok, created.error);
 
-  const drifted = runnerMeta();
-  const driftedCodex = drifted.agents.find((agent) => agent.id === CODEX_APP_AGENT_ID)!;
-  driftedCodex.capabilities!.models = [{
-    id: "replacement-model", default: true, efforts: ["low", "high"],
-    serviceTiers: [{ id: "flex", name: "Flex" }], defaultServiceTier: "flex",
-  }];
-  db.registerRunner(drifted, Date.now(), 126);
+    const drifted = runnerMeta();
+    const driftedCodex = drifted.agents.find((agent) => agent.id === CODEX_APP_AGENT_ID)!;
+    driftedCodex.capabilities!.models = [{
+      id: missingModel ? "replacement-model" : "retired-model", default: true, efforts: ["low", "high"],
+      serviceTiers: [{ id: "flex", name: "Flex" }], defaultServiceTier: "flex",
+    }];
+    db.registerRunner(drifted, Date.now(), 126);
 
-  const updated = svc.setConfig(created.data!.id, { effort: "high" });
-  assert.ok(updated.ok, updated.error);
-  assert.equal(updated.data!.model, "replacement-model");
-  assert.equal(updated.data!.serviceTier, "flex");
+    const effortChange = svc.setConfig(created.data!.id, { effort: "high" });
+    if (missingModel) {
+      assert.equal(effortChange.status, 409);
+      assert.match(effortChange.error ?? "", /retired-model.*not supported/);
+      assert.equal(db.getSession(created.data!.id)!.model, "retired-model");
+      assert.equal(db.getSession(created.data!.id)!.serviceTier, "fast", "a refused edit preserves the tier too");
+    }
+    const updated = missingModel
+      ? svc.setConfig(created.data!.id, { model: "replacement-model", effort: "high" })
+      : effortChange;
+    assert.ok(updated.ok, updated.error);
+    assert.equal(updated.data!.model, missingModel ? "replacement-model" : "retired-model");
+    assert.equal(updated.data!.serviceTier, "flex");
 
-  const restarted = svc.restart(created.data!.id);
-  assert.ok(restarted.ok, restarted.error);
-  assert.equal(db.getSession(created.data!.id)!.serviceTier, "flex");
-  assert.equal(hub.sentOfType("start_session").at(-1)!.spec.config.serviceTier, "flex");
+    const restarted = svc.restart(created.data!.id);
+    assert.ok(restarted.ok, restarted.error);
+    assert.equal(db.getSession(created.data!.id)!.serviceTier, "flex");
+    assert.equal(hub.sentOfType("start_session").at(-1)!.spec.config.serviceTier, "flex");
+  }
 });
 
-test("inherited and workflow service tiers respect rolling runner compatibility", () => {
+test("inherited service tiers respect rolling runner compatibility", () => {
   const { db, hub, svc } = makeHarness();
   const meta = runnerMeta();
   const codex = meta.agents.find((agent) => agent.id === CODEX_APP_AGENT_ID)!;
@@ -11595,15 +11721,6 @@ test("inherited and workflow service tiers respect rolling runner compatibility"
   assert.equal(sideChat.data!.session.serviceTier, null);
   assert.equal(hub.sentOfType("start_session").at(-1)!.spec.config.serviceTier, undefined);
 
-  const workflow = svc.createWorkflowRun({
-    runnerId: RUNNER_ID,
-    workspaceId: WORKSPACE_ID,
-    workflowId: "builtin:build-review",
-    task: "Use Fast when supported",
-    config: { serviceTier: "fast" },
-  });
-  assert.equal(workflow.status, 409);
-  assert.equal(workflow.capabilityRequirement?.requiredRunnerProtocolVersion, 126);
 });
 
 test("workspace references fail closed against a pre-v106 runner", () => {
@@ -11636,7 +11753,7 @@ test("createSession fails 404 for an unknown agent", () => {
   assert.equal(res.status, 404);
 });
 
-test("explicitly unavailable agents cannot create sessions or runs", () => {
+test("explicitly unavailable agents cannot create sessions", () => {
   const { db, hub, svc } = makeHarness();
   const unavailable = runnerMeta().agents.map((agent) =>
     agent.id === CODEX_APP_AGENT_ID
@@ -11668,16 +11785,7 @@ test("explicitly unavailable agents cannot create sessions or runs", () => {
   assert.equal(session.ok, false);
   assert.equal(session.status, 404);
 
-  const run = svc.createRun({
-    runnerId: RUNNER_ID,
-    workspaceId: WORKSPACE_ID,
-    agentIds: [CODEX_APP_AGENT_ID],
-    task: "try the unavailable target",
-  });
-  assert.equal(run.ok, false);
-  assert.equal(run.status, 404);
   assert.equal(db.listSessions({ includeArchived: true }).length, 0);
-  assert.equal(db.listRuns().length, 0);
   assert.equal(hub.sentOfType("start_session").length, 0);
 });
 
@@ -11686,88 +11794,6 @@ test("createSession fails 404 for an unknown workspace", () => {
   const res = svc.createSession({ runnerId: RUNNER_ID, workspaceId: "nope", agentId: AGENT_ID });
   assert.equal(res.ok, false);
   assert.equal(res.status, 404);
-});
-
-test("createRun preserves an exact Project Location for every member and keeps legacy inference", () => {
-  const { svc, db } = makeHarness();
-  const location = db.findProjectLocation(RUNNER_ID, WORKSPACE_ID)!;
-
-  const explicit = svc.createRun({
-    runnerId: RUNNER_ID,
-    workspaceId: WORKSPACE_ID,
-    projectId: location.projectId,
-    projectLocationId: location.id,
-    agentIds: [AGENT_ID, CODEX_APP_AGENT_ID],
-    task: "Build in this Project",
-  });
-  assert.ok(explicit.ok && explicit.data);
-  for (const session of explicit.data!.sessions) {
-    assert.equal(session.projectId, location.projectId);
-    assert.equal(session.projectLocationId, location.id);
-  }
-
-  const legacy = svc.createRun({
-    runnerId: RUNNER_ID,
-    workspaceId: WORKSPACE_ID,
-    agentIds: [AGENT_ID],
-    task: "Legacy exact-Location inference",
-  });
-  assert.equal(legacy.data!.sessions[0]!.projectId, location.projectId);
-  assert.equal(legacy.data!.sessions[0]!.projectLocationId, location.id);
-});
-
-test("createRun rejects incomplete Project identity before persisting a run", () => {
-  const { svc, db } = makeHarness();
-  const location = db.findProjectLocation(RUNNER_ID, WORKSPACE_ID)!;
-
-  const result = svc.createRun({
-    runnerId: RUNNER_ID,
-    workspaceId: WORKSPACE_ID,
-    projectId: location.projectId,
-    agentIds: [AGENT_ID],
-    task: "Invalid Project assignment",
-  });
-
-  assert.equal(result.status, 400);
-  assert.equal(db.listRuns().length, 0);
-  assert.equal(db.listSessions({ includeArchived: true }).length, 0);
-});
-
-test("createRun adopts a team Project scope on an organization-visible Location", () => {
-  const { svc, db } = makeHarness();
-  const { project, location, scope } = makeTeamOwnedProject(db);
-
-  const result = svc.createRun({
-    runnerId: RUNNER_ID,
-    workspaceId: WORKSPACE_ID,
-    projectId: project.id,
-    projectLocationId: location.id,
-    agentIds: [AGENT_ID, CODEX_APP_AGENT_ID],
-    task: "Build for the Project team",
-  });
-
-  assert.ok(result.ok && result.data);
-  for (const session of result.data!.sessions) {
-    assert.equal(session.projectId, project.id);
-    assert.equal(session.projectLocationId, location.id);
-    assert.deepEqual(db.sessionScope(session.id), scope);
-  }
-});
-
-test("createRun rejects member counts that cannot be represented by the live UI subscription", () => {
-  const { svc, db, hub } = makeHarness();
-  const res = svc.createRun({
-    runnerId: RUNNER_ID,
-    workspaceId: WORKSPACE_ID,
-    agentIds: Array.from({ length: MAX_UI_SESSION_SUBSCRIPTIONS + 1 }, () => AGENT_ID),
-    task: "too many members",
-  });
-  assert.equal(res.ok, false);
-  assert.equal(res.status, 400);
-  assert.match(res.error ?? "", new RegExp(`at most ${MAX_UI_SESSION_SUBSCRIPTIONS}`));
-  assert.equal(db.listRuns().length, 0);
-  assert.equal(db.listSessions({ includeArchived: true }).length, 0);
-  assert.equal(hub.sentOfType("start_session").length, 0);
 });
 
 test("createSession persists and launches the capability-dependent Claude permission default", () => {
@@ -11807,6 +11833,178 @@ test("createSession persists and launches the capability-dependent Claude permis
   assert.ok(undiscovered.ok && undiscovered.data);
   assert.equal(db.getSession(undiscovered.data.id)!.permissionMode, null);
   assert.equal(hub.sentOfType("start_session").at(-1)!.spec.config.permissionMode, undefined);
+});
+
+test("a generic ACP agent is refused a managed worktree on a Linux provider runner before anything is created (#4901)", () => {
+  const { db, hub, svc } = makeHarness();
+  try {
+    const meta = runnerMeta();
+    const acp = { id: "gemini-cli", name: "Gemini CLI", command: "gemini", args: ["--acp"], env: {},
+      driver: "acp" as const, available: true, context: { kind: "native" as const } };
+    // The runner's setup-derived Antigravity row says where it came from (`antigravityAgentDefinition`).
+    meta.agents.push(acp, { ...acp, id: "google-antigravity", name: "Google Antigravity", command: "agy", args: ["acp"],
+      source: "discovered" as const });
+    meta.runtime = { dataDir: "/runner", worktreeRoot: "/runner/worktrees", maxConcurrentSessions: 4,
+      admission: { agentLimits: {}, agentWeights: {} }, executionIsolation: { mode: "provider", network: "inherit" } };
+    db.registerRunner(meta, Date.now(), PROTOCOL_VERSION);
+    const create = (agentId: string, useWorktree: boolean) =>
+      svc.createSession({ runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentId, useWorktree });
+
+    const starts = hub.sentOfType("start_session").length;
+    const refused = create("gemini-cli", true);
+    assert.equal(refused.status, 409);
+    assert.match(refused.error ?? "", /^Gemini CLI can't run in a managed worktree on this machine: .* Start the session In Place instead\.$/u);
+    assert.equal(hub.sentOfType("start_session").length, starts, "the runner is never asked to create the worktree");
+    assert.equal(db.listSessions().some((session) => session.agentId === "gemini-cli"), false, "no session row is left behind");
+
+    assert.ok(create("gemini-cli", false).ok, "In Place stays available");
+    assert.ok(create("google-antigravity", true).ok, "Antigravity's state is preserved in managed worktrees (#4899)");
+    assert.ok(create(AGENT_ID, true).ok, "a driver with a known state directory is unaffected");
+    // An operator's own agent under Antigravity's id launches without Antigravity's profile.
+    meta.agents.find((agent) => agent.id === "google-antigravity")!.source = "config";
+    db.registerRunner(meta, Date.now(), PROTOCOL_VERSION);
+    assert.equal(create("google-antigravity", true).status, 409);
+    meta.agents.find((agent) => agent.id === "google-antigravity")!.source = "discovered";
+    meta.runtime.executionIsolation = { mode: "bwrap", network: "inherit" };
+    db.registerRunner(meta, Date.now(), PROTOCOL_VERSION);
+    assert.ok(create("gemini-cli", true).ok, "a runner configured for bwrap already runs every agent with HOME read-only");
+  } finally { db.close(); }
+});
+
+test("only direct human Antigravity launches inherit Full Permissions Mode and both modes stay switchable", () => {
+  const { db, hub, svc } = makeHarness();
+  const agent = {
+    ...runnerMeta().agents.find(({ id }) => id === AGENT_ID)!,
+    id: "google-antigravity",
+    driver: "acp" as const,
+    capabilities: {
+      models: [], effortLevels: [], slashCommands: [], supportsImages: true, supportsApprovals: true,
+      permissionModes: ["auto", "antigravity-full-permissions"],
+    },
+  };
+  try {
+    const meta = runnerMeta();
+    const planner = meta.agents.find(({ id }) => id === "test-orchestrator")!;
+    planner.capabilities = { ...agent.capabilities, permissionModes: ["default", "orchestrator"] };
+    meta.agents.push(agent);
+    db.registerRunner(meta, Date.now(), PROTOCOL_VERSION);
+    const base = { runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentId: agent.id };
+    const owner = { defaultOwnerUserId: db.localIdentityContext().userId };
+    const human = { ...owner, inheritAntigravityFullPermissionsDefault: true };
+    const launch = (context: Parameters<typeof svc.createSession>[6], config?: SessionConfig) =>
+      svc.createSession({ ...base, config }, undefined, undefined, false, false, false, context);
+    const checkLaunch = (result: ReturnType<typeof launch>, mode: string) => {
+      assert.ok(result.ok && result.data, result.error);
+      assert.equal(db.getSession(result.data.id)!.permissionMode, mode);
+      assert.equal(hub.sentOfType("start_session").at(-1)!.spec.config.permissionMode, mode);
+      return result.data;
+    };
+    const full = "antigravity-full-permissions";
+    const parent = checkLaunch(launch(human), "auto");
+    const campaign = svc.createSession({ ...base, agentId: planner.id, config: { permissionMode: "orchestrator" } });
+    assert.ok(campaign.ok && campaign.data, campaign.error);
+    db.updateSessionStatus(parent.id, "running", Date.now());
+    db.updateSessionStatus(campaign.data.id, "running", Date.now());
+    db.setAgentHarnessDefault(owner.defaultOwnerUserId, { agentId: agent.id, driver: "acp", context: { kind: "native" } },
+      { permissionMode: full });
+
+    for (const [explicit, expected] of [[undefined, full], ["auto", "auto"]]) {
+      const session = checkLaunch(launch(human, explicit ? { permissionMode: explicit } : undefined), expected!);
+      const otherMode = { permissionMode: expected === full ? "auto" : full };
+      const changed = svc.setConfig(session.id, otherMode);
+      assert.ok(changed.ok, changed.error);
+      assert.doesNotMatch(svc.prompt(session.id, "Change permissions", [], undefined, otherMode).error ?? "",
+        /fixed at session creation/u);
+    }
+    // Owner attribution by itself does not opt in, even when a non-UI caller has the saved config.
+    for (const context of [owner, { ...owner, parentSessionId: parent.id }, { ...owner, parentSessionId: campaign.data.id }]) {
+      const create = (config?: SessionConfig) => {
+        const result = launch(context, config);
+        if (result.status !== 428 || !("parentSessionId" in context)) return result;
+        const id = context.parentSessionId;
+        const approval = db.getSession(id)!.pendingApproval!;
+        assert.ok(svc.approve(id, approval.requestId, "allow").ok);
+        return launch(context, config);
+      };
+      checkLaunch(create(), "auto");
+      checkLaunch(create({ permissionMode: full }), full);
+    }
+
+    const orchestrator = (permissionMode?: string) => svc.createSession({
+      ...base, role: "orchestrator", config: { permissionMode },
+    }, undefined, undefined, false, false, false, human);
+    const explicit = orchestrator(full);
+    assert.equal(explicit.status, 409);
+    assert.match(explicit.error ?? "", /only for normal Antigravity sessions/u);
+    const inherited = orchestrator();
+    assert.equal(inherited.status, 409);
+    assert.match(inherited.error ?? "", /orchestrator/i);
+    assert.doesNotMatch(inherited.error ?? "", /Full Permissions Mode/u);
+
+    const container = {
+      id: `runner:${RUNNER_ID}:container:antigravity`, runnerId: RUNNER_ID, name: "Antigravity Container",
+      kind: "container", workspaceStrategy: "worktree", adapter: "container",
+      boundaries: { filesystem: "container", network: "deny", secrets: "none", billing: "none" },
+      environment: { id: "antigravity", revision: 1, image: `example/agent@sha256:${"a".repeat(64)}`,
+        setupCheckDigest: "b".repeat(64) },
+      compatibleAgentIds: [agent.id], available: true,
+    } satisfies NonNullable<RunnerMetadata["executionTargets"]>[number];
+    db.registerRunner({ ...meta, executionTargets: [container] }, Date.now(), PROTOCOL_VERSION);
+    const starts = hub.sentOfType("start_session").length;
+    const nonHost = svc.createSession({ ...base, executionTargetId: container.id, useWorktree: true },
+      undefined, undefined, false, false, false, human);
+    assert.equal(nonHost.status, 409);
+    assert.match(nonHost.error ?? "", /saved Full Permissions Mode is unsupported/u);
+    assert.equal(hub.sentOfType("start_session").length, starts);
+
+    agent.capabilities.permissionModes = ["auto"];
+    db.updateRunnerAgents(RUNNER_ID, meta.agents, Date.now());
+    const unsupported = launch(human);
+    assert.equal(unsupported.status, 409);
+    assert.match(unsupported.error ?? "", /saved Full Permissions Mode is unsupported/u);
+    assert.equal(hub.sentOfType("start_session").length, starts);
+    checkLaunch(launch(human, { permissionMode: "auto" }), "auto");
+  } finally {
+    db.close();
+  }
+});
+
+test("createSession passes saved Antigravity model efforts through to ACP and leaves unknown efforts unset", () => {
+  const { db, hub, svc } = makeHarness();
+  try {
+    const agentId = "google-antigravity";
+    const agent = {
+      ...runnerMeta().agents.find(({ id }) => id === AGENT_ID)!,
+      id: agentId,
+      driver: "acp" as const,
+      source: "discovered" as const,
+      capabilities: {
+        models: [
+          { id: "pro", efforts: ["low", "high"] },
+          { id: "flash", efforts: ["quick", "adaptive"] },
+          { id: "experimental" },
+        ],
+        effortLevels: [], slashCommands: [], supportsImages: true, supportsApprovals: true,
+        permissionModes: ["auto", "antigravity-full-permissions"],
+      },
+    };
+    db.updateRunnerAgents(RUNNER_ID, [agent], Date.now());
+    const userId = db.localIdentityContext().userId;
+    const identity = { agentId, driver: "acp", context: { kind: "native" } } as const;
+    const create = () => svc.createSession(
+      { runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentId, useWorktree: false },
+      undefined, undefined, false, false, false, { defaultOwnerUserId: userId },
+    );
+
+    for (const config of [{ model: "flash", effort: "adaptive" }, { model: "experimental" }]) {
+      db.setAgentHarnessDefault(userId, identity, config);
+      const result = create();
+      assert.ok(result.ok, result.error);
+      assert.deepEqual(hub.sentOfType("start_session").at(-1)?.spec.config, { ...config, permissionMode: "auto" });
+    }
+  } finally {
+    db.close();
+  }
 });
 
 test("createSession persists and launches the resolved concrete model and effort", () => {
@@ -11959,6 +12157,81 @@ test("ordinary createSession applies one capability-valid per-user Agent Harness
   assert.equal(mixedVersionConfig?.effort, undefined);
   assert.equal(mixedVersionConfig?.permissionMode, undefined,
     "a runner without current capability discovery fails closed instead of receiving the preference");
+});
+
+test("a managed Codex model default resolves at each launch and stores only the exact choice in the session", () => {
+  const { db, hub, svc } = makeHarness();
+  const model = "wollipog:latest:sol";
+  const identity = { agentId: CODEX_APP_AGENT_ID, driver: "codex-app-server", context: { kind: "native" } } as const;
+  const userId = db.localIdentityContext().userId;
+  db.setAgentHarnessDefault(userId, identity, { model, effort: "high" });
+  const advertise = (models: NonNullable<RunnerMetadata["agents"][number]["capabilities"]>["models"]) => {
+    db.updateRunnerAgents(RUNNER_ID, runnerMeta().agents.map(agent => agent.id === CODEX_APP_AGENT_ID ? {
+      ...agent,
+      capabilities: {
+        models, modelSource: "live" as const, effortLevels: ["high"], permissionModes: ["default", "orchestrator"],
+        slashCommands: [], supportsImages: true, supportsApprovals: true,
+      },
+    } : agent), Date.now());
+  };
+  const request = { runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentId: CODEX_APP_AGENT_ID };
+  const launch = () => svc.createSession(request, undefined, undefined, false, false, false, { defaultOwnerUserId: userId });
+
+  advertise([{ id: "gpt-6.2-sol" }, { id: "gpt-6.3-astra" }, { id: "gpt-6.4-sol", hidden: true }]);
+  const first = launch();
+  assert.ok(first.ok && first.data, first.error);
+  assert.equal(hub.sentOfType("start_session").at(-1)?.spec.config?.model, "gpt-6.2-sol");
+  assert.equal(first.data.model, "gpt-6.2-sol");
+
+  advertise([{ id: "gpt-6.10-sol" }, { id: "gpt-6.2-sol" }]);
+  const second = launch();
+  assert.ok(second.ok && second.data, second.error);
+  assert.equal(hub.sentOfType("start_session").at(-1)?.spec.config?.model, "gpt-6.10-sol");
+  assert.equal(db.getSession(first.data.id)?.model, "gpt-6.2-sol");
+  assert.equal(db.getAgentHarnessDefault(userId, identity)?.config.model, model);
+
+  advertise([{ id: "gpt-6.10-astra" }]);
+  assert.equal(launch().status, 409);
+  const explicit = svc.createSession({ ...request, config: { model: "gpt-6.10-astra", effort: "high" } },
+    undefined, undefined, false, false, false, { defaultOwnerUserId: userId });
+  assert.ok(explicit.ok, explicit.error);
+  assert.equal(hub.sentOfType("start_session").at(-1)?.spec.config?.model, "gpt-6.10-astra");
+
+  db.setAgentHarnessDefault(userId, identity, { model: "gpt-6.10-astra", permissionMode: "orchestrator" });
+  const starts = hub.sentOfType("start_session").length;
+  const inferredOrchestrator = svc.createSession({ ...request, config: { model: "wollipog:latest:astra" } },
+    undefined, undefined, false, false, false, { defaultOwnerUserId: userId, allowManagedModelChoice: true });
+  assert.equal(inferredOrchestrator.status, 409);
+  assert.match(inferredOrchestrator.error ?? "", /specific model/i);
+  assert.equal(hub.sentOfType("start_session").length, starts);
+});
+
+test("an ordinary Pi launch pins managed Latest before validation and refuses unresolved or protected choices", () => {
+  const { db, hub, svc } = makeHarness();
+  const agentId = "pi";
+  const id = "wollipog:latest:opus";
+  const older = "anthropic/claude-opus-5";
+  const latest = "anthropic/claude-opus-5-5";
+  db.updateRunnerAgents(RUNNER_ID, [...runnerMeta().agents, {
+    id: agentId, name: "Pi", driver: "pi", available: true, command: "pi", args: [], env: {},
+    capabilities: {
+      models: [{ id: older, efforts: ["low"] }, { id: latest, efforts: ["high"] }],
+      modelSource: "live", effortLevels: ["low", "high"], permissionModes: [],
+      slashCommands: [], supportsImages: true, supportsApprovals: false,
+    },
+  }], Date.now());
+  const request = { runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentId, config: { model: id } };
+  const launch = (config: typeof request.config & { effort?: string }, allowed = true) => svc.createSession(
+    { ...request, config }, undefined, undefined, false, false, false, { allowManagedModelChoice: allowed },
+  );
+  assert.match(launch({ model: id }, false).error ?? "", /specific model/i);
+  assert.match(launch({ model: "wollipog:latest:sonnet" }).error ?? "", /unavailable/i);
+  assert.match(launch({ model: id, effort: "low" }).error ?? "", /effort/i);
+  const result = launch({ model: id, effort: "high" });
+  assert.ok(result.ok && result.data, result.error);
+  assert.equal(result.data.model, latest);
+  assert.equal(hub.sentOfType("start_session").at(-1)?.spec.config?.model, latest);
+  assert.equal(hub.sentOfType("start_session").length, 1);
 });
 
 test("createSession online → 201 and sends start_session with the right launch spec", () => {
@@ -12324,7 +12597,7 @@ test("createSession resolves cloud artifact provenance and enforces the target c
   db.registerRunner({ ...runnerMeta(), executionTargets: [cloud] }, Date.now(), 62);
   const sourceId = seedSession(svc, hub, { useWorktree: true });
   db.updateSessionStatus(sourceId, "idle", Date.now());
-  const artifact = svc.createWorkflowArtifact({
+  const artifact = svc.createArtifact({
     sessionId: sourceId,
     kind: "patch",
     name: "handoff.patch",
@@ -12405,8 +12678,8 @@ for (const durable of [false, true]) test(`createSession preserves ${durable ? "
     let stagedJson: string | undefined;
     let dispatchCalls = 0;
     let imageStored = false;
-    const storeImage = db.createWorkflowArtifactBytes.bind(db);
-    t.mock.method(db, "createWorkflowArtifactBytes", (...args: Parameters<ControlPlaneDb["createWorkflowArtifactBytes"]>) => {
+    const storeImage = db.createArtifactBytes.bind(db);
+    t.mock.method(db, "createArtifactBytes", (...args: Parameters<ControlPlaneDb["createArtifactBytes"]>) => {
       const result = storeImage(...args);
       imageStored = true;
       return result;
@@ -12912,7 +13185,7 @@ test("a fresh steering submission id is independent from a promoted queue id", a
   assert.equal(result.data?.state, "rejected");
 });
 
-test("steering fails closed for policy, workflow, and active pod ownership", async () => {
+test("steering fails closed for policy and automation ownership", async () => {
   const policyHarness = makeHarness();
   const policyId = seedSession(policyHarness.svc, policyHarness.hub, { agentId: CODEX_APP_AGENT_ID });
   policyHarness.db.updateSessionStatus(policyId, "input_required", Date.now());
@@ -12922,19 +13195,6 @@ test("steering fails closed for policy, workflow, and active pod ownership", asy
   policyHarness.hub.activeTurnIds.set(policyId, "turn-policy");
   assert.equal((await policyHarness.svc.steer(policyId, {
     submissionId: "submission-policy", turnId: "turn-policy", text: "continue",
-  })).status, 409);
-
-  const workflowHarness = makeHarness();
-  const workflowId = seedSession(workflowHarness.svc, workflowHarness.hub, { agentId: CODEX_APP_AGENT_ID });
-  workflowHarness.db.updateSessionStatus(workflowId, "running", Date.now());
-  workflowHarness.hub.activeTurnIds.set(workflowId, "turn-workflow");
-  const activeAttempts = workflowHarness.db.activeWorkflowAttemptsForSession.bind(workflowHarness.db);
-  Object.defineProperty(workflowHarness.db, "activeWorkflowAttemptsForSession", {
-    configurable: true,
-    value: (sessionId: string) => sessionId === workflowId ? [{ attemptId: "attempt-steer" }] : activeAttempts(sessionId),
-  });
-  assert.equal((await workflowHarness.svc.steer(workflowId, {
-    submissionId: "submission-workflow", turnId: "turn-workflow", text: "continue",
   })).status, 409);
 
   const automationHarness = makeHarness();
@@ -12954,29 +13214,6 @@ test("steering fails closed for policy, workflow, and active pod ownership", asy
     "SELECT COUNT(*) AS count FROM session_steering_attempts WHERE session_id=?",
   ).get(automationId) as unknown as { count: number }).count, 0, "automation ownership rejects before persistence");
 
-  const podHarness = makeHarness();
-  const first = seedSession(podHarness.svc, podHarness.hub, {
-    agentId: CODEX_APP_AGENT_ID, useWorktree: true, title: "Steering Lead",
-  });
-  const second = seedSession(podHarness.svc, podHarness.hub, {
-    agentId: CODEX_APP_AGENT_ID, useWorktree: true, title: "Steering Builder",
-  });
-  podHarness.db.setWorktreePath(first, `/worktrees/${first}`);
-  podHarness.db.setWorktreePath(second, `/worktrees/${second}`);
-  podHarness.db.updateSessionStatus(first, "idle", Date.now());
-  podHarness.db.updateSessionStatus(second, "idle", Date.now());
-  const pod = podHarness.svc.createPod({ title: "Steering Pod", sessionIds: [first, second] }).data!.pod;
-  assert.ok(podHarness.svc.updatePodOrchestration(pod.id, {
-    mode: "round_robin", contextTokenBudget: 4096, summaryTokenBudget: 128,
-    maxTurns: 2, maxRepeatedOutputs: 2,
-  }).ok);
-  assert.equal(podHarness.svc.startPodOrchestration(
-    pod.id, { instruction: "Start", firstSessionId: first }, "device-1",
-  ).status, 201);
-  podHarness.hub.activeTurnIds.set(first, "turn-pod");
-  assert.equal((await podHarness.svc.steer(first, {
-    submissionId: "submission-pod", turnId: "turn-pod", text: "continue",
-  })).status, 409);
 });
 
 test("steering admission cannot create more recovery obligations than the dashboard projects", async () => {
@@ -14520,7 +14757,7 @@ test("raw prompt-image preparation deduplicates retries and expires only uncommi
   assert.ok(lease.expires_at >= Date.now() + PREPARED_PROMPT_IMAGE_RETENTION_MS - 1_000);
   assert.equal(db.collectExpiredPreparedPromptImages(lease.expires_at - 1), 0);
   assert.equal(db.collectExpiredPreparedPromptImages(lease.expires_at), 1);
-  assert.equal(db.getWorkflowArtifact(first.data!.artifactId), null,
+  assert.equal(db.getArtifact(first.data!.artifactId), null,
     "an abandoned preparation is removed at its documented expiry");
 
   const pending = svc.createPromptImageArtifact(id, "image/png", png, { kind: "human", id: "u1" });
@@ -14530,7 +14767,7 @@ test("raw prompt-image preparation deduplicates retries and expires only uncommi
     "SELECT expires_at FROM prepared_prompt_image_artifacts WHERE artifact_id=?",
   ).get(pending.data!.artifactId) as unknown as { expires_at: number };
   assert.equal(db.collectExpiredPreparedPromptImages(pendingLease.expires_at), 0);
-  assert.ok(db.getWorkflowArtifact(pending.data!.artifactId),
+  assert.ok(db.getArtifact(pending.data!.artifactId),
     "a durable prompt command protects its image before a user event exists");
 
   const referencedPng = Buffer.from([...png.subarray(0, -1), 4]);
@@ -14541,7 +14778,7 @@ test("raw prompt-image preparation deduplicates retries and expires only uncommi
     "SELECT expires_at FROM prepared_prompt_image_artifacts WHERE artifact_id=?",
   ).get(referenced.data!.artifactId) as unknown as { expires_at: number };
   assert.equal(db.collectExpiredPreparedPromptImages(referencedLease.expires_at), 0);
-  assert.ok(db.getWorkflowArtifact(referenced.data!.artifactId));
+  assert.ok(db.getArtifact(referenced.data!.artifactId));
   assert.equal(db.raw().prepare(
     "SELECT 1 FROM prepared_prompt_image_artifacts WHERE artifact_id=?",
   ).get(referenced.data!.artifactId), undefined,
@@ -14697,6 +14934,60 @@ test("prompt with a config arg merges + persists it BEFORE sending (atomic chang
   assert.equal(msg.config!.effort, "low");
   assert.equal(msg.config!.costBudgetUsd, 8);
   assert.equal(msg.config!.maxToolCalls, 4);
+});
+
+test("Codex continuation refuses a missing configured model without substituting a catalog model (#4989)", () => {
+  const { db, hub, svc } = makeHarness();
+  const created = svc.createSession({ runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID,
+    agentId: CODEX_APP_AGENT_ID, config: { model: "image-model", effort: "high" } });
+  assert.ok(created.ok, created.error);
+  const id = created.data!.id;
+  db.updateSessionStatus(id, "idle", Date.now());
+  const agents = runnerMeta().agents;
+  const agent = agents.find((row) => row.id === CODEX_APP_AGENT_ID)!;
+  agent.capabilities!.models = [{ id: "gpt-5-codex", default: true }];
+  db.updateRunnerAgents(RUNNER_ID, agents, Date.now());
+  hub.sentToRunner.length = 0;
+  const result = svc.prompt(id, "automatic continuation");
+  assert.equal(result.status, 409);
+  assert.match(result.error ?? "", /image-model.*not supported/);
+  assert.equal(db.getSession(id)!.model, "image-model");
+  assert.equal(db.getSession(id)!.effort, "high");
+  assert.equal(db.getSession(id)!.status, "idle");
+  assert.equal(sentPromptCommands(hub).length, 0);
+
+  const guardrailChange = svc.setConfig(id, { maxToolCalls: 4 });
+  assert.equal(guardrailChange.status, 200);
+  assert.equal(db.getSession(id)!.model, "image-model", "guardrail edits cannot substitute a model either");
+
+  // A supported, explicit change can repair the session after rediscovery narrows the catalog.
+  assert.ok(svc.setConfig(id, { model: "gpt-5-codex", effort: "high" }).ok);
+  assert.ok(svc.prompt(id, "continue after explicit repair").ok);
+  assert.equal(sentPromptCommands(hub)[0]!.config!.model, "gpt-5-codex");
+});
+
+test("Codex continuation refuses unavailable capabilities or stale effort and preserves configuration (#4989)", () => {
+  for (const unavailable of ["absent", "empty", "effort"] as const) {
+    const { db, hub, svc } = makeHarness();
+    try {
+      const id = seedSession(svc, hub, { agentId: CODEX_APP_AGENT_ID,
+        config: { model: "image-model", effort: "high" } });
+      db.updateSessionStatus(id, "idle", Date.now());
+      const agents = runnerMeta().agents;
+      const agent = agents.find((row) => row.id === CODEX_APP_AGENT_ID)!;
+      if (unavailable === "absent") delete agent.capabilities;
+      else if (unavailable === "empty") agent.capabilities!.models = [];
+      else agent.capabilities!.effortLevels = ["low"];
+      db.updateRunnerAgents(RUNNER_ID, agents, Date.now());
+      hub.sentToRunner.length = 0;
+      const result = svc.prompt(id, "continue");
+      assert.equal(result.status, 409);
+      assert.match(result.error ?? "", /image-model.*Rediscover/);
+      assert.equal(db.getSession(id)!.model, "image-model");
+      assert.equal(db.getSession(id)!.effort, "high");
+      assert.equal(sentPromptCommands(hub).length, 0);
+    } finally { db.close(); }
+  }
 });
 
 test("prompt heals persisted Claude knobs without rewriting a compatible model alias", () => {
@@ -15604,433 +15895,6 @@ test("createSession persists a supported non-default permission mode", () => {
   assert.equal(db.getSession(res.data!.id)!.permissionMode, "acceptEdits");
 });
 
-test("pods group isolated sessions and manual relay preflights every target before delivery", () => {
-  const { db, hub, svc } = makeHarness();
-  const first = seedSession(svc, hub, { useWorktree: true, title: "Builder" });
-  const second = seedSession(svc, hub, { useWorktree: true, title: "Reviewer" });
-  db.setWorktreePath(first, `/worktrees/${first}`);
-  db.updateSessionStatus(first, "idle", Date.now());
-  db.updateSessionStatus(second, "idle", Date.now());
-  hub.sentToRunner.length = 0;
-
-  const created = svc.createPod({
-    title: "Patch huddle",
-    objective: "Build and review one patch",
-    sessionIds: [first, second],
-  });
-  assert.equal(created.ok, true);
-  assert.deepEqual(created.data!.pod.members.map((member) => member.sessionId), [first, second]);
-  assert.equal(hub.podChangedCalls.at(-1)?.id, created.data!.pod.id);
-
-  const blocked = svc.relayPod(created.data!.pod.id, { text: "Review the current approach." });
-  assert.equal(blocked.ok, false);
-  assert.match(blocked.error ?? "", /active isolated worktree/);
-  assert.equal(hub.sentOfType("prompt_session").length, 0, "preflight failure sends to no members");
-
-  db.setWorktreePath(second, `/worktrees/${second}`);
-  const relayed = svc.relayPod(created.data!.pod.id, { text: "Review the current approach." });
-  assert.equal(relayed.ok, true);
-  assert.deepEqual(relayed.data!.receipts.map((receipt) => receipt.status), ["delivered", "delivered"]);
-  assert.equal(relayed.data!.appendedEntry?.source.kind, "human");
-  const prompts = hub.sentOfType("prompt_session");
-  assert.equal(prompts.length, 2);
-  assert.deepEqual(prompts.map((prompt) => prompt.sessionId), [first, second]);
-  assert.match(prompts[0]!.text, new RegExp(`^\\[Manual relay from pod "Patch huddle" \\(${created.data!.pod.id}\\)\\]`));
-  const coordination = JSON.parse(prompts[0]!.text.split("\n").at(-1)!) as Record<string, unknown>;
-  assert.deepEqual(coordination, {
-    kind: "coordination_note",
-    source: { kind: "human", actorId: "local" },
-    content: "Review the current approach.",
-  });
-
-  hub.sentToRunner.length = 0;
-  let sends = 0;
-  hub.deliveryHandler = () => (sends += 1) === 1;
-  const partial = svc.relayPod(created.data!.pod.id, {
-    contextEntryIds: [relayed.data!.appendedEntry!.id],
-    sessionIds: [first, second],
-  });
-  assert.equal(partial.ok, true, "a mid-delivery disconnect returns exact receipts instead of hiding the partial");
-  assert.deepEqual(partial.data!.receipts.map((receipt) => receipt.status), ["delivered", "failed"]);
-  assert.equal(partial.data!.sessions.length, 1);
-  const relayedContext = JSON.parse(hub.sentOfType("prompt_session")[0]!.text.split("\n").at(-1)!);
-  assert.equal(relayedContext.kind, "huddle_context");
-  assert.deepEqual(relayedContext.source, { kind: "human", actorId: "local" });
-  const sentBeforeInvalid = hub.sentOfType("prompt_session").length;
-  const invalidContext = svc.relayPod(created.data!.pod.id, { contextEntryIds: ["not-in-pod"] });
-  assert.equal(invalidContext.status, 409);
-  assert.equal(hub.sentOfType("prompt_session").length, sentBeforeInvalid, "invalid context sends nothing");
-});
-
-test("pod reconciliation records before delivery and preserves exact runner provenance", async () => {
-  const { db, hub, svc } = makeHarness();
-  const target = seedReadyPodSession(db, svc, hub, "Integration");
-  const source = seedReadyPodSession(db, svc, hub, "Builder");
-  const pod = svc.createPod({ title: "Merge pod", sessionIds: [target, source] }).data!.pod;
-  hub.podChangedCalls.length = 0;
-  const sourceHead = "a".repeat(40);
-  const targetHead = "b".repeat(40);
-  const mergeBase = "c".repeat(40);
-  const resultHead = "d".repeat(40);
-  hub.requestHandler = (msg) => {
-    assert.equal(msg.type, "git_action");
-    if (msg.type !== "git_action") throw new Error("unexpected request");
-    assert.equal(msg.sessionId, target);
-    assert.equal(msg.worktreePath, `/worktrees/${target}`);
-    assert.deepEqual(msg.action, {
-      kind: "pod_reconcile",
-      sourceSessionId: source,
-      message: `Merge pod member ${source} into ${target}`,
-    });
-    assert.equal(db.getPod(pod.id)?.reconciliations?.[0]?.status, "running",
-      "the durable receipt exists before runner delivery");
-    return {
-      type: "git_result",
-      requestId: msg.requestId,
-      ok: true,
-      data: { podReconciliation: { status: "applied", sourceHead, targetHead, mergeBase, resultHead } },
-    };
-  };
-
-  const applied = await svc.reconcilePod(pod.id, { sourceSessionId: source, targetSessionId: target }, "device-7");
-  assert.equal(applied.status, 201);
-  assert.equal(applied.data?.reconciliation.actorId, "device-7");
-  assert.equal(applied.data?.reconciliation.status, "applied");
-  assert.equal(applied.data?.reconciliation.resultHead, resultHead);
-  assert.deepEqual(hub.podChangedCalls.map((changed) => changed.reconciliations?.[0]?.status), ["running", "applied"]);
-
-  hub.requestHandler = (msg) => ({
-    type: "git_result",
-    requestId: msg.type === "git_action" ? msg.requestId : "unexpected",
-    ok: true,
-    data: {
-      podReconciliation: {
-        status: "conflicted",
-        sourceHead: "e".repeat(40),
-        targetHead: resultHead,
-        mergeBase,
-        conflictPaths: ["src/shared.ts"],
-      },
-    },
-  });
-  const conflicted = await svc.reconcilePod(pod.id, { sourceSessionId: target, targetSessionId: source }, "device-7");
-  assert.equal(conflicted.status, 200);
-  assert.equal(conflicted.data?.reconciliation.status, "conflicted");
-  assert.deepEqual(conflicted.data?.reconciliation.conflictPaths, ["src/shared.ts"]);
-
-  hub.requestHandler = (msg) => ({
-    type: "git_result",
-    requestId: msg.type === "git_action" ? msg.requestId : "unexpected",
-    ok: true,
-    data: { podReconciliation: { status: "applied", sourceHead, targetHead, mergeBase } },
-  });
-  const malformed = await svc.reconcilePod(pod.id, { sourceSessionId: source, targetSessionId: target }, "device-7");
-  assert.equal(malformed.status, 409);
-  assert.equal(db.getPod(pod.id)?.reconciliations?.[0]?.status, "failed");
-  assert.match(db.getPod(pod.id)?.reconciliations?.[0]?.error ?? "", /malformed reconciliation provenance/);
-});
-
-test("an active pod reconciliation locks both sessions and service restart fails it without replay", () => {
-  const { db, hub, svc } = makeHarness();
-  const target = seedReadyPodSession(db, svc, hub, "Integration");
-  const source = seedReadyPodSession(db, svc, hub, "Builder");
-  const pod = svc.createPod({ title: "Locked pod", sessionIds: [target, source] }).data!.pod;
-  assert.ok(svc.updatePodOrchestration(pod.id, { mode: "round_robin" }).ok);
-  assert.ok(db.beginPodReconciliation({
-    reconciliationId: "reconcile-lock",
-    podId: pod.id,
-    sourceSessionId: source,
-    targetSessionId: target,
-    actorId: "device-1",
-    now: 1_000,
-  }));
-  const sentBefore = hub.sentToRunner.length;
-
-  assert.match(svc.podReconciliationMutationError(source) ?? "", /locked by pod reconciliation/);
-  assert.equal(svc.prompt(source, "overlap").status, 409);
-  assert.equal(svc.restart(target).status, 409);
-  assert.equal(svc.delete(source).status, 409);
-  assert.equal(svc.updatePodMember(pod.id, source, { role: "reviewer" }).status, 409);
-  assert.equal(svc.removePodMember(pod.id, source).status, 409);
-  assert.equal(svc.relayPod(pod.id, { text: "overlap" }).status, 409);
-  assert.equal(svc.startPodOrchestration(pod.id, { firstSessionId: source }).status, 409);
-  assert.equal(svc.closePod(pod.id).status, 409);
-  assert.equal(hub.sentToRunner.length, sentBefore, "blocked mutations never reach the runner");
-
-  new SessionsService(db, hub as unknown as Hub, NOOP_LOG);
-  const failed = db.getPodReconciliation("reconcile-lock");
-  assert.equal(failed?.status, "failed");
-  assert.match(failed?.error ?? "", /restart.*uncertain/);
-  assert.equal(hub.sentToRunner.length, sentBefore, "recovery never replays an uncertain merge");
-});
-
-test("pod context is append-only, attributed, idempotent for selected output, and survives source deletion", () => {
-  const { db, hub, svc } = makeHarness();
-  const first = seedSession(svc, hub, { useWorktree: true, title: "Builder" });
-  const second = seedSession(svc, hub, { useWorktree: true, title: "Reviewer" });
-  db.updateSessionStatus(first, "idle", Date.now());
-  db.updateSessionStatus(second, "idle", Date.now());
-  const pod = svc.createPod({ title: "Context pod", sessionIds: [first, second] }).data!.pod;
-  db.appendEvent(first, { kind: "user_message", text: "Build it", final: true }, 100);
-  db.appendEvent(first, { kind: "agent_message", text: "Patch " }, 101);
-  db.appendEvent(first, { kind: "agent_message", text: "ready" }, 102);
-
-  db.updateSessionStatus(first, "running", 103);
-  assert.equal(
-    svc.appendPodContext(pod.id, { kind: "member_output", sessionId: first }, "device-1").status,
-    409,
-    "streaming output cannot be frozen as if it were a settled turn",
-  );
-  db.updateSessionStatus(first, "idle", 104);
-  assert.equal(svc.appendPodContext(pod.id, { kind: "note", text: "   " }, "device-1").status, 400);
-
-  const shared = svc.appendPodContext(pod.id, { kind: "member_output", sessionId: first }, "device-1");
-  assert.equal(shared.status, 201);
-  assert.equal(shared.data!.entry.content, "Patch ready");
-  assert.deepEqual(shared.data!.entry.source, {
-    kind: "session",
-    sessionId: first,
-    sessionTitle: "Builder",
-    agentLabel: "Claude",
-    fromSeq: 2,
-    toSeq: 3,
-  });
-  assert.equal(hub.podContextEntryCalls.at(-1)?.id, shared.data!.entry.id);
-
-  const duplicate = svc.appendPodContext(pod.id, { kind: "member_output", sessionId: first }, "device-1");
-  assert.equal(duplicate.status, 200);
-  assert.equal(duplicate.data!.created, false);
-  assert.equal(duplicate.data!.entry.id, shared.data!.entry.id);
-  assert.equal(hub.podContextEntryCalls.length, 1, "idempotent selection is not broadcast twice");
-
-  const note = svc.appendPodContext(pod.id, { kind: "note", text: "Check edge cases" }, "device-1");
-  assert.equal(note.data!.entry.seq, 2);
-  assert.deepEqual(note.data!.entry.source, { kind: "human", actorId: "device-1" });
-  assert.equal(svc.delete(first).ok, true);
-  assert.equal(db.listPodContextEntries(pod.id)[0]?.content, "Patch ready", "frozen context survives source deletion");
-  assert.equal(svc.appendPodContext(pod.id, { kind: "note", text: "late" }, "device-1").status, 409);
-});
-
-test("round-robin pod orchestration captures outputs, advances target cursors, and stops at the durable turn cap", () => {
-  const { db, hub, svc } = makeHarness();
-  const first = seedReadyPodSession(db, svc, hub, "Lead");
-  const second = seedReadyPodSession(db, svc, hub, "Builder");
-  const pod = svc.createPod({ title: "Automatic pod", objective: "Produce and review a patch", sessionIds: [first, second] }).data!.pod;
-  assert.deepEqual(pod.members.map((member) => member.role), ["lead", "worker"]);
-  assert.equal(svc.updatePodOrchestration(pod.id, {
-    mode: "round_robin",
-    contextTokenBudget: 4096,
-    summaryTokenBudget: 128,
-    maxTurns: 2,
-    maxRepeatedOutputs: 2,
-  }).ok, true);
-  hub.sentToRunner.length = 0;
-
-  const started = svc.startPodOrchestration(pod.id, { instruction: "Start with the smallest safe change", firstSessionId: first }, "device-1");
-  assert.equal(started.status, 201);
-  assert.equal(started.data!.pod.orchestration!.state.status, "running");
-  assert.equal(started.data!.pod.orchestration!.state.currentSessionId, first);
-  assert.equal(started.data!.step!.turn, 1);
-  assert.equal(hub.sentOfType("prompt_session").at(-1)?.sessionId, first);
-  assert.ok(started.data!.step!.estimatedTokens <= 4096);
-  assert.equal(db.getPod(pod.id)!.members[0]!.lastContextSeq, 1, "seed note was represented to the first target");
-  assert.equal(svc.updatePodMember(pod.id, second, { role: "reviewer" }).status, 409);
-  assert.equal(svc.removePodMember(pod.id, second).status, 409);
-  assert.equal(svc.relayPod(pod.id, { text: "overlap" }).status, 409);
-
-  svc.onSessionEvent(first, { kind: "agent_message", text: "Implemented the parser fix", final: true });
-  svc.onSessionStatus(first, "idle");
-  let current = db.getPod(pod.id)!;
-  assert.equal(current.orchestration!.state.currentSessionId, second);
-  assert.equal(current.orchestration!.state.turnsUsed, 2);
-  assert.equal(db.getPod(pod.id)!.members[1]!.lastContextSeq, 2, "the next target saw the note and captured lead output");
-  assert.deepEqual(hub.sentOfType("prompt_session").map((message) => message.sessionId), [first, second]);
-
-  svc.onSessionEvent(second, { kind: "agent_message", text: "Reviewed the parser fix", final: true });
-  svc.onSessionStatus(second, "idle");
-  current = db.getPod(pod.id)!;
-  assert.equal(current.orchestration!.state.status, "stopped");
-  assert.equal(current.orchestration!.state.stopReason, "max_turns");
-  const steps = db.podOrchestrationSteps(pod.id, current.orchestration!.state.runId!);
-  assert.deepEqual(steps.map((step) => [step.turn, step.targetSessionId, step.status]), [
-    [1, first, "settled"],
-    [2, second, "settled"],
-  ]);
-  assert.deepEqual(db.listPodContextEntries(pod.id).map((entry) => entry.source.kind), ["human", "session", "session"]);
-});
-
-test("pod orchestration stops exact normalized ping-pong loops before another prompt", () => {
-  const { db, hub, svc } = makeHarness();
-  const first = seedReadyPodSession(db, svc, hub, "One");
-  const second = seedReadyPodSession(db, svc, hub, "Two");
-  const pod = svc.createPod({ title: "Loop guard", sessionIds: [first, second] }).data!.pod;
-  assert.ok(svc.updatePodOrchestration(pod.id, { mode: "round_robin", maxTurns: 10, maxRepeatedOutputs: 2 }).ok);
-  hub.sentToRunner.length = 0;
-  assert.ok(svc.startPodOrchestration(pod.id, { firstSessionId: first }).ok);
-  svc.onSessionEvent(first, { kind: "agent_message", text: "Same  answer", final: true });
-  svc.onSessionStatus(first, "idle");
-  svc.onSessionEvent(second, { kind: "agent_message", text: "  SAME\nANSWER  ", final: true });
-  svc.onSessionStatus(second, "idle");
-
-  const stopped = db.getPod(pod.id)!;
-  assert.equal(stopped.orchestration!.state.status, "stopped");
-  assert.match(stopped.orchestration!.state.stopReason ?? "", /^repeated_output:/);
-  assert.equal(hub.sentOfType("prompt_session").length, 2, "loop guard stops before dispatching turn three");
-});
-
-test("lead-driven and event-triggered arbitration honor roles and explicit human checkpoints", () => {
-  const { db, hub, svc } = makeHarness();
-  const lead = seedReadyPodSession(db, svc, hub, "Lead");
-  const worker = seedReadyPodSession(db, svc, hub, "Worker");
-  const reviewer = seedReadyPodSession(db, svc, hub, "Reviewer");
-  const pod = svc.createPod({ title: "Roles", sessionIds: [lead, worker, reviewer] }).data!.pod;
-  assert.ok(svc.updatePodMember(pod.id, reviewer, { role: "reviewer", contextTokenBudget: 4096 }).ok);
-  assert.ok(svc.updatePodOrchestration(pod.id, { mode: "lead_driven", maxTurns: 4 }).ok);
-  hub.sentToRunner.length = 0;
-  assert.ok(svc.startPodOrchestration(pod.id, {}).ok);
-  assert.equal(hub.sentOfType("prompt_session").at(-1)?.sessionId, lead);
-  svc.onSessionEvent(lead, { kind: "agent_message", text: "Delegate implementation", final: true });
-  svc.onSessionStatus(lead, "idle");
-  assert.equal(hub.sentOfType("prompt_session").at(-1)?.sessionId, worker);
-  svc.onSessionEvent(worker, { kind: "agent_message", text: "Implementation complete", final: true });
-  svc.onSessionStatus(worker, "idle");
-  assert.equal(hub.sentOfType("prompt_session").at(-1)?.sessionId, lead, "non-lead output returns to the lead");
-  assert.ok(svc.stopPodOrchestration(pod.id).ok);
-
-  // Settle the already-delivered lead turn before starting a fresh event-triggered cycle.
-  svc.onSessionEvent(lead, { kind: "agent_message", text: "Lead stopped", final: true });
-  svc.onSessionStatus(lead, "idle");
-  assert.ok(svc.updatePodOrchestration(pod.id, { mode: "event_triggered", maxTurns: 4 }).ok);
-  hub.sentToRunner.length = 0;
-  assert.ok(svc.startPodOrchestration(pod.id, { firstSessionId: reviewer }).ok);
-  svc.onSessionEvent(reviewer, { kind: "agent_message", text: "Review found one issue", final: true });
-  svc.onSessionStatus(reviewer, "idle");
-  assert.equal(hub.sentOfType("prompt_session").at(-1)?.sessionId, lead, "member completion triggers the lead");
-  svc.onSessionEvent(lead, { kind: "agent_message", text: "Decision recorded", final: true });
-  svc.onSessionStatus(lead, "idle");
-  const paused = db.getPod(pod.id)!;
-  assert.equal(paused.orchestration!.state.status, "paused");
-  assert.equal(paused.orchestration!.state.stopReason, "lead_turn_complete");
-});
-
-test("an interrupted automatic dispatch pauses on service restart instead of replaying", () => {
-  const { db, hub, svc } = makeHarness();
-  const first = seedReadyPodSession(db, svc, hub, "One");
-  const second = seedReadyPodSession(db, svc, hub, "Two");
-  const pod = svc.createPod({ title: "Restart-safe", sessionIds: [first, second] }).data!.pod;
-  assert.ok(svc.updatePodOrchestration(pod.id, { mode: "round_robin" }).ok);
-  assert.ok(svc.startPodOrchestration(pod.id, { firstSessionId: first }).ok);
-  const sentBeforeRestart = hub.sentOfType("prompt_session").length;
-
-  new SessionsService(db, hub as unknown as Hub, NOOP_LOG);
-  const recovered = db.getPod(pod.id)!;
-  assert.equal(recovered.orchestration!.state.status, "paused");
-  assert.equal(recovered.orchestration!.state.stopReason, "control_plane_restart");
-  assert.equal(recovered.orchestration!.lastStep?.status, "failed");
-  assert.equal(hub.sentOfType("prompt_session").length, sentBeforeRestart, "constructor recovery never replays delivery");
-});
-
-test("automatic delivery failure stops durably and a settle-time guardrail captures output before pausing", () => {
-  const { db, hub, svc } = makeHarness();
-  const first = seedReadyPodSession(db, svc, hub, "One");
-  const second = seedReadyPodSession(db, svc, hub, "Two");
-  const pod = svc.createPod({ title: "Failure boundaries", sessionIds: [first, second] }).data!.pod;
-  assert.ok(svc.updatePodOrchestration(pod.id, { mode: "round_robin" }).ok);
-
-  hub.deliveryHandler = () => false;
-  const failed = svc.startPodOrchestration(pod.id, { firstSessionId: first });
-  assert.equal(failed.status, 409);
-  assert.equal(db.getPod(pod.id)!.orchestration!.state.status, "stopped");
-  assert.match(db.getPod(pod.id)!.orchestration!.state.stopReason ?? "", /did not receive/);
-  assert.equal(db.getSession(first)!.status, "idle", "failed prompt restores the pre-dispatch session status");
-
-  hub.deliveryHandler = undefined;
-  assert.ok(svc.startPodOrchestration(pod.id, { firstSessionId: first }).ok);
-  assert.ok(svc.setConfig(first, { maxToolCalls: 1 }).ok);
-  svc.onSessionEvent(first, { kind: "agent_message", text: "Work completed before the gate", final: true });
-  svc.onSessionEvent(first, { kind: "tool_call", toolCallId: "tool-1", title: "Edit", status: "completed" });
-  svc.onSessionStatus(first, "idle");
-  const paused = db.getPod(pod.id)!;
-  assert.equal(paused.orchestration!.state.status, "paused");
-  assert.equal(paused.orchestration!.state.stopReason, "member_requires_human_decision");
-  assert.equal(paused.orchestration!.lastStep?.status, "settled", "completed output remains auditable, not a failed step");
-  assert.equal(db.listPodContextEntries(pod.id).at(-1)?.content, "Work completed before the gate");
-  assert.equal(hub.sentOfType("prompt_session").filter((message) => message.sessionId === second).length, 0);
-});
-
-test("pod orchestration policy rejects unsafe bounds and ambiguous lead arbitration", () => {
-  const { db, hub, svc } = makeHarness();
-  const first = seedReadyPodSession(db, svc, hub, "One");
-  const second = seedReadyPodSession(db, svc, hub, "Two");
-  const pod = svc.createPod({ title: "Policy", sessionIds: [first, second] }).data!.pod;
-  assert.equal(svc.updatePodOrchestration(pod.id, { contextTokenBudget: 1024 }).status, 400);
-  assert.equal(svc.updatePodOrchestration(pod.id, { summaryTokenBudget: 4096 }).status, 400);
-  assert.ok(svc.updatePodMember(pod.id, first, { role: "worker" }).ok);
-  const ambiguous = svc.updatePodOrchestration(pod.id, { mode: "lead_driven" });
-  assert.equal(ambiguous.status, 409);
-  assert.match(ambiguous.error ?? "", /exactly one lead/);
-});
-
-test("pod membership is exclusive, bounded, mutable only while active, and closes durably", () => {
-  const { db, hub, svc } = makeHarness();
-  const ids = [
-    seedSession(svc, hub, { useWorktree: true, title: "One" }),
-    seedSession(svc, hub, { useWorktree: true, title: "Two" }),
-    seedSession(svc, hub, { useWorktree: true, title: "Three" }),
-  ];
-  const pod = svc.createPod({ title: "Pod", sessionIds: ids.slice(0, 2) }).data!.pod;
-  const duplicate = svc.createPod({ title: "Other", sessionIds: [ids[0]!, ids[2]!] });
-  assert.equal(duplicate.status, 409);
-  assert.match(duplicate.error ?? "", /already belongs/);
-
-  const added = svc.addPodMember(pod.id, { sessionId: ids[2]! });
-  assert.equal(added.ok, true);
-  assert.equal(added.data!.pod.members.length, 3);
-  assert.equal(svc.removePodMember(pod.id, ids[2]!).data!.pod.members.length, 2);
-  assert.equal(svc.removePodMember(pod.id, ids[1]!).status, 409);
-
-  const closed = svc.closePod(pod.id);
-  assert.equal(closed.data!.pod.status, "closed");
-  assert.equal(db.getPod(pod.id)?.status, "closed");
-  assert.equal(svc.addPodMember(pod.id, { sessionId: ids[2]! }).status, 409);
-  assert.equal(svc.relayPod(pod.id, { text: "late" }).status, 409);
-  const next = svc.createPod({ title: "Next pod", sessionIds: [ids[0]!, ids[2]!] });
-  assert.equal(next.ok, true, "closed history does not lock a session out of a future active pod");
-  assert.equal(svc.delete(ids[0]!).ok, true);
-  assert.equal(db.getPod(next.data!.pod.id)?.status, "closed", "session deletion closes an undersized active pod");
-  const nextPodBroadcast = hub.podChangedCalls.filter((changed) => changed.id === next.data!.pod.id).at(-1);
-  assert.equal(nextPodBroadcast?.status, "closed");
-});
-
-test("pod membership spans runners without conflating their workspace ownership", () => {
-  const { db, hub, svc } = makeHarness();
-  db.registerRunner({ ...runnerMeta(), runnerId: "runner-2", hostname: "other-host" }, Date.now(), PROTOCOL_VERSION);
-  const local = seedSession(svc, hub, { useWorktree: true, title: "Local" });
-  const remote = svc.createSession({
-    runnerId: "runner-2",
-    workspaceId: WORKSPACE_ID,
-    agentId: AGENT_ID,
-    useWorktree: true,
-    title: "Remote",
-  }).data!.id;
-  const result = svc.createPod({ title: "Cross-box pod", sessionIds: [local, remote] });
-  assert.equal(result.ok, true);
-  assert.deepEqual(result.data!.sessions.map((session) => session.runnerId), [RUNNER_ID, "runner-2"]);
-});
-
-test("createRun persists a supported non-default permission mode on its members", () => {
-  const { db, svc } = makeHarness();
-  const run = svc.createRun({
-    runnerId: RUNNER_ID,
-    workspaceId: WORKSPACE_ID,
-    agentIds: [AGENT_ID],
-    task: "normal work",
-    config: { permissionMode: "acceptEdits" },
-  });
-  assert.ok(run.ok && run.data);
-  assert.equal(db.getSession(run.data!.sessions[0]!.id)!.permissionMode, "acceptEdits");
-});
-
 /* -------------------------------------------------------------------------- */
 /* Cost-budget policy cards + v47 runner re-arm                               */
 /* -------------------------------------------------------------------------- */
@@ -16798,16 +16662,9 @@ test("child attention resolves by exact identity and preserves unrelated request
   assert.equal(pendingRequests(db.getSession(id)!.pendingApproval).length, 2);
   assert.deepEqual(svc.approvalQueue().filter((item) => item.sessionId === id)
     .map((item) => item.requestId), ["child-a", "child-b"]);
-  const settlements: string[] = [];
-  const reconcile = (svc as any).reconcileWorkflowSessionStatus.bind(svc);
-  (svc as any).reconcileWorkflowSessionStatus = (sessionId: string, status: string, now: number) => {
-    settlements.push(status);
-    return reconcile(sessionId, status, now);
-  };
   svc.onSessionStatus(id, "idle");
   assert.equal(db.getSession(id)!.status, "input_required");
   assert.equal(pendingRequests(db.getSession(id)!.pendingApproval).length, 2);
-  assert.deepEqual(settlements, ["idle"], "foreground settlement still reaches workflow consumers");
   assert.equal(svc.approve(id, "child-b", "not-offered").ok, false);
   assert.equal(pendingRequests(db.getSession(id)!.pendingApproval).length, 2);
   assert.equal(svc.approve(id, "child-b", "yes").ok, true);
@@ -18872,84 +18729,6 @@ test("bulk queue validation is atomic and rejects duplicates/unsupported fields"
   assert.equal(svc.rejectApprovalQueue([{ sessionId: id, requestId: "still-pending", action: "allow" }]).status, 400);
 });
 
-test("workflow artifact service validates ownership, binds run membership, and broadcasts run updates", () => {
-  const { db, hub, svc } = makeHarness();
-  const created = svc.createRun({
-    runnerId: RUNNER_ID,
-    workspaceId: WORKSPACE_ID,
-    agentIds: [AGENT_ID],
-    task: "Build and review",
-  });
-  assert.ok(created.ok);
-  const run = created.data!.run;
-  const session = created.data!.sessions[0]!;
-  const broadcastsBefore = hub.runChangedCalls.length;
-  const result = svc.createWorkflowArtifact({
-    runId: run.id,
-    sessionId: session.id,
-    kind: "verdict",
-    name: "review-verdict.json",
-    mimeType: "application/json",
-    encoding: "json",
-    data: '{ "verdict": "upvote", "round": 1 }',
-    metadata: { reviewer: "codex", round: 1 },
-  }, { kind: "human", id: "device-artifacts" });
-  assert.equal(result.status, 201);
-  const artifact = result.data!;
-  assert.equal(artifact.data, '{"verdict":"upvote","round":1}');
-  assert.match(artifact.sha256, /^[a-f0-9]{64}$/);
-  assert.deepEqual(artifact.createdBy, { kind: "human", id: "device-artifacts" });
-  assert.equal(hub.runChangedCalls.length, broadcastsBefore + 1);
-  assert.deepEqual(svc.workflowArtifact(artifact.artifactId).data, artifact);
-  const listed = svc.runWorkflowArtifacts(run.id).data!.artifacts;
-  assert.equal(listed.length, 1);
-  assert.equal("data" in listed[0]!, false);
-  assert.equal(svc.sessionWorkflowArtifacts(session.id).data!.artifacts[0]!.artifactId, artifact.artifactId);
-  assert.ok(db.getRun(run.id)!.updatedAt >= artifact.createdAt);
-  for (const name of ["tests-1.log", "tests-2.log"]) {
-    assert.ok(svc.createWorkflowArtifact({
-      runId: run.id,
-      sessionId: session.id,
-      kind: "test_log",
-      name,
-      mimeType: "text/plain",
-      encoding: "utf8",
-      data: `${name}: passed`,
-    }).ok);
-  }
-  const firstPage = svc.runWorkflowArtifacts(run.id, undefined, 2).data!;
-  assert.equal(firstPage.artifacts.length, 2);
-  assert.ok(firstPage.nextCursor);
-  const secondPage = svc.runWorkflowArtifacts(run.id, firstPage.nextCursor, 2).data!;
-  assert.equal(secondPage.artifacts.length, 1);
-  assert.equal(secondPage.nextCursor, undefined);
-  assert.equal(new Set([...firstPage.artifacts, ...secondPage.artifacts].map((item) => item.artifactId)).size, 3);
-  assert.equal(svc.runWorkflowArtifacts(run.id, "not-a-cursor").status, 400);
-  assert.equal(svc.runWorkflowArtifacts(run.id, undefined, 101).status, 400);
-});
-
-test("workflow artifact service rejects cross-run association, unknown owners, and malformed content", () => {
-  const { hub, svc } = makeHarness();
-  const run = svc.createRun({ runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentIds: [AGENT_ID], task: "Run" }).data!.run;
-  const outsider = seedSession(svc, hub);
-  const body = {
-    runId: run.id,
-    sessionId: outsider,
-    kind: "test_log",
-    name: "tests.log",
-    mimeType: "text/plain",
-    encoding: "utf8",
-    data: "ok",
-  };
-  assert.equal(svc.createWorkflowArtifact(body).status, 409);
-  assert.equal(svc.createWorkflowArtifact({ ...body, runId: "missing" }).status, 404);
-  assert.equal(svc.createWorkflowArtifact({ ...body, runId: undefined, sessionId: "missing" }).status, 404);
-  assert.equal(svc.createWorkflowArtifact({ ...body, runId: undefined, sessionId: outsider, name: "../escape" }).status, 400);
-  assert.equal(svc.workflowArtifact("missing").status, 404);
-  assert.equal(svc.runWorkflowArtifacts("missing").status, 404);
-  assert.equal(svc.sessionWorkflowArtifacts("missing").status, 404);
-});
-
 test("an explicit empty question submission remains distinct from dismissal", () => {
   const { hub, svc } = makeHarness();
   const id = seedSession(svc, hub, { agentId: CODEX_APP_AGENT_ID });
@@ -20632,6 +20411,29 @@ test("legacy reconnect inventory retries a durable stop and clears it only when 
   assert.equal(db.hasSessionStopIntent(id), false);
 });
 
+test("restart reports the initial prompt it leaves behind after stopping before admission", () => {
+  for (const mode of ["waiting", "unconfirmed-stop", "already-started", "no-prompt"] as const) {
+    const { db, hub, svc } = makeHarness();
+    try {
+      const id = seedSession(svc, hub, mode === "no-prompt" ? {} : { prompt: "Initial assignment" });
+      assert.equal(hub.sentOfType("start_session").at(-1)?.initialPrompt,
+        mode === "no-prompt" ? undefined : "Initial assignment");
+      if (mode === "already-started") db.appendEvent(id, { kind: "user_message", text: "Initial assignment" }, Date.now());
+      svc.onSessionStatus(id, "queued", undefined, undefined, RUNNER_ID, undefined, {
+        kind: "agent_quota", description: "Provider slots are full", usedUnits: 1, limitUnits: 1, requiredUnits: 1,
+      });
+      assert.ok(svc.stop(id).ok);
+      if (mode !== "unconfirmed-stop") svc.onSessionStatus(id, "stopped", undefined, undefined, RUNNER_ID);
+      const restarted = svc.restart(id);
+      assert.equal(restarted.status, 200, restarted.error);
+      assert.equal(hub.sentOfType("start_session").at(-1)?.initialPrompt, undefined);
+      if (mode === "waiting" || mode === "unconfirmed-stop") {
+        assert.match(restarted.data?.initialPromptWarning ?? "", /initial prompt.*resend/iu);
+      } else assert.equal(restarted.data?.initialPromptWarning, undefined, mode);
+    } finally { db.close(); }
+  }
+});
+
 test("restart retains a durable stop until correlated runner evidence proves replacement", () => {
   const { db, hub, svc } = makeHarness();
   const id = seedSession(svc, hub);
@@ -20861,51 +20663,6 @@ test("cancelTurn rejects queued and starting launches instead of discarding thei
   }
 });
 
-test("cancelTurn rejects workflow-owned sessions so an interruption cannot advance partial output", async () => {
-  const { db, hub, svc } = makeHarness();
-  const id = seedSession(svc, hub);
-  db.updateSessionStatus(id, "running", Date.now());
-  const original = db.activeWorkflowAttemptsForSession.bind(db);
-  Object.defineProperty(db, "activeWorkflowAttemptsForSession", {
-    configurable: true,
-    value: (sessionId: string) => sessionId === id ? [{ attemptId: "attempt-1" }] : original(sessionId),
-  });
-
-  const result = await svc.cancelTurn(id);
-
-  assert.equal(result.status, 409);
-  assert.match(result.error ?? "", /workflow-owned sessions/i);
-  assert.equal(hub.sentOfType("interrupt_turn").length, 0);
-});
-
-test("cancelTurn rejects the active auto-orchestrated pod member so truncated output cannot advance", async () => {
-  const { db, hub, svc } = makeHarness();
-  const first = seedReadyPodSession(db, svc, hub, "Lead");
-  const second = seedReadyPodSession(db, svc, hub, "Builder");
-  const pod = svc.createPod({ title: "Interrupt Guard", sessionIds: [first, second] }).data!.pod;
-  assert.ok(svc.updatePodOrchestration(pod.id, {
-    mode: "round_robin",
-    contextTokenBudget: 4096,
-    summaryTokenBudget: 128,
-    maxTurns: 2,
-    maxRepeatedOutputs: 2,
-  }).ok);
-  assert.equal(svc.startPodOrchestration(pod.id, { instruction: "Start", firstSessionId: first }, "device-1").status, 201);
-  hub.sentToRunner.length = 0;
-
-  const result = await svc.cancelTurn(first);
-
-  assert.equal(result.status, 409);
-  assert.match(result.error ?? "", /pod-orchestrated sessions/i);
-  assert.equal(hub.sentOfType("interrupt_turn").length, 0);
-  assert.equal(db.getPod(pod.id)?.orchestration?.state.currentSessionId, first);
-
-  db.updateSessionStatus(second, "running", Date.now());
-  hub.activeTurnIds.set(second, "turn-second");
-  assert.ok((await svc.cancelTurn(second)).ok, "pod membership alone does not block a non-current member");
-  assert.equal(hub.sentOfType("interrupt_turn").at(-1)?.sessionId, second);
-});
-
 test("a new control plane fails closed instead of sending interrupt_turn to a v70 runner", async () => {
   const { db, hub, svc } = makeHarness();
   const id = seedSession(svc, hub);
@@ -21027,7 +20784,7 @@ test("restart refuses every persisted Codex exec session instead of launching Ap
 });
 
 for (const runnerShape of ["older runner, exec available", "current runner, exec unavailable"] as const) {
-  test(`creating a session, run, or workflow on a Codex exec agent is refused with the retired reason: ${runnerShape} (#3259)`, () => {
+  test(`creating a session on a Codex exec agent is refused with the retired reason: ${runnerShape} (#3259)`, () => {
     const { db, hub, svc } = makeHarness();
     if (runnerShape === "current runner, exec unavailable") {
       db.updateRunnerAgents(RUNNER_ID, runnerMeta().agents.map((agent) => agent.id === CODEX_AGENT_ID
@@ -21039,18 +20796,6 @@ for (const runnerShape of ["older runner, exec available", "current runner, exec
     assert.equal(created.ok, false);
     assert.equal(created.status, 409);
     assert.equal(created.error, CODEX_EXEC_RETIRED_REASON);
-    const run = svc.createRun({
-      runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentIds: [AGENT_ID, CODEX_AGENT_ID], task: "Fan out",
-    });
-    assert.equal(run.status, 409);
-    assert.equal(run.error, `${CODEX_AGENT_ID}: ${CODEX_EXEC_RETIRED_REASON}`, "never a partial run without the exec member");
-    const workflow = svc.createWorkflowRun({
-      runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, workflowId: "builtin:build-review", task: "Build and review",
-      agentBindings: { claude: AGENT_ID, codex: CODEX_AGENT_ID },
-    });
-    assert.equal(workflow.status, 409);
-    assert.equal(workflow.error, `${CODEX_AGENT_ID}: ${CODEX_EXEC_RETIRED_REASON}`);
-    assert.equal(db.listRuns().length, 0, "nothing was created");
     assert.equal(hub.sentOfType("start_session").length, startsBefore, "nothing reached the runner");
   });
 }
@@ -21333,7 +21078,7 @@ test("a known runner history epoch change atomically clears the cache and broadc
   assert.equal(db.getSession("s_box1")?.eventEpoch, 1);
   assert.deepEqual(hub.sessionEventsResetCalls.at(-1), { sessionId: "s_box1", events: [], eventEpoch: 1 });
   assert.equal(db.getRunnerHistoryState("s_box1")?.historyEpoch, 11);
-  assert.ok(artifactIds.every((artifactId) => db.getWorkflowArtifact(artifactId) === null));
+  assert.ok(artifactIds.every((artifactId) => db.getArtifact(artifactId) === null));
 });
 
 test("a runner history reset broadcasts retained attachment rows to open dashboards", () => {
@@ -21951,7 +21696,7 @@ test("large live event payloads persist and broadcast only a bounded artifact-ba
   assert.deepEqual(hub.sessionEventCalls.at(-1)?.payload, event.payload);
   assert.equal(event.payload.text.includes("uniquemiddletoken"), false, "the marker sits outside the bounded preview");
   assert.equal(db.searchEvents("uniqueftstoken")[0]?.sessionId, id, "FTS retains its existing bounded search coverage");
-  const reconstructed = Buffer.concat(event.payload.textRefs!.map((ref) => db.readWorkflowArtifactBytes(ref.artifactId)!))
+  const reconstructed = Buffer.concat(event.payload.textRefs!.map((ref) => db.readArtifactBytes(ref.artifactId)!))
     .toString("utf8");
   assert.equal(reconstructed, original);
 
@@ -21964,24 +21709,24 @@ test("large live event payloads persist and broadcast only a bounded artifact-ba
   assert.equal(db.collectOrphanedEventPayloadArtifacts(), 0, "indexed reachability retains committed chunks");
   db.clearSessionEvents(id);
   assert.deepEqual(db.listEvents(id), []);
-  assert.ok(artifactIds.every((artifactId) => db.getWorkflowArtifact(artifactId) === null));
+  assert.ok(artifactIds.every((artifactId) => db.getArtifact(artifactId) === null));
 });
 
 test("artifact storage failure keeps the original large live event losslessly", () => {
   const { db, hub, svc } = makeHarness();
   const id = seedSession(svc, hub);
   const original = "lossless-".repeat(3_000);
-  const create = db.createWorkflowArtifactBytes.bind(db);
-  db.createWorkflowArtifactBytes = () => { throw new Error("storage unavailable"); };
+  const create = db.createArtifactBytes.bind(db);
+  db.createArtifactBytes = () => { throw new Error("storage unavailable"); };
   try {
     svc.onSessionEvent(id, { kind: "stderr", text: original });
   } finally {
-    db.createWorkflowArtifactBytes = create;
+    db.createArtifactBytes = create;
   }
   const event = db.listEvents(id)[0]!;
   assert.deepEqual(event.payload, { kind: "stderr", text: original });
   assert.deepEqual(hub.sessionEventCalls.at(-1)?.payload, event.payload);
-  assert.equal(db.listSessionWorkflowArtifacts(id).length, 0);
+  assert.equal(db.listSessionArtifacts(id).length, 0);
 });
 
 test("event append failure rolls back artifacts created for that uncommitted event", () => {
@@ -21998,7 +21743,7 @@ test("event append failure rolls back artifacts created for that uncommitted eve
     db.appendEvent = append;
   }
   assert.deepEqual(db.listEvents(id), []);
-  assert.deepEqual(db.listSessionWorkflowArtifacts(id), []);
+  assert.deepEqual(db.listSessionArtifacts(id), []);
 });
 
 test("runner deletion removes session-only large-event artifacts and their blobs", () => {
@@ -22014,7 +21759,7 @@ test("runner deletion removes session-only large-event artifacts and their blobs
 
   assert.ok(db.deleteRunner(RUNNER_ID));
   assert.equal(db.getSession(id), null);
-  assert.ok(artifactIds.every((artifactId) => db.getWorkflowArtifact(artifactId) === null));
+  assert.ok(artifactIds.every((artifactId) => db.getArtifact(artifactId) === null));
 });
 
 /** Hold every blob staging until released, so a test can act while a payload is in flight. */
@@ -22045,7 +21790,7 @@ test("a staged large live event commits only after its chunks are durable", asyn
   try {
     const staging = svc.stageLiveSessionEventPayload(id, { kind: "command_output", text }, undefined, RUNNER_ID);
     assert.ok(staging, "a large payload is staged asynchronously");
-    assert.deepEqual(db.listSessionWorkflowArtifacts(id), [], "no row exists while the blob is in flight");
+    assert.deepEqual(db.listSessionArtifacts(id), [], "no row exists while the blob is in flight");
     const waiting = svc.awaitStagedLiveSessionEvent(id, staging);
     gate.release();
     prepared = await waiting;
@@ -22057,12 +21802,12 @@ test("a staged large live event commits only after its chunks are durable", asyn
   const event = db.listEvents(id).find((candidate) => candidate.payload.kind === "command_output")!;
   assert.ok(event.payload.kind === "command_output" && event.payload.textRefs?.length);
   assert.equal(
-    Buffer.concat(event.payload.textRefs!.map((ref) => db.readWorkflowArtifactBytes(ref.artifactId)!)).toString("utf8"),
+    Buffer.concat(event.payload.textRefs!.map((ref) => db.readArtifactBytes(ref.artifactId)!)).toString("utf8"),
     text,
   );
   assert.equal(pendingBlobCount(db), 0);
   prepared.staged!.release();
-  assert.ok(db.readWorkflowArtifactBytes(event.payload.textRefs![0]!.artifactId), "releasing again is harmless");
+  assert.ok(db.readArtifactBytes(event.payload.textRefs![0]!.artifactId), "releasing again is harmless");
 });
 
 test("an inline payload, an unknown session, or a runner that does not own it stages nothing", () => {
@@ -22102,7 +21847,7 @@ test("a large live event whose blob staging fails keeps its original payload inl
   svc.onSessionEvent(id, { kind: "stderr", text: original }, undefined, undefined, RUNNER_ID, prepared);
   const event = db.listEvents(id).find((candidate) => candidate.payload.kind === "stderr")!;
   assert.deepEqual(event.payload, { kind: "stderr", text: original });
-  assert.deepEqual(db.listSessionWorkflowArtifacts(id), []);
+  assert.deepEqual(db.listSessionArtifacts(id), []);
   assert.equal(pendingBlobCount(db), 0, "the failed staging removed its pending blob");
 });
 
@@ -22128,7 +21873,7 @@ test("a live event whose history was reset while its payload staged is re-read f
   }
   svc.onSessionEvent("s_box1", payload, 1, 1_001, RUNNER_ID, prepared);
   assert.deepEqual(db.listEvents("s_box1"), [], "the old generation's event never enters the new one");
-  assert.deepEqual(db.listSessionWorkflowArtifacts("s_box1"), []);
+  assert.deepEqual(db.listSessionArtifacts("s_box1"), []);
   assert.equal(pendingBlobCount(db), 0);
   await new Promise<void>((resolve) => setImmediate(resolve));
   assert.ok(requests.includes("session_history_page"), JSON.stringify(requests));
@@ -22175,7 +21920,7 @@ test("an indexed history page staged across a history reset is not applied", asy
   }
   assert.deepEqual(db.listEvents("s_box1"), [], "the old generation's page never enters the new one");
   assert.equal(db.getRunnerHistoryState("s_box1")?.historyEpoch, 11, "nor resets history back to it");
-  assert.deepEqual(db.listSessionWorkflowArtifacts("s_box1"), []);
+  assert.deepEqual(db.listSessionArtifacts("s_box1"), []);
   assert.equal(pendingBlobCount(db), 0);
   assert.equal(pages, 2, "a fresh pass reads the current history instead");
 });
@@ -22225,7 +21970,7 @@ test("a legacy history batch staged across a reprocess is not appended", async (
     ["replacement-generation event"],
     "only the replacement generation remains",
   );
-  assert.deepEqual(db.listSessionWorkflowArtifacts("s_box1"), []);
+  assert.deepEqual(db.listSessionArtifacts("s_box1"), []);
   assert.equal(pendingBlobCount(db), 0);
 });
 
@@ -22270,7 +22015,7 @@ test("an older reprocess result staged across a newer reprocess does not replace
     ["newer-result"],
   );
   assert.equal(db.getSession("s_box1")?.preview, "newer");
-  assert.deepEqual(db.listSessionWorkflowArtifacts("s_box1"), []);
+  assert.deepEqual(db.listSessionArtifacts("s_box1"), []);
   assert.equal(pendingBlobCount(db), 0);
 });
 
@@ -22339,7 +22084,7 @@ test("a runner's frames keep arrival order while a large payload becomes durable
     await untilStagingStarts(gate);
     for (let index = 0; index < 5; index++) await new Promise<void>((resolve) => setImmediate(resolve));
     assert.deepEqual(handled, [], "nothing overtakes the frame whose payload is still in flight");
-    assert.deepEqual(db.listSessionWorkflowArtifacts(slow), []);
+    assert.deepEqual(db.listSessionArtifacts(slow), []);
     gate.release();
     await eventually(() => handled.length === 4, "every frame was handled");
   } finally {
@@ -22379,7 +22124,7 @@ test("indexed history pages externalize large payloads before cache persistence 
   assert.ok(event.payload.textRefs?.length);
   assert.equal(JSON.stringify(hub.sessionEventCalls.at(-1)).includes(original), false);
   assert.equal(
-    Buffer.concat(event.payload.textRefs!.map((ref) => db.readWorkflowArtifactBytes(ref.artifactId)!)).toString("utf8"),
+    Buffer.concat(event.payload.textRefs!.map((ref) => db.readArtifactBytes(ref.artifactId)!)).toString("utf8"),
     original,
   );
 });
@@ -22576,6 +22321,28 @@ test("hydrateRunnerSessions won't let one runner overwrite another runner's sess
   assert.equal(s.title, "boxed work"); // unchanged by the non-owner
 });
 
+test("runner recovery is owner-only, retained offline, and relaunches through the existing restart path", () => {
+  const { db, hub, svc } = makeHarness();
+  const id = seedSession(svc, hub, { agentId: "test-orchestrator", permissionMode: "orchestrator" });
+  const request: PendingApproval = { requestId: "runner-recovery:test", kind: "runner_recovery",
+    title: "Relaunch Orchestrator After Runner Restart", options: [{ optionId: "relaunch", name: "Relaunch Orchestrator", kind: "allow_once" }] };
+  db.setPendingApproval(id, request);
+  db.updateSessionStatus(id, "input_required", Date.now());
+  assert.equal(db.getSession(id)!.attention!.humanActions.length, 1);
+  assert.equal(parentControlRequestEligible("questions_and_approvals", request), false);
+  assert.equal(svc.prompt(id, "continue automatically").status, 409);
+  assert.equal(svc.approve(id, request.requestId, "relaunch", { kind: "agent", id }).status, 403);
+  hub.online = false;
+  assert.equal(svc.approve(id, request.requestId, "relaunch").ok, false);
+  assert.equal(db.getSession(id)!.pendingApproval!.requestId, request.requestId);
+  hub.online = true;
+  const result = svc.approve(id, request.requestId, "relaunch");
+  assert.ok(result.ok, JSON.stringify(result));
+  assert.ok(hub.sentOfType("start_session").some((message) => message.spec.sessionId === id));
+  assert.equal(db.getSession(id)!.pendingApproval, null);
+  assert.equal(svc.approve(id, request.requestId, "relaunch").ok, false);
+});
+
 test("hydrateRunnerSessions persists a snapshot's pendingApproval so it survives hydration (H3)", () => {
   const { db, svc } = makeHarness();
   const approval = {
@@ -22688,7 +22455,7 @@ test("reprocessSession advances the event epoch before publishing the replacemen
   assert.equal(freshPayload.kind, "command_output");
   assert.ok(freshPayload.kind === "command_output" && freshPayload.textRefs?.length);
   assert.equal(JSON.stringify(freshPayload).includes(freshText), false);
-  assert.ok(staleArtifactIds.every((artifactId) => db.getWorkflowArtifact(artifactId) === null));
+  assert.ok(staleArtifactIds.every((artifactId) => db.getArtifact(artifactId) === null));
   assert.equal(hub.sessionChangedCalls.at(-1)?.id, "s_box1");
   assert.deepEqual(hub.sessionEventsResetCalls, [{
     sessionId: "s_box1",
@@ -23606,38 +23373,6 @@ test("setWorkspace never changes restart()'s launch directory (move is view stat
   assert.equal(hub.sentOfType("start_session").at(-1)!.spec.workspacePath, WORKSPACE_PATH);
 });
 
-test("createRun does not append the user_message locally and passes a title to the runner (M6)", () => {
-  const { hub, svc } = makeHarness();
-  const res = svc.createRun({
-    runnerId: RUNNER_ID,
-    workspaceId: WORKSPACE_ID,
-    agentIds: [AGENT_ID],
-    task: "do the thing",
-  });
-  assert.ok(res.ok);
-  // The runner owns the user_message now — the control plane must not emit a duplicate.
-  assert.equal(hub.sessionEventCalls.filter((e) => e.payload.kind === "user_message").length, 0);
-  const start = hub.sentOfType("start_session")[0];
-  assert.ok(start.spec.title?.includes(AGENT_ID));
-  assert.equal(start.initialPrompt, "do the thing");
-});
-
-test("createRun applies a run-level cost budget to every member session", () => {
-  const { db, svc } = makeHarness();
-  const res = svc.createRun({
-    runnerId: RUNNER_ID,
-    workspaceId: WORKSPACE_ID,
-    agentIds: [AGENT_ID],
-    task: "do the thing",
-    costBudgetUsd: 3,
-  });
-  assert.ok(res.ok && res.data);
-  assert.ok(res.data!.sessions.length > 0);
-  for (const s of res.data!.sessions) {
-    assert.equal(db.getSession(s.id)!.costBudgetUsd, 3);
-  }
-});
-
 /* -------------------------------------------------------------------------- */
 /* Phase 8: max_tool_calls policy cards + v47 runner re-arm                   */
 /* -------------------------------------------------------------------------- */
@@ -23993,21 +23728,6 @@ test("hydrated/backfilled tool_call events count toward the limit (derived count
   assert.equal(db.getSession(id)!.pendingApproval?.kind, "max_tool_calls");
 });
 
-test("createRun applies a run-level tool-call limit to every member session", () => {
-  const { db, svc } = makeHarness();
-  const res = svc.createRun({
-    runnerId: RUNNER_ID,
-    workspaceId: WORKSPACE_ID,
-    agentIds: [AGENT_ID],
-    task: "do the thing",
-    maxToolCalls: 7,
-  });
-  assert.ok(res.ok && res.data);
-  for (const s of res.data!.sessions) {
-    assert.equal(db.getSession(s.id)!.maxToolCalls, 7);
-  }
-});
-
 
 /* -------------------------------------------------------------------------- */
 /* Phase 8 review regressions                                                 */
@@ -24251,7 +23971,7 @@ test("notify hook: a permission ask that displaces a guardrail park re-notifies 
   assert.equal(sent.length, 2);
 });
 
-test("restoring swallowed hook idle replays workflow settlement and notification", () => {
+test("restoring swallowed hook idle replays the notification", () => {
   const db = ControlPlaneDb.open(":memory:");
   db.registerRunner(runnerMeta(), Date.now(), PROTOCOL_VERSION);
   const hub = new FakeHub();
@@ -24260,26 +23980,8 @@ test("restoring swallowed hook idle replays workflow settlement and notification
     const message = pushDecision(previous, view);
     if (message) sent.push(message);
   });
-  const runResult = svc.createRun({
-    runnerId: RUNNER_ID,
-    workspaceId: WORKSPACE_ID,
-    agentIds: [AGENT_ID, CODEX_APP_AGENT_ID],
-    task: "Exercise restored settlement",
-  });
-  assert.ok(runResult.ok && runResult.data);
-  const run = runResult.data!.run;
-  for (const session of runResult.data!.sessions) db.updateSessionStatus(session.id, "idle", Date.now());
-  const definition = svc.workflowDefinitions().data!
-    .find((candidate) => candidate.workflowId === "builtin:build-review")!;
-  const instance = svc.createWorkflowInstance({
-    workflowId: definition.workflowId,
-    runId: run.id,
-  }).data!;
-  const dispatched = svc.dispatchWorkflowNode(instance.instanceId, "build", {
-    dispatchKey: "restored-settlement:1",
-  }).data!.attempt;
-  const buildSession = db.runMemberSessions(run.id, AGENT_ID)[0]!;
-  assert.equal(db.getWorkflowAttempt(dispatched.attemptId)!.status, "running");
+  const buildSession = svc.createSession({ runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentId: AGENT_ID }).data!;
+  db.updateSessionStatus(buildSession.id, "running", Date.now());
   assert.ok(svc.upsertGovernancePolicy({
     policyId: "ask-workflow-restored-idle",
     name: "Ask During Workflow Build",
@@ -24297,614 +23999,16 @@ test("restoring swallowed hook idle replays workflow settlement and notification
   }, true).data!;
   svc.onSessionStatus(buildSession.id, "idle");
   assert.equal(
-    db.getWorkflowAttempt(dispatched.attemptId)!.status,
-    "running",
+    db.getSession(buildSession.id)!.status,
+    "input_required",
     "the visible hook card swallows the runner idle until its decision",
   );
   const notificationCountBeforeResolution = sent.length;
 
   assert.ok(svc.approve(buildSession.id, asked.approvalRequestId!, "allow").ok);
   assert.equal(db.getSession(buildSession.id)!.status, "idle");
-  assert.equal(db.getWorkflowAttempt(dispatched.attemptId)!.status, "awaiting_output");
   assert.equal(sent.length, notificationCountBeforeResolution + 1);
   assert.match(sent.at(-1)!.body, /ready|finished|complete/i);
-  db.close();
-});
-
-test("workflow execution dispatches exactly once and advances the build-review artifact loop", () => {
-  const { db, hub, svc } = makeHarness();
-  const runResult = svc.createRun({ runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentIds: [AGENT_ID, CODEX_APP_AGENT_ID], task: "Implement the feature" });
-  assert.equal(runResult.ok, true);
-  const run = runResult.data!.run;
-  for (const session of runResult.data!.sessions) db.updateSessionStatus(session.id, "idle", Date.now());
-  const builtinResult = svc.workflowDefinitions();
-  const definition = builtinResult.data!.find((candidate) => candidate.workflowId === "builtin:build-review")!;
-  const instanceResult = svc.createWorkflowInstance({ workflowId: definition.workflowId, runId: run.id }, { kind: "human", id: "device-1" });
-  const instance = instanceResult.data!;
-
-  const beforeDispatch = hub.sentToRunner.length;
-  const dispatched = svc.dispatchWorkflowNode(instance.instanceId, "build", { dispatchKey: "build:1" }, { kind: "human", id: "device-1" });
-  assert.equal(dispatched.ok, true);
-  assert.equal(dispatched.data!.attempt.status, "running");
-  assert.equal(hub.sentToRunner.length, beforeDispatch + 1);
-  const duplicate = svc.dispatchWorkflowNode(instance.instanceId, "build", { dispatchKey: "build:1" }, { kind: "human", id: "device-1" });
-  assert.equal(duplicate.data!.idempotent, true);
-  assert.equal(hub.sentToRunner.length, beforeDispatch + 1);
-
-  const buildSession = db.runMemberSessions(run.id, AGENT_ID)[0]!;
-  svc.onSessionStatus(buildSession.id, "idle");
-  assert.equal(db.getWorkflowAttempt(dispatched.data!.attempt.attemptId)!.status, "awaiting_output");
-  const patch = svc.createWorkflowArtifact({
-    runId: run.id, sessionId: buildSession.id, kind: "patch", name: "implementation.diff",
-    mimeType: "text/x-diff", encoding: "utf8", data: "diff --git a/a b/a\n+done\n",
-  }, { kind: "agent", id: AGENT_ID });
-  assert.equal(patch.ok, true);
-  const buildComplete = svc.completeWorkflowAttempt(dispatched.data!.attempt.attemptId, {
-    outcome: "success", outputs: { implementation_patch: patch.data!.artifactId },
-  }, { kind: "agent", id: AGENT_ID });
-  assert.equal(buildComplete.ok, true);
-  assert.equal(buildComplete.data!.nodeStates.find((state) => state.nodeId === "review")!.status, "ready");
-
-  const review = svc.dispatchWorkflowNode(instance.instanceId, "review", { dispatchKey: "review:1" }, { kind: "system", id: "scheduler" });
-  assert.equal(review.ok, true);
-  assert.match((hub.lastSent() as Extract<ControlPlaneToRunner, { type: "prompt_session" }>).text, /implementation\.diff|diff --git/);
-  const reviewSession = db.runMemberSessions(run.id, CODEX_APP_AGENT_ID)[0]!;
-  svc.onSessionStatus(reviewSession.id, "idle");
-  const report = svc.createWorkflowArtifact({
-    runId: run.id, sessionId: reviewSession.id, kind: "review_report", name: "review.md",
-    mimeType: "text/markdown", encoding: "utf8", data: "Please fix the edge case.",
-  }, { kind: "agent", id: CODEX_APP_AGENT_ID });
-  const verdict = svc.createWorkflowArtifact({
-    runId: run.id, sessionId: reviewSession.id, kind: "verdict", name: "verdict.json",
-    mimeType: "application/json", encoding: "json", data: JSON.stringify({ outcome: "changes_requested" }),
-  }, { kind: "agent", id: CODEX_APP_AGENT_ID });
-  const reviewed = svc.completeWorkflowAttempt(review.data!.attempt.attemptId, {
-    outcome: "changes_requested",
-    outputs: { review_report: report.data!.artifactId, review_verdict: verdict.data!.artifactId },
-  }, { kind: "agent", id: CODEX_APP_AGENT_ID });
-  assert.equal(reviewed.ok, true);
-  assert.equal(reviewed.data!.nodeStates.find((state) => state.nodeId === "address")!.status, "ready");
-  assert.deepEqual(Object.keys(db.workflowAttemptOutputs(review.data!.attempt.attemptId)).sort(), ["review_report", "review_verdict"]);
-  db.close();
-});
-
-test("workflow durable delivery stages every deterministic start before resource writes", () => {
-  const { db, hub, svc } = makeHarness();
-  const local = db.localIdentityContext();
-  const userScope = {
-    organizationId: local.organizationId,
-    owner: { kind: "user" as const, userId: local.userId },
-  };
-  assert.equal(db.setResourceScope({
-    resource: "workspace", runnerId: RUNNER_ID, resourceId: WORKSPACE_ID, scope: userScope, now: 1,
-  }), true);
-  const order: string[] = [];
-  let staged: PreStagedDeliveryPlan | undefined;
-  const request = {
-    runnerId: RUNNER_ID,
-    workspaceId: WORKSPACE_ID,
-    workflowId: "builtin:build-review",
-    task: "Build and review durably",
-    agentBindings: { claude: AGENT_ID, codex: CODEX_APP_AGENT_ID },
-    orchestratorAgentId: "test-orchestrator",
-  };
-  const delivery = {
-    runId: "r_automation_exact",
-    workflowInstanceId: "wfi_automation_exact",
-    memberSessionId: (index: number) => `s_automation_member_${index}`,
-    stage(plan: PreStagedDeliveryPlan) {
-      order.push("stage");
-      const firstMaterialization = staged === undefined;
-      staged = plan;
-      if (firstMaterialization) {
-        assert.equal(db.getRun("r_automation_exact"), null);
-        assert.equal(db.getWorkflowInstance("wfi_automation_exact"), null);
-        for (let index = 0; index < 3; index++) {
-          assert.equal(db.getSession(`s_automation_member_${index}`), null);
-        }
-      }
-    },
-    activate(plan: PreStagedDeliveryPlan) {
-      order.push("activate");
-      assert.strictEqual(plan, staged);
-      assert.ok(db.getRun("r_automation_exact"));
-      assert.ok(db.getWorkflowInstance("wfi_automation_exact"));
-      for (const command of plan.commands) assert.ok(db.getSession(command.spec.sessionId));
-    },
-  };
-
-  const created = svc.createWorkflowRun(request, { kind: "system", id: "automation:test" }, delivery);
-  assert.equal(created.status, 201);
-  assert.deepEqual(order, ["stage", "activate"]);
-  assert.equal(created.data!.run.id, "r_automation_exact");
-  assert.equal(created.data!.instance.instanceId, "wfi_automation_exact");
-  assert.equal(staged!.commands.length, 3);
-  assert.deepEqual(staged!.commands.map((command) => command.spec.sessionId), [
-    "s_automation_member_0", "s_automation_member_1", "s_automation_member_2",
-  ]);
-  assert.equal(staged!.commands.filter((command) => command.initialPrompt !== undefined).length, 1);
-  const orchestrator = staged!.commands.at(-1)!;
-  assert.match(orchestrator.initialPrompt!, /wfi_automation_exact/);
-  assert.match(orchestrator.initialPrompt!, /r_automation_exact/);
-  assert.equal(orchestrator.spec.agentId, "test-orchestrator");
-  assert.deepEqual(db.sessionScope(orchestrator.spec.sessionId)?.owner, {
-    kind: "organization", organizationId: local.organizationId,
-  });
-  for (const worker of staged!.commands.slice(0, -1)) {
-    assert.deepEqual(db.sessionScope(worker.spec.sessionId), userScope);
-  }
-  assert.equal(hub.sentOfType("start_session").length, 0);
-
-  order.length = 0;
-  const recovered = svc.createWorkflowRun(request, { kind: "system", id: "automation:test" }, delivery);
-  assert.equal(recovered.status, 201);
-  assert.deepEqual(order, ["stage", "activate"]);
-  assert.equal(db.listRuns().filter((run) => run.id === "r_automation_exact").length, 1);
-  assert.equal(created.data!.sessions.length, recovered.data!.sessions.length);
-
-  let conflictStaged = false;
-  const conflict = svc.createWorkflowRun({ ...request, title: "conflict" }, { kind: "system", id: "automation:test" }, {
-    ...delivery,
-    stage() { conflictStaged = true; },
-  });
-  assert.equal(conflict.status, 409);
-  assert.equal(conflictStaged, false);
-  db.close();
-});
-
-
-
-test("workflow runs preserve an exact Project Location for every member", () => {
-  const { db, svc } = makeHarness();
-  const location = db.findProjectLocation(RUNNER_ID, WORKSPACE_ID)!;
-
-  const created = svc.createWorkflowRun({
-    runnerId: RUNNER_ID,
-    workspaceId: WORKSPACE_ID,
-    projectId: location.projectId,
-    projectLocationId: location.id,
-    workflowId: "builtin:build-review",
-    task: "Implement and review in one Project",
-    agentBindings: { claude: AGENT_ID, codex: CODEX_APP_AGENT_ID },
-    orchestratorAgentId: "test-orchestrator",
-  });
-
-  assert.ok(created.ok && created.data);
-  for (const session of created.data!.sessions) {
-    assert.equal(session.projectId, location.projectId);
-    assert.equal(session.projectLocationId, location.id);
-  }
-});
-
-test("a long task leaves room in every workflow member's title for its role (#2209)", () => {
-  const { db, svc } = makeHarness();
-  const location = db.findProjectLocation(RUNNER_ID, WORKSPACE_ID)!;
-  const task = `${"Refactor the deployment pipeline so every stage reports its own health ".repeat(3)}\nthen ship it`;
-  const created = svc.createWorkflowRun({
-    runnerId: RUNNER_ID,
-    workspaceId: WORKSPACE_ID,
-    projectId: location.projectId,
-    projectLocationId: location.id,
-    workflowId: "builtin:build-review",
-    task,
-    agentBindings: { claude: AGENT_ID, codex: CODEX_APP_AGENT_ID },
-    orchestratorAgentId: "test-orchestrator",
-  });
-  assert.ok(created.ok && created.data, created.error);
-  const titles = created.data!.sessions.map((session) => session.title);
-  assert.equal(new Set(titles).size, titles.length, `every member title is distinct: ${JSON.stringify(titles)}`);
-  for (const title of titles) {
-    assert.ok(title.length <= 120, title);
-    assert.match(title, /^Refactor the deployment pipeline.*… · \S+$/, "a word-boundary task title, then the role");
-  }
-});
-
-test("workflow workers adopt team Project scope while a trusted orchestrator stays organization-scoped", () => {
-  const { db, svc } = makeHarness();
-  const { project, location, scope } = makeTeamOwnedProject(db);
-  const request = {
-    runnerId: RUNNER_ID,
-    workspaceId: WORKSPACE_ID,
-    projectId: project.id,
-    projectLocationId: location.id,
-    workflowId: "builtin:build-review",
-    task: "Implement and review for the Project team",
-    agentBindings: { claude: AGENT_ID, codex: CODEX_APP_AGENT_ID },
-  };
-
-  const workerOnly = svc.createWorkflowRun(request);
-  assert.ok(workerOnly.ok && workerOnly.data);
-  for (const session of workerOnly.data!.sessions) {
-    assert.equal(session.projectId, project.id);
-    assert.deepEqual(db.sessionScope(session.id), scope);
-  }
-
-  const withOrchestrator = svc.createWorkflowRun({ ...request, orchestratorAgentId: "test-orchestrator" });
-  assert.ok(withOrchestrator.ok && withOrchestrator.data);
-  const orchestrator = withOrchestrator.data!.sessions.find((session) => session.agentId === "test-orchestrator")!;
-  const workers = withOrchestrator.data!.sessions.filter((session) => session.agentId !== "test-orchestrator");
-  assert.equal(orchestrator.projectId, null);
-  assert.equal(db.sessionScope(orchestrator.id)?.owner.kind, "organization");
-  for (const session of workers) {
-    assert.equal(session.projectId, project.id);
-    assert.deepEqual(db.sessionScope(session.id), scope);
-  }
-});
-
-test("workflow runs reject a mismatched exact Project Location before persistence", () => {
-  const { db, svc } = makeHarness();
-  const location = db.findProjectLocation(RUNNER_ID, WORKSPACE_ID)!;
-  const unrelated = db.createProject({ name: "Unrelated" });
-
-  const result = svc.createWorkflowRun({
-    runnerId: RUNNER_ID,
-    workspaceId: WORKSPACE_ID,
-    projectId: unrelated.id,
-    projectLocationId: location.id,
-    workflowId: "builtin:build-review",
-    task: "Do not misfile this workflow",
-  });
-
-  assert.equal(result.status, 409);
-  assert.equal(db.listRuns().length, 0);
-  assert.equal(db.listSessions({ includeArchived: true }).length, 0);
-});
-
-test("workflow run preset creates idle role-bound workers and prompts only its ordinary orchestrator", () => {
-  const { db, hub, svc } = makeHarness();
-  const local = db.localIdentityContext();
-  const userScope = {
-    organizationId: local.organizationId,
-    owner: { kind: "user" as const, userId: local.userId },
-  };
-  assert.equal(db.setResourceScope({
-    resource: "workspace", runnerId: RUNNER_ID, resourceId: WORKSPACE_ID, scope: userScope, now: 1,
-  }), true);
-  const created = svc.createWorkflowRun({
-    runnerId: RUNNER_ID,
-    workspaceId: WORKSPACE_ID,
-    workflowId: "builtin:build-review",
-    task: "Implement and independently review the change",
-    agentBindings: { claude: AGENT_ID, codex: CODEX_APP_AGENT_ID },
-    orchestratorAgentId: "test-orchestrator",
-  }, { kind: "human", id: "device-1" });
-  assert.equal(created.status, 201);
-  assert.equal(created.ok, true);
-  const result = created.data!;
-  assert.equal(result.sessions.length, 3);
-  assert.equal(result.instance.runId, result.run.id);
-  assert.equal(result.instance.nodeStates.find((state) => state.nodeId === "build")!.status, "ready");
-  assert.equal(db.runMemberSessions(result.run.id, "claude").length, 1);
-  assert.equal(db.runMemberSessions(result.run.id, "codex").length, 1);
-  const orchestratorSession = db.runMemberSessions(result.run.id, "__orchestrator__")[0]!;
-  assert.equal(orchestratorSession.agentId, "test-orchestrator");
-  const orchestratorScope = db.sessionScope(orchestratorSession.id)!;
-  assert.deepEqual(orchestratorScope.owner, {
-    kind: "organization", organizationId: local.organizationId,
-  });
-  for (const worker of result.sessions.filter((session) => session.agentId !== "test-orchestrator")) {
-    assert.deepEqual(db.sessionScope(worker.id), userScope);
-  }
-  const orchestratorPrincipal: AgentPrincipal = {
-    kind: "agent", actorId: orchestratorSession.id, organizationId: local.organizationId,
-    delegatedScope: orchestratorScope,
-  };
-  assert.equal(agentDelegationAuthorizationError("/api/runs", orchestratorPrincipal), null);
-  assert.equal(agentDelegationAuthorizationError("/api/workflow-runs", orchestratorPrincipal), null);
-  assert.equal(agentDelegationAuthorizationError("/api/workflows", orchestratorPrincipal), null);
-  assert.equal(db.canAccessRunner(orchestratorPrincipal, RUNNER_ID), true);
-
-  const starts = hub.sentOfType("start_session");
-  assert.equal(starts.length, 3);
-  assert.equal(starts.filter((message) => message.initialPrompt !== undefined).length, 1);
-  const orchestratorStart = starts.find((message) => message.spec.agentId === "test-orchestrator")!;
-  assert.match(orchestratorStart.initialPrompt!, new RegExp(result.instance.instanceId));
-  assert.equal(orchestratorStart.spec.useWorktree, false);
-  for (const worker of starts.filter((message) => message.spec.agentId !== "test-orchestrator")) {
-    assert.equal(worker.initialPrompt, undefined, "workers wait for exact graph-node dispatch");
-    assert.equal(worker.spec.useWorktree, true);
-  }
-
-  const before = db.listRuns().length;
-  const bad = svc.createWorkflowRun({
-    runnerId: RUNNER_ID,
-    workspaceId: WORKSPACE_ID,
-    workflowId: "builtin:build-review",
-    task: "bad binding",
-    agentBindings: { claude: "missing-agent", codex: CODEX_APP_AGENT_ID },
-  });
-  assert.equal(bad.status, 404);
-  assert.equal(db.listRuns().length, before, "preflight failure does not persist a partial run");
-
-  assert.ok(svc.upsertGovernancePolicy({
-    policyId: "workflow:launch-check", name: "Workflow launch check", effect: "allow", priority: 50,
-    enabled: true, scope: { runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID },
-  }).ok);
-  const policyOnly = svc.createWorkflowDefinition({
-    name: "Policy-only launch", maxTransitions: 1,
-    nodes: [{
-      nodeId: "gate", kind: "policy_gate", role: "launch policy", policyId: "workflow:launch-check",
-      inputs: [], outputs: [], retry: { maxAttempts: 1, backoffMs: 0 }, timeoutMs: 60_000,
-    }],
-    edges: [],
-  }).data!;
-  const startsBeforeSettledRun = hub.sentOfType("start_session").length;
-  const settled = svc.createWorkflowRun({
-    runnerId: RUNNER_ID,
-    workspaceId: WORKSPACE_ID,
-    workflowId: policyOnly.workflowId,
-    task: "evaluate without launching a worker",
-  });
-  assert.equal(settled.data!.instance.status, "succeeded");
-  assert.equal(settled.data!.sessions.length, 0);
-  assert.equal(hub.sentOfType("start_session").length, startsBeforeSettledRun);
-
-  const existingRunIds = new Set(db.listRuns().map((run) => run.id));
-  hub.deliver = false;
-  const raced = svc.createWorkflowRun({
-    runnerId: RUNNER_ID,
-    workspaceId: WORKSPACE_ID,
-    workflowId: "builtin:build-review",
-    task: "fail closed if the runner disconnects after preflight",
-    agentBindings: { claude: AGENT_ID, codex: CODEX_APP_AGENT_ID },
-    orchestratorAgentId: "test-orchestrator",
-  });
-  assert.equal(raced.status, 409);
-  const failedRun = db.listRuns().find((run) => !existingRunIds.has(run.id))!;
-  const failedInstance = svc.workflowInstances(failedRun.id).data![0]!;
-  assert.equal(db.getWorkflowInstance(failedInstance.instanceId)!.status, "failed");
-  assert.ok(
-    db.listSessions({ includeArchived: true })
-      .filter((session) => session.runId === failedRun.id)
-      .every((session) => session.status === "stopped"),
-    "a post-preflight delivery race leaves no starting workflow members",
-  );
-  db.close();
-});
-
-test("a workflow dispatch refused by a runner capability gate keeps the runner versions (#2362)", () => {
-  const { db, svc } = makeHarness();
-  const runResult = svc.createRun({ runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentIds: [AGENT_ID], task: "Dispatch" });
-  const session = runResult.data!.sessions[0]!;
-  db.updateSessionStatus(session.id, "idle", Date.now());
-  const definition = svc.createWorkflowDefinition({
-    name: "One node", maxTransitions: 3,
-    nodes: [{ nodeId: "work", kind: "agent", role: "worker", agentId: AGENT_ID, inputs: [], outputs: [], retry: { maxAttempts: 1, backoffMs: 0 }, timeoutMs: 1_000 }],
-    edges: [],
-  }).data!;
-  const instance = svc.createWorkflowInstance({ workflowId: definition.workflowId, runId: runResult.data!.run.id }).data!;
-  const refusal = {
-    ok: false as const,
-    status: 409,
-    error: "This machine needs a newer runner for prompt image attachments. Update and restart the runner.",
-    capabilityRequirement: { requiredRunnerProtocolVersion: 56, runnerProtocolVersion: 55 },
-  };
-  (svc as unknown as { prompt: () => typeof refusal }).prompt = () => refusal;
-  const dispatched = svc.dispatchWorkflowNode(instance.instanceId, "work", { dispatchKey: "refused:1" });
-  assert.equal(dispatched.status, 409);
-  assert.equal(dispatched.error, `workflow dispatch failed: ${refusal.error}`);
-  assert.deepEqual(dispatched.capabilityRequirement, refusal.capabilityRequirement);
-  db.close();
-});
-
-test("workflow retries, timeouts, and human gates are durable and bounded", () => {
-  const { db, svc } = makeHarness();
-  const runResult = svc.createRun({ runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentIds: [AGENT_ID], task: "Try safely" });
-  const run = runResult.data!.run;
-  const session = runResult.data!.sessions[0]!;
-  db.updateSessionStatus(session.id, "idle", Date.now());
-  const retrySpec: WorkflowDefinitionSpec = {
-    name: "Retry once", maxTransitions: 3,
-    nodes: [{ nodeId: "work", kind: "agent", role: "worker", agentId: AGENT_ID, inputs: [], outputs: [], retry: { maxAttempts: 2, backoffMs: 0 }, timeoutMs: 1_000 }],
-    edges: [],
-  };
-  const definition = svc.createWorkflowDefinition(retrySpec).data!;
-  const instance = svc.createWorkflowInstance({ workflowId: definition.workflowId, runId: run.id }).data!;
-  const first = svc.dispatchWorkflowNode(instance.instanceId, "work", { dispatchKey: "retry:1" }).data!.attempt;
-  svc.onSessionStatus(session.id, "idle");
-  const retry = svc.completeWorkflowAttempt(first.attemptId, { outcome: "failure", error: "transient" });
-  assert.equal(retry.data!.nodeStates[0]!.status, "ready");
-  db.updateSessionStatus(session.id, "idle", Date.now());
-  const second = svc.dispatchWorkflowNode(instance.instanceId, "work", { dispatchKey: "retry:2" }).data!.attempt;
-  svc.onSessionStatus(session.id, "idle");
-  assert.equal(db.getWorkflowAttempt(second.attemptId)!.status, "awaiting_output");
-  assert.equal(svc.recoverExpiredWorkflowAttempts(second.deadlineAt), 1);
-  const timedOut = db.getWorkflowInstance(instance.instanceId)!;
-  assert.equal(timedOut.status, "failed");
-  assert.equal(timedOut.attempts[1]!.status, "timed_out");
-
-  const gateSpec: WorkflowDefinitionSpec = {
-    name: "Human gate", maxTransitions: 2,
-    nodes: [{ nodeId: "approve", kind: "human_gate", role: "approver", inputs: [], outputs: [], retry: { maxAttempts: 1, backoffMs: 0 }, timeoutMs: 60_000 }],
-    edges: [],
-  };
-  const gateDefinition = svc.createWorkflowDefinition(gateSpec).data!;
-  const gate = svc.createWorkflowInstance({ workflowId: gateDefinition.workflowId, runId: run.id }).data!;
-  assert.equal(gate.status, "waiting_gate");
-  assert.equal(gate.nodeStates[0]!.status, "waiting_gate");
-  const resolved = svc.resolveWorkflowGate(gate.instanceId, "approve", { outcome: "success" }, { kind: "human", id: "device-1" });
-  assert.equal(resolved.data!.status, "succeeded");
-  assert.equal(resolved.data!.events.at(-1)!.kind, "gate_resolved");
-  db.close();
-});
-
-test("workflow delivery failures roll back sessions, transition caps terminate, and policy gates cannot be human-bypassed", () => {
-  const { db, hub, svc } = makeHarness();
-  const runResult = svc.createRun({ runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentIds: [AGENT_ID], task: "Bound the work" });
-  const run = runResult.data!.run;
-  const session = runResult.data!.sessions[0]!;
-  db.updateSessionStatus(session.id, "idle", Date.now());
-  const cappedSpec: WorkflowDefinitionSpec = {
-    name: "One transition", maxTransitions: 1,
-    nodes: [{ nodeId: "work", kind: "agent", role: "worker", agentId: AGENT_ID, inputs: [], outputs: [], retry: { maxAttempts: 2, backoffMs: 0 }, timeoutMs: 60_000 }],
-    edges: [],
-  };
-  const definition = svc.createWorkflowDefinition(cappedSpec).data!;
-  const deliveryInstance = svc.createWorkflowInstance({ workflowId: definition.workflowId, runId: run.id }).data!;
-  hub.deliver = false;
-  const delivery = svc.dispatchWorkflowNode(deliveryInstance.instanceId, "work", { dispatchKey: "delivery:1" });
-  assert.equal(delivery.status, 409);
-  assert.equal(db.getSession(session.id)!.status, "idle");
-  assert.equal(db.getWorkflowInstance(deliveryInstance.instanceId)!.nodeStates[0]!.status, "ready");
-
-  hub.deliver = true;
-  const capped = svc.createWorkflowInstance({ workflowId: definition.workflowId, runId: run.id }).data!;
-  const first = svc.dispatchWorkflowNode(capped.instanceId, "work", { dispatchKey: "cap:1" }).data!.attempt;
-  svc.onSessionStatus(session.id, "idle");
-  assert.equal(svc.completeWorkflowAttempt(first.attemptId, { outcome: "failure" }).ok, true);
-  const overCap = svc.dispatchWorkflowNode(capped.instanceId, "work", { dispatchKey: "cap:2" });
-  assert.equal(overCap.status, 409);
-  assert.equal(db.getWorkflowInstance(capped.instanceId)!.status, "failed");
-
-  const crashWindow = svc.createWorkflowInstance({ workflowId: definition.workflowId, runId: run.id }).data!;
-  const crashClaim = db.claimWorkflowAttempt({
-    attemptId: "crash-attempt", instanceId: crashWindow.instanceId, nodeId: "work",
-    dispatchKey: "crash:1", sessionId: session.id, timeoutMs: 60_000,
-    maxTransitions: crashWindow.definition.maxTransitions, actor: { kind: "system", id: "dispatcher" }, now: Date.now(),
-  }).attempt;
-  assert.equal(svc.recoverWorkflowRunner(RUNNER_ID), 1);
-  assert.equal(db.getWorkflowAttempt(crashClaim.attemptId)!.status, "awaiting_output");
-  assert.equal(svc.recoverExpiredWorkflowAttempts(crashClaim.deadlineAt), 1);
-  assert.equal(db.getWorkflowInstance(crashWindow.instanceId)!.nodeStates[0]!.status, "ready");
-
-  const policySpec: WorkflowDefinitionSpec = {
-    name: "Policy gate", maxTransitions: 1,
-    nodes: [{ nodeId: "policy", kind: "policy_gate", role: "release policy", policyId: "release:protected", inputs: [], outputs: [], retry: { maxAttempts: 1, backoffMs: 0 }, timeoutMs: 60_000 }],
-    edges: [],
-  };
-  const policyDefinition = svc.createWorkflowDefinition(policySpec).data!;
-  assert.equal(svc.upsertGovernancePolicy({
-    policyId: "release:protected", name: "Protected release", effect: "allow", priority: 100,
-    enabled: true, scope: { runnerId: RUNNER_ID },
-  }).ok, true);
-  const policy = svc.createWorkflowInstance({ workflowId: policyDefinition.workflowId, runId: run.id }).data!;
-  assert.equal(policy.status, "succeeded");
-  assert.equal(policy.events.at(-1)!.actor.kind, "policy");
-  assert.equal(svc.resolveWorkflowGate(policy.instanceId, "policy", { outcome: "success" }, { kind: "human", id: "device-1" }).status, 409);
-  svc.upsertGovernancePolicy({
-    policyId: "release:protected", name: "Protected release", effect: "ask", priority: 100,
-    enabled: true, scope: { runnerId: RUNNER_ID },
-  });
-  const askedPolicy = svc.createWorkflowInstance({ workflowId: policyDefinition.workflowId, runId: run.id }).data!;
-  assert.equal(askedPolicy.status, "waiting_gate");
-  assert.equal(svc.resolveWorkflowGate(askedPolicy.instanceId, "policy", { outcome: "success" }, { kind: "human", id: "device-1" }).data!.status, "succeeded");
-  db.close();
-});
-
-test("workflow verdict stop conditions cancel active sibling attempts", () => {
-  const { db, hub, svc } = makeHarness();
-  const runResult = svc.createRun({ runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentIds: [AGENT_ID, CODEX_APP_AGENT_ID], task: "Compare in parallel" });
-  const run = runResult.data!.run;
-  for (const session of runResult.data!.sessions) db.updateSessionStatus(session.id, "idle", Date.now());
-  const spec: WorkflowDefinitionSpec = {
-    name: "Parallel stop", maxTransitions: 4,
-    nodes: [
-      { nodeId: "build", kind: "agent", role: "builder", agentId: AGENT_ID, inputs: [], outputs: [], retry: { maxAttempts: 1, backoffMs: 0 }, timeoutMs: 60_000 },
-      { nodeId: "review", kind: "agent", role: "reviewer", agentId: CODEX_APP_AGENT_ID, inputs: [], outputs: [{ name: "verdict", kind: "verdict" }], retry: { maxAttempts: 1, backoffMs: 0 }, timeoutMs: 60_000, stopCondition: { kind: "verdict", artifact: "verdict", outcomes: ["accepted", "rejected"] } },
-    ],
-    edges: [],
-  };
-  const definition = svc.createWorkflowDefinition(spec).data!;
-  const instance = svc.createWorkflowInstance({ workflowId: definition.workflowId, runId: run.id }).data!;
-  const build = svc.dispatchWorkflowNode(instance.instanceId, "build", { dispatchKey: "parallel:build" }).data!.attempt;
-  const review = svc.dispatchWorkflowNode(instance.instanceId, "review", { dispatchKey: "parallel:review" }).data!.attempt;
-  const reviewSession = db.runMemberSessions(run.id, CODEX_APP_AGENT_ID)[0]!;
-  svc.onSessionStatus(reviewSession.id, "idle");
-  const verdict = svc.createWorkflowArtifact({
-    runId: run.id, sessionId: reviewSession.id, kind: "verdict", name: "parallel-verdict.json",
-    mimeType: "application/json", encoding: "json", data: JSON.stringify({ outcome: "accepted" }),
-  }, { kind: "agent", id: CODEX_APP_AGENT_ID }).data!;
-  const completed = svc.completeWorkflowAttempt(review.attemptId, { outcome: "accepted", outputs: { verdict: verdict.artifactId } }).data!;
-  assert.equal(completed.status, "succeeded");
-  assert.equal(db.getWorkflowAttempt(build.attemptId)!.status, "cancelled");
-  assert.ok(hub.sentOfType("cancel_session").some((message) => message.sessionId === build.sessionId));
-  assert.equal(hub.sentOfType("interrupt_turn").length, 0, "workflow lifecycle cancellation never uses the turn-only path");
-  db.close();
-});
-
-test("workflow policy gates auto-advance after agent completion and terminal gates stop untaken branches", () => {
-  const { db, svc } = makeHarness();
-  const runResult = svc.createRun({ runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentIds: [AGENT_ID], task: "Gate the release" });
-  const run = runResult.data!.run;
-  const session = runResult.data!.sessions[0]!;
-  db.updateSessionStatus(session.id, "idle", Date.now());
-  svc.upsertGovernancePolicy({
-    policyId: "workflow:release", name: "Release workflow", effect: "allow", priority: 100,
-    enabled: true, scope: { runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID },
-  });
-  const spec: WorkflowDefinitionSpec = {
-    name: "Build then policy", maxTransitions: 4,
-    nodes: [
-      { nodeId: "build", kind: "agent", role: "builder", agentId: AGENT_ID, inputs: [], outputs: [], retry: { maxAttempts: 1, backoffMs: 0 }, timeoutMs: 60_000 },
-      { nodeId: "policy", kind: "policy_gate", role: "release policy", policyId: "workflow:release", inputs: [], outputs: [], retry: { maxAttempts: 1, backoffMs: 0 }, timeoutMs: 60_000 },
-      { nodeId: "untaken", kind: "agent", role: "fallback", agentId: AGENT_ID, inputs: [], outputs: [], retry: { maxAttempts: 1, backoffMs: 0 }, timeoutMs: 60_000 },
-    ],
-    edges: [
-      { edgeId: "build_policy", from: "build", to: "policy", on: "success" },
-      { edgeId: "policy_untaken", from: "policy", to: "untaken", on: "failure" },
-    ],
-  };
-  const definition = svc.createWorkflowDefinition(spec).data!;
-  const instance = svc.createWorkflowInstance({ workflowId: definition.workflowId, runId: run.id }).data!;
-  const build = svc.dispatchWorkflowNode(instance.instanceId, "build", { dispatchKey: "policy-build:1" }).data!.attempt;
-  svc.onSessionStatus(session.id, "idle");
-  const completed = svc.completeWorkflowAttempt(build.attemptId, { outcome: "success" }).data!;
-  assert.equal(completed.status, "succeeded");
-  assert.equal(completed.nodeStates.find((state) => state.nodeId === "policy")!.status, "succeeded");
-  assert.equal(completed.nodeStates.find((state) => state.nodeId === "untaken")!.status, "stopped");
-  assert.equal(completed.events.at(-1)!.actor.kind, "policy");
-  db.close();
-});
-
-test("policy-only cycles terminate at the transition cap and mixed fan-out remains running", () => {
-  const { db, svc } = makeHarness();
-  const run = svc.createRun({
-    runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentIds: [AGENT_ID], task: "Exercise workflow states",
-  }).data!.run;
-  for (const policyId of ["cycle:one", "cycle:two"]) {
-    assert.equal(svc.upsertGovernancePolicy({
-      policyId, name: policyId, effect: "allow", priority: 100, enabled: true,
-      scope: { runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID },
-    }).ok, true);
-  }
-  const cycleSpec: WorkflowDefinitionSpec = {
-    name: "Bounded policy cycle", maxTransitions: 5,
-    nodes: [
-      { nodeId: "start", kind: "human_gate", role: "start", inputs: [], outputs: [], retry: { maxAttempts: 1, backoffMs: 0 }, timeoutMs: 60_000 },
-      { nodeId: "one", kind: "policy_gate", role: "one", policyId: "cycle:one", inputs: [], outputs: [], retry: { maxAttempts: 1, backoffMs: 0 }, timeoutMs: 60_000 },
-      { nodeId: "two", kind: "policy_gate", role: "two", policyId: "cycle:two", inputs: [], outputs: [], retry: { maxAttempts: 1, backoffMs: 0 }, timeoutMs: 60_000 },
-    ],
-    edges: [
-      { edgeId: "start_one", from: "start", to: "one", on: "success" },
-      { edgeId: "one_two", from: "one", to: "two", on: "success" },
-      { edgeId: "two_one", from: "two", to: "one", on: "success" },
-    ],
-  };
-  const cycleDefinition = svc.createWorkflowDefinition(cycleSpec).data!;
-  const cycle = svc.createWorkflowInstance({ workflowId: cycleDefinition.workflowId, runId: run.id }).data!;
-  const capped = svc.resolveWorkflowGate(cycle.instanceId, "start", { outcome: "success" }, { kind: "human", id: "device-1" }).data!;
-  assert.equal(capped.status, "failed");
-  assert.equal(capped.transitionCount, cycleSpec.maxTransitions);
-  assert.ok(capped.nodeStates.every((state) => !["ready", "running", "waiting_gate"].includes(state.status)));
-
-  const fanoutSpec: WorkflowDefinitionSpec = {
-    name: "Agent and gate fan-out", maxTransitions: 4,
-    nodes: [
-      { nodeId: "start", kind: "human_gate", role: "start", inputs: [], outputs: [], retry: { maxAttempts: 1, backoffMs: 0 }, timeoutMs: 60_000 },
-      { nodeId: "work", kind: "agent", role: "worker", agentId: AGENT_ID, inputs: [], outputs: [], retry: { maxAttempts: 1, backoffMs: 0 }, timeoutMs: 60_000 },
-      { nodeId: "approve", kind: "human_gate", role: "approver", inputs: [], outputs: [], retry: { maxAttempts: 1, backoffMs: 0 }, timeoutMs: 60_000 },
-    ],
-    edges: [
-      { edgeId: "start_work", from: "start", to: "work", on: "success" },
-      { edgeId: "start_approve", from: "start", to: "approve", on: "success" },
-    ],
-  };
-  const fanoutDefinition = svc.createWorkflowDefinition(fanoutSpec).data!;
-  const fanout = svc.createWorkflowInstance({ workflowId: fanoutDefinition.workflowId, runId: run.id }).data!;
-  const advanced = svc.resolveWorkflowGate(fanout.instanceId, "start", { outcome: "success" }, { kind: "human", id: "device-1" }).data!;
-  assert.equal(advanced.status, "running");
-  assert.equal(advanced.nodeStates.find((state) => state.nodeId === "work")!.status, "ready");
-  assert.equal(advanced.nodeStates.find((state) => state.nodeId === "approve")!.status, "waiting_gate");
   db.close();
 });
 
@@ -25129,22 +24233,6 @@ test("a soft-card Continue that cannot reach the runner leaves the card and the 
   assert.equal("holdFor" in rearm, false, "nothing else trips, so the queue is released");
 });
 
-test("a run for an owner past the daily budget launches no member sessions", () => {
-  const { db, hub, svc } = makeHarness();
-  const seeded = seedSession(svc, hub, { prompt: "spend" });
-  db.raw().prepare("UPDATE session_ownership SET owner_kind='user', owner_id='usr_local_owner' WHERE session_id=?").run(seeded);
-  db.setUsageDailyBudget("org_personal", 1, Date.now());
-  db.appendEvent(seeded, { kind: "token_usage", inputTokens: 1, costUsd: 1.5 }, Date.now(), { accrueUsage: true });
-  // Member sessions inherit the workspace's ownership, so the workspace itself belongs to the user.
-  db.raw().prepare("UPDATE workspace_ownership SET owner_kind='user', owner_id='usr_local_owner' WHERE runner_id=? AND workspace_id=?").run(RUNNER_ID, WORKSPACE_ID);
-  hub.sentToRunner.length = 0;
-  const run = svc.createRun({ runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentIds: [AGENT_ID], task: "spend more" });
-  assert.equal(run.ok, false);
-  assert.equal(run.status, 409);
-  assert.match(run.error ?? "", /daily budget reached/);
-  assert.equal(hub.sentOfType("start_session").length, 0, "no member session was launched");
-});
-
 test("a user-owned Project on an organization workspace still meets its owner's daily budget at creation", () => {
   const { db, hub, svc } = makeHarness();
   const local = db.localIdentityContext();
@@ -25235,17 +24323,6 @@ test("a member's daily budget covers the organization-owned sessions they launch
   assert.match(refused.error ?? "", /daily budget reached/);
   assert.ok(launch("usr_other").ok, "another member still launches");
   assert.ok(launch().ok, "a launch with no human attribution keeps today's behavior");
-  const runsBefore = db.listRuns().length;
-  const run = svc.createRun({ runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentIds: [AGENT_ID], task: "spend more" },
-    { launcherUserId: "usr_member" });
-  assert.match(run.error ?? "", /daily budget reached/);
-  const workflow = svc.createWorkflowRun({
-    runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, workflowId: "builtin:build-review",
-    task: "spend more", agentBindings: { claude: AGENT_ID, codex: CODEX_APP_AGENT_ID },
-  }, { kind: "human", id: "usr_member" }, undefined, { launcherUserId: "usr_member" });
-  assert.equal(workflow.status, 409);
-  assert.match(workflow.error ?? "", /daily budget reached/);
-  assert.equal(db.listRuns().length, runsBefore, "neither fan-out persisted a run");
   const nativeTui = svc.createSession({ runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentId: AGENT_ID, launchSurface: "native_tui" },
     undefined, undefined, false, false, false, { defaultOwnerUserId: "usr_other" });
   assert.equal(nativeTui.status, 409);
@@ -25526,56 +24603,6 @@ test("arming a soft guardrail on an unparked session that already exceeds it par
   assert.ok(svc.setConfig(other, { costBudgetUsd: 5 }).ok);
   assert.equal(db.getSession(other)!.pendingApproval, null, "the runner receives the threshold and cancels at the crossing itself");
   assert.equal(db.getSession(other)!.status, "running");
-});
-
-test("run member sessions persist the run's checkpoints", () => {
-  const { db, hub, svc } = makeHarness();
-  const run = svc.createRun({ runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentIds: [AGENT_ID], task: "go", config: { costCheckpointsUsd: [0.5, 2] } });
-  assert.ok(run.ok && run.data, run.error);
-  assert.deepEqual(db.getSession(run.data!.sessions[0]!.id)!.costCheckpointsUsd, [0.5, 2]);
-});
-
-test("direct and pre-staged workflow members persist and enforce the run's checkpoints", () => {
-  for (const path of ["direct", "pre-staged"] as const) {
-    const { db, svc } = makeHarness();
-    let staged = 0;
-    let activated = 0;
-    const delivery = path === "pre-staged" ? {
-      runId: "r_checkpoint_workflow",
-      workflowInstanceId: "wfi_checkpoint_workflow",
-      memberSessionId: (index: number) => `s_checkpoint_workflow_${index}`,
-      stage(_plan: PreStagedDeliveryPlan) { staged += 1; },
-      activate(_plan: PreStagedDeliveryPlan) { activated += 1; },
-    } : undefined;
-    const created = svc.createWorkflowRun({
-      runnerId: RUNNER_ID,
-      workspaceId: WORKSPACE_ID,
-      workflowId: "builtin:build-review",
-      task: `Check ${path} workflow checkpoints`,
-      agentBindings: { claude: AGENT_ID, codex: CODEX_APP_AGENT_ID },
-      config: { costCheckpointsUsd: [0.5, 2] },
-    }, { kind: "human", id: "device-1" }, delivery);
-
-    assert.ok(created.ok && created.data, `${path}: ${created.error}`);
-    assert.deepEqual([staged, activated], path === "pre-staged" ? [1, 1] : [0, 0],
-      `${path}: workflow took the wrong delivery path`);
-    assert.equal(created.data.sessions.length, 2, `${path}: expected both workflow members`);
-    for (const member of created.data.sessions) {
-      assert.deepEqual(db.getSession(member.id)!.costCheckpointsUsd, [0.5, 2],
-        `${path}: ${member.agentId} lost the workflow checkpoints`);
-      db.appendEvent(member.id, { kind: "token_usage", inputTokens: 1, costUsd: 0.75 }, Date.now(), {
-        accrueUsage: true,
-      });
-      svc.onSessionStatus(member.id, "idle");
-      const parked = db.getSession(member.id)!;
-      assert.equal(parked.status, "input_required", `${path}: ${member.agentId} did not park`);
-      assert.equal(parked.pendingApproval?.kind, "cost_checkpoint",
-        `${path}: ${member.agentId} did not show a checkpoint card`);
-      assert.match(parked.pendingApproval?.title ?? "", /\$0\.75 of \$0\.50/,
-        `${path}: ${member.agentId} did not stop at the first checkpoint`);
-    }
-    db.close();
-  }
 });
 
 test("Orchestrator is an additive role independent of the provider permission mode", () => {
@@ -26153,7 +25180,7 @@ function uiEvidenceReviewHarness(
   assert.ok(svc.setParentControlPolicy(parent.data.id, decisions, 0).ok);
   const screenshot = (sessionId: string, label: string) => {
     const bytes = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from(label)]);
-    const artifact = svc.createWorkflowArtifact({
+    const artifact = svc.createArtifact({
       sessionId, kind: "screenshot", name: `${label}.png`, mimeType: "image/png", encoding: "base64",
       data: bytes.toString("base64"),
     }, { kind: "agent", id: sessionId });
@@ -26458,8 +25485,8 @@ test("validated local video path binds all source frames, ordered receipts, sour
       superseded.data.occurrenceId, frameId, () => true).status, 409);
     assert.equal(approve(replacement.data.occurrenceId).status, 409,
       "a replacement occurrence cannot reuse prior receipts");
-    h.db.deleteWorkflowArtifact(item.artifactId);
-    assert.equal(h.db.workflowArtifactExportPreflight(manifest.frames[0]!.artifactId), null,
+    h.db.deleteArtifact(item.artifactId);
+    assert.equal(h.db.artifactExportPreflight(manifest.frames[0]!.artifactId), null,
       "derived frames are removed with their source Session artifact");
     assert.equal(h.svc.reviewDescendantUiEvidence(h.parent.id, child.id,
       replacement.data.occurrenceId, frameId, () => true).status, 409,
@@ -26496,7 +25523,7 @@ test("video frame tampering and policy revocation invalidate a pending review", 
     if (snapshot.category !== "ui_evidence_approval") return;
     const first = snapshot.videoReview?.frames[0];
     assert.ok(first);
-    h.db.deleteWorkflowArtifact(first.artifactId);
+    h.db.deleteArtifact(first.artifactId);
     assert.equal(h.svc.reviewDescendantUiEvidence(h.parent.id, child.id,
       tampered.data.occurrenceId, first.evidenceId, () => true).status, 409);
     assert.equal(h.db.workflowDecisionByOccurrence(tampered.data.occurrenceId)?.status, "revoked");
@@ -26548,10 +25575,10 @@ test("retention pruning removes video-derived frames and unsupported mixed evide
     if (snapshot.category !== "ui_evidence_approval") return;
     const frameId = snapshot.videoReview?.frames[0]?.artifactId;
     assert.ok(frameId);
-    assert.ok(h.db.workflowArtifactExportPreflight(frameId));
+    assert.ok(h.db.artifactExportPreflight(frameId));
     const forgedBytes = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
       Buffer.from("agent screenshot")]);
-    const forged = h.svc.createWorkflowArtifact({
+    const forged = h.svc.createArtifact({
       sessionId: child.id, kind: "screenshot", name: "agent.png", mimeType: "image/png",
       encoding: "base64", data: forgedBytes.toString("base64"),
       metadata: { purpose: "video_review_frame", sourceArtifactId: item.artifactId },
@@ -26561,16 +25588,16 @@ test("retention pruning removes video-derived frames and unsupported mixed evide
     const rawDb = (h.db as unknown as { db: { exec: (sql: string) => void } }).db;
     rawDb.exec("BEGIN IMMEDIATE");
     try {
-      assert.equal(h.db.deleteWorkflowArtifact(unrelated.item.artifactId), true,
+      assert.equal(h.db.deleteArtifact(unrelated.item.artifactId), true,
         "artifact deletion joins an existing transaction");
     } finally { rawDb.exec("ROLLBACK"); }
-    assert.deepEqual(h.db.readWorkflowArtifactBytes(unrelated.item.artifactId), unrelated.bytes,
+    assert.deepEqual(h.db.readArtifactBytes(unrelated.item.artifactId), unrelated.bytes,
       "rolling back an outer transaction does not lose its artifact blob");
     assert.ok(h.db.pruneExpiredSessionAttachments(Date.now() + 1000) >= 1);
-    assert.equal(h.db.workflowArtifactExportPreflight(item.artifactId), null);
-    assert.equal(h.db.workflowArtifactExportPreflight(frameId), null,
+    assert.equal(h.db.artifactExportPreflight(item.artifactId), null);
+    assert.equal(h.db.artifactExportPreflight(frameId), null,
       "retention pruning of the source also removes every server-derived frame");
-    assert.ok(h.db.workflowArtifactExportPreflight(forged.data.artifactId),
+    assert.ok(h.db.artifactExportPreflight(forged.data.artifactId),
       "agent-authored metadata cannot nominate a screenshot for frame cleanup");
   } finally { h.db.close(); }
 });
@@ -26774,7 +25801,7 @@ test("image receipt reuse refuses every identity, lifetime and revocation mismat
       };
       if (receiptChange[mismatch]) sql.prepare(`UPDATE ui_evidence_review_receipts SET ${receiptChange[mismatch]} WHERE occurrence_id=?`).run(source.occurrenceId);
       if (mismatch === "controller") sql.prepare("UPDATE workflow_decisions SET controlling_session_id=? WHERE occurrence_id=?").run(h.createChild("Other Controller").id, source.occurrenceId);
-      if (mismatch === "bytes") h.db.readWorkflowArtifactBytes = () => Buffer.from("tampered");
+      if (mismatch === "bytes") h.db.readArtifactBytes = () => Buffer.from("tampered");
       assert.deepEqual(h.db.reusableUiEvidenceReviewReceipts(target, h.parent.id, Date.now()), [], mismatch);
       const result = h.svc.resolveDescendantRequest(h.parent.id, child.id, target.occurrenceId,
         { action: "resolve_workflow_decision", outcome: "approve", evidenceReviewed: ["image"] }, () => true);
@@ -26818,7 +25845,7 @@ test("an evidence artifact the review card cannot show is refused at request tim
     ] as const) {
       const decision = h.request(child.id, requestId, [JSON.parse(JSON.stringify(item))]);
       assert.equal(decision.status, 400, requestId);
-      assert.match(decision.error ?? "", /renderable Session artifacts/u, requestId);
+      assert.match(decision.error ?? "", /^evidence item 1: a Session artifact needs a mediaType the review card can show /u, requestId);
     }
     assert.equal(h.db.pendingWorkflowDecisionsForSession(child.id).length, 0);
     // Evidence without an artifact is still reviewed through its labelled link.
@@ -26889,7 +25916,7 @@ test("unreviewable UI evidence falls back to the human with a specific reason an
     const other = h.createChild("Other Child");
     const image = h.screenshot(child.id, "after");
     const clip = h.video(child.id, "clip");
-    assert.deepEqual(h.db.readWorkflowArtifactBytes(clip.item.artifactId), clip.bytes);
+    assert.deepEqual(h.db.readArtifactBytes(clip.item.artifactId), clip.bytes);
     const cases: Array<[string, unknown, string]> = [
       ["video", clip.item, "media_video_unsupported"],
       ["external", { evidenceId: "after", uri: image.item.uri, sha256: image.item.sha256 }, "provider_untrusted"],
@@ -26943,7 +25970,7 @@ test("delegated UI evidence review fails closed on tampering, policy change, sup
     const tampered = h.screenshot(child.id, "tampered");
     const tamperedDecision = h.request(child.id, "tampered", [tampered.item]);
     assert.ok(tamperedDecision.ok && tamperedDecision.data);
-    h.db.deleteWorkflowArtifact(tampered.item.artifactId);
+    h.db.deleteArtifact(tampered.item.artifactId);
     assert.equal(h.svc.reviewDescendantUiEvidence(h.parent.id, child.id, tamperedDecision.data.occurrenceId, "tampered", () => true).status, 409);
     assert.equal(h.db.workflowDecisionByOccurrence(tamperedDecision.data.occurrenceId)?.status, "revoked");
 
@@ -27022,7 +26049,7 @@ for (const refusal of ["harness", "capacity", "placement"] as const) {
       assert.equal(reviewer.maxChildSessions, 0);
       assert.equal(reviewer.useWorktree, false);
       assert.deepEqual(h.db.campaignDescendantIds(h.parent.id), [child.id]);
-      assert.equal(h.db.campaignProjection(h.parent.id)!.children.total, 1);
+      assert.equal(h.db.campaignProjection(h.parent.id)!.children.total, 2, "a live review blocks completion without using implementation capacity");
       assert.equal(h.svc.createSession({ runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentId: AGENT_ID },
         undefined, undefined, false, false, false, { parentSessionId: reviewer.id }).status, 409);
       assert.equal(h.db.childSessionAllocations(h.parent.id).liveCount, 1);
@@ -27190,6 +26217,191 @@ const passingVerdict = (ids: string[]) => ({
   recommendation: "approve", summary: "Every image matches the claims.",
   items: ids.map((evidenceId) => ({ evidenceId, outcome: "pass", defects: [] })),
 });
+
+test("#4187 terminal image reviewers are automatically stopped and archived", () => {
+  const h = uiEvidenceReviewHarness();
+  try {
+    const child = h.createChild("UI Child");
+    const decision = h.request(child.id, "retire", [h.screenshot(child.id, "image").item]);
+    assert.ok(decision.data);
+    const review = prepareImageReview(h, child.id, decision.data.occurrenceId).data!;
+    h.db.updateSessionStatus(review.reviewerSessionId, "running", Date.now());
+    assert.ok(h.svc.resolveDescendantRequest(h.parent.id, child.id, decision.data.occurrenceId,
+      { action: "resolve_workflow_decision", outcome: "deny", reason: "Recapture required" }, () => true).ok);
+    h.svc.retryDuePrompts();
+    const reviewer = h.db.getSession(review.reviewerSessionId)!;
+    assert.equal(reviewer.archiveStatus, "stop_pending", "retirement must await runner confirmation");
+    assert.equal(reviewer.archived, false);
+    h.svc.onSessionStatus(reviewer.id, "stopped");
+    h.svc.retryDuePrompts();
+    assert.equal(h.db.getSession(reviewer.id)!.archived, true);
+    assert.equal(h.db.delegatedImageReviews.get(review.reviewId)!.state, "ended");
+  } finally { h.db.close(); }
+});
+
+test("#4187 live reviews block completion and terminal reviewers need no report verification", () => {
+  const h = uiEvidenceReviewHarness();
+  try {
+    const child = h.createChild("UI Child");
+    h.db.updateSessionOrchestratorBehavior(h.parent.id, { completion: "stop_and_archive" }, Date.now());
+    const reviewers: string[] = [];
+    for (let round = 0; round < 2; round++) {
+      const decision = h.request(child.id, `review-${round}`, [h.screenshot(child.id, `image-${round}`).item]).data!;
+      const prepared = prepareImageReview(h, child.id, decision.occurrenceId);
+      assert.ok(prepared.ok && prepared.data, prepared.error);
+      const review = prepared.data;
+      reviewers.push(review.reviewerSessionId);
+      h.db.updateSessionStatus(review.reviewerSessionId, "running", Date.now());
+      assert.equal(h.db.campaignProjection(h.parent.id)!.children.total, 2);
+      h.svc.maintainImageReviewerRetirement(Date.now());
+      assert.equal(h.db.getSession(review.reviewerSessionId)!.archiveStatus, undefined, "live review is preserved");
+      assert.ok(reviewerLook(h, review.reviewerSessionId, `image-${round}`).ok);
+      assert.ok(reviewerVerdict(h, review.reviewerSessionId, passingVerdict([`image-${round}`])).ok);
+      const ref = h.svc.delegatedImageReviewForOrchestrator(h.parent.id, review.reviewId, () => true).data!.delegatedImageReview!;
+      h.svc.maintainImageReviewerRetirement(Date.now());
+      assert.equal(h.db.getSession(review.reviewerSessionId)!.archiveStatus, undefined, "unconsumed verdict is preserved");
+      assert.ok(h.svc.resolveDescendantRequest(h.parent.id, child.id, decision.occurrenceId,
+        { action: "resolve_workflow_decision", outcome: "approve", evidenceReviewed: [`image-${round}`], delegatedImageReview: ref }, () => true).ok);
+      h.svc.onSessionEvent(review.reviewerSessionId, { kind: "token_usage", model: "vision", costUsd: 1.25 });
+      const costBefore = h.db.campaignWorkLedger.accounting.costSummary(h.parent.id, h.parent.createdAt).total;
+      h.svc.maintainImageReviewerRetirement(Date.now());
+      assert.equal(h.db.getSession(review.reviewerSessionId)!.archiveStatus, "stop_pending");
+      assert.ok(!h.db.campaignContinuationChildCandidates(h.parent.id).some(c => c.sessionId === review.reviewerSessionId));
+      assert.equal(h.db.campaignRecoveryCompletion(h.parent.id).state, "children_unfinished");
+      h.svc.onSessionStatus(review.reviewerSessionId, "stopped");
+      h.svc.maintainImageReviewerRetirement(Date.now());
+      assert.equal(h.db.getSession(review.reviewerSessionId)!.archived, true);
+      assert.equal(h.db.getSession(review.reviewerSessionId)!.costUsd, 1.25);
+      assert.deepEqual(h.db.campaignWorkLedger.accounting.costSummary(h.parent.id, h.parent.createdAt).total, costBefore);
+      assert.equal(h.db.delegatedImageReviews.get(review.reviewId)!.state, "consumed");
+      assert.ok(h.svc.verifyCampaignChild(h.parent.id, { childSessionId: review.reviewerSessionId,
+        reportEventSeq: 1, followUpsAccounted: true }).ok, "older skills get an already-handled result");
+      assert.ok(h.svc.setArchived(review.reviewerSessionId, true).ok);
+    }
+    h.svc.onSessionStatus(child.id, "completed");
+    const report = h.db.appendEvent(child.id, { kind: "agent_message", text: "Delivered", final: true }, Date.now());
+    assert.ok(h.svc.verifyCampaignChild(h.parent.id, { childSessionId: child.id, reportEventSeq: report.seq,
+      followUpsAccounted: true }).ok);
+
+    // Complete the coordination wake, as the fake runner would after receiving the final events.
+    h.db.updateSessionStatus(h.parent.id, "idle", Date.now());
+    h.svc.retryDuePrompts();
+    const wake = h.db.latestCampaignContinuation(h.parent.id);
+    if (wake) h.db.updateCampaignContinuationForCommand(wake.commandId, "completed", Date.now());
+    h.db.updateSessionStatus(h.parent.id, "idle", Date.now());
+    assert.equal(h.db.campaignProjection(h.parent.id)!.status, "verified_complete", JSON.stringify(h.db.campaignProjection(h.parent.id)));
+    assert.equal(h.db.campaignRecoveryCompletion(h.parent.id).state, "complete");
+    assert.equal(reviewers.length, 2);
+  } finally { h.db.close(); }
+});
+
+test("#4187 old ended reviewers retire on reconnect; provisional stops never prove archival", () => {
+  const h = uiEvidenceReviewHarness();
+  try {
+    const child = h.createChild("UI Child");
+    const decision = h.request(child.id, "old", [h.screenshot(child.id, "old").item]).data!;
+    const review = prepareImageReview(h, child.id, decision.occurrenceId).data!;
+    h.db.delegatedImageReviews.end(review.reviewId, "decision_revoked", Date.now() - 1000);
+    h.db.updateSessionStatus(review.reviewerSessionId, "stopped", Date.now());
+    // Stored state from an earlier control plane is enough; no in-memory retirement queue.
+    const svc = new SessionsService(h.db, h.hub as unknown as Hub, NOOP_LOG);
+    svc.retryDuePrompts(Date.now(), RUNNER_ID);
+    assert.equal(h.db.getSession(review.reviewerSessionId)!.archived, false);
+    assert.equal(h.db.getSession(review.reviewerSessionId)!.archiveStatus, "stop_pending");
+    svc.onSessionStatus(review.reviewerSessionId, "stopped");
+    svc.retryDuePrompts();
+    assert.equal(h.db.getSession(review.reviewerSessionId)!.archived, true);
+    assert.equal(h.db.delegatedImageReviews.get(review.reviewId)!.endedReason, "decision_revoked");
+  } finally { h.db.close(); }
+});
+
+test("#4187 a provisional Stop preserves a live review until runner reconciliation", () => {
+  const h = uiEvidenceReviewHarness();
+  try {
+    const child = h.createChild("UI Child");
+    const decision = h.request(child.id, "disconnect", [h.screenshot(child.id, "disconnect").item]).data!;
+    const review = prepareImageReview(h, child.id, decision.occurrenceId).data!;
+    h.svc.failRunnerSessions(RUNNER_ID);
+    h.svc.retryDuePrompts();
+    assert.equal(h.db.delegatedImageReviews.get(review.reviewId)!.state, "running");
+    assert.equal(h.db.getSession(review.reviewerSessionId)!.archiveStatus, undefined);
+    assert.equal(h.db.getSession(review.reviewerSessionId)!.archived, false);
+    h.svc.onSessionStatus(review.reviewerSessionId, "stopped");
+    h.svc.maintainImageReviewerRetirement(Date.now());
+    assert.equal(h.db.delegatedImageReviews.get(review.reviewId)!.state, "ended");
+    assert.equal(h.db.getSession(review.reviewerSessionId)!.archived, true);
+  } finally { h.db.close(); }
+});
+
+test("#4187 failed automatic retirement stays pending and recovers on reconnect", () => {
+  const h = uiEvidenceReviewHarness();
+  try {
+    const child = h.createChild("UI Child");
+    const decision = h.request(child.id, "offline", [h.screenshot(child.id, "offline").item]).data!;
+    const review = prepareImageReview(h, child.id, decision.occurrenceId).data!;
+    h.db.updateSessionStatus(review.reviewerSessionId, "running", Date.now());
+    assert.ok(h.svc.resolveDescendantRequest(h.parent.id, child.id, decision.occurrenceId,
+      { action: "resolve_workflow_decision", outcome: "deny", reason: "Recapture required" }, () => true).ok);
+    h.hub.online = false;
+    h.svc.maintainImageReviewerRetirement(Date.now());
+    h.svc.maintainSessionStopIntents(Date.now() + 60 * 60_000);
+    assert.equal(h.db.getSession(review.reviewerSessionId)!.archiveStatus, "stop_failed");
+    assert.equal(h.db.getSession(review.reviewerSessionId)!.archived, false);
+    const report = h.db.appendEvent(child.id, { kind: "agent_message", text: "Done", final: true }, Date.now());
+    h.db.updateSessionStatus(child.id, "completed", Date.now());
+    h.db.setSessionArchived(child.id, true, Date.now());
+    h.db.verifyCampaignChildReport(h.parent.id, child.id, report.seq, Date.now());
+    h.db.updateSessionStatus(h.parent.id, "idle", Date.now());
+    const cleanup = h.db.campaignProjection(h.parent.id)!.cleanup?.items.find(item => item.kind === "image_reviewer");
+    assert.equal(cleanup?.action.kind, "person");
+    if (cleanup?.action.kind === "person") assert.match(cleanup.action.text, /Retry Stop/);
+    h.hub.online = true;
+    h.svc.maintainImageReviewerRetirement(Date.now(), RUNNER_ID);
+    assert.equal(h.db.getSession(review.reviewerSessionId)!.archiveStatus, "stop_pending");
+    h.svc.onSessionStatus(review.reviewerSessionId, "stopped");
+    assert.equal(h.db.getSession(review.reviewerSessionId)!.archived, true);
+  } finally { h.db.close(); }
+});
+
+test("#4187 legacy reviewer verification respects campaign pause", () => {
+  const h = uiEvidenceReviewHarness();
+  try {
+    const child = h.createChild("UI Child");
+    const decision = h.request(child.id, "pause", [h.screenshot(child.id, "pause").item]).data!;
+    const review = prepareImageReview(h, child.id, decision.occurrenceId).data!;
+    h.db.delegatedImageReviews.end(review.reviewId, "decision_revoked", Date.now());
+    const local = h.db.localIdentityContext();
+    assert.ok(h.svc.setCampaignPause(h.parent.id, { action: "pause" },
+      { ...local, kind: "human", actorId: local.userId }).ok);
+    assert.equal(h.svc.verifyCampaignChild(h.parent.id, { childSessionId: review.reviewerSessionId,
+      reportEventSeq: 1, followUpsAccounted: true }).status, 409);
+    assert.equal(h.db.getSession(review.reviewerSessionId)!.archived, false);
+  } finally { h.db.close(); }
+});
+
+for (const failure of ["no_verdict", "deadline", "expired_verdict"] as const) {
+  test(`#4187 ${failure} reviews retire without an Orchestrator read`, () => {
+    const h = uiEvidenceReviewHarness();
+    try {
+      const child = h.createChild("UI Child");
+      const decision = h.request(child.id, failure, [h.screenshot(child.id, failure).item]).data!;
+      const review = prepareImageReview(h, child.id, decision.occurrenceId).data!;
+      h.db.updateSessionStatus(review.reviewerSessionId, "running", Date.now());
+      if (failure === "no_verdict") h.svc.onSessionStatus(review.reviewerSessionId, "idle");
+      if (failure === "deadline") h.db.raw().prepare("UPDATE delegated_image_reviews SET created_at=0 WHERE review_id=?").run(review.reviewId);
+      if (failure === "expired_verdict") {
+        assert.ok(reviewerLook(h, review.reviewerSessionId, failure).ok);
+        assert.ok(reviewerVerdict(h, review.reviewerSessionId, passingVerdict([failure])).ok);
+        h.db.raw().prepare("UPDATE ui_evidence_review_receipts SET expires_at=0 WHERE reviewer_session_id=?").run(review.reviewerSessionId);
+      }
+      h.svc.maintainImageReviewerRetirement(Date.now());
+      assert.equal(h.db.delegatedImageReviews.get(review.reviewId)!.state, "ended");
+      assert.equal(h.db.getSession(review.reviewerSessionId)!.archiveStatus, "stop_pending");
+      h.svc.onSessionStatus(review.reviewerSessionId, "stopped");
+      assert.equal(h.db.getSession(review.reviewerSessionId)!.archived, true);
+    } finally { h.db.close(); }
+  });
+}
 
 test("a delegated image reviewer approves N images without any reaching the Orchestrator (#4074)", () => {
   const h = uiEvidenceReviewHarness();
@@ -27385,7 +26597,7 @@ test("delegated image review fails closed on supersession, tampering, policy cha
     assert.ok(tamperedDecision.ok && tamperedDecision.data);
     const tamperedReview = prepareImageReview(h, child.id, tamperedDecision.data.occurrenceId);
     assert.ok(tamperedReview.ok && tamperedReview.data, tamperedReview.error);
-    h.db.deleteWorkflowArtifact(tampered.item.artifactId);
+    h.db.deleteArtifact(tampered.item.artifactId);
     assert.equal(reviewerImage(h,tamperedReview.data.reviewerSessionId, "tampered").status, 409);
     assert.equal(h.db.workflowDecisionByOccurrence(tamperedDecision.data.occurrenceId)?.status, "revoked");
     assert.equal(h.svc.delegatedImageReviewForOrchestrator(h.parent.id, tamperedReview.data.reviewId, () => true).data?.state, "ended");
@@ -28237,7 +27449,7 @@ test("file-based screenshot attach fixes the session, kind, and encoding and bou
     assert.ok(svc.attachSessionScreenshot(session.data.id, body("human"), { kind: "human", id: "owner" }, { count: 0, bytes: 0 }).ok);
     assert.equal(db.sessionAgentScreenshotUsage(session.data.id).count, 4);
 
-    const legacy = svc.createWorkflowArtifact({
+    const legacy = svc.createArtifact({
       sessionId: session.data.id, kind: "screenshot", encoding: "base64", ...body("legacy"),
     }, agent);
     assert.ok(legacy.ok && legacy.data, legacy.error);
@@ -28339,6 +27551,62 @@ function worktreeRecoveryCampaign(protocolVersion = PROTOCOL_VERSION) {
   return { ...harness, root, child, recovery, worktreePath, requestMerge, approve, runnerReports, resolutionPrompts,
     receipt, resumeState, parentOnOtherRunner };
 }
+
+test("workflow-decision answers preserve Codex configuration and refuse a missing model (#4989)", () => {
+  for (const [protocol, missing] of [[PROTOCOL_VERSION, false], [PROTOCOL_VERSION, true], [160, true]] as const) {
+    const f = worktreeRecoveryCampaign(protocol);
+    const resolutions = (occurrenceId: string) => [
+      ...f.resolutionPrompts(occurrenceId),
+      ...f.hub.sentOfType("prompt_session").filter((message) => message.sessionId === f.child.id &&
+        message.text.includes(`[Wollipog Workflow Decision — ${occurrenceId}]`)),
+    ];
+    try {
+      f.db.raw().prepare("UPDATE sessions SET driver='codex-app-server', agent_id=? WHERE id=?")
+        .run(CODEX_APP_AGENT_ID, f.child.id);
+      f.db.updateSessionConfig(f.child.id, { model: "image-model", effort: "high" }, Date.now());
+      const decision = f.requestMerge(4989);
+      f.db.updateSessionStatus(f.child.id, "idle", Date.now());
+      if (missing) {
+        const agents = runnerMeta().agents;
+        agents.find((agent) => agent.id === CODEX_APP_AGENT_ID)!.capabilities!.models = [{ id: "gpt-5-codex", default: true }];
+        f.db.updateRunnerAgents(RUNNER_ID, agents, Date.now());
+      }
+      const warnings: string[] = [];
+      (f.svc as unknown as { log: { warn: (message: string) => void } }).log.warn = (message) => { warnings.push(message); };
+      f.approve(decision.occurrenceId);
+      assert.equal(f.db.getSession(f.child.id)!.model, "image-model");
+      assert.equal(f.db.getSession(f.child.id)!.effort, "high");
+      const prompts = resolutions(decision.occurrenceId);
+      assert.equal(prompts.length, missing ? 0 : 1);
+      if (missing) {
+        assert.equal(f.resumeState(decision.occurrenceId), "held");
+        const resumeUpdatedAt = () => (f.db.raw().prepare(
+          "SELECT resume_updated_at AS at FROM workflow_decisions WHERE occurrence_id=?",
+        ).get(decision.occurrenceId) as { at: number }).at;
+        const heldAt = resumeUpdatedAt();
+        const warningCount = warnings.length;
+        f.svc.retryDuePrompts(Date.now() + 1_000);
+        f.svc.retryDuePrompts(Date.now() + 2_000);
+        assert.equal(resumeUpdatedAt(), heldAt, "unchanged refusal does not rewrite the hold");
+        assert.equal(warnings.length, warningCount, "unchanged refusal does not repeat warnings");
+        f.db.updateRunnerAgents(RUNNER_ID, runnerMeta().agents, Date.now());
+        f.svc.retryDuePrompts();
+        assert.equal(resolutions(decision.occurrenceId).length, 1, "rediscovery delivers the owed answer");
+        f.svc.retryDuePrompts();
+        assert.equal(resolutions(decision.occurrenceId).length, 1, "recovery stages the answer only once");
+      }
+      if (!missing) {
+        const message = prompts[0]!;
+        assert.equal(message.type, "durable_session_command");
+        if (message.type !== "durable_session_command") throw new Error("expected durable continuation");
+        const command = message.command;
+        assert.equal(command.type, "prompt_session");
+        if (command.type === "prompt_session") assert.deepEqual(command.config,
+          { model: "image-model", effort: "high" });
+      }
+    } finally { f.db.close(); }
+  }
+});
 
 test("a child that consumes its decision inside the resolving turn is not resumed by it afterwards (#3982)", async () => {
   const f = worktreeRecoveryCampaign();
@@ -28485,7 +27753,7 @@ test("an approved decision for a child whose worktree branch was switched is del
     // A caller whose credential may not manage the child's worktrees is told who can, with the same
     // branch and path, instead of being handed tools its route refuses (#1863).
     const cannotManageWorktrees = { canStopJobs: false, canRestart: true, canManageWorktrees: false };
-    const refusedForReader = svc.prompt(child.id, "are you there?", [], undefined, undefined, undefined, "session",
+    const refusedForReader = svc.prompt(child.id, "are you there?", [], undefined, undefined, undefined,
       false, undefined, cannotManageWorktrees);
     assert.equal(refusedForReader.status, 409);
     assert.match(refusedForReader.error ?? "", new RegExp(`branch agent/${child.id} in ${f.worktreePath}`, "u"));
@@ -28917,7 +28185,7 @@ test("approving a decision while a sibling background job is unterminated and a 
     assert.equal(db.getSession(child.id)?.status, "queued", "a prompt into a held session does not invent running");
     assert.match(followUp.data.promptDelivery?.detail ?? "", /restart_session/u);
     // A sender whose credential may neither stop the job nor restart the child is not told to (#1863).
-    const readerFollowUp = svc.prompt(child.id, "still there?", [], undefined, undefined, undefined, "session", false,
+    const readerFollowUp = svc.prompt(child.id, "still there?", [], undefined, undefined, undefined, false,
       undefined, { canStopJobs: false, canRestart: false, canManageWorktrees: true });
     assert.ok(readerFollowUp.ok && readerFollowUp.data, readerFollowUp.error);
     assert.match(readerFollowUp.data.promptDelivery?.detail ?? "", /Queued behind a hold on this session/u);
@@ -29597,7 +28865,7 @@ test("a provisional stop still fences every other durable prompt (#1827)", () =>
     // Restore the child, send it a human's durable prompt, and disconnect again: the resume is
     // kept, the human's prompt is fenced exactly as before.
     f.hydrate([f.liveChild()]);
-    const human = f.svc.prompt(child.id, "and one more thing", [], undefined, undefined, undefined, "session", true);
+    const human = f.svc.prompt(child.id, "and one more thing", [], undefined, undefined, undefined, true);
     assert.ok(human.ok, human.error);
     const humanCommand = db.raw().prepare(
       "SELECT command_id AS id FROM session_prompt_commands WHERE session_id=? AND command_id<>? ORDER BY rowid DESC LIMIT 1",
@@ -30207,7 +29475,7 @@ test("video attachments use private session storage, a video-specific limit, and
     assert.ok(first.ok && first.data, first.error);
     assert.equal(first.data.kind, "video");
     assert.equal(first.data.metadata?.purpose, "session_attachment");
-    assert.deepEqual(db.readWorkflowArtifactBytes(first.data.artifactId), webm);
+    assert.deepEqual(db.readArtifactBytes(first.data.artifactId), webm);
     const replay = svc.attachSessionVideo(id, body("walkthrough.webm"), agent, { count: 1, bytes: webm.length });
     assert.equal(replay.status, 200);
     assert.equal(replay.data?.artifactId, first.data.artifactId);
@@ -30374,11 +29642,11 @@ test("releaseQueueHold is refused for a runner older than v247 without contactin
 });
 
 test("issue closure requires an exact human decision and executes one durable action", async () => {
-  const successes = new Set(["success", "human_approve", "recovered", "unchanged_child", "multi_pending", "approved_rerequest", "pending_rerequest"]);
+  const successes = new Set(["success", "human_approve", "recovered", "unchanged_child", "multi_pending", "approved_rerequest", "pending_rerequest", "aged"]);
   const uncertain = new Set(["uncertain", "invalid_result"]);
   const refused = new Set(["runner_refused", "not_sent"]);
   for (const mode of ["success", "human_approve", "recovered", "unchanged_child", "multi_pending", "already_closed",
-    "runner_refused", "not_sent", "deny", "expired", "changed_payload", "changed_policy", "new_child",
+    "runner_refused", "not_sent", "deny", "aged", "changed_payload", "changed_policy", "new_child",
     "changed_assignment", "history_reassignment", "approved_rerequest", "pending_rerequest", "stopped", "uncertain", "invalid_result"]) {
     const { db, hub, svc } = makeHarness();
     try {
@@ -30467,7 +29735,7 @@ test("issue closure requires an exact human decision and executes one durable ac
       const resolved = svc.approve(id, decision.occurrenceId, mode === "deny" ? "deny" : "approve", { kind: "human", id: "reviewer" });
       assert.ok(resolved.ok, `${mode}: ${resolved.error}`);
       assert.equal((await svc.consumeWorkflowDecision(id, decision.occurrenceId, { resourceSnapshot: decision.resourceSnapshot })).ok, false, "generic consumption never authorizes a shell close");
-      if (mode === "expired") db.db.prepare("UPDATE workflow_decisions SET resolved_at=? WHERE occurrence_id=?").run(Date.now() - 31 * 60_000, decision.occurrenceId);
+      if (mode === "aged") db.db.prepare("UPDATE workflow_decisions SET resolved_at=? WHERE occurrence_id=?").run(Date.now() - 31 * 60_000, decision.occurrenceId);
       if (mode === "changed_policy") assert.ok(svc.setParentControlPolicy(id, { ...db.getSession(id)!.parentControlPolicy!.decisions, pr_merge: "orchestrator" }, decision.policyRevision).ok);
       if (mode === "new_child") db.createSession({ id: "closure-new-child", runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID,
         agentId: AGENT_ID, title: "Fix issue 123", parentSessionId: id, driver: "claude-code", config: {}, useWorktree: false, now: Date.now() });
@@ -30505,7 +29773,7 @@ test("issue closure requires an exact human decision and executes one durable ac
       } else {
         assert.equal(result.ok, false, `${mode}: no execution`);
         assert.equal(executions, 0);
-        if (mode === "new_child" || mode === "expired") {
+        if (mode === "new_child") {
           assert.equal(svc.workflowDecision(id, decision.occurrenceId).data?.status, "revoked");
           const next = await svc.requestGithubIssueClosure(id, { ...proposal, requestId: "renewed-closure" });
           assert.ok(next.ok && next.data?.decision, next.error);
@@ -30599,7 +29867,7 @@ test("a refused issue closure records why, keeps the runner's sanitized message,
 test("issue closure binds only children whose work bears on the issue (#3084)", async () => {
   // Each mode changes one child after the human approved closing issue 1440, then executes.
   const executable = new Set(["unrelated_prompt", "unrelated_decision", "new_unrelated_child", "linked_unrelated_prompt",
-    "other_issue_follow_up_decision"]);
+    "other_issue_follow_up_decision", "earlier_attempt_prompt", "issue_cleared"]);
   for (const mode of ["unrelated_prompt", "unrelated_decision", "new_unrelated_child", "related_prompt",
     "related_decision", "unattributed_prompt", "unechoed_launch", "earlier_attempt_prompt", "issue_cleared",
     "follow_up_prompt", "follow_up_decision", "transitive_follow_up_prompt", "upstream_follow_up_prompt",
@@ -32504,4 +31772,445 @@ test("GitLab campaign scope and issue closure require a v249 runner and then rea
     assert.equal(snapshot.reason, "not_planned");
     assert.deepEqual(snapshot.openPullRequests.map((mr) => mr.url), [`${web}/-/merge_requests/7`]);
   } finally { db.close(); }
+});
+
+test("Custom campaign with seed-granted issue numbers accepts explicit launch repository on issue closure and refuses other repositories (#5084)", async () => {
+  const { db, hub, svc } = makeHarness();
+  try {
+    const meta = runnerMeta();
+    meta.agents.find((agent) => agent.id === "test-orchestrator")!.capabilities = {
+      models: [], effortLevels: [], slashCommands: [], supportsImages: false, supportsApprovals: true, permissionModes: ["default", "orchestrator"],
+    };
+    meta.workspaces.push({ id: "ws-third", name: "Third", path: "/tmp/third" });
+    db.registerRunner(meta, Date.now(), PROTOCOL_VERSION);
+    const local = db.localIdentityContext();
+    const ownerScope = { organizationId: local.organizationId, owner: { kind: "user" as const, userId: local.userId } };
+    const project = db.createProject({ name: "Seed Drift Project", scope: ownerScope });
+    const launchLoc = db.addProjectLocation(project.id, { runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, addedByUserId: local.userId });
+    const thirdLoc = db.addProjectLocation(project.id, { runnerId: RUNNER_ID, workspaceId: "ws-third", addedByUserId: local.userId });
+    const created = await createWithIssueListReading(svc, db, hub, [5084], () =>
+      svc.createSession({ runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, projectId: project.id, projectLocationId: launchLoc.id,
+        agentId: "test-orchestrator", config: { permissionMode: "orchestrator" }, prompt: "Fix issue #5084." },
+      undefined, ownerScope, false, false, false, { defaultOwnerUserId: local.userId }));
+    assert.ok(created.ok && created.data, created.error);
+    const id = created.data.id;
+    db.updateSessionStatus(id, "running", Date.now());
+    const policy = db.getSession(id)!.orchestratorPolicy!;
+    assert.deepEqual(policy.issueNumbers, [5084]);
+    assert.equal(policy.issueNumbersSource, "human_launch_request");
+    assert.equal(policy.issueNumbersRepository, "team/repo");
+    assert.equal(policy.issueScope, undefined);
+    assert.equal(policy.repositories, undefined);
+    assert.equal(policy.control, undefined);
+
+    const commands: string[] = [];
+    let checkoutOrigin = "team/repo";
+    hub.requestHandler = (message) => {
+      commands.push(message.type);
+      if (message.type === "campaign_issue_scope" && message.operation === "inspect") {
+        return { type: "campaign_issue_scope_result", requestId: message.requestId, sessionId: message.sessionId, ok: true, repository: checkoutOrigin };
+      }
+      if (message.type === "github_issue_closure" && message.operation === "inspect") {
+        return { type: "github_issue_closure_result", requestId: message.requestId, sessionId: id, ok: true,
+          inspection: { repository: checkoutOrigin, issue: message.issue, title: "Bug #5084",
+            url: `https://github.com/${checkoutOrigin}/issues/${message.issue}`,
+            state: "OPEN", forgeDigest: "a".repeat(64), openPullRequests: [] } };
+      }
+      throw new Error(`unexpected fixture command: ${message.type}`);
+    };
+
+    const scope = await svc.campaignIssueScope(id);
+    assert.ok(scope.ok && scope.data, scope.error);
+    assert.equal(scope.data.repository, "team/repo");
+    assert.deepEqual(scope.data.repositories, [{ repository: "team/repo", issueNumbers: [5084], state: "verified" }]);
+
+    commands.length = 0;
+    const base = { issue: 5084, reason: "completed" as const, explanation: "Delivered and verified", evidence: ["Merged PR"] };
+    const implicit = await svc.requestGithubIssueClosure(id, { ...base, requestId: "closure-implicit" });
+    assert.ok(implicit.ok && implicit.data?.decision, implicit.error);
+    const explicit = await svc.requestGithubIssueClosure(id, { ...base, requestId: "closure-explicit", repository: "Team/Repo" });
+    assert.ok(explicit.ok && explicit.data?.decision, explicit.error);
+    assert.deepEqual(commands, ["github_issue_closure", "github_issue_closure"],
+      "explicit launch-repository closure uses the stored seed repository with one runner RPC");
+    assert.equal(explicit.data.decision.resourceKey, implicit.data.decision.resourceKey);
+    assert.equal(explicit.data.decision.resourceDigest, implicit.data.decision.resourceDigest);
+    assert.deepEqual(explicit.data.decision.resourceSnapshot, implicit.data.decision.resourceSnapshot);
+    assert.equal(explicit.data.decision.authority, implicit.data.decision.authority);
+    assert.equal(explicit.data.decision.status, implicit.data.decision.status);
+
+    const commandsBeforeRefusals = commands.length;
+    const foreign = await svc.requestGithubIssueClosure(id, { ...base, requestId: "closure-foreign", repository: "other/repo" });
+    assert.equal(foreign.ok, false);
+    assert.equal(foreign.status, 409);
+    assert.deepEqual(foreign.errorDetails, { code: "repository_outside_boundary", repository: "other/repo" });
+
+    const outOfScope = await svc.requestGithubIssueClosure(id, { ...base, issue: 9999, requestId: "closure-unscoped", repository: "team/repo" });
+    assert.equal(outOfScope.ok, false);
+    assert.equal(outOfScope.status, 403);
+    assert.equal(outOfScope.errorDetails?.code, "campaign_issue_outside_scope");
+    assert.equal(commands.length, commandsBeforeRefusals, "refusals dispatch no runner RPCs");
+
+    // If the checkout origin changes after the seed grant, bare seed-granted numbers cannot be
+    // rebound to the new origin, and closure against the drifted checkout is refused.
+    checkoutOrigin = "other/repo";
+    const decisionsBeforeDrift = db.unconsumedWorkflowDecisionsForSession(id).length;
+    const rebound = await svc.requestGithubIssueClosure(id, { ...base, requestId: "closure-rebound", repository: "other/repo" });
+    assert.equal(rebound.ok, false);
+    assert.equal(rebound.status, 409);
+    assert.deepEqual(rebound.errorDetails, { code: "repository_outside_boundary", repository: "other/repo" });
+    assert.equal(commands.length, commandsBeforeRefusals, "rebind attempt is refused before any runner call");
+
+    const driftedExplicit = await svc.requestGithubIssueClosure(id, { ...base, requestId: "closure-drifted-explicit", repository: "team/repo" });
+    assert.equal(driftedExplicit.ok, false);
+    assert.equal(driftedExplicit.status, 409);
+    assert.match(driftedExplicit.error!, /repository changed/);
+
+    const driftedImplicit = await svc.requestGithubIssueClosure(id, { ...base, requestId: "closure-drifted-implicit" });
+    assert.equal(driftedImplicit.ok, false);
+    assert.equal(driftedImplicit.status, 409);
+    assert.match(driftedImplicit.error!, /repository changed/);
+
+    // A first scope edit while the checkout origin has drifted cannot transfer the bound seed
+    // grant to the drifted repository (#5084 review round 2).
+    const driftedScope = await svc.proposeCampaignIssueScope(id, {
+      requestId: "scope-drifted-transfer", expectedRevision: 0,
+      additions: [{ repository: "other/repo", number: 5085 }], removals: [], explanation: "Add #5085",
+    });
+    assert.equal(driftedScope.ok, false);
+    assert.equal(driftedScope.status, 409);
+    assert.equal(db.getSession(id)!.orchestratorPolicy!.issueScope, undefined);
+    const forgedScope = svc.createWorkflowDecision(id, {
+      requestId: "forged-drifted-scope", resourceKey: `campaign_issue_scope:${id}`,
+      resourceSnapshot: {
+        category: "campaign_issue_scope", repository: "other/repo", expectedRevision: 0,
+        before: [5084], additions: [5085], removals: [], explanation: "Add #5085",
+        affectedAssignments: [], affectedDecisions: [], activeChildren: [],
+      },
+    }, () => true, { trustedIssueScope: true });
+    assert.ok(forgedScope.ok && forgedScope.data, forgedScope.error);
+    const forgedApproval = db.approveCampaignIssueScope(forgedScope.data.occurrenceId, local.userId, Date.now());
+    assert.ok("refusal" in forgedApproval, "DB approval refuses transferring bound seed repository");
+    assert.equal(db.getSession(id)!.orchestratorPolicy!.issueScope, undefined);
+
+    // A later repository addition after checkout drift cannot replace the settled seed grant's
+    // repository with the drifted checkout (#5084 review round 3).
+    const { CampaignRepositoryAdditions } = await import("./campaign-repository-additions.js");
+    const plan = svc.recordCampaignPlan(id, { items: [{ key: "third-work", title: "Third Repo Work" }], planComplete: true });
+    assert.ok(plan.ok && plan.data, plan.error);
+    const workItemId = plan.data.items[0]!.workItemId;
+    const additions = new CampaignRepositoryAdditions({
+      db, hub: hub as unknown as Hub, sessions: svc, synchronize: async () => true,
+      inspect: async (locationId) => ({
+        ok: true,
+        location: {
+          locationId, runnerId: RUNNER_ID, workspaceId: locationId === launchLoc.id ? WORKSPACE_ID : "ws-third",
+          repository: locationId === launchLoc.id ? checkoutOrigin : "third/repo",
+          forge: "github", digest: "b".repeat(64), verifiedAt: Date.now(),
+        },
+      }),
+    });
+    const agentPrincipal = {
+      kind: "agent" as const, actorId: id, credentialSessionId: id, orchestrator: true,
+      organizationId: local.organizationId, organizationName: local.organizationName, delegatedScope: ownerScope,
+    };
+    const addReq = await additions.request(id, {
+      requestId: "add-third-after-drift", locationId: thirdLoc.id, reason: "Needs third/repo.",
+      work: { kind: "work_item", id: workItemId },
+    }, agentPrincipal);
+    assert.ok(addReq.ok && addReq.data, addReq.error);
+    assert.ok(svc.resolveWorkflowDecision(id, id, addReq.data.occurrenceId, { outcome: "approve" }, "human",
+      { kind: "human", id: local.userId }, () => true).ok);
+    const executedAdd = await additions.execute(id, addReq.data.occurrenceId, addReq.data.resourceDigest, agentPrincipal);
+    assert.equal(executedAdd.ok, false, "drifted launch checkout cannot establish a conflicting repository list");
+    assert.equal(executedAdd.status, 409);
+    assert.equal(db.getSession(id)!.orchestratorPolicy!.repositories, undefined);
+    // DB guards also refuse conflicting repository writes directly.
+    assert.equal(db.recordCustomCampaignRepositories(id, { projectId: project.id, projectLocationId: launchLoc.id },
+      [{ repository: "other/repo", locationIds: [launchLoc.id] }, { repository: "third/repo", locationIds: [thirdLoc.id] }],
+      [], Date.now()), false);
+    const dbAdd = db.recordCampaignLocations(id, local.userId, {
+      joins: [{ locationId: thirdLoc.id, name: "Third", repository: "third/repo", source: "addition_approved" }],
+      excluded: [], pending: [],
+    }, Date.now(), {
+      consume: { occurrenceId: addReq.data.occurrenceId, resourceDigest: addReq.data.resourceDigest },
+      customBase: { repository: "other/repo", locationIds: [launchLoc.id] },
+    });
+    assert.equal(dbAdd.ok, false);
+    // Even if a conflicting list were present on disk, closure and scope approval fail closed.
+    const conflictedPolicy = db.getSession(id)!.orchestratorPolicy!;
+    conflictedPolicy.repositories = [
+      { repository: "other/repo", locationIds: [launchLoc.id] },
+      { repository: "third/repo", locationIds: [thirdLoc.id] },
+    ];
+    db.raw().prepare("UPDATE sessions SET orchestrator_policy=? WHERE id=?").run(JSON.stringify(conflictedPolicy), id);
+    const conflictedClosure = await svc.requestGithubIssueClosure(id, { ...base, requestId: "closure-conflicted", repository: "other/repo" });
+    assert.equal(conflictedClosure.ok, false);
+    assert.equal(conflictedClosure.status, 409);
+    assert.equal(conflictedClosure.errorDetails?.code, "launch_repository_unknown");
+    const conflictedScopeApproval = db.approveCampaignIssueScope(forgedScope.data.occurrenceId, local.userId, Date.now());
+    assert.ok("refusal" in conflictedScopeApproval, "conflicting launch repositories fail closed on scope approval");
+
+    assert.equal(db.unconsumedWorkflowDecisionsForSession(id).filter((d) => d.category === "issue_closure").length, decisionsBeforeDrift,
+      "no closure decision is stored after checkout origin drift or repository addition");
+
+    // An existing owner-approved issueScope for team/repo stays authoritative even if a stale
+    // pre-upgrade Custom repository list has another repository first (#5084 review round 4).
+    const scopedPolicy = db.getSession(id)!.orchestratorPolicy!;
+    delete scopedPolicy.issueNumbersRepository;
+    scopedPolicy.issueScope = {
+      repository: "team/repo", issueNumbers: [5084],
+      issues: [{ repository: "team/repo", number: 5084 }],
+      revision: 1, authorizedByUserId: local.userId, authorizedAt: Date.now(),
+    };
+    scopedPolicy.repositories = [
+      { repository: "other/repo", locationIds: [launchLoc.id] },
+      { repository: "third/repo", locationIds: [thirdLoc.id] },
+    ];
+    db.raw().prepare("UPDATE sessions SET orchestrator_policy=? WHERE id=?").run(JSON.stringify(scopedPolicy), id);
+    checkoutOrigin = "team/repo";
+    const prevHandler = hub.requestHandler!;
+    hub.requestHandler = (message) => {
+      if (message.type === "campaign_issue_scope" && message.operation === "synchronize") {
+        return { type: "campaign_issue_scope_result", requestId: message.requestId, sessionId: message.sessionId, ok: true, repository: "team/repo", revision: message.scope.revision };
+      }
+      if (message.type === "campaign_issue_scope" && message.operation === "inspect" && message.issues) {
+        return { type: "campaign_issue_scope_result", requestId: message.requestId, sessionId: message.sessionId, ok: true, repository: checkoutOrigin,
+          candidates: message.issues.map((number) => ({ issue: { repository: checkoutOrigin, number }, title: `Issue ${number}`, source: "member_checklist" as const })) };
+      }
+      return prevHandler(message);
+    };
+    const scopedClosure = await svc.requestGithubIssueClosure(id, { ...base, requestId: "closure-scoped-with-stale-list", repository: "team/repo" });
+    assert.ok(scopedClosure.ok && scopedClosure.data?.decision, scopedClosure.error);
+    const staleListOther = await svc.requestGithubIssueClosure(id, { ...base, requestId: "closure-stale-list-other", repository: "other/repo" });
+    assert.equal(staleListOther.ok, false);
+    assert.equal(staleListOther.status, 403);
+    assert.equal(staleListOther.errorDetails?.code, "campaign_issue_scope_missing");
+    const scopedEdit = await svc.proposeCampaignIssueScope(id, {
+      requestId: "scope-edit-with-stale-list", expectedRevision: 1,
+      additions: [{ repository: "team/repo", number: 5085 }], removals: [], explanation: "Add #5085 in team/repo",
+    });
+    assert.ok(scopedEdit.ok && scopedEdit.data, scopedEdit.error);
+    const approvedEdit = svc.resolveWorkflowDecision(id, id, scopedEdit.data.occurrenceId, { outcome: "approve" }, "human",
+      { kind: "human", id: local.userId }, () => true);
+    assert.ok(approvedEdit.ok, approvedEdit.error);
+    assert.deepEqual(db.getSession(id)!.orchestratorPolicy!.issueScope!.issueNumbers, [5084, 5085]);
+  } finally { db.close(); }
+});
+
+test("issue closure refuses clearly when a campaign's launch repository is unknown, for both explicit and omitted repository (#5084)", async () => {
+  const { db, hub, svc } = makeHarness();
+  try {
+    const meta = runnerMeta();
+    meta.agents.find((agent) => agent.id === "test-orchestrator")!.capabilities = {
+      models: [], effortLevels: [], slashCommands: [], supportsImages: false, supportsApprovals: true, permissionModes: ["default", "orchestrator"],
+    };
+    db.registerRunner(meta, Date.now(), PROTOCOL_VERSION);
+    const created = await createWithIssueListReading(svc, db, hub, [5084], () =>
+      svc.createSession({ runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentId: "test-orchestrator",
+        config: { permissionMode: "orchestrator" }, prompt: "Fix issue #5084." }, undefined, undefined, false, false, false, { defaultOwnerUserId: "owner" }));
+    assert.ok(created.ok && created.data, created.error);
+    const id = created.data.id;
+    db.updateSessionStatus(id, "running", Date.now());
+    // Simulate a legacy or pre-upgrade campaign that recorded bare issueNumbers without any repository.
+    const legacyPolicy = db.getSession(id)!.orchestratorPolicy!;
+    delete legacyPolicy.issueNumbersRepository;
+    db.raw().prepare("UPDATE sessions SET orchestrator_policy=? WHERE id=?").run(JSON.stringify(legacyPolicy), id);
+
+    let runnerCalls = 0;
+    hub.requestHandler = (message) => {
+      runnerCalls += 1;
+      if (message.type === "github_issue_closure" && message.operation === "inspect") {
+        return { type: "github_issue_closure_result", requestId: message.requestId, sessionId: id, ok: true,
+          inspection: { repository: "other/repo", issue: message.issue, title: "Bug #5084",
+            url: `https://github.com/other/repo/issues/${message.issue}`,
+            state: "OPEN", forgeDigest: "a".repeat(64), openPullRequests: [] } };
+      }
+      throw new Error(`unexpected fixture command: ${message.type}`);
+    };
+
+    const explicit = await svc.requestGithubIssueClosure(id, { requestId: "unknown-explicit", issue: 5084, repository: "team/repo",
+      reason: "completed", explanation: "Delivered", evidence: ["Merged PR"] });
+    assert.equal(explicit.ok, false);
+    assert.equal(explicit.status, 409);
+    assert.deepEqual(explicit.errorDetails, { code: "launch_repository_unknown", repository: "team/repo" });
+    assert.match(explicit.error!, /launch repository is unknown/i);
+    assert.doesNotMatch(explicit.error!, /request_campaign_repository_addition/);
+    assert.doesNotMatch(explicit.error!, /omit repository/i);
+
+    const implicit = await svc.requestGithubIssueClosure(id, { requestId: "unknown-implicit", issue: 5084,
+      reason: "completed", explanation: "Delivered", evidence: ["Merged PR"] });
+    assert.equal(implicit.ok, false);
+    assert.equal(implicit.status, 409);
+    assert.deepEqual(implicit.errorDetails, { code: "launch_repository_unknown" });
+    assert.match(implicit.error!, /launch repository is unknown/i);
+    assert.doesNotMatch(implicit.error!, /request_campaign_repository_addition/);
+    assert.equal(runnerCalls, 0, "unknown launch repository refuses both explicit and implicit closure without trusting live checkout origin");
+    assert.equal(db.unconsumedWorkflowDecisionsForSession(id).length, 0);
+  } finally { db.close(); }
+});
+
+test("Custom campaign with recorded repositories refuses seed binding to a secondary repository and keeps other repositories out of launch issue scope (#5084)", async () => {
+  const { db, hub, svc } = makeHarness();
+  try {
+    const meta = runnerMeta();
+    meta.agents.find((agent) => agent.id === "test-orchestrator")!.capabilities = {
+      models: [], effortLevels: [], slashCommands: [], supportsImages: false, supportsApprovals: true, permissionModes: ["default", "orchestrator"],
+    };
+    db.registerRunner(meta, Date.now(), PROTOCOL_VERSION);
+    svc.setDecisionRuntime(epicSeedReading(db));
+    const created = svc.createSession({ runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentId: "test-orchestrator",
+      config: { permissionMode: "orchestrator" }, prompt: "Fix issue #5084." }, undefined, undefined, false, false, false, { defaultOwnerUserId: "owner" });
+    assert.ok(created.ok && created.data, created.error);
+    const id = created.data.id;
+    db.updateSessionStatus(id, "running", Date.now());
+    db.appendEvent(id, { kind: "user_message", text: "Fix issue #5084." }, Date.now());
+    const storedPolicy = db.getSession(id)!.orchestratorPolicy!;
+    storedPolicy.repositories = [
+      { repository: "team/repo", locationIds: ["loc_launch"] },
+      { repository: "other/repo", locationIds: ["loc_other"] },
+    ];
+    db.raw().prepare("UPDATE sessions SET orchestrator_policy=? WHERE id=?").run(JSON.stringify(storedPolicy), id);
+
+    // If checkout origin drifts to a secondary recorded repository before the seed settles, the
+    // seed cannot bind the bare number to that secondary repository (#5084 review round 2).
+    let checkoutOrigin = "other/repo";
+    const commands: string[] = [];
+    hub.requestHandler = (message) => {
+      commands.push(message.type);
+      if (message.type === "campaign_issue_scope" && message.operation === "inspect") {
+        const issues = message.issues ?? [];
+        return { type: "campaign_issue_scope_result", requestId: message.requestId, sessionId: message.sessionId, ok: true, repository: checkoutOrigin,
+          candidates: issues.map((number) => ({ issue: { repository: checkoutOrigin, number }, title: `Issue ${number}`, source: "member_checklist" as const })),
+          ...(message.facts ? { issueFacts: issues.map((number) => ({ number, kind: "issue" as const, state: "open" as const, labels: [], assignees: [],
+            title: `Issue ${number}`, bodyExcerpt: "" })) } : {}) };
+      }
+      if (message.type === "campaign_issue_scope" && message.operation === "grant_issue_numbers") {
+        return { type: "campaign_issue_scope_result", requestId: message.requestId, sessionId: message.sessionId, ok: true, issueNumbersGrant: "applied" };
+      }
+      if (message.type === "github_issue_closure" && message.operation === "inspect") {
+        return { type: "github_issue_closure_result", requestId: message.requestId, sessionId: id, ok: true,
+          inspection: { repository: checkoutOrigin, issue: message.issue, title: "Bug #5084",
+            url: `https://github.com/${checkoutOrigin}/issues/${message.issue}`,
+            state: "OPEN", forgeDigest: "a".repeat(64), openPullRequests: [] } };
+      }
+      throw new Error(`unexpected fixture command: ${message.type}`);
+    };
+
+    const driftedSeed = await svc.proposeCampaignSeedScope(id, {
+      requestId: "seed-drifted-secondary", expectedRevision: 0, removals: [],
+      additions: [{ repository: "other/repo", number: 5084 }], explanation: "Issue from prompt.",
+      proposal: { issues: [{ repository: "other/repo", number: 5084, origin: "owner_named", rationale: "Named." }],
+        requestedCount: null, constraints: [], withheldOperations: [] },
+    });
+    assert.equal(driftedSeed?.ok, false);
+    assert.equal(driftedSeed?.errorDetails?.code, "repository_unverified");
+    assert.equal(db.settleCampaignIssueScopeSeed(id, db.getSession(id)!.orchestratorPolicy!.issueScopeSeed!.messageDigest,
+      { state: "none", grant: { issueNumbers: [5084], launchRequest: true, repository: "other/repo" } }, Date.now()), false,
+      "DB seed settlement refuses binding to a secondary repository");
+    assert.equal(db.getSession(id)!.orchestratorPolicy!.issueNumbers, undefined);
+
+    // Restoring checkout to the recorded launch repository allows the seed grant to settle.
+    checkoutOrigin = "team/repo";
+    const settledSeed = await svc.proposeCampaignSeedScope(id, {
+      requestId: "seed-launch-restored", expectedRevision: 0, removals: [],
+      additions: [{ repository: "team/repo", number: 5084 }], explanation: "Issue from prompt.",
+      proposal: { issues: [{ repository: "team/repo", number: 5084, origin: "owner_named", rationale: "Named." }],
+        requestedCount: null, constraints: [], withheldOperations: [] },
+    });
+    assert.equal(settledSeed?.data?.seedProposal.outcome, "issues_granted", settledSeed?.error ?? "");
+
+    commands.length = 0;
+    const base = { issue: 5084, reason: "completed" as const, explanation: "Delivered", evidence: ["Merged PR"] };
+    const own = await svc.requestGithubIssueClosure(id, { ...base, requestId: "multi-own", repository: "team/repo" });
+    assert.ok(own.ok && own.data?.decision, own.error);
+    assert.deepEqual(commands, ["github_issue_closure"], "recorded launch repository resolves without a scope inspect RPC");
+
+    const otherRepo = await svc.requestGithubIssueClosure(id, { ...base, requestId: "multi-other", repository: "other/repo" });
+    assert.equal(otherRepo.ok, false);
+    assert.equal(otherRepo.status, 403);
+    assert.equal(otherRepo.errorDetails?.code, "campaign_issue_scope_missing");
+
+    const foreign = await svc.requestGithubIssueClosure(id, { ...base, requestId: "multi-foreign", repository: "third/repo" });
+    assert.equal(foreign.ok, false);
+    assert.equal(foreign.status, 409);
+    assert.deepEqual(foreign.errorDetails, { code: "repository_outside_boundary", repository: "third/repo" });
+    assert.deepEqual(commands, ["github_issue_closure"], "refusals dispatch no runner RPCs");
+  } finally { db.close(); }
+});
+
+test("armed merge retirement removes authority, preserves evidence and reconciles a later merge (#4533)", async () => {
+  for (const callerKind of ["child", "root"] as const) {
+    const { db, svc, root, child, hub, requestMerge, approve } = withdrawalCampaign();
+    try {
+      const armed = requestMerge(4533);
+      approve(armed.occurrenceId);
+      const snapshot = armed.resourceSnapshot;
+      assert.equal(snapshot.category, "pr_merge");
+      if (snapshot.category !== "pr_merge") throw new Error("snapshot");
+      const command = canonicalPrMergeEnqueueCommand(snapshot);
+      const commandDigest = createHash("sha256").update(JSON.stringify({ kind: "pr_merge_enqueue", command })).digest("hex");
+      db.raw().prepare(`UPDATE workflow_decisions SET action_kind='pr_merge_enqueue', action_command=?,
+        action_command_digest=?, action_armed_at=? WHERE occurrence_id=?`)
+        .run(command, commandDigest, Date.now(), armed.occurrenceId);
+      const caller = callerKind === "child" ? child : root;
+      const request = { reason: "Ejected from queue", ...(callerKind === "root" ? { sessionId: child.id } : {}) };
+      hub.requestHandler = () => { throw new Error("offline"); };
+      assert.equal((await svc.retireWorkflowDecision(caller.id, armed.occurrenceId, request)).status, 409);
+      assert.equal(db.workflowDecisionByOccurrence(armed.occurrenceId)?.status, "approved");
+      hub.requestHandler = (message) => {
+        if (message.type !== "forge_decision_action") throw new Error("unexpected request");
+        assert.equal(message.action.kind, "pr_merge_retirement_observe");
+        return { type: "forge_decision_action_result", requestId: message.requestId,
+          sessionId: child.id, occurrenceId: armed.occurrenceId, outcome: "refused" };
+      };
+      assert.equal((await svc.retireWorkflowDecision(caller.id, armed.occurrenceId, request)).status, 409);
+      assert.equal(db.workflowDecisionByOccurrence(armed.occurrenceId)?.status, "approved");
+      hub.requestHandler = (message) => {
+        if (message.type !== "forge_decision_action") throw new Error("unexpected request");
+        return { type: "forge_decision_action_result", requestId: message.requestId,
+          sessionId: child.id, occurrenceId: armed.occurrenceId, outcome: "open_unqueued" };
+      };
+      assert.equal((await svc.retireWorkflowDecision(caller.id, armed.occurrenceId, request, () => false)).status, 404);
+      const result = await svc.retireWorkflowDecision(caller.id, armed.occurrenceId, request);
+      assert.ok(result.ok, result.error);
+      assert.equal(result.data?.status, "retired");
+      const resolutionEvents = db.campaignContinuationEvents(root.id).filter(event =>
+        event.kind === "request_resolved" && event.occurrenceId === campaignRequestToken("typed", child.id, armed.occurrenceId));
+      assert.equal(resolutionEvents.filter(event => event.eventId.startsWith("request-retired:")).length,
+        callerKind === "child" ? 1 : 0, "child retirement wakes its controller; controller retirement does not wake itself");
+      assert.equal(result.data?.retirement?.headSha, snapshot.headSha);
+      assert.equal(result.data?.retirement?.queued, false);
+      assert.equal(result.data?.actionAdmission?.command, command);
+      assert.equal(db.unconsumedWorkflowDecisionsForSession(child.id).length, 0);
+      assert.equal((await svc.consumeWorkflowDecision(child.id, armed.occurrenceId,
+        { resourceSnapshot: snapshot, action: { kind: "pr_merge_enqueue", command } })).ok, false);
+      if (callerKind === "root") {
+        const newer = svc.createWorkflowDecision(child.id, { requestId: "retry-4533", resourceKey: armed.resourceKey,
+          resourceSnapshot: snapshot });
+        assert.ok(newer.ok && newer.data, newer.error);
+        approve(newer.data.occurrenceId);
+        db.raw().prepare(`UPDATE workflow_decisions SET action_kind='pr_merge_enqueue', action_command=?,
+          action_command_digest=?, action_armed_at=? WHERE occurrence_id=?`)
+          .run(command, commandDigest, Date.now(), newer.data.occurrenceId);
+        const settled = db.consumeReconciledWorkflowDecisionActionWithReceipt(child.id, newer.data.occurrenceId,
+          commandDigest!, "e".repeat(64), Date.now(), { forgeAttested: true });
+        assert.ok(settled);
+        const historical = db.workflowDecisionByOccurrence(armed.occurrenceId)!;
+        assert.equal(historical.status, "superseded");
+        assert.equal(historical.supersededBy, newer.data.occurrenceId);
+        assert.ok(historical.retirement);
+        continue;
+      }
+      hub.requestHandler = (message) => {
+        if (message.type !== "forge_decision_action") throw new Error("unexpected request");
+        assert.equal(message.action.kind, "pr_merge_observe");
+        return { type: "forge_decision_action_result", requestId: message.requestId,
+          sessionId: child.id, occurrenceId: armed.occurrenceId, outcome: "already_merged" };
+      };
+      const reconciled = await svc.reconcileWorkflowDecision(child.id, armed.occurrenceId, { resourceSnapshot: snapshot });
+      assert.ok(reconciled.ok, reconciled.error);
+      assert.equal(reconciled.data?.status, "consumed");
+      assert.ok(reconciled.data?.retirement, "retirement evidence survives merge settlement");
+    } finally { db.close(); }
+  }
 });

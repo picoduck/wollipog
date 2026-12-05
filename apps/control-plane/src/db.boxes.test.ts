@@ -325,104 +325,12 @@ test("deleteBox removes the box (and its runner row) and returns the runnerId", 
     runnerId: "box-runner-1", agentId: "codex-app-server", driver: "codex-app-server", model: "luna", effort: "low",
   }, 1);
   const res = db.deleteBox("box-1");
-  assert.deepEqual(res, { runnerId: "box-runner-1", sessionIds: [], runIds: [], podIds: [] });
+  assert.deepEqual(res, { runnerId: "box-runner-1", sessionIds: [] });
   assert.equal(db.getBox("box-1"), null);
   assert.equal(db.getSessionNamingHarnessTarget("org-delete-box"), null);
   assert.equal(db.getSessionNamingPreference("org-delete-box")?.mode, "prompt_text_only",
     "deleting the selected Machine cannot silently restore per-session provider or billing selection");
   assert.equal(db.deleteBox("box-1"), null); // already gone
-});
-
-test("legacy artifact migration preserves workflow artifact associations and box removal", () => {
-  const root = mkdtempSync(join(tmpdir(), "wollipog-box-artifact-migration-"));
-  const path = join(root, "control-plane.db");
-  let db: ControlPlaneDb | undefined;
-  try {
-    // Start from the complete current schema, then reproduce the data-bearing prerelease artifact
-    // shape that caused SQLite to retarget workflow_attempt_artifacts during the table rename.
-    ControlPlaneDb.open(path).close();
-    const legacy = new DatabaseSync(path);
-    legacy.exec(
-      `PRAGMA foreign_keys=OFF;
-       DROP TABLE workflow_attempt_artifacts;
-       DROP TABLE artifacts;
-       CREATE TABLE artifacts (
-         id TEXT PRIMARY KEY,
-         session_id TEXT NOT NULL,
-         kind TEXT NOT NULL,
-         path TEXT,
-         data TEXT,
-         created_at INTEGER NOT NULL
-       );
-       CREATE TABLE workflow_attempt_artifacts (
-         attempt_id TEXT NOT NULL,
-         contract_name TEXT NOT NULL,
-         artifact_id TEXT NOT NULL,
-         PRIMARY KEY (attempt_id, contract_name),
-         FOREIGN KEY (attempt_id) REFERENCES workflow_attempts(attempt_id) ON DELETE CASCADE,
-         FOREIGN KEY (artifact_id) REFERENCES artifacts(id)
-       );
-       INSERT INTO multi_agent_runs (id, title, prompt, created_at, updated_at)
-         VALUES ('run-legacy', 'Legacy Run', '', 1, 1);
-       INSERT INTO workflow_definitions
-         (workflow_id, version, name, max_transitions, graph, source, created_by_kind, created_at)
-         VALUES ('workflow-legacy', 1, 'Legacy Workflow', 10, '{}', 'manual', 'human', 1);
-       INSERT INTO workflow_instances
-         (instance_id, workflow_id, workflow_version, run_id, status, transition_count,
-          created_by_kind, created_at, updated_at)
-         VALUES ('instance-legacy', 'workflow-legacy', 1, 'run-legacy', 'running', 0, 'human', 1, 1);
-       INSERT INTO workflow_node_states (instance_id, node_id, status, attempt_count)
-         VALUES ('instance-legacy', 'node-legacy', 'running', 1);
-       INSERT INTO workflow_attempts
-         (attempt_id, instance_id, node_id, attempt, status, dispatch_key, started_at, deadline_at)
-         VALUES ('attempt-legacy', 'instance-legacy', 'node-legacy', 1, 'running', 'dispatch-legacy', 1, 2);
-       INSERT INTO artifacts (id, session_id, kind, path, data, created_at)
-         VALUES ('artifact-legacy', 'session-legacy', 'test_log', 'legacy.log', 'preserved', 1);
-       INSERT INTO workflow_attempt_artifacts (attempt_id, contract_name, artifact_id)
-         VALUES ('attempt-legacy', 'output', 'artifact-legacy');`,
-    );
-    legacy.close();
-
-    db = ControlPlaneDb.open(path);
-    db.createBox(box());
-    const artifactForeignKey = db.raw().prepare(
-      "SELECT \"table\" AS parent FROM pragma_foreign_key_list('workflow_attempt_artifacts') WHERE \"from\"='artifact_id'",
-    ).get() as { parent: string };
-    assert.equal(artifactForeignKey.parent, "artifacts");
-    const steeringArtifactForeignKey = db.raw().prepare(
-      "SELECT \"table\" AS parent FROM pragma_foreign_key_list('session_steering_attempt_artifacts') WHERE \"from\"='artifact_id'",
-    ).get() as { parent: string };
-    assert.equal(steeringArtifactForeignKey.parent, "artifacts");
-    const eventArtifactForeignKey = db.raw().prepare(
-      "SELECT \"table\" AS parent FROM pragma_foreign_key_list('session_event_artifacts') WHERE \"from\"='artifact_id'",
-    ).get() as { parent: string };
-    assert.equal(eventArtifactForeignKey.parent, "artifacts");
-    const eventArtifactPrimaryKey = db.raw().prepare(
-      "SELECT name,pk FROM pragma_table_info('session_event_artifacts') WHERE name IN ('event_id','artifact_id') ORDER BY pk",
-    ).all() as unknown as Array<{ name: string; pk: number }>;
-    assert.deepEqual(eventArtifactPrimaryKey.map((column) => ({ ...column })), [
-      { name: "event_id", pk: 1 },
-      { name: "artifact_id", pk: 2 },
-    ]);
-    const association = db.raw().prepare(
-      "SELECT attempt_id, contract_name, artifact_id FROM workflow_attempt_artifacts",
-    ).get() as { attempt_id: string; contract_name: string; artifact_id: string };
-    assert.deepEqual({ ...association }, {
-      attempt_id: "attempt-legacy",
-      contract_name: "output",
-      artifact_id: "artifact-legacy",
-    });
-    assert.deepEqual(db.raw().prepare("PRAGMA foreign_key_check").all(), []);
-    assert.deepEqual(db.deleteBox("box-1"), {
-      runnerId: "box-runner-1",
-      sessionIds: [],
-      runIds: [],
-      podIds: [],
-    });
-  } finally {
-    db?.close();
-    rmSync(root, { recursive: true, force: true });
-  }
 });
 
 test("deleteRunner drops a stale runner + its sessions, returns null when already gone", () => {
@@ -460,14 +368,11 @@ test("deleteRunner drops a stale runner + its sessions, returns null when alread
     id: "s2", runnerId: "stale-1", workspaceId: "w", agentId: "a", title: "t2",
     useWorktree: false, driver: "acp", config: {}, now: 1001,
   });
-  db.createPod({ id: "pod-1", title: "Pod", objective: "", sessionIds: ["s1", "s2"], now: 1002 });
-  assert.deepEqual(db.deleteRunner("stale-1"), { sessionIds: ["s1", "s2"], runIds: [], podIds: ["pod-1"] });
+  assert.deepEqual(db.deleteRunner("stale-1"), { sessionIds: ["s1", "s2"] });
   assert.equal(db.getSession("s1"), null); // its sessions go with it
   assert.equal(db.getSessionNamingHarnessTarget("org-delete-runner"), null);
   assert.equal(db.getSessionNamingPreference("org-delete-runner")?.mode, "prompt_text_only",
     "deleting the selected Machine cannot silently restore per-session provider or billing selection");
-  assert.deepEqual(db.getPod("pod-1")?.members, []);
-  assert.equal(db.reconcilePodAfterMembershipLoss("pod-1", 1003)?.status, "closed");
   assert.equal(db.deleteRunner("stale-1"), null); // already gone
 });
 

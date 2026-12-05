@@ -11,8 +11,8 @@ should surface automatically.
 
 Establish a clean baseline first: confirm the analysis tree matches the pinned `origin/main`
 commit before running. If the shared checkout is dirty or differs from `origin/main`, use the
-shared skill's detached analysis-worktree exception and install preflight; leave the shared
-checkout untouched.
+shared skill's detached or managed pinned analysis-worktree route and install preflight; leave
+the shared checkout untouched.
 
 Run the suite three times: `pnpm test`. Compare the failure sets. Then run the Playwright suite
 three times: `pnpm test:e2e`, from the repository root (the config and baseURL live there). Every
@@ -29,6 +29,29 @@ Launch each full-suite pass as its own command and await its completion before s
 Do not chain the three passes into one background command: a per-command lifetime limit can end
 the batch partway through a later pass (the 2026-10-06 batch was cut off after two hours). Use
 separate run logs and completion records, and resume from those records if the session yields.
+Give each pass a unique launcher and output paths. Finish writing and checking the launcher
+before starting it, then keep it immutable: never edit a script while an active pass uses it,
+including its post-run recording steps. Use a new launcher for a replacement pass; never reuse
+or overwrite an earlier pass's launcher or evidence.
+
+For each browser pass, retain Playwright's JSON report beside its text log. Set
+`PLAYWRIGHT_JSON_OUTPUT_NAME` to that pass's unique absolute JSON path when running
+`pnpm test:e2e`; the repository config enables JSON alongside the normal text reporter. Use the
+structured report for collection counts, outcomes, durations, and failure sets. Separately record
+the directly observed test command exit status (not a logging pipeline's status) and the before/after
+HEAD checks required below. Write the completion record only after the command and recording
+steps finish, noting any recording failure; preserve each receipt independently of the text log.
+
+On recovery, inspect those artifacts before scheduling replacements. A parseable JSON file alone
+does not prove a complete pass: verify that it is finalized, accounts for the full collected suite,
+and has no interruption or missing execution, using its summary and per-test results together
+with the terminal job evidence. A finalized report can preserve complete test results even when
+post-run recording failed or the text log was lost. In that case, label any reconstructed record,
+the original recording failure, and every missing receipt explicitly; never infer the observed
+process exit status from test outcomes or invent missing HEAD checks. If completion or baseline
+comparability cannot be established, treat the pass as incomplete and replace it under the rules
+below. A killed, interrupted, or partial report never proves completion.
+
 A killed, interrupted, or partial pass does not count toward the three comparable complete runs;
 report incomplete coverage explicitly if replacements cannot be completed.
 
@@ -49,6 +72,27 @@ name the runs on each baseline in the report, discount any run whose tree change
 flight, and re-run the affected suite three times at the new HEAD before comparing failure sets.
 The shared install-freshness check in `SKILL.md` applies here first of all: a stale install fails
 the same files in every run and must be reported as `environment`, never as broken tests.
+
+Before comparing failure sets, apply the shared ownership-mapping preflight and identify setup
+refusals: `helper parent permits unprotected foreign renames`, `Provider-HOME lease helper
+unavailable`, `release staging refuses unsafe ancestor ownership or writable permissions`, and
+`HTTP 409: Provider HOME ownership blocked discovery`. Matching setup failures are an
+**environment-blocked, unexercised** subset, never broken or flaky tests, even when repeated in
+every run. Preserve sanitized refusal evidence and per-run outcomes (including file/test names,
+counts, and whether execution stopped before session creation); do not attribute independent
+failures to this blocker. List the subset separately in the report with one `environment`
+Recommended Action to schedule validation in a compatible execution context, deduplicated under
+the shared reporting rules. No clean or complete result may be claimed for that subset. Do not
+weaken checks, assertions, or retry policies or silently skip tests to claim green.
+
+This classification records unexercised behavior, not the refusal's root cause. These signatures
+also cover writable modes and other setup defects. Retain the CI-history check and environment
+and umask reruns below to diagnose the cause, including test-isolation findings or a production
+regression that blocks setup. Attribute ownership mapping only with correlated probe and refusal
+evidence; otherwise leave that cause unproven. A diagnosed setup defect does not establish that
+the blocked behavior was exercised.
+
+For the remaining exercised tests:
 
 - Failing in all three runs: a **broken test**, not a flaky one. It is a real regression or a test
   that no longer matches intended behavior.

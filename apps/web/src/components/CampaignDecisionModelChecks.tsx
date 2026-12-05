@@ -1,4 +1,5 @@
-import { useEffect, useId, useState } from "react";
+import { CampaignSection } from "./CampaignSections.js";
+import { useEffect, useState } from "react";
 import type { CampaignDecisionsResponse, DecisionErrorClass } from "@wollipog/protocol";
 import { useApi } from "../api-context.js";
 import { Notice } from "./Notice.js";
@@ -124,10 +125,18 @@ function outcomeText(decision: CampaignDecision): string {
   if (classification === "orchestrator") return ownerDecision ? "You chose to answer it yourself." : "You let the Orchestrator answer it.";
   if (decision.state === "pending") return "Nobody can answer it until the check finishes.";
   if (decision.state === "decided") {
+    if (decision.verdict === "ask" && decision.subject?.surface === "implementation_question") return decision.subject.classificationPending
+      ? "Waiting for you to classify it." : "No classification is pending for this request.";
     if (decision.verdict === "ask") return ownerDecision ? "Refused; nobody was asked." : "Declined and recorded as blocked work.";
     return ownerDecision ? "It went to you as an owner decision." : "The Orchestrator decides it.";
   }
-  return "Waiting for you to classify it.";
+  return decision.subject?.classificationPending === false
+    ? "No classification is pending for this request." : "Waiting for you to classify it.";
+}
+
+function awaitingCredentialClassification(decision: CampaignDecision): boolean {
+  if (decision.kind !== "credential_screen" || decision.subject?.classification) return false;
+  return decision.subject?.classificationPending ?? (decision.state === "uncertain" || decision.state === "failed");
 }
 
 /**
@@ -136,7 +145,7 @@ function outcomeText(decision: CampaignDecision): string {
  * classifies it here: Decline, or Let the Orchestrator Answer. A follow-up or closure it could not
  * check becomes the owner's own decision, which they make on its request. Nobody is asked for a value.
  */
-export function CampaignDecisionModelChecks({ sessionId, canClassify, refreshKey, onOpenSession, findRequest, onOpenRequest }: {
+export function CampaignDecisionModelChecks({ sessionId, canClassify, refreshKey, onOpenSession, findRequest, onOpenRequest, onAttentionChange }: {
   sessionId: string;
   /** The campaign's own session offers the classification; the server checks the person. */
   canClassify: boolean;
@@ -146,10 +155,11 @@ export function CampaignDecisionModelChecks({ sessionId, canClassify, refreshKey
   /** Where a pending selection's scope approval card is, so the owner can open it (#4103). */
   findRequest?: (target: CampaignRequestTarget) => string | null;
   onOpenRequest?: (requestKey: string) => void;
+  onAttentionChange?: (needsAttention: boolean) => void;
 }) {
   const api = useApi();
-  const headingId = useId();
   const [decisions, setDecisions] = useState<CampaignDecision[] | null>(null);
+  const [ownerCanClassify, setOwnerCanClassify] = useState(false);
   // A selection proposal is the campaign Orchestrator's own, whichever session shows the list.
   const [campaignSessionId, setCampaignSessionId] = useState(sessionId);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -161,6 +171,7 @@ export function CampaignDecisionModelChecks({ sessionId, canClassify, refreshKey
     const controller = new AbortController();
     api.campaignDecisions(sessionId, controller.signal).then((response) => {
       setDecisions(response.decisions.filter(isDecisionModelCheck));
+      setOwnerCanClassify(response.canClassify === true);
       setCampaignSessionId(response.campaignSessionId);
       setLoadError(null);
     }).catch((cause: unknown) => {
@@ -184,10 +195,14 @@ export function CampaignDecisionModelChecks({ sessionId, canClassify, refreshKey
     }
   };
 
+  const attention = loadError ? "load-error" : (decisions ?? []).filter(decision =>
+    decision.kind === "credential_screen" ? awaitingCredentialClassification(decision)
+      : !decision.subject?.classification && (decision.state === "uncertain" || decision.state === "failed" || decision.subject?.seed === "owner")
+  ).map(decision => decision.occurrenceId).join("|");
+  useEffect(() => { onAttentionChange?.(Boolean(attention)); }, [attention, onAttentionChange]);
   if (!decisions?.length && !loadError) return null;
   return (
-    <section className="campaign-status-handoffs" aria-labelledby={headingId}>
-      <h3 id={headingId} className="section-title">Decision Model Checks</h3>
+    <CampaignSection title="Decision Model Checks" count={decisions?.length ?? 0} attention={attention} className="campaign-status-handoffs">
       <p className="section-note">
         The Decision Model checks whether a question asks for a credential, sign-in or access, whether a follow-up
         belongs to the work you asked for, whether a closure's reason fits its issue, whether the epic or issues the
@@ -200,10 +215,9 @@ export function CampaignDecisionModelChecks({ sessionId, canClassify, refreshKey
       <ul className="campaign-screen-list">
         {(decisions ?? []).map((decision) => {
           const subject = decision.subject;
-          // Only a question the screen could not decide is classified here; a follow-up or closure
+          // A failed/uncertain screen or a live typed ask hold is classified here; a follow-up or closure
           // the model could not check is decided on its own request.
-          const awaiting = decision.kind === "credential_screen" && (decision.state === "uncertain" || decision.state === "failed") &&
-            !subject?.classification;
+          const awaiting = awaitingCredentialClassification(decision);
           // An epic seed the model could not settle waits for the owner, who may continue without one.
           const seedAwaiting = isEpicSeed(decision) && subject?.seed === "owner" && !subject.classification;
           // An owner decision stays the owner's: classifying it only lets them choose an option.
@@ -221,7 +235,11 @@ export function CampaignDecisionModelChecks({ sessionId, canClassify, refreshKey
               <dl className="facts">
                 <div>
                   <dt>{label}</dt>
-                  <dd>{outcomeText(decision)}</dd>
+                  <dd>{outcomeText(decision)}
+                    {awaiting && subject?.surface === "implementation_question" && decision.verdict === "ask" && (
+                      <p>The model screen returned “ask”; no deterministic credential rule matched.</p>
+                    )}
+                  </dd>
                 </div>
                 {proposal && (
                   <div>
@@ -261,12 +279,12 @@ export function CampaignDecisionModelChecks({ sessionId, canClassify, refreshKey
               </dl>
               {(subject || (awaiting && canClassify)) && (
                 <div className="campaign-screen-actions" role="group" aria-label={`${label} Actions`}>
-                  {seedAwaiting && canClassify && (
+                  {seedAwaiting && canClassify && ownerCanClassify && (
                     <BusyButton className="btn sm" busy={busy === `${decision.occurrenceId}:orchestrator`}
                       progress="Letting the Orchestrator delegate…" disabled={busy !== null}
                       onClick={() => void classify(decision.occurrenceId, "orchestrator")}>Continue Without an Epic</BusyButton>
                   )}
-                  {awaiting && canClassify && <>
+                  {awaiting && canClassify && ownerCanClassify && <>
                     <BusyButton className="btn sm" busy={busy === `${decision.occurrenceId}:decline`} progress="Declining the question…" disabled={busy !== null}
                       onClick={() => void classify(decision.occurrenceId, "decline")}>Decline</BusyButton>
                     <BusyButton className="btn primary sm" busy={busy === `${decision.occurrenceId}:orchestrator`}
@@ -292,6 +310,6 @@ export function CampaignDecisionModelChecks({ sessionId, canClassify, refreshKey
           );
         })}
       </ul>
-    </section>
+    </CampaignSection>
   );
 }

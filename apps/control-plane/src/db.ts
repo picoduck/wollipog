@@ -1,5 +1,8 @@
-import { CAMPAIGN_SCOPE_OWNER_REVIEW_REASONS } from "@wollipog/protocol";
-import { validCampaignLaunchDisclosure } from "@wollipog/protocol";
+import { CAMPAIGN_SCOPE_OWNER_REVIEW_REASONS, issueClosureDeliveryGap, knownProviderCommandHomeWriteSeparation } from "@wollipog/protocol";
+import { validCampaignLaunchDisclosure, ownerResourceLabel, campaignPublicationTitle } from "@wollipog/protocol";
+import { assistantDecisionCategory, ciRerunSubject, isRequesterForgeDecisionCategory,
+  releaseDecisionSubject, type AssistantDecisionHistoryPage, type AssistantDecisionOutcome } from "@wollipog/protocol";
+import { withoutProviderAccountNames } from "./agent-account-view.js";
 import { CAMPAIGN_PARKED_CHILDREN_LIMIT, normalizeGithubIssueClosureRefusal, REVIEW_JOBS_RETIRED_REASON, agentAvailableForImplicitLaunch, agentAvailableForRunnerDefault, providerForDriver, type GithubIssueClosureResult, type GithubIssueClosureSnapshot, type ProviderCredentialImportSource } from "@wollipog/protocol";
 import { CAMPAIGN_BOUNDARY_LOCATIONS_MAX, CAMPAIGN_LOCATION_JOINS_MAX, CAMPAIGN_PENDING_CAUSES, PROJECT_LOCATION_INSPECTION_FAILURES, validCampaignRepositoryList,
   type CampaignBoundaryRepository, type CampaignRepositoryAdditionResult,
@@ -8,6 +11,14 @@ import { CAMPAIGN_CLEANUP_ITEMS_LIMIT, CAMPAIGN_LIVE_WORK_KINDS, CAMPAIGN_STUCK_
   worktreeRefusalAction, cleanupReasonSentence, PROTOCOL_VERSION, type CampaignActivityView, type CampaignCleanupItem, type CampaignLiveWorkKind,
   type CampaignRepairView, type CampaignStuckItem, type OrchestratorCampaignHandoff } from "@wollipog/protocol";
 import { safeReviewSessionCapability } from "./review-session-capability.js";
+import { preserveSkillRemoval } from "./skill-removal-history.js";
+import { installSkillManagementRevisions } from "./skill-management-revisions.js";
+import { installAssistantAutomationAuthority, bindAssistantAutomation, type AssistantAutomationOperation } from "./assistant-automation-authority.js";
+import { safeProviderReadiness } from "@wollipog/protocol";
+import {
+  ARCHIVE_SESSION_TYPE_LABELS, ARCHIVE_SESSION_TYPE_PRIORITY, ORCHESTRATOR_PRESET_PERMISSION_MODE,
+  type ArchiveSessionFacets, type ArchiveSessionType,
+} from "@wollipog/protocol";
 import { projectBackgroundRetryExhaustionForUi } from "./background-retry-exhaustion-compatibility.js";
 import { projectCampaignStatusForUi } from "./campaign-status-compatibility.js";
 /**
@@ -17,6 +28,11 @@ import { projectCampaignStatusForUi } from "./campaign-status-compatibility.js";
  */
 
 import { DatabaseSync } from "node:sqlite";
+import { AssistantConnections } from "./assistant-connections.js";
+import { AssistantThreadStore } from "./assistant-thread-store.js";
+import { AssistantOwnerConfirmations } from "./assistant-owner-confirmations.js";
+import { AssistantWorkStore } from "./assistant-work.js";
+import { installAssistantOutboundScope } from "./assistant-outbound-schema.js";
 import { runnerRetryConnection } from "./runner-persistence.js";
 import { AUTOMATION_APPROVAL_TTL_MS } from "./automation-creation-lifecycle.js";
 import {
@@ -39,25 +55,28 @@ import { ReviewSettingsStore, type ReviewPolicyCapture } from "./review-settings
 import { DEFAULT_ORCHESTRATOR_REVIEW_POLICY, ORCHESTRATOR_REVIEW_POLICY_KEYS, parseOrchestratorReviewPolicy } from "@wollipog/protocol";
 import type { CampaignIssueScopeSnapshot } from "@wollipog/protocol";
 import { campaignScopeChangeBefore, campaignScopeChangeGroups, campaignScopeChangeResult, campaignScopeForRepository, campaignScopeHolds, campaignScopeIssues, campaignScopeNumbers, campaignScopeWithIssues, canonicalCampaignIssues } from "@wollipog/protocol";
+import { scopePreservesHumanApproval } from "./campaign-issue-scope.js";
 import { attentionRequestRank, parseRatePricedUsage, ratePricedUsageKey, ratePricedUsageRecord, RATE_PRICED_USAGE_BUCKETS, RATE_PRICED_USAGE_MAX_ENTRIES, type RatePricedUsageBucket, type RatePricedUsageTotal } from "@wollipog/protocol";
 import {
   isProviderLoginFailureCode, isSessionLaunchFailureCode, type SessionLaunchFailureCode, PROJECT_CREATION_REQUEST_WINDOW_MS,
   validProviderHomeLaunchRefusal, validProviderHomeWait, validWorktreeSwitch,
 } from "@wollipog/protocol";
 import { sessionCommandPermissions, withHoldAdviceFor } from "./session-command-permissions.js";
-import { evaluateCampaignAuthority, boundaryWithScopedEpics, campaignDispatchScopeRefusal, campaignBoundaryCurrent, campaignIssueInScope, campaignLaunchRepository, campaignOtherRepository, campaignRefusedRepositories, campaignRepositoryLimits, campaignRepositoryOutsideLimit, campaignScopeRepositories, campaignOwnerId, campaignUnreadLocations, remintCampaignBoundary, rememberRefusedRepositories } from "./campaign-authority.js";
+import { evaluateCampaignAuthority, boundaryWithScopedEpics, campaignAwaitsFirstMessageOrInitialScope, campaignDispatchScopeRefusal, campaignBoundaryCurrent, campaignIssueInScope, campaignLaunchRepository, campaignOtherRepository, campaignRefusedRepositories, campaignRepositoryLimits, campaignRepositoryOutsideLimit, campaignScopeRepositories, campaignOwnerId, campaignUnreadLocations, remintCampaignBoundary, rememberRefusedRepositories, resolvedCampaignLaunchRepository } from "./campaign-authority.js";
 import { campaignBoundaryRepositoryAt, campaignLocationRepository, campaignRepositoryPlaces, limitedLaunchLocations } from "./campaign-repository-boundary.js";
 import { genericRequestScreenData, storedCredentialScreenFact } from "./credential-screen.js";
 import { scopeSettlements } from "./campaign-issue-authority.js";
-import { grantReviewMaxIssues, ownerReviewMaxIssues, proposalMaxIssues, scopeApprovalMaxIssuesIncrease } from "./scope-grant.js";
-import { evaluateApprovalPolicies, evaluatePolicies, firstAsk, rulesFromSession, sessionSpawnSafetyPolicy } from "./policy-engine.js";
-import { validCampaignControl, validOrchestratorCampaignBudgetDefault, fullControlStandingHumanRequired, humanRequiredRulesExist, controlledReviewCapabilityKey, campaignWorkflowOwner, campaignAuthorityPreflight, type CampaignControl, type CampaignAuthorityEvaluation } from "@wollipog/protocol";
+import { grantReviewMaxIssues, ownerReviewMaxIssues, proposalMaxIssues, scopeApprovalMaxIssuesIncrease, scopeDerivedFollowUpLimit } from "./scope-grant.js";
+import { evaluateApprovalPolicies, evaluatePolicies, firstAsk, normalizeCostCheckpoints, rulesFromSession, sessionSpawnSafetyPolicy } from "./policy-engine.js";
+import { validCampaignBudgetAuthority, validCampaignControl, validOrchestratorCampaignBudgetDefault, fullControlStandingHumanRequired, humanRequiredRulesExist, controlledReviewCapabilityKey, campaignWorkflowOwner, campaignAuthorityPreflight, type CampaignControl, type CampaignAuthorityEvaluation, type CampaignBudgetAuthority } from "@wollipog/protocol";
 import { CLAUDE_RECONCILIATION_SCHEMA, normalizeReconciledSnapshot } from "./claude-cost-reconciliation.js";
-import { claudeUsageProbeable } from "./subscription-usage.js";
+import { ANTIGRAVITY_AGENT_ID, antigravityCliVersionSupportsUsage, type SubscriptionUsageProvider } from "@wollipog/protocol";
+import { antigravityUsageProbeable, claudeUsageProbeable } from "./subscription-usage.js";
 import { ACCRUED_USAGE_SQL, claudeTurnRunningTotal } from "./claude-running-total.js";
 import { lookupRate, priceUsage, resolveCostSource, sameRequestInputTier, type RateTable } from "./usage-pricing.js";
 import { collapseAgentSpawnObservations, type StructuredAgentSpawnObservation } from "./child-session-registry.js";
 import { WalCheckpointer, type WalCheckpointerOptions } from "./wal-checkpointer.js";
+import { FILE_BACKED_PAGE_CACHE_PRAGMA } from "./sqlite-page-cache.js";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { open as openFile } from "node:fs/promises";
 import { uptime } from "node:os";
@@ -102,9 +121,11 @@ import {
   canonicalAgentHarnessIdentity,
   agentContextKey,
   runnerSupportsProtocol,
+  validAntigravitySetupView,
   normalizeBackgroundFollowUp,
   scopeAudienceContained,
   validatePromptImageInputs,
+  type AutomationAction,
   type AutomationAuditEvent,
   type AccessScopeChangePreview,
   type AccessScopeAuditView,
@@ -247,14 +268,10 @@ import {
   type ProjectLocationView,
   type ProjectView,
   type ProviderLoginView,
-  type PodContextEntry,
-  type PodMemberRole,
-  type PodOrchestrationPolicy,
-  type PodOrchestrationStep,
-  type PodOrchestrationView,
-  type PodReconciliation,
-  type PodView,
+  formatReviewSnapshotFailure,
   type ReviewSessionCapability,
+  type ReviewSessionUpdate,
+  type ReviewSessionView,
   type RunnerMetadata,
   type RunnerCapacityBlocker,
   type RunnerCapacityConfiguration,
@@ -276,7 +293,6 @@ import {
   type ForgeReviewSyncInfo,
   type GitHubReviewReconciliation,
   type GitHubReviewSyncInfo,
-  type RunView,
   type SessionConfig,
   type SessionCommandExecutionMode,
   type SessionCommandInvocationErrorCode,
@@ -315,17 +331,8 @@ import {
   type ShellStatus,
   type ShellView,
   type WorkspaceInfo,
-  type WorkflowArtifact,
-  type WorkflowArtifactView,
-  type WorkflowAttemptView,
-  type WorkflowAttemptStatus,
-  type WorkflowDefinition,
-  type WorkflowEventView,
-  type WorkflowInstanceDetail,
-  type WorkflowInstanceStatus,
-  type WorkflowInstanceView,
-  type WorkflowNodeState,
-  type WorkflowNodeOutcome,
+  type Artifact,
+  type ArtifactView,
   sessionRole,
   type SessionRole,
   mergeSessionCapabilities,
@@ -381,7 +388,6 @@ const OUTBOUND_EVENT_KINDS = new Set<OutboundEventKind>([
   "cost.checkpoint",
   "cost.budget_exhausted",
 ]);
-import { DEFAULT_POD_ORCHESTRATION_POLICY, type PodContextSelectionWindow } from "./pod-orchestration.js";
 import { evaluateUiEvidenceReviewClient, type UiEvidenceReviewClient, type UiEvidenceReviewEvaluation } from "./ui-evidence-review.js";
 import {
   BOOTSTRAP_OWNER_NAME,
@@ -401,12 +407,14 @@ import {
 import type { DurableBackgroundPushDelivery, PushAudience, PushServiceOutcome } from "./web-push.js";
 import { matchWorkspaceId, matchWorkspaceIds, workspacePathsEqual } from "./workspace-match.js";
 import { installMaintenanceIndexes } from "./maintenance-indexes.js";
-import { WORKFLOW_EVENT_RETENTION_SCHEMA } from "./workflow-event-retention-store.js";
 import { CAMPAIGN_WORK_LEDGER_SCHEMA, CampaignWorkLedgerStore } from "./campaign-work-ledger-store.js";
 import { CAMPAIGN_RECOVERY_SCHEMA, CampaignRecoveryStore, type CampaignRecoveryVerifiedReport } from "./campaign-recovery-store.js";
+import { RECOVERY_PROMPT_PREFIX, recoveryDecisionRefs } from "./campaign-recovery-decision.js";
+import { CAMPAIGN_HANDOFF_QUESTION_KEY, CAMPAIGN_HANDOFF_TITLE, isCampaignHandoffQuestion } from "@wollipog/protocol";
 import {
   CAMPAIGN_FORGE_OBSERVATION_SCHEMA,
   CampaignForgeObservationStore,
+  hasCampaignCheckFailure,
   type CampaignForgeObservingRunner,
   type ForgeObserverState,
 } from "./campaign-forge-observations.js";
@@ -457,7 +465,7 @@ const SESSION_PROMPT_TERMINAL_RETENTION_MS = 7 * 24 * 60 * 60_000;
 export const PROJECT_CREATION_REQUESTS_PER_USER = 100;
 const SESSION_PROMPT_ATTEMPT_RETENTION_LIMIT = 128;
 
-function safeProviderAccounts(value: RunnerView["providerAccounts"]): NonNullable<RunnerView["providerAccounts"]> {
+function safeProviderAccounts(value: RunnerView["providerAccounts"], readinessSupported = false): NonNullable<RunnerView["providerAccounts"]> {
   if (!Array.isArray(value) || value.length > 32) throw new Error("runner provider account inventory is invalid");
   const ids = new Set<string>();
   return value.map((account) => {
@@ -483,6 +491,7 @@ function safeProviderAccounts(value: RunnerView["providerAccounts"]): NonNullabl
       label: account.label.trim(),
       provider: account.provider,
       authStatus: account.authStatus,
+      ...(readinessSupported && safeProviderReadiness(account.providerReadiness) ? { providerReadiness: safeProviderReadiness(account.providerReadiness)! } : {}),
       ...(account.profile ? { profile: { id: account.profile.id, access: account.profile.access } } : {}),
       // Protocol v334 (#4353). An unrecognized value reads as unverified, which selection passes over.
       ...(account.billing === "subscription" || account.billing === "api" || account.billing === "unknown"
@@ -491,6 +500,23 @@ function safeProviderAccounts(value: RunnerView["providerAccounts"]): NonNullabl
         ? { selectionCooldownUntil: account.selectionCooldownUntil! } : {}),
     };
   });
+}
+
+const PROVIDER_LOGIN_ERROR_LIMIT = 500;
+
+/** Shorten an over-long sign-in error instead of refusing the inventory. A refusal drops every
+ * sign-in in the update, so the dashboard keeps the last accepted status (for example "Waiting for
+ * Claude to confirm") of an operation the runner already ended, and Cancel can no longer reach it. */
+function boundedProviderLoginError(error: string): string {
+  const characters = Array.from(error);
+  return characters.length <= PROVIDER_LOGIN_ERROR_LIMIT ? error
+    : `${characters.slice(0, PROVIDER_LOGIN_ERROR_LIMIT - 1).join("")}…`;
+}
+
+/** A stored setup is revalidated on read; anything unreadable is treated as not yet reported. */
+function antigravitySetupFromRow(value: string | null): RunnerView["antigravitySetup"] {
+  const parsed = parseJson<unknown>(value);
+  return validAntigravitySetupView(parsed) ? parsed : undefined;
 }
 
 function safeProviderLogins(value: RunnerView["providerLogins"]): ProviderLoginView[] {
@@ -510,7 +536,7 @@ function safeProviderLogins(value: RunnerView["providerLogins"]): ProviderLoginV
           /[\u0000-\u001f\u007f]/u.test(login.sessionId))) ||
         (login.userCode !== undefined && (typeof login.userCode !== "string" || login.userCode.length > 128 ||
           /[\u0000-\u001f\u007f]/u.test(login.userCode))) ||
-        (login.error !== undefined && (typeof login.error !== "string" || login.error.length > 500 ||
+        (login.error !== undefined && (typeof login.error !== "string" ||
           /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(login.error)))) {
       throw new Error("runner provider sign-in inventory is invalid");
     }
@@ -536,7 +562,7 @@ function safeProviderLogins(value: RunnerView["providerLogins"]): ProviderLoginV
       ...(login.verificationUrl === undefined ? {} : { verificationUrl: login.verificationUrl }),
       ...(login.userCode === undefined ? {} : { userCode: login.userCode }),
       ...(login.sessionId === undefined ? {} : { sessionId: login.sessionId }),
-      ...(login.error === undefined ? {} : { error: login.error }),
+      ...(login.error === undefined ? {} : { error: boundedProviderLoginError(login.error) }),
       ...providerLoginFailureCodeField(login),
     };
   });
@@ -556,7 +582,6 @@ function providerLoginFailureCodeField(login: ProviderLoginView): Pick<ProviderL
 const ARTIFACT_TABLE_SCHEMA = /* sql */ `
 CREATE TABLE IF NOT EXISTS artifacts (
   id              TEXT PRIMARY KEY,
-  run_id          TEXT,
   session_id      TEXT,
   kind            TEXT NOT NULL,
   name            TEXT NOT NULL,
@@ -569,13 +594,10 @@ CREATE TABLE IF NOT EXISTS artifacts (
   created_by_kind TEXT NOT NULL,
   created_by_id   TEXT,
   metadata        TEXT,
-  created_at      INTEGER NOT NULL,
-  CHECK (run_id IS NOT NULL OR session_id IS NOT NULL),
-  FOREIGN KEY (run_id) REFERENCES multi_agent_runs(id) ON DELETE CASCADE
+  created_at      INTEGER NOT NULL
 );
 `;
 const ARTIFACT_INDEX_SCHEMA = /* sql */ `
-CREATE INDEX IF NOT EXISTS idx_artifacts_run ON artifacts(run_id, created_at, id);
 CREATE INDEX IF NOT EXISTS idx_artifacts_session ON artifacts(session_id, created_at, id);
 `;
 const STEERING_OWNED_PROMPT_IMAGE_SCHEMA = /* sql */ `
@@ -616,14 +638,145 @@ BEGIN
   VALUES (OLD.blob_key, CAST(strftime('%s', 'now') AS INTEGER) * 1000);
 END;
 `;
-const WORKFLOW_ATTEMPT_ARTIFACT_COLUMNS = /* sql */ `(
-  attempt_id TEXT NOT NULL,
-  contract_name TEXT NOT NULL,
-  artifact_id TEXT NOT NULL,
-  PRIMARY KEY (attempt_id, contract_name),
-  FOREIGN KEY (attempt_id) REFERENCES workflow_attempts(attempt_id) ON DELETE CASCADE,
-  FOREIGN KEY (artifact_id) REFERENCES artifacts(id)
-)`;
+
+/** Retire the graph and its outbox atomically while retaining sessions and automation history. */
+function retireWorkflowEngine(db: DatabaseSync): void {
+  if (db.prepare("SELECT 1 FROM control_plane_metadata WHERE key='workflow_engine_retired'").get()) return;
+  const oldColumns = db.prepare("PRAGMA table_info(automation_executions)").all();
+  const now = Date.now();
+  const reason = "Workflow runs were removed.";
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    // Drop referencing tables before removing any artifacts or workflow instances.
+    db.exec(`
+      DROP TABLE IF EXISTS workflow_attempt_artifacts;
+      DROP TABLE IF EXISTS workflow_attempts;
+      DROP TABLE IF EXISTS workflow_node_states;
+      DROP TABLE IF EXISTS workflow_events;
+      DROP TABLE IF EXISTS workflow_event_prunes;
+      DROP TABLE IF EXISTS workflow_event_retention_policy;
+      DROP TABLE IF EXISTS workflow_event_retention_runs;
+      DELETE FROM control_plane_metadata WHERE key='workflow_event_environment_policy';
+    `);
+    // The run retirement migration preserves artifacts from both kinds of grouping.
+    db.exec(`
+      DROP TABLE IF EXISTS workflow_instances;
+      DROP TABLE IF EXISTS workflow_definitions;
+    `);
+    db.prepare(`
+      UPDATE automation_commands
+      SET state=CASE WHEN state IN ('staged','pending') AND last_sent_at IS NULL THEN 'rejected' ELSE 'uncertain' END,
+          revision=revision+1, last_error=?, updated_at=?, completed_at=?, next_attempt_at=NULL
+      WHERE state IN ('staged','pending','sent','accepted','started')
+        AND execution_id IN (SELECT execution_id FROM automation_executions WHERE action_kind='workflow_run')
+    `).run(reason, now, now);
+    db.prepare(`
+      UPDATE automation_executions SET status='failed', error=?, completed_at=?
+      WHERE action_kind='workflow_run' AND status IN ('dispatching','running')
+    `).run(reason, now);
+    db.exec(`
+      UPDATE automation_executions SET spec_json=NULL, delivery_plan_json=NULL WHERE action_kind='workflow_run';
+      UPDATE automation_trigger_invocations SET state='rejected'
+      WHERE state='pending' AND json_extract(spec_json, '$.action.kind')='workflow_run';
+      DELETE FROM automation_resolution_waits WHERE automation_id IN (
+        SELECT automation_id FROM automations WHERE json_extract(action_json, '$.kind')='workflow_run'
+      );
+    `);
+    db.prepare(`
+      UPDATE automations SET enabled=0, next_fire_at=NULL, revision=revision+1, updated_at=?,
+             action_json='{"kind":"retired","reason":"workflow_removed"}'
+      WHERE json_extract(action_json, '$.kind')='workflow_run'
+    `).run(now);
+    if (oldColumns.some((column) => column.name === "workflow_instance_id")) {
+      db.exec("ALTER TABLE automation_executions DROP COLUMN workflow_instance_id");
+    }
+    if (oldColumns.some((column) => column.name === "run_id")) {
+      db.exec("ALTER TABLE automation_executions DROP COLUMN run_id");
+    }
+    db.exec("INSERT INTO control_plane_metadata (key, value) VALUES ('workflow_engine_retired', '1')");
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
+
+const HISTORICAL_PROMPT_IMAGE = "CASE WHEN image.type='object' THEN image.value ELSE '{}' END";
+const HISTORICAL_PROMPT_IMAGE_ID = `json_extract(${HISTORICAL_PROMPT_IMAGE}, '$.artifactId')`;
+const HISTORICAL_PROMPT_IMAGE_MATCH = /* sql */ `
+  json_type(${HISTORICAL_PROMPT_IMAGE}, '$.artifactId')='text'
+  AND json_type(${HISTORICAL_PROMPT_IMAGE}, '$.mimeType')='text'
+  AND json_type(${HISTORICAL_PROMPT_IMAGE}, '$.sizeBytes')='integer'
+  AND json_type(${HISTORICAL_PROMPT_IMAGE}, '$.sha256')='text'
+  AND (SELECT COUNT(*) FROM json_each(${HISTORICAL_PROMPT_IMAGE}))=4
+  AND NOT EXISTS (
+    SELECT 1 FROM json_each(${HISTORICAL_PROMPT_IMAGE}) member
+     WHERE member.key NOT IN ('artifactId','mimeType','sizeBytes','sha256')
+  )
+  AND a.kind='screenshot' AND a.encoding='base64'
+  AND a.mime_type=json_extract(${HISTORICAL_PROMPT_IMAGE}, '$.mimeType')
+  AND a.size_bytes=json_extract(${HISTORICAL_PROMPT_IMAGE}, '$.sizeBytes')
+  AND a.sha256=json_extract(${HISTORICAL_PROMPT_IMAGE}, '$.sha256')
+`;
+
+/** Keep artifact bytes and associations while removing the legacy run foreign key. */
+function retireMultiAgentRuns(db: DatabaseSync, hasLegacyRunMembership: boolean): void {
+  const hasRunArtifacts = db.prepare("PRAGMA table_info(artifacts)").all().some((column) => column.name === "run_id");
+  const hasRunTable = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='multi_agent_runs'").get();
+  if (!hasLegacyRunMembership && !hasRunArtifacts && !hasRunTable) return;
+
+  // SQLite's table rebuild disables FK actions only around this transaction. Dropping the old
+  // table with them enabled would cascade into the preserved prompt-image and event references.
+  db.exec("PRAGMA foreign_keys = OFF");
+  try {
+    db.exec("BEGIN IMMEDIATE");
+    if (hasLegacyRunMembership && hasRunArtifacts) {
+      // Some historical prompt events predate the reference index. Derive their image links
+      // while the old tables can still prove that the artifact and event belong to the same run.
+      db.exec(`
+        INSERT OR IGNORE INTO session_event_artifacts (event_id, artifact_id)
+        SELECT e.id, a.id
+          FROM artifacts a
+          JOIN sessions session ON session.run_id=a.run_id
+          JOIN session_events e ON e.session_id=session.id AND e.kind='user_message'
+          JOIN json_each(CASE WHEN json_valid(e.payload) THEN e.payload ELSE '{}' END, '$.images') image
+            ON a.id=${HISTORICAL_PROMPT_IMAGE_ID}
+         WHERE a.run_id IS NOT NULL AND a.session_id IS NULL AND ${HISTORICAL_PROMPT_IMAGE_MATCH}
+      `);
+    }
+    if (hasRunArtifacts) {
+      const columns = "id, session_id, kind, name, mime_type, encoding, data, blob_key, size_bytes, sha256, " +
+        "created_by_kind, created_by_id, metadata, created_at";
+      db.exec(`
+        ${ARTIFACT_TABLE_SCHEMA.replace("IF NOT EXISTS artifacts", "artifacts_without_runs")}
+        INSERT INTO artifacts_without_runs (${columns}) SELECT ${columns} FROM artifacts;
+        DROP TABLE artifacts;
+        ALTER TABLE artifacts_without_runs RENAME TO artifacts;
+        ${ARTIFACT_INDEX_SCHEMA}
+        ${ARTIFACT_BLOB_SCHEMA}
+      `);
+    }
+    if (hasLegacyRunMembership) {
+      db.exec("DROP INDEX IF EXISTS idx_sessions_run; ALTER TABLE sessions DROP COLUMN run_id");
+    }
+    db.exec("DROP TABLE IF EXISTS multi_agent_run_members; DROP TABLE IF EXISTS multi_agent_runs");
+    for (const table of [
+      "artifacts", "session_event_artifacts", "session_steering_attempt_artifacts",
+      "steering_owned_prompt_image_artifacts", "prepared_prompt_image_artifacts",
+    ]) {
+      if (db.prepare(`PRAGMA foreign_key_check(${table})`).get()) {
+        throw new Error(`Invalid artifact reference in ${table} after retiring multi-agent runs`);
+      }
+    }
+    db.exec("COMMIT");
+  } catch (error) {
+    if (db.isTransaction) db.exec("ROLLBACK");
+    throw error;
+  } finally {
+    db.exec("PRAGMA foreign_keys = ON");
+  }
+}
+
 const STEERING_ATTEMPT_ARTIFACT_COLUMNS = /* sql */ `(
   request_id  TEXT NOT NULL,
   artifact_id TEXT NOT NULL,
@@ -662,6 +815,27 @@ export const TRANSCRIPT_SHARE_TERMINAL_RETENTION_PER_SESSION = 100;
 export const RUNNER_CREDENTIAL_REVOKED_HISTORY_LIMIT = 64;
 
 const SCHEMA = /* sql */ `
+CREATE TABLE IF NOT EXISTS temporary_branch_creations (
+  id TEXT PRIMARY KEY,
+  campaign_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  request_id TEXT NOT NULL,
+  repository TEXT NOT NULL,
+  branch TEXT NOT NULL,
+  head_sha TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  default_branch TEXT,
+  default_head_sha TEXT,
+  state TEXT NOT NULL CHECK(state IN ('pending', 'created', 'unproven', 'retired')),
+  UNIQUE(session_id, request_id)
+);
+CREATE INDEX IF NOT EXISTS temporary_branch_creations_member ON temporary_branch_creations(session_id, campaign_id);
+
+CREATE TABLE IF NOT EXISTS campaign_pauses (
+  campaign_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+  payload TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS control_plane_metadata (
   key   TEXT PRIMARY KEY,
   value TEXT NOT NULL
@@ -823,6 +997,8 @@ CREATE TABLE IF NOT EXISTS runner_agents (
   native_tui_accounting TEXT,
   default_provider_account_id TEXT,
   provider_account_readiness TEXT,
+  provider_readiness TEXT,
+  provider_command_home_write_separation TEXT,
   wsl_agent_control TEXT,
   acp TEXT,
   registry TEXT,
@@ -861,6 +1037,7 @@ CREATE TABLE IF NOT EXISTS sessions (
   provider_account_label TEXT,
   provider_account_automatically_selected INTEGER NOT NULL DEFAULT 0 CHECK (provider_account_automatically_selected IN (0, 1)),
   provider_account_switch_failure TEXT,
+  assistant_thread_health TEXT,
   location_switch TEXT,
   provider_profile_id TEXT,
   provider_home_refusal TEXT,
@@ -877,9 +1054,9 @@ CREATE TABLE IF NOT EXISTS sessions (
   worktree_recovery TEXT,
   queue_hold TEXT,
   capacity_wait TEXT,
+  initial_prompt_state TEXT CHECK (initial_prompt_state IN ('submitted','interrupted')),
   status         TEXT NOT NULL DEFAULT 'queued',
   board_column   TEXT,
-  run_id         TEXT,
   use_worktree   INTEGER NOT NULL DEFAULT 0,
   worktree_path  TEXT,
   worktrees      TEXT,
@@ -930,11 +1107,24 @@ CREATE TABLE IF NOT EXISTS sessions (
   runner_registration_snapshot_fingerprint TEXT,
   adopted        INTEGER NOT NULL DEFAULT 0,
   acp_session_context TEXT,
+  antigravity_full_control_root TEXT,
   CHECK (policy_resume_status IS NULL OR policy_resume_status='idle'),
   CHECK (parent_control IN ('off','questions','questions_and_approvals')),
   FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE SET NULL,
   FOREIGN KEY (project_location_id) REFERENCES project_locations(id) ON DELETE SET NULL
 );
+
+CREATE TABLE IF NOT EXISTS campaign_owner_returns (
+  occurrence_id TEXT PRIMARY KEY,
+  controller_id TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  targets TEXT NOT NULL,
+  keeps TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  by_user_id TEXT NOT NULL,
+  returned_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS campaign_owner_returns_controller ON campaign_owner_returns(controller_id);
 
 CREATE TABLE IF NOT EXISTS workflow_decisions (
   request_id            TEXT NOT NULL,
@@ -952,6 +1142,7 @@ CREATE TABLE IF NOT EXISTS workflow_decisions (
   evidence_reviewed     TEXT,
   delegated_video_evidence TEXT,
   delegated_image_review TEXT,
+  assistant_delegation   TEXT,
   rationale_digest      TEXT,
   human_fallback        TEXT,
   authority_evaluation  TEXT,
@@ -989,6 +1180,16 @@ CREATE INDEX IF NOT EXISTS idx_workflow_decisions_resource
   ON workflow_decisions(session_id, category, resource_key, created_at);
 CREATE INDEX IF NOT EXISTS idx_workflow_decisions_automation_expiry
   ON workflow_decisions(category, status) WHERE category='automation_creation' AND status IN ('pending','approved');
+CREATE INDEX IF NOT EXISTS idx_workflow_decisions_campaign_recovery
+  ON workflow_decisions(status, created_at) WHERE category='campaign_recovery';
+-- A lifecycle revocation keeps a bounded, read-only forge observation alive after the child ends.
+CREATE TABLE IF NOT EXISTS workflow_merge_settlement_checks (
+  occurrence_id TEXT PRIMARY KEY REFERENCES workflow_decisions(occurrence_id) ON DELETE CASCADE,
+  next_check_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_workflow_merge_settlement_due ON workflow_merge_settlement_checks(next_check_at);
+CREATE INDEX IF NOT EXISTS idx_workflow_merge_settlement_expiry ON workflow_merge_settlement_checks(expires_at);
 -- Durable post-commit work: lifecycle callbacks can send prompts and open their own transactions.
 CREATE TABLE IF NOT EXISTS automation_expiration_effects (
   occurrence_id TEXT PRIMARY KEY,
@@ -1028,7 +1229,7 @@ CREATE TABLE IF NOT EXISTS workflow_decision_action_receipts (
   FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
 );
 
--- One row per evidence item actually delivered to the reviewing Orchestrator. Identifiers and
+-- One row per evidence item delivered to a reviewer. Identifiers and
 -- digests only: evidence bytes and storage credentials never reach this table. A redelivery
 -- replaces the row, so a receipt id observed earlier cannot be replayed.
 CREATE TABLE IF NOT EXISTS ui_evidence_review_receipts (
@@ -1042,6 +1243,7 @@ CREATE TABLE IF NOT EXISTS ui_evidence_review_receipts (
   sha256              TEXT NOT NULL,
   delivered_at        INTEGER NOT NULL,
   delivery_order      INTEGER,
+  assistant_binding   TEXT,
   video_source_artifact_id TEXT,
   video_source_sha256 TEXT,
   video_manifest_sha256 TEXT,
@@ -1123,7 +1325,7 @@ CREATE TABLE IF NOT EXISTS orchestrator_campaign_events (
   campaign_session_id TEXT NOT NULL,
   kind                TEXT NOT NULL CHECK (kind IN
                        ('request_actionable','request_resolved','child_ready','human_blockers_cleared',
-                        'child_blocked','campaign_idle')),
+                        'child_blocked','campaign_idle','pull_request_stalled')),
   subject_session_id  TEXT,
   occurrence_id       TEXT,
   subject_status      TEXT,
@@ -1685,6 +1887,9 @@ CREATE TABLE IF NOT EXISTS session_events (
 CREATE INDEX IF NOT EXISTS idx_session_events_session ON session_events(session_id, seq);
 CREATE INDEX IF NOT EXISTS idx_session_events_user_message ON session_events(session_id, seq)
   WHERE kind='user_message';
+CREATE INDEX IF NOT EXISTS idx_session_events_assistant_reply ON session_events(session_id, seq)
+  WHERE kind='agent_message' AND json_extract(payload, '$.final') = 1
+    AND json_extract(payload, '$.parentToolUseId') IS NULL;
 CREATE INDEX IF NOT EXISTS idx_session_events_turn_start ON session_events(session_id, seq)
   WHERE kind='user_message' AND COALESCE(json_extract(payload, '$.deliveryIntent'), '')!='steer'
     AND json_type(payload, '$.commandInvocation') IS NULL;
@@ -1845,217 +2050,7 @@ CREATE TABLE IF NOT EXISTS question_policy_answers (
 -- Reconcile/hydrate/delete paths filter sessions by owner constantly; without this every
 -- runner reconnect pays O(sessions) scans per lookup.
 CREATE INDEX IF NOT EXISTS idx_sessions_runner ON sessions(runner_id);
--- Run detail filters members by run id (partial: most sessions have none).
-CREATE INDEX IF NOT EXISTS idx_sessions_run ON sessions(run_id) WHERE run_id IS NOT NULL;
-CREATE TABLE IF NOT EXISTS multi_agent_runs (
-  id           TEXT PRIMARY KEY,
-  title        TEXT NOT NULL DEFAULT '',
-  prompt       TEXT NOT NULL DEFAULT '',
-  workspace_id TEXT,
-  runner_id    TEXT,
-  created_at   INTEGER NOT NULL,
-  updated_at   INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS multi_agent_run_members (
-  run_id     TEXT NOT NULL,
-  session_id TEXT NOT NULL,
-  agent_id   TEXT,
-  PRIMARY KEY (run_id, session_id),
-  FOREIGN KEY (run_id) REFERENCES multi_agent_runs(id) ON DELETE CASCADE
-);
-
-CREATE TABLE IF NOT EXISTS pods (
-  id         TEXT PRIMARY KEY,
-  title      TEXT NOT NULL,
-  objective  TEXT NOT NULL DEFAULT '',
-  status     TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'closed')),
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS pod_members (
-  pod_id               TEXT NOT NULL,
-  session_id           TEXT NOT NULL,
-  joined_at            INTEGER NOT NULL,
-  role                 TEXT NOT NULL DEFAULT 'worker' CHECK (role IN ('lead', 'worker', 'reviewer')),
-  context_token_budget INTEGER,
-  last_context_seq     INTEGER NOT NULL DEFAULT 0,
-  PRIMARY KEY (pod_id, session_id),
-  FOREIGN KEY (pod_id) REFERENCES pods(id) ON DELETE CASCADE,
-  FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
-);
-CREATE INDEX IF NOT EXISTS idx_pod_members_pod ON pod_members(pod_id, joined_at, session_id);
-
-CREATE TABLE IF NOT EXISTS pod_orchestration (
-  pod_id                 TEXT PRIMARY KEY,
-  mode                   TEXT NOT NULL DEFAULT 'manual' CHECK (mode IN ('manual', 'round_robin', 'lead_driven', 'event_triggered')),
-  context_token_budget   INTEGER NOT NULL DEFAULT 4096,
-  summary_token_budget   INTEGER NOT NULL DEFAULT 512,
-  max_turns              INTEGER NOT NULL DEFAULT 12,
-  max_repeated_outputs   INTEGER NOT NULL DEFAULT 2,
-  status                 TEXT NOT NULL DEFAULT 'idle' CHECK (status IN ('idle', 'running', 'paused', 'stopped')),
-  run_id                 TEXT,
-  turns_used             INTEGER NOT NULL DEFAULT 0,
-  current_session_id     TEXT,
-  last_session_id        TEXT,
-  stop_reason            TEXT,
-  started_at             INTEGER,
-  updated_at             INTEGER NOT NULL,
-  FOREIGN KEY (pod_id) REFERENCES pods(id) ON DELETE CASCADE
-);
-
-CREATE TABLE IF NOT EXISTS pod_orchestration_steps (
-  step_id              TEXT PRIMARY KEY,
-  pod_id               TEXT NOT NULL,
-  run_id               TEXT NOT NULL,
-  turn                 INTEGER NOT NULL,
-  target_session_id    TEXT NOT NULL,
-  trigger_session_id   TEXT,
-  selected_entry_ids   TEXT NOT NULL,
-  summarized_from_seq  INTEGER,
-  summarized_to_seq    INTEGER,
-  estimated_tokens     INTEGER NOT NULL,
-  output_entry_id      TEXT,
-  output_hash          TEXT,
-  status               TEXT NOT NULL CHECK (status IN ('dispatching', 'running', 'settled', 'failed')),
-  error                TEXT,
-  created_at           INTEGER NOT NULL,
-  settled_at           INTEGER,
-  UNIQUE (pod_id, run_id, turn),
-  FOREIGN KEY (pod_id) REFERENCES pods(id) ON DELETE CASCADE
-);
-CREATE INDEX IF NOT EXISTS idx_pod_orchestration_steps_run
-  ON pod_orchestration_steps(pod_id, run_id, turn DESC);
-
-CREATE TABLE IF NOT EXISTS pod_reconciliations (
-  reconciliation_id TEXT PRIMARY KEY,
-  pod_id             TEXT NOT NULL,
-  source_session_id  TEXT NOT NULL,
-  target_session_id  TEXT NOT NULL,
-  actor_id           TEXT NOT NULL,
-  status             TEXT NOT NULL CHECK (status IN ('running', 'applied', 'already_applied', 'conflicted', 'failed')),
-  source_head        TEXT,
-  target_head        TEXT,
-  merge_base         TEXT,
-  result_head        TEXT,
-  conflict_paths     TEXT,
-  error              TEXT,
-  created_at         INTEGER NOT NULL,
-  completed_at       INTEGER,
-  FOREIGN KEY (pod_id) REFERENCES pods(id) ON DELETE CASCADE
-);
-CREATE INDEX IF NOT EXISTS idx_pod_reconciliations_pod
-  ON pod_reconciliations(pod_id, created_at DESC, reconciliation_id DESC);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_pod_reconciliations_running
-  ON pod_reconciliations(pod_id) WHERE status='running';
-
-CREATE TABLE IF NOT EXISTS pod_context_entries (
-  id              TEXT PRIMARY KEY,
-  pod_id          TEXT NOT NULL,
-  seq             INTEGER NOT NULL,
-  ts              INTEGER NOT NULL,
-  source_kind     TEXT NOT NULL CHECK (source_kind IN ('human', 'session')),
-  source          TEXT NOT NULL,
-  source_session_id TEXT,
-  source_from_seq INTEGER,
-  source_to_seq   INTEGER,
-  content         TEXT NOT NULL,
-  UNIQUE (pod_id, seq),
-  FOREIGN KEY (pod_id) REFERENCES pods(id) ON DELETE CASCADE
-);
-CREATE INDEX IF NOT EXISTS idx_pod_context_entries_pod ON pod_context_entries(pod_id, seq DESC);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_pod_context_member_output
-  ON pod_context_entries(pod_id, source_session_id, source_from_seq, source_to_seq)
-  WHERE source_kind='session';
-
 ${ARTIFACT_TABLE_SCHEMA}
-
-CREATE TABLE IF NOT EXISTS workflow_definitions (
-  workflow_id TEXT NOT NULL,
-  version     INTEGER NOT NULL,
-  name        TEXT NOT NULL,
-  description TEXT,
-  max_transitions INTEGER NOT NULL,
-  graph       TEXT NOT NULL,
-  source      TEXT NOT NULL,
-  created_by_kind TEXT NOT NULL,
-  created_by_id TEXT,
-  created_at  INTEGER NOT NULL,
-  PRIMARY KEY (workflow_id, version)
-);
-CREATE INDEX IF NOT EXISTS idx_workflow_definitions_created
-  ON workflow_definitions(created_at DESC, workflow_id, version);
-
-CREATE TABLE IF NOT EXISTS workflow_instances (
-  instance_id TEXT PRIMARY KEY,
-  workflow_id TEXT NOT NULL,
-  workflow_version INTEGER NOT NULL,
-  run_id TEXT NOT NULL,
-  status TEXT NOT NULL,
-  transition_count INTEGER NOT NULL DEFAULT 0,
-  created_by_kind TEXT NOT NULL,
-  created_by_id TEXT,
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL,
-  completed_at INTEGER,
-  FOREIGN KEY (workflow_id, workflow_version) REFERENCES workflow_definitions(workflow_id, version),
-  FOREIGN KEY (run_id) REFERENCES multi_agent_runs(id) ON DELETE CASCADE
-);
-CREATE INDEX IF NOT EXISTS idx_workflow_instances_run ON workflow_instances(run_id, created_at, instance_id);
-CREATE INDEX IF NOT EXISTS idx_workflow_instances_workflow ON workflow_instances(workflow_id, workflow_version, created_at);
-
-CREATE TABLE IF NOT EXISTS workflow_node_states (
-  instance_id TEXT NOT NULL,
-  node_id TEXT NOT NULL,
-  status TEXT NOT NULL,
-  attempt_count INTEGER NOT NULL DEFAULT 0,
-  session_id TEXT,
-  started_at INTEGER,
-  completed_at INTEGER,
-  error TEXT,
-  ready_at INTEGER,
-  outcome TEXT,
-  PRIMARY KEY (instance_id, node_id),
-  FOREIGN KEY (instance_id) REFERENCES workflow_instances(instance_id) ON DELETE CASCADE
-);
-
-CREATE TABLE IF NOT EXISTS workflow_attempts (
-  attempt_id TEXT PRIMARY KEY,
-  instance_id TEXT NOT NULL,
-  node_id TEXT NOT NULL,
-  attempt INTEGER NOT NULL,
-  status TEXT NOT NULL,
-  dispatch_key TEXT NOT NULL UNIQUE,
-  session_id TEXT,
-  started_at INTEGER NOT NULL,
-  deadline_at INTEGER NOT NULL,
-  completed_at INTEGER,
-  error TEXT,
-  UNIQUE (instance_id, node_id, attempt),
-  FOREIGN KEY (instance_id, node_id) REFERENCES workflow_node_states(instance_id, node_id) ON DELETE CASCADE
-);
-CREATE INDEX IF NOT EXISTS idx_workflow_attempts_instance ON workflow_attempts(instance_id, started_at, attempt_id);
-
-CREATE TABLE IF NOT EXISTS workflow_attempt_artifacts ${WORKFLOW_ATTEMPT_ARTIFACT_COLUMNS};
-
-CREATE TABLE IF NOT EXISTS workflow_events (
-  event_id INTEGER PRIMARY KEY AUTOINCREMENT,
-  instance_id TEXT NOT NULL,
-  seq INTEGER NOT NULL,
-  kind TEXT NOT NULL,
-  node_id TEXT,
-  attempt_id TEXT,
-  actor_kind TEXT NOT NULL,
-  actor_id TEXT,
-  detail TEXT,
-  created_at INTEGER NOT NULL,
-  UNIQUE (instance_id, seq),
-  FOREIGN KEY (instance_id) REFERENCES workflow_instances(instance_id) ON DELETE CASCADE
-);
-CREATE INDEX IF NOT EXISTS idx_workflow_events_instance ON workflow_events(instance_id, seq);
-
-${WORKFLOW_EVENT_RETENTION_SCHEMA}
 
 -- Durable schedules are soft-deleted so actor-attributed audit and execution history survives.
 -- Action/config JSON is secret-free and validated at the service boundary before insertion.
@@ -2099,8 +2094,6 @@ CREATE TABLE IF NOT EXISTS automation_executions (
   actor_id           TEXT,
   runner_id          TEXT,
   session_id         TEXT,
-  run_id             TEXT,
-  workflow_instance_id TEXT,
   error              TEXT,
   created_at         INTEGER NOT NULL,
   started_at         INTEGER,
@@ -2202,6 +2195,8 @@ CREATE TABLE IF NOT EXISTS automation_triggers (
   delivery_policy_json TEXT,
   created_by_kind  TEXT NOT NULL,
   created_by_id    TEXT,
+  issuer_kind      TEXT,
+  issuer_id        TEXT,
   created_at       INTEGER NOT NULL,
   updated_at       INTEGER NOT NULL,
   deleted_at       INTEGER,
@@ -2221,6 +2216,9 @@ CREATE TABLE IF NOT EXISTS automation_trigger_invocations (
   spec_json     TEXT NOT NULL,
   delivery_metadata_json TEXT,
   accepted_parameters_json TEXT,
+  trigger_generation INTEGER,
+  trigger_issuer_kind TEXT,
+  trigger_issuer_id TEXT,
   state         TEXT NOT NULL CHECK (state IN ('pending','dispatched','skipped','expired','rejected')),
   execution_id  TEXT,
   received_at   INTEGER NOT NULL,
@@ -2234,6 +2232,8 @@ CREATE INDEX IF NOT EXISTS idx_automation_trigger_invocations_pending
   ON automation_trigger_invocations(received_at, invocation_id) WHERE state='pending';
 CREATE INDEX IF NOT EXISTS idx_automation_trigger_invocations_trigger
   ON automation_trigger_invocations(trigger_id, received_at DESC, invocation_id DESC);
+CREATE INDEX IF NOT EXISTS idx_automation_trigger_invocations_execution
+  ON automation_trigger_invocations(execution_id);
 
 -- Accepted trigger parameters become durable session provenance before a created session is
 -- observable. They are already policy-validated strings; raw signed bodies and rendered prompts
@@ -2380,6 +2380,7 @@ CREATE TABLE IF NOT EXISTS boxes (
   last_error       TEXT,
   auto_reconnect   INTEGER NOT NULL DEFAULT 1,
   deployed_version TEXT,
+  harness_readiness TEXT,
   triple           TEXT,
   runner_data_dir  TEXT,
   legacy_adoption_epoch TEXT,
@@ -3141,6 +3142,7 @@ CREATE TABLE IF NOT EXISTS human_campaign_launches (
   session_id TEXT NOT NULL UNIQUE,
   dispatch_state TEXT NOT NULL CHECK (dispatch_state IN ('committed','uncertain','sent','unsent')),
   created_at INTEGER NOT NULL,
+  custom_budget INTEGER CHECK (custom_budget IN (0,1)),
   PRIMARY KEY (user_id, request_id)
 );
 
@@ -3166,7 +3168,7 @@ CREATE TABLE IF NOT EXISTS subscription_usage_snapshots (
   runner_id           TEXT NOT NULL,
   source_id           TEXT NOT NULL,
   agent_id            TEXT NOT NULL,
-  provider            TEXT NOT NULL CHECK (provider IN ('codex', 'claude')),
+  provider            TEXT NOT NULL CHECK (provider IN ('codex', 'claude', 'antigravity')),
   provider_account_id TEXT,
   snapshot             TEXT NOT NULL,
   fetched_at           INTEGER NOT NULL,
@@ -3458,6 +3460,7 @@ interface RunnerRow {
   capacity_status: string | null;
   provider_accounts: string | null;
   provider_logins: string | null;
+  antigravity_setup: string | null;
 }
 
 interface RunnerCredentialRow {
@@ -3491,6 +3494,7 @@ interface SessionRow {
   provider_account_selection?: string | null;
   provider_account_automatically_selected: number;
   provider_account_switch_failure: string | null;
+  assistant_thread_health: string | null;
   location_switch?: string | null;
   provider_profile_id: string | null;
   provider_home_refusal: string | null;
@@ -3509,7 +3513,6 @@ interface SessionRow {
   capacity_wait: string | null;
   status: string;
   board_column: string | null;
-  run_id: string | null;
   use_worktree: number;
   worktree_path: string | null;
   worktrees: string | null;
@@ -3529,6 +3532,8 @@ interface SessionRow {
   parent_control_policy_revision: number;
   orchestrator_policy: string | null;
   session_role: string | null;
+  /** Set only on an Assistant thread's backing session (#4663); its effective role is `assistant`. */
+  assistant_thread_id?: string | null;
   driver: string;
   model: string | null;
   resolved_model: string | null;
@@ -3621,7 +3626,7 @@ function campaignAuthorityFromRows(
   controllerProtocol: number | null | undefined = protocol,
   peerContractForSession?: (id: string) => unknown,
   /** #4119: resolves a requester away from the controller's place to its boundary repository. */
-  locations?: Parameters<typeof campaignBoundaryRepositoryAt>[0],
+  locations?: Parameters<typeof campaignBoundaryRepositoryAt>[0] & Pick<ControlPlaneDb, "campaignAntigravityRequester">,
 ) {
   const policy = orchestratorCampaignPolicyFromJson(controller.orchestrator_policy) ?? undefined;
   const control = policy?.control;
@@ -3635,7 +3640,9 @@ function campaignAuthorityFromRows(
   };
   const placed = locations && control?.mode === "full_control"
     ? { ...requester, boundaryRepository: campaignBoundaryRepositoryAt(locations, { ...view, projectId: controller.project_id }, requester) } : requester;
-  return evaluateCampaignAuthority(view, placed, protocol, request, undefined, controllerProtocol, peerContracts);
+  return evaluateCampaignAuthority(view, { ...placed,
+    antigravityFullControlChild: placed.driver === "acp" && locations?.campaignAntigravityRequester(placed.id, view.id),
+  }, protocol, request, undefined, controllerProtocol, peerContracts);
 }
 
 /** The content-free identity under which a campaign publishes one pending request. A typed workflow
@@ -3664,7 +3671,7 @@ function campaignLeftoverDigest(status: "stuck" | "complete_needs_cleanup", stuc
     ...cleanup.map((item) => item.kind === "merged_branch"
       ? `branch:${item.repository.toLowerCase()}#${item.pullRequest}:${item.state}:${item.branch ?? ""}:${item.action.kind}`
       : item.kind === "worktree" ? `worktree:${item.sessionId}:${item.path}:${item.status}`
-      : `handoff:${item.workItemId}`),
+      : item.kind === "image_reviewer" ? `reviewer:${item.sessionId}` : `handoff:${item.workItemId}`),
     ...recoveryIds.map((id) => `recovery:${id}`),
   ].sort();
   return createHash("sha256").update(JSON.stringify([status, keys])).digest("hex");
@@ -3680,7 +3687,7 @@ function addCampaignRequestSummary(
   repositoryRoot?: string,
   currentRequest?: (pending: PendingApproval) => PendingApproval,
   peerContractForSession?: (id: string) => unknown,
-  locations?: Parameters<typeof campaignBoundaryRepositoryAt>[0],
+  locations?: Parameters<typeof campaignAuthorityFromRows>[6],
 ): void {
   if (request.type === "typed") {
     if (request.authority !== "human" && request.authority !== "orchestrator") return;
@@ -3967,7 +3974,8 @@ export type CampaignContinuationEventKind =
   | "child_blocked"
   /** The server's one repair of an idle campaign's leftovers wakes the root (#4146): `occurrenceId`
    * is the digest of the leftovers, so each distinct set wakes it at most once. */
-  | "campaign_idle";
+  | "campaign_idle"
+  | "pull_request_stalled";
 
 /**
  * How the prompt that resumes a child after its workflow decision resolves is progressing (#1650).
@@ -4329,100 +4337,18 @@ interface ReviewFindingRow {
   anchor_text: string | null;
 }
 
-interface RunRow {
+interface ArtifactRow {
   id: string;
-  title: string;
-  prompt: string;
-  workspace_id: string | null;
-  runner_id: string | null;
-  created_at: number;
-  updated_at: number;
-}
-
-interface PodRow {
-  id: string;
-  title: string;
-  objective: string;
-  status: PodView["status"];
-  created_at: number;
-  updated_at: number;
-}
-
-interface PodContextEntryRow {
-  id: string;
-  pod_id: string;
-  seq: number;
-  ts: number;
-  source: string;
-  content: string;
-}
-
-interface PodOrchestrationRow {
-  pod_id: string;
-  mode: PodOrchestrationPolicy["mode"];
-  context_token_budget: number;
-  summary_token_budget: number;
-  max_turns: number;
-  max_repeated_outputs: number;
-  status: PodOrchestrationView["state"]["status"];
-  run_id: string | null;
-  turns_used: number;
-  current_session_id: string | null;
-  last_session_id: string | null;
-  stop_reason: string | null;
-  started_at: number | null;
-  updated_at: number;
-}
-
-interface PodOrchestrationStepRow {
-  step_id: string;
-  pod_id: string;
-  run_id: string;
-  turn: number;
-  target_session_id: string;
-  trigger_session_id: string | null;
-  selected_entry_ids: string;
-  summarized_from_seq: number | null;
-  summarized_to_seq: number | null;
-  estimated_tokens: number;
-  output_entry_id: string | null;
-  output_hash: string | null;
-  status: PodOrchestrationStep["status"];
-  error: string | null;
-  created_at: number;
-  settled_at: number | null;
-}
-
-interface PodReconciliationRow {
-  reconciliation_id: string;
-  pod_id: string;
-  source_session_id: string;
-  target_session_id: string;
-  actor_id: string;
-  status: PodReconciliation["status"];
-  source_head: string | null;
-  target_head: string | null;
-  merge_base: string | null;
-  result_head: string | null;
-  conflict_paths: string | null;
-  error: string | null;
-  created_at: number;
-  completed_at: number | null;
-}
-
-interface WorkflowArtifactRow {
-  id: string;
-  run_id: string | null;
   session_id: string | null;
-  kind: WorkflowArtifact["kind"];
+  kind: Artifact["kind"];
   name: string;
   mime_type: string;
-  encoding: WorkflowArtifact["encoding"];
+  encoding: Artifact["encoding"];
   data?: string;
   blob_key?: string | null;
   size_bytes: number;
   sha256: string;
-  created_by_kind: WorkflowArtifact["createdBy"]["kind"];
+  created_by_kind: Artifact["createdBy"]["kind"];
   created_by_id: string | null;
   metadata: string | null;
   created_at: number;
@@ -4437,64 +4363,32 @@ export class SessionArtifactQuotaError extends Error {
 }
 const MAX_WORKFLOW_ARTIFACT_INLINE_BYTES = 11 * 1024 * 1024;
 
-function workflowArtifactBytes(input: {
-  encoding: WorkflowArtifact["encoding"];
+function artifactBytes(input: {
+  encoding: Artifact["encoding"];
   data: string;
   sizeBytes: number;
   sha256: string;
 }): Buffer {
   if (!Number.isSafeInteger(input.sizeBytes) || input.sizeBytes < 0 || input.sizeBytes > MAX_WORKFLOW_ARTIFACT_BLOB_BYTES) {
-    throw new Error("workflow artifact size is invalid");
+    throw new Error("artifact size is invalid");
   }
   assertArtifactBlobKey(input.sha256);
   let bytes: Buffer;
   if (input.encoding === "base64") {
     if (input.data.length % 4 !== 0 || /[^A-Za-z0-9+/=]/u.test(input.data)) {
-      throw new Error("workflow artifact base64 is not canonical");
+      throw new Error("artifact base64 is not canonical");
     }
     bytes = Buffer.from(input.data, "base64");
-    if (bytes.toString("base64") !== input.data) throw new Error("workflow artifact base64 is not canonical");
+    if (bytes.toString("base64") !== input.data) throw new Error("artifact base64 is not canonical");
   } else if (input.encoding === "utf8" || input.encoding === "json") {
     bytes = Buffer.from(input.data, "utf8");
   } else {
-    throw new Error("workflow artifact encoding is invalid");
+    throw new Error("artifact encoding is invalid");
   }
   if (bytes.byteLength !== input.sizeBytes || artifactBlobSha256(bytes) !== input.sha256) {
-    throw new Error("workflow artifact bytes do not match metadata");
+    throw new Error("artifact bytes do not match metadata");
   }
   return bytes;
-}
-
-interface WorkflowDefinitionRow {
-  workflow_id: string; version: number; name: string; description: string | null;
-  max_transitions: number; graph: string; source: WorkflowDefinition["source"];
-  created_by_kind: WorkflowDefinition["createdBy"]["kind"]; created_by_id: string | null; created_at: number;
-}
-
-interface WorkflowInstanceRow {
-  instance_id: string; workflow_id: string; workflow_version: number; run_id: string;
-  status: WorkflowInstanceStatus; transition_count: number;
-  created_by_kind: WorkflowInstanceView["createdBy"]["kind"]; created_by_id: string | null;
-  created_at: number; updated_at: number; completed_at: number | null;
-}
-
-interface WorkflowNodeStateRow {
-  node_id: string; status: WorkflowNodeState["status"]; attempt_count: number; session_id: string | null;
-  started_at: number | null; completed_at: number | null; error: string | null;
-  ready_at: number | null; outcome: WorkflowNodeState["outcome"] | null;
-}
-
-interface WorkflowAttemptRow {
-  attempt_id: string; instance_id: string; node_id: string; attempt: number;
-  status: WorkflowAttemptView["status"]; dispatch_key: string; session_id: string | null;
-  started_at: number; deadline_at: number; completed_at: number | null; error: string | null;
-}
-
-interface WorkflowEventRow {
-  event_id: number; instance_id: string; seq: number; kind: WorkflowEventView["kind"];
-  node_id: string | null; attempt_id: string | null;
-  actor_kind: WorkflowEventView["actor"]["kind"]; actor_id: string | null;
-  detail: string | null; created_at: number;
 }
 
 interface AutomationRow {
@@ -4510,9 +4404,9 @@ interface AutomationExecutionRow {
   automation_revision: number; spec_json: string | null; delivery_mode: string; delivery_plan_json: string | null;
   trigger_delivery_json: string | null;
   governance_pause_json: string | null;
-  action_kind: AutomationExecution["actionKind"]; status: AutomationExecutionStatus;
+  action_kind: AutomationAction["kind"] | "workflow_run"; status: AutomationExecutionStatus;
   actor_kind: AutomationExecution["actor"]["kind"]; actor_id: string | null; runner_id: string | null;
-  session_id: string | null; run_id: string | null; workflow_instance_id: string | null; error: string | null;
+  session_id: string | null; error: string | null;
   created_at: number; started_at: number | null; completed_at: number | null;
 }
 
@@ -4537,6 +4431,7 @@ interface AutomationTriggerRow {
   generation: number; invocation_count: number; last_invoked_at: number | null;
   delivery_policy_json: string | null;
   created_by_kind: GovernanceActor["kind"]; created_by_id: string | null;
+  issuer_kind?: GovernanceActor["kind"] | null; issuer_id?: string | null;
   created_at: number; updated_at: number; deleted_at: number | null;
 }
 
@@ -4544,6 +4439,7 @@ interface AutomationTriggerInvocationRow {
   invocation_id: string; trigger_id: string; automation_id: string; event_id: string; body_sha256: string;
   sender_hash: string | null; automation_revision: number; spec_json: string; delivery_metadata_json: string | null;
   accepted_parameters_json: string | null;
+  trigger_generation: number | null; trigger_issuer_kind: GovernanceActor["kind"] | null; trigger_issuer_id: string | null;
   state: AutomationTriggerInvocationState; execution_id: string | null; received_at: number; updated_at: number;
 }
 
@@ -4554,7 +4450,8 @@ interface AutomationSessionOriginRow {
 
 interface OutboundEventSubscriptionRow {
   subscription_id: string; callback_url: string; secret_key: string; generation: number;
-  scope_kind: "project" | "automation"; project_id: string | null; automation_id: string | null;
+  scope_kind: "project" | "automation" | "assistant"; project_id: string | null; automation_id: string | null;
+  assistant_connection_id: string | null; private_addresses_json: string | null;
   event_kinds_json: string; include_session_name: number; include_question_title: number;
   state: OutboundEventSubscriptionState; pause_reason: string | null; consecutive_failures: number;
   created_by_kind: GovernanceActor["kind"]; created_by_id: string | null;
@@ -4579,6 +4476,7 @@ interface BoxRow {
   last_error: string | null;
   auto_reconnect: number;
   deployed_version: string | null;
+  harness_readiness: string | null;
   triple: string | null;
   runner_data_dir: string | null;
   legacy_adoption_epoch: string | null;
@@ -4975,8 +4873,13 @@ export class HourlyUsageUnavailableError extends RangeError {
 }
 
 export interface NewSessionInput {
+  /** A direct launch includes an initial message. Retain only its presence, never its content. */
+  initialPromptSubmitted?: boolean;
+  /** Server-validated origin reserved alongside the Assistant command receipt. */
+  assistantWorkOrigin?: {connectionId: string; commandId: string};
   /** Server-owned campaign fields and the actual implementing harness, captured atomically. */
   reviewPolicyCapture?: ReviewPolicyCapture;
+  antigravityFullControlRoot?: string;
   /** Authenticated launching user for personal review settings, including shared Projects. */
   reviewSettingsUserId?: string;
   /** The authenticated human launching this session (#3840), never from request JSON. A child or
@@ -5007,7 +4910,6 @@ export interface NewSessionInput {
   executionHandoffRequest?: ExecutionHandoffRequest;
   /** Internal auxiliary sessions may be hidden from ordinary lists at first publication. */
   archived?: boolean;
-  runId?: string | null;
   driver: AgentDriverKind;
   config: SessionConfig;
   /** Explicit human-owned descendant request delegation. */
@@ -5016,6 +4918,10 @@ export interface NewSessionInput {
   orchestratorPolicy?: OrchestratorCampaignPolicy;
   /** Fixed session role. Omitted callers derive it from the coupled preset or campaign policy. */
   role?: SessionRole;
+  /** Required with role `assistant`: the thread this session backs (#4663). */
+  assistantThreadId?: string;
+  /** The Assistant thread whose assistant launched this session, counted against its limit. */
+  assistantThreadLaunch?: string;
   /** Ad-hoc browsed directory (when workspaceId is null); lets restart re-launch from it. */
   workspacePath?: string | null;
   acpSessionContext?: AcpSessionContextConfig;
@@ -5136,6 +5042,8 @@ export interface ClaimedOutboundEventDelivery {
   callbackUrl: string;
   secret: string;
   payloadJson: string;
+  assistantConnectionId?: string;
+  privateAddresses?: string[];
   attempt: number;
   leaseId: string;
 }
@@ -5308,8 +5216,6 @@ export interface StageAutomationDeliveryPlanInput {
   executionId: string;
   runnerId: string;
   sessionId?: string;
-  runId?: string;
-  workflowInstanceId?: string;
   planJson: string;
   commands: Array<{
     commandId: string;
@@ -5494,6 +5400,22 @@ type ConfirmedSessionNamingHarnessTargetWrite = SessionNamingHarnessTargetWrite 
 // subtracts a deleted child's last charge, so deleting history cannot replenish an allowance, and a
 // restart re-reserves the child's unspent limits.
 const TERMINAL_STATUS_SQL = "('completed','failed','stopped')";
+
+/** Whether the ledger attempt `assignment`, opened at or after a child's report, still supersedes
+ * that report (#4684). An open attempt does: work is pending for the child. An ended attempt
+ * stops superseding it only while the child's history has not moved since the attempt opened: it
+ * ended in its start epoch, and the session's seq high water (the highest seq it ever held, which
+ * pruning records in history_prune_through_seq) is still the attempt's start seq. That covers an
+ * attempt a delivery record closed at once. Any later event of any kind supersedes again, during
+ * the attempt or after it, because work reaches a child in more forms than a user message (a
+ * recovered question answer, a runner continuation) and can land after the attempt closed. The
+ * high water never falls, so archived-history pruning cannot make a superseded report count again
+ * (#1729). Keep it in step with sessionSeqHighWater. */
+const CAMPAIGN_ATTEMPT_SUPERSEDES_REPORT_SQL = `(assignment.ended_at IS NULL OR assignment.end_seq IS NULL
+  OR assignment.end_event_epoch IS NOT assignment.start_event_epoch
+  OR MAX(COALESCE((SELECT MAX(moved.seq) FROM session_events moved WHERE moved.session_id=assignment.session_id), 0),
+    COALESCE((SELECT pruned.history_prune_through_seq FROM sessions pruned WHERE pruned.id=assignment.session_id), 0))
+    IS NOT assignment.start_seq)`;
 
 /** Rows one prune batch tests against HISTORY_PRUNE_KEEP_SQL at most: about 1 ms of JSON reads. */
 const HISTORY_PRUNE_SCAN_ROWS = 1024;
@@ -5806,7 +5728,7 @@ function sameHostBoot(previous: string, current: string): boolean {
 }
 
 /**
- * Admit the newer campaign events: `child_blocked` (#1650) and `campaign_idle` (#4146). SQLite
+ * Admit newer campaign events, including nonterminal pull-request stalls (#4543). SQLite
  * cannot alter a CHECK constraint, so an older table is rebuilt under the new one. Event sequence
  * numbers are campaign cursors (`orchestrator_campaign_cursors.consumed_through_seq`), so every row
  * keeps its `seq` and the AUTOINCREMENT high-water mark is carried over too: a pruned tail must never
@@ -5816,7 +5738,7 @@ function admitCampaignEventKinds(db: DatabaseSync): void {
   const schema = db.prepare(
     "SELECT sql FROM sqlite_master WHERE type='table' AND name='orchestrator_campaign_events'",
   ).get() as { sql?: string } | undefined;
-  if (!schema?.sql || schema.sql.includes("'campaign_idle'")) return;
+  if (!schema?.sql || schema.sql.includes("'pull_request_stalled'")) return;
   db.exec("PRAGMA foreign_keys = OFF;");
   try {
     db.exec("BEGIN;");
@@ -5830,7 +5752,7 @@ function admitCampaignEventKinds(db: DatabaseSync): void {
         campaign_session_id TEXT NOT NULL,
         kind                TEXT NOT NULL CHECK (kind IN
                              ('request_actionable','request_resolved','child_ready','human_blockers_cleared',
-                              'child_blocked','campaign_idle')),
+                              'child_blocked','campaign_idle','pull_request_stalled')),
         subject_session_id  TEXT,
         occurrence_id       TEXT,
         subject_status      TEXT,
@@ -6019,6 +5941,10 @@ export class OccupiedUnreadLocationError extends Error {
 }
 
 export class ControlPlaneDb {
+  readonly assistantConnections: AssistantConnections;
+  readonly assistantThreads: AssistantThreadStore;
+  readonly assistantOwnerConfirmations: AssistantOwnerConfirmations;
+  readonly assistantWork: AssistantWorkStore;
   private readonly providerPublications: ProviderProfilePublicationStore;
   readonly campaignBudgets: CampaignBudgetLedger;
   readonly campaignReviewJobs: CampaignReviewJobs;
@@ -6064,14 +5990,38 @@ export class ControlPlaneDb {
   ) {
     this.db = db = runnerRetryConnection(db);
     if (!attached) {
+      // Additive, idempotent migration: receipts survive root and control-plane lifetimes.
+      db.exec(`CREATE TABLE IF NOT EXISTS campaign_closure_reports (
+        occurrence_id TEXT NOT NULL, kind TEXT NOT NULL, campaign_id TEXT NOT NULL,
+        question TEXT NOT NULL, material TEXT NOT NULL, created_at INTEGER NOT NULL,
+        summary_json TEXT NOT NULL DEFAULT '{}',
+        acknowledged_at INTEGER, acknowledged_by TEXT,
+        PRIMARY KEY (occurrence_id, kind)
+      )`);
+      AssistantConnections.install(db);
+      AssistantThreadStore.install(db);
+      AssistantOwnerConfirmations.install(db);
+      installAssistantAutomationAuthority(db);
+      installSkillManagementRevisions(db);
+      installAssistantOutboundScope(db);
+      AssistantWorkStore.install(db);
       CampaignBudgetLedger.install(db);
       CampaignReviewJobs.install(db);
       SessionReviewJobs.install(db);
       ReviewSessions.install(db);
       DelegatedImageReviews.install(db);
       PullRequestWatches.install(db);
+      PullRequestWatches.upgrade(db);
       ReviewSettingsStore.install(db);
     }
+    this.assistantConnections = new AssistantConnections(db);
+    this.assistantThreads = new AssistantThreadStore(db);
+    if (!attached) {
+      this.migrateAssistantThreadLaunchDefaults();
+      this.migrateAssistantThreadBudgets();
+    }
+    this.assistantOwnerConfirmations = new AssistantOwnerConfirmations(db);
+    this.assistantWork = new AssistantWorkStore(db, this, this.assistantConnections);
     this.providerPublications = new ProviderProfilePublicationStore(db, controlPlaneInstanceId);
     this.campaignBudgets = new CampaignBudgetLedger(db);
     this.campaignReviewJobs = new CampaignReviewJobs(db,this.campaignBudgets,(rootId)=>{
@@ -6255,9 +6205,35 @@ export class ControlPlaneDb {
   }
 
   campaignBudgetAccountingError(driver: string, model?: string | null, costProtected = false): string | null {
+    if (driver === "acp") return "Campaign limits cannot admit this ACP worker without verified usage accounting.";
     if (!["claude-code", "codex-app-server"].includes(driver)) return "Campaign limits require metered managed workers; native TUI and external reviewer processes are unsupported.";
     if (costProtected && (!this.usageRateTable || !model || !lookupRate(this.usageRateTable, model))) {
-      return "Campaign cost accounting is unavailable or unpriced for this model; protected admission is refused.";
+      return `Campaign cost accounting is unavailable or unpriced for ${model ? `model ${JSON.stringify(model)}` : "the unspecified model"}; protected admission is refused.`;
+    }
+    return null;
+  }
+
+  /** Only runner-discovered native Antigravity children publish the scoped ACP tool events. A
+   * configured agent using the same ID does not run with the Antigravity profile. */
+  campaignChildBudgetAccountingError(
+    worker: Pick<NewSessionInput, "driver" | "agentId" | "runnerId" | "executionTarget">,
+    config: Pick<SessionConfig, "model" | "costBudgetUsd" | "costCheckpointsUsd">,
+    costProtected: boolean,
+  ): string | null {
+    if (worker.driver !== "acp" || worker.agentId !== ANTIGRAVITY_AGENT_ID) {
+      return this.campaignBudgetAccountingError(worker.driver, config.model, costProtected);
+    }
+    if (costProtected || (config.costBudgetUsd ?? 0) > 0 || normalizeCostCheckpoints(config.costCheckpointsUsd)) {
+      return "Google Antigravity cannot run under a cost allowance because its ACP usage cannot be reliably priced.";
+    }
+    const runner = this.getRunner(worker.runnerId);
+    const agent = runner?.agents.find((entry) => entry.id === worker.agentId);
+    if (!agent || agent.source !== "discovered" || agent.driver !== "acp" ||
+        agent.context?.kind !== "native" || (worker.executionTarget && worker.executionTarget.adapter !== "host")) {
+      return "Campaign limits require the runner-discovered native Google Antigravity installation.";
+    }
+    if (!runnerSupportsProtocol(runner?.protocolVersion, "antigravityCampaignToolAccounting")) {
+      return "Google Antigravity campaign limits require a runner with Antigravity tool-call accounting support.";
     }
     return null;
   }
@@ -6275,6 +6251,44 @@ export class ControlPlaneDb {
   }
 
   private campaignWorkLedgerStore: CampaignWorkLedgerStore | null = null;
+
+  /** A durable before-dispatch fence. An interrupted creation is never replayed or inferred from
+   * a matching remote ref. Only this request's successful runner response records provenance. */
+  beginTemporaryBranchCreation(receipt: import("@wollipog/protocol").TemporaryBranchReceipt, requestId: string): boolean {
+    return this.atomic(() => {
+      const count = this.stmt("SELECT COUNT(*) AS n FROM temporary_branch_creations WHERE session_id = ?").get(receipt.sessionId) as { n: number };
+      if (count.n >= 64) return false;
+      return this.stmt(`INSERT OR IGNORE INTO temporary_branch_creations
+        (id,campaign_id,session_id,request_id,repository,branch,head_sha,created_at,state) VALUES (?,?,?,?,?,?,?,?,'pending')`)
+        .run(receipt.id, receipt.campaignId, receipt.sessionId, requestId, receipt.repository, receipt.branch, receipt.headSha, receipt.createdAt).changes === 1;
+    });
+  }
+
+  finishTemporaryBranchCreation(id: string, created: boolean, proof?: { defaultBranch: string; defaultHeadSha: string }): void {
+    this.stmt("UPDATE temporary_branch_creations SET state = ?, default_branch = ?, default_head_sha = ? WHERE id = ? AND state = 'pending'")
+      .run(created && proof ? "created" : "unproven", proof?.defaultBranch ?? null, proof?.defaultHeadSha ?? null, id);
+  }
+
+  retireTemporaryBranchReceipt(id: string): void {
+    this.stmt("UPDATE temporary_branch_creations SET state = 'retired' WHERE id = ? AND state = 'created'").run(id);
+  }
+
+  temporaryBranchCreation(sessionId: string, requestId: string): { receipt: import("@wollipog/protocol").TemporaryBranchReceipt; state: string } | null {
+    const row = this.stmt(`SELECT id,campaign_id AS campaignId,session_id AS sessionId,repository,branch,head_sha AS headSha,
+      created_at AS createdAt,default_branch AS defaultBranch,default_head_sha AS defaultHeadSha,state
+      FROM temporary_branch_creations WHERE session_id = ? AND request_id = ?`).get(sessionId, requestId) as
+      (import("@wollipog/protocol").TemporaryBranchReceipt & { state: string }) | undefined;
+    if (!row) return null;
+    const { state, ...receipt } = row;
+    return { receipt, state };
+  }
+
+  temporaryBranchReceipts(campaignId: string, sessionId: string): import("@wollipog/protocol").TemporaryBranchReceipt[] {
+    return this.stmt(`SELECT id,campaign_id AS campaignId,session_id AS sessionId,repository,branch,head_sha AS headSha,
+      created_at AS createdAt,default_branch AS defaultBranch,default_head_sha AS defaultHeadSha
+      FROM temporary_branch_creations WHERE campaign_id = ? AND session_id = ? AND state = 'created' LIMIT 64`)
+      .all(campaignId, sessionId) as unknown as import("@wollipog/protocol").TemporaryBranchReceipt[];
+  }
   private campaignRecoveryStore: CampaignRecoveryStore | null = null;
 
   get campaignRecovery(): CampaignRecoveryStore {
@@ -6282,11 +6296,19 @@ export class ControlPlaneDb {
     return this.campaignRecoveryStore;
   }
 
+  /** Review ownership is persisted independently of worker lifecycle and ledger reassignment. */
+  campaignRecoveryRequesters(campaignId: string, repository: string, number: number): string[] {
+    const ids = (this.stmt(`SELECT DISTINCT requester_session_id AS id FROM review_sessions
+      WHERE repository=? COLLATE NOCASE AND pr_number=? ORDER BY rowid`).all(repository, number) as Array<{ id: string }>)
+      .map(row => row.id);
+    // A deleted or foreign original cannot disappear from the ownership proof and let a
+    // replacement establish a fresh review run for this resource.
+    return ids.every(id => this.campaignRootForMember(id) === campaignId) ? ids : [];
+  }
+
   /** A child's human gate cannot starve unrelated work, but only a current Full Control
    * boundary permits that continuation. This never clears the child's gate. */
   campaignMayContinueWhileHumanWaiting(campaignId: string): boolean {
-    // This predicate is also used while projecting a campaign. A SessionView embeds that
-    // projection, so read the authority/lifecycle row directly rather than recursively mapping it.
     const row = this.stmt("SELECT * FROM sessions WHERE id=?").get(campaignId) as unknown as SessionRow | undefined;
     const policy = row ? orchestratorCampaignPolicyFromJson(row.orchestrator_policy) : undefined;
     return Boolean(row && policy?.control?.mode === "full_control" &&
@@ -6306,6 +6328,21 @@ export class ControlPlaneDb {
   /** Shared live CP preflight for recovery, scheduler, projection and outbox. Read rows rather
    * than SessionView: a view contains the projection which calls this predicate. */
   campaignContinuationAdmission(campaignId: string): NonNullable<import("@wollipog/protocol").CampaignRecoveryProjection["automation"]> {
+    return this.readCampaignContinuationAdmission(campaignId, () => this.campaignRecoveryCompletion(campaignId));
+  }
+
+  /** This owner-authorized turn goes to one worker. It does not resume the campaign outbox or
+   * reinterpret completion. Keep the same root lifecycle, authority, capability and budget checks. */
+  campaignRequesterRecoveryAdmission(campaignId: string): ReturnType<ControlPlaneDb["campaignContinuationAdmission"]> {
+    return this.readCampaignContinuationAdmission(campaignId, () => ({ state: "children_unfinished", recoveryIds: [] }), true);
+  }
+
+  private readCampaignContinuationAdmission(
+    campaignId: string,
+    readCompletion: () => ReturnType<ControlPlaneDb["campaignRecoveryCompletion"]>,
+    requesterTurn = false,
+  ): ReturnType<ControlPlaneDb["campaignContinuationAdmission"]> {
+    if (this.campaignPaused(campaignId)) return { state: "lifecycle_held", reason: "The campaign is paused." };
     const row = this.stmt("SELECT * FROM sessions WHERE id=?").get(campaignId) as unknown as SessionRow | undefined;
     const policy = row ? orchestratorCampaignPolicyFromJson(row.orchestrator_policy) : undefined;
     if (!row || !policy || row.archived === 1 || this.sessionStopIntent(campaignId) ||
@@ -6317,7 +6354,7 @@ export class ControlPlaneDb {
     if (full && !campaignBoundaryCurrent({ orchestratorPolicy: policy, parentControlPolicy: this.parentControlPolicy(campaignId) ?? undefined })) {
       return { state: "authority_unavailable", reason: "The current authority boundary is unavailable; recovery cannot enlarge it." };
     }
-    const completion = this.campaignRecoveryCompletion(campaignId);
+    const completion = readCompletion();
     // The one wake-up the server's repair of a delivered campaign's leftovers records (#4146) is how
     // the Orchestrator learns of owed cleanup; it dispatches no recovery record. Held scoped work
     // stays held: its original obligation is reconciled first, so the repair records no wake for it.
@@ -6325,7 +6362,7 @@ export class ControlPlaneDb {
       return { state: "lifecycle_held", reason: completion.state === "complete"
         ? CAMPAIGN_AUTOMATION_HOLD_REASONS.complete : CAMPAIGN_AUTOMATION_HOLD_REASONS.recoveryHeld };
     }
-    const active = this.activeCampaignContinuation(campaignId);
+    const active = requesterTurn ? null : this.activeCampaignContinuation(campaignId);
     if (active) {
       const binding = active.authorityDigest;
       if ((full || binding !== undefined) && binding !== this.campaignContinuationAuthorityDigest(campaignId)) {
@@ -6337,7 +6374,8 @@ export class ControlPlaneDb {
         full && !campaignAuthorityPreflight(policy.control, row.driver, runner?.protocolVersion).supported) {
       return { state: "unsupported_capability", reason: "The current provider cannot enforce authorized recovery." };
     }
-    const budget = this.campaignBudgets.governingRoot(campaignId) ? this.campaignBudgets.view(campaignId) : undefined;
+    const budgetRoot = this.campaignBudgets.governingRoot(campaignId);
+    const budget = budgetRoot ? this.campaignBudgets.view(campaignId) : undefined;
     const profile = budget?.authority.controlledReview;
     if (profile && (!runner?.runtime?.campaignReview ||
         controlledReviewCapabilityKey(profile) !== controlledReviewCapabilityKey(runner.runtime.campaignReview)) ||
@@ -6346,18 +6384,35 @@ export class ControlPlaneDb {
     }
     const owner = this.sessionPersonalUser(campaignId);
     const daily = owner ? this.getUsageDailyBudget(owner.organizationId).perUserUsd : null;
-    const used = this.stmt(`SELECT MAX(cost_usd,usage_peak_cost_usd)+MAX(0,child_cost_reserved_usd) AS cost,
-      MAX(${toolCallCountSql("sessions.id")},usage_peak_tool_calls)+MAX(0,child_tool_calls_reserved) AS tools
-      FROM sessions WHERE id=?`).get(campaignId) as { cost: number; tools: number };
+    // The governing ledger already reserves workers against the campaign envelope. Only the
+    // root's own usage belongs against its allocation; ordinary/nested campaigns retain roll-up.
+    const ownAllocation = budgetRoot === campaignId && budget?.rootAllocation !== undefined;
+    const used = this.stmt(`SELECT MAX(cost_usd,usage_peak_cost_usd)+CASE WHEN ? THEN 0 ELSE MAX(0,child_cost_reserved_usd) END AS cost,
+      MAX(${toolCallCountSql("sessions.id")},usage_peak_tool_calls)+CASE WHEN ? THEN 0 ELSE MAX(0,child_tool_calls_reserved) END AS tools
+      FROM sessions WHERE id=?`).get(ownAllocation ? 1 : 0, ownAllocation ? 1 : 0, campaignId) as { cost: number; tools: number };
     const rules = rulesFromSession({ costBudgetUsd: row.cost_budget_usd, maxToolCalls: row.max_tool_calls,
       costCheckpointsUsd: ControlPlaneDb.parseCheckpoints(row.cost_checkpoints_usd),
       costCheckpointApprovedUsd: row.cost_checkpoint_approved_usd, costUnpricedAcknowledged: row.cost_unpriced_ack === 1,
       dailyBudget: owner && daily !== null && daily > 0
         ? { budgetUsd: daily, spentUsd: this.userCostTodayUsd(owner.organizationId, owner.userId) } : null });
-    if (this.campaignBudgets.admissionError(campaignId) || firstAsk(evaluatePolicies({ status: row.status as SessionStatus,
+    const allowanceError = this.campaignBudgets.admissionError(campaignId);
+    const sessionAsk = firstAsk(evaluatePolicies({ status: row.status as SessionStatus,
       costUsd: used.cost, toolCallCount: used.tools,
-      unpriced: rules.some(rule => rule.kind === "cost_unpriced") && this.sessionUsageUnpriced(campaignId) }, rules))) {
-      return { state: "budget_held", reason: "Automatic continuation is blocked by current accounting or an existing allowance. Recovery cannot reset spend or request an override." };
+      unpriced: rules.some(rule => rule.kind === "cost_unpriced") && this.sessionUsageUnpriced(campaignId) }, rules));
+    if (allowanceError || sessionAsk) {
+      // This reason also rides on the root's shared projection. Apply the same audience gate
+      // as its budget field, including to organization-daily/session policy details.
+      if (budget && !this.campaignBudgetVisibleToRoot(campaignId)) {
+        return { state: "budget_held", reason: "Automatic continuation is blocked by current accounting or an existing allowance. Recovery cannot reset spend or request an override." };
+      }
+      const allocation = budget ? this.campaignBudgets.allocation(campaignId) : undefined;
+      const usd = (amount: number) => Number(amount.toFixed(6));
+      const amounts = budget
+        ? ` Campaign cost: ${usd(budget.actual.costUsd)} USD spent, ${usd(budget.outstanding.costUsd)} USD reserved, limit ${budget.authority.costUsd ?? "unset"} USD; tool calls: ${budget.actual.toolCalls} used, ${budget.outstanding.toolCalls} reserved, limit ${budget.authority.toolCalls ?? "unset"}. Session allocation: ${allocation?.costUsd ?? "unset"} USD, ${allocation?.toolCalls ?? "unset"} tool calls; evaluated usage: ${usd(used.cost)} USD, ${used.tools} tool calls.`
+        : "";
+      const cause = (allowanceError ?? sessionAsk!.title ?? "an existing allowance was reached")
+        .replace(/ Continue(?: without it)?\?$/u, "").replace(/across your sessions/u, "across the owner's sessions").replace(/[.\s]+$/u, "");
+      return { state: "budget_held", reason: `Automatic continuation is blocked: ${cause}.${amounts} Recovery cannot reset spend or request an override.` };
     }
     return { state: "available" };
   }
@@ -6382,11 +6437,21 @@ export class ControlPlaneDb {
     state: "children_unfinished" | "complete" | "recovery_ready" | "recovery_held";
     recoveryIds: string[];
   } {
+    return this.readCampaignRecoveryCompletion(campaignId, now);
+  }
+
+  private readCampaignRecoveryCompletion(
+    campaignId: string,
+    now: number,
+    verified = this.validCampaignChildReportIds(campaignId),
+    reviewerCleanup = () => this.campaignReviewerCleanup(campaignId),
+  ): ReturnType<ControlPlaneDb["campaignRecoveryCompletion"]> {
     const row = this.stmt("SELECT * FROM sessions WHERE id=?").get(campaignId) as unknown as SessionRow | undefined;
     const policy = row ? orchestratorCampaignPolicyFromJson(row.orchestrator_policy) : undefined;
-    const children = this.campaignDescendantIds(campaignId), verified = this.validCampaignChildReportIds(campaignId);
+    const children = this.campaignCompletionChildIds(campaignId);
     const childRows = children.map(id => this.stmt("SELECT archived FROM sessions WHERE id=?").get(id) as { archived: number });
-    if (!row || !policy || children.length === 0 || children.some((id, i) => !(verified.has(id) || this.campaignChildFailureSuperseded(campaignId, id)) ||
+    if (!row || !policy || reviewerCleanup().length > 0 || children.length === 0 ||
+        children.some((id, i) => !(verified.has(id) || this.campaignChildFailureSuperseded(campaignId, id, verified)) ||
         policy.behavior.completion !== "retain" && (childRows[i]!.archived !== 1 || this.campaignWorktreeCleanup(id).length > 0)) ||
         pendingRequests(parseJson<PendingApproval>(row.pending_approval)).length > 0 ||
         this.stmt("SELECT 1 FROM workflow_decisions WHERE controlling_session_id=? AND status='pending'").get(campaignId)) {
@@ -6412,9 +6477,9 @@ export class ControlPlaneDb {
         if (handedOff.has(item.id)) continue;
         // Delivery is proven in the item's own repository, whichever of the campaign's it is (#4119).
         if (item.commitment !== "committed" || !item.issue || !campaignIssueInScope(policy, item.issue)) continue;
-        // A never-dispatched placeholder of an epic this campaign closed from its members (#4060) is
-        // finished by that closure. Any item with an attempt still needs its own delivery.
-        if (item.attemptCount === 0 && !item.currentAttempt && this.memberProvenEpicClosure(campaignId, item.issue.repository, item.issue.number)) continue;
+        // The same server-derived tracking predicate as closure proof and gaps (#4403), so an
+        // ended tracking attempt is finished by the epic's proven closure while delivery work isn't.
+        if (this.campaignWorkLedger.epicTrackingItem(campaignId, item.id) && this.memberProvenEpicClosure(campaignId, item.issue.repository, item.issue.number)) continue;
         // These are trusted work-item attestations, not agent stage prose or session-report verification.
         // Keep an unresolved incomplete attestation across new workers/heads. A legitimate later
         // delivery supersedes it; insertion order, not tied timestamps or random UUIDs, is chronology.
@@ -6453,10 +6518,7 @@ export class ControlPlaneDb {
                 record.resource.pullRequest !== ref.number) continue;
             if (record.resource.kind === "pull_request" && record.resource.sessionId === campaignId &&
                 record.resource.occurrenceId === fact.value.headSha &&
-                (record.action === "repair_checks" && record.reason === "failed_checks" &&
-                  (fact.value.forge === "gitlab"
-                    ? fact.value.pipeline?.status === "failed"
-                    : fact.value.checks.state === "failing" || fact.value.requiredChecks.state === "failing") ||
+                (record.action === "repair_checks" && record.reason === "failed_checks" && hasCampaignCheckFailure(fact.value) ||
                  record.action === "rereview" && record.reason === "reviewer_objection" &&
                   fact.value.forge !== "gitlab" && fact.value.reviewDecision === "changes_requested")) {
               recoveryIds.add(record.id);
@@ -6489,12 +6551,28 @@ export class ControlPlaneDb {
   /** A person-owned scope card as the session view shows it: the increase its approval applies, derived
    * on every read. Whatever a stored card or a runner carried in its place is dropped. */
   private scopeApprovalRequest(sessionId: string, request: PendingApproval): PendingApproval {
-    const { scopeMaxIssuesIncrease: _derivedIncrease, ...stored } = request;
+    const { scopeMaxIssuesIncrease: _derivedIncrease, scopeDecisionDetails: _details, ...stored } = request;
     const decision = stored.workflowDecision;
     if (stored.kind !== "workflow_decision" || decision?.authority !== "human" || decision.sessionId !== sessionId ||
         decision.controllingSessionId !== sessionId || decision.resourceSnapshot.category !== "campaign_issue_scope") return stored;
     const increase = this.scopeApprovalIncrease(sessionId, decision.resourceSnapshot);
-    return increase ? { ...stored, scopeMaxIssuesIncrease: increase } : stored;
+    const scopeDecisionDetails = decision.resourceSnapshot.affectedDecisions.flatMap((occurrenceId) => {
+      const d = this.workflowDecisionByOccurrence(occurrenceId);
+      // Keep readable settled occurrences: refreshing cannot make them live again.
+      if (!d) return [];
+      const settledOutcome = d.status !== "pending" && d.status !== "approved"
+        ? d.withdrawal ? "withdrawn" as const : d.status : undefined;
+      const s = d?.resourceSnapshot;
+      const resource = s?.category === "pr_merge" ? `${s.repository}#${s.pullRequest} at ${s.headSha.slice(0, 7)}`
+        : s?.category === "follow_up_issue_publication" ? `${s.repository}: ${s.sanitizedTitle}`
+        : s?.category === "issue_closure" ? `${s.repository}#${s.issue}`
+        : s && s.category !== "campaign_issue_scope" ? ownerDecisionSummary(s) : "Unavailable Resource";
+      return [{ occurrenceId, category: d.category, resource,
+        approval: d.status === "approved" ? d.authority : "pending" as const,
+        armed: d.actionAdmission?.kind === "pr_merge_enqueue",
+        ...(settledOutcome ? { settledOutcome } : {}) }];
+    });
+    return { ...stored, ...(increase ? { scopeMaxIssuesIncrease: increase } : {}), scopeDecisionDetails };
   }
 
   campaignRecoveryRequest(sessionId: string, request: PendingApproval): PendingApproval {
@@ -6513,12 +6591,13 @@ export class ControlPlaneDb {
         (status='consumed' AND json_extract(issue_closure_result,'$.outcome')='uncertain'
           AND json_extract(issue_closure_result,'$.reconciliation.acknowledgedAt') IS NULL))
         AND NOT (category='owner_decision' AND request_id GLOB 'issue_closure_recovery_*')
+        AND NOT (category='owner_decision' AND resource_key=?)
         AND NOT EXISTS (SELECT 1 FROM campaign_recovery_denial_settlements settled
           WHERE decision.status='denied' AND settled.campaign_session_id=decision.controlling_session_id
             AND settled.occurrence_id=decision.occurrence_id)
         AND NOT EXISTS (SELECT 1 FROM workflow_decisions newer
           WHERE newer.session_id=decision.session_id AND newer.resource_key=decision.resource_key
-          AND decision.status='denied' AND newer.rowid>decision.rowid)`).all(campaignId) as unknown[])
+          AND decision.status='denied' AND newer.rowid>decision.rowid)`).all(campaignId, CAMPAIGN_HANDOFF_QUESTION_KEY) as unknown[])
       .map(workflowDecisionFromRow).filter((decision): decision is WorkflowDecisionView => decision !== null);
   }
 
@@ -6563,6 +6642,12 @@ export class ControlPlaneDb {
             this.campaignBudgets.noteFollowUpAdmission(campaignId, workItemId, approved);
             return true;
           });
+          // A limit increase may make this acceptance automatic. Still consume and bind an
+          // exact approval the person already gave, so a later identity change cannot reuse it.
+          const approved = this.approvedFollowUpAdmission(campaignId, subject, identity);
+          if (approved && this.consumeWorkflowDecision(approved, Date.now()) !== null) {
+            this.campaignBudgets.noteFollowUpAdmission(campaignId, workItemId, approved, true);
+          }
           return null;
         } catch (error) {
           if (!(error instanceof FollowUpApprovalRequired)) return { error: (error as Error).message };
@@ -6595,6 +6680,7 @@ export class ControlPlaneDb {
             pullRequest: { repository: snapshot.repository, number: snapshot.pullRequest } }] : [];
         }),
       campaignRepositories: (campaignId) => this.campaignRepositoriesOf(campaignId),
+      memberProvenEpicClosures: (campaignId) => this.memberProvenEpicClosures(campaignId),
     });
     return this.campaignWorkLedgerStore;
   }
@@ -6619,8 +6705,23 @@ export class ControlPlaneDb {
    * either: it was judged when the Location was excluded, so an update before the next read doesn't
    * end the refusal. */
   unnamedBelowGatesLocations(root: Pick<SessionView, "id" | "orchestratorPolicy">): Array<{ locationId: string; name: string }> {
-    return this.unreadNow(root.orchestratorPolicy, this.campaignOwnerForRoot(root.id, root.orchestratorPolicy))
+    const recorded = this.unreadNow(root.orchestratorPolicy, this.campaignOwnerForRoot(root.id, root.orchestratorPolicy))
       .filter((item) => Boolean(this.getProjectLocation(item.locationId)));
+    const lost = this.lostExclusionLocations(root.id, root.orchestratorPolicy).filter((item) => !recorded.some((other) => other.locationId === item.locationId));
+    return [...recorded, ...lost];
+  }
+
+  /** While a stored exclusion list that wasn't a list stands (`exclusionsLost`, #4319): each Location of
+   * the root's Project on a runner below the gates' floor or of no known version, outside every entry,
+   * since nothing shows which of them it refused. Startup writes these into the durable record. */
+  private lostExclusionLocations(rootId: string, policy: OrchestratorCampaignPolicy | undefined): Array<{ locationId: string; name: string }> {
+    if (policy?.exclusionsLost !== true) return [];
+    const projectId = (this.stmt("SELECT project_id FROM sessions WHERE id=?").get(rootId) as { project_id: string | null } | undefined)?.project_id;
+    if (!projectId) return [];
+    const placed = new Set(campaignScopeRepositories({ orchestratorPolicy: policy }).flatMap((entry) => entry.locationIds));
+    return (this.getProject(projectId)?.locations ?? []).filter((location) => !placed.has(location.id) &&
+      !runnerSupportsProtocol(this.getRunner(location.runnerId)?.protocolVersion, "campaignLocationGates"))
+      .map((location) => ({ locationId: location.id, name: location.name }));
   }
 
   /** The person a campaign's Locations rest on (#4319): the boundary's author, or the Custom owner. */
@@ -6796,16 +6897,25 @@ export class ControlPlaneDb {
     };
   }
 
+  /** An attempt's boundary seq is the session's seq high water, the seq its next event follows,
+   * so a boundary taken after archived-history pruning still matches the high water that
+   * CAMPAIGN_ATTEMPT_SUPERSEDES_REPORT_SQL compares it with (#4684). A session without events or
+   * pruning keeps a null boundary. */
   private campaignAttemptBoundary(sessionId: string): CampaignAttemptBoundary {
     const row = this.stmt(
       `SELECT event_epoch, runner_history_epoch,
-         (SELECT MAX(seq) FROM session_events WHERE session_id=sessions.id) AS seq
+         (SELECT MAX(seq) FROM session_events WHERE session_id=sessions.id) AS seq,
+         history_prune_through_seq
        FROM sessions WHERE id=?`,
-    ).get(sessionId) as { event_epoch: number; runner_history_epoch: number | null; seq: number | null } | undefined;
+    ).get(sessionId) as {
+      event_epoch: number; runner_history_epoch: number | null; seq: number | null; history_prune_through_seq: number | null;
+    } | undefined;
+    const seq = row?.seq == null && row?.history_prune_through_seq == null
+      ? null : Math.max(row?.seq ?? 0, row?.history_prune_through_seq ?? 0);
     return {
       eventEpoch: row?.event_epoch ?? null,
       runnerHistoryEpoch: row?.runner_history_epoch ?? null,
-      seq: row?.seq ?? null,
+      seq,
     };
   }
 
@@ -6828,6 +6938,40 @@ export class ControlPlaneDb {
   /** Server-only wrapper: insert a campaign child and open its work-item attempt together (#3106). */
   campaignChildCreationTransaction<T>(work: () => T): T { return this.atomic(work); }
 
+  /** Persist a thread's owner limits and the matching backing session cap together. */
+  assistantThreadLimitsTransaction<T>(work: () => T): T { return this.atomic(work); }
+
+  private migrateAssistantThreadBudgets(): void {
+    const key = "assistant_thread_budgets_unified";
+    const applied = this.db.prepare("SELECT 1 FROM control_plane_metadata WHERE key=?");
+    if (applied.get(key)) return;
+    this.atomic(() => {
+      if (applied.get(key)) return;
+      this.assistantThreads.migrateLegacyBackingBudgets();
+      this.db.prepare("INSERT INTO control_plane_metadata (key, value) VALUES (?, '1')").run(key);
+    });
+  }
+
+  /** Snapshot the formerly shared harness before Orchestrator settings can change again. */
+  private migrateAssistantThreadLaunchDefaults(): void {
+    const key = "assistant_thread_launch_defaults_migrated";
+    const applied = this.db.prepare("SELECT 1 FROM control_plane_metadata WHERE key=?");
+    if (applied.get(key)) return;
+    this.atomic(() => {
+      if (applied.get(key)) return;
+      const memberships = this.db.prepare(`SELECT m.user_id AS userId, m.organization_id AS organizationId
+        FROM identity_memberships m JOIN orchestrator_settings s ON s.user_id=m.user_id
+        WHERE m.role='owner' AND s.child_harness IS NOT NULL`).all() as Array<{ userId: string; organizationId: string }>;
+      for (const owner of memberships) {
+        const driver = this.getOrchestratorDefaults(owner.userId)?.defaults.behavior.childHarness?.driver;
+        if (driver === "codex" || driver === "codex-app-server") {
+          this.assistantThreads.setDefaultLaunch(owner, { harness: "codex", providerAccount: null });
+        }
+      }
+      this.db.prepare("INSERT INTO control_plane_metadata (key, value) VALUES (?, '1')").run(key);
+    });
+  }
+
   static open(location: string, options: { artifactBlobDir?: string; hostBootId?: string; incrementalVacuum?: boolean } = {}): ControlPlaneDb {
     if (location !== ":memory:") mkdirSync(dirname(location), { recursive: true });
     const artifactBlobs = location === ":memory:" && !options.artifactBlobDir
@@ -6848,6 +6992,7 @@ export class ControlPlaneDb {
     }
     const journalMode = (db.prepare("PRAGMA journal_mode = WAL;").get() as { journal_mode: string })
       .journal_mode;
+    if (location !== ":memory:") db.exec(FILE_BACKED_PAGE_CACHE_PRAGMA);
     // FULL flushes the WAL at every commit, so control-plane decisions are durable once
     // acknowledged. Only runner-replayable event ingest relaxes it; see replayableCommit.
     db.exec("PRAGMA synchronous = FULL;");
@@ -6866,16 +7011,21 @@ export class ControlPlaneDb {
         db.exec(`ALTER TABLE ${table} ADD COLUMN revision INTEGER NOT NULL DEFAULT ${defaultValue}`);
       }
     }
-    const videoReceiptColumns = new Set((db.prepare("PRAGMA table_info(ui_evidence_review_receipts)")
+    const evidenceReceiptColumns = new Set((db.prepare("PRAGMA table_info(ui_evidence_review_receipts)")
       .all() as unknown as Array<{ name: string }>).map((column) => column.name));
     for (const [name, type] of [
       ["delivery_order", "INTEGER"], ["video_source_artifact_id", "TEXT"],
       ["video_source_sha256", "TEXT"], ["video_manifest_sha256", "TEXT"],
       ["video_frame_index", "INTEGER"], ["video_frame_pts_ms", "INTEGER"],
+      ["assistant_binding", "TEXT"],
     ] as const) {
-      if (!videoReceiptColumns.has(name)) {
+      if (!evidenceReceiptColumns.has(name)) {
         db.exec(`ALTER TABLE ui_evidence_review_receipts ADD COLUMN ${name} ${type}`);
       }
+    }
+    const launchColumns = db.prepare("PRAGMA table_info(human_campaign_launches)").all() as unknown as Array<{ name: string }>;
+    if (!launchColumns.some((column) => column.name === "custom_budget")) {
+      db.exec("ALTER TABLE human_campaign_launches ADD COLUMN custom_budget INTEGER CHECK (custom_budget IN (0,1))");
     }
     const reminderColumns = db.prepare("PRAGMA table_info(session_reminders)")
       .all() as unknown as Array<{ name: string }>;
@@ -7439,8 +7589,13 @@ export class ControlPlaneDb {
       ["automation_commands", "superseded_by TEXT"],
       ["automation_commands", "delivery_deadline_at INTEGER"],
       ["automation_triggers", "delivery_policy_json TEXT"],
+      ["automation_triggers", "issuer_kind TEXT"],
+      ["automation_triggers", "issuer_id TEXT"],
       ["automation_trigger_invocations", "delivery_metadata_json TEXT"],
       ["automation_trigger_invocations", "accepted_parameters_json TEXT"],
+      ["automation_trigger_invocations", "trigger_generation INTEGER"],
+      ["automation_trigger_invocations", "trigger_issuer_kind TEXT"],
+      ["automation_trigger_invocations", "trigger_issuer_id TEXT"],
     ] as const) {
       try {
         db.exec(`ALTER TABLE ${table} ADD COLUMN ${column}`);
@@ -7469,53 +7624,46 @@ export class ControlPlaneDb {
              WHERE invocation.trigger_id=automation_triggers.trigger_id)`,
       );
     }
-    let addedPodRoleColumn = false;
-    for (const column of [
-      "role TEXT NOT NULL DEFAULT 'worker'",
-      "context_token_budget INTEGER",
-      "last_context_seq INTEGER NOT NULL DEFAULT 0",
-    ]) {
-      try {
-        db.exec(`ALTER TABLE pod_members ADD COLUMN ${column}`);
-        if (column.startsWith("role ")) addedPodRoleColumn = true;
-      } catch {
-        /* column already present */
-      }
-    }
-    if (addedPodRoleColumn) {
-      // Only legacy pods need a deterministic initial lead. Re-running this backfill on every open
-      // would overwrite an operator's intentional lead-less role configuration after restart.
-      db.exec(
-        `UPDATE pod_members AS member SET role='lead'
-         WHERE member.session_id=(
-           SELECT first.session_id FROM pod_members AS first
-           WHERE first.pod_id=member.pod_id ORDER BY first.joined_at, first.session_id LIMIT 1
-         ) AND NOT EXISTS (
-           SELECT 1 FROM pod_members AS existing WHERE existing.pod_id=member.pod_id AND existing.role='lead'
-         )`,
-      );
-    }
+    // Backfill current trigger credential issuer once for triggers created before issuer_kind existed.
     db.exec(
-      `INSERT OR IGNORE INTO pod_orchestration
-       (pod_id, mode, context_token_budget, summary_token_budget, max_turns, max_repeated_outputs,
-        status, turns_used, updated_at)
-       SELECT id, 'manual', 4096, 512, 12, 2, 'idle', 0, updated_at FROM pods`,
+      `UPDATE automation_triggers SET
+         issuer_kind=COALESCE(
+           (SELECT e.actor_kind FROM automation_events e
+            WHERE e.automation_id=automation_triggers.automation_id
+              AND e.kind IN ('trigger_created','trigger_rotated')
+              AND json_extract(e.detail,'$.triggerId')=automation_triggers.trigger_id
+            ORDER BY e.event_id DESC LIMIT 1),
+           created_by_kind
+         ),
+         issuer_id=CASE
+           WHEN EXISTS (
+             SELECT 1 FROM automation_events e
+             WHERE e.automation_id=automation_triggers.automation_id
+               AND e.kind IN ('trigger_created','trigger_rotated')
+               AND json_extract(e.detail,'$.triggerId')=automation_triggers.trigger_id
+           ) THEN (
+             SELECT e.actor_id FROM automation_events e
+             WHERE e.automation_id=automation_triggers.automation_id
+               AND e.kind IN ('trigger_created','trigger_rotated')
+               AND json_extract(e.detail,'$.triggerId')=automation_triggers.trigger_id
+             ORDER BY e.event_id DESC LIMIT 1
+           )
+           ELSE created_by_id
+         END
+       WHERE issuer_kind IS NULL`,
     );
-    const workflowArtifactParent = () => (
-      db.prepare("PRAGMA foreign_key_list(workflow_attempt_artifacts)").all() as unknown as Array<{
-        table: string;
-        from: string;
-      }>
-    ).find((foreignKey) => foreignKey.from === "artifact_id")?.table;
-    const rebuildWorkflowArtifactAssociations = () => {
-      db.exec(`CREATE TABLE workflow_attempt_artifacts_repaired ${WORKFLOW_ATTEMPT_ARTIFACT_COLUMNS}`);
-      db.exec(
-        `INSERT INTO workflow_attempt_artifacts_repaired (attempt_id, contract_name, artifact_id)
-         SELECT attempt_id, contract_name, artifact_id FROM workflow_attempt_artifacts`,
-      );
-      db.exec("DROP TABLE workflow_attempt_artifacts");
-      db.exec("ALTER TABLE workflow_attempt_artifacts_repaired RENAME TO workflow_attempt_artifacts");
-    };
+    // Drop dependent tables first, with foreign-key enforcement still enabled.
+    db.exec(`
+      BEGIN IMMEDIATE;
+      DROP TABLE IF EXISTS pod_context_entries;
+      DROP TABLE IF EXISTS pod_reconciliations;
+      DROP TABLE IF EXISTS pod_orchestration_steps;
+      DROP TABLE IF EXISTS pod_orchestration;
+      DROP TABLE IF EXISTS pod_members;
+      DROP TABLE IF EXISTS pods;
+      COMMIT;
+    `);
+    retireWorkflowEngine(db);
     const steeringArtifactParent = () => (
       db.prepare("PRAGMA foreign_key_list(session_steering_attempt_artifacts)").all() as unknown as Array<{
         table: string;
@@ -7568,7 +7716,7 @@ export class ControlPlaneDb {
       );
     };
     const artifactColumns = db.prepare("PRAGMA table_info(artifacts)").all() as unknown as Array<{ name: string }>;
-    if (!artifactColumns.some((column) => column.name === "run_id")) {
+    if (artifactColumns.some((column) => column.name === "path")) {
       const legacy = db.prepare("SELECT id, session_id, kind, path, data, created_at FROM artifacts").all() as unknown as Array<{
         id: string;
         session_id: string;
@@ -7583,9 +7731,9 @@ export class ControlPlaneDb {
         db.exec(ARTIFACT_TABLE_SCHEMA);
         const insert = db.prepare(
           `INSERT INTO artifacts
-           (id, run_id, session_id, kind, name, mime_type, encoding, data, size_bytes, sha256,
+           (id, session_id, kind, name, mime_type, encoding, data, size_bytes, sha256,
             created_by_kind, created_by_id, metadata, created_at)
-           VALUES (?, NULL, ?, ?, ?, ?, 'utf8', ?, ?, ?, 'system', 'legacy-migration', NULL, ?)`,
+           VALUES (?, ?, ?, ?, ?, 'utf8', ?, ?, ?, 'system', 'legacy-migration', NULL, ?)`,
         );
         for (const row of legacy) {
           const data = row.data ?? "";
@@ -7608,26 +7756,10 @@ export class ControlPlaneDb {
         }
         // ALTER TABLE rewrites child foreign keys to the temporary legacy table. Rebuild the
         // association before dropping that table so data-bearing prerelease databases migrate
-        // without tripping foreign-key enforcement or losing workflow outputs.
-        if (workflowArtifactParent() !== "artifacts") rebuildWorkflowArtifactAssociations();
+        // without tripping foreign-key enforcement or losing session artifact references.
         if (steeringArtifactParent() !== "artifacts") rebuildSteeringArtifactAssociations();
         if (sessionEventArtifactNeedsRepair()) rebuildSessionEventArtifactAssociations();
         db.exec("DROP TABLE artifacts_legacy_v1");
-        db.exec("COMMIT");
-      } catch (error) {
-        db.exec("ROLLBACK");
-        throw error;
-      }
-    }
-    // SQLite rewrites foreign-key targets when a referenced table is renamed. Older databases
-    // therefore had workflow_attempt_artifacts.artifact_id retargeted to artifacts_legacy_v1 by
-    // the artifact-table migration above, immediately before that temporary table was dropped.
-    // Rebuild the association table so upgraded databases can validate cascades (including box
-    // and runner removal) and continue recording workflow outputs.
-    if (workflowArtifactParent() !== "artifacts") {
-      db.exec("BEGIN");
-      try {
-        rebuildWorkflowArtifactAssociations();
         db.exec("COMMIT");
       } catch (error) {
         db.exec("ROLLBACK");
@@ -7676,19 +7808,6 @@ export class ControlPlaneDb {
       }
     }
     db.exec(ARTIFACT_BLOB_SCHEMA);
-    // Phase 7.3 execution columns are additive because Phase 7.2 may already have created these
-    // durable tables in a user database.
-    for (const [table, column] of [
-      ["workflow_node_states", "ready_at INTEGER"],
-      ["workflow_node_states", "outcome TEXT"],
-      ["workflow_attempts", "deadline_at INTEGER NOT NULL DEFAULT 0"],
-    ] as const) {
-      try {
-        db.exec(`ALTER TABLE ${table} ADD COLUMN ${column}`);
-      } catch {
-        /* column already present */
-      }
-    }
     try {
       db.exec("ALTER TABLE governance_audit ADD COLUMN governance_policy_id TEXT");
     } catch {
@@ -7711,9 +7830,11 @@ export class ControlPlaneDb {
       "action_runner_history_epoch INTEGER",
       "child_message TEXT",
       "withdrawal TEXT",
+      "retirement TEXT",
       "delegated_video_evidence TEXT",
       // #4074: the delegated image reviewer whose verdict backed an Orchestrator approval.
       "delegated_image_review TEXT",
+      "assistant_delegation TEXT",
       "human_fallback TEXT",
       "authority_evaluation TEXT",
       "issue_closure_result TEXT",
@@ -7747,6 +7868,10 @@ export class ControlPlaneDb {
     ]) {
       try { db.exec(`ALTER TABLE workflow_decisions ADD COLUMN ${column}`); } catch { /* already present */ }
     }
+    db.exec(`CREATE INDEX IF NOT EXISTS workflow_assistant_decision_history ON workflow_decisions (
+      json_extract(assistant_delegation, '$.ownerUserId'), json_extract(assistant_delegation, '$.organizationId'),
+      json_extract(assistant_delegation, '$.resolvedAt') DESC, occurrence_id DESC
+    ) WHERE assistant_delegation IS NOT NULL`);
     // #4323: a consumed merge's closure watch. Merges consumed before it existed are not watched:
     // marked once, when the column is added, so none of them is read or reported afterwards.
     let closureWatchAdded = false;
@@ -7764,16 +7889,26 @@ export class ControlPlaneDb {
           OR json_extract(closure_watch, '$.reportPending') IS NOT NULL)`);
     db.exec(`CREATE INDEX IF NOT EXISTS idx_workflow_decisions_held_resume
       ON workflow_decisions(session_id, resolved_at) WHERE resume_state='held'`);
+    db.exec(`CREATE INDEX IF NOT EXISTS idx_workflow_decisions_closure_question
+      ON workflow_decisions(created_at) WHERE category='pr_merge'
+        AND json_extract(closure_watch, '$.report.occurrenceId') IS NOT NULL`);
     db.exec(`CREATE INDEX IF NOT EXISTS idx_workflow_decisions_resume_command
       ON workflow_decisions(resume_command_id) WHERE resume_state='delivering'`);
     // #4067: a campaign's merged branches are found through its consumed merges' Orchestrators.
     db.exec(`CREATE INDEX IF NOT EXISTS idx_workflow_decisions_consumed_merges
       ON workflow_decisions(controlling_session_id) WHERE category='pr_merge' AND status='consumed'`);
+    db.exec(`CREATE INDEX IF NOT EXISTS idx_workflow_decisions_armed_merges
+      ON workflow_decisions(controlling_session_id) WHERE category='pr_merge' AND status='approved' AND action_kind='pr_merge_enqueue'`);
     db.exec(`CREATE INDEX IF NOT EXISTS idx_workflow_decisions_forge_deletions
       ON workflow_decisions(controlling_session_id) WHERE category='merged_branch_deletion' AND forge_action IS NOT NULL`);
+    db.exec(`CREATE INDEX IF NOT EXISTS idx_workflow_decisions_approved_deletions
+      ON workflow_decisions(controlling_session_id) WHERE category='merged_branch_deletion' AND status IN ('approved','consumed')`);
     // An enqueue Wollipog performed is a merge whatever its occurrence's status became meanwhile.
     db.exec(`CREATE INDEX IF NOT EXISTS idx_workflow_decisions_forge_merges
       ON workflow_decisions(controlling_session_id) WHERE category='pr_merge' AND forge_action IS NOT NULL`);
+    db.exec(`CREATE INDEX IF NOT EXISTS idx_workflow_decisions_requester_forge
+      ON workflow_decisions(category, resource_key) WHERE forge_action IS NOT NULL`);
+    db.exec("DROP INDEX IF EXISTS idx_workflow_decisions_ci_reruns");
     admitCampaignEventKinds(db);
     preserveCampaignFollowUpOrigins(db);
     widenCampaignDecisionSubjects(db);
@@ -7814,7 +7949,7 @@ export class ControlPlaneDb {
     );
     db.prepare("DELETE FROM driver_telemetry_hourly WHERE bucket_ts < ?").run(Date.now() - 180 * 86_400_000);
     // Additive migrations for DBs created before discovery columns existed.
-    for (const col of ["version TEXT", "auth_status TEXT", "available INTEGER", "unavailable_reason TEXT", "source TEXT", "installation TEXT", "update_assessment TEXT", "codex_app_server TEXT", "claude_code TEXT", "native_tui_accounting TEXT", "default_provider_account_id TEXT", "provider_account_readiness TEXT", "wsl_agent_control TEXT", "acp TEXT", "registry TEXT", "acp_transport TEXT"]) {
+    for (const col of ["version TEXT", "auth_status TEXT", "available INTEGER", "unavailable_reason TEXT", "source TEXT", "installation TEXT", "update_assessment TEXT", "codex_app_server TEXT", "claude_code TEXT", "native_tui_accounting TEXT", "default_provider_account_id TEXT", "provider_account_readiness TEXT", "provider_readiness TEXT", "wsl_agent_control TEXT", "acp TEXT", "registry TEXT", "acp_transport TEXT", "provider_command_home_write_separation TEXT"]) {
       try {
         db.exec(`ALTER TABLE runner_agents ADD COLUMN ${col}`);
       } catch {
@@ -7898,6 +8033,8 @@ export class ControlPlaneDb {
       "provider_accounts TEXT",
       // Protocol v171 secret-free supervised provider sign-in projections.
       "provider_logins TEXT",
+      // Protocol v403 secret-free Google Antigravity setup projection (Refs #4780).
+      "antigravity_setup TEXT",
     ]) {
       try {
         db.exec(`ALTER TABLE runners ADD COLUMN ${col}`);
@@ -7936,6 +8073,7 @@ export class ControlPlaneDb {
       "provider_account_label TEXT",
       "provider_account_automatically_selected INTEGER NOT NULL DEFAULT 0 CHECK (provider_account_automatically_selected IN (0, 1))",
       "provider_account_switch_failure TEXT",
+      "assistant_thread_health TEXT",
       // #4353: why this session started on its account, as reason codes that name no account.
       "provider_account_selection TEXT",
       // #4138: the runner's pending or failed Location switch for the live session.
@@ -7952,6 +8090,47 @@ export class ControlPlaneDb {
       try { db.exec(`ALTER TABLE sessions ADD COLUMN ${column}`); } catch { /* column already present */ }
     }
     try { db.exec("ALTER TABLE subscription_usage_snapshots ADD COLUMN provider_account_id TEXT"); } catch { /* column already present */ }
+    // #4922: widen subscription_usage_snapshots.provider CHECK constraint to admit 'antigravity'.
+    const subscriptionSchema = db.prepare(
+      "SELECT sql FROM sqlite_schema WHERE type='table' AND name='subscription_usage_snapshots'",
+    ).get() as { sql?: string } | undefined;
+    if (subscriptionSchema?.sql && !subscriptionSchema.sql.includes("'antigravity'")) {
+      db.exec("PRAGMA foreign_keys = OFF");
+      try {
+        db.exec("BEGIN IMMEDIATE");
+        db.exec(`
+          CREATE TABLE subscription_usage_snapshots_v2 (
+            runner_id           TEXT NOT NULL,
+            source_id           TEXT NOT NULL,
+            agent_id            TEXT NOT NULL,
+            provider            TEXT NOT NULL CHECK (provider IN ('codex', 'claude', 'antigravity')),
+            provider_account_id TEXT,
+            snapshot             TEXT NOT NULL,
+            fetched_at           INTEGER NOT NULL,
+            updated_at           INTEGER NOT NULL,
+            PRIMARY KEY (runner_id, source_id),
+            FOREIGN KEY (runner_id) REFERENCES runners(runner_id) ON DELETE CASCADE
+          );
+          INSERT INTO subscription_usage_snapshots_v2
+            (runner_id, source_id, agent_id, provider, provider_account_id, snapshot, fetched_at, updated_at)
+          SELECT runner_id, source_id, agent_id, provider, provider_account_id, snapshot, fetched_at, updated_at
+          FROM subscription_usage_snapshots;
+          DROP TABLE subscription_usage_snapshots;
+          ALTER TABLE subscription_usage_snapshots_v2 RENAME TO subscription_usage_snapshots;
+          CREATE INDEX IF NOT EXISTS idx_subscription_usage_runner
+            ON subscription_usage_snapshots(runner_id, provider, agent_id);
+        `);
+        if (db.prepare("PRAGMA foreign_key_check(subscription_usage_snapshots)").get()) {
+          throw new Error("Invalid runner reference in subscription_usage_snapshots after provider migration");
+        }
+        db.exec("COMMIT");
+      } catch (error) {
+        try { db.exec("ROLLBACK"); } catch { /* not in transaction */ }
+        throw error;
+      } finally {
+        db.exec("PRAGMA foreign_keys = ON");
+      }
+    }
     // #4353: existing rows become fixed policies, keeping their default, revision and legacy fallback.
     for (const column of [
       "mode TEXT NOT NULL DEFAULT 'fixed'",
@@ -8054,8 +8233,10 @@ export class ControlPlaneDb {
       "worktree_recovery TEXT",
       // Protocol v187: a runner-reported prompt held behind a handoff barrier (#1651).
       "queue_hold TEXT",
+      "initial_prompt_state TEXT CHECK (initial_prompt_state IN ('submitted','interrupted'))",
       // Secret-free ACP MCP environment references and explicit directory selections.
       "acp_session_context TEXT",
+      "antigravity_full_control_root TEXT",
       // Protocol v60 immutable launch placement. NULL identifies legacy sessions.
       "execution_target TEXT",
       // Protocol v62 pre-acceptance source/artifact input and content-safe adapter proof.
@@ -8098,6 +8279,10 @@ export class ControlPlaneDb {
       "runner_trim_through_seq INTEGER",
       "runner_trim_event_epoch INTEGER",
       "runner_trimmed_at INTEGER",
+      // The Wollipog Assistant thread this session backs (#4663). The session_role CHECK predates
+      // the assistant role, so its row keeps session_role='normal' and this column carries the
+      // role: rebuilding the sessions table to widen the CHECK is not worth its migration risk.
+      "assistant_thread_id TEXT",
     ]) {
       try {
         db.exec(`ALTER TABLE sessions ADD COLUMN ${col}`);
@@ -8135,6 +8320,7 @@ export class ControlPlaneDb {
     if (!(db.prepare("PRAGMA table_info(orchestrator_settings)").all() as Array<{ name: string }>).some((column) => column.name === "review_policy")) {
       db.exec("ALTER TABLE orchestrator_settings ADD COLUMN review_policy TEXT");
     }
+    const hasLegacyRunMembership = db.prepare("PRAGMA table_info(sessions)").all().some((column) => column.name === "run_id");
     if (needsCreationActorBackfill) {
       // Parent attribution is durable CP-owned proof of agent creation. Existing top-level
       // Orchestrators qualify only when their already-persisted campaign snapshot establishes a
@@ -8147,7 +8333,8 @@ export class ControlPlaneDb {
         `SELECT session.id, session.parent_control, session.orchestrator_policy
          FROM sessions session
          WHERE session.creation_actor IS NULL AND session.permission_mode='orchestrator'
-           AND session.parent_session_id IS NULL AND session.adopted=0 AND session.run_id IS NULL
+           AND session.parent_session_id IS NULL AND session.adopted=0
+           ${hasLegacyRunMembership ? "AND session.run_id IS NULL" : ""}
            AND session.orchestrator_policy IS NOT NULL
            AND NOT EXISTS (SELECT 1 FROM session_side_chats side_chat WHERE side_chat.child_session_id=session.id)`,
       ).all() as unknown as Array<{
@@ -8176,6 +8363,8 @@ export class ControlPlaneDb {
         if (explicitHumanConfiguration || humanSystemDefault) saveCreationActor.run(row.id);
       }
     }
+
+    retireMultiAgentRuns(db, hasLegacyRunMembership);
 
     // Existing Orchestrator sessions become explicitly inspectable without gaining authority.
     // Their current Parent Control fields are preserved and all typed categories remain fail-closed
@@ -8343,6 +8532,7 @@ export class ControlPlaneDb {
     }
     for (const column of [
       "runner_data_dir TEXT",
+      "harness_readiness TEXT",
       "legacy_adoption_epoch TEXT",
       "legacy_adoption_pending INTEGER NOT NULL DEFAULT 0",
       "legacy_adoption_authorized_by TEXT",
@@ -8603,12 +8793,12 @@ export class ControlPlaneDb {
     try {
       installMaintenanceIndexes(db);
       controlPlane.recoverPendingArtifactBlobs();
-      controlPlane.migrateInlineWorkflowArtifacts();
+      controlPlane.migrateInlineArtifacts();
       controlPlane.backfillSessionEventArtifactReferences();
       controlPlane.collectExpiredPreparedPromptImages(Date.now());
       controlPlane.collectOrphanedEventPayloadArtifacts();
       controlPlane.migrateInlineSessionEventPayloads();
-      controlPlane.collectWorkflowArtifactBlobs();
+      controlPlane.collectArtifactBlobs();
       controlPlane.rekeyNestedCampaignChildReports();
       controlPlane.captureUnresetLegacyCampaignReports();
       controlPlane.recordEarlierUnreadLocations(Date.now());
@@ -8650,6 +8840,7 @@ export class ControlPlaneDb {
         throw uninitialized;
       }
       // The same per-connection behavior open sets, so attached writes act exactly as the server's.
+      db.exec(FILE_BACKED_PAGE_CACHE_PRAGMA);
       db.exec("PRAGMA secure_delete = ON;");
       db.exec("PRAGMA foreign_keys = ON;");
       db.exec("PRAGMA recursive_triggers = ON;");
@@ -8765,10 +8956,16 @@ export class ControlPlaneDb {
         reviewSession: safeReviewSessionCapability(meta.runtime.reviewSession),
       }) : null;
       const providerAccounts = runnerSupportsProtocol(protocolVersion, "providerAccounts")
-        ? JSON.stringify(safeProviderAccounts(meta.providerAccounts ?? []))
+        ? JSON.stringify(safeProviderAccounts(meta.providerAccounts ?? [], runnerSupportsProtocol(protocolVersion, "providerSetupReadiness")))
         : null;
       const providerLogins = runnerSupportsProtocol(protocolVersion, "providerLogin")
         ? JSON.stringify(safeProviderLogins(meta.providerLogins ?? []))
+        : null;
+      // v403 (#4780): the register frame's setup replaces the previous connection's. Anything a
+      // supported runner sends that does not validate is stored as not yet reported.
+      const antigravitySetup = runnerSupportsProtocol(protocolVersion, "antigravitySetup") &&
+          validAntigravitySetupView(meta.antigravitySetup)
+        ? JSON.stringify(meta.antigravitySetup)
         : null;
       let containerTargets: string | null = null;
       if (runnerSupportsProtocol(protocolVersion, "containerExecutionTargets")) {
@@ -8792,16 +8989,16 @@ export class ControlPlaneDb {
         this.stmt(
             `UPDATE runners SET hostname=?, os=?, version=?, protocol_version=?, status='online',
                 connected_at=?, last_seen=?, updated_at=?, agents_refreshed_at=NULL,
-                editors=COALESCE(?, editors), runtime=?, container_targets=?, provider_accounts=?, provider_logins=?, capacity_status=NULL WHERE runner_id=?`,
+                editors=COALESCE(?, editors), runtime=?, container_targets=?, provider_accounts=?, provider_logins=?, antigravity_setup=?, capacity_status=NULL WHERE runner_id=?`,
           )
-          .run(meta.hostname, meta.os, meta.version, protocolVersion, now, now, now, editors, runtime, containerTargets, providerAccounts, providerLogins, meta.runnerId);
+          .run(meta.hostname, meta.os, meta.version, protocolVersion, now, now, now, editors, runtime, containerTargets, providerAccounts, providerLogins, antigravitySetup, meta.runnerId);
       } else {
         this.stmt(
             `INSERT INTO runners
-               (runner_id, hostname, os, version, protocol_version, status, connected_at, last_seen, created_at, updated_at, editors, runtime, container_targets, provider_accounts, provider_logins)
-             VALUES (?, ?, ?, ?, ?, 'online', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+               (runner_id, hostname, os, version, protocol_version, status, connected_at, last_seen, created_at, updated_at, editors, runtime, container_targets, provider_accounts, provider_logins, antigravity_setup)
+             VALUES (?, ?, ?, ?, ?, 'online', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           )
-          .run(meta.runnerId, meta.hostname, meta.os, meta.version, protocolVersion, now, now, now, now, editors, runtime, containerTargets, providerAccounts, providerLogins);
+          .run(meta.runnerId, meta.hostname, meta.os, meta.version, protocolVersion, now, now, now, now, editors, runtime, containerTargets, providerAccounts, providerLogins, antigravitySetup);
       }
       // A runner that cannot prove provider retirement now serves its sessions' live generations,
       // so their slots stay held whatever it, or a later runner, attests for them (#3788).
@@ -8853,6 +9050,7 @@ export class ControlPlaneDb {
         !runnerSupportsProtocol(protocolVersion, "runnerLocalAgentEnv"),
         runnerSupportsProtocol(protocolVersion, "nativeTuiAccountingDiagnostics"),
         runnerSupportsProtocol(protocolVersion, "wslSafeLauncher"),
+        runnerSupportsProtocol(protocolVersion, "providerSetupReadiness"),
       );
       if (manageTransaction) this.db.exec("COMMIT");
     } catch (err) {
@@ -8869,6 +9067,7 @@ export class ControlPlaneDb {
     persistEnvironment: boolean,
     persistNativeTuiAccounting: boolean,
     persistWslSafeLauncher: boolean,
+    persistProviderReadiness: boolean,
   ): void {
     this.stmt("DELETE FROM runner_agents WHERE runner_id = ?").run(runnerId);
     const upAgent = this.stmt(
@@ -8877,8 +9076,8 @@ export class ControlPlaneDb {
     );
     const insRa = this.stmt(
       `INSERT INTO runner_agents
-         (runner_id, agent_id, command, args, env, driver, context, capabilities, version, auth_status, available, unavailable_reason, source, installation, update_assessment, codex_app_server, claude_code, native_tui_accounting, default_provider_account_id, wsl_agent_control, acp, registry, acp_transport, provider_account_readiness)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (runner_id, agent_id, command, args, env, driver, context, capabilities, version, auth_status, available, unavailable_reason, source, installation, update_assessment, codex_app_server, claude_code, native_tui_accounting, default_provider_account_id, wsl_agent_control, acp, registry, acp_transport, provider_account_readiness, provider_readiness, provider_command_home_write_separation)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     for (const a of agents) {
       upAgent.run(a.id, a.name, now);
@@ -8909,6 +9108,8 @@ export class ControlPlaneDb {
         a.registry ? JSON.stringify(a.registry) : null,
         a.acpTransport ?? null,
         a.providerAccountReadiness ? JSON.stringify(a.providerAccountReadiness) : null,
+        persistProviderReadiness && safeProviderReadiness(a.providerReadiness) ? JSON.stringify(safeProviderReadiness(a.providerReadiness)) : null,
+        JSON.stringify(knownProviderCommandHomeWriteSeparation(a.providerCommandHomeWriteSeparation)) ?? null,
       );
     }
   }
@@ -8929,6 +9130,7 @@ export class ControlPlaneDb {
         !runnerSupportsProtocol(protocol?.protocol_version, "runnerLocalAgentEnv"),
         runnerSupportsProtocol(protocol?.protocol_version, "nativeTuiAccountingDiagnostics"),
         runnerSupportsProtocol(protocol?.protocol_version, "wslSafeLauncher"),
+        runnerSupportsProtocol(protocol?.protocol_version, "providerSetupReadiness"),
       );
       if (executionTargets !== undefined) {
         if (!runnerSupportsProtocol(protocol?.protocol_version, "targetHarnessInstallations") ||
@@ -8947,7 +9149,7 @@ export class ControlPlaneDb {
           "UPDATE runners SET agents_refreshed_at=?, updated_at=?, editors=COALESCE(?, editors), provider_accounts=COALESCE(?, provider_accounts) WHERE runner_id=?",
         )
         .run(now, now, editors ? JSON.stringify(editors) : null,
-          providerAccounts ? JSON.stringify(safeProviderAccounts(providerAccounts)) : null, runnerId);
+          providerAccounts ? JSON.stringify(safeProviderAccounts(providerAccounts, runnerSupportsProtocol(protocol?.protocol_version, "providerSetupReadiness"))) : null, runnerId);
       this.db.exec("COMMIT");
     } catch (err) {
       this.db.exec("ROLLBACK");
@@ -8970,6 +9172,18 @@ export class ControlPlaneDb {
     const safe = safeReviewSessionCapability(capability);
     const next = safe ? { ...rest, reviewSession: safe } : rest;
     this.stmt("UPDATE runners SET runtime=? WHERE runner_id=?").run(JSON.stringify(next), runnerId);
+  }
+
+  /** Replace one runner's Google Antigravity setup with its validated report (Refs #4780). */
+  updateRunnerAntigravitySetup(runnerId: string, setup: unknown, now: number): void {
+    const protocol = this.stmt("SELECT protocol_version FROM runners WHERE runner_id=?")
+      .get(runnerId) as { protocol_version: number | null } | undefined;
+    if (!runnerSupportsProtocol(protocol?.protocol_version, "antigravitySetup")) {
+      throw new Error("runner does not support Google Antigravity setup");
+    }
+    if (!validAntigravitySetupView(setup)) throw new Error("runner Google Antigravity setup is invalid");
+    this.stmt("UPDATE runners SET antigravity_setup=?, updated_at=? WHERE runner_id=?")
+      .run(JSON.stringify(setup), now, runnerId);
   }
 
   updateRunnerProviderLogins(runnerId: string, logins: ProviderLoginView[], now: number): void {
@@ -9914,6 +10128,26 @@ export class ControlPlaneDb {
   }
 
   /** Reconcile discovery without reviving a user-removed or runner-deletion tombstone. */
+  /** A Location whose folder changed in place (#4319, Orchestrator's read of 43a2a41): nothing shows it
+   * still holds the repository its latest read named. Each campaign keeps that refusal in its durable
+   * record, drops the name from the exclusion, so the Location's own requester is no longer exempt, and
+   * counts the Location as unread, as it was counted by name whoever added it, until a read names it
+   * again. Its runner's next registration reads it, as for any exclusion left for its version. */
+  private unnameMovedLocation(locationId: string, now: number): void {
+    for (const rootId of this.campaignRootIdsRecording(new Set([locationId]))) {
+      const policy = this.sessionOrchestratorPolicy(rootId);
+      const exclusion = policy?.excludedLocations?.find((item) => item.locationId === locationId && item.repository);
+      if (!policy || !exclusion) continue;
+      rememberRefusedRepositories(policy);
+      const owner = this.campaignOwnerForRoot(rootId, policy);
+      const unreadBefore = this.unreadNow(policy, owner);
+      const { repository: _named, ...unnamed } = exclusion;
+      policy.excludedLocations = policy.excludedLocations!.map((item) => item === exclusion ? unnamed : item);
+      this.trackUnreadLocations(policy, unreadBefore, new Set(), owner, new Set([locationId]));
+      this.stmt("UPDATE sessions SET orchestrator_policy=?, updated_at=? WHERE id=?").run(JSON.stringify(policy), now, rootId);
+    }
+  }
+
   private reconcileWorkspaceProjectLocation(
     runnerId: string,
     workspace: { id: string; name: string; path: string },
@@ -9921,11 +10155,12 @@ export class ControlPlaneDb {
     now: number,
   ): ProjectLocationView | null {
     const rows = this.stmt(
-      `SELECT id, project_id, detached_at, removed_at FROM project_locations
+      `SELECT id, project_id, path, detached_at, removed_at FROM project_locations
        WHERE runner_id=? AND workspace_id=? ORDER BY created_at DESC, id DESC`,
     ).all(runnerId, workspace.id) as unknown as Array<{
       id: string;
       project_id: string;
+      path: string;
       detached_at: number | null;
       removed_at: number | null;
     }>;
@@ -9937,6 +10172,8 @@ export class ControlPlaneDb {
            path=?, source=?, last_seen_at=?, updated_at=?
          WHERE runner_id=? AND workspace_id=? AND detached_at IS NULL AND removed_at IS NULL`,
       ).run(workspace.name, workspace.path, source, now, now, runnerId, workspace.id);
+      // A folder that changed in place may hold another repository now (#4319).
+      for (const link of active) if (link.path !== workspace.path) this.unnameMovedLocation(link.id, now);
       for (const link of active) {
         this.stmt(
           `UPDATE projects SET name=?, name_source=?, updated_at=?
@@ -10265,21 +10502,28 @@ export class ControlPlaneDb {
    * it, and revokes then (`CampaignLocations.runnerReconnected`). */
   recordEarlierUnreadLocations(now: number): void {
     // Whatever the root's state: its children can outlive it, and its refusal still binds them.
+    // Any stored exclusion list, a list or not, and any campaign already marked as having lost one.
     for (const { id } of this.stmt(`SELECT id FROM sessions WHERE parent_session_id IS NULL
-      AND CASE WHEN json_valid(orchestrator_policy) THEN json_type(orchestrator_policy, '$.excludedLocations') ELSE NULL END='array'`)
+      AND CASE WHEN json_valid(orchestrator_policy) THEN json_type(orchestrator_policy, '$.excludedLocations') IS NOT NULL
+        OR json_extract(orchestrator_policy, '$.exclusionsLost') = 1 ELSE 0 END`)
       .all() as Array<{ id: string }>) {
       const policy = this.sessionOrchestratorPolicy(id);
       if (!policy) continue;
       const owner = this.campaignOwnerForRoot(id, policy);
       const before = JSON.stringify(policy.unreadLocations ?? []);
+      const lostBefore = policy.exclusionsLost === true;
       const recorded = campaignUnreadLocations(policy);
-      const marks = policy.unreadByConsent ?? [];
+      // What a lost list may have refused is written into the record, so a runner's update before a read
+      // doesn't lift it; someone else's Location is marked as counted by consent, so a revoke can end it.
+      const lost = this.lostExclusionLocations(id, policy);
+      const marks = [...policy.unreadByConsent ?? [], ...lost.filter((item) => !owner || this.projectLocationAddedBy(item.locationId) !== owner).map((item) => item.locationId)];
+      delete policy.exclusionsLost;
       this.trackUnreadLocations(policy, this.unreadNow(policy, owner), new Set(), owner);
-      const unread = new Map([...recorded, ...policy.unreadLocations ?? []].map((item) => [item.locationId, item]));
+      const unread = new Map([...recorded, ...lost, ...policy.unreadLocations ?? []].map((item) => [item.locationId, item]));
       if (unread.size) policy.unreadLocations = [...unread.values()];
       const marked = [...new Set([...marks, ...policy.unreadByConsent ?? []])].filter((locationId) => unread.has(locationId));
       if (marked.length) policy.unreadByConsent = marked;
-      if (JSON.stringify(policy.unreadLocations ?? []) !== before) {
+      if (JSON.stringify(policy.unreadLocations ?? []) !== before || lostBefore) {
         this.stmt("UPDATE sessions SET orchestrator_policy=?, updated_at=? WHERE id=?").run(JSON.stringify(policy), now, id);
       }
     }
@@ -10706,17 +10950,17 @@ export class ControlPlaneDb {
       .run(now, now, runnerId);
   }
 
-  getRunner(runnerId: string): RunnerView | null {
+  getRunner(runnerId: string, options?: { assumeOnline?: boolean }): RunnerView | null {
     const row = this.stmt(
-        "SELECT runner_id, hostname, os, version, status, connected_at, last_seen, protocol_version, agents_refreshed_at, editors, runtime, container_targets, capacity_status, provider_accounts, provider_logins FROM runners WHERE runner_id=?",
+        "SELECT runner_id, hostname, os, version, status, connected_at, last_seen, protocol_version, agents_refreshed_at, editors, runtime, container_targets, capacity_status, provider_accounts, provider_logins, antigravity_setup FROM runners WHERE runner_id=?",
       )
       .get(runnerId) as unknown as RunnerRow | undefined;
-    return row ? this.runnerView(row) : null;
+    return row ? this.runnerView(row, options?.assumeOnline === true) : null;
   }
 
   listRunners(): RunnerView[] {
     const rows = this.stmt(
-        "SELECT runner_id, hostname, os, version, status, connected_at, last_seen, protocol_version, agents_refreshed_at, editors, runtime, container_targets, capacity_status, provider_accounts, provider_logins FROM runners ORDER BY runner_id",
+        "SELECT runner_id, hostname, os, version, status, connected_at, last_seen, protocol_version, agents_refreshed_at, editors, runtime, container_targets, capacity_status, provider_accounts, provider_logins, antigravity_setup FROM runners ORDER BY runner_id",
       )
       .all() as unknown as RunnerRow[];
     return rows.map((r) => this.runnerView(r));
@@ -11268,6 +11512,7 @@ export class ControlPlaneDb {
 
   deleteSkill(skillId: string, now = Date.now()): boolean {
     return this.atomic(() => {
+      preserveSkillRemoval(this.db, skillId, now);
       this.stmt("DELETE FROM skill_machine_versions WHERE skill_id=?").run(skillId);
       this.stmt("DELETE FROM skill_machine_provenance WHERE version_id IN (SELECT id FROM skill_versions WHERE skill_id=?)").run(skillId);
       this.stmt("DELETE FROM skill_git_provenance WHERE version_id IN (SELECT id FROM skill_versions WHERE skill_id=?)").run(skillId);
@@ -13211,8 +13456,14 @@ export class ControlPlaneDb {
     const row = this.stmt("SELECT * FROM campaign_decision_subjects WHERE occurrence_id=?").get(occurrenceId) as
       { campaign_session_id: string; session_id: string; surface: CampaignDecisionSubject["surface"]; request_id: string;
         classification: "decline" | "orchestrator" | null } | undefined;
-    return row ? { campaignSessionId: row.campaign_session_id, sessionId: row.session_id, surface: row.surface,
-      requestId: row.request_id, ...(row.classification ? { classification: row.classification } : {}) } : null;
+    if (!row) return null;
+    const workflowScreen = row.surface === "implementation_question" || row.surface === "owner_decision";
+    const decision = workflowScreen ? this.workflowDecisionByRequestId(row.session_id, row.request_id) : null;
+    return { campaignSessionId: row.campaign_session_id, sessionId: row.session_id, surface: row.surface,
+      requestId: row.request_id, ...(row.classification ? { classification: row.classification } : {}),
+      ...(workflowScreen ? { classificationPending: !row.classification && decision?.status === "pending" &&
+        decision.authority === "human" && decision.authorityEvaluation?.reason === "credential_screen_review" &&
+        decision.authorityEvaluation.credentialScreen?.occurrenceId === occurrenceId } : {}) };
   }
 
   /** The latest check of one subject that did not confirm it (#4104): a refusing verdict, an
@@ -13229,8 +13480,6 @@ export class ControlPlaneDb {
     return row ? this.decisionOccurrenceFromRow(row) : null;
   }
 
-  /** The owner's one classification of an uncertain or failed screen, by compare-and-set: only an
-   * occurrence that routed to a person and has no classification yet accepts one. */
   /** Record the owner's Continue Without an Epic on an epic seed's reading (#4104), once. The seed's
    * own `owner` state, not the occurrence's, is what lets the owner release it. */
   releaseCampaignIssueScopeSeedSubject(occurrenceId: string, userId: string, now: number): boolean {
@@ -13240,12 +13489,15 @@ export class ControlPlaneDb {
     ).run(userId, now, occurrenceId).changes) > 0;
   }
 
+  /** One owner classification of a failed/uncertain screen or a typed model ask. The service
+   * also requires the matching pending human-owned hold; generic asks remain final. */
   classifyCampaignDecision(occurrenceId: string, classification: "decline" | "orchestrator", userId: string, now: number): boolean {
     return Number(this.stmt(
       `UPDATE campaign_decision_subjects SET classification=?, classified_by=?, classified_at=?
        WHERE occurrence_id=? AND classification IS NULL
          AND EXISTS (SELECT 1 FROM decision_occurrences d WHERE d.occurrence_id=campaign_decision_subjects.occurrence_id
-           AND d.state IN ('uncertain','failed'))`,
+           AND (d.state IN ('uncertain','failed') OR (d.kind='credential_screen' AND d.state='decided' AND d.verdict='ask'
+             AND campaign_decision_subjects.surface='implementation_question')))`,
     ).run(classification, userId, now, occurrenceId).changes) > 0;
   }
 
@@ -13642,7 +13894,21 @@ export class ControlPlaneDb {
 
   canAccessSession(principal: AuthPrincipal, sessionId: string): boolean {
     const scope = this.sessionScope(sessionId);
-    return scope ? this.principalCanAccessScope(principal, scope) : false;
+    if (!scope || !this.principalCanAccessScope(principal, scope)) return false;
+    // An Assistant thread's session acts with its owner's Assistant authority (#4663). Only the
+    // thread's own owner reaches it, read from the immutable thread record rather than the
+    // session's scope: organization owners, admins, team members and agents are refused.
+    const thread = this.stmt(`SELECT thread.owner_user_id, thread.organization_id FROM sessions session
+      JOIN assistant_threads thread ON thread.id=session.assistant_thread_id WHERE session.id=?`).get(sessionId) as
+      { owner_user_id: string; organization_id: string } | undefined;
+    if (!thread && !this.isAssistantSession(sessionId)) return true;
+    return Boolean(thread && principal.kind === "human" && principal.userId === thread.owner_user_id &&
+      principal.organizationId === thread.organization_id);
+  }
+
+  /** Whether a session backs a Wollipog Assistant thread (#4663). */
+  isAssistantSession(sessionId: string): boolean {
+    return this.stmt("SELECT 1 FROM sessions WHERE id=? AND assistant_thread_id IS NOT NULL").get(sessionId) !== undefined;
   }
 
   dismissProviderLoginNotice(userId: string, runnerId: string, operationId: string, now = Date.now()): void {
@@ -13690,6 +13956,8 @@ export class ControlPlaneDb {
           // Verification URLs and device codes are bearer-like authentication material. Keep the
           // complete operation projection available only to principals who can mutate this Machine.
           providerLogins: canManage ? this.providerLoginsForPrincipal(principal, runner) : undefined,
+          // The sign-in link is bearer-like and the executable path is host detail: managers only.
+          antigravitySetup: canManage ? runner.antigravitySetup : undefined,
         };
       });
   }
@@ -13753,7 +14021,7 @@ export class ControlPlaneDb {
   sessionListJsonForPrincipal(principal: AuthPrincipal, includeArchived = false, supportsRetryExhaustion = true,
     campaignStatusProtocol: number | null = PROTOCOL_VERSION): string {
     const cached = this.sessionSummaryRead(principal,includeArchived);
-    const currentStatuses = runnerSupportsProtocol(campaignStatusProtocol, "campaignActivityStatus");
+    const currentStatuses = runnerSupportsProtocol(campaignStatusProtocol, "campaignPause");
     if (supportsRetryExhaustion && currentStatuses) return cached.json;
     if (supportsRetryExhaustion) {
       // Only the campaign status needs a fallback (#4070, #4146), and only a campaign with a newer
@@ -13794,7 +14062,9 @@ export class ControlPlaneDb {
       this.sessionSummaryReads.clear();
       this.sessionSummaryReadBytes=0;
     }
-    const sessions=this.listSessionSummaries(principal,includeArchived);
+    // The entry is keyed by its principal, so an agent's narrowed list (#4508) never serves a person.
+    const listed=this.listSessionSummaries(principal,includeArchived);
+    const sessions=principal.kind==="agent" ? withoutProviderAccountNames(listed) : listed;
     const json=JSON.stringify({ sessions });
     const bytes=Buffer.byteLength(json);
     const entry: { revision: string; sessions: SessionView[]; json: string; legacyJson?: string; bytes: number }={ revision,sessions,json,bytes };
@@ -13854,9 +14124,9 @@ export class ControlPlaneDb {
     const columns = `id runner_id workspace_id project_id project_location_id agent_id
       provider_account_id provider_account_label provider_account_automatically_selected provider_account_selection provider_profile_id
       provider_home_wait worktree_switch title title_source provider_updated_at background_work_state background_follow_up background_work_tracking
-      history_quarantine worktree_recovery queue_hold capacity_wait status board_column run_id
+      history_quarantine worktree_recovery queue_hold capacity_wait status board_column
       use_worktree worktree_path archived preview pending_approval parent_control
-      parent_control_policy parent_control_policy_revision orchestrator_policy session_role
+      parent_control_policy parent_control_policy_revision orchestrator_policy session_role assistant_thread_id
       driver model resolved_model effort service_tier permission_mode input_tokens output_tokens
       context_tokens_used context_window cost_usd live_input_tokens live_output_tokens live_cost_usd
       adopted cost_budget_usd parent_session_id
@@ -14159,6 +14429,22 @@ export class ControlPlaneDb {
   }
 
   private sessionAuthorizationSql(principal: AuthPrincipal): { sql: string; params: string[] } {
+    const scope = this.sessionScopeAuthorizationSql(principal);
+    // An Assistant thread's session acts with its owner's Assistant authority, so only that owner
+    // reaches it: never an organization owner or admin, a team member or an agent (#4663).
+    const assistant = principal.kind === "human"
+      ? { sql: `EXISTS (SELECT 1 FROM sessions owned_session JOIN assistant_threads thread ON thread.id=owned_session.assistant_thread_id
+          WHERE owned_session.id=ownership.session_id AND thread.owner_user_id=? AND thread.organization_id=?)`,
+        params: [principal.userId, principal.organizationId] }
+      : { sql: "0", params: [] };
+    return {
+      sql: `(${scope.sql}) AND (NOT EXISTS (SELECT 1 FROM sessions assistant_session
+        WHERE assistant_session.id=ownership.session_id AND assistant_session.assistant_thread_id IS NOT NULL) OR ${assistant.sql})`,
+      params: [...scope.params, ...assistant.params],
+    };
+  }
+
+  private sessionScopeAuthorizationSql(principal: AuthPrincipal): { sql: string; params: string[] } {
     if (principal.kind === "human") {
       if (principal.role === "owner" || principal.role === "admin") {
         return { sql: "ownership.organization_id=?", params: [principal.organizationId] };
@@ -14210,14 +14496,23 @@ export class ControlPlaneDb {
   archiveSessionCandidatePageForPrincipal(
     principal: AuthPrincipal,
     query: ArchiveSessionPageQuery,
+    projectIds?: readonly string[],
   ): {
     sessions: ArchiveSessionCandidate[];
     transcriptSessionIds: string[];
-    facets: { projects: string[]; locations: string[]; agents: string[] };
+    exactIdCandidate: ArchiveSessionCandidate | null;
+    totalCount: number;
+    facets: ArchiveSessionFacets;
   } | { error: string } {
     const window = archiveSessionCursorWindow(query);
     if ("error" in window) return window;
     const authorization = this.sessionAuthorizationSql(principal);
+    // Assistant project restrictions participate in both pagination and facets; filtering the
+    // returned page would leak counts/facets and could skip authorized rows behind hidden ones.
+    if (projectIds !== undefined) {
+      authorization.sql = `(${authorization.sql}) AND session.project_id IN (${projectIds.map(() => "?").join(",") || "NULL"})`;
+      authorization.params.push(...projectIds);
+    }
     const projectSql = "COALESCE(project.name, CASE WHEN session.project_id IS NOT NULL THEN 'Unknown Project' ELSE 'No Project' END)";
     const locationSql = `COALESCE(location.name, workspace_override.display_name, workspace.name,
       workspace_extra.name, session.workspace_id, 'No Location')`;
@@ -14226,6 +14521,14 @@ export class ControlPlaneDb {
       WHEN session.driver='codex' THEN 'Codex — Non-Interactive (codex exec)'
       ELSE COALESCE(agent.name, session.agent_id, session.driver)
     END`;
+    const typePredicates = {
+      assistant: "session.assistant_thread_id IS NOT NULL",
+      orchestrator: `session.session_role='orchestrator' OR
+        (session.session_role IS NULL AND session.permission_mode='${ORCHESTRATOR_PRESET_PERMISSION_MODE}')`,
+      review: "EXISTS (SELECT 1 FROM review_sessions review WHERE review.review_session_id=session.id)",
+    };
+    const sessionTypeSql = `CASE ${ARCHIVE_SESSION_TYPE_PRIORITY.map((type) =>
+      `WHEN ${typePredicates[type]} THEN '${type}'`).join(" ")} ELSE 'normal' END`;
     const pendingArchiveSql = `EXISTS(SELECT 1 FROM session_stop_intents intent
       WHERE intent.session_id=session.id AND intent.archive_after_stop=1)`;
     const stopFailedSql = `EXISTS(SELECT 1 FROM session_stop_intents intent
@@ -14242,6 +14545,24 @@ export class ControlPlaneDb {
       LEFT JOIN workspace_extras workspace_extra
         ON workspace_extra.runner_id=session.runner_id AND workspace_extra.id=session.workspace_id
       LEFT JOIN agent_definitions agent ON agent.id=session.agent_id`;
+    const select = `session.id, session.title, session.project_id, project.name AS project_name,
+      session.workspace_id, ${locationSql} AS location_name,
+      session.agent_id, agent.name AS agent_name, session.driver, session.archived,
+      session.status, session.created_at, session.updated_at, session.archived_at,
+      ${sessionTypeSql} AS session_type,
+      ${pendingArchiveSql} AS pending_archive, ${stopFailedSql} AS stop_failed`;
+    type CandidateRow = {
+      id: string; title: string; project_id: string | null; project_name: string | null;
+      workspace_id: string | null; location_name: string | null; agent_id: string | null;
+      agent_name: string | null; driver: SessionView["driver"]; archived: number;
+      status: SessionStatus; created_at: number; updated_at: number; archived_at: number | null;
+      pending_archive: number; stop_failed: number; session_type: ArchiveSessionType;
+    };
+    const { scope, text, generatedId } = window.search;
+    const probeId = generatedId ?? (scope === "id" ? text : "");
+    const exact = probeId ? this.stmt(
+      `SELECT ${select} ${joins} WHERE session.id=? AND (${authorization.sql})`,
+    ).get(probeId, ...authorization.params) as CandidateRow | undefined : undefined;
     const where = [authorization.sql];
     const params: Array<string | number> = [...authorization.params];
     if (window.archive === "archived") where.push(`(session.archived=1 OR ${pendingArchiveSql})`);
@@ -14256,47 +14577,80 @@ export class ControlPlaneDb {
         params.push(value);
       }
     }
-    if (window.cursor) {
-      where.push("(session.created_at<? OR (session.created_at=? AND session.id>?))");
-      params.push(window.cursor.afterCreatedAt, window.cursor.afterCreatedAt, window.cursor.afterId);
-      where.push("(session.created_at<? OR (session.created_at=? AND session.id>=?))");
-      params.push(window.cursor.anchorCreatedAt, window.cursor.anchorCreatedAt, window.cursor.anchorId);
-    }
-    const q = (query.q ?? "").trim().toLocaleLowerCase();
-    const match = q.length >= 2
+    const q = text.toLowerCase();
+    const transcriptSearch = scope === "transcripts" || (scope === "all" && q.length >= 2);
+    const match = transcriptSearch
       ? q.split(/\s+/).filter(Boolean).slice(0, 16).map((term) => `"${term.replace(/"/g, '""')}"`).join(" ")
       : "";
     const transcriptSql = "session.id IN (SELECT session_id FROM session_events_fts WHERE session_events_fts MATCH ?)";
-    if (q) {
+    const missingFullId = generatedId !== undefined && !exact;
+    if (missingFullId) {
+      // Full-ID lookups have the same empty result for inaccessible and nonexistent sessions,
+      // even when the requested ID appears in an otherwise visible transcript.
+      where.push("0");
+    } else if (q) {
       const escaped = `%${q.replace(/!/g, "!!").replace(/%/g, "!%").replace(/_/g, "!_")}%`;
+      const typeLabelSql = `CASE ${sessionTypeSql} ${Object.entries(ARCHIVE_SESSION_TYPE_LABELS)
+        .map(([type, label]) => `WHEN '${type}' THEN '${label}'`).join(" ")} END`;
       const localSql = `LOWER(session.id || char(10) || session.title || char(10) || ${projectSql} || char(10) ||
         ${locationSql} || char(10) || ${agentSql} || char(10) ||
-        CASE WHEN session.status='input_required' THEN 'Input Required'
+        CASE WHEN session.status='input_required' THEN 'Awaiting Input' || char(10) || 'Input Required'
+             WHEN session.status='idle' THEN 'Awaiting Prompt' || char(10) || 'Idle'
              ELSE UPPER(SUBSTR(session.status, 1, 1)) || SUBSTR(session.status, 2) END || char(10) ||
+        ${typeLabelSql} || char(10) ||
         CASE WHEN session.archived=1 THEN 'Archived' ELSE 'Not Archived' END) LIKE ? ESCAPE '!'`;
-      where.push(match ? `(${localSql} OR ${transcriptSql})` : localSql);
-      params.push(escaped);
-      if (match) params.push(match);
+      if (scope === "transcripts") {
+        where.push(transcriptSql);
+        params.push(match);
+      } else {
+        const metadataSearch = scope === "id" ? "LOWER(session.id) LIKE ? ESCAPE '!'" : localSql;
+        where.push(match ? `(${metadataSearch} OR ${transcriptSql})` : metadataSearch);
+        params.push(escaped);
+        if (match) params.push(match);
+      }
     }
+    // Count every Type under the page's authorization and filters, before applying Type
+    // or cursor fences. The same grouped result supplies the selected Type's page total.
+    const typeCounts = this.stmt(
+      `SELECT ${sessionTypeSql} AS session_type, COUNT(*) AS count
+       ${joins} WHERE ${where.join(" AND ")} GROUP BY session_type`,
+    ).all(...params) as unknown as Array<{ session_type: ArchiveSessionType; count: number }>;
+    const types: ArchiveSessionFacets["types"] = Object.fromEntries(
+      typeCounts.map((row) => [row.session_type, row.count]),
+    );
+    const totalCount = window.type === "all"
+      ? typeCounts.reduce((sum, row) => sum + row.count, 0)
+      : types[window.type] ?? 0;
+    // Assistant visibility is catalog-wide but still bound by the same audience.
+    if (types.assistant === undefined && this.stmt(
+      `SELECT 1 FROM sessions session JOIN session_ownership ownership ON ownership.session_id=session.id
+       WHERE ${authorization.sql} AND ${typePredicates.assistant} LIMIT 1`,
+    ).get(...authorization.params)) types.assistant = 0;
+    if (window.type !== "all") {
+      where.push(`${sessionTypeSql}=?`);
+      params.push(window.type);
+    }
+    const sortSql = {
+      archived_at: "COALESCE(session.archived_at, session.updated_at, session.created_at)",
+      updated_at: "session.updated_at",
+      created_at: "session.created_at",
+    }[window.sort];
+    if (window.cursor) {
+      const { afterValue, afterId, anchorValue, anchorId } = window.cursor;
+      where.push(`(${sortSql}<? OR (${sortSql}=? AND session.id>?))`);
+      params.push(afterValue, afterValue, afterId);
+      where.push(`(${sortSql}<? OR (${sortSql}=? AND session.id>=?))`);
+      params.push(anchorValue, anchorValue, anchorId);
+    }
+    const includeTranscript = Boolean(match) && !missingFullId;
     const rows = this.stmt(
-      `SELECT session.id, session.title, session.project_id, project.name AS project_name,
-              session.workspace_id, ${locationSql} AS location_name,
-              session.agent_id, agent.name AS agent_name, session.driver, session.archived,
-              session.status, session.created_at, ${pendingArchiveSql} AS pending_archive,
-              ${stopFailedSql} AS stop_failed,
-              ${match ? transcriptSql : "0"} AS transcript_match
+      `SELECT ${select}, ${includeTranscript ? transcriptSql : "0"} AS transcript_match
        ${joins}
        WHERE ${where.join(" AND ")}
-       ORDER BY session.created_at DESC, session.id ASC
+       ORDER BY ${sortSql} DESC, session.id ASC
        LIMIT ${ARCHIVE_SESSION_PAGE_SIZE + 1}`,
-    ).all(...(match ? [match, ...params] : params)) as unknown as Array<{
-      id: string; title: string; project_id: string | null; project_name: string | null;
-      workspace_id: string | null; location_name: string | null; agent_id: string | null;
-      agent_name: string | null; driver: SessionView["driver"]; archived: number;
-      status: SessionStatus; created_at: number; pending_archive: number; stop_failed: number;
-      transcript_match: number;
-    }>;
-    const sessions = rows.map((row) => ({
+    ).all(...(includeTranscript ? [match, ...params] : params)) as unknown as Array<CandidateRow & { transcript_match: number }>;
+    const toCandidate = (row: CandidateRow): ArchiveSessionCandidate => ({
       id: row.id,
       title: row.title,
       projectId: row.project_id,
@@ -14311,19 +14665,25 @@ export class ControlPlaneDb {
         ? { archiveStatus: row.stop_failed === 1 ? "stop_failed" as const : "stop_pending" as const }
         : {}),
       status: row.status,
+      type: row.session_type,
       createdAt: row.created_at,
-    }));
+      updatedAt: row.updated_at,
+      archivedAt: row.archived_at ?? undefined,
+    });
     const facetValues = (expression: string): string[] => (this.stmt(
       `SELECT DISTINCT ${expression} AS value ${joins}
        WHERE ${authorization.sql} ORDER BY value LIMIT 500`,
     ).all(...authorization.params) as unknown as Array<{ value: string }>).map((row) => row.value);
     return {
-      sessions,
+      sessions: rows.map(toCandidate),
+      exactIdCandidate: exact ? toCandidate(exact) : null,
+      totalCount,
       transcriptSessionIds: rows.filter((row) => row.transcript_match === 1).map((row) => row.id),
       facets: {
         projects: facetValues(projectSql),
         locations: facetValues(locationSql),
         agents: facetValues(agentSql),
+        types,
       },
     };
   }
@@ -14669,6 +15029,8 @@ export class ControlPlaneDb {
         : input.resource === "project" ? this.projectScope(input.resourceId)
         : input.resource === "session" ? this.sessionScope(input.resourceId) : null;
     if (!currentScope || currentScope.organizationId !== input.scope.organizationId) return false;
+    // An Assistant thread's session belongs to its thread's owner alone (#4663).
+    if (input.resource === "session" && this.isAssistantSession(input.resourceId)) return false;
     const ownerId = input.scope.owner.kind === "organization" ? input.scope.owner.organizationId
       : input.scope.owner.kind === "user" ? input.scope.owner.userId : input.scope.owner.teamId;
     const ownerValid = input.scope.owner.kind === "organization"
@@ -15081,6 +15443,10 @@ export class ControlPlaneDb {
   setBoxStatus(boxId: string, status: BoxStatus, now: number, lastError: string | null = null): void {
     this.stmt("UPDATE boxes SET status=?, last_error=?, updated_at=? WHERE box_id=?")
       .run(status, lastError, now, boxId);
+  }
+
+  setBoxHarnessReadiness(boxId: string, readiness: NonNullable<BoxView["harnessReadiness"]>): void {
+    this.stmt("UPDATE boxes SET harness_readiness=? WHERE box_id=?").run(JSON.stringify(readiness), boxId);
   }
 
   authorizeBoxLegacyDataAdoption(input: {
@@ -15574,7 +15940,7 @@ export class ControlPlaneDb {
    * table has NO foreign key to `runners`, so its rows must be removed explicitly (deleting
    * `sessions`/`runs` cascades their events/members). Returns the runner id + the removed session
    * ids so the caller can broadcast their removal to the UI. */
-  deleteBox(boxId: string): { runnerId: string; sessionIds: string[]; runIds: string[]; podIds: string[] } | null {
+  deleteBox(boxId: string): { runnerId: string; sessionIds: string[] } | null {
     if (this.boxHasPendingLegacyDataAdoption(boxId)) {
       throw new Error("cannot delete the Machine while its legacy SSH account adoption is pending");
     }
@@ -15585,14 +15951,6 @@ export class ControlPlaneDb {
     const sessionIds = (
       this.stmt("SELECT id FROM sessions WHERE runner_id=?").all(row.runner_id) as unknown as { id: string }[]
     ).map((s) => s.id);
-    const runIds = (
-      this.stmt("SELECT id FROM multi_agent_runs WHERE runner_id=?").all(row.runner_id) as unknown as { id: string }[]
-    ).map((r) => r.id);
-    const podIds = (
-      this.stmt(
-        "SELECT DISTINCT m.pod_id AS id FROM pod_members m JOIN sessions s ON s.id=m.session_id WHERE s.runner_id=?",
-      ).all(row.runner_id) as unknown as { id: string }[]
-    ).map((pod) => pod.id);
     this.db.exec("BEGIN");
     try {
       this.detachRunnerProjectLocations(row.runner_id, Date.now());
@@ -15602,10 +15960,10 @@ export class ControlPlaneDb {
       } else {
         for (const sessionId of sessionIds) this.deleteSessionSearchRows(sessionId);
       }
-      this.stmt("DELETE FROM artifacts WHERE run_id IS NULL AND session_id IN (SELECT id FROM sessions WHERE runner_id=?)").run(row.runner_id);
+      this.stmt("DELETE FROM artifacts WHERE session_id IN (SELECT id FROM sessions WHERE runner_id=?)").run(row.runner_id);
       this.campaignBudgets.noteUnpriced(); // before the usage rows the deletion cascades away (#2940)
+      this.assistantThreads.retireRunnerSessionCosts(row.runner_id); // spend is never refunded (#4663)
       this.stmt("DELETE FROM sessions WHERE runner_id=?").run(row.runner_id); // cascades session_events
-      this.stmt("DELETE FROM multi_agent_runs WHERE runner_id=?").run(row.runner_id); // cascades members
       this.stmt("DELETE FROM boxes WHERE box_id=?").run(boxId);
       // No FK ties overrides/extras to runners — clean up explicitly, or a later runner reusing
       // this id would inherit a stale display name / project for a matching workspace id.
@@ -15627,13 +15985,13 @@ export class ControlPlaneDb {
       this.db.exec("ROLLBACK");
       throw err;
     }
-    this.collectWorkflowArtifactBlobs();
-    return { runnerId: row.runner_id, sessionIds, runIds, podIds };
+    this.collectArtifactBlobs();
+    return { runnerId: row.runner_id, sessionIds };
   }
 
   /** Delete a runner record and everything tied to it (agents, workspaces, sessions, runs, and its
    * box row if it was one). Used to drop a stale/offline runner from the dashboard. */
-  deleteRunner(runnerId: string): { sessionIds: string[]; runIds: string[]; podIds: string[] } | null {
+  deleteRunner(runnerId: string): { sessionIds: string[] } | null {
     const exists = this.stmt("SELECT 1 FROM runners WHERE runner_id=?").get(runnerId);
     if (!exists) return null;
     const managedBox = this.stmt("SELECT box_id FROM boxes WHERE runner_id=?").get(runnerId) as
@@ -15645,14 +16003,6 @@ export class ControlPlaneDb {
     const sessionIds = (
       this.stmt("SELECT id FROM sessions WHERE runner_id=?").all(runnerId) as unknown as { id: string }[]
     ).map((s) => s.id);
-    const runIds = (
-      this.stmt("SELECT id FROM multi_agent_runs WHERE runner_id=?").all(runnerId) as unknown as { id: string }[]
-    ).map((r) => r.id);
-    const podIds = (
-      this.stmt(
-        "SELECT DISTINCT m.pod_id AS id FROM pod_members m JOIN sessions s ON s.id=m.session_id WHERE s.runner_id=?",
-      ).all(runnerId) as unknown as { id: string }[]
-    ).map((pod) => pod.id);
     this.db.exec("BEGIN");
     try {
       this.detachRunnerProjectLocations(runnerId, Date.now());
@@ -15662,10 +16012,10 @@ export class ControlPlaneDb {
       } else {
         for (const sessionId of sessionIds) this.deleteSessionSearchRows(sessionId);
       }
-      this.stmt("DELETE FROM artifacts WHERE run_id IS NULL AND session_id IN (SELECT id FROM sessions WHERE runner_id=?)").run(runnerId);
+      this.stmt("DELETE FROM artifacts WHERE session_id IN (SELECT id FROM sessions WHERE runner_id=?)").run(runnerId);
       this.campaignBudgets.noteUnpriced(); // before the usage rows the deletion cascades away (#2940)
+      this.assistantThreads.retireRunnerSessionCosts(runnerId); // spend is never refunded (#4663)
       this.stmt("DELETE FROM sessions WHERE runner_id=?").run(runnerId); // cascades session_events
-      this.stmt("DELETE FROM multi_agent_runs WHERE runner_id=?").run(runnerId); // cascades members
       this.stmt("DELETE FROM boxes WHERE runner_id=?").run(runnerId); // if it was a box
       // No FK ties overrides/extras to runners — clean up explicitly (see deleteBox).
       this.stmt("DELETE FROM machine_overrides WHERE runner_id=?").run(runnerId);
@@ -15686,8 +16036,8 @@ export class ControlPlaneDb {
       this.db.exec("ROLLBACK");
       throw err;
     }
-    this.collectWorkflowArtifactBlobs();
-    return { sessionIds, runIds, podIds };
+    this.collectArtifactBlobs();
+    return { sessionIds };
   }
 
   getBox(boxId: string): BoxView | null {
@@ -15732,6 +16082,7 @@ export class ControlPlaneDb {
       sshTarget: row.ssh_target,
       runnerId: row.runner_id,
       status: row.status as BoxStatus,
+      harnessReadiness: parseJson<BoxView["harnessReadiness"]>(row.harness_readiness) ?? undefined,
       lastError: row.last_error,
       createdAt: row.created_at,
       deployedVersion: row.deployed_version,
@@ -15784,7 +16135,7 @@ export class ControlPlaneDb {
     ).get(sshTarget.trim(), sshPort) as unknown as LegacySshAccountAdoptionRow | undefined) ?? null;
   }
 
-  private runnerView(row: RunnerRow): RunnerView {
+  private runnerView(row: RunnerRow, assumeOnline = false): RunnerView {
     // "Rename project" overrides win over the runner-reported names.
     const overrides = new Map(
       (
@@ -15825,6 +16176,8 @@ export class ControlPlaneDb {
                   ra.native_tui_accounting AS native_tui_accounting,
                   ra.default_provider_account_id AS default_provider_account_id,
                   ra.provider_account_readiness AS provider_account_readiness,
+                  ra.provider_readiness AS provider_readiness,
+                  ra.provider_command_home_write_separation AS provider_command_home_write_separation,
                   ra.wsl_agent_control AS wsl_agent_control,
                   ra.acp AS acp, ra.registry AS registry, ra.acp_transport AS acp_transport
              FROM runner_agents ra JOIN agent_definitions ad ON ad.id = ra.agent_id
@@ -15851,6 +16204,8 @@ export class ControlPlaneDb {
         native_tui_accounting: string | null;
         default_provider_account_id: string | null;
         provider_account_readiness: string | null;
+        provider_readiness: string | null;
+        provider_command_home_write_separation: string | null;
         wsl_agent_control: string | null;
         acp: string | null;
         registry: string | null;
@@ -15879,6 +16234,8 @@ export class ControlPlaneDb {
       nativeTuiAccounting: parseJson<AgentDefinition["nativeTuiAccounting"]>(a.native_tui_accounting) ?? undefined,
       defaultProviderAccountId: a.default_provider_account_id ?? undefined,
       providerAccountReadiness: parseJson<AgentDefinition["providerAccountReadiness"]>(a.provider_account_readiness) ?? undefined,
+      providerReadiness: safeProviderReadiness(parseJson(a.provider_readiness)),
+      providerCommandHomeWriteSeparation: knownProviderCommandHomeWriteSeparation(parseJson(a.provider_command_home_write_separation)),
       wslAgentControl: parseJson<AgentDefinition["wslAgentControl"]>(a.wsl_agent_control) ?? undefined,
       acp: parseJson<AgentDefinition["acp"]>(a.acp) ?? undefined,
       registry: parseJson<AgentDefinition["registry"]>(a.registry) ?? undefined,
@@ -15924,6 +16281,9 @@ export class ControlPlaneDb {
       providerLogins: runnerSupportsProtocol(row.protocol_version, "providerLogin")
         ? (parseJson<ProviderLoginView[]>(row.provider_logins) ?? [])
         : undefined,
+      antigravitySetup: runnerSupportsProtocol(row.protocol_version, "antigravitySetup")
+        ? antigravitySetupFromRow(row.antigravity_setup)
+        : undefined,
       workspaces,
       // The editors COLUMN survives re-registers by design (COALESCE), so gate the VIEW on
       // the registered protocol version: a downgraded runner (or an old runner reusing this
@@ -15961,15 +16321,19 @@ export class ControlPlaneDb {
       };
     }
     if (runnerSupportsProtocol(row.protocol_version, "executionTargets")) {
-      const hostTargets = executionTargetsForRunner(view, this.boxIdForRunner(row.runner_id) !== null);
+      const targetsOnline = assumeOnline || row.status === "online";
+      const hostTargets = executionTargetsForRunner(
+        targetsOnline && view.status !== "online" ? { ...view, status: "online" } : view,
+        this.boxIdForRunner(row.runner_id) !== null,
+      );
       let runnerTargets: ExecutionTargetDefinition[] = [];
       if (runnerSupportsProtocol(row.protocol_version, "containerExecutionTargets")) {
         try {
           const persisted = parseJson<ExecutionTargetDefinition[]>(row.container_targets) ?? [];
           runnerTargets = [
-            ...validateRunnerContainerTargets(row.runner_id, persisted.filter((target) => target.adapter === "container"), row.status === "online"),
+            ...validateRunnerContainerTargets(row.runner_id, persisted.filter((target) => target.adapter === "container"), targetsOnline),
             ...(runnerSupportsProtocol(row.protocol_version, "cloudExecutionHandoffs")
-              ? validateRunnerCloudTargets(row.runner_id, persisted.filter((target) => target.adapter === "cloud"), row.status === "online")
+              ? validateRunnerCloudTargets(row.runner_id, persisted.filter((target) => target.adapter === "cloud"), targetsOnline)
               : []),
           ];
         } catch {
@@ -17483,7 +17847,32 @@ export class ControlPlaneDb {
           // A corrupt row is intentionally replaced, never retained as last-known state.
         }
       }
-      this.stmt("DELETE FROM subscription_usage_snapshots WHERE runner_id=?").run(runnerId);
+      // Runner startup runs general discovery and Antigravity setup concurrently. While a v413+
+      // runner's Antigravity setup is still `checking`, an inventory published before it settles
+      // omits Antigravity; keep persisted Antigravity rows until setup finishes so a subsequent
+      // failure retains cached data. Pre-v413 runners cannot refresh Antigravity usage, so their
+      // inventories always clear stale Antigravity rows.
+      let preserveCheckingAntigravity = false;
+      if (!snapshots.some((snapshot) => snapshot.provider === "antigravity")) {
+        const runnerRow = this.stmt("SELECT antigravity_setup, protocol_version FROM runners WHERE runner_id=?")
+          .get(runnerId) as { antigravity_setup: string | null; protocol_version: number | null } | undefined;
+        if (
+          runnerRow?.antigravity_setup &&
+          runnerSupportsProtocol(runnerRow.protocol_version, "antigravitySubscriptionUsage")
+        ) {
+          try {
+            const setup = JSON.parse(runnerRow.antigravity_setup) as { status?: unknown };
+            preserveCheckingAntigravity = setup.status === "checking";
+          } catch {
+            preserveCheckingAntigravity = false;
+          }
+        }
+      }
+      if (preserveCheckingAntigravity) {
+        this.stmt("DELETE FROM subscription_usage_snapshots WHERE runner_id=? AND provider != 'antigravity'").run(runnerId);
+      } else {
+        this.stmt("DELETE FROM subscription_usage_snapshots WHERE runner_id=?").run(runnerId);
+      }
       for (const snapshot of snapshots) {
         if (snapshot.runnerId !== runnerId) throw new Error("subscription usage inventory runner mismatch");
         this.writeSubscriptionUsageSnapshot(
@@ -17554,7 +17943,10 @@ export class ControlPlaneDb {
           const agent = sourceAgentFor(compatible, preferred, account.provider, account.id);
           return agent ? [{ agent, provider: account.provider, account }] : [];
         }),
-        ...runner.agents.flatMap((agent) => {
+        ...runner.agents.flatMap((agent): Array<{ agent: AgentDefinition; provider: SubscriptionUsageProvider; account: undefined }> => {
+            if (agent.id === ANTIGRAVITY_AGENT_ID && (agent.driver ?? "acp") === "acp") {
+              return [{ agent, provider: "antigravity", account: undefined }];
+            }
             const provider = agent.driver === "codex-app-server"
               ? "codex" as const
               : agent.driver === "claude-code"
@@ -17589,47 +17981,61 @@ export class ControlPlaneDb {
         const recorded = stored.get(`${runner.runnerId}:${sourceId}`);
         // Account source IDs omit the agent. The runner may legitimately probe a WSL agent whose
         // credential home is compatible even when the control plane's display fallback is native.
-        const recordedAgent = account && recorded && runner.agents.find((candidate) => {
-          if (candidate.id !== recorded.agentId || candidate.driver !== agent.driver) return false;
-          const candidateSelection = selectionFor(candidate, provider);
-          if (candidateSelection && candidate.defaultProviderAccountId &&
-              candidate.defaultProviderAccountId !== account.id) return false;
-          if (!candidateSelection || candidate.installation?.id === candidateSelection.installationId) return true;
-          return recorded.state === "unsupported" && !runner.agents.some((other) =>
-            other.driver === candidate.driver &&
-            harnessInstallationContext(other.context) === harnessInstallationContext(candidate.context) &&
-            other.installation?.id === candidateSelection.installationId);
-        });
+        const recordedAgent = account && recorded && (provider === "codex" || provider === "claude")
+          ? runner.agents.find((candidate) => {
+              if (candidate.id !== recorded.agentId || candidate.driver !== agent.driver) return false;
+              const candidateSelection = selectionFor(candidate, provider);
+              if (candidateSelection && candidate.defaultProviderAccountId &&
+                  candidate.defaultProviderAccountId !== account.id) return false;
+              if (!candidateSelection || candidate.installation?.id === candidateSelection.installationId) return true;
+              return recorded.state === "unsupported" && !runner.agents.some((other) =>
+                other.driver === candidate.driver &&
+                harnessInstallationContext(other.context) === harnessInstallationContext(candidate.context) &&
+                other.installation?.id === candidateSelection.installationId);
+            })
+          : undefined;
         const displayAgent = recordedAgent || agent;
-        const selection = selectionFor(displayAgent, provider);
+        const selection = provider === "codex" || provider === "claude" ? selectionFor(displayAgent, provider) : undefined;
         const unsupportedSelection = Boolean(selection &&
           (!runnerSupportsProtocol(runner.protocolVersion, "harnessSelectionBackgroundConsumers") ||
             displayAgent.installation?.id !== selection.installationId ||
             Boolean(account && displayAgent.defaultProviderAccountId &&
               displayAgent.defaultProviderAccountId !== account.id)));
+        const runnerSupportsProviderUsage = provider === "antigravity"
+          ? runnerSupportsProtocol(runner.protocolVersion, "antigravitySubscriptionUsage")
+          : runnerSupportsProtocol(runner.protocolVersion, "subscriptionUsage");
         const persisted = recorded?.agentId === displayAgent.id &&
-          (!unsupportedSelection || recorded.state === "unsupported")
+          (!unsupportedSelection || recorded.state === "unsupported") &&
+          (provider !== "antigravity" || runnerSupportsProviderUsage)
           ? recorded : undefined;
         const fetchedAt = persisted?.fetchedAt ?? runner.lastSeen ?? now;
+        const unsupportedAntigravityCli = provider === "antigravity" &&
+          runnerSupportsProviderUsage &&
+          displayAgent.available === true &&
+          !antigravityCliVersionSupportsUsage(displayAgent.version);
+        const unauthenticatedSource = account?.authStatus === "unauthenticated" ||
+          (provider === "antigravity" && displayAgent.authStatus === "unauthenticated");
         const snapshot: SubscriptionUsageSnapshot = persisted ?? {
           sourceId,
           runnerId: runner.runnerId,
           agentId: displayAgent.id,
           provider,
-          state: unsupportedSelection
+          state: unsupportedSelection || unsupportedAntigravityCli
             ? "unsupported"
-            : account?.authStatus === "unauthenticated"
+            : unauthenticatedSource
               ? "unauthenticated"
-            : runnerSupportsProtocol(runner.protocolVersion, "subscriptionUsage")
+            : runnerSupportsProviderUsage
               ? "unavailable"
               : "unsupported",
           detail: unsupportedSelection
             ? !runnerSupportsProtocol(runner.protocolVersion, "harnessSelectionBackgroundConsumers")
               ? "Update this runner to enforce the selected harness installation for subscription usage."
               : "The selected harness installation is unavailable in this execution context."
-            : account?.authStatus === "unauthenticated"
-            ? `${account.label} is not signed in.`
-            : runnerSupportsProtocol(runner.protocolVersion, "subscriptionUsage")
+            : unsupportedAntigravityCli
+              ? "This Google Antigravity version does not report subscription usage. Update Google Antigravity to view quotas."
+            : unauthenticatedSource
+            ? `${account?.label ?? displayAgent.name} is not signed in.`
+            : runnerSupportsProviderUsage
               ? "This provider has not reported subscription usage yet."
               : "Update this runner to view subscription usage.",
           fetchedAt,
@@ -17638,7 +18044,34 @@ export class ControlPlaneDb {
         };
         // Viewers get a key scoped to their organization, never the runner's fingerprint, so a key
         // groups sources on this screen and correlates nothing beyond it.
-        const { subscriptionIdentity, ...projected } = snapshot;
+        const { subscriptionIdentity, ...projectedBase } = snapshot;
+        const antigravitySetupUnavailable = provider === "antigravity" &&
+          runner.status === "online" &&
+          displayAgent.available !== true &&
+          !unauthenticatedSource &&
+          !unsupportedAntigravityCli &&
+          projectedBase.state === "available";
+        const projected = antigravitySetupUnavailable
+          ? {
+              ...projectedBase,
+              state: "unavailable" as const,
+              detail: projectedBase.detail ?? displayAgent.unavailableReason ?? `${displayAgent.name} is not available on this runner.`,
+            }
+          : projectedBase;
+        const refreshable = provider === "antigravity"
+          ? runnerSupportsProtocol(runner.protocolVersion, "antigravitySubscriptionUsage") &&
+            antigravityUsageProbeable(displayAgent)
+          : Boolean(account) && (provider === "codex" ||
+            (runnerSupportsProtocol(runner.protocolVersion, "claudeSubscriptionUsageRefresh") &&
+              claudeUsageProbeable(displayAgent)));
+        const canReceiveUnmappedAutoProbe =
+          runnerSupportsProtocol(runner.protocolVersion, "subscriptionUsageAutoRefresh") ||
+          runnerSupportsProtocol(runner.protocolVersion, "antigravitySubscriptionUsage");
+        const sweepRefreshable = refreshable || (!account && canReceiveUnmappedAutoProbe && (
+          (provider === "codex" && runnerSupportsProtocol(runner.protocolVersion, "subscriptionUsage")) ||
+          (provider === "claude" && runnerSupportsProtocol(runner.protocolVersion, "claudeSubscriptionUsageRefresh") &&
+            claudeUsageProbeable(displayAgent))
+        ));
         sources.push({
           ...projected,
           ...(subscriptionIdentity === undefined ? {} : {
@@ -17651,10 +18084,10 @@ export class ControlPlaneDb {
           agentName: displayAgent.name,
           runnerStatus: runner.status,
           freshness: runner.status === "offline" || now - fetchedAt > staleAfterMs ? "stale" : "fresh",
-          // Refresh Account names a provider account; a source without one refreshes with Refresh All.
-          refreshable: Boolean(account) && (provider === "codex" ||
-            (runnerSupportsProtocol(runner.protocolVersion, "claudeSubscriptionUsageRefresh") &&
-              claudeUsageProbeable(displayAgent))),
+          // Refresh Account targets a provider account for Codex/Claude, or the opaque sourceId
+          // for Antigravity's runner-shared Google sign-in (v413).
+          refreshable,
+          ...(sweepRefreshable && !refreshable ? { autoRefreshable: true } : {}),
         });
       }
     }
@@ -17695,6 +18128,27 @@ export class ControlPlaneDb {
       | { workspace_path: string | null }
       | undefined;
     return row?.workspace_path ?? null;
+  }
+
+  antigravityFullControlRoot(id: string): string | null {
+    const row = this.stmt("SELECT antigravity_full_control_root FROM sessions WHERE id=?").get(id) as
+      { antigravity_full_control_root: string | null } | undefined;
+    return row?.antigravity_full_control_root ?? null;
+  }
+
+  /** Authenticated discovery identifies the native profile. A configured ACP agent may reuse
+   * its id, but cannot inherit this contract. */
+  nativeAntigravityProfile(runnerId: string, agentId: string | null | undefined): boolean {
+    if (agentId !== ANTIGRAVITY_AGENT_ID) return false;
+    const agent = this.getRunner(runnerId)?.agents.find(candidate => candidate.id === agentId);
+    return agent?.driver === "acp" && agent.context?.kind === "native" && agent.source === "discovered";
+  }
+
+  campaignAntigravityRequester(sessionId: string, controllerId: string): boolean {
+    if (sessionId === controllerId) return false;
+    const row = this.stmt("SELECT runner_id, agent_id, antigravity_full_control_root FROM sessions WHERE id=?").get(sessionId) as
+      { runner_id: string; agent_id: string | null; antigravity_full_control_root: string | null } | undefined;
+    return row?.antigravity_full_control_root === controllerId && this.nativeAntigravityProfile(row.runner_id, row.agent_id);
   }
 
   getAcpSessionContext(id: string): AcpSessionContextConfig | undefined {
@@ -17838,8 +18292,8 @@ export class ControlPlaneDb {
     `).get(targetId, ancestorId));
   }
 
-  /** Descendant request candidates only, so Parent Control does not hydrate complete session views
-   * or scan every archived session. UNION terminates malformed cycles and never returns self. */
+  /** Only descendants with a pending approval need request timestamps or card metadata.
+   * Keep the ancestry walk independent of pending state so it still reaches their children. */
   listSessionDescendantRequestCandidates(ancestorId: string): Array<{
     id: string;
     title: string;
@@ -17884,7 +18338,9 @@ export class ControlPlaneDb {
               )
           ) AS request_created_at_by_id
         FROM descendants d JOIN sessions s ON s.id=d.id
-        WHERE s.id<>? AND NOT EXISTS (SELECT 1 FROM review_sessions WHERE review_session_id=s.id) ORDER BY s.created_at DESC, s.id ASC
+        WHERE s.id<>? AND s.pending_approval IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM review_sessions WHERE review_session_id=s.id)
+        ORDER BY s.created_at DESC, s.id ASC
     `).all(ancestorId, ancestorId) as unknown as Array<{
       id: string;
       title: string;
@@ -17987,6 +18443,15 @@ export class ControlPlaneDb {
     return typeof row?.text === "string" && row.text.length <= 65_536 ? row.text : null;
   }
 
+  /** Read only the end of the latest complete top-level reply, where its last sentence lives. */
+  latestAssistantReplyTail(sessionId: string): string | undefined {
+    const row = this.stmt(`SELECT substr(json_extract(payload, '$.text'), -8192) AS text
+      FROM session_events WHERE session_id=? AND kind='agent_message'
+        AND json_extract(payload, '$.final') = 1 AND json_extract(payload, '$.parentToolUseId') IS NULL
+      ORDER BY seq DESC LIMIT 1`).get(sessionId) as { text: string | null } | undefined;
+    return row?.text ?? undefined;
+  }
+
   /** Bound closure approvals to the most recent delivered, durable queued, immediately sent, or
    * steered assignment. Read only bounded text for classification; each payload already has a digest. */
   issueClosureAssignmentState(sessionId: string) {
@@ -18051,20 +18516,25 @@ export class ControlPlaneDb {
    * a recorded transcript message is never marked. */
   settleCampaignIssueScopeSeed(id: string, messageDigest: string,
     next: { state: "seeded"; epic: number; occurrenceId?: string }
-      | { state: "none"; occurrenceId?: string; grant?: { issueNumbers: readonly number[]; launchRequest: boolean } }
+      | { state: "none"; occurrenceId?: string; grant?: { issueNumbers: readonly number[]; launchRequest: boolean; repository?: string } }
       | { state: "owner"; occurrenceId?: string }, now: number,
     from: "pending" | "owner" = "pending"): boolean {
     const policy = this.sessionOrchestratorPolicy(id);
     if (!policy || policy.issueScope || policy.issueScopeSeed?.state !== from || policy.issueScopeSeed.messageDigest !== messageDigest) return false;
     const grant = next.state === "none" ? next.grant : undefined;
+    const recordedLaunch = policy.repositories?.[0]?.repository.toLowerCase();
     if (grant && (from !== "pending" || policy.control?.mode === "full_control" || policy.issueNumbers?.length ||
         grant.issueNumbers.length < 1 || grant.issueNumbers.length > 100 || new Set(grant.issueNumbers).size !== grant.issueNumbers.length ||
-        grant.issueNumbers.some((n) => !Number.isSafeInteger(n) || n < 1))) return false;
+        grant.issueNumbers.some((n) => !Number.isSafeInteger(n) || n < 1) ||
+        (grant.repository !== undefined && (!campaignRepositoryLocation(grant.repository) ||
+          (recordedLaunch !== undefined && grant.repository.toLowerCase() !== recordedLaunch))))) return false;
     const previous = JSON.stringify(policy);
     policy.issueScopeSeed = { state: next.state, messageDigest, ...(next.occurrenceId ? { occurrenceId: next.occurrenceId } : {}) };
     if (next.state === "seeded") policy.issueScopeProposalEpic = next.epic;
     if (grant) {
       policy.issueNumbers = [...grant.issueNumbers];
+      if (grant.repository !== undefined) policy.issueNumbersRepository = grant.repository.toLowerCase();
+      else delete policy.issueNumbersRepository;
       if (grant.launchRequest) policy.issueNumbersSource = "human_launch_request";
       else delete policy.issueNumbersSource;
     }
@@ -18346,11 +18816,46 @@ export class ControlPlaneDb {
     if (!admission || bound?.category !== "campaign_follow_up_admission" || this.campaignBudgets.governingRoot(rootId) !== rootId) return null;
     const identified = this.campaignFollowUpIdentityContent(rootId, subject, content);
     const identity = campaignFollowUpIdentity(subject, identified);
-    if (bound.identityDigest === identity) return null;
+    const linked = this.campaignBudgets.followUpPublicationIdentity(workItemId, admission.occurrenceId);
+    if ((linked ?? bound.identityDigest) === identity) return null;
     const approved = this.approvedFollowUpAdmission(rootId, subject, identity, admission.occurrenceId);
     if (approved && this.consumeWorkflowDecision(approved, Date.now()) !== null) {
       this.campaignBudgets.noteFollowUpAdmission(rootId, workItemId, approved);
       return null;
+    }
+    // Filling the issue created by this follow-up's consumed, forge-verified publication changes
+    // no admitted work. Titles, recommendation identity and any later issue change remain bound.
+    if (!linked && bound.issue === null && content.issue &&
+        campaignFollowUpIdentity(subject, { ...identified, issue: null }) === bound.identityDigest) {
+      const candidates = subject.kind === "recommendation"
+        ? [this.campaignWorkLedger.recommendation(rootId, subject.recommendationId)].filter((entry) => entry !== null)
+        : this.campaignWorkLedger.recommendations(rootId).filter((entry) => entry.resultingWorkItemId === workItemId);
+      const recommendation = candidates.length === 1 ? candidates[0] : null;
+      if (recommendation?.disposition === "accepted" && !recommendation.duplicateOfId && recommendation.resultingWorkItemId === workItemId) {
+        const rows = this.stmt(`SELECT occurrence_id FROM workflow_decisions WHERE controlling_session_id=?
+          AND category='follow_up_issue_publication' AND status='consumed'
+          AND json_extract(resource_snapshot, '$.recommendationId')=?`).all(rootId, recommendation.id) as Array<{ occurrence_id: string }>;
+        const publication = rows.map((row) => this.workflowDecisionByOccurrence(row.occurrence_id)).find((decision) =>
+          decision?.resourceSnapshot.category === "follow_up_issue_publication" &&
+          decision.resourceSnapshot.repository.toLowerCase() === content.issue!.repository.toLowerCase() &&
+          recommendation.repository.toLowerCase() === content.issue!.repository.toLowerCase() &&
+          campaignPublicationTitle(decision.resourceSnapshot.sanitizedTitle) === campaignPublicationTitle(recommendation.title) &&
+          decision.forgeAction?.kind === "issue_publication" && decision.forgeAction.publicationVerified === true &&
+          decision.forgeAction.publicationCreatedIssue === content.issue!.number &&
+          (decision.forgeAction.outcome === "published" || decision.forgeAction.outcome === "already_published") &&
+          decision.forgeAction.publishedIssue === content.issue!.number);
+        if (publication) {
+          this.campaignBudgets.noteFollowUpPublicationLink(rootId, workItemId, admission.occurrenceId, publication.occurrenceId, identity);
+          const pending = this.campaignFollowUpAdmission(rootId, subject);
+          if (pending?.status === "pending" && pending.resourceSnapshot.category === "campaign_follow_up_admission" &&
+              pending.resourceSnapshot.revises === admission.occurrenceId && pending.resourceSnapshot.identityDigest === identity) {
+            this.stmt("UPDATE workflow_decisions SET status='revoked', resolved_at=? WHERE occurrence_id=? AND status='pending'")
+              .run(Date.now(), pending.occurrenceId);
+            this.retireWorkflowDecisionResume(pending.occurrenceId, Date.now());
+          }
+          return null;
+        }
+      }
     }
     const view = this.campaignBudgets.view(rootId);
     // Another recommendation accepted into the admitted item replaces what the Human approved it as.
@@ -18370,10 +18875,11 @@ export class ControlPlaneDb {
       ? this.campaignWorkLedger.recommendation(rootId, subject.recommendationId)?.title ?? null : null };
   }
 
-  /** Approved, not yet consumed follow-up admissions (#2940), so a ledger write can tell which it consumed. */
-  campaignFollowUpApprovedOccurrences(rootId: string): string[] {
+  /** Unconsumed follow-up admissions, so a ledger write can settle consumption or an exact
+   * pending linkage request superseded by server-verified publication proof. */
+  campaignFollowUpUnconsumedOccurrences(rootId: string): string[] {
     return (this.stmt(`SELECT occurrence_id FROM workflow_decisions WHERE controlling_session_id=? AND session_id=?
-        AND category='campaign_follow_up_admission' AND status='approved'`).all(rootId, rootId) as Array<{ occurrence_id: string }>)
+        AND category='campaign_follow_up_admission' AND status IN ('pending','approved')`).all(rootId, rootId) as Array<{ occurrence_id: string }>)
       .map((row) => row.occurrence_id);
   }
 
@@ -18382,6 +18888,8 @@ export class ControlPlaneDb {
     const rows = this.stmt(`SELECT occurrence_id, status, json_extract(resource_snapshot, '$.title') AS title FROM workflow_decisions
         WHERE controlling_session_id=? AND session_id=? AND category='campaign_follow_up_admission'
         AND (status='pending' OR status='consumed' AND json_extract(resource_snapshot, '$.revises') IS NULL)
+        AND NOT EXISTS (SELECT 1 FROM campaign_budget_included_follow_up_admissions included
+          WHERE included.root_id=workflow_decisions.controlling_session_id AND included.occurrence_id=workflow_decisions.occurrence_id)
         ORDER BY created_at, rowid`).all(rootId, rootId) as Array<{ occurrence_id: string; status: string; title: string }>;
     // An approved change to an admitted follow-up is not another follow-up, so it adds no issue slot.
     return { pending: rows.filter((row) => row.status === "pending").map((row) => ({ occurrenceId: row.occurrence_id, title: row.title })),
@@ -18401,8 +18909,8 @@ export class ControlPlaneDb {
    * allowance, as a Human scope approval re-mints it, so the campaign never runs under a boundary
    * that does not name its limit. Raising the limit raises Maximum Issues by as much, and clearing
    * it lifts Maximum Issues to its ceiling, so the follow-ups it admits can hold issues; lowering
-   * changes neither and revokes nothing already accepted. Like any boundary change, it revokes every
-   * unconsumed decision, which it returns. */
+   * changes neither and revokes nothing already accepted. A raise preserves exact approved
+   * admissions that fit; all other unconsumed decisions are revoked and returned. */
   setCampaignFollowUpLimit(rootId: string, limit: number | null, userId: string, expectedRevision: number, now: number):
     { ok: true; revoked: WorkflowDecisionView[] } | { ok: false; status: number; error: string } {
     this.db.exec("BEGIN IMMEDIATE");
@@ -18446,7 +18954,22 @@ export class ControlPlaneDb {
           WHERE id=? AND parent_control_policy_revision=?`).run(rootId, expectedRevision).changes) !== 1) {
         return refuse(409, "Campaign authority changed; refresh and try again.");
       }
-      const revoked = this.authorityBoundWorkflowDecisionsForController(rootId);
+      const raised = previous !== undefined && (limit === null || limit > previous);
+      const accepted = this.campaignBudgets.view(rootId)!.acceptedFollowUps;
+      const revoked = this.authorityBoundWorkflowDecisionsForController(rootId).filter((decision) => {
+        const snapshot = decision.resourceSnapshot;
+        // Only the threshold and derived issue room changed in this transaction. Preserve an
+        // exact approved admission at the old current revision whose next slot fits the raise.
+        // Pending requests and all other actions retain the existing revocation behavior.
+        if (raised && decision.status === "approved" && decision.policyRevision === expectedRevision &&
+            decision.sessionId === rootId && snapshot.category === "campaign_follow_up_admission" &&
+            (limit === null || accepted < limit)) {
+          this.stmt("UPDATE workflow_decisions SET policy_revision=? WHERE occurrence_id=? AND status='approved'")
+            .run(expectedRevision + 1, decision.occurrenceId);
+          return false;
+        }
+        return true;
+      });
       for (const stale of revoked) {
         this.stmt("UPDATE workflow_decisions SET status='revoked', resolved_at=COALESCE(resolved_at, ?) WHERE occurrence_id=? AND status IN ('pending','approved')").run(now, stale.occurrenceId);
         this.retireWorkflowDecisionResume(stale.occurrenceId, now);
@@ -18594,9 +19117,11 @@ export class ControlPlaneDb {
     try {
       const session = this.getSession(rootId);
       const policy = this.sessionOrchestratorPolicy(rootId);
+      const boundLaunch = policy?.issueScope?.repository.toLowerCase() ?? policy?.issueNumbersRepository?.toLowerCase();
       if (!session || !policy || (session.archived && !this.campaignRootBindsRunningMembers(rootId)) || session.parentSessionId || policy.control?.mode === "full_control" || policy.repositories ||
           session.projectId !== inspected.projectId || session.projectLocationId !== inspected.projectLocationId ||
-          !validCampaignRepositoryList(repositories)) {
+          !validCampaignRepositoryList(repositories) ||
+          (boundLaunch !== undefined && repositories[0]!.repository.toLowerCase() !== boundLaunch)) {
         this.db.exec("ROLLBACK");
         return false;
       }
@@ -18701,6 +19226,10 @@ export class ControlPlaneDb {
           else repositories.push({ repository: join.repository.toLowerCase(), locationIds: [join.locationId] });
         }
         if (!validCampaignRepositoryList(repositories)) return refuse(409, "The campaign cannot hold more repositories or Locations.");
+        const boundLaunch = policy.issueScope?.repository.toLowerCase() ?? policy.issueNumbersRepository?.toLowerCase();
+        if (boundLaunch !== undefined && repositories[0]?.repository.toLowerCase() !== boundLaunch) {
+          return refuse(409, "This campaign's own Location no longer verifies as its recorded launch repository; restore it and retry.");
+        }
         // With no list, the own Location's base is recorded only when another Location joins it.
         if (!listed || policy.repositories) policy.repositories = repositories;
         if (!listed) {
@@ -18742,6 +19271,10 @@ export class ControlPlaneDb {
           else repositories.push({ repository: name, locationIds: [join.locationId] });
         }
         if (!validCampaignRepositoryList(repositories)) return refuse(409, "The campaign cannot hold more repositories or Locations.");
+        const boundLaunch = policy.issueScope?.repository.toLowerCase() ?? policy.issueNumbersRepository?.toLowerCase();
+        if (boundLaunch !== undefined && repositories[0]?.repository.toLowerCase() !== boundLaunch) {
+          return refuse(409, "This campaign's own Location no longer verifies as its recorded launch repository; restore it and retry.");
+        }
         policy.repositories = repositories;
         if (joins.length) {
           policy.locationJoins = [...(policy.locationJoins ?? []), ...joins.map((join) => ({ locationId: join.locationId, name: join.name,
@@ -18932,11 +19465,12 @@ export class ControlPlaneDb {
 
   /** Approval, authority update, and consumption share a transaction: a replay cannot widen scope.
    * It revokes the outstanding decisions the exact approved snapshot names as affected (#3915). A
-   * Human's approval under Full Control re-authorizes the boundary every decision was evaluated
-   * under (re-minting it bumps the policy revision they are bound to), so it still revokes them all. */
+   * Human's approval under Full Control re-authorizes the boundary. Only existing independent
+   * human approvals survive that revision; pending and delegated decisions are revoked. */
   approveCampaignIssueScope(occurrenceId: string, userId: string, now: number, agentSessionId?: string):
-    { decision: WorkflowDecisionView; revoked: WorkflowDecisionView[] } | null {
+    { decision: WorkflowDecisionView; revoked: WorkflowDecisionView[] } | { refusal: string } {
     this.db.exec("BEGIN IMMEDIATE");
+    const refuse = (refusal: string) => { this.db.exec("ROLLBACK"); return { refusal }; };
     try {
       const decision = this.workflowDecisionByOccurrence(occurrenceId);
       const snapshot = decision?.resourceSnapshot;
@@ -18945,28 +19479,36 @@ export class ControlPlaneDb {
       // The change starts from exactly the scope the campaign holds, in every repository (#4118).
       const held = policy?.issueScope ? campaignScopeIssues(policy.issueScope)
         : (policy?.issueNumbers ?? []).map((number) => ({ repository: snapshot?.category === "campaign_issue_scope" ? snapshot.repository : "", number }));
+      const boundRepository = root ? resolvedCampaignLaunchRepository(root) : "";
       if (!decision || decision.status !== "pending" || decision.authority !== (agentSessionId ? "orchestrator" : "human") || snapshot?.category !== "campaign_issue_scope" ||
           !root || !policy || (policy.issueScope?.revision ?? 0) !== snapshot.expectedRevision ||
           JSON.stringify([...(policy.issueNumbers ?? [])].sort((a,b) => a-b)) !== JSON.stringify(snapshot.before) ||
-          (policy.issueScope && policy.issueScope.repository.toLowerCase() !== snapshot.repository) ||
+          boundRepository === null || (boundRepository !== "" && boundRepository !== snapshot.repository) ||
           JSON.stringify(canonicalCampaignIssues(held)) !== JSON.stringify(campaignScopeChangeBefore(snapshot))) {
-        this.db.exec("ROLLBACK"); return null;
+        return refuse("Scope revision, repository, held issues or pending decision authority changed");
       }
       const after = campaignScopeChangeResult(snapshot);
       const boundary = policy.control?.mode === "full_control" ? policy.control.boundary : null;
-      // An Orchestrator proposal the floors admitted (#4282) grows a derived Maximum Issues to fit,
-      // as a first message naming those issues derived it before; it never withholds operations.
+      // An admitted initial proposal may only narrow operations already authorized by the owner.
+      // Its constraint check is bound into the decision; later proposals cannot rewrite that boundary.
+      const firstScope = policy.firstMessageScope;
+      const admitsInitial = firstScope?.state === "established" && firstScope.grant?.status === "proposal" && !firstScope.initialScope;
+      const withheld = snapshot.scopeProposal?.withheldOperations ?? [];
+      const agentWithholds = Boolean(agentSessionId && withheld.length && admitsInitial &&
+        snapshot.scopeProposal?.initial && snapshot.scopeProposal.route === "admitted" && snapshot.scopeProposal.constraintCheck?.verdict === "admit");
+      // An Orchestrator proposal the floors admitted (#4282) grows a derived Maximum Issues to fit.
       const agentGrown = agentSessionId && boundary ? proposalMaxIssues(policy, snapshot, boundary, after.length) : undefined;
+      const derivedFollowUps = boundary ? scopeDerivedFollowUpLimit(policy, boundary, after.length) : undefined;
       if (agentSessionId && (!boundary?.issueAuthority || !snapshot.issueAdmission || agentSessionId !== root.id ||
           snapshot.issueAdmission.boundaryRevision !== boundary.revision || decision.policyRevision !== boundary.revision ||
           boundary.issueScopeRevision !== snapshot.expectedRevision || userId !== boundary.authorizedByUserId ||
-          snapshot.scopeProposal?.withheldOperations.length ||
+          (withheld.length && !agentWithholds) ||
           after.length > this.campaignIssueLimit(root.id, agentGrown ?? boundary.issueAuthority.maxIssues))) {
-        this.db.exec("ROLLBACK"); return null;
+        return refuse("Scope admission, boundary revision, withheld operations or issue capacity no longer match the Orchestrator's authority");
       }
       // Every repository the change names must still be one of the campaign's (#4118).
       const repositories = new Set([snapshot.repository, ...campaignScopeRepositories(root).map((entry) => entry.repository)]);
-      if (after.some((issue) => !repositories.has(issue.repository))) { this.db.exec("ROLLBACK"); return null; }
+      if (after.some((issue) => !repositories.has(issue.repository))) return refuse("A proposed issue's repository left the campaign boundary");
       const scope: import("@wollipog/protocol").CampaignIssueScope = campaignScopeWithIssues({ repository: snapshot.repository,
         issueNumbers: [], revision: snapshot.expectedRevision + 1, authorizedByUserId: userId,
         authorizedAt: agentSessionId ? policy.issueScope!.authorizedAt : now,
@@ -18978,21 +19520,19 @@ export class ControlPlaneDb {
       // it, and nothing is dispatched before it. The launch entry stays first: the root runs there
       // and the boundary requires it. Narrowing only removes entries, and any other repository's
       // Locations show as available. A boundary that can't be re-minted applies nothing.
-      const firstScope = policy.firstMessageScope;
-      const admitsInitial = firstScope?.state === "established" && firstScope.grant?.status === "proposal" && !firstScope.initialScope;
       const limits = admitsInitial ? scopeProposalRepositoryLimits(snapshot.scopeProposal) : [];
       const entries = boundary?.repositories;
       const kept = limits.length && entries ? entries.filter((entry, index) => index === 0 || limits.includes(entry.repository.toLowerCase())) : null;
       const narrowed = Boolean(kept && entries && kept.length !== entries.length);
-      if (narrowed && after.some((issue) => !kept!.some((entry) => entry.repository.toLowerCase() === issue.repository))) { this.db.exec("ROLLBACK"); return null; }
+      if (narrowed && after.some((issue) => !kept!.some((entry) => entry.repository.toLowerCase() === issue.repository))) return refuse("Proposed issues conflict with the initial repository limits");
       const leftOut = narrowed ? entries!.filter((entry) => !kept!.includes(entry)).flatMap((entry) => entry.locationIds.flatMap((locationId) => {
         // A Location no longer in the campaign's Project is never read live: its name isn't this campaign's to show.
         const location = this.getProjectLocation(locationId);
         return location && location.projectId === root.projectId ? [{ locationId, name: location.name, repository: entry.repository.toLowerCase() }] : [];
       })) : [];
-      const reminted = boundary && (agentSessionId ? narrowed : this.boundaryTrailsHumanScope(root.id, policy))
+      const reminted = boundary && (agentSessionId ? narrowed || agentWithholds : this.boundaryTrailsHumanScope(root.id, policy))
         ? remintCampaignBoundary(boundaryWithScopedEpics(narrowed ? { ...boundary, repositories: kept! } : boundary, scope), scope, userId, now) : null;
-      if (narrowed && reminted?.mode !== "full_control") { this.db.exec("ROLLBACK"); return null; }
+      if (narrowed && reminted?.mode !== "full_control") return refuse("The campaign boundary cannot apply the initial repository limits");
       // The owner approving the proposal a failed or uncertain scope grant routed to them (#4102)
       // also sets the derived issue limit that grant could not.
       const grown = reminted?.mode !== "full_control" ? undefined : agentSessionId ? agentGrown
@@ -19000,9 +19540,8 @@ export class ControlPlaneDb {
       if (grown !== undefined && reminted?.mode === "full_control") reminted.boundary.issueAuthority!.maxIssues = grown;
       // The owner approving an Orchestrator's proposal (#4282) also withholds the operations it says
       // the message withholds: narrowing only. An approval that cannot re-mint the boundary applies nothing.
-      const withheld = snapshot.scopeProposal?.withheldOperations ?? [];
       if (withheld.length) {
-        if (reminted?.mode !== "full_control") { this.db.exec("ROLLBACK"); return null; }
+        if (reminted?.mode !== "full_control") return refuse("The campaign boundary cannot apply the proposal's withheld operations");
         reminted.boundary.operations = reminted.boundary.operations.filter((operation) => !withheld.includes(operation));
       }
       // The owner approving an Orchestrator's proposal without lineage (#4267) also raises Maximum
@@ -19010,14 +19549,14 @@ export class ControlPlaneDb {
       // approval that cannot re-mint the boundary, or a limit that moved since, applies nothing.
       if (snapshot.ownerReview?.maxIssuesIncrease) {
         const raised = boundary && reminted?.mode === "full_control" ? ownerReviewMaxIssues(snapshot, boundary) : null;
-        if (raised == null || reminted?.mode !== "full_control") { this.db.exec("ROLLBACK"); return null; }
+        if (raised == null || reminted?.mode !== "full_control") return refuse("The owner-reviewed Maximum Issues or campaign boundary changed");
         reminted.boundary.issueAuthority!.maxIssues = raised;
       }
       // The re-minted boundary's issue limit holds the scope and every slot a consumed publication
       // still reserves, as an explicit authorization's does.
       if (reminted?.mode === "full_control" && reminted.boundary.issueAuthority && after.length +
           this.unsettledPublicationSlots(root.id, scopeSettlements(snapshot)) > this.campaignIssueLimit(root.id, reminted.boundary.issueAuthority.maxIssues)) {
-        this.db.exec("ROLLBACK"); return null;
+        return refuse("Issue capacity changed, counting unsettled publication slots");
       }
       for (const id of [root.id, ...this.campaignDescendantIds(root.id)]) {
         const memberPolicy = this.sessionOrchestratorPolicy(id);
@@ -19033,7 +19572,9 @@ export class ControlPlaneDb {
         // (#4282), whoever approved it: dispatch can start.
         const first = memberPolicy.firstMessageScope;
         if (id === root.id && first?.state === "established" && first.grant?.status === "proposal" && !first.initialScope) {
-          first.initialScope = { admittedAt: now, occurrenceId, requestedCount: snapshot.scopeProposal?.requestedCount ?? null,
+          first.initialScope = { admittedAt: now, occurrenceId, requestedCount: snapshot.scopeProposal?.requestedCount === "all"
+              ? (first.derivedLimits?.maxIssues ? 100 : (reminted?.mode === "full_control" ? reminted.boundary : boundary)?.issueAuthority?.maxIssues ?? 100)
+              : snapshot.scopeProposal?.requestedCount ?? null,
             constraints: [...snapshot.scopeProposal?.constraints ?? []], withheldOperations: [...withheld],
             ...(limits.length ? { repositoryLimits: limits } : {}) };
           if (leftOut.length) memberPolicy.availableLocations = leftOut.slice(-CAMPAIGN_BOUNDARY_LOCATIONS_MAX);
@@ -19051,8 +19592,16 @@ export class ControlPlaneDb {
             if (memberPolicy.control.boundary.evidenceAuthority) memberPolicy.control.boundary.evidenceAuthority.issueScopeRevision = scope.revision;
           }
         }
+        if (derivedFollowUps !== undefined && memberPolicy.control?.mode === "full_control" && memberPolicy.control.boundary.budgetAuthority) {
+          memberPolicy.control.boundary.budgetAuthority.acceptedFollowUps = derivedFollowUps;
+          const issues = memberPolicy.control.boundary.issueAuthority;
+          if (issues && firstScope?.state === "established" && firstScope.derivedLimits?.maxIssues === true) {
+            issues.maxIssues = Math.min(100, Math.max(issues.maxIssues, after.length + derivedFollowUps));
+          }
+        }
         this.stmt("UPDATE sessions SET orchestrator_policy=?, updated_at=? WHERE id=?").run(JSON.stringify(memberPolicy), now, id);
       }
+      if (derivedFollowUps !== undefined && this.campaignBudgets.view(root.id)) this.campaignBudgets.setFollowUpLimit(root.id, derivedFollowUps);
       if (reminted?.mode === "full_control" && Number(this.stmt(`UPDATE sessions SET parent_control_policy_revision=parent_control_policy_revision+1
           WHERE id=? AND parent_control_policy_revision=?`).run(root.id, boundary!.revision).changes) !== 1) {
         throw new Error("Campaign authority changed concurrently");
@@ -19061,8 +19610,19 @@ export class ControlPlaneDb {
         throw new Error("Scope approval was resolved concurrently");
       }
       const affected = new Set(snapshot.affectedDecisions);
-      const revoked = this.authorityBoundWorkflowDecisionsForController(root.id)
-        .filter((stale) => (!agentSessionId && boundary !== null) || narrowed || affected.has(stale.occurrenceId));
+      const outstanding = this.authorityBoundWorkflowDecisionsForController(root.id);
+      const preserved = new Set(!agentSessionId && reminted?.mode === "full_control" && !narrowed && !withheld.length
+        ? outstanding.filter((d) => scopePreservesHumanApproval(this, root.id, snapshot, d, boundary!.revision)).map((d) => d.occurrenceId) : []);
+      const revoked = outstanding.filter((stale) => !preserved.has(stale.occurrenceId) &&
+        ((!agentSessionId && boundary !== null) || narrowed || agentWithholds || affected.has(stale.occurrenceId)));
+      // Carry proven independent human approvals across this scope-only revision. Resource,
+      // actor and armed command remain unchanged; no delegated decision gains authority.
+      if (reminted?.mode === "full_control") for (const id of preserved) {
+        this.stmt(`UPDATE workflow_decisions SET policy_revision=?, authority_evaluation=
+          CASE WHEN authority_evaluation IS NULL THEN NULL ELSE json_set(authority_evaluation, '$.boundaryRevision', ?) END
+          WHERE occurrence_id=? AND authority='human' AND status='approved'`)
+          .run(reminted.boundary.revision, reminted.boundary.revision, id);
+      }
       for (const stale of revoked) {
         this.stmt("UPDATE workflow_decisions SET status='revoked', resolved_at=COALESCE(resolved_at, ?) WHERE occurrence_id=? AND status IN ('pending','approved')").run(now, stale.occurrenceId);
         this.retireWorkflowDecisionResume(stale.occurrenceId, now);
@@ -19182,25 +19742,39 @@ export class ControlPlaneDb {
     return row ? { digest: row.digest, sessionId: row.session_id } : null;
   }
 
+  hasHumanCustomCampaignLaunch(sessionId: string, userId: string): boolean {
+    // A legacy launch has no explicit budget kind. Use its exact retained owner confirmation.
+    return Boolean(this.stmt(`SELECT 1 FROM human_campaign_launches h WHERE h.session_id=? AND h.user_id=?
+      AND (h.custom_budget=1 OR h.custom_budget IS NULL AND EXISTS (
+        SELECT 1 FROM assistant_owner_confirmations c WHERE h.request_id='assistant-'||c.id
+          AND c.owner_user_id=h.user_id AND c.operation='campaign_start' AND c.status IN ('approved','executed')
+          AND json_extract(c.arguments_json,'$.mode')='custom'))`).get(sessionId, userId));
+  }
+
   /** Internal Human admission, never an HTTP/agent-provided grant. All resources and initial
    * reservation commit together; callers may send a provider command only after this returns. */
-  createHumanCampaignLaunch(input: NewSessionInput, principal: HumanPrincipal, requestId: string, digest: string): { session: SessionView; created: boolean } {
+  createHumanCampaignLaunch(input: NewSessionInput, principal: HumanPrincipal, requestId: string, digest: string,
+    customBudget?: CampaignBudgetAuthority): { session: SessionView; created: boolean } {
     const policy = input.orchestratorPolicy;
     const control = policy?.control;
     const boundary = control?.mode === "full_control" ? control.boundary : undefined;
     const scope = policy?.issueScope;
-    if (principal.kind !== "human" || input.parentSessionId || input.creationActor !== "human" || input.role !== "orchestrator" ||
+    const budget = customBudget ?? boundary?.budgetAuthority;
+    if (principal.kind !== "human" || input.parentSessionId || input.creationActor !== "human" || input.role !== "orchestrator" || !policy ||
         input.scope?.owner.kind !== "user" || input.scope.owner.userId !== principal.userId || input.scope.organizationId !== principal.organizationId ||
-        !boundary || !validCampaignControl(control) || !scope || boundary.authorizedByUserId !== principal.userId ||
+        !budget || !validCampaignBudgetAuthority(budget) || budget.concurrency === undefined || budget.acceptedFollowUps === undefined ||
+        !/^[A-Za-z0-9_-]{1,128}$/.test(requestId) || !/^[a-f0-9]{64}$/.test(digest)) {
+      throw new Error("Human campaign launch admission is invalid");
+    }
+    if (customBudget ? (control?.mode === "full_control" || Boolean(customBudget.controlledReview))
+      : (!boundary || !validCampaignControl(control) || !scope || boundary.authorizedByUserId !== principal.userId ||
         scope.authorizedByUserId !== principal.userId || scope.repository !== boundary.repository ||
         scope.revision !== 1 || boundary.issueScopeRevision !== 1 || boundary.revision !== 1 ||
-        scope.authorizedAt !== boundary.authorizedAt || !boundary.budgetAuthority ||
+        scope.authorizedAt !== boundary.authorizedAt ||
         !boundary.issueAuthority || scope.issueNumbers.length > boundary.issueAuthority.maxIssues ||
         scope.issueNumbers.some((n) => !Number.isSafeInteger(n) || n < 1) || new Set(scope.issueNumbers).size !== scope.issueNumbers.length ||
-        JSON.stringify(policy?.issueNumbers) !== JSON.stringify(scope.issueNumbers) ||
-        boundary.budgetAuthority.concurrency === undefined || boundary.budgetAuthority.acceptedFollowUps === undefined ||
-        !input.parentControlPolicy || !/^[A-Za-z0-9_-]{1,128}$/.test(requestId) || !/^[a-f0-9]{64}$/.test(digest)) {
-      throw new Error("Human campaign launch admission is invalid");
+        JSON.stringify(policy.issueNumbers) !== JSON.stringify(scope.issueNumbers) || !input.parentControlPolicy)) {
+      throw new Error("Human campaign launch authority is invalid");
     }
     return this.atomic(() => {
       const existing = this.stmt("SELECT digest,session_id FROM human_campaign_launches WHERE user_id=? AND request_id=?")
@@ -19214,12 +19788,13 @@ export class ControlPlaneDb {
       if (input.config.costBudgetUsd !== undefined) this.updateSessionCostBudget(input.id, input.config.costBudgetUsd, input.now);
       if (input.config.maxToolCalls !== undefined) this.updateSessionMaxToolCalls(input.id, input.config.maxToolCalls, input.now);
       if (input.config.costCheckpointsUsd?.length) this.updateSessionCostCheckpoints(input.id, input.config.costCheckpointsUsd, input.now);
-      this.campaignBudgets.authorize(input.id, boundary.budgetAuthority!);
+      this.campaignBudgets.authorize(input.id, budget);
       const allocation = this.campaignBudgets.allocation(input.id)!;
       if (allocation.costUsd !== undefined) this.updateSessionCostBudget(input.id, allocation.costUsd, input.now);
       if (allocation.toolCalls !== undefined) this.updateSessionMaxToolCalls(input.id, allocation.toolCalls, input.now);
-      this.stmt("INSERT INTO human_campaign_launches VALUES (?,?,?,?, 'committed',?)")
-        .run(principal.userId, requestId, digest, input.id, input.now);
+      this.stmt(`INSERT INTO human_campaign_launches
+        (user_id, request_id, digest, session_id, dispatch_state, created_at, custom_budget) VALUES (?,?,?,?,'committed',?,?)`)
+        .run(principal.userId, requestId, digest, input.id, input.now, customBudget ? 1 : 0);
       return { session: this.getSession(input.id)!, created: true };
     });
   }
@@ -19245,6 +19820,24 @@ export class ControlPlaneDb {
     });
   }
 
+  /** Commit the outcome and the Orchestrator-visible notice together. A duplicate runner report
+   * cannot append another notice, and a restart cannot retain just the outcome. */
+  acceptReviewSessionUpdate(runnerId: string, update: ReviewSessionUpdate, now: number):
+    { view: ReviewSessionView; notice?: SessionEvent } | null {
+    const accepted = this.atomic(() => {
+      if (!this.reviewSessions.accept(runnerId, update, now)) return null;
+      const view = this.reviewSessions.view(update.sessionId)!;
+      if (!view.snapshotFailure || !this.stmt("SELECT 1 FROM sessions WHERE id=?").get(view.requesterSessionId)) return { view };
+      const notice = this.appendEventTransaction(view.requesterSessionId, {
+        kind: "error", nonFatal: true,
+        message: `Review ${view.reviewSessionId}. ${formatReviewSnapshotFailure(view.snapshotFailure)}`,
+      }, now);
+      return { view, notice };
+    });
+    if (accepted?.notice) this.noteCommittedIngest(accepted.view.requesterSessionId, undefined, false);
+    return accepted;
+  }
+
   /** A delegated image reviewer (#4074) exists only together with the review that makes it one. */
   createDelegatedImageReviewSession(input: NewSessionInput, review: NewDelegatedImageReview): SessionView {
     return this.atomic(() => {
@@ -19261,7 +19854,9 @@ export class ControlPlaneDb {
     const userLimits = input.campaignBudgetUserLimits ?? { costUsd: input.config.costBudgetUsd, toolCalls: input.config.maxToolCalls };
     const allocation = budgetRoot ? this.campaignBudgets.prepare(budgetRoot, input.id, { costUsd: input.config.costBudgetUsd, toolCalls: input.config.maxToolCalls }) : null;
     if (budgetView) {
-      const error = this.campaignBudgetAccountingError(input.driver, input.config.model, budgetView.authority.costUsd !== undefined);
+      const error = input.parentSessionId
+        ? this.campaignChildBudgetAccountingError(input, input.config, budgetView.authority.costUsd !== undefined)
+        : this.campaignBudgetAccountingError(input.driver, input.config.model, budgetView.authority.costUsd !== undefined);
       if (error) throw new Error(error);
       input = { ...input, config: { ...input.config,
         ...(allocation?.costUsd === undefined ? {} : { costBudgetUsd: allocation.costUsd }),
@@ -19301,12 +19896,13 @@ export class ControlPlaneDb {
     if (ownsTransaction) this.db.exec("BEGIN");
     try {
       if (budgetRoot && allocation) this.campaignBudgets.admit(budgetRoot, allocation, userLimits);
+      if (budgetRoot && input.driver === "acp") this.campaignBudgets.markCostUnpriced(budgetRoot);
       this.stmt(
          `INSERT INTO sessions
-           (id, runner_id, workspace_id, project_id, project_location_id, agent_id, title, title_source, status, run_id, use_worktree, archived, creation_actor,
+           (id, runner_id, workspace_id, project_id, project_location_id, agent_id, title, title_source, status, use_worktree, archived, creation_actor,
              driver, model, effort, service_tier, permission_mode, parent_control, parent_control_policy,
              parent_control_policy_revision, orchestrator_policy, session_role, workspace_path, acp_session_context, created_at, updated_at,
-             archived_at)
+             archived_at, initial_prompt_state)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
@@ -19318,7 +19914,6 @@ export class ControlPlaneDb {
         input.agentId,
         input.title,
         input.titleSource ?? "generated",
-        input.runId ?? null,
         input.useWorktree ? 1 : 0,
         input.archived ? 1 : 0,
         input.creationActor ?? (input.parentSessionId ? "agent" : null),
@@ -19331,7 +19926,7 @@ export class ControlPlaneDb {
         input.parentControlPolicy ? JSON.stringify(input.parentControlPolicy.decisions) : null,
         input.parentControlPolicy ? 1 : 0,
         input.orchestratorPolicy ? JSON.stringify(input.orchestratorPolicy) : null,
-        input.role ?? (input.orchestratorPolicy
+        input.role === "assistant" ? "normal" : input.role ?? (input.orchestratorPolicy
           ? "orchestrator"
           : sessionRole({ permissionMode: input.config.permissionMode ?? null })),
         input.workspacePath ?? null,
@@ -19339,7 +19934,16 @@ export class ControlPlaneDb {
         input.now,
         input.now,
         input.archived ? input.now : null,
+        input.initialPromptSubmitted ? "submitted" : null,
       );
+      if (input.antigravityFullControlRoot) {
+        this.stmt("UPDATE sessions SET antigravity_full_control_root=? WHERE id=?")
+          .run(input.antigravityFullControlRoot, input.id);
+      }
+      if (input.role === "assistant") {
+        if (!input.assistantThreadId) throw new Error("an assistant session requires its thread");
+        this.stmt("UPDATE sessions SET assistant_thread_id=? WHERE id=?").run(input.assistantThreadId, input.id);
+      }
       if (input.providerAccountId) {
         this.stmt("UPDATE sessions SET provider_account_id=?, provider_account_label=? WHERE id=?")
           .run(input.providerAccountId, input.providerAccountLabel ?? input.providerAccountId, input.id);
@@ -19421,6 +20025,9 @@ export class ControlPlaneDb {
         ?? (scope.owner.kind === "user" ? scope.owner.userId : null);
       if (reviewUserId) this.reviewSettings.attributeSession(input.id, reviewUserId);
       if (input.reviewPolicyCapture) this.reviewSettings.captureSessionPolicy(input.id, reviewUserId, projectId, input.reviewPolicyCapture);
+      if (input.assistantWorkOrigin) this.assistantWork.attachAcceptedOrigin(input.assistantWorkOrigin, input.id);
+      if (input.assistantThreadLaunch) this.assistantThreads.recordLaunch(input.assistantThreadLaunch, input.id, input.now, input.config.costBudgetUsd ?? null);
+      else if (input.parentSessionId) this.assistantThreads.inheritMembership(input.id, input.parentSessionId, input.config.costBudgetUsd ?? null);
       this.enqueueOutboundSessionEventInTransaction({
         sourceKey: `session-created:${input.id}`,
         kind: "session.created",
@@ -19558,6 +20165,10 @@ export class ControlPlaneDb {
             ? JSON.stringify(snap.providerAccountSwitchFailure)
             : null, snap.id);
       }
+      if (snap.assistantThreadHealth !== undefined) {
+        this.stmt("UPDATE sessions SET assistant_thread_health=? WHERE id=?")
+          .run(JSON.stringify(snap.assistantThreadHealth), snap.id);
+      }
       this.writeSessionProviderProfileId(snap.id, snap.providerProfileId);
       this.writeSessionProviderHomeRefusal(snap.id, snap.providerHomeRefusal);
       this.writeSessionProviderHomeWait(snap.id, snap.providerHomeWait);
@@ -19625,7 +20236,7 @@ export class ControlPlaneDb {
       throw new Error("updateSessionFromSnapshot requires an autocommit connection");
     }
     const history = this.atomic(() => this.updateSessionFromSnapshotInTransaction(id, snap, now, "runtime"));
-    if (history?.reset) this.collectWorkflowArtifactBlobs();
+    if (history?.reset) this.collectArtifactBlobs();
     this.maybeMaintainUsageAggregation();
     return history;
   }
@@ -19653,7 +20264,7 @@ export class ControlPlaneDb {
       if (options.fallbackOnRollback && !this.db.isTransaction) return [];
       throw error;
     }
-    if (histories.some((history) => history?.reset)) this.collectWorkflowArtifactBlobs();
+    if (histories.some((history) => history?.reset)) this.collectArtifactBlobs();
     this.maybeMaintainUsageAggregation();
     return histories;
   }
@@ -19673,7 +20284,7 @@ export class ControlPlaneDb {
       before?.();
       return this.updateSessionFromSnapshotInTransaction(snapshot.id, snapshot, now, "runtime");
     }));
-    if (histories.some((history) => history?.reset)) this.collectWorkflowArtifactBlobs();
+    if (histories.some((history) => history?.reset)) this.collectArtifactBlobs();
     this.maybeMaintainUsageAggregation();
     return histories;
   }
@@ -19792,17 +20403,27 @@ export class ControlPlaneDb {
       ? acceptedHandoff.budgetUsd
       : existing?.cost_budget_usd ?? undefined;
     let keepPolicyPause = false;
+    let keepPolicyCards = false;
     try {
       const cur = existing?.pending_approval ? (JSON.parse(existing.pending_approval) as PendingApproval) : null;
-      keepPolicyPause = pendingRequests(cur).some((request) => isPolicyApproval(request)) && !isTerminal(snap.status);
+      keepPolicyCards = pendingRequests(cur).some((request) => isPolicyApproval(request)) && !isTerminal(snap.status);
+      // Async owner cards are CP-owned and survive runner snapshots, but do not own a turn barrier.
+      keepPolicyPause = keepPolicyCards && pendingRequests(cur).some((request) => isPolicyApproval(request) && !request.async);
     } catch {
       /* malformed cached approval — fall through to the snapshot */
     }
     const status = keepPolicyPause ? "input_required" : snap.status;
     const currentPending = parseJson<PendingApproval>(existing?.pending_approval ?? null);
-    const pending = this.withoutSubmittedAsyncQuestions(id, keepPolicyPause
-      ? currentPending
-      : snap.pendingApproval ? pendingApprovalWithOccurrenceIds(snap.pendingApproval, currentPending) : null);
+    const snapshotPending = snap.pendingApproval ? pendingApprovalWithOccurrenceIds(snap.pendingApproval, currentPending) : null;
+    // A CP-owned card must not hide the runner's owner-only relaunch action. Its presence and
+    // retirement follow each authoritative snapshot, even while the CP retains its own question.
+    const retained = pendingRequests(currentPending).filter((request) => request.kind !== "runner_recovery");
+    const recovery = pendingRequests(snapshotPending).filter((request) => request.kind === "runner_recovery" &&
+      !retained.some((current) => current.requestId === request.requestId));
+    const [first, ...rest] = [...retained, ...recovery];
+    const pending = this.withoutSubmittedAsyncQuestions(id, keepPolicyCards
+      ? first ? { ...first, ...(rest.length ? { additionalRequests: rest } : {}) } : null
+      : snapshotPending);
     const pendingJson = pending ? JSON.stringify(pending) : null;
     const snapshotTitleSource = snap.titleSource ?? "generated";
     // The control plane owns explicit rename order. A runner snapshot can carry an OLDER user
@@ -19913,6 +20534,10 @@ export class ControlPlaneDb {
       this.stmt("UPDATE sessions SET provider_account_id=?, provider_account_label=?, provider_account_automatically_selected=? WHERE id=?")
         .run(snap.providerAccountId, snap.providerAccountLabel ?? snap.providerAccountId,
           snap.providerAccountAutomaticallySelected ? 1 : 0, id);
+    }
+    if (snap.assistantThreadHealth !== undefined) {
+      this.stmt("UPDATE sessions SET assistant_thread_health=? WHERE id=?")
+        .run(JSON.stringify(snap.assistantThreadHealth), id);
     }
     this.writeSessionProviderProfileId(id, snap.providerProfileId);
     this.writeSessionProviderHomeRefusal(id, snap.providerHomeRefusal);
@@ -20692,7 +21317,7 @@ export class ControlPlaneDb {
       throw new Error("reconcileRunnerHistory requires an autocommit connection");
     }
     const result = this.atomic(() => this.reconcileRunnerHistoryInTransaction(id, historyEpoch, tailSeq));
-    if (result?.reset) this.collectWorkflowArtifactBlobs();
+    if (result?.reset) this.collectArtifactBlobs();
     return result;
   }
 
@@ -20737,7 +21362,7 @@ export class ControlPlaneDb {
            ORDER BY seq, id`,
       ).all(id) as Array<{ id: number; ts: number }>;
       this.stmt(
-        `DELETE FROM artifacts WHERE session_id=? AND run_id IS NULL
+        `DELETE FROM artifacts WHERE session_id=?
            AND CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.purpose') END='session_event_payload'`,
       ).run(id);
       this.recordChildToolCallPeak(id);
@@ -20922,7 +21547,7 @@ export class ControlPlaneDb {
     try {
       this.preserveCampaignReportsBeforeCacheReset(id);
       this.stmt(
-        `DELETE FROM artifacts WHERE session_id=? AND run_id IS NULL
+        `DELETE FROM artifacts WHERE session_id=?
            AND CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.purpose') END='session_event_payload'`,
       ).run(id);
       this.recordChildToolCallPeak(id);
@@ -20950,7 +21575,7 @@ export class ControlPlaneDb {
       this.stmt("DELETE FROM session_pruned_tool_calls WHERE session_id=?").run(id);
       this.db.exec("COMMIT");
       this.settleIngestRollback(id);
-      this.collectWorkflowArtifactBlobs();
+      this.collectArtifactBlobs();
     } catch (err) {
       this.db.exec("ROLLBACK");
       throw err;
@@ -20961,7 +21586,6 @@ export class ControlPlaneDb {
 
   /** Retention removal and its marker are atomic and safely repeatable after an OS rollback.
    * The pass's final FULL commit flushes them, like archived-history retention batches. */
-  workflowEventRetentionCommit<T>(work: () => T): T { return this.relaxedCommit(work); }
 
   getArchivedHistoryRetentionPolicy(organizationId: string): {
     retentionDays: number | null; prunesFrom: number | null;
@@ -21248,7 +21872,7 @@ export class ControlPlaneDb {
     const batch = this.relaxedCommit(() => this.atomic(() => this.removeArchivedHistoryBatch(sessionId, input)));
     if ("removed" in batch) return { ...batch, finished: false, prunedEvents: 0 };
     const closed = this.atomic(() => this.finishArchivedHistoryPrune(sessionId, input.now, batch.complete));
-    if (closed.removedArtifacts) this.collectWorkflowArtifactBlobs();
+    if (closed.removedArtifacts) this.collectArtifactBlobs();
     if (closed.prunedEvents > 0) this.eventEpochAdvancedListener?.(sessionId);
     return { removed: 0, searchLength: 0, finished: true, prunedEvents: closed.prunedEvents };
   }
@@ -21358,7 +21982,7 @@ export class ControlPlaneDb {
     }
     // Large payloads of the removed events. User prompts, the only events with prompt images, stay.
     const removedArtifacts = Number(this.stmt(
-      `DELETE FROM artifacts WHERE session_id=? AND run_id IS NULL
+      `DELETE FROM artifacts WHERE session_id=?
          AND CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.purpose') END='session_event_payload'
          AND NOT EXISTS (SELECT 1 FROM session_event_artifacts ref WHERE ref.artifact_id=artifacts.id)`,
     ).run(sessionId).changes);
@@ -21431,6 +22055,11 @@ export class ControlPlaneDb {
     // The overloads require provenance for `stopped`; an untyped caller still records a stop that
     // nothing has confirmed rather than one that claims runner evidence it never had.
     const stopWrite = stop ?? { cause: "unrecorded" };
+    if (effectiveStatus === "stopped" && stopWrite.cause === "requested" &&
+        (current?.status === "queued" || current?.status === "starting")) {
+      this.stmt(`UPDATE sessions SET initial_prompt_state='interrupted'
+        WHERE id=? AND initial_prompt_state='submitted'`).run(id);
+    }
     this.writeSessionStopProvenance(id, current?.status, effectiveStatus, stopWrite, now);
     const restorableStop = effectiveStatus === "stopped" && sessionStopRestorable({
       cause: stopWrite.cause,
@@ -21590,6 +22219,13 @@ export class ControlPlaneDb {
   setSessionColumn(id: string, column: BoardColumn | null, now: number): void {
     this.stmt("UPDATE sessions SET board_column=?, updated_at=? WHERE id=?")
       .run(column, now, id);
+  }
+
+  /** A requested Stop interrupted startup, and we have no recorded user turn. A Stop can race
+   * provider admission, so absence of history does not prove the provider never saw the prompt. */
+  hasInterruptedInitialPrompt(id: string): boolean {
+    return Boolean(this.stmt("SELECT 1 FROM sessions WHERE id=? AND initial_prompt_state='interrupted'").get(id)) &&
+      !this.hasCompletedUserMessage(id);
   }
 
   /** Pin a session's resolved launch directory before the legacy workspace-group adapter changes
@@ -22374,6 +23010,21 @@ export class ControlPlaneDb {
       UNION ALL SELECT 1 FROM session_command_invocations WHERE session_id=? LIMIT 1`).get(sessionId, sessionId, sessionId));
   }
 
+  /** Helpers are excluded from implementation bookkeeping, but a live review still blocks completion. */
+  private campaignCompletionChildIds(campaignId: string): string[] {
+    const reviewers = this.stmt(`SELECT reviewer_session_id AS id FROM delegated_image_reviews
+      WHERE root_session_id=? AND state IN ('running','verdict')`).all(campaignId) as Array<{ id: string }>;
+    return [...this.campaignDescendantIds(campaignId), ...reviewers.map(row => row.id)];
+  }
+
+  /** A terminal review is server-proven; retirement is complete only after the normal lifecycle confirms it. */
+  private campaignReviewerCleanup(campaignId: string): string[] {
+    return (this.stmt(`SELECT session.id FROM delegated_image_reviews review JOIN sessions session
+      ON session.id=review.reviewer_session_id WHERE review.root_session_id=? AND review.state IN ('consumed','ended')
+      AND (session.archived=0 OR EXISTS (SELECT 1 FROM session_stop_intents WHERE session_id=session.id))`)
+      .all(campaignId) as Array<{ id: string }>).map(row => row.id);
+  }
+
   campaignDescendantIds(campaignSessionId: string): string[] {
     return (this.stmt(`
       WITH RECURSIVE descendants(id) AS (
@@ -22383,6 +23034,44 @@ export class ControlPlaneDb {
       ) SELECT id FROM descendants WHERE NOT EXISTS (SELECT 1 FROM review_sessions WHERE review_session_id=descendants.id)
         AND NOT EXISTS (SELECT 1 FROM delegated_image_reviews WHERE reviewer_session_id=descendants.id) ORDER BY id
     `).all(campaignSessionId) as unknown as Array<{ id: string }>).map((row) => row.id);
+  }
+
+  /** The recovery sweep needs lifecycle and request facts, without rebuilding session views.
+   * Read steering receipts even for archived children when an uncertain one may survive. */
+  campaignRecoveryDescendants(campaignId: string): Array<Pick<SessionView,
+    "id" | "runnerId" | "workspaceId" | "driver" | "status" | "archived" | "eventEpoch" |
+    "pendingApproval" | "holds" | "steeringAttempts" | "backgroundWorkState"> & { stopStatus?: ArchiveStatus }> {
+    const rows = this.stmt(`
+      SELECT s.id, s.runner_id, s.workspace_id, s.driver, s.status, s.archived, s.event_epoch,
+        s.pending_approval, s.worktree_recovery, s.queue_hold, s.background_work_state,
+        CASE WHEN stop.session_id IS NULL THEN NULL
+          WHEN stop.failed_at IS NULL THEN 'stop_pending' ELSE 'stop_failed' END AS stop_status,
+        EXISTS (SELECT 1 FROM session_steering_attempts attempt
+          WHERE attempt.session_id=s.id AND attempt.disposition='uncertain'
+            AND attempt.receipt_dismissed_at IS NULL) AS uncertain_steering
+      FROM sessions s LEFT JOIN session_stop_intents stop ON stop.session_id=s.id
+      WHERE s.id IN (SELECT value FROM json_each(?)) ORDER BY s.id
+    `).all(JSON.stringify(this.campaignDescendantIds(campaignId))) as unknown as Array<Pick<SessionRow,
+      "id" | "runner_id" | "workspace_id" | "driver" | "status" | "archived" | "event_epoch" |
+      "pending_approval" | "worktree_recovery" | "queue_hold" | "background_work_state"> & {
+        stop_status: ArchiveStatus | null; uncertain_steering: number;
+      }>;
+    return rows.map(row => {
+      const status = row.status as SessionStatus;
+      const archived = row.archived === 1;
+      const observingRequests = !archived && row.stop_status === null;
+      return {
+        id: row.id, runnerId: row.runner_id, workspaceId: row.workspace_id,
+        driver: (row.driver as AgentDriverKind) ?? "acp", status, archived, eventEpoch: row.event_epoch ?? 0,
+        stopStatus: row.stop_status ?? undefined,
+        backgroundWorkState: parseBackgroundWorkState(row.background_work_state),
+        pendingApproval: observingRequests ? parseJson<PendingApproval>(row.pending_approval) : null,
+        holds: observingRequests
+          ? this.sessionHoldsFor(row.id, row.worktree_recovery, isTerminal(status) ? null : row.queue_hold)
+          : undefined,
+        steeringAttempts: row.uncertain_steering ? this.listSteeringAttempts(row.id) : undefined,
+      };
+    });
   }
 
   hasCompletedAgentReportAt(sessionId: string, eventSeq: number): boolean {
@@ -22419,8 +23108,10 @@ export class ControlPlaneDb {
 
   /** Seq of the session's last top-level report when no later report or assignment superseded it,
    * and null when its last word is not a report. Failed/stopped recovery also requires proof that
-   * active commands and ledger assignments did not supersede it. Ordinary idle/completed stored
-   * attestations retain their established rules until a new turn or user message invalidates them. */
+   * active commands and ledger assignments did not supersede it; an ended assignment does not
+   * while the child's history has not moved since it opened
+   * (CAMPAIGN_ATTEMPT_SUPERSEDES_REPORT_SQL). Ordinary idle/completed stored attestations retain
+   * their established rules until a new turn or user message invalidates them. */
   durableFinalReportSeq(sessionId: string): number | null {
     const row = this.stmt(
       `SELECT target.seq AS seq FROM session_events target
@@ -22452,6 +23143,7 @@ export class ControlPlaneDb {
          WHERE assignment.session_id=target.session_id
            AND assignment.start_event_epoch=(SELECT event_epoch FROM sessions WHERE id=target.session_id)
            AND assignment.start_seq>=target.seq
+           AND ${CAMPAIGN_ATTEMPT_SUPERSEDES_REPORT_SQL}
        ) AND NOT EXISTS (
          SELECT 1 FROM session_events assignment
          WHERE assignment.session_id=target.session_id AND assignment.seq>target.seq
@@ -22608,31 +23300,41 @@ export class ControlPlaneDb {
 
   /** A failed attempt is never delivery. A separately verified successor can settle its owed
    * work, leaving any preserved worktree visible as cleanup rather than unverified work. */
-  campaignChildFailureSuperseded(campaignId: string, childId: string): boolean {
+  campaignChildFailureSuperseded(campaignId: string, childId: string, verified?: ReadonlySet<string>): boolean {
     const child = this.stmt("SELECT status FROM sessions WHERE id=?").get(childId) as { status: string } | undefined;
     if (child?.status !== "failed" && !(child?.status === "stopped" && this.sessionStopProvenance(childId)?.confirmation)) return false;
     const attempts = this.stmt("SELECT work_item_id, ordinal, ended_at, end_reason FROM campaign_work_attempts WHERE campaign_session_id=? AND session_id=?")
       .all(campaignId, childId) as Array<{ work_item_id: string; ordinal: number; ended_at: number | null; end_reason: string | null }>;
     if (!attempts.length || this.campaignDescendantIds(childId).length || this.unconsumedWorkflowDecisionsForSession(childId).length) return false;
+    if (attempts.some((attempt) => attempt.ended_at === null ||
+      !["failed", "superseded", "reassigned"].includes(attempt.end_reason ?? ""))) return false;
+    // #4851: delivery facts from one snapshot, never `detail`, which replays every item's timings.
+    const items = this.campaignWorkLedger.deliveryFacts(campaignId, attempts.map((attempt) => attempt.work_item_id));
     return attempts.every((attempt) => {
-      if (attempt.ended_at === null || !["failed", "superseded", "reassigned"].includes(attempt.end_reason ?? "")) return false;
-      const item = this.campaignWorkLedger.detail(campaignId, attempt.work_item_id, Date.now());
+      const item = items.get(attempt.work_item_id);
       if (item?.primaryState !== "delivered") return false;
       return item.attempts.some((successor) => successor.ordinal > attempt.ordinal && successor.sessionId !== childId &&
-        successor.sessionId !== null && this.campaignChildReportVerified(campaignId, successor.sessionId) &&
+        successor.sessionId !== null &&
+        (verified ? verified.has(successor.sessionId) : this.campaignChildReportVerified(campaignId, successor.sessionId)) &&
         item.verifications.some((v) => v.attemptId === successor.id && v.outcome === "delivered"));
     });
   }
 
   /** The root campaign whose verification of this child is current. Verifications are keyed by the
-   * resolved root (#1462); a row under any other id is one the projection never counts. */
-  campaignForVerifiedChild(childSessionId: string): string | null {
+   * resolved root (#1462); a row under any other id is one the projection never counts. A synchronous
+   * sweep can reuse resolved root policies, but each child's report must still be verified. */
+  campaignForVerifiedChild(childSessionId: string, rootPolicies?: Map<string, OrchestratorCampaignPolicy | null>): string | null {
     const row = this.stmt(
       `SELECT campaign_session_id AS id FROM orchestrator_campaign_child_reports
        WHERE child_session_id=? ORDER BY verified_at DESC LIMIT 1`,
     ).get(childSessionId) as { id: string } | undefined;
-    return row && this.resolvedCampaignSessionId(row.id) === row.id &&
-      this.campaignChildReportVerified(row.id, childSessionId) ? row.id : null;
+    if (!row) return null;
+    if (rootPolicies && !rootPolicies.has(row.id)) {
+      const root = this.resolvedCampaignSession(row.id);
+      rootPolicies.set(row.id, root?.id === row.id ? orchestratorCampaignPolicyFromJson(root.orchestrator_policy) : null);
+    }
+    const isRoot = rootPolicies ? Boolean(rootPolicies.get(row.id)) : this.resolvedCampaignSessionId(row.id) === row.id;
+    return isRoot && this.campaignChildReportVerified(row.id, childSessionId) ? row.id : null;
   }
 
   campaignReportRecoverySessionIds(campaignSessionId: string): string[] {
@@ -22677,6 +23379,30 @@ export class ControlPlaneDb {
       }
       return Number(result.changes) === 1;
     });
+  }
+
+  /** The continuation and the child's notice share one durable receipt for a provider refusal. */
+  recordCampaignProviderForgeRefusal(input: {
+    campaignSessionId: string;
+    subjectSessionId: string;
+    occurrenceId: string;
+    attemptedPath: "command" | "managed";
+    message: string;
+    now: number;
+  }): SessionEvent | null {
+    const notice = this.atomic(() => {
+      const recorded = this.recordCampaignContinuationEvent({
+        eventId: `provider_forge_refusal:${input.occurrenceId}:${input.attemptedPath}`,
+        campaignSessionId: input.campaignSessionId,
+        kind: "child_blocked", subjectSessionId: input.subjectSessionId, occurrenceId: input.occurrenceId,
+        subjectStatus: `provider_forge_${input.attemptedPath}`, now: input.now,
+      });
+      return recorded ? this.appendEventTransaction(input.subjectSessionId, {
+        kind: "error", message: input.message, nonFatal: true,
+      }, input.now) : null;
+    });
+    if (notice) this.noteCommittedIngest(input.subjectSessionId, undefined, false);
+    return notice;
   }
 
   /** A write-ahead checkpoint is committed BEFORE any deferred session change. It may survive
@@ -22826,7 +23552,7 @@ export class ControlPlaneDb {
     const row = this.stmt(
       `SELECT MIN(event.created_at) AS at FROM orchestrator_campaign_events event
        WHERE event.campaign_session_id=? AND event.seq>? AND (
-         event.kind IN ('child_blocked','human_blockers_cleared') OR
+         event.kind IN ('child_blocked','human_blockers_cleared','pull_request_stalled') OR
          (event.kind='child_ready' AND COALESCE(event.subject_status,'')!='idle') OR
          (event.kind='request_resolved' AND NOT EXISTS (
            SELECT 1 FROM orchestrator_campaign_request_resolutions resolution
@@ -22853,7 +23579,8 @@ export class ControlPlaneDb {
    * longer than that (campaignChildWaitsExpired). Only an idle child can be waiting: a completed,
    * failed or stopped one has ended. Add any new kind of wait here, so that every reader agrees.
    * A child parked on a merge-queue watch (#4071) waits too, until its wake is handed to the
-   * runner; the watch ends by a runner report or a lost notice, never by a stall bound. */
+   * runner. A queue stall only signals the Orchestrator; a missing polling lease ends the watch
+   * as lost, so an orphaned wait cannot hide a genuinely stuck child (#4543). */
   campaignChildWait(sessionId: string, now: number): CampaignChildWait | null {
     if (this.pullRequestWatches.isParked(sessionId)) return "merge_queue_watch";
     return this.sessionsWithLiveBackgroundJobs([sessionId], now).size > 0 ? "background_job" : null;
@@ -22936,6 +23663,25 @@ export class ControlPlaneDb {
          AND parent_session_id IS NULL AND archived=0
          AND status NOT IN ('completed','failed','stopped') ${runnerId ? "AND runner_id=?" : ""}
        ORDER BY created_at,id`,
+    ).all(...(runnerId ? [runnerId] : [])) as Array<{ id: string }>;
+    return rows.map((row) => row.id);
+  }
+
+  /** Live sessions (including standalone Normal sessions) holding an unacknowledged uncertain
+   * issue closure that needs scheduled read-only reconciliation (#4894). */
+  listUncertainIssueClosureSessionIds(runnerId?: string): string[] {
+    const rows = this.stmt(
+      `SELECT DISTINCT wd.controlling_session_id AS id
+       FROM workflow_decisions wd
+       JOIN sessions s ON s.id = wd.controlling_session_id
+       WHERE wd.category = 'issue_closure'
+         AND wd.status = 'consumed'
+         AND json_extract(wd.issue_closure_result, '$.outcome') = 'uncertain'
+         AND json_extract(wd.issue_closure_result, '$.reconciliation.acknowledgedAt') IS NULL
+         AND s.archived = 0
+         AND s.status NOT IN ('completed','failed','stopped')
+         ${runnerId ? "AND s.runner_id=?" : ""}
+       ORDER BY wd.controlling_session_id`,
     ).all(...(runnerId ? [runnerId] : [])) as Array<{ id: string }>;
     return rows.map((row) => row.id);
   }
@@ -23210,6 +23956,7 @@ export class ControlPlaneDb {
            WHERE child.status IN ('failed','stopped') AND assignment.session_id=target.session_id
              AND assignment.start_event_epoch=child.event_epoch
              AND assignment.start_seq>=target.seq
+             AND ${CAMPAIGN_ATTEMPT_SUPERSEDES_REPORT_SQL}
          )
          AND NOT EXISTS (
            SELECT 1 FROM session_events assignment
@@ -23369,6 +24116,39 @@ export class ControlPlaneDb {
     }
   }
 
+  /** Keyset batches include children of stopped/archived roots. The service rechecks verification,
+   * ancestry, policy, generation and runner compatibility before sending any reconciliation. */
+  archivedChildrenWithRefusedWorktrees(after: string, runnerId?: string): string[] {
+    const rows = this.stmt(
+      `SELECT DISTINCT s.id FROM sessions s
+       JOIN orchestrator_campaign_worktree_cleanup c ON c.child_session_id=s.id
+       WHERE s.archived=1 AND c.status='refused' AND s.id>?
+         AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(s.worktrees)
+           THEN CASE WHEN json_type(s.worktrees)='array' THEN s.worktrees END END) w
+           WHERE json_extract(CASE WHEN w.type='object' THEN w.value END,'$.path')=c.path
+             AND json_extract(CASE WHEN w.type='object' THEN w.value END,'$.id')=c.worktree_id)
+         ${runnerId ? "AND s.runner_id=?" : ""}
+       ORDER BY s.id LIMIT 64`,
+    ).all(after, ...(runnerId ? [runnerId] : [])) as Array<{ id: string }>;
+    return rows.map(row => row.id);
+  }
+
+  /** Only the inventory and archive gate are needed before worktree retirement. */
+  campaignWorktreeRetirementState(sessionId: string): Pick<SessionView, "runnerId" | "archived" | "worktrees"> & {
+    archivePending: boolean;
+  } | null {
+    const row = this.stmt(`
+      SELECT s.runner_id, s.archived, s.worktrees, stop.archive_after_stop
+      FROM sessions s LEFT JOIN session_stop_intents stop ON stop.session_id=s.id WHERE s.id=?
+    `).get(sessionId) as {
+      runner_id: string; archived: number; worktrees: string | null; archive_after_stop: number | null;
+    } | undefined;
+    if (!row) return null;
+    const worktrees = parseJson<SessionWorktreeView[]>(row.worktrees);
+    return { runnerId: row.runner_id, archived: row.archived === 1, archivePending: row.archive_after_stop === 1,
+      worktrees: Array.isArray(worktrees) ? worktrees : undefined };
+  }
+
   campaignWorktreeCleanup(sessionId: string): NonNullable<OrchestratorCampaignProjection["cleanupWorktrees"]> {
     // A SessionView embeds its campaign projection, so read the raw row here to avoid
     // projecting the campaign recursively while its children are being counted.
@@ -23428,9 +24208,10 @@ export class ControlPlaneDb {
   /** The campaign's status and the counts behind it, derived once for both the full projection and
    * the session summary's status-only fact (#2940), so the two can never disagree. Reads no session
    * view, so it cannot re-enter a projection. */
-  private campaignStatusState(campaign: SessionRow, policy: OrchestratorCampaignPolicy, campaignSessionId: string) {
+  private campaignStatusState(campaign: SessionRow, policy: OrchestratorCampaignPolicy, campaignSessionId: string,
+    reads = this.campaignProjectionReads(campaign.id)) {
     const resolvedCampaignId = campaign.id;
-    const childIds = this.campaignDescendantIds(resolvedCampaignId);
+    const childIds = this.campaignCompletionChildIds(resolvedCampaignId);
     const rows = childIds.length ? (this.stmt(
       `SELECT id, runner_id, driver, workspace_id, status, archived, worktree_path, worktrees, pending_approval, worktree_recovery,
               queue_hold
@@ -23440,7 +24221,7 @@ export class ControlPlaneDb {
       worktrees: string | null; pending_approval: string | null; worktree_recovery: string | null;
       queue_hold: string | null;
     }>) : [];
-    const verified = this.validCampaignChildReportIds(resolvedCampaignId);
+    const verified = reads.verifiedReports();
     const pending = this.stmt(
       `SELECT session_id, occurrence_id, authority FROM workflow_decisions
        WHERE controlling_session_id=? AND status='pending'`,
@@ -23459,7 +24240,7 @@ export class ControlPlaneDb {
     let active = 0;
     let blocked = 0;
     let fullyVerified = 0;
-    let cleanupPending = 0;
+    let cleanupPending = reads.reviewerCleanup().length;
     const cleanupWorktrees: NonNullable<OrchestratorCampaignProjection["cleanupWorktrees"]> = [];
     const heldChildren: NonNullable<OrchestratorCampaignProjection["heldChildren"]> = [];
     const genericOrchestratorRequests: Array<{ sessionId: string; occurrenceId: string }> = [];
@@ -23502,7 +24283,7 @@ export class ControlPlaneDb {
       if (childHasHumanRequest) waitingHuman += 1;
       // A retained child may receive more work after verification. Re-check both the exact
       // latest report and terminal-for-review state instead of trusting a durable row forever.
-      const reportVerified = verified.has(child.id) || this.campaignChildFailureSuperseded(resolvedCampaignId, child.id);
+      const reportVerified = verified.has(child.id) || this.campaignChildFailureSuperseded(resolvedCampaignId, child.id, verified);
       const childCleanup = reportVerified && policy.behavior.completion === "stop_and_archive"
         ? this.campaignWorktreeCleanup(child.id) : [];
       cleanupWorktrees.push(...childCleanup);
@@ -23548,7 +24329,8 @@ export class ControlPlaneDb {
     } else {
       for (const child of unverifiedChildren) {
         stuckItems.push({ kind: "unverified_child", sessionId: child.sessionId, status: child.status,
-          reason: child.held ? "The child is held from starting its next turn."
+          reason: this.delegatedImageReviews.isReviewer(child.sessionId) ? "The image review is still live; resolve its evidence decision before retirement."
+            : child.held ? "The child is held from starting its next turn."
             : child.status === "failed" || child.status === "stopped" ? `The child ${child.status === "failed" ? "failed" : "was stopped"} before its report was verified.`
             : child.status === "idle" || child.status === "completed" ? "The child's latest report has not been verified."
             : child.status === "input_required" ? "The child is waiting for input."
@@ -23568,12 +24350,12 @@ export class ControlPlaneDb {
         const rootPending = pendingRequests(parseJson<PendingApproval>(campaign.pending_approval)).length > 0 ||
           pending.some((decision) => decision.session_id === campaign.id);
         const terminal = this.campaignTerminalStatus(resolvedCampaignId, policy,
-          { childCount: total, worktreesPending: cleanupPending > 0, rootPending });
+          { childCount: total, worktreesPending: cleanupPending > 0, rootPending }, reads.recoveryCompletion);
         baseStatus = terminal.status;
         recoveryIds = terminal.recoveryIds;
         if (baseStatus === "stuck") stuckItems.push(...terminal.stuckItems);
         if (baseStatus === "complete_needs_cleanup") {
-          cleanupItems = this.campaignCleanupItems(resolvedCampaignId, cleanupWorktrees, terminal.handoffs);
+          cleanupItems = this.campaignCleanupItems(resolvedCampaignId, cleanupWorktrees, terminal.handoffs, reads.reviewerCleanup());
         }
       }
     }
@@ -23582,7 +24364,7 @@ export class ControlPlaneDb {
     // every view, since a pending continuation is live work, and projected on the root's own view only.
     // A campaign that never had a child has finished nothing, so nothing it owes holds its wake-ups.
     const continuation = this.campaignContinuationProjection(campaign,
-      total === 0 && campaignStatusTerminal(baseStatus) ? "stuck" : baseStatus);
+      total === 0 && campaignStatusTerminal(baseStatus) ? "stuck" : baseStatus, fullControl, reads.continuationAdmission);
     // A campaign whose own wake-up failed or lost its result has a stalled continuation (#1352). It
     // is not live work, so with nothing else live an unfinished campaign reads Campaign Stuck.
     const stalled = continuation.continuation?.state === "failed" ? "continuation_failed" as const
@@ -23595,7 +24377,7 @@ export class ControlPlaneDb {
     if (rows.some((child) => child.archived !== 1 && CAMPAIGN_LIVE_SESSION_STATUSES.has(child.status))) liveKinds.add("child_turn");
     if (this.sessionsWithLiveBackgroundJobs(members, now).size > 0) liveKinds.add("background_job");
     if (continuation.continuation?.state === "pending" || continuation.continuation?.state === "running") liveKinds.add("continuation");
-    if (members.some((id) => this.pullRequestWatches.isParked(id))) liveKinds.add("merge_queue_wait");
+    if (members.some((id) => this.pullRequestWatches.hasLiveWatch(id))) liveKinds.add("merge_queue_wait");
     const repair = this.campaignRepairView(resolvedCampaignId, now);
     if (repair?.state === "running" || worktreesRetiring || this.campaignBranchDeletionInFlight(members, now)) {
       liveKinds.add("server_repair");
@@ -23612,10 +24394,12 @@ export class ControlPlaneDb {
         reason: continuation.continuation.error ? `The campaign's next continuation is held: ${continuation.continuation.error}.`
           : "The campaign's next continuation is held by its current lifecycle." });
     }
-    const status: OrchestratorCampaignStatus = baseStatus === "waiting_human" ? "waiting_human" : live.length > 0 ? "active" : baseStatus;
+    const paused = this.campaignPaused(resolvedCampaignId);
+    if (paused) { stuckItems.length = 0; cleanupItems.length = 0; }
+    const status: OrchestratorCampaignStatus = paused ? "paused" : baseStatus === "waiting_human" ? "waiting_human" : live.length > 0 ? "active" : baseStatus;
     // What the server's one automatic repair is keyed to: the identity of every leftover, never a
     // time or a reason, so the same leftovers are tried once and any change tries again.
-    const leftoverDigest = baseStatus === "stuck" || baseStatus === "complete_needs_cleanup"
+    const leftoverDigest = !paused && (baseStatus === "stuck" || baseStatus === "complete_needs_cleanup")
       ? campaignLeftoverDigest(baseStatus, stuckItems, cleanupItems, recoveryIds) : null;
     const activity: CampaignActivityView = { live, ...(repair ? { repair } : {}) };
     return { childIds, pendingHuman, pendingOrchestrator, pendingGenericHuman, pendingGenericOrchestrator, humanRequestTokens, orchestratorRequestTokens, waitingHuman, active, blocked, fullyVerified, cleanupPending, cleanupWorktrees, heldChildren, total, continuation, stalled, status, baseStatus, activity, cleanupItems, stuckItems, leftoverDigest };
@@ -23635,24 +24419,30 @@ export class ControlPlaneDb {
    * waiting on a person, reads Waiting for You. Reads rows only, never a SessionView.
    */
   private campaignTerminalStatus(campaignId: string, policy: OrchestratorCampaignPolicy,
-    facts: { childCount: number; worktreesPending: boolean; rootPending: boolean }): {
+    facts: { childCount: number; worktreesPending: boolean; rootPending: boolean },
+    readCompletion: () => ReturnType<ControlPlaneDb["campaignRecoveryCompletion"]>): {
     status: "waiting_human" | "complete_needs_cleanup" | "verified_complete" | "stuck";
     recoveryIds: string[];
     stuckItems: CampaignStuckItem[];
     handoffs: OrchestratorCampaignHandoff[];
   } {
-    const completion = this.campaignRecoveryCompletion(campaignId);
+    const completion = readCompletion();
     const ledger = this.campaignWorkLedger.completionFacts(campaignId);
     const fullControl = policy.control?.mode === "full_control";
     const scope = fullControl ? policy.issueScope : undefined;
     // Only a completion check that ran judged the in-scope original items; when it could not run
     // (a worktree retirement still pending, or no child at all), they count as agent work here.
     const scopeJudged = completion.state !== "children_unfinished";
-    const agentWork = ledger.agentUnfinished.filter((item) => !(scopeJudged && scope && item.origin === "original" && item.issue &&
+    const closedEpics = this.memberProvenEpicClosures(campaignId);
+    const unknownEpicHistory = new Set(ledger.agentUnfinished.filter((item) => item.issue &&
+      closedEpics.has(`${item.issue.repository.toLowerCase()}#${item.issue.number}`) &&
+      this.campaignWorkLedger.epicTrackingHistoryUnavailable(campaignId, item.id)).map((item) => item.id));
+    const agentWork = ledger.agentUnfinished.filter((item) => unknownEpicHistory.has(item.id) || !(scopeJudged && scope && item.origin === "original" && item.issue &&
       item.issue.repository.toLowerCase() === scope.repository.toLowerCase() && scope.issueNumbers.includes(item.issue.number) &&
       policy.issueNumbers?.includes(item.issue.number)));
     const stuckItems: CampaignStuckItem[] = agentWork.map((item) => ({ kind: "work_item", workItemId: item.id, issue: item.issue,
-      reason: "Committed work is not delivered and no agent is working on it." }));
+      reason: unknownEpicHistory.has(item.id) ? issueClosureDeliveryGap("epic_tracking_history_unavailable", { workItemId: item.id }).summary
+        : "Committed work is not delivered and no agent is working on it." }));
     const result = (status: "waiting_human" | "complete_needs_cleanup" | "verified_complete" | "stuck") =>
       ({ status, recoveryIds: completion.recoveryIds, stuckItems: status === "stuck" ? stuckItems : [], handoffs: ledger.handoffs });
     if (completion.state === "recovery_ready" || completion.state === "recovery_held") {
@@ -23695,8 +24485,18 @@ export class ControlPlaneDb {
    * work items handed to a person or an outside party. Bounded by CAMPAIGN_CLEANUP_ITEMS_LIMIT. */
   private campaignCleanupItems(campaignId: string,
     worktrees: NonNullable<OrchestratorCampaignProjection["cleanupWorktrees"]>,
-    handoffs: readonly OrchestratorCampaignHandoff[]): CampaignCleanupItem[] {
-    const items: CampaignCleanupItem[] = [];
+    handoffs: readonly OrchestratorCampaignHandoff[],
+    reviewerCleanup: readonly string[]): CampaignCleanupItem[] {
+    const items: CampaignCleanupItem[] = reviewerCleanup.map(sessionId => {
+      const failed = Boolean(this.sessionStopIntent(sessionId)?.operation.failure);
+      return { kind: "image_reviewer", sessionId,
+        reason: failed ? "The image reviewer's Stop failed; archival is still pending."
+          : "The finished image reviewer is waiting for confirmed stop and archival.",
+        action: failed
+          ? { kind: "person", text: "Open the reviewer session and choose Retry Stop, or reconnect its runner." }
+          : { kind: "automatic", text: "Wollipog stops and archives the reviewer when its runner confirms release." },
+      };
+    });
     const branches = this.campaignMergedBranches(campaignId).filter((row) => row.state !== "deleted");
     if (branches.length) {
       const workItems = this.campaignWorkLedger.pullRequestWorkItems(campaignId);
@@ -23715,7 +24515,7 @@ export class ControlPlaneDb {
         ).get(campaignId, row.repository.toLowerCase(), row.pullRequest) as { value_json: string | null } | undefined;
         const value = parseJson<CampaignForgePullRequestObservation>(observed?.value_json ?? null);
         // Deleting the branch of a pull request that has not merged would close it: never offer it.
-        if (value?.state !== "merged") {
+        if (value?.state !== "merged" || row.observedAt === undefined) {
           items.push({ ...base, state: "pending", action: { kind: "automatic", text: value
             ? "Wollipog reads the forge again; the branch is cleaned up after the merge lands."
             : "Wollipog reads the forge for this pull request." } });
@@ -23897,8 +24697,18 @@ export class ControlPlaneDb {
    * pull requests, merged campaign pull requests whose branch is pending (#4067), and the
    * prerequisites held merges are parked on (#4120). */
   campaignForgeBackgroundTargets(include: (campaignId: string) => boolean): Array<{ campaignId: string; refs: CampaignPullRequestRef[] }> {
+    const recovery = (this.stmt(`SELECT d.* FROM workflow_decisions d
+      LEFT JOIN session_prompt_commands p ON p.command_id=?||d.occurrence_id
+      WHERE d.category='campaign_recovery' AND (d.status IN ('pending','approved') OR
+        p.state IN ('pending','sent','accepted','queued','started'))`).all(RECOVERY_PROMPT_PREFIX) as unknown[])
+      .map(workflowDecisionFromRow).flatMap(decision => {
+        const s = decision?.resourceSnapshot;
+        if (!decision || s?.category !== "campaign_recovery" || !include(decision.sessionId)) return [];
+        return [{ campaignId: decision.sessionId, refs: recoveryDecisionRefs(this, decision.sessionId,
+          { repository: s.repository, number: s.pullRequest }, s.after) }];
+      });
     return [...this.campaignWorkLedger.forgeBackgroundTargets(include), ...this.campaignMergedBranchTargets(include),
-      ...this.campaignPrerequisiteWatchTargets(include)];
+      ...this.campaignPrerequisiteWatchTargets(include), ...recovery];
   }
 
   /** #4120: the prerequisite pull requests held merges are parked on, per campaign. They are read in
@@ -23929,8 +24739,7 @@ export class ControlPlaneDb {
    * Orchestrator, or forge reconciliation). A merge is a consumed `pr_merge`, or one whose enqueue
    * Wollipog performed, whatever its status became while that ran (superseded or revoked in
    * flight). Membership is plain ancestry, never a role, so a nested controller is never dropped.
-   * Read through the two merge indexes, so a campaign without any costs two probes however many
-   * children it has. */
+   * Read through the merge indexes without walking the campaign's children. */
   private campaignMergeControllers(campaignId: string): string[] {
     const ids = (this.stmt(
       `SELECT decision.controlling_session_id AS id FROM workflow_decisions decision
@@ -23938,23 +24747,34 @@ export class ControlPlaneDb {
        WHERE decision.category='pr_merge' AND decision.status='consumed'
          AND (decision.controlling_session_id=? OR controller.parent_session_id IS NOT NULL)
        UNION
+       SELECT decision.controlling_session_id FROM workflow_decisions decision
+       JOIN sessions controller ON controller.id=decision.controlling_session_id
+       WHERE decision.category='pr_merge' AND decision.status='approved' AND decision.action_kind='pr_merge_enqueue'
+         AND (decision.controlling_session_id=? OR controller.parent_session_id IS NOT NULL)
+       UNION
        SELECT decision.controlling_session_id AS id FROM workflow_decisions decision
        JOIN sessions controller ON controller.id=decision.controlling_session_id
        WHERE decision.category='pr_merge' AND decision.forge_action IS NOT NULL
          AND (decision.controlling_session_id=? OR controller.parent_session_id IS NOT NULL)`,
-    ).all(campaignId, campaignId) as Array<{ id: string }>).map((row) => row.id);
+    ).all(campaignId, campaignId, campaignId) as Array<{ id: string }>).map((row) => row.id);
     return ids.filter((id) => this.sessionWithinCampaign(id, campaignId));
   }
 
-  /** The controlling sessions of this campaign's branch deletions Wollipog acted on, found on their
-   * own: a deletion need not share its merge's controller. */
+  /** The controlling sessions of this campaign's branch deletions that were approved or attempted,
+   * found on their own: a deletion need not share its merge's controller. */
   private campaignDeletionControllers(campaignId: string): string[] {
+    // Each arm can use a partial index. UNION deduplicates controllers qualifying in both.
     const ids = (this.stmt(
-      `SELECT DISTINCT decision.controlling_session_id AS id FROM workflow_decisions decision
+      `SELECT decision.controlling_session_id AS id FROM workflow_decisions decision
+       JOIN sessions controller ON controller.id=decision.controlling_session_id
+       WHERE decision.category='merged_branch_deletion' AND decision.status IN ('approved','consumed')
+         AND (decision.controlling_session_id=? OR controller.parent_session_id IS NOT NULL)
+       UNION
+       SELECT decision.controlling_session_id AS id FROM workflow_decisions decision
        JOIN sessions controller ON controller.id=decision.controlling_session_id
        WHERE decision.category='merged_branch_deletion' AND decision.forge_action IS NOT NULL
          AND (decision.controlling_session_id=? OR controller.parent_session_id IS NOT NULL)`,
-    ).all(campaignId) as Array<{ id: string }>).map((row) => row.id);
+    ).all(campaignId, campaignId) as Array<{ id: string }>).map((row) => row.id);
     return ids.filter((id) => this.sessionWithinCampaign(id, campaignId));
   }
 
@@ -23978,9 +24798,9 @@ export class ControlPlaneDb {
 
   /**
    * The head branches of the campaign's merged pull requests (#4067): every GitHub pull request a
-   * campaign child merged through a consumed `pr_merge` decision, or through one whose enqueue
-   * Wollipog performed (whatever that occurrence's status became meanwhile), with the forge's last word on its
-   * branch. `deleted` once the forge reports the branch gone, or once Wollipog deleted it after that
+   * campaign child armed or consumed a `pr_merge` for, whose enqueue Wollipog performed, or whose
+   * exact merged HEAD a typed branch deletion approved. `deleted` once the forge reports the
+   * branch gone, or once Wollipog deleted it after that
    * report; `retained` while the work item naming the pull request is handed to a person or an
    * outside party, with the handoff's reason; otherwise `pending`, including a pull request the
    * forge has not been read for yet and one still open after its approved enqueue. A pull request
@@ -23991,39 +24811,51 @@ export class ControlPlaneDb {
   campaignMergedBranches(campaignId: string): CampaignMergedBranch[] {
     const observer = this.campaignForgeObservingRunner(campaignId);
     if (!observer || !runnerSupportsProtocol(observer.protocolVersion, "forgeDecisionActions")) return [];
-    // Found through the deciding Orchestrator, never by walking every descendant: the projection is
-    // rebuilt as children change, and a campaign without a consumed merge costs one indexed probe.
+    // Start at the deciding Orchestrator because this projection is rebuilt as children change.
     const controllers = this.campaignMergeControllers(campaignId);
-    if (!controllers.length) return [];
+    const deletionControllers = this.campaignDeletionControllers(campaignId);
+    if (!controllers.length && !deletionControllers.length) return [];
     // An enqueue Wollipog dispatched counts unless its latest attempt was refused (refusals follow
     // only refusals, which changed nothing): a success or an uncertain one stays a merge even if a
     // new request superseded, or a revocation ended, its occurrence while it ran.
     const merges = this.stmt(
       `SELECT session_id, resource_snapshot FROM workflow_decisions
        WHERE category='pr_merge' AND session_id<>?
-         AND (status='consumed' OR (forge_action IS NOT NULL AND json_extract(forge_action, '$.outcome')<>'refused'))
+         AND (status='consumed' OR (status='approved' AND action_kind='pr_merge_enqueue') OR
+           (forge_action IS NOT NULL AND json_extract(forge_action, '$.outcome')<>'refused'))
          AND controlling_session_id IN (SELECT value FROM json_each(?))
        ORDER BY COALESCE(consumed_at, json_extract(forge_action, '$.updatedAt'), created_at), occurrence_id`,
     ).all(campaignId, JSON.stringify(controllers)) as Array<{ session_id: string; resource_snapshot: string }>;
-    const latest = new Map<string, { sessionId: string; repository: string; pullRequest: number; headSha: string }>();
+    const latest = new Map<string, { sessionId: string; repository: string; pullRequest: number; headSha: string;
+      deletionSnapshot?: Extract<WorkflowDecisionResourceSnapshot, { category: "merged_branch_deletion"; merged: true }> }>();
     for (const row of merges) {
       const snapshot = parseJson<WorkflowDecisionResourceSnapshot>(row.resource_snapshot);
       if (snapshot?.category !== "pr_merge" || snapshot.mergeMethod !== undefined) continue;
       latest.set(`${snapshot.repository.toLowerCase()}#${snapshot.pullRequest}`,
         { sessionId: row.session_id, repository: snapshot.repository, pullRequest: snapshot.pullRequest, headSha: snapshot.headSha });
     }
-    if (!latest.size) return [];
     const deletions = new Map<string, { occurrenceId: string; deletedAt?: number; refusal?: string }>();
     for (const row of this.stmt(
-      `SELECT occurrence_id, resource_snapshot, forge_action FROM workflow_decisions
-       WHERE category='merged_branch_deletion' AND forge_action IS NOT NULL AND session_id<>?
+      `SELECT occurrence_id, session_id, status, resource_snapshot, forge_action FROM workflow_decisions
+       WHERE category='merged_branch_deletion' AND (forge_action IS NOT NULL OR status IN ('approved','consumed')) AND session_id<>?
          AND controlling_session_id IN (SELECT value FROM json_each(?))
        ORDER BY created_at, occurrence_id`,
-    ).all(campaignId, JSON.stringify(this.campaignDeletionControllers(campaignId))) as Array<{ occurrence_id: string; resource_snapshot: string; forge_action: string }>) {
+    ).all(campaignId, JSON.stringify(deletionControllers)) as Array<{ occurrence_id: string; session_id: string;
+      status: WorkflowDecisionStatus; resource_snapshot: string; forge_action: string | null }>) {
       const snapshot = parseJson<WorkflowDecisionResourceSnapshot>(row.resource_snapshot);
       const action = parseJson<NonNullable<WorkflowDecisionView["forgeAction"]>>(row.forge_action);
-      if (snapshot?.category !== "merged_branch_deletion" || !action) continue;
+      if (snapshot?.category !== "merged_branch_deletion") continue;
       const key = `${snapshot.repository.toLowerCase()}#${snapshot.branch}`;
+      // A typed deletion can be the campaign's only record of a merge performed outside the
+      // campaign's enqueue path. Its exact merged PR must still be verified before cleanup settles.
+      if (snapshot.merged && snapshot.pullRequest !== undefined && snapshot.headSha !== undefined &&
+          (row.status === "approved" || row.status === "consumed") && /^[^/]+\/[^/]+$/u.test(snapshot.repository)) {
+        const pullRequestKey = `${snapshot.repository.toLowerCase()}#${snapshot.pullRequest}`;
+        const prior = latest.get(pullRequestKey);
+        if (!prior || prior.deletionSnapshot) latest.set(pullRequestKey, { sessionId: row.session_id,
+          repository: snapshot.repository, pullRequest: snapshot.pullRequest, headSha: snapshot.headSha, deletionSnapshot: snapshot });
+      }
+      if (!action) continue;
       if (action.outcome === "deleted" || action.outcome === "already_deleted") {
         deletions.set(key, { occurrenceId: row.occurrence_id, deletedAt: action.updatedAt });
       } else if (!deletions.get(key)?.deletedAt) {
@@ -24044,6 +24876,12 @@ export class ControlPlaneDb {
       // A handoff to a person or an outside party retains the branch whatever the forge last said,
       // so cleanup handed off before the first successful read still lets the campaign finish.
       const retained = item?.handoff ? { state: "retained" as const, reason: item.handoff.reason } : null;
+      if (merge.deletionSnapshot && (value?.state !== "merged" || value.headSha !== merge.headSha ||
+          value.mergeCommitSha !== merge.deletionSnapshot.mergeCommitSha || value.headBranch?.name !== merge.deletionSnapshot.branch)) {
+        rows.push({ ...base, branch: merge.deletionSnapshot.branch, ...(retained ?? { state: "pending" as const,
+          reason: "The forge has not confirmed the approved merged branch." }) });
+        continue;
+      }
       if (!value || value.state === "open") {
         // Unread, or approved and enqueued but not merged yet: the merge and its branch are still owed.
         rows.push({ ...base, branch: value?.headBranch?.name ?? null, ...(retained ?? { state: "pending" as const,
@@ -24081,10 +24919,79 @@ export class ControlPlaneDb {
 
   /** The campaign status alone, for a session summary: identical to `campaignProjection().status`
    * without the projection's owners, evidence, budget, video review or ledger work. */
+  campaignPause(sessionId: string): import("@wollipog/protocol").CampaignPauseView | null {
+    const rootId = this.campaignRootForMember(sessionId);
+    if (!rootId) return null;
+    const row = this.stmt("SELECT payload FROM campaign_pauses WHERE campaign_id=?").get(rootId) as { payload: string } | undefined;
+    return row ? JSON.parse(row.payload) : null;
+  }
+
+  campaignPaused(sessionId: string): boolean {
+    const pause = this.campaignPause(sessionId);
+    return !!pause && pause.resumedAt === undefined;
+  }
+
+  private campaignPauseProjection(sessionId: string): import("@wollipog/protocol").CampaignPauseView | null {
+    const pause = this.campaignPause(sessionId);
+    if (!pause || pause.resumedAt !== undefined) return pause;
+    return { ...pause, inFlightWork: pause.inFlightSessionIds.map(memberId => {
+      const row = this.stmt("SELECT title,status FROM sessions WHERE id=?").get(memberId) as { title: string | null; status: string } | undefined;
+      const title = row?.title || memberId;
+      const watch = this.pullRequestWatches.visibleFor(memberId);
+      if (watch?.state === "watching") return { sessionId: memberId,
+        description: `Merge of ${watch.repository}#${watch.number} is still in flight; its merge watch is active.` };
+      const decisions = this.unconsumedWorkflowDecisionsForSession(memberId);
+      const armed = decisions.find(decision => decision.category === "pr_merge" && decision.actionAdmission);
+      if (armed?.resourceSnapshot.category === "pr_merge") return { sessionId: memberId,
+        description: `Merge of ${armed.resourceSnapshot.repository}#${armed.resourceSnapshot.pullRequest} has an armed enqueue decision and is still in flight.` };
+      const description = this.sessionsWithLiveBackgroundJobs([memberId], Date.now()).size > 0
+        ? `${title} still has background work in flight.`
+        : decisions.length > 0 || row?.status === "input_required" ? `${title} is waiting on a request or decision.`
+        : `${title} is finishing its current turn before it can pause.`;
+      return { sessionId: memberId, description };
+    }) };
+  }
+
+  saveCampaignPause(campaignId: string, pause: import("@wollipog/protocol").CampaignPauseView): void {
+    this.stmt("INSERT INTO campaign_pauses(campaign_id,payload) VALUES (?,?) ON CONFLICT(campaign_id) DO UPDATE SET payload=excluded.payload WHERE payload<>excluded.payload")
+      .run(campaignId, JSON.stringify(pause));
+  }
+
+  stopCampaignMemberForPause(campaignId: string, pause: import("@wollipog/protocol").CampaignPauseView,
+    sessionId: string, runnerId: string, now: number): void {
+    this.atomic(() => {
+      this.saveCampaignPause(campaignId, pause);
+      this.addSessionStopIntent(sessionId, runnerId, now, false);
+      this.updateSessionStatus(sessionId, "stopped", now, { cause: "requested" });
+    });
+  }
+
+  pausedCampaignIds(runnerId?: string): string[] {
+    return (this.stmt(`SELECT campaign_id FROM campaign_pauses JOIN sessions ON sessions.id=campaign_id
+      WHERE sessions.archived=0 AND json_extract(payload,'$.resumedAt') IS NULL
+      ${runnerId ? "AND sessions.runner_id=?" : ""}`).all(...(runnerId ? [runnerId] : [])) as Array<{ campaign_id: string }>)
+      .map(row => row.campaign_id);
+  }
+
   campaignStatusOnly(campaignSessionId: string): OrchestratorCampaignProjection["status"] | null {
     const campaign = this.resolvedCampaignSession(campaignSessionId);
     const policy = campaign ? orchestratorCampaignPolicyFromJson(campaign.orchestrator_policy) : null;
     return campaign && policy ? this.campaignStatusState(campaign, policy, campaignSessionId).status : null;
+  }
+
+  /** Share these reads within one synchronous projection. The next projection (or any scheduler
+   * or outbox admission) reads live state again. */
+  private campaignProjectionReads(campaignId: string) {
+    let verified: Set<string> | undefined;
+    let reviewers: string[] | undefined;
+    let completion: ReturnType<ControlPlaneDb["campaignRecoveryCompletion"]> | undefined;
+    let admission: ReturnType<ControlPlaneDb["campaignContinuationAdmission"]> | undefined;
+    const verifiedReports = () => verified ??= this.validCampaignChildReportIds(campaignId);
+    const reviewerCleanup = () => reviewers ??= this.campaignReviewerCleanup(campaignId);
+    const recoveryCompletion = () => completion ??= this.readCampaignRecoveryCompletion(
+      campaignId, Date.now(), verifiedReports(), reviewerCleanup);
+    const continuationAdmission = () => admission ??= this.readCampaignContinuationAdmission(campaignId, recoveryCompletion);
+    return { verifiedReports, reviewerCleanup, recoveryCompletion, continuationAdmission };
   }
 
   campaignProjection(campaignSessionId: string): OrchestratorCampaignProjection | null {
@@ -24093,8 +25000,9 @@ export class ControlPlaneDb {
     const policy = orchestratorCampaignPolicyFromJson(campaign.orchestrator_policy);
     if (!policy) return null;
     const resolvedCampaignId = campaign.id;
+    const reads = this.campaignProjectionReads(resolvedCampaignId);
     const { childIds, pendingHuman, pendingOrchestrator, pendingGenericHuman, pendingGenericOrchestrator, humanRequestTokens, orchestratorRequestTokens, waitingHuman, active, blocked, fullyVerified, cleanupPending, cleanupWorktrees, heldChildren, total, continuation: continuationState, stalled, status, activity, cleanupItems, stuckItems } =
-      this.campaignStatusState(campaign, policy, campaignSessionId);
+      this.campaignStatusState(campaign, policy, campaignSessionId, reads);
     // The continuation and its stall ride on the root campaign's own view only, as before #4146.
     const continuation = resolvedCampaignId === campaignSessionId ? continuationState : {};
     const followUps = this.stmt(
@@ -24103,6 +25011,7 @@ export class ControlPlaneDb {
        FROM orchestrator_campaign_follow_ups WHERE campaign_session_id=?`,
     ).get(resolvedCampaignId) as { unique_count: number | null; duplicate_count: number | null };
     const effectiveOwners = { ...policy.delegation.decisions };
+    let ciRerunOwner: "human" | "orchestrator" = "human";
     if (policy.control?.mode === "full_control") {
       const protocol = this.getRunner(campaign.runner_id)?.protocolVersion;
       const supported = campaignAuthorityPreflight(policy.control, campaign.driver,
@@ -24112,6 +25021,9 @@ export class ControlPlaneDb {
       // each occurrence also checks its requester's runner and the durable count.
       const cappedExtensions = runnerSupportsProtocol(protocol, "fullControlReviewExtensions");
       for (const category of WORKFLOW_DECISION_CATEGORIES) effectiveOwners[category] = campaignWorkflowOwner(policy.control, policy.delegation.decisions, category, supported, cappedExtensions);
+      ciRerunOwner = supported && runnerSupportsProtocol(protocol, "fullControlCiRerun") &&
+        !campaignAwaitsFirstMessageOrInitialScope(policy)
+        ? campaignWorkflowOwner(policy.control, policy.delegation.decisions, "ci_rerun", true) : "human";
     }
     // Preserve the saved choice while routing the effective gate to the human whenever this
     // Orchestrator's runner, harness, or model cannot inspect evidence bytes. A supported client
@@ -24160,12 +25072,13 @@ export class ControlPlaneDb {
       recovery.unattendedReady = false;
       recovery.automation = { state: "lifecycle_held" };
     } else if (recovery) {
-      recovery.automation = this.campaignContinuationAdmission(resolvedCampaignId);
+      recovery.automation = reads.continuationAdmission();
       recovery.unattendedReady &&= recovery.automation.state === "available";
     }
     return {
       status,
       policyRevision: campaign.parent_control_policy_revision,
+      ...(this.campaignPause(resolvedCampaignId) ? { pause: this.campaignPauseProjection(resolvedCampaignId)! } : {}),
       ...(this.campaignRootAudienceCanSee(campaignSessionId)(resolvedCampaignId)
         ? { control: structuredClone(policy.control ?? { mode: "custom" as const }) } : {}),
       ...(() => {
@@ -24173,10 +25086,11 @@ export class ControlPlaneDb {
           ? this.campaignRepositoryBoundaryView(resolvedCampaignId, policy) : null;
         return boundary ? { repositoryBoundary: boundary } : {};
       })(),
-      ...(budget && this.campaignBudgets.members(resolvedCampaignId).every((id) => !this.stmt("SELECT 1 FROM sessions WHERE id=?").get(id) || this.campaignRootAudienceCanSee(resolvedCampaignId)(id))
+      ...(budget && this.campaignBudgetVisibleToRoot(resolvedCampaignId)
         ? { budget } : {}),
       ...(recovery ? { recovery } : {}),
       decisionOwners: effectiveOwners,
+      ciRerunOwner,
       ...(policy.control?.mode === "full_control" && effectiveOwners.review_round_extension === "orchestrator" &&
         policy.delegation.decisions.review_round_extension !== "orchestrator"
         ? { reviewRoundExtensionCap: { scope: "pull_request" as const, extraRounds: "configured_round_budget" as const } } : {}),
@@ -24252,7 +25166,8 @@ export class ControlPlaneDb {
       pendingDecisions: { human: pendingHuman.length, orchestrator: pendingOrchestrator.length },
       ...(() => {
         const ownerDecisions = resolvedCampaignId === campaignSessionId ? this.campaignOwnerDecisions(resolvedCampaignId) : null;
-        return ownerDecisions ? { ownerDecisions } : {};
+        const ownerReturns = resolvedCampaignId === campaignSessionId ? this.campaignOwnerReturns(resolvedCampaignId) : [];
+        return { ...(ownerDecisions ? { ownerDecisions } : {}), ...(ownerReturns.length ? { ownerReturns } : {}) };
       })(),
       ...(resolvedCampaignId === campaignSessionId ? { pendingRequests: {
         human: pendingHuman.length + pendingGenericHuman,
@@ -24307,9 +25222,17 @@ export class ControlPlaneDb {
     };
   }
 
+  private campaignBudgetVisibleToRoot(rootId: string): boolean {
+    const canSee = this.campaignRootAudienceCanSee(rootId);
+    return this.campaignBudgets.members(rootId).every(id =>
+      !this.stmt("SELECT 1 FROM sessions WHERE id=?").get(id) || canSee(id));
+  }
+
   private campaignContinuationProjection(
     campaign: SessionRow,
     campaignStatus: OrchestratorCampaignProjection["status"],
+    fullControl: boolean,
+    readAdmission: () => ReturnType<ControlPlaneDb["campaignContinuationAdmission"]>,
   ): Pick<OrchestratorCampaignProjection, "continuation"> {
     const cursor = this.campaignContinuationCursor(campaign.id);
     const pendingEvents = Number((this.stmt(
@@ -24322,9 +25245,8 @@ export class ControlPlaneDb {
       "campaignContinuations",
     );
     const held = campaign.archived === 1 || isTerminal(campaign.status as SessionStatus) ||
-      this.campaignContinuationAdmission(campaign.id).state !== "available" ||
-      campaign.status === "input_required" || (campaignStatus === "waiting_human" &&
-        !this.campaignMayContinueWhileHumanWaiting(campaign.id)) ||
+      readAdmission().state !== "available" ||
+      campaign.status === "input_required" || (campaignStatus === "waiting_human" && !fullControl) ||
       // A finished campaign takes no automatic turn, except the one wake-up its server's repair of
       // owed cleanup records (#4146): that is how the Orchestrator learns what is left.
       (campaignStatusTerminal(campaignStatus) && !this.campaignCleanupWakePending(campaign.id)) || !runnerCompatible;
@@ -24403,6 +25325,26 @@ export class ControlPlaneDb {
     ).get(id) as { policy: string | null; revision: number } | undefined;
     const decisions = parentControlDecisionPolicyFromJson(row?.policy ?? null);
     return row && decisions ? { revision: row.revision, decisions } : null;
+  }
+
+  /** Candidate identities only: the runner must freshly prove merged state and patch delivery.
+   * A consumed merge belongs to this exact child and its current campaign, never a sibling or
+   * an agent-written delivery claim. Missing/legacy campaign provenance retains ordinary proof. */
+  campaignChildDeliveredPullRequests(sessionId: string): Array<{ repository: string; number: number; headSha: string }> {
+    const root = this.campaignAncestryRoot(sessionId);
+    if (typeof root !== "object" || !root.hasPolicy || root.id === sessionId) return [];
+    const rows = this.stmt(`SELECT * FROM workflow_decisions WHERE session_id=? AND controlling_session_id=?
+      AND category='pr_merge' AND status='consumed' ORDER BY consumed_at DESC LIMIT 100`).all(sessionId, root.id);
+    const candidates = new Map<string, { repository: string; number: number; headSha: string }>();
+    for (const row of rows) {
+      const snapshot = workflowDecisionFromRow(row)?.resourceSnapshot;
+      if (snapshot?.category !== "pr_merge") continue;
+      const candidate = { repository: snapshot.repository, number: snapshot.pullRequest, headSha: snapshot.headSha };
+      const key = `${candidate.repository.toLowerCase()}#${candidate.number}`;
+      if (!candidates.has(key)) candidates.set(key, candidate);
+      if (candidates.size === 5) break;
+    }
+    return [...candidates.values()];
   }
 
   /** `alsoSupersede` names further unconsumed occurrences of the same session and category that the
@@ -24498,6 +25440,26 @@ export class ControlPlaneDb {
     ).get(occurrenceId));
   }
 
+  /** The server's informational handoff question, including its last settled set. */
+  campaignHandoffQuestion(rootId: string): WorkflowDecisionView | null {
+    return workflowDecisionFromRow(this.stmt(`SELECT * FROM workflow_decisions WHERE session_id=?
+      AND resource_key=? AND category='owner_decision' ORDER BY rowid DESC LIMIT 1`).get(rootId, CAMPAIGN_HANDOFF_QUESTION_KEY));
+  }
+
+  /** Identifies legacy handoff declines without treating the root's other denials as handoffs. */
+  campaignDeniedHandoffQuestions(rootId: string): Array<{ requestId: string; resourceDigest: string }> {
+    return this.stmt(`SELECT request_id AS requestId,resource_digest AS resourceDigest FROM workflow_decisions WHERE session_id=?
+      AND resource_key=? AND category='owner_decision' AND status='denied'`).all(rootId, CAMPAIGN_HANDOFF_QUESTION_KEY) as
+      Array<{ requestId: string; resourceDigest: string }>;
+  }
+
+  updateCampaignHandoffQuestion(occurrenceId: string, snapshot: WorkflowDecisionView["resourceSnapshot"], digest: string,
+    evaluation: NonNullable<WorkflowDecisionView["authorityEvaluation"]>): boolean {
+    return this.stmt(`UPDATE workflow_decisions SET resource_snapshot=?, resource_digest=?, authority_evaluation=? WHERE occurrence_id=?
+      AND resource_key=? AND category='owner_decision' AND status='pending'
+      AND json_extract(resource_snapshot, '$.kind')='question'`).run(JSON.stringify(snapshot), digest, JSON.stringify(evaluation), occurrenceId, CAMPAIGN_HANDOFF_QUESTION_KEY).changes === 1;
+  }
+
   /** Keyset pages keep a consumed/revoked cursor usable without retaining it in the result. */
   workflowDecisionPage(sessionId: string, cursor: WorkflowDecisionView | undefined, limit: number): WorkflowDecisionView[] {
     return (this.stmt(
@@ -24528,6 +25490,51 @@ export class ControlPlaneDb {
     );
   }
 
+  assistantDecisionHistory(owner: HumanPrincipal, filter: {
+    campaignId?: string; threadId?: string; outcome?: AssistantDecisionOutcome; before?: { at: number; id: string };
+  }): AssistantDecisionHistoryPage {
+    const limit = 5;
+    const time = "json_extract(assistant_delegation, '$.resolvedAt')";
+    const outcome = "json_extract(assistant_delegation, '$.outcome')";
+    const scope = `FROM workflow_decisions WHERE assistant_delegation IS NOT NULL
+      AND json_extract(assistant_delegation, '$.ownerUserId')=? AND json_extract(assistant_delegation, '$.organizationId')=?
+      ${filter.campaignId ? "AND json_extract(assistant_delegation, '$.campaignId')=?" : ""}
+      ${filter.threadId ? "AND json_extract(assistant_delegation, '$.threadId')=?" : ""}`;
+    const scopeArgs = [owner.userId, owner.organizationId,
+      ...(filter.campaignId ? [filter.campaignId] : []), ...(filter.threadId ? [filter.threadId] : [])];
+    const rows = this.stmt(`SELECT * ${scope}
+      ${filter.outcome ? `AND ${outcome}=?` : ""}
+      ${filter.before ? `AND (${time}, occurrence_id) < (?, ?)` : ""}
+      ORDER BY ${time} DESC, occurrence_id DESC LIMIT ?`).all(...scopeArgs,
+        ...(filter.outcome ? [filter.outcome] : []),
+        ...(filter.before ? [filter.before.at, filter.before.id] : []), limit + 1);
+    const outcomeCounts = !filter.before ? { approved: 0, denied: 0, answered: 0 } : undefined;
+    if (outcomeCounts) {
+      const groups = this.stmt(`SELECT ${outcome} AS outcome, count(*) AS total ${scope} GROUP BY ${outcome}`)
+        .all(...scopeArgs) as { outcome: string; total: number }[];
+      for (const group of groups) {
+        if (group.outcome === "approved" || group.outcome === "denied" || group.outcome === "answered") {
+          outcomeCounts[group.outcome] = group.total;
+        }
+      }
+    }
+    const total = filter.threadId && outcomeCounts ? Object.values(outcomeCounts).reduce((sum, count) => sum + count, 0) : undefined;
+    const entries = rows.slice(0, limit).flatMap((row) => {
+      const decision = workflowDecisionFromRow(row);
+      const category = decision && assistantDecisionCategory(decision.resourceSnapshot);
+      if (!decision?.assistantDelegation || !category) return [];
+      return [{ occurrenceId: decision.occurrenceId, sessionId: decision.sessionId, category, resourceKey: decision.resourceKey,
+        ...(decision.resourceSnapshot.category === "ci_rerun" ? { subject: ciRerunSubject(decision.resourceSnapshot) } :
+          decision.resourceSnapshot.category === "merged_branch_deletion" ? { subject: decision.resourceSnapshot.branch } :
+          decision.resourceSnapshot.category === "release_tag" || decision.resourceSnapshot.category === "release_publish"
+            ? { subject: releaseDecisionSubject(decision.resourceSnapshot) } : {}),
+        delegation: decision.assistantDelegation }];
+    });
+    const last = entries.at(-1);
+    return { entries, ...(total === undefined ? {} : { total }), ...(outcomeCounts ? { outcomeCounts } : {}),
+      ...(rows.length > limit && last ? { nextBefore: `${last.delegation.resolvedAt}:${last.occurrenceId}` } : {}) };
+  }
+
   pendingWorkflowDecisionsForSession(sessionId: string): WorkflowDecisionView[] {
     return (this.stmt(
       `SELECT * FROM workflow_decisions WHERE session_id=? AND status='pending'
@@ -24544,6 +25551,34 @@ export class ControlPlaneDb {
     ).all(sessionId) as unknown[]).map(workflowDecisionFromRow).filter(
       (decision): decision is WorkflowDecisionView => decision !== null,
     );
+  }
+
+  latestRequesterRecoveryDecision(campaignId: string, resourceKey: string): WorkflowDecisionView | null {
+    return workflowDecisionFromRow(this.stmt(`SELECT * FROM workflow_decisions
+      WHERE session_id=? AND category='campaign_recovery' AND resource_key=? ORDER BY rowid DESC LIMIT 1`)
+      .get(campaignId, resourceKey));
+  }
+
+  approvedRequesterRecoveryDecisions(runnerId?: string): WorkflowDecisionView[] {
+    return (this.stmt(`SELECT d.* FROM workflow_decisions d JOIN sessions s
+        ON s.id=json_extract(d.resource_snapshot,'$.requesterSessionId')
+      WHERE d.category='campaign_recovery' AND d.status='approved' ${runnerId ? "AND s.runner_id=?" : ""}
+      ORDER BY d.created_at,d.rowid`).all(...(runnerId ? [runnerId] : [])) as unknown[])
+      .map(workflowDecisionFromRow).filter((decision): decision is WorkflowDecisionView => decision !== null);
+  }
+
+  /** The attempt, the one-shot consumption and its durable prompt are one write. */
+  dispatchRequesterRecovery(occurrenceId: string, campaignId: string,
+    snapshot: import("./campaign-recovery-store.js").RecoveryExtensionSnapshot, now: number,
+    stage: (consumed: WorkflowDecisionView) => SessionPromptCommandRecord): SessionPromptCommandRecord {
+    return this.atomic(() => {
+      const consumed = this.consumeWorkflowDecision(occurrenceId, now);
+      if (!consumed || consumed.category !== "campaign_recovery" || consumed.sessionId !== campaignId) {
+        throw new Error("the recovery decision is no longer approved");
+      }
+      this.campaignRecovery.dispatchToRequester(campaignId, occurrenceId, snapshot, now);
+      return stage(consumed);
+    });
   }
 
   /** Only outstanding grants are swept; consumed creation receipts never expire. */
@@ -24611,16 +25646,71 @@ export class ControlPlaneDb {
    * not, moves its watch to the back. Read through their partial index. */
   mergeClosureWatchTargets(limit = 2_000): WorkflowDecisionView[] {
     return (this.stmt(
-      `SELECT * FROM workflow_decisions WHERE category='pr_merge'
+      `SELECT * FROM (SELECT * FROM workflow_decisions WHERE category='pr_merge'
          AND (closure_watch IS NULL OR json_extract(closure_watch, '$.state') IN ('watching','invalidated')
            OR json_extract(closure_watch, '$.reportPending') IS NOT NULL)
          AND (closure_watch IS NOT NULL OR status='consumed' OR
            (forge_action IS NOT NULL AND json_extract(forge_action, '$.outcome') NOT IN ('refused','in_progress')))
+       UNION
+       SELECT * FROM workflow_decisions WHERE category='pr_merge'
+         AND json_extract(closure_watch, '$.report.occurrenceId') IS NOT NULL
+         AND EXISTS (SELECT 1 FROM workflow_decisions question JOIN sessions root ON root.id=question.session_id
+           WHERE question.occurrence_id=json_extract(workflow_decisions.closure_watch, '$.report.occurrenceId')
+             AND question.status IN ('pending','revoked') AND (root.archived=1 OR root.status IN ('completed','failed','stopped'))))
        ORDER BY closure_watch IS NOT NULL, COALESCE(json_extract(closure_watch, '$.updatedAt'), 0) ASC, created_at ASC, occurrence_id ASC
        LIMIT ?`,
     ).all(limit) as unknown[]).map(workflowDecisionFromRow).filter(
       (decision): decision is WorkflowDecisionView => decision !== null,
     );
+  }
+
+  closureReports(recentOnly = false): Array<{ occurrenceId: string; kind: string; campaignId: string; campaignTitle: string | null;
+    repository: string | null; pullRequest: number | null; issues: string[];
+    question: string; material: string; createdAt: number; acknowledgedAt: number | null }> {
+    const rows = this.stmt(`SELECT r.occurrence_id AS occurrenceId, r.kind, r.campaign_id AS campaignId,
+      json_extract(r.summary_json, '$.campaignTitle') AS campaignTitle,
+      json_extract(r.summary_json, '$.repository') AS repository,
+      json_extract(r.summary_json, '$.pullRequest') AS pullRequest,
+      COALESCE(json_extract(r.summary_json, '$.issues'), '[]') AS issuesJson,
+      r.question, r.material, r.created_at AS createdAt, r.acknowledged_at AS acknowledgedAt
+      FROM campaign_closure_reports r WHERE r.acknowledged_at IS NULL OR r.acknowledged_at>=?
+      ORDER BY r.created_at DESC`).all(recentOnly ? Date.now() - 7 * 24 * 60 * 60_000 : 0) as
+      Array<Omit<ReturnType<ControlPlaneDb["closureReports"]>[number], "issues"> & { issuesJson: string }>;
+    return rows.map(({ issuesJson, ...row }) => ({ ...row, issues: JSON.parse(issuesJson) as string[] }));
+  }
+
+  ensureClosureReport(occurrenceId: string, kind: string, campaignId: string, question: string, material: string): void {
+    const decision = this.workflowDecisionByOccurrence(occurrenceId);
+    const snapshot = decision?.resourceSnapshot;
+    const closures = kind === "landed" ? decision?.closureWatch?.unapprovedClosures : decision?.closureWatch?.mismatch?.closures;
+    const summary = { campaignTitle: this.getSession(campaignId)?.title ?? null,
+      repository: snapshot?.category === "pr_merge" ? snapshot.repository : null,
+      pullRequest: snapshot?.category === "pr_merge" ? snapshot.pullRequest : null,
+      issues: [...new Set([...(snapshot?.category === "pr_merge" ? snapshot.intendedClosures ?? [] : []),
+        ...(closures?.map(closure => closure.issue) ?? [])])] };
+    this.stmt(`INSERT OR IGNORE INTO campaign_closure_reports
+      (occurrence_id, kind, campaign_id, question, material, created_at, summary_json) VALUES (?, ?, ?, ?, ?, ?, ?)`)
+      .run(occurrenceId, kind, campaignId, question, material, Date.now(), JSON.stringify(summary));
+  }
+
+  closureReport(occurrenceId: string, kind: string): { acknowledgedAt: number | null } | null {
+    return this.stmt(`SELECT acknowledged_at AS acknowledgedAt FROM campaign_closure_reports
+      WHERE occurrence_id=? AND kind=?`).get(occurrenceId, kind) as { acknowledgedAt: number | null } | undefined ?? null;
+  }
+
+  acknowledgeClosureReport(occurrenceId: string, kind: string, userId: string): void {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.stmt(`UPDATE campaign_closure_reports SET acknowledged_at=?, acknowledged_by=?
+        WHERE occurrence_id=? AND kind=? AND acknowledged_at IS NULL`).run(Date.now(), userId, occurrenceId, kind);
+      const decision = this.workflowDecisionByOccurrence(occurrenceId);
+      if (decision?.closureWatch?.reportPending === kind) {
+        const next = { ...decision.closureWatch, updatedAt: Date.now(), report: { reportedAt: Date.now() } };
+        delete next.reportPending;
+        this.saveMergeClosureWatch(occurrenceId, decision.closureWatch, next);
+      }
+      this.db.exec("COMMIT");
+    } catch (error) { this.db.exec("ROLLBACK"); throw error; }
   }
 
   /** Store a merge's closure watch if it is still `previous` (compare-and-set). */
@@ -24687,19 +25777,32 @@ export class ControlPlaneDb {
     delegatedVideoEvidence?: WorkflowDecisionView["delegatedVideoEvidence"],
     delegatedImageReview?: WorkflowDecisionView["delegatedImageReview"],
     actor?: GovernanceActor,
+    assistantDelegation?: WorkflowDecisionView["assistantDelegation"],
   ): WorkflowDecisionView | null {
     const owed = oweResume ? ", resume_state='held', resume_command_id=NULL, resume_updated_at=?" : "";
-    const questionAnswer = outcome === "approved" && isChildQuestionSnapshot(this.workflowDecisionByOccurrence(occurrenceId)?.resourceSnapshot);
+    const snapshot = this.workflowDecisionByOccurrence(occurrenceId)?.resourceSnapshot;
+    const questionAnswer = outcome === "approved" && (isChildQuestionSnapshot(snapshot) ||
+      (snapshot?.category === "owner_decision" && snapshot.ruleDelegation !== undefined));
+    // The write itself fences revocation and expiry, including a call arriving at its deadline.
+    const delegated = assistantDelegation ? `AND EXISTS (
+      SELECT 1 FROM assistant_threads thread JOIN assistant_connections connection ON connection.id=thread.connection_id
+      WHERE thread.id=? AND thread.owner_user_id=? AND thread.organization_id=? AND thread.state='active'
+        AND thread.decision_grant_revision=? AND thread.decision_grant IS NOT NULL
+        AND connection.revoked=0 AND connection.expires_at>?
+        AND (json_extract(thread.decision_grant, '$.expiresAt') IS NULL OR json_extract(thread.decision_grant, '$.expiresAt')>?)
+    )` : "";
     const result = this.stmt(
       `UPDATE workflow_decisions SET status=?, consumed_at=?, selected_option_id=?, evidence_reviewed=?,
-       rationale_digest=?, child_message=?, delegated_video_evidence=?, delegated_image_review=?, resolved_at=?,
-       closure_approval=CASE WHEN category='issue_closure' AND ?='approved' THEN ? ELSE closure_approval END${owed}
-       WHERE occurrence_id=? AND status='pending' AND authority=?`,
+       rationale_digest=?, child_message=?, delegated_video_evidence=?, delegated_image_review=?, assistant_delegation=?, resolved_at=?,
+       closure_approval=CASE WHEN category IN ('issue_closure','owner_decision') AND ?='approved' THEN ? ELSE closure_approval END${owed}
+       WHERE occurrence_id=? AND status='pending' AND authority=? ${delegated}`,
     ).run(
       questionAnswer ? "consumed" : outcome, questionAnswer ? now : null, selectedOptionId ?? null, evidenceReviewed ? JSON.stringify(evidenceReviewed) : null,
       rationaleDigest ?? null, childMessage ?? null, delegatedVideoEvidence ? JSON.stringify(delegatedVideoEvidence) : null,
-      delegatedImageReview ? JSON.stringify(delegatedImageReview) : null, now,
+      delegatedImageReview ? JSON.stringify(delegatedImageReview) : null, assistantDelegation ? JSON.stringify(assistantDelegation) : null, now,
       outcome, actor ? JSON.stringify({ actor, at: now }) : null, ...(oweResume ? [now] : []), occurrenceId, expectedAuthority,
+      ...(assistantDelegation ? [assistantDelegation.threadId, assistantDelegation.ownerUserId, assistantDelegation.organizationId,
+        assistantDelegation.grantRevision, now, now] : []),
     );
     return Number(result.changes) === 1 ? this.workflowDecisionByOccurrence(occurrenceId) : null;
   }
@@ -24733,6 +25836,19 @@ export class ControlPlaneDb {
         AND category='review_round_extension' AND controlling_session_id=?`)
       .run(now, JSON.stringify({ bySessionId, reason }), reason, oweResume ? "held" : null, now, occurrenceId, bySessionId);
     return Number(result.changes) === 1 ? this.workflowDecisionByOccurrence(occurrenceId) : null;
+  }
+
+  /** Retain the armed admission as history while making every authority query terminal. */
+  retireWorkflowDecision(decision: WorkflowDecisionView, retirement: NonNullable<WorkflowDecisionView["retirement"]>): WorkflowDecisionView | null {
+    return this.atomic(() => {
+      const changed = this.stmt(`UPDATE workflow_decisions SET status='revoked', retirement=?
+        WHERE occurrence_id=? AND session_id=? AND status='approved' AND consumed_at IS NULL
+          AND action_command_digest=?`).run(JSON.stringify(retirement), decision.occurrenceId,
+            decision.sessionId, decision.actionAdmission!.commandDigest);
+      if (Number(changed.changes) !== 1) return null;
+      this.retireWorkflowDecisionResume(decision.occurrenceId, retirement.observedAt);
+      return this.workflowDecisionByOccurrence(decision.occurrenceId);
+    });
   }
 
   /** #3917: retire one pending or approved occurrence that was never consumed and whose action was
@@ -24827,6 +25943,12 @@ export class ControlPlaneDb {
    * none, and an admitted or Orchestrator-owned change is neither marked for the owner nor `human`.
    * Listing grants nothing: the owner still decides the exact occurrence. */
   campaignOwnerDecisions(controllingSessionId: string): NonNullable<OrchestratorCampaignProjection["ownerDecisions"]> | null {
+    const root = this.stmt("SELECT pending_approval, created_at FROM sessions WHERE id=?").get(controllingSessionId) as
+      { pending_approval: string | null; created_at: number } | undefined;
+    const recoveries = pendingRequests(parseJson<PendingApproval>(root?.pending_approval ?? null)).filter((request) => request.kind === "runner_recovery")
+      .map((request) => ({ occurrenceId: request.occurrenceId ?? request.requestId, sessionId: controllingSessionId,
+        category: "runner_recovery" as const, summary: request.title, handedOff: false,
+        createdAt: request.requestedAt ?? root!.created_at }));
     const descendants = this.campaignDescendantIds(controllingSessionId);
     // Each [controller, requester] pair the campaign controls: the root over itself and every member,
     // and each nested Orchestrator over its own descendants, never over itself.
@@ -24845,7 +25967,8 @@ export class ControlPlaneDb {
     }
     // Narrowed to the campaign's controllers first, so the controller index still serves the read.
     const where = `controlling_session_id IN (SELECT value FROM json_each(?)) AND status='pending' AND authority='human'
-      AND ((category='owner_decision' OR owner_handoff IS NOT NULL OR owner_rule IS NOT NULL)
+      AND ((category='owner_decision' OR owner_handoff IS NOT NULL OR owner_rule IS NOT NULL
+          OR category='implementation_question' AND json_extract(authority_evaluation, '$.reason')='credential_screen_review')
           AND EXISTS (SELECT 1 FROM json_each(?) pair WHERE json_extract(pair.value, '$[0]')=controlling_session_id
             AND json_extract(pair.value, '$[1]')=session_id)
         OR controlling_session_id=? AND (category='campaign_repository_addition'
@@ -24854,17 +25977,41 @@ export class ControlPlaneDb {
     const params = [JSON.stringify(controllers), JSON.stringify(pairs), controllingSessionId];
     const total = Number((this.stmt(`SELECT COUNT(*) AS count FROM workflow_decisions WHERE ${where}`)
       .get(...params) as { count: number }).count);
-    if (!total) return null;
+    if (!total && !recoveries.length) return null;
     const items = (this.stmt(`SELECT * FROM workflow_decisions WHERE ${where}
       ORDER BY created_at ASC, occurrence_id ASC LIMIT ${CAMPAIGN_OWNER_DECISIONS_LIMIT}`).all(...params) as unknown[])
       .map(workflowDecisionFromRow).filter((decision): decision is WorkflowDecisionView => decision !== null)
       .map((decision) => ({ occurrenceId: decision.occurrenceId, sessionId: decision.sessionId, category: decision.category,
-        ...(isWorkflowQuestionSnapshot(decision.resourceSnapshot) ? { kind: "question" as const } : {}),
-        summary: decision.resourceSnapshot.category === "campaign_issue_scope"
+        resourceLabel: ownerResourceLabel(decision.resourceSnapshot),
+        ...(decision.category !== "owner_decision" && (decision.ownerRule || decision.ownerHandoff) &&
+          !this.ownerOccurrenceWasReturned(decision.occurrenceId) &&
+          this.stmt("SELECT 1 FROM sessions WHERE id=? AND json_extract(orchestrator_policy, '$.control.mode')='full_control'")
+            .get(decision.controllingSessionId)
+          ? { returnableOwnerResource: true as const } : {}),
+        ...(isCampaignHandoffQuestion(decision) ? { kind: "handoff" as const }
+          : isWorkflowQuestionSnapshot(decision.resourceSnapshot) ? { kind: "question" as const } : {}),
+        summary: isCampaignHandoffQuestion(decision) ? CAMPAIGN_HANDOFF_TITLE : decision.resourceSnapshot.category === "campaign_issue_scope"
           ? campaignScopeChangeSummary(decision.resourceSnapshot, this.scopeApprovalIncrease(controllingSessionId, decision.resourceSnapshot))
-          : ownerDecisionSummary(decision.resourceSnapshot), handedOff: decision.ownerHandoff !== undefined,
+          : ownerDecisionSummary(decision.resourceSnapshot),
+        ...(() => {
+            if (decision.authorityEvaluation?.reason !== "credential_screen_review") return {};
+            const assignment = this.campaignWorkLedger.currentAssignment(decision.sessionId);
+            const item = assignment && this.stmt("SELECT id, title, item_key, issue_number FROM campaign_work_items WHERE id=? AND campaign_session_id=?")
+              .get(assignment.workItemId, controllingSessionId) as { id: string; title: string | null; item_key: string; issue_number: number | null } | null;
+            return { credentialScreenReview: { ...(item ? { workItem: { id: item.id,
+              label: `${item.issue_number !== null ? `#${item.issue_number} ` : ""}${item.title ?? item.item_key}` } } : {}) } };
+          })(), handedOff: decision.ownerHandoff !== undefined,
         ...(decision.ownerRule ? { ownerRule: decision.ownerRule } : {}), createdAt: decision.createdAt }));
-    return { total, items };
+    return { total: total + recoveries.length, items: [...items, ...recoveries]
+      .sort((a, b) => a.createdAt - b.createdAt || a.occurrenceId.localeCompare(b.occurrenceId))
+      .slice(0, CAMPAIGN_OWNER_DECISIONS_LIMIT) };
+  }
+
+  runnerRootOrchestratorIds(runnerId: string): string[] {
+    return (this.stmt(`SELECT id FROM sessions WHERE runner_id=? AND parent_session_id IS NULL
+      AND archived=0
+      AND (session_role='orchestrator' OR session_role IS NULL AND permission_mode='orchestrator')`)
+      .all(runnerId) as Array<{ id: string }>).map((row) => row.id);
   }
 
   /** Every occurrence a campaign's root handed to its owner (#4064) or an owner rule kept for a
@@ -24877,6 +26024,47 @@ export class ControlPlaneDb {
     ).all(controllingSessionId) as unknown[]).map(workflowDecisionFromRow).filter(
       (decision): decision is WorkflowDecisionView => decision !== null,
     );
+  }
+
+  ownerOccurrenceWasReturned(occurrenceId: string): boolean {
+    return !!this.stmt(`SELECT 1 FROM campaign_owner_returns r WHERE r.occurrence_id=? OR EXISTS
+      (SELECT 1 FROM json_each(r.keeps) k WHERE json_extract(k.value, '$.occurrenceId')=?) LIMIT 1`)
+      .get(occurrenceId, occurrenceId);
+  }
+
+  ownerKeepWasReturned(controllerId: string, occurrenceId: string, targets: string[]): boolean {
+    return !!this.stmt(`SELECT 1 FROM campaign_owner_returns r JOIN workflow_decisions d
+      ON d.occurrence_id=? AND EXISTS (SELECT 1 FROM json_each(r.keeps) k
+        WHERE json_extract(k.value, '$.occurrenceId')=d.occurrence_id
+          AND json_extract(k.value, '$.handoff') IS d.owner_handoff)
+      WHERE r.controller_id=? AND EXISTS (SELECT 1 FROM json_each(r.targets) t
+        WHERE t.value IN (SELECT value FROM json_each(?))) LIMIT 1`)
+      .get(occurrenceId, controllerId, JSON.stringify(targets));
+  }
+
+  returnOwnerResource(decision: WorkflowDecisionView, targets: string[], keeps: WorkflowDecisionView[], byUserId: string, now: number): boolean {
+    return Number(this.stmt(`INSERT OR IGNORE INTO campaign_owner_returns
+      (occurrence_id, controller_id, session_id, targets, keeps, summary, by_user_id, returned_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(decision.occurrenceId, decision.controllingSessionId, decision.sessionId, JSON.stringify(targets),
+        JSON.stringify(keeps.map((keep) => ({ occurrenceId: keep.occurrenceId,
+          handoff: keep.ownerHandoff ? JSON.stringify(keep.ownerHandoff) : null }))),
+        ownerResourceLabel(decision.resourceSnapshot), byUserId, now).changes) === 1;
+  }
+
+  campaignOwnerReturns(controllerId: string): NonNullable<OrchestratorCampaignProjection["ownerReturns"]> {
+    return this.stmt(`SELECT r.occurrence_id AS occurrenceId, r.session_id AS sessionId, r.summary,
+      r.by_user_id AS byUserId, COALESCE(u.display_name, 'Campaign owner') AS byName, r.returned_at AS at
+      FROM campaign_owner_returns r LEFT JOIN identity_users u ON u.user_id=r.by_user_id
+      WHERE r.controller_id=? ORDER BY r.returned_at DESC, r.rowid DESC LIMIT 20`).all(controllerId) as
+      NonNullable<OrchestratorCampaignProjection["ownerReturns"]>;
+  }
+
+  personalRuleDelegations(rootId: string): WorkflowDecisionView[] {
+    return (this.stmt(`SELECT * FROM workflow_decisions WHERE session_id=? AND controlling_session_id=?
+      AND category='owner_decision' AND status='consumed'
+      AND json_extract(resource_snapshot, '$.ruleDelegation') IS NOT NULL ORDER BY resolved_at DESC, rowid DESC`).all(rootId, rootId) as unknown[])
+      .map(workflowDecisionFromRow).filter((d): d is WorkflowDecisionView => d !== null);
   }
 
   setWorkflowDecisionResume(
@@ -25511,7 +26699,8 @@ export class ControlPlaneDb {
   /** `oweRestartNotice` records, in the revocation's own transaction, the notice a restart owes
    * the child for this occurrence (#1861): no crash can leave the revocation without it, and it
    * stays owed whatever the decision's status becomes later (a forge-settled merge, say). */
-  markWorkflowDecisionRevoked(occurrenceId: string, now: number, oweRestartNotice = false, stopResumeDelivery = false): WorkflowDecisionView | null {
+  markWorkflowDecisionRevoked(occurrenceId: string, now: number, oweRestartNotice = false, stopResumeDelivery = false,
+    mergeCheck?: { nextAt: number; expiresAt: number; audit: () => void }): WorkflowDecisionView | null {
     // One transaction, so a restart can never leave a revoked decision with its resume still
     // waiting to be sent.
     return this.atomic(() => {
@@ -25531,9 +26720,34 @@ export class ControlPlaneDb {
            WHERE occurrence_id=?`,
         ).run(prior.status, now, now, occurrenceId);
       }
+      if (revoked && prior?.status === "approved" && mergeCheck) {
+        this.stmt(`INSERT INTO workflow_merge_settlement_checks (occurrence_id, next_check_at, expires_at) VALUES (?,?,?)`)
+          .run(occurrenceId, mergeCheck.nextAt, mergeCheck.expiresAt);
+        mergeCheck.audit();
+      }
       this.revokeUiEvidenceReviewReceipts(occurrenceId, now);
       return this.workflowDecisionByOccurrence(occurrenceId);
     });
+  }
+
+  dueLifecycleMergeChecks(now: number, runnerId?: string): Array<{ occurrenceId: string; expiresAt: number }> {
+    this.stmt(`DELETE FROM workflow_merge_settlement_checks WHERE expires_at<=?`).run(now);
+    return this.stmt(`SELECT checks.occurrence_id AS occurrenceId, checks.expires_at AS expiresAt
+      FROM workflow_merge_settlement_checks checks
+      JOIN workflow_decisions d ON d.occurrence_id=checks.occurrence_id
+      JOIN sessions s ON s.id=d.session_id
+      WHERE checks.next_check_at<=? AND d.status='revoked' AND (? IS NULL OR s.runner_id=?)
+      ORDER BY checks.next_check_at, checks.occurrence_id LIMIT 16`).all(now, runnerId ?? null, runnerId ?? null) as
+      Array<{ occurrenceId: string; expiresAt: number }>;
+  }
+
+  deferLifecycleMergeCheck(occurrenceId: string, now: number, nextAt: number): boolean {
+    return Number(this.stmt(`UPDATE workflow_merge_settlement_checks SET next_check_at=?
+      WHERE occurrence_id=? AND next_check_at<=? AND expires_at>?`).run(nextAt, occurrenceId, now, now).changes) === 1;
+  }
+
+  finishLifecycleMergeCheck(occurrenceId: string): void {
+    this.stmt(`DELETE FROM workflow_merge_settlement_checks WHERE occurrence_id=?`).run(occurrenceId);
   }
 
   /** Record one delivery. Redelivering the same item replaces its receipt and restarts its expiry. */
@@ -25548,14 +26762,15 @@ export class ControlPlaneDb {
     this.stmt(
       `INSERT INTO ui_evidence_review_receipts
        (receipt_id, occurrence_id, reviewer_session_id, child_session_id, policy_revision, evidence_id,
-        artifact_id, sha256, delivered_at, delivery_order, video_source_artifact_id,
+        artifact_id, sha256, delivered_at, delivery_order, assistant_binding, video_source_artifact_id,
         video_source_sha256, video_manifest_sha256, video_frame_index, video_frame_pts_ms, expires_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(occurrence_id, reviewer_session_id, evidence_id) DO UPDATE SET
          receipt_id=excluded.receipt_id, child_session_id=excluded.child_session_id,
          policy_revision=excluded.policy_revision, artifact_id=excluded.artifact_id,
          sha256=excluded.sha256, delivered_at=excluded.delivered_at,
          delivery_order=excluded.delivery_order,
+         assistant_binding=excluded.assistant_binding,
          video_source_artifact_id=excluded.video_source_artifact_id,
          video_source_sha256=excluded.video_source_sha256,
          video_manifest_sha256=excluded.video_manifest_sha256,
@@ -25566,7 +26781,7 @@ export class ControlPlaneDb {
     ).run(
       receipt.receiptId, receipt.occurrenceId, receipt.reviewerSessionId, receipt.childSessionId,
       receipt.policyRevision, receipt.evidenceId, receipt.artifactId, receipt.sha256,
-      receipt.deliveredAt, video ? deliveryOrder : null, video?.sourceArtifactId ?? null,
+      receipt.deliveredAt, video ? deliveryOrder : null, receipt.assistantBinding ?? null, video?.sourceArtifactId ?? null,
       video?.sourceSha256 ?? null, video?.manifestSha256 ?? null,
       video?.index ?? null, video?.ptsMs ?? null, expiresAt,
     );
@@ -25580,12 +26795,13 @@ export class ControlPlaneDb {
     reviewerSessionId: string,
     sha256: string,
     now: number,
+    assistantBinding?: string,
   ): boolean {
     return Number(this.stmt(
       `UPDATE ui_evidence_review_receipts SET acknowledged_at=COALESCE(acknowledged_at, ?)
-       WHERE receipt_id=? AND reviewer_session_id=? AND sha256=? AND consumed_at IS NULL
+       WHERE receipt_id=? AND reviewer_session_id=? AND sha256=? AND assistant_binding IS ? AND consumed_at IS NULL
          AND revoked_at IS NULL AND expires_at>?`,
-    ).run(now, receiptId, reviewerSessionId, sha256, now).changes) === 1;
+    ).run(now, receiptId, reviewerSessionId, sha256, assistantBinding ?? null, now).changes) === 1;
   }
 
   /** Receipts still able to support an approval: acknowledged, unexpired, unconsumed, unrevoked. */
@@ -25605,7 +26821,7 @@ export class ControlPlaneDb {
     return (rows as Array<{
       receipt_id: string; occurrence_id: string; reviewer_session_id: string; child_session_id: string;
       policy_revision: number; evidence_id: string; artifact_id: string; sha256: string; delivered_at: number;
-      delivery_order: number | null; video_source_artifact_id: string | null;
+      delivery_order: number | null; assistant_binding: string | null; video_source_artifact_id: string | null;
       video_source_sha256: string | null; video_manifest_sha256: string | null;
       video_frame_index: number | null; video_frame_pts_ms: number | null;
     }>).map((row) => ({
@@ -25618,6 +26834,7 @@ export class ControlPlaneDb {
       artifactId: row.artifact_id,
       sha256: row.sha256,
       deliveredAt: row.delivered_at,
+      ...(row.assistant_binding ? { assistantBinding: row.assistant_binding } : {}),
       ...(row.delivery_order == null ? {} : { deliveryOrder: row.delivery_order }),
       ...(row.video_source_artifact_id && row.video_source_sha256 && row.video_manifest_sha256 &&
           row.video_frame_index != null && row.video_frame_pts_ms != null ? { videoFrame: {
@@ -25657,11 +26874,11 @@ export class ControlPlaneDb {
       if (!item.artifactId || !item.mediaType?.startsWith("image/")) return [];
       const receipt = candidates.find((candidate) => candidate.artifactId === item.artifactId && candidate.sha256 === item.sha256);
       if (!receipt) return [];
-      const artifact = this.workflowArtifactExportPreflight(item.artifactId)?.artifact;
+      const artifact = this.artifactExportPreflight(item.artifactId)?.artifact;
       if (!artifact || artifact.sessionId !== decision.sessionId || artifact.kind !== "screenshot" ||
           artifact.sha256 !== item.sha256 || artifact.mimeType !== item.mediaType) return [];
       try {
-        const bytes = this.readWorkflowArtifactBytes(item.artifactId);
+        const bytes = this.readArtifactBytes(item.artifactId);
         if (!bytes || createHash("sha256").update(bytes).digest("hex") !== item.sha256) return [];
       } catch { return []; }
       return [{ ...receipt, evidenceId: item.evidenceId }];
@@ -25788,6 +27005,16 @@ export class ControlPlaneDb {
         AND json_extract(location_switch_result, '$.state')='starting'`).run(occurrenceId);
   }
 
+  /** True only after the exact live move was dispatched, including when runner acceptance was recorded. */
+  hasLocationSwitchDispatch(occurrenceId: string, locationId: string): boolean {
+    return Boolean(this.stmt(`SELECT 1 FROM workflow_decisions
+      WHERE occurrence_id=? AND category='location_switch' AND authority='human'
+        AND json_extract(location_switch_result, '$.action')='switch'
+        AND json_extract(location_switch_result, '$.locationId')=?
+        AND (status='consumed' OR (status='approved' AND json_extract(location_switch_result, '$.state')='starting'))`)
+      .get(occurrenceId, locationId));
+  }
+
   completeLocationSwitch(occurrenceId: string, resourceDigest: string, result: NonNullable<WorkflowDecisionView["locationSwitchResult"]>, now: number): boolean {
     return Number(this.stmt(`UPDATE workflow_decisions SET status='consumed', consumed_at=?, location_switch_result=?
       WHERE occurrence_id=? AND category='location_switch' AND authority='human' AND status='approved'
@@ -25850,9 +27077,16 @@ export class ControlPlaneDb {
   }
 
   recordGithubIssueClosureResult(occurrenceId: string, result: NonNullable<WorkflowDecisionView["issueClosureResult"]>): void {
+    const before = this.workflowDecisionByOccurrence(occurrenceId);
     this.stmt(`UPDATE workflow_decisions SET issue_closure_result=?
       WHERE occurrence_id=? AND category='issue_closure' AND status='consumed'`)
       .run(JSON.stringify(result), occurrenceId);
+    const snapshot = before?.resourceSnapshot;
+    if (result.outcome === "closed" && before?.issueClosureResult?.outcome !== "closed" && before?.status === "consumed" &&
+        before.authority === "orchestrator" && snapshot?.category === "issue_closure" && snapshot.reason === "completed" &&
+        snapshot.issueAdmission && snapshot.epicMembers?.readable && snapshot.epicMembers.members.length) {
+      this.campaignWorkLedger.observedChanged(before.sessionId, result.completedAt);
+    }
   }
 
   /** The refusal of this session's latest executed closure of `resourceKey`, when that execution was
@@ -25871,17 +27105,36 @@ export class ControlPlaneDb {
    * proven from the epic's members (#4060) that the runner confirmed closed. An uncertain, refused,
    * already-closed or person-owned closure does not count. */
   memberProvenEpicClosure(campaignId: string, repository: string, issue: number): boolean {
+    const key = `issue_closure:${repository.toLowerCase()}#${issue}`;
     const rows = this.stmt(`SELECT resource_snapshot, issue_closure_result FROM workflow_decisions
       WHERE session_id=? AND controlling_session_id=? AND category='issue_closure' AND resource_key=? AND status='consumed'
         AND authority='orchestrator' AND issue_closure_result IS NOT NULL`)
-      .all(campaignId, campaignId, `issue_closure:${repository.toLowerCase()}#${issue}`) as Array<{ resource_snapshot: string; issue_closure_result: string }>;
-    return rows.some((row) => {
-      const snapshot = parseJson<GithubIssueClosureSnapshot>(row.resource_snapshot);
-      const result = parseJson<GithubIssueClosureResult>(row.issue_closure_result);
-      return snapshot?.category === "issue_closure" && snapshot.reason === "completed" && snapshot.issue === issue &&
-        Boolean(snapshot.issueAdmission) && snapshot.epicMembers?.readable === true && snapshot.epicMembers.members.length > 0 &&
-        result?.outcome === "closed";
-    });
+      .all(campaignId, campaignId, key) as Array<{ resource_snapshot: string; issue_closure_result: string }>;
+    return rows.some((row) => this.memberProvenEpicClosureKey(row) === key);
+  }
+
+  /** One read per ledger projection, rather than one receipt query per planned issue item. */
+  memberProvenEpicClosures(campaignId: string): ReadonlySet<string> {
+    const rows = this.stmt(`SELECT resource_key, resource_snapshot, issue_closure_result FROM workflow_decisions
+      WHERE session_id=? AND controlling_session_id=? AND category='issue_closure' AND status='consumed'
+        AND authority='orchestrator' AND issue_closure_result IS NOT NULL`)
+      .all(campaignId, campaignId) as Array<{ resource_key: string; resource_snapshot: string; issue_closure_result: string }>;
+    const issues = new Set<string>();
+    for (const row of rows) {
+      const key = this.memberProvenEpicClosureKey(row);
+      if (key && key === row.resource_key) issues.add(key.slice("issue_closure:".length));
+    }
+    return issues;
+  }
+
+  private memberProvenEpicClosureKey(row: { resource_snapshot: string; issue_closure_result: string }): string | null {
+    const snapshot = parseJson<GithubIssueClosureSnapshot>(row.resource_snapshot);
+    const result = parseJson<GithubIssueClosureResult>(row.issue_closure_result);
+    return snapshot?.category === "issue_closure" && snapshot.reason === "completed" &&
+      typeof snapshot.repository === "string" && Number.isSafeInteger(snapshot.issue) && snapshot.issue > 0 &&
+      Boolean(snapshot.issueAdmission) && snapshot.epicMembers?.readable === true && Array.isArray(snapshot.epicMembers.members) &&
+      snapshot.epicMembers.members.length > 0 && result?.outcome === "closed"
+      ? `issue_closure:${snapshot.repository.toLowerCase()}#${snapshot.issue}` : null;
   }
 
   /** Consumption and its initial uncertainty are one durable write before dispatch. */
@@ -25899,6 +27152,14 @@ export class ControlPlaneDb {
        WHERE occurrence_id=? AND status='approved'`,
     ).run(now, occurrenceId);
     return Number(result.changes) === 1 ? this.workflowDecisionByOccurrence(occurrenceId) : null;
+  }
+
+  workflowForgeRefusalCandidates(sessionId: string): WorkflowDecisionView[] {
+    return (this.stmt(`SELECT * FROM workflow_decisions WHERE session_id=? AND
+      ((category='pr_merge' AND status='approved' AND action_kind='pr_merge_enqueue') OR
+       (category='merged_branch_deletion' AND status IN ('approved','consumed')))
+      ORDER BY created_at DESC LIMIT 100`).all(sessionId) as unknown[])
+      .map(workflowDecisionFromRow).filter((decision): decision is WorkflowDecisionView => decision !== null);
   }
 
   /**
@@ -25920,6 +27181,13 @@ export class ControlPlaneDb {
     try {
       const row = this.stmt("SELECT status, category, forge_action FROM workflow_decisions WHERE occurrence_id=?")
         .get(occurrenceId) as { status: WorkflowDecisionStatus; category: string; forge_action: string | null } | undefined;
+      // A target can be approved in multiple sessions. An existing or still-possible effect at
+      // this run attempt or release tag blocks a second write.
+      const competingWrite = isRequesterForgeDecisionCategory(kind) && this.stmt(`SELECT 1 FROM workflow_decisions
+        WHERE category=? AND resource_key=(SELECT resource_key FROM workflow_decisions WHERE occurrence_id=?)
+        AND occurrence_id<>? AND forge_action IS NOT NULL
+        AND json_extract(forge_action,'$.outcome') IN ('in_progress','uncertain','rerun_requested','release_tagged','release_published') LIMIT 1`)
+        .get(kind, occurrenceId, occurrenceId);
       let previous = parseJson<NonNullable<WorkflowDecisionView["forgeAction"]>>(row?.forge_action ?? null);
       if (previous?.outcome === "in_progress" && now - previous.updatedAt > staleAfterMs) {
         previous = { ...previous, outcome: "uncertain", updatedAt: now };
@@ -25927,16 +27195,18 @@ export class ControlPlaneDb {
       }
       const eligible = row && (row.status === "approved" ||
         (row.status === "consumed" && row.category === "merged_branch_deletion" && kind === "branch_deletion"));
-      if (!eligible || (previous && previous.kind !== kind) || previous?.outcome === "in_progress" ||
+      if (!eligible || competingWrite || (previous && previous.kind !== kind) || previous?.outcome === "in_progress" ||
           (previous && FORGE_DECISION_ACTION_SUCCESSES.has(previous.outcome)) ||
           // A consumed deletion cannot be revoked, so a stale refusal ends it here instead.
           (previous?.refusal && FORGE_DECISION_ACTION_STALE_REFUSALS.has(previous.refusal.reason)) ||
-          (previous?.outcome === "uncertain" && kind === "pr_merge_enqueue") ||
+          (previous?.outcome === "uncertain" && (kind === "pr_merge_enqueue" || isRequesterForgeDecisionCategory(kind))) ||
           (previous?.attempts ?? 0) >= FORGE_DECISION_ACTION_MAX_ATTEMPTS) {
         this.db.exec("COMMIT");
         return null;
       }
       const next: NonNullable<WorkflowDecisionView["forgeAction"]> = { kind, attempts: (previous?.attempts ?? 0) + 1,
+        ...(kind === "issue_publication" && previous?.publicationCreatedIssue !== undefined
+          ? { publicationCreatedIssue: previous.publicationCreatedIssue } : {}),
         outcome: "in_progress", updatedAt: now };
       this.stmt("UPDATE workflow_decisions SET forge_action=? WHERE occurrence_id=?").run(JSON.stringify(next), occurrenceId);
       this.db.exec("COMMIT");
@@ -25949,7 +27219,24 @@ export class ControlPlaneDb {
 
   /** Record the dispatch's outcome (#4067). Consumption, when it succeeded, is written separately. */
   recordWorkflowDecisionForgeAction(occurrenceId: string, action: NonNullable<WorkflowDecisionView["forgeAction"]>): void {
-    this.stmt("UPDATE workflow_decisions SET forge_action=? WHERE occurrence_id=?").run(JSON.stringify(action), occurrenceId);
+    this.atomic(() => {
+      this.stmt("UPDATE workflow_decisions SET forge_action=? WHERE occurrence_id=?").run(JSON.stringify(action), occurrenceId);
+      if (action.kind === "branch_deletion" && (action.outcome === "deleted" || action.outcome === "already_deleted")) {
+        const snapshot = this.workflowDecisionByOccurrence(occurrenceId)?.resourceSnapshot;
+        if (snapshot?.category === "merged_branch_deletion" && snapshot.merged === false && snapshot.temporaryReceiptId) {
+          // The known external effect and the end of its receipt lifetime survive a crash together.
+          this.retireTemporaryBranchReceipt(snapshot.temporaryReceiptId);
+        }
+      }
+    });
+  }
+
+  /** Record the confirmed requester forge effect and consume a still-live approval together. */
+  completeRequesterForgeDecision(occurrenceId: string, action: NonNullable<WorkflowDecisionView["forgeAction"]>): WorkflowDecisionView | null {
+    return this.atomic(() => {
+      this.recordWorkflowDecisionForgeAction(occurrenceId, action);
+      return this.consumeWorkflowDecision(occurrenceId, action.updatedAt);
+    });
   }
 
   armWorkflowDecisionAction(
@@ -26066,18 +27353,20 @@ export class ControlPlaneDb {
   }
 
   /** A lifecycle cleanup may revoke an exact action admission before its delayed provider receipt
-   * is reconciled. Only the original request -> Orchestrator allow -> compatible lifecycle revoke
-   * audit sequence is recoverable; every other revoked decision remains terminal. A forge-proven
-   * merge also recovers from the stop and guardrail revocations its caller names. */
+   * is reconciled. Only the original request, exact approval and compatible lifecycle revocation
+   * audit sequence is recoverable. Antigravity forge reconciliation can also recover the original
+   * human approval in a Custom campaign. */
   isRecoverableWorkflowDecisionActionRevocation(
     sessionId: string,
     occurrenceId: string,
     revocationActors: readonly string[] = RECOVERABLE_ACTION_REVOCATION_ACTORS,
+    allowHumanApproval = false,
   ): boolean {
     const decision = this.workflowDecisionByOccurrence(occurrenceId);
     const admission = decision?.actionAdmission;
     if (!decision || decision.sessionId !== sessionId || decision.status !== "revoked" ||
-        decision.category !== "pr_merge" || decision.authority !== "orchestrator" ||
+        decision.category !== "pr_merge" ||
+        (decision.authority !== "orchestrator" && !(allowHumanApproval && decision.authority === "human")) ||
         decision.consumedAt !== undefined || !admission || admission.kind !== "pr_merge_enqueue" ||
         !Number.isSafeInteger(admission.armedAt) || admission.armedAt < 1 ||
         decision.resolvedAt === undefined) return false;
@@ -26097,12 +27386,15 @@ export class ControlPlaneDb {
     }>;
     if (rows.length !== 3) return false;
     const [requested, allowed, revoked] = rows;
+    const exactApprover = decision.authority === "orchestrator"
+      ? allowed?.actor_kind === "agent" && allowed.actor_id === decision.controllingSessionId
+      : allowed?.actor_kind === "human";
     if (!requested || !allowed || !revoked ||
         requested.stage !== "request" || requested.outcome !== "pending" ||
         requested.actor_kind !== "agent" || requested.actor_id !== decision.sessionId ||
         requested.created_at !== decision.createdAt ||
         allowed.stage !== "resolution" || allowed.outcome !== "allowed" ||
-        allowed.actor_kind !== "agent" || allowed.actor_id !== decision.controllingSessionId ||
+        !exactApprover ||
         allowed.created_at !== decision.resolvedAt ||
         revoked.stage !== "resolution" || revoked.outcome !== "revoked" ||
         revoked.actor_kind !== "system" ||
@@ -26148,6 +27440,33 @@ export class ControlPlaneDb {
       (scope.scopeRevokedDecisions ?? scope.resourceSnapshot.affectedDecisions).includes(decision.occurrenceId) ? scope : null;
   }
 
+  /** A request can supersede an armed approval without issuing a later admission. A merge receipt
+   * can still belong to the original occurrence while every later same-head request is unarmed. */
+  reconcilableSupersededMerge(occurrenceId: string): { pendingReplacement: string | null } | null {
+    const row = this.stmt(`WITH original AS (
+        SELECT rowid AS serial, * FROM workflow_decisions
+        WHERE occurrence_id=? AND category='pr_merge' AND status='superseded'
+          AND action_kind='pr_merge_enqueue' AND action_command_digest IS NOT NULL
+          AND consumed_at IS NULL AND retirement IS NULL
+      ), replacements AS (
+        SELECT later.rowid AS serial, later.occurrence_id, later.status, later.action_kind
+        FROM original JOIN workflow_decisions later ON later.session_id=original.session_id
+        WHERE later.category='pr_merge' AND later.resource_key=original.resource_key AND later.rowid>original.serial
+          AND later.policy_revision=original.policy_revision
+          AND lower(json_extract(later.resource_snapshot,'$.repository'))=lower(json_extract(original.resource_snapshot,'$.repository'))
+          AND json_extract(later.resource_snapshot,'$.pullRequest')=json_extract(original.resource_snapshot,'$.pullRequest')
+          AND json_extract(later.resource_snapshot,'$.headSha')=json_extract(original.resource_snapshot,'$.headSha')
+      ) SELECT (SELECT occurrence_id FROM replacements WHERE status IN ('pending','approved')
+        ORDER BY serial DESC LIMIT 1) AS pendingReplacement FROM original
+      WHERE EXISTS (SELECT 1 FROM replacements WHERE occurrence_id=original.superseded_by)
+        AND NOT EXISTS (SELECT 1 FROM replacements WHERE action_kind='pr_merge_enqueue' OR status='consumed')
+        AND NOT EXISTS (SELECT 1 FROM workflow_decisions admitted
+          WHERE admitted.session_id=original.session_id AND admitted.category='pr_merge' AND admitted.rowid>original.serial
+            AND admitted.action_command_digest=original.action_command_digest)`)
+      .get(occurrenceId) as { pendingReplacement: string | null } | undefined;
+    return row ?? null;
+  }
+
   /** Atomically claim one reconciliation proof and consume either a live approval or the narrowly
    * auditable lifecycle-revoked state above. The eligibility check is repeated under the write
    * lock so restart/revocation races cannot widen recovery. The proof shows the exact approved head
@@ -26160,50 +27479,66 @@ export class ControlPlaneDb {
     commandDigest: string,
     receiptDigest: string,
     now: number,
-    options: { forgeAttested?: boolean } = {},
+    options: { forgeAttested?: boolean; externalMerge?: boolean; recoverSuperseded?: boolean; allowHumanLifecycleRecovery?: boolean } = {},
   ): { decision: WorkflowDecisionView; supersededOccurrenceIds: string[] } | null {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const decision = this.workflowDecisionByOccurrence(occurrenceId);
+      const recovery = options.recoverSuperseded && decision?.status === "superseded"
+        ? this.reconcilableSupersededMerge(occurrenceId) : null;
       const eligible = decision?.sessionId === sessionId &&
-        (decision.status === "approved" ||
+        (decision.status === "approved" || (!options.externalMerge && (recovery !== null ||
+          decision.status === "retired" && Boolean(decision.retirement) ||
           this.isRecoverableWorkflowDecisionActionRevocation(
             sessionId,
             occurrenceId,
             options.forgeAttested ? FORGE_RECOVERABLE_ACTION_REVOCATION_ACTORS : RECOVERABLE_ACTION_REVOCATION_ACTORS,
-          ));
+            options.forgeAttested && options.allowHumanLifecycleRecovery,
+          ))));
+      const unarmedExternal = options.externalMerge === true && decision?.status === "approved" && !decision.actionAdmission;
       // A provider receipt names one session's command; a forge merge is one fact for every session.
       const claimedElsewhere = options.forgeAttested === true && this.stmt(
         "SELECT 1 FROM workflow_decision_action_receipts WHERE receipt_digest=? LIMIT 1",
       ).get(receiptDigest) !== undefined;
-      if (!eligible || decision?.actionAdmission?.commandDigest !== commandDigest || claimedElsewhere ||
+      // A restarted child can record its re-enqueue through a provider receipt before a delayed
+      // forge read observes the same head. Keep the revoked occurrence terminal in that case.
+      const newerEnqueueRecorded = options.forgeAttested === true && decision?.status === "revoked" && this.stmt(`
+        SELECT 1 FROM workflow_decisions earlier JOIN workflow_decisions later ON later.session_id=earlier.session_id
+        WHERE earlier.occurrence_id=? AND later.category='pr_merge' AND later.status='consumed'
+          AND later.action_command_digest=? AND later.rowid>earlier.rowid LIMIT 1`).get(occurrenceId, commandDigest) !== undefined;
+      if (!eligible || (!unarmedExternal && decision?.actionAdmission?.commandDigest !== commandDigest) ||
+          claimedElsewhere || newerEnqueueRecorded ||
           !this.claimWorkflowDecisionActionReceipt(sessionId, receiptDigest, commandDigest, now)) {
         this.db.exec("COMMIT");
         return null;
       }
       const result = this.stmt(
-        `UPDATE workflow_decisions SET status='consumed', consumed_at=?
-         WHERE occurrence_id=? AND session_id=? AND status IN ('approved','revoked')
-           AND action_command_digest=?`,
-      ).run(now, occurrenceId, sessionId, commandDigest);
+        `UPDATE workflow_decisions SET status='consumed', consumed_at=?, superseded_by=NULL
+         WHERE occurrence_id=? AND session_id=? AND status=?
+           AND action_command_digest IS ?`,
+      ).run(now, occurrenceId, sessionId, decision!.status === "retired" ? "revoked" : decision!.status,
+        unarmedExternal ? null : commandDigest);
       if (Number(result.changes) !== 1) {
         this.db.exec("ROLLBACK");
         return null;
       }
       const siblings = (this.stmt(
         `SELECT occurrence_id FROM workflow_decisions
-         WHERE session_id=? AND category='pr_merge' AND status='approved' AND consumed_at IS NULL
+         WHERE session_id=? AND category='pr_merge'
+           AND (status='approved' OR status='revoked' AND retirement IS NOT NULL) AND consumed_at IS NULL
            AND action_command_digest=? AND occurrence_id<>?`,
       ).all(sessionId, commandDigest, occurrenceId) as unknown as Array<{ occurrence_id: string }>)
         .map((row) => row.occurrence_id);
       const supersede = this.stmt(
         `UPDATE workflow_decisions SET status='superseded', resolved_at=?, superseded_by=?
-         WHERE occurrence_id=? AND status='approved' AND consumed_at IS NULL`,
+         WHERE occurrence_id=? AND (status IN ('pending','approved') OR status='revoked' AND retirement IS NOT NULL) AND consumed_at IS NULL`,
       );
+      if (recovery?.pendingReplacement) siblings.push(recovery.pendingReplacement);
       for (const sibling of siblings) {
         supersede.run(now, occurrenceId, sibling);
         this.retireWorkflowDecisionResume(sibling, now);
       }
+      this.finishLifecycleMergeCheck(occurrenceId);
       this.db.exec("COMMIT");
       return { decision: this.workflowDecisionByOccurrence(occurrenceId)!, supersededOccurrenceIds: siblings };
     } catch (error) {
@@ -26356,14 +27691,19 @@ export class ControlPlaneDb {
   }
 
   setPendingApproval(id: string, approval: PendingApproval | null): void {
-    const existing = parseJson<PendingApproval>((this.stmt(
-      "SELECT pending_approval FROM sessions WHERE id=?",
-    ).get(id) as { pending_approval: string | null } | undefined)?.pending_approval ?? null);
-    const identified = this.withoutSubmittedAsyncQuestions(id,
-      approval ? pendingApprovalWithOccurrenceIds(approval, existing) : null);
-    this.stmt("UPDATE sessions SET pending_approval=? WHERE id=?")
-      .run(identified ? JSON.stringify(identified) : null, id);
-    if (JSON.stringify(existing) !== JSON.stringify(identified)) this.advanceSessionAttentionRevision(id);
+    this.atomic(() => {
+      const existing = parseJson<PendingApproval>((this.stmt(
+        "SELECT pending_approval FROM sessions WHERE id=?",
+      ).get(id) as { pending_approval: string | null } | undefined)?.pending_approval ?? null);
+      const identified = this.withoutSubmittedAsyncQuestions(id,
+        approval ? pendingApprovalWithOccurrenceIds(approval, existing) : null);
+      this.stmt("UPDATE sessions SET pending_approval=? WHERE id=?")
+        .run(identified ? JSON.stringify(identified) : null, id);
+      if (JSON.stringify(existing) !== JSON.stringify(identified)) {
+        this.advanceSessionAttentionRevision(id);
+        this.enqueueOutboundAssistantAttentionInTransaction(id, pendingRequests(identified), Date.now());
+      }
+    });
   }
 
   getPolicyHookApproval(sessionId: string, requestId: string): PolicyHookApprovalRecord | null {
@@ -27529,7 +28869,7 @@ export class ControlPlaneDb {
 
   deleteSession(id: string): void {
     this.deleteSessionRows(id);
-    this.collectWorkflowArtifactBlobs();
+    this.collectArtifactBlobs();
   }
 
   /** Delete a session whose creation failed before its launch was sent (#3183), returning what its
@@ -27553,20 +28893,18 @@ export class ControlPlaneDb {
       this.deleteSessionRows(id);
     });
     // An outer transaction can still roll the rows back, so its blobs wait for a later pass.
-    if (!nested) this.collectWorkflowArtifactBlobs();
+    if (!nested) this.collectArtifactBlobs();
   }
 
   private deleteSessionRows(id: string): void {
-    // multi_agent_run_members has no FK to sessions, so clean its rows up too,
-    // otherwise a run keeps a dangling member id. Same for the FTS index (virtual
-    // tables have no FKs — stale hits would surface deleted sessions in search).
-    this.stmt("DELETE FROM multi_agent_run_members WHERE session_id=?").run(id);
+    // Deleting a session never refunds an Assistant thread's spend (#4663).
+    this.assistantThreads.retireSessionCost(id);
     this.stmt("DELETE FROM session_forks WHERE target_session_id=?").run(id);
     this.stmt("DELETE FROM session_side_chats WHERE parent_session_id=? OR child_session_id=?").run(id, id);
     this.deleteShellsForSession(id);
     // Session-only artifacts follow an explicit session deletion. Run-owned artifacts retain the
     // session id as provenance and live until their durable workflow run is deleted.
-    this.stmt("DELETE FROM artifacts WHERE session_id=? AND run_id IS NULL").run(id);
+    this.stmt("DELETE FROM artifacts WHERE session_id=?").run(id);
     this.deleteSessionSearchRows(id);
     // A campaign member's unpriced usage stays known after its usage rows cascade away (#2940).
     const campaignRoot = this.campaignBudgets.root(id);
@@ -28158,7 +29496,7 @@ export class ControlPlaneDb {
       for (const artifactId of new Set(input.ownedArtifactIds ?? [])) {
         const linked = this.stmt(
           `INSERT INTO session_steering_attempt_artifacts (request_id,artifact_id)
-           SELECT ?,id FROM artifacts WHERE id=? AND session_id=? AND run_id IS NULL
+           SELECT ?,id FROM artifacts WHERE id=? AND session_id=?
              AND CASE WHEN json_valid(metadata) THEN json_extract(metadata,'$.purpose') END='prompt_image'`,
         ).run(input.requestId, artifactId, input.sessionId);
         if (Number(linked.changes) !== 1) throw new Error("steering image artifact ownership is invalid");
@@ -29496,7 +30834,7 @@ export class ControlPlaneDb {
       ).run(now, ...requestIds);
       for (const { artifact_id: artifactId } of ownedArtifacts) {
         const deleted = this.stmt(
-          `DELETE FROM artifacts WHERE id=? AND run_id IS NULL
+          `DELETE FROM artifacts WHERE id=? AND session_id IS NOT NULL
              AND EXISTS (
                SELECT 1 FROM steering_owned_prompt_image_artifacts owned WHERE owned.artifact_id=artifacts.id
              )
@@ -29504,8 +30842,7 @@ export class ControlPlaneDb {
                SELECT 1 FROM session_steering_attempt_artifacts ref
                 WHERE ref.artifact_id=artifacts.id AND ref.request_id NOT IN (${placeholders})
              )
-             AND NOT EXISTS (SELECT 1 FROM session_event_artifacts ref WHERE ref.artifact_id=artifacts.id)
-             AND NOT EXISTS (SELECT 1 FROM workflow_attempt_artifacts ref WHERE ref.artifact_id=artifacts.id)`,
+             AND NOT EXISTS (SELECT 1 FROM session_event_artifacts ref WHERE ref.artifact_id=artifacts.id)`,
         ).run(artifactId, ...requestIds);
         deletedArtifacts += Number(deleted.changes);
       }
@@ -29517,7 +30854,7 @@ export class ControlPlaneDb {
       this.db.exec("ROLLBACK");
       throw error;
     }
-    if (deletedArtifacts) this.collectWorkflowArtifactBlobs();
+    if (deletedArtifacts) this.collectArtifactBlobs();
     return Number(compacted.changes);
   }
 
@@ -29536,8 +30873,6 @@ export class ControlPlaneDb {
           SELECT 1 FROM session_steering_attempt_artifacts ref WHERE ref.artifact_id=artifact.id
         ) AND NOT EXISTS (
           SELECT 1 FROM session_event_artifacts ref WHERE ref.artifact_id=artifact.id
-        ) AND NOT EXISTS (
-          SELECT 1 FROM workflow_attempt_artifacts ref WHERE ref.artifact_id=artifact.id
         ) ORDER BY artifact.id LIMIT ?`,
       ).all(bounded) as unknown as Array<{ id: string }>;
       for (const row of rows) {
@@ -29548,16 +30883,19 @@ export class ControlPlaneDb {
       this.db.exec("ROLLBACK");
       throw error;
     }
-    if (deleted) this.collectWorkflowArtifactBlobs();
+    if (deleted) this.collectArtifactBlobs();
     return deleted;
   }
 
-  getSession(id: string): SessionView | null {
+  /** Control-only readers can omit the descendant-derived campaign projection. Public session
+   * views and notification before/after views keep the default, fully projected result. */
+  getSession(id: string, options: { includeCampaignProjection?: boolean } = {}): SessionView | null {
     const row = this.stmt("SELECT * FROM sessions WHERE id=?").get(id) as unknown as
       | SessionRow
       | undefined;
     return row
-      ? this.sessionView(row, undefined, this.sessionStopIntent(id), true, this.childSessionAllocations(id).liveCount)
+      ? this.sessionView(row, undefined, this.sessionStopIntent(id), true, this.childSessionAllocations(id).liveCount,
+        options.includeCampaignProjection ?? true)
       : null;
   }
 
@@ -29862,13 +31200,13 @@ export class ControlPlaneDb {
       backgroundJobsAvailable: row.summary_jobs === 1,
       status, column: (row.board_column as BoardColumn | null) ?? columnForStatus(status),
       capacityWait: status === "queued" ? parseJson<SessionView["capacityWait"]>(row.capacity_wait) ?? undefined : undefined,
-      runId: row.run_id, parentSessionId: row.parent_session_id ?? null,
+      parentSessionId: row.parent_session_id ?? null,
       roleConversion: row.summary_conversion ? JSON.parse(row.summary_conversion) as SessionView["roleConversion"] : undefined,
       maxChildSessions: row.max_child_sessions ?? undefined,
       liveChildCapacity: { limit: row.max_child_sessions ?? DEFAULT_LIVE_CHILD_LIMIT, occupied: row.summary_children,
         remaining: Math.max(0, (row.max_child_sessions ?? DEFAULT_LIVE_CHILD_LIMIT)-row.summary_children) },
       parentControl: row.parent_control === "questions" || row.parent_control === "questions_and_approvals" ? row.parent_control : "off",
-      role: sessionRole({ role: row.session_role as SessionRole | null, permissionMode: row.permission_mode }),
+      role: row.assistant_thread_id ? "assistant" : sessionRole({ role: row.session_role as SessionRole | null, permissionMode: row.permission_mode }),
       ...this.reviewSessionProjection(row.id),
       orchestratorPolicy: row.orchestrator_policy ? orchestratorCampaignPolicyFromJson(row.orchestrator_policy) ?? undefined : undefined,
       campaignRequests: context.campaignRequests.get(row.id),
@@ -29930,7 +31268,7 @@ export class ControlPlaneDb {
     stopIntent?: SessionStopIntentRecord,
     includeBackgroundJobs = true,
     liveChildSessions = 0,
-    /** False only for the campaign video fact's root view, which must not embed its own projection. */
+    /** Control-only and campaign video fact views do not need the descendant-derived projection. */
     includeCampaignProjection = true,
   ): SessionView {
     const agentName = row.agent_id
@@ -29988,8 +31326,10 @@ export class ControlPlaneDb {
     // newer runner counters whose cost is not known yet; the detailed `/usage` consumer applies
     // the same processed-token freshness test before accepting its provenance.
     const costSource = this.sessionCostSource(row.id, row.input_tokens + row.output_tokens);
+    const assistantThread = row.assistant_thread_id ? this.assistantThreads.get(row.assistant_thread_id) : null;
     const view: SessionView = {
       id: row.id,
+      ...(assistantThread ? { assistantThreadBudget: { threadId: assistantThread.id, limitUsd: assistantThread.cost_limit_usd } } : {}),
       runnerId: row.runner_id,
       workspaceId: row.workspace_id,
       workspaceName,
@@ -30005,6 +31345,9 @@ export class ControlPlaneDb {
       providerAccountAutomaticallySelected: row.provider_account_automatically_selected === 1 || undefined,
       ...(row.provider_account_selection
         ? { providerAccountSelection: parseJson<ProviderAccountSelectionRecord>(row.provider_account_selection) ?? undefined } : {}),
+      ...(row.assistant_thread_health && row.assistant_thread_id ? {
+        assistantThreadHealth: parseJson<SessionView["assistantThreadHealth"]>(row.assistant_thread_health) ?? undefined,
+      } : {}),
       providerAccountSwitchFailure:
         parseJson<ProviderAccountSwitchFailureView>(row.provider_account_switch_failure) ?? undefined,
       ...(row.location_switch ? { locationSwitch: parseJson<NonNullable<SessionView["locationSwitch"]>>(row.location_switch) ?? undefined } : {}),
@@ -30053,7 +31396,6 @@ export class ControlPlaneDb {
         ? (parseJson<SessionView["capacityWait"]>(row.capacity_wait) ?? undefined)
         : undefined,
       column,
-      runId: row.run_id,
       parentSessionId: row.parent_session_id ?? null,
       ...(() => {
         const conversion = this.sessionRoleConversion(row.id);
@@ -30079,7 +31421,7 @@ export class ControlPlaneDb {
           decisions: decisions ?? { ...HUMAN_ONLY_PARENT_CONTROL_POLICY },
         };
       })(),
-      role: sessionRole({ role: row.session_role as SessionRole | null, permissionMode: row.permission_mode }),
+      role: row.assistant_thread_id ? "assistant" : sessionRole({ role: row.session_role as SessionRole | null, permissionMode: row.permission_mode }),
       ...this.reviewSessionProjection(row.id),
       ...(() => {
         const policy = orchestratorCampaignPolicyFromJson(row.orchestrator_policy);
@@ -30504,7 +31846,7 @@ export class ControlPlaneDb {
     const insertEventPayload = this.stmt(
       `INSERT INTO session_event_artifacts (event_id, artifact_id)
        SELECT ?, id FROM artifacts
-        WHERE id=? AND run_id IS NULL
+        WHERE id=? AND session_id IS NOT NULL
           AND CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.purpose') END='session_event_payload'`,
     );
     for (const artifactId of new Set(eventPayloadArtifactIds)) {
@@ -30513,25 +31855,23 @@ export class ControlPlaneDb {
       }
     }
     const event = this.stmt(
-      `SELECT event.session_id,session.run_id FROM session_events event
-       JOIN sessions session ON session.id=event.session_id WHERE event.id=?`,
-    ).get(eventId) as { session_id: string; run_id: string | null } | undefined;
+      "SELECT session_id FROM session_events WHERE id=?",
+    ).get(eventId) as { session_id: string } | undefined;
     if (!event && promptImages.length) throw new Error("session event disappeared before prompt image linking");
     const insertPromptImage = this.stmt(
       "INSERT OR IGNORE INTO session_event_artifacts (event_id,artifact_id) VALUES (?,?)",
     );
     for (const image of new Map(promptImages.map((item) => [item.artifactId, item])).values()) {
       const artifact = this.stmt(
-        `SELECT id,run_id,session_id,kind,mime_type,encoding,size_bytes,sha256
+        `SELECT id,session_id,kind,mime_type,encoding,size_bytes,sha256
          FROM artifacts WHERE id=?`,
       ).get(image.artifactId) as unknown as {
-        id: string; run_id: string | null; session_id: string | null; kind: string;
+        id: string; session_id: string | null; kind: string;
         mime_type: string; encoding: string; size_bytes: number; sha256: string;
       } | undefined;
       const scopeAllowed = Boolean(event && artifact && (
         artifact.session_id === event.session_id ||
-        (artifact.session_id && this.sessionForkIncludesAncestor(event.session_id, artifact.session_id)) ||
-        (artifact.run_id && artifact.run_id === event.run_id)
+        (artifact.session_id && this.sessionForkIncludesAncestor(event.session_id, artifact.session_id))
       ));
       if (!artifact || artifact.kind !== "screenshot" || artifact.encoding !== "base64" ||
           artifact.mime_type !== image.mimeType || artifact.size_bytes !== image.sizeBytes ||
@@ -30608,8 +31948,12 @@ export class ControlPlaneDb {
     // write path (one call per streamed delta) and was previously 5 separate auto-commit
     // statements — 5 WAL commits per token chunk, and a torn crash could desync seq/counters.
     let appended: SessionEvent;
+    const ownsTransaction = !this.db.isTransaction;
+    // Only a control-plane notice may join its caller's transaction. Runner ingest must commit
+    // before updating its in-memory cursor and history-epoch bookkeeping below.
+    if (!ownsTransaction && options?.runnerSeq !== undefined) throw new Error("Runner event ingest requires its own transaction");
     const advanceEpoch = options?.runnerSeq !== undefined && this.ingestReassignsSequence(sessionId);
-    this.db.exec("BEGIN");
+    if (ownsTransaction) this.db.exec("BEGIN");
     try {
       if (advanceEpoch) this.advanceEventEpochInTransaction(sessionId);
       const seq = this.sessionSeqHighWater(sessionId) + 1;
@@ -30700,8 +32044,10 @@ export class ControlPlaneDb {
         );
       }
 
-      this.db.exec("COMMIT");
-      this.noteCommittedIngest(sessionId, options?.runnerSeq, advanceEpoch);
+      if (ownsTransaction) {
+        this.db.exec("COMMIT");
+        this.noteCommittedIngest(sessionId, options?.runnerSeq, advanceEpoch);
+      }
       appended = {
         id: Number(info.lastInsertRowid),
         sessionId,
@@ -30710,7 +32056,7 @@ export class ControlPlaneDb {
         payload,
       };
     } catch (err) {
-      this.db.exec("ROLLBACK");
+      if (ownsTransaction) this.db.exec("ROLLBACK");
       throw err;
     }
     return appended;
@@ -31860,1112 +33206,6 @@ export class ControlPlaneDb {
     }
   }
 
-  /* ------------------------------- Runs ---------------------------------- */
-
-  createRun(input: {
-    id: string;
-    title: string;
-    prompt: string;
-    workspaceId: string | null;
-    runnerId: string | null;
-    now: number;
-  }): void {
-    this.stmt(
-        `INSERT INTO multi_agent_runs (id, title, prompt, workspace_id, runner_id, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(input.id, input.title, input.prompt, input.workspaceId, input.runnerId, input.now, input.now);
-  }
-
-  addRunMember(runId: string, sessionId: string, agentId: string | null): void {
-    this.stmt("INSERT OR IGNORE INTO multi_agent_run_members (run_id, session_id, agent_id) VALUES (?, ?, ?)")
-      .run(runId, sessionId, agentId);
-  }
-
-  getRun(id: string): RunView | null {
-    const row = this.stmt("SELECT * FROM multi_agent_runs WHERE id=?").get(id) as unknown as
-      | RunRow
-      | undefined;
-    if (!row) return null;
-    return this.runView(row);
-  }
-
-  listRuns(): RunView[] {
-    const rows = this.stmt("SELECT * FROM multi_agent_runs ORDER BY created_at DESC")
-      .all() as unknown as RunRow[];
-    return rows.map((r) => this.runView(r));
-  }
-
-  workflowRunScope(runId: string): { runnerId: string | null; workspaceId: string | null } | null {
-    const row = this.stmt("SELECT runner_id, workspace_id FROM multi_agent_runs WHERE id=?").get(runId) as unknown as
-      | { runner_id: string | null; workspace_id: string | null }
-      | undefined;
-    return row ? { runnerId: row.runner_id, workspaceId: row.workspace_id } : null;
-  }
-
-  private runView(row: RunRow): RunView {
-    const sessionIds = (
-      this.stmt("SELECT session_id FROM multi_agent_run_members WHERE run_id=? ORDER BY rowid")
-        .all(row.id) as unknown as { session_id: string }[]
-    ).map((m) => m.session_id);
-    const workspaceName = row.workspace_id
-      ? (row.runner_id
-        ? this.workspaceDisplayName(row.runner_id, row.workspace_id)
-        : ((this.stmt("SELECT name FROM workspaces WHERE id=? LIMIT 1").get(row.workspace_id) as
-            | { name: string }
-            | undefined)?.name ?? row.workspace_id))
-      : null;
-    return {
-      id: row.id,
-      title: row.title,
-      prompt: row.prompt,
-      workspaceId: row.workspace_id,
-      workspaceName,
-      createdAt: row.created_at,
-      updatedAt: row.updated_at,
-      sessionIds,
-    };
-  }
-
-  /* ------------------------------- Pods ---------------------------------- */
-
-  createPod(input: {
-    id: string;
-    title: string;
-    objective: string;
-    sessionIds: string[];
-    now: number;
-  }): PodView | null {
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
-      this.stmt(
-        "INSERT INTO pods (id, title, objective, status, created_at, updated_at) VALUES (?, ?, ?, 'active', ?, ?)",
-      ).run(input.id, input.title, input.objective, input.now, input.now);
-      const insertMember = this.stmt(
-        `INSERT INTO pod_members (pod_id, session_id, joined_at, role)
-         SELECT ?, ?, ?, ?
-         WHERE NOT EXISTS (
-           SELECT 1 FROM pod_members m JOIN pods p ON p.id=m.pod_id
-           WHERE m.session_id=? AND p.status='active'
-         )`,
-      );
-      for (const [index, sessionId] of input.sessionIds.entries()) {
-        const inserted = insertMember.run(input.id, sessionId, input.now + index, index === 0 ? "lead" : "worker", sessionId);
-        if (Number(inserted.changes) !== 1) {
-          this.db.exec("ROLLBACK");
-          return null;
-        }
-      }
-      this.stmt(
-        `INSERT INTO pod_orchestration
-         (pod_id, mode, context_token_budget, summary_token_budget, max_turns,
-          max_repeated_outputs, status, turns_used, updated_at)
-         VALUES (?, 'manual', 4096, 512, 12, 2, 'idle', 0, ?)`,
-      ).run(input.id, input.now);
-      this.db.exec("COMMIT");
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
-    return this.getPod(input.id);
-  }
-
-  getPod(id: string): PodView | null {
-    const row = this.stmt("SELECT * FROM pods WHERE id=?").get(id) as unknown as PodRow | undefined;
-    return row ? this.podView(row) : null;
-  }
-
-  listPods(): PodView[] {
-    const rows = this.stmt("SELECT * FROM pods ORDER BY updated_at DESC, id")
-      .all() as unknown as PodRow[];
-    return rows.map((row) => this.podView(row));
-  }
-
-  activePodForSession(sessionId: string): PodView | null {
-    const row = this.stmt(
-      "SELECT p.* FROM pods p JOIN pod_members m ON m.pod_id=p.id WHERE m.session_id=? AND p.status='active' LIMIT 1",
-    ).get(sessionId) as unknown as PodRow | undefined;
-    return row ? this.podView(row) : null;
-  }
-
-  podsForSession(sessionId: string): PodView[] {
-    const rows = this.stmt(
-      "SELECT p.* FROM pods p JOIN pod_members m ON m.pod_id=p.id WHERE m.session_id=? ORDER BY p.updated_at DESC, p.id",
-    ).all(sessionId) as unknown as PodRow[];
-    return rows.map((row) => this.podView(row));
-  }
-
-  addPodMember(
-    podId: string,
-    sessionId: string,
-    now: number,
-    role: PodMemberRole = "worker",
-    contextTokenBudget: number | null = null,
-  ): PodView | null {
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
-      const inserted = this.stmt(
-        `INSERT INTO pod_members (pod_id, session_id, joined_at, role, context_token_budget)
-         SELECT ?, ?, ?, ?, ?
-         WHERE EXISTS (
-           SELECT 1 FROM pods target
-           WHERE target.id=? AND target.status='active'
-             AND (SELECT COUNT(*) FROM pod_members existing WHERE existing.pod_id=target.id) < 12
-         ) AND NOT EXISTS (
-           SELECT 1 FROM pod_members m JOIN pods p ON p.id=m.pod_id
-           WHERE m.session_id=? AND p.status='active'
-         )`,
-      ).run(podId, sessionId, now, role, contextTokenBudget, podId, sessionId);
-      if (Number(inserted.changes) !== 1) {
-        this.db.exec("ROLLBACK");
-        return null;
-      }
-      this.stmt("UPDATE pods SET updated_at=? WHERE id=?").run(now, podId);
-      this.db.exec("COMMIT");
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
-    return this.getPod(podId);
-  }
-
-  removePodMember(podId: string, sessionId: string, now: number): PodView | null {
-    const removed = this.stmt("DELETE FROM pod_members WHERE pod_id=? AND session_id=?")
-      .run(podId, sessionId);
-    if (Number(removed.changes) !== 1) return null;
-    this.stmt("UPDATE pods SET updated_at=? WHERE id=?").run(now, podId);
-    return this.getPod(podId);
-  }
-
-  closePod(podId: string, now: number): PodView | null {
-    this.stopPodOrchestration(podId, "pod_closed", now);
-    this.failPodReconciliations(podId, "pod closed during reconciliation", now);
-    const changed = this.stmt(
-      "UPDATE pods SET status='closed', updated_at=? WHERE id=? AND status='active'",
-    ).run(now, podId);
-    return Number(changed.changes) === 1 ? this.getPod(podId) : null;
-  }
-
-  /** Refresh a pod after a member disappeared through session/runner/box deletion. Active pods
-   * require at least two members, so infrastructure cleanup closes an undersized pod atomically
-   * instead of leaving an unusable active record behind. */
-  reconcilePodAfterMembershipLoss(podId: string, now: number): PodView | null {
-    const changed = this.stmt(
-      `UPDATE pods
-       SET status=CASE
-         WHEN status='active' AND (SELECT COUNT(*) FROM pod_members WHERE pod_id=?) < 2 THEN 'closed'
-         ELSE status
-       END,
-       updated_at=?
-       WHERE id=?`,
-    ).run(podId, now, podId);
-    this.stmt(
-      `UPDATE pod_orchestration
-       SET status='stopped', current_session_id=NULL, stop_reason='membership_changed', updated_at=?
-       WHERE pod_id=? AND status='running' AND (
-         NOT EXISTS (SELECT 1 FROM pod_members WHERE pod_id=? AND session_id=current_session_id)
-         OR EXISTS (SELECT 1 FROM pods WHERE id=? AND status='closed')
-       )`,
-    ).run(now, podId, podId, podId);
-    this.stmt(
-      `UPDATE pod_orchestration_steps SET status='failed', error='membership changed during orchestration', settled_at=?
-       WHERE pod_id=? AND status IN ('dispatching','running')
-         AND EXISTS (SELECT 1 FROM pod_orchestration o WHERE o.pod_id=? AND o.status='stopped')`,
-    ).run(now, podId, podId);
-    this.stmt(
-      `UPDATE pod_reconciliations
-       SET status='failed', error='membership changed during reconciliation', completed_at=?
-       WHERE pod_id=? AND status='running' AND (
-         NOT EXISTS (SELECT 1 FROM pod_members WHERE pod_id=? AND session_id=source_session_id)
-         OR NOT EXISTS (SELECT 1 FROM pod_members WHERE pod_id=? AND session_id=target_session_id)
-         OR EXISTS (SELECT 1 FROM pods WHERE id=? AND status='closed')
-       )`,
-    ).run(now, podId, podId, podId, podId);
-    return Number(changed.changes) === 1 ? this.getPod(podId) : null;
-  }
-
-  touchPod(podId: string, now: number): PodView | null {
-    const changed = this.stmt("UPDATE pods SET updated_at=? WHERE id=?").run(now, podId);
-    return Number(changed.changes) === 1 ? this.getPod(podId) : null;
-  }
-
-  updatePodMember(
-    podId: string,
-    sessionId: string,
-    patch: { role?: PodMemberRole; contextTokenBudget?: number | null },
-    now: number,
-  ): PodView | null {
-    const current = this.stmt(
-      "SELECT role, context_token_budget FROM pod_members WHERE pod_id=? AND session_id=?",
-    ).get(podId, sessionId) as unknown as { role: PodMemberRole; context_token_budget: number | null } | undefined;
-    if (!current) return null;
-    const changed = this.stmt(
-      `UPDATE pod_members SET role=?, context_token_budget=? WHERE pod_id=? AND session_id=?`,
-    ).run(
-      patch.role ?? current.role,
-      patch.contextTokenBudget === undefined ? current.context_token_budget : patch.contextTokenBudget,
-      podId,
-      sessionId,
-    );
-    if (Number(changed.changes) !== 1) return null;
-    this.stmt("UPDATE pods SET updated_at=? WHERE id=?").run(now, podId);
-    return this.getPod(podId);
-  }
-
-  updatePodOrchestrationPolicy(podId: string, policy: PodOrchestrationPolicy, now: number): PodView | null {
-    const changed = this.stmt(
-      `UPDATE pod_orchestration
-       SET mode=?, context_token_budget=?, summary_token_budget=?, max_turns=?,
-           max_repeated_outputs=?, updated_at=?
-       WHERE pod_id=? AND status<>'running'`,
-    ).run(
-      policy.mode,
-      policy.contextTokenBudget,
-      policy.summaryTokenBudget,
-      policy.maxTurns,
-      policy.maxRepeatedOutputs,
-      now,
-      podId,
-    );
-    if (Number(changed.changes) !== 1) return null;
-    this.stmt("UPDATE pods SET updated_at=? WHERE id=?").run(now, podId);
-    return this.getPod(podId);
-  }
-
-  startPodOrchestration(podId: string, runId: string, now: number): PodView | null {
-    const changed = this.stmt(
-      `UPDATE pod_orchestration
-       SET status='running', run_id=?, turns_used=0, current_session_id=NULL,
-           last_session_id=NULL, stop_reason=NULL, started_at=?, updated_at=?
-       WHERE pod_id=? AND status<>'running'`,
-    ).run(runId, now, now, podId);
-    if (Number(changed.changes) !== 1) return null;
-    this.stmt("UPDATE pods SET updated_at=? WHERE id=?").run(now, podId);
-    return this.getPod(podId);
-  }
-
-  beginPodOrchestrationStep(input: {
-    stepId: string;
-    podId: string;
-    runId: string;
-    targetSessionId: string;
-    triggerSessionId?: string;
-    selectedEntryIds: string[];
-    summarizedFromSeq?: number;
-    summarizedToSeq?: number;
-    estimatedTokens: number;
-    now: number;
-  }): PodOrchestrationStep | null {
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
-      const state = this.stmt(
-        `SELECT turns_used, max_turns FROM pod_orchestration
-         WHERE pod_id=? AND status='running' AND run_id=? AND current_session_id IS NULL`,
-      ).get(input.podId, input.runId) as unknown as { turns_used: number; max_turns: number } | undefined;
-      if (!state || state.turns_used >= state.max_turns) {
-        this.db.exec("ROLLBACK");
-        return null;
-      }
-      const turn = state.turns_used + 1;
-      this.stmt(
-        `INSERT INTO pod_orchestration_steps
-         (step_id, pod_id, run_id, turn, target_session_id, trigger_session_id,
-          selected_entry_ids, summarized_from_seq, summarized_to_seq, estimated_tokens,
-          status, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'dispatching', ?)`,
-      ).run(
-        input.stepId,
-        input.podId,
-        input.runId,
-        turn,
-        input.targetSessionId,
-        input.triggerSessionId ?? null,
-        JSON.stringify(input.selectedEntryIds),
-        input.summarizedFromSeq ?? null,
-        input.summarizedToSeq ?? null,
-        input.estimatedTokens,
-        input.now,
-      );
-      this.stmt(
-        `UPDATE pod_orchestration SET turns_used=?, current_session_id=?, last_session_id=?, updated_at=?
-         WHERE pod_id=?`,
-      ).run(turn, input.targetSessionId, input.targetSessionId, input.now, input.podId);
-      this.stmt("UPDATE pods SET updated_at=? WHERE id=?").run(input.now, input.podId);
-      this.db.exec("COMMIT");
-      return this.podOrchestrationStep(
-        this.stmt("SELECT * FROM pod_orchestration_steps WHERE step_id=?").get(input.stepId) as unknown as PodOrchestrationStepRow,
-      );
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
-  }
-
-  markPodOrchestrationStepRunning(stepId: string, podId: string, targetSessionId: string, maxContextSeq: number, now: number): boolean {
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
-      const changed = this.stmt(
-        "UPDATE pod_orchestration_steps SET status='running' WHERE step_id=? AND pod_id=? AND status='dispatching'",
-      ).run(stepId, podId);
-      if (Number(changed.changes) !== 1) {
-        this.db.exec("ROLLBACK");
-        return false;
-      }
-      this.stmt(
-        `UPDATE pod_members SET last_context_seq=MAX(last_context_seq, ?)
-         WHERE pod_id=? AND session_id=?`,
-      ).run(maxContextSeq, podId, targetSessionId);
-      this.stmt("UPDATE pod_orchestration SET updated_at=? WHERE pod_id=?").run(now, podId);
-      this.db.exec("COMMIT");
-      return true;
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
-  }
-
-  settlePodOrchestrationStep(
-    podId: string,
-    sessionId: string,
-    outputEntryId: string,
-    outputHash: string,
-    now: number,
-  ): PodOrchestrationStep | null {
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
-      const row = this.stmt(
-        `SELECT step.* FROM pod_orchestration_steps step
-         JOIN pod_orchestration state ON state.pod_id=step.pod_id AND state.run_id=step.run_id
-         WHERE state.pod_id=? AND state.status='running' AND state.current_session_id=?
-           AND step.turn=state.turns_used AND step.target_session_id=? AND step.status='running'`,
-      ).get(podId, sessionId, sessionId) as unknown as PodOrchestrationStepRow | undefined;
-      if (!row) {
-        this.db.exec("ROLLBACK");
-        return null;
-      }
-      this.stmt(
-        `UPDATE pod_orchestration_steps
-         SET status='settled', output_entry_id=?, output_hash=?, settled_at=? WHERE step_id=?`,
-      ).run(outputEntryId, outputHash, now, row.step_id);
-      this.stmt(
-        `UPDATE pod_orchestration SET current_session_id=NULL, updated_at=? WHERE pod_id=?`,
-      ).run(now, podId);
-      this.db.exec("COMMIT");
-      return this.podOrchestrationStep({
-        ...row,
-        status: "settled",
-        output_entry_id: outputEntryId,
-        output_hash: outputHash,
-        settled_at: now,
-      });
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
-  }
-
-  countPodOrchestrationOutputHash(podId: string, runId: string, outputHash: string): number {
-    return Number((this.stmt(
-      `SELECT COUNT(*) AS count FROM pod_orchestration_steps
-       WHERE pod_id=? AND run_id=? AND status='settled' AND output_hash=?`,
-    ).get(podId, runId, outputHash) as unknown as { count: number }).count);
-  }
-
-  stopPodOrchestration(
-    podId: string,
-    reason: string,
-    now: number,
-    status: "paused" | "stopped" = "stopped",
-  ): PodView | null {
-    const state = this.stmt("SELECT status FROM pod_orchestration WHERE pod_id=?")
-      .get(podId) as unknown as { status: PodOrchestrationView["state"]["status"] } | undefined;
-    if (!state) return null;
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
-      this.stmt(
-        `UPDATE pod_orchestration SET status=?, current_session_id=NULL, stop_reason=?, updated_at=? WHERE pod_id=?`,
-      ).run(status, reason.slice(0, 1_000), now, podId);
-      this.stmt(
-        `UPDATE pod_orchestration_steps
-         SET status='failed', error=?, settled_at=?
-         WHERE pod_id=? AND status IN ('dispatching','running')`,
-      ).run(reason.slice(0, 1_000), now, podId);
-      this.stmt("UPDATE pods SET updated_at=? WHERE id=?").run(now, podId);
-      this.db.exec("COMMIT");
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
-    return this.getPod(podId);
-  }
-
-  pauseInterruptedPodOrchestrations(now: number): void {
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
-      this.stmt(
-        `UPDATE pods SET updated_at=?
-         WHERE id IN (SELECT pod_id FROM pod_orchestration WHERE status='running')`,
-      ).run(now);
-      this.stmt(
-        `UPDATE pod_orchestration_steps
-         SET status='failed', error='control plane restarted with delivery state uncertain', settled_at=?
-         WHERE status IN ('dispatching','running')`,
-      ).run(now);
-      this.stmt(
-        `UPDATE pod_orchestration
-         SET status='paused', current_session_id=NULL,
-             stop_reason='control_plane_restart', updated_at=? WHERE status='running'`,
-      ).run(now);
-      this.db.exec("COMMIT");
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
-  }
-
-  beginPodReconciliation(input: {
-    reconciliationId: string;
-    podId: string;
-    sourceSessionId: string;
-    targetSessionId: string;
-    actorId: string;
-    now: number;
-  }): PodReconciliation | null {
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
-      const inserted = this.stmt(
-        `INSERT INTO pod_reconciliations
-         (reconciliation_id, pod_id, source_session_id, target_session_id, actor_id, status, created_at)
-         SELECT ?, pod.id, ?, ?, ?, 'running', ? FROM pods pod
-         WHERE pod.id=? AND pod.status='active'
-           AND EXISTS (SELECT 1 FROM pod_members WHERE pod_id=pod.id AND session_id=?)
-           AND EXISTS (SELECT 1 FROM pod_members WHERE pod_id=pod.id AND session_id=?)
-           AND NOT EXISTS (SELECT 1 FROM pod_orchestration WHERE pod_id=pod.id AND status='running')
-           AND NOT EXISTS (SELECT 1 FROM pod_reconciliations WHERE pod_id=pod.id AND status='running')`,
-      ).run(
-        input.reconciliationId,
-        input.sourceSessionId,
-        input.targetSessionId,
-        input.actorId.slice(0, 256),
-        input.now,
-        input.podId,
-        input.sourceSessionId,
-        input.targetSessionId,
-      );
-      if (Number(inserted.changes) !== 1) {
-        this.db.exec("ROLLBACK");
-        return null;
-      }
-      this.stmt("UPDATE pods SET updated_at=? WHERE id=?").run(input.now, input.podId);
-      this.db.exec("COMMIT");
-      return this.podReconciliation(
-        this.stmt("SELECT * FROM pod_reconciliations WHERE reconciliation_id=?")
-          .get(input.reconciliationId) as unknown as PodReconciliationRow,
-      );
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
-  }
-
-  settlePodReconciliation(
-    reconciliationId: string,
-    result: {
-      status: Exclude<PodReconciliation["status"], "running">;
-      sourceHead?: string;
-      targetHead?: string;
-      mergeBase?: string;
-      resultHead?: string;
-      conflictPaths?: string[];
-      error?: string;
-    },
-    now: number,
-  ): PodReconciliation | null {
-    const row = this.stmt("SELECT pod_id FROM pod_reconciliations WHERE reconciliation_id=? AND status='running'")
-      .get(reconciliationId) as unknown as { pod_id: string } | undefined;
-    if (!row) return null;
-    const changed = this.stmt(
-      `UPDATE pod_reconciliations
-       SET status=?, source_head=?, target_head=?, merge_base=?, result_head=?, conflict_paths=?, error=?, completed_at=?
-       WHERE reconciliation_id=? AND status='running'`,
-    ).run(
-      result.status,
-      result.sourceHead ?? null,
-      result.targetHead ?? null,
-      result.mergeBase ?? null,
-      result.resultHead ?? null,
-      result.conflictPaths ? JSON.stringify(result.conflictPaths.slice(0, 100).map((path) => path.slice(0, 512))) : null,
-      result.error?.slice(0, 1_000) ?? null,
-      now,
-      reconciliationId,
-    );
-    if (Number(changed.changes) !== 1) return null;
-    this.stmt("UPDATE pods SET updated_at=? WHERE id=?").run(now, row.pod_id);
-    return this.getPodReconciliation(reconciliationId);
-  }
-
-  failPodReconciliations(podId: string, reason: string, now: number): void {
-    this.stmt(
-      `UPDATE pod_reconciliations SET status='failed', error=?, completed_at=?
-       WHERE pod_id=? AND status='running'`,
-    ).run(reason.slice(0, 1_000), now, podId);
-  }
-
-  failInterruptedPodReconciliations(now: number): void {
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
-      this.stmt(
-        `UPDATE pods SET updated_at=?
-         WHERE id IN (SELECT pod_id FROM pod_reconciliations WHERE status='running')`,
-      ).run(now);
-      this.stmt(
-        `UPDATE pod_reconciliations
-         SET status='failed', error='control plane restarted with reconciliation delivery uncertain', completed_at=?
-         WHERE status='running'`,
-      ).run(now);
-      this.db.exec("COMMIT");
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
-  }
-
-  activePodReconciliationForSession(sessionId: string): PodReconciliation | null {
-    const row = this.stmt(
-      `SELECT reconciliation.* FROM pod_reconciliations reconciliation
-       JOIN pods pod ON pod.id=reconciliation.pod_id
-       WHERE reconciliation.status='running' AND pod.status='active'
-         AND (reconciliation.source_session_id=? OR reconciliation.target_session_id=?)
-       ORDER BY reconciliation.created_at DESC LIMIT 1`,
-    ).get(sessionId, sessionId) as unknown as PodReconciliationRow | undefined;
-    return row ? this.podReconciliation(row) : null;
-  }
-
-  getPodReconciliation(reconciliationId: string): PodReconciliation | null {
-    const row = this.stmt("SELECT * FROM pod_reconciliations WHERE reconciliation_id=?")
-      .get(reconciliationId) as unknown as PodReconciliationRow | undefined;
-    return row ? this.podReconciliation(row) : null;
-  }
-
-  listPodReconciliations(podId: string, limit = 20): PodReconciliation[] {
-    const rows = this.stmt(
-      `SELECT * FROM pod_reconciliations WHERE pod_id=?
-       ORDER BY created_at DESC, rowid DESC LIMIT ?`,
-    ).all(podId, Math.max(1, Math.min(100, Math.floor(limit)))) as unknown as PodReconciliationRow[];
-    return rows.map((row) => this.podReconciliation(row));
-  }
-
-  podContextSelectionWindow(podId: string, afterSeq: number, limit = 500): PodContextSelectionWindow {
-    const stats = this.stmt(
-      `SELECT COUNT(*) AS count, MIN(seq) AS min_seq, MAX(seq) AS max_seq
-       FROM pod_context_entries WHERE pod_id=? AND seq>?`,
-    ).get(podId, afterSeq) as unknown as { count: number; min_seq: number | null; max_seq: number | null };
-    const rows = this.stmt(
-      `SELECT id, pod_id, seq, ts, source, content FROM pod_context_entries
-       WHERE pod_id=? AND seq>? ORDER BY seq DESC LIMIT ?`,
-    ).all(podId, afterSeq, limit) as unknown as PodContextEntryRow[];
-    return {
-      entries: rows.reverse().map((row) => this.podContextEntry(row)),
-      totalCount: Number(stats.count),
-      ...(stats.min_seq == null ? {} : { minSeq: stats.min_seq }),
-      ...(stats.max_seq == null ? {} : { maxSeq: stats.max_seq }),
-    };
-  }
-
-  podOrchestrationSteps(podId: string, runId: string, limit = 100): PodOrchestrationStep[] {
-    const rows = this.stmt(
-      `SELECT * FROM pod_orchestration_steps WHERE pod_id=? AND run_id=? ORDER BY turn DESC LIMIT ?`,
-    ).all(podId, runId, limit) as unknown as PodOrchestrationStepRow[];
-    return rows.reverse().map((row) => this.podOrchestrationStep(row));
-  }
-
-  private podOrchestrationView(podId: string, podUpdatedAt: number): PodOrchestrationView {
-    const row = this.stmt("SELECT * FROM pod_orchestration WHERE pod_id=?")
-      .get(podId) as unknown as PodOrchestrationRow | undefined;
-    if (!row) {
-      return {
-        policy: DEFAULT_POD_ORCHESTRATION_POLICY,
-        state: { status: "idle", turnsUsed: 0, updatedAt: podUpdatedAt },
-      };
-    }
-    const lastStep = row.run_id
-      ? this.stmt(
-          `SELECT * FROM pod_orchestration_steps WHERE pod_id=? AND run_id=? ORDER BY turn DESC LIMIT 1`,
-        ).get(podId, row.run_id) as unknown as PodOrchestrationStepRow | undefined
-      : undefined;
-    return {
-      policy: {
-        mode: row.mode,
-        contextTokenBudget: row.context_token_budget,
-        summaryTokenBudget: row.summary_token_budget,
-        maxTurns: row.max_turns,
-        maxRepeatedOutputs: row.max_repeated_outputs,
-      },
-      state: {
-        status: row.status,
-        ...(row.run_id ? { runId: row.run_id } : {}),
-        turnsUsed: row.turns_used,
-        ...(row.current_session_id ? { currentSessionId: row.current_session_id } : {}),
-        ...(row.last_session_id ? { lastSessionId: row.last_session_id } : {}),
-        ...(row.stop_reason ? { stopReason: row.stop_reason } : {}),
-        ...(row.started_at == null ? {} : { startedAt: row.started_at }),
-        updatedAt: row.updated_at,
-      },
-      ...(lastStep ? { lastStep: this.podOrchestrationStep(lastStep) } : {}),
-    };
-  }
-
-  private podOrchestrationStep(row: PodOrchestrationStepRow): PodOrchestrationStep {
-    return {
-      stepId: row.step_id,
-      podId: row.pod_id,
-      runId: row.run_id,
-      turn: row.turn,
-      targetSessionId: row.target_session_id,
-      ...(row.trigger_session_id ? { triggerSessionId: row.trigger_session_id } : {}),
-      selectedEntryIds: JSON.parse(row.selected_entry_ids) as string[],
-      ...(row.summarized_from_seq == null ? {} : { summarizedFromSeq: row.summarized_from_seq }),
-      ...(row.summarized_to_seq == null ? {} : { summarizedToSeq: row.summarized_to_seq }),
-      estimatedTokens: row.estimated_tokens,
-      ...(row.output_entry_id ? { outputEntryId: row.output_entry_id } : {}),
-      status: row.status,
-      ...(row.error ? { error: row.error } : {}),
-      createdAt: row.created_at,
-      ...(row.settled_at == null ? {} : { settledAt: row.settled_at }),
-    };
-  }
-
-  private podReconciliation(row: PodReconciliationRow): PodReconciliation {
-    return {
-      reconciliationId: row.reconciliation_id,
-      podId: row.pod_id,
-      sourceSessionId: row.source_session_id,
-      targetSessionId: row.target_session_id,
-      actorId: row.actor_id,
-      status: row.status,
-      ...(row.source_head ? { sourceHead: row.source_head } : {}),
-      ...(row.target_head ? { targetHead: row.target_head } : {}),
-      ...(row.merge_base ? { mergeBase: row.merge_base } : {}),
-      ...(row.result_head ? { resultHead: row.result_head } : {}),
-      ...(row.conflict_paths ? { conflictPaths: JSON.parse(row.conflict_paths) as string[] } : {}),
-      ...(row.error ? { error: row.error } : {}),
-      createdAt: row.created_at,
-      ...(row.completed_at == null ? {} : { completedAt: row.completed_at }),
-    };
-  }
-
-  private podView(row: PodRow): PodView {
-    const members = this.stmt(
-      `SELECT session_id, joined_at, role, context_token_budget, last_context_seq
-       FROM pod_members WHERE pod_id=? ORDER BY joined_at, session_id`,
-    ).all(row.id) as unknown as Array<{
-      session_id: string;
-      joined_at: number;
-      role: PodMemberRole;
-      context_token_budget: number | null;
-      last_context_seq: number;
-    }>;
-    return {
-      id: row.id,
-      title: row.title,
-      objective: row.objective,
-      status: row.status,
-      members: members.map((member) => ({
-        sessionId: member.session_id,
-        joinedAt: member.joined_at,
-        role: member.role,
-        contextTokenBudget: member.context_token_budget,
-        lastContextSeq: member.last_context_seq,
-      })),
-      orchestration: this.podOrchestrationView(row.id, row.updated_at),
-      reconciliations: this.listPodReconciliations(row.id),
-      createdAt: row.created_at,
-      updatedAt: row.updated_at,
-    };
-  }
-
-  appendPodContextEntry(input: {
-    id: string;
-    podId: string;
-    ts: number;
-    source: PodContextEntry["source"];
-    content: string;
-  }): { entry: PodContextEntry; created: boolean } {
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
-      if (input.source.kind === "session") {
-        const existing = this.stmt(
-          `SELECT id, pod_id, seq, ts, source, content FROM pod_context_entries
-           WHERE pod_id=? AND source_kind='session' AND source_session_id=?
-             AND source_from_seq=? AND source_to_seq=?`,
-        ).get(input.podId, input.source.sessionId, input.source.fromSeq, input.source.toSeq) as unknown as
-          | PodContextEntryRow
-          | undefined;
-        if (existing) {
-          this.db.exec("COMMIT");
-          return { entry: this.podContextEntry(existing), created: false };
-        }
-      }
-      const nextSeq = ((this.stmt(
-        "SELECT MAX(seq) AS m FROM pod_context_entries WHERE pod_id=?",
-      ).get(input.podId) as unknown as { m: number | null }).m ?? 0) + 1;
-      this.stmt(
-        `INSERT INTO pod_context_entries
-          (id, pod_id, seq, ts, source_kind, source, source_session_id, source_from_seq, source_to_seq, content)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).run(
-        input.id,
-        input.podId,
-        nextSeq,
-        input.ts,
-        input.source.kind,
-        JSON.stringify(input.source),
-        input.source.kind === "session" ? input.source.sessionId : null,
-        input.source.kind === "session" ? input.source.fromSeq : null,
-        input.source.kind === "session" ? input.source.toSeq : null,
-        input.content,
-      );
-      this.stmt("UPDATE pods SET updated_at=? WHERE id=?").run(input.ts, input.podId);
-      this.db.exec("COMMIT");
-      return {
-        entry: { id: input.id, podId: input.podId, seq: nextSeq, ts: input.ts, source: input.source, content: input.content },
-        created: true,
-      };
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
-  }
-
-  listPodContextEntries(podId: string, beforeSeq?: number, limit = 100): PodContextEntry[] {
-    const rows = (beforeSeq === undefined
-      ? this.stmt(
-          `SELECT id, pod_id, seq, ts, source, content FROM pod_context_entries
-           WHERE pod_id=? ORDER BY seq DESC LIMIT ?`,
-        ).all(podId, limit)
-      : this.stmt(
-          `SELECT id, pod_id, seq, ts, source, content FROM pod_context_entries
-           WHERE pod_id=? AND seq<? ORDER BY seq DESC LIMIT ?`,
-        ).all(podId, beforeSeq, limit)) as unknown as PodContextEntryRow[];
-    return rows.reverse().map((row) => this.podContextEntry(row));
-  }
-
-  getPodContextEntries(podId: string, ids: string[]): PodContextEntry[] {
-    return ids.flatMap((id) => {
-      const row = this.stmt(
-        "SELECT id, pod_id, seq, ts, source, content FROM pod_context_entries WHERE pod_id=? AND id=?",
-      ).get(podId, id) as unknown as PodContextEntryRow | undefined;
-      return row ? [this.podContextEntry(row)] : [];
-    });
-  }
-
-  private podContextEntry(row: PodContextEntryRow): PodContextEntry {
-    return {
-      id: row.id,
-      podId: row.pod_id,
-      seq: row.seq,
-      ts: row.ts,
-      source: JSON.parse(row.source) as PodContextEntry["source"],
-      content: row.content,
-    };
-  }
-
-  createWorkflowDefinition(definition: Omit<WorkflowDefinition, "version">): WorkflowDefinition {
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
-      const version = ((this.stmt("SELECT MAX(version) AS version FROM workflow_definitions WHERE workflow_id=?")
-        .get(definition.workflowId) as unknown as { version: number | null }).version ?? 0) + 1;
-      this.stmt(
-        `INSERT INTO workflow_definitions
-         (workflow_id, version, name, description, max_transitions, graph, source,
-          created_by_kind, created_by_id, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).run(
-        definition.workflowId, version, definition.name, definition.description ?? null,
-        definition.maxTransitions, JSON.stringify({ nodes: definition.nodes, edges: definition.edges }),
-        definition.source, definition.createdBy.kind, definition.createdBy.id ?? null, definition.createdAt,
-      );
-      this.db.exec("COMMIT");
-      return { ...definition, version };
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
-  }
-
-  getWorkflowDefinition(workflowId: string, version?: number): WorkflowDefinition | null {
-    const row = (version === undefined
-      ? this.stmt("SELECT * FROM workflow_definitions WHERE workflow_id=? ORDER BY version DESC LIMIT 1").get(workflowId)
-      : this.stmt("SELECT * FROM workflow_definitions WHERE workflow_id=? AND version=?").get(workflowId, version)) as unknown as WorkflowDefinitionRow | undefined;
-    return row ? this.workflowDefinition(row) : null;
-  }
-
-  listWorkflowDefinitions(limit = 100): WorkflowDefinition[] {
-    const rows = this.stmt(
-      `SELECT d.* FROM workflow_definitions d
-       JOIN (SELECT workflow_id, MAX(version) AS version FROM workflow_definitions GROUP BY workflow_id) latest
-         ON latest.workflow_id=d.workflow_id AND latest.version=d.version
-       ORDER BY d.created_at DESC, d.workflow_id LIMIT ?`,
-    ).all(limit) as unknown as WorkflowDefinitionRow[];
-    return rows.map((row) => this.workflowDefinition(row));
-  }
-
-  private workflowDefinition(row: WorkflowDefinitionRow): WorkflowDefinition {
-    const graph = JSON.parse(row.graph) as Pick<WorkflowDefinition, "nodes" | "edges">;
-    return {
-      workflowId: row.workflow_id,
-      version: row.version,
-      name: row.name,
-      ...(row.description !== null ? { description: row.description } : {}),
-      maxTransitions: row.max_transitions,
-      nodes: graph.nodes,
-      edges: graph.edges,
-      source: row.source,
-      createdBy: { kind: row.created_by_kind, ...(row.created_by_id ? { id: row.created_by_id } : {}) },
-      createdAt: row.created_at,
-    };
-  }
-
-  createWorkflowInstance(input: {
-    instanceId: string;
-    definition: WorkflowDefinition;
-    runId: string;
-    createdBy: WorkflowInstanceView["createdBy"];
-    now: number;
-  }): WorkflowInstanceDetail {
-    const destinations = new Set(input.definition.edges.map((edge) => edge.to));
-    const roots = input.definition.nodes.filter((node) => !destinations.has(node.nodeId));
-    const initialStatus: WorkflowInstanceStatus = roots.some((node) => node.kind === "agent") ? "queued" : "waiting_gate";
-    this.db.exec("BEGIN");
-    try {
-      this.stmt(
-        `INSERT INTO workflow_instances
-         (instance_id, workflow_id, workflow_version, run_id, status, transition_count,
-          created_by_kind, created_by_id, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
-      ).run(input.instanceId, input.definition.workflowId, input.definition.version, input.runId,
-        initialStatus, input.createdBy.kind, input.createdBy.id ?? null, input.now, input.now);
-      const insertNode = this.stmt(
-        `INSERT INTO workflow_node_states (instance_id, node_id, status, attempt_count)
-         VALUES (?, ?, ?, 0)`,
-      );
-      for (const node of input.definition.nodes) {
-        const root = !destinations.has(node.nodeId);
-        insertNode.run(input.instanceId, node.nodeId, root ? (node.kind === "agent" ? "ready" : "waiting_gate") : "pending");
-      }
-      this.stmt(
-        `INSERT INTO workflow_events
-         (instance_id, seq, kind, actor_kind, actor_id, created_at)
-         VALUES (?, 1, 'instance_created', ?, ?, ?)`,
-      ).run(input.instanceId, input.createdBy.kind, input.createdBy.id ?? null, input.now);
-      this.stmt("UPDATE multi_agent_runs SET updated_at=MAX(updated_at + 1, ?) WHERE id=?").run(input.now, input.runId);
-      this.db.exec("COMMIT");
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
-    return this.getWorkflowInstance(input.instanceId)!;
-  }
-
-  getWorkflowInstance(instanceId: string): WorkflowInstanceDetail | null {
-    const row = this.stmt("SELECT * FROM workflow_instances WHERE instance_id=?").get(instanceId) as unknown as WorkflowInstanceRow | undefined;
-    if (!row) return null;
-    const definition = this.getWorkflowDefinition(row.workflow_id, row.workflow_version);
-    if (!definition) throw new Error(`workflow definition ${row.workflow_id}@${row.workflow_version} is missing`);
-    const attempts = this.listWorkflowAttempts(instanceId, 501);
-    const events = this.listWorkflowEvents(instanceId, 1_001);
-    return {
-      ...this.workflowInstanceView(row),
-      definition,
-      attempts: attempts.slice(-500),
-      events: events.slice(-1_000),
-      ...(attempts.length > 500 ? { attemptsTruncated: true } : {}),
-      ...(events.length > 1_000 ? { eventsTruncated: true } : {}),
-    };
-  }
-
-  listWorkflowInstances(runId?: string, limit = 100): WorkflowInstanceView[] {
-    const rows = (runId
-      ? this.stmt("SELECT * FROM workflow_instances WHERE run_id=? ORDER BY created_at DESC, instance_id LIMIT ?").all(runId, limit)
-      : this.stmt("SELECT * FROM workflow_instances ORDER BY created_at DESC, instance_id LIMIT ?").all(limit)) as unknown as WorkflowInstanceRow[];
-    return rows.map((row) => this.workflowInstanceView(row));
-  }
-
-  private workflowInstanceView(row: WorkflowInstanceRow): WorkflowInstanceView {
-    const pruned = this.stmt("SELECT pruned_at,event_count,retention_days FROM workflow_event_prunes WHERE instance_id=?")
-      .get(row.instance_id) as { pruned_at: number; event_count: number; retention_days: number } | undefined;
-    const states = this.stmt("SELECT * FROM workflow_node_states WHERE instance_id=? ORDER BY rowid")
-      .all(row.instance_id) as unknown as WorkflowNodeStateRow[];
-    return {
-      instanceId: row.instance_id,
-      workflowId: row.workflow_id,
-      ...(pruned ? { eventHistoryPruned: { prunedAt: pruned.pruned_at, eventCount: pruned.event_count, retentionDays: pruned.retention_days } } : {}),
-      workflowVersion: row.workflow_version,
-      runId: row.run_id,
-      status: row.status,
-      transitionCount: row.transition_count,
-      nodeStates: states.map((state) => ({
-        nodeId: state.node_id, status: state.status, attemptCount: state.attempt_count,
-        ...(state.session_id ? { sessionId: state.session_id } : {}),
-        ...(state.started_at !== null ? { startedAt: state.started_at } : {}),
-        ...(state.completed_at !== null ? { completedAt: state.completed_at } : {}),
-        ...(state.error ? { error: state.error } : {}),
-        ...(state.ready_at !== null ? { readyAt: state.ready_at } : {}),
-        ...(state.outcome ? { outcome: state.outcome } : {}),
-      })),
-      createdBy: { kind: row.created_by_kind, ...(row.created_by_id ? { id: row.created_by_id } : {}) },
-      createdAt: row.created_at,
-      updatedAt: row.updated_at,
-      ...(row.completed_at !== null ? { completedAt: row.completed_at } : {}),
-    };
-  }
-
-  runMemberSessions(runId: string, agentId: string): SessionView[] {
-    const rows = this.stmt(
-      "SELECT session_id FROM multi_agent_run_members WHERE run_id=? AND agent_id=? ORDER BY rowid",
-    ).all(runId, agentId) as unknown as Array<{ session_id: string }>;
-    return rows.map((row) => this.getSession(row.session_id)).filter((session): session is SessionView => session !== null);
-  }
-
-  getWorkflowAttemptByDispatchKey(dispatchKey: string): WorkflowAttemptView | null {
-    const row = this.stmt("SELECT * FROM workflow_attempts WHERE dispatch_key=?").get(dispatchKey) as unknown as WorkflowAttemptRow | undefined;
-    return row ? this.workflowAttempt(row) : null;
-  }
-
-  getWorkflowAttempt(attemptId: string): WorkflowAttemptView | null {
-    const row = this.stmt("SELECT * FROM workflow_attempts WHERE attempt_id=?").get(attemptId) as unknown as WorkflowAttemptRow | undefined;
-    return row ? this.workflowAttempt(row) : null;
-  }
-
-  claimWorkflowAttempt(input: {
-    attemptId: string; instanceId: string; nodeId: string; dispatchKey: string; sessionId: string;
-    timeoutMs: number; maxTransitions: number; actor: WorkflowEventView["actor"]; now: number;
-  }): { attempt: WorkflowAttemptView; idempotent: boolean } {
-    const existing = this.getWorkflowAttemptByDispatchKey(input.dispatchKey);
-    if (existing) {
-      if (existing.instanceId !== input.instanceId || existing.nodeId !== input.nodeId) {
-        throw new Error("dispatch key is already bound to another workflow node");
-      }
-      return { attempt: existing, idempotent: true };
-    }
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
-      const state = this.stmt(
-        "SELECT status, attempt_count, ready_at FROM workflow_node_states WHERE instance_id=? AND node_id=?",
-      ).get(input.instanceId, input.nodeId) as unknown as { status: string; attempt_count: number; ready_at: number | null } | undefined;
-      if (!state) throw new Error("workflow node not found");
-      if (state.status !== "ready") throw new Error(`workflow node is ${state.status}`);
-      if (state.ready_at !== null && state.ready_at > input.now) throw new Error(`workflow node retry is not ready until ${state.ready_at}`);
-      const instanceUpdate = this.stmt(
-        `UPDATE workflow_instances SET status='running', transition_count=transition_count+1,
-         updated_at=MAX(updated_at + 1, ?)
-         WHERE instance_id=? AND status NOT IN ('succeeded','failed','stopped') AND transition_count < ?`,
-      ).run(input.now, input.instanceId, input.maxTransitions);
-      if (Number(instanceUpdate.changes) !== 1) throw new Error("workflow transition limit reached or instance is terminal");
-      const attempt = state.attempt_count + 1;
-      const deadlineAt = input.now + input.timeoutMs;
-      this.stmt(
-        `UPDATE workflow_node_states SET status='running', attempt_count=?, session_id=?, started_at=?,
-         completed_at=NULL, error=NULL, ready_at=NULL, outcome=NULL WHERE instance_id=? AND node_id=?`,
-      ).run(attempt, input.sessionId, input.now, input.instanceId, input.nodeId);
-      this.stmt(
-        `INSERT INTO workflow_attempts
-         (attempt_id, instance_id, node_id, attempt, status, dispatch_key, session_id, started_at, deadline_at)
-         VALUES (?, ?, ?, ?, 'dispatching', ?, ?, ?, ?)`,
-      ).run(input.attemptId, input.instanceId, input.nodeId, attempt, input.dispatchKey, input.sessionId, input.now, deadlineAt);
-      this.insertWorkflowEvent({
-        instanceId: input.instanceId, kind: "attempt_started", nodeId: input.nodeId,
-        attemptId: input.attemptId, actor: input.actor, detail: { dispatchKey: input.dispatchKey }, createdAt: input.now,
-      });
-      this.stmt(
-        "UPDATE multi_agent_runs SET updated_at=MAX(updated_at + 1, ?) WHERE id=(SELECT run_id FROM workflow_instances WHERE instance_id=?)",
-      ).run(input.now, input.instanceId);
-      this.db.exec("COMMIT");
-      return { attempt: this.getWorkflowAttempt(input.attemptId)!, idempotent: false };
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
-  }
-
-  setWorkflowAttemptStatus(
-    attemptId: string,
-    expected: WorkflowAttemptStatus[],
-    status: WorkflowAttemptStatus,
-    actor: WorkflowEventView["actor"] = { kind: "system", id: "workflow-runtime" },
-    now = Date.now(),
-  ): WorkflowAttemptView | null {
-    const placeholders = expected.map(() => "?").join(",");
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
-      const result = this.stmt(`UPDATE workflow_attempts SET status=? WHERE attempt_id=? AND status IN (${placeholders})`)
-        .run(status, attemptId, ...expected);
-      if (Number(result.changes) !== 1) { this.db.exec("ROLLBACK"); return null; }
-      const attempt = this.getWorkflowAttempt(attemptId)!;
-      this.stmt("UPDATE workflow_instances SET updated_at=MAX(updated_at + 1, ?) WHERE instance_id=?")
-        .run(now, attempt.instanceId);
-      this.stmt(
-        "UPDATE multi_agent_runs SET updated_at=MAX(updated_at + 1, ?) WHERE id=(SELECT run_id FROM workflow_instances WHERE instance_id=?)",
-      ).run(now, attempt.instanceId);
-      this.insertWorkflowEvent({
-        instanceId: attempt.instanceId, kind: "attempt_status_changed", nodeId: attempt.nodeId,
-        attemptId, actor, detail: { status }, createdAt: now,
-      });
-      this.db.exec("COMMIT");
-      return attempt;
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
-  }
-
-  finishWorkflowInstance(input: {
-    instanceId: string; status: Extract<WorkflowInstanceStatus, "failed" | "stopped">;
-    error: string; actor: WorkflowEventView["actor"]; now: number;
-  }): WorkflowInstanceDetail {
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
-      const changed = this.stmt(
-        `UPDATE workflow_instances SET status=?, updated_at=MAX(updated_at + 1, ?), completed_at=?
-         WHERE instance_id=? AND status NOT IN ('succeeded','failed','stopped')`,
-      ).run(input.status, input.now, input.now, input.instanceId);
-      if (Number(changed.changes) !== 1) throw new Error("workflow instance is terminal");
-      this.stmt(
-        `UPDATE workflow_node_states SET status=CASE WHEN status IN ('pending','ready','waiting_gate') THEN 'stopped' ELSE status END,
-         error=CASE WHEN status IN ('pending','ready','waiting_gate') THEN ? ELSE error END,
-         completed_at=CASE WHEN status IN ('pending','ready','waiting_gate') THEN ? ELSE completed_at END
-         WHERE instance_id=?`,
-      ).run(input.error, input.now, input.instanceId);
-      this.stmt(
-        `UPDATE workflow_attempts SET status='cancelled', completed_at=?, error=?
-         WHERE instance_id=? AND status IN ('dispatching','running','awaiting_output')`,
-      ).run(input.now, input.error, input.instanceId);
-      this.stmt(
-        `UPDATE workflow_node_states SET status='stopped', completed_at=?, error=?
-         WHERE instance_id=? AND status='running'`,
-      ).run(input.now, input.error, input.instanceId);
-      this.insertWorkflowEvent({
-        instanceId: input.instanceId, kind: "instance_status_changed", actor: input.actor,
-        detail: { status: input.status, error: input.error }, createdAt: input.now,
-      });
-      this.stmt(
-        "UPDATE multi_agent_runs SET updated_at=MAX(updated_at + 1, ?) WHERE id=(SELECT run_id FROM workflow_instances WHERE instance_id=?)",
-      ).run(input.now, input.instanceId);
-      this.db.exec("COMMIT");
-      return this.getWorkflowInstance(input.instanceId)!;
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
-  }
-
-  activeWorkflowAttemptsForSession(sessionId: string): WorkflowAttemptView[] {
-    const rows = this.stmt(
-      "SELECT * FROM workflow_attempts WHERE session_id=? AND status IN ('dispatching','running','awaiting_output') ORDER BY started_at, attempt_id",
-    ).all(sessionId) as unknown as WorkflowAttemptRow[];
-    return rows.map((row) => this.workflowAttempt(row));
-  }
-
   /** True while a durable automation execution owns this session's command lifecycle. Steering
    * around that outbox would bypass its ordering, receipt, and failure semantics. */
   hasActiveAutomationCommandForSession(sessionId: string): boolean {
@@ -32979,251 +33219,22 @@ export class ControlPlaneDb {
     ).get(sessionId));
   }
 
-  activeWorkflowAttempts(deadlineAtOrBefore?: number): WorkflowAttemptView[] {
-    const rows = (deadlineAtOrBefore === undefined
-      ? this.stmt("SELECT * FROM workflow_attempts WHERE status IN ('dispatching','running','awaiting_output') ORDER BY started_at, attempt_id").all()
-      : this.stmt("SELECT * FROM workflow_attempts WHERE status IN ('dispatching','running','awaiting_output') AND deadline_at<=? ORDER BY deadline_at, attempt_id").all(deadlineAtOrBefore)) as unknown as WorkflowAttemptRow[];
-    return rows.map((row) => this.workflowAttempt(row));
-  }
-
-  finishWorkflowAttempt(input: {
-    attemptId: string; status: Extract<WorkflowAttemptStatus, "succeeded" | "failed" | "timed_out" | "cancelled">;
-    outcome: WorkflowNodeOutcome; outputs?: Record<string, string>;
-    retryAt?: number; nextNodes?: Array<{ nodeId: string; kind: "agent" | "human_gate" | "policy_gate" }>;
-    instanceStatus?: WorkflowInstanceStatus; error?: string;
-    actor: WorkflowEventView["actor"]; now: number;
-  }): WorkflowInstanceDetail {
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
-      const attempt = this.stmt("SELECT * FROM workflow_attempts WHERE attempt_id=?").get(input.attemptId) as unknown as WorkflowAttemptRow | undefined;
-      if (!attempt) throw new Error("workflow attempt not found");
-      if (!["dispatching", "running", "awaiting_output"].includes(attempt.status)) throw new Error(`workflow attempt is ${attempt.status}`);
-      this.stmt("UPDATE workflow_attempts SET status=?, completed_at=?, error=? WHERE attempt_id=?")
-        .run(input.status, input.now, input.error ?? null, input.attemptId);
-      for (const [contractName, artifactId] of Object.entries(input.outputs ?? {})) {
-        this.stmt(
-          "INSERT INTO workflow_attempt_artifacts (attempt_id, contract_name, artifact_id) VALUES (?, ?, ?)",
-        ).run(input.attemptId, contractName, artifactId);
-      }
-      const retry = input.retryAt !== undefined;
-      this.stmt(
-        `UPDATE workflow_node_states SET status=?, completed_at=?, error=?, ready_at=?, outcome=?
-         WHERE instance_id=? AND node_id=?`,
-      ).run(retry ? "ready" : input.status === "succeeded" ? "succeeded" : "failed",
-        retry ? null : input.now, input.error ?? null, input.retryAt ?? null, input.outcome,
-        attempt.instance_id, attempt.node_id);
-      for (const next of input.nextNodes ?? []) {
-        this.stmt(
-          `UPDATE workflow_node_states SET status=?, completed_at=NULL, error=NULL, ready_at=NULL, outcome=NULL
-           WHERE instance_id=? AND node_id=? AND status IN ('pending','succeeded','failed')`,
-        ).run(next.kind === "agent" ? "ready" : "waiting_gate", attempt.instance_id, next.nodeId);
-      }
-      this.stmt(
-        `UPDATE workflow_instances SET status=COALESCE(?, status), updated_at=MAX(updated_at + 1, ?),
-         completed_at=CASE WHEN ? IN ('succeeded','failed','stopped') THEN ? ELSE completed_at END
-         WHERE instance_id=?`,
-      ).run(input.instanceStatus ?? null, input.now, input.instanceStatus ?? null, input.now, attempt.instance_id);
-      if (input.instanceStatus && ["succeeded", "failed", "stopped"].includes(input.instanceStatus)) {
-        this.stmt(
-          `UPDATE workflow_attempts SET status='cancelled', completed_at=?, error='workflow reached a terminal stop condition'
-           WHERE instance_id=? AND attempt_id<>? AND status IN ('dispatching','running','awaiting_output')`,
-        ).run(input.now, attempt.instance_id, attempt.attempt_id);
-        this.stmt(
-          `UPDATE workflow_node_states SET status='stopped', completed_at=?, error='workflow reached a terminal stop condition'
-           WHERE instance_id=? AND node_id<>? AND status IN ('pending','ready','running','waiting_gate')`,
-        ).run(input.now, attempt.instance_id, attempt.node_id);
-      }
-      this.insertWorkflowEvent({
-        instanceId: attempt.instance_id, kind: "attempt_finished", nodeId: attempt.node_id,
-        attemptId: attempt.attempt_id, actor: input.actor,
-        detail: { status: input.status, outcome: input.outcome, retry: retry }, createdAt: input.now,
-      });
-      this.stmt(
-        "UPDATE multi_agent_runs SET updated_at=MAX(updated_at + 1, ?) WHERE id=(SELECT run_id FROM workflow_instances WHERE instance_id=?)",
-      ).run(input.now, attempt.instance_id);
-      this.db.exec("COMMIT");
-      return this.getWorkflowInstance(attempt.instance_id)!;
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
-  }
-
-  resolveWorkflowGateState(input: {
-    instanceId: string; nodeId: string; outcome: Extract<WorkflowNodeOutcome, "success" | "failure">;
-    nextNodes: Array<{ nodeId: string; kind: "agent" | "human_gate" | "policy_gate" }>;
-    instanceStatus?: WorkflowInstanceStatus; maxTransitions: number; actor: WorkflowEventView["actor"]; now: number;
-  }): WorkflowInstanceDetail {
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
-      const changed = this.stmt(
-        `UPDATE workflow_node_states SET status=?, outcome=?, completed_at=?
-         WHERE instance_id=? AND node_id=? AND status='waiting_gate'`,
-      ).run(input.outcome === "success" ? "succeeded" : "failed", input.outcome, input.now, input.instanceId, input.nodeId);
-      if (Number(changed.changes) !== 1) throw new Error("workflow gate is not waiting");
-      const transitioned = this.stmt(
-        `UPDATE workflow_instances SET transition_count=transition_count+1
-         WHERE instance_id=? AND status NOT IN ('succeeded','failed','stopped') AND transition_count < ?`,
-      ).run(input.instanceId, input.maxTransitions);
-      if (Number(transitioned.changes) !== 1) throw new Error("workflow transition limit reached or instance is terminal");
-      for (const next of input.nextNodes) {
-        this.stmt(
-          `UPDATE workflow_node_states SET status=?, completed_at=NULL, error=NULL, ready_at=NULL, outcome=NULL
-           WHERE instance_id=? AND node_id=? AND status IN ('pending','succeeded','failed')`,
-        ).run(next.kind === "agent" ? "ready" : "waiting_gate", input.instanceId, next.nodeId);
-      }
-      this.stmt(
-        `UPDATE workflow_instances SET status=COALESCE(?, 'running'), updated_at=MAX(updated_at + 1, ?),
-         completed_at=CASE WHEN ? IN ('succeeded','failed','stopped') THEN ? ELSE completed_at END
-         WHERE instance_id=?`,
-      ).run(input.instanceStatus ?? null, input.now, input.instanceStatus ?? null, input.now, input.instanceId);
-      if (input.instanceStatus && ["succeeded", "failed", "stopped"].includes(input.instanceStatus)) {
-        this.stmt(
-          `UPDATE workflow_attempts SET status='cancelled', completed_at=?, error='workflow reached a terminal gate condition'
-           WHERE instance_id=? AND status IN ('dispatching','running','awaiting_output')`,
-        ).run(input.now, input.instanceId);
-        this.stmt(
-          `UPDATE workflow_node_states SET status='stopped', completed_at=?, error='workflow reached a terminal gate condition'
-           WHERE instance_id=? AND node_id<>? AND status IN ('pending','ready','running','waiting_gate')`,
-        ).run(input.now, input.instanceId, input.nodeId);
-      }
-      this.insertWorkflowEvent({
-        instanceId: input.instanceId, kind: "gate_resolved", nodeId: input.nodeId,
-        actor: input.actor, detail: { outcome: input.outcome }, createdAt: input.now,
-      });
-      this.stmt(
-        "UPDATE multi_agent_runs SET updated_at=MAX(updated_at + 1, ?) WHERE id=(SELECT run_id FROM workflow_instances WHERE instance_id=?)",
-      ).run(input.now, input.instanceId);
-      this.db.exec("COMMIT");
-      return this.getWorkflowInstance(input.instanceId)!;
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
-  }
-
-  workflowAttemptOutputs(attemptId: string): Record<string, WorkflowArtifact> {
-    const rows = this.stmt(
-      `SELECT wa.contract_name, a.* FROM workflow_attempt_artifacts wa
-       JOIN artifacts a ON a.id=wa.artifact_id WHERE wa.attempt_id=? ORDER BY wa.contract_name`,
-    ).all(attemptId) as unknown as Array<WorkflowArtifactRow & { contract_name: string }>;
-    return Object.fromEntries(rows.map((row) => [row.contract_name, this.workflowArtifact(row, true) as WorkflowArtifact]));
-  }
-
-  latestWorkflowOutputs(instanceId: string): Record<string, WorkflowArtifact> {
-    const rows = this.stmt(
-      `SELECT * FROM (
-         SELECT wa.contract_name, a.*, ROW_NUMBER() OVER (
-           PARTITION BY wa.contract_name ORDER BY att.completed_at DESC, att.attempt_id DESC
-         ) AS output_rank
-         FROM workflow_attempt_artifacts wa
-         JOIN workflow_attempts att ON att.attempt_id=wa.attempt_id AND att.status='succeeded'
-         JOIN artifacts a ON a.id=wa.artifact_id
-         WHERE att.instance_id=?
-       ) WHERE output_rank=1 LIMIT 1024`,
-    ).all(instanceId) as unknown as Array<WorkflowArtifactRow & { contract_name: string }>;
-    return Object.fromEntries(rows.map((row) => [row.contract_name, this.workflowArtifact(row, true) as WorkflowArtifact]));
-  }
-
-  /** Metadata-first workflow inputs so binary outputs never materialize through a base64 string. */
-  latestWorkflowOutputViews(instanceId: string): Record<string, WorkflowArtifactView> {
-    const rows = this.stmt(
-      `SELECT * FROM (
-         SELECT wa.contract_name, a.*, ROW_NUMBER() OVER (
-           PARTITION BY wa.contract_name ORDER BY att.completed_at DESC, att.attempt_id DESC
-         ) AS output_rank
-         FROM workflow_attempt_artifacts wa
-         JOIN workflow_attempts att ON att.attempt_id=wa.attempt_id AND att.status='succeeded'
-         JOIN artifacts a ON a.id=wa.artifact_id
-         WHERE att.instance_id=?
-       ) WHERE output_rank=1 LIMIT 1024`,
-    ).all(instanceId) as unknown as Array<WorkflowArtifactRow & { contract_name: string }>;
-    return Object.fromEntries(rows.map((row) => [row.contract_name, this.workflowArtifact(row, false) as WorkflowArtifactView]));
-  }
-
-  createWorkflowAttempt(attempt: WorkflowAttemptView): WorkflowAttemptView {
-    this.stmt(
-      `INSERT INTO workflow_attempts
-       (attempt_id, instance_id, node_id, attempt, status, dispatch_key, session_id, started_at, deadline_at, completed_at, error)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(attempt.attemptId, attempt.instanceId, attempt.nodeId, attempt.attempt, attempt.status,
-      attempt.dispatchKey, attempt.sessionId ?? null, attempt.startedAt, attempt.deadlineAt, attempt.completedAt ?? null, attempt.error ?? null);
-    return attempt;
-  }
-
-  listWorkflowAttempts(instanceId: string, limit = 501): WorkflowAttemptView[] {
-    const rows = this.stmt(
-      `SELECT * FROM (SELECT * FROM workflow_attempts WHERE instance_id=? ORDER BY started_at DESC, attempt_id DESC LIMIT ?)
-       ORDER BY started_at, attempt_id`,
-    ).all(instanceId, limit) as unknown as WorkflowAttemptRow[];
-    return rows.map((row) => this.workflowAttempt(row));
-  }
-
-  private workflowAttempt(row: WorkflowAttemptRow): WorkflowAttemptView {
-    return {
-      attemptId: row.attempt_id, instanceId: row.instance_id, nodeId: row.node_id, attempt: row.attempt,
-      status: row.status, dispatchKey: row.dispatch_key,
-      ...(row.session_id ? { sessionId: row.session_id } : {}), startedAt: row.started_at, deadlineAt: row.deadline_at,
-      ...(row.completed_at !== null ? { completedAt: row.completed_at } : {}),
-      ...(row.error ? { error: row.error } : {}),
-    };
-  }
-
-  appendWorkflowEvent(event: Omit<WorkflowEventView, "eventId" | "seq">): WorkflowEventView {
-    this.db.exec("BEGIN");
-    try {
-      const inserted = this.insertWorkflowEvent(event);
-      this.db.exec("COMMIT");
-      return inserted;
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
-  }
-
-  private insertWorkflowEvent(event: Omit<WorkflowEventView, "eventId" | "seq">): WorkflowEventView {
-    const seq = (this.stmt(`SELECT MAX(
-      COALESCE((SELECT MAX(seq) FROM workflow_events WHERE instance_id=?),0),
-      COALESCE((SELECT through_seq FROM workflow_event_prunes WHERE instance_id=?),0)) AS seq`)
-      .get(event.instanceId, event.instanceId) as { seq: number }).seq + 1;
-    const info = this.stmt(
-      `INSERT INTO workflow_events
-       (instance_id, seq, kind, node_id, attempt_id, actor_kind, actor_id, detail, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(event.instanceId, seq, event.kind, event.nodeId ?? null, event.attemptId ?? null,
-      event.actor.kind, event.actor.id ?? null, event.detail ? JSON.stringify(event.detail) : null, event.createdAt);
-    return { ...event, eventId: Number(info.lastInsertRowid), seq };
-  }
-
-  listWorkflowEvents(instanceId: string, limit = 1_001): WorkflowEventView[] {
-    const rows = this.stmt(
-      `SELECT * FROM (SELECT * FROM workflow_events WHERE instance_id=? ORDER BY seq DESC LIMIT ?) ORDER BY seq`,
-    ).all(instanceId, limit) as unknown as WorkflowEventRow[];
-    return rows.map((row) => ({
-      eventId: row.event_id, instanceId: row.instance_id, seq: row.seq, kind: row.kind,
-      ...(row.node_id ? { nodeId: row.node_id } : {}), ...(row.attempt_id ? { attemptId: row.attempt_id } : {}),
-      actor: { kind: row.actor_kind, ...(row.actor_id ? { id: row.actor_id } : {}) },
-      ...(row.detail ? { detail: JSON.parse(row.detail) as WorkflowEventView["detail"] } : {}),
-      createdAt: row.created_at,
-    }));
-  }
-
-  createWorkflowArtifact(artifact: WorkflowArtifact): WorkflowArtifact {
-    const bytes = workflowArtifactBytes(artifact);
-    this.createWorkflowArtifactBytes(artifact, bytes);
+  createArtifact(artifact: Artifact): Artifact {
+    const bytes = artifactBytes(artifact);
+    this.createArtifactBytes(artifact, bytes);
     return artifact;
   }
 
   /** Persist already-validated bytes without manufacturing a base64 copy in the control plane. */
-  createWorkflowArtifactBytes(
-    artifact: WorkflowArtifactView,
+  createArtifactBytes(
+    artifact: ArtifactView,
     bytes: Buffer,
     options: { preparedPromptImageExpiresAt?: number } = {},
-  ): WorkflowArtifactView {
+  ): ArtifactView {
     if (!Number.isSafeInteger(artifact.sizeBytes) || artifact.sizeBytes < 0 ||
         artifact.sizeBytes > MAX_WORKFLOW_ARTIFACT_BLOB_BYTES || bytes.byteLength !== artifact.sizeBytes ||
         artifactBlobSha256(bytes) !== artifact.sha256) {
-      throw new Error("workflow artifact bytes do not match metadata");
+      throw new Error("artifact bytes do not match metadata");
     }
     assertArtifactBlobKey(artifact.sha256);
     this.stmt("INSERT OR IGNORE INTO artifact_blob_pending (blob_key, created_at) VALUES (?, ?)")
@@ -33252,17 +33263,11 @@ export class ControlPlaneDb {
             `INSERT INTO prepared_prompt_image_artifacts
              (artifact_id,session_id,mime_type,size_bytes,sha256,expires_at)
              SELECT id,session_id,mime_type,size_bytes,sha256,? FROM artifacts
-             WHERE id=? AND session_id IS NOT NULL AND run_id IS NULL AND kind='screenshot'
+             WHERE id=? AND session_id IS NOT NULL AND kind='screenshot'
                AND encoding='base64'
                AND CASE WHEN json_valid(metadata) THEN json_extract(metadata,'$.purpose') END='prompt_image'`,
           ).run(options.preparedPromptImageExpiresAt, artifact.artifactId);
           if (Number(inserted.changes) !== 1) throw new Error("prompt image preparation artifact is invalid");
-        }
-        if (artifact.runId) {
-          // Always advance the run revision even when creation and artifact write share one millisecond;
-          // the web uses updatedAt as the artifact-list refresh signal.
-          this.stmt("UPDATE multi_agent_runs SET updated_at=MAX(updated_at + 1, ?) WHERE id=?")
-            .run(artifact.createdAt, artifact.runId);
         }
         this.stmt("DELETE FROM artifact_blob_pending WHERE blob_key=?").run(artifact.sha256);
         this.db.exec("COMMIT");
@@ -33277,15 +33282,14 @@ export class ControlPlaneDb {
     }
   }
 
-  private insertArtifactRow(artifact: WorkflowArtifactView): void {
+  private insertArtifactRow(artifact: ArtifactView): void {
     this.stmt(
       `INSERT INTO artifacts
-       (id, run_id, session_id, kind, name, mime_type, encoding, data, blob_key, size_bytes, sha256,
+       (id, session_id, kind, name, mime_type, encoding, data, blob_key, size_bytes, sha256,
         created_by_kind, created_by_id, metadata, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       artifact.artifactId,
-      artifact.runId ?? null,
       artifact.sessionId ?? null,
       artifact.kind,
       artifact.name,
@@ -33335,9 +33339,9 @@ export class ControlPlaneDb {
    * stageArtifactBlob made durable. Like the event row that follows, the chunks are replayable
    * from the runner, so the commit is relaxed: if an OS crash rolls it back, the durable pending
    * row lets startup recovery remove the blob. */
-  createStagedEventPayloadArtifacts(artifacts: readonly WorkflowArtifactView[]): void {
+  createStagedEventPayloadArtifacts(artifacts: readonly ArtifactView[]): void {
     for (const artifact of artifacts) {
-      if (!this.stagingArtifactBlobs.has(artifact.sha256) || artifact.runId ||
+      if (!this.stagingArtifactBlobs.has(artifact.sha256) ||
           artifact.metadata?.purpose !== "session_event_payload" ||
           !Number.isSafeInteger(artifact.sizeBytes) || artifact.sizeBytes < 0 ||
           artifact.sizeBytes > MAX_WORKFLOW_ARTIFACT_BLOB_BYTES) {
@@ -33380,26 +33384,26 @@ export class ControlPlaneDb {
     name: string,
     mimeType: string,
     actor: GovernanceActor,
-  ): WorkflowArtifactView | null {
+  ): ArtifactView | null {
     const row = this.stmt(
       `SELECT id FROM artifacts
        WHERE session_id=? AND kind='screenshot' AND sha256=? AND name=? AND mime_type=?
          AND created_by_kind=? AND created_by_id IS ?
        ORDER BY created_at, id LIMIT 1`,
     ).get(sessionId, sha256, name, mimeType, actor.kind, actor.id ?? null) as unknown as { id: string } | undefined;
-    return row ? this.workflowArtifactExportPreflight(row.id)?.artifact ?? null : null;
+    return row ? this.artifactExportPreflight(row.id)?.artifact ?? null : null;
   }
 
   findAttachedVideo(
     sessionId: string, sha256: string, name: string, mimeType: string, actor: GovernanceActor,
-  ): WorkflowArtifactView | null {
+  ): ArtifactView | null {
     const row = this.stmt(
       `SELECT id FROM artifacts
        WHERE session_id=? AND kind='video' AND sha256=? AND name=? AND mime_type=?
          AND created_by_kind=? AND created_by_id IS ?
        ORDER BY created_at, id LIMIT 1`,
     ).get(sessionId, sha256, name, mimeType, actor.kind, actor.id ?? null) as { id: string } | undefined;
-    return row ? this.workflowArtifactExportPreflight(row.id)?.artifact ?? null : null;
+    return row ? this.artifactExportPreflight(row.id)?.artifact ?? null : null;
   }
 
   hasAttachmentEvent(sessionId: string, artifactId: string): boolean {
@@ -33418,14 +33422,13 @@ export class ControlPlaneDb {
   }
 
   /** The explicit 180-day retention policy applies to file-attached evidence only. Prompt images,
-   * event payload chunks, and workflow outputs retain their separate reachability/lifecycle rules. */
+   * and event payload chunks retain their separate reachability/lifecycle rules. */
   pruneExpiredSessionAttachments(cutoff: number, limit = 1_000): number {
     const bounded = Number.isSafeInteger(limit) ? Math.max(1, Math.min(limit, 10_000)) : 1_000;
     const ids = this.stmt(
-      `SELECT id,kind,session_id FROM artifacts WHERE session_id IS NOT NULL AND run_id IS NULL
+      `SELECT id,kind,session_id FROM artifacts WHERE session_id IS NOT NULL
          AND kind IN ('screenshot','video') AND created_at < ?
          AND CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.purpose') END='session_attachment'
-         AND NOT EXISTS (SELECT 1 FROM workflow_attempt_artifacts WHERE artifact_id=artifacts.id)
        ORDER BY created_at,id LIMIT ?`,
     ).all(cutoff, bounded) as Array<{ id: string; kind: string; session_id: string }>;
     if (!ids.length) return 0;
@@ -33446,7 +33449,7 @@ export class ControlPlaneDb {
       this.db.exec("ROLLBACK");
       throw error;
     }
-    this.collectWorkflowArtifactBlobs();
+    this.collectArtifactBlobs();
     return ids.length;
   }
 
@@ -33466,7 +33469,7 @@ export class ControlPlaneDb {
     this.atomic(() => {
       for (const row of rows) this.stmt("DELETE FROM artifacts WHERE id=?").run(row.id);
     });
-    this.collectWorkflowArtifactBlobs();
+    this.collectArtifactBlobs();
     return rows.length;
   }
 
@@ -33482,13 +33485,13 @@ export class ControlPlaneDb {
   }
 
   /** Exact verified bytes for authenticated raw delivery. */
-  readWorkflowArtifactBytes(artifactId: string): Buffer | null {
+  readArtifactBytes(artifactId: string): Buffer | null {
     const row = this.stmt(
       `SELECT id, encoding, data, blob_key, size_bytes, sha256 FROM artifacts WHERE id=?`,
-    ).get(artifactId) as unknown as Pick<WorkflowArtifactRow, "id" | "encoding" | "data" | "blob_key" | "size_bytes" | "sha256"> | undefined;
+    ).get(artifactId) as unknown as Pick<ArtifactRow, "id" | "encoding" | "data" | "blob_key" | "size_bytes" | "sha256"> | undefined;
     if (!row) return null;
     if (!row.blob_key) {
-      return workflowArtifactBytes({
+      return artifactBytes({
         encoding: row.encoding,
         data: row.data ?? "",
         sizeBytes: row.size_bytes,
@@ -33498,12 +33501,12 @@ export class ControlPlaneDb {
     assertArtifactBlobKey(row.blob_key);
     if (row.blob_key !== row.sha256 || !Number.isSafeInteger(row.size_bytes) || row.size_bytes < 0 ||
         row.size_bytes > MAX_WORKFLOW_ARTIFACT_BLOB_BYTES) {
-      throw new Error("workflow artifact blob metadata is invalid");
+      throw new Error("artifact blob metadata is invalid");
     }
     return this.artifactBlobs.read(row.blob_key, row.size_bytes);
   }
 
-  deleteWorkflowArtifact(artifactId: string): boolean {
+  deleteArtifact(artifactId: string): boolean {
     const nested = Boolean((this.db as DatabaseSync & { isTransaction?: boolean }).isTransaction);
     const deleted = this.atomic(() => {
       const source = this.stmt("SELECT kind,session_id FROM artifacts WHERE id=?").get(artifactId) as
@@ -33522,7 +33525,7 @@ export class ControlPlaneDb {
     });
     // An outer transaction may still roll back; collecting blobs before it commits would delete
     // bytes that the rollback restores. Normal callers collect immediately after the atomic delete.
-    if (deleted && !nested) this.collectWorkflowArtifactBlobs();
+    if (deleted && !nested) this.collectArtifactBlobs();
     return deleted;
   }
 
@@ -33532,13 +33535,13 @@ export class ControlPlaneDb {
     sizeBytes: number,
     sha256: string,
     renewUntil: number,
-  ): WorkflowArtifactView | null {
+  ): ArtifactView | null {
     const row = this.stmt(
       `SELECT artifact_id FROM prepared_prompt_image_artifacts
        WHERE session_id=? AND mime_type=? AND size_bytes=? AND sha256=?`,
     ).get(sessionId, mimeType, sizeBytes, sha256) as { artifact_id: string } | undefined;
     if (!row) return null;
-    const artifact = this.getWorkflowArtifact(row.artifact_id);
+    const artifact = this.getArtifact(row.artifact_id);
     if (!artifact || artifact.sessionId !== sessionId || artifact.kind !== "screenshot" ||
         artifact.encoding !== "base64" || artifact.mimeType !== mimeType ||
         artifact.sizeBytes !== sizeBytes || artifact.sha256 !== sha256) {
@@ -33555,7 +33558,7 @@ export class ControlPlaneDb {
     for (const artifactId of new Set(artifactIds)) remove.run(artifactId);
   }
 
-  /** Expire only uploads that never gained durable attempt, event, or workflow reachability. */
+  /** Expire only uploads that never gained durable attempt or event reachability. */
   collectExpiredPreparedPromptImages(now: number, limit = 1_000): number {
     const bounded = Number.isSafeInteger(limit) ? Math.max(1, Math.min(limit, 10_000)) : 1_000;
     const rows = this.stmt(
@@ -33571,14 +33574,13 @@ export class ControlPlaneDb {
           `SELECT 1 WHERE
              EXISTS (SELECT 1 FROM session_event_artifacts WHERE artifact_id=?) OR
              EXISTS (SELECT 1 FROM session_steering_attempt_artifacts WHERE artifact_id=?) OR
-             EXISTS (SELECT 1 FROM workflow_attempt_artifacts WHERE artifact_id=?) OR
              EXISTS (
                SELECT 1 FROM session_prompt_commands command,
                  json_each(CASE WHEN json_valid(command.payload_json) THEN command.payload_json ELSE '{}' END, '$.images') image
                WHERE command.dismissed_at IS NULL
                  AND json_extract(image.value, '$.artifactId')=?
              )`,
-        ).get(row.artifact_id, row.artifact_id, row.artifact_id, row.artifact_id);
+        ).get(row.artifact_id, row.artifact_id, row.artifact_id);
         if (referenced) {
           this.stmt("DELETE FROM prepared_prompt_image_artifacts WHERE artifact_id=?").run(row.artifact_id);
         } else {
@@ -33590,83 +33592,91 @@ export class ControlPlaneDb {
       this.db.exec("ROLLBACK");
       throw error;
     }
-    if (deleted) this.collectWorkflowArtifactBlobs();
+    if (deleted) this.collectArtifactBlobs();
     return deleted;
   }
 
-  getWorkflowArtifact(artifactId: string): WorkflowArtifact | null {
+  getArtifact(artifactId: string): Artifact | null {
     const row = this.stmt(
-      `SELECT id, run_id, session_id, kind, name, mime_type, encoding, blob_key, size_bytes, sha256,
+      `SELECT id, session_id, kind, name, mime_type, encoding, blob_key, size_bytes, sha256,
               created_by_kind, created_by_id, metadata, created_at,
               LENGTH(CAST(data AS BLOB)) AS stored_data_bytes
        FROM artifacts WHERE id=?`,
-    ).get(artifactId) as unknown as (WorkflowArtifactRow & { stored_data_bytes: number }) | undefined;
+    ).get(artifactId) as unknown as (ArtifactRow & { stored_data_bytes: number }) | undefined;
     if (!row) return null;
     if (!row.blob_key) {
       if (!Number.isSafeInteger(row.stored_data_bytes) || row.stored_data_bytes < 0 ||
           row.stored_data_bytes > MAX_WORKFLOW_ARTIFACT_INLINE_BYTES) {
-        throw new Error("workflow artifact inline body is invalid");
+        throw new Error("artifact inline body is invalid");
       }
       const body = this.stmt("SELECT data FROM artifacts WHERE id=?").get(artifactId) as unknown as { data: string } | undefined;
       row.data = body?.data ?? "";
     }
-    return this.workflowArtifact(row, true) as WorkflowArtifact;
+    return this.artifact(row, true) as Artifact;
   }
 
-  workflowArtifactScope(artifactId: string): { runId?: string; sessionId?: string } | null {
-    const row = this.stmt("SELECT run_id, session_id FROM artifacts WHERE id=?").get(artifactId) as unknown as
-      { run_id: string | null; session_id: string | null } | undefined;
+  artifactScope(artifactId: string): Pick<Artifact, "artifactId" | "sessionId" | "kind"> | null {
+    const row = this.stmt("SELECT session_id, kind FROM artifacts WHERE id=?").get(artifactId) as unknown as
+      Pick<ArtifactRow, "session_id" | "kind"> | undefined;
     return row ? {
-      ...(row.run_id ? { runId: row.run_id } : {}),
+      artifactId,
+      kind: row.kind,
       ...(row.session_id ? { sessionId: row.session_id } : {}),
     } : null;
   }
 
+  sessionsReferencingArtifact(artifactId: string): string[] {
+    const rows = this.stmt(
+      `SELECT DISTINCT event.session_id FROM session_event_artifacts ref
+       JOIN session_events event ON event.id=ref.event_id
+       WHERE ref.artifact_id=?`,
+    ).all(artifactId) as { session_id: string }[];
+    return rows.map((row) => row.session_id);
+  }
+
+  /** Preserve access to images already linked from a session's transcript. */
+  sessionEventReferencesArtifact(sessionId: string, artifactId: string): boolean {
+    return Boolean(this.stmt(
+      `SELECT 1 FROM session_event_artifacts ref
+       JOIN session_events event ON event.id=ref.event_id
+       WHERE ref.artifact_id=? AND event.session_id=?`,
+    ).get(artifactId, sessionId));
+  }
+
   /** Metadata and materialized-byte size only, so export authorization and corruption bounds run
    * before the sidecar store copies artifact bytes into the Node process. */
-  workflowArtifactExportPreflight(artifactId: string): {
-    artifact: WorkflowArtifactView;
+  artifactExportPreflight(artifactId: string): {
+    artifact: ArtifactView;
     storedDataBytes: number;
   } | null {
     const row = this.stmt(
-      `SELECT id, run_id, session_id, kind, name, mime_type, encoding, blob_key, size_bytes, sha256,
+      `SELECT id, session_id, kind, name, mime_type, encoding, blob_key, size_bytes, sha256,
               created_by_kind, created_by_id, metadata, created_at,
               CASE WHEN blob_key IS NULL THEN LENGTH(CAST(data AS BLOB)) ELSE size_bytes END AS stored_data_bytes
        FROM artifacts WHERE id=?`,
-    ).get(artifactId) as unknown as (WorkflowArtifactRow & { stored_data_bytes: number }) | undefined;
+    ).get(artifactId) as unknown as (ArtifactRow & { stored_data_bytes: number }) | undefined;
     if (row?.blob_key) {
       assertArtifactBlobKey(row.blob_key);
-      if (row.blob_key !== row.sha256) throw new Error("workflow artifact blob key does not match metadata");
+      if (row.blob_key !== row.sha256) throw new Error("artifact blob key does not match metadata");
     }
     return row
-      ? { artifact: this.workflowArtifact(row, false), storedDataBytes: Number(row.stored_data_bytes) }
+      ? { artifact: this.artifact(row, false), storedDataBytes: Number(row.stored_data_bytes) }
       : null;
   }
 
-  listRunWorkflowArtifacts(runId: string, after: { createdAt: number; artifactId: string } | null = null, limit = 51): WorkflowArtifactView[] {
+  listSessionArtifacts(sessionId: string, after: { createdAt: number; artifactId: string } | null = null, limit = 51): ArtifactView[] {
     const rows = this.stmt(
-      `SELECT id, run_id, session_id, kind, name, mime_type, encoding, size_bytes, sha256,
-              created_by_kind, created_by_id, metadata, created_at
-       FROM artifacts WHERE run_id=? AND (? IS NULL OR created_at > ? OR (created_at = ? AND id > ?))
-       ORDER BY created_at, id LIMIT ?`,
-    ).all(runId, after?.artifactId ?? null, after?.createdAt ?? 0, after?.createdAt ?? 0, after?.artifactId ?? "", limit) as unknown as WorkflowArtifactRow[];
-    return rows.map((row) => this.workflowArtifact(row, false));
-  }
-
-  listSessionWorkflowArtifacts(sessionId: string, after: { createdAt: number; artifactId: string } | null = null, limit = 51): WorkflowArtifactView[] {
-    const rows = this.stmt(
-      `SELECT id, run_id, session_id, kind, name, mime_type, encoding, size_bytes, sha256,
+      `SELECT id, session_id, kind, name, mime_type, encoding, size_bytes, sha256,
               created_by_kind, created_by_id, metadata, created_at
        FROM artifacts WHERE session_id=? AND (? IS NULL OR created_at > ? OR (created_at = ? AND id > ?))
        ORDER BY created_at, id LIMIT ?`,
-    ).all(sessionId, after?.artifactId ?? null, after?.createdAt ?? 0, after?.createdAt ?? 0, after?.artifactId ?? "", limit) as unknown as WorkflowArtifactRow[];
-    return rows.map((row) => this.workflowArtifact(row, false));
+    ).all(sessionId, after?.artifactId ?? null, after?.createdAt ?? 0, after?.createdAt ?? 0, after?.artifactId ?? "", limit) as unknown as ArtifactRow[];
+    return rows.map((row) => this.artifact(row, false));
   }
 
-  private workflowArtifact(row: WorkflowArtifactRow, includeData: boolean): WorkflowArtifactView | WorkflowArtifact {
+  private artifact(row: ArtifactRow, includeData: boolean): ArtifactView | Artifact {
     return {
       artifactId: row.id,
-      ...(row.run_id ? { runId: row.run_id } : {}),
       ...(row.session_id ? { sessionId: row.session_id } : {}),
       kind: row.kind,
       name: row.name,
@@ -33675,16 +33685,16 @@ export class ControlPlaneDb {
       sizeBytes: row.size_bytes,
       sha256: row.sha256,
       createdBy: { kind: row.created_by_kind, ...(row.created_by_id ? { id: row.created_by_id } : {}) },
-      ...(row.metadata ? { metadata: JSON.parse(row.metadata) as WorkflowArtifactView["metadata"] } : {}),
+      ...(row.metadata ? { metadata: JSON.parse(row.metadata) as ArtifactView["metadata"] } : {}),
       createdAt: row.created_at,
-      ...(includeData ? { data: this.workflowArtifactData(row) } : {}),
+      ...(includeData ? { data: this.artifactData(row) } : {}),
     };
   }
 
-  private workflowArtifactData(row: WorkflowArtifactRow): string {
+  private artifactData(row: ArtifactRow): string {
     if (!row.blob_key) {
       const data = row.data ?? "";
-      workflowArtifactBytes({
+      artifactBytes({
         encoding: row.encoding,
         data,
         sizeBytes: row.size_bytes,
@@ -33693,9 +33703,9 @@ export class ControlPlaneDb {
       return data;
     }
     assertArtifactBlobKey(row.blob_key);
-    if (row.blob_key !== row.sha256) throw new Error("workflow artifact blob key does not match metadata");
+    if (row.blob_key !== row.sha256) throw new Error("artifact blob key does not match metadata");
     if (!Number.isSafeInteger(row.size_bytes) || row.size_bytes < 0 || row.size_bytes > MAX_WORKFLOW_ARTIFACT_BLOB_BYTES) {
-      throw new Error("workflow artifact blob size is invalid");
+      throw new Error("artifact blob size is invalid");
     }
     const bytes = this.artifactBlobs.read(row.blob_key, row.size_bytes);
     return row.encoding === "base64" ? bytes.toString("base64") : bytes.toString("utf8");
@@ -33721,14 +33731,14 @@ export class ControlPlaneDb {
     for (const row of rows) this.cleanupPendingArtifactBlob(row.blob_key);
   }
 
-  private migrateInlineWorkflowArtifacts(): void {
+  private migrateInlineArtifacts(): void {
     let cursor = "";
     while (true) {
       const preflight = this.stmt(
         `SELECT id, encoding, size_bytes, sha256, LENGTH(CAST(data AS BLOB)) AS stored_data_bytes
          FROM artifacts WHERE blob_key IS NULL AND id > ? ORDER BY id LIMIT 1`,
       ).get(cursor) as unknown as
-        | { id: string; encoding: WorkflowArtifact["encoding"]; size_bytes: number; sha256: string; stored_data_bytes: number }
+        | { id: string; encoding: Artifact["encoding"]; size_bytes: number; sha256: string; stored_data_bytes: number }
         | undefined;
       if (!preflight) return;
       cursor = preflight.id;
@@ -33739,7 +33749,7 @@ export class ControlPlaneDb {
       if (!body) continue;
       let bytes: Buffer;
       try {
-        bytes = workflowArtifactBytes({
+        bytes = artifactBytes({
           encoding: preflight.encoding,
           data: body.data,
           sizeBytes: preflight.size_bytes,
@@ -33783,7 +33793,7 @@ export class ControlPlaneDb {
                     json_each(CASE WHEN json_valid(e.payload) THEN e.payload ELSE '{}' END, ?) ref
                JOIN artifacts a ON a.id=json_extract(ref.value, '$.artifactId')
               WHERE json_type(ref.value, '$.artifactId')='text'
-                AND a.run_id IS NULL
+                AND a.session_id IS NOT NULL
                 AND CASE WHEN json_valid(a.metadata) THEN json_extract(a.metadata, '$.purpose') END='session_event_payload'`,
           ).run(path);
         }
@@ -33803,28 +33813,13 @@ export class ControlPlaneDb {
     try {
       this.stmt(
         `INSERT OR IGNORE INTO session_event_artifacts (event_id, artifact_id)
-         SELECT e.id, json_extract(image.value, '$.artifactId')
+         SELECT e.id, a.id
            FROM session_events e,
                 json_each(CASE WHEN json_valid(e.payload) THEN e.payload ELSE '{}' END, '$.images') image
-           JOIN artifacts a ON a.id=json_extract(image.value, '$.artifactId')
-           JOIN sessions session ON session.id=e.session_id
-          WHERE e.kind='user_message'
-            AND json_type(image.value)='object'
-            AND json_type(image.value, '$.artifactId')='text'
-            AND json_type(image.value, '$.mimeType')='text'
-            AND json_type(image.value, '$.sizeBytes')='integer'
-            AND json_type(image.value, '$.sha256')='text'
-            AND (SELECT COUNT(*) FROM json_each(image.value))=4
-            AND NOT EXISTS (
-              SELECT 1 FROM json_each(image.value) member
-               WHERE member.key NOT IN ('artifactId','mimeType','sizeBytes','sha256')
-            )
-            AND a.kind='screenshot' AND a.encoding='base64'
-            AND a.mime_type=json_extract(image.value, '$.mimeType')
-            AND a.size_bytes=json_extract(image.value, '$.sizeBytes')
-            AND a.sha256=json_extract(image.value, '$.sha256')
+           JOIN artifacts a ON a.id=${HISTORICAL_PROMPT_IMAGE_ID}
+          WHERE e.kind='user_message' AND ${HISTORICAL_PROMPT_IMAGE_MATCH}
             AND (
-              a.session_id=e.session_id OR (a.run_id IS NOT NULL AND a.run_id=session.run_id) OR
+              a.session_id=e.session_id OR
               (a.session_id IS NOT NULL AND EXISTS (
                 WITH RECURSIVE ancestors(session_id,depth) AS (
                   SELECT source_session_id,1 FROM session_forks WHERE target_session_id=e.session_id
@@ -33852,13 +33847,13 @@ export class ControlPlaneDb {
     const rows = this.stmt(
       `SELECT a.id
          FROM artifacts a
-        WHERE a.run_id IS NULL
+        WHERE a.session_id IS NOT NULL
           AND CASE WHEN json_valid(a.metadata) THEN json_extract(a.metadata, '$.purpose') END='session_event_payload'
           AND NOT EXISTS (SELECT 1 FROM session_event_artifacts ref WHERE ref.artifact_id=a.id)
         ORDER BY a.id LIMIT ?`,
     ).all(bounded) as unknown as Array<{ id: string }>;
     for (const row of rows) this.stmt("DELETE FROM artifacts WHERE id=?").run(row.id);
-    if (rows.length) this.collectWorkflowArtifactBlobs();
+    if (rows.length) this.collectArtifactBlobs();
     return rows.length;
   }
 
@@ -33932,7 +33927,7 @@ export class ControlPlaneDb {
       .run(deferred ? cursor : target);
   }
 
-  collectWorkflowArtifactBlobs(limit = 1_000): { examined: number; deleted: number; retained: number } {
+  collectArtifactBlobs(limit = 1_000): { examined: number; deleted: number; retained: number } {
     // An attached connection cannot see the owner's staging map, so it could unlink a blob the
     // owner is staging again. The queue stays for the owner's next pass (#3789).
     if (this.attached) return { examined: 0, deleted: 0, retained: 0 };
@@ -33965,7 +33960,7 @@ export class ControlPlaneDb {
   }
 
   /** Test/diagnostic-only location; null for an in-memory store. */
-  workflowArtifactBlobRoot(): string | null {
+  artifactBlobRoot(): string | null {
     return this.artifactBlobs.rootPath;
   }
 
@@ -33973,15 +33968,20 @@ export class ControlPlaneDb {
 
   createAutomation(input: {
     approval?: { occurrenceId: string; resourceDigest: string; result: NonNullable<WorkflowDecisionView["automationCreationResult"]> };
+    beforeInsert?: () => void;
+    afterInsert?: (saved: AutomationSchedule) => void;
+    eventDetail?: Record<string, unknown>;
     automationId: string;
     spec: AutomationSpec;
     nextFireAt: number | null;
     actor: GovernanceActor;
+    assistantAuthorization?: {connectionId: string; operation: AssistantAutomationOperation};
     now: number;
   }): AutomationSchedule {
     const { spec } = input;
     this.db.exec("BEGIN IMMEDIATE");
     try {
+      input.beforeInsert?.();
       if (input.approval) {
         const changed = this.stmt(`UPDATE workflow_decisions SET status='consumed', consumed_at=?, automation_creation_result=?
           WHERE occurrence_id=? AND category='automation_creation' AND authority='human' AND status='approved'
@@ -34004,14 +34004,20 @@ export class ControlPlaneDb {
       this.insertAutomationEvent({
         automationId: input.automationId, kind: "created", actor: input.actor,
         detail: { enabled: spec.enabled, nextFireAt: input.nextFireAt,
-          ...(input.approval ? { occurrenceId: input.approval.occurrenceId, resourceDigest: input.approval.resourceDigest } : {}) }, now: input.now,
+          ...(input.approval ? { occurrenceId: input.approval.occurrenceId, resourceDigest: input.approval.resourceDigest } : {}),
+          ...(input.eventDetail ?? {}) }, now: input.now,
       });
+      const saved = this.getAutomation(input.automationId)!;
+      if (input.assistantAuthorization) bindAssistantAutomation(this, saved,
+        input.assistantAuthorization.connectionId, input.assistantAuthorization.operation);
+      else this.stmt("DELETE FROM assistant_automation_authority WHERE automation_id=?").run(input.automationId);
+      input.afterInsert?.(saved);
       this.db.exec("COMMIT");
+      return saved;
     } catch (error) {
       this.db.exec("ROLLBACK");
       throw error;
     }
-    return this.getAutomation(input.automationId)!;
   }
 
   updateAutomation(input: {
@@ -34019,6 +34025,7 @@ export class ControlPlaneDb {
     spec: AutomationSpec;
     nextFireAt: number | null;
     actor: GovernanceActor;
+    assistantAuthorization?: {connectionId: string; operation: AssistantAutomationOperation};
     now: number;
   }): AutomationSchedule | null {
     const current = this.getAutomation(input.automationId);
@@ -34057,6 +34064,9 @@ export class ControlPlaneDb {
         automationId: input.automationId, kind, actor: input.actor,
         detail: { enabled: spec.enabled, nextFireAt: input.nextFireAt }, now: input.now,
       });
+      if (input.assistantAuthorization) bindAssistantAutomation(this, this.getAutomation(input.automationId)!,
+        input.assistantAuthorization.connectionId, input.assistantAuthorization.operation);
+      else this.stmt("DELETE FROM assistant_automation_authority WHERE automation_id=?").run(input.automationId);
       this.db.exec("COMMIT");
     } catch (error) {
       this.db.exec("ROLLBACK");
@@ -34094,9 +34104,9 @@ export class ControlPlaneDb {
     }
   }
 
-  getAutomation(automationId: string): AutomationSchedule | null {
-    const row = this.stmt("SELECT * FROM automations WHERE automation_id=? AND deleted_at IS NULL")
-      .get(automationId) as unknown as AutomationRow | undefined;
+  getAutomation(automationId: string, includeDeleted = false): AutomationSchedule | null {
+    const row = this.stmt("SELECT * FROM automations WHERE automation_id=? AND (deleted_at IS NULL OR ?=1)")
+      .get(automationId, includeDeleted ? 1 : 0) as unknown as AutomationRow | undefined;
     return row ? this.automation(row) : null;
   }
 
@@ -34128,11 +34138,11 @@ export class ControlPlaneDb {
       this.stmt(
         `INSERT INTO automation_triggers
          (trigger_id,automation_id,kind,name,secret_key,generation,delivery_policy_json,
-          created_by_kind,created_by_id,created_at,updated_at)
-         VALUES (?,?,?,?,?,1,?,?,?,?,?)`,
+          created_by_kind,created_by_id,issuer_kind,issuer_id,created_at,updated_at)
+         VALUES (?,?,?,?,?,1,?,?,?,?,?,?,?)`,
       ).run(input.triggerId, input.automationId, input.kind, input.name, input.secret,
         input.deliveryPolicy ? JSON.stringify(input.deliveryPolicy) : null,
-        input.actor.kind, input.actor.id ?? null, input.now, input.now);
+        input.actor.kind, input.actor.id ?? null, input.actor.kind, input.actor.id ?? null, input.now, input.now);
       this.insertAutomationEvent({
         automationId: input.automationId, kind: "trigger_created", actor: input.actor,
         detail: {
@@ -34192,9 +34202,9 @@ export class ControlPlaneDb {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const changed = this.stmt(
-        `UPDATE automation_triggers SET secret_key=?, generation=generation+1, updated_at=?
+        `UPDATE automation_triggers SET secret_key=?, generation=generation+1, issuer_kind=?, issuer_id=?, updated_at=?
          WHERE trigger_id=? AND automation_id=? AND deleted_at IS NULL`,
-      ).run(input.secret, input.now, input.triggerId, input.automationId);
+      ).run(input.secret, input.actor.kind, input.actor.id ?? null, input.now, input.triggerId, input.automationId);
       if (Number(changed.changes) !== 1) {
         this.db.exec("ROLLBACK");
         return null;
@@ -34251,6 +34261,7 @@ export class ControlPlaneDb {
     eventId: string;
     bodySha256: string;
     senderHash?: string;
+    expectedTriggerGeneration?: number;
     expectedAutomationRevision: number;
     specSnapshot: AutomationSpec;
     delivery?: AutomationTriggerDeliveryMetadata;
@@ -34261,10 +34272,18 @@ export class ControlPlaneDb {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const trigger = this.stmt(
-        `SELECT automation.* FROM automation_triggers trigger JOIN automations automation ON automation.automation_id=trigger.automation_id
+        `SELECT automation.*, trigger.generation AS trigger_generation,
+                COALESCE(trigger.issuer_kind, trigger.created_by_kind) AS trigger_issuer_kind,
+                CASE WHEN trigger.issuer_kind IS NOT NULL THEN trigger.issuer_id ELSE trigger.created_by_id END AS trigger_issuer_id
+         FROM automation_triggers trigger JOIN automations automation ON automation.automation_id=trigger.automation_id
          WHERE trigger.trigger_id=? AND trigger.deleted_at IS NULL AND automation.deleted_at IS NULL`,
-      ).get(input.triggerId) as unknown as AutomationRow | undefined;
-      if (!trigger) {
+      ).get(input.triggerId) as unknown as (AutomationRow & {
+        trigger_generation: number;
+        trigger_issuer_kind: GovernanceActor["kind"];
+        trigger_issuer_id: string | null;
+      }) | undefined;
+      if (!trigger || (input.expectedTriggerGeneration !== undefined &&
+          trigger.trigger_generation !== input.expectedTriggerGeneration)) {
         this.db.exec("ROLLBACK");
         return null;
       }
@@ -34312,12 +34331,14 @@ export class ControlPlaneDb {
       this.stmt(
         `INSERT INTO automation_trigger_invocations
          (invocation_id,trigger_id,automation_id,event_id,body_sha256,sender_hash,automation_revision,spec_json,
-          delivery_metadata_json,accepted_parameters_json,state,received_at,updated_at)
-         VALUES (?,?,?,?,?,?,?,?,?,?,'pending',?,?)`,
+          delivery_metadata_json,accepted_parameters_json,trigger_generation,trigger_issuer_kind,trigger_issuer_id,
+          state,received_at,updated_at)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',?,?)`,
       ).run(input.invocationId, input.triggerId, schedule.automationId, input.eventId, input.bodySha256,
         input.senderHash ?? null, schedule.revision, JSON.stringify(input.specSnapshot),
         input.delivery ? JSON.stringify(input.delivery) : null,
-        input.acceptedParameters ? JSON.stringify(input.acceptedParameters) : null, input.now, input.now);
+        input.acceptedParameters ? JSON.stringify(input.acceptedParameters) : null,
+        trigger.trigger_generation, trigger.trigger_issuer_kind, trigger.trigger_issuer_id, input.now, input.now);
       this.stmt(
         `UPDATE automation_triggers SET invocation_count=invocation_count+1,
          last_invoked_at=MAX(COALESCE(last_invoked_at,?),?) WHERE trigger_id=?`,
@@ -34390,15 +34411,21 @@ export class ControlPlaneDb {
     includeQuestionTitle: boolean;
     actor: GovernanceActor;
     now: number;
+    privateAddresses?: string[];
   }): OutboundEventSubscriptionView | null {
     if (input.scope.kind === "project" && !this.getProject(input.scope.projectId)) return null;
     if (input.scope.kind === "automation" && !this.getAutomation(input.scope.automationId)) return null;
+    if (input.scope.kind === "assistant") {
+      const connection = this.assistantConnections.get(input.scope.connectionId);
+      if (!connection || connection.revoked || input.actor.kind !== "human" || input.actor.id !== connection.ownerUserId ||
+          this.operatingHumanPrincipal(connection.ownerUserId, connection.organizationId)?.role !== "owner") return null;
+    }
     this.stmt(
       `INSERT INTO outbound_event_subscriptions
        (subscription_id,callback_url,secret_key,generation,scope_kind,project_id,automation_id,
         event_kinds_json,include_session_name,include_question_title,state,created_by_kind,
-        created_by_id,created_at,updated_at)
-       VALUES (?,?,?,1,?,?,?,?,?,?,'active',?,?,?,?)`,
+        created_by_id,created_at,updated_at,assistant_connection_id,private_addresses_json)
+       VALUES (?,?,?,1,?,?,?,?,?,?,'active',?,?,?,?,?,?)`,
     ).run(
       input.subscriptionId,
       input.callbackUrl,
@@ -34413,13 +34440,15 @@ export class ControlPlaneDb {
       input.actor.id ?? null,
       input.now,
       input.now,
+      input.scope.kind === "assistant" ? input.scope.connectionId : null,
+      input.privateAddresses?.length ? JSON.stringify(input.privateAddresses) : null,
     );
     return this.getOutboundEventSubscription(input.subscriptionId);
   }
 
   listOutboundEventSubscriptions(): OutboundEventSubscriptionView[] {
     const rows = this.stmt(
-      `SELECT * FROM outbound_event_subscriptions WHERE revoked_at IS NULL
+      `SELECT * FROM outbound_event_subscriptions WHERE revoked_at IS NULL AND scope_kind<>'assistant'
        ORDER BY created_at, subscription_id`,
     ).all() as unknown as OutboundEventSubscriptionRow[];
     return rows.map((row) => this.outboundEventSubscription(row));
@@ -34498,7 +34527,7 @@ export class ControlPlaneDb {
          WHERE status='delivering' AND lease_expires_at<=?`,
       ).run(now, now, now);
       const rows = this.stmt(
-        `SELECT delivery.*,subscription.callback_url,subscription.secret_key
+        `SELECT delivery.*,subscription.callback_url,subscription.secret_key,subscription.assistant_connection_id,subscription.private_addresses_json
          FROM outbound_event_deliveries delivery INDEXED BY idx_outbound_event_deliveries_retry
          JOIN outbound_event_subscriptions subscription
            ON subscription.subscription_id=delivery.subscription_id
@@ -34507,7 +34536,7 @@ export class ControlPlaneDb {
            AND delivery.payload_json IS NOT NULL
          ORDER BY delivery.next_attempt_at,delivery.created_at,delivery.delivery_id LIMIT ?`,
       ).all(now, Math.max(1, Math.min(64, Math.floor(limit)))) as unknown as Array<
-        OutboundEventDeliveryRow & { callback_url: string; secret_key: string }
+        OutboundEventDeliveryRow & { callback_url: string; secret_key: string; assistant_connection_id: string | null; private_addresses_json: string | null }
       >;
       const claimed: ClaimedOutboundEventDelivery[] = [];
       for (const row of rows) {
@@ -34526,6 +34555,8 @@ export class ControlPlaneDb {
           callbackUrl: row.callback_url,
           secret: row.secret_key,
           payloadJson: row.payload_json!,
+          ...(row.assistant_connection_id ? {assistantConnectionId: row.assistant_connection_id} : {}),
+          ...(row.private_addresses_json ? {privateAddresses: JSON.parse(row.private_addresses_json)} : {}),
           attempt: row.attempt_count + 1,
           leaseId,
         });
@@ -34538,7 +34569,7 @@ export class ControlPlaneDb {
     deliveryId: string;
     subscriptionId: string;
     leaseId: string;
-    disposition: "delivered" | "retry" | "failed" | "deferred";
+    disposition: "delivered" | "retry" | "failed" | "deferred" | "dropped";
     now: number;
     statusCode?: number;
     nextAttemptAt?: number;
@@ -34989,8 +35020,8 @@ export class ControlPlaneDb {
   }
 
   stageAutomationDeliveryPlan(input: StageAutomationDeliveryPlanInput): AutomationCommandRecord[] {
-    if (!input.commands.length && (!input.runId || !input.workflowInstanceId)) {
-      throw new Error("automation delivery plan requires a command or a control-plane-only workflow");
+    if (!input.commands.length) {
+      throw new Error("automation delivery plan requires a command");
     }
     JSON.parse(input.planJson);
     const ordinals = new Set<number>();
@@ -35017,10 +35048,10 @@ export class ControlPlaneDb {
     this.db.exec("SAVEPOINT automation_delivery_plan");
     try {
       const execution = this.stmt(
-        "SELECT automation_id, status, delivery_mode, delivery_plan_json, runner_id, session_id, run_id, workflow_instance_id FROM automation_executions WHERE execution_id=?",
+        "SELECT automation_id, status, delivery_mode, delivery_plan_json, runner_id, session_id FROM automation_executions WHERE execution_id=?",
       ).get(input.executionId) as unknown as {
         automation_id: string; status: AutomationExecutionStatus; delivery_mode: string; delivery_plan_json: string | null;
-        runner_id: string | null; session_id: string | null; run_id: string | null; workflow_instance_id: string | null;
+        runner_id: string | null; session_id: string | null;
       } | undefined;
       if (!execution) throw new Error("automation execution not found");
       if (execution.status !== "dispatching") throw new Error(`automation execution is ${execution.status}`);
@@ -35030,7 +35061,6 @@ export class ControlPlaneDb {
       if (execution.delivery_plan_json !== null || existing.length) {
         const samePlan = execution.delivery_mode === "receipted_v53" && execution.delivery_plan_json === input.planJson &&
           execution.runner_id === input.runnerId && execution.session_id === (input.sessionId ?? null) &&
-          execution.run_id === (input.runId ?? null) && execution.workflow_instance_id === (input.workflowInstanceId ?? null) &&
           existing.length === input.commands.length && existing.every((row, index) => {
             const command = [...input.commands].sort((a, b) => a.ordinal - b.ordinal || a.commandId.localeCompare(b.commandId))[index];
             return command && row.command_id === command.commandId && row.ordinal === command.ordinal &&
@@ -35049,9 +35079,8 @@ export class ControlPlaneDb {
       }
       const changed = this.stmt(
         `UPDATE automation_executions SET delivery_mode='receipted_v53', delivery_plan_json=?, runner_id=?,
-         session_id=?, run_id=?, workflow_instance_id=? WHERE execution_id=? AND status='dispatching'`,
-      ).run(input.planJson, input.runnerId, input.sessionId ?? null, input.runId ?? null,
-        input.workflowInstanceId ?? null, input.executionId);
+         session_id=? WHERE execution_id=? AND status='dispatching'`,
+      ).run(input.planJson, input.runnerId, input.sessionId ?? null, input.executionId);
       if (Number(changed.changes) !== 1) throw new Error("automation execution could not stage delivery");
       const insert = this.stmt(
         `INSERT INTO automation_commands
@@ -35521,8 +35550,6 @@ export class ControlPlaneDb {
     actor: GovernanceActor;
     runnerId?: string;
     sessionId?: string;
-    runId?: string;
-    workflowInstanceId?: string;
     error?: string;
     now: number;
   }): AutomationExecution | null {
@@ -35539,14 +35566,14 @@ export class ControlPlaneDb {
     try {
       const changed = this.stmt(
         `UPDATE automation_executions SET status=?, runner_id=COALESCE(?,runner_id),
-          session_id=COALESCE(?,session_id), run_id=COALESCE(?,run_id),
-          workflow_instance_id=COALESCE(?,workflow_instance_id), error=?, governance_pause_json=?,
+          session_id=COALESCE(?,session_id),
+          error=?, governance_pause_json=?,
           started_at=COALESCE(started_at,?), completed_at=?,
           spec_json=CASE WHEN ? IS NOT NULL AND trigger_delivery_json IS NOT NULL THEN NULL ELSE spec_json END
           WHERE execution_id=? AND ${allowed}`,
       ).run(
-        storedStatus, input.runnerId ?? null, input.sessionId ?? null, input.runId ?? null,
-        input.workflowInstanceId ?? null, input.error ?? null,
+        storedStatus, input.runnerId ?? null, input.sessionId ?? null,
+        input.error ?? null,
         input.governancePause ? JSON.stringify(input.governancePause) : null,
         started, terminal, terminal, input.executionId,
       );
@@ -35677,7 +35704,7 @@ export class ControlPlaneDb {
       executionId: row.execution_id, automationId: row.automation_id, idempotencyKey: row.idempotency_key,
       scheduledFor: row.scheduled_for, automationRevision: row.automation_revision,
       ...(row.spec_json ? { specSnapshot: JSON.parse(row.spec_json) as AutomationSpec } : {}),
-      actionKind: row.action_kind, status: row.governance_pause_json ? "ceiling_paused" : row.status,
+      actionKind: row.action_kind === "workflow_run" ? "retired" : row.action_kind, status: row.governance_pause_json ? "ceiling_paused" : row.status,
       ...(row.governance_pause_json ? {
         governancePause: JSON.parse(row.governance_pause_json) as AutomationExecution["governancePause"],
       } : {}),
@@ -35685,8 +35712,6 @@ export class ControlPlaneDb {
       actor: { kind: row.actor_kind, ...(row.actor_id ? { id: row.actor_id } : {}) },
       ...(row.runner_id ? { runnerId: row.runner_id } : {}),
       ...(row.session_id ? { sessionId: row.session_id } : {}),
-      ...(row.run_id ? { runId: row.run_id } : {}),
-      ...(row.workflow_instance_id ? { workflowInstanceId: row.workflow_instance_id } : {}),
       ...(row.trigger_delivery_json ? {
         triggerDelivery: JSON.parse(row.trigger_delivery_json) as AutomationTriggerDeliveryMetadata,
       } : {}),
@@ -35742,9 +35767,11 @@ export class ControlPlaneDb {
     return {
       subscriptionId: row.subscription_id,
       callbackUrl: row.callback_url,
+      ...(row.private_addresses_json ? {privateAddresses: JSON.parse(row.private_addresses_json)} : {}),
       scope: row.scope_kind === "project"
         ? { kind: "project", projectId: row.project_id! }
-        : { kind: "automation", automationId: row.automation_id! },
+        : row.scope_kind === "automation" ? { kind: "automation", automationId: row.automation_id! }
+        : { kind: "assistant", connectionId: row.assistant_connection_id! },
       eventKinds: jsonArray(row.event_kinds_json).filter((kind): kind is OutboundEventKind =>
         OUTBOUND_EVENT_KINDS.has(kind as OutboundEventKind)),
       includeSessionName: row.include_session_name === 1,
@@ -35779,6 +35806,13 @@ export class ControlPlaneDb {
     };
   }
 
+  private enqueueOutboundAssistantAttentionInTransaction(sessionId: string, requests: PendingApproval[], now: number): void {
+    for (const request of requests) this.enqueueOutboundSessionEventInTransaction({
+      sourceKey: `assistant-attention:${sessionId}:${request.occurrenceId ?? request.requestId}`,
+      kind: "session.input_required", sessionId, occurredAt: now, assistantOnly: true,
+    });
+  }
+
   private enqueueOutboundStatusEventsInTransaction(input: {
     sessionId: string;
     previousStatus?: SessionStatus;
@@ -35807,6 +35841,10 @@ export class ControlPlaneDb {
         });
       }
     }
+    // Snapshot and direct pending/status producers share the occurrence fence. Async asks
+    // also wake while execution continues; a status change must not create a second wake.
+    this.enqueueOutboundAssistantAttentionInTransaction(input.sessionId, pendingRequests(input.pending)
+      .filter(request => input.status === "input_required" || (request.async && !isTerminal(input.status))), input.now);
     if (input.status !== "input_required") return;
     const sessionRow = this.stmt("SELECT * FROM sessions WHERE id=?")
       .get(input.sessionId) as unknown as SessionRow | undefined;
@@ -35824,6 +35862,7 @@ export class ControlPlaneDb {
       this.enqueueOutboundSessionEventInTransaction({
         sourceKey: `session-input-required:${input.sessionId}:${occurrenceId}`,
         kind: "session.input_required",
+        excludeAssistant: true,
         sessionId: input.sessionId,
         occurredAt: input.now,
         ...(request.kind === "question" ? { questionTitle: request.title } : {}),
@@ -35890,6 +35929,8 @@ export class ControlPlaneDb {
     occurredAt: number;
     detail?: Pick<OutboundEventEnvelope, "branch" | "pullRequest" | "checks" | "cost">;
     questionTitle?: string;
+    assistantOnly?: boolean;
+    excludeAssistant?: boolean;
   }): number {
     const session = this.stmt(
       `SELECT id,project_id,title FROM sessions WHERE id=?`,
@@ -35905,10 +35946,14 @@ export class ControlPlaneDb {
       `SELECT * FROM outbound_event_subscriptions
        WHERE revoked_at IS NULL AND state='active'
          AND ((scope_kind='project' AND project_id=?) OR
-              (scope_kind='automation' AND automation_id=?))
+              (scope_kind='automation' AND automation_id=?) OR
+              (scope_kind='assistant' AND assistant_connection_id IN (SELECT connection_id FROM assistant_work WHERE session_id=?)))
        ORDER BY created_at,subscription_id`,
-    ).all(session.project_id, origin?.automation_id ?? null) as unknown as OutboundEventSubscriptionRow[])
-      .filter((row) => jsonArray(row.event_kinds_json).includes(input.kind));
+    ).all(session.project_id, origin?.automation_id ?? null, input.sessionId) as unknown as OutboundEventSubscriptionRow[])
+      .filter((row) => jsonArray(row.event_kinds_json).includes(input.kind))
+      .filter((row) => !input.assistantOnly || row.scope_kind === "assistant")
+      .filter((row) => !input.excludeAssistant || row.scope_kind !== "assistant")
+      .filter((row) => row.scope_kind !== "assistant" || this.assistantWork.authorizedForSession(row.assistant_connection_id!, input.sessionId).length > 0);
     if (matching.length === 0) return 0;
 
     const eventId = `oev_${randomUUID().replace(/-/g, "")}`;
@@ -35957,6 +36002,15 @@ export class ControlPlaneDb {
           ? { questionTitle: input.questionTitle.slice(0, 240) }
           : {}),
       };
+      if (row.scope_kind === "assistant") {
+        const work = this.assistantWork.authorizedForSession(row.assistant_connection_id!, input.sessionId);
+        // Assistant wakeups never inherit automation parameters, names, question text or results.
+        for (const key of Object.keys(envelope)) {
+          if (!["version", "eventId", "kind", "occurredAt", "sessionId", "projectId"].includes(key)) delete (envelope as unknown as Record<string, unknown>)[key];
+        }
+        envelope.assistant = {controlPlaneId: this.instanceId(), connectionId: row.assistant_connection_id!,
+          work: work.map(({workId, revision, attentionRevision}) => ({workId, revision, attentionRevision}))};
+      }
       const payload = JSON.stringify(envelope);
       if (Buffer.byteLength(payload) > OUTBOUND_EVENT_BODY_LIMIT_BYTES) {
         this.stmt(
@@ -36056,7 +36110,7 @@ export class ControlPlaneDb {
 
   close(): void {
     this.stopWalCheckpoints();
-    this.collectWorkflowArtifactBlobs();
+    this.collectArtifactBlobs();
     this.db.close();
   }
 }
@@ -36360,11 +36414,45 @@ function orchestratorCampaignPolicyFromJson(raw: string | null): OrchestratorCam
         /^first_message_[a-f0-9-]{36}$/.test(first.deliveryId) && limits(first.derivedLimits) && context(first.contextIssueNumbers) ||
       first.state === "established" && digest(first.messageDigest) && Number.isSafeInteger(first.establishedAt) && context(first.contextIssueNumbers)))) return null;
   if (value.issueNumbersSource !== undefined && value.issueNumbersSource !== "human_launch_request") return null;
+  if (value.issueNumbersRepository !== undefined) {
+    if (typeof value.issueNumbersRepository !== "string" || !campaignRepositoryLocation(value.issueNumbersRepository)) return null;
+    value.issueNumbersRepository = value.issueNumbersRepository.toLowerCase();
+  }
   // Informational only (#4117): a malformed list is dropped instead of discarding the policy.
-  if (value.excludedLocations !== undefined && !validExcludedLocations(value.excludedLocations)) delete value.excludedLocations;
-  // Each reason reads as today's fixed sentence, so stored text never reaches a person, and a raised
-  // version floor (#4319) names the new version rather than dropping the list its reconnects retry.
-  else if (value.excludedLocations) value.excludedLocations = value.excludedLocations.map((item) => ({ ...item, reason: PROJECT_LOCATION_INSPECTION_FAILURES[item.failure] }));
+  // Each item stands alone (#4319 follow-on C): a malformed one no longer drops the rest, with any
+  // refusal they hold that the durable record hasn't copied yet. A malformed item that still names a
+  // Location fails closed: nothing shows which repository it holds, so it counts as unread.
+  if (value.excludedLocations !== undefined) {
+    // One that isn't a list at all names no Location, so nothing shows what it refused: the campaign then
+    // counts each Location of its Project on a runner below the floor as unread (`exclusionsLost`), which
+    // startup writes into the durable record (Orchestrator's read of 43a2a41).
+    if (!Array.isArray(value.excludedLocations)) value.exclusionsLost = true;
+    const items: unknown[] = Array.isArray(value.excludedLocations) ? value.excludedLocations : [];
+    const wellFormed = items.filter((item) => validExcludedLocations([item])) as CampaignExcludedLocation[];
+    // Past the cap, the latest are kept, as every write keeps them; an earlier one counts as unread.
+    const valid = wellFormed.slice(-CAMPAIGN_BOUNDARY_LOCATIONS_MAX);
+    const overflow = wellFormed.slice(0, Math.max(0, wellFormed.length - CAMPAIGN_BOUNDARY_LOCATIONS_MAX));
+    const unread = [...items.filter((item) => !validExcludedLocations([item])), ...overflow].flatMap((item) => {
+      const entry = item as Record<string, unknown> | null;
+      const locationId = entry && typeof entry === "object" ? entry.locationId : undefined;
+      if (typeof locationId !== "string" || !locationId || locationId.length > 256) return [];
+      return [{ locationId, name: typeof entry!.name === "string" && entry!.name.length <= 256 ? entry!.name : "a Location" }];
+    });
+    if (unread.length) {
+      const recorded = Array.isArray(value.unreadLocations) ? value.unreadLocations : [];
+      const added = unread.filter((item) => !recorded.some((other) => (other as { locationId?: unknown })?.locationId === item.locationId));
+      value.unreadLocations = [...recorded, ...added];
+      // Each recovered one is marked as counted by consent (review round 5): a revoke keeps a marked
+      // Location that is the owner's own and ends someone else's, as for any count by consent, so the
+      // owner can always clear one resting on a runner or Location they don't control.
+      const marks = Array.isArray(value.unreadByConsent) ? value.unreadByConsent : [];
+      if (added.length) value.unreadByConsent = [...marks, ...added.map((item) => item.locationId)];
+    }
+    // Each reason reads as today's fixed sentence, so stored text never reaches a person, and a raised
+    // version floor (#4319) names the new version rather than dropping the list its reconnects retry.
+    if (valid.length) value.excludedLocations = valid.map((item) => ({ ...item, reason: PROJECT_LOCATION_INSPECTION_FAILURES[item.failure] }));
+    else delete value.excludedLocations;
+  }
   if (value.refusedRepositories !== undefined) {
     const refused = validRefusedRepositories(value.refusedRepositories);
     if (refused.length) value.refusedRepositories = refused; else delete value.refusedRepositories;
@@ -36374,6 +36462,8 @@ function orchestratorCampaignPolicyFromJson(raw: string | null): OrchestratorCam
     const unread = (Array.isArray(value.unreadLocations) ? value.unreadLocations : []).filter((item) => locationRecord(item, ["locationId", "name"]));
     if (unread.length) value.unreadLocations = unread; else delete value.unreadLocations;
   }
+  // Only `true` means anything; it only ever adds refusals.
+  if (value.exclusionsLost !== undefined && value.exclusionsLost !== true) delete value.exclusionsLost;
   // A consent mark only ever lets a revoke end a record, so one that names no unread Location is dropped.
   if (value.unreadByConsent !== undefined) {
     const unread = new Set((value.unreadLocations ?? []).map((item) => item.locationId));
@@ -36429,6 +36519,7 @@ function workflowDecisionFromRow(raw: unknown): WorkflowDecisionView | null {
     evidence_reviewed?: string | null;
     delegated_video_evidence?: string | null;
     delegated_image_review?: string | null;
+    assistant_delegation?: string | null;
     human_fallback?: string | null;
     authority_evaluation?: string | null;
     created_at?: number;
@@ -36445,6 +36536,7 @@ function workflowDecisionFromRow(raw: unknown): WorkflowDecisionView | null {
     action_runner_history_epoch?: number | null;
     child_message?: string | null;
     withdrawal?: string | null;
+    retirement?: string | null;
     superseded_by?: string | null;
     closure_approval?: string | null;
     scope_revoked_decisions?: string | null;
@@ -36467,6 +36559,7 @@ function workflowDecisionFromRow(raw: unknown): WorkflowDecisionView | null {
   const evidenceReviewed = parseJson<string[]>(row.evidence_reviewed ?? null);
   const delegatedVideoEvidence = parseJson<NonNullable<WorkflowDecisionView["delegatedVideoEvidence"]>>(row.delegated_video_evidence ?? null);
   const delegatedImageReview = parseJson<NonNullable<WorkflowDecisionView["delegatedImageReview"]>>(row.delegated_image_review ?? null);
+  const assistantDelegation = parseJson<NonNullable<WorkflowDecisionView["assistantDelegation"]>>(row.assistant_delegation ?? null);
   const humanFallback = parseJson<NonNullable<WorkflowDecisionView["humanFallback"]>>(row.human_fallback ?? null);
   const closingReferenceCheck = parseJson<NonNullable<WorkflowDecisionView["closingReferenceCheck"]>>(row.closing_reference_check ?? null);
   const forgeAction = parseJson<NonNullable<WorkflowDecisionView["forgeAction"]>>(row.forge_action ?? null);
@@ -36501,6 +36594,7 @@ function workflowDecisionFromRow(raw: unknown): WorkflowDecisionView | null {
     ...(evidenceReviewed ? { evidenceReviewed } : {}),
     ...(delegatedVideoEvidence ? { delegatedVideoEvidence } : {}),
     ...(delegatedImageReview ? { delegatedImageReview } : {}),
+    ...(assistantDelegation ? { assistantDelegation } : {}),
     createdAt: row.created_at!,
     ...(row.resolved_at != null ? { resolvedAt: row.resolved_at } : {}),
     ...(row.consumed_at != null ? { consumedAt: row.consumed_at } : {}),
@@ -36523,6 +36617,8 @@ function workflowDecisionFromRow(raw: unknown): WorkflowDecisionView | null {
         } }
       : {}),
     ...(row.child_message ? { childMessage: row.child_message } : {}),
+    ...(row.retirement ? { retirement: parseJson<NonNullable<WorkflowDecisionView["retirement"]>>(row.retirement) ?? undefined,
+      ...(row.status === "revoked" ? { status: "retired" as const } : {}) } : {}),
     ...(row.withdrawal ? { withdrawal: parseJson<NonNullable<WorkflowDecisionView["withdrawal"]>>(row.withdrawal) ?? undefined } : {}),
     ...(row.closure_approval ? { approval: parseJson<NonNullable<WorkflowDecisionView["approval"]>>(row.closure_approval) ?? undefined } : {}),
     ...(row.scope_revoked_decisions ? { scopeRevokedDecisions: parseJson<string[]>(row.scope_revoked_decisions) ?? undefined } : {}),
@@ -36555,12 +36651,16 @@ function ownerDecisionSummary(snapshot: Exclude<WorkflowDecisionView["resourceSn
       case "owner_decision":
       case "implementation_question": return snapshot.question;
       case "pr_merge": return `Merge ${snapshot.repository}#${snapshot.pullRequest}`;
+      case "ci_rerun": return `Rerun CI for run ${snapshot.runId} in ${snapshot.repository}`;
+      case "release_tag": return `Tag release ${snapshot.tag} in ${snapshot.repository}`;
+      case "release_publish": return `Publish release ${snapshot.tag} in ${snapshot.repository}`;
       case "review_round_extension": return `More review rounds for ${snapshot.repository}#${snapshot.pullRequest}`;
       case "merged_branch_deletion": return `Delete branch ${snapshot.branch} in ${snapshot.repository}`;
       case "issue_closure": return `Close ${snapshot.repository}#${snapshot.issue}`;
       case "follow_up_issue_publication": return `Publish ${JSON.stringify(snapshot.sanitizedTitle)} in ${snapshot.repository}`;
       case "ui_evidence_approval": return `Review ${snapshot.evidence.length} UI evidence item${snapshot.evidence.length === 1 ? "" : "s"}`;
       case "campaign_repository_addition": return `Add ${snapshot.repository} to the campaign`;
+      case "campaign_recovery": return `Recover ${snapshot.repository}#${snapshot.pullRequest}`;
       default: return snapshot.category;
     }
   })().replace(/\s+/gu, " ").trim();
@@ -36575,7 +36675,7 @@ function pendingApprovalWithOccurrenceIds(
     pendingRequests(prior).map((request) => [request.requestId, request]),
   );
   const identify = (request: PendingApproval): PendingApproval => {
-    const { campaignRecovery: _derivedRecovery, scopeMaxIssuesIncrease: _derivedIncrease, ...stored } = request;
+    const { campaignRecovery: _derivedRecovery, scopeMaxIssuesIncrease: _derivedIncrease, scopeDecisionDetails: _details, ...stored } = request;
     return {
       ...stored,
       occurrenceId: request.occurrenceId || priorByRequestId.get(request.requestId)?.occurrenceId ||

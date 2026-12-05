@@ -91,6 +91,9 @@ jobs:
       - name: Install Dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Verify Native Git Worktree History
+        run: node --import tsx --test --test-name-pattern="native Git retirement" apps/runner/src/worktree-history-git.test.ts
+
       - name: Verify Native Windows Account-Config Publication
         if: startsWith(matrix.os, 'windows-')
         shell: pwsh
@@ -131,7 +134,7 @@ jobs:
         run: node --import tsx --test apps/runner/src/managed-worktree-parameter-operators.test.ts
 
       - name: Verify Native Provider-HOME Lease Protocol
-        run: node --import tsx --test apps/runner/src/provider-home-lease.test.ts apps/runner/src/provider-home-lease-portable.test.ts apps/runner/src/provider-home-lease-io.test.ts apps/runner/src/provider-home-lease-async.test.ts apps/runner/src/provider-home-lease-worker-protocol.test.ts apps/runner/src/provider-home-lease-heartbeat.test.ts apps/runner/src/provider-home-lease-clock.test.ts apps/runner/src/provider-home-lease-deadline.test.ts apps/runner/src/provider-home-lease-worker-deadline.test.ts apps/runner/src/provider-credential-import.test.ts apps/runner/src/provider-credential-import-lease.test.ts
+        run: node --import tsx --test apps/runner/src/provider-home-lease.test.ts apps/runner/src/provider-home-lease-portable.test.ts apps/runner/src/provider-home-lease-io.test.ts apps/runner/src/provider-home-lease-async.test.ts apps/runner/src/provider-home-lease-worker-protocol.test.ts apps/runner/src/provider-home-lease-heartbeat.test.ts apps/runner/src/provider-home-lease-retirement.test.ts apps/runner/src/provider-home-lease-clock.test.ts apps/runner/src/provider-home-lease-deadline.test.ts apps/runner/src/provider-home-lease-worker-deadline.test.ts apps/runner/src/provider-credential-import.test.ts apps/runner/src/provider-credential-import-lease.test.ts
 
       - name: Verify Successor Readiness Regression Detects Barrier Removal
         timeout-minutes: 2
@@ -151,7 +154,8 @@ jobs:
 
       - name: Verify Successor Election Five Times Under Windows Load
         if: github.event_name == 'workflow_dispatch' && inputs.successor_election_load && startsWith(matrix.os, 'windows-')
-        timeout-minutes: 5
+        # Five 145-second outer bounds plus worker startup/cleanup and scheduling margin.
+        timeout-minutes: 15
         run: node apps/runner/scripts/verify-successor-election-load.mjs
 
       - name: Verify Source Provider-HOME Worker
@@ -183,8 +187,10 @@ jobs:
           set -euo pipefail
           bash scripts/configure-ci-bubblewrap.sh
           bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --unshare-pid -- /bin/true
-          output=$(node --import tsx --test --test-reporter=tap apps/runner/src/managed-worktree-sandbox.integration.test.ts apps/runner/src/managed-worktree-guard-sandbox.integration.test.ts < /dev/null)
+          rc=0
+          output=$(node --import tsx --test --test-reporter=tap apps/runner/src/managed-worktree-sandbox.integration.test.ts apps/runner/src/managed-worktree-guard-sandbox.integration.test.ts apps/runner/src/campaign-command-broker.integration.test.ts < /dev/null) || rc=$?
           printf '%s\n' "$output"
+          if (( rc != 0 )); then exit "$rc"; fi
           if printf '%s' "$output" | grep -q '^# skipped 0$'; then exit 0; fi
           echo "the bubblewrap enforcement test must run rather than skip on this job" >&2
           exit 1
@@ -367,6 +373,9 @@ jobs:
 
             $env:WOLLIPOG_TEST_WSL_DISTRO = "Ubuntu-24.04"
             $env:WOLLIPOG_TEST_WSL_NODE = "/opt/wollipog-node/bin/node"
+            node --import tsx --test --test-name-pattern="WSL Git retirement" apps/runner/src/worktree-history-git.test.ts
+            if ($LASTEXITCODE -ne 0) { throw "WSL Git worktree history test failed" }
+
             $savedSkillsPreference = $ErrorActionPreference
             $ErrorActionPreference = "Continue"
             $wslSkillsOutput = node --import tsx --test --test-isolation=none --test-reporter=tap apps/runner/src/wsl-skills.wsl.test.ts 2>&1 | Out-String

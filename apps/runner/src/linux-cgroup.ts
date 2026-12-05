@@ -72,16 +72,35 @@ export class LinuxCgroupBoundary {
   private admitted: Promise<boolean>;
   private admit!: (value: boolean) => void;
   private removed = false;
+  private released: Array<() => boolean | void> = [];
   private root?: ChildProcess;
+  private rootClosed = false;
 
   constructor(readonly identity: Readonly<LinuxCgroupIdentity>, private readonly io: LinuxCgroupBoundaryIo) {
     this.admitted = new Promise((resolve) => { this.admit = resolve; });
+  }
+
+  /** Private ownership journals follow the whole boundary, never just the root's exit. */
+  onReleased(callback: () => boolean | void): void {
+    if (this.removed) callback();
+    else this.released.push(callback);
+  }
+
+  private notifyReleased(): boolean {
+    this.released = this.released.filter(callback => {
+      try { return callback() === false; } catch { return true; }
+    });
+    return this.released.length === 0;
   }
 
   /** The helper's private pipe is closed before exec. Empty-before-join is never an empty-tree
    * proof, even if the caller disposes synchronously immediately after spawn returns. */
   bind(child: ChildProcess): void {
     this.root = child;
+    child.once("close", () => {
+      this.rootClosed = true;
+      void this.releaseIfEmpty();
+    });
     const pipe = child.stdio[4] as Readable | null;
     const settle = (accepted: boolean) => this.admit(accepted);
     if (!pipe) { settle(false); return; }
@@ -113,6 +132,9 @@ export class LinuxCgroupBoundary {
     // tasks have passed user-code execution but may not yet show Z in procfs: cgroup_exit()
     // precedes exit_notify(). See docs/linux-cgroup-exit-proof.md. A failed rmdir (e.g. retained
     // empty child cgroups) keeps the identity available but not the fd.
+    // A durable journal unlink precedes kernel removal. A failed callback keeps the
+    // empty boundary available so startup never loses the identity needed for proof.
+    if (!this.notifyReleased()) return false;
     try { this.io.remove(); } catch { /* empty boundary retained for later recovery */ }
     this.removed = true;
     this.io.close();
@@ -121,7 +143,8 @@ export class LinuxCgroupBoundary {
 
   async releaseIfEmpty(): Promise<boolean> {
     if (this.removed) return true;
-    if (!await this.waitForAdmission()) return false;
+    const admitted = await this.waitForAdmission();
+    if (!admitted && !this.rootClosed) return false;
     if (this.removed) return true;
     try { return this.io.populated() ? false : this.finish(); } catch { return false; }
   }
@@ -163,6 +186,7 @@ export class LinuxCgroupBoundary {
   cancelSpawn(): void {
     if (this.removed) return;
     this.admit(false);
+    if (!this.notifyReleased()) return;
     this.removed = true;
     try { this.io.remove(); } catch { /* preserve unexpected evidence */ }
     this.io.close();
@@ -295,16 +319,6 @@ export function providerContainmentEmpty(): boolean {
   try { return !instance.io.populated(); } catch { return false; }
 }
 
-/** Observe without killing. Only live/unverified helpers retain an fd; empty leaves retire even
- * when the helper ended after its root. The timer never keeps a runner alive by itself. */
-export function retainLinuxCgroupUntilEmpty(boundary: LinuxCgroupBoundary): void {
-  const check = async () => {
-    if (await boundary.releaseIfEmpty().catch(() => false)) return;
-    setTimeout(() => { void check(); }, 1_000).unref();
-  };
-  void check();
-}
-
 /** One instance parent contains all launch leaves. Call before acquiring a lease to obtain the
  * identity a future journal may record. This issue does not persist it or change lease authority.
  * Availability is chosen once; after choosing cgroups, later launch failures refuse execution
@@ -435,24 +449,18 @@ function prepareLaunchIn(mount: CgroupLocation): LinuxCgroupLaunch {
 
 /** Native launch primitive shared by spawnAgent. Passing an fd prevents path replacement between
  * parent preparation and child admission; the provider receives none of the cgroup handles. */
-type CgroupStdio = ["pipe" | "ignore" | "inherit" | number, "pipe" | "ignore" | "inherit" | number, "pipe" | "ignore" | "inherit" | number];
 export function spawnWithLinuxCgroup(command: string, args: string[], options: SpawnOptionsWithoutStdio): {
   child: ChildProcessWithoutNullStreams; containment?: LinuxCgroupBoundary;
-};
-export function spawnWithLinuxCgroup(command: string, args: string[], options: SpawnOptionsWithoutStdio, stdio: CgroupStdio): {
-  child: ChildProcess; containment?: LinuxCgroupBoundary;
-};
-export function spawnWithLinuxCgroup(command: string, args: string[], options: SpawnOptionsWithoutStdio,
-  stdio: CgroupStdio = ["pipe", "pipe", "pipe"]): { child: ChildProcess; containment?: LinuxCgroupBoundary } {
+} {
   const group = launchGroup.getStore();
   group?.verify();
   const launch = group ? prepareLaunchIn(group.mount) : prepareLinuxCgroupLaunch();
-  if (!launch) return { child: spawn(command, args, { ...options, stdio }) };
+  if (!launch) return { child: spawn(command, args, { ...options, stdio: "pipe" }) };
   try {
     // Only selecting the launch belongs to the writer context. ProcessWrap/Pipe resources must
     // be created outside it: their later callbacks can schedule turns for unrelated sessions.
     const child = launchGroup.exit(() => spawn(launch.helper, ["--exec", command, ...args], {
-      ...options, shell: false, stdio: [...stdio, launch.directoryFd, "pipe", "pipe"],
+      ...options, shell: false, stdio: ["pipe", "pipe", "pipe", launch.directoryFd, "pipe", "pipe"],
     })) as ChildProcessWithoutNullStreams;
     launch.boundary.bind(child);
     // Node's declaration enumerates only fds 0..4, although spawn accepts additional pipes.
@@ -476,13 +484,4 @@ export function spawnWithLinuxCgroup(command: string, args: string[], options: S
     launch.boundary.cancelSpawn();
     throw error;
   }
-}
-
-/** Raw provider-controller launch, preserving interpreter/argv/environment/I/O and detached
- * lifecycle. Helpers are admitted before exec, but never killed just because their root closes. */
-export function spawnProviderHelper(command: string, args: string[], options: SpawnOptionsWithoutStdio,
-  stdio: CgroupStdio): ChildProcess {
-  const { child, containment } = spawnWithLinuxCgroup(command, args, options, stdio);
-  if (containment) child.once("close", () => retainLinuxCgroupUntilEmpty(containment));
-  return child;
 }

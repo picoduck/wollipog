@@ -1,5 +1,5 @@
 import { useId, useState } from "react";
-import type { GitChecksSummary, GitDiffStats, GitPrSummary, GitStatusInfo, SessionView } from "@wollipog/protocol";
+import { mergeQueueStatus, type GitChecksSummary, type GitDiffStats, type GitPrSummary, type GitStatusInfo, type SessionView } from "@wollipog/protocol";
 import { useApi } from "../api-context.js";
 import { safeExternalHref } from "../external-href.js";
 import { fixChecksPrompt, forgeStateLabel } from "../pinned-summary.js";
@@ -9,6 +9,7 @@ import { titleCaseLabel } from "../format.js";
 import { Spinner } from "./common.js";
 import { BranchIcon, PullRequestIcon } from "./Icons.js";
 import { StatusBadge } from "./StatusBadge.js";
+import { PullRequestMergeAction } from "./PullRequestMergeAction.js";
 
 /** "origin/main" reads as "main": the remote's name is not what the reviewer compares against. */
 function baseName(ref: string | null | undefined): string | null {
@@ -58,6 +59,9 @@ export function ReviewSummary({
   pr,
   checks,
   canPrompt,
+  onForgeChanged,
+  requiredFindingsOpen,
+  refreshGeneration,
 }: {
   session: SessionView;
   status: GitStatusInfo | null;
@@ -67,6 +71,12 @@ export function ReviewSummary({
   checks: GitChecksSummary | null;
   /** The session can take a prompt now: online, not finished, not held by a policy approval. */
   canPrompt: boolean;
+  /** Re-read the forge summary, after the pull request was enqueued or merged (#604). */
+  onForgeChanged?: () => void;
+  /** Open Required findings the panel holds; a change re-reads the merge gate (#604). */
+  requiredFindingsOpen?: number;
+  /** Changes when the person refreshes Review; the merge gate is read again (#604). */
+  refreshGeneration?: number;
 }) {
   if (!status && !pr) return null;
   const facts = reviewSummaryFacts(status);
@@ -89,16 +99,20 @@ export function ReviewSummary({
           {facts.map((fact) => <span key={fact}>{fact}</span>)}
         </div>
       )}
-      {pr && <PullRequestRow session={session} pr={pr} checks={checks} canPrompt={canPrompt} />}
+      {pr && <PullRequestRow session={session} pr={pr} checks={checks} canPrompt={canPrompt} onForgeChanged={onForgeChanged}
+        requiredFindingsOpen={requiredFindingsOpen} refreshGeneration={refreshGeneration} />}
     </section>
   );
 }
 
-function PullRequestRow({ session, pr, checks, canPrompt }: {
+function PullRequestRow({ session, pr, checks, canPrompt, onForgeChanged, requiredFindingsOpen, refreshGeneration }: {
   session: SessionView;
   pr: GitPrSummary;
   checks: GitChecksSummary | null;
   canPrompt: boolean;
+  onForgeChanged?: () => void;
+  requiredFindingsOpen?: number;
+  refreshGeneration?: number;
 }) {
   const api = useApi();
   const [busy, setBusy] = useState(false);
@@ -125,6 +139,10 @@ function PullRequestRow({ session, pr, checks, canPrompt }: {
     }
   };
   const title = pr.title || `${mergeRequest ? "MR" : "PR"} #${pr.number}`;
+  // #604: shown only for a pull request in, or just removed from, its base branch's merge queue.
+  const queue = mergeQueueStatus(pr.mergeQueue, pr.state);
+  const queuePosition = queue?.kind === "queued" ? pr.mergeQueue?.entry?.position ?? null : null;
+  const groupChecks = queue?.kind === "queued" ? pr.mergeQueue?.entry?.groupChecks ?? null : null;
   return (
     <div className="review-pr" role="group" aria-label={noun}>
       <div className="review-pr-line">
@@ -133,6 +151,9 @@ function PullRequestRow({ session, pr, checks, canPrompt }: {
       </div>
       <div className="review-pr-meta">
         <span>{forgeStateLabel(pr.state)}</span>
+        {queue && (
+          <StatusBadge label={queue.label} tone={queue.tone} pulse={queue.kind === "merging"} title={queue.detail} />
+        )}
         {(failing || pending) && checks && (
           <StatusBadge
             meta={statusMeta("checks", failing ? "failing" : "pending")}
@@ -156,11 +177,14 @@ function PullRequestRow({ session, pr, checks, canPrompt }: {
           <a className="link" href={href} target="_blank" rel="noreferrer">Open on {forgeName}</a>
         )}
       </div>
-      {(pr.baseRef || pr.headRef || pr.mergeability) && (
+      {(pr.baseRef || pr.headRef || pr.mergeability || queue) && (
         <dl className="review-request-facts">
           {pr.baseRef && <div><dt>Base</dt><dd>{pr.baseRef}</dd></div>}
           {pr.headRef && <div><dt>Head</dt><dd>{pr.headRef}</dd></div>}
           {pr.mergeability && <div><dt>Mergeability</dt><dd>{titleCaseLabel(pr.mergeability.replaceAll("_", " ").toLowerCase()).replace(/\bCi\b/g, "CI")}</dd></div>}
+          {queue && <div><dt>Merge Queue</dt><dd>{queue.detail}</dd></div>}
+          {queuePosition !== null && <div><dt>Queue Position</dt><dd>{queuePosition}</dd></div>}
+          {groupChecks && <div><dt>Merge Group Checks</dt><dd>{groupChecks === "passing" ? "Passing" : groupChecks === "failing" ? "Failing" : "Pending"}</dd></div>}
         </dl>
       )}
       {checks && (
@@ -187,6 +211,18 @@ function PullRequestRow({ session, pr, checks, canPrompt }: {
       )}
       {failing && canPrompt && promptRefusal !== null && (
         <p id={refusalId} className="review-pr-refusal">{promptRefusal}</p>
+      )}
+      {/* #604: gated by the control plane's readiness gate; re-read when checks or the queue move. */}
+      {/^open(ed)?$/i.test(pr.state) && (
+        <PullRequestMergeAction
+          session={session}
+          pr={pr}
+          refreshKey={[
+            checks?.passing ?? 0, checks?.pending ?? 0, checks?.failing ?? 0, JSON.stringify(pr.mergeQueue ?? null),
+            requiredFindingsOpen ?? "unknown", pr.mergeability ?? "", refreshGeneration ?? 0,
+          ].join("/")}
+          onMerged={onForgeChanged}
+        />
       )}
     </div>
   );

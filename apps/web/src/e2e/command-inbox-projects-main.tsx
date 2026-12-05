@@ -5,6 +5,7 @@ import {
   PROTOCOL_VERSION,
   buildConversationHandoff,
   inPlaceHandoffTurns,
+  launchModelChoice,
   removePendingRequest,
   type AccessScopeChangePreview,
   type AgentCapabilities,
@@ -19,7 +20,6 @@ import {
   type GitStatusInfo,
   type GitSummaryInfo,
   type InvokeSessionCommandRequest,
-  type PodView,
   type PromptImageInput,
   type ProjectLocationView,
   type ProjectView,
@@ -27,7 +27,6 @@ import {
   type ProviderLoginView,
   type ResourceOwner,
   type ResourceScope,
-  type RunView,
   type RunnerView,
   type SessionConfig,
   type SessionProviderAccountOption,
@@ -57,15 +56,13 @@ import {
 } from "../queued-edit-recovery.js";
 import { scopeAudienceContainedForIdentity } from "../access-scopes.js";
 import { api, ApiError, type ApiClient } from "../api.js";
+import { heldHandoff, heldQuestion } from "./question-classification-fixture.js";
 import { ApiProvider } from "../api-context.js";
 import { FeedbackProvider, useFeedback, type ToastOptions } from "../components/FeedbackProvider.js";
 import { CommandLineIcon, InfoIcon, PanelRightIcon } from "../components/Icons.js";
 import { InboxView } from "../components/InboxView.js";
 import { NewSessionDialog, type NewSessionPreset } from "../components/NewSessionDialog.js";
-import { PodDetail } from "../components/PodsView.js";
 import { ProjectsView } from "../components/ProjectsView.js";
-import { RunDetail } from "../components/RunsView.js";
-import type { WorkflowInstanceDetail } from "@wollipog/protocol";
 import { SessionDetail } from "../components/SessionDetail.js";
 import { ShellDock } from "../components/ShellDock.js";
 import { SessionTerminalsProvider } from "../session-terminals.js";
@@ -88,7 +85,7 @@ import { DIFF_SECTIONS_STATUS_FILES, diffSectionsDiff } from "./diff-sections-fi
 import { checkoutFindings, inMemoryReviewFindings } from "./review-findings-fixture.js";
 import { SIDE_CHAT_STATES, installSideChatFixture, type SideChatFixtureState } from "./side-chat-fixture.js";
 import { installInboxTriageFixture } from "./inbox-triage-fixture.js";
-import type { WorkflowArtifactView } from "@wollipog/protocol";
+import type { ArtifactView } from "@wollipog/protocol";
 
 const FIXTURE_QUERY = new URLSearchParams(window.location.search);
 const SESSION_SUMMARIES = FIXTURE_QUERY.get("sessionSummaries") === "1";
@@ -285,7 +282,6 @@ function session(id: string, title: string, projectId: string | null, workspaceI
     title,
     status: "idle",
     column: "review",
-    runId: null,
     useWorktree: false,
     worktreePath: null,
     archived: false,
@@ -333,6 +329,43 @@ function initialModel(): FixtureModel {
       session("session-no-project", "No Project Session", null, "loose-workspace"),
     ],
   };
+  if (SCENARIO === "former-comparison-member") {
+    initial.sessions[0]!.title = "Retry Audit";
+  }
+  if (SCENARIO === "closure-reports") {
+    initial.sessions = [session("session-alpha", "Review Campaign Delivery", "alpha", "alpha-workspace")];
+    const now = Date.now();
+    Object.assign(initial.sessions[0]!, { role: "orchestrator", status: "failed", createdAt: now - 600_000, updatedAt: now - 60_000, lastEventAt: now - 60_000 });
+  }
+  if (SCENARIO === "question-classification") {
+    const child = initial.sessions[0]!;
+    const handoff = FIXTURE_QUERY.has("handoff");
+    child.title = handoff ? "Rollout Documentation Campaign" : "Provider Configuration";
+    if (handoff) child.role = "orchestrator";
+    child.status = "input_required";
+    child.createdAt = child.updatedAt = child.lastEventAt = Date.now() - 120_000;
+    child.pendingApproval = handoff ? heldHandoff(FIXTURE_QUERY.has("handoffStress") ? 8 : 1) : heldQuestion();
+    initial.sessions = [child];
+  }
+  if (SCENARIO === "scope-decisions") {
+    const root = session("session-alpha", "Review Campaign Scope", "alpha", "alpha-workspace");
+    const now = Date.now();
+    Object.assign(root, { status: "input_required", role: "orchestrator", createdAt: now - 600_000, updatedAt: now - 60_000, lastEventAt: now - 60_000 });
+    root.pendingApproval = {
+      requestId: "scope-review", occurrenceId: "scope-review", kind: "workflow_decision", title: "Campaign Scope Approval",
+      scopeDecisionDetails: [
+        { occurrenceId: "workflow_merge_4481", category: "pr_merge", resource: "picoduck/wollipog#4481 at ce64f53", approval: "orchestrator", armed: true,
+          ...(FIXTURE_QUERY.has("settled") ? { settledOutcome: "consumed" as const } : {}) },
+        { occurrenceId: "workflow_publish_retry", category: "follow_up_issue_publication", resource: "picoduck/wollipog: Preserve Merge Approval History", approval: "pending", armed: false },
+      ],
+      options: [{ optionId: "approve", name: "Approve Scope", kind: "allow_once" }, { optionId: "deny", name: "Deny Scope", kind: "reject_once" }],
+      workflowDecision: { requestId: "scope-review", occurrenceId: "scope-review", sessionId: root.id, controllingSessionId: root.id,
+        category: "campaign_issue_scope", resourceKey: "scope", resourceDigest: "a".repeat(64), policyRevision: 4, authority: "human", status: "pending", createdAt: now - 60_000,
+        resourceSnapshot: { category: "campaign_issue_scope", repository: "picoduck/wollipog", expectedRevision: 3, before: [4540], additions: [4547], removals: [],
+          explanation: "Add the related approval history work.", affectedAssignments: [], activeChildren: [], affectedDecisions: ["workflow_merge_4481", "workflow_publish_retry"] } },
+    };
+    initial.sessions = [root];
+  }
   if (SCENARIO === "human-follow-up") {
     const base = Date.now() - 3000;
     const make = (id: string, title: string, status: SessionView["status"], at: number) => ({
@@ -354,6 +387,17 @@ function initialModel(): FixtureModel {
     initial.sessions = [work, quiet, review, input];
     initial.projects[0]!.unarchivedSessionCount = 4;
     initial.projects[0]!.totalSessionCount = 4;
+  }
+  if (SCENARIO === "runner-recovery") {
+    const root = session("session-recovery", "Orchestrator Recovery", "alpha", "alpha-workspace");
+    root.role = "orchestrator";
+    root.status = "input_required";
+    root.fullControlCampaignStatus = "waiting_human";
+    root.createdAt = root.updatedAt = root.lastEventAt = Date.now() - 60_000;
+    root.pendingApproval = { requestId: "runner-recovery:fixture", kind: "runner_recovery",
+      title: "Relaunch Orchestrator After Runner Restart",
+      options: [{ optionId: "relaunch", name: "Relaunch Orchestrator", kind: "allow_once" }] };
+    initial.sessions = [root];
   }
   if (SCENARIO === "campaign-complete") {
     // Three at-rest Orchestrator roots with the same unacknowledged result (#2940), shaped as the
@@ -422,6 +466,37 @@ function initialModel(): FixtureModel {
       });
       return value;
     });
+    initial.projects[0]!.unarchivedSessionCount = initial.sessions.length;
+    initial.projects[0]!.totalSessionCount = initial.sessions.length;
+  }
+  if (SCENARIO === "merge-queue") {
+    // #604: a queued pull request, one GitHub removed from the queue, and an ordinary open one.
+    const row = (id: string, number: number, mergeQueue?: unknown): Partial<SessionView> => ({
+      useWorktree: true,
+      worktreePath: `/repos/alpha/.agent-worktrees/${id}`,
+      worktrees: [{
+        id: `wt-${id}`, path: `/repos/alpha/.agent-worktrees/${id}`, branch: `fix/issue-${number}`, baseRef: "origin/main",
+        source: "created",
+        pullRequest: { url: `https://github.com/picoduck/wollipog/pull/${number}`, state: "open", provider: "github",
+          kind: "pull_request", ...(mergeQueue ? { mergeQueue } : {}) },
+      }] as SessionView["worktrees"],
+    });
+    const rows: Array<[string, string, Partial<SessionView>]> = [
+      ["session-queued", "Speed Up Checkout", row("queued", 4601, {
+        enabled: true, removal: null, entry: { state: "awaiting_checks", position: 2, enqueuedAt: 1_794_800_000_000, groupChecks: "pending" },
+      })],
+      ["session-removed", "Retry Flaky Uploads", row("removed", 4602, {
+        enabled: true, entry: null, removal: { reason: "failed_checks", removedAt: 1_794_800_000_000 },
+      })],
+      ["session-open", "Tidy Settings Copy", row("open", 4603)],
+    ];
+    // Idle for a while, as a queued pull request's session usually is: "25m ago", no activity strip.
+    const recent = Date.now() - 25 * 60_000;
+    initial.sessions = rows.map(([id, title, extra], index) => Object.assign(session(id, title, "alpha", "alpha-workspace"), {
+      status: "idle", updatedAt: recent - index, lastEventAt: recent - index,
+      attention: { version: 1, meaningfulAt: recent - index, humanActions: [], result: null, acknowledgedRevision: null },
+      ...extra,
+    }));
     initial.projects[0]!.unarchivedSessionCount = initial.sessions.length;
     initial.projects[0]!.totalSessionCount = initial.sessions.length;
   }
@@ -710,6 +785,7 @@ function initialModel(): FixtureModel {
       // A deliberate non-default tier that the destination model below does not advertise, so the
       // dialog must say so rather than substitute a default.
       serviceTier: FIXTURE_QUERY.has("inPlace") ? "priority" : "flex",
+      ...(FIXTURE_QUERY.has("managedLatest") ? { agentId: "claude", driver: "claude-code", serviceTier: undefined } : {}),
     });
   }
   if (SCENARIO === "edit-in-fork") {
@@ -1072,7 +1148,7 @@ const longGitBranch = "feature/session-alpha-with-a-deliberately-long-branch-nam
  * branch's work is all committed, and the counts agree with the empty list rather than reading
  * "2 of 0 files staged" (#2850).
  */
-const alphaDirty = (id: string) => id === "session-alpha" && (!REVIEW_READY || REVIEW_DIFF);
+const alphaDirty = (id: string) => SCENARIO !== "former-comparison-member" && id === "session-alpha" && (!REVIEW_READY || REVIEW_DIFF);
 const defaultGitStatus = (id: string): GitStatusInfo => ({
   branch: id === "session-no-project" ? "HEAD" : id === "session-alpha" ? longGitBranch : "main",
   files: id === "session-alpha" && REVIEW_DIFF ? DIFF_SECTIONS_STATUS_FILES : [],
@@ -1091,7 +1167,7 @@ const defaultGitStatus = (id: string): GitStatusInfo => ({
   modifiedCount: alphaDirty(id) ? 1 : 0,
   untrackedCount: alphaDirty(id) ? 1 : 0,
   conflictedCount: alphaDirty(id) ? 1 : 0,
-  operation: id === "session-alpha" ? "rebase" : null,
+  operation: id === "session-alpha" && SCENARIO !== "former-comparison-member" ? "rebase" : null,
   remoteRefsAt: Date.now() - 120_000,
   addedLines: alphaDirty(id) ? 9 : 0,
   deletedLines: alphaDirty(id) ? 3 : 0,
@@ -1520,6 +1596,18 @@ const runner: RunnerView = {
   ];
   if (logins.length > 0) runner.providerLogins = logins;
 }
+if (SCENARIO === "conversation-handoff" && FIXTURE_QUERY.has("managedLatest")) {
+  const codex = runner.agents[0]!;
+  codex.authStatus = "authenticated";
+  Object.assign(codex.capabilities!, {
+    modelSource: "live",
+    models: [
+      { id: "gpt-6.1-sol", displayName: "GPT-6.1 Sol", efforts: ["low"] },
+      { id: "gpt-6.2-sol", displayName: "GPT-6.2 Sol", efforts: ["high"] },
+    ],
+    effortLevels: ["low", "high"],
+  });
+}
 if (SCENARIO === "conversation-handoff") runner.agents.push({
   id: "claude", name: "Claude Code", command: "claude", args: [], env: {}, driver: "claude-code",
   authStatus: "authenticated", available: true,
@@ -1535,94 +1623,23 @@ if (SCENARIO === "conversation-handoff") runner.agents.push({
     supportsImages: true, supportsApprovals: true, slashCommands: [] },
 });
 
-/**
- * `?pod=members` (#2980): the pod has a lead, a worker and a reviewer on one machine and folder, and
- * Recent Merges holding a conflict and a merge. `&podTurns=running` runs automatic turns at turn 3 of
- * 12 with the worker up; `&podTurns=stopped` stopped them at the turn limit. Off by default, so the
- * other cases see the empty pod they always have.
- */
-const POD_FIXTURE = FIXTURE_QUERY.get("pod") === "members";
-const POD_TURNS = FIXTURE_QUERY.get("podTurns");
+// Sample session used to verify a link to a former member still opens the session.
+const formerPodMember: SessionView[] = FIXTURE_QUERY.get("pod") === "members" ? [{
+  ...session("pod-worker", "Worker: migrate call sites", "alpha", "alpha-workspace"),
+  agentId: "codex",
+  agentName: "Codex",
+  driver: "codex-app-server",
+  useWorktree: true,
+  worktreePath: "/worktrees/pod-worker",
+}] : [];
 
-function podMemberSession(id: string, title: string, agentName: string, driver: SessionView["driver"]): SessionView {
-  return {
-    ...session(id, title, "alpha", "alpha-workspace"),
-    agentId: agentName.toLowerCase().replaceAll(" ", "-"),
-    agentName,
-    driver,
-    useWorktree: true,
-    worktreePath: `/worktrees/${id}`,
-  };
-}
-
-const podMemberSessions: SessionView[] = POD_FIXTURE ? [
-  podMemberSession("pod-lead", "Lead: plan the call-site migration", "Claude Code", "claude-code"),
-  podMemberSession("pod-worker", "Worker: migrate call sites", "Codex", "codex-app-server"),
-  podMemberSession("pod-reviewer", "Reviewer: check the migrated sites", "Claude Code", "claude-code"),
-] : [];
-
-const podNow = Date.now();
-const activePod: PodView = {
-  id: "pod-active",
-  title: "Active Collaboration Pod",
-  objective: "Migrate the API client's call sites to the shared retry helper.",
-  status: "active",
-  members: podMemberSessions.map((member, index) => ({
-    sessionId: member.id,
-    joinedAt: 1,
-    role: (["lead", "worker", "reviewer"] as const)[index]!,
-    contextTokenBudget: null,
-    lastContextSeq: 0,
-  })),
-  ...(POD_FIXTURE ? {
-    orchestration: {
-      policy: { mode: POD_TURNS ? "round_robin" : "manual", contextTokenBudget: 8_192, summaryTokenBudget: 512, maxTurns: 12, maxRepeatedOutputs: 2 },
-      state: POD_TURNS === "running"
-        ? { status: "running", runId: "pod-run-1", turnsUsed: 3, currentSessionId: "pod-worker", startedAt: podNow - 300_000, updatedAt: podNow - 20_000 }
-        : POD_TURNS === "stopped"
-          ? { status: "stopped", runId: "pod-run-1", turnsUsed: 12, stopReason: "max_turns", updatedAt: podNow - 60_000 }
-          : { status: "idle", turnsUsed: 0, updatedAt: 1 },
-    },
-    reconciliations: [
-      {
-        reconciliationId: "merge-2", podId: "pod-active", sourceSessionId: "pod-worker", targetSessionId: "pod-lead", actorId: "local",
-        status: "conflicted", sourceHead: "4f9c2a7e1b3d5c6a", targetHead: "9b81d0c4e2f7a3b5", mergeBase: "1a2b3c4d5e6f7a8b",
-        conflictPaths: ["src/api/client.ts", "src/api/retry.ts"], createdAt: podNow - 180_000, completedAt: podNow - 175_000,
-      },
-      {
-        reconciliationId: "merge-1", podId: "pod-active", sourceSessionId: "pod-reviewer", targetSessionId: "pod-lead", actorId: "local",
-        status: "applied", sourceHead: "c0ffee1234567890", targetHead: "deadbeef12345678", mergeBase: "1a2b3c4d5e6f7a8b",
-        resultHead: "5eed5eed5eed5eed", createdAt: podNow - 3_600_000, completedAt: podNow - 3_590_000,
-      },
-    ],
-  } : {}),
-  createdAt: 1,
-  updatedAt: 1,
-};
-
-const activeRun: RunView = {
-  id: "run-active",
-  title: "Final QA Run",
-  prompt: "Verify the shared detail header remains unchanged.",
-  workspaceId: "alpha-workspace",
-  workspaceName: "Alpha",
-  createdAt: 1,
-  updatedAt: 1,
-  sessionIds: [],
-};
-
-/**
- * `?runArtifacts=1`: the run's artifacts (#2855), saved by the Alpha session's agent and by
- * Wollipog, with real bytes that match their checksums, two pages of them. The Browser tool of any
- * session lists the same ones. Off by default, so the other cases see the run and sessions they
- * always have.
- */
-const RUN_ARTIFACTS = FIXTURE_QUERY.get("runArtifacts") === "1";
+/** Session attachments with real bytes and checksums, enabled by the artifact panel tests. */
+const SESSION_ARTIFACTS = FIXTURE_QUERY.get("sessionArtifactsFixture") === "1";
 /** `&artifactPreview=loading` never answers a preview; `mismatch` answers with bytes that fail their checksum. */
-const RUN_ARTIFACT_PREVIEW = FIXTURE_QUERY.get("artifactPreview");
-const runArtifactText = new TextEncoder();
+const SESSION_ARTIFACT_PREVIEW = FIXTURE_QUERY.get("artifactPreview");
+const sessionArtifactText = new TextEncoder();
 
-function runArtifactScreenshot(): Promise<Uint8Array> {
+function sessionArtifactScreenshot(): Promise<Uint8Array> {
   const canvas = document.createElement("canvas");
   canvas.width = 1200;
   canvas.height = 760;
@@ -1641,40 +1658,40 @@ function runArtifactScreenshot(): Promise<Uint8Array> {
   }, "image/png"));
 }
 
-const RUN_ARTIFACT_SOURCES: ReadonlyArray<{
-  id: string; kind: WorkflowArtifactView["kind"]; name: string; mimeType: string; ageMinutes: number;
-  author: WorkflowArtifactView["createdBy"]; body: () => Promise<Uint8Array>;
+const SESSION_ARTIFACT_SOURCES: ReadonlyArray<{
+  id: string; kind: ArtifactView["kind"]; name: string; mimeType: string; ageMinutes: number;
+  author: ArtifactView["createdBy"]; body: () => Promise<Uint8Array>;
 }> = [
-  { id: "run-art-report", kind: "review_report", name: "Final QA report", mimeType: "text/markdown", ageMinutes: 6,
+  { id: "session-art-report", kind: "review_report", name: "Final QA report", mimeType: "text/markdown", ageMinutes: 6,
     author: { kind: "agent", id: "session-alpha" },
-    body: async () => runArtifactText.encode("# Final QA report\n\n## Summary\n\nAll 214 checks passed on the release candidate.\n\n- Checkout: passed\n- Settings: passed\n- Sign-in: passed after one retry\n") },
-  { id: "run-art-shot", kind: "screenshot", name: "Checkout at 1440px.png", mimeType: "image/png", ageMinutes: 9,
-    author: { kind: "agent", id: "session-alpha" }, body: runArtifactScreenshot },
-  { id: "run-art-log", kind: "test_log", name: "e2e shard 3 of 5.log", mimeType: "text/plain", ageMinutes: 14,
+    body: async () => sessionArtifactText.encode("# Final QA report\n\n## Summary\n\nAll 214 checks passed on the release candidate.\n\n- Checkout: passed\n- Settings: passed\n- Sign-in: passed after one retry\n") },
+  { id: "session-art-shot", kind: "screenshot", name: "Checkout at 1440px.png", mimeType: "image/png", ageMinutes: 9,
+    author: { kind: "agent", id: "session-alpha" }, body: sessionArtifactScreenshot },
+  { id: "session-art-log", kind: "test_log", name: "e2e shard 3 of 5.log", mimeType: "text/plain", ageMinutes: 14,
     author: { kind: "agent", id: "session-alpha" },
-    body: async () => runArtifactText.encode(Array.from({ length: 60 }, (_, index) => `12:04:${String(index).padStart(2, "0")} ✔ checkout.spec.ts › case ${index + 1} (${(index % 9) + 3}ms)`).join("\n")) },
-  { id: "run-art-html", kind: "html_preview", name: "Order summary preview for the redesigned checkout flow", mimeType: "text/html", ageMinutes: 20,
+    body: async () => sessionArtifactText.encode(Array.from({ length: 60 }, (_, index) => `12:04:${String(index).padStart(2, "0")} ✔ checkout.spec.ts › case ${index + 1} (${(index % 9) + 3}ms)`).join("\n")) },
+  { id: "session-art-html", kind: "html_preview", name: "Order summary preview for the redesigned checkout flow", mimeType: "text/html", ageMinutes: 20,
     author: { kind: "agent", id: "session-alpha" },
-    body: async () => runArtifactText.encode("<!doctype html><style>body{font:14px system-ui;margin:24px}h1{font-size:20px}</style><h1>Order Summary</h1><p>3 items · $42.00</p>") },
-  { id: "run-art-verdict", kind: "verdict", name: "Gate verdict", mimeType: "application/json", ageMinutes: 31,
+    body: async () => sessionArtifactText.encode("<!doctype html><style>body{font:14px system-ui;margin:24px}h1{font-size:20px}</style><h1>Order Summary</h1><p>3 items · $42.00</p>") },
+  { id: "session-art-verdict", kind: "verdict", name: "Gate verdict", mimeType: "application/json", ageMinutes: 31,
     author: { kind: "system", id: "control-plane" },
-    body: async () => runArtifactText.encode(JSON.stringify({ verdict: "pass", gate: "qa", blocking: 0, retried: ["sign-in"] })) },
+    body: async () => sessionArtifactText.encode(JSON.stringify({ verdict: "pass", gate: "qa", blocking: 0, retried: ["sign-in"] })) },
 ];
 
-let runArtifactsLoaded: Promise<Array<{ view: WorkflowArtifactView; bytes: Uint8Array }>> | null = null;
-function runArtifacts(): Promise<Array<{ view: WorkflowArtifactView; bytes: Uint8Array }>> {
-  runArtifactsLoaded ??= Promise.all(RUN_ARTIFACT_SOURCES.map(async (source) => {
+let sessionArtifactsFixtureLoaded: Promise<Array<{ view: ArtifactView; bytes: Uint8Array }>> | null = null;
+function sessionArtifactsFixture(): Promise<Array<{ view: ArtifactView; bytes: Uint8Array }>> {
+  sessionArtifactsFixtureLoaded ??= Promise.all(SESSION_ARTIFACT_SOURCES.map(async (source) => {
     const bytes = await source.body();
     const digest = await crypto.subtle.digest("SHA-256", bytes as BufferSource);
     const sha256 = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
-    const view: WorkflowArtifactView = {
-      artifactId: source.id, runId: activeRun.id, kind: source.kind, name: source.name, mimeType: source.mimeType,
+    const view: ArtifactView = {
+      artifactId: source.id, kind: source.kind, name: source.name, mimeType: source.mimeType,
       encoding: source.kind === "screenshot" ? "base64" : source.kind === "verdict" ? "json" : "utf8",
       sizeBytes: bytes.byteLength, sha256, createdBy: source.author, createdAt: Date.now() - source.ageMinutes * 60_000,
     };
     return { view, bytes };
   }));
-  return runArtifactsLoaded;
+  return sessionArtifactsFixtureLoaded;
 }
 
 /**
@@ -1692,24 +1709,11 @@ function rowColumnsReminder(): SessionReminderView {
   };
 }
 
-function prunedWorkflowFixture(): WorkflowInstanceDetail {
-  return {
-    instanceId: "workflow-pruned", workflowId: "workflow", workflowVersion: 1, runId: activeRun.id,
-    status: "succeeded", transitionCount: 3, createdBy: { kind: "system" }, createdAt: 1, updatedAt: 2, completedAt: 2,
-    eventHistoryPruned: { prunedAt: Date.UTC(2026, 9, 16), eventCount: 1_284, retentionDays: 90 },
-    nodeStates: [{ nodeId: "build", status: "succeeded", attemptCount: 1, outcome: "success", completedAt: 2 }],
-    definition: { workflowId: "workflow", version: 1, source: "custom", name: "Build and Review", maxTransitions: 20,
-      edges: [], createdBy: { kind: "system" }, createdAt: 1, nodes: [{ nodeId: "build", kind: "agent", role: "Builder",
-        agentId: "codex", inputs: [], outputs: [], retry: { maxAttempts: 1, backoffMs: 0 }, timeoutMs: 1_000 }] },
-    attempts: [], events: [],
-  };
-}
-
 function snapshot(): UiSnapshotMessage {
   return {
     type: "snapshot",
     capabilities: {
-      sessionSubscriptions: TARGETED_READER_STREAMS,
+      sessionSubscriptionsV2: TARGETED_READER_STREAMS,
       boundedDelivery: TARGETED_READER_STREAMS,
       paginatedSessionHistory: TARGETED_READER_STREAMS,
       projects: !LEGACY_WORKSPACES && SHELL_PROJECTS_MODE !== "unsupported",
@@ -1734,10 +1738,8 @@ function snapshot(): UiSnapshotMessage {
       lastError: null, createdAt: 1,
     }] : [],
     ...(LEGACY_WORKSPACES || SHELL_PROJECTS_MODE === "unsupported" ? {} : { projects: structuredClone(model.projects) }),
-    sessions: structuredClone([...model.sessions.filter((candidate) => !candidate.archived), ...podMemberSessions]),
+    sessions: structuredClone([...model.sessions.filter((candidate) => !candidate.archived), ...formerPodMember]),
     ...(ROW_COLUMNS ? { reminders: [rowColumnsReminder()] } : {}),
-    runs: [structuredClone(activeRun)],
-    pods: [structuredClone(activePod)],
   };
 }
 
@@ -1775,7 +1777,7 @@ class FixtureSocket implements UiSocket {
     if (message.type !== "session_subscriptions") return;
     this.sessionIds = new Set(message.sessionIds);
     this.push({ type: "session_subscriptions_applied", revision: message.revision,
-      sessionIds: message.sessionIds, podIds: message.podIds });
+      sessionIds: message.sessionIds });
   }
   close() {}
   push(message: ControlPlaneToUi): void {
@@ -1837,9 +1839,6 @@ const connection: UiConnectionRuntime = {
 
 const navigation: ViewNavigation = {
   current: () => {
-    const fixtureView = new URLSearchParams(window.location.search).get("view");
-    if (fixtureView === "pod") return { name: "pod", id: activePod.id };
-    if (fixtureView === "run") return { name: "run", id: activeRun.id };
     // `?fullShell=1&path=/skills` opens any destination in the real Shell.
     const fixturePath = new URLSearchParams(window.location.search).get("path");
     const view = (fixturePath ? viewFromPath(fixturePath) : null) ?? { name: "inbox" };
@@ -2479,6 +2478,31 @@ const listNoticeSkills = ["orchestrate-issues", "using-wollipog"].map((name) => 
 }));
 const client = {
   ...api,
+  ...(formerPodMember.length ? { governanceAudit: async () => ({ entries: [], hasMore: false }) } : {}),
+  ...(SCENARIO === "question-classification" ? {
+    campaignDecisions: async () => ({ canClassify: true, campaignSessionId: "session-alpha", decisions: [],
+      usage: { calls: 1, unpricedCalls: 0, inputTokens: 180, outputTokens: 20, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, costUsd: 0.001 } }),
+    classifyCampaignDecision: async (_id: string, _screen: string, classification: "decline" | "orchestrator") => {
+      const child = model.sessions[0]!;
+      if (classification === "decline") child.pendingApproval = null;
+      else {
+        const decision = child.pendingApproval!.workflowDecision!;
+        decision.authority = "orchestrator";
+        decision.authorityEvaluation = { ...decision.authorityEvaluation!, owner: "orchestrator", reason: "authorized_operation" };
+      }
+      pushSession(child);
+      return { sessionId: child.id, surface: "implementation_question" as const, requestId: "question-configuration", classification };
+    },
+    answerQuestion: async (id: string, body: Parameters<typeof api.answerQuestion>[1]) => {
+      const root = model.sessions[0]!;
+      if (!FIXTURE_QUERY.has("handoff") || id !== root.id || body.action !== "dismiss" ||
+          body.occurrenceId !== root.pendingApproval?.occurrenceId) throw new Error("Unexpected fixture answer");
+      root.pendingApproval = null;
+      root.status = "idle";
+      pushSession(root);
+      return { ...root };
+    },
+  } : {}),
   // This synthetic Shell models an older server and must never query a real host.
   // Guided HTTPS setup has its own suite backed by a disposable control plane.
   remoteAccess: async () => { throw new ApiError("Remote access is not supported by this fixture.", 404); },
@@ -2559,10 +2583,12 @@ const client = {
       }])),
       nextCursor: null,
       hasMore: false,
+      totalCount: sessions.length,
       facets: {
         projects: [...new Set(sessions.map((value) => projectName(value.projectId)))],
         locations: [...new Set(sessions.map((value) => value.workspaceName ?? ""))],
         agents: [...new Set(sessions.map((value) => value.agentName ?? value.agentId))],
+        types: {},
       },
     });
   },
@@ -2614,16 +2640,16 @@ const client = {
     teams: structuredClone(identityTeams),
   }),
   artifactExport: async (artifactId: string) => {
-    const runArtifact = artifactId.startsWith("run-art-")
-      ? (await runArtifacts()).find((candidate) => candidate.view.artifactId === artifactId)
+    const sessionArtifact = artifactId.startsWith("session-art-")
+      ? (await sessionArtifactsFixture()).find((candidate) => candidate.view.artifactId === artifactId)
       : undefined;
-    if (runArtifact && RUN_ARTIFACT_PREVIEW === "loading") return new Promise<Blob>(() => undefined);
-    if (runArtifact) {
+    if (sessionArtifact && SESSION_ARTIFACT_PREVIEW === "loading") return new Promise<Blob>(() => undefined);
+    if (sessionArtifact) {
       // The same length and type, one byte different: only the checksum can tell.
-      const bytes = RUN_ARTIFACT_PREVIEW === "mismatch"
-        ? runArtifact.bytes.map((byte, index) => (index === 0 ? byte ^ 1 : byte))
-        : runArtifact.bytes;
-      return new Blob([bytes as BlobPart], { type: runArtifact.view.mimeType });
+      const bytes = SESSION_ARTIFACT_PREVIEW === "mismatch"
+        ? sessionArtifact.bytes.map((byte, index) => (index === 0 ? byte ^ 1 : byte))
+        : sessionArtifact.bytes;
+      return new Blob([bytes as BlobPart], { type: sessionArtifact.view.mimeType });
     }
     const encoded = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
     const binary = atob(encoded);
@@ -2644,8 +2670,6 @@ const client = {
     if (!fixture) throw new Error("not a git repository");
     return { summary: structuredClone(fixture.summary) };
   },
-  workflowInstances: async () => [],
-  workflowDefinitions: async () => [],
   projectLocationWorktreeSetup: async (_projectId: string, locationId: string) => ({
     locationId,
     status: { status: "valid" as const, hash: "a".repeat(64) },
@@ -2676,14 +2700,9 @@ const client = {
       status: "available" as const,
     },
   }),
-  runWorkflowArtifacts: async (_runId: string, cursor?: string) => {
-    if (!RUN_ARTIFACTS) return { artifacts: [], nextCursor: undefined };
-    const views = (await runArtifacts()).map((candidate) => candidate.view);
-    return cursor ? { artifacts: views.slice(4) } : { artifacts: views.slice(0, 4), nextCursor: "run-artifacts-2" };
-  },
-  ...(RUN_ARTIFACTS ? {
-    sessionWorkflowArtifacts: async (sessionId: string) => ({
-      artifacts: (await runArtifacts()).map((candidate) => ({ ...candidate.view, sessionId })),
+  ...(SESSION_ARTIFACTS ? {
+    sessionArtifacts: async (sessionId: string) => ({
+      artifacts: (await sessionArtifactsFixture()).map((candidate) => ({ ...candidate.view, sessionId })),
     }),
   } : {}),
   createSession: async (request: CreateSessionRequest) => {
@@ -2882,8 +2901,10 @@ const client = {
     const point = source.worktreePath ? undefined
       : inPlaceHandoffTurns(history, { status: source.status, throughSeq: history.at(-1)?.seq ?? 0 }).turns.find((point) => point.turn === turn);
     if (!source.worktreePath && !point?.eventSeq) throw new Error(point?.reason ?? "This turn didn't finish, so it can't be handed off yet.");
-    const handoffDraft = buildConversationHandoff(history, point?.eventSeq ?? 3, agent, config, { inPlace: !source.worktreePath });
-    const child = { ...source, id: "handoff-child", agentId, driver: agent.driver!, title: "Checkpoint Handoff", ...config,
+    const concrete = launchModelChoice(agent.driver, agent.capabilities, config.model);
+    const pinnedConfig = concrete ? { ...config, model: concrete.id } : config;
+    const handoffDraft = buildConversationHandoff(history, point?.eventSeq ?? 3, agent, pinnedConfig, { inPlace: !source.worktreePath });
+    const child = { ...source, id: "handoff-child", agentId, driver: agent.driver!, title: "Checkpoint Handoff", ...pinnedConfig,
       useWorktree: true, worktreePath: "/repos/alpha/handoff-child", status: "idle" as const };
     model.sessions.push(child);
     sessionEvents.set(child.id, [{ id: 1, sessionId: child.id, seq: 1, ts: 4, payload: { kind: "conversation_forked", sourceSessionId: id, turn,
@@ -3262,7 +3283,6 @@ const client = {
       cacheComplete: !(SCENARIO === "conversation-handoff" && FIXTURE_QUERY.has("partialTail")),
     };
   },
-  podContext: async () => ({ entries: [] }),
   archiveProjectSessions: async (projectId: string) => {
     const owningProject = model.projects.find((candidate) => candidate.id === projectId);
     if (!owningProject) throw new Error("project not found");
@@ -3571,11 +3591,6 @@ const client = {
       return { locationId, status: structuredClone(LOCATION_SETUP[locationId]!), path: ".wollipog.json" as const, detected: ["pnpm"] };
     },
     dismissWorktreeSetupNotice: async () => undefined,
-  } : {}),
-  // Keep this scenario's complete read responses together, independent of the default run mocks.
-  ...(FIXTURE_QUERY.get("workflowPruned") === "1" ? {
-    workflowInstances: async () => [prunedWorkflowFixture()],
-    workflowInstance: async () => prunedWorkflowFixture(),
   } : {}),
 } as ApiClient;
 
@@ -4278,8 +4293,6 @@ function FixtureSurface() {
       </>
     );
   }
-  if (view.name === "pod") return <PodDetail podId={view.id} />;
-  if (view.name === "run") return <RunDetail runId={view.id} />;
   if (view.name !== "inbox" && view.name !== "session") return <div>Fixture View: {view.name}</div>;
   return (
     <>

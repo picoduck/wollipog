@@ -124,8 +124,10 @@ the callback must be idempotent per occurrence ID: return the request it already
 creating a second one. Nothing ever falls back to text parsing.
 
 Only `outcome: "verdict"` may be acted on, and only to narrow or confirm. No verdict can raise a
-ceiling, change a repository or grant an operation; callers enforce that before acting, for example
-with `narrowToProposal`. Write a repository floor as "a repository in the campaign's boundary" so it
+ceiling, change a repository or grant an operation; callers enforce that before acting. `SessionsService.proposeOrchestratorScope` keeps the
+submitted additions and deterministic floors; `scopeProposalCheck` only confirms or refuses
+that proposal. Campaign relatedness and closure checks in `campaign-decision-checks.ts` likewise
+return a status, never replacement authority. Write a repository floor as "a repository in the campaign's boundary" so it
 holds for single- and multi-repository boundaries.
 
 ## Typed Questions (#4283)
@@ -192,7 +194,8 @@ one excludes a request that only names its subject as part of a design or the co
 **No Credential Handed Over** (`hands_over_credential`), **No Sign-In Performed**
 (`performs_sign_in`) and **No Access Granted** (`grants_access`). The server derives:
 
-- `ask` from a confident yes to any of them, which declines the request;
+- `ask` from a confident yes to any of them: typed implementation questions wait for owner
+  classification (#4542), while other request surfaces retain their refusal;
 - `discusses` from a confident no to all three, which leaves it to the Orchestrator;
 - `uncertain` from anything else, including a yes below the threshold, which holds the request for
   the owner to classify.
@@ -239,10 +242,20 @@ besides `scope_grant` that reads the owner's message (the boundary objective). S
 ## First-Message Intent (#4104)
 
 No verb list decides what a first message asks for. The `DIRECTIVE`, `BACKGROUND` and `NEGATION`
-classification (#3920) is removed. Under Full Control, the scope grant above is the only source of
-scope and context references. `issueReferenceSpans` remains only as the exact-reference fast path
+classification (#3920) is removed. Under Full Control, structured proposal admission checks scope
+and context references. `issueReferenceSpans` remains only as the exact-reference fast path
 and the reference bounds; the digit-string floor is `writtenAsDigits` in `scope-grant.ts`. The #3920
-and #4061 regression cases run through `scopeGrantCandidates` in `scope-grant.test.ts`.
+and #4061 regression cases run through structured proposal admission and the typed `scope_check`
+in `full-control-launch-route.test.ts`; `scope-grant.test.ts` retains the live spelling and
+repository floors. In an initial Full Control proposal, members of a literal issue range of at most
+100 issues are normalized to owner-named, regardless of their proposed origin, and spend no choice
+slots. Both endpoints must be written together (`#10–#14`, em dash, hyphen, `..`, "to", "thru",
+or `issues 10 through 14`);
+a bare last endpoint inherits the first endpoint's repository. Range spelling never proves intent:
+every proposed range member goes through the existing per-issue constraint check, or one owner
+approval on uncertainty/failure. Withheld and context-only members are refused by that check.
+Invented or foreign numbers, missing endpoints, oversized ranges, explicit Maximum Issues and
+Human Required label floors retain their refusals. The #4061 regression admits the epic and units.
 
 ### Custom Epic Seed (`issue_scope_seed`, #4104)
 
@@ -332,9 +345,13 @@ anything checkable is asked the `scope_check` kind's typed questions (#4283) in 
   operations and the overall rationale), `issues` (each issue's number, title, state, labels and a
   body excerpt that shrinks to fit) and `campaign` (repository, operations, issues in scope and any
   admitted count, constraints and withheld operations).
-- **Questions** (`SCOPE_CHECK_TYPED`, threshold 0.8): `count_consistent`; `named_asked_for`, one per
-  owner-named issue; `constraint_met`, one per chosen issue and stated constraint, so a refusal names
-  both; `constraints_complete`; `nothing_omitted`; `operations_respected`. Each is a choice with a
+- **Questions** (`SCOPE_CHECK_TYPED`, threshold 0.8): `count_consistent` is omitted for an initial
+  proposal that exactly matches the named references in the complete first message, leaves the count
+  unset, and has no count markers outside those references. The other questions still apply,
+  including the completeness check for qualitative limits. `named_asked_for` is asked once per
+  owner-named issue. `constraint_met` is asked once per chosen issue and stated constraint, so a refusal names
+  both; `constraints_complete`; `nothing_omitted`, which also rejects extra chosen issues when the
+  owner requests only specific issues in the initial scope; and `operations_respected`. Each is a choice with a
   `cannot_tell` answer that never admits or refuses. None asks about priority, importance, impact or
   effort. Too many questions for one call is never checked in part: the proposal is the owner's.
 - **Verdicts.** The server derives `admit`, `refuse` (naming the deciding question and item) or

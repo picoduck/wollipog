@@ -239,8 +239,10 @@ const subscription: SubscriptionUsageResponse = {
       buckets: [
         { id: "five_hour", label: "Five-Hour Window", usedPercent: 83, remainingPercent: 17,
           resetsAt: SUBSCRIPTION_NOW + 2 * 3_600_000 + 41 * 60_000, status: "warning" },
+        // Claude's pace warning: 46% of the week used one day in, with plenty still left. At that
+        // rate it runs out in about 28 hours, long before it resets (On Pace to Run Out).
         { id: "seven_day", label: "Weekly — All Models", usedPercent: 46, remainingPercent: 54,
-          resetsAt: SUBSCRIPTION_NOW + 4 * DAY, status: "available" },
+          windowDurationMinutes: 10_080, resetsAt: SUBSCRIPTION_NOW + 6 * DAY, status: "warning" },
         { id: "seven_day_overage_included", label: "Weekly — Extra Usage", usedPercent: 12,
           remainingPercent: 88, resetsAt: SUBSCRIPTION_NOW + 4 * DAY, status: "available" },
       ],
@@ -256,7 +258,8 @@ const subscription: SubscriptionUsageResponse = {
       buckets: [
         { id: "five_hour", label: "Five-Hour Window",
           resetsAt: SUBSCRIPTION_NOW + 3 * 3_600_000 + 12 * 60_000, status: "available" },
-        // A status-only `allowed_warning` event: no utilization, but the provider still warned.
+        // A status-only `allowed_warning` event: no utilization, but the provider still warned
+        // (Usage Warning, since it cannot say whether it is about the limit or the pace).
         { id: "seven_day", label: "Weekly — All Models",
           resetsAt: SUBSCRIPTION_NOW + 5 * DAY, status: "warning" },
       ],
@@ -291,6 +294,44 @@ const subscription: SubscriptionUsageResponse = {
 if (params.get("claudeRefreshable") === "1") {
   subscription.sources = subscription.sources.map((source) =>
     source.providerAccountId === "claude-work" ? { ...source, refreshable: true } : source);
+}
+if (params.get("antigravityLayout") === "1") {
+  subscription.sources = [
+    {
+      runnerId: "r-build-box",
+      runnerName: "build-box",
+      runnerStatus: "online",
+      provider: "antigravity",
+      freshness: "stale",
+      plan: "google_ai_ultra",
+      fetchedAt: SUBSCRIPTION_NOW - 20 * 60_000,
+      sourceId: "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+      agentId: "google-antigravity",
+      agentName: "Google Antigravity",
+      state: "available",
+      accountLabel: "antigravity@example.com",
+      refreshable: true,
+      buckets: [
+        { id: "gemini:five_hour", label: "Gemini Models — Five-Hour Window", usedPercent: 0, remainingPercent: 100, status: "available" },
+      ],
+      credits: { hasCredits: false, balance: "0" },
+    },
+    {
+      runnerId: "r-long-box",
+      runnerName: "averylongunbrokenmachinenamewithoutspacesorhyphens0123456789",
+      runnerStatus: "online",
+      provider: "antigravity",
+      freshness: "stale",
+      fetchedAt: SUBSCRIPTION_NOW - 20 * 60_000,
+      sourceId: "b2c3d4e5f60718293a4b5c6d7e8f90a1",
+      agentId: "google-antigravity",
+      agentName: "Google Antigravity",
+      state: "unavailable",
+      refreshable: true,
+      detail: "No allowance windows were reported.",
+      buckets: [],
+    },
+  ];
 }
 if (params.get("sharedSubscription") === "1") {
   const shared = { provider: "claude" as const, agentId: "claude", agentName: "Claude Code", plan: "max",
@@ -442,7 +483,7 @@ class FixtureSocket implements UiSocket {
       // After the drop, every reconnect attempt stays unanswered.
       if (dropped || !this.onopen) return;
       this.onopen();
-      const snapshot = { type: "snapshot", runners, boxes: [], sessions: [], runs: [], pods: [] } as unknown as UiSnapshotMessage;
+      const snapshot = { type: "snapshot", runners, boxes: [], sessions: [] } as unknown as UiSnapshotMessage;
       this.onmessage?.({ data: JSON.stringify(snapshot) });
       if (dropConnection) {
         window.setTimeout(() => {

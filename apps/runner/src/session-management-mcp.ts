@@ -1,14 +1,17 @@
-import { PROVIDER_ACCOUNT_CHOICE_REQUIRED, PROVIDER_ACCOUNT_MODEL_UNKNOWN_SENTENCE, PROVIDER_ACCOUNT_SKIP_TEXT } from "@wollipog/protocol";
+import { PROVIDER_ACCOUNT_CHOICE_REQUIRED, PROVIDER_ACCOUNT_MODEL_UNKNOWN_SENTENCE, PROVIDER_ACCOUNT_SKIP_TEXT, providerCommandHomeWriteSeparationReport } from "@wollipog/protocol";
 import { RETIRED_REVIEW_TOOL_NAMES, REVIEW_JOBS_RETIRED_REASON } from "@wollipog/protocol";
 import { normalizeWorkflowDecisionOwnerRule, WORKFLOW_DECISION_OWNER_RULE_QUOTE_MAX_CHARS, WORKFLOW_DECISION_OWNER_RULE_SOURCE_MAX_CHARS } from "@wollipog/protocol";
 import { sessionCredentialRefusal } from "./session-credential-error.js";
+import { AgentControlRelayNotSentError } from "./agent-control-relay.js";
 /** Shared session-management tools for the session-scoped CLI and MCP server. */
 
 import { createHash, randomUUID } from "node:crypto";
 import { basename } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import {
+  CAMPAIGN_FORGE_OPERATIONS,
   campaignRepositoryLocation,
+  parseCampaignForge,
   DELEGATED_IMAGE_REVIEW_BRIEF_MAX_CHARS,
   DELEGATED_IMAGE_REVIEW_DEFECT_MAX_CHARS,
   DELEGATED_IMAGE_REVIEW_MAX_DEFECTS,
@@ -22,11 +25,13 @@ import {
   MAX_SESSION_WORKTREE_REF_DELETIONS,
   pendingRequests,
   SESSION_WORKTREE_CREATE_CLIENT_TIMEOUT_MS,
+  TEMPORARY_BRANCH_CREATION_RPC_TIMEOUT_MS,
   WOLLIPOG_AGENT_ACTOR_SESSION_HEADER,
   WORKFLOW_DECISION_CHILD_MESSAGE_MAX_CHARS,
   WORKFLOW_QUESTION_ANSWER_MAX_CHARS,
   OWNER_DECISION_LIMITS,
   SESSION_WAIT_PROGRESS_REPORT_MS,
+  type RunnerCapacityBlocker,
   type SessionWaitKind,
   type SessionWaitReport,
   type SessionWaitReportTarget,
@@ -131,7 +136,7 @@ export interface McpDeps {
   gh?: GhRunner;
   /** Read-only `glab` for a GitLab `wait_pull_request` (#3602); defaults to this process's own login. */
   glab?: GlabRunner;
-  /** `wait_pull_request`'s read grace when a caller already spent part of it (CLI repository discovery). */
+  /** Read grace for the GitLab merge-request waiter. */
   pullRequestReadGraceMs?: number;
 }
 
@@ -239,7 +244,13 @@ async function cpFetch(
   path: string,
   body?: unknown,
   timeoutMs = deps.requestTimeoutMs ?? CP_TIMEOUT_MS,
-): Promise<{ ok: true; data: Json } | { ok: false; message: string; status?: number }> {
+): Promise<{ ok: true; data: Json } | {
+  ok: false;
+  message: string;
+  status?: number;
+  data?: Json;
+  notSent?: true;
+}> {
   const headers: Record<string, string> = {};
   if (body !== undefined) headers["content-type"] = "application/json";
   if (deps.token) headers["authorization"] = `Bearer ${deps.token}`;
@@ -257,6 +268,10 @@ async function cpFetch(
       signal: deps.signal ? AbortSignal.any([deps.signal, timeoutSignal]) : timeoutSignal,
     });
   } catch (err) {
+    if (err instanceof AgentControlRelayNotSentError) {
+      const message = deps.signal?.aborted ? "request cancelled" : `control plane request failed: ${err.message}`;
+      return { ok: false, message, notSent: true };
+    }
     if (deps.signal?.aborted) return { ok: false, message: method === "GET"
       ? "request cancelled"
       : "request cancelled; the control plane may already have applied it — inspect current state before retrying" };
@@ -280,7 +295,7 @@ async function cpFetch(
       detail = sessionCredentialRefusal(detail);
     }
     detail += providerAccountChoiceSuffix(data);
-    return { ok: false, message: `HTTP ${res.status}: ${detail}`, status: res.status };
+    return { ok: false, message: `HTTP ${res.status}: ${detail}`, status: res.status, data };
   }
   return { ok: true, data };
 }
@@ -294,13 +309,13 @@ function providerAccountChoiceSuffix(data: Json): string {
   const retryAt = typeof selection.retryAt === "number" ? ` retryAt=${new Date(selection.retryAt).toISOString()}` : "";
   return ` [${PROVIDER_ACCOUNT_CHOICE_REQUIRED} refusal=${String(selection.refusal)} actions=${actions}${retryAt}] ` +
     "choose_account: read get_provider_account_selection (wollipog session accounts) and pass an accountRef whose canName is true " +
-    "as create_session providerAccountId (wollipog session create --provider-account), create_run providerAccountIds or create_workflow_run providerAccountBindings.";
+    "as create_session providerAccountId (wollipog session create --provider-account).";
 }
 
 /** A control plane below v337 can't read an account reference. Sending one would be refused as an
  * unknown account at best, so say what actually stands in the way. */
-async function providerAccountChoiceCompatibilityError(deps: McpDeps, capability: "providerAccountAgentChoice" | "memberProviderAccountChoice" = "providerAccountAgentChoice"): Promise<ToolResult | null> {
-  const required = RUNNER_CAPABILITY_MIN_PROTOCOL[capability];
+async function providerAccountChoiceCompatibilityError(deps: McpDeps): Promise<ToolResult | null> {
+  const required = RUNNER_CAPABILITY_MIN_PROTOCOL.providerAccountAgentChoice;
   let actual = deps.controlPlaneProtocolVersion;
   if (!Number.isInteger(actual)) {
     const result = await cpFetch(deps, "GET", "/api/compatibility");
@@ -498,7 +513,7 @@ async function pullRequestWatchCompatibilityError(deps: McpDeps): Promise<ToolRe
     if (!compatibility.ok) return errorResult(wollipogSupportUnverified("merge-queue watches", compatibility.message));
     actual = compatibility.data?.protocolVersion;
   }
-  const required = RUNNER_CAPABILITY_MIN_PROTOCOL.pullRequestWatch;
+  const required = RUNNER_CAPABILITY_MIN_PROTOCOL.pullRequestWatchProgress;
   return Number.isInteger(actual) && actual! >= required ? null
     : controlPlaneUpdateRequired(needsNewerWollipog("Merge-queue watches need"), required, actual);
 }
@@ -509,6 +524,13 @@ async function issueClosureCompatibilityError(deps: McpDeps, repository?: unknow
     const compatibility = await cpFetch(deps, "GET", "/api/compatibility");
     if (!compatibility.ok) return errorResult("Issue closure compatibility could not be verified");
     actual = compatibility.data?.protocolVersion;
+  }
+  if (!deps.orchestrator) {
+    const standalone = RUNNER_CAPABILITY_MIN_PROTOCOL.standaloneOwnerDecisions;
+    return Number.isInteger(actual) && actual! >= standalone
+      ? null
+      : controlPlaneUpdateRequired(needsNewerWollipog("Standalone issue closure needs",
+        "Update Wollipog; nothing was inspected or requested."), standalone, actual);
   }
   const required = RUNNER_CAPABILITY_MIN_PROTOCOL.orchestratorIssueClosure;
   if (!Number.isInteger(actual) || actual! < required) return controlPlaneUpdateRequired(needsNewerWollipog("Human-approved issue closure needs"), required, actual);
@@ -740,8 +762,9 @@ async function sessionArtifactFileAttachCompatibilityError(deps: McpDeps, video 
     : controlPlaneUpdateRequired(needsNewerWollipog("Attaching a file needs", "Update Wollipog, then attach again."), required, actual);
 }
 
-async function workflowDecisionReconciliationCompatibilityError(deps: McpDeps): Promise<ToolResult | null> {
-  const required = RUNNER_CAPABILITY_MIN_PROTOCOL.workflowDecisionActionReconciliation;
+async function workflowDecisionReconciliationCompatibilityError(deps: McpDeps, externalMerge: boolean): Promise<ToolResult | null> {
+  const required = externalMerge ? RUNNER_CAPABILITY_MIN_PROTOCOL.workflowDecisionExternalMergeReconciliation
+    : RUNNER_CAPABILITY_MIN_PROTOCOL.workflowDecisionActionReconciliation;
   let actual = deps.controlPlaneProtocolVersion;
   if (!Number.isInteger(actual)) {
     const result = await cpFetch(deps, "GET", "/api/compatibility");
@@ -772,6 +795,21 @@ async function workflowDecisionWithdrawalCompatibilityError(deps: McpDeps): Prom
     ? null
     : controlPlaneUpdateRequired(needsNewerWollipog("Workflow decision withdrawal needs",
       "Update Wollipog; nothing was withdrawn."), required, actual);
+}
+async function workflowDecisionRetirementCompatibilityError(deps: McpDeps): Promise<ToolResult | null> {
+  const required = RUNNER_CAPABILITY_MIN_PROTOCOL.workflowDecisionRetirement;
+  let actual = deps.controlPlaneProtocolVersion;
+  if (!Number.isInteger(actual)) {
+    const result = await cpFetch(deps, "GET", "/api/compatibility");
+    if (!result.ok) {
+      return controlPlaneUpdateRequired(wollipogSupportUnverified("workflow decision retirement", result.message), required);
+    }
+    actual = result.data?.protocolVersion;
+  }
+  return Number.isInteger(actual) && actual! >= required
+    ? null
+    : controlPlaneUpdateRequired(needsNewerWollipog("Workflow decision retirement needs",
+      "Update Wollipog; nothing was retired."), required, actual);
 }
 
 /** A Wollipog-performed forge action reads GitHub, may push, and re-reads closures first (#4067). */
@@ -815,10 +853,17 @@ function forgeActionSummary(decision: unknown): string {
     case "enqueued": return `${name}: Wollipog enqueued the approved head. Park on the pull request until it merges.`;
     case "already_queued": return `${name}: the approved head was already in the merge queue. Park on the pull request until it merges.`;
     case "already_merged": return `${name}: the approved head was already merged.`;
+    case "rerun_requested": return `${name}: GitHub accepted the approved CI rerun. Check the new attempt in GitHub Actions.`;
+    case "release_tagged": return `${name}: GitHub created the approved release tag.`;
+    case "release_published": return `${name}: GitHub published the approved draft release.`;
     case "published":
     case "already_published": return `${name}: a Location of ${view?.resourceSnapshot?.repository ?? "the repository"} on runner ${action.performedByRunnerId ?? "(unknown)"} ` +
       `${action.outcome === "published" ? "created" : "had already created"} issue #${action.publishedIssue ?? "(unknown)"} with that runner's login. Read it back and record it on the recommendation.`;
-    case "uncertain": return action.kind === "pr_merge_enqueue"
+    case "uncertain": return action.kind === "ci_rerun"
+      ? `${name}: the CI rerun may have been requested. Inspect the GitHub Actions run before proceeding. This write cannot be replayed.`
+      : action.kind === "release_tag" || action.kind === "release_publish"
+      ? `${name}: the release write may have taken effect. Inspect GitHub before proceeding. This write cannot be replayed.`
+      : action.kind === "pr_merge_enqueue"
       ? `${name}: the enqueue may have run. Do not replay it; reconcile_workflow_decision once the pull request reads MERGED, or report it to your Orchestrator.`
       : action.kind === "issue_publication"
         ? `${name}: the issue may have been created. Do not create it yourself. Call execute_workflow_decision again, which only looks for it and never creates a second one; if it stays uncertain, report it to your Orchestrator.`
@@ -831,7 +876,7 @@ function forgeActionSummary(decision: unknown): string {
 
 /** The operations a scope proposal may withhold (#4282): a Full Control boundary's own. */
 const CAMPAIGN_SCOPE_PROPOSAL_OPERATIONS = ["implementation_question", "pr_merge", "merged_branch_deletion", "follow_up_issue_publication",
-  "ui_evidence_approval", "issue_closure", "campaign_issue_scope", "question", "tool_approval", "policy_ask"] as const;
+  "ui_evidence_approval", "issue_closure", "campaign_issue_scope", "ci_rerun", "question", "tool_approval", "policy_ask"] as const;
 
 /** Whether the control plane reports at least `required`; an unreadable version counts as no. */
 async function controlPlaneSupports(deps: McpDeps, required: number): Promise<boolean> {
@@ -845,10 +890,16 @@ async function controlPlaneSupports(deps: McpDeps, required: number): Promise<bo
 
 /** A pre-v281 control plane has no owner-decision routes (#4064). Refuse by name: nothing reached
  * the owner, and the decision keeps the owner it had. A pre-v303 control plane would ignore an Owner
- * Question's `kind` (#4270) and ask it as an approval, so a question needs v303. */
-async function ownerDecisionCompatibilityError(deps: McpDeps, question = false): Promise<ToolResult | null> {
-  const required = question ? RUNNER_CAPABILITY_MIN_PROTOCOL.ownerQuestions : RUNNER_CAPABILITY_MIN_PROTOCOL.ownerDecisions;
-  const noun = question ? "owner questions" : "owner decisions";
+ * Question's `kind` (#4270) and ask it as an approval, so a question needs v303. A standalone
+ * session's owner decision or question needs v412 (#4894). */
+async function ownerDecisionCompatibilityError(deps: McpDeps, question = false, allowStandalone = false): Promise<ToolResult | null> {
+  const standalone = allowStandalone && !deps.orchestrator;
+  const required = standalone
+    ? RUNNER_CAPABILITY_MIN_PROTOCOL.standaloneOwnerDecisions
+    : question ? RUNNER_CAPABILITY_MIN_PROTOCOL.ownerQuestions : RUNNER_CAPABILITY_MIN_PROTOCOL.ownerDecisions;
+  const noun = standalone
+    ? (question ? "standalone owner questions" : "standalone owner decisions")
+    : (question ? "owner questions" : "owner decisions");
   let actual = deps.controlPlaneProtocolVersion;
   if (!Number.isInteger(actual)) {
     const result = await cpFetch(deps, "GET", "/api/compatibility");
@@ -857,10 +908,45 @@ async function ownerDecisionCompatibilityError(deps: McpDeps, question = false):
     }
     actual = result.data?.protocolVersion;
   }
-  return Number.isInteger(actual) && actual! >= required
-    ? null
-    : controlPlaneUpdateRequired(needsNewerWollipog(question ? "Owner questions need" : "Owner decisions need",
+  if (!Number.isInteger(actual) || actual! < required) {
+    return controlPlaneUpdateRequired(needsNewerWollipog(
+      standalone
+        ? (question ? "Standalone owner questions need" : "Standalone owner decisions need")
+        : (question ? "Owner questions need" : "Owner decisions need"),
       "Update Wollipog; nothing reached the owner."), required, actual);
+  }
+  if (allowStandalone && deps.orchestrator && deps.selfSessionId &&
+      actual! < RUNNER_CAPABILITY_MIN_PROTOCOL.standaloneOwnerDecisions) {
+    const self = await cpFetch(deps, "GET", `/api/sessions/${encodeURIComponent(deps.selfSessionId)}`);
+    if (!self.ok) {
+      return controlPlaneUpdateRequired(
+        wollipogSupportUnverified(
+          question ? "owner questions" : "owner decisions",
+          self.message,
+        ),
+        RUNNER_CAPABILITY_MIN_PROTOCOL.standaloneOwnerDecisions,
+        actual,
+      );
+    }
+    const session = self.data?.session ?? self.data;
+    const mode = session?.orchestratorPolicy?.control?.mode ?? session?.orchestratorCampaign?.control?.mode;
+    if (mode === "full_control") return null;
+    if ((session?.orchestratorPolicy && mode !== "full_control") || mode === "custom") {
+      return controlPlaneUpdateRequired(needsNewerWollipog(
+        question ? "Custom campaign owner questions need" : "Custom campaign owner decisions need",
+        "Update Wollipog; nothing reached the owner.",
+      ), RUNNER_CAPABILITY_MIN_PROTOCOL.standaloneOwnerDecisions, actual);
+    }
+    return controlPlaneUpdateRequired(
+      wollipogSupportUnverified(
+        question ? "owner questions" : "owner decisions",
+        "could not verify whether this Orchestrator uses Full Control or Custom mode",
+      ),
+      RUNNER_CAPABILITY_MIN_PROTOCOL.standaloneOwnerDecisions,
+      actual,
+    );
+  }
+  return null;
 }
 
 /** A pre-v296 control plane ignores `ownerRule` (#4137), so the decision would keep the owner its
@@ -894,8 +980,7 @@ async function publishedSpawnApprovalAbandonmentMs(deps: McpDeps): Promise<numbe
   return Number.isSafeInteger(value) && value >= 1_000 ? value : null;
 }
 
-/** Keep the exact invocation alive while its CP-owned child approval is pending, including
- * run fan-out. Each identical retry refreshes the durable approval's abandonment fence. Polling
+/** Keep the exact invocation alive while its CP-owned child approval is pending. Each identical retry refreshes the durable approval's abandonment fence. Polling
  * stops after SPAWN_APPROVAL_POLL_WINDOW_MS so the call returns before the harness times it out; the
  * result tells the agent to repeat the request and quotes the fence the control plane publishes,
  * falling back to POLICY_HOOK_ABANDONMENT_MS for a control plane that predates the longer spawn
@@ -1001,8 +1086,21 @@ function unfinishedBackgroundJobs(s: Json): { unfinishedBackgroundJobs?: Json[] 
     : {};
 }
 
+const CAPACITY_RECOVERY_ACTION: Record<RunnerCapacityBlocker["kind"], string> = {
+  runner_capacity: "Wait for enough runner capacity to free up. Admission retries automatically.",
+  agent_quota: "Wait for a provider slot to free up. Admission retries automatically.",
+  target_quota: "Wait for a slot on the execution target to free up. Admission retries automatically.",
+  exclusive_group: "Wait for the session holding the exclusive provider slot to release it.",
+  request_weight: "Ask the Machine owner to adjust the runner capacity or weight for this agent.",
+  queue_order: "Wait for the older admission requests to advance.",
+  capacity_lock: "Wait for the runner to retry after the concurrent capacity update.",
+  active_turn_capacity: "Wait for an active turn to finish. The queued turn retries automatically.",
+  diagnostic_overflow: "Check the Machine's capacity status for more detail.",
+};
+
 /** Field-map a SessionView to the compact shape every session-returning tool shares. */
 function mapSession(s: Json): Json {
+  const capacityWait: RunnerCapacityBlocker | undefined = s?.status === "queued" ? s.capacityWait : undefined;
   return {
     ...(s?.attention ? { attention: s.attention } : {}),
     id: s?.id,
@@ -1011,7 +1109,6 @@ function mapSession(s: Json): Json {
     runnerId: s?.runnerId,
     workspaceId: s?.workspaceId ?? null,
     agentId: s?.agentId ?? null,
-    runId: s?.runId ?? null,
     parentSessionId: s?.parentSessionId ?? null,
     maxChildSessions: s?.maxChildSessions ?? null,
     liveChildCapacity: s?.liveChildCapacity ?? null,
@@ -1036,6 +1133,10 @@ function mapSession(s: Json): Json {
     // What keeps the next turn from starting and the step that clears it (#1650). A held session
     // asks nothing, so a parent otherwise saw only `input_required` with no request behind it.
     ...(Array.isArray(s?.holds) && s.holds.length ? { holds: capArray(s.holds, 8) } : {}),
+    ...(capacityWait ? { capacityWait: {
+      ...capacityWait,
+      recoveryAction: CAPACITY_RECOVERY_ACTION[capacityWait.kind] ?? CAPACITY_RECOVERY_ACTION.diagnostic_overflow,
+    } } : {}),
     // The ids stop_background_job takes (#1780). Finished jobs are omitted: there is nothing to stop.
     ...unfinishedBackgroundJobs(s),
     updatedAt: s?.updatedAt,
@@ -1177,43 +1278,6 @@ async function readSessionEventPage(
   }
 }
 
-function mapWorkflowNode(node: Json, includePrompt = false): Json {
-  const prompt = typeof node?.prompt === "string" ? node.prompt : undefined;
-  return {
-    nodeId: node?.nodeId,
-    kind: node?.kind,
-    role: node?.role,
-    ...(node?.agentId !== undefined ? { agentId: node.agentId } : {}),
-    ...(node?.policyId !== undefined ? { policyId: node.policyId } : {}),
-    ...(prompt !== undefined
-      ? includePrompt
-        ? { prompt }
-        : { promptPreview: truncate(prompt, MAX_LINE), promptTruncated: prompt.length > MAX_LINE }
-      : {}),
-    inputs: capArray(node?.inputs, 16),
-    outputs: capArray(node?.outputs, 16),
-    retry: node?.retry,
-    timeoutMs: node?.timeoutMs,
-    ...(node?.stopCondition !== undefined ? { stopCondition: node.stopCondition } : {}),
-  };
-}
-
-function mapWorkflowDefinition(definition: Json, includeGraph = false): Json {
-  return {
-    workflowId: definition?.workflowId,
-    version: definition?.version,
-    name: definition?.name,
-    description: definition?.description ?? null,
-    source: definition?.source,
-    maxTransitions: definition?.maxTransitions,
-    createdBy: definition?.createdBy,
-    createdAt: definition?.createdAt,
-    ...(includeGraph
-      ? { nodes: capArray(definition?.nodes, 64).map((node) => mapWorkflowNode(node)), edges: capArray(definition?.edges, 256) }
-      : { nodes: capArray(definition?.nodes).map((node) => ({ nodeId: node?.nodeId, kind: node?.kind, role: node?.role, agentId: node?.agentId, policyId: node?.policyId })) }),
-  };
-}
-
 function mapGovernancePolicy(policy: Json): Json {
   return {
     policyId: policy?.policyId,
@@ -1229,40 +1293,6 @@ function mapGovernancePolicy(policy: Json): Json {
     updatedAt: policy?.updatedAt,
   };
 }
-
-function mapWorkflowInstance(instance: Json, includeDetail = false): Json {
-  return {
-    instanceId: instance?.instanceId,
-    workflowId: instance?.workflowId,
-    workflowVersion: instance?.workflowVersion,
-    runId: instance?.runId,
-    status: instance?.status,
-    transitionCount: instance?.transitionCount,
-    nodeStates: capArray(instance?.nodeStates),
-    createdBy: instance?.createdBy,
-    createdAt: instance?.createdAt,
-    updatedAt: instance?.updatedAt,
-    completedAt: instance?.completedAt ?? null,
-    ...(instance?.eventHistoryPruned ? { eventHistoryPruned: instance.eventHistoryPruned } : {}),
-    ...(includeDetail
-      ? {
-          definition: mapWorkflowDefinition(instance?.definition, true),
-          attempts: capArray(instance?.attempts),
-          events: capArray(instance?.events),
-          attemptsTruncated: instance?.attemptsTruncated ?? false,
-          eventsTruncated: instance?.eventsTruncated ?? false,
-        }
-      : {}),
-  };
-}
-
-const WORKFLOW_SPEC_PROPERTIES: Json = {
-  name: { type: "string" },
-  description: { type: "string" },
-  maxTransitions: { type: "integer", minimum: 1, maximum: 1000 },
-  nodes: { type: "array", minItems: 1, maxItems: 64, items: { type: "object" } },
-  edges: { type: "array", maxItems: 256, items: { type: "object" } },
-};
 
 const GOVERNANCE_POLICY_PROPERTIES: Json = {
   policyId: { type: "string" },
@@ -1297,6 +1327,14 @@ const GOVERNANCE_POLICY_PROPERTIES: Json = {
     additionalProperties: false,
   },
 };
+
+const RELEASE_TARGET_PROPERTIES = {
+  repository: { type: "string", description: "The requesting session's GitHub owner/name." },
+  tag: { type: "string", description: "An exact stable release tag, vX.Y.Z." },
+  commitSha: { type: "string", pattern: "^[0-9a-f]{40}$" },
+  releasePayloadDigest: { type: "string", pattern: "^[0-9a-f]{64}$" },
+};
+const RELEASE_TARGET_FIELDS = Object.keys(RELEASE_TARGET_PROPERTIES);
 
 const WORKFLOW_DECISION_RESOURCE_SCHEMA: Json = {
   oneOf: [
@@ -1355,6 +1393,60 @@ const WORKFLOW_DECISION_RESOURCE_SCHEMA: Json = {
       additionalProperties: false,
     },
     {
+      type: "object",
+      properties: {
+        category: { const: "ci_rerun" },
+        repository: { type: "string", description: "The requesting session's GitHub owner/name." },
+        runId: { type: "integer", minimum: 1 },
+        jobId: { type: "integer", minimum: 1, description: "Omit to rerun the whole workflow. GitHub also reruns jobs that depend on the selected job." },
+        headSha: { type: "string", pattern: "^[0-9a-f]{40}$" },
+        attempt: { type: "integer", minimum: 1 },
+      },
+      required: ["category", "repository", "runId", "headSha", "attempt"],
+      additionalProperties: false,
+    },
+    {
+      type: "object",
+      properties: { category: { const: "release_tag" }, ...RELEASE_TARGET_PROPERTIES },
+      required: ["category", ...RELEASE_TARGET_FIELDS],
+      additionalProperties: false,
+    },
+    {
+      type: "object",
+      properties: {
+        category: { const: "release_publish" },
+        ...RELEASE_TARGET_PROPERTIES,
+        releaseId: { type: "integer", minimum: 1 },
+        releasePayload: {
+          type: "object",
+          description: "Proposed stable publication and exact current draft, verified asset inventory and latest stable release. The release script can produce this snapshot.",
+          properties: {
+            name: { type: "string", maxLength: 256 },
+            body: { type: "string", maxLength: 32768 },
+            draft: { type: "object", properties: {
+              name: { type: ["string", "null"], maxLength: 256 },
+              body: { type: ["string", "null"], maxLength: 32768 },
+              targetCommitish: { type: "string", maxLength: 255 },
+            }, required: ["name", "body", "targetCommitish"], additionalProperties: false },
+            assets: { type: "array", maxItems: 128, items: { type: "object", properties: {
+              id: { type: "integer", minimum: 1 }, name: { type: "string", maxLength: 255 },
+              size: { type: "integer", minimum: 1 }, digest: { type: "string", pattern: "^sha256:[0-9a-f]{64}$" },
+            }, required: ["id", "name", "size", "digest"], additionalProperties: false } },
+            previousStable: { oneOf: [{ type: "null" }, { type: "object", properties: {
+              id: { type: "integer", minimum: 1 }, tag: { type: "string" },
+            }, required: ["id", "tag"], additionalProperties: false }] },
+            workflow: { type: "object", properties: {
+              runId: { type: "integer", minimum: 1 }, attempt: { type: "integer", minimum: 1 },
+            }, required: ["runId", "attempt"], additionalProperties: false },
+          },
+          required: ["name", "body", "draft", "assets", "previousStable"],
+          additionalProperties: false,
+        },
+      },
+      required: ["category", ...RELEASE_TARGET_FIELDS, "releaseId", "releasePayload"],
+      additionalProperties: false,
+    },
+    {
       // More rounds for an exhausted epoch; a changed upvoted head also binds upvotedHeadSha (#3641).
       // resourceKey must be review_round_extension:<owner/name>#<number>:epoch-<epoch>:rounds-<roundsUsed>.
       type: "object",
@@ -1386,6 +1478,23 @@ const WORKFLOW_DECISION_RESOURCE_SCHEMA: Json = {
     {
       type: "object",
       properties: {
+        category: { const: "merged_branch_deletion" }, repository: { type: "string" }, branch: { type: "string" },
+        merged: { const: false }, headSha: { type: "string", pattern: "^[0-9a-f]{40}$" },
+        temporaryReceiptId: { type: "string", description: "The server-issued creation receipt. Missing or borrowed receipts retain person-owned decisions." },
+        creation: { type: "object", description: "Server-recorded creation facts returned in the admitted snapshot; preserve them on consume.",
+          properties: { sessionId: { type: "string" }, sessionTitle: { type: "string" }, defaultBranch: { type: "string" },
+            defaultHeadSha: { type: "string", pattern: "^[0-9a-f]{40}$" }, checkedAt: { type: "integer", minimum: 1 } },
+          required: ["sessionId", "sessionTitle", "defaultBranch", "defaultHeadSha", "checkedAt"], additionalProperties: false },
+        dependentPullRequests: { type: "object", properties: {
+          checkedAt: { type: "integer", minimum: 1 }, open: { type: "array", maxItems: 0 },
+        }, required: ["checkedAt", "open"], additionalProperties: false },
+      },
+      required: ["category", "repository", "branch", "merged", "headSha", "dependentPullRequests"],
+      additionalProperties: false,
+    },
+    {
+      type: "object",
+      properties: {
         category: { const: "follow_up_issue_publication" }, repository: { type: "string" },
         sanitizedTitle: { type: "string" }, sanitizedBody: { type: "string" },
         labels: { type: "array", maxItems: 32, items: { type: "string" } },
@@ -1395,7 +1504,9 @@ const WORKFLOW_DECISION_RESOURCE_SCHEMA: Json = {
             { type: "object", properties: { basis: { const: "decision_model" } }, required: ["basis"], additionalProperties: false },
             { type: "object", properties: { basis: { const: "failed_campaign_run" }, repository: { type: "string" },
               pullRequest: { type: "integer", minimum: 1 }, headSha: { type: "string", pattern: "^[0-9a-f]{40}$" }, runId: { type: "integer", minimum: 1 },
-              jobId: { type: "integer", minimum: 1 }, checkRunId: { type: "integer", minimum: 1 }, checkName: { type: "string", minLength: 1, maxLength: 512 } },
+              jobId: { type: "integer", minimum: 1 }, checkRunId: { type: "integer", minimum: 1 }, checkName: { type: "string", minLength: 1, maxLength: 512 },
+              requiredCheck: { type: "object", properties: { checkRunId: { type: "integer", minimum: 1 },
+                checkName: { type: "string", minLength: 1, maxLength: 512 } }, required: ["checkRunId", "checkName"], additionalProperties: false } },
               required: ["basis", "repository", "pullRequest", "headSha", "runId", "jobId", "checkRunId", "checkName"], additionalProperties: false },
           ] },
           publicationAuthority: { type: "object", properties: { authorizedByUserId: { type: "string" }, objectiveDigest: { type: "string" } }, required: ["authorizedByUserId", "objectiveDigest"], additionalProperties: false } }, required: ["boundaryRevision", "evidenceDigest"], additionalProperties: false, description: "Echo only the server-derived admission from get_workflow_decision when consuming." },
@@ -1435,15 +1546,15 @@ const ORCHESTRATOR_TOOLS = new Set(["list_runners", "get_agent_capabilities", "g
   "resolve_descendant_workflow_decision", "withdraw_descendant_workflow_decision", "review_descendant_ui_evidence", "request_workflow_decision", "get_workflow_decision", "consume_workflow_decision",
   "prepare_descendant_video_evidence_review", "get_descendant_video_evidence_provenance",
   "prepare_descendant_ui_evidence_review", "get_descendant_ui_evidence_review",
-  "reconcile_workflow_decision", "execute_workflow_decision", "withdraw_workflow_decision", "list_workflow_decisions",
+  "reconcile_workflow_decision", "execute_workflow_decision", "withdraw_workflow_decision", "retire_workflow_decision", "list_workflow_decisions",
   "request_owner_decision", "hand_workflow_decision_to_owner",
   "request_campaign_repository_addition", "get_campaign_repository_addition", "execute_campaign_repository_addition",
   "wait_session", "wait_pull_request", "list_governance_policies", "get_governance_policy", "create_session", "prompt_session",
   "list_steering_attempts", "get_steering_attempt", "resolve_steering_attempt", "handoff_session_result",
   "stop_session", "stop_background_job", "release_queue_hold", "restart_session", "archive_session", "unarchive_session", "set_guardrails", "create_worktree",
-  "attach_worktree", "select_worktree", "discard_worktree", "delete_worktree_refs"]);
-const PARENT_CONTROL_TOOLS = new Set(["get_campaign_issue_scope", "request_campaign_issue_scope_change", "request_github_issue_closure", "close_github_issue",
-  "request_owner_decision", "hand_workflow_decision_to_owner",
+  "attach_worktree", "select_worktree", "discard_worktree", "delete_worktree_refs", "create_temporary_branch"]);
+const PARENT_CONTROL_TOOLS = new Set(["get_campaign_issue_scope", "request_campaign_issue_scope_change",
+  "hand_workflow_decision_to_owner",
   "request_campaign_repository_addition", "get_campaign_repository_addition", "execute_campaign_repository_addition",
   "allocate_campaign_budget",
   "get_campaign", "record_campaign_follow_up", "verify_campaign_child", ...CAMPAIGN_WORK_LEDGER_TOOLS,
@@ -1524,6 +1635,51 @@ async function repositoryAdditionCall(deps: McpDeps, method: "GET" | "POST", suf
 }
 
 export const TOOLS: McpTool[] = [
+  {
+    name: "run_campaign_command",
+    description: "Run a local command in your protected Full Control Antigravity worktree, without provider or forge credentials. Use this for scripts, tests, and local Git. Supply your assigned commit identity explicitly using Git's -c user.name and -c user.email. Host Git configuration and LFS are unavailable. The runner refuses execution when it cannot confine the command.",
+    inputSchema: { type: "object", properties: {
+      command: { type: "string", minLength: 1, maxLength: 8192 },
+      directory: { type: "string", description: "Working directory relative to the selected worktree." },
+    }, required: ["command"], additionalProperties: false },
+    handler: async (args, deps) => {
+      const result = await cpFetch(deps, "POST",
+        `/api/sessions/${encodeURIComponent(deps.selfSessionId)}/campaign-command`, args, 130_000);
+      if (!result.ok) return errorResult(result.message);
+      return result.data.outcome === "refused" ? errorResult(result.data.reason) : textResult(result.data);
+    },
+  },
+  {
+    name: "install_campaign_packages",
+    description: "Install the selected Full Control Antigravity worktree's locked pnpm dependencies offline. Uses only the store seeded by its approved worktree setup, with no package scripts or registry access.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    handler: async (args, deps) => {
+      if (!args || typeof args !== "object" || Array.isArray(args) || Object.keys(args).length !== 0) {
+        return errorResult("This tool accepts no arguments.");
+      }
+      const result = await cpFetch(deps, "POST",
+        `/api/sessions/${encodeURIComponent(deps.selfSessionId)}/campaign-command`, { operation: "install_packages" }, 130_000);
+      if (!result.ok) return errorResult(result.message);
+      return result.data.outcome === "refused" ? errorResult(result.data.reason) : textResult(result.data);
+    },
+  },
+  {
+    name: "run_campaign_forge",
+    description: "Use the runner's GitHub login for the selected Full Control Antigravity worktree. Fetch the default and assigned branch into origin tracking refs, push only your assigned branch by fast-forward, or open, view, or check its own pull request. Supply title and body only when opening a pull request. The repository, branch, and PR are resolved by Wollipog.",
+    inputSchema: { type: "object", properties: {
+      operation: { type: "string", enum: [...CAMPAIGN_FORGE_OPERATIONS] },
+      title: { type: "string", maxLength: 256 },
+      body: { type: "string", maxLength: 16000 },
+    }, required: ["operation"], additionalProperties: false },
+    handler: async (args, deps) => {
+      const input = parseCampaignForge(args);
+      if (!input) return errorResult("Supply an operation and, only when opening a pull request, its title and body.");
+      const result = await cpFetch(deps, "POST",
+        `/api/sessions/${encodeURIComponent(deps.selfSessionId)}/campaign-command`, input, 130_000);
+      if (!result.ok) return errorResult(result.message);
+      return result.data.outcome === "forge_completed" ? textResult(result.data) : errorResult(result.data.reason);
+    },
+  },
   {
     name: "request_campaign_repository_addition",
     description: "Ask your campaign's owner to add one Location of the campaign's Project, and so its repository, to the campaign, " +
@@ -1658,7 +1814,7 @@ export const TOOLS: McpTool[] = [
             repository: { type: "string" }, number: { type: "integer", minimum: 1 },
             origin: { type: "string", enum: ["owner_named", "orchestrator_chosen"] },
             rationale: { type: "string", minLength: 1, maxLength: 500 } }, required: ["repository", "number", "origin", "rationale"], additionalProperties: false } },
-          requestedCount: { type: ["integer", "null"], minimum: 1, maximum: 100 },
+          requestedCount: { anyOf: [{ type: ["integer", "null"], minimum: 1, maximum: 100 }, { type: "string", enum: ["all"] }] },
           constraints: { type: "array", maxItems: 10, items: { type: "string", minLength: 1, maxLength: 200 } },
           withheldOperations: { type: "array", items: { type: "string", enum: [...CAMPAIGN_SCOPE_PROPOSAL_OPERATIONS] } },
           repositoryNames: { type: "array", minItems: 1, maxItems: 10, items: { type: "string", minLength: 1, maxLength: 200 }, description: "Every repository the owner's message limits the work to, each in the message's own words (\"the api repo\"). The server resolves each and the constraint check judges whether the message really limits the work to them. Admission removes every other repository from the campaign. Leave it out when the message sets no such limit." },
@@ -1693,7 +1849,7 @@ export const TOOLS: McpTool[] = [
   },
   {
     name: "request_github_issue_closure",
-    description: "Propose closing one authorized campaign issue with fresh forge/conflict evidence. Custom requires a human; bounded Full Control additionally requires verified delivery and actual default-branch merges, or a recorded supported not-planned disposition. An in-scope Full Control closure that fails that proof stays a person's, with reason closure_proof_incomplete and proofGaps naming each gap, its work item and pull requests, and the action that would let a new request become Orchestrator-owned and supersede it while pending. An approved, unconsumed closure is preserved: a re-request refuses with its occurrenceId and resourceDigest so it can be executed. Execution checks the original snapshot; a stale approval is retired explicitly before requesting again. An already-closed issue is reported without posting a comment. GitLab issues are supported from runner protocol v249 through the session's glab login: not_planned closes the issue after a note stating 'Closed as not planned: <explanation>' (then the comment), and completed posts the comment as a note only when one is supplied. repository names the campaign repository the issue belongs to and defaults to the launch repository; the issue is then inspected and closed through a Location of that repository, with that runner's own forge login. A repository that is not one of the campaign's is refused, and an owner's approved addition is the way in.",
+    description: "Propose closing one authorized issue with fresh forge/conflict evidence. Available to campaign root Orchestrators and standalone Normal sessions (standalone requires control plane and runner v412 and verifies the session's Project Location repository). Custom roots and standalone sessions require human owner approval; bounded Full Control additionally requires verified delivery and actual default-branch merges, or a recorded supported not-planned disposition. An in-scope Full Control closure that fails that proof stays a person's, with reason closure_proof_incomplete and proofGaps naming each gap, its work item and pull requests, and the action that would let a new request become Orchestrator-owned and supersede it while pending. An approved, unconsumed closure is preserved: a re-request refuses with its occurrenceId and resourceDigest so it can be executed. Execution checks the original snapshot; a stale approval is retired explicitly before requesting again. An already-closed issue is reported without posting a comment. GitLab issues are supported from runner protocol v249 through the session's glab login: not_planned closes the issue after a note stating 'Closed as not planned: <explanation>' (then the comment), and completed posts the comment as a note only when one is supplied. repository names the authorized repository the issue belongs to and defaults to the launch/Location repository; outside that authorized repository the request is refused.",
     inputSchema: { type: "object", properties: {
       requestId: { type: "string" }, issue: { type: "integer", minimum: 1 },
       repository: { type: "string", minLength: 1, maxLength: 256 },
@@ -1713,7 +1869,7 @@ export const TOOLS: McpTool[] = [
   },
   {
     name: "close_github_issue",
-    description: "Execute one exact approved issue closure using its occurrenceId and resourceDigest from get_workflow_decision. A human-owned closure needs a person's approval first; an Orchestrator-owned one is approved by this root itself with resolve_descendant_workflow_decision using its own session ID. Checks current child assignments and GitHub or GitLab evidence, consumes approval once, and verifies the final state. Read issueClosureResult: refused wrote nothing, and its refusal.reason and refusal.summary say why (naming any changed pull request); a new request is needed. uncertain means the mutation may have succeeded and must not be replayed. Changed, denied, expired, revoked, consumed, or superseded approvals fail closed. Never use a shell command as a substitute.",
+    description: "Execute one exact approved issue closure using its occurrenceId and resourceDigest from get_workflow_decision. A human-owned closure needs a person's approval first; an Orchestrator-owned one is approved by this root itself with resolve_descendant_workflow_decision using its own session ID. Checks current child assignments and GitHub or GitLab evidence, consumes approval once, and verifies the final state. Read issueClosureResult: refused wrote nothing, and its refusal.reason and refusal.summary say why (naming any changed pull request); a new request is needed. uncertain means the mutation may have succeeded and must not be replayed. Approval does not expire on age alone on a current control plane: every binding must remain unchanged and forge evidence is re-read at execution. Older control planes retain their age cutoff. Changed, denied, revoked, consumed, or superseded approvals fail closed. Never use a shell command as a substitute.",
     inputSchema: { type: "object", properties: {
       occurrenceId: { type: "string" }, resourceDigest: { type: "string", pattern: "^[0-9a-f]{64}$" },
     }, required: ["occurrenceId", "resourceDigest"], additionalProperties: false },
@@ -1842,6 +1998,7 @@ export const TOOLS: McpTool[] = [
         ...(agent.available === false && typeof agent.unavailableReason === "string"
           ? { unavailableReason: agent.unavailableReason } : {}),
         authStatus: agent.authStatus ?? null,
+        providerCommandHomeWriteSeparation: providerCommandHomeWriteSeparationReport(agent.providerCommandHomeWriteSeparation),
       };
       const discoveryUnavailable = !capabilities || typeof capabilities !== "object" ||
         isOrchestratorOnlyCapabilities(capabilities);
@@ -1905,7 +2062,7 @@ export const TOOLS: McpTool[] = [
   },
   {
     name: "list_sessions",
-    description: "List lightweight session summaries with status, title, guardrails, live-child capacity, and any pending approval title. liveUsage is a running Claude turn's usage that no total includes yet. Use get_session for full campaign state and unfinished background-job ids.",
+    description: "List session summaries with status, title, guardrails, live-child capacity, any runner capacity blocker and its recovery action, and any pending approval title. liveUsage is a running Claude turn's usage that no total includes yet. Use get_session for full campaign state and unfinished background-job ids.",
     inputSchema: {
       type: "object",
       properties: { archived: { type: "boolean", description: "Include archived sessions" } },
@@ -1919,7 +2076,7 @@ export const TOOLS: McpTool[] = [
   },
   {
     name: "get_session",
-    description: "Get one session's full metadata by id, including any hold that keeps its next turn from starting and the recovery action that clears it. tokensIn keeps the provider's meaning: Claude Code counts only uncached input while Codex includes cache reads, as tokensInIncludesCachedInput says.",
+    description: "Get one session's full metadata by id, including any hold or runner capacity blocker that keeps its next turn from starting and the recovery action that clears it. tokensIn keeps the provider's meaning: Claude Code counts only uncached input while Codex includes cache reads, as tokensInIncludesCachedInput says. providerAccountRef names the session's account as an opaque reference that create_session accepts in providerAccountId.",
     inputSchema: {
       type: "object",
       properties: { sessionId: { type: "string" } },
@@ -1946,6 +2103,9 @@ export const TOOLS: McpTool[] = [
                 driver: s.driver,
                 model: s.model ?? null,
                 effort: s.effort ?? null,
+                // The bound account as an opaque reference, never its id or label (#4508); a
+                // control plane older than that omits it, and so does a session with no account.
+                ...(typeof s.providerAccountRef === "string" ? { providerAccountRef: s.providerAccountRef } : {}),
                 permissionMode: s.permissionMode ?? null,
                 useWorktree: s.useWorktree ?? false,
                 worktreePath: s.worktreePath ?? null,
@@ -2750,7 +2910,7 @@ export const TOOLS: McpTool[] = [
         resourceSnapshot: WORKFLOW_DECISION_RESOURCE_SCHEMA,
         ownerRule: {
           type: "object",
-          description: "When an installed skill or user-authored instruction keeps this gate for a person, name it here: the decision is created human-owned under any mode or grant, so only the owner decides it, and its card shows the rule. It can never give the Orchestrator a decision. Requires control plane v296.",
+          description: "When an installed skill or user-authored instruction keeps this gate for a person, name it here: the decision is human-owned unless the owner has confirmed this exact personal rule through a campaign-scoped ruleDelegation approval. Repository, third-party and Human Required rules remain human-owned. Its card shows the rule. Requires control plane v296.",
           properties: {
             source: { type: "string", minLength: 1, maxLength: WORKFLOW_DECISION_OWNER_RULE_SOURCE_MAX_CHARS,
               description: "The file that keeps the gate, such as ~/.claude/skills/issue-workflow/SKILL.md; letters, digits and ._~/\\@+:- without spaces" },
@@ -2766,6 +2926,16 @@ export const TOOLS: McpTool[] = [
     },
     handler: async (args, deps) => {
       if (!deps.selfSessionId) return errorResult("this tool requires a session identity");
+      if (args?.resourceSnapshot?.category === "ci_rerun" &&
+          !await controlPlaneSupports(deps, RUNNER_CAPABILITY_MIN_PROTOCOL.typedCiRerun)) {
+        return controlPlaneUpdateRequired("Typed CI reruns need a newer Wollipog. No approval was requested.",
+          RUNNER_CAPABILITY_MIN_PROTOCOL.typedCiRerun, deps.controlPlaneProtocolVersion);
+      }
+      if ((args?.resourceSnapshot?.category === "release_tag" || args?.resourceSnapshot?.category === "release_publish") &&
+          !await controlPlaneSupports(deps, RUNNER_CAPABILITY_MIN_PROTOCOL.typedReleaseDecisions)) {
+        return controlPlaneUpdateRequired("Typed release decisions need a newer Wollipog. No approval was requested.",
+          RUNNER_CAPABILITY_MIN_PROTOCOL.typedReleaseDecisions, deps.controlPlaneProtocolVersion);
+      }
       if (args?.resourceSnapshot?.category === "implementation_question" && args.resourceSnapshot.kind === "question" &&
           !await controlPlaneSupports(deps, RUNNER_CAPABILITY_MIN_PROTOCOL.childQuestions)) {
         return controlPlaneUpdateRequired("Child questions need a newer Wollipog. Update Wollipog; nothing was requested. Do not retry as an approval.",
@@ -2856,7 +3026,7 @@ export const TOOLS: McpTool[] = [
   },
   {
     name: "consume_workflow_decision",
-    description: "Immediately before the approved external action begins, consume its one-shot authorization using the exact current resource snapshot. PR merge approvals instead arm one canonical enqueue command pinned to the approved head (gh pr merge with --match-head-commit, after the runner reads again which issues GitHub would close: any the snapshot's intendedClosures does not list revoke the approval; for a GitLab merge request, one exact glab api call naming the host — a train merge is `glab api --method POST projects/<percent-encoded-project-path>/merge_trains/merge_requests/<iid> --hostname <host> -f sha=<approved-head> -F squash=<bool>` and a direct merge is `glab api --method PUT projects/<percent-encoded-project-path>/merge_requests/<iid>/merge --hostname <host> -f sha=<approved-head> -F squash=<bool> -F should_remove_source_branch=<bool>` — which the runner first checks against GitLab: a stale head, or a direct merge where the project runs merge trains, is refused, and, as on GitHub, a closure the snapshot's intendedClosures does not list revokes the approval; a refused enqueue names the approved command) and are consumed when its matching runner permission is delivered, or, when no permission prompt occurs (Claude Code in auto or Full Access), by reconcile_workflow_decision after the PR reads MERGED. Revoked, changed, replayed, stale, or superseded grants fail closed.",
+    description: "Immediately before the approved external action begins, consume its one-shot authorization using the exact current resource snapshot. PR merge approvals instead arm one canonical enqueue command pinned to the approved head (gh pr merge with --match-head-commit, after the runner reads again which issues GitHub would close: any the snapshot's intendedClosures does not list revoke the approval; for a GitLab merge request, one exact glab api call naming the host — a train merge is `glab api --method POST projects/<percent-encoded-project-path>/merge_trains/merge_requests/<iid> --hostname <host> -f sha=<approved-head> -F squash=<bool>` and a direct merge is `glab api --method PUT projects/<percent-encoded-project-path>/merge_requests/<iid>/merge --hostname <host> -f sha=<approved-head> -F squash=<bool> -F should_remove_source_branch=<bool>` — which the runner first checks against GitLab: a stale head, or a direct merge where the project runs merge trains, is refused, and, as on GitHub, a closure the snapshot's intendedClosures does not list revokes the approval; a refused enqueue names the approved command) and are consumed when its matching runner permission is delivered, or by reconcile_workflow_decision after the PR reads MERGED for Google Antigravity and for Claude Code without a permission receipt. Antigravity may use execute_workflow_decision to enqueue the armed GitHub merge through the runner. Revoked, changed, replayed, stale, or superseded grants fail closed.",
     inputSchema: {
       type: "object",
       properties: {
@@ -2910,7 +3080,7 @@ export const TOOLS: McpTool[] = [
   },
   {
     name: "execute_workflow_decision",
-    description: "Have Wollipog itself perform one approved forge action, bound to its exact snapshot, through this session's own forge login: an approved merged_branch_deletion that names pullRequest and headSha (deleted by compare-and-delete only while the remote tip is still the approved merged head and no open pull request targets the branch), or an approved and already armed GitHub pr_merge (the canonical gh pr merge --squash --match-head-commit enqueue, never --delete-branch, after GitHub's closing references are re-read). Use it when your provider refuses the approved command, or instead of running it. An approved follow_up_issue_publication in another of the campaign's repositories than the one you work in must use this instead of being consumed: a Location of that repository creates the issue with that runner's login, never yours, and decision.forgeAction names the issue and runner (v327). Pass occurrenceId and resourceDigest from get_workflow_decision. Read decision.forgeAction: a success consumes the approval once; a refusal that changed nothing leaves it approved for a retry; a stale snapshot (tip moved, dependent pull request opened, head or closures changed) revokes it and needs a new decision; an uncertain enqueue is never replayed (reconcile it once the PR reads MERGED), and after an uncertain publication another call only looks for the issue. Never retry a refused command through another shell, wrapper or permission change. Requires control plane and runner protocol v284.",
+    description: "Have Wollipog itself perform one approved forge action, bound to its exact snapshot, through this session's own forge login: a GitHub ci_rerun (v399, exact run or job, head and attempt; execute without consume), a GitHub release_tag or release_publish (v401, exact target and payload; execute without consume), an approved merged_branch_deletion that names pullRequest and headSha (deleted by compare-and-delete only while the remote tip is still the approved merged head and no open pull request targets the branch), a protocol-377 temporary deletion with merged:false and a matching server creation receipt (exact created tip, still default-contained, no open head or base PR), or an approved and already armed GitHub pr_merge (the canonical gh pr merge --squash --match-head-commit enqueue, never --delete-branch, after GitHub's closing references are re-read). Use it when your provider refuses the approved command, or instead of running it. An approved follow_up_issue_publication in another of the campaign's repositories than the one you work in must use this instead of being consumed: a Location of that repository creates the issue with that runner's login, never yours, and decision.forgeAction names the issue and runner (v327). Pass occurrenceId and resourceDigest from get_workflow_decision. Read decision.forgeAction: a success consumes the approval once; a refusal that changed nothing leaves it approved for a retry; a stale snapshot (tip moved, dependent pull request opened, head or closures changed) revokes it and needs a new decision; an uncertain CI rerun, release write, or enqueue is never replayed (reconcile an enqueue once the PR reads MERGED), and after an uncertain publication another call only looks for the issue. Never retry a refused command through another shell, wrapper or permission change. Requires control plane and runner protocol v284.",
     inputSchema: {
       type: "object",
       properties: {
@@ -2943,12 +3113,13 @@ export const TOOLS: McpTool[] = [
   },
   {
     name: "reconcile_workflow_decision",
-    description: "Reconcile an already-successful canonical PR merge action without executing it again. For a Codex App Server child the runner must prove one exact successful provider-history command and the forge must report the approved head as merged. A Claude Code child produces no command receipt, so call this once the PR reads MERGED; the forge's merged approved head is its proof. After a same-head re-enqueue, reconcile the latest occurrence: its admission must precede the last successful exact command with no other admission between them, and your other armed occurrences of that command then read superseded. Stale, mismatched, replayed, unavailable, and mixed-version evidence fails closed.",
+    description: "Record a completed PR merge without executing an enqueue. By default, Codex App Server needs the exact provider command receipt and the merged approved head. Claude Code, native Google Antigravity, and managed enqueues may use the forge proof alone. After a same-head re-enqueue, reconcile the latest armed occurrence that performed the enqueue. If the replacement was never armed, reconcile the original armed occurrence. When a person ran the enqueue, pass externalMerge: true (control plane v390) to record the forge-observed exact head merged after approval, without an admission or provider receipt. This never grants write authority.",
     inputSchema: {
       type: "object",
       properties: {
         occurrenceId: { type: "string" },
         resourceSnapshot: WORKFLOW_DECISION_RESOURCE_SCHEMA,
+        externalMerge: { const: true, description: "Record a merge completed outside the session using read-only forge proof." },
       },
       required: ["occurrenceId", "resourceSnapshot"],
       additionalProperties: false,
@@ -2963,20 +3134,24 @@ export const TOOLS: McpTool[] = [
       if (args?.resourceSnapshot?.category !== "pr_merge") {
         return errorResult("only PR merge decisions support action reconciliation");
       }
-      const compatibilityError = await workflowDecisionReconciliationCompatibilityError(deps);
+      if (args.externalMerge !== undefined && args.externalMerge !== true) {
+        return errorResult("externalMerge must be true when supplied");
+      }
+      const compatibilityError = await workflowDecisionReconciliationCompatibilityError(deps, args.externalMerge === true);
       if (compatibilityError) return compatibilityError;
       const r = await cpFetch(
         deps,
         "POST",
         `/api/sessions/${encodeURIComponent(deps.selfSessionId)}/workflow-decisions/${encodeURIComponent(args.occurrenceId)}/reconcile`,
-        { resourceSnapshot: args.resourceSnapshot },
+        { resourceSnapshot: args.resourceSnapshot, ...(args.externalMerge === true ? { externalMerge: true } : {}) },
+        Math.max(deps.requestTimeoutMs ?? CP_TIMEOUT_MS, MERGE_DECISION_TIMEOUT_MS),
       );
       return r.ok ? textResult({ decision: r.data }) : errorResult(r.message);
     },
   },
   {
     name: "withdraw_workflow_decision",
-    description: "Withdraw one pending or approved workflow decision that is no longer needed and was never consumed or armed, with a reason. It approves and consumes nothing: the occurrence ends revoked with withdrawal provenance naming you and the reason, can never be consumed afterwards, and no longer blocks verify_campaign_child. Omit sessionId to withdraw your own; an Orchestrator may pass its controlled child's sessionId to withdraw a decision it owns. Consumed decisions, an armed pr_merge (reconcile it instead), another session's decisions, a human-owned decision you did not request, and human-owned issue closure, scope, follow-up admission and automation requests are refused. Requires control plane v269.",
+    description: "Withdraw one pending or approved workflow decision that is no longer needed and was never consumed or armed, with a reason. It approves and consumes nothing: the occurrence ends revoked with withdrawal provenance naming you and the reason, can never be consumed afterwards, and no longer blocks verify_campaign_child. Omit sessionId to withdraw your own; an Orchestrator may pass its controlled child's sessionId to withdraw a decision it owns. Consumed decisions, an armed pr_merge (reconcile it after merge, or use retire_workflow_decision for an open, unqueued approved head), another session's decisions, a human-owned decision you did not request, and human-owned issue closure, follow-up admission and automation requests are refused. Only the requesting root may withdraw its own pending campaign_issue_scope before a person acts; older control planes may refuse this exception. Requires control plane v269.",
     inputSchema: {
       type: "object",
       properties: {
@@ -3010,17 +3185,61 @@ export const TOOLS: McpTool[] = [
     },
   },
   {
+    name: "retire_workflow_decision",
+    description: "Retire an armed pr_merge after the server proves its approved head is open and outside the merge queue. Removes authority only; preserves admission and forge evidence for later merge reconciliation. Omit sessionId for self; the controlling Orchestrator may retire a decision it owns. Requires protocol v369.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        occurrenceId: { type: "string" },
+        reason: { type: "string", minLength: 1, maxLength: WORKFLOW_DECISION_CHILD_MESSAGE_MAX_CHARS },
+        sessionId: { type: "string", minLength: 1, maxLength: 256 },
+      },
+      required: ["occurrenceId", "reason"],
+      additionalProperties: false,
+    },
+    handler: async (args, deps) => {
+      if (!deps.selfSessionId || typeof args?.occurrenceId !== "string" || !args.occurrenceId) {
+        return errorResult("occurrenceId and a session identity are required");
+      }
+      if (typeof args?.reason !== "string" || !args.reason.trim() ||
+          args.reason.length > WORKFLOW_DECISION_CHILD_MESSAGE_MAX_CHARS) {
+        return errorResult("a bounded nonempty reason is required");
+      }
+      if (args?.sessionId !== undefined && (typeof args.sessionId !== "string" || !args.sessionId)) {
+        return errorResult("sessionId must be a nonempty string");
+      }
+      const compatibilityError = await workflowDecisionRetirementCompatibilityError(deps);
+      if (compatibilityError) return compatibilityError;
+      const r = await cpFetch(
+        deps,
+        "POST",
+        `/api/sessions/${encodeURIComponent(deps.selfSessionId)}/workflow-decisions/${encodeURIComponent(args.occurrenceId)}/retire`,
+        { reason: args.reason, ...(args?.sessionId !== undefined ? { sessionId: args.sessionId } : {}) },
+      );
+      return r.ok ? textResult({ decision: r.data }) : errorResult(r.message);
+    },
+  },
+  {
     name: "request_owner_decision",
-    description: "Full Control root Orchestrator only: ask your campaign's owner something only they can decide. " +
-      "Use kind \"question\" (an Owner Question) for a design choice, clarification or preference: the owner sees it as a normal question, with your 0 to 12 suggested options (mark one with recommendedOptionId) plus a free-text answer, and can answer in their own words. It grants nothing, and scope, boundary or policy changes never revoke it. " +
-      "Use kind \"approval\" (the default, an Owner Approval) only for an exact action the owner kept that has no typed category, with 2 to 12 explicit options; for a gate that has one (a child's pr_merge, an issue closure, a publication) use the typed decision or hand_workflow_decision_to_owner instead. " +
-      "Put everything the owner needs in material, as Markdown: links, the exact head SHA, check state and what each option does. It waits in the owner's Inbox and Campaign Status without stopping your turn or any other work; only the owner can answer it, never you or a child. A question's answer (the option chosen, their own words, or both) comes back as a Wollipog Owner Answer prompt; an approval's chosen option (or Do Not Proceed) as a Wollipog Workflow Decision prompt; get_workflow_decision reads either at any time. A newer request under the same resourceKey replaces an unanswered one; withdraw_workflow_decision withdraws it. Full Control never asks anyone for credentials or sign-in, so a request for a value is refused. Requires control plane v281, and v303 for kind \"question\".",
+    description: "Ask the session's human owner something only they can decide (available to root Orchestrators and standalone Normal sessions; campaign children remain routed through their Orchestrator). " +
+      "Use kind \"question\" (an Owner Question) for a design choice, clarification or preference: the owner sees it as a normal question, with your 0 to 12 suggested options (mark one with recommendedOptionId) plus a free-text answer, and can answer in their own words. It grants no action authority, cannot be consumed as an approval, and scope, boundary or policy changes never revoke it. " +
+      "Use kind \"approval\" (the default, an Owner Approval) only for an exact action that has no dedicated typed category, with 2 to 12 explicit options; for a gate that has one (pr_merge, merged_branch_deletion, follow_up_issue_publication, ui_evidence_approval, or issue_closure) use the dedicated typed decision instead. " +
+      "Put everything the owner needs in material, as Markdown: links, exact identifiers, and what each option does. Only the owner can answer it, never an agent. A question's answer (the option chosen, their own words, or both) comes back as a Wollipog Owner Answer prompt; an approval's chosen option (or Do Not Proceed) as a Wollipog Workflow Decision prompt; get_workflow_decision reads either at any time. A newer request under the same resourceKey replaces an unanswered one; withdraw_workflow_decision withdraws it. ruleDelegation is valid only for Full Control campaign roots. Requires control plane v281 (v303 for kind \"question\") for Full Control roots, and v412 for standalone Normal sessions and Custom roots.",
     inputSchema: {
       type: "object",
       properties: {
         requestId: { type: "string", minLength: 1, maxLength: 256 },
         resourceKey: { type: "string", minLength: 1, maxLength: 512 },
         kind: { type: "string", enum: ["question", "approval"] },
+        ruleDelegation: {
+          type: "object",
+          description: "Campaign-scoped Owner Approval of an exact general personal rule. The owner confirms authorship; the server supplies visible wording/options. Only ~/.claude/CLAUDE.md or ~/.codex/AGENTS.md, never repository rules, installed skills or Human Required rules. Requires control plane v364. Unknown peers refuse the field.",
+          properties: {
+            rule: { type: "object", properties: { source: { type: "string" }, quote: { type: "string" } }, required: ["source", "quote"], additionalProperties: false },
+            categories: { type: "array", minItems: 1, maxItems: 4, uniqueItems: true, items: { type: "string", enum: ["pr_merge", "merged_branch_deletion", "follow_up_issue_publication", "ui_evidence_approval"] } },
+          },
+          required: ["rule", "categories"], additionalProperties: false,
+        },
         question: { type: "string", minLength: 1, maxLength: OWNER_DECISION_LIMITS.question },
         options: {
           type: "array",
@@ -3046,19 +3265,20 @@ export const TOOLS: McpTool[] = [
     handler: async (args, deps) => {
       if (!deps.selfSessionId) return errorResult("a session identity is required");
       if (args?.sessionId !== undefined) return errorResult("an owner decision is self-scoped and does not accept sessionId");
-      const { requestId, resourceKey, question, options, recommendedOptionId, material, kind } = args ?? {};
+      const { requestId, resourceKey, question, options, recommendedOptionId, material, kind, ruleDelegation } = args ?? {};
       if (kind !== undefined && kind !== "question" && kind !== "approval") return errorResult("kind must be question or approval");
       // An approval offers the owner an exact choice; only a question (#4270) may suggest fewer than two.
       if (kind !== "question" && (!Array.isArray(options) || options.length < OWNER_DECISION_LIMITS.minOptions)) {
         return errorResult(`an Owner Approval needs ${OWNER_DECISION_LIMITS.minOptions} to ${OWNER_DECISION_LIMITS.maxOptions} options; ` +
           "ask a design or clarification question with kind \"question\" instead");
       }
-      const compatibilityError = await ownerDecisionCompatibilityError(deps, kind === "question");
+      const compatibilityError = await ownerDecisionCompatibilityError(deps, kind === "question", true);
       if (compatibilityError) return compatibilityError;
       const r = await cpFetch(deps, "POST", `/api/sessions/${encodeURIComponent(deps.selfSessionId)}/owner-decisions`, {
         requestId, resourceKey, question, options,
         ...(recommendedOptionId !== undefined ? { recommendedOptionId } : {}), ...(material !== undefined ? { material } : {}),
         ...(kind === "question" ? { kind } : {}),
+        ...(ruleDelegation !== undefined ? { ruleDelegation } : {}),
       });
       return r.ok ? textResult({ decision: r.data }) : errorResult(r.message);
     },
@@ -3219,7 +3439,7 @@ export const TOOLS: McpTool[] = [
   },
   {
     name: "wait_pull_request",
-    description: "Wait, without model turns, until a GitHub pull request's required checks pass or fail, GitHub marks its merge-queue entry UNMERGEABLE or it leaves the queue, it merges or closes, its head moves, or the timeout expires; then return one bounded summary (head SHA, each required check, merge-queue position and state, failed jobs with run links, merged). Outcome \"queue_ejected\" also covers an entry GitHub removed before this call started: when the pull request's latest merge-queue event removed its current head and it is still open, mergeQueueRemoval carries GitHub's reason (for example checks_timed_out, failed_checks, manual) and time. It never re-enqueues. Required checks come from the base branch's rules; one not reported yet is pending, never passing. Reads only, through this runner's gh login. A GitLab merge request (a merge request URL, or <gitlab-host>/group/project!iid) is read through this runner's glab login instead: it returns when its head pipeline (the merged-results pipeline where the project runs them) or its merge-train pipeline finishes, it leaves the train, merges, closes, or its head moves; only a successful pipeline passes, and a skipped or manual one returns \"checks_blocked\". Keep timeoutMs plus 20 seconds inside your harness's tool-call limit and call again on outcome \"timeout\". Through this runner's wollipog MCP server, Claude Code and Codex allow one call 3 hours 1 minute, so any timeoutMs up to the maximum fits; on an older runner, Claude Code aborts a call that stays silent for 30 minutes.",
+    description: "Wait, without model turns, until a GitHub pull request's required checks pass or fail, GitHub marks its merge-queue entry UNMERGEABLE or it leaves the queue, it merges or closes, its head moves, or the timeout expires; then return one bounded summary (head SHA, each required check, merge-queue position and state, failed jobs with run links, merged). Outcome \"queue_ejected\" also covers an entry GitHub removed before this call started: when the pull request's latest merge-queue event removed its current head and it is still open, mergeQueueRemoval carries GitHub's reason (for example checks_timed_out, failed_checks, manual) and time. For GitHub, the runner retries transient errors within the caller's deadline. A timeout reports the last complete observation, if any, and whether the forge was degraded. Summaries include transientErrorCount. It never re-enqueues. Required checks come from the base branch's rules; one not reported yet is pending, never passing. Reads only, through this runner's gh login. A GitLab merge request (a merge request URL, or <gitlab-host>/group/project!iid) is read through this runner's glab login instead: it returns when its head pipeline (the merged-results pipeline where the project runs them) or its merge-train pipeline finishes, it leaves the train, merges, closes, or its head moves; only a successful pipeline passes, and a skipped or manual one returns \"checks_blocked\". Allow up to 20 extra seconds for GitLab reads when choosing a harness timeout and call again on outcome \"timeout\". Through this runner's wollipog MCP server, Claude Code and Codex allow one call 3 hours 1 minute, so any timeoutMs up to the maximum fits; on an older runner, Claude Code aborts a call that stays silent for 30 minutes.",
     inputSchema: {
       type: "object",
       properties: {
@@ -3253,15 +3473,16 @@ export const TOOLS: McpTool[] = [
       // The waiter's own clamps, so the reported deadline and progress bound match the call (#1280).
       const integer = (value: unknown, fallback: number, min: number, max: number) =>
         Math.min(max, Math.max(min, typeof value === "number" && Number.isFinite(value) ? Math.floor(value) : fallback));
+      const gitlab = campaignRepositoryLocation(ref.repository)?.forge === "gitlab";
       const reporter = waitProgressReporter(deps, "wait_pull_request",
         { kind: "pull_request", repository: ref.repository, number: ref.number },
         integer(args?.timeoutMs, PULL_REQUEST_WAIT_DEFAULT_TIMEOUT_MS, 1, PULL_REQUEST_WAIT_MAX_TIMEOUT_MS) +
-          (deps.pullRequestReadGraceMs ?? PULL_REQUEST_WAIT_READ_GRACE_MS),
+          (gitlab ? deps.pullRequestReadGraceMs ?? PULL_REQUEST_WAIT_READ_GRACE_MS : 0),
         integer(args?.intervalMs, PULL_REQUEST_WAIT_DEFAULT_INTERVAL_MS, PULL_REQUEST_WAIT_MIN_INTERVAL_MS,
           PULL_REQUEST_WAIT_MAX_INTERVAL_MS));
       const onObservation = () => reporter.poll();
       try {
-        if (campaignRepositoryLocation(ref.repository)?.forge === "gitlab") {
+        if (gitlab) {
           const waited = await waitForMergeRequest({
             ...ref,
             ...(typeof args?.headSha === "string" ? { headSha: args.headSha.trim().toLowerCase() } : {}),
@@ -3288,10 +3509,13 @@ export const TOOLS: McpTool[] = [
           ...(deps.now ? { now: deps.now } : {}),
           ...(deps.sleep ? { sleep: deps.sleep } : {}),
           ...(deps.signal ? { signal: deps.signal } : {}),
-          ...(deps.pullRequestReadGraceMs !== undefined ? { readGraceMs: deps.pullRequestReadGraceMs } : {}),
           onObservation,
         });
-        return result.ok ? textResult(result.summary) : errorResult(result.error);
+        if (result.ok) return textResult(result.summary);
+        if (result.timeout) return textResult(result.timeout);
+        return result.transientErrorCount === undefined
+          ? errorResult(result.error)
+          : { ...textResult({ error: result.error, transientErrorCount: result.transientErrorCount }), isError: true };
       } finally {
         await reporter.end();
       }
@@ -3299,13 +3523,13 @@ export const TOOLS: McpTool[] = [
   },
   {
     name: "park_on_pull_request",
-    description: "Park this session on its own enqueued GitHub pull request, then end your turn (#4071). The runner keeps watching the merge-queue entry through its read-only gh login with no model requests, and Wollipog prompts this session once, with the same bounded summary wait_pull_request returns, when the pull request merges, closes, its entry is marked unmergeable or leaves the queue, or its head moves; a pull request that is not in the queue reports its checks at once. The watch survives a runner restart, or the session is told it was lost. A supervising Orchestrator sees the watch and is not woken by this session's turn end, only by what it does after waking. Parking again replaces the previous watch. The wake grants nothing: re-enqueueing, merging and branch deletion keep their gates. A GitLab merge request, an older runner or an older control plane is refused: wait with wait_pull_request instead.",
+    description: "Register a server-kept wait on this session’s own GitHub pull request at an exact head, then end your turn (#4071, #4543). This works for required branch CI from any harness and for enqueued pull requests. The runner keeps watching the merge-queue entry through its read-only gh login with no model requests, and Wollipog prompts this session once, with the same bounded summary wait_pull_request returns, when the pull request merges, closes, its entry is marked unmergeable or leaves the queue, or its head moves; a pull request outside the queue waits for its required checks and wakes with checks_passed or checks_failed. Nonterminal queue stalls notify the supervising Orchestrator once per group, keeping the child parked. A watch without a successful observation for ten minutes is lost and wakes the child. The watch survives a runner restart, or the session is told it was lost. A supervising Orchestrator sees the watch and is not woken by this session's turn end, only by what it does after waking. Parking again replaces the previous watch. The wake grants nothing: re-enqueueing, merging and branch deletion keep their gates. A GitLab merge request, an older runner or an older control plane is refused: wait with wait_pull_request instead.",
     inputSchema: {
       type: "object",
       properties: {
         pullRequest: { type: "string", description: "Pull request number (with repository), owner/name#number, or a github.com pull request URL." },
         repository: { type: "string", description: "GitHub owner/name; required with a bare number." },
-        headSha: { type: "string", pattern: "^[0-9a-f]{40}$", description: "The enqueued head; a different head wakes the session with head_changed." },
+        headSha: { type: "string", pattern: "^[0-9a-f]{40}$", description: "The exact head to watch; a different head wakes the session with head_changed." },
       },
       required: ["pullRequest", "headSha"],
       additionalProperties: false,
@@ -3331,6 +3555,11 @@ export const TOOLS: McpTool[] = [
     name: "request_review_session",
     description: "Start a review session for this session's own open pull request at its pushed head (#561). The reviewer is the other model family (Codex for a Claude Code session, Claude Code for a Codex session), launched by your runner as its own read-only session outside your sandbox, against the runner's checkout of exactly that head: it never touches your worktree and loads none of the repository's settings, hooks, skills or MCP servers. Push first: headSha must be the pull request's current head, and the pull request must be open, from this repository, on any of this session's own linked managed worktree branches (protocol 335+), without selecting it. A GitLab merge request works the same way (v244): repository is the project named by its host and full namespace, number is its IID, and the runner reads it with a trusted glab. The brief (intent, acceptance criteria, verification already run) is the reviewer's only context. A review session takes no session slot or child capacity; on protocol 335+ this session may have one active review per pull request, with different pull requests reviewed concurrently; older runners require selecting the worktree and serializing reviews. Reviews of a pull request form a run: the first round reviews it in full; later rounds review only the changes since the last valid round, with its open findings, unless fullReason asks for a full review; a rebased or force-pushed head starts a new epoch that reviews the range-diff. Each epoch allows 4 valid rounds and each round 2 counted attempts; an upvoted or unchanged head is refused. Returns reviewSessionId at once: you can watch it with get_session_events, and poll get_review_session until terminal is true. The runner and control plane check the report against the review contract (verdict); only a valid report's vote and findings count, and you still adjudicate every finding yourself. Campaign members request their own review sessions through this tool; the server reserves allowance before launch and records actual session usage against the campaign allowance.",
     inputSchema: { type: "object", properties: {
+      mode: { type: "string", enum: ["contributor"], description: "Explicitly review a contributor PR in this registered base repository, including forks. Review only; grants no publication or merge authority. Requires contributor-review capability." },
+      reviewer: { type: "object", properties: {
+        harness: { type: "string", enum: ["codex", "claude-code"] },
+        model: { type: "string", minLength: 1 }, effort: { type: "string", minLength: 1 },
+      }, required: ["harness", "model", "effort"], additionalProperties: false },
       repository: { type: "string", description: "The pull request's GitHub repository, owner/name, or a GitLab merge request's project, <host>/group[/subgroup…]/project." },
       number: { type: "integer", minimum: 1 },
       headSha: { type: "string", pattern: "^[0-9a-f]{40}$", description: "The pull request's current pushed head commit." },
@@ -3349,7 +3578,7 @@ export const TOOLS: McpTool[] = [
   },
   {
     name: "get_review_session",
-    description: "Read one of this session's review sessions: state (requested, running, completed, failed, cancelled), reviewer, reason, its round (epoch, round, attempt, mode and the files in scope), and once it ends its verdict (valid, consumed, effectiveVote, failureClass, validationErrors), a valid report's findings, and the reviewer's structured output (up to 256 KiB). stale is true once a newer review of the pull request covers another head.",
+    description: "Read one of this session's review sessions: state (requested, running, completed, failed, cancelled), reviewer, reason, its round (epoch, round, attempt, mode and the files in scope), and once it ends its verdict (valid, consumed, effectiveVote, failureClass, validationErrors), a valid report's findings, and the reviewer's structured output (up to 256 KiB). A snapshot preparation failure may include a sanitized stage, cause, retryable flag and correlation ID. stale is true once a newer review of the pull request covers another head.",
     inputSchema: { type: "object", properties: { reviewSessionId: { type: "string" } }, required: ["reviewSessionId"], additionalProperties: false },
     handler: async (args, deps) => {
       if (!deps.selfSessionId || typeof args?.reviewSessionId !== "string") return errorResult("reviewSessionId and a session identity are required");
@@ -3389,25 +3618,6 @@ export const TOOLS: McpTool[] = [
     },
   },
   {
-    name: "list_runs",
-    description: "List multi-agent runs and their member session ids.",
-    inputSchema: { type: "object", properties: {}, additionalProperties: false },
-    handler: async (_args, deps) => {
-      const r = await cpFetch(deps, "GET", "/api/runs");
-      if (!r.ok) return errorResult(r.message);
-      const runs = capArray(r.data?.runs).map((run) => ({
-        id: run?.id,
-        title: run?.title,
-        prompt: truncate(String(run?.prompt ?? ""), MAX_LINE),
-        workspaceId: run?.workspaceId ?? null,
-        sessionIds: capArray(run?.sessionIds),
-        createdAt: run?.createdAt,
-        updatedAt: run?.updatedAt,
-      }));
-      return textResult({ runs });
-    },
-  },
-  {
     name: "list_governance_policies",
     description: "List stored and built-in governance policies with their exact scopes and conditions.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
@@ -3440,97 +3650,6 @@ export const TOOLS: McpTool[] = [
       return textResult({ policy: mapGovernancePolicy(policy) });
     },
   },
-  {
-    name: "list_workflows",
-    description: "List the latest immutable workflow definitions and their graph roles.",
-    inputSchema: {
-      type: "object",
-      properties: { limit: { type: "integer", minimum: 1, maximum: 100 } },
-      additionalProperties: false,
-    },
-    handler: async (args, deps) => {
-      const limit = Math.min(100, Math.max(1, typeof args?.limit === "number" ? Math.floor(args.limit) : 100));
-      const r = await cpFetch(deps, "GET", `/api/workflows?limit=${limit}`);
-      if (!r.ok) return errorResult(r.message);
-      return textResult({ workflows: capArray(r.data).map((definition) => mapWorkflowDefinition(definition)) });
-    },
-  },
-  {
-    name: "get_workflow",
-    description: "Inspect one workflow definition with exact topology and contracts plus bounded prompt previews.",
-    inputSchema: {
-      type: "object",
-      properties: { workflowId: { type: "string" }, version: { type: "integer", minimum: 1 } },
-      required: ["workflowId"],
-      additionalProperties: false,
-    },
-    handler: async (args, deps) => {
-      if (typeof args?.workflowId !== "string" || !args.workflowId) return errorResult("workflowId is required");
-      const query = typeof args.version === "number" ? `?version=${Math.floor(args.version)}` : "";
-      const r = await cpFetch(deps, "GET", `/api/workflows/${encodeURIComponent(args.workflowId)}${query}`);
-      if (!r.ok) return errorResult(r.message);
-      return textResult({ workflow: mapWorkflowDefinition(r.data, true) });
-    },
-  },
-  {
-    name: "get_workflow_node",
-    description: "Inspect one exact workflow node, including its complete validated prompt and artifact contracts.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        workflowId: { type: "string" },
-        version: { type: "integer", minimum: 1 },
-        nodeId: { type: "string" },
-      },
-      required: ["workflowId", "nodeId"],
-      additionalProperties: false,
-    },
-    handler: async (args, deps) => {
-      if (typeof args?.workflowId !== "string" || !args.workflowId || typeof args?.nodeId !== "string" || !args.nodeId) {
-        return errorResult("workflowId and nodeId are required");
-      }
-      const query = typeof args.version === "number" ? `?version=${Math.floor(args.version)}` : "";
-      const r = await cpFetch(deps, "GET", `/api/workflows/${encodeURIComponent(args.workflowId)}${query}`);
-      if (!r.ok) return errorResult(r.message);
-      const node = capArray(r.data?.nodes, 64).find((candidate) => candidate?.nodeId === args.nodeId);
-      if (!node) return errorResult(`workflow node '${args.nodeId}' was not found`);
-      return textResult({ node: mapWorkflowNode(node, true) });
-    },
-  },
-  {
-    name: "list_workflow_instances",
-    description: "List workflow instances, optionally restricted to one run, with node status summaries.",
-    inputSchema: {
-      type: "object",
-      properties: { runId: { type: "string" }, limit: { type: "integer", minimum: 1, maximum: 100 } },
-      additionalProperties: false,
-    },
-    handler: async (args, deps) => {
-      const query = new URLSearchParams();
-      if (typeof args?.runId === "string" && args.runId) query.set("runId", args.runId);
-      query.set("limit", String(Math.min(100, Math.max(1, typeof args?.limit === "number" ? Math.floor(args.limit) : 100))));
-      const r = await cpFetch(deps, "GET", `/api/workflow-instances?${query.toString()}`);
-      if (!r.ok) return errorResult(r.message);
-      return textResult({ instances: capArray(r.data).map((instance) => mapWorkflowInstance(instance)) });
-    },
-  },
-  {
-    name: "get_workflow_instance",
-    description: "Inspect one workflow instance with its graph, attempts, events, and exact ready or waiting nodes.",
-    inputSchema: {
-      type: "object",
-      properties: { instanceId: { type: "string" } },
-      required: ["instanceId"],
-      additionalProperties: false,
-    },
-    handler: async (args, deps) => {
-      if (typeof args?.instanceId !== "string" || !args.instanceId) return errorResult("instanceId is required");
-      const r = await cpFetch(deps, "GET", `/api/workflow-instances/${encodeURIComponent(args.instanceId)}`);
-      if (!r.ok) return errorResult(r.message);
-      return textResult({ instance: mapWorkflowInstance(r.data, true) });
-    },
-  },
-
   /* ---------------- MUTATIONS (each call parks on a human card) ----------- */
   {
     name: "upsert_governance_policy",
@@ -3566,122 +3685,6 @@ export const TOOLS: McpTool[] = [
       const r = await cpFetch(deps, "DELETE", `/api/governance/policies/${encodeURIComponent(args.policyId)}`);
       if (!r.ok) return errorResult(r.message);
       return textResult({ deleted: true, policyId: args.policyId });
-    },
-  },
-  {
-    name: "create_workflow_definition",
-    description: "Create a validated custom workflow definition at immutable version 1. Subject to session permissions and governance policies.",
-    inputSchema: {
-      type: "object",
-      properties: WORKFLOW_SPEC_PROPERTIES,
-      required: ["name", "maxTransitions", "nodes", "edges"],
-      additionalProperties: false,
-    },
-    handler: async (args, deps) => {
-      const body = {
-        name: args?.name,
-        ...(args?.description !== undefined ? { description: args.description } : {}),
-        maxTransitions: args?.maxTransitions,
-        nodes: args?.nodes,
-        edges: args?.edges,
-      };
-      const r = await cpFetch(deps, "POST", "/api/workflows", body);
-      if (!r.ok) return errorResult(r.message);
-      return textResult({ workflow: mapWorkflowDefinition(r.data, true) });
-    },
-  },
-  {
-    name: "create_workflow_version",
-    description: "Create the next immutable version of an existing custom workflow definition. Subject to session permissions and governance policies.",
-    inputSchema: {
-      type: "object",
-      properties: { workflowId: { type: "string" }, ...WORKFLOW_SPEC_PROPERTIES },
-      required: ["workflowId", "name", "maxTransitions", "nodes", "edges"],
-      additionalProperties: false,
-    },
-    handler: async (args, deps) => {
-      if (typeof args?.workflowId !== "string" || !args.workflowId) return errorResult("workflowId is required");
-      const body = {
-        name: args.name,
-        ...(args.description !== undefined ? { description: args.description } : {}),
-        maxTransitions: args.maxTransitions,
-        nodes: args.nodes,
-        edges: args.edges,
-      };
-      const r = await cpFetch(deps, "POST", `/api/workflows/${encodeURIComponent(args.workflowId)}/versions`, body);
-      if (!r.ok) return errorResult(r.message);
-      return textResult({ workflow: mapWorkflowDefinition(r.data, true) });
-    },
-  },
-  {
-    name: "create_workflow_run",
-    description: "Create a role-bound workflow run whose workers wait for exact node dispatch. A pending human approval returns after about 45 seconds, stating how long the control plane keeps it pending between calls; repeat the identical call promptly, without ending your turn, to keep waiting. Subject to session permissions and governance policies.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        runnerId: { type: "string" },
-        workspaceId: { type: "string" },
-        workflowId: { type: "string" },
-        workflowVersion: { type: "integer", minimum: 1 },
-        task: { type: "string" },
-        title: { type: "string" },
-        useWorktree: { type: "boolean" },
-        agentBindings: { type: "object", additionalProperties: { type: "string" } },
-        providerAccountBindings: { type: "object", additionalProperties: { type: "string" }, description: "An accountRef from get_provider_account_selection whose canName is true, by the role's key in agentBindings. Overrides the Machine's account policy for that role; omit a role to let the policy choose" },
-        costBudgetUsd: { type: "number", minimum: 0 },
-        maxToolCalls: { type: "number", minimum: 0 },
-      },
-      required: ["runnerId", "workspaceId", "workflowId", "task"],
-      additionalProperties: false,
-    },
-    handler: async (args, deps) => {
-      if (typeof args?.runnerId !== "string" || typeof args?.workspaceId !== "string" ||
-          typeof args?.workflowId !== "string" || typeof args?.task !== "string" || !args.task.trim()) {
-        return errorResult("runnerId, workspaceId, workflowId, and a non-empty task are required");
-      }
-      const body: Json = {
-        runnerId: args.runnerId,
-        workspaceId: args.workspaceId,
-        workflowId: args.workflowId,
-        task: args.task,
-      };
-      for (const key of ["workflowVersion", "title", "useWorktree", "agentBindings", "providerAccountBindings", "costBudgetUsd", "maxToolCalls"]) {
-        if (args[key] !== undefined) body[key] = args[key];
-      }
-      if (args.providerAccountBindings !== undefined) {
-        const compatibilityError = await providerAccountChoiceCompatibilityError(deps, "memberProviderAccountChoice");
-        if (compatibilityError) return compatibilityError;
-      }
-      const r = await createWithSpawnApproval(deps, "the same create_workflow_run call", "/api/workflow-runs", body);
-      if (!r.ok) return errorResult(r.message);
-      return textResult({
-        run: { id: r.data?.run?.id, title: r.data?.run?.title, sessionIds: capArray(r.data?.run?.sessionIds) },
-        sessions: capArray(r.data?.sessions).map(mapSession),
-        instance: mapWorkflowInstance(r.data?.instance, true),
-      });
-    },
-  },
-  {
-    name: "dispatch_workflow_node",
-    description: "Dispatch one ready workflow agent node with a caller-stable idempotency key. Subject to session permissions and governance policies.",
-    inputSchema: {
-      type: "object",
-      properties: { instanceId: { type: "string" }, nodeId: { type: "string" }, dispatchKey: { type: "string" } },
-      required: ["instanceId", "nodeId", "dispatchKey"],
-      additionalProperties: false,
-    },
-    handler: async (args, deps) => {
-      if (![args?.instanceId, args?.nodeId, args?.dispatchKey].every((value) => typeof value === "string" && value)) {
-        return errorResult("instanceId, nodeId, and dispatchKey are required");
-      }
-      const r = await cpFetch(
-        deps,
-        "POST",
-        `/api/workflow-instances/${encodeURIComponent(args.instanceId)}/nodes/${encodeURIComponent(args.nodeId)}/dispatch`,
-        { dispatchKey: args.dispatchKey },
-      );
-      if (!r.ok) return errorResult(r.message);
-      return textResult(r.data);
     },
   },
   {
@@ -3762,89 +3765,6 @@ export const TOOLS: McpTool[] = [
     },
   },
   {
-    name: "create_workflow_artifact",
-    description: "Publish an immutable, attributed workflow artifact for a run or worker session. For an image file use attach_session_artifact instead, which reads the file from disk. Subject to session permissions and governance policies.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        runId: { type: "string" },
-        sessionId: { type: "string" },
-        kind: { type: "string", enum: ["html_preview", "patch", "review_report", "screenshot", "test_log", "verdict"] },
-        name: { type: "string" },
-        mimeType: { type: "string" },
-        encoding: { type: "string", enum: ["utf8", "base64", "json"] },
-        data: { type: "string" },
-        metadata: { type: "object" },
-      },
-      required: ["kind", "name", "mimeType", "encoding", "data"],
-      additionalProperties: false,
-    },
-    handler: async (args, deps) => {
-      if (!args?.runId && !args?.sessionId) return errorResult("runId or sessionId is required");
-      const body: Json = {};
-      for (const key of ["runId", "sessionId", "kind", "name", "mimeType", "encoding", "data", "metadata"]) {
-        if (args[key] !== undefined) body[key] = args[key];
-      }
-      const path = args.kind === "screenshot" ? "/api/artifacts/screenshots" : "/api/artifacts";
-      const r = await cpFetch(deps, "POST", path, body);
-      if (!r.ok) return errorResult(r.message);
-      return textResult({ artifact: { ...r.data, data: undefined } });
-    },
-  },
-  {
-    name: "complete_workflow_attempt",
-    description: "Complete an awaiting workflow attempt with exact artifact-contract bindings. Subject to session permissions and governance policies.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        attemptId: { type: "string" },
-        outcome: { type: "string", enum: ["success", "failure", "accepted", "changes_requested", "rejected"] },
-        outputs: { type: "object", additionalProperties: { type: "string" } },
-        error: { type: "string" },
-      },
-      required: ["attemptId", "outcome"],
-      additionalProperties: false,
-    },
-    handler: async (args, deps) => {
-      if (typeof args?.attemptId !== "string" || !args.attemptId || typeof args?.outcome !== "string") {
-        return errorResult("attemptId and outcome are required");
-      }
-      const body: Json = { outcome: args.outcome };
-      if (args.outputs !== undefined) body.outputs = args.outputs;
-      if (args.error !== undefined) body.error = args.error;
-      const r = await cpFetch(deps, "POST", `/api/workflow-attempts/${encodeURIComponent(args.attemptId)}/complete`, body);
-      if (!r.ok) return errorResult(r.message);
-      return textResult({ instance: mapWorkflowInstance(r.data, true) });
-    },
-  },
-  {
-    name: "resolve_workflow_gate",
-    description: "Resolve a waiting human workflow gate; named policy decisions remain non-bypassable. Subject to session permissions and governance policies.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        instanceId: { type: "string" },
-        nodeId: { type: "string" },
-        outcome: { type: "string", enum: ["success", "failure"] },
-      },
-      required: ["instanceId", "nodeId", "outcome"],
-      additionalProperties: false,
-    },
-    handler: async (args, deps) => {
-      if (![args?.instanceId, args?.nodeId, args?.outcome].every((value) => typeof value === "string" && value)) {
-        return errorResult("instanceId, nodeId, and outcome are required");
-      }
-      const r = await cpFetch(
-        deps,
-        "POST",
-        `/api/workflow-instances/${encodeURIComponent(args.instanceId)}/nodes/${encodeURIComponent(args.nodeId)}/resolve`,
-        { outcome: args.outcome },
-      );
-      if (!r.ok) return errorResult(r.message);
-      return textResult({ instance: mapWorkflowInstance(r.data, true) });
-    },
-  },
-  {
     name: "create_worktree",
     description: "Create and select a session worktree at an exact branch and optional base ref. Under platform isolation the result reports whether the live provider process can already write and commit there; when it cannot, follow the result's nextStep. Subject to session permissions and governance policies.",
     inputSchema: {
@@ -3866,23 +3786,49 @@ export const TOOLS: McpTool[] = [
       const body: Json = { branch: args.branch, progress: true };
       if (typeof args.baseRef === "string") body.baseRef = args.baseRef;
       const path = `/api/sessions/${encodeURIComponent(sessionId)}/worktrees`;
-      let result = await cpFetch(deps, "POST", path, body, SESSION_WORKTREE_CREATE_CLIENT_TIMEOUT_MS);
-      while (result.ok && result.data?.operation?.status === "in_progress") {
-        if (!await cancellableSleep(deps, 1_000)) {
-          return errorResult(
-            "request cancelled after the control plane acknowledged the worktree operation; " +
-            "it may still complete — inspect current state before retrying",
-          );
+      let acknowledgedId: string | undefined;
+      const unknown = (detail: string) => errorResult(JSON.stringify({
+        outcome: "unknown",
+        error: `Worktree creation outcome unknown. ${detail} Check the target session's worktrees in Wollipog ` +
+          "or run git worktree list in its repository before retrying.",
+      }));
+      for (;;) {
+        const result = await cpFetch(deps, "POST", path, body, SESSION_WORKTREE_CREATE_CLIENT_TIMEOUT_MS);
+        const operation = result.data?.operation;
+        if (!result.ok) {
+          // An unsent poll (for example, a FIFO that never opened) says nothing about the
+          // acknowledged create. Only a correlated terminal failure can settle it.
+          const correlatedFailure = operation?.status === "failed" && operation.id === acknowledgedId;
+          const uncertain = !result.notSent && (result.status === undefined || result.status >= 500);
+          // Older control planes also returned 409 for an unconfirmed runner reply.
+          const legacyUnconfirmed = result.status === 409 && operation?.status === "failed" && [
+            "runner did not respond in time",
+            "runner disconnected before the request completed (it may or may not have run)",
+            "unexpected runner reply",
+            "mismatched runner worktree reply",
+          ].includes(operation.error);
+          return uncertain || legacyUnconfirmed || (acknowledgedId && !correlatedFailure)
+            ? unknown(result.message)
+            : errorResult(result.message);
         }
-        // Repeating the exact coordinates joins the existing v113 operation. Against an older
-        // control plane the first response remains the complete legacy result and never loops.
-        result = await cpFetch(deps, "POST", path, body, SESSION_WORKTREE_CREATE_CLIENT_TIMEOUT_MS);
+        if (acknowledgedId && operation?.id !== acknowledgedId) {
+          return unknown("The control plane did not return the acknowledged operation.");
+        }
+        if (operation?.status === "failed") {
+          return errorResult(operation.error ?? "worktree operation failed");
+        }
+        if (operation?.status !== "in_progress" || typeof operation.id !== "string") {
+          return result.data?.worktree?.branch === args.branch && typeof result.data.worktree.path === "string"
+            ? textResult(mapWorktreeResult(result.data))
+            : unknown("The control plane did not return a worktree result.");
+        }
+        acknowledgedId = operation.id;
+        if (!await cancellableSleep(deps, 1_000)) {
+          return unknown("Request cancelled after the control plane acknowledged the worktree operation. It may still complete.");
+        }
+        // Repeating the exact coordinates joins the existing progress-aware operation. A legacy
+        // synchronous response already carries the full result, so it never enters this loop.
       }
-      if (!result.ok) return errorResult(result.message);
-      if (result.data?.operation?.status === "failed") {
-        return errorResult(result.data.operation.error ?? "worktree operation failed");
-      }
-      return textResult(mapWorktreeResult(result.data));
     },
   },
   {
@@ -3925,6 +3871,22 @@ export const TOOLS: McpTool[] = [
       const r = await cpFetch(deps, "POST", `/api/sessions/${encodeURIComponent(sessionId)}/worktrees/select`, { path: args.path });
       if (!r.ok) return errorResult(r.message);
       return textResult(mapWorktreeResult(r.data));
+    },
+  },
+  {
+    name: "create_temporary_branch",
+    description: "Create a new temporary remote branch at a commit already contained in the default branch. Uses your campaign repository and refuses an existing ref. Returns a server-recorded creation receipt bound to your campaign and session, required for typed temporary branch deletion. Reuse requestId only with identical coordinates; uncertain creation is never replayed or claimed as owned. Historical or shell-created branches retain person-owned deletion.",
+    inputSchema: {
+      type: "object", properties: { requestId: { type: "string", maxLength: 128 }, branch: { type: "string" },
+        headSha: { type: "string", pattern: "^[0-9a-f]{40}$" } },
+      required: ["requestId", "branch", "headSha"], additionalProperties: false,
+    },
+    handler: async (args, deps) => {
+      if (!args || typeof args.requestId !== "string" || typeof args.branch !== "string" || typeof args.headSha !== "string" ||
+          Object.keys(args).some((key) => !["requestId", "branch", "headSha"].includes(key))) return errorResult("requestId, branch and headSha are required; creation acts only on your own campaign session");
+      const r = await cpFetch(deps, "POST", `/api/sessions/${encodeURIComponent(deps.selfSessionId)}/temporary-branches`, args,
+        TEMPORARY_BRANCH_CREATION_RPC_TIMEOUT_MS + 15_000);
+      return r.ok ? textResult(r.data) : errorResult(r.message);
     },
   },
   {
@@ -4183,7 +4145,7 @@ export const TOOLS: McpTool[] = [
   },
   {
     name: "stop_session",
-    description: "Stop a descendant session's agent process. Subject to session permissions and governance policies.",
+    description: "Stop a descendant session's agent process or the reviewer process for your own terminal review. Subject to session permissions and governance policies.",
     inputSchema: {
       type: "object",
       properties: { sessionId: { type: "string" } },
@@ -4260,7 +4222,7 @@ export const TOOLS: McpTool[] = [
   },
   {
     name: "restart_session",
-    description: "Restart a stopped descendant session, subject to its parent's available live-child slots. Subject to session permissions and governance policies.",
+    description: "Restart a stopped descendant session, subject to its parent's available live-child slots. The result can report an initial prompt left behind by Stop. Subject to session permissions and governance policies.",
     inputSchema: {
       type: "object",
       properties: { sessionId: { type: "string" } },
@@ -4274,12 +4236,14 @@ export const TOOLS: McpTool[] = [
       }
       const r = await cpFetch(deps, "POST", `/api/sessions/${encodeURIComponent(args.sessionId)}/restart`);
       if (!r.ok) return errorResult(r.message);
-      return textResult({ session: mapSession(r.data) });
+      return textResult({ session: mapSession(r.data),
+        ...(typeof r.data?.initialPromptWarning === "string" ? { initialPromptWarning: r.data.initialPromptWarning } : {}),
+      });
     },
   },
   {
     name: "archive_session",
-    description: "Archive a descendant session without deleting its history. Existing stop-before-archive and visibility checks apply.",
+    description: "Archive a descendant session or the reviewer session for your own terminal review. This keeps its history. Existing stop-before-archive and visibility checks apply.",
     inputSchema: {
       type: "object",
       properties: { sessionId: { type: "string" } },
@@ -4347,58 +4311,6 @@ export const TOOLS: McpTool[] = [
       const r = await cpFetch(deps, "POST", `/api/sessions/${encodeURIComponent(args.sessionId)}/config`, body);
       if (!r.ok) return errorResult(r.message);
       return textResult({ session: mapSession(r.data) });
-    },
-  },
-  {
-    name: "create_run",
-    description:
-      "Start a multi-agent run: the same task fanned out to several agents in isolated worktrees. A pending human approval returns after about 45 seconds, stating how long the control plane keeps it pending between calls; repeat the identical call promptly, without ending your turn, to keep waiting. Subject to session permissions and governance policies.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        runnerId: { type: "string" },
-        workspaceId: { type: "string" },
-        agentIds: { type: "array", items: { type: "string" }, minItems: 1 },
-        task: { type: "string" },
-        title: { type: "string" },
-        costBudgetUsd: { type: "number" },
-        maxToolCalls: { type: "number" },
-        providerAccountIds: { type: "object", additionalProperties: { type: "string" }, description: "An accountRef from get_provider_account_selection whose canName is true, by agent id. Overrides the Machine's account policy for that member; omit a member to let the policy choose" },
-      },
-      required: ["runnerId", "workspaceId", "agentIds", "task"],
-      additionalProperties: false,
-    },
-    handler: async (args, deps) => {
-      if (
-        typeof args?.runnerId !== "string" ||
-        typeof args?.workspaceId !== "string" ||
-        !Array.isArray(args?.agentIds) ||
-        args.agentIds.length === 0 ||
-        typeof args?.task !== "string" ||
-        !args.task.trim()
-      ) {
-        return errorResult("runnerId, workspaceId, agentIds (non-empty), and task are required");
-      }
-      const body: Json = {
-        runnerId: args.runnerId,
-        workspaceId: args.workspaceId,
-        agentIds: args.agentIds,
-        task: args.task,
-      };
-      if (typeof args.title === "string") body.title = args.title;
-      if (typeof args.costBudgetUsd === "number") body.costBudgetUsd = args.costBudgetUsd;
-      if (typeof args.maxToolCalls === "number") body.maxToolCalls = args.maxToolCalls;
-      if (args.providerAccountIds !== undefined) {
-        const compatibilityError = await providerAccountChoiceCompatibilityError(deps, "memberProviderAccountChoice");
-        if (compatibilityError) return compatibilityError;
-        body.providerAccountIds = args.providerAccountIds;
-      }
-      const r = await createWithSpawnApproval(deps, "the same create_run call", "/api/runs", body);
-      if (!r.ok) return errorResult(r.message);
-      return textResult({
-        run: { id: r.data?.run?.id, title: r.data?.run?.title, sessionIds: capArray(r.data?.run?.sessionIds) },
-        sessions: capArray(r.data?.sessions).map(mapSession),
-      });
     },
   },
 ];

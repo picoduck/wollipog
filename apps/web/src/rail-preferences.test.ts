@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { after, before, beforeEach, test } from "node:test";
-import { DEFAULT_EXPERIMENT_FLAGS } from "./experiments.js";
 import { saveInstanceStorageValue } from "./instance-storage.js";
 import { GLOBAL_VIEW_ITEMS } from "./navigation.js";
 import {
@@ -58,19 +57,44 @@ test("absent, garbage, and non-object payloads all fall back to the canonical de
 });
 
 test("with no saved preferences the rail follows the Work, Oversight and Records groups", () => {
-  // docs/design-system.md §4.1. Projects is daily work, so it answers 3.
+  // docs/design-system.md §4.1. Assistants follows Sessions (#4690), so it answers 2.
   const preferences = getRailPreferences();
   assert.deepEqual([...preferences.order],
-    ["inbox", "automations", "projects", "runs", "pods", "runners", "skills", "archived", "usage"]);
+    ["inbox", "assistants", "automations", "projects", "runners", "skills", "archived", "usage"]);
   assert.deepEqual(
     [...new Set(GLOBAL_VIEW_ITEMS.map((item) => item.group))],
     ["work", "oversight", "records"],
     "each group is one contiguous run of the default order",
   );
-  const flags = { ...DEFAULT_EXPERIMENT_FLAGS, multiAgent: true, pods: true };
-  const visible = visibleRailViews(preferences, flags);
-  assert.equal(railDigits(visible).get("projects"), "3");
-  assert.equal(railViewForDigit(visible, "3"), "projects");
+  const visible = visibleRailViews(preferences);
+  assert.equal(railDigits(visible).get("assistants"), "2");
+  assert.equal(railViewForDigit(visible, "2"), "assistants");
+  assert.equal(railDigits(visible).get("automations"), "3");
+  assert.equal(railDigits(visible).get("projects"), "4");
+});
+
+test("a rail order saved under the previous default keeps it, and Reset to Default moves Assistants second", () => {
+  // The default from #4664 until #4690, saved whole by any rail edit (hiding Usage here).
+  const previousDefault = ["inbox", "automations", "projects", "assistants", "runs", "pods", "runners", "skills", "archived", "usage"];
+  saveInstanceStorageValue(
+    RAIL_PREFERENCES_STORAGE_KEY,
+    JSON.stringify({ v: 1, order: previousDefault, hidden: ["usage"], phoneBar: ["inbox", "projects", "runners", "automations"] }),
+  );
+  resetRailPreferencesForTest();
+  const preferences = getRailPreferences();
+  assert.deepEqual([...preferences.order], previousDefault.filter((id) => id !== "pods" && id !== "runs"), "a saved order is never re-sorted into the new default");
+  assert.deepEqual(preferences.phoneBar, ["inbox", "projects", "runners", "automations"], "a chosen phone bar is kept");
+  assert.equal(railPreferencesAreDefault(preferences), false, "so Reset to Default is offered");
+  const visible = visibleRailViews(preferences);
+  assert.equal(railViewForDigit(visible, "2"), "automations");
+  assert.equal(railViewForDigit(visible, "4"), "assistants");
+
+  resetRailPreferences();
+  resetRailPreferencesForTest();
+  const reset = getRailPreferences();
+  assert.deepEqual([...reset.order], CANONICAL);
+  assert.equal(reset.order[1], "assistants");
+  assert.deepEqual(phoneBarViews(reset), ["inbox", "assistants", "projects", "runners"]);
 });
 
 test("a version-1 rail preference saved before the regrouping keeps its order, hidden items and digits", () => {
@@ -82,14 +106,16 @@ test("a version-1 rail preference saved before the regrouping keeps its order, h
   );
   resetRailPreferencesForTest();
   const preferences = getRailPreferences();
-  assert.deepEqual([...preferences.order], previousDefault, "a saved order is never re-sorted into the new default");
+  // Assistants (#4664) is newer than the save, so it joins after its canonical predecessor,
+  // Sessions; every saved destination keeps its place relative to the others.
+  assert.deepEqual([...preferences.order], ["inbox", "assistants", ...previousDefault.slice(1).filter((id) => id !== "pods" && id !== "runs")],
+    "a saved order is never re-sorted into the new default");
   assert.deepEqual([...preferences.hidden], ["archived"]);
   assert.equal(railPreferencesAreDefault(preferences), false);
-  const flags = { ...DEFAULT_EXPERIMENT_FLAGS, multiAgent: true, pods: true };
-  const digits = railDigits(visibleRailViews(preferences, flags));
+  const digits = railDigits(visibleRailViews(preferences));
   assert.deepEqual(
     [...digits],
-    [["inbox", "1"], ["automations", "2"], ["runs", "3"], ["pods", "4"], ["runners", "5"], ["skills", "6"], ["projects", "7"], ["usage", "8"]],
+    [["inbox", "1"], ["assistants", "2"], ["automations", "3"], ["runners", "4"], ["skills", "5"], ["projects", "6"], ["usage", "7"]],
   );
 });
 
@@ -117,11 +143,11 @@ test("removed destinations drop silently and never-saved ones join beside their 
   const preferences = parseRailPreferences(JSON.stringify({
     v: 1,
     order: ["usage", "inbox", "board", "automations", "runs", "pods", "runners", "skills", "projects", "archived"],
-    hidden: ["board", "pods"],
+    hidden: ["board", "pods", "skills"],
   }));
   assert.deepEqual([...preferences.order].sort(), [...CANONICAL].sort(), "every known destination exactly once");
   assert.equal(preferences.order[0], "usage", "the user's order survives the dropped name");
-  assert.deepEqual([...preferences.hidden], ["pods"], "a removed name cannot stay hidden");
+  assert.deepEqual([...preferences.hidden], ["skills"], "a removed name cannot stay hidden");
 
   // A destination this save never knew (drop Skills from the save): it re-enters after its
   // nearest surviving canonical predecessor (Connections), not at the end of the list.
@@ -141,17 +167,16 @@ test("Sessions is required: neither a save nor the setter can hide it", () => {
   assert.equal(getRailPreferences().hidden.has("inbox"), false);
 });
 
-test("digits derive solely from the visible order and skip hidden or gated destinations", () => {
+test("digits derive solely from the visible order and skip hidden destinations", () => {
   const preferences: RailPreferences = { order: CANONICAL, hidden: new Set(["automations"]), labels: false };
-  const flags = { ...DEFAULT_EXPERIMENT_FLAGS, multiAgent: false, pods: false };
-  const visible = visibleRailViews(preferences, flags);
-  assert.deepEqual(visible, ["inbox", "projects", "runners", "skills", "archived", "usage"]);
+  const visible = visibleRailViews(preferences);
+  assert.deepEqual(visible, ["inbox", "assistants", "projects", "runners", "skills", "archived", "usage"]);
   const digits = railDigits(visible);
   assert.equal(digits.get("inbox"), "1");
-  assert.equal(digits.get("projects"), "2", "a hidden destination consumes no slot");
-  assert.equal(digits.get("usage"), "6");
-  assert.equal(railViewForDigit(visible, "2"), "projects");
-  assert.equal(railViewForDigit(visible, "7"), null, "a digit past the visible list is inert");
+  assert.equal(digits.get("projects"), "3", "a hidden destination consumes no slot");
+  assert.equal(digits.get("usage"), "7");
+  assert.equal(railViewForDigit(visible, "3"), "projects");
+  assert.equal(railViewForDigit(visible, "8"), null, "a digit past the visible list is inert");
 });
 
 test("the tenth visible destination gets 0 and later ones get nothing", () => {
@@ -181,55 +206,48 @@ test("reconcileRailOrder is deterministic for an empty save", () => {
   assert.deepEqual(reconcileRailOrder([]), CANONICAL);
 });
 
-const ALL_ON = { ...DEFAULT_EXPERIMENT_FLAGS, multiAgent: true, pods: true };
-const ALL_OFF = { ...DEFAULT_EXPERIMENT_FLAGS, multiAgent: false, pods: false };
-
-test("the default phone bar is Sessions, Projects, Connections and Automations whatever the experiments", () => {
-  // Slicing the rail order let experiments take the phone's four slots and pushed Projects and
-  // Connections into More (#1959).
-  for (const flags of [ALL_ON, ALL_OFF]) {
-    assert.deepEqual(phoneBarViews(defaultRailPreferences(), flags), ["inbox", "projects", "runners", "automations"]);
-  }
+test("the default phone bar is Sessions, Assistants, Projects and Connections", () => {
+  assert.deepEqual(phoneBarViews(defaultRailPreferences()), ["inbox", "assistants", "projects", "runners"]);
   // Reordering the rail reorders digits and More, not the bar.
   const reordered: RailPreferences = { order: [...CANONICAL].reverse(), hidden: new Set(), labels: false };
-  assert.deepEqual(phoneBarViews(reordered, ALL_ON), ["inbox", "projects", "runners", "automations"]);
+  assert.deepEqual(phoneBarViews(reordered), ["inbox", "assistants", "projects", "runners"]);
 });
 
-test("a hidden default tab is filled in place by the next visible non-experimental destination", () => {
+test("a hidden default tab is filled in place by the next visible destination", () => {
   const hideProjects: RailPreferences = { order: CANONICAL, hidden: new Set(["projects"]), labels: false };
-  assert.deepEqual(phoneBarViews(hideProjects, ALL_ON), ["inbox", "skills", "runners", "automations"],
-    "Multi-Agent Runs and Pods come first in rail order, but never fill a slot");
+  assert.deepEqual(phoneBarViews(hideProjects), ["inbox", "assistants", "automations", "runners"]);
+  const hideAutomationsToo: RailPreferences = { order: CANONICAL, hidden: new Set(["projects", "automations"]), labels: false };
+  assert.deepEqual(phoneBarViews(hideAutomationsToo), ["inbox", "assistants", "skills", "runners"]);
   // The filler follows the user's rail order, not the canonical one.
   const usageFirst: RailPreferences = {
     order: ["usage", ...CANONICAL.filter((name) => name !== "usage")],
     hidden: new Set(["projects"]),
     labels: false,
   };
-  assert.deepEqual(phoneBarViews(usageFirst, ALL_ON), ["inbox", "usage", "runners", "automations"]);
-  // Hide enough and the bar shrinks rather than taking an experiment.
+  assert.deepEqual(phoneBarViews(usageFirst), ["inbox", "assistants", "usage", "runners"]);
+  // Hide enough and the bar shrinks when there is no available filler.
   const sparse: RailPreferences = {
     order: CANONICAL,
-    hidden: new Set(["projects", "runners", "automations", "skills", "archived", "usage"]),
+    hidden: new Set(["projects", "assistants", "runners", "automations", "skills", "archived", "usage"]),
     labels: false,
   };
-  assert.deepEqual(phoneBarViews(sparse, ALL_ON), ["inbox"]);
+  assert.deepEqual(phoneBarViews(sparse), ["inbox"]);
 });
 
-test("a chosen phone bar overrides the default and may hold an experiment the user put there", () => {
-  const chosen: RailPreferences = { order: CANONICAL, hidden: new Set(), phoneBar: ["runs", "inbox", "usage", "pods"], labels: false };
-  assert.deepEqual(phoneBarViews(chosen, ALL_ON), ["runs", "inbox", "usage", "pods"]);
-  // Turned off, the experiments' slots are topped up in place from the rail order.
-  assert.deepEqual(phoneBarViews(chosen, ALL_OFF), ["automations", "inbox", "usage", "projects"]);
+test("a chosen phone bar overrides the default", () => {
+  const chosen: RailPreferences = { order: CANONICAL, hidden: new Set(), phoneBar: ["automations", "inbox", "usage", "skills"], labels: false };
+  assert.deepEqual(phoneBarViews(chosen), ["automations", "inbox", "usage", "skills"]);
+  assert.deepEqual(phoneBarViews({ ...chosen, hidden: new Set(["automations"]) }), ["assistants", "inbox", "usage", "skills"]);
   // A choice shorter than the bar is topped up at its end.
   const short: RailPreferences = { order: CANONICAL, hidden: new Set(), phoneBar: ["usage"], labels: false };
-  assert.deepEqual(phoneBarViews(short, ALL_ON), ["usage", "inbox", "automations", "projects"]);
+  assert.deepEqual(phoneBarViews(short), ["usage", "inbox", "assistants", "automations"]);
 });
 
 test("the phone bar choice is parsed defensively, survives edits and is cleared by reset", () => {
   const parsed = parseRailPreferences(JSON.stringify({
     v: 1, order: CANONICAL, hidden: [], phoneBar: ["usage", "board", 7, "usage", "inbox", "runs", "pods", "skills"],
   }));
-  assert.deepEqual(parsed.phoneBar, ["usage", "inbox", "runs", "pods"],
+  assert.deepEqual(parsed.phoneBar, ["usage", "inbox", "skills"],
     "unknown names and repeats are dropped and the choice holds at most four");
   assert.equal(railPreferencesAreDefault(parsed), false);
   for (const phoneBar of [[], "usage", null, ["board"]]) {
@@ -270,14 +288,14 @@ test("a save from before labels loads with them off and keeps its order, hidden 
   const order = [...CANONICAL].reverse();
   saveInstanceStorageValue(
     RAIL_PREFERENCES_STORAGE_KEY,
-    JSON.stringify({ v: 1, order, hidden: ["usage"], phoneBar: ["runs"] }),
+    JSON.stringify({ v: 1, order, hidden: ["usage"], phoneBar: ["usage"] }),
   );
   resetRailPreferencesForTest();
   const preferences = getRailPreferences();
   assert.equal(preferences.labels, false);
   assert.deepEqual([...preferences.order], order);
   assert.deepEqual([...preferences.hidden], ["usage"]);
-  assert.deepEqual(preferences.phoneBar, ["runs"]);
+  assert.deepEqual(preferences.phoneBar, ["usage"]);
 });
 
 test("turning labels on persists per instance, notifies subscribers and survives every other write", () => {

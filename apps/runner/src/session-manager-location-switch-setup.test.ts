@@ -3,10 +3,12 @@ import { execFileSync } from "@wollipog/test-support/bounded-child-process";
 import type { RunnerToControlPlane, SessionLaunchSpec, SessionLocationSwitchMessage, SessionWorktreeView } from "@wollipog/protocol";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { createServer, type Socket } from "node:net";
 import { join } from "node:path";
 import { test } from "node:test";
 import { claudeProjectPathKey } from "./claude-background-work.js";
 import { SessionManager } from "./session-manager.js";
+import { shutdownLocationSwitchManagers, stopLocationSwitchManager } from "./test-support/location-switch-shutdown.js";
 import { SessionStore } from "./session-store.js";
 import { requestedSlot, requestedWorktreeBoundary, worktreeIdForPath, type WorktreeCleanupRecord } from "./worktree.js";
 
@@ -120,7 +122,7 @@ async function withSession(name: string, body: (h: Harness) => Promise<void>): P
         recoverBranch: "fix/install-link", ...overrides,
       }),
       restart: () => {
-        harness.manager.shutdownAll();
+        stopLocationSwitchManager(harness.manager);
         // A crashed process's session lock goes stale; model that rather than wait a minute.
         const lock = join(dataDir, "sessions", sessionId, "lock");
         if (existsSync(lock)) utimesSync(lock, new Date(0), new Date(0));
@@ -132,12 +134,56 @@ async function withSession(name: string, body: (h: Harness) => Promise<void>): P
     };
     await body(harness);
   } finally {
-    for (const manager of managers) manager.shutdownAll();
-    if (previousClaudeHome === undefined) delete process.env.CLAUDE_CONFIG_DIR;
-    else process.env.CLAUDE_CONFIG_DIR = previousClaudeHome;
-    await new Promise<void>((resolve) => setTimeout(resolve, 50));
+    try {
+      await shutdownLocationSwitchManagers(managers);
+    } finally {
+      if (previousClaudeHome === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = previousClaudeHome;
+    }
     rmSync(root, { recursive: true, force: true });
   }
+}
+
+for (const lane of ["worktree operation", "replacement before restart"] as const) {
+test(`fixture teardown waits for a ${lane} writer that outlives synchronous shutdown`, async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "wollipog-switch-shutdown-")));
+  const store = new SessionStore(join(root, "sessions"));
+  const manager = new SessionManager(() => {}, () => {}, store, "runner", undefined,
+    fakeProvider().factory as never, root, 2);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const internals = manager as unknown as {
+    runWorktreeOperation: (id: string, operation: () => Promise<void>) => Promise<void>;
+    providerAccountSwitches: Map<string, { entry: { client: { dispose(): void } }; promise: Promise<void> }>;
+  };
+  const writeLate = async () => {
+    await gate;
+    writeFileSync(join(root, "late-journal-write"), "settled");
+  };
+  const writer = lane === "worktree operation"
+    ? internals.runWorktreeOperation("s_shutdown_writer", writeLate) : writeLate();
+  if (lane === "replacement before restart") {
+    internals.providerAccountSwitches.set("s_shutdown_writer", { entry: { client: { dispose() {} } }, promise: writer });
+    stopLocationSwitchManager(manager);
+    assert.equal(internals.providerAccountSwitches.size, 0, "restart clears the original promise registry");
+  }
+  let settled = false;
+  const shutdown = shutdownLocationSwitchManagers([manager]).then(() => { settled = true; });
+  try {
+    // Longer than the removed sleep: elapsed time alone is never proof that this writer ended.
+    await new Promise<void>((resolve) => setTimeout(resolve, 100));
+    assert.equal(settled, false, "teardown must still own the directory while the writer is blocked");
+    release();
+    await writer;
+    await shutdown;
+    assert.equal(readFileSync(join(root, "late-journal-write"), "utf8"), "settled");
+  } finally {
+    release();
+    await writer;
+    await shutdown;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 }
 
 /** The configuration lives on the branch the switch recovers, as the base commit setup reads. */
@@ -842,7 +888,7 @@ test("a runner going down during setup keeps the approved switch owed, and gives
     await answerTrust(h, "trust");
     await waitFor(() => stderrText(h).some((text) => text.startsWith("Running worktree setup")), "setup did not start");
     await new Promise<void>((resolve) => setTimeout(resolve, 200));
-    h.manager.shutdownAll();
+    stopLocationSwitchManager(h.manager);
     await waitFor(() => docsWorktrees(h).length === 1, "the worktree was not released");
     await new Promise<void>((resolve) => setTimeout(resolve, 100));
     const meta = h.store.readMeta(h.sessionId)!;
@@ -1283,7 +1329,7 @@ test("a proof that cannot be written on a switch leaves no empty tree and no bra
   });
 });
 
-test("a proof that cannot be written on a request fails it before any setup runs, and the next request goes ahead", async () => {
+test("a proof that cannot be written on a request fails it before any setup runs, and the next request goes ahead", { timeout: 30_000 }, async () => {
   if (process.platform === "win32") return;
   await withSession("stamp-fails-request", async (h) => {
     const ranLog = join(h.root, "ran");
@@ -1304,12 +1350,127 @@ test("a proof that cannot be written on a request fails it before any setup runs
     assert.throws(() => git(h.docs, "rev-parse", "--verify", "refs/heads/fix/other"));
 
     allow();
-    const creating = h.manager.requestWorktree(h.sessionId, { baseRef: "config-base", branch: "fix/other" });
-    await answerTrust(h, "trust");
-    const { worktree } = await creating;
-    assert.equal(existsSync(worktree.path), true);
-    assert.equal(readFileSync(ranLog, "utf8"), "x");
+    // Hold Git's actual proof-deletion transaction open after activation commits.
+    const socketPath = join(h.root, "proof.sock");
+    let socket: Socket | undefined;
+    let connected!: (socket: Socket) => void;
+    const connection = new Promise<Socket>((resolve) => { connected = resolve; });
+    const server = createServer((client) => { socket = client; connected(client); });
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(socketPath, resolve);
+    });
+    const hook = join(h.docs, ".git", "hooks", "reference-transaction");
+    writeFileSync(hook, `#!${process.execPath}
+let input = '';
+process.stdin.on('data', chunk => { input += chunk; });
+process.stdin.on('end', () => {
+  if (process.argv[2] !== 'prepared' || !input.split('\\n').some(line => /^[0-9a-f]+ 0+ refs\\/worktree\\/wollipog-rollback\\//.test(line))) return;
+  const socket = require('net').connect(${JSON.stringify(socketPath)});
+  socket.on('error', () => process.exit(1));
+  socket.resume();
+});
+`, { mode: 0o755 });
+    let requestSettled = false;
+    const creating = h.manager.requestWorktree(h.sessionId, { baseRef: "config-base", branch: "fix/other" })
+      .then((result) => { requestSettled = true; return result; });
+    let gateTimeout: ReturnType<typeof setTimeout> | undefined;
+    let shutdown: Promise<void> | undefined;
+    try {
+      await answerTrust(h, "trust");
+      socket = await Promise.race([
+        connection,
+        new Promise<never>((_resolve, reject) => {
+          gateTimeout = setTimeout(() => reject(new Error("Git did not reach proof deletion")), 10_000);
+        }),
+      ]);
+      clearTimeout(gateTimeout);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(requestSettled, false, "the request must await its proof-deletion writer");
+      let teardownSettled = false;
+      shutdown = shutdownLocationSwitchManagers([h.manager]).then(() => { teardownSettled = true; });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(teardownSettled, false, "teardown must await the blocked Git writer");
+      socket.end();
+      const { worktree } = await creating;
+      await shutdown;
+      assert.equal(existsSync(worktree.path), true);
+      assert.equal(readFileSync(ranLog, "utf8"), "x");
+      assert.equal(git(worktree.path, "for-each-ref", "refs/worktree/wollipog-rollback"), "");
+    } finally {
+      clearTimeout(gateTimeout);
+      socket?.end();
+      try {
+        await creating;
+        await shutdown;
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+        rmSync(hook, { force: true });
+      }
+    }
   });
+});
+
+test("Location-switch replacement teardown waits for its proof-deletion writer", { timeout: 30_000 }, async () => {
+  if (process.platform === "win32") return;
+  let root!: string;
+  await withSession("replacement-proof-deletion", async (h) => {
+    root = h.root;
+    // Hold Git's actual proof-deletion transaction open after activation commits.
+    const socketPath = join(h.root, "proof.sock");
+    let socket: Socket | undefined;
+    let connected!: (socket: Socket) => void;
+    const connection = new Promise<Socket>((resolve) => { connected = resolve; });
+    const server = createServer((client) => { socket = client; connected(client); });
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(socketPath, resolve);
+    });
+    const hook = join(h.docs, ".git", "hooks", "reference-transaction");
+    mkdirSync(join(h.docs, ".git", "hooks"), { recursive: true });
+    writeFileSync(hook, `#!${process.execPath}
+let input = '';
+process.stdin.on('data', chunk => { input += chunk; });
+process.stdin.on('end', () => {
+  if (process.argv[2] !== 'prepared' || !input.split('\\n').some(line => /^[0-9a-f]+ 0+ refs\\/worktree\\/wollipog-rollback\\//.test(line))) return;
+  const socket = require('net').connect(${JSON.stringify(socketPath)});
+  socket.on('error', () => process.exit(1));
+  socket.resume();
+});
+`, { mode: 0o755 });
+    let gateTimeout: ReturnType<typeof setTimeout> | undefined;
+    let shutdown: Promise<void> | undefined;
+    try {
+      assert.deepEqual(await h.manager.requestLocationSwitch(h.message()), { ok: true });
+      socket = await Promise.race([
+        connection,
+        new Promise<never>((_resolve, reject) => {
+          gateTimeout = setTimeout(() => reject(new Error("Git did not reach replacement proof deletion")), 10_000);
+        }),
+      ]);
+      clearTimeout(gateTimeout);
+      await waitFor(() => h.providers[1]?.prompts.length === 1, "the replacement did not launch");
+      const worktreePath = h.store.readMeta(h.sessionId)!.worktreePath!;
+      assert.equal(h.store.readMeta(h.sessionId)?.workspaceId, "docs", "the move committed before deletion");
+      let teardownSettled = false;
+      shutdown = shutdownLocationSwitchManagers([h.manager]).then(() => { teardownSettled = true; });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(teardownSettled, false, "teardown must await the replacement's blocked Git writer");
+      socket.end();
+      await shutdown;
+      assert.equal(git(worktreePath, "for-each-ref", "refs/worktree/wollipog-rollback"), "");
+    } finally {
+      clearTimeout(gateTimeout);
+      socket?.end();
+      try {
+        await shutdown;
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+        rmSync(hook, { force: true });
+      }
+    }
+  });
+  assert.equal(existsSync(root), false, "fixture directory was removed after the writer finished");
 });
 
 /** A rollback a crash left: `git worktree add --no-checkout` done, and nothing or part of a checkout after it. */
@@ -1944,7 +2105,11 @@ test("a file that appears while teardown runs is kept, whoever wrote it, since n
     assert.ok(slot, "the worktree stays");
     assert.equal(readFileSync(join(slot, written), "utf8"), "written while teardown waited\n");
     assert.deepEqual(journal(h), []);
-    assert.ok(errorText(h).some((text) => text.includes(slot) && /kept/iu.test(text)));
+    const notice = errorText(h).find((text) => text.includes(slot) && /kept/iu.test(text));
+    assert.ok(notice);
+    // Its teardown did run, so the notice never says nothing was changed (#4209).
+    assert.match(notice, /teardown had already run there when the change was found, but nothing in it was removed/u);
+    assert.doesNotMatch(notice, /Nothing in it was changed/u);
   });
 });
 
@@ -2330,8 +2495,7 @@ test("a launch that loses after remaking a session worktree on a branch with its
     assert.equal(git(app, "rev-parse", `refs/heads/agent/${sessionId}`), tip, "the branch and its commit stay");
     assert.ok(git(app, "reflog", "show", "--format=%H", `refs/heads/agent/${sessionId}`).includes(tip), "and so does its reflog");
   } finally {
-    manager.shutdownAll();
-    await new Promise<void>((resolve) => setTimeout(resolve, 50));
+    await shutdownLocationSwitchManagers([manager]);
     rmSync(root, { recursive: true, force: true });
   }
 });
@@ -2552,6 +2716,62 @@ test("a request's failed activation of an unchanged worktree runs teardown, remo
     assert.throws(() => git(h.docs, "rev-parse", "--verify", "refs/heads/fix/other"), "the branch it made goes");
     assert.equal(h.store.readMeta(h.sessionId)!.worktrees!.some((item) => item.path === slot), false);
     assert.equal(internals.worktreePortAllocator.get(owner), undefined);
+  });
+});
+
+test("a request's failed activation keeps a worktree that changed after setup ended: its rollback proves against setup's end, not its own", async () => {
+  await withSession("request-changed-after-setup", async (h) => {
+    const teardownLog = join(h.root, "teardown-log");
+    git(h.docs, "checkout", "--quiet", "-b", "config-base");
+    writeFileSync(join(h.docs, ".wollipog.json"), JSON.stringify({ version: 1,
+      setup: [{ name: "Leave a File", command: write("from-setup", "'x'"), timeoutSeconds: 30 }],
+      teardown: [{ name: "Tear Down", command: [process.execPath, "-e", `require('fs').appendFileSync(${JSON.stringify(teardownLog)},'x')`], timeoutSeconds: 30 }] }));
+    git(h.docs, "add", ".wollipog.json");
+    git(h.docs, "commit", "--quiet", "-m", "setup");
+    git(h.docs, "checkout", "--quiet", "main");
+    assert.deepEqual(await h.manager.requestLocationSwitch(h.message()), { ok: true });
+    await waitFor(() => h.providers[1]?.prompts.length === 1 && h.store.readMeta(h.sessionId)?.status === "idle", "the move did not finish");
+    const internals = internalsOf(h);
+    const activate = internals.activateWorktreeWithNotice.bind(h.manager);
+    const slot = await docsSlot(h, "fix/other");
+    // Setup has ended. Before the activation fails, someone writes in the worktree.
+    internals.activateWorktreeWithNotice = async () => {
+      writeFileSync(join(slot, "notes.txt"), "written after setup ended\n");
+      throw new Error("activation failed");
+    };
+    const failing = h.manager.requestWorktree(h.sessionId, { baseRef: "config-base", branch: "fix/other" });
+    await answerTrust(h, "trust");
+    await assert.rejects(failing, /activation failed/u);
+    internals.activateWorktreeWithNotice = activate;
+    assert.equal(readFileSync(join(slot, "notes.txt"), "utf8"), "written after setup ended\n", "nothing written since setup ended is removed");
+    assert.equal(existsSync(teardownLog), false, "and no teardown ran over it");
+    assert.deepEqual(journal(h), []);
+    assert.ok(h.store.readMeta(h.sessionId)!.worktrees!.some((item) => item.path === slot), "the row stays with the kept worktree");
+  });
+});
+
+test("an activation that fails after it selected the worktree leaves no rollback with the power to remove it", async () => {
+  await withSession("request-failed-after-commit", async (h) => {
+    assert.deepEqual(await h.manager.requestLocationSwitch(h.message()), { ok: true });
+    await waitFor(() => h.providers[1]?.prompts.length === 1 && h.store.readMeta(h.sessionId)?.status === "idle", "the move did not finish");
+    const internals = internalsOf(h);
+    const activate = internals.activateWorktreeWithNotice.bind(h.manager);
+    // The activation commits, so the session works there, and only then fails.
+    internals.activateWorktreeWithNotice = async (...args) => {
+      await activate(...args);
+      throw new Error("activation failed after its commit");
+    };
+    const slot = await docsSlot(h, "fix/other");
+    await assert.rejects(h.manager.requestWorktree(h.sessionId, { baseRef: "main", branch: "fix/other" }), /after its commit/u);
+    internals.activateWorktreeWithNotice = activate;
+    assert.equal(h.store.readMeta(h.sessionId)!.worktreePath, slot, "the session selects the worktree");
+    assert.equal(existsSync(slot), true, "which is still there");
+    assert.deepEqual(journal(h), [], "and no rollback is left to remove it later");
+    // The worktree is the session's own now, not one kept from a rollback, so deleting the session removes it as usual.
+    assert.deepEqual(errorText(h).filter((text) => text.startsWith("Kept ")), []);
+    assert.equal(h.store.readMeta(h.sessionId)!.keptWorktreePaths, undefined);
+    await h.manager.delete(h.sessionId);
+    assert.equal(existsSync(slot), false, "deleting the session removes its own worktree");
   });
 });
 
@@ -3194,6 +3414,125 @@ test("a deleted session's rollback that gave way to an attaching session never t
   });
 });
 
+test("deleting a session takes a left Location's rollback teardown boundary from that Location, not the current one", async () => {
+  await withSession("left-location-teardown-boundary", async (h) => {
+    const teardownLog = join(h.root, "teardown-log");
+    git(h.app, "checkout", "--quiet", "-b", "config-base");
+    writeFileSync(join(h.app, ".wollipog.json"), JSON.stringify({ version: 1, setup: [LOG_STEP(h)],
+      teardown: [{ name: "Tear Down", command: [process.execPath, "-e", `require('fs').appendFileSync(${JSON.stringify(teardownLog)},'x')`], timeoutSeconds: 30 }] }));
+    git(h.app, "add", ".wollipog.json");
+    git(h.app, "commit", "--quiet", "-m", "setup");
+    git(h.app, "checkout", "--quiet", "main");
+    // In App, a request's activation fails and its rollback cannot finish, so it stays on record.
+    const internals = internalsOf(h);
+    const activate = internals.activateWorktreeWithNotice.bind(h.manager);
+    internals.activateWorktreeWithNotice = async () => { throw new Error("activation failed"); };
+    const removal = stickRemoval(h);
+    const failing = h.manager.requestWorktree(h.sessionId, { baseRef: "config-base", branch: "fix/app-side" });
+    await answerTrust(h, "trust");
+    await assert.rejects(failing, /activation failed/u);
+    internals.activateWorktreeWithNotice = activate;
+    const rollback = journal(h).find((record) => record.auxiliaryWorktreeRollback);
+    assert.ok(rollback && rollback.repoPath === h.app, "App's request rollback is pending");
+    const slot = rollback.worktreePath;
+    // The session then moves to Docs, and App is a Location it left.
+    assert.deepEqual(await h.manager.requestLocationSwitch(h.message()), { ok: true });
+    await waitFor(() => h.providers[1]?.prompts.length === 1 && h.store.readMeta(h.sessionId)?.repoPath === h.docs, "the move did not finish");
+    assert.ok(journal(h).some((record) => record.worktreePath === slot), "the rollback is still pending");
+    removal.free();
+
+    const boundaries: string[] = [];
+    const isolation = h.manager as unknown as { resolveLaunchIsolation: (meta: { repoPath: string }, cwd: string, ...rest: unknown[]) => unknown };
+    const resolve = isolation.resolveLaunchIsolation.bind(h.manager);
+    isolation.resolveLaunchIsolation = (meta, cwd, ...rest) => {
+      if (cwd === slot) boundaries.push(meta.repoPath);
+      return resolve(meta, cwd, ...rest);
+    };
+    await h.manager.delete(h.sessionId);
+    assert.equal(existsSync(slot), false, "the rollback finishes");
+    assert.equal(readFileSync(teardownLog, "utf8"), "x", "with its teardown");
+    assert.ok(boundaries.length > 0 && boundaries.every((repoPath) => repoPath === h.app),
+      `its teardown runs within App's boundary, the repository it belongs to, not Docs's (${boundaries.join(", ")})`);
+  });
+});
+
+test("a rollback written while a deletion settles is the record that decides, so hand edits are kept across a restart", async () => {
+  if (process.platform === "win32") return;
+  await withSession("rollback-during-deletion", async (h) => {
+    git(h.docs, "checkout", "--quiet", "-b", "config-base");
+    writeFileSync(join(h.docs, ".wollipog.json"), JSON.stringify({ version: 1, setup: [LOG_STEP(h)] }));
+    git(h.docs, "add", ".wollipog.json");
+    git(h.docs, "commit", "--quiet", "-m", "setup");
+    git(h.docs, "checkout", "--quiet", "main");
+    assert.deepEqual(await h.manager.requestLocationSwitch(h.message()), { ok: true });
+    await waitFor(() => h.providers[1]?.prompts.length === 1 && h.store.readMeta(h.sessionId)?.status === "idle", "the move did not finish");
+    // A request waits at its trust card. Its row is on the session while it does.
+    const requesting = h.manager.requestWorktree(h.sessionId, { baseRef: "config-base", branch: "fix/other" }).catch((error: Error) => error);
+    await waitFor(() => payloads(h, "permission_request").length > 0, "no trust card was shown");
+    const slot = await docsSlot(h, "fix/other");
+    assert.ok(h.store.readMeta(h.sessionId)!.worktrees!.some((item) => item.path === slot));
+    // Deletion records the row, then cancels the setup, and the request's rollback is written meanwhile.
+    // Neither can remove anything yet: a process there will not stop.
+    stickRemoval(h);
+    await h.manager.delete(h.sessionId);
+    assert.ok(await requesting instanceof Error);
+    const records = journal(h).filter((record) => record.worktreePath === slot);
+    assert.ok(records.some((record) => record.auxiliaryWorktreeRollback), "the request's rollback, with its proof and snapshot, is on record");
+
+    // Someone edits that worktree by hand. The next start replays what is on record.
+    writeFileSync(join(slot, "notes.txt"), "edited by hand\n");
+    const before = files(slot);
+    h.restart();
+    await waitFor(() => !journal(h).some((record) => record.worktreePath === slot), "the restart did not settle what was on record");
+    assert.deepEqual(files(slot), before, "the rollback sees the edit and keeps the worktree; no deletion record removes it");
+  });
+});
+
+test("two reaps of one deleted session's rollback that race run its teardown once", async () => {
+  await withSession("rollback-reaps-race", async (h) => {
+    const teardownLog = join(h.root, "teardown-log");
+    git(h.docs, "checkout", "--quiet", "-b", "config-base");
+    writeFileSync(join(h.docs, ".wollipog.json"), JSON.stringify({ version: 1, setup: [LOG_STEP(h)],
+      // Slow enough that a second reap reaches teardown while the first is still in it.
+      // It works inside the worktree, as a teardown does, so it needs the worktree to be there until it ends.
+      teardown: [{ name: "Tear Down", command: [process.execPath, "-e",
+        `setTimeout(()=>{require('fs').writeFileSync('torn-down','x');require('fs').appendFileSync(${JSON.stringify(teardownLog)},'x')},400)`],
+      timeoutSeconds: 30 }] }));
+    // What the teardown writes is ignored, so it is no change to the worktree a rollback proves.
+    writeFileSync(join(h.docs, ".gitignore"), "torn-down\n");
+    git(h.docs, "add", ".wollipog.json", ".gitignore");
+    git(h.docs, "commit", "--quiet", "-m", "setup");
+    git(h.docs, "checkout", "--quiet", "main");
+    assert.deepEqual(await h.manager.requestLocationSwitch(h.message()), { ok: true });
+    await waitFor(() => h.providers[1]?.prompts.length === 1 && h.store.readMeta(h.sessionId)?.status === "idle", "the move did not finish");
+    const internals = internalsOf(h);
+    const activate = internals.activateWorktreeWithNotice.bind(h.manager);
+    internals.activateWorktreeWithNotice = async () => { throw new Error("activation failed"); };
+    const removal = stickRemoval(h);
+    const failing = h.manager.requestWorktree(h.sessionId, { baseRef: "config-base", branch: "fix/other" });
+    await answerTrust(h, "trust");
+    await assert.rejects(failing, /activation failed/u);
+    internals.activateWorktreeWithNotice = activate;
+    // The session is deleted while the rollback's removal cannot finish, so the rollback stays on record.
+    await h.manager.delete(h.sessionId);
+    const rollback = journal(h).find((record) => record.auxiliaryWorktreeRollback);
+    assert.ok(rollback, "the request's rollback is still pending");
+    const slot = rollback.worktreePath;
+    removal.free();
+
+    // A startup replay and the retry sweep, say, both reach it at once.
+    const reap = (h.manager as unknown as { reapWorktree(record: WorktreeCleanupRecord): Promise<void> }).reapWorktree.bind(h.manager);
+    await Promise.all([reap(rollback), reap(rollback)]);
+    assert.equal(existsSync(slot), false, "the rollback finishes");
+    assert.equal(readFileSync(teardownLog, "utf8"), "x", "and its teardown, repository code, ran once");
+    assert.equal(journal(h).some((record) => record.worktreePath === slot), false);
+    const history = (h.manager as unknown as { cleanupJournal: { history(): WorktreeCleanupRecord[] } }).cleanupJournal.history();
+    const done = history.find((record) => record.worktreePath === slot);
+    assert.deepEqual(done?.teardown?.steps.map((step) => step.status), ["completed"],
+      "to its end, with its worktree still there: no other reap marked it uncertain and removed the worktree under it");
+  });
+});
+
 test("deleting a session while its request's rollback is still pending lets that rollback decide, so hand edits are kept", async () => {
   await withSession("delete-pending-rollback", async (h) => {
     git(h.docs, "checkout", "--quiet", "-b", "config-base");
@@ -3220,6 +3559,35 @@ test("deleting a session while its request's rollback is still pending lets that
     removal.free();
     await h.manager.delete(h.sessionId);
     assert.deepEqual(files(slot), before, "the rollback sees the edit and keeps the worktree");
+    assert.deepEqual(journal(h), []);
+  });
+});
+
+test("deleting a session while its request's rollback is still pending removes that worktree when nothing in it changed", async () => {
+  await withSession("delete-pending-rollback-unchanged", async (h) => {
+    git(h.docs, "checkout", "--quiet", "-b", "config-base");
+    writeFileSync(join(h.docs, ".wollipog.json"), JSON.stringify({ version: 1, setup: [LOG_STEP(h)] }));
+    git(h.docs, "add", ".wollipog.json");
+    git(h.docs, "commit", "--quiet", "-m", "setup");
+    git(h.docs, "checkout", "--quiet", "main");
+    assert.deepEqual(await h.manager.requestLocationSwitch(h.message()), { ok: true });
+    await waitFor(() => h.providers[1]?.prompts.length === 1 && h.store.readMeta(h.sessionId)?.status === "idle", "the move did not finish");
+    const internals = internalsOf(h);
+    const activate = internals.activateWorktreeWithNotice.bind(h.manager);
+    internals.activateWorktreeWithNotice = async () => { throw new Error("activation failed"); };
+    const removal = stickRemoval(h);
+    const failing = h.manager.requestWorktree(h.sessionId, { baseRef: "config-base", branch: "fix/other" });
+    await answerTrust(h, "trust");
+    await assert.rejects(failing, /activation failed/u);
+    internals.activateWorktreeWithNotice = activate;
+    const [rollback] = journal(h);
+    assert.ok(rollback?.auxiliaryWorktreeRollback, "the request's rollback is pending");
+    const slot = rollback!.worktreePath;
+    removal.free();
+    await h.manager.delete(h.sessionId);
+    assert.equal(existsSync(slot), false, "the rollback finds what the runner left, and removes it");
+    assert.equal(docsWorktrees(h).includes(slot), false);
+    assert.throws(() => git(h.docs, "rev-parse", "--verify", "refs/heads/fix/other"), "with the branch it made");
     assert.deepEqual(journal(h), []);
   });
 });
@@ -3477,8 +3845,7 @@ test("a session worktree made again where one was kept goes with the session as 
     await manager.delete(sessionId);
     assert.equal(existsSync(worktree), false, "and it goes with the session");
   } finally {
-    manager.shutdownAll();
-    await new Promise<void>((resolve) => setTimeout(resolve, 50));
+    await shutdownLocationSwitchManagers([manager]);
     rmSync(root, { recursive: true, force: true });
   }
 });
@@ -3569,21 +3936,23 @@ test("a worktree a launch makes again after a refused rollback is never removed 
       if (lease) store.releaseWorktreeLease(sessionId, lease.owner);
     };
 
-    // The first launch is stopped at its trust card while its worktree's configuration is broken, so
-    // its rollback's identity check refuses, and the rollback stays on record.
+    // The first launch is stopped at its trust card while a process there will not stop, so its
+    // rollback's removal cannot finish, and the rollback stays on record.
+    const internals = manager as unknown as Internals;
+    const retire = internals.retireWorktreeProcesses.bind(manager);
+    internals.retireWorktreeProcesses = async () => { throw new Error("worktree descendant process retirement is unconfirmed"); };
     const starting = manager.start(spec).catch(() => undefined);
     await waitFor(() => store.has(sessionId) && cards().length > 0, "the first launch did not ask for trust");
     const worktree = git(app, "worktree", "list", "--porcelain").split("\n").filter((line) => line.startsWith("worktree "))
       .map((line) => line.slice("worktree ".length)).find((path) => path !== realpathSync(app))!;
-    git(app, "config", "extensions.worktreeConfig", "true");
-    writeFileSync(join(git(worktree, "rev-parse", "--absolute-git-dir"), "config.worktree"), "[broken\n");
     manager.stop(sessionId);
     await starting;
     await waitFor(() => !existsSync(worktree) || retried(), "the rollback did not try");
-    assert.equal(existsSync(worktree), true, "the refused rollback removed nothing");
+    assert.equal(existsSync(worktree), true, "the stuck rollback removed nothing");
+    internals.retireWorktreeProcesses = retire;
 
-    // The person removes it, as the refusal says to, and the next launch makes it again. Its required
-    // setup fails, so the session keeps it with Retry Setup, and the person fixes things there.
+    // The person removes it by hand, and the next launch makes it again. Its required setup fails, so
+    // the session keeps it with Retry Setup, and the person fixes things there.
     git(app, "worktree", "remove", "--force", worktree);
     releaseLease();
     const relaunching = manager.start(spec).catch(() => undefined);
@@ -3596,7 +3965,7 @@ test("a worktree a launch makes again after a refused rollback is never removed 
     writeFileSync(join(worktree, "fixes.txt"), "the person's fixes since\n");
     const kept = files(worktree);
 
-    manager.shutdownAll();
+    stopLocationSwitchManager(manager);
     ({ store, manager } = runner());
     manager.configureSharedDirectories(locations as never);
     manager.reconcileStore();
@@ -3605,11 +3974,192 @@ test("a worktree a launch makes again after a refused rollback is never removed 
     assert.deepEqual(files(worktree), kept, "with everything in it");
     assert.equal(git(app, "rev-parse", "--verify", `refs/heads/agent/${sessionId}`).length, 40);
   } finally {
-    for (const manager of managers) manager.shutdownAll();
-    await new Promise<void>((resolve) => setTimeout(resolve, 50));
+    await shutdownLocationSwitchManagers(managers);
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+for (const how of ["a runner shutdown cancels its setup", "it fails before anything is persisted", "the runner crashes during its setup"] as const) {
+test(`a launch whose worktree is left behind when ${how} gives back that worktree's port block and marker once the session goes`, async () => {
+  if (process.platform === "win32") return;
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "wollipog-launch-orphan-")));
+  const fake = fakeProvider();
+  const sessionId = `s_launch_orphan_${how.startsWith("a runner") ? "cancelled" : how.startsWith("it fails") ? "catch" : "crash"}`;
+  const dataDir = join(root, "data");
+  const managers: SessionManager[] = [];
+  const runner = () => {
+    const store = new SessionStore(join(dataDir, "sessions"));
+    const manager = new SessionManager(() => {}, () => {}, store, "runner", undefined, fake.factory as never, dataDir, 2);
+    managers.push(manager);
+    return { store, manager };
+  };
+  try {
+    const app = join(root, "app");
+    mkdirSync(app);
+    git(app, "init", "--quiet", "--initial-branch=main");
+    writeFileSync(join(app, ".wollipog.json"), JSON.stringify({ version: 1, setup: [{ name: "Step", command: sleep, timeoutSeconds: 120 }] }));
+    git(app, "add", ".wollipog.json");
+    git(app, "commit", "--quiet", "-m", "base with setup");
+    const locations = [{ id: "app", name: "App", path: realpathSync(app) }];
+    let { store, manager } = runner();
+    manager.configureSharedDirectories(locations as never);
+    const spec = { sessionId, workspaceId: "app", workspacePath: realpathSync(app), agentId: "claude-code", command: "claude-code",
+      args: [], env: {}, useWorktree: true, driver: "claude-code" as const, context: { kind: "native" as const } };
+    const owners: string[] = [];
+    const allocator = (manager as unknown as Internals).worktreePortAllocator;
+    const allocate = allocator.allocate.bind(allocator);
+    allocator.allocate = (owner, preferred) => {
+      owners.push(owner);
+      return allocate(owner, preferred);
+    };
+    if (how.startsWith("it fails")) {
+      // The launch's setup preparation fails once its port block and marker are taken.
+      const internals = manager as unknown as { ensureWorktreeProcessMarker: (...args: unknown[]) => string | undefined };
+      const ensure = internals.ensureWorktreeProcessMarker.bind(manager);
+      internals.ensureWorktreeProcessMarker = (...args) => {
+        ensure(...args);
+        throw new Error("setup preparation failed");
+      };
+      await manager.start(spec).catch(() => undefined);
+    } else {
+      const starting = manager.start(spec).catch(() => undefined);
+      const cards = () => store.readEvents(sessionId).map((event) => event.payload).filter((payload) => payload.kind === "permission_request");
+      await waitFor(() => store.has(sessionId) && cards().length > 0, "the launch's setup did not ask for trust");
+      if (how.startsWith("a runner shutdown")) {
+        stopLocationSwitchManager(manager);
+        await starting;
+      } else {
+        // A crash: this process never runs again, so its launch never finishes or rolls back. (It is
+        // only shut down once the test is over.)
+        const lock = join(dataDir, "sessions", sessionId, "lock");
+        if (existsSync(lock)) utimesSync(lock, new Date(0), new Date(0));
+      }
+    }
+    assert.ok(owners.length > 0, "the launch took a port block");
+    const worktree = git(app, "worktree", "list", "--porcelain").split("\n").filter((line) => line.startsWith("worktree "))
+      .map((line) => line.slice("worktree ".length)).find((path) => path !== realpathSync(app));
+
+    if (!how.startsWith("the runner crashes")) stopLocationSwitchManager(manager);
+    ({ store, manager } = runner());
+    manager.configureSharedDirectories(locations as never);
+    manager.reconcileStore();
+    const lease = store.readWorktreeLease(sessionId);
+    if (lease) store.releaseWorktreeLease(sessionId, lease.owner);
+    await manager.delete(sessionId);
+    const after = (manager as unknown as Internals).worktreePortAllocator;
+    assert.deepEqual(owners.filter((owner) => after.get(owner) !== undefined), [], "no port block outlives the session");
+    if (worktree) assert.equal(existsSync(worktree), false, "and neither does the worktree its launch made");
+  } finally {
+    await shutdownLocationSwitchManagers(managers);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+}
+
+test("a launch that fails after its setup keeps work written once setup ended: its rollback proves against setup's end", async () => {
+  if (process.platform === "win32") return;
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "wollipog-launch-late-snapshot-")));
+  const fake = fakeProvider();
+  const sessionId = "s_launch_late_snapshot";
+  const dataDir = join(root, "data");
+  const store = new SessionStore(join(dataDir, "sessions"));
+  const manager = new SessionManager(() => {}, () => {}, store, "runner", undefined, fake.factory as never, dataDir, 2);
+  try {
+    const app = join(root, "app");
+    mkdirSync(app);
+    git(app, "init", "--quiet", "--initial-branch=main");
+    writeFileSync(join(app, ".wollipog.json"), JSON.stringify({ version: 1, setup: [{ name: "Leave a File", command: write("from-setup", "'x'"), timeoutSeconds: 30 }] }));
+    git(app, "add", ".wollipog.json");
+    git(app, "commit", "--quiet", "-m", "base with setup");
+    manager.configureSharedDirectories([{ id: "app", name: "App", path: realpathSync(app) }] as never);
+    // Setup has resolved and the worktree is open to the Native TUI, shells and Files. Someone writes there,
+    // then the provider launch fails.
+    let worktree = "";
+    const internals = manager as unknown as { launch: (meta: { worktreePath: string | null }, ...rest: unknown[]) => Promise<boolean> };
+    internals.launch = async (meta) => {
+      worktree = meta.worktreePath!;
+      writeFileSync(join(worktree, "notes.txt"), "written after setup ended\n");
+      return false;
+    };
+    const starting = manager.start({ sessionId, workspaceId: "app", workspacePath: realpathSync(app), agentId: "claude-code", command: "claude-code",
+      args: [], env: {}, useWorktree: true, driver: "claude-code", context: { kind: "native" } }).catch(() => undefined);
+    const cards = () => store.readEvents(sessionId).map((event) => event.payload).filter((payload) => payload.kind === "permission_request");
+    await waitFor(() => store.has(sessionId) && cards().length > 0, "the launch's setup did not ask for trust");
+    manager.resolvePermission(sessionId, cards()[0]!.requestId, "trust");
+    await starting;
+    assert.ok(worktree, "the launch got as far as starting its provider");
+    assert.equal(readFileSync(join(worktree, "notes.txt"), "utf8"), "written after setup ended\n", "the work written since is kept");
+    assert.ok(store.readMeta(sessionId)?.keptWorktreePaths?.includes(worktree), "and so is the worktree, so deletion leaves it too");
+    assert.deepEqual((manager as unknown as { cleanupJournal: { list(): WorktreeCleanupRecord[] } }).cleanupJournal.list(), []);
+  } finally {
+    await shutdownLocationSwitchManagers([manager]);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+for (const written of [true, false]) {
+test(`a launch rollback retried after a restart ${written ? "keeps work written while it waited" : "still removes a worktree nothing changed"}`, async () => {
+  if (process.platform === "win32") return;
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "wollipog-launch-rollback-retry-")));
+  const fake = fakeProvider();
+  const sessionId = `s_launch_rollback_retry_${written ? "written" : "unchanged"}`;
+  const dataDir = join(root, "data");
+  const managers: SessionManager[] = [];
+  const logs: string[] = [];
+  const retried = () => logs.some((line) => /needs retry after worktree removal/u.test(line));
+  const runner = () => {
+    const store = new SessionStore(join(dataDir, "sessions"));
+    const manager = new SessionManager(() => {}, (line: string) => { logs.push(line); }, store, "runner", undefined, fake.factory as never, dataDir, 2);
+    managers.push(manager);
+    return { store, manager };
+  };
+  try {
+    const app = join(root, "app");
+    mkdirSync(app);
+    git(app, "init", "--quiet", "--initial-branch=main");
+    writeFileSync(join(app, ".wollipog.json"), JSON.stringify({ version: 1, setup: [{ name: "Step", command: sleep, timeoutSeconds: 120 }] }));
+    git(app, "add", ".wollipog.json");
+    git(app, "commit", "--quiet", "-m", "base with setup");
+    const locations = [{ id: "app", name: "App", path: realpathSync(app) }];
+    let { store, manager } = runner();
+    manager.configureSharedDirectories(locations as never);
+    // The launch's rollback cannot finish its removal: a process there will not stop.
+    const internals = manager as unknown as Internals;
+    internals.retireWorktreeProcesses = async () => { throw new Error("worktree descendant process retirement is unconfirmed"); };
+    const starting = manager.start({ sessionId, workspaceId: "app", workspacePath: realpathSync(app), agentId: "claude-code", command: "claude-code",
+      args: [], env: {}, useWorktree: true, driver: "claude-code", context: { kind: "native" } }).catch(() => undefined);
+    const cards = () => store.readEvents(sessionId).map((event) => event.payload).filter((payload) => payload.kind === "permission_request");
+    await waitFor(() => store.has(sessionId) && cards().length > 0, "the launch's setup did not ask for trust");
+    const worktree = git(app, "worktree", "list", "--porcelain").split("\n").filter((line) => line.startsWith("worktree "))
+      .map((line) => line.slice("worktree ".length)).find((path) => path !== realpathSync(app))!;
+    manager.stop(sessionId);
+    await starting;
+    await waitFor(() => retried(), "the rollback did not try and get stuck");
+    assert.ok((manager as unknown as { cleanupJournal: { list(): WorktreeCleanupRecord[] } }).cleanupJournal.list().length > 0,
+      "the launch's rollback stays on record");
+
+    stopLocationSwitchManager(manager);
+    // While the rollback waits for the next start, a person works there.
+    if (written) writeFileSync(join(worktree, "notes.txt"), "work written while the rollback waited\n");
+    const before = written ? files(worktree) : undefined;
+    logs.length = 0;
+    ({ store, manager } = runner());
+    manager.configureSharedDirectories(locations as never);
+    manager.reconcileStore();
+    const journalOf = () => (manager as unknown as { cleanupJournal: { list(): WorktreeCleanupRecord[] } }).cleanupJournal.list();
+    await waitFor(() => journalOf().length === 0, "the restart did not settle the rollback");
+    if (written) {
+      assert.deepEqual(files(worktree), before, "nothing written while it waited is removed");
+      assert.ok(store.readMeta(sessionId)?.keptWorktreePaths?.includes(worktree), "and deleting the session leaves it too");
+    } else {
+      assert.equal(existsSync(worktree), false, "a worktree only the launch touched still goes");
+    }
+  } finally {
+    await shutdownLocationSwitchManagers(managers);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+}
 
 test("a launch rollback leaves a worktree Git cannot answer from inside byte for byte, through a real restart", async () => {
   if (process.platform === "win32") return;
@@ -3654,15 +4204,19 @@ test("a launch rollback leaves a worktree Git cannot answer from inside byte for
     const before = files(worktree);
     manager.stop(sessionId);
     await starting;
-    await waitFor(() => !existsSync(worktree) || retried(), "the rollback did not try");
+    // Settled when the removal was refused and waits for a retry, or when the rollback kept the worktree
+    // because what is in it could not be read, and so never tried to remove it (#4209).
+    const pendingRollbacks = () => (manager as unknown as { cleanupJournal: { list(): WorktreeCleanupRecord[] } }).cleanupJournal.list().length;
+    await waitFor(() => !existsSync(worktree) || retried() || (store.readMeta(sessionId) !== null && pendingRollbacks() === 0 &&
+      (store.readMeta(sessionId)?.keptWorktreePaths?.includes(worktree) ?? false)), "the rollback did not try");
     assert.deepEqual(files(worktree), before, "nothing in it is removed");
 
-    manager.shutdownAll();
+    stopLocationSwitchManager(manager);
     logs.length = 0;
     ({ store, manager } = runner());
     manager.configureSharedDirectories(locations as never);
     manager.reconcileStore();
-    await waitFor(() => !existsSync(worktree) || retried(), "the restart did not replay the rollback");
+    await waitFor(() => !existsSync(worktree) || retried() || pendingRollbacks() === 0, "the restart did not replay the rollback");
     assert.deepEqual(files(worktree), before, "nor when a restart replays it");
     assert.equal(git(app, "rev-parse", "--verify", `refs/heads/agent/${sessionId}`).length, 40, "and the branch stays");
 
@@ -3692,7 +4246,7 @@ test("a launch rollback leaves a worktree Git cannot answer from inside byte for
     const taken = files(worktree);
 
     // A later restart finds nothing to replay against it.
-    manager.shutdownAll();
+    stopLocationSwitchManager(manager);
     ({ store, manager } = runner());
     manager.configureSharedDirectories(locations as never);
     manager.reconcileStore();
@@ -3701,8 +4255,7 @@ test("a launch rollback leaves a worktree Git cannot answer from inside byte for
     assert.deepEqual(files(worktree), taken, "with everything done in it since");
     assert.equal((manager as unknown as { cleanupJournal: { list(): WorktreeCleanupRecord[] } }).cleanupJournal.list().length, 0);
   } finally {
-    for (const manager of managers) manager.shutdownAll();
-    await new Promise<void>((resolve) => setTimeout(resolve, 50));
+    await shutdownLocationSwitchManagers(managers);
     rmSync(root, { recursive: true, force: true });
   }
 });
@@ -3732,8 +4285,12 @@ test("a requested worktree stored before ids came from the whole path keeps its 
     const requesting = h.manager.requestWorktree(h.sessionId, { baseRef: "main", branch: "fix/stored" });
     await answerTrust(h, "trust");
     const { worktree } = await requesting;
+    // Activation returns before the provider rebind. Finish that launch before selecting back:
+    // otherwise the old provider still has `moved` as its cwd while a launch holds the new id.
+    await waitFor(() => h.providers.at(-1)?.cwd === worktree.path && !h.providers.at(-1)?.disposed && meta().status === "idle",
+      "the requested worktree provider did not launch");
     await h.manager.selectWorktree(h.sessionId, moved);
-    await waitFor(() => meta().worktreePath === moved && h.providers.at(-1)?.cwd === moved && meta().status === "idle",
+    await waitFor(() => meta().worktreePath === moved && h.providers.at(-1)?.cwd === moved && !h.providers.at(-1)?.disposed && meta().status === "idle",
       "the session did not go back to its switch worktree");
 
     // As an earlier runner stored it: under the branch-only slot, with everything keyed by that.
@@ -3757,7 +4314,7 @@ test("a requested worktree stored before ids came from the whole path keeps its 
     assert.deepEqual(allocator.get(`${h.sessionId}\0${oldId}`), block, "and its port block");
     assert.equal(allocator.get(`${h.sessionId}\0${worktree.id}`), undefined, "with none made under a new id");
     await h.manager.selectWorktree(h.sessionId, moved);
-    await waitFor(() => meta().worktreePath === moved && h.providers.at(-1)?.cwd === moved && meta().status === "idle",
+    await waitFor(() => meta().worktreePath === moved && h.providers.at(-1)?.cwd === moved && !h.providers.at(-1)?.disposed && meta().status === "idle",
       "the session did not go back to its switch worktree again");
     await h.manager.discardWorktree(h.sessionId, worktree.path);
     assert.equal(existsSync(worktree.path), false);
@@ -3766,11 +4323,12 @@ test("a requested worktree stored before ids came from the whole path keeps its 
   });
 });
 
-for (const shared of [false, true]) {
+for (const [shared, stuck] of [[false, false], [true, false], [false, true]] as const) {
 test(`a requested worktree made again where a row stored under its branch's id was ${shared
-  ? "leaves that id's records to the other Location's row that shares it" : "gives that id's port block back"}`, async () => {
+  ? "leaves that id's records to the other Location's row that shares it"
+  : stuck ? "is refused, keeping everything of that id's, until its processes stop" : "stops its processes, then gives that id's port block back"}`, async () => {
   if (process.platform === "win32") return;
-  await withSession(`request-remade-stored-id-${shared ? "shared" : "alone"}`, async (h) => {
+  await withSession(`remade-${shared ? "shared" : stuck ? "stuck" : "alone"}`, async (h) => {
     const teardownLog = join(h.root, "teardown-log");
     commitSetupWithTeardown(h, h.docs, "main", teardownLog);
     serveOriginLocally(h);
@@ -3780,12 +4338,15 @@ test(`a requested worktree made again where a row stored under its branch's id w
     const moved = meta().worktreePath!;
     const goBack = async () => {
       await h.manager.selectWorktree(h.sessionId, moved);
-      await waitFor(() => meta().worktreePath === moved && h.providers.at(-1)?.cwd === moved && meta().status === "idle",
+      await waitFor(() => meta().worktreePath === moved && h.providers.at(-1)?.cwd === moved && !h.providers.at(-1)?.disposed && meta().status === "idle",
         "the session did not go back to its switch worktree");
     };
     const requesting = h.manager.requestWorktree(h.sessionId, { baseRef: "main", branch: "fix/legacy" });
     await answerTrust(h, "trust");
     const { worktree } = await requesting;
+    // Activation returns before the provider rebind; finish it before selecting back or rekeying.
+    await waitFor(() => h.providers.at(-1)?.cwd === worktree.path && !h.providers.at(-1)?.disposed && meta().status === "idle",
+      "the requested worktree provider did not launch");
     await goBack();
     // As an earlier runner stored it, under the branch-only slot.
     const oldId = requestedSlot("fix/legacy");
@@ -3812,13 +4373,49 @@ test(`a requested worktree made again where a row stored under its branch's id w
     }
     const hooksBefore = meta().worktreeHooks?.[oldId];
     const markerBefore = meta().worktreeProcessMarkers?.[oldId];
-    // A person removes it by hand, then asks for it again.
+    // A person removes it by hand, then asks for it again. What the earlier worktree started, a service
+    // on its ports say, has to stop before those ports can go to anyone else (#4209).
     git(h.docs, "worktree", "remove", "--force", worktree.path);
     git(h.docs, "branch", "--quiet", "-D", "fix/legacy");
+    const order: string[] = [];
+    const keep = keepInternalsOf(h);
+    const terminate = keep.terminateRollbackProcesses.bind(h.manager);
+    keep.terminateRollbackProcesses = async (marker) => {
+      order.push(`stop ${marker}`);
+      return stuck && marker === markerBefore ? false : terminate(marker);
+    };
+    const release = allocator.release.bind(allocator);
+    allocator.release = (owner) => { order.push(`release ${owner}`); return release(owner); };
+    if (stuck) {
+      // While they will not stop, nothing is forgotten: the request is refused and gives back what it made.
+      await assert.rejects(h.manager.requestWorktree(h.sessionId, { baseRef: "main", branch: "fix/legacy" }),
+        /still running and could not be stopped/u);
+      assert.ok(order.includes(`stop ${markerBefore}`), `the earlier worktree's processes were asked to stop (${order.join(", ")})`);
+      assert.deepEqual(allocator.get(oldOwner), block, "they keep their ports, so nothing new collides with them");
+      assert.equal(meta().worktreeProcessMarkers?.[oldId], markerBefore, "and their marker, so they can still be stopped");
+      assert.ok(meta().worktrees!.some((row) => row.id === oldId && row.path === worktree.path), "and the row that names them");
+      assert.equal(existsSync(worktree.path), false, "the worktree the attempt made is given back");
+      // Once they stop, asking again goes ahead and gives the earlier block back.
+      keep.terminateRollbackProcesses = async (marker) => { order.push(`stop ${marker}`); return terminate(marker); };
+      order.length = 0;
+    }
     const again = await h.manager.requestWorktree(h.sessionId, { baseRef: "main", branch: "fix/legacy" });
+    allocator.release = release;
+    keep.terminateRollbackProcesses = terminate;
     assert.equal(again.worktree.id, worktree.id, "the new worktree takes the id of its whole path");
     assert.equal(meta().worktrees!.filter((row) => row.path === worktree.path).length, 1, "one row names the path");
+    if (!shared) {
+      assert.ok(markerBefore, "the earlier worktree's setup gave it a process marker");
+      assert.ok(order.includes(`stop ${markerBefore}`), `the earlier worktree's processes are stopped (${order.join(", ")})`);
+    }
+    if (!shared) {
+      assert.ok(order.indexOf(`stop ${markerBefore}`) < order.indexOf(`release ${oldOwner}`),
+        `and stop before their port block is given back (${order.join(", ")})`);
+    }
     if (shared) {
+      assert.ok(markerBefore, "the shared id has a process marker to leave alone");
+      assert.equal(order.includes(`stop ${markerBefore}`), false,
+        `the shared id's processes, the other Location's worktree's too, are never stopped (${order.join(", ")})`);
       assert.deepEqual(allocator.get(oldOwner), block, "the shared id keeps its port block");
       assert.deepEqual(meta().worktreeHooks?.[oldId], hooksBefore, "its teardown");
       assert.equal(meta().worktreeProcessMarkers?.[oldId], markerBefore, "and its marker");
@@ -3827,6 +4424,8 @@ test(`a requested worktree made again where a row stored under its branch's id w
     assert.equal(allocator.get(oldOwner), undefined, "the stored row's port block is given back");
     assert.equal(meta().worktreeHooks?.[oldId], undefined, "with its teardown");
     assert.equal(meta().worktreeProcessMarkers?.[oldId], undefined, "and its marker");
+    await waitFor(() => h.providers.at(-1)?.cwd === again.worktree.path && !h.providers.at(-1)?.disposed && meta().status === "idle",
+      "the remade worktree provider did not launch");
     await goBack();
     await h.manager.discardWorktree(h.sessionId, worktree.path);
     assert.equal(existsSync(worktree.path), false);
@@ -3835,6 +4434,48 @@ test(`a requested worktree made again where a row stored under its branch's id w
   });
 });
 }
+
+test("a requested worktree made again under its own path id is refused, changing nothing, while the earlier one's processes will not stop", async () => {
+  if (process.platform === "win32") return;
+  await withSession("request-remade-same-id-stuck", async (h) => {
+    git(h.app, "checkout", "--quiet", "-b", "config-base");
+    writeFileSync(join(h.app, ".wollipog.json"), JSON.stringify({ version: 1, setup: [LOG_STEP(h)] }));
+    git(h.app, "add", ".wollipog.json");
+    git(h.app, "commit", "--quiet", "-m", "setup");
+    git(h.app, "checkout", "--quiet", "main");
+    const requesting = h.manager.requestWorktree(h.sessionId, { baseRef: "config-base", branch: "fix/same" });
+    await answerTrust(h, "trust");
+    const { worktree } = await requesting;
+    await h.manager.requestWorktree(h.sessionId, { baseRef: "main", branch: "fix/elsewhere" });
+    const meta = () => h.store.readMeta(h.sessionId)!;
+    const marker = meta().worktreeProcessMarkers?.[worktree.id];
+    assert.ok(marker, "its setup gave the worktree a process marker under its path id");
+    const allocator = internalsOf(h).worktreePortAllocator;
+    const owner = `${h.sessionId}\0${worktree.id}`;
+    const block = allocator.get(owner);
+    assert.ok(block);
+    // A person removes it and its branch by hand. Something its setup started is still running.
+    git(h.app, "worktree", "remove", "--force", worktree.path);
+    git(h.app, "branch", "--quiet", "-D", "fix/same");
+    const keep = keepInternalsOf(h);
+    const terminate = keep.terminateRollbackProcesses.bind(h.manager);
+    keep.terminateRollbackProcesses = async (candidate) => candidate === marker ? false : terminate(candidate);
+    const rowBefore = JSON.stringify(meta().worktrees!.find((row) => row.id === worktree.id));
+
+    await assert.rejects(h.manager.requestWorktree(h.sessionId, { baseRef: "config-base", branch: "fix/same" }),
+      /still running and could not be stopped.*Nothing was changed/su);
+    assert.equal(JSON.stringify(meta().worktrees!.find((row) => row.id === worktree.id)), rowBefore, "its row is as it was");
+    assert.equal(meta().worktreeProcessMarkers?.[worktree.id], marker, "with its marker");
+    assert.deepEqual(allocator.get(owner), block, "and its port block");
+    assert.equal(existsSync(worktree.path), false, "and nothing was made at its path");
+    assert.equal(journal(h).some((record) => record.worktreePath === worktree.path), false, "so no rollback is on record to take any of it");
+
+    // Once they stop, asking again goes ahead.
+    keep.terminateRollbackProcesses = terminate;
+    const again = await h.manager.requestWorktree(h.sessionId, { baseRef: "config-base", branch: "fix/same" });
+    assert.equal(again.worktree.path, worktree.path);
+  });
+});
 
 test("a requested worktree made again on a path an earlier one used rolls back with none of that one's teardown", async () => {
   if (process.platform === "win32") return;

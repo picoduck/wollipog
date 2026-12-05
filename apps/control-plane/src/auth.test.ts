@@ -17,6 +17,10 @@ import {
 } from "./auth.js";
 
 test("orchestrator credentials expose only session management and governance reads", () => {
+  for (const role of ["normal", "orchestrator"] as const) {
+    assert.equal(isAgentControlApiRouteAllowed("POST",
+      "/api/sessions/:id/workflow-decisions/:occurrenceId/return-to-orchestrator", role), false);
+  }
   for (const [method, route] of [
     ["GET", "/api/sessions"], ["GET", "/api/governance/policies"],
     ["POST", "/api/sessions"], ["POST", "/api/sessions/:id/stop"],
@@ -43,13 +47,12 @@ test("orchestrator credentials expose only session management and governance rea
   assert.equal(isAgentControlApiRouteAllowed("PUT", "/api/runners/:id/provider-account-policies/:provider", "orchestrator"), false,
     "an agent reads the selection; it never writes the policy");
   for (const [method, route] of [
-    ["POST", "/api/runs"], ["POST", "/api/sessions/:id/approve"],
+    ["POST", "/api/sessions/:id/approve"],
     ["POST", "/api/sessions/:id/parent-control"],
     ["POST", "/api/sessions/:id/parent-control-policy"],
-    ["PUT", "/api/governance/policies/:policyId"], ["POST", "/api/artifacts/screenshots"],
+    ["PUT", "/api/governance/policies/:policyId"],
     ["POST", "/api/sessions/:id/artifacts/screenshots"],
     ["POST", "/api/sessions/:id/artifacts/videos"],
-    ["POST", "/api/workflow-instances/:instanceId/nodes/:nodeId/dispatch"],
   ]) assert.equal(isAgentControlApiRouteAllowed(method!, route!, "orchestrator"), false, route);
 });
 
@@ -128,6 +131,22 @@ test("only a live orchestrator TUI extends an exact credential into idle, never 
   }
 });
 
+test("an in-flight worktree create poll extends a valid credential only into idle, never terminal, sessions (#4904)", () => {
+  const base = {
+    credentialValid: true,
+    claimedSessionId: "s_worker",
+    hasInFlightWorktreeCreatePoll: true,
+    session: { id: "s_worker", status: "idle" },
+  };
+  assert.equal(isAuthenticatedAgentControlClaim(base), true);
+  assert.equal(isAuthenticatedAgentControlClaim({ ...base, credentialValid: false }), false);
+  assert.equal(isAuthenticatedAgentControlClaim({ ...base, claimedSessionId: "s_other" }), false);
+  assert.equal(isAuthenticatedAgentControlClaim({ ...base, hasInFlightWorktreeCreatePoll: false }), false);
+  for (const status of ["completed", "failed", "stopped"]) {
+    assert.equal(isAuthenticatedAgentControlClaim({ ...base, session: { ...base.session, status } }), false, status);
+  }
+});
+
 test("session-management REST access is method- and route-scoped to its published MCP tools", () => {
   for (const [method, route] of [
     ["GET", "/api/compatibility"],
@@ -145,12 +164,8 @@ test("session-management REST access is method- and route-scoped to its publishe
     ["POST", "/api/sessions/:id/worktrees/attach"],
     ["POST", "/api/sessions/:id/worktrees/select"],
     ["POST", "/api/sessions/:id/worktrees/discard"],
-    ["POST", "/api/runs"],
     ["GET", "/api/governance/policies"],
     ["PUT", "/api/governance/policies/:policyId"],
-    ["POST", "/api/workflows/:workflowId/versions"],
-    ["POST", "/api/workflow-instances/:instanceId/nodes/:nodeId/dispatch"],
-    ["POST", "/api/artifacts/screenshots"],
     ["POST", "/api/sessions/:id/artifacts/screenshots"],
   ] as const) {
     assert.equal(isAgentControlApiRouteAllowed(method, route), true, `${method} ${route}`);
@@ -352,8 +367,24 @@ test("a session's own review session routes are open to general sessions, not Or
   assert.equal(isAgentControlApiRouteAllowed("DELETE", "/api/sessions/:id/review-sessions/:reviewSessionId"), false);
 });
 
+test("temporary branch creation admits session credentials with POST only (#4535)", () => {
+  assert.equal(isAgentControlApiRouteAllowed("POST", "/api/sessions/:id/temporary-branches"), true);
+  assert.equal(isAgentControlApiRouteAllowed("POST", "/api/sessions/:id/temporary-branches", "orchestrator"), true);
+  assert.equal(isAgentControlApiRouteAllowed("GET", "/api/sessions/:id/temporary-branches"), false);
+});
+
 test("runner-managed ref deletion is open to a session's own credential in either role (#3316)", () => {
   assert.equal(isAgentControlApiRouteAllowed("POST", "/api/sessions/:id/worktrees/delete-refs"), true);
   assert.equal(isAgentControlApiRouteAllowed("POST", "/api/sessions/:id/worktrees/delete-refs", "orchestrator"), true);
   assert.equal(isAgentControlApiRouteAllowed("GET", "/api/sessions/:id/worktrees/delete-refs"), false);
+});
+
+
+test("retirement admits both genuine session credential roles and denies other methods (#4533)", () => {
+  const route = "/api/sessions/:id/workflow-decisions/:occurrenceId/retire";
+  for (const role of ["normal", "orchestrator"] as const) {
+    assert.equal(isAgentControlApiRouteAllowed("POST", route, role), true);
+    assert.equal(isAgentControlApiRouteAllowed("GET", route, role), false);
+    assert.equal(isAgentControlApiRouteAllowed("DELETE", route, role), false);
+  }
 });

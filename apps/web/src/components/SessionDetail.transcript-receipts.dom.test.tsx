@@ -93,7 +93,6 @@ function session(id: string): SessionView {
     title: "Transcript Receipts Fixture",
     status: "idle",
     column: "review",
-    runId: null,
     useWorktree: false,
     worktreePath: null,
     archived: false,
@@ -257,7 +256,7 @@ async function mountFixture(options: {
     socket.push({
       type: "snapshot",
       capabilities: {
-        sessionSubscriptions: false,
+        sessionSubscriptionsV2: false,
         boundedDelivery: false,
         paginatedSessionHistory: false,
         projects: true,
@@ -266,8 +265,6 @@ async function mountFixture(options: {
       boxes: [],
       projects: [],
       sessions: [currentSession],
-      runs: [],
-      pods: [],
     });
   });
   await flushAsyncWork();

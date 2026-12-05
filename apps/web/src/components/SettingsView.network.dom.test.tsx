@@ -145,7 +145,7 @@ test("in a browser Network shows the server this window uses, with Copy and the 
       "Set up secure remote access on the computer running this server.",
     );
     const groupTitles = [...view.container.querySelectorAll(".settings-group-title")].map((title) => title.textContent);
-    assert.deepEqual(groupTitles, ["Connection", "Remote Access"], "a browser shows secure setup guidance without a Tailnet switch");
+    assert.deepEqual(groupTitles, ["Connection", "Remote Access"], "a browser shows secure setup without a Tailnet switch");
     assert.equal(view.container.querySelector(".settings-group-scope")?.textContent, "This Window");
     assertNoDomNode(view.switch(), "nothing to switch in a browser");
     assert.equal(view.row("Manage Instances"), undefined, "a browser has no Instances to manage");

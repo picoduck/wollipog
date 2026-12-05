@@ -16,6 +16,7 @@ import { useRemovedFocus } from "../useRemovedFocus.js";
 import { useIsMobileInEitherOrientation } from "../useIsMobile.js";
 import { registerRequestIntent, registerRequestRevealer } from "./request-reveal.js";
 import { RequestCard, type RequestIntentHandler } from "./RequestCard.js";
+import { FollowUpOwnerApproval } from "./FollowUpOwnerApproval.js";
 import { PreviewQuestionCard } from "./PreviewQuestionCard.js";
 import {
   REQUEST_CARD_COPY,
@@ -115,9 +116,10 @@ export function RequestDock({
   /** The Sessions preview's dock (#2210): a question is not answered here but in its session, which
    * this opens with the question docked. */
   onAnswerInSession?: (requestId: string) => void;
-  /** The question the composer answers in Composer Response, and how to open Answer Mode for it
-   * (#2212): its card is then compact. While Answer Mode is open the caller leaves it out of
-   * `requests`, so the question shows once. */
+  /** The question the composer can answer, and how to open Answer Mode for it (#2212): in Composer
+   * Response its card is then compact, and in the form a touch phone types Something Else there
+   * (#4714). While Answer Mode is open the caller leaves it out of `requests`, so the question shows
+   * once. */
   composerAnswer?: { requestId: string; onAnswer: () => void };
 }) {
   const mobile = useIsMobileInEitherOrientation();
@@ -442,6 +444,7 @@ export function RequestDock({
             request={expanded}
             runnerOnline={runnerOnline}
             presentation="dock"
+            onOpenHandoff={onAnswerInSession ? () => onAnswerInSession(expanded.requestId) : undefined}
             owner={owner}
             createdAt={createdAt?.(expanded)}
             headTrailing={headTrailing}
@@ -454,6 +457,7 @@ export function RequestDock({
           />
         )}
       </div>
+      {!collapsed && <FollowUpOwnerApproval session={session} requests={requests} onSessionUpdate={onSessionUpdate} />}
       <span className="sr-only" role="status" aria-live="polite" data-request-dock-announcement="">
         {announcement && <span key={announcement.serial}>{announcement.text}</span>}
       </span>

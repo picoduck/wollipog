@@ -1,4 +1,4 @@
-/** AcpDriver — adapts the existing AcpClient to the Driver interface (no behavior change). */
+/** AcpDriver — adapts the AcpClient to the Driver interface. */
 
 import type { PromptImage, SessionConfig } from "@wollipog/protocol";
 import { AcpClient } from "../acp.js";
@@ -13,6 +13,7 @@ import type {
 } from "./driver.js";
 
 export class AcpDriver implements Driver {
+  readonly requiresCurrentDelegatedPermission: boolean;
   private readonly client: AcpClient;
   private sessionId: string | null = null;
   private readonly resumeId: string | undefined;
@@ -29,9 +30,15 @@ export class AcpDriver implements Driver {
   constructor(
     opts: DriverOptions,
     cb: DriverCallbacks,
-    deps: { spawn?: typeof spawnAgent; kill?: typeof killTree } = {},
+    deps: { spawn?: typeof spawnAgent; kill?: typeof killTree;
+      antigravityAppArmorFix?: (executable: string | undefined) => string | undefined;
+      antigravityAppArmorRestrictsUserNamespaces?: () => boolean;
+      providerTurnSettleMs?: number;
+      providerTurnResponseSettleMs?: number } = {},
   ) {
-    this.processes = new ProviderProcessLedger({ cgroup: opts.reviewWriterCgroup });
+    this.requiresCurrentDelegatedPermission = opts.acpCompatibility?.profile === "antigravity" &&
+      opts.acpCompatibility.campaignOperationAttestation === true;
+    this.processes = new ProviderProcessLedger({ cgroup: opts.reviewWriterCgroup, processOwnership: opts.processOwnership });
     this.orchestrator = opts.config.permissionMode === "orchestrator";
     // The coupled preset above is only one way to hold the Orchestrator role; runner-owned role
     // metadata is another, and it survives a session that does not carry the preset literal. The
@@ -45,10 +52,14 @@ export class AcpDriver implements Driver {
         args: opts.args,
         cwd: opts.cwd,
         env: opts.env,
+        ...(opts.scrubInheritedEnv?.length ? { scrubInheritedEnv: opts.scrubInheritedEnv } : {}),
+        ...(opts.acpCompatibility ? { compatibility: opts.acpCompatibility } : {}),
+        initialPermissionMode: opts.config.permissionMode,
         context: opts.context,
         initialCommands: opts.resumeId ? opts.capabilities?.slashCommands : undefined,
         sessionContext: opts.acpSessionContext,
         artifactGuidance: opts.artifactGuidance,
+        ...(opts.acpConversationHandoff ? { conversationHandoff: opts.acpConversationHandoff } : {}),
         isolation: opts.isolation,
         reviewWriterCgroup: opts.reviewWriterCgroup,
         containerAgentLaunch: true,
@@ -64,6 +75,11 @@ export class AcpDriver implements Driver {
           return this.processes.launch(deps.spawn ?? spawnAgent, spawnOptions);
         },
         kill: deps.kill ?? killTree,
+        ...(deps.antigravityAppArmorFix ? { antigravityAppArmorFix: deps.antigravityAppArmorFix } : {}),
+        ...(deps.antigravityAppArmorRestrictsUserNamespaces
+          ? { antigravityAppArmorRestrictsUserNamespaces: deps.antigravityAppArmorRestrictsUserNamespaces } : {}),
+        ...(deps.providerTurnSettleMs !== undefined ? { providerTurnSettleMs: deps.providerTurnSettleMs } : {}),
+        ...(deps.providerTurnResponseSettleMs !== undefined ? { providerTurnResponseSettleMs: deps.providerTurnResponseSettleMs } : {}),
       },
     );
     this.resumeId = opts.resumeId;
@@ -137,6 +153,10 @@ export class AcpDriver implements Driver {
 
   resolvePermission(requestId: string, optionId: string | null): boolean {
     return this.client.resolvePermission(requestId, optionId);
+  }
+
+  answerQuestion(requestId: string, answers: Record<string, string | string[]>, action?: "submit" | "dismiss"): boolean {
+    return this.client.answerQuestion(requestId, answers, action);
   }
 
   logout(): Promise<void> {

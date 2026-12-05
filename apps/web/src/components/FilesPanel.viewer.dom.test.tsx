@@ -143,7 +143,7 @@ const client = {
     hostActions.push(action);
     return { ok: true as const };
   },
-  sessionWorkflowArtifacts: async () => ({ artifacts: [] }),
+  sessionArtifacts: async () => ({ artifacts: [] }),
 } as unknown as ApiClient;
 
 const session = {
@@ -242,8 +242,8 @@ async function mount(initial?: SourceLocation, editors: EditorInfo[] = []): Prom
   ));
   await act(async () => socket.push({
     type: "snapshot",
-    capabilities: { sessionSubscriptions: false, boundedDelivery: false, paginatedSessionHistory: false, projects: true },
-    runners: [runnerWith(editors)], boxes: [], projects: [], sessions: [session], runs: [], pods: [],
+    capabilities: { sessionSubscriptionsV2: false, boundedDelivery: false, paginatedSessionHistory: false, projects: true },
+    runners: [runnerWith(editors)], boxes: [], projects: [], sessions: [session]
   }));
   await settle();
   return {

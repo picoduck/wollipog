@@ -153,7 +153,7 @@
   --modal-backdrop: rgba(4, 6, 12, 0.62);
   --terminal-bg: #0a0c10;
   --warning: #a8782a;
-  /* Semantic yellow. Was referenced by pod/project/automation state rules but never defined, so
+  /* Semantic yellow. Was referenced by project/automation state rules but never defined, so
      those declarations were invalid and dropped — "paused", "conflicted", and "workspace missing"
      rendered with no colour at all. */
   --yellow: #e3b341;
@@ -263,7 +263,7 @@
   --modal-backdrop: rgba(31, 35, 40, 0.32);
   --terminal-bg: #f7f9fc;
   --warning: #9a6700;
-  /* Darker than --amber on purpose: --yellow is used as TEXT (paused pod status, the automation
+  /* Darker than --amber on purpose: --yellow is used as TEXT (the automation
      signing-secret heading) on --bg-elev-2 (#eef2f6), where #9a6700 measures ~4.33:1 and misses
      AA. Before the token existed those declarations were invalid and dropped, so the elements
      inherited higher-contrast text — defining it naively would have been a contrast regression. */
@@ -413,6 +413,7 @@
   --control-h-sm: 28px;
   --control-h: 32px;
   --control-h-lg: 40px;
+  --queue-action-h: 44px;
   --row-h: 40px;
   --row-h-2: 56px;
   --row-h-dense: 32px;
@@ -494,6 +495,8 @@
   /* The height docked at the bottom of the view (tab bar, composer, sheet footer) that toasts sit
      above (§13.1). FeedbackProvider measures it onto the root element while a toast is showing. */
   --toast-clear: 0px;
+  /* FeedbackProvider measures the visible toast stack for the phone Assistant transcript. */
+  --toast-stack-height: 0px;
   --tone: var(--text-faint);
   --tone-text: var(--text-dim-on-tint);
 
@@ -1207,27 +1210,6 @@ kbd {
   margin-bottom: 6px;
   font-size: 12px;
 }
-.sdot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  flex-shrink: 0;
-  background: var(--text-faint);
-}
-.sdot-running,
-.sdot-queued,
-.sdot-starting {
-  background: var(--green);
-}
-.sdot-input_required {
-  background: var(--amber);
-}
-.sdot-idle {
-  background: var(--blue);
-}
-.sdot-failed {
-  background: var(--red);
-}
 /* `.settings-dialog*` and `.settings-option*` were deleted with the dialog. They survived a full
    round after the route landed because the Playwright fixture still rendered a Modal, so the rules
    still matched something — a fixture that reproduces a screen which no longer exists keeps its
@@ -1461,8 +1443,6 @@ kbd {
   white-space: nowrap;
 }
 /* A detail page's content sits in the gutter under its full-width bar. */
-.run-detail > :not(.detail-bar) { margin-right: var(--page-gutter); margin-left: var(--page-gutter); }
-.run-detail { padding-bottom: var(--space-6); }
 .detail-summary {
   margin-top: var(--space-3);
   margin-bottom: 0;
@@ -1673,6 +1653,10 @@ kbd {
 }
 /* A toggle that is on: the edge is what separates "on" from "hovered", which share a fill. */
 .btn[aria-pressed="true"] {
+  background: var(--bg-elev-3);
+  border-color: var(--control-outline);
+}
+.choice-chips > .btn[aria-checked="true"] {
   background: var(--bg-elev-3);
   border-color: var(--control-outline);
 }
@@ -2053,8 +2037,11 @@ button.status { cursor: pointer; }
   align-items: center;
   gap: var(--space-1);
 }
-/* A 28px control in a 20px title line: the row keeps the title's height. */
-.notice-head > .notice-trailing { margin-top: calc(var(--space-1) * -1); margin-bottom: calc(var(--space-1) * -1); }
+/* Let small controls overhang the first 20px text line equally in both directions. */
+.notice-head > .notice-trailing,
+.notice:not(.compact) > .notice-trailing:not(:has(> .notice-dismiss:first-child:last-child)) {
+  margin: calc((1lh - var(--control-h-sm)) / 2) 0;
+}
 .notice-body { min-width: 0; }
 .notice-body > p { margin: 0; }
 .notice-body > p + p { margin-top: var(--space-1); }
@@ -2102,8 +2089,10 @@ button.status { cursor: pointer; }
 .notice:not(.page-banner) > .notice-content > .notice-actions > .notice-details-toggle:first-child {
   margin-inline-start: calc(-1 * (var(--space-2) + 1px));
 }
-.notice-dismiss { margin: calc(var(--space-1) * -1) calc(var(--space-2) * -1) 0 0; }
-.notice-head .notice-dismiss { margin: 0 calc(var(--space-2) * -1) 0 0; }
+.notice-dismiss { margin-right: calc(var(--space-2) * -1); }
+.notice:not(.compact) > .notice-trailing > .notice-dismiss:first-child:last-child {
+  margin: calc((20px - var(--control-h-sm)) / 2) calc(var(--space-2) * -1) calc((20px - var(--control-h-sm)) / 2) 0;
+}
 /* One line for field-group and composer notices: icon, sentence, one trailing action.
    Its parts line up on their first baselines rather than their centers, so once a notice wraps (a
    title beside or over a sentence of several lines, a sentence over two lines) the icon and an
@@ -2141,7 +2130,7 @@ button.status { cursor: pointer; }
 }
 .notice.compact .notice-body { flex: 1 1 12rem; }
 .notice.compact .notice-actions { margin-top: 0; }
-.notice.compact .notice-dismiss { margin: 0; }
+.notice.compact .notice-dismiss { margin-right: 0; }
 /* Opened details take the line under the sentence and its row; the icon stays on the first line. */
 .notice.compact .notice-details-body { flex-basis: 100%; margin-top: var(--space-2); }
 /* The page banner spans the top of the main area (§13.3): no radius, no side edges, a hairline
@@ -2271,7 +2260,7 @@ button.status { cursor: pointer; }
 .notice.state-error.page-level { margin-right: auto; margin-left: auto; }
 /* A detail page gives the notice its gutter as its own margins: keep at least that much, and center
    it once the page is wider than the measure plus both gutters. */
-:is(.session-detail, .run-detail) > .notice.state-error.page-level {
+:is(.session-detail, .automation-detail) > .notice.state-error.page-level {
   margin-right: max(var(--page-gutter), calc((100% - 480px) / 2));
   margin-left: max(var(--page-gutter), calc((100% - 480px) / 2));
 }
@@ -2288,7 +2277,7 @@ button.status { cursor: pointer; }
    like a sheet's footer (§7.5).
    The height comes from the tokens, as in `.worktree-missing-sheet`, never a per-button patch. */
 @media (max-width: 760px) {
-  :is(.notice.view-error .notice-actions, .state.experiment-off .actions, .app-crash .state .actions, .inbox-state .state .actions) {
+  :is(.notice.view-error .notice-actions, .app-crash .state .actions, .inbox-state .state .actions) {
     --control-h: 44px;
     --control-h-sm: 44px;
     --control-h-lg: 44px;
@@ -2297,12 +2286,12 @@ button.status { cursor: pointer; }
     justify-self: stretch;
   }
   /* The phone exception to "buttons never stretch" (§3.1), as in the session notice slot. */
-  :is(.notice.view-error .notice-actions, .state.experiment-off .actions, .app-crash .state .actions, .inbox-state .state .actions) > .btn {
+  :is(.notice.view-error .notice-actions, .app-crash .state .actions, .inbox-state .state .actions) > .btn {
     max-width: none;
   }
   /* A page-level state caps the stack at its measure (§12.1): a stretched item with a max-width
      would sit at the start of a wider area, so it takes the full width and centers instead. */
-  :is(.state.experiment-off, .app-crash .state, .inbox-state .state).page-level > .actions {
+  :is(.app-crash .state, .inbox-state .state).page-level > .actions {
     justify-self: center;
     width: 100%;
   }
@@ -2702,6 +2691,15 @@ button.status { cursor: pointer; }
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.model-picker-search {
+  width: 100%;
+  min-width: 0;
+  margin-bottom: var(--space-2);
+}
+.model-picker-family {
+  padding-inline-start: var(--space-3);
+}
+
 .menu-item {
   display: flex;
   flex: none;
@@ -2745,7 +2743,7 @@ button.status { cursor: pointer; }
   height: var(--icon);
 }
 .menu:has(.menu-icon) .menu-item:not(:has(> .menu-icon))::before,
-.model-settings-column:has(.menu-icon) .menu-item:not(:has(> .menu-icon))::before {
+.model-settings-detail:has(.menu-icon) .menu-item:not(:has(> .menu-icon))::before {
   content: "";
   flex: none;
   width: var(--icon);
@@ -2947,6 +2945,31 @@ button.status { cursor: pointer; }
   min-width: 0;
   margin: 0;
   color: var(--text);
+  overflow-wrap: anywhere;
+}
+.ci-rerun-target {
+  grid-template-columns: auto minmax(0, 1fr) auto minmax(0, 1fr);
+  gap: var(--space-1);
+}
+.ci-rerun-target .ci-rerun-repository dd { grid-column: span 3; }
+@media (max-width: 760px) {
+  .ci-rerun-target { grid-template-columns: auto minmax(0, 2fr) auto minmax(0, 1fr); }
+  .ci-rerun-target .ci-rerun-phone-wide dd { grid-column: span 3; }
+}
+.ci-rerun-token {
+  display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: bottom;
+  white-space: nowrap;
+}
+@media (max-width: 760px) {
+  .release-payload-detail:has(> dd > details[open]) > :is(dt, dd) { grid-column: 1 / -1; }
+}
+.release-payload-digest {
+  display: block;
+  white-space: normal;
   overflow-wrap: anywhere;
 }
 .facts.strip {
@@ -3487,6 +3510,9 @@ textarea {
   padding: 0;
   overflow: hidden;
 }
+.board-wrap.is-phone > .state {
+  padding-inline: var(--page-gutter);
+}
 .board.board-phone {
   flex-direction: column;
   gap: 0;
@@ -3518,7 +3544,9 @@ textarea {
 }
 /* MeasuredVirtualList owns logical-anchor correction. Native anchoring sees its transformed rows
    as ordinary flow and must not become a competing scrollTop owner. */
-.measured-virtual-scroll { overflow-anchor: none; }
+/* Both owners restore their own positions: virtual rows and remembered campaign lists. */
+.measured-virtual-scroll,
+.campaign-status:has(.campaign-section-index) { overflow-anchor: none; }
 
 /* -------------------------------- Cards ---------------------------------
    A Board card (#2222; docs/design-system.md §5.3): an `<article>` whose title button is stretched
@@ -3692,8 +3720,7 @@ textarea {
 .decision-pair .notice-actions > .btn.sm[data-spinner-room]:not([aria-busy="true"]) { padding-inline: var(--space-2); }
 
 /* ---------------------------- Session detail ---------------------------- */
-.session-detail,
-.run-detail {
+.session-detail {
   height: 100%;
   display: flex;
   flex-direction: column;
@@ -4217,14 +4244,17 @@ textarea {
   min-height: 0;
   padding: 0;
 }
-/* The panel notice slot on a phone (#2861, §13.2): its notices' buttons, "+N More" included, are
-   44px touch targets, and the resolving action fills the action row as in the session slot. A 44px
-   "+N More" overhangs its 20px title line by 8px each way, so the body stays close to the title. */
+/* The panel notice slot on a phone (#2861, §13.2): resolving actions keep their 44px visible
+   height. On coarse pointers, the title row's small buttons borrow their 44px hit area. */
 @media (max-width: 760px) {
+  .panel-notice-slot .notice-actions {
+    --control-h-sm: 44px;
+  }
+}
+@media (max-width: 760px) and (not (pointer: coarse)) {
   .panel-notice-slot .notice {
     --control-h-sm: 44px;
   }
-  .panel-notice-slot .notice-head > .notice-trailing { margin-top: calc(var(--space-2) * -1); margin-bottom: calc(var(--space-2) * -1); }
 }
 .agents-page {
   display: flex;
@@ -5512,6 +5542,50 @@ body.shell-dock-dragging * {
   color: var(--text-dim);
   font: var(--type-small);
 }
+.owner-resource-return-inline > :is(h4, p) { margin: 0; }
+.owner-resource-return-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.campaign-owner-decision {
+  display: grid;
+  gap: var(--space-3);
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+.owner-resource-return-inline {
+  display: grid;
+  gap: var(--space-3);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--border);
+}
+/* An owner-kept resource inside a request card (#4713): one line under what the card asks and
+   above its footer, ruled off so the owner's own action never reads as part of the request. */
+.owner-resource-footnote {
+  display: grid;
+  gap: var(--space-2);
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--border);
+  color: var(--text-dim-on-tint);
+  font: var(--type-small);
+}
+.owner-resource-footnote > p { margin: 0; }
+.owner-resource-footnote .link {
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-weight: var(--weight-semibold);
+  cursor: pointer;
+}
+.owner-resource-footnote-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}
 /* One observed pull request (#2417 slice 8): a rule above heads its group, and its facts sit
    indented under it so two pull requests never read as one list. */
 .campaign-forge-pr > dt,
@@ -5674,6 +5748,114 @@ body.shell-dock-dragging * {
   gap: var(--space-6);
   min-width: 0;
 }
+/* Campaign sections keep their live bodies mounted while disclosures hide them. The index is one
+   row (#4781): a menu button naming the section you are in, an attention chip, and Collapse All /
+   Expand All as icons. Only the section name gives way to a narrow panel. The row takes the panel's
+   width rather than lending its own: a long section name would otherwise widen every section.
+   An inline-size container gives it no intrinsic width; its menu is portalled, so the layout
+   containment that comes with it does not move the menu.
+   Every control here is a small one, 36px on touch with a borrowed 44px hit area (§2.8): they sit
+   8px apart so no hit area takes a neighbour's taps. On touch the row is 36 + 4 + 2 + its 1px rule
+   = 43px: the 4px above is the hit area's borrowed top, which the panel's scrollport would clip
+   at the top of the panel, and the 1px it borrows below the rule lies over the content, where it
+   still takes the tap. */
+.campaign-section-index {
+  position: sticky;
+  top: 0;
+  z-index: var(--z-sticky);
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  padding: var(--space-0-5) 0;
+  background: var(--bg);
+  border-bottom: 1px solid var(--border);
+  container-type: inline-size;
+}
+@media (pointer: coarse) {
+  .campaign-section-index { padding: var(--space-1) 0 var(--space-0-5); }
+}
+.campaign-section-trigger.btn {
+  flex: 0 1 auto;
+  justify-content: flex-start;
+  min-width: 0;
+  max-width: 100%;
+  padding-left: var(--space-1);
+}
+.campaign-section-trigger svg { flex: none; color: var(--text-dim); }
+@media (forced-colors: active) {
+  .campaign-section-trigger svg { color: inherit; }
+}
+.campaign-section-trigger-label {
+  flex: none;
+  color: var(--text-faint);
+}
+/* At the right panel's usual width and on a phone, the prefix leaves the section's name too little
+   room ("Section: Waiting for Y…"), so it shows only in a wider panel. The name alone stays inside
+   the trigger's accessible name, so dropping the prefix keeps the two consistent. */
+@container (max-width: 420px) {
+  .campaign-section-trigger-label { display: none; }
+}
+.campaign-section-current {
+  min-width: 0;
+  overflow: hidden;
+  font-weight: var(--weight-semibold);
+  text-overflow: ellipsis;
+}
+/* A small button (its size and touch hit area come from `.btn.sm`) drawn as an amber pill. */
+.campaign-section-attention.btn {
+  border-color: color-mix(in srgb, var(--amber) 32%, transparent);
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--amber) 7%, var(--bg-elev));
+  color: var(--amber-on-tint);
+  font: var(--type-micro);
+}
+@media (hover: hover) {
+  .campaign-section-attention.btn:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--amber) 14%, var(--bg-elev));
+  }
+}
+.campaign-section-dot {
+  flex: none;
+  width: var(--space-2);
+  height: var(--space-2);
+  border-radius: var(--radius-pill);
+  background: var(--amber);
+}
+.campaign-section-tools {
+  display: inline-flex;
+  flex: none;
+  gap: var(--space-2);
+  margin-left: auto;
+}
+.campaign-section-menu { min-width: 240px; }
+.campaign-section-menu .menu-trail .count { color: var(--text-dim); }
+.campaign-section-menu .campaign-section-empty .menu-text,
+.campaign-section-menu .campaign-section-empty .menu-trail .count { color: var(--text-faint); }
+.campaign-section-heading button {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  width: 100%;
+  text-align: left;
+  color: inherit;
+  font: inherit;
+  background: transparent;
+  border: 0;
+  padding: var(--space-1);
+  overflow-wrap: anywhere;
+}
+.campaign-section-heading button > span { min-width: 0; }
+[data-campaign-section] > div:not([hidden]) {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.campaign-status:has(.campaign-section-index) {
+  padding-top: 0;
+}
+
 /* Campaign Status › Decision Model (#4101): one group per decision with a rule above it, so one
    decision's outcome, model and usage never read as the next one's. */
 .campaign-decision-list {
@@ -6055,7 +6237,6 @@ body.shell-dock-dragging * {
 
 /* Browser and authenticated artifact previews. Both iframe surfaces are sandboxed in markup; the
    application chrome remains outside the untrusted browsing context. */
-.art-view,
 .artifact-preview {
   min-width: 0;
   display: flex;
@@ -6138,11 +6319,9 @@ body.shell-dock-dragging * {
 @media (prefers-reduced-motion: reduce) {
   .browser-load-bar::before { width: 100%; animation: none; }
 }
-.browser-artifact-list,
-.run-artifact-list { margin: 0; padding: 0; list-style: none; }
-/* A two-line artifact row (§5.2), in the Browser and in Run detail: the kind on a 32px tile, the
-   title over the kind (and who saved it, in Run detail) and the time, and the size trailing on one
-   line however narrow the row gets. */
+.browser-artifact-list { margin: 0; padding: 0; list-style: none; }
+/* A two-line artifact row (§5.2): the kind on a 32px tile, the title over the kind and time,
+   and the size trailing on one line however narrow the row gets. */
 .art-kind {
   display: inline-flex;
   flex: none;
@@ -6242,7 +6421,6 @@ body.shell-dock-dragging * {
 }
 .art-code > .icon-btn { flex: none; }
 .art-markdown { overflow-wrap: anywhere; }
-.art-inline-actions { justify-content: flex-end; }
 /* Enlarge: the media fills a full dialog's stage, the way the Evidence Viewer shows it (#2207). */
 .art-enlarged .modal-body { gap: var(--space-3); }
 .art-stage {
@@ -6748,16 +6926,16 @@ body.shell-dock-dragging * {
   padding-left: max(var(--space-3), calc((100% - var(--chat-max)) / 2));
   padding-right: max(var(--space-3), calc((100% - var(--chat-max)) / 2));
 }
-/* The queue tray (#2178): messages waiting behind the turn, docked on the composer card so they read
-   as lined up behind the one being written. Inset from the card's edges, solid edge, open at the
-   bottom where the card takes over, and a hairline between rows. Collapsed, it is only its summary. */
-.queue {
-  margin: 0 var(--space-3);
-  background: var(--bg-elev);
-  border: 1px solid var(--border);
-  border-bottom: none;
-  border-top-left-radius: var(--radius-md);
-  border-top-right-radius: var(--radius-md);
+/* The queued messages share the card's edge and the editing strip's full-width position. */
+.composer-queue {
+  min-width: 0;
+  margin: 0 calc(-1 * var(--space-3));
+  border-bottom: 1px solid var(--border);
+}
+.composer-queue:first-child {
+  margin-top: calc(-1 * var(--space-2) - var(--space-0-5));
+  border-top-left-radius: inherit;
+  border-top-right-radius: inherit;
 }
 /* The tray starts as this one line (#2788): the §5.5 disclosure across the tray's full width, with
    the Held badge and the most severe row status after the count. It stays one line on a phone; the
@@ -6802,6 +6980,12 @@ body.shell-dock-dragging * {
   padding: 0;
   list-style: none;
 }
+.composer-queue:not(.is-single) .queue-rows {
+  /* Keep the transcript in view when a long queue is expanded. */
+  max-height: min(30dvh, calc(4 * (var(--control-h) + 2 * var(--space-1) + 1px)));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
 .queue-row {
   position: relative;
   display: flex;
@@ -6832,6 +7016,13 @@ body.shell-dock-dragging * {
   white-space: nowrap;
   text-overflow: ellipsis;
 }
+.composer-queue:not(.is-single) .queue-text {
+  /* Preserve the inset of a line centred beside the controls when the text wraps. */
+  padding-block: max(0px, calc((var(--control-h-sm) - 1lh) / 2));
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.queue-clock { flex: none; }
 .queue-clip {
   display: inline-block;
   margin-right: var(--space-1);
@@ -6852,22 +7043,27 @@ body.shell-dock-dragging * {
 }
 /* Phones (#2178): each row is its text and one 44px actions button. A status that differs moves under
    the text, so the words keep the line. */
-.queue.is-phone .queue-status {
+.composer-queue.is-phone:not(.is-single) .queue-text {
+  padding-block: max(0px, calc((var(--queue-action-h) - 1lh) / 2));
+}
+.composer-queue.is-phone .queue-status {
   order: 1;
 }
-.queue.is-phone .queue-status + .queue-text {
-  flex-basis: calc(100% - var(--space-2) - 44px);
+.composer-queue.is-phone:not(.is-single) .queue-status + .queue-text {
+  flex-basis: calc(100% - var(--space-2) - var(--queue-action-h));
 }
 .queue-more {
-  width: 44px;
-  height: 44px;
+  width: var(--queue-action-h);
+  height: var(--queue-action-h);
 }
-/* A lone queued message is the tray's one line in place of the summary (#3962): no hairline above
-   it, the queue's Held badge after its words, and on a phone a Steer as tall as the actions button
-   beside it, so one tap steers. */
-.queue.is-single .queue-row { border-top: none; }
+/* A lone message replaces the summary (#3962). On touch the actions button sets the row's
+   height and the smaller Steer Now borrows its 44px hit area vertically. */
+.composer-queue.is-single .queue-row { border-top: none; }
+.composer-queue.is-phone.is-single .queue-row { padding-block: 0; }
 .queue-held { flex: none; }
-.queue.is-phone .queue-steer { height: 44px; }
+@media (pointer: coarse) {
+  .composer-queue.is-phone .queue-steer::after { left: 0; right: 0; }
+}
 /* The composer's mode strip (#2194): editing a queued message is a state of the card, so it is the
    card's first row, full bleed across its 10px/12px padding, 40px tall at every width. Its actions
    are `.btn.sm.ghost`, 8px apart so each keeps its 44px touch area (§2.8). A recovered edit takes
@@ -6921,9 +7117,7 @@ body.shell-dock-dragging * {
   background: color-mix(in srgb, var(--tone) 7%, var(--bg-elev));
 }
 .composer-mode.is-recovered .composer-mode-icon { color: var(--tone); }
-/* The queue tray docks on the card, so the row above sits close to the strip. On a coarse pointer the
-   strip's actions take the strip's bottom edge, 8px from the row's actions above. Every 44px touch
-   area stays its own (§2.8); the strip stays 40px. */
+/* The editing strip's controls extend into the gap below it on touch. */
 @media (pointer: coarse) {
   .composer-mode-actions { align-self: end; }
 }
@@ -7336,6 +7530,312 @@ body.shell-dock-dragging * {
 }
 /* A tertiary option sits at the far left, apart from the rest (§3.2): a sign-in's Dismiss Recovery. */
 .request-card-foot > .request-card-tertiary { margin-right: auto; }
+/* The Inbox's Assistant Approvals (#4665): one request card above the Sessions list, a line for each
+   of at most three threads (AssistantConfirmationsNotice), then "+N More". Where the pane is wide a
+   line is one 28px row; where it is not, the title takes its own line over the count, expiry and
+   Review, and in the narrowest pane the expiry gives way. A title only ever ends in an ellipsis. So
+   every line is at most two rows, the card's height has a small fixed bound whatever number of
+   requests wait, and the sessions under it keep their room. */
+.request-card.assistant-approvals {
+  gap: 0;
+  padding: var(--space-1) var(--space-3);
+}
+.assistant-approvals-list {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.assistant-approvals-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: var(--space-3);
+  min-width: 0;
+  min-height: var(--control-h-sm);
+}
+.assistant-approvals-title {
+  flex: 1 1 12rem;
+  min-width: 0;
+  overflow: hidden;
+  font: var(--type-body-strong);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* Beside its title or wrapped under it, it keeps the line's trailing edge, Review last. */
+.assistant-approvals-meta {
+  display: flex;
+  flex: 0 1 auto;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  margin-left: auto;
+  color: var(--text-dim-on-tint);
+  font: var(--type-small);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.assistant-approvals-expiry {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.assistant-approvals-meta > .btn {
+  flex: none;
+  margin-left: var(--space-1);
+}
+.assistant-approvals-more { align-self: flex-end; }
+/* Assistant confirmations in the Waiting for You dock and the Inbox. */
+.assistant-confirmation-summary {
+  margin: 0;
+  font: var(--type-body);
+  overflow-wrap: anywhere;
+}
+.assistant-confirmation-arguments code {
+  border: 0;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+/* Fit one request to its content while reserving room for the transcript. */
+.assistant-dock-slot {
+  display: flex;
+  flex: none;
+  min-height: 0;
+  max-height: 60cqh;
+  padding: var(--space-1) max(var(--space-3), calc((100% - var(--chat-max)) / 2));
+}
+.assistant-dock {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-elev);
+}
+.assistant-dock-head,
+.assistant-dock-pager {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+.assistant-dock-head {
+  justify-content: space-between;
+  flex: none;
+  min-height: var(--bar-h);
+  padding-inline: var(--space-3);
+  border-bottom: 1px solid var(--border);
+}
+.assistant-dock-head h3 {
+  margin: 0;
+  font: var(--type-body-strong);
+}
+.assistant-dock-pager {
+  flex: none;
+  font: var(--type-small);
+}
+.assistant-dock-pager > span { white-space: nowrap; }
+.assistant-dock-list {
+  min-height: 0;
+  padding: 0;
+  margin: 0;
+  list-style: none;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.assistant-dock-card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.assistant-dock-list:not([data-show-all]) { display: flex; }
+.assistant-dock-list[data-show-all][data-clip-start] { box-shadow: inset 0 1px var(--border); }
+.assistant-dock-list:not([data-show-all]) > .assistant-dock-card { width: 100%; }
+.assistant-dock-card-head,
+.assistant-dock-card-body {
+  display: grid;
+  gap: var(--space-1);
+  padding-inline: var(--space-3);
+  min-width: 0;
+}
+.assistant-dock-card-head {
+  flex: none;
+  padding-block: var(--space-2) var(--space-1);
+}
+.assistant-dock-list:not([data-show-all]) .assistant-dock-card-body {
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.assistant-dock-card-body[data-clip-start] { box-shadow: inset 0 1px var(--border); }
+.assistant-dock-card-body[data-clip-end] + .assistant-dock-actions { box-shadow: 0 -1px var(--border); }
+.assistant-dock-card + .assistant-dock-card { border-top: 1px solid var(--border); }
+.assistant-dock-card .request-card-title {
+  overflow: hidden;
+  margin: 0;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+:is(.assistant-dock-card, .assistant-thread-notice-slot, .assistant-campaign-review) .code-well { border: 0; }
+.assistant-dock-card .code-well pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.assistant-dock-target,
+.assistant-dock-actions,
+.assistant-dock-resolve {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.assistant-dock-target > .chip {
+  display: block;
+  overflow: hidden;
+  align-content: center;
+  border: 0;
+  background: var(--bg-elev-2);
+  text-overflow: ellipsis;
+}
+.assistant-dock-target > .status { flex: none; }
+.assistant-dock-details { justify-self: start; }
+:is(.assistant-dock, .assistant-thread-panel, .detail-bar:has(.assistant-bar-title)) :is(.chip, .count, .status) {
+  font-size: var(--text-sm);
+}
+.assistant-dock-facts { display: grid; gap: var(--space-1); min-width: 0; }
+.assistant-dock-facts .facts { margin: 0; }
+.assistant-dock-choices { min-width: 0; }
+.assistant-dock-failure {
+  margin: 0;
+  scroll-margin-bottom: var(--space-1);
+  color: var(--danger-text);
+  font: var(--type-body);
+}
+.assistant-dock-actions {
+  justify-content: space-between;
+  flex: none;
+  background: var(--bg-elev);
+  padding: var(--space-2) var(--space-3);
+}
+.assistant-dock-scroll-cue { display: none; }
+.assistant-dock-resolve { margin-left: auto; }
+@media (max-width: 760px) {
+  .assistant-dock-slot:not(:has([data-show-all])) { max-height: 74cqh; }
+  @container chat-reading (min-height: 480px) {
+    /* A single request with expanded facts can use more of a tall reading column while
+       leaving at least a fifth for the transcript. Short reading columns keep their lower cap. */
+    .assistant-dock-slot:not(:has([data-show-all], .assistant-dock-pager)):has(.assistant-dock-facts) {
+      max-height: 78cqh;
+    }
+  }
+  .assistant-dock-head { padding-inline: var(--space-2); }
+  .assistant-dock-card-head,
+  .assistant-dock-card-body,
+  .assistant-dock-actions { padding-inline: var(--space-2); }
+  .assistant-dock-actions { flex-wrap: wrap; }
+  .assistant-dock-resolve:has(> [data-dock-action="approve"]) {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    width: 100%;
+  }
+  .assistant-dock-resolve:has(> [data-dock-action="approve"]) > .btn { max-width: none; }
+}
+@container chat-reading (max-height: 479px) {
+  .assistant-dock-slot:not(:has([data-show-all])) { max-height: 60cqh; }
+}
+/* At phone widths that fit all three actions, keep Open Session beside the equal resolving pair. */
+@media (min-width: 380px) and (max-width: 760px) {
+  .detail-chat:has(.assistant-spending-notice, .assistant-thread-notice-slot) .assistant-dock-resolve:has(> [data-dock-action="approve"]) {
+    flex: 1;
+    width: auto;
+  }
+}
+/* With a spending notice, let the dock use spare space in the short column while reserving
+   5.25rem or two control heights for the transcript when the column is tall enough. */
+@container chat-reading (max-height: 479px) {
+  .detail-chat:has(.assistant-spending-notice) .assistant-dock-slot:not(:has([data-show-all])) {
+    max-height: max(60cqh, calc(100cqh - max(5.25rem, 2 * var(--control-h))));
+  }
+  @media (min-width: 761px) {
+    .detail-chat:has(.assistant-spending-notice) .assistant-dock-list:not([data-show-all]) .assistant-dock-card-head {
+      grid-template-columns: auto minmax(0, 1fr);
+      align-items: center;
+      gap: var(--space-2);
+      padding-block: var(--space-1);
+    }
+    .detail-chat:has(.assistant-spending-notice) .assistant-dock-list:not([data-show-all]) .assistant-dock-actions {
+      padding-block: var(--space-1);
+    }
+  }
+}
+@media (max-width: 760px) {
+  .assistant-dock-card-body[data-clip-end] {
+    mask-image: linear-gradient(to top, transparent, #000 var(--space-6));
+  }
+  .assistant-dock-card-body[data-clip-end] + .assistant-dock-actions { box-shadow: none; }
+}
+@media (min-width: 1000px) and (max-height: 600px) {
+  .assistant-dock-actions { position: relative; }
+  .assistant-dock-card-body[data-clip-end] + .assistant-dock-actions > .assistant-dock-scroll-cue {
+    display: block;
+    position: absolute;
+    inset: 0 0 auto;
+    border-top: var(--space-1) solid var(--border-strong);
+    pointer-events: none;
+  }
+  /* Keep the title and actions in place while the request details scroll between them. */
+  .detail-chat:has(.assistant-spending-notice) .assistant-dock-slot:has(.assistant-dock-list) {
+    max-height: max(60cqh, calc(100cqh - var(--bar-h)));
+  }
+  .detail-chat:has(.assistant-spending-notice) .assistant-dock-list:not([data-show-all]) .assistant-dock-card-head {
+    padding-block: 0 var(--space-1);
+  }
+  @container chat-reading (max-height: 180px) {
+    /* A docked side panel can make the notice wrap. Share the card's row with the heading
+       when there is one request and no pager, leaving room between its title and actions. */
+    .detail-chat:has(.assistant-spending-notice) .assistant-dock:not(:has(.assistant-dock-pager)) {
+      flex-direction: row;
+    }
+    .detail-chat:has(.assistant-spending-notice) .assistant-dock:not(:has(.assistant-dock-pager)) > .assistant-dock-head {
+      align-self: start;
+      border-bottom: none;
+    }
+    .detail-chat:has(.assistant-spending-notice) .assistant-dock:not(:has(.assistant-dock-pager)) > .assistant-dock-list {
+      flex: 1;
+      min-width: 0;
+    }
+    .detail-chat:has(.assistant-spending-notice) .assistant-dock:not(:has(.assistant-dock-pager)) .assistant-dock-card-head {
+      padding-block: 0;
+    }
+  }
+}
+@media (pointer: coarse) {
+  .assistant-dock :is(.btn.sm, .icon-btn.sm) { --control-h-sm: var(--control-h); }
+  .assistant-dock :is(.btn.sm, .icon-btn.sm)::after { content: none; }
+}
+.assistant-campaign-review {
+  display: grid;
+  gap: var(--space-4);
+  min-width: 0;
+}
+.assistant-campaign-review .facts dd,
+.assistant-campaign-message > p {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.assistant-campaign-message > h3 {
+  margin: 0 0 var(--space-2);
+  font: var(--type-label);
+}
+.assistant-campaign-message > p {
+  margin: 0;
+}
+.assistant-inbox-campaigns {
+  display: grid;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
 /* The card in a side panel's detail (#2206): flush on the panel, with no wash or frame, a title-sized
    heading, and its footer stuck to the panel's lower edge above a hairline. The detail scrolls as one
    page, so a short panel never squeezes the card's body away. */
@@ -7530,13 +8030,22 @@ body.shell-dock-dragging * {
   margin-bottom: var(--space-1);
 }
 /* Shrunk by Show Context, the panel is its head: the question on one line, then the answer so far. */
-.composer-answer[data-collapsed] > .answer-title {
+/* A touch phone typing Something Else (#4714) keeps the question to one line in the same way, above
+   the field, until Show Options opens it whole with its options. */
+.composer-answer:is([data-collapsed], [data-own-answer]:not([data-options-shown])) > .answer-title {
   display: -webkit-box;
   overflow: hidden;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 1;
 }
-.composer-answer[data-collapsed] > .answer-title > * { display: inline; }
+.composer-answer:is([data-collapsed], [data-own-answer]:not([data-options-shown])) > .answer-title > * { display: inline; }
+/* "Answering Question 1 of 2", then Show Options and the × at the end (#4714). The field below is
+   labelled "Something Else", in the dim line a field label is. */
+.answer-options-toggle { margin-left: auto; }
+.answer-own {
+  color: var(--text-dim);
+  font: var(--type-small);
+}
 .answer-summary {
   min-width: 0;
   margin: 0;
@@ -7586,9 +8095,20 @@ body.shell-dock-dragging * {
   font: var(--type-reading);
 }
 .composer-answer-input::placeholder { color: var(--text-faint); }
-/* Back from question 2, the usage triggers, then Next or Submit Answers, last. */
+/* Something Else on a touch phone (#4714): a box that wraps, never scrolls sideways, and grows with
+   its text; ComposerQuestionResponse sizes it to six lines at most, past which it scrolls itself. */
+textarea.composer-answer-input {
+  display: block;
+  resize: none;
+  overflow-wrap: anywhere;
+}
+/* Its mic (#4714), an icon button whose pressed state shows it listening. The press is held on the
+   field (holdFieldFocus), so the keyboard stays up while it listens. */
+.answer-mic { flex: none; }
+/* Dismiss, Back from question 2, the usage triggers, then Next or Submit Answers, last. */
 .answer-foot {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: flex-end;
   gap: var(--space-2);
@@ -7682,24 +8202,20 @@ body.shell-dock-dragging * {
    its form can fix: "Choose an online location to continue." Add Location (#2966) says what its one
    Add Location waits for: "Choose a location or a folder." or "Match the access levels to continue."
    New Project (#2965) says why Create Project is off: a Viewer's refusal, or access levels loading.
-   A run's Follow Up (#2976) says what Send waits for: "Write a message to send." or a chosen agent.
    New Subscription (#2973) counts the events it will send: "2 events selected".
-   New Pod (#2982) says what Create Pod waits for: "Choose at least 2 sessions." or "Enter a name."
-   New Multi-Agent Run (#2978) says what its primary waits for, in the order the fields read:
-   "Enter a task to continue.", "Choose a project to continue." or "Choose at least one agent."
    Budget and History (#3015) counts the fields still to fix, desktop only: "Fix 2 fields to save." */
-.modal-foot > :is(.session-move-reason, .switch-account-reason, .choose-account-reason, .guardrails-reason, .handoff-reason, .snooze-blocked-reason, .open-request-reason, .agent-session-find-reason, .new-session-reason, .access-change-reason, .add-location-reason, .orchestrator-policy-reason, .new-project-reason, .pod-turns-reason, .pod-merge-reason, .run-follow-up-reason, .outbound-subscription-dialog-count, .new-pod-reason, .pod-member-reason, .new-run-reason, .budget-history-reason) {
+.modal-foot > :is(.session-move-reason, .switch-account-reason, .choose-account-reason, .guardrails-reason, .handoff-reason, .snooze-blocked-reason, .open-request-reason, .agent-session-find-reason, .new-session-reason, .access-change-reason, .add-location-reason, .orchestrator-policy-reason, .new-project-reason, .outbound-subscription-dialog-count, .budget-history-reason) {
   flex: 0 1 auto;
   min-width: 0;
   margin: 0 auto 0 0;
   color: var(--text-dim);
   font: var(--type-small);
 }
-/* Snooze's footer also holds Remove Reminder, and Orchestrator Policy's holds Reset to Defaults, and New Multi-Agent Run's reason can name a long role, so the reason takes the room left
+/* Snooze's footer also holds Remove Reminder, and Orchestrator Policy's holds Reset to Defaults, so the reason takes the room left
    beside the buttons and wraps there, rather than pushing the primary onto a second row. */
-.modal-foot > :is(.snooze-blocked-reason, .orchestrator-policy-reason, .new-run-reason) { flex: 1 1 0; }
+.modal-foot > :is(.snooze-blocked-reason, .orchestrator-policy-reason) { flex: 1 1 0; }
 @media (max-width: 760px) {
-  .modal-foot > :is(.session-move-reason, .switch-account-reason, .choose-account-reason, .guardrails-reason, .handoff-reason, .snooze-blocked-reason, .open-request-reason, .agent-session-find-reason, .new-session-reason, .access-change-reason, .add-location-reason, .orchestrator-policy-reason, .new-project-reason, .pod-turns-reason, .pod-merge-reason, .run-follow-up-reason, .outbound-subscription-dialog-count, .new-pod-reason, .pod-member-reason, .new-run-reason, .budget-history-reason) { flex-basis: 100%; }
+  .modal-foot > :is(.session-move-reason, .switch-account-reason, .choose-account-reason, .guardrails-reason, .handoff-reason, .snooze-blocked-reason, .open-request-reason, .agent-session-find-reason, .new-session-reason, .access-change-reason, .add-location-reason, .orchestrator-policy-reason, .new-project-reason, .outbound-subscription-dialog-count, .budget-history-reason) { flex-basis: 100%; }
 }
 /* Switch Account (#2149): one dim sentence about what moves, then the Accounts head and its rows. */
 .switch-account-rule {
@@ -7790,6 +8306,48 @@ body.shell-dock-dragging * {
 .composer-idle-preview {
   display: none;
 }
+/* The idle capsule (#2174): the card's own 12px corners and side insets, so expanding it changes
+   only its height, and one bar row with 4px above and below counting the edge: 44px on touch,
+   around the 36px +, mic and Send, whose hit areas are 44px too. Applied on phone-width and
+   landscape touch-phone viewports whenever SessionDetail marks `.idle-collapsed` (#5083). */
+.composer-box.idle-collapsed {
+  justify-content: center;
+  height: calc(var(--composer-ctl) + 2 * var(--space-1));
+  gap: 0;
+  padding-block: 0;
+  border-radius: var(--radius-lg);
+}
+.composer-box.idle-collapsed > .composer-input {
+  display: none;
+}
+.composer-box.idle-collapsed .composer-bar {
+  width: 100%;
+}
+.composer-box.idle-collapsed .cbar-left > .permission-mode-menu,
+.composer-box.idle-collapsed .cbar-left > .cbar-permission-badge,
+.composer-box.idle-collapsed .cbar-left > .plan-toggle,
+.composer-box.idle-collapsed .cbar-left > .model-settings-menu {
+  display: none;
+}
+.composer-box.idle-collapsed .composer-idle-preview {
+  display: block;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 30px;
+  padding: var(--space-1) var(--space-0-5);
+  overflow: hidden;
+  border: 0;
+  background: transparent;
+  color: var(--text-dim);
+  font: inherit;
+  line-height: 1.35;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: text;
+}
+/* An empty capsule names the agent in the placeholder's tier (#2154). */
+.composer-box.idle-collapsed .composer-idle-preview.is-empty { color: var(--text-faint); }
 .cbar-left,
 .cbar-right {
   display: flex;
@@ -7812,23 +8370,10 @@ body.shell-dock-dragging * {
   max-width: 360px;
   flex: 0 1 auto;
 }
-/* Model Settings (#2191, docs/design-system.md §9.2): §9.1's radio rows in a popover. Its rows keep
-   the menu's inset, so it takes the menu's padding rather than the popover's. With a choice for
-   each column (ModelEffortMenuChoices renders the columns only then), the model and what belongs
-   to it sit beside the reasoning effort, and a composer pane too narrow for both lays them out in
-   one. */
+/* Model Settings uses menu rows and their inset inside a popover. */
 .popover.model-settings { padding: var(--space-1); }
-.popover.model-settings:has(.model-settings-columns) {
-  width: 536px;
-  max-width: min(536px, calc(100vw - var(--space-4)));
-}
-.model-settings-columns {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-  align-items: start;
-  gap: 0 var(--space-2);
-}
-.model-settings-column,
+.model-setting-selector .menu-trail { flex: 0 1 auto; min-width: 0; max-width: 55%; }
+.model-setting-selector .menu-trail svg { flex: none; }
 .model-settings-group {
   display: flex;
   flex-direction: column;
@@ -8417,9 +8962,8 @@ textarea {
   font-variant-numeric: tabular-nums;
 }
 .session-usage-group-capacity { color: var(--text-dim); }
-/* A breakdown in Model Settings' place keeps its popover's type and spacing; on a phone it slides in
-   from the right, as a dialog pushed onto a sheet does (§7.5). */
-.model-settings-detail {
+/* Usage breakdowns keep their own type and spacing. Selector choices use the same inset as the overview. */
+.model-settings-usage-breakdown {
   padding: var(--space-2) var(--space-2) var(--space-1);
   font-size: var(--text-sm);
 }
@@ -8703,6 +9247,87 @@ textarea {
 /* Absolutely positioned screen-reader text otherwise keeps its static inline position. When the
    timestamp lands exactly at the reader edge, the 1px hidden box extends scrollWidth by 1px. */
 .timeline .sr-only { inset-inline-start: 0; }
+.tl-wollipog-prompt {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  min-width: 0;
+  padding: var(--space-2) 0;
+  border-top: 1px solid var(--border);
+  color: var(--text);
+  font: var(--type-body);
+}
+.tl-prompt-icon {
+  display: flex;
+  align-items: center;
+  min-height: var(--control-h-sm);
+}
+.tl-prompt-content { flex: 1; min-width: 0; }
+.tl-prompt-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-2);
+  min-height: var(--control-h-sm);
+  overflow-wrap: anywhere;
+}
+.tl-prompt-heading > span { min-width: 0; }
+.chip.tl-prompt-target {
+  height: auto;
+  min-height: var(--control-h-sm);
+  max-width: 100%;
+  gap: var(--space-2);
+  white-space: normal;
+  text-align: start;
+  overflow-wrap: anywhere;
+  overflow: clip;
+}
+.tl-prompt-target > span:first-child { min-width: 0; }
+.tl-prompt-target > .status { flex: none; }
+.tl-prompt-fact { color: var(--text-dim); font: var(--type-small); }
+.tl-wollipog-prompt[data-prompt-origin="delegated_decision"] .tl-prompt-fact { overflow-wrap: anywhere; }
+.tl-prompt-message {
+  flex-direction: column;
+  align-items: stretch;
+  padding: var(--space-2);
+  overflow-wrap: anywhere;
+}
+.tl-prompt-message > pre { margin: var(--space-1) 0 0; white-space: pre-wrap; }
+.assistant-transcript-receipts {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  justify-items: start;
+  gap: var(--space-2);
+  min-width: 0;
+  margin-top: var(--space-2);
+}
+.btn.assistant-transcript-receipt {
+  max-width: 100%;
+  min-height: var(--control-h-sm);
+  text-align: start;
+}
+.assistant-transcript-receipt > span:first-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.assistant-transcript-launch.btn {
+  justify-content: space-between;
+  width: 100%;
+}
+.assistant-transcript-launch > .status { flex: none; }
+.assistant-transcript-settled {
+  margin: 0;
+  overflow-wrap: anywhere;
+  color: var(--text-dim);
+  font: var(--type-small);
+}
+@media (pointer: coarse) {
+  button.chip.tl-prompt-target,
+  .tl-prompt-details > summary { min-height: var(--control-h); }
+  .assistant-transcript-receipt.btn.sm { --control-h-sm: var(--control-h); }
+  .assistant-transcript-receipt.btn.sm::after { content: none; }
+}
 .tl-row {
   display: flex;
 }
@@ -9723,7 +10348,7 @@ textarea {
   width: 5px;
   height: 5px;
   border-radius: 50%;
-  background: var(--accent);
+  background: var(--text-faint);
   animation: working-bounce 1.2s infinite ease-in-out both;
 }
 .working-dots span:nth-child(1) {
@@ -9797,13 +10422,29 @@ textarea {
 .md :is(h4, h5, h6) {
   font: var(--type-body-strong);
 }
-.md a {
+.md :is(a, .md-streaming-link) {
   color: var(--accent);
   text-decoration: none;
   overflow-wrap: anywhere;
 }
 .md a:hover {
   text-decoration: underline;
+}
+.md-streaming-caret {
+  display: inline-block;
+  width: 2px;
+  height: 0.9em;
+  margin-inline-start: var(--space-0-5);
+  vertical-align: -0.1em;
+  background: currentColor;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .md-streaming-caret {
+    animation: md-streaming-caret-blink 1s step-end infinite;
+  }
+}
+@keyframes md-streaming-caret-blink {
+  50% { opacity: 0; }
 }
 .md strong {
   font-weight: var(--weight-semibold);
@@ -10620,7 +11261,53 @@ textarea {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-/* Remove… (#4123) keeps its size at the row's end; Remove Workspace shows the folder in the mono face. */
+/* Its access (#4683): the access icon and label in the dim small face after the path, whole up to
+   a quarter of the row. A longer team name ends in an ellipsis, so the actions stay in the row. */
+.machine-workspace-access {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+  max-width: 25%;
+  color: var(--text-dim);
+  font: var(--type-small);
+  white-space: nowrap;
+}
+.machine-workspace-access > svg { flex: none; }
+.machine-workspace-access > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* The list is its own container, so the row follows the room the detail pane gives it rather than
+   the window: a split view at 1000px is as narrow as a tablet. */
+.machine-workspaces { container: machine-workspaces / inline-size; }
+/* Short of room for all of it on one line, the first keeps what it always had: the name, the path
+   given at least 30%, and Remove…; the access, under the name, and Change Access… make the
+   second. */
+@container machine-workspaces (max-width: 759px) {
+  .machine-workspaces > .row:has(> .machine-workspace-access) {
+    display: grid;
+    grid-template-columns: var(--icon) minmax(0, max-content) minmax(30%, 1fr) auto;
+    row-gap: var(--space-1);
+    height: auto;
+    padding-block: var(--space-2);
+  }
+  .machine-workspace-access {
+    grid-row: 2;
+    grid-column: 2 / 4;
+    min-width: 0;
+    max-width: none;
+  }
+  .machine-workspaces > .row > .btn { justify-self: end; }
+  .machine-workspaces > .row > .machine-workspace-change-access {
+    grid-row: 2;
+    grid-column: 4;
+  }
+}
+/* Change Access… and Remove… (#4123) keep their size at the row's end; Remove Workspace shows the
+   folder in the mono face. */
 .machine-workspaces > .row > .btn { flex: none; }
 .remove-workspace-path { font-family: var(--font-mono); }
 /* Skills on This Machine (#1981, #2989): a disclosure sized as the section titles around it. */
@@ -10783,9 +11470,15 @@ textarea {
   row-gap: var(--space-1);
 }
 .provider-account-signing-title {
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
   overflow: visible;
+  white-space: normal;
+  overflow-wrap: break-word;
 }
+.provider-account-signing-title > svg { flex: none; }
+.provider-account-signing-title > span { min-width: 0; }
 .provider-account-actions {
   display: flex;
   flex: none;
@@ -10802,14 +11495,40 @@ textarea {
 .provider-account-group { min-width: 0; }
 .provider-settings-heading {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: var(--space-2);
+  gap: var(--space-1) var(--space-2);
   min-height: calc(var(--space-8) - var(--space-1));
   padding: var(--space-1) var(--space-3);
   background: var(--bg-elev-2);
 }
-.provider-settings-heading h4 { margin: 0; font: var(--type-small); }
+@media (max-width: 480px) {
+  /* Keep the provider icon/heading and Default Account | Priority Order segmented control on one
+     row down to 320px even in wider CI fallback fonts (DejaVu Sans), while keeping wrap as fallback. */
+  .provider-settings-heading {
+    gap: var(--space-1);
+    padding-inline: var(--space-2);
+  }
+  .provider-settings-heading .seg { grid-auto-columns: auto; }
+  .provider-settings-heading .seg.sm .seg-option {
+    padding-inline: var(--space-1);
+    font-size: var(--text-xs);
+  }
+}
+.provider-settings-heading h4 {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  margin: 0;
+  font: var(--type-small);
+}
+.provider-label-inline,
+.machine-installation-group-label {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+}
 .provider-account-group + .provider-account-group { border-top: 1px solid var(--border); }
 .provider-accounts-list > .row + .row { box-shadow: inset 0 1px 0 var(--border); }
 .provider-accounts-surface > .provider-account-group:first-child > .provider-settings-heading { border-top-left-radius: var(--radius-md); border-top-right-radius: var(--radius-md); }
@@ -11149,6 +11868,11 @@ button.chip[aria-pressed="true"] { background: var(--surface-selected); }
 }
 .inbox-list-head:empty,
 .inbox-list-notices:empty { display: none; }
+.campaign-closure-report-material {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: inherit;
+}
 .inbox-list-notices > .list-notice-slot { margin: 0; }
 .inbox-list-head > .inbox-list-status { padding: 0; }
 /* Late library recommendations take space from the bottom, preserving the phone's top rows.
@@ -11286,482 +12010,7 @@ button.chip[aria-pressed="true"] { background: var(--surface-selected); }
   .machine-settings-delete-note { text-align: center; }
 }
 
-/* --------------------------- Runs and Pods ------------------------------ */
-/* The entity list row recipe of Multi-Agent Runs (#2974) and Pods (#2979): two-line rows in one
-   Surface (§5.2). Line 1 is the title and at most one badge, line 2 the meta, 12px apart with no
-   middle dots (§11.3); a time trails. */
 .list-reconnecting { margin-bottom: var(--space-3); }
-.list-row-body {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-content: center;
-  align-items: center;
-}
-.list-row-body > .row-title { grid-area: 1 / 1; }
-.list-row-status {
-  grid-area: 1 / 2;
-  margin-left: var(--space-2);
-}
-/* Line 2 is one clipped line that wraps: an item that does not fit drops whole onto the hidden next
-   line, so the items left in view sit 12px apart with no dead space and none shows a lone initial.
-   A leading item (a run's type) only truncates when it alone is wider than the line; plain items
-   (a run's project, a pod's members and mode) show whole or not at all; the filling item (a run's
-   agents, a pod's objective) keeps at least a readable word before it folds. */
-.list-row-meta {
-  display: flex;
-  flex-wrap: wrap;
-  grid-area: 2 / 1 / 3 / 3;
-  align-items: center;
-  column-gap: var(--space-3);
-  row-gap: 0;
-  height: 16px;
-  overflow: hidden;
-}
-.list-row-meta > span {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  gap: var(--space-1);
-  max-width: 100%;
-}
-.list-row-meta > span > svg { flex: none; }
-:is(.list-row-meta > .list-row-lead, .list-row-meta > span > span) {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.list-row-meta > .list-row-lead {
-  display: block;
-  flex: 0 1 auto;
-}
-.list-row-meta > .list-row-fill {
-  flex: 1 1 0;
-  min-width: 6em;
-  max-width: max-content;
-}
-/* Phones: the badge leads line 2, so a long title keeps the whole first line (§15.1). */
-@media (max-width: 760px) {
-  .list-row-body { grid-template-columns: auto minmax(0, 1fr); }
-  .list-row-body > .row-title { grid-area: 1 / 1 / 2 / 3; }
-  .list-row-status {
-    grid-area: 2 / 1;
-    margin-right: var(--space-2);
-    margin-left: 0;
-  }
-  .list-row-meta { grid-area: 2 / 2; }
-  /* A pod's line 2 folds by priority: members, the turn while automatic turns run, then the mode
-     and the objective, so the narrow line keeps a running pod's progress (#2979). */
-  .pod-row-meta > :is(.pod-row-mode, .list-row-fill) { order: 1; }
-}
-/* A pod without an objective says so quietly, so it never reads as content (#2979). */
-.pod-row-no-objective { color: var(--text-faint); }
-/* The run's artifacts (#2855): an unboxed section (§4.5) of full-width rows in one surface. */
-.run-artifacts {
-  flex: 0 0 auto;
-  margin-top: var(--space-4);
-}
-.run-artifacts-head {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  margin: 0 0 var(--space-3);
-  font: var(--type-section);
-}
-.run-artifact-list { overflow: hidden; }
-/* A run's task strip (#2975): the task clamped to two lines (Show Full Task in ⋯ opens the rest),
-   then its meta 12px apart. */
-.run-task {
-  flex: none;
-  display: grid;
-  gap: var(--space-1);
-  margin-top: var(--space-3);
-}
-.run-task-prompt {
-  display: -webkit-box;
-  margin: 0;
-  overflow: hidden;
-  font: var(--type-body);
-  overflow-wrap: anywhere;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-}
-.run-task-meta {
-  display: flex;
-  flex-wrap: wrap;
-  column-gap: var(--space-3);
-  margin: 0;
-  color: var(--text-dim);
-  font: var(--type-small);
-}
-.run-task-meta > span {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-1);
-  white-space: nowrap;
-}
-/* Phones (§15.1): the strip is two lines, the task's first and one line of meta. A meta item that
-   does not fit drops whole onto the hidden next line. */
-@media (max-width: 760px) {
-  .run-task-prompt { -webkit-line-clamp: 1; }
-  .run-task-meta {
-    height: 16px;
-    overflow: hidden;
-  }
-}
-.run-task-full {
-  margin: 0;
-  font: var(--type-body);
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-/* The comparison (#2975, component-local per §19.4): flush member columns separated by hairlines
-   that fill the page's height. Each column is at least 320px and they share the rest; when they do
-   not fit the row scrolls sideways and fades its right edge while columns lie beyond it. */
-.run-detail:has(> .compare, > .compare-phone) { padding-bottom: 0; }
-.compare {
-  flex: 1;
-  min-height: 0;
-  display: grid;
-  grid-auto-columns: minmax(320px, 1fr);
-  grid-auto-flow: column;
-  margin-top: var(--space-3);
-  border-top: 1px solid var(--border);
-  overflow-x: auto;
-  overflow-y: hidden;
-}
-.run-detail > .compare,
-.run-detail > .compare-phone {
-  margin-right: 0;
-  margin-left: 0;
-}
-.compare[data-clip-end] { mask-image: linear-gradient(to left, transparent, #000 var(--space-6)); }
-/* The compact tier shows two columns at a time (§15.2), leaving the fade's width of the next column
-   showing under it, so the fade covers a column rather than the second one's padding. A fixed size:
-   the row already overflows, so a track's minmax() maximum would never be reached. */
-@container app (max-width: 1099px) {
-  .compare:has(> :nth-child(3)) { grid-auto-columns: max(320px, calc(50% - var(--space-6) / 2)); }
-}
-.compare-member {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  min-height: 0;
-}
-.compare-member + .compare-member { border-left: 1px solid var(--border); }
-/* One line: the agent, ending in an ellipsis when the line is short, then its status at its full
-   width; Open Session and ⋯ keep the far end. */
-.compare-member-head {
-  flex: none;
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  padding: var(--space-2) var(--space-2) 0 var(--space-4);
-}
-.compare-member-agent {
-  flex: 0 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  font: var(--type-body-strong);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-/* A pod member's name block (#2983): the agent over a dim "<Role> · <task>", each one line with an
-   ellipsis. The block takes the row's free room, so the status and ⋯ keep the far end. */
-.compare-member-name {
-  flex: 1 1 auto;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-}
-.compare-member-sub {
-  min-width: 0;
-  overflow: hidden;
-  color: var(--text-dim);
-  font: var(--type-small);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.compare-member-head > .session-status-indicators { flex: none; }
-.compare-member-head > .session-status-indicators + :is(.icon-btn, .overflow-menu) { margin-left: auto; }
-.compare-member-meta {
-  flex: none;
-  margin: 0;
-  padding: 0 var(--space-4) var(--space-2);
-  overflow: hidden;
-  border-bottom: 1px solid var(--border);
-  color: var(--text-dim);
-  font: var(--type-small);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-/* Before the history is known the line stays, empty, so every column's body starts level. */
-.compare-member-meta:empty::before { content: "\00a0"; }
-.compare-member-notice {
-  flex: none;
-  padding: var(--space-2) var(--space-4) 0;
-}
-.compare-member-body {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  padding: var(--space-3) var(--space-4);
-}
-/* Phones (§15.1): one member at a time under the member tabs, its head the member bar. */
-.compare-phone {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  margin-top: var(--space-2);
-}
-.compare-tabs {
-  flex: none;
-  padding-inline: var(--page-gutter);
-  border-bottom: 1px solid var(--border);
-}
-.compare-tab {
-  justify-content: center;
-  min-width: var(--control-h);
-}
-.compare-tab-dot {
-  width: 6px;
-  height: 6px;
-  flex: none;
-  border-radius: var(--radius-pill);
-  background: var(--tone);
-}
-.compare-phone > .compare-member { flex: 1; }
-.compare-phone .compare-member-head { padding-inline: var(--page-gutter) var(--space-2); }
-.compare-phone :is(.compare-member-meta, .compare-member-notice, .compare-member-body) { padding-inline: var(--page-gutter); }
-
-/* -------------------------- Collaboration pods -------------------------- */
-/* While automatic turns run, or once after they stop, one notice under the detail bar (#2980). */
-.pod-turns-banner { margin-top: var(--space-3); }
-/* Merge Work's Recent Merges (#2980): one row per merge, its heads behind Show Details. */
-.pod-merges { display: grid; gap: var(--space-2); }
-.pod-merges > .section-title { margin: 0; }
-.pod-merge-list { margin: 0; padding: 0; list-style: none; }
-.pod-merge-row { display: grid; gap: var(--space-1); padding: var(--space-2) var(--space-3); }
-.pod-merge-row + .pod-merge-row { box-shadow: inset 0 1px 0 var(--border); }
-.pod-merge-paths { margin: 0; padding: 0; list-style: none; }
-.pod-merge-rule { margin-top: calc(-1 * var(--space-2)); }
-/* New Pod (#2982): the sessions list grows inside the dialog's body, its only scroller. On a phone's
-   full-height sheet the filter stays at the top while the rows scroll under it, on the sheet's
-   colour, and each row is at least 44px. */
-@media (max-width: 760px) {
-  .pod-session-filter {
-    position: sticky;
-    top: calc(-1 * var(--space-5));
-    z-index: var(--z-sticky);
-    margin-top: calc(-1 * var(--space-2));
-    padding: var(--space-2) 0;
-    background: var(--bg-elev);
-  }
-  .pod-session-list > .choice-row { min-height: max(44px, var(--row-h)); }
-}
-/* The pod page (#2981): under the bar and its banner, the objective and the members' flush columns
-   (#2975's `.compare`) beside the Huddle, a 360px aside at full height (320px in the compact tier).
-   The columns always get the remaining height. */
-.pod-detail:has(> .pod-layout, > .pod-phone) { padding-bottom: 0; }
-.run-detail > .pod-layout,
-.run-detail > .pod-phone {
-  margin-right: 0;
-  margin-left: 0;
-}
-.pod-layout {
-  flex: 1;
-  min-height: 0;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 360px;
-}
-@container app (max-width: 1099px) {
-  .pod-layout { grid-template-columns: minmax(0, 1fr) 320px; }
-}
-.pod-main {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  min-height: 0;
-}
-/* The objective strip: two lines, "No objective" in faint text when the pod has none. */
-.pod-objective {
-  flex: none;
-  display: -webkit-box;
-  margin: var(--space-3) var(--page-gutter) 0;
-  overflow: hidden;
-  font: var(--type-body);
-  overflow-wrap: anywhere;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-}
-.pod-objective.is-empty { color: var(--text-faint); }
-/* The Huddle: its head, the log newest last, and the composer at the bottom. */
-.pod-huddle {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  min-height: 0;
-  border-left: 1px solid var(--border);
-}
-.pod-huddle-head {
-  flex: none;
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  min-height: var(--control-h-lg);
-  padding: var(--space-1) var(--space-2) var(--space-1) var(--space-4);
-  border-bottom: 1px solid var(--border);
-}
-.pod-huddle-title {
-  margin: 0;
-  font: var(--type-section);
-}
-.pod-huddle-head > .btn { margin-left: auto; }
-/* Newest last, against the composer: a short log sits at the end, so the entries in view stay put
-   when Load Earlier adds older ones above them. */
-.pod-huddle-log {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  overflow-y: auto;
-}
-.pod-huddle-log > .pod-huddle-entries { margin-top: auto; }
-.pod-huddle-notice { margin: var(--space-3) var(--space-4) 0; }
-.pod-huddle-empty {
-  margin: 0;
-  padding: var(--space-4);
-  color: var(--text-dim);
-  font: var(--type-small);
-}
-.pod-huddle-entries {
-  margin: 0;
-  padding: var(--space-1) 0;
-  list-style: none;
-}
-/* Each entry is a selectable row: its box, then who and when, then its text. */
-.pod-huddle-entry {
-  display: flex;
-  align-items: flex-start;
-  gap: var(--space-3);
-  padding: var(--space-2) var(--space-4);
-  cursor: pointer;
-}
-@media (hover: hover) { .pod-huddle-entry:hover { background: var(--bg-elev-2); } }
-.pod-huddle-entry.is-selected { background: var(--surface-selected); }
-.pod-huddle-entry > .checkbox-mark { flex: none; }
-.pod-huddle-entry-body {
-  min-width: 0;
-  display: grid;
-  justify-items: start;
-  gap: var(--space-1);
-}
-.pod-huddle-entry-meta {
-  display: flex;
-  flex-wrap: wrap;
-  column-gap: var(--space-2);
-  margin: 0;
-  color: var(--text-dim);
-  font: var(--type-small);
-}
-.pod-huddle-entry-source {
-  color: var(--text);
-  font: var(--type-label);
-}
-.pod-huddle-text {
-  margin: 0;
-  font: var(--type-body);
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-.pod-huddle-text.is-clamped {
-  display: -webkit-box;
-  overflow: hidden;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 3;
-}
-.pod-huddle-more {
-  padding: 0;
-  border: 0;
-  background: transparent;
-  font: var(--type-small);
-  cursor: pointer;
-}
-.pod-composer {
-  flex: none;
-  display: grid;
-  gap: var(--space-2);
-  padding: var(--space-3) var(--space-4);
-  border-top: 1px solid var(--border);
-}
-.pod-composer-note {
-  width: 100%;
-  resize: vertical;
-}
-/* Relay To: its label, then one row of member checkboxes that wraps when it must. */
-.pod-recipients {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  column-gap: var(--space-3);
-}
-.pod-recipients-label {
-  flex-basis: 100%;
-  color: var(--text-dim);
-  font: var(--type-label);
-}
-.pod-composer-reason {
-  margin: 0;
-  color: var(--text-dim);
-  font: var(--type-small);
-}
-.pod-composer-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: var(--space-2);
-}
-/* A relay that missed a member: each member's result on its own line. */
-.pod-results {
-  display: grid;
-  gap: var(--space-1);
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-.pod-results > li {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  column-gap: var(--space-2);
-}
-.pod-result-name { font: var(--type-body-strong); }
-.pod-result-reason {
-  color: var(--text-dim);
-  font: var(--type-small);
-  overflow-wrap: anywhere;
-}
-/* Phones (§15.1): the objective's first line, then the Huddle and member tabs, one at a time. The
-   composer sits above the safe area on the Huddle tab. */
-.pod-phone {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-}
-.pod-phone > .pod-objective {
-  margin-right: var(--page-gutter);
-  margin-left: var(--page-gutter);
-  -webkit-line-clamp: 1;
-}
-.pod-phone > .pod-tabs { margin-top: var(--space-2); }
-.pod-phone > .pod-huddle,
-.pod-phone > .compare-member { flex: 1; }
-.pod-phone > .pod-huddle { border-left: 0; }
-.pod-phone :is(.pod-huddle-head, .pod-huddle-entry, .pod-composer, .pod-huddle-empty) { padding-inline: var(--page-gutter); }
-.pod-phone .pod-composer { padding-bottom: max(var(--space-3), env(safe-area-inset-bottom)); }
-.pod-phone .compare-member-head { padding-inline: var(--page-gutter) var(--space-2); }
-.pod-phone :is(.compare-member-meta, .compare-member-notice, .compare-member-body) { padding-inline: var(--page-gutter); }
 
 /* ------------------------------- Dialog ---------------------------------- */
 /* One dialog anatomy (docs/design-system.md §7). Every dialog is portalled to <body>: the backdrop
@@ -11834,6 +12083,15 @@ button.chip[aria-pressed="true"] { background: var(--surface-selected); }
   color: var(--text);
   overflow-wrap: anywhere;
 }
+.modal-title-with-icon {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+.modal-title-icon {
+  display: inline-flex;
+  flex: none;
+}
 .modal-desc {
   margin: 0;
   font: var(--type-body);
@@ -11892,24 +12150,6 @@ button.chip[aria-pressed="true"] { background: var(--surface-selected); }
   margin: 0;
   padding: 0;
   list-style: none;
-}
-/* A run's Follow Up (#2976): each member's result once a send left one undelivered, as one surface
-   of rows like a confirmation's. */
-.run-follow-up-results {
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-/* A failed member's row grows for its reason, which wraps whole: the person reads why before
-   retrying. */
-.run-follow-up-results > .row {
-  height: auto;
-  min-height: var(--row-h);
-  padding-block: var(--space-2);
-}
-.run-follow-up-results .row-sub {
-  white-space: normal;
-  overflow-wrap: anywhere;
 }
 /* A path or an id among the rows (Discard's file, #2848). */
 .confirmation-rows .row-title.mono {
@@ -12016,6 +12256,8 @@ button.chip[aria-pressed="true"] { background: var(--surface-selected); }
     margin: 0 calc(-1 * var(--space-2));
     padding: 0 var(--space-2) 0 var(--space-4);
   }
+  /* The grabber's top margin and height remain reserved above the pinned Model Settings header. */
+  .model-settings .menu-head.persistent { top: var(--space-3); }
   /* Sheet rows read at the phone's reading size, like the dialog sheet's body. */
   .menu-item { font-size: var(--text-md); }
   /* A section label that only repeats the sheet's title row is dropped. */
@@ -12198,6 +12440,17 @@ button.chip[aria-pressed="true"] { background: var(--surface-selected); }
   flex: none;
   margin-left: auto;
 }
+.shortcut-row.has-description {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  row-gap: var(--space-1);
+  padding-block: var(--space-1);
+}
+.shortcut-description {
+  grid-column: 1 / -1;
+  color: var(--text-dim);
+  font: var(--type-small);
+}
 /* De-emphasised by TOKEN, not by subtree opacity. An unavailable row is documentation, not an
    inactive control, so it keeps the full text contrast requirement: `opacity: 0.62` took
    --text-faint to about 2.6:1 on the light modal. */
@@ -12286,7 +12539,7 @@ button.chip[aria-pressed="true"] { background: var(--surface-selected); }
   display: flex;
   align-items: center;
   gap: var(--space-1);
-  margin: calc(var(--space-1) * -1) calc(var(--space-1) * -1) calc(var(--space-1) * -1) 0;
+  margin: calc((1lh - var(--control-h-sm)) / 2) 0;
 }
 /* Older toasts wait behind one control above the stack; their list opens upward from it. */
 .toast-region > .toast { flex-shrink: 0; }
@@ -12327,6 +12580,11 @@ button.chip[aria-pressed="true"] { background: var(--surface-selected); }
     width: auto;
     max-height: calc(100dvh - max(var(--toast-clear), env(safe-area-inset-bottom, 0px)) - var(--keyboard-inset, 0px) - var(--space-4));
   }
+  /* The Assistant dock can leave only a short transcript above it. Reserve a band for the
+     notification so it clears both the dock controls and the transcript's last visible row. */
+  body:has(.toast-region:not(.under-menu) > .toast) .detail-main[data-assistant-transcript] {
+    margin-bottom: calc(var(--toast-stack-height) + var(--space-2));
+  }
 
   /* On a phone the stack and an open menu sheet compete for the same screen, and there is no free edge
      to move the stack to. So while a menu is open the stack is hidden outright rather than moved.
@@ -12345,6 +12603,179 @@ button.chip[aria-pressed="true"] { background: var(--surface-selected); }
   display: flex;
   flex-direction: column;
   gap: 14px;
+}
+/* Assistant grant groups keep native fieldset disabling without the browser's default border. */
+.assistant-fields {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.assistant-fields > legend {
+  margin-bottom: var(--space-3);
+  padding: 0;
+  font: var(--type-section);
+}
+.assistant-decision-choices {
+  overflow-wrap: anywhere;
+}
+.assistant-decision-history {
+  display: grid;
+  gap: var(--space-2);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.assistant-decision-filters .chip {
+  gap: var(--space-1);
+  height: var(--control-h-sm);
+  font: var(--type-small);
+}
+.assistant-decision-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: var(--space-2);
+  padding-block: var(--space-2);
+}
+.assistant-decision-outcome {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-xs);
+  background: color-mix(in srgb, var(--tone) var(--tint), transparent);
+  color: var(--tone-text);
+}
+.assistant-decision-content {
+  display: grid;
+  justify-items: start;
+  gap: var(--space-1);
+  min-width: 0;
+}
+.assistant-decision-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0 var(--space-2);
+  width: 100%;
+  min-height: var(--space-6);
+}
+.assistant-decision-meta strong { font: var(--type-body-strong); }
+.assistant-decision-meta time {
+  color: var(--text-dim);
+  font: var(--type-small);
+  font-variant-numeric: tabular-nums;
+}
+.assistant-decision-subject code {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  white-space: normal;
+}
+.assistant-decision-reason { color: var(--text-dim); }
+.assistant-decision-reason[data-expanded="false"] {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+.assistant-decision-history .link {
+  display: inline-flex;
+  align-items: center;
+  text-align: start;
+  max-width: 100%;
+  min-width: var(--control-h-sm);
+  min-height: var(--control-h-sm);
+}
+.assistant-decision-content > .link + .link { margin-top: var(--space-1); }
+.assistant-decision-history p { margin: 0; }
+.assistant-decision-history .assistant-decision-empty { padding: var(--space-4) 0; }
+.assistant-decision-results > .assistant-decision-pagination { margin-top: var(--space-2); }
+.assistant-decision-pagination {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+@media (max-width: 760px) {
+  .assistant-decision-history { --control-h-sm: 44px; }
+  .assistant-decision-history :is(.chip, .btn) { min-width: var(--control-h-sm); }
+  .assistant-decision-history :is(button.chip, button.btn, .link)::after { content: none; }
+}
+.delegation-dialog :is(.delegation-category, .form) > p { margin: 0; }
+.delegation-dialog .modal-foot > .delegation-revoke { margin-right: auto; }
+@media (min-width: 761px) {
+  .delegation-dialog .modal-head {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .delegation-dialog .modal-heading { display: contents; }
+  .delegation-dialog .modal-desc { grid-area: 2 / 1 / auto / -1; }
+  .delegation-dialog .modal-close { grid-area: 1 / 2; }
+}
+.delegation-groups,
+.delegation-scopes {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-4);
+  align-items: start;
+}
+.delegation-dialog .delegation-group {
+  display: grid;
+  gap: var(--space-2);
+}
+.checkbox.delegation-group-toggle {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  padding-inline: var(--space-2);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elev-2);
+  font: var(--type-body-strong);
+}
+.delegation-group-toggle .checkbox-helper { grid-column: auto; }
+.delegation-category {
+  display: grid;
+  gap: var(--space-2);
+}
+.delegation-dialog .seg {
+  display: grid;
+  grid-auto-flow: row;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-2);
+  height: auto;
+}
+.delegation-dialog .delegation-presets {
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+}
+.delegation-dialog .delegation-scope-choice {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.delegation-dialog .seg-option { min-height: var(--control-h); }
+.delegation-dialog .assistant-decision-choices {
+  display: grid;
+  gap: var(--space-2);
+}
+@media (max-width: 760px) {
+  /* Grant restrictions must remain readable in full, including operation inventory details. */
+  .assistant-fields .choice-row-desc {
+    display: block;
+    overflow: visible;
+    white-space: normal;
+  }
+  .delegation-groups,
+  .delegation-scopes { grid-template-columns: minmax(0, 1fr); }
+  .delegation-dialog .delegation-presets { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .delegation-dialog .modal-foot > .btn { padding-inline: var(--space-2); }
+  .delegation-dialog .modal-head:has(> .btn) { align-items: flex-start; }
+  .delegation-dialog .modal-head:has(> .btn) .modal-heading {
+    padding-block-start: calc((var(--control-h) - var(--space-6)) / 2);
+  }
+  .delegation-dialog .modal-head > .btn {
+    flex: none;
+    padding-inline: var(--space-2);
+  }
+  .delegation-dialog .form > .delegation-revoke { justify-self: start; }
 }
 /* Field anatomy (§8.1): the parts stack 8px apart, which puts the label 8px above the control.
    The helper sits 4px under the control: it, the error that replaces it (§8.5) and a
@@ -12904,6 +13335,497 @@ button.chip[aria-pressed="true"] { background: var(--surface-selected); }
 }
 @media (max-width: 760px) {
   .modal-foot > .runner-setup-reason { flex-basis: 100%; }
+}
+/* Assistants ------------------------------------------------------------ */
+/* AssistantsView.tsx (#4664): the shared master-detail (§6), whose detail is the open thread. The
+   thread pane is not the reading column `.master-detail-detail` draws: its session fills the pane
+   edge to edge and scrolls inside itself, as a session does on the Sessions page. */
+.assistant-thread-pane {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+.assistant-thread-pane > .session-detail { flex: 1 1 0; min-height: 0; }
+.assistant-thread-archive-notice { margin: var(--space-2) var(--page-gutter); }
+.assistant-thread-pane-state {
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--space-5) var(--page-gutter) var(--space-12) var(--space-6);
+}
+/* The empty state's column starts where the Threads label and the rows' titles do. */
+.assistant-group > .state { padding-inline: var(--space-3); }
+.assistant-threads-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+.assistant-threads-head > .group-label {
+  flex: 1;
+  min-width: 0;
+}
+.assistant-threads-search > input { width: 100%; }
+.assistant-threads-foot {
+  flex: none;
+  padding: 0 var(--space-2) var(--space-2) 0;
+}
+.assistant-threads-foot .list-foot { margin-top: 0; }
+.assistant-thread-list {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.assistant-inbox-row {
+  align-items: flex-start;
+  gap: var(--space-2);
+  height: auto;
+  min-height: var(--row-h-2);
+  padding-block: var(--space-2);
+}
+.assistant-thread-glyph { display: inline-flex; flex: none; }
+.assistant-thread-title-line {
+  align-items: baseline;
+  justify-content: space-between;
+}
+.assistant-thread-title-line > .row-sub {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+.assistant-thread-list-title {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.assistant-thread-preview-line { margin-top: var(--space-1); }
+.assistant-thread-preview-line > .status,
+.assistant-group .group-label > .count,
+.assistant-threads-foot .count { font-size: var(--text-sm); }
+@media (max-width: 760px) {
+  .assistant-threads-foot { padding-inline: var(--page-gutter); }
+  .detail-bar-heading:has(> .assistant-bar-title) { gap: var(--space-1); }
+}
+/* The thread title is the only part of the detail bar that shrinks. The tooltip belongs outside the
+   clipping box so it can show the whole title and wrap on a phone. */
+.assistant-thread-bar { padding-inline: var(--space-3); }
+.detail-bar-heading > .assistant-bar-title {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+}
+.assistant-bar-title > :is(h1, h2) { margin: 0; }
+.assistant-bar-title .detail-bar-title {
+  display: block;
+  width: 100%;
+  height: var(--control-h);
+  padding: 0;
+  border: 0;
+  background: none;
+  text-align: start;
+  cursor: pointer;
+}
+.assistant-bar-title-tooltip {
+  position: absolute;
+  z-index: var(--z-popover);
+  top: 100%;
+  inset-inline-start: 0;
+  width: max-content;
+  max-width: min(280px, calc(100vw - 2 * var(--page-gutter) - var(--control-h) - var(--space-2)));
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-xs);
+  background: var(--bg-elev-3);
+  box-shadow: var(--elev-2);
+  color: var(--text);
+  font: var(--type-small);
+  overflow-wrap: anywhere;
+  visibility: hidden;
+}
+.assistant-bar-title[data-open] > .assistant-bar-title-tooltip { visibility: visible; }
+@media (hover: hover) {
+  .assistant-bar-title:hover:not([data-open], [data-dismissed]) > .assistant-bar-title-tooltip {
+    visibility: visible;
+    transition: visibility var(--dur-fast) var(--ease-out) var(--delay-tooltip);
+  }
+}
+[data-assistant-panel-toggle] { position: relative; }
+.assistant-side-panel-dot {
+  position: absolute;
+  top: calc(50% - 11px);
+  inset-inline-end: calc(50% - 11px);
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background: var(--warning);
+  box-shadow: 0 0 0 2px var(--bg);
+}
+.assistant-thread-account-picker .choice-row-title { overflow-wrap: anywhere; }
+.assistant-thread-account-picker .choice-row-body { gap: var(--space-1); }
+.assistant-thread-settings .modal-head { gap: var(--space-2); }
+.assistant-thread-settings .settings-group-surface { border: 0; }
+.assistant-thread-settings .setting-row-trailing:has(.setting-row-control > .btn) {
+  align-items: start;
+  align-content: center;
+}
+.assistant-thread-settings .setting-row-trailing:has(.setting-row-control > .btn) .setting-row-text {
+  padding-block-start: calc((var(--control-h) - var(--space-5)) / 2);
+}
+.assistant-thread-spending-row { display: block; }
+.choice-chips,
+.assistant-launch-stepper {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.choice-chips > .btn,
+.assistant-launch-stepper > .btn { min-width: var(--control-h); }
+.assistant-launch-stepper > input { width: 6rem; }
+.assistant-launch-stepper > input:disabled { background: var(--bg-elev-2); }
+.assistant-thread-defaults-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--control-h);
+  color: inherit;
+  text-decoration: underline;
+}
+.assistant-thread-spending-row .assistant-panel-meter > span { grid-column: 1 / -1; }
+.assistant-thread-account-label { overflow-wrap: anywhere; }
+@media (max-width: 760px) {
+  .assistant-thread-settings .modal-back { display: none; }
+  .assistant-thread-settings-cancel { order: -1; }
+  /* Keep room between the pinned Save action and the first Conversation row when the
+     defaults link at the end of the form is brought into view. */
+  .assistant-thread-settings .modal-body { padding-block-end: var(--space-2); }
+  .assistant-thread-settings .modal-body > .form { gap: var(--space-2); }
+  .assistant-thread-account-label:not(.pid),
+  .assistant-thread-account-label .pid-value {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow: hidden;
+  }
+}
+.assistant-work-open {
+  display: grid;
+  gap: var(--space-1);
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.assistant-work-line {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.assistant-work-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  font: var(--type-body-strong);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.assistant-work-line > .status { flex: none; }
+.assistant-work-meta {
+  overflow: hidden;
+  color: var(--text-dim);
+  font: var(--type-small);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.assistant-work-request-title {
+  margin: 0;
+  font: var(--type-small);
+  overflow-wrap: anywhere;
+}
+/* Thread tabs share the session panel's frame. */
+.assistant-thread-panel .rpanel-head > .tabs {
+  flex: 1;
+  gap: var(--space-2);
+  margin-left: calc(-1 * var(--space-1));
+  margin-right: calc(-1 * var(--space-1));
+  padding-inline: var(--space-1);
+}
+.assistant-thread-panel .tab { min-width: var(--control-h-lg); }
+.assistant-thread-panel .tab:focus-visible { outline: none; }
+/* Give the tab label breathing room without crossing the scrollport or the active underline. */
+.assistant-thread-panel .tab:focus-visible::before {
+  position: absolute;
+  inset: var(--space-1) calc(-1 * var(--space-1));
+  border-radius: var(--radius-sm);
+  outline: var(--focus-width) solid var(--focus);
+  outline-offset: calc(-1 * var(--focus-width));
+  pointer-events: none;
+  content: "";
+}
+.assistant-thread-panel .rpanel-head > .icon-btn { flex: none; }
+.assistant-thread-panel .rpanel-body[hidden] { display: none; }
+.assistant-thread-panel .rpanel-body { overflow-wrap: anywhere; }
+.assistant-panel-details {
+  display: grid;
+  justify-items: start;
+  gap: var(--space-4);
+}
+.assistant-panel-details > :not(button) { width: 100%; }
+.assistant-panel-details > .link {
+  min-height: var(--control-h);
+  font: var(--type-body-strong);
+  cursor: pointer;
+  text-decoration: underline;
+}
+.assistant-panel-meter {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: baseline;
+  gap: var(--space-2);
+  font-variant-numeric: tabular-nums;
+}
+.assistant-panel-meter > .meter { grid-column: 1 / -1; }
+.assistant-spending-meter {
+  display: grid;
+  gap: var(--space-1);
+  margin-top: var(--space-2);
+}
+.assistant-spending-meter > .meter { display: flex; }
+.assistant-spending-meter > .meter:has(> .assistant-spending-overflow) > span { border-radius: initial; }
+.assistant-spending-meter > .meter > .assistant-spending-overflow {
+  background: repeating-linear-gradient(135deg, var(--tone) 0 2px, var(--bg-elev-3) 2px 5px);
+}
+.assistant-spending-total { font: var(--type-small); font-variant-numeric: tabular-nums; }
+@media (pointer: coarse) {
+  .assistant-thread-notice-slot { --control-h-sm: var(--control-h); }
+  .assistant-thread-notice-slot :is(.btn.sm, .icon-btn.sm)::after { content: none; }
+  .menu.assistant-thread-notice-slot > .menu-item + .menu-item { margin-top: var(--space-2); }
+}
+@media (max-width: 760px) {
+  .detail-chat:has(.assistant-dock) .assistant-thread-notice-slot[data-notice-key="tools_unavailable"] > .notice {
+    padding-block: var(--space-2);
+  }
+  /* A pager and a notice compete for the same vertical space as the first turn. Keep
+     the request heading and actions fixed and let the request body scroll between them. */
+  .detail-chat:has(.composer .session-notice-slot) .assistant-dock-slot:has(.assistant-dock-pager):not(:has([data-show-all])) {
+    max-height: min(100cqh, max(4 * var(--control-h), 43cqh));
+  }
+  .detail-chat:has(.composer .session-notice-slot) .assistant-dock-card-head .request-card-head {
+    min-height: 0;
+  }
+}
+@media (max-width: 760px) and (pointer: coarse) {
+  .assistant-thread-pane :is(.composer-input, .composer-box.idle-collapsed .composer-idle-preview) {
+    min-height: var(--control-h);
+  }
+  /* Keep other long notices scrollable while typing. Focus works with both keyboard resize modes. */
+  .detail-chat:has(.assistant-dock) .composer:has(.composer-input:focus) .session-notice-slot:not(:has(.assistant-spending-notice)) {
+    max-height: calc(2 * var(--control-h) + var(--space-8));
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+}
+.session-notice-slot .assistant-spending-notice .notice-actions { flex-wrap: wrap; }
+.session-notice-slot .assistant-spending-notice .notice-actions > .btn:first-child { flex: none; }
+.assistant-spending-notice .assistant-budget-details,
+.assistant-spending-notice .notice-trailing:has(> .assistant-budget-details:first-child:last-child) {
+  display: none;
+}
+@media (min-width: 380px) and (max-width: 760px) and (pointer: coarse) {
+  /* Start with the budget warning and its actions. Expand the prose and meter on demand
+     so a paged request and the first turn can share the screen. */
+  .detail-chat:has(.assistant-dock-pager) .assistant-spending-notice {
+    padding: var(--space-2);
+    column-gap: var(--space-2);
+  }
+  .detail-chat:has(.assistant-dock-pager) .assistant-spending-notice .assistant-budget-details { display: inline-flex; }
+  .detail-chat:has(.assistant-dock-pager) .assistant-spending-notice .notice-head:has(.assistant-budget-details) {
+    align-items: center;
+    min-height: var(--control-h);
+  }
+  .detail-chat:has(.assistant-dock-pager) .assistant-spending-notice .notice-trailing:has(> .assistant-budget-details) {
+    display: flex;
+    margin: 0;
+  }
+  .detail-chat:has(.assistant-dock-pager) .assistant-spending-notice:has(.assistant-budget-details) .notice-icon {
+    height: var(--control-h);
+  }
+  .detail-chat:has(.assistant-dock-pager) .assistant-spending-notice:has(.assistant-budget-details[aria-expanded="false"])
+    :is(.notice-body:not(:has(> .notice-meta)), .notice-body > :not(.notice-meta)) {
+    display: none;
+  }
+  .detail-chat:has(.assistant-dock-pager) .assistant-spending-notice .notice-actions {
+    display: grid;
+    grid-auto-columns: minmax(0, 1fr);
+    grid-auto-flow: column;
+  }
+  .detail-chat:has(.assistant-dock-pager) .assistant-spending-notice .notice-actions > .btn {
+    height: auto;
+    min-height: var(--control-h);
+    white-space: normal;
+    padding-inline: var(--space-1);
+  }
+  .detail-chat:has(.assistant-dock-pager) .assistant-spending-meter {
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+  }
+}
+@media (max-width: 760px) and (pointer: coarse) {
+  /* Keep the spending warning visible while typing, with room left for both the transcript
+     and the request actions. The existing notice controls return when the composer loses focus. */
+  .detail-chat:has(.composer-input:focus):has(.composer .assistant-spending-notice)
+    .assistant-dock-slot:has(.assistant-dock-pager):not(:has([data-show-all])) {
+    max-height: min(100cqh, max(calc(4 * var(--control-h) - var(--space-4)), 40cqh));
+  }
+  .detail-chat:has(.composer-input:focus):has(.composer .assistant-spending-notice) .assistant-dock-actions {
+    padding-block: var(--space-1);
+  }
+  .detail-chat:has(.assistant-dock) .composer:has(.composer-input:focus):has(.assistant-spending-notice) {
+    padding-block: var(--space-2);
+  }
+  .detail-chat:has(.assistant-dock) .composer:has(.composer-input:focus) .assistant-spending-notice {
+    align-items: center;
+    padding-block: var(--space-1);
+  }
+  .detail-chat:has(.assistant-dock) .composer:has(.composer-input:focus) .assistant-spending-notice
+    :is(.notice-head, .notice-icon) {
+    height: auto;
+    min-height: 0;
+  }
+  .detail-chat:has(.assistant-dock) .composer:has(.composer-input:focus) .assistant-spending-notice
+    :is(.notice-body, .notice-actions, .notice-trailing) {
+    display: none;
+  }
+}
+@media (min-width: 1000px) and (max-height: 600px) {
+  /* Share the notice's rows so the dock and transcript have room on short desktops. */
+  .detail-chat:has(.assistant-dock) .assistant-spending-notice {
+    padding-block: var(--space-2);
+  }
+  .detail-chat:has(.assistant-dock) .assistant-spending-notice .notice-content {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) fit-content(70%);
+    align-items: center;
+    gap: var(--space-1) var(--space-2);
+  }
+  .detail-chat:has(.assistant-dock) .assistant-spending-notice .notice-body {
+    display: grid;
+    grid-column: 1 / -1;
+    grid-row: 2;
+    grid-template-columns: minmax(0, 1fr) 25%;
+    align-items: center;
+    gap: var(--space-1) var(--space-2);
+  }
+  .detail-chat:has(.assistant-dock) .assistant-spending-notice .notice-meta { grid-column: 1 / -1; }
+  .detail-chat:has(.assistant-dock) .assistant-spending-notice :is(.notice-actions, .assistant-spending-meter) { margin-top: 0; }
+  .detail-chat:has(.assistant-dock) .assistant-spending-notice .notice-actions > .btn {
+    height: auto;
+    min-height: var(--control-h-sm);
+  }
+  @container session-body (max-width: 540px) {
+    /* Give the actions the full row when a docked panel narrows the reading column. */
+    .detail-chat:has(.assistant-dock) .assistant-spending-notice .notice-content {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .detail-chat:has(.assistant-dock) .assistant-spending-notice .notice-content:has(.assistant-spending-meter) {
+      grid-template-columns: minmax(0, 1fr) minmax(0, 35%);
+    }
+    .detail-chat:has(.assistant-dock) .assistant-spending-notice .notice-body { display: contents; }
+    .detail-chat:has(.assistant-dock) .assistant-spending-notice :is(.notice-body > p, .notice-actions) {
+      grid-column: 1 / -1;
+    }
+    .detail-chat:has(.assistant-dock) .assistant-spending-meter {
+      grid-column: 2;
+      grid-row: 1;
+    }
+    .detail-chat:has(.assistant-dock) .assistant-spending-notice .notice-actions { flex-wrap: nowrap; }
+    .detail-chat:has(.assistant-dock) .assistant-spending-notice .notice-actions > .btn {
+      flex: 0 1 auto;
+      min-width: 0;
+      white-space: normal;
+    }
+  }
+}
+@media (pointer: coarse) {
+  .assistant-spending-notice.compact .notice-content { row-gap: var(--space-2); }
+}
+.assistant-history > .group-label { padding-inline: 0; }
+.assistant-history-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+.assistant-history-row > p {
+  margin: 0;
+  padding-block-start: calc((var(--control-h-sm) - var(--space-5)) / 2);
+  font: var(--type-body);
+}
+.assistant-history-row > .btn { flex: none; }
+.assistant-delegation-summary {
+  display: grid;
+  justify-items: start;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  margin-bottom: var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-elev);
+}
+.assistant-delegation-summary p { margin: 0; }
+.launched-sessions {
+  display: grid;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.launched-sessions-group {
+  display: grid;
+  gap: var(--space-1);
+  min-width: 0;
+}
+.launched-sessions-group > .group-label { padding: 0; }
+.launched-sessions-fold { margin: 0; font: inherit; }
+.launched-sessions-fold .disclosure-trigger { min-height: var(--control-h); }
+.launched-sessions-fold .count { color: var(--text-dim); }
+.launched-sessions-rows {
+  display: grid;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.assistant-work-row {
+  min-width: 0;
+  border-bottom: 1px solid var(--border);
+}
+.assistant-work-row > .assistant-work-open {
+  width: 100%;
+  min-height: var(--control-h-lg);
+  align-content: center;
+  gap: 0;
+}
+.assistant-work-review {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  justify-content: space-between;
+}
+.assistant-work-review > .assistant-work-request-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.assistant-work-review > .btn { flex: none; }
+@media (max-width: 760px) {
+  .assistant-thread-pane-state { padding: var(--space-4) var(--page-gutter) var(--space-12); }
+  .master-detail.assistants-md:not([data-detail-open]) > .assistant-thread-pane { display: none; }
+  .master-detail.assistants-md[data-detail-open] > .master-detail-list { display: none; }
 }
 /* Project management --------------------------------------------------- */
 /* ProjectList.tsx (#2957): the shared master-detail list pane (§6), its head the search field over
@@ -13538,16 +14460,54 @@ button.chip[aria-pressed="true"] { background: var(--surface-selected); }
   font: var(--type-small);
 }
 .inbox-row-sender > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-/* The phone card's first line: the sender and, trailing, the flags. */
-.inbox-row-sender-line > .inbox-row-flags { margin-left: auto; }
-/* The phone card's status line: the time is trailing, and the branch between gives way. */
-.stacked .inbox-row-status-line:has(.status + .status) { height: auto; min-height: var(--space-5); flex-wrap: wrap; }
-.inbox-row-shell.stacked .inbox-row-status-line > .inbox-row-time { margin-left: auto; }
-/* Dense phone cards grow a status line rather than clipping either lifecycle or secondary label. */
-.inbox-row-shell.stacked .inbox-row-status-line > .row-status { flex: 0 1 auto; min-width: 0; max-width: 100%; flex-wrap: wrap; }
+/* The phone card's first line (#4791): the sender, then the time and the flags trailing it at the
+   card's right edge, above ⋯. The sender gives up width; the time and the flags never do. */
+.inbox-row-sender-line > .inbox-row-trail { gap: var(--space-1); }
+/* The phone card's status line (#4791) is one line across the whole card and never wraps, so every
+   card stays three lines. The branch gives way long before the status does, as the sender does on
+   the desktop status line; past that, `fitStatusLine()` drops the branch (keeping a pull request
+   that needs the person, #604), then the strip, then folds the secondary badge into its count, and
+   last ends that pull request in an ellipsis. The lifecycle badge always stays. */
 .inbox-row-shell.stacked .row-status > .status { flex: none; padding-inline: var(--space-1); }
-/* The branch gives way long before the status does, as the sender does on the desktop status line. */
 .inbox-row-shell.stacked .inbox-row-status-line > .inbox-row-git { flex-shrink: 100000; }
+/* Once its branch has gone, the group holds only a pull request that needs the person, which no longer
+   shrinks: the line overflows instead, so the later steps run. */
+.inbox-row-shell.stacked .inbox-row-status-line[data-fit~="branch"] > .inbox-row-git { flex: none; }
+/* A dropped branch and strip leave the eye only: the card's accessible name still says them, as
+   `.sr-only` text does. The folded secondary badge is named by its count instead. */
+.inbox-row-status-line[data-fit~="branch"] > .inbox-row-git:not(:has(.inbox-row-pr .status)),
+.inbox-row-status-line[data-fit~="branch"] > .inbox-row-git > :is(.inbox-row-branch, .inbox-row-base),
+.inbox-row-status-line[data-fit~="strip"] > .inbox-row-activity {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  border: 0;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.inbox-row-status-line[data-fit~="badge"] .row-status > .status + .status,
+.inbox-row-status-line[data-fit~="badge"] .row-status-more { display: none; }
+.row-status-collapsed { display: none; }
+.inbox-row-status-line[data-fit~="badge"] .row-status-collapsed { display: inline; }
+/* Last, a pull request that needs the person ends in an ellipsis rather than being cut off; its
+   whole label stays in the card's name and its tooltip. */
+.inbox-row-shell.stacked .inbox-row-status-line[data-fit~="pr"] > .inbox-row-git { flex: 0 1 auto; }
+.inbox-row-status-line[data-fit~="pr"] .inbox-row-pr { flex: 0 1 auto; min-width: calc(var(--icon-sm) + var(--space-1) + 3em); overflow: hidden; }
+.inbox-row-status-line[data-fit~="pr"] .inbox-row-pr > .status {
+  display: block;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.inbox-row-status-line[data-fit~="pr"] .inbox-row-pr > .status::before {
+  display: inline-block;
+  margin-right: var(--space-1);
+  vertical-align: 1px;
+}
 /* Meta (§11.3): plain text, each item after its 14px icon, 12px apart. */
 .inbox-row-git {
   display: flex;
@@ -13563,12 +14523,12 @@ button.chip[aria-pressed="true"] { background: var(--surface-selected); }
 .inbox-row-branch,
 .inbox-row-pr {
   display: inline-flex;
-  min-width: 0;
   align-items: center;
   gap: var(--space-1);
 }
-.inbox-row-branch { flex: 0 1 auto; overflow: hidden; }
-.inbox-row-pr { flex: none; }
+/* The branch shrinks to a few characters and an ellipsis, never to an icon alone (#604). */
+.inbox-row-branch { flex: 0 1 auto; overflow: hidden; min-width: calc(var(--icon-sm) + var(--space-1) + 3em); }
+.inbox-row-pr { flex: none; min-width: 0; }
 .inbox-row-branch > .app-icon,
 .inbox-row-pr > .app-icon,
 .inbox-row-time > .app-icon { flex: none; }
@@ -13602,7 +14562,8 @@ button.chip[aria-pressed="true"] { background: var(--surface-selected); }
 }
 /* The one status (#2209, §11.1): the badge and a neutral "+N". */
 .row-status { display: inline-flex; flex: none; align-items: center; gap: var(--space-1); }
-.row-status-more {
+.row-status-more,
+.row-status-collapsed {
   color: var(--text-dim);
   font: var(--type-micro);
   font-variant-numeric: tabular-nums;
@@ -13670,7 +14631,10 @@ button.chip[aria-pressed="true"] { background: var(--surface-selected); }
   .inbox-row-action:not(.inbox-row-more) { display: none; }
   .icon-btn.inbox-row-more { width: var(--control-h); height: var(--control-h); }
   .inbox-row-shell .inbox-row { padding-right: var(--control-h); }
-  .inbox-row-shell.stacked .inbox-row { padding-right: calc(var(--control-h) + var(--space-2)); }
+  /* A phone card keeps the column for ⋯ on its title line only (#4791): the time and the flags above
+     ⋯ and the status line below it run to the card's own padding. */
+  .inbox-row-shell.stacked .inbox-row { padding-right: var(--inbox-row-pad-x); }
+  .inbox-row-shell.stacked .inbox-row-copy { padding-right: calc(var(--control-h) + var(--space-2) - var(--inbox-row-pad-x)); }
 }
 /* A wide list's rows (#2218, docs/design-system.md §6.3 "Rows use the width"). At 880px and wider the
    two lines keep their height. The status line's trailing cluster becomes fixed columns, the same on
@@ -14881,6 +15845,34 @@ button.review-finding-location {
   white-space: normal;
 }
 .question-input { display: block; }
+/* On a touch phone Something Else is typed in the composer (#4714). The card shows the answer so far
+   where its field would be, drawn as that field (§8.1), and a tap opens the composer to go on. */
+.question-handoff {
+  display: block;
+  width: 100%;
+  min-height: var(--control-h);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--control-outline);
+  border-radius: var(--radius-sm);
+  background: var(--field-bg);
+  color: var(--text);
+  font: var(--type-body);
+  text-align: start;
+  cursor: text;
+}
+/* Three lines at most, clamped inside the padding so no part of a fourth shows. */
+.question-handoff-text {
+  display: -webkit-box;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+}
+.question-handoff:disabled {
+  color: var(--text-faint);
+  cursor: not-allowed;
+}
+.question-handoff-placeholder { color: var(--text-faint); }
 /* Dismiss at the far left, then the step count, Back and the primary, last (§3.2). */
 .question-dismiss { margin-right: auto; }
 .question-step-note {
@@ -15620,6 +16612,7 @@ button.review-finding-location {
     flex: none;
     padding-inline: var(--space-1);
   }
+  .session-bar > .session-bar-permission { justify-self: start; }
   .session-bar .session-header-action { width: 36px; height: 36px; }
   .session-bar .session-header-action svg { width: var(--icon); height: var(--icon); }
   .detail-actions {
@@ -15660,47 +16653,6 @@ button.review-finding-location {
 
   /* Composer: six lines at most, above the software keyboard. */
   .composer-input { max-height: calc(6 * 22px); }
-  /* The idle capsule (#2174): the card's own 12px corners and side insets, so expanding it changes
-     only its height, and one bar row with 4px above and below counting the edge: 44px on touch,
-     around the 36px +, mic and Send, whose hit areas are 44px too. */
-  .composer-box.idle-collapsed {
-    justify-content: center;
-    height: calc(var(--composer-ctl) + 2 * var(--space-1));
-    gap: 0;
-    padding-block: 0;
-    border-radius: var(--radius-lg);
-  }
-  .composer-box.idle-collapsed > .composer-input {
-    display: none;
-  }
-  .composer-box.idle-collapsed .composer-bar {
-    width: 100%;
-  }
-  .composer-box.idle-collapsed .cbar-left > .permission-mode-menu,
-  .composer-box.idle-collapsed .cbar-left > .cbar-permission-badge,
-  .composer-box.idle-collapsed .cbar-left > .plan-toggle,
-  .composer-box.idle-collapsed .cbar-left > .model-settings-menu {
-    display: none;
-  }
-  .composer-box.idle-collapsed .composer-idle-preview {
-    display: block;
-    flex: 1 1 auto;
-    min-width: 0;
-    min-height: 30px;
-    padding: 4px 2px;
-    overflow: hidden;
-    border: 0;
-    background: transparent;
-    color: var(--text-dim);
-    font: inherit;
-    line-height: 1.35;
-    text-align: left;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    cursor: text;
-  }
-  /* An empty capsule names the agent in the placeholder's tier (#2154). */
-  .composer-box.idle-collapsed .composer-idle-preview.is-empty { color: var(--text-faint); }
 
   /* The palette fills the screen (§15.1), inside the safe areas so its edge controls stay
      tappable, with 48px rows so two-line results fit a finger. */
@@ -15724,228 +16676,6 @@ button.review-finding-location {
   .palette-item {
     align-items: center;
     min-height: var(--space-12);
-  }
-}
-/* Durable workflow presets and run inspection. */
-
-
-
-
-
-/* New Multi-Agent Run (#2978): the agents are one surface of rows divided by hairlines, as Add
-   Location's list is; Roles is a fieldset whose --type-section legend sits 24px under the field
-   above, its fields 16px apart, with the human steps as facts under them. */
-.choice-rows.new-run-agents { gap: 0; }
-.new-run-agents > .choice-row { border-radius: unset; }
-.new-run-agents > .choice-row + .choice-row { box-shadow: inset 0 1px 0 var(--border); }
-.new-run-agents > .choice-row:first-child {
-  border-top-left-radius: var(--radius-md);
-  border-top-right-radius: var(--radius-md);
-}
-.new-run-agents > .choice-row:last-child {
-  border-bottom-left-radius: var(--radius-md);
-  border-bottom-right-radius: var(--radius-md);
-}
-.new-run-roles {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-4);
-  min-width: 0;
-  margin: var(--space-2) 0 0;
-  padding: 0;
-  border: 0;
-}
-.new-run-roles > legend {
-  margin-bottom: var(--space-3);
-  padding: 0;
-  color: var(--text);
-  font: var(--type-section);
-}
-
-/* A workflow run (#2977): a side column with the steps, the selected step's panel and the artifacts
-   (400px; 340px in the compact tier) beside the selected agent step's activity. It sits flush under
-   the task strip, starts at the page's gutter like the strip, and a hairline divides the two. */
-.run-detail:has(> .wf-run, > .wf-phone) { padding-bottom: 0; }
-.run-detail > .wf-run,
-.run-detail > .wf-phone {
-  margin-right: 0;
-  margin-left: 0;
-}
-.run-detail > .run-workflow-error { margin-top: var(--space-3); }
-.wf-run {
-  flex: 1;
-  min-height: 0;
-  display: grid;
-  grid-template-columns: 400px minmax(0, 1fr);
-  margin-top: var(--space-3);
-  border-top: 1px solid var(--border);
-}
-@container app (max-width: 1099px) {
-  .wf-run { grid-template-columns: 340px minmax(0, 1fr); }
-}
-.wf-side {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-4);
-  min-width: 0;
-  min-height: 0;
-  overflow-y: auto;
-  padding: var(--space-4) var(--space-4) var(--space-6) var(--page-gutter);
-}
-.wf-run > .wf-side { border-right: 1px solid var(--border); }
-.wf-side > .run-artifacts { margin-top: 0; }
-.wf-main {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  min-height: 0;
-}
-.wf-main > .compare-member,
-.wf-main-empty { flex: 1; }
-.wf-main-empty {
-  display: grid;
-  place-items: center;
-  padding: var(--space-6);
-}
-
-/* The steps: numbered markers on a rail, each step its role, a sub-line and one badge. The marker
-   takes the badge's tone, so amber marks only a step awaiting a decision. */
-.wf-steps {
-  display: grid;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-.wf-step { position: relative; }
-.wf-step:not(:last-child)::before {
-  content: "";
-  position: absolute;
-  top: calc(var(--space-2) + 24px);
-  bottom: calc(var(--space-2) * -1);
-  left: calc(var(--space-2) + 12px);
-  width: 1px;
-  background: var(--border-strong);
-}
-.wf-step-button {
-  display: grid;
-  grid-template-columns: 24px minmax(0, 1fr) auto;
-  align-items: start;
-  column-gap: var(--space-3);
-  width: 100%;
-  padding: var(--space-2);
-  border: 0;
-  border-radius: var(--radius-md);
-  background: transparent;
-  color: var(--text);
-  font: inherit;
-  text-align: left;
-  cursor: pointer;
-}
-@media (hover: hover) {
-  .wf-step-button:hover { background: var(--bg-elev-2); }
-}
-.wf-step-button[aria-current="true"] { background: var(--surface-selected); }
-.wf-step-marker {
-  display: grid;
-  place-items: center;
-  width: 24px;
-  height: 24px;
-  border: 1px solid color-mix(in srgb, var(--tone) 60%, var(--border));
-  border-radius: var(--radius-pill);
-  background: color-mix(in srgb, var(--tone) 16%, var(--bg));
-  color: var(--text);
-  font: var(--type-label);
-  font-variant-numeric: tabular-nums;
-}
-.wf-step-body {
-  display: grid;
-  min-width: 0;
-}
-.wf-step-role { font: var(--type-body-strong); }
-.wf-step-sub {
-  color: var(--text-dim);
-  font: var(--type-small);
-}
-.wf-step-status { margin-top: var(--space-0-5); }
-.wf-summary {
-  margin: 0;
-  color: var(--text-dim);
-  font: var(--type-small);
-}
-
-/* The selected step's panel: its notice, then its facts. Its buttons are control-sized. */
-.wf-panel {
-  display: grid;
-  gap: var(--space-3);
-  padding-top: var(--space-4);
-  border-top: 1px solid var(--border);
-}
-.wf-panel-head {
-  margin: 0;
-  font: var(--type-section);
-}
-.wf-panel-line {
-  margin: 0;
-  color: var(--text-dim);
-}
-.wf-panel-reason {
-  color: var(--text-dim);
-  font: var(--type-small);
-}
-.wf-panel-error {
-  margin: 0;
-  font: var(--type-small);
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-.wf-gate-artifact {
-  margin-top: var(--space-2);
-  overflow: hidden;
-}
-/* Inside a notice in the compact tier's 340px column the row is too narrow for one line, so it
-   grows: the name wraps and the meta wraps whole words onto a second line, never an ellipsis per
-   word. Where it fits, it is the list's 56px row. */
-.wf-gate-artifact .row.row-2 {
-  height: auto;
-  min-height: var(--row-h-2);
-  padding-top: var(--space-2);
-  padding-bottom: var(--space-2);
-}
-.wf-gate-artifact .row-title {
-  white-space: normal;
-  overflow-wrap: anywhere;
-}
-.wf-gate-artifact .art-row-meta {
-  flex-wrap: wrap;
-  row-gap: 0;
-  white-space: normal;
-}
-.wf-gate-artifact .art-row-meta > span {
-  flex: none;
-  overflow: visible;
-}
-
-/* Phones (§15.1): Steps and one <Role> Activity tab per agent step; the panel's buttons are 44px
-   even under a mouse, from the tokens, and still sized by their labels. */
-.wf-phone {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  margin-top: var(--space-2);
-}
-.wf-phone > .wf-side {
-  flex: 1;
-  padding-inline: var(--page-gutter);
-}
-.wf-phone > .wf-main { flex: 1; }
-.wf-phone .compare-member-head { padding-inline: var(--page-gutter) var(--space-2); }
-.wf-phone :is(.compare-member-meta, .compare-member-notice, .compare-member-body) { padding-inline: var(--page-gutter); }
-@media (max-width: 760px) {
-  .wf-panel .notice-actions {
-    --control-h: 44px;
-    --control-h-sm: 44px;
-    --control-h-lg: 44px;
   }
 }
 /* The diff answers to the side panel's width, not the window's (§2.10; #2843): a 400px panel on a
@@ -16024,14 +16754,12 @@ button.review-finding-location {
 /* No results (§12.2), inline in the list at the rows' inset: the icon beside its sentence. */
 /* The Projects list's no-match row is the same (#2957). */
 .state:is(.skill-list-no-results, .project-list-no-results, .machine-list-no-results) { padding: var(--space-3) var(--space-3) 0; }
-/* New Pod's sessions list says it the same way (#2982), at the rows' inset, without the drop. */
-.state.pod-session-no-results { padding: 0 var(--space-3); }
-:is(.skill-list-no-results, .project-list-no-results, .machine-list-no-results, .pod-session-no-results) .state-body {
+:is(.skill-list-no-results, .project-list-no-results, .machine-list-no-results) .state-body {
   display: flex;
   align-items: center;
   gap: var(--space-2);
 }
-:is(.skill-list-no-results, .project-list-no-results, .machine-list-no-results, .pod-session-no-results) .state-body > svg { flex: none; }
+:is(.skill-list-no-results, .project-list-no-results, .machine-list-no-results) .state-body > svg { flex: none; }
 /* The foot's Orphaned Copies entry is one line in the foot's --text-dim (§5.6). */
 .list-foot > .skill-list-orphans { color: inherit; }
 .skill-list-orphans > .row-title { font: var(--type-body); }
@@ -17085,12 +17813,13 @@ button.review-finding-location {
   white-space: nowrap;
 }
 .automation-row-meta > .automation-row-target { flex: 0 1 auto; }
-/* Phones keep one whole fact rather than clipping three: the next run for a scheduled row, the
-   schedule for a paused one. The switch borrows a 44px hit area around its track (the track's 1px
-   edge is outside the padding box the inset is measured from). */
+/* Phones keep one whole fact: the next run, the paused schedule, or the reason for retiring the
+   action. The switch borrows a 44px hit area around its track (the track's 1px edge is outside the
+   padding box the inset is measured from). */
 @media (max-width: 760px) {
   .automation-row[data-phone-fact="next"] .automation-row-meta > :not(.automation-row-next),
-  .automation-row[data-phone-fact="schedule"] .automation-row-meta > :not(.automation-row-schedule) {
+  .automation-row[data-phone-fact="schedule"] .automation-row-meta > :not(.automation-row-schedule),
+  .automation-row[data-phone-fact="target"] .automation-row-meta > :not(.automation-row-target) {
     display: none;
   }
   .automation-row-switch > .ui-switch::before {
@@ -17150,9 +17879,19 @@ button.review-finding-location {
   }
 }
 /* The automation page (#2968; docs/design-system.md §4.3, §4.5, §5.4, §13.2): the detail bar, the
-   one notice, the glance, then sections 32px apart. Content sits in the gutter (`.run-detail`) and
-   keeps the list pages' measure. */
-.automation-detail > :not(.detail-bar) { max-width: var(--page-max); }
+   one notice, the glance, then sections 32px apart. Content sits in the gutter under the full-width
+   bar and keeps the list pages' measure. */
+.automation-detail {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  padding-bottom: var(--space-6);
+}
+.automation-detail > :not(.detail-bar) {
+  max-width: var(--page-max);
+  margin-right: var(--page-gutter);
+  margin-left: var(--page-gutter);
+}
 .automation-detail > .automation-status { margin-top: var(--space-3); }
 .automation-detail > .automation-notice-slot { margin-top: var(--space-4); }
 .automation-sections {
@@ -17603,6 +18342,13 @@ button.review-finding-location {
   font: var(--type-small);
   font-variant-numeric: tabular-nums;
 }
+.subscriptions-updating {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  color: var(--text-dim);
+  font: var(--type-small);
+}
 .subscription-plans {
   display: grid;
   gap: var(--space-3);
@@ -17619,11 +18365,20 @@ button.review-finding-location {
 }
 .subscription-plan-heading {
   display: flex;
+  flex-wrap: wrap;
   grid-column: 1;
+  align-items: center;
+  gap: var(--space-1) var(--space-2);
+  min-width: 0;
+}
+.subscription-plan-title-group {
+  display: inline-flex;
   align-items: center;
   gap: var(--space-2);
   min-width: 0;
+  max-width: 100%;
 }
+.subscription-plan-title-group > svg { flex: none; }
 .subscription-plan-title {
   min-width: 0;
   margin: 0;
@@ -17772,7 +18527,17 @@ button.review-finding-location {
   gap: var(--space-0-5);
   min-width: 0;
 }
-.subscription-unavailable-name { font: var(--type-body-strong); }
+.subscription-unavailable-name {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+  font: var(--type-body-strong);
+}
+.subscription-unavailable-name > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
 .subscription-unavailable-reason {
   overflow-wrap: anywhere;
   color: var(--text-dim);
@@ -18125,6 +18890,28 @@ button.setting-row { cursor: pointer; }
 .setting-row-value-part { display: inline-block; max-width: 100%; overflow-wrap: anywhere; }
 .setting-row-link-word { color: var(--text-dim); font: var(--type-small); white-space: nowrap; }
 .setting-row-chevron { display: inline-flex; color: var(--text-dim); }
+/* Centre the trailing button on the title's first line even if that title wraps. */
+.assistant-active-delegations .setting-row-trailing {
+  align-items: start;
+  align-content: center;
+}
+.assistant-active-delegations .setting-row-trailing .setting-row-text {
+  padding-block-start: calc((var(--control-h) - var(--space-5)) / 2);
+}
+.assistant-active-delegations .setting-row-trailing { grid-template-columns: minmax(0, 1fr) auto; }
+.assistant-active-delegations .setting-row-title-line {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-0-5);
+}
+@media (max-width: 560px) {
+  .assistant-connections-group .settings-group-head {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    row-gap: var(--space-1);
+  }
+  .assistant-connections-group .settings-group-action { grid-column: 2; grid-row: 1 / 3; }
+}
 /* The switch row is the Switch button itself, so its track and Saved check are the row's own
    children: both in the control column, the track at its right edge and Saved just before it. */
 .setting-row-switch > .ui-switch,
@@ -18164,7 +18951,18 @@ button.setting-row { cursor: pointer; }
 
 /* A group of settings (§5.1): a head, one sentence, one surface of rows, one foot line. */
 .settings-group-head { display: flex; align-items: center; gap: var(--space-3); min-width: 0; }
-.settings-group-title { margin: 0; color: var(--text); font: var(--type-section); }
+.settings-group-title {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin: 0;
+  color: var(--text);
+  font: var(--type-section);
+}
+.settings-group-icon {
+  display: inline-flex;
+  flex: none;
+}
 .settings-group-scope { color: var(--text-dim); font: var(--type-small); }
 .settings-group-action { margin-inline-start: auto; }
 .settings-group-desc,
@@ -18301,8 +19099,10 @@ button.setting-row { cursor: pointer; }
 /* Settings › Orchestrator (#3026): the groups are the panel's own children, so its save bar is the
    settings panel's and floats above its bottom edge (§8.6). What remains here is the gate label
    inside Decision Delegation's surface and the two group feet. */
-/* At a setting row's own inset, so the label starts where the row titles under it do. */
-.orchestrator-gates-label {
+/* At a setting row's own inset, so the label starts where the row titles under it do. Settings ›
+   Assistant labels its decision categories the same way. */
+.orchestrator-gates-label,
+.assistant-gates-label {
   margin: 0;
   padding: var(--space-2) var(--space-4) var(--space-1);
   color: var(--text-dim);
@@ -19084,6 +19884,13 @@ a.tab { text-decoration: none; }
 .checkbox-mark > input { border-radius: var(--radius-xs); }
 .radio-mark > input { border-radius: var(--radius-pill); }
 .checkbox-mark > input:checked { border-color: var(--accent); background: var(--accent); }
+.checkbox-mark:has(> input:indeterminate)::after {
+  content: "";
+  position: absolute;
+  width: var(--space-2);
+  border-top: 2px solid currentColor;
+  pointer-events: none;
+}
 /* Radio: an accent ring plus a dot. */
 .radio-mark > input:checked { border-color: var(--accent); }
 .checkbox-check,
@@ -19193,7 +20000,9 @@ a.tab { text-decoration: none; }
 .ui-searchable-combobox-list .ui-inline-listbox-option:hover { background: var(--bg-elev-3); }
 .ui-select-option.is-selected,
 .ui-searchable-combobox-list .ui-inline-listbox-option.is-selected { color: var(--accent-on-tint); background: color-mix(in srgb, var(--accent) 10%, transparent); }
-.ui-select-option-body { display: flex; flex-direction: column; min-width: 0; flex: 1; }
+/* A label with no break opportunity (a long account name) wraps inside the list, never widens it. */
+.ui-select-option-body { display: flex; flex-direction: column; min-width: 0; flex: 1; overflow-wrap: anywhere; }
+.ui-select-option-count { flex: none; font: var(--type-small); font-variant-numeric: tabular-nums; }
 /* An option's one status badge (an Offline machine, #2967) ends its row, before the chosen check,
    and follows the value in the trigger. */
 .ui-select-option-status,
@@ -19395,8 +20204,7 @@ a.tab { text-decoration: none; }
    text edge, as setting rows do.
 
    Every row is ONE fixed grid — icon, name, digit, moves, switch — and every cell but the name is a
-   fixed size, so the arrows, the digit and the switch sit at one x on a normal, hidden, required and
-   experiment-off row alike. What differs between them (Always Shown, Off in Experimental, Tab Bar) is
+   fixed size, so the arrows, the digit and the switch sit at one x on a normal, hidden and required rows. What differs between them (Always Shown, Tab Bar) is
    a note in the name cell, which wraps there rather than pushing a control. The vertical padding is
    what is left of --row-h around a control, so a row is --row-h tall on any pointer. */
 .rail-nav-list {
@@ -19458,6 +20266,13 @@ a.tab { text-decoration: none; }
   gap: var(--space-3);
 }
 .agent-defaults-fields > .field { min-width: 0; }
+@media (min-width: 761px) {
+  .agent-defaults-fields[data-antigravity] {
+    grid-template-columns: repeat(2, minmax(0, 1fr)) minmax(0, 1.3fr);
+  }
+}
+.agent-defaults-inline-select .listbox,
+.agent-defaults-inline-select .ui-select-option + .ui-select-option { margin-top: var(--space-1); }
 @media (max-width: 760px) {
   .agent-defaults-fields { grid-template-columns: minmax(0, 1fr); }
 }
@@ -19495,6 +20310,108 @@ a.tab { text-decoration: none; }
 .settings-detail .settings-panel-heading { display: none; }
 .settings-detail .settings-panel-head:not(:has(> .settings-panel-scope, > .settings-panel-action)) { display: none; }
 
+.assistant-connections-page > .detail-bar {
+  margin-left: calc(-1 * var(--page-gutter));
+  margin-right: calc(-1 * var(--page-gutter));
+}
+.assistant-connections-list > .detail-bar {
+  position: sticky;
+  top: 0;
+  z-index: var(--z-sticky);
+}
+.assistant-connections-content {
+  padding-top: var(--space-5);
+  --setting-control-w: 264px;
+}
+.assistant-connections-content .assistant-installation-row {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+.assistant-installation-row .setting-row-control {
+  flex-direction: row;
+  gap: var(--space-2);
+}
+.assistant-installation-row .setting-row-desc {
+  padding: 0;
+  border: 0;
+  background: none;
+}
+.assistant-connection-row {
+  align-items: start;
+  align-content: center;
+}
+.assistant-connection-row .setting-row-control {
+  padding-block-start: calc((var(--space-5) - var(--icon)) / 2);
+}
+.assistant-connection-row .setting-row-title {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+.assistant-connections-page .status,
+.assistant-connections-group .status {
+  font-size: var(--text-sm);
+}
+.assistant-editor-save {
+  align-self: flex-start;
+}
+.assistant-connections-content .choice-row-desc {
+  display: block;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.assistant-activity-scroll {
+  max-height: 420px;
+  overflow: auto;
+}
+.assistant-activity-table {
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: collapse;
+  font: var(--type-small);
+}
+.assistant-activity-table :is(th, td) {
+  padding: var(--space-2);
+  text-align: start;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+.assistant-activity-table tbody tr { border-top: 1px solid var(--border); }
+.assistant-credential-visibility { align-self: flex-start; }
+.assistant-credential-revealed {
+  font-family: var(--font-mono);
+  overflow-wrap: anywhere;
+  resize: none;
+}
+@media (max-width: 760px) {
+  .assistant-connections-content .assistant-installation-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .assistant-installation-row .setting-row-control {
+    justify-content: flex-start;
+  }
+  .assistant-connections-content .seg { gap: var(--space-2); }
+  .assistant-connections-content .choice-list { gap: var(--space-2); }
+  .assistant-connection-row + .assistant-connection-row,
+  .assistant-connections-group .assistant-connection-row + .setting-row-link { margin-top: var(--space-2); }
+  .assistant-activity-table :is(tbody, td) { display: block; }
+  .assistant-activity-table tbody tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: var(--space-1) var(--space-2);
+    padding: var(--space-3);
+  }
+  .assistant-activity-table td { padding: 0; }
+  .assistant-activity-table td:nth-child(-n+2) { grid-column: 1 / -1; }
+  .assistant-activity-target {
+    display: -webkit-box;
+    overflow: hidden;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+  }
+}
+
 
 
 
@@ -19519,10 +20436,11 @@ a.tab { text-decoration: none; }
   gap: var(--space-4);
 }
 .archive-view > .page-header { margin-bottom: var(--space-2); }
+.archive-tools { display: grid; gap: var(--space-2); }
 /* Search shares the toolbar's available width; fixed filter names never squeeze it. */
 .archive-query {
   flex: 1;
-  min-width: 240px;
+  min-width: 0;
   display: flex;
   align-items: center;
   gap: var(--space-2);
@@ -19532,12 +20450,17 @@ a.tab { text-decoration: none; }
   border-radius: var(--radius-md);
   background: var(--bg);
 }
-.archive-query > input { width: 100%; min-width: 0; border: 0; padding: 0; outline: 0; background: transparent; color: var(--text); }
+.archive-query > input { flex: 1; min-width: 0; height: var(--control-h); border: 0; padding: 0; outline: 0; background: transparent; color: var(--text); }
+.archive-query > input::placeholder { color: var(--text-dim); opacity: 1; }
 .archive-query:focus-within { border-color: var(--focus); outline: 2px solid var(--focus); outline-offset: 0; }
 .archive-query > svg, .archive-query > button { flex-shrink: 0; }
 .archive-query input::-webkit-search-cancel-button { display: none; }
-.archive-show, .archive-desktop-facets { display: flex; align-items: center; gap: var(--space-2); flex-shrink: 0; }
-.archive-show > .field-label { margin: 0; }
+.archive-search-scope { flex: none; }
+.archive-search-scope .filter-btn { border-color: var(--border-strong); }
+.archive-search-scope .filter-btn.is-set { border-color: var(--control-outline); }
+.archive-show, .archive-sort { display: flex; align-items: center; gap: var(--space-2); flex-shrink: 0; }
+.archive-sort { margin-inline-start: auto; }
+:is(.archive-show, .archive-sort) > .field-label { margin: 0; }
 .archive-show > .seg { grid-auto-columns: auto; }
 .archive-desktop-facets .filter-btn { border-color: var(--border-strong); }
 .archive-desktop-facets .filter-btn.is-set { border-color: var(--control-outline); }
@@ -19545,22 +20468,62 @@ a.tab { text-decoration: none; }
 @media (hover: hover) {
   .archive-desktop-facets .filter-btn:where(:not([aria-disabled="true"])):hover { border-color: var(--text-dim); }
 }
-.archive-sheet-trigger, .archive-sheet-show { display: none; }
+.archive-sheet-trigger, .archive-sheet-show, .archive-sheet-scope { display: none; }
 .archive-sheet-show > .seg { width: 100%; }
-.archive-view .chip { gap: var(--space-1); }
+.archive-view .chip { gap: var(--space-1); max-width: 100%; }
+.archive-view .chip > span { overflow: hidden; text-overflow: ellipsis; }
+.archive-view .chip > svg { flex: none; }
+.archive-view .count { color: var(--text-dim); font: var(--type-small); }
 .archive-pager { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-2); }
-@container app (width < 1100px) {
+@container app (width < 960px) {
   .archive-desktop-facets { display: none; }
   .archive-sheet-trigger { display: block; }
 }
 @media (max-width: 760px) {
+  .archive-query > input { text-overflow: ellipsis; }
+  .archive-query { gap: var(--space-1); }
+  .archive-query > svg, .archive-toolbar-scope { display: none; }
   .archive-show { display: none; }
   .archive-desktop-facets { display: none; }
   .archive-sheet-trigger { display: block; }
-  .archive-sheet-show { display: grid; }
-  .archive-query { min-width: 0; }
+  .archive-sheet-trigger > .filter-btn {
+    /* Leave room for a pasted ID even with wider system fonts. */
+    max-width: var(--space-16);
+    /* Chromium paints its native tap highlight over the sheet this button opens. */
+    -webkit-tap-highlight-color: transparent;
+  }
+  /* The single-digit count and its gap use the space released by the narrower padding. */
+  .archive-sheet-trigger > .filter-btn.is-set {
+    gap: var(--space-1);
+    padding-inline: calc(var(--space-1) + var(--space-0-5));
+  }
+  .archive-sheet-trigger .count {
+    flex: none;
+    width: var(--space-2);
+    text-align: center;
+  }
+  .archive-sheet-show, .archive-sheet-scope { display: grid; }
+}
+@media (pointer: coarse) {
+  .archive-query > kbd { display: none; }
+  .archive-search-scope .ui-select-option + .ui-select-option { margin-top: var(--space-1); }
+  :is(.archive-show, .archive-sheet-show) > .seg { gap: var(--space-1); }
+  .archive-view .chips { gap: var(--space-3); }
 }
 .archive-list { min-width: 0; }
+.archive-direct {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  margin-bottom: var(--space-3);
+  overflow-wrap: anywhere;
+}
+.archive-direct h2, .archive-mentions { margin: 0; font: var(--type-body-strong); }
+.archive-direct-details { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-1) var(--space-2); }
+.archive-direct-details > :not(strong), .archive-direct p { color: var(--text-dim); }
+.archive-direct p { margin: 0; }
+.archive-direct-actions { display: flex; flex-wrap: wrap; gap: var(--space-3); }
+.archive-mentions { padding: var(--space-2) var(--space-3); }
 .archive-list .archive-item {
   height: 56px;
   min-width: 0;
@@ -19578,13 +20541,30 @@ a.tab { text-decoration: none; }
 .archive-item-meta, .archive-item-snippet { font: var(--type-small); color: var(--text-dim); }
 .archive-item-snippet { grid-column: 1 / -1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .archive-item-snippet mark { background: color-mix(in srgb, var(--amber) 24%, transparent); color: var(--text); }
+.archive-session-id {
+  flex: none;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+}
+.archive-item-meta > .archive-session-id { background: transparent; border: 0; padding: 0; color: inherit; }
+.archive-session-id.is-match {
+  background: color-mix(in srgb, var(--amber) 24%, transparent);
+  color: var(--text);
+  text-decoration: underline;
+}
+@media (max-width: 760px) {
+  .archive-session-id { display: none; }
+}
 .archive-project { display: flex; align-items: center; gap: var(--space-1); min-width: 0; }
-.archive-project > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.archive-project > svg, .archive-agent { flex-shrink: 0; }
-.archive-agent { display: flex; align-items: center; gap: var(--space-1); }
+.archive-project > span, .archive-agent > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+:is(.archive-project, .archive-agent) > svg { flex-shrink: 0; }
+.archive-agent { display: flex; align-items: center; gap: var(--space-1); min-width: 0; }
 .archive-history { display: flex; align-items: center; gap: var(--space-1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .archive-history > svg { flex-shrink: 0; }
-.archive-item > time { flex-shrink: 0; color: var(--text-faint); font: var(--type-small); font-variant-numeric: tabular-nums; }
+.archive-item > time { flex-shrink: 0; color: var(--text-dim); font: var(--type-small); font-variant-numeric: tabular-nums; }
 .archive-item-actions { width: 180px; flex-shrink: 0; display: flex; justify-content: flex-end; align-items: center; gap: var(--space-2); position: relative; }
 .archive-inline { visibility: hidden; }
 .archive-item:hover .archive-inline, .archive-item:focus-within .archive-inline, .retry-visible .archive-inline { visibility: visible; }
@@ -19594,7 +20574,7 @@ a.tab { text-decoration: none; }
   .retry-visible .archive-inline { display: inline-flex; }
 }
 @media (max-width: 760px) {
-  .archive-item > time, .archive-item-actions .archive-inline { display: none; }
+  .archive-item-actions .archive-inline { display: none; }
   .archive-item-content { display: flex; flex-wrap: wrap; align-items: center; }
   .archive-item-heading > a { flex-basis: 100%; }
   .archive-item-badge { order: 3; flex-shrink: 0; }
@@ -19648,6 +20628,9 @@ a.tab { text-decoration: none; }
     inset: -4px;
   }
   :is(.btn.sm, button.chip, .composer-btn)::after { inset: -5px; }
+  .toast-actions, .notice-trailing { gap: var(--space-2); }
+  .assistant-group .notice-actions { gap: var(--space-3); }
+  .notice.compact > .notice-trailing::before { margin-right: calc(var(--space-2) * -1); }
   /* A segmented option cannot borrow from its neighbours, so it borrows the track's inset and edge
      instead: 38px option + 2px inset + 1px edge on each side = 44px, plus the option's own 1px
      border for the padding-edge reason above. A dense toolbar's track is a full control tall on

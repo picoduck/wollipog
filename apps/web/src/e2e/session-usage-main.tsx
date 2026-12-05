@@ -18,6 +18,7 @@ import { staticPinnedSummary } from "../components/pinned-summary-state.js";
 declare global {
   interface Window {
     resolveSessionUsageQuestion(): void;
+    finishSessionUsageAnswer(): void;
     setSessionUsageRunnerOnline(online: boolean): void;
     publishLiveSessionUsage(): void;
   }
@@ -33,7 +34,7 @@ declare global {
 const params = new URLSearchParams(window.location.search);
 /** The boundary a default Full Control launch authorizes (#2940). */
 const FIXTURE_FULL_CONTROL_OPERATIONS = ["implementation_question", "pr_merge", "merged_branch_deletion", "follow_up_issue_publication",
-  "ui_evidence_approval", "issue_closure", "campaign_issue_scope", "question", "tool_approval", "policy_ask"] as const;
+  "ui_evidence_approval", "issue_closure", "campaign_issue_scope", "ci_rerun", "question", "tool_approval", "policy_ask"] as const;
 const FIXTURE_ISSUE_AUTHORITY = { epics: [12], relatedFollowUps: true, maxIssues: 3, closureReasons: ["completed" as const] };
 const FIXTURE_CODEX_HARNESS = { agentId: "codex-app-server", driver: "codex-app-server" as const, context: { kind: "native" as const } };
 const FIXTURE_CLAUDE_HARNESS = { agentId: "claude-code", driver: "claude-code" as const, context: { kind: "native" as const } };
@@ -147,7 +148,6 @@ const session: SessionView = {
   title: "Session Usage Fixture",
   status: activeUsage ? "running" : "idle",
   column: "review",
-  runId: null,
   useWorktree: true,
   worktreePath: "/tmp/recovery-e2e-worktree",
   archived: false,
@@ -176,6 +176,7 @@ const session: SessionView = {
 const driverName = params.get("driver") === "claude-code" || contextChoice ? "claude-code" : "codex-app-server";
 session.driver = driverName as SessionView["driver"];
 if (contextChoice) {
+  const resolvedChoice = params.get("resolved") === "1";
   runner.agents = [{
     id: "claude",
     name: "Claude Code",
@@ -192,6 +193,11 @@ if (contextChoice) {
         { id: "opus[1m]", displayName: "Opus 5 (1M Context)", baseModelId: "opus", contextWindow: 1_000_000, description: "Opus 5 with 1M context", efforts: ["low", "medium", "high", "xhigh", "max"] },
         { id: "sonnet", displayName: "Sonnet 5", description: "Sonnet 5 · Efficient for routine tasks", efforts: ["low", "medium", "high", "xhigh", "max"] },
         { id: "haiku", displayName: "Haiku 4.5", contextWindow: 200_000, description: "Haiku 4.5 · Fastest for quick answers" },
+        ...(resolvedChoice ? [
+          { id: "claude-opus-5-5", displayName: "Opus 5.5", contextWindow: 200_000 },
+          { id: "claude-opus-5-5[1m]", baseModelId: "claude-opus-5-5", displayName: "Opus 5.5 (1M Context)", contextWindow: 1_000_000 },
+          { id: "claude-sonnet-5", displayName: "Sonnet 5" },
+        ] : []),
       ],
       effortLevels: ["low", "medium", "high", "xhigh", "max"],
       slashCommands: [],
@@ -203,6 +209,7 @@ if (contextChoice) {
   session.agentId = "claude";
   session.agentName = "Claude Code";
   session.model = params.get("model") ?? "opus[1m]";
+  if (resolvedChoice) session.resolvedModel = "claude-opus-5-5[1m]";
   session.effort = "high";
   session.contextWindow = servedWindow > 0 ? servedWindow : undefined;
 }
@@ -607,6 +614,7 @@ if (params.get("approval") === "checkpoint") {
   } : {
     id: "target",
     question: "Which environment should receive the release?",
+    ...(params.get("other") === "1" ? { allowOther: true } : {}),
     options: [{ label: "Staging" }, { label: "Production" }],
   };
   session.pendingApproval = {
@@ -631,7 +639,7 @@ if (params.get("approval") === "checkpoint") {
 const snapshotMessage: ControlPlaneToUi = {
   type: "snapshot",
   capabilities: {
-    sessionSubscriptions: false,
+    sessionSubscriptionsV2: false,
     boundedDelivery: false,
     paginatedSessionHistory: false,
     projects: true,
@@ -642,8 +650,6 @@ const snapshotMessage: ControlPlaneToUi = {
   boxes: [],
   projects: [],
   sessions: [session],
-  runs: [],
-  pods: [],
 };
 
 function usageAmount(input: number, output: number, costUsd: number, processed: number, costSource: "providerReported" | "modelPriced" | "unpriced" = "providerReported") {
@@ -672,6 +678,7 @@ class FixtureSocket implements UiSocket {
   close() {}
 }
 
+let pendingAnswerResolve: ((updated: SessionView) => void) | null = null;
 window.resolveSessionUsageQuestion = () => {
   session.status = "idle";
   session.pendingApproval = null;
@@ -679,6 +686,14 @@ window.resolveSessionUsageQuestion = () => {
     type: "session_upsert",
     session: { ...session },
   } satisfies ControlPlaneToUi) });
+};
+window.finishSessionUsageAnswer = () => {
+  session.status = "idle";
+  session.pendingApproval = null;
+  const updated = { ...session };
+  const resolve = pendingAnswerResolve;
+  pendingAnswerResolve = null;
+  resolve?.(updated);
 };
 
 window.setSessionUsageRunnerOnline = (online) => {
@@ -838,6 +853,16 @@ const client = {
   restart: async () => {
     document.body.dataset.composerAction = "restart";
     return { ...session, status: "starting" as const };
+  },
+  answerQuestion: async () => {
+    if (params.get("answerDelay") === "manual") {
+      return new Promise<SessionView>((resolve) => {
+        pendingAnswerResolve = resolve;
+      });
+    }
+    session.status = "idle";
+    session.pendingApproval = null;
+    return { ...session };
   },
   sessionUsage: async () => {
     if (usageDetail === "pending") return new Promise<never>(() => {});

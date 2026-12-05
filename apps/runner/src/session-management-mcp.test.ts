@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { PassThrough } from "node:stream";
+import { AgentControlRelayNotSentError } from "./agent-control-relay.js";
 import {
   PROTOCOL_VERSION,
   RUNNER_CAPABILITY_MIN_PROTOCOL,
@@ -160,13 +161,18 @@ test("publication consumption schema preserves both server-derived relatedness b
   const admission = publication.properties.issueAdmission;
   const { deps, calls } = makeDeps();
   for (const relatedness of [{ basis: "decision_model" }, { basis: "failed_campaign_run", repository: "team/repo",
-    pullRequest: 10, headSha: "a".repeat(40), runId: 123, jobId: 321, checkRunId: 456, checkName: "Broken Check" }]) {
+    pullRequest: 10, headSha: "a".repeat(40), runId: 123, jobId: 321, checkRunId: 456, checkName: "Broken Check" },
+    { basis: "failed_campaign_run", repository: "team/repo", pullRequest: 10, headSha: "a".repeat(40), runId: 123, jobId: 321,
+      checkRunId: 456, checkName: "Broken Check", requiredCheck: { checkRunId: 789, checkName: "Required Summary" } }]) {
     const stored = { boundaryRevision: 1, evidenceDigest: "b".repeat(64), relatedness };
     // Model a strict schema client: it can echo only advertised properties.
     const echoed = Object.fromEntries(Object.entries(stored).filter(([key]) => key in admission.properties));
     assert.deepEqual(echoed, stored);
     const variant = admission.properties.relatedness.anyOf.find((entry: any) => entry.properties.basis.const === relatedness.basis);
-    assert.deepEqual(Object.keys(relatedness).sort(), Object.keys(variant.properties).sort());
+    assert.ok(Object.keys(relatedness).every((key) => key in variant.properties));
+    assert.ok(variant.required.every((key: string) => key in relatedness));
+    if ("requiredCheck" in relatedness) assert.deepEqual(Object.keys(relatedness.requiredCheck!).sort(),
+      Object.keys(variant.properties.requiredCheck.properties).sort());
     const resourceSnapshot = { category: "follow_up_issue_publication", repository: "team/repo", sanitizedTitle: "Title",
       sanitizedBody: "Body", labels: [], issueAdmission: echoed };
     const result = await callTool(deps, "consume_workflow_decision", { occurrenceId: "publication", resourceSnapshot });
@@ -203,7 +209,10 @@ test("decision inspection targets descendants without changing mutation identity
 });
 
 test("orchestrator MCP lists only management tools and leaves self-worktree policy to the control plane", async () => {
-  const { deps, calls } = makeDeps();
+  const { deps, calls } = makeDeps(() => ({
+    status: 200,
+    body: { worktree: { id: "wt_self", branch: "fix/self", path: "/repo/self", source: "created" } },
+  }));
   deps.orchestrator = true;
   const response = await dispatch({ jsonrpc: "2.0", id: 3, method: "tools/list" }, deps);
   const names = (response!.result as { tools: { name: string }[] }).tools.map((tool) => tool.name);
@@ -215,7 +224,7 @@ test("orchestrator MCP lists only management tools and leaves self-worktree poli
     "list_descendant_requests", "answer_descendant_question", "dismiss_descendant_question",
     "resolve_descendant_approval", "resolve_descendant_workflow_decision", "review_descendant_ui_evidence",
   ]) assert.ok(names.includes(name), name);
-  for (const name of ["create_run", "set_session_config", "upsert_governance_policy", "create_workflow"]) {
+  for (const name of ["set_session_config", "upsert_governance_policy", "create_workflow"]) {
     assert.equal(names.includes(name), false);
     assert.equal((await callTool(deps, name)).isError, true);
   }
@@ -320,6 +329,35 @@ test("withdraw_workflow_decision posts to the caller's own path and refuses an o
   }
 });
 
+test("retire_workflow_decision posts to the caller's own path and refuses an older peer (#4533)", async () => {
+  for (const orchestrator of [false, true]) {
+    const { deps, calls } = makeDeps(() => ({ status: 200, body: { occurrenceId: "workflow_1", status: "retired" } }));
+    deps.orchestrator = orchestrator;
+    deps.controlPlaneProtocolVersion = RUNNER_CAPABILITY_MIN_PROTOCOL.workflowDecisionRetirement;
+    const own = await callTool(deps, "retire_workflow_decision", { occurrenceId: "workflow_1", reason: "Superseded." });
+    assert.equal(own.isError, undefined, resultText(own));
+    assert.equal(calls.at(-1)?.method, "POST");
+    assert.equal(calls.at(-1)?.url, `${CP_URL}/api/sessions/${SELF_ID}/workflow-decisions/workflow_1/retire`);
+    assert.deepEqual(calls.at(-1)?.body, { reason: "Superseded." });
+    assert.equal((await callTool(deps, "retire_workflow_decision",
+      { occurrenceId: "workflow_1", reason: "Not needed.", sessionId: "child" })).isError, undefined);
+    assert.equal(calls.at(-1)?.url, `${CP_URL}/api/sessions/${SELF_ID}/workflow-decisions/workflow_1/retire`,
+      "the path is always the caller's own credential session");
+    assert.deepEqual(calls.at(-1)?.body, { reason: "Not needed.", sessionId: "child" });
+    const count = calls.length;
+    for (const args of [{ occurrenceId: "workflow_1" }, { occurrenceId: "workflow_1", reason: " " },
+      { occurrenceId: "workflow_1", reason: "x".repeat(WORKFLOW_DECISION_CHILD_MESSAGE_MAX_CHARS + 1) },
+      { reason: "Not needed." }, { occurrenceId: "workflow_1", reason: "Not needed.", sessionId: "" }]) {
+      assert.equal((await callTool(deps, "retire_workflow_decision", args)).isError, true, JSON.stringify(args));
+    }
+    deps.controlPlaneProtocolVersion = RUNNER_CAPABILITY_MIN_PROTOCOL.workflowDecisionRetirement - 1;
+    const old = await callTool(deps, "retire_workflow_decision", { occurrenceId: "workflow_1", reason: "Superseded." });
+    assert.equal(old.isError, true);
+    assert.match(resultText(old), /"requiredControlPlaneProtocolVersion":369/u);
+    assert.equal(calls.length, count, "nothing reaches an older control plane");
+  }
+});
+
 test("repository-addition tools are the campaign root's, post to its own paths and refuse an older peer (#4117)", async () => {
   const { deps, calls } = makeDeps(() => ({ status: 201, body: { occurrenceId: "workflow_1", status: "pending", authority: "human" } }));
   deps.orchestrator = true;
@@ -348,7 +386,12 @@ test("repository-addition tools are the campaign root's, post to its own paths a
 });
 
 test("owner-decision tools are the root Orchestrator's, post to its own paths and refuse an older peer (#4064)", async () => {
-  const { deps, calls } = makeDeps(() => ({ status: 201, body: { occurrenceId: "workflow_1", status: "pending", authority: "human" } }));
+  const { deps, calls } = makeDeps((call) => {
+    if (call.url.endsWith(`/api/sessions/${SELF_ID}`)) {
+      return { status: 200, body: { session: { id: SELF_ID, orchestratorPolicy: { control: { mode: "full_control" } } } } };
+    }
+    return { status: 201, body: { occurrenceId: "workflow_1", status: "pending", authority: "human" } };
+  });
   deps.orchestrator = true;
   deps.controlPlaneProtocolVersion = RUNNER_CAPABILITY_MIN_PROTOCOL.ownerDecisions;
   const ask = { requestId: "kept-1", resourceKey: "credential-design", question: "Which credential design should the bridge use?",
@@ -358,6 +401,10 @@ test("owner-decision tools are the root Orchestrator's, post to its own paths an
   assert.equal(asked.isError, undefined, resultText(asked));
   assert.equal(calls.at(-1)?.url, `${CP_URL}/api/sessions/${SELF_ID}/owner-decisions`);
   assert.deepEqual(calls.at(-1)?.body, ask);
+  const ruleDelegation = { rule: { source: "~/.claude/CLAUDE.md", quote: "Ask before merging." }, categories: ["pr_merge"] };
+  const delegated = await callTool(deps, "request_owner_decision", { ...ask, ruleDelegation });
+  assert.equal(delegated.isError, undefined, resultText(delegated));
+  assert.deepEqual(calls.at(-1)?.body, { ...ask, ruleDelegation });
   const handed = await callTool(deps, "hand_workflow_decision_to_owner", { occurrenceId: "workflow_2", reason: "The owner kept it.", sessionId: "child" });
   assert.equal(handed.isError, undefined, resultText(handed));
   assert.equal(calls.at(-1)?.url, `${CP_URL}/api/sessions/${SELF_ID}/workflow-decisions/workflow_2/hand-to-owner`);
@@ -375,13 +422,26 @@ test("owner-decision tools are the root Orchestrator's, post to its own paths an
   assert.equal((await callTool(deps, "hand_workflow_decision_to_owner", { occurrenceId: "workflow_2", reason: "Kept." })).isError, true);
   deps.controlPlaneProtocolVersion = RUNNER_CAPABILITY_MIN_PROTOCOL.ownerDecisions;
   deps.orchestrator = false;
-  assert.equal((await callTool(deps, "request_owner_decision", ask)).isError, true, "a child never has the tool");
+  const standaloneOld = await callTool(deps, "request_owner_decision", ask);
+  assert.equal(standaloneOld.isError, true, "standalone sessions require v412 control plane");
+  assert.match(resultText(standaloneOld), /"requiredControlPlaneProtocolVersion":412/u);
   assert.equal((await callTool(deps, "hand_workflow_decision_to_owner", { occurrenceId: "workflow_2", reason: "Kept." })).isError, true);
   assert.equal(calls.length, count, "nothing reaches the control plane");
+  deps.controlPlaneProtocolVersion = PROTOCOL_VERSION;
+  const standaloneAsked = await callTool(deps, "request_owner_decision", ask);
+  assert.equal(standaloneAsked.isError, undefined, resultText(standaloneAsked));
+  assert.equal(calls.at(-1)?.url, `${CP_URL}/api/sessions/${SELF_ID}/owner-decisions`);
+  assert.equal((await callTool(deps, "hand_workflow_decision_to_owner", { occurrenceId: "workflow_2", reason: "Kept." })).isError, true,
+    "hand_workflow_decision_to_owner stays Orchestrator-only");
 });
 
 test("an Owner Question posts its kind with 0 to 12 suggestions and needs a v303 control plane (#4270)", async () => {
-  const { deps, calls } = makeDeps(() => ({ status: 201, body: { occurrenceId: "workflow_1", status: "pending", authority: "human" } }));
+  const { deps, calls } = makeDeps((call) => {
+    if (call.url.endsWith(`/api/sessions/${SELF_ID}`)) {
+      return { status: 200, body: { session: { id: SELF_ID, orchestratorPolicy: { control: { mode: "full_control" } } } } };
+    }
+    return { status: 201, body: { occurrenceId: "workflow_1", status: "pending", authority: "human" } };
+  });
   deps.orchestrator = true;
   deps.controlPlaneProtocolVersion = RUNNER_CAPABILITY_MIN_PROTOCOL.ownerQuestions;
   const ask = { requestId: "q-1", resourceKey: "naming", kind: "question", question: "What should the bridge be called?",
@@ -401,6 +461,37 @@ test("an Owner Question posts its kind with 0 to 12 suggestions and needs a v303
   assert.equal(old.isError, true);
   assert.match(resultText(old), /"requiredControlPlaneProtocolVersion":303/u);
   assert.equal(calls.length, count, "nothing reaches the control plane");
+
+  // A Custom root against a v411 control plane gets v412 upgrade guidance before posting (#4894).
+  const custom = makeDeps((call) => {
+    if (call.url.endsWith(`/api/sessions/${SELF_ID}`)) {
+      return { status: 200, body: { session: { id: SELF_ID, orchestratorPolicy: { control: { mode: "custom" } } } } };
+    }
+    return { status: 201, body: { occurrenceId: "workflow_1", status: "pending", authority: "human" } };
+  });
+  custom.deps.orchestrator = true;
+  custom.deps.controlPlaneProtocolVersion = RUNNER_CAPABILITY_MIN_PROTOCOL.standaloneOwnerDecisions - 1;
+  const customOld = await callTool(custom.deps, "request_owner_decision", ask);
+  assert.equal(customOld.isError, true);
+  assert.match(resultText(customOld), /"requiredControlPlaneProtocolVersion":412/u);
+  assert.equal(custom.calls.some((c) => c.url.endsWith("/owner-decisions")), false, "Custom root never posts to v411 owner-decisions");
+
+  // Unreadable or failing session probe on v411 fails closed before posting to /owner-decisions (#4894).
+  for (const probeResponse of [
+    { status: 503, body: { error: "temporarily unavailable" } },
+    { status: 200, body: {} },
+  ]) {
+    const failedProbe = makeDeps((call) => {
+      if (call.url.endsWith(`/api/sessions/${SELF_ID}`)) return probeResponse;
+      return { status: 201, body: { occurrenceId: "workflow_1", status: "pending", authority: "human" } };
+    });
+    failedProbe.deps.orchestrator = true;
+    failedProbe.deps.controlPlaneProtocolVersion = RUNNER_CAPABILITY_MIN_PROTOCOL.standaloneOwnerDecisions - 1;
+    const refused = await callTool(failedProbe.deps, "request_owner_decision", ask);
+    assert.equal(refused.isError, true);
+    assert.match(resultText(refused), /"requiredControlPlaneProtocolVersion":412/u);
+    assert.equal(failedProbe.calls.some((c) => c.url.endsWith("/owner-decisions")), false, "failed mode probe never posts to v411 owner-decisions");
+  }
 });
 
 test("typed workflow decision tools preserve exact request, resolution, and consume snapshots", async () => {
@@ -442,6 +533,18 @@ test("typed workflow decision tools preserve exact request, resolution, and cons
   });
   assert.deepEqual(calls.at(-1)?.body, { resourceSnapshot: snapshot });
   assert.equal(calls.at(-1)?.url, `${CP_URL}/api/sessions/${SELF_ID}/workflow-decisions/workflow_1/reconcile`);
+  const beforeExternal = calls.length;
+  deps.controlPlaneProtocolVersion = RUNNER_CAPABILITY_MIN_PROTOCOL.workflowDecisionExternalMergeReconciliation - 1;
+  const unsupportedExternal = await callTool(deps, "reconcile_workflow_decision", {
+    occurrenceId: "workflow_1", resourceSnapshot: snapshot, externalMerge: true,
+  });
+  assert.equal(unsupportedExternal.isError, true);
+  assert.equal(calls.length, beforeExternal, "an older control plane never receives an external settlement");
+  deps.controlPlaneProtocolVersion = PROTOCOL_VERSION;
+  await callTool(deps, "reconcile_workflow_decision", {
+    occurrenceId: "workflow_1", resourceSnapshot: snapshot, externalMerge: true,
+  });
+  assert.deepEqual(calls.at(-1)?.body, { resourceSnapshot: snapshot, externalMerge: true });
 
   // #4067: Wollipog performs the approved action; the tool sends only the occurrence and its digest.
   const before = calls.length;
@@ -919,19 +1022,24 @@ test("notifications/initialized is a silent no-op; ping answers {}", async () =>
   assert.deepEqual(pong, { jsonrpc: "2.0", id: 2, result: {} });
 });
 
-test("tools/list returns the curated session and workflow tools with schemas", async () => {
+test("tools/list returns the curated session and typed decision tools with schemas", async () => {
   const { deps } = makeDeps();
   const res = await dispatch({ jsonrpc: "2.0", id: 3, method: "tools/list" }, deps);
   const tools = res!.result.tools as { name: string; description: string; inputSchema: unknown }[];
   assert.deepEqual(
     tools.map((t) => t.name),
     [
+      "run_campaign_command",
+      "install_campaign_packages",
+      "run_campaign_forge",
       "request_location_switch",
       "get_location_switch",
       "execute_location_switch",
       "request_automation_creation",
       "get_automation_creation",
       "execute_automation_creation",
+      "request_github_issue_closure",
+      "close_github_issue",
       "list_runners",
       "get_provider_account_selection",
       "get_agent_capabilities",
@@ -944,6 +1052,8 @@ test("tools/list returns the curated session and workflow tools with schemas", a
       "execute_workflow_decision",
       "reconcile_workflow_decision",
       "withdraw_workflow_decision",
+      "retire_workflow_decision",
+      "request_owner_decision",
       "get_session_events",
       "wait_session",
       "wait_pull_request",
@@ -952,27 +1062,15 @@ test("tools/list returns the curated session and workflow tools with schemas", a
       "get_review_session",
       "list_review_sessions",
       "cancel_review_session",
-      "list_runs",
       "list_governance_policies",
       "get_governance_policy",
-      "list_workflows",
-      "get_workflow",
-      "get_workflow_node",
-      "list_workflow_instances",
-      "get_workflow_instance",
       "upsert_governance_policy",
       "delete_governance_policy",
-      "create_workflow_definition",
-      "create_workflow_version",
-      "create_workflow_run",
-      "dispatch_workflow_node",
       "attach_session_artifact",
-      "create_workflow_artifact",
-      "complete_workflow_attempt",
-      "resolve_workflow_gate",
       "create_worktree",
       "attach_worktree",
       "select_worktree",
+      "create_temporary_branch",
       "discard_worktree",
       "delete_worktree_refs",
       "create_session",
@@ -988,13 +1086,35 @@ test("tools/list returns the curated session and workflow tools with schemas", a
       "archive_session",
       "unarchive_session",
       "set_guardrails",
-      "create_run",
     ],
   );
   for (const t of tools) {
     assert.ok(t.description.length > 10, `${t.name} has a description`);
     assert.ok(t.inputSchema, `${t.name} has an input schema`);
   }
+});
+
+test("the offline package tool dispatches only a self-scoped fixed install", async () => {
+  const response = { outcome: "finished", exitCode: 0, signal: null, output: "", truncated: false };
+  const { deps, calls } = makeDeps(() => ({ status: 200, body: response }));
+  assert.equal((await callTool(deps, "install_campaign_packages", { registry: "https://example.invalid" })).isError, true);
+  assert.equal(calls.length, 0);
+  assert.deepEqual(resultJson(await callTool(deps, "install_campaign_packages")), response);
+  assert.equal(calls[0]?.url, `${CP_URL}/api/sessions/${SELF_ID}/campaign-command`);
+  assert.deepEqual(calls[0]?.body, { operation: "install_packages" });
+});
+
+test("the forge broker tool accepts only typed operations without caller-selected destinations", async () => {
+  const response = { outcome: "forge_completed", operation: "push", branch: "agent/s_child", headSha: "a".repeat(40) };
+  const { deps, calls } = makeDeps(() => ({ status: 200, body: response }));
+  for (const extra of [{ force: true }, { remote: "fork" }, { branch: "main" }, { repository: "outside/repo" }, { number: 7 }]) {
+    assert.equal((await callTool(deps, "run_campaign_forge", { operation: "push", ...extra })).isError, true);
+  }
+  assert.equal((await callTool(deps, "run_campaign_forge", { operation: "merge" })).isError, true);
+  assert.equal(calls.length, 0);
+  assert.deepEqual(resultJson(await callTool(deps, "run_campaign_forge", { operation: "push" })), response);
+  assert.equal(calls[0]?.url, `${CP_URL}/api/sessions/${SELF_ID}/campaign-command`);
+  assert.deepEqual(calls[0]?.body, { operation: "push" });
 });
 
 test("park_on_pull_request registers this session's own watch and tells it to end its turn (#4071)", async () => {
@@ -1035,7 +1155,7 @@ test("park_on_pull_request refuses GitLab, a short head and an older control pla
   assert.equal(short.isError, true);
   const old = await callTool(deps, "park_on_pull_request", { pullRequest: "picoduck/wollipog#7", headSha: head });
   assert.equal(old.isError, true);
-  assert.equal(JSON.parse(old.content[0].text).requiredControlPlaneProtocolVersion, RUNNER_CAPABILITY_MIN_PROTOCOL.pullRequestWatch);
+  assert.equal(JSON.parse(old.content[0].text).requiredControlPlaneProtocolVersion, RUNNER_CAPABILITY_MIN_PROTOCOL.pullRequestWatchProgress);
   assert.equal(calls.filter((call) => call.method === "POST").length, 0);
 });
 
@@ -1301,10 +1421,9 @@ test("wait_session never turns an unreadable or cancelled session read into a ti
 test("mutating tools describe governance instead of promising a now-optional human gate", () => {
   const mutations = [
     "upsert_governance_policy", "delete_governance_policy",
-    "create_workflow_definition", "create_workflow_version", "create_workflow_run",
-    "dispatch_workflow_node", "attach_session_artifact", "create_workflow_artifact", "complete_workflow_attempt",
-    "resolve_workflow_gate", "create_session", "prompt_session", "stop_session", "restart_session",
-    "stop_background_job", "release_queue_hold", "set_guardrails", "create_run", "create_worktree", "attach_worktree", "select_worktree", "discard_worktree",
+    "attach_session_artifact",
+    "create_session", "prompt_session", "stop_session", "restart_session",
+    "stop_background_job", "release_queue_hold", "set_guardrails", "create_worktree", "attach_worktree", "select_worktree", "discard_worktree",
   ];
   for (const name of mutations) {
     const tool = TOOLS.find((t) => t.name === name)!;
@@ -1436,6 +1555,10 @@ test("MCP cancellation promptly interrupts a long wait_session request", async (
 
 test("wait_pull_request reads GitHub through gh, never the control plane, and returns a bounded summary", async () => {
   const { deps, calls } = makeDeps();
+  // Advance the deadline only when the waiter sleeps after a complete observation.
+  let now = 0;
+  deps.now = () => now;
+  deps.sleep = async (milliseconds) => { now += milliseconds; };
   const head = "44579c6c25235598f1a28f8ccb0449cb8dbbc810";
   const ghCalls: string[][] = [];
   let conclusion = "SUCCESS";
@@ -1490,6 +1613,7 @@ test("wait_pull_request reads GitHub through gh, never the control plane, and re
     pullRequest: "picoduck/wollipog#7", headSha: head, timeoutMs: 1,
   }));
   assert.equal(skipped.outcome, "timeout", "an old skipped draft check cannot certify newly admitted CI");
+  assert.equal(skipped.polls, 1);
   assert.deepEqual(skipped.checks.required, [{ name: "Typecheck, Test & Sidecar Bundle", state: "pending", reported: true }]);
   assert.equal(calls.length, 0);
 
@@ -1552,6 +1676,27 @@ test("list_runners -> GET /api/runners, field-mapped", async () => {
   assert.deepEqual(data.runners[0].workspaces, [{ id: "ws", name: "ws", path: "/repo" }]);
   assert.equal(data.runners[0].agents[0].id, "claude-code");
   assert.equal(data.runners[0].agents[0].command, undefined, "launch params are not the calling session's business");
+});
+
+test("get_agent_capabilities discloses bounded runner command-home separation, including legacy absence", async () => {
+  for (const [report, expected] of [
+    [undefined, { status: "unknown", reason: "report_unavailable" }],
+    [{ version: 1, status: "unprotected", reason: "unsupported_command_mediation", secret: "must-not-escape" },
+      { version: 1, status: "unprotected", reason: "unsupported_command_mediation" }],
+    [{ version: 1, status: "unprotected", reason: "incomplete_adapter_coverage" },
+      { version: 1, status: "unprotected", reason: "incomplete_adapter_coverage" }],
+    [{ version: 1, status: "unavailable", reason: "unsupported_host" },
+      { version: 1, status: "unavailable", reason: "unsupported_host" }],
+    [{ version: 2, status: "protected", reason: "must-not-escape" }, { status: "unknown", reason: "report_unavailable" }],
+  ]) {
+    const { deps } = makeDeps(() => ({ status: 200, body: { runners: [{ runnerId: "r1", agents: [{
+      id: "fixture", name: "Fixture", driver: "acp", providerCommandHomeWriteSeparation: report,
+    }] }] } }));
+    const result = resultJson(await callTool(deps, "get_agent_capabilities", { runnerId: "r1", agentId: "fixture" }));
+    assert.deepEqual(result.agent.providerCommandHomeWriteSeparation, expected);
+    assert.equal(result.discovery.status, "unavailable", "disclosure must not fabricate model or harness readiness");
+    assert.doesNotMatch(JSON.stringify(result), /must-not-escape/);
+  }
 });
 
 test("get_agent_capabilities projects advertised metadata and exact effort fallback semantics", async () => {
@@ -1805,7 +1950,7 @@ test("a launch with no eligible account tells the agent what it can do, without 
   const text = resultText(created);
   assert.match(text, /No Claude account/u);
   assert.match(text, /PROVIDER_ACCOUNT_CHOICE_REQUIRED refusal=no_eligible_account actions=choose_account, wait retryAt=2027-/u);
-  assert.match(text, /get_provider_account_selection .*create_session providerAccountId .*--provider-account.*create_run providerAccountIds.*create_workflow_run providerAccountBindings/u);
+  assert.match(text, /get_provider_account_selection .*create_session providerAccountId .*--provider-account/u);
   assert.ok(!text.includes("person-example-com"), text);
 });
 
@@ -1853,31 +1998,6 @@ test("create_session carries a named account, and refuses it before sending to a
   assert.equal(blank.isError, true);
 });
 
-test("create_run and create_workflow_run carry named accounts, and refuse them before an older control plane (#4353)", async () => {
-  const current = makeDeps(() => ({ status: 200, body: { run: { id: "r_1" }, sessions: [], instance: {} } }));
-  current.deps.controlPlaneProtocolVersion = PROTOCOL_VERSION;
-  const run = { runnerId: "r1", workspaceId: "ws", agentIds: ["claude"], task: "Do it" };
-  const workflow = { runnerId: "r1", workspaceId: "ws", workflowId: "builtin:build-review", task: "Do it" };
-  const accepted = await callTool(current.deps, "create_run", { ...run, providerAccountIds: { claude: "acct:aaaaaaaaaaaaaaaa" } });
-  assert.equal(accepted.isError, undefined, resultText(accepted));
-  assert.deepEqual((current.calls[0]?.body as { providerAccountIds?: unknown }).providerAccountIds, { claude: "acct:aaaaaaaaaaaaaaaa" });
-  const bound = await callTool(current.deps, "create_workflow_run", { ...workflow, providerAccountBindings: { claude: "acct:aaaaaaaaaaaaaaaa" } });
-  assert.equal(bound.isError, undefined, resultText(bound));
-  assert.deepEqual((current.calls[1]?.body as { providerAccountBindings?: unknown }).providerAccountBindings, { claude: "acct:aaaaaaaaaaaaaaaa" });
-
-  // v337 reads a session's reference, but its run ignores this field, so the choice would silently vanish.
-  const older = makeDeps(() => ({ status: 200, body: {} }));
-  older.deps.controlPlaneProtocolVersion = RUNNER_CAPABILITY_MIN_PROTOCOL.memberProviderAccountChoice - 1;
-  const refusedRun = await callTool(older.deps, "create_run", { ...run, providerAccountIds: { claude: "acct:aaaaaaaaaaaaaaaa" } });
-  assert.equal(refusedRun.isError, true);
-  assert.match(resultText(refusedRun), /Choosing a provider account from an agent needs/u);
-  const refusedWorkflow = await callTool(older.deps, "create_workflow_run", { ...workflow, providerAccountBindings: { claude: "acct:aaaaaaaaaaaaaaaa" } });
-  assert.equal(refusedWorkflow.isError, true);
-  assert.deepEqual(older.calls, [], "it never receives the choice");
-  const plain = await callTool(older.deps, "create_run", run);
-  assert.equal(plain.isError, undefined, "a run naming nothing still reaches it");
-});
-
 test("an agent hears that a plan wasn't checked only when it named a model under a policy (#4353)", async () => {
   const plain = makeDeps(() => ({ status: 200, body: { id: "s_child", status: "queued", runnerId: "r1", providerAccountSelection: { source: "priority" } } }));
   plain.deps.controlPlaneProtocolVersion = PROTOCOL_VERSION;
@@ -1906,7 +2026,6 @@ test("list_sessions -> GET /api/sessions (+?archived=true), mapped with pendingA
           runnerId: "r1",
           workspaceId: "ws",
           agentId: "claude-code",
-          runId: null,
           maxChildSessions: 7,
           orchestratorPolicy: {
             version: 1,
@@ -1948,6 +2067,24 @@ test("list_sessions caps the array at 100 items", async () => {
   const { deps } = makeDeps(() => ({ status: 200, body: { sessions } }));
   const result = await callTool(deps, "list_sessions");
   assert.equal(resultJson(result).sessions.length, 100);
+});
+
+test("get_session and list_sessions report the runner admission blocker and what clears it", async () => {
+  for (const [kind, guidance] of [["agent_quota", /provider slot/u], ["request_weight", /Machine owner.*capacity or weight/u]] as const) {
+    const capacityWait = { kind, description: "Codex is waiting for admission", usedUnits: 2, limitUnits: 2,
+      requiredUnits: 1, agentId: "codex" };
+    const child = { id: "s_child", title: "Child", status: "queued", capacityWait };
+    const { deps } = makeDeps((call) => ({ status: 200, body: call.url.endsWith("/sessions")
+      ? { sessions: [child, { id: "s_idle", status: "idle" }] } : { session: child } }));
+    const detail = resultJson(await callTool(deps, "get_session", { sessionId: child.id })).session;
+    const { sessions: [summary, idle] } = resultJson(await callTool(deps, "list_sessions"));
+    for (const session of [detail, summary]) {
+      const { recoveryAction, ...blocker } = session.capacityWait ?? {};
+      assert.deepEqual(blocker, capacityWait);
+      assert.match(recoveryAction, guidance);
+    }
+    assert.equal(idle.capacityWait, undefined);
+  }
 });
 
 test("get_session -> GET /api/sessions/:id", async () => {
@@ -2260,16 +2397,6 @@ test("get_session_events pages forward against a control plane without bounded p
   assert.deepEqual(newest.lines.map(seqOf), [18, 19, 20]);
 });
 
-test("list_runs -> GET /api/runs", async () => {
-  const { deps, calls } = makeDeps(() => ({
-    status: 200,
-    body: { runs: [{ id: "r_1", title: "fanout", prompt: "task", workspaceId: "ws", sessionIds: ["s_1", "s_2"], createdAt: 1, updatedAt: 2 }] },
-  }));
-  const result = await callTool(deps, "list_runs");
-  assert.equal(calls[0]!.url, `${CP_URL}/api/runs`);
-  assert.deepEqual(resultJson(result).runs[0].sessionIds, ["s_1", "s_2"]);
-});
-
 test("worktree tools use the canonical routes and default to the calling session", async () => {
   const { deps, calls } = makeDeps(() => ({
     status: 200,
@@ -2292,6 +2419,19 @@ test("worktree tools use the canonical routes and default to the calling session
   assert.equal(calls[3]!.url, `${CP_URL}/api/sessions/s_child/worktrees/discard`);
   assert.deepEqual(calls[3]!.body, { path: "/repo/old" });
   assert.deepEqual(resultJson(discarded).retirement, { status: "deferred", reason: "provider_active" });
+});
+
+test("temporary creation sends only the calling member's coordinates and refuses a forged target (#4535)", async () => {
+  const receipt = { id: "tbr_example", campaignId: "root", sessionId: SELF_ID, repository: "example/project",
+    branch: "temporary/check", headSha: "a".repeat(40), createdAt: 1 };
+  const { deps, calls } = makeDeps(() => ({ status: 200, body: receipt }));
+  const input = { requestId: "create-1", branch: receipt.branch, headSha: receipt.headSha };
+  const response = await callTool(deps, "create_temporary_branch", input);
+  assert.deepEqual(resultJson(response), receipt);
+  assert.equal(calls[0]!.url, `${CP_URL}/api/sessions/${SELF_ID}/temporary-branches`);
+  assert.deepEqual(calls[0]!.body, input);
+  assert.equal((await callTool(deps, "create_temporary_branch", { ...input, sessionId: "sibling" })).isError, true);
+  assert.equal(calls.length, 1);
 });
 
 test("discard_worktree refuses peers that cannot report deferred retirement", async () => {
@@ -2431,26 +2571,64 @@ test("cancelling an acknowledged create_worktree reports that the operation may 
   const result = await pending;
 
   assert.equal(result.isError, true);
-  assert.match(resultText(result), /acknowledged the worktree operation/u);
-  assert.match(resultText(result), /may still complete/u);
-  assert.match(resultText(result), /inspect current state before retrying/u);
+  assert.equal(resultJson(result).outcome, "unknown");
+  assert.match(resultJson(result).error, /acknowledged the worktree operation.*may still complete.*git worktree list/u);
   assert.equal(calls.length, 1, "cancellation does not resubmit an already acknowledged operation");
 });
 
-test("create_worktree reports a bounded progress-aware stall as a terminal error", async () => {
-  let attempt = 0;
-  const { deps } = makeDeps(() => {
-    attempt += 1;
-    return attempt === 1
-      ? { status: 202, body: { operation: { id: "worktree_stalled", status: "in_progress", phase: "materializing" } } }
-      : { status: 409, body: { operation: { id: "worktree_stalled", status: "failed" }, error: "runner request timed out" } };
-  });
-  deps.sleep = async () => {};
+test("create_worktree distinguishes losing the runner result from a confirmed runner refusal", async () => {
+  for (const [status, message, outcome] of [
+    [502, "runner request timed out", "unknown"],
+    [409, "runner did not respond in time", "unknown"],
+    [409, "invalid branch name", "refused"],
+  ] as const) {
+    let attempt = 0;
+    const { deps } = makeDeps(() => ++attempt === 1
+      ? { status: 202, body: { operation: { id: "worktree_1", status: "in_progress" } } }
+      : { status, body: { operation: { id: "worktree_1", status: "failed", error: message }, error: message } });
+    deps.sleep = async () => {};
 
-  const result = await callTool(deps, "create_worktree", { branch: "fix/stalled" });
+    const result = await callTool(deps, "create_worktree", { branch: "fix/stalled" });
 
+    assert.equal(result.isError, true);
+    if (outcome === "unknown") {
+      assert.equal(resultJson(result).outcome, "unknown");
+      assert.ok(resultJson(result).error.includes(message));
+      assert.match(resultJson(result).error, /git worktree list/u);
+    } else {
+      assert.equal(resultText(result), "HTTP 409: invalid branch name");
+    }
+  }
+});
+
+test("cancelling before the first create_worktree request is sent reports cancellation", async () => {
+  const { deps } = makeDeps();
+  const controller = new AbortController();
+  deps.signal = controller.signal;
+  deps.fetch = async () => {
+    controller.abort();
+    throw new AgentControlRelayNotSentError("Agent Control relay request aborted");
+  };
+  const result = await callTool(deps, "create_worktree", { branch: "fix/cancelled-before-send" });
   assert.equal(result.isError, true);
-  assert.match(resultText(result), /runner request timed out/);
+  assert.equal(resultText(result), "request cancelled");
+});
+
+test("create_worktree reports unknown when its first response is lost after creation", async () => {
+  const { deps } = makeDeps();
+  let created = false;
+  deps.fetch = async () => {
+    assert.equal(created, false, "the request is never automatically replayed after losing its reply");
+    created = true;
+    throw new Error("Agent Control relay closed without a response");
+  };
+
+  const result = await callTool(deps, "create_worktree", { branch: "fix/lost-reply" });
+
+  assert.equal(created, true);
+  assert.equal(result.isError, true);
+  assert.equal(resultJson(result).outcome, "unknown");
+  assert.match(resultJson(result).error, /relay closed without a response.*git worktree list/u);
 });
 
 test("an exact-session MCP credential cannot manage another session's worktrees", async () => {
@@ -2567,6 +2745,28 @@ test("create_session applies model and effort in the original create request and
   assert.equal(resultJson(result).session.maxToolCalls, null);
 });
 
+test("two child sessions can compare the same prompt with independent agents, models, efforts and accounts", async () => {
+  const { deps, calls } = makeDeps(() => ({
+    status: 201,
+    body: { id: "s_comparison_child", status: "queued", runnerId: "r1" },
+  }));
+  deps.controlPlaneProtocolVersion = PROTOCOL_VERSION;
+  const prompt = "Compare two retry strategies and report your test results.";
+  const candidates = [
+    { agentId: "claude", model: "opus", effort: "high", providerAccountId: "acct:aaaaaaaaaaaaaaaa" },
+    { agentId: "codex", model: "sol", effort: "medium", providerAccountId: "acct:bbbbbbbbbbbbbbbb" },
+  ];
+  for (const candidate of candidates) {
+    const created = await callTool(deps, "create_session", { runnerId: "r1", workspaceId: "ws", prompt, ...candidate });
+    assert.equal(created.isError, undefined, resultText(created));
+  }
+  assert.deepEqual(calls.map(({ method, url, body }) => ({ method, url, body })),
+    candidates.map(({ agentId, model, effort, providerAccountId }) => ({
+      method: "POST", url: `${CP_URL}/api/sessions`,
+      body: { runnerId: "r1", workspaceId: "ws", agentId, prompt, useWorktree: true, providerAccountId, config: { model, effort } },
+    })));
+});
+
 test("create_session fails closed on explicit effort with an older control plane and preserves omitted-effort creation", async () => {
   const older = makeDeps(() => ({
     status: 200,
@@ -2654,8 +2854,6 @@ test("create tools return the control plane's retry instruction when an approval
     "Retry the same request after approval.";
   const cases = [
     { name: "create_session", args: { runnerId: "r1", agentId: "claude-code", workspaceId: "workspace" }, created: { id: "s_child" } },
-    { name: "create_run", args: { runnerId: "r", workspaceId: "w", agentIds: ["a"], task: "Build" }, created: { run: { id: "run" }, sessions: [] } },
-    { name: "create_workflow_run", args: { runnerId: "r", workspaceId: "w", workflowId: "workflow", task: "Build" }, created: { run: { id: "run" }, sessions: [] } },
   ];
   // Each control plane generation answers the fence probe differently: a newer one publishes the
   // spawn fence it enforces; an older one (or one that cannot be reached) enforces the 30 s hook
@@ -2934,27 +3132,6 @@ test("compact archive and inspection responses retain lifecycle progress without
   }
 });
 
-test("run creation tools keep the exact batch request alive until spawn approval resolves", async () => {
-  for (const name of ["create_run", "create_workflow_run"]) {
-    for (const terminal of [201, 403]) {
-      let remaining = 2;
-      let sleeps = 0;
-      const { deps, calls } = makeDeps((call) => call.method === "GET"
-        ? { status: 200, body: { protocolVersion: 185, spawnApprovalAbandonmentMs: 600_000 } }
-        : remaining-- > 0
-          ? { status: 428, body: { error: "Child approval required" } }
-          : { status: terminal, body: terminal === 201 ? { run: { id: "run" }, sessions: [] } : { error: "Rejected" } });
-      deps.sleep = async (ms) => { assert.equal(ms, 1000); sleeps++; };
-      const result = await callTool(deps, name, { runnerId: "r", workspaceId: "w", agentIds: ["a"], workflowId: "workflow", task: "Build" });
-      assert.equal(result.isError === true, terminal === 403);
-      assert.equal(sleeps, 2);
-      const creates = calls.filter((call) => call.method === "POST");
-      assert.equal(creates.length, 3);
-      assert.deepEqual(creates.map((call) => call.body), Array(3).fill(creates[0]!.body));
-    }
-  }
-});
-
 test("set_guardrails -> POST /api/sessions/:id/config with ONLY the given guardrail keys", async () => {
   const { deps, calls } = makeDeps(() => ({ status: 200, body: { id: "s_2", costBudgetUsd: 3, maxChildSessions: 8 } }));
   const result = await callTool(deps, "set_guardrails", { sessionId: "s_2", costBudgetUsd: 3, maxChildSessions: 8 });
@@ -2985,66 +3162,11 @@ test("restart_session uses the descendant restart route and refuses self", async
   assert.equal(calls.length, 1);
 });
 
-test("create_run -> POST /api/runs with the full body", async () => {
-  const { deps, calls } = makeDeps(() => ({
-    status: 201,
-    body: { run: { id: "r_9", title: "compare", sessionIds: ["s_a", "s_b"] }, sessions: [{ id: "s_a" }, { id: "s_b" }] },
-  }));
-  const result = await callTool(deps, "create_run", {
-    runnerId: "r1",
-    workspaceId: "ws",
-    agentIds: ["claude-code", "codex"],
-    task: "implement X",
-    title: "compare",
-    costBudgetUsd: 2,
-    maxToolCalls: 50,
-  });
-  assert.equal(calls[0]!.url, `${CP_URL}/api/runs`);
-  assert.deepEqual(calls[0]!.body, {
-    runnerId: "r1",
-    workspaceId: "ws",
-    agentIds: ["claude-code", "codex"],
-    task: "implement X",
-    title: "compare",
-    costBudgetUsd: 2,
-    maxToolCalls: 50,
-  });
-  assert.deepEqual(resultJson(result).run.sessionIds, ["s_a", "s_b"]);
-});
-
-test("workflow reads are bounded, mapped, and routed to the inspection API", async () => {
-  const { deps, calls } = makeDeps((call) => {
-    if (call.url.includes("/api/workflows?")) return { status: 200, body: [{ workflowId: "wf", version: 2, name: "Review", nodes: [{ nodeId: "build", kind: "agent", role: "builder", prompt: "secretly long" }] }] };
-    if (call.url.endsWith("/api/workflows/wf")) return {
-      status: 200,
-      body: {
-        workflowId: "wf", version: 2, name: "Review", nodes: [{
-          nodeId: "build", kind: "agent", role: "builder", agentId: "claude", prompt: "x".repeat(500),
-          inputs: [], outputs: [], retry: { maxAttempts: 1, backoffMs: 0 }, timeoutMs: 60_000,
-        }],
-        edges: Array.from({ length: 150 }, (_, index) => ({ edgeId: `edge-${index}`, from: "build", to: "build", on: "success" })),
-      },
-    };
-    if (call.url.includes("/api/workflow-instances/i1")) return {
-      status: 200,
-      body: { instanceId: "i1", workflowId: "wf", workflowVersion: 2, runId: "r1", status: "succeeded", nodeStates: [], definition: { workflowId: "wf", version: 2, name: "Review", nodes: [], edges: [] }, attempts: [], events: [],
-        eventHistoryPruned: { prunedAt: 100, eventCount: 1200, retentionDays: 90 } },
-    };
-    return { status: 404, body: { error: "unexpected" } };
-  });
-  const listed = resultJson(await callTool(deps, "list_workflows", { limit: 5 }));
-  assert.equal(calls[0]!.url, `${CP_URL}/api/workflows?limit=5`);
-  assert.equal(listed.workflows[0].nodes[0].prompt, undefined, "list summaries omit graph prompt bodies");
-  const definition = resultJson(await callTool(deps, "get_workflow", { workflowId: "wf" }));
-  assert.equal(definition.workflow.edges.length, 150, "exact graph inspection does not apply the generic list cap");
-  assert.equal(definition.workflow.nodes[0].promptPreview.length, 401);
-  assert.equal(definition.workflow.nodes[0].promptTruncated, true);
-  const node = resultJson(await callTool(deps, "get_workflow_node", { workflowId: "wf", nodeId: "build" }));
-  assert.equal(node.node.prompt.length, 500, "single-node inspection preserves the complete validated prompt");
-  const detail = resultJson(await callTool(deps, "get_workflow_instance", { instanceId: "i1" }));
-  assert.equal(calls[3]!.url, `${CP_URL}/api/workflow-instances/i1`);
-  assert.equal(detail.instance.definition.workflowId, "wf");
-  assert.deepEqual(detail.instance.eventHistoryPruned, { prunedAt: 100, eventCount: 1200, retentionDays: 90 });
+test("restart_session returns the initial-prompt warning in its result", async () => {
+  const initialPromptWarning = "The initial prompt was not carried forward. Resend it if it did not run before Stop.";
+  const { deps } = makeDeps(() => ({ status: 200, body: { id: "s_2", status: "starting", initialPromptWarning } }));
+  const result = resultJson(await callTool(deps, "restart_session", { sessionId: "s_2" }));
+  assert.equal(result.initialPromptWarning, initialPromptWarning);
 });
 
 test("governance policy inspection and authoring tools preserve exact validated shapes", async () => {
@@ -3110,36 +3232,6 @@ test("Parent Control MCP reports when descendant requests exceed its response bo
   });
 });
 
-test("workflow authoring and execution tools route exact mutation bodies", async () => {
-  const { deps, calls } = makeDeps((call) => {
-    if (call.url.endsWith("/api/workflow-runs")) return { status: 201, body: { run: { id: "r1", title: "Run", sessionIds: ["s1"] }, sessions: [{ id: "s1" }], instance: { instanceId: "i1", nodeStates: [], definition: { nodes: [], edges: [] }, attempts: [], events: [] } } };
-    if (call.url.includes("/dispatch")) return { status: 200, body: { attempt: { attemptId: "a1" }, idempotent: false } };
-    if (call.url.endsWith("/api/artifacts")) return { status: 201, body: { artifactId: "art1", data: "large", kind: "patch" } };
-    if (call.url.includes("/complete") || call.url.includes("/resolve")) return { status: 200, body: { instanceId: "i1", nodeStates: [], definition: { nodes: [], edges: [] }, attempts: [], events: [] } };
-    return { status: 201, body: { workflowId: "wf", version: call.url.includes("/versions") ? 2 : 1, name: "Flow", nodes: [], edges: [] } };
-  });
-  const spec = { name: "Flow", maxTransitions: 4, nodes: [{ nodeId: "work" }], edges: [] };
-  await callTool(deps, "create_workflow_definition", spec);
-  await callTool(deps, "create_workflow_version", { workflowId: "wf", ...spec, name: "Flow v2" });
-  await callTool(deps, "create_workflow_run", {
-    runnerId: "runner", workspaceId: "ws", workflowId: "wf", task: "Do it", agentBindings: { worker: "claude" },
-  });
-  await callTool(deps, "dispatch_workflow_node", { instanceId: "i1", nodeId: "work", dispatchKey: "i1:work:1" });
-  const artifact = resultJson(await callTool(deps, "create_workflow_artifact", {
-    runId: "r1", sessionId: "s1", kind: "patch", name: "change.diff", mimeType: "text/x-diff", encoding: "utf8", data: "+done",
-  }));
-  await callTool(deps, "complete_workflow_attempt", { attemptId: "a1", outcome: "success", outputs: { patch: "art1" } });
-  await callTool(deps, "resolve_workflow_gate", { instanceId: "i1", nodeId: "gate", outcome: "success" });
-
-  assert.equal(calls[0]!.url, `${CP_URL}/api/workflows`);
-  assert.equal(calls[1]!.url, `${CP_URL}/api/workflows/wf/versions`);
-  assert.deepEqual(calls[2]!.body.agentBindings, { worker: "claude" });
-  assert.deepEqual(calls[3]!.body, { dispatchKey: "i1:work:1" });
-  assert.equal(artifact.artifact.data, undefined, "artifact payload is never echoed into model context");
-  assert.deepEqual(calls[5]!.body, { outcome: "success", outputs: { patch: "art1" } });
-  assert.deepEqual(calls[6]!.body, { outcome: "success" });
-});
-
 /* -------------------------------------------------------------------------- */
 /* Auth header + token hygiene                                                 */
 /* -------------------------------------------------------------------------- */
@@ -3168,7 +3260,7 @@ test("every CP round-trip carries an abort timeout signal (no ~300s undici stall
 
 test("the token never appears in any tool result text (success or error)", async () => {
   const { deps } = makeDeps(() => ({ status: 500, body: { error: "boom" } }));
-  for (const tool of ["list_runners", "list_sessions", "list_runs"]) {
+  for (const tool of ["list_runners", "list_sessions"]) {
     const result = await callTool(deps, tool);
     assert.ok(!resultText(result).includes(TOKEN), `${tool} must not leak the token`);
   }
@@ -3299,7 +3391,7 @@ test("a non-JSON error body still surfaces the status (no crash)", async () => {
     text: async () => "<html>Bad Gateway</html>",
   });
   const deps: McpDeps = { fetch: htmlFetch, cpUrl: CP_URL, selfSessionId: SELF_ID, token: "" };
-  const result = await callTool(deps, "list_runs");
+  const result = await callTool(deps, "list_sessions");
   assert.equal(result.isError, true);
   assert.match(resultText(result), /HTTP 502/);
 });
@@ -3513,13 +3605,24 @@ test("a held child reports its hold and recovery action through get_session and 
   assert.equal(plain.worktreeRecovery, null);
 });
 
-test("issue closure tools require an Orchestrator, current protocol, and injected identity", async () => {
+test("issue closure tools require current protocol and injected identity, supporting Orchestrators and v412 standalone sessions (#4894)", async () => {
   const proposal = { requestId: "closure-1", issue: 123, reason: "not_planned",
     explanation: "Obsolete design.", evidence: ["Superseded by #124."], comment: "Exact proposed comment." };
-  const ordinary = makeDeps();
-  assert.equal((await callTool(ordinary.deps, "request_github_issue_closure", proposal)).isError, true);
-  assert.equal((await callTool(ordinary.deps, "close_github_issue", { occurrenceId: "closure-1", resourceDigest: "a".repeat(64) })).isError, true);
-  assert.equal(ordinary.calls.length, 0);
+  const ordinaryOld = makeDeps();
+  ordinaryOld.deps.controlPlaneProtocolVersion = RUNNER_CAPABILITY_MIN_PROTOCOL.standaloneOwnerDecisions - 1;
+  const oldReq = await callTool(ordinaryOld.deps, "request_github_issue_closure", proposal);
+  assert.equal(oldReq.isError, true);
+  assert.match(resultText(oldReq), /"requiredControlPlaneProtocolVersion":412/u);
+  const oldExec = await callTool(ordinaryOld.deps, "close_github_issue", { occurrenceId: "closure-1", resourceDigest: "a".repeat(64) });
+  assert.equal(oldExec.isError, true);
+  assert.match(resultText(oldExec), /"requiredControlPlaneProtocolVersion":412/u);
+  assert.equal(ordinaryOld.calls.length, 0);
+  const ordinaryCurrent = makeDeps();
+  ordinaryCurrent.deps.controlPlaneProtocolVersion = PROTOCOL_VERSION;
+  assert.equal((await callTool(ordinaryCurrent.deps, "request_github_issue_closure", proposal)).isError, undefined);
+  assert.equal(ordinaryCurrent.calls[0]?.url, `${CP_URL}/api/sessions/${SELF_ID}/github-issue-closures`);
+  assert.equal((await callTool(ordinaryCurrent.deps, "close_github_issue", { occurrenceId: "closure-1", resourceDigest: "a".repeat(64) })).isError, undefined);
+  assert.equal(ordinaryCurrent.calls[1]?.url, `${CP_URL}/api/sessions/${SELF_ID}/github-issue-closures/closure-1/execute`);
   const older = makeDeps();
   older.deps.orchestrator = true;
   older.deps.controlPlaneProtocolVersion = 193;

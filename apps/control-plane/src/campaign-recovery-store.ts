@@ -5,6 +5,19 @@ import { CAMPAIGN_PUBLICATION_ADMISSION_MESSAGES, CAMPAIGN_RECOVERY_EXPLANATIONS
   type CampaignRecoveryReason, type CampaignRecoveryRecord, type CampaignRecoveryResource } from "@wollipog/protocol";
 
 export const CAMPAIGN_RECOVERY_SCHEMA = `
+CREATE TABLE IF NOT EXISTS campaign_recovery_restorations (
+  occurrence_id TEXT PRIMARY KEY,
+  campaign_session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS campaign_recovery_extensions (
+  campaign_session_id TEXT NOT NULL,
+  request_id TEXT NOT NULL,
+  recovery_id TEXT NOT NULL,
+  authorization_json TEXT NOT NULL,
+  revoked_at INTEGER,
+  PRIMARY KEY(campaign_session_id,request_id),
+  FOREIGN KEY(campaign_session_id) REFERENCES sessions(id) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS campaign_recovery (
   id TEXT PRIMARY KEY,
   campaign_session_id TEXT NOT NULL,
@@ -85,6 +98,10 @@ export interface CampaignRecoveryDecline {
   lastDeclinedAt: number;
 }
 
+/** A credential decline for the current server-generated handoff set, scoped separately from
+ * the root's other credential declines. */
+export const HANDOFF_CREDENTIAL_DECLINE = "handoff_credentials";
+
 /** Server-verified exact terminal-report accounting, never a quality or media receipt. */
 export interface CampaignRecoveryVerifiedReport {
   seq: number;
@@ -112,6 +129,7 @@ const inputFor: Partial<Record<CampaignRecoveryReason, CampaignRecoveryInput>> =
   boundary_enlargement: "authorize_exact_boundary_change", human_required_rule: "perform_human_required_action",
   unsupported_capability: "use_supported_capability", uncertain_outcome: "reconcile_original_outcome",
   publication_not_admitted: "perform_human_required_action",
+  follow_up_limit: "answer_existing_request", owner_approval_required: "answer_existing_request",
 };
 const terminal = new Set(["resolved", "cancelled"]);
 // A Full Control decline is final for its occurrence: blocked, never dispatched, never asked.
@@ -122,7 +140,7 @@ const hard = new Set<CampaignRecoveryReason>(["hard_denial", "attempts_exhausted
 // worker's denial is never hidden behind an inherited intentional stop, and nothing relabels a denial.
 const stopSeverity: Partial<Record<CampaignRecoveryReason, number>> = { intentional_stop: 1, unverified_stop: 2, hard_denial: 3 };
 const human = new Set<CampaignRecoveryReason>(["missing_human_information", "missing_access",
-  "boundary_enlargement", "human_required_rule", "unsupported_capability", "publication_not_admitted"]);
+  "boundary_enlargement", "human_required_rule", "follow_up_limit", "owner_approval_required", "unsupported_capability", "publication_not_admitted"]);
 
 /** How long a delivered, completed wake may stay unanswered (same signal, quiet campaign) before
  * the same record is woken again: 2, 4, 8 then 16 minutes, capped at 30. The attempt ceiling
@@ -145,6 +163,82 @@ function identity(campaignId: string, resource: CampaignRecoveryResource, action
  * underlying effect; all existing typed gates and provider admission still apply at execution. */
 export class CampaignRecoveryStore {
   constructor(private readonly db: DatabaseSync, private readonly atomic: <T>(work: () => T) => T) {}
+
+  extensions(campaignId: string): RecoveryExtension[] {
+    return (this.db.prepare("SELECT authorization_json,revoked_at FROM campaign_recovery_extensions WHERE campaign_session_id=? ORDER BY rowid")
+      .all(campaignId) as Array<{ authorization_json: string; revoked_at: number | null }>).map(row => ({
+        ...JSON.parse(row.authorization_json) as RecoveryExtension, revokedAt: row.revoked_at }));
+  }
+
+  record(campaignId: string, id: string): CampaignRecoveryRecord | undefined {
+    const row = this.db.prepare("SELECT record_json FROM campaign_recovery WHERE campaign_session_id=? AND id=?")
+      .get(campaignId, id) as Pick<Row, "record_json"> | undefined;
+    return row && JSON.parse(row.record_json) as CampaignRecoveryRecord;
+  }
+
+  pullRequestRecords(campaignId: string, repository: string, pullRequest: number): CampaignRecoveryRecord[] {
+    return (["repair_checks", "rereview"] as const).flatMap(action => {
+      const id = identity(campaignId, { kind: "pull_request", sessionId: campaignId, repository, pullRequest, occurrenceId: "" }, action);
+      const record = this.record(campaignId, id);
+      return record?.resource.kind === "pull_request" ? [record] : [];
+    });
+  }
+
+  claimRestoration(campaignId: string, occurrenceId: string): boolean {
+    return this.db.prepare("INSERT OR IGNORE INTO campaign_recovery_restorations VALUES (?,?)")
+      .run(occurrenceId, campaignId).changes === 1;
+  }
+
+  releaseUnsentRestoration(occurrenceId: string): void {
+    this.db.prepare("DELETE FROM campaign_recovery_restorations WHERE occurrence_id=?").run(occurrenceId);
+  }
+
+  /** Typed delivery owns a single requester prompt. Keep any legacy fence in place so this
+   * authorization never also admits a parent continuation or revives the handed-off item. */
+  dispatchToRequester(campaignId: string, occurrenceId: string, snapshot: RecoveryExtensionSnapshot, now: number): void {
+    const row = this.db.prepare("SELECT signal,record_json FROM campaign_recovery WHERE campaign_session_id=? AND id=?")
+      .get(campaignId, snapshot.record.id) as Omit<Row, "id"> | undefined;
+    const record = snapshot.record;
+    if (!row || row.record_json !== JSON.stringify(record) || snapshot.extraInstructions !== 1 ||
+        !exhaustedPullRequest(record) ||
+        this.extensions(campaignId).some(item => item.snapshot.record.id === record.id && item.revokedAt === null &&
+          record.attempts < item.snapshot.record.attempts + item.snapshot.extraInstructions)) {
+      throw new Error("recovery_changed_or_ineligible");
+    }
+    const receipt: RecoveryExtension = { requestId: occurrenceId, snapshot, admittedAt: now, revokedAt: null, delivery: "requester" };
+    this.db.prepare("INSERT INTO campaign_recovery_extensions(campaign_session_id,request_id,recovery_id,authorization_json) VALUES(?,?,?,?)")
+      .run(campaignId, occurrenceId, record.id, JSON.stringify(receipt));
+    this.save(campaignId, row.signal, { ...record, state: "resolved", attempts: record.attempts + 1, maxAttempts: record.maxAttempts + 1,
+      attemptedRecovery: [...record.attemptedRecovery, record.action], updatedAt: now });
+  }
+
+  /** Durable admission receipt. A lost response is reconciled without another allowance. */
+  extend(campaignId: string, requestId: string, snapshot: RecoveryExtensionSnapshot, now: number): RecoveryExtension {
+    return this.atomic(() => {
+      const previous = this.extensions(campaignId).find(item => item.requestId === requestId);
+      if (previous) {
+        if (JSON.stringify(previous.snapshot) !== JSON.stringify(snapshot)) throw new Error("request_id_reused");
+        return previous;
+      }
+      const row = this.rows(campaignId).find(item => item.id === snapshot.record.id);
+      const record = row ? JSON.parse(row.record_json) as CampaignRecoveryRecord : undefined;
+      if (!record || JSON.stringify(record) !== JSON.stringify(snapshot.record) || record.state !== "blocked" ||
+          record.reason !== "attempts_exhausted" || record.dispatchFenced || record.attempts !== record.maxAttempts ||
+          !Number.isSafeInteger(snapshot.extraInstructions) || snapshot.extraInstructions < 1 || snapshot.extraInstructions > 4 ||
+          this.extensions(campaignId).some(item => item.snapshot.record.id === record.id && item.revokedAt === null &&
+            record.attempts < item.snapshot.record.attempts + item.snapshot.extraInstructions))
+        throw new Error("recovery_changed_or_ineligible");
+      const receipt: RecoveryExtension = { requestId, snapshot, admittedAt: now, revokedAt: null };
+      this.db.prepare("INSERT INTO campaign_recovery_extensions(campaign_session_id,request_id,recovery_id,authorization_json) VALUES(?,?,?,?)")
+        .run(campaignId, requestId, record.id, JSON.stringify(receipt));
+      return receipt;
+    });
+  }
+
+  revokeExtension(campaignId: string, requestId: string, now: number): void {
+    this.db.prepare("UPDATE campaign_recovery_extensions SET revoked_at=COALESCE(revoked_at,?) WHERE campaign_session_id=? AND request_id=?")
+      .run(now, campaignId, requestId);
+  }
 
   /** Retire only this denied occurrence after authoritative report verification. Reusing the
    * session cannot resurrect it or clear a newer denial. No permission/status is changed. */
@@ -170,13 +264,17 @@ export class CampaignRecoveryStore {
       WHERE campaign_session_id=? AND subject_session_id=? AND occurrence=?`).run(campaignId, sessionId, occurrence);
   }
 
+  private rememberDecline(campaignId: string, sessionId: string, occurrenceId: string, policyRevision: number): boolean {
+    return this.db.prepare(`INSERT OR IGNORE INTO campaign_recovery_declined_occurrences (campaign_session_id,occurrence)
+      VALUES (?,?)`).run(campaignId, `${policyRevision}:${sessionId}:${occurrenceId}`).changes > 0;
+  }
+
   /** Record one declined occurrence. A session's repeated requests of the same class collapse
    * into its first record (#2938 AC6): the count rises, nothing else is created or re-notified. */
   recordDecline(campaignId: string, sessionId: string, requestClass: string, occurrenceId: string,
     policyRevision: number, now: number): { firstForClass: boolean } {
     // A redelivered occurrence (a reconnect replaying a still-pending request) is the same decline.
-    if (!this.db.prepare(`INSERT OR IGNORE INTO campaign_recovery_declined_occurrences (campaign_session_id,occurrence)
-      VALUES (?,?)`).run(campaignId, `${policyRevision}:${sessionId}:${occurrenceId}`).changes) return { firstForClass: false };
+    if (!this.rememberDecline(campaignId, sessionId, occurrenceId, policyRevision)) return { firstForClass: false };
     const existing = this.db.prepare(`SELECT policy_revision FROM campaign_recovery_declines
       WHERE campaign_session_id=? AND subject_session_id=? AND request_class=?`).get(campaignId, sessionId, requestClass) as
       { policy_revision: number } | undefined;
@@ -189,6 +287,52 @@ export class CampaignRecoveryStore {
         policy_revision=excluded.policy_revision,last_declined_at=excluded.last_declined_at`)
       .run(campaignId, sessionId, requestClass, occurrenceId, policyRevision, now, now);
     return { firstForClass: existing?.policy_revision !== policyRevision };
+  }
+
+  hasDeclinedOccurrence(campaignId: string, sessionId: string, occurrenceId: string, policyRevision: number): boolean {
+    return Boolean(this.db.prepare(`SELECT 1 FROM campaign_recovery_declined_occurrences
+      WHERE campaign_session_id=? AND occurrence=?`).get(campaignId, `${policyRevision}:${sessionId}:${occurrenceId}`));
+  }
+
+  /** The current set may return after another set superseded it. Restore its block without
+   * replaying its screen or incrementing an unrelated decline's count. */
+  blockHandoffCredentials(campaignId: string, occurrenceId: string, policyRevision: number, now: number): void {
+    this.atomic(() => {
+      this.rememberDecline(campaignId, campaignId, occurrenceId, policyRevision);
+      this.db.prepare(`INSERT INTO campaign_recovery_declines (campaign_session_id,subject_session_id,request_class,
+        first_occurrence,policy_revision,declined_count,first_declined_at,last_declined_at) VALUES (?,?,?,?,?,1,?,?)
+        ON CONFLICT(campaign_session_id,subject_session_id,request_class) DO UPDATE SET
+          first_occurrence=excluded.first_occurrence,policy_revision=excluded.policy_revision,declined_count=1,
+          first_declined_at=excluded.first_declined_at,last_declined_at=excluded.last_declined_at
+        WHERE first_occurrence<>excluded.first_occurrence OR policy_revision<>excluded.policy_revision`)
+        .run(campaignId, campaignId, HANDOFF_CREDENTIAL_DECLINE, occurrenceId, policyRevision, now, now);
+    });
+  }
+
+  /** Preserve the decline fence for the exact old set, while settling its recovery block. */
+  retireSupersededHandoffDecline(campaignId: string, current: string | null): boolean {
+    return this.db.prepare(`DELETE FROM campaign_recovery_declines WHERE campaign_session_id=? AND subject_session_id=?
+      AND request_class=? AND first_occurrence IS NOT ?`).run(campaignId, campaignId, HANDOFF_CREDENTIAL_DECLINE, current).changes > 0;
+  }
+
+  /** Only a single-occurrence legacy row can be unambiguously attributed to a handoff. */
+  singleRootCredentialDecline(campaignId: string, policyRevision: number): string | null {
+    const row = this.db.prepare(`SELECT first_occurrence AS occurrenceId FROM campaign_recovery_declines
+      WHERE campaign_session_id=? AND subject_session_id=? AND request_class='secrets_and_sign_in' AND declined_count=1 AND policy_revision=?`)
+      .get(campaignId, campaignId, policyRevision) as { occurrenceId: string } | undefined;
+    return row?.occurrenceId ?? null;
+  }
+
+  /** A provable legacy handoff decline stops blocking on supersession but still fences the same
+   * content if it returns. Record the exact content fence in the same transaction. */
+  retireLegacyHandoffDecline(campaignId: string, legacy: string, content: string, policyRevision: number): boolean {
+    return this.atomic(() => {
+      const retired = this.db.prepare(`DELETE FROM campaign_recovery_declines WHERE campaign_session_id=? AND subject_session_id=?
+        AND request_class='secrets_and_sign_in' AND first_occurrence=? AND declined_count=1 AND policy_revision=?`)
+        .run(campaignId, campaignId, legacy, policyRevision).changes > 0;
+      if (retired) this.rememberDecline(campaignId, campaignId, content, policyRevision);
+      return retired;
+    });
   }
 
   /** Declines still shown as blocked work for the current revision. A revocation or newer
@@ -288,7 +432,8 @@ export class CampaignRecoveryStore {
    * only while the campaign is quiet; a record still unanswered after its delay is woken again. */
   synchronize(campaignId: string, policyRevision: number, authorized: boolean,
     observations: readonly CampaignRecoveryObservation[], now: number,
-    settledWakeAt?: (record: CampaignRecoveryRecord) => number | undefined): boolean {
+    settledWakeAt?: (record: CampaignRecoveryRecord) => number | undefined,
+    extensionBinding?: (record: CampaignRecoveryRecord) => string | null): boolean {
     return this.atomic(() => {
       const previous = new Map(this.rows(campaignId).map((row) => [row.id, row]));
       const observed = new Set<string>();
@@ -312,8 +457,21 @@ export class CampaignRecoveryStore {
         const stalled = settledAt !== undefined && now >= settledAt + stalledRecoveryWakeDelayMs(attempts);
         const escalatedStop = old?.action === "replace_worker" &&
           (stopSeverity[observation.reason] ?? 0) > (stopSeverity[old.reason] ?? Infinity);
-        let reason = attempts >= CAMPAIGN_RECOVERY_LIMITS.maxAttempts && !observation.resolved && (!currentDispatch || stalled)
-          ? "attempts_exhausted" : old && hard.has(old.reason) && !terminal.has(old.state) && !observation.resolved && !escalatedStop
+        const extension = this.extensions(campaignId).filter(item => item.snapshot.record.id === id && item.delivery !== "requester").at(-1);
+        const extensionCurrent = extension && extension.revokedAt === null && authorized &&
+          extension.snapshot.binding === extensionBinding?.({ ...old!, resource: observation.resource }) &&
+          extension.snapshot.record.policyRevision === policyRevision && observation.owner === "orchestrator" &&
+          ["failed_checks", "reviewer_objection"].includes(observation.reason);
+        if (extension && extension.revokedAt === null && !extensionCurrent) this.revokeExtension(campaignId, extension.requestId, now);
+        // Revoking unused allowance restores exhaustion, not an unrelated permanent fence.
+        // The receipt retains the original authorized ceiling; spent attempts never decrease.
+        const maxAttempts = extensionCurrent ? extension.snapshot.record.attempts + extension.snapshot.extraInstructions
+          : extension ? Math.max(attempts, CAMPAIGN_RECOVERY_LIMITS.maxAttempts) : old?.maxAttempts ?? CAMPAIGN_RECOVERY_LIMITS.maxAttempts;
+        // Exhaustion must never hide a denial or a human-only restriction observed later.
+        let reason = old && hard.has(old.reason) && old.reason !== "attempts_exhausted" && !terminal.has(old.state) && !observation.resolved && !escalatedStop ? old.reason
+          : hard.has(observation.reason) || human.has(observation.reason) ? observation.reason
+          : attempts >= maxAttempts && !observation.resolved && (!currentDispatch || stalled)
+          ? "attempts_exhausted" : old && hard.has(old.reason) && !(old.reason === "attempts_exhausted" && extensionCurrent) && !terminal.has(old.state) && !observation.resolved && !escalatedStop
             ? old.reason : observation.reason;
         const state = observation.resolved ? "resolved" : !authorized && observation.owner !== "human"
           ? reason === "uncertain_outcome" ? "blocked" : "cancelled" : hard.has(reason) ? "blocked"
@@ -322,12 +480,12 @@ export class CampaignRecoveryStore {
           : reason === "transient_failure" ? "backoff" : "ready";
         if (state === "blocked" && dispatchFenced && !hard.has(reason) && reason !== "uncertain_outcome") reason = "authority_changed";
         if (old && !stalled && row!.signal === observation.signal && !changedResource && old.policyRevision === policyRevision &&
-            old.effectiveOwner === observation.owner && old.reason === reason && Boolean(old.dispatchFenced) === dispatchFenced &&
+            old.maxAttempts === maxAttempts && old.effectiveOwner === observation.owner && old.reason === reason && Boolean(old.dispatchFenced) === dispatchFenced &&
             (observation.resolved ? old.state === "resolved" : !terminal.has(old.state) || state === old.state)) continue;
         const next: CampaignRecoveryRecord = {
           id, action: observation.action, resource: structuredClone(observation.resource), reason, state,
           effectiveOwner: observation.owner, policyRevision, ...(dispatchFenced ? { dispatchFenced: true } : {}),
-          attempts, maxAttempts: CAMPAIGN_RECOVERY_LIMITS.maxAttempts,
+          attempts, maxAttempts,
           attemptedRecovery: old?.attemptedRecovery ?? [], requiredInput: inputFor[reason] ?? "none",
           explanation: CAMPAIGN_RECOVERY_EXPLANATIONS[reason] + (observation.admissionFailure && reason === observation.reason
             ? ` ${CAMPAIGN_PUBLICATION_ADMISSION_MESSAGES[observation.admissionFailure]}` : ""),
@@ -360,7 +518,7 @@ export class CampaignRecoveryStore {
       for (const row of this.rows(campaignId)) {
         const record = JSON.parse(row.record_json) as CampaignRecoveryRecord;
         if (dispatched >= CAMPAIGN_RECOVERY_LIMITS.dispatchPerPass) break;
-        if (record.dispatchFenced || record.policyRevision !== policyRevision || record.effectiveOwner !== "orchestrator" ||
+        if (record.attempts >= record.maxAttempts || record.dispatchFenced || record.policyRevision !== policyRevision || record.effectiveOwner !== "orchestrator" ||
             !["ready", "backoff"].includes(record.state) || (record.nextAttemptAt ?? 0) > now || !eligible(record)) continue;
         const next: CampaignRecoveryRecord = { ...record, state: "dispatched", attempts: record.attempts + 1,
           attemptedRecovery: [...record.attemptedRecovery, record.action], updatedAt: now };
@@ -382,4 +540,26 @@ export class CampaignRecoveryStore {
       records: records.slice(0, CAMPAIGN_RECOVERY_LIMITS.visibleRecords),
       truncated: records.length > CAMPAIGN_RECOVERY_LIMITS.visibleRecords };
   }
+}
+
+export interface RecoveryExtensionSnapshot {
+  record: CampaignRecoveryRecord;
+  extraInstructions: number;
+  ownerUserId: string;
+  requesterSessionId: string;
+  binding: string;
+}
+export interface RecoveryExtension {
+  requestId: string;
+  snapshot: RecoveryExtensionSnapshot;
+  admittedAt: number;
+  revokedAt: number | null;
+  delivery?: "requester";
+}
+
+export function exhaustedPullRequest(record: CampaignRecoveryRecord): boolean {
+  return record.resource.kind === "pull_request" && record.reason === "attempts_exhausted" &&
+    record.effectiveOwner === "orchestrator" && record.attempts === record.maxAttempts &&
+    record.attemptedRecovery.length === record.attempts && record.attemptedRecovery.every(action => action === record.action) &&
+    (record.state === "blocked" || record.state === "resolved");
 }

@@ -5,24 +5,26 @@ import {
   AboutPanel,
   AppearancePanel,
   BehaviorPanel,
-  ExperimentalPanel,
   NavigationRailPanel,
   NetworkPanel,
   NotificationsPanel,
   SettingsView,
 } from "../components/SettingsView.js";
 import {
+  ANTIGRAVITY_FULL_PERMISSIONS_MODE,
   ARCHIVED_HISTORY_RETENTION_LIMITS,
   DEFAULT_ORCHESTRATOR_DEFAULTS,
+  managedModelChoices,
   type AgentHarnessDefaultConfig,
   type AgentHarnessDefaultsView,
   type ArchivedHistoryRetentionView,
   type VideoReviewSettingsStatus,
 } from "@wollipog/protocol";
 import { AgentDefaultsPanel } from "../components/AgentDefaultsPanel.js";
+import { AssistantConnectionsGroup } from "../components/AssistantConnectionsGroup.js";
+import { AssistantDelegationPanel } from "../components/AssistantDelegationPanel.js";
+import { AssistantThreadDefaultsPanel } from "../components/AssistantThreadDefaultsPanel.js";
 import { ArchivedHistoryRetentionPanel } from "../components/ArchivedHistoryRetentionPanel.js";
-import { WorkflowEventRetentionPanel } from "../components/WorkflowEventRetentionPanel.js";
-import { WORKFLOW_EVENT_RETENTION_LIMITS, type WorkflowEventRetentionView } from "@wollipog/protocol";
 import { OrchestratorSettingsPanel } from "../components/OrchestratorSettingsPanel.js";
 import { FeedbackProvider } from "../components/FeedbackProvider.js";
 import { interceptLeave, interceptTraversal } from "../leave-guard.js";
@@ -36,7 +38,6 @@ import { ApiProvider } from "../api-context.js";
 import type { ApiTransport } from "../api-transport.js";
 import type { DecisionModelSettingsView, DecisionModelTestResult } from "@wollipog/protocol";
 import { aboutUpdateFixture, isAboutUpdateState } from "./about-update-fixtures.js";
-import { DEFAULT_EXPERIMENT_FLAGS } from "../experiments.js";
 import {
   COLOR_SCHEMES,
   DENSITY_OPTIONS,
@@ -215,6 +216,31 @@ const harnessDefaultsView: AgentHarnessDefaultsView = {
 /** What a save or reset leaves on the server, for the page's life, so the row reads it back. */
 let harnessDefaultsState = structuredClone(harnessDefaultsView);
 
+const antigravityDefaultsState: AgentHarnessDefaultsView = {
+  defaults: [{
+    agentId: "google-antigravity",
+    driver: "acp",
+    context: { kind: "native" },
+    name: "Google Antigravity",
+    installations: [{
+      runnerId: "fixture-runner",
+      machineName: "Build Machine",
+      online: true,
+      models: [
+        { id: "fixture-pro", displayName: "Fixture Pro", efforts: ["low", "medium", "high", "xhigh"] },
+        { id: "fixture-long", displayName: "Fixture Pro With a Deliberately Long Model Display Name (Experimental Preview)",
+          efforts: ["low", "medium", "high", "xhigh"] },
+        { id: "fixture-flash", displayName: "Fixture Flash", efforts: ["quick", "adaptive"] },
+        { id: "fixture-unknown", displayName: "Fixture Experimental" },
+      ],
+      effortLevels: [],
+      permissionModes: ["auto", ANTIGRAVITY_FULL_PERMISSIONS_MODE.id],
+    }],
+    preference: { model: "fixture-pro", effort: "high" },
+    compatibleInstallations: 1,
+  }],
+};
+
 const harnessDefaultsRepairedView = structuredClone(harnessDefaultsView);
 harnessDefaultsRepairedView.defaults[0]!.installations[0]!.models = [
   { id: "luna", displayName: "Luna", efforts: ["low"] },
@@ -242,12 +268,6 @@ let retentionState: Pick<ArchivedHistoryRetentionView, "retentionDays" | "source
  * `Date.now()`: a spec asserting the schedule must pin the page clock before it, as
  * archived-history-retention.spec.ts does. */
 const RETENTION_ARMED_AT = Date.UTC(2026, 9, 17, 9, 30);
-const workflowRetentionMode = new URLSearchParams(window.location.search).get("workflowRetention");
-let workflowRetentionState: Pick<WorkflowEventRetentionView, "retentionDays" | "source" | "prunesFrom"> = {
-  retentionDays: workflowRetentionMode === "on" ? 90 : null,
-  source: workflowRetentionMode === "on" ? "organization" : "default",
-  prunesFrom: workflowRetentionMode === "on" ? RETENTION_ARMED_AT : null,
-};
 /**
  * Settings › Orchestrator › Decision Model (#4101). `decision=chosen` stores an explicit agent,
  * `decision=viewer` reads it without owner or admin permission, and `decisionTest=fail` ends Test
@@ -298,15 +318,6 @@ function decisionModelResponse(path: string, init?: RequestInit): Response {
   return json(decisionState);
 }
 
-function workflowRetentionView(previewDays: number | null): WorkflowEventRetentionView {
-  return { ...workflowRetentionState, environmentDays: null, canManage: workflowRetentionMode !== "viewer",
-    nextRunAt: Date.UTC(2026, 9, 16, 10, 0), limits: WORKFLOW_EVENT_RETENTION_LIMITS,
-    eligible: workflowRetentionState.retentionDays === null ? { instances: 0, events: 0 } : { instances: 24, events: 17_500 },
-    lastRun: workflowRetentionMode === "on" ? { finishedAt: Date.UTC(2026, 9, 16, 9, 0), instances: 8, events: 4_800 } : null,
-    ...(previewDays === null ? {} : { preview: { retentionDays: previewDays,
-      eligible: { instances: 24, events: 17_500 }, prunesFrom: RETENTION_ARMED_AT } }) };
-}
-
 function retentionView(previewDays: number | null): ArchivedHistoryRetentionView {
   const counts = (days: number) => days >= 180 ? { sessions: 41, events: 182_340 } : { sessions: 128, events: 604_115 };
   return {
@@ -326,14 +337,23 @@ const harnessDefaultsTransport: ApiTransport = {
   publicOrigin: window.location.origin,
   close() {},
   async request(path, init) {
-    if (path.startsWith("/api/workflow-event-retention")) {
-      if (init?.method === "PUT") {
-        const { retentionDays } = JSON.parse(String(init.body)) as { retentionDays: number | null };
-        workflowRetentionState = { retentionDays, source: "organization", prunesFrom: retentionDays === null ? null : RETENTION_ARMED_AT };
-      }
-      const preview = new URL(path, window.location.origin).searchParams.get("previewDays");
-      return Response.json(workflowRetentionView(preview === null ? null : Number(preview)));
-    }
+    if (path === "/api/assistant-threads") return Response.json({ threads: [] });
+    if (path === "/api/assistant-threads/defaults") return Response.json({
+      harness: "claude-code",
+      launchDefaults: { harness: "claude-code", providerAccount: null, model: null, effort: null },
+      decisionDefault: null,
+      harnesses: [
+        { id: "claude-code", label: "Claude Code", available: true, driver: "claude-code", effortLevels: ["low", "medium", "high"],
+          models: [{ id: "claude-opus-4-7", displayName: "Opus 4.7" }, { id: "claude-sonnet-4-6", displayName: "Sonnet 4.6" }] },
+        { id: "codex", label: "Codex", available: true, driver: "codex-app-server", effortLevels: ["low", "medium", "high"],
+          models: [{ id: "gpt-5.5", displayName: "GPT-5.5" }] },
+      ],
+    });
+    if (path === "/api/assistant-threads/defaults/limits") return Response.json({ costUsd: 25, launchedSessions: 10 });
+    if (path === "/api/assistant-connections") return Response.json({
+      connections: [], installation: { id: "settings-fixture", name: "Home Studio", canRename: true },
+      operations: [], projects: [],
+    });
     // Behavior › Evidence (#3023). Unstubbed, the read fell through to the agent defaults below and
     // every Behavior capture showed a load failure. `artifact=save-fails` makes a change fail the way
     // a dropped connection does, for the danger notice and its Retry.
@@ -442,7 +462,11 @@ const harnessDefaultsTransport: ApiTransport = {
       if (mode === "machines") {
         const models = [
           { id: "opus", displayName: "Opus 5.5", efforts: ["high", "max"] },
-          { id: "claude-opus-5", displayName: "Opus 5", efforts: ["high", "max"] },
+          { id: "claude-opus-5-5", displayName: "Opus 5.5", efforts: ["high", "max"] },
+          ...[
+            ["5", "5"], ["4-8", "4.8"], ["4-7", "4.7"], ["4-6", "4.6"], ["4-5", "4.5"],
+          ].map(([id, release]) => ({ id: "claude-opus-" + id, displayName: "Opus " + release, efforts: ["high", "max"] })),
+          { id: "provider-new-model", displayName: "New Agentic Coding Model With a Very Long Name", efforts: ["high"] },
         ];
         return new Response(JSON.stringify({
           defaults,
@@ -515,6 +539,22 @@ const harnessDefaultsTransport: ApiTransport = {
     if (mode === "agent-loading") return new Promise<Response>(() => undefined);
     if (mode === "agent-empty") return Response.json({ defaults: [] });
     const method = init?.method ?? "GET";
+    if (mode === "agent-antigravity") {
+      const option = structuredClone(antigravityDefaultsState.defaults[0]!);
+      const storageKey = "fixture-antigravity-harness-default";
+      if (method === "PUT") {
+        const request = JSON.parse(String(init?.body)) as { config: AgentHarnessDefaultConfig };
+        sessionStorage.setItem(storageKey, JSON.stringify(request.config));
+      }
+      if (method === "DELETE") sessionStorage.setItem(storageKey, "null");
+      const saved = sessionStorage.getItem(storageKey);
+      if (saved) option.preference = JSON.parse(saved) ?? undefined;
+      if (window.location.hash === "#legacy") {
+        option.installations[0]!.permissionModes = ["auto"];
+        if (option.preference?.permissionMode === ANTIGRAVITY_FULL_PERMISSIONS_MODE.id) option.compatibleInstallations = 0;
+      }
+      return Response.json({ defaults: [option] });
+    }
     if (method !== "GET") {
       // `agent-save-fails` refuses a save the way an overloaded server does.
       if (mode === "agent-save-fails") {
@@ -531,6 +571,31 @@ const harnessDefaultsTransport: ApiTransport = {
     const body = mode === "agent-repair" && window.location.hash === "#repair"
       ? harnessDefaultsRepairedView
       : harnessDefaultsState;
+    if (mode === "agent-managed" || mode === "agent-managed-skew") {
+      const view = structuredClone(body);
+      const option = view.defaults[0];
+      const installation = option?.installations[0];
+      if (installation) {
+        const models = [
+          { id: "gpt-6.2-sol", displayName: "GPT-6.2 Sol", efforts: ["high"] },
+          { id: "gpt-6.1-sol", displayName: "GPT-6.1 Sol", efforts: ["high"] },
+        ];
+        installation.models.push(...models, ...managedModelChoices("codex-app-server", { models, modelSource: "live" }));
+        if (option && mode === "agent-managed-skew") {
+          const older = models.slice(1);
+          const machineNames = ["Laptop", "Design Workstation", "Mobile Testing Machine", "Backend Build Machine",
+            "Integration Test Workstation", "Remote Development Machine", "Release Validation Machine"];
+          option.installations.push(...machineNames.map((machineName, index) => ({
+            ...installation,
+            runnerId: `fixture-machine-${index}`,
+            machineName,
+            models: [...older, ...managedModelChoices("codex-app-server", { models: older, modelSource: "live" })],
+          })));
+          if (option.preference?.model === "wollipog:latest:sol") option.compatibleInstallations = option.installations.length;
+        }
+      }
+      return Response.json(view);
+    }
     return new Response(JSON.stringify(body), {
       status: 200,
       headers: { "content-type": "application/json" },
@@ -569,7 +634,7 @@ function Harness() {
   const askedFor = params.get("topology") as Topology | null;
   const topology: Topology = askedFor && TOPOLOGIES.includes(askedFor) ? askedFor : "full";
   const requestedSection = params.get("section") as SettingsSection | null;
-  const showAgentDefaults = ["agent", "agent-missing", "agent-repair", "agent-loading", "agent-empty", "agent-save-fails"]
+  const showAgentDefaults = ["agent", "agent-missing", "agent-repair", "agent-loading", "agent-empty", "agent-save-fails", "agent-managed", "agent-managed-skew", "agent-antigravity"]
     .includes(params.get("defaults") ?? "");
   // #1646's and #3028's desktop update states; absent, the About panel renders as it does in a browser.
   const requestedUpdates = params.get("updates");
@@ -650,7 +715,6 @@ function Harness() {
    */
   const [scheme, setScheme] = React.useState<ColorScheme>("wollipog");
   const [previewScheme, setPreviewScheme] = React.useState<ColorScheme | null>(null);
-  const [experimentFlags, setExperimentFlags] = React.useState(DEFAULT_EXPERIMENT_FLAGS);
   const [tailnetRetry, setTailnetRetry] = React.useState<TailnetRetryPhase>("failed");
   React.useEffect(() => {
     window.settleTailnetWrite = (saved) => setTailnetRetry(saved ? "saved" : "failed");
@@ -752,6 +816,11 @@ function Harness() {
                   <ApiProvider client={harnessDefaultsApi}><OrchestratorSettingsPanel /><DecisionModelPanel /></ApiProvider>
                 </FeedbackProvider>
               ),
+              assistant: <FeedbackProvider><ApiProvider client={harnessDefaultsApi}>
+                <AssistantThreadDefaultsPanel />
+                <AssistantDelegationPanel />
+                <AssistantConnectionsGroup onNavigate={navigate} />
+              </ApiProvider></FeedbackProvider>,
               network: (
                 <ApiProvider client={harnessDefaultsApi}><NetworkPanel
                   tailnet={tailnetState === "write-retry" ? {
@@ -777,16 +846,8 @@ function Harness() {
               ),
               storage: (
                 <FeedbackProvider>
-                  <ApiProvider client={harnessDefaultsApi}><ArchivedHistoryRetentionPanel /><WorkflowEventRetentionPanel /></ApiProvider>
+                  <ApiProvider client={harnessDefaultsApi}><ArchivedHistoryRetentionPanel /></ApiProvider>
                 </FeedbackProvider>
-              ),
-              // The production panel with injected state, like Notifications above. Storage is
-              // deliberately not touched.
-              experimental: (
-                <ExperimentalPanel
-                  flags={experimentFlags}
-                  onToggle={(id, enabled) => setExperimentFlags((current) => ({ ...current, [id]: enabled }))}
-                />
               ),
               about: <ApiProvider client={harnessDefaultsApi}><AboutPanel update={update} /></ApiProvider>,
             }}

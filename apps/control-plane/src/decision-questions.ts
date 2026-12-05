@@ -47,6 +47,8 @@ export interface DecisionQuestionTemplate {
   /** Ask once per caller-supplied parameter (such as each constraint the owner stated), quoted as
    * data. Zero parameters ask nothing; instances are `<questionId>__<n>`. */
   parameterized?: boolean;
+  /** May be omitted by the server when it can settle this question without the model. */
+  omittable?: boolean;
 }
 
 /** A kind's typed questions and its fixed derivation rule. */
@@ -64,6 +66,8 @@ export interface DecisionQuestionInputs {
   subjects?: Readonly<Record<string, readonly DecisionQuestionItemView[]>>;
   /** Each parameterized question's parameters, by template id. */
   parameters?: Readonly<Record<string, readonly string[]>>;
+  /** Questions already settled by the server. */
+  omit?: readonly string[];
 }
 
 /** One question as asked in one occurrence. */
@@ -135,8 +139,15 @@ export function decisionAnswerType(answer: DecisionQuestionAnswer): DecisionAnsw
 export function instantiateQuestions(typed: TypedDecisionDefinition, inputs: DecisionQuestionInputs): DecisionQuestionInstance[] {
   const subjects = inputs.subjects ?? {};
   const parameters = inputs.parameters ?? {};
-  const usedSubjects = new Set(typed.questions.flatMap((question) => question.subject ? [question.subject] : []));
-  const parameterized = new Set(typed.questions.flatMap((question) => question.parameterized ? [question.questionId] : []));
+  const omitted = new Set(inputs.omit);
+  for (const name of omitted) {
+    if (!typed.questions.some((question) => question.questionId === name && question.omittable)) {
+      throw new DecisionQuestionError(`the question ${name} cannot be omitted`);
+    }
+  }
+  const questions = typed.questions.filter((question) => !omitted.has(question.questionId));
+  const usedSubjects = new Set(questions.flatMap((question) => question.subject ? [question.subject] : []));
+  const parameterized = new Set(questions.flatMap((question) => question.parameterized ? [question.questionId] : []));
   for (const name of Object.keys(subjects)) {
     if (!usedSubjects.has(name)) throw new DecisionQuestionError(`no question asks about the subject ${name}`);
   }
@@ -160,7 +171,7 @@ export function instantiateQuestions(typed: TypedDecisionDefinition, inputs: Dec
     }));
   }
   const instances: DecisionQuestionInstance[] = [];
-  for (const question of typed.questions) {
+  for (const question of questions) {
     const items = question.subject ? checkedItems.get(question.subject)! : undefined;
     const base = { templateId: question.questionId, text: question.text, answer: question.answer,
       ...(items ? { subject: question.subject!, items } : {}) };

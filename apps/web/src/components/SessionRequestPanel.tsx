@@ -9,6 +9,7 @@ import {
   type MouseEvent,
 } from "react";
 import {
+  isCampaignHandoffQuestion,
   presentOwnerQuestionRequest,
   isOwnerQuestionRequest,
   isChildQuestionSnapshot,
@@ -82,6 +83,7 @@ function itemKey(sessionId: string, occurrenceId: string): string {
 }
 
 export function requestTypeLabel(request: PendingApproval): string {
+  if (isCampaignHandoffQuestion(request.workflowDecision)) return "Status Update";
   if (request.kind === "question" || isOwnerQuestionRequest(request)) return "Question";
   if (request.kind === "authentication") return "Authentication";
   if (request.kind === "workflow_decision") {
@@ -93,6 +95,7 @@ export function requestTypeLabel(request: PendingApproval): string {
     if (category === "automation_creation") return "Create Automation";
     if (category === "location_switch") return "Location Switch";
     if (category === "campaign_repository_addition") return "Add Repository";
+    if (category === "campaign_recovery") return "Campaign Recovery";
     if (category === "campaign_issue_scope") return "Campaign Issue Scope";
     if (category === "campaign_follow_up_admission") return "Follow-Up Approval";
     if (category === "follow_up_issue_publication") return "Issue Publication";

@@ -247,7 +247,6 @@ const session = {
   title: "Refactor Billing Webhooks",
   status: "input_required",
   column: "input_required",
-  runId: null,
   useWorktree: false,
   worktreePath: null,
   archived: false,
@@ -283,13 +282,11 @@ const events: SessionEvent[] = [
 
 const snapshotMessage: ControlPlaneToUi = {
   type: "snapshot",
-  capabilities: { sessionSubscriptions: false, boundedDelivery: false, paginatedSessionHistory: false, projects: true },
+  capabilities: { sessionSubscriptionsV2: false, boundedDelivery: false, paginatedSessionHistory: false, projects: true },
   runners: [runner],
   boxes: [],
   projects: [],
   sessions: [session],
-  runs: [],
-  pods: [],
 };
 
 let socket: FixtureSocket | null = null;

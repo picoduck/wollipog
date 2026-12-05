@@ -10,7 +10,7 @@ import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { cgroupDelegationDirectory, currentCgroupDirectory, LinuxCgroupBoundary, prepareLinuxCgroupLaunch, providerContainmentEmpty, providerContainmentIdentity, providerContainmentStatus, spawnProviderHelper, systemdUserDelegationReply, type LinuxCgroupBoundaryIo } from "./linux-cgroup.js";
+import { cgroupDelegationDirectory, currentCgroupDirectory, LinuxCgroupBoundary, prepareLinuxCgroupLaunch, providerContainmentEmpty, providerContainmentIdentity, providerContainmentStatus, spawnWithLinuxCgroup, systemdUserDelegationReply, type LinuxCgroupBoundaryIo } from "./linux-cgroup.js";
 import { linuxCgroupHelper, stageLinuxCgroupHelper } from "./linux-cgroup-helper.js";
 import { PosixProcessBoundary, terminatePosixProcessBoundaries } from "./posix-process-tree.js";
 import { provenProcessTreeExit, ProviderProcessLedger, spawnAgent, waitForPendingKills } from "./spawn.js";
@@ -35,7 +35,7 @@ function controlledBoundary() {
   const pipe = new PassThrough();
   const child = Object.assign(new EventEmitter(), { stdio: [null, null, null, null, pipe], pid: 100 }) as unknown as ChildProcess;
   boundary.bind(child);
-  return { boundary, state, pipe };
+  return { boundary, state, pipe, child };
 }
 
 test("cgroup mount resolution uses the current delegation and decodes mount paths", () => {
@@ -88,6 +88,11 @@ test("an empty cgroup before admission is never an early-release proof", async (
 
 test("early release and shutdown use the same kernel proof without a process scan", async () => {
   const { boundary: kernel, state, pipe } = controlledBoundary();
+  let released = 0;
+  kernel.onReleased(() => {
+    assert.equal(state.removed, 0, "journal release precedes removal of its kernel proof");
+    released++;
+  });
   pipe.end("1");
   const owner = {};
   const boundary = new PosixProcessBoundary(100, owner, "marker", {
@@ -96,11 +101,44 @@ test("early release and shutdown use the same kernel proof without a process sca
   assert.equal(boundary.proofStandard, "linux-cgroup-v2");
   assert.strictEqual(boundary.containmentIdentity, identity);
   assert.equal(await boundary.releaseIfEmpty(), false);
+  assert.equal(released, 0, "a populated boundary retains its ownership journal");
   assert.deepEqual(await Promise.all(terminatePosixProcessBoundaries(owner)), [true]);
   assert.equal(state.kills, 1);
   assert.equal(state.closed, 1);
   assert.equal(await boundary.terminate(), true);
+  assert.equal(released, 1, "whole-boundary proof releases ownership exactly once");
   assert.equal(terminatePosixProcessBoundaries(owner).length, 0);
+});
+
+test("a failed journal unlink retains the empty kernel boundary until retry succeeds", async () => {
+  const { boundary, state, pipe } = controlledBoundary();
+  state.populated = false;
+  pipe.end("1");
+  let writable = false;
+  boundary.onReleased(() => writable);
+  assert.equal(await boundary.releaseIfEmpty(), false);
+  assert.equal(state.removed, 0);
+  assert.equal(state.closed, 0);
+  writable = true;
+  assert.equal(await boundary.releaseIfEmpty(), true);
+  assert.equal(state.removed, 1);
+});
+
+test("failed admission releases ownership only after launcher close and recursive emptiness", async () => {
+  const { boundary, state, pipe, child } = controlledBoundary();
+  let released = false;
+  boundary.onReleased(() => { released = true; });
+  pipe.end();
+  state.populated = false;
+  assert.equal(await boundary.releaseIfEmpty(), false, "an unjoined live launcher could still enter");
+  assert.equal(released, false);
+  state.populated = true;
+  child.emit("close");
+  assert.equal(await boundary.releaseIfEmpty(), false, "a closed launcher does not excuse survivors");
+  assert.equal(released, false);
+  state.populated = false;
+  assert.equal(await boundary.releaseIfEmpty(), true);
+  assert.equal(released, true);
 });
 
 for (const failure of ["unreadable", "killFails", "stuck"] as const) {
@@ -211,6 +249,14 @@ test("native launcher refuses a non-cgroup descriptor before executing provider 
   assert.equal(result.status, 125);
   assert.equal(result.stdout, "");
   assert.match(result.stderr, /provider was not executed/u);
+});
+
+test("startup tree retirement refuses a non-cgroup descriptor without signal authority", { skip: process.platform !== "linux" }, () => {
+  const result = spawnSync(linuxCgroupHelper(), ["--retire-boundary"], {
+    encoding: "utf8", timeout: 10_000, stdio: ["ignore", "pipe", "pipe"],
+  });
+  assert.equal(result.status, 125);
+  assert.equal(result.stdout, "");
 });
 
 test("a removed temporary helper is safely restaged; an unexecutable root can fall back to data", { skip: process.platform !== "linux" }, (t) => {
@@ -488,21 +534,25 @@ for (const mode of ["detached-controller", "user-owned-shell"] as const) {
     const compiled = spawnSync("/usr/bin/cc", ["-std=c11", "-Wall", "-Wextra", "-Werror", source, "-o", helper], { encoding: "utf8", timeout: 30_000 });
     assert.equal(compiled.status, 0, compiled.stderr);
     let pid: number | undefined;
+    let containment: LinuxCgroupBoundary | undefined;
     t.after(async () => {
       if (pid) { try { process.kill(pid, "SIGKILL"); } catch { /* exited */ } }
       await waitUntil(() => providerContainmentEmpty());
+      if (containment) assert.equal(await containment.releaseIfEmpty(), true);
       rmSync(directory, { recursive: true, force: true });
     });
-    const child = mode === "detached-controller"
-      ? spawnProviderHelper(helper, ["nondumpable", pidfile], { cwd: directory, detached: true, env: {} }, ["ignore", "ignore", "ignore"])
-      : spawnAgent({ command: helper, args: ["nondumpable", pidfile], cwd: directory, trackDescendants: false });
+    const launch = mode === "detached-controller"
+      ? spawnWithLinuxCgroup(helper, ["nondumpable", pidfile], { cwd: directory, detached: true, env: {} })
+      : { child: spawnAgent({ command: helper, args: ["nondumpable", pidfile], cwd: directory, trackDescendants: false }) };
+    const { child } = launch;
+    containment = "containment" in launch ? launch.containment : undefined;
     await new Promise<void>((resolve, reject) => { child.once("close", () => resolve()); child.once("error", reject); });
     await waitUntil(() => { try { return readFileSync(pidfile, "utf8").length > 0; } catch { return false; } });
     pid = Number(readFileSync(pidfile, "utf8"));
     assert.equal(alive(pid), true);
     const identity = providerContainmentIdentity()!;
     const member = readFileSync(`/proc/${pid}/cgroup`, "utf8").includes(`/${identity.cgroupPath}/`);
-    assert.equal(member, mode === "detached-controller", "review provider controllers are contained; ordinary user daemons are outside provider ownership");
+    assert.equal(member, mode === "detached-controller", "detached provider processes are contained; ordinary user daemons are outside provider ownership");
     assert.equal(providerContainmentEmpty(), mode === "user-owned-shell", "only provider-HOME users participate in shutdown's boundary proof");
     await new Promise((resolve) => setTimeout(resolve, 2_300));
     assert.equal(alive(pid), true, "root close must not turn a user-owned/detached lifetime into killing cleanup");

@@ -23,6 +23,7 @@ import { FeedbackProvider } from "./FeedbackProvider.js";
 import { assertNoDomNode } from "../dom-test-assertions.js";
 import { installDomTestCleanup } from "../dom-test-cleanup.js";
 import { withScopedClockOverrides } from "./test-clock-overrides.js";
+import { PROVIDER_ACCOUNT_PREVIEW_REFRESH_MS } from "./ProviderAccountSelection.js";
 
 /**
  * What the empty-state actions actually DO.
@@ -125,8 +126,8 @@ const navigation: ViewNavigation = { current: () => ({ name: "inbox" }), push() 
 function snapshot(overrides: Partial<UiSnapshotMessage> = {}): UiSnapshotMessage {
   return {
     type: "snapshot",
-    capabilities: { sessionSubscriptions: false, boundedDelivery: false, paginatedSessionHistory: false, projects: true },
-    runners: [runner], boxes: [], projects: [], sessions: [], runs: [], pods: [],
+    capabilities: { sessionSubscriptionsV2: false, boundedDelivery: false, paginatedSessionHistory: false, projects: true },
+    runners: [runner], boxes: [], projects: [], sessions: [],
     ...overrides,
   };
 }
@@ -237,7 +238,6 @@ test("the empty state's New Automation creates, even after an edit was cancelled
     automations: async () => ({ automations: items }),
     automation: automationRead(() => items),
     automationTriggers: async () => ({ triggers: [] }),
-    workflowDefinitions: async () => [],
     createAutomation: async (spec: AutomationSpec) => { created.push(structuredClone(spec)); return {} as never; },
     updateAutomation: async (id: string) => { updated.push(id); return {} as never; },
     deleteAutomation: async (id: string) => { items = items.filter((item) => item.automationId !== id); return {} as never; },
@@ -288,7 +288,6 @@ test("an edit route for a deleted automation offers nothing to save", async () =
     automations: async () => ({ automations: [] }),
     automation: async () => { throw new ApiError("automation not found", 404); },
     automationTriggers: async () => ({ triggers: [] }),
-    workflowDefinitions: async () => [],
     updateAutomation: async (id: string) => { updated.push(id); return {} as never; },
   } as unknown as Partial<ApiClient>, <AutomationsRoute />, undefined, {
     ...automationsNavigation,
@@ -387,12 +386,20 @@ test("serialized polling lists a newly discovered automation that Edit can then 
   // polling the list can no longer discard an unsaved draft; Edit opens the newer automation's.
   const held: Array<() => void> = [];
   const polls = new Map<number, () => void>();
+  // The editor's expected-account preview refreshes on its own interval (#4512); it isn't list or
+  // page polling, so it is kept apart.
+  const previews = new Set<number>();
   let nextTimerId = 1;
   let calls = 0;
   let items = [automation("automation-1", "Nightly")];
   await withScopedClockOverrides(domWindow, {
-    setInterval: (poll: () => void) => { const id = nextTimerId++; polls.set(id, poll); return id; },
-    clearInterval: (id: number) => { polls.delete(id); },
+    setInterval: (poll: () => void, ms?: number) => {
+      const id = nextTimerId++;
+      if (ms === PROVIDER_ACCOUNT_PREVIEW_REFRESH_MS) previews.add(id);
+      else polls.set(id, poll);
+      return id;
+    },
+    clearInterval: (id: number) => { polls.delete(id); previews.delete(id); },
   }, async () => {
     const { container, socket, unmount } = await mount({
       automations: async () => {
@@ -404,7 +411,6 @@ test("serialized polling lists a newly discovered automation that Edit can then 
       },
       automation: automationRead(() => items),
       automationTriggers: async () => ({ triggers: [] }),
-      workflowDefinitions: async () => [],
       outboundEventSubscriptions: async () => [],
     } as unknown as Partial<ApiClient>, <AutomationsRoute />, undefined, automationsNavigation);
     await act(async () => { socket.push(snapshot()); });
@@ -433,43 +439,6 @@ test("serialized polling lists a newly discovered automation that Edit can then 
   });
 });
 
-test("a workflow-definition failure cannot keep a deleted automation on screen", async () => {
-  // The list and the workflow definitions used to share a `Promise.all`, so a rejected workflow
-  // fetch discarded a successful list. The deleted automation stayed, the editor stayed open on it,
-  // and Save sent `updateAutomation` for an ID the control plane no longer had.
-  // The automation page reads the workflows for a workflow action, independently of the automation
-  // itself (#2968): deleting it still leaves its page for the list, and the list drops it.
-  const workflowAutomation = automation("automation-1", "Nightly");
-  workflowAutomation.action = { kind: "workflow_run", request: {
-    runnerId: "runner-1", workspaceId: "workspace-1", workflowId: "graph-1", task: "go",
-  } };
-  let items = [workflowAutomation];
-  const updated: string[] = [];
-  const { container, socket, unmount } = await mount({
-    automations: async () => ({ automations: items }),
-    automation: automationRead(() => items),
-    automationTriggers: async () => ({ triggers: [] }),
-    workflowDefinitions: async () => { throw new Error("workflow service is down"); },
-    updateAutomation: async (id: string) => { updated.push(id); return {} as never; },
-    deleteAutomation: async (id: string) => {
-      items = items.filter((item) => item.automationId !== id);
-      return {} as never;
-    },
-  } as unknown as Partial<ApiClient>, <AutomationsRoute />, undefined, automationsNavigation);
-  await act(async () => { socket.push(snapshot()); });
-
-  await settleReads();
-  await openAutomation(container, "Nightly");
-  assert.match(container.textContent ?? "", /workflow service is down/, "the failed read is the page's notice");
-  await deleteFromPage(container);
-
-  assertNoDomNode(container.querySelector(".automation-detail"),
-    "an unrelated service being down must not keep a deleted automation's page open");
-  assertNoDomNode(container.querySelector(".automation-row"), "and the list no longer holds it");
-  assert.deepEqual(updated, []);
-  await unmount();
-});
-
 test("deleting an automation from its page leaves the others alone", async () => {
   // With one automation, an implementation that closed whenever the list became EMPTY would pass
   // the earlier test while being wrong. Two automations tell them apart.
@@ -478,7 +447,6 @@ test("deleting an automation from its page leaves the others alone", async () =>
     automations: async () => ({ automations: items }),
     automation: automationRead(() => items),
     automationTriggers: async () => ({ triggers: [] }),
-    workflowDefinitions: async () => [],
     deleteAutomation: async (id: string) => {
       items = items.filter((item) => item.automationId !== id);
       return {} as never;

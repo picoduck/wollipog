@@ -1,7 +1,9 @@
 import { ORCHESTRATOR_REVIEW_POLICY_KEYS, type OrchestratorBehaviorDefaults, type ReviewSettingsView } from "@wollipog/protocol";
 import type { ReactNode } from "react";
 import { SelectRow } from "./ui/SettingsRows.js";
+import { AgentIcon } from "./AgentIcon.js";
 import { titleCaseLabel } from "../format.js";
+import { modelOptionLabel } from "../agent-presentation.js";
 
 const AUTO = "__automatic__";
 const automatic = [{ value: AUTO, label: "Automatic" }];
@@ -16,9 +18,17 @@ export function OrchestratorReviewFields({ value, reviewers, problem, onChange, 
   badge?: (key: typeof ORCHESTRATOR_REVIEW_POLICY_KEYS[number]) => ReactNode;
 }) {
   const candidates = reviewers.filter(r => !value.reviewHarness || r.harness === value.reviewHarness);
-  const harnesses = [...new Map(reviewers.map(r => [r.harness, { value: r.harness, label: r.name }])).values()];
+  const harnesses = [...new Map(reviewers.map(r => [r.harness, {
+    value: r.harness,
+    label: r.name,
+    swatch: <AgentIcon driver={r.harness} agentName={r.name} size={14} />,
+  }])).values()];
   if (value.reviewHarness && !harnesses.some(h => h.value === value.reviewHarness)) {
-    harnesses.push({ value: value.reviewHarness, label: `${value.reviewHarness === "codex" ? "Codex" : "Claude Code"} (Unavailable)` });
+    harnesses.push({
+      value: value.reviewHarness,
+      label: `${value.reviewHarness === "codex" ? "Codex" : "Claude Code"} (Unavailable)`,
+      swatch: <AgentIcon driver={value.reviewHarness} size={14} />,
+    });
   }
   const models = new Map(candidates.flatMap(r => r.capabilities.models.filter(m => !m.hidden && m.id !== "default").map(m => [m.id, m])));
   const efforts = [...new Set(candidates.flatMap(r => {
@@ -29,9 +39,9 @@ export function OrchestratorReviewFields({ value, reviewers, problem, onChange, 
     <SelectRow title="Review Harness" value={value.reviewHarness ?? AUTO} options={[...automatic, ...harnesses]} badge={badge?.("reviewHarness")}
       description="Automatic follows Reviews settings for each child's harness and project at launch." error={problem}
       onChange={harness => onChange({ reviewHarness: harness === AUTO ? null : harness as "codex" | "claude-code", reviewModel: null, reviewEffort: null })} />
-    <SelectRow title="Review Model" value={value.reviewModel ?? AUTO} badge={badge?.("reviewModel")}
-      options={[...automatic, ...[...models.values()].map(m => ({ value: m.id, label: m.displayName ?? m.id })),
-        ...(value.reviewModel && !models.has(value.reviewModel) ? [{ value: value.reviewModel, label: `${value.reviewModel} (Unavailable)` }] : [])]}
+    <SelectRow modelPicker={{ mode: "launch", driver: value.reviewHarness ?? undefined }} title="Review Model" value={value.reviewModel ?? AUTO} badge={badge?.("reviewModel")}
+      options={[...automatic, ...[...models.values()].map(m => ({ value: m.id, label: modelOptionLabel(m, models.values()) })),
+        ...(value.reviewModel && !models.has(value.reviewModel) ? [{ value: value.reviewModel, label: `${value.reviewModel} (Unavailable)`, disabled: true }] : [])]}
       description="Automatic inherits the selected reviewer's saved model, then its discovered default. A missing fixed model refuses the review."
       onChange={model => onChange({ reviewModel: model === AUTO ? null : model, reviewEffort: null })} />
     <SelectRow title="Review Effort" value={value.reviewEffort ?? AUTO} badge={badge?.("reviewEffort")}

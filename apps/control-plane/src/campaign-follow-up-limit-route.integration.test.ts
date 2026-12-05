@@ -15,6 +15,7 @@ import { DEFAULT_ORCHESTRATOR_DEFAULTS, HUMAN_ONLY_PARENT_CONTROL_POLICY, PROTOC
   type CampaignControl, type RunnerMetadata, type SessionView, type WorkflowDecisionView } from "@wollipog/protocol";
 import { hashToken } from "./auth.js";
 import { campaignBoundaryCurrent } from "./campaign-authority.js";
+import { CampaignRecoveryService } from "./campaign-recovery.js";
 import { ControlPlaneDb } from "./db.js";
 import { normalizeWorkflowDecisionSnapshot } from "./sessions.js";
 import { resolveOrchestratorCampaignPolicy } from "./orchestrator-settings.js";
@@ -190,6 +191,17 @@ test("past the threshold a follow-up is a Human decision the Orchestrator cannot
     const root = read(cp.database, (db) => db.getSession(ROOT)!);
     assert.ok(pendingRequests(root.pendingApproval).some((request) => request.occurrenceId === first), "it is a Pending Decision card on the root");
     assert.deepEqual(root.orchestratorCampaign?.budget?.followUpApprovals, { pending: [{ occurrenceId: first, title: "Follow-up follow-up-2" }], approved: 0 });
+    const recovery = read(cp.database, (db) => {
+      new CampaignRecoveryService(db, () => {}, { info() {} }).synchronize(db.getSession(ROOT)!, Date.now());
+      return db.campaignRecovery.projection(ROOT);
+    });
+    const waiting = recovery.records.find((record) => record.reason === "follow_up_limit");
+    assert.ok(waiting, "a real admission card produces limit-specific recovery");
+    assert.equal(waiting.state, "waiting_human");
+    assert.equal(waiting.requiredInput, "answer_existing_request");
+    assert.match(waiting.explanation, /follow-up limit you set/);
+    assert.ok(recovery.records.every((record) => !record.explanation.includes("Human Required rule")),
+      "an empty Human Required list never invents that rule");
 
     const again = await planFollowUp(cp, "follow-up-2");
     assert.equal(again.status, 409);
@@ -326,6 +338,163 @@ test("accepting a recommendation past the threshold asks the person about that r
     assert.equal(decision(cp.database, requested).status, "consumed");
     assert.equal(read(cp.database, (db) => db.campaignIssueLimit(ROOT, 3)), 4,
       "the admitted follow-up's issue is not refused by a Maximum Issues derived from the follow-ups it exceeded");
+  });
+
+test("raising the limit preserves exact approved admissions, retires pending cards, and consumes the original approval on acceptance (#4537)",
+  { timeout: 90_000 }, async (t) => {
+    const cp = await startControlPlane(t);
+    assert.equal((await planFollowUp(cp, "first")).status, 200);
+    const approved = occurrence(String((await planFollowUp(cp, "approved", "Approved Identity")).json.error));
+    const pending = occurrence(String((await planFollowUp(cp, "pending")).json.error));
+    assert.equal((await cp.human(`/api/sessions/${ROOT}/approve`, { requestId: approved, optionId: "approve" })).status, 200);
+    const before = decision(cp.database, approved);
+    const raised = await cp.human(`/api/sessions/${ROOT}/orchestrator-campaign/follow-up-limit`, { acceptedFollowUps: 3, expectedRevision: 2 });
+    assert.equal(raised.status, 200, raised.text);
+    const after = decision(cp.database, approved);
+    assert.equal(after.status, "approved");
+    assert.equal(after.policyRevision, 3);
+    assert.equal(after.resourceDigest, before.resourceDigest);
+    assert.deepEqual(after.resourceSnapshot, before.resourceSnapshot);
+    assert.equal(after.resolvedAt, before.resolvedAt);
+    assert.equal(decision(cp.database, pending).status, "revoked");
+    // A second numeric increase carries the same approval forward again without hiding an extra
+    // issue slot behind the 100-issue ceiling used by No Limit.
+    assert.equal((await cp.human(`/api/sessions/${ROOT}/orchestrator-campaign/follow-up-limit`, { acceptedFollowUps: 4, expectedRevision: 3 })).status, 200);
+    assert.equal(decision(cp.database, approved).status, "approved");
+    assert.equal(decision(cp.database, approved).policyRevision, 4);
+    assert.equal((await planFollowUp(cp, "approved", "Approved Identity")).status, 200);
+    assert.equal(decision(cp.database, approved).status, "consumed");
+    assert.equal(read(cp.database, (db) => db.campaignIssueLimit(ROOT, 6)), 6,
+      "the raised boundary already funds this slot; consuming its identity approval adds none");
+    assert.equal(read(cp.database, (db) => db.campaignBudgets.view(ROOT)!.acceptedFollowUps), 2);
+    assert.equal((await planFollowUp(cp, "approved", "Changed Identity")).status, 409,
+      "an automatic acceptance still binds the exact approval; a retitle needs its own approval");
+    assert.equal(decision(cp.database, approved).status, "consumed", "identity change cannot consume it twice");
+    const change = occurrence(String((await planFollowUp(cp, "approved", "Changed Identity")).json.error));
+    assert.equal((await cp.human(`/api/sessions/${ROOT}/approve`, { requestId: change, optionId: "approve" })).status, 200);
+    assert.equal((await planFollowUp(cp, "approved", "Changed Identity")).status, 200);
+    assert.equal(read(cp.database, (db) => db.campaignIssueLimit(ROOT, 6)), 6,
+      "replacing the identity binding does not lose the original slot's funding record");
+  });
+
+test("clearing the limit preserves approvals and mixed acceptances count only slots actually admitted past the threshold (#4537)",
+  { timeout: 90_000 }, async (t) => {
+    const cp = await startControlPlane(t);
+    assert.equal((await planFollowUp(cp, "first")).status, 200);
+    const a = occurrence(String((await planFollowUp(cp, "a")).json.error));
+    const b = occurrence(String((await planFollowUp(cp, "b")).json.error));
+    for (const requestId of [a, b]) {
+      assert.equal((await cp.human(`/api/sessions/${ROOT}/approve`, { requestId, optionId: "approve" })).status, 200);
+    }
+    assert.equal((await cp.human(`/api/sessions/${ROOT}/orchestrator-campaign/follow-up-limit`, { acceptedFollowUps: 2, expectedRevision: 2 })).status, 200);
+    assert.equal(decision(cp.database, a).status, "approved");
+    assert.equal(decision(cp.database, b).status, "approved");
+    assert.equal((await planFollowUp(cp, "a")).status, 200);
+    assert.equal(read(cp.database, (db) => db.campaignIssueLimit(ROOT, 4)), 4);
+    assert.equal((await planFollowUp(cp, "b")).status, 200);
+    assert.equal(read(cp.database, (db) => db.campaignIssueLimit(ROOT, 4)), 5,
+      "B really needed its exact approval past the raised threshold, so it grants one slot");
+    const c = occurrence(String((await planFollowUp(cp, "c")).json.error));
+    assert.equal((await cp.human(`/api/sessions/${ROOT}/approve`, { requestId: c, optionId: "approve" })).status, 200);
+    assert.equal((await cp.human(`/api/sessions/${ROOT}/orchestrator-campaign/follow-up-limit`, { acceptedFollowUps: null, expectedRevision: 3 })).status, 200);
+    assert.equal(decision(cp.database, c).status, "approved");
+    assert.equal((await planFollowUp(cp, "c")).status, 200);
+    assert.equal(decision(cp.database, c).status, "consumed");
+    assert.equal(read(cp.database, (db) => db.campaignFollowUpApprovals(ROOT).approved), 1,
+      "No Limit acceptance adds no further slot to the historical over-threshold approval");
+  });
+
+test("an approved admission beyond the new threshold still revokes on a raise (#4537)",
+  { timeout: 90_000 }, async (t) => {
+    const cp = await startControlPlane(t);
+    assert.equal((await planFollowUp(cp, "first")).status, 200);
+    for (const key of ["second", "third"]) {
+      const admission = occurrence(String((await planFollowUp(cp, key)).json.error));
+      assert.equal((await cp.human(`/api/sessions/${ROOT}/approve`, { requestId: admission, optionId: "approve" })).status, 200);
+      assert.equal((await planFollowUp(cp, key)).status, 200);
+    }
+    const approved = occurrence(String((await planFollowUp(cp, "fourth")).json.error));
+    assert.equal((await cp.human(`/api/sessions/${ROOT}/approve`, { requestId: approved, optionId: "approve" })).status, 200);
+    assert.equal((await cp.human(`/api/sessions/${ROOT}/orchestrator-campaign/follow-up-limit`, { acceptedFollowUps: 2, expectedRevision: 2 })).status, 200);
+    assert.equal(decision(cp.database, approved).status, "revoked");
+    assert.equal((await planFollowUp(cp, "fourth")).status, 409);
+  });
+
+test("preservation checks the current count after another concurrently approved follow-up is accepted (#4537)",
+  { timeout: 90_000 }, async (t) => {
+    const cp = await startControlPlane(t);
+    assert.equal((await planFollowUp(cp, "first")).status, 200);
+    const a = occurrence(String((await planFollowUp(cp, "a")).json.error));
+    const b = occurrence(String((await planFollowUp(cp, "b")).json.error));
+    for (const requestId of [a, b]) {
+      assert.equal((await cp.human(`/api/sessions/${ROOT}/approve`, { requestId, optionId: "approve" })).status, 200);
+    }
+    assert.equal((await planFollowUp(cp, "a")).status, 200);
+    assert.equal((await cp.human(`/api/sessions/${ROOT}/orchestrator-campaign/follow-up-limit`, { acceptedFollowUps: 2, expectedRevision: 2 })).status, 200);
+    assert.equal(decision(cp.database, b).status, "revoked", "B's third slot does not fit the new threshold of two");
+  });
+
+test("a decrease revokes approved and pending follow-up admissions (#4537)",
+  { timeout: 90_000 }, async (t) => {
+    const cp = await startControlPlane(t);
+    assert.equal((await planFollowUp(cp, "first")).status, 200);
+    const approved = occurrence(String((await planFollowUp(cp, "approved")).json.error));
+    const pending = occurrence(String((await planFollowUp(cp, "pending")).json.error));
+    assert.equal((await cp.human(`/api/sessions/${ROOT}/approve`, { requestId: approved, optionId: "approve" })).status, 200);
+    const lowered = await cp.human(`/api/sessions/${ROOT}/orchestrator-campaign/follow-up-limit`, { acceptedFollowUps: 0, expectedRevision: 2 });
+    assert.equal(lowered.status, 200, lowered.text);
+    assert.equal(decision(cp.database, approved).status, "revoked");
+    assert.equal(decision(cp.database, pending).status, "revoked");
+    assert.equal((await planFollowUp(cp, "approved")).status, 409);
+  });
+
+test("linking only the issue from a consumed forge-verified publication retains the admitted follow-up identity (#4537)",
+  { timeout: 90_000 }, async (t) => {
+    const cp = await startControlPlane(t);
+    assert.equal((await planFollowUp(cp, "first")).status, 200);
+    const recommendation = read(cp.database, (db) => db.recordCampaignFollowUp({ campaignSessionId: ROOT, originSessionId: ROOT,
+      repository: REPOSITORY, title: "Retry Publication", followUpsMode: "execute_approved", now: Date.now() }));
+    const adjudicate = (number?: number) => cp.orchestrator(`/api/sessions/${ROOT}/orchestrator-campaign/recommendations/${recommendation.id}/adjudicate`,
+      { disposition: "accepted", reason: "Verified publication", publicationRequired: true,
+        ...(number === undefined ? {} : { resultingIssue: { repository: REPOSITORY, number } }) });
+    const admitted = occurrence(String((await adjudicate()).json.error));
+    assert.equal((await cp.human(`/api/sessions/${ROOT}/approve`, { requestId: admitted, optionId: "approve" })).status, 200);
+    assert.equal((await adjudicate()).status, 200);
+    const publicationId = `workflow_${"7".repeat(32)}`;
+    const action = { kind: "issue_publication" as const, attempts: 1, outcome: "published" as const, publishedIssue: 77,
+      performedByRunnerId: RUNNER_ID, updatedAt: Date.now() };
+    // Trusted publication-executor boundary is separately exercised by campaign-issue-authority.
+    read(cp.database, (db) => {
+      assert.ok(db.createWorkflowDecision({ requestId: "verified-publication", occurrenceId: publicationId, sessionId: ROOT,
+        controllingSessionId: ROOT, category: "follow_up_issue_publication", resourceKey: publicationId, policyRevision: 2,
+        resourceDigest: "e".repeat(64), authority: "human", createdAt: Date.now(),
+        resourceSnapshot: { category: "follow_up_issue_publication", repository: REPOSITORY, recommendationId: recommendation.id,
+          sanitizedTitle: "Retry Publication", sanitizedBody: "Exact approved body", labels: [] } }));
+      assert.ok(db.resolveWorkflowDecision(publicationId, "human", "approved", Date.now()));
+      assert.ok(db.consumeWorkflowDecision(publicationId, Date.now()));
+      db.recordWorkflowDecisionForgeAction(publicationId, action);
+    });
+    const unproven = await adjudicate(77);
+    assert.equal(unproven.status, 409, "an old success without exact readback grants no exemption");
+    const obsolete = occurrence(String(unproven.json.error));
+    read(cp.database, (db) => db.recordWorkflowDecisionForgeAction(publicationId, { ...action, publicationVerified: true }));
+    const searched = await adjudicate(77);
+    assert.equal(searched.status, 409, "even matching readback cannot prove that this publication created the issue");
+    assert.equal(occurrence(String(searched.json.error)), obsolete, "no duplicate card for the same unproven identity");
+    assert.equal((await adjudicate(78)).status, 409, "another issue still needs an admission");
+    // Restore the original exact pending linkage request before the proof supersedes it.
+    const pending = occurrence(String((await adjudicate(77)).json.error));
+    assert.notEqual(pending, obsolete);
+    read(cp.database, (db) => db.recordWorkflowDecisionForgeAction(publicationId, { ...action, publicationVerified: true, publicationCreatedIssue: 77 }));
+    const linked = await adjudicate(77);
+    assert.equal(linked.status, 200, linked.text);
+    assert.equal(decision(cp.database, pending).status, "revoked", "exact obsolete linkage card is retired");
+    assert.equal(decision(cp.database, admitted).status, "consumed");
+    assert.equal((await adjudicate(77)).status, 200, "the persisted link survives a fresh DB read and is idempotent");
+    const item = (linked.json.workItem as { key: string });
+    assert.equal((await planFollowUp(cp, item.key, "Another Title", { repository: REPOSITORY, number: 77 })).status, 409);
+    assert.equal((await planFollowUp(cp, item.key, "Retry Publication", { repository: REPOSITORY, number: 99 })).status, 409);
+    assert.equal((await planFollowUp(cp, item.key, "Retry Publication", null)).status, 409, "unlinking also changes the now-bound identity");
   });
 
 test("a follow-up admitted past the threshold stays bound to the title and issue the person approved; changing either is a new decision",

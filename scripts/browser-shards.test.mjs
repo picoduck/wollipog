@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import test from "node:test";
-import { execFileSync } from "@wollipog/test-support/bounded-child-process";
+import { playwrightInventories } from "./playwright-inventory.mjs";
 import { browserFiles, browserProfile, browserShards, BROWSER_SHARD_COUNT } from "../playwright.shards.ts";
 import base from "../playwright.config.ts";
 import ci from "../playwright.ci.config.ts";
@@ -10,17 +10,20 @@ import productionConfig from "../playwright.production.config.ts";
 import webkitConfig from "../playwright.webkit.config.ts";
 import { REQUIRED } from "./main-rolling-validation.mjs";
 
+// Lazily discover once so tests that do not need Playwright remain cheap to select.
+let reports;
+function inventory(config) {
+  const configs = ["playwright.config.ts", "playwright.ci.config.ts",
+    "playwright.production.config.ts", "playwright.webkit.config.ts"];
+  if (!reports) {
+    const listed = playwrightInventories(configs);
+    reports = new Map(configs.map((name, index) => [name, listed[index]]));
+  }
+  return reports.get(config);
+}
+
 const read = (path) => readFileSync(new URL(path, import.meta.url), "utf8");
 const workflow = read("../.github/workflows/ci.yml");
-
-function inventory(config) {
-  return JSON.parse(execFileSync(process.execPath, ["node_modules/@playwright/test/cli.js", "test",
-    "--config", config, "--list", "--reporter=json"], {
-    cwd: new URL("../", import.meta.url), timeout: 30_000, maxBuffer: 32 * 1024 * 1024,
-    env: { ...process.env, CI: "", SYNTHETIC_ARTIFACT_FAILURE: "false", FORCE_COLOR: "0" },
-    stdio: ["ignore", "pipe", "pipe"],
-  }));
-}
 
 function identities(report) {
   const rows = [];

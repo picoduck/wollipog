@@ -1,28 +1,32 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
-import { CAMPAIGN_FORGE_OBSERVATION, CAMPAIGN_PUBLICATION_ADMISSION_MESSAGES, DEFAULT_ORCHESTRATOR_DEFAULTS, HUMAN_ONLY_PARENT_CONTROL_POLICY, PROTOCOL_VERSION,
+import { ANTIGRAVITY_AGENT_ID, CAMPAIGN_FORGE_OBSERVATION, CAMPAIGN_PUBLICATION_ADMISSION_MESSAGES, DEFAULT_ORCHESTRATOR_DEFAULTS, HUMAN_ONLY_PARENT_CONTROL_POLICY, PROTOCOL_VERSION,
   RUNNER_CAPABILITY_MIN_PROTOCOL, type CampaignControl, type CampaignPublicationAdmissionFailure, type RunnerMetadata, type WorkflowDecisionView,
   type CampaignWorkItemDetail, type IssueClosureDeliveryGap, type IssueClosureEpicMembers, ISSUE_CLOSURE_DELIVERY_FAILURE_MAX, issueClosureDeliveryFailure,
   issueClosureDeliveryGap, normalizeIssueClosureDeliveryGaps, normalizeIssueClosureEpicMembers } from "@wollipog/protocol";
 import { ControlPlaneDb, campaignRequestToken } from "./db.js";
-import { Hub } from "./hub.js";
+import { Hub, RunnerRequestNotSentError } from "./hub.js";
 import { SessionsService, canonicalPrMergeEnqueueCommand } from "./sessions.js";
 import { resolveOrchestratorCampaignPolicy } from "./orchestrator-settings.js";
 import { campaignBoundaryCurrent, evaluateCampaignAuthority } from "./campaign-authority.js";
-import { closureEvidence, closureDeliveryGaps, issueEvidenceDigest, publicationEvidence } from "./campaign-issue-authority.js";
+import { closureCampaignPullRequests, closureEvidence, closureDeliveryGaps, issueEvidenceDigest, followUpOriginEvidence, publicationEvidence } from "./campaign-issue-authority.js";
 import { CampaignRecoveryService, recoveryCoordinate } from "./campaign-recovery.js";
 import { CampaignForgeObserver } from "./campaign-forge-observations.js";
 import type { AgentPrincipal, HumanPrincipal } from "./identity.js";
 import { healthyDecisionRuntime } from "./credential-screen-test-fixture.js";
+import { issueClosureActiveChildrenMatch } from "./github-issue-closure.js";
 
 /** A related open pull request as the runner reports it, without a closing reference. */
 const openPullRequest = (number: number) => ({ number, title: "Work", url: `https://github.com/team/repo/pull/${number}`, headSha: "b".repeat(40) });
 /** Each gap's code and work item, without its derived action and summary. */
 const gapNames = (gaps: IssueClosureDeliveryGap[] | null | undefined) => gaps?.map((gap) => ({ code: gap.code, workItemId: gap.workItemId }));
 
-function harness(full = true, maximum = 5, issues = [100]) {
-  const db = ControlPlaneDb.open(":memory:");
+function harness(full = true, maximum = 5, issues = [100], databasePath = ":memory:") {
+  const db = ControlPlaneDb.open(databasePath);
   const principal: HumanPrincipal = { ...db.localIdentityContext(), kind: "human", actorId: db.localIdentityContext().userId };
   const metadata: RunnerMetadata = { runnerId: "r", hostname: "test", os: "linux", version: "test",
     workspaces: [{ id: "w", name: "Repo", path: "/repos/test" }], agents: [{ id: "codex", name: "Codex", command: "codex", args: [], env: {},
@@ -52,11 +56,13 @@ function harness(full = true, maximum = 5, issues = [100]) {
     }
     if (message.type === "github_issue_closure") {
       state.closureMessages.push(message);
+      if (message.operation === "execute" && message.prepare) return { type: "github_issue_closure_result", requestId, sessionId: message.sessionId, ok: true, prepared: true };
       if (message.operation !== "inspect") { state.executes++; return { type: "github_issue_closure_result", requestId, sessionId: message.sessionId, ok: true,
         result: { outcome: "uncertain", completedAt: Date.now() } }; }
       return { type: "github_issue_closure_result", requestId, sessionId: message.sessionId, ok: true, inspection: { repository: "team/repo", issue: message.issue,
         title: "Issue", url: `https://github.com/team/repo/issues/${message.issue}`, state: "OPEN", forgeDigest: "a".repeat(64),
         openPullRequests: state.openPR === false ? [] : [openPullRequest(state.openPR === true ? 10 : state.openPR)],
+        ...(message.campaignPullRequests === undefined ? {} : { campaignPullRequests: message.campaignPullRequests }),
         ...(message.deliveryPullRequests === undefined ? {} : { delivery: state.delivery }),
         // A member read is bound into the digest, as the runner binds it.
         ...(message.epicMembers && state.epicMembers ? { epicMembers: state.epicMembers, forgeDigest: "b".repeat(64) } : {}) } };
@@ -78,6 +84,304 @@ function harness(full = true, maximum = 5, issues = [100]) {
   const item = page.data.items[0]!;
   return { db, svc, hub, metadata, principal, state, approve, proposal, item, logs };
 }
+
+test("#4403 campaign PR identities include other work, and incomplete ledger reads fail conservatively", () => {
+  const h = harness();
+  try {
+    assert.deepEqual(closureCampaignPullRequests(h.db, h.db.getSession("root")!, "team/repo"), []);
+    assert.ok(h.svc.updateCampaignWorkItem("root", { workItemId: h.item.id,
+      stage: { stage: "in_review", pullRequests: [{ repository: "team/repo", number: 77 }] } }).ok);
+    assert.deepEqual(closureCampaignPullRequests(h.db, h.db.getSession("root")!, "team/repo"), [77]);
+    assert.ok(h.svc.updateCampaignWorkItem("root", { workItemId: h.item.id, stage: null }).ok);
+    assert.deepEqual(closureCampaignPullRequests(h.db, h.db.getSession("root")!, "team/repo"), [77], "clearing a stage retains campaign membership");
+    assert.deepEqual(closureCampaignPullRequests(h.db, h.db.getSession("root")!, "other/repo"), []);
+    h.db.campaignWorkLedger.detail = () => null;
+    assert.equal(closureCampaignPullRequests(h.db, h.db.getSession("root")!, "team/repo"), undefined);
+  } finally { h.db.close(); }
+});
+
+test("#4792 a failed ledger page read returns unknown campaign PRs despite known history", () => {
+  const h = harness();
+  try {
+    assert.ok(h.svc.updateCampaignWorkItem("root", { workItemId: h.item.id,
+      stage: { stage: "in_review", pullRequests: [{ repository: "team/repo", number: 77 }, { repository: "team/repo", number: 88 }] } }).ok);
+    assert.ok(h.svc.updateCampaignWorkItem("root", { workItemId: h.item.id, stage: null }).ok);
+    const root = h.db.getSession("root")!;
+    assert.deepEqual(closureCampaignPullRequests(h.db, root, "team/repo"), [77, 88], "a successful read returns the complete retained history");
+    h.db.campaignWorkLedger.page = () => ({ ok: false, status: 500, error: "Ledger page unavailable" });
+    assert.equal(closureCampaignPullRequests(h.db, root, "team/repo"), undefined, "a failed page read cannot return partial history or an empty array");
+  } finally { h.db.close(); }
+});
+
+test("#4991 a thrown ledger read returns unknown campaign PRs despite retained history", () => {
+  const h = harness();
+  try {
+    assert.ok(h.svc.updateCampaignWorkItem("root", { workItemId: h.item.id,
+      stage: { stage: "in_review", pullRequests: [{ repository: "team/repo", number: 77 }, { repository: "team/repo", number: 88 }] } }).ok);
+    assert.ok(h.svc.updateCampaignWorkItem("root", { workItemId: h.item.id, stage: null }).ok);
+    const root = h.db.getSession("root")!;
+    assert.deepEqual(closureCampaignPullRequests(h.db, root, "team/repo"), [77, 88], "a successful read returns the complete retained history");
+    h.db.campaignWorkLedger.page = () => { throw new Error("Ledger page unavailable"); };
+    assert.equal(closureCampaignPullRequests(h.db, root, "team/repo"), undefined, "a thrown read cannot return partial history or an empty array");
+  } finally { h.db.close(); }
+});
+
+test("#4403 an upgraded campaign cannot exclude an outside PR when historical membership is unknown", async () => {
+  const h = harness(true, 5, [100, 101]);
+  try {
+    h.state.epicMembers = { readable: true, members: [{ number: 101, state: "completed" }] };
+    const runner = h.hub.requestFromRunner;
+    h.hub.requestFromRunner = async (r, id, message, timeout) => {
+      const answer = await runner(r, id, message, timeout);
+      if (message.type === "github_issue_closure" && message.operation === "inspect" &&
+          answer.type === "github_issue_closure_result" && answer.inspection) {
+        // The PR has no mention or closing reference. Mirror the real runner's null rule:
+        // unreadable historical campaign membership cannot prove even this PR unrelated.
+        return { ...answer, inspection: { ...answer.inspection,
+          openPullRequests: message.campaignPullRequests === null ? [openPullRequest(99)] : [] } };
+      }
+      return answer;
+    };
+    const request = (requestId: string) => h.svc.requestGithubIssueClosure("root", { requestId, issue: 100,
+      reason: "completed", explanation: "Members verified closed", evidence: ["Forge member read"] });
+    const known = await request("known-campaign");
+    assert.ok(known.ok, known.error ?? "known campaign request");
+    assert.equal(known.data!.decision!.authority, "orchestrator");
+    assert.deepEqual(closureSnapshot(known.data!.decision!).campaignPullRequests, []);
+    // This is the marker the real database migration gives existing items (reopen tested below).
+    h.db.raw().prepare("INSERT INTO campaign_work_pr_history_legacy VALUES (?)").run(h.item.id);
+    const unknown = await request("legacy-campaign");
+    assert.ok(unknown.ok, unknown.error ?? "unknown campaign request");
+    const d = unknown.data!.decision!;
+    assert.equal(d.authority, "human", "unknown membership cannot remove an owner step");
+    assert.equal(closureSnapshot(d).campaignPullRequests, null);
+    assert.ok(closureSnapshot(d).deliveryGaps?.some((gap) => gap.code === "open_related_pull_requests"));
+    assert.equal((await h.svc.executeGithubIssueClosure("root", d.occurrenceId, d.resourceDigest)).ok, false,
+      "an unapproved human-owned closure cannot execute");
+    assert.equal(h.state.executes, 0);
+    assert.ok(h.approve(d).ok);
+    assert.ok((await h.svc.executeGithubIssueClosure("root", d.occurrenceId, d.resourceDigest)).ok,
+      "the unchanged explicit human approval remains executable");
+    assert.equal(h.state.executes, 1);
+  } finally { h.db.close(); }
+});
+
+test("#4403 a large planned campaign reads member-proven receipts once and skips ineligible tracking queries", (t) => {
+  const issues = Array.from({ length: 20 }, (_, index) => 100 + index);
+  const h = harness(false, 20, issues);
+  try {
+    const items = Array.from({ length: 499 }, (_, index) => ({ key: `planned-${index}`,
+      issue: { repository: "team/repo", number: issues[index % issues.length]! } }));
+    for (let offset = 0; offset < items.length; offset += 100) {
+      const plan = h.svc.recordCampaignPlan("root", { planComplete: true,
+        items: items.slice(offset, offset + 100) });
+      assert.ok(plan.ok, plan.error ?? "planned batch");
+    }
+    let receipts = 0, tracking = 0;
+    const read = h.db.memberProvenEpicClosures.bind(h.db);
+    const qualify = h.db.campaignWorkLedger.epicTrackingItem.bind(h.db.campaignWorkLedger);
+    h.db.memberProvenEpicClosures = (root) => { receipts++; return read(root); };
+    h.db.campaignWorkLedger.epicTrackingItem = (root, item) => { tracking++; return qualify(root, item); };
+    h.db.campaignWorkLedger.observedChanged("root", Date.now());
+    const started = performance.now();
+    const summary = h.db.campaignWorkLedger.summary("root", { campaignCreatedAt: 1, complete: false,
+      childSessionIds: ["child"], cleanupPending: 0 });
+    assert.equal(summary.counts.committed, 500);
+    assert.equal(summary.counts.delivered, 0);
+    assert.equal(receipts, 1, "receipt lookup is per projection, not per item");
+    assert.equal(tracking, 0, "ordinary planned issues without qualifying receipts need no tracking queries");
+    t.diagnostic(JSON.stringify({ plannedItems: 500, receiptReads: receipts, trackingReads: tracking, durationMs: performance.now() - started }));
+  } finally { h.db.close(); }
+});
+
+test("#4403 upgrading existing work retains unknown PR and delivery history across reopen", () => {
+  const dir = mkdtempSync(join(tmpdir(), "closure-history-upgrade-"));
+  const path = join(dir, "test.db");
+  const h = harness(true, 5, [100], path);
+  const itemId = h.item.id;
+  let undispatchedItemId = "";
+  try {
+    assert.ok(h.svc.assignCampaignWorkItem("root", { workItemId: itemId, childSessionId: "child" }).ok);
+    assert.ok(h.svc.updateCampaignWorkItem("root", { workItemId: itemId,
+      stage: { stage: "implementing", pullRequests: [{ repository: "team/repo", number: 77 }] } }).ok);
+    assert.ok(h.svc.updateCampaignWorkItem("root", { workItemId: itemId, stage: null,
+      endAttempt: { reason: "failed", note: "Ended old work" } }).ok);
+    const plan = h.svc.recordCampaignPlan("root", { planComplete: true,
+      items: [{ key: "undispatched-old-work", issue: { repository: "team/repo", number: 100 } }] });
+    assert.ok(plan.ok, plan.error ?? "undispatched item");
+    undispatchedItemId = plan.data!.items.find((item) => item.key === "undispatched-old-work")!.workItemId;
+    assert.ok(h.svc.updateCampaignWorkItem("root", { workItemId: undispatchedItemId,
+      stage: { stage: "in_review", pullRequests: [{ repository: "team/repo", number: 78 }] } }).ok);
+    assert.ok(h.svc.updateCampaignWorkItem("root", { workItemId: undispatchedItemId, stage: null }).ok);
+    // Reproduce a pre-history schema, whose cleared stages cannot be reconstructed on upgrade.
+    h.db.raw().exec(`DROP TRIGGER campaign_work_delivery_stage_inserted;
+      DROP TRIGGER campaign_work_delivery_stage_updated;
+      DROP TRIGGER campaign_work_pr_stage_inserted;
+      DROP TRIGGER campaign_work_pr_stage_updated;
+      DROP TRIGGER campaign_work_pr_delivery_recorded;
+      DROP TABLE campaign_work_delivery_activity;
+      DROP TABLE campaign_work_pr_history;
+      DROP TABLE campaign_work_pr_history_legacy;
+      DROP TABLE campaign_work_pr_history_start;`);
+  } finally { h.db.close(); }
+  let db: ControlPlaneDb | undefined;
+  try {
+    db = ControlPlaneDb.open(path);
+    assert.equal(db.campaignWorkLedger.closurePullRequestHistory("root", "team/repo"), undefined);
+    assert.equal(db.campaignWorkLedger.epicTrackingItem("root", itemId), false,
+      "an ended legacy attempt cannot prove absence of delivery work");
+    assert.equal(db.campaignWorkLedger.epicTrackingItem("root", undispatchedItemId), false,
+      "zero attempts cannot prove the absence of erased delivery work or PRs before migration");
+    const svc = new SessionsService(db, new Hub(db), { info() {}, warn() {}, error() {} });
+    const added = svc.recordCampaignPlan("root", { planComplete: true,
+      items: [{ key: "fresh-tracking", issue: { repository: "team/repo", number: 100 } }] });
+    assert.ok(added.ok, added.error ?? "new tracking item");
+    const freshId = added.data!.items.find((item) => item.key === "fresh-tracking")!.workItemId;
+    assert.equal(db.campaignWorkLedger.epicTrackingItem("root", freshId), true);
+    db.close();
+    db = ControlPlaneDb.open(path);
+    assert.equal(db.campaignWorkLedger.epicTrackingItem("root", freshId), true,
+      "reopening does not misclassify post-migration items as legacy");
+    assert.equal(db.campaignWorkLedger.epicTrackingItem("root", itemId), false);
+    assert.equal(db.campaignWorkLedger.closurePullRequestHistory("root", "team/repo"), undefined);
+  } finally { db?.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("#4403 execution refreshes campaign context, retains the approved payload and fences inspection races", async () => {
+  for (const mode of ["closed_record", "unreadable", "during_checks", "downgraded"] as const) {
+    const h = harness(false);
+    try {
+      const result = await h.svc.requestGithubIssueClosure("root", { requestId: mode, issue: 100, reason: "completed",
+        explanation: "Claimed delivery", evidence: ["Report"] });
+      assert.ok(result.ok, result.error ?? "closure request");
+      const d = result.data!.decision!;
+      assert.deepEqual(closureSnapshot(d).campaignPullRequests, []);
+      assert.ok(h.approve(d).ok);
+      if (mode === "closed_record") assert.ok(h.svc.updateCampaignWorkItem("root", { workItemId: h.item.id,
+        stage: { stage: "in_review", pullRequests: [{ repository: "team/repo", number: 77 }] } }).ok);
+      if (mode === "unreadable") h.db.campaignWorkLedger.detail = () => null;
+      if (mode === "downgraded") h.db.registerRunner(h.metadata, Date.now(), RUNNER_CAPABILITY_MIN_PROTOCOL.closureCampaignPullRequests - 1);
+      const runner = h.hub.requestFromRunner;
+      h.hub.requestFromRunner = async (r, id, message, timeout) => {
+        const answer = await runner(r, id, message, timeout);
+        if (message.type === "github_issue_closure" && message.operation === "execute" && mode === "during_checks") {
+          assert.ok(h.svc.updateCampaignWorkItem("root", { workItemId: h.item.id,
+            stage: { stage: "in_review", pullRequests: [{ repository: "team/repo", number: 77 }] } }).ok);
+        }
+        return answer;
+      };
+      const executed = await h.svc.executeGithubIssueClosure("root", d.occurrenceId, d.resourceDigest);
+      if (mode === "downgraded") {
+        assert.equal(executed.ok, false);
+        assert.match(executed.error!, /requires a runner supporting fresh campaign PR context/u);
+        assert.equal(h.state.executes, 0);
+      } else {
+        assert.ok(executed.ok, executed.error ?? mode);
+        assert.equal(h.state.executes, mode === "during_checks" ? 0 : 1);
+        if (mode === "during_checks") assert.match(executed.data!.issueClosureResult?.refusal?.runnerError ?? "", /context changed during forge inspection/u);
+        const dispatch = h.state.closureMessages.find((raw) => (raw as { operation: string }).operation === "execute") as {
+          snapshot: { campaignPullRequests: number[] }; campaignPullRequests: number[] | null; prepare: boolean };
+        assert.deepEqual(dispatch.snapshot.campaignPullRequests, [], "approved payload remains unchanged");
+        assert.deepEqual(dispatch.campaignPullRequests, mode === "closed_record" ? [77] : mode === "unreadable" ? null : []);
+        assert.equal(dispatch.prepare, true);
+      }
+    } finally { h.db.close(); }
+  }
+});
+
+test("#4403 an ended epic-tracking attempt is enough, but delivery work, PRs, open attempts and unknown history stay gaps", async () => {
+  for (const mode of ["tracking", "open", "delivery", "pull_request", "delivered_attempt", "legacy", "legacy_undispatched"] as const) {
+    const h = harness(true, 5, [100, 101]);
+    try {
+      h.state.epicMembers = { readable: true, members: [{ number: 101, state: "completed" }] };
+      if (mode !== "legacy_undispatched") assert.ok(h.svc.assignCampaignWorkItem("root", { workItemId: h.item.id, childSessionId: "child" }).ok);
+      if (mode === "delivery" || mode === "pull_request") {
+        assert.ok(h.svc.updateCampaignWorkItem("root", { workItemId: h.item.id, title: "Close Epic Once Members Finish",
+          stage: { stage: "implementing", ...(mode === "pull_request" ? { pullRequests: [{ repository: "team/repo", number: 77 }] } : {}) } }).ok);
+        assert.ok(h.svc.updateCampaignWorkItem("root", { workItemId: h.item.id, stage: null }).ok);
+      }
+      if (mode !== "open" && mode !== "legacy_undispatched") assert.ok(h.svc.updateCampaignWorkItem("root", { workItemId: h.item.id,
+        endAttempt: { reason: "failed", note: "Tracking attempt ended" } }).ok);
+      if (mode === "delivered_attempt") h.db.raw().prepare("UPDATE campaign_work_attempts SET end_reason='delivered' WHERE work_item_id=?").run(h.item.id);
+      if (mode === "legacy" || mode === "legacy_undispatched") h.db.raw().prepare("INSERT INTO campaign_work_pr_history_legacy VALUES (?)").run(h.item.id);
+      const result = await h.svc.requestGithubIssueClosure("root", { requestId: `tracking-${mode}`, issue: 100, reason: "completed",
+        explanation: "Members verified closed", evidence: ["Forge member read"] });
+      assert.ok(result.ok, result.error ?? mode);
+      const decision = result.data!.decision!;
+      assert.equal(decision.authority, mode === "tracking" ? "orchestrator" : "human", mode);
+      const gaps = closureSnapshot(decision).deliveryGaps;
+      assert.equal(gaps === undefined, mode === "tracking", mode);
+      if (gaps) assert.ok(gaps.some((gap) => gap.workItemId === h.item.id), mode);
+      if (mode === "legacy" || mode === "legacy_undispatched") {
+        const gap = gaps?.find((gap) => gap.workItemId === h.item.id);
+        assert.equal(gap?.summary,
+          issueClosureDeliveryGap("epic_tracking_history_unavailable", { workItemId: h.item.id }).summary);
+        assert.equal(gap?.action, "person_decides");
+        assert.match(gap!.summary, /^This item predates delivery history, so it can't be confirmed as epic tracking only\./u);
+      }
+      assert.equal(h.db.campaignWorkLedger.epicTrackingItem("root", h.item.id), mode === "tracking", mode);
+    } finally { h.db.close(); }
+  }
+});
+
+test("#4403 a bound child can leave for unrelated work, but new issue work, decisions, children and missing history refuse", async () => {
+  for (const mode of ["left", "issue_work", "issue_prompt", "unassigned_prompt", "decision", "joined", "joined_new_item_ended", "joined_without_active", "missing_history"] as const) {
+    const h = harness(false, 5, [100, 101]);
+    try {
+      h.db.appendEvent("child", { kind: "user_message", text: "Implement issue 100" }, Date.now());
+      assert.ok(h.svc.assignCampaignWorkItem("root", { workItemId: h.item.id, childSessionId: "child" }).ok);
+      const plan = h.svc.recordCampaignPlan("root", { planComplete: true,
+        items: [{ key: "other-issue", issue: { repository: "team/repo", number: 101 } }] });
+      assert.ok(plan.ok, plan.error ?? "plan");
+      const other = plan.data!.items.find((item) => item.key === "other-issue")!.workItemId;
+      if (mode === "joined_without_active") h.db.updateSessionStatus("child", "completed", Date.now());
+      const requested = await h.svc.requestGithubIssueClosure("root", { requestId: `reassignment-${mode}`, issue: 100, reason: "completed",
+        explanation: "Owner reviews exact work state", evidence: ["Report"] });
+      assert.ok(requested.ok, requested.error ?? mode);
+      const d = requested.data!.decision!;
+      assert.equal(d.authority, "human");
+      const before = closureSnapshot(d);
+      assert.ok(before.issueAttemptDigest);
+      if (mode !== "joined_without_active") assert.ok(before.activeChildren.find((child) => child.sessionId === "child")?.issueWorkDigest);
+      assert.ok(h.approve(d).ok);
+      if (mode === "issue_prompt") assert.ok(h.svc.prompt("child", "Change the implementation of issue 100").ok);
+      if (mode === "unassigned_prompt") {
+        assert.ok(h.svc.updateCampaignWorkItem("root", { workItemId: h.item.id,
+          endAttempt: { reason: "failed", note: "Ended before reassignment" } }).ok);
+        assert.ok(h.svc.prompt("child", "Continue earlier issue work").ok);
+      }
+      assert.ok(h.svc.assignCampaignWorkItem("root", { workItemId: other, childSessionId: "child" }).ok);
+      if (mode !== "joined_without_active") assert.ok(h.svc.prompt("child", "Implement issue 101").ok);
+      if (mode === "issue_work") assert.ok(h.svc.updateCampaignWorkItem("root", { workItemId: h.item.id, stage: { stage: "implementing" } }).ok);
+      if (mode === "decision") assert.ok(h.svc.createWorkflowDecision("child", { requestId: "new-issue-question", resourceKey: "new-issue-question",
+        resourceSnapshot: { category: "implementation_question", kind: "question", question: "Continue earlier issue work?", options: [] } }).ok);
+      if (mode === "joined" || mode === "joined_new_item_ended" || mode === "joined_without_active") {
+        h.db.createSession({ id: "joined-child", runnerId: "r", workspaceId: "w", agentId: "codex", title: "Joined", useWorktree: false,
+          driver: "codex-app-server", now: Date.now(), config: {}, parentSessionId: "root" });
+        let joinedItem = h.item.id;
+        if (mode !== "joined") {
+          const added = h.svc.recordCampaignPlan("root", { planComplete: true,
+            items: [{ key: "joined-new-item", issue: { repository: "team/repo", number: 100 } }] });
+          assert.ok(added.ok, added.error ?? mode);
+          joinedItem = added.data!.items.find((item) => item.key === "joined-new-item")!.workItemId;
+        }
+        assert.ok(h.svc.assignCampaignWorkItem("root", { workItemId: joinedItem, childSessionId: "joined-child" }).ok);
+        if (mode !== "joined") {
+          assert.ok(h.svc.updateCampaignWorkItem("root", { workItemId: joinedItem,
+            endAttempt: { reason: "failed", note: "New child ended before execution" } }).ok);
+          h.db.updateSessionStatus("joined-child", "completed", Date.now());
+        }
+      }
+      if (mode === "missing_history") h.db.raw().prepare("INSERT INTO campaign_work_pr_history_legacy VALUES (?)").run(h.item.id);
+      const executed = await h.svc.executeGithubIssueClosure("root", d.occurrenceId, d.resourceDigest);
+      assert.equal(executed.ok, mode === "left", `${mode}: ${executed.error}`);
+      assert.equal(h.state.executes, mode === "left" ? 1 : 0, mode);
+      if (!executed.ok) assert.match(executed.error!, /active child work changed/u);
+      const legacy = { ...before, activeChildren: before.activeChildren.map(({ issueWorkDigest: _digest, ...child }) => child) };
+      assert.equal(issueClosureActiveChildrenMatch(h.db, "root", legacy), false, "old approvals keep their old assignment check");
+    } finally { h.db.close(); }
+  }
+});
 
 test("#4164 real runner inspection admits a merge-queue squash delivery and rejects invalid merges", async () => {
   const { inspectGithubIssueClosure, issueClosureRun, IssueClosureInspectionError } = await import("../../runner/src/github-issue-closure.js");
@@ -375,7 +679,8 @@ test("#4060 an in-scope epic's completed closure is Orchestrator-owned from its 
     assert.equal(current.authority, "orchestrator");
     assert.ok(h.approve(current).ok);
     assert.ok((await h.svc.executeGithubIssueClosure("root", current.occurrenceId, current.resourceDigest)).ok);
-    const executed = h.state.closureMessages.at(-1) as { operation: string; snapshot: { epicMembers?: IssueClosureEpicMembers } };
+    const executed = [...h.state.closureMessages].reverse().find((message) => (message as { operation: string }).operation === "execute") as {
+      operation: string; snapshot: { epicMembers?: IssueClosureEpicMembers } };
     assert.equal(executed.operation, "execute");
     assert.deepEqual(executed.snapshot.epicMembers, h.state.epicMembers);
   } finally { h.db.close(); }
@@ -673,8 +978,8 @@ test("Custom scope and closure stay human-owned, and old peers cannot execute th
 
 const body = "## Problem\nRelated failure\n## Proposed Behavior\nRepair it\n## Acceptance Criteria\n- Verified repair\n## Security and Compatibility\nNone";
 
-async function consumedPublication(h: ReturnType<typeof harness>, title = "Lifecycle repair", issue = 101) {
-  const rec=h.svc.recordCampaignFollowUp("root",{originSessionId:"child",repository:"team/repo",title,originWorkItemIds:[h.item.id]}); assert.ok(rec.ok);
+async function consumedPublication(h: ReturnType<typeof harness>, title = "Lifecycle repair", issue = 101, originWorkItemIds = [h.item.id]) {
+  const rec=h.svc.recordCampaignFollowUp("root",{originSessionId:"child",repository:"team/repo",title,originWorkItemIds}); assert.ok(rec.ok);
   assert.ok(h.svc.adjudicateCampaignRecommendation("root",{recommendationId:rec.data!.id,disposition:"accepted",reason:"Observed related work",publicationRequired:true}).ok);
   const result=await h.svc.createWorkflowDecisionWithVideo("root",{requestId:`publish-${title}`,resourceKey:"publication",resourceSnapshot:{category:"follow_up_issue_publication",repository:"team/repo",
     sanitizedTitle:title,sanitizedBody:body,labels:[],recommendationId:rec.data!.id}}); assert.ok(result.ok);
@@ -685,6 +990,110 @@ async function consumedPublication(h: ReturnType<typeof harness>, title = "Lifec
     resultingWorkItemKey:`followup:${rec.data!.id}`,resultingIssue:{repository:"team/repo",number:issue}}).ok);
   return {decision,recommendationId:rec.data!.id};
 }
+
+test("#4538 issue-less and mixed origins admit publication and consumed scope lineage", async () => {
+  for (const mixed of [false, true]) {
+    const h = harness();
+    try {
+      // Server-scheduled tasks also recordPlan as the root.
+      const plan = h.svc.recordCampaignPlan("root", { items: [{ key: "investigation" }], planComplete: true });
+      assert.ok(plan.ok);
+      const investigation = plan.data!.items[0]!.workItemId;
+      const p = await consumedPublication(h, "Lifecycle repair", 101, [investigation, ...(mixed ? [h.item.id] : [])]);
+      const scope = await followUpScope(h, "investigation-scope", p.decision.occurrenceId);
+      assert.ok(scope.ok, scope.error ?? "scope");
+      assert.equal(scope.data!.authority, "orchestrator");
+      assert.ok(h.approve(scope.data!).ok);
+      assert.equal(h.logs.filter((line) => line.includes('"outcome":"admitted"') &&
+        line.includes('"basis":"issue-less campaign origin"')).length, 2);
+    } finally { h.db.close(); }
+  }
+});
+
+test("#4538 unproven investigation provenance and older runners retain origin_outside_scope", async () => {
+  for (const kind of ["foreign", "child-created", "legacy", "cleared", "old-root", "old-requester"] as const) {
+    const h = harness();
+    try {
+      const plan = h.db.campaignWorkLedger.recordPlan("root", kind === "child-created" ? "child" : "root",
+        { items: [{ key: "investigation" }], planComplete: true }, Date.now());
+      assert.ok(plan.ok);
+      const id = plan.data.items[0]!.workItemId;
+      if (kind === "foreign") h.db.raw().prepare("UPDATE campaign_work_items SET campaign_session_id='child' WHERE id=?").run(id);
+      if (kind === "legacy") h.db.raw().prepare("INSERT INTO campaign_work_legacy_items VALUES (?)").run(id);
+      if (kind === "cleared") {
+        assert.ok(h.svc.recordCampaignPlan("root", { items: [{ key: "investigation", issue: { repository: "team/repo", number: 150 } }], planComplete: true }).ok);
+        assert.ok(h.svc.recordCampaignPlan("root", { items: [{ key: "investigation", issue: null }], planComplete: true }).ok);
+      }
+      if (kind === "old-root") h.db.raw().prepare("UPDATE runners SET protocol_version=370 WHERE runner_id='r'").run();
+      if (kind === "old-requester") {
+        h.db.registerRunner({ ...h.metadata, runnerId: "old" }, 1, 370);
+        h.db.raw().prepare("UPDATE sessions SET runner_id='old' WHERE id='child'").run();
+      }
+      const checked = followUpOriginEvidence(h.db, h.db.getSession("root")!, [id], kind === "old-requester" ? "old" : "r");
+      assert.ok("failure" in checked, kind);
+      assert.equal(checked.failure, "origin_outside_scope");
+      assert.match(checked.reason, kind === "foreign" ? /another campaign/u : kind.startsWith("old") ? /older runners/u : /not proven/u);
+      if (kind === "foreign") continue; // The recommendation API also rejects foreign ids.
+      const rec = h.svc.recordCampaignFollowUp("root", { originSessionId: "child", repository: "team/repo", title: "Related repair", originWorkItemIds: [id] });
+      assert.ok(rec.ok);
+      assert.ok(h.svc.adjudicateCampaignRecommendation("root", { recommendationId: rec.data!.id, disposition: "accepted", reason: "Observed defect", publicationRequired: true }).ok);
+      const publication = await h.svc.createWorkflowDecisionWithVideo("child", { requestId: "unproven", resourceKey: "unproven", resourceSnapshot: {
+        category: "follow_up_issue_publication", repository: "team/repo", sanitizedTitle: "Related repair", sanitizedBody: body, labels: [], recommendationId: rec.data!.id } });
+      assert.ok(publication.ok, publication.error ?? "publication");
+      assert.equal(publication.data!.authority, "human");
+      assert.equal(publication.data!.authorityEvaluation?.admissionFailure, "origin_outside_scope");
+    } finally { h.db.close(); }
+  }
+});
+
+test("#4538 scope lineage rechecks issue-less provenance and compatibility after publication", async () => {
+  for (const changed of ["foreign", "removed-issue", "old-root"] as const) {
+    const h = harness();
+    try {
+      const plan = h.svc.recordCampaignPlan("root", { items: [{ key: "investigation" }], planComplete: true });
+      assert.ok(plan.ok);
+      const id = plan.data!.items[0]!.workItemId;
+      const p = await consumedPublication(h, "Lifecycle repair", 101, [id, h.item.id]);
+      if (changed === "foreign") h.db.raw().prepare("UPDATE campaign_work_items SET campaign_session_id='child' WHERE id=?").run(id);
+      if (changed === "removed-issue") {
+        const swap = await h.svc.proposeCampaignIssueScope("root", { requestId: "remove-origin", expectedRevision: 1,
+          additions: [], removals: [{ repository: "team/repo", number: 100 }], explanation: "Owner removes origin" }, () => true, h.principal);
+        assert.ok(swap.ok);
+        assert.ok(h.approve(swap.data!).ok);
+      }
+      if (changed === "old-root") h.db.raw().prepare("UPDATE runners SET protocol_version=370 WHERE runner_id='r'").run();
+      const scope = await followUpScope(h, "changed-origin", p.decision.occurrenceId, 101, changed === "removed-issue" ? 2 : 1);
+      assert.equal(refusalCode(scope), "origin_outside_scope");
+      assert.match(scope.error ?? "", changed === "foreign" ? /another campaign/u : changed === "removed-issue" ? /origin issue was removed/u : /older runners/u);
+    } finally { h.db.close(); }
+  }
+});
+
+test("#4538 consumption rechecks a downgraded requester while the root remains compatible", async () => {
+  const { h } = multiRepositoryCampaign();
+  try {
+    h.db.raw().prepare("UPDATE sessions SET runner_id='r2', workspace_id='a' WHERE id='child'").run();
+    const plan = h.svc.recordCampaignPlan("root", { items: [{ key: "investigation" }], planComplete: true });
+    assert.ok(plan.ok);
+    const rec = h.svc.recordCampaignFollowUp("root", { originSessionId: "child", repository: "team/api", title: "Related repair",
+      originWorkItemIds: [plan.data!.items[0]!.workItemId] });
+    assert.ok(rec.ok);
+    assert.ok(h.svc.adjudicateCampaignRecommendation("root", { recommendationId: rec.data!.id, disposition: "accepted",
+      reason: "Observed related defect", publicationRequired: true }).ok);
+    const publication = await h.svc.createWorkflowDecisionWithVideo("child", { requestId: "downgrade", resourceKey: "downgrade", resourceSnapshot: {
+      category: "follow_up_issue_publication", repository: "team/api", sanitizedTitle: "Related repair", sanitizedBody: body, labels: [], recommendationId: rec.data!.id } });
+    assert.ok(publication.ok);
+    const decision = publication.data!;
+    assert.equal(decision.authority, "orchestrator", JSON.stringify(decision.authorityEvaluation));
+    assert.ok(h.svc.resolveWorkflowDecision("root", "child", decision.occurrenceId, { outcome: "approve" },
+      "orchestrator", { kind: "agent", id: "root" }, () => true).ok);
+    h.db.raw().prepare("UPDATE runners SET protocol_version=370 WHERE runner_id='r2'").run();
+    const consumed = await h.svc.consumeWorkflowDecision("child", decision.occurrenceId, { resourceSnapshot: decision.resourceSnapshot });
+    assert.equal(consumed.ok, false);
+    assert.match(consumed.error ?? "", /older runners/u);
+    assert.notEqual(h.db.workflowDecisionByOccurrence(decision.occurrenceId)!.status, "consumed");
+  } finally { h.db.close(); }
+});
 
 test("compatible reauthorization can admit an earlier consumed publication exactly once", async () => {
   const h=harness(true,3);
@@ -1118,7 +1527,7 @@ test("#4065 an origin outside scope keeps the person fallback with its condition
       category: "follow_up_issue_publication", repository: "team/repo", sanitizedTitle: "Related repair", sanitizedBody: body, labels: [], recommendationId } });
     assert.ok(p.ok, p.error ?? "origin");
     assert.deepEqual([p.data!.authority, p.data!.authorityEvaluation?.admissionFailure], ["human", "origin_outside_scope"]);
-    assert.equal(p.data!.authorityEvaluation?.admissionMessage, CAMPAIGN_PUBLICATION_ADMISSION_MESSAGES.origin_outside_scope);
+    assert.match(p.data!.authorityEvaluation?.admissionMessage ?? "", /origin issue was removed/u);
   } finally { h.db.close(); }
   const custom = harness(false);
   try {
@@ -1918,6 +2327,83 @@ function promptedClosure(requestId: string) {
   } };
 }
 
+test("#4403 age alone preserves a human or delegated closure approval", async () => {
+  for (const full of [false, true]) {
+    const h = harness(full);
+    try {
+      const c = await h.svc.requestGithubIssueClosure("root", { requestId: "aged-approval", issue: 100, reason: "completed",
+        explanation: "Delivery reported", evidence: ["Report"] });
+      assert.ok(c.ok, c.error ?? "closure request");
+      const d = c.data!.decision!;
+      assert.equal(d.authority, "human", "unproven delivery stays the person's even in Full Control");
+      assert.ok(h.approve(d).ok);
+      h.db.raw().prepare("UPDATE workflow_decisions SET resolved_at=? WHERE occurrence_id=?")
+        .run(Date.now() - 2 * 60 * 60_000, d.occurrenceId);
+      const result = await h.svc.executeGithubIssueClosure("root", d.occurrenceId, d.resourceDigest);
+      assert.ok(result.ok, result.error ?? "closure execution");
+      assert.equal(h.state.executes, 1);
+    } finally { h.db.close(); }
+  }
+  const { h, approved } = promptedClosure("aged-delegated-approval");
+  try {
+    const d = await approved();
+    h.db.raw().prepare("UPDATE workflow_decisions SET resolved_at=? WHERE occurrence_id=?")
+      .run(Date.now() - 2 * 60 * 60_000, d.occurrenceId);
+    const result = await h.svc.executeGithubIssueClosure("root", d.occurrenceId, d.resourceDigest);
+    assert.ok(result.ok, result.error ?? "closure execution");
+    assert.equal(h.state.executes, 1);
+  } finally { h.db.close(); }
+});
+
+test("#4403 stale approvals name the changed binding even after thirty minutes", async () => {
+  for (const binding of ["payload digest", "issue scope", "policy revision", "approval authority", "active child work"] as const) {
+    const h = harness(false);
+    try {
+      const c = await h.svc.requestGithubIssueClosure("root", { requestId: "stale-approval", issue: 100, reason: "completed",
+        explanation: "Delivery reported", evidence: ["Report"] });
+      assert.ok(c.ok, c.error ?? "closure request");
+      const d = c.data!.decision!;
+      assert.ok(h.approve(d).ok);
+      h.db.raw().prepare("UPDATE workflow_decisions SET resolved_at=? WHERE occurrence_id=?")
+        .run(Date.now() - 2 * 60 * 60_000, d.occurrenceId);
+      if (binding === "issue scope") h.db.raw().prepare("UPDATE workflow_decisions SET resource_snapshot=json_set(resource_snapshot,'$.scopeRevision',99) WHERE occurrence_id=?").run(d.occurrenceId);
+      if (binding === "policy revision") h.db.raw().prepare("UPDATE workflow_decisions SET policy_revision=999 WHERE occurrence_id=?").run(d.occurrenceId);
+      if (binding === "approval authority") h.db.raw().prepare("UPDATE workflow_decisions SET authority='orchestrator' WHERE occurrence_id=?").run(d.occurrenceId);
+      if (binding === "active child work") h.db.updateSessionStatus("child", "completed", Date.now());
+      const result = await h.svc.executeGithubIssueClosure("root", d.occurrenceId, binding === "payload digest" ? "wrong" : d.resourceDigest);
+      assert.equal(result.ok, false);
+      assert.match(result.error!, new RegExp(`${binding} changed`, "u"));
+      assert.equal(h.state.executes, 0);
+      assert.equal(h.db.workflowDecisionByOccurrence(d.occurrenceId)?.status, "revoked");
+    } finally { h.db.close(); }
+  }
+});
+
+test("#4403 synchronization cannot hide a changed binding behind an old approval", async () => {
+  const h = harness(false);
+  try {
+    const c = await h.svc.requestGithubIssueClosure("root", { requestId: "sync-change", issue: 100, reason: "completed",
+      explanation: "Delivery reported", evidence: ["Report"] });
+    assert.ok(c.ok, c.error ?? "closure request");
+    const d = c.data!.decision!;
+    assert.ok(h.approve(d).ok);
+    h.db.raw().prepare("UPDATE workflow_decisions SET resolved_at=? WHERE occurrence_id=?")
+      .run(Date.now() - 2 * 60 * 60_000, d.occurrenceId);
+    const request = h.hub.requestFromRunner;
+    h.hub.requestFromRunner = async (r, id, message, timeout) => {
+      const result = await request(r, id, message, timeout);
+      if (message.type === "campaign_issue_scope" && message.operation === "synchronize") {
+        h.db.updateSessionStatus("child", "completed", Date.now());
+      }
+      return result;
+    };
+    const result = await h.svc.executeGithubIssueClosure("root", d.occurrenceId, d.resourceDigest);
+    assert.equal(result.ok, false);
+    assert.match(result.error!, /active child work changed/u);
+    assert.equal(h.state.executes, 0);
+  } finally { h.db.close(); }
+});
+
 test("#3793 a prompt delivery retry between approval and execution keeps the closure", async () => {
   const { h, pending, approved } = promptedClosure("retried-prompt");
   try {
@@ -2022,6 +2508,50 @@ function steerable(h: ReturnType<typeof harness>) {
   };
   return steering;
 }
+
+test("#4403 an approval promotes its one durable notification mid-turn; fallback and uncertainty never duplicate it", async () => {
+  for (const mode of ["accepted", "rejected", "uncertain", "older", "guardrail", "turn_ended"] as const) {
+    const h = harness(false);
+    try {
+      const steering = steerable(h);
+      h.hub.activeTurnIdForSession = (id) => id === "root" && mode !== "turn_ended" ? "root-turn" : undefined;
+      if (mode === "older") h.db.registerRunner(h.metadata, Date.now(), RUNNER_CAPABILITY_MIN_PROTOCOL.closureApprovalSteering - 1);
+      const runner = h.hub.requestFromRunner;
+      h.hub.requestFromRunner = async (r, requestId, message, timeout) => {
+        const result = await runner(r, requestId, message, timeout);
+        if (message.type === "steer_session" && result.type === "steer_session_result" && (mode === "rejected" || mode === "uncertain")) {
+          return { ...result, disposition: mode, reason: mode === "uncertain" ? "transport_uncertain" : "unsupported_driver" };
+        }
+        return result;
+      };
+      const requested = await h.svc.requestGithubIssueClosure("root", { requestId: `wake-${mode}`, issue: 100, reason: "completed",
+        explanation: "Claimed delivery", evidence: ["Report"] });
+      assert.ok(requested.ok, requested.error ?? mode);
+      const d = requested.data!.decision!;
+      assert.equal(d.authority, "human");
+      assert.ok(h.approve(d).ok);
+      const q = h.db.getSession("root")!.pendingPrompts!.find((prompt) => prompt.text.includes(d.occurrenceId))!;
+      assert.ok(q, mode);
+      const payload = JSON.parse(h.db.getSessionPromptCommand(q.commandId)!.payloadJson);
+      assert.equal(payload.issueClosureResume, mode === "older" ? undefined : true);
+      if (mode === "guardrail") h.db.setPendingApproval("root", { requestId: "auth", kind: "authentication", title: "Authentication Required", options: [] });
+      const queued = { type: "durable_session_command_update" as const, commandId: q.commandId,
+        sessionId: "root", state: "queued" as const, revision: q.revision + 1 };
+      assert.ok(h.svc.onDurablePromptReceipt("r", queued));
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      const promoted = ["accepted", "rejected", "uncertain"].includes(mode);
+      assert.equal(steering.submissions.length, promoted ? 1 : 0, mode);
+      assert.equal(h.db.getSession("root")!.status, "running", "no interruption or replacement turn");
+      assert.equal(h.db.workflowDecisionByOccurrence(d.occurrenceId)!.status, "approved", "notification grants no action");
+      if (mode === "accepted" || mode === "uncertain") assert.ok(h.svc.onDurablePromptReceipt("r", {
+        ...queued, state: mode === "accepted" ? "completed" : "uncertain", revision: queued.revision + 1 }));
+      h.svc.onDurablePromptReceipt("r", queued);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(steering.submissions.length, promoted ? 1 : 0, "receipt retries cannot duplicate steering");
+      assert.equal(h.db.getSession("root")!.pendingPrompts?.length ?? 0, mode === "accepted" ? 0 : 1, mode);
+    } finally { h.db.close(); }
+  }
+});
 
 test("#3877 a prompt steered into a bound running child between approval and execution revokes the closure", async () => {
   const { h, prompts, approved } = promptedClosure("steered-prompt");
@@ -2435,7 +2965,7 @@ test("#2940 a person-approved publication names the failed condition: removed or
     assert.ok(swap.ok, swap.error ?? "swap"); assert.ok(removed.approve(swap.data!).ok);
     const refused = await followUpScope(removed, "removed-origin", p.decision.occurrenceId, 101, 2);
     assert.equal(refusalCode(refused), "origin_outside_scope");
-    assert.equal(refused.error, "The published follow-up's authorized origins were removed from scope");
+    assert.match(refused.error ?? "", /origin issue was removed/u);
   } finally { removed.db.close(); }
   const unaccepted = harness(true, 3);
   try {
@@ -2874,10 +3404,10 @@ test("#3919 a root's own publication leaves child, nested and non-campaign reque
     const nested = await h.svc.createWorkflowDecisionWithVideo("nested", { requestId: "nested", resourceKey: "nested", resourceSnapshot: snapshot("Nested repair") });
     assert.ok(nested.ok, nested.error ?? "nested");
     assert.equal(nested.data!.controllingSessionId, "root"); assert.equal(nested.data!.authority, "orchestrator");
-    // A session outside any campaign still has nobody to control its publication.
+    // A standalone session without a verified Project Location cannot publish (#4894).
     const solo = await h.svc.createWorkflowDecisionWithVideo("solo", { requestId: "solo", resourceKey: "solo", resourceSnapshot: snapshot("Solo repair") });
     assert.equal(solo.ok, false); assert.equal(solo.status, 409);
-    assert.match(solo.error!, /no controlling Orchestrator ancestor/);
+    assert.match(solo.error!, /Project Location|too old to verify/u);
   } finally { h.db.close(); }
 });
 
@@ -3009,6 +3539,198 @@ function fullControlMergeHarness() {
     operations: ["campaign_issue_scope", "issue_closure", "pr_merge", "implementation_question"], delegatablePolicyIds: [],
     issueAuthority: { epics: [100], relatedFollowUps: true, maxIssues: 5, closureReasons: ["completed"] } }, revision, h.principal).ok);
   return h;
+}
+
+for (const mode of ["Custom", "Custom With Delegated Merges", "Full Control"] as const) {
+  test(`Antigravity merge admission and forge reconciliation in ${mode} (Refs #4974)`, async () => {
+    const h = mode === "Full Control" ? fullControlMergeHarness() : harness(false);
+    try {
+      const child = "child";
+      const root = "root";
+      if (mode === "Custom With Delegated Merges") {
+        const policy = h.db.getSession(root)!.parentControlPolicy!;
+        assert.ok(h.svc.setParentControlPolicy(root, { ...policy.decisions, pr_merge: "orchestrator" }, policy.revision).ok);
+      }
+      // Exercise merge gates on an existing worker with the durable admission a Full Control
+      // launch would have written (#4973).
+      const profile = { ...h.metadata.agents[0]!, id: ANTIGRAVITY_AGENT_ID, name: "Google Antigravity",
+        driver: "acp" as const, source: "discovered" as const };
+      let fullControlPeer = false;
+      const register = (protocol: number, source: "discovered" | "config" = "discovered") => {
+        fullControlPeer = protocol >= RUNNER_CAPABILITY_MIN_PROTOCOL.antigravityCampaignBrokerAdmission && source === "discovered";
+        h.db.registerRunner({ ...h.metadata, agents: [...h.metadata.agents, { ...profile, source }],
+          runtime: { dataDir: "/fixture", worktreeRoot: "/fixture/worktrees", maxConcurrentSessions: 4,
+            antigravityCampaignBroker: "ready" } }, Date.now(), protocol);
+      };
+      register(PROTOCOL_VERSION);
+      h.db.raw().prepare("UPDATE sessions SET driver='acp', agent_id=?, antigravity_full_control_root=? WHERE id=?")
+        .run(profile.id, mode === "Full Control" ? root : null, child);
+      if (mode === "Full Control") {
+        h.db.raw().prepare("UPDATE sessions SET use_worktree=1 WHERE id=?").run(child);
+        h.db.setWorktreePath(child, "/fixture/worktrees/child");
+      }
+
+      const preflights: string[] = [];
+      let stale: "head" | "closures" | null = null;
+      let mergedHead: string | undefined;
+      let enqueued = false;
+      let managedOutcome: "enqueued" | "uncertain" = "enqueued";
+      let proofReads = 0;
+      h.hub.requestFromRunner = async (_runner, requestId, message) => {
+        const envelope = { requestId, sessionId: child };
+        if (message.type === "github_merge_preflight") {
+          preflights.push(message.headSha);
+          if (stale === "head") return { ...envelope, type: "github_merge_preflight_result", ok: false, refusal: "stale_head" };
+          return { ...envelope, type: "github_merge_preflight_result", ok: true,
+            check: { checkedAt: Date.now(), closures: stale === "closures" ? [{ issue: "team/repo#100", sources: ["linked"] }] : [] } };
+        }
+        if (message.type === "forge_decision_action" && message.action.kind === "pr_merge_enqueue") {
+          const decision = h.db.workflowDecisionByOccurrence(message.occurrenceId)!;
+          assert.equal(message.action.headSha, "a".repeat(40));
+          if (decision.actionAdmission) {
+            assert.equal(decision.actionAdmission.command,
+              `gh pr merge https://github.com/team/repo/pull/${message.action.pullRequest} --squash --match-head-commit ${message.action.headSha}`);
+          }
+          enqueued = true;
+          return { ...envelope, type: "forge_decision_action_result", occurrenceId: message.occurrenceId, outcome: managedOutcome };
+        }
+        if (message.type === "forge_decision_action" && message.action.kind === "pr_merge_observe") {
+          assert.equal(message.action.headSha, "a".repeat(40));
+          return { ...envelope, type: "forge_decision_action_result", occurrenceId: message.occurrenceId,
+            outcome: mergedHead === message.action.headSha ? "already_merged" : "refused" };
+        }
+        assert.equal(message.type, "reconcile_workflow_action");
+        proofReads += 1;
+        assert.equal(message.armedAfterEventSeq, undefined);
+        assert.equal(message.expectedHeadSha, "a".repeat(40));
+        assert.match(message.command, / --squash --match-head-commit a{40}$/u);
+        return { ...envelope, type: "workflow_action_reconciliation_result", occurrenceId: message.occurrenceId,
+          accepted: mergedHead !== undefined, forgeHeadSha: mergedHead,
+          commandDigest: createHash("sha256").update(message.command).digest("hex") };
+      };
+      const prepare = async (pullRequest: number) => {
+        const headSha = "a".repeat(40);
+        const snapshot = { category: "pr_merge" as const, repository: "team/repo", pullRequest, headSha,
+          reviewResult: "merge" as const, intendedClosures: [],
+          requiredChecks: { headSha, status: "passed" as const, checkedAt: Date.now(), checks: [{ name: "CI", state: "passed" as const }] } };
+        const requested = await h.svc.createWorkflowDecisionWithVideo(child, {
+          resourceKey: `team/repo#${pullRequest}`, requestId: `merge-${pullRequest}`, resourceSnapshot: snapshot,
+        });
+        assert.ok(requested.ok && requested.data, requested.error ?? "requested result missing");
+        const { occurrenceId, authority, resourceDigest } = requested.data;
+        const delegates = mode === "Custom With Delegated Merges" || (mode === "Full Control" && fullControlPeer);
+        assert.equal(authority, delegates ? "orchestrator" : "human");
+        const approved = h.svc.resolveWorkflowDecision(root, child, occurrenceId, { outcome: "approve" }, authority,
+          authority === "human" ? { kind: "human", id: h.principal.userId } : { kind: "agent", id: root }, () => true);
+        assert.ok(approved.ok, approved.error ?? "approved result missing");
+        const command = canonicalPrMergeEnqueueCommand(snapshot);
+        return { occurrenceId, snapshot,
+          arm: () => h.svc.consumeWorkflowDecision(child, occurrenceId, { resourceSnapshot: snapshot,
+            action: { kind: "pr_merge_enqueue", command } }),
+          reconcile: () => h.svc.reconcileWorkflowDecision(child, occurrenceId, { resourceSnapshot: snapshot }),
+          execute: () => h.svc.executeWorkflowDecision(child, occurrenceId, { resourceDigest }),
+          state: () => h.db.workflowDecisionByOccurrence(occurrenceId)!,
+        };
+      };
+
+      const floor = RUNNER_CAPABILITY_MIN_PROTOCOL.antigravityMergeReconciliation;
+      register(floor - 1);
+      // On this peer the Full Control decision stays human-owned. Bind it on the older peer
+      // so the merge-capability refusal is tested without a concurrent owner change.
+      const unsupported = await prepare(101);
+      const upgrade = await unsupported.arm();
+      assert.equal(upgrade.status, 409);
+      assert.equal(upgrade.capabilityRequirement?.requiredRunnerProtocolVersion, floor);
+      assert.match(upgrade.error ?? "", /Google Antigravity merge reconciliation.*updat/iu);
+      assert.equal(unsupported.state().status, "revoked");
+      assert.equal(unsupported.state().actionAdmission, undefined);
+
+      const legacy = await prepare(109);
+      assert.equal((await legacy.execute()).data?.status, "consumed");
+      assert.equal(legacy.state().actionAdmission, undefined, "the existing managed action needs no ACP admission");
+      const uncertain = await prepare(110);
+      managedOutcome = "uncertain";
+      assert.equal((await uncertain.execute()).data?.forgeAction?.outcome, "uncertain");
+      assert.equal((await uncertain.reconcile()).status, 409);
+      mergedHead = uncertain.snapshot.headSha;
+      assert.equal((await uncertain.reconcile()).data?.status, "consumed");
+      mergedHead = undefined;
+      managedOutcome = "enqueued";
+
+      register(PROTOCOL_VERSION, "config");
+      const otherAcp = await prepare(102);
+      assert.match((await otherAcp.arm()).error ?? "", /does not expose trusted correlated/u);
+      assert.equal(otherAcp.state().actionAdmission, undefined, "a configured ACP agent cannot qualify through its id alone");
+      register(PROTOCOL_VERSION);
+
+      for (const [pullRequest, change] of [[103, "head"], [104, "closures"]] as const) {
+        const pending = await prepare(pullRequest);
+        stale = change;
+        const refused = await pending.arm();
+        assert.equal(refused.status, 409);
+        assert.equal(pending.state().status, "revoked", refused.error ?? "refused result missing");
+        assert.equal(pending.state().actionAdmission, undefined);
+        stale = null;
+      }
+
+      const live = await prepare(105);
+      const readsBeforeArming = preflights.length;
+      const armed = await live.arm();
+      assert.ok(armed.ok, armed.error ?? "armed result missing");
+      assert.deepEqual(preflights.slice(readsBeforeArming), [live.snapshot.headSha]);
+      assert.equal(live.state().status, "approved");
+      assert.equal((await live.reconcile()).status, 409, "an enqueue alone does not prove a merge");
+      mergedHead = "f".repeat(40);
+      assert.equal((await live.reconcile()).status, 409, "a different merged head is not the approved merge");
+      mergedHead = live.snapshot.headSha;
+      const settled = await live.reconcile();
+      assert.equal(settled.data?.status, "consumed", settled.error ?? "settled result missing");
+      assert.equal((await live.reconcile()).status, 409);
+      assert.equal((await live.arm()).status, 409);
+      assert.equal(proofReads, 3);
+
+      const managed = await prepare(108);
+      assert.ok((await managed.arm()).ok);
+      const enqueue = await managed.execute();
+      assert.ok(enqueue.ok && enqueued, enqueue.error ?? "enqueue result missing");
+      assert.equal(enqueue.data?.forgeAction?.outcome, "enqueued");
+      assert.equal(enqueue.data?.status, "consumed", "the managed enqueue provides its own receipt");
+      assert.equal((await managed.execute()).status, 409);
+
+      const restarted = await prepare(106);
+      assert.ok((await restarted.arm()).ok);
+      mergedHead = undefined;
+      assert.ok(h.svc.restart(child).ok);
+      assert.equal(restarted.state().status, "revoked");
+      assert.equal((await restarted.arm()).status, 409, "restart revocation never restores the grant");
+      h.db.updateSessionStatus(child, "running", Date.now());
+      mergedHead = restarted.snapshot.headSha;
+      const recovered = await restarted.reconcile();
+      assert.equal(recovered.data?.status, "consumed", recovered.error ?? "recovered result missing");
+      assert.equal((await restarted.reconcile()).status, 409);
+
+      const stopped = await prepare(107);
+      assert.ok((await stopped.arm()).ok);
+      mergedHead = undefined;
+      // A setup check or runner restart can temporarily remove the Antigravity agent row.
+      h.db.registerRunner(h.metadata, Date.now(), PROTOCOL_VERSION);
+      assert.ok(h.svc.stop(child).ok);
+      assert.equal(stopped.state().status, "revoked");
+      assert.equal((await stopped.arm()).status, 409);
+      await new Promise((resolve) => setImmediate(resolve));
+      const now = Date.now();
+      assert.deepEqual(h.db.dueLifecycleMergeChecks(now + 60_000).map((check) => check.occurrenceId), [stopped.occurrenceId]);
+      h.svc.campaignForgeReadNow = async (_campaign, refs) => {
+        assert.deepEqual(refs, [{ repository: stopped.snapshot.repository, number: stopped.snapshot.pullRequest }]);
+        const checks = { state: "passing" as const, passing: 1, failing: 0, pending: 0 };
+        return [{ ref: refs[0]!, observation: { state: "merged", headSha: stopped.snapshot.headSha, draft: false,
+          baseRef: "main", reviewDecision: "approved", checks, requiredChecks: checks,
+          mergeQueue: null, mergeCommitSha: "c".repeat(40) } }];
+      };
+      await h.svc.retryLifecycleMergeSettlements(now + 60_000);
+      assert.equal(stopped.state().status, "consumed");
+    } finally { h.db.close(); }
+  });
 }
 
 const humanScopeAddition = (h: ReturnType<typeof harness>, requestId: string, number: number, expectedRevision = 1) =>
@@ -4223,6 +4945,31 @@ test("#4066 case A: after the requester withdraws the person's pending publicati
   } finally { h.db.close(); }
 });
 
+test("workflow approval card request IDs bind exact occurrences and caller request IDs cannot be reused (#4537)", () => {
+  const h = harness();
+  try {
+    const create = (requestId: string, title: string) => h.svc.createWorkflowDecision("child", { requestId, resourceKey: "publication-card",
+      resourceSnapshot: { category: "follow_up_issue_publication", repository: "team/repo", sanitizedTitle: title, sanitizedBody: body, labels: [] } });
+    const first = create("caller-one", "First Payload");
+    assert.ok(first.ok, first.error ?? "first card");
+    const card = h.db.getSession("child")!.pendingApproval!;
+    assert.equal(card.requestId, first.data!.occurrenceId);
+    assert.notEqual(card.requestId, first.data!.requestId);
+    assert.ok(h.svc.withdrawWorkflowDecision("child", first.data!.occurrenceId, { reason: "Revise payload" }).ok);
+    const replacement = create("caller-two", "Changed Payload");
+    assert.ok(replacement.ok, replacement.error ?? "replacement card");
+    // The database also enforces caller ID uniqueness, independently of the unique card ID.
+    assert.throws(() => h.db.raw().prepare("UPDATE workflow_decisions SET request_id=? WHERE occurrence_id=?")
+      .run("caller-one", replacement.data!.occurrenceId), /UNIQUE constraint failed/);
+    assert.equal(h.db.getSession("child")!.pendingApproval!.requestId, replacement.data!.occurrenceId);
+    const stale = h.svc.approve("child", card.requestId, "approve", { kind: "human", id: h.principal.userId });
+    assert.equal(stale.status, 409);
+    assert.equal(h.db.workflowDecisionByOccurrence(replacement.data!.occurrenceId)!.status, "pending");
+    assert.ok(h.svc.approve("child", replacement.data!.occurrenceId, "approve", { kind: "human", id: h.principal.userId }).ok);
+    assert.equal(h.db.workflowDecisionByOccurrence(replacement.data!.occurrenceId)!.status, "approved");
+  } finally { h.db.close(); }
+});
+
 test("#4066 case B: an admitted re-request retires the requester's person-owned publication for its recommendation, naming itself as the cause", async () => {
   for (const personApprovedFirst of [false, true]) {
     const label = personApprovedFirst ? "approved" : "pending";
@@ -4360,12 +5107,23 @@ test("a follow-up from work in the same repository, when that isn't the launch o
     assert.ok(h.approve(joined.data!).ok);
     assert.deepEqual(h.db.getSession("root")!.orchestratorPolicy!.issueScope!.issues, [{ repository: "team/api", number: 50 }, { repository: "team/api", number: 77 }, { repository: "team/repo", number: 100 }]);
     assert.deepEqual(h.db.getSession("root")!.orchestratorPolicy!.issueNumbers, [100], "the launch repository's numbers are unchanged");
-    // It was published by the child's own login: Wollipog never performed it, and refuses to.
+    // The requester may also choose managed publication in its own repository (#4537), which
+    // records a forge-verified receipt instead of relying on an agent's claimed issue number.
     const local = recordPublication(h, "team/api", "Second api repair", origin.id);
     const own = await h.svc.createWorkflowDecisionWithVideo("child", { requestId: "own-repository", resourceKey: "own-repository", resourceSnapshot: local });
     assert.ok(h.svc.resolveWorkflowDecision("root", "child", own.data!.occurrenceId, { outcome: "approve" }, "orchestrator", { kind: "agent", id: "root" }, () => true).ok);
+    const beforeManaged = h.hub.requestFromRunner;
+    h.hub.requestFromRunner = async (runnerId, requestId, message, timeout) => {
+      if (message.type !== "forge_decision_action") return beforeManaged(runnerId, requestId, message, timeout);
+      assert.equal(runnerId, "r2");
+      assert.equal(message.location?.repository, "team/api");
+      return { type: "forge_decision_action_result", requestId, sessionId: message.sessionId, occurrenceId: message.occurrenceId,
+        outcome: "published", issue: 78 };
+    };
     const notRouted = await h.svc.executeWorkflowDecision("child", own.data!.occurrenceId, { resourceDigest: own.data!.resourceDigest });
-    assert.equal(notRouted.status, 403, notRouted.error ?? "");
+    assert.ok(notRouted.ok, notRouted.error ?? "managed own-repository publication");
+    assert.equal(notRouted.data!.status, "consumed");
+    assert.equal(notRouted.data!.forgeAction?.publicationVerified, true);
   } finally { h.db.close(); }
 });
 
@@ -4407,12 +5165,15 @@ function multiRepositoryCampaign() {
   const inspections: string[] = [];
   const actions: Array<{ runnerId: string; kind: string; location?: unknown; action: unknown }> = [];
   const control = { answer: (kind: string): Record<string, unknown> => kind === "issue_publication" ? { outcome: "published", issue: 77 } : { outcome: "uncertain" },
-    inspectionOk: true };
+    inspectionOk: true, readbackOk: true };
   const inner = h.hub.requestFromRunner;
   h.hub.requestFromRunner = async (runnerId, requestId, message, timeout) => {
     if (message.type === "forge_decision_action") {
       actions.push({ runnerId, kind: message.action.kind, location: message.location, action: message.action });
       return { type: "forge_decision_action_result", requestId, sessionId: message.sessionId, occurrenceId: message.occurrenceId, ...control.answer(message.action.kind) } as never;
+    }
+    if (message.type === "campaign_issue_scope" && message.operation === "inspect" && message.publication && !control.readbackOk) {
+      return { type: "campaign_issue_scope_result", requestId, sessionId: message.sessionId, ok: false, publicationFailure: "body" };
     }
     if (message.type === "campaign_issue_scope" && message.operation === "publication_inspect") {
       inspections.push(runnerId);
@@ -4424,6 +5185,7 @@ function multiRepositoryCampaign() {
     const result = { type: "campaign_launch_inspection_result" as const, requestId, workspaceId: message.workspaceId, ok: true, repository: repositories[runnerId]!,
       issueNumbers: message.issueNumbers, digest: "d".repeat(64) };
     if (!control.inspectionOk) return { ...result, ok: false, failure: "publication_refused" as const };
+    if (message.issueNumbers.length && !control.readbackOk) return { ...result, ok: false, publicationFailure: "body" as const };
     return message.issueNumbers.length ? result : { ...result, publicationDigest: issueEvidenceDigest(message.publication), duplicateSearch: "subject" as const };
   };
   const approved = async (requestId: string, snapshot: ReturnType<typeof recordPublication>) => {
@@ -4436,6 +5198,170 @@ function multiRepositoryCampaign() {
   const perform = (decision: WorkflowDecisionView) => h.svc.executeWorkflowDecision("child", decision.occurrenceId, { resourceDigest: decision.resourceDigest });
   return { h, origin, inspections, actions, control, approved, perform, runner };
 }
+
+test("a same-repository managed publication requires exact forge readback and never recreates an uncertain issue (#4537)", async () => {
+  const c = multiRepositoryCampaign();
+  try {
+    const snapshot = recordPublication(c.h, "team/repo", "Read Back the Approved Payload", c.origin("team/repo"));
+    const decision = await c.approved("own-readback", snapshot);
+    c.control.readbackOk = false;
+    const uncertain = await c.perform(decision);
+    assert.ok(uncertain.ok, uncertain.error ?? "managed publication");
+    assert.equal(uncertain.data!.status, "approved");
+    assert.equal(uncertain.data!.forgeAction?.outcome, "uncertain");
+    assert.equal(uncertain.data!.forgeAction?.publicationCreatedIssue, 77, "known creation survives failed readback");
+    assert.notEqual(uncertain.data!.forgeAction?.publicationVerified, true);
+    assert.equal(c.actions[0]!.runnerId, "r");
+    assert.deepEqual(c.actions[0]!.location, { workspaceId: "w", workspacePath: "/repos/test", repository: "team/repo" });
+    c.control.readbackOk = true;
+    c.control.answer = () => ({ outcome: "already_published", issue: 78 });
+    const copied = await c.perform(decision);
+    assert.equal(copied.data!.status, "approved");
+    assert.equal(copied.data!.forgeAction?.outcome, "uncertain", "a copied matching payload is not the known created issue");
+    assert.equal((c.actions.at(-1)!.action as { issue?: number }).issue, 77, "the server pins the observation to its creation receipt");
+    c.control.answer = () => ({ outcome: "already_published", issue: 77 });
+    const reconciled = await c.perform(decision);
+    assert.ok(reconciled.ok, reconciled.error ?? "readback retry");
+    assert.equal(reconciled.data!.status, "consumed");
+    assert.equal(reconciled.data!.forgeAction?.publicationVerified, true);
+    assert.equal(reconciled.data!.forgeAction?.publishedIssue, 77);
+    assert.deepEqual(c.actions.map((action) => action.kind), ["issue_publication", "issue_publication_observe", "issue_publication_observe"]);
+  } finally { c.h.db.close(); }
+});
+
+test("a managed own-repository publication cannot hand creation to manual consumption while in flight or uncertain (#4537)", async () => {
+  for (const authority of ["human", "orchestrator"] as const) {
+    const c = multiRepositoryCampaign();
+    let release!: () => void;
+    try {
+      const snapshot = recordPublication(c.h, "team/repo", "Create Exactly Once", c.origin("team/repo"));
+      const requested = authority === "human" ? c.h.svc.createWorkflowDecision("child", {
+        requestId: "manual-or-managed", resourceKey: "manual-or-managed", resourceSnapshot: snapshot }) : null;
+      if (requested) assert.ok(requested.ok, requested.error ?? "human publication");
+      const decision = requested?.data ?? await c.approved("manual-or-managed", snapshot);
+      assert.equal(decision.authority, authority);
+      if (authority === "human") assert.ok(c.h.svc.resolveWorkflowDecision("root", "child", decision.occurrenceId,
+        { outcome: "approve" }, "human", { kind: "human", id: c.h.principal.userId }, () => true).ok);
+      const inner = c.h.hub.requestFromRunner;
+      let reading!: () => void;
+      const readback = new Promise<void>((resolve) => { reading = resolve; });
+      const blocked = new Promise<void>((resolve) => { release = resolve; });
+      c.h.hub.requestFromRunner = async (runner, id, message, timeout) => {
+        if (message.type === "campaign_issue_scope" && message.operation === "inspect" && message.publication) {
+          reading(); await blocked;
+        }
+        return inner(runner, id, message, timeout);
+      };
+      c.control.readbackOk = false;
+      const executing = c.perform(decision);
+      await readback;
+      const consume = () => c.h.svc.consumeWorkflowDecision("child", decision.occurrenceId, { resourceSnapshot: decision.resourceSnapshot });
+      assert.equal((await consume()).status, 409, "a dispatched create owns the occurrence before readback returns");
+      release();
+      const uncertain = await executing;
+      assert.equal(uncertain.data!.forgeAction?.publicationCreatedIssue, 77);
+      assert.equal((await consume()).status, 409, "failed readback cannot hand an already-created issue to a manual writer");
+      assert.equal(c.h.db.workflowDecisionByOccurrence(decision.occurrenceId)!.status, "approved");
+      c.control.readbackOk = true;
+      c.control.answer = () => ({ outcome: "already_published", issue: 77 });
+      assert.equal((await c.perform(decision)).data!.status, "consumed");
+      assert.deepEqual(c.actions.map((action) => action.kind), ["issue_publication", "issue_publication_observe"]);
+    } finally { release?.(); c.h.db.close(); }
+  }
+});
+
+test("a managed publication proven not sent can use manual consumption even after the attempt cap (#4537)", async () => {
+  const c = multiRepositoryCampaign();
+  try {
+    const decision = await c.approved("not-sent-fallback", recordPublication(c.h, "team/repo", "Publish After a Proven Refusal", c.origin("team/repo")));
+    const inner = c.h.hub.requestFromRunner;
+    let writes = 0;
+    c.h.hub.requestFromRunner = async (runner, id, message, timeout) => {
+      if (message.type === "forge_decision_action") { writes++; throw new RunnerRequestNotSentError(); }
+      return inner(runner, id, message, timeout);
+    };
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const refused = await c.perform(decision);
+      assert.equal(refused.data!.forgeAction?.outcome, "refused");
+      assert.equal(refused.data!.forgeAction?.publicationCreatedIssue, undefined);
+      assert.equal(refused.data!.status, "approved");
+    }
+    assert.equal((await c.perform(decision)).status, 409, "the bounded managed attempt cap still applies");
+    const manual = await c.h.svc.consumeWorkflowDecision("child", decision.occurrenceId, { resourceSnapshot: decision.resourceSnapshot });
+    assert.equal(manual.data?.status, "consumed", manual.error ?? "manual consumption after a proven no-op");
+    assert.equal(writes, 5);
+    assert.equal((await c.perform(decision)).status, 409, "consumption cannot be reused for managed creation");
+  } finally { c.h.db.close(); }
+});
+
+test("confirmed publication is consumed when policy changes during its readback, while new dispatch stays gated (#4537)", async () => {
+  const c = multiRepositoryCampaign();
+  try {
+    const decision = await c.approved("revision-during-readback", recordPublication(c.h, "team/repo", "Record the Created Issue", c.origin("team/repo")));
+    const inner = c.h.hub.requestFromRunner;
+    c.h.hub.requestFromRunner = async (runner, id, message, timeout) => {
+      const result = await inner(runner, id, message, timeout);
+      if (message.type === "campaign_issue_scope" && message.operation === "inspect" && message.publication) {
+        c.h.db.raw().prepare("UPDATE sessions SET parent_control_policy_revision=parent_control_policy_revision+1 WHERE id='root'").run();
+      }
+      return result;
+    };
+    const performed = await c.perform(decision);
+    assert.equal(performed.data!.status, "consumed", "an approval used before the revision change records its completed effect");
+    assert.equal(performed.data!.forgeAction?.outcome, "published");
+    assert.equal(performed.data!.forgeAction?.publicationVerified, true);
+    assert.equal((await c.perform(decision)).status, 409);
+    assert.equal(c.actions.length, 1);
+  } finally { c.h.db.close(); }
+});
+
+test("manual consumption rechecks managed ownership after its publication freshness read yields (#4537)", async () => {
+  const c = multiRepositoryCampaign();
+  let release!: () => void;
+  try {
+    const decision = await c.approved("consume-read-race", recordPublication(c.h, "team/repo", "Fence the Second Writer", c.origin("team/repo")));
+    const inner = c.h.hub.requestFromRunner;
+    let reading!: () => void;
+    const read = new Promise<void>((resolve) => { reading = resolve; });
+    const blocked = new Promise<void>((resolve) => { release = resolve; });
+    let first = true;
+    c.h.hub.requestFromRunner = async (runner, id, message, timeout) => {
+      if (first && message.type === "campaign_issue_scope" && message.operation === "publication_inspect") {
+        first = false; reading(); await blocked;
+      }
+      return inner(runner, id, message, timeout);
+    };
+    const consuming = c.h.svc.consumeWorkflowDecision("child", decision.occurrenceId, { resourceSnapshot: decision.resourceSnapshot });
+    await read;
+    c.control.readbackOk = false;
+    assert.equal((await c.perform(decision)).data!.forgeAction?.outcome, "uncertain");
+    release();
+    assert.equal((await consuming).status, 409);
+    assert.equal(c.h.db.workflowDecisionByOccurrence(decision.occurrenceId)!.status, "approved");
+    assert.equal(c.actions.length, 1);
+  } finally { release?.(); c.h.db.close(); }
+});
+
+test("a publication revoked during readback records the confirmed effect without resurrecting the approval (#4537)", async () => {
+  const c = multiRepositoryCampaign();
+  try {
+    const decision = await c.approved("revoked-during-readback", recordPublication(c.h, "team/repo", "Record Without Reauthorizing", c.origin("team/repo")));
+    const inner = c.h.hub.requestFromRunner;
+    c.h.hub.requestFromRunner = async (runner, id, message, timeout) => {
+      const result = await inner(runner, id, message, timeout);
+      if (message.type === "campaign_issue_scope" && message.operation === "inspect" && message.publication) {
+        assert.ok(c.h.svc.withdrawWorkflowDecision("child", decision.occurrenceId, { reason: "Authority withdrawn after dispatch" }).ok);
+      }
+      return result;
+    };
+    const performed = await c.perform(decision);
+    assert.equal(performed.data!.status, "revoked");
+    assert.equal(performed.data!.forgeAction?.outcome, "published", "a known completed effect is not reported as an uncertain create");
+    assert.equal(performed.data!.forgeAction?.publicationCreatedIssue, 77);
+    assert.equal((await c.perform(decision)).status, 409);
+    assert.equal(c.actions.length, 1);
+  } finally { c.h.db.close(); }
+});
 
 test("a publication in another repository is created through a Location of it with that runner's login, and the requester's is never used (#4119)", async () => {
   const c = multiRepositoryCampaign();
@@ -4545,7 +5471,7 @@ test("a follow-up from a non-launch repository publishes into the launch reposit
     const web = await c.approved("to-web", toWeb);
     assert.deepEqual(publicationEvidence(h.db, h.db.getSession("root")!, toWeb)?.lineage, { target: "team/web", origins: ["team/api#50"] });
     assert.ok((await c.perform(web)).ok);
-    assert.deepEqual(c.inspections, ["r3", "r3"]);
+    assert.deepEqual(c.inspections, ["r3", "r3", "r3"], "proposal inspection, execution freshness, and created-issue readback");
     assert.deepEqual(c.actions.map((action) => [action.runnerId, action.location]),
       [["r3", { workspaceId: "b", workspacePath: "/repos/web", repository: "team/web" }]]);
 
@@ -4835,4 +5761,29 @@ test("#4333 malformed lineage is refused before canonicalization without creatin
       } finally { h.db.close(); }
     });
   }
+});
+
+for (const full of [true, false]) test(`a human-owned root closure ${full ? "allows" : "holds"} unrelated continuation work (#4536)`, async () => {
+  const h = harness(full);
+  try {
+    const result = await h.svc.requestGithubIssueClosure("root", { requestId: "closure-wait", issue: 100, reason: "completed",
+      explanation: "Delivery needs the owner's review", evidence: ["Incomplete delivery proof"] });
+    assert.ok(result.ok && result.data?.decision, result.error ?? "closure created");
+    const decision = result.data.decision;
+    assert.equal(decision.authority, "human", "delivery gaps retain human authority");
+    h.svc.onSessionStatus("root", "idle");
+    assert.equal(h.db.getSession("root")!.status, full ? "idle" : "input_required");
+    const at = Date.now();
+    h.db.recordCampaignContinuationEvent({ campaignSessionId: "root", eventId: "unrelated-child", kind: "child_ready",
+      subjectSessionId: "child", subjectStatus: "idle", now: at });
+    h.svc.retryDuePrompts(at + 30_001);
+    assert.equal(h.db.latestCampaignContinuation("root") !== null, full);
+    if (full) {
+      assert.equal(h.db.campaignContinuationAdmission("root").state, "available");
+      assert.notEqual(h.db.campaignProjection("root")!.continuation?.state, "held");
+      assert.ok(h.db.campaignRecovery.projection("root").records.every(record => !record.dispatchFenced));
+    }
+    assert.equal(h.db.workflowDecisionByOccurrence(decision.occurrenceId)!.status, "pending");
+    assert.equal(h.state.executes, 0, "a continuation grants no closure authority");
+  } finally { h.db.close(); }
 });

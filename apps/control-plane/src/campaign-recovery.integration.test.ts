@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { BACKGROUND_JOB_STALL_MS, DEFAULT_ORCHESTRATOR_DEFAULTS, HUMAN_ONLY_PARENT_CONTROL_POLICY, PROTOCOL_VERSION,
+import { BACKGROUND_JOB_STALL_MS, DEFAULT_ORCHESTRATOR_DEFAULTS, HUMAN_ONLY_PARENT_CONTROL_POLICY, PROTOCOL_VERSION, issueClosureDeliveryGap,
   type CampaignBudgetAuthority, type CampaignForgePullRequestObservation, type PendingApproval, type RunnerMetadata,
   type GithubIssueClosureSnapshot, type SessionSnapshot } from "@wollipog/protocol";
 import { closureDeliveryGaps } from "./campaign-issue-authority.js";
@@ -15,6 +15,10 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DurableCommandStore, isDurableSessionCommandMessage } from "../../runner/src/durable-command-store.js";
+import Fastify from "fastify";
+import { registerCampaignRecoveryExtensionRoutes, recoveryExtensionContext } from "./campaign-recovery-extensions.js";
+import type { AuthPrincipal } from "./identity.js";
+import { RECOVERY_PROMPT_PREFIX } from "./campaign-recovery-decision.js";
 
 function fixture(budgetAuthority?: CampaignBudgetAuthority, completion?: "retain" | "stop_and_archive") {
   const db = ControlPlaneDb.open(":memory:");
@@ -902,6 +906,304 @@ function completedPrFixture() {
   return { ...h, now, itemId, ref, observation };
 }
 
+test("owner API restores the original requester separately and retains worktree and review history", async () => {
+  const h = completedPrFixture();
+  const app = Fastify();
+  let principal: AuthPrincipal = { ...h.identity, kind: "human", actorId: h.identity.userId };
+  registerCampaignRecoveryExtensionRoutes(app, { db: h.db, requestPrincipal: () => principal });
+  const base = "/api/sessions/root/campaign/recovery-extensions";
+  const post = (path: string, payload: unknown) => app.inject({ method: "POST", url: base + path,
+    headers: { "content-type": "application/json" }, payload: JSON.stringify(payload) });
+  try {
+    // All state below belongs to this isolated in-memory fixture. No live worker is restored.
+    const worktree = { id: "preserved", path: "/fixture/original", branch: "original-branch", source: "created",
+      pullRequest: { url: "https://github.com/picoduck/wollipog/pull/42", state: "open", headOid: h.observation.headSha } };
+    h.db.raw().prepare("UPDATE sessions SET worktrees=?,worktree_path=? WHERE id='child'").run(JSON.stringify([worktree]), worktree.path);
+    h.db.raw().prepare(`INSERT INTO review_sessions(review_session_id,requester_session_id,runner_id,repository,pr_number,
+      head_sha,reviewer,state,created_at,updated_at,round_json,output) VALUES('historical-review','child','r','picoduck/wollipog',42,?,
+      'claude-code','completed',1,2,?,?)`).run(h.observation.headSha,
+      JSON.stringify({ epoch: 2, round: 3, attempt: 1, findings: ["retained finding"] }), "Original report");
+    const before = h.db.raw().prepare("SELECT * FROM review_sessions").all();
+    const obs = { action: "repair_checks" as const, owner: "orchestrator" as const, reason: "failed_checks" as const,
+      resource: { kind: "pull_request" as const, sessionId: "root", repository: h.ref.repository,
+        pullRequest: h.ref.number, occurrenceId: h.observation.headSha }, signal: "failed" };
+    for (let n = 0; n < 4; n++) {
+      h.db.campaignRecovery.synchronize("root", h.db.getSession("root")!.parentControlPolicy!.revision, true, [{ ...obs, signal: String(n) }], h.now + n);
+      h.db.campaignRecovery.dispatchDue("root", h.db.getSession("root")!.parentControlPolicy!.revision, h.now + n, () => {});
+    }
+    h.db.campaignRecovery.synchronize("root", h.db.getSession("root")!.parentControlPolicy!.revision, true, [obs], h.now + 5);
+    const record = h.db.campaignRecovery.activeRecords("root")[0]!;
+    principal = { kind: "agent", actorId: "root", organizationId: h.identity.organizationId,
+      credentialSessionId: "root", orchestrator: true, delegatedScope: h.db.sessionScope("root")! };
+    assert.equal((await post("/preview", { recoveryId: record.id, extraInstructions: 1 })).statusCode, 403);
+    principal = { ...h.identity, kind: "human", actorId: h.identity.userId };
+    const preview = await post("/preview", { recoveryId: record.id, extraInstructions: 1 });
+    assert.equal(preview.statusCode, 200, preview.body);
+    assert.equal(preview.json().restorationRequired, true);
+    const payload = { requestId: "owner-one", snapshot: preview.json().snapshot };
+    assert.equal((await post("/apply", payload)).statusCode, 409, "admission never restores an archived requester");
+    assert.equal(h.db.getSession("child")!.archived, true);
+    h.db.setSessionArchived("child", false, h.now + 6);
+    const restored = await post("/preview", { recoveryId: record.id, extraInstructions: 1 });
+    assert.equal(restored.statusCode, 200, restored.body);
+    payload.snapshot = restored.json().snapshot;
+    h.db.raw().prepare(`INSERT INTO review_sessions(review_session_id,requester_session_id,runner_id,repository,pr_number,
+      head_sha,reviewer,state,created_at,updated_at) VALUES('replacement-review','deleted-original','r','picoduck/wollipog',42,?,
+      'claude-code','completed',1,2)`).run(h.observation.headSha);
+    assert.equal((await post("/apply", payload)).statusCode, 409, "unknown original ownership cannot be erased by replacement");
+    h.db.raw().prepare("DELETE FROM review_sessions WHERE review_session_id='replacement-review'").run();
+    assert.equal((await post("/apply", { ...payload, snapshot: { ...payload.snapshot, ownerUserId: "another-owner" } })).statusCode, 409);
+    assert.equal((await post("/preview", { recoveryId: record.id, extraInstructions: 100 })).statusCode, 409);
+    assert.equal((await post("/apply", { requestId: "malformed", snapshot: { record: {} } })).statusCode, 409);
+    h.db.campaignForgeObservations.record("root", "r", [{ ref: h.ref, observation: { ...h.observation,
+      checks: { state: "passing", failing: 0, passing: 1, pending: 0 },
+      requiredChecks: { state: "passing", failing: 0, passing: 1, pending: 0 } } }], Date.now());
+    assert.equal((await post("/apply", payload)).statusCode, 409, "repaired checks invalidate the preview before the next sweep");
+    h.db.campaignForgeObservations.record("root", "r", [{ ref: h.ref, observation: h.observation }], Date.now());
+    const stale = { ...payload, snapshot: { ...payload.snapshot, record: { ...record, attempts: 3 } } };
+    assert.equal((await post("/apply", stale)).statusCode, 409);
+    const applied = await post("/apply", payload);
+    assert.equal(applied.statusCode, 200, applied.body);
+    assert.equal((await post("/apply", payload)).body, applied.body, "lost response reconciles the same receipt");
+    const context = recoveryExtensionContext(h.db, "root", record, Date.now())!;
+    h.db.raw().prepare("UPDATE sessions SET worktrees=? WHERE id='child'").run(JSON.stringify([
+      { ...worktree, pullRequest: { ...worktree.pullRequest, mergeQueue: { position: 1 } } }]));
+    assert.equal(recoveryExtensionContext(h.db, "root", record, Date.now())!.binding, context.binding,
+      "routine reconciliation metadata does not change authority or worktree identity");
+    h.db.raw().prepare("UPDATE sessions SET worktrees=? WHERE id='child'").run(JSON.stringify([worktree]));
+    h.recovery.maintain(Date.now());
+    assert.equal(h.db.campaignRecovery.activeRecords("root")[0]!.attempts, 5);
+    assert.deepEqual(h.db.raw().prepare("SELECT * FROM review_sessions").all(), before);
+    assert.deepEqual(h.db.getSession("child")!.worktrees, [worktree]);
+    assert.equal(h.db.getSession("child")!.worktreePath, worktree.path);
+    assert.equal((await post("/owner-one/revoke", {})).statusCode, 200);
+    assert.equal((await post("/apply", payload)).json().receipt.revokedAt !== null, true, "retry cannot reauthorize revoked history");
+  } finally { await app.close(); h.db.close(); }
+});
+
+function handedOffRecoveryFixture() {
+  const h = completedPrFixture();
+  const { db, svc, ref, itemId, now } = h;
+  h.metadata.agents[0]!.capabilities = { models: [{ id: "gpt-6.1-sol", displayName: "Fixture", default: true, defaultEffort: "high" }],
+    effortLevels: ["high"], slashCommands: [], supportsImages: true, supportsApprovals: true, permissionModes: ["default"] };
+  db.registerRunner(h.metadata, now, PROTOCOL_VERSION);
+  const branch = "original-work";
+  const worktree = { id: "preserved", path: "/fixture/original", branch, source: "created" };
+  // The archived requester has preserved inventory but no selected path. The pre-handoff
+  // recovery record remains exhausted and fenced even after it stops being a forge target.
+  db.raw().prepare("UPDATE sessions SET worktrees=?,worktree_path=NULL WHERE id='child'").run(JSON.stringify([worktree]));
+  db.updateSessionStatus("child", "stopped", now, RUNNER_REPORTED_STOP);
+  db.raw().prepare(`INSERT INTO review_sessions(review_session_id,requester_session_id,runner_id,repository,pr_number,
+    head_sha,reviewer,state,created_at,updated_at,round_json,output) VALUES('original-review','child','r',?,42,?,
+    'claude-code','completed',1,2,?,?)`).run(ref.repository, h.observation.headSha,
+    JSON.stringify({ epoch: 2, round: 4, attempt: 1 }), "Original report");
+  const revision = db.getSession("root")!.parentControlPolicy!.revision;
+  const observation = { ...h.observation, headBranch: { name: branch, tipSha: h.observation.headSha } };
+  const previousApproval = db.createWorkflowDecision({ requestId: "previous-rerun", occurrenceId: "workflow_previous_rerun",
+    sessionId: "child", controllingSessionId: "root", authority: "human", category: "ci_rerun", resourceKey: "previous-rerun",
+    resourceSnapshot: { category: "ci_rerun", repository: ref.repository, runId: 191, attempt: 1, headSha: observation.headSha },
+    resourceDigest: "b".repeat(64), policyRevision: revision, createdAt: now - 3 })!.decision;
+  assert.ok(db.resolveWorkflowDecision(previousApproval.occurrenceId, "human", "approved", now - 2));
+  assert.equal(db.markWorkflowDecisionRevoked(previousApproval.occurrenceId, now - 1)?.status, "revoked");
+  const failure = { action: "repair_checks" as const, reason: "failed_checks" as const, owner: "orchestrator" as const,
+    signal: "failure", resource: { kind: "pull_request" as const, sessionId: "root", repository: ref.repository,
+      pullRequest: ref.number, occurrenceId: observation.headSha } };
+  for (let n = 0; n < 4; n++) {
+    db.campaignRecovery.synchronize("root", revision, true, [{ ...failure, signal: `failure-${n}` }], now + n);
+    db.campaignRecovery.dispatchDue("root", revision, now + n, () => {});
+  }
+  db.campaignRecovery.synchronize("root", revision, false, [], now + 4);
+  db.campaignRecovery.synchronize("root", revision, true, [failure], now + 5);
+  assert.ok(db.campaignWorkLedger.updateItem("root", "root", { workItemId: itemId,
+    handoff: { responsibleActor: "human", reason: "Recovery exhausted", nextAction: "Restore the original requester when exact recovery is available." } }, now + 6).ok);
+  db.campaignRecovery.synchronize("root", revision, true, [], now + 7);
+  const record = db.campaignRecovery.pullRequestRecords("root", ref.repository, ref.number)[0]!;
+  assert.deepEqual({ state: record.state, reason: record.reason, attempts: record.attempts, maxAttempts: record.maxAttempts,
+    dispatchFenced: record.dispatchFenced },
+  { state: "resolved", reason: "attempts_exhausted", attempts: 4, maxAttempts: 4, dispatchFenced: true });
+  assert.equal(db.campaignRecovery.activeRecords("root").some(active => active.id === record.id), false);
+  assert.equal(recoveryExtensionContext(db, "root", record, now), null);
+  const owner = db.operatingHumanPrincipal(h.identity.userId, h.identity.organizationId)!;
+  const actor = { kind: "human" as const, id: owner.userId };
+  const read = async (id: string, refs: readonly typeof ref[]) => {
+    const results = refs.map(target => ({ ref: target, observation }));
+    db.campaignForgeObservations.record(id, "r", results, Date.now());
+    return results;
+  };
+  svc.campaignForgeReadNow = read;
+  const request = (requestId = "recover", after?: number) => svc.requestCampaignPrRecovery("root",
+    { requestId, repository: ref.repository, pullRequest: ref.number, headSha: observation.headSha, after },
+    "requesting-thread", async () => owner, id => assert.equal(id, "child"));
+  const resolve = (occurrenceId: string, outcome: "approve" | "deny") =>
+    svc.resolveWorkflowDecision("root", "root", occurrenceId, { outcome }, "human", actor, () => true);
+  let passes = 0;
+  const tick = async () => {
+    svc.retryDuePrompts(Date.now() + 31_000 * ++passes);
+    await new Promise<void>(done => setImmediate(done));
+  };
+  return { ...h, owner, observation, worktree, record, read, request, resolve, tick };
+}
+
+test("typed recovery restores the archived requester and dispatches one bounded original-worktree prompt", async () => {
+  const h = handedOffRecoveryFixture();
+  const { db, svc, sent, record, worktree } = h;
+  try {
+    const reviews = db.raw().prepare("SELECT * FROM review_sessions").all();
+    const handoff = db.campaignWorkLedger.pullRequestWorkItems("root").get(`${h.ref.repository}#42`)!.handoff;
+    svc.selectCampaignRecoveryWorktree = async (id, path) => {
+      assert.equal(id, "child");
+      assert.equal(path, worktree.path);
+      db.setWorktreePath(id, path);
+      return true;
+    };
+    const requested = await h.request();
+    assert.ok(requested.ok, requested.error ?? "recovery request refused");
+    const decision = requested.data!;
+    assert.equal(decision.authority, "human");
+    assert.equal(db.getSession("root")!.pendingApproval?.occurrenceId, decision.occurrenceId);
+    assert.equal(db.getSession("root")!.status, "idle", "the Inbox card is asynchronous");
+    assert.ok((await h.request()).ok);
+    assert.equal(svc.resolveWorkflowDecision("root", "root", decision.occurrenceId, { outcome: "approve" }, "orchestrator",
+      { kind: "agent", id: "root" }, () => true).status, 403);
+    svc.campaignForgeReadNow = async () => null;
+    assert.equal((await h.request()).data?.occurrenceId, decision.occurrenceId, "lost responses can be reconciled during a forge gap");
+    assert.ok(svc.approve("root", decision.occurrenceId, "approve", { kind: "human", id: h.owner.userId }).ok);
+    await h.tick();
+    assert.equal(db.getSession("child")!.archived, true, "a missing read cannot spend or restore from cached proof");
+    assert.equal(db.campaignRecovery.record("root", record.id)!.attempts, 4);
+    svc.campaignForgeReadNow = h.read;
+    await h.tick();
+    assert.equal(db.getSession("child")!.worktreePath, worktree.path, JSON.stringify({
+      decision: db.workflowDecisionByOccurrence(decision.occurrenceId)?.status,
+      admission: db.campaignRequesterRecoveryAdmission("root"),
+      budget: db.campaignBudgets.admissionError("child"),
+      record: db.campaignRecovery.record("root", record.id),
+      worker: db.getSession("child")?.status,
+    }));
+    assert.equal(db.getSession("child")!.archived, true);
+    await h.tick();
+    assert.equal(db.getSession("child")!.archived, false);
+    assert.equal(db.getSession("child")!.status, "starting");
+    assert.equal(sent.filter(message => (message as { type: string }).type === "start_session").length, 1);
+    db.updateSessionStatus("child", "idle", Date.now());
+    await h.tick();
+    await h.tick();
+    const commandId = RECOVERY_PROMPT_PREFIX + decision.occurrenceId;
+    const command = db.getSessionPromptCommand(commandId);
+    assert.equal(command?.sessionId, "child");
+    assert.equal(db.getSession("child")!.effort, "high", "ordinary default effort resolution leaves this recovery current");
+    assert.match(command!.payloadJson, /owner approved one recovery instruction/u);
+    assert.equal(db.workflowDecisionByOccurrence(decision.occurrenceId)?.status, "consumed");
+    assert.equal(db.campaignRecovery.record("root", record.id)!.attempts, 5);
+    assert.equal(db.campaignRecovery.record("root", record.id)!.dispatchFenced, true);
+    assert.deepEqual(db.raw().prepare("SELECT * FROM review_sessions").all(), reviews);
+    assert.deepEqual(db.getSession("child")!.worktrees, [worktree]);
+    assert.deepEqual(db.campaignWorkLedger.pullRequestWorkItems("root").get(`${h.ref.repository}#42`)!.handoff, handoff);
+    assert.equal(h.resolve(decision.occurrenceId, "approve").data?.status, "consumed");
+    assert.equal(db.campaignRecovery.extensions("root").length, 1);
+    assert.equal(db.workflowDecisionByOccurrence("workflow_previous_rerun")?.status, "revoked");
+    assert.ok(sent.some(message => (message as { commandId?: string }).commandId === commandId));
+    const deliveries = () => sent.filter(message => (message as { commandId?: string }).commandId === commandId).length;
+    const beforeGap = deliveries();
+    db.campaignForgeObservations.record("root", "r", [{ ref: h.ref, failure: "forge_unreachable" }], Date.now());
+    await h.tick();
+    assert.equal(deliveries(), beforeGap, "a durable resend is held during a forge read gap");
+    db.campaignForgeObservations.record("root", "r", [{ ref: h.ref, observation: h.observation }], Date.now());
+    await h.tick();
+    assert.ok(deliveries() > beforeGap, "the same durable identity is retried once the forge answers");
+    assert.equal(db.campaignRecovery.record("root", record.id)!.attempts, 5);
+  } finally { db.close(); }
+});
+
+test("typed recovery retains explicit denial and revokes stale worktree or head directions", async () => {
+  for (const change of ["denied", "worktree", "head"] as const) {
+    const h = handedOffRecoveryFixture();
+    try {
+      const requested = await h.request();
+      assert.ok(requested.ok, requested.error ?? "recovery request refused");
+      const { occurrenceId } = requested.data!;
+      if (change === "denied") {
+        assert.ok(h.resolve(occurrenceId, "deny").ok);
+        assert.match((await h.request("new-id")).error!, /declined/u);
+      } else {
+        if (change === "worktree") h.db.raw().prepare("UPDATE sessions SET worktrees='[]' WHERE id='child'").run();
+        else h.db.campaignForgeObservations.record("root", "r", [{ ref: h.ref,
+          observation: { ...h.observation, headSha: "b".repeat(40) } }], Date.now());
+        assert.equal(h.resolve(occurrenceId, "approve").ok, false);
+        assert.equal(h.db.workflowDecisionByOccurrence(occurrenceId)?.status, "revoked");
+      }
+      assert.equal(h.db.getSession("child")!.archived, true);
+      assert.equal(h.db.campaignRecovery.record("root", h.record.id)!.attempts, 4);
+    } finally { h.db.close(); }
+  }
+});
+
+test("typed recovery retires an interrupted restoration without replaying the launch", async () => {
+  const h = handedOffRecoveryFixture();
+  try {
+    h.db.setWorktreePath("child", h.worktree.path);
+    const requested = await h.request();
+    assert.ok(requested.ok, requested.error ?? "recovery request refused");
+    const { occurrenceId } = requested.data!;
+    assert.ok(h.resolve(occurrenceId, "approve").ok);
+    await h.tick();
+    assert.equal(h.db.getSession("child")!.status, "starting");
+    h.db.updateSessionStatus("child", "failed", Date.now());
+    await h.tick();
+    assert.equal(h.db.workflowDecisionByOccurrence(occurrenceId)?.status, "revoked");
+    assert.equal(h.sent.filter(message => (message as { type: string }).type === "start_session").length, 1);
+    assert.equal(h.db.campaignRecovery.record("root", h.record.id)!.attempts, 4);
+    const replacement = await h.request("after-failure");
+    assert.ok(replacement.ok, replacement.error ?? "a new exact decision should be possible");
+    assert.notEqual(replacement.data!.occurrenceId, occurrenceId);
+    assert.equal(replacement.data!.status, "pending");
+  } finally { h.db.close(); }
+});
+
+test("typed recovery retires a turn that cannot preserve the original permission mode", async () => {
+  const h = handedOffRecoveryFixture();
+  try {
+    const base = h.metadata.agents[0]!;
+    h.metadata.agents.push({ ...base, id: "claude", driver: "claude-code", command: "claude",
+      capabilities: { ...base.capabilities!, models: [], effortLevels: [], permissionModes: ["default"] } });
+    h.db.registerRunner(h.metadata, Date.now(), PROTOCOL_VERSION);
+    h.db.raw().prepare("UPDATE sessions SET driver='claude-code',agent_id='claude',permission_mode='bypassPermissions' WHERE id='child'").run();
+    h.db.setSessionArchived("child", false, Date.now());
+    h.db.setWorktreePath("child", h.worktree.path);
+    h.db.updateSessionStatus("child", "idle", Date.now());
+    const requested = await h.request();
+    assert.ok(requested.ok, requested.error ?? "recovery request refused");
+    const { occurrenceId } = requested.data!;
+    assert.ok(h.resolve(occurrenceId, "approve").ok);
+    await h.tick();
+    assert.equal(h.db.workflowDecisionByOccurrence(occurrenceId)?.status, "revoked");
+    assert.equal(h.db.getSession("child")?.permissionMode, "bypassPermissions");
+    assert.equal(h.db.getSessionPromptCommand(RECOVERY_PROMPT_PREFIX + occurrenceId), null);
+    assert.equal(h.db.campaignRecovery.record("root", h.record.id)!.attempts, 4);
+  } finally { h.db.close(); }
+});
+
+test("typed recovery requires an actual merge of an explicitly ordered predecessor", async () => {
+  const h = handedOffRecoveryFixture();
+  const before = { ...h.ref, number: 41 };
+  try {
+    assert.ok(h.db.campaignWorkLedger.updateItem("root", "root", { workItemId: h.itemId,
+      stage: { stage: "awaiting_checks", pullRequests: [before, h.ref] } }, Date.now()).ok);
+    assert.match((await h.request("ordered", 41)).error!, /PR #41 must merge/u);
+    assert.equal(h.db.getSession("root")!.pendingApproval, null);
+    h.svc.campaignForgeReadNow = async (campaignId, refs) => {
+      const results = refs.map(ref => ({ ref, observation: ref.number === 41
+        ? { ...h.observation, state: "merged" as const, mergeCommitSha: "c".repeat(40) } : h.observation }));
+      h.db.campaignForgeObservations.record(campaignId, "r", results, Date.now());
+      return results;
+    };
+    const admitted = await h.request("ordered", 41);
+    assert.ok(admitted.ok, admitted.error ?? "predecessor was not recognized");
+    const snapshot = admitted.data!.resourceSnapshot;
+    assert.equal(snapshot.category === "campaign_recovery" && snapshot.after, 41);
+  } finally { h.db.close(); }
+});
+
 for (const kind of ["checks", "forge_review", "steering", "native_objection", "native_invalid"] as const) {
   test(`recovery-only ${kind} wake delivers an actionable parent prompt`, () => {
     const h = kind.startsWith("native") ? nativeRecoveryFixture() : fixture();
@@ -1106,7 +1408,8 @@ function recordEpicClosure(h: ReturnType<typeof mergedWorkVerificationFixture>, 
     resource_snapshot, resource_digest, policy_revision, authority, status, created_at, issue_closure_result)
     VALUES (?, ?, 'root', 'root', 'issue_closure', 'issue_closure:picoduck/wollipog#2938', ?, ?, 1, ?, 'consumed', ?, ?)`)
     .run(occurrence, occurrence, JSON.stringify(snapshot), "f".repeat(64), change.authority ?? "orchestrator", h.now,
-      JSON.stringify({ outcome: change.outcome ?? "closed", completedAt: h.now }));
+      JSON.stringify({ outcome: "uncertain", completedAt: h.now }));
+  h.db.recordGithubIssueClosureResult(occurrence, { outcome: change.outcome ?? "closed", completedAt: h.now });
 }
 
 test("uncertain closures recover on upgrade, deduplicate reads, and release campaign status (#4398)", async () => {
@@ -1307,9 +1610,12 @@ test("an epic placeholder item is finished by its closure proven from members, a
     for (const [occurrence, change] of [["human", { authority: "human" }], ["uncertain", { outcome: "uncertain" }],
       ["already", { outcome: "already_closed" }], ["items", { members: false }], ["unadmitted", { admitted: false }]] as const) {
       recordEpicClosure(h, `closure-${occurrence}`, change);
+      assert.equal(h.db.memberProvenEpicClosures("root").has("picoduck/wollipog#2938"),
+        h.db.memberProvenEpicClosure("root", "picoduck/wollipog", 2938), "batch and scalar proof predicates agree");
       assert.equal(h.db.campaignRecoveryCompletion("root", h.now).state, "recovery_held", occurrence);
     }
     recordEpicClosure(h, "closure-proven");
+    assert.equal(h.db.memberProvenEpicClosures("root").has("picoduck/wollipog#2938"), true);
     assert.equal(h.db.campaignRecoveryCompletion("root", h.now).state, "complete");
     assert.equal(h.db.campaignProjection("root")!.status, "verified_complete", "no scope_removed marking is needed");
   } finally { h.db.close(); }
@@ -1322,6 +1628,44 @@ test("an epic closure proven from members does not finish the epic's own dispatc
     assert.equal(h.db.campaignRecoveryCompletion("root", h.now).state, "recovery_held", "an item with an attempt keeps its own proof");
     assert.equal(h.db.campaignProjection("root")!.status, "stuck");
   } finally { h.db.close(); }
+});
+
+test("#4403 Campaign Status finishes ended epic tracking and retains the same delivery and history gaps", () => {
+  for (const mode of ["tracking", "open", "delivery", "legacy", "legacy_undispatched"] as const) {
+    const h = mergedWorkVerificationFixture("delivered");
+    try {
+      const plan = h.svc.recordCampaignPlan("root", { planComplete: true,
+        items: [{ key: "epic-tracking", issue: { repository: "picoduck/wollipog", number: 2938 } }] });
+      assert.ok(plan.ok, plan.error ?? mode);
+      const itemId = plan.data!.items.find((item) => item.key === "epic-tracking")!.workItemId;
+      if (mode !== "legacy_undispatched") assert.ok(h.svc.assignCampaignWorkItem("root", { workItemId: itemId, childSessionId: "unaffected" }).ok);
+      if (mode === "delivery") {
+        assert.ok(h.svc.updateCampaignWorkItem("root", { workItemId: itemId, stage: { stage: "implementing" } }).ok);
+        assert.ok(h.svc.updateCampaignWorkItem("root", { workItemId: itemId, stage: null }).ok);
+      }
+      if (mode !== "open" && mode !== "legacy_undispatched") assert.ok(h.svc.updateCampaignWorkItem("root", { workItemId: itemId,
+        endAttempt: { reason: "failed", note: "Tracking completed without delivery work" } }).ok);
+      if (mode === "legacy" || mode === "legacy_undispatched") h.db.raw().prepare("INSERT INTO campaign_work_pr_history_legacy VALUES (?)").run(itemId);
+      const report = h.db.appendEvent("unaffected", { kind: "agent_message", final: true, text: "Tracking report." }, Date.now());
+      assert.ok(h.svc.verifyCampaignChild("root", { childSessionId: "unaffected", reportEventSeq: report.seq, followUpsAccounted: true }).ok);
+      const before = h.db.campaignProjection("root")!.work!;
+      assert.equal(before.counts.delivered, 1, "prime the cached projection before the closure receipt");
+      recordEpicClosure(h, "tracking-closure");
+      assert.equal(h.db.campaignRecoveryCompletion("root", Date.now()).state, mode === "tracking" ? "complete" : "recovery_held", mode);
+      assert.equal(h.db.campaignProjection("root")!.status, mode === "tracking" ? "verified_complete" : "stuck", mode);
+      if (mode === "legacy" || mode === "legacy_undispatched") {
+        assert.equal(h.db.campaignProjection("root")!.stuck?.items.find((item) => item.kind === "work_item" && item.workItemId === itemId)?.reason,
+          issueClosureDeliveryGap("epic_tracking_history_unavailable", { workItemId: itemId }).summary,
+          "Campaign Status names the same history gap as the closure proof");
+      }
+      const after = h.db.campaignProjection("root")!.work!;
+      assert.ok(after.revision > before.revision, "the closure receipt invalidates the summary and work-list cursor");
+      assert.equal(after.counts.delivered, mode === "tracking" ? 2 : 1, mode);
+      const detail = h.db.campaignWorkLedger.detail("root", itemId, Date.now())!;
+      assert.equal(detail.primaryState === "delivered", mode === "tracking", mode);
+      assert.deepEqual(detail.deliveries, [], "tracking completion invents no delivery record");
+    } finally { h.db.close(); }
+  }
 });
 
 test("incomplete original work survives replacement and a new head until current-attempt delivery", () => {
@@ -1374,6 +1718,63 @@ test("explicit incomplete work still admits an independently eligible failed-che
     assert.equal(h.db.campaignRecovery.activeRecords("root").find(record => record.id === completion.recoveryIds[0])!.action, "repair_checks");
   } finally { h.db.close(); }
 });
+
+const failingCheckRollup = { state: "failing", failing: 1, passing: 0, pending: 0 } as const;
+const repairCheckCases: ReadonlyArray<CampaignForgePullRequestObservation["requiredChecks"] & {
+  label: string;
+  repair: boolean;
+  checkContextsComplete?: boolean;
+}> = [
+  { label: "required passing", state: "passing", passing: 1, failing: 0, pending: 0, repair: false },
+  { label: "required pending", state: "pending", passing: 0, failing: 0, pending: 1, repair: false },
+  { label: "required failing", ...failingCheckRollup, repair: true },
+  { label: "no required results", state: "none", passing: 0, failing: 0, pending: 0, repair: true },
+  { label: "unknown without required results", state: "unknown", passing: 0, failing: 0, pending: 0, repair: true },
+  { label: "unknown with a passing required result on a complete page", state: "unknown",
+    passing: 1, failing: 0, pending: 0, checkContextsComplete: true, repair: false },
+  { label: "unknown with a passing required result on a truncated page", state: "unknown",
+    passing: 1, failing: 0, pending: 0, checkContextsComplete: false, repair: true },
+  { label: "unknown with a passing required result on a legacy observation", state: "unknown",
+    passing: 1, failing: 0, pending: 0, repair: true },
+];
+
+for (const { label, repair, checkContextsComplete, ...requiredChecks } of repairCheckCases) {
+  test(`#4562 recovery records and wakes for check failures with ${label} only when actionable`, () => {
+    const h = mergedWorkVerificationFixture("incomplete");
+    try {
+      const observation = { ...h.observation, state: "open" as const, mergeCommitSha: null,
+        checks: { ...failingCheckRollup, passing: requiredChecks.passing, pending: requiredChecks.pending },
+        requiredChecks, ...(checkContextsComplete !== undefined ? { checkContextsComplete } : {}) };
+      h.db.campaignForgeObservations.record("root", "r", [{ ref: h.ref, observation }], h.now);
+      h.recovery.maintain(h.now);
+      h.svc.retryDuePrompts(h.now + 31_000);
+      const records = h.db.campaignRecovery.activeRecords("root").filter(record => record.action === "repair_checks");
+      const wake = h.db.latestCampaignContinuation("root");
+      assert.deepEqual(records.map(record => record.reason), repair ? ["failed_checks"] : []);
+      assert.equal(wake !== null, repair, "check failures wake the Orchestrator only when actionable");
+      if (wake) assert.match(h.db.getSessionPromptCommand(wake.commandId)!.payloadJson, /repair_checks/u);
+    } finally { h.db.close(); }
+  });
+
+  test(`#4562 completion rechecks an existing repair with ${label}`, () => {
+    const h = mergedWorkVerificationFixture("incomplete");
+    try {
+      const observation = { ...h.observation, state: "open" as const, mergeCommitSha: null,
+        checks: failingCheckRollup, requiredChecks: failingCheckRollup };
+      h.db.campaignForgeObservations.record("root", "r", [{ ref: h.ref, observation }], h.now);
+      h.recovery.maintain(h.now);
+      const [record] = h.db.campaignRecovery.activeRecords("root").filter(record => record.action === "repair_checks");
+      assert.ok(record, "a real required failure establishes a repair record");
+      // Completion can run after a fresh forge read but before recovery has swept the old record.
+      h.db.campaignForgeObservations.record("root", "r", [{ ref: h.ref, observation: { ...observation,
+        checks: { ...failingCheckRollup, passing: requiredChecks.passing, pending: requiredChecks.pending },
+        requiredChecks, ...(checkContextsComplete !== undefined ? { checkContextsComplete } : {}) } }], h.now + 1);
+      assert.deepEqual(h.db.campaignRecoveryCompletion("root", h.now + 1), repair
+        ? { state: "recovery_ready", recoveryIds: [record.id] }
+        : { state: "recovery_held", recoveryIds: [] });
+    } finally { h.db.close(); }
+  });
+}
 
 test("Custom completion retains its existing report-based compatibility with explicit incomplete work", () => {
   const h = mergedWorkVerificationFixture("incomplete");

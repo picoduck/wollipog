@@ -17,7 +17,7 @@ import { useTerminalPlacement } from "../terminal-placement.js";
 import { IncrementalSubagentProjector } from "../subagents.js";
 import type { TimelineItem } from "../timeline.js";
 import { workerRoster, workerStatusMeta } from "../worker-roster.js";
-import { attentionAskers, attentionBadge, memberAttentionAskers, memberSessions } from "../worker-attention.js";
+import { attentionAskers, attentionBadge } from "../worker-attention.js";
 import {
   SESSION_TOOL_GROUPS,
   SESSION_TOOLS,
@@ -148,7 +148,7 @@ function useArtifactCount(sessionId: string, observation: number): { count: numb
   const [artifacts, setArtifacts] = useState<{ sessionId: string; count: number; more: boolean } | null>(null);
   useEffect(() => {
     let current = true;
-    api.sessionWorkflowArtifacts(sessionId).then(
+    api.sessionArtifacts(sessionId).then(
       (page) => { if (current) setArtifacts({ sessionId, count: page.artifacts.length, more: Boolean(page.nextCursor) }); },
       () => { /* the fact then offers a web preview alone */ },
     );
@@ -227,7 +227,10 @@ function SessionToolsListView({
   onChoose,
   campaignWork,
   machine,
-}: SessionToolsListProps & { campaignWork: CampaignWorkSummary | null; machine: string | null }) {
+}: SessionToolsListProps & {
+  campaignWork: CampaignWorkSummary | null;
+  machine: string | null;
+}) {
   const coarsePointer = useIsCoarsePointer();
   const groupId = useId();
   const requiredFindings = useRequiredFindings(session.id, git.observation);
@@ -254,23 +257,11 @@ function SessionToolsListView({
     // An id the transcript cannot attribute to one agent is Unverified, as the panel shows it.
     const unambiguous = agents.map((agent) => projection.ambiguousIds.has(agent.id)
       ? { ...agent, lifecycle: "unknown" as const, availability: "recorded" as const } : agent);
-    return workerRoster(session, unambiguous, [], () => runnerOnline)
+    return workerRoster(session, unambiguous, runnerOnline)
       .filter((row) => row.target.kind === "subagent");
   }, [projection, registry, runnerOnline, session]);
-  // The Agents row's one status badge (§11.1): the workers that need the person (subagents, and pod
-  // or run members), every kind counted from the same askers as the Agents panel's attention notice
-  // (#2861), and kept while the machine is offline; else "1 Running", where an Unverified agent never
-  // takes the badge.
-  const runs = useOptionalStoreSelector((state) => state.runs);
-  const pods = useOptionalStoreSelector((state) => state.pods);
-  const sessions = useOptionalStoreSelector((state) => state.sessions);
-  const runners = useOptionalStoreSelector((state) => state.runners);
-  const members = useMemo(() => runs && pods && sessions ? memberSessions(session, runs, pods, sessions) : [],
-    [session, runs, pods, sessions]);
-  const attention = attentionBadge([
-    ...attentionAskers(session.pendingApproval, () => undefined).filter((asker) => asker.ownerId !== null),
-    ...memberAttentionAskers(members, (id) => id === session.runnerId ? runnerOnline : runners?.get(id)?.status === "online"),
-  ].map((asker) => asker.kind), runnerOnline);
+  const attention = attentionBadge(attentionAskers(session.pendingApproval, () => undefined)
+    .filter((asker) => asker.ownerId !== null).map((asker) => asker.kind), runnerOnline);
   const running = subagents.filter((row) => row.state === "running");
   const agentsBadge = attention
     ? <StatusBadge meta={attention.meta} label={attention.label}

@@ -297,3 +297,61 @@ console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false
     }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("#5069 dispositions the known timestamp shape across later releases and verifies the remaining stream", async () => {
+  const { reviewerStreamDisposition } = await import("../apps/runner/scripts/claude-assumption-probes.ts");
+  const sid = "cf08b4b2-74a9-40e6-807d-7520e14f81a7";
+  const notice = { type: "system", subtype: "ui_invalidate", event: "ui.render", uuid: sid, session_id: sid };
+  const timestamped = { ...notice, written_at: "2026-12-01T12:00:00.000Z" };
+  const init = { type: "system", subtype: "init", session_id: sid, model: "claude-sonnet-4-6", claude_code_version: "2.1.333",
+    tools: ["mcp__media__review_video_evidence_frame", "mcp__media__submit_video_evidence_verdict"],
+    mcp_servers: [{ name: "media", status: "connected" }], permissionMode: "dontAsk", apiKeySource: "ANTHROPIC_API_KEY", slash_commands: [], skills: [], plugins: [] };
+  const tool = { type: "assistant", message: { content: [{ type: "tool_use", id: "t", name: init.tools[0] }] } };
+  const result = { type: "result", session_id: sid, total_cost_usd: 0.5, is_error: false, result: "{}",
+    modelUsage: { "claude-sonnet-4-6": { inputTokens: 10, outputTokens: 2, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, costUSD: 0.5 } } };
+  for (const version of ["2.1.333", "2.1.334", "2.1.335", "2.1.999", "2.2.0", "3.0.0"]) {
+    assert.match(reviewerStreamDisposition(version, [timestamped, { ...init, claude_code_version: version }, tool, result]), /production intentionally refuses/);
+  }
+  assert.equal(reviewerStreamDisposition(REVIEWER_PIN, [notice, { ...init, claude_code_version: REVIEWER_PIN }, tool, result]), null);
+  for (const bad of [
+    [{ ...timestamped, extra: true }, init, tool, result],
+    [{ ...timestamped, event: "ui.prompt" }, init, tool, result],
+    [{ ...timestamped, written_at: "not a timestamp" }, init, tool, result],
+    [{ ...timestamped, written_at: 42 }, init, tool, result],
+    [{ ...timestamped, subtype: "unknown" }, init, tool, result],
+    [timestamped, tool, init, result],
+    [timestamped, timestamped, init, tool, result],
+    [timestamped, { ...init, session_id: "another-session" }, tool, result],
+    [timestamped, { ...init, tools: [...init.tools, "Bash"] }, tool, result],
+    [timestamped, init, { ...tool, message: { content: [{ type: "tool_use", id: "t", name: "Bash" }] } }, result],
+    [timestamped, init, tool, { ...result, modelUsage: {} }],
+    [timestamped, init, result], [timestamped],
+  ]) {
+    for (const version of ["2.1.333", "2.1.334", "2.1.335", "2.1.999"]) {
+      const withVersion = bad.map(e => e.subtype === "init" ? { ...e, claude_code_version: version } : e);
+      assert.throws(() => reviewerStreamDisposition(version, withVersion));
+    }
+  }
+  assert.throws(() => reviewerStreamDisposition("2.1.335", [timestamped, init, tool, result]), /another CLI version/);
+  for (const version of [REVIEWER_PIN, "2.1.332"]) assert.throws(() => reviewerStreamDisposition(version, [timestamped, { ...init, claude_code_version: version }, tool, result]));
+});
+
+test("the known reviewer refusal is advisory without hiding new changes or unavailable measurements", async () => {
+  const reviewer = PROBES.find(p => p.id === "reviewer-pin");
+  const advisory = line("optional drift", { optional: true });
+  const stdout = [advisory, ...Array(reviewer.minimum - 1).fill(line("unchanged"))].join("\n");
+  const run = { code: 0, unavailable: false, stdout };
+  const result = collectResult(reviewer, run);
+  assert.equal(result.status, "optional drift");
+  assert.equal(reportExit([result]), 0);
+  const { judgeSuite } = await import("./harness-assumptions.mjs");
+  assert.equal(judgeSuite({ version: "2.1.333" }, { code: 0 }, {
+    complete: true, version: "2.1.333", exitCode: 0, results: [result],
+  }).status, "matched", "the scheduled harness accepts the explicit advisory report");
+  assert.match(reviewerPinResult("2.1.333", result).status, /production refusal retained/);
+  assert.match(markdown({ version: "2.1.333", results: [result], reviewerPin: reviewerPinResult("2.1.333", result) }), /optional drift/);
+  assert.equal(collectResult(reviewer, { ...run, stdout: stdout + "\n" + line("changed") }).status, "changed");
+  for (const broken of [{ ...run, unavailable: true }, { ...run, code: 2 }, { ...run, stdout: advisory },
+    { ...run, stdout: stdout + "\n" + line("could not run") }]) assert.equal(collectResult(reviewer, broken).status, "could not run");
+  assert.equal(collectResult(probe, run).status, "could not run", "other probe groups cannot silently become advisory");
+});

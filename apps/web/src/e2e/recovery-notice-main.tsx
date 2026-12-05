@@ -94,7 +94,6 @@ const session: SessionView = {
   title: worktreeRecoveryFixture ? "Recover Missing Worktree" : "Recovery Notice Geometry Fixture",
   status: worktreeRecoveryFixture ? "input_required" : "idle",
   column: worktreeRecoveryFixture ? "input_required" : "review",
-  runId: null,
   useWorktree: true,
   worktreePath: "/tmp/recovery-e2e-worktree",
   archived: false,
@@ -177,7 +176,7 @@ const session: SessionView = {
 const snapshotMessage: ControlPlaneToUi = {
   type: "snapshot",
   capabilities: {
-    sessionSubscriptions: false,
+    sessionSubscriptionsV2: false,
     boundedDelivery: false,
     paginatedSessionHistory: false,
     projects: true,
@@ -186,8 +185,6 @@ const snapshotMessage: ControlPlaneToUi = {
   boxes: [],
   projects: [],
   sessions: [session],
-  runs: [],
-  pods: [],
 };
 
 let fixtureSocket: FixtureSocket | null = null;

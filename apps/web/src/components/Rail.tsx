@@ -3,6 +3,7 @@ import type { View } from "../navigation.js";
 import { GLOBAL_VIEW_ITEMS, viewPath, type DestinationGroup, type GlobalViewItem, type GlobalViewName } from "../navigation.js";
 import {
   ArchiveIcon,
+  AssistantsIcon,
   AutomationsIcon,
   CloseIcon,
   ConnectionsIcon,
@@ -10,9 +11,7 @@ import {
   MoreHorizontalIcon,
   PanelLeftCloseIcon,
   PanelLeftOpenIcon,
-  PodsIcon,
   ProjectsIcon,
-  RunsIcon,
   SearchIcon,
   SettingsIcon,
   SkillsIcon,
@@ -23,7 +22,6 @@ import { shortcutAriaKeys, shortcutDisplay } from "../shortcuts.js";
 import { useAccessibleMenu } from "./interactions.js";
 import { MenuSeparator, MenuSurface } from "./Menu.js";
 import { useIsMobile, useIsShortViewport } from "./useIsMobile.js";
-import { useExperiments } from "../use-experiments.js";
 import { useInstanceScope } from "../instance-scope.js";
 import { sessionsDestination } from "../sessions-view-mode.js";
 import { phoneBarViews, railDigits, setRailLabels, visibleRailViews } from "../rail-preferences.js";
@@ -42,9 +40,8 @@ import { useToastChrome } from "./useToastChrome.js";
 /** Shared with Settings → Appearance → Navigation, whose rows show the same glyphs (#385). */
 export const VIEW_ICONS: Record<GlobalViewName, (props: { size?: number; className?: string }) => ReactNode> = {
   inbox: InboxIcon,
+  assistants: AssistantsIcon,
   projects: ProjectsIcon,
-  runs: RunsIcon,
-  pods: PodsIcon,
   automations: AutomationsIcon,
   usage: UsageIcon,
   runners: ConnectionsIcon,
@@ -144,8 +141,6 @@ export const RAIL_DISABLED_NOTE = "Open an instance first.";
 function selectedRailView(view: View): GlobalViewName | null {
   // Board mode and an expanded session are both the Sessions destination.
   if (view.name === "session" || view.name === "board") return "inbox";
-  if (view.name === "run") return "runs";
-  if (view.name === "pod") return "pods";
   if (view.name === "automation") return "automations";
   return GLOBAL_VIEW_ITEMS.some((item) => item.id === view.name) ? view.name as GlobalViewName : null;
 }
@@ -153,7 +148,7 @@ function selectedRailView(view: View): GlobalViewName | null {
 export function Rail({
   view,
   blockedCount,
-
+  assistantAttentionCount = 0,
   machines = NO_MACHINE_ATTENTION,
   onNavigate,
   instanceControl,
@@ -163,6 +158,7 @@ export function Rail({
 }: {
   view: View;
   blockedCount: number;
+  assistantAttentionCount?: number;
   /** Machines that need the user; Connections shows a dot while any does (#1967). */
   machines?: MachineAttention;
   onNavigate: (view: View) => void;
@@ -249,19 +245,18 @@ export function Rail({
     });
   }, [isMobile, moreOpen, more, settingsSelected]);
 
-  // The user's configured order, minus hidden and experiment-disabled destinations, IS the rail
+  // The user's configured order, minus hidden destinations, IS the rail
   // (#385): digits, keycaps and the More sheet's order all derive from this one list, so hiding a
   // destination renumbers the survivors — position is the binding. The phone bar is chosen
-  // separately (phoneBarViews), so the desktop order and experiments never decide its four slots.
-  const { flags } = useExperiments();
+  // separately (phoneBarViews), so the desktop order never decides its four slots.
   const preferences = useRailPreferences();
   // Desktop only: a stored preference never widens the phone tab bar (#1968).
   // Disabled, it is the 64px rail whatever the preference says, and its switch is not offered.
   const labelled = !isMobile && !disabled && preferences.labels;
-  const visibleNames = visibleRailViews(preferences, flags);
+  const visibleNames = visibleRailViews(preferences);
   const digits = railDigits(visibleNames);
   const itemFor = (name: GlobalViewName) => GLOBAL_VIEW_ITEMS.find((item) => item.id === name)!;
-  const barNames = isMobile ? phoneBarViews(preferences, flags) : visibleNames;
+  const barNames = isMobile ? phoneBarViews(preferences) : visibleNames;
   const visibleItems = barNames.map(itemFor);
   const overflowItems = isMobile ? visibleNames.filter((name) => !barNames.includes(name)).map(itemFor) : [];
   // A destination hidden behind More still has to read as current, or the bar looks like nothing
@@ -279,7 +274,7 @@ export function Rail({
   const separatorsBefore = isMobile ? entries.map(() => false) : railSeparatorsBefore(entries.map(entryGroup));
   const descriptionPrefix = useId();
   // A disabled destination draws no attention mark (renderEntry), whatever the counts say.
-  const attentionState = { blocked: blockedCount, machines };
+  const attentionState = { blocked: blockedCount, machines, assistantThreads: assistantAttentionCount };
   // A destination moved into the sheet takes its attention with it, so More has to say so while the
   // sheet is closed, or Sessions waiting behind it goes unnoticed (#2110).
   const moreAttention = overflowAttention(overflowItems, attentionState);
@@ -287,7 +282,7 @@ export function Rail({
   const tooltip = useRailTooltip(!isMobile && !labelled);
   const toastChromeRef = useToastChrome();
   // The sheet is rendered for the whole phone breakpoint rather than only when a destination
-  // overflows: Settings always lives there, so hiding every optional destination by experiment
+  // overflows: Settings always lives there, so hiding every optional destination
   // must not strand it.
   const showMore = isMobile && !disabled;
 

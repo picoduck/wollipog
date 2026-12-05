@@ -52,8 +52,10 @@ import {
   type SessionView,
 } from "@wollipog/protocol";
 import { api, ApiError, type ApiClient } from "../api.js";
+import { heldQuestion } from "./question-classification-fixture.js";
 import { ApiProvider } from "../api-context.js";
 import { RightPanel, type RightPanelState } from "../components/RightPanel.js";
+import { Rail } from "../components/Rail.js";
 import { RequestDock, dockRequests } from "../components/requests/RequestDock.js";
 import { useCampaignStatusAvailability } from "../components/useCampaignStatus.js";
 import { applyCampaignWorkFilters, type CampaignWorkFilters } from "../campaign-status.js";
@@ -65,6 +67,8 @@ import { UI_SOCKET_OPEN, type UiConnectionRuntime, type UiSocket } from "../ui-t
 import { MINUTE, campaignProjection, forgeObservation, itemDetail, itemSummary, knownCost, workSummary } from "./campaign-status-fixtures.js";
 import "../styles.css";
 import { campaignRecoveryFixture } from "./campaign-recovery-fixtures.js";
+import { epicTrackingFixture } from "./epic-tracking-fixture.js";
+import { assistantDecisionHistoryFixture } from "./assistant-decision-fixture.js";
 import {
   campaignDecisionsFixture,
   DECISION_TARGET,
@@ -100,13 +104,28 @@ declare global {
 }
 
 const params = new URLSearchParams(window.location.search);
+const largeCampaign = params.has("largeCampaign");
+const appChrome = params.has("queueStall") || largeCampaign || params.has("chrome");
+if (largeCampaign) {
+  params.set("repositories", "1"); params.set("decisions", "1");
+  params.set("recovery", "failed_checks"); params.set("owners", "after");
+}
 const scenario = params.get("scenario") ?? "campaign";
-if (params.get("theme") === "light") document.documentElement.dataset.theme = "light";
+const theme = params.get("theme");
+if (theme === "light" || theme === "dark") document.documentElement.dataset.theme = theme;
 
-const NOW = params.has("closureRecovery") ? Date.parse("2026-01-01T12:00:00Z") : Date.now();
+const NOW = params.has("closureRecovery") || params.has("epicTracking") ? Date.parse("2026-01-01T12:00:00Z") : Date.now();
+let pauseFixture: import("@wollipog/protocol").CampaignPauseView | undefined = params.has("pause") ? {
+  pausedAt: NOW - 10 * 60_000, pausedBy: "Sam Owner", resumeAt: params.get("pause") === "timed" ? NOW + 60 * 60_000 : null,
+  stoppedSessionIds: ["s_child"], inFlightSessionIds: ["s_merge"],
+  inFlightWork: [{ sessionId: "s_merge", description: "Merge of team/repo#4560 is still in flight; its merge watch is active." }],
+  ...(params.get("pause") === "resumed" ? { resumedAt: NOW - 60_000, resumedBy: "Sam Owner" } : {}),
+} : undefined;
+const epicTracking = params.has("epicTracking") ? epicTrackingFixture(NOW,
+  params.get("epicTracking") === "delivery" ? "delivery" : params.get("epicTracking") === "legacy" ? "legacy" : "complete") : null;
 const recoveryReason = params.get("recovery");
 const recoveryRecord = recoveryReason && ["missing_access", "missing_human_information", "boundary_enlargement",
-  "human_required_rule", "unsupported_capability", "attempts_exhausted", "failed_checks", "reviewer_objection", "uncertain_outcome", "request_declined",
+  "human_required_rule", "follow_up_limit", "owner_approval_required", "unsupported_capability", "attempts_exhausted", "failed_checks", "reviewer_objection", "uncertain_outcome", "request_declined",
   "hard_denial", "intentional_stop", "unverified_stop"].includes(recoveryReason)
   ? campaignRecoveryFixture(recoveryReason as import("@wollipog/protocol").CampaignRecoveryReason, NOW, params.get("subject") === "worker") : null;
 const HOUR = 60 * MINUTE;
@@ -164,6 +183,16 @@ const items: CampaignWorkItemSummary[] = [
     createdAt: NOW - 3 * HOUR, activityAt: NOW - HOUR,
   }),
 ];
+
+// A realistically sized ledger for section navigation (#4549).
+if (largeCampaign) {
+  for (const item of items) item.repository = "picoduck/wollipog";
+  for (let n = items.length + 1; n <= 40; n++) items.push(itemSummary(`cwi_${n}`, NOW, {
+    title: `Deliver Campaign Improvement ${n}`, queuePosition: n,
+    repository: ["picoduck/wollipog", "picoduck/dev-box-setup", "picoduck/notes-site"][n % 3],
+    primaryState: n % 4 === 0 ? "delivered" : "queued", activityAt: NOW - n * MINUTE,
+  }));
+}
 
 // `workRepositories=1` (#4120): work in two repositories. The settings change in picoduck/wollipog
 // waits for the account field in picoduck/account-api, whose pull request is still in its queue.
@@ -320,13 +349,13 @@ if (params.get("forge") === "gitlab") {
   };
 }
 
-const ROOT_TITLE = params.has("closureRecovery") ? "#4398 Closure Recovery Campaign" : "#2417 Campaign Orchestrator";
+const ROOT_TITLE = epicTracking ? "#4403 Epic Tracking Campaign" : params.has("closureRecovery") ? "#4398 Closure Recovery Campaign" : "#2417 Campaign Orchestrator";
 const recordedWork = (revision: number) => workSummary(NOW, {
   revision,
   coverage: { untrackedChildren: 0, predatesLedger: false },
   counts: {
-    committed: 8, delivered: 1, original: 6, followUp: 2, cancelled: 0, removed: 1,
-    byState: { planned: 3, queued: 1, running: 1, waiting: 1, blocked: 1, delivered: 1, cancelled: 0, removed: 1 },
+    committed: largeCampaign ? 39 : 8, delivered: largeCampaign ? 9 : 1, original: largeCampaign ? 37 : 6, followUp: 2, cancelled: 0, removed: 1,
+    byState: { planned: 3, queued: largeCampaign ? 24 : 1, running: 1, waiting: 1, blocked: 1, delivered: largeCampaign ? 9 : 1, cancelled: 0, removed: 1 },
   },
   recommendations: { awaiting_adjudication: 1, accepted: 2, rejected: 1, deferred: 1, duplicate: 3 },
   obligations: { verification: 1, adjudication: 1, publication: 1, cleanup: 1 },
@@ -345,7 +374,7 @@ const recordedWork = (revision: number) => workSummary(NOW, {
 function baseSession(overrides: Partial<SessionView>): SessionView {
   return {
     id: "s_root", runnerId: "runner-1", workspaceId: null, agentId: "claude-native", driver: "claude-code",
-    title: ROOT_TITLE, status: "running", adopted: false, eventEpoch: 1, archived: false, runId: null,
+    title: ROOT_TITLE, status: epicTracking ? "idle" : "running", adopted: false, eventEpoch: 1, archived: false,
     parentSessionId: null, pendingApproval: null, createdAt: NOW - 3 * HOUR, updatedAt: NOW, lastEventAt: NOW,
     messageCount: 40, tokensIn: 0, tokensOut: 0, costUsd: 0, costBudgetUsd: null, maxToolCalls: null,
     ...overrides,
@@ -406,7 +435,7 @@ function handoffProjection(state: "before" | "after"): Partial<import("@wollipog
 const fullControlScenario = ["rules", "ready", "old", "degraded"].includes(params.get("fullControl") ?? "")
   ? params.get("fullControl") as "rules" | "ready" | "old" | "degraded" : null;
 const FULL_CONTROL_OPERATIONS = ["implementation_question", "pr_merge", "merged_branch_deletion", "follow_up_issue_publication",
-  "ui_evidence_approval", "issue_closure", "campaign_issue_scope", "question", "tool_approval", "policy_ask"] as const;
+  "ui_evidence_approval", "issue_closure", "campaign_issue_scope", "ci_rerun", "question", "tool_approval", "policy_ask"] as const;
 function fullControlProjection(kind: "rules" | "ready" | "old" | "degraded"): Partial<import("@wollipog/protocol").OrchestratorCampaignProjection> {
   const objective = kind === "rules"
     ? "Fix Full Control authority, gate routing and admission in picoduck/wollipog: #4137, #3676, #3685, #3618, #3382 and #3237. " +
@@ -474,6 +503,10 @@ const activityLegacy = params.get("legacy") === "1";
 const automationHold = params.get("automation") === "complete"
   ? { state: "lifecycle_held" as const, reason: CAMPAIGN_AUTOMATION_HOLD_REASONS.complete }
   : params.get("automation") === "held" ? { state: "lifecycle_held" as const, reason: CAMPAIGN_AUTOMATION_HOLD_REASONS.recoveryHeld }
+  : params.get("automation") === "budget" ? { state: "budget_held" as const,
+    reason: "Automatic continuation is blocked: Cost checkpoint — $9.31 of $8.00. Campaign cost: 9.31 USD spent, 110.69 USD reserved, limit 120 USD; tool calls: 0 used, 120 reserved, limit 120. Session allocation: 40 USD, 40 tool calls; evaluated usage: 9.31 USD, 0 tool calls. Recovery cannot reset spend or request an override." }
+  : params.get("automation") === "budget-hidden" ? { state: "budget_held" as const,
+    reason: "Automatic continuation is blocked by current accounting or an existing allowance. Recovery cannot reset spend or request an override." }
   : params.get("automation") === "unsupported"
     ? { state: "unsupported_capability" as const, reason: "The current provider cannot enforce authorized recovery." } : null;
 // Each state's work matches its facts: delivered states have every committed item delivered; Active
@@ -507,6 +540,9 @@ function activityProjection(state: "active" | "cleanup" | "complete" | "stuck"):
   const status = state === "active" ? "active" : state === "cleanup" ? (activityLegacy ? "active" : "complete_needs_cleanup")
     : state === "complete" ? "verified_complete" : activityLegacy ? "blocked" : "stuck";
   const repair = { state: "attempted" as const, startedAt: NOW - 9 * MINUTE, finishedAt: NOW - 8 * MINUTE, continuation: true };
+  const worktreeReason = params.get("retirement") === "ownership" ? "runner ownership could not be proven"
+    : params.get("retirement") === "1" ? "the branch has no upstream"
+      : "the worktree has uncommitted changes (2 paths): \"report.md\", \"notes.txt\"";
   return {
     status: status as import("@wollipog/protocol").OrchestratorCampaignStatus,
     children: state === "stuck"
@@ -516,7 +552,15 @@ function activityProjection(state: "active" | "cleanup" | "complete" | "stuck"):
     limits: { maximumConcurrentChildren: 4, occupied: state === "active" ? 1 : 0, remaining: state === "active" ? 3 : 4, costBudgetUsd: 40, maxToolCalls: null },
     heldChildren: [],
     ...(activityLegacy ? {} : { activity: state === "active" ? { live: ["child_turn" as const, "merge_queue_wait" as const] } : { live: [], ...(state === "complete" ? {} : { repair }) } }),
-    ...(state === "cleanup" && !activityLegacy ? { cleanup: { total: 3, items: [
+    ...(state === "cleanup" && !activityLegacy ? { cleanup: { total: params.has("imageReviewers") ? 11 : 3, items: [
+      ...(params.has("imageReviewers") ? Array.from({ length: 8 }, (_, i) => ({
+        kind: "image_reviewer" as const, sessionId: `s_reviewer_${i}`,
+        reason: params.has("failedReviewer") ? "The image reviewer's Stop failed; archival is still pending."
+          : "The finished image reviewer is waiting for confirmed stop and archival.",
+        action: params.has("failedReviewer")
+          ? { kind: "person" as const, text: "Open the reviewer session and choose Retry Stop, or reconnect its runner." }
+          : { kind: "automatic" as const, text: "Wollipog stops and archives the reviewer when its runner confirms release." },
+      })) : []),
       { kind: "merged_branch" as const, sessionId: "s_child", repository: "picoduck/wollipog", pullRequest: 4217, branch: "agent/s_9d2f41c07a11",
         state: "pending" as const, reason: "The merged branch is still on the remote.",
         action: { kind: "command" as const, command: "gh api -X DELETE 'repos/picoduck/wollipog/git/refs/heads/agent/s_9d2f41c07a11'" } },
@@ -525,8 +569,8 @@ function activityProjection(state: "active" | "cleanup" | "complete" | "stuck"):
         action: { kind: "delete_merged_branches" as const, occurrenceId: "workflow_delete_4223" } },
       { kind: "worktree" as const, sessionId: "s_child", path: "/home/dev/worktrees/wollipog/s_079714ea231c", status: "refused" as const,
         // The reason and action come from the protocol, as the control plane derives them.
-        reason: "The worktree has uncommitted changes (2 paths): \"report.md\", \"notes.txt\".",
-        action: worktreeRefusalAction("the worktree has uncommitted changes (2 paths): \"report.md\", \"notes.txt\"") },
+        reason: worktreeReason.charAt(0).toUpperCase() + worktreeReason.slice(1) + ".",
+        action: worktreeRefusalAction(worktreeReason) },
     ] } } : {}),
     ...(state === "stuck" && !activityLegacy ? { stuck: { total: 2, items: [
       { kind: "unverified_child" as const, sessionId: "s_child", status: "idle", reason: "The child's latest report has not been verified." },
@@ -557,6 +601,13 @@ const projectionFor = (rev: number) => campaignProjection(
       : handoffScenario || activityScenario ? handoffWork(rev) : recordedWork(rev),
   {
     limits: { maximumConcurrentChildren: 4, occupied: 3, remaining: 1, costBudgetUsd: 40, maxToolCalls: null },
+    ...(params.get("queueStall") === "1" ? { status: "active" as const, parkedChildren: [{ sessionId: "s_child", watch: {
+      watchId: "prw_queue", repository: "picoduck/wollipog", number: 4141, headSha: "a".repeat(40),
+      state: "watching" as const, since: NOW - 65 * MINUTE, continuation: "none" as const, observedAt: NOW,
+      progress: { groupSha: "b".repeat(40), groupSince: NOW - 65 * MINUTE, stalled: true,
+        summary: JSON.stringify({ mergeQueue: { state: "AWAITING_CHECKS", position: 1 } }) },
+    } }] } : {}),
+    ...(pauseFixture ? { status: pauseFixture.resumedAt === undefined ? "paused" as const : "active" as const, pause: pauseFixture } : {}),
     // `repositories=1`: a multi-repository boundary with an exclusion, a removed Location and a
     // Location someone else added (#4117). Static rendering data only.
     ...(params.get("repositories") === "1" ? { repositoryBoundary: {
@@ -654,7 +705,7 @@ const projectionFor = (rev: number) => campaignProjection(
     } } : {}),
     ...(recoveryRecord ? { recovery: { unattendedReady: false, automatic: recoveryRecord.state === "dispatched" ? 1 : 0,
       waitingHuman: recoveryRecord.state === "waiting_human" ? 1 : 0, blocked: recoveryRecord.state === "blocked" ? 1 : 0,
-      records: [recoveryRecord], truncated: false } } : {}),
+      records: largeCampaign ? Array.from({ length: 5 }, (_, index) => ({ ...recoveryRecord, id: `rec_${index + 1}`, resource: { ...recoveryRecord.resource, repository: "picoduck/wollipog", pullRequest: 4570 + index, occurrenceId: "7ba64e18c93f205d862a9170bf4dce3950a6b124" }, createdAt: NOW - (index + 1) * MINUTE, updatedAt: NOW - index * MINUTE })) : [recoveryRecord], truncated: false } } : {}),
     ...(params.get("completedChildren") === "1" && recoveryRecord?.reason === "failed_checks" ? {
       // Static rendering only. Actual fresh authority/forge/completion composition is separately
       // exercised in the CP-to-runner journal test; these values cannot attest live readiness.
@@ -675,6 +726,8 @@ const projectionFor = (rev: number) => campaignProjection(
     ...(automationHold ? { recovery: { unattendedReady: false, automation: automationHold, automatic: 0, waitingHuman: 0, blocked: 0,
       records: [], truncated: false } } : {}),
     ...ownerProjection,
+    ...(params.has("ownerReturned") ? { ownerReturns: [{ occurrenceId: "occ_1", sessionId: "s_child_3",
+      summary: "PR #4141 in picoduck/wollipog", byUserId: "usr_sam_owner", byName: "Sam Rivera", at: NOW - MINUTE }] } : {}),
     ...ownerScopeProjection(rev),
     // `ownerAddition=1` (#4117): the Orchestrator's request to add a repository waits for the owner.
     ...(params.get("ownerAddition") === "1" ? { status: "waiting_human" as const, ownerDecisions: { total: 1, items: [
@@ -682,6 +735,7 @@ const projectionFor = (rev: number) => campaignProjection(
         summary: "Add picoduck/notes-site to the campaign", handedOff: false, createdAt: NOW - 2 * 60_000 },
     ] } } : {}),
     ...(fullControlScenario ? fullControlProjection(fullControlScenario) : {}),
+    ...(epicTracking?.projection(rev) ?? {}),
     ...(params.has("closureRecovery") ? {
       status: params.get("closureRecovery") === "settled" ? "verified_complete" as const : "waiting_human" as const,
       limits: { maximumConcurrentChildren: 3, occupied: 0, remaining: 3, costBudgetUsd: null, maxToolCalls: null },
@@ -708,7 +762,13 @@ const ownerSnapshot = params.get("closureRecovery") === "owner" ? {
   question: "Review the uncertain closure of picoduck/wollipog#4398 (occurrence closure_4398).",
   material: "Wollipog could not prove the approved state reason and exact closing comment on the forge. Inspect [picoduck/wollipog/issues/4398](https://github.com/picoduck/wollipog/issues/4398). Answer or dismiss this request to acknowledge the uncertainty and clear this recovery record. This does not close the issue, post a comment, or authorize another attempt.",
   options: [{ optionId: "acknowledge", label: "Acknowledge Outcome", description: "Acknowledge the uncertainty." }],
-} : { category: "owner_decision" as const, question: "Which credential design should the provider bridge use?",
+} : params.has("personalRule") ? {
+  category: "owner_decision" as const,
+  question: "Is this your own general instruction, and may this campaign decide these gates?",
+  material: 'Source: ~/.claude/CLAUDE.md\n\nExact rule: "Ask before merging a pull request."\n\nCategories: PR Merge\n\nConfirm only your own general user-level instruction. Repository rules, installed skills and Human Required rules remain unchanged. This applies only to this campaign and boundary revision 3.',
+  ruleDelegation: { rule: { source: "~/.claude/CLAUDE.md", quote: "Ask before merging a pull request." }, categories: ["pr_merge" as const], boundaryRevision: 3 },
+  options: [{ optionId: "delegate", label: "Delegate for This Campaign", description: undefined }, { optionId: "keep", label: "Keep My Approval", description: undefined }],
+} : { category: "owner_decision" as const, ...(params.has("ownerQuestion") ? { kind: "question" as const } : {}), question: "Which credential design should the provider bridge use?",
   material: "PR picoduck/wollipog#4141 at head 3f9c2e1. Both designs pass CI; the broker adds a helper process the owner would run.",
   recommendedOptionId: "lease", options: [
     { optionId: "lease", label: "Short-Lived Lease", description: "Credentials expire with the session." },
@@ -716,17 +776,25 @@ const ownerSnapshot = params.get("closureRecovery") === "owner" ? {
   ] };
 const ownerCard: import("@wollipog/protocol").PendingApproval | null = ownerScenario === "after" ? {
   requestId: "workflow_owner_1", occurrenceId: "workflow_owner_1", kind: "workflow_decision", title: "Owner Decision Required", async: true,
-  options: [...ownerSnapshot.options.map((option) => ({ optionId: option.optionId, name: option.label, description: option.description, kind: "allow_once" as const })),
-    { optionId: "__workflow_deny__", name: "Do Not Proceed", kind: "reject_once" }],
+  options: [...ownerSnapshot.options.map((option) => ({ optionId: option.optionId, name: option.label, description: option.description,
+    kind: params.has("personalRule") && option.optionId === "keep" ? "reject_once" as const : "allow_once" as const })),
+    ...(params.has("personalRule") ? [] : [{ optionId: "__workflow_deny__", name: "Do Not Proceed", kind: "reject_once" as const }])],
   context: { toolName: "Typed Workflow Decision", input: JSON.stringify(ownerSnapshot, null, 2) },
   workflowDecision: { requestId: "credential-design", occurrenceId: "workflow_owner_1", sessionId: "s_root", controllingSessionId: "s_root",
     category: "owner_decision", resourceKey: "credential-design", resourceSnapshot: ownerSnapshot, resourceDigest: "e".repeat(64), policyRevision: 1,
     authority: "human", authorityEvaluation: { owner: "human", basis: "human_required", reason: "owner_kept", operation: "owner_decision" },
     status: "pending", createdAt: NOW - 4 * MINUTE },
 } : null;
-const ownerProjection = ownerScenario === "after" ? { status: "waiting_human" as const, ownerDecisions: { total: params.has("closureRecovery") ? 1 : 2, items: [
+const ownerProjection = params.get("screen") === "ask" ? { status: "waiting_human" as const, ownerDecisions: { total: 1, items: [
+  { occurrenceId: "workflow_config", sessionId: "s_child", category: "implementation_question" as const, kind: "question" as const,
+    summary: "Where should provider account configuration persist, and how should legacy account lists migrate?",
+    credentialScreenReview: { workItem: { id: "cwi_8d4c62a9e317", label: "#4542 Migrate Provider Account Configuration" } },
+    handedOff: false, createdAt: NOW - MINUTE },
+] } } : ownerScenario === "after" ? { status: "waiting_human" as const, ownerDecisions: { total: params.has("closureRecovery") ? 1 : 2, items: [
   { occurrenceId: "workflow_owner_1", sessionId: "s_root", category: "owner_decision" as const, summary: ownerSnapshot.question, handedOff: false, createdAt: NOW - 4 * MINUTE },
-  ...(params.has("closureRecovery") ? [] : [{ occurrenceId: "occ_1", sessionId: "s_child_3", category: "pr_merge" as const, summary: "Merge picoduck/wollipog#4141", handedOff: true, createdAt: NOW - 8 * MINUTE }]),
+  ...(params.has("closureRecovery") ? [] : [{ occurrenceId: "occ_1", sessionId: "s_child_3", category: "pr_merge" as const,
+    ...(!params.has("ownerReturned") ? { returnableOwnerResource: true as const } : {}),
+    summary: "Merge picoduck/wollipog#4141", resourceLabel: "PR #4141 in picoduck/wollipog", handedOff: true, createdAt: NOW - 8 * MINUTE }]),
 ] } } : ownerScenario === "rule" ? { status: "waiting_human" as const, ownerDecisions: { total: 1, items: [
   { occurrenceId: "occ_1", sessionId: "s_child_3", category: "pr_merge" as const, summary: "Merge picoduck/wollipog#4141", handedOff: false,
     ownerRule, createdAt: NOW - 8 * MINUTE },
@@ -778,9 +846,22 @@ const ownerScopeRoutes = {
       ] } } },
 };
 const ownerScopeParam = params.get("ownerScope");
+const allScope = { ...ownerScopeRoutes.proposal,
+  summary: "Add team/repo#151, team/repo#152, raising Maximum Issues from 1 to 2",
+  derivedIncrease: { from: 1, increase: 1 },
+  snapshot: {
+  ...ownerScopeRoutes.proposal.snapshot,
+  before: [],
+  ownerReview: { cause: "lineage_missing" as const, maxIssuesIncrease: { from: 1, increase: 1 } },
+  scopeProposal: { ...ownerScopeRoutes.proposal.snapshot.scopeProposal,
+    requestedCount: "all" as const, ownerCause: "issue_ceiling_exceeded" as const,
+    ownerMessage: "Fix all open UI issues.",
+    constraintCheck: { occurrenceId: "dec_scope_151", verdict: "admit" as const },
+  },
+} };
 const ownerScopeChosen: Array<{ occurrenceId: string; summary: string; derivedIncrease?: { from: number; increase: number };
   snapshot: import("@wollipog/protocol").CampaignIssueScopeSnapshot }> = ownerScopeParam === "1" ? [ownerScopeRoutes.owner] : ownerScopeParam === "grant" ? [ownerScopeRoutes.grant]
-  : ownerScopeParam === "proposal" ? [ownerScopeRoutes.proposal]
+  : ownerScopeParam === "all" ? [allScope] : ownerScopeParam === "proposal" ? [ownerScopeRoutes.proposal]
     : ownerScopeParam === "routed" ? [ownerScopeRoutes.owner, ownerScopeRoutes.grant, ownerScopeRoutes.proposal] : [];
 const ownerScopeCards: import("@wollipog/protocol").PendingApproval[] = ownerScopeChosen.map(({ occurrenceId, snapshot, derivedIncrease }, index) => ({
   ...(derivedIncrease ? { scopeMaxIssuesIncrease: derivedIncrease } : {}),
@@ -824,10 +905,25 @@ const selectionCard: import("@wollipog/protocol").PendingApproval | null = param
 
 function sessionsFor(rev: number): SessionView[] {
   const root = baseSession({ orchestratorCampaign: projectionFor(rev),
+    ...(pauseFixture ? { commandPermissions: { stop: { allowed: true as const }, restart: { allowed: true as const },
+      stopBackgroundJob: { allowed: true as const }, pauseCampaign: params.get("viewer") === "other"
+        ? { allowed: false as const, reason: "Only the campaign owner can pause or resume it." } : { allowed: true as const } } } : {}),
     ...(followUpCards.length ? { pendingApproval: { ...followUpCards[0]!, additionalRequests: followUpCards.slice(1) } } : {}),
     ...(ownerCard ? { pendingApproval: ownerCard } : {}),
     ...(selectionCard ? { pendingApproval: selectionCard } : {}),
     ...(ownerScopeCards.length && rev === 1 ? { pendingApproval: { ...ownerScopeCards[0]!, ...(ownerScopeCards.length > 1 ? { additionalRequests: ownerScopeCards.slice(1) } : {}) } } : {}) });
+  if (params.get("runnerRecovery") === "1") {
+    root.title = "Orchestrator Recovery";
+    root.status = "input_required";
+    root.pendingApproval = { requestId: "runner-recovery:fixture", kind: "runner_recovery",
+      title: "Relaunch Orchestrator After Runner Restart",
+      options: [{ optionId: "relaunch", name: "Relaunch Orchestrator", kind: "allow_once" }] };
+    root.orchestratorCampaign = { ...root.orchestratorCampaign!, status: "waiting_human",
+      pendingRequests: { human: 1, orchestrator: 0 }, ownerDecisions: { total: 1, items: [{
+        occurrenceId: "runner-recovery:fixture", sessionId: "s_root", category: "runner_recovery",
+        summary: "Relaunch Orchestrator After Runner Restart", handedOff: false, createdAt: NOW,
+      }] } };
+  }
   const child = baseSession({
     id: "s_child", title: "#2417 Slice 7: Campaign Status Panel", parentSessionId: "s_root",
     ...(scenario === "legacy" ? {} : { campaignMembership: { campaignSessionId: "s_root", currentWorkItemId: "cwi_2", currentAttemptId: "catt_2" } }),
@@ -838,8 +934,8 @@ function sessionsFor(rev: number): SessionView[] {
 
 /** `owners`: the child's merge, the Orchestrator's before #4064 and handed to the owner after it,
  * and after it the root's own owner decision. */
-const mergeSnapshot = { category: "pr_merge" as const, repository: "picoduck/wollipog", pullRequest: 4141, headSha: "3f9c2e1".padEnd(40, "0"),
-  reviewResult: "merge_with_acknowledged_risk" as const, requiredChecks: { headSha: "3f9c2e1".padEnd(40, "0"), status: "passed" as const, checkedAt: NOW - 9 * MINUTE,
+const mergeSnapshot = { category: "pr_merge" as const, repository: "picoduck/wollipog", pullRequest: 4141, headSha: "3f9c2e174adb8c61d032de5698c7a14b8e250f63",
+  reviewResult: "merge_with_acknowledged_risk" as const, requiredChecks: { headSha: "3f9c2e174adb8c61d032de5698c7a14b8e250f63", status: "passed" as const, checkedAt: NOW - 9 * MINUTE,
     checks: [{ name: "Typecheck, Test & Sidecar Bundle", state: "passed" as const }] } };
 const ownerRequests = (owners: "before" | "after" | "rule"): DescendantRequestView[] => {
   const handed = owners === "after";
@@ -855,7 +951,7 @@ const ownerRequests = (owners: "before" | "after" | "rule"): DescendantRequestVi
       workflowDecision: { requestId: "merge-4141", occurrenceId: "occ_1", sessionId: "s_child_3", controllingSessionId: "s_root", category: "pr_merge",
         resourceKey: "picoduck/wollipog#4141", resourceSnapshot: mergeSnapshot, resourceDigest: "a".repeat(64), policyRevision: 1,
         authority: evaluation.owner, authorityEvaluation: evaluation, status: "pending", createdAt: NOW - 8 * MINUTE,
-        ...(handed ? { ownerHandoff: { bySessionId: "s_root", at: NOW - 5 * MINUTE, reason: "The owner kept risk consent for this merge." } } : {}),
+        ...(handed ? { ...(!params.has("ownerReturned") ? { returnableOwnerResource: true as const } : {}), ownerHandoff: { bySessionId: "s_root", at: NOW - 5 * MINUTE, reason: "The owner kept risk consent for this merge." } } : {}),
         ...(owners === "rule" ? { ownerRule } : {}) } },
   };
   return ownerCard ? [{ sessionId: "s_root", sessionTitle: "Full Control Campaign", runnerId: "runner-1", runnerOnline: true, eventEpoch: 1,
@@ -864,7 +960,20 @@ const ownerRequests = (owners: "before" | "after" | "rule"): DescendantRequestVi
 };
 
 /** The request the blocked item's recorded blocker names, pending on its child. */
-const descendantRequests: DescendantRequestView[] = ownerScopeCards.length ? [] : ownerScenario ? ownerRequests(ownerScenario) : scenario === "campaign" ? [{
+const classificationRequest = heldQuestion();
+classificationRequest.requestId = classificationRequest.occurrenceId = "workflow_config";
+classificationRequest.workflowDecision = { ...classificationRequest.workflowDecision!, sessionId: "s_child", controllingSessionId: "s_root",
+  occurrenceId: "workflow_config", authorityEvaluation: { ...classificationRequest.workflowDecision!.authorityEvaluation!,
+    credentialScreen: { occurrenceId: "dec_config", state: "review" } } };
+const descendantRequests: DescendantRequestView[] = params.get("screen") === "ask" ? [{
+  sessionId: "s_child", sessionTitle: "Provider Configuration", runnerId: "runner-1", runnerOnline: true,
+  eventEpoch: 1, createdAt: NOW - MINUTE, responseOwner: "human", occurrenceId: "workflow_config", request: classificationRequest,
+}] : params.get("runnerRecovery") === "1" ? [{
+  sessionId: "s_root", sessionTitle: "Orchestrator Recovery", runnerId: "runner-1", runnerOnline: true,
+  eventEpoch: 1, createdAt: NOW, responseOwner: "human", occurrenceId: "runner-recovery:fixture",
+  request: { requestId: "runner-recovery:fixture", kind: "runner_recovery", title: "Relaunch Orchestrator After Runner Restart",
+    options: [{ optionId: "relaunch", name: "Relaunch Orchestrator", kind: "allow_once" }] },
+}] : epicTracking || ownerScopeCards.length ? [] : ownerScenario ? ownerRequests(ownerScenario) : scenario === "campaign" ? [{
   sessionId: "s_child_3",
   sessionTitle: "#2417 Slice 5: Read API",
   runnerId: "runner-1",
@@ -896,16 +1005,17 @@ const forgeRefreshes: string[] = [];
 let openedSession: string | null = null;
 let selectedRequestKey: string | null = null;
 
-const visibleItems = params.has("closureRecovery") ? [itemSummary("cwi_4398", NOW, {
+if (epicTracking) Object.assign(details, epicTracking.details);
+const visibleItems = epicTracking?.items ?? (params.has("closureRecovery") ? [itemSummary("cwi_4398", NOW, {
   title: "Uncertain Issue Closure Recovery", issue: { repository: "picoduck/wollipog", number: 4398 }, primaryState: "delivered",
   currentAttempt: null, blocker: null, elapsed: { startedAt: NOW - 12 * MINUTE, endedAt: NOW - MINUTE } })]
-  : scenario === "planless" ? items.filter((item) => item.id === "cwi_2" || item.id === "cwi_3") : items;
+  : scenario === "planless" ? items.filter((item) => item.id === "cwi_2" || item.id === "cwi_3") : items);
 
 // The same sentence and versions the control plane returns (campaign-issue-scope.ts).
 const SCOPE_GRANT_TARGET = { source: "automatic", runnerId: "r", machineName: "Studio", agentId: "claude", harnessName: "Claude Code",
   driver: "claude-code", provider: "claude", model: "claude-haiku-4-5", effort: "low" } as const;
 const LAUNCH_OPERATIONS: import("@wollipog/protocol").CampaignAuthorityOperation[] = ["implementation_question", "pr_merge",
-  "merged_branch_deletion", "follow_up_issue_publication", "ui_evidence_approval", "issue_closure", "campaign_issue_scope", "question",
+  "merged_branch_deletion", "follow_up_issue_publication", "ui_evidence_approval", "issue_closure", "campaign_issue_scope", "ci_rerun", "question",
   "tool_approval", "policy_ask"];
 const launchCeilings = (maxIssues: number) => ({ repositories: ["team/repo"], maxIssues, maxIssuesSource: "derived" as const, operations: LAUNCH_OPERATIONS });
 // `let`: the owner's selection count change (#4102) replaces it, as the server would.
@@ -926,9 +1036,9 @@ let scopeGrantFixture: import("@wollipog/protocol").FullControlScopeGrant | null
 } : params.get("scope") === "proposal-repositories" ? {
   // A boundary of two repositories (#4118).
   version: 1, status: "proposal", namedIssues: [], ceilings: { ...launchCeilings(9), repositories: ["team/repo", "team/api"] },
-} : params.get("scope") === "proposal" || params.get("scope") === "proposal-waiting" ? {
+} : params.get("scope") === "all" || params.get("scope") === "proposal" || params.get("scope") === "proposal-waiting" ? {
   // The Orchestrator proposes the scope (#4282): the server read nothing from the message.
-  version: 1, status: "proposal", namedIssues: [], ceilings: launchCeilings(9),
+  version: 1, status: "proposal", namedIssues: [], ceilings: launchCeilings(params.get("scope") === "all" ? 1 : 9),
 } : params.get("scope") === "grant-uncertain" ? {
   version: 1, status: "uncertain", occurrenceId: "dec_fixture", target: SCOPE_GRANT_TARGET, namedIssues: [],
   reason: "The message doesn't say whether #12 is a request or background.", ceilings: launchCeilings(1),
@@ -1047,7 +1157,18 @@ const scopeCompatibility = scopeRequirement ? (({ error, ...versions }) =>
 
 /** `screen=1`: the question screen's checks (#4104), one of them waiting for the owner to classify. */
 const decisionUsage = { inputTokens: 0, outputTokens: 0, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, costUsd: 0 };
-let screenDecisions: import("@wollipog/protocol").CampaignDecisionsResponse["decisions"] = params.get("screen") === "1" ? [
+let screenDecisions: import("@wollipog/protocol").CampaignDecisionsResponse["decisions"] = params.get("screen") === "handoff" ? [
+  { occurrenceId: "dec_handoff", kind: "credential_screen", promptVersion: "credential_screen.v4", state: "failed", failureClass: "harness_unavailable",
+    inputDigests: {}, target: DECISION_TARGET, attempts: [1, 2, 3].map(attempt => ({ attempt, errorClass: "harness_unavailable" as const, latencyMs: 0 })),
+    usage: decisionUsage, createdAt: NOW - MINUTE, subject: { sessionId: "s_root", surface: "owner_decision", requestId: "rollout-handoff",
+      classificationPending: !params.has("dismissed") } },
+] : params.get("screen") === "ask" ? [
+  { occurrenceId: "dec_config", kind: "credential_screen", promptVersion: "credential_screen.v1", state: "decided", verdict: "ask",
+    reason: "The configuration migration design could involve provider sign-in; the owner must classify this question.",
+    inputDigests: {}, target: DECISION_TARGET, attempts: [{ attempt: 1, model: "claude-haiku-5-5", latencyMs: 1840 }],
+    usage: decisionUsage, createdAt: NOW - 60_000,
+    subject: { sessionId: "s_child", surface: "implementation_question", requestId: "configuration-migration", classificationPending: true } },
+] : params.get("screen") === "1" ? [
   { occurrenceId: "dec_keys", kind: "credential_screen", promptVersion: "credential_screen.v1", state: "decided", verdict: "discusses",
     reason: "It asks which keyboard keys the Side Panel tools should use; nothing is handed over.", inputDigests: {},
     target: DECISION_TARGET, attempts: [{ attempt: 1, model: "claude-haiku-5-5", latencyMs: 1_840 }],
@@ -1141,27 +1262,59 @@ if (params.get("typed") === "1") {
 
 const client = {
   ...api,
+  assistantDecisionHistory: async (filter: Parameters<typeof assistantDecisionHistoryFixture>[1] & { campaignId: string }) =>
+    params.get("decision-history") === "empty" ? { entries: [], outcomeCounts: { approved: 0, denied: 0, answered: 0 } }
+    : assistantDecisionHistoryFixture(filter.campaignId, {
+      ...filter, release: params.has("release-history"), stress: params.get("decision-history") === "stress",
+    }),
+  ...(params.get("screen") === "ask" ? { session: async (id: string) => ({
+    session: { ...sessionsFor(revision).find((candidate) => candidate.id === id)!, pendingApproval: classificationRequest },
+  }) } : {}),
+  returnOwnerResource: async (_id: string, occurrenceId: string) => {
+    (window as unknown as { __RETURNED__: unknown }).__RETURNED__ = occurrenceId;
+    return descendantRequests.find((r) => r.occurrenceId === occurrenceId)!.request.workflowDecision!;
+  },
   // `decisions=1` adds three Decision Model calls for the Decision Model section (#4101); the
   // credential checks stay with the Question Screen section (#4104).
   campaignDecisions: async (id: string) => params.get("decisions") === "1"
     ? (() => {
         const fixture = campaignDecisionsFixture(id);
-        return { ...fixture, decisions: [...screenDecisions, ...fixture.decisions],
+        if (largeCampaign) { fixture.decisions = Array.from({ length: 30 }, (_, index) => ({
+          ...fixture.decisions[index % fixture.decisions.length]!, occurrenceId: `decision_${index + 1}`,
+          createdAt: NOW - (index + 1) * MINUTE,
+          reason: fixture.decisions[index % fixture.decisions.length]!.reason?.replace("picoduck/example", "picoduck/wollipog"),
+        }));
+          fixture.usage = { calls: 30, inputTokens: 4200, outputTokens: 960, cacheReadInputTokens: 0, cacheCreationInputTokens: 64160, costUsd: 0.104, unpricedCalls: 0 };
+        }
+        return { ...fixture, canClassify: true, decisions: [...screenDecisions, ...fixture.decisions],
           usage: { ...fixture.usage, calls: fixture.usage.calls + screenDecisions.length } };
       })()
-    : ({ campaignSessionId: id, decisions: screenDecisions,
+    : ({ canClassify: true, campaignSessionId: id, decisions: screenDecisions,
         usage: { ...decisionUsage, calls: screenDecisions.length, unpricedCalls: 0 } }),
   classifyCampaignDecision: async (_id: string, occurrenceId: string, classification: "decline" | "orchestrator") => {
     (window as unknown as { __CLASSIFIED__: unknown }).__CLASSIFIED__ = { occurrenceId, classification };
     screenDecisions = screenDecisions.map((decision) => decision.occurrenceId === occurrenceId
       ? { ...decision, subject: { ...decision.subject!, classification } } : decision);
+    if (occurrenceId === "dec_config") {
+      classificationRequest.workflowDecision = { ...classificationRequest.workflowDecision!, authority: "orchestrator",
+        authorityEvaluation: { ...classificationRequest.workflowDecision!.authorityEvaluation!, owner: "orchestrator", reason: "authorized_operation" } };
+      descendantRequests[0]!.responseOwner = "orchestrator";
+      window.__WOLLIPOG_CAMPAIGN_STATUS_E2E__.bumpRevision();
+    }
     return screenDecisions.find((decision) => decision.occurrenceId === occurrenceId)!.subject!;
   },
-  campaignIssueScope: async (id: string, epic?: number, _signal?: AbortSignal, epicRepository?: string) => params.get("scope") === "unsupported-target" ? api.campaignIssueScope(id)
+  campaignIssueScope: async (id: string, epic?: number, _signal?: AbortSignal, epicRepository?: string) => largeCampaign ? {
+    campaignSessionId: id, repository: "picoduck/wollipog", issueNumbers: Array.from({ length: 40 }, (_, index) => 4500 + index),
+    revision: 5, ...scopeCompatibility, outsideScope: [], candidates: [],
+  } : params.get("scope") === "unsupported-target" ? api.campaignIssueScope(id)
+    : params.get("screen") === "ask" ? { campaignSessionId: id, repository: "picoduck/wollipog", issueNumbers: [4542], revision: 5,
+      ...scopeCompatibility, outsideScope: [], candidates: [] }
     : ({ campaignSessionId: id, repository: "team/repo", issueNumbers: [], revision: 0,
     ...scopeCompatibility, outsideScope: [{ workItemId: "scope-fixture", title: "Member work", issue: { repository: "team/repo", number: 124 }, sessionId: "s_child" }],
     candidates: [{ issue: { repository: "team/repo", number: 123 }, title: "Composer Epic", source: "umbrella" as const },
       { issue: { repository: "team/repo", number: 124 }, title: "Member Work", source: "member_checklist" as const }],
+    ...(params.get("queueStall") === "1" ? { repository: "picoduck/wollipog", issueNumbers: [4543], revision: 5,
+      outsideScope: [], candidates: [] } : {}),
     // A Full Control first message's derived scope and its context-only references (#3920).
     ...(params.get("scope") === "first-message" ? {
       issueNumbers: [123, 124, 125], revision: 2, outsideScope: [], candidates: [], contextIssueNumbers: [126, 127],
@@ -1172,6 +1325,10 @@ const client = {
       ...(params.get("scope") === "grant" ? { contextIssueNumbers: [126] } : {}), scopeGrant: scopeGrantFixture, policyRevision: revision } : {}),
     // The Orchestrator's proposals (#4282): one waiting for the owner, after an earlier one it replaced.
     ...(params.get("scope") === "proposal" ? { issueNumbers: [], scopeProposals: SCOPE_PROPOSALS } : {}),
+    ...(params.get("scope") === "all" ? { issueNumbers: [], scopeProposals: [{
+      occurrenceId: "wd_scope_151", createdAt: NOW - MINUTE, outcome: "waiting_for_owner" as const,
+      explanation: allScope.snapshot.explanation, proposal: allScope.snapshot.scopeProposal,
+    }] } : {}),
     ...(params.get("scope") === "proposal-waiting" ? { issueNumbers: [], scopeProposals: [] } : {}),
     ...(params.get("scope") === "proposal-repositories" ? { issueNumbers: [], scopeProposals: SCOPE_PROPOSALS_ACROSS_REPOSITORIES, repositories: [
       { repository: "team/repo", issueNumbers: [], state: "verified" as const }, { repository: "team/api", issueNumbers: [], state: "verified" as const }] } : {}),
@@ -1185,6 +1342,7 @@ const client = {
     ...(activityScenario ? { repository: "picoduck/wollipog", revision: 1, canPropose: false, outsideScope: [], candidates: [],
       issueNumbers: [...new Set(items.flatMap((item) => item.issue ? [item.issue.number] : []))] } : {}),
     ...(params.has("closureRecovery") ? { repository: "picoduck/wollipog", revision: 1, issueNumbers: [4398], outsideScope: [], candidates: [] } : {}),
+    ...(epicTracking ? { repository: "picoduck/wollipog", revision: 1, canPropose: false, issueNumbers: [4401, 4403], outsideScope: [], candidates: [] } : {}),
     ...(params.get("completedChildren") === "1" && recoveryRecord?.reason === "failed_checks" ? {
       // Disclosed static scope data, not a live mint/approval or supported-profile assertion.
       issueNumbers: [123], revision: 1, canPropose: false, outsideScope: [], candidates: [],
@@ -1217,6 +1375,16 @@ const client = {
   deleteCampaignMergedBranches: async (id: string) => {
     (window as unknown as { __DELETE_MERGED_BRANCHES__: unknown }).__DELETE_MERGED_BRANCHES__ = id;
     return { performed: 1, refused: 0 };
+  },
+  setCampaignPause: async (_id: string, input: { action: "pause" | "resume"; resumeAt?: number | null }) => {
+    pauseFixture = input.action === "pause" ? { pausedAt: NOW, pausedBy: "Sam Owner", resumeAt: input.resumeAt ?? null,
+      stoppedSessionIds: ["s_child"], inFlightSessionIds: ["s_merge"],
+      inFlightWork: [{ sessionId: "s_merge", description: "Merge of team/repo#4560 is still in flight; its merge watch is active." }] }
+      : { ...pauseFixture!, resumedAt: NOW, resumedBy: "Sam Owner" };
+    revision++;
+    setRevision?.(revision);
+    for (const session of sessionsFor(revision)) pushToStore?.({ type: "session_upsert", session });
+    return sessionsFor(revision)[0]!;
   },
   proposeCampaignIssueScope: async (_id: string, proposal: import("@wollipog/protocol").CampaignIssueScopeRequest) => {
     (window as unknown as { __SCOPE_PROPOSAL__: unknown }).__SCOPE_PROPOSAL__ = proposal;
@@ -1275,8 +1443,9 @@ class FixtureSocket implements UiSocket {
       this.onopen?.();
       pushToStore?.({
         type: "snapshot",
-        capabilities: { sessionSubscriptions: false, boundedDelivery: false, paginatedSessionHistory: false },
-        runners: [], boxes: [], projects: [], sessions: sessionsFor(revision), runs: [], pods: [],
+        capabilities: { sessionSubscriptionsV2: false, boundedDelivery: false, paginatedSessionHistory: false,
+          ...(params.has("delegation") ? { assistantDecisionHistory: true } : {}) },
+        runners: [], boxes: [], projects: [], sessions: sessionsFor(revision),
       });
     }, 0);
   }
@@ -1326,24 +1495,37 @@ function Fixture() {
     consumeSubagentFocusRequest: () => {},
   };
   return (
-    <main className="app" style={{ display: "block", height: (ownerScopeCards.length || params.has("closureRecovery")) && window.innerWidth <= 760 ? "calc(100dvh - var(--bottom-bar-h))" : "100dvh" }}>
-      <section className="session-detail expanded" style={{ height: "100%" }}>
+    <main className="app" style={{ display: appChrome || params.get("screen") === "ask" ? "flex" : "block", height: (ownerScopeCards.length || params.has("closureRecovery")) && window.innerWidth <= 760 ? "calc(100dvh - var(--bottom-bar-h))" : "100dvh" }}>
+      {(appChrome || params.get("screen") === "ask" && window.innerWidth > 760) && <Rail view={{ name: "session", id: sessionId }} blockedCount={0} onNavigate={() => {}} />}
+      <section className="session-detail expanded" style={{ height: appChrome ? "auto" : "100%", ...(appChrome ? { flex: 1, minWidth: 0, minHeight: 0 } : params.get("screen") === "ask" ? { flex: "1 1 0", minWidth: 0, minHeight: 0 } : {}) }}>
         <header className="detail-bar session-bar">
-          <h1 className="detail-bar-title session-bar-title">{session.title}</h1>
+          <h1 className="detail-bar-title session-bar-title">{params.get("screen") === "ask" ? "Provider Configuration Campaign" : session.title}</h1>
         </header>
         <div className="detail-columns">
           <div className="detail-chat">
             <div className="detail-main">
               <div className="detail-reader">
                 <div className="detail-scroll" role="region" aria-label="Session Activity">
-                  {Array.from({ length: 12 }, (_, index) => (
+                  {Array.from({ length: params.get("screen") === "ask" ? 4 : 6 }, (_, index) => (
                     <div className={`tl-row ${index % 2 ? "agent" : "user"}`} key={index}>
-                      <div className="tl-bubble">Transcript message {index + 1}</div>
+                      <div className="tl-bubble">{params.get("screen") === "ask" ? [
+                        "Investigate provider account configuration persistence in picoduck/wollipog.",
+                        "The child is comparing atomic initialization and legacy account migration options.",
+                        "The credential screen held the design question for owner classification. No credential value was requested.",
+                        "The Orchestrator is continuing independent work while this question waits.",
+                      ][index] : [
+                        "Please finish the Campaign Status improvements in picoduck/wollipog.",
+                        "The status panel now shows the current work and its recorded evidence.",
+                        "Keep my approval for the Campaign Status pull request while I review it.",
+                        "The merge request is waiting for you. Other campaign work can continue.",
+                        "The layout looks good on my phone. Leave the pending request with me.",
+                        "You can return future requests for this pull request within the current campaign boundary.",
+                      ][index]}</div>
                     </div>
                   ))}
                 </div>
               </div>
-              {(ownerScopeCards.length > 0 || params.get("closureRecovery") === "owner") && session.pendingApproval && (
+              {(ownerScopeCards.length > 0 || params.has("ownerQuestion") || params.get("closureRecovery") === "owner") && session.pendingApproval && (
                 <RequestDock session={session} requests={dockRequests(pendingRequests(withPresentedOwnerQuestions(session).pendingApproval))} runnerOnline />
               )}
             </div>
@@ -1353,7 +1535,9 @@ function Fixture() {
       </section>
       {/* On a phone the app's tab bar fills the band below the panel sheet (--bottom-bar-h); this
           stand-in shows that band for what it is in the captures. */}
-      {window.innerWidth <= 760 && (
+      {window.innerWidth <= 760 && params.get("screen") === "ask" && !appChrome ? (
+        <Rail view={{ name: "session", id: sessionId }} blockedCount={1} onNavigate={() => {}} />
+      ) : window.innerWidth <= 760 && !ownerScenario && !appChrome && (
         <nav aria-label="App Navigation" style={{
           position: "fixed", left: 0, right: 0, bottom: 0, height: "var(--bottom-bar-h)",
           display: "flex", alignItems: "center", justifyContent: "center",
@@ -1373,6 +1557,7 @@ function PanelForSession({ state, session, onOpenSession }: { state: RightPanelS
   return (
     <RightPanel
       state={state}
+      campaignTarget={params.has("section") ? { section: params.get("section")! } : params.has("workItemId") ? { workItemId: params.get("workItemId")! } : undefined}
       session={session}
       runnerOnline
       runnerProtocolVersion={PROTOCOL_VERSION}
@@ -1399,6 +1584,9 @@ window.__WOLLIPOG_CAMPAIGN_STATUS_E2E__ = {
   openedSession: () => openedSession,
   selectedRequestKey: () => selectedRequestKey,
   bumpRevision: () => {
+    if (largeCampaign && ownerProjection?.ownerDecisions?.items[0]) {
+      ownerProjection.ownerDecisions.items[0].occurrenceId = `occ_new_${revision}`;
+    }
     revision += 1;
     for (const session of sessionsFor(revision)) pushToStore?.({ type: "session_upsert", session });
     setRevision?.(revision);

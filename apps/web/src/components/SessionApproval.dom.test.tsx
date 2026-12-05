@@ -16,6 +16,7 @@ import {
   questionDraftIdentity,
 } from "../question-response.js";
 import { setQuestionResponseStyle } from "../question-response-style.js";
+import { TOUCH_PHONE_MEDIA } from "../mobile-viewport.js";
 import { SessionQuestionBanner } from "./SessionApproval.js";
 import { assertNoDomNode } from "../dom-test-assertions.js";
 
@@ -528,6 +529,106 @@ test("a capped card whose body is squeezed below a row scrolls as a whole, thoug
     }
     (globalThis as { ResizeObserver?: unknown }).ResizeObserver = priorObserver;
     clearQuestionDrafts("session-1", "question-cramped");
+  }
+});
+
+test("re-measuring an expanded question preserves card and dock scrollTop and skips body-only re-clamps (#5082)", async () => {
+  const long = "A long expanded question whose text scrolls above the answer choices.";
+  const proto = domWindow.HTMLElement.prototype as unknown as Record<string, unknown>;
+  const names = ["scrollHeight", "clientHeight", "offsetHeight"] as const;
+  const prior = Object.fromEntries(names.map((name) => [name, Object.getOwnPropertyDescriptor(proto, name)]));
+  let clampCount = 0;
+  let cardNode: HTMLElement | null = null;
+  let dockNode: HTMLElement | null = null;
+  for (const name of names) {
+    Object.defineProperty(proto, name, {
+      configurable: true,
+      get(this: HTMLElement) {
+        if (this.classList?.contains("question-text")) {
+          if (name === "scrollHeight") return 600;
+          if (this.classList.contains("is-clamped")) {
+            clampCount += 1;
+            // Simulate browser scroll clamping during synchronous layout while the title is clamped.
+            if (cardNode) cardNode.scrollTop = 0;
+            if (dockNode) dockNode.scrollTop = 0;
+            return 60;
+          }
+          return 600;
+        }
+        if (this.classList?.contains("request-card-body")) return name === "scrollHeight" ? 200 : 120;
+        if (this.classList?.contains("question-card")) return name === "scrollHeight" ? 800 : 300;
+        return 0;
+      },
+    });
+  }
+  type ObserverCallback = (entries: ResizeObserverEntry[]) => void;
+  const observed: Array<{ target: Element; callback: ObserverCallback }> = [];
+  const priorObserver = (globalThis as { ResizeObserver?: unknown }).ResizeObserver;
+  (globalThis as { ResizeObserver?: unknown }).ResizeObserver = class {
+    constructor(private readonly callback: ObserverCallback) {}
+    observe(target: Element) { observed.push({ target, callback: this.callback }); }
+    unobserve() {}
+    disconnect() {
+      for (let index = observed.length - 1; index >= 0; index -= 1) {
+        if (observed[index]!.callback === this.callback) observed.splice(index, 1);
+      }
+    }
+  };
+  const { container, root } = mount();
+  try {
+    await act(async () => {
+      root.render(
+        <ApiProvider client={api}>
+          <div className="request-dock">
+            <SessionQuestionBanner
+              sessionId="session-1"
+              requestId="question-scroll-preserve"
+              questions={[{ id: "plan", question: long, options: [{ label: "Proceed" }, { label: "Hold" }] }]}
+              runnerOnline
+              readingExpanded
+            />
+          </div>
+        </ApiProvider>,
+      );
+    });
+    const dock = container.querySelector<HTMLElement>(".request-dock")!;
+    const card = container.querySelector<HTMLElement>(".question-card")!;
+    const body = container.querySelector<HTMLElement>(".request-card-body")!;
+    const title = container.querySelector<HTMLElement>(".question-text")!;
+    cardNode = card;
+    dockNode = dock;
+    assert.equal(title.classList.contains("is-clamped"), false, "expanded title stays unclamped");
+
+    // Body-only resize (e.g. expanding a checked option's description) skips temporary re-clamping.
+    card.scrollTop = 420;
+    dock.scrollTop = 80;
+    clampCount = 0;
+    const bodyEntry = { target: body } as unknown as ResizeObserverEntry;
+    await act(async () => {
+      for (const entry of observed.filter((candidate) => candidate.target === body)) entry.callback([bodyEntry]);
+    });
+    assert.equal(clampCount, 0, "body-only resize while expanded must not temporarily clamp the title");
+    assert.equal(card.scrollTop, 420);
+    assert.equal(dock.scrollTop, 80);
+
+    // Card/title resize still measures truncation and restores every scrolled container afterwards.
+    const cardEntry = { target: card } as unknown as ResizeObserverEntry;
+    await act(async () => {
+      for (const entry of observed.filter((candidate) => candidate.target === card)) entry.callback([cardEntry]);
+    });
+    assert.ok(clampCount > 0, "card resize re-measures clamped height");
+    assert.equal(title.classList.contains("is-clamped"), false, "expanded title is unclamped again after measuring");
+    assert.equal(card.scrollTop, 420, "card scrollTop is restored after measurement");
+    assert.equal(dock.scrollTop, 80, "dock scrollTop is restored after measurement");
+  } finally {
+    await act(async () => { root.unmount(); });
+    container.remove();
+    for (const [name, descriptor] of Object.entries(prior)) {
+      if (descriptor) Object.defineProperty(proto, name, descriptor);
+      else delete proto[name];
+    }
+    (globalThis as { ResizeObserver?: unknown }).ResizeObserver = priorObserver;
+    clearQuestionDrafts("session-1", "question-scroll-preserve");
   }
 });
 
@@ -1486,4 +1587,139 @@ test("late question schema hydration reads the incoming occurrence's existing dr
     clearQuestionDrafts("hydrate", key);
     container.remove();
   }
+});
+
+/** Stubs the touch-phone media query for the lifetime of `run` (#4714). */
+async function asTouchPhone(run: () => Promise<void>) {
+  const priorMatchMedia = domWindow.matchMedia;
+  domWindow.matchMedia = ((query: string) => ({
+    matches: query === TOUCH_PHONE_MEDIA, media: query, onchange: null,
+    addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {},
+    dispatchEvent: () => false,
+  })) as never;
+  try {
+    await run();
+  } finally {
+    domWindow.matchMedia = priorMatchMedia;
+  }
+}
+
+const ownAnswerQuestions: AgentQuestion[] = [
+  {
+    id: "next",
+    question: "The child hasn't started yet. What should I do?",
+    options: [{ label: "Check the runner" }, { label: "Keep waiting" }],
+    allowOther: true,
+  },
+  { id: "why", question: "Anything else to pass on?", options: [], allowOther: true },
+];
+
+test("on a touch phone the form's Something Else is typed in the composer, and the card shows the answer so far (#4714)", async () => {
+  await asTouchPhone(async () => {
+    let answers = 0;
+    const key = questionDraftIdentity("question-1", ownAnswerQuestions);
+    let { container, root } = mount();
+    try {
+      setQuestionResponseStyle("interactive", domWindow as never);
+      await renderComposerCard(root, ownAnswerQuestions, { onAnswer: () => { answers += 1; } });
+      assert.ok(container.querySelector(".question-card")!.matches(".question-style-interactive"), "the form keeps its card");
+      await act(async () => { row(container, "Something Else…").click(); });
+      assert.equal(answers, 1, "choosing Something Else opens the composer");
+      // Stored before the composer opens: opening it takes the card off the dock in the same commit.
+      assert.deepEqual(storedQuestionDrafts("session-1", key), { next: { kind: "other", value: "" } });
+      assert.equal(storedQuestionStep("session-1", key), 0);
+      assertNoDomNode(container.querySelector(".question-input"), "the card has no field of its own");
+      let handoff = container.querySelector<HTMLButtonElement>(".question-handoff")!;
+      assert.equal(handoff.textContent, "Type your answer");
+      assert.ok(container.querySelector(".question-handoff-placeholder"));
+
+      // Answer Mode typed the answer and was left; the docked card comes back with it.
+      await act(async () => root.unmount());
+      container.remove();
+      storeQuestionDrafts("session-1", key, { next: { kind: "other", value: "I restarted it. Check again first." } });
+      ({ container, root } = mount());
+      await renderComposerCard(root, ownAnswerQuestions, { onAnswer: () => { answers += 1; } });
+      assert.equal(row(container, "Something Else…").checked, true);
+      handoff = container.querySelector<HTMLButtonElement>(".question-handoff")!;
+      const names = handoff.getAttribute("aria-labelledby")!.split(" ").map((id) => domWindow.document.getElementById(id)?.textContent);
+      assert.deepEqual(names, ["Something Else", "I restarted it. Check again first."]);
+      await act(async () => { handoff.click(); });
+      assert.equal(answers, 2, "the answer so far opens the composer again");
+
+      // Next moves on with the composer's answer, as the card's own field would.
+      await act(async () => { button(container, "next").click(); });
+      assert.equal(storedQuestionStep("session-1", key), 1);
+      assert.equal(answers, 2);
+      // A question with no options keeps the card's field.
+      assert.ok(container.querySelector(".question-input"));
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+      clearQuestionDrafts("session-1", key);
+    }
+  });
+});
+
+test("the form's Something Else keeps its field off a touch phone, and for a format of its own (#4714)", async () => {
+  let answers = 0;
+  const key = questionDraftIdentity("question-1", ownAnswerQuestions);
+  const { container, root } = mount();
+  try {
+    setQuestionResponseStyle("interactive", domWindow as never);
+    await renderComposerCard(root, ownAnswerQuestions, { onAnswer: () => { answers += 1; } });
+    await act(async () => { row(container, "Something Else…").click(); });
+    assert.equal(answers, 0);
+    assert.ok(container.querySelector(".question-input"));
+    assertNoDomNode(container.querySelector(".question-handoff"));
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+    clearQuestionDrafts("session-1", key);
+  }
+
+  await asTouchPhone(async () => {
+    const emailQuestions: AgentQuestion[] = [{
+      id: "contact",
+      question: "Who should review it?",
+      options: [{ label: "The owner" }],
+      allowOther: true,
+      inputFormat: "email",
+    }];
+    const emailKey = questionDraftIdentity("question-1", emailQuestions);
+    const phone = mount();
+    try {
+      await renderComposerCard(phone.root, emailQuestions, { onAnswer: () => { answers += 1; } });
+      await act(async () => { row(phone.container, "Something Else…").click(); });
+      assert.equal(answers, 0, "an email keeps the card's field and its keyboard");
+      assert.equal(phone.container.querySelector<HTMLInputElement>(".question-input")?.type, "email");
+    } finally {
+      await act(async () => phone.root.unmount());
+      phone.container.remove();
+      clearQuestionDrafts("session-1", emailKey);
+    }
+  });
+});
+
+test("a request with a secret keeps Something Else on the card, where the secret's page-only answer lives (#4714)", async () => {
+  await asTouchPhone(async () => {
+    let answers = 0;
+    const questions: AgentQuestion[] = [
+      ...ownAnswerQuestions.slice(0, 1),
+      { id: "token", question: "Paste the deploy token.", options: [], allowOther: true, secret: true, required: false },
+    ];
+    const key = questionDraftIdentity("question-1", questions);
+    const { container, root } = mount();
+    try {
+      setQuestionResponseStyle("interactive", domWindow as never);
+      await renderComposerCard(root, questions, { onAnswer: () => { answers += 1; } });
+      await act(async () => { row(container, "Something Else…").click(); });
+      assert.equal(answers, 0, "opening the composer would take the card, and a secret typed on it, off the dock");
+      assert.ok(container.querySelector(".question-input"), "the card's own field");
+      assertNoDomNode(container.querySelector(".question-handoff"));
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+      clearQuestionDrafts("session-1", key);
+    }
+  });
 });

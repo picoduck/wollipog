@@ -173,7 +173,7 @@ export function InlineListbox<T>({
  * check and the radio dot are siblings the stylesheet reveals from `input:checked`, which is how
  * the drawn state and the announced state come from one value.
  */
-function ChoiceMark({ type, className, inputRef, onRemovedWhileFocused, ...input }: {
+function ChoiceMark({ type, className, inputRef, onRemovedWhileFocused, indeterminate = false, ...input }: {
   type: "checkbox" | "radio";
   className?: string;
   /** The input, for an owner that moves focus to it. */
@@ -181,6 +181,7 @@ function ChoiceMark({ type, className, inputRef, onRemovedWhileFocused, ...input
   /** Called as the input is unmounted while it still has focus: the commit that removes it, before
    * the browser drops focus to <body>. */
   onRemovedWhileFocused?: () => void;
+  indeterminate?: boolean;
 } & Omit<React.InputHTMLAttributes<HTMLInputElement>, "type" | "className">) {
   const ownRef = useRef<HTMLInputElement | null>(null);
   const removedRef = useRef(onRemovedWhileFocused);
@@ -190,6 +191,9 @@ function ChoiceMark({ type, className, inputRef, onRemovedWhileFocused, ...input
     const node = ownRef.current;
     if (node && node.ownerDocument.activeElement === node) removedRef.current?.();
   }, []);
+  useLayoutEffect(() => {
+    if (ownRef.current) ownRef.current.indeterminate = indeterminate;
+  }, [indeterminate]);
   return (
     <span className={`${type === "checkbox" ? "checkbox-mark" : "radio-mark"}${className ? ` ${className}` : ""}`}>
       <input
@@ -220,6 +224,7 @@ function ChoiceMark({ type, className, inputRef, onRemovedWhileFocused, ...input
  */
 export function Checkbox({
   checked,
+  indeterminate,
   disabled,
   label,
   helper,
@@ -232,6 +237,8 @@ export function Checkbox({
   onChange,
 }: {
   checked: boolean;
+  /** The mixed state of a control that selects multiple items. */
+  indeterminate?: boolean;
   disabled?: boolean;
   /** The visible label; Title Case unless `consent`. */
   label: string;
@@ -256,13 +263,20 @@ export function Checkbox({
   onChange: (checked: boolean) => void;
 }) {
   const ids = useId();
-  const change = (event: React.ChangeEvent<HTMLInputElement>) => onChange(event.target.checked);
+  const change = (event: React.ChangeEvent<HTMLInputElement>) => {
+    const next = event.currentTarget.checked;
+    // Activating a native checkbox clears indeterminate before dispatch. Preserve the
+    // controlled value when a group changes selection but is still mixed.
+    if (indeterminate) event.currentTarget.indeterminate = true;
+    onChange(next);
+  };
   if (labelHidden) {
     return (
       <ChoiceMark
         type="checkbox"
         className={className}
         checked={checked}
+        indeterminate={indeterminate}
         disabled={disabled}
         aria-label={ariaLabel ?? label}
         aria-describedby={describedBy}
@@ -281,6 +295,7 @@ export function Checkbox({
       <ChoiceMark
         type="checkbox"
         checked={checked}
+        indeterminate={indeterminate}
         disabled={disabled}
         aria-label={ariaLabel}
         aria-labelledby={ariaLabel ? undefined : labelId}
@@ -362,6 +377,7 @@ export function SegmentedControl<T extends string>({
   className,
   describedBy,
   invalid,
+  appearance = "segments",
 }: {
   options: readonly SegmentedOption<T>[];
   value: T | null;
@@ -373,6 +389,7 @@ export function SegmentedControl<T extends string>({
   describedBy?: string;
   /** A form's error is about this choice (§8.5); `describedBy` names it. */
   invalid?: boolean;
+  appearance?: "segments" | "chips";
 }) {
   // One stop for the whole group, computed by `rovingChoiceStop`. The rule was inline here across
   // three rounds and each round fixed one branch of it: nothing selected, then selected but
@@ -406,7 +423,7 @@ export function SegmentedControl<T extends string>({
   return (
     <>
       <div
-        className={`seg${className ? ` ${className}` : ""}`}
+        className={[appearance === "segments" ? "seg" : "choice-chips", className].filter(Boolean).join(" ")}
         role="radiogroup"
         aria-label={label}
         aria-invalid={invalid || undefined}
@@ -429,7 +446,7 @@ export function SegmentedControl<T extends string>({
               // `disabled` would remove it from the roving order, so a disabled option becomes
               // invisible to keyboard users rather than explained to them.
               tabIndex={index === stopAt ? 0 : -1}
-              className="seg-option"
+              className={appearance === "segments" ? "seg-option" : "btn"}
               title={option.disabled ? option.disabledReason ?? option.title : option.title}
               onClick={() => { if (!option.disabled) onChange(option.value); }}
             >
@@ -1494,6 +1511,8 @@ export function SearchableCombobox<T extends string>({
 export interface SelectOption<T extends string> {
   value: T;
   label: string;
+  /** A count displayed and announced with the option, omitted from the trigger. */
+  count?: number;
   description?: string;
   /** What the trigger shows once this option is chosen, as SearchableComboboxOption's. */
   selectedLabel?: string;
@@ -1814,6 +1833,7 @@ export function Select<T extends string>({
   invalid = false,
   className,
   menuWidth,
+  inlineMenu = false,
   estimatedOptionHeight,
   triggerLabel,
   triggerClassName,
@@ -1858,6 +1878,8 @@ export function Select<T extends string>({
   className?: string;
   /** Requested open-list width; collision handling still clamps it to the viewport. */
   menuWidth?: number;
+  /** Keep the open menu in the form's scroll flow, clear of a fixed dialog footer. */
+  inlineMenu?: boolean;
   /** Row budget for content that may wrap. The viewport remains the final height bound. */
   estimatedOptionHeight?: number;
   /** Stable toolbar label; the accessible name still includes the selected value. */
@@ -1967,7 +1989,7 @@ export function Select<T extends string>({
   // The listbox is positioned by the shared anchored-menu helper, which flips it above the trigger
   // when there is no room below. Hardcoding `top: 100%` put the list off-screen for any control in
   // the lower half of the viewport — which is most of them, since selects sit inside dialogs.
-  const listStyle = useAnchoredMenuStyle(open, popover.triggerRef, {
+  const listStyle = useAnchoredMenuStyle(open && !inlineMenu, popover.triggerRef, {
     // A described option is TWO lines, and a touch option is 44px whatever it contains, so the row
     // budget answers to both. Still a request rather than a size — the helper clamps to the
     // viewport and flips above the trigger.
@@ -1998,7 +2020,9 @@ export function Select<T extends string>({
   // A searchable list that opened ABOVE its trigger holds the height it was placed at. It is anchored
   // by its bottom edge, so shrinking to its matches slid the filter being typed into down the screen
   // with every keystroke. A list anchored by its top edge keeps its filter still as it shrinks.
-  const panelStyle = searchable && listStyle?.top === "auto"
+  const panelStyle: CSSProperties | undefined = inlineMenu
+    ? { position: "static", width: "100%", maxHeight: SELECT_MENU_MAX_HEIGHT_PX }
+    : searchable && listStyle?.top === "auto"
     ? { ...listStyle, height: listStyle.maxHeight }
     : listStyle;
 
@@ -2112,6 +2136,7 @@ export function Select<T extends string>({
       reason: option.disabled ? option.disabledReason : undefined,
     });
     const statusId = `${id}-status`;
+    const countId = `${id}-count`;
     const button = (
       <button
         key={option.value}
@@ -2120,7 +2145,7 @@ export function Select<T extends string>({
         role="option"
         aria-selected={option.value === value}
         aria-disabled={option.disabled || undefined}
-        aria-labelledby={option.status ? `${text.labelledBy} ${statusId}` : text.labelledBy}
+        aria-labelledby={[text.labelledBy, option.count !== undefined && countId, option.status && statusId].filter(Boolean).join(" ")}
         aria-describedby={text.describedBy}
         tabIndex={-1}
         className={`ui-select-option${option.value === value ? " is-selected" : ""}`
@@ -2130,6 +2155,9 @@ export function Select<T extends string>({
       >
         {option.swatch}
         {text.body}
+        {option.count !== undefined && (
+          <span id={countId} className="ui-select-option-count">{option.count.toLocaleString()}</span>
+        )}
         {option.status && (
           <span className="ui-select-option-status" id={statusId}><StatusBadge inline meta={option.status} /></span>
         )}

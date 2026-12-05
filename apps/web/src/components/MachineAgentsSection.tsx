@@ -1,5 +1,5 @@
 import React, { useId, useRef, useState } from "react";
-import { runnerCapabilityRequirement, runnerSupportsProtocol, type AgentDefinition, type RunnerView } from "@wollipog/protocol";
+import { ANTIGRAVITY_AGENT_ID, runnerCapabilityRequirement, runnerSupportsProtocol, type AgentDefinition, type RunnerView } from "@wollipog/protocol";
 import { useApi } from "../api-context.js";
 import {
   agentContextLabel,
@@ -21,7 +21,10 @@ import {
 } from "../machine-agents.js";
 import { agentInstallHints, harnessUpdateGuidance } from "../runners.js";
 import { statusMeta } from "../status-meta.js";
+import { providerReadinessSentence, providerReadinessLabel } from "../provider-readiness.js";
 import { AgentIcon } from "./AgentIcon.js";
+import { antigravitySetupVisible } from "../antigravity-setup.js";
+import { AntigravitySetupRow } from "./AntigravitySetup.js";
 import { agentSessionDiscoveryUnavailableReason, agentSupportsSessionDiscovery, AgentSessionDiscoveryDialog } from "./AgentSessionDiscoveryDialog.js";
 import { CopyButton, Modal } from "./common.js";
 import { DetailSection } from "./DetailSection.js";
@@ -35,12 +38,12 @@ import { StatusBadge } from "./StatusBadge.js";
 
 const SKELETON_ROWS = 3;
 
-function AgentBadge({ status }: { status: AgentStatus }) {
-  return <StatusBadge meta={statusMeta("agent", status)} inline={status === "ready"} className="machine-agent-status" />;
+function AgentBadge({ status, label }: { status: AgentStatus; label?: string }) {
+  return <StatusBadge meta={{ ...statusMeta("agent", status), ...(label ? { label } : {}) }} inline={status === "ready"} className="machine-agent-status" />;
 }
 
 /** One agent: its name and one badge, then the integration, where it runs and its version (§5.2). */
-function AgentRow({ row, name, onOpen }: { row: MachineAgentRow; name: string; onOpen: (opener: HTMLButtonElement) => void }) {
+function AgentRow({ row, name, current, onOpen }: { row: MachineAgentRow; name: string; current: boolean; onOpen: (opener: HTMLButtonElement) => void }) {
   const { agent, status } = row;
   return (
     <li>
@@ -50,10 +53,12 @@ function AgentRow({ row, name, onOpen }: { row: MachineAgentRow; name: string; o
         <span className="row-body">
           <span className="row-line">
             <span className="row-title" title={name}>{name}</span>
-            <AgentBadge status={status} />
+            <AgentBadge status={status} label={status === "unavailable" && agent.providerReadiness &&
+              agent.providerReadiness.reason !== "ready" && agent.providerReadiness.installationAdmission !== "blocked"
+              ? providerReadinessLabel(agent.providerReadiness) : undefined} />
           </span>
           <span className="row-sub machine-agent-meta">
-            <span>{agentDriverLabel(agent)}</span>
+            <span>{agent.providerReadiness ? `${current ? "Checked" : "Last Checked"} ${relativeTime(agent.providerReadiness.checkedAt)}` : agentDriverLabel(agent)}</span>
             <span className="machine-agent-meta-extra">{agentContextLabel(agent.context)}</span>
             {agent.version && <span className="machine-agent-meta-extra">v{agent.version}</span>}
           </span>
@@ -168,6 +173,7 @@ function AgentDetailsDialog({ agent, name, machineName, runner, online, returnFo
         )}
         <div><dt>Version</dt><dd>{agent.version ? `v${agent.version}` : "Unknown"}</dd></div>
         <div><dt>Sign-In</dt><dd>{agentSignInFact(agent)}</dd></div>
+        {agent.providerReadiness && <div><dt>Last Check</dt><dd>{providerReadinessSentence(agent.providerReadiness, online && runner.agentsRefreshed === true)}</dd></div>}
         {agent.update && (
           <div>
             <dt>Updates</dt>
@@ -231,7 +237,7 @@ function AgentDetailsDialog({ agent, name, machineName, runner, online, returnFo
  * Agent Details, the agents not installed folded into a closed disclosure at the end, and, while no
  * agent is ready, how to install one.
  */
-export function MachineAgentsSection({ runner, online, machineName, canFindSessions, onChooseInstallation }: {
+export function MachineAgentsSection({ runner, online, machineName, canFindSessions, onChooseInstallation, antigravitySetup = false }: {
   runner: RunnerView;
   /** The machine's agent reports are current: its runner (and an SSH machine's connection) is up. */
   online: boolean;
@@ -240,12 +246,21 @@ export function MachineAgentsSection({ runner, online, machineName, canFindSessi
   canFindSessions: boolean;
   /** Opens Machine Settings at its installations; absent for those who may not open it. */
   onChooseInstallation?: () => void;
+  /** Shows the Google Antigravity setup row (#4780): on the machine's own page, not in Account Setup. */
+  antigravitySetup?: boolean;
 }) {
   const [openAgentId, setOpenAgentId] = useState<string | null>(null);
   const [findingSessionsFor, setFindingSessionsFor] = useState<string | null>(null);
   const opener = useRef<HTMLElement | null>(null);
-  const agents = runner.agents;
-  const { listed, notInstalled, anyReady } = machineAgentGroups(agents, online);
+  // Where its setup row shows, that row stands for Google Antigravity (#4779): the agent the runner
+  // derives from that setup is not listed a second time, though it still counts as a ready agent.
+  // An operator-configured agent that happens to use the id is its own row.
+  const showsAntigravitySetup = antigravitySetup && antigravitySetupVisible(runner);
+  const agents = showsAntigravitySetup
+    ? runner.agents.filter((agent) => agent.id !== ANTIGRAVITY_AGENT_ID || agent.source === "config")
+    : runner.agents;
+  const { listed, notInstalled } = machineAgentGroups(agents, online);
+  const { anyReady } = machineAgentGroups(runner.agents, online);
   const nameOf = (agent: AgentDefinition) => agentDisplayName(agent, agents);
   const open = (agentId: string) => (button: HTMLButtonElement) => {
     opener.current = button;
@@ -299,7 +314,7 @@ export function MachineAgentsSection({ runner, online, machineName, canFindSessi
           {listed.length > 0 && (
             <ul className="machine-agent-list" aria-label="Agents">
               {listed.map((row) => (
-                <AgentRow key={row.agent.id} row={row} name={nameOf(row.agent)} onOpen={open(row.agent.id)} />
+                <AgentRow key={row.agent.id} row={row} name={nameOf(row.agent)} current={online && runner.agentsRefreshed === true} onOpen={open(row.agent.id)} />
               ))}
             </ul>
           )}
@@ -311,13 +326,14 @@ export function MachineAgentsSection({ runner, online, machineName, canFindSessi
               </summary>
               <ul className="disclosure-body machine-agent-list" aria-label={notInstalledLabel(notInstalled.length)}>
                 {notInstalled.map((row) => (
-                  <AgentRow key={row.agent.id} row={row} name={nameOf(row.agent)} onOpen={open(row.agent.id)} />
+                  <AgentRow key={row.agent.id} row={row} name={nameOf(row.agent)} current={online && runner.agentsRefreshed === true} onOpen={open(row.agent.id)} />
                 ))}
               </ul>
             </details>
           )}
         </>
       )}
+      {showsAntigravitySetup && <AntigravitySetupRow runner={runner} online={online} machineName={machineName} />}
       {openAgent && (
         <AgentDetailsDialog
           agent={openAgent}

@@ -1,4 +1,8 @@
 import {
+  ANTIGRAVITY_AGENT_ID,
+  ANTIGRAVITY_FULL_PERMISSIONS_MODE,
+  isManagedModelChoice,
+  managedModelChoiceLabel,
   modelResolutionDrift,
   type AgentDriverKind,
   type AgentHarnessDefaultConfig,
@@ -34,8 +38,38 @@ export function uniqueModels(option: AgentHarnessDefaultOption): AgentModel[] {
       } : model);
     }
   }
-  return [...models.values()].sort((left, right) =>
+  return [...models.values()].map(model => {
+    const resolution = managedModelDriftText(option, model.id);
+    return resolution ? {
+      ...model,
+      description: `Wollipog chooses the latest available release when a new session starts. ${resolution}`,
+    } : model;
+  }).sort((left, right) =>
     (left.displayName ?? left.id).localeCompare(right.displayName ?? right.id) || left.id.localeCompare(right.id));
+}
+
+export function managedModelDriftText(option: AgentHarnessDefaultOption, modelId: string | undefined): string | null {
+  if (!modelId || !isManagedModelChoice(modelId)) return null;
+  const resolutions = new Map<string, Set<string>>();
+  let label = modelId;
+  const installations = option.installations.flatMap(({ machineName, models }) => {
+    const choice = models.find(model => model.id === modelId);
+    if (!choice?.resolvedModelId) return [];
+    label = choice.displayName ?? label;
+    const id = choice.resolvedModelId;
+    const displayName = models.find(model => model.id === id)?.displayName ?? id;
+    resolutions.set(displayName, (resolutions.get(displayName) ?? new Set()).add(id));
+    return [{ machineName, displayName, id }];
+  });
+  if (new Set(installations.map(installation => installation.id)).size < 2) return null;
+  return modelDriftText({
+    modelId: label,
+    machines: installations.map(({ machineName, displayName, id }) => ({
+      machineName,
+      displayName: resolutions.get(displayName)!.size > 1 ? `${displayName} (${id})` : displayName,
+    })),
+    pinned: [],
+  });
 }
 
 export function effortsForModel(option: AgentHarnessDefaultOption, modelId: string): string[] {
@@ -45,6 +79,9 @@ export function effortsForModel(option: AgentHarnessDefaultOption, modelId: stri
     if (!model) continue;
     for (const effort of model.efforts?.length ? model.efforts : installation.effortLevels) efforts.add(effort);
   }
+  // Antigravity's choices are ordered by the provider. Across machines, keep the first
+  // occurrence of each choice in the installation order supplied by the control plane.
+  if (option.driver === "acp" && option.agentId === ANTIGRAVITY_AGENT_ID) return [...efforts];
   return [...efforts].sort();
 }
 
@@ -92,7 +129,7 @@ export function isConfigurable(option: AgentHarnessDefaultOption): boolean {
     installation.models.length > 0 || installation.effortLevels.length > 0 || installation.permissionModes.length > 0);
 }
 
-/** Drops whatever the agent no longer offers, so a saved choice never names a missing option. */
+/** Repair stale choices. Keep Full Permissions visible until the user explicitly replaces it. */
 export function repairDraft(
   option: AgentHarnessDefaultOption,
   candidate: AgentHarnessDefaultConfig,
@@ -103,7 +140,8 @@ export function repairDraft(
     delete next.effort;
   }
   if (next.effort && !effortsForDraft(option, next).includes(next.effort)) delete next.effort;
-  if (next.permissionMode && !permissionModesForDraft(option, next).includes(next.permissionMode)) {
+  if (next.permissionMode && next.permissionMode !== ANTIGRAVITY_FULL_PERMISSIONS_MODE.id &&
+      !permissionModesForDraft(option, next).includes(next.permissionMode)) {
     delete next.permissionMode;
   }
   return next;
@@ -128,6 +166,8 @@ export function draftRepairNotice(fields: string[]): string | null {
   return `Capabilities changed. Removed unavailable draft selections for ${names}.`;
 }
 
+export const AGENT_DEFAULT_NOT_AVAILABLE = "Not available on any machine.";
+
 /**
  * The row's description (§17): what is set as a sentence-case list, "Luna, low effort, Approve for
  * Me", or "Uses Wollipog defaults"; then where the saved choice can apply when that is not every
@@ -137,7 +177,8 @@ export function agentDefaultsDescription(option: AgentHarnessDefaultOption): str
   const preference = option.preference;
   const parts = preference ? [
     preference.model
-      ? uniqueModels(option).find((model) => model.id === preference.model)?.displayName ?? preference.model
+      ? uniqueModels(option).find((model) => model.id === preference.model)?.displayName ??
+        managedModelChoiceLabel(preference.model) ?? preference.model
       : undefined,
     preference.effort ? `${effortLabel(preference.effort).toLowerCase()} effort` : undefined,
     preference.permissionMode ? permissionModeDisplayLabel(preference.permissionMode, option.driver) : undefined,
@@ -149,11 +190,12 @@ export function agentDefaultsDescription(option: AgentHarnessDefaultOption): str
     : preference?.model ? listed : `${listed.charAt(0).toUpperCase()}${listed.slice(1)}`;
   // A saved alias that resolves to different models on different machines says so (#3248).
   const drift = preference?.model ? modelResolutionDrift(option.installations, preference.model) : null;
-  const driftText = drift ? ` ${modelDriftText(drift)}` : "";
-  if (option.compatibleInstallations === 0) return `${summary}. Not available on any machine.${driftText}`;
+  const resolution = managedModelDriftText(option, preference?.model) ?? (drift ? modelDriftText(drift) : "");
+  const driftText = resolution ? ` ${resolution}` : "";
+  if (option.compatibleInstallations === 0) return `${summary}. ${AGENT_DEFAULT_NOT_AVAILABLE}${driftText}`;
   if (option.compatibleInstallations < option.installations.length) {
     const total = option.installations.length;
     return `${summary}. Available on ${option.compatibleInstallations} of ${total} machine${total === 1 ? "" : "s"}.${driftText}`;
   }
-  return drift ? `${summary}.${driftText}` : summary;
+  return resolution ? `${summary}.${driftText}` : summary;
 }

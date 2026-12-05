@@ -1,6 +1,6 @@
 {
   "name": "wollipog",
-  "version": "0.37.0-rc.1",
+  "version": "0.39.0-rc.2",
   "private": true,
   "license": "Apache-2.0",
   "repository": {
@@ -15,7 +15,7 @@
   "engines": {
     "node": ">=22.13 <23 || >=23.4"
   },
-  "packageManager": "pnpm@11.9.0",
+  "packageManager": "pnpm@11.29.0",
   "scripts": {
     "dev": "concurrently -k -n cp,web -c blue,green \"pnpm --filter @wollipog/control-plane dev\" \"pnpm --filter @wollipog/web dev\"",
     "predev:all": "pnpm --filter @wollipog/web build",
@@ -30,6 +30,7 @@
     "desktop:build": "pnpm --filter @wollipog/desktop bundle",
     "desktop:smoke:build": "pnpm --filter @wollipog/desktop tauri build --debug --no-bundle --config src-tauri/tauri.e2e.conf.json",
     "build": "pnpm -r build",
+    "build:openclaw-discord": "node scripts/build-openclaw-discord-bridge.mjs",
     "typecheck": "pnpm -r typecheck",
     "release": "node scripts/release.mjs",
     "release:timings": "node scripts/release-timings.mjs",
@@ -61,7 +62,6 @@
     "benchmark:mutation-audit-archive-retention": "node --import tsx apps/control-plane/scripts/mutation-audit-archive-retention-benchmark.ts",
     "benchmark:incremental-vacuum": "node --import tsx apps/control-plane/scripts/incremental-vacuum-benchmark.ts",
     "db:enable-incremental-vacuum": "node --import tsx apps/control-plane/scripts/enable-incremental-vacuum.ts",
-    "benchmark:workflow-event-retention": "node --import tsx apps/control-plane/scripts/workflow-event-retention-benchmark.ts",
     "benchmark:session-search-deletion": "node --import tsx apps/control-plane/scripts/session-search-deletion-benchmark.ts",
     "benchmark:inbox": "node --import tsx apps/web/scripts/inbox-cold-load-benchmark.ts",
     "probe:claude-assumptions": "node --import tsx scripts/claude-assumptions.mjs",
@@ -83,11 +83,12 @@
     "check:rust": "cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml -- --check && cargo clippy --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings && cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --lib"
   },
   "devDependencies": {
-    "@playwright/test": "1.64.1",
+    "@playwright/test": "1.65.1",
     "@wollipog/test-support": "workspace:*",
-    "concurrently": "^10.0.6",
-    "fast-check": "^4.10.2",
-    "semver": "7.8.5",
+    "concurrently": "^10.0.7",
+    "fast-check": "^4.11.0",
+    "pnpm": "11.29.0",
+    "semver": "7.8.6",
     "tsx": "^4.23.15",
     "typescript": "^5.7.3"
   }

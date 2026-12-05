@@ -46,7 +46,8 @@ import "../styles.css";
  * `?theme=light|dark` picks the theme and `?mode=preview` renders the Inbox preview. The right
  * panel records the mode it was asked to show in `body[data-right-panel-mode]`. `?failed=1` adds a
  * message sign-in recovery left unsent, with Retry and Dismiss (#2500); each action it sends is
- * recorded in `body[data-pending-prompt-actions]`. */
+ * recorded in `body[data-pending-prompt-actions]`. `?scenario=antigravity` mounts a Google
+ * Antigravity session instead (antigravity-session-fixture.tsx, #4779). */
 const params = new URLSearchParams(window.location.search);
 document.documentElement.setAttribute("data-theme", params.get("theme") === "light" ? "light" : "dark");
 const state = params.get("state") ?? "awaiting";
@@ -146,7 +147,6 @@ const session = {
   title: "Reading Column States",
   status,
   column: "review",
-  runId: null,
   useWorktree: false,
   worktreePath: null,
   archived: archivedState,
@@ -185,14 +185,12 @@ const session = {
 
 const snapshotMessage: ControlPlaneToUi = {
   type: "snapshot",
-  capabilities: { sessionSubscriptions: emptyOpeningRace, boundedDelivery: emptyOpeningRace, paginatedSessionHistory: emptyOpeningRace, projects: true,
+  capabilities: { sessionSubscriptionsV2: emptyOpeningRace, boundedDelivery: emptyOpeningRace, paginatedSessionHistory: emptyOpeningRace, projects: true,
     currentTurnOpening: emptyOpeningRace || oneTurnOpening },
   runners: [runner],
   boxes: [],
   projects: [project],
   sessions: [session],
-  runs: [],
-  pods: [],
 };
 
 class FixtureSocket implements UiSocket {
@@ -213,7 +211,7 @@ class FixtureSocket implements UiSocket {
     if (message.type !== "session_subscriptions") return;
     setTimeout(() => {
       this.onmessage?.({ data: JSON.stringify({ type: "session_subscriptions_applied", revision: message.revision,
-        sessionIds: message.sessionIds, podIds: message.podIds }) });
+        sessionIds: message.sessionIds }) });
       document.body.dataset.subscriptionApplied = "true";
     }, 0);
   }
@@ -383,7 +381,11 @@ const rightPanel = {
   consumeSubagentFocusRequest() {},
 };
 
-createRoot(document.getElementById("root")!).render(
+// `?scenario=antigravity&agState=…` is a Google Antigravity session instead (#4779): see
+// antigravity-session-fixture.tsx. Loaded only for that scenario.
+if (params.get("scenario") === "antigravity") {
+  void import("./antigravity-session-fixture.js").then(({ mountAntigravitySession }) => mountAntigravitySession(document.getElementById("root")!));
+} else createRoot(document.getElementById("root")!).render(
   <ApiProvider client={client}>
     <StoreProvider connection={connection} navigation={navigation}>
       <EventSeeder />

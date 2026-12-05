@@ -7,7 +7,9 @@ import { ControlPlaneDb } from "./db.js";
 import { Hub, RunnerRequestTimeoutError, RunnerRequestNotSentError } from "./hub.js";
 import { SessionsService } from "./sessions.js";
 import { resolveOrchestratorCampaignPolicy } from "./orchestrator-settings.js";
+import { fakeScreenRuntime, settleScreens } from "./credential-screen-test-fixture.js";
 import { projectCampaignStatusForUi } from "./campaign-status-compatibility.js";
+import { recoveryCoordinate } from "./campaign-recovery.js";
 import type { ForgeReadResult } from "./campaign-forge-observations.js";
 
 /** A Full Control campaign over picoduck/wollipog#4070 with two children and two original items.
@@ -37,6 +39,7 @@ function fixture(completion: "retain" | "stop_and_archive" = "retain") {
   hub.sessionChangedById = () => {};
   hub.sendToRunner = () => true;
   const svc = new SessionsService(db, hub, { info() {}, warn() {}, error() {} });
+  svc.setDecisionRuntime(fakeScreenRuntime(db, () => ({ verdict: "discusses" })).runtime);
   const enabled = svc.setCampaignControl("root", { mode: "full_control", objective: "Implement #4070",
     operations: ["implementation_question", "question", "tool_approval"], delegatablePolicyIds: [] }, 1,
   { ...identity, kind: "human", actorId: identity.userId });
@@ -486,6 +489,150 @@ test("delivery from merged pull requests is checked against the forge now, never
   } finally { h.db.close(); }
 });
 
+/** The #4684 reproduction through the verification: `child` delivers both items in one merged pull
+ * request, is verified against its final report on the first item, then stopped and archived by
+ * Stop and Archive. `other` is verified too, so `child` is the only child the campaign could wait on. */
+function archivedVerifiedChild() {
+  const h = fixture("stop_and_archive");
+  const pullRequests = [{ repository: "picoduck/wollipog", number: 4088 }];
+  h.svc.campaignForgeReadNow = async (_campaignId, asked) => asked.map((ref) => ({ ref, observation: merged() }));
+  for (const workItemId of [h.delivery, h.advisory]) {
+    assert.ok(h.svc.updateCampaignWorkItem("root", { workItemId, stage: { stage: "merged", pullRequests } }).ok);
+  }
+  assert.ok(h.svc.assignCampaignWorkItem("root", { workItemId: h.delivery, childSessionId: "child" }).ok);
+  const report = h.report("child", "Delivered both items through PR 4088.");
+  for (const id of ["child", "other"]) {
+    h.db.updateSessionStatus(id, "idle", Date.now());
+    const verified = h.svc.verifyCampaignChild("root", { childSessionId: id, followUpsAccounted: true,
+      reportEventSeq: id === "child" ? report : h.report(id),
+      ...(id === "child" ? { workItem: { id: h.delivery, outcome: "delivered" as const } } : {}) });
+    assert.ok(verified.ok, verified.error ?? "verification refused");
+    h.svc.onSessionStatus(id, "stopped", undefined, undefined, "r");
+    assert.equal(h.db.getSession(id)!.archived, true, "the runner's stop completes Stop and Archive");
+  }
+  assert.equal(h.db.getSession("child")!.status, "stopped");
+  assert.equal(h.db.durableFinalReportSeq("child"), report);
+  return { ...h, pullRequests, report };
+}
+
+/** The second item's delivery recorded the way the reproduction does: an attempt on `child`, ended
+ * by the delivery record. `whileOpen` runs before the record closes it. */
+async function recordSecondDelivery(h: ReturnType<typeof archivedVerifiedChild>, whileOpen: () => void = () => {}) {
+  const assigned = h.svc.assignCampaignWorkItem("root", { workItemId: h.advisory, childSessionId: "child" });
+  assert.ok(assigned.ok, assigned.error ?? "assignment refused");
+  whileOpen();
+  const recorded = await h.svc.recordCampaignWorkItemDelivery("root", { workItemId: h.advisory, pullRequests: h.pullRequests });
+  assert.ok(recorded.ok, recorded.error ?? "delivery refused");
+  assert.deepEqual(recorded.data!.item.attempts.map((attempt) => attempt.endReason), ["superseded"]);
+}
+
+/** Work reaching `child` in each form the runner records it. */
+function deliverToChild(h: ReturnType<typeof archivedVerifiedChild>, form: "prompt" | "notice" | "recovered_answer" | "runner_continuation") {
+  if (form === "notice") {
+    // Even an informational notice keeps the attempt superseding the report.
+    h.db.stageRestartNotice({ occurrenceIds: [], command: { commandId: "notice", sessionId: "child", runnerId: "r",
+      payloadJson: "{}", payloadSha256: "test", now: Date.now(), expiresAt: Date.now() + 1000 } });
+  }
+  if (form === "prompt" || form === "notice") {
+    h.db.appendEvent("child", { kind: "user_message", text: "Take the second item.",
+      ...(form === "notice" ? { commandId: "notice" } : {}) }, Date.now());
+  }
+  if (form === "recovered_answer") {
+    // A recovered async answer starts a provider turn without a user message; the turn fails
+    // before any newer report, and its durable command ends failed.
+    h.db.stageSessionPromptCommand({ commandId: "answer", sessionId: "child", runnerId: "r",
+      payloadJson: "{}", payloadSha256: "test", now: Date.now(), expiresAt: Date.now() + 1000 });
+    h.db.appendEvent("child", { kind: "question_resolved", requestId: "q", occurrenceId: "q-1", answered: true,
+      startsTurn: true, resolutionReason: "submitted", commandId: "answer" }, Date.now());
+    h.db.raw().prepare("UPDATE session_prompt_commands SET state='failed' WHERE command_id='answer'").run();
+  }
+  if (form === "runner_continuation") {
+    h.db.appendEvent("child", { kind: "stderr", text: "Runner continued after managed background work completed." }, Date.now());
+  }
+}
+
+test("an attempt a delivery record ends at once keeps an archived child's verified report (#4684)", async () => {
+  const h = archivedVerifiedChild();
+  try {
+    await recordSecondDelivery(h);
+    assert.equal(h.db.durableFinalReportSeq("child"), h.report, "nothing reached the child after its report");
+    assert.equal(h.db.campaignChildReportVerified("root", "child"), true);
+    const again = h.svc.verifyCampaignChild("root", { childSessionId: "child", reportEventSeq: h.report, followUpsAccounted: true });
+    assert.ok(again.ok, again.error ?? "verification refused");
+    h.db.updateSessionStatus("root", "idle", Date.now());
+    const projection = h.db.campaignProjection("root")!;
+    assert.ok(["verified_complete", "complete_needs_cleanup"].includes(projection.status), projection.status);
+    assert.equal(projection.children.blocked, 0);
+    assert.equal(projection.stuck, undefined, "no stuck leftover");
+    // The report also survives a service restart's legacy capture, which re-checks it the same way.
+    h.db.raw().prepare("UPDATE orchestrator_campaign_child_reports SET report_digest=NULL, report_event_epoch=NULL WHERE child_session_id='child'").run();
+    h.db.raw().prepare("UPDATE sessions SET event_epoch=0 WHERE id='child'").run();
+    assert.equal(h.db.campaignChildReportVerified("root", "child"), false, "a legacy row needs its capture");
+    (h.db as unknown as { captureUnresetLegacyCampaignReports(id?: string): void }).captureUnresetLegacyCampaignReports("child");
+    assert.equal(h.db.campaignChildReportVerified("root", "child"), true, "the legacy verification is captured");
+  } finally { h.db.close(); }
+});
+
+test("an empty attempt opened after archived-history pruning keeps the child's report (#4684)", async () => {
+  const h = archivedVerifiedChild();
+  try {
+    // A removable trailing event, which retention prunes before the second item is assigned.
+    const trailing = h.db.appendEvent("child", { kind: "stderr", text: "Trailing diagnostic." }, Date.now()).seq;
+    const input = { cutoff: Number.MAX_SAFE_INTEGER, retentionDays: 1, now: Date.now(), maxEvents: 500,
+      maxPayloadBytes: 2_097_152, maxSearchLength: 65_536 };
+    while (!h.db.pruneArchivedHistoryBatch("child", input).finished) { /* prune to completion */ }
+    assert.equal(h.db.raw().prepare("SELECT 1 FROM session_events WHERE session_id='child' AND seq=?").get(trailing), undefined,
+      "the trailing event is pruned");
+    const report = h.db.durableFinalReportSeq("child");
+    assert.ok(report !== null, "pruning keeps the report");
+    await recordSecondDelivery(h);
+    assert.equal(h.db.durableFinalReportSeq("child"), report);
+    assert.equal(h.svc.verifyCampaignChild("root", { childSessionId: "child", reportEventSeq: report,
+      followUpsAccounted: true }).ok, true);
+  } finally { h.db.close(); }
+});
+
+test("an open later attempt still supersedes an archived child's report (#4684)", () => {
+  const h = archivedVerifiedChild();
+  try {
+    assert.ok(h.svc.assignCampaignWorkItem("root", { workItemId: h.advisory, childSessionId: "child" }).ok);
+    assert.equal(h.db.durableFinalReportSeq("child"), null);
+    assert.equal(h.db.campaignChildReportVerified("root", "child"), false);
+    assert.equal(h.svc.verifyCampaignChild("root", { childSessionId: "child", reportEventSeq: h.report,
+      followUpsAccounted: true }).status, 409);
+  } finally { h.db.close(); }
+});
+
+for (const form of ["prompt", "notice", "recovered_answer", "runner_continuation"] as const) {
+  for (const timing of ["during", "after"] as const) {
+    test(`work reaching the child ${timing} a later attempt supersedes its report: ${form} (#4684)`, async () => {
+      const h = archivedVerifiedChild();
+      try {
+        // "after": the runner's event lands only once the delivery record has closed the attempt.
+        await recordSecondDelivery(h, () => { if (timing === "during") deliverToChild(h, form); });
+        if (timing === "after") deliverToChild(h, form);
+        const superseded = () => {
+          assert.equal(h.db.durableFinalReportSeq("child"), null);
+          assert.equal(h.db.campaignChildReportVerified("root", "child"), false);
+          const again = h.svc.verifyCampaignChild("root", { childSessionId: "child", reportEventSeq: h.report, followUpsAccounted: true });
+          assert.equal(again.status, 409, again.error ?? "verification accepted");
+        };
+        superseded();
+        if (form === "recovered_answer" || form === "runner_continuation") {
+          // Archived-history pruning keeps neither kind; it records how far it pruned instead, and
+          // losing the event must not revive the report (#1729).
+          const pruned = h.db.raw().prepare(
+            "SELECT MAX(seq) AS seq FROM session_events WHERE session_id='child' AND kind IN ('question_resolved','stderr')",
+          ).get() as { seq: number };
+          h.db.raw().prepare("DELETE FROM session_events WHERE session_id='child' AND kind IN ('question_resolved','stderr')").run();
+          h.db.raw().prepare("UPDATE sessions SET history_prune_through_seq=? WHERE id='child'").run(pruned.seq);
+          superseded();
+        }
+      } finally { h.db.close(); }
+    });
+  }
+}
+
 test("a delivery with an open attempt closes it, and another session still working refuses it", async () => {
   const h = fixture();
   try {
@@ -790,3 +937,322 @@ for (const category of ["unsupported_capability", "capability_unproven", "runner
     } finally { h.db.close(); }
   });
 }
+
+test("settled human handoffs reach one owner question and update in place (#4541)", async () => {
+  const h = fixture();
+  try {
+    finishChildren(h);
+    handOff(h, h.advisory, "human");
+    h.svc.retryDuePrompts();
+    await settleScreens();
+    const questions = () => h.db.pendingWorkflowDecisionsForController("root").filter(d => d.category === "owner_decision");
+    assert.equal(questions().length, 1);
+    const first = questions()[0]!;
+    assert.equal(first.resourceSnapshot.category === "owner_decision" && first.resourceSnapshot.material,
+      "- picoduck/wollipog#4070: File the Advisory (human)\n  Reason: Private vulnerability reporting refused the agent's account.\n  Next action: File the advisory from a maintainer account.\n\n" +
+      "This question authorizes nothing. Your answer grants no action authority.");
+    const [notice] = h.db.campaignProjection("root")!.ownerDecisions!.items;
+    assert.equal(notice?.kind, "handoff");
+    assert.equal(notice?.summary, "Campaign Handoffs");
+    assert.equal(first.authority, "human");
+    assert.equal(first.resourceSnapshot.category === "owner_decision" && first.resourceSnapshot.kind, "question");
+    assert.equal(h.db.getSession("root")!.attention!.humanActions.length, 1);
+    assert.match(JSON.stringify(first.resourceSnapshot), /4070.*File the Advisory/s);
+    assert.match(JSON.stringify(first.resourceSnapshot), /File the advisory from a maintainer account/);
+    const added = h.svc.recordCampaignPlan("root", { planComplete: true, items: [{ key: "original:4070:external", title: "External Review",
+      issue: { repository: "picoduck/wollipog", number: 4070 } }] });
+    assert.ok(added.ok, added.error ?? "plan refused");
+    handOff(h, added.data!.items[0]!.workItemId, "external");
+    await h.svc.reconcileCampaignHandoffQuestion("root");
+    assert.equal(questions().length, 1);
+    assert.equal(questions()[0]!.occurrenceId, first.occurrenceId);
+    assert.match(JSON.stringify(questions()[0]!.resourceSnapshot), /External Review/);
+    assert.match(JSON.stringify(h.db.getSession("root")!.pendingApproval), /External Review/);
+    handOff(h, h.advisory, "external");
+    await h.svc.reconcileCampaignHandoffQuestion("root");
+    assert.equal(questions().length, 0);
+    assert.equal(h.db.getSession("root")!.attention!.humanActions.length, 0);
+  } finally { h.db.close(); }
+});
+
+test("external handoffs and ordinary cleanup do not ask the owner (#4541)", async () => {
+  const h = fixture("stop_and_archive");
+  try {
+    finishChildren(h, "stop_and_archive");
+    handOff(h, h.advisory, "external");
+    await h.svc.reconcileCampaignHandoffQuestion("root");
+    assert.equal(h.db.campaignHandoffQuestion("root"), null);
+    assert.equal(h.db.getSession("root")!.attention!.humanActions.length, 0);
+  } finally { h.db.close(); }
+});
+
+test("handoff reports keep every item beyond the ordinary question background limit (#4541)", async () => {
+  const h = fixture();
+  try {
+    finishChildren(h);
+    handOff(h, h.advisory, "human");
+    for (let index = 0; index < 5; index++) {
+      const added = h.svc.recordCampaignPlan("root", { planComplete: true, items: [{ key: `original:4070:long:${index}`,
+        title: `Item ${index}`, issue: { repository: "picoduck/wollipog", number: 4070 } }] });
+      assert.ok(added.ok);
+      assert.ok(h.svc.updateCampaignWorkItem("root", { workItemId: added.data!.items[0]!.workItemId,
+        handoff: { responsibleActor: "external", reason: "r".repeat(1000), nextAction: "n".repeat(1000) } }).ok);
+    }
+    await h.svc.reconcileCampaignHandoffQuestion("root");
+    const report = h.db.campaignHandoffQuestion("root")!;
+    assert.ok(report);
+    const text = JSON.stringify(report.resourceSnapshot);
+    for (let index = 0; index < 5; index++) assert.match(text, new RegExp(`Item ${index}`));
+    assert.ok(text.length > 8000);
+  } finally { h.db.close(); }
+});
+
+test("stuck campaigns report handoffs once across retries and service recreation (#4541)", async () => {
+  const h = fixture();
+  try {
+    h.db.updateSessionStatus("root", "idle", Date.now());
+    h.db.updateSessionStatus("child", "idle", Date.now());
+    h.db.updateSessionStatus("other", "idle", Date.now());
+    handOff(h, h.advisory, "human");
+    assert.equal(h.db.campaignProjection("root")!.status, "stuck");
+    await h.svc.reconcileCampaignHandoffQuestion("root");
+    const question = h.db.campaignHandoffQuestion("root")!;
+    const restarted = new SessionsService(h.db, h.hub, { info() {}, warn() {}, error() {} });
+    restarted.setDecisionRuntime(fakeScreenRuntime(h.db, () => ({ verdict: "discusses" })).runtime);
+    await restarted.reconcileCampaignHandoffQuestion("root");
+    assert.equal(h.db.campaignHandoffQuestion("root")!.occurrenceId, question.occurrenceId);
+    const messages: ControlPlaneToRunner[] = [];
+    h.hub.sendToRunner = (_runner, message) => { messages.push(message); return true; };
+    const identity = h.db.localIdentityContext();
+    assert.ok(restarted.answerOwnerQuestion("root", question.occurrenceId, {}, "dismiss",
+      { kind: "human", id: identity.userId }).ok);
+    await restarted.reconcileCampaignHandoffQuestion("root");
+    assert.equal(h.db.campaignHandoffQuestion("root")!.occurrenceId, question.occurrenceId);
+    assert.equal(h.db.pendingWorkflowDecisionsForController("root").length, 0);
+    assert.equal(h.db.campaignProjection("root")!.handoffs?.total, 1, "acknowledgment preserves the handoff");
+    const resume = h.db.raw().prepare("SELECT resume_state FROM workflow_decisions WHERE occurrence_id=?")
+      .get(question.occurrenceId) as { resume_state: string | null };
+    assert.equal(resume.resume_state, null, "acknowledgment leaves no resume to deliver");
+    assert.ok(!messages.some(message => message.type === "prompt_session" && message.text.includes(question.occurrenceId)),
+      "acknowledgment does not send the campaign a prompt");
+  } finally { h.db.close(); }
+});
+
+test("an immediately dismissed handoff question is not reasked (#4541)", async () => {
+  const h = fixture();
+  try {
+    finishChildren(h);
+    handOff(h, h.advisory, "human");
+    await h.svc.reconcileCampaignHandoffQuestion("root");
+    const question = h.db.campaignHandoffQuestion("root")!;
+    assert.ok(h.svc.answerOwnerQuestion("root", question.occurrenceId, {}, "dismiss",
+      { kind: "human", id: h.db.localIdentityContext().userId }).ok);
+    await h.svc.reconcileCampaignHandoffQuestion("root");
+    assert.equal(h.db.campaignHandoffQuestion("root")!.occurrenceId, question.occurrenceId);
+    h.db.updateSessionStatus("root", "running", Date.now());
+    assert.ok(h.svc.updateCampaignWorkItem("root", { workItemId: h.advisory,
+      handoff: { responsibleActor: "human", reason: "Changed reason", nextAction: "Changed action" } }).ok);
+    await h.svc.reconcileCampaignHandoffQuestion("root");
+    assert.equal(h.db.pendingWorkflowDecisionsForController("root").length, 0);
+  } finally { h.db.close(); }
+});
+
+test("handoffs cannot ask the owner to supply a credential (#4541)", async () => {
+  const h = fixture();
+  try {
+    finishChildren(h);
+    assert.ok(h.svc.updateCampaignWorkItem("root", { workItemId: h.advisory,
+      handoff: { responsibleActor: "human", reason: "Reply with sk-abcdefghijklmnop", nextAction: "Supply the key" } }).ok);
+    await h.svc.reconcileCampaignHandoffQuestion("root");
+    assert.equal(h.db.campaignHandoffQuestion("root"), null);
+  } finally { h.db.close(); }
+});
+
+for (const verdict of ["ask", "uncertain"] as const) test(`handoff text gets the credential screen's ${verdict} outcome (#4541)`, async () => {
+  const h = fixture();
+  try {
+    finishChildren(h);
+    handOff(h, h.advisory, "human");
+    const screened = fakeScreenRuntime(h.db, () => ({ verdict }));
+    h.svc.setDecisionRuntime(screened.runtime);
+    await h.svc.reconcileCampaignHandoffQuestion("root");
+    assert.equal(screened.calls.length, 1);
+    const question = h.db.campaignHandoffQuestion("root");
+    if (verdict === "ask") assert.equal(question, null);
+    else {
+      assert.equal(question!.authorityEvaluation?.reason, "credential_screen_review");
+      assert.equal(h.svc.answerOwnerQuestion("root", question!.occurrenceId, {}, "submit",
+        { kind: "human", id: h.db.localIdentityContext().userId }).ok, false);
+    }
+  } finally { h.db.close(); }
+});
+
+for (const available of [true, false]) test(`handoff screening bounds retries when its harness ${available ? "recovers" : "stays unavailable"}`, async () => {
+  const h = fixture();
+  try {
+    finishChildren(h);
+    const screening = fakeScreenRuntime(h.db, (_request, attempt) => available && attempt === 2
+      ? { verdict: "discusses" } : { errorClass: "harness_unavailable" });
+    h.svc.setDecisionRuntime(screening.runtime);
+    assert.ok(handOff(h, h.advisory, "human").ok);
+    await h.svc.reconcileCampaignHandoffQuestion("root");
+    const question = h.db.campaignHandoffQuestion("root")!;
+    const occurrenceId = screening.calls[0]!.occurrenceId;
+    const attempts = h.db.listDecisionAttempts(occurrenceId);
+    assert.deepEqual(attempts.map(attempt => attempt.errorClass), available
+      ? ["harness_unavailable", null] : ["harness_unavailable", "harness_unavailable", "harness_unavailable"]);
+    assert.ok(attempts[1]!.startedAt - attempts[0]!.startedAt >= 5_000, "the audit shows a backoff before retry");
+    assert.equal(question.authorityEvaluation?.reason, available ? "owner_kept" : "credential_screen_review");
+    await h.svc.reconcileCampaignHandoffQuestion("root");
+    assert.equal(screening.calls.length, attempts.length, "a later tick does not restart the retry budget");
+  } finally { h.db.close(); }
+});
+
+test("the owner can dismiss a held handoff without classifying it as credentials", async () => {
+  const h = fixture();
+  try {
+    finishChildren(h);
+    h.svc.setDecisionRuntime(fakeScreenRuntime(h.db, () => ({ verdict: "uncertain" })).runtime);
+    assert.ok(handOff(h, h.advisory, "human").ok);
+    await h.svc.reconcileCampaignHandoffQuestion("root");
+    const question = h.db.campaignHandoffQuestion("root")!;
+    const screenId = question.authorityEvaluation!.credentialScreen!.occurrenceId!;
+    const owner = { kind: "human" as const, id: h.db.localIdentityContext().userId };
+    assert.equal(question.authorityEvaluation?.reason, "credential_screen_review");
+    assert.equal(h.db.campaignDecisionSubject(screenId)?.classificationPending, true);
+    assert.equal(h.svc.answerOwnerQuestion("root", question.occurrenceId, {}, "dismiss", { kind: "agent", id: "root" }).status, 403);
+    assert.ok(h.svc.answerOwnerQuestion("root", question.occurrenceId, {}, "dismiss", owner).ok);
+    await h.svc.reconcileCampaignHandoffQuestion("root");
+    assert.equal(h.db.campaignHandoffQuestion("root")?.status, "denied");
+    assert.equal(h.db.campaignDecisionSubject(screenId)?.classification, undefined);
+    assert.equal(h.db.campaignDecisionSubject(screenId)?.classificationPending, false);
+    assert.ok(!h.db.campaignRecovery.activeRecords("root").some(record => record.reason === "request_declined" || record.reason === "hard_denial"));
+  } finally { h.db.close(); }
+});
+
+test("a handoff credential block tracks the current set and preserves other credential declines", async () => {
+  const h = fixture();
+  try {
+    finishChildren(h);
+    const declineCoordinate = "other-credential-decline";
+    h.db.campaignRecovery.recordDecline("root", "root", "secrets_and_sign_in", declineCoordinate,
+      h.db.getSession("root")!.parentControlPolicy!.revision, Date.now());
+    const blocks = () => h.db.campaignRecovery.activeRecords("root").filter(record => record.reason === "request_declined");
+    const update = (reason: string, nextAction: string) => h.svc.updateCampaignWorkItem("root", { workItemId: h.advisory,
+      handoff: { responsibleActor: "human", reason, nextAction } });
+    h.svc.setDecisionRuntime(fakeScreenRuntime(h.db, request => request.material?.includes("Sign in to the test service")
+      ? { verdict: "ask" } : { verdict: "discusses" }).runtime);
+    assert.ok(update("Test service access is missing", "Sign in to the test service").ok);
+    await h.svc.reconcileCampaignHandoffQuestion("root");
+    assert.equal(h.db.campaignHandoffQuestion("root"), null, "the real sign-in ask never reaches the owner");
+    assert.equal(blocks().length, 2);
+    assert.ok(update("Documentation needs a decision", "Choose which section to write").ok);
+    await h.svc.reconcileCampaignHandoffQuestion("root");
+    assert.equal(h.db.campaignHandoffQuestion("root")?.authorityEvaluation?.reason, "owner_kept");
+    assert.deepEqual(blocks().map(record => record.resource.occurrenceId), [declineCoordinate]);
+    assert.ok(update("Test service access is missing", "Sign in to the test service").ok);
+    await h.svc.reconcileCampaignHandoffQuestion("root");
+    assert.equal(blocks().length, 2, "the previously refused set still fails closed when it returns");
+    assert.ok(h.svc.updateCampaignWorkItem("root", { workItemId: h.advisory, handoff: null }).ok);
+    await h.svc.reconcileCampaignHandoffQuestion("root");
+    assert.deepEqual(blocks().map(record => record.resource.occurrenceId), [declineCoordinate]);
+  } finally { h.db.close(); }
+});
+
+test("a superseded legacy classification retires only an attributable handoff decline", async () => {
+  const h = fixture();
+  try {
+    finishChildren(h);
+    h.svc.setDecisionRuntime(fakeScreenRuntime(h.db, () => ({ verdict: "uncertain" })).runtime);
+    assert.ok(handOff(h, h.advisory, "human").ok);
+    await h.svc.reconcileCampaignHandoffQuestion("root");
+    const prior = h.db.campaignHandoffQuestion("root")!;
+    const owner = { kind: "human" as const, id: h.db.localIdentityContext().userId };
+    assert.ok(h.db.classifyCampaignDecision(prior.authorityEvaluation!.credentialScreen!.occurrenceId!, "decline", owner.id, Date.now()));
+    assert.ok(h.svc.answerOwnerQuestion("root", prior.occurrenceId, {}, "dismiss", owner, { message: "Legacy credentials decline" }).ok);
+    const revision = h.db.getSession("root")!.parentControlPolicy!.revision;
+    // Earlier classifications only fenced the workflow request, with no content coordinate.
+    const legacy = recoveryCoordinate(`workflow:root:${prior.requestId}`);
+    h.db.campaignRecovery.recordDecline("root", "root", "secrets_and_sign_in", legacy, revision, Date.now());
+    await h.svc.reconcileCampaignHandoffQuestion("root");
+    assert.equal(h.db.campaignRecovery.singleRootCredentialDecline("root", revision), legacy);
+    assert.ok(h.svc.updateCampaignWorkItem("root", { workItemId: h.advisory, handoff: null }).ok);
+    await h.svc.reconcileCampaignHandoffQuestion("root");
+    assert.equal(h.db.campaignRecovery.singleRootCredentialDecline("root", revision), null);
+    assert.ok(!h.db.campaignRecovery.activeRecords("root").some(record => record.reason === "request_declined" || record.reason === "hard_denial"));
+    const screening = fakeScreenRuntime(h.db, () => ({ verdict: "discusses" }));
+    h.svc.setDecisionRuntime(screening.runtime);
+    assert.ok(handOff(h, h.advisory, "human").ok);
+    await h.svc.reconcileCampaignHandoffQuestion("root");
+    assert.equal(screening.calls.length, 0, "returning to the legacy-declined set must not screen it again");
+    assert.equal(h.db.campaignHandoffQuestion("root")!.status, "denied");
+    assert.ok(h.db.campaignRecovery.activeRecords("root").some(record => record.reason === "request_declined" && record.state === "blocked"));
+  } finally { h.db.close(); }
+});
+
+test("an updated handoff is screened again before replacing the card (#4541)", async () => {
+  const h = fixture();
+  try {
+    finishChildren(h);
+    handOff(h, h.advisory, "human");
+    await h.svc.reconcileCampaignHandoffQuestion("root");
+    const first = h.db.campaignHandoffQuestion("root")!;
+    let release!: () => void;
+    const held = new Promise<void>(done => { release = done; });
+    const screening = fakeScreenRuntime(h.db, async () => { await held; return { verdict: "uncertain" }; });
+    h.svc.setDecisionRuntime(screening.runtime);
+    assert.ok(h.svc.updateCampaignWorkItem("root", { workItemId: h.advisory,
+      handoff: { responsibleActor: "human", reason: "Changed reason", nextAction: "Changed action" } }).ok);
+    const pending = h.svc.reconcileCampaignHandoffQuestion("root");
+    assert.equal(h.db.campaignHandoffQuestion("root")!.resourceDigest, first.resourceDigest);
+    release();
+    await pending;
+    const updated = h.db.campaignHandoffQuestion("root")!;
+    assert.equal(updated.occurrenceId, first.occurrenceId);
+    assert.equal(updated.authorityEvaluation?.reason, "credential_screen_review");
+    assert.ok(h.svc.classifyCampaignDecision("root", updated.authorityEvaluation!.credentialScreen!.occurrenceId!,
+      { classification: "orchestrator" }, { kind: "human", id: h.db.localIdentityContext().userId }).ok);
+    assert.equal(h.db.campaignHandoffQuestion("root")!.authorityEvaluation?.reason, "owner_kept");
+  } finally { h.db.close(); }
+});
+
+test("a denied handoff update is recorded and screened once across later ticks (#4541)", async () => {
+  const h = fixture();
+  try {
+    finishChildren(h);
+    handOff(h, h.advisory, "human");
+    await h.svc.reconcileCampaignHandoffQuestion("root");
+    const screening = fakeScreenRuntime(h.db, () => ({ verdict: "ask" }));
+    h.svc.setDecisionRuntime(screening.runtime);
+    assert.ok(h.svc.updateCampaignWorkItem("root", { workItemId: h.advisory,
+      handoff: { responsibleActor: "human", reason: "Changed reason", nextAction: "Changed action" } }).ok);
+    await h.svc.reconcileCampaignHandoffQuestion("root");
+    await h.svc.reconcileCampaignHandoffQuestion("root");
+    assert.equal(screening.calls.length, 1);
+    assert.equal(h.db.campaignHandoffQuestion("root")!.status, "revoked");
+    const revokedId = h.db.campaignHandoffQuestion("root")!.occurrenceId;
+    assert.ok(!h.db.campaignRecovery.activeRecords("root").some(item => item.action === "answer_request" &&
+      item.resource.kind === "request" && item.resource.occurrenceId === revokedId));
+    assert.deepEqual(h.db.campaignRecovery.declines("root", h.db.getSession("root")!.parentControlPolicy!.revision)
+      .map(item => item.count), [1]);
+    assert.ok(h.db.campaignRecovery.activeRecords("root").some(item => item.reason === "request_declined"));
+  } finally { h.db.close(); }
+});
+
+test("returning to a declined handoff set clears a newer pending card (#4541)", async () => {
+  const h = fixture();
+  try {
+    finishChildren(h);
+    const denied = { responsibleActor: "human" as const, reason: "Reply with sk-abcdefghijklmnop", nextAction: "Supply the key" };
+    assert.ok(h.svc.updateCampaignWorkItem("root", { workItemId: h.advisory, handoff: denied }).ok);
+    await h.svc.reconcileCampaignHandoffQuestion("root");
+    handOff(h, h.advisory, "human");
+    await h.svc.reconcileCampaignHandoffQuestion("root");
+    assert.equal(h.db.campaignHandoffQuestion("root")!.status, "pending");
+    assert.ok(h.svc.updateCampaignWorkItem("root", { workItemId: h.advisory, handoff: denied }).ok);
+    await h.svc.reconcileCampaignHandoffQuestion("root");
+    assert.equal(h.db.campaignHandoffQuestion("root")!.status, "revoked");
+    assert.equal(h.db.getSession("root")!.attention!.humanActions.length, 0);
+    assert.equal(h.db.campaignRecovery.declines("root", h.db.getSession("root")!.parentControlPolicy!.revision)[0]!.count, 1);
+  } finally { h.db.close(); }
+});

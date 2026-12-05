@@ -91,8 +91,6 @@ import {
   type ControlPlaneToRunner,
   type ControlPlaneToUi,
   type CreateSessionRequest,
-  type CreateRunRequest,
-  type CreateWorkflowRunRequest,
   type AutomationRunnerTarget,
   type ProjectLocationView,
   type ProjectView,
@@ -437,6 +435,8 @@ test("public runner capability floors retain their recorded version boundaries",
   assert.equal(runnerSupportsProtocol(290, "campaignIssueFacts"), false);
   assert.equal(runnerSupportsProtocol(291, "campaignIssueFacts"), true);
   // Campaign control metadata is ordered by its own revision on a v310 runner (#3363).
+  assert.equal(runnerSupportsProtocol(413, "fullControlCiRerun"), false);
+  assert.equal(runnerSupportsProtocol(414, "fullControlCiRerun"), true);
   assert.equal(runnerSupportsProtocol(309, "campaignControlRevision"), false);
   assert.equal(runnerSupportsProtocol(310, "campaignControlRevision"), true);
   // A regular session's Location switch needs a v287 runner and control plane (#4138), and
@@ -528,12 +528,6 @@ test("public runner capability floors retain their recorded version boundaries",
   // A v254 runner cannot continue a session's own worktree switch after its relaunch (#3810).
   assert.equal(runnerSupportsProtocol(254, "worktreeSwitchContinuation"), false);
   assert.equal(runnerSupportsProtocol(255, "worktreeSwitchContinuation"), true);
-  // A v252 runner reports a duplicate-account sign-in by its sentence alone (#3519).
-  assert.equal(runnerSupportsProtocol(252, "providerLoginFailureCode"), false);
-  assert.equal(runnerSupportsProtocol(253, "providerLoginFailureCode"), true);
-  // A v249 runner does not name the unlisted work a queue hold waits on (#3752).
-  assert.equal(runnerSupportsProtocol(249, "queueHoldUnlistedJobs"), false);
-  assert.equal(runnerSupportsProtocol(250, "queueHoldUnlistedJobs"), true);
   // A v246 runner cannot release a queue hold on request (#3752).
   assert.equal(runnerSupportsProtocol(246, "queueHoldRelease"), false);
   assert.equal(runnerSupportsProtocol(247, "queueHoldRelease"), true);
@@ -612,6 +606,8 @@ test("public runner capability floors retain their recorded version boundaries",
   assert.equal(runnerSupportsProtocol(196, "campaignWorkLedger"), true);
   assert.equal(runnerSupportsProtocol(192, "archiveWorktreeRetirement"), false);
   assert.equal(runnerSupportsProtocol(193, "archiveWorktreeRetirement"), true);
+  assert.equal(runnerSupportsProtocol(369, "worktreePatchDelivery"), false);
+  assert.equal(runnerSupportsProtocol(370, "worktreePatchDelivery"), true);
   assert.equal(runnerSupportsProtocol(191, "backgroundJobEndedBy"), false);
   assert.equal(runnerSupportsProtocol(192, "backgroundJobEndedBy"), true);
   assert.equal(runnerSupportsProtocol(190, "restartKeepsQueuedWork"), false);
@@ -1252,7 +1248,6 @@ test("durable Project transport is additive to legacy snapshots and session crea
     runners: [],
     boxes: [],
     sessions: [],
-    runs: [],
   };
   const current = {
     ...legacy,
@@ -1273,14 +1268,6 @@ test("durable Project transport is additive to legacy snapshots and session crea
     projectId: project.id,
     projectLocationId: project.locations[0]!.id,
   } satisfies CreateSessionRequest;
-  const projectRun = {
-    runnerId: "runner-1", workspaceId: "workspace-1", projectId: project.id,
-    projectLocationId: project.locations[0]!.id, agentIds: ["agent-1"], task: "Build",
-  } satisfies CreateRunRequest;
-  const projectWorkflow = {
-    runnerId: "runner-1", workspaceId: "workspace-1", projectId: project.id,
-    projectLocationId: project.locations[0]!.id, workflowId: "workflow-1", task: "Build",
-  } satisfies CreateWorkflowRunRequest;
   const alternateTarget = {
     runnerId: "runner-2", workspaceId: "workspace-2", projectId: project.id,
     projectLocationId: "location-2", agentId: "agent-1",
@@ -1297,8 +1284,6 @@ test("durable Project transport is additive to legacy snapshots and session crea
   assert.deepEqual(messages.map((message) => message.type), ["project_upsert", "project_removed"]);
   assert.equal(legacyCreate.projectId, undefined);
   assert.equal(projectCreate.projectLocationId, "location-1");
-  assert.equal(projectRun.projectId, "project-1");
-  assert.equal(projectWorkflow.projectLocationId, "location-1");
   assert.equal(alternateTarget.projectLocationId, "location-2");
 });
 
@@ -1329,8 +1314,6 @@ test("runner command capability gates fail closed for unknown/old protocols", ()
   assert.equal(runnerSupportsProtocol(51, "githubReviewReconciliation"), true);
   assert.equal(runnerSupportsProtocol(105, "forgeIntegration"), false);
   assert.equal(runnerSupportsProtocol(106, "forgeIntegration"), true);
-  assert.equal(runnerSupportsProtocol(51, "podReconciliation"), false);
-  assert.equal(runnerSupportsProtocol(52, "podReconciliation"), true);
   assert.equal(runnerSupportsProtocol(52, "automationCommandReceipts"), false);
   assert.equal(runnerSupportsProtocol(53, "automationCommandReceipts"), true);
   assert.equal(runnerSupportsProtocol(53, "runnerLocalAgentEnv"), false);

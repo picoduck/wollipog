@@ -64,6 +64,10 @@ export function isAuthenticatedAgentControlClaim(input: {
   session: { id: string; status: string; permissionMode?: string | null; role?: SessionRole } | null | undefined;
   /** Computed from the online owning runner and its live Agent TUI registry, never request input. */
   hasLiveOrchestratorTui?: boolean;
+  /** Computed from the server's in-flight worktree-create coordinator for an already-started
+   * progress-aware poll on POST /api/sessions/:id/worktrees (#4904). Never authorizes starting
+   * new work or reaching any other route while `idle`. */
+  hasInFlightWorktreeCreatePoll?: boolean;
 }): boolean {
   return input.credentialValid &&
     typeof input.claimedSessionId === "string" &&
@@ -71,8 +75,9 @@ export function isAuthenticatedAgentControlClaim(input: {
     input.claimedSessionId.length <= 256 &&
     input.session?.id === input.claimedSessionId &&
     (["starting", "running", "input_required"].includes(input.session.status) ||
-      (input.session.status === "idle" && sessionRole(input.session) === "orchestrator" &&
-        input.hasLiveOrchestratorTui === true));
+      (input.session.status === "idle" &&
+        ((sessionRole(input.session) === "orchestrator" && input.hasLiveOrchestratorTui === true) ||
+          input.hasInFlightWorktreeCreatePoll === true)));
 }
 
 /** Authenticate one hook sidecar with a credential independently bound to its live Claude session. */
@@ -128,6 +133,10 @@ const AGENT_CONTROL_API_ROUTES = new Set([
   "POST /api/sessions/:id/workflow-decisions/:occurrenceId/reconcile",
   "POST /api/sessions/:id/workflow-decisions/:occurrenceId/execute",
   "POST /api/sessions/:id/workflow-decisions/:occurrenceId/withdraw",
+  "POST /api/sessions/:id/workflow-decisions/:occurrenceId/retire",
+  // A standalone session's own Owner Questions and generic Owner Approvals (#4894); the service
+  // refuses campaign children and nested sessions.
+  "POST /api/sessions/:id/owner-decisions",
   "POST /api/sessions/:id/prompt",
   "GET /api/sessions/:id/steering",
   "GET /api/sessions/:id/steering/:submissionId",
@@ -140,23 +149,10 @@ const AGENT_CONTROL_API_ROUTES = new Set([
   "POST /api/sessions/:id/worktrees/attach",
   "POST /api/sessions/:id/worktrees/select",
   "POST /api/sessions/:id/worktrees/discard",
-  "GET /api/runs",
-  "POST /api/runs",
+  "POST /api/sessions/:id/temporary-branches",
   "GET /api/governance/policies",
   "PUT /api/governance/policies/:policyId",
   "DELETE /api/governance/policies/:policyId",
-  "GET /api/workflows",
-  "POST /api/workflows",
-  "GET /api/workflows/:workflowId",
-  "POST /api/workflows/:workflowId/versions",
-  "POST /api/workflow-runs",
-  "GET /api/workflow-instances",
-  "GET /api/workflow-instances/:instanceId",
-  "POST /api/workflow-instances/:instanceId/nodes/:nodeId/dispatch",
-  "POST /api/workflow-instances/:instanceId/nodes/:nodeId/resolve",
-  "POST /api/workflow-attempts/:attemptId/complete",
-  "POST /api/artifacts",
-  "POST /api/artifacts/screenshots",
   "POST /api/sessions/:id/artifacts/screenshots",
   "POST /api/sessions/:id/artifacts/videos",
   // A session's own runner-mediated cross-model review (#3306); the routes refuse other sessions.
@@ -167,6 +163,7 @@ const AGENT_CONTROL_API_ROUTES = new Set([
   "POST /api/sessions/:id/cross-model-reviews/:jobId/cancel",
   // A session's own runner-managed ref deletion (#3316); the route refuses other sessions.
   "POST /api/sessions/:id/worktrees/delete-refs",
+  "POST /api/sessions/:id/campaign-command",
   // A session's own review sessions (#3368); the routes refuse other sessions.
   "POST /api/sessions/:id/review-sessions",
   "GET /api/sessions/:id/review-sessions",
@@ -179,6 +176,7 @@ const AGENT_CONTROL_API_ROUTES = new Set([
 ]);
 
 const ORCHESTRATOR_API_ROUTES = new Set([
+  "POST /api/sessions/:id/temporary-branches",
   "POST /api/sessions/:id/automation-proposals",
   "GET /api/sessions/:id/automation-proposals/:occurrenceId",
   "POST /api/sessions/:id/automation-proposals/:occurrenceId/execute",
@@ -196,7 +194,8 @@ const ORCHESTRATOR_API_ROUTES = new Set([
   "POST /api/sessions/:id/workflow-decisions/:occurrenceId/reconcile",
   "POST /api/sessions/:id/workflow-decisions/:occurrenceId/execute",
   "POST /api/sessions/:id/workflow-decisions/:occurrenceId/withdraw",
-  // A Full Control root's owner decisions and one-way handoffs to its owner (#4064).
+  "POST /api/sessions/:id/workflow-decisions/:occurrenceId/retire",
+  // A root's owner decisions and one-way handoffs to its owner (#4064, #4894).
   "POST /api/sessions/:id/owner-decisions",
   "POST /api/sessions/:id/workflow-decisions/:occurrenceId/hand-to-owner",
   // A campaign root asks its owner to add a Project repository, then carries out the approval (#4117).
@@ -251,6 +250,10 @@ export function isAgentControlApiRouteAllowed(method: string, routePath: string,
   imageReviewer = false): boolean {
   if (mediaPurpose) return mediaReviewerApiRouteAllowed(method.toUpperCase(), routePath);
   if (imageReviewer) return delegatedImageReviewerApiRouteAllowed(method.toUpperCase(), routePath);
+  // An Assistant thread's session acts only through its thread's audited Assistant connection
+  // (#4663). Its runner provisions no agent-control credential; this refuses one regardless, so it
+  // can never launch sessions outside the thread's grant and limits.
+  if (role === "assistant") return false;
   if (role === "orchestrator") return ORCHESTRATOR_API_ROUTES.has(`${method.toUpperCase()} ${routePath}`);
   return AGENT_CONTROL_API_ROUTES.has(`${method.toUpperCase()} ${routePath}`);
 }

@@ -3,6 +3,25 @@ import { expectDelayedTooltip } from "./tooltip-delay";
 
 type Scenario = "running" | "failing" | "silent" | "approval" | "agents";
 
+for (const theme of ["light", "dark"]) {
+  test(`working dots use the neutral palette in ${theme} theme`, async ({ page }) => {
+    await page.goto(`/active-turn-progress-e2e.html?scenario=running&theme=${theme}`);
+    const dots = page.locator(".working-dots span");
+    await expect(dots).toHaveCount(3);
+    const neutral = await page.evaluate(() => {
+      const probe = document.createElement("span");
+      probe.style.color = "var(--text-faint)";
+      document.body.append(probe);
+      const color = getComputedStyle(probe).color;
+      probe.remove();
+      return color;
+    });
+    for (const dot of await dots.all()) {
+      await expect(dot).toHaveCSS("background-color", neutral);
+    }
+  });
+}
+
 async function openScenario(page: Page, scenario: Scenario, viewport: { width: number; height: number }) {
   await page.setViewportSize(viewport);
   await page.goto(`/active-turn-progress-e2e.html?scenario=${scenario}`);
@@ -18,14 +37,19 @@ async function expectWorkingLine(progress: Locator) {
   await expect(line.locator(".tl-working-elapsed")).toHaveText("7m 0s");
   await expect(line.getByRole("button", { name: "Coordinate Release Audit" })).toBeVisible();
   await expect(line.getByRole("button", { name: "Open Agent" })).toBeVisible();
-  // The tooltip is hidden text inside the line; only the visible copy must stay count-free.
-  await expect.poll(() => line.evaluate((element) => element.innerText)).not.toMatch(/Completed|Failed|Last Activity|Plan Step|\b0\b/i);
+  // The tooltip is hidden text inside the line; only the visible copy must stay count-free. The one
+  // count it shows is the failure count, a fact about the turn rather than tooltip detail (#4713).
+  await expect.poll(() => line.evaluate((element) => {
+    const failed = element.querySelector<HTMLElement>(".tl-working-failed")?.innerText ?? "";
+    return element.innerText.replace(failed, "");
+  })).not.toMatch(/Completed|Failed|Last Activity|Plan Step|\b0\b/i);
   await expect(progress.locator("[role='tooltip']")).toHaveText("Show this step in the transcript. 1 completed. Plan step: Validate compatibility release");
 }
 
 async function expectFailureNote(progress: Locator) {
   const note = progress.locator(".tl-working-note");
-  await expect(note.locator(".tl-working-failed")).toHaveText("3 failed");
+  // The count sits on the working line it counts; only the retry takes the second line (#4713).
+  await expect(progress.locator(".tl-working-line > .tl-working-failed")).toHaveText("3 failed");
   await expect(note.locator(".tl-working-retry")).toContainText("Retried 2 times: Release validation failed");
 }
 

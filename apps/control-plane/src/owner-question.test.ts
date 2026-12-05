@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import Fastify from "fastify";
+import { registerQuestionAnswerRoute } from "./question-answer-route.js";
 import { DEFAULT_ORCHESTRATOR_DEFAULTS, HUMAN_ONLY_PARENT_CONTROL_POLICY, OWNER_QUESTION_ANSWER_ID, OWNER_QUESTION_NOTE_ID,
   PROTOCOL_VERSION, pendingRequests, presentOwnerQuestionRequest, sessionAttentionStatus,
   type ControlPlaneToRunner, type RunnerMetadata, type WorkflowDecisionView } from "@wollipog/protocol";
@@ -79,6 +81,59 @@ function harness(options: { runnerProtocol?: number; issueScope?: boolean } = {}
   return { db, hub, svc, principal, owner, control, material, askQuestion, askApproval, card, prompts, answer, toRunner, uncertain };
 }
 
+test("the answer HTTP route refuses an implicit Owner Question dismissal and preserves explicit intent (#4917)", async () => {
+  const h = harness();
+  const app = Fastify();
+  registerQuestionAnswerRoute(app, { service: h.svc, requestHuman: () => h.principal,
+    humanActorId: () => h.owner.id, canAccessSession: () => true });
+  try {
+    for (const [index, payload] of [
+      { answers: {} },
+      { action: "submit", answers: {} },
+      { action: "submit", answers: { wrong_key: "Keep this answer" } },
+      { action: "submit", answers: { [OWNER_QUESTION_ANSWER_ID]: "   " } },
+      { action: "dismiss", answers: {} },
+      { action: "submit", answers: { [OWNER_QUESTION_ANSWER_ID]: "Broker Process" } },
+      { action: "submit", answers: { [OWNER_QUESTION_ANSWER_ID]: "Use a bounded retry." } },
+      { action: "submit", answers: { [OWNER_QUESTION_ANSWER_ID]: "Broker Process", [OWNER_QUESTION_NOTE_ID]: "Keep logs." } },
+    ].entries()) {
+      const asked = await h.askQuestion(`http-${index}`);
+      assert.ok(asked.ok && asked.data);
+      const response = await app.inject({ method: "POST", url: "/api/sessions/root/answer",
+        payload: { requestId: asked.data.occurrenceId, occurrenceId: asked.data.occurrenceId, ...payload } });
+      const decision = h.db.workflowDecisionByOccurrence(asked.data.occurrenceId)!;
+      assert.equal(response.statusCode, index < 4 ? 400 : 200, JSON.stringify(payload));
+      assert.equal(decision.status, index < 4 ? "pending" : index === 4 ? "denied" : "approved");
+      if (index < 4) assert.ok(response.json().error, "the client receives a visible validation error");
+      if (index >= 5) {
+        assert.equal(decision.selectedOptionId, index === 6 ? undefined : "broker");
+        assert.equal(decision.childMessage, index === 5 ? undefined : index === 6 ? "Use a bounded retry." : "Keep logs.");
+        const prompt = h.prompts("root").find((text) => text.includes(asked.data!.occurrenceId))!;
+        assert.ok(prompt);
+        if (decision.childMessage) assert.ok(prompt.includes(decision.childMessage));
+        if (decision.selectedOptionId) assert.ok(prompt.includes('"broker"'));
+      }
+    }
+    const stale = await h.askQuestion("http-stale");
+    assert.ok(stale.ok && stale.data);
+    const response = await app.inject({ method: "POST", url: "/api/sessions/root/answer",
+      payload: { requestId: stale.data.occurrenceId, occurrenceId: "old-occurrence", action: "submit",
+        answers: { [OWNER_QUESTION_ANSWER_ID]: "Keep my stale answer." } } });
+    assert.equal(response.statusCode, 409);
+    assert.equal(h.db.workflowDecisionByOccurrence(stale.data.occurrenceId)!.status, "pending");
+  } finally { await app.close(); h.db.close(); }
+});
+
+test("legacy provider questions retain implicit empty-map dismissal (#4917)", async () => {
+  const h = harness();
+  try {
+    h.db.setPendingApproval("child", { requestId: "legacy", kind: "question", title: "Question", options: [],
+      questions: [{ id: "choice", question: "Continue?", options: [{ label: "Continue" }] }] });
+    assert.ok(h.svc.answerQuestion("child", "legacy", {}, h.owner).ok);
+    assert.ok(h.toRunner.some((message) => message.type === "answer_question" && message.action === "dismiss"));
+  } finally { h.db.close(); }
+});
+
 test("a child clarification reaches the owner as a question and returns free text without action authority (#4359)", async () => {
   const h = harness();
   try {
@@ -113,6 +168,29 @@ test("a child clarification reaches the owner as a question and returns free tex
     assert.doesNotMatch(prompt, /approved your implementation_question/u);
     const consumed = await h.svc.consumeWorkflowDecision("child", decision.occurrenceId, { resourceSnapshot: snapshot });
     assert.equal(consumed.status, 403);
+  } finally { h.db.close(); }
+});
+
+test("an owner question cannot hide or bypass the runner relaunch gate", async () => {
+  const h = harness();
+  try {
+    const asked = await h.askQuestion("recovery-handoff", false);
+    assert.ok(asked.ok && asked.data, asked.error ?? "created");
+    const recovery = { requestId: "runner-recovery:test", kind: "runner_recovery" as const,
+      title: "Relaunch Orchestrator After Runner Restart",
+      options: [{ optionId: "relaunch", name: "Relaunch Orchestrator", kind: "allow_once" }] };
+    h.svc.applySessionRuntimeUpdate("r", { id: "root", workspaceId: "w", agentId: "claude", title: "root",
+      status: "input_required", driver: "claude-code", useWorktree: false, worktreePath: null, config: {},
+      preview: null, pendingApproval: recovery, tokensIn: 0, tokensOut: 0, costUsd: 0, seq: 0, createdAt: 1, updatedAt: 3 });
+    const held = h.svc.answerQuestion("root", asked.data.occurrenceId, {}, h.owner,
+      "dismiss", undefined, asked.data.occurrenceId);
+    assert.equal(held.status, 409, "owner responses cannot bypass the relaunch fence");
+    const session = h.db.getSession("root")!;
+    assert.equal(session.status, "input_required");
+    assert.ok(pendingRequests(session.pendingApproval).some((card) => card.kind === "runner_recovery"));
+    assert.ok(h.card(asked.data), "a refused dismissal keeps the question");
+    assert.equal(h.svc.prompt("root", "continue automatically").status, 409);
+    assert.equal(h.svc.approve("root", recovery.requestId, "relaunch", { kind: "agent", id: "root" }).status, 403);
   } finally { h.db.close(); }
 });
 
@@ -187,7 +265,12 @@ test("new child questions require capable peers, distinct labels and credential 
       assert.ok(normal.ok && normal.data);
       h.svc.setDecisionRuntime(fakeScreenRuntime(h.db, () => ({ verdict: "ask" })).runtime);
       const credentials = await request("credentials", "Please give me your API key.");
-      assert.equal(credentials.status, 403);
+      assert.ok(credentials.ok && credentials.data);
+      assert.equal(credentials.data.authority, "human");
+      assert.equal(credentials.data.authorityEvaluation?.reason, "credential_screen_review");
+      const literal = await request("literal", "Use sk-abcdefghijklmnop?");
+      assert.equal(literal.status, 403);
+      assert.equal(h.db.workflowDecisionByRequestId("child", "literal"), null);
       h.svc.setDecisionRuntime(fakeScreenRuntime(h.db, () => ({ verdict: "discusses" })).runtime);
       const duplicate = await request("duplicate", "Which?", [{ optionId: "a", label: "Same" }, { optionId: "b", label: "Same" }]);
       assert.equal(duplicate.status, 400);
@@ -198,8 +281,10 @@ test("new child questions require capable peers, distinct labels and credential 
       assert.equal(uncertain.data.authorityEvaluation?.reason, "credential_screen_review");
       const card = pendingRequests(h.db.getSession("child")!.pendingApproval).find((entry) => entry.occurrenceId === uncertain.data!.occurrenceId)!;
       assert.equal(presentOwnerQuestionRequest(card).kind, "workflow_decision", "classification is not a question answer");
-      assert.equal(h.svc.answerQuestion("child", uncertain.data.occurrenceId, { [OWNER_QUESTION_ANSWER_ID]: "Use a broker." },
-        h.owner, "submit", undefined, uncertain.data.occurrenceId).status, 409);
+      const refusal = h.svc.answerQuestion("child", uncertain.data.occurrenceId, { [OWNER_QUESTION_ANSWER_ID]: "Use a broker." },
+        h.owner, "submit", undefined, uncertain.data.occurrenceId);
+      assert.equal(refusal.status, 409);
+      assert.match(refusal.error!, /campaign owner must classify.*Campaign Status/u);
     } finally { h.db.close(); }
   }
 });

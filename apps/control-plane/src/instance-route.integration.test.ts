@@ -206,6 +206,13 @@ function waitForSocketMessage(
   });
 }
 
+async function runnerBarrier(runner: WebSocket, barrierId: number): Promise<void> {
+  const ack = waitForSocketMessage(runner, (message) =>
+    message.type === "runner_processing_ack" && message.barrierId === barrierId);
+  runner.send(JSON.stringify({ type: "runner_processing_barrier", barrierId }));
+  await ack;
+}
+
 function sessionSnapshot(status: "running" | "idle" = "running") {
   return {
     id: SHARED_SESSION_ID,
@@ -615,6 +622,9 @@ test(`a duplicate start with ${failureMode} leaves the live control plane's runn
     sessionSnapshots: [sessionSnapshot()],
   }));
   await registered;
+  // `registered` precedes cooperative hydration and the final db.touch in index.ts.
+  // Status polling alone can observe all live statuses before that last runner write.
+  await runnerBarrier(runner, 1);
   await waitForLiveSharedRows(database);
 
   // A running shell is connection-owned state too: the duplicate's startup shell reconciliation
@@ -623,6 +633,32 @@ test(`a duplicate start with ${failureMode} leaves the live control plane's runn
 
   const beforeDuplicate = sharedRows(database);
   assert.equal(beforeDuplicate.session_shells[0]?.status, "running");
+
+  // Exercise an attributed live write AFTER the preservation snapshot. Only the first server
+  // receives this heartbeat; db.touch changes precisely runners.last_seen and updated_at.
+  // The FIFO acknowledgment proves it committed before starting the duplicate (and taking
+  // the contention lock). Retry acknowledged frames if the clock still has the same ms value.
+  let liveWrite = beforeDuplicate;
+  const heartbeatDeadline = Date.now() + 5_000;
+  let barrierId = 2;
+  do {
+    runner.send(JSON.stringify({ type: "heartbeat" }));
+    await runnerBarrier(runner, barrierId++);
+    liveWrite = sharedRows(database);
+  } while (liveWrite.runners[0]?.last_seen === beforeDuplicate.runners[0]?.last_seen &&
+    Date.now() < heartbeatDeadline);
+  const liveRunner = liveWrite.runners[0]!;
+  assert.ok(Number(liveRunner.last_seen) > Number(beforeDuplicate.runners[0]!.last_seen),
+    "the live server heartbeat must advance the runner timestamp across the snapshot boundary");
+  assert.equal(liveRunner.updated_at, liveRunner.last_seen);
+  const expectedAfterLiveWrite = {
+    ...beforeDuplicate,
+    runners: beforeDuplicate.runners.map((row) => ({
+      ...row, last_seen: liveRunner.last_seen, updated_at: liveRunner.updated_at,
+    })),
+  };
+  assert.deepEqual(liveWrite, expectedAfterLiveWrite,
+    "the acknowledged heartbeat may change only the two runner liveness timestamps");
   // A distinct, fully seeded database isolates port rejection from writes by the first server.
   // In the shared-database cases, DB initialization/recovery runs before listen(), so a busy
   // writer may reject startup before the occupied-port check can run.
@@ -658,7 +694,7 @@ test(`a duplicate start with ${failureMode} leaves the live control plane's runn
 
   assert.deepEqual(
     sharedRows(database),
-    beforeDuplicate,
+    expectedAfterLiveWrite,
     "a process that never acquired the port must not mutate shared live-state rows",
   );
   assert.equal((await fetch(`http://127.0.0.1:${port}/healthz`)).status, 200);
@@ -710,3 +746,38 @@ test(`a duplicate start with ${failureMode} leaves the live control plane's runn
     : /EADDRINUSE|database is locked/);
 });
 }
+
+test("a cold start still recovers stale live runner, box, session, and shell state", { timeout: 30_000 }, async (t) => {
+  const temp = mkdtempSync(join(tmpdir(), "wollipog-cold-start-"));
+  const database = join(temp, "control-plane.db");
+  const seed: SeededControlPlane = {
+    hostname: "cold-host", workspaceName: "Cold Workspace", sessionTitle: "Interrupted Session",
+    deviceToken: "cold-device-token", operatorToken: "cold-operator-token", agentToken: "cold-agent-token",
+  };
+  seedControlPlane(database, seed, true);
+  insertRunningShellFixture(database);
+  const fixture = new DatabaseSync(database);
+  try {
+    fixture.exec("UPDATE boxes SET status='online'; UPDATE sessions SET status='running'");
+  } finally {
+    fixture.close();
+  }
+  const stale = sharedRows(database);
+  assert.equal(stale.runners[0]?.status, "online");
+  assert.equal(stale.boxes[0]?.status, "online");
+  assert.equal(stale.sessions[0]?.status, "running");
+  assert.equal(stale.session_shells[0]?.status, "running");
+  const port = await reservePort();
+  const server = startControlPlane(port, database);
+  t.after(async () => {
+    await stopChild(server.child);
+    rmSync(temp, { recursive: true, force: true });
+  });
+  await waitForInstance(port, seed.deviceToken, server.child, server.logs);
+  const recovered = sharedRows(database);
+  assert.equal(recovered.runners[0]?.status, "offline");
+  assert.equal(recovered.runners[0]?.connected_at, null);
+  assert.equal(recovered.boxes[0]?.status, "offline");
+  assert.equal(recovered.sessions[0]?.status, "stopped");
+  assert.equal(recovered.session_shells[0]?.status, "reconnecting");
+});

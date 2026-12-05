@@ -106,6 +106,49 @@ const unresolved = (result: ReturnType<typeof evaluate>, requestClass: string | 
   assert.equal(result.requestClass, requestClass, label);
   assert.ok(!FULL_CONTROL_DECLINED_CLASSES.has(result.requestClass as never), label);
 };
+
+test("Antigravity commands use the Bash authority classes", () => {
+  for (const input of ["cat src/implementation.ts", "cat src/implementation.ts && pwd", "node script.js", "git status"]) {
+    const operation = { ...tool.context!.operation!, input };
+    const request = (toolName: string) => ({ ...tool, context: { toolName, operation } });
+    const result = evaluate(request("run_command"));
+    assert.deepEqual(result, evaluate(request("Bash")), input);
+    if (input.startsWith("git")) unresolved(result, "git_execution_without_bounded_effect_proof");
+    else if (input !== "cat src/implementation.ts") unresolved(result, "script_execution_without_bounded_effect_proof");
+    else assert.equal(result.reason, "authorized_operation");
+  }
+  unresolved(evaluate({ ...tool, context: { toolName: "unknown_tool" } }), "unverified_tool_effects");
+});
+
+test("Antigravity pwd is decidable only with an attested working directory", () => {
+  const operation = { kind: "command" as const, input: "pwd", cwd: "/repo",
+    filesystem: { cwd: "/repo", targets: [], containment } };
+  const request = (changes: Partial<typeof operation> = {}) =>
+    ({ ...tool, context: { toolName: "run_command", operation: { ...operation, ...changes } } });
+  assert.equal(evaluate(request()).reason, "authorized_operation");
+  for (const input of ["pwd -L", "pwd && pwd", "/bin/pwd"]) {
+    unresolved(evaluate(request({ input })), "script_execution_without_bounded_effect_proof", input);
+  }
+  for (const filesystem of [
+    { ...operation.filesystem, cwd: "" },
+    { ...operation.filesystem, cwd: "/outside" },
+  ]) {
+    assert.equal(evaluate(request({ filesystem })).reason, "unresolved_effects");
+  }
+  declined(evaluate(request({
+    cwd: "/repo/.gemini", filesystem: { ...operation.filesystem, cwd: "/repo/.gemini" },
+  })), "secrets_and_sign_in");
+});
+
+test("Gemini and Antigravity provider paths are protected even inside the worktree", () => {
+  for (const path of ["/repo/.gemini/antigravity-cli/state.json", "/repo/.gemini/other-provider/state.json"]) {
+    const request: PendingApproval = { ...tool, context: { toolName: "view_file", operation: {
+      kind: "file", path, filesystem: { containment, targets: [{ path, resolvedPath: path }] },
+    } } };
+    declined(evaluate(request), "secrets_and_sign_in");
+    assert.equal(credentialFormFloor({ question: `Read ${path}`, options: [] }), true);
+  }
+});
 const decided = (result: ReturnType<typeof evaluate>, requestClass: string | undefined, basis = "campaign_delegation", label = String(requestClass)) => {
   assert.equal(result.owner, "orchestrator", label);
   assert.equal(result.basis, basis, label);
@@ -205,11 +248,16 @@ test("#4126's design questions and the #3844, #3913 and #3968 cases reach the Or
   }
 });
 
-test("a request the floor leaves open declines only on the Decision Model's ask verdict, on every route (#4104)", () => {
+test("model ask declines generic requests and holds typed questions for owner classification (#4542)", () => {
   for (const text of genuine) {
     const routes = onEveryRoute(text, undefined);
     assert.ok(routes.child.reason === "credential_screen_pending" && routes.child.disposition === undefined, `no word list declines: ${text}`);
-    declinedEverywhere(text, asks);
+    declined(evaluate(question(text, { credentialScreen: asks })), "secrets_and_sign_in");
+    for (const root of [true, false]) {
+      const held = typed(form(text), { root, credentialScreen: asks });
+      assert.deepEqual([held.owner, held.reason, held.disposition], ["human", "credential_screen_review", undefined]);
+      assert.equal(held.credentialScreen?.verdict, "ask");
+    }
     assert.deepEqual(evaluate(question(text, { credentialScreen: asks })).credentialScreen, asks);
   }
   // A child's tool text that is not verified repository code is screened too; a root's is declined unscreened.
@@ -565,5 +613,51 @@ test("an owner decision's floor declines a value or a credential store; the Deci
   assert.equal(credentialFormFloor({ question: "Should the bridge keep sk-abcdefghijklmnop?", options }), true);
   assert.equal(credentialFormFloor({ question: "Which credential design should the provider bridge use?", options,
     material: "It reads ~/.codex/auth.json." }), true, "the material is floored too");
+});
+
+test("Full Control routes in-scope CI reruns to the Orchestrator while Custom and releases stay human (#4915)", () => {
+  const ciSnapshot: WorkflowDecisionResourceSnapshot = {
+    category: "ci_rerun", repository: "picoduck/wollipog", runId: 123, jobId: 456, headSha: "a".repeat(40), attempt: 2,
+  };
+  const releaseSnapshot: WorkflowDecisionResourceSnapshot = {
+    category: "release_tag", repository: "picoduck/wollipog", tag: "v1.2.3", commitSha: "a".repeat(40),
+    releasePayloadDigest: "b".repeat(64),
+  };
+  const withCi: CampaignControl = { ...control, boundary: { ...control.boundary, operations: [...control.boundary.operations, "ci_rerun"] } };
+  assert.equal(validCampaignControl(withCi), true);
+  assert.equal(campaignWorkflowOwner(withCi, HUMAN_ONLY_PARENT_CONTROL_POLICY, "ci_rerun", true), "orchestrator");
+  assert.equal(campaignWorkflowOwner(control, HUMAN_ONLY_PARENT_CONTROL_POLICY, "ci_rerun", true), "human", "omitted from boundary operations");
+  assert.equal(campaignWorkflowOwner(withCi, HUMAN_ONLY_PARENT_CONTROL_POLICY, "ci_rerun", false), "human", "unsupported provider");
+  assert.equal(campaignWorkflowOwner({ mode: "custom" }, HUMAN_ONLY_PARENT_CONTROL_POLICY, "ci_rerun", true), "human");
+  assert.equal(campaignWorkflowOwner(withCi, HUMAN_ONLY_PARENT_CONTROL_POLICY, "release_tag", true), "human");
+
+  const resolve = (snapshot: WorkflowDecisionResourceSnapshot, patch: Partial<Parameters<typeof resolveCampaignAuthority>[0]> = {}) =>
+    resolveCampaignAuthority({ ...base, control: withCi, snapshot, trustedSource: "workflow_route", ...patch });
+
+  const delegated = resolve(ciSnapshot);
+  assert.deepEqual([delegated.owner, delegated.basis, delegated.reason, delegated.operation],
+    ["orchestrator", "campaign_delegation", "authorized_operation", "ci_rerun"]);
+  assert.equal(delegated.boundaryRevision, withCi.boundary.revision);
+
+  const rootOwned = resolve(ciSnapshot, { root: true });
+  assert.deepEqual([rootOwned.owner, rootOwned.basis, rootOwned.reason],
+    ["orchestrator", "standing_authorization", "authorized_operation"]);
+
+  const omitted = resolve(ciSnapshot, { control });
+  assert.deepEqual([omitted.owner, omitted.basis, omitted.reason], ["human", "human_required", "outside_boundary"]);
+
+  const wrongRepo = resolve({ ...ciSnapshot, repository: "other/repo" });
+  assert.deepEqual([wrongRepo.owner, wrongRepo.basis, wrongRepo.reason], ["human", "human_required", "outside_boundary"]);
+
+  const unsupported = resolve(ciSnapshot, { supported: false });
+  assert.deepEqual([unsupported.owner, unsupported.basis, unsupported.reason], ["human", "human_required", "unsupported_provider"]);
+
+  const custom = resolve(ciSnapshot, { control: { mode: "custom" }, decisions: {
+    ...HUMAN_ONLY_PARENT_CONTROL_POLICY, pr_merge: "orchestrator",
+  } });
+  assert.deepEqual([custom.owner, custom.basis, custom.reason], ["human", "custom_policy", "custom_owner"]);
+
+  const release = resolve(releaseSnapshot);
+  assert.deepEqual([release.owner, release.basis, release.reason], ["human", "custom_policy", "custom_owner"]);
 });
 

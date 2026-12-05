@@ -1,6 +1,9 @@
 import React from "react";
 import { createRoot } from "react-dom/client";
 import {
+  ANTIGRAVITY_AGENT_ID,
+  ANTIGRAVITY_AUTO_MODE,
+  ANTIGRAVITY_FULL_PERMISSIONS_MODE,
   DEFAULT_ORCHESTRATOR_DEFAULTS,
   PROTOCOL_VERSION,
   type AgentHarnessDefaultsView,
@@ -10,12 +13,10 @@ import {
   type ProjectView,
   type RunnerView,
   type UiSnapshotMessage,
-  type WorkflowDefinition,
 } from "@wollipog/protocol";
 import { saveAgentDefault } from "../agent-defaults.js";
 import { api, type ApiClient } from "../api.js";
 import { ApiProvider } from "../api-context.js";
-import { NewRunDialog } from "../components/NewRunDialog.js";
 import { NewSessionDialog } from "../components/NewSessionDialog.js";
 import { Select } from "../components/ui/ChoiceControls.js";
 import type { ViewNavigation } from "../navigation.js";
@@ -94,19 +95,7 @@ const cloudTargets = fixtureParams.get("cloudTargets") === "1";
  */
 const acpAgent = fixtureParams.get("acp") === "1";
 
-/**
- * #2365: the saved permission defaults' three states under Session Role. `error` shows the field's
- * `span.form-error`, `pending` its "Loading…" `span.muted`, and `orchestrator` the `span.muted` that
- * names a saved Orchestrator default.
- */
 const savedDefaults = fixtureParams.get("defaults");
-
-/**
- * #2365: `?dialog=run` mounts the real New Multi-Agent Run dialog on the same snapshot, plus three
- * Projects whose Location field shows each of its notes: no Locations, none available, and two to
- * choose between.
- */
-const runDialog = fixtureParams.get("dialog") === "run";
 
 /**
  * #3224: `?codexDiscovery=1` gives the Codex rows the shape discovery reports, so the exec row is
@@ -124,6 +113,48 @@ const savedAgent = fixtureParams.get("savedAgent");
 const agentSetup = fixtureParams.get("agentSetup") === "1";
 const noPreset = fixtureParams.get("noPreset") === "1";
 if (savedAgent) saveAgentDefault({}, "runner-1", savedAgent);
+
+/**
+ * #4779: the Google Antigravity row the runner advertises from its Antigravity setup
+ * (apps/runner/src/antigravity-session.ts), in the shape it advertises it. `?antigravity=` is one of
+ * `ready` (choosable, with the setup's models), `signin` (setup needs sign-in), `check-failed` (setup
+ * check failed) or `network-denied` (ready, but this runner's execution isolation denies network).
+ * One runner advertises one row with one id, so each Needs Setup reason is its own page. Without the
+ * parameter the runner advertises no row, as it does when the runtime is missing.
+ */
+const antigravityState = fixtureParams.get("antigravity");
+const antigravityReady = antigravityState === "ready" || antigravityState === "legacy";
+const antigravityAgent: RunnerView["agents"][number] | null = antigravityState ? {
+  id: ANTIGRAVITY_AGENT_ID,
+  name: "Google Antigravity",
+  command: "/home/fixture/.local/bin/agy",
+  args: ["acp"],
+  env: {},
+  driver: "acp",
+  context: { kind: "native" },
+  source: "discovered",
+  acpTransport: "stdio",
+  version: "1.5.14",
+  available: antigravityReady,
+  authStatus: antigravityState === "signin" ? "unauthenticated" : antigravityState === "check-failed" ? "unknown" : "authenticated",
+  ...(antigravityState === "network-denied"
+    ? { unavailableReason: "Google Antigravity needs network access, which this runner's execution isolation denies." }
+    : antigravityState === "check-failed" ? { unavailableReason: "The Google Antigravity check failed on this runner." } : {}),
+  capabilities: {
+    models: antigravityReady ? [
+      ["gemini-4-neon", "Gemini 4 Neon"], ["gemini-4-argon", "Gemini 4 Argon"], ["gemini-4-hydrogen", "Gemini 4 Hydrogen"],
+      ["orchestrator-neon", "Orchestrator (Neon)"], ["orchestrator-argon", "Orchestrator (Argon)"],
+      ["gemini-3-8-flash", "Gemini 3.8 Flash"], ["claude-opus-5-5", "Claude Opus 5.5"],
+      ["claude-sonnet-5-5", "Claude Sonnet 5.5"], ["gpt-oss-120b-medium", "GPT-OSS 120B (Medium)"],
+    ].map(([id, displayName]) => ({ id: id!, displayName })) : [],
+    effortLevels: [],
+    permissionModes: antigravityState === "legacy" ? [ANTIGRAVITY_AUTO_MODE.id]
+      : [ANTIGRAVITY_AUTO_MODE.id, ANTIGRAVITY_FULL_PERMISSIONS_MODE.id],
+    slashCommands: [],
+    supportsImages: true,
+    supportsApprovals: true,
+  },
+} : null;
 
 /**
  * #2955: a current control plane and a single account, the plain state New Session's 700px budget is
@@ -241,6 +272,7 @@ const runner: RunnerView = {
       },
       acp: { logout: false, loadSession: false, sessionList: false, sessionDelete: false, sessionResume: false, sessionClose: false },
     }] : []),
+    ...(antigravityAgent ? [antigravityAgent] : []),
   ],
   ...(fixtureParams.has("accountPriority") ? { providerAccountDefaults: [{ provider: "claude" as const, accountId: null, revision: 2, mode: "priority" as const,
     schemaVersion: 1, fixedAccountId: null, priorityAccountIds: ["claude-work", "claude-personal"] }] } : {}),
@@ -267,6 +299,9 @@ const runner: RunnerView = {
   // A bubblewrap runner, as an ACP Orchestrator's Strict Project Isolation needs.
   ...(acpAgent ? { runtime: { dataDir: "/runner", worktreeRoot: "/runner/worktrees", maxConcurrentSessions: 4,
     executionIsolation: { mode: "bwrap" as const, network: "inherit" as const } } } : {}),
+  // #4779: the isolation that keeps Google Antigravity out of New Session.
+  ...(antigravityState === "network-denied" && !acpAgent ? { runtime: { dataDir: "/runner", worktreeRoot: "/runner/worktrees",
+    maxConcurrentSessions: 4, executionIsolation: { mode: "bwrap" as const, network: "deny" as const } } } : {}),
   connectedAt: 1,
   lastSeen: 1,
   // A current runner, so `sessionOrchestration` is advertised and the Orchestrator preset is a real
@@ -346,21 +381,40 @@ function fixtureProject(id: string, name: string, locations: ProjectLocationView
 const project = fixtureProject("project-1", "Wollipog", [fixtureLocation("project-1", "location-1"),
   ...(fixtureParams.get("projectLocations") === "2" ? [fixtureLocation("project-1", "location-old", { isDefault: false, name: "Wollipog on Old Mac", path: "/repos/old" })] : [])]);
 
-const runProjects: ProjectView[] = runDialog ? [
-  fixtureProject("project-empty", "No Locations Yet", []),
-  fixtureProject("project-offline", "Offline Location", [
-    fixtureLocation("project-offline", "location-offline", { availability: "runner_offline" }),
-  ]),
-  fixtureProject("project-two", "Two Locations", [
-    fixtureLocation("project-two", "location-two-a", { isDefault: false }),
-    fixtureLocation("project-two", "location-two-b", { isDefault: false, name: "Docs", path: "/repos/docs" }),
-  ]),
-] : [];
+// #4438: deterministic account-setup states; no live provider sign-in runs in this fixture.
+const accountSetup = fixtureParams.get("accountSetup");
+if (accountSetup) {
+  runner.canManage = accountSetup !== "viewer";
+  runner.agentsRefreshed = true;
+  runner.agents = runner.agents.filter((agent) => agent.driver === "claude-code").map((agent) => ({
+    ...agent, available: false, authStatus: "unauthenticated", version: "2.1.277",
+    claudeCode: { status: "unauthenticated", effortLevels: [], permissionModes: [], streamJsonInput: true,
+      streamJsonImages: true, controlProtocol: true, forkSession: true, replayUserMessages: true,
+      auth: { status: "unauthenticated", billingSource: "unknown" } },
+  }));
+  runner.providerAccounts = [];
+  if (accountSetup === "missing") runner.agents = [];
+  if (accountSetup === "old") runner.protocolVersion = 100;
+  if (["installation-blocked", "prerequisite-missing"].includes(accountSetup)) {
+    runner.agents = runner.agents.map((agent) => ({ ...agent, authStatus: "authenticated", providerReadiness: {
+      checkedAt: Date.now() - 60_000, installation: "unknown", authentication: "authenticated", reason: "ready",
+      installationAdmission: accountSetup === "installation-blocked" ? "blocked" : "permitted",
+    } }));
+  }
+  if (["busy", "unknown", "restricted", "offline"].includes(accountSetup)) {
+    const report = { checkedAt: Date.now() - 60_000, installation: "compatible" as const, authentication: "unknown" as const,
+      reason: accountSetup === "busy" ? "in_use" as const : accountSetup === "restricted" ? "restricted" as const : "unknown" as const };
+    runner.agents = runner.agents.map((agent) => ({ ...agent, authStatus: "unknown", providerReadiness: report,
+      ...(agent.claudeCode ? { claudeCode: { ...agent.claudeCode, status: "ready", auth: { status: "unknown", billingSource: "unknown" } } } : {}) }));
+    runner.providerAccounts = [{ id: "work", label: "Work", provider: "claude", authStatus: "unknown", providerReadiness: report }];
+    if (accountSetup === "offline") runner.status = "offline";
+  }
+}
 
 const snapshot: UiSnapshotMessage = {
   type: "snapshot",
   capabilities: {
-    sessionSubscriptions: false,
+    sessionSubscriptionsV2: false,
     boundedDelivery: false,
     paginatedSessionHistory: false,
     projects: true,
@@ -370,10 +424,8 @@ const snapshot: UiSnapshotMessage = {
   },
   runners: [runner],
   boxes: [],
-  projects: [project, ...runProjects],
+  projects: [project],
   sessions: [],
-  runs: [],
-  pods: [],
 };
 
 class FakeSocket implements UiSocket {
@@ -418,15 +470,26 @@ const defaults: AgentHarnessDefaultsView = {
     installations: [],
     compatibleInstallations: 1,
     preference: { permissionMode: "orchestrator" },
+  }] : antigravityAgent && savedDefaults === "antigravity" ? [{
+    agentId: ANTIGRAVITY_AGENT_ID,
+    driver: "acp",
+    context: { kind: "native" },
+    name: "Google Antigravity",
+    installations: [],
+    compatibleInstallations: antigravityState === "legacy" ? 0 : 1,
+    preference: JSON.parse(sessionStorage.getItem("fixture-antigravity-harness-default") ?? "null") ?? undefined,
   }] : [],
 };
 
 const client = {
   ...api,
+  rediscover: async () => {
+    document.documentElement.dataset.rediscoverRequests = String(Number(document.documentElement.dataset.rediscoverRequests ?? "0") + 1);
+    return { ok: true as const };
+  },
   agentHarnessDefaults: () => savedDefaults === "error"
     ? Promise.reject(new Error("Saved defaults are unavailable."))
     : savedDefaults === "pending" ? new Promise<AgentHarnessDefaultsView>(() => undefined) : Promise.resolve(defaults),
-  workflowDefinitions: async (): Promise<WorkflowDefinition[]> => [],
   ...(policyFixture ? {
     orchestratorSettings: () => policyFixture === "error"
       ? Promise.reject(new TypeError("Failed to fetch"))
@@ -514,7 +577,6 @@ function Harness() {
   if (!ready) return null;
   if (openedSession) return <main className="section"><h1 className="section-title">Session Opened</h1><p role="status">{openedSession}</p></main>;
   if (fixtureParams.get("probe") === "select") return <SelectProbe />;
-  if (runDialog) return <NewRunDialog onClose={() => undefined} />;
   if (keyboardFixture) return (
     <>
       <button type="button" onClick={() => setDialogOpen(true)}>New Session</button>

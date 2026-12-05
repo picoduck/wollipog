@@ -42,19 +42,17 @@ keycap's display key or a multiplication sign in a label, is exempted there by n
 | `InboxIcon` | Lucide | `Inbox` | Generic inbox navigation, and the Sessions No Sessions Yet state (#2220); an automation row's session target (#2969). |
 | `ProjectsIcon` | Lucide | `FolderKanban` | Project collection navigation. |
 | `BoardIcon` | Lucide | `Columns3` | Generic board columns. |
-| `ListIcon` | Lucide | `List` | Generic list layout. |
+| `ListIcon` | Lucide | `List` | Generic list layout; the Launched Sessions tool in the Session Tools list and the tool switcher (#4776). |
 | `FilterIcon` | Lucide | `ListFilter` | The phone Board's Filters button, which opens the Filters sheet. |
 | `AlarmClockIcon` | Lucide | `AlarmClock` | Snooze: a snoozed Sessions row's return time (#2209) and the Sessions preview bar's Snooze button (#2210), and the Sessions No Snoozed Sessions and No Active Sessions states (#2220). |
 | `DismissReminderIcon` | Lucide | `AlarmClockOff` | Dismiss Reminder in the Sessions context menu (#2214). |
 | `ConnectionsIcon` | Lucide | `MonitorCog` | Runner connection management. |
-| `RunsIcon` | Lucide | `Workflow` | Generic workflow runs, and a workflow run's row in Multi-Agent Runs (#2974); an automation row's workflow target (#2969). |
-| `CompareIcon` | Lucide | `Columns2` | A comparison run's row in Multi-Agent Runs: several agents side by side on one task (#2974). `Columns3` is the Board. |
-| `PodsIcon` | Lucide | `UsersRound` | Collaboration group. |
 | `AutomationsIcon` | Lucide | `Zap` | Automation action. |
 | `ServiceTierIcon` | Lucide | `Gauge` | Fast service-tier setting; distinct from the Automations bolt. |
 | `CostIcon` | Lucide | `DollarSign` | A dollar amount inside a field, such as the Guardrails cost thresholds; the Request Card's Budget kind. |
 | `CountIcon` | Lucide | `Hash` | A whole count inside a field, such as the Guardrails tool-call and live-child limits. |
 | `IdentifierIcon` | Lucide | `FingerprintPattern` | An entity's own identifier, such as the Pinned Summary's Session ID row (#3897). |
+| `AssistantsIcon` | Lucide | `MessagesSquare` | Assistants destination and its threads (#4664): a conversation, distinct from a session's single message glyphs. |
 | `SkillsIcon` | Lucide | `WandSparkles` | Reusable agent capability; a skill step in the transcript. |
 | `RecommendedIcon` | Lucide | `Sparkles` | Something Wollipog recommends, such as a built-in skill. |
 | `ArchiveIcon` | Lucide | `Archive` | Archived Sessions destination, outline like every rail glyph. |
@@ -65,6 +63,8 @@ keycap's display key or a multiplication sign in a label, is exempted there by n
 | `ChevronUpIcon` | Lucide | `ChevronUp` | Expand on the request dock's reading-back strip. |
 | `ChevronsDownIcon` | Lucide | `ChevronsDown` | Show Context: Answer Mode shrinks to its head so the transcript shows. |
 | `ChevronsUpIcon` | Lucide | `ChevronsUp` | Show Answer: Answer Mode's panel opens again. |
+| `CollapseAllIcon` | Lucide | `ChevronsDownUp` | Collapse All: every Campaign Status section folds to its heading. |
+| `ExpandAllIcon` | Lucide | `ChevronsUpDown` | Expand All: every Campaign Status section unfolds. |
 | `PlusIcon` | Lucide | `Plus` | Generic add action. |
 | `PinIcon` | Lucide | `Pin` | Pinned session state. |
 | `UnpinIcon` | Lucide | `PinOff` | Unpin Session in the Sessions context menu (#2214). |
@@ -85,7 +85,6 @@ keycap's display key or a multiplication sign in a label, is exempted there by n
 | `CloudOffIcon` | Lucide | `CloudOff` | A Project whose only Locations are on offline machines: the Sessions Location Offline state (#2220). |
 | `CloseIcon` | Lucide | `X` | Generic close action. |
 | `SettingsIcon` | Lucide | `Settings` | Generic settings navigation. |
-| `UserPlusIcon` | Lucide | `UserPlus` | Add a collaborator. |
 | `DeviceIcon` | Lucide | `Smartphone` | Paired device. |
 | `TeamIcon` | Lucide | `Users` | Team or access group; access shared with a team. |
 | `EditIcon` | Lucide | `Pencil` | Generic edit action. |
@@ -160,7 +159,7 @@ keycap's display key or a multiplication sign in a label, is exempted there by n
 | `ServerIcon` | Lucide | `Server` | A machine reached over SSH: a project location row's leading icon (#2961). |
 | `BranchIcon` | Lucide | `GitBranch` | Git branch. |
 | `ThreadForkIcon` | Lucide | `GitFork` | Conversation fork. |
-| `CompactedIcon` | Lucide | `FoldVertical` | The provider compacted the conversation into a summary. |
+| `CompactedIcon` | Lucide | `ArrowsToAxisDashedHorizontal` | The provider compacted the conversation into a summary: inward arrows toward a dashed horizontal axis. |
 | `EditInForkIcon` | Lucide | `GitBranchPlus` | Edit a message in a new conversation fork; `GitBranch` already means a Git branch. |
 | `RewindFilesIcon` | Lucide | `FileClock` | Rewind files to a turn's checkpoint. |
 | `HandOffIcon` | Lucide | `ArrowRightLeft` | Hand a conversation off to another provider. |
@@ -180,7 +179,6 @@ keycap's display key or a multiplication sign in a label, is exempted there by n
 | `ExternalLinkIcon` | Lucide | `ExternalLink` | A link that opens outside Wollipog. |
 | `WrenchIcon` | Lucide | `Wrench` | Project setup suggestion, and a machine's Repair Connection… (#2988). |
 | `HeldIcon` | Lucide | `CirclePause` | Child sessions held from starting their next turn: the Held Children campaign notice. |
-| `ExperimentIcon` | Lucide | `FlaskConical` | An experimental feature, on the page a turned-off experiment's route shows, and Settings › Experimental. |
 | `AppearanceIcon` | Lucide | `Palette` | Settings › Appearance: theme, color scheme, density and navigation. |
 | `NotificationsIcon` | Lucide | `Bell` | Settings › Notifications: alerts when a session needs you. |
 | `StorageIcon` | Lucide | `Database` | Settings › Storage: how long archived sessions keep their history. |

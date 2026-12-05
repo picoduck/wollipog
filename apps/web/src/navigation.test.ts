@@ -35,8 +35,6 @@ const routes: Array<[View, string]> = [
   [{ name: "runners", section: "instances" }, "/connections/instances"],
   [{ name: "runners", section: "people" }, "/connections/people"],
   [{ name: "runners", section: "machines", machineId: "runner / ✅" }, `/connections/machines/~${encodeResourceId("runner / ✅")}`],
-  [{ name: "runs" }, "/runs"],
-  [{ name: "pods" }, "/pods"],
   [{ name: "automations" }, "/automations"],
   [{ name: "automations", tab: "outbound" }, "/automations/outbound"],
   [{ name: "automations", editor: { kind: "new" } }, "/automations/new"],
@@ -54,8 +52,6 @@ const routes: Array<[View, string]> = [
   ...["space / unicode ✅ %?#", ".", "..", "foo.txt", "a/../foo.txt", "~already-marked"].map(
     (id): [View, string] => [{ name: "session", id }, `/sessions/~${encodeResourceId(id)}`],
   ),
-  [{ name: "run", id: "run_abc" }, `/runs/~${encodeResourceId("run_abc")}`],
-  [{ name: "pod", id: "pod_abc" }, `/pods/~${encodeResourceId("pod_abc")}`],
 ];
 
 test("Usage opens on Subscriptions, and a link saved from when it had its own path still lands there", () => {
@@ -107,40 +103,11 @@ test("a campaign link preserves its root and opens Campaign Status", () => {
   assert.equal(viewFromPath("/sessions/~!/campaign"), null);
 });
 
-test("a run's phone member is in its URL, so a reload and a shared link keep it (#2975)", () => {
-  const path = `/runs/~${encodeResourceId("run_abc")}`;
-  for (const member of ["s_claude", "member / ✅ &?#"]) {
-    const view: View = { name: "run", id: "run_abc", member };
-    const url = new URL(viewPath(view), "http://localhost");
-    assert.equal(url.pathname, path);
-    assert.deepEqual(viewFromPath(url.pathname, url.search), view);
-  }
-  assert.equal(viewPath({ name: "run", id: "run_abc", member: "s_claude" }), `${path}?member=s_claude`);
-  assert.equal(sameView({ name: "run", id: "run_abc", member: "a" }, { name: "run", id: "run_abc", member: "b" }), false);
-  // A query that is not one member keeps the run open, without a member.
-  for (const query of ["", "?member=", "?member=%20", "?member=a&member=b", "?member=a&tab=b", "?tab=a", `?member=${"x".repeat(5000)}`]) {
-    assert.deepEqual(viewFromPath(path, query), { name: "run", id: "run_abc" }, query);
-  }
-});
-
-test("a pod's phone tab is in its URL, so a reload and a shared link keep it (#2981)", () => {
-  const path = `/pods/~${encodeResourceId("pod_abc")}`;
-  for (const view of [
-    { name: "pod", id: "pod_abc", tab: "huddle" },
-    { name: "pod", id: "pod_abc", member: "s_codex" },
-    { name: "pod", id: "pod_abc", member: "member / ✅ &?#" },
-  ] satisfies View[]) {
-    const url = new URL(viewPath(view), "http://localhost");
-    assert.equal(url.pathname, path);
-    assert.deepEqual(viewFromPath(url.pathname, url.search), view);
-  }
-  assert.equal(viewPath({ name: "pod", id: "pod_abc", tab: "huddle" }), `${path}?tab=huddle`);
-  assert.equal(viewPath({ name: "pod", id: "pod_abc", member: "s_codex" }), `${path}?member=s_codex`);
-  assert.equal(viewPath({ name: "pod", id: "pod_abc" }), path);
-  assert.equal(sameView({ name: "pod", id: "pod_abc", member: "a" }, { name: "pod", id: "pod_abc", tab: "huddle" }), false);
-  // A query that names no tab keeps the pod open on its default tab.
-  for (const query of ["", "?tab=", "?tab=members", "?tab=huddle&member=a", "?member=", "?member=a&member=b", `?member=${"x".repeat(5000)}`]) {
-    assert.deepEqual(viewFromPath(path, query), { name: "pod", id: "pod_abc" }, query);
+test("bookmarked Runs links reach Page Not Found", () => {
+  for (const path of ["/runs", "/runs/", "/runs/~" + encodeResourceId("run_abc")]) {
+    const view = viewFromPath(path, "?member=s_claude");
+    assert.deepEqual(view, { name: "not-found" });
+    assert.equal(viewPath(view!), "/not-found");
   }
 });
 
@@ -200,10 +167,9 @@ test("every destination has one name, in the §4.1 order", () => {
   // the visible renames to Sessions (#499) and Connections.
   assert.deepEqual(GLOBAL_VIEW_ITEMS.map((item) => [item.id, item.name, item.group]), [
     ["inbox", "Sessions", "work"],
+    ["assistants", "Assistants", "work"],
     ["automations", "Automations", "work"],
     ["projects", "Projects", "work"],
-    ["runs", "Multi-Agent Runs", "oversight"],
-    ["pods", "Pods", "oversight"],
     ["runners", "Connections", "oversight"],
     ["skills", "Agent Skills", "oversight"],
     ["archived", "Archived Sessions", "records"],
@@ -216,8 +182,6 @@ test("every destination has one name, in the §4.1 order", () => {
     assert.doesNotMatch(item.name, /runner|inbox/i, item.id);
     assert.equal(item.name, titleCaseLabel(item.name), `${item.name} is Title Case`);
   }
-  assert.equal(destination("pods").name, "Pods");
-  assert.equal(backLabel("runs"), "Back to Multi-Agent Runs");
   assert.equal(backLabel("inbox"), "Back to Sessions");
 });
 
@@ -242,8 +206,7 @@ test("page descriptions use short sentence-case copy in user terms", () => {
       inbox: undefined,
       automations: "Run a prompt on a schedule, from a webhook, or from a chat message.",
       projects: "Group related sessions and choose the folders where they run.",
-      runs: "Give one task to several agents and compare what each one does.",
-      pods: "Agents that share notes and a worktree while they work toward one objective.",
+      assistants: "Ask an assistant to start, watch and steer your sessions.",
       runners: undefined,
       skills: "Write a skill once, then choose which machines and agents get it.",
       archived: "Archived sessions keep their transcripts. Restore one to keep working.",
@@ -264,12 +227,8 @@ test("page descriptions use short sentence-case copy in user terms", () => {
 });
 
 test("an entity page is titled by its entity once it has loaded", () => {
-  assert.equal(viewTitle({ name: "run", id: "run-1" }, "Compare Retry Strategies"), "Compare Retry Strategies");
-  assert.equal(viewTitle({ name: "pod", id: "pod-1" }, "Release Train"), "Release Train");
+  assert.equal(viewTitle({ name: "session", id: "s-1" }, "Inspect Retries"), "Inspect Retries");
   // The generic noun is only the loading fallback.
-  assert.equal(viewTitle({ name: "run", id: "run-1" }), "Multi-Agent Run");
-  assert.equal(viewTitle({ name: "pod", id: "pod-1" }), "Pod");
-  assert.equal(viewTitle({ name: "pod", id: "pod-1" }, ""), "Pod");
   assert.equal(viewTitle({ name: "session", id: "s-1" }), "Session");
   // The Automation editor is titled by what it edits (#2967).
   assert.equal(viewTitle({ name: "automations", editor: { kind: "new" } }), "New Automation");
@@ -393,7 +352,7 @@ test("the composer's refusals, action errors and queued rows never say control p
 test("every surface that names a destination reads the registry's one name", () => {
   // The rail's accessible name and tooltip, its More sheet, the palette, the shortcut reference
   // and the Settings › Navigation rows each render `name`. A second field would let them drift
-  // apart again, which is what put "Multi-Agent" in the rail and "Multi-Agent Runs" in the title.
+  // apart.
   const consumers: ReadonlyArray<[string, RegExp[]]> = [
     ["./components/Rail.tsx", [
       /aria-label=\{item\.name\}\s*aria-describedby=\{attention \? descriptionId : undefined\}\s*aria-keyshortcuts/,
@@ -404,7 +363,6 @@ test("every surface that names a destination reads the registry's one name", () 
     ["./components/CommandPalette.tsx", [/label: item\.name,/]],
     ["./components/SettingsView.tsx", [/const item = destination\(name\);/, /\{item\.name\}/]],
     ["./shortcuts.ts", [/label: item\.name,/]],
-    ["./experiments.ts", [/const multiAgentName = destination\("runs"\)\.name;/, /const podsName = destination\("pods"\)\.name;/]],
   ];
   for (const [path, patterns] of consumers) {
     const text = source(path);
@@ -415,8 +373,6 @@ test("every surface that names a destination reads the registry's one name", () 
   const headers: ReadonlyArray<[string, string]> = [
     ["./components/AutomationsView.tsx", "automations"],
     ["./components/ProjectsView.tsx", "projects"],
-    ["./components/RunsView.tsx", "runs"],
-    ["./components/PodsView.tsx", "pods"],
     ["./components/RunnersView.tsx", "runners"],
     ["./components/SkillsView.tsx", "skills"],
     ["./components/ArchivedSessionsView.tsx", "archived"],
@@ -451,9 +407,6 @@ test("empty states that name a destination read its name", () => {
     ["./components/Board.tsx", /title=\{`No \$\{destination\("inbox"\)\.name\} Yet`\}/],
     ["./components/ArchivedSessionsView.tsx", /`No \$\{destination\("archived"\)\.name\}`/],
     ["./components/ProjectsView.tsx", /title=\{`No \$\{PROJECTS\.name\} Yet`\}/],
-    ["./components/RunsView.tsx", /title=\{`No \$\{runsDestination\.name\} Yet`\}/],
-    ["./components/PodsView.tsx", /title=\{`No \$\{podsDestination\.name\} Yet`\}/],
-    ["./detail-placeholder.ts", /const resource = destination\(list\)\.name;/],
   ];
   for (const [path, pattern] of empties) assert.match(source(path), pattern, path);
 });
@@ -543,7 +496,6 @@ test("view comparison includes resource identity", () => {
     { name: "session", id: "s1", location: { path: "a.ts", line: 1 } },
     { name: "session", id: "s1", location: { path: "a.ts", line: 1 } },
   ), true);
-  assert.equal(sameView({ name: "runs" }, { name: "run", id: "r1" }), false);
 });
 
 test("legacy push fragments migrate only known bounded destinations", () => {
@@ -668,10 +620,10 @@ test("browser history canonicalizes once, preserves state, and never pushes duri
 
   const seen: View[] = [];
   const stop = navigation.listen((view) => seen.push(view));
-  location.pathname = `/pods/~${encodeResourceId("pod_1")}`;
+  location.pathname = `/sessions/~${encodeResourceId("s_2")}`;
   location.search = "";
   for (const listener of listeners) listener();
-  assert.deepEqual(seen, [{ name: "pod", id: "pod_1" }]);
+  assert.deepEqual(seen, [{ name: "session", id: "s_2" }]);
   assert.equal(writes.length, 4, "popstate parsing does not push a new entry");
   stop();
   assert.equal(listeners.size, 0);
@@ -680,7 +632,7 @@ test("browser history canonicalizes once, preserves state, and never pushes duri
 test("Keyboard folds into Behavior: /settings/keyboard replaces itself and lands on Keyboard Shortcuts (#3023)", () => {
   assert.equal(SETTINGS_SECTIONS.some((section) => section.id === ("keyboard" as never)), false);
   assert.deepEqual(SETTINGS_SECTIONS.map((section) => section.title),
-    ["Appearance", "Notifications", "Behavior", "Approvals", "Reviews", "Orchestrator", "Network", "Storage", "Experimental", "About"]);
+    ["Appearance", "Notifications", "Behavior", "Approvals", "Reviews", "Orchestrator", "Assistant", "Network", "Storage", "About"]);
   const view = viewFromPath("/settings/keyboard");
   assert.deepEqual(view, { name: "settings", section: "behavior", focus: { target: "keyboard-shortcuts" } });
   assert.equal(viewPath(view!), "/settings/behavior", "the focus target is not part of the address");
@@ -702,6 +654,24 @@ test("Keyboard folds into Behavior: /settings/keyboard replaces itself and lands
   };
   assert.deepEqual(new BrowserNavigation(target).current(), view);
   assert.deepEqual(writes, [{ kind: "replace", path: "/settings/behavior" }]);
+});
+
+test("Assistant settings, thread settings and Guardrails have stable addresses", () => {
+  const assistant = { name: "settings", section: "assistant" } as const;
+  assert.deepEqual(viewFromPath("/settings/assistant"), assistant);
+  assert.deepEqual(viewFromPath("/settings/behavior/assistant-threads"), assistant);
+  assert.deepEqual(viewFromPath("/settings/network/assistant-connections"), assistant);
+  assert.deepEqual(viewFromPath("/settings/behavior"), { name: "settings", section: "behavior" });
+  assert.deepEqual(viewFromPath("/assistants/new"), { name: "assistants", newThread: true });
+  assert.equal(viewPath({ name: "assistants", newThread: true }), "/assistants/new");
+  for (const view of [
+    { name: "assistants", threadId: "thr_example", limits: true },
+    { name: "assistants", threadId: "thr_example", limits: "spending" },
+    { name: "assistants", threadId: "thr_example", delegation: true },
+    { name: "session", id: "sess_example", guardrails: true },
+  ] as const) {
+    assert.deepEqual(viewFromPath(viewPath(view)), view);
+  }
 });
 
 test("unknown browser routes fall back to the canonical Inbox home", () => {
@@ -730,4 +700,24 @@ test("resource codec is canonical exact UTF-16LE base64url and rejects invalid e
   }
   assert.equal(decodeResourceId(encodeResourceId("\ud800")), "\ud800");
   for (const encoded of ["", "=", "YQ==", "YQ", "IA", "_w", "YWJj."]) assert.equal(decodeResourceId(encoded), null);
+});
+
+ test("campaign section, request and work-item targets survive a shared link", () => {
+  for (const campaignTarget of [{ section: "Waiting for You" }, { workItemId: "cwi/a ✅" }, { requestId: "merge:42" }]) {
+    const view: View = { name: "session", id: "campaign", campaign: true, campaignTarget };
+    const url = new URL(viewPath(view), "https://example.test");
+    assert.deepEqual(viewFromPath(url.pathname, url.search), view);
+  }
+});
+
+test("campaign targets do not depend on URLSearchParams.size", () => {
+  const descriptor = Object.getOwnPropertyDescriptor(URLSearchParams.prototype, "size")!;
+  Object.defineProperty(URLSearchParams.prototype, "size", { configurable: true, get: () => undefined });
+  try {
+    const view: View = { name: "session", id: "campaign", campaign: true, campaignTarget: { workItemId: "work-42" } };
+    const url = new URL(viewPath(view), "https://example.test");
+    assert.deepEqual(viewFromPath(url.pathname, url.search), view);
+  } finally {
+    Object.defineProperty(URLSearchParams.prototype, "size", descriptor);
+  }
 });

@@ -1,4 +1,5 @@
-import React, { useId, useState } from "react";
+import { CampaignSection } from "./CampaignSections.js";
+import React, { useState } from "react";
 import type { CampaignBudgetView } from "@wollipog/protocol";
 import { useApi } from "../api-context.js";
 import { followUpLimitText } from "../follow-up-limit.js";
@@ -27,7 +28,6 @@ export function CampaignFollowUpLimit({ campaignId, budget, policyRevision, canE
   onOpenRequest: (requestKey: string) => void;
 }) {
   const api = useApi();
-  const headingId = useId();
   const limit = budget.authority.acceptedFollowUps;
   const approvals = budget.followUpApprovals ?? { pending: [], approved: 0 };
   const [editing, setEditing] = useState(false);
@@ -61,8 +61,7 @@ export function CampaignFollowUpLimit({ campaignId, budget, policyRevision, canE
     }
   };
 
-  return <section className="campaign-detail-section" aria-labelledby={headingId}>
-    <h3 id={headingId} className="section-title">Follow-Ups</h3>
+  return <CampaignSection title="Follow-Ups" count={approvals.pending.length} className="campaign-detail-section">
     <dl className="facts">
       <div>
         <dt>Follow-Up Limit</dt>
@@ -101,12 +100,13 @@ export function CampaignFollowUpLimit({ campaignId, budget, policyRevision, canE
         helper="The Orchestrator starts every follow-up it accepts without asking."
         onChange={(checked) => setNoLimit(checked)} />
       <p>Past the limit, each follow-up waits for your approval. Lowering it keeps follow-ups already accepted.
-        Saving re-authorizes Full Control. Any request or approval the Orchestrator hasn't used yet is withdrawn, and it asks again.</p>
+        Saving re-authorizes Full Control. Raising the limit keeps exact approved follow-up admissions that still fit.
+        Other unused requests and approvals are withdrawn, and the Orchestrator asks again.</p>
       {error && <Notice tone="danger" role="alert" title="Couldn't Change the Follow-Up Limit">{error}</Notice>}
       <div>
         <BusyButton className="btn sm" busy={busy} progress="Saving limit…" onClick={() => void save()}>Save Limit</BusyButton>{" "}
         <button className="btn ghost sm" type="button" disabled={busy} onClick={() => setEditing(false)}>Cancel</button>
       </div>
     </fieldset> : <div><button className="btn sm" type="button" onClick={startEditing}>Change Limit</button></div>)}
-  </section>;
+  </CampaignSection>;
 }

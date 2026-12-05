@@ -5,6 +5,9 @@ import {
   type SourceLocation,
 } from "@wollipog/protocol";
 
+/** Client-side destinations within Campaign Status; they grant no action authority. */
+export interface CampaignTarget { section?: string; workItemId?: string; requestId?: string }
+
 /** `activationId` is ephemeral and deliberately omitted from viewPath: repeated activation of the
  * same stable deep link must re-focus its exact request without creating duplicate browser history. */
 export type AttentionTarget = { eventEpoch: number; requestId?: string; activationId?: number };
@@ -17,23 +20,25 @@ export type View =
   | { name: "inbox"; split?: SessionsTab }
   | { name: "board"; split?: SessionsTab }
   | { name: "runners"; section?: ConnectionSection; machineId?: string; accounts?: MachineAccountsIntent }
-  | { name: "runs" }
-  | { name: "pods" }
   | { name: "automations"; editor?: AutomationEditorRoute; tab?: AutomationsTab }
   | { name: "automation"; id: string }
+  /** The Assistants section (#4664): the Wollipog Assistant's threads, and one open thread. */
+  | { name: "assistants"; threadId?: string; limits?: true | "spending"; delegation?: true; newThread?: true }
   | { name: "skills"; id?: string; pane?: SkillsPane }
   | { name: "usage"; tab?: UsageTab }
   /** Archive visit intents are memory-only; viewPath deliberately serializes neither field. */
   | { name: "archived"; archiveSearch?: string; browseVisit?: { restore: boolean; activationId: number } }
   | { name: "projects"; id?: string; pane?: ProjectsPane }
-  | { name: "session"; id: string; location?: SourceLocation; attention?: AttentionTarget; artifacts?: ArtifactsTarget; campaign?: true }
-  /** `member`: the comparison member a phone shows (#2975); wider layouts show every member. */
-  | { name: "run"; id: string; member?: string }
-  | { name: "settings"; section?: SettingsSection; policyId?: string; focus?: SettingsFocus }
-  /** The tab a phone shows (#2981): the Huddle (`tab: "huddle"`, also the default) or one
-   * `member`; wider layouts show the huddle beside every member. */
-  | { name: "pod"; id: string; tab?: "huddle"; member?: string };
+  | { name: "session"; id: string; location?: SourceLocation; attention?: AttentionTarget; artifacts?: ArtifactsTarget; campaign?: true; campaignTarget?: CampaignTarget; guardrails?: true }
+  | { name: "settings"; section?: SettingsSection; policyId?: string; focus?: SettingsFocus; assistantConnections?: AssistantConnectionsRoute }
+  | { name: "not-found" };
 
+export type AssistantConnectionsRoute = { kind: "list" } | { kind: "new" } | { kind: "detail"; id: string };
+const ASSISTANT_CONNECTIONS_PATH = "/settings/assistant/connections";
+
+export function assistantConnectionsView(route: AssistantConnectionsRoute = { kind: "list" }): View {
+  return { name: "settings", section: "assistant", assistantConnections: route };
+}
 /**
  * Settings sections, as ROUTES rather than dialog tabs.
  *
@@ -42,7 +47,7 @@ export type View =
  * section is deep-linkable, which is what makes "see Settings → Appearance" a thing you can send
  * someone.
  */
-export type SettingsSection = "appearance" | "notifications" | "behavior" | "approvals" | "reviews" | "orchestrator" | "network" | "storage" | "experimental" | "about";
+export type SettingsSection = "appearance" | "notifications" | "behavior" | "approvals" | "reviews" | "orchestrator" | "assistant" | "network" | "storage" | "about";
 
 /**
  * A control a redirect lands on, so an old link arrives where its setting went (#3023):
@@ -68,6 +73,8 @@ const ROUTE_ALIASES: Readonly<Record<string, View>> = {
   "/settings/session-naming": { name: "settings", section: "behavior" },
   // Keyboard folded into Behavior › Input (#3023): the old section's address lands on its one row.
   "/settings/keyboard": { name: "settings", section: "behavior", focus: { target: "keyboard-shortcuts" } },
+  "/settings/behavior/assistant-threads": { name: "settings", section: "assistant" },
+  "/settings/network/assistant-connections": { name: "settings", section: "assistant" },
   // Subscriptions had its own path while API Usage opened first.
   "/usage/subscriptions": { name: "usage" },
 };
@@ -97,12 +104,6 @@ export interface SettingsSectionEntry {
   scope?: SettingsScope;
 }
 
-/**
- * What turning an experiment off does. Experimental's panel head says it, and so does its group on a
- * phone, where the head's description is hidden (#3139).
- */
-export const EXPERIMENT_OFF_EFFECT = "Turning one off hides it from navigation and search.";
-
 /** The Settings page header's one line (§4.2), hidden on phones as every page description is. */
 export const SETTINGS_DESCRIPTION = "Preferences for this device and your account.";
 
@@ -121,20 +122,19 @@ export const SETTINGS_SECTIONS: ReadonlyArray<SettingsSectionEntry> = [
   // No scope: the panel names where its defaults come from instead, "Your Defaults" or "Wollipog
   // Defaults", once it has loaded them (#3026).
   { id: "orchestrator", title: "Orchestrator", description: "Defaults for sessions that run others." },
+  {
+    id: "assistant",
+    title: "Assistant",
+    description: "Thread defaults and connections.",
+    panelDescription: "How new threads start, what they may decide for you, and which outside assistants can reach this server.",
+  },
   { id: "network", title: "Network", description: "Reach this machine from other devices." },
   {
     id: "storage",
     title: "Storage",
-    description: "Session and workflow history.",
-    panelDescription: "How long archived sessions and completed workflows keep their full history in this control plane. Capable machines also trim archived session logs.",
+    description: "Archived session history.",
+    panelDescription: "How long archived sessions keep their full history in this control plane. Capable machines also trim archived session logs.",
     scope: "Your Organization",
-  },
-  {
-    id: "experimental",
-    title: "Experimental",
-    description: "Features that are still being tested.",
-    panelDescription: `Early features. ${EXPERIMENT_OFF_EFFECT}`,
-    scope: "This Device",
   },
   { id: "about", title: "About", description: "Versions and updates." },
 ];
@@ -190,7 +190,7 @@ export type SkillsPane = "orphans" | "overview";
  */
 export type ProjectsPane = "overview";
 
-export type GlobalViewName = Extract<View["name"], "inbox" | "projects" | "runs" | "pods" | "automations" | "usage" | "runners" | "archived" | "skills">;
+export type GlobalViewName = Extract<View["name"], "inbox" | "assistants" | "projects" | "automations" | "usage" | "runners" | "archived" | "skills">;
 
 export type DestinationGroup = "work" | "oversight" | "records";
 
@@ -222,6 +222,14 @@ export interface GlobalViewItem {
  * as it was saved (rail-preferences.ts). */
 export const GLOBAL_VIEW_ITEMS: ReadonlyArray<GlobalViewItem> = [
   { id: "inbox", name: "Sessions", group: "work" },
+  // Right after Sessions (#4690): an assistant is a primary way to start, watch and steer
+  // sessions, so it takes digit 2 and every later destination moves down one.
+  {
+    id: "assistants",
+    name: "Assistants",
+    description: "Ask an assistant to start, watch and steer your sessions.",
+    group: "work",
+  },
   {
     id: "automations",
     name: "Automations",
@@ -233,18 +241,6 @@ export const GLOBAL_VIEW_ITEMS: ReadonlyArray<GlobalViewItem> = [
     name: "Projects",
     description: "Group related sessions and choose the folders where they run.",
     group: "work",
-  },
-  {
-    id: "runs",
-    name: "Multi-Agent Runs",
-    description: "Give one task to several agents and compare what each one does.",
-    group: "oversight",
-  },
-  {
-    id: "pods",
-    name: "Pods",
-    description: "Agents that share notes and a worktree while they work toward one objective.",
-    group: "oversight",
   },
   { id: "runners", name: "Connections", group: "oversight" },
   {
@@ -275,9 +271,8 @@ export function backLabel(id: GlobalViewName): string {
 /** What an entity page is called until its entity has loaded. */
 export const ENTITY_FALLBACK_TITLES = {
   session: "Session",
-  run: "Multi-Agent Run",
-  pod: "Pod",
   automation: "Automation",
+  thread: "Thread",
 } as const;
 
 /**
@@ -288,7 +283,7 @@ export const ENTITY_FALLBACK_TITLES = {
  * one of its six routes. With no default branch, the next view that is added fails to compile
  * until it has a title.
  *
- * An entity page is titled by its entity: pass the loaded session's, run's or pod's own title.
+ * An entity page is titled by its entity: pass the loaded entity's own title.
  * The generic noun is only the fallback while it loads.
  */
 export function viewTitle(view: View, entityTitle?: string | null): string {
@@ -301,10 +296,14 @@ export function viewTitle(view: View, entityTitle?: string | null): string {
       if (view.editor?.kind === "new") return "New Automation";
       if (view.editor?.kind === "edit") return entityTitle ? `Edit ${entityTitle}` : "Edit Automation";
       return destination(view.name).name;
+    case "assistants":
+      // An open thread is titled by the thread; the list by its destination.
+      if (view.newThread) return "New Thread";
+      return view.threadId !== undefined
+        ? entityTitle || ENTITY_FALLBACK_TITLES.thread
+        : destination(view.name).name;
     case "inbox":
     case "projects":
-    case "runs":
-    case "pods":
     case "usage":
     case "runners":
     case "archived":
@@ -313,12 +312,14 @@ export function viewTitle(view: View, entityTitle?: string | null): string {
       // apart.
       return destination(view.name).name;
     case "session":
-    case "run":
-    case "pod":
     case "automation":
       return entityTitle || ENTITY_FALLBACK_TITLES[view.name];
     // The section is the <h2> inside the page; repeating it here would say it twice.
-    case "settings": return "Settings";
+    case "settings":
+      if (view.assistantConnections?.kind === "detail") return "Assistant Connection";
+      if (view.assistantConnections?.kind === "new") return "New Connection";
+      return view.assistantConnections ? "Assistant Connections" : "Settings";
+    case "not-found": return "Page Not Found";
   }
   // No default branch: this line stops compiling when a view is added without a title.
   const unhandled: never = view;
@@ -328,31 +329,29 @@ export function viewTitle(view: View, entityTitle?: string | null): string {
 /**
  * The one-line description under a route's page title (§4.2), or undefined for a route that draws
  * none. A destination's list page reads it from the registry, and Settings, which is not in it,
- * from its own line; an entity page and the Automations editor draw a bar instead. The turned-off
- * and crashed states redraw the header with it, so the header keeps its height and nothing moves
- * when the route recovers (docs/design-system.md §12.4).
+ * from its own line; an entity page and the Automations editor draw a bar instead. A crashed route uses the same header and description to preserve its height
+ * during recovery (docs/design-system.md §12.4).
  */
 export function viewDescription(view: View): string | undefined {
   switch (view.name) {
     case "automations":
       return view.editor ? undefined : destination(view.name).description;
+    case "assistants":
+      return view.threadId !== undefined ? undefined : destination(view.name).description;
     case "board":
       return destination("inbox").description;
     case "inbox":
     case "projects":
-    case "runs":
-    case "pods":
     case "usage":
     case "runners":
     case "archived":
     case "skills":
       return destination(view.name).description;
     case "settings":
-      return SETTINGS_DESCRIPTION;
+      return view.assistantConnections ? undefined : SETTINGS_DESCRIPTION;
     case "session":
-    case "run":
-    case "pod":
     case "automation":
+    case "not-found":
       return undefined;
   }
   // No default branch: this line stops compiling when a view is added without a decision here.
@@ -372,11 +371,14 @@ export function viewPageWidth(view: View): "wide" | "full" | "fill" | null {
       return "wide";
     case "inbox":
     case "board":
+    // The threads beside the open thread, whose transcript fills the column like a session's (§6).
+    case "assistants":
       return "fill";
     case "projects":
     case "skills":
-    case "settings":
       return "full";
+    case "settings":
+      return view.assistantConnections ? null : "full";
     // Machines is a master-detail; the other Connections tabs are list pages.
     case "runners":
       return (view.section ?? "machines") === "machines" ? "fill" : null;
@@ -403,7 +405,7 @@ export function viewHasHeaderTabs(view: View, layout: { phone: boolean; compact:
     case "runners":
       return !(layout.phone && (view.section ?? "machines") === "machines" && view.machineId !== undefined);
     case "settings":
-      return layout.compact;
+      return !view.assistantConnections && layout.compact;
     default:
       return false;
   }
@@ -415,9 +417,10 @@ export function viewHasHeaderTabs(view: View, layout: { phone: boolean; compact:
  * names a type rather than the thing on screen.
  */
 export function viewSubjectName(view: View): string {
-  if (view.name === "session" || view.name === "run" || view.name === "pod" || view.name === "automation") {
+  if (view.name === "session" || view.name === "automation") {
     return `This ${viewTitle(view)}`;
   }
+  if (view.name === "assistants" && view.threadId !== undefined) return `This ${ENTITY_FALLBACK_TITLES.thread}`;
   return viewTitle(view);
 }
 
@@ -524,6 +527,15 @@ function sourceLocationSearch(location: SourceLocation): string {
   return search ? `?${search}` : "";
 }
 
+function campaignTargetSearch(target: CampaignTarget | undefined): string {
+  const params = new URLSearchParams();
+  for (const key of ["section", "workItemId", "requestId"] as const) {
+    if (target?.[key]) params.set(key, target[key]);
+  }
+  const search = params.toString();
+  return search ? `?${search}` : "";
+}
+
 export function viewPath(view: View): string {
   switch (view.name) {
     case "inbox": return `/${sessionsTabSearch(view.split)}`;
@@ -532,12 +544,13 @@ export function viewPath(view: View): string {
     case "runners": return view.machineId !== undefined
       ? `/connections/machines/~${encodeResourceId(view.machineId)}`
       : `/connections/${view.section ?? "machines"}`;
-    case "runs": return "/runs";
-    case "pods": return "/pods";
+    case "not-found": return "/not-found";
     case "automations": return view.editor?.kind === "new" ? "/automations/new"
       : view.editor?.kind === "edit" ? `/automations/~${encodeResourceId(view.editor.automationId)}/edit`
         : view.tab === "outbound" ? "/automations/outbound" : "/automations";
     case "automation": return `/automations/~${encodeResourceId(view.id)}`;
+    case "assistants": return view.newThread ? "/assistants/new" : view.threadId !== undefined
+      ? `/assistants/~${encodeResourceId(view.threadId)}${view.delegation ? "/delegation" : view.limits === "spending" ? "/settings/spending" : view.limits ? "/settings" : ""}` : "/assistants";
     case "skills": return view.id ? `/skills/~${encodeResourceId(view.id)}` : view.pane ? `/skills/${view.pane}` : "/skills";
     case "usage": return view.tab === "api" ? "/usage/api" : "/usage";
     case "archived": return "/archived";
@@ -545,17 +558,23 @@ export function viewPath(view: View): string {
     case "session": return view.location
       ? `/sessions/~${encodeResourceId(view.id)}/files/~${encodeOpaque(view.location.path)}${sourceLocationSearch(view.location)}`
       : view.campaign
-      ? `/sessions/~${encodeResourceId(view.id)}/campaign`
+      ? `/sessions/~${encodeResourceId(view.id)}/campaign${campaignTargetSearch(view.campaignTarget)}`
       : view.artifacts
       ? `/sessions/~${encodeResourceId(view.id)}/artifacts${view.artifacts.artifactId === undefined ? "" : `/~${encodeResourceId(view.artifacts.artifactId)}`}`
       : view.attention
       ? `/sessions/~${encodeResourceId(view.id)}/attention${view.attention.requestId === undefined ? "" : `/~${encodeOpaque(view.attention.requestId)}`}?epoch=${view.attention.eventEpoch}`
+      : view.guardrails
+      ? `/sessions/~${encodeResourceId(view.id)}/guardrails`
       : `/sessions/~${encodeResourceId(view.id)}`;
-    case "run": return `/runs/~${encodeResourceId(view.id)}${runMemberSearch(view.member)}`;
-    case "settings": return view.section === "approvals" && view.policyId !== undefined
-      ? `/settings/approvals/~${encodeResourceId(view.policyId)}`
-      : view.section ? `/settings/${view.section}` : "/settings";
-    case "pod": return `/pods/~${encodeResourceId(view.id)}${podTabSearch(view)}`;
+    case "settings": {
+      const route = view.assistantConnections;
+      if (route?.kind === "detail") return `${ASSISTANT_CONNECTIONS_PATH}/~${encodeResourceId(route.id)}`;
+      if (route?.kind === "new") return `${ASSISTANT_CONNECTIONS_PATH}/new`;
+      if (route) return ASSISTANT_CONNECTIONS_PATH;
+      return view.section === "approvals" && view.policyId !== undefined
+        ? `/settings/approvals/~${encodeResourceId(view.policyId)}`
+        : view.section ? `/settings/${view.section}` : "/settings";
+    }
   }
 }
 
@@ -582,57 +601,13 @@ function locationFromSearch(path: string, search: string): SourceLocation | null
   });
 }
 
-const RUN_MEMBER_PARAM = "member";
-
-function runMemberSearch(member: string | undefined): string {
-  return member === undefined ? "" : `?${new URLSearchParams({ [RUN_MEMBER_PARAM]: member }).toString()}`;
-}
-
-/** The member a run URL names: undefined when it names none or its query is not a member. */
-function runMemberFromSearch(search: string): string | undefined {
-  const params = new URLSearchParams(search.startsWith("?") ? search.slice(1) : search);
-  const keys = [...params.keys()];
-  if (keys.length !== 1 || keys[0] !== RUN_MEMBER_PARAM) return undefined;
-  const member = params.get(RUN_MEMBER_PARAM) ?? "";
-  return !member.trim() || member.length > MAX_RESOURCE_ID_LENGTH ? undefined : member;
-}
-
-const POD_TAB_PARAM = "tab";
-const POD_TAB_HUDDLE = "huddle";
-
-function podTabSearch(view: { tab?: "huddle"; member?: string }): string {
-  if (view.member !== undefined) return runMemberSearch(view.member);
-  return view.tab === POD_TAB_HUDDLE ? `?${new URLSearchParams({ [POD_TAB_PARAM]: POD_TAB_HUDDLE }).toString()}` : "";
-}
-
-/** The tab a pod URL names: the Huddle, one member, or neither when its query is anything else. */
-function podTabFromSearch(search: string): { tab: "huddle" } | { member: string } | Record<string, never> {
-  const member = runMemberFromSearch(search);
-  if (member !== undefined) return { member };
-  const params = new URLSearchParams(search.startsWith("?") ? search.slice(1) : search);
-  const keys = [...params.keys()];
-  return keys.length === 1 && keys[0] === POD_TAB_PARAM && params.get(POD_TAB_PARAM) === POD_TAB_HUDDLE
-    ? { tab: POD_TAB_HUDDLE }
-    : {};
-}
-
-function resourceView(kind: "sessions" | "runs" | "pods", encodedId: string, search: string): View | null {
-  const id = decodeResourceId(encodedId);
-  if (id === null) return null;
-  if (kind === "sessions") return { name: "session", id };
-  if (kind === "runs") {
-    // A query that is not a member keeps the run open rather than failing the route.
-    const member = runMemberFromSearch(search);
-    return member === undefined ? { name: "run", id } : { name: "run", id, member };
-  }
-  // As for a run, a query that names no tab keeps the pod open on its default tab.
-  return { name: "pod", id, ...podTabFromSearch(search) };
-}
-
 /** Parse only the dashboard's explicit route vocabulary. Unknown and malformed paths are not
  * treated as view ids, which keeps typos and encoded slashes from selecting surprising state. */
 export function viewFromPath(pathname: string, search = ""): View | null {
   const path = pathname.length > 1 ? (pathname.replace(/\/+$/, "") || "/") : pathname;
+  // Retired bookmarks show the missing-page state.
+  if (path === "/not-found" || path === "/pods" || path.startsWith("/pods/") ||
+      path === "/runs" || path.startsWith("/runs/")) return { name: "not-found" };
   if (path === "/" || path.toLowerCase() === "/index.html" || path === "/inbox") return sessionsView("inbox", search);
   if (path === "/board") return sessionsView("board", search);
   // /runners was the canonical route before the user-facing Connections rename. Keep existing
@@ -647,8 +622,6 @@ export function viewFromPath(pathname: string, search = ""): View | null {
     const machineId = decodeResourceId(machineMatch[1]!);
     return machineId === null ? null : { name: "runners", section: "machines", machineId };
   }
-  if (path === "/runs") return { name: "runs" };
-  if (path === "/pods") return { name: "pods" };
   if (path === "/automations") return { name: "automations" };
   if (path === "/automations/new") return { name: "automations", editor: { kind: "new" } };
   if (path === "/automations/outbound") return { name: "automations", tab: "outbound" };
@@ -661,6 +634,17 @@ export function viewFromPath(pathname: string, search = ""): View | null {
   if (automationMatch) {
     const id = decodeResourceId(automationMatch[1]!);
     return id === null ? null : { name: "automation", id };
+  }
+  if (path === "/assistants") return { name: "assistants" };
+  if (path === "/assistants/new") return { name: "assistants", newThread: true };
+  const threadMatch = /^\/assistants\/~([^/]+)(?:\/(settings(?:\/spending)?|delegation))?$/.exec(path);
+  if (threadMatch) {
+    const threadId = decodeResourceId(threadMatch[1]!);
+    if (threadId === null) return null;
+    if (threadMatch[2] === "delegation") return { name: "assistants", threadId, delegation: true };
+    if (threadMatch[2] === "settings/spending") return { name: "assistants", threadId, limits: "spending" };
+    if (threadMatch[2] === "settings") return { name: "assistants", threadId, limits: true };
+    return { name: "assistants", threadId };
   }
   if (path === "/skills") return { name: "skills" };
   const skillsPaneMatch = /^\/skills\/(orphans|overview)$/.exec(path);
@@ -677,8 +661,15 @@ export function viewFromPath(pathname: string, search = ""): View | null {
   if (path === "/settings") return { name: "settings" };
   // Keep old bookmarks useful: a copy, so a caller that annotates the view cannot change the table.
   if (isRouteAlias(path)) return structuredClone(ROUTE_ALIASES[path]!);
-  const settingsMatch = /^\/settings\/(appearance|notifications|behavior|approvals|reviews|orchestrator|network|storage|experimental|about)$/.exec(path);
-  if (settingsMatch) return { name: "settings", section: settingsMatch[1] as SettingsSection };
+  if (path === ASSISTANT_CONNECTIONS_PATH) return assistantConnectionsView();
+  if (path === `${ASSISTANT_CONNECTIONS_PATH}/new`) return assistantConnectionsView({ kind: "new" });
+  const assistantConnectionMatch = /^\/settings\/assistant\/connections\/~([^/]+)$/.exec(path);
+  if (assistantConnectionMatch) {
+    const id = decodeResourceId(assistantConnectionMatch[1]!);
+    return id === null ? null : assistantConnectionsView({ kind: "detail", id });
+  }
+  const settingsSection = SETTINGS_SECTIONS.find(({ id }) => path === `/settings/${id}`);
+  if (settingsSection) return { name: "settings", section: settingsSection.id };
   const approvalsPolicyMatch = /^\/settings\/approvals\/~([^/]+)$/.exec(path);
   if (approvalsPolicyMatch) {
     const policyId = decodeResourceId(approvalsPolicyMatch[1]!);
@@ -690,6 +681,11 @@ export function viewFromPath(pathname: string, search = ""): View | null {
   if (projectMatch) {
     const id = decodeResourceId(projectMatch[1]!);
     return id === null ? null : { name: "projects", id };
+  }
+  const guardrailsMatch = /^\/sessions\/~([^/]+)\/guardrails$/.exec(path);
+  if (guardrailsMatch) {
+    const id = decodeResourceId(guardrailsMatch[1]!);
+    return id === null ? null : { name: "session", id, guardrails: true };
   }
   const attentionMatch = /^\/sessions\/~([^/]+)\/attention(?:\/~([^/]+))?$/.exec(path);
   if (attentionMatch) {
@@ -704,7 +700,17 @@ export function viewFromPath(pathname: string, search = ""): View | null {
   const campaignMatch = /^\/sessions\/~([^/]+)\/campaign$/.exec(path);
   if (campaignMatch) {
     const id = decodeResourceId(campaignMatch[1]!);
-    return id === null || (search !== "" && search !== "?") ? null : { name: "session", id, campaign: true };
+    if (id === null) return null;
+    const params = new URLSearchParams(search);
+    if ([...params.keys()].some(key => !["section", "workItemId", "requestId"].includes(key))) return null;
+    const target: CampaignTarget = {};
+    for (const key of ["section", "workItemId", "requestId"] as const) {
+      if (params.has(key)) {
+        if (!params.get(key) || params.getAll(key).length !== 1) return null;
+        target[key] = params.get(key)!;
+      }
+    }
+    return { name: "session", id, campaign: true, ...(Object.keys(target).length ? { campaignTarget: target } : {}) };
   }
   const artifactsMatch = /^\/sessions\/~([^/]+)\/artifacts(?:\/~([^/]+))?$/.exec(path);
   if (artifactsMatch) {
@@ -722,8 +728,9 @@ export function viewFromPath(pathname: string, search = ""): View | null {
     const location = locationFromSearch(sourcePath, search);
     return location ? { name: "session", id, location } : null;
   }
-  const match = /^\/(sessions|runs|pods)\/~([^/]+)$/.exec(path);
-  return match ? resourceView(match[1] as "sessions" | "runs" | "pods", match[2]!, search) : null;
+  const match = /^\/sessions\/~([^/]+)$/.exec(path);
+  const id = match ? decodeResourceId(match[1]!) : null;
+  return id === null ? null : { name: "session", id };
 }
 
 /** Compatibility bridge for notification links created by older service workers. */

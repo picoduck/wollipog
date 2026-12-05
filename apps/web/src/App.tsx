@@ -1,5 +1,4 @@
 import { RemoteAccessProvider } from "./remote-access-context.js";
-import { ExperimentGate } from "./components/ExperimentGate.js";
 import {
   lazy,
   Suspense,
@@ -91,19 +90,19 @@ import { useInstanceScope } from "./instance-scope.js";
 import { sessionsDestination } from "./sessions-view-mode.js";
 import { railViewForDigit, visibleRailViews } from "./rail-preferences.js";
 import { machineAttention } from "./rail-attention.js";
+import { useAssistantAttention } from "./use-assistant-attention.js";
 import { useRailPreferences } from "./use-rail-preferences.js";
 import { useSessionsViewModeMemory } from "./use-sessions-view-mode-memory.js";
 import { recordRecentSession } from "./recent-sessions.js";
 import { handleSettingsNavigationKey } from "./settings-navigation.js";
 import { InstanceSelector } from "./components/InstanceSelector.js";
 import { RemoteInstanceBanner } from "./components/RemoteInstanceBanner.js";
-import { AppBarSearchProvider } from "./components/PageHeader.js";
+import { AppBarSearchProvider, PageHeader } from "./components/PageHeader.js";
 import { Rail } from "./components/Rail.js";
 import { InstanceRecoveryShell } from "./components/InstanceRecoveryShell.js";
 import { useNewSessionShortcut } from "./useNewSessionShortcut.js";
 import { useSessionsViewToggleKey } from "./useSessionsViewToggleKey.js";
 import { PROTOCOL_VERSION } from "@wollipog/protocol";
-import { useExperiments } from "./use-experiments.js";
 import {
   isTauriRuntime,
   readTailnetAccess,
@@ -118,14 +117,9 @@ import { State } from "./components/State.js";
 
 const ApprovalsPanel = lazy(() => import("./components/ApprovalsPanel.js").then((module) => ({ default: module.ApprovalsPanel })));
 const RunnersView = lazy(() => import("./components/RunnersView.js").then((module) => ({ default: module.RunnersView })));
-const RunsView = lazy(() => import("./components/RunsView.js").then((module) => ({ default: module.RunsView })));
-const RunDetail = lazy(() => import("./components/RunsView.js").then((module) => ({ default: module.RunDetail })));
 const ArchivedSessionsView = lazy(() => import("./components/ArchivedSessionsView.js").then((module) => ({ default: module.ArchivedSessionsView })));
 const NewSessionDialog = lazy(() => import("./components/NewSessionDialog.js").then((module) => ({ default: module.NewSessionDialog })));
-const NewRunDialog = lazy(() => import("./components/NewRunDialog.js").then((module) => ({ default: module.NewRunDialog })));
-const NewPodDialog = lazy(() => import("./components/NewPodDialog.js").then((module) => ({ default: module.NewPodDialog })));
-const PodDetail = lazy(() => import("./components/PodsView.js").then((module) => ({ default: module.PodDetail })));
-const PodsView = lazy(() => import("./components/PodsView.js").then((module) => ({ default: module.PodsView })));
+const AssistantsView = lazy(() => import("./components/AssistantsView.js").then((module) => ({ default: module.AssistantsView })));
 const AutomationsView = lazy(() => import("./components/AutomationsView.js").then((module) => ({ default: module.AutomationsView })));
 const AutomationDetail = lazy(() => import("./components/AutomationDetail.js").then((module) => ({ default: module.AutomationDetail })));
 const AutomationEditor = lazy(() => import("./components/AutomationEditor.js").then((module) => ({ default: module.AutomationEditor })));
@@ -142,14 +136,15 @@ const AboutPanel = lazy(() => import("./components/SettingsView.js").then((modul
 const AppearancePanel = lazy(() => import("./components/SettingsView.js").then((module) => ({ default: module.AppearancePanel })));
 const NavigationRailPanel = lazy(() => import("./components/SettingsView.js").then((module) => ({ default: module.NavigationRailPanel })));
 const BehaviorPanel = lazy(() => import("./components/SettingsView.js").then((module) => ({ default: module.BehaviorPanel })));
+const AssistantThreadDefaultsPanel = lazy(() => import("./components/AssistantThreadDefaultsPanel.js").then((module) => ({ default: module.AssistantThreadDefaultsPanel })));
+const AssistantConnectionsGroup = lazy(() => import("./components/AssistantConnectionsGroup.js").then((module) => ({ default: module.AssistantConnectionsGroup })));
+const AssistantConnectionsPages = lazy(() => import("./components/AssistantConnectionsPages.js").then((module) => ({ default: module.AssistantConnectionsPages })));
+const AssistantDelegationPanel = lazy(() => import("./components/AssistantDelegationPanel.js").then((module) => ({ default: module.AssistantDelegationPanel })));
 const AgentDefaultsPanel = lazy(() => import("./components/AgentDefaultsPanel.js").then((module) => ({ default: module.AgentDefaultsPanel })));
-const ExperimentalPanel = lazy(() => import("./components/SettingsView.js").then((module) => ({ default: module.ExperimentalPanel })));
 const NetworkPanel = lazy(() => import("./components/SettingsView.js").then((module) => ({ default: module.NetworkPanel })));
 const NotificationsPanel = lazy(() => import("./components/SettingsView.js").then((module) => ({ default: module.NotificationsPanel })));
 const SettingsView = lazy(() => import("./components/SettingsView.js").then((module) => ({ default: module.SettingsView })));
 const SessionTitlesPanel = lazy(() => import("./components/SessionTitlesPanel.js").then((module) => ({ default: module.SessionTitlesPanel })));
-const WorkflowEventRetentionPanel = lazy(() => import("./components/WorkflowEventRetentionPanel.js")
-  .then((module) => ({ default: module.WorkflowEventRetentionPanel })));
 const ArchivedHistoryRetentionPanel = lazy(() => import("./components/ArchivedHistoryRetentionPanel.js")
   .then((module) => ({ default: module.ArchivedHistoryRetentionPanel })));
 
@@ -269,14 +264,10 @@ export function Shell() {
   const theme = useTheme();
   const { navigate, reconnectNow } = useStoreActions();
   const view = useStoreSelector((s) => s.view);
-  // A loaded run or pod titles its page by name; the generic noun is only the loading fallback. An
-  // automation is not in the store: its page and its editor report its name (#2968).
-  const storeEntityTitle = useStoreSelector((s) =>
-    s.view.name === "run" ? s.runs.get(s.view.id)?.title
-      : s.view.name === "pod" ? s.pods.get(s.view.id)?.title
-        : undefined);
   const [reportedEntityTitle, reportEntityTitle] = useEntityTitleState();
-  const entityTitle = storeEntityTitle ?? reportedTitleFor(reportedEntityTitle, view);
+  const entityTitle = reportedTitleFor(reportedEntityTitle, view);
+  // The thread reports its title after loading, so its shortcuts are described on the thread only.
+  const assistantThreadOpen = view.name === "assistants" && view.threadId !== undefined && entityTitle !== undefined;
   const viewRef = useRef(view);
   viewRef.current = view;
   const settingsReturnView = useStoreSelector((s) => s.settingsReturnView);
@@ -310,8 +301,6 @@ export function Shell() {
   // The shell shows no live counter or preview, so a streaming-only upsert does not render it (#2763).
   const sessions = useStoreSelector((s) => s.sessions, sessionsEqualIgnoringStreaming);
   const reminders = useStoreSelector((s) => s.reminders);
-  const experiments = useExperiments();
-  const openExperimentalSettings = () => navigate({ name: "settings", section: "experimental" });
   const activeSession = view.name === "session" ? sessions.get(view.id) : undefined;
   // The phone top bar titles a session that is not loaded with its page's placeholder (#2202).
   const routedSessionLookup = useRoutedSessionLookup(view.name === "session" ? view.id : "");
@@ -322,7 +311,7 @@ export function Shell() {
   const filesSupported = runnerSupportsProtocol(activeRunnerProtocol, "sessionFiles");
   const conversationSteeringSupported = runnerSupportsProtocol(activeRunnerProtocol, "conversationSteering");
   const turnInterruptionSupported = runnerSupportsProtocol(activeRunnerProtocol, "turnInterruptionAck");
-  const [dialog, setDialog] = useState<null | { kind: "session"; preset?: NewSessionPreset } | { kind: "run" } | { kind: "pod" }>(null);
+  const [dialog, setDialog] = useState<null | { kind: "session"; preset?: NewSessionPreset }>(null);
   const [shortcutReferenceOpen, setShortcutReferenceOpen] = useState(false);
   // What had focus when the reference opened: its focus zone picks the "Current Page" group.
   const [shortcutReferenceOpener, setShortcutReferenceOpener] = useState<HTMLElement | null>(null);
@@ -572,7 +561,7 @@ export function Shell() {
     if (openedSessionId !== null) recordRecentSession(openedSessionId, instanceScope);
   }, [openedSessionId, instanceScope]);
   const railPreferences = useRailPreferences();
-  const visibleRailNames = visibleRailViews(railPreferences, experiments.flags);
+  const visibleRailNames = visibleRailViews(railPreferences);
   const visibleRailNamesRef = useRef(visibleRailNames);
   visibleRailNamesRef.current = visibleRailNames;
 
@@ -659,7 +648,7 @@ export function Shell() {
       if (event.defaultPrevented || shortcutLayerActive(document, false, event) || xtermOwnsKey(event.target)) return;
       const digit = bareDigitPressed(event);
       if (digit !== null) {
-        // Digits derive solely from the visible rail order (#385): a hidden or experiment-off
+        // Digits derive solely from the visible rail order (#385): a hidden
         // destination consumes no slot, and a digit past the visible list does nothing rather
         // than firing an unadvertised binding.
         const destination = railViewForDigit(visibleRailNamesRef.current, digit);
@@ -714,12 +703,11 @@ export function Shell() {
     return () => window.removeEventListener("keydown", onKey);
   }, [openShortcutReference]);
 
-  // Session-view panel shortcuts (Codex bindings). Registered without deps on purpose: the
-  // handler closes over this render's view/rightPanel, and re-registering per render keeps the
-  // mode toggle's "same mode → close" check reading fresh state.
+  // Session-view panel shortcuts. Register against each render's view and panel state.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || shortcutLayerActive(document, false, e) || xtermOwnsKey(e.target) || view.name !== "session") return;
+      if (e.defaultPrevented || shortcutLayerActive(document, false, e) || xtermOwnsKey(e.target)) return;
+      if (view.name !== "session") return;
       // Go to File: opens the panel on Files when needed and never closes it (#2852).
       if (matchesShortcut(e, "open-files")) {
         e.preventDefault();
@@ -753,6 +741,7 @@ export function Shell() {
       sessionVisibleForReminderMode(session, reminders.get(session.id), "ordinary")),
     [reminders, sessions],
   );
+  const assistantAttention = useAssistantAttention();
   const blockedSessions = useMemo(
     () => activeSessions.filter(isInboxBlocked).length,
     [activeSessions],
@@ -798,13 +787,13 @@ export function Shell() {
 
   const dialogKey = dialog?.kind ?? (palette !== null ? "search" : shortcutReferenceOpen ? "shortcuts" : "closed");
   const dialogTitle = dialog?.kind === "session" ? "New Session"
-    : dialog?.kind === "run" ? "New Run" : dialog?.kind === "pod" ? "New Pod"
     : palette !== null ? "Search" : "Keyboard Shortcuts";
   const shell = (
     <RemoteAccessProvider><div className={`app${rightPanel.dragging ? " panel-dragging" : ""}`}>
       <Rail
         view={view}
         blockedCount={blockedSessions}
+        assistantAttentionCount={assistantAttention.count}
         machines={railMachines}
         onNavigate={navigate}
         {...(isMobile ? {} : {
@@ -875,10 +864,12 @@ export function Shell() {
             /* InboxView draws the Sessions page header, whose controls are its state (#2159). */
             <div className="page full fill">
             <InboxView
+              assistantConfirmations={assistantAttention.confirmations}
               viewMode={view.name === "board" ? "board" : "list"}
               routeSplit={view.name === "inbox" || view.name === "board" ? view.split : undefined}
               expandedSessionId={view.name === "session" ? view.id : null}
               sourceLocation={view.name === "session" ? view.location : undefined}
+              campaignTarget={view.name === "session" ? view.campaignTarget : undefined}
               attentionTarget={view.name === "session" ? view.attention : undefined}
               topbarControls={!isMobile ? sessionPanelControls : undefined}
               rightPanel={rightPanel}
@@ -899,18 +890,16 @@ export function Shell() {
             </div>
           )}
           {view.name === "runners" && <RunnersView />}
-          {/* A route into a feature this device has switched off keeps its page and says so:
-              removing the branch entirely would make a bookmarked /runs a silent Inbox redirect. */}
-          {(view.name === "runs" || view.name === "run") && (
-            <ExperimentGate experiment="multiAgent" pageTitle={viewTitle(view, entityTitle)} pageDescription={viewDescription(view)} onOpenSettings={openExperimentalSettings}>
-              {view.name === "runs" ? <RunsView onNewRun={() => setDialog({ kind: "run" })} /> : <RunDetail runId={view.id} member={view.member} />}
-            </ExperimentGate>
+          {view.name === "not-found" && (
+            <div className="page">
+              <PageHeader title={viewTitle(view)} />
+              <State actions={<button type="button" className="btn" onClick={() => navigate(sessionsDestination(instanceScope))}>Back to Sessions</button>}>
+                This page is no longer available.
+              </State>
+            </div>
           )}
-          {(view.name === "pods" || view.name === "pod") && (
-            <ExperimentGate experiment="pods" pageTitle={viewTitle(view, entityTitle)} pageDescription={viewDescription(view)} onOpenSettings={openExperimentalSettings}>
-              {view.name === "pods" ? <PodsView onNewPod={() => setDialog({ kind: "pod" })} /> : <PodDetail podId={view.id} member={view.member} onNewSession={() => setDialog({ kind: "session", preset: { worktree: true } })} />}
-            </ExperimentGate>
-          )}
+          {view.name === "assistants" && <AssistantsView threadId={view.threadId} limits={view.limits}
+            delegation={view.delegation} newThread={view.newThread} rightPanel={rightPanel} />}
           {view.name === "automations" && (view.editor ? <AutomationEditor key={viewPath(view)} route={view.editor} /> : <AutomationsView />)}
           {view.name === "automation" && <AutomationDetail key={view.id} automationId={view.id} />}
           {view.name === "skills" && <SkillsView route={view} />}
@@ -922,7 +911,9 @@ export function Shell() {
             />
           )}
           {view.name === "archived" && <ArchivedSessionsView key={view.browseVisit?.activationId} restoreBrowse={view.browseVisit?.restore} initialSearch={view.archiveSearch} />}
-          {view.name === "settings" && (
+          {view.name === "settings" && (view.assistantConnections ? (
+            <AssistantConnectionsPages route={view.assistantConnections} onNavigate={navigate} />
+          ) : (
             <SettingsView
               section={view.section}
               onNavigate={navigate}
@@ -952,33 +943,34 @@ export function Shell() {
                 ),
                 notifications: <NotificationsPanel notify={notify} push={push} />,
                 behavior: (
-                  <BehaviorPanel
-                    agentHarnessDefaults={(
-                      <AgentDefaultsPanel
-                        discoveryRevision={runners}
-                        onOpenConnections={() => navigate({ name: "runners", section: "machines" })}
-                      />
-                    )}
-                    sessionNaming={<SessionTitlesPanel />}
-                    onOpenShortcuts={openShortcutReference}
-                    focus={view.focus}
-                  />
+                  <>
+                    <BehaviorPanel
+                      agentHarnessDefaults={(
+                        <AgentDefaultsPanel
+                          discoveryRevision={runners}
+                          onOpenConnections={() => navigate({ name: "runners", section: "machines" })}
+                        />
+                      )}
+                      sessionNaming={<SessionTitlesPanel />}
+                      onOpenShortcuts={openShortcutReference}
+                      focus={view.focus}
+                    />
+                  </>
                 ),
                 approvals: <ApprovalsPanel policyId={view.policyId} />,
                 orchestrator: <><OrchestratorSettingsPanel discoveryRevision={runners} /><DecisionModelPanel /></>,
+                assistant: <>
+                  <AssistantThreadDefaultsPanel />
+                  <AssistantDelegationPanel />
+                  <AssistantConnectionsGroup onNavigate={navigate} />
+                </>,
                 reviews: <ReviewSettingsPanel />,
                 network: <NetworkPanel tailnet={tailnet} onNavigate={navigate} />,
-                storage: <><ArchivedHistoryRetentionPanel /><WorkflowEventRetentionPanel /></>,
-                experimental: (
-                  <ExperimentalPanel
-                    flags={experiments.flags}
-                    onToggle={experiments.setFlag}
-                  />
-                ),
+                storage: <ArchivedHistoryRetentionPanel />,
                 about: <AboutPanel update={desktopUpdate} />,
               }}
             />
-          )}
+          ))}
           {view.name === "projects" && (
             <ProjectsView
               selectedProjectId={view.id}
@@ -1023,10 +1015,6 @@ export function Shell() {
           preset={dialog.preset}
         />
       )}
-      {dialog?.kind === "run" && <NewRunDialog onClose={() => setDialog(null)} />}
-      {dialog?.kind === "pod" && (
-        <NewPodDialog onClose={() => setDialog(null)} onNewSession={() => setDialog({ kind: "session", preset: { worktree: true } })} />
-      )}
       {palette !== null && (
         <CommandPalette initialQuery={palette} onClose={() => setPalette(null)} onOpenShortcuts={openShortcutReference} />
       )}
@@ -1039,6 +1027,7 @@ export function Shell() {
             sessionReading: view.name === "session" && !isMobile,
           })}
           sessionOpen={view.name === "session"}
+          assistantThreadOpen={assistantThreadOpen}
           terminalSupported={terminalSupported}
           filesSupported={filesSupported}
           conversationSteeringSupported={conversationSteeringSupported}

@@ -118,13 +118,11 @@ const navigation: ViewNavigation = {
 function snapshot(overrides: Partial<UiSnapshotMessage> = {}): UiSnapshotMessage {
   return {
     type: "snapshot",
-    capabilities: { sessionSubscriptions: false, boundedDelivery: false, paginatedSessionHistory: false, projects: true },
+    capabilities: { sessionSubscriptionsV2: false, boundedDelivery: false, paginatedSessionHistory: false, projects: true },
     runners: [runner],
     boxes: [],
     projects: [project],
     sessions: [],
-    runs: [],
-    pods: [],
     ...overrides,
   };
 }
@@ -347,7 +345,7 @@ async function chooseSelectOption(container: HTMLDivElement, label: string, opti
   const trigger = container.querySelector<HTMLButtonElement>(`[aria-label^="${label}:"]`);
   assert.ok(trigger, `${label} select is rendered`);
   await act(async () => { trigger.click(); });
-  const option = [...container.querySelectorAll<HTMLButtonElement>('[role="option"]')]
+  const option = [...container.querySelectorAll<HTMLButtonElement>('[role="option"], [data-model-choice]')]
     .find((candidate) => candidate.textContent?.includes(optionLabel));
   assert.ok(option, `${label} offers ${optionLabel}`);
   await act(async () => { option.click(); });
@@ -548,7 +546,7 @@ test("touch Project selection opens a non-editable list without summoning a keyb
 
       const listbox = fixture.container.querySelector('[role="listbox"][aria-label="Project"]');
       assert.ok(listbox, "the Project choices open without focusing a text field");
-      const option = [...listbox.querySelectorAll<HTMLButtonElement>('[role="option"]')]
+      const option = [...listbox.querySelectorAll<HTMLButtonElement>('[role="option"], [data-model-choice]')]
         .find((candidate) => candidate.textContent?.startsWith(project.name));
       assert.ok(option);
       await act(async () => { option.click(); });
@@ -1314,7 +1312,7 @@ test("Codex App Server that failed its check needs setup with a plain reason, no
 function agentGroups(listbox: Element): Array<{ label: string; options: string[] }> {
   return [...listbox.querySelectorAll('[role="group"]')].map((group) => ({
     label: ariaReferencedText(group as HTMLElement, "aria-labelledby") ?? "",
-    options: [...group.querySelectorAll<HTMLElement>('[role="option"]')]
+    options: [...group.querySelectorAll<HTMLElement>('[role="option"], [data-model-choice]')]
       .map((option) => ariaReferencedText(option, "aria-labelledby") ?? ""),
   }));
 }
@@ -1423,7 +1421,7 @@ test("Agent lists Ready on the machine first, led by the saved default, then Nee
     assert.match(options[3]!.textContent ?? "", /Not installed on runner-1\./);
     assert.deepEqual(options.map((option) => option.getAttribute("aria-disabled")), [null, null, null, "true", "true"]);
     const footer = comboboxOptions(fixture.container, "Agent").at(-1)!;
-    assert.equal(footer.textContent, "Set Up Agents in Connections", "the footer action is the list's last row");
+    assert.equal(footer.textContent, "Account Setup…", "the footer action is the list's last row");
 
     const active = () => input.getAttribute("aria-activedescendant");
     for (let step = 0; step < 3; step += 1) await act(async () => { pressComboboxKey(input, "ArrowDown"); });
@@ -1457,8 +1455,8 @@ test("on a coarse pointer the Agent sheet shows the same groups, and arrows reac
       const listbox = fixture.container.querySelector('[role="listbox"][aria-label="Agent"]');
       assert.ok(listbox);
       assert.deepEqual(agentGroups(listbox), SETUP_GROUPS);
-      const rows = [...listbox.querySelectorAll<HTMLElement>('[role="option"]')];
-      assert.equal(rows.at(-1)?.textContent, "Set Up Agents in Connections");
+      const rows = [...listbox.querySelectorAll<HTMLElement>('[role="option"], [data-model-choice]')];
+      assert.equal(rows.at(-1)?.textContent, "Account Setup…");
       const filter = fixture.container.querySelector<HTMLInputElement>('input[role="combobox"][aria-label="Search Agent Options"]');
       assert.ok(filter);
       const press = async (key: string) => act(async () => {
@@ -1506,7 +1504,7 @@ test("two installations of one agent name their folder on the second line, not i
   }
 });
 
-test("Set Up Agents in Connections closes New Session and opens the selected machine (#2953)", async () => {
+test("keyboard Account Setup returns to the existing New Session draft (#4438)", async () => {
   domWindow.localStorage.clear();
   const fixture = await mountFixture({ runners: [setupRunner] });
   try {
@@ -1519,8 +1517,14 @@ test("Set Up Agents in Connections closes New Session and opens the selected mac
     const footer = comboboxOptions(fixture.container, "Agent").at(-1)!;
     assert.equal(input.getAttribute("aria-activedescendant"), footer.id, "End reaches the footer action");
     await act(async () => { pressComboboxKey(input, "Enter"); });
-    assert.equal(dialogCloses.count, closesBefore + 1, "New Session is asked to close");
-    assert.deepEqual(navigated, [{ name: "runners", section: "machines", machineId: setupRunner.runnerId }]);
+    assert.equal(dialogCloses.count, closesBefore, "New Session stays mounted");
+    assert.deepEqual(navigated, []);
+    // React.lazy loads the actual Machine account surface, rather than replacing navigation.
+    await act(async () => { await import("./AccountSetupDialog.js"); });
+    assert.ok(buttonNamed(fixture.container, "Done"));
+    await act(async () => { buttonNamed(fixture.container, "Done")!.click(); });
+    assert.equal(combobox(fixture.container, "Project").value, project.name);
+    assert.equal(dialogCloses.count, closesBefore);
   } finally {
     await unmountFixture(fixture);
   }
@@ -2287,7 +2291,7 @@ test("Parent Control opt-ins stay disabled on an older runner", async () => {
     assert.doesNotMatch(settingRowOf(descendant).textContent ?? "", /Compatibility Fallback|Changed/,
       "the downgrade is not a change this session made");
     await act(async () => { descendant.click(); });
-    const questions = [...fixture.container.querySelectorAll<HTMLButtonElement>('[role="option"]')]
+    const questions = [...fixture.container.querySelectorAll<HTMLButtonElement>('[role="option"], [data-model-choice]')]
       .find((option) => option.textContent?.includes("Questions"));
     assert.equal(questions?.getAttribute("aria-disabled"), "true");
   } finally {
@@ -2307,7 +2311,7 @@ test("Native TUI orchestrator creation is gated by its own runner capability", a
       } })),
     };
     const fixture = await mountFixture({ runners: [enabledRunner], capabilities: {
-      sessionSubscriptions: false, nativeTuiLaunch: true,
+      sessionSubscriptionsV2: false, nativeTuiLaunch: true,
     } }, undefined, undefined, undefined, undefined, strictOrchestratorDefaults);
     try {
       await act(async () => { await selectProject(fixture.container, project.id); });
@@ -2342,7 +2346,7 @@ test("WSL keeps ordinary Native TUI while Direct Orchestrator requires v124 and 
   };
   const ordinary = await mountFixture({
     runners: [wslRunner],
-    capabilities: { sessionSubscriptions: false, nativeTuiLaunch: true },
+    capabilities: { sessionSubscriptionsV2: false, nativeTuiLaunch: true },
   });
   try {
     await act(async () => { await selectProject(ordinary.container, project.id); });
@@ -2361,7 +2365,7 @@ test("WSL keeps ordinary Native TUI while Direct Orchestrator requires v124 and 
 
   const orchestrator = await mountFixture({
     runners: [wslRunner],
-    capabilities: { sessionSubscriptions: false, nativeTuiLaunch: true },
+    capabilities: { sessionSubscriptionsV2: false, nativeTuiLaunch: true },
   }, undefined, undefined, async () => ({ defaults: [{
     agentId: "claude", driver: "claude-code", context: { kind: "wsl", distro: "Ubuntu-24.04" }, name: "Claude",
     installations: [], compatibleInstallations: 1, preference: { permissionMode: "orchestrator" },
@@ -2379,7 +2383,7 @@ test("WSL keeps ordinary Native TUI while Direct Orchestrator requires v124 and 
 
   const protocolOnly = await mountFixture({
     runners: [{ ...wslRunner, protocolVersion: 124 }],
-    capabilities: { sessionSubscriptions: false, nativeTuiLaunch: true },
+    capabilities: { sessionSubscriptionsV2: false, nativeTuiLaunch: true },
   }, undefined, undefined, async () => ({ defaults: [{
     agentId: "claude", driver: "claude-code", context: { kind: "wsl", distro: "Ubuntu-24.04" }, name: "Claude",
     installations: [], compatibleInstallations: 1, preference: { permissionMode: "orchestrator" },
@@ -2406,7 +2410,7 @@ test("WSL keeps ordinary Native TUI while Direct Orchestrator requires v124 and 
   const providerMode = await mountFixture({
     runners: [{ ...safeRunner, runtime: { ...safeRunner.runtime!,
       executionIsolation: { mode: "provider", network: "inherit" } } }],
-    capabilities: { sessionSubscriptions: false, nativeTuiLaunch: true },
+    capabilities: { sessionSubscriptionsV2: false, nativeTuiLaunch: true },
   }, undefined, undefined, async () => ({ defaults: [{
     agentId: "claude", driver: "claude-code", context: { kind: "wsl", distro: "Ubuntu-24.04" }, name: "Claude",
     installations: [], compatibleInstallations: 1, preference: { permissionMode: "orchestrator" },
@@ -2419,7 +2423,7 @@ test("WSL keeps ordinary Native TUI while Direct Orchestrator requires v124 and 
   } finally { await unmountFixture(providerMode); }
   const bridged = await mountFixture({
     runners: [safeRunner],
-    capabilities: { sessionSubscriptions: false, nativeTuiLaunch: true },
+    capabilities: { sessionSubscriptionsV2: false, nativeTuiLaunch: true },
   }, undefined, undefined, async () => ({ defaults: [{
     agentId: "claude", driver: "claude-code", context: { kind: "wsl", distro: "Ubuntu-24.04" }, name: "Claude",
     installations: [], compatibleInstallations: 1, preference: { permissionMode: "orchestrator" },
@@ -2448,7 +2452,7 @@ test("saved Orchestrator default is visible and gates Native TUI without requiri
       } })),
     };
     const fixture = await mountFixture({ runners: [enabledRunner], capabilities: {
-      sessionSubscriptions: false, nativeTuiLaunch: true,
+      sessionSubscriptionsV2: false, nativeTuiLaunch: true,
     } }, undefined, undefined, async () => ({ defaults: [{
       agentId: "claude", driver: "claude-code", context: { kind: "native" }, name: "Claude",
       installations: [], compatibleInstallations: 1, preference: { permissionMode: "orchestrator" },
@@ -3146,7 +3150,7 @@ test("removing the selected Project from the live inventory disables submission 
 test("Native TUI is capability-gated, sends one-shot intent, and opens Terminal after success", async () => {
   const fixture = await mountFixture({
     capabilities: {
-      sessionSubscriptions: false,
+      sessionSubscriptionsV2: false,
       boundedDelivery: false,
       paginatedSessionHistory: false,
       projects: true,
@@ -3183,7 +3187,7 @@ test("Native TUI is capability-gated, sends one-shot intent, and opens Terminal 
 test("Native TUI says one sentence, without the accounting paragraph, whatever the runner reports (#2954)", async () => {
   const fixture = await mountFixture({
     capabilities: {
-      sessionSubscriptions: false,
+      sessionSubscriptionsV2: false,
       boundedDelivery: false,
       paginatedSessionHistory: false,
       projects: true,
@@ -3247,7 +3251,7 @@ test("Native TUI is disabled when the control plane does not advertise atomic la
 test("Native TUI initial launch fails closed against a v66 runner", async () => {
   const fixture = await mountFixture({
     capabilities: {
-      sessionSubscriptions: false,
+      sessionSubscriptionsV2: false,
       boundedDelivery: false,
       paginatedSessionHistory: false,
       projects: true,
@@ -3271,7 +3275,7 @@ test("Native TUI initial launch fails closed against a v66 runner", async () => 
 test("a failed atomic Native TUI launch leaves Terminal closed and surfaces the error", async () => {
   const fixture = await mountFixture({
     capabilities: {
-      sessionSubscriptions: false,
+      sessionSubscriptionsV2: false,
       boundedDelivery: false,
       paginatedSessionHistory: false,
       projects: true,
@@ -3305,7 +3309,7 @@ test("an ambiguous Native TUI launch retains one session and prevents duplicate 
   const retainedId = "session-retained";
   const fixture = await mountFixture({
     capabilities: {
-      sessionSubscriptions: false,
+      sessionSubscriptionsV2: false,
       boundedDelivery: false,
       paginatedSessionHistory: false,
       projects: true,
@@ -3337,7 +3341,7 @@ test("an ambiguous Native TUI launch retains one session and prevents duplicate 
     assert.equal(notice.closest(".modal-body") !== null, true, "the notice is in the body");
     assert.equal(notice.parentElement?.lastElementChild === notice, true, "at the body's end, above the footer");
     const footerButtons = [...fixture.container.querySelectorAll(".modal-foot button")].map((button) => button.textContent);
-    assert.deepEqual(footerButtons, ["Cancel", "Create Session"], "the footer has only Cancel and Create Session");
+    assert.deepEqual(footerButtons, ["Account Setup…", "Cancel", "Create Session"], "setup remains separate from the creation actions");
     assertNoDomNode(fixture.container.querySelector(".modal-foot .form-error"));
 
     await assertCreateRefused(fixture);
@@ -3353,7 +3357,7 @@ test("failed Native TUI compensation exposes the retained session and disables r
   const retainedId = "session-cleanup-failed";
   const fixture = await mountFixture({
     capabilities: {
-      sessionSubscriptions: false,
+      sessionSubscriptionsV2: false,
       boundedDelivery: false,
       paginatedSessionHistory: false,
       projects: true,
@@ -3516,7 +3520,7 @@ test("Location is a Select of machines with status and folder, and an offline on
     await act(async () => { trigger().click(); });
     const listbox = fixture.container.querySelector('[role="listbox"][aria-label="Location"]');
     assert.ok(listbox, "Location opens a listbox");
-    const options = [...listbox.querySelectorAll<HTMLButtonElement>('[role="option"]')];
+    const options = [...listbox.querySelectorAll<HTMLButtonElement>('[role="option"], [data-model-choice]')];
     assert.deepEqual(optionNamesAndDescriptions(options.slice(0, -1)), [
       { name: "runner-1", description: "Available · …/repos/wollipog" },
       { name: "Build Server 02", description: "Runner Offline · …/team/wollipog" },
@@ -3657,7 +3661,7 @@ test("Orchestrator is an additive role that keeps the harness's ordinary provide
     installations: [], compatibleInstallations: 1, preference: { permissionMode: "acceptEdits" },
   }] });
   const fixture = await mountFixture({ runners: [claudeRunner], capabilities: {
-    sessionSubscriptions: false, projects: true, orchestratorRole: true,
+    sessionSubscriptionsV2: false, projects: true, orchestratorRole: true,
   } }, undefined, undefined, savedAcceptEdits);
   try {
     await act(async () => { await selectProject(fixture.container, project.id); });
@@ -3677,7 +3681,7 @@ test("Orchestrator is an additive role that keeps the harness's ordinary provide
   } finally { await unmountFixture(fixture); }
 
   const strict = await mountFixture({ runners: [claudeRunner], capabilities: {
-    sessionSubscriptions: false, projects: true, orchestratorRole: true,
+    sessionSubscriptionsV2: false, projects: true, orchestratorRole: true,
   } }, undefined, undefined, savedAcceptEdits, undefined, strictOrchestratorDefaults);
   try {
     await act(async () => { await selectProject(strict.container, project.id); });
@@ -3719,7 +3723,7 @@ test("a non-strict Codex Orchestrator shows the saved harness default rather tha
     installations: [], compatibleInstallations: 1, preference: { permissionMode: "read-only" },
   }] });
   const fixture = await mountFixture({ runners: [codexRunner], capabilities: {
-    sessionSubscriptions: false, projects: true, orchestratorRole: true,
+    sessionSubscriptionsV2: false, projects: true, orchestratorRole: true,
   } }, undefined, undefined, savedReadOnly);
   try {
     await act(async () => { await selectProject(fixture.container, project.id); });
@@ -3739,7 +3743,7 @@ test("a non-strict Codex Orchestrator shows the saved harness default rather tha
   } finally { await unmountFixture(fixture); }
 
   const strict = await mountFixture({ runners: [codexRunner], capabilities: {
-    sessionSubscriptions: false, projects: true, orchestratorRole: true,
+    sessionSubscriptionsV2: false, projects: true, orchestratorRole: true,
   } }, undefined, undefined, savedReadOnly, undefined, strictOrchestratorDefaults);
   try {
     await act(async () => { await selectProject(strict.container, project.id); });
@@ -3751,7 +3755,7 @@ test("a non-strict Codex Orchestrator shows the saved harness default rather tha
 
   const outdatedRunner = await mountFixture({
     runners: [{ ...codexRunner, protocolVersion: RUNNER_CAPABILITY_MIN_PROTOCOL.orchestratorAdditiveCodex - 1 }],
-    capabilities: { sessionSubscriptions: false, projects: true, orchestratorRole: true },
+    capabilities: { sessionSubscriptionsV2: false, projects: true, orchestratorRole: true },
   }, undefined, undefined, savedReadOnly);
   try {
     await act(async () => { await selectProject(outdatedRunner.container, project.id); });
@@ -3786,7 +3790,7 @@ const windowsCodexRunner: RunnerView = {
 
 test("an additive Codex Orchestrator is offered where the audited sandbox is unavailable, and Strict Project Isolation is not", async () => {
   const fixture = await mountFixture({ runners: [windowsCodexRunner], capabilities: {
-    sessionSubscriptions: false, projects: true, orchestratorRole: true,
+    sessionSubscriptionsV2: false, projects: true, orchestratorRole: true,
   } });
   try {
     await act(async () => { await selectProject(fixture.container, project.id); });
@@ -3810,7 +3814,7 @@ test("an additive Codex Orchestrator is offered where the audited sandbox is una
   // The preset's own precondition is untouched: without it there is no Strict Project Isolation
   // here, and the dialog says which advertisement is missing rather than refusing the whole role.
   const strict = await mountFixture({ runners: [windowsCodexRunner], capabilities: {
-    sessionSubscriptions: false, projects: true, orchestratorRole: true,
+    sessionSubscriptionsV2: false, projects: true, orchestratorRole: true,
   } }, undefined, undefined, undefined, undefined, strictOrchestratorDefaults);
   try {
     await act(async () => { await selectProject(strict.container, project.id); });
@@ -3874,7 +3878,7 @@ test("an installation that offers only the additive role never submits the coupl
     ["a saved Orchestrator harness default this installation cannot honour", savedPreset],
   ] as const) {
     const additive = await mountFixture({ runners: [approvalLessCodexRunner], capabilities: {
-      sessionSubscriptions: false, projects: true, orchestratorRole: true,
+      sessionSubscriptionsV2: false, projects: true, orchestratorRole: true,
     } }, undefined, undefined, defaults);
     try {
       await act(async () => { await selectProject(additive.container, project.id); });
@@ -3897,7 +3901,7 @@ test("choosing Normal explicitly overrides a saved Orchestrator harness default 
     } })),
   };
   const fixture = await mountFixture({ runners: [claudeRunner], capabilities: {
-    sessionSubscriptions: false, projects: true, orchestratorRole: true,
+    sessionSubscriptionsV2: false, projects: true, orchestratorRole: true,
   } }, undefined, undefined, async () => ({ defaults: [{
     agentId: "claude", driver: "claude-code", context: { kind: "native" }, name: "Claude",
     installations: [], compatibleInstallations: 1, preference: { permissionMode: "orchestrator" },
@@ -3937,7 +3941,7 @@ const piAdditiveRunner: RunnerView = {
 
 test("a Pi agent offering only the additive role can launch an Orchestrator", async () => {
   const fixture = await mountFixture({ runners: [piAdditiveRunner], capabilities: {
-    sessionSubscriptions: false, projects: true, orchestratorRole: true,
+    sessionSubscriptionsV2: false, projects: true, orchestratorRole: true,
   } });
   try {
     await act(async () => { await selectProject(fixture.container, project.id); });
@@ -3954,7 +3958,7 @@ test("a Pi agent offering only the additive role can launch an Orchestrator", as
 
 test("an additive-only Pi Orchestrator refuses Strict Project Isolation with a reason", async () => {
   const strict = await mountFixture({ runners: [piAdditiveRunner], capabilities: {
-    sessionSubscriptions: false, projects: true, orchestratorRole: true,
+    sessionSubscriptionsV2: false, projects: true, orchestratorRole: true,
   } }, undefined, undefined, undefined, undefined, strictOrchestratorDefaults);
   try {
     await act(async () => { await selectProject(strict.container, project.id); });
@@ -3983,7 +3987,7 @@ test("an agent offering neither Orchestrator advertisement still says the agent 
     })),
   };
   const fixture = await mountFixture({ runners: [plain], capabilities: {
-    sessionSubscriptions: false, projects: true, orchestratorRole: true,
+    sessionSubscriptionsV2: false, projects: true, orchestratorRole: true,
   } });
   try {
     await act(async () => { await selectProject(fixture.container, project.id); });
@@ -3995,7 +3999,7 @@ test("an agent offering neither Orchestrator advertisement still says the agent 
 
 test("Integration Isolation is an independent control that discloses what it removes", async () => {
   const fixture = await mountFixture({ runners: [piAdditiveRunner], capabilities: {
-    sessionSubscriptions: false, projects: true, orchestratorRole: true,
+    sessionSubscriptionsV2: false, projects: true, orchestratorRole: true,
   } });
   try {
     await act(async () => { await selectProject(fixture.container, project.id); });
@@ -4032,7 +4036,7 @@ test("an older runner blocks Integration Isolation rather than letting it be sub
     protocolVersion: RUNNER_CAPABILITY_MIN_PROTOCOL.orchestratorIntegrationIsolation - 1,
   };
   const fixture = await mountFixture({ runners: [oldPi], capabilities: {
-    sessionSubscriptions: false, projects: true, orchestratorRole: true,
+    sessionSubscriptionsV2: false, projects: true, orchestratorRole: true,
   } });
   try {
     await act(async () => { await selectProject(fixture.container, project.id); });
@@ -4076,7 +4080,7 @@ test("an Orchestrator without Strict Project Isolation on an older runner says w
 
 test("Strict Project Isolation shows Integration Isolation as implied and not separately selectable", async () => {
   const fixture = await mountFixture({ runners: [piAdditiveRunner], capabilities: {
-    sessionSubscriptions: false, projects: true, orchestratorRole: true,
+    sessionSubscriptionsV2: false, projects: true, orchestratorRole: true,
   } }, undefined, undefined, undefined, undefined, strictOrchestratorDefaults);
   try {
     await act(async () => { await selectProject(fixture.container, project.id); });
@@ -4110,7 +4114,7 @@ test("the Claude Integration Isolation copy says MCP servers go and hooks, plugi
     }],
   };
   const fixture = await mountFixture({ runners: [claudeAdditive], capabilities: {
-    sessionSubscriptions: false, projects: true, orchestratorRole: true,
+    sessionSubscriptionsV2: false, projects: true, orchestratorRole: true,
   } });
   try {
     await act(async () => { await selectProject(fixture.container, project.id); });
@@ -4146,7 +4150,7 @@ async function preIntegrationIsolationDefaults(): Promise<OrchestratorSettingsVi
 test("an older control plane blocks Integration Isolation even when the runner supports it", async () => {
   // The peers upgrade independently: this runner is current, the control plane is not.
   const fixture = await mountFixture({ runners: [piAdditiveRunner], capabilities: {
-    sessionSubscriptions: false, projects: true, orchestratorRole: true,
+    sessionSubscriptionsV2: false, projects: true, orchestratorRole: true,
   } }, undefined, undefined, undefined, undefined, preIntegrationIsolationDefaults);
   try {
     await act(async () => { await selectProject(fixture.container, project.id); });
@@ -4503,7 +4507,7 @@ test("an ACP Orchestrator's permissions come from the preset, and a warning noti
         permissionModes: ["default", "orchestrator"] } }],
   };
   const fixture = await mountFixture({ runners: [acpRunner], capabilities: {
-    sessionSubscriptions: false, projects: true, orchestratorRole: true,
+    sessionSubscriptionsV2: false, projects: true, orchestratorRole: true,
   } }, undefined, undefined, undefined, undefined, strictOrchestratorDefaults);
   try {
     await act(async () => { await selectProject(fixture.container, project.id); });

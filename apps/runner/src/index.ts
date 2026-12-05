@@ -5,13 +5,16 @@ import { configuredSessionWritableGrants } from "./review-trust.js";
 import { configuredCodexHomes } from "./review-trust.js";
 import { reviewerInstallations } from "./reviewer-installations.js";
 import { ReviewWriterRegistry } from "./review-writers.js";
+import { ProviderProcessOwnership } from "./provider-process-ownership.js";
 import { ReviewSnapshotter } from "./review-snapshot.js";
 import { ReviewerSecurity } from "./reviewer-security.js";
+import { isUserPrivateGroup } from "./review-private-group.js";
 import { defaultReviewSessionDependencies, reviewLaunchArgs, reviewSessionDiscoveryReason, ReviewSessionLauncher } from "./review-sessions.js";
 import { DiscoveryCoordinator } from "./discovery-recovery.js";
 import { PullRequestWatcher } from "./pull-request-watches.js";
 import { removeConfiguredWorkspace, WorkspaceRemovals } from "./workspace-removals.js";
 import { contextGhRunner } from "./campaign-forge-status.js";
+import { campaignBrokerHostReadiness } from "./campaign-command-broker.js";
 import { MediaReviewerDispatcher, installedMediaReviewer } from "./media-reviewer-dispatcher.js";
 import { MediaReviewerAdvertisement } from "./media-reviewer-advertisement.js";
 /**
@@ -38,6 +41,7 @@ import {
   PROTOCOL_VERSION,
   projectRunnerMessageForProtocol,
   projectSessionEventPayloadForProtocol,
+  projectSubscriptionUsageMessageForProtocol,
   runnerSupportsProtocol,
   validatePromptImageInputs,
   type AdoptSessionMessage,
@@ -45,6 +49,7 @@ import {
   type AgentDriverKind,
   type AgentDefinition,
   type AgentContext,
+  type AntigravitySetupView,
   type ProviderCredentialImportCode,
   type AgentsUpdatedMessage,
   type ControlPlaneToRunner,
@@ -79,7 +84,8 @@ import {
   isOrchestratorLaunch,
 } from "@wollipog/protocol";
 import {
-  loadConfig,
+  loadRunnerConfig,
+  openConfigLessProviderAccounts,
   parseAndConsumeRunnerEnvironment,
   parseArgs,
   projectAgentDiscoveryEnvironment,
@@ -161,8 +167,6 @@ import {
   gitDiff,
   resolveGitActionExecution,
   runGitAction,
-  runPodReconcile,
-  validatePodReconciliationMetadata,
   withGitExecutionContext,
 } from "./git-ops.js";
 import { flushProjectedOutbox, Outbox } from "./outbox.js";
@@ -179,6 +183,19 @@ import { providerCredentialImportHostSupported } from "./provider-credential-imp
 import { inspectProviderHomeLeaseCommand, recoverProviderHomeLeaseCommand, type ProviderHomeLeaseCommandDeps } from "./provider-home-lease-commands.js";
 import { ProviderProfileGrants } from "./provider-profile-grants.js";
 import { managedProviderProfileRoot } from "./provider-profile-home.js";
+import { providerLoginStartFailure } from "./provider-login-start-failure.js";
+import { AntigravitySetupSupervisor, antigravitySetupForControlPlane, type AntigravityModelEfforts } from "./antigravity-setup.js";
+import {
+  ANTIGRAVITY_AGENT_ID,
+  antigravityAgentDefinition,
+  antigravitySessionLaunch,
+  antigravitySignOutSuperseded,
+  antigravityLaunchResolver,
+  antigravitySessionEnvironment,
+  withAntigravityAgent,
+  withoutAntigravityAgent,
+} from "./antigravity-session.js";
+import { acpCompatibilityFailure } from "./acp-compatibility.js";
 import { createProviderProfileLoginSettlement } from "./provider-profile-login-settlement.js";
 import { runnerCredentialRoots, setCampaignCredentialRoots } from "./campaign-operation-evidence.js";
 import {
@@ -203,6 +220,7 @@ import {
   skillReconciliationProviderAccountPlan,
 } from "./provider-accounts.js";
 import { providerHomeLaunchRefusal } from "./provider-home-launch-refusal.js";
+import { providerReadinessObservation, mergeInstallationAndAccountReadiness } from "./provider-readiness.js";
 import { inheritProviderPlugins, pluginProviderForDriver } from "./provider-plugins.js";
 import { handleResolveSteeringAttemptMessage, handleSteerSessionMessage } from "./steering-handler.js";
 import {
@@ -211,6 +229,9 @@ import {
 } from "./drivers/claude-code.js";
 import { resolveAcpSessionContext } from "./acp-session-context.js";
 import { SessionStore, isAdoptedSession, type SessionMeta } from "./session-store.js";
+import { AssistantProxies } from "./assistant-proxy.js";
+import { assistantMcpConfigPath } from "./assistant-launch.js";
+import { refuseSignalInspector } from "./runner-process-hardening.js";
 import {
   DESCENDANT_BOUNDARY_TERMINATION_BUDGET_MS,
   terminateDescendantBoundariesAfterPendingKills,
@@ -303,7 +324,7 @@ import {
   type DurableCommandHandle,
   type DurableCommandReceipt,
 } from "./durable-command-store.js";
-import type { DurableCommandLifecycle, SessionCommandInvocationLifecycle, SkillProviderHomeScope } from "./session-manager.js";
+import type { DurableCommandLifecycle, SessionCommandInvocationLifecycle, SessionLaunchPreparation, SkillProviderHomeScope } from "./session-manager.js";
 import {
   isInvokeSessionCommandMessage,
   SessionCommandReceiptStore,
@@ -388,8 +409,9 @@ if (tokenFile) {
 }
 
 let config: RunnerConfig;
+let configLess: boolean;
 try {
-  config = loadConfig(parsed.configPath, overrides, parsed.explicitConfig);
+  ({ config, configLess } = loadRunnerConfig(parsed.configPath, overrides, parsed.explicitConfig));
 } catch (err) {
   console.error(`[runner] ${(err as Error).message}`);
   process.exit(1);
@@ -399,7 +421,9 @@ async function startRunner(config: RunnerConfig, allowInsecureTransport: boolean
 const log = (msg: string) => console.log(`[runner ${config.runnerId}] ${msg}`);
 // Before attestation succeeds no provider HOME or mutable store is owned. Arm transport
 // cancellation now, so an unavailable control plane cannot strand a supervised SSH launch.
-// Startup after attestation is synchronous through the assignment to graceful shutdown below.
+// Before new provider work exists, retirement may await a bounded fixed worker. The acquired
+// data-directory lease has an exit release; construction after that barrier remains synchronous
+// through the assignment to graceful shutdown below.
 let onSshTransportClosed: () => void = () => process.exit(0);
 if (process.env.WOLLIPOG_SSH_SUPERVISED === "1") {
   watchSshLifetime(process.stdin, () => {
@@ -466,6 +490,25 @@ config.dataDir = dataDirLease.dataDir;
 // Runtime containment is selected before provider-HOME acquisitions; staging can use the owned
 // runner data directory when the temporary filesystem is noexec. This never moves the runner.
 process.once("exit", dataDirLease.release);
+// #3276: a config-less runner (an SSH Machine) publishes provider accounts in its own leased data
+// directory, never in a runner.config.json in the SSH account's shared HOME. A runner with a
+// config file, explicit or default, keeps publishing to that file.
+let providerAccountsConfigPath = parsed.configPath;
+if (configLess) {
+  try {
+    const opened = openConfigLessProviderAccounts(config.dataDir);
+    providerAccountsConfigPath = opened.path;
+    config.providerAccounts = opened.providerAccounts;
+  } catch (error) {
+    console.error(`[runner ${config.runnerId}] ${(error as Error).message}`);
+    process.exit(1);
+  }
+}
+// The data-directory lease binds these private records to the attested runner/control plane.
+// No new provider or HOME work exists yet, and no socket can admit an agent recovery request.
+const providerProcesses = new ProviderProcessOwnership(join(config.dataDir, "provider-processes-v1"), config.runnerId);
+const providerRetirement = await providerProcesses.recover();
+log(JSON.stringify({ event: "provider_startup_retirement", ...providerRetirement }));
 const containment = providerContainmentIdentity(config.dataDir);
 if (process.env.WOLLIPOG_SSH_REQUIRE_CGROUP === "1" && !containment) {
   console.error("[runner] ssh_launch_failed reason=containment-unavailable; verify delegated cgroup v2 support before reconnecting; preserve existing ownership evidence");
@@ -492,6 +535,21 @@ const claudeHookHost = {
 };
 const agentControlHost = defaultAgentControlHost(config.dataDir);
 const agentControlRelays = new AgentControlRelaySockets(relayAgentControlRequest);
+/** Assistant thread proxies (#4663): each holds its thread credential in this process only. */
+const assistantProxies = new AssistantProxies({
+  // Kept in the hook state directory, which every sandboxed launch hides from other sessions.
+  configDir: claudeHookHost.configDir,
+  credentialRejected: (sessionId, rejected) => sessions.setAssistantToolsUnavailable(sessionId, rejected),
+  register: (sessionId, tokenHash) => {
+    if (ws && ws.readyState === WebSocket.OPEN && registered) sendUp({ type: "assistant_credential", sessionId, tokenHash });
+  },
+});
+const resendAssistantRegistrations = () => {
+  if (!ws || ws.readyState !== WebSocket.OPEN || !registered) return;
+  for (const { sessionId, tokenHash } of assistantProxies.pendingRegistrations()) {
+    sendUp({ type: "assistant_credential", sessionId, tokenHash });
+  }
+};
 // The same relay through FIFOs, for a CLI inside a provider sandbox that refuses every socket
 // (#3270). Measured only against Codex's Linux sandbox, so other hosts keep the loopback relay.
 const agentControlFifoRelays = process.platform === "linux"
@@ -620,6 +678,7 @@ const metadata: RunnerMetadata = {
       : {}),
   })),
   runtime: {
+    antigravityCampaignBroker: campaignBrokerHostReadiness(config.executionIsolation.network),
     campaignLaunchInspection: { version: 4 },
     dataDir: config.dataDir,
     worktreeRoot: resolve(config.dataDir, "worktrees"),
@@ -704,6 +763,7 @@ function withMediaReviewerCapabilities<T extends AgentDefinition>(agents: T[]): 
 }
 
 const providerAccountAuthStatus = new Map<string, ProviderAccountDefinition["authStatus"]>();
+const providerAccountReadiness = new Map<string, NonNullable<ProviderAccountDefinition["providerReadiness"]>>();
 /** How each account's provider status check says it bills, from its latest probe (#4353). */
 const providerAccountBilling = new Map<string, import("@wollipog/protocol").ProviderAccountBilling>();
 /** Assigned once the session store opens; an inventory sent before then has no cooldowns to report. */
@@ -714,9 +774,9 @@ function providerAccountsForControlPlane() {
   // profile-bearing account, which it could not use (#3239).
   return providerProfileGrants.project(config.providerAccounts, (account) => ({
     ...providerAccountDefinition(account),
-    ...(providerAccountAuthStatus.has(account.id)
-      ? { authStatus: providerAccountAuthStatus.get(account.id)! }
-      : {}),
+    ...(providerAccountReadiness.has(account.id) ? { providerReadiness: providerAccountReadiness.get(account.id)! } : {}),
+    // A credential marker is not an authentication check (keyrings and busy homes differ).
+    authStatus: providerAccountAuthStatus.get(account.id) ?? "unknown",
     ...(providerAccountBilling.has(account.id) ? { billing: providerAccountBilling.get(account.id)! } : {}),
     ...selectionCooldownField(account.id),
   }));
@@ -820,6 +880,15 @@ const subscriptionUsage = new SubscriptionUsageManager({
   },
   resolveSubscriptionIdentity: readSubscriptionIdentity,
   claudeRefreshEnabled: () => runnerSupportsProtocol(controlPlaneProtocolVersion, "claudeSubscriptionUsageRefresh"),
+  antigravityEnabled: () => runnerSupportsProtocol(controlPlaneProtocolVersion, "antigravitySubscriptionUsage"),
+  antigravityPlanTier: () => antigravitySetup.planTier(),
+  antigravityLaunchTarget: () => antigravitySetup.launchableTarget(),
+  acquireAntigravityLaunch: () => antigravitySetup.acquireLaunchTarget(),
+  onAntigravityTargetChanged: () => {
+    void antigravitySetup.check().catch((error) =>
+      log(`Google Antigravity setup re-check after executable change failed: ${errText(error)}`));
+  },
+  onAntigravityUnauthenticated: () => updateAgentAuthStatus(ANTIGRAVITY_AGENT_ID, { status: "unauthenticated" }),
   onTargetChanged: () => {
     void runDiscovery(false, false).catch((error) =>
       log(`harness rediscovery after usage target change failed: ${errText(error)}`));
@@ -833,6 +902,18 @@ const subscriptionUsage = new SubscriptionUsageManager({
 });
 
 function updateAgentAuthStatus(agentId: string, update: AcpAuthRuntime): void {
+  // A session found the shared Antigravity sign-in gone: check the setup again, so New Session
+  // and Connections say sign-in is needed rather than offering a session that cannot start.
+  if (agentId === ANTIGRAVITY_AGENT_ID && update.status === "unauthenticated" && !configuredAgentIds.has(agentId)) {
+    const signedOutAt = Date.now();
+    antigravitySignedOutAt = signedOutAt;
+    // A check already in flight may have probed access before this report; then one more check
+    // probes it afresh, so the sign-out stands until a probe made after it says otherwise.
+    void antigravitySetup.check().then((setup) => {
+      const observed = antigravitySetup.accessObservedAt();
+      if (setup.status === "ready" && observed !== undefined && observed <= signedOutAt) void antigravitySetup.check();
+    }, () => {});
+  }
   const prior = acpAuthStatus.get(agentId) ?? {};
   if (
     (update.status === undefined || prior.status === update.status) &&
@@ -928,10 +1009,113 @@ function defaultCodexImportSource(): ProviderCredentialImportSourceHome | undefi
   const keys = new Set(sources.map((source) => `${source.layout}\u0000${source.home}`));
   return keys.size === 1 ? sources[0] : undefined;
 }
+/** Google Antigravity setup (#4780). The access check opens an ACP session with the runner's
+ * Google sign-in, so it runs at runner start, on a person's Check Again or sign-in, and when a
+ * session finds the sign-in gone: never on periodic discovery or Rediscover, which the Assistant
+ * may also send. A settled setup also decides Antigravity's New Session row (#4779). */
+const antigravitySetup = new AntigravitySetupSupervisor({
+  dataDir: config.dataDir,
+  log,
+  onUpdate: (setup, modelEfforts) => {
+    // The register frame carries the latest setup, so registration stores it atomically: nothing
+    // later in the registration handler (session recovery, say) can leave it unpublished. The peer's
+    // version is unknown when it is sent, so it carries the v403 shape every peer accepts; the
+    // registration republish then sends the managed install fields to a v404 peer.
+    metadata.antigravitySetup = antigravitySetupForControlPlane(setup, false);
+    if (registered && runnerSupportsProtocol(controlPlaneProtocolVersion, "antigravitySetup")) {
+      sendUp({ type: "antigravity_setup_updated", runnerId: config.runnerId, setup: antigravitySetupForPeer(setup) });
+    }
+    publishAntigravityAgent(setup, modelEfforts);
+  },
+});
+metadata.antigravitySetup = antigravitySetupForControlPlane(antigravitySetup.current(), false);
+/** On `registered`: the register frame carried the setup as it was then, and its frames are
+ * connection-local, so the current setup goes up once more in case it changed before the reply. */
+function publishAntigravitySetupOnRegistration(): void {
+  if (!runnerSupportsProtocol(controlPlaneProtocolVersion, "antigravitySetup")) return;
+  sendUp({ type: "antigravity_setup_updated", runnerId: config.runnerId, setup: antigravitySetupForPeer(antigravitySetup.current()) });
+}
+/** A control plane before v404 refuses the managed install fields, so they are left out for it. */
+function antigravitySetupForPeer(setup: ReturnType<AntigravitySetupSupervisor["current"]>) {
+  return antigravitySetupForControlPlane(setup, runnerSupportsProtocol(controlPlaneProtocolVersion, "antigravityManagedInstall"));
+}
 const providerCredentialImportSupported = providerCredentialImportHostSupported();
+/** The executable an Antigravity launch runs and its credential context (#4779): the setup's
+ * checked copy, managed or on PATH, with the managed copy's self-updater off. */
+function antigravityLaunchContext(): ReturnType<AntigravitySetupSupervisor["credentialContext"]> {
+  return antigravitySetup.launchTarget()?.context ?? antigravitySetup.credentialContext();
+}
+/** Antigravity's New Session row from the last settled setup. A check in progress keeps the row
+ * it replaces, so New Session does not flicker while a person checks again. */
+let antigravityAgentRow: AgentDefinition | null = null;
+/** Key of the last committed launchable Antigravity generation published to subscription usage. */
+let antigravityLaunchableKey: string | null = null;
+/** When a session last reported the shared Antigravity sign-in gone. */
+let antigravitySignedOutAt: number | undefined;
+const configuredAgentIds = new Set(config.agents.map((agent) => agent.id));
+function publishAntigravityAgent(setup: AntigravitySetupView, modelEfforts: AntigravityModelEfforts): void {
+  // An operator's configured agent owns the id, its row and its auth status; the setup touches none.
+  if (setup.status === "checking" || configuredAgentIds.has(ANTIGRAVITY_AGENT_ID)) return;
+  const launchable = antigravitySetup.launchableTarget();
+  const launchableKey = launchable ? `${launchable.command}\0${launchable.version ?? ""}` : null;
+  const row = antigravityAgentDefinition(setup, antigravityLaunchContext(), config.executionIsolation,
+    launchable !== null, modelEfforts);
+  // A sign-in confirmed by a check that finished after a session's sign-out report replaces it.
+  const runtime = acpAuthStatus.get(ANTIGRAVITY_AGENT_ID);
+  const staleSignOut = runtime?.status !== undefined &&
+    antigravitySignOutSuperseded(setup, antigravitySetup.accessObservedAt(), antigravitySignedOutAt);
+  if (staleSignOut) {
+    if (runtime?.capabilities) acpAuthStatus.set(ANTIGRAVITY_AGENT_ID, { capabilities: runtime.capabilities });
+    else acpAuthStatus.delete(ANTIGRAVITY_AGENT_ID);
+  }
+  const rowChanged = staleSignOut || JSON.stringify(row) !== JSON.stringify(antigravityAgentRow);
+  const launchableChanged = launchableKey !== antigravityLaunchableKey;
+  if (!rowChanged && !launchableChanged) return;
+  antigravityAgentRow = row;
+  antigravityLaunchableKey = launchableKey;
+  // Discovery rebuilds the list and adds this row itself; until it first completes, publishing
+  // would send only the configured agents.
+  if (!discoveryDone) return;
+  if (rowChanged) {
+    metadata.agents = overlayAcpAuthStatus(withAntigravityAgent(metadata.agents, row, configuredAgentIds), acpAuthStatus);
+    sendUp({ type: "agents_updated", runnerId: config.runnerId, agents: agentsForControlPlane(), editors: metadata.editors });
+  }
+  if (runnerSupportsProtocol(controlPlaneProtocolVersion, "antigravitySubscriptionUsage")) {
+    publishSubscriptionUsageInventory(false);
+    if (setup.status === "ready") {
+      void subscriptionUsage.refreshAntigravitySources()
+        .catch((error) => log(`Google Antigravity subscription usage refresh failed: ${errText(error)}`));
+    }
+  }
+}
+/** An Antigravity session launch (after the shared preparation): the setup's current executable,
+ * `agy acp`, and the setup's credential context, whose ambient credentials are dropped both from
+ * the inherited environment and from anything the preparation layered on. */
+async function prepareAntigravityLaunch(
+  meta: SessionMeta,
+): Promise<Pick<SessionLaunchPreparation, "scrubInheritedEnv" | "acpCompatibility" | "launchRefusal"> | undefined> {
+  if (meta.agentId !== ANTIGRAVITY_AGENT_ID || configuredAgentIds.has(ANTIGRAVITY_AGENT_ID) ||
+      meta.driver !== "acp" || meta.context.kind !== "native") return undefined;
+  // Only what a ready check verified and its install committed, once no install, update or check
+  // is running: a managed copy by its resolved generation path, never `current/agy`, which an
+  // update moves before verifying its candidate. The client asks again when it spawns (below).
+  const target = await antigravitySetup.verifiedLaunchTarget();
+  const launch = antigravitySessionLaunch(antigravitySetup.current(), target?.context ?? antigravitySetup.credentialContext(),
+    config.executionIsolation);
+  // Nothing verified (a failed check, or a rejected release a rollback could not undo): refuse,
+  // rather than run an executable no check passed.
+  if (!target) return { launchRefusal: acpCompatibilityFailure(launch.acpCompatibility, "start")! };
+  meta.command = target.command;
+  meta.args = [...launch.args];
+  meta.env = antigravitySessionEnvironment(meta.env, launch.scrubInheritedEnv, antigravitySetup.credentialContext(true));
+  // Isolation and preparation await before the spawn, and updates can commit meanwhile: the
+  // executable is resolved once more at the spawn itself, so it is always one the store keeps.
+  return { scrubInheritedEnv: launch.scrubInheritedEnv,
+    acpCompatibility: { ...launch.acpCompatibility, resolveLaunch: antigravityLaunchResolver(antigravitySetup) } };
+}
 const providerLoginSupervisor: ProviderLoginSupervisor = new ProviderLoginSupervisor({
   dataDir: config.dataDir,
-  configPath: parsed.configPath,
+  configPath: providerAccountsConfigPath,
   accounts: config.providerAccounts,
   agents: () => metadata.agents,
   resolveEnv: (agent) => runnerLocalAgentEnv(
@@ -949,6 +1133,7 @@ const providerLoginSupervisor: ProviderLoginSupervisor = new ProviderLoginSuperv
   },
   onAccountAdded: (account) => {
     providerAccountAuthStatus.set(account.id, "authenticated");
+    providerAccountReadiness.delete(account.id);
     sendUp({
       type: "agents_updated",
       runnerId: config.runnerId,
@@ -975,6 +1160,9 @@ const providerLoginSupervisor: ProviderLoginSupervisor = new ProviderLoginSuperv
   // #3239: Add Account with this control plane's grant creates a managed profile HOME.
   profiles: {
     root: managedProviderProfileRoot(),
+    // A umask-002 runner created `~/.agent-manager` group-writable. Tighten it when its group lets
+    // no one else write (a proven user-private group) or the owner chose Personal Machine.
+    groupWriteRepair: (uid, gid) => reviewerSecurity.policy === "personal_machine" || isUserPrivateGroup(uid, gid),
     create: async (home, provider, profileId, grantId) => {
       if (!attestation.instanceId || !providerProfileGrants.supportsProfiles()) {
         throw new Error("This control plane did not negotiate provider profiles.");
@@ -1003,6 +1191,7 @@ const providerLoginSupervisor: ProviderLoginSupervisor = new ProviderLoginSuperv
   } : {}),
   onAccountRemoved: (account) => {
     providerAccountAuthStatus.delete(account.id);
+    providerAccountReadiness.delete(account.id);
     sendUp({
       type: "agents_updated",
       runnerId: config.runnerId,
@@ -1036,7 +1225,7 @@ setCampaignCredentialRoots(() => {
     userHome: homedir(),
   });
 });
-store.scrubLegacyAgentEnv();
+store.scrubLegacyAgentEnv((count) => log(`Could not complete session metadata cleanup in ${count} directories`));
 const durableCommands = new DurableCommandStore(resolve(config.dataDir, "command-receipts"));
 durableCommands.prune();
 const sessionCommandReceipts = new SessionCommandReceiptStore(
@@ -1094,9 +1283,7 @@ const sessions: SessionManager = new SessionManager(() => {}, log, store, config
       }
     };
     assertPreparationCurrent();
-    meta.env = meta.adopted && !meta.agentId
-      ? adoptedLaunchEnvironment(meta)
-      : runnerLocalAgentEnv(meta.agentId, meta.driver, meta.context);
+    meta.env = sessionAgentEnvironment(meta);
     if (meta.providerCredentialHome && meta.providerAccountProvider) {
       Object.assign(meta.env, providerAccountEnvironment({
         provider: meta.providerAccountProvider,
@@ -1198,6 +1385,10 @@ const sessions: SessionManager = new SessionManager(() => {}, log, store, config
       }
       return { args: meta.args, managerRequired };
     } : undefined;
+    const antigravity = await prepareAntigravityLaunch(meta);
+    assertPreparationCurrent();
+    if (antigravity?.launchRefusal) return antigravity;
+    let antigravityMcp: SessionLaunchPreparation["antigravityMcp"];
     await provisionAgentControl(
       meta,
       {
@@ -1208,13 +1399,21 @@ const sessions: SessionManager = new SessionManager(() => {}, log, store, config
         registerCredential: registerAgentControlCredential,
         registerCredentialAndWait: registerAgentControlCredentialAndWait,
         orchestratorAgent: localAgent,
+        ...(antigravity?.acpCompatibility
+          ? { onAntigravityMcp: (server) => { antigravityMcp = server; } } : {}),
         executionIsolationMode: config.executionIsolation.mode,
         ...await providerAgentControlRelay(meta),
         orchestratorProjectPaths: config.workspaces.map((workspace) => workspace.path),
+        assistantProxy: assistantProxies,
+        assistantConfigDir: claudeHookHost.configDir,
       },
       log,
       agentControlHost,
     );
+    if (antigravity?.acpCompatibility && !antigravityMcp) {
+      sessions.noticeSessionLaunch(meta.sessionId,
+        "Wollipog MCP tools are unavailable for Antigravity. The current control plane or execution target does not support session Agent Control.");
+    }
     // #1499: a structured Codex launch carries the same `PreToolUse` guard a Codex TUI has had
     // since #1377. Without it the managed-worktree veto lives only in the driver's approval
     // handling, which is reachable only while every escalation is routed to the human — so
@@ -1281,6 +1480,8 @@ const sessions: SessionManager = new SessionManager(() => {}, log, store, config
       ...(codexLaunchArgs ? { codexLaunchArgs } : {}),
       sessionCommandCatalogProvenance: JSON.stringify(meta.sessionSlashCommandProvenance ?? null),
       ...(codexPrompts.outcome !== "not_applicable" ? { codexPrompts: launchPrompts } : {}),
+      ...antigravity,
+      antigravityMcp,
     };
   },
   createPromptImageFetcher({
@@ -1341,9 +1542,36 @@ const sessions: SessionManager = new SessionManager(() => {}, log, store, config
   attestation.instanceId,
 );
 sessions.onProviderAccountCooldown = publishProviderAccountInventory;
-const sharedDirectoryForbiddenRoots = [parsed.configPath,
+sessions.onTurnCompleted = ({ agentId, driver, context, providerAccountId }) => {
+  if (agentId) subscriptionUsage.noteTurnCompleted(agentId, driver, context, providerAccountId);
+};
+sessions.setDetachedClaudeEnvironment(sessionAgentEnvironment);
+// The same set prepareAntigravityLaunch consults: a configured agent with Antigravity's id gets no
+// Antigravity profile, so a managed worktree refuses it as it does any other ACP agent (#4901).
+sessions.setConfiguredAgentIds(configuredAgentIds);
+const sharedDirectoryForbiddenRoots = [parsed.configPath, providerAccountsConfigPath,
   ...(tokenFile ? [tokenFile] : []), ...config.providerAccounts.map((account) => account.directory)];
 sessions.configureSharedDirectories(config.workspaces, sharedDirectoryForbiddenRoots);
+const registeredLocationSwitchLookups = new Map<string, (path: string | null | undefined) => void>();
+sessions.setRegisteredLocationSwitchLookup((sessionId, { occurrenceId, workspaceId, repository }, phase) => {
+  const socket = ws;
+  if (!socket || socket.readyState !== WebSocket.OPEN || !registered) return Promise.resolve(undefined);
+  if (!runnerSupportsProtocol(controlPlaneProtocolVersion, "registeredLocationSwitch")) return Promise.resolve(null);
+  const requestId = randomUUID();
+  return new Promise<string | null | undefined>((resolve) => {
+    const finish = (path: string | null | undefined) => {
+      clearTimeout(timer);
+      registeredLocationSwitchLookups.delete(requestId);
+      resolve(path);
+    };
+    const timer = setTimeout(() => finish(undefined), 10_000);
+    timer.unref();
+    registeredLocationSwitchLookups.set(requestId, finish);
+    // A lookup belongs to this connection alone. Never queue it for replay on reconnect.
+    const message: RunnerToControlPlane = { type: "registered_location_switch_lookup", requestId, sessionId, occurrenceId, workspaceId, repository, phase };
+    try { socket.send(JSON.stringify(message)); } catch { finish(undefined); }
+  });
+});
 sessions.configureProviderProfiles({
   access: () => providerProfileGrants.access(),
   expectedProfileIdForHome: (home) => providerProfileGrants.expectedProfileIdForHome(home),
@@ -1357,8 +1585,8 @@ const providerProfileCommands: ProviderProfileCommandDeps = {
   revoke: (home, provider, profileId, grantId) => sessions.revokeProviderProfileGrant(home, provider, profileId, grantId),
   retire: (home, provider, expectedProfileId) => sessions.retireProviderAccountHome(home, provider, expectedProfileId),
   profileRoot: managedProviderProfileRoot(),
-  captureAccountsPreimage: () => captureProviderAccountsConfigPreimage(parsed.configPath, config.providerAccounts),
-  persistAccounts: (accounts, preimage) => writeProviderAccountsConfig(parsed.configPath, accounts, preimage),
+  captureAccountsPreimage: () => captureProviderAccountsConfigPreimage(providerAccountsConfigPath, config.providerAccounts),
+  persistAccounts: (accounts, preimage) => writeProviderAccountsConfig(providerAccountsConfigPath, accounts, preimage),
   removeAccount: (accountId, options) => providerLoginSupervisor.removeAccount(accountId, options),
   publish: () => publishProviderAccountInventory(),
   log,
@@ -1384,6 +1612,7 @@ const unguardedAgentTuis = new UnguardedAgentTuiRegistry();
 const reviewWriters = new ReviewWriterRegistry(process.platform === "linux"
   ? join(config.dataDir, "unprotected-agent-writers") : undefined);
 sessions.setReviewWriterRegistry(reviewWriters);
+sessions.setProviderProcessOwnership(providerProcesses);
 const shells = new ShellManager({
   onOutput: (shellId, sessionId, stream, data, seq) => {
     if (ws && ws.readyState === WebSocket.OPEN && registered) {
@@ -1394,7 +1623,7 @@ const shells = new ShellManager({
     unguardedAgentTuis.exited(shellId);
     sendUp({ type: "shell_exit", sessionId, shellId, code, outputSeq });
   },
-}, undefined, reviewWriters);
+}, undefined, reviewWriters, providerProcesses);
 sessions.setWorktreeShellRetirement((sessionId, context, path) =>
   shells.closeForWorktree(sessionId, context, path));
 // Keep the Claude managed-worktree guard's protection set live: a worktree created, activated,
@@ -1426,6 +1655,8 @@ sessions.setGuardStateSandbox({
         ...(launched && launched !== settings ? [launched] : []),
         claudeHookGuardPath(settings),
         managedWorktreeGuardSocketDirectory(claudeHookHost.configDir, meta.sessionId),
+        // An Assistant thread's proxy server entry (#4663): only its own session may read its relay key.
+        ...(meta.assistant ? [assistantMcpConfigPath(claudeHookHost.configDir, meta.sessionId)] : []),
       ],
       socket: managedWorktreeGuardSocketPath(claudeHookHost.configDir, meta.sessionId),
       ...(managerHook
@@ -1547,6 +1778,13 @@ function projectMessageForCurrentProtocol(msg: RunnerToControlPlane): RunnerToCo
   }
   if (msg.type === "policy_hook_decision_recorded" &&
       !runnerSupportsProtocol(controlPlaneProtocolVersion, "nativePolicyHookEvents")) return null;
+  if (
+    msg.type === "subscription_usage_updated" ||
+    msg.type === "subscription_usage_inventory" ||
+    msg.type === "subscription_usage_refresh_result"
+  ) {
+    return projectSubscriptionUsageMessageForProtocol(msg, controlPlaneProtocolVersion);
+  }
   return projectRunnerMessageForProtocol(msg, controlPlaneProtocolVersion);
 }
 
@@ -1561,6 +1799,7 @@ function sendUp(msg: RunnerToControlPlane): void {
     removeAgentControlFiles(msg.sessionId, agentControlHost.configDir);
     void agentControlRelays.close(msg.sessionId);
     void agentControlFifoRelays?.close(msg.sessionId);
+    void assistantProxies.revoke(msg.sessionId);
     for (const [key, pending] of pendingAgentControlRegistrations) {
       if (!key.startsWith(`${msg.sessionId}\0`)) continue;
       clearTimeout(pending.timer);
@@ -1570,7 +1809,10 @@ function sendUp(msg: RunnerToControlPlane): void {
   }
   // A provider-reported email answers one live request. Never hold it in the reconnect buffer:
   // the waiting HTTP request cannot outlive this socket, so a buffered copy has no recipient.
-  const ephemeral = msg.type === "inspect_provider_authentication_result";
+  // Google Antigravity setup frames are connection-local too (#4780): registration republishes the
+  // current setup, so a buffered copy could only reach an older peer or overwrite a newer report.
+  const ephemeral = msg.type === "inspect_provider_authentication_result" ||
+    msg.type === "antigravity_setup_updated" || msg.type === "antigravity_setup_result";
   if (ws && ws.readyState === WebSocket.OPEN && registered) {
     let projected: RunnerToControlPlane | null;
     try {
@@ -1633,6 +1875,7 @@ function durableLifecycle(handle: DurableCommandHandle): DurableCommandLifecycle
   };
   return {
     commandId: handle.commandId,
+    ...(handle.issueClosureResume ? { issueClosureResume: true as const } : {}),
     beginSteering: () => {
       const prepared = handle.beginSteering();
       if (!prepared) sendDurableUpdate(handle.current);
@@ -1729,7 +1972,6 @@ reviewSessionLauncher.releaseAll();
 const pullRequestWatcher = new PullRequestWatcher({
   gh: contextGhRunner({ kind: "native" }, process.cwd()),
   send: (update) => sendUp(update),
-  log,
 });
 sessions.setReviewSessions({
   markPreparing: (sessionId) => reviewSessionLauncher.markPreparing(sessionId),
@@ -2199,6 +2441,10 @@ function runDiscovery(refreshModels = false, refreshSubscriptionUsage = true): P
 }
 
 async function discoverAndPublish(refreshModels: boolean, refreshSubscriptionUsage: boolean): Promise<readonly AgentDefinition[]> {
+  // Google Antigravity's row comes from its setup, not from this pass. A setup that found no agy
+  // re-checks here once one appears; its outcome publishes the row as Check Again's does.
+  void antigravitySetup.recheckIfRuntimeAppeared().catch((error) =>
+    log(`Google Antigravity setup re-check after agy reappeared failed: ${errText(error)}`));
   const registryPromise = config.features.acpRegistry
     ? discoverRegistryAgents({
         dataDir: config.dataDir,
@@ -2263,6 +2509,7 @@ async function discoverAndPublish(refreshModels: boolean, refreshSubscriptionUsa
     if (runtime.capabilities) acpAuthStatus.set(agent.id, { capabilities: runtime.capabilities });
     else acpAuthStatus.delete(agent.id);
   }
+  metadata.agents = withAntigravityAgent(metadata.agents, antigravityAgentRow, configuredAgentIds);
   metadata.agents = overlayAcpAuthStatus(metadata.agents, acpAuthStatus);
   metadata.editors = editors;
   if (refreshModels && metadata.executionTargets) {
@@ -2276,14 +2523,31 @@ async function discoverAndPublish(refreshModels: boolean, refreshSubscriptionUsa
       if (billing) providerAccountBilling.set(account.id, billing);
     }),
     failed: (account) => log(`${account.provider} provider-account authentication probe failed`),
+    observed: (account, report) => providerAccountReadiness.set(account.id, report),
   });
   for (const [accountId, status] of accountStatus) providerAccountAuthStatus.set(accountId, status);
   metadata.agents = projectProviderAccountDiscoveryReadiness(metadata.agents, config.providerAccounts, accountStatus,
     (account) => providerProfileGrants.usable(account));
+  metadata.agents = metadata.agents.map((agent) => {
+    if (agent.driver !== "claude-code" && agent.driver !== "codex-app-server") return agent;
+    const installationReport = agent.providerReadiness ?? providerReadinessObservation(agent, agent.authStatus ?? "unknown");
+    const accountId = agent.defaultProviderAccountId ?? agent.providerAccountReadiness?.defaultAccountId;
+    const accountReport = accountId ? providerAccountReadiness.get(accountId) : undefined;
+    return { ...agent, providerReadiness: mergeInstallationAndAccountReadiness(installationReport, accountReport) };
+  });
   log(JSON.stringify({ event: "provider_discovery_completed", runnerId: config.runnerId,
     nativeProbeHome: "isolated", agents: metadata.agents.length,
+    checkedAt: Date.now(),
+    inUse: metadata.agents.filter((agent) => agent.providerReadiness?.reason === "in_use").length,
+    restricted: metadata.agents.filter((agent) => agent.providerReadiness?.reason === "restricted").length,
+    uninspected: metadata.agents.filter((agent) => agent.providerReadiness?.reason === "unknown").length,
     available: metadata.agents.filter((agent) => agent.available === true).length,
     signInRequired: metadata.agents.filter((agent) => agent.authStatus === "unauthenticated").length }));
+  // The setup can settle while this pass awaits after its merge above (for example the re-check
+  // this pass started). Before the first pass completes, publishAntigravityAgent only records the
+  // row, so take the latest one here or the list this pass sends would omit it until the next pass.
+  metadata.agents = overlayAcpAuthStatus(withAntigravityAgent(metadata.agents, antigravityAgentRow, configuredAgentIds),
+    acpAuthStatus);
   discoveryDone = true;
   const extra = metadata.agents.length - configAgents.length;
   log(
@@ -2333,6 +2597,7 @@ sessionCommandRecoveryTimer.unref?.();
 // transport stays unavailable.
 const credentialRegistrationRetryTimer = setInterval(() => {
   resendAgentControlRegistrations(CREDENTIAL_REGISTRATION_RETRY_MS);
+  resendAssistantRegistrations();
   resendPolicyHookRegistrations(CREDENTIAL_REGISTRATION_RETRY_MS);
 }, CREDENTIAL_REGISTRATION_RETRY_MS);
 credentialRegistrationRetryTimer.unref?.();
@@ -2415,6 +2680,10 @@ function handleCommand(msg: ControlPlaneToRunner): void {
       backoff = INITIAL_BACKOFF_MS;
       registered = true;
       controlPlaneProtocolVersion = msg.protocolVersion ?? null;
+      // Before anything that can throw (session recovery writes metadata): a setup that changed
+      // after the register frame was built must still reach this control plane.
+      publishAntigravitySetupOnRegistration();
+      sessions.reconcileRunnerRestartRecovery(msg.rootOrchestratorSessionIds);
       skillStateReporter.resumeRequests(runnerSupportsProtocol(controlPlaneProtocolVersion, "skillRequestResumption")
         ? msg.pendingSkillRequests : undefined);
       harnessInstallationChoices = synchronizedHarnessChoices(controlPlaneProtocolVersion, msg.harnessInstallationChoices);
@@ -2450,6 +2719,7 @@ function handleCommand(msg: ControlPlaneToRunner): void {
       flushOutbox();
       // Whatever registration the previous socket lost, this control plane has not seen (#1841).
       resendAgentControlRegistrations(0);
+      resendAssistantRegistrations();
       resendPolicyHookRegistrations(0);
       policyHookRegistrationGeneration++;
       // Registration snapshots are sent before the control plane's protocol version is known, so
@@ -2664,6 +2934,12 @@ function handleCommand(msg: ControlPlaneToRunner): void {
       }).then(sendUp));
       break;
     }
+    case "run_campaign_command": {
+      runCommandTask("run_campaign_command", sessions.runConfinedCampaignCommand(msg, {
+        agentEnv: (meta) => runnerLocalAgentEnv(meta.agentId, meta.driver, meta.context),
+      }).then(sendUp));
+      break;
+    }
     case "reconcile_workflow_action": {
       runCommandTask("reconcile_workflow_action", sessions.reconcileWorkflowAction(msg.sessionId, {
         occurrenceId: msg.occurrenceId,
@@ -2706,6 +2982,13 @@ function handleCommand(msg: ControlPlaneToRunner): void {
       }));
       break;
     }
+    case "assistant_credential_registered":
+      assistantProxies.acknowledge(msg.sessionId, msg.tokenHash, msg.accepted, msg.expiresAt, msg.error);
+      break;
+    case "assistant_credential_revoked":
+      // The thread was archived or its connection revoked: forget the credential, stop the proxy.
+      void assistantProxies.revoke(msg.sessionId);
+      break;
     case "agent_control_credential_registered":
       try {
         const pendingKey = agentControlRegistrationKey(msg.sessionId, msg.tokenHash);
@@ -2772,7 +3055,7 @@ function handleCommand(msg: ControlPlaneToRunner): void {
       }
       if (msg.artifactUploads) sessions.setArtifactUploads(msg.sessionId, msg.artifactUploads);
       if (msg.projectMemory) sessions.setProjectMemory(msg.sessionId, msg.projectMemory);
-      sessions.prompt(msg.sessionId, msg.text, msg.images, msg.slashCommand, msg.config);
+      sessions.promptFromControlPlane(msg);
       break;
     case "steer_session": {
       handleSteerSessionMessage(msg, sessions, sendUp);
@@ -2867,21 +3150,7 @@ function handleCommand(msg: ControlPlaneToRunner): void {
         startTrackedSession(msg.command, lifecycle);
       } else if (msg.command.type === "prompt_session") {
         try {
-          sessions.prompt(
-            msg.command.sessionId,
-            msg.command.text,
-            msg.command.images,
-            msg.command.slashCommand,
-            msg.command.config,
-            lifecycle,
-            false,
-            undefined,
-            false,
-            undefined,
-            undefined,
-            undefined,
-            Boolean(msg.command.campaignContinuation || msg.command.reviewContinuation),
-          );
+          sessions.promptFromControlPlane(msg.command, lifecycle);
         } catch (error) {
           lifecycle.failed(`prompt acceptance failed: ${errText(error)}`);
         }
@@ -3026,6 +3295,7 @@ function handleCommand(msg: ControlPlaneToRunner): void {
       removeAgentControlFiles(msg.sessionId, agentControlHost.configDir);
       void agentControlRelays.close(msg.sessionId);
       void agentControlFifoRelays?.close(msg.sessionId);
+      void assistantProxies.revoke(msg.sessionId);
       break;
     case "resolve_permission":
       sessions.resolvePermission(msg.sessionId, msg.requestId, msg.optionId, msg.resolvedByParentSessionId, msg.resolvedBy,
@@ -3127,6 +3397,7 @@ function handleCommand(msg: ControlPlaneToRunner): void {
         worktree?: SessionWorktreeView;
         isolation?: import("@wollipog/protocol").SessionWorktreeIsolationNotice;
         retirement?: import("@wollipog/protocol").SessionWorktreeRetirementResult;
+        retirementState?: import("@wollipog/protocol").CampaignWorktreeRetirementState;
         refDeletion?: import("@wollipog/protocol").SessionWorktreeRefDeletionResult;
         path?: ".wollipog.json";
         detected?: string[];
@@ -3146,10 +3417,18 @@ function handleCommand(msg: ControlPlaneToRunner): void {
               ? sessions.retryWorktreeSetup(msg.sessionId, msg.path)
               : msg.operation === "generate_setup"
                 ? sessions.generateWorktreeSetupConfig(msg.sessionId)
+                : msg.operation === "reconcile_removal"
+                  ? sessions.reconcileCampaignWorktreeRemoval(msg.sessionId, msg.path, msg.worktreeId, msg.requestId)
+                : msg.operation === "inspect_retirement"
+                  ? sessions.campaignWorktreeRetirement(msg.sessionId, { operation: "inspect", path: msg.path })
+                : msg.operation === "confirm_retirement"
+                  ? sessions.campaignWorktreeRetirement(msg.sessionId, { operation: "confirm", state: msg.state,
+                    userId: msg.confirmedBy.userId, at: msg.confirmedBy.at })
                 : msg.operation === "delete_refs"
                   ? sessions.deleteWorktreeRefs(msg.sessionId, msg.path, msg.refs)
                   : sessions.discardWorktree(msg.sessionId, msg.path, {
                   requireDelivered: msg.operation === "discard" && msg.requireDelivered === true,
+                  campaignDeliveredPullRequests: msg.operation === "discard" ? msg.campaignDeliveredPullRequests : undefined,
                 });
       void operation.then((result) => {
         if (result.retirement?.status === "deferred" &&
@@ -3166,6 +3445,7 @@ function handleCommand(msg: ControlPlaneToRunner): void {
           ...(result.worktree ? { worktree: result.worktree } : {}),
           ...(result.isolation ? { isolation: result.isolation } : {}),
           ...(result.retirement ? { retirement: result.retirement } : {}),
+          ...(result.retirementState ? { retirementState: result.retirementState } : {}),
           ...(result.refDeletion ? { refDeletion: result.refDeletion } : {}),
           ...(result.path && result.detected ? { generatedSetup: { path: result.path, detected: result.detected } } : {}),
         });
@@ -3211,6 +3491,40 @@ function handleCommand(msg: ControlPlaneToRunner): void {
       log("rediscover requested");
       void runDiscovery(true);
       break;
+    case "antigravity_setup": {
+      if (!runnerSupportsProtocol(controlPlaneProtocolVersion, "antigravitySetup")) break;
+      const reply = (result: { ok: true } | { ok: false; error: string }) => sendUp({
+        type: "antigravity_setup_result", requestId: msg.requestId, ...result, setup: antigravitySetupForPeer(antigravitySetup.current()),
+      });
+      if (msg.runnerId !== config.runnerId) { reply({ ok: false, error: "Google Antigravity setup targeted a different machine." }); break; }
+      try {
+        if (msg.action === "check") {
+          // The reply confirms the check started; its outcome arrives as antigravity_setup_updated.
+          // A person's check also reads Google's latest release, to offer an update.
+          void antigravitySetup.check("always");
+        } else if (msg.action === "start_sign_in") {
+          antigravitySetup.startSignIn();
+        } else if (msg.action === "submit_code") {
+          antigravitySetup.submitCode(msg.operationId ?? "", msg.code ?? "");
+        } else if (msg.action === "cancel_sign_in") {
+          antigravitySetup.cancelSignIn(msg.operationId ?? "");
+        } else if (msg.action === "install") {
+          // v404: an explicit Install or Update. Progress and outcome arrive as antigravity_setup_updated.
+          if (!runnerSupportsProtocol(controlPlaneProtocolVersion, "antigravityManagedInstall")) {
+            reply({ ok: false, error: "Update the control plane to install Google Antigravity from Connections." });
+            break;
+          }
+          antigravitySetup.startInstall();
+        } else {
+          reply({ ok: false, error: "Unknown Google Antigravity setup action." });
+          break;
+        }
+        reply({ ok: true });
+      } catch (error) {
+        reply({ ok: false, error: errText(error) });
+      }
+      break;
+    }
     case "configure_runner_capacity":
       if (!runnerSupportsProtocol(controlPlaneProtocolVersion, "machineRunnerCapacity")) break;
       if (sessions.configureCapacity(msg)) {
@@ -3244,9 +3558,14 @@ function handleCommand(msg: ControlPlaneToRunner): void {
         });
         break;
       }
+      const refreshOptions = msg.staleOnly === true
+        ? { staleOnly: true, ...(typeof msg.maxAgeMs === "number" ? { maxAgeMs: msg.maxAgeMs } : {}) }
+        : undefined;
       void (msg.providerAccountId
-        ? subscriptionUsage.refreshAccount(msg.providerAccountId)
-        : subscriptionUsage.refreshAll())
+        ? subscriptionUsage.refreshAccount(msg.providerAccountId, refreshOptions)
+        : msg.sourceId
+          ? subscriptionUsage.refreshSourceById(msg.sourceId, refreshOptions)
+          : subscriptionUsage.refreshAll(refreshOptions))
         .then((snapshots) => sendUp({
           type: "subscription_usage_refresh_result",
           requestId: msg.requestId,
@@ -3272,9 +3591,20 @@ function handleCommand(msg: ControlPlaneToRunner): void {
         });
         break;
       }
+      if (msg.accountId !== undefined && msg.newAccountId !== undefined) {
+        sendUp({
+          type: "provider_login_result",
+          requestId: msg.requestId,
+          action: "start",
+          ok: false,
+          error: "Provider sign-in cannot name both a new and an existing account.",
+        });
+        break;
+      }
       runCommandTask("start_provider_login", providerLoginSupervisor.startAccount(
         msg.accountId ? { accountId: msg.accountId } : {
           provider: msg.provider!, label: msg.label!,
+          newAccountId: msg.newAccountId,
           // A managed profile needs a v225 control plane's grant; anything else keeps today's HOME.
           ...(typeof msg.profileGrantId === "string" && runnerSupportsProtocol(controlPlaneProtocolVersion, "providerProfiles")
             ? { profileGrantId: msg.profileGrantId } : {}),
@@ -3291,7 +3621,7 @@ function handleCommand(msg: ControlPlaneToRunner): void {
         requestId: msg.requestId,
         action: "start",
         ok: false,
-        error: errText(error),
+        ...providerLoginStartFailure(error),
       })));
       break;
     case "import_provider_credential": {
@@ -3575,10 +3905,19 @@ function handleCommand(msg: ControlPlaneToRunner): void {
         }),
       ));
       break;
+    case "assistant_harness_readiness":
+      sendUp({
+        type: "assistant_harness_readiness_result",
+        requestId: msg.requestId,
+        ok: sessions.assistantHarnessReady(msg),
+      });
+      break;
     case "switch_session_provider_account":
       runCommandTask(
         "switch_session_provider_account",
-        sessions.switchProviderAccount(msg.sessionId, msg.providerAccountId).then((result) =>
+        (msg.assistantThread
+          ? sessions.changeAssistantThreadAccount(msg.sessionId, msg.providerAccountId, msg.assistantThread)
+          : sessions.switchProviderAccount(msg.sessionId, msg.providerAccountId)).then((result) =>
           sendUp({
             type: "switch_session_provider_account_result",
             requestId: msg.requestId,
@@ -3602,6 +3941,11 @@ function handleCommand(msg: ControlPlaneToRunner): void {
           }),
         ),
       );
+      break;
+    case "registered_location_switch_lookup_result":
+      if (typeof msg.workspacePath === "string" || msg.workspacePath === null) {
+        registeredLocationSwitchLookups.get(msg.requestId)?.(msg.workspacePath);
+      }
       break;
     case "prepare_session_role":
       runCommandTask("prepare_session_role", sessions.prepareSessionRole(msg, () => {
@@ -3833,6 +4177,8 @@ function handleCommand(msg: ControlPlaneToRunner): void {
               executionIsolationMode: config.executionIsolation.mode,
               ...await providerAgentControlRelay(prepared),
               orchestratorProjectPaths: config.workspaces.map((workspace) => workspace.path),
+              assistantProxy: assistantProxies,
+              assistantConfigDir: claudeHookHost.configDir,
             }, log, agentControlHost);
           },
           // A Codex TUI denies the runner's hook state directory through its own sandbox (#1336).
@@ -4011,7 +4357,7 @@ async function sessionFilesTarget(
   }
   if (failure) {
     return { invalid: `the session's worktree could not be verified: ${failure}` +
-      ` — restore ${latest.worktreePath} or select another worktree for this session` };
+      ` — restore ${latest.worktreePath ?? latest.worktreeRecovery?.selectedPath} or select another worktree for this session` };
   }
   return { root: latest.worktreePath ?? latest.repoPath, context: latest.context, meta: latest };
 }
@@ -4212,7 +4558,7 @@ async function handleListExternal(requestId: string, agentId?: string): Promise<
       selectedDriver && selectedDriver !== "acp"
         ? Promise.resolve([])
         : listAcpExternalSessions(
-          selectedAgent ? [selectedAgent] : metadata.agents,
+          withoutAntigravityAgent(selectedAgent ? [selectedAgent] : metadata.agents, configuredAgentIds),
           knownAcp,
           (reportedAgentId, capabilities) => {
             updateAgentAuthStatus(reportedAgentId, { capabilities });
@@ -4250,9 +4596,10 @@ async function handleAdopt(msg: AdoptSessionMessage): Promise<void> {
   let adoptedProviderState: SessionMeta["adoptedProviderState"];
   let adoptionEvents: SessionEventPayload[] | undefined;
   if (claimedAcpAgentId) {
-    const agent = configuredAcpAgent(metadata.agents, claimedAcpAgentId);
+    const adoptable = withoutAntigravityAgent(metadata.agents, configuredAgentIds);
+    const agent = configuredAcpAgent(adoptable, claimedAcpAgentId);
     if (!agent) return fail("that ACP agent is not configured or available on this box");
-    const found = await findAcpExternalSession(metadata.agents, claimedAcpAgentId, claimed.agentSessionId);
+    const found = await findAcpExternalSession(adoptable, claimedAcpAgentId, claimed.agentSessionId);
     if (!found) return fail("that ACP session was not found on the selected agent");
     descriptor = found.descriptor;
     launch = launchForAcpAgent(agent);
@@ -4376,21 +4723,15 @@ const GIT_MUTATIONS = new Set<GitAction["kind"]>([
   "discard_file",
   "commit",
   "open_pr",
-  "pod_reconcile",
+  "merge_pull_request",
 ]);
 
 /** Run a git/PR action in a session worktree and report the result upstream. */
 async function handleGitAction(msg: GitActionRequestMessage): Promise<void> {
   if (!GIT_MUTATIONS.has(msg.action.kind)) return runOneGitAction(msg);
   const receivedAt = Date.now();
-  // Reconciliation reads the source head and mutates the target, so it owns both session queues.
-  // This closes the race with a source-side commit that was already in flight (or arrives while
-  // the merge runs), even though the control plane also rejects new overlapping API mutations.
-  const lockedSessionIds = msg.action.kind === "pod_reconcile"
-    ? [...new Set([msg.sessionId, msg.action.sourceSessionId])].sort()
-    : [msg.sessionId];
-  const priors = lockedSessionIds.map((sessionId) => gitActionQueues.get(sessionId) ?? Promise.resolve());
-  const run = Promise.all(priors).then(() => {
+  const prior = gitActionQueues.get(msg.sessionId) ?? Promise.resolve();
+  const run = prior.then(() => {
     // A mutation that waited past the control plane's timeout has already been reported as
     // FAILED to the caller — executing it now would silently diverge (ghost commits). Expire it.
     const budget = msg.timeoutMs ?? 30_000;
@@ -4405,12 +4746,10 @@ async function handleGitAction(msg: GitActionRequestMessage): Promise<void> {
     }
     return runOneGitAction(msg);
   });
-  for (const sessionId of lockedSessionIds) gitActionQueues.set(sessionId, run);
+  gitActionQueues.set(msg.sessionId, run);
   await run.finally(() => {
     // Only the tail entry cleans up — a newer request may have chained past this one.
-    for (const sessionId of lockedSessionIds) {
-      if (gitActionQueues.get(sessionId) === run) gitActionQueues.delete(sessionId);
-    }
+    if (gitActionQueues.get(msg.sessionId) === run) gitActionQueues.delete(msg.sessionId);
   });
 }
 
@@ -4421,14 +4760,8 @@ async function runOneGitAction(msg: GitActionRequestMessage): Promise<void> {
     // (never captured vs capture failed) — gitDiff words its error differently for each.
     const meta = store.readMeta(msg.sessionId);
     const execution = resolveGitActionExecution(msg.worktreePath, msg.action, meta);
-    const data = await withGitExecutionContext(execution.context.context ?? { kind: "native" }, async () => {
-      if (msg.action.kind !== "pod_reconcile") {
-        return runGitAction(execution.cwd, msg.action, execution.context);
-      }
-      const source = store.readMeta(msg.action.sourceSessionId);
-      const resolved = validatePodReconciliationMetadata(execution.cwd, meta, source);
-      return { podReconciliation: await runPodReconcile(execution.cwd, resolved.sourceWorktreePath, msg.action) };
-    });
+    const data = await withGitExecutionContext(execution.context.context ?? { kind: "native" }, () =>
+      runGitAction(execution.cwd, msg.action, execution.context));
     if (msg.action.kind === "open_pr" && (data.pr?.created ?? data.pr?.createdWithGh)) {
       await sessions.linkWorktreePullRequest(
         msg.sessionId,
@@ -4437,6 +4770,10 @@ async function runOneGitAction(msg: GitActionRequestMessage): Promise<void> {
         data.pr.provider,
         data.pr.kind,
       );
+    }
+    if (msg.action.kind === "merge_pull_request" && data.mergeResult?.outcome === "enqueued") {
+      // The Inbox shows the queued state now rather than at the next reconciliation.
+      void sessions.refreshWorktreeMergeQueueNow(msg.sessionId, execution.cwd, msg.action.pullRequestUrl);
     }
     sendUp({ type: "git_result", requestId: msg.requestId, ok: true, data });
   } catch (err) {
@@ -4508,6 +4845,7 @@ function connect(): void {
     stopHeartbeat();
     registered = false;
     forgetAgentControlRegistrationAnswers();
+    for (const finish of registeredLocationSwitchLookups.values()) finish(undefined);
     controlPlaneProtocolVersion = null;
     automaticAccountSwitchConfigurationSynchronized = false;
     sessions.setAutomaticAccountSwitchAuthorityReady(false);
@@ -4560,6 +4898,7 @@ function shutdown(exitCode = 0): void {
   });
   bestEffort("stop subscription usage", () => subscriptionUsage.shutdown());
   bestEffort("stop provider sign-ins", () => providerLoginSupervisor.shutdown());
+  bestEffort("stop Google Antigravity sign-in and install", () => antigravitySetup.shutdown());
   // Track whether every provider driver was disposed. If not (a dispose threw), a provider may still
   // be alive with no registered kill, so we must NOT release its provider-home lease below even if
   // waitForPendingKills reports "reaped" — releasing it could let a replacement runner share the HOME.
@@ -4572,6 +4911,7 @@ function shutdown(exitCode = 0): void {
   // The FIFO channels close synchronously: their directories are unlistable, so one left behind
   // would block an ordinary recursive delete of the data directory until the next startup sweep.
   bestEffort("close Agent Control relays", () => { void agentControlRelays.closeAll(); agentControlFifoRelays?.closeAllNow(); });
+  bestEffort("close Assistant thread proxies", () => { void assistantProxies.closeAll(); });
   // Providers that exited normally may have intentional background descendants retained under
   // their session boundary. Runner shutdown is the final owner and must drain every such scope.
   bestEffort("register retained descendant cleanup", () => terminateDescendantBoundariesAfterPendingKills());
@@ -4599,7 +4939,7 @@ function shutdown(exitCode = 0): void {
           } catch (error) {
             log(`shutdown retirement proof failed: ${errText(error)}`);
           }
-          if (!providerBoundaryEmpty) log("provider-HOME boundary is still populated or uninspectable; a detached provider review controller can retain ownership until its work finishes");
+          if (!providerBoundaryEmpty) log("provider-HOME boundary is still populated or uninspectable; retaining provider-HOME leases until containment is proven empty");
           if (!await sessions.releaseProviderHomeLeasesAfterShutdown(processTreesReaped && providerBoundaryEmpty)) {
             log("process-tree cleanup was incomplete — retaining provider-home lease; inspect the preceding survivor diagnostic before restarting this runner");
           }
@@ -4626,6 +4966,8 @@ function shutdown(exitCode = 0): void {
 
 // Wrapped so the signal name Node passes as the listener's first argument is never mistaken for
 // shutdown()'s exitCode.
+// The runner holds credentials in memory; a same-user agent must not open its inspector (#4663).
+refuseSignalInspector(process, log);
 process.on("SIGINT", () => shutdown());
 process.on("SIGTERM", () => shutdown());
 process.on("SIGHUP", () => shutdown());
@@ -4664,6 +5006,8 @@ log(
 // Probe installed agents in the background; results are advertised on register or
 // pushed via agents_updated once discovery completes.
 void runDiscovery();
+// At start, Google's latest release is read only when a managed copy exists, to offer its update.
+void antigravitySetup.check("if_managed");
 // Claude Code can update itself while the runner remains connected. A bounded periodic pass
 // notices the new version and refreshes its flags/auth/slash commands; model discovery is already
 // keyed by version, so a changed binary automatically bypasses the prior version's cache entry.

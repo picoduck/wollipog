@@ -191,6 +191,49 @@ nothing before it is counted or trusted, and any other pre-init event is still r
 records `system/ui_invalidate` as the pin's baseline (`REVIEWER_PIN_PRE_INIT_EVENTS`), reports any
 difference as changed, and feeds the whole stream, notice included, to the production parser.
 
+### Claude Code 2.1.333 Disposition (#5023)
+
+A bounded, credential-free local replay on 2026-12-01 reproduced the scheduled run
+[46527647750](https://github.com/picoduck/wollipog/actions/runs/46527647750/job/142232865686).
+The single pre-init notice has the same five fields as 2.1.296 plus `written_at`, a string
+in ISO UTC millisecond timestamp form. The exact-key production parser intentionally refuses
+this six-field record. This is a measured compatibility change, not a defect in that refusal.
+The retained scheduled artifact 15430558055 recorded the refusal but lacked field details.
+
+Keep the production parser and reviewer pin at 2.1.296. The probe alone recognizes this exact
+notice on releases at or above 2.1.333 and reports **optional drift**, explicitly retaining the production refusal.
+It independently replays the stream with only `written_at` removed, substituting only the
+usual version equality, to verify startup, session binding, scoped tool use and priced result.
+An unknown field or event, repeated notice, session mismatch, widened tool
+surface or missing pricing still fails. Unavailable or incomplete measurements remain failures.
+This disposition does not establish live image understanding or authorize a pin upgrade.
+
+### Claude Code 2.1.334–2.1.335 Disposition (#5069)
+
+Credential-free local measurements on 2026-12-03 reproduced the refusals from
+[2.1.334 run 46828089081](https://github.com/picoduck/wollipog/actions/runs/46828089081/job/143278073174)
+and [2.1.335 run 47096697310](https://github.com/picoduck/wollipog/actions/runs/47096697310/job/144219446511).
+The retained reports show matching flags and pre-init event types but omit field details.
+Scratch npm installations of both exact releases were measured with the existing `reviewer-pin`
+probe: isolated homes/configuration, dummy credentials, scripted loopback Messages API, production
+reviewer arguments/environment and `strace`. Each measurement recorded two traced CLI runs and no
+destination besides the stub (`POST /v1/messages`). No global installation or signed-in home was used.
+
+Both releases emit exactly one pre-init `system/ui_invalidate` notice with six string fields:
+`type`, `subtype`, `event`, `uuid`, `session_id`, and `written_at`. Removing only `written_at`
+passes the production five-field notice validator; the timestamp matches the same ISO UTC
+millisecond form observed in 2.1.333. There is no additional field or event difference. The original
+stream is intentionally refused by production; the probe defect was restricting the known
+shape's disposition to one version. After the fix, both releases report **optional drift** and
+pass the replay's remaining startup, session, scoped tool and pricing checks.
+
+The disposition now applies from 2.1.333 onward, including future releases, only when that exact
+shape and the complete remaining contract match. It removes only `written_at` from the single
+notice immediately preceding init. Unknown fields/events, different ordering, repeated notices,
+CLI-version or session mismatches, tool-scope changes and missing pricing still fail. Releases
+before 2.1.333 retain their existing behavior. The production parser and 2.1.296 pin are unchanged;
+this advisory does not authorize a pin upgrade.
+
 ## Excluded Probes
 
 | Command / Behaviour | Reason |

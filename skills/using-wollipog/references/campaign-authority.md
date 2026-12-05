@@ -32,6 +32,8 @@ through its normal review and merge gates. A committed policy change does not ch
 session's higher-priority instructions or installed skills. Continue independent work while a
 required decision is pending.
 
+## First Report
+
 Full Control launches with zero overhead: no form, budget, preflight panel or question comes before
 the first message. The root Orchestrator (no parent session) therefore makes this preflight visible
 after launch, in one user-visible first report posted after `get_campaign` and before its first
@@ -50,9 +52,21 @@ after launch, in one user-visible first report posted after `get_campaign` and b
   its exact source file and quoted requirement, and that each such gate will reach the owner typed
   as described below, never only in prose.
 
-The report is not a question: it asks nothing, waits for nobody, and the root continues in the same
-turn. A nested Orchestrator does not repeat it. The always-injected Orchestrator preset carries the
-same requirement.
+The always-injected Orchestrator preset carries this Full Control authority preflight. A nested
+Orchestrator does not repeat it.
+
+When running `orchestrate-issues`, disclose usage risk if the campaign has no cost ceiling or
+accounting is unpriced. Include it in the Full Control first report or in the Custom root's first
+selection or status report before dispatch. Read the campaign-wide ceiling from
+`budget.authority.costUsd` in `get_campaign`. The `limits.costBudgetUsd` field covers only the root
+session. State how many children you plan to run at once, the applicable concurrency ceiling, and
+the fixed child model and effort from `get_campaign.behavior`.
+For Automatic dimensions, give the planned values if known and confirm the choices in the selection
+table. Warn that parallel work and reviews can exhaust a provider subscription allowance. Suggest
+a concrete conservative concurrency the owner could set, or a cost ceiling when accounting is
+priced. Keep existing settings and guardrails.
+
+Post the report and continue in the same turn, without asking for an answer.
 
 When the owner's first message started the campaign, the server reads no scope from it: the root's
 first campaign action, right after the report, is proposing the initial scope with
@@ -71,13 +85,16 @@ epic the person approves (one issue with members) or makes the issues the campai
 with no person step, and an uncertain or failed check leaves the scope to the person, who approves it
 or chooses Continue Without an Epic.
 
+## Decisions the Owner Kept
+
 When such a rule keeps a gate for a person, the gate reaches the owner as a typed request, never
 only as prose:
 
 - The requester, usually a child, still files the exact typed decision, such as `pr_merge`, with
   `request_workflow_decision`, and names the rule in `ownerRule`: `source` is the file and `quote`
   the requirement, on one line (CLI `--owner-rule-source` and `--owner-rule-quote`; control plane
-  v296). The occurrence is created human-owned (`owner_kept`) under any mode, grant or category. It
+  v296). The occurrence is created human-owned (`owner_kept`) unless the authenticated personal-rule
+  approval below applies. It
   reaches the owner's Inbox and Campaign Status under Waiting for You with the rule, and every later
   request for the same resource stays the owner's. `ownerRule` only narrows authority.
 - A Full Control root hands an occurrence already filed without the rule to the owner with
@@ -88,6 +105,15 @@ only as prose:
   `request_owner_decision` with `kind: "question"` (protocol v303). The owner answers in their own
   words, the answer grants nothing, and no scope, boundary or policy change revokes the question.
 - Nobody, child or root, ends a turn with such a gate only in prose.
+
+A root's question to its owner, whatever the topic, is always an Owner Question through
+`request_owner_decision` with `kind: "question"`, never only a closing sentence in chat. Do not ask
+the owner about something you may decide yourself: resolve Orchestrator-owned implementation
+questions and accept, reject or defer follow-ups yourself. Never end a turn with a blocker that
+needs the owner without either a typed request or a recorded handoff with its reason and next
+action. When a Full Control campaign settles with human handoffs, the server keeps one Campaign
+Handoffs status update in the Inbox. The update includes external handoffs when there is a human
+handoff. The owner can acknowledge the notice, and the items remain in Campaign Status.
 
 Children ask clarifications, preferences and design choices with `request_workflow_decision`,
 `category: "implementation_question"`, `kind: "question"` (protocol v332). These use normal question
@@ -159,3 +185,28 @@ bounded review-attempt limits required by the applicable review workflow.
 
 Never update or restart the stack hosting the session, even through a detached helper. A deployment
 needs a separately authorized operator proven to be outside that stack; report the handoff.
+
+
+### Personal Instructions in Full Control
+
+Do not infer authorship from a path or an agent's assertion. Under Full Control, the root can
+request one campaign-scoped Owner Approval using `request_owner_decision`, `kind: "approval"`,
+and `ruleDelegation: {rule: {source, quote}, categories: [...]}` (control plane v364). Supply the
+ordinary question/options fields; the server replaces their wording with the exact rule,
+categories, authorship confirmation and Delegate for This Campaign / Keep My Approval choices.
+Only the authenticated launching owner can confirm. This is the issue's one-time approval
+alternative, not automatic authorship recognition. Supported sources are `~/.claude/CLAUDE.md`
+and `~/.codex/AGENTS.md`; other sources fail closed. Installed skills, repository rules and
+Human Required rules are excluded. Custom and older peers retain `owner_kept` behavior.
+
+The approval applies only to the exact rule and already-delegated merge, branch-deletion,
+publication or UI-evidence categories in this campaign and boundary revision. Approval applies
+and consumes the exception automatically; do not consume it again. Each action still needs its
+own typed decision, review, evidence and consumption. Keep supplying the exact `ownerRule`:
+read the occurrence's owner and `authorityEvaluation.supersededOwnerRule`, which cites the
+authenticated approval. Unknown authorship or an undelegated category stays with the person.
+An explicit owner handoff is unchanged. Boundary or policy changes invalidate the exception.
+
+The root's first report must name each personal rule set aside, its exact source/quote, the
+delegated categories, approval occurrence and why the exception applies. If confirmation occurs
+later, report that update before relying on it. Never edit installed instructions to obtain it.

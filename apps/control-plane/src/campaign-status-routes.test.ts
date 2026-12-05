@@ -3,6 +3,28 @@
  * their invalidation, and the browser routes with their authorization and cost visibility.
  */
 import assert from "node:assert/strict";
+test("closure receipts refuse agent sessions and humans outside the campaign (#4551)", async () => {
+  const f = campaignFixture();
+  f.ownBy(f.root, "alice");
+  f.db.ensureClosureReport("report", "landed", f.root, "Review owner/app#3", "Closes #3");
+  const app = Fastify();
+  const principals = { alice: human("alice"), viewer: human("alice", "viewer"), bob: human("bob"), agent: agent(f.root, true) };
+  registerCampaignStatusRoutes(app, { db: f.db,
+    requestPrincipal: req => principals[String(req.headers["x-test-principal"]) as keyof typeof principals] ?? null });
+  for (const who of ["bob", "agent", "viewer", "alice"] as const) {
+    const allowed = who === "alice" || who === "viewer";
+    const response = await app.inject({ method: "GET", url: "/api/campaign-closure-reports", headers: { "x-test-principal": who } });
+    assert.equal(response.statusCode, who === "agent" ? 403 : 200);
+    if (who !== "agent") assert.equal(response.json().reports.length, allowed ? 1 : 0);
+    const ack = await app.inject({ method: "POST", url: "/api/campaign-closure-reports/report/landed/acknowledge", headers: { "x-test-principal": who } });
+    assert.equal(ack.statusCode, allowed ? 200 : who === "agent" ? 403 : 404);
+    assert.equal(f.db.closureReports()[0]!.acknowledgedAt !== null, allowed);
+  }
+  await app.close();
+  f.db.raw().prepare("UPDATE campaign_closure_reports SET acknowledged_at=1").run();
+  assert.equal(f.db.closureReports(true).length, 0, "old acknowledged receipts leave the Inbox");
+  assert.equal(f.db.closureReports().length, 1, "the durable acknowledgement is retained");
+});
 import { test } from "node:test";
 import Fastify from "fastify";
 import {
@@ -862,12 +884,14 @@ test("bare campaign projections sent to an agent, such as get_campaign and verif
   }
 });
 
-test("Campaign Status shows the campaign's Decision verdicts, reasons and their separate usage (#4101)", async () => {
+test("Campaign Status shows the campaign's Decision verdicts, reasons and their separate usage (#4101)", async (t) => {
   const { db, root, child, ownBy } = campaignFixture();
   const member = child(root, "Member");
   const other = campaignFixture();
   ownBy(root, "alice");
   ownBy(member, "alice");
+  db.raw().prepare("INSERT INTO identity_users (user_id, display_name, created_at, updated_at) VALUES ('alice', 'Alice', 1, 1)").run();
+  db.raw().prepare("INSERT INTO identity_memberships (organization_id, user_id, role, created_at, updated_at) VALUES (?, 'alice', 'operator', 1, 1)").run(ORG);
   const runtime = new DecisionRuntime({
     db,
     settings: { resolve: () => ({ ok: true, target: {
@@ -891,9 +915,11 @@ test("Campaign Status shows the campaign's Decision verdicts, reasons and their 
     stranger: agent(other.root, true),
   });
   try {
+    const projection = t.mock.method(db, "campaignProjection");
     const read = await get<CampaignDecisionsResponse>("alice", `/api/sessions/${member}/campaign/decisions`);
     assert.equal(read.status, 200);
     assert.equal(read.body.campaignSessionId, root);
+    assert.equal(read.body.canClassify, true);
     assert.equal(read.body.decisions.length, 1);
     assert.equal(read.body.decisions[0]!.verdict, "confirm");
     assert.equal(read.body.decisions[0]!.reason, "Listed in the boundary.");
@@ -902,9 +928,12 @@ test("Campaign Status shows the campaign's Decision verdicts, reasons and their 
       calls: 1, inputTokens: 3, outputTokens: 4, cacheReadInputTokens: 0, cacheCreationInputTokens: 0,
       costUsd: null, unpricedCalls: 1,
     });
-    assert.equal((await get("orchestrator", `/api/sessions/${root}/campaign/decisions`)).status, 200);
+    const agentRead = await get<CampaignDecisionsResponse>("orchestrator", `/api/sessions/${root}/campaign/decisions`);
+    assert.equal(agentRead.status, 200);
+    assert.equal(agentRead.body.canClassify, false);
     assert.equal((await get("stranger", `/api/sessions/${root}/campaign/decisions`)).status, 403);
     assert.equal((await get("bob", `/api/sessions/${root}/campaign/decisions`)).status, 404);
+    assert.equal(projection.mock.callCount(), 0, "reading decisions does not build a campaign projection");
     // Decision usage never enters the managed worker cost the summary reports.
     const summary = await get<CampaignWorkSummaryResponse>("alice", `/api/sessions/${root}/campaign/summary`);
     assert.equal(JSON.stringify(summary.body).includes("unpriced-model"), false);

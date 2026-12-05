@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { spawnSync } from "@wollipog/test-support/bounded-child-process";
 import test from "node:test";
 import {
-  ALERT_LABEL, ALERT_TITLE, alertBody, budgetApi, githubApi, reconcile as reconcileActual, REQUEST_MS, targetFromEvent,
+  main, ALERT_LABEL, ALERT_TITLE, alertBody, budgetApi, githubApi, reconcile as reconcileActual, REQUEST_MS, targetFromEvent,
   API_BUDGET, API_MAX_BUDGET, API_WRITE_RESERVE, API_REMAINING_FLOOR, RECOVERY_API_BUDGET,
 } from "./main-ci-health.mjs";
 
@@ -20,7 +20,13 @@ test("actual CLI settles its worker back-import and emits bounded unknown eviden
   const preload = `globalThis.fetch = async (url) => {
     const path = new URL(url).pathname;
     let status = 200, body;
-    if (path === "/rate_limit") body = {};
+    if (path === "/repos/${repository}/actions/runs/10") body = {
+      id: 10, run_attempt: 1, status: "completed", conclusion: "success",
+      display_title: "Rolling ${sha} 12345678-1234-1234-1234-123456789012",
+      path: ".github/workflows/main-rolling-validation.yml", event: "workflow_dispatch", head_branch: "main",
+      head_sha: "${sha}", created_at: "2026-10-25T12:00:00Z",
+      repository: { full_name: "${repository}" }, head_repository: { full_name: "${repository}" } };
+    else if (path === "/rate_limit") body = {};
     else if (path.endsWith("/issues")) body = [];
     else if (path.endsWith("/git/ref/heads/ci/main-health-state")) { status = 404; body = {}; }
     else if (path.endsWith("/git/ref/heads/main")) { status = 503; body = {}; }
@@ -32,13 +38,15 @@ test("actual CLI settles its worker back-import and emits bounded unknown eviden
       "x-ratelimit-limit": "1000", "x-ratelimit-remaining": "900" } });
   };`;
   try {
-    for (const mode of ["report", "reconcile"]) {
-      const output = join(directory, mode + ".json");
+    for (const [mode, handoff] of [["report", false], ["reconcile", false], ["reconcile", true]]) {
+      const output = join(directory, `${mode}-${handoff}.json`);
       const child = spawnSync(process.execPath, ["--import", "data:text/javascript," + encodeURIComponent(preload),
         new URL("./main-ci-health.mjs", import.meta.url).pathname, mode], {
         encoding: "utf8", timeout: 10_000,
         env: { ...process.env, GITHUB_REPOSITORY: repository, GITHUB_REF: "refs/heads/main",
-          GITHUB_TOKEN: "test-token", GITHUB_EVENT_NAME: "schedule", MAIN_CI_HEALTH_OUTPUT: output },
+          GITHUB_TOKEN: "test-token", GITHUB_EVENT_NAME: handoff ? "workflow_dispatch" : "schedule",
+          MAIN_CI_HEALTH_OUTPUT: output, MAIN_CI_HEALTH_WORKER_RUN_ID: handoff ? "10" : "",
+          MAIN_CI_HEALTH_WORKER_ATTEMPT: handoff ? "1" : "" },
       });
       assert.ifError(child.error); assert.equal(child.signal, null);
       assert.equal(child.status, mode === "report" ? 1 : 0, child.stderr);
@@ -46,6 +54,10 @@ test("actual CLI settles its worker back-import and emits bounded unknown eviden
       const health = JSON.parse(mode === "report" ? child.stdout : readFileSync(output, "utf8"));
       assert.equal(health.status, "unknown"); assert.equal(health.fullCertification, null);
       assert.deepEqual(health.reasons, ["forge-api-unavailable"]);
+      if (handoff) {
+        assert.equal(health.workerHandoff.status, "completed");
+        assert.equal(health.workerHandoff.targetSha, sha);
+      }
       const usage = (child.stdout + child.stderr).split("\n").filter(Boolean)
         .filter((line) => line.startsWith("{")).map((line) => JSON.parse(line))
         .find((entry) => entry.event === "main_ci_health_api_usage");
@@ -121,7 +133,7 @@ test("the alert names the run, the commit, the failing jobs and what to do, and 
 });
 
 test("opening an alert ensures the label, creates one issue and mentions the head commit's author", async () => {
-  const { api, mutations } = fakeApi();
+  const { api, mutations } = fakeApi({});
   const log = [];
   assert.equal(await reconcile({ repository }, { api, log: (line) => log.push(JSON.parse(line)) }), "opened");
   assert.deepEqual(mutations.map(({ method, path }) => `${method} ${path}`), [
@@ -338,4 +350,30 @@ test("the workflow observes only main completions and scheduled/manual recovery,
   assert.match(text, /workflow_run.event == 'push'/);
   assert.match(text, /workflow_run.head_branch == 'main'/);
   assert.match(text, /node scripts\/main-ci-health.mjs/);
+});
+
+
+test("report falls back to gh auth read-only and never logs its token (#4533)", async () => {
+  for (const configured of [undefined, "explicit-secret"]) {
+    let reads = 0;
+    const output = [];
+    const { api, mutations } = fakeApi({});
+    await main(["report"], { env: { GITHUB_REPOSITORY: repository, GITHUB_REF: "refs/heads/main",
+      ...(configured ? { GITHUB_TOKEN: configured } : {}) }, api,
+      readGhToken: () => { reads++; return "gh-secret"; }, log: line => output.push(line), error: line => output.push(line) });
+    assert.equal(reads, configured ? 0 : 1);
+    assert.deepEqual(mutations, []);
+    assert.ok(output.length > 0);
+    assert.ok(output.every(line => !/gh-secret|explicit-secret/.test(line)));
+  }
+  for (const mode of ["report", "reconcile"]) {
+    const output = [];
+    let reads = 0;
+    const result = await main([mode], { env: { GITHUB_REPOSITORY: repository, GITHUB_REF: "refs/heads/main" },
+      readGhToken: () => { reads++; throw new Error("secret process output"); },
+      error: line => output.push(line), log: line => output.push(line) });
+    assert.equal(reads, mode === "report" ? 1 : 0);
+    assert.equal(result, 1);
+    assert.ok(output.every(line => !line.includes("secret process output")));
+  }
 });

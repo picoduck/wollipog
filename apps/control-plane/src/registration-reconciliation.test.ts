@@ -364,6 +364,33 @@ test("an interleaved immediate publication never consumes an unreported deferred
   } finally { db.close(); }
 });
 
+test("runtime attention publication does not project campaigns for control-only checks", async () => {
+  const { db, svc, snapshots } = fixture(30);
+  try {
+    const batch = svc.beginRunnerAttentionBatch("runner");
+    svc.applySessionRuntimeUpdate("runner", { ...snapshots[0]!, pendingApproval: question("deferred") }, batch);
+    let projections = 0;
+    const project = db.campaignProjection.bind(db);
+    db.campaignProjection = (...args) => { projections++; return project(...args); };
+    await svc.flushRunnerAttention("runner", () => true);
+    assert.ok(projections <= 3, `one campaign publication built ${projections} full projections`);
+    assert.equal(db.deferredCampaignAttentionIds("runner").length, 0);
+    assert.equal(db.getSession("campaign-0")?.orchestratorCampaign?.pendingRequests?.human, 1);
+  } finally { db.close(); }
+});
+
+test("runtime attention captures each campaign projection once per batch", () => {
+  const { db, svc, snapshots } = fixture(30);
+  try {
+    const batch = svc.beginRunnerAttentionBatch("runner");
+    let projections = 0;
+    const project = db.campaignProjection.bind(db);
+    db.campaignProjection = (...args) => { projections++; return project(...args); };
+    svc.applySessionRuntimeUpdates("runner", snapshots.slice(0, 20).map(snapshot => ({ ...snapshot, preview: "Changed" })), batch);
+    assert.equal(projections, 10, "the ten campaigns need one before-view each, even for multiple children");
+  } finally { db.close(); }
+});
+
 test("registration attention scans scale with campaigns, not retained children", () => {
   const { db, svc, snapshots } = fixture();
   try {
@@ -400,6 +427,26 @@ test("cleared-human event and checkpoint consumption roll back together on a wri
     assert.equal(db.recordCampaignContinuationEvent(event), false, "replaying the event is read-only");
   } finally { db.close(); }
 });
+
+for (const snapshotCount of [1, 32]) {
+test(`registration materializes a ${snapshotCount}-snapshot inventory before its first yield`, async () => {
+  const { db, svc, snapshots } = fixture(snapshotCount - 1);
+  try {
+    snapshots.push({ id: "new-session", workspaceId: "ws", agentId: "claude", title: "Synthetic", status: "running",
+      driver: "claude-code", useWorktree: false, worktreePath: null, config: {}, preview: null,
+      pendingApproval: null, tokensIn: 0, tokensOut: 0, costUsd: 0, seq: 0, createdAt: 1, updatedAt: 2 });
+    let yielded = false;
+    assert.equal(await svc.hydrateRunnerSessionsCooperatively("runner", snapshots, {
+      isCurrent: () => true,
+      yieldToLoop: async () => {
+        yielded = true;
+        assert.equal(db.getSession("new-session")?.status, "running", "ACK-triggered requests must see the first chunk restored");
+      },
+    }), true);
+    assert.equal(yielded, true);
+  } finally { db.close(); }
+});
+}
 
 test("cooperative registration yields and cancellation never settles absent sessions", async () => {
   const { db, svc, snapshots, logs } = fixture(100);
@@ -488,7 +535,10 @@ test("cancelled registration carries the first campaign before-view into its rep
     assert.equal(before, 1);
     let current = true;
     assert.equal(await svc.hydrateRunnerSessionsCooperatively("runner", snapshots, {
-      isCurrent: () => current, yieldToLoop: async () => { current = false; },
+      isCurrent: () => current, yieldToLoop: async () => {
+        // Cancel after the first applied chunk, including when registration yields before writes.
+        if (db.getSession("child-0")?.pendingApproval === null) current = false;
+      },
     }), false);
     assert.equal(db.getSession("child-0")?.pendingApproval, null);
     assert.equal(await svc.hydrateRunnerSessionsCooperatively("runner", snapshots, { isCurrent: () => true }), true);
@@ -621,9 +671,17 @@ for (const restartPoint of ["before_publication", "before_clear", "after_clear"]
       db.registerRunner({ runnerId: "runner", hostname: "synthetic", os: "linux", version: "test",
         agents: [], workspaces: [] }, Date.now(), PROTOCOL_VERSION);
       const hub = new Hub(db);
-      let sent = 0;
+      const commandIds: string[] = [];
       hub.isRunnerOnline = () => true;
-      hub.sendToRunner = () => { sent++; return true; };
+      hub.sendToRunner = (_runnerId, message) => {
+        assert.equal(message.type, "durable_session_command");
+        if (message.type !== "durable_session_command") return false;
+        assert.equal(message.command.type, "prompt_session");
+        assert.ok(message.command.type === "prompt_session" && message.command.campaignContinuation);
+        assert.ok(message.commandId);
+        commandIds.push(message.commandId);
+        return true;
+      };
       const svc = new SessionsService(db, hub, { info() {}, warn() {}, error() {} });
       const replacement = svc.beginRunnerAttentionBatch("runner");
       if (restartPoint !== "after_clear") svc.applySessionRuntimeUpdate("runner", initial.snapshots[0]!, replacement);
@@ -639,10 +697,14 @@ for (const restartPoint of ["before_publication", "before_clear", "after_clear"]
       await svc.flushRunnerAttention("runner", () => true);
       assert.equal(db.raw().prepare("SELECT seq FROM sqlite_sequence WHERE name='orchestrator_campaign_events'").get()?.seq, sequence);
       db.updateSessionStatus("campaign-0", "idle", Date.now());
-      svc.retryDuePrompts(Date.now() + 3_000);
-      assert.equal(sent, 1, "eligible idle parent continues without another user prompt");
-      svc.retryDuePrompts(Date.now() + 3_001);
-      assert.equal(sent, 1, "coalesced continuation is single-flight");
+      const retryNow = Date.now() + 3_000;
+      svc.retryDuePrompts(retryNow);
+      assert.equal(commandIds.length, 1, "eligible idle parent continues without another user prompt");
+      // A scheduler pause past the 250 ms retry deadline may retransmit the durable command.
+      // Count continuation identities, not transport attempts, using explicit retry times.
+      svc.retryDuePrompts(retryNow + 350);
+      assert.equal(commandIds.length, 2, "unacknowledged continuation is retransmitted after 350 ms");
+      assert.equal(new Set(commandIds).size, 1, "coalesced continuation is single-flight");
     } finally { db?.close(); rmSync(root, { recursive: true, force: true }); }
   });
 }

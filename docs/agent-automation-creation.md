@@ -1,7 +1,10 @@
 # Agent-Requested Automation Creation
 
 Normal and Orchestrator sessions can propose a Wollipog automation through the
-injected CLI or MCP server. Every creation requires the authenticated session
+injected CLI or MCP server. Built-in Wollipog Assistant threads use the same
+server-side preparation and review summary through `auto_propose` (see
+[Wollipog Assistant Threads](./assistant-threads.md#creating-an-automation)).
+Every creation requires the authenticated session
 owner's approval, including under Full Control. The owner must also meet existing
 automation administration permissions: owner or admin of the personal control-plane
 organization. This capability does not expose
@@ -108,7 +111,7 @@ during periodic maintenance, and before inspection, role conversion and approval
 resume delivery, even if the requesting runner is offline. They no longer block
 role conversion. Configuration, approving identity, original approval time and
 audit history remain available; consumed creation receipts never expire.
-Card and audit settlement commits before notifications or workflow/pod lifecycle
+Card and audit settlement commits before notifications or workflow lifecycle
 callbacks run. Owed lifecycle work survives restart; a failed expiration is retried
 without stopping unrelated prompt delivery. Expired approval resumes remain fenced
 even while cleanup is deferred.

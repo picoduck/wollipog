@@ -7,9 +7,12 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, symlinkSync, unlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, symlinkSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { ManagedWorktreeGuardSockets } from "./managed-worktree-guard-socket.js";
 import { pendingRequests, type RunnerToControlPlane } from "@wollipog/protocol";
 import { SessionManager, type DurableCommandLifecycle } from "./session-manager.js";
 import { SessionStore, type SessionMeta } from "./session-store.js";
@@ -78,6 +81,75 @@ function makeHarness(deliver: boolean | "none") {
 
 const eventsOf = (sent: RunnerToControlPlane[], kind: string) =>
   sent.filter((m) => m.type === "session_event" && (m as { payload: { kind: string } }).payload.kind === kind);
+
+test("runner restart leaves an unadoptable native root needing one durable owner relaunch", () => {
+  const { sm, store, cleanup } = makeHarness("none");
+  try {
+    store.patchMeta("s_perm", { status: "running", config: { permissionMode: "orchestrator" }, agentSessionId: "survivor" });
+    sm.reconcileStore();
+    sm.reconcileRunnerRestartRecovery(["s_perm"]);
+    const first = store.readMeta("s_perm")!;
+    assert.equal(first.status, "input_required");
+    const recovery = pendingRequests(first.pendingApproval).filter((request) => request.kind === "runner_recovery");
+    assert.equal(recovery.length, 1);
+    assert.equal(recovery[0]!.options[0]!.name, "Relaunch Orchestrator");
+    assert.equal(sm.prompt("s_perm", "continue automatically"), false);
+    sm.reconcileStore();
+    sm.reconcileStore(); // A second crash before registration must not forget the persisted identity.
+    const reopened = new SessionStore(store.rootPath());
+    const restarted = new SessionManager(() => {}, () => {}, reopened, "test-runner");
+    try {
+      restarted.reconcileStore();
+      restarted.reconcileRunnerRestartRecovery(["s_perm"]);
+      assert.equal(reopened.readMeta("s_perm")!.pendingApproval!.requestId, recovery[0]!.requestId);
+    } finally { restarted.shutdownAll(); }
+  } finally { sm.shutdownAll(); cleanup(); }
+});
+
+test("older control planes and non-root Orchestrators retain legacy recovery", () => {
+  for (const peerVersion of [365, 366]) {
+    const { sm, store, cleanup } = makeHarness("none");
+    try {
+      Object.defineProperty(sm, "controlPlaneProtocolVersion", { value: () => peerVersion });
+      store.patchMeta("s_perm", { status: "running", config: { permissionMode: "orchestrator" } });
+      sm.reconcileStore();
+      sm.reconcileRunnerRestartRecovery(peerVersion === 365 ? ["s_perm"] : []);
+      assert.equal(store.readMeta("s_perm")!.status, "idle");
+      assert.equal(store.readMeta("s_perm")!.pendingApproval, null);
+    } finally { sm.shutdownAll(); cleanup(); }
+  }
+});
+
+test("a native provider survives the in-process runner replacement with its old guard closed and an explicit relaunch action", { skip: process.platform !== "linux" }, async () => {
+  const { sm, store, cleanup } = makeHarness("none");
+  const guards = new ManagedWorktreeGuardSockets(join(store.rootPath(), "hooks"), () => []);
+  const provider = spawn(process.execPath, ["--import", "tsx", new URL("./fixtures/surviving-guard-provider.mjs", import.meta.url).pathname,
+    new URL("./managed-worktree-guard.ts", import.meta.url).href], { stdio: ["ignore", "ignore", "pipe", "ipc"] });
+  try {
+    await once(provider, "message");
+    const address = await guards.ensure("s_perm", "abstract");
+    const payload = JSON.stringify({ hook_event_name: "PreToolUse", tool_name: "Bash", cwd: "/work", tool_input: { command: "git status" } });
+    const ask = async () => {
+      const response = once(provider, "message");
+      provider.send({ address, payload });
+      return (await response)[0];
+    };
+    assert.equal((await ask()).judged, true);
+    store.patchMeta("s_perm", { status: "running", config: { permissionMode: "orchestrator" }, agentSessionId: "survivor" });
+    await guards.closeAll(); // Replace the runner service, never the hosting runner.
+    sm.reconcileStore();
+    sm.reconcileRunnerRestartRecovery(["s_perm"]);
+    assert.equal(provider.exitCode, null, "the native provider still lives");
+    assert.equal((await ask()).judged, false, "an unserved guard cannot judge or run the call");
+    assert.equal(store.readMeta("s_perm")!.status, "input_required");
+    assert.equal(store.readMeta("s_perm")!.pendingApproval!.kind, "runner_recovery");
+  } finally {
+    provider.kill();
+    await once(provider, "close");
+    await guards.closeAll();
+    sm.shutdownAll(); cleanup();
+  }
+});
 
 test("delivered approval emits exactly one permission_resolved and flips box meta to running", () => {
   const { sm, sent, store, cleanup } = makeHarness(true);
@@ -155,6 +227,43 @@ test("a delegated approval cancels when its canonical source target changes whil
     assert.deepEqual(received, [null], "changed target receives cancellation, never the delegated grant");
     assert.equal((eventsOf(h.sent, "permission_resolved").at(-1) as { payload: { optionId: string | null } }).payload.optionId, null);
   } finally { h.cleanup(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test("parked ACP approvals cannot reuse Antigravity evidence after a symlink swap or request displacement", {
+  skip: process.platform === "win32",
+}, () => {
+  const h = makeHarness(true);
+  const directory = mkdtempSync(join(tmpdir(), "campaign-parked-antigravity-"));
+  try {
+    const root = join(directory, "worktree");
+    mkdirSync(root);
+    const source = join(root, "source.ts"), outside = join(directory, "outside.ts");
+    writeFileSync(source, "fixture"); writeFileSync(outside, "fixture outside");
+    const context = { toolName: "read_file", operation: campaignOperationEvidence("read_file", { kind: "file", path: source }, root) };
+    assert.ok(context.operation.filesystem?.containment);
+    const client = (h.sm as any).active.get("s_perm").client;
+    const received: Array<string | null> = [];
+    client.requiresCurrentDelegatedPermission = true;
+    client.resolvePermission = (_id: string, option: string | null) => { received.push(option); return true; };
+    const emit = (requestId: string) => (h.sm as any).emitEvent("s_perm", {
+      kind: "permission_request", requestId, title: "Inspect Source", requestSource: "provider_tool", context,
+      options: [{ optionId: "allow", name: "Allow Once", kind: "allow_once" }],
+    });
+    emit("current");
+    h.sm.resolvePermission("s_perm", "current", "allow", "parent-session");
+    emit("swapped");
+    unlinkSync(source); symlinkSync(outside, source);
+    h.sm.resolvePermission("s_perm", "swapped", "allow", "parent-session");
+    unlinkSync(source); writeFileSync(source, "fixture");
+    context.operation = campaignOperationEvidence("read_file", { kind: "file", path: source }, root);
+    emit("displaced");
+    emit("latest");
+    h.sm.resolvePermission("s_perm", "displaced", "allow", "parent-session");
+    assert.deepEqual(received, ["allow", null, null]);
+  } finally {
+    h.cleanup();
+    rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 test("a permission's resolution records who settled that exact occurrence, and only that (#2628)", () => {
@@ -717,6 +826,59 @@ test("a late async dismissal cannot clear a reused provider request id", () => {
     assert.equal(eventsOf(sent, "question_resolved").length, 1);
   } finally {
     cleanup();
+  }
+});
+
+test("#4403 only marked root closure notifications promote their existing durable receipt", async () => {
+  for (const mode of ["accepted", "rejected", "uncertain", "plain", "non_root", "guardrail"] as const) {
+    const { sm, sent, store, cleanup } = makeHarness(true);
+    const journalRoot = mkdtempSync(join(tmpdir(), "closure-wake-journal-"));
+    try {
+      const entry = (sm as any).active.get("s_perm");
+      const config = mode === "non_root" ? {} : { permissionMode: "orchestrator" as const };
+      store.patchMeta("s_perm", { driver: "codex-app-server", command: "codex", status: "running", config });
+      entry.activeTurnId = "root-turn";
+      entry.activeTurnConfig = config;
+      entry.providerReady = true;
+      entry.context = { kind: "native" };
+      entry.client.activeSteeringTurnId = () => "provider-turn";
+      let calls = 0;
+      entry.client.steer = async () => {
+        calls++;
+        return { outcome: mode === "rejected" ? "rejected" : mode === "uncertain" ? "uncertain" : "accepted", providerTurnId: "provider-turn" };
+      };
+      const activeOwner = { commandId: "active-root-turn" };
+      entry.currentDurable = activeOwner;
+      const command = { type: "prompt_session" as const, sessionId: "s_perm", text: "Exact closure approved",
+        ...(mode === "plain" ? {} : { issueClosureResume: true as const }) };
+      const journal = new DurableCommandStore(journalRoot, { ownerId: "owner", now: () => 1 });
+      const claim = journal.claim({ type: "durable_session_command", requestId: "receipt", commandId: "closure-notice",
+        executionId: "execution", expiresAt: 10_000, payloadDigest: durableCommandPayloadDigest(command), command });
+      assert.equal(claim.kind, "new");
+      if (claim.kind !== "new") throw Error("missing receipt");
+      const handle = claim.handle;
+      const lifecycle: DurableCommandLifecycle = { commandId: handle.commandId,
+        ...(handle.issueClosureResume ? { issueClosureResume: true } : {}),
+        queued: () => { handle.queued(); }, started: (seq) => { handle.started(seq); },
+        beginSteering: () => handle.beginSteering(), steeringRejected: () => { handle.steeringRejected(); },
+        completed: () => { handle.completed(); }, failed: (error, code) => { handle.failed(error, code); },
+        uncertain: (error) => { handle.uncertain(error); } };
+      assert.equal(sm.prompt("s_perm", command.text, [], undefined, undefined, lifecycle), true);
+      if (mode === "guardrail") entry.governanceTripped = true;
+      const request = { sessionId: "s_perm", turnId: "root-turn", submissionId: "promote-closure", promotePromptId: handle.commandId };
+      const result = await sm.steerSession(request);
+      const promoted = ["accepted", "rejected", "uncertain"].includes(mode);
+      assert.equal(calls, promoted ? 1 : 0, mode);
+      assert.equal(result.disposition, mode === "accepted" ? "accepted" : mode === "uncertain" ? "uncertain" : "rejected", mode);
+      assert.equal(handle.state, mode === "accepted" ? "completed" : mode === "uncertain" ? "uncertain" : "queued", mode);
+      assert.equal(entry.currentDurable, activeOwner, "the active turn keeps its receipt ownership");
+      assert.equal(entry.queue.length, mode === "accepted" || mode === "uncertain" ? 0 : 1, mode);
+      await sm.steerSession(request);
+      assert.equal(calls, promoted ? 1 : 0, "submission replay cannot re-deliver the notification");
+      const events = eventsOf(sent, "user_message") as Array<{ payload: { commandId?: string; deliveryIntent?: string } }>;
+      assert.equal(events.filter((event) => event.payload.commandId === handle.commandId && event.payload.deliveryIntent === "steer").length,
+        mode === "accepted" ? 1 : 0, mode);
+    } finally { cleanup(); rmSync(journalRoot, { recursive: true, force: true }); }
   }
 });
 

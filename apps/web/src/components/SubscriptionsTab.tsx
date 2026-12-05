@@ -1,9 +1,11 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState, type MouseEvent } from "react";
-import type {
-  SubscriptionUsageBucket,
-  SubscriptionUsageResponse,
-  SubscriptionUsageSourceView,
-  SubscriptionUsageSpendControl,
+import {
+  SUBSCRIPTION_USAGE_AUTO_REFRESH_MAX_AGE_MS,
+  subscriptionUsageSourceNeedsRefresh,
+  type SubscriptionUsageBucket,
+  type SubscriptionUsageResponse,
+  type SubscriptionUsageSourceView,
+  type SubscriptionUsageSpendControl,
 } from "@wollipog/protocol";
 import { useApi } from "../api-context.js";
 import { useAccountEmailPrivacy } from "../account-email-privacy.js";
@@ -11,9 +13,16 @@ import { subscriptionResetLabel } from "../account-unavailable-reasons.js";
 import { viewPath } from "../navigation.js";
 import { isPersonalIdentifier, redactPersonalIdentifiers } from "../personal-identifiers.js";
 import { statusMeta, type StatusMeta } from "../status-meta.js";
-import { subscriptionAccountGroups, type SubscriptionAccountGroup } from "../subscription-account-groups.js";
+import {
+  subscriptionAccountGroups,
+  type SubscriptionAccountGroup,
+  type SubscriptionAccountRefreshTarget,
+} from "../subscription-account-groups.js";
 import { subscriptionPlanLabel } from "../usage-view-model.js";
-import { usageLeftPercent, usageMeterClass, usageWindowAttention } from "./AccountChoice.js";
+import { startVisiblePolling } from "../visible-polling.js";
+import { usageLeftPercent, usageMeterClass, usageWindowAttention, usageWindowAttentionDetail } from "./AccountChoice.js";
+import { AgentIcon } from "./AgentIcon.js";
+import { Spinner } from "./common.js";
 import { useFeedback } from "./FeedbackProvider.js";
 import { AccountIcon, ChevronRightIcon, ComputerIcon, RefreshIcon } from "./Icons.js";
 import { PersonalIdentifierRevealButton, PersonalIdentifierText, usePersonalIdentifierReveal } from "./PersonalIdentifier.js";
@@ -23,11 +32,12 @@ import { BusyButton } from "./ui/BusyButton.js";
 
 /** What Refresh All refreshes, as the in-flight key; an account's key is its group's. */
 const ALL = "*";
+/** How often a visible Subscriptions view checks locally whether a source went stale or passed its reset. */
+export const SUBSCRIPTION_USAGE_VISIBLE_CHECK_MS = 60_000;
+/** Minimum gap between automatic stale-only refresh calls for the same stale sources (matches runner backoff). */
+export const SUBSCRIPTION_USAGE_AUTO_CLIENT_COOLDOWN_MS = SUBSCRIPTION_USAGE_AUTO_REFRESH_MAX_AGE_MS;
 
-export interface SubscriptionRefreshTarget {
-  runnerId: string;
-  providerAccountId: string;
-}
+export type SubscriptionRefreshTarget = SubscriptionAccountRefreshTarget;
 
 export interface SubscriptionRefreshAccount {
   key: string;
@@ -58,30 +68,69 @@ async function refreshEveryMachine(
   };
 }
 
+/** Stable signature of the sources currently needing an automatic stale-while-revalidate probe. */
+function staleRefreshSignature(sources: readonly SubscriptionUsageSourceView[], now: number): string {
+  return sources
+    .filter((source) => subscriptionUsageSourceNeedsRefresh(source, now, SUBSCRIPTION_USAGE_AUTO_REFRESH_MAX_AGE_MS))
+    .map((source) => {
+      const elapsedResets = source.buckets
+        .filter((bucket) => bucket.resetsAt !== undefined && bucket.resetsAt <= now)
+        .map((bucket) => `${bucket.id}@${bucket.resetsAt}`)
+        .sort()
+        .join(",");
+      return `${source.runnerId}:${source.sourceId}:${source.fetchedAt}:${elapsedResets}`;
+    })
+    .sort()
+    .join("|");
+}
+
 /**
- * The Subscriptions tab's data (#3014): the sources, their first load, and the refreshes, which
- * report through toasts (§13.1). Usage and Cost holds it, so the tab's count and the phone's
- * Refresh Subscriptions item read the same sources the tab shows.
+ * The Subscriptions tab's data (#3014, #4984): the sources, their first load, silent
+ * stale-while-revalidate automatic refreshes while visible, and manual refreshes, which report
+ * through toasts (§13.1). Usage and Cost holds it, so the tab's count and the phone's Refresh
+ * Subscriptions item read the same sources the tab shows.
  */
-export function useSubscriptionUsage() {
+export function useSubscriptionUsage(active = true) {
   const api = useApi();
   const { showToast } = useFeedback();
   const [data, setData] = useState<SubscriptionUsageResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState<string | null>(null);
-  // One refresh at a time: a second press while one runs would only race the first.
+  const [autoRefreshing, setAutoRefreshing] = useState(false);
+  // One manual refresh at a time: a second press while one runs would only race the first.
   const inFlight = useRef(false);
+  const autoInFlight = useRef(false);
+  const loadInFlight = useRef(false);
+  const syncInFlight = useRef(false);
+  const manualRefreshSeq = useRef(0);
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const mounted = useRef(true);
+  const dataRef = useRef<SubscriptionUsageResponse | null>(null);
+  dataRef.current = data;
+  const lastAutoAttempt = useRef<{ signature: string; at: number } | null>(null);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
 
   const load = useCallback(async () => {
+    loadInFlight.current = true;
     setLoading(true);
     setError(null);
     try {
-      setData(await api.subscriptionUsage());
+      const next = await api.subscriptionUsage();
+      if (!mounted.current) return;
+      dataRef.current = next;
+      setData(next);
     } catch (cause) {
+      if (!mounted.current) return;
       setError(cause instanceof Error ? cause.message : "Unable to load subscription usage");
     } finally {
-      setLoading(false);
+      loadInFlight.current = false;
+      if (mounted.current) setLoading(false);
     }
   }, [api]);
 
@@ -89,14 +138,87 @@ export function useSubscriptionUsage() {
     void load();
   }, [load]);
 
+  const refreshStale = useCallback(async () => {
+    if (!activeRef.current || inFlight.current || autoInFlight.current) return;
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+    const current = dataRef.current;
+    if (!current || current.sources.length === 0) return;
+    const now = Date.now();
+    const signature = staleRefreshSignature(current.sources, now);
+    if (!signature) return;
+    const previous = lastAutoAttempt.current;
+    if (previous && previous.signature === signature && now - previous.at < SUBSCRIPTION_USAGE_AUTO_CLIENT_COOLDOWN_MS) {
+      return;
+    }
+    const startedManualSeq = manualRefreshSeq.current;
+    lastAutoAttempt.current = { signature, at: now };
+    autoInFlight.current = true;
+    setAutoRefreshing(true);
+    try {
+      const refreshed = await api.refreshSubscriptionUsage(undefined, { staleOnly: true });
+      if (!mounted.current || manualRefreshSeq.current !== startedManualSeq) return;
+      // Never overwrite a newer manual refresh that landed while this automatic probe ran.
+      if (!dataRef.current || refreshed.generatedAt >= dataRef.current.generatedAt) {
+        dataRef.current = refreshed;
+        setData(refreshed);
+        setError(null);
+      }
+    } catch {
+      // Automatic refreshes stay quiet: cached Last Known values remain visible without toast spam.
+    } finally {
+      autoInFlight.current = false;
+      if (mounted.current) setAutoRefreshing(false);
+    }
+  }, [api]);
+
+  /** Quietly re-reads cached control-plane snapshots to discover reconnected runners, new accounts,
+   * or live session updates, then probes stale/reset-elapsed sources if any remain. */
+  const pollVisible = useCallback(async () => {
+    if (!activeRef.current || inFlight.current || loadInFlight.current || syncInFlight.current || autoInFlight.current) return;
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+    const startedManualSeq = manualRefreshSeq.current;
+    syncInFlight.current = true;
+    try {
+      const latest = await api.subscriptionUsage();
+      if (!mounted.current || manualRefreshSeq.current !== startedManualSeq) return;
+      if (!dataRef.current || latest.generatedAt >= dataRef.current.generatedAt) {
+        dataRef.current = latest;
+        setData(latest);
+        setError(null);
+      }
+    } catch {
+      // Fall back to checking existing cached sources without disruptive toasts.
+    } finally {
+      syncInFlight.current = false;
+    }
+    if (!mounted.current || !activeRef.current || manualRefreshSeq.current !== startedManualSeq) return;
+    await refreshStale();
+  }, [api, refreshStale]);
+
+  // Trigger stale-while-revalidate when data arrives on an active, visible Subscriptions tab.
+  useEffect(() => {
+    if (!active || !data) return;
+    void refreshStale();
+  }, [active, data, refreshStale]);
+
+  // While Subscriptions is visible, check on a gentle cadence and on tab return.
+  useEffect(() => {
+    if (!active) return;
+    return startVisiblePolling(() => { void pollVisible(); }, SUBSCRIPTION_USAGE_VISIBLE_CHECK_MS);
+  }, [active, pollVisible]);
+
   const refresh = useCallback(async (account?: SubscriptionRefreshAccount) => {
     if (inFlight.current) return;
     inFlight.current = true;
+    manualRefreshSeq.current += 1;
     setRefreshing(account?.key ?? ALL);
     try {
       const refreshed = account
         ? await refreshEveryMachine(account.targets, api.refreshSubscriptionUsage)
         : await api.refreshSubscriptionUsage(undefined);
+      if (!mounted.current) return;
+      dataRef.current = refreshed;
+      lastAutoAttempt.current = null;
       setData(refreshed);
       setError(null);
       const result = refreshed.refresh;
@@ -111,24 +233,26 @@ export function useSubscriptionUsage() {
         showToast(account ? "Account refreshed." : "Subscriptions refreshed.", { tone: "success" });
       }
     } catch (cause) {
+      if (!mounted.current) return;
       showToast(account ? "Couldn't refresh the account." : "Couldn't refresh subscriptions.", {
         tone: "error",
         detail: cause instanceof Error ? cause.message : undefined,
       });
     } finally {
       inFlight.current = false;
-      setRefreshing(null);
+      if (mounted.current) setRefreshing(null);
     }
   }, [api, showToast]);
 
   const groups = useMemo(() => subscriptionAccountGroups(data?.sources ?? []), [data]);
-  // The tab's count is exactly the Approaching Limit and Exhausted badges the tab shows.
+  // The tab's count is exactly the window badges the tab shows (Exhausted, Approaching Limit,
+  // On Pace to Run Out, Usage Warning).
   const attention = useMemo(
     () => groups.flatMap((group) => group.account.buckets.map(usageWindowAttention)).filter((badge) => badge !== null),
     [groups],
   );
 
-  return { data, groups, loading, error, reload: load, refreshing, refresh, attention };
+  return { data, groups, loading, error, reload: load, refreshing, autoRefreshing, refresh, attention };
 }
 
 export type SubscriptionUsageState = ReturnType<typeof useSubscriptionUsage>;
@@ -154,7 +278,16 @@ function lowerFirst(text: string): string {
 }
 
 function providerName(source: SubscriptionUsageSourceView): string {
-  return source.provider === "codex" ? "Codex" : "Claude";
+  if (source.provider === "codex") return "Codex";
+  if (source.provider === "antigravity") return "Google Antigravity";
+  return "Claude";
+}
+
+function subscriptionCardTitle(source: SubscriptionUsageSourceView): string {
+  const provider = providerName(source);
+  if (!source.plan) return provider;
+  const plan = subscriptionPlanLabel(source.plan);
+  return source.provider === "antigravity" ? `${provider} — ${plan}` : `${provider} ${plan}`;
 }
 
 /** The account's one badge, only when something is wrong (§11.1): no "Available" on a healthy one. */
@@ -213,7 +346,7 @@ function SubscriptionWindow({ bucket, now }: { bucket: SubscriptionUsageBucket; 
     <li className={left === undefined ? "subscription-window unmeasured" : "subscription-window"}>
       <span className="subscription-window-name">
         <span className="subscription-window-label">{bucket.label}</span>
-        {attention && <StatusBadge meta={statusMeta("usage", attention)} />}
+        {attention && <StatusBadge meta={statusMeta("usage", attention)} title={usageWindowAttentionDetail(bucket, now)} />}
       </span>
       {left === undefined ? (
         <span className="subscription-window-left">No percentage reported</span>
@@ -278,7 +411,10 @@ function SubscriptionMachine({ source, hide }: { source: SubscriptionUsageSource
   return (
     <li className="subscription-unavailable-row">
       <span className="subscription-unavailable-text">
-        <span className="subscription-unavailable-name">{source.agentName} on {source.runnerName}</span>
+        <span className="subscription-unavailable-name">
+          <AgentIcon provider={source.provider} agentName={source.agentName} size={14} />
+          <span>{source.agentName} on {source.runnerName}</span>
+        </span>
         <span className="subscription-unavailable-reason">
           {reporting && !offline ? `Last update ${shortTime(source.fetchedAt)}.` : unavailableReason(source, hide)}
         </span>
@@ -315,9 +451,12 @@ function SubscriptionAccount({ group, now, refreshing, onRefresh }: {
     <section className="surface subscription-plan" aria-labelledby={titleId}>
       <header className="subscription-plan-head">
         <div className="subscription-plan-heading">
-          <h3 className="subscription-plan-title" id={titleId}>
-            {providerName(source)}{source.plan ? ` ${subscriptionPlanLabel(source.plan)}` : ""}
-          </h3>
+          <span className="subscription-plan-title-group">
+            <AgentIcon provider={source.provider} agentName={source.agentName} size={16} />
+            <h3 className="subscription-plan-title" id={titleId}>
+              {subscriptionCardTitle(source)}
+            </h3>
+          </span>
           {badge && (
             <StatusBadge
               meta={badge}
@@ -380,7 +519,31 @@ function SubscriptionAccount({ group, now, refreshing, onRefresh }: {
   );
 }
 
-function UnavailableSources({ sources }: { sources: readonly SubscriptionUsageSourceView[] }) {
+function unavailableRefreshTarget(
+  source: SubscriptionUsageSourceView,
+): SubscriptionAccountGroup["refreshTargets"][number] | null {
+  if (
+    source.runnerStatus === "offline" ||
+    source.state === "unauthenticated" ||
+    source.state === "not_applicable" ||
+    source.state === "unsupported"
+  ) {
+    return null;
+  }
+  if (source.providerAccountId && (source.refreshable ?? source.provider === "codex")) {
+    return { runnerId: source.runnerId, providerAccountId: source.providerAccountId };
+  }
+  if (!source.providerAccountId && source.refreshable === true) {
+    return { runnerId: source.runnerId, sourceId: source.sourceId };
+  }
+  return null;
+}
+
+function UnavailableSources({ sources, refreshing, onRefresh }: {
+  sources: readonly SubscriptionUsageSourceView[];
+  refreshing: string | null;
+  onRefresh: (account: SubscriptionRefreshAccount) => void;
+}) {
   const privacy = useAccountEmailPrivacy();
   return (
     <details className="disclosure">
@@ -390,15 +553,37 @@ function UnavailableSources({ sources }: { sources: readonly SubscriptionUsageSo
       </summary>
       <div className="disclosure-body">
         <ul className="surface subscription-unavailable-list">
-          {sources.map((source) => (
-            <li className="subscription-unavailable-row" key={`${source.runnerId}:${source.sourceId}`}>
-              <span className="subscription-unavailable-text">
-                <span className="subscription-unavailable-name">{source.agentName} on {source.runnerName}</span>
-                <span className="subscription-unavailable-reason">{unavailableReason(source, privacy.hide)}</span>
-              </span>
-              <StatusBadge tone="neutral" label={unavailableLabel(source)} />
-            </li>
-          ))}
+          {sources.map((source) => {
+            const rowKey = `${source.runnerId}:${source.sourceId}`;
+            const target = unavailableRefreshTarget(source);
+            const busy = target !== null && (refreshing === ALL || refreshing === rowKey);
+            return (
+              <li className="subscription-unavailable-row" key={rowKey}>
+                <span className="subscription-unavailable-text">
+                  <span className="subscription-unavailable-name">
+                    <AgentIcon provider={source.provider} agentName={source.agentName} size={14} />
+                    <span>{source.agentName} on {source.runnerName}</span>
+                  </span>
+                  <span className="subscription-unavailable-reason">{unavailableReason(source, privacy.hide)}</span>
+                </span>
+                <StatusBadge tone="neutral" label={unavailableLabel(source)} />
+                {target && (
+                  <BusyButton
+                    className="icon-btn sm"
+                    busy={busy}
+                    progress="Refreshing the account…"
+                    aria-label="Refresh Account"
+                    title="Refresh Account"
+                    aria-disabled={refreshing !== null && !busy ? true : undefined}
+                    icon={<RefreshIcon size={14} />}
+                    onClick={() => onRefresh({ key: rowKey, targets: [target] })}
+                  >
+                    {null}
+                  </BusyButton>
+                )}
+              </li>
+            );
+          })}
         </ul>
       </div>
     </details>
@@ -417,7 +602,7 @@ export function SubscriptionsTab({ usage, phone, onOpenConnections }: {
   phone: boolean;
   onOpenConnections?: () => void;
 }) {
-  const { data, groups, loading, error, reload, refreshing, refresh } = usage;
+  const { data, groups, loading, error, reload, refreshing, autoRefreshing, refresh } = usage;
   const [now, setNow] = useState(Date.now());
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 30_000);
@@ -473,7 +658,7 @@ export function SubscriptionsTab({ usage, phone, onOpenConnections }: {
           </a>
         )}
       >
-        Sign in to Codex or Claude on a connected machine, and each plan's remaining allowance shows here.
+        Sign in to Codex, Claude, or Google Antigravity on a connected machine, and each plan's remaining allowance shows here.
       </State>
     );
   }
@@ -487,6 +672,12 @@ export function SubscriptionsTab({ usage, phone, onOpenConnections }: {
         <div className="subscriptions-heading">
           <h2 className="section-title">{accounts.length} {accounts.length === 1 ? "Account" : "Accounts"}</h2>
           <span className="subscriptions-updated" title={subscriptionFullTime(updatedAt)}>Updated {shortTime(updatedAt, now)}</span>
+          {autoRefreshing && !refreshing && (
+            <span className="subscriptions-updating" role="status">
+              <Spinner decorative />
+              <span>Updating…</span>
+            </span>
+          )}
         </div>
         {!phone && (
           <BusyButton
@@ -514,7 +705,13 @@ export function SubscriptionsTab({ usage, phone, onOpenConnections }: {
           ))}
         </div>
       )}
-      {unavailable.length > 0 && <UnavailableSources sources={unavailable} />}
+      {unavailable.length > 0 && (
+        <UnavailableSources
+          sources={unavailable}
+          refreshing={refreshing}
+          onRefresh={(account) => void refresh(account)}
+        />
+      )}
     </>
   );
 }

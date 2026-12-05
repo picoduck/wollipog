@@ -1,6 +1,9 @@
+import { OWNER_CONFIRMATION_NOTICE_PREFIX, type PromptSessionMessage, type WollipogPromptOrigin } from "@wollipog/protocol";
 import { AUTOMATIC_TURN_RESTART_CANCELLED_REASON } from "@wollipog/protocol";
+import { ANTIGRAVITY_AGENT_ID, ANTIGRAVITY_AUTO_MODE, managedWorktreeUnsupportedReason, type AcpMcpStdioServer } from "@wollipog/protocol";
 import { isProviderCapacityFailure, PROVIDER_RETRY_CONTINUATION } from "./provider-turn-retry.js";
 import { artifactGuidance } from "./artifact-guidance.js";
+import { providerCommandHomeWriteSeparationDiagnostic } from "./provider-command-home-write-separation.js";
 import { shellGuidance } from "./shell-guidance.js";
 import { restartResumeId } from "./restart-resume.js";
 import { campaignOperationEvidenceCurrent } from "./campaign-operation-evidence.js";
@@ -13,8 +16,14 @@ import { executeGithubIssueClosure, inspectGithubIssueClosure, reconcileGithubIs
 import type { GithubIssueClosureLocation, GithubIssueClosureMessage, GithubIssueClosureResultMessage } from "@wollipog/protocol";
 import type { CampaignForgeObserveMessage, CampaignForgeObserveResultMessage, GitLabMergePreflightMessage, GitLabMergePreflightResultMessage, GithubMergePreflightMessage, GithubMergePreflightResultMessage, GitLabMergeClosuresMessage, GitLabMergeClosuresResultMessage, ForgeDecisionAction, ForgeDecisionActionMessage, ForgeDecisionActionOutcome, ForgeDecisionActionRefusalReason, ForgeDecisionActionResultMessage } from "@wollipog/protocol";
 import { contextGhRunner, observeForgeStatus, type GhRunner } from "./campaign-forge-status.js";
-import { executeBranchDeletion, executeIssuePublication, executePullRequestEnqueue, observeIssuePublication, observePullRequestMerge } from "./forge-decision-action.js";
+import { ciRerunResourceKey, releaseDecisionResourceKey, sameForgeMergeQueueFacts } from "@wollipog/protocol";
+import { githubMergeQueueFacts } from "./pull-request-queue.js";
+import { executeBranchDeletion, executeCiRerun, executeReleaseDecision, inspectCiRerunJob, executeTemporaryBranch, executeIssuePublication, executePullRequestEnqueue, observeIssuePublication, observePullRequestMerge, observePullRequestRetirement } from "./forge-decision-action.js";
+import { antigravityCampaignBrokerGuidance, campaignBrokerNodeSupported, campaignPackageStore, runCampaignCommand } from "./campaign-command-broker.js";
+import { parseCampaignCommand, parseCampaignForge, type CampaignCommandResultMessage, type RunCampaignCommandMessage } from "@wollipog/protocol";
+import { runCampaignForge } from "./campaign-forge-broker.js";
 import { githubSlug } from "./git-ops.js";
+import { proveWorktreePatchDelivery, type CampaignDeliveredPullRequest, type WorktreePatchDeliveryResult } from "./worktree-patch-delivery.js";
 import { contextGlabRunner, type GlabRunner } from "./campaign-gitlab-status.js";
 import { gitlabMergePreflight } from "./gitlab-merge-preflight.js";
 import { githubMergePreflight } from "./github-merge-preflight.js";
@@ -43,7 +52,7 @@ import { transferCodexAccountTranscript } from "./codex-account-transcript.js";
 import type { ClaudeLiveUsage } from "./drivers/claude-usage-accounting.js";
 import type { PoisonedProviderHistory } from "./drivers/poisoned-provider-history.js";
 import { UnclassifiedRejectionJournal } from "./drivers/unclassified-rejection-journal.js";
-import { PROVIDER_ACCOUNT_SKIP_TEXT, providerAccountLaunchIneligibility, type ProviderAccountBilling } from "@wollipog/protocol";
+import { PROVIDER_ACCOUNT_SKIP_TEXT, providerAccountExplicitRecord, providerAccountLaunchIneligibility, type ProviderAccountBilling } from "@wollipog/protocol";
 import type {
   AgentCapabilities,
   AgentContext,
@@ -84,6 +93,7 @@ import type {
   RunnerCapacityConfiguration,
   RunnerCapacityState,
   RunnerAutomaticAccountSwitchConfiguration,
+  AssistantThreadHealth,
   ProviderAccountDefinition,
   SubscriptionUsageSnapshot,
   RunnerToControlPlane,
@@ -169,6 +179,7 @@ import type {
   DriverSubscriptionUsageUpdate,
   StopReason,
 } from "./drivers/driver.js";
+import { AcpLaunchRefusedError } from "./acp-compatibility.js";
 import { coalesceDriverTextDeltas, type TextDeltaCoalescer } from "./text-delta-coalescer.js";
 import { CodexAppServerResumeError, CodexCommandSandboxUnavailableError } from "./drivers/codex-app-server.js";
 import type { CodexPromptTemplate } from "./discovery/codex-prompts.js";
@@ -187,7 +198,7 @@ import { BoxAdmission, type AdmissionObservation, type AdmissionRequest } from "
 import {
   REVIEW_EQUIVALENCE_OUTPUT, REVIEW_SESSION_OUTPUT_LIMIT_BYTES, sanitizedReviewSessionReason, type ReviewSessionUpdate,
 } from "@wollipog/protocol";
-import { ReviewScopeRefusal } from "./review-snapshot.js";
+import { ReviewScopeRefusal, ReviewSnapshotPreparationError } from "./review-snapshot.js";
 import type { ReviewObservation, ReviewSessionHooks } from "./review-sessions.js";
 
 /** A reviewer's time limit, as the cross-model-review skill sets it, and the grace after it. */
@@ -308,6 +319,7 @@ import {
   worktreeHoldsUnsharedWork,
   worktreeIdForPath,
   worktreeRollbackWork,
+  worktreePathAbsent,
   worktreeUncommittedChanges,
   releaseRecoveredWorktree,
   attachRequestedWorktree,
@@ -316,6 +328,9 @@ import {
   createWorktreeFromTree,
   captureTurnDiff,
   discardWorktreeIfSafe,
+  inspectWorktreeRetirement,
+  worktreeIsAbsent,
+  worktreeExternalRemovalState,
   isLegacyWslSessionWorktreePath,
   registeredSessionWorktree,
   sessionWorktreeBranch,
@@ -327,6 +342,7 @@ import {
   removeWorktree,
   reclaimRetainedWorktreeRef,
   retainedWorktreeRefDiagnostics,
+  requestedSlot,
   requestedWorktreeBoundary,
   sameChangeRequestProject,
   sameWorktreePath,
@@ -498,6 +514,15 @@ export interface SessionLaunchPreparation {
   sessionCommandCatalogProvenance?: string;
   /** Codex App Server custom prompts read for this launch. Bodies never enter session metadata. */
   codexPrompts?: CodexPromptTemplate[];
+  /** ACP only: inherited variables this launch's agent must not see (its credential context). */
+  scrubInheritedEnv?: string[];
+  /** ACP only: narrow handling this launch's agent needs (see `acp-compatibility.ts`). */
+  acpCompatibility?: DriverOptions["acpCompatibility"];
+  /** Runner-provisioned Agent Control server for this Antigravity launch. */
+  antigravityMcp?: AcpMcpStdioServer;
+  /** The launch must not start a provider (nothing verified to run, #4779). The sentence is the
+   * runner's own and becomes the launch failure; no process is spawned. */
+  launchRefusal?: string;
 }
 
 /** Transcript text for an invoked provider command, spelled the way the harness expects: a
@@ -563,6 +588,15 @@ function agentContextKey(context: AgentContext): string {
   return context.kind === "native" ? "native" : `wsl:${context.distro}`;
 }
 
+/** Whether two cleanup records are the same record, the same object or one read again from the journal:
+ * the same key, trigger, worktree and creation time. Another record under the same key replaced it. */
+function sameCleanupRecord(a: WorktreeCleanupRecord, b: WorktreeCleanupRecord): boolean {
+  return a === b || (
+    a.sessionId === b.sessionId && (a.worktreeId ?? "legacy") === (b.worktreeId ?? "legacy") &&
+    a.trigger === b.trigger && a.createdAt === b.createdAt &&
+    sameWorktreePath(b.context, a.worktreePath, b.worktreePath));
+}
+
 function targetIdentity(target: SessionMeta["executionTarget"]): string {
   return target ? `${target.adapter}:${target.id}` : "host:";
 }
@@ -597,6 +631,7 @@ function canCarrySlashCommandCatalog(
  * before emitting the corresponding runner receipt. */
 export interface DurableCommandLifecycle {
   readonly commandId: string;
+  readonly issueClosureResume?: true;
   queued(error?: string, code?: DurableSessionCommandErrorCode): void;
   started(userEventSeq?: number): void;
   beginSteering?(): boolean | void;
@@ -663,10 +698,16 @@ interface QueuedPrompt {
    * a user message. */
   providerRecovery?: boolean;
   /** The worktree a `providerRecovery` continuation resumes the session's task in (#3810). */
-  worktreeContinuation?: { path: string; branch: string };
+  worktreeContinuation?: {
+    path: string;
+    branch: string;
+    selectionRevision?: number;
+    selectionIntentRevision?: number;
+  };
   /** Control-plane-authenticated campaign or review continuation, distinct from human input.
    * This historical name also persists in user_message and authentication-retry records. */
   campaignContinuation?: boolean;
+  promptOrigin?: WollipogPromptOrigin;
   /** Durable managed jobs whose barrier terminal observation caused this continuation. */
   backgroundJobIds?: string[];
   /** Submit-only continuation for a lost callback or an async question answered in a later turn. */
@@ -693,10 +734,12 @@ function automaticTurn(prompt: QueuedPrompt): boolean {
     prompt.backgroundJobIds?.length);
 }
 
-/** The exact live turn a session's own worktree request came from (#3810). */
+/** The exact live turn a session's own worktree request came from (#3810, #4904). */
 interface RequestingTurn {
   entry: ActiveSession;
   turnId: string;
+  selectionRevision: number;
+  selectionIntentRevision: number;
 }
 
 /** The runner's turn after the relaunch a session's own worktree switch needed (#3810). */
@@ -764,6 +807,13 @@ interface SteeringOperation {
 }
 
 interface ActiveSession {
+  /** A fresh ACP conversation this launch creates: the folder it is created in and, when it replaces
+   * a conversation in another folder, that folder until its handoff is delivered. Written with the
+   * conversation's id by `captureAgentSessionId`, never before. */
+  freshConversation?: { cwd: string; handoffFrom?: string };
+  /** Set while a worktree-switch relaunch is still starting (#4902): a provider that exits then
+   * leaves the session idle with the error, as a rejected start does, rather than Failed. */
+  recoverableLaunch?: true;
   /** False only when this exact launch has no host package filesystem sandbox. */
   codexPackageSandboxed?: boolean;
   /** Immutable package-denial snapshot from this exact native provider launch. */
@@ -807,6 +857,10 @@ interface ActiveSession {
   /** Requests opened by the provider-owned turn. Settlement clears only these, preserving cards
    * owned by authentication recovery, governance, or a recovered structured question. */
   providerInitiatedRequestIds?: Set<string>;
+  /** Legacy cancel() or Active Turn Capacity rejection cancelled the active provider-owned turn.
+   * Kept separate from `cancelRequested` so a cancelled provider wakeup never discards a later
+   * runner prompt while still suppressing worktree continuation eligibility (#4904, #4905). */
+  providerInitiatedTurnCancelled?: boolean;
   /** A cancel arrived before the agent process existed (during the pre-prompt turn snapshot) —
    * the driver-level cancel has nothing to kill there, so the next turn start honors this flag. */
   cancelRequested?: boolean;
@@ -815,6 +869,16 @@ interface ActiveSession {
   interruptRequested?: boolean;
   /** Runner-assigned id of the dequeued turn. A coordinated interrupt must match this exact id. */
   activeTurnId?: string;
+  /** The turn id that most recently completed normally (`end_turn`, no interrupt/cancel/failure)
+   * on this live process, cleared as soon as any next turn, prompt, interrupt, or cancel arrives
+   * (#4904). Lets an in-flight session worktree switch still continue after relaunch when the
+   * requesting turn finishes cleanly before creation/setup completes. */
+  lastNormallyCompletedTurnId?: string;
+  /** True when a provider-initiated wakeup started while the current runner turn was still
+   * unwinding (for example, during post-turn diff capture). Even if that wakeup settles before the
+   * older turn finishes cleanup, the older turn must not be treated as live or restore
+   * `lastNormallyCompletedTurnId` (#4905). */
+  activeTurnSupersededByProviderWakeup?: boolean;
   /** Managed jobs owned by the currently dequeued runner continuation. */
   currentBackgroundJobIds?: string[];
   backgroundPromptAccepted?: boolean;
@@ -879,6 +943,8 @@ interface ActiveSession {
   providerCapacityFailure?: boolean;
   /** A runner prompt has crossed its provider boundary in this logical turn. */
   providerPromptSubmitted?: boolean;
+  /** Latched once a provider prompt is submitted in the current queued turn; cleared at queue drain end. */
+  turnSubmittedToProvider?: boolean;
   /** Only an interrupted runner prompt, rather than an idle process or manual command, resumes. */
   authenticationInterruptedPrompt?: boolean;
   /** The provider rejected its own stored conversation history. Unlike an authentication block
@@ -903,8 +969,11 @@ interface ActiveSession {
   /** (#4138) The durable `pendingLocationSwitch` this process must carry out once its turn settles,
    * by occurrence; the metadata stays the source of truth. */
   pendingLocationSwitch?: string;
+  locationSwitchLookupRetry?: ReturnType<typeof setTimeout>;
   /** Structured exhausted-window observation from this exact provider turn. */
   usageWindowRejection?: UsageWindowRejection;
+  assistantUsageHold?: { limit: UsageWindowRejection; timer: ReturnType<typeof setTimeout> };
+  assistantTurnErrorId?: string;
   /** Exact canonical roots rendered into this live process's Seatbelt profile at launch. */
   seatbeltWritableRoots?: readonly string[];
   /** The session's other managed worktrees this live process's bwrap boundary binds (#3316). A
@@ -956,7 +1025,7 @@ interface ApprovedProviderAuthentication {
 
 type ProviderReplacementResult =
   | { status: "launched"; entry: ActiveSession; queuedWork: boolean }
-  | { status: "not_resumable" | "lock_unavailable" | "retirement_failed" | "launch_failed" | "stopped" | "superseded" }
+  | { status: "not_resumable" | "lock_unavailable" | "capacity_unavailable" | "retirement_failed" | "launch_failed" | "stopped" | "superseded" }
   | { status: "prepare_failed"; error: string };
 
 /** Capability-derived resume gate. ACP must have proven stable resume or load in its last live
@@ -971,6 +1040,29 @@ export function providerStopError(stop: StopReason, client: Pick<Driver, "lastTu
   const reason = stop === "cancelled" ? "canceled" : stop;
   return detail ? `provider ${reason}: ${detail}` : `provider ${reason}`;
 }
+
+/** A launch's ACP compatibility profile as its effective sandbox allows (#4779). Any runner-owned
+ * sandbox (bwrap, including the one a managed Linux worktree forces, or Seatbelt) leaves the
+ * agent's own state read-only, so resume is withheld whatever the configured isolation mode. */
+export function effectiveAcpCompatibility(
+  compatibility: DriverOptions["acpCompatibility"],
+  isolation: SpawnIsolation | undefined,
+  fullControlChild?: true,
+): Pick<DriverOptions, "acpCompatibility"> {
+  if (!compatibility) return {};
+  // A sandbox makes agy's state directory read-only unless it preserves the provider home.
+  const stateReadOnly = isolation && !(isolation.backend === "bwrap" && isolation.preservesProviderHome);
+  const { campaignOperationAttestation: _attestation, ...profile } = compatibility;
+  return { acpCompatibility: {
+    ...profile,
+    ...(stateReadOnly ? { resumable: false } : {}),
+    ...(fullControlChild && compatibility.profile === "antigravity" ? { campaignOperationAttestation: true as const } : {}),
+  } };
+}
+
+/** Bound on the conversation carried into a fresh Antigravity conversation (`conversationHandoff`):
+ * the newest turns that fit, so the seed stays a modest share of one prompt. */
+const CONVERSATION_HANDOFF_MAX_CHARS = 24_000;
 
 function canResumeSession(meta: SessionMeta): boolean {
   if (meta.driver === "acp") {
@@ -1689,6 +1781,7 @@ export class SessionManager {
    * process must still fail closed instead of matching the replacement generation. */
   private readonly queueEditGeneration = randomUUID();
   private readonly active = new Map<string, ActiveSession>();
+  private readonly runningCampaignCommands = new Map<string, AbortController>();
   /** The runner's own environment, which every native provider inherits beneath its launch
    * environment; a provider-HOME lease reads it through `providerHomeLeaseEnv`. */
   private readonly runnerEnvironment: NodeJS.ProcessEnv = process.env;
@@ -1734,6 +1827,8 @@ export class SessionManager {
    * preceding provable rejection, so automatic turns wait in the FIFO instead of reaching the
    * provider. Session-scoped so a provider exit and its automatic recovery keep it. A person's
    * prompt dispatches ahead of the held turns and clears it; Restart and Stop discard it. */
+  private readonly assistantRejectionErrorIds = new Map<string, string>();
+  private readonly assistantToolsUnavailable = new Set<string>();
   private readonly providerRejectionHolds = new Map<string, string>();
   /** Provider error of the immediately preceding submission the provider provably rejected without
    * starting a turn (#3100). Any other outcome, an uncertain failure included, clears it. Scoped like
@@ -1792,6 +1887,13 @@ export class SessionManager {
    * but keep a distinct lane so neither operation can accidentally consume the other's target. */
   /** Tells the control plane an account's selection cooldown changed (#4353). */
   onProviderAccountCooldown: (() => void) | undefined;
+  /** Called after a provider turn settles so non-streaming providers can refresh usage (#4984). */
+  onTurnCompleted: ((info: {
+    agentId?: string;
+    driver: AgentDriverKind;
+    context: AgentContext;
+    providerAccountId?: string;
+  }) => void) | undefined;
   private readonly providerAccountSwitches = new Map<string, {
     entry: ActiveSession;
     promise: Promise<void>;
@@ -1944,6 +2046,7 @@ export class SessionManager {
   private readonly stateDir: string;
   /** Closures at a Location waiting at their mutation fence for the control plane's commit (#4119). */
   private readonly preparedLocationClosures = new Map<string, { commit: () => void; finished: Promise<GithubIssueClosureResultMessage> }>();
+  private readonly preparedRootClosures = new Map<string, { commit: () => void; finished: Promise<GithubIssueClosureResultMessage> }>();
   /** Evidence for widening the provider-history classifier (#876). Nothing reads it to decide. */
   private readonly unclassifiedRejections: UnclassifiedRejectionJournal;
   private readonly providerStateReconcileTimer: ReturnType<typeof setInterval>;
@@ -2002,7 +2105,11 @@ export class SessionManager {
   private discoverMergedWorktreePullRequest: typeof mergedWorktreePullRequestForBranch = mergedWorktreePullRequestForBranch;
   private discoverAttachedWorktreePullRequest: typeof branchPullRequestForAttachedWorktree = branchPullRequestForAttachedWorktree;
   private probeMergedPullRequestContainment: typeof mergedPullRequestContainingHead = mergedPullRequestContainingHead;
+  private probePatchDelivery: typeof proveWorktreePatchDelivery = proveWorktreePatchDelivery;
   private resolveWorktreePullRequestState: typeof worktreePullRequestState = worktreePullRequestState;
+  /** v381 (#604): an open GitHub pull request's merge-queue facts, read through `gh` in its context. */
+  private resolveWorktreeMergeQueue = (pullRequestUrl: string, context: AgentContext, cwd: string) =>
+    githubMergeQueueFacts(pullRequestUrl, contextGhRunner(context, cwd));
   private discardSessionWorktreeIfSafe: typeof discardWorktreeIfSafe = discardWorktreeIfSafe;
   /** The runner's ref-deleting Git runs only in its own confined mount view (#3316), because the
    * session can race the runner's path checks; a runner that cannot confine it refuses. */
@@ -2020,8 +2127,44 @@ export class SessionManager {
   private readonly claudeInitCatalogQueue = new Map<string, Promise<void>>();
   /** Sessions whose init list merged before the provider was ready to authorize it. */
   private readonly claudeInitAwaitingAuthority = new Set<string>();
+  /** The ACP compatibility profile a launch's preparation returned, keyed by the exact metadata
+   * object that launch prepares and isolates (#4779). */
+  private readonly launchAcpCompatibility = new WeakMap<SessionMeta, NonNullable<DriverOptions["acpCompatibility"]>>();
   /** Async seam covers WSL markerless recovery without blocking runner startup. */
   private discoverClaudeTasksInContext: typeof discoverIncompleteClaudeTasksInContext = discoverIncompleteClaudeTasksInContext;
+  private resolveDetachedClaudeEnvironment: (meta: SessionMeta) => Record<string, string> = () => ({});
+
+  /** Resolve detached task-inspection paths from current runner configuration after restart. */
+  setDetachedClaudeEnvironment(resolveEnvironment: (meta: SessionMeta) => Record<string, string>): void {
+    this.resolveDetachedClaudeEnvironment = resolveEnvironment;
+  }
+
+  private claudeTaskInspectionLocation(meta: SessionMeta): { cwd: string; env: Record<string, string> } | null {
+    try {
+      const active = this.active.get(meta.sessionId);
+      if (active?.launchEnv) return { cwd: active.cwd, env: active.launchEnv };
+      const cwd = this.orchestratorLaunchDirectory(meta);
+      return {
+        cwd,
+        env: {
+          ...this.resolveDetachedClaudeEnvironment(meta),
+          ...this.worktreeSetupEnvironmentFor(meta, meta.worktreePath),
+          ...this.orchestratorTempEnvironment(meta, cwd),
+        },
+      };
+    } catch {
+      // An unavailable configuration must not redirect inspection to a different provider home.
+      this.log(`Could not resolve the Claude task inspection environment for ${boundedSessionIdForLog(meta.sessionId)}`);
+      return null;
+    }
+  }
+
+  private orchestratorTempEnvironment(meta: SessionMeta, cwd: string): Record<string, string> {
+    if (meta.config.permissionMode !== "orchestrator") return {};
+    return meta.context.kind === "native" && process.platform === "win32"
+      ? { TEMP: cwd, TMP: cwd }
+      : { TMPDIR: cwd };
+  }
   private readonly sessionCommandAuthority = new SessionCommandAuthorityRegistry();
   private readonly providerHomeLeases?: AsyncProviderHomeLeaseRegistry;
   /** Provider profiles (#3239): until the runner learns the control plane's grants, a HOME holding
@@ -2067,6 +2210,10 @@ export class SessionManager {
 
   /** Bumped by every worktree activation; a relaunch's captured continuation needs it unchanged. */
   private readonly worktreeSelectionRevisions = new Map<string, number>();
+  /** Bumped immediately when any create/attach/select request arrives (before `runWorktreeOperation`
+   * queues it), so a newer selection waiting behind an in-flight create still supersedes that
+   * create's automatic continuation (#4904). */
+  private readonly worktreeSelectionIntentRevisions = new Map<string, number>();
 
   /** Exact duplicate create requests join one operation, including after a control-plane retry. */
   private readonly worktreeCreates = new Map<string, {
@@ -2076,14 +2223,34 @@ export class SessionManager {
   }>();
 
   private sharedDirectoryWorkspaces: readonly RunnerConfigWorkspace[] = [];
+  /** Undefined means the transport could not confirm the lookup; null is an authoritative refusal. */
+  private registeredLocationSwitchLookup?: (sessionId: string,
+    target: Pick<PendingLocationSwitch, "occurrenceId" | "workspaceId" | "repository">,
+    phase: "accept" | "apply") => Promise<string | null | undefined>;
   /** (#4138) Existing worktrees a Location switch has chosen to continue in, by path, until its
    * metadata records them: the window between the holder check and the move. */
   private readonly reusedWorktreeClaims = new Map<string, string>();
+  /** The reap under way for each cleanup journal key, so two never run at once (#4209). */
+  private readonly worktreeReapsInFlight = new Map<string, Promise<void>>();
+  /** A fork being given back, by the session it was forked from, so a keep tells that session (#4209). */
+  private readonly failingForks = new Map<string, string>();
   private sharedDirectoryForbiddenRoots: readonly string[] = [];
 
   /** Called by the host bootstrap, and again after a configured Workspace is removed (#4123). */
   setConfiguredProjectPaths(paths: readonly string[]): void {
     this.configuredProjectPaths = [...paths];
+  }
+
+  /** Conversations (by session) that accepted their handoff while clearing its marker failed. A
+   * relaunch in this process retries the clear instead of re-sending the history; across a runner
+   * crash in that window the handoff is delivered again (at least once). */
+  private readonly deliveredHandoffs = new Map<string, string>();
+
+  /** Agent ids the operator configured, set by the host bootstrap. A configured agent that reuses
+   * Antigravity's id launches without Antigravity's profile (#4901). */
+  private configuredAgentIds: ReadonlySet<string> = new Set();
+  setConfiguredAgentIds(ids: Iterable<string>): void {
+    this.configuredAgentIds = new Set(ids);
   }
 
   /** Called by the host bootstrap, and again after a configured Workspace is removed (#4123);
@@ -2092,6 +2259,10 @@ export class SessionManager {
     this.sharedDirectoryWorkspaces = workspaces.map((workspace) => ({ ...workspace,
       sharedWritableDirectories: workspace.sharedWritableDirectories ? [...workspace.sharedWritableDirectories] : undefined }));
     this.sharedDirectoryForbiddenRoots = [...forbiddenRoots];
+  }
+
+  setRegisteredLocationSwitchLookup(lookup: NonNullable<SessionManager["registeredLocationSwitchLookup"]>): void {
+    this.registeredLocationSwitchLookup = lookup;
   }
 
   constructor(
@@ -2414,6 +2585,12 @@ export class SessionManager {
     reviewerInstallationPaths: [], reviewerSymlinkPaths: [],
   });
   private reviewWriters = new ReviewWriterRegistry();
+  private providerProcesses?: import("./provider-process-ownership.js").ProviderProcessOwnership;
+
+  setProviderProcessOwnership(registry: import("./provider-process-ownership.js").ProviderProcessOwnership): void {
+    if (this.providerProcesses) throw new Error("provider ownership registry is already installed");
+    this.providerProcesses = registry;
+  }
   private readonly driverReviewWriterTokens = new Map<Driver, string>();
 
   setCodexHomes(read: () => readonly string[]): void {
@@ -2488,9 +2665,10 @@ export class SessionManager {
       this.send({ type: "session_status", sessionId: spec.sessionId, status, detail: update.reason,
         ...(checkpoint ? { campaignBudgetCheckpoint: checkpoint } : {}) });
     };
-    const refuse = (reason: string) => {
+    const refuse = (reason: string, snapshotFailure?: ReviewSessionUpdate["snapshotFailure"]) => {
       const sanitized = sanitizedReviewSessionReason(reason);
-      const update: ReviewSessionUpdate = { type: "review_session_update", sessionId: spec.sessionId, state: "failed", reason: sanitized };
+      const update: ReviewSessionUpdate = { type: "review_session_update", sessionId: spec.sessionId, state: "failed", reason: sanitized,
+        ...(snapshotFailure ? { snapshotFailure } : {}) };
       endBeforeLaunch(update, "failed");
       return { error: sanitized };
     };
@@ -2529,7 +2707,8 @@ export class SessionManager {
     } catch (error) {
       this.reviewsStoppedBeforeLaunch.delete(spec.sessionId);
       if (!(error instanceof ReviewScopeRefusal)) this.log(`review session ${spec.sessionId} preparation failed: ${errText(error)}`);
-      return refuse(error instanceof ReviewScopeRefusal ? error.message : "the review snapshot could not be prepared");
+      return refuse(error instanceof ReviewScopeRefusal ? error.message : "the review snapshot could not be prepared",
+        error instanceof ReviewSnapshotPreparationError ? error.failure : undefined);
     } finally {
       this.reviewsPreparing.delete(spec.sessionId);
     }
@@ -3455,6 +3634,10 @@ export class SessionManager {
         config: loaded.config,
         configHash: loaded.hash,
         environment: hostSetupEnvironment,
+        // The already trust-approved frozen install is the only online bootstrap. Seed its
+        // packages inside this worktree so the broker never mounts a shared store.
+        ...(meta.antigravityFullControlChild && meta.context.kind === "native" && process.platform === "linux"
+          ? { campaignPnpmStore: campaignPackageStore(worktree.path) } : {}),
         signal,
         descendantMarker: processMarker,
         ...(existing?.configHash === loaded.hash && existing.status === "failed" ? { prior: existing } : {}),
@@ -3508,19 +3691,111 @@ export class SessionManager {
     return "completed";
   }
 
+  /** Whether a queued or preparing automatic worktree continuation (`worktreecont_*`) has been
+   * superseded by a newer worktree selection or selection intent (#4904). Never affects ordinary
+   * prompts or approved Location switch continuations (`locationcont_*`). */
+  private isStaleWorktreeContinuation(sessionId: string, entry: ActiveSession, queued: QueuedPrompt): boolean {
+    if (!queued.id.startsWith("worktreecont_") || !queued.worktreeContinuation) return false;
+    const { path, selectionRevision, selectionIntentRevision } = queued.worktreeContinuation;
+    if (selectionRevision !== undefined &&
+        (this.worktreeSelectionRevisions.get(sessionId) ?? 0) !== selectionRevision) {
+      return true;
+    }
+    if (selectionIntentRevision !== undefined &&
+        (this.worktreeSelectionIntentRevisions.get(sessionId) ?? 0) !== selectionIntentRevision) {
+      return true;
+    }
+    const selectedWorktreePath = this.store.readMeta(sessionId)?.worktreePath;
+    return !sameWorktreePath(entry.context, entry.cwd, path) ||
+      !selectedWorktreePath ||
+      !sameWorktreePath(entry.context, selectedWorktreePath, path);
+  }
+
+  /** Remove not-yet-started automatic worktree continuations (`worktreecont_*`) when a newer
+   * worktree selection supersedes them, leaving ordinary prompts and Location switch continuations
+   * (`locationcont_*`) intact (#4904). */
+  private dropQueuedWorktreeContinuations(sessionId: string, queue: QueuedPrompt[]): boolean {
+    let removed = false;
+    for (let i = queue.length - 1; i >= 0; i -= 1) {
+      if (queue[i]!.id.startsWith("worktreecont_") && queue[i]!.worktreeContinuation) {
+        queue.splice(i, 1);
+        removed = true;
+      }
+    }
+    if (removed) {
+      this.emitQueue(sessionId);
+      const active = this.active.get(sessionId);
+      if (active && active.queue.length === 0 && !active.running && !active.providerInitiatedTurnActive &&
+          this.cancelActiveTurnWait(sessionId) && this.store.readMeta(sessionId)?.status === "queued") {
+        this.emitStatus(sessionId, "idle");
+      }
+    }
+    return removed;
+  }
+
+  /** Record arrival of a new worktree create/attach/select request before it queues in
+   * `runWorktreeOperation`, superseding any earlier pending or queued continuation (#4904). */
+  private claimWorktreeSelectionIntent(sessionId: string): number {
+    const next = (this.worktreeSelectionIntentRevisions.get(sessionId) ?? 0) + 1;
+    this.worktreeSelectionIntentRevisions.set(sessionId, next);
+    const active = this.active.get(sessionId);
+    if (active) {
+      active.worktreeRebindContinuation = undefined;
+      this.dropQueuedWorktreeContinuations(sessionId, active.queue);
+    }
+    const preLaunch = this.preLaunchQueues.get(sessionId);
+    if (preLaunch) this.dropQueuedWorktreeContinuations(sessionId, preLaunch);
+    return next;
+  }
+
   /** The live turn a session's own worktree request came from, captured when the request arrives.
-   * Worktree Git work is awaited, so by activation that turn may have been interrupted, stopped, or
-   * replaced by the next one; only the exact turn, still uninterrupted, may continue (#3810). */
-  private requestingTurn(sessionId: string): RequestingTurn | undefined {
+   * Worktree Git work is awaited, so by activation that turn may have completed normally (#4904),
+   * or been interrupted, stopped, or replaced by newer work (#3810). */
+  private requestingTurn(sessionId: string, selectionIntentRevision: number): RequestingTurn | undefined {
     const entry = this.active.get(sessionId);
     const turnId = entry && this.liveTurnId(entry);
-    return entry && turnId ? { entry, turnId } : undefined;
+    return entry && turnId
+      ? {
+        entry,
+        turnId,
+        selectionRevision: this.worktreeSelectionRevisions.get(sessionId) ?? 0,
+        selectionIntentRevision,
+      }
+      : undefined;
   }
 
   private liveTurnId(entry: ActiveSession): string | undefined {
     if (entry.cancelRequested || entry.interruptRequested) return undefined;
-    return entry.providerInitiatedTurnActive ? entry.providerInitiatedTurnId
-      : entry.running ? entry.activeTurnId : undefined;
+    if (entry.providerInitiatedTurnActive) {
+      return entry.providerInitiatedTurnCancelled ? undefined : entry.providerInitiatedTurnId;
+    }
+    return entry.running && !entry.activeTurnSupersededByProviderWakeup ? entry.activeTurnId : undefined;
+  }
+
+  /** Whether the turn that initiated a session's own worktree switch may automatically continue
+   * after relaunch: either that exact turn is still live and uninterrupted (#3810), or that exact
+   * turn completed normally while creation/setup ran without any intervening interrupt, cancel,
+   * queued user prompt, newer turn, or superseding worktree selection (#4904). */
+  private worktreeContinuationTurnEligible(
+    sessionId: string,
+    active: ActiveSession,
+    requester: RequestingTurn,
+  ): boolean {
+    if (requester.entry !== active) return false;
+    if ((this.worktreeSelectionRevisions.get(sessionId) ?? 0) !== requester.selectionRevision) return false;
+    if ((this.worktreeSelectionIntentRevisions.get(sessionId) ?? 0) !== requester.selectionIntentRevision) return false;
+    if (active.cancelRequested || active.interruptRequested || active.providerInitiatedTurnCancelled ||
+        active.governanceTripped || active.authenticationBlocked ||
+        active.historyIntegrityFailure || active.historyQuarantined ||
+        this.queueHeld(active)) {
+      return false;
+    }
+    if (this.liveTurnId(active) === requester.turnId) return true;
+    return !active.running &&
+      !active.providerInitiatedTurnActive &&
+      active.lastNormallyCompletedTurnId === requester.turnId &&
+      active.queue.length === 0 &&
+      active.reservedPromotions.size === 0;
   }
 
   /** Activate a create, attach, or select, and say what the live sandbox can do with it. When the
@@ -3622,14 +3897,15 @@ export class SessionManager {
       active.pendingWorktreeRebind = sameWorktreePath(active.context, active.cwd, worktree.path)
         ? undefined
         : worktree.path;
-      // Only a switch made from inside the session's own live turn continues by itself, and only
-      // while that exact turn is still live and uninterrupted. Any other selection, including one
-      // back to the launch worktree, supersedes an earlier one.
+      // Only a switch made from inside the session's own turn continues by itself: while that
+      // exact turn is still live and uninterrupted (#3810), or if that exact turn finished
+      // normally before activation completed with no intervening prompt, interrupt, or selection
+      // (#4904). Any other selection, including one back to the launch worktree, supersedes it.
       active.worktreeRebindContinuation = continuationRequester && active.pendingWorktreeRebind &&
-          continuationRequester.entry === active && this.liveTurnId(active) === continuationRequester.turnId
+          this.worktreeContinuationTurnEligible(meta.sessionId, active, continuationRequester)
         ? worktree.path
         : undefined;
-      if (active.pendingWorktreeRebind && !active.running) {
+      if (active.pendingWorktreeRebind && !active.running && !active.providerInitiatedTurnActive) {
         setImmediate(() => this.scheduleDrain(meta.sessionId));
       }
     }
@@ -3693,13 +3969,16 @@ export class SessionManager {
         try { observer(phase); } catch { /* Progress must never fail the Git operation. */ }
       }
     };
-    const requester = activation.requestedBySession ? this.requestingTurn(sessionId) : undefined;
+    const selectionIntentRevision = this.claimWorktreeSelectionIntent(sessionId);
+    const requester = activation.requestedBySession ? this.requestingTurn(sessionId, selectionIntentRevision) : undefined;
     const operation = this.runWorktreeOperation(sessionId, async () => {
       const meta = this.store.readMeta(sessionId);
       if (!meta || !this.sessionCanOpen(sessionId)) throw new Error("session is unavailable");
       if (meta.executionTarget && meta.executionTarget.adapter !== "host") {
         throw new Error("session worktrees are available only on host execution targets");
       }
+      const managedWorktreeRefusal = this.managedWorktreeRefusal(meta);
+      if (managedWorktreeRefusal) throw new Error(managedWorktreeRefusal);
       const options = {
         context: meta.context,
         dataDir: this.dataDir,
@@ -3714,6 +3993,11 @@ export class SessionManager {
       // tracked remote HEAD, so preferring this avoids stamping a default that moved after clone.
       const advertised = request.baseRef ? null : await fetchRemoteDefaultBase(meta.repoPath, options);
       const baseRef = request.baseRef ?? advertised!.ref;
+      // Whatever an earlier worktree at this slot started stops before Git makes anything there (#4209).
+      if (meta.context.kind === "native") {
+        await this.stopEarlierWorktreeProcessesAt(sessionId, meta.context,
+          join(await requestedWorktreeBoundary(meta.repoPath, sessionId, options), requestedSlot(request.branch)));
+      }
       // On record only until Git has finished making it, so a failure or crash in between leaves an
       // ordinary rollback rather than a tree no one owns. Its proof goes on to the rollback below,
       // and is written before setup, so that rollback can prove what setup ran in.
@@ -3723,6 +4007,15 @@ export class SessionManager {
         branch: request.branch,
       }, {
         ...options,
+        // A slot whose directory went is this session's to make again only while its own row names that
+        // worktree, made by it on that branch, and nothing of another session's claims the path (#4209).
+        // The slot's path proves nothing on its own: a person, or another session's attach, can be there.
+        ownsMissingRegistration: (path, branch) => {
+          const latest = this.store.readMeta(sessionId);
+          return !!latest && this.attributedWorktrees(latest).some((item) => item.source === "created" &&
+              item.branch === branch && sameWorktreePath(latest.context, item.path, path)) &&
+            !this.worktreeHolder(sessionId, latest.context, path, { othersOnly: true });
+        },
         reserveWorktree: (path, branch, createsBranchAt) => {
           const view: SessionWorktreeView = { id: worktreeIdForPath(path), path, branch, baseRef, source: "created" };
           const record = this.cleanupRecordForWorktree(meta, view, "creation_rollback", "force");
@@ -3737,10 +4030,11 @@ export class SessionManager {
         materializedWorktree: async (path) => {
           // Git has made a new worktree here, which it does only where none is, so one once kept here
           // has gone. Not before: a reservation can still be refused by what is at the path.
-          this.forgetWorktreeKept(sessionId, path);
           // So has whatever an earlier worktree on this path recorded under its id: this one's teardown
-          // and marker are only what its own setup gives it, and its rollback inherits none (#4209).
-          this.forgetWorktreeRecordsAt(sessionId, path, worktreeIdForPath(path));
+          // and marker are only what its own setup gives it, and its rollback inherits none (#4209). That
+          // goes first, since it refuses the attempt while that worktree's processes will not stop.
+          await this.forgetWorktreeRecordsAt(sessionId, path, worktreeIdForPath(path));
+          this.forgetWorktreeKept(sessionId, path);
           const proof = randomUUID();
           await stampWorktreeRollbackProof(path, proof, options);
           materializing.record!.rollbackProof = proof;
@@ -3784,9 +4078,10 @@ export class SessionManager {
       // have one; the local read is the fallback for a caller-chosen base, which never contacts
       // the remote and so can only offer the possibly stale tracked HEAD.
       const defaultBranch = advertised?.branch ?? await readRepositoryDefaultBranch(meta.repoPath, options);
-      const spendRequestProof = (): void => {
+      const spendRequestProof = async (): Promise<void> => {
         if (!requestProof) return;
-        void clearWorktreeRollbackProof(created.path, requestProof, options).catch((error) => {
+        // Keep the Git writer inside this worktree operation's lifetime, including shutdown.
+        await clearWorktreeRollbackProof(created.path, requestProof, options).catch((error) => {
           this.log(`session ${boundedSessionIdForLog(sessionId)} left a spent rollback proof in its worktree: ${errText(error)}`);
         });
       };
@@ -3799,10 +4094,24 @@ export class SessionManager {
         baseRef: created.baseRef,
         baseCommit: created.baseCommit,
         source: "created",
+        // Made again on this session's own branch after its directory went (#4209): removing this
+        // worktree keeps the branch, which may hold the session's commits.
+        ...(created.branchPreexisted ? { branchPreexisted: true } : {}),
         ...(defaultBranch ? { defaultBranch } : {}),
       };
+      // What the runner left in the worktree, read the moment setup ends, however it ended, as a switch
+      // reads it (#4209). A rollback after that proves against this, never against a read taken when the
+      // activation failed: that would adopt whatever was written meanwhile as the runner's own.
+      let setupEnded: { snapshot?: string } | undefined;
       try {
         const setup = await this.prepareWorktreeSetup(meta, worktree, report, meta.sessionId, true);
+        try {
+          setupEnded = { snapshot: await captureRollbackSnapshot(created.path, options) ?? undefined };
+        } catch (error) {
+          // Nothing recorded means keep: a failed read only ever costs a directory.
+          setupEnded = {};
+          this.log(`requested worktree for ${boundedSessionIdForLog(sessionId)} has no snapshot after setup: ${errText(error)}`);
+        }
         if (setup === "cancelled") throw new Error("worktree setup was canceled");
         if (setup === "invalid") {
           if (worktree.setupConfig?.status === "invalid") {
@@ -3821,12 +4130,16 @@ export class SessionManager {
         }
         report("activating");
         const activated = await this.activateWorktreeWithNotice(meta, worktree, requester);
-        spendRequestProof();
+        await spendRequestProof();
         return { worktree, ...activated };
       } catch (error) {
-        // Kept for a retry of its setup, so no rollback will ever ask for this proof.
-        if ((error as { retainWorktree?: boolean }).retainWorktree) spendRequestProof();
-        if (created.created && !(error as { retainWorktree?: boolean }).retainWorktree) {
+        // An activation that committed before it failed made the worktree the session's own (#4209): it
+        // works there now, so nothing rolls it back, and it is not one kept from a rollback either.
+        const latest = this.store.readMeta(sessionId);
+        const committed = !!latest?.worktreePath && sameWorktreePath(latest.context, latest.worktreePath, created.path);
+        // Kept for a retry of its setup, or committed, so no rollback will ever ask for this proof.
+        if ((error as { retainWorktree?: boolean }).retainWorktree || committed) await spendRequestProof();
+        if (created.created && !committed && !(error as { retainWorktree?: boolean }).retainWorktree) {
           try {
             const cleanupMeta = this.store.readMeta(sessionId) ?? meta;
             const cleanup = this.cleanupRecordForWorktree(
@@ -3838,7 +4151,13 @@ export class SessionManager {
             cleanup.auxiliaryWorktreeRollback = true;
             if (requestProof) cleanup.rollbackProof = requestProof;
             cleanup.rollbackBranchBase = created.baseCommit;
-            await this.recordRollbackSnapshot(cleanup);
+            if (setupEnded) {
+              if (setupEnded.snapshot) cleanup.rollbackSnapshot = setupEnded.snapshot;
+              this.cleanupJournal.add(cleanup);
+            } else {
+              // Setup itself threw, so it ended just now.
+              await this.recordRollbackSnapshot(cleanup);
+            }
             await this.reapCreationRollback(cleanup, cleanupMeta);
             // Only a worktree that really went takes its row with it. One kept or still stuck stays
             // listed, holding its ports, so the session can find it and a retry can use it.
@@ -3928,7 +4247,8 @@ export class SessionManager {
     snapshot: SessionSnapshot;
     isolation: SessionWorktreeIsolationNotice;
   }> {
-    const requester = options.requestedBySession ? this.requestingTurn(sessionId) : undefined;
+    const selectionIntentRevision = this.claimWorktreeSelectionIntent(sessionId);
+    const requester = options.requestedBySession ? this.requestingTurn(sessionId, selectionIntentRevision) : undefined;
     return this.runWorktreeOperation(sessionId, async () => {
       let meta = this.store.readMeta(sessionId);
       if (!meta || !this.sessionCanOpen(sessionId)) throw new Error("session is unavailable");
@@ -4028,6 +4348,12 @@ export class SessionManager {
     // writable, so the attached path is always writable then — that is what makes "next launch" a
     // real remedy rather than a hope.
     const writableAtNextLaunch = true;
+    // Antigravity Auto Mode scopes edits to the workspace it was launched in, even when the
+    // outer isolation already allows writes (such as a second worktree bound at launch).
+    if (meta.driver === "acp" && meta.agentId === ANTIGRAVITY_AGENT_ID &&
+        meta.config.permissionMode === ANTIGRAVITY_AUTO_MODE.id && !sameWorktreePath(meta.context, path, live.cwd)) {
+      return { writableNow: false, writableAtNextLaunch };
+    }
     // A provider launched in a runner-created worktree runs in this bwrap boundary whatever mode the
     // runner is configured with, so read the live process rather than the configuration (#3810).
     // Git writes a worktree's index and HEAD under its own admin directory, and the boundary binds
@@ -4083,7 +4409,8 @@ export class SessionManager {
     options: { requestedBySession?: boolean } = {},
   ): Promise<{ snapshot: SessionSnapshot; isolation: SessionWorktreeIsolationNotice }> {
     if (this.roleConversionPending(sessionId)) throw new Error("wait for the session role change to finish before selecting a worktree");
-    const requester = options.requestedBySession ? this.requestingTurn(sessionId) : undefined;
+    const selectionIntentRevision = this.claimWorktreeSelectionIntent(sessionId);
+    const requester = options.requestedBySession ? this.requestingTurn(sessionId, selectionIntentRevision) : undefined;
     return this.runWorktreeOperation(sessionId, async () => {
       const initial = this.store.readMeta(sessionId);
       if (!initial || !this.sessionCanOpen(sessionId)) throw new Error("session is unavailable");
@@ -4107,6 +4434,12 @@ export class SessionManager {
         );
       }
       const selected = { ...worktree, path: verified.path };
+      // The same boundary `requiresManagedWorktreeBwrap` applies at launch: refuse while the
+      // provider still runs where it is, rather than after it is retired (#4901, #4902).
+      const managedWorktreeRefusal = selected.source !== "attached" || selected.reusedInPlace === true
+        ? this.managedWorktreeRefusal(meta)
+        : null;
+      if (managedWorktreeRefusal) throw new Error(managedWorktreeRefusal);
       if (selected.setup?.status === "failed") {
         throw new Error("required worktree setup must be retried before selection");
       }
@@ -4260,7 +4593,9 @@ export class SessionManager {
   ): boolean {
     const active = this.active.get(sessionId);
     if (!active || (expected && active !== expected)) return false;
+    this.runningCampaignCommands.get(sessionId)?.abort();
     this.closeTextDeltas(sessionId);
+    clearTimeout(active.assistantUsageHold?.timer);
     if (releaseLease) this.releaseActiveWorktreeLease(active);
     const deleted = this.active.delete(sessionId);
     if (deleted) {
@@ -4425,6 +4760,24 @@ export class SessionManager {
       context: meta.context,
       ...(linked && linkedHead ? { linkedPullRequest: { url: linked.url, headOid: linkedHead } } : {}),
     });
+  }
+
+  private async proveCleanupPatchDelivery(record: WorktreeCleanupRecord, meta: SessionMeta,
+    worktree: SessionWorktreeView): Promise<WorktreePatchDeliveryResult["state"]> {
+    record.cleanupId ??= randomUUID();
+    const startedAt = Date.now();
+    const result = await this.probePatchDelivery(worktree.path, worktree.branch,
+      record.campaignDeliveredPullRequests ?? [], { context: meta.context });
+    record.patchDelivery = result.state === "matched" ? result.proof : undefined;
+    record.patchUnavailableAttempts = result.state === "unavailable" ? (record.patchUnavailableAttempts ?? 0) + 1 : 0;
+    this.log(JSON.stringify({ event: "worktree_patch_delivery", sessionId: boundedSessionIdForLog(meta.sessionId),
+      worktreeId: worktree.id, cleanupId: record.cleanupId, entryPoint: record.initiatingTrigger ?? record.trigger,
+      requireDelivered: record.trigger === "archive_retirement",
+      outcome: result.state, durationMs: Date.now() - startedAt,
+      ...("reason" in result ? { reason: result.reason } : {}),
+      unavailableAttempts: record.patchUnavailableAttempts,
+      candidateCount: Math.min(record.campaignDeliveredPullRequests?.length ?? 0, 5) }));
+    return result.state;
   }
 
   /** Probe a rotating, bounded candidate slice outside the session mutation lanes. Only the short
@@ -4647,6 +5000,46 @@ export class SessionManager {
     }
   }
 
+  /** Journal a launch's own rollback with what the launch is leaving in its worktree (#4209). That read
+   * is the rollback's proof for as long as it is on record: a removal that cannot finish now and is
+   * tried again after a restart, before the session takes the worktree back, removes nothing written
+   * there since, as a switch or request rollback never does. With nothing recorded the worktree is
+   * kept. */
+  private async journalLaunchRollback(record: WorktreeCleanupRecord, setupEnded?: { path: string; snapshot?: string }): Promise<void> {
+    // Read when setup resolved, before anyone else could reach the worktree, if the launch got that far:
+    // read now, it would count whatever was written meanwhile as the launch's own. A snapshot of another
+    // path proves nothing about this one, so it counts as none, and the worktree is kept.
+    if (setupEnded) {
+      const own = sameWorktreePath(record.context, setupEnded.path, record.worktreePath);
+      if (own && setupEnded.snapshot) record.rollbackSnapshot = setupEnded.snapshot;
+      else delete record.rollbackSnapshot;
+      this.cleanupJournal.add(record);
+      return;
+    }
+    this.cleanupJournal.add(record);
+    await this.recordRollbackSnapshot(record);
+  }
+
+  /** What a launch's own rollback may do with what is at its path, before anything destructive: the same
+   * snapshot rule an auxiliary rollback follows, without its proof ref, since a launch's worktree is
+   * found by its fixed path and Git still proves its identity before removing it. Returns whether the
+   * rollback is settled or has to wait; otherwise it may go on. Nothing there is nothing to keep. */
+  private async settleLaunchRollbackTarget(record: WorktreeCleanupRecord): Promise<boolean> {
+    if (!this.isLaunchRollback(record) || record.worktreeRemovedAt) return false;
+    if (record.rollbackKeptAt) return this.endRollbackUnremoved(record);
+    let absent: boolean;
+    try {
+      absent = await worktreePathAbsent(record.worktreePath, this.rollbackGitOptions(record));
+    } catch {
+      return this.waitForRollbackAnswer(record);
+    }
+    if (absent) return false;
+    const work = await worktreeRollbackWork(record.worktreePath, record.rollbackSnapshot, this.rollbackGitOptions(record));
+    if (work.state === "unavailable") return this.waitForRollbackAnswer(record);
+    if (work.state === "changed") return this.keepRollbackWorktree(record, work.reason, { launch: true });
+    return false;
+  }
+
   /** A session deletion's record for a worktree the runner kept for someone's work (#4209) leaves it
    * where it is, on its branch: the runner said so when it kept it. Deletion still stops what runs
    * there and gives back its ports. */
@@ -4676,6 +5069,12 @@ export class SessionManager {
       }
     }
     this.store.patchMeta(meta.sessionId, { keptWorktreesTracked: true });
+  }
+
+  /** An auxiliary rollback on record for the same worktree as `record`, another record than it. */
+  private rollbackBeside(record: WorktreeCleanupRecord): WorktreeCleanupRecord | undefined {
+    return this.cleanupJournal.list().find((other) => other !== record && this.isAuxiliaryRollback(other) &&
+      other.sessionId === record.sessionId && sameWorktreePath(record.context, other.worktreePath, record.worktreePath));
   }
 
   /** A requested or switch worktree's rollback still on record for this exact row. */
@@ -4929,6 +5328,7 @@ export class SessionManager {
           reasons: candidate.reasons,
           ...(candidate.verifiedMergedHead ? { verifiedMergedHead: candidate.verifiedMergedHead } : {}),
           ...(candidate.containingMergedHead ? { containingMergedHead: candidate.containingMergedHead } : {}),
+          ...(candidate.patchDelivery ? { patchDelivery: candidate.patchDelivery } : {}),
           state: "pending",
           createdAt: now,
           updatedAt: now,
@@ -4968,7 +5368,7 @@ export class SessionManager {
     // A keep can land on a deletion's record while its processes are ending (#4209). It is read again
     // here, as the last thing before Git removes anything.
     const keptMeanwhile = (): boolean => !!record.keepWorktree;
-    if (record.preserveBranch || this.isAuxiliaryRollback(record)) {
+    if ((record.preserveBranch && !record.ownerConfirmation) || this.isAuxiliaryRollback(record)) {
       try {
         await beforeRemove();
         if (keptMeanwhile()) return { removed: true };
@@ -5004,6 +5404,8 @@ export class SessionManager {
           ownerHash: this.runnerOwnerHash,
           ...(record.verifiedMergedHead ? { verifiedMergedHead: record.verifiedMergedHead } : {}),
           ...(record.containingMergedHead ? { containingMergedHead: record.containingMergedHead } : {}),
+          ...(record.patchDelivery ? { patchDelivery: record.patchDelivery } : {}),
+          ...(record.ownerConfirmation ? { ownerConfirmedState: record.ownerConfirmation.state } : {}),
           requireDelivered: record.trigger === "archive_retirement",
           retainRefs,
           beforeRemove,
@@ -5205,11 +5607,18 @@ export class SessionManager {
       record.worktreeId === worktree.id && sameWorktreePath(context, record.worktreePath, worktree.path));
   }
 
+  private strengthenArchiveRetirement(record: WorktreeCleanupRecord, trigger: WorktreeCleanupRecord["trigger"]): void {
+    if (trigger !== "archive_retirement" || record.trigger === "archive_retirement") return;
+    record.initiatingTrigger ??= record.trigger ?? "legacy_unknown";
+    record.trigger = "archive_retirement";
+  }
+
   private async deferWorktreeRetirement(
     meta: SessionMeta,
     worktree: SessionWorktreeView,
     reason: "provider_active" | "provider_launching" | "cleanup_pending",
     trigger: "explicit_discard" | "archive_retirement" | "pull_request_reconciliation",
+    campaignDeliveredPullRequests?: CampaignDeliveredPullRequest[],
   ): Promise<{ removed: false; snapshot: SessionSnapshot; retirement: SessionWorktreeRetirementResult }> {
     let latest = meta;
     const existing = this.pendingSafeWorktreeCleanup(meta.sessionId, meta.context, worktree);
@@ -5225,8 +5634,15 @@ export class SessionManager {
         item.id === worktree.id && sameWorktreePath(latest.context, item.path, worktree.path));
       if (!current) throw new Error("worktree record changed while retirement was being deferred");
       deferredRecord = this.cleanupRecordForWorktree(latest, current, trigger, "safe");
+      deferredRecord.campaignDeliveredPullRequests = campaignDeliveredPullRequests;
       this.cleanupJournal.add(deferredRecord);
     } else {
+      this.strengthenArchiveRetirement(existing, trigger);
+      this.cleanupJournal.add(existing);
+      if (campaignDeliveredPullRequests) {
+        existing.campaignDeliveredPullRequests = campaignDeliveredPullRequests;
+        this.cleanupJournal.add(existing);
+      }
       const verifiedMergedHead = verifiedMergedHeadOid(worktree.pullRequest);
       if (verifiedMergedHead && existing.verifiedMergedHead !== verifiedMergedHead) {
         existing.verifiedMergedHead = verifiedMergedHead;
@@ -5256,7 +5672,9 @@ export class SessionManager {
   private async discardWorktreeLocked(
     sessionId: string,
     path: string,
-    options: { refreshMergedHead?: boolean; trigger?: "explicit_discard" | "archive_retirement" | "pull_request_reconciliation" } = {},
+    options: { refreshMergedHead?: boolean; trigger?: "explicit_discard" | "archive_retirement" | "pull_request_reconciliation";
+      campaignDeliveredPullRequests?: CampaignDeliveredPullRequest[];
+      ownerConfirmation?: NonNullable<WorktreeCleanupRecord["ownerConfirmation"]> } = {},
   ): Promise<{
     removed: boolean;
     reason?: string;
@@ -5271,14 +5689,23 @@ export class SessionManager {
     let worktree = this.attributedWorktrees(initialMeta)
       .find((item) => sameWorktreePath(initialMeta.context, item.path, path));
     if (!worktree) return { removed: false, reason: "worktree is not linked to this session" };
+    if (options.ownerConfirmation && options.ownerConfirmation.state.worktreeId !== worktree.id) {
+      return { removed: false, reason: "the worktree generation changed; inspect again" };
+    }
     if (worktree.source === "attached") {
       return { removed: false, reason: "attached operator-owned worktrees must be removed by their owner" };
     }
+    if (!options.ownerConfirmation && this.pendingSafeWorktreeCleanup(sessionId, meta.context, worktree)?.ownerConfirmation) {
+      return { removed: false, reason: "a person-confirmed retirement is pending; use Campaign Status to inspect and confirm its current state" };
+    }
     const initiallySelectedIsLaunching = this.launchingSelection(meta, worktree.path);
     if (initiallySelectedIsLaunching) {
-      return this.deferWorktreeRetirement(meta, worktree, "provider_launching", options.trigger ?? "explicit_discard");
+      if (options.ownerConfirmation) return { removed: false, reason: "the provider is launching; inspect again after it stops" };
+      return this.deferWorktreeRetirement(meta, worktree, "provider_launching", options.trigger ?? "explicit_discard", options.campaignDeliveredPullRequests);
     }
     let unlinkedForgeUnavailable = false;
+    let patchDeliveryUnavailable = false;
+    let patchCheck: WorktreeCleanupRecord | undefined;
     let deliveredHead: string | undefined;
     if (options.refreshMergedHead !== false && !worktree.pullRequest) {
       ({ forgeUnavailable: unlinkedForgeUnavailable, deliveredHead } = await this.discoverUnlinkedMergedWorktree(
@@ -5380,21 +5807,41 @@ export class SessionManager {
       meta = latest;
       worktree = current;
     }
+    if (!deliveredHead && !successorHead && containment?.state !== "contained" &&
+        options.campaignDeliveredPullRequests?.length) {
+      const pendingPatchCheck = this.pendingSafeWorktreeCleanup(sessionId, meta.context, worktree);
+      patchCheck = pendingPatchCheck ?? this.cleanupRecordForWorktree(meta, worktree, options.trigger ?? "explicit_discard", "safe");
+      this.strengthenArchiveRetirement(patchCheck, options.trigger);
+      patchCheck.campaignDeliveredPullRequests = options.campaignDeliveredPullRequests;
+      patchDeliveryUnavailable = await this.proveCleanupPatchDelivery(patchCheck, meta, worktree) === "unavailable";
+      const latest = this.store.readMeta(sessionId);
+      const current = latest && this.attributedWorktrees(latest)
+        .find((item) => sameWorktreePath(latest.context, item.path, path));
+      if (!latest || !current || current.id !== worktree.id || current.branch !== worktree.branch || current.source === "attached") {
+        return { removed: false, reason: "worktree linkage changed while checking patch delivery" };
+      }
+      meta = latest;
+      worktree = current;
+      if (pendingPatchCheck) this.cleanupJournal.add(patchCheck);
+    }
     const selectedIsLaunching = this.launchingSelection(meta, worktree.path);
     if (selectedIsLaunching) {
-      return this.deferWorktreeRetirement(meta, worktree, "provider_launching", options.trigger ?? "explicit_discard");
+      if (options.ownerConfirmation) return { removed: false, reason: "the provider is launching; inspect again after it stops" };
+      return this.deferWorktreeRetirement(meta, worktree, "provider_launching", options.trigger ?? "explicit_discard", options.campaignDeliveredPullRequests);
     }
     if (this.liveWorktreeUsesPath(sessionId, worktree.path) ||
         this.transitioningProviderUsesPath(sessionId, meta.context, worktree.path) ||
         this.providerTurnUsesPath(sessionId, meta.context, worktree.path)) {
-      return this.deferWorktreeRetirement(meta, worktree, "provider_active", options.trigger ?? "explicit_discard");
+      if (options.ownerConfirmation) return { removed: false, reason: "the provider is active; inspect again after it stops" };
+      return this.deferWorktreeRetirement(meta, worktree, "provider_active", options.trigger ?? "explicit_discard", options.campaignDeliveredPullRequests);
     }
     // Last: the path an in-flight launch captured before the selection moved on. The row above no
     // longer names it and no provider entry, rebinding, or lease exists yet, so this is the only
     // remaining proof that a launch still owns it. Checking it after the fences above keeps every
     // reason those fences already report unchanged.
     if (this.launchingSelectionUsesPath(sessionId, meta, worktree.path)) {
-      return this.deferWorktreeRetirement(meta, worktree, "provider_launching", options.trigger ?? "explicit_discard");
+      if (options.ownerConfirmation) return { removed: false, reason: "the provider is launching; inspect again after it stops" };
+      return this.deferWorktreeRetirement(meta, worktree, "provider_launching", options.trigger ?? "explicit_discard", options.campaignDeliveredPullRequests);
     }
     let teardownIdentityError: string | undefined;
     try {
@@ -5431,18 +5878,26 @@ export class SessionManager {
     try {
       // The durable record precedes process retirement/teardown/removal. Safe Git preflight still
       // runs first inside discardWorktreeIfSafe, so a dirty or unpushed tree is untouched.
-      const cleanup = this.cleanupRecordForWorktree(
+      const cleanup = this.pendingSafeWorktreeCleanup(sessionId, meta.context, worktree) ?? this.cleanupRecordForWorktree(
         meta,
         worktree,
         options.trigger ?? "explicit_discard",
         "safe",
       );
+      this.strengthenArchiveRetirement(cleanup, options.trigger);
+      if (options.ownerConfirmation) cleanup.ownerConfirmation = options.ownerConfirmation;
       // Safe removal still compares this exact head with the tree's current head.
       if (deliveredHead && !cleanup.verifiedMergedHead) cleanup.verifiedMergedHead = deliveredHead;
       // A later merged pull request from the same branch delivered this exact tip (#3981).
       if (successorHead) cleanup.verifiedMergedHead = successorHead;
       // A merged pull request's history contains this tip (#4068); removal re-proves it.
       if (containment?.state === "contained") cleanup.containingMergedHead = containment.headOid;
+      if (patchCheck) {
+        cleanup.cleanupId = patchCheck.cleanupId;
+        cleanup.campaignDeliveredPullRequests = patchCheck.campaignDeliveredPullRequests;
+        cleanup.patchDelivery = patchCheck.patchDelivery;
+        cleanup.patchUnavailableAttempts = patchCheck.patchUnavailableAttempts;
+      }
       if (teardownIdentityError) {
         const now = Date.now();
         cleanup.teardown = {
@@ -5466,6 +5921,29 @@ export class SessionManager {
       this.cleanupJournal.add(cleanup);
       const result = await this.removeRecordedWorktree(cleanup, meta);
       if (!result.removed) {
+        if (cleanup.trigger === "archive_retirement" && patchDeliveryUnavailable &&
+            (result.reason === "no_upstream" || result.reason === "unpushed" || result.reason === "not_delivered")) {
+          if ((cleanup.patchUnavailableAttempts ?? 0) >= 3) {
+            if (!this.removeWorktreeCleanupRecord(cleanup, true)) {
+              return { removed: false, snapshot: this.snapshot(this.store.readMeta(sessionId) ?? meta),
+                retirement: { status: "deferred", reason: "cleanup_pending" } };
+            }
+            this.send({ type: "session_worktree_retirement_refused", sessionId,
+              worktreeId: cleanup.worktreeId ?? "", path: cleanup.worktreePath,
+              reason: "patch delivery proof remained unavailable after three attempts; the worktree was retained" });
+            const reason = {
+              no_upstream: "the branch has no upstream",
+              unpushed: "the branch has unpushed commits",
+              not_delivered: "the worktree head is not on the default branch or a verified merged pull request",
+            }[result.reason];
+            return { removed: false, reason: `${reason}; patch delivery proof remained unavailable after three attempts` };
+          }
+          // The runner owns bounded retry from here, including across restart. A new CP request
+          // must not recreate an unbounded sequence of supposedly temporary archive failures.
+          this.cleanupJournal.add(cleanup);
+          return { removed: false, snapshot: this.snapshot(this.store.readMeta(sessionId) ?? meta),
+            retirement: { status: "deferred", reason: "cleanup_pending" } };
+        }
         // No destructive phase began: discard the intent rather than surprising the user with a
         // later automatic retry after they merely clean the tree. Once process/teardown work began,
         // retain the journal so startup can finish the interrupted explicit operation.
@@ -5536,7 +6014,10 @@ export class SessionManager {
 
   /** Remove a completed cleanup generation from a still-live session without disturbing any
    * replacement identity. Safe cleanup replay and the initiating request share this path. */
-  private async forgetRemovedWorktree(record: WorktreeCleanupRecord): Promise<SessionSnapshot | undefined> {
+  private async forgetRemovedWorktree(
+    record: WorktreeCleanupRecord,
+    externalSelectionRecovery?: string,
+  ): Promise<SessionSnapshot | undefined> {
     const latest = this.store.readMeta(record.sessionId);
     if (!latest) return undefined;
     const removed = this.attributedWorktrees(latest).find((item) =>
@@ -5567,7 +6048,12 @@ export class SessionManager {
       worktreeProcessMarkers: Object.keys(worktreeProcessMarkers).length ? worktreeProcessMarkers : undefined,
       keptWorktreePaths: keptWorktreePaths?.length ? keptWorktreePaths : undefined,
       ...(removedActiveSelection
-        ? { worktreePath: null, worktreeBranch: undefined, lastTurnBaseTree: undefined }
+        ? { worktreePath: null, worktreeBranch: undefined, lastTurnBaseTree: undefined,
+            worktreeRecovery: externalSelectionRecovery ? {
+              recoveryId: `worktree-recovery:${randomUUID()}`, detectedAt: Date.now(),
+              selectedPath: record.worktreePath, expectedBranch: record.branch ?? "",
+              detail: externalSelectionRecovery,
+            } : undefined }
         : {}),
     });
     if (!updated) return undefined;
@@ -5587,16 +6073,125 @@ export class SessionManager {
     return snapshot;
   }
 
+  /** The control plane sends this only for a fully archived, verified child's refused cleanup.
+   * This ends inventory ownership, not a deletion attempt: private Git state and surviving files
+   * are never removed. Every pending cleanup generation remains owned by its existing replay. */
+  async reconcileCampaignWorktreeRemoval(
+    sessionId: string, path: string, worktreeId: string, requestId: string = randomUUID(),
+  ): Promise<{ snapshot: SessionSnapshot }> {
+    return this.runWorktreeOperation(sessionId, async () => {
+      const meta = this.store.readMeta(sessionId);
+      if (!meta || !this.sessionCanOpen(sessionId)) throw new Error("session is unavailable");
+      const unchanged = () => ({ snapshot: this.snapshot(this.store.readMeta(sessionId) ?? meta) });
+      const worktree = this.attributedWorktrees(meta).find(item => item.id === worktreeId &&
+        sameWorktreePath(meta.context, item.path, path));
+      if (!worktree || worktree.source !== "created" || !["stopped", "completed", "failed"].includes(meta.status)) return unchanged();
+      const fenced = () => this.active.has(sessionId) || this.closing.has(sessionId) ||
+        this.launchingSelectionUsesPath(sessionId, meta, path) || this.liveWorktreeUsesPath(sessionId, path) ||
+        this.transitioningProviderUsesPath(sessionId, meta.context, path) ||
+        this.listedByAnotherSession(sessionId, meta.context, path) ||
+        this.cleanupJournal.list().some(record => record.sessionId === sessionId && record.worktreeId === worktreeId);
+      if (fenced()) return unchanged();
+      const leaseOwner = `${this.lockOwner}:external:${randomUUID()}`;
+      if (!this.store.acquireWorktreeLease(sessionId, leaseOwner)) return unchanged();
+      try {
+        const state = await worktreeExternalRemovalState(meta.repoPath, path, { context: meta.context });
+        if (!state || fenced()) return unchanged();
+        const record = this.cleanupRecordForWorktree(meta, worktree, "external_removal", "safe");
+        await this.retireWorktreeProcesses(sessionId, meta.context, path, record.processMarker);
+        if (fenced() || state !== await worktreeExternalRemovalState(meta.repoPath, path, { context: meta.context })) return unchanged();
+        const latest = this.store.readMeta(sessionId);
+        if (!latest || latest.repoPath !== meta.repoPath || latest.status !== meta.status ||
+            agentContextKey(latest.context) !== agentContextKey(meta.context) || latest.worktreePath !== meta.worktreePath ||
+            latest.worktreeBranch !== meta.worktreeBranch || !latest.worktrees?.some(item =>
+              item.id === worktreeId && item.source === "created" && item.branch === worktree.branch &&
+              sameWorktreePath(latest.context, item.path, path))) return unchanged();
+        if (state === "missing") record.worktreeRemovedAt = Date.now();
+        // Hooks cannot run in an unverified checkout. Preserve their audit rather than falling
+        // back to the primary checkout or executing code in the unregistered directory.
+        this.recordExternalRemovalTeardown(record);
+        const detail = "The selected worktree was removed externally and its cleanup inventory was retired. " +
+          "Files, branch refs and Git administrative records were kept. Select a worktree before resuming this session.";
+        const snapshot = await this.forgetRemovedWorktree(record, detail);
+        if (snapshot) {
+          this.finishWorktreeCleanup(record);
+          this.log(JSON.stringify({ event: "campaign_worktree_external_removal_reconciled", requestId,
+            sessionId: boundedSessionIdForLog(sessionId), state, filesAndRefsRetained: true,
+            selectionRecovery: snapshot.worktreeRecovery !== undefined }));
+        }
+        return snapshot ? { snapshot } : unchanged();
+      } finally {
+        this.store.releaseWorktreeLease(sessionId, leaseOwner);
+      }
+    });
+  }
+
+  private recordExternalRemovalTeardown(record: WorktreeCleanupRecord): void {
+    if (!record.hooks?.teardown.length || record.teardown?.completedAt) return;
+    const now = Date.now();
+    record.teardown = {
+      status: "completed_with_failures", configHash: record.hooks.configHash,
+      attemptId: randomUUID(), startedAt: now, completedAt: now,
+      steps: record.hooks.teardown.map(step => ({
+        name: step.name, optional: step.optional, status: "failed", startedAt: now,
+        durationMs: 0, error: "The worktree was removed externally; teardown cannot run in its unverified directory.",
+        stdout: "", stderr: "",
+      })),
+    };
+    this.log(`external worktree removal for ${boundedSessionIdForLog(record.sessionId)} left teardown hooks unrun; see cleanup history`);
+  }
+
+  /** Only the control plane's human-only Campaign Status routes send these operations. Ordinary
+   * discard has no confirmation parameter. Replays retain the exact directory/tip bound below. */
+  async campaignWorktreeRetirement(sessionId: string, request:
+    | { operation: "inspect"; path: string }
+    | { operation: "confirm"; state: import("@wollipog/protocol").CampaignWorktreeRetirementState;
+        userId: string; at: number },
+  ): Promise<{ snapshot: SessionSnapshot; retirementState?: import("@wollipog/protocol").CampaignWorktreeRetirementState;
+    retirement?: SessionWorktreeRetirementResult }> {
+    return this.runWorktreeOperation(sessionId, async () => {
+      const meta = this.store.readMeta(sessionId);
+      if (!meta || !this.sessionCanOpen(sessionId)) throw new Error("session is unavailable");
+      const path = request.operation === "inspect" ? request.path : request.state.path;
+      const worktree = this.attributedWorktrees(meta).find(item => sameWorktreePath(meta.context, item.path, path));
+      if (!worktree || worktree.source === "attached") throw new Error("the worktree is not runner-created and linked to this session");
+      const pending = this.pendingSafeWorktreeCleanup(sessionId, meta.context, worktree);
+      // A failed final check can leave an exact human confirmation stale after teardown. Only
+      // this human-only route may inspect and confirm a new state. Reuse the same intent below,
+      // preserving its process/teardown progress; automatic cleanup still waits for its own lane.
+      if (pending && !pending.ownerConfirmation) throw new Error("cleanup is already pending; wait for it to finish");
+      if (this.launchingSelectionUsesPath(sessionId, meta, path) || this.liveWorktreeUsesPath(sessionId, path) ||
+          this.transitioningProviderUsesPath(sessionId, meta.context, path) || this.providerTurnUsesPath(sessionId, meta.context, path)) {
+        throw new Error("the worktree is still active; inspect again after the provider stops");
+      }
+      const state = await inspectWorktreeRetirement(meta.repoPath, sessionId, {
+        id: worktree.id, path: worktree.path, branch: worktree.branch, source: worktree.source,
+      }, { context: meta.context, dataDir: this.dataDir, ownerHash: this.runnerOwnerHash });
+      if (request.operation === "inspect") return { snapshot: this.snapshot(meta), retirementState: state };
+      // `at` is audit attribution from the control plane, not the runner's clock or an expiry.
+      // Exact-state comparison is the freshness proof, including after waiting in this lane.
+      if (!isDeepStrictEqual(request.state, state) || !request.userId || request.userId.length > 256 ||
+          !Number.isFinite(request.at) || request.at <= 0) {
+        throw new Error("the inspected state changed or confirmation is invalid; inspect again");
+      }
+      const result = await this.discardWorktreeLocked(sessionId, path, { refreshMergedHead: false,
+        ownerConfirmation: { state, userId: request.userId, at: request.at } });
+      if (!result.removed || !result.snapshot || !result.retirement) throw new Error(`worktree retained: ${result.reason ?? "cleanup did not complete"}`);
+      return { snapshot: result.snapshot, retirement: result.retirement };
+    });
+  }
+
   /** Destructive session-scoped operation. Safety checks are identical to automatic PR cleanup;
    * explicit intent bypasses only the requirement for a terminal forge state. */
   async discardWorktree(
     sessionId: string,
     path: string,
-    options: { requireDelivered?: boolean } = {},
+    options: { requireDelivered?: boolean; campaignDeliveredPullRequests?: CampaignDeliveredPullRequest[] } = {},
   ): Promise<{ snapshot: SessionSnapshot; retirement: SessionWorktreeRetirementResult }> {
     return this.runWorktreeOperation(sessionId, async () => {
       const result = await this.discardWorktreeLocked(sessionId, path,
-        options.requireDelivered ? { trigger: "archive_retirement" } : {});
+        { ...(options.requireDelivered ? { trigger: "archive_retirement" as const } : {}),
+          campaignDeliveredPullRequests: options.campaignDeliveredPullRequests });
       if ((!result.removed && result.retirement?.status !== "deferred") || !result.snapshot || !result.retirement) {
         throw new Error(`worktree retained: ${result.reason ?? "cleanup did not complete"}`);
       }
@@ -5735,8 +6330,79 @@ export class SessionManager {
     });
   }
 
+  /** Reconcile external removal without retrying a refused deletion. No removal intent is
+   * journaled: a crash merely leaves the inventory row for the next read-only absence check. */
+  private async reconcileMissingWorktrees(meta: SessionMeta): Promise<void> {
+    for (const worktree of this.attributedWorktrees(meta)) {
+      if (worktree.source !== "created" || this.active.has(meta.sessionId) ||
+          // Terminal sessions can resume too. Without an explicit retirement request, retain
+          // every missing selection for launch-time recovery rather than using the primary tree.
+          (!!meta.worktreePath && sameWorktreePath(meta.context, meta.worktreePath, worktree.path)) ||
+          this.cleanupJournal.list().some((record) => record.sessionId === meta.sessionId &&
+            record.worktreeId === worktree.id) ||
+          this.launchingSelectionUsesPath(meta.sessionId, meta, worktree.path) ||
+          this.liveWorktreeUsesPath(meta.sessionId, worktree.path) ||
+          this.transitioningProviderUsesPath(meta.sessionId, meta.context, worktree.path) ||
+          this.listedByAnotherSession(meta.sessionId, meta.context, worktree.path)) continue;
+      const leaseOwner = `${this.lockOwner}:missing:${randomUUID()}`;
+      if (!this.store.acquireWorktreeLease(meta.sessionId, leaseOwner)) continue;
+      try {
+        if (!await worktreeIsAbsent(meta.repoPath, worktree.path, { context: meta.context })) continue;
+        const record = this.cleanupRecordForWorktree(meta, worktree, "external_removal", "safe");
+        if (this.active.has(meta.sessionId) || this.launchingSelectionUsesPath(meta.sessionId, meta, worktree.path)) continue;
+        await this.retireWorktreeProcesses(meta.sessionId, meta.context, worktree.path, record.processMarker);
+        if (!await worktreeIsAbsent(meta.repoPath, worktree.path, { context: meta.context })) continue;
+        record.worktreeRemovedAt = Date.now();
+        // The approved hook's cwd no longer exists. Never run repository code in the primary
+        // checkout as a fallback; record the unreleased external resources as teardown failures.
+        this.recordExternalRemovalTeardown(record);
+        if (await this.forgetRemovedWorktree(record)) this.finishWorktreeCleanup(record);
+      } finally {
+        this.store.releaseWorktreeLease(meta.sessionId, leaseOwner);
+      }
+    }
+  }
+
   /** Conservative startup/periodic reconciliation. Forge failures retain state, while a durable
    * terminal state is remembered so dirty or active trees can be retried after they become safe. */
+  /** v381 (#604): record an open GitHub pull request's merge-queue facts on its worktree link, so the
+   * Inbox shows a queued or removed pull request without anyone opening the session. Runs inside
+   * the session's worktree operation. A failed read keeps the last observation; an unchanged one
+   * writes nothing. */
+  private async refreshWorktreeMergeQueue(sessionId: string, path: string, pullRequestUrl: string): Promise<void> {
+    const meta = this.store.readMeta(sessionId);
+    if (!meta) return;
+    const before = this.attributedWorktrees(meta).find((item) => sameWorktreePath(meta.context, item.path, path));
+    if (before?.pullRequest?.url !== pullRequestUrl || before.pullRequest.state !== "open" ||
+        (before.pullRequest.provider ?? "github") !== "github") return;
+    const observed = await this.resolveWorktreeMergeQueue(pullRequestUrl, meta.context, before.path);
+    if (!observed) return;
+    // Only an entry or a removal is worth showing; a queue-enabled base alone is not.
+    const mergeQueue = observed.entry || observed.removal ? observed : undefined;
+    const latest = this.store.readMeta(sessionId);
+    if (!latest) return;
+    const current = this.attributedWorktrees(latest).find((item) => sameWorktreePath(latest.context, item.path, path));
+    if (current?.pullRequest?.url !== pullRequestUrl || current.pullRequest.state !== "open" ||
+        sameForgeMergeQueueFacts(current.pullRequest.mergeQueue, mergeQueue)) return;
+    const worktrees = this.attributedWorktrees(latest).map((item) => {
+      if (!sameWorktreePath(latest.context, item.path, path) || !item.pullRequest) return item;
+      const { mergeQueue: _previous, ...pullRequest } = item.pullRequest;
+      return { ...item, pullRequest: mergeQueue ? { ...pullRequest, mergeQueue } : pullRequest };
+    });
+    const updated = this.store.patchMeta(sessionId, { worktrees });
+    if (updated) this.send({ type: "session_runtime_updated", snapshot: this.snapshot(updated) });
+  }
+
+  /** v382 (#604): record a pull request's queue state right after a person enqueued it. Best effort:
+   * the next reconciliation records it anyway. */
+  async refreshWorktreeMergeQueueNow(sessionId: string, path: string, pullRequestUrl: string): Promise<void> {
+    try {
+      await this.runWorktreeOperation(sessionId, () => this.refreshWorktreeMergeQueue(sessionId, path, pullRequestUrl));
+    } catch (error) {
+      this.log(`merge queue refresh failed for ${boundedSessionIdForLog(sessionId)}: ${errText(error)}`);
+    }
+  }
+
   async reconcileWorktreePullRequests(options: { replayDeferredRetirements?: boolean } = {}): Promise<void> {
     if (this.worktreePullRequestReconciling || this.shuttingDown) return;
     this.worktreePullRequestReconciling = true;
@@ -5757,6 +6423,8 @@ export class SessionManager {
           await this.runWorktreeOperation(candidate.sessionId, async () => {
             let meta = this.store.readMeta(candidate.sessionId);
             if (!meta || !this.sessionCanOpen(candidate.sessionId)) return;
+            await this.reconcileMissingWorktrees(meta);
+            meta = this.store.readMeta(candidate.sessionId) ?? meta;
             const recoveredIdentity = await this.recordLegacyWorktreeIdentity(meta);
             if (recoveredIdentity) {
               this.send({
@@ -5784,7 +6452,11 @@ export class SessionManager {
                   worktree.pullRequest.url,
                   { context: meta.context, provider: worktree.pullRequest.provider },
                 );
-                if (state === "open" && (!verified || verified.state === "open")) continue;
+                if (state === "open" && verified?.state === "open") {
+                  await this.refreshWorktreeMergeQueue(candidate.sessionId, path, worktree.pullRequest.url);
+                  continue;
+                }
+                if (state === "open" && !verified) continue;
                 if (state === "open" && verified) state = verified.state;
                 const canPersist = verified &&
                   (!needsMergedHead || (verified.state === "merged" && verified.headOid));
@@ -6527,10 +7199,40 @@ export class SessionManager {
         ? { backgroundFollowUp: this.backgroundFollowUp(meta) } : {}),
       ...(runnerSupportsProtocol(protocolVersion, "providerHomeWait")
         ? { providerHomeWait: this.providerHomeWaits.get(meta.sessionId)?.view ?? null } : {}),
+      ...(meta.assistant && runnerSupportsProtocol(protocolVersion, "assistantThreadHealth")
+        ? { assistantThreadHealth: this.assistantThreadHealth(meta) } : {}),
       ...(runnerSupportsProtocol(protocolVersion, "worktreeSwitchStatus")
         ? { worktreeSwitch: this.publishedWorktreeSwitches.get(meta.sessionId) ?? null } : {}),
       ...(runnerSupportsProtocol(protocolVersion, "campaignRetirementHold") ? this.campaignRetirementHold(meta) : {}),
     };
+  }
+
+  private assistantThreadHealth(meta: SessionMeta): AssistantThreadHealth {
+    const sessionId = meta.sessionId;
+    const automaticTurnsHeld = this.assistantRejectionErrorIds.get(sessionId);
+    const usageLimit = this.active.get(sessionId)?.assistantUsageHold?.limit;
+    return {
+      ...(meta.assistantThreadTurn ? { turn: meta.assistantThreadTurn } : {}),
+      ...(automaticTurnsHeld ? { automaticTurnsHeld } : {}),
+      ...(usageLimit ? { usageLimit } : {}),
+      ...(meta.providerAuthBlock || pendingRequests(meta.pendingApproval).some((request) => request.kind === "authentication")
+        ? { signInNeeded: true } : {}),
+      ...(this.assistantToolsUnavailable.has(sessionId) ? { toolsUnavailable: true } : {}),
+    };
+  }
+
+  private publishAssistantThreadHealth(sessionId: string): void {
+    const meta = this.store.readMeta(sessionId);
+    if (meta?.assistant && runnerSupportsProtocol(this.controlPlaneProtocolVersion(), "assistantThreadHealth")) {
+      this.send({ type: "session_runtime_updated", snapshot: this.snapshot(meta) });
+    }
+  }
+
+  setAssistantToolsUnavailable(sessionId: string, unavailable: boolean): void {
+    if (this.assistantToolsUnavailable.has(sessionId) === unavailable) return;
+    if (unavailable) this.assistantToolsUnavailable.add(sessionId);
+    else this.assistantToolsUnavailable.delete(sessionId);
+    this.publishAssistantThreadHealth(sessionId);
   }
 
   /** The worktree relaunch a session is waiting for or running (#3810). A rebind that only drops a
@@ -6819,8 +7521,33 @@ export class SessionManager {
     return { requests: [...requests.values()], verified: true };
   }
 
-  /** On startup, demote sessions left mid-flight (their agent process is gone) to `idle` so the
-   * snapshots we report are honest — they remain resumable. */
+  private readonly runnerRestartCandidates = new Map<string, string | undefined>();
+
+  /** Registration supplies authoritative root identity and negotiated support before any card is
+   * published. A transport reconnect cannot mark a provider this manager already owns. */
+  reconcileRunnerRestartRecovery(rootSessionIds?: readonly string[]): void {
+    if (!Array.isArray(rootSessionIds) || rootSessionIds.some((id) => typeof id !== "string") ||
+        !runnerSupportsProtocol(this.controlPlaneProtocolVersion(), "runnerRestartRecovery")) return;
+    const roots = new Set(rootSessionIds);
+    for (const [sessionId, existing] of this.runnerRestartCandidates) {
+      const current = this.store.readMeta(sessionId);
+      if (!roots.has(sessionId) || !current || this.active.has(sessionId) ||
+          ["completed", "failed", "stopped"].includes(current.status)) continue;
+      const request = {
+        requestId: existing ?? `runner-recovery:${randomUUID()}`, kind: "runner_recovery" as const,
+        title: "Relaunch Orchestrator After Runner Restart",
+        options: [{ optionId: "relaunch", name: "Relaunch Orchestrator", kind: "allow_once" }],
+      };
+      this.store.patchMeta(sessionId, { status: "input_required", runnerRestartRecoveryRequestId: request.requestId,
+        pendingApproval: addPendingRequest(current.pendingApproval, request) });
+      if (!existing) this.log(JSON.stringify({ event: "runner_restart_recovery_required",
+        entryPoint: "startup_reconciliation", sessionId, requestId: request.requestId }));
+    }
+    this.runnerRestartCandidates.clear();
+  }
+
+  /** On startup, no previous provider is attached to this manager. Demote sessions left mid-flight
+   * and explicitly surface native Orchestrators whose loaded runtime bindings need replacement. */
   reconcileStore(): void {
     const pendingWorktreeCleanup = this.cleanupJournal.list();
     const currentCheckpointOwnershipKeys = new Set<string>();
@@ -6837,6 +7564,14 @@ export class SessionManager {
           this.log(`startup deletion reconciliation failed for ${m.sessionId}: ${errText(error)}`);
         });
         continue;
+      }
+      // Preserve the discriminator before startup clears the peer-facing pending card. This also
+      // migrates cards written before the discriminator existed, without a crash window between
+      // removing the card and saving its identity.
+      const restartRecoveryRequestId = pendingRequests(m.pendingApproval)
+        .find((request) => request.kind === "runner_recovery")?.requestId ?? m.runnerRestartRecoveryRequestId;
+      if (restartRecoveryRequestId && m.runnerRestartRecoveryRequestId !== restartRecoveryRequestId) {
+        this.store.patchMeta(m.sessionId, { runnerRestartRecoveryRequestId: restartRecoveryRequestId });
       }
       // The durable row's repository/context binding owns its checkpoint refs even while a live
       // session is between worktrees (for example, after interrupted or failed materialization).
@@ -7060,6 +7795,13 @@ export class SessionManager {
           reconciled.status === "queued" || reconciled.status === "input_required") {
         // The process that owned any other pending approval is gone — clear the stale card too.
         this.store.patchMeta(m.sessionId, { status: "idle", pendingApproval: null });
+      }
+      // Native providers can outlive their runner. Their loaded guard and credential bindings
+      // cannot be adopted by this process. Preserve one owner action instead of advertising a
+      // live root whose tools all refuse. Children retain recovery through their Orchestrator.
+      if (isOrchestratorLaunch(m) && m.context.kind === "native" && !m.review &&
+          !terminal && m.command && !m.providerAuthBlock && !m.providerHistoryBlock && !m.worktreeRecovery) {
+        this.runnerRestartCandidates.set(m.sessionId, restartRecoveryRequestId);
       }
       // A crash mid-worktree-setup leaves the pending flag stranded; nothing will resolve it
       // until a restart re-runs start(), so clear it rather than blocking Files/shells forever.
@@ -7501,6 +8243,45 @@ export class SessionManager {
     durable?: DurableCommandLifecycle,
     onMaterialized?: (ready: boolean) => void,
   ): Promise<boolean> {
+    const recovery = pendingRequests(this.store.readMeta(spec.sessionId)?.pendingApproval)
+      .find((request) => request.kind === "runner_recovery");
+    const previousGeneration = this.latestLaunchGenerations.get(spec.sessionId);
+    let recoveryGeneration: number | undefined;
+    let started = false;
+    try {
+      return started = await this.startAttempt(spec, initialPrompt, initialImages, durable, onMaterialized,
+        (generation) => { recoveryGeneration = generation; });
+    } finally {
+      const current = this.store.readMeta(spec.sessionId);
+      if (!started && recovery && current && !this.shuttingDown && !this.active.has(spec.sessionId) &&
+          this.latestLaunchGenerations.get(spec.sessionId) === (recoveryGeneration ?? previousGeneration) &&
+          !this.store.isDeleted(spec.sessionId) && current.status !== "stopped" &&
+          !current.worktreeRecovery && !current.providerAuthBlock && !current.providerHistoryBlock) {
+        const updated = this.store.patchMeta(spec.sessionId, { status: "input_required",
+          runnerRestartRecoveryRequestId: recovery.requestId,
+          pendingApproval: addPendingRequest(current.pendingApproval, recovery) });
+        if (updated) this.send({ type: "session_runtime_updated", snapshot: this.snapshot(updated) });
+      }
+    }
+  }
+
+  private async startAttempt(
+    spec: SessionLaunchSpec,
+    initialPrompt?: string,
+    initialImages?: PromptImageInput[],
+    durable?: DurableCommandLifecycle,
+    onMaterialized?: (ready: boolean) => void,
+    onLaunchGeneration?: (generation: number) => void,
+  ): Promise<boolean> {
+    const admittedAntigravity = this.store.readMeta(spec.sessionId)?.antigravityFullControlChild;
+    if ((admittedAntigravity && spec.antigravityFullControlChild !== true) ||
+        (spec.antigravityFullControlChild === true && (spec.driver !== "acp" || spec.agentId !== ANTIGRAVITY_AGENT_ID ||
+          spec.context?.kind !== "native" || isOrchestratorLaunch(spec) || spec.review || spec.assistant || spec.uiEvidenceReviewer ||
+          !spec.useWorktree || (spec.executionTarget && spec.executionTarget.adapter !== "host")))) {
+      durable?.failed("Google Antigravity Full Control requires its original native worker launch.", "INVALID_COMMAND");
+      onMaterialized?.(false);
+      return false;
+    }
     let materializationReported = false;
     const reportMaterialized = (ready: boolean) => {
       if (materializationReported) return;
@@ -7595,6 +8376,7 @@ export class SessionManager {
       return false;
     }
     const launchGeneration = this.beginLaunchGeneration(spec.sessionId);
+    onLaunchGeneration?.(launchGeneration);
     this.preLaunchAdmissionGenerations.set(spec.sessionId, launchGeneration);
     if (spec.waitForProviderHome === true) this.providerHomeWaitLaunches.set(spec.sessionId, launchGeneration);
     let started = false;
@@ -7706,11 +8488,14 @@ export class SessionManager {
       return false;
     }
     let remapBlocked = false;
+    let removedSelectionRecovery: string | undefined;
     if (this.store.has(spec.sessionId)) {
       await this.runWorktreeOperation(spec.sessionId, async () => {
         if (!this.launchIsCurrent(spec.sessionId, launchGeneration)) return;
+        const latest = this.store.readMeta(spec.sessionId);
+        removedSelectionRecovery = !latest?.worktreePath ? latest?.worktreeRecovery?.detail : undefined;
         remapBlocked = this.runnerOwnedWorktreeBlocksWorkspaceRemap(
-          this.store.readMeta(spec.sessionId),
+          latest,
           repoPath,
           context,
         );
@@ -7723,6 +8508,11 @@ export class SessionManager {
           : "session launch was canceled before provider startup",
         "COMMAND_CANCELLED",
       );
+      return false;
+    }
+    if (removedSelectionRecovery) {
+      this.emitStatus(spec.sessionId, "input_required", removedSelectionRecovery);
+      durable?.failed(removedSelectionRecovery, "WORKTREE_RECOVERY_REQUIRED");
       return false;
     }
     if (remapBlocked) {
@@ -7812,7 +8602,7 @@ export class SessionManager {
     const priorResumeId = prior?.driver === driver ? restartResumeId(prior) ?? null : null;
     // A fresh provider conversation keeps this Wollipog session's corrected lifetime baseline.
     // Clearing it would lose the repair generation and make every subsequent snapshot stale.
-    const retainAccounting = !!priorResumeId || prior?.costReconciliationRevision !== undefined ||
+    const retainAccounting = !!priorResumeId || !!prior?.assistant || prior?.costReconciliationRevision !== undefined ||
       prior?.costReconciliationRepairId !== undefined;
     const priorManagedPiState = prior?.adoptedProviderState?.driver === "pi"
       ? prior.adoptedProviderState
@@ -7908,6 +8698,7 @@ export class SessionManager {
       title: spec.title ?? "",
       titleSource: spec.titleSource ?? "generated",
       config: spec.config ?? {},
+      antigravityFullControlChild: spec.antigravityFullControlChild,
       campaignBudgetDispatch: spec.campaignBudgetDispatch,
       campaignBudgetCheckpoint: undefined,
       // A relaunch under the same generation does not prove an earlier provider of it gone (#3788),
@@ -7920,6 +8711,8 @@ export class SessionManager {
       artifactUploads: spec.artifactUploads ?? prior?.artifactUploads ?? "manual",
       orchestrator: this.withAppliedIssueGrant(spec.sessionId, launchGeneration, launchOrchestratorMeta(prior?.orchestrator, spec.orchestrator)),
       ...(spec.uiEvidenceReviewer ? { uiEvidenceReviewer: { reviewId: spec.uiEvidenceReviewer.reviewId } } : {}),
+      ...(spec.assistant ?? prior?.assistant ? { assistant: { threadId: (spec.assistant ?? prior!.assistant)!.threadId } } : {}),
+      ...(prior?.assistant && prior.handoffPending ? { handoffPending: true } : {}),
       ...(spec.review ? { review: {
         ...spec.review, checkout: repoPath, launchOwner: this.lockOwner,
         ...(this.preparedReviewRounds.has(spec.sessionId) ? { round: this.preparedReviewRounds.get(spec.sessionId)! } : {}),
@@ -7984,6 +8777,10 @@ export class SessionManager {
       // restart row is written. Merge that exact identity rather than recreating stale launch state.
       const latest = this.store.readMeta(spec.sessionId);
       if (latest) {
+        if (!latest.worktreePath && latest.worktreeRecovery) {
+          removedSelectionRecovery = latest.worktreeRecovery.detail;
+          return;
+        }
         if (this.runnerOwnedWorktreeBlocksWorkspaceRemap(latest, repoPath, context)) {
           remapBlocked = true;
           return;
@@ -8084,6 +8881,12 @@ export class SessionManager {
       if (!priorResumeId) this.releaseSupersededResumeLock(spec.sessionId, launchGeneration);
       this.refreshCapacityInventorySession(spec.sessionId);
     });
+    if (removedSelectionRecovery) {
+      if (priorResumeId) this.releaseResumeLock(spec.sessionId, launchGeneration);
+      this.emitStatus(spec.sessionId, "input_required", removedSelectionRecovery);
+      durable?.failed(removedSelectionRecovery, "WORKTREE_RECOVERY_REQUIRED");
+      return false;
+    }
     if (managedPiCleanupError) {
       if (this.launchIsCurrent(spec.sessionId, launchGeneration)) {
         this.emitEvent(spec.sessionId, { kind: "error", message: managedPiCleanupError });
@@ -8114,7 +8917,30 @@ export class SessionManager {
     }
     durable?.queued();
     // A session persisted on the retired exec driver stays readable but never starts again (#3259).
-    const launchRefusal = launchAssertionError ?? (isRetiredCodexExec(meta) ? CODEX_EXEC_RETIRED_REASON : undefined);
+    // Nor does one whose agent a managed worktree's sandbox cannot run (#4901). Judged by the checkout
+    // this launch will use, read from the row the serialized write above refreshed (`prior`), as the
+    // materialization below reads it: a selected attached worktree is reattached unsandboxed, and only
+    // a runner-created one (or a new one) is sandboxed. Refused here, after the session record exists
+    // so the refusal is published as its status, and before any worktree is made.
+    const restartSelection = shouldUseWorktree && prior?.repoPath === repoPath &&
+        agentContextKey(prior.context) === agentContextKey(context) && prior.worktreePath
+      ? { path: prior.worktreePath, branch: prior.worktreeBranch,
+          row: prior.worktrees?.find((item) => sameWorktreePath(prior!.context, item.path, prior!.worktreePath!)) }
+      : undefined;
+    const targetsManagedWorktree = restartSelection?.row
+      ? restartSelection.row.source !== "attached" || restartSelection.row.reusedInPlace === true
+      : shouldUseWorktree;
+    const managedWorktreeRefusal = targetsManagedWorktree ? this.managedWorktreeRefusal(meta) : null;
+    if (managedWorktreeRefusal) {
+      // The replacement record starts without a selection, which materialization would restore. The
+      // session keeps the worktree it had, so its Files and shells still open there, not the base.
+      this.store.patchMeta(spec.sessionId, {
+        worktreePending: false,
+        ...(restartSelection ? { worktreePath: restartSelection.path, worktreeBranch: restartSelection.branch } : {}),
+      });
+    }
+    const launchRefusal = launchAssertionError ??
+      (isRetiredCodexExec(meta) ? CODEX_EXEC_RETIRED_REASON : managedWorktreeRefusal ?? undefined);
     if (launchRefusal) {
       this.emitEvent(spec.sessionId, { kind: "error", message: launchRefusal });
       this.emitStatus(spec.sessionId, "failed", launchRefusal);
@@ -8128,6 +8954,7 @@ export class SessionManager {
     let worktree: WorktreeHandle | null = null;
     let worktreeIdentity: SessionWorktreeView | undefined;
     let worktreeOwnedByLaunch = false;
+    let launchSetupEnded: { path: string; snapshot?: string } | undefined;
     const launchWorktreeCleanup = (): WorktreeCleanupRecord => {
       if (!worktree) throw new Error("worktree cleanup requested before materialization");
       const latest = this.store.readMeta(spec.sessionId) ?? meta;
@@ -8213,6 +9040,7 @@ export class SessionManager {
               item.branch === worktree!.branch);
             worktreeIdentity = recordedLegacy ?? {
               id: "legacy", path: worktree.path, branch: worktree.branch, source: "legacy",
+              ...(meta.antigravityFullControlChild && worktree.branchPreexisted ? { branchPreexisted: true } : {}),
             };
           }
           // Claim the exact path this generation will start in before any further await. A
@@ -8235,6 +9063,7 @@ export class SessionManager {
               ...worktreeIdentity,
               baseRef: worktree.baseRef ?? "HEAD",
               baseCommit: await worktreeHead(worktree.path, worktreeOptions),
+              ...(worktree.baseFallbackWarning ? { baseFallback: "remote_check_failed" as const } : {}),
             };
           }
           try {
@@ -8246,17 +9075,33 @@ export class SessionManager {
             if (worktreeOwnedByLaunch) {
               const cleanup = launchWorktreeCleanup();
               cleanup.checkpointGenerationDisposable = true;
-              this.cleanupJournal.add(cleanup);
+              await this.journalLaunchRollback(cleanup);
               await this.reapWorktree(cleanup, true);
             }
             worktree = null;
             throw claimError;
           }
+          if (worktree.baseFallbackWarning && this.launchIsCurrent(spec.sessionId, launchGeneration)) {
+            this.emitEvent(spec.sessionId, {
+              kind: "error", nonFatal: true, source: "worktree_base_fallback", message: worktree.baseFallbackWarning,
+            });
+          }
           if (worktreeIdentity) {
             const setup = await this.prepareWorktreeSetup(
               meta, worktreeIdentity, undefined, meta.sessionId, worktreeOwnedByLaunch,
             );
-            if (setup === "none" && worktreeIdentity.source === "legacy") {
+            // What this launch left in a worktree it made, read the moment setup resolves, however it
+            // resolved, and before the launch opens the worktree to anyone (#4209). Its rollback proves
+            // against this, as a switch's and a request's do. A failed read means keep.
+            if (worktreeOwnedByLaunch && worktree) {
+              try {
+                launchSetupEnded = { path: worktree.path, snapshot: await captureRollbackSnapshot(worktree.path, worktreeOptions) ?? undefined };
+              } catch (error) {
+                launchSetupEnded = { path: worktree.path };
+                this.log(`launch worktree for ${boundedSessionIdForLog(spec.sessionId)} has no snapshot after setup: ${errText(error)}`);
+              }
+            }
+            if (setup === "none" && worktreeIdentity.source === "legacy" && !meta.antigravityFullControlChild) {
               // No config preserves the pre-v141 legacy view byte-for-byte: base coordinates were
               // only resolved transiently to inspect the immutable candidate commit.
               delete worktreeIdentity.baseRef;
@@ -8274,7 +9119,7 @@ export class SessionManager {
                 const cleanup = launchWorktreeCleanup();
                 const cleanupCurrentGeneration = worktreeOwnedByLaunch && !superseded;
                 if (cleanupCurrentGeneration) cleanup.checkpointGenerationDisposable = true;
-                this.cleanupJournal.add(cleanup);
+                await this.journalLaunchRollback(cleanup, launchSetupEnded);
                 await this.reapWorktree(cleanup, cleanupCurrentGeneration);
                 if (!deleted && !superseded) {
                   this.forgetTransientWorktreeSetupState(spec.sessionId, worktreeIdentity);
@@ -8305,7 +9150,7 @@ export class SessionManager {
                 // launch reconstruct a status-less legacy stand-in and skip validation. Remove it;
                 // the next launch safely re-reads the immutable invalid base and fails again.
                 const cleanup = launchWorktreeCleanup();
-                this.cleanupJournal.add(cleanup);
+                await this.journalLaunchRollback(cleanup, launchSetupEnded);
                 await this.reapWorktree(cleanup, true);
                 this.store.patchMeta(spec.sessionId, {
                   worktreePath: null,
@@ -8337,6 +9182,24 @@ export class SessionManager {
         }
       } catch (err) {
         if (!this.launchIsCurrent(spec.sessionId, launchGeneration)) return false;
+        if (worktree && worktreeOwnedByLaunch) {
+          // A worktree this launch made, which failed before any row or record named it (#4209): its
+          // port block and process marker may be taken already, and nothing would ever give them back,
+          // nor remove the worktree, once the session goes. It is this launch's to undo, as a failed
+          // ownership claim's is just above.
+          // Contained, so a rollback that cannot finish never stands in for the launch's own error.
+          try {
+            const cleanup = launchWorktreeCleanup();
+            cleanup.checkpointGenerationDisposable = true;
+            // What setup left, if it got that far; otherwise read now, before anyone could reach the worktree.
+            await this.journalLaunchRollback(cleanup, launchSetupEnded);
+            worktreeOwnedByLaunch = false;
+            await this.reapWorktree(cleanup, true);
+          } catch (rollbackError) {
+            this.log(`launch worktree rollback for ${boundedSessionIdForLog(spec.sessionId)} needs retry: ${errText(rollbackError)}`);
+          }
+          worktree = null;
+        }
         const selected = prior?.repoPath === repoPath &&
           agentContextKey(prior.context) === agentContextKey(context) && prior.worktreePath
           ? prior.worktreePath : null;
@@ -8368,7 +9231,18 @@ export class SessionManager {
           message: `worktree isolation failed: ${errText(err)}`,
         });
         meta.worktreePending = false;
-        this.store.patchMeta(spec.sessionId, { worktreePending: false });
+        // The launch's row starts with no selection and only finalization writes one. A failure before
+        // that leaves the session selecting the worktree it had (#4209), or the next launch, finding none,
+        // would run in the Location's own checkout. It is still there: `persistedWorktreeFailure` just
+        // verified it, or the branch above would have taken the session to recovery instead.
+        const current = selected ? this.store.readMeta(spec.sessionId) : undefined;
+        const restore = !!current && !current.worktreePath && current.worktreeBranch === prior!.worktreeBranch;
+        const restored = this.store.patchMeta(spec.sessionId, { worktreePending: false, ...(restore ? { worktreePath: selected } : {}) });
+        if (restore && restored) {
+          meta.worktreePath = selected;
+          // The session holds this worktree again, so no earlier launch's rollback may take it.
+          this.endLaunchRollbacksAt(spec.sessionId, context, selected!);
+        }
         if (priorResumeId) this.releaseResumeLock(spec.sessionId, launchGeneration);
         this.releaseAdmissionIfInactive(spec.sessionId);
         this.emitStatus(spec.sessionId, "failed", "Worktree isolation could not be established");
@@ -8392,7 +9266,7 @@ export class SessionManager {
         const cleanup = launchWorktreeCleanup();
         const cleanupCurrentGeneration = worktreeOwnedByLaunch && !superseded;
         if (cleanupCurrentGeneration) cleanup.checkpointGenerationDisposable = true;
-        this.cleanupJournal.add(cleanup);
+        await this.journalLaunchRollback(cleanup, launchSetupEnded);
         await this.reapWorktree(cleanup, cleanupCurrentGeneration);
       }
       if (priorResumeId) this.releaseResumeLock(spec.sessionId, launchGeneration);
@@ -8444,7 +9318,9 @@ export class SessionManager {
       if (selectionChanged && materializedWorktree && materializedIdentity) {
         mergeIdentity({ ...materializedIdentity, path: materializedWorktree.path });
       }
-      if (worktreeIdentity?.source !== "legacy") mergeIdentity(worktreeIdentity);
+      // The forge broker needs the original commit even for an automatic worktree with no
+      // setup config. Do not reconstruct it from a branch after the worker has used the tree.
+      if (worktreeIdentity?.source !== "legacy" || meta.antigravityFullControlChild) mergeIdentity(worktreeIdentity);
 
       if (worktree) {
         meta.worktreePath = worktree.path;
@@ -8472,7 +9348,7 @@ export class SessionManager {
         const cleanup = launchWorktreeCleanup();
         const cleanupCurrentGeneration = worktreeOwnedByLaunch && !superseded;
         if (cleanupCurrentGeneration) cleanup.checkpointGenerationDisposable = true;
-        this.cleanupJournal.add(cleanup);
+        await this.journalLaunchRollback(cleanup, launchSetupEnded);
         await this.reapWorktree(cleanup, cleanupCurrentGeneration);
       }
       if (priorResumeId) this.releaseResumeLock(spec.sessionId, launchGeneration);
@@ -8591,7 +9467,7 @@ export class SessionManager {
       if (worktree && worktreeOwnedByLaunch && !deleted && !unverified) {
         const cleanup = launchWorktreeCleanup();
         cleanup.checkpointGenerationDisposable = true;
-        this.cleanupJournal.add(cleanup);
+        await this.journalLaunchRollback(cleanup, launchSetupEnded);
         this.store.patchMeta(spec.sessionId, { worktreePath: null });
         await this.reapWorktree(cleanup, true);
       }
@@ -9019,7 +9895,7 @@ export class SessionManager {
     return this.latestLaunchGenerations.get(sessionId) ?? 0;
   }
 
-  private acquireAdmission(sessionId: string): Promise<boolean> {
+  private acquireAdmission(sessionId: string, { wait = true } = {}): Promise<boolean> {
     if (this.admitted.has(sessionId)) return Promise.resolve(true);
     // Review sessions take no runner slot and count against no agent limit (#3368).
     if (this.isReviewSession(sessionId)) return Promise.resolve(true);
@@ -9031,6 +9907,10 @@ export class SessionManager {
       this.admissionWaitReasons.delete(sessionId);
       this.reportCapacity();
       return Promise.resolve(true);
+    }
+    if (!wait) {
+      this.boxAdmission.clearFailure(sessionId);
+      return Promise.resolve(false);
     }
     const waiting = new Promise<boolean>((resolve) => this.admissionQueue.push({ request, bypasses: 0, resolve }));
     this.emitAdmissionWait(request);
@@ -9674,7 +10554,7 @@ export class SessionManager {
    * and that window is far shorter than the gap between proving a root and using it. Failures are
    * never memoized, so a repaired worktree recovers on the next request. */
   async sessionWorktreeRootFailure(meta: SessionMeta): Promise<string | null> {
-    if (!meta.worktreePath) return null;
+    if (!meta.worktreePath) return meta.worktreeRecovery?.detail ?? null;
     const identity = `${meta.worktreePath}\u0000${meta.worktreeBranch ?? ""}`;
     const proven = this.verifiedWorktreeRoots.get(meta.sessionId);
     if (proven?.identity === identity && Date.now() - proven.at < VERIFIED_WORKTREE_ROOT_MS) return null;
@@ -9786,11 +10666,17 @@ export class SessionManager {
   }
 
   private async launch(
-    meta: SessionMeta,
+    storedMeta: SessionMeta,
     resumeId: string | undefined,
     launchGeneration: number,
     approvedAuthentication?: ApprovedProviderAuthentication,
+    /** The relaunch after a worktree switch (#4902). Its conversation and history are intact, so a
+     * failure leaves the session idle with the error, where the next message or Restart retries,
+     * rather than Failed. Setup failures keep their own Retry Setup state either way. */
+    options: { recoverableFailure?: boolean } = {},
   ): Promise<boolean> {
+    // A cache hit can expose the store's own object. Prepare only a launch-local copy.
+    const meta = structuredClone(storedMeta);
     // Launch preparation's provider-HOME reference (#3238). A launch that reaches its driver
     // reference settles it there; every path that gives up earlier settles it on the way out.
     const preparationHome = this.launchPreparationProviderHome();
@@ -9799,7 +10685,8 @@ export class SessionManager {
       ? this.providerHomeWaiter(meta, launchGeneration)
       : undefined;
     try {
-      return await this.launchPrepared(meta, resumeId, launchGeneration, approvedAuthentication, preparationHome, providerHomeWait);
+      return await this.launchPrepared(meta, resumeId, launchGeneration, approvedAuthentication, preparationHome,
+        providerHomeWait, options.recoverableFailure === true);
     } finally {
       if (providerHomeWait) this.endProviderHomeWait(meta.sessionId, launchGeneration);
       await preparationHome.settle();
@@ -9884,9 +10771,15 @@ export class SessionManager {
     approvedAuthentication: ApprovedProviderAuthentication | undefined,
     preparationHome: LaunchProviderHomeScope,
     providerHomeWait?: ProviderHomeWaiter,
+    recoverableFailure = false,
   ): Promise<boolean> {
     const launchStarted = Date.now();
     const sessionId = meta.sessionId;
+    // See `launch`'s `recoverableFailure`: the generic failure exits below report through this.
+    const failLaunch = (message: string, launchFailure?: SessionLaunchFailureCode): void => {
+      if (recoverableFailure) this.emitStatus(sessionId, "idle", message);
+      else this.emitStatus(sessionId, "failed", message, undefined, undefined, false, launchFailure);
+    };
     if (!this.launchIsCurrent(sessionId, launchGeneration)) return false;
     if (meta.review && (meta.review.update || meta.review.launchOwner !== this.lockOwner || resumeId)) {
       this.emitStatus(sessionId, "stopped", "A review session runs once and cannot be relaunched.");
@@ -9897,6 +10790,10 @@ export class SessionManager {
     this.emitStatus(sessionId, "starting");
     this.clearProviderHomeRefusal(sessionId);
     let cwd = meta.worktreePath ?? meta.repoPath;
+    /** The conversation so far, for a fresh Antigravity conversation that replaces a resume. */
+    let conversationHandoff: string | undefined;
+    /** The folder of the conversation a fresh Antigravity conversation replaces. */
+    let replacedConversationCwd: string | undefined;
     const worktree: WorktreeHandle | null = meta.worktreePath
       ? { path: meta.worktreePath, branch: meta.worktreeBranch ?? `agent/${sessionId}` }
       : null;
@@ -9918,6 +10815,21 @@ export class SessionManager {
       // Every launch path crosses here, so a session persisted on the retired exec driver (#3259)
       // fails before any provider, lease, or worktree work.
       if (isRetiredCodexExec(meta)) throw new Error(CODEX_EXEC_RETIRED_REASON);
+      if (meta.antigravityFullControlChild) {
+        if (!runnerSupportsProtocol(this.controlPlaneProtocolVersion(), "antigravityCampaignBrokerAdmission")) {
+          throw new Error("Google Antigravity Full Control workers require a current control plane with the command broker. Update Wollipog before relaunching.");
+        }
+        const selected = worktree && this.attributedWorktreeForPath(meta, worktree.path);
+        if (!selected?.baseCommit || selected.source === "attached" || selected.branchPreexisted ||
+            selected.branch !== `agent/${sessionId}`) {
+          throw new Error("Full Control Google Antigravity requires its generated managed worktree and recorded base.");
+        }
+      }
+      if (!meta.worktreePath && meta.worktreeRecovery) {
+        this.worktreeVerificationRefusals.set(sessionId, launchGeneration);
+        this.emitStatus(sessionId, "input_required", meta.worktreeRecovery.detail);
+        return false;
+      }
       // Every launch that carries a persisted worktree re-proves it here, immediately before any
       // discovery, isolation binding, lease, or provider process exists. start() validates its own
       // prior selection earlier, and worktree rebind validates the replacement it is about to
@@ -9954,23 +10866,72 @@ export class SessionManager {
         providerHome: preparationHome,
         ...(providerHomeWait ? { providerHomeWait } : {}),
       });
+      this.rememberAcpCompatibility(meta, launchPreparation);
       // Launch preparation may await filesystem/provider discovery. A restart can replace this
       // session with a new generation (and even a different provider) during that window; the old
       // continuation must not patch or publish its stale launch-local metadata.
       if (!this.launchIsCurrent(sessionId, launchGeneration)) return false;
+      const budgetRefusal = meta.driver === "acp" && meta.campaignBudgetDispatch &&
+        (launchPreparation?.acpCompatibility?.profile !== "antigravity" || (meta.config.costBudgetUsd ?? 0) > 0)
+        ? "Campaign limits require the verified Google Antigravity profile and cannot enforce an Antigravity cost allowance."
+        : undefined;
+      const authorityRefusal = meta.antigravityFullControlChild
+        ? launchPreparation?.acpCompatibility?.profile !== "antigravity"
+          ? "Full Control requires the runner-discovered native Google Antigravity profile."
+          : !launchPreparation.antigravityMcp ? "Full Control Google Antigravity requires the Wollipog command broker MCP server." : undefined
+        : undefined;
+      const launchRefusal = launchPreparation?.launchRefusal ?? authorityRefusal ?? budgetRefusal;
+      if (launchRefusal) {
+        // Nothing may be spawned (#4779): fail the launch with the runner's sentence, as a failed
+        // provider start would, before any isolation or provider process is set up.
+        this.emitEvent(sessionId, { kind: "error", message: `agent init failed: ${launchRefusal}` });
+        failLaunch(launchRefusal);
+        return false;
+      }
+      // agy fixes a conversation's working directory when it creates it: a resume in another folder
+      // still runs every command in the original one, whatever cwd the resume names or the process
+      // starts in. A launch that would resume across folders (a worktree switch, or any relaunch
+      // after one: parking, a runner restart, a retry) therefore starts a fresh conversation in this
+      // launch's folder, seeded once with the session's conversation so far, as T3 Code's
+      // create_with_handoff and Omnigent's Antigravity harness do. An explicit Restart never resumes
+      // an ACP conversation (`restartResumeId`), so it is a new conversation by design, unseeded.
+      // Unknown (an older session) keeps resuming.
+      const antigravityProfile = launchPreparation?.acpCompatibility?.profile === "antigravity";
+      if (resumeId && antigravityProfile &&
+          meta.providerConversationCwd && !sameWorktreePath(meta.context, meta.providerConversationCwd, cwd)) {
+        // Nothing is recorded until the fresh conversation's id is captured (`freshConversation`):
+        // a launch that fails first leaves the old conversation, its folder and no pending handoff,
+        // so a retry here seeds again and a return to the old folder resumes it untouched.
+        replacedConversationCwd = meta.providerConversationCwd;
+        conversationHandoff = this.conversationHandoff(sessionId, replacedConversationCwd, cwd);
+        resumeId = undefined;
+        this.emitEvent(sessionId, {
+          kind: "stderr",
+          text: "Google Antigravity keeps a conversation in the folder it started in, so this session continues " +
+            `in a new conversation in ${cwd}, given the conversation so far.`,
+        });
+      } else if (resumeId && antigravityProfile && meta.pendingConversationHandoffFrom &&
+          resumeId === meta.agentSessionId) {
+        if (this.deliveredHandoffs.get(sessionId) === resumeId) {
+          // Already accepted; only the marker's clear failed. Retry it, never re-send the history.
+          try {
+            this.store.patchMeta(sessionId, { pendingConversationHandoffFrom: undefined });
+            this.deliveredHandoffs.delete(sessionId);
+          } catch (error) {
+            this.log(`session ${sessionId} could not clear a delivered conversation handoff: ${errText(error)}`);
+          }
+        } else {
+          // The replacement was created but has not yet taken its handoff (it was parked, or the
+          // runner restarted, before its first ordinary prompt). The marker is written with this
+          // conversation's id, so it belongs to the conversation being resumed.
+          conversationHandoff = this.conversationHandoff(sessionId, meta.pendingConversationHandoffFrom, cwd);
+        }
+      }
       // Repository setup values are resolved runner-side from the immutable base-commit config.
       // Apply them after agent-config refresh so they reach hooks and the provider without ever
       // being persisted in meta.json or projected to the control plane.
       const setupEnvironment = this.worktreeSetupEnvironmentFor(meta, worktree?.path ?? null);
-      meta.env = { ...meta.env, ...setupEnvironment };
-      if (meta.config.permissionMode === "orchestrator") {
-        meta.env = {
-          ...meta.env,
-          ...(meta.context.kind === "native" && process.platform === "win32"
-            ? { TEMP: cwd, TMP: cwd }
-            : { TMPDIR: cwd }),
-        };
-      }
+      meta.env = { ...meta.env, ...setupEnvironment, ...this.orchestratorTempEnvironment(meta, cwd) };
       if (sameSlashCommandCatalog(priorSessionSlashCommands, meta.sessionSlashCommands)) {
         meta.sessionSlashCommands = priorSessionSlashCommands;
       }
@@ -10047,6 +11008,7 @@ export class SessionManager {
       if (unavailableMemory && meta.projectMemory?.sharing === "separate") this.noticeSessionLaunch(sessionId, unavailableMemory);
       const projectMemoryDirectory = meta.review ? undefined : await prepareProjectMemory(meta, this.stateDir, this.runnerOwnerHash);
       isolation = await this.resolveLaunchIsolation(meta, cwd, launchGeneration, projectMemoryDirectory);
+      if (meta.antigravityFullControlChild) await this.proveAntigravityCampaignBroker(isolation, cwd);
       preparedProjectMemoryDirectory = projectMemoryDirectory;
       if (projectMemoryDirectory) preparedProjectMemoryArgs = await prepareProjectMemoryArgs(meta);
       await this.proveGuardInsideSandbox(meta, isolation, cwd);
@@ -10081,7 +11043,7 @@ export class SessionManager {
         return false;
       }
       this.emitEvent(sessionId, { kind: "error", message: `execution isolation unavailable: ${errText(error)}` });
-      this.emitStatus(sessionId, "failed", "Runner-owned execution isolation could not be established");
+      failLaunch("Runner-owned execution isolation could not be established");
       return false;
     }
 
@@ -10158,17 +11120,41 @@ export class SessionManager {
         this.send({ type: "review_session_update", sessionId, state: "running", admission });
       }
       const reviewWriter = this.beginProviderReviewWriter(meta, isolation);
+      this.log(providerCommandHomeWriteSeparationDiagnostic(meta));
+      let acpSessionContext = meta.acpSessionContext;
+      let agentControlGuidance: string | undefined;
+      if (launchPreparation?.antigravityMcp) {
+        const servers = acpSessionContext?.mcpServers ?? [];
+        const server = { ...launchPreparation.antigravityMcp };
+        let suffix = 1;
+        while (servers.some(({ name }) => name === server.name)) {
+          server.name = `${launchPreparation.antigravityMcp.name}-${++suffix}`;
+        }
+        acpSessionContext = { ...acpSessionContext, mcpServers: [...servers, server] };
+        if (meta.antigravityFullControlChild) {
+          agentControlGuidance = antigravityCampaignBrokerGuidance(server.name);
+        } else if (!worktree) {
+          agentControlGuidance = `When the task calls for a separate managed worktree, use create_worktree from the ${server.name} MCP server. ` +
+            "Follow the tool's nextStep before editing or running commands there.";
+        }
+      }
       client = this.createDriver(
         meta.driver,
         {
           reviewWriterCgroup: this.reviewWriters.group(reviewWriter),
+          processOwnership: meta.context.kind === "native" ? this.providerProcesses?.owner(sessionId) : undefined,
           command: meta.command,
           prepareClaudeHooks: launchPreparation?.prepareClaudeHooks,
           args: preparedProjectMemoryArgs ?? launchPreparation?.codexLaunchArgs ?? meta.args,
           cwd,
           env: meta.env,
+          ...(launchPreparation?.scrubInheritedEnv?.length ? { scrubInheritedEnv: launchPreparation.scrubInheritedEnv } : {}),
+          ...effectiveAcpCompatibility(launchPreparation?.acpCompatibility, isolation, meta.antigravityFullControlChild),
           config: meta.config,
-          artifactGuidance: meta.review ? "" : [artifactGuidance(meta, this.controlPlaneProtocolVersion()), shellGuidance(meta)].filter(Boolean).join(" "),
+          artifactGuidance: meta.review ? "" : [
+            artifactGuidance(meta, this.controlPlaneProtocolVersion()), shellGuidance(meta), agentControlGuidance,
+          ].filter(Boolean).join(" "),
+          ...(conversationHandoff ? { acpConversationHandoff: conversationHandoff } : {}),
           ...(meta.review ? { review: true } : {}),
           ...(preparedProjectMemoryDirectory ? { projectMemoryDirectory: preparedProjectMemoryDirectory } : {}),
           orchestrator: meta.orchestrator,
@@ -10218,7 +11204,7 @@ export class SessionManager {
             return { ...resumed(), ...(live.length > 0 ? { claudeLiveUsage: live } : {}),
               ...(interrupted ? { claudeRepublicationInterrupted: true } : {}) };
           })(),
-          acpSessionContext: meta.acpSessionContext,
+          acpSessionContext,
           isolation,
           sessionStateDir: this.store.sessionPath(sessionId),
           initialBackgroundTaskIds: meta.orphanedWork?.pendingTaskIds ?? meta.pendingBackgroundTaskIds,
@@ -10242,6 +11228,17 @@ export class SessionManager {
         },
         onStderr: (t) => this.onDriverStderr(sessionId, t),
         onExit: (code) => this.onDriverExit(sessionId, code, client),
+        onConversationHandoffDelivered: () => {
+          const live = this.active.get(sessionId);
+          if (live?.client === client && live.freshConversation) delete live.freshConversation.handoffFrom;
+          // Remembered before the durable clear: if that write fails, a relaunch in this runner
+          // process still knows the conversation has its handoff, and retries the clear instead of
+          // sending it again.
+          const accepted = client?.agentSessionId();
+          if (accepted) this.deliveredHandoffs.set(sessionId, accepted);
+          this.store.patchMeta(sessionId, { pendingConversationHandoffFrom: undefined });
+          this.deliveredHandoffs.delete(sessionId);
+        },
         onBackgroundWork: (update) => {
           // A retiring driver may emit an exit/null callback after a replacement owns the session.
           if (this.active.get(sessionId)?.client !== client) return;
@@ -10409,7 +11406,8 @@ export class SessionManager {
       if (reviewWriter) this.driverReviewWriterTokens.set(client, reviewWriter);
     } catch (error) {
       if (launchHome) {
-        if (driverConstructionStarted) await this.retainProviderHomeReference(launchHome);
+        // An ACP profile's refusal comes before its spawn (#4779): no process used the HOME.
+        if (driverConstructionStarted && !(error instanceof AcpLaunchRefusedError)) await this.retainProviderHomeReference(launchHome);
         else await this.releaseProviderHomeReference(launchHome);
       }
       if (worktreeLeaseOwner) this.store.releaseWorktreeLease(sessionId, worktreeLeaseOwner);
@@ -10421,9 +11419,13 @@ export class SessionManager {
       // Only the driver's own lease acquisition can refuse with a lease code here. Keep the
       // established prefix: older web clients use it to recognize account failures in transcripts.
       const refusal = !driverConstructionStarted ? providerHomeLaunchRefusal(error, meta) : undefined;
-      const prefix = refusal ? "provider account unavailable" : "agent process could not be created";
+      // An ACP profile that found nothing verified to run when it was about to spawn (#4779) fails
+      // the launch the way a launch-preparation refusal does.
+      const prefix = refusal ? "provider account unavailable"
+        : error instanceof AcpLaunchRefusedError ? "agent init failed" : "agent process could not be created";
       this.emitEvent(sessionId, { kind: "error", message: `${prefix}: ${errText(error)}` });
-      this.emitStatus(sessionId, "failed", errText(error));
+      if (refusal) this.emitStatus(sessionId, "failed", errText(error));
+      else failLaunch(errText(error));
       if (refusal) this.recordProviderHomeRefusal(sessionId, refusal);
       return false;
     }
@@ -10444,6 +11446,10 @@ export class SessionManager {
         .filter((path) => path !== cwd && !!isolation.writableBinds?.some((bind) => bind.target === path))
       : [];
     const entry: ActiveSession = {
+      ...(recoverableFailure ? { recoverableLaunch: true as const } : {}),
+      ...(meta.driver === "acp" && !resumeId
+        ? { freshConversation: { cwd, ...(replacedConversationCwd ? { handoffFrom: replacedConversationCwd } : {}) } }
+        : {}),
       orchestratorLaunchPolicy: meta.orchestrator,
       projectMemoryKey: effectiveProjectMemoryKey(meta),
       sessionId,
@@ -10650,8 +11656,7 @@ export class SessionManager {
       if (err instanceof CodexAppServerResumeError && err.retryable) {
         this.emitStatus(sessionId, "idle", `${errText(err)} — retry when the other app-server releases the thread`);
       } else {
-        this.emitStatus(sessionId, "failed", errText(err), undefined, undefined, false,
-          err instanceof CodexCommandSandboxUnavailableError ? err.launchFailure : undefined);
+        failLaunch(errText(err), err instanceof CodexCommandSandboxUnavailableError ? err.launchFailure : undefined);
       }
       retireUnlaunched();
       await this.cancelNewCloudHandoff(meta, hadCloudHandoffBeforeLaunch, "driver initialization failed", launchGeneration);
@@ -10661,6 +11666,8 @@ export class SessionManager {
       provider: meta.driver, sharing: meta.projectMemory.sharing,
       effective: preparedProjectMemoryDirectory ? meta.projectMemory.sharing : "account_native" }));
     this.log(`session ${sessionId} ready (cwd=${cwd}${resumeId ? ", resumed" : ""})`);
+    // Started: from here an exit is the running provider's, with the ordinary terminal statuses.
+    delete entry.recoverableLaunch;
     // Release prompts admitted while the provider was starting. Deferred so the caller first
     // activates the pre-launch FIFO, whose ordinals precede anything admitted during startup.
     setImmediate(() => {
@@ -10767,7 +11774,12 @@ export class SessionManager {
         path: protectedWorktree, gitWritableRoots, requiredReadOnlyPaths,
         ...(ownedWorktrees.length ? { ownedWorktrees } : {}),
       } } : {}),
+      // A generic ACP agent has no known state directory, so isolation refuses to preserve one.
+      // Antigravity's profile names agy's (~/.gemini/antigravity-cli): preserved, a relaunch in the
+      // worktree resumes its conversation, as one in place does.
       ...(protectedWorktree && this.executionIsolation.mode === "provider" ? { preserveProviderHome: true } : {}),
+      ...(protectedWorktree && this.launchAcpCompatibility.get(meta)?.profile === "antigravity"
+        ? { antigravityTerminalHelper: true } : {}),
       ...(readOnlyPaths.length ? { readOnlyPaths } : {}),
       ...(guardStateMask ? { guardStateMask } : {}),
       ...(this.strictProjectIsolation(meta) ? { orchestratorScratchOnly: true } : {}),
@@ -10796,6 +11808,69 @@ export class SessionManager {
     ]);
   }
 
+  private rememberAcpCompatibility(meta: SessionMeta, preparation: SessionLaunchPreparation | void | undefined): void {
+    if (preparation?.acpCompatibility) this.launchAcpCompatibility.set(meta, preparation.acpCompatibility);
+    else this.launchAcpCompatibility.delete(meta);
+  }
+
+  /** The conversation so far, to seed a fresh Antigravity conversation that replaces a resume in
+   * another folder. Only the person's messages and the agent's top-level replies are carried, the
+   * newest first kept within a bound: agy has no API to inject history, so this rides once ahead of
+   * the next prompt, and tool calls are not replayed (as in Omnigent's Antigravity harness). */
+  private conversationHandoff(sessionId: string, fromCwd: string, toCwd: string): string {
+    const turns: Array<{ role: "user" | "assistant"; text: string; open: boolean }> = [];
+    for (const { payload } of this.store.readEvents(sessionId)) {
+      if (payload.kind === "user_message" && payload.text.trim()) {
+        turns.push({ role: "user", text: payload.text.trim(), open: false });
+      } else if (payload.kind === "agent_message" && !payload.parentToolUseId) {
+        const last = turns.at(-1);
+        if (last?.role === "assistant" && last.open) {
+          last.text = payload.final && payload.text.trim() ? payload.text : last.text + payload.text;
+        } else if (payload.text.trim()) {
+          turns.push({ role: "assistant", text: payload.text, open: true });
+        }
+        if (payload.final) turns.at(-1)!.open = false;
+      } else if (payload.kind === "agent_response_completed") {
+        const last = turns.at(-1);
+        if (last) last.open = false;
+      }
+    }
+    const lines: string[] = [];
+    let size = 0;
+    for (const turn of [...turns].reverse()) {
+      const line = `${turn.role}: ${turn.text.trim()}`;
+      if (lines.length && size + line.length > CONVERSATION_HANDOFF_MAX_CHARS) {
+        lines.push("[earlier conversation omitted]");
+        break;
+      }
+      lines.push(line.length > CONVERSATION_HANDOFF_MAX_CHARS ? `${line.slice(0, CONVERSATION_HANDOFF_MAX_CHARS)}…` : line);
+      size += line.length;
+    }
+    return [
+      `[Wollipog] This session moved from ${fromCwd} to ${toCwd}. Google Antigravity cannot move a ` +
+        "conversation to another folder, so this is a new conversation that continues the earlier one. " +
+        `Work only in ${toCwd}. Tool calls and their results from before the move are not included.`,
+      ...(lines.length ? ["Conversation so far:", ...lines.reverse()] : []),
+      "Continue from here with the message below.",
+    ].join("\n");
+  }
+
+  /** Why this session's agent cannot launch in a managed worktree on this runner (#4901), or null.
+   * Checked before a worktree is created or selected and before a running provider is retired for
+   * a worktree switch, so the refusal never costs the session its worktree or its conversation. */
+  private managedWorktreeRefusal(meta: Pick<SessionMeta, "driver" | "agentId" | "context" | "executionTarget">): string | null {
+    return managedWorktreeUnsupportedReason({
+      os: process.platform === "linux" ? "linux" : process.platform === "darwin" ? "macos"
+        : process.platform === "win32" ? "windows" : undefined,
+      isolationMode: this.executionIsolation.mode,
+      driver: meta.driver,
+      agentId: meta.agentId,
+      ...(meta.agentId && this.configuredAgentIds.has(meta.agentId) ? { agentSource: "config" as const } : {}),
+      contextKind: meta.context.kind,
+      targetAdapter: meta.executionTarget?.adapter,
+    });
+  }
+
   private requiresManagedWorktreeBwrap(meta: SessionMeta): boolean {
     if (process.platform !== "linux" || meta.context.kind !== "native" || !meta.worktreePath ||
         meta.executionTarget?.adapter === "container" || meta.executionTarget?.adapter === "cloud") return false;
@@ -10803,6 +11878,19 @@ export class SessionManager {
     // A worktree a Location switch reused in place keeps the boundary a new one would have had, so
     // continuing existing work never runs the provider less confined than the switch would (#4138).
     return !!selected && (selected.source !== "attached" || selected.reusedInPlace === true);
+  }
+
+  protected async proveAntigravityCampaignBroker(isolation: SpawnIsolation | undefined, cwd: string): Promise<void> {
+    if (isolation?.backend !== "bwrap" || isolation.protectedWorktree?.path !== cwd || isolation.network !== "inherit") {
+      throw new Error("Google Antigravity could not verify the managed Linux command broker and its scoped forge network policy.");
+    }
+    const probe = await runCampaignCommand({ command: "exec /command-runtime/node --version" }, isolation, AbortSignal.timeout(5_000));
+    if (probe.outcome !== "finished" || probe.exitCode !== 0) {
+      throw new Error("Google Antigravity could not run the command broker in this worktree. Check system bubblewrap and Node.js.");
+    }
+    if (!campaignBrokerNodeSupported(probe.output)) {
+      throw new Error("The Google Antigravity command broker requires Node.js 22.13 or newer. A packaged runner uses trusted system Node.js.");
+    }
   }
 
   /**
@@ -10864,18 +11952,23 @@ export class SessionManager {
    * Project Location writable. Native storage lives under the session row and is removed by
    * SessionStore.remove; Direct WSL uses the launcher's root-owned per-session partition. */
   async prepareOrchestratorScratch(meta: SessionMeta): Promise<string> {
-    if (!this.strictProjectIsolation(meta)) return meta.worktreePath ?? meta.repoPath;
-    if (meta.context.kind === "wsl") {
-      if (!this.runnerOwnerHash) throw new Error("Direct WSL Orchestrator scratch requires an attested runner owner");
-      return `${wslBwrapSessionRoot(this.runnerOwnerHash, providerStateKey(meta.sessionId))}/scratch`;
-    }
-    const scratch = join(this.store.sessionPath(meta.sessionId), "orchestrator-scratch");
+    const scratch = this.orchestratorLaunchDirectory(meta);
+    if (!this.strictProjectIsolation(meta) || meta.context.kind === "wsl") return scratch;
     await mkdir(scratch, { recursive: true, mode: 0o700 });
     if (!this.store.has(meta.sessionId)) {
       await rm(this.store.sessionPath(meta.sessionId), { recursive: true, force: true });
       throw new Error("session disappeared while Orchestrator scratch was being prepared");
     }
     return scratch;
+  }
+
+  private orchestratorLaunchDirectory(meta: SessionMeta): string {
+    if (!this.strictProjectIsolation(meta)) return meta.worktreePath ?? meta.repoPath;
+    if (meta.context.kind === "wsl") {
+      if (!this.runnerOwnerHash) throw new Error("Direct WSL Orchestrator scratch requires an attested runner owner");
+      return `${wslBwrapSessionRoot(this.runnerOwnerHash, providerStateKey(meta.sessionId))}/scratch`;
+    }
+    return join(this.store.sessionPath(meta.sessionId), "orchestrator-scratch");
   }
 
   /** Missing execution policy came from a pre-v144 control plane and must retain the legacy
@@ -11180,6 +12273,12 @@ export class SessionManager {
     this.nextQueueOrdinalBySession.delete(sessionId);
   }
 
+  promptFromControlPlane(command: PromptSessionMessage, durable?: DurableCommandLifecycle): boolean {
+    return this.prompt(command.sessionId, command.text, command.images, command.slashCommand, command.config,
+      durable, false, undefined, false, undefined, undefined, undefined,
+      Boolean(durable && (command.campaignContinuation || command.reviewContinuation)), false, false, command.promptOrigin);
+  }
+
   prompt(
     sessionId: string,
     text: string,
@@ -11197,7 +12296,14 @@ export class SessionManager {
     /** The launch's own initial prompt, which precedes whatever queued up while it was admitted. */
     launchInitialPrompt = false,
     providerRecovery = false,
+    promptOrigin?: WollipogPromptOrigin,
   ): boolean {
+    const recoveryLaunch = this.launchGenerations.get(sessionId);
+    const admittedRecoveryLaunch = recoveryLaunch !== undefined && this.preLaunchAdmissionGenerations.get(sessionId) === recoveryLaunch;
+    if (!admittedRecoveryLaunch && pendingRequests(this.store.readMeta(sessionId)?.pendingApproval).some((request) => request.kind === "runner_recovery")) {
+      durable?.failed("relaunch this Orchestrator from its recovery action before sending messages", "COMMAND_CANCELLED");
+      return false;
+    }
     if (this.roleConversionPending(sessionId)) {
       durable?.failed("wait for the session role change to finish before sending a message", "COMMAND_CANCELLED");
       return false;
@@ -11334,6 +12440,7 @@ export class SessionManager {
           reservedOrdinal,
           recoveredQuestion,
           campaignContinuation,
+          promptOrigin,
         );
       }
       this.emitEvent(sessionId, {
@@ -11366,7 +12473,7 @@ export class SessionManager {
         images,
         slashCommand,
         config: effectiveConfig, durable, syntheticRecovery, providerRecovery, backgroundJobIds, recoveredQuestion,
-        campaignContinuation,
+        campaignContinuation, promptOrigin,
       });
       if (!this.recoveryLaunching.has(sessionId)) {
         setImmediate(() => void this.recoverQueuedAppServer(sessionId).catch((error) =>
@@ -11393,7 +12500,7 @@ export class SessionManager {
         id: queuedPromptId ?? durable?.commandId ?? randomUUID(),
         ordinal: reservedOrdinal ?? this.nextQueueOrdinal(sessionId), text, images, slashCommand,
         config: effectiveConfig, durable, syntheticRecovery, providerRecovery, backgroundJobIds, recoveredQuestion,
-        campaignContinuation,
+        campaignContinuation, promptOrigin,
       });
       this.preLaunchQueues.set(sessionId, queue);
       this.emitQueue(sessionId);
@@ -11417,6 +12524,7 @@ export class SessionManager {
         queuedPromptId,
         campaignContinuation,
         providerRecovery,
+        promptOrigin,
       ).catch((error) => {
         // resumeAndPrompt handles EXPECTED failures internally (durable.failed / error events). An
         // UNEXPECTED throw (e.g. a JSON.stringify RangeError writing a pathological config) escapes
@@ -11450,6 +12558,8 @@ export class SessionManager {
     }
     if (entry.authenticationBlocked && !(syntheticRecovery || providerRecovery)) entry.authenticationBlocked = false;
     if (projectedAuthenticationBlock) this.store.patchMeta(sessionId, { pendingApproval: null });
+    // A user or explicit prompt supersedes any earlier turn's pending worktree continuation (#4904).
+    if (!(syntheticRecovery || providerRecovery)) entry.lastNormallyCompletedTurnId = undefined;
     // Config rides the queue ENTRY (applied when it dequeues in drain()) rather than being
     // applied now: with prompts B(config X) and C(config Y) queued, B must run under X, not Y.
     durable?.queued();
@@ -11460,7 +12570,7 @@ export class SessionManager {
       images,
       slashCommand,
       config: effectiveConfig, durable, syntheticRecovery, providerRecovery, backgroundJobIds, recoveredQuestion,
-      campaignContinuation,
+      campaignContinuation, promptOrigin,
     });
     this.emitQueue(sessionId);
     this.scheduleDrain(sessionId);
@@ -11862,6 +12972,12 @@ export class SessionManager {
       prompt.durable?.beginSteering && prompt.durable.steeringRejected);
   }
 
+  private isSteerableIssueClosureResume(entry: ActiveSession, prompt: QueuedPrompt | undefined): boolean {
+    const meta = this.store.readMeta(entry.sessionId);
+    return Boolean(meta && isOrchestratorLaunch(meta) && prompt?.durable?.issueClosureResume === true &&
+      prompt.durable.beginSteering && prompt.durable.steeringRejected);
+  }
+
   /** #4022: direct text from the child's controlling Orchestrator into a turn its control plane
    * started from the durable prompt outbox. The control plane proves the ancestry and names the
    * exact command; an automation's command id never matches, and the steering attempt keeps its
@@ -11879,7 +12995,7 @@ export class SessionManager {
     source: QueuedPrompt | undefined,
     request: SteeringRequest | undefined,
   ): boolean {
-    return Boolean(entry.currentDurable) && !this.isSteerableAsyncAnswer(source) &&
+    return Boolean(entry.currentDurable) && !this.isSteerableAsyncAnswer(source) && !this.isSteerableIssueClosureResume(entry, source) &&
       !this.isControllingOrchestratorSteer(entry, request);
   }
 
@@ -11951,7 +13067,7 @@ export class SessionManager {
       };
     }
     if (!prompt) return { eligible: true };
-    if ((prompt.durable && !this.isSteerableAsyncAnswer(prompt)) ||
+    if ((prompt.durable && !this.isSteerableAsyncAnswer(prompt) && !this.isSteerableIssueClosureResume(entry, prompt)) ||
         prompt.sessionCommand || (prompt.syntheticRecovery || prompt.providerRecovery)) {
       return {
         eligible: false,
@@ -12105,7 +13221,7 @@ export class SessionManager {
               operation.result?.disposition !== "uncertain" || operation.result.reason !== "transport_uncertain" || operation.resolved ||
               this.active.get(request.sessionId)?.client !== entry!.client) return;
           if (!this.appendAcceptedSteeringEvent(request.sessionId, request.turnId,
-            request.submissionId, displayText, imageInputs)) return;
+            request.submissionId, displayText, imageInputs, undefined, source?.promptOrigin)) return;
           operation.result = this.makeSteeringResult(request, "accepted", "accepted", { providerTurnId });
           operation.promise = Promise.resolve(operation.result);
           const current = this.active.get(request.sessionId);
@@ -12161,6 +13277,7 @@ export class SessionManager {
       displayText,
       imageInputs,
       source?.durable,
+      source?.promptOrigin,
     );
     if (!persisted) {
       return this.makeSteeringResult(request, "uncertain", "history_integrity_failure", {
@@ -12412,6 +13529,7 @@ export class SessionManager {
     text: string,
     images: PromptImageInput[],
     durable?: DurableCommandLifecycle,
+    promptOrigin?: WollipogPromptOrigin,
   ): boolean {
     // Landing pending text can itself latch a history failure, so check only after it.
     this.flushTextDeltas(sessionId);
@@ -12424,6 +13542,7 @@ export class SessionManager {
         turnId,
         submissionId,
         deliveryIntent: "steer",
+        ...this.promptEventOrigin(text, promptOrigin),
         ...(durable ? { commandId: durable.commandId } : {}),
       };
       const stored = this.store.appendEvent(sessionId, payload);
@@ -12542,6 +13661,9 @@ export class SessionManager {
   private queuedPromptEditEligibility(prompt: QueuedPrompt): { eligible: true } | { eligible: false; message: string } {
     if (prompt.durable) {
       return { eligible: false, message: "Messages controlled by durable delivery cannot be edited until delivery resolves." };
+    }
+    if (prompt.promptOrigin) {
+      return { eligible: false, message: "Wollipog notices cannot be edited after admission." };
     }
     if (prompt.sessionCommand) {
       return { eligible: false, message: "Provider commands cannot be edited after admission." };
@@ -12792,7 +13914,7 @@ export class SessionManager {
           editRevision: this.queuedPromptEditRevision(q),
         };
       }),
-      ...(entry && (this.queueHeld(entry) || this.providerRejectionHolds.has(sessionId)) ? { held: true } : {}),
+      ...(entry && (this.queueHeld(entry) || entry.assistantUsageHold || this.providerRejectionHolds.has(sessionId)) ? { held: true } : {}),
       ...(entry?.providerInitiatedTurnActive && entry.providerInitiatedTurnId
         ? { activeTurnId: entry.providerInitiatedTurnId }
         : entry?.running && entry.activeTurnId ? { activeTurnId: entry.activeTurnId } : {}),
@@ -13338,6 +14460,7 @@ export class SessionManager {
     queuedPromptId?: string,
     campaignContinuation = false,
     providerRecovery = false,
+    promptOrigin?: WollipogPromptOrigin,
   ): Promise<void> {
     const meta = this.store.readMeta(sessionId);
     if (providerRecovery && (!meta || meta.status === "stopped" || !meta.agentSessionId || !canResumeSession(meta))) return;
@@ -13497,7 +14620,7 @@ export class SessionManager {
         providerRecovery,
         backgroundJobIds,
         recoveredQuestion,
-        campaignContinuation,
+        campaignContinuation, promptOrigin,
       });
       this.preLaunchQueues.set(sessionId, queue);
     }
@@ -13583,6 +14706,7 @@ export class SessionManager {
           reservedOrdinal,
           recoveredQuestion,
           campaignContinuation,
+          promptOrigin,
         );
       } else if (blocked?.providerAuthBlock?.delivery === "not_delivered" &&
           blocked.providerAuthRetryAttemptedRecoveryId !== blocked.providerAuthBlock.recoveryId &&
@@ -13594,6 +14718,7 @@ export class SessionManager {
               ...(reservedOrdinal ? { ordinal: reservedOrdinal } : {}),
               text,
               images: [],
+              ...(promptOrigin ? { promptOrigin } : {}),
               ...(slashCommand ? { slashCommand } : {}),
               ...(config ? { config } : {}),
             },
@@ -13660,6 +14785,7 @@ export class SessionManager {
         campaignContinuation,
         false,
         providerRecovery,
+        promptOrigin,
       );
     }
   }
@@ -13904,6 +15030,16 @@ export class SessionManager {
         this.providerRejectionBlocker(sessionId, this.providerRejectionHolds.get(sessionId)!));
       return;
     }
+    const meta = this.store.readMeta(sessionId);
+    if (meta?.assistant) {
+      const limit = this.accountUsageLimit(meta, Date.now());
+      if (limit && this.providerAccountSwitchCanProceed(sessionId, entry) &&
+          this.scheduleAutomaticProviderAccountSwitch(sessionId, entry, limit)) {
+        await this.rebindSelectedProviderAccount(sessionId, entry);
+        return;
+      }
+      if (this.holdAssistantUsage(sessionId, entry, limit)) return;
+    }
     if (!this.acquireActiveTurn(sessionId)) return;
     if (!this.store.acquireLock(sessionId, this.lockOwner)) {
       if (this.active.get(sessionId) === entry) this.settleActiveWorkPermit(sessionId, entry);
@@ -13928,6 +15064,15 @@ export class SessionManager {
           this.promotePromptPastRejectionHold(sessionId, entry)) {
         if (this.steerFences(entry).size || this.reservedPromotionPrecedesQueue(sessionId, entry)) break;
         const next = entry.queue.shift()!;
+        // Defense-in-depth: never dispatch an automatic worktree continuation whose selection or
+        // selection intent has already been superseded (#4904).
+        if (this.isStaleWorktreeContinuation(sessionId, entry, next)) {
+          this.emitQueue(sessionId);
+          if (entry.queue.length === 0 && this.active.get(sessionId) === entry && !entry.historyIntegrityFailure) {
+            this.emitStatus(sessionId, this.settledTurnStatus(sessionId, entry));
+          }
+          continue;
+        }
         this.ensureQueueOrdinal(sessionId, next);
         // A move's owed continuation (#4138) is settled as it starts, so it runs at most once.
         if (next.id.startsWith("locationcont_") &&
@@ -13939,7 +15084,15 @@ export class SessionManager {
         }
         // A person's prompt is the way out of a rejection hold; the turns it held follow it.
         this.providerRejectionHolds.delete(sessionId);
+        this.assistantRejectionErrorIds.delete(sessionId);
+        entry.assistantTurnErrorId = undefined;
+        if (meta?.assistant && this.store.readMeta(sessionId)?.assistantThreadTurn) {
+          this.store.patchMeta(sessionId, { assistantThreadTurn: undefined });
+          this.publishAssistantThreadHealth(sessionId);
+        }
         entry.activeTurnId = next.id;
+        entry.lastNormallyCompletedTurnId = undefined;
+        entry.activeTurnSupersededByProviderWakeup = false;
         this.emitQueue(sessionId); // it just left the queue and is about to run
         // This is the exact per-turn boundary. Reset before the first awaited configuration/image
         // step so an interrupt received anywhere in pre-provider preparation cannot be erased.
@@ -13949,7 +15102,14 @@ export class SessionManager {
           entry.policyHookToolCallIds = new Set();
           entry.policyHookDecisionEvents = new Map();
         }
-        if (next.config && !configsEqual(next.config, this.store.readMeta(sessionId)?.config)) {
+        const current = this.store.readMeta(sessionId);
+        if (next.config?.permissionMode === ANTIGRAVITY_AUTO_MODE.id &&
+            current?.driver === "acp" && current.agentId === ANTIGRAVITY_AGENT_ID &&
+            current.capabilities && !current.capabilities.permissionModes?.includes(ANTIGRAVITY_AUTO_MODE.id)) {
+          // A prompt queued during launch may still carry the pre-negotiation Auto default.
+          next.config = { ...next.config, permissionMode: current.config.permissionMode };
+        }
+        if (next.config && !configsEqual(next.config, current?.config)) {
           // Apply the config THIS prompt was sent with (see QueuedPrompt.config). Drivers pick
           // config up at turn start, so setting it here is exactly "this turn runs under it".
           try {
@@ -13997,6 +15157,7 @@ export class SessionManager {
           !next.recoveredQuestion && !next.syntheticRecovery && !next.providerRecovery && !next.backgroundJobIds?.length);
         entry.currentSessionCommand = next.sessionCommand?.lifecycle;
         entry.sessionCommandProviderStarted = false;
+        entry.turnSubmittedToProvider = false;
         try {
           await this.runPrompt(sessionId, next);
         } catch (error) {
@@ -14005,11 +15166,16 @@ export class SessionManager {
           this.failQueuedPrompt(next, `session queue drain failed: ${errText(error)}`, "INVALID_COMMAND");
           throw error;
         } finally {
+          const completedProviderTurn = Boolean(entry.turnSubmittedToProvider);
+          entry.turnSubmittedToProvider = false;
           // This is the universal manager-side turn boundary. Individual prompt/command paths
           // settle earlier when they need to classify Interrupted, but a pre-provider resolver or
           // checkpoint failure can return before those sites. Never leave its accepted Stop Turn
-          // fence attached to a drain generation that no longer owns a turn.
-          if (entry.interruptRequested) this.settleTurnInterruption(sessionId, entry);
+          // fence attached to a drain generation that no longer owns a turn, UNLESS the interrupt
+          // was issued for an active provider-initiated wakeup that has not yet settled (#4905).
+          if (entry.interruptRequested && !(entry.providerInitiatedTurnActive && entry.providerInitiatedTurnCancelled)) {
+            this.settleTurnInterruption(sessionId, entry);
+          }
           entry.currentDurable = undefined;
           entry.currentDurablePromptSteerable = undefined;
           entry.currentSessionCommand = undefined;
@@ -14020,10 +15186,22 @@ export class SessionManager {
           entry.backgroundAssistantMessagePersisted = undefined;
           entry.activeTurnId = undefined;
           entry.activeTurnConfig = undefined;
+          entry.activeTurnSupersededByProviderWakeup = false;
+          if (completedProviderTurn) {
+            const completedMeta = this.store.readMeta(sessionId);
+            if (completedMeta) {
+              this.onTurnCompleted?.({
+                agentId: completedMeta.agentId ?? undefined,
+                driver: completedMeta.driver,
+                context: completedMeta.context,
+                providerAccountId: completedMeta.providerAccountId,
+              });
+            }
+          }
         }
         if (entry.pendingProviderAccountSwitch || this.requestRetiredWorktreeRebind(sessionId, entry) ||
             this.projectMemoryChanged(sessionId, entry)) break;
-        if (entry.authenticationBlocked || entry.historyQuarantined) break;
+        if (entry.authenticationBlocked || entry.historyQuarantined || entry.assistantUsageHold) break;
         if (this.steerFences(entry).size) {
           await this.waitForSteeringFences(entry);
           if (this.active.get(sessionId) !== entry) break;
@@ -14036,6 +15214,7 @@ export class SessionManager {
     } finally {
       entry.running = false;
       entry.activeTurnId = undefined;
+      entry.activeTurnSupersededByProviderWakeup = false;
       this.emitQueue(sessionId);
       clearInterval(refresh);
       // Restart can install a replacement drain under the same process-wide lock owner before this
@@ -14073,7 +15252,7 @@ export class SessionManager {
         await this.rebindProjectMemory(sessionId, entry);
       } else if (this.active.get(sessionId) === entry && entry.queue.length &&
           !entry.authenticationBlocked && !entry.historyQuarantined && !entry.historyIntegrityFailure &&
-          !entry.governanceTripped && !this.queueHeld(entry) && this.promotePromptPastRejectionHold(sessionId, entry)) {
+          !entry.governanceTripped && !entry.assistantUsageHold && !this.queueHeld(entry) && this.promotePromptPastRejectionHold(sessionId, entry)) {
         setImmediate(() => this.scheduleDrain(sessionId));
       }
     }
@@ -14108,7 +15287,7 @@ export class SessionManager {
       !this.reservedPromotionPrecedesQueue(sessionId, entry);
   }
 
-  private providerAccountForSession(meta: SessionMeta, providerAccountId: string): BoundProviderAccount {
+  private providerAccountForSession(meta: SessionMeta, providerAccountId: string, recheckEligibility = false): BoundProviderAccount {
     if (!this.resolveProviderAccount || !meta.agentId) {
       throw new Error("this session does not support provider accounts");
     }
@@ -14121,6 +15300,9 @@ export class SessionManager {
       workspacePath: meta.repoPath,
       agentId: meta.agentId,
       providerAccountId,
+      ...(recheckEligibility ? { providerAccountSelection: {
+        ...providerAccountExplicitRecord(null), revalidateAtLaunch: true,
+      } } : {}),
       command: meta.command,
       args: meta.args,
       env: {},
@@ -14146,8 +15328,8 @@ export class SessionManager {
    * pending binding is authoritative: a re-resolved account that now reports another profile (a
    * re-pointed or re-adopted HOME) refuses the switch, and one that reports none binds the saved id,
    * so the lease's expected id still refuses a replaced HOME. */
-  private pendingProviderAccountTarget(meta: SessionMeta, pending: BoundProviderAccount): BoundProviderAccount {
-    const target = this.providerAccountForSession(meta, pending.id);
+  private pendingProviderAccountTarget(meta: SessionMeta, pending: BoundProviderAccount, recheckEligibility = false): BoundProviderAccount {
+    const target = this.providerAccountForSession(meta, pending.id, recheckEligibility);
     const saved = pending.profileId;
     if (saved === undefined) return target;
     if (target.profileId !== undefined && target.profileId !== saved) {
@@ -14324,6 +15506,104 @@ export class SessionManager {
     }
     await this.rebindSelectedProviderAccount(sessionId, entry);
     return { ok: true, scheduled: false };
+  }
+
+  assistantHarnessReady(request: import("@wollipog/protocol").AssistantHarnessReadinessRequest): boolean {
+    const source = this.store.readMeta(request.sourceSessionId);
+    const target = this.store.readMeta(request.targetSessionId);
+    if (!source || !target || source.assistant?.threadId !== request.threadId ||
+        target.assistant?.threadId !== request.threadId || target.providerAccountId !== request.providerAccountId ||
+        source.driver === target.driver || this.store.readEvents(target.sessionId).some(({ payload }) => payload.kind === "user_message") ||
+        !this.active.has(target.sessionId) || target.status !== "idle") return false;
+    for (const meta of [source, target]) {
+      const entry = this.active.get(meta.sessionId);
+      if (meta.status !== "idle" && meta.status !== "completed" ||
+          !this.sessionCanOpen(meta.sessionId) || this.launchGenerations.has(meta.sessionId) ||
+          this.closing.has(meta.sessionId) || this.roleConversionPending(meta.sessionId) ||
+          meta.pendingProviderAccountId || meta.pendingLocationSwitch || meta.backgroundWorkState ||
+          meta.pendingBackgroundTaskIds?.length || this.hasPendingApproval(meta.sessionId) ||
+          (entry && (entry.queue.length > 0 || !this.providerAccountSwitchCanProceed(meta.sessionId, entry)))) return false;
+    }
+    return true;
+  }
+
+  /** An owner changes the existing backing session at an idle boundary. A queued or racing turn
+   * is refused; retirement fences new prompts until the replacement is ready. */
+  async changeAssistantThreadAccount(
+    sessionId: string,
+    providerAccountId: string,
+    change: NonNullable<import("@wollipog/protocol").SwitchSessionProviderAccountMessage["assistantThread"]>,
+  ): Promise<{ ok: boolean; error?: string; scheduled?: boolean }> {
+    const refuse = (error: string) => ({ ok: false, error });
+    const meta = this.store.readMeta(sessionId);
+    if (!meta?.assistant || meta.assistant.threadId !== change.threadId || !this.sessionCanOpen(sessionId)) {
+      return refuse("This session no longer backs the Assistant thread.");
+    }
+    if ((meta.providerAccountId ?? null) !== change.expectedProviderAccountId) {
+      return refuse("The thread's account changed. Reopen Change Account to see the current account.");
+    }
+    if (meta.providerAccountId === providerAccountId && !meta.providerAccountSwitchFailure) {
+      return refuse("The thread already uses that account.");
+    }
+    const entry = this.active.get(sessionId);
+    if (meta.status === "stopped" || this.launchGenerations.has(sessionId) || this.closing.has(sessionId) ||
+        meta.status === "running" || meta.status === "starting" || meta.status === "queued" ||
+        this.roleConversionPending(sessionId) || meta.pendingProviderAccountId || meta.pendingLocationSwitch ||
+        meta.providerHistoryBlock || (this.hasPendingApproval(sessionId) && !isProviderAuthenticationBlock(meta.pendingApproval)) ||
+        (entry && ((entry.queue.length > 0 && !entry.assistantUsageHold) || !this.providerAccountSwitchCanProceed(sessionId, entry)))) {
+      return refuse("The thread isn't ready to change accounts. Wait for its turn or pending work to finish and try again.");
+    }
+    if (entry) this.captureAgentSessionId(sessionId, entry.client);
+    const current = this.store.readMeta(sessionId)!;
+    if (!change.freshConversation && current.seq > 0 && !current.handoffPending &&
+        (!current.agentSessionId || !canResumeSession(current) || (!current.providerConversationHome && !current.providerCredentialHome))) {
+      return refuse("The provider conversation can't be carried over. Select Start a Fresh Conversation to change accounts and keep the thread's visible history.");
+    }
+    let target: BoundProviderAccount;
+    try {
+      target = this.providerAccountForSession(current, providerAccountId, true);
+    } catch (error) {
+      return refuse(errText(error));
+    }
+    // Resolve the target again after retiring the old provider so a configuration change during
+    // retirement fails closed.
+    const replacement = await this.replaceProviderProcess(sessionId, entry, {
+      freshConversation: change.freshConversation,
+      prepareReplacement: async () => { target = this.pendingProviderAccountTarget(current, target, true); },
+      replacementMeta: () => {
+        const latest = this.store.readMeta(sessionId);
+        if (!latest) return undefined;
+        const updated = this.store.patchMeta(sessionId, {
+          ...this.providerAccountBindingPatch(latest, target),
+          ...(change.freshConversation ? {
+            agentSessionId: null, handoffPending: true, providerConversationHome: undefined,
+            providerUnstartedThreadId: undefined, claudeUsageCheckpoint: undefined, claudeUsageCheckpointSeq: undefined,
+            contextTokensUsed: undefined, contextWindow: undefined,
+          } : {}),
+        });
+        if (updated) this.store.flush(sessionId);
+        return updated ?? undefined;
+      },
+      queueFailureReason: () => "the Assistant thread couldn't start on the selected account",
+      onLaunched: () => {
+        if (change.freshConversation) this.noticeSessionLaunch(sessionId, "The Assistant started a fresh provider conversation. The earlier transcript is still in this thread.");
+        this.emitEvent(sessionId, { kind: "provider_account_switched", providerAccountId: target.id, providerAccountLabel: target.label });
+        const updated = this.store.readMeta(sessionId);
+        if (updated) this.send({ type: "session_runtime_updated", snapshot: this.snapshot(updated) });
+      },
+    });
+    if (replacement.status === "launched") {
+      if (!replacement.queuedWork) this.emitStatus(sessionId, "idle");
+      return { ok: true };
+    }
+    if (replacement.status === "capacity_unavailable") {
+      return refuse("This Machine has no available provider process slot. Try changing the account when a slot is free.");
+    }
+    if (replacement.status === "launch_failed") {
+      this.parkProviderAccountSwitchFailure(sessionId, target, "The thread couldn't resume on the selected account. If its conversation can't be carried over, try Start a Fresh Conversation.");
+    }
+    return refuse(replacement.status === "prepare_failed" ? replacement.error
+      : "The thread couldn't start on the selected account. Check the thread before trying again.");
   }
 
   private roleConversionPending(sessionId: string): boolean {
@@ -14821,17 +16101,56 @@ export class SessionManager {
     }
   }
 
+  private accountUsageLimit(meta: SessionMeta | null, now: number): UsageWindowRejection | null {
+    const usage = meta?.providerAccountId
+      ? this.subscriptionUsageInventory().find((snapshot) => snapshot.providerAccountId === meta.providerAccountId)
+      : undefined;
+    return usageWindowRejection(usage, now);
+  }
+
+  /** An exhausted Assistant account parks the FIFO before provider submission. A timer wakes
+   * that exact provider generation at reset (or rechecks allowance when no reset is known). */
+  private holdAssistantUsage(
+    sessionId: string, entry: ActiveSession, limit: UsageWindowRejection | null, recheck = false,
+  ): boolean {
+    const held = entry.assistantUsageHold;
+    if (!limit) {
+      if (held) {
+        clearTimeout(held.timer);
+        entry.assistantUsageHold = undefined;
+        this.publishAssistantThreadHealth(sessionId);
+        this.emitQueue(sessionId);
+      }
+      return false;
+    }
+    const changed = !held || held.limit.resetsAt !== limit.resetsAt;
+    if (changed || recheck) {
+      clearTimeout(held?.timer);
+      const delay = Math.min(30_000, Math.max(1, (limit.resetsAt ?? Infinity) - Date.now()));
+      const timer = setTimeout(() => {
+        if (this.active.get(sessionId) !== entry || entry.assistantUsageHold?.timer !== timer) return;
+        this.holdAssistantUsage(sessionId, entry, this.accountUsageLimit(this.store.readMeta(sessionId), Date.now()), true);
+        this.scheduleDrain(sessionId);
+      }, delay);
+      timer.unref();
+      entry.assistantUsageHold = { limit, timer };
+      if (changed) {
+        this.publishAssistantThreadHealth(sessionId);
+        this.emitQueue(sessionId);
+      }
+    }
+    return true;
+  }
+
   /** Decide and persist an automatic handoff only after the rejected provider promise settled.
    * The existing rebind lane performs the actual credential change after drain releases the turn. */
-  private scheduleAutomaticProviderAccountSwitch(sessionId: string, entry: ActiveSession): boolean {
+  private scheduleAutomaticProviderAccountSwitch(
+    sessionId: string,
+    entry: ActiveSession,
+    rejection: UsageWindowRejection | null,
+  ): boolean {
     const meta = this.store.readMeta(sessionId);
     const now = Date.now();
-    const currentUsage = meta?.providerAccountId
-      ? this.subscriptionUsageInventory().find((snapshot) =>
-        snapshot.providerAccountId === meta.providerAccountId)
-      : undefined;
-    const rejection = entry.usageWindowRejection ?? usageWindowRejection(currentUsage, now);
-    entry.usageWindowRejection = undefined;
     if (!this.automaticAccountSwitching || !this.automaticAccountSwitchAuthorityReady ||
         !rejection || entry.governanceTripped ||
         entry.authenticationBlocked || entry.pendingProviderAccountSwitch) return false;
@@ -14921,7 +16240,7 @@ export class SessionManager {
    * a promptable session between retiring the old process and readying its replacement. */
   private async replaceProviderProcess(
     sessionId: string,
-    entry: ActiveSession,
+    entry: ActiveSession | undefined,
     options: {
       replacementMeta: () => SessionMeta | undefined;
       queueFailureReason: () => string;
@@ -14930,12 +16249,15 @@ export class SessionManager {
       /** Runs once the old provider has exited and before replacementMeta. A throw ends the
        * replacement with nothing relaunched and replacementMeta never called. */
       prepareReplacement?: () => Promise<void>;
+      /** Explicit owner consent to keep the visible transcript and start fresh at the provider. */
+      freshConversation?: boolean;
     },
   ): Promise<ProviderReplacementResult> {
-    this.captureAgentSessionId(sessionId, entry.client);
+    if (entry) this.captureAgentSessionId(sessionId, entry.client);
     const resumable = this.store.readMeta(sessionId);
-    const resumeId = resumable?.agentSessionId ?? undefined;
-    const hasConversation = (resumable?.seq ?? 0) > 0;
+    const resumeId = options.freshConversation ? undefined : resumable?.agentSessionId ?? undefined;
+    const freshAssistantHandoff = !!resumable?.assistant && resumable.handoffPending;
+    const hasConversation = !options.freshConversation && !freshAssistantHandoff && (resumable?.seq ?? 0) > 0;
     if (!resumable || (!resumeId && hasConversation) || (resumeId && !canResumeSession(resumable))) {
       return { status: "not_resumable" };
     }
@@ -14948,27 +16270,35 @@ export class SessionManager {
 
     const launchGeneration = this.beginLaunchGeneration(sessionId);
     this.preLaunchAdmissionGenerations.set(sessionId, launchGeneration);
-    const queued = entry.queue.splice(0);
-    if (queued.length) this.preLaunchQueues.set(sessionId, queued);
-    this.deleteActiveSession(sessionId, entry, false, false);
+    const queued = entry?.queue.splice(0);
+    if (queued?.length) this.preLaunchQueues.set(sessionId, queued);
+    if (entry) this.deleteActiveSession(sessionId, entry, false, false);
     this.emitQueue(sessionId);
     let launched = false;
     let preserveLockForQueue = false;
     let result: ProviderReplacementResult = { status: "launch_failed" };
     try {
+      // The account change is a bounded request. A dormant thread must not queue a switch that
+      // could take effect after the control plane has already reported a timeout.
+      if (!entry && !await this.acquireAdmission(sessionId, { wait: false })) {
+        result = { status: "capacity_unavailable" };
+        return result;
+      }
       try {
-        const retirement = this.beginProviderRetirement(sessionId, entry, {
-          preserveAdmission: true,
-          preserveLock: true,
-          acceptPromptsDuringHandoff: true,
-        });
-        await retirement.promise;
-        if (this.closing.get(sessionId) === retirement) {
-          throw new Error("provider process retirement is unconfirmed");
+        if (entry) {
+          const retirement = this.beginProviderRetirement(sessionId, entry, {
+            preserveAdmission: true,
+            preserveLock: true,
+            acceptPromptsDuringHandoff: true,
+          });
+          await retirement.promise;
+          if (this.closing.get(sessionId) === retirement) {
+            throw new Error("provider process retirement is unconfirmed");
+          }
         }
       } catch (error) {
         const retirement = this.closing.get(sessionId);
-        if (retirement?.client === entry.client) {
+        if (retirement && retirement.client === entry?.client) {
           retirement.preserveAdmission = false;
           retirement.preserveLock = false;
           retirement.acceptPromptsDuringHandoff = false;
@@ -15160,7 +16490,11 @@ export class SessionManager {
         }
         if (!entry) throw new Error("the session is not running; send it a message and ask again");
         if ((meta.seq ?? 0) > 0 && (!meta.agentSessionId || !canResumeSession(meta))) throw new LocationSwitchRefusal("not_resumable");
-        const repoPath = await verifyLocationSwitchTarget(meta.context, this.sharedDirectoryWorkspaces, msg);
+        const registeredPath = msg.registeredWorkspace === true
+          ? await this.registeredLocationSwitchLookup?.(sessionId, msg, "accept")
+          : undefined;
+        if (msg.registeredWorkspace === true && registeredPath === undefined) throw new LocationSwitchRefusal("lookup_unavailable");
+        const repoPath = await verifyLocationSwitchTarget(meta.context, this.sharedDirectoryWorkspaces, msg, registeredPath);
         const current = await realpath(meta.repoPath).catch(() => meta.repoPath);
         if (current === repoPath) throw new LocationSwitchRefusal("same_repository");
         if (msg.recoverBranch !== undefined && !validLocationSwitchBranch(msg.recoverBranch)) {
@@ -15169,6 +16503,7 @@ export class SessionManager {
         const updated = this.store.patchMeta(sessionId, {
           pendingLocationSwitch: {
             requestId: msg.requestId, occurrenceId: msg.occurrenceId, workspaceId: msg.workspaceId, repoPath,
+            ...(registeredPath ? { registeredWorkspacePath: registeredPath } : {}),
             repository: msg.repository, locationName: msg.locationName, continuation: msg.continuation,
             ...(msg.recoverBranch ? { recoverBranch: msg.recoverBranch } : {}), requestedAt: Date.now(),
           },
@@ -15188,6 +16523,7 @@ export class SessionManager {
 
   /** Provider replacements share one lane: a Location switch and an account switch never overlap. */
   private switchLocation(sessionId: string, entry: ActiveSession): Promise<void> {
+    if (entry.locationSwitchLookupRetry) return Promise.resolve();
     const current = this.providerAccountSwitches.get(sessionId);
     if (current) return current.promise;
     let promise: Promise<void>;
@@ -15196,6 +16532,30 @@ export class SessionManager {
     });
     this.providerAccountSwitches.set(sessionId, { entry, promise });
     return promise;
+  }
+
+  private async verifyPendingLocationSwitch(meta: SessionMeta, pending: PendingLocationSwitch): Promise<string> {
+    const registeredPath = pending.registeredWorkspacePath !== undefined
+      ? await this.registeredLocationSwitchLookup?.(meta.sessionId, pending, "apply")
+      : undefined;
+    if (pending.registeredWorkspacePath !== undefined && registeredPath === undefined) {
+      throw new LocationSwitchRefusal("lookup_unavailable");
+    }
+    const repoPath = await verifyLocationSwitchTarget(meta.context, this.sharedDirectoryWorkspaces,
+      { workspaceId: pending.workspaceId, workspacePath: pending.registeredWorkspacePath ?? pending.repoPath,
+        repository: pending.repository }, registeredPath);
+    if (repoPath !== pending.repoPath) throw new LocationSwitchRefusal("path_changed");
+    return repoPath;
+  }
+
+  private deferLocationSwitchLookup(sessionId: string, entry: ActiveSession, occurrenceId: string): void {
+    if (this.shuttingDown) return;
+    // A missed reply is not a denial. Keep the accepted switch and retry it ahead of queued turns.
+    entry.locationSwitchLookupRetry = setTimeout(() => {
+      entry.locationSwitchLookupRetry = undefined;
+      if (this.active.get(sessionId) === entry && entry.pendingLocationSwitch === occurrenceId) this.scheduleDrain(sessionId);
+    }, 5_000);
+    entry.locationSwitchLookupRetry.unref();
   }
 
   /** The Claude projects roots this session's conversation may live in, most specific first. */
@@ -15309,7 +16669,7 @@ export class SessionManager {
         `setup started there could not be stopped after ${attempts} attempts, so the runner has stopped trying on its own. Check what ` +
         "is still running there. The runner tries once more when it next starts, or when that worktree is asked for again." });
     } else if (givingUp && this.store.has(record.sessionId)) {
-      this.emitEvent(record.sessionId, { kind: "error", message: `The worktree at ${record.worktreePath}, left by a Location switch or ` +
+      this.emitEvent(record.sessionId, { kind: "error", message: `The worktree at ${record.worktreePath}, left by a launch, Location switch or ` +
         `worktree request that failed, could not be removed after ${attempts} attempts, so the runner has stopped trying on its own. ` +
         "Check what is still using it. The runner tries once more when it next starts, or when that worktree is asked for again. If " +
         "anything in it has changed by then, it keeps the worktree and says so instead of removing it." });
@@ -15470,9 +16830,7 @@ export class SessionManager {
     // What the session is told about a worktree it comes back to, if it is not quite as it was.
     let returning: { setup?: "unfinished" | "unreadable"; portBlock?: WorktreePortBlock } | undefined;
     try {
-      const repoPath = await verifyLocationSwitchTarget(meta.context, this.sharedDirectoryWorkspaces,
-        { workspaceId: pending.workspaceId, workspacePath: pending.repoPath, repository: pending.repository });
-      if (repoPath !== pending.repoPath) throw new LocationSwitchRefusal("path_changed");
+      const repoPath = await this.verifyPendingLocationSwitch(meta, pending);
       const targetBranch = pending.recoverBranch ?? `agent/${sessionId}`;
       const removal = await this.pendingWorktreeRemoval(sessionId, meta.context, repoPath, targetBranch);
       if (removal) throw new Error(this.pendingRemovalRefusal(removal, targetBranch));
@@ -15548,6 +16906,11 @@ export class SessionManager {
         };
     } catch (error) {
       const kept = await release({ beforeSetup: true });
+      if (error instanceof LocationSwitchRefusal && error.failure === "lookup_unavailable") {
+        reportKept(kept);
+        this.deferLocationSwitchLookup(sessionId, entry, pending.occurrenceId);
+        return;
+      }
       this.failLocationSwitch(sessionId, entry, pending, error instanceof LocationSwitchRefusal ? error.message
         : `the target worktree could not be prepared: ${errText(error)}`, kept);
       return;
@@ -15568,6 +16931,22 @@ export class SessionManager {
         return;
       }
     }
+    if (pending.registeredWorkspacePath !== undefined) {
+      try {
+        // Preparing a worktree can take time. Recheck authority and local identity before retiring
+        // the current provider, while a refusal still leaves the session in its current Location.
+        await this.verifyPendingLocationSwitch(meta, pending);
+      } catch (error) {
+        const kept = await release();
+        if (error instanceof LocationSwitchRefusal && error.failure === "lookup_unavailable") {
+          reportKept(kept);
+          this.deferLocationSwitchLookup(sessionId, entry, pending.occurrenceId);
+        } else if (!this.shuttingDown) {
+          this.failLocationSwitch(sessionId, entry, pending, errText(error), kept);
+        }
+        return;
+      }
+    }
     // Preparation awaited: a Stop, Delete, Restart, or a turn that began meanwhile owns the session
     // now, and replacing the provider would override it. Give the worktree back; the switch stays
     // durable, so the session's next provider carries it out at its own turn boundary.
@@ -15578,6 +16957,7 @@ export class SessionManager {
       if (current?.pendingLocationSwitch && !current.running) setImmediate(() => this.scheduleDrain(sessionId));
       return;
     }
+    let proofDeletion: Promise<void> | undefined;
     const result = await this.replaceProviderProcess(sessionId, entry, {
       prepareReplacement: async () => {
         const conversation = this.store.readMeta(sessionId)?.agentSessionId;
@@ -15644,7 +17024,7 @@ export class SessionManager {
             this.removeWorktreeCleanupRecord(reservation.record);
             const proof = reservation.record.rollbackProof;
             if (proof) {
-              void clearWorktreeRollbackProof(worktree.path, proof, options).catch((error) => {
+              proofDeletion = clearWorktreeRollbackProof(worktree.path, proof, options).catch((error) => {
                 this.log(`session ${sessionId} left a spent rollback proof in its worktree: ${errText(error)}`);
               });
             }
@@ -15666,7 +17046,7 @@ export class SessionManager {
             (returning?.portBlock ? ` Its port block changed to ${returning.portBlock.start}-${returning.portBlock.end}.` : "") });
         this.queueLocationContinuation(sessionId, replacementEntry);
       },
-    });
+    }).finally(async () => { await proofDeletion; });
     if (result.status === "launched") {
       setImmediate(() => this.scheduleDrain(sessionId));
       // Reconciliation asks again later, after a restart too, if the forge cannot answer now.
@@ -15893,13 +17273,22 @@ export class SessionManager {
     // provider-visible events. Event sequence is the established resume predicate used by the
     // normal stopped-session path and prevents a failed first conversation from becoming fresh.
     const hasConversation = (resumable?.seq ?? 0) > 0;
-    if (!resumable || (!resumeId && hasConversation) || (resumeId && !canResumeSession(resumable))) {
+    // `canResumeSession` reads what the launch being retired recorded. Judge the launch this switch
+    // will make as well (#4902): a managed worktree's sandbox can refuse an agent that ran in place.
+    const selectedRow = resumable ? this.attributedWorktreeForPath(resumable, selectedPath) : undefined;
+    const launchRefusal = resumable && selectedRow &&
+        (selectedRow.source !== "attached" || selectedRow.reusedInPlace === true)
+      ? this.managedWorktreeRefusal(resumable)
+      : null;
+    if (!resumable || launchRefusal || (!resumeId && hasConversation) || (resumeId && !canResumeSession(resumable))) {
       const retirement = this.retirementRebindPending(entry);
       this.failRetirementRebind(entry);
       entry.pendingWorktreeRebind = undefined;
       this.emitEvent(sessionId, {
         kind: "error",
-        message: retirement
+        message: launchRefusal
+          ? `The session stays where it is. ${launchRefusal}`
+          : retirement
           ? "this provider conversation cannot resume, so the provider keeps its launch sandbox after one of " +
             "its worktrees was retired; restart the session to drop it"
           : "the selected worktree cannot resume this provider conversation",
@@ -15950,6 +17339,7 @@ export class SessionManager {
       ? { path: selectedPath, branch: selectedBranch }
       : undefined;
     const continuationRevision = this.worktreeSelectionRevisions.get(sessionId) ?? 0;
+    const continuationIntentRevision = this.worktreeSelectionIntentRevisions.get(sessionId) ?? 0;
     entry.worktreeRebindContinuation = undefined;
     if (continuation) {
       this.emitEvent(sessionId, {
@@ -16038,7 +17428,8 @@ export class SessionManager {
       }
       try {
         launched = await this.launch(
-          { ...fresh, worktreePath: verifiedWorktreePath }, resumeId, launchGeneration,
+          { ...fresh, worktreePath: verifiedWorktreePath }, resumeId, launchGeneration, undefined,
+          { recoverableFailure: true },
         );
       } catch (error) {
         // launch() contains expected preparation/driver failures. This final boundary keeps an
@@ -16100,10 +17491,15 @@ export class SessionManager {
         }
         const hasQueuedWork = (this.preLaunchQueues.get(sessionId)?.length ?? 0) > 0;
         this.activatePreLaunchQueue(sessionId);
-        // A selection made while the relaunch ran supersedes the switch, even one back to its path.
+        // A selection made (or queued) while the relaunch ran supersedes the switch, even one back to its path.
         const continued = !hasQueuedWork && !!continuation &&
           (this.worktreeSelectionRevisions.get(sessionId) ?? 0) === continuationRevision &&
-          this.queueWorktreeContinuation(sessionId, reboundEntry, continuation);
+          (this.worktreeSelectionIntentRevisions.get(sessionId) ?? 0) === continuationIntentRevision &&
+          this.queueWorktreeContinuation(sessionId, reboundEntry, {
+            ...continuation,
+            selectionRevision: continuationRevision,
+            selectionIntentRevision: continuationIntentRevision,
+          });
         preserveRebindLockForQueue = hasQueuedWork || continued;
         if (continuation && !hasQueuedWork && !continued) {
           // The relaunch notice promised a continuation; say plainly that it did not happen.
@@ -16149,7 +17545,7 @@ export class SessionManager {
   private queueWorktreeContinuation(
     sessionId: string,
     entry: ActiveSession | undefined,
-    continuation: { path: string; branch: string },
+    continuation: { path: string; branch: string; selectionRevision?: number; selectionIntentRevision?: number },
   ): boolean {
     const meta = this.store.readMeta(sessionId);
     if (!entry || !meta || this.active.get(sessionId) !== entry ||
@@ -16482,10 +17878,12 @@ export class SessionManager {
                 backgroundJobIds.includes(job.id) && job.restartedAt !== undefined && !job.restartResumed)
               ? "Runner reported the background work of the conversation the restart replaced."
               : "Runner continued after managed background work completed.",
+          ...(backgroundJobIds?.length ? { backgroundPrompt: { origin: { kind: "background_result" as const }, text } } : {}),
         })
       : this.emitEvent(sessionId, {
           kind: "user_message",
           text: displayText,
+          ...this.promptEventOrigin(displayText, queued.promptOrigin),
           images: imageInputs.length ? imageInputs : undefined,
           ...(campaignContinuation ? { campaignContinuation: true as const } : {}),
           ...(durable ? { commandId: durable.commandId } : {}),
@@ -16601,6 +17999,15 @@ export class SessionManager {
         return;
       }
     }
+    // Revalidate an automatic worktree continuation synchronously after every awaited pre-turn
+    // check so a newer worktree selection intent arriving during Git checks still supersedes it (#4904).
+    if (this.isStaleWorktreeContinuation(sessionId, entry, queued)) {
+      await discardPreparedCheckpoint();
+      if (this.active.get(sessionId) === entry && !entry.historyIntegrityFailure) {
+        this.emitStatus(sessionId, this.settledTurnStatus(sessionId, entry));
+      }
+      return;
+    }
     const userEvent = publishUserEvent();
     if (!userEvent) {
       await discardPreparedCheckpoint();
@@ -16694,11 +18101,14 @@ export class SessionManager {
       let retryOriginalInput = true;
       let inputMayHaveBeenDelivered = false;
       let capacityRetriesExhausted = false;
+      // Only a wakeup that starts after this prompt's first provider submission supersedes it (#4905).
+      entry.activeTurnSupersededByProviderWakeup = false;
       for (let attempt = 0; ; attempt++) {
         entry.providerCapacityFailure = false;
         let caughtCapacityError = false;
         try {
           entry.providerPromptSubmitted = true;
+          entry.turnSubmittedToProvider = true;
           stop = await entry.client.prompt(
             retryOriginalInput ? `${text}${workspaceReferenceText}` : PROVIDER_RETRY_CONTINUATION,
             retryOriginalInput ? images : undefined,
@@ -16841,12 +18251,15 @@ export class SessionManager {
       }
       await this.recordConversationForkPoint(sessionId, entry, stop, postTurnTree);
       if (entry.historyIntegrityFailure) return;
-      const interrupted = !entry.governanceTripped && entry.interruptRequested && stop === "cancelled";
+      const interruptOwnedByWakeup = Boolean(entry.providerInitiatedTurnActive && entry.providerInitiatedTurnCancelled);
+      const turnInterruptedOrCancelled = Boolean((entry.interruptRequested && !interruptOwnedByWakeup) || entry.cancelRequested);
+      const interrupted = !entry.governanceTripped && entry.interruptRequested && !interruptOwnedByWakeup && stop === "cancelled";
       await this.finishReviewTurn(sessionId, entry.client, stop, Boolean(interrupted));
       // A provider result is the terminal turn boundary even when authentication or governance
       // installs its own independent hold. Clear only the Stop Turn fence before those branches
-      // return; their distinct gates continue to block the FIFO.
-      if (entry.interruptRequested) this.settleTurnInterruption(sessionId, entry);
+      // return; their distinct gates continue to block the FIFO. Never consume an interrupt that
+      // targeted an active provider-initiated wakeup (#4905).
+      if (entry.interruptRequested && !interruptOwnedByWakeup) this.settleTurnInterruption(sessionId, entry);
       if (entry.authenticationBlocked) {
         this.emitStatus(sessionId, "input_required", "Provider authentication is required");
         const block = this.store.readMeta(sessionId)?.providerAuthBlock;
@@ -16866,18 +18279,27 @@ export class SessionManager {
         if (!automaticTurn(queued) && this.active.get(sessionId) === entry) this.rearmLaunchHeldBackgroundContinuation(sessionId);
       }
       if (stop === "refusal" && !interrupted && !entry.governanceTripped) {
-        this.scheduleAutomaticProviderAccountSwitch(sessionId, entry);
-      } else {
-        entry.usageWindowRejection = undefined;
+        const current = this.store.readMeta(sessionId);
+        const limit = entry.usageWindowRejection ?? this.accountUsageLimit(current, Date.now());
+        const switching = this.scheduleAutomaticProviderAccountSwitch(sessionId, entry, limit);
+        if (current?.assistant && !switching && !this.holdAssistantUsage(sessionId, entry, limit)) {
+          const notDelivered = !inputMayHaveBeenDelivered && entry.client.lastPromptUndelivered?.() === true;
+          this.recordAssistantTurnFailure(sessionId, entry, notDelivered && !entry.providerCapacityFailure
+            ? "rejected" : "failed", entry.client.lastTurnError?.() ?? "The provider refused the turn.",
+          userEvent.payload.kind === "user_message" ? queued.id : undefined);
+        }
       }
+      entry.usageWindowRejection = undefined;
       if (interrupted) {
         this.emitEvent(sessionId, { kind: "turn_interrupted" });
-        this.emitStatus(sessionId, "idle");
+        this.emitStatus(sessionId, this.settledTurnStatus(sessionId, entry));
       } else if (entry.governanceTripped) {
-        this.emitStatus(sessionId, "idle");
+        this.emitStatus(sessionId, this.settledTurnStatus(sessionId, entry));
       } else if (stop === "cancelled") {
-        // Legacy cancel_session behavior is deliberately unchanged for old control planes.
-        this.emitStatus(sessionId, "stopped");
+        // Legacy cancel_session behavior is deliberately unchanged for old control planes, unless a
+        // live ACP provider-initiated wakeup is already running (never publish terminal `stopped`
+        // over an active wakeup, #4905).
+        this.emitStatus(sessionId, entry.providerInitiatedTurnActive ? this.settledTurnStatus(sessionId, entry) : "stopped");
       } else if (rejectedAnswerBlocker) {
         this.emitStatus(sessionId, "input_required", rejectedAnswerBlocker);
       } else if (rejectionHoldBlocker && this.providerRejectionHolds.has(sessionId)) {
@@ -16887,7 +18309,11 @@ export class SessionManager {
       } else {
         // The provider completed before the interrupt took effect. Do not fabricate Interrupted
         // or strand the existing FIFO: this was a normal completed turn, not a cancelled one.
-        this.emitStatus(sessionId, "idle");
+        if (!turnInterruptedOrCancelled && stop === "end_turn" && !entry.historyQuarantined &&
+            !entry.providerInitiatedTurnActive && !entry.activeTurnSupersededByProviderWakeup) {
+          entry.lastNormallyCompletedTurnId = entry.activeTurnId;
+        }
+        this.emitStatus(sessionId, this.settledTurnStatus(sessionId, entry));
       }
       if (interrupted || stop === "cancelled" || stop === "refusal") {
         durable?.failed(providerStopError(stop, entry.client), "COMMAND_CANCELLED");
@@ -16918,10 +18344,11 @@ export class SessionManager {
       // manager's perspective: there is no live promise left that can mutate this turn. Treat the
       // rejection as the cancellation acknowledgement, while a synchronous cancel() throw is
       // still rolled back by interruptTurn before reaching this path.
-      const interrupted = !entry.governanceTripped && entry.interruptRequested;
-      if (entry.interruptRequested) this.settleTurnInterruption(sessionId, entry);
+      const interruptOwnedByWakeup = Boolean(entry.providerInitiatedTurnActive && entry.providerInitiatedTurnCancelled);
+      const interrupted = !entry.governanceTripped && entry.interruptRequested && !interruptOwnedByWakeup;
+      if (entry.interruptRequested && !interruptOwnedByWakeup) this.settleTurnInterruption(sessionId, entry);
       if (entry.governanceTripped) {
-        this.emitStatus(sessionId, "idle");
+        this.emitStatus(sessionId, this.settledTurnStatus(sessionId, entry));
         durable?.completed();
         return;
       }
@@ -16932,13 +18359,18 @@ export class SessionManager {
       }
       if (interrupted) {
         this.emitEvent(sessionId, { kind: "turn_interrupted" });
-        this.emitStatus(sessionId, "idle");
+        this.emitStatus(sessionId, this.settledTurnStatus(sessionId, entry));
         durable?.failed(providerStopError("cancelled", entry.client), "COMMAND_CANCELLED");
         return;
       }
       this.emitEvent(sessionId, { kind: "error", message: `prompt failed: ${errText(err)}` }, durable);
+      if (this.store.readMeta(sessionId)?.assistant) {
+        this.recordAssistantTurnFailure(sessionId, entry, "failed", errText(err),
+          userEvent.payload.kind === "user_message" ? queued.id : undefined);
+      }
       if (entry.historyIntegrityFailure) return;
       if (continuationHoldBlocker) this.emitStatus(sessionId, "input_required", continuationHoldBlocker);
+      else if (entry.providerInitiatedTurnActive) this.emitStatus(sessionId, this.settledTurnStatus(sessionId, entry));
       else this.emitStatus(sessionId, "failed", errText(err));
       durable?.failed(`prompt failed: ${errText(err)}`);
     }
@@ -17182,6 +18614,8 @@ export class SessionManager {
 
     let providerPromise: Promise<StopReason>;
     try {
+      // Only a wakeup that starts after this command reaches the provider supersedes it (#4905).
+      entry.activeTurnSupersededByProviderWakeup = false;
       providerPromise = entry.client.invokeCommand(prepared).finally(() => this.flushTextDeltas(sessionId));
     } catch (error) {
       await this.rollbackPreparedCommandCheckpoint(sessionId, entry, checkpoint);
@@ -17212,8 +18646,10 @@ export class SessionManager {
         return;
       }
 
-      const interrupted = !entry.governanceTripped && entry.interruptRequested && stop === "cancelled";
-      if (entry.interruptRequested) this.settleTurnInterruption(sessionId, entry);
+      const interruptOwnedByWakeup = Boolean(entry.providerInitiatedTurnActive && entry.providerInitiatedTurnCancelled);
+      const turnInterruptedOrCancelled = Boolean((entry.interruptRequested && !interruptOwnedByWakeup) || entry.cancelRequested);
+      const interrupted = !entry.governanceTripped && entry.interruptRequested && !interruptOwnedByWakeup && stop === "cancelled";
+      if (entry.interruptRequested && !interruptOwnedByWakeup) this.settleTurnInterruption(sessionId, entry);
       if (entry.authenticationBlocked) {
         this.emitStatus(sessionId, "input_required", "Provider authentication is required");
         const block = this.store.readMeta(sessionId)?.providerAuthBlock;
@@ -17232,13 +18668,17 @@ export class SessionManager {
 
       if (interrupted) {
         this.emitEvent(sessionId, { kind: "turn_interrupted" });
-        this.emitStatus(sessionId, "idle");
+        this.emitStatus(sessionId, this.settledTurnStatus(sessionId, entry));
       } else if (entry.governanceTripped) {
-        this.emitStatus(sessionId, "idle");
+        this.emitStatus(sessionId, this.settledTurnStatus(sessionId, entry));
       } else if (stop === "cancelled") {
-        this.emitStatus(sessionId, "stopped");
+        this.emitStatus(sessionId, entry.providerInitiatedTurnActive ? this.settledTurnStatus(sessionId, entry) : "stopped");
       } else {
-        this.emitStatus(sessionId, "idle");
+        if (!turnInterruptedOrCancelled && stop === "end_turn" && !entry.historyQuarantined &&
+            !entry.providerInitiatedTurnActive && !entry.activeTurnSupersededByProviderWakeup) {
+          entry.lastNormallyCompletedTurnId = entry.activeTurnId;
+        }
+        this.emitStatus(sessionId, this.settledTurnStatus(sessionId, entry));
       }
       if (interrupted || stop === "cancelled" || stop === "refusal") {
         lifecycle.failed(providerStopError(stop, entry.client), "COMMAND_CANCELLED");
@@ -17251,13 +18691,14 @@ export class SessionManager {
         lifecycle.uncertain("session stopped while provider command execution was in progress");
         return;
       }
-      const interrupted = !entry.governanceTripped && entry.interruptRequested;
-      if (entry.interruptRequested) this.settleTurnInterruption(sessionId, entry);
+      const interruptOwnedByWakeup = Boolean(entry.providerInitiatedTurnActive && entry.providerInitiatedTurnCancelled);
+      const interrupted = !entry.governanceTripped && entry.interruptRequested && !interruptOwnedByWakeup;
+      if (entry.interruptRequested && !interruptOwnedByWakeup) this.settleTurnInterruption(sessionId, entry);
       // Governance cancellation commonly rejects the provider promise. Match ordinary prompt
       // semantics: the policy turn is parked successfully at idle, not reported as a transport
       // failure whose retry could duplicate already-observed provider work.
       if (entry.governanceTripped) {
-        this.emitStatus(sessionId, "idle");
+        this.emitStatus(sessionId, this.settledTurnStatus(sessionId, entry));
         lifecycle.completed();
         return;
       }
@@ -17268,12 +18709,13 @@ export class SessionManager {
       }
       if (interrupted) {
         this.emitEvent(sessionId, { kind: "turn_interrupted" });
-        this.emitStatus(sessionId, "idle");
+        this.emitStatus(sessionId, this.settledTurnStatus(sessionId, entry));
         lifecycle.failed(providerStopError("cancelled", entry.client), "COMMAND_CANCELLED");
         return;
       }
       this.emitEvent(sessionId, { kind: "error", message: `session command failed: ${errText(error)}` });
-      this.emitStatus(sessionId, "failed", errText(error));
+      if (entry.providerInitiatedTurnActive) this.emitStatus(sessionId, this.settledTurnStatus(sessionId, entry));
+      else this.emitStatus(sessionId, "failed", errText(error));
       lifecycle.uncertain(`provider command delivery or completion is uncertain: ${errText(error)}`);
     }
   }
@@ -17426,6 +18868,8 @@ export class SessionManager {
     // driver's own reference holds the HOME, or when the fork gives up before that.
     const forkPreparationHome = this.launchPreparationProviderHome();
     let forkConstructionStarted = false;
+    // An ACP profile refused before spawning (#4779): no process ever used the provider HOME.
+    let forkRefusedBeforeSpawn = false;
     // The Claude target fork's reference: settled on the fork probe's own tree proof once
     // forkSession returns or throws; released unproven only if forkSession was never called.
     let claudeForkHome: ProviderHomeReference | null = null;
@@ -17542,7 +18986,9 @@ export class SessionManager {
           isCurrent: forkIsCurrent,
           providerHome: forkPreparationHome,
         });
+        this.rememberAcpCompatibility(source, launchPreparation);
         if (!forkIsCurrent()) throw new Error("conversation fork preparation was canceled");
+        if (launchPreparation?.launchRefusal) throw new Error(launchPreparation.launchRefusal);
         if (sameSlashCommandCatalog(priorSessionSlashCommands, source.sessionSlashCommands)) {
           source.sessionSlashCommands = priorSessionSlashCommands;
         }
@@ -17600,10 +19046,13 @@ export class SessionManager {
           source.driver,
           {
             reviewWriterCgroup: this.reviewWriters.group(reviewWriter),
+            processOwnership: source.context.kind === "native" ? this.providerProcesses?.owner(source.sessionId) : undefined,
             command: source.command,
             args: launchPreparation?.codexLaunchArgs ?? source.args,
             cwd: source.worktreePath,
             env: source.env,
+            ...(launchPreparation?.scrubInheritedEnv?.length ? { scrubInheritedEnv: launchPreparation.scrubInheritedEnv } : {}),
+            ...effectiveAcpCompatibility(launchPreparation?.acpCompatibility, isolation),
             config: source.config,
             context: source.context,
             capabilities: source.capabilities,
@@ -17741,6 +19190,7 @@ export class SessionManager {
           source.driver,
           {
             reviewWriterCgroup: this.reviewWriters.group(reviewWriter),
+            processOwnership: forkMeta.context.kind === "native" ? this.providerProcesses?.owner(forkMeta.sessionId) : undefined,
             command: source.command,
             args: source.args,
             cwd: worktree.path,
@@ -17857,6 +19307,12 @@ export class SessionManager {
         locationHistory: undefined,
         keptWorktreePaths: undefined,
         keptWorktreesTracked: true,
+        // A Location switch is approved for the session its person approved it for (#4138). The fork
+        // starts where the source is and never carries out, resumes or shows the source's switch: a
+        // move of its own needs its own approval.
+        pendingLocationSwitch: undefined,
+        pendingLocationContinuation: undefined,
+        locationSwitchFailure: undefined,
         agentSessionId: forkedThreadId,
         status: "idle",
         tokensIn: 0,
@@ -17875,6 +19331,7 @@ export class SessionManager {
         stoppedBackgroundTaskIds: undefined,
         preview: null,
         pendingApproval: null,
+        runnerRestartRecoveryRequestId: undefined,
         providerCredentialScopeId: undefined,
         providerCredentialIdentityId: undefined,
         providerCredentialIdentityEvidence: undefined,
@@ -17956,6 +19413,7 @@ export class SessionManager {
         ...(retainedPrompt ? { retainedPrompt } : {}),
       };
     } catch (err) {
+      if (err instanceof AcpLaunchRefusedError) forkRefusedBeforeSpawn = true;
       if (forkedThreadId && client?.archiveSession) {
         try {
           await client.archiveSession(forkedThreadId);
@@ -18000,11 +19458,22 @@ export class SessionManager {
         }
         try {
           cleanup.checkpointGenerationDisposable = true;
-          this.cleanupJournal.add(cleanup);
+          await this.journalLaunchRollback(cleanup);
         } catch (cleanupErr) {
           this.log(`failed to journal orphaned worktree cleanup for ${targetSessionId}: ${errText(cleanupErr)}`);
         }
-        await this.reapWorktree(cleanup, true);
+        // A keep is told to the fork's source: the fork's own row goes once this is over.
+        this.failingForks.set(targetSessionId, sourceSessionId);
+        try {
+          await this.reapWorktree(cleanup, true);
+          // A rollback that kept the worktree left the fork's ports and processes to the fork's row, which
+          // goes next, with nothing after it to give them back (#4209). They are the fork's, so they go now.
+          if (!cleanup.worktreeRemovedAt && !this.cleanupJournal.list().includes(cleanup)) {
+            await this.releaseFailedForkWorktree(targetSessionId, cleanup);
+          }
+        } finally {
+          this.failingForks.delete(targetSessionId);
+        }
       }
       if (this.store.has(targetSessionId)) this.store.remove(targetSessionId);
       this.forgetCapacityInventorySession(targetSessionId);
@@ -18021,7 +19490,7 @@ export class SessionManager {
       } else if (forkHome) {
         const unused = forkHome;
         forkHome = null;
-        if (forkConstructionStarted) await this.retainProviderHomeReference(unused);
+        if (forkConstructionStarted && !forkRefusedBeforeSpawn) await this.retainProviderHomeReference(unused);
         else await this.releaseProviderHomeReference(unused);
       }
       if (claudeForkHome) {
@@ -18074,8 +19543,10 @@ export class SessionManager {
     // not own the runner queue drain. Do not leave a pre-launch fence that would discard the next
     // explicit prompt after that unsolicited turn is gone.
     entry.cancelRequested = entry.running;
+    if (entry.providerInitiatedTurnActive) entry.providerInitiatedTurnCancelled = true;
     // Someone stopped this turn on purpose; its worktree switch must not restart the work (#3810).
     entry.worktreeRebindContinuation = undefined;
+    entry.lastNormallyCompletedTurnId = undefined;
     entry.client.cancel();
   }
 
@@ -18096,13 +19567,18 @@ export class SessionManager {
     // coordinates preserve the pre-marker v71 behavior for rolling control-plane upgrades.
     if (turnId !== undefined && currentTurnId !== turnId) return "stale_turn";
     this.cancelApprovalTelemetry(sessionId);
+    const priorProviderCancelled = entry.providerInitiatedTurnCancelled;
     entry.interruptRequested = true;
+    this.runningCampaignCommands.get(sessionId)?.abort();
+    if (providerTurnId !== undefined) entry.providerInitiatedTurnCancelled = true;
     entry.worktreeRebindContinuation = undefined;
+    entry.lastNormallyCompletedTurnId = undefined;
     this.setInterruptQueueHold(sessionId, entry, true);
     try {
       entry.client.cancel();
     } catch {
       entry.interruptRequested = false;
+      entry.providerInitiatedTurnCancelled = priorProviderCancelled;
       this.setInterruptQueueHold(sessionId, entry, false);
       return "cancel_failed";
     }
@@ -18563,6 +20039,7 @@ export class SessionManager {
           prompt.campaignContinuation,
           false,
           prompt.providerRecovery,
+          prompt.promptOrigin,
         );
       }
     });
@@ -18594,6 +20071,9 @@ export class SessionManager {
       // Install every cleanup record before discarding the live entry or the only durable row. If
       // either journal write fails, a retry still has the complete session state to converge from.
       const worktreeCleanups: WorktreeCleanupRecord[] = [];
+      // A worktree from a Location the session left is torn down within that Location's boundary, never
+      // the current one's: its teardown is the other repository's code (#4209).
+      const cleanupLocations = new Map<WorktreeCleanupRecord, SessionMeta>();
       if (meta) {
         const teardownIdentityErrors = new Map<string, string>();
         for (const worktree of this.attributedWorktrees(meta).filter((item) => item.source !== "attached")) {
@@ -18657,12 +20137,14 @@ export class SessionManager {
             const rollback = this.pendingRollbackFor(leftMeta, worktree);
             if (rollback) {
               worktreeCleanups.push(rollback);
+              cleanupLocations.set(rollback, leftMeta);
               continue;
             }
             const cleanup = this.keepIfKept(cleanupMeta, worktree, this.cleanupRecordForWorktree(leftMeta, worktree, "session_delete", "force"));
             if (checkpointOwnerHash) cleanup.checkpointOwnerHash = checkpointOwnerHash;
             this.cleanupJournal.add(cleanup);
             worktreeCleanups.push(cleanup);
+            cleanupLocations.set(cleanup, leftMeta);
           }
         }
       }
@@ -18689,6 +20171,7 @@ export class SessionManager {
       if (!closing && !rebinding && !accountSwitching) this.releaseAdmissionIfInactive(sessionId);
       this.clearSteeringState(sessionId, "session was deleted before steering settled");
       this.worktreeSelectionRevisions.delete(sessionId);
+      this.worktreeSelectionIntentRevisions.delete(sessionId);
       this.publishedWorktreeSwitches.delete(sessionId);
       if (entry) {
         this.deleteActiveSession(sessionId, entry, false);
@@ -18743,6 +20226,7 @@ export class SessionManager {
       // provider retirement settles. Remove the row only after its exact client has retired so
       // a failed attempt remains retryable with complete cleanup provenance.
       this.store.remove(sessionId);
+      this.deliveredHandoffs.delete(sessionId);
       this.forgetCapacityInventorySession(sessionId);
       if (meta?.providerAuthBlock) this.surfaceProviderAuthentication(meta.providerAuthBlock.credentialScopeId);
       // A replacement provider is published in `active` before initialization settles. Deletion
@@ -18792,7 +20276,7 @@ export class SessionManager {
       // A worktree operation already under way, such as a request's rollback, may still keep one of
       // these worktrees. It finishes first, and its keep reaches the records above (#4209).
       await this.settleWorktreeOperations(sessionId);
-      for (const cleanup of worktreeCleanups) await this.reapWorktree(cleanup, false, meta ?? undefined);
+      for (const cleanup of worktreeCleanups) await this.reapWorktree(cleanup, false, cleanupLocations.get(cleanup) ?? meta ?? undefined);
       if (meta) {
         await removeRequestedWorktreeBoundary(meta.repoPath, sessionId, {
           context: meta.context,
@@ -18834,12 +20318,82 @@ export class SessionManager {
     }
   }
 
-  private async reapWorktree(
+  /** Reap one cleanup record, one attempt at a time (#4209). A startup replay, the retry sweep, a
+   * deletion and a new request can each reach the same record, and nothing else serializes a deleted
+   * session's records. Two at once would each see teardown under way: the second marks it uncertain,
+   * skips it, and removes the worktree while the first's teardown, which is repository code, still
+   * runs in it. A later reap waits for the one in flight, then goes on only if the record is still on
+   * record, since the first may have finished it. */
+  private reapWorktree(
+    record: WorktreeCleanupRecord,
+    cleanupCurrentGeneration = false,
+    isolationMeta?: SessionMeta,
+  ): Promise<void> {
+    const key = `${record.sessionId}\0${record.worktreeId ?? "legacy"}`;
+    const prior = this.worktreeReapsInFlight.get(key);
+    const reap: Promise<void> = (prior ?? Promise.resolve()).catch(() => undefined).then(() => {
+      // Only a record still on record is reaped: this one itself, or the same record read again from
+      // the journal (its key, trigger, path and creation time). One a reap already finished, or one
+      // another record replaced under that key, speaks for nothing now (#4209).
+      if (!this.recordStillOnRecord(record)) return;
+      return this.reapWorktreeOnce(record, cleanupCurrentGeneration, isolationMeta);
+    }).finally(() => {
+      if (this.worktreeReapsInFlight.get(key) === reap) this.worktreeReapsInFlight.delete(key);
+    });
+    this.worktreeReapsInFlight.set(key, reap);
+    return reap;
+  }
+
+  private recordStillOnRecord(record: WorktreeCleanupRecord): boolean {
+    return this.cleanupJournal.list().some((other) => sameCleanupRecord(other, record));
+  }
+
+  private async reapWorktreeOnce(
     record: WorktreeCleanupRecord,
     cleanupCurrentGeneration = false,
     isolationMeta?: SessionMeta,
   ): Promise<void> {
     cleanupCurrentGeneration ||= record.checkpointGenerationDisposable === true;
+    // A boundary is only ever the record's own repository's (#4209). One from another Location is
+    // dropped, and teardown then takes its boundary from the record's durable execution identity.
+    if (isolationMeta && (isolationMeta.repoPath !== record.repoPath ||
+        agentContextKey(isolationMeta.context) !== agentContextKey(record.context))) isolationMeta = undefined;
+    // A deletion's record for a worktree a rollback still names gives way to that rollback, wherever
+    // each was written (#4209): the rollback's proof and snapshot say whether anyone changed it, and the
+    // deletion's forced removal would not ask. The rollback stops what ran there and gives back its ports.
+    if (record.trigger === "session_delete" && !record.worktreeRemovedAt) {
+      const rollback = this.rollbackBeside(record);
+      if (rollback) {
+        // A rollback that replaced this record under the same key leaves it off record, so it never gets
+        // here. One under another id, as a row stored under a branch id beside the path id a rollback
+        // uses, leaves this record what its own id holds: what runs under its marker, and its port block.
+        // A record with no id is an older runner's, for the row whose block is the session's "legacy" one.
+        // Its block goes only once what may use those ports has stopped: so its marker's processes are
+        // stopped here even when the rollback carries the same marker, rather than left for the rollback.
+        // A session still on this runner (startup replays every record) may have a row that still carries
+        // that marker or uses that id: those processes and that block stay that row's.
+        this.log(`worktree cleanup for ${boundedSessionIdForLog(record.sessionId)} left to the rollback still on record for it`);
+        const ownId = record.worktreeId ?? "legacy";
+        const { idInUse, markerInUse } = this.recordHoldingsInUse(record, ownId);
+        const ownBlock = ownId !== (rollback.worktreeId ?? "legacy") && !idInUse && !markerInUse;
+        if (record.processMarker && !markerInUse && (ownBlock || record.processMarker !== rollback.processMarker) &&
+            !await this.terminateRollbackProcesses(record.processMarker)) {
+          this.log(`worktree cleanup for ${boundedSessionIdForLog(record.sessionId)} needs retry: its processes could not be stopped`);
+          return;
+        }
+        // A newer record that took this one's key while its processes stopped holds that block now.
+        if (!this.recordStillOnRecord(record)) return;
+        if (ownBlock) {
+          try {
+            this.worktreePortAllocator.release(this.worktreePortOwner(record.sessionId, ownId));
+          } catch (error) {
+            this.log(`worktree cleanup for ${boundedSessionIdForLog(record.sessionId)} kept its port block: ${errText(error)}`);
+          }
+        }
+        if (this.removeWorktreeCleanupRecord(record)) await this.reapWorktree(rollback, false, isolationMeta);
+        return;
+      }
+    }
     const auxiliaryRollback = this.isAuxiliaryRollback(record);
     if (auxiliaryRollback && this.rollbackAttemptIsLive(record)) return;
     if (auxiliaryRollback && this.creationRollbackTargetInUse(record)) {
@@ -18921,9 +20475,21 @@ export class SessionManager {
         checkpointRefsCleaned = false;
       }
     }
+    // A launch's own rollback proves what is there against what the launch left, first attempt or a
+    // retry after a restart, before it removes anything (#4209).
+    const launchRollback = this.isLaunchRollback(record);
+    if (!worktreeRemoved && launchRollback && await this.settleLaunchRollbackTarget(record)) return;
     if (!worktreeRemoved) {
+      // Everything awaited since the reap began gave other work time to replace this record under its
+      // key, with one that keeps the worktree, say. Only a record still on record removes anything, and
+      // only it writes its outcome back, since the journal holds one record per key (#4209).
+      if (!this.recordStillOnRecord(record)) return;
       const removal = await this.removeRecordedWorktree(record, isolationMeta);
       worktreeRemoved = removal.removed;
+      if (!this.recordStillOnRecord(record)) {
+        this.log(`worktree cleanup for ${boundedSessionIdForLog(record.sessionId)} left its outcome to the record that replaced it`);
+        return;
+      }
       if (worktreeRemoved) {
         record.worktreeRemovedAt = Date.now();
         this.cleanupJournal.add(record);
@@ -18935,6 +20501,11 @@ export class SessionManager {
     }
     if (auxiliaryRollback && !worktreeRemoved) {
       if (await this.settleRollbackTarget(record)) return;
+      this.noteRollbackFailure(record);
+    }
+    if (launchRollback && !worktreeRemoved) {
+      // What stopped the removal may be a change that appeared during it, answered now with a keep.
+      if (await this.settleLaunchRollbackTarget(record)) return;
       this.noteRollbackFailure(record);
     }
     // Keep cleanup diagnostics bounded and free of repository paths, ref values, and provider
@@ -18993,6 +20564,12 @@ export class SessionManager {
   /** Throws unless what is at a rollback's path may still be force-removed. A throw ends this attempt
    * at removal, and the rollback's next look at the worktree decides what happens to it. */
   private async assertRollbackUntouched(record: WorktreeCleanupRecord): Promise<void> {
+    if (this.isLaunchRollback(record)) {
+      if (await worktreePathAbsent(record.worktreePath, this.rollbackGitOptions(record))) return;
+      const work = await worktreeRollbackWork(record.worktreePath, record.rollbackSnapshot, this.rollbackGitOptions(record));
+      if (work.state !== "unchanged") throw new Error("the worktree changed while this rollback was retiring it");
+      return;
+    }
     if (!this.isAuxiliaryRollback(record)) return;
     const state = await this.rollbackTargetState(record);
     if (state !== "proved" && state !== "absent" && state !== "unpopulated") {
@@ -19049,6 +20626,19 @@ export class SessionManager {
     return true;
   }
 
+  /** Whether a row of the record's session, if that session is still on this runner, still uses the
+   * worktree id `id` (and so its port block) or carries the record's process marker. Those stay that
+   * row's: a record never stops its processes or gives back its block. */
+  private recordHoldingsInUse(record: WorktreeCleanupRecord, id: string | undefined): { idInUse: boolean; markerInUse: boolean } {
+    const meta = this.store.readMeta(record.sessionId);
+    if (!meta) return { idInUse: false, markerInUse: false };
+    const rows = [...this.attributedWorktrees(meta), ...(meta.locationHistory ?? []).flatMap((left) => left.worktrees)];
+    return {
+      idInUse: rows.some((item) => item.id === id),
+      markerInUse: Object.values(meta.worktreeProcessMarkers ?? {}).includes(record.processMarker ?? ""),
+    };
+  }
+
   /** Whether every process carrying a rollback's marker has ended. */
   private terminateRollbackProcesses(marker: string): Promise<boolean> {
     return terminatePosixProcessesByMarker(marker).catch(() => false);
@@ -19059,10 +20649,7 @@ export class SessionManager {
    * runs here, since that is repository code in a tree that is not (or no longer only) the attempt's.
    * Its ports go only once those processes have, and only if no row uses its id. */
   private async endRollbackUnremoved(record: WorktreeCleanupRecord): Promise<boolean> {
-    const meta = this.store.readMeta(record.sessionId);
-    const rows = meta ? [...this.attributedWorktrees(meta), ...(meta.locationHistory ?? []).flatMap((left) => left.worktrees)] : [];
-    const idInUse = rows.some((item) => item.id === record.worktreeId);
-    const markerInUse = !!meta && Object.values(meta.worktreeProcessMarkers ?? {}).includes(record.processMarker ?? "");
+    const { idInUse, markerInUse } = this.recordHoldingsInUse(record, record.worktreeId);
     if (record.processMarker && !markerInUse && !await this.terminateRollbackProcesses(record.processMarker)) {
       this.log(`worktree rollback for ${boundedSessionIdForLog(record.sessionId)} needs retry: its setup processes could not be stopped`);
       this.noteRollbackFailure(record);
@@ -19081,6 +20668,27 @@ export class SessionManager {
     }
     this.removeWorktreeCleanupRecord(record, true);
     return true;
+  }
+
+  /** A failed fork's rollback that kept its worktree ended while the fork's row still named it, so it left
+   * what that row held there: the processes setup started and the port block. The row goes next, and
+   * nothing would ever give them back, so they go here (#4209). Processes that will not stop keep the
+   * block, rather than let its ports go to something that would collide with them. */
+  private async releaseFailedForkWorktree(sessionId: string, record: WorktreeCleanupRecord): Promise<void> {
+    const id = record.worktreeId ?? "legacy";
+    const markers = new Set([record.processMarker, this.store.readMeta(sessionId)?.worktreeProcessMarkers?.[id]]
+      .filter((marker): marker is string => !!marker));
+    for (const marker of markers) {
+      if (!await this.terminateRollbackProcesses(marker)) {
+        this.log(`failed fork ${boundedSessionIdForLog(sessionId)} kept its worktree's port block: its processes did not stop`);
+        return;
+      }
+    }
+    try {
+      this.worktreePortAllocator.release(this.worktreePortOwner(sessionId, id));
+    } catch (error) {
+      this.log(`failed fork ${boundedSessionIdForLog(sessionId)} kept its worktree's port block: ${errText(error)}`);
+    }
   }
 
   /** Remember that the runner kept the worktree at `path` for whatever someone may have in it, so that
@@ -19115,33 +20723,75 @@ export class SessionManager {
    * worktree's id and under the id of any row still naming that path. A row stored before ids came
    * from the whole path has another id, a hash of its branch alone; that id's port block goes too,
    * since no record will ever give it back once the new row replaces that one. An id another row
-   * still uses, at another path, keeps everything. */
-  private forgetWorktreeRecordsAt(sessionId: string, path: string, worktreeId: string): void {
-    const latest = this.store.readMeta(sessionId);
-    if (!latest) return;
-    const rows = [...this.attributedWorktrees(latest), ...(latest.locationHistory ?? []).flatMap((left) => left.worktrees)];
-    const here = (row: SessionWorktreeView) => sameWorktreePath(latest.context, row.path, path);
+   * still uses, at another path, keeps everything.
+   *
+   * What that earlier worktree started can outlive its directory, a service listening on its ports
+   * say. Those processes are stopped by their marker first, and only then is the block given back, so
+   * the next allocation cannot hand those ports to a worktree whose services would collide with them.
+   * The request already refused itself, before Git made anything, while they would not stop. */
+  private async forgetWorktreeRecordsAt(sessionId: string, path: string, worktreeId: string): Promise<void> {
+    const found = this.store.readMeta(sessionId);
+    if (!found) return;
+    const rows = [...this.attributedWorktrees(found), ...(found.locationHistory ?? []).flatMap((left) => left.worktrees)];
+    const here = (row: SessionWorktreeView) => sameWorktreePath(found.context, row.path, path);
     const staleIds = [...new Set(rows.filter((row) => here(row) && row.id !== worktreeId).map((row) => row.id))]
       .filter((id) => !rows.some((row) => row.id === id && !here(row)));
     const ids = [worktreeId, ...staleIds];
+    // The request stopped these before Git made anything (`stopEarlierWorktreeProcessesAt`), so one that
+    // will not stop now started since. Its marker stays: under this worktree's own id the new row takes
+    // it on, and a stale id keeps its block rather than hand those ports to the new worktree.
+    const stillRunning = new Set<string>();
+    for (const id of ids) {
+      const marker = found.worktreeProcessMarkers?.[id];
+      if (marker && !await this.terminateRollbackProcesses(marker)) {
+        stillRunning.add(id);
+        this.log(`session ${boundedSessionIdForLog(sessionId)} kept an earlier worktree's port block: its processes did not stop`);
+      }
+    }
     for (const id of staleIds) {
+      if (stillRunning.has(id)) continue;
       try {
         this.worktreePortAllocator.release(this.worktreePortOwner(sessionId, id));
       } catch (error) {
         this.log(`session ${boundedSessionIdForLog(sessionId)} kept an earlier worktree's port block: ${errText(error)}`);
       }
     }
-    if (!ids.some((id) => latest.worktreeHooks?.[id] || latest.worktreeProcessMarkers?.[id])) return;
+    const latest = this.store.readMeta(sessionId);
+    if (!latest || !ids.some((id) => latest.worktreeHooks?.[id] || latest.worktreeProcessMarkers?.[id])) return;
     const worktreeHooks = { ...latest.worktreeHooks };
     const worktreeProcessMarkers = { ...latest.worktreeProcessMarkers };
     for (const id of ids) {
       delete worktreeHooks[id];
-      delete worktreeProcessMarkers[id];
+      if (!stillRunning.has(id)) delete worktreeProcessMarkers[id];
     }
     this.store.patchMeta(sessionId, {
       worktreeHooks: Object.keys(worktreeHooks).length ? worktreeHooks : undefined,
       worktreeProcessMarkers: Object.keys(worktreeProcessMarkers).length ? worktreeProcessMarkers : undefined,
     });
+  }
+
+  /** Before Git makes a worktree at `path`, where none is, stop what an earlier worktree there started,
+   * by the markers of every row of this session naming the path (#4209). One that will not stop refuses
+   * the request while nothing has changed: no reservation, so no rollback can take that worktree's row,
+   * marker or port block, and the next request, or deleting the session, tries again. A path with a
+   * directory is not made again, so it is left to what finds it. Marker termination is native POSIX. */
+  private async stopEarlierWorktreeProcessesAt(sessionId: string, context: AgentContext, path: string): Promise<void> {
+    if (context.kind !== "native" || existsSync(path)) return;
+    const meta = this.store.readMeta(sessionId);
+    if (!meta) return;
+    const rows = [...this.attributedWorktrees(meta), ...(meta.locationHistory ?? []).flatMap((left) => left.worktrees)];
+    const here = (row: SessionWorktreeView) => sameWorktreePath(meta.context, row.path, path);
+    // An id a row at another path still uses, as two Locations' rows an earlier runner gave the same
+    // branch id do, marks that worktree's processes too, so it is not this path's to stop.
+    const ids = [...new Set([worktreeIdForPath(path), ...rows.filter(here).map((row) => row.id)])]
+      .filter((id) => !rows.some((row) => row.id === id && !here(row)));
+    for (const id of ids) {
+      const marker = meta.worktreeProcessMarkers?.[id];
+      if (marker && !await this.terminateRollbackProcesses(marker)) {
+        throw new Error(`processes an earlier worktree at ${path} started are still running and could not be stopped, so its ` +
+          "port block cannot go to a new worktree yet. Nothing was changed. Stop what is still running from that worktree, then ask again");
+      }
+    }
   }
 
   private worktreeKept(meta: SessionMeta, path: string): boolean {
@@ -19176,7 +20826,7 @@ export class SessionManager {
   private async keepRollbackWorktree(
     record: WorktreeCleanupRecord,
     reason: string,
-    { unregistered = false }: { unregistered?: boolean } = {},
+    { unregistered = false, launch = false }: { unregistered?: boolean; launch?: boolean } = {},
   ): Promise<boolean> {
     this.forgetEarlierRowsAt(record);
     const latest = this.store.readMeta(record.sessionId);
@@ -19189,13 +20839,30 @@ export class SessionManager {
       if (updated) this.send({ type: "session_runtime_updated", snapshot: this.snapshot(updated) });
     }
     this.markWorktreeKept(record.sessionId, record.worktreePath);
-    if (this.store.has(record.sessionId)) {
-      this.emitEvent(record.sessionId, { kind: "error", message: unregistered
+    // Said as it happened (#4209): a keep found during a removal comes after its teardown ran there, and a
+    // failed fork's row goes once this ends, so the fork's source is the one told, and no next launch is.
+    const failedForkSource = this.failingForks.get(record.sessionId);
+    const torn = record.teardown?.startedAt !== undefined;
+    const runnerDid = torn
+      ? "Its teardown had already run there when the change was found, but nothing in it was removed."
+      : "Nothing in it was changed.";
+    const asItIs = torn ? ", without setup running again, so what its teardown undid stays undone," : " as it stands, without setup,";
+    const notify = failedForkSource ?? record.sessionId;
+    if (this.store.has(notify)) {
+      this.emitEvent(notify, { kind: "error", message: unregistered
         ? `Kept the directory at ${record.worktreePath} rather than removing it, because ${reason}, so nothing proves what is in it ` +
-          "is only what the runner left. Nothing in it was changed. Asking for that worktree again is refused until the directory is " +
+          `is only what the runner left. ${runnerDid} Asking for that worktree again is refused until the directory is ` +
           "gone: move anything you want to keep out of it, then delete it. Deleting this session leaves it in place."
-        : `Kept the worktree at ${record.worktreePath} rather than removing it, because ${reason}. Nothing in it was changed. Asking ` +
-          "for that worktree again continues there as an existing worktree, without setup, and deleting this session leaves it in " +
+        : failedForkSource
+        ? `Kept the worktree at ${record.worktreePath}, which a fork of this session that failed made, rather than removing it, ` +
+          `because ${reason}. ${runnerDid} The fork is gone, so nothing uses that worktree now. Delete the directory if nothing ` +
+          "needs it."
+        : launch
+        ? `Kept the worktree at ${record.worktreePath}, which a launch that did not finish made, rather than removing it, because ` +
+          `${reason}. ${runnerDid} This session's next launch continues there${asItIs} and ` +
+          "deleting this session leaves it in place. Delete the directory if nothing needs it."
+        : `Kept the worktree at ${record.worktreePath} rather than removing it, because ${reason}. ${runnerDid} Asking ` +
+          `for that worktree again continues there as an existing worktree${torn ? ", without setup running again, so what its teardown undid stays undone," : ", without setup,"} and deleting this session leaves it in ` +
           "place. Delete the directory if nothing needs it." });
     }
     record.rollbackKeptAt = Date.now();
@@ -19491,7 +21158,8 @@ export class SessionManager {
       let forgeState: "merged" | "unmerged" | "unavailable" = "unavailable";
       let successorState: Awaited<ReturnType<SessionManager["refreshDeferredSuccessorHead"]>> = "not_needed";
       let containmentState: Awaited<ReturnType<SessionManager["refreshDeferredContainment"]>> = "not_needed";
-      if (!record.worktreeRemovedAt) {
+      let patchDeliveryUnavailable = false;
+      if (!record.worktreeRemovedAt && !record.ownerConfirmation) {
         forgeState = await this.refreshDeferredMergedHead(record);
         if (worktreeFenced()) return logFenced();
         if (forgeState === "merged") {
@@ -19512,6 +21180,13 @@ export class SessionManager {
         }
         containmentState = await this.refreshDeferredContainment(record);
         if (worktreeFenced()) return logFenced();
+        if (record.campaignDeliveredPullRequests?.length && !record.containingMergedHead) {
+          patchDeliveryUnavailable = await this.proveCleanupPatchDelivery(record, meta, worktree) === "unavailable";
+          if (worktreeFenced()) return logFenced();
+          if (record.patchDelivery || patchDeliveryUnavailable) {
+            this.cleanupJournal.add(record);
+          }
+        }
       }
 
       const cleanupLeaseOwner = `${this.lockOwner}:cleanup-replay:${randomUUID()}`;
@@ -19533,6 +21208,16 @@ export class SessionManager {
             this.store.readMeta(record.sessionId) ?? meta,
           );
           if (!removal.removed) {
+            if (record.trigger === "archive_retirement" && patchDeliveryUnavailable &&
+                (removal.reason === "no_upstream" || removal.reason === "unpushed" || removal.reason === "not_delivered")) {
+              if ((record.patchUnavailableAttempts ?? 0) < 3) return;
+              if (this.removeWorktreeCleanupRecord(record, true)) {
+                this.send({ type: "session_worktree_retirement_refused", sessionId: record.sessionId,
+                  worktreeId: record.worktreeId ?? "", path: record.worktreePath,
+                  reason: "patch delivery proof remained unavailable after three attempts; the worktree was retained" });
+              }
+              return;
+            }
             if (record.trigger === "archive_retirement" && forgeState === "unavailable" &&
                 (removal.reason === "no_upstream" || removal.reason === "not_delivered")) return;
             if (record.trigger === "archive_retirement" && successorState === "unavailable" &&
@@ -19584,10 +21269,17 @@ export class SessionManager {
     else await this.runWorktreeOperation(record.sessionId, reap);
   }
 
+  /** Take `record` off record. The journal holds one record per key, so the one there now may be a newer
+   * record that replaced this one while it was being reaped: that one is left alone, with its retained
+   * refs and retry timers, and this one is already off record (#4209). */
   private removeWorktreeCleanupRecord(
-    record: Pick<WorktreeCleanupRecord, "sessionId" | "worktreeId" | "cleanupId">,
+    record: WorktreeCleanupRecord,
     removeUnarmedRetainedRefs = false,
   ): boolean {
+    const key = `${record.sessionId}\0${record.worktreeId ?? "legacy"}`;
+    const current = this.cleanupJournal.list()
+      .find((other) => `${other.sessionId}\0${other.worktreeId ?? "legacy"}` === key);
+    if (current && !sameCleanupRecord(current, record)) return true;
     try {
       if (removeUnarmedRetainedRefs) {
         this.cleanupJournal.removeUnarmedRetainedRefs(record.sessionId, record.worktreeId, record.cleanupId);
@@ -19729,8 +21421,9 @@ export class SessionManager {
     const entry = this.active.get(sessionId);
     const pending = resolvedByParentSessionId ? pendingRequests(this.store.readMeta(sessionId)?.pendingApproval)
       .find((request) => request.requestId === requestId) : undefined;
-    if (pending?.context?.operation && pending.context.toolName &&
-        !campaignOperationEvidenceCurrent(pending.context.toolName, pending.context.operation)) {
+    if ((resolvedByParentSessionId && !pending && entry?.client.requiresCurrentDelegatedPermission) ||
+        (pending?.context?.operation && pending.context.toolName &&
+          !campaignOperationEvidenceCurrent(pending.context.toolName, pending.context.operation))) {
       optionId = null;
       this.log(JSON.stringify({ event: "campaign_operation_evidence_stale", sessionId, requestId }));
     }
@@ -20029,8 +21722,15 @@ export class SessionManager {
     this.providerRejectionHolds.set(sessionId, rejection);
     this.log(JSON.stringify({ event: "provider_rejection_hold", sessionId, queued: entry.queue.length }));
     const blocker = this.providerRejectionBlocker(sessionId, rejection);
+    const previousErrorId = entry.assistantTurnErrorId;
     // An error row stays visible in the transcript, where an Agent Log line would be hidden.
-    this.emitEvent(sessionId, { kind: "error", message: blocker });
+    const error = this.emitEvent(sessionId, { kind: "error", message: blocker });
+    if (error?.payload.kind === "error" && error.payload.assistantThreadErrorId) {
+      this.assistantRejectionErrorIds.set(sessionId, error.payload.assistantThreadErrorId);
+      // The hold is distinct from the individual provider rejection.
+      entry.assistantTurnErrorId = previousErrorId;
+      this.publishAssistantThreadHealth(sessionId);
+    }
     this.emitQueue(sessionId);
     return blocker;
   }
@@ -20126,10 +21826,24 @@ export class SessionManager {
   }
 
   /** Persist the agent-native resumable id once it's known (claude immediately, codex after turn 1). */
+  /** A fresh ACP conversation's facts (where it was created, and the handoff it still needs) are
+   * written in the same patch as its id, whichever caller captures it first: they must never be
+   * observed beside another conversation's id, after a crash or a concurrent worktree selection. */
   private captureAgentSessionId(sessionId: string, client: Driver): void {
     const aid = client.agentSessionId();
-    if (aid && this.store.readMeta(sessionId)?.agentSessionId !== aid) {
-      const updated = this.store.patchMeta(sessionId, { agentSessionId: aid, handoffPending: undefined });
+    const entry = this.active.get(sessionId);
+    const fresh = entry?.client === client ? entry.freshConversation : undefined;
+    const current = this.store.readMeta(sessionId);
+    // Capture only ever adds these facts. Clearing a delivered handoff's marker belongs to delivery
+    // alone (`onConversationHandoffDelivered`), so a failed clear never turns into another write here
+    // that could fail a turn the agent already completed.
+    const with_: Partial<SessionMeta> = fresh
+      ? { providerConversationCwd: fresh.cwd, ...(fresh.handoffFrom ? { pendingConversationHandoffFrom: fresh.handoffFrom } : {}) }
+      : {};
+    const stale = fresh && (current?.providerConversationCwd !== fresh.cwd ||
+      (fresh.handoffFrom !== undefined && current?.pendingConversationHandoffFrom !== fresh.handoffFrom));
+    if (aid && (current?.agentSessionId !== aid || stale)) {
+      const updated = this.store.patchMeta(sessionId, { agentSessionId: aid, handoffPending: undefined, ...with_ });
       if (updated && runnerSupportsProtocol(this.controlPlaneProtocolVersion(), "sessionRestartResume")) {
         this.send({ type: "session_runtime_updated", snapshot: this.snapshot(updated) });
       }
@@ -20262,7 +21976,11 @@ export class SessionManager {
         // between turns completed it; one that cut a turn short, a non-zero code, or a signal failed it.
         this.fenceExitedProvider(sessionId, expectedClient);
         const turnCut = entry.running || entry.providerInitiatedTurnActive;
-        if (code === 0 && !turnCut) this.emitStatus(sessionId, "completed", "agent exited (code 0)");
+        // A worktree-switch relaunch that exits while starting keeps the session usable (#4902).
+        if (entry.recoverableLaunch) {
+          this.emitStatus(sessionId, "idle", `agent exited while starting in the selected worktree (${
+            code === null ? "signal" : `code ${code}`}); send a message to retry`);
+        } else if (code === 0 && !turnCut) this.emitStatus(sessionId, "completed", "agent exited (code 0)");
         else if (code === 0) this.emitStatus(sessionId, "failed", "agent exited (code 0) during a turn");
         else if (code === null) this.emitStatus(sessionId, "failed", "agent exited by a signal");
         else this.emitStatus(sessionId, "failed", `agent exited ${code}`);
@@ -20424,6 +22142,7 @@ export class SessionManager {
     this.recoveryLaunching.delete(sessionId);
     this.recoveryHolds.delete(sessionId);
     this.providerRejectionHolds.delete(sessionId);
+    this.assistantRejectionErrorIds.delete(sessionId);
     this.lastProviderRejections.delete(sessionId);
   }
 
@@ -20919,7 +22638,7 @@ export class SessionManager {
     const projectedStatus = childAttention ? "input_required" : status;
     if (entry) entry.status = projectedStatus;
     // Foreground idle does not end independently owned child callbacks. Keep their snapshot
-    // actionable while the raw foreground status still reaches workflow/pod settlement consumers.
+    // actionable while the raw foreground status still reaches workflow settlement consumers.
     const settled = projectedStatus !== "running" && projectedStatus !== "starting" && projectedStatus !== "input_required";
     const [firstAsync, ...otherAsync] = terminal ? [] : pendingRequests(pending).filter((request) => request.async);
     // A typed launch failure survives a runner restart and a reconnect in the snapshot (#3843).
@@ -20951,6 +22670,19 @@ export class SessionManager {
     // Publish the matched turn at its actual start, without waiting for provider acceptance;
     // status-only messages cannot refresh the display-only follow-up facts at the control plane.
     this.publishBackgroundFollowUp(sessionId);
+    this.publishAssistantThreadHealth(sessionId);
+  }
+
+  private recordAssistantTurnFailure(
+    sessionId: string, entry: ActiveSession, kind: "failed" | "rejected", message: string, promptTurnId?: string,
+  ): void {
+    if (this.active.get(sessionId) !== entry || entry.historyIntegrityFailure ||
+        !runnerSupportsProtocol(this.controlPlaneProtocolVersion(), "assistantThreadHealth")) return;
+    if (!entry.assistantTurnErrorId) this.emitEvent(sessionId, { kind: "error", message });
+    const errorId = entry.assistantTurnErrorId;
+    if (errorId) this.store.patchMeta(sessionId, {
+      assistantThreadTurn: { kind, errorId, ...(promptTurnId ? { promptTurnId } : {}) },
+    });
   }
 
   /** Contain authoritative history failures to one session. History itself remains strict: this
@@ -21030,6 +22762,13 @@ export class SessionManager {
     this.textDeltaCoalescers.delete(sessionId);
   }
 
+  private promptEventOrigin(text: string, origin?: WollipogPromptOrigin): { promptOrigin?: WollipogPromptOrigin | null } {
+    if (origin) return { promptOrigin: origin };
+    if (text.startsWith(OWNER_CONFIRMATION_NOTICE_PREFIX) &&
+        runnerSupportsProtocol(this.controlPlaneProtocolVersion(), "wollipogPromptOrigin")) return { promptOrigin: null };
+    return {};
+  }
+
   private emitEvent(
     sessionId: string,
     payload: SessionEventPayload,
@@ -21064,8 +22803,14 @@ export class SessionManager {
       // Provider request ids are not occurrence identities: some providers may reuse one after a
       // restart or a later turn. Stamp the durable event before any snapshot or relay observes it
       // so delegated Parent Control can compare-and-set the exact pending occurrence.
+      const assistantErrorId = payload.kind === "error" && !payload.nonFatal && !payload.source &&
+        entry?.running && this.store.readMeta(sessionId)?.assistant &&
+        runnerSupportsProtocol(this.controlPlaneProtocolVersion(), "assistantThreadHealth")
+        ? randomUUID() : undefined;
       const identifiedPayload: SessionEventPayload =
-        payload.kind === "permission_request" || payload.kind === "question_request"
+        payload.kind === "error" && assistantErrorId
+          ? { ...payload, assistantThreadErrorId: assistantErrorId }
+          : payload.kind === "permission_request" || payload.kind === "question_request"
           ? { ...payload, occurrenceId: preserveAsyncQuestionOccurrence &&
               payload.kind === "question_request" && payload.async && payload.occurrenceId
               ? payload.occurrenceId : `request_${randomUUID().replaceAll("-", "")}` }
@@ -21075,6 +22820,7 @@ export class SessionManager {
       // append: a complete-history failure is latched and contained to this session here.
       const stored = this.store.appendEvent(sessionId, identifiedPayload);
       if (!stored) throw new Error("session metadata disappeared before history append");
+      if (assistantErrorId && entry) entry.assistantTurnErrorId = assistantErrorId;
       try {
         // Relay what was stored: the store may have shortened an oversized record (#4288).
         this.accrueMeta(sessionId, stored.payload);
@@ -21280,6 +23026,9 @@ export class SessionManager {
     if (typeof providerTurnId !== "string" || !bounded(providerTurnId, 512)) {
       return fail(occurrenceId, "Codex has not confirmed a provider turn for the current turn");
     }
+    const admissionRefusal = active.client.workflowActionAdmissionRefusal?.(occurrenceId, raw.commandDigest)
+      ?? (active.client.workflowActionAdmissionRefusal ? null : "the provider admission input is unavailable");
+    if (admissionRefusal) return fail(occurrenceId, admissionRefusal);
     const payload: WorkflowActionAdmissionArmedEvent = {
       kind: "workflow_action_admission_armed",
       occurrenceId,
@@ -21411,6 +23160,79 @@ export class SessionManager {
     }
   }
 
+  async runConfinedCampaignCommand(message: RunCampaignCommandMessage,
+    options: { gh?: GhRunner; agentEnv?: (meta: SessionMeta) => Record<string, string> } = {},
+  ): Promise<CampaignCommandResultMessage> {
+    const { requestId, sessionId, worktreePath } = message;
+    const response = { type: "campaign_command_result" as const, requestId, sessionId };
+    const refuse = (reason: string): CampaignCommandResultMessage => ({ ...response, result: { outcome: "refused", reason } });
+    const input = parseCampaignCommand(message.input);
+    const meta = this.store.readMeta(sessionId);
+    const entry = this.active.get(sessionId);
+    const repository = message.repository;
+    const forge = typeof repository === "string" ? parseCampaignForge(message.input) : null;
+    if ((!input && !forge) || (input && repository !== undefined) || !meta?.antigravityFullControlChild || meta.context.kind !== "native" ||
+        meta.worktreePath !== worktreePath || !entry?.providerReady || entry.cwd !== worktreePath ||
+        (!entry.running && !entry.providerInitiatedTurnActive) || this.backgroundRecoveryHeld(meta) ||
+        !runnerSupportsProtocol(this.controlPlaneProtocolVersion(), "campaignCommandBroker")) {
+      return refuse("A current native Full Control Antigravity launch in the selected worktree is required.");
+    }
+    if (input && "operation" in input && !runnerSupportsProtocol(this.controlPlaneProtocolVersion(), "campaignPackageInstall")) {
+      return refuse("The control plane does not support offline campaign package installation.");
+    }
+    if (forge && !runnerSupportsProtocol(this.controlPlaneProtocolVersion(), "campaignForgeBroker")) {
+      return refuse("The control plane does not support campaign forge operations.");
+    }
+    const selected = this.attributedWorktrees(meta).find((worktree) => worktree.path === worktreePath);
+    // A requested worktree can use a name that exists on the remote but was never fetched.
+    // The generated session branch has its own reserved name and a runner-recorded base.
+    if (forge && (!selected || selected.branch !== `agent/${sessionId}` || selected.source === "attached" ||
+        selected.branchPreexisted || !selected.baseCommit)) {
+      return refuse("Campaign forge operations require this session's generated branch and its recorded base.");
+    }
+    if (this.runningCampaignCommands.has(sessionId)) return refuse("A confined command is already running in this session.");
+    const abort = new AbortController();
+    this.runningCampaignCommands.set(sessionId, abort);
+    try {
+      const isolation = await this.resolveLaunchIsolation(meta, worktreePath);
+      const current = () => {
+        const latest = this.store.readMeta(sessionId);
+        const sameWorktree = !forge || latest && this.attributedWorktrees(latest).some((worktree) =>
+          worktree.id === selected?.id && worktree.path === worktreePath && worktree.branch === selected.branch &&
+          worktree.baseCommit === selected.baseCommit && worktree.source === selected.source && !worktree.branchPreexisted);
+        return !abort.signal.aborted && this.active.get(sessionId) === entry && entry.providerReady === true &&
+          (entry.running || entry.providerInitiatedTurnActive === true) && latest?.antigravityFullControlChild === true &&
+          latest.worktreePath === worktreePath &&
+          sameWorktree === true && !this.backgroundRecoveryHeld(latest);
+      };
+      if (!current() ||
+          isolation?.backend !== "bwrap" || isolation.protectedWorktree?.path !== worktreePath) {
+        return refuse("The runner could not prove confinement in the selected worktree.");
+      }
+      // Count execution even if a client invokes the MCP route without an ACP tool notification.
+      // History records the operation and result, without retaining command text or output.
+      const tool = { kind: "tool_call" as const, toolCallId: `campaign-command:${requestId}`,
+        title: forge ? "Run Pinned Campaign Forge Operation" :
+          input && "operation" in input ? "Install Locked Campaign Packages" : "Run Confined Campaign Command", toolKind: "execute" };
+      this.onDriverEvent(sessionId, { ...tool, status: "in_progress" });
+      const result = !current()
+        ? { outcome: "refused" as const, reason: "A runner guardrail paused the command before execution." }
+        : forge && repository && selected?.baseCommit
+          ? await runCampaignForge(forge, { repository, branch: selected.branch, baseCommit: selected.baseCommit, isolation, current },
+              options.gh ?? contextGhRunner(meta.context, "/", options.agentEnv?.(meta)), abort.signal)
+          : await runCampaignCommand(input!, isolation, abort.signal);
+      if (this.active.get(sessionId) === entry) {
+        const success = result.outcome === "forge_completed" || (result.outcome === "finished" && result.exitCode === 0);
+        this.onDriverEvent(sessionId, { ...tool, status: success ? "completed" : "failed" });
+      }
+      return { ...response, result };
+    } catch {
+      return refuse("The runner could not prepare confined execution.");
+    } finally {
+      this.runningCampaignCommands.delete(sessionId);
+    }
+  }
+
   /** v284 (#4067): perform one approved forge action the control plane checked, through the
    * requesting session's own `gh` login and context. A fixed outcome, never tool output. `gh` runs
    * from the filesystem root, never from the session's worktree, so no repository configuration the
@@ -21433,10 +23255,123 @@ export class SessionManager {
       const agentEnv = options.agentEnv?.(meta) ?? {};
       const neutral = meta.context?.kind === "wsl" ? "/" : parsePath(tmpdir()).root;
       const gh = options.gh ?? contextGhRunner(meta.context, neutral, agentEnv);
-      const result = message.action?.kind === "branch_deletion"
-        ? await executeBranchDeletion(message.action, gh)
+      const verifyBoundLocation = message.location
+        ? async (): Promise<{ outcome: ForgeDecisionActionOutcome; refusal?: { reason: ForgeDecisionActionRefusalReason; summary: string } } | null> => {
+          const currentMeta = this.store.readMeta(message.sessionId);
+          if (!currentMeta) {
+            return {
+              outcome: "refused",
+              refusal: { reason: "runner_unavailable", summary: "The session is not known to this runner." },
+            };
+          }
+          const expectedWorkspaceId = typeof message.location?.workspaceId === "string" ? message.location.workspaceId : "";
+          const expectedWorkspacePath = typeof message.location?.workspacePath === "string" ? message.location.workspacePath : "";
+          const expectedRepository = typeof message.location?.repository === "string" ? message.location.repository.toLowerCase() : "";
+          const actionRepository = "repository" in message.action && typeof message.action.repository === "string"
+            ? message.action.repository.toLowerCase() : "";
+          const stripTrailing = (p: string) => p.length > 1 ? p.replace(/[\\/]+$/u, "") : p;
+          let pathMatches = Boolean(currentMeta.repoPath && expectedWorkspacePath &&
+            stripTrailing(currentMeta.repoPath) === stripTrailing(expectedWorkspacePath));
+          if (!pathMatches && currentMeta.repoPath && expectedWorkspacePath && currentMeta.context?.kind !== "wsl") {
+            try {
+              pathMatches = (await realpath(currentMeta.repoPath)) === (await realpath(expectedWorkspacePath));
+            } catch {
+              pathMatches = false;
+            }
+          }
+          if (!expectedWorkspaceId || !expectedWorkspacePath || !expectedRepository ||
+              (actionRepository && actionRepository !== expectedRepository) ||
+              currentMeta.workspaceId !== expectedWorkspaceId || !pathMatches) {
+            return {
+              outcome: "refused",
+              refusal: {
+                reason: "repository_mismatch",
+                summary: "The session's workspace no longer matches the approved GitHub repository; nothing was performed.",
+              },
+            };
+          }
+          let origin: string | undefined | null;
+          try {
+            const run = issueClosureRun(currentMeta.context, currentMeta.repoPath, options.agentEnv?.(currentMeta) ?? {});
+            origin = githubSlug((await run("git", ["remote", "get-url", "origin"])).trim());
+          } catch {
+            return {
+              outcome: "refused",
+              refusal: {
+                reason: "forge_unavailable",
+                summary: "The session's repository origin could not be read; nothing was performed.",
+              },
+            };
+          }
+          if (!origin || origin.toLowerCase() !== expectedRepository) {
+            return {
+              outcome: "refused",
+              refusal: {
+                reason: "repository_mismatch",
+                summary: "The session's repository no longer matches the approved GitHub repository; nothing was performed.",
+              },
+            };
+          }
+          // Re-check live metadata synchronously after awaiting git so a Location switch committed
+          // while reading origin cannot proceed into a forge write.
+          const latestMeta = this.store.readMeta(message.sessionId);
+          if (!latestMeta || latestMeta.workspaceId !== expectedWorkspaceId || latestMeta.repoPath !== currentMeta.repoPath) {
+            return {
+              outcome: "refused",
+              refusal: {
+                reason: "repository_mismatch",
+                summary: "The session's workspace changed while verifying the repository; nothing was performed.",
+              },
+            };
+          }
+          return null;
+        }
+        : undefined;
+      if (verifyBoundLocation) {
+        const locationRefusal = await verifyBoundLocation();
+        if (locationRefusal) return { ...base, ...locationRefusal };
+      }
+      if (message.action?.kind === "ci_rerun" || message.action?.kind === "ci_rerun_inspect_job" ||
+          message.action?.kind === "release_tag" || message.action?.kind === "release_publish") {
+        const action = message.action;
+        let origin: string | undefined | null;
+        try {
+          const run = issueClosureRun(meta.context, meta.repoPath, agentEnv);
+          origin = githubSlug((await run("git", ["config", "--local", "--get", "remote.origin.url"])).trim());
+        } catch {
+          return { ...base, outcome: "refused", refusal: { reason: "forge_unavailable",
+            summary: "The session's repository origin could not be read." } };
+        }
+        if (!meta.workspaceId || origin?.toLowerCase() !== action.repository) {
+          return { ...base, outcome: "refused", refusal: { reason: action.kind === "ci_rerun" || action.kind === "ci_rerun_inspect_job" ?
+            "ci_target_mismatch" : "release_target_mismatch",
+            summary: "The session's repository no longer matches the approved GitHub repository." } };
+        }
+        if (action.kind === "ci_rerun_inspect_job") return { ...base, ...await inspectCiRerunJob(action, gh) };
+        const key = action.kind === "ci_rerun" ? ciRerunResourceKey({ ...action, category: "ci_rerun" })
+          : action.kind === "release_tag" ? releaseDecisionResourceKey({ ...action, category: "release_tag" })
+          : releaseDecisionResourceKey({ ...action, category: "release_publish" });
+        const directory = action.kind === "ci_rerun" ? "workflow-ci-reruns" : "workflow-releases";
+        const digest = createHash("sha256").update(JSON.stringify(action)).digest("hex");
+        const fence = {
+          begin: () => this.beginLocationAttempt(directory, key, digest),
+          release: () => this.releaseLocationAttempt(directory, key),
+        };
+        const result = action.kind === "ci_rerun" ? await executeCiRerun(action, gh, fence)
+          : await executeReleaseDecision(action, gh, fence);
+        this.log(JSON.stringify({ event: "forge_decision_action_result", sessionId: message.sessionId,
+          occurrenceId: message.occurrenceId, kind: action.kind, outcome: result.outcome,
+          ...(result.refusal ? { reason: result.refusal.reason } : {}) }));
+        return { ...base, ...result };
+      }
+      const result = message.action?.kind === "temporary_branch_create" || message.action?.kind === "temporary_branch_deletion"
+        ? await executeTemporaryBranch(message.action, gh)
+        : message.action?.kind === "branch_deletion"
+        ? await executeBranchDeletion(message.action, gh, verifyBoundLocation)
         : message.action?.kind === "pr_merge_enqueue"
-          ? await executePullRequestEnqueue(message.action, gh)
+          ? await executePullRequestEnqueue(message.action, gh, verifyBoundLocation)
+          : message.action?.kind === "pr_merge_retirement_observe"
+            ? await observePullRequestRetirement(message.action, gh)
           : message.action?.kind === "pr_merge_observe"
             ? await observePullRequestMerge(message.action, gh)
             : { outcome: "refused" as const, refusal: { reason: "pull_request_mismatch" as const, summary: "Unknown forge action." } };
@@ -21682,8 +23617,18 @@ export class SessionManager {
     const base = { type: "github_issue_closure_result" as const, requestId: message.requestId, sessionId: message.sessionId };
     if (message.location) return this.githubIssueClosureAtLocation(message, message.location, base, options.locationCommitWaitMs);
     const meta = this.store.readMeta(message.sessionId);
-    if (message.operation === "commit") return { ...base, ok: false, failure: "runner_failed", error: "Only a closure at a Location is committed separately" };
-    if (!meta?.orchestrator || !meta.repoPath) {
+    if (message.operation === "commit") {
+      const prepared = this.preparedRootClosures.get(`${message.sessionId}:${message.occurrenceId}`);
+      if (!prepared) return { ...base, ok: false, failure: "runner_failed", error: "No root closure is prepared for this approval; nothing was written" };
+      prepared.commit();
+      return { ...await prepared.finished, ...base };
+    }
+    const standalone = message.standalone === true;
+    if (standalone) {
+      if (!meta || meta.orchestrator || !meta.repoPath || !meta.workspaceId) {
+        return { ...base, ok: false, failure: "runner_failed", error: "Standalone issue closure requires a runner-local non-Orchestrator registered workspace" };
+      }
+    } else if (!meta?.orchestrator || !meta.repoPath) {
       return { ...base, ok: false, failure: "runner_failed", error: "Issue closure requires a runner-local Orchestrator repository" };
     }
     if (this.campaignHostTargetRefusal(meta)) {
@@ -21697,13 +23642,14 @@ export class SessionManager {
       } catch (error) { return issueClosureFailure(base, error); }
     }
     const issue = message.operation === "inspect" ? message.issue : message.snapshot.issue;
-    if (!meta.orchestrator.issueNumbers?.includes(issue)) {
+    if (!standalone && !meta.orchestrator?.issueNumbers?.includes(issue)) {
       return { ...base, ok: false, failure: "campaign_authority_changed", error: "Issue is outside the human-authorized campaign scope" };
     }
     const revision = message.operation === "inspect" ? message.scopeRevision : message.snapshot.scopeRevision;
-    if (meta.orchestrator.issueScope && revision !== meta.orchestrator.issueScope.revision) return { ...base, ok: false, failure: "campaign_authority_changed", error: "Campaign scope revision is stale; synchronize and request renewed review" };
+    if (!standalone && meta.orchestrator?.issueScope && revision !== meta.orchestrator.issueScope.revision) return { ...base, ok: false, failure: "campaign_authority_changed", error: "Campaign scope revision is stale; synchronize and request renewed review" };
     const boundedAuthorityCurrent = (current: SessionMeta): boolean => {
       if (message.operation !== "execute" || !message.snapshot.issueAdmission) return true;
+      if (standalone) return false;
       const control = current.orchestrator?.control;
       return control?.mode === "full_control" && validCampaignControl(control) &&
         control.boundary.issueScopeRevision === revision &&
@@ -21716,30 +23662,74 @@ export class SessionManager {
     const run = issueClosureRun(meta.context, meta.repoPath, options.agentEnv?.(meta) ?? {});
     try {
       if (message.operation === "inspect") {
-        const inspection = await inspectGithubIssueClosure(issue, run, message.deliveryPullRequests, message.epicMembers === true);
-        if (meta.orchestrator.issueScope && inspection.repository.toLowerCase() !== meta.orchestrator.issueScope.repository) return { ...base, ok: false, failure: "repository_changed", error: "Repository differs from the authorized scope" };
+        const inspection = await inspectGithubIssueClosure(issue, run, message.deliveryPullRequests, message.epicMembers === true, message.campaignPullRequests);
+        if (standalone) {
+          if (message.expectedRepository && inspection.repository.toLowerCase() !== message.expectedRepository.toLowerCase()) {
+            return { ...base, ok: false, failure: "repository_changed", error: "Repository differs from the verified Project Location" };
+          }
+        } else if (meta.orchestrator?.issueScope && inspection.repository.toLowerCase() !== meta.orchestrator.issueScope.repository) {
+          return { ...base, ok: false, failure: "repository_changed", error: "Repository differs from the authorized scope" };
+        }
         return { ...base, ok: true, inspection };
       }
-      if (meta.orchestrator.issueScope && message.snapshot.repository.toLowerCase() !== meta.orchestrator.issueScope.repository) return { ...base, ok: false, failure: "repository_changed", error: "Closure repository differs from the authorized scope" };
+      if (standalone) {
+        if (message.expectedRepository && message.snapshot.repository.toLowerCase() !== message.expectedRepository.toLowerCase()) {
+          return { ...base, ok: false, failure: "repository_changed", error: "Closure repository differs from the verified Project Location" };
+        }
+      } else if (meta.orchestrator?.issueScope && message.snapshot.repository.toLowerCase() !== meta.orchestrator.issueScope.repository) {
+        return { ...base, ok: false, failure: "repository_changed", error: "Closure repository differs from the authorized scope" };
+      }
       const digest = createHash("sha256").update(JSON.stringify(message.snapshot)).digest("hex");
-      const result = await executeGithubIssueClosure(message.snapshot, run, () => {
+      if (message.snapshot.campaignPullRequests !== undefined && (message.prepare !== true || message.campaignPullRequests === undefined)) {
+        return { ...base, ok: false, failure: "campaign_authority_changed", error: "Filtered closure requires fresh campaign PR context and a separate commit" };
+      }
+      const begin = () => {
         const fresh = this.store.readMeta(message.sessionId);
         const attempts = fresh?.githubIssueClosureAttempts ?? {};
         if (!fresh || attempts[message.occurrenceId] || Object.keys(attempts).length >= 1000 ||
-            isTerminal(fresh.status) || !fresh.orchestrator?.issueNumbers?.includes(issue) ||
-            (fresh.orchestrator.issueScope && revision !== fresh.orchestrator.issueScope.revision)) return false;
-        if (message.snapshot.issueAdmission && (!boundedAuthorityCurrent(fresh) ||
-            fresh.controlPlaneLaunchId !== meta.controlPlaneLaunchId ||
-            JSON.stringify(fresh.orchestrator.control) !== JSON.stringify(meta.orchestrator?.control))) {
-          this.log(JSON.stringify({ event: "campaign_issue_closure_authority_changed", entryPoint: "closure_mutation_fence",
-            requestId: message.requestId, sessionId: message.sessionId, occurrenceId: message.occurrenceId,
-            boundaryRevision: message.snapshot.issueAdmission.boundaryRevision, scopeRevision: revision, outcome: "refused" }));
-          return false;
+            isTerminal(fresh.status)) return false;
+        if (standalone) {
+          if (fresh.orchestrator || !fresh.workspaceId || !fresh.repoPath) return false;
+        } else {
+          if (!fresh.orchestrator?.issueNumbers?.includes(issue) ||
+              (fresh.orchestrator.issueScope && revision !== fresh.orchestrator.issueScope.revision)) return false;
+          if (message.snapshot.issueAdmission && (!boundedAuthorityCurrent(fresh) ||
+              fresh.controlPlaneLaunchId !== meta.controlPlaneLaunchId ||
+              JSON.stringify(fresh.orchestrator.control) !== JSON.stringify(meta.orchestrator?.control))) {
+            this.log(JSON.stringify({ event: "campaign_issue_closure_authority_changed", entryPoint: "closure_mutation_fence",
+              requestId: message.requestId, sessionId: message.sessionId, occurrenceId: message.occurrenceId,
+              boundaryRevision: message.snapshot.issueAdmission.boundaryRevision, scopeRevision: revision, outcome: "refused" }));
+            return false;
+          }
         }
         return this.store.patchMeta(message.sessionId, {
           githubIssueClosureAttempts: { ...attempts, [message.occurrenceId]: digest },
         }) !== null;
-      });
+      };
+      if (message.prepare === true) {
+        const key = `${message.sessionId}:${message.occurrenceId}`;
+        if (this.preparedRootClosures.has(key)) return { ...base, ok: false, failure: "runner_failed", error: "This root closure is already prepared; nothing more was written" };
+        let commit = () => {};
+        let answerCommit = (_granted: boolean) => {};
+        const committed = new Promise<boolean>((resolve) => { answerCommit = resolve; });
+        let atFence = () => {};
+        const reachedFence = new Promise<"prepared">((resolve) => { atFence = () => resolve("prepared"); });
+        const finished = executeGithubIssueClosure(message.snapshot, run, async () => {
+          const timer = setTimeout(() => answerCommit(false), options.locationCommitWaitMs ?? LOCATION_ISSUE_CLOSURE_COMMIT_WAIT_MS);
+          timer.unref();
+          commit = () => { clearTimeout(timer); answerCommit(true); };
+          atFence();
+          return await committed && begin();
+        }, message.campaignPullRequests).then((result): GithubIssueClosureResultMessage => {
+          this.log(JSON.stringify({ event: "github_issue_closure_result", entryPoint: "root_commit", sessionId: message.sessionId,
+            occurrenceId: message.occurrenceId, outcome: result.outcome, ...(result.refusal ? { reason: result.refusal.reason } : {}) }));
+          return { ...base, ok: true, result };
+        }, (error) => issueClosureFailure(base, error)).finally(() => this.preparedRootClosures.delete(key));
+        this.preparedRootClosures.set(key, { commit: () => commit(), finished });
+        const first = await Promise.race([reachedFence, finished]);
+        return first === "prepared" ? { ...base, ok: true, prepared: true } : first;
+      }
+      const result = await executeGithubIssueClosure(message.snapshot, run, begin);
       this.log(JSON.stringify({ event: "github_issue_closure_result", sessionId: message.sessionId,
         occurrenceId: message.occurrenceId, outcome: result.outcome, ...(result.refusal ? { reason: result.refusal.reason } : {}) }));
       return { ...base, ok: true, result };
@@ -21785,13 +23775,16 @@ export class SessionManager {
         reconciled: message.snapshot.repository.toLowerCase() === repository &&
           await reconcileGithubIssueClosure(message.snapshot, message.consumedAt, run) };
       if (message.operation === "inspect") {
-        const inspection = await inspectGithubIssueClosure(message.issue, run, message.deliveryPullRequests, message.epicMembers === true);
+        const inspection = await inspectGithubIssueClosure(message.issue, run, message.deliveryPullRequests, message.epicMembers === true, message.campaignPullRequests);
         if (inspection.repository.toLowerCase() !== repository) return { ...base, ok: false, failure: "repository_changed", error: "The Location's repository differs from the one this closure names" };
         return { ...base, ok: true, inspection };
       }
       if (message.snapshot.repository.toLowerCase() !== repository) return { ...base, ok: false, failure: "repository_changed", error: "Closure repository differs from the Location's" };
       if (this.preparedLocationClosures.has(message.occurrenceId)) return { ...base, ok: false, failure: "runner_failed", error: "This approval's closure is already prepared; nothing more was written" };
       const { occurrenceId, snapshot } = message;
+      if (snapshot.campaignPullRequests !== undefined && message.campaignPullRequests === undefined) {
+        return { ...base, ok: false, failure: "campaign_authority_changed", error: "Filtered closure requires fresh campaign PR context" };
+      }
       const digest = createHash("sha256").update(JSON.stringify(snapshot)).digest("hex");
       let commit = () => {};
       let answerCommit = (_granted: boolean) => {};
@@ -21806,7 +23799,7 @@ export class SessionManager {
         atFence();
         // Nothing awaits between the commit and the durable record, and the mutation follows it.
         return await committed && this.beginLocationIssueClosure(occurrenceId, digest);
-      }).then((result): GithubIssueClosureResultMessage => {
+      }, message.campaignPullRequests).then((result): GithubIssueClosureResultMessage => {
         this.log(JSON.stringify({ event: "github_issue_closure_result", sessionId: message.sessionId, workspaceId: location.workspaceId,
           occurrenceId, outcome: result.outcome, ...(result.refusal ? { reason: result.refusal.reason } : {}) }));
         return { ...base, ok: true, result };
@@ -21951,14 +23944,16 @@ export class SessionManager {
         !bounded(raw.actionProviderTurnId, 512))) {
       return fail(occurrenceId, "reconciliation runner fence is invalid");
     }
-    const claudeMeta = this.store.readMeta(sessionId);
-    if (claudeMeta?.driver === "claude-code") {
-      // Claude Code exposes no correlated command receipt: in auto or Full Access mode the enqueue
-      // runs without a permission prompt. The forge's merged head is the proof, and it does not
-      // need a live provider, so a stopped child can still settle its armed approval.
-      if (hasRunnerFence) return fail(occurrenceId, "Claude Code reconciliation has no runner fence");
+    const meta = this.store.readMeta(sessionId);
+    const antigravity = meta?.driver === "acp" && meta.agentId === ANTIGRAVITY_AGENT_ID &&
+      meta.context.kind === "native" && (!meta.executionTarget || meta.executionTarget.adapter === "host") &&
+      !this.configuredAgentIds.has(ANTIGRAVITY_AGENT_ID);
+    if (meta && (meta.driver === "claude-code" || antigravity)) {
+      // These paths can enqueue without a correlated command receipt. The forge read uses
+      // persisted session metadata, so a stopped child can still settle its armed approval.
+      if (hasRunnerFence) return fail(occurrenceId, `${antigravity ? "Google Antigravity" : "Claude Code"} reconciliation has no runner fence`);
       const pullRequestUrl = raw.pullRequestUrl as string;
-      const roots = [...new Set([claudeMeta.worktreePath, claudeMeta.repoPath].filter(
+      const roots = [...new Set([meta.worktreePath, meta.repoPath].filter(
         (root): root is string => typeof root === "string" && root.length > 0,
       ))];
       let forge: Awaited<ReturnType<typeof worktreePullRequestState>> = null;
@@ -21967,7 +23962,7 @@ export class SessionManager {
         forge = await this.resolveWorktreePullRequestState(
           root,
           pullRequestUrl,
-          forgeProofOptions(claudeMeta, pullRequestUrl, options.agentEnv),
+          forgeProofOptions(meta, pullRequestUrl, options.agentEnv),
         );
         if (forge) break;
       }
@@ -21998,7 +23993,6 @@ export class SessionManager {
         return fail(occurrenceId, "reconciliation runner fence is stale or mismatched");
       }
     }
-    const meta = this.store.readMeta(sessionId);
     const active = this.active.get(sessionId);
     if (!meta || meta.driver !== "codex-app-server" || !active ||
         !active.client.reconcileCompletedCommand) {
@@ -22451,10 +24445,12 @@ export class SessionManager {
     const ids = (meta.backgroundJobs ?? []).filter((job) => !job.terminalStatus &&
       job.restartedAt === undefined).map((job) => job.id);
     if (ids.length === 0) return;
+    const location = this.claudeTaskInspectionLocation(meta);
+    if (!location) return;
     const correlationId = randomUUID();
     this.historicalJobInspections.add(meta.sessionId);
-    void inspectClaudeBackgroundWorkInContext(meta.context, meta.worktreePath ?? meta.repoPath,
-      meta.agentSessionId, ids, { env: meta.env, ...(this.executionIsolation.mode === "bwrap" ? {
+    void inspectClaudeBackgroundWorkInContext(meta.context, location.cwd,
+      meta.agentSessionId, ids, { env: location.env, ...(this.executionIsolation.mode === "bwrap" ? {
         projectsRoot: join(this.stateDir, "provider-state", "claude", providerStateKey(meta.sessionId), "projects"),
       } : {}) })
       .then((inspection) => {
@@ -22495,11 +24491,13 @@ export class SessionManager {
   private discoverOrphanedClaudeWork(meta: SessionMeta): SessionMeta {
     if (meta.driver !== "claude-code" || meta.context.kind !== "native" || !meta.agentSessionId ||
         meta.status === "stopped" || meta.orphanedWork || this.active.has(meta.sessionId)) return meta;
-    const cwd = meta.worktreePath ?? meta.repoPath;
     const recovered = new Set(meta.recoveredBackgroundTaskIds ?? []);
+    const location = this.claudeTaskInspectionLocation(meta);
+    if (!location) return meta;
+    const { cwd, env } = location;
     const tasks = this.discoverClaudeTasks(cwd, meta.agentSessionId, {
-      tempRoot: meta.env.TMPDIR ?? meta.env.TEMP ?? meta.env.TMP,
-      claudeHome: meta.env.HOME ? join(meta.env.HOME, ".claude") : undefined,
+      tempRoot: env.TMPDIR ?? env.TEMP ?? env.TMP,
+      claudeHome: env.HOME ? join(env.HOME, ".claude") : undefined,
       ...(this.executionIsolation.mode === "bwrap"
         ? {
             projectsRoot: join(
@@ -22531,12 +24529,14 @@ export class SessionManager {
     if (this.shuttingDown || meta.driver !== "claude-code" || meta.context.kind !== "wsl" ||
         meta.status === "stopped" || !meta.agentSessionId || meta.orphanedWork || this.active.has(meta.sessionId) ||
         this.orphanDiscoveryLaunching.has(meta.sessionId)) return;
+    const location = this.claudeTaskInspectionLocation(meta);
+    if (!location) return;
     this.orphanDiscoveryLaunching.add(meta.sessionId);
     void this.discoverClaudeTasksInContext(
       meta.context,
-      meta.worktreePath ?? meta.repoPath,
+      location.cwd,
       meta.agentSessionId,
-      { env: meta.env },
+      { env: location.env },
     )
       .then((tasks) => {
         if (this.shuttingDown || tasks.length === 0) return;
@@ -22644,16 +24644,29 @@ export class SessionManager {
       // A job whose conversation a Restart replaced has no task notification left to consume
       // (#1779). Its continuation names every job that restart ended, and each finished job's output.
       const restarted = selected.some((job) => job.restartedAt !== undefined);
-      // A sibling Wollipog ended belongs to the same barrier but has no result of its own. Name it,
-      // or the provider may keep waiting for a job that no longer exists (#1778).
+      // Name siblings that finished in the launching turn or were ended by Wollipog (#1778).
       const parents = new Set(selected.map((job) => job.parentTurnId));
-      const endedSiblings = (meta.backgroundJobs ?? []).filter((job) => !jobIds.includes(job.id) &&
-        job.endedBy && !job.assistantResultPersistedAt && (restarted
-          ? job.endedBy.reason === "session_restart"
-          : parents.has(job.parentTurnId)));
-      // Every selected result is named (the selection is already bounded), and the jobs Wollipog
-      // ended get their own bound, so a full selection cannot crowd them out.
-      const resultSummary = [...selected, ...endedSiblings.slice(0, MAX_CONTINUATION_JOBS)]
+      const continuationId = selected[0]!.continuationId!;
+      const endedSiblings = (meta.backgroundJobs ?? []).filter((job) => {
+        if (jobIds.includes(job.id)) return false;
+        if (restarted) return job.endedBy?.reason === "session_restart" && !job.assistantResultPersistedAt;
+        if (!parents.has(job.parentTurnId)) return false;
+        if (job.endedBy && !job.assistantResultPersistedAt) return true;
+        return job.terminalInParentTurn === true &&
+          (job.terminalSummaryContinuationId === undefined || job.terminalSummaryContinuationId === continuationId);
+      }).slice(0, MAX_CONTINUATION_JOBS);
+      const newlyNamed = new Set(endedSiblings
+        .filter(job => job.terminalInParentTurn && job.terminalSummaryContinuationId === undefined)
+        .map(job => job.id));
+      if (newlyNamed.size > 0) {
+        // Pin these records to the first continuation that names them, including its retries.
+        const current = this.store.readMeta(sessionId) ?? meta;
+        this.store.patchMeta(sessionId, {
+          backgroundJobs: current.backgroundJobs?.map(job =>
+            newlyNamed.has(job.id) ? { ...job, terminalSummaryContinuationId: continuationId } : job),
+        });
+      }
+      const resultSummary = [...selected, ...endedSiblings]
         .filter((job) => job.terminalStatus && job.terminalObservedAt).map((job) => ({
         id: job.id,
         launchType: job.launchType,
@@ -23002,7 +25015,7 @@ export class SessionManager {
     }) ?? meta;
   }
 
-  /** A provider process cannot survive runner restart. Accepted continuations with no delivery
+  /** No previous provider remains attached after runner restart. Accepted continuations with no delivery
    * proof are therefore terminal, while submitted-only continuations remain conservatively
    * uncertain and are never replayed. */
   private reconcileMissingBackgroundContinuations(meta: SessionMeta): SessionMeta {
@@ -23028,7 +25041,14 @@ export class SessionManager {
       if ((job.parentTurnId !== parentTurnId && job.parentTurnId !== "unknown") || !job.terminalObservedAt ||
           job.continuationRequired || job.assistantResultPersistedAt) return job;
       changed = true;
-      return { ...job, assistantResultPersistedAt: persistedAt };
+      return {
+        ...job,
+        assistantResultPersistedAt: persistedAt,
+        // A tool-use placeholder without a provider task id never launched a background job.
+        ...(job.parentTurnId === parentTurnId && job.id !== `tool:${job.toolUseId}`
+          ? { terminalInParentTurn: true as const }
+          : {}),
+      };
     });
     if (changed) this.store.patchMeta(sessionId, { backgroundJobs });
   }
@@ -23075,7 +25095,8 @@ export class SessionManager {
   /** Automatic background work must not turn a restart into new spending authority. */
   private backgroundRecoveryHeld(meta: SessionMeta): boolean {
     const entry = this.active.get(meta.sessionId);
-    if (entry?.governanceTripped || entry?.controlPlaneHold || this.recoveryHolds.has(meta.sessionId)) return true;
+    if (entry?.governanceTripped || entry?.controlPlaneHold || this.recoveryHolds.has(meta.sessionId) ||
+        pendingRequests(meta.pendingApproval).some((request) => request.kind === "runner_recovery")) return true;
     if (meta.config.costBudgetUsd && meta.costUsd >= meta.config.costBudgetUsd) return true;
     if (!meta.config.maxToolCalls) return false;
     const toolCallIds = entry?.toolCallIds ?? new Set(this.store.toolCallIds(meta.sessionId));
@@ -23107,16 +25128,18 @@ export class SessionManager {
     // Terminal receipts settle ownership without a paid recovery turn, including while a
     // governance ceiling holds that turn. Keep unknown tasks pending; absence is not proof.
     if (meta.agentSessionId && !this.active.get(sessionId)?.running) {
+      const location = this.claudeTaskInspectionLocation(meta);
+      if (!location) return;
       this.orphanRecoveryLaunching.add(sessionId);
       try {
         const inspection = await inspectClaudeBackgroundWorkInContext(
-          meta.context, meta.worktreePath ?? meta.repoPath, meta.agentSessionId,
+          meta.context, location.cwd, meta.agentSessionId,
           new Set([
             ...(meta.pendingBackgroundTaskIds ?? []), ...meta.orphanedWork.pendingTaskIds,
             ...(meta.backgroundJobs ?? []).filter((job) => !job.terminalStatus && job.restartedAt === undefined)
               .map((job) => job.id),
           ]),
-          { env: meta.env, ...(this.executionIsolation.mode === "bwrap" ? {
+          { env: location.env, ...(this.executionIsolation.mode === "bwrap" ? {
             projectsRoot: join(this.stateDir, "provider-state", "claude", providerStateKey(sessionId), "projects"),
           } : {}) },
         );
@@ -23216,6 +25239,15 @@ export class SessionManager {
     }
   }
 
+  /** Status to publish when a runner-owned prompt or command settles: if an ACP provider-initiated
+   * wakeup already started during post-turn cleanup (e.g. diff capture), keep the session active
+   * rather than overwriting it to `idle` (#4905). */
+  private settledTurnStatus(sessionId: string, entry: ActiveSession): SessionStatus {
+    if (!entry.providerInitiatedTurnActive) return "idle";
+    const pending = this.store.readMeta(sessionId)?.pendingApproval;
+    return pendingRequests(pending).some((request) => !request.async) ? "input_required" : "running";
+  }
+
   private onProviderInitiatedTurn(
     sessionId: string,
     client: Driver,
@@ -23224,29 +25256,47 @@ export class SessionManager {
   ): void {
     const live = this.active.get(sessionId);
     if (live?.client !== client) return;
+    let rejectedOnStart = false;
     if (state === "started") {
-      const sharedRunnerTurn = this.activeTurnAdmitted.has(sessionId) || this.isReviewSession(sessionId);
-      if (!sharedRunnerTurn && !this.activeTurnAdmission.acquire(this.activeTurnRequest(sessionId))) {
-        this.emitEvent(sessionId, {
-          kind: "error",
-          message: "provider-initiated work exceeded Active Turn Capacity and was canceled",
-        });
+      if (live.governanceTripped) {
+        // A governance-tripped session must not admit new provider-initiated work or leave an
+        // orphaned permission RPC hanging after governance cleanup (#4905).
+        rejectedOnStart = true;
         try {
           client.cancel();
         } catch (error) {
-          this.log(`provider-initiated turn capacity cancellation failed for ${sessionId}: ${errText(error)}`);
+          this.log(`provider-initiated turn governance cancellation failed for ${sessionId}: ${errText(error)}`);
         }
-      } else if (!sharedRunnerTurn) {
-        this.activeTurnAdmitted.add(sessionId);
-        this.reportCapacity();
+      } else {
+        const sharedRunnerTurn = this.activeTurnAdmitted.has(sessionId) || this.isReviewSession(sessionId);
+        if (!sharedRunnerTurn && !this.activeTurnAdmission.acquire(this.activeTurnRequest(sessionId))) {
+          rejectedOnStart = true;
+          this.emitEvent(sessionId, {
+            kind: "error",
+            message: "provider-initiated work exceeded Active Turn Capacity and was canceled",
+          });
+          try {
+            client.cancel();
+          } catch (error) {
+            this.log(`provider-initiated turn capacity cancellation failed for ${sessionId}: ${errText(error)}`);
+          }
+        } else if (!sharedRunnerTurn) {
+          this.activeTurnAdmitted.add(sessionId);
+          this.reportCapacity();
+        }
       }
       live.providerInitiatedTurnActive = true;
       live.providerInitiatedTurnId = turnId;
       live.providerInitiatedRequestIds = new Set();
+      live.providerInitiatedTurnCancelled = rejectedOnStart;
+      live.lastNormallyCompletedTurnId = undefined;
+      if (live.running) live.activeTurnSupersededByProviderWakeup = true;
     } else {
       if (live.providerInitiatedTurnId !== turnId) return;
+      const providerCancelled = Boolean(live.providerInitiatedTurnCancelled);
       live.providerInitiatedTurnActive = false;
       live.providerInitiatedTurnId = undefined;
+      live.providerInitiatedTurnCancelled = false;
       this.settleActiveWorkPermit(sessionId, live);
       let pendingApproval = this.store.readMeta(sessionId)?.pendingApproval;
       for (const requestId of live.providerInitiatedRequestIds ?? []) {
@@ -23254,39 +25304,59 @@ export class SessionManager {
       }
       live.providerInitiatedRequestIds = undefined;
       this.store.patchMeta(sessionId, { pendingApproval });
-    }
-    this.emitQueue(sessionId);
-    // A queued runner prompt emits running before its persistent driver waits behind this provider
-    // turn. If the provider then opens an ask, input_required supersedes that earlier status. Restore
-    // the runner-owned status when settlement removes the final ask; runPrompt will not emit it again.
-    const meta = this.store.readMeta(sessionId);
-    if (state === "settled" && live.running && meta?.status === "input_required" && !meta.pendingApproval) {
-      this.emitStatus(sessionId, "running");
-    }
-    // A queued runner prompt owns status through its normal drain. When no drain exists, this
-    // callback is the only lifecycle boundary that can clear an answered provider-owned ask.
-    if (!live.running) {
-      const pending = this.store.readMeta(sessionId)?.pendingApproval;
-      const interrupted = state === "settled" && live.interruptRequested;
-      if (interrupted) {
+      this.emitQueue(sessionId);
+      // A queued runner prompt emits running before its persistent driver waits behind this provider
+      // turn. If the provider then opens an ask, input_required supersedes that earlier status. Restore
+      // the runner-owned status when settlement removes the final ask; runPrompt will not emit it again.
+      const meta = this.store.readMeta(sessionId);
+      if (live.running && meta?.status === "input_required" && !meta.pendingApproval) {
+        this.emitStatus(sessionId, "running");
+      }
+      if (live.running && providerCancelled && live.interruptRequested) {
+        // The Stop Turn interrupt targeted this provider wakeup while an earlier prompt's cleanup
+        // was still unwinding. Settle the wakeup's interruption here so the old prompt does not
+        // silently swallow it without emitting turn_interrupted (#4905).
         this.emitEvent(sessionId, { kind: "turn_interrupted" });
         this.settleTurnInterruption(sessionId, live);
       }
-      this.emitStatus(sessionId, pendingRequests(pending).some((request) => !request.async)
-        ? "input_required" : state === "started" ? "running" : "idle");
-      if (interrupted &&
-          (live.queue.length || live.pendingProviderAccountSwitch || live.pendingWorktreeRebind || live.pendingLocationSwitch)) {
-        setImmediate(() => this.scheduleDrain(sessionId));
-      } else if (state === "settled" && this.requestRetiredWorktreeRebind(sessionId, live)) {
-        // Every worktree rebind waits for this turn (#3402, #3424); nothing else wakes it on normal
-        // settlement.
-        setImmediate(() => this.scheduleDrain(sessionId));
-      } else if (state === "settled" && live.pendingLocationSwitch) {
-        // An approved Location switch (#4138) waits for this turn too, and nothing else wakes it.
-        setImmediate(() => this.scheduleDrain(sessionId));
+      // A queued runner prompt owns status through its normal drain. When no drain exists, this
+      // callback is the only lifecycle boundary that can clear an answered provider-owned ask.
+      if (!live.running) {
+        const pending = this.store.readMeta(sessionId)?.pendingApproval;
+        const interrupted = live.interruptRequested;
+        const hasSyncPending = pendingRequests(pending).some((request) => !request.async);
+        if (interrupted) {
+          this.emitEvent(sessionId, { kind: "turn_interrupted" });
+          this.settleTurnInterruption(sessionId, live);
+        } else if (!providerCancelled && !hasSyncPending && !live.cancelRequested &&
+            !live.governanceTripped && !live.authenticationBlocked &&
+            !live.historyIntegrityFailure && !live.historyQuarantined) {
+          live.lastNormallyCompletedTurnId = turnId;
+        }
+        this.emitStatus(sessionId, hasSyncPending ? "input_required" : "idle");
+        if (interrupted &&
+            (live.queue.length || live.pendingProviderAccountSwitch || live.pendingWorktreeRebind || live.pendingLocationSwitch)) {
+          setImmediate(() => this.scheduleDrain(sessionId));
+        } else if (
+          this.requestRetiredWorktreeRebind(sessionId, live) ||
+          live.pendingLocationSwitch ||
+          live.pendingProviderAccountSwitch ||
+          live.queue.length
+        ) {
+          // Every idle-gated rebind, switch, or waiting prompt defers behind this turn
+          // (#3402, #3424, #4138, #4905); nothing else wakes it on normal settlement.
+          setImmediate(() => this.scheduleDrain(sessionId));
+        }
       }
+      this.replayBoundWorktreeRetirements(sessionId, live);
+      return;
     }
-    if (state === "settled") this.replayBoundWorktreeRetirements(sessionId, live);
+    this.emitQueue(sessionId);
+    if (!live.running) {
+      const pending = this.store.readMeta(sessionId)?.pendingApproval;
+      const hasSyncPending = pendingRequests(pending).some((request) => !request.async);
+      this.emitStatus(sessionId, hasSyncPending ? "input_required" : "running");
+    }
   }
 
   /** Persist/relay first, then enforce against the same normalized event stream every dashboard
@@ -23373,6 +25443,7 @@ export class SessionManager {
     tripped: NonNullable<ActiveSession["governanceTripped"]>,
   ): void {
     entry.governanceTripped = tripped;
+    this.runningCampaignCommands.get(sessionId)?.abort();
     const threshold = tripped === "cost_budget" ? meta.config.costBudgetUsd : meta.config.maxToolCalls;
     if (threshold != null) {
       entry.governanceTrip = {
@@ -23601,6 +25672,7 @@ export class SessionManager {
     reservedOrdinal: number | undefined,
     recoveredQuestion?: QueuedPrompt["recoveredQuestion"],
     campaignContinuation = false,
+    promptOrigin?: WollipogPromptOrigin,
   ): boolean {
     const block = meta.providerAuthBlock;
     if (!block) return false;
@@ -23633,6 +25705,7 @@ export class SessionManager {
         ...(slashCommand ? { slashCommand } : {}),
         ...(config ? { config } : {}),
         ...(campaignContinuation ? { campaignContinuation: true as const } : {}),
+        ...(promptOrigin ? { promptOrigin } : {}),
         ...(recoveredQuestion ? { recoveredQuestion } : {}),
       };
       this.ensureQueueOrdinal(meta.sessionId, retry);
@@ -23765,6 +25838,7 @@ export class SessionManager {
           "recoveredQuestion" in retry ? retry.recoveredQuestion : undefined,
           undefined,
           "campaignContinuation" in retry && retry.campaignContinuation === true,
+          false, false, retry.promptOrigin,
         );
         if (!accepted && "commandId" in retry && retry.recoveredQuestion) {
           refusedRecoveredQuestion = { commandId: retry.commandId, question: retry.recoveredQuestion };
@@ -24044,8 +26118,10 @@ export class SessionManager {
     this.providerAuthAutomaticAttempted.add(scopeId);
     // Defer until cancellation and the caller's durable retry bookkeeping have completed.
     const operation = Promise.resolve().then(async () => {
-      const owner = this.providerAuthenticationOwner(scopeId);
-      if (!owner?.providerAuthBlock || !this.providerAuthRecovery || this.shuttingDown) return;
+      const stored = this.providerAuthenticationOwner(scopeId);
+      if (!stored?.providerAuthBlock || !this.providerAuthRecovery || this.shuttingDown) return;
+      const owner = structuredClone(stored);
+      const recoveryId = stored.providerAuthBlock.recoveryId;
       let timedOut = false;
       const preparation = new AbortController();
       const ownerIsCurrent = this.providerAuthenticationPreparationCurrent(owner);
@@ -24087,7 +26163,7 @@ export class SessionManager {
       }
       if (this.shuttingDown || observation.status !== "authenticated" || !observation.identityId) return;
       const current = this.store.readMeta(owner.sessionId);
-      if (!current?.providerAuthBlock || current.providerAuthBlock.recoveryId !== owner.providerAuthBlock.recoveryId ||
+      if (!current?.providerAuthBlock || current.providerAuthBlock.recoveryId !== recoveryId ||
           !compareProviderAuthIdentity(
             current.providerAuthBlock.expectedIdentityId,
             current.providerAuthBlock.expectedIdentityEvidence,
@@ -24198,10 +26274,10 @@ export class SessionManager {
     optionId: string | null,
     decidedBy?: PermissionResolver,
   ): Promise<void> {
-    let meta = this.store.readMeta(sessionId);
-    let block = meta?.providerAuthBlock;
-    if (!meta || meta.pendingApproval?.requestId !== requestId ||
-        meta.pendingApproval.kind !== "authentication") return;
+    const stored = this.store.readMeta(sessionId);
+    if (!stored || stored.pendingApproval?.requestId !== requestId ||
+        stored.pendingApproval.kind !== "authentication") return;
+    let block = stored.providerAuthBlock;
     if (optionId === "auth:dismiss") {
       // An accepted dismissal is completed once the turn settles, never refused and never expired:
       // a caller that answers at most once (Full Control, #2940) must not be left with a parked
@@ -24227,8 +26303,7 @@ export class SessionManager {
           this.store.patchMeta(sessionId, { pendingProviderAuthDismissal: undefined });
           return;
         }
-        meta = this.store.readMeta(sessionId);
-        block = meta?.providerAuthBlock;
+        block = this.store.readMeta(sessionId)?.providerAuthBlock;
       }
       const preparing = block && this.providerAuthPreparations.get(block.credentialScopeId);
       if (preparing && preparing.sessionId === sessionId && preparing.requestId === requestId) {
@@ -24283,16 +26358,17 @@ export class SessionManager {
         preparing.controller.abort();
       }
       controller.cancel(block.credentialScopeId);
-      this.emitProviderAuthenticationCard(meta, block, "The runner-owned sign-in was canceled. No prompt was retried.");
+      this.emitProviderAuthenticationCard(stored, block, "The runner-owned sign-in was canceled. No prompt was retried.");
       return;
     }
     if (!["auth:login", "auth:revalidate", "auth:accept-current"].includes(optionId) ||
         this.providerAuthOperations.has(block.credentialScopeId)) {
-      this.emitProviderAuthenticationCard(meta, block, "An authentication operation is already in progress for this credential scope.");
+      this.emitProviderAuthenticationCard(stored, block, "An authentication operation is already in progress for this credential scope.");
       return;
     }
     this.providerAuthOperations.add(block.credentialScopeId);
     try {
+      const meta = structuredClone(stored);
       const preparation = { sessionId, requestId, controller: new AbortController() };
       const cardIsCurrent = this.providerAuthenticationPreparationCurrent(meta);
       const isCurrent = () => !preparation.controller.signal.aborted && cardIsCurrent();
@@ -24405,8 +26481,9 @@ export class SessionManager {
             observation,
           ).matches);
     for (const candidate of candidates) {
-      let meta = this.store.readMeta(candidate.sessionId);
-      if (!meta) continue;
+      const stored = this.store.readMeta(candidate.sessionId);
+      if (!stored) continue;
+      let meta = stored;
       let block = meta.providerAuthBlock;
       if (!block) continue;
       if (meta.status === "stopped") {
@@ -24424,6 +26501,7 @@ export class SessionManager {
         continue;
       }
       if (meta.sessionId !== targetSessionId) {
+        meta = structuredClone(stored);
         const isCurrent = this.providerAuthenticationPreparationCurrent(meta);
         // Nothing but the preparation runs under this reference; its relaunch takes its own.
         const preparationHome = this.launchPreparationProviderHome();

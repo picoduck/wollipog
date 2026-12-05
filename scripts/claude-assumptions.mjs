@@ -3,16 +3,19 @@ import { accessSync, constants, mkdirSync, mkdtempSync, readFileSync, renameSync
 import { tmpdir } from "node:os";
 import { delimiter, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { reportExit, reportFresh } from "./codex-assumptions.mjs";
 import { closedLoopbackPort, detectorSeesCanary, foreignTraceAttempts, isolatedClaudeEnv, isolatedHome, runClaude, startRefusingProxy } from "../apps/runner/scripts/claude-probe-support.ts";
 import { REVIEWER_PIN, silenceVerdict } from "../apps/runner/scripts/claude-assumption-probes.ts";
 import { CLAUDE_CONTROL_CONTRACT_MIN_VERSION, CLAUDE_IMAGE_TOOL_RESULT_MIN_VERSION, CLAUDE_STEERING_MIN_VERSION, claudeVersionAtLeast } from "../apps/runner/src/discovery/claude-code.ts";
+
+export { reportExit, reportFresh };
 
 // Same report and exit contract as scripts/codex-assumptions.mjs: exit 0 matched, 1 changed,
 // 2 could not run; latest.json and latest.md written atomically; a run that could not measure is
 // never reported as a pass.
 const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const PROBE_SCRIPT = "apps/runner/scripts/claude-assumption-probes.ts";
-const STATUSES = ["unchanged", "changed", "could not run"];
+const STATUSES = ["unchanged", "changed", "could not run", "optional drift"];
 let interrupted = false;
 const cancellation = new AbortController();
 
@@ -45,22 +48,18 @@ export function parseVersion(output) {
   return output.match(/^(\d+\.\d+\.\d+(?:[-+][\w.-]+)?) \(Claude Code\)/m)?.[1] ?? null;
 }
 
-export function reportExit(results) {
-  return results.some(r => r.status === "changed") ? 1 : results.some(r => r.status === "could not run") ? 2 : 0;
-}
-
 export function collectResult(probe, execution) {
   const events = execution.stdout.split("\n").flatMap(line => {
     try { const value = JSON.parse(line); return value.event === "claude_assumption" ? [value] : []; } catch { return []; }
   });
   const valid = events.length > 0 && events.every(e => STATUSES.includes(e.status) &&
-    typeof e.assumption === "string" && typeof e.observed === "string" && typeof e.documentation === "string");
+    typeof e.assumption === "string" && typeof e.observed === "string" && typeof e.documentation === "string" && (e.status !== "optional drift" || (probe.id === "reviewer-pin" && e.optional === true)));
   const changed = events.some(e => e.status === "changed");
   // A well-formed changed measurement is evidence even when the probe also failed elsewhere, so
   // changed wins (the shared contract). Anything short of a complete, clean exit-0 run is not a pass.
   const status = valid && changed ? "changed"
     : execution.unavailable || !valid || events.length < (probe.minimum ?? 1) || execution.code !== 0 ||
-      events.some(e => e.status === "could not run") ? "could not run" : "unchanged";
+      events.some(e => e.status === "could not run") ? "could not run" : events.some(e => e.status === "optional drift") ? "optional drift" : "unchanged";
   return { probe: probe.id, status, assumptions: valid ? events.map(({ event, ...value }) => value) : [],
     observed: status === "could not run" ? "missing/incompatible binary, detector, timeout, dependency or incomplete probe result" : "see measured assumptions",
     documentation: probe.documentation };
@@ -70,6 +69,7 @@ export function collectResult(probe, execution) {
 export function reviewerPinResult(version, reviewer) {
   const status = !version || !reviewer || reviewer.status === "could not run" ? "could not run"
     : !claudeVersionAtLeast(version, REVIEWER_PIN) ? "below the pin; the media reviewer refuses this release"
+    : reviewer.status === "optional drift" ? "known difference; production refusal retained (#5023, #5069)"
     : reviewer.status === "changed" ? "differs from the pinned behaviour"
       : version === REVIEWER_PIN ? "at the pin" : "matches the pinned behaviour; the pin can move through a reviewed change";
   return { pin: REVIEWER_PIN, version, status,
@@ -78,11 +78,6 @@ export function reviewerPinResult(version, reviewer) {
 
 export function floorResults(version) {
   return FLOORS.map(floor => ({ ...floor, met: version ? claudeVersionAtLeast(version, floor.version) : null }));
-}
-
-export function reportFresh(report, now = Date.now(), maxAgeMs = 48 * 60 * 60_000) {
-  const age = now - Date.parse(report?.completedAt);
-  return Number.isFinite(age) && age >= 0 && age <= maxAgeMs && report?.complete === true;
 }
 
 export function markdown(report) {

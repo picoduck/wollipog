@@ -256,6 +256,37 @@ test("the branch shows with its icon, its base as \"from\", and its pull request
   });
 });
 
+test("a queued pull request reads In Merge Queue, and a removal is a danger badge naming GitHub's reason (#604)", async () => {
+  const rowWith = (mergeQueue: unknown, state = "open") => baseSession({
+    status: "idle", useWorktree: true, worktreePath: "/repos/alpha/wt",
+    worktrees: [{
+      id: "wt", path: "/repos/alpha/wt", branch: "fix/issue-604", defaultBranch: "main", source: "created",
+      pullRequest: { url: "https://github.com/acme/shop/pull/1", state, provider: "github", mergeQueue },
+    }],
+  } as unknown as Partial<SessionView>);
+  await withRow(rowWith({ enabled: true, removal: null, entry: { state: "awaiting_checks", position: 2, enqueuedAt: 5, groupChecks: "pending" } }), (container) => {
+    const pr = container.querySelector<HTMLElement>(".inbox-row-pr")!;
+    assert.equal(pr.textContent, "Pull Request: In Merge Queue");
+    assert.match(pr.title, /In the merge queue at position 2; its merge-group checks are running\./u);
+    assertNoDomNode(pr.querySelector(".status"));
+  });
+  await withRow(rowWith({ enabled: true, entry: null, removal: { reason: "failed_checks", removedAt: 9 } }), (container) => {
+    const pr = container.querySelector<HTMLElement>(".inbox-row-pr")!;
+    assert.equal(pr.textContent, "Pull Request: Dequeued: Check Failed");
+    assert.match(pr.title, /removed this pull request from the merge queue because a merge-group check failed/u);
+    const badge = pr.querySelector<HTMLElement>(".status");
+    assert.notEqual(badge, null, "an attention badge, not a neutral word");
+    assert.match(badge!.className, /danger/u);
+  });
+  // Merged reads Merged whatever the last queue observation was; no queue facts read as before.
+  await withRow(rowWith({ enabled: true, removal: null, entry: { state: "locked", position: 1, enqueuedAt: 5, groupChecks: "passing" } }, "merged"), (container) => {
+    assert.equal(container.querySelector(".inbox-row-pr")?.textContent, "Pull Request: Merged");
+  });
+  await withRow(rowWith(undefined), (container) => {
+    assert.equal(container.querySelector(".inbox-row-pr")?.textContent, "Pull Request: Open");
+  });
+});
+
 test("a stop-failed row shows Stop Failed and its time", async () => {
   const session = baseSession({
     status: "stopped", lastEventAt: null, updatedAt: NOW - 3 * 60_000,
@@ -398,7 +429,7 @@ test("selected, unread, and selected-and-unread rows each show their own treatme
   }, { selected: true, threeRow: true });
 });
 
-test("the relative time renders once, trailing the status line on both shapes", async () => {
+test("the relative time renders once: trailing the desktop status line, and on a phone's line one", async () => {
   const session = baseSession({ status: "running", lastEventAt: Date.now(),
     attention: { version: 1, meaningfulAt: Date.now() - 15 * 60_000, humanActions: [], result: null } });
   for (const threeRow of [true, false]) {
@@ -406,8 +437,49 @@ test("the relative time renders once, trailing the status line on both shapes", 
       const times = container.querySelectorAll("time");
       assert.equal(times.length, 1, "one element, so the instant is never said twice");
       assert.equal(times[0]!.textContent, "15m ago");
-      assert.notEqual(times[0]!.closest(".inbox-row-status-line"), null);
-      assert.equal(times[0]!.parentElement?.lastElementChild, times[0], "trailing");
+      if (threeRow) {
+        // #4791: the time leaves the status line for line one's trailing cluster, before the flags.
+        const trail = times[0]!.parentElement!;
+        assert.ok(trail.classList.contains("inbox-row-trail"));
+        assert.equal(trail.parentElement?.classList.contains("inbox-row-sender-line"), true);
+        assert.equal(trail.firstElementChild, times[0], "the time leads the flags");
+        assert.equal(trail.parentElement?.lastElementChild, trail, "trailing line one");
+        assertNoDomNode(container.querySelector(".inbox-row-status-line time"), "never on the status line");
+      } else {
+        assert.notEqual(times[0]!.closest(".inbox-row-status-line"), null);
+        assert.equal(times[0]!.parentElement?.lastElementChild, times[0], "trailing");
+      }
+    }, { threeRow });
+  }
+});
+
+test("a phone card's line one carries the time, then the pin and the unread dot (#4791)", async () => {
+  await withRow(baseSession(), (container) => {
+    const lineOne = container.querySelector<HTMLElement>(".inbox-row-sender-line")!;
+    const trail = lineOne.querySelector<HTMLElement>(":scope > .inbox-row-trail")!;
+    assert.deepEqual([...trail.children].map((child) => child.className.split(" ")[0]), ["inbox-row-time", "inbox-row-flags"]);
+    assert.equal(trail.querySelector(".inbox-unread-dot")?.getAttribute("aria-label"), "Unread Activity");
+    assert.notEqual(trail.querySelector(".inbox-row-flags > *:first-child"), trail.querySelector(".inbox-unread-dot"),
+      "the pin comes before the dot");
+    assertNoDomNode(container.querySelector(".inbox-row-status-line .inbox-row-flags"));
+  }, { threeRow: true, unread: true, pinned: true });
+});
+
+test("only a phone card's status badge can fold its secondary into a count, which names what it covers", async () => {
+  const session = baseSession({ status: "running", backgroundWorkState: "orphaned" });
+  for (const threeRow of [false, true]) {
+    await withRow(session, (container) => {
+      const folded = container.querySelector<HTMLElement>(".row-status-collapsed");
+      if (!threeRow) {
+        assertNoDomNode(folded, "desktop rows have room for both badges");
+        return;
+      }
+      const [lifecycle, secondary] = allBadges(container);
+      assert.ok(lifecycle && secondary, "lifecycle and secondary");
+      assert.equal(folded!.querySelector("[aria-hidden]")?.textContent, "+1");
+      assert.match(folded!.textContent ?? "", new RegExp(`1 More: ${secondary!.getAttribute("aria-label") ?? secondary!.textContent}`));
+      assert.equal(container.querySelector(".inbox-row-status-line")!.hasAttribute("data-fit"), false,
+        "nothing gives way until the line is measured too narrow");
     }, { threeRow });
   }
 });
@@ -542,7 +614,7 @@ test("a verified-complete Full Control root reads Campaign Complete in a success
     result: { revision: "r1", at: NOW, owner: "human" as const }, acknowledgedRevision: null };
   const campaign = (control: unknown) => ({ status: "verified_complete", policyRevision: 3, control }) as unknown as NonNullable<SessionView["orchestratorCampaign"]>;
   await withRow(baseSession({ attention, orchestratorCampaign: campaign({ mode: "full_control", boundary: {} }) }), (container) => {
-    assert.deepEqual(allBadges(container).map((badge) => badge.textContent), ["Awaiting Prompt", "Campaign Complete"]);
+    assert.deepEqual(allBadges(container).map((badge) => badge.textContent), ["Campaign Complete"], "in place of Awaiting Prompt (#4369)");
     assert.ok(badges(container)[0]!.classList.contains("t-success"));
     assertNoDomNode(container.querySelector(".status.t-review"));
   });
@@ -558,13 +630,13 @@ test("an active Full Control root reads Campaign Active, then Campaign Complete 
   const campaign = (status: string) => ({ status, policyRevision: 3,
     control: { mode: "full_control", boundary: {} } }) as unknown as NonNullable<SessionView["orchestratorCampaign"]>;
   await withRow(baseSession({ attention, orchestratorCampaign: campaign("active") }), (container) => {
-    assert.deepEqual(allBadges(container).map((badge) => badge.textContent), ["Awaiting Prompt", "Campaign Active"]);
+    assert.deepEqual(allBadges(container).map((badge) => badge.textContent), ["Campaign Active"], "in place of Awaiting Prompt (#4369)");
     assert.ok(badges(container)[0]!.classList.contains("t-info"));
     assertNoDomNode(container.querySelector(".status.t-review"));
   });
-  for (const [status, shown] of [["verified_complete", "Campaign Complete"], ["waiting_human", "Ready for Review"]] as const) {
+  for (const [status, shown] of [["verified_complete", ["Campaign Complete"]], ["waiting_human", ["Awaiting Prompt", "Ready for Review"]]] as const) {
     await withRow(baseSession({ attention, orchestratorCampaign: campaign(status) }), (container) => {
-      assert.deepEqual(allBadges(container).map((badge) => badge.textContent), ["Awaiting Prompt", shown], status);
+      assert.deepEqual(allBadges(container).map((badge) => badge.textContent), shown, status);
     });
   }
 });

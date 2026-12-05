@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { AUTOMATION_TARGET_INSTALLATION_UNAVAILABLE, AUTOMATION_TARGET_UNAVAILABLE, pendingRequests, runnerSupportsProtocol } from "@wollipog/protocol";
+import { AUTOMATION_TARGET_INSTALLATION_UNAVAILABLE, AUTOMATION_TARGET_UNAVAILABLE, isManagedModelChoice, launchModelChoice,
+  pendingRequests, runnerSupportsProtocol, usesOrchestratorPresetPermissions } from "@wollipog/protocol";
 import type {
   AutomationAction,
   AutomationAuditEvent,
@@ -36,7 +37,11 @@ import {
 } from "./sessions.js";
 import { nextCronFire, parseCron, validateTimeZone } from "@wollipog/protocol/cron-schedule";
 import { automationCommandDigest, AutomationCommandOutbox } from "./automation-command-outbox.js";
-import { validAutomationCampaign, type ScheduledCampaignRuntime } from "./scheduled-campaigns.js";
+import { automationCampaignError, type ScheduledCampaignPreview, type ScheduledCampaignRuntime } from "./scheduled-campaigns.js";
+import type { HumanPrincipal } from "./identity.js";
+import { authorizeAssistantAutomation, scheduledAssistantOwner, scheduledHumanAuthorRefusal,
+  auditAssistantAutomationOccurrence, type AssistantAutomationOperation } from "./assistant-automation-authority.js";
+import { AssistantRefusal } from "./assistant-connections.js";
 import {
   automationTriggerBodySha256,
   newAutomationTriggerSecret,
@@ -68,7 +73,9 @@ function automationDeliveryWindowMs(schedule: AutomationSchedule, scheduledFor: 
 /** The sessions an automation creates are launched by its human creator (#3898), from its durable
  * audit trail and never its action payload or the execution's schedule, and only while no one else
  * has changed the definition or its triggers. Creation records them only while a member. */
-function automationLauncher(db: ControlPlaneDb, automation: AutomationSchedule): { launcherUserId: string } | undefined {
+function automationLauncher(db: ControlPlaneDb, automation: AutomationSchedule, executionId: string): { launcherUserId: string } | undefined {
+  const assistant = scheduledAssistantOwner(db, automation, executionId);
+  if (assistant) return {launcherUserId: assistant.owner.userId};
   const creator = db.automationSoleHumanAuthor(automation.automationId);
   return creator ? { launcherUserId: creator } : undefined;
 }
@@ -127,13 +134,12 @@ const DELIVERY_SELECTORS = ["session_id", "branch", "pull_request"] as const;
 
 function actionPrompt(action: AutomationAction): string {
   if (action.kind === "create_session") return action.request.prompt ?? "";
-  if (action.kind === "prompt_session") return action.request.text ?? "";
-  return action.request.task;
+  return action.request.text ?? "";
 }
 
 function validateTriggerDeliveryPolicy(
   value: unknown,
-  action: AutomationAction,
+  action: AutomationSchedule["action"],
 ): ServiceResult<AutomationTriggerDeliveryPolicy | undefined> {
   if (value === undefined) return ok(undefined);
   if (!object(value) || !keysOnly(value, ["allowPrompt", "parameterNames", "missingReferences", "sessionSelectors"]) ||
@@ -151,7 +157,7 @@ function validateTriggerDeliveryPolicy(
   if (!policy.allowPrompt && !policy.parameterNames.length && !policy.sessionSelectors?.length) {
     return fail("automation trigger delivery policy must allow at least one delivery field");
   }
-  if (action.kind === "workflow_run" || (action.kind === "create_session" && action.request.campaign)) {
+  if (action.kind === "retired" || (action.kind === "create_session" && action.request.campaign)) {
     return fail("automation trigger delivery fields are available only for session actions");
   }
   if (policy.sessionSelectors?.length && action.kind !== "prompt_session") {
@@ -175,15 +181,10 @@ function validateTriggerDeliveryPolicy(
 
 function validateTarget(value: unknown, kind: AutomationAction["kind"]): value is AutomationRunnerTarget {
   if (!object(value) || !keysOnly(value, [
-    "runnerId", "workspaceId", "projectId", "projectLocationId", "agentId", "agentBindings", "orchestratorAgentId", "installationBindings",
+    "runnerId", "workspaceId", "projectId", "projectLocationId", "agentId", "installationBindings",
   ]) || !boundedString(value.runnerId) || !boundedString(value.workspaceId) || !validProjectAssignment(value)) return false;
   if (kind === "create_session" && !boundedString(value.agentId)) return false;
-  if (kind === "workflow_run" && value.agentId !== undefined) return false;
-  if (value.agentBindings !== undefined && (!object(value.agentBindings) ||
-      Object.keys(value.agentBindings).length > 32 ||
-      Object.entries(value.agentBindings).some(([key, entry]) => !boundedString(key) || !boundedString(entry)))) return false;
-  return (value.orchestratorAgentId === undefined || boundedString(value.orchestratorAgentId)) &&
-    validInstallationBindings(value.installationBindings);
+  return validInstallationBindings(value.installationBindings);
 }
 
 function validInstallationBindings(value: unknown): value is AutomationInstallationBindings | undefined {
@@ -221,13 +222,11 @@ function optionalString(value: unknown, max: number): boolean {
   return value === undefined || (typeof value === "string" && value.length <= max);
 }
 
-function validBindings(value: unknown): boolean {
-  return value === undefined || (object(value) && Object.keys(value).length <= 32 &&
-    Object.entries(value).every(([key, entry]) => boundedString(key) && boundedString(entry)));
-}
-
-function validateAction(value: unknown): string | null {
+function validateAction(value: unknown, previous?: AutomationSchedule, maxCostUsd?: unknown, deferCampaignLimits = false): string | null {
   if (!object(value) || !boundedString(value.kind, 32)) return "automation action is malformed";
+  if (value.kind === "workflow_run" || value.kind === "retired") {
+    return "Workflow runs were removed. Create a campaign automation instead.";
+  }
   if (value.kind === "create_session") {
     if (!keysOnly(value, ["kind", "request", "installationBindings"]) || !object(value.request) ||
         !validInstallationBindings(value.installationBindings)) return "create-session action is malformed";
@@ -241,11 +240,13 @@ function validateAction(value: unknown): string | null {
         (request.role !== undefined && request.role !== "normal" && request.role !== "orchestrator") ||
         (request.providerAccountId !== undefined && !boundedString(request.providerAccountId)) ||
         (request.executionTargetId !== undefined && !boundedString(request.executionTargetId)) ||
-        !validAutomationCampaign(request) ||
         !optionalString(request.title, 120) || !optionalString(request.prompt, 65_536) ||
         (request.useWorktree !== undefined && typeof request.useWorktree !== "boolean") || !validConfig(request.config)) {
       return "create-session action requires a secret-free runner/workspace/agent request, an exact Project assignment when supplied, and cannot persist images or ACP context";
     }
+    const campaignError = automationCampaignError(request,
+      { maxCostUsd, deferLimits: deferCampaignLimits, stored: previous?.action.kind === "create_session" ? { fullControl: previous.action.request.campaign?.fullControl, maxCostUsd: previous.limits.maxCostUsd } : undefined });
+    if (campaignError) return campaignError;
   } else if (value.kind === "prompt_session") {
     if (!keysOnly(value, ["kind", "sessionId", "request"]) || !boundedString(value.sessionId) || !object(value.request) ||
         !keysOnly(value.request, ["text", "slashCommand", "config"]) ||
@@ -254,23 +255,6 @@ function validateAction(value: unknown): string | null {
         (!(typeof value.request.text === "string" && value.request.text.trim()) &&
           !(typeof value.request.slashCommand === "string" && value.request.slashCommand.trim()))) {
       return "prompt-session action requires a target and text or slash command, and cannot persist images";
-    }
-  } else if (value.kind === "workflow_run") {
-    if (!keysOnly(value, ["kind", "request", "installationBindings"]) || !object(value.request) ||
-        !validInstallationBindings(value.installationBindings)) return "workflow-run action is malformed";
-    const request = value.request;
-    if (!keysOnly(request, ["runnerId", "workspaceId", "projectId", "projectLocationId", "workflowId", "workflowVersion", "task", "title",
-      "useWorktree", "config", "costBudgetUsd", "maxToolCalls", "agentBindings", "orchestratorAgentId"]) ||
-        !boundedString(request.runnerId) || !boundedString(request.workspaceId) || !boundedString(request.workflowId) ||
-        !validProjectAssignment(request) ||
-        !boundedString(request.task, 65_536) || !optionalString(request.title, 120) ||
-        (request.workflowVersion !== undefined && (!Number.isInteger(request.workflowVersion) || Number(request.workflowVersion) < 1)) ||
-        (request.useWorktree !== undefined && typeof request.useWorktree !== "boolean") || !validConfig(request.config) ||
-        !validBindings(request.agentBindings) ||
-        (request.orchestratorAgentId !== undefined && !boundedString(request.orchestratorAgentId)) ||
-        (request.costBudgetUsd !== undefined && (!Number.isFinite(request.costBudgetUsd) || Number(request.costBudgetUsd) <= 0)) ||
-        (request.maxToolCalls !== undefined && (!Number.isInteger(request.maxToolCalls) || Number(request.maxToolCalls) < 1))) {
-      return "workflow-run action requires a secret-free runner, workspace, workflow, task, and exact Project assignment when supplied";
     }
   } else {
     return "automation action kind is unsupported";
@@ -281,7 +265,10 @@ function validateAction(value: unknown): string | null {
   return null;
 }
 
-export function validateAutomationSpec(value: unknown): ServiceResult<AutomationSpec> {
+/** `previous` is the stored schedule an update replaces: values it already holds were admitted
+ * under earlier rules, so an unchanged action still saves (for example, to pause it). */
+export function validateAutomationSpec(value: unknown, previous?: AutomationSchedule,
+  options: { deferCampaignLimits?: boolean } = {}): ServiceResult<AutomationSpec> {
   if (!object(value) || !keysOnly(value, [
     "name", "cron", "timezone", "enabled", "misfirePolicy", "runnerPolicy", "concurrencyPolicy",
     "limits", "notifications", "action",
@@ -294,7 +281,8 @@ export function validateAutomationSpec(value: unknown): ServiceResult<Automation
   } catch (error) {
     return fail((error as Error).message);
   }
-  const actionError = validateAction(value.action);
+  const actionError = validateAction(value.action, previous, object(value.limits) ? value.limits.maxCostUsd : undefined,
+    options.deferCampaignLimits === true);
   if (actionError) return fail(actionError);
   if (!object(value.misfirePolicy) || !keysOnly(value.misfirePolicy, ["kind", "maxRuns"]) ||
       !["skip", "fire_once", "catch_up"].includes(String(value.misfirePolicy.kind)) ||
@@ -353,26 +341,40 @@ export function validateAutomationSpec(value: unknown): ServiceResult<Automation
 
 export function automationCapabilityError(
   db: ControlPlaneDb,
-  sessions: SessionsService,
   spec: AutomationSpec,
 ): string | null {
   if (spec.action.kind === "create_session") {
     const request = spec.action.request;
     const config = request.config;
     if (!config) return null;
+    const managed = isManagedModelChoice(config.model);
+    if (managed && (request.campaign || request.role === "orchestrator" || request.orchestrator ||
+        usesOrchestratorPresetPermissions(config))) {
+      return "Choose a specific model for this campaign automation.";
+    }
     const targets = [
       { runnerId: request.runnerId, workspaceId: request.workspaceId, agentId: request.agentId,
         installationBindings: spec.action.installationBindings },
       ...(spec.runnerPolicy.kind === "alternate" ? spec.runnerPolicy.targets : []),
     ];
     for (const target of targets) {
+      const runner = db.getRunner(target.runnerId);
+      if (managed && request.executionTargetId &&
+          !runner?.executionTargets?.some(target => target.id === request.executionTargetId && target.adapter === "host")) {
+        return "Choose a specific model for a non-host automation target.";
+      }
       const agentId = target.installationBindings?.agent
         ? db.resolveSavedHarnessInstallation(target.runnerId, target.installationBindings.agent)
         : target.agentId;
-      if (!agentId) continue; // Shape validation requires this for create-session targets.
-      const agent = db.getRunner(target.runnerId)?.agents.find((candidate) => candidate.id === agentId);
+      const agent = runner?.agents.find((candidate) => candidate.id === agentId);
+      const resolved = managed ? launchModelChoice(agent?.driver, agent?.capabilities, config.model) : undefined;
+      if (managed && !resolved) {
+        return "The selected Latest family is unavailable on an automation target. Choose a specific model or rediscover its harness.";
+      }
       if (!agent) continue;
-      const validationConfig = claudeModelConfigForValidation(config, agent.capabilities, agent.driver ?? "acp");
+      const validationConfig = claudeModelConfigForValidation(
+        resolved ? { ...config, model: resolved.id } : config, agent.capabilities, agent.driver ?? "acp",
+      );
       const error = capabilityConfigError(validationConfig, agent.capabilities);
       if (error) {
         const identity = `${target.runnerId}/${target.workspaceId}/${agentId}`;
@@ -380,49 +382,6 @@ export function automationCapabilityError(
       }
     }
     return null;
-  }
-  if (spec.action.kind !== "workflow_run") return null;
-  const request = spec.action.request;
-  const primary: AutomationRunnerTarget = {
-    runnerId: request.runnerId,
-    workspaceId: request.workspaceId,
-    ...(request.agentBindings ? { agentBindings: request.agentBindings } : {}),
-    ...(request.orchestratorAgentId ? { orchestratorAgentId: request.orchestratorAgentId } : {}),
-    ...(spec.action.installationBindings ? { installationBindings: spec.action.installationBindings } : {}),
-  };
-  const targets = spec.runnerPolicy.kind === "alternate"
-    ? [primary, ...spec.runnerPolicy.targets]
-    : [primary];
-  for (const target of targets) {
-    const agentBindings = { ...(request.agentBindings ?? {}), ...(target.agentBindings ?? {}) };
-    const definition = db.getWorkflowDefinition(request.workflowId, request.workflowVersion);
-    let unavailableBinding = false;
-    for (const node of definition?.nodes ?? []) {
-      if (node.kind !== "agent") continue;
-      const saved = target.installationBindings?.[`role:${node.agentId!}`];
-      if (!saved) continue;
-      const resolved = db.resolveSavedHarnessInstallation(target.runnerId, saved);
-      if (!resolved) { unavailableBinding = true; break; }
-      agentBindings[node.agentId!] = resolved;
-    }
-    if (unavailableBinding) continue;
-    const chosenOrchestrator = target.orchestratorAgentId ?? request.orchestratorAgentId;
-    const orchestratorPin = chosenOrchestrator ? target.installationBindings?.orchestrator : undefined;
-    const orchestrator = orchestratorPin
-      ? db.resolveSavedHarnessInstallation(target.runnerId, orchestratorPin)
-      : chosenOrchestrator;
-    if (orchestratorPin && !orchestrator) continue;
-    const error = sessions.workflowRunCapabilityError({
-      ...request,
-      runnerId: target.runnerId,
-      workspaceId: target.workspaceId,
-      ...(Object.keys(agentBindings).length ? { agentBindings } : {}),
-      ...(orchestrator ? { orchestratorAgentId: orchestrator } : {}),
-    });
-    if (error) {
-      const identity = `${target.runnerId}/${target.workspaceId}`;
-      return `automation target ${JSON.stringify(identity)} cannot honor workflow config: ${error}`;
-    }
   }
   return null;
 }
@@ -498,44 +457,7 @@ export function pinAutomationSpec(db: ControlPlaneDb, spec: AutomationSpec, prev
       },
     };
   }
-  const action = spec.action;
-  const oldAction = previous?.action.kind === "workflow_run" &&
-    previous.action.request.workflowId === action.request.workflowId &&
-    previous.action.request.workflowVersion === action.request.workflowVersion
-    ? previous.action : undefined;
-  const definition = db.getWorkflowDefinition(action.request.workflowId, action.request.workflowVersion);
-  if (!definition) return spec;
-  const ids = (bindings: Record<string, string>, orchestrator?: string) => ({
-    ...Object.fromEntries(definition.nodes.filter((node) => node.kind === "agent")
-      .map((node) => [`role:${node.agentId!}`, bindings[node.agentId!] ?? node.agentId!])),
-    ...(orchestrator ? { orchestrator } : {}),
-  });
-  const primary = pin(action.request.runnerId,
-    ids(action.request.agentBindings ?? {}, action.request.orchestratorAgentId),
-    previous && !oldAction ? undefined : action.installationBindings,
-    oldAction ? { runnerId: oldAction.request.runnerId,
-      ids: ids(oldAction.request.agentBindings ?? {}, oldAction.request.orchestratorAgentId),
-      bindings: oldAction.installationBindings } : undefined, true);
-  return {
-    ...spec,
-    action: { ...action, installationBindings: primary },
-    runnerPolicy: spec.runnerPolicy.kind !== "alternate" ? spec.runnerPolicy : {
-      ...spec.runnerPolicy,
-      targets: spec.runnerPolicy.targets.map((target) => {
-        const oldTarget = previous?.runnerPolicy.kind === "alternate"
-          ? previous.runnerPolicy.targets.find((candidate) => candidate.runnerId === target.runnerId) : undefined;
-        const bindings = pin(target.runnerId,
-          ids({ ...(action.request.agentBindings ?? {}), ...(target.agentBindings ?? {}) },
-            target.orchestratorAgentId ?? action.request.orchestratorAgentId),
-          previous && !oldAction ? undefined : target.installationBindings,
-          oldTarget && oldAction ? { runnerId: oldTarget.runnerId,
-            ids: ids({ ...(oldAction.request.agentBindings ?? {}), ...(oldTarget.agentBindings ?? {}) },
-              oldTarget.orchestratorAgentId ?? oldAction.request.orchestratorAgentId),
-            bindings: oldTarget.installationBindings } : undefined, true);
-        return { ...target, installationBindings: bindings };
-      }),
-    },
-  };
+  return spec;
 }
 
 interface DuePlan {
@@ -622,6 +544,7 @@ export class AutomationsService {
     automation: AutomationSchedule;
     executions: AutomationExecution[];
     events: AutomationAuditEvent[];
+    assistantAuthorizations: unknown[];
   }> {
     const automation = this.db.getAutomation(automationId);
     if (!automation) return fail("automation not found", 404);
@@ -635,16 +558,23 @@ export class AutomationsService {
         return { ...view, ...(campaignSessionId ? { campaignSessionId } : {}), ...(campaignStatus ? { campaignStatus } : {}) };
       }),
       events: this.db.listAutomationEvents(automationId),
+      assistantAuthorizations: this.db.raw().prepare("SELECT execution_id,connection_id,grant_revision,owner_user_id,operation,outcome,reason,created_at FROM assistant_automation_occurrence_audit WHERE automation_id=? ORDER BY id DESC LIMIT 100").all(automationId),
     });
   }
 
-  create(input: CreateAutomationRequest, actor: GovernanceActor, now = Date.now()): ServiceResult<AutomationSchedule> {
+  create(input: CreateAutomationRequest, actor: GovernanceActor, now = Date.now(),
+    assistantOperation: "auto_create" = "auto_create"): ServiceResult<AutomationSchedule> {
     const parsed = validateAutomationSpec(input);
     if (!parsed.ok) return fail(parsed.error ?? "automation request is malformed", parsed.status);
     const spec = pinAutomationSpec(this.db, parsed.data!);
-    const campaignError = this.campaignError(spec, actor);
+    const assistant = actor.kind === "agent" && actor.id?.startsWith("asst_");
+    if (assistant) {
+      try { authorizeAssistantAutomation(this.db, actor.id!, assistantOperation, spec); }
+      catch (error) { if (error instanceof AssistantRefusal) return fail(error.message, 403); throw error; }
+    }
+    const campaignError = this.campaignError(spec, actor, assistantOperation);
     if (campaignError) return fail(campaignError, 409);
-    const capabilityError = automationCapabilityError(this.db, this.sessions, spec);
+    const capabilityError = automationCapabilityError(this.db, spec);
     if (capabilityError) return fail(capabilityError, 409);
     let nextFireAt: number | null = null;
     try {
@@ -652,7 +582,11 @@ export class AutomationsService {
     } catch (error) {
       return fail((error as Error).message);
     }
-    return ok(this.db.createAutomation({ automationId: shortId("auto_"), spec, nextFireAt, actor, now }), 201);
+    try {
+      const saved = this.db.createAutomation({ automationId: shortId("auto_"), spec, nextFireAt, actor, now,
+        ...(assistant ? {assistantAuthorization: {connectionId: actor.id!, operation: assistantOperation}} : {}) });
+      return ok(saved, 201);
+    } catch (error) { if (error instanceof AssistantRefusal) return fail(error.message, 403); throw error; }
   }
 
   update(
@@ -660,20 +594,26 @@ export class AutomationsService {
     input: UpdateAutomationRequest,
     actor: GovernanceActor,
     now = Date.now(),
+    assistantOperation: Exclude<AssistantAutomationOperation, "auto_create"> = "auto_update",
   ): ServiceResult<AutomationSchedule> {
     const previous = this.db.getAutomation(automationId);
     if (!previous) return fail("automation not found", 404);
-    const parsed = validateAutomationSpec(input);
+    const parsed = validateAutomationSpec(input, previous);
     if (!parsed.ok) return fail(parsed.error ?? "automation request is malformed", parsed.status);
     const spec = pinAutomationSpec(this.db, parsed.data!, previous);
+    const assistant = actor.kind === "agent" && actor.id?.startsWith("asst_");
+    if (assistant) {
+      try { authorizeAssistantAutomation(this.db, actor.id!, assistantOperation, spec); }
+      catch (error) { if (error instanceof AssistantRefusal) return fail(error.message, 403); throw error; }
+    }
     if (spec.enabled && spec.action.kind === "create_session" && spec.action.request.campaign &&
-        (actor.kind !== "human" || this.db.automationSoleHumanAuthor(automationId, true) !== actor.id)) {
+        !assistant && (actor.kind !== "human" || this.db.automationSoleHumanAuthor(automationId, true) !== actor.id)) {
       return fail("This schedule has another author or an untrusted edit. Recreate it to authorize a campaign with these settings.", 409);
     }
-    const campaignError = spec.enabled ? this.campaignError(spec, actor) : null;
+    const campaignError = spec.enabled ? this.campaignError(spec, actor, assistantOperation) : null;
     if (campaignError) return fail(campaignError, 409);
     // Always allow disabling so capability drift cannot trap a failing automation in the enabled state.
-    const capabilityError = spec.enabled ? automationCapabilityError(this.db, this.sessions, spec) : null;
+    const capabilityError = spec.enabled ? automationCapabilityError(this.db, spec) : null;
     if (capabilityError) return fail(capabilityError, 409);
     let nextFireAt: number | null = null;
     try {
@@ -681,7 +621,11 @@ export class AutomationsService {
     } catch (error) {
       return fail((error as Error).message);
     }
-    return ok(this.db.updateAutomation({ automationId, spec, nextFireAt, actor, now })!);
+    try {
+      const saved = this.db.updateAutomation({ automationId, spec, nextFireAt, actor, now,
+        ...(assistant ? {assistantAuthorization: {connectionId: actor.id!, operation: assistantOperation}} : {}) })!;
+      return ok(saved);
+    } catch (error) { if (error instanceof AssistantRefusal) return fail(error.message, 403); throw error; }
   }
 
   delete(automationId: string, actor: GovernanceActor, now = Date.now()): ServiceResult<{ deleted: true }> {
@@ -689,9 +633,26 @@ export class AutomationsService {
     return ok({ deleted: true });
   }
 
-  private campaignError(spec: AutomationSpec, actor: GovernanceActor): string | null {
+  /** Effective settings a scheduled campaign's next occurrence would launch with now, or null for
+   * other automations. The target is the scheduler's own current choice among the primary and
+   * alternates, and the principal is the one launch would act as; only that principal, as
+   * `reader`, sees the settings. Read-only: nothing is launched, inspected or persisted, and no
+   * runner message is sent. */
+  campaignPreview(automation: AutomationSchedule, reader: HumanPrincipal): ScheduledCampaignPreview | { error: string } | null {
+    if (automation.action.kind !== "create_session" || !automation.action.request.campaign) return null;
+    if (!this.campaigns) return { error: "Scheduled campaigns are unavailable on this server" };
+    // Dispatch first pins a legacy plain agent id to its sole installation, then picks the target.
+    // Do the same in memory; only dispatch persists the pin.
+    const pinned = pinAutomationSpec(this.db, { ...automation, action: automation.action }, automation);
+    const schedule = { ...automation, action: pinned.action, runnerPolicy: pinned.runnerPolicy };
+    const target = this.resolveTarget(schedule);
+    if (!target.ok) return { error: target.error ?? AUTOMATION_TARGET_UNAVAILABLE };
+    return this.campaigns.preview(schedule, target.data!.target, reader);
+  }
+
+  private campaignError(spec: AutomationSpec, actor: GovernanceActor, operation?: AssistantAutomationOperation): string | null {
     if (spec.action.kind !== "create_session" || !spec.action.request.campaign) return null;
-    return this.campaigns ? this.campaigns.validate(spec, actor) : "Scheduled campaigns are unavailable on this server";
+    return this.campaigns ? this.campaigns.validate(spec, actor, operation) : "Scheduled campaigns are unavailable on this server";
   }
 
   triggers(automationId: string): ServiceResult<{ triggers: AutomationTriggerView[] }> {
@@ -772,6 +733,7 @@ export class AutomationsService {
       recorded = this.db.recordAutomationTriggerInvocation({
         invocationId: shortId("ati_"), triggerId, eventId: body.eventId, bodySha256,
         ...(body.senderHash ? { senderHash: body.senderHash } : {}),
+        expectedTriggerGeneration: trigger.generation,
         expectedAutomationRevision: current.revision,
         specSnapshot: materialized.data!.spec,
         ...(materialized.data!.delivery ? { delivery: materialized.data!.delivery } : {}),
@@ -805,7 +767,9 @@ export class AutomationsService {
   }> {
     const { automationId: _automationId, revision: _revision, nextFireAt: _nextFireAt,
       lastFiredAt: _lastFiredAt, createdBy: _createdBy, createdAt: _createdAt,
-      updatedAt: _updatedAt, targetHealth: _targetHealth, ...storedSpec } = schedule;
+      updatedAt: _updatedAt, targetHealth: _targetHealth, action: storedAction, ...fieldsOfSpec } = schedule;
+    if (storedAction.kind === "retired") return fail("The automation action was retired", 409);
+    const storedSpec: AutomationSpec = { ...fieldsOfSpec, action: storedAction };
     const policy = trigger.deliveryPolicy;
     if (!policy) return ok({ spec: storedSpec });
     const currentPolicy = validateTriggerDeliveryPolicy(policy, storedSpec.action);
@@ -847,10 +811,8 @@ export class AutomationsService {
       `${prompt ? `\n\n${prompt}` : ""}`;
     if (action.kind === "create_session") {
       action = { ...action, request: { ...action.request, prompt: materializedPrompt } };
-    } else if (action.kind === "prompt_session") {
-      action = { ...action, request: { ...action.request, text: materializedPrompt } };
     } else {
-      action = { ...action, request: { ...action.request, task: materializedPrompt } };
+      action = { ...action, request: { ...action.request, text: materializedPrompt } };
     }
 
     const fields: AutomationTriggerDeliveryMetadata["fields"] = [
@@ -929,17 +891,7 @@ export class AutomationsService {
       const automation = this.db.getAutomation(execution.automationId);
       let terminal: "succeeded" | "failed" | null = null;
       let error: string | undefined;
-      if (execution.workflowInstanceId) {
-        const instance = this.db.getWorkflowInstance(execution.workflowInstanceId);
-        if (!instance) {
-          terminal = "failed";
-          error = "workflow instance no longer exists";
-        } else if (instance.status === "succeeded") terminal = "succeeded";
-        else if (instance.status === "failed" || instance.status === "stopped") {
-          terminal = "failed";
-          error = `workflow instance ${instance.status}`;
-        }
-      } else if (execution.sessionId &&
+      if (execution.sessionId &&
           !(execution.deliveryMode === "receipted_v53" && execution.actionKind === "prompt_session")) {
         const session = this.db.getSession(execution.sessionId);
         if (!session) {
@@ -1029,10 +981,6 @@ export class AutomationsService {
       ...commands.filter((command) => command.supersededBy === undefined)
         .map((command) => ({ sessionId: command.sessionId, commandId: command.commandId,
           startedAt: command.startedAt, completedAt: command.completedAt })),
-      ...(execution.workflowInstanceId ? this.db.listWorkflowAttempts(execution.workflowInstanceId)
-        .filter((attempt) => ["dispatching", "running", "awaiting_output"].includes(attempt.status))
-        .flatMap((attempt) => attempt.sessionId ? [{ sessionId: attempt.sessionId, startedAt: attempt.startedAt,
-          completedAt: attempt.completedAt, commandId: undefined }] : []) : []),
       ...(execution.deliveryMode !== "receipted_v53" && execution.sessionId && execution.startedAt !== undefined
         ? [{ sessionId: execution.sessionId, startedAt: execution.startedAt, completedAt: execution.completedAt,
           commandId: undefined }] : []),
@@ -1055,8 +1003,7 @@ export class AutomationsService {
         if (evidence.commandId === undefined) {
           return this.db.hasRunnerGovernanceTripInWindow(sessionId, evidence, since, until);
         }
-        // CP-dispatched attempts (including workflows with launch commands) and legacy
-        // execution sources retain their original bounded window for ordinary durable prompts.
+        // Legacy execution sources retain their original bounded window for ordinary durable prompts.
         // Launch IDs cannot use this path: only the separate prompt-command table resolves here.
         const prompt = this.db.getSessionPromptCommand(evidence.commandId);
         return prompt?.sessionId === sessionId && prompt.runnerId === session.runnerId &&
@@ -1070,11 +1017,6 @@ export class AutomationsService {
         if (commandId) this.db.recordAutomationCampaignCommandPause(commandId, { sessionId, ...trip }, now);
         continue;
       }
-      if (execution.actionKind === "workflow_run") {
-        this.failWorkflowExecution(execution, commands, sessionId,
-          commands.find((command) => command.sessionId === sessionId && command.supersededBy === undefined)?.commandId,
-          `runner governance paused ${trip.kind} at ${trip.threshold}`, now);
-      }
       const settled = this.db.settleAutomationExecution({
         executionId: execution.executionId, status: "ceiling_paused",
         governancePause: { sessionId, ...trip },
@@ -1086,38 +1028,6 @@ export class AutomationsService {
       return true;
     }
     return false;
-  }
-
-  /** Governance changes the receipt classification, not a failed workflow's cleanup boundary.
-   * Stop all siblings and finish the instance before settlement releases its concurrency slot. */
-  private failWorkflowExecution(
-    execution: AutomationExecution,
-    commands: AutomationCommandRecord[],
-    sourceSessionId: string,
-    sourceCommandId: string | undefined,
-    error: string,
-    now: number,
-  ): void {
-    this.db.terminalizeAutomationExecutionCommands(execution.executionId, sourceCommandId ?? "", error, now);
-    const siblings = new Map(commands.filter((command) => command.sessionId !== sourceSessionId &&
-      !["completed", "rejected", "uncertain"].includes(command.state))
-      .map((command) => [command.sessionId, command.runnerId]));
-    if (execution.workflowInstanceId) {
-      const instance = this.db.getWorkflowInstance(execution.workflowInstanceId);
-      if (instance && !["succeeded", "failed", "stopped"].includes(instance.status)) {
-        for (const attempt of instance.attempts) {
-          if (!attempt.sessionId || attempt.sessionId === sourceSessionId ||
-              !["dispatching", "running", "awaiting_output"].includes(attempt.status)) continue;
-          const sibling = this.db.getSession(attempt.sessionId);
-          if (sibling) siblings.set(sibling.id, sibling.runnerId);
-        }
-        this.db.finishWorkflowInstance({ instanceId: execution.workflowInstanceId, status: "failed",
-          error, actor: { kind: "system", id: "automation-outbox" }, now });
-      }
-    }
-    for (const [sessionId, runnerId] of siblings) {
-      this.hub.sendToRunner(runnerId, { type: "cancel_session", sessionId });
-    }
   }
 
   private reconcileExecution(executionId: string, now: number): void {
@@ -1133,10 +1043,7 @@ export class AutomationsService {
       (command.state === "rejected" || command.state === "uncertain") && command.supersededBy === undefined &&
       !this.db.automationCampaignCommandPaused(command.commandId));
     if (failed) {
-      if (execution.actionKind === "workflow_run") {
-        this.failWorkflowExecution(execution, commands, failed.sessionId, failed.commandId,
-          failed.lastError ?? `workflow sibling '${failed.commandId}' became ${failed.state}`, now);
-      } else if (execution.actionKind === "create_session" && execution.sessionId && failed.state === "rejected") {
+      if (execution.actionKind === "create_session" && execution.sessionId && failed.state === "rejected") {
         // A genuine failed launch stops its root. Validated campaign governance cancellation
         // was classified above; it keeps the root resumable instead.
         const root = this.db.getSession(execution.sessionId);
@@ -1283,21 +1190,7 @@ export class AutomationsService {
         agentId: first.agentId,
       } });
     }
-    const definition = this.db.getWorkflowDefinition(
-      automation.action.request.workflowId,
-      automation.action.request.workflowVersion,
-    );
-    if (!definition) return fail("staged workflow definition no longer exists", 409);
-    const roles = [...new Set(definition.nodes.filter((node) => node.kind === "agent").map((node) => node.agentId!))];
-    if (parsed.length < roles.length) return fail("staged workflow launch plan is incomplete", 409);
-    const agentBindings = Object.fromEntries(roles.map((role, index) => [role, parsed[index]!.spec.agentId]));
-    const orchestratorAgentId = parsed[roles.length]?.spec.agentId;
-    return ok({ target: {
-      runnerId,
-      workspaceId: first.workspaceId ?? automation.action.request.workspaceId,
-      ...(Object.keys(agentBindings).length ? { agentBindings } : {}),
-      ...(orchestratorAgentId ? { orchestratorAgentId } : {}),
-    } });
+    return fail("The automation action was retired", 409);
   }
 
   private executionSchedule(execution: AutomationExecution): AutomationSchedule | null {
@@ -1374,6 +1267,7 @@ export class AutomationsService {
     nextFireAt: number,
     now: number,
   ): boolean {
+    if (automation.action.kind === "retired") return false;
     const active = this.db.activeAutomationExecution(automation.automationId);
     if (active && automation.concurrencyPolicy === "wait") return false;
     if (active && automation.concurrencyPolicy === "skip") {
@@ -1382,7 +1276,7 @@ export class AutomationsService {
     }
     let current = automation;
     if (automation.action.kind === "create_session") {
-      const pinned = pinAutomationSpec(this.db, automation, automation);
+      const pinned = pinAutomationSpec(this.db, { ...automation, action: automation.action }, automation);
       if (JSON.stringify(pinned.action) !== JSON.stringify(automation.action) ||
           JSON.stringify(pinned.runnerPolicy) !== JSON.stringify(automation.runnerPolicy)) {
         const updated = this.db.pinLegacyAutomationSpec(automation, pinned, now);
@@ -1483,13 +1377,13 @@ export class AutomationsService {
       // a sole installation since acceptance. Pin both the live schedule and that snapshot before
       // target resolution; neither write changes the cron cursor or admits an explicit empty map.
       if (current.action.kind === "create_session") {
-        const livePin = pinAutomationSpec(this.db, current, current);
+        const livePin = pinAutomationSpec(this.db, { ...current, action: current.action }, current);
         if (JSON.stringify(livePin.action) !== JSON.stringify(current.action) ||
             JSON.stringify(livePin.runnerPolicy) !== JSON.stringify(current.runnerPolicy)) {
           if (!this.db.pinLegacyAutomationSpec(current, livePin, now)) return invocation;
         }
       }
-      const pinned = pinAutomationSpec(this.db, automation, automation);
+      const pinned = pinAutomationSpec(this.db, { ...automation, action: automation.action }, automation);
       if (JSON.stringify(pinned.action) !== JSON.stringify(automation.action) ||
           JSON.stringify(pinned.runnerPolicy) !== JSON.stringify(automation.runnerPolicy)) {
         if (!this.db.pinLegacyAutomationTriggerInvocationSpec(invocation.invocationId, invocation.specJson,
@@ -1530,6 +1424,7 @@ export class AutomationsService {
     eventKind: "misfire_skipped" | "concurrency_skipped" | "execution_status_changed",
     scheduledFor = expectedNextFireAt,
   ): boolean {
+    if (automation.action.kind === "retired") return false;
     return Boolean(this.db.claimAutomationExecution({
       executionId: shortId("axe_"), automationId: automation.automationId, expectedNextFireAt,
       scheduledFor, nextFireAt, actionKind: automation.action.kind, status,
@@ -1562,16 +1457,7 @@ export class AutomationsService {
           ? { installationBindings: automation.action.installationBindings } : {}),
       };
     } else {
-      const request = automation.action.request;
-      primary = {
-        runnerId: request.runnerId, workspaceId: request.workspaceId,
-        ...(request.projectId !== undefined ? { projectId: request.projectId } : {}),
-        ...(request.projectLocationId !== undefined ? { projectLocationId: request.projectLocationId } : {}),
-        ...(request.agentBindings ? { agentBindings: request.agentBindings } : {}),
-        ...(request.orchestratorAgentId ? { orchestratorAgentId: request.orchestratorAgentId } : {}),
-        ...(automation.action.installationBindings
-          ? { installationBindings: automation.action.installationBindings } : {}),
-      };
+      return fail("The automation action was retired", 409);
     }
     const candidates = automation.runnerPolicy.kind === "alternate"
       ? [primary, ...automation.runnerPolicy.targets]
@@ -1588,7 +1474,6 @@ export class AutomationsService {
         installationUnavailable = true;
         continue;
       }
-      if (automation.action.kind === "workflow_run" && !this.workflowTargetCompatible(automation, resolved)) continue;
       return ok({ target: resolved });
     }
     return fail(installationUnavailable ? AUTOMATION_TARGET_INSTALLATION_UNAVAILABLE : AUTOMATION_TARGET_UNAVAILABLE, 409);
@@ -1607,34 +1492,7 @@ export class AutomationsService {
         : target.agentId;
       return agentId ? { ...target, agentId } : null;
     }
-    if (automation.action.kind !== "workflow_run") return target;
-    const request = automation.action.request;
-    const definition = this.db.getWorkflowDefinition(request.workflowId, request.workflowVersion);
-    if (!definition) return target;
-    const bindings = { ...(request.agentBindings ?? {}), ...(target.agentBindings ?? {}) };
-    for (const role of new Set(definition.nodes.filter((node) => node.kind === "agent")
-      .map((node) => node.agentId!))) {
-      const reference = saved?.[`role:${role}`];
-      if (!reference) {
-        const agentId = bindings[role] ?? role;
-        if (this.db.getRunner(target.runnerId)?.agents.some((agent) =>
-          agent.id === agentId && agent.installation)) return null;
-        continue;
-      }
-      const agentId = this.db.resolveSavedHarnessInstallation(target.runnerId, reference);
-      if (!agentId) return null;
-      bindings[role] = agentId;
-    }
-    const chosenOrchestrator = target.orchestratorAgentId ?? request.orchestratorAgentId;
-    const orchestratorPin = chosenOrchestrator ? saved?.orchestrator : undefined;
-    const orchestrator = orchestratorPin
-      ? this.db.resolveSavedHarnessInstallation(target.runnerId, orchestratorPin)
-      : chosenOrchestrator;
-    if (!orchestratorPin && orchestrator && this.db.getRunner(target.runnerId)?.agents.some((agent) =>
-      agent.id === orchestrator && agent.installation)) return null;
-    if (orchestratorPin && !orchestrator) return null;
-    return { ...target, agentBindings: bindings,
-      ...(orchestrator ? { orchestratorAgentId: orchestrator } : {}) };
+    return target;
   }
 
   private projectTargetCompatible(target: AutomationRunnerTarget): boolean {
@@ -1648,32 +1506,11 @@ export class AutomationsService {
       location.availability !== "runner_removed");
   }
 
-  private workflowTargetCompatible(
-    automation: AutomationSchedule,
-    target: AutomationRunnerTarget,
-  ): boolean {
-    if (automation.action.kind !== "workflow_run") return false;
-    const request = automation.action.request;
-    const definition = this.db.getWorkflowDefinition(request.workflowId, request.workflowVersion);
-    // Definition lookup is runner-independent; let the action service return the authoritative
-    // not-found error instead of misreporting every online runner as incompatible.
-    if (!definition) return true;
-    const bindings = { ...(request.agentBindings ?? {}), ...(target.agentBindings ?? {}) };
-    const roles = new Set(definition.nodes
-      .filter((node) => node.kind === "agent")
-      .map((node) => node.agentId!));
-    for (const roleId of roles) {
-      if (!this.db.getAgentLaunch(target.runnerId, bindings[roleId] ?? roleId)) return false;
-    }
-    const orchestrator = target.orchestratorAgentId ?? request.orchestratorAgentId;
-    return !orchestrator || Boolean(this.db.getAgentLaunch(target.runnerId, orchestrator));
-  }
-
   private deliveryOptions(
     automation: AutomationSchedule,
     execution: AutomationExecution,
     ids: Pick<PreStagedDeliveryOptions,
-      "sessionId" | "runId" | "workflowInstanceId" | "memberSessionIds" | "memberSessionId">,
+      "sessionId">,
     now: number,
     target: AutomationRunnerTarget,
     commandSnapshots?: DurableSessionCommand[],
@@ -1716,15 +1553,11 @@ export class AutomationsService {
         executionId: execution.executionId,
         runnerId: plan.runnerId,
         ...(plan.sessionId ? { sessionId: plan.sessionId } : {}),
-        ...(plan.runId ? { runId: plan.runId } : {}),
-        ...(plan.workflowInstanceId ? { workflowInstanceId: plan.workflowInstanceId } : {}),
         planJson: JSON.stringify({
           target,
           resources: {
             runnerId: plan.runnerId,
             ...(plan.sessionId ? { sessionId: plan.sessionId } : {}),
-            ...(plan.runId ? { runId: plan.runId } : {}),
-            ...(plan.workflowInstanceId ? { workflowInstanceId: plan.workflowInstanceId } : {}),
           },
         }),
         commands,
@@ -1802,8 +1635,29 @@ export class AutomationsService {
       this.executeCampaign(automation, execution, target, now, commandSnapshots);
       return;
     }
+    try {
+      const assistant = scheduledAssistantOwner(this.db, automation, execution.executionId);
+      if (assistant) {
+        auditAssistantAutomationOccurrence(this.db, automation.automationId, execution.executionId, "authorized");
+      } else {
+        const humanRefusal = scheduledHumanAuthorRefusal(this.db, automation, execution);
+        if (humanRefusal) throw new AssistantRefusal(humanRefusal);
+      }
+    } catch (error) {
+      if (!(error instanceof AssistantRefusal)) throw error;
+      auditAssistantAutomationOccurrence(this.db, automation.automationId, execution.executionId, "refused", error.message);
+      const commands = this.db.listAutomationCommands(execution.executionId);
+      if (commands.length) {
+        for (const command of commands) if (command.state === "staged") this.db.rejectAutomationCommand(command.commandId, error.message, now);
+        this.reconcileExecution(execution.executionId, now);
+      } else {
+        const failed = this.db.settleAutomationExecution({executionId: execution.executionId, status: "failed",
+          actor: {kind: "system", id: `automation:${automation.automationId}`}, error: error.message, now});
+        if (failed) this.emit(automation, failed, "failed");
+      }
+      return;
+    }
     let result: ServiceResult<unknown>;
-    let controlPlaneWorkflow: { runId: string; workflowInstanceId: string; status: string } | undefined;
     if (automation.action.kind === "create_session") {
       const request = automation.action.request;
       const created = this.sessions.createSession({
@@ -1815,7 +1669,12 @@ export class AutomationsService {
           maxToolCalls: automation.limits.maxToolCalls,
         },
       }, this.deliveryOptions(automation, execution, { sessionId: `s_auto_${execution.executionId}` }, now, target, commandSnapshots),
-      undefined, false, false, false, automationLauncher(this.db, automation));
+      undefined, false, false, false, {
+        // Attribution only. A saved schedule uses its own launch configuration and does not
+        // inherit its author's personal Agent Defaults.
+        ...automationLauncher(this.db, automation, execution.executionId),
+        allowManagedModelChoice: true,
+      });
       result = created;
     } else if (automation.action.kind === "prompt_session") {
       const session = this.db.getSession(automation.action.sessionId)!;
@@ -1840,28 +1699,7 @@ export class AutomationsService {
         );
       }
     } else {
-      const request = automation.action.request;
-      const agentBindings = { ...(request.agentBindings ?? {}), ...(target.agentBindings ?? {}) };
-      const launched = this.sessions.createWorkflowRun({
-        ...request, runnerId: target.runnerId, workspaceId: target.workspaceId,
-        ...(target.projectId !== undefined ? { projectId: target.projectId } : {}),
-        ...(target.projectLocationId !== undefined ? { projectLocationId: target.projectLocationId } : {}),
-        ...(Object.keys(agentBindings).length ? { agentBindings } : {}),
-        ...(target.orchestratorAgentId ? { orchestratorAgentId: target.orchestratorAgentId } : {}),
-        costBudgetUsd: automation.limits.maxCostUsd, maxToolCalls: automation.limits.maxToolCalls,
-      }, { kind: "system", id: `automation:${automation.automationId}` }, this.deliveryOptions(automation, execution, {
-        runId: `r_auto_${execution.executionId}`,
-        workflowInstanceId: `wfi_auto_${execution.executionId}`,
-        memberSessionId: (index) => `s_auto_${execution.executionId}_${String(index).padStart(3, "0")}`,
-      }, now, target, commandSnapshots), automationLauncher(this.db, automation));
-      result = launched;
-      if (launched.data) {
-        controlPlaneWorkflow = {
-          runId: launched.data.run.id,
-          workflowInstanceId: launched.data.instance.instanceId,
-          status: launched.data.instance.status,
-        };
-      }
+      result = fail("The automation action was retired", 409);
     }
     if (!result.ok) {
       const staged = this.db.listAutomationCommands(execution.executionId);
@@ -1879,21 +1717,7 @@ export class AutomationsService {
       if (failed) this.emit(automation, failed, "failed");
       return;
     }
-    if (controlPlaneWorkflow && this.db.listAutomationCommands(execution.executionId).length === 0) {
-      const terminal = controlPlaneWorkflow.status === "succeeded" ? "succeeded"
-        : controlPlaneWorkflow.status === "failed" || controlPlaneWorkflow.status === "stopped" ? "failed" : "running";
-      const settled = this.db.settleAutomationExecution({
-        executionId: execution.executionId,
-        status: terminal,
-        actor: { kind: "system", id: `automation:${automation.automationId}` },
-        runnerId: target.runnerId,
-        runId: controlPlaneWorkflow.runId,
-        workflowInstanceId: controlPlaneWorkflow.workflowInstanceId,
-        ...(terminal === "failed" ? { error: `workflow instance ${controlPlaneWorkflow.status}` } : {}),
-        now,
-      });
-      if (settled) this.emit(automation, settled, terminal === "running" ? "started" : terminal);
-    }
+
   }
 
   private emit(

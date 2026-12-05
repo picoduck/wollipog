@@ -7,6 +7,7 @@ import {
   type CampaignBudgetAuthority,
   type ReviewAttemptRound, type ReviewAttemptVerdictView, type ReviewReportFinding, type ReviewRunHistory,
   type ReviewSessionCapability, type ReviewSessionRequest, type RunnerMetadata, type StartSessionMessage,
+  type ReviewSnapshotFailure,
 } from "@wollipog/protocol";
 import { ControlPlaneDb } from "./db.js";
 import { ReviewSessions } from "./review-sessions.js";
@@ -371,6 +372,59 @@ function requested(h: ReturnType<typeof harness>, sessionId = "s1") {
   return result.data;
 }
 
+test("contributor requests refuse old peers and missing capability without launching", () => {
+  for (const options of [{ protocol: 362, reviewSession: { ...CAPABILITY, contributorReviews: true as const } }, {}]) {
+    const h = harness(options);
+    try {
+      assert.match(h.svc.requestReviewSession("s1", request({ mode: "contributor" })).error!, /does not support contributor/u);
+      assert.equal(h.starts().length, 0);
+    } finally { h.db.close(); }
+  }
+});
+
+test("contributor review refuses an ad-hoc checkout even when the runner supports it", () => {
+  const h = harness({ reviewSession: { ...CAPABILITY, contributorReviews: true } });
+  try {
+    h.db.raw().prepare("UPDATE sessions SET workspace_id=NULL WHERE id='s1'").run();
+    assert.match(h.svc.requestReviewSession("s1", request({ mode: "contributor" })).error!, /registered project workspace/u);
+    assert.equal(h.starts().length, 0);
+  } finally { h.db.close(); }
+});
+
+test("explicit contributor reviewer preserves model, effort, isolation and budget admission", () => {
+  const h = harness({ configuration: true, reviewSession: { ...CAPABILITY, configuration: true, contributorReviews: true } });
+  const selected = request({ mode: "contributor", reviewer: { harness: "codex", model: "gpt-6.1-sol", effort: "high" } });
+  try {
+    const result = h.svc.requestReviewSession("s1", selected);
+    assert.ok(result.ok, result.error ?? "review refused");
+    const start = h.starts().at(-1)!;
+    assert.equal(start.spec.agentId, "codex");
+    assert.equal(start.spec.config?.model, "gpt-6.1-sol");
+    assert.equal(start.spec.config?.effort, "high");
+    assert.equal(start.spec.config?.permissionMode, "read-only");
+    assert.equal(start.spec.review?.mode, "contributor");
+    assert.match(h.svc.requestReviewSession("s2", { ...selected, reviewer: { ...selected.reviewer!, model: "missing" } }).error!, /unavailable/u);
+    assert.equal(h.starts().length, 1);
+  } finally { h.db.close(); }
+});
+
+test("contributor reviews select Claude explicitly and cannot bypass exhausted cost ceilings or same-family consent", () => {
+  const h = harness({ driver: "codex-app-server", configuration: true,
+    reviewSession: { ...CAPABILITY, configuration: true, contributorReviews: true } });
+  try {
+    const selected = request({ mode: "contributor", reviewer: { harness: "claude-code", model: "claude-opus-5-5", effort: "high" } });
+    h.db.updateSessionCostBudget("s1", 1, 4);
+    h.db.addSessionUsage("s1", { costUsd: 1 }, 5);
+    assert.match(h.svc.requestReviewSession("s1", selected).error!, /no cost budget left/u);
+    assert.equal(h.starts().length, 0);
+    assert.ok(h.svc.requestReviewSession("s2", selected).ok);
+    assert.equal(h.starts().at(-1)?.spec.agentId, "claude");
+    assert.equal(h.starts().at(-1)?.spec.config?.permissionMode, "dontAsk");
+    assert.match(h.svc.requestReviewSession("s1", request({ mode: "contributor",
+      reviewer: { harness: "codex", model: "gpt-6.1-sol", effort: "high" } })).error!, /same.*family/u);
+  } finally { h.db.close(); }
+});
+
 test("a session requests a review session: a typed reviewer of the other family, launched read-only for its exact head", () => {
   const h = harness();
   try {
@@ -587,6 +641,7 @@ test("review children preserve project attribution and never reserve implementat
     assert.equal(h.db.getSession("s1")!.liveChildCapacity!.occupied, 0);
     assert.equal(h.db.listSessions().find(s => s.id === "s1")!.liveChildCapacity!.occupied, 0);
     assert.equal(h.db.campaignAncestryRoot(id), "none");
+    h.db.setPendingApproval(id, { requestId: "question", kind: "question", title: "Question", options: [] });
     assert.deepEqual(h.db.listSessionDescendantRequestCandidates("s1"), []);
     assert.equal(h.svc.prompt(id, "implement this").status, 409);
   } finally { h.db.close(); }
@@ -642,7 +697,12 @@ test("reviews under a campaign remain outside its membership, counts, requests a
     assert.equal(h.db.isSessionDescendant("campaign", id), false);
     assert.equal(h.db.sessionResultOrchestrator(id), null);
     assert.equal(h.db.campaignBudgets.root(id), null);
+    for (const sessionId of ["s1", id]) {
+      h.db.setPendingApproval(sessionId, { requestId: "question", kind: "question", title: "Question", options: [] });
+    }
     assert.deepEqual(h.db.listSessionDescendantRequestCandidates("campaign").map(s => s.id), ["s1"]);
+    h.db.setPendingApproval("s1", null);
+    h.db.setPendingApproval(id, null);
     const plan = h.svc.recordCampaignPlan("campaign", { items: [{ key: "implementation" }], planComplete: true });
     assert.ok(plan.ok, plan.error ?? "campaign plan refused");
     const workItemId = plan.data!.items[0]!.workItemId;
@@ -1144,6 +1204,39 @@ for (const delivery of ["uncertain", "user-event", "human-cancelled"] as const) 
   } finally { h.db.close(); }
 });
 
+test("review continuations preserve a campaign Codex model or hold when discovery loses it (#4989)", () => {
+  for (const missing of [false, true]) {
+    const h = harness({ driver: "codex-app-server", campaign: true });
+    try {
+      h.db.updateSessionConfig("s1", { model: "gpt-6.1-sol", effort: "high" }, 4);
+      const view = requested(h);
+      if (missing) {
+        h.metadata.agents.find((agent) => agent.id === "codex")!.capabilities!.models = [
+          { id: "gpt-5-codex", default: true },
+        ];
+        h.db.updateRunnerAgents("r", h.metadata.agents, 5);
+      }
+      h.db.updateSessionStatus("s1", "idle", 6);
+      h.svc.onReviewSessionUpdate("r", { type: "review_session_update", sessionId: view.reviewSessionId,
+        state: "completed", output: report(), round: ROUND, verdict: VALID } as never);
+      assert.equal(h.db.getSession("s1")!.model, "gpt-6.1-sol");
+      assert.equal(h.db.getSession("s1")!.effort, "high");
+      assert.equal(continuationCommands(h).size, missing ? 0 : 1);
+      if (missing) {
+        assert.equal(h.db.reviewSessions.view(view.reviewSessionId)!.continuation, "pending");
+        const errors = () => h.db.listEvents("s1").filter((event) => event.payload.kind === "error");
+        assert.match(JSON.stringify(errors()), /gpt-6.1-sol.*Rediscover/);
+        h.svc.retryDuePrompts();
+        h.svc.retryDuePrompts();
+        assert.equal(errors().length, 1, "retries do not repeat the visible refusal");
+      } else {
+        const commands = h.sent.filter((message) => message.type === "durable_session_command");
+        assert.ok(commands.some((message) => JSON.stringify(message).includes('"model":"gpt-6.1-sol"')));
+      }
+    } finally { h.db.close(); }
+  }
+});
+
 test("a finished review owes its idle requester exactly one continuation, delivered durably", () => {
   const h = harness();
   try {
@@ -1554,8 +1647,8 @@ test("a campaign member's review reserves allowance and settles actual usage wit
       assert.deepEqual(start.spec.campaignBudgetDispatch, h.db.campaignBudgets.dispatch(id));
       assert.equal(start.spec.config?.costBudgetUsd, allocation.costUsd);
       assert.equal(start.spec.config?.maxToolCalls, allocation.toolCalls);
-      // Two of four slots are free, so the review is a third claimant on the free capacity (#3618).
-      assert.equal(allocation.costUsd, before.remaining.costUsd! / 3, "uses free campaign capacity, not the requester's reserved allocation");
+      // Two free worker slots plus four review claimants share the free capacity.
+      assert.equal(allocation.costUsd, before.remaining.costUsd! / 6, "uses free campaign capacity, not the requester's reserved allocation");
       assert.equal(h.db.campaignBudgets.view("root")!.outstanding.costUsd, before.outstanding.costUsd + allocation.costUsd!);
       assert.equal(h.db.campaignBudgets.view("root")!.occupied, before.occupied);
       assert.equal(h.db.getSession(id)!.parentSessionId, "s1", "display parentage grants no descendant authority");
@@ -1590,7 +1683,32 @@ test("an authenticated prelaunch review checkpoint returns the reservation witho
     const review = requested(h);
     const id = review.reviewSessionId;
     const checkpoint = { generation: h.starts()[0]!.spec.campaignBudgetDispatch!.generation, historyEpoch: 0, throughSeq: 0, costUsd: 0 };
-    h.svc.onReviewSessionUpdate("r", { type: "review_session_update", sessionId: id, state: "failed", reason: "the review snapshot could not be prepared" });
+    const snapshotFailure: ReviewSnapshotFailure = {
+      stage: "mirror_fetch", cause: "timeout", retryable: true, correlationId: "16a693ed-dfff-4377-85d8-490566856bbf",
+    };
+    const report = { type: "review_session_update", sessionId: id, state: "failed", reason: "the review snapshot could not be prepared",
+      snapshotFailure: { ...snapshotFailure, detail: "https://user:fixture-password@forge.invalid /private/path" } } as const;
+    h.svc.onReviewSessionUpdate("other-runner", report);
+    assert.equal(h.svc.reviewSessionView("s1", id).data?.snapshotFailure, undefined);
+    h.svc.onReviewSessionUpdate("r", report);
+    h.svc.onReviewSessionUpdate("r", report);
+    const result = h.svc.reviewSessionView("s1", id).data!;
+    assert.deepEqual(result.snapshotFailure, snapshotFailure);
+    assert.equal(result.verdict, null);
+    assert.equal(result.round, null);
+    assert.equal(result.reason, report.reason);
+    const events = h.db.listEvents("s1").filter((event) => event.payload.kind === "error");
+    assert.equal(events.length, 1, "one event is visible while the continuation is held, including after a replay");
+    const diagnosis = /mirror fetch \(the forge connection timed out\)\. Retryable: yes\. Correlation ID: 16a693ed-dfff-4377-85d8-490566856bbf/u;
+    assert.match(JSON.stringify(events), diagnosis);
+    assert.equal(continuationCommands(h).size, 0);
+    h.db.setWorktreePath("s1", "/repo/worktrees/s1");
+    h.db.updateSessionStatus("s1", "idle", 10);
+    h.svc.retryDuePrompts();
+    const continuations = [...continuationCommands(h).values()];
+    assert.equal(continuations.length, 1);
+    assert.match(continuations[0]!, diagnosis);
+    assert.doesNotMatch(JSON.stringify({ result, events, continuations }), /fixture-password|forge\.invalid|private\/path/u);
     h.db.reconcileRunnerHistory(id, 0, 0);
     h.svc.onSessionStatus(id, "failed", undefined, undefined, "other-runner", undefined, undefined, checkpoint);
     await new Promise((resolve) => setImmediate(resolve));
@@ -1605,6 +1723,25 @@ test("an authenticated prelaunch review checkpoint returns the reservation witho
     h.svc.recoverCampaignBudgetAllocations("r");
     assert.equal(h.db.campaignBudgets.active(id), false, "recovery cannot mint a new reservation for a finished review");
     assert.ok(h.svc.requestReviewSession("s1", request()).ok);
+  } finally { h.db.close(); }
+});
+
+test("the control plane retains the generic reason for legacy or malformed snapshot failure details", () => {
+  const h = harness();
+  try {
+    for (const snapshotFailure of [undefined,
+      { stage: "mirror_fetch", cause: "/private/path", retryable: false, correlationId: "16a693ed-dfff-4377-85d8-490566856bbf" },
+      { stage: "mirror_fetch", cause: "timeout", retryable: true, correlationId: "https://user:secret@forge.invalid" },
+    ]) {
+      const id = requested(h).reviewSessionId;
+      h.svc.onReviewSessionUpdate("r", { type: "review_session_update", sessionId: id, state: "failed",
+        reason: "the review snapshot could not be prepared", snapshotFailure: snapshotFailure as ReviewSnapshotFailure | undefined });
+      const result = h.svc.reviewSessionView("s1", id).data!;
+      assert.equal(result.state, "failed");
+      assert.equal(result.reason, "the review snapshot could not be prepared");
+      assert.equal(result.snapshotFailure, undefined);
+    }
+    assert.deepEqual(h.db.listEvents("s1").filter((event) => event.payload.kind === "error"), []);
   } finally { h.db.close(); }
 });
 
@@ -1676,6 +1813,49 @@ test("review admission and spending remain available with every campaign worker 
   } finally { h.db.close(); }
 });
 
+test("one occupied worker can review two different PRs concurrently (#4545)", () => {
+  const h = harness({ campaign: true });
+  try {
+    h.db.deleteSession("s2");
+    h.enableCampaign({ concurrency: 1 });
+    requested(h);
+    const second = h.svc.requestReviewSession("s1", request({ pullRequest: { repository: "picoduck/wollipog", number: 4545 } }));
+    assert.ok(second.ok, second.error ?? "second PR review refused");
+    assert.equal(h.starts().length, 2);
+    assertConserved(h);
+  } finally { h.db.close(); }
+});
+
+test("default workers leave capacity for one review each at full concurrency (#4545)", () => {
+  for (const concurrency of [1, 2, 3, 4]) for (const total of [100, 2 * concurrency + 1]) for (const resource of ["cost", "tools", "both"] as const) {
+    const h = harness({ campaign: true, driver: "codex-app-server" });
+    try {
+      h.db.deleteSession("s1"); h.db.deleteSession("s2");
+      h.enableCampaign({ concurrency, costUsd: resource === "tools" ? undefined : total,
+        toolCalls: resource === "cost" ? undefined : total });
+      const workers: string[] = [];
+      for (let n = 0; n < concurrency; n++) {
+        const created = h.svc.createSession({ runnerId: "r", workspaceId: "w", agentId: "codex",
+          config: { model: "gpt-6.1-sol" }, prompt: "Implement authorized #3371" },
+        undefined, undefined, false, false, false, { parentSessionId: "root" });
+        assert.ok(created.ok, created.error ?? "worker admission refused");
+        workers.push(created.data!.id);
+      }
+      assert.equal(h.db.campaignBudgets.view("root")!.occupied, concurrency);
+      for (const id of workers) {
+        const review = requested(h, id);
+        const allocation = h.db.campaignBudgets.allocation(review.reviewSessionId)!;
+        if (resource !== "tools") assert.ok(allocation.costUsd! > 0);
+        if (resource !== "cost") assert.ok(allocation.toolCalls! > 0);
+        const view = h.db.campaignBudgets.view("root")!;
+        if (resource !== "tools") assert.ok(view.actual.costUsd + view.outstanding.costUsd <= total + 1e-9);
+        if (resource !== "cost") assert.ok(view.actual.toolCalls + view.outstanding.toolCalls <= total);
+      }
+      for (const id of workers) assert.ok(h.db.reviewSessions.activeFor(id), "all reviews remain concurrent");
+    } finally { h.db.close(); }
+  }
+});
+
 /** Spend plus every outstanding reservation stays within the authorized allowance. */
 function assertConserved(h: ReturnType<typeof harness>) {
   const view = h.db.campaignBudgets.view("root")!;
@@ -1719,14 +1899,14 @@ test("at partial worker concurrency a review leaves each free slot at least its 
       const free = concurrency - before.occupied;
       assert.ok(free >= 1, `${concurrency}: a worker slot is free`);
       const first = h.db.campaignBudgets.allocation(requested(h, "s1").reviewSessionId)!;
-      assert.equal(first.costUsd, before.remaining.costUsd! / Math.max(2, free + 1), `${concurrency}`);
+      assert.equal(first.costUsd, before.remaining.costUsd! / (free + concurrency), `${concurrency}`);
       const between = assertConserved(h);
       assert.ok(between.remaining.costUsd! / free >= first.costUsd! - 1e-9, `${concurrency}: each free slot keeps a share as large as the review's`);
       const second = h.db.campaignBudgets.allocation(requested(h, "s2").reviewSessionId)!;
-      assert.equal(second.costUsd, between.remaining.costUsd! / Math.max(2, free + 1), `${concurrency}`);
-      // A worker admitted next still divides what is left among the free slots, as before.
+      assert.equal(second.costUsd, between.remaining.costUsd! / (free + concurrency - 1), `${concurrency}`);
+      // Default workers leave the remaining review claimants their shares.
       const worker = h.db.campaignBudgets.prepare("root", "next-worker", {});
-      assert.equal(worker.costUsd, assertConserved(h).remaining.costUsd! / free, `${concurrency}`);
+      assert.equal(worker.costUsd, assertConserved(h).remaining.costUsd! / (free + concurrency - 2), `${concurrency}`);
     } finally { h.db.close(); }
   }
 });
@@ -1820,7 +2000,7 @@ test("campaign reviews require accounting-aware runners and priced models, while
     unpriced.enableCampaign();
     unpriced.db.setUsageRateTable(new Map([["claude-opus-5-5", { inputCostPerToken: 0.000001, outputCostPerToken: 0.000001,
       cacheReadCostPerToken: 0.000001, cacheCreationCostPerToken: 0.000001 }]]));
-    assert.match(unpriced.svc.requestReviewSession("s1", request()).error!, /unavailable or unpriced/);
+    assert.match(unpriced.svc.requestReviewSession("s1", request()).error!, /unpriced for model "gpt-6\.1-sol"/);
     assert.equal(unpriced.db.campaignBudgets.members("root").length, 3);
     assert.equal(unpriced.starts().length, 0);
   } finally { unpriced.db.close(); }
@@ -2230,13 +2410,119 @@ test("Automatic reviewer models resolve catalog placeholders before the immutabl
 });
 
 
-function campaignReviewChild(h: ReturnType<typeof harness>, id = "snapshot-child") {
-  const result = h.svc.createSession({ runnerId: "r", workspaceId: "w", agentId: "claude", title: id, useWorktree: true,
-    config: { model: "claude-opus-5-5", effort: "high" } }, undefined, undefined, false, false, false, { parentSessionId: "root" });
+function campaignReviewChild(h: ReturnType<typeof harness>, id = "snapshot-child", agentId = "claude") {
+  const result = h.svc.createSession({ runnerId: "r", workspaceId: "w", agentId, title: id, useWorktree: true,
+    config: { model: agentId === "claude" ? "claude-opus-5-5" : "gpt-6.1-sol", effort: "high" } },
+    undefined, undefined, false, false, false, { parentSessionId: "root" });
   assert.ok(result.ok && result.data, result.error ?? "child creation refused");
   h.db.updateSessionStatus(result.data.id, "running", Date.now());
   return result.data;
 }
+
+for (const scenario of ["mapped alias", "pinned model", "unpriced mapping", "missing mapping", "incompatible pin", "contributor selection"] as const) {
+  test(`cost-protected review admission: ${scenario}`, () => {
+    const pricedPin = "claude-opus-5-5";
+    const pin = scenario === "unpriced mapping" || scenario === "pinned model" ? "claude-opus-99" : pricedPin;
+    const model = scenario === "pinned model" ? pricedPin : "opus";
+    const h = harness({ campaign: true, configuration: true, driver: "codex-app-server",
+      reviewSession: { ...CAPABILITY, configuration: true, contributorReviews: true } });
+    try {
+      h.enableCampaign();
+      const caps = h.metadata.agents.find(agent => agent.id === "claude")!.capabilities!;
+      caps.models.push({ id: "opus", displayName: "Opus 5.5", efforts: ["high"] });
+      h.db.registerRunner(h.metadata, 4, PROTOCOL_VERSION);
+      const user = h.db.localIdentityContext().userId;
+      h.db.reviewSettings.set(user, null, { version: 1, roundBudget: 4, reviewers: [{
+        implementer: { driver: "codex-app-server", agentId: "codex", context: { kind: "native" } },
+        harness: "claude-code", model, effort: "high", allowSameFamily: false,
+      }] });
+      const child = campaignReviewChild(h, "snapshot-child", "codex");
+      assert.equal(child.reviewPolicy?.reviewModel, model);
+      assert.equal(child.reviewPolicy?.source, "user_default");
+      // Update runner discovery after this child has already captured the alias.
+      caps.modelSource = "live";
+      if (scenario !== "missing mapping") caps.models.find(entry => entry.id === "opus")!.providerResolvedModelId = pin;
+      if (pin !== pricedPin) caps.models.push({ id: pin, efforts: ["high"] });
+      if (scenario === "incompatible pin") caps.models.find(entry => entry.id === pin)!.efforts = ["low"];
+      const otherPricedModel = `${pricedPin}[1m]`;
+      caps.models.push({ id: otherPricedModel, efforts: ["high"] });
+      h.db.registerRunner(h.metadata, 5, PROTOCOL_VERSION);
+
+      const before = h.db.campaignBudgets.view("root")!;
+      const starts = h.starts().length;
+      const reviewer = { harness: "claude-code" as const, model, effort: "high" };
+      if (scenario === "contributor selection") {
+        const conflict = h.svc.requestReviewSession(child.id, request({
+          mode: "contributor", reviewer: { ...reviewer, model: otherPricedModel },
+        }));
+        assert.equal(conflict.status, 409);
+        assert.match(conflict.error!, /conflicts with the session's captured/);
+        assert.equal(h.starts().length, starts);
+        assert.deepEqual(h.db.campaignBudgets.view("root")!.outstanding, before.outstanding);
+      }
+      const review = h.svc.requestReviewSession(child.id,
+        scenario === "contributor selection" ? request({ mode: "contributor", reviewer }) : request());
+      if (scenario === "unpriced mapping" || scenario === "missing mapping" || scenario === "incompatible pin") {
+        assert.equal(review.status, 409);
+        const refused = scenario === "unpriced mapping" ? pin : model;
+        assert.ok(review.error?.includes(`unpriced for model "${refused}"`), review.error ?? "missing pricing refusal");
+        assert.equal(h.starts().length, starts);
+        assert.deepEqual(h.db.campaignBudgets.view("root")!.outstanding, before.outstanding);
+        return;
+      }
+      assert.ok(review.ok && review.data, review.error ?? "review was not admitted");
+      const reviewId = review.data.reviewSessionId;
+      const start = h.starts().at(-1)!;
+      const allocation = h.db.campaignBudgets.allocation(reviewId)!;
+      assert.equal(start.spec.config?.model, pricedPin);
+      assert.equal(start.spec.review?.configuration?.model, pricedPin);
+      assert.equal(start.spec.review?.configuration?.effort, "high");
+      assert.equal(start.spec.config?.costBudgetUsd, allocation.costUsd);
+      assert.ok(allocation.costUsd! > 0);
+      assert.equal(h.db.campaignBudgets.view("root")!.outstanding.costUsd, before.outstanding.costUsd + allocation.costUsd!);
+      h.svc.onSessionEvent(reviewId, { kind: "token_usage", model: pricedPin, inputTokens: 2_000_000 }, 1, 6, "r");
+      assert.equal(h.db.campaignBudgets.view("root")!.actual.costUsd, 2);
+      assert.equal(h.db.getSession(child.id)?.reviewPolicy?.reviewModel, model);
+    } finally { h.db.close(); }
+  });
+}
+
+test("contributor reviewer selection cannot replace captured campaign or Automatic policy", () => {
+  for (const fixed of [true, false]) {
+    const h = harness({ campaign: true, configuration: true,
+      reviewSession: { ...CAPABILITY, configuration: true, contributorReviews: true },
+      ...(fixed ? { reviewPolicy: { reviewHarness: "codex" as const, reviewModel: "gpt-6.1-sol", reviewEffort: "high", reviewRoundBudget: 2 } } : {}) });
+    try {
+      const child = campaignReviewChild(h);
+      const reviewer = { harness: "codex" as const, model: "gpt-6.1-sol", effort: "high" };
+      const before = h.starts().length;
+      for (const changed of [{ harness: "claude-code" as const }, { model: "other" }, { effort: "low" }]) {
+        const result = h.svc.requestReviewSession(child.id, request({ mode: "contributor", reviewer: { ...reviewer, ...changed } }));
+        assert.match(result.error!, /conflicts.*review policy/u);
+      }
+      assert.equal(h.starts().length, before, "conflicting selections never launch or reserve a review");
+      const matching = h.svc.requestReviewSession(child.id, request({ mode: "contributor", reviewer }));
+      assert.ok(matching.ok, matching.error ?? "matching policy refused");
+      assert.equal(h.starts().at(-1)?.spec.config?.model, reviewer.model);
+      assert.equal(h.starts().at(-1)?.spec.review?.history?.roundBudget, fixed ? 2 : 4);
+    } finally { h.db.close(); }
+  }
+});
+
+test("contributor reviewer selection cannot replace current owner-configured settings", () => {
+  const h = harness({ configuration: true,
+    reviewSession: { ...CAPABILITY, configuration: true, contributorReviews: true } });
+  try {
+    h.db.reviewSettings.set(h.db.localIdentityContext().userId, null, { version: 1, roundBudget: 2, reviewers: [{
+      implementer: { agentId: "claude", driver: "claude-code", context: { kind: "native" } },
+      harness: "codex", model: "gpt-6.1-sol", effort: "high", allowSameFamily: false,
+    }] });
+    const before = h.starts().length;
+    assert.match(h.svc.requestReviewSession("s1", request({ mode: "contributor",
+      reviewer: { harness: "codex", model: "gpt-6.1-sol", effort: "low" } })).error!, /conflicts.*review policy/u);
+    assert.equal(h.starts().length, before);
+  } finally { h.db.close(); }
+});
 
 test("campaign review fields are captured at child launch and fixed policy wins over later personal changes", () => {
   const h = harness({ campaign: true, configuration: true, reviewPolicy: {
@@ -2377,4 +2663,162 @@ test("legacy campaigns keep live personal settings and all-Automatic new campaig
       assert.equal(review.spec.review?.configuration !== undefined, legacy);
     } finally { h.db.close(); }
   }
+});
+
+test("owner-launched Custom campaign admits reviews for registered-workspace children with stored workspace_path", () => {
+  for (const driver of ["codex-app-server", "claude-code"] as const) {
+    const h = harness({ driver, configuration: true });
+    try {
+      const identity = h.db.localIdentityContext();
+      h.db.setUsageRateTable(new Map(["claude-opus-5-5", "gpt-6.1-sol"].map((model) => [model,
+        { inputCostPerToken: 0.000001, outputCostPerToken: 0.000001, cacheReadCostPerToken: 0.000001, cacheCreationCostPerToken: 0.000001 }])));
+      const policy = resolveOrchestratorCampaignPolicy(DEFAULT_ORCHESTRATOR_DEFAULTS, "system_default");
+      policy.issueScope = { repository: "picoduck/wollipog", issueNumbers: [4941], revision: 1,
+        authorizedByUserId: identity.userId, authorizedAt: 1 };
+      policy.issueNumbers = [4941];
+      const budget: CampaignBudgetAuthority = {
+        version: 1, accounting: "managed_workers_only", unpriced: "stop", costUsd: 140, toolCalls: 140, concurrency: 4, acceptedFollowUps: 0,
+      };
+      h.db.createHumanCampaignLaunch({
+        id: "custom-root", runnerId: "r", workspaceId: "w", agentId: "claude", title: "Custom Campaign",
+        useWorktree: false, driver: "claude-code", config: { model: "claude-opus-5-5" }, now: 2,
+        role: "orchestrator", orchestratorPolicy: policy, creationActor: "human",
+        parentControlPolicy: { decisions: { ...HUMAN_ONLY_PARENT_CONTROL_POLICY } },
+        scope: { organizationId: identity.organizationId, owner: { kind: "user", userId: identity.userId } },
+      }, { ...identity, kind: "human", actorId: identity.userId }, "custom-launch", "a".repeat(64), budget);
+      h.db.updateSessionStatus("custom-root", "running", 3);
+      h.db.setSessionWorkspacePath("custom-root", "/repo");
+
+      const childAgent = driver === "codex-app-server" ? "codex" : "claude";
+      const childModel = driver === "codex-app-server" ? "gpt-6.1-sol" : "claude-opus-5-5";
+      const createdChild = h.svc.createSession({
+        runnerId: "r", workspaceId: "w", agentId: childAgent, title: "Child", useWorktree: true,
+        config: { model: childModel },
+      }, undefined, undefined, false, false, false, { parentSessionId: "custom-root" });
+      assert.ok(createdChild.ok && createdChild.data, createdChild.error ?? "child creation refused");
+      const childId = createdChild.data!.id;
+      h.db.updateSessionStatus(childId, "running", 4);
+      // Runner snapshots populate `sessions.workspace_path` for registered workspaces too.
+      h.db.setSessionWorkspacePath(childId, "/repo");
+      assert.equal(h.db.getAdHocWorkspacePath(childId), "/repo");
+      h.sent.length = 0;
+
+      const before = h.db.campaignBudgets.view("custom-root")!;
+      const view = requested(h, childId);
+      const reviewId = view.reviewSessionId;
+      const start = h.starts()[0]!;
+      const allocation = h.db.campaignBudgets.allocation(reviewId)!;
+      assert.equal(h.db.getSession(reviewId)!.workspaceId, "w");
+      assert.equal(start.spec.workspaceId, "w");
+      assert.equal(start.spec.workspacePath, "/repo");
+      assert.equal(h.db.campaignBudgets.root(reviewId), "custom-root");
+      assert.deepEqual(start.spec.campaignBudgetDispatch, h.db.campaignBudgets.dispatch(reviewId));
+      assert.equal(start.spec.config?.costBudgetUsd, allocation.costUsd);
+      assert.equal(start.spec.config?.maxToolCalls, allocation.toolCalls);
+      assert.equal(h.db.campaignBudgets.view("custom-root")!.outstanding.costUsd, before.outstanding.costUsd + allocation.costUsd!);
+
+      h.db.addSessionUsage(reviewId, { costUsd: 2.5 }, 5);
+      h.db.appendEvent(reviewId, { kind: "tool_call", toolCallId: "read", title: "Read", status: "completed" }, 6);
+      assert.equal(h.db.campaignBudgets.view("custom-root")!.actual.costUsd, 2.5);
+      assert.equal(h.db.campaignBudgets.view("custom-root")!.actual.toolCalls, 1);
+
+      // Reconnect recovery preserves the review session even after its snapshot records the review checkout path.
+      h.db.setSessionWorkspacePath(reviewId, "/runner/review-checkout");
+      h.db.updateSessionStatus(reviewId, "running", 7);
+      h.sent.length = 0;
+      h.svc.recoverCampaignBudgetAllocations("r");
+      assert.equal(h.db.getSession(reviewId)!.status, "running");
+      assert.ok(h.sent.some((message) => message.type === "rearm_governance" && message.sessionId === reviewId));
+    } finally { h.db.close(); }
+  }
+});
+
+test("owner-launched Custom campaign still refuses reviews outside the root's approved Location", () => {
+  const scenarios = ["other-runner", "other-workspace", "ad-hoc", "refiled-directory"] as const;
+  for (const scenario of scenarios) {
+    const h = harness({ driver: "codex-app-server", configuration: true });
+    try {
+      const identity = h.db.localIdentityContext();
+      h.db.setUsageRateTable(new Map(["claude-opus-5-5", "gpt-6.1-sol"].map((model) => [model,
+        { inputCostPerToken: 0.000001, outputCostPerToken: 0.000001, cacheReadCostPerToken: 0.000001, cacheCreationCostPerToken: 0.000001 }])));
+      const metadataWithExtraWorkspace: RunnerMetadata = {
+        ...h.metadata,
+        workspaces: [...h.metadata.workspaces, { id: "w2", name: "Other Repo", path: "/repo-other" }],
+      };
+      h.db.registerRunner(metadataWithExtraWorkspace, 2, PROTOCOL_VERSION);
+      h.db.registerRunner({ ...h.metadata, runnerId: "r2", hostname: "test-2" }, 2, PROTOCOL_VERSION);
+
+      const policy = resolveOrchestratorCampaignPolicy(DEFAULT_ORCHESTRATOR_DEFAULTS, "system_default");
+      policy.issueScope = { repository: "picoduck/wollipog", issueNumbers: [4941], revision: 1,
+        authorizedByUserId: identity.userId, authorizedAt: 1 };
+      policy.issueNumbers = [4941];
+      const budget: CampaignBudgetAuthority = {
+        version: 1, accounting: "managed_workers_only", unpriced: "stop", costUsd: 140, toolCalls: 140, concurrency: 4, acceptedFollowUps: 0,
+      };
+      h.db.createHumanCampaignLaunch({
+        id: "custom-root", runnerId: "r", workspaceId: "w", agentId: "claude", title: "Custom Campaign",
+        useWorktree: false, driver: "claude-code", config: { model: "claude-opus-5-5" }, now: 2,
+        role: "orchestrator", orchestratorPolicy: policy, creationActor: "human",
+        parentControlPolicy: { decisions: { ...HUMAN_ONLY_PARENT_CONTROL_POLICY } },
+        scope: { organizationId: identity.organizationId, owner: { kind: "user", userId: identity.userId } },
+      }, { ...identity, kind: "human", actorId: identity.userId }, "custom-launch", "b".repeat(64), budget);
+      h.db.updateSessionStatus("custom-root", "running", 3);
+
+      const childId = `child-${scenario}`;
+      const runnerId = scenario === "other-runner" ? "r2" : "r";
+      const workspaceId = scenario === "other-workspace" ? "w2" : scenario === "ad-hoc" ? null : "w";
+      const workspacePath = scenario === "other-workspace" ? "/repo-other"
+        : scenario === "ad-hoc" || scenario === "refiled-directory" ? "/elsewhere" : "/repo";
+      h.db.createSession({
+        id: childId, parentSessionId: "custom-root", runnerId, workspaceId, workspacePath,
+        agentId: "codex", title: childId, useWorktree: true, driver: "codex-app-server",
+        config: { model: "gpt-6.1-sol" }, now: 4, creationActor: "agent",
+        scope: { organizationId: identity.organizationId, owner: { kind: "user", userId: identity.userId } },
+      });
+      h.db.updateSessionStatus(childId, "running", 5);
+      const membersBefore = h.db.campaignBudgets.members("custom-root");
+      h.sent.length = 0;
+
+      const refused = h.svc.requestReviewSession(childId, request());
+      assert.equal(refused.ok, false, scenario);
+      assert.equal(refused.status, 409, scenario);
+      assert.match(refused.error!, /Custom campaign allowance requires its approved root Location and accounting support/u, scenario);
+      assert.equal(h.starts().length, 0, scenario);
+      assert.deepEqual(h.db.campaignBudgets.members("custom-root"), membersBefore, scenario);
+    } finally { h.db.close(); }
+  }
+});
+
+test("Full Control campaign review admission stays intact when the child row stores workspace_path", () => {
+  const h = harness({ campaign: true, driver: "codex-app-server" });
+  try {
+    h.enableCampaign();
+    h.db.setSessionWorkspacePath("root", "/repo");
+    h.db.setSessionWorkspacePath("s1", "/repo");
+    const view = requested(h);
+    const start = h.starts()[0]!;
+    assert.equal(h.db.getSession(view.reviewSessionId)!.workspaceId, "w");
+    assert.equal(start.spec.workspaceId, "w");
+    assert.equal(start.spec.workspacePath, "/repo");
+    assert.equal(h.db.campaignBudgets.root(view.reviewSessionId), "root");
+  } finally { h.db.close(); }
+});
+
+test("ad-hoc non-campaign review requester still forwards its ad-hoc workspacePath", () => {
+  const h = harness({ driver: "codex-app-server" });
+  try {
+    const identity = h.db.localIdentityContext();
+    h.db.createSession({
+      id: "adhoc-child", runnerId: "r", workspaceId: null, workspacePath: "/repos/adhoc",
+      agentId: "codex", title: "Ad-hoc", useWorktree: true, driver: "codex-app-server", config: {}, now: 4,
+      creationActor: "human",
+      scope: { organizationId: identity.organizationId, owner: { kind: "user", userId: identity.userId } },
+    });
+    h.db.updateSessionStatus("adhoc-child", "running", 5);
+    const view = requested(h, "adhoc-child");
+    const start = h.starts()[0]!;
+    assert.equal(h.db.getSession(view.reviewSessionId)!.workspaceId, null);
+    assert.equal(start.spec.workspaceId, null);
+    assert.equal(start.spec.workspacePath, "/repos/adhoc");
+  } finally { h.db.close(); }
 });

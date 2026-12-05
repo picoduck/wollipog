@@ -13,10 +13,10 @@ import type {
   OutboundEventDeliveryView,
   OutboundEventSubscriptionView,
   ProjectView,
+  ProviderAccountSelectionPreview,
   RunnerView,
   SessionView,
   UiSnapshotMessage,
-  WorkflowDefinition,
 } from "@wollipog/protocol";
 import { AUTOMATION_TARGET_INSTALLATION_UNAVAILABLE, AUTOMATION_TARGET_UNAVAILABLE } from "@wollipog/protocol";
 import { api, ApiError, type ApiClient } from "../api.js";
@@ -25,7 +25,6 @@ import { AutomationsView } from "../components/AutomationsView.js";
 import { AutomationEditor } from "../components/AutomationEditor.js";
 import { AutomationDetail } from "../components/AutomationDetail.js";
 import { FeedbackProvider } from "../components/FeedbackProvider.js";
-import { setExperimentFlag } from "../experiments.js";
 import { viewFromPath, viewPath, type ViewNavigation } from "../navigation.js";
 import { StoreProvider, useStoreSelector } from "../store.js";
 import { UI_SOCKET_OPEN, type UiConnectionRuntime, type UiSocket } from "../ui-transport.js";
@@ -66,6 +65,47 @@ if (params.has("capabilities")) runner.agents[0]!.capabilities = {
   supportsImages: false,
   supportsApprovals: true,
 };
+if (params.has("managedLatest")) {
+  Object.assign(runner.agents[0]!, {
+    driver: "pi",
+    capabilities: {
+      modelSource: "live",
+      models: [
+        { id: "anthropic/claude-opus-5", displayName: "Opus 5", efforts: ["low"] },
+        { id: "anthropic/claude-opus-5-5", displayName: "Opus 5.5", efforts: ["high"] },
+      ],
+      effortLevels: ["low", "high"], permissionModes: [], slashCommands: [],
+      supportsImages: true, supportsApprovals: false,
+    },
+  });
+}
+
+// `?accounts=priority|default|none` gives the machine two Claude accounts and answers the account
+// preview (#4512) as its Priority Order, its Default Account, or a Priority Order nothing can start.
+const accountPolicy = params.get("accounts");
+const accountPreview: ProviderAccountSelectionPreview | null = accountPolicy === "priority" ? {
+  provider: "claude", mode: "priority", policyRevision: 2, status: "selected", source: "priority", accountId: "work",
+  candidates: [
+    { accountId: "personal", position: 1, eligible: false, reason: "usage_exhausted", limitLabel: "Session Window" },
+    { accountId: "work", position: 2, eligible: true, selected: true },
+  ], enforcement: "enforced", generatedAt: 1,
+} : accountPolicy === "default" ? {
+  provider: "claude", mode: "fixed", policyRevision: 1, status: "selected", source: "fixed_default", accountId: "work",
+  candidates: [], enforcement: "enforced", generatedAt: 1,
+} : accountPolicy === "none" ? {
+  provider: "claude", mode: "priority", policyRevision: 3, status: "choice_required", source: "none", refusal: "no_eligible_account",
+  candidates: [
+    { accountId: "personal", position: 1, eligible: false, reason: "usage_exhausted", limitLabel: "Session Window" },
+    { accountId: "work", position: 2, eligible: false, reason: "signed_out" },
+  ], enforcement: "enforced", generatedAt: 1,
+} : null;
+// Email-shaped labels, so Hide Account Emails has something to mask.
+const personalEmail = "personal@example.com";
+const workEmail = "work@example.com";
+if (accountPreview) runner.providerAccounts = [
+  { id: "personal", label: personalEmail, provider: "claude", authStatus: "authenticated" },
+  { id: "work", label: workEmail, provider: "claude", authStatus: accountPolicy === "none" ? "unauthenticated" : "authenticated" },
+];
 
 const items: AutomationSchedule[] = [
   {
@@ -116,6 +156,17 @@ const items: AutomationSchedule[] = [
   },
 ];
 
+if (params.has("managedLatest")) {
+  const target = {
+    id: "host-worktree", runnerId: runner.runnerId, name: "Runner Host Worktree",
+    kind: "local", workspaceStrategy: "worktree", adapter: "host", available: true,
+    boundaries: { filesystem: "worktree", network: "inherit", secrets: "runner_local", billing: "agent_account" },
+  } as const;
+  runner.executionTargets = [target];
+  const action = items[0]?.action;
+  if (action?.kind === "create_session") action.request.executionTargetId = target.id;
+}
+
 // `waiting-target=installation` shows the control plane's other waiting reason.
 const targetReason = params.get("waiting-target") === "installation"
   ? AUTOMATION_TARGET_INSTALLATION_UNAVAILABLE : AUTOMATION_TARGET_UNAVAILABLE;
@@ -161,67 +212,6 @@ if (alternateRunner) items[0]!.runnerPolicy = { kind: "alternate", targets: [{
   } },
 }] };
 
-const workflowSwitchRunner: RunnerView | null = params.has("workflow-machine-switch") ? {
-  ...runner,
-  runnerId: "runner-2",
-  hostname: "second-box",
-  protocolVersion: 175,
-  agents: [
-    { ...runner.agents[0]!, name: "Configured Agent", driver: "acp", installation: undefined },
-    { ...runner.agents[0]!, id: "new-agent", name: "Discovered Agent", installation: {
-      id: "system", path: "/usr/bin/agent", via: "path", selection: "selected",
-    } },
-  ],
-  workspaces: [{ id: "workspace-2", name: "Second", path: "/home/misko/second" }],
-} : null;
-const workflowDefinitions: WorkflowDefinition[] = workflowSwitchRunner ? [{
-  workflowId: "workflow-1", version: 1, name: "Audit Workflow", source: "custom",
-  maxTransitions: 1, createdBy: { kind: "human", id: "e2e" }, createdAt: 1, edges: [],
-  nodes: [{ nodeId: "audit", kind: "agent", role: "auditor", agentId: "agent-1",
-    inputs: [], outputs: [], retry: { maxAttempts: 1, backoffMs: 0 }, timeoutMs: 1_000 }],
-}] : [];
-if (workflowSwitchRunner) {
-  runner.protocolVersion = 175;
-  runner.agents[0]!.installation = {
-    id: "system", path: "/usr/bin/agent", via: "path", selection: "selected",
-  };
-  items[0]!.action = { kind: "workflow_run", request: {
-    runnerId: "runner-1", workspaceId: "workspace-1", workflowId: "workflow-1", task: "Audit",
-    agentBindings: { "agent-1": "agent-1" },
-    ...(params.has("orchestrator-bound") || params.has("orchestrator-unbound")
-      ? { orchestratorAgentId: "agent-1" } : {}),
-  }, installationBindings: { "role:agent-1": {
-    driver: "claude-code", context: { kind: "native" }, installationId: "system",
-  }, ...(params.has("orchestrator-bound") ? { orchestrator: {
-    driver: "claude-code" as const, context: { kind: "native" as const }, installationId: "system",
-  } } : {}) } };
-}
-
-if (params.has("inherited-alternate-pins") && workflowSwitchRunner) {
-  const oldAgent = runner.agents[0]!;
-  const newAgent = { ...oldAgent, id: "new-agent", name: "New Agent", driver: "codex-app-server" as const,
-    installation: { id: "new", path: "/usr/bin/codex", via: "path" as const, selection: "selected" as const } };
-  runner.agents.push(newAgent);
-  workflowSwitchRunner.agents = [oldAgent, newAgent];
-  items[0]!.runnerPolicy = { kind: "alternate", targets: [{
-    runnerId: "runner-2", workspaceId: "workspace-2",
-    installationBindings: {
-      "role:agent-1": { driver: "claude-code", context: { kind: "native" }, installationId: "system" },
-      orchestrator: { driver: "claude-code", context: { kind: "native" }, installationId: "system" },
-    },
-  }] };
-}
-
-// Every saved workflow pin, primary and alternate, names an installation the Machines no longer have.
-if (params.has("unavailable-pins")) {
-  const first = items[0]!;
-  const bindings = [
-    ...(first.action.kind === "workflow_run" ? [first.action.installationBindings] : []),
-    ...(first.runnerPolicy.kind === "alternate" ? first.runnerPolicy.targets.map((target) => target.installationBindings) : []),
-  ];
-  for (const binding of bindings.flatMap((entry) => Object.values(entry ?? {}))) binding.installationId = "missing";
-}
-
 // The Automation editor's scenarios (#2967).
 // `other-machine-offline`: the first automation falls back to another machine, which is offline.
 const offlineRunner: RunnerView | null = params.has("other-machine-offline") ? {
@@ -236,27 +226,15 @@ if (offlineRunner) items[0]!.runnerPolicy = { kind: "alternate", targets: [{
   runnerId: "runner-offline", workspaceId: "workspace-backup", agentId: "agent-backup",
 }], expireAfterMinutes: 30 };
 
-// `review-workflow`: the first automation runs a build-and-review workflow with a human approval.
-if (params.has("review-workflow")) {
-  runner.agents.push({ ...runner.agents[0]!, id: "agent-review", name: "Review Agent", driver: "codex-app-server" });
-  const step = { inputs: [], outputs: [], retry: { maxAttempts: 1, backoffMs: 0 }, timeoutMs: 3_600_000 };
-  workflowDefinitions.push({
-    workflowId: "build-review", version: 2, name: "Build and Review", source: "custom", maxTransitions: 4,
-    createdBy: { kind: "human", id: "e2e" }, createdAt: 1, edges: [],
-    nodes: [
-      { nodeId: "build", kind: "agent", role: "builder", agentId: "agent-1", ...step },
-      { nodeId: "review", kind: "agent", role: "reviewer", agentId: "agent-review", ...step },
-      { nodeId: "approve", kind: "human_gate", role: "approver", ...step },
-    ],
-  });
-  items[0]!.action = { kind: "workflow_run", request: {
-    runnerId: "runner-1", workspaceId: "workspace-1", workflowId: "build-review", workflowVersion: 2,
-    task: "Implement the dependency updates, then review them before they merge.",
-  } };
+const retiredAction = { kind: "retired", reason: "workflow_removed" } as const;
+if (params.has("retired-workflow")) {
+  items[0] = {
+    ...items[0]!,
+    action: retiredAction,
+    enabled: false,
+    nextFireAt: undefined,
+  };
 }
-
-// `experiment-off`: Multi-Agent Runs is turned off in Settings › Experimental on this device.
-setExperimentFlag("multiAgent", !params.has("experiment-off"));
 
 const triggerItems: AutomationTriggerView[] = [{
   triggerId: "atr_issue_intake",
@@ -349,7 +327,7 @@ if (params.has("ceiling-run")) {
   });
 }
 
-// The Automations list's scenarios (#2969). `list` adds a fuller list: agents, a workflow and a
+// The Automations list's scenarios (#2969). `list` adds a fuller list: agents and a
 // session by name, scheduled and paused, each with its next run in this browser's own zone.
 // `needs-attention` gives the first a failed last run and another an unavailable target.
 const viewerZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -376,10 +354,6 @@ if (params.has("list")) {
     { ...runner.agents[0]!, id: "claude", name: "Claude Code", driver: "claude-code" },
     { ...runner.agents[0]!, id: "codex", name: "Codex", driver: "codex-app-server" },
   );
-  if (!workflowDefinitions.some((workflow) => workflow.workflowId === "build-review")) workflowDefinitions.push({
-    workflowId: "build-review", version: 1, name: "Build and Review", source: "custom", maxTransitions: 4,
-    createdBy: { kind: "human", id: "e2e" }, createdAt: 1, edges: [], nodes: [],
-  });
   listSessions.push({
     id: "s_release_notes", title: "Release notes for 4.2", preview: null, agentId: "claude", agentName: "Claude Code",
     driver: "claude-code", status: "idle", pendingApproval: null, runnerId: "runner-1",
@@ -392,15 +366,13 @@ if (params.has("list")) {
   const agent = (agentId: string, prompt: string): AutomationSchedule["action"] => ({
     kind: "create_session", request: { runnerId: "runner-1", workspaceId: "workspace-1", agentId, prompt, useWorktree: true },
   });
-  items[0] = { ...items[0]!, timezone: viewerZone, nextFireAt: nextLocal(0, [2]) };
+  items[0] = { ...items[0]!, timezone: viewerZone, nextFireAt: items[0]!.enabled ? nextLocal(0, [2]) : undefined };
   items.push(
     local("automation-morning-triage", "Morning Issue Triage", "0 9 * * 1-5", true,
       agent("codex", "Triage new issues."), nextLocal(0, [9], { weekdays: [1, 2, 3, 4, 5] })),
     local("automation-health-check", "Hourly Health Check", "0 * * * *", true,
       agent("claude", "Check the build."), nextLocal(0, [])),
-    local("automation-build-review", "Build and Review the Main Branch", "0 9 * * 1", true, { kind: "workflow_run", request: {
-      runnerId: "runner-1", workspaceId: "workspace-1", workflowId: "build-review", task: "Build and review main.",
-    } }, nextLocal(0, [9], { weekdays: [1] })),
+    local("automation-build-review", "Build and Review the Main Branch", "0 9 * * 1", false, retiredAction),
     local("automation-release-notes", "Release Notes Follow-Up", "0 10 1 * *", false,
       { kind: "prompt_session", sessionId: "s_release_notes", request: { text: "Update the release notes." } }),
   );
@@ -416,7 +388,7 @@ if (params.has("list-empty")) items.length = 0;
 
 // Run History (#2970). `run-history` gives the first automation a fuller history relative to now: a
 // signed delivery, a scheduled success, a failure with runner receipts and a retry, a skip, an
-// expiry, a workflow run, a legacy run and eight older successes, so Show More has five more to add.
+// expiry, a legacy run and nine older successes, so Show More has five more to add.
 // `no-runs` has none, with its next run tomorrow at 2:00 AM in this browser's zone.
 if (params.has("run-history")) {
   /** 2:00 AM local, `days` before the last 2:00 AM that is at least an hour ago. */
@@ -455,10 +427,8 @@ if (params.has("run-history")) {
       sessionId: undefined, runnerId: undefined, error: "execution 'axe_failed' is still active" }),
     scheduled("axe_expired", twoAm(3), { status: "expired", deliveryMode: "legacy_at_most_once", startedAt: undefined, completedAt: twoAm(3) + 60 * minutes,
       sessionId: undefined, runnerId: undefined, error: AUTOMATION_TARGET_UNAVAILABLE }),
-    scheduled("axe_workflow", twoAm(4), { actionKind: "workflow_run", sessionId: undefined, runId: "run_build_review",
-      completedAt: twoAm(4) + 65 * minutes }),
     scheduled("axe_legacy", twoAm(5), { deliveryMode: "legacy_at_most_once" }),
-    ...Array.from({ length: 8 }, (_, index) => scheduled(`axe_older_${index}`, twoAm(6 + index))),
+    ...Array.from({ length: 9 }, (_, index) => scheduled(`axe_older_${index}`, twoAm(5 + index))),
   );
 }
 if (params.has("no-runs")) {
@@ -569,7 +539,7 @@ const outboundDeliveries: Record<string, OutboundEventDeliveryView[]> = {
 const outboundSecret = `wollipogwhsec_${"e2eSigningSecret".repeat(3)}`;
 
 const fixtureRunners = () => [runner, ...(alternateRunner ? [alternateRunner] : []),
-  ...(workflowSwitchRunner ? [workflowSwitchRunner] : []), ...(offlineRunner ? [offlineRunner] : [])];
+  ...(offlineRunner ? [offlineRunner] : [])];
 let liveSocket: FixtureSocket | null = null;
 /** Set by `automationsDisconnect()`: the connection drops and stays down. */
 let disconnected = false;
@@ -595,7 +565,7 @@ class FixtureSocket implements UiSocket {
     this.push({
       type: "snapshot",
       capabilities: {
-        sessionSubscriptions: false,
+        sessionSubscriptionsV2: false,
         boundedDelivery: false,
         paginatedSessionHistory: false,
         projects: false,
@@ -603,8 +573,6 @@ class FixtureSocket implements UiSocket {
       runners: fixtureRunners(),
       boxes: [],
       sessions: listSessions,
-      runs: [],
-      pods: [],
       // A project for Outbound Events' project-scoped subscription to name; only on that tab.
       ...(params.get("route")?.startsWith("/automations/outbound") ? { projects: outboundProjects } : {}),
     });
@@ -655,7 +623,7 @@ if (params.has("rediscover")) Object.assign(window, { automationsRediscover: () 
 
 // Opt-in fault injection for recovery tests; ordinary fixture scenarios keep their API behavior.
 const pollingFixture = params.has("polling-recovery") ? {
-  failure: null as "list" | "detail" | "trigger" | "workflow" | null,
+  failure: null as "list" | "detail" | "trigger" | null,
   failRefreshAfterMutation: false,
   mutationCalls: 0,
   mutationFailure: false,
@@ -699,7 +667,8 @@ const client = {
           supportedPairs: [{ modelId: "child-model", effortLevels: ["medium", "high"] }] },
       ] },
   }),
-  ...(params.has("campaign") ? {
+  ...(accountPreview ? { providerAccountSelection: async () => structuredClone(accountPreview) } : {}),
+  ...(params.has("campaign") || params.has("managedLatest") ? {
     updateAutomation: async (id: string, spec: AutomationSpec) => {
       const index = items.findIndex(item => item.automationId === id);
       items[index] = { ...items[index]!, ...spec };
@@ -815,10 +784,6 @@ const client = {
   deleteOutboundEventSubscription: async (subscriptionId: string) => {
     outboundSubscriptions.splice(outboundSubscriptions.findIndex((subscription) => subscription.subscriptionId === subscriptionId), 1);
     return { revoked: true };
-  },
-  workflowDefinitions: async () => {
-    if (pollingFixture?.failure === "workflow") throw new Error("Synthetic post-mutation refresh failure");
-    return workflowDefinitions;
   },
 } as unknown as ApiClient;
 

@@ -48,7 +48,6 @@ const session = {
   title: `Skills on a ${adapter === "host" ? "Host" : adapter === "cloud" ? "Cloud" : "Container"} Target`,
   status: "idle",
   column: "review",
-  runId: null,
   useWorktree: true,
   worktreePath: "/tmp/skills-unavailable-e2e",
   archived: false,
@@ -81,13 +80,11 @@ const session = {
 
 const snapshotMessage = {
   type: "snapshot",
-  capabilities: { sessionSubscriptions: false, boundedDelivery: false, paginatedSessionHistory: false, projects: true },
+  capabilities: { sessionSubscriptionsV2: false, boundedDelivery: false, paginatedSessionHistory: false, projects: true },
   runners: [runner],
   boxes: [],
   projects: [],
   sessions: [session],
-  runs: [],
-  pods: [],
 } as ControlPlaneToUi;
 
 class FixtureSocket implements UiSocket {

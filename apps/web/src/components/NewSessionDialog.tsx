@@ -1,5 +1,7 @@
 import { flushSync } from "react-dom";
 import {
+  lazy,
+  Suspense,
   useEffect,
   useId,
   useLayoutEffect,
@@ -10,6 +12,9 @@ import {
 } from "react";
 import { providerAccountDescription, providerAccountExpectationSentence, providerAccountPreviewPlacement, providerAccountSelectionRefreshKey, providerAccountSkipLabel, useProviderAccountSelection } from "./ProviderAccountSelection.js";
 import {
+  ANTIGRAVITY_AGENT_ID,
+  ANTIGRAVITY_AUTO_MODE,
+  ANTIGRAVITY_FULL_PERMISSIONS_MODE,
   PROVIDER_ACCOUNT_CHOICE_REQUIRED,
   providerAccountPolicyMode,
   DEFAULT_ORCHESTRATOR_DEFAULTS,
@@ -53,6 +58,7 @@ import {
   controlPlaneSupportsIntegrationIsolation,
   orchestratorPresetPermissionsReason,
   orchestratorUnavailableReason,
+  savedSessionHarnessDefault,
   savedSessionPermissionMode,
 } from "../session-preset-defaults.js";
 import { loadAgentDefaults, saveAgentDefault } from "../agent-defaults.js";
@@ -73,13 +79,13 @@ import { ChooseFolderDialog } from "./ChooseFolderDialog.js";
 import { useInstanceScope } from "../instance-scope.js";
 import { CreateProjectDialog } from "./CreateProjectDialog.js";
 import { ProjectLocationDialog } from "./ProjectLocationDialog.js";
+import { folderName } from "../project-session-selection.js";
 import { projectAvailabilityLabel } from "../project-management.js";
-import { folderName } from "../run-dialog-choices.js";
 import { BusyButton } from "./ui/BusyButton.js";
 import { FieldError } from "./FieldError.js";
 import { FieldWarning } from "./FieldWarning.js";
 import { Notice } from "./Notice.js";
-import { checkFullControlLocations, FullControlBlockedError, FullControlFirstMessageNotice, FullControlLocationNotices, FullControlLocationsToReview, launchFullControlCampaign, type FullControlLocationReport } from "./FullControlPreparation.js";
+import { checkFullControlLaunch, FullControlBlockedError, FullControlFirstMessageNotice, FullControlLocationNotices, FullControlLocationsToReview, launchFullControlCampaign, type FullControlLocationReport } from "./FullControlPreparation.js";
 import {
   evaluateOrchestratorPolicy,
   policyDraftFromDefaults,
@@ -141,6 +147,7 @@ function createFailureSentence(error: unknown, kept: boolean): string {
 type ProblemField = "project" | "location" | "machine" | "folder" | "agent" | "role" | "harness" | "mode" | "form";
 /** The control a submit problem moved focus to, which is described by the problem's error. */
 type ProblemControl =
+  | "antigravity-mode"
   | "project" | "location" | "add-location" | "machine" | "folder" | "browse" | "agent" | "account"
   | "retained-session" | "open-connections" | "role" | "defaults" | "orchestrator-retry" | "orchestrator"
   | "harness" | "mode" | "execution-target" | "cloud-budget" | "create";
@@ -152,6 +159,8 @@ type ProblemControl =
 const OPTIONS_CONTROLS: ReadonlySet<ProblemControl> = new Set<ProblemControl>([
   "defaults", "harness", "mode", "execution-target", "cloud-budget",
 ]);
+
+const AccountSetupDialog = lazy(() => import("./AccountSetupDialog.js").then((module) => ({ default: module.AccountSetupDialog })));
 
 /** Pre-selection for launches from a project's menu ("Create permanent worktree"). */
 export interface NewSessionPreset {
@@ -174,6 +183,7 @@ export function NewSessionDialog({
   preset?: NewSessionPreset;
 }) {
   const api = useApi();
+  const [accountSetupRunnerId, setAccountSetupRunnerId] = useState<string | null>(null);
   const instanceScope = useInstanceScope();
   const {
     runners,
@@ -313,6 +323,7 @@ export function NewSessionDialog({
   const initialAgentOptions = agentOptions(runner?.agents ?? []);
   const initialAgentSelection = savedAgentSelection(initialAgentOptions, agentDefaults[runnerId], runner?.agents);
   const [agentId, setAgentId] = useState(initialAgentSelection.agentId);
+  const [antigravityModeOverride, setAntigravityModeOverride] = useState<{ runnerId: string; mode: string } | null>(null);
   const [providerAccountId, setProviderAccountId] = useState("");
   const [accountSelectionRefresh, setAccountSelectionRefresh] = useState(0);
   // `undefined` until the user chooses: a saved Orchestrator harness default then selects the role
@@ -398,6 +409,7 @@ export function NewSessionDialog({
   } | null>(null);
   const [requestFailure, setRequestFailure] = useState<{ sentence: string; detail: string } | null>(null);
   const [locationReport, setLocationReport] = useState<FullControlLocationReport | null>(null);
+  const [childCostCheck, setChildCostCheck] = useState<{ key: string; blocker: string | null } | null>(null);
   const locationNoticesRef = useRef<HTMLDivElement | null>(null);
   const [retainedSessionId, setRetainedSessionId] = useState<string | null>(null);
   const formRef = useRef<HTMLFormElement>(null);
@@ -582,7 +594,8 @@ export function NewSessionDialog({
   }, [accountSelectionKey, agent?.defaultProviderAccountId, savedProviderAccount?.accountId,
     savedProviderAccountMissing, providerAccountId, providerAccounts.map((account) => account.id).join("\0"),
     policyMode, accountSelection?.status, accountSelection?.accountId]);
-  const savedPermissionMode = savedSessionPermissionMode(defaultsReady ? harnessDefaults?.view ?? null : null, agent);
+  const savedDefaults = defaultsReady ? harnessDefaults?.view ?? null : null;
+  const savedPermissionMode = savedSessionPermissionMode(savedDefaults, agent);
   const savedPiModeUnavailableForTarget = agent?.driver === "pi" && executionTarget !== undefined &&
     executionTarget.adapter !== "host" && savedPermissionMode !== undefined &&
     savedPermissionMode !== "bypassPermissions" && savedPermissionMode !== "orchestrator";
@@ -595,6 +608,26 @@ export function NewSessionDialog({
     runnerSupportsProtocol(runner?.protocolVersion, "wslSafeLauncher") &&
     runner?.runtime?.executionIsolation?.mode === "bwrap";
   const hostExecutionTarget = !executionTarget || executionTarget.adapter === "host";
+  const antigravity = !orchestrator && agent?.id === ANTIGRAVITY_AGENT_ID && (agent.driver ?? "acp") === "acp";
+  const savedFullPermissions = antigravity &&
+    savedSessionHarnessDefault(savedDefaults, agent)?.permissionMode === ANTIGRAVITY_FULL_PERMISSIONS_MODE.id;
+  const offersFullPermissions = antigravity && hostExecutionTarget &&
+    agent.capabilities?.permissionModes?.includes(ANTIGRAVITY_FULL_PERMISSIONS_MODE.id);
+  const offersAntigravityAuto = antigravity && hostExecutionTarget &&
+    agent.capabilities?.permissionModes?.includes(ANTIGRAVITY_AUTO_MODE.id);
+  const antigravityOverride = antigravityModeOverride?.runnerId === runnerId &&
+    (antigravityModeOverride.mode === ANTIGRAVITY_FULL_PERMISSIONS_MODE.id ? offersFullPermissions : offersAntigravityAuto)
+    ? antigravityModeOverride.mode : undefined;
+  const antigravityPermissionMode = antigravityOverride ?? (savedFullPermissions
+    ? ANTIGRAVITY_FULL_PERMISSIONS_MODE.id
+    : offersFullPermissions && offersAntigravityAuto ? ANTIGRAVITY_AUTO_MODE.id : undefined);
+  const launchAntigravityMode = antigravityOverride ?? (savedFullPermissions ? undefined : antigravityPermissionMode);
+  const unsupportedSavedFullPermissions = savedFullPermissions && !antigravityOverride &&
+    (!offersFullPermissions || savedPermissionMode !== ANTIGRAVITY_FULL_PERMISSIONS_MODE.id);
+  const unsupportedFullPermissionsId = `${generatedFormId}-full-permissions`;
+  const unsupportedFullPermissionsMessage = offersAntigravityAuto
+    ? "The saved Full Permissions Mode is unsupported here. Choose Auto Mode, another machine, or update Agent Defaults."
+    : "The saved Full Permissions Mode is unsupported here. Choose another machine or update Agent Defaults.";
   const missingRequiredAccountChoice = hostExecutionTarget && (savedProviderAccountMissing || policyChoiceRequired) && !providerAccountId;
   // Availability is DERIVED from the sentence that explains it, so the two cannot disagree. The
   // preset card is rendered either way now — §11.3 — and a disabled card whose reason contradicted
@@ -800,6 +833,7 @@ export function NewSessionDialog({
 
   const selectAgent = (id: string) => {
     setAgentId(id);
+    if (id !== agentId) setAntigravityModeOverride(null);
     setAgentDefaults((defaults) => saveAgentDefault(
       defaults, runnerId, id, instanceScope, runner?.agents.find((candidate) => candidate.id === id),
     ));
@@ -970,7 +1004,7 @@ export function NewSessionDialog({
     !missingRequiredAccountChoice &&
     (!executionTarget || executionTarget.available) && cloudBudgetValid &&
     (launchSurface !== "native_tui" || nativeTuiSupported) &&
-    (defaultsReady || orchestrator) &&
+    (defaultsReady || orchestrator) && !unsupportedSavedFullPermissions &&
     // Maximum Concurrent Children is part of the policy: under Full Control it is also the
     // campaign's concurrency, which must be at least 1, so the policy refuses 0 there.
     (!orchestrator || (orchestratorSupported && orchestratorSettingsReady && !policyProblem)) &&
@@ -989,7 +1023,7 @@ export function NewSessionDialog({
     : null;
   // Create Session is disabled only for what nothing further down the form can fix (§7.3, §8.5), and
   // the footer says what that is. Anything else leaves it enabled: pressing it lands on the field.
-  const blockedReason = online.length === 0 ? "Connect a machine to continue."
+  const selectionBlockedReason = online.length === 0 ? "Connect a machine to continue."
     : projectsSupported && selectedProject && selectedProject.locations.length === 0 ? "Add a location to continue."
       : projectsSupported && selectedProject &&
           (selectedProjectLocation ? !projectLocationLaunchable : projectLocationsAvailable.length === 0)
@@ -1009,6 +1043,7 @@ export function NewSessionDialog({
     projectSelection, selectedProject?.id, projectLocationId, projectLocationLaunchable,
     runnerId, workspaceId, browsedPath, agentId, selectedAgentOption?.disabled, providerAccountId,
     defaultsReady, harnessDefaults?.error, roleOverride, orchestrator, orchestratorSupported, controlPreview,
+    unsupportedSavedFullPermissions,
     directWslRequiresSafeOrchestrator, launchSurface, nativeTuiSupported,
     executionTargetId, executionTarget?.id, executionTarget?.available,
     cloudBudgetUsd, cloudBudgetValid, retainedSessionId,
@@ -1047,6 +1082,7 @@ export function NewSessionDialog({
 
   /** Where each control a submit problem can land on is found, in the dialog (the form or its footer). */
   const problemTargets: Record<ProblemControl, string> = {
+    "antigravity-mode": '[data-validation-target="antigravity-mode"] button',
     project: '[role="combobox"][aria-label="Project"], button[aria-label^="Project:"]',
     location: 'button[aria-label^="Location:"]:not([aria-disabled="true"])',
     "add-location": '[data-validation-target="add-location"]',
@@ -1081,23 +1117,6 @@ export function NewSessionDialog({
     return "create";
   };
 
-  // The person sees which Locations Full Control would leave out before Start (#4319), from the same
-  // server check Start runs. A Project with one Location has nothing to leave out, so nothing is asked.
-  const locationCheckPlace = fullControlLaunch && selectedProject && selectedProject.locations.length > 1 && projectLocationId
-    ? `${selectedProject.id}/${projectLocationId}/${agentId}` : null;
-  const locationCheckRequest = useRef<() => CreateSessionRequest>(() => { throw new Error("no request yet"); });
-  useEffect(() => {
-    setLocationReport(null);
-    if (!locationCheckPlace) return;
-    const controller = new AbortController();
-    const timer = setTimeout(() => {
-      void checkFullControlLocations(api, locationCheckRequest.current(), controller.signal)
-        .then((report) => { if (!controller.signal.aborted) setLocationReport(report); })
-        .catch(() => undefined);
-    }, 300);
-    return () => { clearTimeout(timer); controller.abort(); };
-  }, [api, locationCheckPlace]);
-
   const buildSessionRequest = (): CreateSessionRequest => {
     const placement = projectSessionPlacement(
       projectsSupported,
@@ -1111,7 +1130,7 @@ export function NewSessionDialog({
     const config: SessionConfig = {
       ...(roleOverride === "orchestrator" && (providerPermissionsPreset || !orchestratorRoleSupported)
         ? { permissionMode: "orchestrator" }
-        : {}),
+        : launchAntigravityMode ? { permissionMode: launchAntigravityMode } : {}),
       ...(executionTarget?.adapter === "cloud" ? { costBudgetUsd: cloudBudget } : {}),
     };
     const orchestratorDraft = policyDraft.values;
@@ -1165,12 +1184,44 @@ export function NewSessionDialog({
       ...(launchSurface === "native_tui" ? { launchSurface: "native_tui" as const } : {}),
     };
   };
-  locationCheckRequest.current = buildSessionRequest;
+  // Check possible child cost conflicts alongside the read-ahead for Location disclosures.
+  // Key the result to the draft so an obsolete refusal cannot block a different launch.
+  const savedCostLimit = orchestratorPolicyView?.defaults.campaignBudget?.costUsd;
+  const checkChildCost = fullControlLaunch && valid && Boolean(workspaceId && savedCostLimit &&
+    policyDraft.values.behavior.childHarness);
+  const checkLocations = fullControlLaunch && selectedProject && selectedProject.locations.length > 1 && projectLocationId;
+  const preflightKey = checkChildCost || checkLocations ? JSON.stringify([buildSessionRequest(), savedCostLimit]) : null;
+  const childCostReason = checkChildCost
+    ? childCostCheck?.key === preflightKey ? childCostCheck.blocker : "Checking whether the child harness can run under this campaign’s cost limit."
+    : null;
+  const blockedReason = selectionBlockedReason ?? childCostReason;
+  useEffect(() => {
+    setLocationReport(null);
+    if (!preflightKey) {
+      setChildCostCheck(null);
+      return;
+    }
+    const [request] = JSON.parse(preflightKey) as [CreateSessionRequest, number | null];
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      void checkFullControlLaunch(api, request, controller.signal)
+        .then(({ locations, childCostBlocker }) => {
+          if (controller.signal.aborted) return;
+          setLocationReport(locations);
+          setChildCostCheck({ key: preflightKey, blocker: childCostBlocker });
+        })
+        .catch(() => {
+          // Submit still rechecks the server if the read-ahead fails.
+          if (!controller.signal.aborted) setChildCostCheck({ key: preflightKey, blocker: null });
+        });
+    }, 300);
+    return () => { clearTimeout(timer); controller.abort(); };
+  }, [api, preflightKey]);
 
   const submit = async () => {
     // Re-entrancy guard: the Enter path bypasses the footer button's disabled attribute, and a
     // second submit while createSession is in flight would spawn a duplicate session.
-    if (busyRef.current) return;
+    if (busyRef.current || childCostReason) return;
     setFieldProblem(null);
     // A kept session's failure stays: its Open Session is the way forward.
     if (!retainedSessionId) setRequestFailure(null);
@@ -1224,6 +1275,8 @@ export function NewSessionDialog({
           ? "Retry loading saved permission defaults before creating a session."
           : "Wait for saved permission defaults to finish loading.",
         ...(harnessDefaults?.error ? ["defaults", "role"] as const : ["role"] as const));
+      } else if (unsupportedSavedFullPermissions) {
+        report("agent", null, "antigravity-mode", "agent");
       } else if (orchestrator && !orchestratorSupported) {
         report("role", "Choose an available Role.", "role");
       } else if (orchestrator && !orchestratorSettingsReady) {
@@ -1297,8 +1350,9 @@ export function NewSessionDialog({
     onClose();
     navigate({ name: "runners", section: "machines", ...(runner ? { machineId: runner.runnerId } : {}) });
   };
-  // Machines in Connections lists each machine with its agents (#2953).
-  const setUpAgentsAction: PickerFooterAction = { label: "Set Up Agents in Connections", onSelect: openConnections };
+  // Setup stays over the draft even when no installation can launch (#4438).
+  const openAccountSetup = () => { if (runnerId) setAccountSetupRunnerId(runnerId); else openConnections(); };
+  const setUpAgentsAction: PickerFooterAction = { label: "Account Setup…", onSelect: openAccountSetup };
 
   // Project takes focus as the dialog opens, with its list closed (#1143, #2951): typing filters
   // at once, Arrow Down opens it, and it never covers the form uninvited.
@@ -1551,7 +1605,7 @@ export function NewSessionDialog({
     { key: "harness", icon: <TerminalIcon size={14} />, label: launchSurface === "native_tui" ? "Native TUI" : "Direct" },
     { key: "working-copy", icon: useWorktree ? <BranchIcon size={14} /> : <FolderIcon size={14} />, label: useWorktree ? "Worktree" : "In Place" },
     ...(runOnOffered && executionTarget ? [{ key: "run-on", icon: <ComputerIcon size={14} />, label: executionTarget.name }] : []),
-    { key: "permissions", icon: <ShieldIcon size={14} />, label: permissionsValue },
+    ...(!antigravityPermissionMode ? [{ key: "permissions", icon: <ShieldIcon size={14} />, label: permissionsValue }] : []),
   ];
   const optionsAttention: SessionOptionsAttention[] = [
     ...(skillsUnavailable ? [{ key: "skills", label: "Skills Unavailable" }] : []),
@@ -1567,9 +1621,10 @@ export function NewSessionDialog({
       onClose={onClose}
       phoneSheet="full"
       onKeyDown={submitOnModifiedEnter}
+      tertiary={runnerId ? <button type="button" className="btn ghost" onClick={openAccountSetup}>Account Setup…</button> : undefined}
       footer={
         <>
-          {blockedReason && <p className="new-session-reason" id={blockedReasonId}>{blockedReason}</p>}
+          {blockedReason && <p className="new-session-reason" id={blockedReasonId} role={childCostReason ? "status" : undefined}>{blockedReason}</p>}
           <button type="button" className="btn" onClick={onClose}>
             Cancel
           </button>
@@ -1680,6 +1735,30 @@ export function NewSessionDialog({
                 </FieldWarning>
               ))}
           </div>
+
+          {antigravityPermissionMode && (
+            <div className="field" data-validation-target="antigravity-mode">
+              <label className="new-session-field-label">Permission Mode</label>
+              <Select
+                className="new-session-choice-control"
+                label="Permission Mode"
+                value={antigravityPermissionMode}
+                onChange={(mode) => setAntigravityModeOverride({ runnerId, mode })}
+                invalid={unsupportedSavedFullPermissions}
+                describedBy={unsupportedSavedFullPermissions ? unsupportedFullPermissionsId : undefined}
+                options={[
+                  ...(offersAntigravityAuto ? [{ value: ANTIGRAVITY_AUTO_MODE.id, label: ANTIGRAVITY_AUTO_MODE.name,
+                    description: "Uses Antigravity’s Auto Mode when available. Otherwise Antigravity uses its regular approval settings." }] : []),
+                  { value: ANTIGRAVITY_FULL_PERMISSIONS_MODE.id, label: ANTIGRAVITY_FULL_PERMISSIONS_MODE.name,
+                    disabled: !offersFullPermissions || unsupportedSavedFullPermissions,
+                    description: "Skips Antigravity’s own approval prompts for this session. Runner isolation and Wollipog governance still apply." },
+                ]}
+              />
+              {unsupportedSavedFullPermissions && <FieldError id={unsupportedFullPermissionsId}>
+                {unsupportedFullPermissionsMessage}
+              </FieldError>}
+            </div>
+          )}
 
           {hostExecutionTarget && (providerAccounts.length > 1 || savedProviderAccountMissing || policyChoiceRequired) && (
             <div className="field">
@@ -1883,7 +1962,7 @@ export function NewSessionDialog({
                   )}
                 />
               )}
-              <ValueRow title="Permissions" value={permissionsValue} description={permissionsDescription} />
+              {!antigravityPermissionMode && <ValueRow title="Permissions" value={permissionsValue} description={permissionsDescription} />}
             </SettingsGroup>
             {providerPermissionsPreset && (
               <Notice tone="warning" title="Permissions Set by the Orchestrator Preset">
@@ -1943,6 +2022,11 @@ export function NewSessionDialog({
           )}
         </form>
     </Modal>
+    {accountSetupRunnerId && (
+      <Suspense fallback={null}>
+        <AccountSetupDialog runnerId={accountSetupRunnerId} onClose={() => setAccountSetupRunnerId(null)} />
+      </Suspense>
+    )}
     {choosingFolder && runner && (
       <ChooseFolderDialog
         runnerId={runner.runnerId}

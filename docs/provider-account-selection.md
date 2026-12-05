@@ -45,10 +45,9 @@ expected to use and why, and marks it **Next Session**. **Add to Priority Order*
 Priority Order** are in the account's menu. An account that isn't ranked reads **Not Ranked**, and one
 that left the machine keeps its place until removed. Turning Priority Order on starts from the saved
 default, then the listed accounts this server may use; returning to Default Account restores the
-default. New Session and New Multi-Agent Run show the expected account and its reason. Choosing a
-different account in New Session overrides the policy for that session. When no account is eligible,
-New Session asks for one before it can start, and New Multi-Agent Run asks for each member that needs
-one, under either Run Type. A member whose account is fine stays with its expected account.
+default. New Session shows the expected account and its reason. Choosing a different account
+overrides the policy for that session. When no account is eligible, New Session asks you to choose
+one before it can start.
 
 ## Selection Policy
 
@@ -78,11 +77,11 @@ Missing or old usage readings don't disqualify an account: only a reading that s
 Selection never crosses providers.
 
 Explicit choices win. A session or child that names an account uses it, whatever the policy says or
-would skip. A run or workflow names one per member (`providerAccountIds` by agent id,
-`providerAccountBindings` by role, `orchestratorProviderAccountId`), and a member it doesn't name
-follows the policy. All of them resolve through one function (`launchProviderAccount`), and multi-agent
-runs and workflows bind the same account a session would, including a fixed default. Automations can't
-name one: they resolve at each launch. WSL agents keep their context-local account, because a POSIX path
+would skip. Session launches resolve through one function (`launchProviderAccount`). Of automations,
+only an Orchestrator session automation can name one; every other run resolves when it starts. The
+automation editor and an agent's Create Automation approval show that resolution from the preview below
+as an expectation, rechecked when each run starts, and a session automation with no eligible account still
+saves (#4512). WSL agents keep their context-local account, because a POSIX path
 doesn't identify its owning distribution, so a machine policy doesn't apply to them.
 
 Resolution happens at dispatch and again at launch. The runner rechecks a Priority Order choice
@@ -146,11 +145,8 @@ of them. Unattended callers can act on this result; interactive ones offer the s
 
 `create_session` and `wollipog session create --provider-account` accept an optional account, and
 `get_provider_account_selection` and `wollipog session accounts` list what can be named. An agent's
-refusal text names this route. Both need protocol 337 on the control plane; the tools refuse before
-sending anything to an older one, so a choice is never silently dropped. `create_run`
-(`providerAccountIds`) and `create_workflow_run` (`providerAccountBindings`) do the same per member
-and need protocol 338, for the same reason. A key that is no member is refused rather than ignored, and
-a refusal of a named account starts no member and names the member it was for.
+refusal text names this route. Both need protocol 337 on the control plane. To compare agents, call `create_session` for each
+child with the same prompt and its own optional account reference.
 
 Agents see accounts only as opaque `accountRef` values, stable for one account on one Machine, because
 an account's id contains its label. The server enforces this on the selection route and on a launch's
@@ -192,10 +188,33 @@ Account labels are personal data and account ids are derived from them. Refusal 
 the runner's launch refusal and the reason stored on a session (`providerAccountSelection`: source,
 mode, policy revision and skip counts by reason) name no account. Only `candidates` and a saved
 default's `accountId`, returned to a person who can read the machine's account inventory, carry
-account ids. An agent's credential gets references and reason codes instead, on the selection route, on
-a launch's refusal and on `GET /api/runners`, which omits the Machine's accounts, saved policies and sign-in
-operations for that credential, along with each agent's default account and readiness. Each agent's
-`available` and `authStatus` stay. People read the same route as before.
+account ids. A session's own fields carry them too, for a person. An agent's credential gets references
+and reason codes instead. These are narrowed for it:
+
+| Route | What an Agent's Credential Gets |
+| --- | --- |
+| `GET /api/runners/:id/provider-account-selection` | `choices` by `accountRef`; no `candidates` and no `accountId`. |
+| A launch's `PROVIDER_ACCOUNT_CHOICE_REQUIRED` refusal | `refusal`, `actions` and `retryAt`; no `candidates`. |
+| `GET /api/runners` | No accounts, saved policies or sign-in operations, and no default account or readiness on each agent. Each agent's `available` and `authStatus` stay. |
+| `GET /api/sessions` and `GET /api/sessions/:id` | No `providerAccountId` or `providerAccountLabel`; `providerAccountRef` names the bound account instead. |
+| Every other JSON response to that credential | No `providerAccountId` or `providerAccountLabel` anywhere in it. |
+
+Every other JSON response covers what returns or embeds a session: launches, stop, restart,
+configuration and worktree commands, and the Orchestrator's campaign reads. It also covers a session's account-switch failure, provider-HOME refusal and wait, and
+`provider_account_switched` events on `GET /api/sessions/:id/events`, which keep their other fields. A
+reference an agent sent stays as it is. Account ids and labels are removed in the response serializer for
+every agent principal (`withoutProviderAccountNames`). The session list's cached entry is narrowed before
+it is stored. That cache is keyed by principal, so an agent's narrowed list never serves a person and a
+person's full list never serves an agent.
+
+`providerAccountRef` is the same `acct:` reference `get_provider_account_selection` lists, so an agent can
+pass it to `create_session` to launch on the account a session used. `get_session` returns it. A control
+plane older than #4508 sends neither the reference nor any narrowing, and an older runner's tools never
+read a session's account fields, so mixed versions keep working.
+
+Agent credentials can't reach the archive page (`GET /api/sessions/archive-page`), session lookup
+(`GET /api/sessions/lookup/by-id`) or the dashboard's live session stream (`/ui`). The Orchestrator's
+descendant request cards already omit both fields (#2714). People read every route as before.
 
 ## Stored Policy Shape
 

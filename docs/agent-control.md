@@ -1,5 +1,17 @@
 # Agent Control CLI and MCP
 
+Contributor review sessions (protocol 363+) are explicitly requested with `mode: "contributor"`.
+They use the same account, budget, isolation, validity and review-run accounting as own-PR
+sessions. The runner verifies the registered base repository and open PR/MR's pushed SHA,
+fetches its forge-owned PR ref from that base repository, and checks the fetched SHA before
+creating the private checkout. Fork URLs and contributor configuration are never fetch inputs.
+Optional `reviewer: {harness, model, effort}` selects a supported native Codex or Claude Code
+reviewer, without changing worker configuration or granting same-family consent. Unavailable
+selections and older peers refuse explicitly. Selection cannot override a captured campaign
+policy or current owner-configured reviewer; a conflicting harness/model/effort is refused.
+Callers must compare the reviewed SHA with the
+current forge head before acting; a review does not authorize publication or merge.
+
 Wollipog protocol v100 gives each native host session a purpose-specific control credential. The
 runner sends only its SHA-256 digest to the control plane and waits for an exact positive
 acknowledgement before the CLI or MCP server makes its first request. Stopping the session makes
@@ -22,6 +34,12 @@ allowlist. The key cannot authenticate a direct control-plane request or outlive
 listener. Launch and resume re-register the
 memory-held credential behind a fresh positive-acknowledgement fence. A runner restart forgets it,
 mints and registers a new credential during the next launch, and publishes a new relay endpoint.
+
+Native Antigravity uses a mode-0600 relay key file in runner state. The ACP stdio descriptor
+and the provider process environment carry its path. The subprocess uses the same loopback relay
+as other MCP adapters, and the CLI can still use the FIFO. Session cleanup and runner startup
+remove the file. The file is readable by the runner's OS user in provider isolation, and its key
+authenticates only to that session's runner relay.
 
 A registration can be lost in transit, for example in a control-plane reconnect. Until the control
 plane acknowledges or rejects the session's current credential, the runner re-sends that
@@ -202,8 +220,8 @@ check runs (every such app must report), and the newest run of a name (by check 
 Check contexts are read in pages of 100, up to ten pages per commit; past that, a pass also needs
 GitHub's `mergeStateStatus` to confirm it, because an unseen context could still fail. A required check with no reported run is `pending`
 (`reported: false`), never passing, and a base whose rules require nothing returns
-`no_required_checks` at once. An unreadable base is an error, never an empty requirement, and a
-GraphQL answer carrying any error is retried rather than trusted. A queue
+`no_required_checks` at once. A failed rules read cannot prove that a base has no required
+checks. GraphQL answers carrying errors cannot establish a verdict. A queue
 entry that disappears without a merge is reported as `queue_ejected` only once it has stayed missing
 for 10 seconds. The same query reads the latest merge-queue timeline event and the latest force push
 (#3712), so a call that starts after GitHub removed the entry also reports `queue_ejected`, confirmed
@@ -216,10 +234,15 @@ event, so a delayed or re-run job cannot move it. A pull request never enqueued,
 a commit already tested on another branch) keeps reporting its own checks. A failed merge-group check alone never ends the wait (#3121): when an entry ahead
 caused it, GitHub drops that entry and rebuilds this one's group on a new commit, so the wait keeps
 reading until GitHub itself gives up on the entry or it merges; `--any-failure` applies to the head's
-checks only. Timeouts are clamped to 1 ms–3 hours (default 4 minutes); reads share that budget, so no read
-starts more than 20 seconds past it and one still in flight then is abandoned. Resolving a bare
-number's repository is one of those reads, so `--timeout 1` still returns one snapshot. Polling is clamped to
-10 seconds–10 minutes (default 30 seconds); lists are capped at 30 required checks and 20 failed jobs.
+checks only. GitHub waits and CLI repository lookup share a deadline of 1 ms to 3 hours
+(default 4 minutes). The runner aborts reads still in flight at the deadline. Each transient
+failure that prevents a complete observation increments `transientErrorCount`. The runner retries
+with jittered backoff until the deadline. Authentication, permission and missing-resource errors
+end the wait immediately. A timeout during an outage sets `forgeDegraded` and includes the last
+complete observation, or `observation: null` if none completed. An in-flight read cancelled at the
+deadline does not count as a forge error. The last observation can predate the deadline by a
+polling interval. Polling intervals range from
+10 seconds to 10 minutes (default 30 seconds). Lists are capped at 30 required checks and 20 failed jobs.
 
 MCP `park_on_pull_request` (#4071, protocol 272) lets a session stop waiting inside a turn. The
 session names its own enqueued GitHub pull request and exact head, gets a watch back, and ends its
@@ -232,8 +255,8 @@ plane accepts only the first report from the watch's runner, then wakes the sess
 session receives one durable `[Wollipog Pull Request Watch — <id>]` prompt with the outcome and the
 bounded wait summary (at most 16 KiB, on one line), carried exactly like a review continuation.
 Every runner registration resends the watches still watching on it, so a runner restart resumes
-them. A runner that cannot watch any more (an older version), or one that could not read GitHub
-for about half an hour, reports the watch `lost`, and the wake says so. Parking again replaces the
+them. The watch shares the wait's transient retry behavior, and stale observations do not renew
+its 10-minute lease. A permanent error or an expired lease reports the watch `lost`. Parking again replaces the
 watch; an ended or archived session's watch is cancelled and owes no wake. `get_session` shows the
 watch as `pullRequestWatch`, and `get_campaign` lists parked children as `parkedChildren`. While a
 child is parked (watching, or its wake not yet started), its turn end is no `child_ready`
@@ -1024,8 +1047,15 @@ then. When launched in the original worktree, a worktree the provider requests *
 created inside the session's requested-worktree boundary, which is already writable, and a switch
 schedules a relaunch rather than rebinding a live sandbox — so that new worktree's link is writable
 until the relaunch, exactly as the **Attach** notice already reports for the worktree root itself.
-This is the same-turn window the command-approval boundary has, tracked separately; closing it
-means retiring the provider at creation time, not changing the sandbox rule.
+Unlike the sandbox rule, the command-approval boundary does not share this window on a guarded
+launch: since [#1303](https://github.com/picoduck/wollipog/issues/1303) /
+[PR #1342](https://github.com/picoduck/wollipog/pull/1342), the runner installs the managed-worktree
+guard (`apps/runner/src/managed-worktree-guard.ts`) from spawn with a live protection list that
+refreshes when the session's attributed worktrees change, so on a guarded launch the
+command-approval boundary covers a worktree created mid-turn while the launch-bound sandbox rule
+does not until the next relaunch. Closing the sandbox window itself still means retiring the
+provider at creation time rather than changing the sandbox rule; the residual case where a running
+launch carries no guard is tracked in [#1345](https://github.com/picoduck/wollipog/issues/1345).
 
 For a native Linux provider already launched in a *selected requested worktree*, its requested-
 worktree boundary is the read-only parent of that selected child. A newly requested sibling is
@@ -1057,6 +1087,18 @@ turn can commit there too. Codex keeps each root's `.git` link read-only. A work
 launch is left out of the turn's roots.
 
 ### Codex's Sandbox Inside This Boundary
+
+Protocol v361 catalogs `AgentDefinition.providerCommandHomeWriteSeparation`, and launches log
+the fixed `provider_command_home_write_separation` diagnostic to the runner log without adding
+session-history events. Remote-target launch diagnostics remain unknown. Both describe only runner-enforced
+separation of provider credential-home writes from model command subprocess writes. Current native
+Linux/macOS harnesses report unprotected: unsupported command mediation for Claude/Codex/Pi,
+incomplete adapter coverage for ACP. Other native hosts and WSL report unavailable. An older
+runner's missing report is unknown. None of these reports asserts that the provider's own nested
+sandbox is ineffective. `externalSandbox`, ACP client-terminal support, isolation configuration,
+and failed probes never establish protection. Provider refresh, transcripts and configuration
+writes retain their existing behavior. The [enforcement plan](provider-command-home-write-separation.md)
+and [ADR 0003](adr/0003-runner-owned-execution-isolation.md) describe remaining #3922 work.
 
 Codex App Server's workspace sandbox starts its own bubblewrap. On a host that restricts
 unprivileged user namespaces, such as recent Ubuntu with `kernel.apparmor_restrict_unprivileged_userns=1`
@@ -1654,12 +1696,16 @@ this conservative restriction avoids emulating Bash and covers partial operands 
 Single-quoted or escaped literal text and already admitted inert copy-only heredoc bodies retain
 their existing treatment. No new command allowance is introduced.
 
+The veto also checks the body of a double-quoted command substitution when it can delimit the
+body, including ordinary pipelines and redirects and whitelisted copy heredocs. It refuses nested
+or otherwise uninspectable quoted substitutions (#3322).
+
 Sessions without OS isolation rely on this best-effort text veto to protect hook state. This
 includes Claude in provider mode and Codex launches whose provider boundary is not enforced, as
 described above; native Windows and WSL launches must likewise not assume a filesystem deny unless
 their selected isolation boundary enforces one. OS-isolated launches retain the veto as defense in
-depth. It is not a sandbox: plain unknown variables remain opaque, quoted command substitution
-(#3322) and script-file indirection remain limitations; #1336 tracks the OS boundary. The separate
+depth. Plain unknown variables and script-file indirection remain limitations of the text veto.
+The OS boundary is tracked in #1336. The separate
 misleading managed-worktree refusal wording tracked under #1734 is unchanged here.
 
 ## Typed Parent Control Decisions
@@ -1801,7 +1847,20 @@ in any other state. The decision records the result as `closureWatch`:
   nothing, and the decision no longer proves delivery. A merge with exactly the approved closures is
   `verified`. A report is stored as owed (`reportPending`) in the same write as the state that owes
   it, and retried every read interval until delivered, also after a restart or while the campaign's
-  root has ended; a retry finds the question it already asked.
+  root has ended; a retry finds the question it already asked. For an ended or archived root,
+  a durable Campaign Reports entry in the human Inbox replaces the question (#4551). This also
+  transfers a question still waiting when its root ends. The existing sanitized report material
+  names the pull request and issues. Acknowledging the entry records who was told and clears
+  `reportPending` atomically, without acting on the forge or restarting the root. Only humans
+  with campaign access may read or acknowledge it; agent sessions cannot create or settle it.
+  The receipt is unique per merge decision and report kind, persists across control-plane
+  restarts, and prevents another question if the root later runs. Running roots keep today's
+  Owner Question, including for older web clients. Delivery and acknowledgement emit
+  `merge_closure_inbox_report_created` and `merge_closure_inbox_report_acknowledged` with the
+  occurrence and campaign ids; report text is not logged.
+  Inbox entries name the campaign, pull request and issues from the original receipt. All
+  unacknowledged entries remain visible; acknowledged entries stay in the Inbox for seven days,
+  while their durable acknowledgement record is retained.
 - An unreadable forge or an offline runner never counts as unchanged: after 30 minutes the owner is
   told the merge cannot be checked, and after a day the watch ends `unverified`. Failing dequeues are
   retried up to ten times, then reported to the owner.
@@ -1884,6 +1943,24 @@ If `thread/read` retains the successful command but cannot represent that old CL
 rollout proof is accepted only when its thread, turn, and command item exactly match the live
 successful item; a failed, duplicate, partial, fenced, or natively mismatched live item still blocks
 the fallback.
+
+Protocol v390 adds `externalMerge: true` to reconciliation (`wollipog decision reconcile
+--external-merge`). Use it for a merge that a person performed outside the session. The server
+reads the campaign's forge directly and requires the exact approved head in the merged state and
+a forge merge time after approval. It records the observed merge without a provider receipt,
+arming, or enqueueing. Standard Codex command reconciliation still requires provider proof.
+An armed merge superseded by an unarmed same-head request can be reconciled with its original
+proof; the transaction also settles the outstanding unarmed replacement. A later armed occurrence
+retains precedence. When a Claude Code child stops before a merge lands, the server revokes the
+grant and can retry its read for up to 24 hours, independently of the child's lifecycle.
+
+The native Google Antigravity profile can also arm the exact approved merge on a compatible
+runner (Refs #4974). For a GitHub pull request, the child can use
+`execute_workflow_decision` once the enqueue is armed. This uses the runner's pinned merge command
+and avoids a separate provider command permission request. If the decision remains armed, reconcile
+after the forge reports `MERGED` at the approved head. The proof comes from the forge. Stop or
+restart revokes the grant before the server checks the forge. The same read-only retry window
+applies whether an Orchestrator or a human approved the original merge.
 
 Protocol v166 lets the resolver tell the child why. `resolve_descendant_workflow_decision` accepts
 an optional `childMessage` of at most 2,000 characters, separate from the audit-only `rationale`.
@@ -2083,9 +2160,12 @@ queued behind a turn that had never started.
     queue (they must be sent again); and approved decisions the session has not yet consumed are
     revoked and must be requested again.
 - **The job is reported, too.** A listed job with no terminal status for more than an hour carries
-  `stalledSince` in the session's job inventory and reads **Stalled** in the Background Work panel.
-  That is a report, not proof it ended. A finished job whose result cannot be returned because a
-  sibling from the same turn is unfinished waits passively (the session reads **Waiting on External
+  `stalledSince` in the session's job inventory. That is a control-plane fact for campaign safety,
+  not proof it ended and not a badge: past it the job no longer counts as a campaign child's wait.
+  The Background Work panel reads the job **Running** at any age while the connected runner lists
+  it and the session's background work is current, **Unverified** once that evidence is gone, and
+  **Lost** when a runner restart orphaned it (see Tracked Waits and Their Liveness Contracts). A
+  finished job whose result cannot be returned because a sibling from the same turn is unfinished waits passively (the session reads **Waiting on External
   Job**) while its parent turn runs and until an hour has passed since it finished
   (`BACKGROUND_HANDOFF_WAIT_MAX_MS`, the runner's default handoff bound; #3073). After both, it is a
   `continuation_blocked` delivery, shown as **Result Blocked**. A dashboard's **Acknowledge** clears
@@ -2226,8 +2306,7 @@ instead of approving evidence it may not have shown.
 A child makes an item reviewable by attaching the capture to its own session with
 `attach_session_artifact` (`path`, optional `name`), or from a shell with
 `wollipog artifact attach --file <path>`. Protocol v169. The file is read on the runner host and
-uploaded directly, so its bytes never enter the model's context; passing an image as base64 through
-`create_workflow_artifact` costs tens of thousands of tokens per capture and is not a usable path.
+uploaded directly, so its bytes never enter the model's context.
 
 Use the returned `artifactId`, `mediaType`, and `sha256` in a `ui_evidence_approval` item's
 snapshot. For a raster screenshot artifact, the item does not need a `uri` or an evidence-bucket
@@ -2399,6 +2478,17 @@ The reviewer follows the video reviewer's provenance pattern, but for images:
   with the reviewer's receipts: supersession, a policy or ownership change, an authority loss, or
   a digest mismatch. A resolved decision ends any other live review. Receipts expire after an hour,
   as they do under direct review, so an old verdict has to be prepared again.
+- **Automatic reviewer retirement (#4187).** Once a review is `consumed` or `ended`, the control
+  plane stops and archives its reviewer through the normal durable lifecycle. Maintenance and
+  runner reconnects recover reviews that ended before an upgrade. A `running` review or an
+  unconsumed `verdict` still blocks campaign completion. A terminal review requires no report
+  verification from the Orchestrator; unconfirmed stop or archival remains visible as automatic
+  cleanup and prevents verified completion. Review records, receipts, verdicts and usage stay
+  available after archival. The maintenance query advances in batches of 64; existing Stop
+  intents own bounded retries, and a reconnect rearms a failed retirement.
+  `delegated_image_reviewer_retirement` logs identify each requested retirement by review, root and
+  reviewer, with its review state and archive state. Check the Session's durable Stop state for a
+  pending or failed runner confirmation; no evidence bytes or transcripts are logged.
 - **One review at a time.** An occurrence has at most one live review, and preparing again returns
   it. Some reviews can no longer back an approval: the reviewer ended its turn or Session without a
   verdict, or one of its verdict's receipts expired. Such a review is retired, and preparing again
@@ -2485,16 +2575,23 @@ An uncertain deletion may be executed again, because a compare-and-delete pinned
 head cannot do more than the approval allowed. The consume result for a merge or deletion names
 this fallback (`forgeActionFallback`).
 
-`get_campaign` reports `mergedBranches` on the same version. For each GitHub pull request a campaign
-child merged through a consumed `pr_merge`, or through one whose enqueue Wollipog performed (a
-success or an uncertain attempt, even if a new request superseded or a revocation ended that
-occurrence while it ran), it gives the head branch the forge last reported as
+When Claude Code reports a structured permission denial for an exact approved GitHub command or
+for `execute_workflow_decision`, v393 records one notice in the child's session and one campaign
+continuation per decision and attempt path. Raw provider output is excluded. The notice identifies
+the occurrence and the applicable recovery. Managed execution and campaign cleanup keep their
+existing approval, ancestry, and forge checks. The refusal report itself authorizes no action.
+
+`get_campaign` reports `mergedBranches` from v284. For each GitHub pull request a campaign child
+merged through a consumed `pr_merge`, or whose enqueue Wollipog performed (a success or an uncertain
+attempt, even if a new request superseded or a revocation ended that occurrence while it ran),
+it gives the head branch the forge last reported as
 `deleted`, `retained` (its work item is handed to `human` or `external`, with the handoff's reason),
-or `pending`. A pull request not read yet, or still open after its approved enqueue, is `pending`
-too, and a handoff retains it even before the first read. A pending branch keeps
-`campaignTerminalStatus` from `verified_complete` and leaves the campaign `active`. A retained one
-finishes it as `complete_with_handoffs`. The forge observer keeps re-reading such a pull request
-until it merges and its branch is gone, and `get_campaign` refreshes pending ones before answering.
+or `pending`. The projection also includes still-armed approvals and approved or consumed typed
+deletions that name an exact merged head, even if the merge ran outside Wollipog. A pull request
+awaiting a read or still open under an armed or consumed approval remains `pending`. A handoff can
+retain the branch before the first read. Pending and retained branches keep a settled campaign in
+`complete_needs_cleanup`. The forge observer keeps re-reading pending pull requests and branches,
+and `get_campaign` refreshes pending ones before answering.
 A merged pull request whose branch the forge does not name usably, including one read before branches
 were reported, stays `pending` with no branch name. A handoff can retain it, but a deletion cannot
 be pinned to it. The background pass keeps re-reading it too, so a read stored before the upgrade
@@ -2517,8 +2614,9 @@ occurrence is resumed with the reason; one already holding an approval is not wo
 the campaign's own Orchestrator did not make reaches it as `request_resolved` with outcome
 `withdrawn`, the withdrawing session and the reason. Consumed occurrences, an armed `pr_merge`
 (reconcile it instead), another session's occurrences, a person-owned occurrence the caller did not
-request, and person-owned issue closure, scope, follow-up admission and automation requests are
-refused.
+request, and person-owned issue closure, follow-up admission and automation requests are
+refused. Only the requesting root may withdraw its own pending campaign issue-scope request before
+a person acts; other scope requests remain protected. Older control planes may refuse this exception.
 
 Before creating a child, an Orchestrator can call `get_agent_capabilities` with an exact `runnerId`
 and `agentId`. The matching CLI command is:
@@ -2586,3 +2684,23 @@ rolling back to a control plane below protocol 335 against the same database, le
 settle (or cancel them and wait for terminal states). An older binary cannot recreate its unique
 index while multiple reviews of one requester remain active. Restoring the pre-upgrade database
 backup is the alternative; do not restart the hosting stack from a hosted agent session.
+
+
+### Retiring an Ejected Armed Merge
+
+When `verify_campaign_child` names an armed, unmerged `pr_merge`, use
+`retire_workflow_decision` (`wollipog decision retire <occurrence> --reason <reason>`).
+The requester may retire its own approval; its controlling Orchestrator may pass
+`--session <child>` for an occurrence it owns. Protocol 369 is required. The server asks the
+child's runner for a fresh read through its existing GitHub login. Only an open pull request
+outside the queue at the approved head qualifies. Merged, closed, queued, moved or unreadable
+pull requests refuse without changing the decision. GitLab retirement is not supported yet.
+
+The public status becomes `retired`, with the observer, time, reason and exact forge evidence.
+Storage uses the existing revoked terminal state plus retirement provenance so older SQL readers
+also exclude it from live approvals. The original admission remains historical evidence: no
+consume, execution or provider permission route can use it. A new enqueue needs a fresh approval.
+If that exact head later merges, the requester can reconcile the retired occurrence using the
+original snapshot; the server records the forge-proven merge without replaying any command.
+Ordinary withdrawal retains its refusal of armed actions. This does not change request-time
+supersession (#4192) or reconciliation of a human-run enqueue (#3492).

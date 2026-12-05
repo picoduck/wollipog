@@ -1,4 +1,5 @@
-import type { BackgroundJobStopActor, OrganizationRole } from "@wollipog/protocol";
+import type { BackgroundJobStopActor, LocationSwitchStateView, OrganizationRole } from "@wollipog/protocol";
+import { PERSONAL_ORGANIZATION_ID } from "@wollipog/protocol";
 import type { ResourceScope } from "@wollipog/protocol";
 import { matchWorkspaceId } from "./workspace-match.js";
 
@@ -38,6 +39,12 @@ export interface AgentPrincipal {
 
 export type AuthPrincipal = HumanPrincipal | AgentPrincipal;
 
+/** Bounded runner-owned job/hold/decision coordinate, shared by owner and Assistant callers. */
+export function validParentControlCoordinate(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= 256 &&
+    !/[\u0000-\u001f\u007f]/u.test(value);
+}
+
 /** Preserve the authenticated principal when domain workflow records require a compact actor. */
 export function workflowActorForPrincipal(
   principal: AuthPrincipal | null,
@@ -60,6 +67,72 @@ export function canOperate(role: OrganizationRole): boolean {
 
 export function canAdministerIdentity(role: OrganizationRole): boolean {
   return role === "owner" || role === "admin";
+}
+
+/** The one route that enqueues or merges a session's pull request (#604): Owner and Admin only. */
+export const PULL_REQUEST_MERGE_ROUTE = "/api/sessions/:id/pull-request/merge";
+
+/** These management APIs belong to the authenticated organization rather than only the personal
+ * installation organization. Their handlers retain role and exact-resource owner checks. */
+export function isOrganizationAdministrationRoute(routePath: string): boolean {
+  return ["/api/identity", "/api/assistant-connections", "/api/runner-credentials", "/api/devices"]
+    .some(path => routePath === path || routePath.startsWith(`${path}/`));
+}
+
+/** Shared owner API global-resource ceiling. Assistant transports must not bypass it. */
+export function humanGlobalResourceAuthorizationError(method: string, routePath: string, principal: HumanPrincipal): string | null {
+  const memberScopedRoute = routePath === "/api/remote-access" || routePath === "/api/instance" || routePath === "/api/compatibility" ||
+    routePath === "/api/identity" || routePath === "/api/runners" ||
+    (routePath === "/api/session-naming" || routePath.startsWith("/api/session-naming/")) ||
+    routePath === "/api/projects" || routePath.startsWith("/api/projects/") ||
+    routePath === "/api/sessions" || routePath.startsWith("/api/sessions/") ||
+    routePath === "/api/search" || routePath === "/api/usage" || routePath === "/api/usage/retention" ||
+    routePath === "/api/usage/daily-budget" || routePath === "/api/usage/users" ||
+    routePath === "/api/usage/pricing/refresh" || routePath === "/api/usage/subscriptions" ||
+    routePath === "/api/usage/subscriptions/refresh" ||
+    routePath === "/api/push/vapid-public-key" || routePath === "/api/push/subscriptions" ||
+    routePath === "/api/push/unsubscribe" ||
+    routePath === "/api/artifacts/:artifactId/export" ||
+    // Skills record per-resource ownership rows, so like /api/projects they are member-scoped
+    // rather than personal-organization-global resources.
+    routePath === "/api/skills" || routePath.startsWith("/api/skills/") ||
+    routePath === "/api/skill-groups" || routePath.startsWith("/api/skill-groups/") ||
+    routePath === "/api/skill-assignments" || routePath.startsWith("/api/skill-assignments/") ||
+    routePath === "/api/runners/:id/skills" ||
+    routePath === "/api/runners/:id/capacity" ||
+    routePath === "/api/runners/:id/provider-logins" ||
+    routePath === "/api/runners/:id/provider-logins/:operationId/code" ||
+    routePath === "/api/runners/:id/provider-logins/:operationId/dismiss" ||
+    routePath === "/api/runners/:id/provider-logins/:operationId" ||
+    routePath === "/api/runners/:id/antigravity-setup/check" ||
+    routePath === "/api/runners/:id/antigravity-setup/sign-in" ||
+    routePath === "/api/runners/:id/antigravity-setup/install" ||
+    routePath === "/api/runners/:id/antigravity-setup/sign-in/:operationId/code" ||
+    routePath === "/api/runners/:id/antigravity-setup/sign-in/:operationId" ||
+    routePath === "/api/runners/:id/skills/sync" ||
+    routePath === "/api/runners/:id/skill-snapshots" ||
+    routePath.startsWith("/api/skill-machine/") ||
+    routePath.startsWith("/api/runners/:id/skill-drift/") || routePath.startsWith("/api/skill-drift/") ||
+    routePath.startsWith("/api/runners/:id/orphaned-skill-copies/") || routePath.startsWith("/api/orphaned-skill-copies/") ||
+    routePath === "/api/runners/:runnerId/host-action" ||
+    routePath === "/api/runners/:runnerId/workspaces/:workspaceId/rename" ||
+    routePath === "/api/runners/:runnerId/workspaces/:workspaceId/access-scope";
+  const organizationAdminRoute = isOrganizationAdministrationRoute(routePath);
+  const organizationAdmin = principal.role === "owner" || principal.role === "admin";
+  if (!organizationAdmin && method === "POST" && routePath === "/api/projects/:id/locations/new") {
+    return "organization owner or admin permission is required to register an arbitrary host path";
+  }
+  if (!organizationAdmin && !memberScopedRoute) {
+    return "organization owner or admin permission is required for this global resource";
+  }
+  if (organizationAdmin && !memberScopedRoute && !organizationAdminRoute &&
+      principal.organizationId !== PERSONAL_ORGANIZATION_ID) {
+    return "this global resource belongs to the personal control-plane organization";
+  }
+  if (!organizationAdmin && routePath === "/api/sessions/adopt") {
+    return "organization owner or admin permission is required to adopt unscoped provider sessions";
+  }
+  return null;
 }
 
 /**
@@ -99,6 +172,11 @@ export function mutationAuthorizationError(
     return null;
   }
   if (!canOperate(principal.role)) return "read-only members cannot mutate organization resources";
+  // #604: enqueueing or merging lands code on the base branch with the runner's forge login, a step
+  // above the commit and open-PR actions operators have.
+  if (routePath === PULL_REQUEST_MERGE_ROUTE && !canAdministerIdentity(principal.role)) {
+    return "merging requires an Admin or Owner role";
+  }
   if (
     (routePath === "/api/identity" || routePath.startsWith("/api/identity/") ||
       routePath === "/api/devices" || routePath.startsWith("/api/devices/")) &&
@@ -154,6 +232,7 @@ export function agentCredentialSessionTargetError(
   principal: AgentPrincipal,
   targetSessionId: string,
   targetIsDescendant = false,
+  canCleanUpTerminalReview?: () => boolean,
 ): string | null {
   const worktreeRoute = routePath === "/api/sessions/:id/worktrees" ||
     routePath === "/api/sessions/:id/worktrees/attach" ||
@@ -179,15 +258,22 @@ export function agentCredentialSessionTargetError(
     return null;
   }
   if (descendantMutation || (principal.orchestrator && worktreeRoute)) {
-    return principal.credentialSessionId && targetIsDescendant &&
-      targetSessionId !== principal.credentialSessionId ? null : "the session credential may manage only its descendants";
+    if (principal.credentialSessionId && targetSessionId !== principal.credentialSessionId &&
+        (targetIsDescendant || (routePath === "/api/sessions/:id/stop" || routePath === "/api/sessions/:id/archive") &&
+          canCleanUpTerminalReview?.())) return null;
+    return "the session credential may manage only its descendants";
   }
   // Evidence is attributed to the session that produced it. A credential may attach only to its own
   // row — not to a descendant, and not to any other session it can merely see — so an artifact's
   // session is proof of who made it. Unlike the worktree routes this fails closed for a credential
   // that carries no session id at all.
+  if (routePath === "/api/sessions/:id/campaign-command") {
+    return principal.credentialSessionId === targetSessionId
+      ? null
+      : "the session credential may run commands only in its own worktree";
+  }
   // Ref deletion acts on the caller's own worktrees only (#3316), never a descendant's.
-  if (routePath === "/api/sessions/:id/worktrees/delete-refs") {
+  if (routePath === "/api/sessions/:id/worktrees/delete-refs" || routePath === "/api/sessions/:id/temporary-branches") {
     return principal.credentialSessionId === targetSessionId
       ? null
       : "the session credential may delete only its own session's refs";
@@ -251,6 +337,16 @@ export function forkSnapshotIdentityError(
     : "runner returned a fork with a different agent or workspace identity";
 }
 
+/** A fork that reports a Location switch in progress took its source's (#4138): an approval is the
+ * session's its person approved it for, and a runner built before forks cleared it carries that
+ * switch out in the fork. Such a fork is discarded rather than adopted. A failed switch is only
+ * shown, never carried out, so it does not refuse the fork. */
+export function forkInheritedLocationSwitchError(fork: { locationSwitch?: LocationSwitchStateView | null }): string | null {
+  return fork.locationSwitch?.state === "pending"
+    ? "runner returned a fork carrying its source's approved Location switch; update the runner, then fork again"
+    : null;
+}
+
 export function forkProjectAssignment(
   source: {
     runnerId: string;
@@ -301,7 +397,7 @@ export function boundedTargetId(params: unknown): string | undefined {
   if (!params || typeof params !== "object") return undefined;
   const record = params as Record<string, unknown>;
   for (const key of [
-    "shareId", "id", "sessionId", "runnerId", "resourceId", "podId", "workflowId", "policyId",
+    "shareId", "id", "sessionId", "runnerId", "resourceId", "workflowId", "policyId",
     "triggerId", "attemptId", "instanceId", "artifactId", "userId", "teamId",
   ] as const) {
     const value = record[key];

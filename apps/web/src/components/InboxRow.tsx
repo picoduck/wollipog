@@ -1,5 +1,5 @@
 import type { SessionReminderView, SessionView } from "@wollipog/protocol";
-import { memo, type MouseEvent } from "react";
+import { memo, useLayoutEffect, useRef, type MouseEvent } from "react";
 import { useLongPress } from "./interactions.js";
 import { sessionArchiveControlLabel } from "../archive-actions.js";
 import { showsActivityStrip, type SessionActivity } from "../activity.js";
@@ -10,12 +10,14 @@ import { sessionArchiveActionRefusal } from "../session-command-permissions.js";
 import { sessionRowStatus } from "../session-row-status.js";
 import { sessionDisplayTitle } from "../session-title.js";
 import { useOptionalStoreSelector } from "../store.js";
-import { displayBaseRef, pullRequestStateLabel, sessionBranchState } from "../worktree-identity.js";
+import { displayBaseRef, sessionBranchState, worktreePullRequestPresentation } from "../worktree-identity.js";
+import { StatusBadge } from "./StatusBadge.js";
 import { AgentIcon } from "./AgentIcon.js";
 import { ActivityStrip } from "./ActivityStrip.js";
 import { SessionPinIndicator, ThreadDot } from "./common.js";
 import { AlarmClockIcon, ArchiveIcon, BranchIcon, ChevronRightIcon, MoreHorizontalIcon, PullRequestIcon } from "./Icons.js";
 import { SessionRowStatusBadge } from "./SessionRowStatusBadge.js";
+import { fitStatusLine, observeStatusLine } from "./status-line-fit.js";
 import { SessionTypeIcon } from "./SessionTypeIcon.js";
 import { sessionAgentLabel } from "./agent-options.js";
 import { inboxThreadChildrenLabel, type InboxThreadChildren } from "../inbox.js";
@@ -143,6 +145,16 @@ function InboxRowInner({
   onArchive,
 }: InboxRowProps) {
   const longPress = useLongPress(({ x, y }) => onSessionMenu(session.id, { x, y }));
+  /* The phone card's status line never wraps (#4791). It re-fits after every render, since what it
+     holds may have changed, and whenever its width changes. */
+  const statusLineRef = useRef<HTMLSpanElement>(null);
+  useLayoutEffect(() => {
+    if (threeRow && statusLineRef.current) fitStatusLine(statusLineRef.current);
+  });
+  useLayoutEffect(() => {
+    const line = statusLineRef.current;
+    return threeRow && line ? observeStatusLine(line) : undefined;
+  }, [threeRow]);
   // A surface without a store (a harness page) cannot see the runner, so it keeps the conservative
   // delivery wording rather than claiming the runner is offline.
   const runnerOnline = useOptionalStoreSelector((state) => state.runners.get(session.runnerId)?.status !== "offline") ?? true;
@@ -205,6 +217,7 @@ function InboxRowInner({
   /* The branch, only when there is one (#2209): a session without a branch says nothing rather than
      "No Branch" on every row. Meta items each lead with their 14px icon (§11.3); the base reads
      "from <ref>" and the pull request is its state word, both neutral. */
+  const pullRequest = worktree?.pullRequest ? worktreePullRequestPresentation(worktree.pullRequest) : null;
   const branch = worktree ? (
     <span className="inbox-row-git">
       <span className="inbox-row-branch" title={`Branch: ${worktree.branch}`}>
@@ -213,16 +226,19 @@ function InboxRowInner({
         <span className="inbox-row-branch-name">{worktree.branch}</span>
       </span>
       {baseRef && <span className="inbox-row-base" title={`Based on ${baseRef}`}>from {baseRef}</span>}
-      {worktree.pullRequest && (
-        <span className="inbox-row-pr" title={`Pull request: ${pullRequestStateLabel(worktree.pullRequest.state).toLowerCase()}`}>
+      {pullRequest && (
+        <span className="inbox-row-pr" title={pullRequest.description}>
           <PullRequestIcon size={14} />
           <span className="sr-only">Pull Request: </span>
-          {pullRequestStateLabel(worktree.pullRequest.state)}
+          {/* #604: GitHub giving up on a queued pull request needs a person, as failing checks do. */}
+          {pullRequest.queue?.attention
+            ? <StatusBadge inline tone="danger" label={pullRequest.label} />
+            : pullRequest.label}
         </span>
       )}
     </span>
   ) : null;
-  const badge = <SessionRowStatusBadge status={status} />;
+  const badge = <SessionRowStatusBadge status={status} collapsible={threeRow} />;
   const activityStrip = strip
     ? <ActivityStrip activity={activity} now={activityNow} compact animate={runnerOnline} className="inbox-row-activity" />
     : null;
@@ -348,14 +364,15 @@ function InboxRowInner({
           {/* Two shapes (#2209), each in reading order. Desktop and tablet: the status line (the
               sender, which gives up width first, the branch, then the badge, the strip, the flags
               and the time), then the title line, which holds the title and the family chip and
-              nothing else. A phone keeps its three-line card: the sender with the flags, the title,
-              then the status line with the badge, the strip, the branch and the time. The strip is
-              on the status line in both, never on the title line. */}
+              nothing else. A phone keeps its three-line card (#4791): the sender, with the time and
+              the flags trailing it above ⋯; the title, beside ⋯; then the status line across the
+              whole card with the badge, the strip and the branch, on one line that gives way rather
+              than wraps. The strip is on the status line in both, never on the title line. */}
           {threeRow ? (
             <>
-              <span className="inbox-row-line inbox-row-sender-line">{sender}{flags}</span>
+              <span className="inbox-row-line inbox-row-sender-line">{sender}<span className="inbox-row-trail">{time}{flags}</span></span>
               {titleLine}
-              <span className="inbox-row-line inbox-row-status-line">{badge}{activityStrip}{branch}{time}</span>
+              <span ref={statusLineRef} className="inbox-row-line inbox-row-status-line">{badge}{activityStrip}{branch}</span>
             </>
           ) : (
             <>

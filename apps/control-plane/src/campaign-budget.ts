@@ -141,6 +141,13 @@ export class CampaignBudgetLedger {
     CREATE TABLE IF NOT EXISTS campaign_budget_follow_up_admissions (
       work_item_id TEXT PRIMARY KEY, root_id TEXT NOT NULL, occurrence_id TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS campaign_budget_included_follow_up_admissions (
+      occurrence_id TEXT PRIMARY KEY, root_id TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS campaign_budget_follow_up_publication_links (
+      work_item_id TEXT PRIMARY KEY, root_id TEXT NOT NULL, admission_id TEXT NOT NULL,
+      publication_id TEXT NOT NULL, identity_digest TEXT NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS campaign_budget_checkpoints (
       session_id TEXT PRIMARY KEY, checkpoint TEXT NOT NULL
     );
@@ -220,6 +227,11 @@ export class CampaignBudgetLedger {
         SELECT m.root_id FROM campaign_budget_members m JOIN usage_session_state u ON u.session_id=m.session_id WHERE u.unpriced_records>0
         UNION SELECT m.root_id FROM campaign_budget_members m JOIN sessions s ON s.id=m.session_id
           WHERE s.live_settling=0 AND s.live_unpriced_records>0)`).run(rootId ?? null, rootId ?? null);
+  }
+
+  /** An admitted worker has no verified monetary meter, even when it reports no token records. */
+  markCostUnpriced(rootId: string): void {
+    this.sql.prepare("UPDATE campaign_budgets SET cost_unpriced=1 WHERE root_id=?").run(rootId);
   }
 
   private atomic<T>(work: () => T): T {
@@ -416,10 +428,13 @@ export class CampaignBudgetLedger {
   }
 
   /** Records the Human approval that admitted a follow-up work item past the limit (#2940), or that
-   * approved a later change to it. Its title and issue stay bound to that approval. */
-  noteFollowUpAdmission(rootId: string, workItemId: string, occurrenceId: string): void {
+   * approved a later change to it. Its title and issue stay bound to that approval. An identity
+   * approval consumed within a raised limit adds no issue slot: that boundary already funds it.
+   * Keep that fact by occurrence even when a later identity approval replaces the item's binding. */
+  noteFollowUpAdmission(rootId: string, workItemId: string, occurrenceId: string, includedInLimit = false): void {
     this.sql.prepare(`INSERT INTO campaign_budget_follow_up_admissions(work_item_id,root_id,occurrence_id) VALUES (?,?,?)
       ON CONFLICT(work_item_id) DO UPDATE SET occurrence_id=excluded.occurrence_id`).run(workItemId, rootId, occurrenceId);
+    if (includedInLimit) this.sql.prepare("INSERT INTO campaign_budget_included_follow_up_admissions VALUES (?,?)").run(occurrenceId, rootId);
   }
 
   /** The approval a follow-up work item admitted past the limit is bound to, if it was. */
@@ -427,6 +442,17 @@ export class CampaignBudgetLedger {
     const row = this.sql.prepare("SELECT root_id, occurrence_id FROM campaign_budget_follow_up_admissions WHERE work_item_id=?")
       .get(workItemId) as { root_id: string; occurrence_id: string } | undefined;
     return row ? { rootId: row.root_id, occurrenceId: row.occurrence_id } : null;
+  }
+
+  followUpPublicationIdentity(workItemId: string, admissionId: string): string | null {
+    return (this.sql.prepare("SELECT identity_digest FROM campaign_budget_follow_up_publication_links WHERE work_item_id=? AND admission_id=?")
+      .get(workItemId, admissionId) as { identity_digest: string } | undefined)?.identity_digest ?? null;
+  }
+
+  noteFollowUpPublicationLink(rootId: string, workItemId: string, admissionId: string, publicationId: string, identity: string): void {
+    this.sql.prepare(`INSERT INTO campaign_budget_follow_up_publication_links VALUES (?,?,?,?,?)
+      ON CONFLICT(work_item_id) DO UPDATE SET admission_id=excluded.admission_id, publication_id=excluded.publication_id,
+        identity_digest=excluded.identity_digest`).run(workItemId, rootId, admissionId, publicationId, identity);
   }
 
   stop(rootId: string, state: Exclude<CampaignBudgetView["state"], "active">, reason: string): void {
@@ -450,20 +476,28 @@ export class CampaignBudgetLedger {
       this.sql.prepare("SELECT 1 FROM delegated_image_reviews WHERE reviewer_session_id=?").get(sessionId));
   }
 
-  /** A worker's default reservation divides the unreserved allowance among the free slots. A
-   * reviewer takes no slot, so at one free slot or none that division would hand it the whole
-   * remainder and refuse every concurrent review until it settled (#3618). It is instead one more
-   * claimant beside the free slots, counting at least two claimants: it leaves each free slot a share
-   * as large as its own, and at least half of what it found for whoever comes next. A reviewer's own
-   * ceiling only lowers that share. `admit` still checks the result against the unreserved allowance
-   * inside the insertion transaction, so reservations never exceed the allowance. */
+  /** Default workers leave one review claimant per worker slot. Reviews share that pool with
+   * reviews not yet running, including when every worker slot is occupied (#4545). Explicit
+   * worker allocations are unchanged. These are sizing defaults, never authority: admit checks
+   * every reservation again inside the insertion transaction. */
   prepare(rootId: string, sessionId: string, requested: { costUsd?: number; toolCalls?: number },
     reviewer = this.reviewer(sessionId)): CampaignBudgetAllocation {
     const view = this.view(rootId); if (!view || view.state !== "active") throw new Error(view?.reason ?? "campaign allowance unavailable");
     const free = Math.max(0, (view.authority.concurrency ?? 1) - view.occupied);
-    const slots = reviewer ? Math.max(2, free + 1) : Math.max(1, free);
+    const activeReviews = (this.sql.prepare(`SELECT COUNT(*) AS n FROM campaign_budget_members m
+      WHERE m.root_id=? AND m.active=1 AND (
+        EXISTS (SELECT 1 FROM review_sessions r WHERE r.review_session_id=m.session_id) OR
+        EXISTS (SELECT 1 FROM delegated_image_reviews r WHERE r.reviewer_session_id=m.session_id))`)
+      .get(rootId) as { n: number }).n;
+    const reviews = Math.max(1, (view.authority.concurrency ?? 1) - activeReviews);
+    // Even after one review per slot, preserve capacity for additional PR/image reviews (#3618).
+    const slots = Math.max(reviewer ? 2 : 1, free + reviews);
     const prior = this.allocation(sessionId);
-    const cost = (view.remaining.costUsd ?? 0) / slots, tools = Math.floor((view.remaining.toolCalls ?? 0) / slots);
+    const cost = (view.remaining.costUsd ?? 0) / slots;
+    const remainingTools = view.remaining.toolCalls ?? 0;
+    // An integer call cannot be shared. Admit one when it fits rather than rounding a usable
+    // allowance to zero; admit still refuses when no whole call is available.
+    const tools = remainingTools >= 1 ? Math.max(1, Math.floor(remainingTools / slots)) : 0;
     const bounded = (own: number | undefined, share: number) => reviewer && own !== undefined ? Math.min(own, share) : own;
     return { sessionId,
       ...(view.authority.costUsd === undefined ? requested.costUsd === undefined ? {} : { costUsd: requested.costUsd } :

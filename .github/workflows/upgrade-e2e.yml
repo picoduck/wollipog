@@ -19,6 +19,10 @@ on:
         description: "Release to install first (default: to_tag, upgraded with --force)"
         required: false
         type: string
+      schema_rollback:
+        description: "Use the checked-out updater to rehearse rollback from v0.37.0 to v0.36.1 after migration"
+        default: false
+        type: boolean
 
 permissions:
   # Reading a draft release (and its assets) through the API needs write-level release access;
@@ -45,6 +49,7 @@ jobs:
           RELEASE_TAG: ${{ github.event.release.tag_name }}
           INPUT_TO: ${{ inputs.to_tag }}
           INPUT_FROM: ${{ inputs.from_tag }}
+          SCHEMA_ROLLBACK: ${{ inputs.schema_rollback }}
         run: |
           set -euo pipefail
           if [ "$EVENT_NAME" = release ]; then
@@ -59,6 +64,10 @@ jobs:
           else
             to="$INPUT_TO"
             from="${INPUT_FROM:-$to}"
+            if [ "$SCHEMA_ROLLBACK" = true ] && { [ "$from" != v0.36.1 ] || [ "$to" != v0.37.0 ]; }; then
+              echo "::error::schema rollback requires from_tag=v0.36.1 and to_tag=v0.37.0"
+              exit 1
+            fi
           fi
           for tag in "$from" "$to"; do
             printf '%s\n' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$' || { echo "::error::tag $tag must look like v1.2.3"; exit 1; }
@@ -67,6 +76,21 @@ jobs:
           echo "to=$to" >>"$GITHUB_OUTPUT"
           echo "Upgrading $from -> $to"
 
+      - name: Setup pnpm for the checked-out updater
+        if: inputs.schema_rollback
+        uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6.0.10
+
+      - name: Setup Node 24 for the checked-out updater
+        if: inputs.schema_rollback
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install updater dependencies
+        if: inputs.schema_rollback
+        run: pnpm install --frozen-lockfile
+
       - name: Run the upgrade end-to-end check
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -74,7 +98,10 @@ jobs:
           WOLLIPOG_E2E_FROM_TAG: ${{ steps.tags.outputs.from }}
           WOLLIPOG_E2E_TO_TAG: ${{ steps.tags.outputs.to }}
           WOLLIPOG_E2E_USER: runner
-        run: sudo --preserve-env=GH_TOKEN,WOLLIPOG_E2E_CONFIRM,WOLLIPOG_E2E_FROM_TAG,WOLLIPOG_E2E_TO_TAG,WOLLIPOG_E2E_USER bash scripts/upgrade-e2e.sh
+          WOLLIPOG_E2E_SCHEMA_ROLLBACK: ${{ inputs.schema_rollback }}
+        run: |
+          sudo --preserve-env=GH_TOKEN,WOLLIPOG_E2E_CONFIRM,WOLLIPOG_E2E_FROM_TAG,WOLLIPOG_E2E_TO_TAG,WOLLIPOG_E2E_USER,WOLLIPOG_E2E_SCHEMA_ROLLBACK \
+            env NODE_BIN="$(command -v node)" bash scripts/upgrade-e2e.sh
 
       - name: Service logs on failure
         if: failure()

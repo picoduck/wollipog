@@ -21,6 +21,7 @@ import { ApiProvider } from "../api-context.js";
 import { UI_SOCKET_OPEN, type UiConnectionRuntime, type UiSocket } from "../ui-transport.js";
 import { filterInboxSplitsForReminderMode, InboxView } from "./InboxView.js";
 import { AppearancePanel } from "./SettingsView.js";
+import { VirtualMeasurementCommitTestProvider } from "./MeasuredVirtualList.js";
 import { COLOR_SCHEMES, DENSITY_OPTIONS, THEME_OPTIONS } from "../theme.js";
 import { FeedbackProvider } from "./FeedbackProvider.js";
 import { INBOX_COLLAPSED_THREADS_KEY, type InboxSplit } from "../inbox.js";
@@ -180,7 +181,6 @@ function session(id: string, lastEventAt: number, overrides: Partial<SessionView
     title: `Session ${id}`,
     status: "idle",
     column: "review",
-    runId: null,
     useWorktree: false,
     worktreePath: null,
     archived: false,
@@ -206,7 +206,7 @@ function snapshot(sessions: SessionView[]): UiSnapshotMessage {
   return {
     type: "snapshot",
     capabilities: {
-      sessionSubscriptions: false,
+      sessionSubscriptionsV2: false,
       boundedDelivery: false,
       paginatedSessionHistory: false,
       projects: false,
@@ -214,8 +214,6 @@ function snapshot(sessions: SessionView[]): UiSnapshotMessage {
     runners: [],
     boxes: [],
     sessions,
-    runs: [],
-    pods: [],
   };
 }
 
@@ -396,7 +394,7 @@ test("InboxView preserves the server-authoritative Project count when reminders 
     socket.push({
       type: "snapshot",
       capabilities: {
-        sessionSubscriptions: false,
+        sessionSubscriptionsV2: false,
         boundedDelivery: false,
         paginatedSessionHistory: false,
         projects: true,
@@ -407,8 +405,6 @@ test("InboxView preserves the server-authoritative Project count when reminders 
       sessions: [session("project-session", 10, { projectId: project.id })],
       projects: [project],
       reminders: [],
-      runs: [],
-      pods: [],
     });
   });
   const projectTab = [...container.querySelectorAll<HTMLElement>(".tabs-bar .tab")]
@@ -461,7 +457,7 @@ test("Active and Snoozed badges follow the selected Project split and live remin
     socket.push({
       type: "snapshot",
       capabilities: {
-        sessionSubscriptions: false,
+        sessionSubscriptionsV2: false,
         boundedDelivery: false,
         paginatedSessionHistory: false,
         projects: true,
@@ -472,8 +468,6 @@ test("Active and Snoozed badges follow the selected Project split and live remin
       sessions: [alphaActive, alphaSnoozed, betaOne, betaTwo, betaSnoozed],
       projects: [alpha, beta],
       reminders: [reminder(alphaSnoozed.id), reminder(betaSnoozed.id)],
-      runs: [],
-      pods: [],
     });
   });
   assert.equal(selectedTabCount(container), "3");
@@ -549,7 +543,7 @@ test("the Sessions header's New Session uses the active tab's preset, and ⋯ ex
   };
   await act(async () => {
     socket.push({ ...snapshot([session("project-session", 10, { projectId: project.id })]), projects: [project],
-      capabilities: { sessionSubscriptions: false, boundedDelivery: false, paginatedSessionHistory: false, projects: true } });
+      capabilities: { sessionSubscriptionsV2: false, boundedDelivery: false, paginatedSessionHistory: false, projects: true } });
   });
 
   const header = container.querySelector(".page-header")!;
@@ -636,7 +630,7 @@ test("group tabs draw blocked and stalled counts as aria-hidden badges and name 
     socket.push({
       type: "snapshot",
       capabilities: {
-        sessionSubscriptions: false,
+        sessionSubscriptionsV2: false,
         boundedDelivery: false,
         paginatedSessionHistory: false,
         projects: true,
@@ -652,8 +646,6 @@ test("group tabs draw blocked and stalled counts as aria-hidden badges and name 
         session("beta-idle", 10, { projectId: beta.id }),
       ],
       projects: [alpha, beta],
-      runs: [],
-      pods: [],
     });
   });
   const tab = (name: string) => [...container.querySelectorAll<HTMLElement>(".tabs-bar .tab")]
@@ -723,7 +715,7 @@ test("two groups with one name each name their machine in the tab, All Groups an
   await act(async () => {
     socket.push({
       type: "snapshot",
-      capabilities: { sessionSubscriptions: false, boundedDelivery: false, paginatedSessionHistory: false, projects: true },
+      capabilities: { sessionSubscriptionsV2: false, boundedDelivery: false, paginatedSessionHistory: false, projects: true },
       runners: [runner("runner-a", "Studio Mac"), runner("runner-b", "Build Server 02")],
       boxes: [],
       sessions: [
@@ -732,8 +724,6 @@ test("two groups with one name each name their machine in the tab, All Groups an
         session("api", 1, { projectId: "api", runnerId: "runner-a" }),
       ],
       projects: [project("docs-a", "Docs Site", "runner-a"), project("docs-b", "Docs Site", "runner-b"), project("api", "API", "runner-a")],
-      runs: [],
-      pods: [],
     });
   });
 
@@ -805,7 +795,7 @@ test("a Project's archive confirmation lists its sessions from Active and Snooze
     socket.push({
       type: "snapshot",
       capabilities: {
-        sessionSubscriptions: false,
+        sessionSubscriptionsV2: false,
         boundedDelivery: false,
         paginatedSessionHistory: false,
         projects: true,
@@ -816,8 +806,6 @@ test("a Project's archive confirmation lists its sessions from Active and Snooze
       sessions: [active, snoozed],
       projects: [alpha],
       reminders: [reminder(snoozed.id)],
-      runs: [],
-      pods: [],
     });
   });
   const alphaTab = [...container.querySelectorAll<HTMLButtonElement>(".tabs-bar .tab")]
@@ -881,13 +869,11 @@ test("the tab the URL names survives widening from a phone to a desktop that rem
   await act(async () => {
     socket.push({
       type: "snapshot",
-      capabilities: { sessionSubscriptions: false, boundedDelivery: false, paginatedSessionHistory: false, projects: true },
+      capabilities: { sessionSubscriptionsV2: false, boundedDelivery: false, paginatedSessionHistory: false, projects: true },
       runners: [],
       boxes: [],
       sessions: [session("alpha-one", 20, { projectId: "alpha" }), session("beta-one", 10, { projectId: "beta" })],
       projects: [project("alpha", "Alpha"), project("beta", "Beta")],
-      runs: [],
-      pods: [],
     });
   });
   const tab = (name: string) => [...container.querySelectorAll<HTMLButtonElement>(".tabs-bar .tab")]
@@ -965,7 +951,7 @@ test("reminder membership stays exclusive while scoped attention reconciles in S
     socket.push({
       type: "snapshot",
       capabilities: {
-        sessionSubscriptions: false,
+        sessionSubscriptionsV2: false,
         boundedDelivery: false,
         paginatedSessionHistory: false,
         projects: false,
@@ -975,8 +961,6 @@ test("reminder membership stays exclusive while scoped attention reconciles in S
       boxes: [],
       sessions: [omitted, ordinary, orphaned, watchdog, failed, input, unsnoozed],
       reminders: pending,
-      runs: [],
-      pods: [],
     });
   });
 
@@ -1272,7 +1256,7 @@ test("a two-client reminder upsert preserves the open Inbox Snooze draft and foc
     socket.push({
       type: "snapshot",
       capabilities: {
-        sessionSubscriptions: false,
+        sessionSubscriptionsV2: false,
         boundedDelivery: false,
         paginatedSessionHistory: false,
         projects: false,
@@ -1282,8 +1266,6 @@ test("a two-client reminder upsert preserves the open Inbox Snooze draft and foc
       boxes: [],
       sessions: [session("session-reminder", 10, { status: "input_required" })],
       reminders: [original],
-      runs: [],
-      pods: [],
     });
   });
 
@@ -1393,7 +1375,7 @@ test("a 409 reconciles the open Snooze dialog without WebSocket delivery", async
     socket.push({
       type: "snapshot",
       capabilities: {
-        sessionSubscriptions: false,
+        sessionSubscriptionsV2: false,
         boundedDelivery: false,
         paginatedSessionHistory: false,
         projects: false,
@@ -1403,8 +1385,6 @@ test("a 409 reconciles the open Snooze dialog without WebSocket delivery", async
       boxes: [],
       sessions: [session("session-reminder", 10, { status: "input_required" })],
       reminders: [original],
-      runs: [],
-      pods: [],
     });
   });
   await act(async () => { snoozedToggle(container).click(); });
@@ -2883,7 +2863,7 @@ test("the setup suggestion is one notice above an eligible Project's list, never
     socket.push({
       type: "snapshot",
       capabilities: {
-        sessionSubscriptions: false, boundedDelivery: false, paginatedSessionHistory: false, projects: true,
+        sessionSubscriptionsV2: false, boundedDelivery: false, paginatedSessionHistory: false, projects: true,
         worktreeSetupConfig: true,
       },
       runners: [{
@@ -2899,8 +2879,6 @@ test("the setup suggestion is one notice above an eligible Project's list, never
       ],
       projects: [project("payments", "Payments Service"), project("docs", "Docs Site")],
       worktreeSetupNoticeDismissals: [],
-      runs: [],
-      pods: [],
     });
   });
   const setupNotices = () => [...container.querySelectorAll('[aria-label^="Set Up"]')];
@@ -2980,7 +2958,7 @@ test("the list holds one notice: a machine sign-in first, then the Project's set
     socket.push({
       type: "snapshot",
       capabilities: {
-        sessionSubscriptions: false, boundedDelivery: false, paginatedSessionHistory: false, projects: true,
+        sessionSubscriptionsV2: false, boundedDelivery: false, paginatedSessionHistory: false, projects: true,
         worktreeSetupConfig: true,
       },
       runners: [runner([pendingLogin])],
@@ -2992,8 +2970,6 @@ test("the list holds one notice: a machine sign-in first, then the Project's set
       })],
       projects: [project],
       worktreeSetupNoticeDismissals: [],
-      runs: [],
-      pods: [],
     });
   });
   await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
@@ -3087,7 +3063,7 @@ function capabilitySnapshot(sessions: SessionView[]): UiSnapshotMessage {
   return {
     ...snapshot(sessions),
     capabilities: {
-      sessionSubscriptions: false, boundedDelivery: false, paginatedSessionHistory: false, projects: false,
+      sessionSubscriptionsV2: false, boundedDelivery: false, paginatedSessionHistory: false, projects: false,
       sessionReminders: true, stopBeforeArchive: true,
     },
     runners: [{
@@ -3405,7 +3381,7 @@ async function mountPhoneBar(name: string, options: {
   await act(async () => {
     socket.push({
       type: "snapshot",
-      capabilities: { sessionSubscriptions: false, boundedDelivery: false, paginatedSessionHistory: false, projects: true, sessionReminders: true },
+      capabilities: { sessionSubscriptionsV2: false, boundedDelivery: false, paginatedSessionHistory: false, projects: true, sessionReminders: true },
       runners: [],
       boxes: [],
       sessions: [
@@ -3417,8 +3393,6 @@ async function mountPhoneBar(name: string, options: {
       ],
       projects: [project("alpha", "Alpha", 3), project("beta", "Beta", 2)],
       reminders: [reminder("beta-snoozed")],
-      runs: [],
-      pods: [],
     });
   });
   const body = domWindow.document.body as unknown as HTMLElement;
@@ -3723,6 +3697,127 @@ test("the phone app bar's Search swaps the bar for a focused full-width field, a
   assertNoDomNode(field());
   assert.equal(domWindow.document.activeElement, searchButton());
 });
+
+for (const userScroll of [false, true]) {
+  test(`Inbox restore waits for measured geometry${userScroll ? " and yields to user scrolling" : ""} (#4525)`, async () => {
+    mobileViewport = false;
+    const callbacks = new Map<number, FrameRequestCallback>();
+    let nextFrame = 1;
+    const requestFrame = ((callback: FrameRequestCallback) => {
+      const id = nextFrame++;
+      callbacks.set(id, callback);
+      return id;
+    }) as unknown as typeof domWindow.requestAnimationFrame;
+    const cancelFrame = ((id: number) => { callbacks.delete(id); }) as unknown as typeof domWindow.cancelAnimationFrame;
+    const originalRequest = domWindow.requestAnimationFrame;
+    const originalCancel = domWindow.cancelAnimationFrame;
+    const originalGlobalRequest = globalThis.requestAnimationFrame;
+    const originalGlobalCancel = globalThis.cancelAnimationFrame;
+    domWindow.requestAnimationFrame = requestFrame;
+    domWindow.cancelAnimationFrame = cancelFrame;
+    Object.defineProperty(globalThis, "requestAnimationFrame", { configurable: true, writable: true, value: requestFrame });
+    Object.defineProperty(globalThis, "cancelAnimationFrame", { configurable: true, writable: true, value: cancelFrame });
+    cleanup(() => {
+      domWindow.requestAnimationFrame = originalRequest;
+      domWindow.cancelAnimationFrame = originalCancel;
+      globalThis.requestAnimationFrame = originalGlobalRequest;
+      globalThis.cancelAnimationFrame = originalGlobalCancel;
+    });
+    const frame = () => act(async () => {
+      const batch = [...callbacks];
+      for (const [id, callback] of batch) {
+        if (!callbacks.delete(id)) continue;
+        callback(id * 16);
+      }
+    });
+    const { container, root } = mountTestRoot();
+    const socket = new FakeSocket();
+    const connection: UiConnectionRuntime = {
+      instanceId: `inbox-restore-race-${userScroll}`,
+      runtimeKey: `inbox-restore-race-${userScroll}:1`,
+      createSocket: () => socket,
+      close() {},
+    };
+    const render = (expandedSessionId: string | null, deferred = true) => act(async () => {
+      root.render(
+        <VirtualMeasurementCommitTestProvider deferred={deferred}>
+          <StoreProvider connection={connection} navigation={navigation}>
+            <InboxView expandedSessionId={expandedSessionId} rightPanel={rightPanel} onOpenTerminal={() => undefined} />
+          </StoreProvider>
+        </VirtualMeasurementCommitTestProvider>,
+      );
+    });
+    await render(null, false);
+    await act(async () => { socket.push(snapshot([session("restore-target", 10)])); });
+    await frame();
+    const outgoingGrid = container.querySelector<HTMLElement>(".inbox-list")!;
+    assert.equal(outgoingGrid.querySelector<HTMLElement>("[data-virtual-measurements]")?.dataset.virtualMeasurements, "ready");
+    await act(async () => {
+      outgoingGrid.scrollTop = 116;
+      outgoingGrid.dispatchEvent(new domWindow.Event("scroll", { bubbles: true }) as unknown as Event);
+    });
+    // App navigation can remount Inbox already expanded. The saved viewport survives that
+    // remount, but the new virtual list must seed its own measurements before restoring it.
+    await act(async () => { root.render(null); });
+    await render("restore-target");
+    await act(async () => { socket.push(snapshot([session("restore-target", 10)])); });
+    await frame(); // Record the expanded surface; measurement seeding is still deferred.
+    const grid = container.querySelector<HTMLElement>(".inbox-list")!;
+    assert.ok(grid !== outgoingGrid, "the returning list must be a new DOM node");
+    const measurements = () => grid.querySelector<HTMLElement>("[data-virtual-measurements]")!;
+    assert.equal(measurements().dataset.virtualMeasurements, "pending");
+
+    // happy-dom does not clamp scrollTop. Model the browser's scroll range explicitly: the
+    // outgoing layout permits 116px, while the returning estimate-backed sizer is too short.
+    // The real deferred measurement commit, rather than a manually flipped readiness attribute,
+    // releases that clamp. Keep the selected row in view so minimum-reveal cannot mask the retry.
+    let estimatedMax = 0;
+    let scrollTop = 0;
+    const writes: Array<{ requested: number; actual: number }> = [];
+    Object.defineProperty(grid, "scrollHeight", { configurable: true, get: () => VIEWPORT_HEIGHT +
+      (measurements().dataset.virtualMeasurements === "ready" ? 1_000 : estimatedMax) });
+    Object.defineProperty(grid, "scrollTop", {
+      configurable: true,
+      get: () => scrollTop,
+      set: (requested: number) => {
+        scrollTop = Math.max(0, Math.min(requested, grid.scrollHeight - grid.clientHeight));
+        writes.push({ requested, actual: scrollTop });
+      },
+    });
+    await act(async () => {
+      grid.scrollTop = 0;
+      grid.dispatchEvent(new domWindow.Event("scroll", { bubbles: true }) as unknown as Event);
+    });
+    await render(null);
+    assert.ok(container.querySelector(".inbox-list") === grid);
+    writes.length = 0;
+    await frame(); // First restore precedes the deferred measurement commit.
+    assert.equal(measurements().dataset.virtualMeasurements, "pending");
+    assert.ok(writes.some(({ requested, actual }) => requested === 116 && actual === 0),
+      "the first restore must try the saved position, ignoring the outgoing expanded-view save, and clamp");
+    assert.equal(grid.scrollTop, 0);
+
+    if (userScroll) {
+      await act(async () => {
+        grid.dispatchEvent(new domWindow.WheelEvent("wheel", { bubbles: true, deltaY: 60 }) as unknown as Event);
+        estimatedMax = 60;
+        grid.scrollTop = 60;
+        grid.dispatchEvent(new domWindow.Event("scroll", { bubbles: true }) as unknown as Event);
+      });
+    }
+    await frame(); // Measurements are still pending on the third frame.
+    assert.equal(measurements().dataset.virtualMeasurements, "pending");
+    await frame(); // The fourth measurement frame commits readiness.
+    assert.equal(measurements().dataset.virtualMeasurements, "ready");
+    writes.length = 0;
+    await frame(); // First reveal frame with measured geometry.
+    assert.equal(grid.scrollTop, userScroll ? 60 : 116,
+      userScroll ? "user scrolling cancels the pending restore" : "the ready frame retries the original saved position");
+    if (userScroll) assert.deepEqual(writes, [], "a cancelled restore must not write scrollTop");
+    for (let remaining = 0; remaining < 8; remaining++) await frame();
+    assert.equal(grid.scrollTop, userScroll ? 60 : 116, "later settle frames preserve the chosen viewport");
+  });
+}
 
 test("every mounted root is torn down before the next test starts", () => {
   assert.deepEqual(mountedRoots, [], "a previous test left a React root mounted");

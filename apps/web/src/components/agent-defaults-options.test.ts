@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { AgentHarnessDefaultOption } from "@wollipog/protocol";
-import { agentDefaultsDescription, isConfigurable, repairDraft } from "./agent-defaults-options.js";
+import { agentDefaultsDescription, isConfigurable, permissionModesForDraft, repairDraft, uniqueModels } from "./agent-defaults-options.js";
 
 function installation(machineName: string, models: AgentHarnessDefaultOption["installations"][number]["models"]) {
   return {
@@ -65,6 +65,22 @@ test("repair drops a model the agent no longer offers along with its effort", ()
   assert.deepEqual(repairDraft(option(), { model: "luna", effort: "high" }), { model: "luna" });
 });
 
+test("repair keeps the saved Antigravity Full Permissions Mode visible when discovery no longer offers it", () => {
+  const permissionMode = "antigravity-full-permissions";
+  const defaults = option({
+    agentId: "google-antigravity",
+    driver: "acp",
+    name: "Google Antigravity",
+    installations: [{ ...installation("Laptop", []), permissionModes: ["auto"] }],
+    compatibleInstallations: 0,
+    preference: { permissionMode },
+  });
+  assert.deepEqual(repairDraft(defaults, defaults.preference!), { permissionMode });
+  assert.deepEqual(permissionModesForDraft(defaults, {}), ["auto"]);
+  assert.deepEqual(repairDraft(defaults, { permissionMode: "auto" }), { permissionMode: "auto" });
+  assert.equal(agentDefaultsDescription(defaults), "Full Permissions Mode. Not available on any machine.");
+});
+
 test("a saved model that resolves differently on two machines says what it is on each (#3248)", () => {
   const installation = (machineName: string, displayName: string) => ({
     runnerId: machineName, machineName, online: true, effortLevels: [], permissionModes: [],
@@ -78,4 +94,21 @@ test("a saved model that resolves differently on two machines says what it is on
   assert.equal(agentDefaultsDescription(option), "Opus 5.5. “opus” is Opus 5 on Desktop and Opus 5.5 on Laptop.");
   option.installations[1] = installation("Desktop", "Opus 5.5");
   assert.equal(agentDefaultsDescription(option), "Opus 5.5", "one resolution adds nothing");
+});
+
+test("managed Latest describes each machine even when release display names are identical", () => {
+  const id = "wollipog:latest:sol";
+  const installed = (machine: string, pin: string) => installation(machine, [
+    { id: pin, displayName: "Sol" },
+    { id, displayName: "Sol Latest", resolvedModelId: pin, description: "Currently Sol." },
+  ]);
+  const defaults = option({
+    installations: [installed("Laptop", "gpt-6.2-sol"), installed("Studio", "gpt-6.1-sol")],
+    preference: { model: id },
+    compatibleInstallations: 2,
+  });
+  const resolution = "“Sol Latest” is Sol (gpt-6.2-sol) on Laptop and Sol (gpt-6.1-sol) on Studio.";
+  assert.equal(agentDefaultsDescription(defaults), `Sol Latest. ${resolution}`);
+  assert.equal(uniqueModels(defaults).find(model => model.id === id)?.description,
+    `Wollipog chooses the latest available release when a new session starts. ${resolution}`);
 });

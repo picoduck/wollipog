@@ -1427,73 +1427,189 @@ const PROTOCOL_VERSION_HISTORY: readonly number[] = [
   // 356: Audit byte-verified UI evidence receipt reuse across approval occurrences.
   356,
   // v357 slot
+  // 357: Timestamped provider setup observations and transport-independent SSH readiness (#4438).
+  357,
   // v358 slot
   // v359 slot
   // v360 slot
+  // 360: Bind closure PR relatedness and child work to server facts; safely steer approved closure notices (#4403).
+  360,
   // v361 slot
+  // 361: Disclose runner-enforced provider/command credential-home write separation (#3922).
+  361,
   // v362 slot
+  // 362: Optional closed managed-profile directory diagnostic on provider-login start failures (#4437).
+  362,
   // v363 slot
+  // 363: Explicit contributor review admission and configured reviewer selection.
+  363,
   // v364 slot
+  // 364: Campaign-scoped personal-rule Owner Approval (#4540); unknown sources stay owner-kept.
+  364,
   // v365 slot
+  // 365: Scope proposals can request all matching issues, bounded by owner words and hard ceilings (#4532).
+  365,
   // v366 slot
+  // 366: Owner-only native Orchestrator relaunch cards after runner process loss (#4546).
+  366,
   // v367 slot
   // v368 slot
+  // 368: Durable owner-controlled campaign pause and resume (#4534).
+  368,
   // v369 slot
+  // 369: Retire ejected armed merge approvals with fresh forge evidence (#4533).
+  369,
   // v370 slot
+  // 370: same-child campaign merged PR candidates for patch-identical worktree retirement (#4535).
+  370,
   // v371 slot
+  // 371: Admit server-proven issue-less campaign investigation origins for follow-up lineage.
+  371,
   // v372 slot
+  // 372: Person-only exact-state campaign worktree retirement, preserving local branch refs (#4535).
+  372,
   // v373 slot
+  // 373: Exact publication readback for follow-up ledger links and limit-specific recovery (#4537).
+  373,
   // v374 slot
+  // 374: Reconcile externally removed archived campaign worktrees without deleting files or refs (#4535).
+  374,
   // v375 slot
+  // 375: Expose typed question classification holds and their work items in Campaign Status (#4542).
+  375,
   // v376 slot
+  // 376: Durable branch-CI watches and nonterminal merge-queue stall observations (#4543).
+  376,
   // v377 slot
+  // 377: Trusted temporary branch creation receipts and receipt-bound compare-and-delete.
+  377,
   // v378 slot
+  // 378: Record same-run failed required check evidence for campaign follow-ups (#4544).
+  378,
   // v379 slot
+  // 379: Expose viewer-specific campaign question classification permission (#4548).
+  379,
   // v380 slot
+  // 380: scope-card settled decision details; older dashboards retain unavailable-detail rows.
+  380,
   // v381 slot
+  // 381: merge-queue state on pull request summaries and worktree pull request links (#604).
+  381,
   // v382 slot
+  // 382: pull request merge readiness and the gated enqueue/direct merge action (#604).
+  382,
   // v383 slot
+  // 383: Wollipog Assistant threads and the assistant session role (#4663).
+  383,
   // v384 slot
+  // 384: Assistant thread credentials held by a runner-side MCP proxy; assistantRole floor (#4663).
+  384,
   // v385 slot
+  // 385: Remove Pods and reserve the retired runner capability at protocol 52.
+  385,
   // v386 slot
+  // 386: Workflow runs and workflow automation actions are retired (Refs #4692).
+  386,
   // v387 slot
+  // 387: Multi-agent runs are retired and their sessions become standalone (Refs #4693).
+  387,
   // v388 slot
+  // 388: Owner-selected Assistant thread provider accounts and guarded account handoffs.
+  388,
   // v389 slot
   // v390 slot
+  // 390: Reconcile an externally completed PR merge using read-only forge evidence.
+  390,
   // v391 slot
+  // 391: Owner-confirmed Assistant campaign launch with a separate campaign allowance.
+  391,
   // v392 slot
   // v393 slot
+  // 393: Forward content-safe provider refusals of approved forge actions.
+  393,
   // v394 slot
+  // 394: Bind Add Account profile grants before dispatch with start_provider_login.newAccountId.
+  394,
   // v395 slot
+  // 395: Revalidate a control-plane-registered Location before accepting and applying a live switch (Refs #4557).
+  395,
   // v396 slot
   // v397 slot
+  // 397: Verify and acknowledge Assistant UI evidence image delivery at the runner relay (Refs #4762).
+  397,
   // v398 slot
   // v399 slot
+  // 399: Execute an approved, exact GitHub Actions rerun through the requesting runner (Refs #4761).
+  399,
   // v400 slot
   // v401 slot
+  // 401: Execute exact GitHub release tag and draft publication decisions (Refs #4761).
+  401,
   // v402 slot
+  // 402: Verify a prepared backing session before switching an Assistant thread’s harness (Refs #4765).
+  402,
   // v403 slot
+  // 403: Set up Google Antigravity from Connections: runtime check, remote sign-in and access verification (Refs #4780).
+  403,
   // v404 slot
+  // 404: Install and update a managed Google Antigravity CLI from Connections, verified against Google's release manifest (Refs #4780).
+  404,
   // v405 slot
+  // 405: Structured Wollipog prompt origins in session history (#4800).
+  405,
   // v406 slot
+  // 406: Preserve Assistant thread launch limits while new launches are paused (Refs #4811).
+  406,
   // v407 slot
   // v408 slot
   // v409 slot
+  // 409: Optional Assistant thread health and correlated transcript error notices (Refs #4813).
+  409,
   // v410 slot
+  // 410: Anchor Assistant transcript receipts to provider tool results (Refs #4814).
+  410,
   // v411 slot
+  // 411: UI session upserts can reuse the background inventory already sent on the same socket (Refs #4860).
+  411,
   // v412 slot
+  // 412: Standalone session and Custom campaign root structured owner approvals, issue closures, and owner questions (#4894).
+  412,
   // v413 slot
+  // 413: Google Antigravity subscription usage snapshots and source-targeted subscription refresh (Refs #4922).
+  413,
   // v414 slot
+  // 414: Full Control boundary operation for Orchestrator-owned child CI reruns (Refs #4915).
+  414,
   // v415 slot
+  // 415: Conversation-scoped Antigravity tool-call accounting for metered campaign children (Refs #4975).
+  415,
   // v416 slot
+  // 416: Google Antigravity armed merges reconcile against the exact head read from the forge (Refs #4974).
+  416,
   // v417 slot
+  // 417: Native Google Antigravity Full Control child admission and runner-enforced permission and question contract (Refs #4973).
+  417,
   // v418 slot
+  // 418: Stale-only automatic subscription usage refresh with per-source backoff and post-turn probes (Refs #4984).
+  418,
   // v419 slot
+  // 419: Optional AgentModel.providerResolvedModelId links a discovered Claude alias to its concrete launch ID (Refs #4961).
+  419,
   // v420 slot
+  // 420: Report sanitized managed review snapshot failures with a retryability flag and correlation ID (Refs #4966).
+  420,
   // v421 slot
+  // 421: Dispatch confined local commands for native Antigravity Full Control children (Refs #4973).
+  421,
   // v422 slot
+  // 422: Install locked campaign packages offline from a worktree-scoped store (Refs #4973).
+  422,
   // v423 slot
+  // 423: Broker GitHub operations pinned to a Full Control Antigravity child's repository and branch (Refs #4973).
+  423,
   // v424 slot
+  // 424: Require a ready command broker for Full Control Antigravity worker admission (Refs #4973).
+  424,
   // v425 slot
   // v426 slot
   // v427 slot

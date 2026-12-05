@@ -12,7 +12,6 @@ import {
   type ShortcutScope,
 } from "../shortcuts.js";
 import { railDigits, visibleRailViews } from "../rail-preferences.js";
-import { useExperiments } from "../use-experiments.js";
 import { useRailPreferences } from "../use-rail-preferences.js";
 
 function shortcutGroupId(group: string): string {
@@ -57,10 +56,11 @@ function ShortcutGroupSection({ group }: { group: ShortcutReferenceGroup }) {
       {group.note && <p id={`${id}-note`} className="shortcut-group-note">{group.note}</p>}
       <dl className="shortcut-list">
         {group.rows.map((row) => (
-          <div className={`shortcut-row${group.note || row.reason ? " is-unavailable" : ""}`} key={row.id}>
+          <div className={`shortcut-row${group.note || row.reason ? " is-unavailable" : ""}${row.description ? " has-description" : ""}`} key={row.id}>
             <dt>{row.label}</dt>
             {row.reason && <dd className="shortcut-reason" title={row.reason}>{row.reason}</dd>}
             <dd className="shortcut-keys"><kbd>{row.keys}</kbd></dd>
+            {row.description && <dd className="shortcut-description">{row.description}</dd>}
           </div>
         ))}
       </dl>
@@ -76,6 +76,7 @@ export function ShortcutReference({
   filesSupported,
   conversationSteeringSupported,
   turnInterruptionSupported,
+  assistantThreadOpen,
 }: {
   onClose: () => void;
   /** The shortcut scope of the page and focus the reference was opened from. */
@@ -85,18 +86,17 @@ export function ShortcutReference({
   filesSupported: boolean;
   conversationSteeringSupported: boolean;
   turnInterruptionSupported: boolean;
+  assistantThreadOpen?: boolean;
 }) {
   const [query, setQuery] = useState("");
   const filterRef = useRef<HTMLInputElement>(null);
   const phone = useIsMobile();
   const oneColumn = useIsTabletOrSmaller();
-  // A switched-off experiment's bindings are dead — their handlers live inside the hidden
   // surfaces — so the reference must say so rather than advertise a working key.
-  const { flags: experimentFlags } = useExperiments();
   // Navigation digits derive from the visible rail order (#385); the reference reads the same
   // derived mapping as the rail keycaps and the key handler, so the three cannot disagree.
   const railPreferences = useRailPreferences();
-  const derivedDigits = railDigits(visibleRailViews(railPreferences, experimentFlags));
+  const derivedDigits = railDigits(visibleRailViews(railPreferences));
   const keys = (definition: ShortcutDefinition) => {
     const railView = railViewForShortcut(definition.id);
     return railView === null ? shortcutDisplay(definition.id) : derivedDigits.get(railView) ?? "—";
@@ -109,8 +109,8 @@ export function ShortcutReference({
       filesSupported,
       conversationSteeringSupported,
       turnInterruptionSupported,
-      experimentFlags,
       hiddenRailViews: railPreferences.hidden,
+      assistantThreadOpen,
     },
     keys,
     query,

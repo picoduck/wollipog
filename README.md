@@ -31,7 +31,7 @@ See [Concepts and Glossary](docs/concepts-and-glossary.md) for the relationship 
 - Stream agent messages, reasoning summaries, plans, tool calls, file changes, terminal output, and errors.
 - Handle approvals, structured questions, authentication prompts, and policy decisions.
 - Fork or resume supported conversations while preserving filesystem provenance.
-- Coordinate multi-agent runs, pods, workflows, durable automations, and review queues.
+- Coordinate Orchestrator campaigns, durable automations, and review queues.
 - Manage multiple Claude and Codex accounts and choose defaults for each Machine.
 - Import, version, assign, and deploy agent skills through the opt-in Skills Library.
 - Export transcripts and artifacts, create expiring share links, and track usage and cost.
@@ -101,7 +101,7 @@ The installer places executables in `~/.local/bin`; add it to `PATH` to use `wol
 ### Prerequisites
 
 - Node.js 22.13+ within 22.x, or 23.4+ (24 recommended; 23.0–23.3 are unsupported)
-- pnpm 11.9.0 (the version pinned in `package.json`)
+- pnpm 11.29.0 (the version pinned in `package.json`)
 - Git
 - Rust and the platform C toolchain when building the desktop application
 

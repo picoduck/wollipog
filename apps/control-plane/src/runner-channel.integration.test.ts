@@ -107,6 +107,7 @@ test("a real WebSocket closing under queue pressure completes its handshake with
 // Health request logs can overwrite all reconciliation evidence in the raw output tail.
 // Keep a small, numeric-only trace separately; each stream owns its partial-line buffer.
 class ReconciliationDiagnostics {
+  firstWriteCredentialReady: boolean | undefined;
   private lifecycle: Record<string, string | number>[] = [];
   private slowUpdates: Record<string, string | number>[] = [];
 
@@ -116,12 +117,19 @@ class ReconciliationDiagnostics {
       const lines = (partial + String(chunk)).split("\n");
       partial = (lines.pop() ?? "").slice(-16_384);
       for (const line of lines) {
-        if (!line.includes("runner_reconciliation_") && !line.includes("session_runtime_update_slow")) continue;
+        // Retain the first observation before the raw tail or lifecycle ring can evict it.
+        // A later success must never hide an ordering violation at the first write.
+        if (this.firstWriteCredentialReady === undefined && /^FIRST_WRITE_CREDENTIAL_READY=(true|false)$/.test(line)) {
+          this.firstWriteCredentialReady = line === "FIRST_WRITE_CREDENTIAL_READY=true";
+        }
+        if (!line.includes("runner_reconciliation_") && !line.includes("session_runtime_update_slow") && !line.includes("runner_credential_")) continue;
         try {
           let value = JSON.parse(line);
           if (!value?.event && typeof value?.msg === "string") value = JSON.parse(value.msg);
           if (!["runner_reconciliation_started", "runner_reconciliation_completed", "runner_reconciliation_cancelled",
-            "runner_reconciliation_failed", "session_runtime_update_slow"].includes(value?.event)) continue;
+            "runner_reconciliation_failed", "runner_reconciliation_first_step_started", "runner_reconciliation_first_step_completed",
+            "runner_reconciliation_first_batch_started", "runner_reconciliation_first_batch_completed",
+            "runner_credential_received", "runner_credential_deferred", "runner_credential_ack_sent", "session_runtime_update_slow"].includes(value?.event)) continue;
           const item: Record<string, string | number> = { event: value.event };
           for (const key of ["snapshotCount", "batches", "snapshotBatchLimit", "affectedCampaigns", "maxBatchMs", "durationMs"])
             if (typeof value[key] === "number" && Number.isFinite(value[key])) item[key] = value[key];
@@ -157,10 +165,54 @@ test("reconciliation diagnostics survive noisy split logs while remaining bounde
   assert.equal(result.slowUpdates.length, 16);
   assert.equal(result.slowUpdates[0].durationMs, 24);
   assert.equal(result.slowUpdates.at(-1).durationMs, 39);
+  for (const event of ["runner_reconciliation_first_step_started", "runner_reconciliation_first_step_completed",
+    "runner_reconciliation_first_batch_started", "runner_reconciliation_first_batch_completed",
+    "runner_credential_received", "runner_credential_deferred", "runner_credential_ack_sent"]) {
+    stderr(JSON.stringify({ event, durationMs: 12, sessionId: "synthetic-private-session", tokenHash: "synthetic-private-token" }) + "\n");
+    assert.deepEqual(JSON.parse(trace.summary()).reconciliation.at(-1), { event, durationMs: 12 });
+  }
   assert.doesNotMatch(trace.summary(), /synthetic-private|must not be retained/);
 });
 
-test("1500 retained campaign children reconcile while real HTTP and heartbeat pongs make progress", { timeout: 180_000 }, async (t) => {
+test("first-write credential evidence survives split streams and raw-tail eviction", () => {
+  const trace = new ReconciliationDiagnostics();
+  const stdout = trace.capture();
+  const stderr = trace.capture();
+  const marker = "FIRST_WRITE_CREDENTIAL_READY=true\n";
+  for (let split = 1; split < marker.length; split++) {
+    const splitTrace = new ReconciliationDiagnostics();
+    const capture = splitTrace.capture();
+    capture(marker.slice(0, split));
+    capture(marker.slice(split));
+    assert.equal(splitTrace.firstWriteCredentialReady, true);
+  }
+  stderr(marker.slice(0, 17));
+  stdout("unrelated stdout\n");
+  stderr(marker.slice(17));
+  const noise = (JSON.stringify({ event: "runner_reconciliation_completed" }) + "\n").repeat(4_000);
+  assert.ok(noise.length > 128_000);
+  stdout(noise);
+  stderr(noise);
+  assert.doesNotMatch((marker + noise).slice(-128_000), /FIRST_WRITE_CREDENTIAL_READY/);
+  assert.equal(trace.firstWriteCredentialReady, true);
+});
+
+test("missing or false first-write credential evidence fails even after a later success", () => {
+  const trace = new ReconciliationDiagnostics();
+  const capture = trace.capture();
+  capture("unrelated log\n");
+  assert.equal(trace.firstWriteCredentialReady, undefined);
+  assert.throws(() => assert.equal(trace.firstWriteCredentialReady, true), { name: "AssertionError" });
+  capture("FIRST_WRITE_CREDENTIAL_READY=false\n");
+  capture("FIRST_WRITE_CREDENTIAL_READY=true\n");
+  assert.equal(trace.firstWriteCredentialReady, false);
+  assert.throws(() => assert.equal(trace.firstWriteCredentialReady, true), { name: "AssertionError" });
+});
+
+test("1500 retained campaign children reconcile while real HTTP and heartbeat pongs make progress", { timeout: 180_000 }, (t) => retainedCampaignChildren(t));
+test("1500 retained campaign children acknowledge credentials before a slow first inventory write", { timeout: 180_000 }, (t) => retainedCampaignChildren(t, true));
+
+async function retainedCampaignChildren(t: TestContext, slowFirstWrite = false): Promise<void> {
   const port = await reservePort();
   const temp = mkdtempSync(join(tmpdir(), "wollipog-reconcile-responsive-"));
   const databasePath = join(temp, "control-plane.db");
@@ -192,6 +244,21 @@ test("1500 retained campaign children reconcile while real HTTP and heartbeat po
   seed.createShell({ shellId: "burst-shell", sessionId: "child-1499", runnerId, name: "Synthetic Burst", createdAt: 1 });
   seed.raw().exec("PRAGMA synchronous=FULL");
   seed.close();
+  const preload = join(temp, "slow-first-write.mjs");
+  if (slowFirstWrite) writeFileSync(preload, `
+import { ControlPlaneDb } from ${JSON.stringify(new URL("./db.ts", import.meta.url).href)};
+const update = ControlPlaneDb.prototype.updateSessionsFromSnapshots;
+let first = true;
+ControlPlaneDb.prototype.updateSessionsFromSnapshots = function(...args) {
+  if (first) {
+    first = false;
+    const credentialReady = this.agentControlCredentialValid('child-1499', 'runner-limits-555', 'a'.repeat(64));
+    console.error('FIRST_WRITE_CREDENTIAL_READY=' + credentialReady);
+    if (!credentialReady) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2200);
+  }
+  return Reflect.apply(update, this, args);
+};
+`);
   let output = "";
   let reconciliationCompleted = false;
   const trace = new ReconciliationDiagnostics();
@@ -200,7 +267,7 @@ test("1500 retained campaign children reconcile while real HTTP and heartbeat po
   const clientLoopDelay = monitorEventLoopDelay({ resolution: 20 });
   clientLoopDelay.enable();
   t.after(() => clientLoopDelay.disable());
-  const child = spawn(process.execPath, ["--import", "tsx", "apps/control-plane/src/index.ts"], {
+  const child = spawn(process.execPath, ["--import", "tsx", ...(slowFirstWrite ? ["--import", preload] : []), "apps/control-plane/src/index.ts"], {
     cwd: REPO_ROOT, env: { ...process.env, CONTROL_PLANE_HOST: "127.0.0.1",
       CONTROL_PLANE_PORT: String(port), CONTROL_PLANE_DB: databasePath },
     stdio: ["ignore", "pipe", "pipe"], windowsHide: true,
@@ -360,10 +427,14 @@ test("1500 retained campaign children reconcile while real HTTP and heartbeat po
   assert.equal(reconciliationCompleted, true);
   t.diagnostic(`Reconciliation cancellation observed: ${/runner_reconciliation_cancelled/.test(output)}`);
   assert.doesNotMatch(output, /runner frame handler threw|runner_frame_queue_closed/);
-});
+  if (slowFirstWrite) {
+    t.diagnostic(`First-write credential ready: ${trace.firstWriteCredentialReady}; marker retained in raw tail: ${/FIRST_WRITE_CREDENTIAL_READY=/.test(output)}; raw tail characters: ${output.length}`);
+    assert.equal(trace.firstWriteCredentialReady, true, `credentials must be ready before the first inventory write\n${output}`);
+  }
+}
 
 test("2100 retained children with bidirectional bulk reconcile while real HTTP and heartbeat pongs make progress", { timeout: 180_000 }, (t) => retainedBulk(t));
-test("2444 retained children with small reconnect queue frames keep pongs and the first processing ACK responsive", { timeout: 180_000 }, (t) => retainedBulk(t, true));
+test("2444 retained children with small reconnect queue frames keep pongs and the first processing ACK responsive", { timeout: 240_000 }, (t) => retainedBulk(t, true));
 
 test("4000 durable receipts and 64 invocation receipts with 2444 retained children keep replay responsive", { timeout: 180_000 }, (t) => retainedBulk(t, true, true));
 
@@ -721,7 +792,12 @@ RunnerFrameQueue.prototype.enqueue = function(message,bytes) {
     // A finite replay can exceed a minute under suite-wide fsync contention while every
     // processing window still advances. Bound the whole replay and stalled credit separately;
     // HTTP and pong probes retain their independent two-second responsiveness deadlines.
-    const deadline = performance.now() + 120_000;
+    // The small-frame fixture also sleeps 350ms per runtime run and 2ms per queue frame,
+    // on top of the 16s registration delay. Twelve copies on two CPUs exhausted 120s
+    // while credits kept advancing; allow 180s for that finite replay (#4796). The
+    // 15s credit watchdog and all interactive latency assertions remain independent.
+    const replayBudgetMs = smallFrames && !receiptReplay ? 180_000 : 120_000;
+    const deadline = performance.now() + replayBudgetMs;
     let convergenceOutcome = "deadline";
     while (performance.now() < deadline) {
       if ((!window || window.complete) && read.prepare("SELECT runner_snapshot_fingerprint FROM sessions WHERE id='child-1499'").get()?.runner_snapshot_fingerprint === fingerprint) {
@@ -803,22 +879,43 @@ test("a receive-paused runner stays online while authenticated replay advances, 
     worktreePath: null, config: {}, preview: null, pendingApproval: null,
     tokensIn: 0, tokensOut: 0, costUsd: 0, seq: 0, createdAt: 1, updatedAt: 2 }];
 
-  // Fault injection is confined to this disposable child: delay shell frame application without
-  // blocking its event loop. This guarantees a real read pause longer than the 1.5s deadline on
-  // fast and slow filesystems alike. It does not alter credentials, arrivals, or liveness logic.
+  // Control only Date in the disposable child. Real timers, sockets, pressure and the production
+  // liveness sweep still run. Wall-clock scheduling cannot turn the synthetic 20ms processing
+  // delay into an idle timeout; each frame advances logical time instead. In particular, the
+  // injected long wait below proves immunity to a wall-clock gap longer than the idle deadline;
+  // liveness is asserted against logical replay time. After the full replay, age the idle peer.
   const preloadPath = join(temp, "slow-replay.mjs");
   writeFileSync(preloadPath, `
 import { setTimeout as delay } from 'node:timers/promises';
+import { mock } from 'node:test';
 import { RunnerFrameQueue } from ${JSON.stringify(new URL("./runner-frame-queue.ts", import.meta.url).href)};
+mock.timers.enable({ apis: ['Date'], now: Date.now() });
+process.on('message', (message) => {
+  if (message === 'expire-idle') mock.timers.setTime(Date.now() + 1501);
+});
 const enqueue = RunnerFrameQueue.prototype.enqueue;
 const wrapped = new WeakSet();
+let n = 0;
+let maxWaitMs = 0;
+let maxApplyMs = 0;
 RunnerFrameQueue.prototype.enqueue = function(message, bytes) {
   if (!wrapped.has(this)) {
     const handle = Reflect.get(this, 'handle');
     const pressure = Reflect.get(this, 'onPressure');
     if (typeof handle !== 'function' || typeof pressure !== 'function') throw new Error('queue fault injection seam changed');
     Reflect.set(this, 'handle', async (frame) => {
-      if (frame.type === 'shell_output') await delay(20);
+      if (frame.type === 'shell_output') {
+        const start = performance.now();
+        await delay(n === 200 ? 1600 : 20);
+        const ready = performance.now();
+        maxWaitMs = Math.max(maxWaitMs, ready - start);
+        mock.timers.setTime(Date.now() + 20);
+        const result = await Reflect.apply(handle, this, [frame]);
+        maxApplyMs = Math.max(maxApplyMs, performance.now() - ready);
+        if (++n === 600) process.send({ type: 'replay-drained', frames: n, logicalElapsedMs: n * 20,
+          maxWaitMs: Math.round(maxWaitMs), maxApplyMs: Math.round(maxApplyMs) });
+        return result;
+      }
       return Reflect.apply(handle, this, [frame]);
     });
     Reflect.set(this, 'onPressure', (paused) => {
@@ -834,7 +931,14 @@ RunnerFrameQueue.prototype.enqueue = function(message, bytes) {
   const child = spawn(process.execPath, ["--import", "tsx", "--import", preloadPath, "apps/control-plane/src/index.ts"], {
     cwd: REPO_ROOT, env: { ...process.env, CONTROL_PLANE_HOST: "127.0.0.1",
       CONTROL_PLANE_PORT: String(port), CONTROL_PLANE_DB: databasePath, CONTROL_PLANE_HEARTBEAT_MS: "500" },
-    stdio: ["ignore", "pipe", "pipe"], windowsHide: true,
+    stdio: ["ignore", "pipe", "pipe", "ipc"], windowsHide: true,
+  });
+  const drained = new Promise<Record<string, unknown>>((resolvePromise) => {
+    child.on("message", (message) => {
+      if (message && typeof message === "object" && "type" in message && message.type === "replay-drained") {
+        resolvePromise(message as Record<string, unknown>);
+      }
+    });
   });
   child.stdout?.on("data", (chunk) => { output = (output + String(chunk)).slice(-128_000); });
   child.stderr?.on("data", (chunk) => { output = (output + String(chunk)).slice(-128_000); });
@@ -872,7 +976,13 @@ RunnerFrameQueue.prototype.enqueue = function(message, bytes) {
     count, `the authenticated replay did not finish\n${output}`);
   assert.match(output, /TEST_REPLAY_PRESSURE=true/, "the test must exercise an actual socket read pause");
   assert.match(output, /TEST_REPLAY_PRESSURE=false/, "draining must release socket read pressure");
-  assert.equal((await waitForClose(socket)).code, 1006,
+  const timing = await drained;
+  assert.equal(timing.logicalElapsedMs, 12_000, "replay crosses the 1.5s liveness deadline repeatedly");
+  assert.ok(Number(timing.maxWaitMs) >= 1500, "exercise a scheduler gap longer than the idle deadline");
+  t.diagnostic(JSON.stringify(timing));
+  const closed = waitForClose(socket);
+  child.send("expire-idle");
+  assert.equal((await closed).code, 1006,
     "after the bounded backlog drains, a silent runner still reaches forced half-open termination");
 });
 

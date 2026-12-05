@@ -2,8 +2,9 @@
  * The reviewed snapshot of a session's pull request (#3306, #561): which pull request a session
  * may have reviewed, and a runner-owned checkout of its exact pushed head.
  *
- * Scope: the session's own runner-owned native worktree, an open pull request from the same repository
- * whose head branch is that worktree's branch, at a head equal to the pull request's pushed head.
+ * Scope: normally the session's own runner-owned native worktree and its open pull request.
+ * Explicit contributor mode instead binds an open PR targeting the registered base repository,
+ * including forks, through that base forge's PR ref. Both require the exact pushed head.
  * The repository is read from the runner-recorded project checkout, never through the worktree's
  * own `.git` pointer, which the session can rewrite.
  *
@@ -13,10 +14,12 @@
  * repository name; no remote string from session-writable configuration reaches git. Nothing is
  * written to the session's worktree or its git metadata, and the session may keep working.
  */
-import { randomBytes, createHash } from "node:crypto";
+import { randomBytes, randomUUID, createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, realpathSync, renameSync, rmSync, symlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { campaignRepositoryLocation } from "@wollipog/protocol";
+import {
+  campaignRepositoryLocation, REVIEW_SNAPSHOT_REFUSAL, retryableReviewSnapshotFailure, type ReviewSnapshotFailure,
+} from "@wollipog/protocol";
 import { githubSlug, parseForgeRemote } from "./git-ops.js";
 import type { ReviewTools } from "./review-trust.js";
 import type { SessionMeta } from "./session-store.js";
@@ -86,6 +89,45 @@ export function helperEnvironmentBase(): NodeJS.ProcessEnv {
 export class ReviewScopeRefusal extends Error {}
 export const refuseReview = (reason: string): never => { throw new ReviewScopeRefusal(reason); };
 
+export class ReviewSnapshotPreparationError extends ReviewScopeRefusal {
+  readonly failure: ReviewSnapshotFailure;
+
+  constructor(stage: ReviewSnapshotFailure["stage"], cause: ReviewSnapshotFailure["cause"] = "unexpected") {
+    super(REVIEW_SNAPSHOT_REFUSAL);
+    this.failure = { stage, cause, retryable: retryableReviewSnapshotFailure(cause), correlationId: randomUUID() };
+  }
+}
+
+/** Classify only failures of a forge operation. Raw Git/SSH/CLI output can contain credentials,
+ * URLs or paths, so it is used only to select a fixed cause. */
+function forgeSnapshotFailure(stage: "forge_read" | "mirror_fetch", error: unknown): ReviewSnapshotPreparationError {
+  const failure = error as { stderr?: unknown; message?: unknown; code?: unknown; killed?: boolean } | null;
+  const detail = typeof failure?.stderr === "string" ? failure.stderr : typeof failure?.message === "string" ? failure.message : "";
+  if (failure?.code === "ETIMEDOUT" || failure?.killed ||
+      /(?:connection|operation|i\/o) timed out|connection timeout|context deadline exceeded/iu.test(detail)) {
+    return new ReviewSnapshotPreparationError(stage, "timeout");
+  }
+  if (failure?.code === "ECONNREFUSED" || /connection refused/iu.test(detail)) {
+    return new ReviewSnapshotPreparationError(stage, "connection_refused");
+  }
+  if (failure?.code === "EAI_AGAIN" || failure?.code === "ENOTFOUND" ||
+      /could not resolve (?:host|hostname|proxy)|temporary failure in name resolution|no such host/iu.test(detail)) {
+    return new ReviewSnapshotPreparationError(stage, "dns");
+  }
+  // Transport setup (for example a proxy CONNECT) can report a status before the failed request.
+  let status: string | undefined;
+  for (const match of detail.matchAll(/\b(?:HTTP(?:\/\d+(?:\.\d+)?)? |requested URL returned error: )(\d{3})\b/giu)) {
+    status = match[1];
+  }
+  if (status === "401") return new ReviewSnapshotPreparationError(stage, "http_401");
+  if (status === "403") return new ReviewSnapshotPreparationError(stage, "http_403");
+  if (status?.startsWith("5")) return new ReviewSnapshotPreparationError(stage, "http_5xx");
+  if (/couldn't connect to server|failed to connect to [^\r\n]+ port \d+/iu.test(detail)) {
+    return new ReviewSnapshotPreparationError(stage, "connection_failed");
+  }
+  return new ReviewSnapshotPreparationError(stage);
+}
+
 export interface PullRequestFacts {
   state: string;
   baseRepository: string;
@@ -100,6 +142,7 @@ export type ReviewExec = (
 ) => Promise<string>;
 
 export interface ReviewScopeRequest {
+  mode?: "contributor";
   repository: string;
   number: number;
   headSha: string;
@@ -107,6 +150,8 @@ export interface ReviewScopeRequest {
 
 /** What `bindPullRequestScope` proved about a request. */
 export interface BoundPullRequestScope {
+  /** Forge-owned ref in the verified base repository, never a fork URL. */
+  contributorRef?: string;
   /** The runner-recorded project checkout, resolved. */
   repoPath: string;
   /** Its own `.git` directory, read over the pack protocol. */
@@ -119,8 +164,8 @@ export interface BoundPullRequestScope {
 }
 
 /**
- * Prove that `request` names the session's own open, same-repository pull request at its pushed
- * head, from the session's own runner-owned native worktree. Throws `ReviewScopeRefusal` otherwise.
+ * Prove the own-worktree scope, or the explicitly admitted contributor scope, at the forge's
+ * pushed head. Throws `ReviewScopeRefusal` otherwise.
  */
 export async function bindPullRequestScope(input: {
   meta: SessionMeta | null | undefined;
@@ -148,7 +193,7 @@ export async function bindPullRequestScope(input: {
       (meta.executionTarget?.adapter && meta.executionTarget.adapter !== "host")) {
     refuseReview("the review must cover the session's own native managed worktree");
   }
-  if (!meta!.worktrees?.length) {
+  if (request.mode !== "contributor" && !meta!.worktrees?.length) {
     if (!meta!.worktreePath) refuseReview("the review must cover the session's own native managed worktree");
     refuseReview("resume this session once so the runner can verify its automatic worktree before requesting a review");
   }
@@ -171,12 +216,29 @@ export async function bindPullRequestScope(input: {
       !(input.gitlabHostConfigured && await input.gitlabHostConfigured(tools.glab!, named!.host, env).catch(() => false))) {
     refuseReview("the runner's glab is not configured for this GitLab host");
   }
-  const pr = named!.forge === "github"
-    ? await input.pullRequest(tools.gh!, repository, request.number, env)
-    : await input.mergeRequest!(tools.glab!, named!.host, named!.project, request.number, env);
+  const pr = await (named!.forge === "github"
+    ? input.pullRequest(tools.gh!, repository, request.number, env)
+    : input.mergeRequest!(tools.glab!, named!.host, named!.project, request.number, env))
+    .catch((error: unknown) => { throw forgeSnapshotFailure("forge_read", error); });
   if (pr.state !== "open" || pr.baseRepository.toLowerCase() !== repository.toLowerCase() ||
-      pr.headRepository.toLowerCase() !== repository.toLowerCase()) {
+      (request.mode !== "contributor" && pr.headRepository.toLowerCase() !== repository.toLowerCase())) {
     refuseReview("the pull request is not this session's open, same-repository pull request");
+  }
+  if (request.mode === "contributor") {
+    if (!reviewRepository(pr.headRepository)) throw new ReviewSnapshotPreparationError("scope_binding", "invalid_repository");
+    if (!PUSHED_HEAD.test(request.headSha) || pr.headSha !== request.headSha) {
+      refuseReview("the requested head is not the pull request's pushed head");
+    }
+    if (!PUSHED_HEAD.test(pr.baseSha)) throw new ReviewSnapshotPreparationError("base_resolution", "missing_base");
+    const commonDir = join(repoPath, ".git");
+    if (!lstatSync(commonDir, { throwIfNoEntry: false })?.isDirectory() || existsSync(join(commonDir, "commondir"))) {
+      throw new ReviewSnapshotPreparationError("scope_binding", "invalid_repository");
+    }
+    const host = named!.forge === "github" ? "github.com" : named!.host;
+    const path = named!.forge === "github" ? pr.baseRepository : named!.project;
+    const forgeUrl = /^https:\/\//iu.test(origin) || !tools.ssh ? `https://${host}/${path}.git` : `git@${host}:${path}.git`;
+    const contributorRef = named!.forge === "github" ? `refs/pull/${request.number}/head` : `refs/merge-requests/${request.number}/head`;
+    return { repoPath, commonDir, branch: "", pullRequest: pr, forgeUrl, contributorRef };
   }
   const matches = meta!.worktrees!.filter((candidate) => candidate.branch === pr.headRef);
   if (matches.length !== 1) refuseReview("the pull request is not this session's open, same-repository pull request");
@@ -201,12 +263,12 @@ export async function bindPullRequestScope(input: {
     refuseReview("the requested head is not the pull request's pushed head");
   }
   // GitLab reports no base until it has computed the merge request's diff for this head.
-  if (!PUSHED_HEAD.test(pr.baseSha)) refuseReview("the review snapshot could not be prepared");
+  if (!PUSHED_HEAD.test(pr.baseSha)) throw new ReviewSnapshotPreparationError("base_resolution", "missing_base");
   // The checkout's own `.git` directory, never a gitdir file or link that could name another
   // repository; and no `commondir` indirection inside it.
   const commonDir = join(repoPath, ".git");
   if (!lstatSync(commonDir, { throwIfNoEntry: false })?.isDirectory() || existsSync(join(commonDir, "commondir"))) {
-    refuseReview("the review snapshot could not be prepared");
+    throw new ReviewSnapshotPreparationError("scope_binding", "invalid_repository");
   }
   if (automatic || reused || worktree.path !== meta!.worktreePath) {
     // Read the primary checkout's registration/HEAD records. The worktree's own pointer is only
@@ -294,6 +356,7 @@ export class ReviewSnapshotter {
    */
   async syncMirror(
     git: string, env: NodeJS.ProcessEnv, ssh: boolean, mirror: string, commonDir: string, branch: string, forgeUrl: string, commits: string[],
+    contributorRef?: string,
   ): Promise<void> {
     const previous = this.mirrorQueues.get(mirror) ?? Promise.resolve();
     const run = previous.then(async () => {
@@ -305,19 +368,26 @@ export class ReviewSnapshotter {
         .then(() => true, () => false);
       const missing = async () => (await Promise.all(commits.map(async (sha) => (await has(sha)) ? null : sha)))
         .filter((sha): sha is string => sha !== null);
-      if ((await missing()).length) {
+      const forgeFetch = (refs: string[]) => this.exec(git, [
+        ...SAFE_GIT, ...fetchGit(ssh), "--git-dir", mirror, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
+        "--end-of-options", forgeUrl, ...refs,
+      ], { timeoutMs: MIRROR_FETCH_TIMEOUT_MS, env })
+        .catch((error: unknown) => { throw forgeSnapshotFailure("mirror_fetch", error); });
+      if (contributorRef) {
+        // Always refresh the forge-owned PR ref, even when the object already exists in our mirror.
+        await forgeFetch([`+${contributorRef}:refs/review/contributor`]);
+        const fetched = (await this.exec(git, [...SAFE_GIT, "--git-dir", mirror, "rev-parse", "refs/review/contributor"], { env })).trim();
+        if (fetched !== commits[1]) refuseReview("the requested head is not the pull request's pushed head");
+      } else if ((await missing()).length) {
         await this.exec(git, [
           ...SAFE_GIT, ...fetchGit(ssh), "--git-dir", mirror, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
           // Only the session's own branch: nothing else in the checkout reaches the reviewer.
           "--end-of-options", `file://${commonDir}`, `+refs/heads/${branch}:refs/session/heads/${branch}`,
-        ], { timeoutMs: MIRROR_FETCH_TIMEOUT_MS, env }).catch((error: Error) => this.log(`review mirror could not read the project repository: ${error.message}`));
+        ], { timeoutMs: MIRROR_FETCH_TIMEOUT_MS, env }).catch(() => this.log("review mirror could not read the project repository"));
       }
       const still = await missing();
       if (still.length) {
-        await this.exec(git, [
-          ...SAFE_GIT, ...fetchGit(ssh), "--git-dir", mirror, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
-          "--end-of-options", forgeUrl, ...still,
-        ], { timeoutMs: MIRROR_FETCH_TIMEOUT_MS, env });
+        await forgeFetch(still);
       }
     });
     const settledRun = run.then(() => {}, () => {});
@@ -333,7 +403,7 @@ export class ReviewSnapshotter {
   async syncScope(tools: ReviewTools, env: NodeJS.ProcessEnv, repository: string, scope: BoundPullRequestScope, headSha: string): Promise<string> {
     const mirror = this.mirrorPath(repository);
     await this.syncMirror(tools.git, env, Boolean(tools.ssh), mirror, scope.commonDir, scope.branch, scope.forgeUrl,
-      [scope.pullRequest.baseSha, headSha]);
+      [scope.pullRequest.baseSha, headSha], scope.contributorRef);
     return mirror;
   }
 

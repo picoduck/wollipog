@@ -5,7 +5,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import fc from "fast-check";
-import { DEFAULT_ORCHESTRATOR_DEFAULTS, HUMAN_ONLY_PARENT_CONTROL_POLICY, PROTOCOL_VERSION, projectSessionEventPayloadForProtocol,
+import { ANTIGRAVITY_AGENT_ID, DEFAULT_ORCHESTRATOR_DEFAULTS, HUMAN_ONLY_PARENT_CONTROL_POLICY, PROTOCOL_VERSION,
+  RUNNER_CAPABILITY_MIN_PROTOCOL, projectSessionEventPayloadForProtocol,
   validCampaignBudgetAuthority, type CampaignBudgetAuthority, type RunnerMetadata, type SessionEventPayload } from "@wollipog/protocol";
 import { ControlPlaneDb, RUNNER_REPORTED_STOP } from "./db.js";
 import { Hub } from "./hub.js";
@@ -16,7 +17,8 @@ import type { HumanPrincipal } from "./identity.js";
 const allowance = (extra: Partial<CampaignBudgetAuthority> = {}): CampaignBudgetAuthority => ({ version: 1,
   accounting: "managed_workers_only", unpriced: "stop", toolCalls: 120, concurrency: 2, ...extra });
 
-function harness(path = ":memory:", protocol = PROTOCOL_VERSION, completion?: "retain" | "stop_and_archive") {
+function harness(path = ":memory:", protocol = PROTOCOL_VERSION, completion?: "retain" | "stop_and_archive",
+  customBudget?: CampaignBudgetAuthority) {
   const db = ControlPlaneDb.open(path);
   const identity = db.localIdentityContext();
   const principal: HumanPrincipal = { ...identity, kind: "human", actorId: identity.userId };
@@ -38,7 +40,17 @@ function harness(path = ":memory:", protocol = PROTOCOL_VERSION, completion?: "r
         parentControlPolicy: { decisions: { ...HUMAN_ONLY_PARENT_CONTROL_POLICY } } } : {}) });
     db.updateSessionStatus(id, "running", 3);
   };
-  make("root");
+  if (customBudget) {
+    policy.behavior.childHarness = null;
+    policy.behavior.childModel = null;
+    policy.behavior.childEffort = null;
+    db.createHumanCampaignLaunch({ id: "root", runnerId: "r", workspaceId: "w", agentId: "claude", title: "root",
+      useWorktree: false, creationActor: "human", role: "orchestrator", orchestratorPolicy: policy,
+      scope: { organizationId: principal.organizationId, owner: { kind: "user", userId: principal.userId } },
+      driver: "claude-code", config: { model: "claude-opus-5-5" }, now: 2 },
+      principal, "antigravity-budget", "a".repeat(64), customBudget);
+    db.updateSessionStatus("root", "running", 3);
+  } else make("root");
   const hub = new Hub(db); hub.isRunnerOnline = () => true; hub.sessionChangedById = () => {};
   const sent: unknown[] = [], logs: string[] = [];
   hub.sendToRunner = (_, message) => { sent.push(message); return true; };
@@ -49,6 +61,118 @@ function harness(path = ":memory:", protocol = PROTOCOL_VERSION, completion?: "r
   const usage = (id: string, costUsd: number) => db.appendEvent(id, { kind: "token_usage", inputTokens: 1, costUsd }, 5, { accrueUsage: true });
   return { db, hub, svc, make, tool, usage, enable, principal, sent, logs,metadata };
 }
+
+function antigravityCampaign(budget: CampaignBudgetAuthority, protocol = PROTOCOL_VERSION,
+  source: "config" | "discovered" = "discovered") {
+  const h = harness(":memory:", protocol, undefined, budget);
+  const agent = { id: ANTIGRAVITY_AGENT_ID, name: "Google Antigravity", driver: "acp", source, command: "agy",
+    args: ["acp"], env: {}, available: true, context: { kind: "native" } } as const;
+  h.db.updateRunnerAgents("r", [...h.metadata.agents, { ...agent, args: [...agent.args] },
+    { ...agent, id: "generic-acp", command: "generic-acp", args: [], source: "config" }], 4);
+  const launch = (agentId = ANTIGRAVITY_AGENT_ID, config: { model?: string; costBudgetUsd?: number; maxToolCalls?: number } = {}) =>
+    h.svc.createSession({ runnerId: "r", workspaceId: "w", agentId, config, prompt: "Implement authorized #2936" },
+      undefined, undefined, false, false, false, { parentSessionId: "root" });
+  return { ...h, launch };
+}
+
+test("a tool-limited Custom campaign admits Antigravity and charges its distinct calls", () => {
+  const h = antigravityCampaign(allowance({ concurrency: 1, acceptedFollowUps: 0 }));
+  try {
+    const worker = h.launch(ANTIGRAVITY_AGENT_ID, { maxToolCalls: 2 });
+    assert.ok(worker.ok && worker.data, worker.error ?? "Antigravity child admission failed");
+    const { id } = worker.data;
+    assert.equal(worker.data.maxToolCalls, 2);
+    assert.match(h.launch().error ?? "", /concurrency allowance reached/);
+    const first = { kind: "tool_call", toolCallId: "call-a", title: "Read", status: "in_progress" } as const;
+    h.svc.onSessionEvent(id, first);
+    h.svc.onSessionEvent(id, { ...first, status: "completed" });
+    h.svc.onSessionEvent(id, { kind: "tool_call_update", toolCallId: "call-a", status: "completed" });
+    let view = h.db.campaignBudgets.view("root")!;
+    assert.equal(view.actual.toolCalls, 1);
+    assert.equal(view.costAccounting, "unavailable");
+    assert.equal(view.occupied, 1);
+    h.svc.onSessionEvent(id, { ...first, toolCallId: "call-b" });
+    view = h.db.campaignBudgets.view("root")!;
+    assert.equal(view.actual.toolCalls, 2);
+    assert.match(h.db.campaignBudgets.admissionError(id) ?? "", /session campaign allocation reached/);
+    assert.equal(view.state, "active");
+  } finally { h.db.close(); }
+});
+
+test("Antigravity can occupy a campaign concurrency slot without a tool ceiling", () => {
+  const h = antigravityCampaign(allowance({ toolCalls: undefined, concurrency: 1, acceptedFollowUps: 0 }));
+  try {
+    assert.ok(h.launch().ok);
+    assert.equal(h.db.campaignBudgets.view("root")!.occupied, 1);
+    assert.match(h.launch().error ?? "", /concurrency allowance reached/);
+  } finally { h.db.close(); }
+});
+
+test("an admitted Antigravity child can receive another turn under its tool allocation", () => {
+  const h = antigravityCampaign(allowance({ acceptedFollowUps: 0 }));
+  try {
+    const worker = h.launch();
+    assert.ok(worker.ok && worker.data, worker.error ?? "Antigravity child admission failed");
+    h.db.updateSessionStatus(worker.data.id, "idle", Date.now());
+    const followUp = h.svc.prompt(worker.data.id, "Read another file");
+    assert.ok(followUp.ok, followUp.error ?? "Antigravity follow-up was refused");
+  } finally { h.db.close(); }
+});
+
+test("restarting an admitted Antigravity child keeps spent tools and its allocation", () => {
+  const h = antigravityCampaign(allowance({ concurrency: 1, acceptedFollowUps: 0 }));
+  try {
+    const worker = h.launch(ANTIGRAVITY_AGENT_ID, { maxToolCalls: 3 });
+    assert.ok(worker.ok && worker.data, worker.error ?? "Antigravity child admission failed");
+    const { id } = worker.data;
+    h.tool(id, "before-restart");
+    h.db.updateSessionStatus(id, "completed", Date.now());
+    const generation = h.db.campaignBudgets.dispatch(id)!.generation;
+    h.db.campaignBudgets.recordCheckpoint(id, { generation, historyEpoch: 0, throughSeq: 0, costUsd: 0 });
+    assert.ok(h.db.campaignBudgets.settleCheckpoint(id, { historyEpoch: 0, hydratedSeq: 0 }));
+    assert.equal(h.db.campaignBudgets.view("root")!.occupied, 0);
+
+    const restarted = h.svc.restart(id);
+    assert.ok(restarted.ok && restarted.data, restarted.error ?? "Antigravity restart was refused");
+    assert.equal(restarted.data.maxToolCalls, 3);
+    assert.notEqual(h.db.campaignBudgets.dispatch(id)!.generation, generation);
+    const view = h.db.campaignBudgets.view("root")!;
+    assert.equal(view.occupied, 1);
+    assert.equal(view.actual.toolCalls, 1);
+  } finally { h.db.close(); }
+});
+
+test("campaign admission refuses Antigravity cost limits even for a model with a catalog rate", () => {
+  const h = antigravityCampaign(allowance({ costUsd: 10, acceptedFollowUps: 0 }));
+  try {
+    for (const model of ["unpriced-model", "claude-opus-5-5"]) {
+      const worker = h.launch(ANTIGRAVITY_AGENT_ID, { model });
+      assert.equal(worker.ok, false);
+      assert.match(worker.error ?? "", /Google Antigravity.*cost allowance/);
+    }
+    assert.equal(h.db.campaignBudgets.view("root")!.occupied, 0);
+    assert.deepEqual(h.sent, []);
+  } finally { h.db.close(); }
+});
+
+test("tool-only campaigns refuse ACP lookalikes, old runners and Antigravity session cost limits", () => {
+  const budget = allowance({ acceptedFollowUps: 0 });
+  const h = antigravityCampaign(budget);
+  const older = antigravityCampaign(budget, RUNNER_CAPABILITY_MIN_PROTOCOL.antigravityCampaignToolAccounting - 1);
+  const configured = antigravityCampaign(budget, PROTOCOL_VERSION, "config");
+  try {
+    assert.match(h.launch("generic-acp").error ?? "", /ACP worker.*verified usage accounting/);
+    assert.match(h.launch(ANTIGRAVITY_AGENT_ID, { costBudgetUsd: 2 }).error ?? "", /Google Antigravity.*cost allowance/);
+    assert.match(older.launch().error ?? "", /Google Antigravity.*runner.*tool-call accounting/);
+    assert.match(configured.launch().error ?? "", /runner-discovered native Google Antigravity/);
+    for (const fixture of [h, older, configured]) {
+      assert.equal(fixture.db.campaignBudgets.view("root")!.occupied, 0);
+      assert.deepEqual(fixture.sent, []);
+    }
+  } finally {
+    for (const fixture of [h, older, configured]) fixture.db.close();
+  }
+});
 
 /** Historical fixture only: no service admission or runner dispatch is performed. */
 function seedHistoricalReview(h: ReturnType<typeof harness>, request: import("@wollipog/protocol").CampaignReviewJobRequest) {
@@ -62,6 +186,114 @@ function seedHistoricalReview(h: ReturnType<typeof harness>, request: import("@w
     { workItemAttemptId: item.currentAttempt!.id, issue: item.issue! });
   return { ok: true, data: h.db.campaignReviewJobs.view(command.jobId)!, error: undefined as string | undefined };
 }
+
+test("campaign root continuations do not charge admitted workers against the root allocation (#4619)", () => {
+  const h = harness();
+  try {
+    assert.ok(h.enable(allowance({ costUsd: 166, toolCalls: 6400, concurrency: 3 })).ok);
+    assert.equal(h.db.campaignBudgets.view("root")!.rootAllocation!.costUsd, 41.5);
+    for (const costBudgetUsd of [30, 20]) {
+      const result = h.svc.createSession({ runnerId: "r", workspaceId: "w", agentId: "claude",
+        config: { model: "claude-opus-5-5", costBudgetUsd, maxToolCalls: 1700 }, prompt: "Implement authorized #2936" },
+      undefined, undefined, false, false, false, { parentSessionId: "root" });
+      assert.ok(result.ok, result.error ?? "child admission failed");
+    }
+    h.usage("root", 9.31);
+    h.db.updateSessionStatus("root", "idle", 6);
+    assert.ok(h.db.campaignBudgets.view("root")!.remaining.costUsd! > 0);
+    assert.equal(h.db.campaignContinuationAdmission("root").state, "available");
+    h.sent.length = 0;
+    h.db.recordCampaignContinuationEvent({ campaignSessionId: "root", eventId: "workers-ready", kind: "child_ready", now: 7 });
+    h.svc.retryDuePrompts(10000);
+    assert.ok(h.sent.some(m => (m as { type: string }).type === "durable_session_command"), "the scheduler delivers the continuation");
+
+  } finally { h.db.close(); }
+});
+
+test("revoked campaign allowances retain ordinary continuation roll-up (#4619)", () => {
+  const h = harness();
+  try {
+    assert.ok(h.enable(allowance({ costUsd: 166, toolCalls: 6400, concurrency: 3 })).ok);
+    h.make("worker", "root", { costBudgetUsd: 50, maxToolCalls: 2000 });
+    h.usage("root", 9.31);
+    h.db.updateSessionStatus("root", "idle", 6);
+    assert.equal(h.db.campaignContinuationAdmission("root").state, "available");
+    assert.ok(h.svc.setCampaignControl("root", { mode: "custom" }, 2, h.principal).ok);
+    assert.equal(h.db.campaignContinuationAdmission("root").state, "budget_held");
+  } finally { h.db.close(); }
+});
+
+for (const resource of ["cost", "tools", "envelope"] as const) test(`root continuation still enforces ${resource} and explains the amounts (#4619)`, () => {
+  const h = harness();
+  try {
+    assert.ok(h.enable(allowance({ costUsd: 120, toolCalls: 120, concurrency: 2 })).ok);
+    h.db.updateSessionStatus("root", "idle", 6);
+    if (resource === "cost") h.usage("root", 40);
+    if (resource === "tools") for (let i = 0; i < 40; i++) h.tool("root", `call-${i}`);
+    if (resource === "envelope") {
+      h.make("worker", "root", { costBudgetUsd: 60, maxToolCalls: 60 });
+      h.usage("worker", 120);
+    }
+    const admission = h.db.campaignContinuationAdmission("root");
+    assert.equal(admission.state, "budget_held");
+    assert.match(admission.reason!, /limit 120 USD; tool calls:/u);
+    assert.match(admission.reason!, /limit 120\. Session allocation: 40 USD, 40 tool calls/u);
+    if (resource === "cost") assert.match(admission.reason!, /evaluated usage: 40 USD, 0 tool calls/u);
+    if (resource === "tools") assert.match(admission.reason!, /evaluated usage: 0 USD, 40 tool calls/u);
+    if (resource === "envelope") assert.match(admission.reason!, /120 USD spent/u);
+  } finally { h.db.close(); }
+});
+
+test("budget-held diagnostics respect the campaign budget audience gate (#4619)", () => {
+  const h = harness();
+  try {
+    assert.ok(h.enable(allowance({ costUsd: 120, toolCalls: 120, concurrency: 2 })).ok);
+    h.make("private-worker", "root", { costBudgetUsd: 60, maxToolCalls: 60 });
+    h.usage("private-worker", 120);
+    h.db.updateSessionStatus("root", "idle", 6);
+    assert.match(h.db.campaignProjection("root")!.recovery!.automation!.reason!, /120 USD spent/u);
+    // The root becomes organization-visible while its worker stays personal.
+    h.db.raw().prepare("UPDATE session_ownership SET owner_kind='organization',owner_id=organization_id WHERE session_id='root'").run();
+    const projection = h.db.campaignProjection("root")!;
+    assert.equal(projection.budget, undefined);
+    assert.equal(projection.recovery!.automation!.state, "budget_held");
+    assert.equal(projection.recovery!.automation!.reason,
+      "Automatic continuation is blocked by current accounting or an existing allowance. Recovery cannot reset spend or request an override.");
+    assert.equal(h.db.campaignContinuationAdmission("root").reason, projection.recovery!.automation!.reason,
+      "scheduler diagnostics must not leak amounts either");
+  } finally { h.db.close(); }
+});
+
+test("session hold explanations do not invite overrides or expose float noise (#4619)", () => {
+  const h = harness();
+  try {
+    assert.ok(h.enable(allowance({ costUsd: 120, toolCalls: 120, concurrency: 2 })).ok);
+    h.usage("root", 9.310000000000002);
+    h.db.updateSessionCostBudget("root", 8, 6);
+    const reason = h.db.campaignContinuationAdmission("root").reason!;
+    assert.match(reason, /evaluated usage: 9\.31 USD/u);
+    assert.match(reason, /Cost budget reached/u);
+    assert.doesNotMatch(reason, /Continue\?|9\.310000000/u);
+    h.db.updateSessionCostBudget("root", 40, 7);
+    h.db.updateSessionCostCheckpoints("root", [8], 7);
+    h.make("checkpoint-worker-a", "root", { costBudgetUsd: 40, maxToolCalls: 40 });
+    h.make("checkpoint-worker-b", "root", { costBudgetUsd: 40, maxToolCalls: 40 });
+    assert.equal(h.db.campaignContinuationAdmission("root").reason,
+      "Automatic continuation is blocked: Cost checkpoint — $9.31 of $8.00. Campaign cost: 9.31 USD spent, 110.69 USD reserved, limit 120 USD; tool calls: 0 used, 120 reserved, limit 120. Session allocation: 40 USD, 40 tool calls; evaluated usage: 9.31 USD, 0 tool calls. Recovery cannot reset spend or request an override.");
+  } finally { h.db.close(); }
+});
+
+test("unpriced session holds do not invite an override (#4619)", () => {
+  const h = harness();
+  try {
+    h.db.updateSessionCostBudget("root", 10, 4);
+    h.db.appendEvent("root", { kind: "token_usage", inputTokens: 100, outputTokens: 2, model: "unpriced-model" }, 5, { accrueUsage: true });
+    const admission = h.db.campaignContinuationAdmission("root");
+    assert.equal(admission.state, "budget_held");
+    assert.match(admission.reason!, /Usage cannot be priced/u);
+    assert.doesNotMatch(admission.reason!, /Continue|\?\./u);
+  } finally { h.db.close(); }
+});
 
 test("service launches use the exact reservation and agent reallocations preserve tighter limits", () => {
   const h = harness();
@@ -132,7 +364,7 @@ test("a child creation refused while storing its prompt images releases its rese
     const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
     const valid = { mimeType: "image/png", data: png.toString("base64") };
     const sha256 = createHash("sha256").update(png).digest("hex");
-    h.db.createWorkflowArtifactBytes({ artifactId: "art_root", sessionId: "root", kind: "screenshot", name: "root-image",
+    h.db.createArtifactBytes({ artifactId: "art_root", sessionId: "root", kind: "screenshot", name: "root-image",
       mimeType: "image/png", encoding: "base64", sizeBytes: png.byteLength, sha256, createdBy: { kind: "system", id: "test" },
       metadata: {}, createdAt: 4 }, png);
     const create = (images: Array<Record<string, unknown>>) => h.svc.createSession({ runnerId: "r", workspaceId: "w", agentId: "claude",
@@ -149,7 +381,7 @@ test("a child creation refused while storing its prompt images releases its rese
       launches: h.sent.length,
     });
     const before = JSON.stringify(state());
-    const store = h.db.createWorkflowArtifactBytes;
+    const store = h.db.createArtifactBytes;
     for (const [label, images, status, error, failStorage] of [
       ["invalid bytes after a stored image", [valid, { mimeType: "image/png", data: Buffer.from("not a png").toString("base64") }],
         400, /do not match the declared MIME type/u, false],
@@ -160,9 +392,9 @@ test("a child creation refused while storing its prompt images releases its rese
         404, /prompt image artifact not found/u, false],
       ["artifact storage failure", [valid], 500, /could not be stored/u, true],
     ] as const) {
-      if (failStorage) h.db.createWorkflowArtifactBytes = () => { throw new Error("SQLITE_FULL: artifact write failed"); };
+      if (failStorage) h.db.createArtifactBytes = () => { throw new Error("SQLITE_FULL: artifact write failed"); };
       const refused = create([...images]);
-      h.db.createWorkflowArtifactBytes = store;
+      h.db.createArtifactBytes = store;
       assert.equal(refused.status, status, `${label}: ${refused.error}`);
       assert.match(refused.error ?? "", error, label);
       assert.equal(JSON.stringify(state()), before, `${label}: creation released everything it reserved`);
@@ -209,7 +441,7 @@ test("deleting an unlaunched grandchild returns every ancestor's charge and refu
       title: "nested", useWorktree: false, creationActor: "agent", driver: "claude-code",
       config: { model: "claude-opus-5-5", maxToolCalls: 10 }, now: 6 });
     const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
-    h.db.createWorkflowArtifactBytes({ artifactId: "art_nested", sessionId: "nested", kind: "screenshot", name: "nested-image",
+    h.db.createArtifactBytes({ artifactId: "art_nested", sessionId: "nested", kind: "screenshot", name: "nested-image",
       mimeType: "image/png", encoding: "base64", sizeBytes: png.byteLength, sha256: createHash("sha256").update(png).digest("hex"),
       createdBy: { kind: "system", id: "test" }, metadata: {}, createdAt: 6 }, png);
     assert.throws(() => h.db.campaignBudgetTransaction(() => {
@@ -217,7 +449,7 @@ test("deleting an unlaunched grandchild returns every ancestor's charge and refu
       throw new Error("outer rollback");
     }), /outer rollback/u);
     assert.ok(h.db.getSession("nested"));
-    assert.deepEqual(h.db.readWorkflowArtifactBytes("art_nested"), png);
+    assert.deepEqual(h.db.readArtifactBytes("art_nested"), png);
   } finally { h.db.close(); }
 });
 
@@ -225,45 +457,6 @@ test("budget authority accepts bounded contracts and rejects clearing, unknown a
   assert.ok(validCampaignBudgetAuthority(allowance({ acceptedFollowUps: 0, costUsd: 10, checkpointsUsd: [2, 10] })));
   for (const value of [null, {}, allowance({ costUsd: 0 }), allowance({ toolCalls: 1.5 }), allowance({ concurrency: 0 }),
     allowance({ acceptedFollowUps: -1 }), allowance({ costUsd: 5, checkpointsUsd: [4, 3] }), { ...allowance(), accounting: "external" }, { ...allowance(), unknown: true }]) assert.equal(validCampaignBudgetAuthority(value), false);
-});
-
-test("run fanout carries exactly its admitted limits; downgraded peers refuse all new admission",()=>{
-  const h=harness();
-  try {
-    assert.ok(h.enable(allowance({costUsd:100})).ok);
-    const result=h.svc.createRun({runnerId:"r",workspaceId:"w",agentIds:["claude"],task:"Implement #2936",config:{model:"claude-opus-5-5"}},{parentSessionId:"root"});
-    assert.ok(result.ok,result.error??"run admission failed");
-    const member=result.data!.sessions[0]!;
-    const start=h.sent.find((m)=>(m as any).type==="start_session") as any;
-    assert.equal(start.spec.config.costBudgetUsd,h.db.campaignBudgets.allocation(member.id)!.costUsd);
-    assert.equal(start.spec.config.maxToolCalls,h.db.campaignBudgets.allocation(member.id)!.toolCalls);
-    h.db.registerRunner(h.metadata,10,217);
-    assert.equal(h.svc.prompt("root","continue").ok,false);
-    assert.equal(h.svc.campaignBudgetWorkerPreflight("root",{kind:"managed",sessionId:member.id}).ok,false);
-    assert.equal(h.svc.allocateCampaignBudget("root",{sessionId:member.id,toolCalls:1}).ok,false);
-  } finally {h.db.close();}
-});
-
-test("a run on a runner without campaign budget admission is refused with the shared sentence and versions (#3457)",()=>{
-  const h=harness();
-  try {
-    assert.ok(h.enable(allowance({costUsd:100})).ok);
-    h.db.registerRunner({...h.metadata,runnerId:"older"},10,217);
-    // Same campaign Project, and a Location of its boundary (#4119), so the run reaches the worker
-    // gate rather than Location admission or placement.
-    const older=h.db.addProjectLocation(h.db.getSession("root")!.projectId!,{runnerId:"older",workspaceId:"w"});
-    const policy=h.db.getSession("root")!.orchestratorPolicy!;
-    if(policy.control?.mode!=="full_control") throw new Error("fixture control expected");
-    policy.control.boundary.repositories=[{repository:policy.control.boundary.repository,locationIds:[older.id]}];
-    h.db.raw().prepare("UPDATE sessions SET orchestrator_policy=? WHERE id='root'").run(JSON.stringify(policy));
-    const members=h.db.campaignBudgets.members("root").length;
-    const refused=h.svc.createRun({runnerId:"older",workspaceId:"w",agentIds:["claude"],task:"Implement #2936",config:{model:"claude-opus-5-5"}},{parentSessionId:"root"});
-    assert.equal(refused.status,409);
-    assert.equal(refused.error,"This machine needs a newer runner for campaign run workers. Update and restart the runner.");
-    assert.deepEqual(refused.capabilityRequirement,{requiredRunnerProtocolVersion:218,runnerProtocolVersion:217});
-    assert.equal(h.db.campaignBudgets.members("root").length,members,"a refused run leaves no reservation");
-    assert.equal(h.sent.some((m)=>(m as {type?:string}).type==="start_session"),false);
-  } finally {h.db.close();}
 });
 
 test("a campaign with limits on a downgraded runner refuses with the shared sentence and versions (#3803)",()=>{
@@ -275,9 +468,8 @@ test("a campaign with limits on a downgraded runner refuses with the shared sent
     const versions={requiredRunnerProtocolVersion:218,runnerProtocolVersion:217};
     const child=h.svc.createSession({runnerId:"r",workspaceId:"w",agentId:"claude",config:{model:"claude-opus-5-5"},prompt:"Implement authorized #2936"},
       undefined,undefined,false,false,false,{parentSessionId:"root"});
-    const run=h.svc.createRun({runnerId:"r",workspaceId:"w",agentIds:["claude"],task:"Implement #2936",config:{model:"claude-opus-5-5"}},{parentSessionId:"root"});
     const prompt=h.svc.prompt("root","continue");
-    for (const [label,refused] of [["child",child],["run",run],["prompt",prompt]] as const) {
+    for (const [label,refused] of [["child",child],["prompt",prompt]] as const) {
       assert.equal(refused.status,409,label);
       assert.equal(refused.error,error,label);
       assert.deepEqual(refused.capabilityRequirement,versions,label);
@@ -443,17 +635,6 @@ test("under Custom, a child's creation is bounded by the parent's current limit,
   } finally { h.db.close(); }
 });
 
-test("under Custom, a batch of children is bounded by the parent's current limit, not the revoked allowance's record (#2940)", () => {
-  const h = revokedAndLowered();
-  try {
-    const run = h.svc.createRun({ runnerId: "r", workspaceId: "w", agentIds: ["claude"], task: "Implement #2936",
-      config: { model: "claude-opus-5-5", maxToolCalls: 10 } }, { parentSessionId: "root" });
-    assert.ok(run.ok, run.error ?? "batch admission");
-    assert.ok(run.data!.sessions.every((member) => member.maxToolCalls != null && member.maxToolCalls <= 5),
-      `batch: ${run.data!.sessions.map((member) => member.maxToolCalls).join(",")}`);
-  } finally { h.db.close(); }
-});
-
 test("under Custom, a child's restart is bounded by the parent's current limit, not the revoked allowance's record (#2940)", () => {
   const h = revokedAndLowered((h) => {
     h.make("worker", "root", { maxToolCalls: 10 });
@@ -503,6 +684,56 @@ test("competing reservations cannot both spend the same remaining allowance", ()
     assert.throws(() => h.make("second", "root", { costBudgetUsd: 50, maxToolCalls: 10 }), /unreserved/);
     assert.equal(h.db.campaignBudgets.view("root")!.outstanding.costUsd, 80);
     assert.equal(h.db.getSession("second"), null);
+  } finally { h.db.close(); }
+});
+
+test("small tool allowances still admit workers when each can receive one call (#4545)", () => {
+  const h = harness();
+  try {
+    assert.ok(h.enable(allowance({ toolCalls: 5, concurrency: 4 })).ok);
+    for (let n = 0; n < 4; n++) h.make(`worker-${n}`, "root");
+    const view = h.db.campaignBudgets.view("root")!;
+    assert.equal(view.occupied, 4);
+    assert.equal(view.outstanding.toolCalls, 5, "root and four workers reserve one call each");
+    assert.throws(() => h.db.campaignBudgets.admit("root", { sessionId: "extra", toolCalls: 1 }, {}, true, false), /unreserved/);
+  } finally { h.db.close(); }
+});
+
+test("exhausted stopped workers refuse before the oversized-allocation restart hint (#4545)", () => {
+  const h = harness();
+  try {
+    assert.ok(h.enable(allowance({ costUsd: 120 })).ok);
+    h.make("worker", "root");
+    const allocation = h.db.campaignBudgets.allocation("worker")!;
+    h.usage("worker", allocation.costUsd!);
+    h.db.updateSessionStatus("worker", "stopped", 7, RUNNER_REPORTED_STOP);
+    h.db.campaignBudgets.recordCheckpoint("worker", { generation: h.db.campaignBudgets.dispatch("worker")!.generation,
+      historyEpoch: 0, throughSeq: 0, costUsd: allocation.costUsd! });
+    assert.ok(h.db.campaignBudgets.settleCheckpoint("worker", { historyEpoch: 0, hydratedSeq: 0 }));
+    const result = h.svc.restart("worker");
+    assert.equal(result.ok, false);
+    assert.match(result.error!, /allocation reached; reallocate within the existing envelope/);
+    assert.doesNotMatch(result.error!, /lower|reduce/);
+  } finally { h.db.close(); }
+});
+
+test("a stopped worker with an oversized old allocation gets actionable restart guidance (#4545)", () => {
+  const h = harness();
+  try {
+    assert.ok(h.enable(allowance({ costUsd: 120 })).ok);
+    h.make("old", "root", { costBudgetUsd: 60, maxToolCalls: 60 });
+    h.db.updateSessionStatus("old", "stopped", 7, RUNNER_REPORTED_STOP);
+    h.db.campaignBudgets.recordCheckpoint("old", { generation: h.db.campaignBudgets.dispatch("old")!.generation,
+      historyEpoch: 0, throughSeq: 0, costUsd: 0 });
+    assert.ok(h.db.campaignBudgets.settleCheckpoint("old", { historyEpoch: 0, hydratedSeq: 0 }));
+    h.make("other", "root", { costBudgetUsd: 60, maxToolCalls: 60 });
+    const result = h.svc.restart("old");
+    assert.equal(result.ok, false);
+    assert.match(result.error!, /adjust this stopped worker's allocation with allocate_campaign_budget before restarting/);
+    assert.equal(h.db.campaignBudgets.active("old"), false);
+    assert.ok(h.svc.allocateCampaignBudget("root", { sessionId: "old", costUsd: 20, toolCalls: 20 }).ok);
+    const restarted = h.svc.restart("old");
+    assert.ok(restarted.ok, restarted.error ?? "restart refused after lowering allocation");
   } finally { h.db.close(); }
 });
 
@@ -1214,8 +1445,6 @@ test("retirement preserves a legacy boundary's child ceiling restriction until h
       assert.match(refused.error!,/review sessions do not inherit a native-review grant/u);
     }
     assert.equal(members(),before,"a refused child leaves no reservation");
-    const runRefused=h.svc.createRun({runnerId:"r",workspaceId:"w",agentIds:["claude"],task:"Implement #2936",config:{model:"claude-opus-5-5",costBudgetUsd:5}},{parentSessionId:"root"});
-    assert.equal(runRefused.ok,false,"run workers follow the same rule");
 
     // Project child-session defaults would become the same ceiling; they are refused with the same reason.
     const project=h.db.createProject({name:"Ceilings",scope:{organizationId:h.principal.organizationId,owner:{kind:"organization",organizationId:h.principal.organizationId}}});

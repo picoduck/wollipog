@@ -3,7 +3,7 @@ import Fastify from "fastify";
 import { sessionCredentialRefusal } from "./session-credential-refusal.js";
 import { registerAuthGate, UNAUTHORIZED } from "./http-auth.js";
 import { hashToken, isAuthenticatedAgentControlClaim } from "./auth.js";
-import { WOLLIPOG_AGENT_ACTOR_SESSION_HEADER } from "@wollipog/protocol";
+import { archiveSessionType, WOLLIPOG_AGENT_ACTOR_SESSION_HEADER } from "@wollipog/protocol";
 import { test } from "node:test";
 import { once } from "node:events";
 import { Worker } from "node:worker_threads";
@@ -16,6 +16,7 @@ import { DatabaseSync } from "node:sqlite";
 import { createHash, randomUUID } from "node:crypto";
 import type {
   AgentDefinition,
+  ArchiveSessionFacets,
   ExecutionTargetDefinition,
   AutomationSpec,
   PendingApproval,
@@ -27,8 +28,8 @@ import type {
   SessionEventPayload,
   SessionSnapshot,
   WorkflowDecisionView,
-  WorkflowArtifact,
-  WorkflowArtifactView,
+  Artifact,
+  ArtifactView,
   type UsageAmount,
   AgentDriverKind,
   RatePricedUsageTotal,
@@ -43,7 +44,8 @@ import {
   type ManagedBackgroundJobSnapshot,
   type OrchestratorCampaignPolicy,
 } from "@wollipog/protocol";
-import { archiveSessionPage } from "./archive-session-page.js";
+import { archiveSessionPage, readArchiveSessionPage, type ArchiveSessionPageQuery } from "./archive-session-page.js";
+import { artifactReadSession, buildAuthorizedArtifactExport } from "./artifact-exports.js";
 import { artifactBlobFilePath } from "./artifact-blob-store.js";
 import { parseRateTable } from "./usage-pricing.js";
 import { resolveOrchestratorCampaignPolicy } from "./orchestrator-settings.js";
@@ -169,12 +171,12 @@ function withRunner(): ControlPlaneDb {
 
 function createScreenshotArtifact(
   db: ControlPlaneDb,
-  owner: { sessionId: string; runId?: never } | { runId: string; sessionId?: never },
+  owner: { sessionId: string },
   artifactId: string,
   metadata: Record<string, unknown> = { purpose: "prompt_image" },
-): WorkflowArtifactView {
+): ArtifactView {
   const bytes = Buffer.from("/9j/2Q==", "base64");
-  const artifact: WorkflowArtifactView = {
+  const artifact: ArtifactView = {
     artifactId,
     ...owner,
     kind: "screenshot",
@@ -187,10 +189,10 @@ function createScreenshotArtifact(
     metadata,
     createdAt: 1,
   };
-  return db.createWorkflowArtifactBytes(artifact, bytes);
+  return db.createArtifactBytes(artifact, bytes);
 }
 
-function createSteeringPromptImage(db: ControlPlaneDb, sessionId: string, artifactId: string): WorkflowArtifactView {
+function createSteeringPromptImage(db: ControlPlaneDb, sessionId: string, artifactId: string): ArtifactView {
   return createScreenshotArtifact(db, { sessionId }, artifactId);
 }
 
@@ -465,6 +467,34 @@ function recordCommitSynchronousLevels(db: ControlPlaneDb): number[] {
   return levels;
 }
 
+test("file-backed database connections use a 32 MiB page cache", () => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-db-page-cache-"));
+  const path = join(root, "control-plane.db");
+  try {
+    const server = ControlPlaneDb.open(path);
+    try {
+      assert.equal(server.raw().prepare("PRAGMA cache_size").get()?.cache_size, -32_768);
+      for (const readOnly of [false, true]) {
+        const attached = ControlPlaneDb.attach(path, { readOnly });
+        try {
+          assert.equal(attached.raw().prepare("PRAGMA cache_size").get()?.cache_size, -32_768);
+        } finally { attached.close(); }
+      }
+    } finally { server.close(); }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("in-memory databases retain SQLite's default page cache setting", () => {
+  const defaults = new DatabaseSync(":memory:");
+  try {
+    const db = ControlPlaneDb.open(":memory:");
+    try {
+      assert.equal(db.raw().prepare("PRAGMA cache_size").get()?.cache_size,
+        defaults.prepare("PRAGMA cache_size").get()?.cache_size);
+    } finally { db.close(); }
+  } finally { defaults.close(); }
+});
+
 test("a connection attached beside a live writer reads through its lock and waits out its commit (#3789)", async () => {
   const root = mkdtempSync(join(tmpdir(), "wollipog-attached-db-"));
   const path = join(root, "control-plane.db");
@@ -528,11 +558,11 @@ test("an attached connection leaves artifact blob collection to the control plan
     // again, ahead of the row that will reference them. Only the server's own map knows that.
     server.raw().prepare("INSERT INTO artifact_blob_gc (blob_key, queued_at) VALUES (?, 1)").run(key);
     await server.stageArtifactBlob(key, bytes, 2);
-    const blobFile = artifactBlobFilePath(server.workflowArtifactBlobRoot()!, key);
+    const blobFile = artifactBlobFilePath(server.artifactBlobRoot()!, key);
     try {
       for (const readOnly of [true, false]) {
         const attached = ControlPlaneDb.attach(path, { readOnly });
-        assert.deepEqual(attached.collectWorkflowArtifactBlobs(), { examined: 0, deleted: 0, retained: 0 });
+        assert.deepEqual(attached.collectArtifactBlobs(), { examined: 0, deleted: 0, retained: 0 });
         attached.close();
         assert.ok(existsSync(blobFile), `closing a ${readOnly ? "read-only" : "writable"} attached connection keeps the staged blob`);
         assert.ok(server.raw().prepare("SELECT 1 FROM artifact_blob_gc WHERE blob_key=?").get(key), "the queue stays for the server");
@@ -1196,14 +1226,10 @@ test("converted steering retains owned images while queued and releases them aft
 
 test("hydrated history can reuse one prompt image across multiple committed events", () => {
   const db = withRunner();
-  db.createRun({
-    id: "hydrated-image-run", title: "Hydrated Images", prompt: "", workspaceId: "ws-1",
-    runnerId: "runner-1", now: 1,
-  });
-  db.createSession(newSession({ id: "hydrated-image-session", runId: "hydrated-image-run" }));
+  db.createSession(newSession({ id: "hydrated-image-session" }));
   db.createSession(newSession({ id: "hydrated-image-outsider" }));
   const artifact = createScreenshotArtifact(
-    db, { runId: "hydrated-image-run" }, "hydrated-shared-image", { contract: "workflow-screenshot" },
+    db, { sessionId: "hydrated-image-session" }, "hydrated-shared-image", { contract: "workflow-screenshot" },
   );
   const outsiderArtifact = createScreenshotArtifact(
     db, { sessionId: "hydrated-image-outsider" }, "hydrated-outsider-image", { contract: "workflow-screenshot" },
@@ -2168,16 +2194,6 @@ test("createWorkspace: CP-owned project is listed, path-resolvable, and survives
   assert.equal(db.getWorkspacePath("runner-1", ws.id), "C:/code/mine");
   db.createSession(newSession({ id: "created-project-session", workspaceId: ws.id }));
   assert.equal(db.getSession("created-project-session")!.workspaceName, "My Project");
-  db.createRun({
-    id: "created-project-run",
-    title: "Created project run",
-    prompt: "Test the project name",
-    workspaceId: ws.id,
-    runnerId: "runner-1",
-    now: 1_000,
-  });
-  assert.equal(db.getRun("created-project-run")!.workspaceName, "My Project");
-
   // Re-register wipes the runner-reported workspaces but the created project must persist.
   db.registerRunner(meta({ workspaces: [{ id: "ws-9", name: "Only", path: "/only" }] }), 900);
   const after = db.getRunner("runner-1")!.workspaces;
@@ -2188,7 +2204,6 @@ test("createWorkspace: CP-owned project is listed, path-resolvable, and survives
   db.renameWorkspace("runner-1", ws.id, "Renamed");
   assert.equal(db.getRunner("runner-1")!.workspaces.find((w) => w.id === ws.id)!.name, "Renamed");
   assert.equal(db.getSession("created-project-session")!.workspaceName, "Renamed");
-  assert.equal(db.getRun("created-project-run")!.workspaceName, "Renamed");
 });
 
 test("Machine names and Machine-scoped Workspaces survive re-register without creating a Project", () => {
@@ -2376,6 +2391,30 @@ test("provider sign-in projections are validated, version-gated, and replace ato
   assert.equal(db.getRunner("runner-1")?.providerLogins, undefined);
 });
 
+test("an over-long sign-in error is shortened, never discarding the runner's whole sign-in inventory", () => {
+  const db = ControlPlaneDb.open(":memory:");
+  const login = {
+    operationId: "login_12345678-1234-4123-8123-123456789abc",
+    accountId: "work",
+    label: "Work",
+    provider: "claude" as const,
+    status: "waiting_for_provider" as const,
+    startedAt: 500,
+  };
+  db.registerRunner(meta({ providerLogins: [login] }), 500, RUNNER_CAPABILITY_MIN_PROTOCOL.providerLogin);
+  // A v0.37 runner's unverifiable-store ending is 659 characters; rejecting it froze the dashboard
+  // on the last accepted status, where Cancel then reports the sign-in is no longer running.
+  const error = `Authentication succeeded, but the runner configuration could not be updated. ${"x".repeat(600)}`;
+  db.updateRunnerProviderLogins("runner-1", [{ ...login, status: "failed", error }], 550);
+  const stored = db.getRunner("runner-1")?.providerLogins?.[0];
+  assert.equal(stored?.status, "failed");
+  assert.equal(stored?.error?.length, 500);
+  assert.ok(stored?.error?.startsWith("Authentication succeeded, but the runner configuration could not be updated."));
+  assert.ok(stored?.error?.endsWith("…"));
+  assert.throws(() => db.updateRunnerProviderLogins("runner-1", [{ ...login, status: "failed", error: `bad\u0000${error}` }], 575),
+    /provider sign-in inventory/, "control characters are still refused");
+});
+
 test("a failed sign-in's failure code is only ever one from the closed set, and its error is validated as before (#3519)", () => {
   const db = ControlPlaneDb.open(":memory:");
   const duplicate = {
@@ -2411,9 +2450,11 @@ test("a failed sign-in's failure code is only ever one from the closed set, and 
   }], 575);
   assert.equal(stored()?.failureCode, undefined, "only a failed sign-in carries a failure code");
 
-  assert.throws(() => db.updateRunnerProviderLogins("runner-1", [{
+  db.updateRunnerProviderLogins("runner-1", [{
     ...duplicate, failureCode: "account_already_on_machine", error: "x".repeat(501),
-  }], 600), /provider sign-in inventory/, "the error sentence is still validated beside a code");
+  }], 600);
+  assert.equal(stored()?.error?.length, 500, "the error sentence is still bounded beside a code");
+  assert.equal(stored()?.failureCode, "account_already_on_machine");
   assert.throws(() => db.updateRunnerProviderLogins("runner-1", [{
     ...duplicate, failureCode: "account_already_on_machine", error: "bad\u0000sentence",
   }], 625), /provider sign-in inventory/);
@@ -4056,6 +4097,42 @@ test("agent-control credentials are hash-only, exact-session, runner-bound, repl
   assert.equal(db.agentControlCredentialValid("agent-session", "runner-1", second), false);
 });
 
+test("runner registration identifies only its own root Orchestrators, including provisionally stopped roots", () => {
+  const db = withRunner();
+  try {
+    db.createSession(newSession({ id: "root", role: "orchestrator" }));
+    db.createSession(newSession({ id: "nested", role: "orchestrator", parentSessionId: "root" }));
+    db.createSession(newSession({ id: "ordinary" }));
+    db.updateSessionStatus("root", "stopped", 2, { cause: "runner_disconnect" });
+    assert.deepEqual(db.runnerRootOrchestratorIds("runner-1"), ["root"]);
+    assert.deepEqual(db.runnerRootOrchestratorIds("other-runner"), []);
+  } finally { db.close(); }
+});
+
+test("root credential refusals name owner recovery rather than referring the root to itself", () => {
+  const db = withRunner();
+  try {
+    db.createSession(newSession({ id: "root", role: "orchestrator", permissionMode: "orchestrator" }));
+    db.setAgentControlCredential("root", "runner-1", hashToken("known-secret"), 1);
+    const headers = { authorization: "Bearer known-secret", [WOLLIPOG_AGENT_ACTOR_SESSION_HEADER]: "root" };
+    for (const state of ["running", "idle", "stopped"] as const) {
+      db.updateSessionStatus("root", state, 2);
+      const refusal = sessionCredentialRefusal(headers, db)!;
+      assert.equal(refusal.reason, state === "stopped" ? "session_stopped" : state === "running" ? "session_unavailable" : "root_unavailable");
+      if (state === "running") {
+        assert.match(refusal.error!, /unavailable to the session credential.*owner-only actions/);
+        assert.doesNotMatch(refusal.error!, /restart/u);
+      } else assert.match(refusal.error!, /session owner restart.*credential and guard/);
+      assert.doesNotMatch(refusal.error!, /ask the Orchestrator|with the Orchestrator/);
+    }
+    db.updateSessionStatus("root", "running", 3);
+    db.updateSessionStatus("root", "stopped", 4, { cause: "runner_disconnect" });
+    assert.equal(sessionCredentialRefusal(headers, db)!.reason, "runner_reconnecting");
+    assert.match(sessionCredentialRefusal(headers, db)!.error!, /retry after the runner reconnects/);
+    assert.deepEqual(sessionCredentialRefusal({ ...headers, authorization: "Bearer wrong" }, db), { reason: "unknown_credential" });
+  } finally { db.close(); }
+});
+
 test("refused session credentials disclose stop provenance only to the matching bearer", async () => {
   const db = withRunner();
   db.createSession(newSession({ id: "agent-session" }));
@@ -4387,7 +4464,6 @@ test("createSession with empty config persists nulls", () => {
   assert.equal(view.model, null);
   assert.equal(view.effort, null);
   assert.equal(view.permissionMode, null);
-  assert.equal(view.runId, null);
 });
 
 test("updateSessionStatus updates status and derived column", () => {
@@ -4922,6 +4998,31 @@ function snapshot(overrides: Partial<SessionSnapshot> = {}): SessionSnapshot {
     ...overrides,
   };
 }
+
+test("a runner recovery action survives snapshots beside a control-plane owner question", () => {
+  const db = withRunner();
+  try {
+    const id = "recovery-with-owner-question";
+    db.createSessionFromSnapshot(snapshot({ id }), "runner-1", 2_000);
+    const question: PendingApproval = { requestId: "owner-question", kind: "workflow_decision", async: true,
+      title: "Owner Question", options: [] };
+    const recovery: PendingApproval = { requestId: "runner-recovery:test", kind: "runner_recovery",
+      title: "Relaunch Orchestrator After Runner Restart",
+      options: [{ optionId: "relaunch", name: "Relaunch Orchestrator", kind: "allow_once" }] };
+    db.setPendingApproval(id, question);
+    db.updateSessionFromSnapshot(id, snapshot({ id, status: "input_required", pendingApproval: recovery }), 3_000);
+    const current = db.getSession(id)!;
+    const cards = [current.pendingApproval!, ...(current.pendingApproval?.additionalRequests ?? [])];
+    assert.ok(cards.some((card) => card.kind === "runner_recovery"), "the owner must be able to relaunch without first answering the question");
+    assert.ok(cards.some((card) => card.requestId === question.requestId), "the owner question remains pending");
+    db.updateSessionFromSnapshot(id, snapshot({ id, status: "input_required", pendingApproval: recovery }), 4_000);
+    assert.equal(db.getSession(id)!.pendingApproval?.additionalRequests?.length, 1, "replays do not duplicate the recovery action");
+    db.updateSessionFromSnapshot(id, snapshot({ id, status: "idle" }), 5_000);
+    assert.equal(db.getSession(id)!.status, "idle");
+    assert.equal(db.getSession(id)!.pendingApproval?.requestId, question.requestId);
+    assert.equal(db.getSession(id)!.pendingApproval?.additionalRequests, undefined, "a successful relaunch retires the old recovery action");
+  } finally { db.close(); }
+});
 
 test("the provider-resolved model round-trips through create and update snapshots", () => {
   const db = withRunner();
@@ -7559,7 +7660,7 @@ test("runner history resets preserve attachment rows, timestamps, and retry iden
     const image = createScreenshotArtifact(db, { sessionId: id }, "reset-image",
       { purpose: "session_attachment" });
     const videoBytes = Buffer.from("attachment video");
-    const video = db.createWorkflowArtifactBytes({
+    const video = db.createArtifactBytes({
       ...image,
       artifactId: "reset-video",
       kind: "video",
@@ -7587,8 +7688,8 @@ test("runner history resets preserve attachment rows, timestamps, and retry iden
       assert.equal(db.getSession(id)?.lastEventAt, 200);
       assert.equal(db.hasAttachmentEvent(id, image.artifactId), true);
       assert.equal(db.hasAttachmentEvent(id, video.artifactId), true);
-      assert.ok(db.getWorkflowArtifact(image.artifactId));
-      assert.ok(db.getWorkflowArtifact(video.artifactId));
+      assert.ok(db.getArtifact(image.artifactId));
+      assert.ok(db.getArtifact(video.artifactId));
 
       const hydrated = db.appendHydratedPage(
         id, { afterSeq: 0, historyEpoch: epoch, eventEpoch },
@@ -8453,166 +8554,6 @@ test("review finding v106 migration upgrades a table that predates the remote co
   }
 });
 
-test("createRun + run members reflected in runView via getRun/listRuns", () => {
-  const db = withRunner();
-  db.createSession(newSession({ id: "sess-1" }));
-  db.createSession(newSession({ id: "sess-2" }));
-
-  db.createRun({
-    id: "run-1",
-    title: "Parallel",
-    prompt: "do the thing",
-    workspaceId: "ws-1",
-    runnerId: "runner-1",
-    now: 1000,
-  });
-  db.addRunMember("run-1", "sess-1", "acp-agent");
-  db.addRunMember("run-1", "sess-2", "claude-agent");
-  // duplicate ignored
-  db.addRunMember("run-1", "sess-1", "acp-agent");
-
-  const run = db.getRun("run-1")!;
-  assert.equal(run.title, "Parallel");
-  assert.equal(run.prompt, "do the thing");
-  assert.equal(run.workspaceId, "ws-1");
-  assert.equal(run.workspaceName, "Repo One");
-  assert.deepEqual(run.sessionIds, ["sess-1", "sess-2"]);
-
-  assert.equal(db.getRun("nope"), null);
-  const all = db.listRuns();
-  assert.equal(all.length, 1);
-  assert.equal(all[0].id, "run-1");
-});
-
-test("pods persist independent membership, lifecycle, and session ownership", () => {
-  const db = withRunner();
-  db.createSession(newSession({ id: "sess-1" }));
-  db.createSession(newSession({ id: "sess-2" }));
-  db.createSession(newSession({ id: "sess-3" }));
-
-  const pod = db.createPod({
-    id: "pod-1",
-    title: "Implementation huddle",
-    objective: "Converge on one patch",
-    sessionIds: ["sess-1", "sess-2"],
-    now: 1_000,
-  })!;
-  assert.equal(pod.status, "active");
-  assert.deepEqual(pod.members.map((member) => member.sessionId), ["sess-1", "sess-2"]);
-  assert.deepEqual(pod.members.map((member) => member.role), ["lead", "worker"]);
-  assert.equal(pod.orchestration?.policy.mode, "manual");
-  assert.equal(db.activePodForSession("sess-1")?.id, "pod-1");
-  assert.equal(db.createPod({
-    id: "pod-overlap",
-    title: "Overlap",
-    objective: "",
-    sessionIds: ["sess-1", "sess-3"],
-    now: 1_500,
-  }), null, "database transaction enforces one active pod per session");
-  assert.equal(db.getPod("pod-overlap"), null, "failed ownership claim rolls back the pod row");
-
-  const expanded = db.addPodMember("pod-1", "sess-3", 2_000)!;
-  assert.deepEqual(expanded.members.map((member) => member.sessionId), ["sess-1", "sess-2", "sess-3"]);
-  assert.equal(expanded.updatedAt, 2_000);
-  const assigned = db.updatePodMember("pod-1", "sess-3", { role: "reviewer", contextTokenBudget: 4_096 }, 2_100)!;
-  assert.deepEqual(assigned.members.at(-1), {
-    sessionId: "sess-3", joinedAt: 2_000, role: "reviewer", contextTokenBudget: 4_096, lastContextSeq: 0,
-  });
-  const configured = db.updatePodOrchestrationPolicy("pod-1", {
-    mode: "round_robin", contextTokenBudget: 4_096, summaryTokenBudget: 512, maxTurns: 3, maxRepeatedOutputs: 2,
-  }, 2_200)!;
-  assert.equal(configured.orchestration?.policy.maxTurns, 3);
-  assert.ok(db.startPodOrchestration("pod-1", "run-1", 2_300));
-  const step = db.beginPodOrchestrationStep({
-    stepId: "step-1", podId: "pod-1", runId: "run-1", targetSessionId: "sess-1",
-    selectedEntryIds: [], estimatedTokens: 80, now: 2_301,
-  })!;
-  assert.equal(step.status, "dispatching");
-  assert.equal(db.markPodOrchestrationStepRunning("step-1", "pod-1", "sess-1", 4, 2_302), true);
-  assert.equal(db.getPod("pod-1")!.members[0]!.lastContextSeq, 4);
-  assert.equal(db.settlePodOrchestrationStep("pod-1", "sess-1", "entry-1", "hash-1", 2_303)?.status, "settled");
-  assert.equal(db.countPodOrchestrationOutputHash("pod-1", "run-1", "hash-1"), 1);
-  assert.equal(db.stopPodOrchestration("pod-1", "test_complete", 2_304)?.orchestration?.state.stopReason, "test_complete");
-
-  const reduced = db.removePodMember("pod-1", "sess-2", 3_000)!;
-  assert.deepEqual(reduced.members.map((member) => member.sessionId), ["sess-1", "sess-3"]);
-  assert.equal(db.activePodForSession("sess-2"), null);
-
-  db.deleteSession("sess-1");
-  assert.deepEqual(db.getPod("pod-1")!.members.map((member) => member.sessionId), ["sess-3"]);
-  assert.equal(db.reconcilePodAfterMembershipLoss("pod-1", 4_000)?.status, "closed");
-  assert.equal(db.addPodMember("pod-1", "sess-2", 4_500), null, "database refuses membership changes on a closed pod");
-  assert.equal(db.listPods()[0]?.id, "pod-1");
-});
-
-test("pod reconciliation receipts are durable, exclusive, attributable, and fail closed on restart", () => {
-  const db = withRunner();
-  db.createSession(newSession({ id: "sess-1" }));
-  db.createSession(newSession({ id: "sess-2" }));
-  db.createPod({ id: "pod-1", title: "Pod", objective: "", sessionIds: ["sess-1", "sess-2"], now: 100 });
-
-  const running = db.beginPodReconciliation({
-    reconciliationId: "reconcile-1",
-    podId: "pod-1",
-    sourceSessionId: "sess-2",
-    targetSessionId: "sess-1",
-    actorId: "device-1",
-    now: 200,
-  });
-  assert.equal(running?.status, "running");
-  assert.equal(running?.actorId, "device-1");
-  assert.equal(db.activePodReconciliationForSession("sess-1")?.reconciliationId, "reconcile-1");
-  assert.equal(db.activePodReconciliationForSession("sess-2")?.reconciliationId, "reconcile-1");
-  assert.equal(db.getPod("pod-1")?.reconciliations?.[0]?.status, "running");
-  assert.equal(db.beginPodReconciliation({
-    reconciliationId: "reconcile-overlap",
-    podId: "pod-1",
-    sourceSessionId: "sess-1",
-    targetSessionId: "sess-2",
-    actorId: "device-2",
-    now: 201,
-  }), null, "only one merge may own a pod at a time");
-
-  const settled = db.settlePodReconciliation("reconcile-1", {
-    status: "applied",
-    sourceHead: "1".repeat(40),
-    targetHead: "2".repeat(40),
-    mergeBase: "3".repeat(40),
-    resultHead: "4".repeat(40),
-  }, 300);
-  assert.equal(settled?.status, "applied");
-  assert.equal(settled?.resultHead, "4".repeat(40));
-  assert.equal(db.activePodReconciliationForSession("sess-1"), null);
-  assert.equal(db.settlePodReconciliation("reconcile-1", { status: "failed", error: "late" }, 301), null,
-    "a terminal receipt cannot be rewritten by a late runner result");
-
-  assert.ok(db.beginPodReconciliation({
-    reconciliationId: "reconcile-2",
-    podId: "pod-1",
-    sourceSessionId: "sess-2",
-    targetSessionId: "sess-1",
-    actorId: "device-1",
-    now: 400,
-  }));
-  db.failInterruptedPodReconciliations(500);
-  const interrupted = db.getPodReconciliation("reconcile-2");
-  assert.equal(interrupted?.status, "failed");
-  assert.match(interrupted?.error ?? "", /restart.*uncertain/);
-  assert.equal(interrupted?.completedAt, 500);
-
-  assert.ok(db.beginPodReconciliation({
-    reconciliationId: "reconcile-0",
-    podId: "pod-1",
-    sourceSessionId: "sess-2",
-    targetSessionId: "sess-1",
-    actorId: "device-1",
-    now: 400,
-  }));
-  assert.ok(db.settlePodReconciliation("reconcile-0", { status: "failed", error: "test" }, 501));
-  assert.deepEqual(db.listPodReconciliations("pod-1", 2).map((receipt) => receipt.reconciliationId),
-    ["reconcile-0", "reconcile-2"], "same-millisecond receipts retain newest-insertion-first ordering");
-});
-
 test("automation schedules claim each occurrence once and retain actor-attributed terminal audit", () => {
   const db = withRunner();
   const spec: AutomationSpec = {
@@ -8698,22 +8639,20 @@ test("automation delivery plans stage atomically, gate dependencies, and apply r
     name: "Receipted workflow", cron: "* * * * *", timezone: "UTC", enabled: true,
     misfirePolicy: { kind: "fire_once" }, runnerPolicy: { kind: "wait" }, concurrencyPolicy: "wait",
     limits: { maxCostUsd: 1, maxToolCalls: 10 }, notifications: { pushEvents: [] },
-    action: { kind: "workflow_run", request: {
-      runnerId: "runner-1", workspaceId: "ws-1", workflowId: "wf-1", task: "Build",
-    } },
+    action: { kind: "create_session", request: { runnerId: "runner-1", workspaceId: "repo", agentId: "agent-1" } },
   };
   db.createAutomation({ automationId: "auto-receipt", spec, nextFireAt: 1_000,
     actor: { kind: "human", id: "device" }, now: 100 });
   db.claimAutomationExecution({
     executionId: "exec-receipt", automationId: "auto-receipt", expectedNextFireAt: 1_000,
-    scheduledFor: 1_000, nextFireAt: 2_000, actionKind: "workflow_run", status: "dispatching",
+    scheduledFor: 1_000, nextFireAt: 2_000, actionKind: "create_session", status: "dispatching",
     deliveryMode: "receipted_v53", actor: { kind: "system", id: "scheduler" }, now: 1_000,
   });
   const firstPayload = JSON.stringify({ type: "start_session", spec: { sessionId: "worker" } });
   const secondPayload = JSON.stringify({ type: "start_session", spec: { sessionId: "orchestrator" } });
   const staged = db.stageAutomationDeliveryPlan({
-    executionId: "exec-receipt", runnerId: "runner-1", runId: "run-1", workflowInstanceId: "instance-1",
-    planJson: JSON.stringify({ kind: "workflow_run", runId: "run-1" }), now: 1_001,
+    executionId: "exec-receipt", runnerId: "runner-1",
+    planJson: JSON.stringify({ kind: "create_session", runId: "run-1" }), now: 1_001,
     commands: [
       { commandId: "cmd-worker", ordinal: 0, runnerId: "runner-1", sessionId: "worker",
         kind: "start_session", payloadJson: firstPayload, payloadSha256: "a".repeat(64), expiresAt: 90_000,
@@ -8882,100 +8821,21 @@ test("prerelease automation tables migrate provenance and nullable delivery dead
   }
 });
 
-test("pod context allocates durable per-pod sequence numbers and paginates without reordering", () => {
-  const db = withRunner();
-  db.createSession(newSession({ id: "sess-1" }));
-  db.createSession(newSession({ id: "sess-2" }));
-  db.createPod({ id: "pod-1", title: "Pod", objective: "", sessionIds: ["sess-1", "sess-2"], now: 100 });
-  for (let index = 1; index <= 4; index += 1) {
-    const result = db.appendPodContextEntry({
-      id: `ctx-${index}`,
-      podId: "pod-1",
-      ts: 100 + index,
-      source: { kind: "human", actorId: "local" },
-      content: `entry ${index}`,
-    });
-    assert.equal(result.entry.seq, index);
-  }
-  assert.deepEqual(db.listPodContextEntries("pod-1", undefined, 2).map((entry) => entry.seq), [3, 4]);
-  assert.deepEqual(db.listPodContextEntries("pod-1", 3, 2).map((entry) => entry.seq), [1, 2]);
-  assert.deepEqual(db.getPodContextEntries("pod-1", ["ctx-4", "ctx-2"]).map((entry) => entry.seq), [4, 2]);
-  assert.deepEqual(db.podContextSelectionWindow("pod-1", 1, 2), {
-    entries: db.listPodContextEntries("pod-1", undefined, 2), totalCount: 3, minSeq: 2, maxSeq: 4,
-  });
-});
-
-test("legacy pod tables migrate roles, cursors, budgets, and orchestration state additively", () => {
-  const root = mkdtempSync(join(tmpdir(), "wollipog-pod-migration-"));
-  const path = join(root, "cp.db");
-  try {
-    const raw = new DatabaseSync(path);
-    raw.exec(`
-      CREATE TABLE pods (
-        id TEXT PRIMARY KEY, title TEXT NOT NULL, objective TEXT NOT NULL DEFAULT '',
-        status TEXT NOT NULL DEFAULT 'active', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
-      );
-      CREATE TABLE pod_members (
-        pod_id TEXT NOT NULL, session_id TEXT NOT NULL, joined_at INTEGER NOT NULL,
-        PRIMARY KEY (pod_id, session_id)
-      );
-      INSERT INTO pods VALUES ('legacy-pod', 'Legacy', '', 'active', 10, 20);
-      INSERT INTO pod_members VALUES ('legacy-pod', 'second', 12);
-      INSERT INTO pod_members VALUES ('legacy-pod', 'first', 11);
-    `);
-    raw.close();
-
-    const migrated = ControlPlaneDb.open(path);
-    const pod = migrated.getPod("legacy-pod")!;
-    assert.deepEqual(pod.members, [
-      { sessionId: "first", joinedAt: 11, role: "lead", contextTokenBudget: null, lastContextSeq: 0 },
-      { sessionId: "second", joinedAt: 12, role: "worker", contextTokenBudget: null, lastContextSeq: 0 },
-    ]);
-    assert.equal(pod.orchestration?.policy.mode, "manual");
-    assert.equal(pod.orchestration?.state.status, "idle");
-    assert.ok(migrated.updatePodMember("legacy-pod", "first", { role: "worker" }, 30));
-    migrated.close();
-
-    const reopened = ControlPlaneDb.open(path);
-    assert.deepEqual(
-      reopened.getPod("legacy-pod")!.members.map((member) => member.role),
-      ["worker", "worker"],
-      "the one-time legacy backfill must not overwrite an intentional lead-less configuration",
-    );
-    reopened.close();
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
 /* ----------------------------- Deletion -------------------------------- */
 
-test("deleteSession removes its events and run members (no orphans)", () => {
+test("deleteSession removes its events (no orphans)", () => {
   const db = withRunner();
   db.createSession(newSession({ id: "sess-1" }));
   db.appendEvent("sess-1", { kind: "agent_message", text: "x" }, 100);
   db.appendEvent("sess-1", { kind: "agent_message", text: "y" }, 200);
 
-  db.createRun({
-    id: "run-1",
-    title: "R",
-    prompt: "p",
-    workspaceId: "ws-1",
-    runnerId: "runner-1",
-    now: 1000,
-  });
-  db.addRunMember("run-1", "sess-1", "acp-agent");
-
   assert.equal(db.listEvents("sess-1").length, 2);
-  assert.deepEqual(db.getRun("run-1")!.sessionIds, ["sess-1"]);
 
   db.deleteSession("sess-1");
 
   assert.equal(db.getSession("sess-1"), null);
   // events cascade-deleted (FK) — no orphans
   assert.equal(db.listEvents("sess-1").length, 0);
-  // run member explicitly removed — run keeps no dangling id
-  assert.deepEqual(db.getRun("run-1")!.sessionIds, []);
 });
 
 test("governance audit is query-bounded, retention-bounded, and survives session deletion", () => {
@@ -9091,14 +8951,209 @@ test("governance policies persist ordered selectors/conditions and support updat
   assert.equal(db.deleteGovernancePolicy("workspace-shell"), false);
 });
 
-test("workflow artifacts persist immutable content, provenance, metadata, and run/session indexes", () => {
+test("upgrading populated Pods, workflow runs and comparison runs preserves sessions, artifacts and automations", () => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-workflow-removal-"));
+  const path = join(root, "cp.db");
+  const imageBytes = Buffer.from("/9j/2Q==", "base64");
+  const prompt: SessionEventPayload = {
+    kind: "user_message", text: "Compare this image",
+    images: [{
+      artifactId: "comparison-image", mimeType: "image/jpeg", sizeBytes: imageBytes.length,
+      sha256: createHash("sha256").update(imageBytes).digest("hex"),
+    }],
+  };
+  const spec: AutomationSpec = {
+    name: "Nightly", cron: "0 2 * * *", timezone: "UTC", enabled: true,
+    misfirePolicy: { kind: "skip" }, runnerPolicy: { kind: "wait" }, concurrencyPolicy: "wait",
+    limits: { maxCostUsd: 5, maxToolCalls: 20 }, notifications: { pushEvents: [] },
+    action: { kind: "create_session", request: { runnerId: "runner-1", workspaceId: "ws-1", agentId: "acp-agent" } },
+  };
+  try {
+    const legacy = ControlPlaneDb.open(path);
+    try {
+      legacy.registerRunner(meta(), 500);
+      legacy.createSession(newSession());
+      legacy.createSession(newSession({ id: "sess-compare", title: "Comparison Member", useWorktree: true }));
+      const comparisonImage = createScreenshotArtifact(legacy, { sessionId: "sess-compare" }, "comparison-image");
+      legacy.appendEvent("sess-compare", prompt, 700);
+      const unindexedPrompt = legacy.appendEvent("sess-compare", prompt, 701);
+      legacy.appendEvent("sess-1", prompt, 702);
+      createScreenshotArtifact(legacy, { sessionId: "sess-1" }, "workflow-output");
+      createScreenshotArtifact(legacy, { sessionId: "sess-1" }, "session-image");
+      const compareBlob = comparisonImage.sha256;
+      for (const automationId of ["still-working", "old-workflow"]) {
+        legacy.createAutomation({ automationId, spec, nextFireAt: 2000, actor: { kind: "human", id: "owner" }, now: 1000 });
+      }
+      legacy.createAutomation({ automationId: "build-review", spec: { ...spec, name: "Build and Review the Main Branch", cron: "0 9 * * 1" },
+        nextFireAt: 3000, actor: { kind: "human", id: "owner" }, now: 1000 });
+      assert.ok(legacy.claimAutomationExecution({
+        automationId: "old-workflow", executionId: "running-execution", expectedNextFireAt: 2000, scheduledFor: 2000,
+        nextFireAt: 3000, actionKind: "create_session", status: "dispatching", actor: { kind: "system" }, now: 2000,
+      }));
+      const payloadJson = JSON.stringify({ type: "start_session", spec: { sessionId: "not-launched" } });
+      legacy.stageAutomationDeliveryPlan({
+        executionId: "running-execution", runnerId: "runner-1", planJson: "{}", now: 2000,
+        commands: [{
+          commandId: "old-command", ordinal: 0, runnerId: "runner-1", sessionId: "not-launched",
+          kind: "start_session", payloadJson, payloadSha256: createHash("sha256").update(payloadJson).digest("hex"),
+          deliveryDeadlineAt: 3000,
+        }],
+      });
+      const raw = legacy.raw();
+      assert.equal(raw.prepare("PRAGMA foreign_keys").get()?.foreign_keys, 1);
+      raw.exec(`
+        CREATE TABLE pods (id TEXT PRIMARY KEY);
+        CREATE TABLE pod_members (
+          pod_id TEXT REFERENCES pods(id) ON DELETE CASCADE,
+          session_id TEXT REFERENCES sessions(id) ON DELETE CASCADE
+        );
+        INSERT INTO pods VALUES ('pod-legacy');
+        INSERT INTO pod_members VALUES ('pod-legacy', 'sess-compare');
+        CREATE TABLE multi_agent_runs (id TEXT PRIMARY KEY);
+        CREATE TABLE multi_agent_run_members (
+          run_id TEXT REFERENCES multi_agent_runs(id) ON DELETE CASCADE,
+          session_id TEXT NOT NULL, agent_id TEXT, PRIMARY KEY (run_id, session_id)
+        );
+        INSERT INTO multi_agent_runs VALUES ('run-legacy'), ('run-compare');
+        INSERT INTO multi_agent_run_members VALUES
+          ('run-legacy', 'sess-1', 'acp-agent'), ('run-compare', 'sess-compare', 'acp-agent');
+        ALTER TABLE sessions ADD COLUMN run_id TEXT;
+        CREATE INDEX idx_sessions_run ON sessions(run_id) WHERE run_id IS NOT NULL;
+        UPDATE sessions SET run_id=CASE id WHEN 'sess-1' THEN 'run-legacy' ELSE 'run-compare' END;
+        ALTER TABLE artifacts ADD COLUMN run_id TEXT REFERENCES multi_agent_runs(id) ON DELETE CASCADE;
+        CREATE INDEX idx_artifacts_run ON artifacts(run_id, created_at, id);
+        UPDATE artifacts SET run_id='run-compare', session_id=NULL WHERE id='comparison-image';
+        UPDATE artifacts SET run_id='run-legacy', session_id=NULL WHERE id='workflow-output';
+        DELETE FROM control_plane_metadata WHERE key='workflow_engine_retired';
+        CREATE TABLE workflow_definitions (workflow_id TEXT, version INTEGER, PRIMARY KEY (workflow_id, version));
+        CREATE TABLE workflow_instances (
+          instance_id TEXT PRIMARY KEY, workflow_id TEXT, workflow_version INTEGER,
+          run_id TEXT REFERENCES multi_agent_runs(id) ON DELETE CASCADE,
+          FOREIGN KEY (workflow_id, workflow_version) REFERENCES workflow_definitions(workflow_id, version)
+        );
+        CREATE TABLE workflow_node_states (
+          instance_id TEXT REFERENCES workflow_instances(instance_id) ON DELETE CASCADE,
+          node_id TEXT, PRIMARY KEY (instance_id, node_id)
+        );
+        CREATE TABLE workflow_attempts (
+          attempt_id TEXT PRIMARY KEY, instance_id TEXT, node_id TEXT,
+          FOREIGN KEY (instance_id, node_id) REFERENCES workflow_node_states(instance_id, node_id) ON DELETE CASCADE
+        );
+        CREATE TABLE workflow_attempt_artifacts (
+          attempt_id TEXT REFERENCES workflow_attempts(attempt_id) ON DELETE CASCADE,
+          artifact_id TEXT REFERENCES artifacts(id), PRIMARY KEY (attempt_id, artifact_id)
+        );
+        CREATE TABLE workflow_events (instance_id TEXT REFERENCES workflow_instances(instance_id) ON DELETE CASCADE);
+        CREATE TABLE workflow_event_prunes (instance_id TEXT REFERENCES workflow_instances(instance_id) ON DELETE CASCADE);
+        CREATE TABLE workflow_event_retention_policy (retention_days INTEGER);
+        CREATE TABLE workflow_event_retention_runs (finished_at INTEGER);
+        INSERT INTO workflow_definitions VALUES ('builtin:build-review', 1);
+        INSERT INTO workflow_instances VALUES ('instance', 'builtin:build-review', 1, 'run-legacy');
+        INSERT INTO workflow_node_states VALUES ('instance', 'build');
+        INSERT INTO workflow_attempts VALUES ('attempt', 'instance', 'build');
+        INSERT INTO workflow_attempt_artifacts VALUES ('attempt', 'workflow-output');
+        INSERT INTO workflow_events VALUES ('instance');
+        INSERT INTO workflow_event_prunes VALUES ('instance');
+        INSERT INTO workflow_event_retention_policy VALUES (90);
+        INSERT INTO workflow_event_retention_runs VALUES (2000);
+        UPDATE automations SET action_json='{"kind":"workflow_run","request":{"workflowId":"builtin:build-review"}}'
+        WHERE automation_id='old-workflow';
+        UPDATE automations SET action_json='{"kind":"workflow_run","request":{"runnerId":"runner-1","workspaceId":"workspace-1","workflowId":"build-review","task":"Build and review main."}}'
+        WHERE automation_id='build-review';
+        UPDATE artifacts SET run_id='run-legacy' WHERE id='session-image';
+        ALTER TABLE automation_executions ADD COLUMN run_id TEXT;
+        ALTER TABLE automation_executions ADD COLUMN workflow_instance_id TEXT;
+        UPDATE automation_executions SET action_kind='workflow_run', workflow_instance_id='instance'
+        WHERE execution_id='running-execution';
+      `);
+      assert.equal(raw.prepare("DELETE FROM session_event_artifacts WHERE event_id=? AND artifact_id='comparison-image'")
+        .run(unindexedPrompt.seq).changes, 1);
+      raw.prepare("UPDATE session_events SET payload=json_insert(payload, '$.images[#]', 'invalid legacy image') WHERE id=?")
+        .run(unindexedPrompt.seq);
+      assert.equal(raw.prepare("SELECT blob_key FROM artifacts WHERE id='comparison-image'").get()?.blob_key, compareBlob);
+      assert.deepEqual(raw.prepare("PRAGMA foreign_key_check").all(), []);
+    } finally {
+      legacy.close();
+    }
+    const upgrade = () => {
+      const db = ControlPlaneDb.open(path);
+      try {
+        const raw = db.raw();
+        assert.equal(raw.prepare("PRAGMA foreign_keys").get()?.foreign_keys, 1);
+        assert.deepEqual(raw.prepare("PRAGMA foreign_key_check").all(), []);
+        const tables = raw.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name GLOB 'workflow_*' ORDER BY name").all();
+        assert.deepEqual(tables.map((table) => table.name), [
+          "workflow_decision_action_receipts", "workflow_decisions", "workflow_merge_settlement_checks",
+        ]);
+        assert.equal(raw.prepare("PRAGMA table_info(automation_executions)").all().some((column) => column.name === "workflow_instance_id"), false);
+        const retiredTables = raw.prepare(
+          "SELECT name FROM sqlite_schema WHERE type='table' AND (name='pods' OR name GLOB 'pod_*' OR name GLOB 'multi_agent_run*')",
+        ).all();
+        assert.deepEqual(retiredTables, []);
+        for (const table of ["sessions", "artifacts", "automation_executions"]) {
+          assert.ok(!raw.prepare("SELECT 1 FROM pragma_table_info(?) WHERE name='run_id'").get(table));
+        }
+        assert.equal(db.getSession("sess-1")?.title, "My session");
+        const comparison = db.getSession("sess-compare");
+        assert.equal(comparison?.title, "Comparison Member");
+        assert.equal(comparison?.useWorktree, true);
+        assert.equal(comparison?.role, "normal");
+        assert.ok(comparison && !Object.hasOwn(comparison, "runId"));
+        assert.deepEqual(db.listEvents("sess-compare")[0]?.payload, prompt);
+        assert.equal(db.getArtifact("session-image")?.sessionId, "sess-1");
+        assert.equal(db.getArtifact("workflow-output")?.data, "/9j/2Q==");
+        assert.equal(db.getArtifact("comparison-image")?.data, "/9j/2Q==");
+        assert.equal(db.getArtifact("comparison-image")?.sessionId, undefined);
+        assert.ok(db.sessionEventReferencesArtifact("sess-compare", "comparison-image"));
+        assert.ok(!db.sessionEventReferencesArtifact("sess-1", "comparison-image"));
+        assert.equal(raw.prepare("SELECT COUNT(*) AS count FROM session_event_artifacts WHERE artifact_id='comparison-image'")
+          .get()?.count, 2, "the historical prompt is indexed only for a member of the same run");
+        const identity = db.localIdentityContext();
+        const owner: HumanPrincipal = { kind: "human", actorId: identity.userId, ...identity };
+        const outsider: HumanPrincipal = { ...owner, actorId: "outsider", userId: "outsider", organizationId: "other-org" };
+        const scope = db.artifactScope("comparison-image");
+        assert.ok(scope);
+        assert.equal(artifactReadSession(db, owner, scope), "sess-compare");
+        assert.equal(artifactReadSession(db, outsider, scope), undefined);
+        const exported = buildAuthorizedArtifactExport(db, owner, "comparison-image");
+        assert.ok(exported.ok);
+        assert.deepEqual(exported.body, imageBytes);
+        assert.deepEqual(buildAuthorizedArtifactExport(db, outsider, "comparison-image"), {
+          ok: false, status: 404, error: "artifact not found", code: "not_found",
+        });
+        assert.equal(buildAuthorizedArtifactExport(db, owner, "workflow-output").ok, false);
+        const artifactIndexes = raw.prepare(
+          "SELECT name FROM sqlite_schema WHERE type='index' AND tbl_name='artifacts' ORDER BY name",
+        ).all().map((row) => row.name);
+        assert.deepEqual(artifactIndexes, ["idx_artifacts_blob_key", "idx_artifacts_session", "sqlite_autoindex_artifacts_1"]);
+        assert.deepEqual(db.getAutomation("still-working")?.action, spec.action);
+        assert.equal(db.getAutomation("still-working")?.nextFireAt, 2000);
+        for (const automationId of ["old-workflow", "build-review"]) {
+          const paused = db.getAutomation(automationId)!;
+          assert.equal(paused.enabled, false);
+          assert.equal(paused.nextFireAt, undefined);
+          assert.equal(paused.revision, 2);
+          assert.deepEqual(paused.action, { kind: "retired", reason: "workflow_removed" });
+        }
+        const execution = db.getAutomationExecution("running-execution")!;
+        assert.equal(execution.status, "failed");
+        assert.equal(execution.commands?.[0]?.state, "rejected");
+      } finally {
+        db.close();
+      }
+    };
+    upgrade();
+    upgrade();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("artifacts persist immutable content, provenance, metadata, and session indexes", () => {
   const db = withRunner();
   db.createSession(newSession());
-  db.createRun({ id: "run-artifacts", title: "Artifacts", prompt: "p", workspaceId: "ws-1", runnerId: "runner-1", now: 1000 });
-  db.addRunMember("run-artifacts", "sess-1", "acp-agent");
-  const artifact: WorkflowArtifact = {
+  const artifact: Artifact = {
     artifactId: "art-1",
-    runId: "run-artifacts",
     sessionId: "sess-1",
     kind: "review_report",
     name: "review.md",
@@ -9111,25 +9166,20 @@ test("workflow artifacts persist immutable content, provenance, metadata, and ru
     metadata: { round: 1, accepted: true },
     createdAt: 2000,
   };
-  db.createWorkflowArtifact(artifact);
+  db.createArtifact(artifact);
   const stored = db.raw().prepare("SELECT data, blob_key FROM artifacts WHERE id=?").get(artifact.artifactId) as unknown as
     { data: string; blob_key: string };
   assert.deepEqual({ ...stored }, { data: "", blob_key: artifact.sha256 }, "SQLite retains metadata but not artifact bytes");
-  assert.deepEqual(db.getWorkflowArtifact("art-1"), artifact);
-  const runList = db.listRunWorkflowArtifacts("run-artifacts");
-  assert.equal(runList.length, 1);
-  assert.equal("data" in runList[0]!, false, "list endpoints never copy artifact bodies");
-  assert.deepEqual(db.listSessionWorkflowArtifacts("sess-1"), runList);
-  assert.equal(db.getRun("run-artifacts")!.updatedAt, 2000);
-  db.createWorkflowArtifact({ ...artifact, artifactId: "art-session-only", runId: undefined, createdAt: 2001 });
+  assert.deepEqual(db.getArtifact("art-1"), artifact);
+  const artifacts = db.listSessionArtifacts("sess-1");
+  assert.equal(artifacts.length, 1);
+  assert.equal("data" in artifacts[0]!, false, "list endpoints never copy artifact bodies");
+  assert.deepEqual(db.listSessionArtifacts("sess-1"), artifacts);
   db.deleteSession("sess-1");
-  assert.equal(db.getWorkflowArtifact("art-session-only"), null, "session-only artifact follows explicit session deletion");
-  assert.ok(db.getWorkflowArtifact("art-1"), "run-owned artifact survives member-session deletion");
-  db.raw().prepare("DELETE FROM multi_agent_runs WHERE id=?").run("run-artifacts");
-  assert.equal(db.getWorkflowArtifact("art-1"), null, "run-owned artifacts cascade with the run");
+  assert.equal(db.getArtifact("art-1"), null, "the artifact follows explicit session deletion");
 });
 
-test("legacy dead artifact rows migrate content-safely into the workflow artifact schema", () => {
+test("legacy dead artifact rows migrate content-safely into the current artifact schema", () => {
   const root = mkdtempSync(join(tmpdir(), "wollipog-artifact-migration-"));
   const path = join(root, "cp.db");
   try {
@@ -9138,7 +9188,7 @@ test("legacy dead artifact rows migrate content-safely into the workflow artifac
     raw.prepare("INSERT INTO artifacts VALUES (?, ?, ?, ?, ?, ?)").run("legacy-1", "gone-session", "unknown", "logs/old.txt", "legacy data", 1234);
     raw.close();
     const db = ControlPlaneDb.open(path);
-    const artifact = db.getWorkflowArtifact("legacy-1")!;
+    const artifact = db.getArtifact("legacy-1")!;
     assert.deepEqual([artifact.kind, artifact.name, artifact.data, artifact.createdBy], [
       "test_log", "old.txt", "legacy data", { kind: "system", id: "legacy-migration" },
     ]);
@@ -9161,7 +9211,7 @@ test("startup migrates legacy inline large event bodies once and preserves exact
     initial.registerRunner(meta(), 500);
     initial.createSession(newSession());
     initial.appendEvent("sess-1", { kind: "command_output", text: original }, 1_000);
-    assert.deepEqual(initial.listSessionWorkflowArtifacts("sess-1"), []);
+    assert.deepEqual(initial.listSessionArtifacts("sess-1"), []);
     initial.close();
 
     const migrated = ControlPlaneDb.open(path);
@@ -9177,7 +9227,7 @@ test("startup migrates legacy inline large event bodies once and preserves exact
       artifactIds.length,
     );
     assert.equal(
-      Buffer.concat(artifactIds.map((artifactId) => migrated.readWorkflowArtifactBytes(artifactId)!)).toString("utf8"),
+      Buffer.concat(artifactIds.map((artifactId) => migrated.readArtifactBytes(artifactId)!)).toString("utf8"),
       original,
     );
     migrated.close();
@@ -9192,7 +9242,7 @@ test("startup migrates legacy inline large event bodies once and preserves exact
     assert.equal(again.payload.kind, "command_output");
     if (again.payload.kind !== "command_output") return;
     assert.deepEqual(again.payload.textRefs?.map((ref) => ref.artifactId), artifactIds, "migration is idempotent");
-    assert.equal(reopened.listSessionWorkflowArtifacts("sess-1").length, artifactIds.length);
+    assert.equal(reopened.listSessionArtifacts("sess-1").length, artifactIds.length);
     assert.equal(
       (reopened.raw().prepare("SELECT backfilled FROM session_event_artifact_reference_state WHERE id=1")
         .get() as { backfilled: number }).backfilled,
@@ -9213,7 +9263,7 @@ test("startup removes crash-window event payload artifacts that no committed eve
     initial.registerRunner(meta(), 500);
     initial.createSession(newSession());
     const data = "orphaned event body";
-    initial.createWorkflowArtifact({
+    initial.createArtifact({
       artifactId: "orphan-event-artifact",
       sessionId: "sess-1",
       kind: "test_log",
@@ -9230,7 +9280,7 @@ test("startup removes crash-window event payload artifacts that no committed eve
     initial.close();
 
     const reopened = ControlPlaneDb.open(path);
-    assert.equal(reopened.getWorkflowArtifact("orphan-event-artifact"), null);
+    assert.equal(reopened.getArtifact("orphan-event-artifact"), null);
     reopened.close();
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -9238,6 +9288,191 @@ test("startup removes crash-window event payload artifacts that no committed eve
 });
 
 /* --------------------------- Misc lifecycle ---------------------------- */
+
+test("upgrading a populated Pods database preserves sessions, worktrees, transcripts, artifacts and automations", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-retire-pods-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const path = join(root, "cp.db");
+
+  const before = ControlPlaneDb.open(path);
+  before.registerRunner(meta(), 500);
+  before.createSession(newSession());
+  before.setWorktreePath("sess-1", "/worktrees/sess-1");
+  before.appendEvent("sess-1", { kind: "agent_message", text: "Saved transcript", final: true }, 1_000);
+  const data = "Saved test log";
+  const artifact: Artifact = {
+    artifactId: "member-artifact",
+    sessionId: "sess-1",
+    kind: "test_log",
+    name: "log.txt",
+    mimeType: "text/plain",
+    encoding: "utf8",
+    data,
+    sizeBytes: Buffer.byteLength(data),
+    sha256: createHash("sha256").update(data).digest("hex"),
+    createdBy: { kind: "agent", id: "sess-1" },
+    createdAt: 1_000,
+  };
+  before.createArtifact(artifact);
+  const automation = before.createAutomation({
+    automationId: "member-automation", nextFireAt: 2_000,
+    actor: { kind: "human", id: "device-1" }, now: 1_000,
+    spec: {
+      name: "Daily Check",
+      cron: "0 9 * * *",
+      timezone: "UTC",
+      enabled: true,
+      misfirePolicy: { kind: "fire_once" },
+      runnerPolicy: { kind: "wait" },
+      concurrencyPolicy: "skip",
+      limits: { maxCostUsd: 2, maxToolCalls: 20 },
+      notifications: { pushEvents: [] },
+      action: {
+        kind: "create_session",
+        request: { runnerId: "runner-1", workspaceId: "ws-1", agentId: "acp-agent", prompt: "Check" },
+      },
+    },
+  });
+  const transcript = before.listEvents("sess-1");
+
+  // The previous schema and a row in every retired table, including the old membership
+  // foreign key to a live session. The production database connection enforces foreign keys.
+  before.raw().exec(`
+    CREATE TABLE pods (
+      id         TEXT PRIMARY KEY,
+      title      TEXT NOT NULL,
+      objective  TEXT NOT NULL DEFAULT '',
+      status     TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'closed')),
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE pod_members (
+      pod_id               TEXT NOT NULL,
+      session_id           TEXT NOT NULL,
+      joined_at            INTEGER NOT NULL,
+      role                 TEXT NOT NULL DEFAULT 'worker' CHECK (role IN ('lead', 'worker', 'reviewer')),
+      context_token_budget INTEGER,
+      last_context_seq     INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (pod_id, session_id),
+      FOREIGN KEY (pod_id) REFERENCES pods(id) ON DELETE CASCADE,
+      FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+    );
+    CREATE INDEX idx_pod_members_pod ON pod_members(pod_id, joined_at, session_id);
+
+    CREATE TABLE pod_orchestration (
+      pod_id                 TEXT PRIMARY KEY,
+      mode                   TEXT NOT NULL DEFAULT 'manual' CHECK (mode IN ('manual', 'round_robin', 'lead_driven', 'event_triggered')),
+      context_token_budget   INTEGER NOT NULL DEFAULT 4096,
+      summary_token_budget   INTEGER NOT NULL DEFAULT 512,
+      max_turns              INTEGER NOT NULL DEFAULT 12,
+      max_repeated_outputs   INTEGER NOT NULL DEFAULT 2,
+      status                 TEXT NOT NULL DEFAULT 'idle' CHECK (status IN ('idle', 'running', 'paused', 'stopped')),
+      run_id                 TEXT,
+      turns_used             INTEGER NOT NULL DEFAULT 0,
+      current_session_id     TEXT,
+      last_session_id        TEXT,
+      stop_reason            TEXT,
+      started_at             INTEGER,
+      updated_at             INTEGER NOT NULL,
+      FOREIGN KEY (pod_id) REFERENCES pods(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE pod_orchestration_steps (
+      step_id              TEXT PRIMARY KEY,
+      pod_id               TEXT NOT NULL,
+      run_id               TEXT NOT NULL,
+      turn                 INTEGER NOT NULL,
+      target_session_id    TEXT NOT NULL,
+      trigger_session_id   TEXT,
+      selected_entry_ids   TEXT NOT NULL,
+      summarized_from_seq  INTEGER,
+      summarized_to_seq    INTEGER,
+      estimated_tokens     INTEGER NOT NULL,
+      output_entry_id      TEXT,
+      output_hash          TEXT,
+      status               TEXT NOT NULL CHECK (status IN ('dispatching', 'running', 'settled', 'failed')),
+      error                TEXT,
+      created_at           INTEGER NOT NULL,
+      settled_at           INTEGER,
+      UNIQUE (pod_id, run_id, turn),
+      FOREIGN KEY (pod_id) REFERENCES pods(id) ON DELETE CASCADE
+    );
+    CREATE INDEX idx_pod_orchestration_steps_run
+      ON pod_orchestration_steps(pod_id, run_id, turn DESC);
+
+    CREATE TABLE pod_reconciliations (
+      reconciliation_id TEXT PRIMARY KEY,
+      pod_id             TEXT NOT NULL,
+      source_session_id  TEXT NOT NULL,
+      target_session_id  TEXT NOT NULL,
+      actor_id           TEXT NOT NULL,
+      status             TEXT NOT NULL CHECK (status IN ('running', 'applied', 'already_applied', 'conflicted', 'failed')),
+      source_head        TEXT,
+      target_head        TEXT,
+      merge_base         TEXT,
+      result_head        TEXT,
+      conflict_paths     TEXT,
+      error              TEXT,
+      created_at         INTEGER NOT NULL,
+      completed_at       INTEGER,
+      FOREIGN KEY (pod_id) REFERENCES pods(id) ON DELETE CASCADE
+    );
+    CREATE INDEX idx_pod_reconciliations_pod
+      ON pod_reconciliations(pod_id, created_at DESC, reconciliation_id DESC);
+    CREATE UNIQUE INDEX idx_pod_reconciliations_running
+      ON pod_reconciliations(pod_id) WHERE status='running';
+
+    CREATE TABLE pod_context_entries (
+      id              TEXT PRIMARY KEY,
+      pod_id          TEXT NOT NULL,
+      seq             INTEGER NOT NULL,
+      ts              INTEGER NOT NULL,
+      source_kind     TEXT NOT NULL CHECK (source_kind IN ('human', 'session')),
+      source          TEXT NOT NULL,
+      source_session_id TEXT,
+      source_from_seq INTEGER,
+      source_to_seq   INTEGER,
+      content         TEXT NOT NULL,
+      UNIQUE (pod_id, seq),
+      FOREIGN KEY (pod_id) REFERENCES pods(id) ON DELETE CASCADE
+    );
+    CREATE INDEX idx_pod_context_entries_pod ON pod_context_entries(pod_id, seq DESC);
+    CREATE UNIQUE INDEX idx_pod_context_member_output
+      ON pod_context_entries(pod_id, source_session_id, source_from_seq, source_to_seq)
+      WHERE source_kind='session';
+
+    INSERT INTO pods (id, title, created_at, updated_at) VALUES ('pod-1', 'Old Pod', 700, 800);
+    INSERT INTO pod_members (pod_id, session_id, joined_at) VALUES ('pod-1', 'sess-1', 700);
+    INSERT INTO pod_orchestration (pod_id, status, run_id, updated_at) VALUES ('pod-1', 'running', 'rotation', 800);
+    INSERT INTO pod_orchestration_steps
+      (step_id, pod_id, run_id, turn, target_session_id, selected_entry_ids, estimated_tokens, status, created_at)
+      VALUES ('step', 'pod-1', 'rotation', 1, 'sess-1', '[]', 0, 'running', 800);
+    INSERT INTO pod_reconciliations
+      (reconciliation_id, pod_id, source_session_id, target_session_id, actor_id, status, created_at)
+      VALUES ('reconcile', 'pod-1', 'sess-1', 'other', 'device-1', 'running', 800);
+    INSERT INTO pod_context_entries (id, pod_id, seq, ts, source_kind, source, content)
+      VALUES ('context', 'pod-1', 1, 800, 'human', '{}', 'Old note');
+  `);
+  assert.equal(before.raw().prepare("PRAGMA foreign_keys").get()?.foreign_keys, 1);
+  before.close();
+
+  for (let open = 0; open < 2; open++) {
+    const after = ControlPlaneDb.open(path);
+    try {
+      assert.deepEqual(after.raw().prepare("PRAGMA foreign_key_check").all(), []);
+      assert.deepEqual(after.raw().prepare(
+        "SELECT name FROM sqlite_schema WHERE type = 'table' AND (name = 'pods' OR name GLOB 'pod_*')",
+      ).all(), []);
+      assert.equal(after.getSession("sess-1")?.worktreePath, "/worktrees/sess-1");
+      assert.deepEqual(after.listEvents("sess-1"), transcript);
+      assert.deepEqual(after.getArtifact("member-artifact"), artifact);
+      assert.deepEqual(after.getAutomation("member-automation"), automation);
+    } finally {
+      after.close();
+    }
+  }
+});
 
 test("setWorktreePath persists onto the session view", () => {
   const db = withRunner();
@@ -9395,6 +9630,7 @@ test("archive page SQL bounds candidate materialization before cursor hydration"
   assert.ok(!("error" in firstCandidates));
   if ("error" in firstCandidates) throw new Error(firstCandidates.error);
   assert.equal(firstCandidates.sessions.length, 51, "SQLite returns one bounded page plus lookahead");
+  assert.equal(firstCandidates.totalCount, 60);
   const first = archiveSessionPage({ sessions: firstCandidates.sessions, query: {} });
   assert.ok(!("error" in first));
   if ("error" in first) throw new Error(first.error);
@@ -9406,12 +9642,266 @@ test("archive page SQL bounds candidate materialization before cursor hydration"
   assert.ok(!("error" in secondCandidates));
   if ("error" in secondCandidates) throw new Error(secondCandidates.error);
   assert.equal(secondCandidates.sessions.length, 10);
+  assert.equal(secondCandidates.totalCount, 60);
   const second = archiveSessionPage({ sessions: secondCandidates.sessions, query: secondQuery });
   assert.ok(!("error" in second));
   if ("error" in second) throw new Error(second.error);
   assert.equal(second.sessionIds.length, 10);
   assert.equal(second.hasMore, false);
   assert.equal(new Set([...first.sessionIds, ...second.sessionIds]).size, 60);
+});
+
+test("archive SQL counts matching rows within the principal and assistant project scopes", () => {
+  const db = withRunner();
+  const owner = localOwner();
+  const reader = { ...owner, userId: "reader", role: "viewer" as const, localBootstrap: false };
+  const first = db.createProject({ name: "First" });
+  const second = db.createProject({ name: "Second" });
+  for (const [id, projectId, status] of [
+    ["waiting", first.id, "input_required"],
+    ["resting", second.id, "idle"],
+    ["private", first.id, "input_required"],
+  ] as const) {
+    db.createSession(newSession({ id, projectId, title: "Shared search terms" }));
+    db.updateSessionStatus(id, status, 1_500);
+    db.setSessionArchived(id, true, 2_000);
+  }
+  db.setResourceScope({ resource: "session", resourceId: "private",
+    scope: { organizationId: owner.organizationId, owner: { kind: "user", userId: owner.userId } }, now: 2_100 });
+  const matches = (q: string, projectIds?: string[]) => {
+    const result = db.archiveSessionCandidatePageForPrincipal(reader, { q }, projectIds);
+    if ("error" in result) throw new Error(result.error);
+    assert.equal(result.totalCount, result.sessions.length);
+    return result.sessions.map((session) => session.id);
+  };
+  assert.deepEqual(matches("Awaiting Input"), ["waiting"]);
+  assert.deepEqual(matches("Input Required"), ["waiting"]);
+  assert.deepEqual(matches("Awaiting Prompt"), ["resting"]);
+  assert.deepEqual(matches("Idle"), ["resting"]);
+  assert.deepEqual(matches("shared search", [first.id]), ["waiting"]);
+  assert.deepEqual(matches("shared search", []), []);
+});
+
+test("archive exact lookup bypasses filters, reports match sources, and avoids FTS in ID and Metadata scopes", () => {
+  const db = withRunner();
+  const principal = localOwner();
+  const id = "s_0123456789ab";
+  const project = db.createProject({ name: "Release" });
+  db.createSession(newSession({ id, projectId: project.id, title: "Original session" }));
+  db.createSession(newSession({ id: "metadata-only", title: `Title mentions ${id}` }));
+  db.createSession(newSession({ id: "transcript-only", title: "Follow-up session" }));
+  db.setSessionArchived("metadata-only", true, 2_000);
+  db.setSessionArchived("transcript-only", true, 3_000);
+  db.appendEvent("transcript-only", { kind: "agent_message", text: `The earlier discussion was in ${id}.` }, 3_001);
+  const read = (query: ArchiveSessionPageQuery) => {
+    const result = readArchiveSessionPage(db, principal, query);
+    assert.ok(!("error" in result));
+    return result;
+  };
+  const all = read({ q: `agent/${id}` });
+  assert.deepEqual(all.sessions.map((item) => item.id), ["transcript-only", "metadata-only"]);
+  assert.deepEqual(all.matchSources, { "transcript-only": ["transcript"], "metadata-only": ["title"] });
+  assert.match(all.snippets["transcript-only"]!, /⟪s_0123456789ab⟫/);
+  assert.equal(all.exactIdMatch?.session.id, id);
+  assert.equal(all.exactIdMatch?.metadata.project, "Release");
+  assert.equal(all.exactIdMatch?.matchesFilters, false);
+  assert.deepEqual(all.exactIdMatch?.excludedBy, ["archive"]);
+  const excluded = read({ q: id, type: "review", lifecycle: "completed", project: "Other", agent: "Other", location: "Other" });
+  assert.deepEqual(excluded.exactIdMatch?.excludedBy, ["archive", "lifecycle", "type", "project", "location", "agent"]);
+  const transcripts = read({ q: id, scope: "transcripts" });
+  assert.deepEqual(transcripts.sessions.map((item) => item.id), ["transcript-only"]);
+  assert.equal(transcripts.exactIdMatch, null);
+
+  // A candidate or snippet FTS query fails with the index removed, even if it would return zero hits.
+  db.raw().exec("DROP TABLE session_events_fts");
+  assert.throws(() => read({ q: id, scope: "transcripts" }), /no such table: session_events_fts/);
+  const meta = read({ q: id, scope: "metadata", archive: "all" });
+  assert.deepEqual(new Set(meta.sessions.map((item) => item.id)), new Set([id, "metadata-only"]));
+  assert.deepEqual(meta.matchSources, { [id]: ["id"], "metadata-only": ["title"] });
+  assert.deepEqual(meta.snippets, {});
+  assert.equal(meta.exactIdMatch, null);
+  for (const query of [{ q: id, scope: "id" }, { q: `id:${id}` }, { q: "23456789", scope: "id" }] as const) {
+    const result = read({ ...query, archive: "all" });
+    assert.deepEqual(result.sessions.map((item) => item.id), [id]);
+    assert.deepEqual(result.matchSources, { [id]: ["id"] });
+    assert.deepEqual(result.snippets, {});
+  }
+  assert.equal(read({ q: `id:${id}`, archive: "all" }).exactIdMatch?.matchesFilters, true);
+});
+
+test("archive exact-ID responses do not distinguish missing IDs from out-of-scope sessions", () => {
+  const db = withRunner();
+  const owner = localOwner();
+  const viewer = { ...owner, userId: "fixture-reader", role: "viewer" as const, localBootstrap: false };
+  const foreign = { ...owner, organizationId: "org_other", localBootstrap: false };
+  const team = db.createIdentityTeam({ organizationId: owner.organizationId, name: "Private Team",
+    teamId: "private-team", memberUserIds: [owner.userId], now: 1 });
+  const thread = db.assistantThreads.reserve(owner, "codex", null, 1);
+  const project = db.createProject({ name: "Restricted Project" });
+  const orgId = "s_0123456789a1", teamId = "s_0123456789a2", threadId = "s_0123456789a3";
+  db.createSession(newSession({ id: orgId, projectId: project.id }));
+  db.createSession(newSession({ id: teamId, scope: { organizationId: owner.organizationId,
+    owner: { kind: "team", teamId: team.teamId } } }));
+  db.createSession(newSession({ id: threadId, role: "assistant", assistantThreadId: thread }));
+  db.createSession(newSession({ id: "visible-mentions" }));
+  const missingId = "s_0123456789af";
+  db.appendEvent("visible-mentions", { kind: "agent_message", text: `Mentions ${teamId} and ${threadId}.` }, 3_001);
+  const read = (principal: HumanPrincipal, q: string, projectIds?: string[]) => {
+    const result = readArchiveSessionPage(db, principal, { q, archive: "all" }, projectIds);
+    assert.ok(!("error" in result));
+    return result;
+  };
+  for (const id of [orgId, teamId, threadId]) assert.equal(read(owner, id).exactIdMatch?.session.id, id);
+  for (const [principal, id, projectIds] of [
+    [foreign, orgId, undefined], [viewer, teamId, undefined],
+    [{ ...owner, userId: viewer.userId }, threadId, undefined], [owner, orgId, []],
+  ] as const) {
+    const projects = projectIds ? [...projectIds] : undefined;
+    for (const prefix of ["", "id:"]) {
+      const absent = read(principal, prefix + missingId, projects);
+      assert.equal(absent.exactIdMatch, null);
+      assert.deepEqual(absent.sessions, []);
+      assert.deepEqual(read(principal, prefix + id, projects), absent);
+    }
+  }
+});
+
+test("archive type filters and metadata search use authorized SQLite rows before paging", () => {
+  const db = withRunner();
+  const owner = localOwner();
+  const otherOwner = { ...owner, userId: "another-owner" };
+  const thread = db.assistantThreads.reserve(owner, "codex", null, 1);
+  const create = (id: string, time: number, input: Partial<NewSessionInput> = {}) => {
+    db.createSession(newSession({ id, title: "Stored Conversation", ...input }));
+    db.setSessionArchived(id, true, time);
+  };
+  for (let i = 0; i < 52; i++) {
+    create(`campaign-${i}`, 1_100 + i, { role: "orchestrator" });
+    // Newer normal rows would fill the first page before a post-SQL filter could see any campaigns.
+    create(`worker-${i}`, 2_100 + i, { role: "normal", config: { permissionMode: "orchestrator" } });
+  }
+  create("legacy", 1_000);
+  db.raw().prepare("UPDATE sessions SET session_role=NULL, permission_mode='orchestrator' WHERE id='legacy'").run();
+  create("inspection", 3_001);
+  db.raw().prepare(`INSERT INTO review_sessions(review_session_id,requester_session_id,runner_id,repository,pr_number,
+    head_sha,reviewer,state,created_at,updated_at) VALUES('inspection','worker-0','runner-1','fixture/repo',1,?,
+    'claude-code','completed',1,2)`).run("a".repeat(40));
+  create("thread-session", 3_002, { role: "assistant", assistantThreadId: thread });
+
+  const read = (principal: HumanPrincipal, query: Parameters<typeof db.archiveSessionCandidatePageForPrincipal>[1]) => {
+    const result = db.archiveSessionCandidatePageForPrincipal(principal, query);
+    assert.ok(!("error" in result));
+    for (const row of result.sessions) assert.equal(row.type, archiveSessionType(db.getSession(row.id)!));
+    return result;
+  };
+  const query = { type: "orchestrator" } as const;
+  const first = read(owner, query);
+  assert.equal(first.sessions.length, 51);
+  assert.equal(first.totalCount, 53);
+  assert.deepEqual(first.facets.types, { orchestrator: 53, review: 1, normal: 52, assistant: 1 });
+  const page = archiveSessionPage({ sessions: first.sessions, query });
+  assert.ok(!("error" in page) && page.nextCursor);
+  const second = read(owner, { ...query, cursor: page.nextCursor });
+  assert.deepEqual(second.sessions.map((row) => row.id), ["campaign-1", "campaign-0", "legacy"]);
+  assert.equal(second.totalCount, 53);
+  assert.deepEqual(second.facets.types, first.facets.types);
+  assert.deepEqual(db.archiveSessionCandidatePageForPrincipal(owner, { type: "normal", cursor: page.nextCursor }),
+    { error: "cursor does not match filters" });
+  assert.equal(read(owner, { type: "normal" }).totalCount, 52);
+  assert.deepEqual(read(owner, { type: "review" }).sessions.map((row) => row.id), ["inspection"]);
+  assert.deepEqual(read(owner, { type: "assistant" }).sessions.map((row) => row.id), ["thread-session"]);
+  assert.deepEqual(read(owner, { q: "Review" }).sessions.map((row) => row.id), ["inspection"]);
+  assert.equal(read(owner, { q: "orchestrator" }).totalCount, 53);
+  const privateResult = read(otherOwner, { type: "assistant", q: "Assistant" });
+  assert.equal(privateResult.totalCount, 0);
+  assert.deepEqual(privateResult.facets.types, {});
+});
+
+test("archive type counts honor all other filters and preserve accessible Assistant visibility", () => {
+  const db = withRunner();
+  const owner = localOwner();
+  const project = db.createProject({ name: "Release Project" });
+  const thread = db.assistantThreads.reserve(owner, "codex", null, 1);
+  const create = (id: string, archived: boolean, overrides: Partial<NewSessionInput> = {}) => {
+    db.createSession(newSession({ id, title: "Release checklist", workspaceId: null, projectId: project.id, ...overrides }));
+    if (archived) db.setSessionArchived(id, true, 2_000);
+    db.updateSessionStatus(id, "completed", 3_000);
+  };
+  create("normal-archived", true);
+  create("normal-active", false);
+  create("campaign-archived", true, { role: "orchestrator" });
+  create("thread-active", false, { role: "assistant", assistantThreadId: thread });
+  create("other-project", true, { projectId: null });
+  create("other-location", true, { workspaceId: "ws-1" });
+  create("other-agent", true, { agentId: null });
+  create("other-status", true);
+  db.updateSessionStatus("other-status", "failed", 4_000);
+  create("transcript-only", true, { title: "Planning meeting" });
+  db.appendEvent("transcript-only", { kind: "agent_message", text: "Release checklist" }, 5_000);
+
+  type Query = Parameters<typeof db.archiveSessionCandidatePageForPrincipal>[1];
+  const read = (query: Query, principal = owner, projectIds?: string[]) => {
+    const result = db.archiveSessionCandidatePageForPrincipal(principal, query, projectIds);
+    assert.ok(!("error" in result));
+    return result;
+  };
+  const filters = { project: project.name, location: "No Location", agent: "ACP Agent", lifecycle: "completed", q: "checklist" } as const;
+  for (const [query, expected] of [
+    [{ ...filters, archive: "archived", scope: "metadata" }, { normal: 1, orchestrator: 1, assistant: 0 }],
+    [{ ...filters, archive: "unarchived" }, { normal: 1, assistant: 1 }],
+    [{ ...filters, archive: "all" }, { normal: 3, orchestrator: 1, assistant: 1 }],
+    [{ ...filters, archive: "archived", scope: "transcripts" }, { normal: 1, assistant: 0 }],
+    [{ ...filters, archive: "all", scope: "id" }, { assistant: 0 }],
+    [{ archive: "archived", q: "no matching rows" }, { assistant: 0 }],
+  ] satisfies Array<[Query, ArchiveSessionFacets["types"]]>) {
+    const all = read(query);
+    assert.deepEqual(all.facets.types, expected, JSON.stringify(query));
+    assert.equal(all.totalCount, Object.values(expected).reduce((sum, count) => sum + count, 0));
+    for (const type of ["normal", "orchestrator", "review", "assistant"] as const) {
+      const selected = read({ ...query, type });
+      assert.equal(selected.totalCount, all.facets.types[type] ?? 0);
+      assert.deepEqual(selected.facets.types, all.facets.types);
+    }
+  }
+  assert.deepEqual(read({}, { ...owner, userId: "different-owner" }).facets.types, { normal: 6, orchestrator: 1 });
+  assert.deepEqual(read({ archive: "all" }, owner, [project.id]).facets.types, { normal: 6, orchestrator: 1, assistant: 1 });
+  assert.deepEqual(read({ archive: "all" }, owner, []).facets.types, {});
+});
+
+test("each archive sort paginates in SQLite with an ID tie-break and a matching cursor", () => {
+  const db = withRunner();
+  const variants = [
+    { id: "by-created", created: 30, updated: 20, archived: 20 },
+    { id: "by-updated", created: 20, updated: 50, archived: 20 },
+    { id: "by-archived", created: 10, updated: 35, archived: 40 },
+    { id: "by-fallback", created: 5, updated: 30, archived: null },
+  ];
+  for (const id of [...variants.map((item) => item.id), ...Array.from({ length: 50 }, (_, i) => `tie-${String(i).padStart(2, "0")}`)]) {
+    db.createSession(newSession({ id }));
+    const value = variants.find((item) => item.id === id);
+    db.raw().prepare("UPDATE sessions SET archived=1, created_at=?, updated_at=?, archived_at=? WHERE id=?")
+      .run(value?.created ?? 1, value?.updated ?? 1, value ? value.archived : 1, id);
+  }
+  for (const [sort, expected] of [
+    ["archived_at", ["by-archived", "by-fallback", "by-created", "by-updated"]],
+    ["created_at", ["by-created", "by-updated", "by-archived", "by-fallback"]],
+    ["updated_at", ["by-updated", "by-archived", "by-fallback", "by-created"]],
+  ] as const) {
+    const query = { sort };
+    const first = db.archiveSessionCandidatePageForPrincipal(localOwner(), query);
+    if ("error" in first) throw new Error(first.error);
+    assert.equal(first.totalCount, 54);
+    assert.deepEqual(first.sessions.slice(0, 4).map((row) => row.id), expected);
+    const page = archiveSessionPage({ sessions: first.sessions, query });
+    assert.ok(!("error" in page) && page.nextCursor);
+    const second = db.archiveSessionCandidatePageForPrincipal(localOwner(), { sort, cursor: page.nextCursor });
+    if ("error" in second) throw new Error(second.error);
+    assert.equal(second.totalCount, 54);
+    assert.deepEqual(second.sessions.map((row) => row.id), ["tie-46", "tie-47", "tie-48", "tie-49"]);
+    const wrongSort = sort === "created_at" ? "archived_at" : "created_at";
+    assert.deepEqual(db.archiveSessionCandidatePageForPrincipal(localOwner(), { sort: wrongSort, cursor: page.nextCursor }),
+      { error: "cursor does not match sort" });
+  }
 });
 
 test("archive page SQL uses the canonical Codex App Server facet and filter", () => {

@@ -2,13 +2,20 @@ import { acknowledgementRepairFrame, exportClaudeRepairCheckpoint, previewClaude
 import { randomUUID } from "node:crypto";
 import { applyClaudeReconciliation, previewClaudeReconciliation, correctionFrame, reconciliationRevision, exportClaudeReconciliations, previewClaudeReconciliationRecovery, applyClaudeReconciliationRecovery } from "./claude-cost-reconciliation.js";
 import type { FastifyInstance, FastifyRequest } from "fastify";
-import { runnerSupportsProtocol, type AgentDefinition } from "@wollipog/protocol";
+import {
+  ANTIGRAVITY_AGENT_ID,
+  SUBSCRIPTION_USAGE_AUTO_REFRESH_MAX_AGE_MS,
+  runnerSupportsProtocol,
+  subscriptionUsageSourceNeedsRefresh,
+  type AgentDefinition,
+} from "@wollipog/protocol";
 import { HourlyUsageUnavailableError, type ControlPlaneDb } from "./db.js";
 import type { Hub } from "./hub.js";
 import type { AuthPrincipal } from "./identity.js";
 import { canAdministerIdentity } from "./identity.js";
 import {
   SUBSCRIPTION_USAGE_STALE_AFTER_MS,
+  antigravityUsageProbeable,
   claudeUsageProbeable,
   subscriptionUsageRefreshTimeoutMs,
 } from "./subscription-usage.js";
@@ -189,71 +196,179 @@ export function registerUsageRoutes(
     return db.subscriptionUsageForPrincipal(principal, Date.now(), SUBSCRIPTION_USAGE_STALE_AFTER_MS);
   });
 
+  // Coalesce concurrent automatic stale-only refreshes per runner so multiple open tabs or clients
+  // share one in-flight probe instead of multiplying runner subprocesses and provider API hits.
+  const inFlightStaleRefreshes = new Map<string, Promise<void>>();
+
   app.post("/api/usage/subscriptions/refresh", async (request, reply) => {
     const principal = requestPrincipal(request);
     if (!principal || principal.kind !== "human") {
       return reply.code(403).send({ error: "subscription usage is available to organization members only" });
     }
     if (!hub) return reply.code(503).send({ error: "subscription usage refresh is unavailable" });
-    const body = request.body as { runnerId?: unknown; providerAccountId?: unknown } | undefined;
-    const targeted = body?.runnerId !== undefined || body?.providerAccountId !== undefined;
-    if (targeted && (typeof body?.runnerId !== "string" || typeof body.providerAccountId !== "string" ||
-        !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(body.providerAccountId))) {
-      return reply.code(400).send({ error: "runnerId and providerAccountId are required for an account refresh" });
+    const body = request.body as {
+      runnerId?: unknown;
+      providerAccountId?: unknown;
+      sourceId?: unknown;
+      staleOnly?: unknown;
+    } | undefined;
+    if (body?.staleOnly !== undefined && typeof body.staleOnly !== "boolean") {
+      return reply.code(400).send({ error: "staleOnly must be a boolean" });
     }
-    // A Claude source reads its identity and then its usage, each bounded like one Codex probe.
+    const staleOnly = body?.staleOnly === true;
+    const targeted = body?.runnerId !== undefined || body?.providerAccountId !== undefined || body?.sourceId !== undefined;
+    const targetedAccount = body?.providerAccountId !== undefined;
+    const targetedSource = body?.sourceId !== undefined;
+    if (targeted && (
+      typeof body?.runnerId !== "string" ||
+      (targetedAccount && targetedSource) ||
+      (!targetedAccount && !targetedSource) ||
+      (targetedAccount && (typeof body.providerAccountId !== "string" ||
+        !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(body.providerAccountId))) ||
+      (targetedSource && (typeof body.sourceId !== "string" || !/^[a-f0-9]{32}$/.test(body.sourceId)))
+    )) {
+      return reply.code(400).send({ error: "runnerId and either providerAccountId or sourceId are required for an account refresh" });
+    }
+    // A Claude source reads its identity and then its usage, and an Antigravity source reads
+    // `/usage` and then `/credits`, each bounded like one Codex probe.
     const CLAUDE_PROBE_BUDGETS = 2;
+    const ANTIGRAVITY_PROBE_BUDGETS = 2;
+    const now = Date.now();
+    const visibleSources = targeted || staleOnly
+      ? db.subscriptionUsageForPrincipal(principal, now, SUBSCRIPTION_USAGE_STALE_AFTER_MS).sources
+      : [];
     let targetBudgets = 1;
     if (targeted) {
-      const visibleSources = db.subscriptionUsageForPrincipal(
-        principal,
-        Date.now(),
-        SUBSCRIPTION_USAGE_STALE_AFTER_MS,
-      ).sources;
-      const target = visibleSources.find((source) => source.runnerId === body!.runnerId &&
-          source.providerAccountId === body!.providerAccountId);
+      const target = targetedAccount
+        ? visibleSources.find((source) => source.runnerId === body!.runnerId &&
+            source.providerAccountId === body!.providerAccountId)
+        : visibleSources.find((source) => source.runnerId === body!.runnerId &&
+            source.sourceId === body!.sourceId);
       if (!target) return reply.code(404).send({ error: "subscription account source not found" });
+      if (staleOnly && !subscriptionUsageSourceNeedsRefresh(target, now, SUBSCRIPTION_USAGE_AUTO_REFRESH_MAX_AGE_MS, { targeted: true })) {
+        return {
+          ...db.subscriptionUsageForPrincipal(principal, Date.now(), SUBSCRIPTION_USAGE_STALE_AFTER_MS),
+          refresh: { attempted: 0, failed: 0 },
+        };
+      }
       if (target.provider === "claude" && target.refreshable) targetBudgets = CLAUDE_PROBE_BUDGETS;
+      else if (target.provider === "antigravity" && target.refreshable) targetBudgets = ANTIGRAVITY_PROBE_BUDGETS;
+    }
+    const staleSourcesByRunner = new Map<string, typeof visibleSources>();
+    if (staleOnly && !targeted) {
+      for (const source of visibleSources) {
+        if (!subscriptionUsageSourceNeedsRefresh(source, now, SUBSCRIPTION_USAGE_AUTO_REFRESH_MAX_AGE_MS)) continue;
+        const list = staleSourcesByRunner.get(source.runnerId) ?? [];
+        list.push(source);
+        staleSourcesByRunner.set(source.runnerId, list);
+      }
     }
     const runners = db.listRunnersForPrincipal(principal).filter((runner) =>
       runner.status === "online" &&
       (!targeted || runner.runnerId === body!.runnerId) &&
+      (!staleOnly || targeted || staleSourcesByRunner.has(runner.runnerId)) &&
       runnerSupportsProtocol(runner.protocolVersion, "subscriptionUsage") &&
+      (!targetedSource || runnerSupportsProtocol(runner.protocolVersion, "antigravitySubscriptionUsage")) &&
       (!runner.harnessSelections?.length ||
         runnerSupportsProtocol(runner.protocolVersion, "harnessSelectionBackgroundConsumers")) &&
-      runner.agents.some((agent) => agent.driver === "codex-app-server" || agent.driver === "claude-code"));
+      runner.agents.some((agent) =>
+        agent.driver === "codex-app-server" ||
+        agent.driver === "claude-code" ||
+        (runnerSupportsProtocol(runner.protocolVersion, "antigravitySubscriptionUsage") &&
+          agent.id === ANTIGRAVITY_AGENT_ID && (agent.driver ?? "acp") === "acp")));
+    const budgetForSources = (sources: typeof visibleSources) => sources.reduce((sum, source) =>
+      sum + (source.provider === "claude" ? CLAUDE_PROBE_BUDGETS : source.provider === "antigravity" ? ANTIGRAVITY_PROBE_BUDGETS : 1), 0);
     const results = await Promise.allSettled(runners.map(async (runner) => {
-      // The runner reads its sources one after another: each gets its probe budgets.
-      const probedSources = (provider: "codex" | "claude", readable: (agent: AgentDefinition) => boolean) => {
-        const accounts = runner.providerAccounts?.filter((account) => account.provider === provider) ?? [];
-        const driver = provider === "codex" ? "codex-app-server" : "claude-code";
-        const agents = runner.agents.filter((agent) => agent.driver === driver);
-        // The runner reads a Claude account only through an installation it can lock down.
-        if (provider === "claude" && !agents.some(readable)) return 0;
-        const unmappedLegacy = agents.filter((agent) => readable(agent) &&
-          !accounts.some((account) =>
-            (agent.context?.kind ?? "native") === "native" ||
-            agent.defaultProviderAccountId === account.id)).length;
-        return accounts.length + unmappedLegacy;
-      };
-      const probeCount = probedSources("codex", () => true) +
-        (runnerSupportsProtocol(runner.protocolVersion, "claudeSubscriptionUsageRefresh")
-          ? CLAUDE_PROBE_BUDGETS * probedSources("claude", claudeUsageProbeable)
-          : 0);
-      const requestId = randomUUID();
-      const result = await hub.requestFromRunner(
-        runner.runnerId,
-        requestId,
-        { type: "refresh_subscription_usage", requestId,
-          ...(targeted ? { providerAccountId: body!.providerAccountId as string } : {}) },
-        subscriptionUsageRefreshTimeoutMs(
-          targeted
-            ? targetBudgets
-            : probeCount,
-        ),
-      );
-      if (result.type !== "subscription_usage_refresh_result" || !result.ok) {
-        throw new Error("runner could not refresh subscription usage");
+      const supportsAuto = runnerSupportsProtocol(runner.protocolVersion, "subscriptionUsageAutoRefresh");
+      const coalesceKey = staleOnly
+        ? `${runner.runnerId}:${targetedAccount ? `account:${body!.providerAccountId}` : targetedSource ? `source:${body!.sourceId}` : "*"}`
+        : null;
+      const existing = coalesceKey ? inFlightStaleRefreshes.get(coalesceKey) : undefined;
+      if (existing) {
+        await existing;
+        return;
+      }
+      const run = (async () => {
+        if (staleOnly && !targeted && !supportsAuto) {
+          // Mixed-version compatibility: older runners predate `staleOnly`, so probe only the
+          // stale/reset-elapsed sources sequentially using the existing targeted coordinates.
+          const staleSources = staleSourcesByRunner.get(runner.runnerId) ?? [];
+          let anyFailed = false;
+          for (const source of staleSources) {
+            const useAccount = Boolean(source.providerAccountId);
+            const useSource = !useAccount && runnerSupportsProtocol(runner.protocolVersion, "antigravitySubscriptionUsage");
+            if (!useAccount && !useSource) continue;
+            const requestId = randomUUID();
+            const result = await hub.requestFromRunner(
+              runner.runnerId,
+              requestId,
+              {
+                type: "refresh_subscription_usage",
+                requestId,
+                ...(useAccount ? { providerAccountId: source.providerAccountId! } : { sourceId: source.sourceId }),
+              },
+              subscriptionUsageRefreshTimeoutMs(budgetForSources([source])),
+            );
+            if (result.type !== "subscription_usage_refresh_result" || !result.ok) anyFailed = true;
+          }
+          if (anyFailed) throw new Error("runner could not refresh subscription usage");
+          return;
+        }
+        // The runner reads its sources one after another: each gets its probe budgets.
+        const probedSources = (provider: "codex" | "claude", readable: (agent: AgentDefinition) => boolean) => {
+          const accounts = runner.providerAccounts?.filter((account) => account.provider === provider) ?? [];
+          const driver = provider === "codex" ? "codex-app-server" : "claude-code";
+          const agents = runner.agents.filter((agent) => agent.driver === driver);
+          // The runner reads a Claude account only through an installation it can lock down.
+          if (provider === "claude" && !agents.some(readable)) return 0;
+          const unmappedLegacy = agents.filter((agent) => readable(agent) &&
+            !accounts.some((account) =>
+              (agent.context?.kind ?? "native") === "native" ||
+              agent.defaultProviderAccountId === account.id)).length;
+          return accounts.length + unmappedLegacy;
+        };
+        const antigravitySources = runnerSupportsProtocol(runner.protocolVersion, "antigravitySubscriptionUsage")
+          ? runner.agents.filter(antigravityUsageProbeable).length
+          : 0;
+        const probeCount = staleOnly && !targeted
+          ? budgetForSources(staleSourcesByRunner.get(runner.runnerId) ?? [])
+          : probedSources("codex", () => true) +
+            (runnerSupportsProtocol(runner.protocolVersion, "claudeSubscriptionUsageRefresh")
+              ? CLAUDE_PROBE_BUDGETS * probedSources("claude", claudeUsageProbeable)
+              : 0) +
+            ANTIGRAVITY_PROBE_BUDGETS * antigravitySources;
+        const requestId = randomUUID();
+        const result = await hub.requestFromRunner(
+          runner.runnerId,
+          requestId,
+          {
+            type: "refresh_subscription_usage",
+            requestId,
+            ...(targetedAccount ? { providerAccountId: body!.providerAccountId as string } : {}),
+            ...(targetedSource ? { sourceId: body!.sourceId as string } : {}),
+            ...(staleOnly && supportsAuto
+              ? { staleOnly: true, maxAgeMs: SUBSCRIPTION_USAGE_AUTO_REFRESH_MAX_AGE_MS }
+              : {}),
+          },
+          subscriptionUsageRefreshTimeoutMs(
+            targeted
+              ? targetBudgets
+              : probeCount,
+          ),
+        );
+        if (result.type !== "subscription_usage_refresh_result" || !result.ok) {
+          throw new Error("runner could not refresh subscription usage");
+        }
+      })();
+      if (coalesceKey) {
+        inFlightStaleRefreshes.set(coalesceKey, run);
+        try {
+          await run;
+        } finally {
+          if (inFlightStaleRefreshes.get(coalesceKey) === run) inFlightStaleRefreshes.delete(coalesceKey);
+        }
+      } else {
+        await run;
       }
     }));
     const failed = results.filter((result) => result.status === "rejected").length;

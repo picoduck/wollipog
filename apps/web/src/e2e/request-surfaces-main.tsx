@@ -10,6 +10,7 @@ import {
   type PendingApproval,
   type SessionView,
   type AutomationCreationSnapshot,
+  type CampaignRecoveryDecisionSnapshot,
   type CampaignRepositoryAdditionSnapshot,
   type LocationSwitchSnapshot,
 } from "@wollipog/protocol";
@@ -19,6 +20,7 @@ import { CampaignContinuationNotice } from "../components/SessionDetail.js";
 import { CampaignHeldChildren } from "../components/CampaignHeldChildren.js";
 import { RightPanel, type RightPanelState } from "../components/RightPanel.js";
 import { Notice } from "../components/Notice.js";
+import { Rail } from "../components/Rail.js";
 import {
   SESSION_NOTICE_RANK,
   SessionNoticeSlot,
@@ -297,6 +299,24 @@ function issueScopeSession(): SessionView {
 
 /** A follow-up past the campaign's approval limit, the root's own Human decision (#2940); with
  * `scenario=follow-up-rebinding`, another recommendation accepted into a follow-up already admitted. */
+function followUpBatchSession(): SessionView {
+  const base = followUpAdmissionSession();
+  const original = base.pendingApproval!.workflowDecision!.resourceSnapshot;
+  if (original.category !== "campaign_follow_up_admission") throw new Error("admission fixture expected");
+  const admission = { ...base.pendingApproval!, requestId: "follow-up-admission", occurrenceId: "follow-up-admission",
+    workflowDecision: { ...base.pendingApproval!.workflowDecision!, requestId: "follow-up-admission", occurrenceId: "follow-up-admission", status: "pending" as const,
+      resourceSnapshot: { ...original, issue: null, title: "Show Runner Contention in Campaign Status",
+        recommendationTitle: "Show Runner Contention in Campaign Status" } } };
+  const publication: PendingApproval = { ...admission, requestId: "follow-up-publication", occurrenceId: "follow-up-publication", title: "Issue Publication Approval Required",
+    workflowDecision: { ...admission.workflowDecision, requestId: "follow-up-publication", occurrenceId: "follow-up-publication", category: "follow_up_issue_publication",
+      resourceSnapshot: { category: "follow_up_issue_publication", repository: "picoduck/wollipog", recommendationId: "rec_accepted_merge_retry",
+        sanitizedTitle: original.title, labels: ["bug"],
+        sanitizedBody: "## Problem\n\nA merge retry can wait after main recovers.\n\n## Expected Behavior\n\nRetry the unchanged reviewed head after verifying main and the exact approval." } } };
+  admission.context = { input: JSON.stringify(admission.workflowDecision.resourceSnapshot) };
+  publication.context = { input: JSON.stringify(publication.workflowDecision!.resourceSnapshot) };
+  return { ...base, pendingApproval: { ...admission, additionalRequests: [publication] } };
+}
+
 function followUpAdmissionSession(rebinding = false): SessionView {
   const base = evidenceSession();
   const snapshot = rebinding
@@ -339,6 +359,28 @@ function issueClosureSession(refused = false): SessionView {
   } };
 }
 
+function temporaryBranchSession(): SessionView {
+  const base = evidenceSession();
+  const snapshot = { category: "merged_branch_deletion" as const, merged: false as const,
+    repository: "picoduck/wollipog", branch: "temporary/4535-retirement-check", headSha: "b587f97abc0ff007a1620f7c5385388e251b9860",
+    ...(query.get("missing") === "1" ? {} : { temporaryReceiptId: "tbr_6cbed790-43c7-4dea-b4b8-14cecacb46a7",
+      creation: { sessionId: "s_72ceeb54b976", sessionTitle: "Campaign Worktree Retirement", defaultBranch: "main",
+        defaultHeadSha: "ccd213ef702537b220d3073779475498759481c4", checkedAt: Date.parse("2026-11-13T08:00:00Z") } }),
+    dependentPullRequests: { checkedAt: 1, open: [] } };
+  return { ...base, title: "Temporary Branch Cleanup", pendingApproval: { ...base.pendingApproval!,
+    title: query.get("owner") === "1" ? "Owner Decision: Delete Temporary Branch"
+      : query.get("unavailable") === "1" || query.get("boundary") === "1" ? "Delegation Unavailable: Delete Temporary Branch" : "Delete Temporary Branch", context: { input: JSON.stringify(snapshot) },
+    workflowDecision: { ...base.pendingApproval!.workflowDecision!, category: "merged_branch_deletion",
+      resourceSnapshot: snapshot, authority: query.get("missing") === "1" || query.get("owner") === "1" || query.get("unavailable") === "1" || query.get("boundary") === "1" ? "human" : "orchestrator",
+      ...(query.get("owner") === "1" ? { authorityEvaluation: { owner: "human" as const, basis: "custom_policy" as const,
+        reason: "custom_owner" as const, operation: "merged_branch_deletion" as const } }
+        : query.get("unavailable") === "1" ? { authorityEvaluation: { owner: "human" as const, basis: "human_required" as const,
+          reason: "temporary_branch_peer_unsupported" as const, operation: "merged_branch_deletion" as const } }
+        : query.get("boundary") === "1" ? { authorityEvaluation: { owner: "human" as const, basis: "human_required" as const,
+          reason: "outside_boundary" as const, operation: "merged_branch_deletion" as const } } : {}),
+    } } };
+}
+
 function automationCreationSession(): SessionView {
   const base = evidenceSession();
   const snapshot: AutomationCreationSnapshot = { category: "automation_creation", targetDigest: "a".repeat(64), requestedSpecDigest: "b".repeat(64),
@@ -357,10 +399,7 @@ function automationCreationSession(): SessionView {
     snapshot.spec.action = { kind: "prompt_session", sessionId: "example-target-session", request: { text: "", slashCommand: "/inspect-ci" } };
     snapshot.effectiveTargets[0]!.config.permissionMode = "read-only";
   }
-  if (query.get("action") === "workflow") {
-    snapshot.spec.action = { kind: "workflow_run", request: { runnerId: "example-machine", workspaceId: "example-workspace",
-      workflowId: "example-health-workflow", workflowVersion: 3, useWorktree: true, task: "Inspect CI outcomes and report findings." } };
-  }
+
   return { ...base, title: "Automation Creation", pendingApproval: { ...base.pendingApproval!, title: "Create Automation Approval Required",
     context: { input: JSON.stringify(snapshot) }, workflowDecision: { ...base.pendingApproval!.workflowDecision!,
       category: "automation_creation", resourceSnapshot: snapshot, controllingSessionId: base.id, authority: "human" } } };
@@ -378,6 +417,23 @@ function repositoryAdditionSession(): SessionView {
     workflowDecision: { ...base.pendingApproval!.workflowDecision!, category: "campaign_repository_addition",
       resourceKey: "campaign_repository_addition:acme/docs", resourceSnapshot: snapshot, controllingSessionId: base.id, sessionId: base.id,
       authority: "human" } } };
+}
+
+function campaignRecoverySession(): SessionView {
+  const base = evidenceSession();
+  const snapshot: CampaignRecoveryDecisionSnapshot = {
+    category: "campaign_recovery", repository: "example/repository", pullRequest: 42, headSha: "ab".repeat(20),
+    recoveryId: "recovery-fixture", action: "repair_checks", attempts: 4, extraInstructions: 1, after: 41,
+    requesterSessionId: "session-original-requester", worktree: { id: "preserved-worktree",
+      path: "/fixture/worktrees/archived-original-requester/repair-branch", branch: "repair-branch" },
+    restoreRequester: true, binding: "b".repeat(64), requestingThreadId: "assistant-fixture",
+  };
+  return { ...base, title: "Release Campaign", status: "idle", pendingApproval: { ...base.pendingApproval!,
+    title: "Campaign Recovery Approval Required", async: true,
+    options: [{ optionId: "approve", name: "Authorize Recovery", kind: "allow_once" },
+      { optionId: "deny", name: "Deny", kind: "reject_once" }],
+    workflowDecision: { ...base.pendingApproval!.workflowDecision!, category: snapshot.category,
+      resourceSnapshot: snapshot, controllingSessionId: base.id, sessionId: base.id, authority: "human" } } };
 }
 
 /** `scenario=location-switch` (#4138): a regular session's repository mismatch, with `locations=2`
@@ -784,6 +840,14 @@ function toolCallsRequest(): PendingApproval {
 const closuresParam = query.get("closures");
 const gitlabMerge = query.get("forge") === "gitlab";
 const GITLAB_PROJECT = "gitlab.example.com/platform/wollipog";
+// `owner=handoff` makes the `workflow` merge one the Orchestrator handed to its owner, and
+// `owner=rule` one a rule kept with them: either way the owner can return the pull request (#4713).
+const ownerKept = query.get("owner");
+const ownerKeptFields = ownerKept === "handoff"
+  ? { returnableOwnerResource: true as const, ownerHandoff: { bySessionId: "parent", at: Date.now() - 8 * 60_000, reason: "The owner kept this merge." } }
+  : ownerKept === "rule"
+  ? { returnableOwnerResource: true as const, ownerRule: { source: "AGENTS.md", quote: "Ask me before merging." } }
+  : {};
 
 function workflowRequest(): PendingApproval {
   const extension = scenario === "review-extension";
@@ -849,6 +913,7 @@ function workflowRequest(): PendingApproval {
       authority: "human",
       status: "pending",
       createdAt: Date.now() - 3 * 60_000,
+      ...(extension ? {} : ownerKeptFields),
     },
   };
 }
@@ -964,7 +1029,8 @@ function ReadingKeys({ scrollRef }: {
 function Fixture() {
   const [keyboard, updateKeyboard] = useState(keyboardOpen);
   setKeyboard = updateKeyboard;
-  const [session, setSession] = useState(() => scenario === "automation-creation" ? automationCreationSession() : scenario === "location-switch" ? locationSwitchSession() : scenario === "repository-addition" ? repositoryAdditionSession() : scenario === "issue-scope" ? issueScopeSession() : scenario === "follow-up-admission" ? followUpAdmissionSession() : scenario === "follow-up-rebinding" ? followUpAdmissionSession(true) : scenario === "issue-closure-refused" ? issueClosureSession(true) : scenario === "issue-closure" ? issueClosureSession() : scenario === "continuation"
+  const [session, setSession] = useState(() => scenario === "campaign-recovery" ? campaignRecoverySession()
+    : scenario === "temporary-branch" ? temporaryBranchSession() : scenario === "follow-up-batch" ? followUpBatchSession() : scenario === "automation-creation" ? automationCreationSession() : scenario === "location-switch" ? locationSwitchSession() : scenario === "repository-addition" ? repositoryAdditionSession() : scenario === "issue-scope" ? issueScopeSession() : scenario === "follow-up-admission" ? followUpAdmissionSession() : scenario === "follow-up-rebinding" ? followUpAdmissionSession(true) : scenario === "issue-closure-refused" ? issueClosureSession(true) : scenario === "issue-closure" ? issueClosureSession() : scenario === "continuation"
     ? continuationSession()
     : scenario === "held" || scenario === "both"
     ? heldCampaignSession()
@@ -984,6 +1050,12 @@ function Fixture() {
             : scenario === "empty" ? { human: 0, orchestrator: 0 } : { human: 1, orchestrator: 0 },
         } as SessionView["orchestratorCampaign"],
       } as SessionView
+    : scenario === "runner-recovery"
+      ? { ...standaloneApprovalSession(), title: "Orchestrator Recovery", role: "orchestrator", pendingApproval: {
+          requestId: "runner-recovery:fixture", kind: "runner_recovery",
+          title: "Relaunch Orchestrator After Runner Restart",
+          options: [{ optionId: "relaunch", name: "Relaunch Orchestrator", kind: "allow_once" }],
+        } } as SessionView
     : scenario === "standalone" || scenario === "worker"
       ? {
           ...standaloneApprovalSession(),
@@ -995,6 +1067,8 @@ function Fixture() {
       // The transcript's own artifacts, with no request pending.
       : scenario === "artifact-timeline" ? { ...evidenceSession(), status: "running", pendingApproval: null } as SessionView
       : evidenceSession());
+  const sessionRef = useRef(session);
+  sessionRef.current = session;
   const viewedSession = respondAs === "viewer" ? {
     ...session,
     commandPermissions: {
@@ -1084,6 +1158,10 @@ function Fixture() {
       policyId: "deploy-guard", name: "Deploy Guard", effect: "ask", priority: 1, enabled: true, scope: {},
       askTimeout: 600, createdAt: 1, updatedAt: 1,
     }] }),
+    returnOwnerResource: async (sessionId: string, occurrenceId: string) => {
+      submissions.push({ returnOwnerResource: { sessionId, occurrenceId } });
+      return sessionRef.current.pendingApproval!.workflowDecision!;
+    },
     approve: async (sessionId: string, body: { requestId: string; optionId: string | null }) => {
       submissions.push(structuredClone(body));
       if (failNextDecision) {
@@ -1096,8 +1174,9 @@ function Fixture() {
         return session;
       }
       // Only the decided request leaves; the others stay pending in their order.
-      const remaining = removePendingRequest(session.pendingApproval, body.requestId);
-      const updated = { ...session, status: remaining ? "input_required" : "running", pendingApproval: remaining } as SessionView;
+      const remaining = removePendingRequest(sessionRef.current.pendingApproval, body.requestId);
+      const updated = { ...sessionRef.current, status: remaining ? "input_required" : "running", pendingApproval: remaining } as SessionView;
+      sessionRef.current = updated;
       setSession(updated);
       return updated;
     },
@@ -1113,7 +1192,17 @@ function Fixture() {
       return updated;
     },
   } as ApiClient;
-  const standaloneTemplate = scenario === "automation-creation" ? automationCreationSession().pendingApproval! : scenario === "issue-scope" ? issueScopeSession().pendingApproval! : scenario === "follow-up-admission" ? followUpAdmissionSession().pendingApproval! : scenario === "follow-up-rebinding" ? followUpAdmissionSession(true).pendingApproval! : scenario === "issue-closure-refused" ? issueClosureSession(true).pendingApproval! : scenario === "issue-closure" ? issueClosureSession().pendingApproval! : scenario === "standalone" || scenario === "worker"
+  const transcriptMessages = scenario === "follow-up-batch" ? [
+    "Please publish the reviewed follow-up drafts for picoduck/wollipog.",
+    "The merge retry draft is sanitized and ready. Runner contention is a separate recommendation awaiting admission.",
+    "Include both exact payloads in one review.",
+    "The publication will use its approved title, body and labels. The new recommendation will stay within the follow-up approval gate.",
+  ] : scenario === "temporary-branch" ? [
+    "The retirement checks are complete. Remove the temporary verification branch through its typed deletion approval.",
+    query.get("missing") === "1" ? "The branch has no matching trusted creation receipt, so deletion remains the owner's decision."
+      : "The server recorded this member's branch creation at the default-contained tip. Its receipt is attached to the approval.",
+  ] : Array.from({ length: scenario === "artifact-timeline" ? 0 : 24 }, (_, index) => `Transcript message ${index + 1}`);
+  const standaloneTemplate = scenario === "temporary-branch" ? temporaryBranchSession().pendingApproval! : scenario === "automation-creation" ? automationCreationSession().pendingApproval! : scenario === "issue-scope" ? issueScopeSession().pendingApproval! : scenario === "follow-up-admission" ? followUpAdmissionSession().pendingApproval! : scenario === "follow-up-rebinding" ? followUpAdmissionSession(true).pendingApproval! : scenario === "issue-closure-refused" ? issueClosureSession(true).pendingApproval! : scenario === "issue-closure" ? issueClosureSession().pendingApproval! : scenario === "standalone" || scenario === "worker"
     ? standaloneApprovalSession().pendingApproval!
     // Only a provider's permission has a transcript row; a policy ask or a pause is the control plane's.
     : DOCK_SCENARIOS[scenario]?.requests().find((request) => request.kind === "permission") ?? null;
@@ -1186,7 +1275,8 @@ function Fixture() {
   return (
     <ApiProvider client={client}>
       <ReadingKeys scrollRef={scrollRef} />
-      <main className="app" style={{ display: "block", height: "100dvh" }}>
+      <main className="app" style={{ display: "block", height: scenario === "temporary-branch" && window.innerWidth <= 760
+        ? "calc(100dvh - var(--bottom-bar-h))" : "100dvh" }}>
         {/* The app's main column, the `app` size container the compact tier answers to (§2.10). */}
         <div className="main" style={{ height: "100%" }}>
         <section className="session-detail expanded" style={{ height: "100%" }}>
@@ -1260,10 +1350,10 @@ function Fixture() {
                         event.preventDefault();
                         event.stopPropagation();
                       } : undefined}>
-                      {Array.from({ length: scenario === "artifact-timeline" ? 0 : 24 }, (_, index) => (
+                      {transcriptMessages.map((text, index) => (
                         <div className={`tl-row ${index % 2 ? "agent" : "user"}`} key={index}>
                           <div className={index % 2 ? "tl-agent-msg" : "tl-bubble"}>
-                            Transcript message {index + 1}
+                            {text}
                           </div>
                         </div>
                       ))}
@@ -1318,6 +1408,8 @@ function Fixture() {
         </section>
         </div>
       </main>
+      {scenario === "temporary-branch" && window.innerWidth <= 760 &&
+        <Rail view={{ name: "session", id: session.id }} blockedCount={1} onNavigate={() => {}} />}
     </ApiProvider>
   );
 }

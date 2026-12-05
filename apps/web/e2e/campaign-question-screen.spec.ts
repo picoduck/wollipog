@@ -1,12 +1,83 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page, type Locator } from "@playwright/test";
+
+async function wheelToCard(page: Page, card: Locator) {
+  const geometry = () => card.evaluate((element) => {
+    let scroller = element.parentElement;
+    while (scroller && !(scroller.scrollHeight > scroller.clientHeight && /auto|scroll/.test(getComputedStyle(scroller).overflowY))) scroller = scroller.parentElement;
+    const area = scroller!.getBoundingClientRect();
+    const x = element.getBoundingClientRect().left + 2;
+    const covers = (candidate: Element | null) => {
+      for (let at = candidate; at && at !== scroller; at = at.parentElement) if (/sticky|fixed/.test(getComputedStyle(at).position)) return true;
+      return !candidate || !scroller!.contains(candidate);
+    };
+    let visibleTop = Math.max(area.top, 0);
+    while (visibleTop < area.bottom && covers(document.elementFromPoint(x, visibleTop))) visibleTop++;
+    return { gap: element.getBoundingClientRect().top - visibleTop - 12,
+      x: area.left + area.width / 2, y: Math.min(area.bottom - 20, innerHeight - 100) };
+  });
+  for (let step = 0; step < 8; step++) {
+    const { gap, x, y } = await geometry();
+    if (Math.abs(gap) < 3) break;
+    await page.mouse.move(x, y);
+    await page.mouse.wheel(0, gap);
+    await page.waitForTimeout(100);
+  }
+  await page.evaluate(() => { if (document.activeElement instanceof HTMLElement) document.activeElement.blur(); });
+  await expect.poll(() => page.locator("aside.rpanel").evaluate((el) => el.scrollTop)).toBe(0);
+}
+
+for (const [device, viewport] of [["desktop", { width: 1440, height: 1000 }], ["phone", { width: 390, height: 844 }]] as const) {
+  test(`a typed model ask waits for owner classification (${device})`, async ({ page }, testInfo) => {
+    await page.setViewportSize(viewport);
+    await page.goto("/campaign-status-e2e.html?scenario=campaign&screen=ask");
+    await page.getByRole("button", { name: "Expand All", exact: true }).click();
+    if (device === "phone") await expect(page.getByRole("navigation", { name: "Primary Navigation" })).toBeInViewport();
+    const waiting = page.locator(".campaign-status section", { has: page.getByRole("heading", { name: "Waiting for You" }) });
+    await expect(waiting).toContainText("#4542 Migrate Provider Account Configuration");
+    await expect(waiting).toContainText("Held for the owner's classification by the model credential screen.");
+    await wheelToCard(page, waiting);
+    await page.screenshot({ path: testInfo.outputPath(`typed-ask-work-item-${device}.png`) });
+    const section = page.getByRole("region", { name: "Decision Model Checks" });
+    await expect(section).toContainText("Waiting for you to classify it.");
+    await expect(section).toContainText("The configuration migration design could involve provider sign-in");
+    await expect(section).toContainText("The model screen returned “ask”; no deterministic credential rule matched.");
+    await expect(section.locator("button:not([aria-expanded])")).toHaveText(["Decline", "Let the Orchestrator Answer", "Open Session"]);
+    await wheelToCard(page, section);
+    await page.screenshot({ path: testInfo.outputPath(`typed-ask-${device}.png`) });
+    await section.getByRole("button", { name: "Let the Orchestrator Answer", exact: true }).click();
+    await expect(section).toContainText("You let the Orchestrator answer it.");
+    await expect(section.locator("button:not([aria-expanded])")).toHaveText(["Open Session"]);
+    await wheelToCard(page, section);
+    await page.screenshot({ path: testInfo.outputPath(`typed-ask-${device}-after.png`) });
+    await section.getByRole("button", { name: "Open Session", exact: true }).click();
+    await expect.poll(() => page.evaluate(() => window.__WOLLIPOG_CAMPAIGN_STATUS_E2E__.openedSession())).toBe("s_child");
+  });
+}
 
 /** Campaign Status's Decision Model Checks (#4104): each Decision Model verdict beside the request it
  * affected, and the owner's classification of one the model could not screen. */
+
+test("a dismissed handoff remains in the Decision Model audit without classification actions", async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  for (const dismissed of [false, true]) {
+    await page.goto(`/campaign-status-e2e.html?scenario=campaign&screen=handoff${dismissed ? "&dismissed=1" : ""}`);
+    await page.getByRole("button", { name: "Expand All", exact: true }).click();
+    const section = page.getByRole("region", { name: "Decision Model Checks" });
+    const check = section.locator("li.campaign-screen-item");
+    await expect(check).toHaveCount(1);
+    await expect(check).toContainText(dismissed ? "No classification is pending for this request." : "Waiting for you to classify it.");
+    await expect(check.getByRole("button", { name: "Let Me Answer", exact: true })).toHaveCount(dismissed ? 0 : 1);
+    await expect(check).toContainText("Harness Unavailable");
+    await check.scrollIntoViewIfNeeded();
+    await page.screenshot({ path: testInfo.outputPath(`handoff-audit-${dismissed ? "after" : "before"}.png`) });
+  }
+});
 
 for (const [label, viewport] of [["1440", { width: 1440, height: 900 }], ["390", { width: 390, height: 844 }]] as const) {
   test(`the owner classifies a question the Decision Model could not screen (${label}px)`, async ({ page }, testInfo) => {
     await page.setViewportSize(viewport);
     await page.goto("/campaign-status-e2e.html?scenario=campaign&screen=1&owner=1");
+    await page.getByRole("button", { name: "Expand All", exact: true }).click();
     const section = page.getByRole("region", { name: "Decision Model Checks" });
     await expect(section).toBeVisible();
     const items = section.locator("li");
@@ -53,6 +124,7 @@ for (const [label, viewport] of [["1440", { width: 1440, height: 900 }], ["390",
   test(`follow-up relatedness and closure-reason checks read beside their request (${label}px)`, async ({ page }, testInfo) => {
     await page.setViewportSize(viewport);
     await page.goto("/campaign-status-e2e.html?scenario=campaign&checks=1");
+    await page.getByRole("button", { name: "Expand All", exact: true }).click();
     const section = page.getByRole("region", { name: "Decision Model Checks" });
     const items = section.locator("li");
     await expect(items).toHaveCount(4);
@@ -79,6 +151,7 @@ for (const [label, viewport] of [["1440", { width: 1440, height: 1500 }], ["390"
   test(`each selection proposal reads with its outcome, issues, rationale and reason (${label}px)`, async ({ page }, testInfo) => {
     await page.setViewportSize(viewport);
     await page.goto("/campaign-status-e2e.html?scenario=campaign&selection=1");
+    await page.getByRole("button", { name: "Expand All", exact: true }).click();
     const section = page.getByRole("region", { name: "Decision Model Checks" });
     const items = section.locator("li");
     await expect(items).toHaveCount(3);
@@ -112,6 +185,7 @@ for (const [label, viewport] of [["1440", { width: 1440, height: 1900 }], ["390"
   test(`a typed check's answers read as a checklist beside its verdict (${label}px)`, async ({ page }, testInfo) => {
     await page.setViewportSize(viewport);
     await page.goto("/campaign-status-e2e.html?scenario=campaign&selection=1&typed=1");
+    await page.getByRole("button", { name: "Expand All", exact: true }).click();
     const section = page.getByRole("region", { name: "Decision Model Checks" });
     const items = section.locator(".campaign-screen-item");
     await expect(items).toHaveCount(3);
@@ -144,11 +218,13 @@ for (const [label, viewport] of [["1440", { width: 1440, height: 1500 }], ["390"
     for (const [scenario, count] of [["screen=1&owner=1", 4], ["checks=1", 4]] as const) {
       const name = scenario.startsWith("screen") ? "credential-screen" : "follow-up-closure";
       await page.goto(`/campaign-status-e2e.html?scenario=campaign&${scenario}`);
+      await page.getByRole("button", { name: "Expand All", exact: true }).click();
       await expect(items).toHaveCount(count);
       await expect(section.getByRole("list", { name: "Answers" })).toHaveCount(0);
       await section.scrollIntoViewIfNeeded();
       await page.screenshot({ path: testInfo.outputPath(`typed-${name}-${label}-before.png`) });
       await page.goto(`/campaign-status-e2e.html?scenario=campaign&${scenario}&typed=1`);
+      await page.getByRole("button", { name: "Expand All", exact: true }).click();
       await expect(items).toHaveCount(count);
       if (name === "credential-screen") {
         await expect(answers(0)).toHaveText([
@@ -188,6 +264,7 @@ for (const [label, viewport] of [["1440", { width: 1440, height: 900 }], ["390",
   test(`a Custom campaign's epic seed reads beside the other checks (${label}px)`, async ({ page }, testInfo) => {
     await page.setViewportSize(viewport);
     await page.goto("/campaign-status-e2e.html?scenario=campaign&checks=1&seed=1");
+    await page.getByRole("button", { name: "Expand All", exact: true }).click();
     const section = page.getByRole("region", { name: "Decision Model Checks" });
     const items = section.locator("li");
     await expect(items).toHaveCount(6);
@@ -213,8 +290,9 @@ for (const [label, viewport] of [["1440", { width: 1440, height: 900 }], ["390",
 
 test("Campaign Status lists each check once: the Decision Model section keeps only calls without a section of their own (#4265)", async ({ page }) => {
   await page.goto("/campaign-status-e2e.html?scenario=campaign&checks=1&seed=1&decisions=1");
+  await page.getByRole("button", { name: "Expand All", exact: true }).click();
   await expect(page.getByRole("region", { name: "Decision Model Checks" }).locator("li")).toHaveCount(6);
-  const decisions = page.locator("section.campaign-status-handoffs").filter({ has: page.getByRole("heading", { name: "Decision Model", exact: true }) });
+  const decisions = page.locator("section.campaign-status-handoffs").filter({ has: page.getByRole("heading", { name: "Decisions", exact: true }) });
   // Only the three calls the fixture adds for this section; no follow-up, closure or epic-seed check a second time.
   await expect(decisions.locator(".campaign-decision-item")).toHaveCount(3);
   await expect(decisions).not.toContainText("It removes a temp file the crash fix exposed.");
@@ -223,6 +301,7 @@ test("Campaign Status lists each check once: the Decision Model section keeps on
 
 test("Campaign Status shows no Decision Model Checks before the Decision Model screens anything", async ({ page }) => {
   await page.goto("/campaign-status-e2e.html?scenario=campaign");
+  await page.getByRole("button", { name: "Expand All", exact: true }).click();
   await expect(page.locator(".campaign-status-summary")).toBeVisible();
   await expect(page.getByRole("heading", { name: "Decision Model Checks" })).toHaveCount(0);
 });

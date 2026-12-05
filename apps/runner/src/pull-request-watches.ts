@@ -5,6 +5,7 @@
 
 import {
   PULL_REQUEST_WATCH_REASON_LIMIT,
+  PULL_REQUEST_WATCH_STALL_MS,
   PULL_REQUEST_WATCH_SUMMARY_LIMIT_BYTES,
   type PullRequestWatchOutcome,
   type PullRequestWatchStartCommand,
@@ -12,16 +13,11 @@ import {
 } from "@wollipog/protocol";
 import type { GhRunner } from "./campaign-forge-status.js";
 import {
-  cancellableSleep,
   PULL_REQUEST_WAIT_MAX_TIMEOUT_MS,
   waitForPullRequest,
   type PullRequestWaitSummary,
 } from "./pull-request-wait.js";
 
-/** Consecutive unreadable waits before a watch is reported lost rather than retried. */
-export const PULL_REQUEST_WATCH_MAX_FAILURES = 6;
-/** Pause after an unreadable wait; with the limit above, about half an hour of retrying. */
-export const PULL_REQUEST_WATCH_RETRY_MS = 5 * 60_000;
 /** Reported outcomes kept to answer a control plane that resends a start it missed the end of. */
 const MAX_REPORTED = 500;
 
@@ -30,7 +26,6 @@ export interface PullRequestWatcherDeps {
   send: (update: PullRequestWatchUpdate) => void;
   now?: () => number;
   sleep?: (milliseconds: number) => Promise<void>;
-  log?: (message: string) => void;
   /** Each wait's timeout; tests shorten it. */
   waitTimeoutMs?: number;
   /** The wait itself; tests replace it. */
@@ -42,12 +37,22 @@ function clip(value: string, max: number): string {
 }
 
 /** The bounded wait summary, serialized within the protocol's limit. A summary over it (only
- * possible with unusually long names) keeps the outcome, head, queue and merge facts. */
+ * possible with unusually long names) keeps the outcome, head, queue and merge facts, prioritizing
+ * compact group diagnostics over branch details so a stall signal still names the failed and
+ * unstarted required jobs (#4543). Forge summaries already cap these lists at 30 and 20. */
 export function serializedWatchSummary(summary: PullRequestWaitSummary): string {
   const full = JSON.stringify(summary);
   if (Buffer.byteLength(full) <= PULL_REQUEST_WATCH_SUMMARY_LIMIT_BYTES) return full;
   const { checks: _checks, requiredCheckNames: _names, mergeQueue, ...rest } = summary;
-  return JSON.stringify({ ...rest, mergeQueue: mergeQueue ? { ...mergeQueue, checks: null } : null, truncated: true });
+  const group = mergeQueue?.checks;
+  const checks = group ? {
+    sha: group.sha,
+    required: group.required.slice(0, 30).map(check => ({ ...check, name: clip(check.name, 60) })),
+    failedJobs: group.failedJobs.slice(0, 20).map(job => ({ name: clip(job.name, 60), required: job.required,
+      conclusion: clip(job.conclusion, 20) })),
+    truncated: true,
+  } : null;
+  return JSON.stringify({ ...rest, mergeQueue: mergeQueue ? { ...mergeQueue, checks } : null, truncated: true });
 }
 
 export class PullRequestWatcher {
@@ -95,7 +100,20 @@ export class PullRequestWatcher {
   }
 
   private async watch(command: PullRequestWatchStartCommand, signal: AbortSignal): Promise<void> {
-    let failures = 0;
+    let priorTransientErrors = 0;
+    const now = this.deps.now ?? Date.now;
+    let group: string | null | undefined = command.progress?.groupSha;
+    let groupSince = command.progress?.groupSince ?? command.watchedSince ?? now();
+    const progress = (summary: PullRequestWaitSummary) => {
+      const next = summary.mergeQueue?.checks?.sha ?? null;
+      if (group !== undefined && next !== group) groupSince = now();
+      group = next;
+      const queue = summary.mergeQueue;
+      this.deps.send({ type: "pull_request_watch_update", watchId: command.watchId, state: "progress",
+        progress: { groupSha: next, groupSince, stalled: !!queue &&
+          (!!queue.checks?.failedJobs.length || now() - groupSince >= PULL_REQUEST_WATCH_STALL_MS),
+          summary: serializedWatchSummary({ ...summary, transientErrorCount: priorTransientErrors + summary.transientErrorCount }) } });
+    };
     while (!signal.aborted) {
       const result = await (this.deps.wait ?? waitForPullRequest)({
         repository: command.repository,
@@ -105,29 +123,36 @@ export class PullRequestWatcher {
       }, {
         gh: this.deps.gh,
         signal,
+        onSnapshot: progress,
         ...(this.deps.now ? { now: this.deps.now } : {}),
         ...(this.deps.sleep ? { sleep: this.deps.sleep } : {}),
       });
       if (signal.aborted) return;
       if (result.ok) {
-        failures = 0;
-        if (result.summary.outcome === "timeout") continue;
+        if (result.summary.outcome === "timeout") {
+          // Only onSnapshot reports observations. Replaying the last summary would renew the lease.
+          priorTransientErrors += result.summary.transientErrorCount;
+          continue;
+        }
         this.report({
           type: "pull_request_watch_update",
           watchId: command.watchId,
           state: "fired",
           outcome: result.summary.outcome as PullRequestWatchOutcome,
-          summary: serializedWatchSummary(result.summary),
+          summary: serializedWatchSummary({
+            ...result.summary, transientErrorCount: priorTransientErrors + result.summary.transientErrorCount,
+          }),
         });
         return;
       }
-      if (++failures >= PULL_REQUEST_WATCH_MAX_FAILURES) {
-        this.report({ type: "pull_request_watch_update", watchId: command.watchId, state: "lost",
-          reason: clip(`GitHub could not be read: ${result.error}`, PULL_REQUEST_WATCH_REASON_LIMIT) });
-        return;
+      priorTransientErrors += result.transientErrorCount ?? 0;
+      if (result.timeout) {
+        continue;
       }
-      this.deps.log?.(`pull request watch ${command.watchId}: ${result.error}; retrying`);
-      if (!await cancellableSleep({ ...(this.deps.sleep ? { sleep: this.deps.sleep } : {}), signal }, PULL_REQUEST_WATCH_RETRY_MS)) return;
+      const count = priorTransientErrors ? ` after ${priorTransientErrors} transient forge errors` : "";
+      this.report({ type: "pull_request_watch_update", watchId: command.watchId, state: "lost",
+        reason: clip(`GitHub could not be read${count}: ${result.error}`, PULL_REQUEST_WATCH_REASON_LIMIT) });
+      return;
     }
   }
 }

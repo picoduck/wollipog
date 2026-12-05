@@ -9,7 +9,7 @@ import {
   type OrchestratorSettingsView,
   type DelegatableWorkflowDecisionCategory,
 } from "@wollipog/protocol";
-import { agentHarnessMachinesDescription, agentHarnessOptionLabel, modelDriftText, pinnedModelChoices } from "../agent-presentation.js";
+import { agentHarnessMachinesDescription, agentHarnessOptionLabel, modelDriftText, modelOptionLabel, pinnedModelChoices } from "../agent-presentation.js";
 import { ApiError } from "../api.js";
 import { useApi } from "../api-context.js";
 import {
@@ -34,6 +34,7 @@ import {
 import { useOptionalNavigate } from "../store.js";
 import { DELEGATED_UI_EVIDENCE_RETENTION_DISCLOSURE } from "../ui-evidence-disclosure.js";
 import { useFeedback } from "./FeedbackProvider.js";
+import { AgentIcon } from "./AgentIcon.js";
 import { ChevronRightIcon, LockIcon } from "./Icons.js";
 import { Notice } from "./Notice.js";
 import { SkeletonRows } from "./QuestionPoliciesPanel.js";
@@ -266,7 +267,7 @@ export function OrchestratorSettingsPanel({ discoveryRevision }: { discoveryRevi
     : undefined;
   const candidateHarnesses = selectedHarness ? (selectedHarnessCapability ? [selectedHarnessCapability] : []) : harnesses;
   const harnessOptions = useMemo(() => {
-    const options = [{
+    const options: Array<{ value: string; label: string; description: string; swatch?: React.ReactNode }> = [{
       value: AUTO,
       label: "Automatic",
       description: harnessPolicySupported
@@ -277,6 +278,7 @@ export function OrchestratorSettingsPanel({ discoveryRevision }: { discoveryRevi
       options.push({
         value: agentHarnessIdentityKey(harness),
         label: harness.installations > 0 ? agentHarnessOptionLabel(harness) : `${agentHarnessOptionLabel(harness)} (Unavailable)`,
+        swatch: <AgentIcon driver={harness.driver} agentName={harness.name} size={14} />,
         description: harness.installations > 0
           ? agentHarnessMachinesDescription(harness)
           : "No current installation advertises this saved Agent Harness. Connect it or choose Automatic.",
@@ -290,7 +292,7 @@ export function OrchestratorSettingsPanel({ discoveryRevision }: { discoveryRevi
     : view?.capabilities.models ?? [];
   const modelRetired = !!selectedModel && !advertisedModels.some((model) => model.id === selectedModel);
   const modelOptions = useMemo(() => {
-    const options = [{ value: AUTO, label: "Automatic", description: "Choose from live child capabilities at creation time." }];
+    const options: Array<{ value: string; label: string; description: string; disabled?: boolean }> = [{ value: AUTO, label: "Automatic", description: "Choose from live child capabilities at creation time." }];
     const models = new Map<string, { names: Set<string>; displayName: string }>();
     for (const harness of selectedHarness ? candidateHarnesses : []) {
       for (const model of harness.models) {
@@ -304,10 +306,11 @@ export function OrchestratorSettingsPanel({ discoveryRevision }: { discoveryRevi
         models.set(model.id, { names: new Set<string>(), displayName: model.displayName ?? model.id });
       }
     }
+    const choices = [...models].map(([id, model]) => ({ id, displayName: model.displayName }));
     for (const [modelId, model] of models) {
       options.push({
         value: modelId,
-        label: model.displayName,
+        label: modelOptionLabel({ id: modelId, displayName: model.displayName }, choices),
         description: selectedHarness
           ? `Use ${model.displayName} through the selected Child Harness.`
           : `Resolve ${model.displayName} through a compatible harness: ${[...model.names].sort().join(", ")}.`,
@@ -322,6 +325,7 @@ export function OrchestratorSettingsPanel({ discoveryRevision }: { discoveryRevi
         label: advertised && !selectedHarness
           ? `${advertised.displayName ?? advertised.id} (Legacy Automatic Harness)`
           : `${selected} (Unavailable)`,
+        disabled: !advertised,
         description: advertised && !selectedHarness
           ? "This legacy fixed model retains automatic harness resolution. Choose a fixed Child Harness before selecting a different model."
           : selectedHarness
@@ -587,6 +591,7 @@ export function OrchestratorSettingsPanel({ discoveryRevision }: { discoveryRevi
       />
       <SelectRow
         title="Child Model"
+        modelPicker={{ mode: "launch", driver: selectedHarness?.driver }}
         description="Automatic lets each child's agent choose."
         options={modelOptions}
         value={draft.behavior.childModel ?? AUTO}

@@ -1,17 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { DEFAULT_ORCHESTRATOR_DEFAULTS, HUMAN_ONLY_PARENT_CONTROL_POLICY, PROTOCOL_VERSION, pendingRequests,
-  type ControlPlaneToRunner, type RunnerMetadata, type WorkflowDecisionView } from "@wollipog/protocol";
+import { DEFAULT_ORCHESTRATOR_DEFAULTS, HUMAN_ONLY_PARENT_CONTROL_POLICY, PROTOCOL_VERSION, pendingRequests, ownerResourceLabel, ownerResourceKeepReason,
+  type ControlPlaneToRunner, type RunnerMetadata, type SessionSnapshot, type WorkflowDecisionView } from "@wollipog/protocol";
 import { ControlPlaneDb } from "./db.js";
 import { Hub } from "./hub.js";
 import type { HumanPrincipal } from "./identity.js";
 import { resolveOrchestratorCampaignPolicy } from "./orchestrator-settings.js";
-import { SessionsService } from "./sessions.js";
+import { CAMPAIGN_CONTINUATION_COALESCE_MS, SessionsService } from "./sessions.js";
 import { fakeScreenRuntime } from "./credential-screen-test-fixture.js";
 
 /** Owner decisions (#4064): a Full Control root hands a decision its owner kept to that owner as a
  * typed request only a person can answer, without parking the root. */
-function harness(options: { full?: boolean; runnerProtocol?: number } = {}) {
+function harness(options: { full?: boolean; runnerProtocol?: number; child?: boolean } = {}) {
   const db = ControlPlaneDb.open(":memory:");
   const identity = db.localIdentityContext();
   const principal: HumanPrincipal = { ...identity, kind: "human", actorId: identity.userId };
@@ -22,7 +22,7 @@ function harness(options: { full?: boolean; runnerProtocol?: number } = {}) {
   const policy = resolveOrchestratorCampaignPolicy(DEFAULT_ORCHESTRATOR_DEFAULTS, "system_default");
   policy.issueScope = { repository: "team/repo", issueNumbers: [100], revision: 1, authorizedByUserId: principal.userId, authorizedAt: 1 };
   policy.issueNumbers = [100];
-  for (const id of ["root", "child"]) {
+  for (const id of options.child === false ? ["root"] : ["root", "child"]) {
     db.createSession({ id, runnerId: "r", workspaceId: "w", agentId: "claude", title: id, useWorktree: false, driver: "claude-code", now: 1, config: {},
       ...(id === "root" ? { role: "orchestrator", orchestratorPolicy: policy, parentControlPolicy: { decisions: { ...HUMAN_ONLY_PARENT_CONTROL_POLICY } } }
         : { parentSessionId: "root" }) });
@@ -61,7 +61,7 @@ function harness(options: { full?: boolean; runnerProtocol?: number } = {}) {
     ...(db.raw().prepare("SELECT payload_json FROM session_prompt_commands WHERE session_id=?").all(sessionId) as Array<{ payload_json: string }>)
       .map((row) => (JSON.parse(row.payload_json) as { text: string }).text),
   ];
-  return { db, svc, principal, owner, ask, merge, rootResolve, prompts, asking };
+  return { db, svc, principal, owner, ask, merge, rootResolve, prompts, asking, toRunner };
 }
 
 test("a Full Control root asks its owner a typed decision that only the owner can answer (#4064)", async () => {
@@ -141,6 +141,96 @@ test("an owner decision does not park the root or hold other campaign work (#406
   } finally { h.db.close(); }
 });
 
+test("an owner return releases future requests, preserves pending authority, and permits re-keep (#4539)", async () => {
+  const h = harness();
+  try {
+    const first = h.merge("return-first").data!;
+    const other = h.svc.createWorkflowDecision("child", { requestId: "other-pr", resourceKey: "other-pr",
+      resourceSnapshot: { ...first.resourceSnapshot, category: "pr_merge", repository: "team/repo", pullRequest: 8 } as
+        Extract<WorkflowDecisionView["resourceSnapshot"], { category: "pr_merge" }> }).data!;
+    assert.ok(h.svc.handWorkflowDecisionToOwner("root", other.occurrenceId, { reason: "Other merge", sessionId: "child" }).ok);
+    assert.ok(h.svc.handWorkflowDecisionToOwner("root", first.occurrenceId, { reason: "Owner kept merge", sessionId: "child" }).ok);
+    const inherited = h.merge("return-inherited", "inherited-key").data!;
+    assert.equal(inherited.authority, "human");
+    assert.equal(inherited.ownerHandoff, undefined);
+    assert.equal(inherited.ownerRule, undefined);
+    assert.equal(h.svc.returnOwnerResource("child", first.occurrenceId, { kind: "agent", id: "root" }).status, 403);
+    assert.equal(h.svc.returnOwnerResource("child", first.occurrenceId, { kind: "human", id: "stranger" }).status, 403);
+    assert.ok(h.svc.returnOwnerResource("child", first.occurrenceId, h.owner).ok);
+    assert.equal(h.db.campaignProjection("root")!.ownerDecisions!.items.find((d) => d.occurrenceId === first.occurrenceId)!.returnableOwnerResource, undefined);
+    assert.equal(pendingRequests(h.db.getSession("child")!.pendingApproval).find((r) => r.occurrenceId === first.occurrenceId)!.workflowDecision!.returnableOwnerResource, undefined);
+    assert.ok(h.svc.approve("child", inherited.occurrenceId, "approve", h.owner).ok, "inherited pending request remains answerable by the owner");
+    const record = h.db.campaignProjection("root")!.ownerReturns![0]!;
+    assert.equal(record.byUserId, h.owner.id);
+    assert.equal(record.summary, "PR #7 in team/repo");
+    const row = h.db.campaignProjection("root")!.ownerDecisions!.items.find((item) => item.occurrenceId === first.occurrenceId)!;
+    const inbox = pendingRequests(h.db.getSession("child")!.pendingApproval).find((request) => request.occurrenceId === first.occurrenceId)!.workflowDecision!;
+    assert.equal(row.resourceLabel, record.summary);
+    assert.equal(ownerResourceLabel(inbox.resourceSnapshot), record.summary);
+    assert.equal(ownerResourceKeepReason(inbox), ownerResourceKeepReason(row));
+    assert.equal(ownerResourceKeepReason(inbox), "The Orchestrator handed this resource to you.");
+    assert.ok(record.at > 0);
+    assert.equal(h.db.workflowDecisionByOccurrence(first.occurrenceId)!.authority, "human");
+    assert.equal(h.rootResolve("child", h.db.workflowDecisionByOccurrence(first.occurrenceId)!).ok, false);
+    assert.equal(h.db.workflowDecisionByOccurrence(other.occurrenceId)!.authority, "human");
+    assert.equal(h.svc.returnOwnerResource("unrelated-session", first.occurrenceId, h.owner).status, 404);
+    const next = h.merge("return-next", "new-key").data!;
+    assert.equal(next.authority, "orchestrator");
+    assert.ok(h.svc.handWorkflowDecisionToOwner("root", next.occurrenceId, { reason: "Keep again", sessionId: "child" }).ok);
+    assert.equal(h.merge("return-rekept", "third-key").data!.authority, "human");
+    // An old return retried after a later keep cannot release that keep.
+    assert.equal(h.svc.returnOwnerResource("child", first.occurrenceId, h.owner).status, 409);
+    assert.equal(h.merge("return-retry", "fourth-key").data!.authority, "human");
+    assert.ok(h.svc.returnOwnerResource("child", next.occurrenceId, h.owner).ok);
+    const ruled = h.svc.createWorkflowDecision("child", { requestId: "rule-rekeep", resourceKey: "rule-rekeep",
+      ownerRule: { source: "AGENTS.md", quote: "Keep this merge approval" }, resourceSnapshot: first.resourceSnapshot });
+    assert.equal(ruled.data!.authority, "human", "a new ownerRule keeps the resource again");
+    assert.equal(h.merge("after-rule-rekeep", "fifth-key").data!.authority, "human");
+    assert.equal(h.db.campaignOwnerReturns("root").length, 2);
+    const own = (await h.ask()).data!;
+    assert.equal(h.svc.returnOwnerResource("root", own.occurrenceId, h.owner).status, 409);
+  } finally { h.db.close(); }
+});
+
+test("a keep released through another occurrence cannot return a later keep (#4539 review)", () => {
+  const h = harness();
+  try {
+    const first = h.merge("stale-first").data!;
+    assert.ok(h.svc.handWorkflowDecisionToOwner("root", first.occurrenceId,
+      { reason: "Keep first", sessionId: "child" }).ok);
+    const inherited = h.merge("stale-inherited", "inherited-key").data!;
+    assert.ok(h.svc.returnOwnerResource("child", inherited.occurrenceId, h.owner).ok);
+    const next = h.merge("stale-next", "next-key").data!;
+    assert.equal(next.authority, "orchestrator");
+    assert.ok(h.svc.handWorkflowDecisionToOwner("root", next.occurrenceId,
+      { reason: "Keep next", sessionId: "child" }).ok);
+    assert.equal(h.svc.returnOwnerResource("child", first.occurrenceId, h.owner).status, 409);
+    assert.equal(h.merge("after-stale-return", "after-key").data!.authority, "human");
+  } finally { h.db.close(); }
+});
+
+test("owner returns never delegate an undelegated category (#4539)", async () => {
+  const h = harness({ full: false });
+  try {
+    // Keep under Full Control first, then remove pr_merge from its current boundary.
+    assert.ok(h.svc.setCampaignControl("root", { mode: "full_control", objective: "Implement #100",
+      operations: ["implementation_question", "question", "tool_approval", "policy_ask"], delegatablePolicyIds: [] }, 1, h.principal).ok);
+    const headSha = "b".repeat(40);
+    const create = (id: string, keep: boolean) => h.svc.createWorkflowDecision("child", {
+      requestId: id, resourceKey: id,
+      ...(keep ? { ownerRule: { source: "AGENTS.md", quote: "Keep merge approval" } } : {}),
+      resourceSnapshot: { category: "pr_merge", repository: "team/repo", pullRequest: 7, headSha,
+        reviewResult: "merge", requiredChecks: { headSha, status: "passed", checkedAt: 10,
+          checks: [{ name: "Typecheck, Test & Sidecar Bundle", state: "passed" }] } } });
+    const result = create("undelegated-keep", true);
+    assert.ok(result.ok && result.data, result.error ?? "owner-kept request created");
+    const kept = result.data;
+    assert.equal(kept.authority, "human");
+    assert.ok(h.svc.returnOwnerResource("child", kept.occurrenceId, h.owner).ok);
+    assert.equal(create("undelegated-return", false).data!.authority, "human");
+  } finally { h.db.close(); }
+});
+
 test("handing an Orchestrator-owned occurrence to the owner is one way (#4064)", async () => {
   const h = harness();
   try {
@@ -205,10 +295,16 @@ test("a root's own handed decision stops holding the root (#4064)", async () => 
   } finally { h.db.close(); }
 });
 
-test("owner decisions exist only for a Full Control root on a current runner (#4064)", async () => {
+test("owner decisions enforce role, mode, runner protocol, and credential boundaries (#4064, #4894)", async () => {
+  const customOld = harness({ full: false, runnerProtocol: 411 });
+  try {
+    assert.equal((await customOld.ask()).status, 409, "a Custom root on an older runner is refused");
+  } finally { customOld.db.close(); }
   const custom = harness({ full: false });
   try {
-    assert.equal((await custom.ask()).status, 409, "a Custom campaign is unchanged");
+    const asked = await custom.ask();
+    assert.equal(asked.status, 201, "a Custom root on a current runner can ask its owner (#4894)");
+    assert.equal(asked.data?.authority, "human");
     const merge = custom.merge("merge-7");
     assert.ok(merge.ok && merge.data);
     assert.equal(custom.svc.handWorkflowDecisionToOwner("root", merge.data.occurrenceId, { reason: "x", sessionId: "child" }).status, 409);
@@ -294,5 +390,75 @@ test("a root resolving its own blocking decision leaves the pause while an owner
     assert.ok(h.svc.resolveWorkflowDecision("root", "root", own.data.occurrenceId, { outcome: "approve", selectedOptionId: "split" },
       "orchestrator", { kind: "agent", id: "root" }, () => true).ok);
     assert.notEqual(h.db.getSession("root")!.status, "input_required");
+  } finally { h.db.close(); }
+});
+
+for (const kind of ["approval", "question"] as const) test(`pending root owner ${kind} delivers child continuations (#4536)`, async () => {
+  const h = harness();
+  try {
+    const asked = await h.svc.createOwnerDecision("root", { requestId: "owner", resourceKey: "owner", kind,
+      question: "Which design?", options: [{ optionId: "a", label: "A" }, { optionId: "b", label: "B" }] });
+    assert.ok(asked.ok && asked.data, asked.error ?? "owner request created");
+    const at = Date.now();
+    h.svc.onSessionStatus("root", "idle");
+    const snapshot = (id: string): SessionSnapshot => ({ id, workspaceId: "w", agentId: "claude", title: id,
+      driver: "claude-code", status: "idle", config: {}, costUsd: 0, tokensIn: 0, tokensOut: 0,
+      useWorktree: false, worktreePath: null, preview: null, pendingApproval: null, seq: 0,
+      historyEpoch: 0, createdAt: 1, updatedAt: Date.now() });
+    for (const update of [
+      () => h.db.updateSessionFromSnapshot("root", snapshot("root"), Date.now()),
+      () => h.svc.applySessionRuntimeUpdate("r", snapshot("root")),
+      () => h.svc.hydrateRunnerSessions("r", [snapshot("root"), snapshot("child")]),
+    ]) {
+      update();
+      assert.equal(h.db.getSession("root")!.status, "idle", "idle snapshots must not park an async owner card");
+      assert.equal(pendingRequests(h.db.getSession("root")!.pendingApproval)[0]!.occurrenceId, asked.data.occurrenceId,
+        "snapshots retain the exact CP-owned card even though the runner does not know it");
+    }
+    const child = h.merge("child-merge");
+    assert.ok(child.ok && child.data, child.error ?? "child request created");
+    h.svc.onSessionStatus("child", "idle");
+    h.db.recordCampaignContinuationEvent({ campaignSessionId: "root", eventId: "child-ready", kind: "child_ready",
+      subjectSessionId: "child", subjectStatus: "idle", now: at });
+    h.svc.retryDuePrompts(Date.now() + CAMPAIGN_CONTINUATION_COALESCE_MS + 1);
+    const continuation = h.toRunner.find(m => m.type === "durable_session_command" &&
+      m.command.type === "prompt_session" && m.command.campaignContinuation);
+    assert.ok(continuation?.type === "durable_session_command" && continuation.command.type === "prompt_session",
+      "the idle report must admit a durable continuation while the owner card waits");
+    assert.match(continuation.command.text, /request_actionable/u);
+    assert.match(continuation.command.text, /child_ready/u);
+    assert.equal(h.db.campaignContinuationAdmission("root").state, "available");
+    assert.notEqual(h.db.campaignProjection("root")!.continuation?.state, "held");
+    assert.ok(h.db.campaignRecovery.projection("root").records.every(record => !record.dispatchFenced),
+      "a pending owner card never fences recovery dispatch");
+    assert.ok(h.db.campaignRecovery.projection("root").records.some(record =>
+      record.resource.sessionId === "child" && record.state === "dispatched"), "recovery wakes also pass async cards");
+    assert.equal(pendingRequests(h.db.getSession("root")!.pendingApproval)[0]!.occurrenceId, asked.data.occurrenceId);
+    assert.equal(h.db.workflowDecisionByOccurrence(asked.data.occurrenceId)!.status, "pending");
+    const answer = () => h.svc.approve("root", asked.data!.occurrenceId, "a", h.owner);
+    assert.ok(answer().ok, "the unchanged owner card remains answerable");
+    assert.equal(h.db.getSession("root")!.status, "queued", "an idle root's answer notification has not started a provider turn");
+    const resumes = () => h.prompts("root").filter(text => text.includes(asked.data!.occurrenceId) && !text.includes("Campaign Continuation"));
+    const delivered = resumes().length;
+    assert.equal(delivered, 1, "one durable answer notification is owed");
+    assert.equal(answer().ok, false, "the answer cannot be delivered twice");
+    assert.equal(resumes().length, delivered);
+  } finally { h.db.close(); }
+});
+
+test("an Owner Question filed before any child never fences campaign dispatch (#4536)", async () => {
+  const h = harness({ child: false });
+  try {
+    const asked = await h.svc.createOwnerDecision("root", { requestId: "before-children", resourceKey: "before-children",
+      kind: "question", question: "Which design?", options: [] });
+    assert.ok(asked.ok && asked.data, asked.error ?? "Owner Question created");
+    h.svc.onSessionStatus("root", "idle");
+    h.svc.retryDuePrompts(Date.now() + CAMPAIGN_CONTINUATION_COALESCE_MS + 1);
+    const records = h.db.campaignRecovery.projection("root").records;
+    assert.ok(records.some(record => record.resource.sessionId === "root"), "the pending question is tracked");
+    assert.ok(records.every(record => !record.dispatchFenced), "waiting for the owner is not revoked authority");
+    assert.equal(h.db.campaignContinuationAdmission("root").state, "available");
+    assert.ok(h.db.campaignMayContinueWhileHumanWaiting("root"), "Waiting for You remains informational for delivery");
+    assert.equal(h.db.workflowDecisionByOccurrence(asked.data.occurrenceId)!.status, "pending");
   } finally { h.db.close(); }
 });

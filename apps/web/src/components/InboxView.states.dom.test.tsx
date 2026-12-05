@@ -139,7 +139,6 @@ function session(id: string, overrides: Partial<SessionView> = {}): SessionView 
     title: `Session ${id}`,
     status: "idle",
     column: "review",
-    runId: null,
     useWorktree: false,
     worktreePath: null,
     archived: false,
@@ -192,7 +191,7 @@ function snapshot(options: { sessions?: SessionView[]; projects?: ProjectView[];
   return {
     type: "snapshot",
     capabilities: {
-      sessionSubscriptions: false, boundedDelivery: false, paginatedSessionHistory: false,
+      sessionSubscriptionsV2: false, boundedDelivery: false, paginatedSessionHistory: false,
       projects: true, sessionReminders: true,
     },
     runners: [studio],
@@ -200,8 +199,6 @@ function snapshot(options: { sessions?: SessionView[]; projects?: ProjectView[];
     sessions: options.sessions ?? [],
     projects: options.projects ?? [],
     reminders: options.reminders ?? [],
-    runs: [],
-    pods: [],
   };
 }
 

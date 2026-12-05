@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { campaignBoundaryRepository, campaignPublicationSafe, campaignPublicationTitle, campaignScopeIssues, type CampaignPublicationAdmissionFailure, type SessionView, type GithubIssueClosureSnapshot,
+import { campaignBoundaryRepository, runnerSupportsProtocol, campaignPublicationSafe, campaignPublicationTitle, campaignScopeIssues, type CampaignPublicationAdmissionFailure, type SessionView, type GithubIssueClosureSnapshot,
   type WorkflowDecisionResourceSnapshot, type CampaignWorkItemDetail, type CampaignPullRequestRef, type CampaignRecommendation,
   ISSUE_CLOSURE_DELIVERY_GAPS_MAX, issueClosureDeliveryGap, type IssueClosureDeliveryGap, type IssueClosureDeliveryGapCode,
   type IssueClosureEpicMembers, type CampaignForgeChangeRequestObservation } from "@wollipog/protocol";
@@ -8,6 +8,33 @@ import { campaignBoundaryCurrent, campaignClosureIssueHeld, campaignIssueInScope
 import { forgeRefKey, type ForgeFactEntry } from "./campaign-forge-observations.js";
 
 export const issueEvidenceDigest = (value: unknown): string => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+
+/** Complete ledger identities, never issue prose. A failed or incomplete read preserves the
+ * conservative runner rule. Include other issues' PRs: any open PR of this campaign is a gap. */
+export function closureCampaignPullRequests(db: ControlPlaneDb, root: SessionView, repository: string): number[] | undefined {
+  try {
+    const history = db.campaignWorkLedger.closurePullRequestHistory(root.id, repository);
+    if (history === undefined) return undefined;
+    const refs = new Set<number>(history);
+    const seen = new Set<string>();
+    let cursor: string | undefined;
+    do {
+      const page = db.campaignWorkLedger.page(root.id, { state: "all", limit: 100, ...(cursor ? { cursor } : {}) }, Date.now());
+      if (!page.ok) return undefined;
+      for (const item of page.data.items) {
+        if (seen.has(item.id) || seen.size >= 10_000) return undefined;
+        seen.add(item.id);
+        const detail = db.campaignWorkLedger.detail(root.id, item.id, Date.now());
+        if (!detail || !detail.deliveries) return undefined;
+        for (const pr of [...(detail.stage?.pullRequests ?? []), ...detail.deliveries.flatMap((delivery) => delivery.pullRequests)]) {
+          if (pr.repository.toLowerCase() === repository.toLowerCase()) refs.add(pr.number);
+        }
+      }
+      cursor = page.data.nextCursor ?? undefined;
+    } while (cursor);
+    return [...refs].sort((a, b) => a - b);
+  } catch { return undefined; }
+}
 
 /** Allowlisted messages only: runner reason fields and error text are untrusted input. */
 export function campaignScopeTargetFailureMessage(reason: unknown): string {
@@ -75,6 +102,32 @@ function trackedIssueWork(db: ControlPlaneDb, root: SessionView, issue: number, 
   return items;
 }
 
+/** Shared publication/scope floor. Missing and foreign items never count as owned work. */
+export function followUpOriginEvidence(db: ControlPlaneDb, root: SessionView, ids: readonly string[],
+  requesterRunnerId = root.runnerId) {
+  const failed = (reason: string) => ({ failure: "origin_outside_scope" as const, reason });
+  if (!ids.length) return failed("The follow-up has no recorded origin work items.");
+  const origins: NonNullable<CampaignWorkItemDetail["issue"]>[] = [];
+  const issueLessOrigins: string[] = [];
+  for (const id of ids) {
+    const item = db.campaignWorkLedger.detail(root.id, id, Date.now());
+    if (!item) return failed("The follow-up's origin work item is missing or belongs to another campaign.");
+    if (item.issue) {
+      if (!campaignIssueInScope(root.orchestratorPolicy, item.issue))
+        return failed("The published follow-up's origin issue was removed from this campaign's scope.");
+      origins.push(item.issue);
+    } else {
+      if (!db.campaignWorkLedger.issueLessCampaignOrigin(root.id, id))
+        return failed("The follow-up's issue-less origin is not proven to be investigation work created by this campaign's root or scheduled automation.");
+      if (![root.runnerId, requesterRunnerId].every((runnerId) =>
+        runnerSupportsProtocol(db.getRunner(runnerId)?.protocolVersion, "issueLessCampaignOrigins")))
+        return failed("The follow-up's issue-less campaign origin requires newer runners; older runners retain issue-scope review.");
+      issueLessOrigins.push(id);
+    }
+  }
+  return { origins, ...(issueLessOrigins.length ? { originBasis: { basis: "issue-less campaign origin" as const, workItemIds: issueLessOrigins } } : {}) };
+}
+
 export function publicationEvidence(db: ControlPlaneDb, root: SessionView,
   snapshot: Extract<WorkflowDecisionResourceSnapshot, { category: "follow_up_issue_publication" }>) {
   const checked = publicationEvidenceCheck(db, root, snapshot);
@@ -96,10 +149,9 @@ export function publicationEvidenceCheck(db: ControlPlaneDb, root: SessionView,
   if (recommendation.disposition !== "accepted" || recommendation.duplicateOfId || !recommendation.dispositionReason) return failed("recommendation_not_accepted");
   if (recommendation.publication !== "awaiting_publication") return failed("recommendation_spent");
   if (campaignPublicationTitle(recommendation.title) !== campaignPublicationTitle(snapshot.sanitizedTitle)) return failed("title_mismatch");
-  if (!recommendation.originWorkItemIds.length) return failed("origin_outside_scope");
-  const origins = recommendation.originWorkItemIds.map((id) => db.campaignWorkLedger.detail(root.id, id, Date.now())?.issue);
-  // #4119: the originating work is in the campaign's scope, in whichever of its repositories.
-  if (origins.some((issue) => !issue || !campaignIssueInScope(root.orchestratorPolicy, issue))) return failed("origin_outside_scope");
+  const originEvidence = followUpOriginEvidence(db, root, recommendation.originWorkItemIds);
+  if ("failure" in originEvidence) return originEvidence;
+  const { origins, originBasis } = originEvidence;
   // A follow-up in another repository than its origins records both in its lineage.
   const originRefs = [...new Set(origins.map((issue) => `${issue!.repository.toLowerCase()}#${issue!.number}`))].sort();
   const lineage = originRefs.some((ref) => !ref.startsWith(`${snapshot.repository}#`))
@@ -112,7 +164,7 @@ export function publicationEvidenceCheck(db: ControlPlaneDb, root: SessionView,
   if (heldCampaignIssues(root) + reservations >= db.campaignIssueLimit(root.id, boundary.issueAuthority.maxIssues)) {
     return failed("capacity_exhausted");
   }
-  return { evidence: { recommendation, origins, scopeRevision: boundary.issueScopeRevision, boundaryRevision: boundary.revision,
+  return { evidence: { recommendation, origins, ...(originBasis ? { originBasis } : {}), scopeRevision: boundary.issueScopeRevision, boundaryRevision: boundary.revision,
     ...(lineage ? { lineage } : {}) } };
 }
 
@@ -129,7 +181,7 @@ export type CampaignScopeAdmissionFailure =
   | "selection_not_granted" | "selection_additions_only" | "selection_launch_repository_only" | "repository_outside_boundary" | "not_an_issue" | "issue_not_open"
   | "already_in_scope" | "other_campaign_scope" | "selection_count_exhausted" | "human_required_label"
   // The Orchestrator's own scope proposal (#4282): its floors beyond those above.
-  | "owner_named_not_in_message" | "proposal_additions_only" | "proposal_count_exceeded" | "requested_count_not_in_message"
+  | "owner_named_not_in_message" | "proposal_additions_only" | "proposal_count_exceeded" | "requested_count_not_in_message" | "requested_all_not_in_message"
   | "repository_name_not_in_message" | "repository_constraint_mismatch"
   // The Decision Model's constraint check of that proposal (#4282) refused it.
   | "constraint_check_refused";
@@ -190,6 +242,7 @@ export const CAMPAIGN_SCOPE_ADMISSION_REFUSALS: Readonly<Record<CampaignScopeAdm
   proposal_additions_only: { status: 400, message: "A scope proposal adds issues only; propose removals as their own change." },
   proposal_count_exceeded: { status: 409, message: "The proposal chooses more issues than the owner's count allows: the count the owner " +
     "stated, the campaign's admitted count, or 3 when the owner stated none. Choose fewer issues." },
+  requested_all_not_in_message: { status: 409, message: "The proposal asks for all matching issues, but the owner’s message writes neither all nor every." },
   requested_count_not_in_message: { status: 409, message: "The proposal's count isn't written in the owner's message, as digits or a " +
     "word. Give the count the owner wrote, or null when the message states none." },
   constraint_check_refused: { status: 409, message: "The Decision Model found that this proposal doesn't stay within what the owner's " +
@@ -410,10 +463,10 @@ function itemDelivered(db: ControlPlaneDb, root: SessionView, item: CampaignWork
   return merged > 0;
 }
 
-/** A work item that was never dispatched: no attempt, past or open. Under the epic source (#4060)
- * such an item of the epic itself, a placeholder, neither proves nor blocks the epic's closure. */
-export const epicPlaceholderItem = (item: Pick<CampaignWorkItemDetail, "attemptCount" | "currentAttempt">) =>
-  item.attemptCount === 0 && !item.currentAttempt;
+/** The ledger proves absence of delivery work, including erased stages. Titles prove nothing.
+ * Inconsistent or missing attempt detail cannot expand the exception. */
+export const epicPlaceholderItem = (db: ControlPlaneDb, root: SessionView, item: CampaignWorkItemDetail) =>
+  !item.currentAttempt && item.attemptCount === item.attempts.length && db.campaignWorkLedger.epicTrackingItem(root.id, item.id);
 
 /** Whether the epic source may prove this closure (#4060): a completed closure of an issue with no
  * fixed-by plan. A recorded plan stays the issue's proof, and a not-planned closure keeps its own. */
@@ -426,7 +479,7 @@ export function epicSourceApplies(db: ControlPlaneDb, root: SessionView, snapsho
  * agent text never names one. Every member must be in the campaign's scope and closed as completed.
  * An open member is not proven here even when its own closure would be, so an epic never closes
  * ahead of a member: closing the member first is the route. The epic's own work items still count,
- * each delivered under the ordinary proof, except a placeholder that was never dispatched. An
+ * each delivered under the ordinary proof, except server-derived epic tracking work. An
  * issue without members keeps the ordinary proof. */
 function epicMemberEvidence(db: ControlPlaneDb, root: SessionView, snapshot: GithubIssueClosureSnapshot) {
   const read = snapshot.epicMembers;
@@ -436,7 +489,7 @@ function epicMemberEvidence(db: ControlPlaneDb, root: SessionView, snapshot: Git
   const own = trackedIssueWork(db, root, snapshot.issue, snapshot.repository);
   if (!own) return null;
   const excluded = new Set<string>();
-  const placeholders = own.filter(epicPlaceholderItem).map((item) => item.id);
+  const placeholders = own.filter((item) => epicPlaceholderItem(db, root, item)).map((item) => item.id);
   const items = own.filter((item) => !placeholders.includes(item.id));
   if (items.some((item) => !itemDelivered(db, root, item, snapshot, excluded))) return null;
   return { source: "epic_members" as const, members: read.members.map((member) => ({ ...member })), placeholders,
@@ -526,7 +579,14 @@ function epicGapsInto(db: ControlPlaneDb, root: SessionView, snapshot: GithubIss
   }
   const own = trackedIssueWork(db, root, snapshot.issue, snapshot.repository);
   if (!own) return add("delivery_unverified");
-  itemGapsInto(db, root, snapshot, own.filter((item) => !epicPlaceholderItem(item)), add, count);
+  const ordinary: CampaignWorkItemDetail[] = [];
+  for (const item of own) {
+    if (epicPlaceholderItem(db, root, item)) continue;
+    if (db.campaignWorkLedger.epicTrackingHistoryUnavailable(root.id, item.id)) {
+      add("epic_tracking_history_unavailable", { workItemId: item.id });
+    } else ordinary.push(item);
+  }
+  itemGapsInto(db, root, snapshot, ordinary, add, count);
 }
 
 function itemGapsInto(db: ControlPlaneDb, root: SessionView, snapshot: GithubIssueClosureSnapshot, items: CampaignWorkItemDetail[],

@@ -328,7 +328,7 @@ elevation with `1px solid var(--border-strong)` in both themes. The modal backdr
 | `--title-bar-h` | 40px | The macOS desktop app's strip at the top of the rail, which the traffic lights sit in (§4.1). |
 | `--bar-h` | 48px | Every bar: desktop session bar, detail bar, phone app bar, compact page header. §4.4. |
 | `--page-gutter` | 24px (16px phone) | Left and right padding of the page container. |
-| `--page-max` | 960px | List pages: Automations, Connections, Multi-Agent Runs, Pods, Archived Sessions. Left-aligned. |
+| `--page-max` | 960px | List pages: Automations, Connections, Archived Sessions. Left-aligned. |
 | `--page-max-wide` | 1200px | Tables, charts and card grids: Usage and Cost. Left-aligned. |
 | `--page-max-form` | 760px | Settings content, single-form pages. |
 | `--measure` | 68ch | Prose. |
@@ -393,6 +393,18 @@ because its thumb is `::after`; an inline disclosure's trigger borrows 4px above
 gets a 44px band centered on its line. Components never add their own copies of these rules. A link
 whose line sits closer than 12px to another target (dense prose) keeps its visual size and relies on
 the surrounding row being the target.
+
+**First-line alignment.** Center the leading icon and trailing controls on the first text line
+so they stay associated with the title or message when it wraps. Compute the control's block
+margins from the line and control heights, `calc((1lh - var(--control-h-sm)) / 2)` for small
+controls. Equal margins let the controls overhang without adding their full height to the row.
+On touch, borrow the hit area as above and leave clearance between targets. The toast and notice
+rules in `apps/web/src/styles.css` implement this (§13.1, §13.2).
+`apps/web/e2e/feedback-alignment.spec.ts` checks the touch geometry in “phone panel notices
+borrow the trailing hit area and keep the resolving action full size”. The layout invariants in
+`apps/web/e2e/assistant-polish.spec.ts` check first-line centers and overlap in tests such as
+“Waiting for You aligns its pager and orders actions for three requests” and “notices align the
+icon and overflow control with the title”.
 
 Every interactive element uses one of these heights. `min-height` never comes from padding. Icon
 buttons are square (`width: var(--control-h)`). Per-selector `min-height: 44px` patches on controls
@@ -513,12 +525,12 @@ than `--surface-selected`.
 | Variant | Class | Look | When to use |
 | --- | --- | --- | --- |
 | Primary | `.btn.primary` | Flat `--primary-bg`, `--primary-fg` text, no border. | The one action the region exists for: New Skill, Create Session, Save, Send. **At most one per region** (page header, dialog footer, card, sheet). |
-| Secondary | `.btn` | `--bg-elev-2` fill, 1px `--border-strong` edge, `--text`. | Other real actions next to a primary, or the main action of a region that has no primary. |
+| Secondary | `.btn` | `--bg-elev-2` fill, 1px `--border-strong` edge, `--text`. | Other real actions next to a primary, or the main action of a region that has no primary. In notices and cards, reserve fill for the resolving action. |
 | Ghost | `.btn.ghost` | Transparent, `--text-dim`, hover `--bg-elev-2` + `--text`. | Low-emphasis actions in dense places: Cancel in toolbars, Clear, Show More, toolbar toggles. |
 | Danger | `.btn.danger` | Solid `--danger-bg`, white text. | **Only** the confirm button of a destructive confirmation dialog. Nowhere else. |
 | Danger quiet | `.btn.ghost.danger` | Transparent, `--danger-text`. | A destructive action that must stay visible outside a menu (the tertiary slot of a dialog footer, §7.3). |
 | Icon | `.icon-btn` | Square, transparent, `--text-dim` icon. | Tool actions with a universally understood glyph (close, more, search, copy, panel toggles). Always has `aria-label` and a tooltip that match. |
-| Link | `.link` | `--accent` text, underline on hover. | Navigation inside prose and meta. Never styled as a button; buttons never underline (`a.btn { text-decoration: none }`). |
+| Link | `.link` | `--accent` text, underline on hover. | Navigation inside prose and meta. A standalone navigation control in a notice or card uses the ghost button style. Anchors styled as buttons never underline. |
 
 Sizes: `.btn.sm` (28), default (32), `.btn.lg` (40). Horizontal padding 8 / 12 / 16px; icon 14 /
 16 / 16px; gap 4 / 8 / 8px; text `--type-body-strong` (sm uses 12px). Icon
@@ -564,6 +576,14 @@ and fails when one is added, and each area removes its own as it rebuilds the sc
 
 Rules
 
+- **Quiet navigation in notices and cards.** Give the resolving action the only filled button.
+  Navigation and disclosure controls use `.btn.sm.ghost`, including anchors styled as buttons.
+  Inline prose links keep `.link`. This keeps the next decision visible when a card also offers
+  context or another destination. `apps/web/src/components/AssistantSettingsLink.tsx` defaults to
+  the ghost class, and `apps/web/src/components/AssistantSpendingNotice.tsx` keeps Thread Settings
+  and Show Breakdown quiet. The one-filled-button ratchet in
+  `apps/web/e2e/assistant-polish.spec.ts` runs in “notices align the icon and overflow control
+  with the title” and “Inbox previews and campaign approvals use the same button standard”.
 - Button text never wraps: `white-space: nowrap; flex: none`. If a row cannot fit its buttons, the
   **row** overflows into a ⋯ menu (§3.3); the button never shrinks. One exception: the phone sheet
   footer's equal pair (§7.5), whose halves are narrower than a long confirm label.
@@ -585,6 +605,18 @@ Rules
   [primary]**. Primary is last (rightmost on desktop). The overflow ⋯ sits immediately before the
   primary because it holds more secondaries. The phone app bar is the exception: its trailing icons
   are Search, the primary `+`, then ⋯ (§15.1).
+- **Request approval order.** Where a request offers navigation and a decision, put the ghost
+  **Open …** at the leading edge, leave flexible space, then show **Deny** and the primary
+  **Approve** (or **Approve Once**) last. The space separates reading context from taking the
+  decision. Omit Open if there is no destination. `apps/web/src/components/AssistantWaitingDock.tsx`
+  uses `BusyButton` (`apps/web/src/components/ui/BusyButton.tsx`) for Deny and Approve Once to
+  keep their labels, width and focus through submission. `.assistant-dock-resolve` in
+  `apps/web/src/styles.css` supplies the flexible space. `apps/web/e2e/assistant-waiting-dock.spec.ts`
+  checks the exact sequence in “one
+  pending tool approval shows the command and ordered actions”.
+  `apps/web/e2e/assistant-polish.spec.ts` rejects Deny after Approve, Open after Deny, an extra
+  filled action, or a filled action before the last button. “the ratchet detects an extra filled
+  action and reversed request actions” exercises the guard itself.
 - Gap 8px between buttons. Groups never mix heights: every control in one row uses the same
   control-height token.
 - Segmented and split buttons count as one control.
@@ -629,11 +661,11 @@ Rules
 
 - **Rail (desktop).** 64px, `--bg-elev`, hairline right edge. Square items at `--control-h-lg` (40px;
   48px on touch tablets), 20px outline icons,
-  4px gap, 12px gap plus a hairline between groups: *Work* (Sessions, Automations, Projects),
-  *Oversight* (Multi-Agent Runs, Pods, Connections, Agent Skills), *Records* (Archived Sessions,
+  4px gap, 12px gap plus a hairline between groups: *Work* (Sessions, Assistants, Automations, Projects),
+  *Oversight* (Connections, Agent Skills), *Records* (Archived Sessions,
   Usage and Cost). That is also the default rail order and digit order; a saved order is kept. Settings is pinned
   at the bottom. Active: `--accent` icon, 3px `--accent` bar on the left edge, `--surface-selected`
-  fill. Hover: `--bg-elev-2`. Digit hints appear only in the tooltip ("Automations  2"), not as
+  fill. Hover: `--bg-elev-2`. Digit hints appear only in the tooltip ("Assistants  2"), not as
   8px superscripts. One attention mark per item (§11.4). Archived uses an outline archive-box glyph.
   The instance switcher (Tauri) replaces the brand tile at the top as a 32px monogram tile with a
   status corner dot.
@@ -694,11 +726,11 @@ Rules
   follows the operating system, and on Linux, where tao reads none as light, the desktop portal's
   theme is then read back and named). The browser build is unchanged. #1979.
 - **Window title.** Every route sets `document.title` to "<Page> – Wollipog", with the page title
-  from `viewTitle` ("Agent Skills – Wollipog"; a Session, Multi-Agent Run or Pod by its own title),
+  from `viewTitle` ("Agent Skills – Wollipog"; a Session by its own title),
   and the desktop app copies it to the native window for the taskbar and window switcher.
 - **One name per destination**, used for the rail tooltip, `aria-label`, page title, phone app bar,
-  More sheet, palette, shortcut reference and Settings › Appearance › Navigation: Sessions,
-  Automations, Projects, Multi-Agent Runs, Pods, Connections, Agent Skills, Archived Sessions, Usage
+  More sheet, palette, shortcut reference and Settings › Appearance › Navigation: Sessions, Assistants,
+  Automations, Projects, Connections, Agent Skills, Archived Sessions, Usage
   and Cost, Settings. Each `GLOBAL_VIEW_ITEMS` entry carries that one `name`, its page `description`
   (§4.2) and its `group`; back controls read "Back to <name>". "Inbox" is retired from all copy.
 - **Search.** A rail item "Search" (Ctrl/Cmd+K) at the top of the Work group and a search icon in the
@@ -764,7 +796,7 @@ tab (`PageHeaderActions`), so each tab brings its own primary to the one header.
 
 ### 4.3 Detail Bar (Entity Pages and the Session)
 
-Every entity view (Session, Run, Pod, Project, a Skill or Automation on phone) uses the same bar,
+Every entity view (Session, Run, Project, a Skill or Automation on phone) uses the same bar,
 extending the settled one-bar session chrome app-wide.
 
 ```
@@ -778,7 +810,7 @@ extending the settled one-bar session chrome app-wide.
 - One status badge (§11), placed right after the title.
 - Actions per §3.3. Destructive actions only in ⋯.
 - Background `--bg`, bottom hairline. No gradient.
-- The generic "Run" / "Pod" top bar title and the separate `.detail-head` with a `←` glyph are
+- The generic "Run" top bar title and the separate `.detail-head` with a `←` glyph are
   deleted. Project detail gets the same back control.
 - Session specifics follow the settled session designs: the one-bar desktop session chrome with a
   docked Pinned Summary, and the phone session header.
@@ -990,9 +1022,16 @@ A row of tools above the content they act on: search, filters, view switches and
 - `.filter-btn` (`FilterButton`) is the phone "Filters" button that opens the filter sheet (§15.1):
   a `.btn` that says "Filters", with `aria-haspopup="dialog"`. While any filter is applied it is
   `.is-set`, which gives it the `--control-outline` edge of a chosen control (§3.1), and it shows
-  the number applied. Archived Sessions also uses it in a main column narrower than 1100px.
+  the number applied.
   Desktop filter menu triggers use `.filter-btn` too: they keep their field name visible and
   take `.is-set` while applied; the accessible name and removable chip include the chosen value.
+- Archived Sessions stacks two `.toolbar` rows in its 960px page column. Search and the Show
+  segmented control share the first row. Facets start the second row and Sort sits at its trailing
+  edge. When the main column is narrower than 960px, the second row moves into the Filters sheet.
+  On phones the sheet also contains Show. The composite search matches titles, IDs, metadata and
+  transcripts. It shows a `/` keycap on fine pointers and keeps Clear Search visible whenever
+  there is text. Press `/` outside an editable field to focus search, Escape in the field to clear
+  it, or Enter to focus the first result.
 - Replaces `.agent-defaults-toolbar`, `.archive-toolbar`, `.board-toolbar`, `.connections-toolbar`
   with `.view-toolbar`, `.inbox-toolbar`, `.usage-toolbar-controls`, and Usage and Cost's API Usage
   card with its `.usage-desktop-controls` and `.usage-mobile-controls` (#3010).
@@ -1022,7 +1061,20 @@ A path trail, such as the Files panel's folder path.
 
 Every session tool (Review, Files, Browser, Agents, Side Chat, Background Work, Campaign Status,
 Requests, Decision History, and Terminal in Right Panel placement, #2868) opens in one frame (#2843,
-`RightPanel.tsx`):
+`RightPanel.tsx`). The Assistant thread uses the same frame with its own tools (#4799). A host
+with four or fewer tools puts them directly in the 48px header as tabs. A larger tool set uses the
+tool switcher.
+
+**Tool tabs.** A short set fits in one bar and lets a person see and reach every tool without
+opening a menu or giving up a second row. `apps/web/src/components/AssistantThreadPanel.tsx`
+renders Work, Decisions and Details as a keyboard-navigable tab list.
+“first visit, 42 flat work rows and three tabs preserve the conversation” in
+`apps/web/e2e/assistant-thread-panel.spec.ts` covers this host. The “side panel Work aligns tabs
+and trailing controls”, “side panel Decisions aligns tabs and trailing controls” and “side panel
+Details aligns tabs and trailing controls” cases in `apps/web/e2e/assistant-polish.spec.ts` check
+header alignment. No test enforces the four-tool cutoff across hosts.
+
+The session frame's larger tool set uses these details:
 
 - **Column.** `.rpanel` is docked and flush: no margin or radius (§2.5), one 1px `--border` hairline
   on its leading edge, `--bg`, the full height under the session bar, 400px by default and 320px at
@@ -1032,8 +1084,9 @@ Requests, Decision History, and Terminal in Right Panel placement, #2868) opens 
   slot, Expand Panel, then Close Panel. The landmark is named "Side Panel". There is one close control in every
   tool. A tool's list has no back control; a pushed page has the frame's Back (below), and a request's
   detail keeps its own "All Requests" inside the body.
-- **Tool switcher.** The title is a button with the tool's 16px icon, its name in `--type-section`
-  and a caret. It opens a §9.1 menu built from `SESSION_TOOLS` (`session-tools.ts`, the same list
+- **Tool switcher.** For the larger session tool set, the title is a button with the tool's 16px
+  icon, its name in `--type-section` and a caret. It opens a §9.1 menu built from
+  `SESSION_TOOLS` (`session-tools.ts`, the same list
   the Session Tools list renders): Session Tools first, then the Code, Work and Decisions groups
   under section labels, the current tool checked, keycaps on fine pointers only. An unavailable tool
   stays focusable with its reason as its second line.
@@ -1323,15 +1376,26 @@ time under column tabs instead (§15.1, #2216).
 | Dense (trees, file lists) | `--row-h-dense` 32 | `.row.dense`: `[16 icon] Name ........ [meta]`, one line, `--type-body`. **Fine pointers only**: on coarse pointers the token is 44px, so a touch tree is never denser than a menu. Only for trees and file lists, where 40px rows would show too few items (the Files tree shows 16 at 40px). Never for lists of entities, except a confirmation's read-only list of what it affects (§7.4). |
 | Card row (sessions list) | `--row-h-2` on desktop and tablet; the three-line card on phone | **Desktop and tablet (#2209):** two lines, exactly `--row-h-2` whatever the row carries, with no gap between rows. Line 1, the status line: agent icon and "Agent · Project" (gives up width first), the branch only when there is one and the list is 600px or wider (`BranchIcon`, its base as "from <ref>", a pull request as `PullRequestIcon` and its state word), then trailing: the lifecycle and secondary badges with a neutral "+N" (§11.1), the activity strip, the flags (pin, unread dot) and the time (tabular, `--text-faint`; a snoozed row shows its return time after an alarm clock instead). Line 2, the title line: the title (`--type-body-strong`, one line, ellipsis, `sessionDisplayTitle()`) and the family chip, nothing else. **Phone:** the card (#882, #934): the sender with the flags, the title, then the status line with lifecycle and secondary badges, the strip, the branch and the time. Dense status lines wrap to keep labels readable. **Activity strip:** 48×12px, bars in `--blue`, `role="img"` named "Tool activity in the last 30 minutes", only while the session is Running or Starting or had tool activity in the last 10 minutes; always on the status line after the badge, never on the title line, and idle rows reserve no space for it. **Selected:** `--surface-selected` and the 2px `--accent` leading bar. **Unread:** an 8px `--blue` dot in the flags and a 600-weight title, never a fill, border or bar; a row that is both shows both. **Focus:** while the list has keyboard focus, its active row shows one inset `--focus` ring. Phones show no selected row. In the stacked layout, when the list is 880px or wider, the same two lines move status, activity, flags and time into fixed trailing columns, with the actions in a column of their own, and a parent's family chip moves under its status badge (§6.3, #2218, #3175). No row repeats a transcript excerpt or request after its title (#3175). **Snoozed time:** the return time reads in the zone the Snooze dialog names (`reminderDisplayZone()`, the browser's), whatever zone the reminder was saved from, in the row, its tooltip and the dialog alike. **Actions (#2214):** Snooze, Archive (`sessionArchiveControlLabel()`: "Archive", "Archive and Stop…", "Retry Stop…") and ⋯, trailing at the end of the title line over the row's own fill, so the status and time stay in view; on fine pointers on hover or focus-within, on coarse pointers only ⋯, always, at 44px in a column the row keeps free. Each tooltip names its key. ⋯, right-click, long-press and Shift+F10 open the session's context menu, which on desktop selects the row first, so the menu, the preview and the keys act on one session. The menu, in order, each item after its 16px icon with its keycap trailing: Reply (R), Rename Session…, Pin Session / Unpin Session (S), Mark Unread / Mark Read (U), Fork Conversation… (F; absent where the session can never fork, disabled with its reason otherwise), the reminder item (H), Dismiss Reminder (a returned reminder only), a separator, Copy Session ID (#3897; offered to everyone, a Viewer included, its toast showing the copied id in mono), a separator, then the archive item (E). There is no shortcut rail or activity footer: counts live on the tabs and the rail, keys on tooltips, menu keycaps and the Keyboard Shortcuts reference. |
 
+**Conversation preview row.** Show the title and trailing time first, then one status badge when
+needed and a sentence preview. This gives enough context to pick up a conversation without opening
+each thread. The title can wrap to two visual lines, the preview stays on one line with an
+ellipsis, and an older thread can have no preview. `ThreadList` in
+`apps/web/src/components/AssistantsView.tsx` renders the row with the `.assistant-inbox-row`
+styles in `apps/web/src/styles.css`. “groups owner attention above recent work and keeps titles,
+statuses and previews inside the pane” and “renders older rows without a preview or a page error”
+in `apps/web/e2e/assistant-inbox.spec.ts` cover both forms.
+
 Rules
 
 - Fixed heights: a list never mixes row heights except for group headers. Virtualised lists use one
   estimate. Form choice groups and checkbox rows are the exception and follow the content-height
-  rule in §8.4.
-- Text clamps: titles 1 line; descriptions 1 line in rows, 2 lines in cards (`line-clamp: 2`), full
-  text only in the detail view.
+  rule in §8.4. Conversation preview rows use `--row-h-2` as their minimum and grow for a wrapped
+  title.
+- Text clamps: titles 1 line (2 in conversation preview rows), descriptions 1 line in rows,
+  2 lines in cards (`line-clamp: 2`). Full text belongs in the detail view.
 - Metadata placement: identity (agent icon, machine, project) on line 2, left; time and counts
-  trailing, tabular, `--text-faint`; status badge trailing on line 1. At most two session status badges per row.
+  trailing, tabular, `--text-faint`; status badge trailing on line 1. At most two session status
+  badges per row. Conversation preview rows use the icon and badge placement above.
 - Meta items are separated by 12px space, each prefixed by a 14px icon or a short label, not by
   middle dots.
 - Hover: `--bg-elev-2` (fine pointers only). Selected: `--surface-selected` fill plus a 2px
@@ -1375,7 +1439,7 @@ Rules
 ### 5.3 Cards (Grid)
 
 Use cards only when items are browsed visually side by side and each item is one object with a few
-facts (automation templates). Machines, instances, runs and pods are **lists** by
+facts (automation templates). Machines, instances and runs are **lists** by
 default (converge on the People & Devices anatomy).
 
 **Connections › Instances (#3002)** is the instance list: a `.page` under the shared Connections
@@ -2067,14 +2131,13 @@ Notifications, #3022).
 group whose rows are a list rather than settings: under Show Labels in Rail (desktop only), one
 `--row-h` row per destination on a fixed grid, `16px minmax(0, 1fr) 24px auto auto` (icon, name,
 digit, moves, switch), so the arrows, the digit and the switch sit at one x on a normal, hidden,
-required and experiment-off row. The digit is a §11.5 `kbd` from `railDigits()`, or "–" for a
-hidden or turned-off destination; a coarse pointer hides both and keeps the column. The moves are two
+and required rows. The digit is a §11.5 `kbd` from `railDigits()`, or "–" for a
+hidden destination; a coarse pointer hides both and keeps the column. The moves are two
 `.icon-btn` arrows, "Move {Name} Up" and "Move {Name} Down", disabled at the ends; after a move focus
 stays on the pressed button, or its sibling once that one is disabled, and the row is lit
 `--bg-elev-2` for 600ms (not under reduced motion). Visibility is a standalone `Switch`, "Show {Name}
 in Navigation". Why a switch cannot be used is a visible note after the name, never a tooltip:
-Sessions is checked and disabled with "Always Shown", and an experiment that is off shows "Off in
-Experimental". Reset to Default is the head action (`.btn.sm.ghost` with `ResetIcon`), disabled while
+Sessions is checked and disabled with "Always Shown". Reset to Default is the head action (`.btn.sm.ghost` with `ResetIcon`), disabled while
 the list is as shipped. The description reads "Order sets the number shortcuts. Hidden pages stay
 reachable from search." A phone binds no digits, so it has no digit column; the destinations
 `phoneBarViews()` puts on the tab bar carry a "Tab Bar" note, and the description reads "Order sets
@@ -2108,6 +2171,18 @@ wide as the trigger and at least 280px, never narrower, so descriptions do not w
 | Search field | An `.input-affix` text field with a 14px `Search` prefix, always open and one width: focusing or typing never resizes it or moves what sits beside it. Its placeholder names what it searches and its tooltip what it matches. Sessions' (#2200, `SessionsSearchField`) ends the tab row's tools: 240px, 200px in the compact tier, and on a phone the app bar's Search mode, the bar's whole width beside Cancel (#2211); placeholder "Search sessions", tooltip "Searches titles, agents, projects and the latest message.", a `/` keycap suffix on fine pointers (§11.5, §16.2). Escape clears it; Enter moves focus to the first result. While it holds a query the tab counts follow the results (§10.1), the preview follows the first result when the selected session leaves them, and a query with none shows No Matches (§12.2). Files' Go to File (#2852, `FilesPanel.tsx`) is the Files tool's toolbar (§4.9): placeholder "Go to file", the Ctrl/⌘+P keycap suffix on fine pointers and a Clear button once it has text. It is a `combobox` over a `listbox` of the runner's bounded search, files only, matched fuzzily (#1263: the query's letters in order, so "sdtsx" finds `SessionDetail.tsx`): dense rows (§5.2) with the name, its folder in `--type-small` `--text-dim` and each matched run underlined, git-changed and recently opened files first when their match is clean (each matched run starts a word or is three or more letters of the name, so a scattered coincidence never tops a stronger match), then the best match (word starts, runs and the file name count most), under a count line ("4 matches in wollipog"; when the runner truncated, "Showing the best matches only. Type more to narrow them.", or "The workspace is too large to search in full, so some files may be missing." when its traversal cap cut the walk, or an older runner's "Showing the first matches only. Type more to narrow them."). The composer's @ picker (#4129) matches the same way with folders included, ranked by the same scorer without the changed and recent lift, underlines every matched character, and names the cap that cut a truncated answer ("Showing the best matches only. Type more to narrow them." or "The workspace is too large to search in full, so some matches may be missing."); against an older runner it keeps substring results and "More matches exist. Keep typing to narrow them." Up and Down move the active row, Enter opens it, Escape clears the field and then follows the panel's ladder. Ctrl/⌘+P opens the panel on Files when needed, never closes it, and focuses the field. An open file adds one more `.toolbar` row under it that never wraps (#2853): Go to Symbol, an `.input-affix` with a 14px `Locate` prefix that takes the row's remaining width (source only, never on rendered Markdown, whose Preview and Source `.seg.sm` leads the row; in a panel narrower than its 400px default those options show only their `Eye` and `Code` icons, keeping their names, and the placeholder shortens to "Symbol", so the field still shows it whole, #2913), then Attach to Prompt, Copy Link and the ⋯ File Actions menu as `.icon-btn.sm`. Enter submits; once a target is set, Clear Target is an `.icon-btn.sm` inside the field, so nothing moves. A symbol the file lacks is the field's `FieldError` under the row ("No symbol named “calculateTax” in this file."). File Actions lists Open in each editor found (or Open in Editor…, unavailable with its reason, "No editor found on Studio Mac."), Copy Path and, for a changed file, Show Changes in Review. Under the path a §11.3 meta line gives the language, line count, size and git state, and source renders as lines through the diff's highlighter in `.codeview`, which scrolls sideways only, with sticky line numbers. |
 | File picker | A dropzone row: icon, "Drop files here or", `.btn.sm` "Choose Folder…". Never the native "Choose Files / No file chosen". |
 | Number with unit | `.w-xs` input with the unit as a suffix inside the field ("30 s"). The field's end padding is the 12px inset, the unit as drawn and a 4px gap: `affixSuffixRef` on the unit measures it into `--affix-suffix-w` (2em until measured, #3185), because the unit is set in the row's type and the system face, not the field's. A number input with a unit has no spin buttons, whose room would cost a digit; the arrow keys still step it. |
+
+**Budget and quota values.** Offer preset chips for common amounts or counts, an explicit
+**No Limit** choice, and a separate switch for pausing launches. A person can see what is
+unlimited, what is paused and what will resume. Keep zero and empty-value encodings in the
+implementation. `apps/web/src/components/AssistantBudgetPresets.tsx` offers $25, $50, $100, $250,
+**Custom…** with a decimal field, and **No Limit**.
+`apps/web/src/components/AssistantThreadLimitsDialog.tsx` uses a count stepper with **No Limit**
+and a **Pause New Launches** switch that preserves the configured count on supported servers.
+`apps/web/e2e/assistant-thread-settings.spec.ts` checks these in “keeps every budget preset, a
+cents input, and the spend meter together” and “shows the stepper and preserves its configured
+value through pause and resume”. The count stepper is the current implementation, with no
+enforcing test for count preset chips.
 
 **Form heights and alignment.** Select and combobox triggers and single-line text fields in one
 form share `--control-h` (32px fine, 44px coarse). ChoiceRow and ChoiceList form rows use `--row-h`
@@ -2238,7 +2313,6 @@ reads "Saving…".
 `--text`, tabular), and steps are 16px apart. `.steps.horizontal` lays three or four short steps side
 by side with 24px between them (a first-run explainer under an empty state), and stacks them again
 under 760px. It replaced `.onboard-steps`; the proposed `.how-steps` is this variant. The Automations
-workflow step list is a different component and keeps a local name.
 
 
 ---
@@ -2451,15 +2525,11 @@ Examples: List / Board, Active / Snoozed, Theme, Unified / Split diff.
 | Queued message (`queuedMessage`: the composer queue) | Pending, Queued, Canceled: neutral · Sending, Starting, Steering…: info (pulse) · Accepted, Pending Delivery: info · Held, Delivery Uncertain: warning · Delivery Failed, Not Sent: danger. Rendered as the inline badge. |
 | Message receipt (`messageReceipt`: the one line under a sent message in the transcript — pending prompts, steering, provider commands, the rename) | Sending: a spinner and the word, no badge · Queued, Canceled, Dismissed: neutral · Delivered, Steered the Current Turn: success (inline) · Delivery Uncertain: warning · Delivery Failed, Not Sent, Not Accepted, Rejected, Rename Failed: danger. Rendered as the inline badge. |
 | Workflow gate / run decision | Awaiting Decision: warning · Approved: success (inline) · Rejected: neutral |
-| Workflow run step (`workflowNode`, #2977: a step's badge and marker on the workflow run page) | Waiting, Skipped, Stopped: neutral · Ready: info · Running: info (pulse) · Awaiting Decision: warning · Succeeded: success · Failed: danger. Amber is Awaiting Decision's alone. |
-| Multi-Agent Run (`run`, `runStatus()`, #2974: the Runs list row) | Awaiting Decision (a workflow node waits at a gate), Approval Required (a member needs the person): warning · Running: info (pulse) · Failed (the workflow failed): danger. In that order; none while every member is idle. |
 | Run follow-up (`followUp`, #2976: each member's send in the run's Follow Up dialog) | Delivered: success (inline) · Failed: danger (inline, with the reason beside it) |
 | Request decision (`requestDecision`: the outcome of every Decision Record and of the settled question row, #2204) | Allowed, Answered, Answered by Policy, Answered by Parent, Rechecked Automatically: success · Rejected, Dismissed, Dismissed by Parent, Ended Early, Replaced, Expired, Resolved by Provider, Another Account Selected, Escalated, Resolved: neutral · Blocked (by a policy, or fail-closed by Wollipog): danger · Timed Out: warning. Always past tense, never a provider's option id. |
-| Pod (`podBadgeStatus()`, #2981: the pod page's bar) | Active (open, nothing running): info · Running (automatic turns or any member's turn): info (pulse) · Closed: neutral |
-| Pods list row (`podRowStatus()`, #2979) | Closed: neutral · Conflicted (the newest merge conflicted): warning · Failed (the newest merge failed): danger · Running (automatic turns or any member's turn): info (pulse). In that order; none for an idle open pod. |
 | Campaign work item (`campaignWork`, Campaign Status) | Planned, Queued, Canceled, Scope Removed: neutral · Running: info (pulse) · Waiting: warning · Blocked: danger · Delivered: success. Rendered as the inline badge on work rows. |
 | Provider account | Signed In: success (inline) · Sign-In Required: warning · Signing In: info (pulse) · Signed Out, Status Unknown: neutral · Not Added: neutral (hollow dot; a new account's sign-in ended because the account is already on the machine, #2996) |
-| Usage (provider availability) | Available: success · Approaching Limit: warning · Temporarily Unavailable: danger |
+| Usage (provider availability) | Available: success · Approaching Limit (under 25% of a window left), On Pace to Run Out (the provider warns with 25% or more left), Usage Warning (the provider warns about a window with no percentage): warning · Temporarily Unavailable: danger |
 | Usage daily budget (`usageBudget`, Usage and Cost's By Person, #3013) | Budget Reached: warning, once a person's spend today (settled plus the estimate for their running turns, as the daily-budget gate counts it) is at or over the per-person daily budget. Below it there is no badge; the Today cell's meter shows the level. |
 | Agent on a machine (`agent`, `agentStatus()`, #2990: the machine's agent rows, Agent Details and Set Up This Machine) | Ready: success (inline) · Not Installed: neutral (hollow dot) · Sign-In Required, Update Required, Approval Required: warning · Unavailable: danger · Ready When Last Seen: neutral (hollow dot; a ready agent on a machine that is not online). One per agent, the most limiting first; the machine's Update Required, Approval Required and Sign-In Required roll up from it. |
 | Terminal tab (`shell`, #2864) | Exited: neutral · Reconnecting: info. Rendered as the inline badge after the tab's label; a running shell has none. |
@@ -2477,27 +2547,31 @@ The queued-message labels were the composer's and the pending bubble's own table
 drawn in red and is now the warning tone, and every label now renders in Title Case instead of an
 uppercase transform.
 
-**Queue tray** (`QueuedMessages`, #2178). Messages not yet sent wait in `.queue`, docked on the
-composer card: inset `--space-3` from its edges with no gap, a solid `--border` edge, top corners
-`--radius-md`, and a hairline between rows. Two or more messages start collapsed to one summary line
-(#2788): a full-width §5.5 disclosure trigger, `--control-h` tall, reading "<n> Queued Messages" and
+**Composer queue** (`QueuedMessages`, #2178). Messages not yet sent wait in `.composer-queue`,
+the full-width top strip inside the composer card, with a hairline between rows. When editing,
+the editing strip comes first so its controls stay visible. On a phone, a nonempty queue keeps
+the composer expanded so the input and the queue remain visible together. Two or more messages
+start collapsed to one summary line (#2788): a full-width §5.5 disclosure trigger,
+`--control-h` tall, reading "<n> Queued Messages" and
 carrying the one Held badge when the whole queue is held. While collapsed it also
-carries the most severe row status that needs the person (Delivery Failed, else Delivery Uncertain).
-Only the summary opens or closes the tray: arrivals, removals and status changes never do, the choice
-lasts while the session stays open, and every session starts collapsed. A queue held behind a
+carries the most severe row status that needs the person (Delivery Failed, else Delivery Uncertain)
+or the spinner while steering.
+The expanded list scrolls at about four rows or 30% of the viewport height, whichever fits.
+Only the summary opens or closes the list inside the card. Arrivals, removals and status changes
+preserve that choice while the session stays open. Every session starts collapsed. A queue held behind a
 worktree or account handoff (#3752) says why in one sentence-case `.queue-note` right under the
 summary, collapsed or expanded (`.queue-hold`), followed by Proceed Now… (`.btn.sm`) when the runner
 can release the hold and the reader may stop the session's background jobs; a Viewer reads only the
 sentence. Proceed Now… asks first in the danger confirmation titled Proceed Now, with Cancel focused,
 saying that every unfinished background job ends and is recorded as killed and that the handoff and
 the queued messages then run in order; a refusal is a compact danger notice under the button, as
-Stop Job's is. Expanded, the tray says once
-in sentence case what holds for every row: the held explanation, a steering reason every row shares
+Stop Job's is. Expanded, the queue says once in sentence case what holds for every row: the held
+explanation, a steering reason every row shares
 ("Claude Code can't take steering mid-turn, so these send when the turn ends."), a cancel none of
 them can use, or a Viewer's refusal. A row carries
 a badge only where it differs from "Queued" (Steering…, Pending Delivery, Delivery Uncertain,
 Delivery Failed), reads its first line (an image-only message reads "Image attachment" after the
-paperclip icon), and ends in Steer (`.btn.sm.ghost`, only where steering works for that row), Edit
+paperclip icon), and ends in Steer Now (`.btn.sm`, only where steering works for that row), Edit
 and Cancel or Dismiss (`.icon-btn.sm`). A cancel that is not available stays, disabled, with its
 reason referenced by `aria-describedby`. Below 760px a row is its text and one 44px "Queued Message
 Actions" ⋯ button whose menu sheet lists Steer into This Turn, Edit Message and Cancel Message (or
@@ -2505,10 +2579,10 @@ Dismiss Message), each disabled one with its reason as the second line. A delive
 is a notice of the slot (§13.2), not part of the row.
 
 One queued message is its own row in place of the summary (#3962), so steering it takes one tap:
-the same single line, with the Held badge after its words when the queue is held. On desktop its
-row is the expanded row above, and what the expanded tray would say about it is said under it. Below
-760px, while the message can be steered and the reader may manage the queue, a 44px Steer
-(`.btn.sm.ghost`) sits before the ⋯ button and the sheet leaves Steer into This Turn out; otherwise
+the same single line with a clock, and the Held badge after its words when the queue is held. On desktop its
+row is the expanded row above, with the shared explanation under it. Below 760px, while the
+message can be steered and the reader may manage the queue, a small Steer Now
+button sits before the ⋯ button and borrows a 44px hit area on touch. The sheet leaves Steer into This Turn out; otherwise
 there is no Steer button and the sheet lists Steer into This Turn, disabled, with its reason. When a
 second message arrives the summary returns as the person last left it, opened only if focus was in
 the lone row, so the control they hold stays shown; when the queue drops back to one, focus on the
@@ -2525,6 +2599,34 @@ provider command in mono. Reasons come from one `deliveryReason(code)` table in
 message was delivered." Raw provider text and attempt counts wait behind Show Details. A steer the
 agent took keeps a quiet "Steered the Current Turn" under its canonical row. A failed message that
 has scrolled out of view raises "1 Message Not Sent" in the floating tail control (#2153).
+
+**Assistant work receipts.** Show what the assistant launched or decided where the reader can
+find it again in the transcript. A launched session or campaign gets a compact receipt at the
+message or request that led to it. A delegated decision gets an event row with its outcome and
+reason. The receipts preserve the visible consequences after a request leaves Waiting for You.
+`apps/web/src/components/AssistantTranscriptReceipts.tsx` renders both, with placement from
+`apps/web/src/assistant-transcript-placement.ts`. “an approved campaign gains a launch receipt
+at its original request” in `apps/web/e2e/assistant-transcript-receipts.spec.ts` checks that link
+to the original context. The “Assistant transcript receipts” cases in the same file cover
+launch and delegated-decision rows across widths and themes.
+
+**Wollipog event rows.** When Wollipog writes into a conversation, render an event by its
+recorded origin, with an icon, heading and relevant facts. Reserve the person's bubble for
+their own message so the transcript makes clear who did what.
+`apps/web/src/components/EventTimeline.tsx` routes tagged entries to `WollipogPromptRow` in
+`apps/web/src/components/WollipogPromptRow.tsx` for origin-specific presentation. Older entries
+without recorded origin keep their existing presentation. The “confirmation results, older
+events and busy transcripts” cases in `apps/web/e2e/assistant-confirmation-results.spec.ts`
+cover both paths.
+
+**Streaming Markdown.** Close open inline markers provisionally in the trailing streamed
+block so emphasis, strikethrough and inline code read as formatting while the rest of the
+answer arrives. Keep this treatment local to the unfinished block and leave the source and
+settled output canonical. `apps/web/src/components/Markdown.tsx` uses `streamMarkdownTail` in
+`apps/web/src/components/markdown-streaming.ts`. `apps/web/src/components/Markdown.dom.test.tsx`
+checks both states in “streaming Markdown previews bold and restores canonical output on
+settlement”. `apps/web/e2e/streaming-markdown.spec.ts` checks the visible result in “streams
+Tracker Reconciliation without literal markers in the assistant transcript”.
 
 **Agent rows** (#2183). Each agent a turn spawned is one `.tl-agent` row on the work rule, built
 like a step: the §5.5 chevron on a `button.disclosure-trigger[aria-expanded]`, a `Bot` icon, the
@@ -2716,13 +2818,26 @@ pointers only; its tooltip names the chord.
   context window is warning from 75% and danger from 90%, and its ring takes the same tone classes
   on `.context-control`; below 75% the ring's fill is the neutral `--text-dim` on a `--bg-elev-3`
   track. A subscription window fills by what is left (`usageLeftPercent()`, "N% left"): warning
-  (Approaching Limit) under 25% left or when the provider warns, danger (Exhausted) when nothing is
-  left. Switch Account and Usage's Subscriptions tab read it through one `usageWindowAttention()`,
+  (Approaching Limit) under 25% left, danger (Exhausted) when nothing is left. A provider warning on
+  a window with 25% or more left is about pace (Claude warns when a window is used faster than it
+  elapses), so the window reads On Pace to Run Out with a plain meter, and the badge's tooltip says
+  when the window runs out at its average rate so far (`usageWindowRunsOutIn()`) when its length and
+  reset are known. A warning on a window with no percentage reads Usage Warning. Every window badge
+  counts toward the Subscriptions tab's count. Switch Account and Usage's Subscriptions tab read it through one `usageWindowAttention()`,
   so a window never reads differently in the two (#3014). Usage shows one subscription once, however
   many machines are signed in to it: sources group only by the provider identity's opaque key, each
   meter takes the newest window's most recent reading, and the machines fold into a disclosure.
   Switch Account stays per machine, because its credentials are.
-- The element carries `role="progressbar"` with `aria-valuemin`, `aria-valuemax`, `aria-valuenow`
+- **Spending and quota notices (§13.2).** Show the amount used against the known limit so the
+  reader can judge why the gate is close or has fired. Over a limit, fill up to the limit in the
+  tone and draw a hatched segment for the excess, scaled against the actual total.
+  `apps/web/src/components/AssistantSpendingNotice.tsx` uses `role="meter"` with the used and
+  limit values in `aria-valuetext`. `.assistant-spending-overflow` in `apps/web/src/styles.css`
+  draws the hatch. `apps/web/e2e/assistant-thread-limits.spec.ts` checks the value and the hatch
+  in “shows Over Budget above the composer with matching badges”. The quota case, “shows Launch
+  Limit Reached above the composer with matching badges”, checks the launch count and the absence
+  of hatching at the limit.
+- Other meters carry `role="progressbar"` with `aria-valuemin`, `aria-valuemax`, `aria-valuenow`
   and a Title Case `aria-label`. A meter that compares a level across rows, such as All Machines'
   Capacity (§6.1, #2986), is instead `role="img"` named by its level in sentence case ("29 of 40
   units in use"), and the figures beside it are hidden from assistive technology.
@@ -2788,7 +2903,7 @@ value is not in the DOM.
 
 ### 11.9 Artifact Preview
 
-One anatomy for a workflow artifact, in the Browser tool and in Run detail (#2855,
+One anatomy for an artifact in the Browser tool (#2855,
 `components/ArtifactPreview.tsx`): a header, a meta line and the body.
 
 - **Header.** In the Browser an open artifact is a page on the panel's stack (§4.9, #2914), keyed by
@@ -2805,14 +2920,12 @@ One anatomy for a workflow artifact, in the Browser tool and in Run detail (#285
   and Download's menu opens as a sheet. The page has no bar of its own: the meta line follows the
   header directly and scrolls with the body. Being a page, an open artifact
   clears on a tool switch or when the panel closes, and the Browser reopens on its list; the tab, the
-  address and the open page stay in panel scratch (#1202). Run detail opens the same preview in a
-  `Modal` of size `lg` (a sheet on phones, §7.5), whose title is the artifact's name, with Enlarge
-  before Close and Download and **Done** in the footer.
+  address and the open page stay in panel scratch (#1202).
 - **Meta line.** `.art-meta` (§11.3): the kind (`labelFor`), the size (`formatBytes`), who saved it
   by name ("Claude", "You", a member's name or Wollipog; never a session or user id) and, once the
   bytes match their checksum, `ShieldCheck` **Verified**. The MIME type and the hash are not shown.
 - **Download.** A menu (§9.1), opened from the Browser header's icon button and elsewhere from a `.btn`
-  labelled Download (Run detail's footer, a transcript row): **Download Original File**, whose description is the one
+  labelled Download (a transcript row): **Download Original File**, whose description is the one
   warning ("Not redacted. It may contain secrets or personal data."), and **Copy Checksum**, which
   copies the full SHA-256. No paragraph under the meta line repeats the warning.
 - **Bodies.** Markdown with the shared renderer, without a leading H1 that repeats the title; text
@@ -2856,8 +2969,8 @@ One `State` component with variants; the states are **mutually exclusive** in th
   hold. A danger notice (§12.4) is centered as a block and keeps its own anatomy. Content a page
   shows under the state (Skills' "How Skills Work" steps, Machines' method rows at the form
   measure) is a centered block whose rows keep their own alignment. This covers every empty list
-  page (Sessions, Skills, Projects, Machines, Pods, Multi-Agent Runs, Automations, Outbound Events,
-  an empty Archive), a turned-off experiment, the app crash state, a missing session, run, pod or
+  page (Sessions, Skills, Projects, Machines, Automations, Outbound Events,
+  an empty Archive), the app crash state, a missing session or
   automation, and the shared transcript page. Where the area takes keyboard focus (Sessions), its
   inline padding keeps the content clear of the focus ring.
 - **Every other state is left-aligned** at its surface's padding: compact states in list columns and
@@ -2927,13 +3040,7 @@ the same notice with Reload and Copy Error Details; a page-level error is center
   Settings and the Session keep their own headers.
 - **A crashed shell** has no header or rail to sit under: a full-window `State`, "Wollipog Couldn't
   Show This Screen", with **Reload Wollipog**, Copy Error Details and the same details.
-- **A turned-off experiment's route** is not an error: it keeps its page header, with the
-  destination's description on a destination route as for a crashed view, so the feature mounts
-  without the header moving. Below it is an empty-style `State` with a flask icon, "{Name} Are Turned
-  Off", a sentence on why it is hidden and what turning it on adds, **Turn On {Name}** ("Turn On
-  Multi-Agent Runs", "Turn On Pods"; primary, the same switch as Settings › Experimental; the feature
-  mounts in place) and Open Experimental Settings.
-- Below 760px the actions of all three stack at full width and are 44px tall.
+- Below 760px the actions of both error states stack at full width and are 44px tall.
 
 ### 12.5 Offline
 
@@ -2950,13 +3057,13 @@ the same notice with Reload and Copy Error Details; a page-level error is center
   rows stay, wrapped in `StaleContent` under a neutral `.inbox-list-status` "Reconnecting…" line, and
   the wrapper stays mounted, so reconnecting keeps the grid, its scroll and its focus.
 
-**An entity page before its entity loads** (Session, Run, Pod; `detailPlaceholder()`, #2202) shows one
+**An entity page before its entity loads** (Session, Run; `detailPlaceholder()`, #2202) shows one
 state with a next step, in the person's terms (never "control plane"):
 
 | State | Title | Sentence and actions |
 | --- | --- | --- |
 | Loading | Loading Session… | Transcript skeleton rows after 300ms; no sentence. |
-| Not found | Session Not Found | "It may have been deleted, or you may not have access." **Back to Sessions**, **Search Sessions** (opens the palette; a Run or Pod offers Back only). |
+| Not found | Session Not Found | "It may have been deleted, or you may not have access." **Back to Sessions**, **Search Sessions** (opens the palette; a Run offers Back only). |
 | Offline | Waiting to Reconnect | "Wollipog opens this session when the connection comes back." The offline banner has Retry Now. |
 | Not paired | Pair to Load Session | "This device needs to be paired before it can open sessions." The pairing banner is the next step. |
 | Load error | Couldn't Load Session | One sentence, **Retry**, and the raw error behind Show Details. |
@@ -3013,7 +3120,13 @@ scroll to trigger it (#313).
   text the person may copy, such as a URL (`detailStyle: "mono"`), and wrapping so all of it shows.
   An optional link under it (`link`, "What's New") opens in the system browser on desktop. Title Case
   only in the action and the link ("Undo", "Retry Undo", "Open Session", "What's New").
-- One `.btn.sm.ghost` action (44px coarse) and a Lucide `X` close.
+- One `.btn.sm.ghost` action and a Lucide `X` close. Center both controls and the icon on the
+  message's first line so a long message or a detail line leaves the controls where the reader
+  expects them. `apps/web/src/components/FeedbackProvider.tsx` renders the row and
+  `.toast-actions` in `apps/web/src/styles.css` computes its margins from the line and control
+  heights (§2.8). Small controls borrow a 44px hit area on touch without making the copy taller.
+  “toast icons and trailing controls share the first line without adding vertical space” in
+  `apps/web/e2e/feedback-alignment.spec.ts` checks this geometry.
 - Info and success dismiss after 5s (paused on hover or focus); errors persist. Maximum 3 visible,
   newest on top; older ones collapse into "+2 More".
 - Redundant toasts are removed: nothing that the UI already shows (an attached file chip, a visible
@@ -3052,10 +3165,37 @@ scroll to trigger it (#313).
 | Title | Optional, `--type-body-strong`, Title Case. |
 | Title row | With a title, trailing controls (the slot's "+N More", then the dismiss button) sit in the title row only, so the body and the actions use the full width. |
 | Body | `--type-body`, 1–2 sentences, sentence case. Everything else behind "Show Details" (`Notice`'s `details`): a `.btn.sm.ghost` toggle at the end of the action row that reads "Hide Details" while open; the details are not in the DOM until it opens. When the toggle is the row's only action, its label lines up with the body's text (#3511). |
-| Actions | `.btn.sm` row under the body, left-aligned; the resolving action first (primary only if it is the page's main next step). An action a person cannot take now keeps a visible reason line in the body ("Build Box is offline.", a Viewer's refusal) that the button references with `aria-describedby`, never only a `title`. |
+| Actions | `.btn.sm` row under the body, left-aligned. Navigation and disclosures are ghost buttons (§3.1). The resolving action has the only fill. In Assistant notices, it comes last among the inline actions. An action a person cannot take now keeps a visible reason line in the body ("Build Box is offline.", a Viewer's refusal) that the button references with `aria-describedby`, never only a `title`. |
 | Compact | One line: icon + sentence + one `.btn.sm` trailing, 40px. For inline field-group and composer notices. When it wraps, titled or not, the icon stays on the first line, level with the title or the sentence's first line, and whatever shares that line (the sentence beside a title, the actions, the dismiss button) lines up on it (#3522). |
 | Placement | Directly where the problem is: above the composer for session state, above the footer for submit errors, at the top of a section for section state. Aligned to that column's edges. |
-| Budget | **One notice slot between the transcript and the composer.** When several session conditions hold (quarantine, recovery, a queued-message error), the highest severity shows and the rest collapse into its trailing "+2 More" menu. Receipts and queued rows are not notices and do not share this slot: receipts are rows of the transcript under their message (§11.2), and queued rows belong to the composer. This is the bottom-edge counterpart of the one-bar rule for the top of the session. A pending request (the request dock below) takes this slot ahead of every notice. |
+| Budget | **One notice slot between the transcript and the composer.** When several session conditions hold (quarantine, recovery, a queued-message error), the highest severity shows and the rest collapse into its trailing "+2 More" menu. Receipts belong in the transcript (§11.2), and queued rows belong inside the composer card. This is the bottom-edge counterpart of the one-bar rule for the top of the session. In a session, a pending request takes precedence in the notice slot. In an Assistant thread, Waiting for You sits above that slot and both can be visible. |
+
+**First-line alignment.** Center the icon and trailing controls on the title's first line,
+or the message's first line when there is no title. Wrapping copy leaves the controls near the
+words they act on. `apps/web/src/components/Notice.tsx` places the controls.
+`apps/web/src/styles.css` derives the margins from the control height and uses a first-line
+baseline for compact notices (§2.8). Borrow the touch hit area where there is clearance. The
+Assistant thread notice slot uses full-height touch controls instead.
+`apps/web/e2e/feedback-alignment.spec.ts` checks “notice trailing controls share the title or
+message's first line”, and `apps/web/e2e/assistant-polish.spec.ts` checks “notices align the
+icon and overflow control with the title”.
+
+**Spending and quota notices.** Include the meter wherever the limit is known, with a hatched
+overflow segment when spending passes its limit (§11.6). The notice explains the effect on
+launches and offers one filled action to change the budget or quota. Thread Settings and Show
+Breakdown stay quiet so the reader can pick out the resolution.
+`apps/web/src/components/AssistantSpendingNotice.tsx` implements this pattern.
+“shows Over Budget above the composer with matching badges” in
+`apps/web/e2e/assistant-thread-limits.spec.ts` checks the hatch and accessible value.
+
+**Composer queue.** Keep queued messages, including those being steered from the queue, in
+strips inside the composer card above the draft, so the draft and its delivery controls stay
+together. The edit strip comes first and a delivery failure uses the notice slot, with its
+status and Dismiss still on the queue row (§11.2).
+`apps/web/src/components/SessionDetail.tsx` mounts the edit strip and
+`apps/web/src/components/QueuedMessages.tsx` inside `.composer-box`.
+`apps/web/e2e/conversation-steering.spec.ts` checks “the queue stays inside the shared card
+across sizes and states” and “an Assistant thread has room for its waiting dock, notice, and queue”.
 
 **Session notice slot.** `SessionNoticeSlot` (`apps/web/src/components/SessionNoticeSlot.tsx`) is that
 slot: the first child of the composer column, on the composer's width and gutters. It takes a list of
@@ -3088,7 +3228,7 @@ exactly one: the most severe, then the lowest rank.
   so both can wait in the slot; every composer entry clears when the draft changes or the next send is
   accepted. A command that keeps the attached images for the next message is an info entry ("/review
   doesn't send images. They stay here for your next message."), dismissible like other info entries.
-  Nothing renders inside the composer card or between it and the slot.
+  These feedback entries stay in the slot. The queue and its edit strip are part of the card.
 - **Composer action errors** (#2511): every other action that reports through the slot (Cancel,
   Dismiss and Retry on a pending message, Stop Turn, Rewind, Fork, Recover Session, Restart, Retry
   Setup, an @ reference, Steer and Queue Again) follows the same rule, under its own title
@@ -3232,8 +3372,19 @@ action row while the slot is at most 480px wide, as in the session notice slot.
   under the head at the list's 8px pad, none is cut, and what the head leaves of its last row is space
   under the last whole row, just above the divider.
 
-**Request dock.** Pending permission requests and questions dock directly above the composer, in the
-notice slot, in attention priority order. The dock is the only amber surface for a request, and it
+**Assistant waiting dock.** The pending-request position above the composer uses one outlined
+**Waiting for You** container for different request kinds, including tool approvals, questions
+and owner confirmations. Page one request at a time with **Previous Request** and **Next Request**.
+**Show All** puts the requests in one scrolling list within that container, and **Show One**
+returns to paging. This keeps the composer and transcript available as requests accumulate.
+The notice slot can stay below the dock, including when it holds a spending notice. Use the
+action order in §3.2. `apps/web/src/components/AssistantWaitingDock.tsx` renders the dock.
+`apps/web/e2e/assistant-waiting-dock.spec.ts` checks “three requests page individually and share
+one outlined dock in Show All” and “the dock and 320% spending notice fit above the composer
+without overlap”.
+
+**Session request dock.** Pending permission requests and questions dock directly above the
+composer, in the notice slot, in attention priority order. The dock is the only amber surface for a request, and it
 follows these rules so it never crowds out the conversation it asks about:
 
 - **Mobile questions have two states** (#3308). In a full session, a question starts as the single
@@ -3305,7 +3456,7 @@ follows these rules so it never crowds out the conversation it asks about:
   Required" in the danger tone after a provider restart), owner and time; then the question's header
   with "Choose one", "Choose any" or "Optional" as 12px dim text, the question as the title, its
   context, and its options as ChoiceRows (§8.4) whose last row is **Something Else…**, which opens a
-  text field in the step. Each description is one line; the chosen row shows all of it. The footer is
+  text field in the step (on a touch phone, the composer: see Answer Mode below). Each description is one line; the chosen row shows all of it. The footer is
   Dismiss (ghost) at the far left, "Question 2 of 3" with step dots when there are several, Back from
   step 2, and Next or **Submit Answers** as the one primary, last; on a narrow card the step count
   takes its own row above the buttons. Nothing is marked before Next or Submit Answers: then the
@@ -3342,7 +3493,7 @@ follows these rules so it never crowds out the conversation it asks about:
   place underneath, hidden (`visibility: hidden`, so it takes no pointer, focus or screen reader),
   and is where it was when the question collapses. While it is read, the dock keeps that question's
   card: a request that arrives ahead of it waits behind "+N More", and reading back does not shrink
-  the dock to its strip. The composer and the one-line queue tray (§11.2) stay below it.
+  the dock to its strip. The composer card, including its queue (§11.2), stays below it.
   **Workflow decision reading mode** (#2874): a docked workflow decision, including UI evidence,
   offers **Expand Decision** in its head line (`.btn.sm.ghost`, chevron, icon-only below 760px with
   the same accessible name). It becomes **Collapse Decision** in place, preserving focus, with
@@ -3483,6 +3634,24 @@ follows these rules so it never crowds out the conversation it asks about:
   request-keyed draft the card shares. A number key opens the panel before it chooses, and Jump to
   Question opens it and focuses its field. Below 760px Show Context, Show Where Asked and Jump to
   Question are icon buttons with the same accessible names.
+- **A touch phone types Something Else in the composer** (#4714). A card field with the software
+  keyboard open gets a sliver of the reading column and scrolls one line sideways. So on a touch phone
+  (`TOUCH_PHONE_MEDIA`), choosing Something Else on the form's card opens Answer Mode on it, whichever
+  style answers questions. The draft and the step are stored first, because the card leaves the dock
+  in that same commit. While the card waits again, Something Else's field is a `.question-handoff`
+  button drawn as a field, holding the answer so far (three lines) or "Type your answer", which opens
+  Answer Mode again. In Answer Mode the head reads "Answering Question 1 of 2" (or "Answering the
+  Question"), with an icon-only **Show Options** / **Hide Options** (Lucide `List`) in Show
+  Context's place. The question keeps one line, and the context and options wait behind Show
+  Options. The field is labelled "Something Else" in a dim small line above it, where a phone's
+  width never cuts it short. It is a `textarea` that wraps and grows to six lines, then scrolls itself. Its `enterkeyhint`
+  is Next or Send, Enter moves on as on the line field, and Shift+Enter starts a line. The mic
+  (as the composer bar's, #2193) dictates into it. Dictation ends with its mic: on Next, Back or
+  sending, on choosing an offered option, and when the runner goes offline. The usage triggers step
+  aside to leave the keyboard room. An answer with a format of its own (an email, a number, a date)
+  keeps the card's field and its keyboard. So does every question of a request with a secret: a
+  secret typed on the card lives in its memory alone, and Answer Mode takes the card off the dock.
+  Fine pointers are unchanged.
 
 ### 13.3 Page Banner
 
@@ -3536,8 +3705,11 @@ so it is the Restart to Install Update confirmation (§13.1), never a banner or 
 - Archived Sessions uses a 960px list of two-line, 56px rows (§5.2), or 76px with a labelled,
   highlighted search snippet. Each row opens on click or Enter; its title is also a link.
   Project and Location form one fact, with Location omitted when equal to Project. One exception
-  badge follows the title, moving before the meta on phones. Time and the fixed action slot stay
-  trailing on desktop; phones keep only More Actions. It never folds table columns.
+  badge follows the title, moving before the meta on phones. Time and the action slot stay
+  trailing, with only More Actions on phones. The row timestamp and its full tooltip follow Sort
+  (Recently Archived, Last Activity, or Newest Created). Recently Archived falls back to last
+  activity or creation for sessions with no archive time. The list reports the matching total
+  and the visible range when paginated. Sort and search are restored from `history.state`.
 
 ---
 
@@ -3547,7 +3719,7 @@ so it is the Restart to Install Update confirmation (§13.1), never a banner or 
 
 | Element | Phone behavior |
 | --- | --- |
-| Rail | Bottom tab bar, 56px + safe area, **labeled** (24px icon + 11px label). Default slots: Sessions, Projects, Connections, Automations, More. Experimental destinations never take a primary slot by default. Active: accent icon and label plus a tinted pill behind the icon (not a bar below it). `phoneBarViews()` in `rail-preferences.ts` is the one source for the slots: an optional per-instance `phoneBar` list replaces the default, and a hidden or turned-off slot is filled in place by the next visible non-experimental destination in rail order. From 600px the tabs keep a 480px centered measure. |
+| Rail | Bottom tab bar, 56px + safe area, **labeled** (24px icon + 11px label). Default slots: Sessions, Assistants, Projects, Connections, More. Active: accent icon and label plus a tinted pill behind the icon (not a bar below it). `phoneBarViews()` in `rail-preferences.ts` is the one source for the slots: an optional per-instance `phoneBar` list replaces the default, and a hidden slot is filled in place by the next visible destination in rail order. From 600px the tabs keep a 480px centered measure. |
 | More | A real bottom sheet with a scrim and a 48px "More" title row over a 1px `--border` hairline; rows 48px with icons; the title and the rows' content start at the 16px gutter, as in every menu sheet; Settings last after a full-width separator. It holds every other visible destination in rail order. A tap opens it focused on the sheet itself, with no ring; closing it hands focus back to More only from the keyboard (Escape, or Enter on a row). At 420px tall and below the rows form two columns, so every row fits a 568×320 screen. While a destination in the sheet needs the user, the More tab carries one mark for them all (§11.4). |
 | App bar | 48px: ‹ Back (on detail routes) or nothing, title 16/600 (truncates), trailing icons (search, primary `+`, ⋯), in that order to the eye and to Tab. The `+` is an `.icon-btn` like Search, never a filled primary: transparent at rest, `--text-dim`, named and titled by the primary's label. Icons are 36px visual with 44px hit areas, as in the settled phone session header. No page description. |
 | Page header actions | Primary as `+` icon (accessible name "New Skill"), all others in ⋯ sheet. |
@@ -3580,7 +3752,7 @@ so it is the Restart to Install Update confirmation (§13.1), never a banner or 
   (Metric, the Range menu button, Group By and About These Numbers) on one line (#3010).
 - Session and detail bars: the status badge collapses to a dot + label only if it fits, else a dot
   with the label in its tooltip, keeping the session bar's `+N`; the project crumb is dropped;
-  text buttons become icon buttons with tooltips. `DetailBar` (Run, Pod, Project) does this now. Its
+  text buttons become icon buttons with tooltips. `DetailBar` (Run, Project) does this now. Its
   badge becomes a dot, with the label in the tooltip, when keeping the full badge would leave the
   truncated title under 200px (`DETAIL_TITLE_READABLE_PX`). A `primary` or `secondary` that carries
   an `icon` becomes a square icon button whose label is its tooltip and accessible name. The session
@@ -3759,8 +3931,8 @@ Never use CSS `text-transform` to achieve either. Enum values pass through `stat
 | Current | New |
 | --- | --- |
 | `.topbar` (title-only), `.view-heading`, `.skills-heading`, `.automation-heading`, `.projects-intro`, in-page `h2` | `PageHeader` → `.page-header` (`.page-title`, `.page-desc`, `.page-actions`, `.page-tabs`) |
-| `.topbar-create` (Runs `btn.sm`, Pods `icon-btn +`) | Page header primary `.btn.primary` with `+` icon |
-| `.detail-head` + `←` glyph (Run, Pod), session `.detail-head` | `.detail-bar` |
+| `.topbar-create` (Runs `btn.sm`) | Page header primary `.btn.primary` with `+` icon |
+| `.detail-head` + `←` glyph (Run), session `.detail-head` | `.detail-bar` |
 | `.btn` (padding-sized, 34px) | `.btn` (`--control-h`, secondary look) |
 | `.btn.sm` (26px) | `.btn.sm` (28px) |
 | `.btn.primary` gradient | `.btn.primary` flat |
@@ -3772,7 +3944,7 @@ Never use CSS `text-transform` to achieve either. Enum values pass through `stat
 | `.plus-section`, `.menu-label` (uppercase) | `.menu-label` (Title Case, `--type-label`) |
 | `.modal-head h2` 15px, `.modal-body` 18px pad, `.modal-foot` 14/18 pad | `.modal-head .modal-title` (`--type-title`), `.modal-body` (20), `.modal-foot` (16/20) |
 | `ConfirmationDialog` sentence-case question titles, default "Continue" | Title Case action titles, verb-matched confirm label; `.modal.sm` |
-| `.status-badge`, `.inbox-status-pill`, `.background-work-badge`, `.automation-state`, `.pod-status`, `.pod-orchestration-status`, `.workflow-status`, `.connection-status`, `.subscription-state`, `.loc-kind`, `.project-availability`, `.access-role-badge`, tool-row uppercase pills, receipt rectangles | `.status` (`.sm`/`.md`, `.inline`, tone classes `.t-info/.t-success/.t-warning/.t-danger/.t-neutral`) |
+| `.status-badge`, `.inbox-status-pill`, `.background-work-badge`, `.automation-state`, `.workflow-status`, `.connection-status`, `.subscription-state`, `.loc-kind`, `.project-availability`, `.access-role-badge`, tool-row uppercase pills, receipt rectangles | `.status` (`.sm`/`.md`, `.inline`, tone classes `.t-info/.t-success/.t-warning/.t-danger/.t-neutral`) |
 | `.tag`, `.tag-machine`, `.tag-agent`, `.tag-wt`, `.atag`, `.os-badge`, `.cctx-chip` | plain meta (`.meta-item`) or `.chip` (neutral) |
 | `.tab-count`, `.group-count` | `.count` (plain) or `.count-badge` (attention) |
 | rail `.rail-badge`, More sheet `.rail-more-count` (removed, #1967) | `CountBadge`, or `.rail-attention-dot` for Connections (§11.4) |
@@ -3787,7 +3959,7 @@ Never use CSS `text-transform` to achieve either. Enum values pass through `stat
 | `.inbox-tab`, `.connections-tabs > button`, `.settings-nav` on phone | `.tabs` / `.tab` |
 | `.ui-select-trigger` (160px min, content width), native `<select>` | `.select-trigger` (full width in `.field`, list min 280px) |
 | `ui/ChoiceControls` `Checkbox` (native 13px) | `.checkbox` + `.switch` |
-| `ChoiceCards` (`.ui-choice-cards`, `.ui-choice-card*`, trailing `.ui-choice-mark`), `.workflow-preset`, `.agent-pick`, `.pod-member-pick`, `.access-choice`, the People member checklist | `ChoiceRows` (`.choice-row`, leading `.radio-mark` / `.checkbox-mark`) or `ChoiceList` (`.choice-list`) (#1952) |
+| `ChoiceCards` (`.ui-choice-cards`, `.ui-choice-card*`, trailing `.ui-choice-mark`), `.workflow-preset`, `.agent-pick`, `.access-choice`, the People member checklist | `ChoiceRows` (`.choice-row`, leading `.radio-mark` / `.checkbox-mark`) or `ChoiceList` (`.choice-list`) (#1952) |
 | `.field` / `.access-form` (two systems) | `.field` (label, control, helper/error) |
 | `.ui-row`, `.ui-row-choice`, `.orchestrator-number-row`, `.orchestrator-policy-control`, `.rail-order-row`, `.agent-defaults-editor` grids | `.setting-row` (the row components moved with #2947 and Settings' hand-built rows with #3019; `.agent-defaults-editor` moves with #3024, and New Session's `.orchestrator-policy-control` with its own unit). `.rail-order-row` became the Navigation editor's fixed-column `.rail-nav-row` (#3021, §8.2) |
 | `.usage-table`, `.skills-table`, assignment matrix | `.table` (fixed layout) with phone row fallback |
@@ -3840,7 +4012,7 @@ document) rather than appending to the area where it was first needed. The timel
 over four regions of the stylesheet today, which is how one component drifts into several recipes.
 
 Two engineering fixes are not visual but cause visual bugs: key detail views by
-entity id (`RunDetail`, `PodDetail`) so drafts and errors do not carry across resources, and guard list
+entity id (`RunDetail`) so drafts and errors do not carry across resources, and guard list
 views on snapshot load and connection state so they render Loading or Reconnecting instead of a
 "No … Yet" empty state (§12.5).
 
@@ -3890,8 +4062,7 @@ green. Area work adopts the component instead of writing the class again.
 
 The merged-away names (`.kv`, `.kv-list`, `.copy-field`, `.drop-up`, `.modal-backdrop.nested`,
 `.masked-field`, `.how-steps`, `.tools-group`, `.progress` and a bare `.listbox`) are never
-written. The Automations workflow step list is a different component from `.steps`, and takes a
-local name so the two do not collide.
+written.
 
 **Already delivered** (no promotion needed):
 
@@ -3917,7 +4088,7 @@ local name so the two do not collide.
 - **Sessions:** `.srow`, `.activity`, `.bar-picker`, `.bar-strip`, `.board`/`.bcol`/`.bcard`,
   `.notice.inset`, `.preset-grid`.
 - **Session Chrome:** `.ps` family, `--summary-w`.
-- **Composer:** `--composer-ctl`, `.composer-btn`, `.model-chip`, `.picker*`, `.queue`,
+- **Composer:** `--composer-ctl`, `.composer-btn`, `.model-chip`, `.picker*`, `.composer-queue`,
   `.composer-mode`.
 - **Approvals:** `.request`, the decision record row, evidence tiles and viewer, `.policy-row`.
 - **Right Panel:** `.seg.fit`, `.selbar`, `.outdated`.
@@ -3956,7 +4127,7 @@ with the Instances cards, #3002.)
 | Literal spacing, radius drift, no nesting rule | §2.4, §2.5 |
 | No page header; duplicate titles; inverted type scale; ragged action rows | §4.2, §3.2, §3.3 |
 | No page container; six left edges | §4.5 |
-| Three back patterns; triple chrome on Run and Pod | §4.3 |
+| Three back patterns; triple chrome on Run | §4.3 |
 | Buttons stretch to full-width bars; buttons wrap to 2 lines | §3.1 rules |
 | Accent overload; focus ring on page title, dialogs, panes | §2.2, §16.1 |
 | Tracked all-caps labels; `text-transform` Title Case shims | §2.3, §17.1 |
@@ -4037,9 +4208,11 @@ These trade-offs are deliberate. Keep them in mind when a screen seems to argue 
    other list that stays anchored on phones (§9.1).
 10. **Model Settings is a popover of menu rows.** Model Settings (#2191) holds a segmented Context
     Window (§10.2), which a menu cannot contain, so it is a §9.2 popover (`role="dialog"`) of
-    labelled radio groups. Its Model, Reasoning Effort and Service Tier choices keep §9.1's rows
-    and trailing check, so the popover takes the menu's 4px inset instead of 16px, and it is 536px
-    wide when it has two columns. In those groups the arrow keys move between options without
+    labelled radio groups. The overview shows the selected Reasoning Effort and Speed in one row
+    each, above the model list. A row opens its choices in place, using the same Back and Escape
+    behavior as Session Usage. Choosing a value returns to the overview with focus on that row.
+    Model and selector options keep §9.1's rows and trailing check, so the popover uses the menu's
+    4px inset. In those groups the arrow keys move between options without
     choosing one, and Enter or Space chooses, as in the menu it replaced. Every choice is a live
     configuration request and a model change resets the effort, so arrowing past a model must not
     choose it. The segmented Context Window keeps §10.2's arrows-select behavior.

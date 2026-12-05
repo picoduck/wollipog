@@ -44,6 +44,10 @@ import type {
   AgentContext,
 } from "@wollipog/protocol";
 import { runContextCommand } from "./context-command.js";
+// Function-level use only: campaign-forge-status imports this module's check-rollup helpers.
+import { contextGhRunner, type GhRunner } from "./campaign-forge-status.js";
+import { githubMergeQueueFacts } from "./pull-request-queue.js";
+import { mergePullRequest, readPullRequestMergeFacts } from "./pull-request-merge.js";
 
 export { safeHttpUrl };
 
@@ -80,6 +84,10 @@ const GLAB_TIMEOUT_MS = 45_000;
 const FORGE_MAX_BUFFER = 8 * 1024 * 1024;
 const GITLAB_REVIEW_PAGE_SIZE = 100;
 const GITLAB_REVIEW_MAX_PAGES = 5;
+// GitLab caps a merge request's changes_count at "1000+", so ten full pages cover every count it
+// reports exactly; anything larger is already incomplete.
+const GITLAB_DIFF_PAGE_SIZE = 100;
+const GITLAB_DIFF_MAX_PAGES = 10;
 
 const GH_REVIEW_QUERY = `query($owner:String!,$name:String!,$number:Int!,$cursor:String){
   repository(owner:$owner,name:$name){
@@ -1554,8 +1562,40 @@ const ghPrCache = new Map<string, { at: number; pr: GitPrSummary | null; checks:
 
 /** Test-only: drop forge summary caches. */
 export function clearGhPrCacheForTests(): void {
+  clearForgeSummaryCaches();
+}
+
+/** Drop cached forge summaries after a forge mutation, so the next summary reads it back. */
+function clearForgeSummaryCaches(): void {
   ghPrCache.clear();
   forgeSummaryCache.clear();
+}
+
+/** `gh` in the current execution context and `cwd`. */
+function branchGhRunner(cwd: string): GhRunner {
+  return contextGhRunner(executionContext.getStore() ?? { kind: "native" }, cwd);
+}
+
+/** The open-or-not GitHub pull request for the branch checked out in `cwd`, read fresh (#604). A
+ * GitLab remote, a missing PR, or a failed read is a sentence for the person instead. */
+async function branchPullRequest(cwd: string): Promise<{ url: string } | { unavailable: string }> {
+  const remoteUrl = (await gitSoft(cwd, ["remote", "get-url", "origin"])).trim();
+  const remote = parseForgeRemote(remoteUrl) ?? credentialFreeGitHubRemote(remoteUrl);
+  if (remote?.provider === "gitlab") {
+    return { unavailable: "Merging from Wollipog supports GitHub pull requests only; merge this merge request on GitLab." };
+  }
+  const outcome = await branchGhRunner(cwd)(["pr", "view", "--json", "url"]);
+  const url = outcome.code === null ? safeHttpUrl((jsonObject(parseJsonSoft(outcome.stdout)) ?? {}).url) : null;
+  if (!url) return { unavailable: "This branch has no pull request GitHub could find." };
+  return { url };
+}
+
+function parseJsonSoft(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
 }
 
 type JsonObject = Record<string, unknown>;
@@ -2150,6 +2190,36 @@ async function forgeReviewSync(cwd: string): Promise<ForgeReviewSyncInfo> {
   return gitlabReviewSync(cwd, readiness.remote);
 }
 
+/** One validated GitLab /diffs entry as a git patch section. Paths are refused when unsafe; a
+ * file whose content GitLab withheld or cannot explain is returned but marked incomplete. */
+function gitlabDiffEntryPatch(entry: unknown): { patch: string; incomplete: boolean } {
+  const change = jsonObject(entry);
+  const path = githubReviewPath(change?.new_path);
+  const oldPath = githubReviewPath(change?.old_path);
+  if (!path || !oldPath || /[\x00-\x1f\x7f]/.test(path + oldPath) || typeof change?.diff !== "string") throw new Error("GitLab returned invalid diff paths");
+  // Modes are interpolated into the patch, so only octal strings are used; "0" is GitLab's
+  // absent side of an added or deleted file.
+  const mode = (value: unknown) => typeof value === "string" && /^[0-7]{1,6}$/.test(value) ? value : null;
+  const aMode = mode(change.a_mode);
+  const bMode = mode(change.b_mode);
+  let incomplete = change.collapsed === true || change.too_large === true || !aMode || !bMode;
+  const modeChanged = !!aMode && !!bMode && !change.new_file && !change.deleted_file && aMode !== bMode;
+  // An empty diff is explained by a rename, or by a mode-only change when GitLab (18.4+) states
+  // explicitly that no content was withheld.
+  const explained = change.renamed_file === true || (modeChanged && change.collapsed === false && change.too_large === false);
+  if (!change.diff && !explained) incomplete = true;
+  const header = change.new_file ? (bMode ? `new file mode ${bMode}\n` : "")
+    : change.deleted_file ? (aMode ? `deleted file mode ${aMode}\n` : "")
+    : modeChanged ? `old mode ${aMode}\nnew mode ${bMode}\n` : "";
+  return {
+    incomplete,
+    patch: `diff --git a/${oldPath} b/${path}\n` + header
+      + (change.renamed_file ? `rename from ${oldPath}\nrename to ${path}\n` : "")
+      + `--- ${change.new_file ? "/dev/null" : `a/${oldPath}`}\n+++ ${change.deleted_file ? "/dev/null" : `b/${path}`}\n`
+      + change.diff + "\n",
+  };
+}
+
 /** Read only the origin's exact request. URLs never select another host or repository. */
 export async function loadRequestDiff(
   remote: ForgeRemote,
@@ -2183,8 +2253,10 @@ export async function loadRequestDiff(
         !headOid || !baseOid || !targetOid || !baseRef || !headRef) {
       throw new Error("the forge returned invalid request revisions");
     }
+    // GitLab's changes_count is a string, capped at "1000+", that fills in asynchronously; it is
+    // compared before and after the diff pages like the revisions.
     return { headOid, baseOid, targetOid, baseRef, headRef, state: value?.state,
-      files: value?.changed_files, additions: value?.additions, deletions: value?.deletions };
+      files: github ? value?.changed_files : value?.changes_count, additions: value?.additions, deletions: value?.deletions };
   };
   const before = metadata(await read(["api", endpoint]));
   let diffBaseOid = before.baseOid;
@@ -2198,28 +2270,42 @@ export async function loadRequestDiff(
     diffBaseOid = mergeBase;
     raw = await read(["api", endpoint, "-H", "Accept: application/vnd.github.diff"]);
   } else {
-    // /changes carries diff_refs and overflow on supported GitLab API v4 servers. Failure on
-    // a future API does not fall back to a local comparison or unvalidated raw patch.
-    const response = await read(["api", `${endpoint}/changes`]);
-    const changesMeta = metadata(response);
-    if (JSON.stringify(changesMeta) !== JSON.stringify(before)) throw new Error("the request changed while its diff was loading — reload");
-    const value = jsonObject(JSON.parse(response))!;
-    if (!Array.isArray(value.changes) || typeof value.overflow !== "boolean") throw new Error("GitLab returned incomplete diff metadata");
-    incomplete = value.overflow;
-    expectedFiles = /^\d+$/.test(String(value.changes_count)) ? Number(value.changes_count) : null;
-    raw = value.changes.map((entry) => {
-      const change = jsonObject(entry);
-      const path = githubReviewPath(change?.new_path);
-      const oldPath = githubReviewPath(change?.old_path);
-      if (!path || !oldPath || /[\x00-\x1f\x7f]/.test(path + oldPath) || typeof change?.diff !== "string") throw new Error("GitLab returned invalid diff paths");
-      if (change.collapsed || change.too_large) incomplete = true;
-      if (!change.diff && !change.renamed_file) incomplete = true;
-      return `diff --git a/${oldPath} b/${path}\n`
-        + (change.new_file ? "new file mode 100644\n" : change.deleted_file ? "deleted file mode 100644\n" : "")
-        + (change.renamed_file ? `rename from ${oldPath}\nrename to ${path}\n` : "")
-        + `--- ${change.new_file ? "/dev/null" : `a/${oldPath}`}\n+++ ${change.deleted_file ? "/dev/null" : `b/${path}`}\n`
-        + change.diff + "\n";
-    }).join("");
+    // GitLab 15.7+ /diffs (the replacement for the deprecated /changes) is a paginated file list
+    // without diff_refs, overflow or a total. The detail reads before and after every page pin the
+    // revisions and changes_count; completeness comes from that count, the page bounds and the
+    // per-file flags. Failure never falls back to /changes, a local comparison or a raw patch.
+    const count = typeof before.files === "string" && /^\d+$/.test(before.files) ? Number(before.files) : null;
+    expectedFiles = count;
+    const pageLimit = count === null ? GITLAB_DIFF_MAX_PAGES : Math.min(GITLAB_DIFF_MAX_PAGES, Math.max(1, Math.ceil(count / GITLAB_DIFF_PAGE_SIZE)));
+    const readPage = async (page: number) => {
+      const response = await read(["api", `${endpoint}/diffs?per_page=${GITLAB_DIFF_PAGE_SIZE}&page=${page}`]);
+      let parsed: unknown;
+      try { parsed = JSON.parse(response); } catch { throw new Error("GitLab returned an invalid diff page"); }
+      if (!Array.isArray(parsed) || parsed.length > GITLAB_DIFF_PAGE_SIZE) throw new Error("GitLab returned an invalid diff page");
+      return parsed;
+    };
+    const parts: string[] = [];
+    let bytes = 0;
+    let lastPageFull = false;
+    for (let page = 1; page <= pageLimit; page += 1) {
+      const entries = await readPage(page);
+      for (const entry of entries) {
+        const part = gitlabDiffEntryPatch(entry);
+        if (part.incomplete) incomplete = true;
+        bytes += Buffer.byteLength(part.patch);
+        if (bytes > FORGE_MAX_BUFFER) throw new Error("the request diff exceeds this machine's display limit — open the forge");
+        parts.push(part.patch);
+      }
+      lastPageFull = entries.length === GITLAB_DIFF_PAGE_SIZE;
+      if (!lastPageFull) break;
+    }
+    if (lastPageFull) {
+      // A count of "1000+" (or none) is already incomplete. An exact count whose last allowed page
+      // is full needs one sentinel page to prove nothing follows; its entries are never admitted.
+      if (count === null) incomplete = true;
+      else if ((await readPage(pageLimit + 1)).length > 0) incomplete = true;
+    }
+    raw = parts.join("");
   }
   if (Buffer.byteLength(raw) > FORGE_MAX_BUFFER) throw new Error("the request diff exceeds this machine's display limit — open the forge");
   const files = parseDiff(raw);
@@ -2257,7 +2343,11 @@ async function requestDiff(cwd: string, requestUrl: string): Promise<GitRequestD
 
 /** The PR + checks for the branch checked out in `cwd`, via gh. Null when gh is missing,
  * unauthenticated, the repo isn't on GitHub, or the branch has no PR — never a throw. */
-export async function ghPrSummary(cwd: string, runCommand: typeof runContextCommand = runContextCommand): Promise<{ pr: GitPrSummary | null; checks: GitChecksSummary | null }> {
+export async function ghPrSummary(
+  cwd: string,
+  runCommand: typeof runContextCommand = runContextCommand,
+  readMergeQueue: typeof githubMergeQueueFacts = githubMergeQueueFacts,
+): Promise<{ pr: GitPrSummary | null; checks: GitChecksSummary | null }> {
   const context = executionContext.getStore() ?? { kind: "native" as const };
   const cacheKey = `${context.kind === "wsl" ? `wsl:${context.distro}` : "native"}:${cwd}`;
   const hit = ghPrCache.get(cacheKey);
@@ -2300,6 +2390,12 @@ export async function ghPrSummary(cwd: string, runCommand: typeof runContextComm
         jobsIncomplete: latestCheckContexts(d.statusCheckRollup).length > 100,
         url: `${url.replace(/\/$/, "")}/checks`,
       } : null;
+      // v381 (#604): the queue entry and any removal, which `gh pr view` cannot read. A failed read
+      // leaves the field absent (unknown), never "not queued".
+      if (pr.state.toUpperCase() === "OPEN") {
+        const mergeQueue = await readMergeQueue(url, contextGhRunner(context, cwd, {}, runCommand));
+        if (mergeQueue) pr.mergeQueue = mergeQueue;
+      }
     }
   } catch {
     // gh absent/unauth/no PR — the card simply hides the PR/checks rows.
@@ -3104,130 +3200,6 @@ export function resolveGitActionExecution(
   };
 }
 
-export interface PodReconciliationSessionMeta {
-  workspaceId: string | null;
-  worktreePath: string | null;
-  context?: AgentContext;
-}
-
-/** Resolve the two runner-owned worktree paths and execution boundary before any git command.
- * This is deliberately independent of control-plane claims: the box store is authoritative. */
-export function validatePodReconciliationMetadata(
-  requestedTargetPath: string,
-  target: PodReconciliationSessionMeta | null,
-  source: PodReconciliationSessionMeta | null,
-): { sourceWorktreePath: string; context: AgentContext } {
-  if (!target?.worktreePath || cleanGitPath(target.worktreePath) !== cleanGitPath(requestedTargetPath)) {
-    throw new Error("target reconciliation path does not match runner-owned session metadata");
-  }
-  if (!source?.worktreePath) throw new Error("source reconciliation session has no runner-owned worktree");
-  if (cleanGitPath(source.worktreePath) === cleanGitPath(target.worktreePath)) {
-    throw new Error("pod reconciliation requires distinct source and target worktrees");
-  }
-  if (!target.workspaceId || source.workspaceId !== target.workspaceId) {
-    throw new Error("pod reconciliation requires source and target sessions in the same workspace");
-  }
-  const targetContext = target.context ?? { kind: "native" };
-  const sourceContext = source.context ?? { kind: "native" };
-  if (targetContext.kind !== sourceContext.kind ||
-      (targetContext.kind === "wsl" && sourceContext.kind === "wsl" && targetContext.distro !== sourceContext.distro)) {
-    throw new Error("pod reconciliation requires source and target sessions in the same execution context");
-  }
-  return { sourceWorktreePath: source.worktreePath, context: targetContext };
-}
-
-async function restoreReconciliationTarget(cwd: string, targetHead: string): Promise<void> {
-  const mergeHead = (await gitSoft(cwd, ["rev-parse", "-q", "--verify", "MERGE_HEAD"])).trim();
-  if (mergeHead) {
-    try {
-      await git(cwd, ["merge", "--abort"], { timeoutMs: 120_000 });
-    } catch {
-      // Fall through to the exact immutable target reset below.
-    }
-  }
-  let restoredHead = (await git(cwd, ["rev-parse", "HEAD"])).trim();
-  let restoredStatus = await git(cwd, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
-  if (restoredHead !== targetHead || restoredStatus) {
-    await git(cwd, ["reset", "--hard", targetHead], { timeoutMs: 120_000 });
-    await git(cwd, ["clean", "-fd"], { timeoutMs: 120_000 });
-    restoredHead = (await git(cwd, ["rev-parse", "HEAD"])).trim();
-    restoredStatus = await git(cwd, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
-  }
-  if (restoredHead !== targetHead || restoredStatus) {
-    throw new Error("reconciliation failed and the target worktree could not be proven restored to its original clean head");
-  }
-}
-
-/** Merge one runner-owned session worktree into another without ever sharing a writable
- * filesystem. Both worktrees must be clean and backed by the same git common directory. A
- * conflict is fully aborted and verified back at the exact target head before it is reported. */
-export async function runPodReconcile(
-  targetCwd: string,
-  sourceCwd: string,
-  action: Extract<GitAction, { kind: "pod_reconcile" }>,
-): Promise<NonNullable<GitActionData["podReconciliation"]>> {
-  await Promise.all([assertWorktree(targetCwd), assertWorktree(sourceCwd)]);
-  if (cleanGitPath(targetCwd) === cleanGitPath(sourceCwd)) {
-    throw new Error("pod reconciliation requires distinct source and target worktrees");
-  }
-  const [targetDirty, sourceDirty, targetCommon, sourceCommon, targetHead, sourceHead] = await Promise.all([
-    git(targetCwd, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]),
-    git(sourceCwd, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]),
-    git(targetCwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"]),
-    git(sourceCwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"]),
-    git(targetCwd, ["rev-parse", "HEAD"]),
-    git(sourceCwd, ["rev-parse", "HEAD"]),
-  ]);
-  if (targetDirty) throw new Error("target member worktree must be clean before reconciliation");
-  if (sourceDirty) throw new Error("source member worktree must be clean and committed before reconciliation");
-  if (cleanGitPath(targetCommon) !== cleanGitPath(sourceCommon)) {
-    throw new Error("pod reconciliation requires source and target worktrees from the same git repository");
-  }
-  const target = targetHead.trim();
-  const source = sourceHead.trim();
-  if (!/^[0-9a-f]{40,64}$/.test(target) || !/^[0-9a-f]{40,64}$/.test(source)) {
-    throw new Error("pod reconciliation could not resolve immutable source and target heads");
-  }
-  const mergeBase = (await git(targetCwd, ["merge-base", target, source])).trim();
-  try {
-    await git(targetCwd, ["merge-base", "--is-ancestor", source, target]);
-    return { status: "already_applied", sourceHead: source, targetHead: target, mergeBase, resultHead: target };
-  } catch {
-    // Non-zero means source is not already contained. Both commits and their common repository
-    // were proven above, so continue to the guarded merge.
-  }
-
-  try {
-    await git(
-      targetCwd,
-      [
-        "-c", "user.name=Wollipog",
-        "-c", "user.email=wollipog@localhost",
-        "merge", "--no-ff", "--no-edit", "--no-verify", "-m", action.message.slice(0, 240), source,
-      ],
-      { timeoutMs: 120_000 },
-    );
-  } catch (error) {
-    const conflicts = (await gitSoft(targetCwd, ["diff", "--name-only", "--diff-filter=U", "-z"]))
-      .split("\0").filter(Boolean).slice(0, 100);
-    await restoreReconciliationTarget(targetCwd, target);
-    if (conflicts.length > 0) {
-      return { status: "conflicted", sourceHead: source, targetHead: target, mergeBase, conflictPaths: conflicts };
-    }
-    throw error;
-  }
-
-  const resultHead = (await git(targetCwd, ["rev-parse", "HEAD"])).trim();
-  const [firstParent, secondParent] = (await git(targetCwd, ["rev-parse", "HEAD^1", "HEAD^2"]))
-    .trim().split(/\s+/);
-  const finalStatus = await git(targetCwd, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
-  if (firstParent !== target || secondParent !== source || finalStatus) {
-    await restoreReconciliationTarget(targetCwd, target);
-    throw new Error("reconciliation merge did not produce the expected clean two-parent commit");
-  }
-  return { status: "applied", sourceHead: source, targetHead: target, mergeBase, resultHead };
-}
-
 /** Run a git action and return its typed result. `ctx` carries the session kind (worktree
  * assertion + branch-relative scopes) and the last-turn snapshot tree from the box store. */
 export async function runGitAction(cwd: string, action: GitAction, ctx: GitActionContext): Promise<GitActionData> {
@@ -3275,8 +3247,22 @@ export async function runGitAction(cwd: string, action: GitAction, ctx: GitActio
       return await stageLines(cwd, action, ctx);
     case "discard_file":
       return await discardFile(cwd, action, ctx);
-    case "pod_reconcile":
-      throw new Error("pod reconciliation requires runner-owned source session metadata");
+    case "merge_readiness": {
+      const branch = await branchPullRequest(cwd);
+      if ("unavailable" in branch) return { mergeReadiness: { facts: null, unavailable: branch.unavailable } };
+      const read = await readPullRequestMergeFacts(branch.url, branchGhRunner(cwd));
+      return { mergeReadiness: read.ok ? { facts: read.facts } : { facts: null, unavailable: read.reason } };
+    }
+    case "merge_pull_request": {
+      // The pull request for HEAD must still be the one the person confirmed.
+      const branch = await branchPullRequest(cwd);
+      if ("unavailable" in branch || branch.url !== action.pullRequestUrl) {
+        throw new Error("this branch's pull request is no longer the one you confirmed — reload and try again");
+      }
+      const mergeResult = await mergePullRequest(action, branchGhRunner(cwd));
+      clearForgeSummaryCaches();
+      return { mergeResult };
+    }
     case "open_pr": {
       // One-click flow: commit any uncommitted changes first, then push + open the PR.
       // Use the explicit commit message when provided, else the PR title.

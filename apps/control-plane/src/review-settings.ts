@@ -7,6 +7,7 @@ import {
   type OrchestratorReviewPolicy, type SessionReviewPolicySnapshot,
 } from "@wollipog/protocol";
 import { agentHarnessIdentityFor, parseAgentHarnessIdentity } from "./agent-harness-defaults.js";
+import { claudeStableAliasFamily } from "./claude-model-aliases.js";
 import type { ControlPlaneDb } from "./db.js";
 import type { HumanPrincipal } from "./identity.js";
 
@@ -97,6 +98,10 @@ export class ReviewSettingsStore {
       : { settings: structuredClone(DEFAULT_REVIEW_SETTINGS), source: "system_default" };
   }
   captureSessionPolicy(sessionId: string, userId: string | null, projectId: string | null, capture: ReviewPolicyCapture): void {
+    const policy = this.resolveSessionPolicy(userId, projectId, capture);
+    this.sql.prepare("INSERT INTO session_review_policy_snapshots(session_id,policy) VALUES (?,?)").run(sessionId, JSON.stringify(policy));
+  }
+  resolveSessionPolicy(userId: string | null, projectId: string | null, capture: ReviewPolicyCapture): SessionReviewPolicySnapshot {
     const effective = userId ? this.effective(userId, projectId) : { settings: DEFAULT_REVIEW_SETTINGS, source: "system_default" as const };
     const rule = effective.settings.reviewers.find(r => agentHarnessIdentityKey(r.implementer) === agentHarnessIdentityKey(capture.implementer));
     const fields = capture.fields;
@@ -106,7 +111,7 @@ export class ReviewSettingsStore {
     const matchingRule = rule?.harness === harness ? rule : undefined;
     const effort = fields.reviewEffort ?? matchingRule?.effort ?? "high";
     const requestedModel = fields.reviewModel ?? matchingRule?.model ?? null;
-    const policy: SessionReviewPolicySnapshot = {
+    return {
       reviewHarness: harness,
       reviewModel: requestedModel ?? (harness ? capture.resolveModel?.(harness, requestedModel, effort) : null) ?? null,
       reviewEffort: effort,
@@ -114,7 +119,6 @@ export class ReviewSettingsStore {
       configured: fixed || effective.source !== "system_default",
       source: fixed ? "campaign_policy" : effective.source,
     };
-    this.sql.prepare("INSERT INTO session_review_policy_snapshots(session_id,policy) VALUES (?,?)").run(sessionId, JSON.stringify(policy));
   }
   sessionPolicy(sessionId: string): SessionReviewPolicySnapshot | undefined {
     const row = this.sql.prepare("SELECT policy FROM session_review_policy_snapshots WHERE session_id=?").get(sessionId) as { policy: string } | undefined;
@@ -171,25 +175,16 @@ export class ReviewSettingsService {
 
 export class ReviewSettingsError extends Error { constructor(message: string, readonly status: number) { super(message); } }
 
-/** Null preserves the legacy launch exactly when there is no settings row. */
-export function configuredReview(db: ControlPlaneDb, session: SessionView, runner: RunnerView | null,
+export const ANTIGRAVITY_CROSS_FAMILY_REVIEW_REQUIRED =
+  "Full Control Google Antigravity workers require a cross-family reviewer even when Settings → Reviews allows same-family reviews. Choose a different worker model or reviewer.";
+
+/** Resolve and validate the same installation in both launch preflight and review admission. */
+export function resolveConfiguredReviewer(
+  runner: RunnerView | null, harness: "codex" | "claude-code", requestedModel: string | null | undefined, effort: string,
   resolveModelEffort: (config: { model?: string; effort?: string }, capabilities: AgentCapabilities | undefined,
-    driver: AgentDriverKind) => { value?: { model: string; effort: string }; error?: string }):
-  { harness: "codex" | "claude-code"; configuration: ReviewConfiguration } | null {
-  const scope = db.sessionScope(session.id);
-  const userId = db.reviewSettings.sessionUser(session.id) ?? (scope?.owner.kind === "user" ? scope.owner.userId : null);
-  const snapshot = db.reviewSettings.sessionPolicy(session.id);
-  if (!userId && !snapshot) return null;
-  const effective = userId ? db.reviewSettings.effective(userId, session.projectId ?? null)
-    : { settings: DEFAULT_REVIEW_SETTINGS, source: "system_default" as const };
-  if (snapshot ? !snapshot.configured : effective.source === "system_default") return null;
-  const agent = runner?.agents.find(a => a.id === session.agentId);
-  const identity = agent ? agentHarnessIdentityFor(agent) : { agentId: session.agentId ?? "unknown", driver: session.driver ?? "acp", context: { kind: "native" as const } };
-  const rule = effective.settings.reviewers.find(r => agentHarnessIdentityKey(r.implementer) === agentHarnessIdentityKey(identity));
-  const harness = snapshot ? snapshot.reviewHarness : rule?.harness ?? reviewerHarnessFor(session.driver);
-  if (!harness) throw new ReviewSettingsError("Choose a reviewer for this implementing harness in Settings → Reviews.", 409);
-  const requestedModel = snapshot ? snapshot.reviewModel : rule?.model;
-  const effort = (snapshot ? snapshot.reviewEffort : rule?.effort) ?? "high";
+    driver: AgentDriverKind) => { value?: { model: string; effort: string }; error?: string },
+  { snapshotted = false, pinAlias = false } = {},
+): string {
   if (runner?.runtime?.reviewSession?.configuration !== true) {
     throw new ReviewSettingsError(`This machine cannot apply the configured ${harness} reviewer (${requestedModel ?? "default model"}, ${effort} effort). Update Wollipog on it before requesting a review.`, 409);
   }
@@ -208,10 +203,53 @@ export function configuredReview(db: ControlPlaneDb, session: SessionView, runne
   if (resolved.error || !model ||
       requestedModel != null && !reviewModelSupported(reviewer.capabilities, requestedModel, effort) ||
       !reviewModelSupported(reviewer.capabilities, model, effort)) {
-    throw new ReviewSettingsError(`The configured ${harness} reviewer (${requestedModel ?? "default model"}, ${effort} effort) is unavailable on this session's machine: the discovered installation does not support the requested model and effort. ${snapshot ? "Launch a new child with an updated review policy." : "Choose a discovered model and effort in Settings → Reviews."}`, 409);
+    throw new ReviewSettingsError(`The configured ${harness} reviewer (${requestedModel ?? "default model"}, ${effort} effort) is unavailable on this session's machine: the discovered installation does not support the requested model and effort. ${snapshotted ? "Launch a new child with an updated review policy." : "Choose a discovered model and effort in Settings → Reviews."}`, 409);
   }
-  const allowSameFamily = rule?.harness === harness && rule.allowSameFamily;
+  // Pin only simple family aliases. Compound modes can change behavior and existing pins must
+  // stay exact. Older catalogs with no explicit mapping still go through the existing price check.
+  if (pinAlias && harness === "claude-code" && claudeStableAliasFamily(model) &&
+      reviewer.capabilities?.modelSource === "live") {
+    const pin = reviewer.capabilities.models.find(entry => entry.id === model)?.providerResolvedModelId;
+    if (typeof pin === "string" && pin.endsWith("[1m]") === model.endsWith("[1m]") &&
+        reviewModelSupported(reviewer.capabilities, pin, effort)) return pin;
+  }
+  return model;
+}
+
+/** Null preserves the legacy launch exactly when there is no settings row. */
+export function configuredReview(db: ControlPlaneDb, session: SessionView, runner: RunnerView | null,
+  resolveModelEffort: (config: { model?: string; effort?: string }, capabilities: AgentCapabilities | undefined,
+    driver: AgentDriverKind) => { value?: { model: string; effort: string }; error?: string },
+  selection?: { harness: "codex" | "claude-code"; model: string; effort: string }, pinAlias = false):
+  { harness: "codex" | "claude-code"; configuration: ReviewConfiguration } | null {
+  const scope = db.sessionScope(session.id);
+  const userId = db.reviewSettings.sessionUser(session.id) ?? (scope?.owner.kind === "user" ? scope.owner.userId : null);
+  const snapshot = db.reviewSettings.sessionPolicy(session.id);
+  if (!userId && !snapshot && !selection) return null;
+  const effective = userId ? db.reviewSettings.effective(userId, session.projectId ?? null)
+    : { settings: DEFAULT_REVIEW_SETTINGS, source: "system_default" as const };
+  if (!selection && (snapshot ? !snapshot.configured : effective.source === "system_default")) return null;
+  const agent = runner?.agents.find(a => a.id === session.agentId);
+  const identity = agent ? agentHarnessIdentityFor(agent) : { agentId: session.agentId ?? "unknown", driver: session.driver ?? "acp", context: { kind: "native" as const } };
+  const rule = effective.settings.reviewers.find(r => agentHarnessIdentityKey(r.implementer) === agentHarnessIdentityKey(identity));
+  // A worker request is not authority to replace the owner's settings or a child's immutable
+  // launch policy, even when the worker names its own PR as a contributor review.
+  const pinned = !!snapshot || effective.source !== "system_default";
+  const selectable = pinned ? undefined : selection;
+  const harness = selectable?.harness ?? (snapshot ? snapshot.reviewHarness : rule?.harness ?? reviewerHarnessFor(session.driver));
+  if (!harness) throw new ReviewSettingsError("Choose a reviewer for this implementing harness in Settings → Reviews.", 409);
+  const requestedModel = selectable?.model ?? (snapshot ? snapshot.reviewModel : rule?.model);
+  const effort = selectable?.effort ?? (snapshot ? snapshot.reviewEffort : rule?.effort) ?? "high";
+  const model = resolveConfiguredReviewer(runner, harness, requestedModel, effort, resolveModelEffort,
+    { snapshotted: !!snapshot, pinAlias });
+  if (pinned && selection && (selection.harness !== harness ||
+      (selection.model !== model && !(pinAlias && selection.model === requestedModel)) || selection.effort !== effort)) {
+    throw new ReviewSettingsError("The requested contributor reviewer conflicts with the session's captured or owner-configured review policy. Select the configured harness, model and effort.", 409);
+  }
+  const requiresCrossFamily = session.driver === "acp" && db.antigravityFullControlRoot(session.id) !== null;
+  const allowSameFamily = !requiresCrossFamily && rule?.harness === harness && rule.allowSameFamily;
   if (!allowSameFamily && sameReviewFamily(session.driver, session.model, harness, model)) {
+    if (requiresCrossFamily) throw new ReviewSettingsError(ANTIGRAVITY_CROSS_FAMILY_REVIEW_REQUIRED, 409);
     throw new ReviewSettingsError(`The configured ${harness} reviewer (${model}) belongs to the implementer's model family. Select this reviewer harness and explicitly allow same-family reviews in Settings → Reviews, or choose another reviewer.`, 409);
   }
   return { harness, configuration: { ...(model ? { model } : {}), effort,

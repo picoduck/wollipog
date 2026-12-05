@@ -105,7 +105,6 @@ function session(
     title,
     status: "idle",
     column: "review",
-    runId: null,
     useWorktree: true,
     worktreePath,
     worktrees: [{
@@ -160,7 +159,7 @@ function snapshot(): UiSnapshotMessage {
   return {
     type: "snapshot",
     capabilities: {
-      sessionSubscriptions: false,
+      sessionSubscriptionsV2: false,
       boundedDelivery: false,
       paginatedSessionHistory: false,
       projects: true,
@@ -170,8 +169,6 @@ function snapshot(): UiSnapshotMessage {
     boxes: [],
     projects: structuredClone(projects),
     sessions: structuredClone(sessions),
-    runs: [],
-    pods: [],
     worktreeSetupNoticeDismissals: [],
   } as UiSnapshotMessage;
 }

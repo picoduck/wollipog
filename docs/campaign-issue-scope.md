@@ -214,8 +214,12 @@ stands, since it can't tell them apart. The approval stays armed, because its co
 run. Reconciling it, a new request for the same pull request, or the join that ends the refusal lifts that.
 That join revokes the armed approval, in Full Control and in Custom, so the block never lifts with it still
 armed; a revoke to Custom revokes it too. A requester running in that very Location still acts in its own
-repository. The record keeps one repository per Location, the latest a read named, so a runner naming a
-new one each time can't grow it.
+repository, but only while that Location's latest read still names it: a revival or a later failed read
+drops that exclusion, and the folder may hold another repository by then, so the record alone exempts no
+one. The record keeps one repository per Location, the latest a read named, so a runner naming a new one
+each time can't grow it. Each exclusion item stands alone when the campaign is read: a malformed one no
+longer drops the rest, and one that still names a Location counts as unread, since nothing shows which
+repository it holds.
 
 While the owner's first message limits the campaign's repositories, a join leaves a repository with no
 entry available instead, so the refusal says only an approved repository addition brings it in.
@@ -253,7 +257,14 @@ requester act with its own login.
 
 This narrows only what joins. A Location the campaign already holds keeps its place on any runner, so a
 re-authorization or enable never drops a repository, and each gate still refuses a runner below its own
-floor by name, with no other login standing in. A revoke to Custom ends the boundary and its exclusions,
+floor by name, with no other login standing in. While every Location of a repository's entry, the launch
+repository's own included, is on a runner below the gates' floor or of no known version, a follow-up,
+merge or branch deletion in that repository is refused by those Locations' names and the version they
+need, at request, consume, arming and execute, and an armed merge there is blocked at the hook as an
+excluded one is. A requester sitting in one of those Locations acts on that Location's own runner, so it
+is exempt. This is read live at each gate, so a runner's update lifts it with nothing to revoke: every
+request made while it stood was refused, and an approval it then lets through was made while the
+repository could perform its gates. An entry with no Location left keeps the rule it had. A revoke to Custom ends the boundary and its exclusions,
 though not the repositories they refused, children stay live across it, and an enable after one surveys the Project again: a Location on an old
 runner is then excluded rather than carried. If a live child runs in it, the preflight reports that by
 the child's and Location's names and the version, and the enable is refused in the same words.
@@ -642,7 +653,10 @@ settles it. When the server cannot admit the request for any other reason, the d
 person, and its `authorityEvaluation.admissionFailure` names the failed condition (for example
 `capacity_exhausted`, `unsafe_payload`, `origin_outside_scope` or `inspection_failed`, or
 `no_issue_boundary` in a Custom campaign), which the server also logs. Under an issue boundary every
-person-owned publication carries one, with its fixed sentence in `admissionMessage`: a request that
+person-owned publication carries one, with its fixed catalog sentence in `admissionMessage`, or a
+server-fixed `origin_outside_scope` sentence distinguishing foreign/missing work, removed issues,
+unproven investigation provenance and older runners. It never carries request content or a Decision
+Model's free-text reason. A request that
 names no recommendation records `recommendation_missing`, and its sentence tells the requester that
 naming the accepted recommendation would let the Orchestrator review it. `capacity_exhausted` names
 Maximum Issues and the owner's route to raise it. Campaign recovery reports these decisions as
@@ -694,8 +708,9 @@ A delegated closure is still created `pending`: the root approves it itself with
 authorization there), then executes it with `close_github_issue`. Executing it while pending refuses
 with that exact step; a pending human-owned closure refuses with a statement that a person must
 approve it. Approval at creation was considered and rejected, because it would bypass the
-resolution-time authority recheck and start the 30-minute expiry before the root acts.
-Existing issue/PR inspection, audience, assignment digests, exact snapshot, expiry, scope synchronization,
+resolution-time authority recheck. An approved closure does not expire on age alone: its bindings
+must remain unchanged, and execution re-reads forge evidence. Older control planes retain their age cutoff.
+Existing issue/PR inspection, audience, assignment digests, exact snapshot, scope synchronization,
 guardrails, durable dispatch fence and uncertain-result reconciliation continue to apply. Changed
 delivery/disposition invalidates execution. Inspect uncertain outcomes; never replay a close or comment.
 At the runner mutation fence, bounded closure rechecks its synchronized authority contract and
@@ -746,6 +761,7 @@ Orchestrator-owned and supersedes the person's pending request for the same issu
 | `attempt_awaiting_verification` (item) | `verify_child`: `verify_campaign_child` with that item |
 | `attempt_open` (item) | `finish_attempt`: wait and verify, or end the attempt |
 | `no_work_item`, `no_delivered_verification`, `work_item_not_delivered` (item) | `deliver_work_item` |
+| `epic_tracking_history_unavailable` (item) | `person_decides`: this item predates delivery history, so it can't be confirmed as epic tracking only |
 | `no_merged_delivery_pull_request`, `pull_request_outside_repository` (item) | `record_delivery_pull_requests`: the item's reported stage |
 | `unmerged_pull_request` (item, numbers) | `wait_for_pull_requests` |
 | `stale_pull_request`, `delivery_merge_unconfirmed` (item, numbers) | `request_again` |
@@ -761,15 +777,48 @@ still covers a stale boundary, another repository, an issue outside the scope, a
 operation the boundary does not delegate (whose `deliveryFailure` reads `outside_boundary`, with no
 gaps), and an admission bound to another boundary revision.
 
-**A timeline-only reference keeps blocking.** The runner relates an open pull request to the issue
-by closing reference, by a mention in its title or body, or by GitHub's `cross-referenced`
-timeline event. GitHub keeps that event after the mention is edited out, so a sibling PR that no
-longer mentions the issue and has no closing reference still blocks delegated closure until it
-merges or closes. This is deliberate: the timeline event is the only record the forge keeps of
-the relation, the snapshot does not carry the PR's body to re-check, and a body can be edited back
-at any moment. Treating an edited-out mention as unrelated would let an agent's edit remove a
-proof condition. The gap names each such PR and says it blocks until it merges or closes; the
-person-owned route stays available meanwhile.
+**Closure relatedness uses closing references and campaign history (#4403).** On runner protocol
+360+, the server supplies append-only campaign PR identities. Every open campaign PR remains a
+gap, even without an issue mention. An outside PR is related only when its forge closing references
+include the issue. An unreadable closing-reference connection counts that PR as related; incomplete
+or unreadable campaign history counts every open PR as related. A bare outside mention or retained
+timeline event is not a gap when both facts are known. Older peers retain the conservative mention
+and timeline rule.
+
+An existing campaign whose items predate append-only PR history remains in this conservative mode:
+current stages cannot prove that a cleared PR was never part of the campaign. This can retain a
+person-owned closure and bind its approval to all open PRs in the repository. The explicit human
+approval still executes if those bindings remain unchanged. Falling back to mention matching would
+allow a campaign PR with erased history and no mention to be incorrectly excluded.
+
+Execution reads current campaign identities and forge closing references again using the same
+predicate. New closed PR identities do not require reapproval; a newly related open PR does. The
+approved snapshot remains immutable. Root and Location executions with this context use the existing
+prepare/commit fence: after the forge read, the server rechecks scope, policy, authority, child work,
+delivery and the dispatched campaign identities before allowing a write. A concurrent context
+change refuses; no close or comment precedes the durable attempt fence.
+
+**Epic tracking work uses server facts (#4403).** A completed epic without a fixed-by plan can be
+proven by its in-scope members, all closed as completed and freshly read on the forge. Its own items
+still need delivery proof unless the ledger proves they are tracking work: no open attempts,
+delivered attempts, verifications, deliveries, PRs or recorded delivery-stage activity. Ended
+tracking attempts alone do not disqualify an item. Titles prove nothing. Sticky activity and PR
+history prevent cleared stages from qualifying; incomplete migrated history retains the ordinary
+proof for all pre-history work, even without attempts: root-reported delivery stages or PRs could
+have been cleared before upgrade. Campaign Status item states, counts, recovery and closure gaps use the
+same predicate and the verified member-proven closure receipt. The old placeholder rule required
+zero attempts, so it excluded tracking items whose tracking attempts had already ended.
+
+An approved closure's issue-specific child digest preserves its binding when the child moves to
+unrelated recorded work. New issue work, newly bound children and unconsumed issue-bound decisions
+still invalidate it. Issue attempt identities remain bound even when a newly joined child ends
+before execution, including when no child was live at approval. Prompt identities are captured at attempt boundaries: issue prompts admitted
+before reassignment remain bound, while later prompts on the unrelated attempt do not. A prompt
+in an unassigned interval cannot be attributed away from the issue. Missing boundary history or
+uncertain attribution retains strict assignment binding.
+Approved root notifications on protocol 360+ can promote the same durable queued command through
+the existing steering lane at a safe tool boundary. Rejection retains queued delivery; uncertain
+provider delivery is not replayed. Older runners keep queued continuation delivery.
 
 ### Decision Model Checks on Follow-Ups and Closures (#4104)
 

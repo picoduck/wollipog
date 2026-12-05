@@ -250,6 +250,7 @@ export function parseClaudeModels(initialization: unknown): AgentModel[] {
       ? (initialization as { models: unknown[] }).models
       : [];
   const models: AgentModel[] = [];
+  const resolvedModels: AgentModel[] = [];
   for (const entry of rawModels) {
     if (!entry || typeof entry !== "object") continue;
     const info = entry as ClaudeModelInfo;
@@ -258,18 +259,38 @@ export function parseClaudeModels(initialization: unknown): AgentModel[] {
     const efforts = Array.isArray(info.supportedEffortLevels)
       ? info.supportedEffortLevels.filter((value): value is string => typeof value === "string" && value.length > 0)
       : [];
+    const resolved = typeof info.resolvedModel === "string" ? info.resolvedModel.trim() : "";
+    const resolvedDisplayName = resolved !== id ? claudeResolvedDisplayName(resolved) : null;
     models.push({
       id,
       displayName: claudeLiveDisplayName(info, id),
+      ...(resolvedDisplayName ? { providerResolvedModelId: resolved } : {}),
       description: typeof info.description === "string" ? info.description : undefined,
       default: id === "default",
       efforts: efforts.length ? [...new Set(efforts)] : undefined,
       contextWindow: claudeContextWindow(info),
       ...(claudeBaseModelId(id) ? { baseModelId: claudeBaseModelId(id) } : {}),
     });
+    // The live CLI proves these exact launch IDs. Keep them selectable for pinned campaigns:
+    // aliases such as `opus` intentionally cannot be priced for protected budget admission.
+    // Never derive an ID from a version label or replace an explicitly advertised entry.
+    if (resolvedDisplayName) {
+      resolvedModels.push({
+        id: resolved,
+        displayName: resolvedDisplayName,
+        description: `Pinned provider model: ${resolved}`,
+        default: false,
+        efforts: efforts.length ? [...new Set(efforts)] : undefined,
+        contextWindow: claudeContextWindow({ resolvedModel: resolved }),
+        ...(claudeBaseModelId(resolved) ? { baseModelId: claudeBaseModelId(resolved) } : {}),
+      });
+    }
   }
   const deduped = [...new Map(models.map((model) => [model.id, model])).values()];
   if (deduped.length && !deduped.some((model) => model.default)) deduped[0]!.default = true;
+  for (const resolved of resolvedModels) {
+    if (!deduped.some(model => model.id === resolved.id)) deduped.push(resolved);
+  }
   // Keep pre-discovery persisted aliases resolvable without duplicating them in the picker.
   // Hidden aliases surface only when an existing session selected that exact id.
   if (deduped.length) {

@@ -13,7 +13,6 @@ import { AutomationCreationService } from "./automation-creation.js";
 import { AutomationsService } from "./automations.js";
 import { registerAutomationCreationRoutes } from "./automation-creation-routes.js";
 import { isAgentControlApiRouteAllowed } from "./auth.js";
-import { BUILD_REVIEW_WORKFLOW } from "./workflow-graphs.js";
 
 const metadata: RunnerMetadata = { runnerId: "runner", hostname: "test", os: "linux", version: "test",
   workspaces: [{ id: "repo", name: "Example", path: "/example" }], agents: [{ id: "agent", name: "Agent",
@@ -128,6 +127,35 @@ for (const [driver, permissionModes] of [
     } finally { h.db.close(); }
   });
 }
+
+test("Antigravity automation previews leave unset model and effort choices to the provider", () => {
+  const h = harness();
+  try {
+    const agentId = "google-antigravity";
+    const base = metadata.agents[0]!;
+    h.db.registerRunner({ ...metadata, agents: [base, {
+      ...base, id: agentId, source: "discovered",
+      capabilities: {
+        ...base.capabilities!, permissionModes: ["auto", "antigravity-full-permissions"], effortLevels: [],
+        models: [{ id: "pro", efforts: ["high"] }, { id: "experimental" }],
+      },
+    }] }, Date.now(), PROTOCOL_VERSION);
+    for (const model of [undefined, "experimental", "pro"]) {
+      const draft = spec();
+      assert.equal(draft.action.kind, "create_session");
+      draft.action.request.agentId = agentId;
+      draft.action.request.useWorktree = false;
+      if (model) draft.action.request.config = { model };
+      const result = h.request(`request-${model}`, `resource-${model}`, draft);
+      assert.ok(result.ok, result.error ?? "Antigravity automation preview should succeed");
+      const snapshot = result.data?.resourceSnapshot;
+      assert.equal(snapshot?.category, "automation_creation");
+      const config = snapshot.effectiveTargets[0]?.config;
+      assert.equal(config?.model, model);
+      assert.equal(config?.effort, undefined);
+    }
+  } finally { h.db.close(); }
+});
 
 test("expired pending proposals are retired and cleared without a human denial", () => {
   const h = harness();
@@ -299,56 +327,6 @@ for (const status of ["pending", "approved"] as const) test(`interrupted ${statu
   } finally { h.db.close(); }
 });
 
-for (const context of ["workflow attempt", "pod orchestration", "pod step"] as const) {
-  test(`expiration restores idle safely for a session in a ${context}`, (t) => {
-    let now = Date.now();
-    t.mock.method(Date, "now", () => now);
-    const h = harness();
-    try {
-      h.db.updateSessionStatus("self", "idle", now);
-      if (context === "workflow attempt") {
-        h.db.createRun({ id: "run", title: "Workflow", prompt: "Inspect", runnerId: "runner", workspaceId: "repo", now });
-        const definition = h.db.createWorkflowDefinition({ workflowId: "expiry-workflow", ...BUILD_REVIEW_WORKFLOW,
-          source: "custom", createdBy: { kind: "human", id: h.owner }, createdAt: now });
-        h.db.createWorkflowInstance({ instanceId: "instance", definition, runId: "run", createdBy: { kind: "human", id: h.owner }, now });
-        h.db.createWorkflowAttempt({ attemptId: "attempt", instanceId: "instance", nodeId: "build", attempt: 1,
-          status: "running", dispatchKey: "instance:build:1", sessionId: "self", startedAt: now, deadlineAt: now + 48 * 60 * 60_000 });
-      } else {
-        h.db.createPod({ id: "pod", title: "Pod", objective: "Inspect", sessionIds: ["self"], now });
-        const pod = h.db.getPod("pod")!;
-        h.db.updatePodOrchestrationPolicy("pod", { ...pod.orchestration!.policy, maxTurns: 1 }, now);
-        if (context === "pod step") h.db.appendEvent("self", { kind: "agent_message", text: "Finished inspection", final: true }, now);
-        h.db.startPodOrchestration("pod", "pod-run", now);
-        h.db.beginPodOrchestrationStep({ stepId: "step", podId: "pod", runId: "pod-run", targetSessionId: "self",
-          selectedEntryIds: [], estimatedTokens: 0, now });
-        h.db.markPodOrchestrationStepRunning("step", "pod", "self", 0, now);
-        h.hub.podChanged = () => {};
-        h.hub.podContextEntry = () => {};
-      }
-      const decision = h.request().data!;
-      now += 24 * 60 * 60_000;
-      const failingNotifier = new SessionsService(h.db, h.hub, { info() {}, warn() {}, error() {} },
-        () => { throw new Error("test persistent notification failure"); });
-      assert.doesNotThrow(() => failingNotifier.retryDuePrompts(now));
-      assert.equal(h.db.workflowDecisionByOccurrence(decision.occurrenceId)!.status, "revoked");
-      assert.equal(h.db.getSession("self")!.status, "idle");
-      assert.deepEqual(h.warnings, []);
-      if (context === "workflow attempt") assert.equal(h.db.getWorkflowAttempt("attempt")!.status, "awaiting_output");
-      else assert.notEqual(h.db.getPod("pod")!.orchestration!.state.status, "running");
-      const snapshot = () => ({
-        audit: h.db.listGovernanceAudit("self"),
-        workflow: context === "workflow attempt" ? h.db.listWorkflowEvents("instance") : [],
-        pod: context === "workflow attempt" ? [] : h.db.listPodContextEntries("pod"),
-      });
-      const settled = snapshot();
-      assert.equal(h.db.automationExpirationEffects().length, 1);
-      for (let retry = 0; retry < 3; retry++) failingNotifier.retryDuePrompts(now);
-      assert.deepEqual(snapshot(), settled, "Notification retries must not repeat workflow, pod or audit effects");
-      h.sessions.expireAutomationCreationDecisions(now);
-      assert.equal(h.db.automationExpirationEffects().length, 0);
-    } finally { h.db.close(); }
-  });
-}
 
 for (const deadline of ["approval", "proposal"] as const) test(`future outbox scheduling does not expire an automation ${deadline} early`, (t) => {
   const start = Date.now();
@@ -438,36 +416,6 @@ test("post-commit lifecycle recovery survives restart without replaying expirati
   } finally { h.db.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
-test("a partial pod publication failure does not duplicate context or settlement on recovery", (t) => {
-  let now = Date.now();
-  t.mock.method(Date, "now", () => now);
-  const h = harness();
-  try {
-    h.db.updateSessionStatus("self", "idle", now);
-    h.db.appendEvent("self", { kind: "agent_message", text: "Finished inspection", final: true }, now);
-    h.db.createPod({ id: "pod", title: "Pod", objective: "Inspect", sessionIds: ["self"], now });
-    h.db.updatePodOrchestrationPolicy("pod", { ...h.db.getPod("pod")!.orchestration!.policy, maxTurns: 1 }, now);
-    h.db.startPodOrchestration("pod", "pod-run", now);
-    h.db.beginPodOrchestrationStep({ stepId: "step", podId: "pod", runId: "pod-run", targetSessionId: "self",
-      selectedEntryIds: [], estimatedTokens: 0, now });
-    h.db.markPodOrchestrationStepRunning("step", "pod", "self", 0, now);
-    h.hub.podChanged = () => {};
-    let publications = 0;
-    h.hub.podContextEntry = () => { publications++; throw new Error("test context publication failure"); };
-    h.request();
-    now += 24 * 60 * 60_000;
-    h.sessions.expireAutomationCreationDecisions(now);
-    assert.equal(h.db.automationExpirationEffects().length, 1);
-    assert.equal(h.db.listPodContextEntries("pod").length, 1);
-    h.sessions.retryDuePrompts(now);
-    assert.equal(h.db.automationExpirationEffects().length, 0);
-    assert.equal(h.db.listPodContextEntries("pod").length, 1);
-    assert.equal(publications, 1, "An already-recorded source range must not be appended or published again");
-    assert.notEqual(h.db.getPod("pod")!.orchestration!.state.status, "running");
-    assert.equal(h.db.listGovernanceAudit("self").filter((entry) => entry.outcome === "revoked").length, 1);
-  } finally { h.db.close(); }
-});
-
 test("one failed expiration neither blocks other grants nor admits an expired resume", (t) => {
   let now = Date.now();
   t.mock.method(Date, "now", () => now);
@@ -547,27 +495,6 @@ test("calendar-impossible schedules fail as a validation result before creating 
   } finally { h.db.close(); }
 });
 
-test("workflow roles resolve disjoint defaults independently without storing shared overrides", () => {
-  const h = harness();
-  try {
-    h.db.registerRunner({ ...metadata, agents: [...metadata.agents, { ...metadata.agents[0]!, id: "second-agent",
-      capabilities: { ...metadata.agents[0]!.capabilities!, models: [{ id: "second-model", default: true, efforts: ["high"] }] } }] }, Date.now(), PROTOCOL_VERSION);
-    h.db.createWorkflowDefinition({ workflowId: "mixed-workflow", name: "Mixed Defaults", maxTransitions: 3,
-      nodes: ["agent", "second-agent"].map((agentId, index) => ({ nodeId: `inspect-${index}`, kind: "agent" as const,
-        role: `inspector-${index}`, agentId, inputs: [], outputs: [], retry: { maxAttempts: 1, backoffMs: 0 }, timeoutMs: 60_000 })),
-      edges: [], source: "custom", createdBy: { kind: "system", id: "test" }, createdAt: Date.now() });
-    const input = spec(); input.action = { kind: "workflow_run", request: { runnerId: "runner", workspaceId: "repo", workflowId: "mixed-workflow", task: "Inspect" } };
-    const result = h.request("mixed-workflow", "mixed-workflow", input);
-    assert.equal(result.ok, true, result.error ?? "Disjoint defaults should not be chained");
-    const snapshot = result.data!.resourceSnapshot;
-    if (snapshot.category !== "automation_creation") assert.fail();
-    assert.equal(snapshot.spec.action.request.config, undefined);
-    assert.deepEqual(snapshot.effectiveTargets.map((target) => target.config.model), ["model", "second-model"]);
-    assert.equal(h.resolve(result.data!.occurrenceId).ok, true);
-    assert.equal(h.service.execute("self", result.data!.occurrenceId, result.data!.resourceDigest, h.principal).ok, true);
-  } finally { h.db.close(); }
-});
-
 test("prompt automation defaults stay inherited after the target owner changes session settings", () => {
   const h = harness();
   try {
@@ -581,6 +508,7 @@ test("prompt automation defaults stay inherited after the target owner changes s
     assert.equal(executed.ok, true);
     h.db.raw().prepare("UPDATE sessions SET permission_mode='read-only' WHERE id='target'").run();
     const saved = h.db.getAutomation(executed.data!.automationCreationResult!.automationId)!;
+    assert.equal(saved.action.kind, "prompt_session");
     assert.equal(saved.action.request.config, undefined, "Future normal prompts must not reapply the previous permission mode");
   } finally { h.db.close(); }
 });
@@ -626,27 +554,6 @@ test("paused, alternate-machine and prompt-session configurations preserve norma
     const promptDecision = h.request("prompt", "prompt", prompt).data!;
     assert.equal(h.resolve(promptDecision.occurrenceId).ok, true);
     assert.equal(h.service.execute("self", promptDecision.occurrenceId, promptDecision.resourceDigest, h.principal).ok, true);
-  } finally { h.db.close(); }
-});
-
-test("workflow proposals pin the reviewed definition version and validate all agent roles", () => {
-  const h = harness();
-  try {
-    h.db.createWorkflowDefinition({ workflowId: "workflow", name: "Health", maxTransitions: 2,
-      nodes: [{ nodeId: "inspect", kind: "agent", role: "inspector", agentId: "agent", inputs: [], outputs: [],
-        retry: { maxAttempts: 1, backoffMs: 0 }, timeoutMs: 60_000 }], edges: [], source: "custom",
-      createdBy: { kind: "system", id: "test" }, createdAt: Date.now() });
-    const input = spec(); input.action = { kind: "workflow_run", request: { runnerId: "runner", workspaceId: "repo", workflowId: "workflow", task: "Inspect CI" } };
-    const proposed = h.request("workflow", "workflow", input);
-    assert.equal(proposed.ok, true, proposed.error ?? "Workflow should be admitted");
-    const decision = proposed.data!;
-    assert.equal(decision.resourceSnapshot.category, "automation_creation");
-    if (decision.resourceSnapshot.category !== "automation_creation" || decision.resourceSnapshot.spec.action.kind !== "workflow_run") assert.fail();
-    assert.equal(decision.resourceSnapshot.spec.action.request.workflowVersion, 1);
-    assert.equal(decision.resourceSnapshot.spec.action.request.useWorktree, true);
-    assert.equal(h.resolve(decision.occurrenceId).ok, true);
-    const executed = h.service.execute("self", decision.occurrenceId, decision.resourceDigest, h.principal);
-    assert.equal(executed.ok, true, executed.error ?? "Pinned workflow should be stable");
   } finally { h.db.close(); }
 });
 
@@ -707,4 +614,78 @@ test("route and credential boundaries reject impersonation and configuration ove
     principal = { ...h.principal, credentialSessionId: "descendant", actorId: "descendant" };
     assert.equal((await app.inject({ method: "GET", url: `/api/sessions/self/automation-proposals/${decision.occurrenceId}` })).statusCode, 403);
   } finally { await app.close(); h.db.close(); }
+});
+
+test("approved container worktree automation executes during a runner outage while unavailable targets still refuse", () => {
+  const h = harness();
+  try {
+    const healthyTargetId = "runner:runner:container:dev-box";
+    const brokenTargetId = "runner:runner:container:broken-box";
+    h.db.registerRunner({
+      ...metadata,
+      executionTargets: [
+        {
+          id: healthyTargetId,
+          runnerId: "runner",
+          name: "Dev Container",
+          kind: "container",
+          adapter: "container",
+          workspaceStrategy: "worktree",
+          boundaries: { filesystem: "container", network: "deny", secrets: "none", billing: "none" },
+          environment: {
+            id: "dev-box",
+            revision: 1,
+            image: `ghcr.io/picoduck/dev@sha256:${"a".repeat(64)}`,
+            setupCheckDigest: "b".repeat(64),
+          },
+          compatibleAgentIds: ["agent"],
+          available: true,
+        },
+        {
+          id: brokenTargetId,
+          runnerId: "runner",
+          name: "Broken Container",
+          kind: "container",
+          adapter: "container",
+          workspaceStrategy: "worktree",
+          boundaries: { filesystem: "container", network: "deny", secrets: "none", billing: "none" },
+          environment: {
+            id: "broken-box",
+            revision: 1,
+            image: `ghcr.io/picoduck/broken@sha256:${"c".repeat(64)}`,
+            setupCheckDigest: "d".repeat(64),
+          },
+          compatibleAgentIds: ["agent"],
+          available: false,
+          unavailableReason: "docker daemon unavailable",
+        },
+      ],
+    }, Date.now(), PROTOCOL_VERSION);
+
+    const containerSpec = spec();
+    if (containerSpec.action.kind !== "create_session") assert.fail();
+    containerSpec.action.request.executionTargetId = healthyTargetId;
+    const proposed = h.request("container-offline-ok", "weekly-container", containerSpec);
+    assert.equal(proposed.status, 201, proposed.error ?? "Container automation proposal should be admitted");
+    const decision = proposed.data!;
+    assert.equal(h.resolve(decision.occurrenceId).ok, true);
+
+    // Runner disconnects before the approved decision is consumed; the unchanged schedule must still save.
+    h.db.markOffline("runner", Date.now());
+    const executed = h.service.execute("self", decision.occurrenceId, decision.resourceDigest, h.principal);
+    assert.equal(executed.status, 201, executed.error ?? "Approved container worktree automation should save while runner is offline");
+    assert.equal(executed.data!.status, "consumed");
+    const saved = h.db.getAutomation(executed.data!.automationCreationResult!.automationId)!;
+    assert.equal(saved.action.kind, "create_session");
+    assert.equal(saved.action.request.executionTargetId, healthyTargetId);
+    assert.equal(saved.action.request.useWorktree, true);
+
+    // A genuinely unavailable container target must still be rejected even while the runner is offline.
+    const brokenSpec = spec();
+    if (brokenSpec.action.kind !== "create_session") assert.fail();
+    brokenSpec.action.request.executionTargetId = brokenTargetId;
+    const brokenProposed = h.request("container-offline-broken", "weekly-broken", brokenSpec);
+    assert.equal(brokenProposed.ok, false);
+    assert.match(brokenProposed.error ?? "", /docker daemon unavailable/u);
+  } finally { h.db.close(); }
 });

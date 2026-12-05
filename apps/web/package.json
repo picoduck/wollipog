@@ -13,13 +13,13 @@
     "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json"
   },
   "dependencies": {
-    "@tanstack/react-virtual": "3.14.24",
-    "@tauri-apps/api": "^2.12.4",
+    "@tanstack/react-virtual": "3.14.28",
+    "@tauri-apps/api": "^2.12.5",
     "@wollipog/protocol": "workspace:*",
     "@xterm/addon-fit": "^0.11.0",
     "@xterm/addon-search": "0.16.0",
     "@xterm/xterm": "^6.0.0",
-    "lucide-react": "^1.65.0",
+    "lucide-react": "^1.84.0",
     "qrcode.react": "4.2.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
@@ -31,13 +31,13 @@
     "unified": "^11.0.5"
   },
   "devDependencies": {
-    "@types/react": "^19.3.0",
+    "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
-    "@vitejs/plugin-react": "^6.1.2",
+    "@vitejs/plugin-react": "^6.3.0",
     "@wollipog/test-support": "workspace:*",
     "happy-dom": "^21.0.4",
-    "postcss": "^8.5.32",
+    "postcss": "^8.5.34",
     "typescript": "^5.7.3",
-    "vite": "^8.3.5"
+    "vite": "^8.4.0"
   }
 }

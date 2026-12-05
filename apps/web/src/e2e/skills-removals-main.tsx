@@ -115,7 +115,7 @@ const runner: RunnerView = {
 const snapshot: ControlPlaneToUi = {
   type: "snapshot",
   capabilities: {
-    sessionSubscriptions: false,
+    sessionSubscriptionsV2: false,
     boundedDelivery: false,
     paginatedSessionHistory: false,
     projects: false,
@@ -130,8 +130,6 @@ const snapshot: ControlPlaneToUi = {
       ...(new URLSearchParams(location.search).has("orphansOffline") ? { status: "offline" as const } : {}) }] : [])],
   boxes: [],
   sessions: [],
-  runs: [],
-  pods: [],
 };
 
 class FixtureSocket implements UiSocket {

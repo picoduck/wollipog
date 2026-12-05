@@ -93,10 +93,10 @@ for (const theme of ["dark", "light"] as const) {
         await page.evaluate(() => localStorage.clear());
         await page.goto(url);
         await setTheme(page, theme);
-        const search = page.getByRole("searchbox", { name: "Search Titles and Transcripts" });
+        const search = page.getByRole("searchbox", { name: "Search Sessions" });
         if (width === 390) await page.getByRole("button", { name: /^Filters/ }).click();
         const scope = width === 390 ? page.getByRole("dialog", { name: "Filters", exact: true }) : page.locator(".archive-desktop-facets");
-        await expectTriggerType(page, scope, ["Project", "Location", "Agent", "Status"], search);
+        await expectTriggerType(page, scope, [...(width === 390 ? ["Scope"] : []), "Project", "Location", "Agent", "Status", "Type", "Sort"], search);
         // The search field is on the body line too, so here the two read identically.
         expect(await search.evaluate((input) => getComputedStyle(input).lineHeight)).toBe("20px");
       });

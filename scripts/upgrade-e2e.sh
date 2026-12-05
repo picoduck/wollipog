@@ -13,7 +13,21 @@
 #   WOLLIPOG_E2E_FROM_TAG    release to install first (default: TO, upgraded with --force)
 #   WOLLIPOG_E2E_CONFIRM=1   acknowledge that this installs and removes system units on THIS host
 #   WOLLIPOG_E2E_USER        unprivileged account that runs the installer (default: SUDO_USER)
+#   WOLLIPOG_E2E_SCHEMA_ROLLBACK=true
+#                          use the checked-out updater for the v0.36.1 -> v0.37.0 rollback case
+#   NODE_BIN               Node 24 executable for the checked-out updater
 #   GH_TOKEN                 needed for draft releases and private repositories
+
+# The local admin credential is owned by the system service account.
+admin_status() { sudo -u wollipog -H "$cli" admin status --json; }
+# Runner output includes the protocol after the version. Keep the full version token.
+version_of() { "$1" --version | tr -d '\r' | awk 'NR == 1 { print $1 }'; }
+
+# Allow fixture tests to source the helpers without installing or removing services.
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
+  return
+fi
+
 set -euo pipefail
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
@@ -24,6 +38,7 @@ blocked_port=$((port + 1))
 cp_unit=wollipog-control-plane.service
 runner_unit=wollipog-runner.service
 install_user=${WOLLIPOG_E2E_USER:-${SUDO_USER:-}}
+schema_rollback=${WOLLIPOG_E2E_SCHEMA_ROLLBACK:-false}
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 step() { echo; echo "== $*"; }
@@ -39,6 +54,10 @@ for tag in "$from_tag" "$to_tag"; do
   # --version check can accept it. A draft created for a real tag carries the tag's version.
   case "$tag" in v0.0.0-test.*) fail "$tag is a throwaway dry-run draft whose executables do not report its version; use a draft or release made for a real tag" ;; esac
 done
+if [ "$schema_rollback" = true ]; then
+  [ "$from_tag" = v0.36.1 ] && [ "$to_tag" = v0.37.0 ] || fail "schema rollback requires v0.36.1 -> v0.37.0"
+  [ -x "${NODE_BIN:-}" ] && [ -d "$repo/node_modules/tsx" ] || fail "schema rollback needs NODE_BIN and installed dependencies"
+fi
 [ -n "$install_user" ] && [ "$install_user" != root ] || fail "set WOLLIPOG_E2E_USER to the unprivileged account that runs the installer"
 user_home=$(getent passwd "$install_user" | cut -d: -f6)
 [ -d "$user_home" ] || fail "no home directory for $install_user"
@@ -67,13 +86,12 @@ wait_until() { # wait_until <seconds> <description> <command...>
   done
 }
 healthy() { curl -fsS --max-time 3 "http://127.0.0.1:$port/healthz" 2>/dev/null | jq -e '.ok == true' >/dev/null; }
-admin_status() { "$cli" admin status --json; }
 runner_online() { admin_status 2>/dev/null | jq -e '.runners.items | any(.status == "online")' >/dev/null; }
-version_of() { "$1" --version | tr -d '\r' | head -n1; }
 digest_of() { sha256sum "$1" | awk '{print $1}'; }
 as_user() { sudo -u "$install_user" -H env "PATH=$PATH" ${GH_TOKEN:+GH_TOKEN="$GH_TOKEN"} "$@"; }
 
 blocker_pid=""
+rehearsal_dir=""
 cleanup() {
   set +e
   echo
@@ -81,6 +99,11 @@ cleanup() {
   [ -z "$blocker_pid" ] || kill "$blocker_pid" 2>/dev/null
   systemctl stop "$runner_unit" "$cp_unit" 2>/dev/null
   systemctl disable "$runner_unit" "$cp_unit" 2>/dev/null
+  if [ -n "$rehearsal_dir" ]; then
+    rm -f "/etc/systemd/system/$runner_unit.d/upgrade-e2e.conf"
+    rmdir "/etc/systemd/system/$runner_unit.d"
+    rm -rf "$rehearsal_dir"
+  fi
   rm -f "/etc/systemd/system/$runner_unit" "/etc/systemd/system/$cp_unit"
   systemctl daemon-reload
   rm -rf /var/lib/wollipog /etc/wollipog
@@ -114,6 +137,73 @@ runner_path=$(unit_executable "$runner_unit")
 echo "units run $cp_path and $runner_path"
 config_before=$(cat /etc/wollipog/control-plane.env /etc/wollipog/runner.config.json /etc/wollipog/runner.token | sha256sum)
 db_before=$(digest_of /var/lib/wollipog/control-plane/control-plane.db)
+
+if [ "$schema_rollback" = true ]; then
+  step "3. Force a runner startup failure after the v0.37.0 database migration"
+  db=/var/lib/wollipog/control-plane/control-plane.db
+  marker=/var/lib/wollipog/control-plane/upgrade-e2e-migrated
+  sudo -u wollipog python3 - "$db" <<'PY'
+import sqlite3, sys
+
+with sqlite3.connect(sys.argv[1]) as db:
+    assert "run_id" in {row[1] for row in db.execute("PRAGMA table_info(sessions)")}
+    db.execute("CREATE TABLE upgrade_e2e_probe (value TEXT NOT NULL)")
+    db.execute("INSERT INTO upgrade_e2e_probe VALUES ('before-upgrade')")
+PY
+  rehearsal_dir=$(mktemp -d /run/wollipog-upgrade-e2e.XXXXXX)
+  chmod 0755 "$rehearsal_dir"
+  cat > "$rehearsal_dir/fail-runner.py" <<'PY'
+import pathlib, sqlite3, subprocess, sys, urllib.request
+
+executable, port, database, marker = sys.argv[1:]
+version = subprocess.check_output([executable, "--version"], text=True).split()[0]
+if version == "0.36.1":
+    sys.exit(0)
+assert version == "0.37.0"
+with urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=5) as response:
+    assert response.status == 200
+with sqlite3.connect(database, timeout=10) as db:
+    assert "run_id" not in {row[1] for row in db.execute("PRAGMA table_info(sessions)")}
+    db.execute("INSERT INTO upgrade_e2e_probe VALUES ('after-migration')")
+pathlib.Path(marker).touch()
+sys.exit("forced runner startup failure after healthy v0.37.0 and the run_id migration")
+PY
+  mkdir "/etc/systemd/system/$runner_unit.d"
+  printf '[Service]\nExecStartPre=/usr/bin/python3 "%s" "%s" "%s" "%s" "%s"\n' \
+    "$rehearsal_dir/fail-runner.py" "$cp_path" "$port" "$db" "$marker" > "/etc/systemd/system/$runner_unit.d/upgrade-e2e.conf"
+  systemctl daemon-reload
+  set +e
+  rollback_out=$(cd "$repo" && "$NODE_BIN" --import tsx apps/runner/src/cli.ts --wollipog-cli \
+    update --system --release "$to_tag" --yes --json)
+  rollback_code=$?
+  set -e
+  echo "$rollback_out" | jq -c '{error, databaseBackup, databaseRecoveryDirectory}'
+  [ "$rollback_code" -eq 1 ] || fail "forced schema rollback should exit 1, got $rollback_code"
+  [ -f "$marker" ] || fail "the forced failure did not observe healthy v0.37.0 with migrated data"
+  echo "$rollback_out" | jq -e '.error | contains("could not restart wollipog-runner.service") and contains("control plane healthy again")' >/dev/null ||
+    fail "the updater did not report the forced runner failure and a healthy rollback"
+  wait_until 60 "v0.36.1 to be healthy after rollback" healthy
+  [ "$(admin_status | jq -r .appVersion)" = "$from_version" ] || fail "rollback did not restart v0.36.1"
+  wait_until 90 "the restored runner to be online" runner_online
+  recovery_dir=$(echo "$rollback_out" | jq -er .databaseRecoveryDirectory)
+  backup=$(echo "$rollback_out" | jq -er .databaseBackup)
+  python3 - "$db" "$backup" "$recovery_dir/attempted.db" <<'PY'
+import pathlib, sqlite3, sys
+
+for path, migrated in zip(sys.argv[1:], (False, False, True)):
+    with sqlite3.connect(pathlib.Path(path).as_uri() + "?mode=ro", uri=True) as db:
+        assert ("run_id" in {row[1] for row in db.execute("PRAGMA table_info(sessions)")}) != migrated
+        assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+        values = [row[0] for row in db.execute("SELECT value FROM upgrade_e2e_probe ORDER BY rowid")]
+        assert values == (["before-upgrade", "after-migration"] if migrated else ["before-upgrade"])
+print("Live database, backup, and archived candidate passed integrity and foreign key checks")
+PY
+  [ "$(version_of "$runner_path")" = "$from_version" ] || fail "rollback did not restore the runner"
+  [ "$(version_of "$cli")" = "$from_version" ] || fail "rollback did not restore the CLI alias"
+  echo "PASS: v0.36.1 -> v0.37.0 schema migration, forced runner failure, healthy v0.36.1 rollback and data checks"
+  exit 0
+fi
 
 step "3. service upgrade --release $to_tag"
 to_version=${to_tag#v}

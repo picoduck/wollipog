@@ -79,8 +79,9 @@ const VOCABULARY = {
      * (#4146): it reads as complete, with an informational tone. Campaign Status lists each item. */
     campaign_needs_cleanup: info("Complete, Needs Cleanup"),
     /** An idle campaign with undelivered work and nothing scheduled to wake anyone (#4146). Derived
-     * from facts, unlike the time-based Stalled warning; it needs a person. */
+     * from facts, never from elapsed time; it needs a person. */
     campaign_stuck: warning("Campaign Stuck"),
+    campaign_paused: info("Paused"),
     failed: danger("Failed"),
     completed: success("Completed"),
     stopped: neutral("Stopped"),
@@ -357,50 +358,30 @@ const VOCABULARY = {
     failed: danger("Failed"),
     stopped: neutral("Stopped"),
   },
-  /** One step of a workflow run (`WorkflowNodeStatus`, #2977): its badge and its marker's tone on
-   * the run page's step list. Amber is Awaiting Decision's alone. */
-  workflowNode: {
-    pending: neutral("Waiting"),
-    ready: info("Ready"),
-    running: info("Running", { pulse: true }),
-    waiting_gate: warning("Awaiting Decision"),
-    succeeded: success("Succeeded"),
-    failed: danger("Failed"),
-    skipped: neutral("Skipped"),
-    stopped: neutral("Stopped"),
+  /** A Wollipog Assistant thread (#4664). Needs You is a confirmation or approval waiting in it. */
+  assistantThread: {
+    working: info("Working", { pulse: true }),
+    needs_you: warning("Needs You"),
+    done: success("Done"),
+    archived: neutral("Archived"),
   },
-  /** A Multi-Agent Run's one row badge (`runStatus()`, #2974). A run whose members are all idle has
-   * none. */
-  run: {
-    awaiting_decision: warning("Awaiting Decision"),
-    approval_required: warning("Approval Required"),
-    running: info("Running", { pulse: true }),
-    failed: danger("Failed"),
+  assistantThreadHealth: {
+    tools_unavailable: danger("Tools Unavailable"),
+    sign_in_needed: danger("Sign In Needed"),
+    turn_failed: danger("Turn Failed"),
+    turn_rejected: danger("Turn Rejected"),
+    usage_limit: warning("Usage Limit"),
+    automatic_turns_held: warning("Automatic Turns Held"),
+    machine_offline: warning("Machine Offline"),
+    reconnecting: info("Reconnecting"),
   },
-  /** One member's answer to a run's Follow Up send (#2976), inline beside its name. */
-  followUp: {
-    delivered: success("Delivered"),
-    failed: danger("Failed"),
-  },
-  pod: {
-    active: info("Active"),
-    paused: neutral("Paused"),
-    conflicted: warning("Conflicted"),
-    failed: danger("Failed"),
-    closed: neutral("Closed"),
-    /** Pod orchestration and reconciliation. */
-    idle: neutral("Idle"),
-    ready: neutral("Ready"),
-    running: info("Running", { pulse: true }),
-    stopped: neutral("Stopped"),
-  },
-  /** One merge of a member's committed work into another's, in a pod's Recent Merges (#2980). */
-  podMerge: {
-    running: info("Running", { pulse: true }),
-    applied: success("Merged"),
-    already_applied: neutral("Already Up to Date"),
-    conflicted: warning("Conflicted"),
-    failed: danger("Failed"),
+  assistantThreadSpending: {
+    near_budget: warning("Near Budget"),
+    budget_used_up: warning("Budget Used Up"),
+    budget_committed: warning("Budget Committed"),
+    over_budget: danger("Over Budget"),
+    launch_limit: warning("Launch Limit Reached"),
+    launch_paused: warning("Launches Paused"),
   },
   /** One work item in an issue campaign's ledger (Campaign Status, #2417). */
   campaignWork: {
@@ -444,7 +425,12 @@ const VOCABULARY = {
   /** A provider's subscription usage. */
   usage: {
     available: success("Available"),
+    /** Less than a quarter of a usage window is left. */
     approaching_limit: warning("Approaching Limit"),
+    /** The provider warned while plenty is left: the window is being used faster than it elapses. */
+    on_pace_to_run_out: warning("On Pace to Run Out"),
+    /** The provider warned about a window that reports no percentage. */
+    usage_warning: warning("Usage Warning"),
     temporarily_unavailable: danger("Temporarily Unavailable"),
     exhausted: danger("Exhausted"),
     limit_reached: danger("Limit Reached"),
@@ -469,6 +455,24 @@ const VOCABULARY = {
     unavailable: danger("Unavailable"),
     /** A ready agent on a machine that is not online: its last report, not a current one. */
     ready_when_last_seen: neutral("Ready When Last Seen", { hollow: true }),
+  },
+  /** Google Antigravity setup on a machine (#4780), by `antigravitySetupPresentation()`. */
+  antigravitySetup: {
+    checking: info("Checking", { pulse: true }),
+    installing: info("Installing", { pulse: true }),
+    updating: info("Updating", { pulse: true }),
+    missing_runtime: neutral("Not Installed", { hollow: true }),
+    unsupported: neutral("Not Available"),
+    update_runner: warning("Update Runner"),
+    sign_in_required: warning("Sign-In Required"),
+    signing_in: info("Signing In", { pulse: true }),
+    verification_failed: danger("Check Failed"),
+    ready: success("Ready"),
+  },
+  /** A failed managed Google Antigravity install or update (#4780), beside the setup's own status. */
+  antigravityInstall: {
+    install_failed: danger("Install Failed"),
+    update_failed: danger("Update Failed"),
   },
 } as const satisfies Record<string, Record<string, Entry>>;
 

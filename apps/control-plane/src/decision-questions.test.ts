@@ -404,6 +404,7 @@ test("malformed or oversized question inputs never ask a partial set of question
   assert.throws(bad({ ...INPUTS.questions, subjects: { ...INPUTS.questions!.subjects,
     proposed_issue: [{ id: "has space", label: "A" }] } }), DecisionInputError);
   assert.throws(bad({ ...INPUTS.questions, parameters: { count_matches: ["x"] } }), DecisionInputError);
+  assert.throws(bad({ ...INPUTS.questions, omit: ["count_matches"] }), /cannot be omitted/u);
   assert.throws(bad({ ...INPUTS.questions, parameters: { satisfies_constraint: [" "] } }), DecisionInputError);
   assert.throws(bad({ ...INPUTS.questions, parameters: { satisfies_constraint:
     Array.from({ length: DECISION_MAX_QUESTIONS }, (_, index) => `constraint ${index}`) } }), DecisionInputError);

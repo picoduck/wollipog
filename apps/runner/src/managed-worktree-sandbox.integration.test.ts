@@ -3,9 +3,18 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, 
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { after, test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { setTimeout as delay } from "node:timers/promises";
 import { spawnSync } from "@wollipog/test-support/bounded-child-process";
+import { ANTIGRAVITY_AGENT_ID, PROTOCOL_VERSION, WOLLIPOG_AGENT_ACTOR_SESSION_HEADER, type AcpMcpStdioServer } from "@wollipog/protocol";
+import { quote } from "shell-quote";
+import { markAgentControlCredentialReady, provisionAgentControl, relayAgentControlRequest, removeAgentControlFiles } from "./agent-control.js";
+import { AgentControlRelaySockets } from "./agent-control-relay.js";
+import { AcpDriver } from "./drivers/acp-driver.js";
 import { resolveExecutionIsolation } from "./execution-isolation.js";
 import { managedWorktreeGitLayout, managedWorktreeGitWritableRoots, managedWorktreeReadOnlyPaths } from "./managed-worktree-sandbox.js";
+import { SessionManager } from "./session-manager.js";
+import { SessionStore, type SessionMeta } from "./session-store.js";
 import { buildBwrapArgs, spawnAgent } from "./spawn.js";
 import { confinedGitRunner, deleteOwnedWorktreeRefs, findBubblewrap, SEQUENCER_LEFTOVER_REFS } from "./worktree-ref-deletion.js";
 
@@ -87,6 +96,282 @@ function managedWorktreeFixture(base = tmpdir()): { root: string; repoPath: stri
   git(["worktree", "add", "--quiet", "-b", "agent/s_managed", worktreePath, "main"]);
   return { root, repoPath, worktreePath, home };
 }
+
+test("an Antigravity provider can write and run its shell helper inside a real managed-worktree sandbox", {
+  skip: bubblewrapUsable() ? false : "bubblewrap cannot create a user namespace on this host",
+}, async () => {
+  const { root, repoPath, worktreePath, home } = managedWorktreeFixture(process.cwd());
+  const providerState = join(home, ".gemini", "antigravity-cli");
+  const helper = join(providerState, "bin", "agentapi");
+  const credentials = join(providerState, "antigravity-oauth-token");
+  mkdirSync(providerState, { recursive: true });
+  writeFileSync(credentials, "synthetic\n");
+  const readOnlyPaths = managedWorktreeReadOnlyPaths([{ worktreePath, repoPath }], true);
+  const isolation = await resolveExecutionIsolation(
+    { mode: "bwrap", network: "deny" }, { kind: "native" }, {}, {
+      driver: "acp", dataDir: join(root, "state"), env: { HOME: home }, sessionId: "s_managed", cwd: worktreePath,
+      antigravityTerminalHelper: true, readOnlyPaths,
+      protectedWorktree: { path: worktreePath,
+        gitWritableRoots: managedWorktreeGitWritableRoots(worktreePath, [{ worktreePath, repoPath }]),
+        requiredReadOnlyPaths: readOnlyPaths },
+    },
+  );
+  assert.ok(isolation?.backend === "bwrap");
+  const exec = (command: string, args: string[]) =>
+    run(isolation.command, buildBwrapArgs({ command, args, cwd: worktreePath }, isolation), worktreePath);
+  const result = exec("/bin/sh", ["-ec", `
+    test "$(cat "$2")" = synthetic
+    printf '%s\n' '#!/bin/sh' 'printf ACP_AUTO_PROBE' > "$1"
+    chmod +x "$1"
+    "$1"
+    if (printf changed > "$2") 2>/dev/null; then exit 11; fi
+    if (printf changed > .git) 2>/dev/null; then exit 12; fi
+    if (printf changed > ../other-worktree) 2>/dev/null; then exit 13; fi
+    printf writable > terminal-output
+  `, "terminal", helper, credentials]);
+  assert.equal(result.status, 0, result.output);
+  assert.match(result.output, /ACP_AUTO_PROBE/);
+  assert.equal(readFileSync(join(worktreePath, "terminal-output"), "utf8"), "writable");
+  assert.equal(readFileSync(credentials, "utf8"), "synthetic\n");
+  assert.equal(existsSync(helper), false, "the executable never reaches the host");
+  assert.equal(exec("/usr/bin/test", ["!", "-e", helper]).status, 0, "a subsequent launch gets a fresh mount");
+});
+
+test("Antigravity relaunches before edits and continues with worktree Auto under real bubblewrap", {
+  skip: bubblewrapUsable() ? false : "bubblewrap cannot create a user namespace on this host",
+  timeout: 60_000,
+}, () => antigravityWorktreeAutoScenario(false, true));
+
+test("Antigravity relaunch and worktree Auto permission flow completes with a simulated bubblewrap launch", {
+  skip: process.platform !== "linux",
+  timeout: 60_000,
+}, () => antigravityWorktreeAutoScenario(true, true));
+
+test("Antigravity falling back after a late exec denial keeps the worktree and approval boundary", {
+  skip: process.platform !== "linux",
+  timeout: 60_000,
+}, () => antigravityWorktreeAutoScenario(true, false));
+
+async function antigravityWorktreeAutoScenario(simulateBoundary: boolean, restricted: boolean): Promise<void> {
+  const { root, repoPath, worktreePath: sibling, home } = managedWorktreeFixture(process.cwd());
+  const dataDir = join(root, "runner");
+  const state = join(home, ".gemini", "antigravity-cli");
+  mkdirSync(state, { recursive: true });
+  writeFileSync(join(state, "signed-in"), "synthetic\n");
+  const agy = join(root, "agy");
+  const fake = fileURLToPath(new URL("./fixtures/antigravity/fake-agy.mjs", import.meta.url));
+  writeFileSync(agy, `#!/bin/sh\nexec ${quote([process.execPath, fake])} "$@"\n`, { mode: 0o755 });
+
+  const store = new SessionStore(join(dataDir, "sessions"));
+  const sessionId = "s_antigravity_worktree_auto";
+  const configDir = join(root, "agent-control");
+  const manager = new SessionManager(() => {}, () => {}, store, "runner", undefined,
+    (_kind, opts, callbacks) => new AcpDriver(opts, callbacks, {
+      antigravityAppArmorRestrictsUserNamespaces: () => restricted,
+      ...(simulateBoundary ? { spawn: (spawnOptions) => spawnAgent({ ...spawnOptions, isolation: undefined }) } : {}),
+    }), dataDir, 1);
+  let selected: Awaited<ReturnType<SessionManager["requestWorktree"]>> | undefined;
+  let relayRequests = 0;
+  const relay = new AgentControlRelaySockets((id, request, signal) => relayAgentControlRequest(id, request, signal,
+    async (url, init) => {
+      relayRequests += 1;
+      assert.equal(String(url), `http://127.0.0.1/api/sessions/${sessionId}/worktrees`);
+      assert.equal(init?.method, "POST");
+      assert.equal(new Headers(init.headers).get(WOLLIPOG_AGENT_ACTOR_SESSION_HEADER), sessionId);
+      const { branch, baseRef } = JSON.parse(String(init.body));
+      assert.deepEqual({ branch, baseRef }, { branch: "agent/antigravity-auto", baseRef: "HEAD" });
+      selected = await manager.requestWorktree(id, { branch, baseRef }, undefined, { requestedBySession: true });
+      assert.equal(readFileSync(join(selected.worktree.path, "tracked.txt"), "utf8"), "base\n");
+      return Response.json(selected);
+    }));
+  const relayEndpoint = await relay.ensure(sessionId);
+  const cli = fileURLToPath(new URL("./cli.ts", import.meta.url));
+  Object.defineProperty(manager, "prepareLaunch", {
+    value: async (meta: SessionMeta) => {
+      meta.env = { HOME: home, FAKE_AGY_STATE: state, FAKE_AGY_EXECUTABLE: agy,
+        FAKE_AGY_MODE: `auto_exec_eperm,worktree_auto_fixture${restricted ? ",silent_handoff" : ""}` };
+      let antigravityMcp: AcpMcpStdioServer | undefined;
+      await provisionAgentControl(meta, {
+        controlPlaneUrl: "ws://127.0.0.1/runner", controlPlaneProtocolVersion: PROTOCOL_VERSION,
+        executionIsolationMode: "provider", providerRelayEndpoint: relayEndpoint,
+        onAntigravityMcp: (server) => { antigravityMcp = server; },
+        registerCredential: (id, hash) => markAgentControlCredentialReady(configDir, id, hash),
+      }, () => {}, { configDir, isSea: false, execPath: process.execPath, execArgv: ["--import", "tsx"], scriptPath: cli });
+      return { acpCompatibility: { profile: "antigravity", resumable: true }, antigravityMcp };
+    },
+  });
+  if (simulateBoundary) {
+    Object.defineProperty(manager, "resolveIsolationBoundary", {
+      value: ((policy, context, deps, input) => resolveExecutionIsolation(policy, context, {
+        ...deps,
+        resolveNative: async () => ({ path: "/usr/bin/bwrap", via: "path", launch: { command: "/usr/bin/bwrap", args: [] } }),
+      }, input)) satisfies typeof resolveExecutionIsolation,
+    });
+  }
+  const events = () => store.readEvents(sessionId).map(({ payload }) => payload);
+  async function until<T>(read: () => T | undefined | false, description: string): Promise<T> {
+    const deadline = Date.now() + 8_000;
+    do {
+      const result = read();
+      if (result) return result;
+      await delay(10);
+    } while (Date.now() < deadline);
+    assert.fail(`${description}: ${JSON.stringify(events().slice(-8))}`);
+  }
+  try {
+    assert.equal(await manager.start({
+      sessionId, workspaceId: "repo", workspacePath: repoPath, agentId: ANTIGRAVITY_AGENT_ID,
+      driver: "acp", command: agy, args: ["acp"], context: { kind: "native" }, useWorktree: false,
+      config: { permissionMode: "auto" }, env: {},
+    }), true, JSON.stringify(events().slice(-8)));
+    // The fake agy calls the shipped stdio adapter from the primary checkout. The synthetic
+    // control plane forwards the session-authenticated worktree request to the real manager.
+    manager.prompt(sessionId, "Fixture create managed worktree");
+    const { worktree, isolation } = await until(() => selected, "MCP did not select the managed worktree");
+    assert.deepEqual(isolation, { writableNow: false, writableAtNextLaunch: true, continuesAfterRelaunch: true });
+    // Model the exec diagnostic on hosts that allow nesting. In the restricted case, the
+    // continuation's first RPC silently ends and the nudge must run git status without a prompt.
+    await until(() => store.readMeta(sessionId)?.status === "idle" &&
+      events().find((event) => event.kind === "error" && event.source === "antigravity_worktree_auto"),
+    "Worktree Auto did not engage");
+    assert.equal(relayRequests, 1);
+    assert.equal(store.readMeta(sessionId)?.config.permissionMode, "auto");
+    assert.ok(events().some((event) => event.kind === "stderr" &&
+      event.text.includes("Runner continued the task in worktree agent/antigravity-auto")));
+    const calls: Array<{ method: string; activeMode?: string; promptTexts?: string[] }> =
+      readFileSync(join(state, "calls.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    const prompts = calls.filter(({ method }) => method === "session/prompt");
+    assert.deepEqual(prompts.map(({ activeMode }) => activeMode), restricted ? ["auto", "default", "default"] : ["auto", "auto"]);
+    assert.match(prompts[0]?.promptTexts?.join("\n") ?? "", /create_worktree from the wollipog MCP server/u);
+    assert.match(prompts[1]?.promptTexts?.join("\n") ?? "", /Conversation so far:.*writableNow.*false/su);
+    assert.ok(prompts.slice(1).every(({ promptTexts }) =>
+      !promptTexts?.some((text) => text.includes("create_worktree from the wollipog MCP server"))),
+    "worktree creation guidance stops once the session is in the worktree");
+    if (restricted) {
+      assert.ok(events().some((event) => event.kind === "agent_message" && event.text === "completed"));
+      assert.equal(events().some((event) => event.kind === "tool_call_update" && event.status === "failed"), false);
+    } else {
+      assert.ok(events().some((event) => event.kind === "tool_call_update" && event.status === "failed" &&
+        event.text?.includes("operation not permitted")));
+    }
+    for (const action of ["read", "edit", "status", "add", "commit"]) {
+      const from = events().length;
+      manager.prompt(sessionId, `fixture worktree ${action}`);
+      await until(() => store.readMeta(sessionId)?.status === "idle" && events().slice(from).find((event) =>
+        event.kind === "tool_call_update" && event.status === "completed"), `${action} never completed`);
+    }
+    assert.ok(!events().some((event) => event.kind === "permission_request"));
+    assert.equal(run("git", ["log", "-1", "--format=%s"], worktree.path).output.trim(), "Fixture worktree edit");
+    assert.equal(readFileSync(join(worktree.path, "tracked.txt"), "utf8"), "edited after relaunch\n");
+    assert.equal(readFileSync(join(repoPath, "tracked.txt"), "utf8"), "base\n");
+    assert.equal(readFileSync(join(sibling, "tracked.txt"), "utf8"), "base\n");
+    manager.prompt(sessionId, "fixture worktree push");
+    const permission = await until(() => events().find((event) => event.kind === "permission_request"), "push never asked");
+    assert.equal(permission.title, "git push --dry-run");
+    manager.resolvePermission(sessionId, permission.requestId, "deny");
+    await until(() => store.readMeta(sessionId)?.status === "idle", "the denied push did not settle");
+  } finally {
+    manager.stop(sessionId);
+    manager.shutdownAll();
+    await relay.closeAll();
+    removeAgentControlFiles(sessionId, configDir);
+  }
+}
+
+/** A managed-worktree Antigravity launch on a provider-isolation runner, as the session manager
+ * requests it: its own state directory preserved, its shell helper still private. */
+function antigravityPreservedIsolation(
+  fixture: ReturnType<typeof managedWorktreeFixture>, deps: Parameters<typeof resolveExecutionIsolation>[2] = {},
+) {
+  const { root, repoPath, worktreePath, home } = fixture;
+  const readOnlyPaths = managedWorktreeReadOnlyPaths([{ worktreePath, repoPath }], true);
+  return resolveExecutionIsolation({ mode: "bwrap", network: "deny" }, { kind: "native" }, deps, {
+    driver: "acp", dataDir: join(root, "state"), env: { HOME: home }, sessionId: "s_managed", cwd: worktreePath,
+    antigravityTerminalHelper: true, preserveProviderHome: true, readOnlyPaths,
+    protectedWorktree: { path: worktreePath,
+      gitWritableRoots: managedWorktreeGitWritableRoots(worktreePath, [{ worktreePath, repoPath }]),
+      requiredReadOnlyPaths: readOnlyPaths },
+  });
+}
+
+test("a preserved Antigravity home binds only agy's state directory, with the private helper mounted over it", async () => {
+  const fixture = managedWorktreeFixture();
+  const providerState = join(fixture.home, ".gemini", "antigravity-cli");
+  mkdirSync(providerState, { recursive: true });
+  const isolation = await antigravityPreservedIsolation(fixture, {
+    platform: "linux", uid: () => 1000,
+    resolveNative: async () => ({ path: "/usr/bin/bwrap", via: "path", launch: { command: "/usr/bin/bwrap", args: [] } }),
+  });
+  assert.ok(isolation?.backend === "bwrap");
+  assert.equal(isolation.preservesProviderHome, true);
+  const binds = (isolation.writableBinds ?? []).map((bind) => bind.target);
+  assert.ok(binds.includes(providerState), "agy's conversations, settings and sign-in persist");
+  assert.ok(!binds.includes(fixture.home) && !binds.includes(join(fixture.home, ".gemini")), "never HOME or ~/.gemini");
+  assert.equal(isolation.antigravityTerminalHelper, join(providerState, "bin"));
+  const args = buildBwrapArgs({ command: "/bin/true", args: [], cwd: fixture.worktreePath }, isolation);
+  const stateBind = args.findIndex((arg, index) => arg === "--bind" && args[index + 2] === providerState);
+  const helperMount = args.findIndex((arg, index) => arg === "--tmpfs" && args[index + 1] === join(providerState, "bin"));
+  assert.ok(stateBind >= 0 && helperMount > stateBind,
+    "the session-private helper tmpfs shadows the shared bin directory inside the writable state");
+});
+
+test("a preserved Antigravity home aliased into shared Git state is refused before anything is created there", async () => {
+  const fixture = managedWorktreeFixture();
+  const commonGit = join(fixture.repoPath, ".git");
+  symlinkSync(commonGit, join(fixture.home, ".gemini"));
+  await assert.rejects(antigravityPreservedIsolation(fixture, {
+    platform: "linux", uid: () => 1000,
+    resolveNative: async () => ({ path: "/usr/bin/bwrap", via: "path", launch: { command: "/usr/bin/bwrap", args: [] } }),
+  }), /overlaps protected worktree roots or Git administration/);
+  assert.equal(existsSync(join(commonGit, "antigravity-cli")), false, "no directory is created through the alias");
+});
+
+test("a real preserved Antigravity home keeps conversations across launches while its helper stays private", {
+  skip: bubblewrapUsable() ? false : "bubblewrap cannot create a user namespace on this host",
+}, async () => {
+  const fixture = managedWorktreeFixture(process.cwd());
+  const providerState = join(fixture.home, ".gemini", "antigravity-cli");
+  const conversation = join(providerState, "conversations", "c1.pb");
+  const helper = join(providerState, "bin", "agentapi");
+  mkdirSync(providerState, { recursive: true });
+  const isolation = await antigravityPreservedIsolation(fixture);
+  assert.ok(isolation?.backend === "bwrap");
+  const exec = (script: string) => run(isolation.command,
+    buildBwrapArgs({ command: "/bin/sh", args: ["-ec", script, "sh", conversation, helper], cwd: fixture.worktreePath }, isolation),
+    fixture.worktreePath);
+  const first = exec(`
+    mkdir -p "$(dirname "$1")" && printf saved > "$1"
+    printf '#!/bin/sh\\n' > "$2" && chmod +x "$2"
+    if (printf changed > .git) 2>/dev/null; then exit 12; fi
+  `);
+  assert.equal(first.status, 0, first.output);
+  assert.equal(readFileSync(conversation, "utf8"), "saved", "a relaunch can resume the conversation");
+  assert.equal(existsSync(helper), false, "the generated helper never reaches the shared host directory");
+  const second = exec('test "$(cat "$1")" = saved && test ! -e "$2"');
+  assert.equal(second.status, 0, second.output);
+});
+
+test("the Antigravity helper mount refuses aliases into shared Git state before creating a mount point", async () => {
+  const { root, repoPath, worktreePath, home } = managedWorktreeFixture();
+  const providerState = join(home, ".gemini", "antigravity-cli");
+  const commonGit = join(repoPath, ".git");
+  mkdirSync(dirname(providerState));
+  symlinkSync(commonGit, providerState);
+  const readOnlyPaths = managedWorktreeReadOnlyPaths([{ worktreePath, repoPath }], true);
+  await assert.rejects(resolveExecutionIsolation(
+    { mode: "bwrap", network: "inherit" }, { kind: "native" }, {
+      platform: "linux", uid: () => 1000,
+      resolveNative: async () => ({ path: "/usr/bin/bwrap", via: "path", launch: { command: "/usr/bin/bwrap", args: [] } }),
+    }, {
+      driver: "acp", dataDir: join(root, "state"), env: { HOME: home }, sessionId: "s_managed", cwd: worktreePath,
+      antigravityTerminalHelper: true, readOnlyPaths,
+      protectedWorktree: { path: worktreePath,
+        gitWritableRoots: managedWorktreeGitWritableRoots(worktreePath, [{ worktreePath, repoPath }]),
+        requiredReadOnlyPaths: readOnlyPaths },
+    },
+  ), /unaliased provider state directory/);
+  assert.equal(existsSync(join(commonGit, "bin")), false);
+});
 
 test("a real bwrap launch refuses provider writes to the managed worktree's Git link", {
   skip: bubblewrapUsable() ? false : "bubblewrap cannot create a user namespace on this host",

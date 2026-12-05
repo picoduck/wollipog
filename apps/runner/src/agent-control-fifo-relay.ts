@@ -49,6 +49,7 @@ import { Socket } from "node:net";
 import { isAbsolute, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
+  AgentControlRelayNotSentError,
   MAX_REQUEST_FRAME_BYTES,
   MAX_RESPONSE_FRAME_BYTES,
   parseRequest,
@@ -456,7 +457,7 @@ function ringDoorbell(path: string, nonce: string): void {
     fd = openFifo(path, constants.O_WRONLY);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    throw new Error(code === "ENXIO" || code === "ENOENT"
+    throw new AgentControlRelayNotSentError(code === "ENXIO" || code === "ENOENT"
       ? "the runner's Agent Control relay is not running for this session"
       : `could not reach the runner's Agent Control relay: ${(error as Error).message}`);
   }
@@ -465,7 +466,7 @@ function ringDoorbell(path: string, nonce: string): void {
     // A single write under PIPE_BUF is atomic, so concurrent calls cannot interleave their lines.
     if (writeSync(fd, line) !== line.length) throw new Error("short write");
   } catch (error) {
-    throw new Error((error as NodeJS.ErrnoException).code === "EAGAIN"
+    throw new AgentControlRelayNotSentError((error as NodeJS.ErrnoException).code === "EAGAIN"
       ? "the runner's Agent Control relay is not reading requests"
       : `could not reach the runner's Agent Control relay: ${(error as Error).message}`);
   } finally {
@@ -489,7 +490,7 @@ async function fifoRoundTrip(
   const requestPath = join(directory, `${nonce}.req`);
   const responsePath = join(directory, `${nonce}.res`);
   const deadline = Date.now() + channelWaitMs;
-  const unavailable = () => new Error(
+  const unavailable = () => new AgentControlRelayNotSentError(
     `the runner did not open an Agent Control relay channel within ${channelWaitMs / 1000} seconds`);
   while (!isFifo(requestPath)) {
     if (signal?.aborted) throw new Error("Agent Control relay request aborted");

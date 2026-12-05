@@ -32,8 +32,12 @@ import {
   type FifoRelayLimits,
 } from "./agent-control-fifo-relay.js";
 import type { AgentControlRelayHandler } from "./agent-control-relay.js";
-import { AGENT_CONTROL_RELAY_ENDPOINT_ENV, AGENT_CONTROL_RELAY_KEY_ENV } from "./agent-control-relay.js";
+import {
+  AGENT_CONTROL_RELAY_ENDPOINT_ENV, AGENT_CONTROL_RELAY_KEY_ENV, AgentControlRelayNotSentError,
+} from "./agent-control-relay.js";
 import { runWollipogCli } from "./wollipog-cli.js";
+import { SessionManager } from "./session-manager.js";
+import { SessionStore } from "./session-store.js";
 import {
   markAgentControlCredentialReady,
   provisionAgentControl,
@@ -350,7 +354,7 @@ test("closeAll also removes a channel that was still being created (review CR-1.
   const directory = await creating;
   assert.equal(existsSync(directory), false, "shutdown leaves no channel behind");
   await assert.rejects(() => agentControlFifoRelayFetch(directory, KEY)("http://127.0.0.1:1/api/x"),
-    /relay is not running for this session/);
+    { constructor: AgentControlRelayNotSentError, message: /relay is not running for this session/ });
 });
 
 test("an exchange that outlives its deadline is abandoned and its handler cancelled", { skip: SKIP }, async () => {
@@ -582,6 +586,97 @@ test("the injected CLI takes the FIFO channel when the runner injected one", { s
     assert.deepEqual(JSON.parse(stdout), { sessions: [] });
   } finally {
     await channel.closeAll();
+  }
+});
+
+test("a FIFO timeout on the next CLI poll does not report an already-created worktree as failed", {
+  skip: SKIP,
+  timeout: 30_000,
+}, async () => {
+  const relayBase = base();
+  const root = join(relayBase, "..");
+  const repoPath = join(root, "repo");
+  const origin = join(root, "origin.git");
+  const dataDir = join(root, "data");
+  const sessionId = "s_fifo_worktree";
+  const branch = "fix/lost-worktree-poll";
+  execFileSync("git", ["init", "--initial-branch=main", repoPath]);
+  execFileSync("git", ["-C", repoPath, "-c", "user.name=Test", "-c", "user.email=test@example.com",
+    "commit", "--allow-empty", "-m", "base"]);
+  execFileSync("git", ["clone", "--bare", repoPath, origin]);
+  execFileSync("git", ["-C", repoPath, "remote", "add", "origin", origin]);
+  const store = new SessionStore(join(dataDir, "sessions"));
+  store.create({
+    sessionId, agentId: "claude", workspaceId: "repo", repoPath, worktreePath: null,
+    driver: "claude-code", command: "claude", args: [], env: {}, context: { kind: "native" },
+    agentSessionId: null, status: "idle", title: "lost poll", config: {}, tokensIn: 0, tokensOut: 0,
+    costUsd: 0, preview: null, pendingApproval: null, seq: 0, createdAt: 1, updatedAt: 1,
+  });
+  const manager = new SessionManager(() => {}, () => {}, store, "runner", undefined, undefined, dataDir);
+  const nonce = "a".repeat(32);
+  let pressure: NodeJS.Timeout | undefined;
+  let directory: string;
+  let requests = 0;
+  let creation: ReturnType<SessionManager["requestWorktree"]> | undefined;
+  const channel = new AgentControlFifoRelays(relayBase, async (_sessionId, request) => {
+    if (request.path === "/api/compatibility") {
+      return { status: 200, body: JSON.stringify({ protocolVersion: PROTOCOL_VERSION }) };
+    }
+    assert.equal(request.path, `/api/sessions/${sessionId}/worktrees`);
+    assert.equal(request.method, "POST");
+    assert.deepEqual(JSON.parse(request.body!), { branch, progress: true });
+    if (++requests === 1) {
+      creation = manager.requestWorktree(sessionId, { branch });
+      // Occupy the sole slot after the acknowledgment drains. The next poll's doorbell is ignored,
+      // so it will time out before sending a frame, just as in the report.
+      pressure = setInterval(() => {
+        if (isFifo(join(directory, `${nonce}.req`))) clearInterval(pressure);
+        else ring(directory, `${JSON.stringify({ nonce })}\n`);
+      }, 5);
+      return { status: 202, body: JSON.stringify({ operation: { id: "op_create", status: "in_progress" } }) };
+    }
+    // Exercise a retry even if the control plane's retained result is no longer available.
+    const { worktree, snapshot, isolation } = await manager.requestWorktree(sessionId, { branch });
+    return { status: 200, body: JSON.stringify({ worktree, session: snapshot, isolation }) };
+  }, { ...DEFAULT_FIFO_RELAY_LIMITS, maxPendingExchanges: 1, arrivalMs: 20_000 });
+  const create = async () => {
+    let stdout = "";
+    const code = await runWollipogCli([
+      "node", "cli.js", "--wollipog-cli", "worktree", "create", "--branch", branch, "--json",
+    ], {
+      WOLLIPOG_CONTROL_PLANE_URL: "http://127.0.0.1:4317",
+      WOLLIPOG_SESSION_ID: sessionId,
+      [AGENT_CONTROL_RELAY_ENDPOINT_ENV]: "tcp://127.0.0.1:9",
+      [AGENT_CONTROL_RELAY_KEY_ENV]: KEY,
+      [AGENT_CONTROL_RELAY_FIFO_ENV]: directory,
+    }, { stdout: (chunk) => { stdout += chunk; }, stderr: assert.fail });
+    return { code, result: JSON.parse(stdout) };
+  };
+  try {
+    directory = await channel.ensure(sessionId);
+    const timedOut = await create();
+    assert.equal(requests, 1, "the poll never reached the runner handler");
+    assert.ok(creation);
+    const selectedAtTimeout = store.readMeta(sessionId)?.worktreePath;
+    const { worktree } = await creation;
+    assert.equal(selectedAtTimeout, worktree.path, "the original create took effect before the poll timed out");
+    assert.equal(timedOut.code, 1);
+    assert.equal(timedOut.result.outcome, "unknown", JSON.stringify(timedOut.result));
+    assert.match(timedOut.result.error, /did not open an Agent Control relay channel within 10 seconds.*git worktree list/u);
+
+    await channel.close(sessionId);
+    directory = await channel.ensure(sessionId);
+    const retry = await create();
+    assert.equal(retry.code, 0, JSON.stringify(retry.result));
+    assert.equal(retry.result.worktree.id, worktree.id);
+    assert.equal(retry.result.worktree.path, worktree.path);
+    assert.equal(requests, 2);
+    const listed = execFileSync("git", ["-C", repoPath, "worktree", "list", "--porcelain"], { encoding: "utf8" });
+    assert.equal(listed.split("\n").filter((line) => line === `branch refs/heads/${branch}`).length, 1);
+  } finally {
+    clearInterval(pressure);
+    await channel.closeAll();
+    manager.shutdownAll();
   }
 });
 

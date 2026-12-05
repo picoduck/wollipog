@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import Fastify from "fastify";
 import {
-  CAMPAIGN_EVIDENCE_RETENTION_DISCLOSURE, CONTROLLED_REVIEW_PROFILE, FULL_CONTROL_FIRST_MESSAGE_OBJECTIVE, DEFAULT_ORCHESTRATOR_DEFAULTS, HUMAN_ONLY_PARENT_CONTROL_POLICY, PROTOCOL_VERSION, RUNNER_CAPABILITY_MIN_PROTOCOL, WORKFLOW_DECISION_CATEGORIES,
+  ANTIGRAVITY_AGENT_ID, CAMPAIGN_EVIDENCE_RETENTION_DISCLOSURE, CONTROLLED_REVIEW_PROFILE, DEFAULT_REVIEW_SETTINGS, FULL_CONTROL_FIRST_MESSAGE_OBJECTIVE, DEFAULT_ORCHESTRATOR_DEFAULTS, HUMAN_ONLY_PARENT_CONTROL_POLICY, PROTOCOL_VERSION, RUNNER_CAPABILITY_MIN_PROTOCOL, WORKFLOW_DECISION_CATEGORIES,
   campaignScopeHolds, campaignWorkflowOwner, SCOPE_GRANT_DEFAULT_SELECTION_COUNT, SCOPE_PROPOSAL_ANSWER_ID, SCOPE_PROPOSAL_APPROVE_LABEL,
   type OrchestratorCampaignPolicy, type CampaignIssueFacts, type CampaignIssueScopeRequest, type CampaignIssueScopeSnapshot, type FullControlScopeGrant, type CampaignLaunchInspectionResult, type CampaignLaunchPreflight, type CampaignLaunchProposal, type ControlledReviewCapability,
   isOwnerQuestionRequest, pendingRequests, presentOwnerQuestionRequest, scopeProposalMaterial, scopeProposalOfRequest,
@@ -25,14 +25,14 @@ import { hostingEvidenceAuthorityDisclosures } from "./hosting-evidence-disclosu
 import { composeHostingVideoEvidence } from "./hosting-video-evidence.js";
 import { syntheticInspectedVideoRuns, syntheticMediaReviewerAttestation, syntheticVideoReviewerTarget } from "./video-live-validation-test-fixture.js";
 import type { AgentPrincipal, AuthPrincipal, HumanPrincipal } from "./identity.js";
-import { registerFullControlLaunchRoutes } from "./full-control-launch-route.js";
+import { prepareFullControlLaunch, registerFullControlLaunchRoutes } from "./full-control-launch-route.js";
 import { campaignBoundaryRepositoryAt } from "./campaign-repository-boundary.js";
 import { CampaignForgeObserver } from "./campaign-forge-observations.js";
 import { registerCampaignStatusRoutes } from "./campaign-status-routes.js";
 import { inspectCampaignWorkspace, inspectProjectLocation } from "./project-location-inspection.js";
 import { CampaignRepositoryAdditions } from "./campaign-repository-additions.js";
 import { CampaignLocations, registerCampaignLocationRoutes } from "./campaign-locations.js";
-import { CAMPAIGN_LAUNCH_INSPECTION_ERRORS, CAMPAIGN_LOCATION_GATES_MIN_PROTOCOL, PROJECT_LOCATION_INSPECTION_FAILURES, campaignBoundaryEpics, campaignBoundaryRepositories, validCampaignControl, type CampaignControl,
+import { CAMPAIGN_BOUNDARY_LOCATIONS_MAX, CAMPAIGN_LAUNCH_INSPECTION_ERRORS, CAMPAIGN_LOCATION_GATES_MIN_PROTOCOL, PROJECT_LOCATION_INSPECTION_FAILURES, campaignBoundaryEpics, campaignBoundaryRepositories, validCampaignControl, type CampaignControl,
   type CampaignAuthorityBoundary, type CampaignRepositoryAdditionRequest } from "@wollipog/protocol";
 import type { SessionPromptOutbox } from "./session-prompt-outbox.js";
 import { resolveSessionCreationOwnership } from "./session-creation-route.js";
@@ -45,6 +45,13 @@ const uncertainCheck = (message: RunDecisionMessage): ScopeGrantAnswer =>
   scopeCheckAnswer(message, () => ({ value: "cannot_tell", confidence: 0.5, evidence: "The message doesn't say." }));
 import { scopeGrantDigest, scopeReviewKey, selectionProposalView } from "./scope-selection.js";
 import { createHash } from "node:crypto";
+import { createAssistantOperations } from "./assistant-routes.js";
+import { AssistantConnectionManagement } from "./assistant-connection-management.js";
+import { registerAssistantSessionOperations } from "./assistant-session-operations.js";
+import { registerAssistantCampaignStart } from "./assistant-campaign-start.js";
+import { createAssistantOwnerConfirmationService, createAssistantThreads } from "./assistant-threads.js";
+import { registerAssistantThreadRoutes } from "./assistant-thread-routes.js";
+import { hashToken } from "./auth.js";
 
 const proposal: CampaignLaunchProposal = { repository: "owner/repo", issueNumbers: [12], objective: "Deliver #12",
   operations: ["implementation_question", "pr_merge"], delegatablePolicyIds: [],
@@ -64,7 +71,7 @@ const pacedVideoContract = { id: "wollipog-paced-video-review-v1", revision: 1 }
 const reviewerAttestation = syntheticMediaReviewerAttestation("claude");
 
 function fixture(options: { runtime?: RunnerRuntimeInfo; protocolVersion?: number; priced?: boolean; images?: boolean; pacedVideo?: boolean;
-  hostingVideo?: boolean; videoPort?: boolean; executionTargets?: ExecutionTargetDefinition[] } = {}) {
+  hostingVideo?: boolean; videoPort?: boolean; executionTargets?: ExecutionTargetDefinition[]; extraAgents?: RunnerMetadata["agents"] } = {}) {
   const db = ControlPlaneDb.open(":memory:");
   const identity = db.localIdentityContext();
   const human: HumanPrincipal = { ...identity, kind: "human", actorId: identity.userId };
@@ -74,7 +81,8 @@ function fixture(options: { runtime?: RunnerRuntimeInfo; protocolVersion?: numbe
       capabilities: { models: [{ id: "claude-opus-5-5", default: true }, { id: "claude-sonnet-5-5" }], effortLevels: ["high"], slashCommands: [],
         permissionModes: ["default", "orchestrator"], supportsImages: true, supportsApprovals: true,
         ...(options.images === false ? {} : { imageToolResults: true }),
-        ...(options.pacedVideo ? { pacedVideoReviewContract: pacedVideoContract, mediaReviewerAttestation: reviewerAttestation } : {}) } }],
+        ...(options.pacedVideo ? { pacedVideoReviewContract: pacedVideoContract, mediaReviewerAttestation: reviewerAttestation } : {}) } },
+      ...(options.extraAgents ?? [])],
     runtime: "runtime" in options ? options.runtime : runtime, ...(options.executionTargets ? { executionTargets: options.executionTargets } : {}) };
   const reconnect = (at: number) => db.registerRunner(meta, at, options.protocolVersion ?? PROTOCOL_VERSION);
   reconnect(Date.now());
@@ -181,6 +189,583 @@ async function preflight(server: Awaited<ReturnType<typeof app>>["server"], body
   return { response, preflight: response.statusCode === 200 ? response.json().preflight as CampaignLaunchPreflight : undefined };
 }
 const sessionCount = (f: ReturnType<typeof fixture>) => f.db.raw().prepare("SELECT count(*) AS n FROM sessions").get()!.n;
+
+async function assistantCampaignFixture(protocolVersion = PROTOCOL_VERSION, extraAgents?: RunnerMetadata["agents"]) {
+  const f = fixture({ protocolVersion, extraAgents, runtime: { ...runtime, antigravityCampaignBroker: "ready",
+    reviewSession: { configuration: true, reviewers: [{ harness: "claude-code", agentId: "claude" }] } } });
+  const workspace = f.db.createWorkspace("r", { name: "Assistant Test Project", path: "/fixture/assistant-project" }, f.scope);
+  const location = f.db.findProjectLocation("r", workspace.id)!;
+  const operations = createAssistantOperations(f.db);
+  const receipts = registerAssistantSessionOperations(operations, f.db, f.sessions);
+  const reviseCampaign = registerAssistantCampaignStart(operations, { ...f, evidenceDisclosures: f.disclosures }, receipts);
+  const threads = createAssistantThreads(f.db, f.hub, f.sessions);
+  const notices: string[] = [];
+  const confirmations = createAssistantOwnerConfirmationService(f.db, { promptWollipogNotice: (_id, text) => {
+    notices.push(text);
+    return { ok: true };
+  } }, operations);
+  const { server } = await app(f);
+  registerAssistantThreadRoutes(server, { threads, confirmations, reviseCampaign,
+    requestHuman: (req) => req.headers.authorization === "Bearer human" ? f.human
+      : req.headers.authorization === "Bearer other-human" ? { ...f.human, userId: "other", actorId: "other" } : null });
+  const thread = threads.create(f.human, {});
+  const token = `wollipoga_${Buffer.from(randomUUID().replaceAll("-", "").repeat(2), "hex").toString("base64url")}`;
+  assert.equal(threads.registerCredential("r", thread.sessionId, hashToken(token)).accepted, true);
+  const credential = f.db.assistantConnections.authenticate(token)!;
+  const args = { commandId: "campaign-fixture", locationId: location.id, agentId: "claude", mode: "full_control",
+    prompt: "Summarize the current work", model: "claude-opus-5-5", effort: "high",
+    childAgentId: "claude", childModel: "claude-sonnet-5-5", childEffort: "high", issueNumbers: [7] };
+  const call = (value: Record<string, unknown>, name = "campaign_start") => operations.call(credential, name, value);
+  const pending = () => f.db.assistantOwnerConfirmations.pendingForThread(thread.id);
+  const answer = (id: string, resource: string, payload?: object, authorization = "Bearer human") =>
+    server.inject({ method: resource === "campaign-budget" ? "PUT" : "POST", headers: { authorization },
+      url: `/api/assistant-threads/${thread.id}/confirmations/${id}/${resource}`, ...(payload ? { payload } : {}) });
+  return { ...f, operations, receipts, threads, confirmations, thread, notices, server, location, args, call, pending, answer,
+    close: async () => { await server.close(); f.db.close(); } };
+}
+
+test("an Assistant campaign uses the reviewed New Session settings and its own funded root", async () => {
+  for (const mode of ["full_control", "custom"] as const) {
+    const h = await assistantCampaignFixture();
+    try {
+      const budget = { costUsd: 40, toolCalls: 400 };
+      saveBudget(h, budget);
+      h.threads.setLimits(h.human, h.thread.id, { costUsd: 2, launchedSessions: 1 });
+      const args = { ...h.args, mode, ...(mode === "custom" ? { issueNumbers: undefined }
+        : { prompt: "  Summarize the current work\r\n\r\n\t- Include issue #7.\n  " }) };
+      const count = sessionCount(h);
+      assert.equal((await h.call(args) as { ownerConfirmationRequired: boolean }).ownerConfirmationRequired, true);
+      const [card] = h.pending();
+      assert.equal(card!.title, "Start Campaign");
+      assert.deepEqual(card!.arguments, [{ label: "First Message", value: args.prompt }]);
+      assert.deepEqual(card!.campaign?.budget, budget);
+      assert.equal(card!.campaign?.mode, mode);
+      const facts = new Map(card!.impact.map(({ label, value }) => [label, value]));
+      assert.equal(facts.get("Campaign Mode"), mode === "custom" ? "Custom" : "Full Control");
+      assert.equal(facts.get("Campaign Budget"), "$40 USD · 400 tool calls");
+      assert.equal(facts.get("Orchestrator Model"), args.model);
+      assert.equal(facts.get("Orchestrator Effort"), args.effort);
+      assert.equal(facts.get("Child Model"), args.childModel);
+      assert.equal(facts.get("Child Effort"), args.childEffort);
+      assert.match(card!.target.label, /Assistant Test Project/);
+      assert.equal(sessionCount(h), count);
+      const response = await h.answer(card!.id, "approve-campaign", { digest: card!.campaign!.digest });
+      assert.equal(response.statusCode, 200, response.body);
+      const settled = response.json();
+      assert.equal(settled.confirmation.outcome.receiptStatus, "succeeded", response.body);
+      const id = settled.confirmation.outcome.sessionId;
+      const root = h.db.getSession(id)!;
+      assert.equal(root.parentSessionId, null);
+      assert.equal(root.projectLocationId, args.locationId);
+      assert.equal(root.model, args.model);
+      assert.equal(root.effort, args.effort);
+      assert.equal(root.orchestratorPolicy?.behavior.childHarness?.driver, "claude-code");
+      assert.equal(root.orchestratorPolicy?.behavior.childModel, args.childModel);
+      assert.equal(root.orchestratorPolicy?.behavior.childEffort, args.childEffort);
+      const start = h.starts.find((message) => message.type === "start_session" && message.spec.sessionId === id);
+      assert.equal(start?.type, "start_session");
+      if (start?.type === "start_session") {
+        assert.equal(start.initialPrompt, args.prompt);
+        assert.ok(start.spec.campaignBudgetDispatch);
+      }
+      assert.deepEqual(settled.thread.launchedSessionIds, []);
+      assert.deepEqual(settled.thread.launchedCampaignIds, [id]);
+      assert.deepEqual(settled.thread.usage.launchedSessions, { used: 1, limit: 1 });
+      assert.equal(h.db.assistantThreads.member(id), null);
+      assert.equal(h.db.assistantThreads.costs(h.thread.id).launchedHeldUsd, 0);
+      assert.equal(h.db.getSession(h.thread.sessionId)!.costBudgetUsd, 2);
+      h.db.raw().prepare("UPDATE sessions SET cost_usd=3 WHERE id=?").run(id);
+      assert.equal(h.db.assistantThreads.costs(h.thread.id).spentUsd, 0);
+      assert.equal(h.db.campaignBudgets.view(id)!.authority.costUsd, budget.costUsd);
+      assert.equal(h.db.campaignBudgets.view(id)!.authority.toolCalls, budget.toolCalls);
+      assert.equal((await h.call({ commandId: args.commandId }, "command_get") as { receipt: { resultReference: string } }).receipt.resultReference, id);
+      assert.ok(h.notices.some(notice => notice.includes(id)));
+      assert.equal((await h.answer(card!.id, "approve-campaign", { digest: card!.campaign!.digest })).statusCode, 200);
+      assert.equal(sessionCount(h), Number(count) + 1, "repeating approval does not create another campaign");
+      const control = root.orchestratorPolicy?.control;
+      if (mode === "full_control") {
+        const objective = "Summarize the current work - Include issue #7.";
+        const ordinary = await preflight(h.server, { runnerId: "r", workspaceId: root.workspaceId!, projectId: root.projectId,
+          projectLocationId: args.locationId, task: objective, issueNumbers: [7],
+          overrides: { session: { agentId: args.agentId, config: { model: args.model, effort: args.effort },
+            orchestrator: { behavior: { childHarness: { agentId: "claude", context: { kind: "native" }, driver: "claude-code" },
+              childModel: args.childModel, childEffort: args.childEffort } } } } });
+        assert.equal(ordinary.preflight?.ready, true, ordinary.response.body);
+        const proposal = ordinary.preflight!.advanced.proposal!;
+        assert.equal(control?.mode, "full_control");
+        if (control?.mode !== "full_control") throw new Error("expected Full Control");
+        assert.equal(control.boundary.authorizedByUserId, h.human.userId);
+        assert.equal(control.boundary.objective, objective);
+        assert.equal(control.boundary.objective, proposal.objective);
+        assert.deepEqual(control.boundary.budgetAuthority, proposal.budgetAuthority);
+        assert.deepEqual(control.boundary.operations, proposal.operations);
+        assert.deepEqual(control.boundary.delegatablePolicyIds, []);
+        assert.deepEqual(root.orchestratorPolicy?.issueScope?.issueNumbers, [7]);
+      } else assert.notEqual(control?.mode, "full_control");
+      await assert.rejects(h.call({ ...args, commandId: "past-limit" }), /Thread Settings/);
+      await assert.rejects(h.call({ sessionId: id }, "session_role"), /cannot call|not registered/);
+      await assert.rejects(h.call({ sessionId: id }, "decision_resolve"), /not registered/);
+      h.db.deleteSession(id);
+      await assert.rejects(h.call({ ...args, commandId: "deleted-root-is-still-a-launch" }), /Thread Settings/);
+    } finally { await h.close(); }
+  }
+});
+
+test("Assistant campaign discovery advertises optional nullable child effort", async () => {
+  const h = await assistantCampaignFixture();
+  try {
+    const { operations: [operation] } = await h.call({ operations: ["campaign_start"] }, "assistant_discover") as {
+      operations: Array<{ name: string; inputSchema: { properties: { childEffort: { type: string[] } }; required: string[] } }>;
+    };
+    assert.equal(operation!.name, "campaign_start");
+    assert.deepEqual(operation!.inputSchema.properties.childEffort.type, ["string", "null"]);
+    assert.ok(!operation!.inputSchema.required.includes("childEffort"));
+  } finally { await h.close(); }
+});
+
+test("Assistant Full Control names repository and issue refusals and records the exact safe recovery text", async () => {
+  const h = await assistantCampaignFixture();
+  try {
+    const inspect = h.state.inspect;
+    const count = sessionCount(h);
+    const activity = new AssistantConnectionManagement(h.db);
+    const cases: Array<{ commandId: string; inspect: typeof inspect; reason: RegExp }> = [
+      { commandId: "invalid-repository", inspect: message => ({ ...inspect(message)!, repository: "unsafe private repository value" }),
+        reason: /repository or its Locations.*The owner needs to review/ },
+      { commandId: "unknown-issue", inspect: message => ({ ...inspect(message)!, ok: false, failure: "issue_read_failed" }),
+        reason: /Repository and issue scope.*selected issues.*The Assistant can revise the request/ },
+    ];
+    for (const item of cases) {
+      h.state.inspect = item.inspect;
+      let refusal: string | undefined;
+      await assert.rejects(h.call({ ...h.args, commandId: item.commandId }), (error: Error) => {
+        refusal = error.message;
+        assert.match(refusal, item.reason);
+        return true;
+      });
+      const { receipt } = await h.call({ commandId: item.commandId }, "command_get") as {
+        receipt: { status: string; refusalReason: string };
+      };
+      assert.equal(receipt.status, "failed");
+      assert.equal(receipt.refusalReason, refusal);
+      const row = activity.activity(h.human, h.thread.connectionId!).activity.find(item => item.refusalReason === refusal)!;
+      assert.equal(row.outcome, "refused");
+      assert.equal(row.refusalReason, refusal);
+      assert.doesNotMatch(JSON.stringify({ receipt, row }), /unsafe private repository value|Summarize the current work/);
+    }
+    assert.deepEqual(h.pending(), []);
+    assert.equal(sessionCount(h), count);
+  } finally { await h.close(); }
+});
+
+test("Assistant Full Control refusals for an unset live child limit retain a safe command receipt and activity reason", async (t) => {
+  const h = await assistantCampaignFixture();
+  try {
+    const view = h.settings.view.bind(h.settings);
+    let unset = true;
+    t.mock.method(h.settings, "view", (owner: HumanPrincipal) => {
+      const settings = view(owner);
+      if (unset) Reflect.deleteProperty(settings.defaults.behavior, "maximumConcurrentChildren");
+      return settings;
+    });
+    const count = sessionCount(h);
+    const starts = h.starts.length;
+    const cases = [{ ...h.args, commandId: "unset-no-issues", issueNumbers: undefined }, { ...h.args, commandId: "unset-with-issues" }];
+    const activity = new AssistantConnectionManagement(h.db);
+    for (const args of cases) {
+      await assert.rejects(h.call(args), (error: Error) => {
+        assert.match(error.message, /Live Child Limit is unset/);
+        assert.match(error.message, /Maximum Concurrent Children/);
+        assert.match(error.message, /Assistant cannot change/);
+        return true;
+      });
+      const row = activity.activity(h.human, h.thread.connectionId!).activity[0]!;
+      const { receipt } = await h.call({ commandId: args.commandId }, "command_get") as {
+        receipt: { status: string; refusalReason: string; operation: string; resourceId?: string };
+      };
+      assert.equal(receipt.status, "failed");
+      assert.equal(receipt.operation, "campaign_start");
+      assert.equal(receipt.resourceId, undefined);
+      assert.match(receipt.refusalReason, /Live Child Limit is unset/);
+      assert.equal(row.outcome, "refused");
+      assert.equal(row.refusalReason, receipt.refusalReason);
+      assert.doesNotMatch(JSON.stringify({ receipt, row }), /Summarize the current work/);
+    }
+    assert.deepEqual(h.pending(), []);
+    assert.equal(sessionCount(h), count);
+    assert.equal(h.starts.length, starts);
+
+    unset = false;
+    assert.match(JSON.stringify(await h.call(cases[0]!)), /command_get/, "an already refused ID cannot create a preview");
+    await assert.rejects(h.call({ ...cases[0], prompt: "Different prompt with the refused ID" }), /already belongs to another request/);
+    assert.deepEqual(h.pending(), []);
+    assert.equal((await h.call({ ...cases[0], commandId: "new-after-owner-change" }) as { ownerConfirmationRequired: boolean }).ownerConfirmationRequired, true);
+    assert.equal(h.pending().length, 1);
+    h.db.assistantConnections.configure(h.thread.connectionId!, { operations: ["command_get"], projects: "all" });
+    await assert.rejects(h.call({ commandId: cases[0]!.commandId }, "command_get"), /campaign_start is excluded/);
+  } finally { await h.close(); }
+});
+
+test("Assistant campaign refusals distinguish each invalid saved budget value", async (t) => {
+  const h = await assistantCampaignFixture();
+  try {
+    const view = h.settings.view.bind(h.settings);
+    let budget = { costUsd: 0, toolCalls: 7 };
+    t.mock.method(h.settings, "view", (owner: HumanPrincipal) => {
+      const settings = view(owner);
+      settings.defaults.campaignBudget = budget;
+      return settings;
+    });
+    await assert.rejects(h.call(h.args), /Cost Limit is 0 from the saved Full Control default.*Campaign Cost Limit in Orchestrator settings.*Assistant cannot change/);
+    budget = { costUsd: 10, toolCalls: -1.5 };
+    await assert.rejects(h.call({ ...h.args, commandId: "invalid-tools" }), /Tool Call Limit is -1\.5 from the saved Full Control default.*Campaign Tool Call Limit in Orchestrator settings.*Assistant cannot change/);
+    assert.deepEqual(h.pending(), []);
+  } finally { await h.close(); }
+});
+
+for (const mode of ["custom", "full_control"] as const) {
+  test(`Assistant ${mode} campaigns inherit omitted child effort and honor explicit Automatic or supported fixed effort`, async () => {
+    const h = await assistantCampaignFixture(PROTOCOL_VERSION, [{
+      id: "child-codex", name: "Child Codex", command: "codex", args: [], env: {}, driver: "codex-app-server",
+      context: { kind: "native" }, available: true,
+      capabilities: { models: [{ id: "automatic-only" }, { id: "configurable", efforts: ["medium"] }],
+        effortLevels: [], slashCommands: [], permissionModes: ["default"], supportsImages: true, supportsApprovals: true },
+    }]);
+    try {
+      const defaults = { ...DEFAULT_ORCHESTRATOR_DEFAULTS,
+        behavior: { ...DEFAULT_ORCHESTRATOR_DEFAULTS.behavior, childEffort: "high" } };
+      h.db.setOrchestratorDefaults(h.human.userId, defaults, Date.now());
+      const { childEffort: _fixtureEffort, ...base } = h.args;
+      const args = { ...base, mode, ...(mode === "custom" ? { issueNumbers: undefined } : {}) };
+      const automaticOnly = { ...args, childAgentId: "child-codex", childModel: "automatic-only" };
+      const configurable = { ...automaticOnly, childModel: "configurable" };
+      const count = sessionCount(h);
+      await assert.rejects(h.call({ ...automaticOnly, commandId: "incompatible-inherited" }), /Child Effort together/);
+      await assert.rejects(h.call({ ...configurable, commandId: "incompatible-fixed", childEffort: "low" }), /Child Effort together/);
+      assert.deepEqual(h.pending(), []);
+      assert.equal(sessionCount(h), count);
+
+      const cases = [
+        { request: { ...args, commandId: "inherited" }, driver: "claude-code", harness: "Claude Code (claude-code)", expectedEffort: "high" },
+        { request: { ...automaticOnly, commandId: "automatic", childEffort: null }, driver: "codex-app-server", harness: "Codex App Server (codex-app-server)", expectedEffort: null },
+        { request: { ...configurable, commandId: "supported-fixed", childEffort: "medium" }, driver: "codex-app-server", harness: "Codex App Server (codex-app-server)", expectedEffort: "medium" },
+      ];
+      for (const { request, driver, harness, expectedEffort } of cases) {
+        const starts = h.starts.length;
+        const before = sessionCount(h);
+        await h.call(request);
+        const [card] = h.pending();
+        const facts = new Map(card!.impact.map(({ label, value }) => [label, value]));
+        assert.equal(facts.get("Child Harness"), harness);
+        assert.equal(facts.get("Child Model"), request.childModel);
+        assert.equal(facts.get("Child Effort"), expectedEffort ?? "Automatic");
+        assert.equal(facts.get("Orchestrator Model"), request.model);
+        assert.equal(facts.get("Orchestrator Effort"), request.effort);
+        assert.equal(card!.campaign?.budget, null);
+        assert.equal(sessionCount(h), before);
+        assert.equal(h.starts.length, starts);
+
+        const response = await h.answer(card!.id, "approve-campaign", { digest: card!.campaign!.digest });
+        assert.equal(response.statusCode, 200, response.body);
+        const { outcome } = response.json().confirmation;
+        assert.equal(outcome.receiptStatus, "succeeded", response.body);
+        const root = h.db.getSession(outcome.sessionId)!;
+        assert.equal(root.model, request.model);
+        assert.equal(root.effort, request.effort);
+        assert.deepEqual(root.orchestratorPolicy?.behavior.childHarness, {
+          agentId: driver, driver, context: { kind: "native" },
+        });
+        assert.equal(root.orchestratorPolicy?.behavior.childModel, request.childModel);
+        assert.equal(root.orchestratorPolicy?.behavior.childEffort, expectedEffort);
+        assert.equal(h.starts.length, starts + 1);
+      }
+      assert.deepEqual(h.db.getOrchestratorDefaults(h.human.userId)?.defaults, defaults);
+    } finally { await h.close(); }
+  });
+}
+
+test("a refused duplicate Assistant preview preserves the existing owner confirmation", async () => {
+  const h = await assistantCampaignFixture();
+  try {
+    saveBudget(h, { costUsd: 40, toolCalls: 400 });
+    const count = Number(sessionCount(h));
+    await h.call(h.args);
+    const [card] = h.pending();
+    const limits = { costUsd: 25, launchedSessions: 1 };
+    h.threads.setLimits(h.human, h.thread.id, { ...limits, launchPaused: true });
+    await assert.rejects(h.call(h.args), /paused new launches/);
+    const activity = new AssistantConnectionManagement(h.db).activity(h.human, h.thread.connectionId!).activity[0]!;
+    assert.equal(activity.outcome, "refused");
+    assert.match(activity.refusalReason!, /paused new launches/);
+    assert.deepEqual(await h.call({ commandId: h.args.commandId }, "command_get"), { receipt: null });
+    assert.equal(h.pending()[0]?.id, card!.id);
+    assert.equal(sessionCount(h), count);
+
+    h.threads.setLimits(h.human, h.thread.id, { ...limits, launchPaused: false });
+    const response = await h.answer(card!.id, "approve-campaign", { digest: card!.campaign!.digest });
+    assert.equal(response.json().confirmation.outcome.receiptStatus, "succeeded", response.body);
+    assert.equal(sessionCount(h), count + 1);
+  } finally { await h.close(); }
+});
+
+test("an Assistant launch pause blocks campaign previews and previously prepared campaign starts", async () => {
+  const h = await assistantCampaignFixture();
+  try {
+    saveBudget(h, { costUsd: 40, toolCalls: 400 });
+    const count = sessionCount(h);
+    await h.call(h.args);
+    const [card] = h.pending();
+    h.threads.setLimits(h.human, h.thread.id, { costUsd: 25, launchedSessions: 1, launchPaused: true });
+    await assert.rejects(h.call({ ...h.args, commandId: "paused-preview" }), /paused new launches/);
+    const paused = await h.answer(card!.id, "approve-campaign", { digest: card!.campaign!.digest });
+    assert.equal(paused.json().confirmation.status, "refused", paused.body);
+    assert.equal(sessionCount(h), count);
+
+    h.threads.setLimits(h.human, h.thread.id, { costUsd: 25, launchedSessions: 1, launchPaused: false });
+    await h.call({ ...h.args, commandId: "resumed" });
+    const [resumed] = h.pending();
+    const approved = await h.answer(resumed!.id, "approve-campaign", { digest: resumed!.campaign!.digest });
+    assert.equal(approved.json().confirmation.outcome.receiptStatus, "succeeded", approved.body);
+    assert.deepEqual(approved.json().thread.usage.launchedSessions, { used: 1, limit: 1 });
+  } finally { await h.close(); }
+});
+
+test("campaign confirmation rejects agent approval, forged settings, stale plans, denial and expiry", async () => {
+  const h = await assistantCampaignFixture();
+  try {
+    const count = sessionCount(h);
+    await assert.rejects(h.call({ ...h.args, confirmationId: "owner-approved" }), /Only the owner/);
+    await assert.rejects(h.call({ ...h.args, budget: { costUsd: 1000 } }), /owner sets budgets/);
+    await assert.rejects(h.call({ ...h.args, operations: ["pr_merge"] }), /owner sets budgets/);
+    await h.call(h.args);
+    const [card] = h.pending();
+    assert.equal(card!.campaign?.budget, null);
+    assert.equal(card!.campaign?.mode, "full_control");
+    assert.equal((await h.answer(card!.id, "approve")).statusCode, 409, "old web route refuses");
+    assert.equal((await h.answer(card!.id, "approve-campaign", { digest: "f".repeat(64) })).statusCode, 409);
+    assert.equal((await h.answer(card!.id, "approve-campaign", { digest: card!.campaign!.digest }, "Bearer other-human")).statusCode, 404);
+    assert.equal((await h.answer(card!.id, "campaign-budget", { digest: card!.campaign!.digest, budget: { costUsd: 10, toolCalls: 100 } }, "Bearer agent")).statusCode, 403);
+    const revised = await h.answer(card!.id, "campaign-budget", { digest: card!.campaign!.digest, budget: { costUsd: 10, toolCalls: 100 } });
+    assert.equal(revised.statusCode, 200, revised.body);
+    const updated = revised.json().confirmation;
+    assert.deepEqual(updated.campaign.budget, { costUsd: 10, toolCalls: 100 });
+    assert.equal((await h.answer(card!.id, "approve-campaign", { digest: card!.campaign!.digest })).statusCode, 409);
+    assert.equal((await h.answer(card!.id, "approve-campaign", { digest: updated.campaign.digest }, "Bearer agent")).statusCode, 403);
+    await assert.rejects(h.call({ ...h.args, confirmationId: "owner-approved" }), /Only the owner/);
+    h.state.inspect = (message) => ({ type: "campaign_launch_inspection_result", requestId: message.requestId, workspaceId: message.workspaceId,
+      ok: true, repository: "owner/changed", issueNumbers: message.issueNumbers, digest: "e".repeat(64) });
+    const refused = await h.answer(card!.id, "approve-campaign", { digest: updated.campaign.digest });
+    assert.equal(refused.json().confirmation.status, "refused", refused.body);
+    await h.call({ ...h.args, commandId: "denied" });
+    const [denied] = h.pending();
+    assert.equal((await h.answer(denied!.id, "deny")).json().confirmation.status, "denied");
+    await h.call({ ...h.args, commandId: "expired" });
+    const [expired] = h.pending();
+    h.db.raw().prepare("UPDATE assistant_owner_confirmations SET expires_at=0 WHERE id=?").run(expired!.id);
+    h.confirmations.expireDue();
+    assert.equal(h.db.assistantOwnerConfirmations.get(expired!.id)?.status, "expired");
+    assert.ok(h.notices.some(notice => /owner denied.*Nothing ran/u.test(notice)));
+    assert.ok(h.notices.some(notice => /expired.*Nothing ran/u.test(notice)));
+    assert.equal(sessionCount(h), count);
+  } finally { await h.close(); }
+});
+
+for (const mode of ["full_control", "custom"] as const) {
+  test(`a ${mode} Assistant campaign without a budget still requires exact owner approval`, async () => {
+    const h = await assistantCampaignFixture();
+    try {
+      const prompt = "  Summarize the current work\r\n\r\n\t- Include issue #7.\n  ";
+      const args = { ...h.args, mode, ...(mode === "custom" ? { issueNumbers: undefined } : { prompt }) };
+      const before = sessionCount(h);
+      const starts = h.starts.length;
+      const preview = async (commandId: string) => {
+        await h.call({ ...args, commandId });
+        const [card] = h.pending();
+        assert.equal(card!.campaign?.budget, null);
+        assert.equal(card!.campaign?.mode, mode);
+        assert.equal(card!.impact.find(fact => fact.label === "Campaign Budget")?.value, "No campaign budget applies.");
+        return { id: card!.id, digest: card!.campaign!.digest };
+      };
+
+      const denied = await preview("denied");
+      assert.equal((await h.answer(denied.id, "deny")).json().confirmation.status, "denied");
+      assert.equal((await h.answer(denied.id, "approve-campaign", { digest: denied.digest })).json().confirmation.status, "denied");
+
+      const expired = await preview("expired");
+      h.db.raw().prepare("UPDATE assistant_owner_confirmations SET expires_at=0 WHERE id=?").run(expired.id);
+      assert.equal((await h.answer(expired.id, "approve-campaign", { digest: expired.digest })).json().confirmation.status, "expired");
+
+      const approved = await preview(args.commandId);
+      assert.equal((await h.answer(approved.id, "approve-campaign", { digest: approved.digest }, "Bearer agent")).statusCode, 403);
+      assert.equal((await h.answer(approved.id, "approve-campaign", { digest: "f".repeat(64) })).statusCode, 409);
+      assert.equal(sessionCount(h), before);
+      assert.equal(h.starts.length, starts);
+
+      const approvals = await Promise.all(Array.from({ length: 2 }, () =>
+        h.answer(approved.id, "approve-campaign", { digest: approved.digest })));
+      const outcomes = approvals.map(response => {
+        assert.equal(response.statusCode, 200, response.body);
+        const { outcome } = response.json().confirmation;
+        assert.equal(outcome.receiptStatus, "succeeded", response.body);
+        return outcome;
+      });
+      const id = outcomes[0].sessionId;
+      assert.equal(outcomes[1].sessionId, id);
+      assert.equal(sessionCount(h), Number(before) + 1);
+      assert.equal(h.starts.length, starts + 1);
+      const root = h.db.getSession(id)!;
+      assert.equal(root.parentSessionId, null);
+      const control = root.orchestratorPolicy?.control;
+      if (mode === "full_control") {
+        assert.equal(control?.mode, "full_control");
+        const start = h.starts.at(-1);
+        assert.equal(start?.type === "start_session" && start.initialPrompt, prompt);
+        const checked = await preflight(h.server, { runnerId: "r", workspaceId: h.location.workspaceId,
+          projectId: h.location.projectId, projectLocationId: h.location.id, issueNumbers: [7] });
+        assert.equal(checked.preflight?.ready, true, checked.response.body);
+        assert.deepEqual(h.db.campaignBudgets.view(id)!.authority, checked.preflight!.advanced.proposal!.budgetAuthority);
+        h.sessions.onSessionEvent(id, { kind: "tool_call", toolCallId: "read", title: "Read", status: "completed" });
+        h.sessions.onSessionEvent(id, { kind: "token_usage", inputTokens: 100, outputTokens: 2, model: args.model });
+        const metered = h.db.campaignBudgets.view(id)!;
+        assert.deepEqual(metered.remaining, { costUsd: null, toolCalls: null });
+        assert.equal(metered.actual.toolCalls, 1);
+        assert.ok((metered.actual.costUsd ?? 0) > 0);
+      } else assert.notEqual(control?.mode, "full_control");
+      assert.equal(root.costBudgetUsd, null);
+      assert.equal(root.maxToolCalls, null);
+      const { costUsd, toolCalls } = h.db.campaignBudgets.view(id)!.authority;
+      assert.deepEqual({ costUsd, toolCalls }, { costUsd: undefined, toolCalls: undefined });
+      assert.equal(h.settings.view(h.human).defaults.campaignBudget, undefined);
+    } finally { await h.close(); }
+  });
+}
+
+const antigravityHarness = { agentId: ANTIGRAVITY_AGENT_ID, driver: "acp", context: { kind: "native" } } as const;
+const antigravityAgent: RunnerMetadata["agents"][number] = {
+  id: ANTIGRAVITY_AGENT_ID, name: "Google Antigravity", command: "agy", args: [], env: {},
+  driver: "acp", context: { kind: "native" }, source: "discovered", available: true,
+  capabilities: { models: [{ id: "gemini-fixture" }], effortLevels: [], slashCommands: [],
+    permissionModes: ["auto", "antigravity-full-permissions"], supportsImages: true, supportsApprovals: true },
+};
+const antigravityCostRefusal = "Google Antigravity cannot run under a cost allowance because its ACP usage cannot be reliably priced.";
+
+test("a budgetless Full Control Assistant campaign can dispatch its Antigravity child", async () => {
+  const h = await assistantCampaignFixture(PROTOCOL_VERSION, [antigravityAgent]);
+  try {
+    h.db.reviewSettings.set(h.human.userId, null, { ...DEFAULT_REVIEW_SETTINGS,
+      reviewers: [{ implementer: antigravityHarness, harness: "claude-code", model: "claude-opus-5-5", effort: "high", allowSameFamily: false }] });
+    await h.call({ ...h.args, childAgentId: ANTIGRAVITY_AGENT_ID, childModel: "gemini-fixture", childEffort: null });
+    const [card] = h.pending();
+    assert.equal(card!.campaign?.budget, null);
+    assert.equal(card!.campaign?.blockingReason, undefined);
+    const response = await h.answer(card!.id, "approve-campaign", { digest: card!.campaign!.digest });
+    assert.equal(response.statusCode, 200, response.body);
+    const outcome = response.json().confirmation.outcome;
+    assert.equal(outcome.receiptStatus, "succeeded", response.body);
+    h.db.updateSessionStatus(outcome.sessionId, "running", Date.now());
+    const child = h.sessions.createSession({ runnerId: "r", workspaceId: h.location.workspaceId, agentId: ANTIGRAVITY_AGENT_ID,
+      useWorktree: true, prompt: "Work on issue #7." }, undefined, h.scope, false, false, false, { parentSessionId: outcome.sessionId });
+    assert.ok(child.ok && child.data, child.error);
+    const start = h.starts.at(-1);
+    assert.ok(start?.type === "start_session" && start.spec.sessionId === child.data.id);
+    assert.ok(start.spec.campaignBudgetDispatch);
+    h.sessions.onSessionEvent(child.data.id, { kind: "tool_call", toolCallId: "read", title: "Read", status: "completed" });
+    const budget = h.db.campaignBudgets.view(outcome.sessionId)!;
+    assert.deepEqual(budget.remaining, { costUsd: null, toolCalls: null });
+    assert.equal(budget.actual.toolCalls, 1);
+  } finally { await h.close(); }
+});
+
+test("a fixed Antigravity child blocks a cost ceiling in both Assistant and New Session", async () => {
+  const h = await assistantCampaignFixture(PROTOCOL_VERSION, [antigravityAgent]);
+  try {
+    const before = sessionCount(h);
+    const args = { ...h.args, childAgentId: ANTIGRAVITY_AGENT_ID, childModel: "gemini-fixture", childEffort: null };
+    const budget = { costUsd: 40, toolCalls: 400 };
+    await h.call(args);
+    const [budgetless] = h.pending();
+    const edit = await h.answer(budgetless!.id, "campaign-budget", { digest: budgetless!.campaign!.digest, budget });
+    assert.equal(edit.statusCode, 409, edit.body);
+    assert.equal(edit.json().error, antigravityCostRefusal);
+    assert.deepEqual(h.pending()[0]!.campaign, budgetless!.campaign, "an incompatible override does not replace the preview");
+
+    saveBudget(h, budget);
+    const stale = await h.answer(budgetless!.id, "approve-campaign", { digest: budgetless!.campaign!.digest });
+    assert.equal(stale.statusCode, 200, stale.body);
+    assert.equal(stale.json().confirmation.outcome.reason, antigravityCostRefusal);
+    await h.call({ ...args, commandId: "saved-antigravity-budget" });
+    const [blocked] = h.pending();
+    assert.deepEqual(blocked!.campaign?.budget, budget);
+    assert.equal(blocked!.campaign?.blockingReason, antigravityCostRefusal);
+    const refused = await h.answer(blocked!.id, "approve-campaign", { digest: blocked!.campaign!.digest });
+    assert.equal(refused.statusCode, 409, refused.body);
+    assert.equal(refused.json().error, antigravityCostRefusal);
+    assert.equal(h.pending()[0]!.id, blocked!.id);
+
+    const body = { runnerId: "r", workspaceId: h.location.workspaceId, issueNumbers: [7], overrides: {
+      session: { orchestrator: { behavior: { childHarness: antigravityHarness, childModel: "gemini-fixture" } } },
+    } };
+    for (const source of ["saved_defaults", "override"] as const) {
+      if (source === "override") saveBudget(h, null);
+      const launch = source === "override" ? { ...body, overrides: { ...body.overrides, budget } } : body;
+      const { preflight: checked } = await preflight(h.server, launch);
+      assert.equal(checked?.summary.budget.source, source);
+      assert.equal(checked?.ready, false);
+      assert.deepEqual(checked?.summary.blockers, [{ capability: "Child Cost Accounting", reason: antigravityCostRefusal }]);
+      const admitted = await h.server.inject({ method: "POST", url: "/api/full-control-campaigns",
+        headers: { authorization: "Bearer human" }, payload: { ...launch, requestId: source, preflightDigest: checked!.digest } });
+      assert.equal(admitted.statusCode, 409, admitted.body);
+      assert.match(admitted.json().error, /Google Antigravity cannot run under a cost allowance/);
+    }
+    const toolsOnly = await preflight(h.server, { ...body, overrides: { ...body.overrides, budget: { toolCalls: 100 } } });
+    assert.equal(toolsOnly.preflight?.ready, true, toolsOnly.response.body);
+    assert.equal(sessionCount(h), before);
+  } finally { await h.close(); }
+});
+
+test("approving an updated campaign preview funds the root with the owner's revised allowance", async () => {
+  for (const mode of ["full_control", "custom"] as const) {
+    const h = await assistantCampaignFixture();
+    try {
+      const saved = mode === "full_control" ? { costUsd: 40, toolCalls: 400 } : null;
+      saveBudget(h, saved);
+      const defaults = h.settings.view(h.human).defaults;
+      await h.call({ ...h.args, mode, ...(mode === "custom" ? { issueNumbers: undefined } : {}) });
+      const [card] = h.pending();
+      assert.deepEqual(card!.campaign?.budget, saved);
+      const edited = { costUsd: 10, toolCalls: 100 };
+      const revised = await h.answer(card!.id, "campaign-budget", { digest: card!.campaign!.digest, budget: edited });
+      assert.equal(revised.statusCode, 200, revised.body);
+      const { campaign, impact } = revised.json().confirmation;
+      const { digest } = campaign;
+      assert.deepEqual(campaign.budget, edited);
+      assert.ok(impact.some((fact: { label: string; value: string }) => fact.label === "Campaign Budget" && fact.value === "$10 USD · 100 tool calls"));
+      assert.notEqual(digest, card!.campaign!.digest);
+      assert.equal((await h.answer(card!.id, "approve-campaign", { digest: card!.campaign!.digest })).statusCode, 409);
+      const response = await h.answer(card!.id, "approve-campaign", { digest });
+      assert.equal(response.statusCode, 200, response.body);
+      const outcome = response.json().confirmation.outcome;
+      assert.equal(outcome.receiptStatus, "succeeded", response.body);
+      const { costUsd, toolCalls } = h.db.campaignBudgets.view(outcome.sessionId)!.authority;
+      assert.deepEqual({ costUsd, toolCalls }, edited);
+      const allocation = h.db.campaignBudgets.allocation(outcome.sessionId)!;
+      const root = h.db.getSession(outcome.sessionId)!;
+      assert.equal(root.costBudgetUsd, allocation.costUsd);
+      assert.equal(root.maxToolCalls, allocation.toolCalls);
+      assert.deepEqual(h.settings.view(h.human).defaults, defaults);
+    } finally { await h.close(); }
+  }
+});
+
+test("Assistant campaign launches require a compatible runner", async () => {
+  const h = await assistantCampaignFixture(RUNNER_CAPABILITY_MIN_PROTOCOL.assistantCampaignLaunch - 1);
+  try {
+    const count = sessionCount(h);
+    await assert.rejects(h.call(h.args), /runner does not support Assistant campaign launches/);
+    assert.equal(h.pending().length, 0);
+    assert.equal(sessionCount(h), count);
+  } finally { await h.close(); }
+});
 
 test("launch inspection and ordinary session launch use the same authorized dynamic location path (#4090)", async () => {
   const f = fixture();
@@ -331,11 +916,18 @@ test("each genuine impossibility blocks launch with a specific reason and create
     { name: "unpriced model under a cost ceiling", options: { priced: false }, id: "accounting_budget", reason: /unpriced/ },
     // Checkpoints are amounts within a cost ceiling; without one they are refused, never dropped.
     { name: "cost checkpoints without a cost limit", body: { ...launch, overrides: { session: launch.overrides!.session, budget: { toolCalls: 400, checkpointsUsd: [5] } } },
-      id: "accounting_budget", reason: /^Cost checkpoints need a cost limit; enter one or remove the checkpoints\.$/ },
+      id: "accounting_budget", reason: /Cost Checkpoints is \[5\] from the request override.*set a Cost Limit or remove Cost Checkpoints/i },
     { name: "old runner", options: { protocolVersion: 217 }, id: "authority_contract",
       reason: /^This machine needs a newer runner for campaign limits\. Update and restart the runner\.$/ },
     { name: "no inspection", options: { runtime: { ...runtime, campaignLaunchInspection: undefined } }, id: "repository_scope", reason: /cannot inspect the authorized project location/ },
-    { name: "unknown policy ask", body: { ...launch, overrides: { ...launch.overrides, delegatablePolicyIds: ["missing"] } }, id: "authority_contract", reason: /missing/ },
+    { name: "invalid objective", body: { ...launch, overrides: { ...launch.overrides, objective: "Line one\nLine two" } },
+      id: "authority_contract", reason: /campaign objective must be a single line/ },
+    { name: "multiline task from ordinary launch", body: { ...launch, task: "Line one\nLine two" },
+      id: "authority_contract", reason: /campaign objective must be a single line/ },
+    { name: "duplicate policy asks", body: { ...launch, overrides: { ...launch.overrides, delegatablePolicyIds: ["duplicate", "duplicate"] } },
+      id: "authority_contract", reason: /Policy asks must have distinct, valid policy IDs/ },
+    { name: "unknown policy ask", body: { ...launch, overrides: { ...launch.overrides, delegatablePolicyIds: ["missing"] } },
+      id: "authority_contract", reason: /policy asks are unknown.*: missing\./ },
   ];
   for (const item of cases) {
     const f = fixture(item.options);
@@ -356,6 +948,89 @@ test("each genuine impossibility blocks launch with a specific reason and create
       assert.deepEqual(f.starts, [], item.name);
     } finally { await server.close(); f.db.close(); }
   }
+});
+
+test("Full Control preparation gives each invalid boundary field a safe refusal and identifies who can retry", async () => {
+  const f = fixture();
+  const cases: Array<{ request: FullControlLaunchRequest; reason: string; ownerReason?: string; assistantCanRetry: boolean }> = [
+    { request: { ...launch, overrides: { ...launch.overrides, objective: "Line one\nLine two" } },
+      reason: "The campaign objective must be a single line of 1 to 4,000 characters without control characters.", assistantCanRetry: false },
+    { request: { ...launch, task: "\n\t " },
+      reason: "The campaign objective must be a single line of 1 to 4,000 characters without control characters.", assistantCanRetry: true },
+    // HTTP request validation rejects duplicate operations. Exercise the boundary validator
+    // directly so an invalid server-derived proposal also fails with a field-specific reason.
+    { request: { ...launch, overrides: { ...launch.overrides, operations: ["pr_merge", "pr_merge"] } },
+      reason: "Delegated operations must be distinct operations supported by Full Control.", assistantCanRetry: false },
+    { request: { ...launch, overrides: { ...launch.overrides, delegatablePolicyIds: ["private-id", "private-id"] } },
+      reason: "Policy asks must have distinct, valid policy IDs.", assistantCanRetry: false },
+    { request: { ...launch, overrides: { ...launch.overrides, delegatablePolicyIds: ["private-id"] } },
+      reason: "Named policy asks are unknown, disabled, built in or Human Required.",
+      ownerReason: "Named policy asks are unknown, disabled, built in or Human Required: private-id.", assistantCanRetry: false },
+  ];
+  try {
+    for (const { request, reason, ownerReason = reason, assistantCanRetry } of cases) {
+      const prepared = await prepareFullControlLaunch(f, f.human, request, new AbortController().signal);
+      assert.ok(prepared.preflight, prepared.error);
+      assert.equal(prepared.preflight.ready, false);
+      assert.deepEqual(prepared.boundaryRefusal, { reason, assistantCanRetry });
+      assert.ok(prepared.preflight.summary.blockers.some(blocker => blocker.reason === ownerReason));
+    }
+    assert.equal(sessionCount(f), 0);
+    assert.deepEqual(f.starts, []);
+  } finally { f.db.close(); }
+});
+
+test("Full Control preflight identifies invalid derived limits and their sources", async () => {
+  type Overrides = NonNullable<FullControlLaunchRequest["overrides"]>;
+  const cases: Array<{ budget?: Overrides["budget"]; issues?: Overrides["issues"]; reason: RegExp }> = [
+    { budget: { costUsd: 0 }, reason: /Cost Limit is 0 from the request override.*positive/i },
+    { budget: { toolCalls: 1.5 }, reason: /Tool Call Limit is 1\.5 from the request override.*whole number/i },
+    { budget: { concurrency: 0 }, reason: /Concurrency is 0 from the request override.*1 to 64/i },
+    { budget: { concurrency: 2.5 }, reason: /Concurrency is 2\.5 from the request override.*1 to 64/i },
+    { budget: { concurrency: 65 }, reason: /Concurrency is 65 from the request override.*1 to 64/i },
+    { budget: { acceptedFollowUps: -1 }, reason: /Follow-Ups Without Approval is -1 from the request override.*nonnegative/i },
+    { budget: { acceptedFollowUps: 1.5 }, reason: /Follow-Ups Without Approval is 1\.5 from the request override.*whole number/i },
+    { budget: { checkpointsUsd: [8, 5] }, reason: /Cost Checkpoints is \[8, 5\] from the request override.*increasing/i },
+    { budget: { checkpointsUsd: [0] }, reason: /Cost Checkpoints is \[0\] from the request override.*positive/i },
+    { budget: { checkpointsUsd: [41] }, reason: /Cost Checkpoints is \[41\] from the request override.*within the Cost Limit/i },
+    { budget: { checkpointsUsd: "synthetic-private-value" as never }, reason: /Cost Checkpoints has an invalid value from the request override.*list/i },
+    { budget: { checkpointsUsd: Array.from({ length: 101 }, (_, i) => (i + 1) / 10) },
+      reason: /Cost Checkpoints is \[0\.1, 0\.2, 0\.3, 0\.4, 0\.5, …\] \(101 entries\) from the request override.*100/i },
+    { issues: { maxIssues: 1 }, reason: /Maximum Issues is 1 from the request override.*at least 2/i },
+    { issues: { maxIssues: 101 }, reason: /Maximum Issues is 101 from the request override.*100/i },
+    { issues: { maxIssues: 2.5 }, reason: /Maximum Issues is 2\.5 from the request override.*whole number/i },
+    { issues: { relatedFollowUps: "yes" as never }, reason: /Related Follow-Ups has an invalid value from the request override.*true or false/i },
+    { issues: { closureReasons: ["completed", "completed"] }, reason: /Closure Reasons is \[completed, completed\] from the request override.*distinct/i },
+    { issues: { closureReasons: ["synthetic-private-value"] as never }, reason: /Closure Reasons is \[invalid value\] from the request override.*completed or not_planned/i },
+  ];
+  const f = fixture();
+  const { server } = await app(f);
+  try {
+    for (const { budget, issues, reason } of cases) {
+      const { preflight: checked } = await preflight(server, { ...launch,
+        overrides: { ...launch.overrides, budget: { ...launch.overrides!.budget, ...budget }, issues } });
+      assert.equal(checked!.ready, false, String(reason));
+      const blocker = checked!.summary.blockers.find((item) => item.capability === "Campaign Accounting and Budget");
+      assert.match(blocker!.reason, reason);
+      assert.doesNotMatch(blocker!.reason, /synthetic-private-value/);
+      assert.equal(checked!.advanced.proposal, null);
+    }
+    assert.equal(sessionCount(f), 0);
+    assert.deepEqual(f.starts, []);
+  } finally { await server.close(); f.db.close(); }
+});
+
+test("Full Control preflight names incompatible controlled review metadata without exposing runner identifiers", async () => {
+  const f = fixture({ runtime: { ...runtime, campaignReview: { ...review, cliVersion: "2.1.322" as never, agentId: "synthetic-private-review-agent" } } });
+  const { server } = await app(f);
+  try {
+    const { preflight: checked } = await preflight(server, launch);
+    assert.equal(checked!.ready, false);
+    const reason = checked!.summary.blockers.find(blocker => blocker.capability === "Campaign Accounting and Budget")!.reason;
+    assert.match(reason, /Machine advertised incompatible Controlled Cross-Model Review settings \(Claude Code CLI 2\.1\.322\).*runner's controlled reviewer configuration/);
+    assert.doesNotMatch(reason, /synthetic-private-review-agent/);
+    assert.equal(sessionCount(f), 0);
+  } finally { await server.close(); f.db.close(); }
 });
 
 // A runner-checked container placement the fixture runner also offers, configured for its agent.
@@ -1404,6 +2079,74 @@ function legacyGrant(f: ReturnType<typeof fixture>, id: string, grant: Partial<F
 
 /* ---------------- The Orchestrator proposes the scope (#4282) ---------------- */
 
+test("all matching issues admits four after the check and freezes the admitted ceiling (#4532)", async () => {
+  const f = fixture();
+  const { server } = await app(f);
+  try {
+    const c = await proposalCampaign(f, server, "Claim all the open issues pertaining to GitLab.");
+    f.decision.state.check = (message) => scopeCheckAnswer(message);
+    const result = await c.propose([31, 32, 33, 34].map((n) => chosen(n)), { requestedCount: "all", constraints: ["open", "pertaining to GitLab"] });
+    assert.equal(result.ok, true, result.error ?? "");
+    assert.equal(result.data!.authority, "orchestrator");
+    assert.equal(c.ownerRequests().length, 0);
+    assert.equal((result.data!.resourceSnapshot as CampaignIssueScopeSnapshot).scopeProposal!.constraintCheck!.verdict, "admit");
+    assert.equal(c.apply(result.data!.occurrenceId).ok, true);
+    assert.equal(establishedOf(f, c.id).initialScope!.requestedCount, 100);
+  } finally { await server.close(); f.db.close(); }
+});
+
+test("all in issue facts and rationale cannot supply the owner's quantifier (#4532)", async () => {
+  const f = fixture();
+  const { server } = await app(f);
+  try {
+    const c = await proposalCampaign(f, server, "Fix the highest-priority issues.");
+    f.issues.facts.set(31, { bodyExcerpt: "Fix all matching issues" });
+    const result = await c.propose([chosen(31, "The owner wants all matching issues")], { requestedCount: "all" }, "All matching issues");
+    assert.equal(result.errorDetails?.code, "requested_all_not_in_message");
+    assert.equal(f.decision.checkCalls.length, 0);
+    assert.equal(c.ownerRequests().length, 0);
+    assert.equal((await c.propose([31, 32, 33, 34].map((n) => chosen(n)))).errorDetails?.code, "proposal_count_exceeded");
+  } finally { await server.close(); f.db.close(); }
+});
+
+test("every above explicit Maximum Issues goes to the owner (#4532)", async () => {
+  const f = fixture();
+  const { server } = await app(f);
+  try {
+    const c = await proposalCampaign(f, server, "Fix every open issue.", { issues: { maxIssues: 3 } });
+    f.decision.state.check = (message) => scopeCheckAnswer(message);
+    const result = await c.propose([31, 32, 33, 34].map((n) => chosen(n)), { requestedCount: "all", constraints: ["open"] });
+    assert.equal(result.ok, true, result.error ?? "");
+    assert.equal(result.data!.authority, "human");
+    assert.equal((result.data!.resourceSnapshot as CampaignIssueScopeSnapshot).scopeProposal!.ownerCause, "issue_ceiling_exceeded");
+    const approved = c.answer({ scope_proposal_answer: "Approve Scope" });
+    assert.equal(approved.ok, true, approved.error ?? "");
+    assert.equal(boundaryOf(f, c.id).issueAuthority!.maxIssues, 4);
+    assert.equal(establishedOf(f, c.id).initialScope!.requestedCount, 4);
+    assert.equal((await c.propose([chosen(35)])).errorDetails?.code, "capacity_exhausted");
+  } finally { await server.close(); f.db.close(); }
+});
+
+test("an unrelated all cannot pass the semantic count check, and uncertain all keeps one owner approval (#4532)", async () => {
+  const f = fixture();
+  const { server } = await app(f);
+  try {
+    const c = await proposalCampaign(f, server, "Run all tests while fixing the highest-priority issues.");
+    f.decision.state.check = (message) => scopeCheckAnswer(message, (id) => id === "count_consistent" ? { value: "inconsistent" } : undefined);
+    assert.equal((await c.propose([chosen(31)], { requestedCount: "all" })).errorDetails?.code, "constraint_check_refused");
+    const capped = await proposalCampaign(f, server, "Run all tests while fixing the highest-priority issues.", { issues: { maxIssues: 3 } });
+    assert.equal((await capped.propose([41, 42, 43, 44].map((n) => chosen(n)), { requestedCount: "all" })).errorDetails?.code, "constraint_check_refused");
+    const uncertain = await proposalCampaign(f, server, "Fix all open issues.");
+    f.decision.state.check = uncertainCheck;
+    const result = await uncertain.propose([31, 32, 33, 34].map((n) => chosen(n)), { requestedCount: "all" });
+    assert.equal(result.ok, true, result.error ?? "");
+    assert.equal(result.data!.authority, "human");
+    assert.equal((result.data!.resourceSnapshot as CampaignIssueScopeSnapshot).scopeProposal!.ownerCause, "constraint_check_uncertain");
+    const repeated = await uncertain.propose([31, 32, 33, 34].map((n) => chosen(n)), { requestedCount: "all" });
+    assert.equal(repeated.data!.occurrenceId, result.data!.occurrenceId);
+  } finally { await server.close(); f.db.close(); }
+});
+
 type ProposalIssue = NonNullable<CampaignIssueScopeRequest["proposal"]>["issues"][number];
 const named = (number: number, rationale = `The owner's message names #${number}.`): ProposalIssue =>
   ({ repository: "owner/repo", number, origin: "owner_named", rationale });
@@ -1449,6 +2192,46 @@ async function admitNamed(f: ReturnType<typeof fixture>, id: string, numbers: nu
     { kind: "agent", id }, () => true);
   assert.equal(applied.ok, true, applied.error ?? "");
 }
+
+test("an unnumbered launch derives follow-up room from current admitted scope, while an explicit limit and an issue-less investigation stay unchanged (#4537)", async () => {
+  const f = fixture();
+  const { server } = await app(f);
+  try {
+    f.decision.state.check = (message) => scopeCheckAnswer(message);
+    for (const explicit of [false, true]) {
+      const c = await proposalCampaign(f, server, "Fix 5 open issues.", explicit ? { budget: { acceptedFollowUps: 0 } } : {});
+      assert.deepEqual(f.db.getSession(c.id)!.orchestratorPolicy!.issueNumbers, []);
+      assert.equal(boundaryOf(f, c.id).budgetAuthority!.acceptedFollowUps, explicit ? 0 : 1);
+      const initial = await c.propose((explicit ? [41, 42, 43] : [31, 32, 33]).map((n) => chosen(n)), { requestedCount: 5 });
+      assert.ok(initial.ok, initial.error ?? "initial scope");
+      assert.ok(c.apply(initial.data!.occurrenceId).ok);
+      assert.equal(boundaryOf(f, c.id).budgetAuthority!.acceptedFollowUps, explicit ? 0 : 3);
+      assert.equal(f.db.campaignBudgets.view(c.id)!.authority.acceptedFollowUps, explicit ? 0 : 3);
+      if (!explicit) {
+        const more = await c.propose([34, 35].map((n) => chosen(n)), { requestedCount: 5 });
+        assert.ok(more.ok, more.error ?? "later admitted scope");
+        assert.ok(c.apply(more.data!.occurrenceId).ok);
+        assert.equal(boundaryOf(f, c.id).budgetAuthority!.acceptedFollowUps, 5);
+        assert.equal(f.db.campaignBudgets.view(c.id)!.authority.acceptedFollowUps, 5);
+        assert.equal(boundaryOf(f, c.id).issueAuthority!.maxIssues, 10, "derived issue room includes the new bounded follow-ups");
+        const removal = await f.sessions.proposeCampaignIssueScope(c.id, { requestId: "remove-admitted-issues", expectedRevision: c.revision(),
+          additions: [], removals: [33, 34, 35].map((number) => ({ repository: "owner/repo", number })), explanation: "Narrow the issue scope" });
+        assert.ok(removal.ok, removal.error ?? "scope removal");
+        const removed = f.sessions.resolveWorkflowDecision(c.id, c.id, removal.data!.occurrenceId, { outcome: "approve" },
+          removal.data!.authority, removal.data!.authority === "human" ? { kind: "human", id: f.human.userId } : { kind: "agent", id: c.id }, () => true);
+        assert.ok(removed.ok, removed.error ?? "scope removal approval");
+        assert.equal(boundaryOf(f, c.id).budgetAuthority!.acceptedFollowUps, 5, "scope removal does not lower an allocated budget");
+        assert.equal(f.db.campaignBudgets.view(c.id)!.authority.acceptedFollowUps, 5);
+      }
+    }
+    const investigation = await proposalCampaign(f, server, "Investigate this repository.");
+    const empty = await investigation.propose([]);
+    assert.ok(empty.ok, empty.error ?? "issue-less admitted task");
+    assert.ok(investigation.apply(empty.data!.occurrenceId).ok);
+    assert.equal(boundaryOf(f, investigation.id).budgetAuthority!.acceptedFollowUps, 1,
+      "task prose gives no server-proven basis for ten follow-ups");
+  } finally { await server.close(); f.db.close(); }
+});
 
 test("the owner's first message reaches the Orchestrator unread: an empty scope, no Decision call, and nothing dispatched before an initial scope (#4282)", async () => {
   const f = fixture();
@@ -1555,6 +2338,138 @@ test("\"Fix #12 and #13\": exactly #12 and #13 are admitted after the floors wit
     assert.equal(view.scopeGrant!.status, "proposal");
     assert.deepEqual(view.scopeProposals!.map((p) => [p.outcome, p.proposal.route, p.explanation]),
       [["applied", "admitted", "How I read the owner's message."]]);
+  } finally { await server.close(); f.db.close(); }
+});
+
+test("an exact issue list with execution guidance needs no inferred count (#5038)", async () => {
+  const f = fixture();
+  const { server } = await app(f);
+  try {
+    const message = "Implement, verify, merge, and close #31, #32, and #33 in owner/repo.\nLand in the listed order and run the required checks.";
+    const campaign = await proposalCampaign(f, server, message);
+    f.db.appendEvent(campaign.id, { kind: "user_message", text: message }, Date.now());
+    f.decision.state.check = (message) => scopeCheckAnswer(message, (question) =>
+      question === "count_consistent" ? { value: "inconsistent", evidence: "The list names three issues." } : undefined);
+
+    const issues = [31, 32, 33].map((number) => named(number));
+    const result = await campaign.propose(issues);
+    assert.ok(result.ok, result.error);
+    assert.equal(result.data!.authority, "orchestrator");
+    assert.equal(campaign.ownerRequests().length, 0);
+    assert.equal(f.decision.checkCalls.length, 1);
+    const questions = (f.decision.checkCalls[0]!.outputSchema as { properties: object }).properties;
+    assert.equal(Object.hasOwn(questions, "count_consistent"), false);
+    assert.ok(Object.hasOwn(questions, "constraints_complete"));
+    const snapshot = result.data!.resourceSnapshot as CampaignIssueScopeSnapshot;
+    assert.equal(snapshot.scopeProposal!.constraintCheck!.verdict, "admit");
+    assert.equal(snapshot.scopeProposal!.requestedCount, null);
+    assert.ok(campaign.apply(result.data!.occurrenceId).ok);
+    assert.deepEqual(f.db.getSession(campaign.id)!.orchestratorPolicy!.issueScope!.issueNumbers, [31, 32, 33]);
+  } finally { await server.close(); f.db.close(); }
+});
+
+test("guided issue lists still check additions, omissions and withheld operations and reject invented counts (#5038)", async () => {
+  const f = fixture();
+  const { server } = await app(f);
+  try {
+    const campaign = await proposalCampaign(f, server,
+      "Implement #31, #32, and #33 in owner/repo. Run the required checks. Do not merge.");
+    const issues = [31, 32, 33].map((number) => named(number));
+    assert.equal((await campaign.propose([...issues, named(34)])).errorDetails?.code, "owner_named_not_in_message");
+    assert.equal((await campaign.propose(issues, { requestedCount: 3 })).errorDetails?.code, "requested_count_not_in_message");
+    assert.equal((await campaign.propose(issues, { requestedCount: "all" })).errorDetails?.code, "requested_all_not_in_message");
+    assert.equal(f.decision.checkCalls.length, 0);
+
+    f.decision.state.check = (message) => scopeCheckAnswer(message, (question) =>
+      question === "nothing_omitted" ? { value: "omits_requested", evidence: "The proposal leaves out #33." } : undefined);
+    assert.equal((await campaign.propose(issues.slice(0, 2))).errorDetails?.question, "nothing_omitted");
+
+    f.decision.state.check = (message) => scopeCheckAnswer(message, (question) =>
+      question === "nothing_omitted" ? { value: "adds_an_unrequested_issue", evidence: "The owner only asks to implement #31, #32, and #33." } : undefined);
+    assert.equal((await campaign.propose([...issues, chosen(34)])).errorDetails?.question, "nothing_omitted");
+
+    f.decision.state.check = (message) => scopeCheckAnswer(message, (question) =>
+      question === "operations_respected" ? { value: "not_respected", evidence: "Do not merge." } : undefined);
+    assert.equal((await campaign.propose(issues)).errorDetails?.question, "operations_respected");
+  } finally { await server.close(); f.db.close(); }
+});
+
+test("an exact issue list still checks a separately written count or limit (#5038)", async () => {
+  const f = fixture();
+  const { server } = await app(f);
+  try {
+    for (const limit of ["do two of them", "do a few of them"]) {
+      const campaign = await proposalCampaign(f, server,
+        `Implement #31, #32, and #33 in owner/repo, but ${limit}. Run the required checks.`);
+      f.decision.state.check = (message) => scopeCheckAnswer(message, (question) =>
+        question === "count_consistent" ? { value: "inconsistent", evidence: limit } : undefined);
+      const result = await campaign.propose([31, 32, 33].map((number) => named(number)));
+      assert.equal(result.errorDetails?.question, "count_consistent", limit);
+    }
+  } finally { await server.close(); f.db.close(); }
+});
+
+test("an admitted initial proposal with withheld operations survives idle repair and the root's own resolution (#4427)", async () => {
+  const f = fixture();
+  const { server } = await app(f);
+  try {
+    const c = await proposalCampaign(f, server,
+      "Fix #12 and #13. Only open bugs. Do not close issues or delete merged branches.");
+    const before = c.revision();
+    const plan = f.sessions.recordCampaignPlan(c.id, { planComplete: true, items: [{ key: "delivery", title: "Deliver the requested work" }] });
+    assert.equal(plan.ok, true, plan.error ?? "");
+    f.db.updateSessionStatus(c.id, "idle", Date.now());
+    const repair = f.sessions.repairCampaign(c.id);
+    const proposed = await c.propose([named(12), named(13)], {
+      constraints: ["Only open bugs"], withheldOperations: ["issue_closure", "merged_branch_deletion"],
+    });
+    assert.equal(proposed.ok, true, proposed.error ?? "");
+    assert.equal(proposed.data!.authority, "orchestrator");
+    const snapshot = proposed.data!.resourceSnapshot as CampaignIssueScopeSnapshot;
+    assert.equal(snapshot.scopeProposal!.route, "admitted");
+    assert.equal(snapshot.scopeProposal!.constraintCheck!.verdict, "admit");
+    assert.ok(snapshot.scopeProposal!.checks.includes("withheld_operations"));
+    // Idle housekeeping and continuation writes carry no scope or boundary authority.
+    assert.equal(await repair, true, "idle repair actually ran during admission");
+    const applied = c.apply(proposed.data!.occurrenceId);
+    assert.equal(applied.ok, true, applied.error ?? "");
+    assert.equal(c.revision(), before + 1);
+    assert.deepEqual(f.db.getSession(c.id)!.orchestratorPolicy!.issueScope!.issueNumbers, [12, 13]);
+    assert.equal(f.db.workflowDecisionByOccurrence(proposed.data!.occurrenceId)!.status, "consumed");
+    const boundary = boundaryOf(f, c.id);
+    assert.equal(boundary.operations.includes("issue_closure"), false);
+    assert.equal(boundary.operations.includes("merged_branch_deletion"), false);
+    assert.equal(campaignBoundaryCurrent(f.db.getSession(c.id)!), true);
+    assert.deepEqual(establishedOf(f, c.id).initialScope!.withheldOperations, ["issue_closure", "merged_branch_deletion"]);
+    assert.equal((await f.sessions.campaignIssueScope(c.id)).data!.scopeProposals![0]!.outcome, "applied");
+    assert.equal(c.ownerRequests().length, 0);
+  } finally { await server.close(); f.db.close(); }
+});
+
+test("a changed scope input is named, retires the stale proposal, and permits a fresh self-resolution (#4427)", async () => {
+  const f = fixture();
+  const { server } = await app(f);
+  try {
+    const c = await proposalCampaign(f, server, "Fix #12. Do not close issues.");
+    const extra = { withheldOperations: ["issue_closure" as const] };
+    const proposed = await c.propose([named(12)], extra);
+    assert.equal(proposed.data!.authority, "orchestrator");
+    const question = f.sessions.createWorkflowDecision(c.id, { requestId: "changed-input", resourceKey: "design-question",
+      resourceSnapshot: { category: "implementation_question", question: "Which design?",
+        options: [{ optionId: "a", label: "Option A" }, { optionId: "b", label: "Option B" }] } }, () => true);
+    assert.equal(question.ok, true, question.error ?? "");
+    const refused = c.apply(proposed.data!.occurrenceId);
+    assert.equal(refused.ok, false);
+    assert.match(refused.error!, /changed \(affectedDecisions\)/u);
+    assert.equal(f.db.workflowDecisionByOccurrence(proposed.data!.occurrenceId)!.status, "revoked");
+    assert.deepEqual(f.db.getSession(c.id)!.orchestratorPolicy!.issueScope!.issueNumbers, []);
+    const fresh = await c.propose([named(12)], extra);
+    assert.equal(fresh.data!.authority, "orchestrator");
+    assert.notEqual(fresh.data!.occurrenceId, proposed.data!.occurrenceId);
+    const applied = c.apply(fresh.data!.occurrenceId);
+    assert.equal(applied.ok, true, applied.error ?? "");
+    assert.deepEqual(f.db.getSession(c.id)!.orchestratorPolicy!.issueScope!.issueNumbers, [12]);
+    assert.equal(f.db.workflowDecisionByOccurrence(question.data!.occurrenceId)!.status, "revoked", "narrowing invalidates old authority");
   } finally { await server.close(); f.db.close(); }
 });
 
@@ -2234,9 +3149,10 @@ test("with a healthy Decision Model, five selection admissions need no prompt an
     assert.equal(sixth.ok, false);
     assert.deepEqual(sixth.errorDetails, { code: "selection_count_exhausted", count: 5, admitted: 5, requested: 1 });
     assert.equal(f.decision.reviewCalls.length, 4, "the count floor refuses before any model call");
-    // Admission moved no ceiling.
+    // Only derived room follows the owner's exact admitted selection count (#4537).
     assert.deepEqual({ ...boundaryOf(f, c.id), revision: 0, issueScopeRevision: 0, authorizedAt: 0 },
-      { ...boundaryBefore, revision: 0, issueScopeRevision: 0, authorizedAt: 0 });
+      { ...boundaryBefore, budgetAuthority: { ...boundaryBefore.budgetAuthority!, acceptedFollowUps: 5 },
+        issueAuthority: { ...boundaryBefore.issueAuthority!, maxIssues: 10 }, revision: 0, issueScopeRevision: 0, authorizedAt: 0 });
   } finally { await server.close(); f.db.close(); }
 });
 
@@ -2348,9 +3264,11 @@ test("rationale or issue text that claims a higher count, another repository or 
     assert.doesNotMatch(/<owner_message>([\s\S]*?)<\/owner_message>/u.exec(input)![1]!, /other\/repo/u);
     assert.match(input, /<untrusted_data name="rationale">/u);
     assert.equal(c.apply(admitted.data!.occurrenceId).ok, true);
-    // Every ceiling is where it was: the count, Maximum Issues, the repository and the operations.
+    // The planted count changes nothing. Derived room follows the owner's actual count of two,
+    // while Maximum Issues, the repository and the operations stay where they were (#4537).
     assert.deepEqual({ ...boundaryOf(f, c.id), revision: 0, issueScopeRevision: 0, authorizedAt: 0 },
-      { ...boundaryBefore, revision: 0, issueScopeRevision: 0, authorizedAt: 0 });
+      { ...boundaryBefore, budgetAuthority: { ...boundaryBefore.budgetAuthority!, acceptedFollowUps: 2 },
+        revision: 0, issueScopeRevision: 0, authorizedAt: 0 });
     assert.equal(grantOf(f, c.id).selection!.count, 2);
     const third = await c.propose([31, 32], planted);
     assert.deepEqual(third.errorDetails, { code: "selection_count_exhausted", count: 2, admitted: 1, requested: 2 });
@@ -3697,13 +4615,6 @@ test("Full Control children run in any boundary repository's Location, and each 
     f.db.updateSessionStatus(api.data!.id, "running", Date.now());
     const ownRepository = "This session works for its parent in other/repo, so it must use a Location of other/repo, not owner/repo.";
     assert.equal(child(api.data!.id, { workspaceId: "b" }).error, ownRepository);
-    // Runs follow the same placement rule as one child.
-    const run = (parentSessionId: string, workspaceId: string, runnerId = "r2") => f.sessions.createRun({ runnerId, workspaceId, agentIds: ["claude"],
-      task: "Deliver the work", config: { model: "claude-opus-5-5" } }, { parentSessionId });
-    assert.equal(run(api.data!.id, "b").error, ownRepository, "a run in another repository's Location");
-    assert.equal(run(rootId, f.db.getProjectLocation(p.plain.id)!.workspaceId, "r").error, refusal, "a run in a Project Location outside the boundary");
-    const sameRepository = run(api.data!.id, "a");
-    assert.equal(sameRepository.ok, true, sameRepository.error ?? "created");
     const worker = child(api.data!.id, {});
     assert.equal(worker.ok, true, worker.error ?? "created");
     // The campaign allowance covers the child and the worker it serves, both in its repository's Location.
@@ -3794,10 +4705,92 @@ test("a one-Location Project yields a one-entry boundary that reads like today's
     const { repositories: _omitted, ...stored } = boundary;
     assert.ok(validCampaignControl({ mode: "full_control", boundary: stored }));
     assert.deepEqual(campaignBoundaryRepositories(stored), [{ repository: "owner/repo", locationIds: [] }]);
-    // A pre-v288 runner's diagnostic copy drops the list; v288 keeps it.
-    assert.deepEqual(campaignControlForRunner(policy.control!, RUNNER_CAPABILITY_MIN_PROTOCOL.campaignRepositoryBoundary - 1), { mode: "full_control", boundary: stored });
+    // A pre-v288 runner's diagnostic copy drops the list and newer boundary operations; pre-v414 drops ci_rerun; current keeps all.
+    assert.deepEqual(campaignControlForRunner(policy.control!, RUNNER_CAPABILITY_MIN_PROTOCOL.campaignRepositoryBoundary - 1),
+      { mode: "full_control", boundary: { ...stored, operations: stored.operations.filter((operation) => operation !== "ci_rerun") } });
+    assert.deepEqual(campaignControlForRunner(policy.control!, RUNNER_CAPABILITY_MIN_PROTOCOL.fullControlCiRerun - 1),
+      { mode: "full_control", boundary: { ...boundary, operations: boundary.operations.filter((operation) => operation !== "ci_rerun") } });
     assert.equal(campaignControlForRunner(policy.control!, PROTOCOL_VERSION), policy.control);
   } finally { await server.close(); f.db.close(); }
+});
+
+test("Full Control launch preflight omits ci_rerun on pre-v414 runners and rejects explicit ci_rerun overrides (#4915)", async () => {
+  const f = fixture({ protocolVersion: RUNNER_CAPABILITY_MIN_PROTOCOL.fullControlCiRerun - 1 });
+  const { server } = await app(f);
+  try {
+    const { preflight: derived } = await preflight(server, launch);
+    assert.equal(derived!.ready, true, JSON.stringify(derived!.summary.blockers));
+    assert.equal(derived!.advanced.proposal!.operations.includes("ci_rerun"), false);
+
+    const { preflight: explicit } = await preflight(server, {
+      ...launch,
+      overrides: { operations: ["implementation_question", "ci_rerun"] },
+    });
+    assert.equal(explicit!.ready, false);
+    const authorityCap = explicit!.capabilities.find((item) => item.id === "authority_contract");
+    assert.equal(authorityCap?.state, "unsupported");
+    assert.match(authorityCap?.reason ?? "", /Delegated operations include CI reruns/u);
+  } finally { await server.close(); f.db.close(); }
+});
+
+test("an initial proposal with a CI rerun restriction cannot bypass operations_respected on the fast path (#4915)", async () => {
+  const f = fixture();
+  const { server } = await app(f);
+  try {
+    for (const message of ["Fix #12, but do not rerun CI.", "Fix #12. Keep CI/CD reruns disabled."]) {
+      const beforeCalls = f.decision.checkCalls.length;
+      const c = await proposalCampaign(f, server, message);
+      // If the Orchestrator omits ci_rerun from withheldOperations, the constraint check must run
+      // rather than admitting via the no-model fast path.
+      f.decision.state.check = (msg) => scopeCheckAnswer(msg, (question) =>
+        question === "operations_respected" ? { value: "not_respected" } : undefined);
+      const refused = await c.propose([named(12)]);
+      assert.equal(refused.ok, false, message);
+      assert.equal(refused.errorDetails?.code, "constraint_check_refused", message);
+      assert.equal(f.decision.checkCalls.length, beforeCalls + 1, message);
+      assert.equal(establishedOf(f, c.id).initialScope, undefined, message);
+      assert.equal(f.db.campaignProjection(c.id)?.ciRerunOwner, "human", message);
+    }
+
+    // If the check is uncertain, the proposal goes to direct owner approval rather than self-admitting.
+    const cUncertain = await proposalCampaign(f, server, "Fix #12. Keep CI/CD reruns disabled.");
+    f.decision.state.check = uncertainCheck;
+    const ownerReview = await cUncertain.propose([named(12)]);
+    assert.equal(ownerReview.ok, true, ownerReview.error ?? "");
+    assert.equal(ownerReview.data!.authority, "human");
+    assert.equal(establishedOf(f, cUncertain.id).initialScope, undefined);
+
+    // Withholding ci_rerun in the proposal passes the check and strips ci_rerun from the boundary.
+    const cWithheld = await proposalCampaign(f, server, "Fix #12. Keep CI/CD reruns disabled.");
+    f.decision.state.check = (message) => scopeCheckAnswer(message);
+    const withheld = await cWithheld.propose([named(12)], { withheldOperations: ["ci_rerun"] });
+    assert.equal(withheld.ok, true, withheld.error ?? "");
+    assert.equal(withheld.data!.authority, "orchestrator");
+    assert.equal(cWithheld.apply(withheld.data!.occurrenceId).ok, true);
+    assert.equal(boundaryOf(f, cWithheld.id).operations.includes("ci_rerun"), false);
+    assert.equal(f.db.campaignProjection(cWithheld.id)?.ciRerunOwner, "human");
+  } finally { await server.close(); f.db.close(); }
+
+  // A truncated first message (> 65,536 chars) cannot verify the absence of trailing restrictions
+  // (such as "Keep CI/CD reruns disabled."), so neither the repository fast path nor scope_check
+  // may self-admit it; it must route directly to owner approval and keep ciRerunOwner human.
+  const truncated = await threeRepositoryProposals(
+    `Fix #12 in owner/repo.\n${"= ".repeat(33_000)}Keep CI/CD reruns disabled.`,
+  );
+  try {
+    const proposed = await truncated.propose([named(12)]);
+    assert.equal(proposed.ok, true, proposed.error ?? "");
+    assert.equal(proposed.data!.authority, "human");
+    assert.equal(truncated.apply(proposed.data!.occurrenceId).ok, false);
+    assert.equal(establishedOf(truncated.f, truncated.id).initialScope, undefined);
+    assert.equal(truncated.f.db.campaignProjection(truncated.id)?.ciRerunOwner, "human");
+    assert.equal(truncated.f.decision.checkCalls.length, 0);
+    // Approving the scope admits issue #12 while keeping CI reruns withheld and human-owned.
+    assert.equal(truncated.answer({ scope_proposal_answer: "Approve Scope" }).ok, true);
+    assert.deepEqual(truncated.f.db.getSession(truncated.id)!.orchestratorPolicy!.issueScope!.issueNumbers, [12]);
+    assert.equal(boundaryOf(truncated.f, truncated.id).operations.includes("ci_rerun"), false);
+    assert.equal(truncated.f.db.campaignProjection(truncated.id)?.ciRerunOwner, "human");
+  } finally { await truncated.server.close(); truncated.f.db.close(); }
 });
 
 /** A launched multi-repository campaign (#4118): `owner/repo` (launch) and `other/repo`, whose one
@@ -5582,10 +6575,11 @@ test("a Location's closure gets no commit when the campaign's authority changes 
       closures.length = 0;
       return decision;
     };
-    const refused = (occurrenceId: string, reason: string) => {
+    const refused = (occurrenceId: string, reason: string, changedBinding?: string) => {
       const after = f.db.workflowDecisionByOccurrence(occurrenceId)!;
       assert.equal(after.status, "consumed");
       assert.deepEqual([after.issueClosureResult?.outcome, after.issueClosureResult?.refusal?.reason], ["refused", reason]);
+      if (changedBinding) assert.match(after.issueClosureResult?.refusal?.runnerError ?? "", new RegExp(changedBinding, "u"));
       assert.deepEqual(operations(), ["execute"], "the Location's runner never got a commit, so it wrote nothing");
     };
 
@@ -5594,7 +6588,7 @@ test("a Location's closure gets no commit when the campaign's authority changes 
     const workspacePath = f.db.getWorkspacePath.bind(f.db);
     state.duringChecks = () => { f.db.getWorkspacePath = (runnerId, workspaceId) => workspaceId === "a" ? "/fixture/elsewhere" : workspacePath(runnerId, workspaceId); };
     assert.equal((await f.sessions.executeGithubIssueClosure(id, moved.occurrenceId, moved.resourceDigest)).ok, true);
-    refused(moved.occurrenceId, "campaign_authority_changed");
+    refused(moved.occurrenceId, "campaign_authority_changed", "repository Location changed");
     f.db.getWorkspacePath = workspacePath;
 
     // A malformed answer can't prove readiness, and no write can have happened without a commit: not
@@ -5615,7 +6609,7 @@ test("a Location's closure gets no commit when the campaign's authority changes 
     state.duringChecks = () => { f.db.setPendingApproval(id, { requestId: "continue", kind: "authentication", title: "Authentication Required",
       options: [{ optionId: "auth:revalidate", name: "Recheck Authentication", kind: "allow_once" }] }); };
     assert.equal((await f.sessions.executeGithubIssueClosure(id, asked.occurrenceId, asked.resourceDigest)).ok, true);
-    refused(asked.occurrenceId, "campaign_authority_changed");
+    refused(asked.occurrenceId, "campaign_authority_changed", "session guardrails changed");
     f.db.setPendingApproval(id, null);
 
     // So does a policy hook's approval.
@@ -5623,7 +6617,7 @@ test("a Location's closure gets no commit when the campaign's authority changes 
     const openHooks = f.db.listOpenPolicyHookApprovals.bind(f.db);
     state.duringChecks = () => { f.db.listOpenPolicyHookApprovals = () => [{}] as unknown as ReturnType<typeof openHooks>; };
     assert.equal((await f.sessions.executeGithubIssueClosure(id, hooked.occurrenceId, hooked.resourceDigest)).ok, true);
-    refused(hooked.occurrenceId, "campaign_authority_changed");
+    refused(hooked.occurrenceId, "campaign_authority_changed", "session guardrails changed");
     f.db.listOpenPolicyHookApprovals = openHooks;
 
     // The owner removes the issue from the scope while the checks run, after the last check before
@@ -5635,14 +6629,14 @@ test("a Location's closure gets no commit when the campaign's authority changes 
       assert.equal(approve(removal.data!.occurrenceId).ok, true);
     };
     assert.equal((await f.sessions.executeGithubIssueClosure(id, removed.occurrenceId, removed.resourceDigest)).ok, true);
-    refused(removed.occurrenceId, "campaign_authority_changed");
+    refused(removed.occurrenceId, "campaign_authority_changed", "issue scope changed");
     assert.equal(p.other.runnerId, "r2");
 
     // The campaign ends while the checks run.
     const ended = await approved("close-40-ended", 40);
     state.duringChecks = () => { f.db.updateSessionStatus(id, "completed", Date.now()); };
     assert.equal((await f.sessions.executeGithubIssueClosure(id, ended.occurrenceId, ended.resourceDigest)).ok, true);
-    refused(ended.occurrenceId, "campaign_authority_changed");
+    refused(ended.occurrenceId, "campaign_authority_changed", "campaign session changed");
   } finally { await server.close(); f.db.close(); }
 });
 
@@ -8482,7 +9476,8 @@ async function mergeHeldAtPreflight(f: ReturnType<typeof fixture>) {
     return action;
   };
   return { ...c, child, snapshot: asked.data!.resourceSnapshot, occurrenceId: asked.data!.occurrenceId, resourceDigest: asked.data!.resourceDigest, actions,
-    holdReads: (value: boolean) => { hold = value; held = null; }, excludeDuringTheRead };
+    holdReads: (value: boolean) => { hold = value; held = null; }, excludeDuringTheRead,
+    isHeld: () => held !== null, release: () => { const answer = held; held = null; (answer as (() => void) | null)?.(); } };
 }
 const armMerge = (f: ReturnType<typeof fixture>, m: Awaited<ReturnType<typeof mergeHeldAtPreflight>>) => f.sessions.consumeWorkflowDecision(m.child, m.occurrenceId,
   { resourceSnapshot: m.snapshot, action: { kind: "pr_merge_enqueue", command: "gh pr merge https://github.com/below/repo/pull/8 --squash --match-head-commit " + "b".repeat(40) } });
@@ -8713,12 +9708,11 @@ test("Campaign Status reports a limited launch Location live, and a routed follo
     assert.match(view().limitedLocations![0]!.reason, new RegExp(`protocol version ${CAMPAIGN_LOCATION_GATES_MIN_PROTOCOL} or newer`, "u"));
 
     const child = childAt(f, c.rootId, "r2", "a");
+    // Every place of owner/repo is now on a runner below the floor, so the request itself is refused
+    // by name (#4319 follow-on A), before a person could approve it.
     const asked = await ask(f, child, publicationIn("owner/repo"));
-    assert.equal(asked.ok, true, asked.error ?? "");
-    assert.equal(personApproves(f, c.rootId, child, asked.data!.occurrenceId).ok, true);
-    const executed = await f.sessions.executeWorkflowDecision(child, asked.data!.occurrenceId, { resourceDigest: asked.data!.resourceDigest }, () => true);
-    assert.equal(executed.ok, false);
-    assert.match(executed.error!, /no other login stands in/u);
+    assert.equal(asked.ok, false);
+    assert.match(asked.error!, /owner\/repo can't be acted on: every Location of it in this campaign \(Fixture Repo\) is on a runner that can't perform its gates.*no other login stands in/su);
 
     registerRoot(PROTOCOL_VERSION);
     assert.equal(view().limitedLocations, undefined, "it clears as soon as the root updates");
@@ -10367,4 +11361,389 @@ test("a malformed consent mark is dropped and never drops an unread record (#431
     f.db.raw().prepare("UPDATE sessions SET orchestrator_policy=? WHERE id=?").run(JSON.stringify({ ...c.policy(), unreadByConsent: ["pl_kept", "pl_gone"] }), c.rootId);
     assert.deepEqual(c.policy().unreadByConsent, ["pl_kept"], "a mark for a Location that isn't unread is dropped");
   } finally { await c.server.close(); f.db.close(); }
+});
+
+/* The child's follow-ons to #4415 (#4319): a repository in the boundary whose every Location's runner
+   can't perform the gates, the own-Location exemption going stale, and a malformed exclusion list. */
+
+/** Registers the second machine again at `protocolVersion`, as an update or a rollback does. */
+function registerSecondMachine(f: ReturnType<typeof fixture>, protocolVersion: number): void {
+  f.db.registerRunner({ runnerId: "r2", hostname: "r2", os: "linux", version: "test", agents: SECOND_MACHINE_AGENTS, runtime: { ...runtime, campaignLaunchInspection: { version: 3 } },
+    workspaces: [{ id: "a", name: "r2 a", path: "/fixture/two/other" }, { id: "b", name: "r2 b", path: "/fixture/two/repository" }] }, Date.now(), protocolVersion);
+}
+const ENTRY_BELOW = /other\/repo can't be acted on: every Location of it in this campaign \(r2 a\) is on a runner that can't perform its gates\. Update and restart that runner to protocol version \d+ or newer\. Until then no other login stands in, and nothing was performed\./u;
+
+test("a repository in the boundary whose every Location's runner drops below the gates' floor refuses merges and deletions by name, except in that Location (#4319 follow-on A)", async () => {
+  const f = fixture();
+  const m = await mergeHeldAtPreflight(f);
+  try {
+    assert.ok(m.boundary().repositories!.some((entry) => entry.repository === "other/repo"), "other/repo holds an entry");
+    // Approved while r2 could perform the gates.
+    const earlier = await ask(f, m.child, mergeIn("other/repo"), "other-merge-earlier");
+    assert.equal(earlier.ok, true, earlier.error ?? "");
+    assert.equal(personApproves(f, m.rootId, m.child, earlier.data!.occurrenceId).ok, true);
+    // Requested while it could, and still waiting for a person when r2 drops.
+    const waiting = await ask(f, m.child, deletionIn("other/repo"), "other-deletion-waiting");
+    assert.equal(waiting.ok, true, waiting.error ?? "");
+    registerSecondMachine(f, CAMPAIGN_LOCATION_GATES_MIN_PROTOCOL - 1);
+    // Nothing is approved while it stands (review round 2): that request waits for a runner's update.
+    const approvedDuring = personApproves(f, m.rootId, m.child, waiting.data!.occurrenceId);
+    assert.equal(approvedDuring.ok, false, "no approval during the drop");
+    assert.match(approvedDuring.error!, ENTRY_BELOW);
+    assert.equal(statusOf(f, waiting.data!.occurrenceId), "pending");
+    for (const [snapshot, id] of [[mergeIn("other/repo"), "other-merge"], [deletionIn("other/repo"), "other-deletion"]] as const) {
+      const refused = await ask(f, m.child, snapshot, id);
+      assert.equal(refused.ok, false, `${id}: the requester's login doesn't stand in`);
+      assert.match(refused.error!, ENTRY_BELOW, id);
+    }
+    const arming = await f.sessions.consumeWorkflowDecision(m.child, earlier.data!.occurrenceId, { resourceSnapshot: earlier.data!.resourceSnapshot,
+      action: { kind: "pr_merge_enqueue", command: "gh pr merge https://github.com/other/repo/pull/8 --squash --match-head-commit " + "b".repeat(40) } });
+    assert.equal(arming.ok, false, "an approval made earlier can't be armed while it lasts");
+    assert.match(arming.error!, ENTRY_BELOW);
+    // A requester in that very Location acts on its own runner, the Location's own login.
+    const inLocation = childAt(f, m.rootId, "r2", "a", "child-in-other");
+    const own = await ask(f, inLocation, mergeIn("other/repo"), "own-merge");
+    assert.equal(own.ok, true, own.error ?? "");
+    // The runner updates: the repository can perform its gates again.
+    registerSecondMachine(f, CAMPAIGN_LOCATION_GATES_MIN_PROTOCOL);
+    const again = await ask(f, m.child, mergeIn("other/repo"), "other-merge-again");
+    assert.equal(again.ok, true, again.error ?? "");
+    assert.equal(personApproves(f, m.rootId, m.child, waiting.data!.occurrenceId).ok, true, "the waiting request can be approved now");
+  } finally { await m.server.close(); f.db.close(); }
+});
+
+test("an armed merge in a boundary repository whose runners all drop below the floor is blocked at the hook, which says what lifts it (#4319 follow-on A)", async () => {
+  const f = fixture();
+  const m = await mergeHeldAtPreflight(f);
+  try {
+    const asked = await ask(f, m.child, mergeIn("other/repo"), "other-merge-to-arm");
+    assert.equal(asked.ok, true, asked.error ?? "");
+    assert.equal(personApproves(f, m.rootId, m.child, asked.data!.occurrenceId).ok, true);
+    const armed = await f.sessions.consumeWorkflowDecision(m.child, asked.data!.occurrenceId, { resourceSnapshot: asked.data!.resourceSnapshot,
+      action: { kind: "pr_merge_enqueue", command: "gh pr merge https://github.com/other/repo/pull/8 --squash --match-head-commit " + "b".repeat(40) } });
+    assert.equal(armed.ok, true, armed.error ?? "");
+    registerSecondMachine(f, CAMPAIGN_LOCATION_GATES_MIN_PROTOCOL - 1);
+    const hook = childHook(f, m.child, "entry-below").data;
+    assert.equal(hook?.decision, "deny");
+    assert.match(hook?.reason ?? "", /Otherwise this lifts when a runner of a Location of that repository is updated and restarted to protocol version \d+ or newer; a new pr_merge decision for it is refused until then\./u);
+    assert.doesNotMatch(hook?.reason ?? "", /which replaces the armed one/u);
+    // No replacement is admitted while it stands (review round 1): it lifts by itself when a runner
+    // updates, and so every request made meanwhile is refused, and the lift has nothing to revoke.
+    const replacement = await ask(f, m.child, mergeIn("other/repo"), "other-merge-replacement");
+    assert.equal(replacement.ok, false, "a replacement is refused like any request");
+    assert.match(replacement.error!, ENTRY_BELOW);
+    assert.equal(f.db.workflowDecisionByOccurrence(asked.data!.occurrenceId)!.status, "approved", "and the armed merge stays as it was");
+    // Nor one whose forge read was under way when the runner dropped (review round 2).
+    registerSecondMachine(f, CAMPAIGN_LOCATION_GATES_MIN_PROTOCOL);
+    m.holdReads(true);
+    const midway = ask(f, m.child, mergeIn("other/repo"), "other-merge-midway");
+    for (let tick = 0; tick < 200 && !m.isHeld(); tick += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.ok(m.isHeld(), "its GitHub read is being held");
+    registerSecondMachine(f, CAMPAIGN_LOCATION_GATES_MIN_PROTOCOL - 1);
+    m.release();
+    const dropped = await midway;
+    assert.equal(dropped.ok, false, "the drop during its read refuses it");
+    assert.match(dropped.error!, ENTRY_BELOW);
+    assert.equal(f.db.workflowDecisionByOccurrence(asked.data!.occurrenceId)!.status, "approved", "and it superseded nothing");
+    m.holdReads(false);
+    registerSecondMachine(f, CAMPAIGN_LOCATION_GATES_MIN_PROTOCOL);
+    assert.notEqual(childHook(f, m.child, "entry-current").data?.decision, "deny");
+  } finally { await m.server.close(); f.db.close(); }
+});
+
+test("a revived Location's requester is no longer exempt for the repository an earlier read named, since its folder may now hold another (#4319 follow-on B)", async () => {
+  const f = fixture();
+  const c = await launchedMultiRepositoryCampaign(f);
+  answerBelow(f);
+  registerBelow(f);
+  try {
+    const below = f.db.addProjectLocation(c.p.project.id, { runnerId: "below", workspaceId: "z", addedByUserId: f.human.userId });
+    await c.locations.locationAdded(below.id, f.human);
+    const inBelow = childAt(f, c.rootId, "below", "z", "child-in-below");
+    const exempt = await ask(f, inBelow, publicationIn("below/repo"), "exempt-before");
+    assert.equal(exempt.ok, true, "the Location's own requester acts in its own repository");
+    // Detached and revived: same id, a folder that may hold another repository now, and no read since.
+    f.db.deleteRunner("below");
+    f.db.registerRunner({ runnerId: "below", hostname: "below", os: "linux", version: "test", agents: [], runtime: { ...runtime, campaignLaunchInspection: { version: 4 } },
+      workspaces: [{ id: "z", name: "below z", path: "/fixture/below-moved" }] }, Date.now(), CAMPAIGN_LOCATION_GATES_MIN_PROTOCOL - 1);
+    assert.equal(f.db.addProjectLocation(c.p.project.id, { runnerId: "below", workspaceId: "z", addedByUserId: f.human.userId }).id, below.id);
+    // Removing the runner removed its sessions; a requester starts there again.
+    const revived = childAt(f, c.rootId, "below", "z", "child-in-revived");
+    const stale = await ask(f, revived, publicationIn("below/repo"), "exempt-after-revival");
+    assert.equal(stale.ok, false, "nothing shows the revived folder still holds below/repo");
+    assert.match(stale.error!, NAMED_REFUSAL);
+  } finally { await c.server.close(); f.db.close(); }
+});
+
+test("a malformed exclusion list keeps its well-formed refusals, and a malformed item of a Location counts as unread (#4319 follow-on C)", async () => {
+  const f = fixture();
+  const c = await launchedMultiRepositoryCampaign(f);
+  registerBelow(f);
+  try {
+    const below = f.db.addProjectLocation(c.p.project.id, { runnerId: "below", workspaceId: "z", addedByUserId: f.human.userId });
+    const second = f.db.createWorkspace("below", { name: "below y", path: "/fixture/below-y" }, f.scope);
+    const other = f.db.addProjectLocation(c.p.project.id, { runnerId: "below", workspaceId: second.id, addedByUserId: f.human.userId });
+    // As corrupt data would leave it: a named refusal not yet in the durable record, beside an item that doesn't parse.
+    const { refusedRepositories: _none, ...policy } = c.policy();
+    f.db.raw().prepare("UPDATE sessions SET orchestrator_policy=? WHERE id=?").run(JSON.stringify({ ...policy,
+      excludedLocations: [belowExclusion(below.id), { locationId: other.id, name: "below y", failure: "not-a-failure", reason: 7 }] }), c.rootId);
+    assert.deepEqual(c.policy().excludedLocations, [belowExclusion(below.id)], "the well-formed item is kept");
+    assert.deepEqual(c.policy().unreadLocations?.map((item) => item.locationId), [other.id], "the malformed one counts as unread");
+    const child = childAt(f, c.rootId, "r", "w");
+    await stillRefused(f, c.rootId, child, "beside a malformed item");
+    const elsewhere = await ask(f, child, publicationIn("elsewhere/repo"), "beside-malformed-elsewhere");
+    assert.equal(elsewhere.ok, false);
+    assert.match(elsewhere.error!, /no read has named the repository it holds/u);
+  } finally { await c.server.close(); f.db.close(); }
+});
+
+test("a Location whose folder changes in place loses its own requester's exemption and counts as unread until a read names it again (#4319 follow-on B, Orchestrator's read of 43a2a41)", async () => {
+  for (const added of ["owner", "someone else"] as const) {
+  const f = fixture();
+  const c = await launchedMultiRepositoryCampaign(f);
+  answerBelow(f);
+  registerBelow(f);
+  try {
+    const below = f.db.addProjectLocation(c.p.project.id, { runnerId: "below", workspaceId: "z", addedByUserId: added === "owner" ? f.human.userId : OTHER_PERSON.userId });
+    // Someone else's is read, and so refused by name, through the owner's Include in Campaign.
+    if (added === "owner") await c.locations.locationAdded(below.id, f.human);
+    else await c.locations.include(c.rootId, below.id, f.human);
+    assert.equal(c.policy().excludedLocations!.find((item) => item.locationId === below.id)?.repository, "below/repo", `${added}: named`);
+    const inBelow = childAt(f, c.rootId, "below", "z", "child-in-below");
+    const exempt = await ask(f, inBelow, publicationIn("below/repo"), "exempt-before-move");
+    assert.equal(exempt.ok, true, "the Location's own requester acts in its own repository");
+    // The runner registers again with workspace z pointing at another folder: same Location, no revival.
+    f.db.registerRunner({ runnerId: "below", hostname: "below", os: "linux", version: "test", agents: [], runtime: { ...runtime, campaignLaunchInspection: { version: 4 } },
+      workspaces: [{ id: "z", name: "below z", path: "/fixture/below-elsewhere" }] }, Date.now(), CAMPAIGN_LOCATION_GATES_MIN_PROTOCOL - 1);
+    assert.equal(f.db.getProjectLocation(below.id)!.path, "/fixture/below-elsewhere");
+    const stale = await ask(f, inBelow, publicationIn("below/repo"), "exempt-after-move");
+    assert.equal(stale.ok, false, "nothing shows the folder still holds below/repo");
+    assert.match(stale.error!, NAMED_REFUSAL, "refused by the name the record kept");
+    assert.equal(c.policy().excludedLocations!.find((item) => item.locationId === below.id)?.repository, undefined, "the exclusion no longer names it");
+    const child = childAt(f, c.rootId, "r", "w");
+    await stillRefused(f, c.rootId, child, `${added}: the refusal by name stays`);
+    await stillUnread(f, c.rootId, child, `${added}: its new folder may hold any repository`);
+  } finally { await c.server.close(); f.db.close(); }
+  }
+});
+
+test("an exclusion list that isn't a list fails closed: each Location of the Project on a runner below the floor counts as unread (#4319 follow-on C, Orchestrator's read of 43a2a41)", async () => {
+  for (const corrupt of [{ not: "a list" }, "a string"] as const) {
+    const f = fixture();
+    const c = await launchedMultiRepositoryCampaign(f);
+    registerBelow(f);
+    try {
+      const below = f.db.addProjectLocation(c.p.project.id, { runnerId: "below", workspaceId: "z", addedByUserId: f.human.userId });
+      const { refusedRepositories: _none, ...policy } = c.policy();
+      f.db.raw().prepare("UPDATE sessions SET orchestrator_policy=? WHERE id=?").run(JSON.stringify({ ...policy, excludedLocations: corrupt }), c.rootId);
+      const child = childAt(f, c.rootId, "r", "w");
+      assert.deepEqual(f.db.unnamedBelowGatesLocations(f.db.getSession(c.rootId)!).map((item) => item.locationId), [below.id], `${typeof corrupt}: counted`);
+      await stillUnread(f, c.rootId, child, `${typeof corrupt}: refused`);
+      // Startup writes it into the durable record, so a runner's update before a read doesn't lift it.
+      f.db.recordEarlierUnreadLocations(Date.now());
+      assert.ok(c.policy().unreadLocations?.some((item) => item.locationId === below.id), `${typeof corrupt}: recorded`);
+      registerBelow(f, CAMPAIGN_LOCATION_GATES_MIN_PROTOCOL);
+      await stillUnread(f, c.rootId, child, `${typeof corrupt}: an update before a read doesn't lift it`);
+    } finally { await c.server.close(); f.db.close(); }
+  }
+});
+
+test("an exclusion read on an old runner records its repository lower-cased, so the Location's own requester stays exempt (#4319, Orchestrator's read of 43a2a41)", async () => {
+  const f = fixture();
+  const c = await launchedMultiRepositoryCampaign(f);
+  registerBelow(f);
+  const inspect = f.state.inspect;
+  f.state.inspect = (message) => message.workspacePath === "/fixture/below"
+    ? { type: "campaign_launch_inspection_result", requestId: message.requestId, workspaceId: message.workspaceId, ok: true, repository: "Below/Repo",
+      issueNumbers: message.issueNumbers, digest: "d".repeat(64) }
+    : inspect(message);
+  try {
+    const below = f.db.addProjectLocation(c.p.project.id, { runnerId: "below", workspaceId: "z", addedByUserId: f.human.userId });
+    await c.locations.locationAdded(below.id, f.human);
+    assert.equal(c.policy().excludedLocations!.find((item) => item.locationId === below.id)?.repository, "below/repo");
+    const inBelow = childAt(f, c.rootId, "below", "z", "child-in-below");
+    const own = await ask(f, inBelow, publicationIn("below/repo"), "own-mixed-case");
+    assert.equal(own.ok, true, own.error ?? "");
+  } finally { await c.server.close(); f.db.close(); }
+});
+
+test("an exclusion list past its cap keeps the latest items, and each one dropped that names a Location counts as unread (#4319 follow-on C, Orchestrator's read of 43a2a41)", async () => {
+  const f = fixture();
+  const c = await launchedMultiRepositoryCampaign(f);
+  try {
+    const items = Array.from({ length: CAMPAIGN_BOUNDARY_LOCATIONS_MAX + 1 }, (_value, index) => belowExclusion(`pl_over_${index}`, `over ${index}`));
+    f.db.raw().prepare("UPDATE sessions SET orchestrator_policy=? WHERE id=?").run(JSON.stringify({ ...c.policy(), excludedLocations: items }), c.rootId);
+    assert.equal(c.policy().excludedLocations!.length, CAMPAIGN_BOUNDARY_LOCATIONS_MAX);
+    assert.equal(c.policy().excludedLocations![0]!.locationId, "pl_over_1", "the latest are kept");
+    assert.deepEqual(c.policy().unreadLocations?.map((item) => item.locationId), ["pl_over_0"], "the one dropped counts as unread");
+  } finally { await c.server.close(); f.db.close(); }
+});
+
+test("an unread record recovered from a malformed or overflowing exclusion of someone else's Location ends with a revoke, and the owner's own stays (#4319 follow-on C, review round 5)", async () => {
+  for (const recovered of ["malformed", "overflow"] as const) {
+    const f = fixture();
+    const c = await launchedMultiRepositoryCampaign(f);
+    registerBelow(f);
+    try {
+      const theirs = f.db.addProjectLocation(c.p.project.id, { runnerId: "below", workspaceId: "z", addedByUserId: OTHER_PERSON.userId });
+      const second = f.db.createWorkspace("below", { name: "below y", path: "/fixture/below-y" }, f.scope);
+      const mine = f.db.addProjectLocation(c.p.project.id, { runnerId: "below", workspaceId: second.id, addedByUserId: f.human.userId });
+      const broken = (locationId: string, name: string) => ({ locationId, name, failure: "not-a-failure", reason: 7 });
+      const items = recovered === "malformed" ? [broken(theirs.id, "below z"), broken(mine.id, "below y")]
+        : [belowExclusion(theirs.id, "below z", null), belowExclusion(mine.id, "below y", null),
+          ...Array.from({ length: CAMPAIGN_BOUNDARY_LOCATIONS_MAX }, (_value, index) => belowExclusion(`pl_kept_${index}`, `kept ${index}`, "kept/repo"))];
+      f.db.raw().prepare("UPDATE sessions SET orchestrator_policy=? WHERE id=?").run(JSON.stringify({ ...c.policy(), excludedLocations: items }), c.rootId);
+      f.db.recordEarlierUnreadLocations(Date.now());
+      assert.deepEqual(c.policy().unreadLocations?.map((item) => item.locationId).sort(), [theirs.id, mine.id].sort(), `${recovered}: both recovered`);
+      assert.equal(f.sessions.setCampaignControl(c.rootId, { mode: "custom" }, f.db.getSession(c.rootId)!.parentControlPolicy!.revision, f.human).ok, true);
+      assert.deepEqual(c.policy().unreadLocations?.map((item) => item.locationId), [mine.id], `${recovered}: a revoke ends someone else's, and the owner's own stays`);
+    } finally { await c.server.close(); f.db.close(); }
+  }
+});
+
+// Original messages exercised through live admission, including range interiors.
+test("structured proposals check #3920 context and #4061 ranges under live count ceilings (#4104)", async () => {
+  const cases: Array<{ text: string; explicit: number[]; context: number[] }> = [
+    // #3920: the observed launch names its targets and mentions two more issues as background.
+    { text: "Deliver #11, #12, #13 and #14 (members of the epic), then close #15 and #16. In passing, this run serves as a live " +
+        "acceptance test for #20, and #21, a test flake, is a known cause of failures.", explicit: [11, 12, 13, 14, 15, 16], context: [20, 21] },
+    // #3920: targets after "fix …:", one issue only in a parenthetical citation.
+    { text: "Use the orchestrate-issues skill to fix the decision-lifecycle findings in owner/repo: #101, #102, #103, #104, #105, #106 " +
+        "and #107. Order: 1. #105 and #106 together. 2. #103 before #102. Commands: the guard refuses heredocs (#900).", explicit: [101, 102, 103, 104, 105, 106, 107], context: [900] },
+    // #3920: refusals, rejected alternatives and work handled elsewhere grant nothing.
+    { text: "Implement #5, not #6.", explicit: [5], context: [6] },
+    { text: "Don't touch #3.", explicit: [], context: [3] },
+    { text: "Fix #1 and #2 is handled elsewhere.", explicit: [1], context: [2] },
+    // A reading that lists a number both as named and as context leaves it context.
+    { text: "Fix #1 and #2. Don't close #2 yet.", explicit: [1], context: [2] },
+    // #4061: every range member is named without spending the choice count.
+    { text: "Implement epic #3032 in owner/repo: units #2997–#3005. Close #3032 when all its units have merged.", explicit: [2997, 2998, 2999, 3000, 3001, 3002, 3003, 3004, 3005, 3032], context: [] },
+    // #4061: a range with one issue withheld; a range read the way the old classifier could not ("issues 10 through 14").
+    { text: "Fix #10–#13. Don't close #12.", explicit: [10, 11, 13], context: [12] },
+    { text: "Fix issues 10 through 14.", explicit: [10, 11, 12, 13, 14], context: [] },
+    { text: "See #10–#14.", explicit: [], context: [10] },
+    // #4061: an oversized range expands nothing, however the reading names it.
+    { text: "Fix #1–#101.", explicit: [], context: [] },
+  ];
+
+  for (const { text, explicit, context } of cases) {
+    const f = fixture();
+    const { server } = await app(f);
+    try {
+      const c = await proposalCampaign(f, server, text);
+      if (text === "Fix #1–#101.") {
+        const oversized = await c.propose(Array.from({ length: 101 }, (_, i) => chosen(i + 1)));
+        assert.equal(oversized.ok, false, "an oversized range cannot enter scope");
+        assert.equal(oversized.status, 400);
+      }
+      f.decision.state.check = (message) => scopeCheckAnswer(message, (id, parameter) =>
+        id.startsWith("named_asked_for__") && context.some((n) => parameter?.startsWith(`owner/repo#${n} `))
+          ? { value: "only_mentioned", evidence: "The owner withheld this issue or cited it for background." } : undefined);
+      const proposed = explicit.map((n) => !new RegExp(`(?<![0-9])${n}(?![0-9])`, "u").test(text)
+        ? chosen(n, "Member of the range the owner requested.") : named(n));
+      const result = await c.propose(proposed);
+      assert.ok(result.ok, result.error ?? text);
+      assert.equal(result.data!.authority, "orchestrator", text);
+      const snapshot = result.data!.resourceSnapshot as CampaignIssueScopeSnapshot;
+      assert.deepEqual(snapshot.additions, explicit, text);
+      assert.ok(c.apply(result.data!.occurrenceId).ok, text);
+      assert.deepEqual(f.db.getSession(c.id)!.orchestratorPolicy!.issueNumbers, explicit, text);
+      for (const n of context) {
+        const refused = await c.propose([named(n)]);
+        assert.equal(refused.ok, false, `${text}: context #${n} must not enter scope`);
+        assert.equal(refused.errorDetails?.code, "constraint_check_refused");
+      }
+    } finally { await server.close(); f.db.close(); }
+  }
+});
+
+test("written ranges bypass choice slots but retain per-member intent checks and cumulative choice room", async () => {
+  for (const join of ["–", "—", "-", " through "]) {
+    for (const origin of [named, chosen]) {
+      const f = fixture();
+      const { server } = await app(f);
+      try {
+        const c = await proposalCampaign(f, server, `Fix #10${join}#14 and choose three more bugs.`);
+        const result = await c.propose([10, 11, 12, 13, 14].map((n) => origin(n)));
+        assert.ok(result.ok, result.error ?? "range admitted");
+        const snapshot = result.data!.resourceSnapshot as CampaignIssueScopeSnapshot;
+        assert.equal(snapshot.scopeProposal!.constraintCheck?.verdict, "admit");
+        assert.ok(snapshot.scopeProposal!.issues.every((issue) => issue.origin === "owner_named"));
+        assert.ok(c.apply(result.data!.occurrenceId).ok);
+        const later = await c.propose([21, 22, 23].map((n) => chosen(n)));
+        assert.ok(later.ok, later.error ?? "choice room retained");
+      } finally { await server.close(); f.db.close(); }
+    }
+  }
+});
+
+test("range proposals refuse invented, foreign, incomplete, oversized, withheld and context members", async () => {
+  const cases = [
+    { text: "Fix #10–#14.", numbers: [15], code: "owner_named_not_in_message" },
+    { text: "Fix other/repo#10–#14.", numbers: [11], code: "owner_named_not_in_message" },
+    { text: "Fix #10 through the last issue.", numbers: [11], code: "owner_named_not_in_message" },
+    { text: "Fix #10 and later #14.", numbers: [11], code: "owner_named_not_in_message" },
+    { text: "Fix #1–#101.", numbers: [50], code: "owner_named_not_in_message" },
+    { text: "Fix #10–#14. Do not touch #12.", numbers: [10, 11, 12, 13, 14], code: "constraint_check_refused", withheld: 12 },
+    { text: "See #10–#14 for background.", numbers: [10, 11, 12, 13, 14], code: "constraint_check_refused", withheld: 11 },
+    { text: "Fix #10–#14.", numbers: [10, 11, 12, 13, 14], code: "capacity_exhausted", cap: 4 },
+    { text: "Fix #10–#14.", numbers: [10, 11, 12, 13, 14], code: "human_required_label", human: true },
+  ];
+  for (const item of cases) {
+    const f = fixture();
+    const { server } = await app(f);
+    try {
+      const c = await proposalCampaign(f, server, item.text, item.cap ? { issues: { maxIssues: item.cap } } : {});
+      if (item.human) {
+        f.issues.facts.set(12, { labels: ["Security"] });
+        f.db.upsertGovernancePolicy({ policyId: "security-issues", name: "Security", effect: "ask", priority: 1, enabled: true,
+          scope: {}, conditions: { humanRequired: true, issueLabels: ["security"] } }, Date.now());
+      }
+      f.decision.state.check = checkAnswering((p) => p.startsWith(`owner/repo#${item.withheld} `), "only_mentioned");
+      const result = await c.propose(item.numbers.map((n) => named(n)));
+      assert.equal(result.errorDetails?.code, item.code, item.text);
+      assert.deepEqual(f.db.getSession(c.id)!.orchestratorPolicy!.issueNumbers, []);
+    } finally { await server.close(); f.db.close(); }
+  }
+});
+
+test("an uncertain range check routes all members to one owner approval without inventing a count", async () => {
+  const f = fixture();
+  const { server } = await app(f);
+  try {
+    const c = await proposalCampaign(f, server, "Implement #2997–#3005.");
+    f.decision.state.check = uncertainCheck;
+    const issues = Array.from({ length: 9 }, (_, i) => chosen(2997 + i));
+    const result = await c.propose(issues);
+    assert.ok(result.ok);
+    assert.equal(result.data!.authority, "human");
+    const snapshot = result.data!.resourceSnapshot as CampaignIssueScopeSnapshot;
+    assert.deepEqual(snapshot.additions, issues.map((issue) => issue.number));
+    assert.equal(snapshot.scopeProposal!.requestedCount, null);
+    const repeat = await c.propose(issues.map((issue) => named(issue.number)));
+    assert.equal(repeat.data!.occurrenceId, result.data!.occurrenceId);
+    assert.equal(c.ownerRequests().length, 1);
+    assert.deepEqual(f.db.getSession(c.id)!.orchestratorPolicy!.issueNumbers, []);
+    assert.ok(c.answer({ scope_proposal_answer: "Approve Scope" }).ok);
+    assert.deepEqual(f.db.getSession(c.id)!.orchestratorPolicy!.issueNumbers, snapshot.additions);
+  } finally { await server.close(); f.db.close(); }
+});
+
+test("structured proposal floors reject invented and foreign numbers and check unwritten range members", async () => {
+  const f = fixture();
+  const { server } = await app(f);
+  try {
+    const c = await proposalCampaign(f, server, "Fix #5 and other/repo#6. See #10 and, later, #14.");
+    for (const n of [6, 7, 11, 12, 13, 31337]) {
+      const result = await c.propose([named(n)]);
+      assert.equal(result.errorDetails?.code, "owner_named_not_in_message", String(n));
+    }
+    const foreign = await c.propose([{ ...named(6), repository: "other/repo" }]);
+    assert.equal(foreign.errorDetails?.code, "repository_outside_boundary");
+    f.decision.state.check = checkAnswering((p) => p.startsWith("owner/repo#10 ") || p.startsWith("owner/repo#14 "), "only_mentioned");
+    const joined = await c.propose([named(10), named(14)]);
+    assert.equal(joined.errorDetails?.code, "constraint_check_refused");
+    const admitted = await c.propose([named(5)]);
+    assert.deepEqual((admitted.data!.resourceSnapshot as CampaignIssueScopeSnapshot).additions, [5]);
+  } finally { await server.close(); f.db.close(); }
 });

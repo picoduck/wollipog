@@ -593,7 +593,8 @@ test("Owners recover a stale provider HOME lease only where the machine can prov
 });
 
 test("Machine owners can start both provider sign-in flow shapes", async ({ page }) => {
-  await providerAccounts(page).getByRole("button", { name: "Add Account…" }).click();
+  await page.goto(`/machine-management-e2e.html?providerSetup=installed&${DESIGN_WORKSTATION}`);
+  await providerAccounts(page).getByRole("button", { name: "Add Separate Sign-In…" }).click();
   const claudeDialog = page.getByRole("dialog", { name: "Add Account" });
   await claudeDialog.getByLabel("Account Label").fill("Studio Claude");
   await claudeDialog.getByRole("button", { name: "Start Sign-In" }).click();
@@ -608,7 +609,7 @@ test("Machine owners can start both provider sign-in flow shapes", async ({ page
   await page.screenshot({ path: "test-results/provider-login/claude-paste-code.png", fullPage: true });
 
   await accountRow(page, "Studio Claude").getByRole("button", { name: "Cancel" }).click();
-  await providerAccounts(page).getByRole("button", { name: "Add Account…" }).click();
+  await providerAccounts(page).getByRole("button", { name: "Add Separate Sign-In…" }).click();
   const codexDialog = page.getByRole("dialog", { name: "Add Account" });
   await codexDialog.getByRole("radio", { name: "Codex" }).click();
   await codexDialog.getByLabel("Account Label").fill("Studio Codex");
@@ -740,8 +741,40 @@ test("a hidden email's sign-in head and badge remain unclipped at 390px (#2996)"
   }
 });
 
+test("a ranked hidden-email sign-in title with provider icon stays inside its column at narrow widths (#4983)", async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem("wollipog.hide-account-emails", "true"));
+  await page.goto("/machine-management-e2e.html?priority=on&signIn=code&emailLabels&machine=native-t14s");
+  const row = page.locator(".provider-account-hidden-title").filter({ hasText: "Signing In to Claude" });
+  await row.locator("[data-move]").first().waitFor();
+  for (const width of [320, 360, 390, 412, 440]) {
+    await page.setViewportSize({ width, height: 900 });
+    const geometry = await row.evaluate((el) => {
+      const title = el.querySelector<HTMLElement>(".row-title")!;
+      const icon = title.querySelector("svg")!.getBoundingClientRect();
+      const body = el.querySelector<HTMLElement>(".row-body")!.getBoundingClientRect();
+      const actions = el.querySelector<HTMLElement>(".provider-account-actions")!.getBoundingClientRect();
+      const titleBox = title.getBoundingClientRect();
+      const overlaps = titleBox.right > actions.left + 0.5 && titleBox.left < actions.right - 0.5 &&
+        titleBox.bottom > actions.top + 0.5 && titleBox.top < actions.bottom - 0.5;
+      return {
+        withinBody: titleBox.right <= body.right + 0.5,
+        overlapsActions: overlaps,
+        iconVisible: icon.width >= 12 && icon.left >= body.left - 0.5 && icon.right <= body.right + 0.5,
+        clipped: title.scrollWidth > title.clientWidth + 1,
+        documentWidth: document.documentElement.scrollWidth,
+      };
+    });
+    expect(geometry.withinBody, `title within body at ${width}px`).toBe(true);
+    expect(geometry.overlapsActions, `title vs actions at ${width}px`).toBe(false);
+    expect(geometry.iconVisible, `icon visible at ${width}px`).toBe(true);
+    expect(geometry.clipped, `title clipped at ${width}px`).toBe(false);
+    expect(geometry.documentWidth, `scrollWidth at ${width}px`).toBeLessThanOrEqual(width);
+  }
+});
+
 test("Add Account refuses an empty or duplicate label under the field, and shows a request failure above the footer", async ({ page }) => {
-  await providerAccounts(page).getByRole("button", { name: "Add Account…" }).click();
+  await page.goto(`/machine-management-e2e.html?providerSetup=installed&${DESIGN_WORKSTATION}`);
+  await providerAccounts(page).getByRole("button", { name: "Add Separate Sign-In…" }).click();
   const dialog = page.getByRole("dialog", { name: "Add Account" });
   await expect(dialog).toContainText("Design Workstation");
   await page.screenshot({ path: "test-results/provider-accounts/add-account-empty-desktop.png" });
@@ -993,6 +1026,66 @@ for (const width of [1440, 390]) {
     await expect(rows).toHaveCount(2);
     await expect(rows.filter({ hasText: "Scratch" })).toHaveCount(0);
     expect(await page.evaluate(() => window.__WOLLIPOG_MACHINE_E2E__.removedWorkspaces())).toEqual(["scratch"]);
+  });
+}
+
+for (const width of [1440, 390]) {
+  test(`at ${width}px each Workspace shows its access, Change Access… changes it, and Add Workspace starts private (#4683)`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 });
+    await page.goto(`/machine-management-e2e.html?access=1&workspaces=long${width > 760 ? `&${DESIGN_WORKSTATION}` : ""}`);
+    if (width <= 760) await machineRow(page).click();
+    const workspaces = page.getByRole("region", { name: /^Workspaces/ });
+    const rows = workspaces.locator(".surface > .row");
+    await expect(rows.locator(".machine-workspace-access")).toHaveText(["Private to Me", "Team: Builders", "Organization-Wide"]);
+    const heights = await rows.evaluateAll((items) => items.map((item) => item.getBoundingClientRect().height));
+    expect(new Set(heights).size, "every row is one height").toBe(1);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
+
+    await rows.filter({ hasText: "Home" }).getByRole("button", { name: "Change Access…" }).click();
+    const change = page.getByRole("dialog", { name: "Change Workspace Access" });
+    await change.getByRole("radio", { name: /Organization-Wide/ }).check();
+    await expect(change.getByRole("button", { name: "Change Access" })).toBeEnabled();
+    await change.getByRole("button", { name: "Change Access" }).click();
+    await expect(change).toHaveCount(0);
+    await expect(rows.filter({ hasText: "Home" }).locator(".machine-workspace-access")).toHaveText("Organization-Wide");
+    expect(await page.evaluate(() => window.__WOLLIPOG_MACHINE_E2E__.changedWorkspaceAccess()))
+      .toEqual([{ workspaceId: "home", owner: { kind: "organization", organizationId: "org_personal" } }]);
+
+    await workspaces.getByRole("button", { name: "Add Workspace…" }).click();
+    const add = page.getByRole("dialog", { name: "Add Workspace" });
+    await add.getByRole("button", { name: "repo" }).click();
+    const access = add.getByRole("button", { name: /^Access/ });
+    await expect(access).toContainText("Private to Me");
+    await access.click();
+    await page.getByRole("option", { name: /Team: Builders/ }).click();
+    await add.getByRole("button", { name: "Add Workspace" }).click();
+    await expect(add).toHaveCount(0);
+    await expect(rows.filter({ hasText: "repo" }).locator(".machine-workspace-access")).toHaveText("Team: Builders");
+    expect(await page.evaluate(() => window.__WOLLIPOG_MACHINE_E2E__.lastRegisteredWorkspace()))
+      .toEqual({ name: "repo", path: "C:\\Users\\misko\\repo", owner: { kind: "team", teamId: "team-builders" } });
+  });
+}
+
+for (const width of [1440, 1000, 800]) {
+  test(`at ${width}px a Workspace row keeps its actions inside the detail pane, even with an 80-character team (#4683)`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 });
+    await page.goto(`/machine-management-e2e.html?access=1&team=long&workspaces=long&${DESIGN_WORKSTATION}`);
+    const rows = page.getByRole("region", { name: /^Workspaces/ }).locator(".surface > .row");
+    await expect(rows.locator(".machine-workspace-access")).toHaveCount(3);
+    await expect(rows.filter({ hasText: "Acme Storefront" }).locator(".machine-workspace-access"))
+      .toHaveAttribute("title", `Team: Builders ${"W".repeat(71)}`);
+    const geometry = await rows.evaluateAll((items) => items.map((row) => {
+      const box = row.getBoundingClientRect();
+      return {
+        overflow: row.scrollWidth - row.clientWidth,
+        outside: [...row.querySelectorAll("button")].filter((button) => {
+          const rect = button.getBoundingClientRect();
+          return rect.left < box.left - 0.5 || rect.right > box.right + 0.5;
+        }).map((button) => button.textContent),
+      };
+    }));
+    expect(geometry).toEqual(geometry.map(() => ({ overflow: 0, outside: [] })));
+    expect(await page.locator(".master-detail-detail").evaluate((pane) => pane.scrollWidth <= pane.clientWidth)).toBe(true);
   });
 }
 
@@ -1253,7 +1346,7 @@ for (const width of [390, 320]) {
   test("at " + width + "px the compact list sets defaults directly and discloses usage", async ({ page }) => {
     await page.setViewportSize({ width, height: 844 });
     const accounts = providerAccounts(page);
-    await expect(accounts.getByRole("button", { name: "Add Account…" })).toHaveCount(1);
+    await expect(accounts.getByRole("button", { name: "Add Separate Sign-In…" })).toHaveCount(1);
     expect((await accounts.boundingBox())!.height).toBeLessThan(500);
     await (await openAccountMenu(page, "Work")).getByRole("menuitem", { name: "Set as Default", exact: true }).click();
     await expect(accountRow(page, "Work").locator(".provider-default-marker")).toHaveText("Default");
@@ -1272,7 +1365,7 @@ for (const width of [390, 320]) {
 test("offline default and switching actions save while adding/sign-in stay unavailable", async ({ page }) => {
   await setOffline(page);
   const accounts = providerAccounts(page);
-  await expect(accounts.getByRole("button", { name: "Add Account…" })).toBeDisabled();
+  await expect(accounts.getByRole("button", { name: "Add Separate Sign-In…" })).toBeDisabled();
   await expect(accounts.getByRole("button", { name: /^Usage Details for Work/u })).toHaveAccessibleName(/Last Known/u);
   await (await openAccountMenu(page, "Work")).getByRole("menuitem", { name: "Set as Default", exact: true }).click();
   await expect(accountRow(page, "Work").locator(".provider-default-marker")).toHaveText("Default");
@@ -1318,7 +1411,7 @@ test("Delete Machine… waits for an online native runner to stop, saying so, th
   await deleteMachine.click();
 
   const confirmation = page.getByRole("dialog", { name: "Delete Machine" });
-  await expect(confirmation).toContainText("Design Workstation, its sessions and its multi-agent runs are deleted from Wollipog. Files on the machine stay where they are.");
+  await expect(confirmation).toContainText("Design Workstation and its sessions are deleted from Wollipog. Files on the machine stay where they are.");
   await confirmation.getByRole("button", { name: "Delete Machine" }).click();
   await expect(page.getByText("No Machines Yet")).toBeVisible();
   // The empty tab owns the create actions, so the header no longer offers Add Machine (#2984).

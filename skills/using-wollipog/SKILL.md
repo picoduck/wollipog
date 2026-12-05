@@ -46,6 +46,7 @@ wollipog worktree attach --path <absolute-path> --json
 wollipog worktree select --path <absolute-path> --json
 wollipog worktree discard --path <absolute-path> --json
 wollipog worktree delete-refs [--path <absolute-path>] --ref <ref>=<object-id> [--ref ...] --json
+wollipog branch create-temporary --request-id <id> --branch <name> --head <sha> --json
 wollipog decision request --request-id <id> --resource-key <key> --snapshot '<json>' --json
 wollipog decision get <occurrence-id> [--session <descendant-id>] --json
 wollipog decision list [--session <descendant-id>] [--limit <1-100>] [--cursor <occurrence-id>] --json
@@ -178,7 +179,9 @@ nothing: the decision reads `revoked` with `withdrawal` naming the withdrawing s
 reason, it can never be consumed afterwards, and it no longer blocks `verify_campaign_child`. A
 child still waiting on a pending decision is resumed with the reason; one already holding an
 approval is not woken. Consumed decisions, an armed `pr_merge` (reconcile it instead), and
-person-owned issue closure, scope, follow-up admission and automation requests are refused.
+person-owned issue closure, follow-up admission and automation requests are refused. The requesting
+root may withdraw its own pending campaign issue-scope request before a person acts; other scope
+requests remain protected. Older control planes may refuse this exception.
 
 Authentication, secrets,
 persistent grants, governance changes, budget increases, and tool guardrails remain human-only.
@@ -187,6 +190,11 @@ allocations; never infer it from a campaign name or use an unmetered worker to e
 A stop or restart revokes every decision the session has not consumed. After a restart the session
 receives a `[Wollipog Session Restart]` message naming each revoked occurrence: do not act on an
 earlier approval of it, and request again what you still need.
+A Codex App Server child must arm a `pr_merge` with the `consume_workflow_decision` tool or a
+standalone literal `"$WOLLIPOG_CLI" decision consume` command, never inside a script, heredoc,
+pipe, or other wrapper: only those two forms can be proven during reconciliation.
+The `--snapshot` value must be inline literal JSON in single quotes, not command substitution,
+a file, a variable, or a heredoc.
 If an exact armed PR merge command already succeeded but its approved occurrence remained
 unconsumed, use `reconcile_workflow_decision` (or `wollipog decision reconcile`) with that
 occurrence's unchanged resource snapshot.
@@ -195,9 +203,22 @@ provider command, and merged forge head; resume the same App Server session firs
 child's enqueue produces no permission receipt in auto or Full Access mode, so call it once the
 forge reports the PR merged; its proof is that merged approved head. Treat any unavailable or
 mismatched proof as a blocker rather than requesting a replacement approval or replaying the action.
-After a same-head re-enqueue, reconcile the latest occurrence, whose admission preceded the enqueue
-that landed. Each other armed occurrence of the same command in the session then reads
-`superseded` and no longer blocks `verify_campaign_child`; do not withdraw or reconcile it.
+Once the PR reads `MERGED`, report a failed reconciliation as a blocker and never call
+`execute_workflow_decision` for that `pr_merge`.
+After a same-head re-enqueue, reconcile the occurrence whose admission preceded the enqueue
+that landed. If a replacement request superseded the original and stayed unarmed, reconcile the
+original with its unchanged snapshot. Wollipog settles the unused replacement when it records
+the original merge. When a later occurrence was also armed, reconcile that later occurrence.
+
+If a person enqueued the PR outside the session and the forge reports it merged, use
+`reconcile_workflow_decision` with `externalMerge: true` or `wollipog decision reconcile` with
+`--external-merge` (control plane v390). Pass the original approved snapshot. The forge must prove
+that exact head merged after approval. The tool records the completed merge without arming or
+executing any command. Use ordinary reconciliation for commands the child or Wollipog ran.
+
+When a Claude Code child stops with an armed merge, Wollipog revokes the approval and can keep
+observing that exact head for up to 24 hours. A merge that lands can be recorded without restarting
+the child.
 
 Your provider's own permission check can refuse an approved command (Claude Code's auto-mode
 classifier decides inline, for example). Never retry such a command through another shell, a
@@ -212,6 +233,22 @@ it runs the canonical pinned enqueue. Read `forgeAction` in the result. A succes
 approval once. A refusal that changed nothing leaves it approved for a retry. A stale snapshot
 (the tip moved, a dependent pull request opened, or the head or closures changed) revokes it. An
 uncertain enqueue is never replayed: reconcile it once the PR reads MERGED.
+
+For a temporary GitHub branch in a live Full Control campaign, protocol 377 adds
+`create_temporary_branch` (the `branch create-temporary` CLI command). It creates only a new remote
+ref at a commit already contained in the default branch and returns a server-recorded receipt
+bound to your campaign, session, repository, branch and created tip. Existing refs are refused.
+Reuse a request ID only with identical coordinates; an uncertain creation is never replayed or
+claimed as owned. Historical provenance cannot be established from shell output or local Git
+metadata, so branches without receipts keep person-owned decisions.
+Request temporary deletion with `category:"merged_branch_deletion"`, `merged:false`, repository,
+branch, `headSha`, `temporaryReceiptId`, and fresh `dependentPullRequests:{checkedAt,open:[]}`.
+Omit merged-PR fields. Clients cannot assert the server-returned `creation` display facts.
+Only a receipt belonging to your exact campaign member permits delegation;
+the root still approves the typed occurrence. Execute it through `execute_workflow_decision`.
+Direct consume is refused for temporary deletion: only managed execution may record the known
+external effect and retire its receipt together. Wollipog rechecks that the tip still matches, remains default-contained, and has no open head or
+base PR, then compares and deletes that exact tip. A proven deletion retires the receipt.
 
 Keep the campaign work ledger current (control plane protocol v196+; `wollipog campaign …` from the
 CLI). Every record lands in the root campaign, including from a nested Orchestrator:
@@ -323,15 +360,24 @@ A Machine's policy picks the provider account for a new session. To choose one y
 `session accounts` (MCP `get_provider_account_selection`, protocol v337) and pass an `accountRef`
 whose `canName` is true as `session create --provider-account` (MCP `create_session`
 `providerAccountId`). Accounts appear only as these opaque references: an account's id contains its
-label, which is personal data, so don't look for it elsewhere or repeat it. A named account overrides
+label, which is personal data, so don't look for it elsewhere or repeat it. `session get` names a
+session's account the same way, as `providerAccountRef`. A named account overrides
 the policy for that session and is checked again at creation. An account that needs sign-in, can't
 run in this agent's environment, or would spend API credits is refused for an agent; ask a person.
 A usage limit is what naming overrides, so `reason` reports it even when `canName` is true.
 
 A `PROVIDER_ACCOUNT_CHOICE_REQUIRED` refusal started nothing. Act on its `actions`: name an account
-as above, wait until `retryAt`, or relay a sign-in or review to a person. `create_run` takes
-`providerAccountIds` by agent id and `create_workflow_run` takes `providerAccountBindings` by role, each
-with the same references. Whether an account's plan offers a model isn't known; when you name a model under a
+as above, wait until `retryAt`, or relay a sign-in or review to a person.
+
+### Comparing Agents on the Same Task
+
+Call `create_session` once per candidate with the same task as `prompt`. Choose each child's
+`agentId`, `model`, `effort` and optional `providerAccountId` independently. Use the default
+worktree isolation so each child can make edits without overwriting another's files. Record the
+child session IDs, then use `wait_session` and `get_session_events` to read their results. Compare
+their reasoning, verification and worktree diffs before choosing which result to use.
+
+Whether an account's plan offers a model isn't known; when you name a model under a
 policy the result says so, and if the provider refuses it, name another account.
 
 ## Waiting for Pull Request Checks
@@ -446,6 +492,26 @@ the issues a merge request closes then decides.
   lands closing an issue nobody approved is reported to the campaign's owner.
 
 ## Review Sessions
+
+For an explicitly requested contributor review, protocol 363+ supports `mode: "contributor"`
+on `request_review_session` (CLI `--mode contributor`). The open PR must target the session's
+registered repository, but its head may belong to a fork or another author's branch. The runner
+reads authenticated forge metadata and fetches the base repository's PR/MR ref, verifying the
+exact requested head; it never fetches a contributor-supplied URL or changes the contributor's
+branch. Older machines refuse this mode explicitly.
+
+Contributor mode also accepts `reviewer: {harness: "codex" | "claude-code", model, effort}`
+(CLI `--reviewer`, `--model`, `--effort`, supplied together). This selects only the reviewer,
+preserving the implementation worker's profile. The selected installation/model/effort must
+be available, and existing same-family consent, account policy, budgets and review limits still
+apply. Missing profiles are refused without substitution. Omitting selection uses configured
+review defaults. Explicit selection must match any captured campaign policy or current
+owner-configured review settings; conflicting harness/model/effort requests are refused.
+Reviewers retain the managed read-only preset and never execute project code
+or load project settings, hooks, skills or MCP configuration. Read the managed session's model,
+effort and usage alongside the exact head, validity and findings. Re-read the forge head before
+using a result: a moved head needs a new review. Review completion grants no publication,
+branch-write or merge authority; those require their own authorization.
 
 Reviewer availability depends on static executable/interpreter trust, required tools and the
 native agent catalog. Running sessions, Agent TUIs, stale statuses, worktree leases and old
@@ -810,7 +876,9 @@ Never attempt to approve the current session's own permission or governance card
 
 ## Closing a GitHub Issue
 
-The root Orchestrator can propose closing an issue in its human-authorized campaign scope with
+A root Orchestrator (within its human-authorized campaign scope) or a standalone Normal session
+(within its verified Project Location repository, control plane and runner protocol v412+) can
+propose closing an issue with
 `request_github_issue_closure` (`requestId`, `issue`, `reason`: `completed` or `not_planned`,
 `explanation`, `evidence`, and an optional exact `comment`). In a campaign with several repositories,
 also pass `repository` for an issue outside the launch repository: the root still asks, and the
@@ -846,8 +914,25 @@ wollipog decision get <occurrence-id> --json
 wollipog issue-closure execute <occurrence-id> --digest <resource-digest> --json
 ```
 
-Approval expires 30 minutes after resolution. Changed issue evidence, policy, or included child
-work requires renewed review, as does a child moving into or out of the included set.
+An approved closure does not expire on age alone. The payload, scope, policy revision, authority,
+issue-bound child work and freshly read forge evidence must still match; a changed binding is
+named in the refusal. A bound child moving to unrelated recorded work does not invalidate unchanged
+issue work on protocol 360+. A new child joining the issue or a new unconsumed issue-bound decision
+still does; incomplete history retains the stricter binding. Human-owned closures stay human-owned.
+On compatible runners an approval received mid-turn uses the existing durable steering lane at a
+safe tool boundary; rejected steering retains its queued continuation, and uncertain delivery is
+never replayed. Older runners keep queued delivery.
+
+On protocol 360+, an open PR is a closure gap when it closes the issue or belongs to this campaign.
+A mere mention by an outside PR is not a gap. Unreadable closing references or campaign history
+count the PR as related. Execution repeats these reads before writing; older runners retain the
+conservative mention and timeline rule.
+
+For a completed epic proven by in-scope members closed as completed, the server exempts only epic
+tracking items: no open attempts, delivered attempts, verification records, delivery records, PRs
+or recorded delivery-stage activity. An ended tracking attempt alone does not disqualify an item.
+Titles never establish this fact, and incomplete migrated history retains ordinary delivery proof.
+After the epic closes through this proof, Campaign Status uses the same test to finish those items.
 Never substitute a shell command or generic approval, and never
 approve a human-owned request. A root may resolve an eligible Full Control occurrence only from
 its server-recorded standing authorization; the server rechecks it when the root resolves. Under
@@ -862,11 +947,21 @@ execution targets, or incomplete bounded conflict evidence refuse the operation 
 
 ## Decisions the Owner Kept
 
-Under Full Control the server dismisses a root Orchestrator's own questions, so asking in chat or
-with a question tool never reaches the person. When the campaign's owner kept a decision for
-themselves (for example a credential design, risk consent to merge a pull request, publishing
-follow-ups, or closing an epic), a root on control plane and runner protocol v281 hands it to them
-as a typed request instead:
+Root Orchestrators and standalone Normal sessions can ask their human owner structured questions or
+request generic Owner Approvals directly through Wollipog:
+
+- Standalone Normal sessions (protocol v412+) route their own dedicated typed approvals (`pr_merge`,
+  `merged_branch_deletion`, `follow_up_issue_publication`, `ui_evidence_approval`, `issue_closure`)
+  and `request_owner_decision` directly to their authenticated human owner in Inbox and the Session
+  Request Dock. Every standalone action approval is strictly human-owned and stays bound to the
+  session's verified Project Location repository (or session-owned artifacts for `ui_evidence_approval`).
+  Custom campaign roots with Strict Project Isolation disabled use the same owner-routed approach for
+  their own work.
+- Under Full Control the server dismisses a root Orchestrator's own questions, so asking in chat or
+  with a question tool never reaches the person. When the campaign's owner kept a decision for
+  themselves (for example a credential design, risk consent to merge a pull request, publishing
+  follow-ups, or closing an epic), a root on control plane and runner protocol v281 hands it to them
+  as a typed request instead:
 
 - `request_owner_decision` (CLI `wollipog decision ask-owner --request-id <id> --resource-key <key>
   --question <text> [--kind question|approval] --options '<json-array>' [--recommended <option-id>]
@@ -900,13 +995,12 @@ Neither tool exists for a child or under Custom, where a person already sees the
 requests, and an older runner or control plane refuses them by name. Never decide an owner-kept
 decision yourself, and never ask the owner to approve one in chat.
 
-When an installed skill or user-authored instruction keeps a typed gate for a person (a per-PR
-merge approval, say), any requester, child or root and in any mode, files the exact typed decision
+When an installed skill or user-authored instruction keeps a typed gate for a person (for example, consent to a disputed scope change), any requester, child or root and in any mode, files the exact typed decision
 anyway and names the rule in `ownerRule` on `request_workflow_decision`: `source` is the file and
 `quote` the requirement, on one line (CLI `wollipog decision request ... --owner-rule-source <path>
 --owner-rule-quote <text>`; control plane v296). The occurrence is created owner-kept and reaches
 the owner's Inbox and Campaign Status with the rule; later requests for the same resource stay the
-owner's. It can never give the Orchestrator a decision. See
+owner's unless an authenticated campaign-scoped personal-rule approval applies. See
 [references/campaign-authority.md](references/campaign-authority.md). Never end a turn with such a
 gate only in prose.
 
@@ -1008,6 +1102,12 @@ as an Owner Question with your proposal and rationale; proposing the same issues
 same request, and an answer in the owner's own words declines it and reaches you as a prompt. A
 stated count must be one the message writes, your chosen issues stay within it (3 when none is
 stated), and later additions take the same route within the admitted count.
+For the initial proposal, a literal issue range of at most 100 members (hyphen, en dash, em dash,
+`..`, "to", "through" or "thru") spends no choice slots: the server normalizes its members to `owner_named` even if you
+propose interiors as `orchestrator_chosen`. Both endpoints must be written together for the same
+repository; a bare last endpoint inherits the first one's repository. Every proposed range member
+still needs the per-issue intent check, or one owner approval if the check cannot decide. Never
+include withheld or context-only members. Explicit Maximum Issues and every other floor still apply.
 
 A Custom campaign's first message gets the same propose-then-check treatment, with the authority it
 always had and no new person step. When the first message writes an issue number, `create_session`
@@ -1066,6 +1166,20 @@ and labels; include `recommendationId` in the workflow request. Review the exact
 resolving. Duplicate/sanitation and lineage checks repeat before one-shot consumption. Read the
 published issue back and record it on that recommendation before proposing its scope addition.
 Missing issue-boundary authority never turns ledger acceptance or ordinary prose into a grant.
+On control plane v373+, an approved publication in your own campaign repository may also use
+`execute_workflow_decision`. It consumes the exact approval, creates the issue through that
+repository's runner, and reads the approved title, body and labels back from the forge.
+While a managed attempt is in progress, uncertain, or has a creation receipt, do not consume it
+manually or create the issue yourself, even if readback fails. Retry its managed execution to
+observe the existing issue without creating another. Only an idle attempt explicitly recorded as
+`refused`, with no `publicationCreatedIssue`, proves nothing was published and may fall back to
+ordinary manual consumption in your own repository. Other-repository routing still applies.
+Wait for `decision.forgeAction.publicationVerified: true`, with `publicationCreatedIssue` equal to its
+`publishedIssue`, before recording that issue
+on the accepted recommendation. Linking this verified publication result to the same admitted
+follow-up needs no additional admission. Another issue, a title change or unlinking still does.
+An older or manual publication without this server proof retains the ordinary admission gate;
+never claim the exemption from an agent-written issue number alone.
 A follow-up may target any repository of the campaign's boundary, not only its origin's: under Full
 Control it is reviewed under the same floors, its duplicate search runs in the target repository
 through one of its Locations, and its lineage names both repositories. When that repository isn't the
@@ -1078,3 +1192,13 @@ payload is read back through that repository's Location. A target outside the bo
 is a person's (`target_outside_boundary`); if it is a repository of the campaign's Project, ask the
 owner to add it with `request_campaign_repository_addition` naming the follow-up, then request the
 publication again once the addition is carried out.
+
+
+### Personal Instructions in Full Control
+
+For the authenticated, campaign-scoped personal-rule Owner Approval alternative (v364), follow
+[Personal Instructions in Full Control](references/campaign-authority.md#personal-instructions-in-full-control).
+Never infer authorship from a path. Repository rules, installed skills, Human Required rules,
+Custom and unverifiable sources retain their human gates. The root first reports every exact
+rule set aside, its source/quote, categories and approval occurrence; report later confirmations
+before relying on them. Each action still requires its own exact typed approval and consumption.

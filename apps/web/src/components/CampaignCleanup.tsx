@@ -1,34 +1,31 @@
-import React, { useId, useState, type ReactNode } from "react";
-import type { CampaignCleanupItem, CampaignStuckItem, OrchestratorCampaignProjection } from "@wollipog/protocol";
+import { CampaignSection } from "./CampaignSections.js";
+import React, { useState, type ReactNode } from "react";
+import { worktreeRefusalAction, worktreeRefusalAllowsInspection, type CampaignCleanupItem, type CampaignStuckItem, type OrchestratorCampaignProjection } from "@wollipog/protocol";
 import { useApi } from "../api-context.js";
 import { issueRefLabel } from "../campaign-status.js";
 import { CopyButton } from "./common.js";
 import { Notice } from "./Notice.js";
 import { BusyButton } from "./ui/BusyButton.js";
+import { WorktreeRetirement } from "./WorktreeRetirement.js";
 
 /**
  * Campaign Status's Cleanup and Campaign Stuck sections (#4146). Cleanup lists the housekeeping a
  * delivered campaign still owes, each item with its reason and the exact action that settles it:
  * **Delete Merged Branches** where Wollipog holds an approved deletion it can perform, otherwise the
  * exact command, or what Wollipog is already doing about it. A refused worktree shows its path, the
- * refusal reason and the child's session, and its next step in words. Handed-off work items keep their own
+ * refusal reason and the child's session, with a person-only inspection and confirmation action. Handed-off work items keep their own
  * Handed Off section; Cleanup only counts them. Campaign Stuck names the undelivered work behind the
  * status and why nothing is moving.
  */
 
-/** A refused worktree's next step when the projection still carries a command (an older control
- * plane): the step after it, never the command itself. */
-const WORKTREE_FALLBACK_STEP = "Review the child's work from its session in Wollipog and decide what to keep. " +
-  "Then ask the Orchestrator to retire the worktree through Wollipog.";
-
 /** What settles one cleanup item, in words or as a command a person can copy. A worktree item never
  * shows a command: the worktree is agent-managed, so its next step is reviewed through Wollipog. */
-function CleanupAction({ action, subject, worktree }: { action: CampaignCleanupItem["action"]; subject: string; worktree: boolean }) {
+function CleanupAction({ action, subject, worktree, reason }: { action: CampaignCleanupItem["action"]; subject: string; worktree: boolean; reason: string }) {
   switch (action.kind) {
     case "delete_merged_branches":
       return <>Wollipog can delete it with its approved deletion: choose <strong>Delete Merged Branches</strong>.</>;
     case "command":
-      if (worktree) return <>{action.then ?? WORKTREE_FALLBACK_STEP}</>;
+      if (worktree) return <>{worktreeRefusalAction(reason).text}</>;
       return <>
         <code>{action.command}</code>
         <span className="campaign-status-meta">
@@ -39,21 +36,22 @@ function CleanupAction({ action, subject, worktree }: { action: CampaignCleanupI
     case "automatic":
       return <>{action.text}<span className="campaign-status-meta">Nothing is needed from you.</span></>;
     case "person":
-      return <>{action.text}</>;
+      return <>{worktree ? worktreeRefusalAction(reason).text : action.text}</>;
   }
 }
 
 type CleanupItem = Exclude<CampaignCleanupItem, { kind: "handoff" }>;
 
 function cleanupSubject(item: CleanupItem): string {
-  return item.kind === "merged_branch" ? item.branch ?? `the branch of ${item.repository}#${item.pullRequest}` : item.path;
+  return item.kind === "merged_branch" ? item.branch ?? `the branch of ${item.repository}#${item.pullRequest}` : item.kind === "image_reviewer" ? "the image reviewer" : item.path;
 }
 
-function CleanupList({ items, onOpenSession }: { items: readonly CleanupItem[]; onOpenSession: (sessionId: string) => ReactNode }) {
+function CleanupList({ items, onOpenSession, campaignId, canAct }: { items: readonly CleanupItem[];
+  onOpenSession: (sessionId: string) => ReactNode; campaignId: string; canAct: boolean }) {
   return (
     <ul className="campaign-detail-list">
       {items.map((item) => (
-        <li key={item.kind === "merged_branch" ? `${item.repository}#${item.pullRequest}` : `${item.sessionId}:${item.path}`}>
+        <li key={item.kind === "merged_branch" ? `${item.repository}#${item.pullRequest}` : `${item.sessionId}:${item.kind === "worktree" ? item.path : item.kind}`}>
           <dl className="facts">
             {item.kind === "merged_branch" ? (
               <div>
@@ -66,6 +64,8 @@ function CleanupList({ items, onOpenSession }: { items: readonly CleanupItem[]; 
                   </span>
                 </dd>
               </div>
+            ) : item.kind === "image_reviewer" ? (
+              <div><dt>Image Reviewer</dt><dd>{onOpenSession(item.sessionId)}</dd></div>
             ) : (
               <div>
                 <dt>Worktree</dt>
@@ -76,8 +76,10 @@ function CleanupList({ items, onOpenSession }: { items: readonly CleanupItem[]; 
               </div>
             )}
             <div><dt>Reason</dt><dd>{item.reason}</dd></div>
-            <div><dt>Action</dt><dd><CleanupAction action={item.action} subject={cleanupSubject(item)} worktree={item.kind === "worktree"} /></dd></div>
+            <div><dt>Action</dt><dd><CleanupAction action={item.action} subject={cleanupSubject(item)} worktree={item.kind === "worktree"} reason={item.reason} /></dd></div>
           </dl>
+          {item.kind === "worktree" && item.status === "refused" && canAct && worktreeRefusalAllowsInspection(item.reason) &&
+            <WorktreeRetirement campaignId={campaignId} sessionId={item.sessionId} path={item.path} />}
         </li>
       ))}
     </ul>
@@ -92,13 +94,12 @@ export function CampaignCleanup({ campaignId, cleanup, canAct, onOpenSession }: 
   onOpenSession: (sessionId: string) => ReactNode;
 }) {
   const api = useApi();
-  const headingId = useId();
   const [busy, setBusy] = useState(false);
   const [outcome, setOutcome] = useState<{ tone: "success" | "danger"; text: string } | null>(null);
   const items = cleanup.items.filter((item): item is CleanupItem => item.kind !== "handoff");
   // Merged branches first, with Delete Merged Branches right under them, then retained worktrees.
   const branches = items.filter((item) => item.kind === "merged_branch");
-  const worktrees = items.filter((item) => item.kind === "worktree");
+  const sessions = items.filter((item) => item.kind === "worktree" || item.kind === "image_reviewer");
   const handoffs = cleanup.items.length - items.length;
   const hidden = cleanup.total - cleanup.items.length;
   const performable = branches.some((item) => item.action.kind === "delete_merged_branches");
@@ -117,13 +118,12 @@ export function CampaignCleanup({ campaignId, cleanup, canAct, onOpenSession }: 
     }
   };
   return (
-    <section className="campaign-status-handoffs" aria-labelledby={headingId}>
-      <h3 id={headingId} className="section-title">Cleanup</h3>
+    <CampaignSection title="Cleanup" count={cleanup.total} attention={cleanup.total ? JSON.stringify(cleanup.items) : ""} className="campaign-status-handoffs">
       <p className="section-note">
         The campaign's work is delivered. {cleanup.total === 1 ? "This item is" : "These items are"} left; each says why and
         what settles it.
       </p>
-      {branches.length > 0 && <CleanupList items={branches} onOpenSession={onOpenSession} />}
+      {branches.length > 0 && <CleanupList items={branches} onOpenSession={onOpenSession} campaignId={campaignId} canAct={canAct} />}
       {outcome && <Notice tone={outcome.tone} role={outcome.tone === "danger" ? "alert" : "status"}
         title={outcome.tone === "success" ? "Merged Branches Deleted" : "Some Branches Remain"}>{outcome.text}</Notice>}
       {performable && canAct && <div>
@@ -131,12 +131,12 @@ export function CampaignCleanup({ campaignId, cleanup, canAct, onOpenSession }: 
           Delete Merged Branches
         </BusyButton>
       </div>}
-      {worktrees.length > 0 && <CleanupList items={worktrees} onOpenSession={onOpenSession} />}
+      {sessions.length > 0 && <CleanupList items={sessions} onOpenSession={onOpenSession} campaignId={campaignId} canAct={canAct} />}
       {handoffs > 0 && <p className="section-note">
         {handoffs} handed-off item{handoffs === 1 ? " is" : "s are"} listed under Handed Off.
       </p>}
       {hidden > 0 && <p className="section-note">{hidden} more item{hidden === 1 ? " is" : "s are"} listed through the campaign tools.</p>}
-    </section>
+    </CampaignSection>
   );
 }
 
@@ -153,14 +153,12 @@ export function CampaignStuck({ stuck, repair, onOpenSession }: {
   repair: NonNullable<OrchestratorCampaignProjection["activity"]>["repair"];
   onOpenSession: (sessionId: string) => ReactNode;
 }) {
-  const headingId = useId();
   const hidden = stuck.total - stuck.items.length;
   const tried = repair?.state === "attempted"
     ? repair.continuation ? " Wollipog re-read the forge and woke the Orchestrator once; nothing changed." : " Wollipog re-read the forge; nothing changed."
     : "";
   return (
-    <section className="campaign-status-handoffs" aria-labelledby={headingId}>
-      <h3 id={headingId} className="section-title">Campaign Stuck</h3>
+    <CampaignSection title="Campaign Stuck" count={stuck.total} attention={JSON.stringify(stuck.items)} className="campaign-status-handoffs">
       <p className="section-note">
         Nothing is running and nothing is scheduled to move this campaign.{tried} {stuck.total === 1 ? "This is" : "These are"} still
         unfinished.
@@ -184,7 +182,7 @@ export function CampaignStuck({ stuck, repair, onOpenSession }: {
         ))}
       </ul>
       {hidden > 0 && <p className="section-note">{hidden} more item{hidden === 1 ? " is" : "s are"} listed through the campaign tools.</p>}
-    </section>
+    </CampaignSection>
   );
 }
 

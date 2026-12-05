@@ -30,6 +30,7 @@ import { PULL_REQUEST_WAIT_DEFAULT_TIMEOUT_MS, PULL_REQUEST_WAIT_MAX_TIMEOUT_MS,
 import { inspectPullRequestClosures, pullRequestClosures } from "./github-merge-preflight.js";
 import { defaultHostAdminIo, hostAdminUsage, runHostAdminCli, type HostAdminIo } from "./host-admin-cli.js";
 import { defaultServiceHost, defaultServiceIo, runServiceCli, serviceUsage } from "./service-cli.js";
+import { defaultProfileRootCliHost, runProfileRootCli } from "./provider-profile-root-cli.js";
 import {
   artifactHelp, decisionHelp, expandCommandAlias, initHelp, pairHelp, pullRequestHelp, resolveHelp, reviewHelp, rootHelp, sessionHelp,
   worktreeHelp,
@@ -39,11 +40,24 @@ import { RUNNER_APP_ARGUMENT_INDEX } from "./runner-entry.js";
 import {
   AGENT_CONTROL_RELAY_ENDPOINT_ENV,
   AGENT_CONTROL_RELAY_KEY_ENV,
+  AGENT_CONTROL_RELAY_KEY_FILE_ENV,
   agentControlRelayFetch,
 } from "./agent-control-relay.js";
 import { AGENT_CONTROL_RELAY_FIFO_ENV, agentControlFifoRelayFetch } from "./agent-control-fifo-relay.js";
 
 type Write = (text: string) => void;
+
+function readRelayKey(env: NodeJS.ProcessEnv): string | undefined {
+  const file = env[AGENT_CONTROL_RELAY_KEY_FILE_ENV];
+  if (!file) return env[AGENT_CONTROL_RELAY_KEY_ENV];
+  try {
+    const key = readFileSync(file, "utf8").trim();
+    if (/^[A-Za-z0-9_-]{43}$/u.test(key)) return key;
+  } catch {
+    // Keep the path and file contents out of CLI and MCP startup errors.
+  }
+  throw new Error("runner relay key file is missing or invalid");
+}
 
 function readToken(env: NodeJS.ProcessEnv, tokenFile?: string): string {
   const file = tokenFile ?? env.WOLLIPOG_SESSION_TOKEN_FILE ?? env.WOLLIPOG_TOKEN_FILE;
@@ -187,13 +201,15 @@ export async function runPullRequestCli(
   io: { stdout: Write; stderr: Write },
   gh: GhRunner = contextGhRunner({ kind: "native" }, process.cwd()),
   signal?: AbortSignal,
-  /** Test hook for PULL_REQUEST_WAIT_READ_GRACE_MS. */
+  /** Kept for the routed GitLab wait, which allows bounded read grace. */
   graceMs = PULL_REQUEST_WAIT_READ_GRACE_MS,
   /** `glab` for a GitLab merge request (#3602); defaults to this machine's own login. */
   glab?: GlabRunner,
+  timing: Pick<McpDeps, "now" | "sleep"> = {},
 ): Promise<number> {
   const fail = (message: string, code: number): number => {
-    (json ? io.stdout : io.stderr)(json ? `${JSON.stringify({ error: message })}\n` : `${message}\n`);
+    const details = code === 124 ? { outcome: "timeout", observation: null, transientErrorCount: 0, forgeDegraded: false } : {};
+    (json ? io.stdout : io.stderr)(json ? `${JSON.stringify({ error: message, ...details })}\n` : `${message}\n`);
     return code;
   };
   const words = positional(args, ["--repo", "--head", "--file", "--intended"]);
@@ -208,23 +224,33 @@ export async function runPullRequestCli(
   }
   let repository = option(args, "--repo");
   let remainingMs = timeoutMs;
-  let readGraceMs: number | undefined;
   if (!repository && /^#?\d+$/u.test(words[2]!)) {
-    // Discovery is one more read, so it shares the wait's budget of the timeout plus one read's
-    // grace: `--timeout 1` still returns a snapshot, and the command still ends within that budget.
-    // Clamped and floored exactly as the wait itself treats --timeout.
+    // A bare number requires a GitHub repository lookup within the same deadline as the wait.
     const budgetMs = Math.min(PULL_REQUEST_WAIT_MAX_TIMEOUT_MS, Math.max(1, Math.floor(timeoutMs ?? PULL_REQUEST_WAIT_DEFAULT_TIMEOUT_MS)));
-    const startedAt = Date.now();
-    const discovery = AbortSignal.timeout(budgetMs + graceMs);
-    const resolved = await gh(["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"],
-      signal ? AbortSignal.any([discovery, signal]) : discovery);
-    repository = resolved.code === null ? resolved.stdout.trim() : "";
-    if (!repository) return fail("could not resolve this directory's GitHub repository; pass --repo <owner/name>", 1);
-    // The wait gets what remains of the timeout (at least one poll), and of the grace after it.
-    const elapsedMs = Date.now() - startedAt;
-    remainingMs = Math.max(1, budgetMs - elapsedMs);
-    readGraceMs = budgetMs + graceMs - elapsedMs - remainingMs;
-    if (readGraceMs < 1) return fail("resolving the repository used the whole timeout; pass --repo <owner/name>", 1);
+    const startedAt = (timing.now ?? Date.now)();
+    if (signal?.aborted) return fail("request cancelled", 1);
+    const lookup = new AbortController();
+    let stop!: () => void;
+    const stopped = new Promise<null>((resolve) => {
+      stop = () => { resolve(null); lookup.abort(); };
+    });
+    const timer = setTimeout(stop, budgetMs);
+    signal?.addEventListener("abort", stop, { once: true });
+    try {
+      const resolved = await Promise.race([
+        gh(["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"], lookup.signal), stopped,
+      ]);
+      if (signal?.aborted) return fail("request cancelled", 1);
+      remainingMs = budgetMs - ((timing.now ?? Date.now)() - startedAt);
+      if (remainingMs <= 0 || !resolved) {
+        return fail("resolving the repository used the whole timeout; pass --repo <owner/name>", 124);
+      }
+      repository = resolved.code === null ? resolved.stdout.trim() : "";
+      if (!repository) return fail("could not resolve this directory's GitHub repository; pass --repo <owner/name>", 1);
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", stop);
+    }
   }
   const result = await executeManagerTool("wait_pull_request", {
     pullRequest: words[2],
@@ -237,7 +263,8 @@ export async function runPullRequestCli(
     fetch: () => Promise.reject(new Error("no control plane")), cpUrl: "", selfSessionId: "", token: "", gh,
     ...(glab ? { glab } : {}),
     ...(signal ? { signal } : {}),
-    ...(readGraceMs !== undefined ? { pullRequestReadGraceMs: readGraceMs } : {}),
+    pullRequestReadGraceMs: graceMs,
+    ...timing,
   });
   const data = payload(result);
   io.stdout(json ? `${JSON.stringify(data)}\n` : `${JSON.stringify(data, null, 2)}\n`);
@@ -337,7 +364,14 @@ function invocationArgs(argv: string[]): string[] {
 }
 
 function command(args: string[]): { tool: string; input: Record<string, unknown> } | { error: string } {
-  const words = positional(args);
+  const words = positional(args, ["--repo", "--head"]);
+  if (words[0] === "pr" && (words[1] === "park" || (words[1] === "wait" && flag(args, "--park")))) {
+    const headSha = option(args, "--head");
+    const pullRequest = words[2];
+    if (words.length !== 3 || !pullRequest || !headSha) return { error: "use pr park <owner/repo#number or URL> --head <SHA> [--repo <owner/repo>]" };
+    return { tool: "park_on_pull_request", input: { pullRequest, headSha,
+      ...(option(args, "--repo") ? { repository: option(args, "--repo") } : {}) } };
+  }
   if (words[0] === "automation") {
     if (optionPresent(args, "--session")) return { error: "automation commands act only on the injected session" };
     const groupIndex = args.indexOf("automation");
@@ -482,7 +516,7 @@ function command(args: string[]): { tool: string; input: Record<string, unknown>
       ["decision", "decisions", "workflow-decision", "workflow-decisions"].includes(arg));
     const verb = args[groupIndex + 1];
     const occurrenceId = args[groupIndex + 2];
-    if (optionPresent(args, "--session") && verb !== "get" && verb !== "list" && verb !== "withdraw" && verb !== "hand-to-owner") {
+    if (optionPresent(args, "--session") && verb !== "get" && verb !== "list" && verb !== "withdraw" && verb !== "retire" && verb !== "hand-to-owner") {
       return { error: "decision commands act only on the injected session and do not accept --session" };
     }
     if (verb === "ask-owner") {
@@ -603,11 +637,15 @@ function command(args: string[]): { tool: string; input: Record<string, unknown>
       if (optionPresent(args, "--action")) {
         return { error: "decision reconcile does not accept --action" };
       }
+      if (args.some((arg) => arg.startsWith("--external-merge="))) {
+        return { error: "decision reconcile --external-merge does not accept a value" };
+      }
       const snapshot = jsonObjectOption(args, "--snapshot");
       if ("error" in snapshot) return snapshot;
       return {
         tool: "reconcile_workflow_decision",
-        input: { occurrenceId, resourceSnapshot: snapshot.value },
+        input: { occurrenceId, resourceSnapshot: snapshot.value,
+          ...(flag(args, "--external-merge") ? { externalMerge: true } : {}) },
       };
     }
     if (verb === "execute") {
@@ -620,18 +658,18 @@ function command(args: string[]): { tool: string; input: Record<string, unknown>
       }
       return { tool: "execute_workflow_decision", input: { occurrenceId, resourceDigest } };
     }
-    if (verb === "withdraw") {
+    if (verb === "withdraw" || verb === "retire") {
       if (!occurrenceId || occurrenceId.startsWith("--")) {
-        return { error: "decision withdraw requires an occurrence id" };
+        return { error: `decision ${verb} requires an occurrence id` };
       }
       const reason = option(args, "--reason");
-      if (!reason || reason.startsWith("--") || !reason.trim()) return { error: "decision withdraw requires --reason" };
+      if (!reason || reason.startsWith("--") || !reason.trim()) return { error: `decision ${verb} requires --reason` };
       const sessionId = option(args, "--session");
       if (optionPresent(args, "--session") && (!sessionId || sessionId.startsWith("--"))) {
         return { error: "--session requires a session id" };
       }
       return {
-        tool: "withdraw_workflow_decision",
+        tool: verb === "retire" ? "retire_workflow_decision" : "withdraw_workflow_decision",
         input: { occurrenceId, reason, ...(sessionId ? { sessionId } : {}) },
       };
     }
@@ -655,6 +693,12 @@ function command(args: string[]): { tool: string; input: Record<string, unknown>
         ...(sessionId ? { sessionId } : {}),
       },
     };
+  }
+  if (words[0] === "branch" && words[1] === "create-temporary") {
+    if (optionPresent(args, "--session")) return { error: "temporary branch creation acts only on the injected member session" };
+    const requestId = option(args, "--request-id"), branch = option(args, "--branch"), headSha = option(args, "--head");
+    if (!requestId || !branch || !headSha) return { error: "branch create-temporary requires --request-id, --branch and --head" };
+    return { tool: "create_temporary_branch", input: { requestId, branch, headSha } };
   }
   if (words[0] === "worktree" || words[0] === "worktrees") {
     const verb = words[1];
@@ -717,7 +761,16 @@ function command(args: string[]): { tool: string; input: Record<string, unknown>
       if (optionPresent(args, "--full-reason") && (!fullReason?.trim() || fullReason.startsWith("--"))) {
         return { error: "review session run --full-reason needs text" };
       }
-      return { tool: "request_review_session", input: { repository, number: Number(number), headSha, brief, ...(fullReason ? { fullReason } : {}) } };
+      const mode = option(args, "--mode");
+      if (mode !== undefined && mode !== "contributor") return { error: "review session run --mode must be contributor" };
+      const harness = option(args, "--reviewer");
+      const model = option(args, "--model");
+      const effort = option(args, "--effort");
+      if ((harness || model || effort) && (mode !== "contributor" || !["codex", "claude-code"].includes(harness ?? "") || !model || !effort)) {
+        return { error: "explicit review selection requires --mode contributor --reviewer codex|claude-code --model <model> --effort <effort>" };
+      }
+      return { tool: "request_review_session", input: { repository, number: Number(number), headSha, brief,
+        ...(mode ? { mode } : {}), ...(harness ? { reviewer: { harness, model, effort } } : {}), ...(fullReason ? { fullReason } : {}) } };
     }
     if ((verb === "get" || verb === "cancel") && words[3]) {
       return { tool: verb === "get" ? "get_review_session" : "cancel_review_session", input: { reviewSessionId: words[3] } };
@@ -991,6 +1044,9 @@ export async function runWollipogCli(
   }
   const args = expandCommandAlias(invocation);
   const json = flag(args, "--json");
+  if (args[0] === "profile-root") {
+    return runProfileRootCli(args, defaultProfileRootCliHost(env), io);
+  }
   // A known pair verb expands above. Refuse an incomplete or unknown alias before credential
   // discovery so even usage mistakes retain the host-administration fail-closed boundary.
   if (args[0] === "pair") {
@@ -1024,7 +1080,7 @@ export async function runWollipogCli(
   }
   // Waiting on a pull request is local and read-only too: it reads GitHub through this machine's
   // `gh` login and never needs a session credential or the control plane.
-  if (positional(args)[0] === "pr") return runPullRequestCli(args, json, io);
+  if (positional(args)[0] === "pr" && positional(args)[1] !== "park" && !flag(args, "--park")) return runPullRequestCli(args, json, io);
   const parsed = command(args);
   if ("error" in parsed) {
     (json ? io.stdout : io.stderr)(json ? `${JSON.stringify({ error: parsed.error })}\n` : `${parsed.error}\n`);
@@ -1033,14 +1089,14 @@ export async function runWollipogCli(
   const cpUrl = (option(args, "--url") ?? env.WOLLIPOG_CONTROL_PLANE_URL ?? "").replace(/\/+$/, "");
   const sessionId = env.WOLLIPOG_SESSION_ID ?? "";
   const relayEndpoint = env[AGENT_CONTROL_RELAY_ENDPOINT_ENV];
-  const relayKey = env[AGENT_CONTROL_RELAY_KEY_ENV];
   const explicitTokenFile = option(args, "--token-file");
   let activeFetch = fetchImpl;
   let token = "";
   try {
     if (explicitTokenFile) {
       token = readToken(env, explicitTokenFile);
-    } else if (relayEndpoint || relayKey) {
+    } else if (relayEndpoint || env[AGENT_CONTROL_RELAY_KEY_ENV] || env[AGENT_CONTROL_RELAY_KEY_FILE_ENV]) {
+      const relayKey = readRelayKey(env);
       if (!relayEndpoint || !relayKey) throw new Error("incomplete runner relay configuration");
       // A shell command may run inside a provider sandbox that refuses every socket, so the CLI
       // takes the session's FIFO channel when the runner injected one (#3270). The MCP adapter
@@ -1081,6 +1137,8 @@ export async function runWollipogCli(
     : parsed.tool === "list_workflow_decisions" || (parsed.tool === "get_workflow_decision" &&
       typeof parsed.input.sessionId === "string" && parsed.input.sessionId !== sessionId)
     ? RUNNER_CAPABILITY_MIN_PROTOCOL.descendantWorkflowDecisionInspection
+    : parsed.tool === "create_temporary_branch"
+    ? RUNNER_CAPABILITY_MIN_PROTOCOL.temporaryBranchReceipts
     : parsed.tool === "discard_worktree"
     ? RUNNER_CAPABILITY_MIN_PROTOCOL.sessionWorktreeRetirement
     : parsed.tool === "delete_worktree_refs"
@@ -1088,11 +1146,16 @@ export async function runWollipogCli(
     : parsed.tool === "attach_session_artifact"
     ? RUNNER_CAPABILITY_MIN_PROTOCOL.sessionArtifactFileAttach
     : parsed.tool === "reconcile_workflow_decision"
-    ? RUNNER_CAPABILITY_MIN_PROTOCOL.workflowDecisionActionReconciliation
+    ? parsed.input.externalMerge === true ? RUNNER_CAPABILITY_MIN_PROTOCOL.workflowDecisionExternalMergeReconciliation
+      : RUNNER_CAPABILITY_MIN_PROTOCOL.workflowDecisionActionReconciliation
+    : parsed.tool === "retire_workflow_decision"
+    ? RUNNER_CAPABILITY_MIN_PROTOCOL.workflowDecisionRetirement
     : parsed.tool === "withdraw_workflow_decision"
     ? RUNNER_CAPABILITY_MIN_PROTOCOL.workflowDecisionWithdrawal
     : parsed.tool === "execute_workflow_decision"
     ? RUNNER_CAPABILITY_MIN_PROTOCOL.forgeDecisionActions
+    : parsed.tool === "request_owner_decision" && env.WOLLIPOG_PERMISSION_PRESET !== "orchestrator"
+    ? RUNNER_CAPABILITY_MIN_PROTOCOL.standaloneOwnerDecisions
     : parsed.tool === "request_owner_decision" && parsed.input.kind === "question"
     ? RUNNER_CAPABILITY_MIN_PROTOCOL.ownerQuestions
     : parsed.tool === "request_owner_decision" || parsed.tool === "hand_workflow_decision_to_owner"
@@ -1108,9 +1171,13 @@ export async function runWollipogCli(
     : ["get_campaign_issue_scope", "request_campaign_issue_scope_change"].includes(parsed.tool)
     ? RUNNER_CAPABILITY_MIN_PROTOCOL.campaignIssueScopeChanges
     : ["request_github_issue_closure", "close_github_issue"].includes(parsed.tool)
-    ? RUNNER_CAPABILITY_MIN_PROTOCOL.orchestratorIssueClosure
+    ? env.WOLLIPOG_PERMISSION_PRESET === "orchestrator"
+      ? RUNNER_CAPABILITY_MIN_PROTOCOL.orchestratorIssueClosure
+      : RUNNER_CAPABILITY_MIN_PROTOCOL.standaloneOwnerDecisions
     : parsed.tool === "allocate_campaign_budget"
     ? RUNNER_CAPABILITY_MIN_PROTOCOL.campaignBudgetAdmission
+    : parsed.tool === "request_review_session" && parsed.input.mode === "contributor"
+    ? RUNNER_CAPABILITY_MIN_PROTOCOL.contributorReviews
     : ["request_review_session", "get_review_session", "list_review_sessions", "cancel_review_session"].includes(parsed.tool)
     ? RUNNER_CAPABILITY_MIN_PROTOCOL.reviewSession
     : parsed.tool === "record_campaign_work_item_delivery"
@@ -1151,10 +1218,10 @@ export async function runAgentControlMcp(env: NodeJS.ProcessEnv): Promise<void> 
   const cpUrl = (env.WOLLIPOG_CONTROL_PLANE_URL ?? "").replace(/\/+$/, "");
   const selfSessionId = env.WOLLIPOG_SESSION_ID ?? "";
   const relayEndpoint = env[AGENT_CONTROL_RELAY_ENDPOINT_ENV];
-  const relayKey = env[AGENT_CONTROL_RELAY_KEY_ENV];
   let fetchImpl: McpFetch = globalThis.fetch;
   let token = "";
   try {
+    const relayKey = readRelayKey(env);
     if (relayEndpoint || relayKey) {
       if (!relayEndpoint || !relayKey) throw new Error("incomplete runner relay configuration");
       fetchImpl = agentControlRelayFetch(relayEndpoint, relayKey);

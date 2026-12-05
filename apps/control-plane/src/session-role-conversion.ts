@@ -94,6 +94,8 @@ export class SessionRoleConversions {
       currentRole, targetRole, available: false, permissionMode: session.permissionMode,
     };
     const refuse = (reason: string) => ({ ...result, reason });
+    // The thread owns this session's role and its tools; converting it would strand the thread.
+    if (currentRole === "assistant") return refuse("An Assistant thread's session keeps its role. Start a new session for other work.");
     const runner = this.db.getRunner(session.runnerId);
     if (!this.hub.isRunnerOnline(session.runnerId)) return refuse("Connect this session's Machine before changing its role.");
     if (!runnerSupportsProtocol(runner?.protocolVersion, "sessionRoleConversion")) {
@@ -111,7 +113,7 @@ export class SessionRoleConversions {
     if (session.archived || session.archiveStatus || this.db.hasSessionStopIntent(id) || session.status !== "idle") {
       return refuse("Resume this session and wait until it is idle before changing its role. Finish or stop active work first.");
     }
-    if (session.runId || this.db.sideChatParent(id)) return refuse("Workflow and side-chat sessions cannot change roles. Use a standalone session.");
+    if (this.db.sideChatParent(id)) return refuse("Side-chat sessions cannot change roles. Use a standalone session.");
     if (this.db.reviewSessions.isReviewSession(id)) return refuse("A review session cannot change roles.");
     if (this.db.listShells(id).some((shell) => shell.kind === "agent_tui" && shell.status !== "exited")) {
       return refuse("Close the Native TUI before changing roles so the previous provider tools can be retired safely.");

@@ -225,14 +225,26 @@ retaining CI. Its deadlines and the queue's outer response window are unchanged.
 Chromium and WebKit each resolve the installed Playwright CLI's missing package
 list, then ask apt for the exact archive names, sizes and checksums. Keys include
 the browser, `ImageOS`, `ImageVersion`, Playwright version and a digest of that
-archive set. Mirror URLs and output order do not change the digest. There are no
-prefix restore keys. A hit copies the cached archives into apt's archive directory
+archive set. Mirror URLs and output order do not change the digest. An exact
+hit copies the cached archives into apt's archive directory
 and uses `--no-download`; only browser binaries may still download if their
 separate cache missed. The index update needed to resolve the key still contacts
 the mirror. This removes archive downloads on an exact hit, not all networking.
 
+On an exact miss (#5042), restore the newest saved entry scoped to the same browser,
+image OS/version and Playwright version. Copy its archives into apt's archive
+directory before the normal network-enabled install, so apt reuses unchanged
+archives and downloads only missing versions. Collection and save still use the
+new exact key after installation and launch verification. The isolated video
+decoder uses the same approach, scoped to image OS/version. If resolution emits
+no key (#4493), both helpers instead select cached local archives and install
+offline; incomplete sets enter the existing network retry. Focused shell fixtures
+exercise resolved prefix seeding, exact hits, no-key hits and collection. These
+fixtures prove path selection, not a measured mirror-speed improvement.
+
 Resolve, restore, collect and save are optional and bounded. An unsupported
-Playwright dry-run format emits no key and uses the original install. A failed
+Playwright dry-run format emits no key; cached offline installation also rejects
+an unrecognized format and enters the original retry. A failed
 restore uses the original install even if it emitted a hit output before failing.
 An incomplete or corrupt archive hit fails its first attempt and enters the
 original network-enabled retry. Cache entries are immutable: a successfully

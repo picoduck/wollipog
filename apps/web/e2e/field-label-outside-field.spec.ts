@@ -5,7 +5,7 @@ import { dialogMotionSettled } from "./dialog-motion.js";
 /**
  * #2366: two forms stack labels over their controls outside a `.field`, and their labels are the
  * field label of docs/design-system.md §8.1: --type-label (12px/500 on a 16px line) in --text, 8px
- * above the control. Archived Sessions: the search label and the filters' `.field-label`s. The
+ * above the control. Archived Sessions: the Filters sheet's facet and Sort labels. The
  * New Webhook Trigger (#2972) and New Subscription dialogs' fields: each `.field-label`; a field's
  * helper stays dim, 4px under the control. The Automation editor became a page of `.field`s (#2967), whose
  * labels are checked here too. The labels that open redesigns owned went with them: Snooze's with #2181,
@@ -83,7 +83,7 @@ for (const theme of ["dark", "light"] as const) {
         await page.setViewportSize({ width, height: 900 });
         await dialogMotionSettled(page);
         await expectLabelStyle(page, page.getByRole("dialog", { name: "Filters", exact: true }).locator(".field:visible > span:first-child"),
-          [...(width === 390 ? ["Show"] : []), "Project", "Location", "Agent", "Status"]);
+          [...(width === 390 ? ["Show", "Scope"] : []), "Project", "Location", "Agent", "Status", "Type", "Sort"]);
       });
 
       test("New Automation's labels are §8.1 field labels", async ({ page }) => {
@@ -94,16 +94,6 @@ for (const theme of ["dark", "light"] as const) {
           "Workspace Strategy", "Prompt", "Schedule", "Time Zone", "If a Run Is Missed", "If the Machine Is Offline",
           "If the Last Run Is Still Going", "Cost Limit", "Tool Call Limit", "Web Push",
         ]);
-      });
-
-      test("a workflow automation's agent labels are §8.1 field labels", async ({ page }) => {
-        await page.goto(`/automations-e2e.html?theme=${theme}&workflow-machine-switch&orchestrator-bound&inherited-alternate-pins`);
-        await page.getByRole("button", { name: /Nightly Dependency Sweep/ }).click();
-        await page.getByRole("button", { name: "Edit", exact: true }).click();
-        const agents = page.locator(EDITOR_LABELS).filter({ hasText: / Agent$/ });
-        await expect(agents).toHaveCount(4);
-        await expectLabelStyle(page, agents,
-          ["Auditor Agent", "Orchestrator Agent", "Other Auditor Agent", "Other Orchestrator Agent"]);
       });
 
       test("the New Subscription dialog has §8.1 field labels", async ({ page }) => {

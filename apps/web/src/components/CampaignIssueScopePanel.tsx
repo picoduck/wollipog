@@ -1,3 +1,4 @@
+import { CampaignSection } from "./CampaignSections.js";
 import React, { useEffect, useId, useRef, useState } from "react";
 import { CAMPAIGN_SCOPE_OWNER_REVIEW_REASONS, campaignScopeChangeGroups, type CampaignIssueScopeSnapshot, type CampaignIssueScopeView, type PendingApproval, type SessionView } from "@wollipog/protocol";
 import { browserRandomUUID } from "../browser-crypto.js";
@@ -22,10 +23,11 @@ function ScopeOwnerReviewFacts({ review }: { review: NonNullable<CampaignIssueSc
   </p>;
 }
 
-export function CampaignIssueScopeSummary({ snapshot, derivedIncrease }: {
+export function CampaignIssueScopeSummary({ snapshot, derivedIncrease, decisionDetails }: {
   snapshot: CampaignIssueScopeSnapshot;
   /** The server's read of the derived limit approving this request grows, which the snapshot doesn't record (#4334). */
   derivedIncrease?: PendingApproval["scopeMaxIssuesIncrease"];
+  decisionDetails?: PendingApproval["scopeDecisionDetails"];
 }) {
   // Every repository's part of the change, each issue qualified by its own repository (#4118).
   const groups = campaignScopeChangeGroups(snapshot);
@@ -36,11 +38,11 @@ export function CampaignIssueScopeSummary({ snapshot, derivedIncrease }: {
   const raise = snapshot.ownerReview?.maxIssuesIncrease ?? derivedIncrease;
   return <>
     {snapshot.grantReview && <ScopeGrantReviewFacts review={snapshot.grantReview} />}
-    {snapshot.ownerReview && <ScopeOwnerReviewFacts review={snapshot.ownerReview} />}
+    {snapshot.ownerReview && !snapshot.scopeProposal && <ScopeOwnerReviewFacts review={snapshot.ownerReview} />}
     {snapshot.ownerReview && snapshot.verifiedPublications?.length ? <p>Approving also settles the verified published follow-up's reserved slot. Maximum Issues counts it once.</p> : null}
     {snapshot.scopeProposal ? <ScopeProposalFacts repository={snapshot.repository} proposal={snapshot.scopeProposal} explanation={snapshot.explanation} />
       : <p>{snapshot.explanation}</p>}
-    {raise && !snapshot.ownerReview && <p>Approving also raises Maximum Issues from {raise.from} to {raise.from + raise.increase}; denying leaves it unchanged.</p>}
+    {raise && (!snapshot.ownerReview || snapshot.scopeProposal) && <p>Approving also raises Maximum Issues from {raise.from} to {raise.from + raise.increase}; denying leaves it unchanged.</p>}
     <dl className="facts">
       {snapshot.ownerReview && snapshot.ownerReview.cause !== "lineage_missing" && <div><dt>Owner Review Cause</dt><dd>{snapshot.ownerReview.cause}</dd></div>}
       <div><dt>Scope Revision</dt><dd>{snapshot.expectedRevision} to {snapshot.expectedRevision + 1}</dd></div>
@@ -49,9 +51,23 @@ export function CampaignIssueScopeSummary({ snapshot, derivedIncrease }: {
       <div><dt>Removals</dt><dd>{refs((group) => group.removals)}</dd></div>
       <div><dt>Affected Assignments</dt><dd>{snapshot.affectedAssignments.length ? snapshot.affectedAssignments.map((a) => `${a.repository ?? snapshot.repository}#${a.issue}: ${a.sessionId}`).join(", ") : "None"}</dd></div>
       <div><dt>Active Child Work</dt><dd>{snapshot.activeChildren.length ? snapshot.activeChildren.map((child) => `${child.title}: ${child.sessionId}`).join(", ") : "None"}</dd></div>
-      <div><dt>Decisions to Revoke</dt><dd>{snapshot.affectedDecisions.length ? snapshot.affectedDecisions.join(", ") : "None"}</dd></div>
     </dl>
-    <p>Approval changes campaign authority. Active children may hold issue work even when no ledger assignment is recorded. Existing assignments keep their history; work outside the new scope needs a separate scope approval. Outstanding decisions listed above are revoked. Under Full Control, approving revokes every decision outstanding at that moment, including any filed after this request, and the approval's record lists each one. Issue closure still requires its own human approval.</p>
+    <section aria-label="Decisions to Revoke">
+      <h4>Decisions to Revoke</h4>{snapshot.affectedDecisions.length ? <>
+        <ul>{snapshot.affectedDecisions.map((id) => {
+          const d = decisionDetails?.find((candidate) => candidate.occurrenceId === id);
+          return <li key={id}>{d ? <>
+            {d.category === "pr_merge" ? "Merge" : d.category === "follow_up_issue_publication" ? "Publication" : d.category.replaceAll("_", " ")}: {d.resource}
+            {d.settledOutcome ? <> — <strong>Already Settled</strong> ({d.settledOutcome}); approval no longer affects it</> : <>
+            {" — "}{d.approval === "pending" ? "Pending approval" : d.approval === "human" ? "Approved by the owner" : "Approved by the Orchestrator"}
+            {d.armed ? "; armed for the merge queue" : "; not armed"}
+            </>}
+          </> : "Decision details unavailable; refresh before approving."}</li>;
+        })}</ul>
+        <details><summary>Raw Decision IDs</summary><p>{snapshot.affectedDecisions.join(", ")}</p></details>
+      </> : <p>None</p>}
+    </section>
+    <p>Under Full Control, pending and Orchestrator-approved decisions are revoked, including ones filed later. Owner approvals survive only when proven independent of the scope change. The approval records each revoked decision.</p>
   </>;
 }
 
@@ -68,8 +84,8 @@ export function CampaignIssueScopePanel({ session, campaignId, policyRevision, b
    * Issues (#2940), so the Scope Grant section leaves those rows out. */
   boundaryShown?: boolean;
 }) {
+  const [allIssues, setAllIssues] = useState(false);
   const api = useApi();
-  const headingId = useId();
   const [view, setView] = useState<CampaignIssueScopeView | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [reload, setReload] = useState(0);
@@ -115,6 +131,7 @@ export function CampaignIssueScopePanel({ session, campaignId, policyRevision, b
   const repositories = view?.repositories?.length ? view.repositories
     : view ? [{ repository: view.repository, issueNumbers: view.issueNumbers, state: "saved" as const }] : [];
   const grouped = repositories.length > 1;
+  const authorizedCount = repositories.reduce((total, repository) => total + repository.issueNumbers.length, 0);
   const held = (repository: string, number: number) =>
     repositories.some((entry) => entry.repository.toLowerCase() === repository.toLowerCase() && entry.issueNumbers.includes(number));
   // The same number in two repositories is two issues, so a selection names its repository.
@@ -175,8 +192,7 @@ export function CampaignIssueScopePanel({ session, campaignId, policyRevision, b
   return <>{view?.scopeGrant && (view.scopeGrant.status === "proposal"
     ? <CampaignScopeProposalSection grant={view.scopeGrant} proposals={view.scopeProposals ?? []} ceilingsShown={boundaryShown} />
     : <CampaignScopeGrantSection key={view.policyRevision} grant={view.scopeGrant} edit={grantEdit} ceilingsShown={boundaryShown} />)}
-  <section className="campaign-detail-section" aria-labelledby={headingId}>
-    <h3 id={headingId} className="section-title">Authorized Issue Scope</h3>
+  <CampaignSection title="Authorized Issue Scope" count={authorizedCount} className="campaign-detail-section">
     {error && <Notice tone="danger" role="alert" title="Couldn't Load or Update Issue Scope"
       actions={refreshButton}>{error}</Notice>}
     {view ? <>
@@ -185,13 +201,14 @@ export function CampaignIssueScopePanel({ session, campaignId, policyRevision, b
           <ul className="campaign-detail-list">{repositories.map((entry) => <li key={entry.repository}>
             {entry.repository}
             {entry.state === "no_location_online" && <> <span className="muted">(No Location Online)</span></>}
-            {": "}{entry.issueNumbers.length ? entry.issueNumbers.map((n) => `#${n}`).join(", ") : "None"}
+            {": "}{entry.issueNumbers.length ? (allIssues ? entry.issueNumbers : entry.issueNumbers.slice(0, 3)).map((n) => `#${n}`).join(", ") : "None"}
           </li>)}</ul>
         </dd></div> : <div><dt>Repository</dt><dd>{view.repository || "Not Verified"}</dd></div>}
         <div><dt>Scope Revision</dt><dd>{view.revision}</dd></div>
-        {!grouped && <div><dt>Authorized Issues</dt><dd>{view.issueNumbers.length ? view.issueNumbers.map((n) => `${view.repository}#${n}`).join(", ") : "None"}</dd></div>}
+        {!grouped && <div><dt>Authorized Issues</dt><dd>{view.issueNumbers.length ? (allIssues ? view.issueNumbers : view.issueNumbers.slice(0, 3)).map((n) => `${view.repository}#${n}`).join(", ") : "None"}</dd></div>}
         {context.length > 0 && !selectable && <div><dt>Context-Only References</dt><dd>{context.map((n) => `${view.repository}#${n}`).join(", ")}</dd></div>}
       </dl>
+      {!allIssues && repositories.some(repository => repository.issueNumbers.length > 3) && <button type="button" className="btn ghost sm" onClick={() => setAllIssues(true)}>Show All ({authorizedCount})</button>}
       {view.candidateMessage && <Notice tone="warning" title="Epic Members Need Review">{view.candidateMessage}</Notice>}
       {!view.repository && view.issueNumbers.length > 0 && <Notice tone="info" title="Repository Not Verified">
         The saved issue numbers are shown without a repository because this campaign never recorded one. They are not confirmed to belong to any repository until the campaign runner verifies it.
@@ -234,5 +251,5 @@ export function CampaignIssueScopePanel({ session, campaignId, policyRevision, b
         {pending && <p role="status">Scope is unchanged. Review the exact additions and removals in the campaign's approval request.</p>}
       </> : <p>Only the campaign owner can request issue scope changes here.</p>}
     </> : !error && <p role="status">Loading authorized issue scope…</p>}
-  </section></>;
+  </CampaignSection></>;
 }

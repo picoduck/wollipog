@@ -72,8 +72,6 @@ function snapshot(id: string, title: string): string {
   return JSON.stringify({
     type: "snapshot",
     runners: [],
-    runs: [],
-    pods: [],
     sessions: [{
       id,
       title,
@@ -266,6 +264,60 @@ test("paged snapshots acknowledge background deliveries as their authorized rows
   container.remove();
 });
 
+test("compact session upserts restore the socket inventory before updating the store or observing delivery", async () => {
+  const container = domWindow.document.createElement("div") as unknown as HTMLDivElement;
+  domWindow.document.body.append(container as never);
+  const root = createRoot(container);
+  const sockets: FakeSocket[] = [];
+  let latest: SessionView | undefined;
+  function ReadSession() {
+    latest = useStoreSelector((state) => state.sessions.get("session-1"));
+    return null;
+  }
+  try {
+    await act(async () => {
+      root.render(<StoreProvider connection={runtime("inventory", "inventory:1", sockets)}><ReadSession /></StoreProvider>);
+    });
+    const socket = sockets[0]!;
+    const frame = JSON.parse(snapshot("session-1", "Background Delivery"));
+    const session = frame.sessions[0];
+    const jobs: SessionView["backgroundJobs"] = [{
+      id: "monitor-1", parentTurnId: "turn-1", launchType: "monitor", sourcePresent: true,
+      registeredAt: 1, lastObservedAt: 2,
+    }];
+    const deliveries: SessionView["backgroundDeliveries"] = [{
+      continuationId: "bgcont-1", parentTurnId: "turn-1", jobCount: 2, terminalCount: 1, notificationQueuedAt: 100,
+    }];
+    const push = (message: unknown) => socket.onmessage?.({ data: JSON.stringify(message) });
+    await act(async () => {
+      push(frame);
+      push({ type: "session_upsert", session: { ...session, backgroundJobs: jobs,
+        backgroundJobsTruncated: true, backgroundDeliveries: deliveries } });
+      push({ type: "session_upsert", reuseBackgroundInventory: true, session: { ...session, title: "Renamed" } });
+    });
+    assert.equal(latest?.title, "Renamed");
+    assert.deepEqual(latest?.backgroundJobs, jobs);
+    assert.equal(latest?.backgroundJobsTruncated, true);
+    assert.deepEqual(latest?.backgroundDeliveries, deliveries);
+    assert.deepEqual(socket.sent.map((data) => JSON.parse(data)), [{
+      type: "background_delivery_observed", sessionId: "session-1", continuationId: "bgcont-1",
+    }]);
+
+    await act(async () => { push({ type: "session_upsert", session: { ...session, title: "Inventory Cleared" } }); });
+    assert.equal(latest?.title, "Inventory Cleared");
+    assert.equal(latest?.backgroundJobs, undefined);
+    assert.equal(latest?.backgroundDeliveries, undefined);
+    await act(async () => {
+      push({ type: "session_upsert", reuseBackgroundInventory: true, session: { ...session, title: "Missing Base" } });
+    });
+    assert.equal(socket.closeCount, 1, "a missing base reconnects instead of publishing incomplete inventory");
+    assert.equal(latest?.title, "Inventory Cleared");
+  } finally {
+    await act(async () => { root.unmount(); });
+    container.remove();
+  }
+});
+
 test("paged loading sends one complete stream selection, then reacts to live changes", async () => {
   const container = domWindow.document.createElement("div") as unknown as HTMLDivElement;
   domWindow.document.body.append(container as never);
@@ -284,7 +336,7 @@ test("paged loading sends one complete stream selection, then reacts to live cha
     const second = { ...first, id: "busy-2", title: "Second" };
     await act(async () => {
       socket.onmessage?.({ data: JSON.stringify({ ...frame, sessions: [], sessionsComplete: false,
-        capabilities: { sessionSubscriptions: true } }) });
+        capabilities: { sessionSubscriptionsV2: true } }) });
     });
     assert.deepEqual(messages(), [], "an empty header cannot spend subscription admission");
     await act(async () => {
@@ -294,13 +346,13 @@ test("paged loading sends one complete stream selection, then reacts to live cha
     await act(async () => {
       socket.onmessage?.({ data: JSON.stringify({ type: "session_snapshot_page", sessions: [second], complete: true }) });
     });
-    assert.deepEqual(messages(), [{ type: "session_subscriptions", revision: 1, sessionIds: ["busy-1", "busy-2"], podIds: [] }]);
+    assert.deepEqual(messages(), [{ type: "session_subscriptions", revision: 1, sessionIds: ["busy-1", "busy-2"] }]);
     await act(async () => {
       socket.onmessage?.({ data: JSON.stringify({ type: "session_subscriptions_applied", revision: 1,
-        sessionIds: ["busy-1", "busy-2"], podIds: [] }) });
+        sessionIds: ["busy-1", "busy-2"] }) });
       socket.onmessage?.({ data: JSON.stringify({ type: "session_upsert", session: { ...second, status: "idle" } }) });
     });
-    assert.deepEqual(messages()[1], { type: "session_subscriptions", revision: 2, sessionIds: ["busy-1"], podIds: [] },
+    assert.deepEqual(messages()[1], { type: "session_subscriptions", revision: 2, sessionIds: ["busy-1"] },
       "post-snapshot live changes still update acknowledged streams");
   } finally {
     await act(async () => { root.unmount(); });
@@ -323,10 +375,10 @@ test("a legacy full snapshot sends its targeted stream selection immediately", a
     const frame = JSON.parse(snapshot("busy-1", "First"));
     frame.sessions[0].status = "running";
     await act(async () => {
-      socket.onmessage?.({ data: JSON.stringify({ ...frame, capabilities: { sessionSubscriptions: true } }) });
+      socket.onmessage?.({ data: JSON.stringify({ ...frame, capabilities: { sessionSubscriptionsV2: true } }) });
     });
     assert.deepEqual(socket.sent.map((data) => JSON.parse(data)), [{
-      type: "session_subscriptions", revision: 1, sessionIds: ["busy-1"], podIds: [],
+      type: "session_subscriptions", revision: 1, sessionIds: ["busy-1"],
     }]);
   } finally {
     await act(async () => { root.unmount(); });
@@ -369,7 +421,7 @@ test("rapid switching is paced under the server budget and still ends on the fin
       const frame = JSON.parse(snapshot("s0", "Session 0"));
       const ids = Array.from({ length: 2 * MAX_UI_SUBSCRIPTION_UPDATES_PER_WINDOW }, (_, index) => `s${index}`);
       await act(async () => {
-        socket.onmessage?.({ data: JSON.stringify({ ...frame, capabilities: { sessionSubscriptions: true },
+        socket.onmessage?.({ data: JSON.stringify({ ...frame, capabilities: { sessionSubscriptionsV2: true },
           sessions: ids.map((id) => ({ ...frame.sessions[0], id, title: id })) }) });
       });
       assert.deepEqual(selections(), [[]], "the board's empty selection spends the first replacement");

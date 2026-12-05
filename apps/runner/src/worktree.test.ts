@@ -15,6 +15,7 @@ import { WorktreePortAllocator } from "./worktree-port-allocator.js";
 import { WorktreeSetupTrustStore } from "./worktree-setup.js";
 import { anchorTurnRef, captureWorktreeTree, setGitRunnerForTests, type GitRunOpts } from "./git-ops.js";
 import { sessionBranchState } from "../../web/src/worktree-identity.js";
+import { worktreeHoldsUnsharedWork } from "./worktree.js";
 
 /** The branch a session card names, read as InboxRow and SessionPreviewBar read it: through
  * `sessionBranchState`. A session without a named branch reports its state's kind instead. */
@@ -48,6 +49,35 @@ function initRepoWithOrigin(root: string): { repo: string; remote: string } {
   execFileSync("git", ["-C", repo, "remote", "add", "origin", remote]);
   execFileSync("git", ["-C", repo, "push", "-u", "origin", "main"]);
   return { repo, remote };
+}
+
+function proofGit(cwd: string, ...args: string[]): string {
+  return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" }).trim();
+}
+
+async function checkWithRewrittenHistory(
+  repo: string, base: string, tip: string, check: () => Promise<void>, alsoGraftFile = false,
+): Promise<void> {
+  const parent = proofGit(repo, "rev-parse", `${base}^`);
+  assert.equal(proofGit(repo, "rev-list", "--count", `${base}..${tip}`), "1");
+  await check();
+  proofGit(repo, "replace", "--graft", base, parent, tip);
+  try {
+    assert.equal(proofGit(repo, "rev-list", "--count", `${base}..${tip}`), "0");
+    await check();
+  } finally {
+    proofGit(repo, "replace", "-d", base);
+  }
+  if (alsoGraftFile) {
+    const graftFile = join(proofGit(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"), "info", "grafts");
+    writeFileSync(graftFile, `${base} ${parent} ${tip}\n`);
+    try {
+      assert.equal(proofGit(repo, "rev-list", "--count", `${base}..${tip}`), "0");
+      await check();
+    } finally {
+      rmSync(graftFile);
+    }
+  }
 }
 
 test("change-request lifecycle parsing requires an exact forge URL and terminal vocabulary", () => {
@@ -509,6 +539,7 @@ test("a session worktree starts at the fetched remote default when the primary c
     const handle = await createWorktree(repo, "s_stale_primary", { dataDir });
     assert.equal(handle.created, true);
     assert.equal(handle.baseRef, "origin/main");
+    assert.equal(handle.baseFallbackWarning, undefined);
     assert.equal(execFileSync("git", ["-C", handle.path, "rev-parse", "HEAD"], { encoding: "utf8" }).trim(), remoteTip);
     // The primary checkout itself is left exactly where it was.
     assert.equal(execFileSync("git", ["-C", repo, "rev-parse", "HEAD"], { encoding: "utf8" }).trim(), staleHead);
@@ -526,29 +557,92 @@ test("a session worktree starts at the fetched remote default when the primary c
   }
 });
 
-test("a session worktree keeps the primary checkout's HEAD when it is not merely behind the remote", { skip: !haveGit() }, async () => {
-  const root = mkdtempSync(join(tmpdir(), "wollipog-wt-diverged-primary-"));
-  const dataDir = join(root, "runner-data");
-  try {
-    const { repo } = primaryBehindRemote(root);
-    // A local commit the remote lacks makes HEAD a deliberate starting point, not a stale one.
-    execFileSync("git", ["-C", repo, "commit", "--allow-empty", "-q", "-m", "local work"]);
+for (const relation of ["equal", "ahead", "diverged", "no-origin"] as const) {
+  test(`automatic worktree keeps a deliberate HEAD without a fallback when ${relation}`, { skip: !haveGit() }, async (t) => {
+    const root = mkdtempSync(join(tmpdir(), "wollipog-wt-local-primary-"));
+    const dataDir = join(root, "runner-data");
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const { repo } = primaryBehindRemote(root, relation === "diverged" ? 1 : 0);
+    if (relation === "ahead" || relation === "diverged") {
+      execFileSync("git", ["-C", repo, "commit", "--allow-empty", "-q", "-m", "local work"]);
+    }
+    if (relation === "no-origin") execFileSync("git", ["-C", repo, "remote", "remove", "origin"]);
     const localHead = execFileSync("git", ["-C", repo, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
-    const handle = await createWorktree(repo, "s_diverged_primary", { dataDir });
+    const handle = await createWorktree(repo, "s_local_primary", { dataDir });
     assert.equal(handle.baseRef, undefined);
+    assert.equal(handle.baseFallbackWarning, undefined);
     assert.equal(execFileSync("git", ["-C", handle.path, "rev-parse", "HEAD"], { encoding: "utf8" }).trim(), localHead);
     await removeWorktree(repo, handle, { dataDir });
+  });
+}
 
-    // An unreachable remote falls back to HEAD instead of failing the session's launch.
-    execFileSync("git", ["-C", repo, "remote", "set-url", "origin", join(root, "missing.git")]);
-    const offline = await createWorktree(repo, "s_offline_primary", { dataDir });
-    assert.equal(offline.baseRef, undefined);
-    assert.equal(execFileSync("git", ["-C", offline.path, "rev-parse", "HEAD"], { encoding: "utf8" }).trim(), localHead);
-    await removeWorktree(repo, offline, { dataDir });
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
+test("automatic worktree keeps the local starting point when a rewrite masks divergence",
+  { skip: !haveGit() }, async (t) => {
+    const root = mkdtempSync(join(tmpdir(), "wollipog-wt-local-history-"));
+    const dataDir = join(root, "runner-data");
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const { repo, remoteTip } = primaryBehindRemote(root, 1);
+    proofGit(repo, "fetch", "origin");
+    proofGit(repo, "commit", "--allow-empty", "-m", "local work");
+    const localHead = proofGit(repo, "rev-parse", "HEAD");
+    await checkWithRewrittenHistory(repo, remoteTip, localHead, async () => {
+      const handle = await createWorktree(repo, "s_local_history", { dataDir });
+      assert.equal(handle.baseRef, undefined);
+      assert.equal(proofGit(handle.path, "rev-parse", "HEAD"), localHead);
+      await removeWorktree(repo, handle, { dataDir });
+    }, true);
+  });
+
+for (const step of ["lookup", "fetch"] as const) {
+  test(`launch with a failed remote ${step} records a HEAD fallback and emits a safe warning`, { skip: !haveGit() }, async (t) => {
+    const root = mkdtempSync(join(tmpdir(), "wollipog-wt-fallback-"));
+    const dataDir = join(root, "runner-data");
+    const { repo, staleHead } = primaryBehindRemote(root);
+    const secret = "fixture-credential-do-not-display";
+    if (step === "lookup") {
+      execFileSync("git", ["-C", repo, "remote", "set-url", "origin", join(root, `missing-${secret}.git`)]);
+    } else {
+      // ls-remote still succeeds. Only updating the fetched tracking ref is blocked.
+      writeFileSync(join(repo, ".git", "refs", "remotes", "origin", "main.lock"), "");
+    }
+    const store = new SessionStore(join(dataDir, "sessions"));
+    const messages: RunnerToControlPlane[] = [];
+    const manager = new SessionManager(
+      (message) => messages.push(message), () => {}, store, "runner", undefined,
+      (() => ({
+        pid: 1, initialize: async () => {}, newSession: async () => {},
+        prompt: async () => "end_turn" as const, cancel: () => {}, dispose: () => {},
+        setConfig: () => {}, resolvePermission: () => false, agentSessionId: () => null,
+      })) as never, dataDir, 1,
+    );
+    t.after(() => {
+      manager.shutdownAll();
+      rmSync(root, { recursive: true, force: true });
+    });
+
+    const sessionId = "s_worktree_fallback";
+    assert.equal(await manager.start({
+      sessionId, workspaceId: "repo", workspacePath: repo, agentId: "claude",
+      command: "claude", args: [], env: {}, useWorktree: true, driver: "claude-code",
+      context: { kind: "native" },
+    }), true);
+
+    const warning = messages.flatMap((message) => message.type === "session_event" && message.payload.kind === "error" &&
+      message.payload.source === "worktree_base_fallback" ? [message.payload] : []);
+    assert.equal(warning.length, 1);
+    assert.equal(warning[0]?.nonFatal, true);
+    assert.match(warning[0]!.message, /local HEAD.*may be behind/i);
+    assert.match(warning[0]!.message, step === "lookup" ? /resolving the remote default branch.*not a Git repository/i
+      : /fetching the remote default branch.*could not lock a ref/i);
+    assert.ok(!warning[0]!.message.includes(secret));
+    assert.ok(!warning[0]!.message.includes(root));
+    const worktree = store.readMeta(sessionId)?.worktrees?.[0];
+    assert.equal(worktree?.baseRef, "HEAD");
+    assert.equal(worktree?.baseCommit, staleHead);
+    assert.equal(worktree?.baseFallback, "remote_check_failed");
+    assert.equal(execFileSync("git", ["-C", worktree!.path, "rev-parse", "HEAD"], { encoding: "utf8" }).trim(), staleHead);
+  });
+}
 
 test("forced cleanup refuses a replacement at a persisted worktree path", { skip: !haveGit() }, async () => {
   const root = mkdtempSync(join(tmpdir(), "wollipog-wt-cleanup-identity-"));
@@ -1318,6 +1412,104 @@ test("attach preserves a bare primary record while permitting its linked worktre
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+const discardHistoryCases = [
+  { proof: "changed branch", expected: { removed: false, reason: "branch_changed", checkedOutBranch: "replacement" } },
+  { proof: "upstream", expected: { removed: false, reason: "unpushed" } },
+  { proof: "default without upstream", expected: { removed: false, reason: "no_upstream" } },
+  { proof: "archive delivery", expected: { removed: false, reason: "not_delivered" } },
+] as const;
+
+for (const { proof, expected } of discardHistoryCases) {
+  test(`discard ${proof} refuses undelivered commits under rewritten history`, { skip: !haveGit() }, async (t) => {
+    const root = mkdtempSync(join(tmpdir(), "wollipog-discard-history-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const dataDir = join(root, "data");
+    const { repo } = initRepoWithOrigin(root);
+    proofGit(repo, "remote", "set-head", "origin", "main");
+    const sessionId = "s_history";
+    const worktree = await createRequestedWorktree(repo, sessionId,
+      { baseRef: "HEAD", branch: "feature" }, { dataDir });
+    proofGit(repo, "commit", "--allow-empty", "-m", "remote tip");
+    proofGit(repo, "push", "origin", "main");
+    const base = proofGit(repo, "rev-parse", "origin/main");
+    if (proof === "changed branch") proofGit(worktree.path, "switch", "-c", "replacement");
+    if (proof === "upstream") proofGit(worktree.path, "branch", "--set-upstream-to=origin/main");
+    proofGit(worktree.path, "commit", "--allow-empty", "-m", "undelivered");
+    if (proof === "archive delivery") proofGit(worktree.path, "push", "-u", "origin", worktree.branch);
+    const tip = proofGit(worktree.path, "rev-parse", "HEAD");
+    await checkWithRewrittenHistory(repo, base, tip, async () => {
+      assert.deepEqual(await discardWorktreeIfSafe(repo, sessionId, { ...worktree, source: "created" },
+        { dataDir, requireDelivered: proof === "archive delivery" }), expected);
+      assert.equal(existsSync(worktree.path), true);
+      assert.equal(proofGit(repo, "rev-parse", `refs/heads/${proof === "changed branch" ? "replacement" : worktree.branch}`), tip);
+    }, proof === "default without upstream");
+  });
+}
+
+for (const hasUpstream of [false, true]) {
+  test(`retained ref ${hasUpstream ? "upstream" : "default"} refuses undelivered commits under rewritten history`,
+    { skip: !haveGit() }, async (t) => {
+      const root = mkdtempSync(join(tmpdir(), "wollipog-retained-history-"));
+      t.after(() => rmSync(root, { recursive: true, force: true }));
+      const { repo } = initRepoWithOrigin(root);
+      proofGit(repo, "remote", "set-head", "origin", "main");
+      const branch = "feature";
+      const ref = `refs/heads/${branch}`;
+      proofGit(repo, "switch", "-c", branch);
+      proofGit(repo, "commit", "--allow-empty", "-m", "undelivered");
+      const tip = proofGit(repo, "rev-parse", "HEAD");
+      proofGit(repo, "switch", "main");
+      if (hasUpstream) proofGit(repo, "switch", "-c", "published");
+      const published = hasUpstream ? "published" : "main";
+      proofGit(repo, "commit", "--allow-empty", "-m", "remote tip");
+      proofGit(repo, "push", "origin", published);
+      if (hasUpstream) proofGit(repo, "branch", "--set-upstream-to=origin/published", branch);
+      const base = proofGit(repo, "rev-parse", `origin/${published}`);
+      const reflog = execFileSync("git", ["-C", repo, "reflog", "show", "--max-count=1", "--date=raw",
+        "--format=%H%x00%gD%x00%gs", ref], { encoding: "utf8" });
+      const commonDir = proofGit(repo, "rev-parse", "--path-format=absolute", "--git-common-dir");
+      const stat = statSync(join(commonDir, "logs", "refs", "heads", branch));
+      const record: RetainedWorktreeRefRecord = {
+        sessionId: "s_history", repoPath: repo, branch, expectedOid: tip, context: { kind: "native" },
+        identityToken: createHash("sha256").update(reflog).update("\0")
+          .update(`${stat.dev}:${stat.ino}:${stat.birthtimeMs}:${stat.ctimeMs}:${stat.size}`).digest("hex"),
+        reasons: ["recorded_branch"], state: "pending", armedAt: 1, createdAt: 1, updatedAt: 1,
+      };
+      await checkWithRewrittenHistory(repo, base, tip, async () => {
+        assert.deepEqual(await reclaimRetainedWorktreeRef(record), { state: "retained", reason: "delivery_unproved" });
+        assert.equal(proofGit(repo, "rev-parse", ref), tip);
+      }, true);
+    });
+}
+
+test("a rewritten remote tip cannot hide unshared legacy work or reset an existing session branch",
+  { skip: !haveGit() }, async (t) => {
+    const root = mkdtempSync(join(tmpdir(), "wollipog-legacy-history-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const { repo, remote } = initRepoWithOrigin(root);
+    proofGit(remote, "symbolic-ref", "HEAD", "refs/heads/main");
+    const sessionId = "s_history";
+    const branch = `agent/${sessionId}`;
+    const start = proofGit(repo, "rev-parse", "HEAD");
+    proofGit(repo, "switch", "-c", branch);
+    proofGit(repo, "commit", "--allow-empty", "-m", "undelivered");
+    const tip = proofGit(repo, "rev-parse", "HEAD");
+    proofGit(repo, "switch", "main");
+    proofGit(repo, "commit", "--allow-empty", "-m", "remote tip");
+    proofGit(repo, "push", "origin", "main");
+    const base = proofGit(repo, "rev-parse", "origin/main");
+    await checkWithRewrittenHistory(repo, base, tip, async () => {
+      const worktree = await createWorktree(repo, sessionId, { dataDir: join(root, "data") });
+      try {
+        assert.equal(worktree.branchPreexisted, true);
+        assert.equal(proofGit(worktree.path, "rev-parse", "HEAD"), tip);
+        assert.equal(await worktreeHoldsUnsharedWork(worktree.path, start), true);
+      } finally {
+        proofGit(repo, "worktree", "remove", worktree.path);
+      }
+    }, true);
+  });
 
 test("archive retirement requires delivery beyond a push while preserving dirty and unpushed worktrees", { skip: !haveGit() }, async () => {
   const root = mkdtempSync(join(tmpdir(), "wollipog-archive-retirement-"));
@@ -4187,7 +4379,8 @@ test("failed requested-worktree creation preserves the live session's checkpoint
   }
 });
 
-test("startup replay reclaims a disposable failed-fork checkpoint generation", { skip: !haveGit() }, async () => {
+for (const snapshotted of [true, false]) {
+test(`startup replay reclaims a disposable failed-fork checkpoint generation${snapshotted ? "" : ", and keeps a worktree its record has no snapshot for"}`, { skip: !haveGit() }, async () => {
   const root = mkdtempSync(join(tmpdir(), "wollipog-fork-rollback-replay-"));
   const dataDir = join(root, "data");
   let manager: SessionManager | undefined;
@@ -4204,6 +4397,9 @@ test("startup replay reclaims a disposable failed-fork checkpoint generation", {
       driver: "claude-code", command: "claude", args: [], env: {},
       context: { kind: "native" }, agentSessionId: null, status: "failed", title: "fork rollback",
       config: {}, tokensIn: 0, tokensOut: 0, costUsd: 0, preview: null, pendingApproval: null,
+      // As every session this runner makes has it. Without it, startup's one-shot index reset rewrites
+      // the worktree's index, which is a change the rollback's snapshot sees.
+      indexReset: true,
       seq: 0, createdAt: 1, updatedAt: 1,
     });
     new WorktreeCleanupJournal(dataDir).add({
@@ -4218,19 +4414,290 @@ test("startup replay reclaims a disposable failed-fork checkpoint generation", {
       removalMode: "force",
       checkpointGenerationDisposable: true,
       createdAt: Date.now(),
+      // What the fork left there, as the runner records it when it journals the rollback (#4209). A
+      // record from an older runner has none, and nothing then proves the worktree untouched.
+      ...(snapshotted ? { rollbackSnapshot: (await captureRollbackSnapshot(handle.path))! } : {}),
     });
 
     manager = new SessionManager(() => {}, () => {}, store, "runner", undefined, undefined, dataDir);
     manager.reconcileStore();
-    await waitForCondition(() => !existsSync(handle.path), "startup replay did not remove the failed fork worktree");
     await waitForCondition(
       () => new WorktreeCleanupJournal(dataDir).list().length === 0,
       "startup replay did not complete the failed fork cleanup receipt",
     );
+    assert.equal(existsSync(handle.path), !snapshotted, snapshotted
+      ? "startup replay removes the failed fork worktree it proves untouched"
+      : "and keeps one it cannot prove untouched");
     assert.equal(execFileSync(
       "git", ["-C", repo, "for-each-ref", "--format=%(refname)", `refs/wollipog/${sessionId}/`],
       { encoding: "utf8" },
     ).trim(), "");
+  } finally {
+    manager?.shutdownAll();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+}
+
+for (const stale of ["a launch rollback a newer record replaced under its key", "a deletion record a settled rollback replaced"] as const) {
+test(`a reap of ${stale} removes nothing, since it is no longer on record`, { skip: !haveGit() }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-stale-reap-"));
+  const dataDir = join(root, "data");
+  let manager: SessionManager | undefined;
+  try {
+    const { repo } = initRepoWithOrigin(root);
+    const sessionId = "s_stale_reap";
+    const handle = await createWorktree(repo, sessionId, { dataDir });
+    writeFileSync(join(handle.path, "notes.txt"), "a person's work\n");
+    const base = { sessionId, worktreeId: "legacy", repoPath: repo, worktreePath: handle.path, context: { kind: "native" as const },
+      branch: handle.branch, source: "legacy" as const, removalMode: "force" as const };
+    // Each of these was once on record and would have removed the worktree as it stood then.
+    const staleRecord: WorktreeCleanupRecord = stale.startsWith("a launch")
+      ? { ...base, trigger: "creation_rollback", checkpointGenerationDisposable: true, createdAt: 1,
+        rollbackSnapshot: (await captureRollbackSnapshot(handle.path))! }
+      : { ...base, trigger: "session_delete", createdAt: 1 };
+    const journal = new WorktreeCleanupJournal(dataDir);
+    journal.add(staleRecord);
+    if (stale.startsWith("a launch")) {
+      // A newer launch's rollback took its key, as the journal holds one record per worktree.
+      journal.add({ ...base, trigger: "creation_rollback", createdAt: 2, rollbackSnapshot: "a snapshot of something else" });
+    } else {
+      // A rollback replaced the deletion's record, then settled, keeping the worktree, and left the journal.
+      journal.add({ ...base, trigger: "creation_rollback", auxiliaryWorktreeRollback: true, createdAt: 2 });
+      journal.remove(sessionId, "legacy");
+    }
+    const before = readFileSync(join(handle.path, "notes.txt"), "utf8");
+    const onRecord = journal.list().map((record) => record.createdAt);
+    manager = new SessionManager(() => {}, () => {}, new SessionStore(join(dataDir, "sessions")), "runner", undefined, undefined, dataDir);
+    const internals = manager as unknown as { reapWorktree(record: WorktreeCleanupRecord, cleanupCurrentGeneration?: boolean): Promise<void> };
+    await internals.reapWorktree(staleRecord, stale.startsWith("a launch"));
+
+    assert.equal(existsSync(handle.path), true, "the worktree is still there");
+    assert.equal(readFileSync(join(handle.path, "notes.txt"), "utf8"), before, "with the person's work");
+    assert.deepEqual(new WorktreeCleanupJournal(dataDir).list().map((record) => record.createdAt), onRecord,
+      "and what is on record is as it was");
+  } finally {
+    manager?.shutdownAll();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+}
+
+test("a deletion record that gives way to a rollback under another id still gives back its own id's port block", { skip: !haveGit() }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-deletion-gives-way-"));
+  const dataDir = join(root, "data");
+  let manager: SessionManager | undefined;
+  try {
+    const { repo } = initRepoWithOrigin(root);
+    const sessionId = "s_gives_way";
+    const handle = await createWorktree(repo, sessionId, { dataDir });
+    writeFileSync(join(handle.path, "notes.txt"), "a person's work\n");
+    const base = { sessionId, repoPath: repo, worktreePath: handle.path, context: { kind: "native" as const },
+      branch: handle.branch, removalMode: "force" as const, createdAt: 1 };
+    // The deletion's record names the row an earlier runner stored under a branch id. The rollback still
+    // pending for the same worktree uses its path id, so the two have different keys.
+    const deletion: WorktreeCleanupRecord = { ...base, worktreeId: "branch-id", source: "created", trigger: "session_delete" };
+    const journal = new WorktreeCleanupJournal(dataDir);
+    journal.add(deletion);
+    journal.add({ ...base, worktreeId: "path-id", source: "created", trigger: "creation_rollback", auxiliaryWorktreeRollback: true });
+    manager = new SessionManager(() => {}, () => {}, new SessionStore(join(dataDir, "sessions")), "runner", undefined, undefined, dataDir);
+    const internals = manager as unknown as {
+      reapWorktree(record: WorktreeCleanupRecord): Promise<void>;
+      worktreePortAllocator: { allocate(owner: string): unknown; get(owner: string): unknown };
+    };
+    internals.worktreePortAllocator.allocate(`${sessionId}\0branch-id`);
+
+    await internals.reapWorktree(new WorktreeCleanupJournal(dataDir).list().find((record) => record.trigger === "session_delete")!);
+    assert.equal(internals.worktreePortAllocator.get(`${sessionId}\0branch-id`), undefined, "the branch id's block is given back");
+    assert.equal(existsSync(handle.path), true, "and the rollback, not the deletion's forced removal, decided the worktree");
+    assert.deepEqual(new WorktreeCleanupJournal(dataDir).list(), []);
+  } finally {
+    manager?.shutdownAll();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+/** A deleted session's worktree, a deletion record for it, and a manager over that journal. */
+async function deletedSessionWorktree(prefix: string, sessionId: string) {
+  const root = mkdtempSync(join(tmpdir(), prefix));
+  const dataDir = join(root, "data");
+  const { repo } = initRepoWithOrigin(root);
+  const handle = await createWorktree(repo, sessionId, { dataDir });
+  writeFileSync(join(handle.path, "notes.txt"), "a person's work\n");
+  const base = { sessionId, repoPath: repo, worktreePath: handle.path, context: { kind: "native" as const },
+    branch: handle.branch, removalMode: "force" as const, createdAt: 1 };
+  return { root, dataDir, handle, base };
+}
+
+type ReapInternals = {
+  reapWorktree(record: WorktreeCleanupRecord): Promise<void>;
+  removeWorktreeCleanupRecord(record: WorktreeCleanupRecord): boolean;
+  cleanupJournal: WorktreeCleanupJournal;
+  deleteCheckpointRefsSerialized(...args: unknown[]): Promise<void>;
+  terminateRollbackProcesses(marker: string): Promise<boolean>;
+  worktreePortAllocator: { allocate(owner: string): unknown; get(owner: string): unknown };
+};
+
+test("a reap whose record a newer one replaced while it ran removes nothing", { skip: !haveGit() }, async () => {
+  const { root, dataDir, handle, base } = await deletedSessionWorktree("wollipog-replaced-mid-reap-", "s_replaced_mid_reap");
+  let manager: SessionManager | undefined;
+  try {
+    const deletion: WorktreeCleanupRecord = { ...base, worktreeId: "legacy", source: "legacy", trigger: "session_delete" };
+    new WorktreeCleanupJournal(dataDir).add(deletion);
+    manager = new SessionManager(() => {}, () => {}, new SessionStore(join(dataDir, "sessions")), "runner", undefined, undefined, dataDir);
+    const internals = manager as unknown as ReapInternals;
+    const deleteRefs = internals.deleteCheckpointRefsSerialized.bind(manager);
+    // While the reap waits on its refs, a newer record takes its key: one that keeps the worktree.
+    internals.deleteCheckpointRefsSerialized = async (...args: unknown[]) => {
+      internals.cleanupJournal.add({ ...deletion, createdAt: 2, keepWorktree: true, preserveBranch: true });
+      await deleteRefs(...args);
+    };
+
+    await internals.reapWorktree(internals.cleanupJournal.list()[0]!);
+    assert.equal(readFileSync(join(handle.path, "notes.txt"), "utf8"), "a person's work\n",
+      "the record that started the reap no longer speaks for the worktree, so it is still there");
+    assert.deepEqual(new WorktreeCleanupJournal(dataDir).list().map((record) => record.createdAt), [2],
+      "and the record that replaced it is still on record");
+  } finally {
+    manager?.shutdownAll();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a deletion record replaced while it gave way to a rollback leaves its replacement on record", { skip: !haveGit() }, async () => {
+  const { root, dataDir, base } = await deletedSessionWorktree("wollipog-replaced-giving-way-", "s_replaced_giving_way");
+  let manager: SessionManager | undefined;
+  try {
+    const deletion: WorktreeCleanupRecord = { ...base, worktreeId: "branch-id", source: "created", trigger: "session_delete",
+      processMarker: "marker-deletion" };
+    const journal = new WorktreeCleanupJournal(dataDir);
+    journal.add(deletion);
+    journal.add({ ...base, worktreeId: "path-id", source: "created", trigger: "creation_rollback", auxiliaryWorktreeRollback: true });
+    manager = new SessionManager(() => {}, () => {}, new SessionStore(join(dataDir, "sessions")), "runner", undefined, undefined, dataDir);
+    const internals = manager as unknown as ReapInternals;
+    internals.worktreePortAllocator.allocate(`${base.sessionId}\0branch-id`);
+    // While its processes stop, a newer deletion record takes its key.
+    internals.terminateRollbackProcesses = async (marker) => {
+      if (marker === "marker-deletion") internals.cleanupJournal.add({ ...deletion, createdAt: 2 });
+      return true;
+    };
+
+    await internals.reapWorktree(internals.cleanupJournal.list().find((record) => record.trigger === "session_delete")!);
+    assert.ok(new WorktreeCleanupJournal(dataDir).list().some((record) => record.trigger === "session_delete" && record.createdAt === 2),
+      "the replacement is still on record");
+    assert.notEqual(internals.worktreePortAllocator.get(`${base.sessionId}\0branch-id`), undefined,
+      "and the block its id holds is the replacement's to give back");
+  } finally {
+    manager?.shutdownAll();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("removing a cleanup record that another has replaced under its key leaves the replacement", { skip: !haveGit() }, async () => {
+  const { root, dataDir, base } = await deletedSessionWorktree("wollipog-remove-by-identity-", "s_remove_by_identity");
+  let manager: SessionManager | undefined;
+  try {
+    const stale: WorktreeCleanupRecord = { ...base, worktreeId: "legacy", source: "legacy", trigger: "creation_rollback" };
+    new WorktreeCleanupJournal(dataDir).add({ ...stale, trigger: "session_delete", createdAt: 2 });
+    manager = new SessionManager(() => {}, () => {}, new SessionStore(join(dataDir, "sessions")), "runner", undefined, undefined, dataDir);
+    const internals = manager as unknown as ReapInternals;
+
+    assert.equal(internals.removeWorktreeCleanupRecord(stale), true, "the stale record is off record");
+    assert.deepEqual(new WorktreeCleanupJournal(dataDir).list().map((record) => record.trigger), ["session_delete"],
+      "and the record now holding its key is untouched");
+    assert.equal(internals.removeWorktreeCleanupRecord({ ...stale, trigger: "session_delete", createdAt: 2 }), true);
+    assert.deepEqual(new WorktreeCleanupJournal(dataDir).list(), [], "while that record itself, read again, is removed");
+  } finally {
+    manager?.shutdownAll();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a deletion record with no worktree id that gives way to a rollback gives back the legacy block once its processes stop", { skip: !haveGit() }, async () => {
+  const { root, dataDir, handle, base } = await deletedSessionWorktree("wollipog-legacy-gives-way-", "s_legacy_gives_way");
+  let manager: SessionManager | undefined;
+  try {
+    // An older runner's deletion record names no worktree id; its row's block is the session's "legacy" one.
+    const journal = new WorktreeCleanupJournal(dataDir);
+    journal.add({ ...base, source: "legacy", trigger: "session_delete", processMarker: "marker-deletion" });
+    journal.add({ ...base, worktreeId: "path-id", source: "created", trigger: "creation_rollback", auxiliaryWorktreeRollback: true,
+      processMarker: "marker-rollback" });
+    manager = new SessionManager(() => {}, () => {}, new SessionStore(join(dataDir, "sessions")), "runner", undefined, undefined, dataDir);
+    const internals = manager as unknown as ReapInternals;
+    const legacyOwner = `${base.sessionId}\0legacy`;
+    internals.worktreePortAllocator.allocate(legacyOwner);
+    const stopped: Array<{ marker: string; blockHeld: boolean }> = [];
+    internals.terminateRollbackProcesses = async (marker) => {
+      stopped.push({ marker, blockHeld: internals.worktreePortAllocator.get(legacyOwner) !== undefined });
+      return true;
+    };
+
+    await internals.reapWorktree(internals.cleanupJournal.list().find((record) => record.trigger === "session_delete")!);
+    assert.equal(internals.worktreePortAllocator.get(legacyOwner), undefined, "the legacy block is given back");
+    assert.deepEqual(stopped.find((call) => call.marker === "marker-deletion"), { marker: "marker-deletion", blockHeld: true },
+      "only after the deletion's own processes were stopped");
+    assert.equal(existsSync(handle.path), true, "and the rollback decided the worktree");
+    assert.deepEqual(new WorktreeCleanupJournal(dataDir).list(), []);
+  } finally {
+    manager?.shutdownAll();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a deletion record sharing its rollback's process marker keeps its block while those processes will not stop", { skip: !haveGit() }, async () => {
+  const { root, dataDir, base } = await deletedSessionWorktree("wollipog-shared-marker-", "s_shared_marker");
+  let manager: SessionManager | undefined;
+  try {
+    const journal = new WorktreeCleanupJournal(dataDir);
+    journal.add({ ...base, worktreeId: "branch-id", source: "created", trigger: "session_delete", processMarker: "marker-shared" });
+    journal.add({ ...base, worktreeId: "path-id", source: "created", trigger: "creation_rollback", auxiliaryWorktreeRollback: true,
+      processMarker: "marker-shared" });
+    manager = new SessionManager(() => {}, () => {}, new SessionStore(join(dataDir, "sessions")), "runner", undefined, undefined, dataDir);
+    const internals = manager as unknown as ReapInternals;
+    internals.worktreePortAllocator.allocate(`${base.sessionId}\0branch-id`);
+    internals.terminateRollbackProcesses = async () => false;
+
+    await internals.reapWorktree(internals.cleanupJournal.list().find((record) => record.trigger === "session_delete")!);
+    assert.notEqual(internals.worktreePortAllocator.get(`${base.sessionId}\0branch-id`), undefined,
+      "the branch id's block stays while what may use its ports still runs");
+    assert.ok(new WorktreeCleanupJournal(dataDir).list().some((record) => record.trigger === "session_delete"),
+      "and the deletion record stays to give it back on a retry");
+  } finally {
+    manager?.shutdownAll();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a replayed deletion record never stops a marker or gives back a block a live session's row still holds", { skip: !haveGit() }, async () => {
+  const { root, dataDir, handle, base } = await deletedSessionWorktree("wollipog-live-shared-marker-", "s_live_shared_marker");
+  let manager: SessionManager | undefined;
+  try {
+    // Startup replays every record, a stale deletion record of a session still on this runner too. Its
+    // row works in the rollback's target and carries the marker both records name.
+    const store = new SessionStore(join(dataDir, "sessions"));
+    store.create({
+      sessionId: base.sessionId, agentId: "claude", workspaceId: "repo", repoPath: base.repoPath,
+      worktreePath: handle.path, worktreeBranch: handle.branch, driver: "claude-code", command: "claude", args: [], env: {},
+      context: { kind: "native" }, agentSessionId: null, status: "idle", title: "live", config: {},
+      tokensIn: 0, tokensOut: 0, costUsd: 0, preview: null, pendingApproval: null, indexReset: true, seq: 0, createdAt: 1, updatedAt: 1,
+    });
+    const rowId = (store.readMeta(base.sessionId)!.worktrees ?? [])[0]?.id ?? "path-id";
+    store.patchMeta(base.sessionId, { worktreeProcessMarkers: { [rowId]: "marker-shared" } });
+    const journal = new WorktreeCleanupJournal(dataDir);
+    journal.add({ ...base, worktreeId: "branch-id", source: "created", trigger: "session_delete", processMarker: "marker-shared" });
+    journal.add({ ...base, worktreeId: rowId, source: "created", trigger: "creation_rollback", auxiliaryWorktreeRollback: true,
+      processMarker: "marker-shared" });
+    manager = new SessionManager(() => {}, () => {}, store, "runner", undefined, undefined, dataDir);
+    const internals = manager as unknown as ReapInternals;
+    internals.worktreePortAllocator.allocate(`${base.sessionId}\0branch-id`);
+    const stopped: string[] = [];
+    internals.terminateRollbackProcesses = async (marker) => { stopped.push(marker); return true; };
+
+    await internals.reapWorktree(internals.cleanupJournal.list().find((record) => record.trigger === "session_delete")!);
+    assert.deepEqual(stopped, [], "the live row's processes are never stopped");
+    assert.notEqual(internals.worktreePortAllocator.get(`${base.sessionId}\0branch-id`), undefined,
+      "and the block stays while its live owner remains");
+    assert.equal(readFileSync(join(handle.path, "notes.txt"), "utf8"), "a person's work\n", "and the worktree is still there");
   } finally {
     manager?.shutdownAll();
     rmSync(root, { recursive: true, force: true });
@@ -9492,6 +9959,9 @@ test("a worktree removed during turn snapshot is still Not Sent", { skip: !haveG
 test("a selection changed during live verification never sends in the old provider cwd", { skip: !haveGit() }, async () => {
   const root = mkdtempSync(join(tmpdir(), "wollipog-selection-during-proof-"));
   let manager: SessionManager | undefined;
+  let releaseProof: (() => void) | undefined;
+  let releaseRebind: (() => void) | undefined;
+  let promptOperation: Promise<void> | undefined;
   try {
     const { repo } = initRepoWithOrigin(root);
     const store = new SessionStore(join(root, "sessions"));
@@ -9511,10 +9981,29 @@ test("a selection changed during live verification never sends in the old provid
     assert.equal(await manager.start(spec), true);
     let proofStarted!: () => void;
     const started = new Promise<void>((resolve) => { proofStarted = resolve; });
-    let releaseProof!: () => void;
     const gate = new Promise<void>((resolve) => { releaseProof = resolve; });
+    let rebindStarted!: () => void;
+    const rebinding = new Promise<void>((resolve) => { rebindStarted = resolve; });
+    const rebindGate = new Promise<void>((resolve) => { releaseRebind = resolve; });
     const internals = manager as unknown as {
+      drain: (sessionId: string) => Promise<void>;
+      rebindSelectedWorktree: (sessionId: string, entry: never) => Promise<void>;
       persistedWorktreeFailure: (meta: SessionMeta, path: string, branch?: string) => Promise<string | null>;
+    };
+    const realDrain = internals.drain.bind(manager);
+    let promptFinished = false;
+    let drainError: unknown;
+    internals.drain = (sessionId) => {
+      const operation = realDrain(sessionId);
+      promptOperation ??= operation.catch((error: unknown) => { drainError = error; })
+        .finally(() => { promptFinished = true; });
+      return operation;
+    };
+    const realRebind = internals.rebindSelectedWorktree.bind(manager);
+    internals.rebindSelectedWorktree = async (sessionId, entry) => {
+      rebindStarted();
+      await rebindGate;
+      return realRebind(sessionId, entry);
     };
     const realProof = internals.persistedWorktreeFailure.bind(manager);
     let held = false;
@@ -9533,13 +10022,25 @@ test("a selection changed during live verification never sends in the old provid
     });
     await started;
     await manager.requestWorktree(spec.sessionId, { baseRef: "HEAD", branch: "fix/new-selection" });
-    releaseProof();
+    releaseProof!();
     await waitForCondition(() => failures.length > 0, "the superseded prompt was not settled");
     assert.equal(failures[0]?.code, "COMMAND_CANCELLED");
+    await rebinding;
+    assert.equal(promptFinished, false, "the cancelled receipt does not settle replacement verification");
+    // The cancelled receipt precedes drain's finally, which rebinds the provider and verifies
+    // the replacement worktree (including an asynchronous mkdir of its runner boundary).
+    releaseRebind!();
+    await promptOperation;
+    assert.equal(promptFinished, true);
+    assert.equal(drainError, undefined, "replacement verification must finish without a drain error");
     assert.deepEqual(providerPrompts, [], "the old provider never receives the superseded prompt");
     assert.equal(store.readMeta(spec.sessionId)?.worktreeRecovery, undefined,
       "a healthy replacement is not mislabeled as invalid");
   } finally {
+    // Release and join even when a race assertion fails, before removing the proof's filesystem.
+    releaseProof?.();
+    releaseRebind?.();
+    await promptOperation;
     manager?.shutdownAll();
     rmSync(root, { recursive: true, force: true });
   }

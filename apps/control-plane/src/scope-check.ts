@@ -4,6 +4,7 @@ import { CAMPAIGN_ISSUE_FACT_LIMITS, DECISION_QUESTION_PARAMETER_MAX_CHARS, init
   SCOPE_GRANT_DEFAULT_SELECTION_COUNT } from "@wollipog/protocol";
 import type { DecisionOccurrenceRecord } from "./db.js";
 import { DECISION_KINDS, DecisionInputError, decisionRequestDigest, prepareDecision, type DecisionInputs } from "./decision-kinds.js";
+import { hasPossibleCountOutsideIssueReferences } from "./scope-grant.js";
 
 /**
  * The Decision Model's constraint check of an Orchestrator's scope proposal (#4282): what it reads,
@@ -77,7 +78,7 @@ export function scopeCheckParameters(repository: string, proposal: Pick<Campaign
 export type ScopeCheckIssueFacts = CampaignIssueFacts & { repository?: string };
 
 function inputsWith(ownerMessage: string, proposal: CampaignScopeProposal, explanation: string, facts: readonly ScopeCheckIssueFacts[],
-  campaign: ScopeCheckCampaign, excerpt: number, parameters: Record<string, string[]>): DecisionInputs {
+  campaign: ScopeCheckCampaign, excerpt: number, questions: DecisionInputs["questions"]): DecisionInputs {
   return {
     ownerMessage,
     data: {
@@ -98,7 +99,7 @@ function inputsWith(ownerMessage: string, proposal: CampaignScopeProposal, expla
           ...(initialScopeRepositoryLimits(campaign.admitted).length ? { repositoryLimits: initialScopeRepositoryLimits(campaign.admitted) } : {}) } } : {}),
       }),
     },
-    questions: { parameters },
+    questions,
   };
 }
 
@@ -109,10 +110,18 @@ export function scopeCheckInputs(ownerMessage: string, proposal: CampaignScopePr
   // A constraint too long to ask whole beside the issue's reference is never asked in part.
   const parameters = scopeCheckParameters(campaign.repository, proposal);
   if (!parameters) return null;
+  // The floors have matched the proposal to the written issue references. A literal list has a
+  // size, but it doesn't supply a separate count. Only omit the question for a complete first
+  // message with an exact owner-named list and no possible count outside the references.
+  const exactListWithoutCount = proposal.initial && proposal.requestedCount === null && proposal.issues.length > 0 &&
+    proposal.issues.every((issue) => issue.origin === "owner_named") &&
+    !proposal.checks.includes("unreferenced_named_issues") && !proposal.checks.includes("unproposed_references") &&
+    sha256(ownerMessage) === proposal.messageDigest && !hasPossibleCountOutsideIssueReferences(ownerMessage);
+  const questions = { parameters, ...(exactListWithoutCount ? { omit: ["count_consistent"] } : {}) };
   const start = Math.max(200, Math.min(CAMPAIGN_ISSUE_FACT_LIMITS.bodyExcerptChars,
     Math.floor(ISSUE_FACTS_BUDGET_CHARS / Math.max(1, facts.length)) - 400));
   for (const excerpt of [start, Math.floor(start / 2), Math.floor(start / 4), 200, 0]) {
-    const inputs = inputsWith(ownerMessage, proposal, explanation, facts, campaign, excerpt, parameters);
+    const inputs = inputsWith(ownerMessage, proposal, explanation, facts, campaign, excerpt, questions);
     if (scopeCheckInputDigest(inputs) !== null) return inputs;
   }
   return null;
@@ -171,9 +180,9 @@ export function scopeCheckKey(rootId: string, boundaryRevision: number, revision
 /** The count a proposal's chosen issues may not exceed (#4282, as #4102). A later addition is bound
  * by the admitted count, never by its own; an initial proposal by the count it read, which a floor
  * proves the message writes and the check confirms; with none, the default selection of 3. */
-export function scopeProposalChosenLimit(proposal: Pick<CampaignScopeProposal, "requestedCount">, admitted?: FullControlInitialScope): number {
+export function scopeProposalChosenLimit(proposal: Pick<CampaignScopeProposal, "requestedCount">, admitted?: FullControlInitialScope, ceiling = 100): number {
   if (admitted) return admitted.requestedCount ?? SCOPE_GRANT_DEFAULT_SELECTION_COUNT;
-  return proposal.requestedCount ?? SCOPE_GRANT_DEFAULT_SELECTION_COUNT;
+  return proposal.requestedCount === "all" ? ceiling : proposal.requestedCount ?? SCOPE_GRANT_DEFAULT_SELECTION_COUNT;
 }
 
 /** A check's occurrence as Campaign Status shows it. */

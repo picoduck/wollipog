@@ -1,5 +1,8 @@
+import { CampaignClosureReports } from "./CampaignClosureReports.js";
+import type { AssistantThreadConfirmations } from "../assistant-confirmations.js";
+import { AssistantConfirmationsNotice } from "./AssistantConfirmationCard.js";
 import { lazy, Suspense, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, memo, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { presentOwnerQuestionRequest, prioritizedPendingRequests, providerSupportsConversationFork, type BoardColumn, type SessionReminderView, type SessionView, type SetSessionReminderRequest, type SnoozeScheduleInput, type SourceLocation } from "@wollipog/protocol";
+import { isCampaignHandoffQuestion, presentOwnerQuestionRequest, prioritizedPendingRequests, providerSupportsConversationFork, type BoardColumn, type SessionReminderView, type SessionView, type SetSessionReminderRequest, type SnoozeScheduleInput, type SourceLocation } from "@wollipog/protocol";
 import { archiveAndStopMessage, archiveResultMessage, archiveResultTone, sessionArchiveRequiresStop } from "../archive-actions.js";
 import { sessionArchiveActionRefusal, sessionCommandRefusal } from "../session-command-permissions.js";
 import {
@@ -163,6 +166,7 @@ export function pageInboxPreview(
 }
 
 export interface InboxViewProps {
+  assistantConfirmations?: readonly AssistantThreadConfirmations[];
   /** The Sessions destination's presentation: the project-grouped list or the status board. */
   viewMode?: SessionsViewMode;
   /** The Sessions tab the URL names (docs/design-system.md §10.1): a split key, null for All, or
@@ -170,6 +174,7 @@ export interface InboxViewProps {
   routeSplit?: SessionsTab;
   expandedSessionId?: string | null;
   sourceLocation?: SourceLocation;
+  campaignTarget?: import("../navigation.js").CampaignTarget;
   attentionTarget?: AttentionTarget;
   /** App-shell control cluster forwarded into the expanded session's unified bar on desktop. */
   topbarControls?: ReactNode;
@@ -197,10 +202,12 @@ export interface InboxViewProps {
 const InboxSessionDetail = memo(SessionDetail);
 
 export function InboxView({
+  assistantConfirmations = [],
   viewMode = "list",
   routeSplit,
   expandedSessionId = null,
   sourceLocation,
+  campaignTarget,
   attentionTarget,
   topbarControls,
   rightPanel,
@@ -786,6 +793,9 @@ export function InboxView({
     cancelListRevealRef.current?.();
     const previous = previousSurfaceRef.current;
     if (previous?.expanded === expanded && previous.sessionId === surfaceSessionId) return;
+    // Hiding/showing the virtual list can deliver a clamped scroll event before this frame.
+    // Restore the reader's saved position from the surface transition, before that delivery.
+    const savedScrollTop = inboxScrollPositions.get(instanceScope) ?? 0;
     const frame = window.requestAnimationFrame(() => {
       previousSurfaceRef.current = { expanded, sessionId: surfaceSessionId };
       if (expanded) {
@@ -795,7 +805,7 @@ export function InboxView({
       } else if (shouldRestoreInboxScroll(previous, expanded)) {
         // See shouldRestoreInboxScroll: restoring on every selection change overwrote the scroll
         // that moveSelection() had just performed, one animation frame earlier.
-        if (listRef.current) listRef.current.scrollTop = inboxScrollPositions.get(instanceScope) ?? 0;
+        if (listRef.current) listRef.current.scrollTop = savedScrollTop;
         listRef.current?.focus();
         const list = listRef.current;
         if (list && displayedSelection) {
@@ -824,7 +834,14 @@ export function InboxView({
               cancelReveal();
               return;
             }
-            const row = list.querySelector<HTMLElement>(`#inbox-session-${encodeResourceId(displayedSelection)}`);
+            // The remounted list initially renders an estimate-backed sizer and hidden rows.
+            // An early restore can clamp to zero and an early reveal can then adopt that position.
+            // Retry the saved position as measurements settle, before computing the minimum reveal.
+            const ready = list.querySelector('[data-virtual-measurements="ready"]') !== null;
+            if (ready) {
+              list.scrollTop = savedScrollTop;
+            }
+            const row = ready ? list.querySelector<HTMLElement>(`#inbox-session-${encodeResourceId(displayedSelection)}`) : null;
             if (row) {
               const rowRect = row.getBoundingClientRect();
               const viewport = list.getBoundingClientRect();
@@ -1354,12 +1371,13 @@ export function InboxView({
         if (reads.get(sessionId) === pending) reads.delete(sessionId);
       }
     }
-    // An Owner Question (#4270) triages as a question: A opens it in the session, D dismisses it.
     const first = targetSession ? prioritizedPendingRequests(targetSession.pendingApproval)[0] : undefined;
     const approval = first ? presentOwnerQuestionRequest(first) : undefined;
     if (!targetSession || !approval) return;
-    // Opening a question to read it stays available; answering and deciding do not (#1857).
-    const refusal = approval.kind === "question" && intent === "approve"
+    const handoff = isCampaignHandoffQuestion(approval.workflowDecision);
+    const canOpen = approval.kind === "question" || handoff;
+    // Opening a question or status update stays available to read-only viewers (#1857).
+    const refusal = canOpen && intent === "approve"
       ? null
       : sessionCommandRefusal(targetSession, "respond");
     if (refusal !== null) {
@@ -1372,9 +1390,8 @@ export function InboxView({
     if (!approval.ownerToolUseId && decideDockedRequest(targetSession.id, intent)) return;
     if (!beginBusy(targetSession.id)) return;
     try {
-      if (approval.kind === "question") {
-        if (intent === "approve") {
-          // A question is answered in the session, where the transcript gives it its context.
+      if (canOpen) {
+        if (intent === "approve" || handoff && approval.workflowDecision?.authorityEvaluation?.reason === "credential_screen_review") {
           openRequest(targetSession, approval.requestId);
           return;
         }
@@ -1671,6 +1688,7 @@ export function InboxView({
     sessionId: surfaceSessionId ?? "",
     mode: expanded ? "expanded" : "preview",
     sourceLocation: expanded ? sourceLocation : undefined,
+    campaignTarget: expanded ? campaignTarget : undefined,
     attentionTarget: expanded ? attentionTarget : undefined,
     topbarControls: expanded ? topbarControls : undefined,
     rightPanel,
@@ -1844,6 +1862,8 @@ export function InboxView({
         {/* One mounted notice slot: above the list on desktop, below its scroller on a phone so
             asynchronously loaded recommendations cannot move the already rendered top rows. */}
         <div className="inbox-list-notices" ref={listNoticesRef}>
+          <AssistantConfirmationsNotice waiting={assistantConfirmations} />
+          <CampaignClosureReports />
           <SessionsListNotices
             signIns={machineProviderLogins}
             machineName={machineName}
@@ -1929,6 +1949,7 @@ export function InboxView({
                 onExpand={expand}
                 onToggleThread={toggleThread}
                 onScrollPosition={(scrollTop, layoutCorrection) => {
+                  if (expandedSessionIdRef.current !== null) return;
                   inboxScrollPositions.set(instanceScope, scrollTop);
                   if (layoutCorrection) return;
                   // Native pans cancel pointer events; wheel and momentum scrolling have no press.

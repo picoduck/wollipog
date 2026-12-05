@@ -1,11 +1,26 @@
+export * from "./assistant-connections.js";
+export * from "./assistant-threads.js";
+export * from "./owner-resource-presentation.js";
+export type {OrphanedSkillCopy, OrphanedSkillCopyRef} from "./orphaned-skill-copies.js";
 export * from "./shared-predicates.js";
+export * from "./provider-command-home-write-separation.js";
+import type { ProviderCommandHomeWriteSeparation } from "./provider-command-home-write-separation.js";
 export * from "./provider-account-selection.js";
+export * from "./provider-readiness.js";
+export * from "./managed-profile-directory-diagnostic.js";
+import type { ManagedProfileDirectoryDiagnostic } from "./managed-profile-directory-diagnostic.js";
 import { isProviderHomeRecoveryCause, PROVIDER_HOME_RECOVERY_CAUSE_CODES, type ProviderHomeRecoveryCause, type ProviderHomeBlockingProcess } from "./provider-home-recovery.js";
 import { DEFAULT_ORCHESTRATOR_REVIEW_POLICY, type OrchestratorReviewPolicy } from "./orchestrator-review-policy.js";
 export * from "./orchestrator-review-policy.js";
 export * from "./provider-home-recovery.js";
 export * from "./worktree-dirty-paths.js";
+export * from "./worktree-retirement.js";
+import type { CampaignWorktreeRetirementState } from "./worktree-retirement.js";
 export * from "./fuzzy-path-match.js";
+export * from "./forge-merge-queue.js";
+import type { ForgeMergeQueueFacts } from "./forge-merge-queue.js";
+export * from "./forge-merge.js";
+import type { GitMergeReadinessInfo, GitMergeResultInfo, PullRequestMergeMode } from "./forge-merge.js";
 export * from "./review-settings.js";
 import { PACED_VIDEO_REVIEW_MIN_PROTOCOL, type DelegatedVideoEvidenceReference } from "./paced-video-review.js";
 /**
@@ -49,7 +64,11 @@ export * from "./review-session.js";
 export * from "./pull-request-watch.js";
 export * from "./session-waits.js";
 export * from "./workspace-removal.js";
+export * from "./antigravity-setup.js";
+export * from "./managed-worktree-agents.js";
 export * from "./forge-decision-action.js";
+export * from "./campaign-command.js";
+export * from "./release-decision.js";
 export * from "./merge-closure-watch.js";
 export * from "./campaign-activity.js";
 export * from "./review-retirement.js";
@@ -74,6 +93,7 @@ export {
   campaignLaunchDisclosure, validCampaignLaunchDisclosure,
 } from "./campaign-control-launch.js";
 export const SESSION_SUMMARY_UI_PROTOCOL = 212;
+export const SESSION_UPSERT_BACKGROUND_REUSE_UI_PROTOCOL = 411;
 export const SKILL_REPORT_REQUEST_LIFETIME_MS = 30_000;
 export const MAX_SKILL_REPORT_REQUESTS = 64;
 export { boundedIssueNumbers, campaignIssueForgeUrl, epicChecklistMembers, normalizeCampaignIssueScopeSnapshot, validIssueAdmission, validIssueLineage,
@@ -168,7 +188,7 @@ import type {
 } from "./campaign-work-ledger.js";
 export type { ConversationHandoffDraft, InPlaceHandoffTurn } from "./conversation-handoff.js";
 import { pendingRequests, prioritizedPendingRequests } from "./worker-attention.js";
-import { isChildQuestionSnapshot, isOwnerQuestionCard, isOwnerQuestionRequest } from "./owner-question.js";
+import { isCampaignHandoffQuestion, isChildQuestionSnapshot, isOwnerQuestionCard, isOwnerQuestionRequest } from "./owner-question.js";
 export {
   attentionRequestRank,
   pendingRequests,
@@ -267,15 +287,25 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
    * forge observations report the head branch that merged-branch cleanup tracks. Checked against
    * the child's runner, and against the control plane by the runner's tools. */
   forgeDecisionActions: 284,
+  /** v399 adds exact, requester-executed GitHub Actions rerun decisions. */
+  typedCiRerun: 399,
+  /** v414 (#4915): runner accepts `ci_rerun` in a Full Control boundary's `operations` list;
+   * older runners receive the boundary without it while the control plane enforces the full list. */
+  fullControlCiRerun: 414,
+  /** v401 adds exact GitHub release tag and draft publication decisions. */
+  typedReleaseDecisions: 401,
   /** v275 campaign handoffs and recorded delivery (#4070). Gates the `complete_with_handoffs`
    * status for dashboards and the delivery and handoff ledger writes for runner tools. */
   campaignHandoffs: 275,
   /** v297 campaign activity status (#4146). Gates `complete_needs_cleanup` and `stuck` for
    * dashboards; older ones receive `complete_with_handoffs` (or `waiting_human`) and `blocked`. */
   campaignActivityStatus: 297,
+  campaignPause: 368,
+  scopeSettledDecisionDetails: 380,
   /** v272 runner watches a parked session's merge-queue entry and the control plane wakes it (#4071).
    * Checked against the runner by the control plane and against the control plane by the runner. */
   pullRequestWatch: 272,
+  pullRequestWatchProgress: 376,
   /** v276 runner launches a delegated image evidence reviewer with only its two review tools and
    * serves those tools to it (#4074). Checked against the root Orchestrator's runner, which hosts
    * the reviewer; the runner checks the control plane's version before offering the path. */
@@ -296,14 +326,21 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
   /** v180 current-identity inspection and account selection from an Authentication Required card. */
   providerAuthenticationAccountRecovery: 180,
   providerAccounts: 170,
+  providerSetupReadiness: 357,
   /** v334 (#4353): a runner reports each account's billing and cooldown and rechecks a policy-chosen
    * account at launch, so the control plane may enforce a non-fixed account selection policy. */
   providerAccountSelectionPolicy: 334,
   /** v337 (#4353): a control plane reads an agent's account reference and lists the accounts it may name. */
   providerAccountAgentChoice: 337,
-  /** v338 (#4353): a run or workflow names an account per member. An older control plane ignores it on a run. */
-  memberProviderAccountChoice: 338,
+  /** v338 (#4353): a run names an account per member. An older control plane ignores it on a run. */
+  // Capability floor 338 for per-run-member account choice is retired.
   providerLogin: 171,
+  /** v403 (Refs #4780): Google Antigravity runtime and sign-in setup from Connections. */
+  antigravitySetup: 403,
+  /** Peers distinguish server-authored prompts from ordinary text matching the legacy prefix. */
+  wollipogPromptOrigin: 405,
+  /** v404 (Refs #4780): a managed Google Antigravity install and update from Connections. */
+  antigravityManagedInstall: 404,
   providerAccountRemoval: 188,
   accountScopedAgentSkills: 172,
   piHarness: 155,
@@ -322,7 +359,18 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
   githubReviewReconciliation: 51,
   forgeIntegration: 106,
   requestDiff: 345,
-  podReconciliation: 52,
+  /** v382 (#604): merge readiness facts and the gated enqueue/direct merge of a session's pull request. */
+  pullRequestMerge: 382,
+  /** v384 (#4663): the runner launches an `assistant`-role session (`SessionLaunchSpec.assistant`)
+   * without the general agent-control server and CLI, reaching its thread's Assistant tools only
+   * through a runner-side MCP proxy that holds the thread credential in memory, and refuses it on
+   * an unsupported harness. v383 runners launched the role without the proxy. */
+  assistantRole: 384,
+  assistantThreadProviderAccount: 388,
+  assistantEvidenceReview: 397,
+  assistantThreadHarnessChange: 402,
+  assistantThreadHealth: 409,
+  assistantCampaignLaunch: 391,
   automationCommandReceipts: 53,
   runnerLocalAgentEnv: 54,
   indexedHistory: 55,
@@ -351,6 +399,7 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
   reviewRuns: 228,
   /** Reviews of any owned worktree, with concurrent admission per pull request (#4329). */
   parallelWorktreeReviews: 335,
+  contributorReviews: 363,
   /** v237 binds post-upvote extensions and enforces their delta scope (#3641). */
   postUpvoteReviewExtensions: 237,
   /** Review sessions preserve admitted campaign accounting through final usage settlement. */
@@ -374,6 +423,8 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
   /** v260 runner imports a Codex API-key sign-in into a new managed profile (#3719). The runner
    * must also report `runtime.providerCredentialImport`, which only supported hosts do. */
   providerCredentialImport: 260,
+  /** Add Account accepts a control-plane-chosen new-account id. */
+  providerLoginNewAccountId: 394,
   /** Session-scoped assertion that Restart retains an established provider conversation (#2515). */
   sessionRestartResume: 263,
   /** v255 runner continues a session's own mid-turn worktree switch after its relaunch (#3810). */
@@ -418,6 +469,12 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
   subscriptionUsage: 80,
   /** A refresh reads Claude usage too, for a control plane whose deadline counts those sources. */
   claudeSubscriptionUsageRefresh: 342,
+  /** v413 (Refs #4922): Google Antigravity subscription usage snapshots and source-targeted refresh. */
+  antigravitySubscriptionUsage: 413,
+  /** v418 (Refs #4984): Stale-only automatic subscription usage refresh with per-source backoff. */
+  subscriptionUsageAutoRefresh: 418,
+  /** The native Antigravity profile can arm a merge and prove its exact merged head. */
+  antigravityMergeReconciliation: 416,
   managedBackgroundDelivery: 82,
   backgroundFollowUp: 240,
   managedBackgroundInventory: 82,
@@ -437,6 +494,12 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
    * of being refused, so the control plane may fence its standing dismissal permanently (#2940). */
   durableAuthDismissal: 230,
   campaignBudgetAdmission: 218,
+  antigravityCampaignToolAccounting: 415,
+  antigravityFullControlChild: 417,
+  campaignCommandBroker: 421,
+  campaignPackageInstall: 422,
+  campaignForgeBroker: 423,
+  antigravityCampaignBrokerAdmission: 424,
   /** The runner attests a campaign worker's final checkpoint, and omits it from a reconnect
    * inventory, only once it has proven every provider process tree of that generation gone
    * (#3788, #4257, #4256). 307 is the first protocol on main that carries all three. An older
@@ -448,6 +511,8 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
   workflowDecisionActionReconciliation: 153,
   /** v269 control plane withdraws a pending or approved, unconsumed workflow decision (#3917). */
   workflowDecisionWithdrawal: 269,
+  workflowDecisionRetirement: 369,
+  workflowDecisionExternalMergeReconciliation: 390,
   /** v281 owner decisions (#4064): a Full Control root's typed question for its campaign's owner,
    * and a one-way handoff of an Orchestrator-owned occurrence to that owner. Checked against the
    * root's runner by the control plane and against the control plane by the runner. */
@@ -456,6 +521,10 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
    * the control plane by the runner, because an older control plane would ignore the field and ask
    * the question as an approval, and against the root's runner by the control plane. */
   ownerQuestions: 303,
+  /** v412 (#4894): Standalone sessions and Custom campaign roots request human-owned structured
+   * approvals (PR merge, merged-branch deletion, issue publication, UI evidence, issue closure),
+   * generic Owner Approvals, and free-text Owner Questions. */
+  standaloneOwnerDecisions: 412,
   issueClosureReconciliation: 355,
   /** v332 (#4359): explicit child clarifications, with free text and no consumable action grant. */
   childQuestions: 332,
@@ -474,6 +543,8 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
   /** (#4138) A same-runner Location switch of the live session: `session_location_switch` moves it
    * at its next turn boundary and resumes the same conversation in the target repository. */
   sessionLocationSwitchLive: 289,
+  /** The runner can check the live registration of an approved destination absent from its config. */
+  registeredLocationSwitch: 395,
   /** v239 runner answers `gitlab_merge_preflight`, which a GitLab `pr_merge` consume requires (#3602). */
   gitlabMergeDecisions: 239,
   /** v242 runner answers `github_merge_preflight`, the closing-reference check of a GitHub merge (#3713). */
@@ -497,6 +568,8 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
   /** v278 issue-closure inspection reads an epic's sub-issues and member checklist with each member's
    * state (#4060). Without it an epic's completed closure has only the work-item proof. */
   epicClosureMembers: 278,
+  closureCampaignPullRequests: 360,
+  closureApprovalSteering: 360,
   /** v282 runner delivers a Full Control standing dismissal or decline with text naming the policy
    * rather than a person (#4063). Older runners keep the fixed text and the separate notices. */
   fullControlResponseAttribution: 282,
@@ -603,6 +676,7 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
   governanceTripReporting: 129,
   /** v107 runners durably resume non-secret structured-question answers after process loss. */
   resumableQuestionAnswers: 107,
+  runnerRestartRecovery: 366,
   sessionWorktrees: 101,
   sessionWorktreeDiscard: 102,
   /** v159 reports durable deferred retirement instead of silently treating it as removal. */
@@ -610,6 +684,10 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
   campaignWorktreeRecovery: 266,
   /** v193 enforces delivery proof on archive-triggered managed retirement and replay. */
   archiveWorktreeRetirement: 193,
+  worktreePatchDelivery: 370,
+  campaignWorktreeConfirmation: 372,
+  campaignWorktreeRemovalReconciliation: 374,
+  temporaryBranchReceipts: 377,
   progressAwareSessionWorktrees: 113,
   /** v161 carries durable worktree-recovery state and its exact not-delivered receipt. */
   worktreeRecovery: 161,
@@ -623,10 +701,6 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
   backgroundJobEndedBy: 192,
   /** v247 releases a worktree or account handoff hold at once (`release_queue_hold`, #3752). */
   queueHoldRelease: 247,
-  /** v250 names a queue hold's work that Background Work does not list (`unlistedJobs`, #3752). */
-  queueHoldUnlistedJobs: 250,
-  /** v253 reports a failed provider sign-in's stable `failureCode` beside its `error` (#3519). */
-  providerLoginFailureCode: 253,
   /** `GET /api/admin/status` and `pairing.publicOrigin` on device creation (`wollipog admin`). */
   hostAdministration: 114,
   /** `GET /api/admin/doctor`: pass/warn/fail operational checks (`wollipog admin doctor`). */
@@ -658,6 +732,9 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
   /** v327 creates an approved follow-up issue in a named Location's repository (#4119). */
   locationIssuePublication: 327,
   campaignFailedRunEvidence: 351,
+  campaignFailedRunRequiredCheck: 378,
+  /** Issue-less lineage requires server-recorded campaign-root creation (#4538). */
+  issueLessCampaignOrigins: 371,
   /** The highest floor of the three gates above: a Location on an older runner doesn't join a campaign (#4319). */
   campaignLocationGates: CAMPAIGN_LOCATION_GATES_MIN_PROTOCOL,
   /** v330 reads a consumed merge's closures in any state and dequeues it (#4323). */
@@ -760,11 +837,11 @@ export interface TargetHarnessInstallation {
   available: boolean;
 }
 
-/** Immutable workflow-artifact metadata carried into a cloud handoff. Artifact bytes remain in
+/** Immutable artifact metadata carried into a cloud handoff. Artifact bytes remain in
  * the existing authorized artifact store; adapter access is an operator-owned integration. */
 export interface ExecutionHandoffArtifactRef {
   artifactId: string;
-  kind: WorkflowArtifactKind;
+  kind: ArtifactKind;
   sizeBytes: number;
   sha256: string;
 }
@@ -957,7 +1034,59 @@ export function projectRunnerMessageForProtocol(
   ) {
     return { ...message, code: worktreeRecoveryReceiptCode(protocolVersion) };
   }
+  if (
+    message.type === "subscription_usage_inventory" &&
+    !runnerSupportsProtocol(protocolVersion, "antigravitySubscriptionUsage")
+  ) {
+    return {
+      ...message,
+      snapshots: message.snapshots.filter((snapshot) => snapshot.provider !== "antigravity"),
+    };
+  }
+  if (
+    message.type === "subscription_usage_refresh_result" &&
+    message.snapshots &&
+    !runnerSupportsProtocol(protocolVersion, "antigravitySubscriptionUsage")
+  ) {
+    return {
+      ...message,
+      snapshots: message.snapshots.filter((snapshot) => snapshot.provider !== "antigravity"),
+    };
+  }
   return message;
+}
+
+/** Project subscription-usage runner frames for the negotiated peer protocol. Drops frames the
+ * peer predates (including queued Antigravity updates replayed after reconnecting to a v412 peer)
+ * and strips Antigravity entries from inventory and refresh-result frames. */
+export function projectSubscriptionUsageMessageForProtocol(
+  message: RunnerToControlPlane,
+  protocolVersion: number | null | undefined,
+): RunnerToControlPlane | null {
+  if (
+    message.type !== "subscription_usage_updated" &&
+    message.type !== "subscription_usage_inventory" &&
+    message.type !== "subscription_usage_refresh_result"
+  ) {
+    return message;
+  }
+  if (!runnerSupportsProtocol(protocolVersion, "subscriptionUsage")) return null;
+  if (runnerSupportsProtocol(protocolVersion, "antigravitySubscriptionUsage")) return message;
+  if (message.type === "subscription_usage_updated") {
+    return message.snapshot.provider === "antigravity" ? null : message;
+  }
+  if (message.type === "subscription_usage_inventory") {
+    return {
+      ...message,
+      snapshots: message.snapshots.filter((snapshot) => snapshot.provider !== "antigravity"),
+    };
+  }
+  return message.snapshots
+    ? {
+        ...message,
+        snapshots: message.snapshots.filter((snapshot) => snapshot.provider !== "antigravity"),
+      }
+    : message;
 }
 
 export interface MachineSkillAdoptionRequirement {
@@ -1128,6 +1257,8 @@ export function agentContextKey(context: AgentContext | undefined): string {
 export interface AgentModel {
   id: string;
   displayName?: string;
+  /** Exact launch ID reported by live provider discovery for this alias. */
+  providerResolvedModelId?: string;
   default?: boolean;
   /** Hidden models remain addressable for persisted sessions but are omitted from pickers. */
   hidden?: boolean;
@@ -1649,6 +1780,10 @@ export interface AgentCapabilities {
   claudeMutableSystemPromptFlag?: "--system-prompt-recording" | "--system-prompt-snapshot";
   /** Approval presets (claude: default|acceptEdits|plan|…; codex: untrusted|on-request|never). */
   permissionModes?: string[];
+  /** ACP only (#4779): the bounded name and description for each mode in the live session.
+   * The runner identifies its own descriptions, such as Antigravity's worktree Auto fallback.
+   * Mode ids otherwise belong to the agent. Additive; older peers ignore it. */
+  agentPermissionModes?: Array<{ id: string; name: string; description?: string; source?: "runner" }>;
   /** How approvals reach the UI per permission mode. Absent = not probed (unknown, not false). */
   elicitation?: Partial<Record<string, ElicitationTransport[]>>;
   /**
@@ -1902,8 +2037,10 @@ export interface SessionConfig {
 
 /** Whether a session coordinates child sessions. Independent of the
  * provider permission mode: an Orchestrator adds Wollipog's campaign tools, instructions, and
- * scoped credential on top of whatever the harness would otherwise receive. */
-export type SessionRole = "normal" | "orchestrator";
+ * scoped credential on top of whatever the harness would otherwise receive. An `assistant`
+ * session (v383, #4663) backs one Wollipog Assistant thread: only its thread creates it, it gets
+ * no agent-control credential, and it is never converted to another role. */
+export type SessionRole = "normal" | "orchestrator" | "assistant";
 
 export interface SessionRoleConversionReceipt {
   conversionId: string;
@@ -1978,7 +2115,7 @@ export const ORCHESTRATOR_PRESET_PERMISSION_MODE = "orchestrator";
 export function sessionRole(
   session: { role?: SessionRole | null; permissionMode?: string | null },
 ): SessionRole {
-  if (session.role === "orchestrator" || session.role === "normal") return session.role;
+  if (session.role === "orchestrator" || session.role === "normal" || session.role === "assistant") return session.role;
   return session.permissionMode === ORCHESTRATOR_PRESET_PERMISSION_MODE ? "orchestrator" : "normal";
 }
 
@@ -2069,7 +2206,8 @@ export type DelegatableWorkflowDecisionCategory = typeof WORKFLOW_DECISION_CATEG
  * server inspects that Location; always the campaign owner's, in Full Control and Custom alike, and
  * the Orchestrator carries out only the exact approved Location. */
 export type WorkflowDecisionCategory = DelegatableWorkflowDecisionCategory | "issue_closure" | "campaign_issue_scope" | "automation_creation" |
-  "campaign_follow_up_admission" | "owner_decision" | "location_switch" | "campaign_repository_addition";
+  "campaign_follow_up_admission" | "owner_decision" | "location_switch" | "campaign_repository_addition" | "campaign_recovery" |
+  import("./forge-decision-action.js").RequesterForgeDecisionCategory;
 export type WorkflowDecisionAuthority = "human" | "orchestrator";
 
 export type ParentControlDecisionPolicy = Record<DelegatableWorkflowDecisionCategory, WorkflowDecisionAuthority>;
@@ -2257,6 +2395,10 @@ export interface OrchestratorCampaignPolicy extends OrchestratorDefaults {
    * consent, so the owner can always end a refusal resting on a runner or Location they don't control.
    * A separate list, so a control plane that doesn't know it keeps every unread record. */
   unreadByConsent?: string[];
+  /** Set when a stored `excludedLocations` wasn't a list at all (#4319), so nothing showed what it
+   * refused: each Location of the campaign's Project on a runner below the gates' floor counts as
+   * unread, and startup writes those into `unreadLocations` and clears this. It only ever refuses. */
+  exclusionsLost?: true;
   /** What the Full Control launch or enable that set `control` disclosed about capabilities and
    * evidence (#2940). Server-owned and informational: it grants nothing, a revoke to Custom drops
    * it, and a campaign authorized before it existed has none. */
@@ -2282,6 +2424,10 @@ export interface OrchestratorCampaignPolicy extends OrchestratorDefaults {
   /** Set only when `issueNumbers` came from the authenticated Human's own launch request at
    * creation. A restart backfill, a child or a transcript never sets it (#2940). */
   issueNumbersSource?: "human_launch_request";
+  /** The verified launch repository that `issueNumbers` were granted in when no `issueScope` exists
+   * (#5084). Server-owned and lower-cased; binds seed-granted numbers so a later checkout-origin
+   * change cannot rebind them to another repository. */
+  issueNumbersRepository?: string;
   /** A Full Control boundary whose objective and issue scope come from its owner's first message
    * (#2940). `pending` until that message arrives, `delivering` (durably fenced) while it is being
    * delivered, then `established`, keeping the digest of the exact message. Server-owned: never
@@ -2384,6 +2530,7 @@ export interface FullControlScopeGrant {
  * terminal with every unfinished item handed to a person. A v297 control plane sends them only to
  * dashboards older than `campaignActivityStatus`, in place of `stuck` and `complete_needs_cleanup`. */
 export type OrchestratorCampaignStatus =
+  | "paused"
   | "waiting_human"
   | "active"
   | "complete_needs_cleanup"
@@ -2412,12 +2559,18 @@ export const CAMPAIGN_HANDOFFS_LIMIT = 50;
 
 /** One pending decision the campaign's owner kept (#4064), as Campaign Status lists it. */
 export interface CampaignOwnerDecision {
+  /** v375: a typed question held for human classification, never an ordinary answer request. */
+  credentialScreenReview?: { workItem?: { id: string; label: string } };
+  /** Concrete resource label, independent of the requested action's summary. */
+  resourceLabel?: string;
+  /** The current campaign supports a human-only return of future requests. */
+  returnableOwnerResource?: true;
   occurrenceId: string;
-  /** v332: a question is presented as input, never as an action approval. */
-  kind?: "question";
+  /** Which informational presentation to use when the request asks for no approval. */
+  kind?: "question" | "handoff";
   /** The session whose request it is: the root for an owner decision, else the requester. */
   sessionId: string;
-  category: WorkflowDecisionCategory;
+  category: WorkflowDecisionCategory | "runner_recovery";
   /** The owner decision's question, or what a handed-off occurrence decides ("Merge team/repo#7"). A
    * scope request names its exact change and any Maximum Issues increase, and is never shortened (#4334). */
   summary: string;
@@ -2455,6 +2608,8 @@ export interface UiEvidenceReviewReceipt {
   artifactId: string;
   sha256: string;
   deliveredAt: number;
+  /** Present for a delivery scoped to one Assistant grant and occurrence. */
+  assistantBinding?: string;
   /** Server-assigned order for a video-frame delivery within this occurrence, including redeliveries. */
   deliveryOrder?: number;
   /** Present only for a trusted, complete source-video manifest frame. */
@@ -2476,9 +2631,24 @@ export interface UiEvidenceReviewDelivery {
   data: string;
 }
 
+/** Durable owner-controlled suspension. In-flight work retains its authority and lifecycle. */
+export interface CampaignPauseView {
+  pausedAt: number;
+  pausedBy: string;
+  resumeAt: number | null;
+  resumeRequestedBy?: string;
+  resumedAt?: number;
+  resumedBy?: string;
+  stoppedSessionIds: string[];
+  inFlightSessionIds: string[];
+  /** Read-time descriptions of actual protected work; omitted by older pause-capable peers. */
+  inFlightWork?: Array<{ sessionId: string; description: string }>;
+}
+
 /** Credential-free, server-derived campaign state. The stored policy remains the source of truth;
  * this projection applies runtime compatibility fallbacks without mutating or broadening it. */
 export interface OrchestratorCampaignProjection {
+  pause?: CampaignPauseView;
   /** Current authorized root control, paired with policyRevision; child snapshots may be stale. */
   control?: CampaignControl;
   /** The repository boundary's Locations, exclusions and joins (#4117). Omitted for a campaign
@@ -2490,6 +2660,8 @@ export interface OrchestratorCampaignProjection {
   recovery?: import("./campaign-recovery.js").CampaignRecoveryProjection;
   policyRevision: number;
   decisionOwners: ParentControlDecisionPolicy;
+  /** v414 (#4915): live server-evaluated ownership of typed `ci_rerun` requests for this campaign. */
+  ciRerunOwner?: "human" | "orchestrator";
   /** v277 (#4075): present when Full Control, not a Parent Control grant, makes review_round_extension
    * the Orchestrator's. It may grant each pull request at most its run's configured round budget of
    * extra rounds in total; past that a request is the person's. */
@@ -2533,6 +2705,8 @@ export interface OrchestratorCampaignProjection {
    * decisions and the occurrences it handed to the owner. Root view only; omitted when there are
    * none. Bounded by CAMPAIGN_OWNER_DECISIONS_LIMIT; `total` is the full count. */
   ownerDecisions?: { total: number; items: CampaignOwnerDecision[] };
+  /** Owner-authenticated returns affect future requests only. */
+  ownerReturns?: { occurrenceId: string; sessionId: string; summary: string; byUserId: string; byName: string; at: number }[];
   uiEvidenceReview: {
     status: "available" | "unavailable";
     effectiveOwner: WorkflowDecisionAuthority;
@@ -2622,6 +2796,8 @@ export interface OrchestratorCampaignProjection {
    * Machines uses for it, or `null` where none can run it (#3247). Pass that `agentId` to
    * `create_session`; the policy's own `childHarness.agentId` is not a row on any Machine. */
   childHarnessAgents?: OrchestratorChildHarnessAgent[];
+  /** Per-machine Full Control Antigravity dispatch advisory. Launch rechecks current discovery and settings. */
+  antigravityChildPreflight?: Array<{ runnerId: string; ready: boolean; reason: string }>;
   /** Present when the campaign fixes its Child Model or Child Effort: whether each of the owner's
    * online Machines can run children with that combination (#3248). Do not start a child on a
    * Machine marked unsupported; creation would refuse it. */
@@ -2929,6 +3105,9 @@ export interface HarnessUpdateAssessment {
 }
 
 export interface AgentDefinition {
+  /** v361: runner-owned provider/command credential-home WRITE separation only. Omission is
+   * unknown, not protected. Independent of any provider's nested command sandbox. */
+  providerCommandHomeWriteSeparation?: ProviderCommandHomeWriteSeparation;
   id: string;
   name: string;
   command: string;
@@ -2945,6 +3124,8 @@ export interface AgentDefinition {
    * environment names, environment values, or provider diagnostics. */
   unavailableReason?: string;
   authStatus?: "authenticated" | "unauthenticated" | "unknown";
+  /** Protocol v357: timestamped setup observations, independent of launch readiness. */
+  providerReadiness?: import("./provider-readiness.js").ProviderReadiness;
   /** Opaque runner-local account selected when a client omits an explicit account. */
   defaultProviderAccountId?: string;
   /** Secret-free observations; aggregate availability may offer a ready explicit account while
@@ -3025,6 +3206,7 @@ export interface ProviderAccountDefinition {
   label: string;
   provider: "claude" | "codex";
   authStatus: "authenticated" | "unauthenticated" | "unknown";
+  providerReadiness?: import("./provider-readiness.js").ProviderReadiness;
   /** Protocol v225: the account HOME's stable provider profile identity and whether this control
    * plane may use it. Absent means a legacy, unadopted HOME. Older control planes never receive
    * it, nor any profile-bearing account they are not granted. */
@@ -3405,6 +3587,8 @@ export interface RunnerMetadata {
   providerAccounts?: ProviderAccountDefinition[];
   /** Protocol v171 active/recent runner-owned login operations. */
   providerLogins?: ProviderLoginView[];
+  /** Protocol v403 Google Antigravity setup (Refs #4780). */
+  antigravitySetup?: import("./antigravity-setup.js").AntigravitySetupView;
   workspaces: WorkspaceInfo[];
   /** Editors found on the host (discovery fills this; absent on pre-v22 runners). */
   editors?: EditorInfo[];
@@ -3446,6 +3630,7 @@ export function runnerSupportsProviderCredentialImport(runner: { protocolVersion
 export const PROVIDER_CREDENTIAL_IMPORT_DEFAULT_SOURCE_LABEL = "This Machine's Codex Sign-In";
 
 export interface RunnerRuntimeInfo {
+  antigravityCampaignBroker?: import("./campaign-command.js").AntigravityCampaignBrokerHost;
   /** Guarded capability, independent of numeric protocol support. Missing is unsupported. */
   campaignReview?: import("./campaign-review-job.js").ControlledReviewCapability;
   /** Exact read-only workspace inspection path only; never Full Control readiness. Version 2
@@ -3628,6 +3813,8 @@ export interface RunnerView {
   /** Saved choices remain visible if an account disappears, so the UI can explain the conflict. */
   providerAccountDefaults?: RunnerProviderAccountDefault[];
   providerLogins?: ProviderLoginView[];
+  /** v403 Google Antigravity setup. Only principals who can manage the Machine receive it. */
+  antigravitySetup?: import("./antigravity-setup.js").AntigravitySetupView;
   workspaces: WorkspaceInfo[];
   /** Editors found on the host (for "Open in …"); absent/empty hides the control. */
   editors?: EditorInfo[];
@@ -3712,6 +3899,8 @@ export interface BoxView {
   /** Runner id the orchestrator launches the box's runner with. */
   runnerId: string;
   status: BoxStatus;
+  /** Protocol v357: replacement verification, independent of the connected SSH transport. */
+  harnessReadiness?: import("./provider-readiness.js").SshHarnessReadiness;
   /** Last bootstrap/connection error, if any. */
   lastError: string | null;
   createdAt: number;
@@ -4027,7 +4216,9 @@ export interface ApprovalContext {
   providerPermissionExpansion?: boolean;
   /** Concrete operation recovered by the provider bridge. Display reasons and tool input's
    * claimed intent never populate it. Missing/truncated operation stays unverified. */
-  operation?: ({ kind: "command"; input: string; cwd?: string } | { kind: "file"; path: string } |
+  operation?: ({ kind: "command"; input: string; cwd?: string;
+    /** Runner observation for diagnostics only. Authorization still requires filesystem evidence. */
+    cwdSource?: "acp_tool_update" } | { kind: "file"; path: string } |
     { kind: "permission_grant"; lifetime: "session" }) & {
       /** Runner-derived physical targets. Provider-authored claims never populate this evidence. */
       filesystem?: { cwd?: string; targets: Array<{ path: string; resolvedPath: string;
@@ -4273,13 +4464,24 @@ function singleSessionAttentionStatus(
   const pending = requests[0] ?? session.pendingApproval;
   if (requests.length > 1) {
     const children = requests.filter((request) => request.ownerToolUseId).length;
-    const questions = requests.filter((request) => request.kind === "question" || isOwnerQuestionRequest(request)).length;
+    const handoffs = requests.filter((request) => isCampaignHandoffQuestion(request.workflowDecision)).length;
+    const questions = requests.filter((request) => !isCampaignHandoffQuestion(request.workflowDecision) &&
+      (request.kind === "question" || isOwnerQuestionRequest(request))).length;
     const authentication = requests.filter((request) => request.kind === "authentication").length;
-    const approvals = requests.length - questions - authentication;
+    const approvals = requests.length - questions - authentication - handoffs;
     return {
       kind: "input_required",
       label: `${requests.length} Actions Required`,
-      description: `${requests.length} unresolved requests: ${approvals} approvals, ${questions} questions, ${authentication} authentication requests; ${children} belong to child agents. Open Agents to inspect each request.`,
+      description: handoffs === 0
+        ? `${requests.length} unresolved requests: ${approvals} approvals, ${questions} questions, ${authentication} authentication requests; ${children} belong to child agents. Open Agents to inspect each request.`
+        : `${approvals} approvals, ${questions} questions, and ${authentication} authentication requests remain open. ${handoffs} handoff notice${handoffs === 1 ? " needs" : "s need"} acknowledgment. Of the ${requests.length} open requests, ${children} belong to child agents. Open Agents to inspect each request.`,
+    };
+  }
+  if (isCampaignHandoffQuestion(pending?.workflowDecision)) {
+    return {
+      kind: "input_required",
+      label: "Handoffs to Acknowledge",
+      description: "Review and acknowledge the campaign handoffs. The work stays listed in Campaign Status.",
     };
   }
   if (isOwnerQuestionCard(pending)) {
@@ -4563,6 +4765,8 @@ export function summarizeQuestionAnswers(
 }
 
 export type ApprovalKind =
+  /** Runner-owned, owner-resolved relaunch after loss of a native Orchestrator's runtime. */
+  | "runner_recovery"
   | "permission"
   | "authentication"
   | "cost_budget"
@@ -4572,7 +4776,9 @@ export type ApprovalKind =
   | "max_tool_calls"
   | "policy_hook"
   | "workflow_decision"
-  | "question";
+  | "question"
+  /** v382 (#604): a person enqueued or merged a session's pull request from Wollipog. */
+  | "pull_request_merge";
 
 export interface WorkflowDecisionOption {
   optionId: string;
@@ -4654,6 +4860,8 @@ export interface CampaignFailedRunEvidence {
   /** Read from the exact job's check_run_url and check run, never supplied by the requester. */
   checkRunId: number;
   checkName: string;
+  /** v378: Failed required check from the same PR run; may be the cited check itself. */
+  requiredCheck?: { checkRunId: number; checkName: string };
 }
 
 export interface CampaignIssueAdmission {
@@ -4882,7 +5090,7 @@ export type CampaignIssueScopeMessage = {
 } & ({ operation: "inspect"; epic?: number; issues?: number[]; publication?: { sanitizedTitle: string; sanitizedBody: string; labels: string[] };
        /** v291 (#4103): also report `issueFacts` for each of `issues`. */
        facts?: true } |
-     { operation: "failed_run_inspect"; evidence: Omit<CampaignFailedRunEvidence, "checkRunId" | "checkName"> } |
+     { operation: "failed_run_inspect"; evidence: Omit<CampaignFailedRunEvidence, "checkRunId" | "checkName" | "requiredCheck"> } |
      { operation: "publication_inspect"; sanitizedTitle: string; sanitizedBody: string; labels: string[] } |
      { operation: "synchronize"; scope: CampaignIssueScope; control?: CampaignControl;
        /** v310 (#3363): the campaign root's policy revision `control` was read at. A runner never
@@ -4987,6 +5195,10 @@ export function validCampaignIssueFacts(value: unknown): value is CampaignIssueF
 }
 
 export interface GithubIssueClosureInspection {
+  /** v360 (#4403): complete server-derived campaign PR identities in this repository. Missing
+   * retains conservative mention matching; null means unreadable and relates every open PR.
+   * Execution reuses this exact binding. */
+  campaignPullRequests?: number[] | null;
   repository: string;
   issue: number;
   title: string;
@@ -5038,7 +5250,11 @@ export interface GithubIssueClosureSnapshot extends Omit<GithubIssueClosureInspe
   explanation: string;
   evidence: string[];
   comment?: string;
-  activeChildren: Array<{ sessionId: string; title: string; assignmentDigest: string }>;
+  /** v360: server-derived issue attempt identities, including children that ended before execution. */
+  issueAttemptDigest?: string;
+  activeChildren: Array<{ sessionId: string; title: string; assignmentDigest: string;
+    /** v360: server-derived issue work, stable across leaving for proven unrelated work. */
+    issueWorkDigest?: string }>;
   /** Server-derived (#3237): the live campaign children the ledger proves unrelated, so left out of
    * `activeChildren`, each with the ledger facts that excluded it. Read-only: it stays outside the
    * resource digest and is not sent to the runner. A snapshot from an earlier release omits it. */
@@ -5090,7 +5306,14 @@ export interface AutomationCreationResult {
 }
 
 /** A decision the campaign's owner kept for themselves (#4064), as a Full Control root asks it. */
+export interface CampaignRuleDelegation {
+  rule: import("./workflow-decision-owner-rule.js").WorkflowDecisionOwnerRule;
+  categories: ("pr_merge" | "merged_branch_deletion" | "follow_up_issue_publication" | "ui_evidence_approval")[];
+}
+
 export interface OwnerDecisionSnapshot {
+  /** Campaign-scoped, authenticated approval of an exact personal instruction exception. */
+  ruleDelegation?: CampaignRuleDelegation & { boundaryRevision: number };
   category: "owner_decision";
   question: string;
   options: WorkflowDecisionOption[];
@@ -5112,6 +5335,7 @@ export type WorkflowDecisionResourceSnapshot =
   | AutomationCreationSnapshot
   | import("./location-switch.js").LocationSwitchSnapshot
   | import("./campaign-repository-addition.js").CampaignRepositoryAdditionSnapshot
+  | import("./campaign-recovery.js").CampaignRecoveryDecisionSnapshot
   | GithubIssueClosureSnapshot
   | CampaignIssueScopeSnapshot
   | CampaignFollowUpAdmissionSnapshot
@@ -5124,6 +5348,8 @@ export type WorkflowDecisionResourceSnapshot =
       recommendedOptionId?: string;
     }
   | OwnerDecisionSnapshot
+  | import("./forge-decision-action.js").CiRerunDecisionSnapshot
+  | import("./release-decision.js").ReleaseDecisionSnapshot
   | {
       category: "pr_merge";
       /** A GitHub `owner/repo`, or (v239, #3602) a GitLab project with its host and full namespace. */
@@ -5184,6 +5410,7 @@ export type WorkflowDecisionResourceSnapshot =
       repository: string;
       branch: string;
       merged: true;
+      temporaryReceiptId?: never;
       mergeCommitSha: string;
       /** v284 (#4067): the merged pull request and its merged head. Wollipog performs the deletion
        * itself only when both are present; omitted, the snapshot and its digest are unchanged. */
@@ -5193,6 +5420,21 @@ export type WorkflowDecisionResourceSnapshot =
         checkedAt: number;
         open: number[];
       };
+    }
+  | {
+      /** A temporary ref has no merged pull request. Only a server-recorded creation receipt
+       * can delegate this variant; historical and shell-created refs stay person-owned. */
+      category: "merged_branch_deletion";
+      repository: string;
+      branch: string;
+      merged: false;
+      temporaryReceiptId?: string;
+      headSha: string;
+      /** Server-recorded creation facts, overwritten from the receipt at request admission. */
+      creation?: { sessionId: string; sessionTitle: string; defaultBranch: string; defaultHeadSha: string; checkedAt: number };
+      mergeCommitSha?: never;
+      pullRequest?: never;
+      dependentPullRequests: { checkedAt: number; open: number[] };
     }
   | {
       category: "follow_up_issue_publication";
@@ -5242,7 +5484,8 @@ export type WorkflowDecisionStatus =
   | "denied"
   | "consumed"
   | "revoked"
-  | "superseded";
+  | "superseded"
+  | "retired";
 
 export interface WorkflowDecisionAction {
   kind: "pr_merge_enqueue";
@@ -5311,6 +5554,8 @@ export interface WorkflowDecisionView {
   delegatedImageReview?: import("./delegated-image-review.js").DelegatedImageReviewReference;
   createdAt: number;
   resolvedAt?: number;
+  /** Present when an Assistant thread resolved the occurrence under an explicit owner grant. */
+  assistantDelegation?: import("./assistant-threads.js").RecordedAssistantDecisionResolution;
   /** v329 (#4301): durable issue-closure approval provenance; informational, never a grant. */
   approval?: { actor: GovernanceActor; at: number };
   /** (#4332) An applied scope change: exactly the decisions it revoked, which a person's Full Control
@@ -5318,6 +5563,9 @@ export interface WorkflowDecisionView {
   scopeRevokedDecisions?: string[];
   consumedAt?: number;
   actionAdmission?: WorkflowDecisionActionAdmission;
+  /** Authority removed after a fresh, read-only forge observation; admission retained for settlement. */
+  retirement?: { bySessionId: string; reason: string; observedAt: number;
+    repository: string; pullRequest: number; headSha: string; state: "OPEN"; queued: false };
   /** v284 (#4067): what Wollipog did when it performed this approved forge action itself. */
   forgeAction?: import("./forge-decision-action.js").WorkflowDecisionForgeAction;
   /** v330 (#4323): a consumed merge's watch, from approval until it lands. */
@@ -5343,6 +5591,8 @@ export interface WorkflowDecisionView {
    * owner. One way: it stays the person's, and so does every later request for the same resource
    * in the campaign. Only a person resolves it. */
   ownerHandoff?: { bySessionId: string; at: number; reason: string };
+  /** Presentation only; the return route independently verifies the human campaign owner. */
+  returnableOwnerResource?: true;
   /** v296 (#4137): the installed or user-authored rule that keeps this occurrence for a person,
    * named by its requester or carried over from an earlier occurrence for the same resource. The
    * occurrence was created human-owned (`owner_kept`); only a person resolves it. */
@@ -5351,6 +5601,8 @@ export interface WorkflowDecisionView {
 
 /** v281 (#4064): a Full Control root's question for its campaign's owner. */
 export interface CreateOwnerDecisionRequest {
+  /** Server supplies the approval wording and options; questions cannot delegate rules. */
+  ruleDelegation?: CampaignRuleDelegation;
   /** Caller-owned idempotency key. Reuse with different content fails. */
   requestId: string;
   /** Stable identity; a newer owner decision under the same key replaces an unanswered older one. */
@@ -5413,6 +5665,12 @@ export interface ConsumeWorkflowDecisionRequest {
   action?: WorkflowDecisionAction;
 }
 
+export interface ReconcileWorkflowDecisionRequest {
+  resourceSnapshot: WorkflowDecisionResourceSnapshot;
+  /** Observe a merge completed outside the session without arming or running an enqueue. */
+  externalMerge?: true;
+}
+
 /** v269 (#3917): retire one pending or approved, unconsumed and unarmed occurrence. It never
  * approves or consumes anything. */
 export interface WithdrawWorkflowDecisionRequest {
@@ -5430,6 +5688,11 @@ export interface PendingApproval {
   /** Server-derived, never stored (#4334): the Maximum Issues increase approving this scope request
    * applies, read when the session is read under the rule the approval applies. Informational. */
   scopeMaxIssuesIncrease?: { from: number; increase: number };
+  /** Live server-derived presentation only; never authority supplied by a caller. */
+  scopeDecisionDetails?: Array<{ occurrenceId: string; category: string; resource: string;
+    approval: "human" | "orchestrator" | "pending"; armed: boolean;
+    /** Terminal presentation outcome; withdrawals are stored as revoked decisions. */
+    settledOutcome?: Exclude<WorkflowDecisionStatus, "pending" | "approved"> | "withdrawn" }>;
   /** CP-derived mandatory human rule on this occurrence. Provider input cannot set it. */
   humanRequired?: boolean;
   /** CP-derived Decision Model screen of this request's text (#4104). The control plane overwrites
@@ -5705,6 +5968,7 @@ export const WORKFLOW_DECISION_REVOCATION_REASONS = [
   "parent_control_policy_changed",
   "campaign_control_changed",
   "campaign_follow_up_limit_changed",
+  "follow_up_publication_linked",
   "campaign_boundary_restored",
   "session_ended",
   "session_restarted",
@@ -5739,6 +6003,8 @@ export interface GovernanceAuditEntry {
   optionId?: string;
   /** Typed workflow provenance. Resource content and rationale are represented only by digests. */
   workflowDecision?: {
+    /** An Assistant resolved on the owner's behalf. The raw reason stays on the decision. */
+    assistantDelegation?: Pick<import("./assistant-threads.js").AssistantDecisionResolution, "threadId" | "ownerUserId" | "grantRevision">;
     /** Explicit withdrawal, distinct from a server revocation; raw reason stays on the decision. */
     withdrawal?: { reasonDigest: string };
     /** Additive in v142 so a matching action audit identifies the exact authorizing occurrence. */
@@ -6335,6 +6601,8 @@ export type SessionEventPayload =
   | {
       kind: "user_message";
       text: string;
+      /** Null explicitly identifies ordinary input matching the legacy notice prefix. */
+      promptOrigin?: WollipogPromptOrigin | null;
       images?: PromptImageInput[];
       /** Runner-authenticated automatic campaign or review turn; preserves earlier async questions.
        * The historical field name is retained for persisted event compatibility. */
@@ -6360,7 +6628,7 @@ export type SessionEventPayload =
     }
   | { kind: "agent_message"; text: string; final?: boolean; messageId?: string; parentToolUseId?: string }
   /** Control-plane-authored row for a file attachment. Bytes remain in the private artifact store. */
-  | { kind: "artifact_attached"; artifact: WorkflowArtifactView }
+  | { kind: "artifact_attached"; artifact: ArtifactView }
   /** Content-free evidence that live top-level output reached a successful turn boundary.
    * `agent_message.final` completes an individual message, which may occur mid-turn. */
   | { kind: "agent_response_completed" }
@@ -6397,6 +6665,12 @@ export type SessionEventPayload =
       subagentLifecycle?: AuthoritativeSubagentLifecycle;
       /** v207: the integer exit code the provider reported; replaces any earlier value. */
       exitCode?: number;
+      /** v393: content-safe evidence from the provider's structured permission-denial result. */
+      providerForgeRefusal?: import("./forge-decision-action.js").ProviderForgeRefusal;
+      /** Opaque key echoed from the authenticated Assistant MCP result (v410). */
+      assistantReceiptKey?: string;
+      /** Control-plane-authored, after checking the key against this backing session. */
+      assistantReceipt?: import("./assistant-threads.js").AssistantTranscriptReceipt;
     }
   | { kind: "plan"; entries: PlanEntry[]; parentToolUseId?: string }
   | { kind: "command_output"; text: string; textRefs?: EventPayloadReference[]; parentToolUseId?: string }
@@ -6407,6 +6681,8 @@ export type SessionEventPayload =
       textRefs?: EventPayloadReference[];
       /** Authenticated runner-only durable marker. Provider stderr can never set this field. */
       runnerMarker?: "background_continuation_delivery";
+      /** Managed background turns retain their diagnostic event on older UIs. */
+      backgroundPrompt?: { origin: { kind: "background_result" }; text: string };
     }
   | {
       kind: "background_continuation_delivered";
@@ -6423,6 +6699,14 @@ export type SessionEventPayload =
       /** A problem the driver reported while the turn kept running (#3806), not a failed turn: a
        * dashboard shows it without Retry Turn. Older peers ignore the flag and show a failed turn. */
       nonFatal?: true;
+      /** A non-fatal warning that can be shown before the first turn. */
+      source?: "worktree_base_fallback" | "antigravity_auto_mode_fallback" | "antigravity_worktree_auto";
+      /** The exact shell command, run on the runner's host, that fixes what the message reports
+       * (Antigravity's Auto Mode on an AppArmor-restricted host). Older dashboards show only the
+       * message, which still says what to do. */
+      fixCommand?: string;
+      /** Correlates a promoted notice with this authorized transcript entry. */
+      assistantThreadErrorId?: string;
     }
   | {
       kind: "policy_transport";
@@ -6666,6 +6950,89 @@ export interface ArchiveSessionMetadata {
   project: string;
   location: string;
   agent: string;
+}
+
+export const ARCHIVE_SESSION_SEARCH_SCOPES = ["all", "metadata", "transcripts", "id"] as const;
+export type ArchiveSessionSearchScope = typeof ARCHIVE_SESSION_SEARCH_SCOPES[number];
+export type ArchiveSessionMatchSource = "id" | "title" | "metadata" | "transcript";
+export type ArchiveSessionExcludingFilter = "archive" | "project" | "location" | "agent" | "lifecycle" | "type";
+
+export interface ArchiveExactIdMatch {
+  session: SessionView;
+  metadata: ArchiveSessionMetadata;
+  matchesFilters: boolean;
+  excludedBy: ArchiveSessionExcludingFilter[];
+}
+
+export function isArchiveSessionSearchScope(value: unknown): value is ArchiveSessionSearchScope {
+  return ARCHIVE_SESSION_SEARCH_SCOPES.some((scope) => scope === value);
+}
+
+export function archiveSessionSearch(raw: string, selectedScope: ArchiveSessionSearchScope = "all") {
+  const trimmed = raw.trim();
+  const inlineId = /^id:/i.test(trimmed);
+  const scope = inlineId ? "id" : selectedScope;
+  const value = inlineId ? trimmed.slice(3).trim() : trimmed;
+  const unquoted = value.replace(/^(["'`])([\s\S]*)\1$/, "$2").trim();
+  // Generated IDs have a fixed form. Accept a complete path component, not a mention
+  // embedded in prose or the first 12 characters of an unrelated identifier.
+  const canResolveId = scope === "all" || scope === "id";
+  const generatedId = canResolveId ? (
+    /^(s_[a-f0-9]{12})$/i.exec(unquoted)?.[1] ??
+    /^(?:agent\/|(?:[^\s]*\/)?\.worktrees\/|(?:[^\s]*\/)?sessions\/)(s_[a-f0-9]{12})(?=$|[/?#])/i.exec(unquoted)?.[1]
+  )?.toLowerCase() : undefined;
+  return { scope, text: generatedId ?? (scope === "id" ? unquoted : value), generatedId };
+}
+
+export const ARCHIVE_SESSION_TYPE_LABELS = {
+  orchestrator: "Orchestrator",
+  review: "Review",
+  normal: "Normal",
+  assistant: "Assistant",
+} as const;
+export type ArchiveSessionType = keyof typeof ARCHIVE_SESSION_TYPE_LABELS;
+export type ArchiveSessionTypeFilter = ArchiveSessionType | "all";
+
+export interface ArchiveSessionFacets {
+  projects: string[];
+  locations: string[];
+  agents: string[];
+  /** Counts under all filters except Type. Assistant is present even at zero if accessible. */
+  types: Partial<Record<ArchiveSessionType, number>>;
+}
+
+/** First match wins, with Normal as the fallback. SQLite uses this same precedence. */
+export const ARCHIVE_SESSION_TYPE_PRIORITY = ["assistant", "orchestrator", "review"] as const;
+
+export function isArchiveSessionTypeFilter(value: unknown): value is ArchiveSessionTypeFilter {
+  return typeof value === "string" && (value === "all" || Object.hasOwn(ARCHIVE_SESSION_TYPE_LABELS, value));
+}
+
+export function archiveSessionType(session: Pick<SessionView, "role" | "permissionMode" | "kind">): ArchiveSessionType {
+  const role = sessionRole(session);
+  const matches = {
+    assistant: role === "assistant",
+    orchestrator: role === "orchestrator",
+    review: session.kind === "review",
+  };
+  return ARCHIVE_SESSION_TYPE_PRIORITY.find((type) => matches[type]) ?? "normal";
+}
+
+export const ARCHIVE_SESSION_SORTS = ["archived_at", "updated_at", "created_at"] as const;
+export const ARCHIVE_SESSION_PAGE_SIZE = 50;
+export type ArchiveSessionSort = typeof ARCHIVE_SESSION_SORTS[number];
+export const DEFAULT_ARCHIVE_SESSION_SORT: ArchiveSessionSort = "archived_at";
+
+export function isArchiveSessionSort(value: unknown): value is ArchiveSessionSort {
+  return ARCHIVE_SESSION_SORTS.some((sort) => sort === value);
+}
+
+type ArchiveSessionTimes = { archivedAt?: number; updatedAt?: number; createdAt: number };
+
+export function archiveSessionSortTime(session: ArchiveSessionTimes, sort: ArchiveSessionSort): number {
+  if (sort === "created_at") return session.createdAt;
+  const fallback = session.updatedAt ?? session.createdAt;
+  return sort === "archived_at" ? session.archivedAt ?? fallback : fallback;
 }
 
 /** Archived-history retention (#2777): bounds, in whole days after archiving. */
@@ -7061,13 +7428,15 @@ export interface DecisionModelTestResult {
 /** Campaign Status: its Decision calls and their separate usage. Never managed worker accounting. */
 /** What a campaign decision affected (#4104), so Campaign Status shows its verdict beside it. */
 export interface CampaignDecisionSubject {
+  /** v375: live typed classification hold; false for historical, refused or revoked requests. */
+  classificationPending?: boolean;
   /** The session whose request was screened. */
   sessionId: string;
   surface: "implementation_question" | "provider_question" | "tool_request" | "owner_decision" | "follow_up_publication" | "issue_closure" |
     "issue_scope_seed";
   /** The affected request: a workflow decision request id, or a provider request occurrence id. */
   requestId: string;
-  /** The owner's classification of an uncertain or failed screen. For an epic seed, `orchestrator`
+  /** The owner's classification of an uncertain, failed or held typed ask screen. For an epic seed, `orchestrator`
    * is the owner's Continue Without an Epic. */
   classification?: "decline" | "orchestrator";
   /** An `issue_scope_seed` subject's seed state, when this occurrence is the campaign's current
@@ -7083,6 +7452,8 @@ export interface ClassifyCampaignDecisionRequest {
 }
 
 export interface CampaignDecisionsResponse {
+  /** v379: viewer-specific owner permission; absence never permits classification. */
+  canClassify?: boolean;
   campaignSessionId: string;
   decisions: Array<DecisionOccurrenceView & { subject?: CampaignDecisionSubject; selectionProposal?: CampaignSelectionProposal }>;
   usage: DecisionUsageView & { calls: number; unpricedCalls: number };
@@ -7184,7 +7555,7 @@ export interface AgentHarnessDefaultInstallation {
   runnerId: string;
   machineName: string;
   online: boolean;
-  models: AgentModel[];
+  models: Array<AgentModel & { resolvedModelId?: string }>;
   effortLevels: string[];
   permissionModes: string[];
 }
@@ -7222,7 +7593,7 @@ export interface DeleteAgentHarnessDefaultRequest extends AgentHarnessIdentity {
 
 /* ---------------- Provider subscription usage (account-level) ---------- */
 
-export type SubscriptionUsageProvider = "codex" | "claude";
+export type SubscriptionUsageProvider = "codex" | "claude" | "antigravity";
 export type SubscriptionUsageState =
   | "available"
   | "unavailable"
@@ -7305,6 +7676,11 @@ export interface SubscriptionUsageSourceView extends Omit<SubscriptionUsageSnaps
    * runner can read its provider on request. Absent from an older control plane, where only a Codex
    * account could be. */
   refreshable?: boolean;
+  /** Protocol v418: true when an online runner can probe this source in a stale-only sweep even
+   * without a per-account Refresh Account target (such as unmapped legacy Codex or lockdown-capable
+   * Claude installations). Absent when `refreshable` already captures eligibility or the source is
+   * not sweep-probeable. */
+  autoRefreshable?: boolean;
 }
 
 export interface SubscriptionUsageResponse {
@@ -8262,6 +8638,8 @@ export type SessionCommandPermission = { allowed: true } | { allowed: false; rea
  * its controlling Orchestrator alone (#1780), while an organization owner or admin who merely can
  * see the session may still stop or restart it. */
 export interface SessionCommandPermissions {
+  /** Owner-only campaign suspension. Absence never proves ownership. */
+  pauseCampaign?: SessionCommandPermission;
   /** Stop Session. A person meets the same gates at Retry Stop, so the dashboard reads this for
    * it too; no agent credential may call Retry Stop, whatever this says. */
   stop: SessionCommandPermission;
@@ -8303,6 +8681,9 @@ export interface SessionCommandPermissions {
    * request, stage, unstage or discard changes, and import forge review threads. One route serves
    * every Git action, including the status and diff reads, so this verdict covers them too (#1870). */
   gitActions?: SessionCommandPermission;
+  /** v382 (#604): enqueue or merge the session's pull request. Owner and Admin roles only; a
+   * session credential never may (agents use the typed `pr_merge` decision). */
+  mergePullRequest?: SessionCommandPermission;
 }
 
 /** Compact CP-owned follow-up facts. No transcript fetch or lifecycle inference is required. */
@@ -8346,6 +8727,8 @@ export interface SessionView {
   /** Current session role. Omitted by control planes predating v160; use `sessionRole()` to read
    * it so the legacy coupled preset in `permissionMode` still resolves to the Orchestrator role. */
   role?: SessionRole;
+  /** The total budget shared by this backing Assistant session and its launched work. */
+  assistantThreadBudget?: { threadId: string; limitUsd: number | null };
   /** v226: immutable session kind. Omitted for ordinary sessions and by older control planes. */
   kind?: import("./review-session.js").SessionKind;
   /** v226: present on a review session (#3368): what it reviews and for whom. */
@@ -8396,14 +8779,21 @@ export interface SessionView {
   importLocationReady?: boolean;
   agentId: string | null;
   agentName: string | null;
+  /** The bound account's id and label. An agent's credential receives neither (#4508): account ids
+   * are derived from labels, which are personal data. */
   providerAccountId?: string;
   providerAccountLabel?: string;
+  /** #4508: the bound account as the opaque `acct:` reference `get_provider_account_selection`
+   * lists, set only in what an agent's credential receives, in place of `providerAccountId`. Older
+   * control planes omit it. */
+  providerAccountRef?: string;
   /** True when the current binding was chosen by the Machine's opt-in automatic policy. */
   providerAccountAutomaticallySelected?: boolean;
   /** Protocol v334 (#4353): why this session started on its account. Fixed at creation, so a later
    * policy change or usage-limit switch leaves it describing the launch. Names no account. */
   providerAccountSelection?: import("./provider-account-selection.js").ProviderAccountSelectionRecord;
   providerAccountSwitchFailure?: ProviderAccountSwitchFailureView;
+  assistantThreadHealth?: import("./assistant-threads.js").AssistantThreadHealth;
   /** (#4138) An approved Location switch waiting for the provider's turn to end, or one that failed
    * and left the session in its previous Location. */
   locationSwitch?: import("./location-switch.js").LocationSwitchStateView;
@@ -8449,7 +8839,6 @@ export interface SessionView {
   /** Exact current admission boundary for a capacity-queued session. */
   capacityWait?: RunnerCapacityBlocker;
   column: BoardColumn;
-  runId: string | null;
   useWorktree: boolean;
   worktreePath: string | null;
   /** All runner-linked worktrees attributed to this session. `worktreePath` identifies the one
@@ -8634,6 +9023,7 @@ export interface SessionSnapshot {
   providerAccountAutomaticallySelected?: boolean;
   /** Three-valued: undefined is an older peer; null explicitly clears an earlier failure. */
   providerAccountSwitchFailure?: ProviderAccountSwitchFailureView | null;
+  assistantThreadHealth?: import("./assistant-threads.js").AssistantThreadHealth;
   /** (#4138) Three-valued like the account switch failure: null clears an earlier state. */
   locationSwitch?: import("./location-switch.js").LocationSwitchStateView | null;
   /** Protocol v233 (#3240). Three-valued: undefined is an older peer; null clears an earlier
@@ -8738,6 +9128,8 @@ export interface SessionWorktreeView {
   branch: string;
   /** Caller-selected creation ref. Attached and legacy worktrees may omit it. */
   baseRef?: string;
+  /** The automatic remote-base check failed, so creation used local HEAD. */
+  baseFallback?: "remote_check_failed";
   /**
    * The repository's default branch, as a plain branch name with no remote prefix.
    *
@@ -8782,6 +9174,9 @@ export interface SessionWorktreeView {
     headOid?: string;
     provider?: ForgeProvider;
     kind?: ForgeChangeRequestKind;
+    /** v381 (#604): the runner's latest merge-queue observation of an open GitHub pull request,
+     * refreshed by its pull request reconciliation. Absent means none observed. */
+    mergeQueue?: ForgeMergeQueueFacts;
   };
 }
 
@@ -8855,267 +9250,42 @@ export interface WorktreeTeardownState {
   steps: WorktreeTeardownStepResult[];
 }
 
-/* ========================================================================== */
-/* Multi-agent runs                                                           */
-/* ========================================================================== */
-
-export interface RunView {
-  id: string;
-  title: string;
-  prompt: string;
-  workspaceId: string | null;
-  workspaceName: string | null;
-  createdAt: number;
-  updatedAt: number;
-  sessionIds: string[];
-}
-
-/* ========================================================================== */
-/* Collaboration pods                                                         */
-/* ========================================================================== */
-
-export type PodStatus = "active" | "closed";
-
-export type PodMemberRole = "lead" | "worker" | "reviewer";
-
-export type PodArbitrationMode = "manual" | "round_robin" | "lead_driven" | "event_triggered";
-
-export interface PodOrchestrationPolicy {
-  mode: PodArbitrationMode;
-  /** Conservative cross-provider prompt ceiling: one UTF-8 byte counts as one estimated token. */
-  contextTokenBudget: number;
-  /** Portion of the prompt budget reserved for deterministic summaries of omitted context. */
-  summaryTokenBudget: number;
-  /** Hard per-cycle dispatch ceiling. A human must explicitly start a new cycle after it trips. */
-  maxTurns: number;
-  /** Exact normalized member outputs allowed in one cycle before loop detection stops it. */
-  maxRepeatedOutputs: number;
-}
-
-export type PodOrchestrationStatus = "idle" | "running" | "paused" | "stopped";
-
-export interface PodOrchestrationState {
-  status: PodOrchestrationStatus;
-  runId?: string;
-  turnsUsed: number;
-  currentSessionId?: string;
-  lastSessionId?: string;
-  stopReason?: string;
-  startedAt?: number;
-  updatedAt: number;
-}
-
-export type PodOrchestrationStepStatus = "dispatching" | "running" | "settled" | "failed";
-
-export interface PodOrchestrationStep {
-  stepId: string;
-  podId: string;
-  runId: string;
-  turn: number;
-  targetSessionId: string;
-  triggerSessionId?: string;
-  selectedEntryIds: string[];
-  summarizedFromSeq?: number;
-  summarizedToSeq?: number;
-  estimatedTokens: number;
-  outputEntryId?: string;
-  status: PodOrchestrationStepStatus;
-  error?: string;
-  createdAt: number;
-  settledAt?: number;
-}
-
-export interface PodOrchestrationView {
-  policy: PodOrchestrationPolicy;
-  state: PodOrchestrationState;
-  lastStep?: PodOrchestrationStep;
-}
-
-export type PodReconciliationStatus = "running" | "applied" | "already_applied" | "conflicted" | "failed";
-
-/** Durable merge/reconcile receipt. Session titles and filesystem paths are deliberately absent;
- * the immutable git coordinates remain trustworthy after a member is renamed or deleted. */
-export interface PodReconciliation {
-  reconciliationId: string;
-  podId: string;
-  sourceSessionId: string;
-  targetSessionId: string;
-  actorId: string;
-  status: PodReconciliationStatus;
-  sourceHead?: string;
-  targetHead?: string;
-  mergeBase?: string;
-  resultHead?: string;
-  conflictPaths?: string[];
-  error?: string;
-  createdAt: number;
-  completedAt?: number;
-}
-
-export interface PodMemberView {
-  sessionId: string;
-  joinedAt: number;
-  role: PodMemberRole;
-  /** Null inherits the pod policy's contextTokenBudget. */
-  contextTokenBudget: number | null;
-  /** Highest shared-log sequence represented in a successfully delivered automatic prompt. */
-  lastContextSeq: number;
-}
-
-/** A durable collaboration group. Pods deliberately own membership independently of runs:
- * a run records one execution/workflow, while a pod may span runners and evolve over time. */
-export interface PodView {
-  id: string;
-  title: string;
-  objective: string;
-  status: PodStatus;
-  members: PodMemberView[];
-  /** Optional only for rolling control-plane/UI compatibility. New control planes always supply it. */
-  orchestration?: PodOrchestrationView;
-  /** Newest-first bounded receipts. Optional only for rolling control-plane/UI compatibility. */
-  reconciliations?: PodReconciliation[];
-  createdAt: number;
-  updatedAt: number;
-}
-
-export interface CreatePodRequest {
-  title: string;
-  objective?: string;
-  /** Existing isolated sessions to group. A session may belong to only one active pod. */
-  sessionIds: string[];
-}
-
-export interface AddPodMemberRequest {
-  sessionId: string;
-  role?: PodMemberRole;
-  contextTokenBudget?: number;
-}
-
-export interface UpdatePodMemberRequest {
-  role?: PodMemberRole;
-  /** Null clears the member override and inherits the pod policy. */
-  contextTokenBudget?: number | null;
-}
-
-export interface UpdatePodOrchestrationRequest {
-  mode?: PodArbitrationMode;
-  contextTokenBudget?: number;
-  summaryTokenBudget?: number;
-  maxTurns?: number;
-  maxRepeatedOutputs?: number;
-}
-
-export interface StartPodOrchestrationRequest {
-  /** Optional attributed seed note appended before the first automatic dispatch. */
-  instruction?: string;
-  /** Required for event-triggered mode; optional as a round-robin starting point. */
-  firstSessionId?: string;
-}
-
-export interface PodOrchestrationActionResult {
-  pod: PodView;
-  session?: SessionView;
-  step?: PodOrchestrationStep;
-  appendedEntry?: PodContextEntry;
-}
-
-export interface ReconcilePodRequest {
-  sourceSessionId: string;
-  targetSessionId: string;
-}
-
-export interface PodReconciliationActionResult {
-  pod: PodView;
-  reconciliation: PodReconciliation;
-}
-
-export type PodContextSource =
-  | { kind: "human"; actorId: string }
-  | {
-      kind: "session";
-      sessionId: string;
-      sessionTitle: string;
-      agentLabel: string;
-      fromSeq: number;
-      toSeq: number;
-    };
-
-/** Immutable, attributed shared context. Attribution is frozen so the entry remains trustworthy
- * after its source session is renamed or deleted. */
-export interface PodContextEntry {
-  id: string;
-  podId: string;
-  seq: number;
-  ts: number;
-  source: PodContextSource;
-  content: string;
-}
-
-export type AppendPodContextRequest =
-  | { kind: "note"; text: string }
-  | { kind: "member_output"; sessionId: string };
-
-export interface RelayPodRequest {
-  /** Optional coordination note. When present, it is appended to the pod log before delivery. */
-  text?: string;
-  /** Omit to relay to every member; otherwise must be a non-empty exact subset. */
-  sessionIds?: string[];
-  /** Explicit, ordered shared-log entries to compose into the prompt. */
-  contextEntryIds?: string[];
-}
-
-export interface PodRelayReceipt {
-  sessionId: string;
-  status: "delivered" | "failed";
-  error?: string;
-}
-
-export interface RelayPodResult {
-  pod: PodView;
-  /** Successfully delivered target snapshots, retained for backward compatibility. */
-  sessions: SessionView[];
-  receipts: PodRelayReceipt[];
-  appendedEntry?: PodContextEntry;
-}
-
-export type WorkflowArtifactKind = "html_preview" | "patch" | "review_report" | "screenshot" | "video" | "test_log" | "verdict";
+export type ArtifactKind = "html_preview" | "patch" | "review_report" | "screenshot" | "video" | "test_log" | "verdict";
 export const MAX_SESSION_VIDEO_BYTES = 32 * 1024 * 1024;
-export type WorkflowArtifactEncoding = "utf8" | "base64" | "json";
-export type WorkflowArtifactMetadataValue = string | number | boolean | null;
+export type ArtifactEncoding = "utf8" | "base64" | "json";
+export type ArtifactMetadataValue = string | number | boolean | null;
 
-export interface WorkflowArtifactView {
+export interface ArtifactView {
   artifactId: string;
-  runId?: string;
   sessionId?: string;
-  kind: WorkflowArtifactKind;
+  kind: ArtifactKind;
   name: string;
   mimeType: string;
-  encoding: WorkflowArtifactEncoding;
+  encoding: ArtifactEncoding;
   sizeBytes: number;
   sha256: string;
   createdBy: GovernanceActor;
-  metadata?: Record<string, WorkflowArtifactMetadataValue>;
+  metadata?: Record<string, ArtifactMetadataValue>;
   createdAt: number;
 }
 
-export interface WorkflowArtifact extends WorkflowArtifactView {
+export interface Artifact extends ArtifactView {
   data: string;
 }
 
-export interface WorkflowArtifactPage {
-  artifacts: WorkflowArtifactView[];
+export interface ArtifactPage {
+  artifacts: ArtifactView[];
   nextCursor?: string;
 }
 
-export interface CreateWorkflowArtifactRequest {
-  runId?: string;
-  sessionId?: string;
-  kind: WorkflowArtifactKind;
+export interface CreateArtifactRequest {
+  sessionId: string;
+  kind: ArtifactKind;
   name: string;
   mimeType: string;
-  encoding: WorkflowArtifactEncoding;
+  encoding: ArtifactEncoding;
   data: string;
-  metadata?: Record<string, WorkflowArtifactMetadataValue>;
+  metadata?: Record<string, ArtifactMetadataValue>;
 }
 
 /** Body of POST /api/sessions/:id/artifacts/screenshots. The session comes from the route and the
@@ -9125,206 +9295,11 @@ export interface AttachSessionScreenshotRequest {
   mimeType: string;
   /** Base64 of the exact file bytes. */
   data: string;
-  metadata?: Record<string, WorkflowArtifactMetadataValue>;
+  metadata?: Record<string, ArtifactMetadataValue>;
 }
 
 /** Body of POST /api/sessions/:id/artifacts/videos; the route fixes kind and encoding. */
 export type AttachSessionVideoRequest = AttachSessionScreenshotRequest;
-
-/* -------------------------- Durable workflows --------------------------- */
-
-export type WorkflowNodeKind = "agent" | "human_gate" | "policy_gate";
-export type WorkflowEdgeCondition = "success" | "failure" | "accepted" | "changes_requested" | "always";
-export type WorkflowDefinitionSource = "custom" | "builtin";
-
-export interface WorkflowArtifactContract {
-  /** Stable graph-local handle used to wire a producer to one or more consumers. */
-  name: string;
-  kind: WorkflowArtifactKind;
-  required?: boolean;
-}
-
-export interface WorkflowRetryPolicy {
-  /** Includes the first attempt. A value of one disables retries. */
-  maxAttempts: number;
-  backoffMs: number;
-}
-
-export type WorkflowStopCondition =
-  | { kind: "verdict"; artifact: string; outcomes: Array<"accepted" | "changes_requested" | "rejected"> }
-  | { kind: "attempt_limit"; maxAttempts: number };
-
-export interface WorkflowNodeDefinition {
-  nodeId: string;
-  kind: WorkflowNodeKind;
-  role: string;
-  /** Required only for agent nodes. This is resolved against the run's runner at dispatch time. */
-  agentId?: string;
-  /** Required only for policy gates. Built-in policy ids remain valid inputs. */
-  policyId?: string;
-  prompt?: string;
-  inputs: WorkflowArtifactContract[];
-  outputs: WorkflowArtifactContract[];
-  retry: WorkflowRetryPolicy;
-  timeoutMs: number;
-  stopCondition?: WorkflowStopCondition;
-}
-
-export interface WorkflowEdgeDefinition {
-  edgeId: string;
-  from: string;
-  to: string;
-  on: WorkflowEdgeCondition;
-}
-
-export interface WorkflowDefinitionSpec {
-  name: string;
-  description?: string;
-  /** Bounds cyclic review loops even when every individual node keeps succeeding. */
-  maxTransitions: number;
-  nodes: WorkflowNodeDefinition[];
-  edges: WorkflowEdgeDefinition[];
-}
-
-export interface WorkflowDefinition extends WorkflowDefinitionSpec {
-  workflowId: string;
-  version: number;
-  source: WorkflowDefinitionSource;
-  createdBy: GovernanceActor;
-  createdAt: number;
-}
-
-export * from "./workflow-event-retention.js";
-export type WorkflowInstanceStatus = "queued" | "running" | "waiting_gate" | "succeeded" | "failed" | "stopped";
-export type WorkflowNodeStatus = "pending" | "ready" | "running" | "waiting_gate" | "succeeded" | "failed" | "skipped" | "stopped";
-export type WorkflowAttemptStatus = "dispatching" | "running" | "awaiting_output" | "succeeded" | "failed" | "timed_out" | "cancelled";
-export type WorkflowNodeOutcome = "success" | "failure" | "accepted" | "changes_requested" | "rejected";
-
-export interface WorkflowNodeState {
-  nodeId: string;
-  status: WorkflowNodeStatus;
-  attemptCount: number;
-  sessionId?: string;
-  startedAt?: number;
-  completedAt?: number;
-  error?: string;
-  readyAt?: number;
-  outcome?: WorkflowNodeOutcome;
-}
-
-export interface WorkflowInstanceView {
-  /** Event history removed by the separate opt-in completion-age retention policy. */
-  eventHistoryPruned?: import("./workflow-event-retention.js").WorkflowEventHistoryPruned;
-  instanceId: string;
-  workflowId: string;
-  workflowVersion: number;
-  runId: string;
-  status: WorkflowInstanceStatus;
-  transitionCount: number;
-  nodeStates: WorkflowNodeState[];
-  createdBy: GovernanceActor;
-  createdAt: number;
-  updatedAt: number;
-  completedAt?: number;
-}
-
-export interface WorkflowAttemptView {
-  attemptId: string;
-  instanceId: string;
-  nodeId: string;
-  attempt: number;
-  status: WorkflowAttemptStatus;
-  dispatchKey: string;
-  sessionId?: string;
-  startedAt: number;
-  deadlineAt: number;
-  completedAt?: number;
-  error?: string;
-}
-
-export type WorkflowEventKind =
-  | "instance_created"
-  | "instance_status_changed"
-  | "node_status_changed"
-  | "attempt_started"
-  | "attempt_status_changed"
-  | "attempt_finished"
-  | "gate_resolved";
-
-export interface WorkflowEventView {
-  eventId: number;
-  instanceId: string;
-  seq: number;
-  kind: WorkflowEventKind;
-  nodeId?: string;
-  attemptId?: string;
-  actor: GovernanceActor;
-  detail?: Record<string, WorkflowArtifactMetadataValue>;
-  createdAt: number;
-}
-
-export interface WorkflowInstanceDetail extends WorkflowInstanceView {
-  definition: WorkflowDefinition;
-  attempts: WorkflowAttemptView[];
-  events: WorkflowEventView[];
-  attemptsTruncated?: boolean;
-  eventsTruncated?: boolean;
-}
-
-export interface CreateWorkflowDefinitionRequest extends WorkflowDefinitionSpec {}
-
-/** Creates the next immutable version of an existing custom workflow id. */
-export interface CreateWorkflowDefinitionVersionRequest extends WorkflowDefinitionSpec {}
-
-export interface CreateWorkflowInstanceRequest {
-  workflowId: string;
-  /** Omit to instantiate the latest immutable version. */
-  workflowVersion?: number;
-  runId: string;
-}
-
-/** Launch a run whose worker sessions remain idle until their graph nodes are dispatched. */
-export interface CreateWorkflowRunRequest {
-  runnerId: string;
-  workspaceId: string;
-  /** Exact durable Project assignment. Omit both fields for legacy exact-Location inference. */
-  projectId?: string | null;
-  projectLocationId?: string | null;
-  workflowId: string;
-  /** Omit to bind the latest immutable workflow version. */
-  workflowVersion?: number;
-  task: string;
-  title?: string;
-  useWorktree?: boolean;
-  config?: SessionConfig;
-  costBudgetUsd?: number;
-  maxToolCalls?: number;
-  /** Graph agent id to concrete runner agent id. Omitted entries use the graph id verbatim. */
-  agentBindings?: Record<string, string>;
-  /** Optional manager agent started with the workflow instance id; workers receive no initial prompt. */
-  orchestratorAgentId?: string;
-  /** Protocol v338: the account a role uses instead of the Machine's policy, by graph agent id, as in
-   * `agentBindings`. A person names an account id; an agent names an opaque reference. */
-  providerAccountBindings?: Record<string, string>;
-  /** Protocol v338: the same for `orchestratorAgentId`. */
-  orchestratorProviderAccountId?: string;
-}
-
-export interface CreateWorkflowRunResult {
-  run: RunView;
-  sessions: SessionView[];
-  instance: WorkflowInstanceDetail;
-}
-
-export interface DispatchWorkflowNodeRequest {
-  /** Caller-generated retry key. Repeating it returns the original attempt and never re-sends. */
-  dispatchKey: string;
-}
-
-export interface DispatchWorkflowNodeResult {
-  attempt: WorkflowAttemptView;
-  idempotent: boolean;
-}
 
 /* ========================================================================== */
 /* Durable automations                                                        */
@@ -9347,11 +9322,11 @@ export interface SavedHarnessInstallation {
   installationId: string;
 }
 
-/** Keys are `agent`, `role:<graph agent id>`, or `orchestrator`. */
+/** A create-session automation pins its installation under the `agent` key. */
 export type AutomationInstallationBindings = Record<string, SavedHarnessInstallation>;
 
 /** Explicit runner-local mappings only. Display-name/path matching is never used to infer that two
- * targets are equivalent. `agentId` applies to create-session; bindings apply to workflow-run. */
+ * targets are equivalent. */
 export interface AutomationRunnerTarget {
   runnerId: string;
   workspaceId: string;
@@ -9359,8 +9334,6 @@ export interface AutomationRunnerTarget {
   projectId?: string | null;
   projectLocationId?: string | null;
   agentId?: string;
-  agentBindings?: Record<string, string>;
-  orchestratorAgentId?: string;
   installationBindings?: AutomationInstallationBindings;
 }
 
@@ -9368,7 +9341,7 @@ export interface AutomationRunnerTarget {
  * advances it; `parallel` is available only for actions that create an independent target. */
 export type AutomationConcurrencyPolicy = "wait" | "skip" | "parallel";
 
-/** Every unattended execution has finite incremental ceilings. Independent create/workflow actions
+/** Every unattended execution has finite incremental ceilings. Independent create-session actions
  * use these values; a prompt action keeps the strictest existing, request, or incremental ceiling. */
 export interface AutomationLimits {
   maxCostUsd: number;
@@ -9399,8 +9372,13 @@ export type AutomationSessionRequest = Pick<CreateSessionRequest,
 
 export type AutomationAction =
   | { kind: "create_session"; request: AutomationSessionRequest; installationBindings?: AutomationInstallationBindings }
-  | { kind: "prompt_session"; sessionId: string; request: Omit<PromptRequest, "images"> }
-  | { kind: "workflow_run"; request: CreateWorkflowRunRequest; installationBindings?: AutomationInstallationBindings };
+  | { kind: "prompt_session"; sessionId: string; request: Omit<PromptRequest, "images"> };
+
+/** Historical schedules whose action was removed are permanently paused. */
+export type RetiredAutomationAction = { kind: "retired"; reason: "workflow_removed" };
+
+export const RETIRED_WORKFLOW_AUTOMATION_REASON =
+  "This automation is paused because workflow runs were removed. To replace it with a campaign automation, create an automation with the Orchestrator session role.";
 
 export interface AutomationSpec {
   name: string;
@@ -9420,7 +9398,8 @@ export interface AutomationSpec {
 export interface CreateAutomationRequest extends AutomationSpec {}
 export interface UpdateAutomationRequest extends AutomationSpec {}
 
-export interface AutomationSchedule extends AutomationSpec {
+export interface AutomationSchedule extends Omit<AutomationSpec, "action"> {
+  action: AutomationAction | RetiredAutomationAction;
   automationId: string;
   /** Monotonic version incremented for every edit. */
   revision: number;
@@ -9532,15 +9511,24 @@ export type OutboundEventKind =
   | "cost.checkpoint"
   | "cost.budget_exhausted";
 
+/** The content-minimized Assistant transport and receiver share this lifecycle contract. */
+export const ASSISTANT_WORK_EVENT_KINDS: readonly OutboundEventKind[] = [
+  "session.created", "session.input_required", "session.idle", "session.completed",
+  "session.failed", "session.stopped",
+];
+
 export type OutboundEventSubscriptionScope =
   | { kind: "project"; projectId: string }
-  | { kind: "automation"; automationId: string };
+  | { kind: "automation"; automationId: string }
+  | { kind: "assistant"; connectionId: string };
 
 export type OutboundEventSubscriptionState = "active" | "paused";
 
 export interface OutboundEventSubscriptionView {
   subscriptionId: string;
   callbackUrl: string;
+  /** Owner-visible exact-address policy; never included in event envelopes or journals. */
+  privateAddresses?: string[];
   scope: OutboundEventSubscriptionScope;
   eventKinds: OutboundEventKind[];
   includeSessionName: boolean;
@@ -9594,6 +9582,7 @@ export interface OutboundEventDeliveryView {
 
 export interface OutboundEventEnvelope {
   version: "v1";
+  assistant?: { controlPlaneId: string; connectionId: string; work: { workId: string; revision: number; attentionRevision: number }[] };
   eventId: string;
   kind: OutboundEventKind;
   occurredAt: number;
@@ -9683,7 +9672,7 @@ export interface AutomationExecution {
   /** Schedule revision and complete secret-free spec captured transactionally at claim time. */
   automationRevision: number;
   specSnapshot?: AutomationSpec;
-  actionKind: AutomationAction["kind"];
+  actionKind: AutomationSchedule["action"]["kind"];
   status: AutomationExecutionStatus;
   governancePause?: AutomationGovernancePause;
   /** Legacy rows retain the original at-most-once boundary; v53 rows use the durable command
@@ -9692,8 +9681,6 @@ export interface AutomationExecution {
   actor: GovernanceActor;
   runnerId?: string;
   sessionId?: string;
-  runId?: string;
-  workflowInstanceId?: string;
   error?: string;
   createdAt: number;
   startedAt?: number;
@@ -9726,19 +9713,8 @@ export interface AutomationAuditEvent {
   executionId?: string;
   kind: AutomationAuditEventKind;
   actor: GovernanceActor;
-  detail?: Record<string, WorkflowArtifactMetadataValue>;
+  detail?: Record<string, ArtifactMetadataValue>;
   createdAt: number;
-}
-
-export interface CompleteWorkflowAttemptRequest {
-  outcome: WorkflowNodeOutcome;
-  /** Exact output-contract name to immutable workflow-artifact id. */
-  outputs?: Record<string, string>;
-  error?: string;
-}
-
-export interface ResolveWorkflowGateRequest {
-  outcome: "success" | "failure";
 }
 
 /* ========================================================================== */
@@ -9988,11 +9964,22 @@ export type GithubIssueClosureMessage = {
   requestId: string;
   sessionId: string;
   location?: GithubIssueClosureLocation;
+  /** v412 (#4894): human-owned closure for a standalone Normal session (never an Orchestrator). */
+  standalone?: true;
 } & (
   | { operation: "inspect"; issue: number; scopeRevision?: number; deliveryPullRequests?: Array<{ number: number; headSha: string }>;
+      campaignPullRequests?: number[] | null;
       /** v278 (#4060): also read the issue's epic members into the inspection and its digest. */
-      epicMembers?: true }
-  | { operation: "execute"; occurrenceId: string; snapshot: GithubIssueClosureSnapshot }
+      epicMembers?: true;
+      /** v412 (#4894): verified Project Location repository for a standalone session. */
+      expectedRepository?: string }
+  | { operation: "execute"; occurrenceId: string; snapshot: GithubIssueClosureSnapshot;
+      /** v360: fresh server-derived campaign context. Null relates every open PR. */
+      campaignPullRequests?: number[] | null;
+      /** v360: root execution also stops at the forge fence for a final control-plane recheck. */
+      prepare?: true;
+      /** v412 (#4894): verified Project Location repository for a standalone session. */
+      expectedRepository?: string }
   | { operation: "reconcile"; occurrenceId: string; snapshot: GithubIssueClosureSnapshot; consumedAt: number }
   /** v323 (#4119): only with `location`. A Location's runner holds no copy of the campaign's scope,
    * so its `execute` stops at the mutation fence and answers `prepared`. The control plane rechecks
@@ -10100,6 +10087,31 @@ export interface AgentControlCredentialMessage {
   type: "agent_control_credential";
   sessionId: string;
   tokenHash: string;
+}
+
+/** v384 (#4663): the runner minted a fresh thread credential for an Assistant thread's session and
+ * holds it in memory only. Only its SHA-256 crosses the wire; the control plane binds it to the
+ * thread's Assistant connection with a short expiry, replacing any earlier credential at once. */
+export interface AssistantCredentialMessage {
+  type: "assistant_credential";
+  sessionId: string;
+  tokenHash: string;
+}
+
+/** Answer to `assistant_credential`. `expiresAt` is set when accepted. */
+export interface AssistantCredentialRegisteredMessage {
+  type: "assistant_credential_registered";
+  sessionId: string;
+  tokenHash: string;
+  accepted: boolean;
+  expiresAt?: number;
+  error?: string;
+}
+
+/** The thread was archived or its connection revoked: forget the credential and stop the proxy. */
+export interface AssistantCredentialRevokedMessage {
+  type: "assistant_credential_revoked";
+  sessionId: string;
 }
 
 /** Secret-free registration acknowledgement used for operational diagnosis and future fencing. */
@@ -10268,6 +10280,8 @@ export interface ProviderLoginResultMessage {
   ok: boolean;
   login?: ProviderLoginView;
   error?: string;
+  /** v362: optional path-free start failure observation. Older peers omit/ignore it. */
+  directoryDiagnostic?: ManagedProfileDirectoryDiagnostic;
 }
 
 export interface RemoveProviderAccountResultMessage {
@@ -10621,6 +10635,7 @@ export interface RunnerProcessingAckMessage {
 
 export type RunnerToControlPlane =
   | RunnerProcessingBarrierMessage
+  | AssistantCredentialMessage
   | { type: "media_review_stop_acknowledged"; receipt: import("./media-active-stop.js").MediaActiveStopAcknowledgement }
   | { type: "media_review_never_dispatched"; receipt: import("./media-dispatch-fence.js").MediaNeverDispatchedFence;
       /** Outside the fence digest. `host_busy` alone lets the owner requeue a fresh identity. */
@@ -10643,6 +10658,7 @@ export type RunnerToControlPlane =
   | GithubMergePreflightResultMessage
   | GitLabMergeClosuresResultMessage
   | import("./forge-decision-action.js").ForgeDecisionActionResultMessage
+  | import("./campaign-command.js").CampaignCommandResultMessage
   | import("./merge-closure-watch.js").MergeClosureWatchResultMessage
   | WorkflowActionReconciliationResultMessage
   | GithubIssueClosureResultMessage
@@ -10673,6 +10689,8 @@ export type RunnerToControlPlane =
   | AgentsUpdatedMessage
   | ProviderLoginsUpdatedMessage
   | ProviderLoginResultMessage
+  | import("./antigravity-setup.js").AntigravitySetupUpdatedMessage
+  | import("./antigravity-setup.js").AntigravitySetupResultMessage
   | RemoveProviderAccountResultMessage
   | import("./workspace-removal.js").RemoveWorkspaceResultMessage
   | AdoptProviderProfileResultMessage
@@ -10705,8 +10723,10 @@ export type RunnerToControlPlane =
   | SessionWorktreeResultMessage
   | WorkspaceWorktreeSetupResultMessage
   | LogoutAgentResultMessage
+  | AssistantHarnessReadinessResult
   | SwitchSessionProviderAccountResultMessage
   | import("./location-switch.js").SessionLocationSwitchResultMessage
+  | import("./location-switch.js").RegisteredLocationSwitchLookupMessage
   | SessionRoleResultMessage
   | InspectProviderAuthenticationResultMessage
   | SelectProviderAuthenticationAccountResultMessage
@@ -10738,6 +10758,8 @@ export interface RegisteredMessage {
   heartbeatIntervalMs: number;
   /** The control-plane protocol version. Absent means a pre-negotiation control plane. */
   protocolVersion?: number;
+  /** v366: control-plane-known root Orchestrators on this runner, never provider-asserted roles. */
+  rootOrchestratorSessionIds?: string[];
   /** Present once an administrator has made the control plane authoritative for this Machine. */
   runnerCapacity?: RunnerCapacityConfiguration;
   /** Present once the Machine has a persisted automatic account-switch preference. */
@@ -10782,6 +10804,8 @@ export interface SessionLaunchSpec {
     operatorValidation?: import("./paced-video-review.js").OperatorVideoValidationPurpose };
   /** Server-owned accounting lifecycle; never part of user session configuration. */
   campaignBudgetDispatch?: import("./campaign-budget.js").CampaignBudgetDispatch;
+  /** Server-owned v417 launch marker for a native Google Antigravity Full Control worker. */
+  antigravityFullControlChild?: true;
   artifactUploads?: ArtifactUploadPreference;
   projectMemory?: SessionProjectMemory;
   /** Protocol v334 (#4353): why the control plane chose `providerAccountId`. Never names an account. */
@@ -10820,6 +10844,8 @@ export interface SessionLaunchSpec {
   /** v226: present only on a control-plane-created review session (#3368). The runner launches it
    * read-only, outside every sandbox, against its own checkout of the exact pushed head. */
   review?: import("./review-session.js").ReviewLaunchPolicy;
+  /** v383: present only on an `assistant`-role session, sent on every start and restart (#4663). */
+  assistant?: import("./assistant-threads.js").AssistantLaunchPolicy;
   /** ACP-only, additive in protocol v38. Contains references, never resolved secret values. */
   acpSessionContext?: AcpSessionContextConfig;
 }
@@ -10832,7 +10858,27 @@ export interface StartSessionMessage {
   initialImages?: PromptImageInput[];
 }
 
+export const OWNER_CONFIRMATION_NOTICE_PREFIX = "[Wollipog Owner Confirmation]";
+
+/** Display metadata for a prompt authored by Wollipog, never input to the provider. */
+export type WollipogPromptOrigin =
+  | {
+      kind: "owner_confirmation";
+      confirmationId: string;
+      outcome: "approved" | "denied" | "expired" | "refused";
+      title: string;
+      target: { kind: string; id: string; label: string };
+      receiptStatus?: NonNullable<import("./assistant-threads.js").AssistantOwnerConfirmation["outcome"]>["receiptStatus"];
+      resolvedAt?: number;
+    }
+  | { kind: "background_result" | "delegation_notice" | "scheduled_wake" | "system_notice" };
+
 export interface PromptSessionMessage {
+  /** Set only by the control plane for server-authored prompts. */
+  promptOrigin?: WollipogPromptOrigin;
+  /** v360: server-created approved root issue-closure notification. This marks only its durable
+   * receipt as eligible for safe queue promotion; public prompt APIs never accept this field. */
+  issueClosureResume?: true;
   artifactUploads?: ArtifactUploadPreference;
   projectMemory?: SessionProjectMemory;
   type: "prompt_session";
@@ -11310,7 +11356,15 @@ export type SessionWorktreeRequestMessage =
   | { type: "session_worktree"; requestId: string; sessionId: string; operation: "retry_setup"; path: string }
   | { type: "session_worktree"; requestId: string; sessionId: string; operation: "discard"; path: string;
       /** Protocol v193: require proof the exact checkout head was delivered before removal. */
-      requireDelivered?: boolean }
+      requireDelivered?: boolean;
+      /** v370: server-derived consumed merge records of this same campaign child. Never agent input. */
+      campaignDeliveredPullRequests?: Array<{ repository: string; number: number; headSha: string }> }
+  /** Sent only by the authenticated-person Campaign Status routes. No agent operation maps here. */
+  | { type: "session_worktree"; requestId: string; sessionId: string; operation: "inspect_retirement"; path: string }
+  /** Control-plane-only reconciliation of a fully archived, verified child's refused generation. */
+  | { type: "session_worktree"; requestId: string; sessionId: string; operation: "reconcile_removal"; path: string; worktreeId: string }
+  | { type: "session_worktree"; requestId: string; sessionId: string; operation: "confirm_retirement";
+      state: CampaignWorktreeRetirementState; confirmedBy: { userId: string; at: number } }
   | { type: "session_worktree"; requestId: string; sessionId: string; operation: "generate_setup" }
   | { type: "session_worktree"; requestId: string; sessionId: string; operation: "delete_refs";
       /** One of the session's recorded worktrees; the selected one when absent. Never a Git path. */
@@ -11388,6 +11442,8 @@ export type SessionWorktreeCreateOperationView =
     id: string;
     status: "failed";
     error: string;
+    /** A dispatched request whose result the control plane could not confirm. */
+    outcome?: "unknown";
     phase?: SessionWorktreeProgressPhase;
     setupStep?: SessionWorktreeSetupStepRef;
   };
@@ -11448,7 +11504,8 @@ export interface SessionWorktreeResultMessage {
   requestId: string;
   /** Protocol v113+: exact request coordinates echoed for cross-operation correlation. */
   sessionId?: string;
-  operation?: "create" | "attach" | "select" | "discard" | "retry_setup" | "generate_setup" | "delete_refs";
+  operation?: "create" | "attach" | "select" | "discard" | "retry_setup" | "generate_setup" | "delete_refs" | "inspect_retirement" | "confirm_retirement" | "reconcile_removal";
+  retirementState?: CampaignWorktreeRetirementState;
   ok: boolean;
   error?: string;
   worktree?: SessionWorktreeView;
@@ -11490,6 +11547,52 @@ export interface RefreshSubscriptionUsageMessage {
   requestId: string;
   /** Opaque account coordinate; omission refreshes every source for legacy clients. */
   providerAccountId?: string;
+  /** Protocol v413: opaque source coordinate for providers without multi-account providerAccountId. */
+  sourceId?: string;
+  /** Protocol v418: probe only stale or reset-elapsed sources and respect per-source automatic backoff. */
+  staleOnly?: boolean;
+  /** Protocol v418: soft freshness ceiling in milliseconds for staleOnly refreshes. */
+  maxAgeMs?: number;
+}
+
+/** Soft freshness window for automatic stale-while-revalidate subscription usage refreshes. */
+export const SUBSCRIPTION_USAGE_AUTO_REFRESH_MAX_AGE_MS = 5 * 60_000;
+
+/** True when any recorded usage window's reset time has already elapsed. */
+export function subscriptionUsageBucketResetElapsed(
+  buckets: readonly Pick<SubscriptionUsageBucket, "resetsAt">[],
+  now: number,
+): boolean {
+  return buckets.some((bucket) => bucket.resetsAt !== undefined && bucket.resetsAt <= now);
+}
+
+/** True when an online, probeable subscription usage source is past its soft freshness window
+ * or has a usage bucket whose reset time has already elapsed. */
+export function subscriptionUsageSourceNeedsRefresh(
+  source: Pick<
+    SubscriptionUsageSourceView,
+    "runnerStatus" | "state" | "freshness" | "fetchedAt" | "buckets" | "refreshable" | "autoRefreshable" | "provider" | "providerAccountId"
+  >,
+  now: number,
+  maxAgeMs = SUBSCRIPTION_USAGE_AUTO_REFRESH_MAX_AGE_MS,
+  options?: { targeted?: boolean },
+): boolean {
+  if (source.runnerStatus !== "online") return false;
+  if (source.state === "unauthenticated" || source.state === "unsupported" || source.state === "not_applicable") {
+    return false;
+  }
+  const canRefresh = options?.targeted
+    ? (source.refreshable ?? (source.provider === "codex" && Boolean(source.providerAccountId)))
+    : (source.refreshable === true ||
+      source.autoRefreshable === true ||
+      (source.refreshable === undefined && source.provider === "codex"));
+  if (!canRefresh) return false;
+  if (source.state !== "available" || source.buckets.length === 0) {
+    return source.freshness === "stale" || now - source.fetchedAt >= maxAgeMs;
+  }
+  return source.freshness === "stale" ||
+    now - source.fetchedAt >= maxAgeMs ||
+    subscriptionUsageBucketResetElapsed(source.buckets, now);
 }
 
 export interface SessionNamingPromptMessage {
@@ -11571,11 +11674,32 @@ export interface LogoutAgentResultMessage {
   error?: string;
 }
 
+export interface AssistantHarnessReadinessRequest {
+  type: "assistant_harness_readiness";
+  requestId: string;
+  threadId: string;
+  sourceSessionId: string;
+  targetSessionId: string;
+  providerAccountId: string;
+}
+
+export interface AssistantHarnessReadinessResult {
+  type: "assistant_harness_readiness_result";
+  requestId: string;
+  ok: boolean;
+}
+
 export interface SwitchSessionProviderAccountMessage {
   type: "switch_session_provider_account";
   requestId: string;
   sessionId: string;
   providerAccountId: string;
+  /** Thread-account handoff. Gate on assistantThreadProviderAccount before sending. */
+  assistantThread?: {
+    threadId: string;
+    expectedProviderAccountId: string | null;
+    freshConversation: boolean;
+  };
 }
 
 export interface SwitchSessionProviderAccountResultMessage {
@@ -11634,6 +11758,9 @@ export interface StartProviderLoginMessage {
   provider?: "claude" | "codex";
   label?: string;
   accountId?: string;
+  /** With a pending profile grant, record the new account under this `login-<8 hex>` id.
+   * Never sent with the existing-account repair target `accountId`. */
+  newAccountId?: string;
   /** Exact Machine choices from the control plane. Missing chosen targets fail closed on runner. */
   installationSelections?: Array<{ context: AgentContext; installationId: string }>;
   /** Protocol v225 (#3239): the pending grant the control plane recorded for a new account. The
@@ -11963,13 +12090,17 @@ export type GitAction =
   /** Destructively restore one tracked file to HEAD (including index state). Untracked files are
    * deliberately rejected because their content is not rendered or covered by the diff hash. */
   | { kind: "discard_file"; filePath: string; diffHash: string }
-  /** Same-runner pod reconciliation. The runner resolves the source path from its own session
-   * metadata; callers never supply an arbitrary filesystem path. */
-  | { kind: "pod_reconcile"; sourceSessionId: string; message: string }
   /** Read-only import/reconciliation of review threads for the PR associated with HEAD. */
   | { kind: "github_review_sync" }
   /** Provider-selected read-only import for the change request associated with HEAD. */
-  | { kind: "forge_review_sync" };
+  | { kind: "forge_review_sync" }
+  /** v382 (#604): read the merge facts of the pull request for HEAD. Sent only by the control
+   * plane's merge-readiness route; the `/git` route never accepts it. */
+  | { kind: "merge_readiness" }
+  /** v382 (#604): enqueue (merge-queue base) or directly merge the pull request for HEAD, pinned to
+   * the head and mode the person confirmed, then read it back. Never deletes a branch. Sent only by
+   * the control plane's Owner/Admin merge route; the `/git` route never accepts it. */
+  | { kind: "merge_pull_request"; pullRequestUrl: string; headSha: string; mode: PullRequestMergeMode };
 
 export interface GitActionRequestMessage {
   type: "git_action";
@@ -12512,6 +12643,10 @@ export interface GitPrSummary {
   baseRef?: string;
   headRef?: string;
   mergeability?: string;
+  /** v381 (#604): merge-queue state of an open GitHub pull request, read through the runner's `gh`
+   * login. Absent means unknown (older runner, GitLab, not open, or a failed read). Map it with
+   * `mergeQueueStatus`. */
+  mergeQueue?: ForgeMergeQueueFacts;
 }
 
 /** Check rollup for that PR (CheckRuns + commit StatusContexts combined). */
@@ -12740,16 +12875,11 @@ export interface GitActionData {
   pr?: GitPrInfo;
   githubReview?: GitHubReviewSyncInfo;
   forgeReview?: ForgeReviewSyncInfo;
-  podReconciliation?: {
-    status: "applied" | "already_applied" | "conflicted";
-    sourceHead: string;
-    targetHead: string;
-    mergeBase: string;
-    resultHead?: string;
-    conflictPaths?: string[];
-  };
   reviewFindings?: ReviewFindingsResponse;
   reviewReconciliation?: GitHubReviewReconciliation;
+  /** v382 (#604). */
+  mergeReadiness?: GitMergeReadinessInfo;
+  mergeResult?: GitMergeResultInfo;
 }
 
 /** Machine-readable failure classes handled across the runner/control-plane/UI boundary. */
@@ -12769,6 +12899,8 @@ export interface GitActionResultMessage {
 
 export type ControlPlaneToRunner =
   | RunnerProcessingAckMessage
+  | AssistantCredentialRegisteredMessage
+  | AssistantCredentialRevokedMessage
   | { type: "media_review_stop"; request: import("./media-active-stop.js").MediaActiveStopRequest }
   | { type: "media_review_dispatch"; dispatch: import("./paced-video-review-windows.js").MediaReviewDispatch }
   | { type: "media_review_readback"; identity: import("./media-active-stop.js").MediaActiveStopIdentity }
@@ -12790,6 +12922,7 @@ export type ControlPlaneToRunner =
   | GithubMergePreflightMessage
   | GitLabMergeClosuresMessage
   | import("./forge-decision-action.js").ForgeDecisionActionMessage
+  | import("./campaign-command.js").RunCampaignCommandMessage
   | import("./merge-closure-watch.js").MergeClosureWatchMessage
   | ReconcileWorkflowActionMessage
   | GithubIssueClosureMessage
@@ -12831,8 +12964,10 @@ export type ControlPlaneToRunner =
   | DeleteSessionNamingCustomModelKeyMessage
   | TestSessionNamingCustomModelMessage
   | LogoutAgentMessage
+  | AssistantHarnessReadinessRequest
   | SwitchSessionProviderAccountMessage
   | import("./location-switch.js").SessionLocationSwitchMessage
+  | import("./location-switch.js").RegisteredLocationSwitchLookupResultMessage
   | PrepareSessionRoleMessage
   | CommitSessionRoleMessage
   | InspectProviderAuthenticationMessage
@@ -12840,6 +12975,7 @@ export type ControlPlaneToRunner =
   | StartProviderLoginMessage
   | SubmitProviderLoginCodeMessage
   | CancelProviderLoginMessage
+  | import("./antigravity-setup.js").AntigravitySetupCommandMessage
   | RemoveProviderAccountMessage
   | import("./workspace-removal.js").RemoveWorkspaceMessage
   | AdoptProviderProfileMessage
@@ -12886,7 +13022,8 @@ export interface UiSnapshotMessage {
   sessionsComplete?: boolean;
   /** Additive UI-channel capabilities. Absent on older control planes. */
   capabilities?: {
-    sessionSubscriptions?: boolean;
+    /** Session-only subscription frames. Mixed-version dashboards use legacy fan-out. */
+    sessionSubscriptionsV2?: boolean;
     boundedDelivery?: boolean;
     paginatedSessionHistory?: boolean;
     /** Bounded initial page at the current semantic turn's start, with explicit unread range. */
@@ -12909,6 +13046,12 @@ export interface UiSnapshotMessage {
     unarchiveAndRestart?: boolean;
     /** Per-user durable session reminders and scoped live reminder events are available. */
     sessionReminders?: boolean;
+    /** The current owner can read their delegated Assistant decision history. */
+    assistantDecisionHistory?: true;
+    /** The owner can grant typed GitHub Actions rerun decisions on this control plane. */
+    assistantCiRerunDecisions?: true;
+    assistantReleaseDecisions?: true;
+    assistantThreadHarnessChange?: true;
     /** Session reminders support the explicit no-timer Someday schedule kind. */
     indefiniteSessionReminders?: boolean;
     /** Per-user worktree setup notices and runner-owned generation are available. */
@@ -12928,9 +13071,6 @@ export interface UiSnapshotMessage {
   reminders?: SessionReminderView[];
   /** Project ids whose one-time setup notice this user dismissed. */
   worktreeSetupNoticeDismissals?: string[];
-  runs: RunView[];
-  /** Optional only for compatibility with pre-pod control planes. */
-  pods?: PodView[];
 }
 
 export interface UiSessionSnapshotPageMessage {
@@ -12962,6 +13102,16 @@ export interface UiBoxRemovedMessage {
 export interface UiSessionUpsertMessage {
   type: "session_upsert";
   session: SessionView;
+  /** Reuse backgroundJobs, backgroundJobsTruncated and backgroundDeliveries from the last
+   * inventory-bearing upsert for this session on this socket. Snapshots and HTTP reads are independent. */
+  reuseBackgroundInventory?: true;
+}
+
+/** v383 (#4663): an Assistant thread changed. Delivered only to the thread's owner. */
+export interface UiAssistantThreadUpsertMessage {
+  type: "assistant_thread_upsert";
+  userId: string;
+  thread: import("./assistant-threads.js").AssistantThread;
 }
 
 export interface UiSessionRemovedMessage {
@@ -13040,31 +13190,6 @@ export interface UiShellRegistryReconciledMessage {
   sessionIds: string[];
 }
 
-export interface UiRunUpsertMessage {
-  type: "run_upsert";
-  run: RunView;
-}
-
-export interface UiRunRemovedMessage {
-  type: "run_removed";
-  runId: string;
-}
-
-export interface UiPodUpsertMessage {
-  type: "pod_upsert";
-  pod: PodView;
-}
-
-export interface UiPodRemovedMessage {
-  type: "pod_removed";
-  podId: string;
-}
-
-export interface UiPodContextEntryMessage {
-  type: "pod_context_entry";
-  entry: PodContextEntry;
-}
-
 /** Confirms that the server has atomically replaced this socket's high-volume stream selection.
  * The browser performs a cursor fetch after this ordered acknowledgement, closing the race between
  * navigation over the WebSocket and history hydration over a separate HTTP connection. */
@@ -13073,7 +13198,6 @@ export interface UiSessionSubscriptionsAppliedMessage {
   revision: number;
   /** Exact authorized selection accepted by the control plane. */
   sessionIds: string[];
-  podIds: string[];
 }
 
 /** The organization's member directory changed without changing this viewer's access (#2606): a
@@ -13103,18 +13227,13 @@ export type ControlPlaneToUi =
   | UiShellOutputMessage
   | UiShellExitMessage
   | UiShellRegistryReconciledMessage
-  | UiRunUpsertMessage
-  | UiRunRemovedMessage
-  | UiPodUpsertMessage
-  | UiPodRemovedMessage
-  | UiPodContextEntryMessage
   | UiSessionSubscriptionsAppliedMessage
-  | UiIdentityDirectoryChangedMessage;
+  | UiIdentityDirectoryChangedMessage
+  | UiAssistantThreadUpsertMessage;
 
-/** One dashboard view can display one pod (at most 12 members today) or a larger parallel run.
+/** One dashboard view can display a parallel run.
  * Leave headroom for future run sizes without admitting multi-thousand-query subscription frames. */
 export const MAX_UI_SESSION_SUBSCRIPTIONS = 256;
-export const MAX_UI_POD_SUBSCRIPTIONS = 1;
 /** Subscription replacements one admission key (a paired device, else the user) may send per
  * window. The window survives reconnects, and the control plane closes a socket that exceeds it with
  * 1013, so dashboards pace their replacements under it instead of discovering it by disconnect. */
@@ -13130,7 +13249,6 @@ export interface UiSessionSubscriptionsMessage {
   /** Monotonic per-WebSocket replacement id. Starts at 1. */
   revision: number;
   sessionIds: string[];
-  podIds: string[];
 }
 
 /** An authenticated dashboard confirms it received the durable continuation projection. This is
@@ -13165,7 +13283,7 @@ export interface CreateSessionRequest {
   useWorktree?: boolean;
   /** Preferred v60 selection. If supplied, it must belong to runnerId and agrees with useWorktree. */
   executionTargetId?: string;
-  /** Cloud-only source session and existing workflow artifacts to transfer/prove. */
+  /** Cloud-only source session and existing session artifacts to transfer/prove. */
   executionHandoff?: { sourceSessionId?: string; artifactIds?: string[] };
   config?: SessionConfig;
   /** Session role, independent of `config.permissionMode`. Omitted by older clients, which encode
@@ -13186,26 +13304,6 @@ export interface CreateSessionRequest {
   /** Protocol v220: the creating Orchestrator's campaign work item. The control plane opens the
    * child's ledger attempt on it before the launch is sent, or creates nothing (#3106). */
   campaignWorkItemId?: string;
-}
-
-export interface CreateRunRequest {
-  runnerId: string;
-  workspaceId: string;
-  /** Exact durable Project assignment. Omit both fields for legacy exact-Location inference. */
-  projectId?: string | null;
-  projectLocationId?: string | null;
-  agentIds: string[];
-  task: string;
-  title?: string;
-  useWorktree?: boolean;
-  config?: SessionConfig;
-  /** Run-wide accumulated-cost ceiling (USD); absent ⇒ unlimited. Applied to each member. */
-  costBudgetUsd?: number;
-  /** Run-wide tool-call limit; absent ⇒ unlimited. Applied to each member. */
-  maxToolCalls?: number;
-  /** Protocol v338: the account a member uses instead of the Machine's policy, by agent id. A person
-   * names an account id; an agent names an opaque reference. Omitted members follow the policy. */
-  providerAccountIds?: Record<string, string>;
 }
 
 export interface PromptRequest {
@@ -13596,10 +13694,6 @@ export interface SessionHistoryPreview {
   hasMore: boolean;
 }
 
-export interface RunsResponse {
-  runs: RunView[];
-}
-
 export interface SessionResponse {
   session: SessionView;
 }
@@ -13616,26 +13710,6 @@ export interface SideChatResponse {
  */
 export interface CreateSideChatRequest {
   replaceEnded?: boolean;
-}
-
-export interface RunResponse {
-  run: RunView;
-  sessions: SessionView[];
-}
-
-export interface PodsResponse {
-  pods: PodView[];
-}
-
-export interface PodResponse {
-  pod: PodView;
-  sessions: SessionView[];
-}
-
-export interface PodContextPage {
-  entries: PodContextEntry[];
-  /** Pass as `before` to load the next older page. */
-  beforeSeq?: number;
 }
 
 /* ========================================================================== */
@@ -13670,3 +13744,6 @@ export type { MediaDispatchFenceIdentity, MediaNeverDispatchedFence } from "./me
 export type { MediaActiveStopIdentity, MediaActiveStopRequest, MediaActiveStopAcknowledgement } from "./media-active-stop.js";
 export { mediaActiveStopIdentityBody, mediaActiveStopRequestBody, mediaActiveStopAcknowledgementBody } from "./media-active-stop.js";
 export { validMediaDispatchFenceIdentity, mediaDispatchFenceBody, validMediaNeverDispatchedFence } from "./media-dispatch-fence.js";
+
+export { compareManagedModelVersions, isManagedModelChoice, launchModelChoice, managedModelChoiceId, managedModelChoiceLabel, managedModelChoices,
+  managedModelFamilyLabel, resolveManagedModelChoice } from "./managed-model-choice.js";

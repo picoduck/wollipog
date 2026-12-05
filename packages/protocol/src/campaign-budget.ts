@@ -111,27 +111,35 @@ export interface ReleaseCampaignSlotRequest {
 }
 
 export function validCampaignBudgetAuthority(value: unknown): value is CampaignBudgetAuthority {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  return campaignBudgetAuthorityError(value) === null;
+}
+
+/** Field rejected by the authority validator. The caller can explain its source without
+ * reflecting untrusted values or maintaining a second copy of the validation rules. */
+export function campaignBudgetAuthorityError(value: unknown):
+  "schema" | "costUsd" | "toolCalls" | "concurrency" | "acceptedFollowUps" | "controlledReview" | "checkpointsUsd" | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return "schema";
   const b = value as CampaignBudgetAuthority;
   if (Object.keys(b).some((key) => !["version", "costUsd", "toolCalls", "concurrency", "acceptedFollowUps", "checkpointsUsd", "accounting", "unpriced", "controlledReview"].includes(key)) ||
-      b.version !== 1 || b.accounting !== "managed_workers_only" || b.unpriced !== "stop") return false;
-  if (b.costUsd !== undefined && (!Number.isFinite(b.costUsd) || b.costUsd <= 0)) return false;
+      b.version !== 1 || b.accounting !== "managed_workers_only" || b.unpriced !== "stop") return "schema";
+  if (b.costUsd !== undefined && (!Number.isFinite(b.costUsd) || b.costUsd <= 0)) return "costUsd";
   for (const key of ["toolCalls", "concurrency", "acceptedFollowUps"] as const) {
-    if (b[key] !== undefined && (!Number.isSafeInteger(b[key]) || b[key]! < (key === "acceptedFollowUps" ? 0 : 1))) return false;
+    if (b[key] !== undefined && (!Number.isSafeInteger(b[key]) || b[key]! < (key === "acceptedFollowUps" ? 0 : 1))) return key;
   }
-  if ([b.costUsd, b.toolCalls, b.concurrency, b.acceptedFollowUps].every((v) => v === undefined)) return false;
+  if ([b.costUsd, b.toolCalls, b.concurrency, b.acceptedFollowUps].every((v) => v === undefined)) return "schema";
   if (b.controlledReview!==undefined) {
     const p = b.controlledReview;
-    if(!p || typeof p!=="object" || Array.isArray(p)) return false;
+    if(!p || typeof p!=="object" || Array.isArray(p)) return "controlledReview";
     // Each review job reserves its own bounded cost and tool calls, so a campaign with no ceiling
     // still meters and charges controlled review.
     if (b.concurrency === undefined ||
         Object.keys(p).some((k) => !["profile","controllerSha256","executableSha256","cliVersion","accounting","account","agentId"].includes(k)) ||
         p.profile !== "native_opus_5_5_high_read_only" || p.cliVersion !== "2.1.296" || p.accounting !== "provider_list_estimate" ||
         p.account !== "runner_default_claude" || typeof p.agentId!=="string" || !/^[a-zA-Z0-9_-]{1,100}$/.test(p.agentId) ||
-        !/^[a-f0-9]{64}$/.test(p.controllerSha256) || !/^[a-f0-9]{64}$/.test(p.executableSha256)) return false;
+        !/^[a-f0-9]{64}$/.test(p.controllerSha256) || !/^[a-f0-9]{64}$/.test(p.executableSha256)) return "controlledReview";
   }
-  return b.checkpointsUsd === undefined || Boolean(b.costUsd !== undefined && Array.isArray(b.checkpointsUsd) &&
+  if (b.checkpointsUsd !== undefined && !(b.costUsd !== undefined && Array.isArray(b.checkpointsUsd) &&
     b.checkpointsUsd.length <= 100 && b.checkpointsUsd.every((v, i, all) =>
-      Number.isFinite(v) && v > 0 && v <= b.costUsd! && (i === 0 || v > all[i - 1]!)));
+      Number.isFinite(v) && v > 0 && v <= b.costUsd! && (i === 0 || v > all[i - 1]!)))) return "checkpointsUsd";
+  return null;
 }

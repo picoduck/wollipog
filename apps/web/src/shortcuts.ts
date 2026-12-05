@@ -1,17 +1,15 @@
-import type { ExperimentFlags, ExperimentId } from "./experiments.js";
 import { GLOBAL_VIEW_ITEMS, type GlobalViewName } from "./navigation.js";
 
 export type ShortcutId =
   | "search"
   | "navigate-inbox"
   | "navigate-projects"
-  | "navigate-runs"
-  | "navigate-pods"
   | "navigate-automations"
   | "navigate-usage"
   | "navigate-connections"
   | "navigate-archived"
   | "navigate-skills"
+  | "navigate-assistants"
   | "toggle-sessions-view"
   | "open-settings"
   | "focus-inbox-search"
@@ -29,9 +27,6 @@ export type ShortcutId =
   | "open-side-chat"
   | "toggle-terminal"
   | "toggle-side-panel"
-  | "submit-run"
-  | "relay-pod-note"
-  | "send-run-follow-up"
   | "shortcut-reference"
   | "inbox-next"
   | "inbox-previous"
@@ -80,9 +75,9 @@ export type ShortcutId =
   | "stop-turn"
   | "exit-terminal";
 
-export type ShortcutScope = "Global" | "Sessions" | "Sessions List" | "Session" | "Session Reading" | "Run dialog" | "Follow Up dialog" | "Pod detail";
+export type ShortcutScope = "Global" | "Sessions" | "Sessions List" | "Session" | "Session Reading" | "Run dialog" | "Follow Up dialog";
 
-export type ShortcutGroup = "Navigation" | "Sessions List" | "Session Reading" | "Session" | "Actions" | "Help";
+export type ShortcutGroup = "Navigation" | "Sessions List" | "Session Reading" | "Session" | "Actions" | "Help" | "Assistant Thread";
 
 export type ShortcutDefinition = {
   id: ShortcutId;
@@ -109,13 +104,12 @@ export type ShortcutDefinition = {
 export const RAIL_SHORTCUT_IDS = {
   inbox: "navigate-inbox",
   automations: "navigate-automations",
-  runs: "navigate-runs",
-  pods: "navigate-pods",
   runners: "navigate-connections",
   skills: "navigate-skills",
   projects: "navigate-projects",
   archived: "navigate-archived",
   usage: "navigate-usage",
+  assistants: "navigate-assistants",
 } as const satisfies Record<GlobalViewName, ShortcutId>;
 
 export const SHORTCUTS: readonly ShortcutDefinition[] = [
@@ -137,7 +131,8 @@ export const SHORTCUTS: readonly ShortcutDefinition[] = [
     group: "Navigation",
     label: item.name,
     scope: "Global",
-    binding: { key: String(index + 1), bare: true },
+    // The tenth destination takes 0, as `railDigitForIndex` numbers the rail.
+    binding: { key: index === 9 ? "0" : String(index + 1), bare: true },
   })),
   {
     id: "toggle-sessions-view",
@@ -270,27 +265,6 @@ export const SHORTCUTS: readonly ShortcutDefinition[] = [
     label: "Side Panel",
     scope: "Session",
     binding: { key: "\\", primary: true },
-  },
-  {
-    id: "submit-run",
-    group: "Actions",
-    label: "Start Multi-Agent Run",
-    scope: "Run dialog",
-    binding: { key: "Enter", primary: true },
-  },
-  {
-    id: "relay-pod-note",
-    group: "Actions",
-    label: "Relay Note",
-    scope: "Pod detail",
-    binding: { key: "Enter", primary: true },
-  },
-  {
-    id: "send-run-follow-up",
-    group: "Actions",
-    label: "Send Follow-Up to Agents",
-    scope: "Follow Up dialog",
-    binding: { key: "Enter", primary: true },
   },
   {
     id: "shortcut-reference",
@@ -761,17 +735,6 @@ export function advanceShortcutSequence(
   return { matched: false, state: { index: index + 1, expiresAt: now + windowMs } };
 }
 
-/** Shortcuts whose feature can be switched off in Settings → Experimental. Their handlers all
- * live inside the gated surfaces, so the binding is already dead when the flag is off — this
- * mapping exists so the reference says why instead of advertising a working key. */
-const EXPERIMENT_SHORTCUT_IDS: Partial<Record<ShortcutId, ExperimentId>> = {
-  "navigate-runs": "multiAgent",
-  "submit-run": "multiAgent",
-  "navigate-pods": "pods",
-  "relay-pod-note": "pods",
-  "send-run-follow-up": "multiAgent",
-};
-
 /** The rail destination a navigation shortcut advertises, or null for every other binding. */
 export function railViewForShortcut(id: ShortcutId): keyof typeof RAIL_SHORTCUT_IDS | null {
   for (const [name, shortcutId] of Object.entries(RAIL_SHORTCUT_IDS)) {
@@ -787,9 +750,9 @@ export type ShortcutAvailability = {
   filesSupported: boolean;
   conversationSteeringSupported?: boolean;
   turnInterruptionSupported?: boolean;
-  experimentFlags?: ExperimentFlags;
   /** Rail destinations hidden by preference (#385); their digits are unassigned, not dead. */
   hiddenRailViews?: ReadonlySet<string>;
+  assistantThreadOpen?: boolean;
 };
 
 /** Why a whole group cannot be used here, said once under its heading, or null. */
@@ -808,10 +771,6 @@ export function shortcutUnavailableReason(definition: ShortcutDefinition, contex
   const railView = railViewForShortcut(definition.id);
   if (railView && context.hiddenRailViews?.has(railView)) {
     return "Hidden in Settings → Appearance";
-  }
-  const experiment = EXPERIMENT_SHORTCUT_IDS[definition.id];
-  if (experiment && context.experimentFlags && !context.experimentFlags[experiment]) {
-    return "Turned off in Settings → Experimental";
   }
   // The row names the feature, so the reason only has to say whose fault it is. It stays short
   // enough to share the row's one line with the label and the keycap.
@@ -839,6 +798,7 @@ export type ShortcutReferenceRow = {
   keys: string;
   /** A row-specific reason the binding is dead here; a whole group's reason is its `note`. */
   reason: string | null;
+  description?: string;
 };
 
 export type ShortcutReferenceGroup = {
@@ -849,6 +809,12 @@ export type ShortcutReferenceGroup = {
   note: string | null;
   rows: ShortcutReferenceRow[];
 };
+
+const ASSISTANT_THREAD_SHORTCUTS = [
+  { id: "steer-turn", description: "While the assistant is working, sends your message into its current turn." },
+  { id: "stop-turn", description: "Stops the assistant's current turn. Sessions it launched keep running." },
+  { id: "toggle-side-panel", description: "Opens or closes the thread's side panel and remembers the last tab." },
+] as const;
 
 /** The two Session groups share some actions. A row there with the same label and keys as one
  * already listed is said once, in whichever of the two comes first. */
@@ -881,12 +847,27 @@ export function shortcutReferenceGroups({
   keys: (definition: ShortcutDefinition) => string;
   query?: string;
 }): ShortcutReferenceGroup[] {
-  const current = shortcutGroupForScope(scope);
+  const current = availability.assistantThreadOpen ? "Assistant Thread" : shortcutGroupForScope(scope);
   const order = current ? [current, ...SHORTCUT_GROUPS.filter((group) => group !== current)] : [...SHORTCUT_GROUPS];
   const needle = query.trim().toLowerCase();
   const listed = new Set<string>();
   const groups: ShortcutReferenceGroup[] = [];
   for (const group of order) {
+    if (availability.assistantThreadOpen && group === "Session Reading") continue;
+    if (availability.assistantThreadOpen && group === "Session") {
+      if (!needle || "session tools open as session".includes(needle)) {
+        groups.push({ group, current: false, note: "Session tools are available after Open as Session.", rows: [] });
+      }
+      continue;
+    }
+    if (group === "Assistant Thread") {
+      const rows = ASSISTANT_THREAD_SHORTCUTS.map(({ id, description }) => {
+        const definition = SHORTCUTS.find((candidate) => candidate.id === id)!;
+        return { id, label: definition.label, keys: keys(definition), description, reason: null };
+      }).filter((row) => matchesQuery(row, needle));
+      if (rows.length) groups.push({ group, current: true, note: null, rows });
+      continue;
+    }
     const note = shortcutGroupUnavailableReason(group, availability);
     const rows: ShortcutReferenceRow[] = [];
     for (const definition of SHORTCUTS) {

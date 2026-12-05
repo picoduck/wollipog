@@ -98,7 +98,6 @@ const session: SessionView = {
   title: "Tidy the Session Notice Slot",
   status: retryMode ? "failed" : "idle",
   column: "review",
-  runId: null,
   useWorktree: true,
   worktreePath: "/repos/wollipog/worktrees/notice-slot",
   archived: false,
@@ -154,13 +153,11 @@ class FixtureSocket implements UiSocket {
       this.onopen?.();
       this.onmessage?.({ data: JSON.stringify({
         type: "snapshot",
-        capabilities: { sessionSubscriptions: false, boundedDelivery: false, paginatedSessionHistory: false, projects: true },
+        capabilities: { sessionSubscriptionsV2: false, boundedDelivery: false, paginatedSessionHistory: false, projects: true },
         runners: [runner],
         boxes: [],
         projects: [],
         sessions: [session],
-        runs: [],
-        pods: [],
       } satisfies ControlPlaneToUi) });
     }, 0);
   }

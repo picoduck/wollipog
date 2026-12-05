@@ -57,7 +57,6 @@ const session = {
   title: "Ship the Billing Webhook Queue",
   status: "idle",
   column: "idle",
-  runId: null,
   useWorktree: false,
   worktreePath: null,
   archived: false,
@@ -116,13 +115,11 @@ const audit: GovernanceAuditEntry[] = [{
 
 const snapshotMessage: ControlPlaneToUi = {
   type: "snapshot",
-  capabilities: { sessionSubscriptions: false, boundedDelivery: false, paginatedSessionHistory: false, projects: true },
+  capabilities: { sessionSubscriptionsV2: false, boundedDelivery: false, paginatedSessionHistory: false, projects: true },
   runners: [runner],
   boxes: [],
   projects: [],
   sessions: [session],
-  runs: [],
-  pods: [],
 };
 
 class FixtureSocket implements UiSocket {

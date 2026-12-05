@@ -4,6 +4,7 @@ import {
   type OrchestratorCampaignPolicy, type ParentControlPolicy, type PendingApproval, type SessionView, type WorkflowDecisionResourceSnapshot,
 } from "@wollipog/protocol";
 import type { HumanPrincipal } from "./identity.js";
+import { matchingTemporaryBranchReceipt, type TemporaryBranchReceipt } from "@wollipog/protocol";
 
 /** Construct human provenance from the authenticated principal, never from request JSON. Used
  * by the later launch integration. This is deliberately unavailable to agent-facing routes. */
@@ -54,10 +55,22 @@ export function campaignRepositoryOutsideLimit(policy: Pick<OrchestratorCampaign
   return limits.length > 0 && !limits.includes(repository.toLowerCase());
 }
 
+/** Whether a Full Control campaign has not yet finished establishing its initial first-message
+ * scope (#4915): while the first message is still pending/delivering or awaiting its initial scope
+ * proposal, provisional launch operations that can be withheld must not yet self-authorize. */
+export function campaignAwaitsFirstMessageOrInitialScope(
+  policy: Pick<OrchestratorCampaignPolicy, "control" | "firstMessageScope"> | null | undefined,
+): boolean {
+  if (policy?.control?.mode !== "full_control") return false;
+  const first = policy.firstMessageScope;
+  return first?.state === "pending" || first?.state === "delivering" ||
+    (first?.state === "established" && first.grant?.status === "proposal" && !first.initialScope);
+}
+
 /** The runner's diagnostic copy of a campaign's control. A pre-v288 runner rejects a boundary with
- * a `repositories` list (#4117), and a pre-v322 one an issue authority with `otherEpics` (#4118), so
- * each receives the boundary without them, which names the same first repository and its epics. The
- * server keeps and enforces the full boundary. */
+ * a `repositories` list (#4117), a pre-v322 one an issue authority with `otherEpics` (#4118), and a
+ * pre-v414 one a `ci_rerun` operation (#4915), so each receives the boundary without what it cannot
+ * validate. The server keeps and enforces the full boundary. */
 export function campaignControlForRunner(control: CampaignControl, protocolVersion: number | null | undefined): CampaignControl {
   if (control.mode !== "full_control") return control;
   let boundary = control.boundary;
@@ -68,6 +81,9 @@ export function campaignControlForRunner(control: CampaignControl, protocolVersi
   if (boundary.issueAuthority?.otherEpics !== undefined && !runnerSupportsProtocol(protocolVersion, "repositoryQualifiedEpics")) {
     const { otherEpics: _otherEpics, ...issueAuthority } = boundary.issueAuthority;
     boundary = { ...boundary, issueAuthority };
+  }
+  if (boundary.operations.includes("ci_rerun") && !runnerSupportsProtocol(protocolVersion, "fullControlCiRerun")) {
+    boundary = { ...boundary, operations: boundary.operations.filter((operation) => operation !== "ci_rerun") };
   }
   return boundary === control.boundary ? control : { mode: "full_control", boundary };
 }
@@ -143,6 +159,20 @@ export function campaignClosureIssueHeld(policy: SessionView["orchestratorPolicy
 export function campaignLaunchRepository(root: Pick<SessionView, "orchestratorPolicy">): string {
   const control = root.orchestratorPolicy?.control;
   return (control?.mode === "full_control" ? control.boundary.repository : root.orchestratorPolicy?.issueScope?.repository ?? "").toLowerCase();
+}
+
+/** The launch repository recorded on a campaign's policy (#5084): explicit authority (`control` or
+ * `issueScope`) takes precedence, and without it the recorded Custom repository list and seed-grant
+ * repository must agree. Returns `""` when none is recorded, or `null` when unscoped sources
+ * disagree so callers fail closed. */
+export function resolvedCampaignLaunchRepository(root: Pick<SessionView, "orchestratorPolicy">): string | null {
+  const policy = root.orchestratorPolicy;
+  const primary = campaignLaunchRepository(root);
+  if (primary) return primary;
+  const listed = policy?.control?.mode === "full_control" ? "" : policy?.repositories?.[0]?.repository.toLowerCase() ?? "";
+  const seeded = policy?.issueNumbersRepository?.toLowerCase() ?? "";
+  if (listed && seeded) return listed === seeded ? listed : null;
+  return listed || seeded;
 }
 
 /** The repository named here, in lower case, when it is not the campaign's launch repository (#4119):
@@ -244,9 +274,11 @@ export function evaluateCampaignAuthority(
   controller: Pick<SessionView, "id" | "driver" | "orchestratorPolicy" | "parentControl" | "parentControlPolicy"> & Partial<Pick<SessionView, "runnerId" | "workspaceId">>,
   requester: Pick<SessionView, "id" | "driver"> & Partial<Pick<SessionView, "runnerId" | "workspaceId">> & {
     repositoryRoot?: string;
+    antigravityFullControlChild?: boolean;
     /** #4119: `campaignBoundaryRepositoryAt` for the requester's runner and workspace, resolved by
      * the server. Needed only away from the controller's own place; absent there means none. */
     boundaryRepository?: string | null;
+    temporaryBranchReceipts?: readonly TemporaryBranchReceipt[];
   },
   protocol: number | null | undefined,
   request: PendingApproval | WorkflowDecisionResourceSnapshot,
@@ -264,6 +296,14 @@ export function evaluateCampaignAuthority(
   const control = controller.orchestratorPolicy?.control;
   const full = control?.mode === "full_control";
   const snapshot = "category" in request ? request : undefined;
+  if (snapshot?.category === "merged_branch_deletion" && snapshot.merged === false) {
+    if (!runnerSupportsProtocol(protocol, "temporaryBranchReceipts") || !runnerSupportsProtocol(controllerProtocol, "temporaryBranchReceipts")) {
+      return { operation: "merged_branch_deletion", owner: "human", basis: "human_required", reason: "temporary_branch_peer_unsupported" };
+    }
+    if (!matchingTemporaryBranchReceipt(requester.temporaryBranchReceipts, controller.id, requester.id, snapshot)) {
+      return { operation: "merged_branch_deletion", owner: "human", basis: "human_required", reason: "outside_boundary" };
+    }
+  }
   const raw = "requestId" in request ? request : undefined;
   // Only a v230 runner attests worktree containment; an older runner's evidence is unresolved (#2940).
   const pending = raw?.context?.operation?.filesystem?.containment && !runnerSupportsProtocol(protocol, "campaignWorktreeContainment")
@@ -272,7 +312,8 @@ export function evaluateCampaignAuthority(
     : raw;
   const evaluated = resolveCampaignAuthority({ control, parentControl: controller.parentControl ?? "off",
     decisions: policy.decisions, root: controller.id === requester.id,
-    supported: full ? campaignAuthorityPreflight(control, requester.driver, protocol, peerContracts?.requester).supported &&
+    supported: full ? campaignAuthorityPreflight(control, requester.driver, protocol, peerContracts?.requester,
+      controller.id !== requester.id && requester.antigravityFullControlChild === true).supported &&
       campaignAuthorityPreflight(control, controller.driver, controllerProtocol, peerContracts?.controller).supported : (protocol ?? 0) >= (snapshot ? 139 : 136),
     snapshot, request: pending, trustedSource: snapshot ? "workflow_route" : pending?.requestSource,
     humanRequired: pending?.humanRequired, repositoryRoot: requester.repositoryRoot,
@@ -291,7 +332,8 @@ export function evaluateCampaignAuthority(
   // A pull request's gates belong to the requester's own repository: a child in one boundary
   // repository's Location never merges, extends or deletes another repository's pull request.
   const pullRequestGate = snapshot?.category === "pr_merge" || snapshot?.category === "merged_branch_deletion" ||
-    snapshot?.category === "review_round_extension";
+    snapshot?.category === "review_round_extension" || snapshot?.category === "ci_rerun" ||
+    snapshot?.category === "release_tag" || snapshot?.category === "release_publish";
   const pullRequestBound = !full || !pullRequestGate || placeRepository === snapshot.repository.toLowerCase();
   const issueOperation = snapshot?.category === "campaign_issue_scope" || snapshot?.category === "issue_closure" ||
     snapshot?.category === "follow_up_issue_publication" && full && control.boundary.issueAuthority;
@@ -305,7 +347,12 @@ export function evaluateCampaignAuthority(
     snapshot.category !== "campaign_repository_addition" ? snapshot.repository : null;
   const outsideLimit = (repository: string | null) => repository !== null && campaignRepositoryOutsideLimit(controller.orchestratorPolicy, repository);
   const limitBound = !outsideLimit(gatedRepository) && (controller.id === requester.id || !outsideLimit(placeRepository));
-  if (full && (!campaignBoundaryCurrent({ ...controller, parentControlPolicy: policy }) || !repositoryBound || !pullRequestBound || !issueBound || !limitBound)) {
+  // Full Control CI rerun delegation requires a controller runner that supports withholding
+  // `ci_rerun` in scope proposals (v414+) and a settled initial scope (#4915).
+  const ciRerunBound = !full || snapshot?.category !== "ci_rerun" ||
+    (runnerSupportsProtocol(controllerProtocol, "fullControlCiRerun") &&
+      !campaignAwaitsFirstMessageOrInitialScope(controller.orchestratorPolicy));
+  if (full && (!campaignBoundaryCurrent({ ...controller, parentControlPolicy: policy }) || !repositoryBound || !pullRequestBound || !issueBound || !limitBound || !ciRerunBound)) {
     // A stale boundary authorizes nothing, including the server's own Full Control declines.
     const { requestClass: _requestClass, disposition: _disposition, ...rest } = evaluated;
     return { ...rest, owner: "human", basis: "human_required",

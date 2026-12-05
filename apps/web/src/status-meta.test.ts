@@ -158,32 +158,9 @@ const TABLE: readonly Row[] = [
   ["requestDecision", "resolved", "Resolved", "neutral"],
   ["requestDecision", "blocked", "Blocked", "danger"],
   ["requestDecision", "timed_out", "Timed Out", "warning"],
-  // Pod
-  ["pod", "active", "Active", "info"],
-  ["pod", "paused", "Paused", "neutral"],
-  ["pod", "conflicted", "Conflicted", "warning"],
-  ["pod", "failed", "Failed", "danger"],
-  ["podMerge", "running", "Running", "info"],
-  ["podMerge", "applied", "Merged", "success"],
-  ["podMerge", "already_applied", "Already Up to Date", "neutral"],
-  ["podMerge", "conflicted", "Conflicted", "warning"],
-  ["podMerge", "failed", "Failed", "danger"],
   // Provider account
   // Member
   // Workflow run step (#2977)
-  ["workflowNode", "pending", "Waiting", "neutral"],
-  ["workflowNode", "ready", "Ready", "info"],
-  ["workflowNode", "running", "Running", "info"],
-  ["workflowNode", "waiting_gate", "Awaiting Decision", "warning"],
-  ["workflowNode", "succeeded", "Succeeded", "success"],
-  ["workflowNode", "failed", "Failed", "danger"],
-  ["workflowNode", "skipped", "Skipped", "neutral"],
-  ["workflowNode", "stopped", "Stopped", "neutral"],
-  // Multi-Agent Run row (#2974)
-  ["run", "awaiting_decision", "Awaiting Decision", "warning"],
-  ["run", "approval_required", "Approval Required", "warning"],
-  ["run", "running", "Running", "info"],
-  ["run", "failed", "Failed", "danger"],
   ["member", "active", "Active", "success"],
   ["member", "suspended", "Suspended", "neutral"],
   ["provider_account", "signed_in", "Signed In", "success"],
@@ -202,6 +179,8 @@ const TABLE: readonly Row[] = [
   // Usage
   ["usage", "available", "Available", "success"],
   ["usage", "approaching_limit", "Approaching Limit", "warning"],
+  ["usage", "on_pace_to_run_out", "On Pace to Run Out", "warning"],
+  ["usage", "usage_warning", "Usage Warning", "warning"],
   ["usage", "temporarily_unavailable", "Temporarily Unavailable", "danger"],
   ["usageBudget", "reached", "Budget Reached", "warning"],
   // Agent on a machine
@@ -244,8 +223,6 @@ test("only actively progressing work pulses, and an unverified source draws a ho
   // A Stop waiting on an offline runner is not being delivered, so it does not claim progress (#208).
   assert.equal(statusMeta("session", "stop_waiting_for_runner").pulse, false);
   assert.equal(statusMeta("job", "running").pulse, true);
-  assert.deepEqual(pulsing("run"), ["running"]);
-  assert.deepEqual(pulsing("workflowNode"), ["running"]);
   assert.deepEqual(pulsing("queuedMessage"), ["sent", "started", "steering"]);
   // Sending is a spinner beside the word, never a pulsing badge (#2171).
   assert.deepEqual(pulsing("messageReceipt"), []);
@@ -268,7 +245,7 @@ test("an unknown value reads Status Unavailable, never its raw enum or a prototy
 
 test("every label is Title Case copy, with no glyph and no CSS transform needed", () => {
   for (const domain of ["attention", "session", "machine", "project_location", "skill", "automation", "automation_run", "automation_step", "subscription", "outbound_delivery", "tool", "family",
-    "job", "jobGroup", "background_work", "queuedMessage", "messageReceipt", "delivery", "notification", "workflow", "workflowNode", "run", "pod", "podMerge", "member", "provider_account",
+    "job", "jobGroup", "background_work", "queuedMessage", "messageReceipt", "delivery", "notification", "workflow", "member", "provider_account",
     "shell", "share", "usage", "usageBudget", "agent"] as const) {
     for (const value of statusValues(domain)) {
       const { label } = statusMeta(domain, value);

@@ -1,8 +1,9 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
-import { CAMPAIGN_LAUNCH_INSPECTION_ERRORS, CONTROLLED_REVIEW_PROFILE, DEFAULT_ORCHESTRATOR_DEFAULTS, PROTOCOL_VERSION,
+import { ANTIGRAVITY_AGENT_ID, CAMPAIGN_LAUNCH_INSPECTION_ERRORS, CONTROLLED_REVIEW_PROFILE, DEFAULT_ORCHESTRATOR_DEFAULTS, PROTOCOL_VERSION,
   type CampaignLaunchInspectionFailure, type FullControlLaunchRequest, type OrchestratorCampaignPolicy, type RunnerView } from "@wollipog/protocol";
 import { execFileSync } from "node:child_process";
 import { campaignLaunchPreflight, fullControlRootPlacementRefusal } from "../../control-plane/src/campaign-launch-admission.js";
+import { expectPageNoHorizontalOverflow, expectTextContrast } from "./layout-invariants.js";
 
 const sourceHead = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim();
 const captures = `test-results/full-control-source-fixture-${sourceHead}`;
@@ -14,7 +15,7 @@ const themes = ["dark", "light"];
  * without the controlled reviewer, or provider isolation with the audited reviewer profile, and
  * whether its origin verified. Enabling an existing campaign uses its own Human-established scope. */
 function serverPreflight(launch: FullControlLaunchRequest, runnerReady: boolean, existingCampaign = false, storedChildren = 3, verified = true,
-  failure: CampaignLaunchInspectionFailure = "not_repository") {
+  failure: CampaignLaunchInspectionFailure = "not_repository", childCostError?: string) {
   const runner = { runnerId: "runner-1", connectedAt: 1, protocolVersion: PROTOCOL_VERSION, agents: [], workspaces: [],
     runtime: { dataDir: "/fixture", worktreeRoot: "/fixture/worktrees", maxConcurrentSessions: 4, campaignLaunchInspection: { version: 3 },
       executionIsolation: runnerReady ? { mode: "provider", network: "inherit" } : { mode: "bwrap", network: "deny" },
@@ -37,31 +38,79 @@ function serverPreflight(launch: FullControlLaunchRequest, runnerReady: boolean,
       : { inspection: verified ? { type: "campaign_launch_inspection_result" as const, requestId: "fixture", workspaceId: launch.workspaceId, ok: true,
         repository: "example/full-control-fixture", issueNumbers, digest: "d".repeat(64) }
         : { type: "campaign_launch_inspection_result" as const, requestId: "fixture", workspaceId: launch.workspaceId, ok: false, failure } }),
-    accountingError: () => null, dailyLimit: false, invalidPolicyIds: [], imageReview: { effectiveOwner: "orchestrator" }, humanRequiredRules: false,
+    accountingError: () => null, ...(childCostError ? { childCostAccountingError: () => childCostError } : {}),
+    dailyLimit: false, invalidPolicyIds: [], imageReview: { effectiveOwner: "orchestrator" }, humanRequiredRules: false,
     pacedVideoPeer: false, disclosuresAvailable: true, savedBudget: null }).preflight;
 }
 
-async function routeSettings(page: Page, writes: unknown[], options: { answered?: Promise<void>; campaignBudget?: { costUsd: number; toolCalls: number } } = {}) {
+const antigravityHarness = { agentId: ANTIGRAVITY_AGENT_ID, driver: "acp", context: { kind: "native" } } as const;
+
+async function routeSettings(page: Page, writes: unknown[], options: {
+  answered?: Promise<void>; campaignBudget?: { costUsd: number; toolCalls: number }; antigravityChild?: boolean;
+} = {}) {
   let saved = { ...structuredClone(DEFAULT_ORCHESTRATOR_DEFAULTS), ...(options.campaignBudget ? { campaignBudget: options.campaignBudget } : {}) };
   await page.route("**/api/orchestrator-settings", async (route) => {
     await options.answered;
     if (route.request().method() !== "GET") { writes.push(route.request().postDataJSON()); saved = route.request().postDataJSON().defaults; }
     const defaults = structuredClone(saved);
-    defaults.behavior.childHarness = null; defaults.behavior.childModel = null; defaults.behavior.childEffort = null;
+    defaults.behavior.childHarness = options.antigravityChild ? antigravityHarness : null;
+    defaults.behavior.childModel = null; defaults.behavior.childEffort = null;
     await route.fulfill({ json: { defaults, source: "system_default", controlModeSupported: true,
       capabilities: { harnesses: [{ agentId: "claude", driver: "claude-code", context: { kind: "native" },
         name: "Source Fixture Harness", models: [{ id: "source-fixture-model", efforts: ["high"] }], effortLevels: ["high"],
-        supportedPairs: [{ modelId: "source-fixture-model", effortLevels: ["high"] }], installations: 1 }],
+        supportedPairs: [{ modelId: "source-fixture-model", effortLevels: ["high"] }], installations: 1 },
+      ...(options.antigravityChild ? [{ ...antigravityHarness, name: "Google Antigravity", models: [], effortLevels: [],
+        supportedPairs: [], installations: 1 }] : [])],
         models: [{ id: "source-fixture-model", efforts: ["high"] }], effortLevels: ["high"],
         installations: 1, compatibleInstallations: 1, status: "available" } } });
   });
 }
 
 // A closed <details> is never rendered, so transitions inside it never finish; they cannot affect a screenshot.
-const settle = (page: Page) => page.evaluate(() => Promise.all(document.getAnimations()
-  .filter((animation) => !(animation.effect as KeyframeEffect | null)?.target?.closest("details:not([open])"))
-  .map((animation) => animation.finished))
-  .then(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))));
+const settle = (page: Page) => page.evaluate(async () => {
+  const running = () => document.getAnimations()
+    .filter((animation) => animation.playState === "running"
+      && animation.effect?.getComputedTiming().iterations !== Infinity
+      && !(animation.effect as KeyframeEffect | null)?.target?.closest("details:not([open])"));
+  // Cancellation rejects finished; look again for the finite motion that replaced it.
+  for (let motion = running(); motion.length > 0; motion = running()) {
+    await Promise.allSettled(motion.map((animation) => animation.finished));
+  }
+  await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+});
+
+for (const cancel of [false, true]) {
+  test(`settle waits for ${cancel ? "replacement motion after cancellation" : "ordinary finite motion"}`, async ({ page }) => {
+    await page.setContent('<div id="motion">Motion</div>');
+    await page.locator("#motion").evaluate((element) => {
+      element.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 60_000, fill: "forwards" });
+    });
+    // Playwright dispatches these evaluations in order: settle observes the original before
+    // the next evaluation finishes or cancels it. Capture rejection to avoid an unhandled promise.
+    let completed = false;
+    const settled = settle(page).then(() => { completed = true; return null; }, (error: Error) => error.message);
+    await page.locator("#motion").evaluate((element, cancel) => {
+      const original = element.getAnimations()[0]!;
+      if (cancel) {
+        original.cancel();
+        element.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 60_000, fill: "forwards" });
+      } else {
+        original.finish();
+      }
+    }, cancel);
+    if (cancel) {
+      // Give a single-snapshot wait time to return; the replacement must still hold this wait.
+      await page.evaluate(() => new Promise<void>((resolve) => {
+        requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+      }));
+      expect(completed).toBe(false);
+      await page.locator("#motion").evaluate((element) => element.getAnimations()[0]!.finish());
+    }
+    expect(await settled).toBeNull();
+    expect(await page.locator("#motion").evaluate((element) => element.getAnimations()[0]!.playState)).toBe("finished");
+  });
+}
+
 /** Under Full Control the dialog shows only its mode, its line and its action (#2940): the boundary
  * owns every gate, so no Custom owner, request choice or evidence note is shown. Once Full Control is
  * in effect Campaign Behavior stays, since it governs every child the campaign creates (#3580). */
@@ -117,6 +166,107 @@ async function expectNoFullControlForm(page: Page) {
 }
 
 const FULL_CONTROL_LINE = "The Orchestrator runs this campaign end to end.";
+const antigravityCostReason = "Google Antigravity cannot run under a cost allowance because its ACP usage cannot be reliably priced.";
+
+for (const theme of themes) {
+  for (const viewport of [{ width: 1100, height: 800 }, { width: 390, height: 844 }]) {
+    const key = `${viewport.width}x${viewport.height}-${theme}`;
+    test(`New Session preflight blocks incompatible child costs at ${key}`, async ({ page }) => {
+      await page.setViewportSize(viewport);
+      const budget = { costUsd: 25, toolCalls: 200 };
+      await routeSettings(page, [], { campaignBudget: budget, antigravityChild: true });
+      let admissions = 0;
+      let preflights = 0;
+      await page.route("**/api/full-control-campaigns/preflight", async (route) => {
+        preflights++;
+        const launch = route.request().postDataJSON() as FullControlLaunchRequest;
+        await route.fulfill({ json: { preflight: serverPreflight({ ...launch, overrides: { ...launch.overrides, budget } },
+          true, false, 3, true, "not_repository", antigravityCostReason) } });
+      });
+      await page.route("**/api/full-control-campaigns", async (route) => {
+        admissions++;
+        await route.fulfill({ status: 201, json: { id: "never" } });
+      });
+      const openFullControl = async () => {
+        await page.goto(`/new-session-choices-e2e.html?defaults=orchestrator&openedView=1&antigravity=ready&theme=${theme}`);
+        await openSessionOptions(page);
+        await editSessionPolicy(page, "Decisions", (policy) =>
+          policy.getByRole("radiogroup", { name: "Orchestrator Control" }).getByRole("radio", { name: "Full Control", exact: true }).click());
+      };
+      await openFullControl();
+      const start = page.getByRole("button", { name: "Create Session", exact: true });
+      const dir = process.env.ASSISTANT_CAMPAIGN_EVIDENCE_DIR;
+      const blocker = page.getByText(`The campaign has a $25 USD cost limit. ${antigravityCostReason}`, { exact: true });
+      const firstMessage = page.getByText("Name Issues in Your First Message", { exact: true });
+      await expect(blocker).toBeInViewport({ ratio: 1 });
+      await expect(start).toBeDisabled();
+      await expect(start).toHaveAccessibleDescription(`The campaign has a $25 USD cost limit. ${antigravityCostReason}`);
+      await expect(start).toBeInViewport({ ratio: 1 });
+      await expectPageNoHorizontalOverflow(page);
+      await expectTextContrast(blocker);
+      await page.keyboard.press("Control+Enter");
+      expect(preflights).toBe(1);
+      expect(admissions).toBe(0);
+      if (dir) await shoot(page, firstMessage, `${dir}/after-preflight-${key}-conflict.png`);
+
+      await page.unroute("**/api/orchestrator-settings");
+      await routeSettings(page, [], { antigravityChild: true });
+      await openFullControl();
+      await expect(blocker).toHaveCount(0);
+      await expect(start).toBeEnabled();
+      if (dir) await shoot(page, firstMessage, `${dir}/after-preflight-${key}-no-budget.png`);
+    });
+  }
+}
+
+test("New Session checks a changed child harness and safely recovers when read-ahead fails", async ({ page }) => {
+  const budget = { costUsd: 25, toolCalls: 200 };
+  await routeSettings(page, [], { campaignBudget: budget, antigravityChild: true });
+  const checks: FullControlLaunchRequest[] = [];
+  let admissions = 0;
+  await page.route("**/api/full-control-campaigns/preflight", async (route) => {
+    const launch = route.request().postDataJSON() as FullControlLaunchRequest;
+    checks.push(launch);
+    if (checks.length === 3) {
+      await route.abort("failed");
+      return;
+    }
+    const harness = launch.overrides?.session?.orchestrator?.behavior?.childHarness ?? antigravityHarness;
+    const reason = harness.driver === "acp" ? antigravityCostReason : undefined;
+    await route.fulfill({ json: { preflight: serverPreflight({ ...launch, overrides: { ...launch.overrides, budget } },
+      true, false, 3, true, "not_repository", reason) } });
+  });
+  await page.route("**/api/full-control-campaigns", async (route) => {
+    admissions++;
+    await route.fulfill({ status: 201, json: { id: "never" } });
+  });
+  await page.goto("/new-session-choices-e2e.html?defaults=orchestrator&openedView=1&antigravity=ready");
+  await openSessionOptions(page);
+  await editSessionPolicy(page, "Decisions", (policy) =>
+    policy.getByRole("radiogroup", { name: "Orchestrator Control" }).getByRole("radio", { name: "Full Control", exact: true }).click());
+  const start = page.getByRole("button", { name: "Create Session", exact: true });
+  const blocker = page.getByText(antigravityCostReason, { exact: false });
+  await expect(blocker).toBeVisible();
+  await expect(start).toBeDisabled();
+
+  const chooseHarness = (name: RegExp) => editSessionPolicy(page, "Behavior", async (policy) => {
+    await policy.getByRole("button", { name: /^Child Harness:/ }).click();
+    await page.getByRole("option", { name }).click();
+  });
+  await chooseHarness(/^Claude Code/);
+  await expect(start).toBeEnabled();
+  await expect(blocker).toHaveCount(0);
+  expect(checks).toHaveLength(2);
+  expect(checks[1]!.overrides?.session?.orchestrator?.behavior?.childHarness?.driver).toBe("claude-code");
+
+  await chooseHarness(/^Google Antigravity/);
+  await expect(start).toBeEnabled();
+  expect(checks).toHaveLength(3);
+  await start.click();
+  await expect(page.getByRole("alert").getByText(antigravityCostReason, { exact: true })).toBeVisible();
+  expect(checks).toHaveLength(4);
+  expect(admissions).toBe(0);
+});
 
 for (const viewport of viewports) {
   for (const theme of themes) {
@@ -396,7 +546,7 @@ for (const viewport of viewports) {
       const enable = page.getByRole("button", { name: "Enable Full Control", exact: true });
       await enable.click();
       const alert = page.getByRole("alert").filter({ hasText: "Couldn't Enable Full Control" });
-      await expect(alert).toContainText("This campaign pauses new children; raise Live Child Limit in Guardrails to enable Full Control.");
+      await expect(alert).toContainText("Live Child Limit is 0. Set Maximum Concurrent Children in Orchestrator settings");
       await expect(page.getByText(/Effective Mode: Custom/)).toBeVisible();
       await expectNoFullControlForm(page);
       await expectFullControlOnly(page, { inEffect: false });

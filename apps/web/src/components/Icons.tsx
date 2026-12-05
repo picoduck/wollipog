@@ -26,7 +26,9 @@ import {
   ChevronRight as LucideChevronRight,
   ChevronUp as LucideChevronUp,
   ChevronsDown as LucideChevronsDown,
+  ChevronsDownUp as LucideChevronsDownUp,
   ChevronsUp as LucideChevronsUp,
+  ChevronsUpDown as LucideChevronsUpDown,
   Circle as LucideCircle,
   CircleUserRound as LucideCircleUserRound,
   CircleX as LucideCircleX,
@@ -40,7 +42,6 @@ import {
   CloudOff as LucideCloudOff,
   Code as LucideCode,
   CodeXml as LucideCodeXml,
-  Columns2 as LucideColumns2,
   Columns3 as LucideColumns3,
   Copy as LucideCopy,
   DollarSign as LucideDollarSign,
@@ -63,7 +64,6 @@ import {
   Film as LucideFilm,
   Fence as LucideFence,
   FingerprintPattern as LucideFingerprintPattern,
-  FlaskConical as LucideFlaskConical,
   Folder as LucideFolder,
   FolderInput as LucideFolderInput,
   FolderOpen as LucideFolderOpen,
@@ -72,7 +72,7 @@ import {
   GitBranch as LucideGitBranch,
   GitBranchPlus as LucideGitBranchPlus,
   GitFork as LucideGitFork,
-  FoldVertical as LucideFoldVertical,
+  ArrowsToAxisDashedHorizontal as LucideArrowsToAxisDashedHorizontal,
   GitPullRequest as LucideGitPullRequest,
   Globe as LucideGlobe,
   Hash as LucideHash,
@@ -106,6 +106,7 @@ import {
   MessageSquareCheck as LucideMessageSquareCheck,
   MessageSquareCode as LucideMessageSquareCode,
   MessageSquareDot as LucideMessageSquareDot,
+  MessagesSquare as LucideMessagesSquare,
   Mic as LucideMic,
   Monitor as LucideMonitor,
   MonitorCog as LucideMonitorCog,
@@ -151,15 +152,12 @@ import {
   Trash2 as LucideTrash2,
   TriangleAlert as LucideTriangleAlert,
   Upload as LucideUpload,
-  UserPlus as LucideUserPlus,
   UserX as LucideUserX,
   Users as LucideUsers,
-  UsersRound as LucideUsersRound,
   WandSparkles as LucideWandSparkles,
   Waypoints as LucideWaypoints,
   Wifi as LucideWifi,
   WifiOff as LucideWifiOff,
-  Workflow as LucideWorkflow,
   Wrench as LucideWrench,
   WrapText as LucideWrapText,
   X as LucideX,
@@ -276,19 +274,6 @@ export function ConnectionsIcon(props: IconProps) {
   return <LibraryIcon glyph={LucideMonitorCog} {...props} />;
 }
 
-export function RunsIcon(props: IconProps) {
-  return <LibraryIcon glyph={LucideWorkflow} {...props} />;
-}
-
-/** A comparison run: several agents side by side on one task (#2974). */
-export function CompareIcon(props: IconProps) {
-  return <LibraryIcon glyph={LucideColumns2} {...props} />;
-}
-
-export function PodsIcon(props: IconProps) {
-  return <LibraryIcon glyph={LucideUsersRound} {...props} />;
-}
-
 export function AutomationsIcon(props: IconProps) {
   return <LibraryIcon glyph={LucideZap} {...props} />;
 }
@@ -308,6 +293,11 @@ export function CountIcon(props: IconProps) {
 /** An entity's own identifier, such as the Pinned Summary's Session ID (#3897). */
 export function IdentifierIcon(props: IconProps) {
   return <LibraryIcon glyph={LucideFingerprintPattern} {...props} />;
+}
+
+/** The Assistants destination and its threads (#4664). */
+export function AssistantsIcon(props: IconProps) {
+  return <LibraryIcon glyph={LucideMessagesSquare} {...props} />;
 }
 
 export function SkillsIcon(props: IconProps) {
@@ -352,6 +342,16 @@ export function ChevronsDownIcon(props: IconProps) {
 /** Show Answer: Answer Mode's panel opens again (#2212). */
 export function ChevronsUpIcon(props: IconProps) {
   return <LibraryIcon glyph={LucideChevronsUp} {...props} />;
+}
+
+/** Collapse All: every Campaign Status section folds to its heading (#4781). */
+export function CollapseAllIcon(props: IconProps) {
+  return <LibraryIcon glyph={LucideChevronsDownUp} {...props} />;
+}
+
+/** Expand All: every Campaign Status section unfolds (#4781). */
+export function ExpandAllIcon(props: IconProps) {
+  return <LibraryIcon glyph={LucideChevronsUpDown} {...props} />;
 }
 
 export function PlusIcon(props: IconProps) {
@@ -438,10 +438,6 @@ export function CloseIcon(props: IconProps) {
 
 export function SettingsIcon(props: IconProps) {
   return <LibraryIcon glyph={LucideSettings} {...props} />;
-}
-
-export function UserPlusIcon(props: IconProps) {
-  return <LibraryIcon glyph={LucideUserPlus} {...props} />;
 }
 
 export function DeviceIcon(props: IconProps) {
@@ -896,7 +892,7 @@ export function ThreadForkIcon(props: IconProps) {
 }
 
 export function CompactedIcon(props: IconProps) {
-  return <LibraryIcon glyph={LucideFoldVertical} {...props} />;
+  return <LibraryIcon glyph={LucideArrowsToAxisDashedHorizontal} {...props} />;
 }
 
 export function EditInForkIcon(props: IconProps) {
@@ -978,10 +974,6 @@ export function WrenchIcon(props: IconProps) {
 
 export function HeldIcon(props: IconProps) {
   return <LibraryIcon glyph={LucideCirclePause} {...props} />;
-}
-
-export function ExperimentIcon(props: IconProps) {
-  return <LibraryIcon glyph={LucideFlaskConical} {...props} />;
 }
 
 export function AppearanceIcon(props: IconProps) {

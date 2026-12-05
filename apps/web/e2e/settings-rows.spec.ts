@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { devices, expect, test, type Locator, type Page } from "@playwright/test";
 import { SETTINGS_SECTIONS, type SettingsSection } from "../src/navigation.js";
+import { expectFullyInViewport, expectNoHorizontalOverflow, expectTextContrast } from "./layout-invariants.js";
 
 /**
  * What the unit tests for these rows cannot answer.
@@ -133,7 +134,8 @@ interface HarnessOptions {
   topology?: "full" | "minimal";
   section?: SettingsSection;
   copy?: "default" | "long";
-  defaults?: "pending" | "agent" | "agent-missing" | "agent-repair" | "agent-empty" | "agent-loading" | "agent-save-fails";
+  defaults?: "pending" | "agent" | "agent-missing" | "agent-repair" | "agent-empty" | "agent-loading" | "agent-save-fails"
+    | "agent-managed" | "agent-managed-skew" | "agent-antigravity";
   /** Notifications where the browser blocks alerts, or where neither kind can work (#3022). */
   alerts?: "available" | "blocked" | "unavailable";
   /** Settings › Network's Tailnet Access in one reported state, or `browser` (#3027). */
@@ -866,24 +868,6 @@ test("Notifications says where alerts come from when none can work, and how to a
   expect(noticeBox!.y + noticeBox!.height, "the notice sits above the surface").toBeLessThanOrEqual(surfaceBox!.y);
 });
 
-test("both Experimental rows are one line at 1440px", async ({ page }) => {
-  // The section description says once what turning a feature off does, so each row's own
-  // description is short enough for one line (#3022): one line of title and one of description,
-  // which is exactly --row-h-2 on the shared grid (§8.2, #3140).
-  await page.setViewportSize({ width: 1440, height: 900 });
-  await useHarness(page, "dark", { section: "experimental" });
-  const rows = page.locator(".settings-panel .setting-row");
-  await expect(rows).toHaveCount(2);
-  const measured = await rows.evaluateAll((elements) => elements.map((row) => {
-    const lines = (selector: string) => {
-      const element = row.querySelector(selector)!;
-      return element.getBoundingClientRect().height / Number.parseFloat(getComputedStyle(element).lineHeight);
-    };
-    return { title: lines(".setting-row-title"), description: lines(".setting-row-desc"), height: row.getBoundingClientRect().height };
-  }));
-  for (const row of measured) expect(row).toEqual({ title: 1, description: 1, height: 56 });
-});
-
 /** Every section renders, and each one names itself. A route that 404s inside the app is worse
  *  than a dialog tab that does not open, because it is a link someone can send. */
 test("the tailnet switch says it is busy, not merely unavailable", async ({ page }) => {
@@ -945,6 +929,7 @@ test("Network in a browser names this window's server and where Tailnet access i
   await expect(panel.locator(".settings-group-foot"))
     .toHaveText("Set up secure remote access on the computer running this server.");
   await expect(panel.locator(".settings-group-title")).toHaveText(["Connection"]);
+  await expect(panel.getByRole("button", {name: /All Connections/})).toHaveCount(0);
   await expect(panel).not.toContainText(/not built yet|instance menu|control plane/i);
 });
 
@@ -1188,6 +1173,15 @@ const skipWithoutBaselines = () => test.skip(!hasBaselines() && test.info().conf
   `no ${process.platform} baselines committed — run with --update-snapshots to create them`);
 
 for (const theme of THEMES) {
+  test(`Assistant Thread Defaults rows render in ${theme}`, async ({ page }) => {
+    skipWithoutBaselines();
+    await useHarness(page, theme, { section: "assistant" });
+    const defaults = page.getByRole("region", { name: "Thread Defaults", exact: true });
+    // Harness, Model, Effort and Account, each a select row edited in place.
+    await expect(defaults.getByRole("button")).toHaveCount(4);
+    await expect(defaults.locator(".settings-group-surface")).toHaveScreenshot(`assistant-thread-defaults-${theme}.png`, PIXELS);
+  });
+
   test(`the affordances render as expected in ${theme}`, async ({ page }) => {
     skipWithoutBaselines();
     for (const [name, key] of [
@@ -1464,7 +1458,7 @@ test.describe("with a touch pointer", () => {
     const model = dialog.getByRole("button", { name: /^Model:/ });
     await expect(model).toHaveAccessibleName(/Luna/);
     await model.click();
-    await page.getByRole("option", { name: "Sol" }).click();
+    await page.getByRole("radio", { name: "Sol", exact: true }).click();
     await expect(dialog.getByRole("button", { name: /^Reasoning Effort:/ })).toHaveAccessibleName(/Wollipog Default/);
 
     await dialog.getByRole("button", { name: "Cancel" }).click();
@@ -1474,7 +1468,7 @@ test.describe("with a touch pointer", () => {
     await page.setViewportSize({ width: 1440, height: 900 });
     await codexEdit.click();
     await dialog.getByRole("button", { name: /^Model:/ }).click();
-    await page.getByRole("option", { name: "Sol" }).click();
+    await page.getByRole("radio", { name: "Sol", exact: true }).click();
     await dialog.getByRole("button", { name: "Save Defaults" }).click();
     // A model with efforts needs one: the field says so and nothing is saved.
     await expect(dialog.locator(".field-error")).toHaveText("Choose a reasoning effort for this model.");
@@ -1492,6 +1486,226 @@ test.describe("with a touch pointer", () => {
     await expect(codexEdit).toBeFocused();
   });
 });
+
+for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
+  const narrow = viewport.width === 390;
+  const dimensions = `${viewport.width}x${viewport.height}`;
+  test.describe(`Antigravity Agent Defaults at ${dimensions}`, () => {
+    test.use({ viewport, hasTouch: narrow });
+
+    test("saves Full Permissions Mode for user launches and reports an unsupported machine", async ({ page }, testInfo) => {
+      const capture = async (name: string) => {
+        if (process.env.WOLLIPOG_CAPTURE_ANTIGRAVITY_FULL_PERMISSIONS === "1") {
+          await page.screenshot({ path: testInfo.outputPath(`${name}.png`), animations: "disabled" });
+        }
+      };
+      await useHarness(page, "dark", { section: "behavior", defaults: "agent-antigravity" });
+      const settingsUrl = page.url();
+      const row = page.locator(".setting-row").filter({ has: page.getByText("Google Antigravity", { exact: true }) });
+      const edit = row.getByRole("button", { name: /^Edit…/ });
+      await edit.click();
+      const dialog = page.getByRole("dialog", { name: "Google Antigravity Defaults" });
+      const mode = dialog.getByRole("button", { name: /^Permission Mode:/ });
+      const save = dialog.getByRole("button", { name: "Save Defaults" });
+      const chooseModel = async (name: string | RegExp) => {
+        await dialog.getByRole("button", { name: /^Model:/ }).click();
+        await page.getByRole("radio", { name }).click();
+      };
+      if (narrow) await chooseModel(/^Fixture Pro With a Deliberately Long Model/);
+      else await chooseModel("Wollipog Default");
+      await mode.click();
+      const list = page.getByRole("listbox", { name: "Permission Mode" });
+      const options = list.getByRole("option");
+      const full = list.getByRole("option", { name: /^Full Permissions Mode/ });
+      await expect(options).toHaveCount(3);
+      await expect(full).toBeVisible();
+      for (const surface of [dialog, list]) {
+        await expectNoHorizontalOverflow(surface);
+        await expectFullyInViewport(surface);
+      }
+      await expectFullyInViewport(save);
+      await expectTextContrast(list);
+      await expectTextContrast(save);
+      const controls = [mode, save, ...await options.all()];
+      for (const control of controls) {
+        const bounds = await control.boundingBox();
+        expect(bounds?.width).toBeGreaterThanOrEqual(24);
+        expect(bounds?.height).toBeGreaterThanOrEqual(narrow ? 44 : 24);
+      }
+      const menuBounds = await options.evaluateAll((elements) => elements.map((element) => {
+        const { top, bottom } = element.getBoundingClientRect();
+        return { top, bottom };
+      }));
+      for (let i = 1; i < menuBounds.length; i++) {
+        expect(menuBounds[i]!.top - menuBounds[i - 1]!.bottom).toBeGreaterThanOrEqual(4);
+      }
+      expect((await save.boundingBox())!.y - menuBounds.at(-1)!.bottom).toBeGreaterThanOrEqual(4);
+      await capture(`agent-defaults-dialog-${dimensions}-permission-open${narrow ? "-stress-target44csspx" : ""}`);
+      await full.click();
+      if (narrow) await chooseModel("Wollipog Default");
+      await expect(mode).toHaveAccessibleName("Permission Mode: Full Permissions Mode");
+      await save.click();
+      await expect(dialog).toHaveCount(0);
+      await expect(row.locator(".setting-row-desc")).toHaveText("Full Permissions Mode");
+      await page.reload();
+      await expect(row.locator(".setting-row-desc")).toHaveText("Full Permissions Mode");
+      await row.scrollIntoViewIfNeeded();
+      await expectFullyInViewport(edit);
+      await expectTextContrast(edit);
+      await capture(`agent-defaults-list-${dimensions}-saved-after-reload`);
+
+      if (!narrow) {
+        await edit.click();
+        await expect(mode).toHaveAccessibleName("Permission Mode: Full Permissions Mode");
+        await expectFullyInViewport(save);
+        await capture(`agent-defaults-dialog-${dimensions}-saved-after-reload`);
+      }
+
+      const openNewSession = async (machine: "ready" | "legacy") => {
+        await page.goto(`/new-session-choices-e2e.html?antigravity=${machine}&defaults=antigravity&savedAgent=google-antigravity`);
+        await expect(page.getByRole("heading", { name: "New Session" })).toBeVisible();
+      };
+      const launchMode = page.getByRole("button", { name: /^Permission Mode:/ });
+      const create = page.getByRole("button", { name: "Create Session" });
+      const postedMode = () => page.evaluate(() => {
+        const request = document.documentElement.dataset.createSessionRequest;
+        return request ? (JSON.parse(request).config?.permissionMode ?? "using the saved default") : null;
+      });
+      await openNewSession("ready");
+      await expect(launchMode).toHaveAccessibleName("Permission Mode: Full Permissions Mode");
+      await expectFullyInViewport(launchMode);
+      await expectFullyInViewport(create);
+      await expectNoHorizontalOverflow(page.getByRole("dialog", { name: "New Session" }));
+      await expectTextContrast(launchMode);
+      await capture(`new-session-${dimensions}-saved-full-permissions`);
+      await create.click();
+      await expect.poll(postedMode).toBe("using the saved default");
+
+      await openNewSession("legacy");
+      await expect(launchMode).toHaveAttribute("aria-invalid", "true");
+      await expect(page.getByText(/The saved Full Permissions Mode is unsupported here/)).toBeVisible();
+      await create.click();
+      await expect(launchMode).toBeFocused();
+      expect(await postedMode()).toBeNull();
+      await launchMode.click();
+      const launchChoices = page.getByRole("listbox", { name: "Permission Mode" });
+      await expect(launchChoices.getByRole("option", { name: /^Full Permissions Mode/ })).toHaveAttribute("aria-disabled", "true");
+      await launchChoices.getByRole("option", { name: /^Auto Mode/ }).click();
+      await create.click();
+      await expect.poll(postedMode).toBe("auto");
+
+      await page.goto("/transcript-states-e2e.html?scenario=antigravity&agState=full-permissions");
+      const header = page.locator(".session-bar");
+      const badge = header.getByText("Full Permissions Mode", { exact: true });
+      await expectFullyInViewport(badge);
+      if (narrow) await page.locator(".composer-box").click();
+      const composerMode = page.getByRole("button", { name: "Permission Mode: Full Permissions Mode" });
+      await expectFullyInViewport(composerMode);
+      await expectTextContrast(badge);
+      await expectTextContrast(composerMode);
+      await expectNoHorizontalOverflow(header);
+      await composerMode.click();
+      const composerChoices = page.getByRole("menu", { name: "Permission Mode" });
+      const selected = composerChoices.locator('[aria-checked="true"]');
+      await expect(selected).toContainText("Full Permissions Mode");
+      await expectNoHorizontalOverflow(composerChoices);
+      await capture(`session-${dimensions}-full-permissions`);
+
+      if (!narrow) {
+        await page.goto(`${settingsUrl}#legacy`);
+        const description = row.locator(".setting-row-desc");
+        await expect(description).toHaveText("Full Permissions Mode. Not available on any machine.");
+        await edit.click();
+        await expect(mode).toHaveAccessibleName("Permission Mode: Full Permissions Mode");
+        await expect(mode).toHaveAttribute("aria-invalid", "true");
+        await expect(mode).toHaveAccessibleDescription(/Not available on any machine/);
+        await expectTextContrast(dialog.getByRole("status").filter({ hasText: "Not available on any machine" }));
+        await expectFullyInViewport(save);
+        await capture(`agent-defaults-dialog-${dimensions}-unsupported`);
+        await save.click();
+        await expect(mode).toBeFocused();
+        await expect(description).toContainText("Full Permissions Mode");
+        await mode.click();
+        await expect(full).toHaveAttribute("aria-disabled", "true");
+        await expect(full).toHaveAttribute("aria-selected", "true");
+        await list.getByRole("option", { name: "Auto (AI-Reviewed)" }).click();
+        await save.click();
+        await expect(dialog).toHaveCount(0);
+        await expect(description).toHaveText("Auto (AI-Reviewed)");
+      }
+    });
+
+    test("shows each model's effort choices, including when discovery found none", async ({ page }, testInfo) => {
+      await useHarness(page, "dark", { section: "behavior", defaults: "agent-antigravity" });
+      const row = page.locator(".setting-row").filter({ has: page.getByText("Google Antigravity", { exact: true }) });
+      const edit = row.getByRole("button", { name: /^Edit…/ });
+      const capture = async (surface: string, state: string) => {
+        const selection = process.env.WOLLIPOG_CAPTURE_ANTIGRAVITY_DEFAULTS;
+        if (selection === "1" || (selection === "effort-open" && state.startsWith("effort-open"))) {
+          await page.screenshot({ path: testInfo.outputPath(`${surface}-${dimensions}-${state}.png`), animations: "disabled" });
+        }
+      };
+      await expect(row.locator(".setting-row-desc")).toHaveText("Fixture Pro, high effort");
+      await row.scrollIntoViewIfNeeded();
+      await expectFullyInViewport(edit);
+      await expectTextContrast(edit);
+      await capture("agent-defaults-list", "saved");
+
+      await edit.click();
+      const dialog = page.getByRole("dialog", { name: "Google Antigravity Defaults" });
+      const effort = dialog.getByRole("button", { name: /^Reasoning Effort:/ });
+      const save = dialog.getByRole("button", { name: "Save Defaults" });
+      const list = page.getByRole("listbox", { name: "Reasoning Effort" });
+      const chooseModel = async (name: string | RegExp) => {
+        await dialog.getByRole("button", { name: /^Model:/ }).click();
+        await page.getByRole("radio", { name }).click();
+      };
+      const showEfforts = async (names: string[]) => {
+        await effort.click();
+        const options = list.getByRole("option");
+        await expect(options.locator(".ui-select-option-body > span")).toHaveText(["Wollipog Default", ...names]);
+        await expectNoHorizontalOverflow(dialog);
+        await expectNoHorizontalOverflow(list);
+        await expectFullyInViewport(dialog);
+        await expectFullyInViewport(save);
+        await expectFullyInViewport(list);
+        const menuBottom = await list.evaluate((element) => element.getBoundingClientRect().bottom);
+        const saveTop = await save.evaluate((element) => element.getBoundingClientRect().top);
+        expect(saveTop - menuBottom).toBeGreaterThanOrEqual(4);
+        const controls = [edit, effort, save, ...await options.all()];
+        for (const control of controls) {
+          const bounds = await control.boundingBox();
+          expect(bounds?.width).toBeGreaterThanOrEqual(24);
+          expect(bounds?.height).toBeGreaterThanOrEqual(narrow ? 44 : 24);
+        }
+        const optionBounds = await options.evaluateAll((elements) => elements.map((element) => {
+          const { top, bottom } = element.getBoundingClientRect();
+          return { top, bottom };
+        }));
+        for (const [index, bounds] of optionBounds.entries()) {
+          if (index > 0) expect(bounds.top - optionBounds[index - 1]!.bottom).toBeGreaterThanOrEqual(4);
+        }
+        await expectTextContrast(list);
+        await expectTextContrast(save);
+      };
+
+      if (narrow) await chooseModel(/^Fixture Pro With a Deliberately Long Model/);
+      await showEfforts(["Low", "Medium", "High", "Extra High"]);
+      await capture("agent-defaults-dialog", narrow ? "effort-open-stress-target44csspx" : "effort-open");
+      await page.keyboard.press("Escape");
+      await chooseModel("Fixture Experimental");
+      await showEfforts([]);
+      if (!narrow) await capture("agent-defaults-dialog", "effort-unavailable");
+      await page.keyboard.press("Escape");
+      await chooseModel("Fixture Flash");
+      await showEfforts(["Quick", "Adaptive"]);
+      await list.getByRole("option", { name: "Adaptive", exact: true }).click();
+      await save.click();
+      await expect(dialog).toHaveCount(0);
+      await expect(row.locator(".setting-row-desc")).toHaveText("Fixture Flash, adaptive effort");
+    });
+  });
+}
 
 test("Agent Defaults explain an older server, no agents and a rejected save", async ({ page }) => {
   await useHarness(page, "light", { section: "behavior", defaults: "agent-missing" });
@@ -2494,3 +2708,53 @@ test.describe("Decision Model group", () => {
     });
   }
 });
+
+
+test("Codex Agent Defaults save a managed Latest choice independently of the displayed exact release", async ({ page }, testInfo) => {
+  await useHarness(page, "light", { section: "behavior", defaults: "agent-managed" });
+  const row = page.locator(".setting-row").filter({ has: page.getByText("Codex App Server", { exact: true }) });
+  await row.getByRole("button", { name: /^Edit…/ }).click();
+  const defaults = page.getByRole("dialog", { name: "Codex App Server Defaults" });
+  await defaults.getByRole("button", { name: /^Model:/ }).click();
+  const picker = page.getByRole("dialog", { name: "Model", exact: true });
+  await picker.getByRole("button", { name: "Sol", exact: true }).click();
+  const latest = picker.getByRole("radio", { name: "Sol Latest", exact: true });
+  await expect(latest).toHaveAccessibleDescription(/Currently GPT-6.2 Sol/);
+  await expect(picker.getByRole("radio", { name: "GPT-6.2 Sol", exact: true })).toBeInViewport({ ratio: 1 });
+  await expect(picker.getByRole("radio", { name: "GPT-6.1 Sol", exact: true })).toHaveCount(0);
+  await page.screenshot({ path: testInfo.outputPath("codex-managed-family.png") });
+  await latest.click();
+  await defaults.getByRole("button", { name: /^Reasoning Effort:/ }).click();
+  await page.getByRole("option", { name: "High", exact: true }).click();
+  await defaults.getByRole("button", { name: "Save Defaults" }).click();
+  await expect(defaults).toHaveCount(0);
+  await expect(row.locator(".setting-row-desc")).toContainText("Sol Latest");
+});
+
+for (const [width, theme] of [[1440, "light"], [390, "dark"]] as const) {
+  test(`Latest shows each machine's release in Agent Defaults at ${width}px`, async ({ page }, testInfo) => {
+    await page.setViewportSize({ width, height: 900 });
+    await useHarness(page, theme, { section: "behavior", defaults: "agent-managed-skew" });
+    const row = page.locator(".setting-row").filter({ has: page.getByText("Codex App Server", { exact: true }) });
+    await row.getByRole("button", { name: /^Edit…/ }).click();
+    const defaults = page.getByRole("dialog", { name: "Codex App Server Defaults" });
+    await defaults.getByRole("button", { name: /^Model:/ }).click();
+    const picker = page.getByRole("dialog", { name: "Model", exact: true });
+    await picker.getByRole("button", { name: "Sol", exact: true }).click();
+    const latest = picker.getByRole("radio", { name: "Sol Latest", exact: true });
+    const releases = /GPT-6\.2 Sol on Build Machine and GPT-6\.1 Sol on Laptop.*Release Validation Machine/;
+    await expect(latest).toHaveAccessibleDescription(releases);
+    await expect(latest).toBeInViewport({ ratio: 1 });
+    expect(await picker.evaluate(dialog => dialog.scrollWidth)).toBeLessThanOrEqual(width);
+    await page.screenshot({ path: testInfo.outputPath("latest-per-machine-picker.png") });
+    await latest.click();
+    await expect(defaults.getByText(releases)).toBeVisible();
+    await expect(defaults.getByRole("button", { name: "Save Defaults" })).toBeInViewport({ ratio: 1 });
+    expect(await defaults.evaluate(dialog => dialog.scrollWidth)).toBeLessThanOrEqual(width);
+    await page.screenshot({ path: testInfo.outputPath("latest-per-machine-selection.png") });
+    await defaults.getByRole("button", { name: /^Reasoning Effort:/ }).click();
+    await page.getByRole("option", { name: "High", exact: true }).click();
+    await defaults.getByRole("button", { name: "Save Defaults" }).click();
+    await expect(row.locator(".setting-row-desc")).toContainText(releases);
+  });
+}

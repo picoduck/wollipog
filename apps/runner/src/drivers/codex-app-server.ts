@@ -13,6 +13,7 @@
  */
 
 import {
+  ASSISTANT_MCP_SERVER_NAME,
   DEFAULT_QUESTION_FREE_TEXT_MAX_LENGTH,
   type AgentCapabilities,
   type AgentQuestion,
@@ -26,6 +27,8 @@ import {
 import { createHash } from "node:crypto";
 import { dirname, isAbsolute, join, posix } from "node:path";
 import { JsonRpcPeer, type RpcError } from "../jsonrpc.js";
+import { mcpElicitationResponse, normalizeMcpFormElicitation, type NormalizedQuestionRequest } from "../form-elicitation.js";
+import { assistantTranscriptReceiptKey } from "./assistant-tool-result.js";
 import { campaignOperationEvidence } from "../campaign-operation-evidence.js";
 import { BoundedNdjsonBuffer } from "../bounded-ndjson.js";
 import {
@@ -71,7 +74,7 @@ import {
   type CodexPermissionProfileBase,
 } from "../codex-permission-profile.js";
 import { readCodexRolloutCompletedCommand } from "./codex-rollout-proof.js";
-import { codexCliAdmission, codexCliAdmissionScript } from "./codex-cli-admission.js";
+import { codexCliAdmission, codexCliAdmissionInput, codexCliAdmissionScript } from "./codex-cli-admission.js";
 import {
   commandTargetsManagedWorktree,
   type ManagedWorktreeProtection,
@@ -727,7 +730,7 @@ export class CodexAppServerDriver implements Driver {
     }> = {},
   ) {
     this.sandboxProbeCommand = deps.sandboxProbeCommand ?? (() => codexSandboxProbeCommand());
-    this.processes = new ProviderProcessLedger({ cgroup: opts.reviewWriterCgroup });
+    this.processes = new ProviderProcessLedger({ cgroup: opts.reviewWriterCgroup, processOwnership: opts.processOwnership });
     this.cwd = opts.review ? prepareCodexReviewWorkingDirectory(opts.cwd) : opts.cwd;
     this.config = opts.config;
     this.spawn = deps.spawn ?? spawnAgent;
@@ -883,6 +886,18 @@ export class CodexAppServerDriver implements Driver {
             onFailure?.("provider history contains an unfinished exact command");
             return null;
           }
+          const admissionFailure = () => {
+            const own = timeline.findIndex((event) => event.kind === "admission" && event.own);
+            const firstCommand = timeline.findIndex((event) => event.kind === "command");
+            if (own === -1) return liveSawAdmissionCandidate
+              ? "provider history fenced by another admission or an unproven admission"
+              : "provider history admission not found";
+            if (firstCommand !== -1 && own > firstCommand &&
+                !timeline.slice(own + 1).some((event) => event.kind === "command")) {
+              return "provider history admission found after the command";
+            }
+            return "provider history fenced by another admission or ambiguous command ordering";
+          };
           if (matches.length !== 0) {
             // A same-head re-enqueue leaves an earlier successful command behind its own admission
             // (#3991), so a count cannot decide; provider order ties the landed command to this one.
@@ -891,6 +906,7 @@ export class CodexAppServerDriver implements Driver {
               candidate.providerTurnId === landed.turnId && candidate.providerItemId === landed.itemId);
             if (!match || (fence && (fence.providerThreadId !== this.threadId ||
                 fence.providerTurnId !== match.providerTurnId || fence.providerItemId !== match.providerItemId))) {
+              onFailure?.(admissionFailure());
               return null;
             }
             return match;
@@ -919,7 +935,7 @@ export class CodexAppServerDriver implements Driver {
                 ? "provider history did not prove successful completion of the exact command"
                 : successfulExactCommands.length > 1
                   ? "provider history contains ambiguous repeated successful exact commands"
-                  : "provider history did not prove the exact action admission before the successful command");
+                  : admissionFailure());
               return null;
             }
             liveProjectionRequiresAgreement = true;
@@ -963,6 +979,30 @@ export class CodexAppServerDriver implements Driver {
         boundedProviderCorrelationId(proof.providerAdmissionItemId) &&
         proof.providerAdmissionItemId !== proof.providerItemId
       ? proof : null;
+  }
+
+  private readonly pendingAdmissionItems = new Map<string, Json>();
+
+  workflowActionAdmissionRefusal(occurrenceId: string, commandDigest: string): string | null {
+    const refusal = 'Use the consume_workflow_decision MCP tool or one standalone literal "$WOLLIPOG_CLI" decision consume <id> --snapshot \'<json>\' [--action \'<json>\'] --json command; the snapshot must be inline literal JSON.';
+    const items = [...this.pendingAdmissionItems.values()];
+    // The arming request has no provider item id. With multiple running root commands we
+    // cannot tell whether the request came from the supported item or an opaque wrapper.
+    if (items.length > 1) return `Admission input is ambiguous while multiple root tools are running; wait for the other tools to finish and retry. ${refusal}`;
+    if (!this.turnId || items.length !== 1) return refusal;
+    const item = items[0]!;
+    if (!boundedProviderCorrelationId(item.id)) return refusal;
+    const input = item.type === "commandExecution"
+      ? typeof item.command === "string" ? codexCliAdmissionInput(codexCliAdmissionScript(item.command)) : null
+      : item.arguments;
+    if (input?.occurrenceId !== occurrenceId) return refusal;
+    // MCP proof requires the explicit action; only CLI proof derives an omitted --action
+    // from its completed provider response.
+    if (item.type === "mcpToolCall" && input.action === undefined) return refusal;
+    if (input.action !== undefined && (input.action?.kind !== "pr_merge_enqueue" ||
+        typeof input.action.command !== "string" ||
+        createHash("sha256").update(JSON.stringify({ kind: "pr_merge_enqueue", command: input.action.command }), "utf8").digest("hex") !== commandDigest)) return refusal;
+    return null;
   }
 
   agentTurnId(): string | null {
@@ -1416,6 +1456,7 @@ export class CodexAppServerDriver implements Driver {
 
   private setSteeringTurn(id: string | null): void {
     if (this.turnId === id) return;
+    this.pendingAdmissionItems.clear();
     this.turnId = id;
     this.cb.onSteeringTurnChanged?.();
   }
@@ -2453,8 +2494,8 @@ export class CodexAppServerDriver implements Driver {
     peer.onNotification("item/reasoning/summaryTextDelta", onReasoningDelta);
     peer.onNotification("item/reasoning/textDelta", onReasoningDelta);
     peer.onNotification("item/reasoning/delta", onReasoningDelta);
-    peer.onNotification("item/started", (p: Json) => this.onItem(p?.item, false, p?.threadId));
-    peer.onNotification("item/completed", (p: Json) => this.onItem(p?.item, true, p?.threadId));
+    peer.onNotification("item/started", (p: Json) => this.onItem(p?.item, false, p?.threadId, p?.turnId));
+    peer.onNotification("item/completed", (p: Json) => this.onItem(p?.item, true, p?.threadId, p?.turnId));
     // Guardian auto-review (approvalsReviewer=auto_review): surface the model's verdict so
     // the user can see that a boundary-crossing action was AI-reviewed rather than silently
     // auto-approved. One thought per review; genuine escalations arrive as requestApproval
@@ -2806,12 +2847,21 @@ export class CodexAppServerDriver implements Driver {
   }
 
   /** Map an item.started/completed payload to our normalized events. */
-  private onItem(item: Json, completed: boolean, threadId?: unknown): void {
+  private onItem(item: Json, completed: boolean, threadId?: unknown, turnId?: unknown): void {
     if (!item || this.disposed) return;
     const context = this.eventContext(threadId);
     if (!context.accepted) return;
     const parentToolUseId = context.parentToolUseId;
     const id = scopedCodexItemId(item.id, threadId, this.threadId) ?? "item";
+    // Keep full provider-owned input only while the root item is running. Display titles are
+    // truncated and cannot prove the CLI grammar. Other threads cannot authorize this session.
+    if (!parentToolUseId && threadId === this.threadId && this.turnId && turnId === this.turnId) {
+      if (completed) this.pendingAdmissionItems.delete(id);
+      else if (item.type === "commandExecution" || (item.type === "mcpToolCall" &&
+          item.server === "wollipog" && item.tool === "consume_workflow_decision")) {
+        this.pendingAdmissionItems.set(id, item);
+      }
+    }
     switch (item.type) {
       case "userMessage": {
         // A steered user message can arrive before the turn/steer response. Suppress both item
@@ -2935,6 +2985,11 @@ export class CodexAppServerDriver implements Driver {
           completed ? "completed" : "in_progress",
           parentToolUseId,
         );
+        if (completed && item.server === ASSISTANT_MCP_SERVER_NAME && !item.error && !item.result?.isError) {
+          const receiptKey = assistantTranscriptReceiptKey(item.result?.content?.[0]?.text);
+          if (receiptKey) this.cb.onEvent({ kind: "tool_call_update", toolCallId: id,
+            status: "completed", assistantReceiptKey: receiptKey, ...(parentToolUseId ? { parentToolUseId } : {}) });
+        }
         break;
       }
       case "todoList": {
@@ -3402,12 +3457,6 @@ interface PendingQuestion {
   response: (answers: Record<string, string | string[]>, action?: "submit" | "dismiss") => Json;
 }
 
-interface NormalizedQuestionRequest {
-  questions: AgentQuestion[];
-  response: (answers: Record<string, string | string[]>, action?: "submit" | "dismiss") => Json;
-}
-
-type McpElicitationAction = "accept" | "decline" | "cancel";
 const MAX_STRUCTURED_QUESTIONS = 20;
 /** How long the rejected-async-question steer may wait for Codex before the notice asks the user to
  * prompt the agent instead. */
@@ -3434,14 +3483,6 @@ export function diagnosticValue(value: unknown): string {
   if (value == null) return "?";
   const text = typeof value === "string" ? value : typeof value === "object" ? "[object]" : String(value);
   return text.length > MAX_DIAGNOSTIC_VALUE ? `${text.slice(0, MAX_DIAGNOSTIC_VALUE)}…` : text;
-}
-
-function finiteNumber(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
-}
-
-function nonnegativeInteger(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : undefined;
 }
 
 function distinctQuestionIds(questions: AgentQuestion[]): boolean {
@@ -3524,179 +3565,4 @@ export function normalizeCodexUserInput(params: Json): NormalizedQuestionRequest
       ])),
     }),
   };
-}
-
-interface NativeChoice {
-  label: string;
-  value: Json;
-}
-
-function enumChoices(schema: Json): NativeChoice[] | null {
-  let choices: NativeChoice[];
-  const titled = Array.isArray(schema?.oneOf) ? schema.oneOf : Array.isArray(schema?.anyOf) ? schema.anyOf : null;
-  if (titled) {
-    choices = titled.map((entry: Json) => ({
-      label: boundedString(entry?.title, MAX_QUESTION_ID) ?? "",
-      value: entry?.const,
-    }));
-  } else if (Array.isArray(schema?.enum)) {
-    const names = Array.isArray(schema.enumNames) && schema.enumNames.length === schema.enum.length
-      ? schema.enumNames
-      : schema.enum;
-    choices = schema.enum.map((value: Json, index: number) => ({
-      label: boundedString(names[index], MAX_QUESTION_ID) ?? "",
-      value,
-    }));
-  } else {
-    return null;
-  }
-  if (
-    choices.length === 0 || choices.length > MAX_QUESTION_OPTIONS ||
-    choices.some((choice) => !choice.label || typeof choice.value !== "string") ||
-    new Set(choices.map((choice) => choice.label)).size !== choices.length
-  ) return null;
-  return choices;
-}
-
-function inputFormat(value: unknown): AgentQuestion["inputFormat"] | null {
-  if (value == null) return "text";
-  return value === "email" || value === "uri" || value === "date" || value === "date-time"
-    ? value === "uri" ? "url" : value
-    : null;
-}
-
-/** Normalize the stable MCP form elicitation schema into Wollipog's structured question surface. */
-export function normalizeMcpFormElicitation(params: Json): NormalizedQuestionRequest | null {
-  const schema = params?.requestedSchema;
-  const properties = schema?.properties;
-  if (params?.mode !== "form" || schema?.type !== "object" || !properties || typeof properties !== "object" || Array.isArray(properties)) {
-    return null;
-  }
-  const entries = Object.entries(properties);
-  if (entries.length === 0 || entries.length > MAX_STRUCTURED_QUESTIONS) return null;
-  if (schema.required != null && (!Array.isArray(schema.required) || schema.required.some((key: unknown) => typeof key !== "string"))) {
-    return null;
-  }
-  const requiredKeys = (schema.required ?? []) as string[];
-  const propertyKeys = new Set(entries.map(([key]) => key));
-  if (new Set(requiredKeys).size !== requiredKeys.length || requiredKeys.some((key) => !propertyKeys.has(key))) return null;
-  const required = new Set(requiredKeys);
-  const questions: AgentQuestion[] = [];
-  const nativeValues = new Map<string, Map<string, Json>>();
-  const message = boundedString(params?.message, MAX_QUESTION_TEXT);
-  const serverName = boundedString(params?.serverName, MAX_QUESTION_HEADER);
-  if (!message || !serverName) return null;
-
-  for (const [id, raw] of entries) {
-    if (!boundedString(id, MAX_QUESTION_ID) || !raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-    const property = raw as Json;
-    const title = property.title == null ? undefined : boundedString(property.title, MAX_QUESTION_HEADER);
-    const description = property.description == null ? undefined : boundedString(property.description, MAX_QUESTION_TEXT);
-    if ((property.title != null && !title) || (property.description != null && !description)) return null;
-    const base = {
-      id,
-      ...(title ? { header: title } : {}),
-      question: description ?? title ?? id,
-      options: [] as AgentQuestion["options"],
-      required: required.has(id),
-      ...(questions.length === 0 ? { context: `${serverName}: ${message}` } : {}),
-    };
-
-    if (property.type === "boolean") {
-      const choices = [{ label: "True", value: true }, { label: "False", value: false }];
-      nativeValues.set(id, new Map(choices.map((choice) => [choice.label, choice.value])));
-      questions.push({ ...base, customAnswerError: "cannot be delivered because the provider requires one of its typed choices", options: choices.map(({ label }) => ({ label })) });
-      continue;
-    }
-
-    if (property.type === "array") {
-      const choices = enumChoices(property.items);
-      if (!choices) return null;
-      const minSelections = nonnegativeInteger(property.minItems) ?? 0;
-      const maxSelections = nonnegativeInteger(property.maxItems);
-      if (
-        (property.minItems != null && nonnegativeInteger(property.minItems) == null) ||
-        (property.maxItems != null && maxSelections == null) ||
-        (maxSelections != null && maxSelections < minSelections)
-      ) return null;
-      nativeValues.set(id, new Map(choices.map((choice) => [choice.label, choice.value])));
-      questions.push({
-        ...base,
-        multiSelect: true,
-        customAnswerError: "cannot be delivered because the provider requires an array of its typed choices",
-        options: choices.map(({ label }) => ({ label })),
-        minSelections,
-        ...(maxSelections != null ? { maxSelections } : {}),
-      });
-      continue;
-    }
-
-    if (property.type === "string") {
-      const choices = enumChoices(property);
-      if (choices) {
-        nativeValues.set(id, new Map(choices.map((choice) => [choice.label, choice.value])));
-        questions.push({ ...base, customAnswerError: "cannot be delivered because the provider requires one of its typed choices", options: choices.map(({ label }) => ({ label })) });
-        continue;
-      }
-      if (property.enum !== undefined || property.oneOf !== undefined || property.anyOf !== undefined) return null;
-      const minLength = nonnegativeInteger(property.minLength);
-      const providerMaxLength = nonnegativeInteger(property.maxLength);
-      if (
-        (property.minLength != null && minLength == null) ||
-        (property.maxLength != null && providerMaxLength == null)
-      ) return null;
-      const maxLength = Math.min(providerMaxLength ?? MAX_FREE_TEXT, MAX_FREE_TEXT);
-      if (minLength != null && minLength > maxLength) return null;
-      const format = inputFormat(property.format);
-      if (!format) return null;
-      questions.push({
-        ...base,
-        allowOther: true,
-        inputFormat: format,
-        ...(minLength != null ? { minLength } : {}),
-        maxLength,
-      });
-      continue;
-    }
-
-    if (property.type === "number" || property.type === "integer") {
-      const minimum = finiteNumber(property.minimum);
-      const maximum = finiteNumber(property.maximum);
-      if (
-        (property.minimum != null && minimum == null) ||
-        (property.maximum != null && maximum == null) ||
-        (minimum != null && maximum != null && minimum > maximum)
-      ) return null;
-      questions.push({
-        ...base,
-        allowOther: true,
-        inputFormat: property.type,
-        ...(minimum != null ? { minimum } : {}),
-        ...(maximum != null ? { maximum } : {}),
-      });
-      continue;
-    }
-    return null;
-  }
-
-  return {
-    questions,
-    response: (answers, action) => {
-      if (action === "dismiss" || (action == null && Object.keys(answers).length === 0)) {
-        return mcpElicitationResponse("cancel");
-      }
-      const content = Object.fromEntries(Object.entries(answers).map(([id, answer]) => {
-        const values = nativeValues.get(id);
-        if (Array.isArray(answer)) return [id, answer.map((label) => values?.get(label) ?? label)];
-        if (values) return [id, values.get(answer) ?? answer];
-        const question = questions.find((candidate) => candidate.id === id);
-        return [id, question?.inputFormat === "number" || question?.inputFormat === "integer" ? Number(answer) : answer];
-      }));
-      return mcpElicitationResponse("accept", content);
-    },
-  };
-}
-
-export function mcpElicitationResponse(action: McpElicitationAction, content: Json = null): Json {
-  return { action, content: action === "accept" ? content : null, _meta: null };
 }

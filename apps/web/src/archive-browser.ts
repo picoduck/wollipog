@@ -1,4 +1,8 @@
-import type { ArchiveSessionMetadata, SessionStatus, SessionView } from "@wollipog/protocol";
+import {
+  ARCHIVE_SESSION_TYPE_LABELS, archiveSessionSearch, archiveSessionSortTime, archiveSessionType, DEFAULT_ARCHIVE_SESSION_SORT,
+  type ArchiveSessionMetadata, type ArchiveSessionSearchScope, type ArchiveSessionSort, type ArchiveSessionTypeFilter,
+  type SessionStatus, type SessionView,
+} from "@wollipog/protocol";
 import { sessionAgentLabel } from "./components/agent-options.js";
 import { statusMeta } from "./status-meta.js";
 
@@ -6,11 +10,13 @@ export type ArchiveStateFilter = "archived" | "unarchived" | "all";
 
 export interface ArchiveBrowserFilters {
   query: string;
+  scope: ArchiveSessionSearchScope;
   project: string | null;
   location: string | null;
   agent: string | null;
   archive: ArchiveStateFilter;
   lifecycle: SessionStatus | "all";
+  type: ArchiveSessionTypeFilter;
 }
 
 /** The provider lifecycles a session can be filtered by, in the order the filter lists them. */
@@ -60,17 +66,29 @@ export function archiveSessionMetadata(
   };
 }
 
-export function stableArchiveOrder(left: SessionView, right: SessionView): number {
-  return right.updatedAt - left.updatedAt || left.id.localeCompare(right.id);
+const idEncoder = new TextEncoder();
+
+export function stableArchiveOrder(left: SessionView, right: SessionView, sort = DEFAULT_ARCHIVE_SESSION_SORT): number {
+  const byTime = archiveSessionSortTime(right, sort) - archiveSessionSortTime(left, sort);
+  if (byTime) return byTime;
+  // SQLite orders equal timestamps by the UTF-8 bytes of the session ID (BINARY collation).
+  const a = idEncoder.encode(left.id);
+  const b = idEncoder.encode(right.id);
+  for (let index = 0; index < Math.min(a.length, b.length); index++) {
+    if (a[index] !== b[index]) return a[index]! - b[index]!;
+  }
+  return a.length - b.length;
 }
 
 export function filterArchiveSessions(input: {
   sessions: Iterable<SessionView>;
   filters: ArchiveBrowserFilters;
+  sort?: ArchiveSessionSort;
   locationNames?: ReadonlyMap<string, string>;
   transcriptSessionIds?: ReadonlySet<string>;
 }): SessionView[] {
-  const query = input.filters.query.trim().toLocaleLowerCase();
+  const { scope, text } = archiveSessionSearch(input.filters.query, input.filters.scope);
+  const query = text.toLowerCase();
   const matchesArchive = (session: SessionView) => {
     if (input.filters.archive === "all") return true;
     const pendingArchive = session.archiveStatus === "stop_pending" || session.archiveStatus === "stop_failed";
@@ -80,13 +98,18 @@ export function filterArchiveSessions(input: {
   };
 
   return [...input.sessions].filter((session) => {
+    const type = archiveSessionType(session);
     if (!matchesArchive(session) ||
-        (input.filters.lifecycle !== "all" && session.status !== input.filters.lifecycle)) return false;
+        (input.filters.lifecycle !== "all" && session.status !== input.filters.lifecycle) ||
+        (input.filters.type !== "all" && type !== input.filters.type)) return false;
     const metadata = archiveSessionMetadata(session, input.locationNames);
     if (input.filters.project !== null && metadata.project !== input.filters.project) return false;
     if (input.filters.location !== null && metadata.location !== input.filters.location) return false;
     if (input.filters.agent !== null && metadata.agent !== input.filters.agent) return false;
     if (!query) return true;
+    if (scope === "id") return session.id.toLowerCase().includes(query);
+    const transcript = input.transcriptSessionIds?.has(session.id) ?? false;
+    if (scope === "transcripts") return transcript;
     const localText = [
       session.id,
       session.title,
@@ -94,10 +117,11 @@ export function filterArchiveSessions(input: {
       metadata.location,
       metadata.agent,
       ...lifecycleSearchLabels(session.status),
+      ARCHIVE_SESSION_TYPE_LABELS[type],
       session.archived ? "Archived" : "Not Archived",
     ].join("\n").toLocaleLowerCase();
-    return localText.includes(query) || Boolean(input.transcriptSessionIds?.has(session.id));
-  }).sort(stableArchiveOrder);
+    return localText.includes(query) || (scope === "all" && transcript);
+  }).sort((left, right) => stableArchiveOrder(left, right, input.sort));
 }
 
 /** Merge websocket upserts into the REST catalog without making ordering depend on arrival order.

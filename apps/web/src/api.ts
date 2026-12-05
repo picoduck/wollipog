@@ -1,4 +1,6 @@
-import type { WorkflowEventRetentionView, UpdateWorkflowEventRetentionRequest } from "@wollipog/protocol";
+import type { AssistantOwnerConfirmationResponse, AssistantThreadListResponse, OrchestratorCampaignBudgetDefault } from "@wollipog/protocol";
+import type { AssistantConnectionsView, AssistantConnection, AssistantGrant, AssistantActivity } from "./assistant-connections.js";
+import { assistantThreadRoutes } from "./assistant-threads.js";
 import type { OrchestratorCampaignBehaviorView, UpdateOrchestratorCampaignBehaviorRequest } from "@wollipog/protocol";
 import type {
   CampaignForgeRefreshResponse,
@@ -10,9 +12,13 @@ import type {
   SessionWorktreeCreateOperationSummary,
   SessionWorktreeCreateOperationView,
   AccessScopeChangePreview,
-  AddPodMemberRequest,
-  AppendPodContextRequest,
   ArchiveSessionMetadata,
+  ArchiveSessionSort,
+  ArchiveSessionSearchScope,
+  ArchiveSessionMatchSource,
+  ArchiveExactIdMatch,
+  ArchiveSessionFacets,
+  ArchiveSessionTypeFilter,
   ApprovalQueueItem,
   ApprovalQueueRejectRequest,
   ApprovalQueueRejectResult,
@@ -28,12 +34,10 @@ import type {
   BoardColumn,
   BoxView,
   ChildSessionRegistryPage,
-  CreatePodRequest,
   CreateProjectRequest,
   CreateAutomationRequest,
   CreateAutomationTriggerRequest,
   CreateOutboundEventSubscriptionRequest,
-  CreateRunRequest,
   CreateSessionRequest,
   CreateWorkspaceReferenceRequest,
   AddProjectLocationRequest,
@@ -41,10 +45,6 @@ import type {
   RenameProjectLocationRequest,
   CreateTranscriptShareRequest,
   CreateTranscriptShareResult,
-  CreateWorkflowDefinitionRequest,
-  CreateWorkflowArtifactRequest,
-  CreateWorkflowRunRequest,
-  CreateWorkflowRunResult,
   DeviceView,
   DescendantRequestView,
   DescendantRequestsView,
@@ -52,6 +52,9 @@ import type {
   ExternalSessionDescriptor,
   GitActionData,
   GitActionRequest,
+  PullRequestMergeReadinessResponse,
+  PullRequestMergeRequest,
+  PullRequestMergeResponse,
   GitDiffInfo,
   GitDiffScope,
   GitSummaryInfo,
@@ -66,11 +69,6 @@ import type {
   ResourceOwner,
   ParentControlMode,
   ParentControlDecisionPolicy,
-  PodContextEntry,
-  PodContextPage,
-  PodOrchestrationActionResult,
-  PodReconciliationActionResult,
-  PodView,
   ProjectResponse,
   ProjectsResponse,
   DeleteProjectResponse,
@@ -78,14 +76,11 @@ import type {
   PromptImageInput,
   PromptImageReference,
   ProviderLoginView,
+  AntigravitySetupView,
   ProviderCredentialImportSource,
   ProviderHomeLeaseInspection,
   QueuedPromptDraft,
   InvokeSessionCommandRequest,
-  RelayPodRequest,
-  RelayPodResult,
-  ReconcilePodRequest,
-  RunView,
   ReviewFindingsResponse,
   ReviewSessionsPage,
   RunnerCredentialSecret,
@@ -126,7 +121,6 @@ import type {
   SideChatView,
   ShellHistoryPage,
   ShellView,
-  StartPodOrchestrationRequest,
   SshConfigHost,
   TeamView,
   TranscriptShareView,
@@ -147,16 +141,9 @@ import type {
   WorkspaceReferenceCandidate,
   WorkspaceReferenceSearchLimit,
   WorkspaceReferenceSearchMatch,
-  WorkflowArtifact,
-  WorkflowArtifactPage,
-  WorkflowDefinition,
-  WorkflowInstanceDetail,
-  WorkflowInstanceView,
-  UpdatePodMemberRequest,
+  ArtifactPage,
   UpdateProjectRequest,
-  UpdatePodOrchestrationRequest,
   UpdateAutomationRequest,
-  DispatchWorkflowNodeResult,
   ControlPlaneInstanceInfo,
 } from "@wollipog/protocol";
 import {
@@ -307,6 +294,30 @@ async function uploadPromptImage(
 export function createApiClient(transport: ApiTransport) {
   const req = <T>(path: string, init?: RequestInit) => requestJson<T>(transport, path, init);
   const client = {
+  campaignClosureReports: () => req<{ reports: Array<{ occurrenceId: string; kind: string; campaignId: string;
+    campaignTitle: string | null; repository: string | null; pullRequest: number | null; issues: string[];
+    question: string; material: string; createdAt: number; acknowledgedAt: number | null }> }>("/api/campaign-closure-reports"),
+  acknowledgeCampaignClosureReport: (occurrenceId: string, kind: string) => req<{ ok: true }>(
+    `/api/campaign-closure-reports/${encodeURIComponent(occurrenceId)}/${encodeURIComponent(kind)}/acknowledge`, { method: "POST" }),
+
+  /** The owner's Assistant threads, read for navigation attention and pending owner confirmations. */
+  assistantConfirmationThreads: () => req<AssistantThreadListResponse>("/api/assistant-threads"),
+  /** Approve Once: the control plane runs the bound command, then answers with how it ended. */
+  approveAssistantConfirmation: (threadId: string, confirmationId: string) => req<AssistantOwnerConfirmationResponse>(
+    `/api/assistant-threads/${encodeURIComponent(threadId)}/confirmations/${encodeURIComponent(confirmationId)}/approve`, { method: "POST" }),
+  approveAssistantCampaign: (threadId: string, confirmationId: string, digest: string) => req<AssistantOwnerConfirmationResponse>(
+    `/api/assistant-threads/${encodeURIComponent(threadId)}/confirmations/${encodeURIComponent(confirmationId)}/approve-campaign`,
+    { method: "POST", body: JSON.stringify({ digest }) }),
+  approveAssistantAutomation: (threadId: string, confirmationId: string, digest: string) => req<AssistantOwnerConfirmationResponse>(
+    `/api/assistant-threads/${encodeURIComponent(threadId)}/confirmations/${encodeURIComponent(confirmationId)}/approve-automation`,
+    { method: "POST", body: JSON.stringify({ digest }) }),
+  reviseAssistantCampaignBudget: (threadId: string, confirmationId: string, digest: string, budget: OrchestratorCampaignBudgetDefault) =>
+    req<AssistantOwnerConfirmationResponse>(
+      `/api/assistant-threads/${encodeURIComponent(threadId)}/confirmations/${encodeURIComponent(confirmationId)}/campaign-budget`,
+      { method: "PUT", body: JSON.stringify({ digest, budget }) }),
+  denyAssistantConfirmation: (threadId: string, confirmationId: string) => req<AssistantOwnerConfirmationResponse>(
+    `/api/assistant-threads/${encodeURIComponent(threadId)}/confirmations/${encodeURIComponent(confirmationId)}/deny`, { method: "POST" }),
+
   usage: (input: {
     days: number;
     granularity?: UsageAggregationGranularity;
@@ -434,10 +445,18 @@ export function createApiClient(transport: ApiTransport) {
   refreshUsagePricing: () => req<{ pricing: UsagePricingStatus }>("/api/usage/pricing/refresh", { method: "POST" }),
   subscriptionUsage: () => req<SubscriptionUsageResponse>("/api/usage/subscriptions"),
 
-  refreshSubscriptionUsage: (target?: { runnerId: string; providerAccountId: string }) => req<SubscriptionUsageResponse>("/api/usage/subscriptions/refresh", {
-    method: "POST",
-    body: target ? JSON.stringify(target) : undefined,
-  }),
+  refreshSubscriptionUsage: (
+    target?: { runnerId: string; providerAccountId: string } | { runnerId: string; sourceId: string },
+    options?: { staleOnly?: boolean },
+  ) => {
+    const payload = target || options?.staleOnly !== undefined
+      ? { ...(target ?? {}), ...(options?.staleOnly !== undefined ? { staleOnly: options.staleOnly } : {}) }
+      : undefined;
+    return req<SubscriptionUsageResponse>("/api/usage/subscriptions/refresh", {
+      method: "POST",
+      body: payload ? JSON.stringify(payload) : undefined,
+    });
+  },
 
   usageDailyBudget: () => req<{ dailyBudget: UsageDailyBudgetPolicy }>("/api/usage/daily-budget"),
   updateUsageDailyBudget: (perUserUsd: number | null) =>
@@ -453,10 +472,6 @@ export function createApiClient(transport: ApiTransport) {
 
   /** The organization's archived-history retention (#2777). `previewDays` adds what that threshold
    * would prune, for confirming a change before it is saved. */
-  workflowEventRetention: (previewDays?: number) => req<WorkflowEventRetentionView>(
-    `/api/workflow-event-retention${previewDays === undefined ? "" : `?previewDays=${previewDays}`}`),
-  updateWorkflowEventRetention: (body: UpdateWorkflowEventRetentionRequest) =>
-    req<WorkflowEventRetentionView>("/api/workflow-event-retention", { method: "PUT", body: JSON.stringify(body) }),
   archivedHistoryRetention: (previewDays?: number) => req<ArchivedHistoryRetentionView>(
     `/api/archived-history-retention${previewDays === undefined ? "" : `?previewDays=${previewDays}`}`,
   ),
@@ -1087,7 +1102,7 @@ export function createApiClient(transport: ApiTransport) {
   answerQuestion: (id: string, body: { requestId: string; occurrenceId?: string; answers: Record<string, string | string[]>; action?: "submit" | "dismiss" }) =>
     req<SessionView>(`/api/sessions/${id}/answer`, {
       method: "POST",
-      body: JSON.stringify(body),
+      body: JSON.stringify({ ...body, action: body.action ?? "submit" }),
     }),
 
   rewind: (id: string, turn: number) =>
@@ -1155,6 +1170,9 @@ export function createApiClient(transport: ApiTransport) {
     archive: "archived" | "unarchived" | "all";
     lifecycle: SessionView["status"] | "all";
     q?: string;
+    sort?: ArchiveSessionSort;
+    type?: ArchiveSessionTypeFilter;
+    scope?: ArchiveSessionSearchScope;
   }) => {
     const query = new URLSearchParams();
     if (input.cursor !== undefined) query.set("cursor", input.cursor);
@@ -1164,13 +1182,19 @@ export function createApiClient(transport: ApiTransport) {
     query.set("archive", input.archive);
     if (input.lifecycle !== "all") query.set("lifecycle", input.lifecycle);
     if (input.q !== undefined) query.set("q", input.q);
+    if (input.sort !== undefined) query.set("sort", input.sort);
+    if (input.type !== undefined && input.type !== "all") query.set("type", input.type);
+    if (input.scope !== undefined && input.scope !== "all") query.set("scope", input.scope);
     return req<{
       sessions: SessionView[];
       snippets: Record<string, string>;
       metadata: Record<string, ArchiveSessionMetadata>;
+      matchSources?: Record<string, ArchiveSessionMatchSource[]>;
+      exactIdMatch?: ArchiveExactIdMatch | null;
       nextCursor: string | null;
       hasMore: boolean;
-      facets: { projects: string[]; locations: string[]; agents: string[] };
+      totalCount: number;
+      facets: ArchiveSessionFacets;
     }>(`/api/sessions/archive-page?${query.toString()}`);
   },
 
@@ -1191,10 +1215,18 @@ export function createApiClient(transport: ApiTransport) {
       { method: "POST", body: JSON.stringify(request) }),
   /** Authenticated Human-only change to a Full Control campaign's follow-up approval limit (#2940);
    * `null` clears it. Compare-and-set on the campaign's policy revision. */
+  returnOwnerResource: (id: string, occurrenceId: string) =>
+    req<import("@wollipog/protocol").WorkflowDecisionView>(
+      `/api/sessions/${encodeURIComponent(id)}/workflow-decisions/${encodeURIComponent(occurrenceId)}/return-to-orchestrator`,
+      { method: "POST", body: "{}" }),
   setCampaignFollowUpLimit: (id: string, acceptedFollowUps: number | null, expectedRevision: number) =>
     req<SessionView>(`/api/sessions/${encodeURIComponent(id)}/orchestrator-campaign/follow-up-limit`, {
       method: "POST",
       body: JSON.stringify({ acceptedFollowUps, expectedRevision }),
+    }),
+  setCampaignPause: (id: string, input: { action: "pause" | "resume"; resumeAt?: number | null }) =>
+    req<SessionView>(`/api/sessions/${encodeURIComponent(id)}/orchestrator-campaign/pause`, {
+      method: "POST", body: JSON.stringify(input),
     }),
   /** Campaign Status's Delete Merged Branches (#4146): Wollipog performs the campaign's approved
    * merged-branch deletions it still can, through the existing forge action. It approves nothing. */
@@ -1202,6 +1234,16 @@ export function createApiClient(transport: ApiTransport) {
     req<{ performed: number; refused: number }>(
       `/api/sessions/${encodeURIComponent(id)}/orchestrator-campaign/cleanup/delete-merged-branches`,
       { method: "POST", body: "{}" },
+    ),
+  inspectCampaignWorktreeRetirement: (id: string, childSessionId: string, path: string) =>
+    req<{ state: import("@wollipog/protocol").CampaignWorktreeRetirementState }>(
+      `/api/sessions/${encodeURIComponent(id)}/orchestrator-campaign/cleanup/worktree/inspect`,
+      { method: "POST", body: JSON.stringify({ childSessionId, path }) },
+    ),
+  confirmCampaignWorktreeRetirement: (id: string, childSessionId: string, state: import("@wollipog/protocol").CampaignWorktreeRetirementState) =>
+    req<{ retirement: import("@wollipog/protocol").SessionWorktreeRetirementResult }>(
+      `/api/sessions/${encodeURIComponent(id)}/orchestrator-campaign/cleanup/worktree/confirm`,
+      { method: "POST", body: JSON.stringify({ childSessionId, state }) },
     ),
   /** Authenticated Human-only change to a Full Control scope grant's selection count (#4102).
    * Compare-and-set on the campaign's policy revision. */
@@ -1372,134 +1414,10 @@ export function createApiClient(transport: ApiTransport) {
   reprocessSession: (id: string) =>
     req<SessionView>(`/api/sessions/${encodeURIComponent(id)}/reprocess`, { method: "POST" }),
 
-  createRun: (body: CreateRunRequest) =>
-    req<{ run: RunView; sessions: SessionView[] }>("/api/runs", {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
-
-  createPod: (body: CreatePodRequest) =>
-    req<{ pod: PodView; sessions: SessionView[] }>("/api/pods", {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
-
-  pod: (id: string) =>
-    req<{ pod: PodView; sessions: SessionView[] }>(`/api/pods/${encodeURIComponent(id)}`),
-
-  podContext: (id: string, before?: number, limit = 100) => {
-    const query = new URLSearchParams({ limit: String(limit) });
-    if (before !== undefined) query.set("before", String(before));
-    return req<PodContextPage>(`/api/pods/${encodeURIComponent(id)}/context?${query}`);
-  },
-
-  appendPodContext: (id: string, body: AppendPodContextRequest) =>
-    req<{ entry: PodContextEntry; created: boolean; pod: PodView }>(
-      `/api/pods/${encodeURIComponent(id)}/context`,
-      { method: "POST", body: JSON.stringify(body) },
-    ),
-
-  addPodMember: (id: string, body: AddPodMemberRequest) =>
-    req<{ pod: PodView; sessions: SessionView[] }>(`/api/pods/${encodeURIComponent(id)}/members`, {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
-
-  removePodMember: (id: string, sessionId: string) =>
-    req<{ pod: PodView; sessions: SessionView[] }>(
-      `/api/pods/${encodeURIComponent(id)}/members/${encodeURIComponent(sessionId)}`,
-      { method: "DELETE" },
-    ),
-
-  updatePodMember: (id: string, sessionId: string, body: UpdatePodMemberRequest) =>
-    req<{ pod: PodView; sessions: SessionView[] }>(
-      `/api/pods/${encodeURIComponent(id)}/members/${encodeURIComponent(sessionId)}`,
-      { method: "PATCH", body: JSON.stringify(body) },
-    ),
-
-  updatePodOrchestration: (id: string, body: UpdatePodOrchestrationRequest) =>
-    req<{ pod: PodView }>(`/api/pods/${encodeURIComponent(id)}/orchestration`, {
-      method: "PUT",
-      body: JSON.stringify(body),
-    }),
-
-  startPodOrchestration: (id: string, body: StartPodOrchestrationRequest) =>
-    req<PodOrchestrationActionResult>(`/api/pods/${encodeURIComponent(id)}/orchestration/start`, {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
-
-  stopPodOrchestration: (id: string) =>
-    req<{ pod: PodView }>(`/api/pods/${encodeURIComponent(id)}/orchestration/stop`, { method: "POST" }),
-
-  reconcilePod: (id: string, body: ReconcilePodRequest) =>
-    req<PodReconciliationActionResult>(`/api/pods/${encodeURIComponent(id)}/reconcile`, {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
-
-  relayPod: (id: string, body: RelayPodRequest) =>
-    req<RelayPodResult>(`/api/pods/${encodeURIComponent(id)}/relay`, {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
-
-  closePod: (id: string) =>
-    req<{ pod: PodView; sessions: SessionView[] }>(`/api/pods/${encodeURIComponent(id)}/close`, {
-      method: "POST",
-    }),
-
-  workflowDefinitions: () => req<WorkflowDefinition[]>("/api/workflows"),
-
-  workflowDefinition: (workflowId: string, version?: number) =>
-    req<WorkflowDefinition>(`/api/workflows/${encodeURIComponent(workflowId)}${version ? `?version=${version}` : ""}`),
-
-  createWorkflowDefinition: (body: CreateWorkflowDefinitionRequest) =>
-    req<WorkflowDefinition>("/api/workflows", { method: "POST", body: JSON.stringify(body) }),
-
-  createWorkflowDefinitionVersion: (workflowId: string, body: CreateWorkflowDefinitionRequest) =>
-    req<WorkflowDefinition>(`/api/workflows/${encodeURIComponent(workflowId)}/versions`, {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
-
-  createWorkflowRun: (body: CreateWorkflowRunRequest) =>
-    req<CreateWorkflowRunResult>("/api/workflow-runs", { method: "POST", body: JSON.stringify(body) }),
-
-  workflowInstances: (runId?: string) =>
-    req<WorkflowInstanceView[]>(`/api/workflow-instances${runId ? `?runId=${encodeURIComponent(runId)}` : ""}`),
-
-  workflowInstance: (instanceId: string) =>
-    req<WorkflowInstanceDetail>(`/api/workflow-instances/${encodeURIComponent(instanceId)}`),
-
-  dispatchWorkflowNode: (instanceId: string, nodeId: string, dispatchKey: string) =>
-    req<DispatchWorkflowNodeResult>(
-      `/api/workflow-instances/${encodeURIComponent(instanceId)}/nodes/${encodeURIComponent(nodeId)}/dispatch`,
-      { method: "POST", body: JSON.stringify({ dispatchKey }) },
-    ),
-
-  resolveWorkflowGate: (instanceId: string, nodeId: string, outcome: "success" | "failure") =>
-    req<WorkflowInstanceDetail>(
-      `/api/workflow-instances/${encodeURIComponent(instanceId)}/nodes/${encodeURIComponent(nodeId)}/resolve`,
-      { method: "POST", body: JSON.stringify({ outcome }) },
-    ),
-
-  createWorkflowArtifact: (body: CreateWorkflowArtifactRequest) =>
-    req<WorkflowArtifact>(body.kind === "screenshot" ? "/api/artifacts/screenshots" : "/api/artifacts", {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
-
-  workflowArtifact: (artifactId: string) =>
-    req<WorkflowArtifact>(`/api/artifacts/${encodeURIComponent(artifactId)}`),
-
   artifactExport: (artifactId: string) => artifactExport(transport, artifactId),
 
-  runWorkflowArtifacts: (runId: string, cursor?: string) =>
-    req<WorkflowArtifactPage>(`/api/runs/${encodeURIComponent(runId)}/artifacts${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`),
-
-  sessionWorkflowArtifacts: (sessionId: string, cursor?: string) =>
-    req<WorkflowArtifactPage>(`/api/sessions/${encodeURIComponent(sessionId)}/artifacts${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`),
+  sessionArtifacts: (sessionId: string, cursor?: string) =>
+    req<ArtifactPage>(`/api/sessions/${encodeURIComponent(sessionId)}/artifacts${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`),
 
   rediscover: (runnerId: string) =>
     req<{ ok: true }>(`/api/runners/${encodeURIComponent(runnerId)}/rediscover`, { method: "POST" }),
@@ -1571,6 +1489,33 @@ export function createApiClient(transport: ApiTransport) {
   cancelProviderLogin: (runnerId: string, operationId: string) =>
     req<{ login: ProviderLoginView }>(
       `/api/runners/${encodeURIComponent(runnerId)}/provider-logins/${encodeURIComponent(operationId)}`,
+      { method: "DELETE" },
+    ),
+
+  /** Google Antigravity setup (#4780). Each returns the runner's setup after the action; the
+   * authorization code is sent once and never kept. */
+  checkAntigravitySetup: (runnerId: string) =>
+    req<{ setup?: AntigravitySetupView }>(
+      `/api/runners/${encodeURIComponent(runnerId)}/antigravity-setup/check`, { method: "POST" }),
+
+  /** Install Google's latest release as the machine's managed copy, or update it (v404). */
+  installAntigravity: (runnerId: string) =>
+    req<{ setup?: AntigravitySetupView }>(
+      `/api/runners/${encodeURIComponent(runnerId)}/antigravity-setup/install`, { method: "POST" }),
+
+  startAntigravitySignIn: (runnerId: string) =>
+    req<{ setup?: AntigravitySetupView }>(
+      `/api/runners/${encodeURIComponent(runnerId)}/antigravity-setup/sign-in`, { method: "POST" }),
+
+  submitAntigravitySignInCode: (runnerId: string, operationId: string, code: string) =>
+    req<{ setup?: AntigravitySetupView }>(
+      `/api/runners/${encodeURIComponent(runnerId)}/antigravity-setup/sign-in/${encodeURIComponent(operationId)}/code`,
+      { method: "POST", body: JSON.stringify({ code }) },
+    ),
+
+  cancelAntigravitySignIn: (runnerId: string, operationId: string) =>
+    req<{ setup?: AntigravitySetupView }>(
+      `/api/runners/${encodeURIComponent(runnerId)}/antigravity-setup/sign-in/${encodeURIComponent(operationId)}`,
       { method: "DELETE" },
     ),
 
@@ -1767,6 +1712,15 @@ export function createApiClient(transport: ApiTransport) {
 
   /* Paired devices (revocable bearer credentials for dashboards). */
   listDevices: () => req<{ devices: DeviceView[] }>("/api/devices"),
+  /* Wollipog Assistant threads (#4664): every request lives in assistant-threads.ts. */
+  ...assistantThreadRoutes(req),
+  assistantConnections: () => req<AssistantConnectionsView>("/api/assistant-connections"),
+  createAssistantConnection: (body: {name: string; grant: AssistantGrant}) => req<{connection: AssistantConnection; token: string}>("/api/assistant-connections", {method: "POST", body: JSON.stringify(body)}),
+  configureAssistantConnection: (id: string, body: {name: string; grant: AssistantGrant; expectedRevision: number}) => req<{connection: AssistantConnection}>(`/api/assistant-connections/${encodeURIComponent(id)}/configure`, {method: "POST", body: JSON.stringify(body)}),
+  rotateAssistantConnection: (id: string) => req<{connection: AssistantConnection; token: string}>(`/api/assistant-connections/${encodeURIComponent(id)}/rotate`, {method: "POST", body: "{}"}),
+  revokeAssistantConnection: (id: string) => req<{connection: AssistantConnection}>(`/api/assistant-connections/${encodeURIComponent(id)}/revoke`, {method: "POST", body: "{}"}),
+  assistantConnectionActivity: (id: string) => req<{activity: AssistantActivity[]}>(`/api/assistant-connections/${encodeURIComponent(id)}/activity`),
+  renameAssistantInstallation: (name: string) => req<{id: string; name: string}>("/api/assistant-connections/installation", {method: "POST", body: JSON.stringify({name})}),
   /** Loopback-only: mints a device token, returned exactly once, plus whether a clickable
    * pairing link can work here (bundle served + bound beyond loopback). */
   pairDevice: (name: string, userId?: string) =>
@@ -1837,6 +1791,17 @@ export function createApiClient(transport: ApiTransport) {
   git: (id: string, body: GitActionRequest) =>
     req<GitActionData>(`/api/sessions/${id}/git`, { method: "POST", body: JSON.stringify(body) }),
 
+  /** #604: the readiness gate for enqueueing or merging the session's pull request. */
+  pullRequestMergeReadiness: (id: string) =>
+    req<PullRequestMergeReadinessResponse>(`/api/sessions/${encodeURIComponent(id)}/pull-request/merge-readiness`),
+
+  /** #604: enqueue or directly merge the session's pull request (Owner and Admin only). */
+  mergePullRequest: (id: string, body: PullRequestMergeRequest) =>
+    req<PullRequestMergeResponse>(`/api/sessions/${encodeURIComponent(id)}/pull-request/merge`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
   // Phase 2: fetch a parsed diff for the given scope (uncommitted / all_branch / last_turn).
   gitDiff: (id: string, scope: GitDiffScope) =>
     req<GitActionData>(`/api/sessions/${id}/git`, {
@@ -1868,7 +1833,8 @@ export function createApiClient(transport: ApiTransport) {
       body: JSON.stringify(body),
     }),
 
-  registerMachineWorkspace: (runnerId: string, body: { name: string; path: string }) =>
+  // The owner is the access it starts with (#4683); without one it is private to the person adding it.
+  registerMachineWorkspace: (runnerId: string, body: { name: string; path: string; owner?: ResourceOwner }) =>
     req<{ workspace: WorkspaceInfo }>(
       `/api/runners/${encodeURIComponent(runnerId)}/workspaces/register`,
       { method: "POST", body: JSON.stringify(body) },

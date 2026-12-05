@@ -174,6 +174,19 @@ test("an approved deletion is offered as Delete Merged Branches and performed th
   } finally { h.db.close(); }
 });
 
+test("approved branch cleanup rechecks transport authority before the existing forge action", async () => {
+  const h = await fixture({approveDeletion: true});
+  try {
+    observe(h, observed("a".repeat(40)), 100);
+    let allowed = true, checked = 0;
+    const result = await h.svc.deleteApprovedMergedBranches("root", () => allowed, async () => {checked++; allowed = false;});
+    assert.equal(checked, 1);
+    assert.equal(result.data?.performed, 0);
+    assert.equal(result.data?.refused, 1);
+    assert.equal(h.runnerRequests.filter(message => message.type === "forge_decision_action").length, 0);
+  } finally {h.db.close();}
+});
+
 test("an idle campaign with undelivered work and nothing scheduled reads Campaign Stuck, never Active (#4146)", async () => {
   const h = await fixture({ verify: false });
   try {
@@ -196,6 +209,23 @@ test("a pull request in the merge queue with a registered wake keeps an otherwis
     const projection = h.db.campaignProjection("root")!;
     assert.equal(h.db.getSession("root")?.status, "idle");
     assert.equal(h.db.getSession("child")?.status, "idle");
+    assert.equal(projection.status, "active");
+    assert.deepEqual(projection.activity?.live, ["merge_queue_wait"]);
+    assert.equal(projection.stuck, undefined);
+  } finally { h.db.close(); }
+});
+
+test("a child's registered PR watch keeps the campaign Active after a follow-up turn", async () => {
+  const h = await fixture({ verify: false });
+  try {
+    h.db.pullRequestWatches.register({ watchId: "watch-1", sessionId: "child", runnerId: "r", repository: "picoduck/wollipog",
+      number: 4200, headSha: "a".repeat(40), now: Date.now() });
+    h.db.appendEvent("child", { kind: "user_message", text: "Confirm the review status." }, Date.now());
+    h.db.appendEvent("child", { kind: "agent_message", text: "Review passed. CI is pending.", final: true }, Date.now());
+
+    const projection = h.db.campaignProjection("root")!;
+    assert.equal(h.db.getSession("child")?.pullRequestWatch?.state, "watching");
+    assert.equal(h.db.campaignChildWait("child", Date.now()), null, "the later report can reach the Orchestrator");
     assert.equal(projection.status, "active");
     assert.deepEqual(projection.activity?.live, ["merge_queue_wait"]);
     assert.equal(projection.stuck, undefined);

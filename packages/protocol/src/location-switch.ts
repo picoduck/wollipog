@@ -15,8 +15,11 @@ export type LocationSwitchAction = "switch" | "new_session";
 export type LocationSwitchRole = "offer" | "orchestrator" | "report_to_parent";
 
 /** The role split, from the two facts every caller has: the session's role and whether it has a parent. */
-export function locationSwitchRole(session: { role: "normal" | "orchestrator"; parentSessionId?: string | null }): LocationSwitchRole {
+export function locationSwitchRole(session: { role: "normal" | "orchestrator" | "assistant"; parentSessionId?: string | null }): LocationSwitchRole {
   if (session.role === "orchestrator") return "orchestrator";
+  // An Assistant thread's session works across Locations through its thread's tools; it never
+  // moves itself, so it reports the mismatch to its owner like a child reports to its parent.
+  if (session.role === "assistant") return "report_to_parent";
   return session.parentSessionId ? "report_to_parent" : "offer";
 }
 
@@ -146,6 +149,8 @@ export interface SessionLocationSwitchMessage {
   sessionId: string;
   workspaceId: string;
   workspacePath: string;
+  /** This registration is held by the control plane. The runner must fetch it again before use. */
+  registeredWorkspace?: true;
   repository: string;
   locationName: string;
   /** The approved occurrence; the runner records it with the switch for attribution. */
@@ -162,6 +167,25 @@ export interface SessionLocationSwitchResultMessage {
   sessionId: string;
   ok: boolean;
   error?: string;
+}
+
+/** Runner → control plane, over the authenticated runner channel. Looks up only a dispatched switch. */
+export interface RegisteredLocationSwitchLookupMessage {
+  type: "registered_location_switch_lookup";
+  requestId: string;
+  sessionId: string;
+  occurrenceId: string;
+  workspaceId: string;
+  repository: string;
+  /** The dispatch deadline applies when accepting, before a switch is durably pending. */
+  phase: "accept" | "apply";
+}
+
+export interface RegisteredLocationSwitchLookupResultMessage {
+  type: "registered_location_switch_lookup_result";
+  requestId: string;
+  /** The current registered path, only while the exact switch still has authority. */
+  workspacePath: string | null;
 }
 
 /** A branch name a request may ask to recover: Git's own rules are applied again by the runner. */

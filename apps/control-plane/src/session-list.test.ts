@@ -405,7 +405,7 @@ test("dashboard frames are byte bounded, share a principal snapshot, and invalid
     db.raw().prepare("UPDATE sessions SET title='Updated' WHERE id='s-0'").run();
     hub.addUiClient({ send() {} },{ principal: sessionListPrincipal,deviceId: null,uiProtocolVersion: PROTOCOL_VERSION,close() {} });
     assert.equal(reads,2);
-    const huge = { type: "snapshot" as const,runners: [],boxes: [],sessions: [{ ...original()[0]!,title: "x".repeat(MAX_UI_BUFFERED_BYTES) }],runs: [] };
+    const huge = { type: "snapshot" as const,runners: [],boxes: [],sessions: [{ ...original()[0]!,title: "x".repeat(MAX_UI_BUFFERED_BYTES) }] };
     assert.equal(serializeUiSnapshot(huge,true),null);
     assert.equal(serializeUiSnapshot(huge,false),null);
     db.raw().prepare("UPDATE sessions SET title=? WHERE id='s-0'").run("x".repeat(MAX_UI_BUFFERED_BYTES));
@@ -603,5 +603,32 @@ test("current and legacy serialized lists share bounded authorized reads without
     assert.equal(db.getSession("s-0")!.backgroundDeliveries![0]!.retryExhaustionAcknowledgedAt,20,
       "bounded attention summaries omit resolved deliveries while detail retains the audit");
     assert.equal(reads,2,"writes invalidate both cached views together");
+  } finally { db.close(); }
+});
+
+test("an agent's cached session list names accounts only by reference, and never serves a person (#4508)", () => {
+  const db=ControlPlaneDb.open(":memory:");
+  try {
+    seedSessionList(db,0);
+    db.createSession({ id: "child",runnerId: "r",workspaceId: null,agentId: null,title: "Child",useWorktree: false,
+      driver: "claude-code",config: {},providerAccountId: "first-person-example-com-1234",
+      providerAccountLabel: "first.person@example.com",now: 1 });
+    const agent: AgentPrincipal={ kind: "agent",actorId: "parent",organizationId: PERSONAL_ORGANIZATION_ID,
+      credentialSessionId: "parent",delegatedScope: db.sessionScope("child")! };
+    const read=(principal: HumanPrincipal | AgentPrincipal) =>
+      (JSON.parse(db.sessionListJsonForPrincipal(principal)) as { sessions: SessionView[] }).sessions.find((row) => row.id==="child")!;
+    const revision=db.sessionListRevision();
+    const asAgent=read(agent);
+    assert.doesNotMatch(db.sessionListJsonForPrincipal(agent),/first/u);
+    assert.equal(asAgent.providerAccountId,undefined);
+    assert.equal(asAgent.providerAccountLabel,undefined);
+    assert.match(asAgent.providerAccountRef ?? "",/^acct:[0-9a-f]{16}$/u);
+    const asPerson=read(sessionListPrincipal);
+    assert.equal(asPerson.providerAccountId,"first-person-example-com-1234","the agent's narrowed entry never serves a person");
+    assert.equal(asPerson.providerAccountLabel,"first.person@example.com");
+    assert.equal(asPerson.providerAccountRef,undefined);
+    assert.equal(read(agent).providerAccountLabel,undefined,"nor does the person's full entry serve the agent");
+    assert.equal(db.listSessionsForPrincipal(agent).find((row) => row.id==="child")!.providerAccountId,undefined);
+    assert.equal(db.sessionListRevision(),revision,"every read came from the same cached revision");
   } finally { db.close(); }
 });

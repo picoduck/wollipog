@@ -1,5 +1,7 @@
 /** Runner-local provisioning for the provider-neutral Wollipog CLI and MCP surface. */
 
+import { assistantLaunchArgs, assistantLaunchSupported, assistantMcpConfigPath, writeAssistantMcpConfig } from "./assistant-launch.js";
+import { ASSISTANT_RELAY_ENDPOINT_ENV, ASSISTANT_RELAY_KEY_ENV } from "./assistant-proxy.js";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { spawn } from "node:child_process";
 import {
@@ -80,6 +82,7 @@ import {
 import {
   AGENT_CONTROL_RELAY_ENDPOINT_ENV,
   AGENT_CONTROL_RELAY_KEY_ENV,
+  AGENT_CONTROL_RELAY_KEY_FILE_ENV,
   type AgentControlRelayRequest,
   type AgentControlRelayResponse,
 } from "./agent-control-relay.js";
@@ -100,6 +103,7 @@ const AGENT_CONTROL_ENV_KEYS = [
   "WOLLIPOG_SESSION_CREDENTIAL_READY_FILE",
   AGENT_CONTROL_RELAY_ENDPOINT_ENV,
   AGENT_CONTROL_RELAY_KEY_ENV,
+  AGENT_CONTROL_RELAY_KEY_FILE_ENV,
   AGENT_CONTROL_RELAY_FIFO_ENV,
   "WOLLIPOG_CLI",
   "WOLLIPOG_CLI_ARGS",
@@ -277,6 +281,11 @@ async function installWslHelper(distro: string): Promise<void> {
 export function agentControlTokenPath(configDir: string, sessionId: string): string {
   assertSafeSessionFileId(sessionId);
   return join(configDir, `${sessionId}.token`);
+}
+
+function agentControlRelayKeyPath(configDir: string, sessionId: string): string {
+  assertSafeSessionFileId(sessionId);
+  return join(configDir, `${sessionId}.relay-key`);
 }
 
 export function agentControlMcpConfigPath(configDir: string, sessionId: string): string {
@@ -481,7 +490,7 @@ function controlPlaneUpdateRequired(
  * socket and are scrubbed from durable session metadata by the existing env policy. */
 export function provisionAgentControl(
   spec: Pick<SessionLaunchSpec, "sessionId" | "driver" | "context" | "executionTarget" | "command" | "args" | "env"> &
-    Partial<Pick<SessionLaunchSpec, "config" | "acpSessionContext" | "workspacePath" | "uiEvidenceReviewer">> &
+    Partial<Pick<SessionLaunchSpec, "config" | "acpSessionContext" | "workspacePath" | "uiEvidenceReviewer" | "assistant">> &
     // Persisted session metadata written before protocol v164 has no `integrationIsolation`, and a
     // resume re-provisions from exactly that metadata. Accept its absence here and resolve it to the
     // conservative value for the shape below, rather than forcing callers to invent one.
@@ -505,12 +514,49 @@ export function provisionAgentControl(
     /** The same relay's FIFO channel directory, for a CLI inside a provider sandbox that refuses
      * every socket (#3270). Absent where the runner did not establish one. */
     providerRelayFifo?: string;
+    /** Native Antigravity only. Supply the stdio server for this launch without persisting it in
+     * the session's ACP configuration. The provider starts it outside its own terminal sandbox. */
+    onAntigravityMcp?: (server: AcpMcpStdioServer) => void;
     /** Operator-configured Project Locations exposed read-only to an Orchestrator. */
     orchestratorProjectPaths?: string[];
+    /** The runner's Assistant thread proxies (#4663). Required to launch an `assistant` session. */
+    assistantProxy?: { provision(sessionId: string, cpUrl: string): Promise<{ endpoint: string; relayKey: string }> };
+    /** Where Claude Code's proxy server entry is written: the runner's hook state directory, which
+     * every sandboxed launch hides from other sessions. Defaults to the agent-control directory. */
+    assistantConfigDir?: string;
   },
   log: (message: string) => void,
   host: AgentControlHost,
 ): Promise<void> | void {
+  // An Assistant thread's session (#4663) gets no agent-control server, CLI or credential: it acts
+  // only through its thread's audited Assistant connection, under the thread's grant and limits.
+  if (spec.assistant) {
+    if (isOrchestratorLaunch(spec) || spec.uiEvidenceReviewer) throw new Error("an Assistant thread's session has no other role");
+    if ((spec.context?.kind ?? "native") !== "native" || (spec.executionTarget && spec.executionTarget.adapter !== "host")) {
+      throw new Error("Wollipog Assistant threads run only on a Machine's native Claude Code or Codex");
+    }
+    // Refuse before any credential exists, never launching without the thread's tools.
+    if (!assistantLaunchSupported(spec.driver)) {
+      throw new Error("Wollipog Assistant threads run only on Claude Code or Codex. Start the thread with one of them.");
+    }
+    if (!runnerSupportsProtocol(config.controlPlaneProtocolVersion, "assistantRole")) {
+      throw new Error("Wollipog Assistant threads need a newer Wollipog control plane. Update Wollipog, then start the thread again.");
+    }
+    const proxy = config.assistantProxy;
+    if (!proxy) throw new Error("this runner cannot proxy Wollipog Assistant tools");
+    const cpUrl = deriveControlPlaneHttpUrl(config.controlPlaneUrl, config.allowInsecureTransport);
+    return (async () => {
+      // The adapter gets only the relay endpoint and key; the credential stays in runner memory.
+      const relay = await proxy.provision(spec.sessionId, cpUrl);
+      const mcp = { ...runnerReentryCommand(host, "--assistant-mcp"),
+        env: { [ASSISTANT_RELAY_ENDPOINT_ENV]: relay.endpoint, [ASSISTANT_RELAY_KEY_ENV]: relay.relayKey } };
+      const configFile = spec.driver === "claude-code" ? assistantMcpConfigPath(config.assistantConfigDir ?? host.configDir, spec.sessionId) : undefined;
+      // Claude Code reads them from its private config file; Codex forwards them by name.
+      if (configFile) writeAssistantMcpConfig(configFile, mcp);
+      else Object.assign(spec.env, mcp.env);
+      spec.args = assistantLaunchArgs(spec.driver, spec.args, { ...mcp, configFile }, spec.assistant?.guide);
+    })();
+  }
   const supported = runnerSupportsProtocol(config.controlPlaneProtocolVersion, "sessionAgentControl");
   const codexDriver = spec.driver === "codex" || spec.driver === "codex-app-server";
   // A session `wollipog` entry from an earlier launch is re-derived below, never carried over: its
@@ -665,12 +711,15 @@ export function provisionAgentControl(
   const cpUrl = deriveControlPlaneHttpUrl(config.controlPlaneUrl, config.allowInsecureTransport);
   const tokenFile = agentControlTokenPath(host.configDir, spec.sessionId);
   const readyFile = agentControlReadyPath(host.configDir, spec.sessionId);
+  const relayKeyFile = agentControlRelayKeyPath(host.configDir, spec.sessionId);
   const providerRelay = config.executionIsolationMode === "provider" && nativeHostExecution;
   if (providerRelay && !config.providerRelayEndpoint) {
     throw new Error("provider-mode Agent Control requires a runner relay endpoint");
   }
   if (!providerRelay) agentControlMemory.delete(spec.sessionId);
   const memory = providerRelay ? ensureAgentControlMemory(spec.sessionId, cpUrl) : null;
+  const fileBackedRelay = providerRelay && spec.driver === "acp" && config.onAntigravityMcp !== undefined;
+  if (!fileBackedRelay) rmSync(relayKeyFile, { force: true });
   const token = memory?.token ?? (wslOrchestrator ? rotateSessionToken(tokenFile) : sessionToken(tokenFile));
   const tokenHash = memory?.tokenHash ?? createHash("sha256").update(token).digest("hex");
   // Every registration gets a fresh positive-ack fence, including reconnect/resume with the same
@@ -749,12 +798,24 @@ export function provisionAgentControl(
   const cliPath = agentControlCliPath(host.configDir, spec.sessionId);
   const nativeWindows = (host.platform ?? process.platform) === "win32";
   if (!nativeWindows) writeCliLauncher(cliPath, cli.command, cli.args);
+  if (memory && fileBackedRelay) {
+    // ACP serializes MCP environment values in the session request. Keep both the request and
+    // agy's environment free of credential bytes. This file grants only the existing relay
+    // authority. The registered control-plane bearer stays in runner memory.
+    try {
+      protectedWrite(relayKeyFile, memory.relayKey);
+    } catch {
+      throw new Error("Wollipog MCP tools could not be attached because the runner could not prepare the session relay credential.");
+    }
+  }
   const transportEnv: Record<string, string> = memory
     ? {
         WOLLIPOG_CONTROL_PLANE_URL: cpUrl,
         WOLLIPOG_SESSION_ID: spec.sessionId,
         [AGENT_CONTROL_RELAY_ENDPOINT_ENV]: config.providerRelayEndpoint!,
-        [AGENT_CONTROL_RELAY_KEY_ENV]: memory.relayKey,
+        ...(fileBackedRelay
+          ? { [AGENT_CONTROL_RELAY_KEY_FILE_ENV]: relayKeyFile }
+          : { [AGENT_CONTROL_RELAY_KEY_ENV]: memory.relayKey }),
       }
     : {
         WOLLIPOG_CONTROL_PLANE_URL: cpUrl,
@@ -847,6 +908,17 @@ export function provisionAgentControl(
         spec.env[PI_ORCHESTRATOR_PRESET_TOOLS_ENV] = "1";
       }
     }
+  } else if (spec.driver === "acp" && config.onAntigravityMcp) {
+    // The general adapter reads its role from the environment. Override any inherited marker.
+    spec.env[ORCHESTRATOR_ENV_KEY] = "";
+    config.onAntigravityMcp({
+      type: "stdio",
+      name: "wollipog",
+      ...runnerReentryCommand(host, "--agent-control-mcp"),
+      // The stdio process uses the same session credential and control-plane policies as the
+      // CLI. Do not pass the FIFO: that transport is for a command under the provider's sandbox.
+      env: Object.fromEntries([...Object.keys(transportEnv), ORCHESTRATOR_ENV_KEY].map((name) => [name, { fromEnv: name }])),
+    });
   }
 
   if (spec.driver === "claude-code") {
@@ -869,7 +941,8 @@ export function provisionAgentControl(
       ...(memory ? { forwardEnv: true } : {}),
     }, host.readCodexMcpInventory, log, config.onProcess);
   }
-  log(`agent control ${spec.sessionId}: CLI${["claude-code", "pi"].includes(spec.driver ?? "") || (orchestrator && spec.driver === "acp") ? " and MCP" : ""} provisioned`);
+  log(`agent control ${spec.sessionId}: CLI${["claude-code", "pi"].includes(spec.driver ?? "") ||
+    (spec.driver === "acp" && (orchestrator || config.onAntigravityMcp)) ? " and MCP" : ""} provisioned`);
   if (codexDriver && orchestrator && host.readCodexMcpInventory) {
     return provisionOrchestratorCodexDirectTools(spec, presetPermissions && strictProjectIsolation,
       host.readCodexMcpInventory, log, config.onProcess);
@@ -1052,10 +1125,12 @@ export function removeAgentControlFiles(sessionId: string, configDir: string): v
   registrationAnswers.delete(sessionId);
   for (const file of [
     agentControlTokenPath(configDir, sessionId),
+    agentControlRelayKeyPath(configDir, sessionId),
     agentControlMcpConfigPath(configDir, sessionId),
     agentControlReadyPath(configDir, sessionId),
     piAgentControlExtensionPath(configDir, sessionId),
     agentControlCliPath(configDir, sessionId),
+    assistantMcpConfigPath(configDir, sessionId),
   ]) {
     try { rmSync(file, { force: true }); } catch { /* Best effort after session deletion. */ }
   }
@@ -1068,7 +1143,7 @@ export function sweepAgentControlFiles(configDir: string): number {
   let removed = sweepAgentControlFifoRelays(agentControlFifoRelayBase(configDir));
   for (const entry of readdirSync(configDir, { withFileTypes: true })) {
     if (!entry.isFile() ||
-        !([".token", ".mcp.json", ".ready", ".cli", PI_AGENT_CONTROL_EXTENSION_SUFFIX].some((suffix) => entry.name.endsWith(suffix)) ||
+        !([".token", ".relay-key", ".mcp.json", ".assistant-mcp.json", ".ready", ".cli", PI_AGENT_CONTROL_EXTENSION_SUFFIX].some((suffix) => entry.name.endsWith(suffix)) ||
           STAGED_AGENT_CONTROL_FILE_PATTERN.test(entry.name))) continue;
     rmSync(join(configDir, entry.name), { force: true });
     removed++;

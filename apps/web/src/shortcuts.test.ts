@@ -21,6 +21,7 @@ import {
 } from "./shortcuts.js";
 import { GLOBAL_VIEW_ITEMS } from "./navigation.js";
 import { SESSION_TOOLS } from "./session-tools.js";
+import { SIDE_PANEL_CHORDS } from "./components/right-panel-state.js";
 
 function key(
   value: string,
@@ -49,8 +50,6 @@ test("shortcut matching accepts either primary modifier and rejects modifier dri
   assert.equal(matchesShortcut(key("g", { ctrlKey: true }), "open-review"), false);
   assert.equal(matchesShortcut(key("?", { shiftKey: true }), "shortcut-reference"), true);
   assert.equal(matchesShortcut(key("?"), "shortcut-reference"), false);
-  assert.equal(matchesShortcut(key("Enter", { ctrlKey: true }), "submit-run"), true);
-  assert.equal(matchesShortcut(key("Enter", { metaKey: true }), "relay-pod-note"), true);
   assert.equal(matchesShortcut(key("Escape", { ctrlKey: true }), "exit-terminal"), true);
   assert.equal(matchesShortcut(key("Escape", { metaKey: true }), "exit-terminal"), false,
     "terminal focus exits with literal Control, not Command");
@@ -262,21 +261,18 @@ test("the collision check reports a contextual binding that shadows Search on on
     : definition);
   assert.deepEqual(coActiveCollisions(before, false), ["search / session-reading-previous-session: Ctrl+K"]);
   assert.deepEqual(coActiveCollisions(before, true), []);
-  // Scopes that are never live together may reuse keys: the Run dialog and Pod detail both submit.
-  assert.equal(shortcutDisplay("submit-run", false), shortcutDisplay("relay-pod-note", false));
 });
 
 test("PR4 rail, search, create, and focus-zone shortcuts replace the retired sidebar binding", () => {
   const expected = [
     ["navigate-inbox", "1"],
-    ["navigate-automations", "2"],
-    ["navigate-projects", "3"],
-    ["navigate-runs", "4"],
-    ["navigate-pods", "5"],
-    ["navigate-connections", "6"],
-    ["navigate-skills", "7"],
-    ["navigate-archived", "8"],
-    ["navigate-usage", "9"],
+    ["navigate-assistants", "2"],
+    ["navigate-automations", "3"],
+    ["navigate-projects", "4"],
+    ["navigate-connections", "5"],
+    ["navigate-skills", "6"],
+    ["navigate-archived", "7"],
+    ["navigate-usage", "8"],
     ["toggle-sessions-view", "b"],
     ["focus-inbox-search", "/"],
     ["new-session", "c"],
@@ -292,21 +288,21 @@ test("global rail numbering stays aligned with its navigation shortcuts", () => 
   const shortcutIdByView = {
     inbox: "navigate-inbox",
     projects: "navigate-projects",
-    runs: "navigate-runs",
-    pods: "navigate-pods",
     automations: "navigate-automations",
     usage: "navigate-usage",
     runners: "navigate-connections",
     archived: "navigate-archived",
     skills: "navigate-skills",
+    assistants: "navigate-assistants",
   } as const;
   for (const [index, item] of GLOBAL_VIEW_ITEMS.entries()) {
     const id = shortcutIdByView[item.id];
     if (id === null) {
-      assert.ok(index >= 9, `${item.name} has no digit shortcut, so it must sit past the numbered nine`);
+      assert.ok(index >= 10, `${item.name} has no digit shortcut, so it must sit past the numbered ten`);
       continue;
     }
-    assert.equal(shortcut(id).binding.key, String(index + 1), item.name);
+    // The tenth destination answers 0, as the rail numbers it (`railDigitForIndex`).
+    assert.equal(shortcut(id).binding.key, index === 9 ? "0" : String(index + 1), item.name);
     // The shortcut reference labels each destination with the name the rail and page use.
     assert.equal(shortcut(id).label, item.name);
   }
@@ -368,6 +364,25 @@ test("the reference puts the current page's group first and marks only that one"
   }
   assert.equal(shortcutGroupForScope("Sessions"), null);
   assert.equal(shortcutGroupForScope("Run dialog"), null);
+});
+
+test("an Assistant thread documents its available shortcuts in its own group", () => {
+  const groups = shortcutReferenceGroups({
+    scope: "Global",
+    availability: { ...AVAILABLE, sessionOpen: false, assistantThreadOpen: true },
+    keys: referenceKeys,
+  });
+  const thread = groups[0]!;
+  assert.equal(thread.group, "Assistant Thread");
+  assert.equal(thread.note, null);
+  assert.deepEqual(thread.rows.map(({ label, reason, description }) => [label, reason, description]), [
+    ["Steer Active Turn", null, "While the assistant is working, sends your message into its current turn."],
+    ["Stop Turn", null, "Stops the assistant's current turn. Sessions it launched keep running."],
+    ["Side Panel", null, "Opens or closes the thread's side panel and remembers the last tab."],
+  ]);
+  const session = groups.find((group) => group.group === "Session")!;
+  assert.deepEqual(session.rows, []);
+  assert.equal(session.note, "Session tools are available after Open as Session.");
 });
 
 test("without a session the Session groups carry one note and no per-row session reason", () => {
@@ -526,6 +541,7 @@ test("the Side Panel toggle and every tool have one chord in the reference that 
     .find((group) => group.group === "Session")!;
   for (const tool of SESSION_TOOLS) {
     // Session Tools is the launcher, which the toggle reaches; the issue leaves its own chord optional.
+    // Launched Sessions exists only on an Assistant thread, whose header toggle opens it (#4776).
     if (tool.id !== "launcher") assert.ok(tool.shortcut, `${tool.name} has a chord`);
   }
   const chords: ShortcutId[] = ["toggle-side-panel", ...SESSION_TOOLS.flatMap((tool) => tool.shortcut ? [tool.shortcut] : [])];

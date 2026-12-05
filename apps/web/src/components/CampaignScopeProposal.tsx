@@ -1,3 +1,4 @@
+import { CampaignSection } from "./CampaignSections.js";
 import React, { useId } from "react";
 import { scopeProposalRepositoryConstraints, type CampaignScopeCheckView, type CampaignScopeProposal, type CampaignScopeProposalView, type FullControlScopeGrant,
   type ScopeProposalCheck as ScopeProposalCheckName } from "@wollipog/protocol";
@@ -41,6 +42,7 @@ function checkedBy(proposal: CampaignScopeProposal): string {
       : "Deterministic checks only. It named only issues your message references, so no model was asked.";
   }
   switch (proposal.ownerCause) {
+    case "issue_ceiling_exceeded": return "The Decision Model confirmed the proposal against your message, but the matching issues exceed Maximum Issues, so it needs your approval.";
     case "proposal_unstructured": return "Deterministic checks, then your approval: the Orchestrator's machine can't send a structured proposal.";
     case "repository_name_unresolved": return "Deterministic checks, then your approval: a repository your message names matches nothing or several, so no repository limit applies and no model was asked.";
     case "constraint_check_uncertain": return `Deterministic checks, then the Decision Model couldn't confirm ${list}, so it needs your approval.`;
@@ -109,10 +111,8 @@ export function CampaignScopeProposalSection({ grant, proposals, ceilingsShown =
    * section leaves those two rows out instead of repeating them. */
   ceilingsShown?: boolean;
 }) {
-  const headingId = useId();
   const repository = grant.ceilings.repositories[0] ?? "";
-  return <section className="campaign-detail-section" aria-labelledby={headingId}>
-    <h3 id={headingId} className="section-title">Scope Proposal</h3>
+  return <CampaignSection title="Scope Proposal" className="campaign-detail-section">
     {!proposals.length && <Notice tone="info" title="Waiting for the Orchestrator's Proposal">
       The Orchestrator reads your first message and proposes the campaign's issue scope. Nothing is dispatched until it is admitted.
     </Notice>}
@@ -129,5 +129,5 @@ export function CampaignScopeProposalSection({ grant, proposals, ceilingsShown =
         {view.check ? <ScopeProposalCheck check={view.check} /> : null}
       </article>;
     })}
-  </section>;
+  </CampaignSection>;
 }

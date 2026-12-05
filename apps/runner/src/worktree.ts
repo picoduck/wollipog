@@ -34,6 +34,10 @@ import type {
 } from "@wollipog/protocol";
 import type { WorktreeHookSnapshot } from "./worktree-setup.js";
 import { runContextCommand } from "./context-command.js";
+import { patchDeliveryContains, type WorktreePatchDeliveryProof } from "./worktree-patch-delivery.js";
+import { runWorktreeHistoryGit } from "./worktree-history-git.js";
+import { CONTAINMENT_FETCH_GIT_CONFIG, CONTAINMENT_FETCH_GIT_ENV } from "./worktree-forge-fetch.js";
+export { CONTAINMENT_FETCH_GIT_CONFIG, CONTAINMENT_FETCH_GIT_ENV } from "./worktree-forge-fetch.js";
 import { oversizedTurnDiffSummary } from "./history-event-bound.js";
 import {
   captureWorktreeTree,
@@ -108,6 +112,8 @@ export interface WorktreeHandle {
   /** The ref a newly created worktree started from when it was not the primary checkout's HEAD:
    * the fetched remote default branch, because HEAD was strictly behind it (#4288). */
   baseRef?: string;
+  /** Safe explanation when the remote check failed and this worktree started at HEAD. */
+  baseFallbackWarning?: string;
 }
 
 /** A session-requested worktree keeps its user-selected Git identity instead of deriving either
@@ -131,6 +137,10 @@ export interface RequestedWorktreeOptions extends WorktreeOptions {
   /** Awaited once Git has registered the worktree `reserveWorktree` announced, before it holds any
    * file, so what the caller reserved is tied to what resulted before there is anything to lose. */
   materializedWorktree?: (path: string) => Promise<void>;
+  /** Whether the caller's own records prove the worktree registered at `path` on `branch` is its own,
+   * and no one else holds it (#4209). Only then may a registration whose directory has gone be dropped
+   * and the worktree made again: a slot's path alone says nothing about who made what is there. */
+  ownsMissingRegistration?: (path: string, branch: string) => boolean;
 }
 
 export interface WorktreeCleanupRecord {
@@ -159,9 +169,17 @@ export interface WorktreeCleanupRecord {
    * session and its checkpoint generation remain live. */
   auxiliaryWorktreeRollback?: boolean;
   /** Exact initiating lifecycle. Startup replay preserves rather than replaces this value. */
-  trigger?: "explicit_discard" | "archive_retirement" | "pull_request_reconciliation" | "session_delete" | "creation_rollback";
+  trigger?: "explicit_discard" | "archive_retirement" | "pull_request_reconciliation" | "external_removal" | "session_delete" | "creation_rollback";
+  /** Preserve attribution when an archive request strengthens a pending explicit intent. */
+  initiatingTrigger?: WorktreeCleanupRecord["trigger"] | "legacy_unknown";
   /** Explicit discard/reconciliation retains Git safety checks; deletion/rollback keeps legacy force cleanup. */
   removalMode?: "safe" | "force";
+  /** Human-only, one directory generation. Delivery is waived, but all branch refs are kept. */
+  ownerConfirmation?: {
+    state: import("@wollipog/protocol").CampaignWorktreeRetirementState;
+    userId: string;
+    at: number;
+  };
   /** Exact approved teardown material. Runner-private and never projected to the control plane. */
   hooks?: WorktreeHookSnapshot;
   /** Minimal runner-private launch identity needed to recreate the approved execution boundary
@@ -217,6 +235,10 @@ export interface WorktreeCleanupRecord {
   /** Forge-verified head of a merged pull request whose history contains the tip (#4068). Safe
    * cleanup re-proves that containment against the tree's current head before removing anything. */
   containingMergedHead?: string;
+  patchDelivery?: WorktreePatchDeliveryProof;
+  campaignDeliveredPullRequests?: Array<{ repository: string; number: number; headSha: string }>;
+  /** Unknown proof outages retry at most three times for this durable cleanup intent. */
+  patchUnavailableAttempts?: number;
 }
 
 export type RetainedWorktreeRefReason =
@@ -277,6 +299,7 @@ export interface RetainedWorktreeRefRecord {
   verifiedMergedHead?: string;
   /** Merged pull request head whose history contained this ref when cleanup accepted it (#4068). */
   containingMergedHead?: string;
+  patchDelivery?: WorktreePatchDeliveryProof;
   state: "pending" | "completed" | "retained";
   pendingReason?: RetainedWorktreeRefPendingReason;
   terminalReason?: RetainedWorktreeRefTerminalReason;
@@ -298,6 +321,7 @@ export interface RetainedWorktreeRefCandidate {
   reasons: RetainedWorktreeRefReason[];
   verifiedMergedHead?: string;
   containingMergedHead?: string;
+  patchDelivery?: WorktreePatchDeliveryProof;
 }
 
 export interface RetainedWorktreeRefDiagnostic {
@@ -716,7 +740,9 @@ async function command(context: AgentContext, cwd: string, args: string[], timeo
 }
 
 async function dirtyWorktreeReason(context: AgentContext, cwd: string): Promise<string | null> {
-  const porcelain = await command(context, cwd, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
+  const { stdout: porcelain } = await runWorktreeHistoryGit(
+    context, ["status", "--porcelain=v1", "-z", "--untracked-files=all"], { cwd },
+  );
   if (!porcelain) return null;
   const records = porcelain.split("\0");
   const paths: string[] = [];
@@ -922,13 +948,51 @@ export async function createRequestedWorktree(
     ? `${boundary}/${requestedSlot(branch)}`
     : join(boundary, requestedSlot(branch));
   options.onProgress?.("validating");
-  const listed = await command(context, repoPath, ["worktree", "list", "--porcelain", "-z"]);
-  const matching = parseWorktreePorcelain(listed).find((entry) => sameWorktreePath(context, entry.path, path));
+  let listed = await command(context, repoPath, ["worktree", "list", "--porcelain", "-z"]);
+  let matching = parseWorktreePorcelain(listed).find((entry) => sameWorktreePath(context, entry.path, path));
+  // The slot, registered on this branch, whose directory has gone (#4209). Its registration still holds
+  // an index, a reflog and private refs, so it goes only when the caller proves it is its own and no
+  // one else's: then just it goes, never another worktree's, and the worktree is made again on the
+  // branch as it stands. Otherwise it is left exactly as it is. One the drop leaves, because it is
+  // locked or its admin directory cannot be told apart from another's, is refused by name.
+  let branchPreexisted = false;
+  if (matching?.branch === branch && await removalPathIdentity(context, path).catch(() => undefined) === null) {
+    if (!options.ownsMissingRegistration?.(path, branch)) {
+      throw new Error(`the requested worktree for ${branch} is registered at ${path}, but its directory is not there, and nothing ` +
+        "shows this session made it, so it was left as it is. Put the directory back, or, if nothing needs what Git keeps for " +
+        "it, remove that one registration (its entry under the repository's .git/worktrees), then try again");
+    }
+    await pruneOwnRegistration(context, repoPath, path);
+    listed = await command(context, repoPath, ["worktree", "list", "--porcelain", "-z"]);
+    matching = parseWorktreePorcelain(listed).find((entry) => sameWorktreePath(context, entry.path, path));
+    if (matching) {
+      // Returned as it stands, it would read as an existing worktree whose directory is not there. Said for
+      // why the drop left it: the directory came back meanwhile, or it is locked, or ambiguous.
+      if (await removalPathIdentity(context, path).catch(() => undefined) !== null) {
+        throw new Error(`the requested worktree for ${branch} at ${path} came back while the runner was dropping its stale ` +
+          "registration, so nothing was dropped or made. Ask again, and it continues there");
+      }
+      throw new Error(`the requested worktree for ${branch} is registered at ${path}, but its directory is not there, and its ` +
+        `registration was left as it is: ${matching.locked ? `it is locked, so unlock it (git worktree unlock ${path})`
+          : "Git's records for it could not be told apart from another worktree's, so remove that one registration by hand"}, ` +
+        "or put the directory back, then try again");
+    }
+    branchPreexisted = true;
+  }
   if (matching) {
     if (matching.branch === branch) {
       return { path: matching.path, branch, baseRef, baseCommit, attached: false, created: false };
     }
     throw new Error("requested worktree slot is already registered with different Git coordinates");
+  }
+  if (branchPreexisted) {
+    // Its branch may hold the session's commits, so it is checked out as it is, never reset or made
+    // again, and a rollback of this worktree keeps it: no branch is made here for one to give back.
+    options.onProgress?.("materializing");
+    options.reserveWorktree?.(path, branch);
+    await removeExternalDirectory(context, repoPath, path, options);
+    await materializeWorktree(context, repoPath, path, [path, branch], options);
+    return { path, branch, baseRef, baseCommit, attached: false, created: true, branchPreexisted: true };
   }
   // Never delete the deterministic leaf while the requested branch exists. Git may have
   // canonicalized a symlinked path differently from the runner; a branch/registration collision is
@@ -1196,6 +1260,13 @@ async function reuseRecoveredBranchWorktree(
     reusedInPlace: uncommittedChanges === undefined ? {} : { uncommittedChanges } };
 }
 
+class RemoteDefaultBaseError extends Error {
+  constructor(readonly step: string, attempts: number, cause: unknown) {
+    const detail = cause instanceof Error ? cause.message : String(cause);
+    super(`Failed ${step} after ${attempts} attempt${attempts === 1 ? "" : "s"}. Retry, or pass an explicit base ref to skip remote default-branch lookup and fetch. Git error: ${detail}`, { cause });
+  }
+}
+
 /** Resolve and fetch the remote's advertised default branch. No primary-checkout HEAD or current
  * branch participates in the result. */
 export async function fetchRemoteDefaultBase(
@@ -1221,8 +1292,7 @@ export async function fetchRemoteDefaultBase(
         lastError = error;
         const backoffMs = 500 * (attempt + 1);
         if (attempt >= budget.attempts - 1 || deadline - performance.now() <= backoffMs) {
-          const detail = error instanceof Error ? error.message : String(error);
-          throw new Error(`Failed ${step} after ${attempt + 1} attempt${attempt === 0 ? "" : "s"}. Retry, or pass an explicit base ref to skip remote default-branch lookup and fetch. Git error: ${detail}`, { cause: error });
+          throw new RemoteDefaultBaseError(step, attempt + 1, error);
         }
         await new Promise<void>((resolve) => setTimeout(resolve, backoffMs));
       }
@@ -1436,6 +1506,11 @@ function nativeRemovalPathIdentity(path: string): RemovalPathIdentity | null {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw error;
   }
+}
+
+/** Whether nothing is at `path`. Throws when that cannot be told, as on an unavailable WSL distro. */
+export async function worktreePathAbsent(path: string, options: WorktreeOptions = {}): Promise<boolean> {
+  return await removalPathIdentity(options.context ?? nativeContext, path) === null;
 }
 
 async function removalPathIdentity(context: AgentContext, path: string): Promise<RemovalPathIdentity | null> {
@@ -1716,20 +1791,48 @@ export async function createWorktree(repoPath: string, sessionId: string, option
     // exact session root, so clear it before `git worktree add` rather than failing every restart.
     await removeExternalDirectory(context, repoPath, path, options);
   }
-  const fresher = await staleHeadRemoteBase(repoPath, options);
-  const target = fresher?.commit ?? "HEAD";
+  const base = await staleHeadRemoteBase(repoPath, options);
+  const target = base?.kind === "remote" ? base.commit : "HEAD";
   // `-B` moves an existing branch. That loses nothing only when the branch's commits are all in what
   // it moves to. Otherwise this session's earlier commits are on it, reachable after a reset only
   // through the reflog, so the worktree goes on that branch as it stands (#4209).
   const branchRef = `refs/heads/${branch}`;
   const holdsOwnCommits = (await command(context, repoPath, ["for-each-ref", "--format=%(refname)", branchRef])).trim() === branchRef &&
-    !await command(context, repoPath, ["merge-base", "--is-ancestor", branchRef, target]).then(() => true, () => false);
+    !await runWorktreeHistoryGit(context, ["merge-base", "--is-ancestor", branchRef, target], { cwd: repoPath })
+      .then(() => true, () => false);
   if (holdsOwnCommits) {
     await command(context, repoPath, ["worktree", "add", path, branch], 120_000);
     return { path, branch, created: true, branchPreexisted: true };
   }
   await command(context, repoPath, ["worktree", "add", "-B", branch, path, target], 120_000);
-  return { path, branch, created: true, ...(fresher ? { baseRef: fresher.ref } : {}) };
+  return {
+    path, branch, created: true,
+    ...(base?.kind === "remote" ? { baseRef: base.ref } : {}),
+    ...(base?.kind === "fallback" ? { baseFallbackWarning: base.message } : {}),
+  };
+}
+
+/** Git stderr can contain credentialed URLs, paths, or arbitrary remote output. Classify known
+ * errors with fixed text and report only the exit code or signal for unrecognized diagnostics. */
+function safeBaseCheckGitError(error: unknown): string {
+  if (!(error instanceof Error)) return "Git did not provide a diagnostic.";
+  const processError = (error.cause ?? error) as { code?: unknown; signal?: unknown; killed?: boolean };
+  const stderr = (error as { stderr?: string }).stderr ?? "";
+  if (processError.killed || /timed out|timeout/iu.test(stderr)) return "The Git command timed out.";
+  if (/could not resolve host|could not resolve hostname/iu.test(stderr)) return "Could not resolve the remote host.";
+  if (/connection refused|failed to connect/iu.test(stderr)) return "Could not connect to the remote host.";
+  if (/host key verification failed/iu.test(stderr)) return "SSH host key verification failed.";
+  if (/certificate (?:verification|problem)|unable to get local issuer certificate/iu.test(stderr)) return "TLS certificate verification failed.";
+  if (/authentication failed|permission denied|could not read username|access denied/iu.test(stderr)) return "Authentication or access was denied.";
+  if (/cannot lock ref|could not lock ref/iu.test(stderr)) return "Could not lock a ref.";
+  if (/not (?:appear to be )?a git repository/iu.test(stderr)) return "The destination is not a Git repository.";
+  if (error.message === "remote origin did not advertise a default branch") return "The remote did not advertise a default branch.";
+  if (processError.code === "ENOENT") return "Git could not be started.";
+  if (typeof processError.code === "number") return `Git exited with code ${processError.code}.`;
+  if (typeof processError.signal === "string" && /^SIG[A-Z]+$/u.test(processError.signal)) {
+    return `Git was stopped by ${processError.signal}.`;
+  }
+  return "Git did not provide a diagnostic that could be displayed safely.";
 }
 
 /**
@@ -1743,25 +1846,35 @@ export async function createWorktree(repoPath: string, sessionId: string, option
 async function staleHeadRemoteBase(
   repoPath: string,
   options: WorktreeOptions,
-): Promise<{ ref: string; commit: string } | null> {
+): Promise<{ kind: "remote"; ref: string; commit: string } | { kind: "fallback"; message: string } | null> {
   const context = options.context ?? nativeContext;
+  let step = "checking for the origin remote";
   try {
     // A repository without an origin knows of nothing fresher; skip the network entirely.
-    await command(context, repoPath, ["remote", "get-url", "origin"]);
-  } catch {
-    return null;
-  }
-  try {
+    const remotes = await command(context, repoPath, ["remote"]);
+    if (!remotes.trim().split(/\r?\n/u).includes("origin")) return null;
+    step = "resolving the remote default branch";
     const remote = await fetchRemoteDefaultBase(repoPath, options, "origin", { attempts: 2, stepMs: 30_000 });
+    step = "comparing local HEAD with the remote default branch";
     const head = (await command(context, repoPath, ["rev-parse", "--verify", "HEAD^{commit}"])).trim();
     const tip = (await command(context, repoPath,
       ["rev-parse", "--verify", "--end-of-options", `refs/remotes/${remote.ref}^{commit}`])).trim();
-    if (!/^[a-f0-9]{40,64}$/u.test(head) || !/^[a-f0-9]{40,64}$/u.test(tip) || head === tip) return null;
-    // Exits non-zero (and so falls back to HEAD) unless HEAD is an ancestor of the remote tip.
-    await command(context, repoPath, ["merge-base", "--is-ancestor", head, tip]);
-    return { ref: remote.ref, commit: tip };
-  } catch {
-    return null;
+    if (!/^[a-f0-9]{40,64}$/u.test(head) || !/^[a-f0-9]{40,64}$/u.test(tip)) {
+      throw new Error("Git did not return a commit ID");
+    }
+    if (head === tip) return null;
+    try {
+      await runWorktreeHistoryGit(context, ["merge-base", "--is-ancestor", head, tip], { cwd: repoPath });
+    } catch (error) {
+      // Git uses exit 1 for a proven non-ancestor. Other failures leave the relation unknown.
+      if ((error as { code?: unknown }).code === 1) return null;
+      throw error;
+    }
+    return { kind: "remote", ref: remote.ref, commit: tip };
+  } catch (error) {
+    const failedStep = error instanceof RemoteDefaultBaseError ? error.step : step;
+    const diagnostic = safeBaseCheckGitError(error instanceof RemoteDefaultBaseError ? error.cause : error);
+    return { kind: "fallback", message: `The worktree started at local HEAD, which may be behind the remote. Git error while ${failedStep}. ${diagnostic}` };
   }
 }
 
@@ -2286,36 +2399,19 @@ export async function branchPullRequestForAttachedWorktree(
 /** Candidate merged pull requests checked per containment proof; each one costs a forge fetch. */
 const CONTAINING_PULL_REQUEST_CANDIDATES = 5;
 
-/** Configuration for the anonymous containment fetch (#4068). Repository configuration may be
- * session-written, so nothing it names runs: hooks and fsmonitor are off, HTTPS is the only
- * transport (no configured SSH command), and no credential helper or askpass program runs. Extra
- * headers configured for any host or for github.com are cleared, and the environment below skips
- * system and global configuration, so no runner credential is sent and a configured proxy or CA has
- * nothing to capture. A head that needs credentials is therefore unavailable proof. */
-export const CONTAINMENT_FETCH_GIT_CONFIG: readonly string[] = [
-  "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
-  "-c", "protocol.allow=never", "-c", "protocol.https.allow=always",
-  "-c", "http.sslVerify=true", "-c", "http.extraHeader=", "-c", "http.https://github.com/.extraHeader=",
-  "-c", "credential.helper=", "-c", "credential.interactive=false", "-c", "core.askPass=",
-];
-export const CONTAINMENT_FETCH_GIT_ENV: Readonly<Record<string, string>> = {
-  GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null",
-};
-
-/** Whether every commit reachable from `tip` is reachable from `mergedHead`, read from the commits
+/** Whether every commit reachable from `tip` is reachable from `base`, read from the commits
  * themselves (#4068). Replacement refs, a graft file and the commit-graph cache can each rewrite
  * parents, so none of them is consulted. Throws when either commit is unavailable. */
 async function historyContains(
   context: AgentContext,
   cwd: string,
-  mergedHead: string,
+  base: string,
   tip: string,
 ): Promise<boolean> {
-  const outside = (await runContextCommand(
+  const outside = (await runWorktreeHistoryGit(
     context,
-    "git",
-    ["--no-replace-objects", "-c", "core.commitGraph=false", "rev-list", "--count", `${mergedHead}..${tip}`],
-    { cwd, timeoutMs: 30_000, env: { GIT_GRAFT_FILE: "/dev/null" } },
+    ["rev-list", "--count", `${base}..${tip}`, "--"],
+    { cwd },
   )).stdout.trim();
   if (!/^\d+$/u.test(outside)) throw new Error("unexpected commit count");
   return outside === "0";
@@ -2518,11 +2614,11 @@ async function localBranchIdentity(
     if (refFormat !== "files" && refFormat !== "--show-ref-format") {
       identityProof = { stage: "capture", status: "unavailable", reason: "unsupported_ref_storage" };
     } else {
-      const reflog = await command(context, repoPath, [
+      const { stdout: reflog } = await runWorktreeHistoryGit(context, [
         "reflog", "show", "--max-count=1", "--date=raw",
         "--format=%H%x00%gD%x00%gs",
         ref,
-      ]);
+      ], { cwd: repoPath });
       if (!reflog) {
         identityProof = { stage: "capture", status: "unavailable", reason: "reflogs_disabled" };
       } else {
@@ -2563,10 +2659,10 @@ async function localBranchIdentity(
 async function retainedRefDeliveryProven(
   record: RetainedWorktreeRefRecord,
   context: AgentContext,
-  ref: string,
   defaultBranch: string,
 ): Promise<boolean> {
   if (record.verifiedMergedHead === record.expectedOid) return true;
+  if (record.patchDelivery && await patchDeliveryContains(record.repoPath, context, record.patchDelivery, record.expectedOid)) return true;
   if (record.containingMergedHead && /^[a-f0-9]{40,64}$/u.test(record.containingMergedHead)) {
     try {
       if (await historyContains(context, record.repoPath, record.containingMergedHead, record.expectedOid)) return true;
@@ -2575,25 +2671,14 @@ async function retainedRefDeliveryProven(
     }
   }
   try {
-    await command(context, record.repoPath, ["rev-parse", "--verify", `${record.branch}@{upstream}`]);
-    const ahead = (await command(
-      context,
-      record.repoPath,
-      ["rev-list", "--count", `${record.branch}@{upstream}..${ref}`],
-    )).trim();
-    if (/^\d+$/u.test(ahead) && ahead === "0") return true;
+    if (await historyContains(context, record.repoPath, `${record.branch}@{upstream}`, record.expectedOid)) return true;
   } catch {
     // A missing or unreadable upstream may still be replaced by default-branch containment.
   }
   try {
     const validatedDefault = await validateBranch(context, record.repoPath, defaultBranch);
     const defaultRef = `refs/remotes/origin/${validatedDefault}`;
-    const ahead = (await command(
-      context,
-      record.repoPath,
-      ["rev-list", "--count", `${defaultRef}..${ref}`],
-    )).trim();
-    return /^\d+$/u.test(ahead) && ahead === "0";
+    return await historyContains(context, record.repoPath, defaultRef, record.expectedOid);
   } catch {
     return false;
   }
@@ -2667,7 +2752,7 @@ export async function reclaimRetainedWorktreeRef(
         identityProof: { stage: "reclaim", status: "changed", reason: "identity_rotated" },
       };
     }
-    if (!await retainedRefDeliveryProven(record, context, ref, defaultBranch)) {
+    if (!await retainedRefDeliveryProven(record, context, defaultBranch)) {
       return { state: "retained", reason: "delivery_unproved" };
     }
 
@@ -2724,10 +2809,35 @@ export async function reclaimRetainedWorktreeRef(
   }
 }
 
-/** Remove one inactive runner-owned worktree only after proving it has no local-only state.
- * The worktree removal is intentionally non-force, so a concurrent file write fails closed. The
- * branch delete is compare-and-delete against the exact inspected OID, so a concurrent commit is
- * retained even if it lands after the final status check. */
+/** Inspect the real checkout, never the cached branch in session metadata. No state is changed. */
+export async function inspectWorktreeRetirement(
+  repoPath: string,
+  sessionId: string,
+  handle: WorktreeHandle & { id: string; source: "legacy" | "created" },
+  options: WorktreeOptions = {},
+): Promise<import("@wollipog/protocol").CampaignWorktreeRetirementState> {
+  const context = options.context ?? nativeContext;
+  const boundary = await requestedWorktreeBoundaryPath(repoPath, sessionId, options, false);
+  const legacy = await sessionPath(repoPath, sessionId, options, false);
+  const owned = handle.source === "created"
+    ? pathWithin(context, handle.path, boundary) && !sameWorktreePath(context, handle.path, boundary)
+    : sameWorktreePath(context, handle.path, legacy);
+  if (!owned) throw new Error("runner ownership could not be proven");
+  const identity = await removalPathIdentity(context, handle.path);
+  if (!identity) throw new Error("the worktree path is absent; refresh cleanup instead");
+  const linked = await revalidateWorktreeRemovalIdentity(repoPath, handle.path, options, identity);
+  if (!linked?.worktree.branch) throw new Error("the checkout identity is unavailable or detached");
+  const dirty = await dirtyWorktreeReason(context, handle.path);
+  if (dirty) throw new Error(dirty);
+  const head = (await command(context, handle.path, ["rev-parse", "--verify", "HEAD"])).trim();
+  if (head !== linked.worktree.head || !/^[a-f0-9]{40,64}$/u.test(head)) throw new Error("the worktree changed during inspection");
+  return { worktreeId: handle.id, path: handle.path, registeredBranch: handle.branch,
+    branch: linked.worktree.branch, headSha: head, clean: true, pathIdentity: `${identity.dev}:${identity.ino}` };
+}
+
+/** Remove one inactive runner-owned worktree only after proving it has no uncommitted state and
+ * either proving delivery or matching a person's exact confirmation. Removal is non-force.
+ * Confirmed retirement keeps all refs; ordinary cleanup reclaims only its proven ref generation. */
 export async function discardWorktreeIfSafe(
   repoPath: string,
   sessionId: string,
@@ -2736,6 +2846,8 @@ export async function discardWorktreeIfSafe(
     verifiedMergedHead?: string;
     /** A merged pull request head that may contain a tip without an upstream (#4068). */
     containingMergedHead?: string;
+    patchDelivery?: WorktreePatchDeliveryProof;
+    ownerConfirmedState?: import("@wollipog/protocol").CampaignWorktreeRetirementState;
     requireDelivered?: boolean;
     beforeRemove?: () => Promise<void>;
     /** Fault-injection boundary after Git removes the worktree but before branch cleanup. */
@@ -2808,17 +2920,33 @@ export async function discardWorktreeIfSafe(
     }
     const head = (await command(context, handle.path, ["rev-parse", "--verify", "HEAD"])).trim();
     if (!/^[a-f0-9]{40,64}$/u.test(head)) return { removed: false, reason: "unavailable" };
+    const confirmation = options.ownerConfirmedState;
+    if (confirmation && (confirmation.clean !== true || confirmation.path !== handle.path ||
+        confirmation.registeredBranch !== recordedBranch || confirmation.branch !== branch || confirmation.headSha !== head ||
+        confirmation.pathIdentity !== `${initialPathIdentity.dev}:${initialPathIdentity.ino}`)) {
+      return { removed: false, reason: "unavailable" };
+    }
+    const patchDelivered = !branchChanged && !!options.patchDelivery &&
+      await patchDeliveryContains(repoPath, context, options.patchDelivery, head);
+    // An accepted proof pins immutable objects and this exact tip. Failure to repeat it means
+    // unavailable/corrupt Git evidence, not newly unmatched work; keep cleanup retryable.
+    if (!branchChanged && options.patchDelivery?.tipOid === head && !patchDelivered) {
+      return { removed: false, reason: "unavailable" };
+    }
 
     // Git permits another worktree to deliberately share this branch via
     // --ignore-other-worktrees. Removing this worktree must not detach that sibling from its ref,
     // whether this checkout still uses the recorded branch or switched to a replacement.
-    let preserveCheckedOutRef = branchCheckedOutElsewhere;
+    let preserveCheckedOutRef = branchCheckedOutElsewhere || !!confirmation;
     const checkedOutRefReasons: RetainedWorktreeRefReason[] = branchCheckedOutElsewhere
       ? ["shared_checkout"]
       : [];
     let checkedOutVerifiedMergedHead: string | undefined;
     let checkedOutContainingMergedHead: string | undefined;
-    if (branchChanged) {
+    if (confirmation) {
+      // The person retires only this clean checkout. Unique committed work remains reachable from
+      // its unchanged local branch; confirmation is never counterfeit delivery evidence.
+    } else if (branchChanged) {
       // A pushed-but-unmerged replacement is not enough: unlike the recorded branch, its upstream
       // was never part of the ownership record. Require delivery proof or no work beyond default.
       const mergedHead = options.verifiedMergedHead;
@@ -2837,12 +2965,7 @@ export async function discardWorktreeIfSafe(
         if (defaultBranch) {
           try {
             const defaultRef = `refs/remotes/origin/${await validateBranch(context, repoPath, defaultBranch)}`;
-            const ahead = (await command(
-              context,
-              repoPath,
-              ["rev-list", "--count", `${defaultRef}..${ref}`],
-            )).trim();
-            safeChangedHead = ahead === "0";
+            safeChangedHead = await historyContains(context, repoPath, defaultRef, head);
           } catch {
             // An unreadable default cannot replace exact merged-head proof.
           }
@@ -2859,13 +2982,9 @@ export async function discardWorktreeIfSafe(
         hasUpstream = false;
       }
       if (hasUpstream) {
-        const ahead = (await command(
-          context,
-          repoPath,
-          ["rev-list", "--count", `${branch}@{upstream}..${ref}`],
-        )).trim();
-        if (!/^\d+$/u.test(ahead)) return { removed: false, reason: "unavailable" };
-        if (ahead !== "0") return { removed: false, reason: "unpushed" };
+        if (!await historyContains(context, repoPath, `${branch}@{upstream}`, head)) {
+          return { removed: false, reason: "unpushed" };
+        }
       } else {
         const mergedHead = options.verifiedMergedHead;
         const validMergedHead = typeof mergedHead === "string" && /^[a-f0-9]{40,64}$/u.test(mergedHead);
@@ -2878,12 +2997,7 @@ export async function discardWorktreeIfSafe(
         if (defaultBranch) {
           try {
             const defaultRef = `refs/remotes/origin/${await validateBranch(context, repoPath, defaultBranch)}`;
-            const ahead = (await command(
-              context,
-              repoPath,
-              ["rev-list", "--count", `${defaultRef}..${ref}`],
-            )).trim();
-            safeUntrackedHead = ahead === "0";
+            safeUntrackedHead = await historyContains(context, repoPath, defaultRef, head);
           } catch {
             // Missing or unreadable default-branch state cannot replace upstream or merge proof.
           }
@@ -2900,6 +3014,7 @@ export async function discardWorktreeIfSafe(
             // An unavailable head object cannot prove containment.
           }
         }
+        if (!safeUntrackedHead && patchDelivered) safeUntrackedHead = true;
         if (!safeUntrackedHead) {
           return { removed: false, reason: validMergedHead ? "unpushed" : "no_upstream" };
         }
@@ -2912,13 +3027,14 @@ export async function discardWorktreeIfSafe(
       }
     }
 
-    if (options.requireDelivered && options.verifiedMergedHead !== head && !checkedOutContainingMergedHead) {
+    if (!confirmation && options.requireDelivered && options.verifiedMergedHead !== head && !checkedOutContainingMergedHead &&
+        !patchDelivered) {
       const defaultBranch = await readRepositoryDefaultBranch(repoPath, options);
       let delivered = false;
       if (defaultBranch) {
         try {
           const defaultRef = `refs/remotes/origin/${await validateBranch(context, repoPath, defaultBranch)}`;
-          delivered = (await command(context, repoPath, ["rev-list", "--count", `${defaultRef}..${head}`])).trim() === "0";
+          delivered = await historyContains(context, repoPath, defaultRef, head);
         } catch {
           // An unavailable default branch cannot prove delivery.
         }
@@ -2927,7 +3043,7 @@ export async function discardWorktreeIfSafe(
     }
 
     const retainedRefs: RetainedWorktreeRefCandidate[] = [];
-    if (branchChanged) {
+    if (branchChanged && !confirmation) {
       const recordedRef = `refs/heads/${recordedBranch}`;
       const recordedIdentity = await localBranchIdentity(context, repoPath, recordedRef);
       if (recordedIdentity) {
@@ -2952,8 +3068,9 @@ export async function discardWorktreeIfSafe(
       reasons: preserveCheckedOutRef ? checkedOutRefReasons : ["deletion_intent"],
       ...(checkedOutVerifiedMergedHead ? { verifiedMergedHead: checkedOutVerifiedMergedHead } : {}),
       ...(checkedOutContainingMergedHead ? { containingMergedHead: checkedOutContainingMergedHead } : {}),
+      ...(patchDelivered ? { patchDelivery: options.patchDelivery } : {}),
     };
-    retainedRefs.push(checkedOutCandidate);
+    if (!confirmation) retainedRefs.push(checkedOutCandidate);
     if (retainedRefs.length) await options.retainRefs?.(retainedRefs);
 
     // Hooks/process retirement are intentionally after the first complete safety proof and before
@@ -2990,7 +3107,7 @@ export async function discardWorktreeIfSafe(
     if (removalIdentity.worktree.head !== finalHead) {
       return { removed: false, reason: "unpushed" };
     }
-    await command(context, repoPath, ["worktree", "remove", handle.path], 120_000);
+    await runWorktreeHistoryGit(context, ["worktree", "remove", handle.path], { cwd: repoPath, timeoutMs: 120_000 });
     await options.afterRemove?.();
     // Production supplies retainRefs, so branch cleanup is replayed only after the caller durably
     // records successful worktree removal and arms this cleanup generation. Keep the standalone
@@ -3012,6 +3129,7 @@ export async function discardWorktreeIfSafe(
         ...(checkedOutCandidate.containingMergedHead
           ? { containingMergedHead: checkedOutCandidate.containingMergedHead }
           : {}),
+        ...(checkedOutCandidate.patchDelivery ? { patchDelivery: checkedOutCandidate.patchDelivery } : {}),
         state: "pending",
         armedAt: Date.now(),
         createdAt: Date.now(),
@@ -3022,6 +3140,65 @@ export async function discardWorktreeIfSafe(
     return { removed: true };
   } catch {
     return { removed: false, reason: "unavailable" };
+  }
+}
+
+/** An external operation has removed either the directory or its Git registration. This is
+ * inventory evidence only: callers must preserve all files, refs and administrative records.
+ * Symlinks, inaccessible parents/repositories and non-native contexts fail closed. */
+export async function worktreeExternalRemovalState(
+  repoPath: string, path: string, options: WorktreeOptions = {},
+): Promise<"missing" | "unregistered" | null> {
+  const context = options.context ?? nativeContext;
+  if (context.kind !== "native") return null;
+  try {
+    const directoryState = (): "missing" | "directory" | null => {
+      if (!statSync(dirname(path)).isDirectory()) return null;
+      try {
+        return lstatSync(path).isDirectory() ? "directory" : null;
+      } catch (error) {
+        return (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : null;
+      }
+    };
+    const before = directoryState();
+    if (!before) return null;
+    const listed = parseWorktreePorcelain(
+      await command(context, repoPath, ["worktree", "list", "--porcelain", "-z"]),
+    );
+    if (directoryState() !== before) return null;
+    if (before === "missing") return "missing";
+    return listed.some(entry => sameWorktreePath(context, entry.path, path)) ? null : "unregistered";
+  } catch {
+    return null;
+  }
+}
+
+/** Read-only inventory proof. Missing registration alone does not prove files are absent.
+ * Dangling symlinks, unavailable parents/repositories and remote contexts retain the record. */
+export async function worktreeIsAbsent(
+  repoPath: string, path: string, options: WorktreeOptions = {},
+): Promise<boolean> {
+  const context = options.context ?? nativeContext;
+  if (context.kind !== "native") return false;
+  try {
+    const absent = () => {
+      if (!statSync(dirname(path)).isDirectory()) return false;
+      try {
+        lstatSync(path);
+        return false;
+      } catch (error) {
+        return (error as NodeJS.ErrnoException).code === "ENOENT";
+      }
+    };
+    // Most inventory paths are present; do not spawn Git for those on every periodic pass.
+    if (!absent()) return false;
+    const listed = parseWorktreePorcelain(
+      await command(context, repoPath, ["worktree", "list", "--porcelain", "-z"]),
+    );
+    if (listed.some((entry) => sameWorktreePath(context, entry.path, path))) return false;
+    return absent();
+  } catch {
+    return false;
   }
 }
 
@@ -3049,8 +3226,9 @@ export async function releaseRecoveredWorktree(
     await pruneOwnRegistration(context, repoPath, path);
     return;
   }
-  await command(context, repoPath,
-    ["worktree", "remove", ...(force ? ["--force"] : []), safeGitArgument(path, "worktree path")], 120_000);
+  await runWorktreeHistoryGit(context,
+    ["worktree", "remove", ...(force ? ["--force"] : []), safeGitArgument(path, "worktree path")],
+    { cwd: repoPath, timeoutMs: 120_000 });
 }
 
 /** Remove the linked worktree, its branch, and stale administrative records. */
@@ -3296,10 +3474,11 @@ export async function worktreeHoldsUnsharedWork(
     return true;
   }
   try {
-    if ((await command(context, path, ["status", "--porcelain=v1", "--untracked-files=all"])).trim()) return true;
-    const unshared = await command(context, path,
-      ["rev-list", "--count", "HEAD", "--not", "--remotes", ...(baseCommit ? [safeGitArgument(baseCommit, "base commit")] : [])]);
-    return Number(unshared.trim()) !== 0;
+    if (await dirtyWorktreeReason(context, path)) return true;
+    const { stdout: unshared } = await runWorktreeHistoryGit(context,
+      ["rev-list", "--count", "HEAD", "--not", "--remotes", ...(baseCommit ? [safeGitArgument(baseCommit, "base commit")] : [])],
+      { cwd: path });
+    return unshared.trim() !== "0";
   } catch {
     return true;
   }
@@ -3341,8 +3520,9 @@ export async function releaseUnchangedBranch(
     // registration that still names this branch just keeps the branch.
     const listed = parseWorktreePorcelain(await command(context, repoPath, ["worktree", "list", "--porcelain", "-z"]));
     if (listed.some((entry) => entry.branch === branch)) return false;
-    const history = (await command(context, repoPath, ["reflog", "show", "--format=%H", `refs/heads/${branch}`])).split("\n").filter(Boolean);
-    if (history.length > 1) return false;
+    const { stdout: history } = await runWorktreeHistoryGit(context,
+      ["reflog", "show", "--format=%H", `refs/heads/${branch}`], { cwd: repoPath });
+    if (history.split("\n").filter(Boolean).length > 1) return false;
     await command(context, repoPath, ["update-ref", "-d", `refs/heads/${branch}`, expectedCommit]);
     return true;
   } catch {

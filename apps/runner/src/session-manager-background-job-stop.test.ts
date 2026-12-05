@@ -5,6 +5,7 @@ import { EventEmitter } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { ClaudeCodeDriver } from "./drivers/claude-code.js";
@@ -225,6 +226,9 @@ test("stopping a never-firing monitor clears Result Blocked, delivers the siblin
     await new Promise<void>((resolve) => setTimeout(resolve, 50));
     const events = store.readEvents(spec.sessionId);
     assert.equal(events.filter((event) => event.payload.kind === "background_continuation_delivered").length, 1);
+    assert.deepEqual(events.flatMap(({ payload }) =>
+      payload.kind === "stderr" && payload.backgroundPrompt ? [payload.backgroundPrompt] : []),
+    [{ origin: { kind: "background_result" }, text: continuation.text }]);
     assert.equal(fake.prompts.filter((prompt) => prompt.text.startsWith(CONTINUATION_PREFIX)).length, 1);
 
     // Only the monitor ended, by the stop request and not by retiring the provider.
@@ -252,6 +256,40 @@ test("stopping a never-firing monitor clears Result Blocked, delivers the siblin
       event.payload.text === "Runner continued after managed background work completed.");
     assert.ok(noticeAt >= 0 && continuationAt > noticeAt, "the stop is recorded before the continuation");
     assert.equal(notices[0]!.includes("usr_owner"), false, "the transcript names the role, not the account");
+  } finally {
+    manager?.shutdownAll();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a queued Wollipog notice records its origin and sends the original text to the provider", async () => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-notice-"));
+  let manager: SessionManager | undefined;
+  try {
+    const store = new SessionStore(join(root, "sessions"));
+    const fake = fakeProvider({});
+    manager = new SessionManager(() => {}, () => {}, store, "runner", undefined, fake.factory as never, root, 1);
+    const spec = claudeSpec("s_notice", root);
+    await manager.start(spec);
+    manager.prompt(spec.sessionId, "First prompt");
+    const text = "The confirmation finished.\n\nPreserve this spacing.";
+    const promptOrigin = {
+      kind: "owner_confirmation", confirmationId: "aoc_example", outcome: "denied",
+      title: "Stop Session", target: { kind: "session", id: "s_target", label: "Target" },
+    } as const;
+    assert.ok(manager.promptFromControlPlane({ type: "prompt_session", sessionId: spec.sessionId, text, promptOrigin }));
+    await waitFor(() => fake.prompts.length === 2, "the queued notice did not reach the provider");
+    assert.deepEqual(fake.prompts.map((prompt) => prompt.text), ["First prompt", text]);
+    const messages = store.readEvents(spec.sessionId).flatMap(({ payload }) =>
+      payload.kind === "user_message" ? [{ text: payload.text, origin: payload.promptOrigin }] : []);
+    assert.deepEqual(messages, [{ text: "First prompt", origin: undefined }, { text, origin: promptOrigin }]);
+    const ordinaryText = "[Wollipog Owner Confirmation] is a label discussed in this test.";
+    manager.prompt(spec.sessionId, ordinaryText);
+    await waitFor(() => fake.prompts.length === 3, "the ordinary prompt did not reach the provider");
+    const lastMessage = store.readEvents(spec.sessionId).filter(({ payload }) => payload.kind === "user_message").at(-1)?.payload;
+    assert.equal(lastMessage?.kind, "user_message");
+    assert.equal(lastMessage.text, ordinaryText);
+    assert.equal(lastMessage.promptOrigin, null);
   } finally {
     manager?.shutdownAll();
     rmSync(root, { recursive: true, force: true });
@@ -710,7 +748,10 @@ test("a restored model stop gets its own continuation, not one already queued fo
       if (text === "watch CI and run the suite") {
         fake.live.set("monitor-1", { id: "monitor-1", launchType: "monitor", startedAt: Date.now() });
         fake.live.set("shell-2", { id: "shell-2", launchType: "shell", startedAt: Date.now() });
-        fake.report(provider);
+        fake.report(provider, [{
+          id: "early-shell", launchType: "shell", startedAt: Date.now(), status: "completed",
+          terminalAt: Date.now(), continuationRequired: false,
+        }]);
       } else if (text === "stop the monitor") {
         // The suite finishes during the stopping turn, and the model's stop then completes the
         // barrier, so the suite's continuation is queued before the turn fails.
@@ -739,6 +780,12 @@ test("a restored model stop gets its own continuation, not one already queued fo
     assert.ok(job("monitor-1")?.continuationId);
     assert.notEqual(job("monitor-1")?.continuationId, job("shell-2")?.continuationId,
       "delivery of the suite's continuation cannot count as delivery of the stop");
+    const continuations = () => fake.prompts.filter(prompt => prompt.text.startsWith(CONTINUATION_PREFIX));
+    await waitFor(() => continuations().length === 2, "the restored stop did not get its own continuation");
+    const [suitePrompt, restoredStopPrompt] = continuations();
+    assert.match(suitePrompt!.text, /"early-shell"/);
+    assert.doesNotMatch(restoredStopPrompt!.text, /"early-shell"/,
+      "the early result was already named in the first continuation");
   } finally {
     manager?.shutdownAll();
     rmSync(root, { recursive: true, force: true });
@@ -795,6 +842,86 @@ test("a restored model stop keeps its own continuation through a later backgroun
     assert.notEqual(monitorId, shellId, "delivery of the suite's continuation cannot count as delivery of the stop");
   } finally {
     manager?.shutdownAll();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("the Claude terminal barrier waits for all four Agent-tool jobs (#5044)", async () => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-agent-barrier-"));
+  const dataDir = join(root, "data");
+  const store = new SessionStore(join(dataDir, "sessions"));
+  const child = Object.assign(new EventEmitter(), {
+    pid: 123, stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), kill: () => true,
+  });
+  child.stdin.on("finish", () => setImmediate(() => child.emit("close", 0)));
+  const submitted: string[] = [];
+  const lines = createInterface({ input: child.stdin });
+  lines.on("line", (line) => {
+    const value = JSON.parse(line);
+    if (value.type === "user") submitted.push(value.message.content[0].text);
+  });
+  const frame = (value: unknown) => child.stdout.write(JSON.stringify(value) + "\n");
+  const factory = (_kind: unknown, options: DriverOptions, callbacks: DriverCallbacks) =>
+    new ClaudeCodeDriver(options, callbacks, { spawn: () => child, kill: () => {} } as never);
+  const manager = new SessionManager(() => {}, () => {}, store, "runner", undefined, factory as never, dataDir, 1);
+  try {
+    const spec = claudeSpec("s_agent_barrier", root);
+    await manager.start(spec);
+    const meta = () => store.readMeta(spec.sessionId)!;
+    const complete = (id: string) => frame({
+      type: "system", subtype: "task_notification", task_id: id, status: "completed",
+    });
+    manager.prompt(spec.sessionId, "delegate four independent tasks");
+    await waitFor(() => submitted.length === 1, "the launching turn was not submitted");
+
+    const agents = ["agent-a", "agent-b", "agent-c", "agent-d"];
+    frame({ type: "assistant", message: { content: agents.map(id => ({
+      type: "tool_use", id: `toolu_${id}`, name: "Agent", input: { run_in_background: true },
+    })) } });
+    // A start may lack its tool alias. For the other jobs, exercise the launch receipt alone.
+    frame({ type: "system", subtype: "task_started", task_id: "agent-a", task_type: "local_agent",
+      is_backgrounded: true });
+    for (const id of agents) {
+      // Claude Code 2.1.332 puts the launch receipt in envelope metadata, outside the prose.
+      frame({ type: "user", message: { content: [{
+        type: "tool_result", tool_use_id: `toolu_${id}`,
+        content: [{ type: "text", text: "Async agent launched successfully." }],
+      }] }, tool_use_result: { status: "async_launched", agentId: id } });
+    }
+    frame({ type: "assistant", message: { content: [{
+      type: "tool_use", id: "toolu_shell", name: "Bash", input: { run_in_background: true },
+    }] } });
+    frame({ type: "system", subtype: "task_started", task_id: "early-shell", tool_use_id: "toolu_shell" });
+    complete("early-shell");
+    frame({ type: "system", subtype: "task_started", task_id: "unknown-task" });
+    frame({ type: "result", subtype: "success" });
+    await waitFor(() => meta().status === "idle", "the launching turn did not finish");
+
+    complete("agent-a");
+    complete("agent-b");
+    complete("unknown-task");
+    await waitFor(() => meta().backgroundJobs?.some(job => job.id === "unknown-task" && job.terminalStatus === "completed") === true,
+      "the driver did not process the terminal notifications");
+    assert.ok(meta().backgroundJobs?.every(job => job.continuationQueuedAt === undefined),
+      "no continuation was queued while two agents were still running");
+    assert.equal(submitted.length, 1, "no barrier prompt was sent while two agents were still running");
+    assert.deepEqual(meta().pendingBackgroundTaskIds, ["agent-c", "agent-d"]);
+
+    complete("agent-c");
+    complete("agent-d");
+    await waitFor(() => submitted.length === 2, "the terminal barrier did not reach Claude");
+    assert.ok(submitted[1]?.includes(CONTINUATION_PREFIX));
+    const summary = submitted[1]!.match(/Runner-managed terminal results:\n(\[[^\n]*\])/)?.[1];
+    assert.ok(summary);
+    const results = JSON.parse(summary) as Array<{ id: string; launchType: string; status: string }>;
+    assert.deepEqual(results.map(({ id, launchType, status }) => [id, launchType, status]).sort(),
+      [...agents.map(id => [id, "agent", "completed"]), ["early-shell", "shell", "completed"],
+        ["unknown-task", "unknown", "completed"]]);
+    frame({ type: "result", subtype: "success" });
+    await waitFor(() => meta().status === "idle", "the barrier turn did not finish");
+  } finally {
+    lines.close();
+    manager.shutdownAll();
     rmSync(root, { recursive: true, force: true });
   }
 });

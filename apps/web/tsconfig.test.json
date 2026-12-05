@@ -15,7 +15,6 @@
   "exclude": [
     "src/caps.test.ts",
     "src/colour-schemes.test.ts",
-    "src/comparison-selectors.test.ts",
     "src/components/AgentsPanel.test.ts",
     "src/components/EventTimeline.test.ts",
     "src/components/InboxView.test.ts",
