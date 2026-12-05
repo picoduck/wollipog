@@ -1,15 +1,19 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import {
   parseControlPlaneListeningPort,
   startControlPlaneProcess,
   stopControlPlaneProcess,
   waitForControlPlaneListeningPort,
 } from "./control-plane-process.js";
+
+const REPO_ROOT = resolve(fileURLToPath(new URL("../../..", import.meta.url)));
 
 test("parseControlPlaneListeningPort accepts only post-settlement readiness logs with a valid bound port", () => {
   assert.equal(
@@ -83,21 +87,57 @@ test("waitForControlPlaneListeningPort surfaces early exit diagnostics including
 test("startControlPlaneProcess invokes onSpawn synchronously so teardown can stop an in-flight child", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "wollipog-cp-spawn-hook-"));
   const entrypoint = join(dir, "never-ready.mjs");
-  writeFileSync(entrypoint, "setInterval(() => {}, 10_000);\n");
+  writeFileSync(entrypoint, "process.stdout.write('CHILD_ALIVE\\n'); setInterval(() => {}, 10_000);\n");
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
   let spawned: ReturnType<typeof spawn> | undefined;
+  let resolveAlive!: () => void;
+  const childAlive = new Promise<void>((resolvePromise) => { resolveAlive = resolvePromise; });
+  let stdout = "";
   const starting = startControlPlaneProcess({
-    cwd: dir,
+    cwd: REPO_ROOT,
     entrypoint,
     verifyHealth: false,
     timeoutMs: 10_000,
     onSpawn: (child) => { spawned = child; },
+    onStdout: (chunk) => {
+      stdout += chunk;
+      if (stdout.includes("CHILD_ALIVE\n")) resolveAlive();
+    },
   });
   assert.ok(spawned, "onSpawn must fire synchronously before awaiting readiness");
+  await Promise.race([childAlive, starting]);
   assert.equal(spawned.exitCode, null);
+  assert.equal(spawned.signalCode, null);
 
   await stopControlPlaneProcess(spawned);
   await assert.rejects(() => starting, /control plane exited early/u);
-  assert.ok(spawned.exitCode !== null || spawned.signalCode !== null);
+  if (process.platform === "win32") {
+    assert.ok(spawned.exitCode !== null || spawned.signalCode !== null);
+  } else {
+    assert.equal(spawned.signalCode, "SIGTERM");
+  }
+});
+
+test("startControlPlaneProcess absorbs async spawn errors when onSpawn throws", async () => {
+  const missingCwd = mkdtempSync(join(tmpdir(), "wollipog-cp-missing-cwd-"));
+  rmdirSync(missingCwd);
+
+  const startedAt = Date.now();
+  await assert.rejects(
+    () =>
+      startControlPlaneProcess({
+        cwd: missingCwd,
+        verifyHealth: false,
+        timeoutMs: 5_000,
+        onSpawn: (child) => {
+          assert.ok(child.pid, "expected spawned pid");
+        },
+      }),
+    /expected spawned pid/u,
+  );
+  // Stop cleanup must not hang waiting on an unspawned child, and the async ENOENT event must
+  // not crash the parent process on a subsequent tick.
+  assert.ok(Date.now() - startedAt < 2_000, "failed spawn cleanup should return immediately");
+  await delay(50);
 });

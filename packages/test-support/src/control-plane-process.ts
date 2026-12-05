@@ -164,8 +164,21 @@ export async function stopControlPlaneProcess(
   child: ChildProcess,
   timeoutMs = DEFAULT_CONTROL_PLANE_STOP_TIMEOUT_MS,
 ): Promise<void> {
-  if (child.exitCode !== null || child.signalCode !== null) return;
-  const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+  if (child.exitCode !== null || child.signalCode !== null || child.pid === undefined) return;
+  let settled = false;
+  const exited = new Promise<void>((resolve) => {
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      child.off("exit", finish);
+      child.off("close", finish);
+      child.off("error", finish);
+      resolve();
+    };
+    child.once("exit", finish);
+    child.once("close", finish);
+    child.once("error", finish);
+  });
   child.kill("SIGTERM");
   if (await Promise.race([exited.then(() => true), delay(timeoutMs).then(() => false)])) return;
   if (child.exitCode === null && child.signalCode === null) {
@@ -241,6 +254,10 @@ export async function startControlPlaneProcess(
       windowsHide: true,
     },
   );
+  // Keep an error listener attached from spawn onward so an async spawn failure (for example,
+  // ENOENT on a missing cwd) cannot crash the parent if `onSpawn` throws before readiness waits
+  // attach their own error handler.
+  child.on("error", () => {});
   const capture = (chunk: Buffer | string, hook?: (text: string) => void) => {
     const text = String(chunk);
     output = (output + text).slice(-logLimit);
