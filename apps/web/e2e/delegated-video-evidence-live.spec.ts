@@ -1,14 +1,14 @@
 import { sanitizeStartupOutput, waitForLiveStackHealth } from "../src/e2e/live-stack-health.js";
 import { expect, test } from "@playwright/test";
 import { createHash } from "node:crypto";
-import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { PROTOCOL_VERSION, pacedVideoReviewWindowPlan, type MediaReviewDispatch, type SessionSnapshot } from "@wollipog/protocol";
+import { startControlPlaneProcess, type StartedControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
 import { defaultLocalDeviceTokenPath, loadOrCreateLocalDeviceToken } from "../../control-plane/src/local-device-credential.js";
 import { viewPath } from "../src/navigation.js";
 import { delegatedVideoRunner, seedDelegatedVideoEvidence } from "./fixtures/delegated-video-evidence-seed.js";
@@ -16,22 +16,6 @@ import { withLiveDb } from "./fixtures/live-database.js";
 
 const REPO_ROOT = resolve(fileURLToPath(new URL("../../..", import.meta.url)));
 const sha = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
-
-async function reservePort(): Promise<number> {
-  const server = createServer();
-  await new Promise<void>((done, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", done); });
-  const address = server.address();
-  if (!address || typeof address !== "object") throw new Error("failed to reserve a loopback port");
-  await new Promise<void>((done, reject) => server.close((error) => (error ? reject(error) : done())));
-  return address.port;
-}
-
-async function stopChild(child: ChildProcess): Promise<void> {
-  if (child.exitCode !== null || child.signalCode !== null) return;
-  child.kill("SIGTERM");
-  await Promise.race([new Promise<void>((done) => child.once("exit", () => done())), delay(5_000)]);
-  if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
-}
 
 /** The owning runner's side of the media protocol, over the real authenticated runner WebSocket. A
  * synthetic runner: no provider, model or namespace runs, and its digests mirror the dispatcher's. */
@@ -81,7 +65,7 @@ test("an Orchestrator's video evidence is reviewed by a separate media reviewer 
   let output = "";
   const startupSecrets: string[] = [];
   let frameLogged = false;
-  let controlPlane: ChildProcess | null = null;
+  let controlPlane: StartedControlPlaneProcess | null = null;
   let runner: Awaited<ReturnType<typeof connectRunner>> | null = null;
   try {
     temp = mkdtempSync(join(tmpdir(), "wollipog-delegated-video-evidence-"));
@@ -98,8 +82,6 @@ test("an Orchestrator's video evidence is reviewed by a separate media reviewer 
     if (built.status !== 0 || !existsSync(join(webDist, "index.html"))) {
       throw new Error(`web build failed: ${built.error?.message ?? ""} ${(built.stderr ?? "").slice(-2000)}`);
     }
-    const port = await reservePort();
-    const base = `http://127.0.0.1:${port}`;
     const env = { ...process.env };
     for (const key of Object.keys(env)) if (/^(RUNNER_|CONTROL_PLANE_|WOLLIPOG_)/u.test(key)) delete env[key];
     // Campaign accounting needs a priced model. Serve a fixture rate table from the pricing cache
@@ -107,19 +89,25 @@ test("an Orchestrator's video evidence is reviewed by a separate media reviewer 
     const pricingUrl = "http://127.0.0.1:9/fixture-model-rates.json";
     writeFileSync(join(temp, "usage-model-rates.json"), JSON.stringify({ version: 1, source: pricingUrl, fetchedAt: Date.now(),
       document: { "claude-opus-5-5": { input_cost_per_token: 0.000004, output_cost_per_token: 0.00002 } } }));
-    controlPlane = spawn(process.execPath, ["--import", "tsx", "apps/control-plane/src/index.ts"], {
-      cwd: REPO_ROOT, env: { ...env, CONTROL_PLANE_HOST: "127.0.0.1", CONTROL_PLANE_PORT: String(port),
-        CONTROL_PLANE_DB: databasePath, CONTROL_PLANE_USAGE_PRICING_URL: pricingUrl, WOLLIPOG_WEB_DIST: webDist },
-      stdio: ["ignore", "pipe", "pipe"],
-    });
     const capture = (chunk: unknown) => {
       const text = String(chunk);
       if (text.includes(seeded.frameMarker)) frameLogged = true;
       output = (output + text).slice(-8_192);
     };
-    controlPlane.stdout?.on("data", capture);
-    controlPlane.stderr?.on("data", capture);
-    await waitForLiveStackHealth(base, controlPlane, () => ({ controlPlane: output, runner: "" }), {
+    try {
+      controlPlane = await startControlPlaneProcess({
+        cwd: REPO_ROOT,
+        env: { ...env, CONTROL_PLANE_DB: databasePath, CONTROL_PLANE_USAGE_PRICING_URL: pricingUrl, WOLLIPOG_WEB_DIST: webDist },
+        logLimit: 8_192,
+        verifyHealth: false,
+        onStdout: capture,
+        onStderr: capture,
+      });
+    } catch (error) {
+      throw new Error(sanitizeStartupOutput(error instanceof Error ? error.message : String(error), startupSecrets, REPO_ROOT));
+    }
+    const base = controlPlane.origin;
+    await waitForLiveStackHealth(base, controlPlane.child, () => ({ controlPlane: output, runner: "" }), {
       phase: "initial startup", secrets: startupSecrets, repoRoot: REPO_ROOT,
     });
     // The runner hosts the controller and child, so registration keeps them, and their decision, live.
@@ -228,7 +216,7 @@ test("an Orchestrator's video evidence is reviewed by a separate media reviewer 
     throw new Error(`${error instanceof Error ? error.stack : String(error)}\n${safeOutput}`);
   } finally {
     runner?.socket.close();
-    if (controlPlane) await stopChild(controlPlane);
+    if (controlPlane) await controlPlane.stop(5_000);
     if (temp) rmSync(temp, { recursive: true, force: true });
   }
 });

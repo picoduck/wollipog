@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
 import { createServer as createHttpServer, request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { startControlPlaneProcess, type StartedControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
 import WebSocket, { WebSocketServer } from "ws";
 import { defaultLocalDeviceTokenPath, loadOrCreateLocalDeviceToken } from "../../control-plane/src/local-device-credential.js";
 
@@ -92,18 +92,6 @@ function hermeticEnv(): NodeJS.ProcessEnv {
     if (/^(RUNNER_|CONTROL_PLANE_|WOLLIPOG_|MAM_)/u.test(key)) delete env[key];
   }
   return env;
-}
-
-async function reservePort(): Promise<number> {
-  const server = createServer();
-  await new Promise<void>((resolvePromise, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", resolvePromise);
-  });
-  const address = server.address();
-  assert.ok(address && typeof address === "object");
-  await new Promise<void>((resolvePromise, reject) => server.close((error) => (error ? reject(error) : resolvePromise())));
-  return address.port;
 }
 
 async function stopChild(child: ChildProcess): Promise<void> {
@@ -225,8 +213,6 @@ async function startStack(t: TestContext, label: string, options: {
   holdRegistration?: boolean;
   persistent?: boolean;
 } = {}): Promise<Stack> {
-  const port = await reservePort();
-  const httpBase = `http://127.0.0.1:${port}`;
   const temp = mkdtempSync(join(tmpdir(), `wollipog-policy-hook-mode-switch-${label}-`));
   const databasePath = join(temp, "control-plane.db");
   const workspaceDir = join(temp, "workspace");
@@ -241,39 +227,33 @@ async function startStack(t: TestContext, label: string, options: {
   const owner = { authorization: `Bearer ${ownerToken}` };
 
   let output = "";
+  const appendOutput = (chunk: unknown) => { output = (output + String(chunk)).slice(-65_536); };
   const capture = (child: ChildProcess) => {
-    const append = (chunk: unknown) => { output = (output + String(chunk)).slice(-65_536); };
-    child.stdout?.on("data", append);
-    child.stderr?.on("data", append);
+    child.stdout?.on("data", appendOutput);
+    child.stderr?.on("data", appendOutput);
     return child;
   };
-  const controlPlane = capture(spawn(process.execPath, ["--import", "tsx", "apps/control-plane/src/index.ts"], {
-    cwd: REPO_ROOT,
-    env: {
-      ...hermeticEnv(),
-      CONTROL_PLANE_HOST: "127.0.0.1",
-      CONTROL_PLANE_PORT: String(port),
-      CONTROL_PLANE_DB: databasePath,
-      CONTROL_PLANE_TOKEN,
-    },
-    stdio: ["ignore", "pipe", "pipe"],
-  }));
+  let controlPlane: StartedControlPlaneProcess | null = null;
   let runner: ChildProcess | null = null;
   let lastSessionId = "";
   t.after(async () => {
     if (runner) await stopChild(runner);
-    await stopChild(controlPlane);
+    if (controlPlane) await controlPlane.stop(5_000);
     rmSync(temp, { recursive: true, force: true });
   });
 
-  for (let attempt = 0; ; attempt++) {
-    assert.equal(controlPlane.exitCode, null, `control plane exited\n${output}`);
-    try {
-      if ((await fetch(`${httpBase}/healthz`)).ok) break;
-    } catch { /* not listening yet */ }
-    assert.ok(attempt < 400, `control plane never became healthy\n${output}`);
-    await delay(50);
-  }
+  controlPlane = await startControlPlaneProcess({
+    cwd: REPO_ROOT,
+    env: {
+      ...hermeticEnv(),
+      CONTROL_PLANE_DB: databasePath,
+      CONTROL_PLANE_TOKEN,
+    },
+    timeoutMs: 20_000,
+    onStdout: appendOutput,
+    onStderr: appendOutput,
+  });
+  const { port, origin: httpBase } = controlPlane;
   const issued = await fetch(`${httpBase}/api/runner-credentials`, {
     method: "POST",
     headers: { ...owner, "content-type": "application/json" },

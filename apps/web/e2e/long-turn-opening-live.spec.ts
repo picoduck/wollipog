@@ -1,12 +1,17 @@
 import { expect, test, type Page, type TestInfo } from "@playwright/test";
-import { createHash } from "node:crypto";
-import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { createHash, randomInt } from "node:crypto";
+import { spawn, spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
 import { arch, availableParallelism, loadavg, platform, release, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import {
+  CONTROL_PLANE_ENTRYPOINT,
+  startControlPlaneProcess,
+  stopControlPlaneProcess,
+  type StartedControlPlaneProcess,
+} from "@wollipog/test-support/control-plane-process";
 import { defaultLocalDeviceTokenPath, loadOrCreateLocalDeviceToken } from "../../control-plane/src/local-device-credential.js";
 import { COLD_SESSION_ID, COLD_NAV_SESSION_ID, COLD_NAV_PROMPT, seedColdHistoryPreview, connectColdHistoryRunner } from "./fixtures/cold-history-preview.js";
 import { viewPath } from "../src/navigation.js";
@@ -22,14 +27,166 @@ const evidenceDir = process.env.LONG_TURN_OPENING_EVIDENCE_DIR;
 let scratch: string;
 let base: string;
 let token: string;
-let child: ChildProcess | undefined;
-let logs = "";
+let controlPlane: Pick<StartedControlPlaneProcess, "origin" | "stop"> | undefined;
 let coldRunner: Awaited<ReturnType<typeof connectColdHistoryRunner>> | undefined;
 
 function isolatedEnv() {
   return Object.fromEntries(Object.entries(process.env).filter(([key]) =>
     !key.startsWith("WOLLIPOG_") && !key.startsWith("VITE_CONTROL_PLANE_") &&
     !key.startsWith("CONTROL_PLANE_") && !key.startsWith("CODEX_") && !key.startsWith("CLAUDE_")));
+}
+
+function isLegacyReadyLine(line: string, origin: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith("{")) return false;
+  try {
+    const parsed = JSON.parse(trimmed) as { msg?: unknown };
+    return parsed?.msg === `control plane listening on ${origin}`;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Starts a historical pre-#5093 reference control plane that rejects `CONTROL_PLANE_PORT=0`
+ * (via `localPairingUrl(0, ...)`). Waits for the child itself to log post-settlement readiness
+ * for the selected port before probing `/healthz`, retrying on `EADDRINUSE` across random
+ * ephemeral ports without a reserve-then-release listener.
+ */
+async function startLegacyReferenceControlPlane(
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  timeoutMs: number,
+  logLimit: number,
+): Promise<Pick<StartedControlPlaneProcess, "origin" | "stop">> {
+  const maxAttempts = 8;
+  const triedPorts = new Set<number>();
+  let lastError: Error | undefined;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    let port = randomInt(32_768, 61_000);
+    while (triedPorts.has(port)) port = randomInt(32_768, 61_000);
+    triedPorts.add(port);
+    const origin = `http://127.0.0.1:${port}`;
+    let logs = "";
+    const child = spawn(process.execPath, ["--import", "tsx", CONTROL_PLANE_ENTRYPOINT], {
+      cwd,
+      env: { ...env, CONTROL_PLANE_HOST: "127.0.0.1", CONTROL_PLANE_PORT: String(port) },
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    child.on("error", () => {});
+    const capture = (chunk: Buffer | string) => { logs = (logs + String(chunk)).slice(-logLimit); };
+    child.stdout?.on("data", capture);
+    child.stderr?.on("data", capture);
+    try {
+      const deadline = Date.now() + timeoutMs;
+      const stdout = child.stdout;
+      if (!stdout) throw new Error("legacy reference control plane child must pipe stdout");
+      await new Promise<void>((resolveReady, rejectReady) => {
+        let buffer = "";
+        let settled = false;
+        const cleanup = () => {
+          clearTimeout(timer);
+          stdout.off("data", onData);
+          stdout.off("end", onEnd);
+          child.off("error", onError);
+          child.off("close", onClose);
+        };
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolveReady();
+        };
+        const fail = (error: Error) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          rejectReady(error);
+        };
+        const onData = (chunk: Buffer | string) => {
+          buffer += String(chunk);
+          for (;;) {
+            const newline = buffer.indexOf("\n");
+            if (newline === -1) break;
+            const line = buffer.slice(0, newline);
+            buffer = buffer.slice(newline + 1);
+            if (isLegacyReadyLine(line, origin)) {
+              finish();
+              return;
+            }
+          }
+        };
+        const onEnd = () => {
+          if (buffer.length > 0) {
+            const tail = buffer;
+            buffer = "";
+            if (isLegacyReadyLine(tail, origin)) finish();
+          }
+        };
+        const onError = (error: Error) =>
+          fail(new Error(`legacy reference control plane failed to spawn: ${error.message}\n${logs}`));
+        const onClose = (code: number | null, signal: NodeJS.Signals | null) =>
+          fail(new Error(`legacy reference control plane exited early (${code ?? signal}):\n${logs}`));
+        const timer = setTimeout(
+          () => fail(new Error(`legacy reference control plane did not log readiness on ${origin} within ${timeoutMs}ms:\n${logs}`)),
+          timeoutMs,
+        );
+        stdout.on("data", onData);
+        stdout.on("end", onEnd);
+        child.once("error", onError);
+        child.once("close", onClose);
+      });
+      for (;;) {
+        if (child.exitCode !== null || child.signalCode !== null) {
+          throw new Error(`legacy reference control plane exited early (${child.exitCode ?? child.signalCode}):\n${logs}`);
+        }
+        try {
+          const response = await fetch(`${origin}/healthz`, {
+            signal: AbortSignal.timeout(Math.max(100, Math.min(2_000, deadline - Date.now()))),
+          });
+          if (response.ok) {
+            return {
+              origin,
+              stop: (stopTimeoutMs?: number) => stopControlPlaneProcess(child, stopTimeoutMs),
+            };
+          }
+        } catch { /* starting */ }
+        if (Date.now() > deadline) {
+          throw new Error(`legacy reference control plane did not become healthy on 127.0.0.1:${port}:\n${logs}`);
+        }
+        await delay(50);
+      }
+    } catch (error) {
+      await stopControlPlaneProcess(child);
+      lastError = error instanceof Error ? error : new Error(String(error));
+      if (logs.includes("EADDRINUSE") && attempt < maxAttempts) continue;
+      throw lastError;
+    }
+  }
+  throw lastError ?? new Error("legacy reference control plane failed to bind a loopback port");
+}
+
+/**
+ * Starts the control plane in `cwd` on an OS-assigned ephemeral port (`CONTROL_PLANE_PORT=0`).
+ * Only when `LONG_TURN_OPENING_REFERENCE_ROOT` explicitly points at a different historical
+ * checkout that predates #5093 (rejecting port `0`), falls back to `startLegacyReferenceControlPlane`.
+ */
+async function startBenchmarkControlPlane(
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+): Promise<Pick<StartedControlPlaneProcess, "origin" | "stop">> {
+  const timeoutMs = 20_000;
+  const logLimit = 8_192;
+  try {
+    return await startControlPlaneProcess({ cwd, env, timeoutMs, logLimit });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (resolve(cwd) !== root && message.includes("invalid control-plane port: 0")) {
+      return await startLegacyReferenceControlPlane(cwd, env, timeoutMs, logLimit);
+    }
+    throw error;
+  }
 }
 
 test.describe.configure({ mode: "serial" });
@@ -47,37 +204,19 @@ test.beforeAll(async ({}, info) => {
   if (built.status !== 0 || !existsSync(join(dist, "index.html"))) {
     throw new Error(`production build failed: ${built.stderr?.slice(-2_000)} ${built.stdout?.slice(-2_000)}`);
   }
-  const server = createServer();
-  await new Promise<void>((done, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", done); });
-  const address = server.address();
-  if (!address || typeof address === "string") throw new Error("no benchmark port");
-  const port = address.port;
-  await new Promise<void>((done, reject) => server.close(error => error ? reject(error) : done()));
-  base = `http://127.0.0.1:${port}`;
-  child = spawn(process.execPath, ["--import", "tsx", "apps/control-plane/src/index.ts"], {
-    cwd: referenceRoot, env: { ...isolatedEnv(), CONTROL_PLANE_HOST: "127.0.0.1", CONTROL_PLANE_PORT: String(port),
-      CONTROL_PLANE_DB: databasePath, CONTROL_PLANE_USAGE_PRICING_URL: "off", WOLLIPOG_WEB_DIST: dist },
-    stdio: ["ignore", "pipe", "pipe"],
+  controlPlane = await startBenchmarkControlPlane(referenceRoot, {
+    ...isolatedEnv(),
+    CONTROL_PLANE_DB: databasePath,
+    CONTROL_PLANE_USAGE_PRICING_URL: "off",
+    WOLLIPOG_WEB_DIST: dist,
   });
-  child.stdout?.on("data", data => { logs = (logs + String(data)).slice(-8_192); });
-  child.stderr?.on("data", data => { logs = (logs + String(data)).slice(-8_192); });
-  for (let attempt = 0; attempt < 400; attempt++) {
-    if (child.exitCode !== null) throw new Error(`isolated control plane exited: ${logs}`);
-    let healthy = false;
-    try { healthy = (await fetch(`${base}/healthz`)).ok; } catch { /* starting */ }
-    if (healthy) { coldRunner = await connectColdHistoryRunner(base, coldFixture); return; }
-    await delay(50);
-  }
-  throw new Error(`isolated control plane did not start: ${logs}`);
+  base = controlPlane.origin;
+  coldRunner = await connectColdHistoryRunner(base, coldFixture);
 });
 
 test.afterAll(async () => {
   coldRunner?.stop();
-  if (child && child.exitCode === null) {
-    child.kill("SIGTERM");
-    await Promise.race([new Promise<void>(done => child!.once("exit", () => done())), delay(5_000)]);
-    if (child.exitCode === null) { child.kill("SIGKILL"); await new Promise<void>(done => child!.once("exit", () => done())); }
-  }
+  if (controlPlane) await controlPlane.stop(5_000);
   if (scratch) rmSync(scratch, { recursive: true, force: true });
 });
 
