@@ -62,7 +62,7 @@ import {
 import { dispatch as dispatchManagerTool } from "../../runner/src/session-management-mcp.js";
 import { ControlPlaneDb, campaignRequestToken } from "./db.js";
 import { WITHHELD_RUNNER_ERROR, issueClosureBindingSnapshot, issueClosureChildren, normalizeIssueClosureSnapshot } from "./github-issue-closure.js";
-import { scopeView } from "./campaign-issue-scope.js";
+import { scopeCompatibility, scopeView } from "./campaign-issue-scope.js";
 import { CAMPAIGN_WORK_LEDGER_SCHEMA } from "./campaign-work-ledger-store.js";
 import { applyClaudeReconciliation, previewClaudeReconciliation, observeReconciliationRevision } from "./claude-cost-reconciliation.js";
 import { parseRateTable } from "./usage-pricing.js";
@@ -31771,6 +31771,108 @@ test("GitLab campaign scope and issue closure require a v249 runner and then rea
     assert.equal(snapshot.url, `${web}/-/issues/123`);
     assert.equal(snapshot.reason, "not_planned");
     assert.deepEqual(snapshot.openPullRequests.map((mr) => mr.url), [`${web}/-/merge_requests/7`]);
+  } finally { db.close(); }
+});
+
+test("seed-granted GitLab Custom campaign enforces gitlabCampaignIssues on scope read and change and fails closed on conflicting sources (#5095)", async () => {
+  const { db, hub, svc } = makeHarness();
+  try {
+    const meta = runnerMeta();
+    meta.agents.find((agent) => agent.id === "test-orchestrator")!.capabilities = {
+      models: [], effortLevels: [], slashCommands: [], supportsImages: false, supportsApprovals: true, permissionModes: ["default", "orchestrator"],
+    };
+    const register = (version: number) => db.registerRunner(meta, Date.now(), version);
+    const previous = RUNNER_CAPABILITY_MIN_PROTOCOL.gitlabCampaignIssues - 1;
+    register(PROTOCOL_VERSION);
+    const created = svc.createSession({
+      runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentId: "test-orchestrator",
+      config: { permissionMode: "orchestrator" }, prompt: "Fix #5095.",
+    }, undefined, undefined, false, false, false, { defaultOwnerUserId: "owner" });
+    assert.ok(created.ok && created.data, created.error);
+    const id = created.data.id;
+    db.updateSessionStatus(id, "running", Date.now());
+
+    const repository = "gitlab.example.com/platform/backend/service";
+    const seedPolicy = db.getSession(id)!.orchestratorPolicy!;
+    delete seedPolicy.issueScope;
+    delete seedPolicy.repositories;
+    delete seedPolicy.control;
+    delete seedPolicy.issueScopeSeed;
+    seedPolicy.issueNumbers = [5095];
+    seedPolicy.issueNumbersSource = "human_launch_request";
+    seedPolicy.issueNumbersRepository = "gitlab.example.com/Platform/Backend/Service";
+    db.raw().prepare("UPDATE sessions SET orchestrator_policy=? WHERE id=?").run(JSON.stringify(seedPolicy), id);
+
+    const requests: string[] = [];
+    hub.requestHandler = (message) => {
+      requests.push(`${message.type}:${"operation" in message ? message.operation : ""}`);
+      if (message.type === "campaign_issue_scope") {
+        return {
+          type: "campaign_issue_scope_result", requestId: message.requestId, sessionId: message.sessionId,
+          ok: true, repository,
+          ...(message.operation === "synchronize"
+            ? { revision: message.scope.revision }
+            : { candidates: (message.issues ?? [5095, 5096]).map((number) => ({ issue: { repository, number }, title: `Issue ${number}`, source: "member_checklist" as const })) }),
+        };
+      }
+      throw new Error(`unexpected fixture command: ${message.type}`);
+    };
+
+    // Outdated runner (< v249): scopeCompatibility, scope read, and scope change refuse without contacting the runner.
+    register(previous);
+    const compat = scopeCompatibility(db, db.getSession(id)!);
+    assert.ok(compat, "scopeCompatibility enforces gitlabCampaignIssues for a seed-granted GitLab launch repository");
+    assert.equal(compat.requiredRunnerProtocolVersion, 249);
+    assert.equal(compat.runnerProtocolVersion, previous);
+
+    const outdatedView = await svc.campaignIssueScope(id);
+    assert.ok(outdatedView.ok && outdatedView.data, outdatedView.error);
+    assert.equal(outdatedView.data.supported, false);
+    assert.equal(outdatedView.data.repository, repository);
+    assert.equal(outdatedView.data.compatibilityMessage, "This machine needs a newer runner for GitLab campaign issues. Update and restart the runner.");
+    assert.equal(outdatedView.data.requiredRunnerProtocolVersion, 249);
+    assert.equal(outdatedView.data.runnerProtocolVersion, previous);
+
+    const proposal = { requestId: "seed-gitlab-scope", expectedRevision: 0, additions: [{ repository, number: 5096 }], removals: [], explanation: "Add #5096" };
+    const refusedProposal = await svc.proposeCampaignIssueScope(id, proposal);
+    assert.equal(refusedProposal.ok, false);
+    assert.equal(refusedProposal.status, 409);
+    assert.equal(refusedProposal.error, "This machine needs a newer runner for GitLab campaign issues. Update and restart the runner.");
+    assert.equal(refusedProposal.capabilityRequirement?.requiredRunnerProtocolVersion, 249);
+    assert.equal(refusedProposal.capabilityRequirement?.runnerProtocolVersion, previous);
+    assert.deepEqual(requests, [], "nothing reaches an older runner before GitLab floor enforcement");
+
+    // Current runner: scope read and scope change succeed.
+    register(PROTOCOL_VERSION);
+    assert.equal(scopeCompatibility(db, db.getSession(id)!), null);
+    const currentView = await svc.campaignIssueScope(id);
+    assert.ok(currentView.ok && currentView.data, currentView.error);
+    assert.equal(currentView.data.supported, true);
+    assert.equal(currentView.data.repository, repository);
+
+    const proposed = await svc.proposeCampaignIssueScope(id, proposal);
+    assert.ok(proposed.ok && proposed.data, proposed.error);
+    assert.equal(proposed.data.category, "campaign_issue_scope");
+
+    // Conflicting recorded launch sources fail closed on both scope read and scope change, regardless of runner version.
+    const conflictedPolicy = structuredClone(seedPolicy);
+    conflictedPolicy.repositories = [{ repository: "other/repo", locationIds: ["loc_other"] }];
+    db.raw().prepare("UPDATE sessions SET orchestrator_policy=? WHERE id=?").run(JSON.stringify(conflictedPolicy), id);
+
+    for (const version of [previous, PROTOCOL_VERSION]) {
+      register(version);
+      const before = requests.length;
+      const conflictView = await svc.campaignIssueScope(id);
+      assert.equal(conflictView.ok, false);
+      assert.equal(conflictView.status, 409);
+      assert.match(conflictView.error!, /recorded launch repositories disagree/i);
+
+      const conflictProposal = await svc.proposeCampaignIssueScope(id, { ...proposal, requestId: `seed-gitlab-conflict-${version}` });
+      assert.equal(conflictProposal.ok, false);
+      assert.equal(conflictProposal.status, 409);
+      assert.match(conflictProposal.error!, /recorded launch repositories disagree/i);
+      assert.deepEqual(requests.slice(before), [], "conflicting launch sources dispatch no runner RPCs");
+    }
   } finally { db.close(); }
 });
 
