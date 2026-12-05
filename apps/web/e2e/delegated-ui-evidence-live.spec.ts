@@ -1,13 +1,12 @@
 import { sanitizeStartupOutput, waitForLiveStackHealth } from "../src/e2e/live-stack-health.js";
 import { expect, test } from "@playwright/test";
 import { createHash } from "node:crypto";
-import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync } from "node:fs";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { startControlPlaneProcess, type StartedControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
 import { ControlPlaneDb } from "../../control-plane/src/db.js";
 import { viewPath } from "../src/navigation.js";
 import {
@@ -16,36 +15,6 @@ import {
 import { seedDelegatedUiEvidence } from "./fixtures/delegated-ui-evidence-seed.js";
 
 const REPO_ROOT = resolve(fileURLToPath(new URL("../../..", import.meta.url)));
-
-async function reservePort(): Promise<number> {
-  const server = createServer();
-  await new Promise<void>((resolvePromise, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", resolvePromise);
-  });
-  const address = server.address();
-  if (!address || typeof address !== "object") throw new Error("failed to reserve a loopback port");
-  await new Promise<void>((resolvePromise, reject) => server.close((error) => (
-    error ? reject(error) : resolvePromise()
-  )));
-  return address.port;
-}
-
-async function stopChild(child: ChildProcess): Promise<void> {
-  if (child.exitCode !== null || child.signalCode !== null) return;
-  child.kill("SIGTERM");
-  await Promise.race([
-    new Promise<void>((resolvePromise) => child.once("exit", () => resolvePromise())),
-    delay(5_000),
-  ]);
-  if (child.exitCode === null && child.signalCode === null) {
-    child.kill("SIGKILL");
-    await Promise.race([
-      new Promise<void>((resolvePromise) => child.once("exit", () => resolvePromise())),
-      delay(3_000),
-    ]);
-  }
-}
 
 test("a browser sees delegated image review complete through live scoped routes and receipts", async ({ page }) => {
   test.setTimeout(120_000);
@@ -57,7 +26,7 @@ test("a browser sees delegated image review complete through live scoped routes 
   const evidenceMarker = evidenceBase64.slice(1_000, 1_200);
   let logTail = "";
   let mediaLogged = false;
-  let controlPlane: ChildProcess | null = null;
+  let controlPlane: StartedControlPlaneProcess | null = null;
   try {
     temp = mkdtempSync(join(tmpdir(), "wollipog-delegated-ui-evidence-"));
     const databasePath = join(temp, "control-plane.db");
@@ -74,17 +43,8 @@ test("a browser sees delegated image review complete through live scoped routes 
     if (built.status !== 0 || !existsSync(join(webDist, "index.html"))) {
       throw new Error(`web build failed: ${built.error?.message ?? ""} ${(built.stderr ?? "").slice(-2000)} ${(built.stdout ?? "").slice(-2000)}`);
     }
-    const port = await reservePort();
-    const base = `http://127.0.0.1:${port}`;
     const env = { ...process.env };
     for (const key of Object.keys(env)) if (/^(RUNNER_|CONTROL_PLANE_|WOLLIPOG_)/u.test(key)) delete env[key];
-    controlPlane = spawn(process.execPath, ["--import", "tsx", "apps/control-plane/src/index.ts"], {
-      cwd: REPO_ROOT,
-      env: { ...env, CONTROL_PLANE_HOST: "127.0.0.1", CONTROL_PLANE_PORT: String(port),
-        CONTROL_PLANE_DB: databasePath, CONTROL_PLANE_USAGE_PRICING_URL: "off",
-        WOLLIPOG_WEB_DIST: webDist },
-      stdio: ["ignore", "pipe", "pipe"],
-    });
     const captureLog = (chunk: unknown) => {
       const text = String(chunk);
       const scanned = logTail + text;
@@ -92,9 +52,21 @@ test("a browser sees delegated image review complete through live scoped routes 
       logTail = scanned.slice(1 - evidenceMarker.length);
       output = (output + text).slice(-8_192);
     };
-    controlPlane.stdout?.on("data", captureLog);
-    controlPlane.stderr?.on("data", captureLog);
-    await waitForLiveStackHealth(base, controlPlane, () => ({ controlPlane: output, runner: "" }), {
+    try {
+      controlPlane = await startControlPlaneProcess({
+        cwd: REPO_ROOT,
+        env: { ...env, CONTROL_PLANE_DB: databasePath, CONTROL_PLANE_USAGE_PRICING_URL: "off",
+          WOLLIPOG_WEB_DIST: webDist },
+        logLimit: 8_192,
+        verifyHealth: false,
+        onStdout: captureLog,
+        onStderr: captureLog,
+      });
+    } catch (error) {
+      throw new Error(sanitizeStartupOutput(error instanceof Error ? error.message : String(error), startupSecrets, REPO_ROOT));
+    }
+    const base = controlPlane.origin;
+    await waitForLiveStackHealth(base, controlPlane.child, () => ({ controlPlane: output, runner: "" }), {
       phase: "initial startup", secrets: startupSecrets, repoRoot: REPO_ROOT,
     });
     // Startup marks sessions with no connected runner stopped. Restore their fixture status after
@@ -177,7 +149,7 @@ test("a browser sees delegated image review complete through live scoped routes 
     const safeOutput = sanitizeStartupOutput(output, startupSecrets, REPO_ROOT).slice(-8_192).replace(/[A-Za-z0-9+/]{120,}={0,2}/gu, "[redacted media]");
     throw new Error(`${error instanceof Error ? error.stack : String(error)}\n${safeOutput}`);
   } finally {
-    if (controlPlane) await stopChild(controlPlane);
+    if (controlPlane) await controlPlane.stop(5_000);
     if (temp) rmSync(temp, { recursive: true, force: true });
   }
 });

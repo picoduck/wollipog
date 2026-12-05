@@ -1,13 +1,12 @@
 import assert from "node:assert/strict";
-import { spawn, execFileSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdtemp, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { resolve, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { setTimeout as delay } from "node:timers/promises";
 import { chromium, expect } from "@playwright/test";
+import { startControlPlaneProcess, type StartedControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
 import { ControlPlaneDb } from "../../control-plane/src/db.js";
 import { defaultLocalDeviceTokenPath, loadOrCreateLocalDeviceToken } from "../../control-plane/src/local-device-credential.js";
 import { PROTOCOL_VERSION } from "@wollipog/protocol";
@@ -48,30 +47,21 @@ try {
 const token = loadOrCreateLocalDeviceToken(defaultLocalDeviceTokenPath(databasePath));
 const isolatedEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
   !/^(WOLLIPOG_|CONTROL_PLANE_|VITE_CONTROL_PLANE_|CODEX_|CLAUDE_)/.test(key)));
-const portServer = createServer();
-await new Promise<void>((done) => portServer.listen(0, "127.0.0.1", done));
-const address = portServer.address();
-assert.ok(address && typeof address !== "string");
-await new Promise<void>((done, reject) => portServer.close(error => error ? reject(error) : done()));
-const base = `http://127.0.0.1:${address.port}`;
-const child = spawn(process.execPath, ["--import", "tsx", "apps/control-plane/src/index.ts"], {
-  cwd: root, env: { ...isolatedEnv, CONTROL_PLANE_HOST: "127.0.0.1", CONTROL_PLANE_PORT: String(address.port),
-    CONTROL_PLANE_DB: databasePath, CONTROL_PLANE_USAGE_PRICING_URL: "off", WOLLIPOG_WEB_DIST: dist },
-  stdio: ["ignore", "pipe", "pipe"],
-});
 let logs = "";
-child.stdout.on("data", data => { logs = (logs + String(data)).slice(-16_384); });
-child.stderr.on("data", data => { logs = (logs + String(data)).slice(-16_384); });
+let controlPlane: StartedControlPlaneProcess | undefined;
 const samples: unknown[] = [];
 const measuredCls: number[] = [];
 let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
 try {
-  for (let attempt = 0; ; attempt++) {
-    assert.equal(child.exitCode, null, "isolated control plane exited before readiness");
-    try { if ((await fetch(`${base}/healthz`)).ok) break; } catch { /* starting */ }
-    assert.ok(attempt < 400, "isolated control plane readiness timed out");
-    await delay(50);
-  }
+  controlPlane = await startControlPlaneProcess({
+    cwd: root,
+    env: { ...isolatedEnv, CONTROL_PLANE_DB: databasePath, CONTROL_PLANE_USAGE_PRICING_URL: "off", WOLLIPOG_WEB_DIST: dist },
+    timeoutMs: 20_000,
+    logLimit: 16_384,
+    onStdout: (chunk) => { logs = (logs + chunk).slice(-16_384); },
+    onStderr: (chunk) => { logs = (logs + chunk).slice(-16_384); },
+  });
+  const base = controlPlane.origin;
   browser = await chromium.launch();
   for (let run = 1; run <= runs; run++) {
     const sample: Record<string, unknown> = { run };
@@ -167,12 +157,6 @@ try {
     cache: "fresh context per sample, browser HTTP cache disabled, service workers blocked", scratch, build, samples }, null, 2) + "\n");
   await writeFile(join(scratch, "control-plane.log"), logs);
   } finally {
-    await Promise.allSettled([browser?.close(), (async () => {
-      if (child.exitCode === null) {
-        child.kill("SIGTERM");
-        await Promise.race([new Promise<void>(done => child.once("exit", () => done())), delay(5_000)]);
-        if (child.exitCode === null) { child.kill("SIGKILL"); await new Promise<void>(done => child.once("exit", () => done())); }
-      }
-    })()]);
+    await Promise.allSettled([browser?.close(), controlPlane?.stop(5_000)]);
   }
 }

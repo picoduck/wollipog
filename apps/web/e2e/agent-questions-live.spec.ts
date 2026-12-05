@@ -1,16 +1,16 @@
 import { ControlPlaneDb } from "../../control-plane/src/db.js";
-import { waitForLiveStackHealth } from "../src/e2e/live-stack-health.js";
+import { sanitizeStartupOutput, waitForLiveStackHealth } from "../src/e2e/live-stack-health.js";
 import { openMobileQuestion } from "./open-mobile-question.js";
 import { expect, test, type Page } from "@playwright/test";
 import { spawn, type ChildProcess } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { existsSync, chmodSync, copyFileSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { ANTIGRAVITY_AGENT_ID, type SessionEventsResponse, type SessionView } from "@wollipog/protocol";
+import { startControlPlaneProcess, type StartedControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
 import { readSessionEventHistory } from "../src/e2e/read-session-event-history.js";
 import {
   defaultLocalDeviceTokenPath,
@@ -53,20 +53,6 @@ function hermeticEnv(): NodeJS.ProcessEnv {
   }
   for (const key of PROVIDER_HOME_VARIABLES) delete env[key];
   return env;
-}
-
-async function reservePort(): Promise<number> {
-  const server = createServer();
-  await new Promise<void>((resolvePromise, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", resolvePromise);
-  });
-  const address = server.address();
-  if (!address || typeof address !== "object") throw new Error("failed to reserve a loopback port");
-  await new Promise<void>((resolvePromise, reject) => server.close((error) => (
-    error ? reject(error) : resolvePromise()
-  )));
-  return address.port;
 }
 
 async function stopChild(child: ChildProcess | null): Promise<void> {
@@ -165,9 +151,6 @@ async function startLiveStack(
   journalFault = false,
   asyncQuestionTitle?: string,
 ): Promise<LiveStack> {
-  const port = await reservePort();
-  const httpBase = `http://127.0.0.1:${port}`;
-  const wsBase = `ws://127.0.0.1:${port}`;
   const temp = mkdtempSync(join(tmpdir(), "wollipog-agent-question-live-e2e-"));
   const databasePath = join(temp, "control-plane.db");
   const workspaceDir = join(temp, "workspace");
@@ -207,7 +190,7 @@ async function startLiveStack(
   const startupSecrets = [ownerToken, CONTROL_PLANE_TOKEN];
   let controlPlaneOutput = "";
   let runnerOutput = "";
-  let controlPlane: ChildProcess | null = null;
+  let controlPlane: StartedControlPlaneProcess | null = null;
   let runner: ChildProcess | null = null;
   const captureControlPlane = (chunk: unknown) => {
     controlPlaneOutput = (controlPlaneOutput + String(chunk)).slice(-65_536);
@@ -215,23 +198,41 @@ async function startLiveStack(
   const captureRunner = (chunk: unknown) => {
     runnerOutput = (runnerOutput + String(chunk)).slice(-65_536);
   };
-  const spawnControlPlane = () => {
-    const child = spawn(process.execPath, ["--import", "tsx", "apps/control-plane/src/index.ts"], {
-      cwd: REPO_ROOT,
-      env: {
-        ...hermeticEnv(),
-        CONTROL_PLANE_HOST: "127.0.0.1",
-        CONTROL_PLANE_PORT: String(port),
-        CONTROL_PLANE_DB: databasePath,
-        CONTROL_PLANE_TOKEN,
-      },
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
+  const startControlPlane = async (
+    phase: "initial startup" | "restart",
+    fixedPort?: number,
+  ): Promise<StartedControlPlaneProcess> => {
+    let started: StartedControlPlaneProcess;
+    try {
+      started = await startControlPlaneProcess({
+        cwd: REPO_ROOT,
+        env: {
+          ...hermeticEnv(),
+          CONTROL_PLANE_DB: databasePath,
+          CONTROL_PLANE_TOKEN,
+        },
+        ...(fixedPort === undefined ? {} : { port: fixedPort }),
+        logLimit: 8_192,
+        verifyHealth: false,
+        onStdout: captureControlPlane,
+        onStderr: captureControlPlane,
+      });
+    } catch (error) {
+      const safeError = sanitizeStartupOutput(
+        error instanceof Error ? error.message : String(error),
+        startupSecrets,
+        REPO_ROOT,
+      );
+      const safeRunner = sanitizeStartupOutput(runnerOutput, startupSecrets, REPO_ROOT).slice(-8_192);
+      throw new Error(`${safeError}\nstartup=${phase}\n=== RUNNER ===\n${safeRunner}`);
+    }
+    controlPlane = started;
+    await waitForLiveStackHealth(started.origin, started.child, startupOutput, {
+      phase,
+      secrets: startupSecrets,
+      repoRoot: REPO_ROOT,
     });
-    child.stdout?.on("data", captureControlPlane);
-    child.stderr?.on("data", captureControlPlane);
-    controlPlane = child;
-    return child;
+    return started;
   };
   const runnerEnv = () => ({
     ...hermeticEnv(),
@@ -262,13 +263,16 @@ async function startLiveStack(
   const startupOutput = () => ({ controlPlane: controlPlaneOutput, runner: runnerOutput });
   const stop = async () => {
     await stopChild(runner);
-    await stopChild(controlPlane);
+    if (controlPlane) {
+      await controlPlane.stop(5_000);
+      controlPlane = null;
+    }
     rmSync(temp, { recursive: true, force: true });
   };
 
   try {
-    const initialControlPlane = spawnControlPlane();
-    await waitForLiveStackHealth(httpBase, initialControlPlane, startupOutput, { phase: "initial startup", secrets: startupSecrets, repoRoot: REPO_ROOT });
+    const initialControlPlane = await startControlPlane("initial startup");
+    const { port, origin: httpBase, wsOrigin: wsBase } = initialControlPlane;
     const credentialResponse = await fetch(`${httpBase}/api/runner-credentials`, {
       method: "POST",
       headers: { authorization: `Bearer ${ownerToken}`, "content-type": "application/json" },
@@ -352,10 +356,11 @@ async function startLiveStack(
         await stopChild(runner);
         runner = null;
       }
-      await stopChild(controlPlane);
-      controlPlane = null;
-      const restartedControlPlane = spawnControlPlane();
-      await waitForLiveStackHealth(httpBase, restartedControlPlane, startupOutput, { phase: "restart", secrets: startupSecrets, repoRoot: REPO_ROOT });
+      if (controlPlane) {
+        await controlPlane.stop(5_000);
+        controlPlane = null;
+      }
+      await startControlPlane("restart", port);
       const restartedRunner = restartRunner ? spawnRunner() : runner!;
       let lastSession: SessionView | null = null;
       for (let attempt = 0; attempt < 100; attempt += 1) {

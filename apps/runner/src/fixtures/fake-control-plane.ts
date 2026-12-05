@@ -1,24 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import { createRequire } from "node:module";
-import { createServer as createNetServer } from "node:net";
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
 import { PROTOCOL_VERSION, WOLLIPOG_CONTROL_PLANE_SERVICE } from "@wollipog/protocol";
 const testRequire = createRequire(import.meta.url);
 const { WebSocketServer } = testRequire("ws") as typeof import("ws");
-
-async function reservePort(): Promise<number> {
-  const server = createNetServer();
-  await new Promise<void>((resolvePromise, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", resolvePromise);
-  });
-  const address = server.address();
-  assert.ok(address && typeof address === "object");
-  await new Promise<void>((resolvePromise, reject) => server.close((error) => error ? reject(error) : resolvePromise()));
-  return address.port;
-}
 
 export async function withTimeout<T>(promise: Promise<T>, ms: number, message: () => string): Promise<T> {
   const controller = new AbortController();
@@ -55,7 +42,6 @@ export async function startFakeControlPlane(options: {
   protocolVersion?: (connection: number) => number;
   onMessage?: (socket: import("ws").WebSocket, message: { type: string; sessionId?: string; barrierId?: number; snapshot?: { id: string } }, connection: number) => void;
 } = {}): Promise<FakeControlPlane> {
-  const port = await reservePort();
   const instanceId = randomUUID();
   const wss = new WebSocketServer({ noServer: true, autoPong: false });
   const connections: import("ws").WebSocket[] = [];
@@ -114,7 +100,13 @@ export async function startFakeControlPlane(options: {
       waiters.delete(index);
     });
   });
-  await new Promise<void>((resolvePromise) => server.listen(port, "127.0.0.1", resolvePromise));
+  await new Promise<void>((resolvePromise, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolvePromise);
+  });
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const { port } = address;
   return {
     instanceId,
     port,

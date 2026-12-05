@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { startControlPlaneProcess, type StartedControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
 import { defaultLocalDeviceTokenPath, loadOrCreateLocalDeviceToken } from "../../control-plane/src/local-device-credential.js";
 
 // The manager policy hook's credential registration was sent the way the Agent Control one was
@@ -80,18 +80,6 @@ function hermeticEnv(): NodeJS.ProcessEnv {
     if (/^(RUNNER_|CONTROL_PLANE_|WOLLIPOG_|MAM_)/u.test(key)) delete env[key];
   }
   return env;
-}
-
-async function reservePort(): Promise<number> {
-  const server = createServer();
-  await new Promise<void>((resolvePromise, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", resolvePromise);
-  });
-  const address = server.address();
-  assert.ok(address && typeof address === "object");
-  await new Promise<void>((resolvePromise, reject) => server.close((error) => (error ? reject(error) : resolvePromise())));
-  return address.port;
 }
 
 async function stopChild(child: ChildProcess): Promise<void> {
@@ -189,8 +177,6 @@ test("a relaunch whose policy-hook credential registration is lost recovers afte
   // transport this exercises is Linux-only.
   skip: process.platform !== "linux" ? "the Linux hook relay and POSIX job-control signals are required" : false,
 }, async (t) => {
-  const port = await reservePort();
-  const httpBase = `http://127.0.0.1:${port}`;
   const temp = mkdtempSync(join(tmpdir(), "wollipog-policy-hook-reregistration-"));
   const databasePath = join(temp, "control-plane.db");
   const workspaceDir = join(temp, "workspace");
@@ -206,23 +192,24 @@ test("a relaunch whose policy-hook credential registration is lost recovers afte
   const owner = { authorization: `Bearer ${ownerToken}` };
 
   let output = "";
+  const appendOutput = (chunk: unknown) => { output = (output + String(chunk)).slice(-65_536); };
   const capture = (child: ChildProcess) => {
-    const append = (chunk: unknown) => { output = (output + String(chunk)).slice(-65_536); };
-    child.stdout?.on("data", append);
-    child.stderr?.on("data", append);
+    child.stdout?.on("data", appendOutput);
+    child.stderr?.on("data", appendOutput);
     return child;
   };
-  const spawnControlPlane = () => capture(spawn(process.execPath, ["--import", "tsx", "apps/control-plane/src/index.ts"], {
+  const startControlPlane = (fixedPort?: number) => startControlPlaneProcess({
     cwd: REPO_ROOT,
     env: {
       ...hermeticEnv(),
-      CONTROL_PLANE_HOST: "127.0.0.1",
-      CONTROL_PLANE_PORT: String(port),
       CONTROL_PLANE_DB: databasePath,
       CONTROL_PLANE_TOKEN,
     },
-    stdio: ["ignore", "pipe", "pipe"],
-  }));
+    ...(fixedPort === undefined ? {} : { port: fixedPort }),
+    timeoutMs: 20_000,
+    onStdout: appendOutput,
+    onStderr: appendOutput,
+  });
   const spawnRunner = () => capture(spawn(process.execPath, ["--import", "tsx", "apps/runner/src/cli.ts", "--config", configPath], {
     cwd: REPO_ROOT,
     // An isolated HOME keeps the runner's provider-home lease and hook state off any real runner.
@@ -240,24 +227,21 @@ test("a relaunch whose policy-hook credential registration is lost recovers afte
     stdio: ["ignore", "pipe", "pipe"],
   }));
 
-  let controlPlane = spawnControlPlane();
+  let controlPlane: StartedControlPlaneProcess | null = null;
   let runner: ChildProcess | null = null;
   t.after(async () => {
     if (runner) await stopChild(runner);
-    await stopChild(controlPlane);
+    if (controlPlane) {
+      if (controlPlane.child.exitCode === null && controlPlane.child.signalCode === null) {
+        try { controlPlane.child.kill("SIGCONT"); } catch { /* already exited */ }
+      }
+      await controlPlane.stop(5_000);
+    }
     rmSync(temp, { recursive: true, force: true });
   });
 
-  const waitForHealth = async () => {
-    for (let attempt = 0; attempt < 400; attempt++) {
-      assert.equal(controlPlane.exitCode, null, `control plane exited\n${output}`);
-      try {
-        if ((await fetch(`${httpBase}/healthz`)).ok) return;
-      } catch { /* not listening yet */ }
-      await delay(50);
-    }
-    throw new Error(`control plane never became healthy\n${output}`);
-  };
+  controlPlane = await startControlPlane();
+  const { port, origin: httpBase } = controlPlane;
   const waitForRunner = async (status: "online" | "offline") => {
     for (let attempt = 0; attempt < 600; attempt++) {
       try {
@@ -286,7 +270,6 @@ test("a relaunch whose policy-hook credential registration is lost recovers afte
     }
   };
 
-  await waitForHealth();
   const issued = await fetch(`${httpBase}/api/runner-credentials`, {
     method: "POST",
     headers: { ...owner, "content-type": "application/json" },
@@ -398,15 +381,15 @@ test("a relaunch whose policy-hook credential registration is lost recovers afte
   let relaunch = "";
   for (let cycle = 0; cycle < 3 && !relaunch; cycle++) {
     await relaunchAfterRunnerRestart(`Note three, cycle ${cycle + 1}`);
-    controlPlane.kill("SIGSTOP");
+    controlPlane!.child.kill("SIGSTOP");
     const launched = await waitForLaunch(3 + cycle);
     await delay(1_000);
-    const exited = new Promise((resolvePromise) => controlPlane.once("exit", resolvePromise));
-    controlPlane.kill("SIGKILL");
+    const exited = new Promise((resolvePromise) => controlPlane!.child.once("exit", resolvePromise));
+    controlPlane!.child.kill("SIGKILL");
     await exited;
+    controlPlane = null;
     const stored = storedCredentialHash();
-    controlPlane = spawnControlPlane();
-    await waitForHealth();
+    controlPlane = await startControlPlane(port);
     await waitForRunner("online");
     if (stored === lastStoredHash) relaunch = launched;
     else lastStoredHash = stored;

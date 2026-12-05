@@ -1,12 +1,11 @@
 import { sanitizeStartupOutput, waitForLiveStackHealth } from "../src/e2e/live-stack-health.js";
 import { expect, test, type Browser, type Page } from "@playwright/test";
-import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { startControlPlaneProcess, type StartedControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
 import { ControlPlaneDb } from "../../control-plane/src/db.js";
 import {
   defaultLocalDeviceTokenPath, loadOrCreateLocalDeviceToken,
@@ -31,18 +30,6 @@ const EVIDENCE_DIR = process.env.CAMPAIGN_STATUS_WALKTHROUGH_DIR;
 const VIEWPORTS = [{ name: "desktop", width: 1440, height: 900 }, { name: "phone", width: 390, height: 844 }] as const;
 const SCHEMES = ["light", "dark"] as const;
 
-async function reservePort(): Promise<number> {
-  const server = createServer();
-  await new Promise<void>((resolvePromise, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", resolvePromise);
-  });
-  const address = server.address();
-  if (!address || typeof address !== "object") throw new Error("failed to reserve a loopback port");
-  await new Promise<void>((resolvePromise, reject) => server.close((error) => (error ? reject(error) : resolvePromise())));
-  return address.port;
-}
-
 class WalkthroughStack {
   readonly temp = mkdtempSync(join(tmpdir(), "wollipog-campaign-walkthrough-"));
   readonly databasePath = join(this.temp, "control-plane.db");
@@ -52,7 +39,7 @@ class WalkthroughStack {
   readonly walkthrough: ReturnType<typeof seedCampaignWalkthrough>;
   base = "";
   output = "";
-  private controlPlane: ChildProcess | null = null;
+  private controlPlane: StartedControlPlaneProcess | null = null;
 
   constructor() {
     const workspacePath = join(this.temp, "workspace");
@@ -73,21 +60,26 @@ class WalkthroughStack {
     if (built.status !== 0 || !existsSync(join(this.webDist, "index.html"))) {
       throw new Error(`web build failed: ${(built.stderr ?? "").slice(-2000)} ${(built.stdout ?? "").slice(-2000)}`);
     }
-    const port = await reservePort();
-    this.base = `http://127.0.0.1:${port}`;
     recordFreshWalkthroughObservation(this.databasePath, this.seeded.rootId);
-    const child = spawn(process.execPath, ["--import", "tsx", "apps/control-plane/src/index.ts"], {
-      cwd: REPO_ROOT,
-      env: { ...env, CONTROL_PLANE_HOST: "127.0.0.1", CONTROL_PLANE_PORT: String(port),
-        CONTROL_PLANE_DB: this.databasePath, CONTROL_PLANE_USAGE_PRICING_URL: "off", WOLLIPOG_WEB_DIST: this.webDist },
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    this.controlPlane = child;
+    const secrets = [this.ownerToken, REVIEWER_TOKEN];
     const capture = (chunk: unknown) => { this.output = (this.output + String(chunk)).slice(-8_192); };
-    child.stdout?.on("data", capture);
-    child.stderr?.on("data", capture);
-    await waitForLiveStackHealth(this.base, child, () => ({ controlPlane: this.output, runner: "" }), {
-      phase: "initial startup", secrets: [this.ownerToken, REVIEWER_TOKEN], repoRoot: REPO_ROOT,
+    let started: StartedControlPlaneProcess;
+    try {
+      started = await startControlPlaneProcess({
+        cwd: REPO_ROOT,
+        env: { ...env, CONTROL_PLANE_DB: this.databasePath, CONTROL_PLANE_USAGE_PRICING_URL: "off", WOLLIPOG_WEB_DIST: this.webDist },
+        logLimit: 8_192,
+        verifyHealth: false,
+        onStdout: capture,
+        onStderr: capture,
+      });
+    } catch (error) {
+      throw new Error(sanitizeStartupOutput(error instanceof Error ? error.message : String(error), secrets, REPO_ROOT));
+    }
+    this.controlPlane = started;
+    this.base = started.origin;
+    await waitForLiveStackHealth(this.base, started.child, () => ({ controlPlane: this.output, runner: "" }), {
+      phase: "initial startup", secrets, repoRoot: REPO_ROOT,
     });
     // Startup settlement stops every session it finds live. Put them back as they were.
     restoreCampaignStatuses(this.databasePath, this.seeded);
@@ -102,12 +94,8 @@ class WalkthroughStack {
   }
 
   async dispose(): Promise<void> {
-    const child = this.controlPlane;
-    if (child && child.exitCode === null && child.signalCode === null) {
-      child.kill("SIGTERM");
-      await Promise.race([new Promise<void>((done) => child.once("exit", () => done())), delay(5_000)]);
-      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
-    }
+    if (this.controlPlane) await this.controlPlane.stop(5_000);
+    this.controlPlane = null;
     rmSync(this.temp, { recursive: true, force: true });
   }
 }

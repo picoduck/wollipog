@@ -1,12 +1,12 @@
 import { expect, test, type Page, type TestInfo } from "@playwright/test";
 import { createHash } from "node:crypto";
-import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
 import { arch, availableParallelism, loadavg, platform, release, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { startControlPlaneProcess, type StartedControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
 import { defaultLocalDeviceTokenPath, loadOrCreateLocalDeviceToken } from "../../control-plane/src/local-device-credential.js";
 import { COLD_SESSION_ID, COLD_NAV_SESSION_ID, COLD_NAV_PROMPT, seedColdHistoryPreview, connectColdHistoryRunner } from "./fixtures/cold-history-preview.js";
 import { viewPath } from "../src/navigation.js";
@@ -22,8 +22,7 @@ const evidenceDir = process.env.LONG_TURN_OPENING_EVIDENCE_DIR;
 let scratch: string;
 let base: string;
 let token: string;
-let child: ChildProcess | undefined;
-let logs = "";
+let controlPlane: StartedControlPlaneProcess | undefined;
 let coldRunner: Awaited<ReturnType<typeof connectColdHistoryRunner>> | undefined;
 
 function isolatedEnv() {
@@ -47,37 +46,19 @@ test.beforeAll(async ({}, info) => {
   if (built.status !== 0 || !existsSync(join(dist, "index.html"))) {
     throw new Error(`production build failed: ${built.stderr?.slice(-2_000)} ${built.stdout?.slice(-2_000)}`);
   }
-  const server = createServer();
-  await new Promise<void>((done, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", done); });
-  const address = server.address();
-  if (!address || typeof address === "string") throw new Error("no benchmark port");
-  const port = address.port;
-  await new Promise<void>((done, reject) => server.close(error => error ? reject(error) : done()));
-  base = `http://127.0.0.1:${port}`;
-  child = spawn(process.execPath, ["--import", "tsx", "apps/control-plane/src/index.ts"], {
-    cwd: referenceRoot, env: { ...isolatedEnv(), CONTROL_PLANE_HOST: "127.0.0.1", CONTROL_PLANE_PORT: String(port),
-      CONTROL_PLANE_DB: databasePath, CONTROL_PLANE_USAGE_PRICING_URL: "off", WOLLIPOG_WEB_DIST: dist },
-    stdio: ["ignore", "pipe", "pipe"],
+  controlPlane = await startControlPlaneProcess({
+    cwd: referenceRoot,
+    env: { ...isolatedEnv(), CONTROL_PLANE_DB: databasePath, CONTROL_PLANE_USAGE_PRICING_URL: "off", WOLLIPOG_WEB_DIST: dist },
+    timeoutMs: 20_000,
+    logLimit: 8_192,
   });
-  child.stdout?.on("data", data => { logs = (logs + String(data)).slice(-8_192); });
-  child.stderr?.on("data", data => { logs = (logs + String(data)).slice(-8_192); });
-  for (let attempt = 0; attempt < 400; attempt++) {
-    if (child.exitCode !== null) throw new Error(`isolated control plane exited: ${logs}`);
-    let healthy = false;
-    try { healthy = (await fetch(`${base}/healthz`)).ok; } catch { /* starting */ }
-    if (healthy) { coldRunner = await connectColdHistoryRunner(base, coldFixture); return; }
-    await delay(50);
-  }
-  throw new Error(`isolated control plane did not start: ${logs}`);
+  base = controlPlane.origin;
+  coldRunner = await connectColdHistoryRunner(base, coldFixture);
 });
 
 test.afterAll(async () => {
   coldRunner?.stop();
-  if (child && child.exitCode === null) {
-    child.kill("SIGTERM");
-    await Promise.race([new Promise<void>(done => child!.once("exit", () => done())), delay(5_000)]);
-    if (child.exitCode === null) { child.kill("SIGKILL"); await new Promise<void>(done => child!.once("exit", () => done())); }
-  }
+  if (controlPlane) await controlPlane.stop(5_000);
   if (scratch) rmSync(scratch, { recursive: true, force: true });
 });
 
