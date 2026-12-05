@@ -398,3 +398,118 @@ function evidence(boundary: CampaignAuthorityBoundary): CampaignEvidenceAuthorit
       privacy: "private", disclosureRevision: 1 },
     providers: [{ providerId: "provider", disclosureRevision: 1, retentionDisclosure: "Thirty days.", reviewers: [{ driver: "claude-code", modelId: "model" }] }] };
 }
+
+test("runner-inaccessible issue-scope fallback resolves seed-granted Custom launch repository and fails closed on conflicting sources (#5099)", async () => {
+  const h = harness();
+  const app = Fastify();
+  try {
+    // Make the runner user-owned (owner only) while the campaign root is org-owned so a member
+    // can access the campaign without accessing the root's runner.
+    h.db.raw().prepare("UPDATE runner_ownership SET owner_kind='user', owner_id=? WHERE runner_id='r'").run(h.principal.userId);
+    h.db.raw().prepare("UPDATE session_ownership SET owner_kind='organization', owner_id=? WHERE session_id='root'").run(h.principal.organizationId);
+    const member: HumanPrincipal = { ...h.principal, actorId: "operator", userId: "operator", userName: "Operator", role: "operator" };
+    assert.equal(h.db.canAccessSession(member, "root"), true);
+    assert.equal(h.db.canAccessRunner(member, "r"), false);
+    assert.equal(h.db.canAccessRunner(h.principal, "r"), true);
+
+    const seedPolicy = resolveOrchestratorCampaignPolicy(DEFAULT_ORCHESTRATOR_DEFAULTS, "system_default");
+    delete seedPolicy.issueScope;
+    delete seedPolicy.repositories;
+    delete seedPolicy.control;
+    delete seedPolicy.issueScopeSeed;
+    seedPolicy.issueNumbers = [5099, 5100];
+    seedPolicy.issueNumbersSource = "human_launch_request";
+    seedPolicy.issueNumbersRepository = "Team/Repo";
+    h.db.raw().prepare("UPDATE sessions SET orchestrator_policy=? WHERE id='root'").run(JSON.stringify(seedPolicy));
+
+    assert.ok(h.svc.recordCampaignPlan("root", {
+      items: [
+        { key: "issue:5099", issue: { repository: "team/repo", number: 5099 } },
+        { key: "other:5099", issue: { repository: "other/repo", number: 5099 } },
+      ],
+      planComplete: true,
+    }).ok);
+
+    let runnerRequests = 0;
+    h.hub.requestFromRunner = async () => {
+      runnerRequests += 1;
+      throw new Error("runner must not be queried on fallback or conflict");
+    };
+
+    let activePrincipal: HumanPrincipal = member;
+    const management = registerCampaignIssueScopeRoutes(app, { db: h.db, svc: h.svc, requestPrincipal: () => activePrincipal });
+
+    // 1. Seed-granted Custom campaign with no issueScope: fallback lists seed-granted issueNumbers
+    // under the resolved launch repository and classifies ledger work against it.
+    const seedHttp = await app.inject({ method: "GET", url: "/api/sessions/root/campaign/issue-scope" });
+    assert.equal(seedHttp.statusCode, 200, seedHttp.body);
+    const seedView = seedHttp.json();
+    assert.equal(seedView.repository, "team/repo");
+    assert.deepEqual(seedView.issueNumbers, [5099, 5100]);
+    assert.deepEqual(seedView.repositories, [{ repository: "team/repo", issueNumbers: [5099, 5100], state: "saved" }]);
+    assert.equal(seedView.canPropose, false);
+    assert.equal(seedView.unverifiedWork, undefined);
+    assert.deepEqual(seedView.outsideScope.map((entry: { issue: { repository: string; number: number } }) => entry.issue),
+      [{ repository: "other/repo", number: 5099 }]);
+    assert.equal(runnerRequests, 0);
+
+    // Same behavior through OwnerManagement when runner access is narrowed via req.access.runner.
+    const seedAssistant = await management.execute("GET /api/sessions/:id/campaign/issue-scope", {
+      principal: h.principal, params: { id: "root" }, body: undefined, query: {},
+      access: { session: () => true, runner: () => false },
+    });
+    assert.equal(seedAssistant.status, 200);
+    assert.deepEqual(seedAssistant.body, seedView);
+    assert.equal(runnerRequests, 0);
+
+    // Agreeing recorded repositories keep the launch repository's seed-granted issues alongside other entries.
+    const agreeingPolicy = structuredClone(seedPolicy);
+    agreeingPolicy.repositories = [
+      { repository: "Team/Repo", locationIds: ["loc_launch"] },
+      { repository: "Other/Repo", locationIds: ["loc_other"] },
+    ];
+    h.db.raw().prepare("UPDATE sessions SET orchestrator_policy=? WHERE id='root'").run(JSON.stringify(agreeingPolicy));
+    const agreeingHttp = await app.inject({ method: "GET", url: "/api/sessions/root/campaign/issue-scope" });
+    assert.equal(agreeingHttp.statusCode, 200, agreeingHttp.body);
+    assert.equal(agreeingHttp.json().repository, "team/repo");
+    assert.deepEqual(agreeingHttp.json().repositories, [
+      { repository: "team/repo", issueNumbers: [5099, 5100], state: "saved" },
+      { repository: "other/repo", issueNumbers: [], state: "saved" },
+    ]);
+    assert.equal(runnerRequests, 0);
+
+    // 2. Conflicting recorded launch sources fail closed with the same 409 status and error shape
+    // as the runner-backed path, without dispatching runner RPCs.
+    const conflictedPolicy = structuredClone(seedPolicy);
+    conflictedPolicy.repositories = [{ repository: "other/repo", locationIds: ["loc_other"] }];
+    h.db.raw().prepare("UPDATE sessions SET orchestrator_policy=? WHERE id='root'").run(JSON.stringify(conflictedPolicy));
+
+    const conflictFallback = await app.inject({ method: "GET", url: "/api/sessions/root/campaign/issue-scope" });
+    activePrincipal = h.principal;
+    const conflictRunnerBacked = await app.inject({ method: "GET", url: "/api/sessions/root/campaign/issue-scope" });
+    const conflictAssistant = await management.execute("GET /api/sessions/:id/campaign/issue-scope", {
+      principal: h.principal, params: { id: "root" }, body: undefined, query: {},
+      access: { session: () => true, runner: () => false },
+    });
+
+    assert.equal(conflictRunnerBacked.statusCode, 409, conflictRunnerBacked.body);
+    assert.equal(conflictFallback.statusCode, conflictRunnerBacked.statusCode, conflictFallback.body);
+    assert.deepEqual(conflictFallback.json(), conflictRunnerBacked.json());
+    assert.equal(conflictAssistant.status, conflictRunnerBacked.statusCode);
+    assert.deepEqual(conflictAssistant.body, conflictRunnerBacked.json());
+    assert.match(conflictFallback.json().error, /recorded launch repositories disagree/i);
+    assert.equal(runnerRequests, 0);
+
+    // 3. Legacy unscoped campaign without any recorded launch repository keeps its empty-repository fallback.
+    const legacyPolicy = structuredClone(seedPolicy);
+    delete legacyPolicy.issueNumbersRepository;
+    h.db.raw().prepare("UPDATE sessions SET orchestrator_policy=? WHERE id='root'").run(JSON.stringify(legacyPolicy));
+    activePrincipal = member;
+    const legacyFallback = await app.inject({ method: "GET", url: "/api/sessions/root/campaign/issue-scope" });
+    assert.equal(legacyFallback.statusCode, 200, legacyFallback.body);
+    assert.equal(legacyFallback.json().repository, "");
+    assert.deepEqual(legacyFallback.json().issueNumbers, [5099, 5100]);
+    assert.equal(legacyFallback.json().repositories, undefined);
+    assert.equal(runnerRequests, 0);
+  } finally { await app.close(); h.db.close(); }
+});

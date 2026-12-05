@@ -89,7 +89,7 @@ import { RECOVERY_PROMPT_PREFIX, RECOVERY_REQUEST_PREFIX, recoveryDecisionRefs, 
 import { exhaustedPullRequest } from "./campaign-recovery-store.js";
 import type { CampaignRecoveryDecisionSnapshot } from "@wollipog/protocol";
 import { CAMPAIGN_HANDOFF_QUESTION_KEY, isCampaignHandoffQuestion } from "@wollipog/protocol";
-import { scopeView, scopeSnapshot, scopeParticipants, scopeCompatibility, compatibilityFields, campaignNeedsEpicScope, gitlabIssueCompatibility,
+import { CONFLICTING_LAUNCH_REPOSITORIES_SCOPE_ERROR, scopeView, scopeSnapshot, scopeParticipants, scopeCompatibility, compatibilityFields, campaignNeedsEpicScope, gitlabIssueCompatibility,
   everyOutstandingScopeDecision, outstandingDecisionsBearOnScopeRequest, campaignAwaitsInitialScope, campaignScopeIsProposed, participantScope, participantScopeRefusal, repositoryOutsideBoundary, scopeRequestOutsideBoundary } from "./campaign-issue-scope.js";
 import { boundedDecisionString, boundedDecisionStringProblem, issueClosureRequestInvalid, issueClosureRequestInvalidFields, issueClosureScopeRefusal } from "./issue-closure-request-refusal.js";
 import { needsCampaignIssueScopeSeed } from "./campaign-issue-scope-seed.js";
@@ -13599,7 +13599,7 @@ export class SessionsService {
     const compatibility = scopeCompatibility(this.db, root);
     const stored = root.orchestratorPolicy.issueScope;
     const boundRepository = resolvedCampaignLaunchRepository(root);
-    if (boundRepository === null) return fail("This campaign's recorded launch repositories disagree; inspect and restore the campaign before changing scope.", 409);
+    if (boundRepository === null) return fail(CONFLICTING_LAUNCH_REPOSITORIES_SCOPE_ERROR, 409);
     if (compatibility) return ok({ ...scopeView(this.db, root, boundRepository), supported: false, ...compatibilityFields(compatibility) });
     if (!this.hub.isRunnerOnline(root.runnerId)) return ok({
       ...scopeView(this.db, root, boundRepository), supported: false, runnerDisconnected: true,

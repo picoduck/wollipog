@@ -14,12 +14,15 @@ export function scopeParticipants(db: ControlPlaneDb, root: SessionView): Sessio
   return [root, ...db.campaignDescendantIds(root.id).flatMap((id) => { const s = db.getSession(id); return s?.orchestratorPolicy && !s.archived && !isTerminal(s.status) ? [s] : []; })];
 }
 
+export const CONFLICTING_LAUNCH_REPOSITORIES_SCOPE_ERROR =
+  "This campaign's recorded launch repositories disagree; inspect and restore the campaign before changing scope.";
+
 /** Why an Orchestrator participant cannot hold the campaign's scope (#4118), or null. It must be in
  * a Location of a boundary repository; outside the launch repository its runner needs v313. */
 export function participantScopeRefusal(db: ControlPlaneDb, root: SessionView, member: Pick<SessionView, "id" | "runnerId" | "workspaceId">):
   { error: string; status: number; capability?: RunnerCapabilityRequirementDetails } | null {
   if (resolvedCampaignLaunchRepository(root) === null) {
-    return { status: 409, error: "This campaign's recorded launch repositories disagree; inspect and restore the campaign before changing scope." };
+    return { status: 409, error: CONFLICTING_LAUNCH_REPOSITORIES_SCOPE_ERROR };
   }
   // The root's own workspace always qualifies, even before the campaign records its repository.
   if (db.campaignSharesRepositoryWorkspace(root, member)) return null;
