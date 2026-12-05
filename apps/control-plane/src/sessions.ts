@@ -18846,11 +18846,11 @@ export class SessionsService {
   }
 
   /** Whether a Custom campaign root has neither an explicit `issueScope` nor a recorded
-   * `repositories` list, so its direct follow-up publications must verify its registered checkout
-   * Location live (including when `issueNumbersRepository` is recorded, #4894, #5088). */
+   * `repositories` list (including a legacy root with a missing or unreadable campaign policy), so
+   * its direct follow-up publications must verify its registered checkout Location live (#4894, #5088). */
   private customRootPublicationNeedsLiveLocation(session: SessionView): boolean {
     const policy = session.orchestratorPolicy;
-    return Boolean(policy && policy.control?.mode !== "full_control" && !policy.issueScope && !policy.repositories?.length);
+    return policy?.control?.mode !== "full_control" && !policy?.issueScope && !policy?.repositories?.length;
   }
 
   private requiresDirectLocationVerification(

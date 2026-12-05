@@ -1733,3 +1733,46 @@ test("seed-only Custom root keeps live checkout Location verification for direct
     h.db.close();
   }
 });
+
+test("legacy Orchestrator root without a campaign policy keeps live checkout Location verification for direct follow-up publication (#5088)", async () => {
+  const h = makeHarness({ driver: "acp" });
+  try {
+    h.db.createSession({
+      id: "legacy-root-no-policy", runnerId: "r", workspaceId: "w", agentId: "agent-acp", title: "Legacy Root No Policy",
+      useWorktree: false, driver: "acp", role: "orchestrator",
+      projectId: h.project.id, projectLocationId: h.location!.id,
+      parentControlPolicy: { decisions: { ...HUMAN_ONLY_PARENT_CONTROL_POLICY } },
+      now: 1, config: {},
+    });
+    h.db.updateSessionStatus("legacy-root-no-policy", "running", 2);
+    assert.equal(h.db.getSession("legacy-root-no-policy")!.orchestratorPolicy, undefined);
+
+    const pubSameSnap: WorkflowDecisionResourceSnapshot = {
+      category: "follow_up_issue_publication", repository: "team/repo",
+      sanitizedTitle: "Legacy verified checkout issue", sanitizedBody: "Details", labels: ["bug"],
+    };
+
+    // Another repository is refused at creation by live checkout verification.
+    const pubOther = await h.svc.createWorkflowDecisionWithVideo("legacy-root-no-policy", {
+      requestId: "legacy-pub-other", resourceKey: "legacy-pub-other",
+      resourceSnapshot: { ...pubSameSnap, repository: "team/other-repo" },
+    });
+    assert.equal(pubOther.status, 403);
+
+    // Same checkout repository verifies the Location, records verifiedLocationId, and revokes if origin drifts before consume.
+    const pubSame = await h.svc.createWorkflowDecisionWithVideo("legacy-root-no-policy", {
+      requestId: "legacy-pub-same", resourceKey: "legacy-pub-same", resourceSnapshot: pubSameSnap,
+    });
+    assert.equal(pubSame.status, 201, pubSame.error ?? "legacy root without policy creates checkout-verified publication");
+    assert.equal(pubSame.data!.authorityEvaluation?.verifiedLocationId, h.location!.id);
+    assert.equal(h.svc.approve("legacy-root-no-policy", pubSame.data!.occurrenceId, "approve", h.owner).ok, true);
+
+    h.setRepo("team/other-repo");
+    const consumedMoved = await h.svc.consumeWorkflowDecision("legacy-root-no-policy", pubSame.data!.occurrenceId, { resourceSnapshot: pubSameSnap });
+    assert.equal(consumedMoved.ok, false);
+    assert.equal(consumedMoved.status, 409);
+    assert.equal(h.db.workflowDecisionByOccurrence(pubSame.data!.occurrenceId)!.status, "revoked");
+  } finally {
+    h.db.close();
+  }
+});
