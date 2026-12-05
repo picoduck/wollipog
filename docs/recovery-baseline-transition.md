@@ -64,6 +64,11 @@ invalidate the preview. Both the previous and selected scopes are locked against
 concurrent recovery during validation. Retry remains available on the migration card;
 restoring the recorded installation clears the proposal and returns to ordinary
 recovery without replacing any baseline. Claude never acquires a Codex migration flag.
+Startup reconciliation runs before protocol negotiation. Unknown negotiation retains
+the review/confirmation proposal rather than falsely calling the peer unsupported;
+using either action requires confirmed capability before preparation or probes begin.
+The restart regression exercises real reconciliation with an unknown version, a
+refused pre-registration confirmation, then successful confirmation after negotiation.
 
 Synthetic production-seam tests should cover package, env and flagged-Node scopes;
 direct controls; persistence/restart; owner/access rejection; wrong session, card,

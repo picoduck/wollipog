@@ -26050,7 +26050,11 @@ export class SessionManager {
   ): NonNullable<SessionMeta["pendingApproval"]> {
     const provider = providerDisplayName(meta.driver);
     const baseline = !!(block.baselineTransitionRequired || block.baselinePreview);
-    const baselineSupported = runnerSupportsProtocol(this.controlPlaneProtocolVersion(), "providerAuthenticationBaselineTransition");
+    const negotiatedVersion = this.controlPlaneProtocolVersion();
+    // Startup reconstructs cards before registration. Unknown is not an unsupported peer;
+    // execution still requires negotiated support and a fresh owner authorization below.
+    const baselineSupported = negotiatedVersion === null ||
+      runnerSupportsProtocol(negotiatedVersion, "providerAuthenticationBaselineTransition");
     return {
       requestId: providerAuthenticationRequestId(block),
       title: inProgress ? `Signing In — ${provider}` : `Authentication Required — ${provider}`,
@@ -26570,6 +26574,11 @@ export class SessionManager {
   ): Promise<void> {
     const block = stored.providerAuthBlock!;
     const controller = this.providerAuthRecovery!;
+    if (!runnerSupportsProtocol(this.controlPlaneProtocolVersion(), "providerAuthenticationBaselineTransition")) {
+      this.emitProviderAuthenticationCard(stored, block,
+        "Control-plane support is not confirmed. Reconnect and retry review using a current control plane. No baseline was changed.");
+      return;
+    }
     if (!ownerUserId || decidedBy?.kind !== "user" || decidedBy.userId !== ownerUserId) {
       this.emitProviderAuthenticationCard(stored, block,
         "Current session owner authorization is unavailable. No baseline was changed. Use a current control plane and the session owner's account.");

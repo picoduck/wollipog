@@ -101,6 +101,17 @@ for (const mode of ["commit", "restart", "changed", "account", "context", "crede
       if (mode === "restart") {
         store.flush(m.sessionId); manager.shutdownAll();
         store = new SessionStore(join(root, "sessions")); manager = createManager();
+        let negotiatedVersion: number | null = null;
+        Object.assign(manager, { controlPlaneProtocolVersion: () => negotiatedVersion });
+        manager.reconcileStore();
+        const beforeReconnectProbeCount = probes;
+        await act(`auth:baseline:${preview.id}`);
+        assert.equal(probes, beforeReconnectProbeCount);
+        assert.equal(store.readMeta(m.sessionId)!.providerAuthBaselineTransitions, undefined);
+        negotiatedVersion = 425;
+        assert.ok(store.readMeta(m.sessionId)!.pendingApproval!.options.some(
+          option => option.optionId === `auth:baseline:${preview.id}`));
+        assert.doesNotMatch(store.readMeta(m.sessionId)!.pendingApproval!.context!.input!, /control plane cannot authorize/);
       }
       if (mode === "changed") store.patchMeta(m.sessionId, { args: ["-y", "@openai/codex@2"] });
       if (mode === "account") store.patchMeta(m.sessionId, { providerAccountId: "different-account" });
