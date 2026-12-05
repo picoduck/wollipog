@@ -1,12 +1,17 @@
 import { expect, test, type Page, type TestInfo } from "@playwright/test";
-import { createHash } from "node:crypto";
-import { spawnSync } from "node:child_process";
+import { createHash, randomInt } from "node:crypto";
+import { spawn, spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { arch, availableParallelism, loadavg, platform, release, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { startControlPlaneProcess, type StartedControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
+import {
+  CONTROL_PLANE_ENTRYPOINT,
+  startControlPlaneProcess,
+  stopControlPlaneProcess,
+  type StartedControlPlaneProcess,
+} from "@wollipog/test-support/control-plane-process";
 import { defaultLocalDeviceTokenPath, loadOrCreateLocalDeviceToken } from "../../control-plane/src/local-device-credential.js";
 import { COLD_SESSION_ID, COLD_NAV_SESSION_ID, COLD_NAV_PROMPT, seedColdHistoryPreview, connectColdHistoryRunner } from "./fixtures/cold-history-preview.js";
 import { viewPath } from "../src/navigation.js";
@@ -22,13 +27,94 @@ const evidenceDir = process.env.LONG_TURN_OPENING_EVIDENCE_DIR;
 let scratch: string;
 let base: string;
 let token: string;
-let controlPlane: StartedControlPlaneProcess | undefined;
+let controlPlane: Pick<StartedControlPlaneProcess, "origin" | "stop"> | undefined;
 let coldRunner: Awaited<ReturnType<typeof connectColdHistoryRunner>> | undefined;
 
 function isolatedEnv() {
   return Object.fromEntries(Object.entries(process.env).filter(([key]) =>
     !key.startsWith("WOLLIPOG_") && !key.startsWith("VITE_CONTROL_PLANE_") &&
     !key.startsWith("CONTROL_PLANE_") && !key.startsWith("CODEX_") && !key.startsWith("CLAUDE_")));
+}
+
+/**
+ * Starts a historical pre-#5093 reference control plane that rejects `CONTROL_PLANE_PORT=0`
+ * (via `localPairingUrl(0, ...)`). Retries on `EADDRINUSE` across random ephemeral ports without
+ * a reserve-then-release listener.
+ */
+async function startLegacyReferenceControlPlane(
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  timeoutMs: number,
+  logLimit: number,
+): Promise<Pick<StartedControlPlaneProcess, "origin" | "stop">> {
+  const maxAttempts = 8;
+  let lastError: Error | undefined;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const port = randomInt(32_768, 61_000);
+    const origin = `http://127.0.0.1:${port}`;
+    let logs = "";
+    const child = spawn(process.execPath, ["--import", "tsx", CONTROL_PLANE_ENTRYPOINT], {
+      cwd,
+      env: { ...env, CONTROL_PLANE_HOST: "127.0.0.1", CONTROL_PLANE_PORT: String(port) },
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    child.on("error", () => {});
+    const capture = (chunk: Buffer | string) => { logs = (logs + String(chunk)).slice(-logLimit); };
+    child.stdout?.on("data", capture);
+    child.stderr?.on("data", capture);
+    try {
+      const deadline = Date.now() + timeoutMs;
+      for (;;) {
+        if (child.exitCode !== null || child.signalCode !== null) {
+          throw new Error(`legacy reference control plane exited early (${child.exitCode ?? child.signalCode}):\n${logs}`);
+        }
+        try {
+          const response = await fetch(`${origin}/healthz`, {
+            signal: AbortSignal.timeout(Math.max(100, Math.min(2_000, deadline - Date.now()))),
+          });
+          if (response.ok) {
+            return {
+              origin,
+              stop: (stopTimeoutMs?: number) => stopControlPlaneProcess(child, stopTimeoutMs),
+            };
+          }
+        } catch { /* starting */ }
+        if (Date.now() > deadline) {
+          throw new Error(`legacy reference control plane did not become healthy on 127.0.0.1:${port}:\n${logs}`);
+        }
+        await delay(50);
+      }
+    } catch (error) {
+      await stopControlPlaneProcess(child);
+      lastError = error instanceof Error ? error : new Error(String(error));
+      if (logs.includes("EADDRINUSE") && attempt < maxAttempts) continue;
+      throw lastError;
+    }
+  }
+  throw lastError ?? new Error("legacy reference control plane failed to bind a loopback port");
+}
+
+/**
+ * Starts the control plane in `cwd` on an OS-assigned ephemeral port (`CONTROL_PLANE_PORT=0`).
+ * Only when `LONG_TURN_OPENING_REFERENCE_ROOT` explicitly points at a different historical
+ * checkout that predates #5093 (rejecting port `0`), falls back to `startLegacyReferenceControlPlane`.
+ */
+async function startBenchmarkControlPlane(
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+): Promise<Pick<StartedControlPlaneProcess, "origin" | "stop">> {
+  const timeoutMs = 20_000;
+  const logLimit = 8_192;
+  try {
+    return await startControlPlaneProcess({ cwd, env, timeoutMs, logLimit });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (resolve(cwd) !== root && message.includes("invalid control-plane port: 0")) {
+      return await startLegacyReferenceControlPlane(cwd, env, timeoutMs, logLimit);
+    }
+    throw error;
+  }
 }
 
 test.describe.configure({ mode: "serial" });
@@ -46,11 +132,11 @@ test.beforeAll(async ({}, info) => {
   if (built.status !== 0 || !existsSync(join(dist, "index.html"))) {
     throw new Error(`production build failed: ${built.stderr?.slice(-2_000)} ${built.stdout?.slice(-2_000)}`);
   }
-  controlPlane = await startControlPlaneProcess({
-    cwd: referenceRoot,
-    env: { ...isolatedEnv(), CONTROL_PLANE_DB: databasePath, CONTROL_PLANE_USAGE_PRICING_URL: "off", WOLLIPOG_WEB_DIST: dist },
-    timeoutMs: 20_000,
-    logLimit: 8_192,
+  controlPlane = await startBenchmarkControlPlane(referenceRoot, {
+    ...isolatedEnv(),
+    CONTROL_PLANE_DB: databasePath,
+    CONTROL_PLANE_USAGE_PRICING_URL: "off",
+    WOLLIPOG_WEB_DIST: dist,
   });
   base = controlPlane.origin;
   coldRunner = await connectColdHistoryRunner(base, coldFixture);
