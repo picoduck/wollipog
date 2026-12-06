@@ -99,26 +99,17 @@ function gitlab(options: { host?: string; path?: string; remote?: string } = {})
           },
         });
       }
-      if (/opened:mergeRequests/u.test(query) && /locked:mergeRequests/u.test(query)) {
-        const openRows = [...allByIid.values()].filter((mr) => mr.state === "opened");
-        const lockedRows = [...allByIid.values()].filter((mr) => mr.state === "locked");
-        return JSON.stringify({
-          data: {
-            project: {
-              fullPath: path,
-              ...counts(),
-              opened: { nodes: openRows.slice(0, 100).map(formatNode), pageInfo: { hasNextPage: openRows.length > 100 } },
-              locked: { nodes: lockedRows.slice(0, 100).map(formatNode), pageInfo: { hasNextPage: lockedRows.length > 100 } },
-            },
-          },
-        });
-      }
-      assert.match(query, /all:mergeRequests\(state:all\)\{count\}/u);
+      assert.match(query, /opened:mergeRequests/u);
+      assert.match(query, /locked:mergeRequests/u);
+      const openRows = [...allByIid.values()].filter((mr) => mr.state === "opened");
+      const lockedRows = [...allByIid.values()].filter((mr) => mr.state === "locked");
       return JSON.stringify({
         data: {
           project: {
             fullPath: path,
             ...counts(),
+            opened: { nodes: openRows.slice(0, 100).map(formatNode), pageInfo: { hasNextPage: openRows.length > 100 } },
+            locked: { nodes: lockedRows.slice(0, 100).map(formatNode), pageInfo: { hasNextPage: lockedRows.length > 100 } },
           },
         },
       });
@@ -494,10 +485,21 @@ test("#5100 GitLab campaign approvals bind a distinct forgeDigest so a legacy ru
   assert.equal(mutations(f).length, 0);
 });
 
-test("#5100 GitLab closure execution catches unlock/relock and mid-scan reopen without clock assumptions", async () => {
-  for (const mode of ["explicit", "null-reopen-skewed-clock", "null-transient-unlock", "null-persistent-flap"] as const) {
+test("#5100 GitLab closure execution catches unlock/relock, equal-count swaps, and mid-scan reopen without clock assumptions", async () => {
+  for (const mode of ["explicit", "null-reopen-skewed-clock", "null-swap-equal-counts", "null-transient-unlock", "null-persistent-flap"] as const) {
     const f = gitlab();
-    const { state: _state, ...inspection } = await inspectGithubIssueClosure(123, f.run, undefined, false, []);
+    // 100 historical merged MRs at 11:58; MR 5 or 80 uses an older 11:57 timestamp (simulating
+    // reverse proxy / app node clock skew). Exact counts and snapshots do not depend on clocks.
+    for (let i = 0; i < 100; i++) {
+      f.mergeRequests.set(3000 + i, f.mergeRequest(3000 + i, { state: "merged", updated_at: "2026-10-01T11:58:00Z" }));
+    }
+    if (mode === "null-swap-equal-counts") {
+      // MR 4 is open and MR 5 is closed when the human approves closure on an unknown ledger.
+      f.mergeRequests.set(4, f.mergeRequest(4, { state: "opened", title: "Approved open MR" }));
+      f.mergeRequests.set(5, f.mergeRequest(5, { state: "closed", title: "Previously closed MR" }));
+    }
+    const initialContext = mode === "null-swap-equal-counts" ? null : [];
+    const { state: _state, ...inspection } = await inspectGithubIssueClosure(123, f.run, undefined, false, initialContext);
     const approved: GithubIssueClosureSnapshot = {
       ...inspection,
       category: "issue_closure",
@@ -506,29 +508,34 @@ test("#5100 GitLab closure execution catches unlock/relock and mid-scan reopen w
       evidence: ["Verified"],
       activeChildren: [],
     };
-    // 100 historical merged MRs at 11:58; MR 5 or 80 uses an older 11:57 timestamp (simulating
-    // reverse proxy / app node clock skew). Exact counts do not depend on timestamps at all.
-    for (let i = 0; i < 100; i++) {
-      f.mergeRequests.set(3000 + i, f.mergeRequest(3000 + i, { state: "merged", updated_at: "2026-10-01T11:58:00Z" }));
-    }
     let scanCalls = 0;
     let customRun = f.run;
     if (mode === "explicit") {
       f.lists.locked = [f.mergeRequest(80, { state: "locked", title: "Unmentioned campaign MR", updated_at: "2026-10-01T11:57:00Z" })];
     } else if (mode === "null-reopen-skewed-clock") {
-      // MR 5 starts closed during the first read and reopens at 11:57 before the count-verification
-      // request. Count mismatch triggers a retry that observes MR 5 open and refuses before begin().
+      // MR 5 starts closed during the first read and reopens at 11:57 before the second GraphQL
+      // read. Mismatch triggers a follow-up read that observes MR 5 open and refuses before begin().
       f.mergeRequests.set(5, f.mergeRequest(5, { state: "closed", title: "Reopened MR", updated_at: "2026-09-01T00:00:00Z" }));
       f.setOnQuery((target, query) => {
-        if (target === "graphql" && !query?.includes("opened:mergeRequests")) {
+        if (target === "graphql" && query?.includes("opened:mergeRequests") && ++scanCalls === 2) {
           f.mergeRequests.set(5, f.mergeRequest(5, { state: "opened", title: "Reopened MR", updated_at: "2026-10-01T11:57:00Z" }));
+        }
+      });
+    } else if (mode === "null-swap-equal-counts") {
+      // Immediately before the second GraphQL read, MR 4 closes and MR 5 reopens so `all`,
+      // `closed`, and `merged` counts remain identical, while the unresolved MR set changes from
+      // `{4}` to `{5}`. Execution must observe `{5}` and refuse before begin().
+      f.setOnQuery((target, query) => {
+        if (target === "graphql" && query?.includes("opened:mergeRequests") && ++scanCalls === 2) {
+          f.mergeRequests.set(4, f.mergeRequest(4, { state: "closed", title: "Approved open MR" }));
+          f.mergeRequests.set(5, f.mergeRequest(5, { state: "opened", title: "Previously closed MR" }));
         }
       });
     } else {
       // Simulate MR 80 unlocking between `opened:` and `locked:` inside the scan request (so the
       // counts report 1 unresolved MR while both `opened` and `locked` returned empty). In
-      // `null-transient-unlock` the retry sees MR 80 open; in `null-persistent-flap` every attempt
-      // drops it and inspection fails closed.
+      // `null-transient-unlock` the follow-up reads see MR 80 open; in `null-persistent-flap` every
+      // read drops it and inspection fails closed.
       f.lists.open = [f.mergeRequest(80, { state: "opened", title: "Flapping MR", updated_at: "2026-10-01T11:57:00Z" })];
       customRun = async (command, args) => {
         const out = await f.run(command, args);
@@ -555,7 +562,11 @@ test("#5100 GitLab closure execution catches unlock/relock and mid-scan reopen w
       const result = await executeGithubIssueClosure(approved, customRun, () => { begun = true; return true; }, context);
       assert.equal(result.outcome, "refused", mode);
       assert.equal(result.refusal?.reason, "related_pull_requests_changed", mode);
-      assert.deepEqual(result.refusal?.pullRequests, mode === "null-reopen-skewed-clock" ? [5] : [80], mode);
+      assert.deepEqual(
+        result.refusal?.pullRequests,
+        mode === "null-reopen-skewed-clock" ? [5] : mode === "null-swap-equal-counts" ? [4, 5] : [80],
+        mode,
+      );
       assert.equal(result.refusal?.forgeWritten, false, mode);
       assert.equal(begun, false, mode);
       assert.equal(mutations(f).length, 0, mode);

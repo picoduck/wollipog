@@ -19,8 +19,9 @@ const PAGE = 100;
 /** Bounded concurrent `state: all, iids: [...]` GraphQL batches for explicit campaign MR lookups
  * so even 10,000 retained IIDs (100 batches) stay well inside the 60s inspection RPC deadline. */
 const CONCURRENT_CAMPAIGN_BATCHES = 5;
-/** Maximum attempts for the `null`-history exact-count bracket (`opened`+`locked` bracketed by
- * `all`/`closed`/`merged` counts across two separate GraphQL requests) before failing closed. */
+/** Maximum comparison rounds after the initial read for the `null`-history scan (`opened`+`locked`
+ * and exact `all`/`closed`/`merged` counts compared across consecutive GraphQL requests) before
+ * failing closed. */
 const MAX_NULL_SCAN_ATTEMPTS = 2;
 const SHA = /^[0-9a-f]{40}$/u;
 
@@ -174,7 +175,7 @@ async function boundedList(run: Run, project: GitlabProject, path: string): Prom
   return list;
 }
 
-type Relevant = { number: number; title: string; url: string; headSha: string; body: string; updatedAt: string };
+type Relevant = { number: number; title: string; url: string; headSha: string; body: string; updatedAt: string; state?: "opened" | "locked" };
 
 /** The GitLab half of `inspectGithubIssueClosure`, with the same result shape and digest. */
 export async function inspectGitlabIssueClosure(
@@ -214,7 +215,7 @@ export async function inspectGitlabIssueClosure(
       : Number.isSafeInteger(mr.iid) && (mr.iid as number) >= 1 ? (mr.iid as number) : Number.NaN;
     if (!Number.isSafeInteger(iid) || iid < 1 || mr.webUrl !== `${project.webUrl}/-/merge_requests/${iid}` ||
         typeof mr.diffHeadSha !== "string" || !SHA.test(mr.diffHeadSha) || typeof mr.title !== "string") throw invalidMr();
-    return { number: iid, title: mr.title, url: mr.webUrl, headSha: mr.diffHeadSha, body: "", updatedAt: "" };
+    return { number: iid, title: mr.title, url: mr.webUrl, headSha: mr.diffHeadSha, body: "", updatedAt: "", state };
   };
   const graphqlConnection = (projectNode: Record<string, unknown>, field: string) => {
     const connection = record(projectNode[field], () => closureError("GitLab returned incomplete issue evidence"));
@@ -260,46 +261,67 @@ export async function inspectGitlabIssueClosure(
     }
   } else if (campaignPullRequests === null) {
     // Unknown/unreadable campaign ledger: conservative project-wide GraphQL scan omitting
-    // descriptions (stays well below the 2 MiB stdout bound). Bracket `opened` + `locked` with
-    // exact `all`, `closed`, and `merged` counts across two separate HTTP requests (bypassing
-    // Rails's per-request query cache) without relying on any server or proxy clock: every MR
-    // that unlocks, relocks, reopens, opens, closes, or merges violates the count identity.
+    // descriptions (stays well below the 2 MiB stdout bound). Read `opened`, `locked`, and exact
+    // `all`/`closed`/`merged` counts in consecutive separate HTTP requests (bypassing Rails's
+    // per-request query cache) without relying on any server or proxy clock, and require both
+    // reads to agree identically on every count and on every unresolved MR's identity, head, title,
+    // URL, and state.
     const related = await boundedList(run, project, `${base}/issues/${issue}/related_merge_requests?per_page=${PAGE}`);
     const scanQuery = `query($fullPath:ID!){project(fullPath:$fullPath){fullPath all:mergeRequests(state:all){count} closed:mergeRequests(state:closed){count} merged:mergeRequests(state:merged){count} opened:mergeRequests(state:opened,first:${PAGE}){nodes{iid title webUrl diffHeadSha state} pageInfo{hasNextPage}} locked:mergeRequests(state:locked,first:${PAGE}){nodes{iid title webUrl diffHeadSha state} pageInfo{hasNextPage}}}}`;
-    const verifyCountsQuery = `query($fullPath:ID!){project(fullPath:$fullPath){fullPath all:mergeRequests(state:all){count} closed:mergeRequests(state:closed){count} merged:mergeRequests(state:merged){count}}}`;
-    let unresolved: Map<number, Relevant> | null = null;
-    for (let attempt = 0; attempt < MAX_NULL_SCAN_ATTEMPTS; attempt++) {
-      const beforeNode = await graphqlProject(scanQuery, { fullPath: project.project });
-      const opened = graphqlConnection(beforeNode, "opened");
-      const locked = graphqlConnection(beforeNode, "locked");
+    const readUnresolved = async () => {
+      const node = await graphqlProject(scanQuery, { fullPath: project.project });
+      const opened = graphqlConnection(node, "opened");
+      const locked = graphqlConnection(node, "locked");
       if (opened.hasNextPage || locked.hasNextPage) {
         throw closureError("Issue closure requires complete evidence; GitLab's bounded inspection limit was exceeded");
       }
-      const before = {
-        all: graphqlCount(beforeNode, "all"),
-        closed: graphqlCount(beforeNode, "closed"),
-        merged: graphqlCount(beforeNode, "merged"),
+      const counts = {
+        all: graphqlCount(node, "all"),
+        closed: graphqlCount(node, "closed"),
+        merged: graphqlCount(node, "merged"),
       };
       const seen = new Map<number, Relevant>();
-      for (const raw of [...opened.nodes, ...locked.nodes]) {
-        const mr = graphqlEvidence(raw);
-        if (mr && !seen.has(mr.number)) seen.set(mr.number, mr);
+      let inconsistent = false;
+      for (const [expectedState, nodes] of [["opened", opened.nodes], ["locked", locked.nodes]] as const) {
+        for (const raw of nodes) {
+          const mr = graphqlEvidence(raw);
+          if (!mr || mr.state !== expectedState || seen.has(mr.number)) {
+            inconsistent = true;
+            continue;
+          }
+          seen.set(mr.number, mr);
+        }
       }
       if (seen.size > PAGE) {
         throw closureError("Issue closure requires complete evidence; GitLab's bounded inspection limit was exceeded");
       }
-      const afterNode = await graphqlProject(verifyCountsQuery, { fullPath: project.project });
-      const after = {
-        all: graphqlCount(afterNode, "all"),
-        closed: graphqlCount(afterNode, "closed"),
-        merged: graphqlCount(afterNode, "merged"),
-      };
-      const expectedUnresolved = after.all - after.closed - after.merged;
-      if (before.all === after.all && before.closed === after.closed && before.merged === after.merged &&
-          seen.size === expectedUnresolved) {
-        unresolved = seen;
+      return { counts, seen, inconsistent };
+    };
+    const sameUnresolved = (a: Map<number, Relevant>, b: Map<number, Relevant>): boolean => {
+      if (a.size !== b.size) return false;
+      for (const [number, mrA] of a) {
+        const mrB = b.get(number);
+        if (!mrB || mrA.title !== mrB.title || mrA.url !== mrB.url || mrA.headSha !== mrB.headSha || mrA.state !== mrB.state) {
+          return false;
+        }
+      }
+      return true;
+    };
+    let unresolved: Map<number, Relevant> | null = null;
+    let previous = await readUnresolved();
+    for (let attempt = 0; attempt < MAX_NULL_SCAN_ATTEMPTS; attempt++) {
+      const current = await readUnresolved();
+      const expectedUnresolved = current.counts.all - current.counts.closed - current.counts.merged;
+      if (!previous.inconsistent && !current.inconsistent &&
+          previous.counts.all === current.counts.all &&
+          previous.counts.closed === current.counts.closed &&
+          previous.counts.merged === current.counts.merged &&
+          current.seen.size === expectedUnresolved &&
+          sameUnresolved(previous.seen, current.seen)) {
+        unresolved = current.seen;
         break;
       }
+      previous = current;
     }
     if (!unresolved) {
       throw closureError("Issue closure requires complete evidence; GitLab merge-request state changed during inspection");
