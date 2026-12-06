@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { GithubIssueClosureSnapshot } from "@wollipog/protocol";
-import { executeGithubIssueClosure, inspectGithubIssueClosure } from "./github-issue-closure.js";
+import { executeGithubIssueClosure, inspectGithubIssueClosure, issueClosureRun } from "./github-issue-closure.js";
 import { gitlabClosureNote, gitlabIssueOrigin } from "./gitlab-issue-closure.js";
 
 const HEAD = "b".repeat(40);
@@ -54,24 +54,52 @@ function gitlab(options: { host?: string; path?: string; remote?: string } = {})
     if (target === `${base}/issues/123/closed_by?per_page=100`) return JSON.stringify(lists.closedBy);
     if (target === `${base}/merge_requests?state=opened&per_page=100`) return JSON.stringify(lists.open);
     if (target === `${base}/merge_requests?state=locked&per_page=100`) return JSON.stringify(lists.locked);
-    if (target === `${base}/merge_requests?state=all&order_by=updated_at&sort=desc&per_page=100`) {
-      const byIid = new Map<number, Record<string, unknown>>();
+    if (target === "graphql") {
+      const field = (name: string) => {
+        for (let i = 0; i < args.length - 1; i++) {
+          if (args[i] === "-f" && args[i + 1]!.startsWith(`${name}=`)) return args[i + 1]!.slice(name.length + 1);
+        }
+        return undefined;
+      };
+      const query = field("query") ?? "";
+      const fullPath = field("fullPath");
+      assert.equal(fullPath?.toLowerCase(), path.toLowerCase(), "GraphQL query names the project fullPath");
+      const allByIid = new Map<number, Record<string, unknown>>();
       for (const raw of [...lists.open, ...lists.locked, ...mergeRequests.values()] as Array<Record<string, unknown>>) {
-        if (typeof raw.iid === "number" && !byIid.has(raw.iid)) byIid.set(raw.iid, raw);
+        if (typeof raw.iid === "number" && !allByIid.has(raw.iid)) allByIid.set(raw.iid, raw);
       }
-      return JSON.stringify([...byIid.values()]
-        .sort((a, b) => Date.parse(String(b.updated_at)) - Date.parse(String(a.updated_at)))
-        .slice(0, 100));
-    }
-    if (target.startsWith(`${base}/merge_requests?state=all&`)) {
-      const params = new URLSearchParams(target.slice(target.indexOf("?") + 1));
-      assert.equal(params.get("per_page"), "100");
-      const iids = params.getAll("iids[]").map(Number);
-      const byIid = new Map<number, Record<string, unknown>>();
-      for (const raw of [...lists.open, ...lists.locked, ...mergeRequests.values()] as Array<Record<string, unknown>>) {
-        if (typeof raw.iid === "number" && !byIid.has(raw.iid)) byIid.set(raw.iid, raw);
+      const projectNode = (rows: Array<Record<string, unknown>>, hasNextPage: boolean, endCursor: string | null = null) =>
+        JSON.stringify({
+          data: {
+            project: {
+              fullPath: path,
+              mergeRequests: {
+                nodes: rows.map((mr) => ({
+                  iid: String(mr.iid),
+                  title: mr.title,
+                  webUrl: mr.web_url,
+                  diffHeadSha: mr.sha,
+                  state: mr.state,
+                })),
+                pageInfo: { hasNextPage, ...(endCursor === null ? {} : { endCursor }) },
+              },
+            },
+          },
+        });
+      const iidsMatch = /iids:(\[[^\]]*\])/u.exec(query);
+      if (iidsMatch) {
+        const iids = (JSON.parse(iidsMatch[1]!) as string[]).map(Number);
+        const rows = iids.flatMap((iid) => (allByIid.has(iid) ? [allByIid.get(iid)!] : []));
+        return projectNode(rows, false);
       }
-      return JSON.stringify(iids.flatMap((iid) => (byIid.has(iid) ? [byIid.get(iid)!] : [])));
+      assert.match(query, /state:all,sort:CREATED_ASC,first:100/u);
+      const after = field("after");
+      const offset = after === undefined ? 0 : Number(after.replace(/^cursor:/u, ""));
+      const sorted = [...allByIid.values()].sort((a, b) => Number(a.iid) - Number(b.iid));
+      const slice = sorted.slice(offset, offset + 100);
+      const nextOffset = offset + slice.length;
+      const hasNextPage = nextOffset < sorted.length;
+      return projectNode(slice, hasNextPage, hasNextPage ? `cursor:${nextOffset}` : null);
     }
     const mr = /\/merge_requests\/(\d+)$/u.exec(target);
     if (mr && mergeRequests.has(Number(mr[1]))) return JSON.stringify(mergeRequests.get(Number(mr[1])));
@@ -329,22 +357,20 @@ test("#5100 GitLab closure inspection applies campaignPullRequests, scans locked
   assert.deepEqual(conservative.openPullRequests.map((mr) => mr.number), [77, 78, 79, 80, 81, 91, 92, 93],
     "a null campaign list cannot exclude even an open or locked merge request without a mention");
 
-  const fullLocked = gitlab();
-  fullLocked.lists.locked = Array.from({ length: 100 }, (_, i) => fullLocked.mergeRequest(i + 2000, { state: "locked" }));
-  await assert.rejects(inspectGithubIssueClosure(123, fullLocked.run, undefined, false, null), /GitLab's bounded inspection limit was exceeded/);
-
-  // A full `state=all` page with all 100 MRs updated within the buffer window fails closed.
-  const recentStorm = gitlab();
-  for (let i = 0; i < 100; i++) recentStorm.mergeRequests.set(3000 + i, recentStorm.mergeRequest(3000 + i, { state: "merged" }));
-  await assert.rejects(inspectGithubIssueClosure(123, recentStorm.run, undefined, false, null), /GitLab's bounded inspection limit was exceeded/);
-
-  // A full `state=all` page spanning well beyond the scan window succeeds (normal historical repo).
-  const historical = gitlab();
-  for (let i = 0; i < 100; i++) {
-    const updatedAt = new Date(Date.parse("2026-10-01T10:00:00Z") - i * 3_600_000).toISOString();
-    historical.mergeRequests.set(3000 + i, historical.mergeRequest(3000 + i, { state: "merged", updated_at: updatedAt }));
+  // Exceeding the bounded null-history page limit (10 pages = 1,000 MRs) fails closed rather than
+  // guessing completeness from timestamps.
+  const hugeNull = gitlab();
+  for (let i = 0; i < 1_001; i++) {
+    hugeNull.mergeRequests.set(3000 + i, hugeNull.mergeRequest(3000 + i, { state: "merged" }));
   }
-  assert.deepEqual((await inspectGithubIssueClosure(123, historical.run, undefined, false, null)).openPullRequests, []);
+  await assert.rejects(inspectGithubIssueClosure(123, hugeNull.run, undefined, false, null), /GitLab's bounded inspection limit was exceeded/);
+
+  // A multi-page project within the page limit (e.g. 250 historical merged MRs) succeeds completely.
+  const multiPage = gitlab();
+  for (let i = 0; i < 250; i++) {
+    multiPage.mergeRequests.set(3000 + i, multiPage.mergeRequest(3000 + i, { state: "merged" }));
+  }
+  assert.deepEqual((await inspectGithubIssueClosure(123, multiPage.run, undefined, false, null)).openPullRequests, []);
 
   await assert.rejects(inspectGithubIssueClosure(123, f.run, undefined, false, [0]), /identities are incomplete/u);
 });
@@ -445,8 +471,8 @@ test("#5100 GitLab campaign approvals bind a distinct forgeDigest so a legacy ru
   assert.equal(mutations(f).length, 0);
 });
 
-test("#5100 GitLab closure execution catches an unmentioned MR that unlocks and relocks mid-inspection", async () => {
-  for (const mode of ["explicit", "null"] as const) {
+test("#5100 GitLab closure execution catches an unmentioned MR that unlocks and relocks even across backward clock skew", async () => {
+  for (const mode of ["explicit", "null-complete", "null-incomplete"] as const) {
     const f = gitlab();
     const { state: _state, ...inspection } = await inspectGithubIssueClosure(123, f.run, undefined, false, []);
     const approved: GithubIssueClosureSnapshot = {
@@ -457,32 +483,40 @@ test("#5100 GitLab closure execution catches an unmentioned MR that unlocks and 
       evidence: ["Verified"],
       activeChildren: [],
     };
-    // MR 80 starts locked during `state=opened`, unlocks to `opened` before `state=locked`, and
-    // relocks to `locked` before the trailing `state=all` query.
-    const locked80 = f.mergeRequest(80, { state: "locked", title: "Unmentioned campaign MR", description: "No ref" });
-    const opened80 = f.mergeRequest(80, { state: "opened", title: "Unmentioned campaign MR", description: "No ref" });
+    // Simulate a backward host clock jump: merged MRs carry timestamps from 12:02..12:03:10 (70s
+    // span), while relocked MR 80 has timestamp 12:00 and flips between locked and opened.
+    const mergedCount = mode === "null-incomplete" ? 1_001 : 100;
+    for (let i = 0; i < mergedCount; i++) {
+      const updatedAt = new Date(Date.parse("2026-10-01T12:02:00Z") + Math.floor((i * 70_000) / mergedCount)).toISOString();
+      f.mergeRequests.set(3000 + i, f.mergeRequest(3000 + i, { state: "merged", updated_at: updatedAt }));
+    }
+    const locked80 = f.mergeRequest(80, { state: "locked", title: "Unmentioned campaign MR", description: "No ref", updated_at: "2026-10-01T12:00:00Z" });
+    const opened80 = f.mergeRequest(80, { state: "opened", title: "Unmentioned campaign MR", description: "No ref", updated_at: "2026-10-01T12:00:00Z" });
     f.lists.locked = [locked80];
-    let sawOpened = false;
+    let reads = 0;
     f.setOnQuery((target) => {
-      if (target.includes("state=opened")) {
-        sawOpened = true;
-      } else if (target.includes("state=locked") && sawOpened) {
-        f.lists.locked = [];
-        f.lists.open = [opened80];
-      } else if (target.includes("state=all&order_by=updated_at") && sawOpened) {
-        f.lists.open = [];
-        f.lists.locked = [locked80];
+      if (target === "graphql") {
+        reads++;
+        if (reads === 1) { f.lists.locked = []; f.lists.open = [opened80]; }
+        else { f.lists.open = []; f.lists.locked = [locked80]; }
       }
     });
     let begun = false;
     const context = mode === "explicit" ? [80] : null;
-    const result = await executeGithubIssueClosure(approved, f.run, () => { begun = true; return true; }, context);
-    assert.equal(result.outcome, "refused", mode);
-    assert.equal(result.refusal?.reason, "related_pull_requests_changed", mode);
-    assert.deepEqual(result.refusal?.pullRequests, [80], mode);
-    assert.equal(result.refusal?.forgeWritten, false, mode);
-    assert.equal(begun, false, mode);
-    assert.equal(mutations(f).length, 0, mode);
+    if (mode === "null-incomplete") {
+      await assert.rejects(executeGithubIssueClosure(approved, f.run, () => { begun = true; return true; }, context),
+        /GitLab's bounded inspection limit was exceeded/);
+      assert.equal(begun, false);
+      assert.equal(mutations(f).length, 0);
+    } else {
+      const result = await executeGithubIssueClosure(approved, f.run, () => { begun = true; return true; }, context);
+      assert.equal(result.outcome, "refused", mode);
+      assert.equal(result.refusal?.reason, "related_pull_requests_changed", mode);
+      assert.deepEqual(result.refusal?.pullRequests, [80], mode);
+      assert.equal(result.refusal?.forgeWritten, false, mode);
+      assert.equal(begun, false, mode);
+      assert.equal(mutations(f).length, 0, mode);
+    }
   }
 });
 
@@ -508,18 +542,60 @@ test("#5100 GitLab explicit closure succeeds on a busy project with 100 unrelate
   assert.equal(mutations(f).length, 1);
 });
 
-test("#5100 GitLab closure handles 1,001 retained campaign MRs without disabling closure", async () => {
+test("#5100 GitLab closure handles 1,001 retained campaign MRs on a busy project with 100 unrelated open MRs", async () => {
   const f = gitlab();
   const largeHistory = Array.from({ length: 1_001 }, (_, i) => i + 1);
-  const empty = await inspectGithubIssueClosure(123, f.run, undefined, false, largeHistory);
-  assert.equal(empty.campaignPullRequests?.length, 1_001);
-  assert.deepEqual(empty.openPullRequests, []);
+  // 100 unrelated open MRs (IIDs 2000..2099) must not interfere when all 1,001 campaign MRs are resolved.
+  f.lists.open = Array.from({ length: 100 }, (_, i) => f.mergeRequest(2000 + i, { title: `Outside MR ${i}` }));
+  const { state: _state, ...inspection } = await inspectGithubIssueClosure(123, f.run, undefined, false, largeHistory);
+  assert.equal(inspection.campaignPullRequests?.length, 1_001);
+  assert.deepEqual(inspection.openPullRequests, []);
+  const approved: GithubIssueClosureSnapshot = {
+    ...inspection,
+    category: "issue_closure",
+    reason: "completed",
+    explanation: "Delivered.",
+    evidence: ["Verified"],
+    activeChildren: [],
+  };
+  let began = 0;
+  const executed = await executeGithubIssueClosure(approved, f.run, () => ++began === 1, largeHistory);
+  assert.equal(executed.outcome, "closed");
+  assert.equal(f.issue.state, "closed");
+  assert.equal(began, 1);
 
   // An unresolved campaign MR in the large history is still caught while outside open MRs stay excluded.
-  f.lists.open = [
-    f.mergeRequest(1_001, { title: "Unmentioned campaign MR" }),
-    f.mergeRequest(2_000, { title: "Outside mention #123" }),
-  ];
+  f.issue.state = "opened";
+  f.lists.open.push(f.mergeRequest(1_001, { title: "Unmentioned campaign MR" }));
   const withOpen = await inspectGithubIssueClosure(123, f.run, undefined, false, largeHistory);
   assert.deepEqual(withOpen.openPullRequests.map((mr) => mr.number), [1_001]);
+});
+
+test("#5100 GitLab null-history scan stays within the 2 MiB command buffer despite 24 KiB historical MR descriptions", async () => {
+  const f = gitlab();
+  const bounded = issueClosureRun({ kind: "native" }, process.cwd());
+  const hugeDescription = "x".repeat(24 * 1024);
+  for (let i = 0; i < 100; i++) {
+    const updatedAt = new Date(Date.parse("2026-10-01T10:00:00Z") - i * 3_600_000).toISOString();
+    f.mergeRequests.set(3000 + i, f.mergeRequest(3000 + i, { state: "merged", description: hugeDescription, updated_at: updatedAt }));
+  }
+  // Confirm an unprojected REST response of these 100 rows would exceed the 2 MiB stdout bound.
+  assert.ok(Buffer.byteLength(JSON.stringify([...f.mergeRequests.values()])) > 2 * 1024 * 1024);
+  const runThroughBoundedBuffer = async (command: string, args: string[]) => {
+    const payload = await f.run(command, args);
+    if (command === "glab" && args[1] === "graphql") {
+      return bounded(process.execPath, ["-e", "process.stdout.write(process.argv[1])", payload]);
+    }
+    return payload;
+  };
+  const inspected = await inspectGithubIssueClosure(123, runThroughBoundedBuffer, undefined, false, null);
+  assert.equal(inspected.campaignPullRequests, null);
+  assert.deepEqual(inspected.openPullRequests, []);
+
+  // Incomplete GraphQL evidence (more than 1,000 MRs) is still rejected through the same path.
+  for (let i = 100; i < 1_001; i++) {
+    f.mergeRequests.set(3000 + i, f.mergeRequest(3000 + i, { state: "merged", description: hugeDescription }));
+  }
+  await assert.rejects(inspectGithubIssueClosure(123, runThroughBoundedBuffer, undefined, false, null),
+    /GitLab's bounded inspection limit was exceeded/);
 });
