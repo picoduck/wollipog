@@ -19,9 +19,9 @@ const PAGE = 100;
 /** Bounded concurrent `state: all, iids: [...]` GraphQL batches for explicit campaign MR lookups
  * so even 10,000 retained IIDs (100 batches) stay well inside the 60s inspection RPC deadline. */
 const CONCURRENT_CAMPAIGN_BATCHES = 5;
-/** Safety buffer below GitLab's own HTTP `Date` timestamp when proving a trailing `UPDATED_DESC`
- * GraphQL page covers every MR that unlocked, relocked, or reopened during a `null`-history scan. */
-const RECENT_WINDOW_BUFFER_MS = 60_000;
+/** Maximum attempts for the `null`-history exact-count bracket (`opened`+`locked` bracketed by
+ * `all`/`closed`/`merged` counts across two separate GraphQL requests) before failing closed. */
+const MAX_NULL_SCAN_ATTEMPTS = 2;
 const SHA = /^[0-9a-f]{40}$/u;
 
 /** A non-GitHub origin that can name a host-qualified GitLab project, or null. The host is lower
@@ -72,45 +72,15 @@ async function glabRead(run: Run, host: string, path: string, fail: (message: st
   }
 }
 
-/** Parse `glab api --include` stdout (one or more HTTP header blocks followed by JSON body),
- * returning the final response's parsed HTTP `Date` timestamp (if present) and JSON object. */
-function parseIncludedGraphqlResponse(
-  stdout: string,
-  fail: (message: string) => Error,
-): { dateMs: number | null; body: Record<string, unknown> } {
-  let rest = stdout;
-  let dateMs: number | null = null;
-  while (rest.startsWith("HTTP/")) {
-    const match = /\r?\n\r?\n/u.exec(rest);
-    if (!match) throw fail("GitLab returned incomplete issue evidence");
-    const headerBlock = rest.slice(0, match.index);
-    const dateLine = /^date:\s*([^\r\n]+)$/imu.exec(headerBlock);
-    if (dateLine) {
-      const parsedDate = Date.parse(dateLine[1]!.trim());
-      dateMs = Number.isFinite(parsedDate) ? parsedDate : null;
-    }
-    rest = rest.slice(match.index + match[0].length);
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(rest);
-  } catch {
-    throw fail("GitLab returned incomplete issue evidence");
-  }
-  return { dateMs, body: record(parsed, () => fail("GitLab returned incomplete issue evidence")) };
-}
-
-/** One `glab api graphql` read, parsed and checked for GraphQL errors. When `includeHeaders` is
- * true, passes `--include` so callers can bind completeness checks to GitLab's HTTP `Date` clock. */
+/** One `glab api graphql` read, parsed and checked for GraphQL errors. */
 async function glabGraphql(
   run: Run,
   host: string,
   query: string,
   variables: Record<string, string>,
   fail: (message: string) => Error,
-  includeHeaders = false,
-): Promise<{ data: Record<string, unknown>; dateMs: number | null }> {
-  const args = ["api", "graphql", ...(includeHeaders ? ["--include"] : []), "--hostname", host, "-f", `query=${query}`];
+): Promise<Record<string, unknown>> {
+  const args = ["api", "graphql", "--hostname", host, "-f", `query=${query}`];
   for (const [key, value] of Object.entries(variables)) args.push("-f", `${key}=${value}`);
   let stdout: string;
   try {
@@ -118,21 +88,17 @@ async function glabGraphql(
   } catch (error) {
     throw fail(glabFailure(error, host));
   }
-  const { dateMs, body: response } = includeHeaders
-    ? parseIncludedGraphqlResponse(stdout, fail)
-    : (() => {
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(stdout);
-      } catch {
-        throw fail("GitLab returned incomplete issue evidence");
-      }
-      return { dateMs: null, body: record(parsed, () => fail("GitLab returned incomplete issue evidence")) };
-    })();
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stdout);
+  } catch {
+    throw fail("GitLab returned incomplete issue evidence");
+  }
+  const response = record(parsed, () => fail("GitLab returned incomplete issue evidence"));
   if (response.errors && (!Array.isArray(response.errors) || response.errors.length > 0)) {
     throw fail("GitLab could not provide complete issue evidence");
   }
-  return { data: record(response.data, () => fail("GitLab returned incomplete issue evidence")), dateMs };
+  return record(response.data, () => fail("GitLab returned incomplete issue evidence"));
 }
 
 export interface GitlabProject {
@@ -258,13 +224,20 @@ export async function inspectGitlabIssueClosure(
     }
     return { nodes: connection.nodes, hasNextPage: pageInfo.hasNextPage };
   };
-  const graphqlProject = async (query: string, variables: Record<string, string>, includeHeaders = false) => {
-    const { data, dateMs } = await glabGraphql(run, project.host, query, variables, closureError, includeHeaders);
+  const graphqlCount = (projectNode: Record<string, unknown>, field: string): number => {
+    const connection = record(projectNode[field], () => closureError("GitLab returned incomplete issue evidence"));
+    if (!Number.isSafeInteger(connection.count) || (connection.count as number) < 0) {
+      throw closureError("GitLab returned incomplete issue evidence");
+    }
+    return connection.count as number;
+  };
+  const graphqlProject = async (query: string, variables: Record<string, string>) => {
+    const data = await glabGraphql(run, project.host, query, variables, closureError);
     const projectNode = record(data.project, () => closureError("GitLab project identity is invalid"));
     if (typeof projectNode.fullPath !== "string" || projectNode.fullPath.toLowerCase() !== project.project.toLowerCase()) {
       throw closureError("GitLab project identity is invalid");
     }
-    return { projectNode, dateMs };
+    return projectNode;
   };
   const relevant = new Map<number, Relevant>();
   const listed = new Map<number, Relevant>();
@@ -287,42 +260,51 @@ export async function inspectGitlabIssueClosure(
     }
   } else if (campaignPullRequests === null) {
     // Unknown/unreadable campaign ledger: conservative project-wide GraphQL scan omitting
-    // descriptions (stays well below the 2 MiB stdout bound). Query `opened` + `locked` first,
-    // then `state: all, sort: UPDATED_DESC` so any MR that unlocked, relocked, or reopened during
-    // the scan is observed. When `recent` is truncated (`hasNextPage`), prove completeness against
-    // GitLab's own HTTP `Date` headers rather than untied spans; clock regressions fail closed.
+    // descriptions (stays well below the 2 MiB stdout bound). Bracket `opened` + `locked` with
+    // exact `all`, `closed`, and `merged` counts across two separate HTTP requests (bypassing
+    // Rails's per-request query cache) without relying on any server or proxy clock: every MR
+    // that unlocks, relocks, reopens, opens, closes, or merges violates the count identity.
     const related = await boundedList(run, project, `${base}/issues/${issue}/related_merge_requests?per_page=${PAGE}`);
-    const startedAt = Date.now();
-    const unresolvedQuery = `query($fullPath:ID!){project(fullPath:$fullPath){fullPath opened:mergeRequests(state:opened,first:${PAGE}){nodes{iid title webUrl diffHeadSha state} pageInfo{hasNextPage}} locked:mergeRequests(state:locked,first:${PAGE}){nodes{iid title webUrl diffHeadSha state} pageInfo{hasNextPage}}}}`;
-    const { projectNode: unresolvedProject, dateMs: serverNowBefore } = await graphqlProject(unresolvedQuery, { fullPath: project.project }, true);
-    const opened = graphqlConnection(unresolvedProject, "opened");
-    const locked = graphqlConnection(unresolvedProject, "locked");
-    if (opened.hasNextPage || locked.hasNextPage) {
-      throw closureError("Issue closure requires complete evidence; GitLab's bounded inspection limit was exceeded");
-    }
-    const recentQuery = `query($fullPath:ID!){project(fullPath:$fullPath){fullPath mergeRequests(state:all,sort:UPDATED_DESC,first:${PAGE}){nodes{iid title webUrl diffHeadSha state updatedAt} pageInfo{hasNextPage}}}}`;
-    const { projectNode: recentProject, dateMs: serverNowAfter } = await graphqlProject(recentQuery, { fullPath: project.project }, true);
-    const recent = graphqlConnection(recentProject, "mergeRequests");
-    if (recent.hasNextPage) {
-      const elapsedMs = Math.max(0, Date.now() - startedAt);
-      if (serverNowBefore === null || serverNowAfter === null || serverNowAfter < serverNowBefore - 1_000 || !recent.nodes.length) {
+    const scanQuery = `query($fullPath:ID!){project(fullPath:$fullPath){fullPath all:mergeRequests(state:all){count} closed:mergeRequests(state:closed){count} merged:mergeRequests(state:merged){count} opened:mergeRequests(state:opened,first:${PAGE}){nodes{iid title webUrl diffHeadSha state} pageInfo{hasNextPage}} locked:mergeRequests(state:locked,first:${PAGE}){nodes{iid title webUrl diffHeadSha state} pageInfo{hasNextPage}}}}`;
+    const verifyCountsQuery = `query($fullPath:ID!){project(fullPath:$fullPath){fullPath all:mergeRequests(state:all){count} closed:mergeRequests(state:closed){count} merged:mergeRequests(state:merged){count}}}`;
+    let unresolved: Map<number, Relevant> | null = null;
+    for (let attempt = 0; attempt < MAX_NULL_SCAN_ATTEMPTS; attempt++) {
+      const beforeNode = await graphqlProject(scanQuery, { fullPath: project.project });
+      const opened = graphqlConnection(beforeNode, "opened");
+      const locked = graphqlConnection(beforeNode, "locked");
+      if (opened.hasNextPage || locked.hasNextPage) {
         throw closureError("Issue closure requires complete evidence; GitLab's bounded inspection limit was exceeded");
       }
-      const windowStartMs = Math.min(serverNowBefore, serverNowAfter) - elapsedMs - RECENT_WINDOW_BUFFER_MS;
-      let minUpdatedTs = Number.POSITIVE_INFINITY;
-      for (const raw of recent.nodes) {
-        const node = record(raw, invalidMr);
-        const ts = typeof node.updatedAt === "string" ? Date.parse(node.updatedAt) : Number.NaN;
-        if (!Number.isFinite(ts)) throw invalidMr();
-        if (ts < minUpdatedTs) minUpdatedTs = ts;
+      const before = {
+        all: graphqlCount(beforeNode, "all"),
+        closed: graphqlCount(beforeNode, "closed"),
+        merged: graphqlCount(beforeNode, "merged"),
+      };
+      const seen = new Map<number, Relevant>();
+      for (const raw of [...opened.nodes, ...locked.nodes]) {
+        const mr = graphqlEvidence(raw);
+        if (mr && !seen.has(mr.number)) seen.set(mr.number, mr);
       }
-      if (minUpdatedTs >= windowStartMs) {
+      if (seen.size > PAGE) {
         throw closureError("Issue closure requires complete evidence; GitLab's bounded inspection limit was exceeded");
       }
+      const afterNode = await graphqlProject(verifyCountsQuery, { fullPath: project.project });
+      const after = {
+        all: graphqlCount(afterNode, "all"),
+        closed: graphqlCount(afterNode, "closed"),
+        merged: graphqlCount(afterNode, "merged"),
+      };
+      const expectedUnresolved = after.all - after.closed - after.merged;
+      if (before.all === after.all && before.closed === after.closed && before.merged === after.merged &&
+          seen.size === expectedUnresolved) {
+        unresolved = seen;
+        break;
+      }
     }
-    for (const raw of [...opened.nodes, ...locked.nodes, ...recent.nodes]) {
-      const mr = graphqlEvidence(raw);
-      if (!mr) continue;
+    if (!unresolved) {
+      throw closureError("Issue closure requires complete evidence; GitLab merge-request state changed during inspection");
+    }
+    for (const mr of unresolved.values()) {
       if (!listed.has(mr.number)) listed.set(mr.number, mr);
       if (!relevant.has(mr.number)) relevant.set(mr.number, listed.get(mr.number) ?? mr);
     }
@@ -340,21 +322,27 @@ export async function inspectGitlabIssueClosure(
       batches.push(uniqueCampaign.slice(offset, offset + PAGE));
     }
     let nextBatch = 0;
+    let failed = false;
     const worker = async () => {
-      while (nextBatch < batches.length) {
+      while (!failed && nextBatch < batches.length) {
         const batch = batches[nextBatch++]!;
         const iidsLiteral = JSON.stringify(batch.map(String));
         const query = `query($fullPath:ID!){project(fullPath:$fullPath){fullPath mergeRequests(state:all,iids:${iidsLiteral},first:${PAGE}){nodes{iid title webUrl diffHeadSha state} pageInfo{hasNextPage}}}}`;
-        const { projectNode } = await graphqlProject(query, { fullPath: project.project });
-        const result = graphqlConnection(projectNode, "mergeRequests");
-        if (result.hasNextPage) {
-          throw closureError("Issue closure requires complete evidence; GitLab's bounded inspection limit was exceeded");
-        }
-        for (const raw of result.nodes) {
-          const mr = graphqlEvidence(raw);
-          if (!mr || !batch.includes(mr.number)) continue;
-          if (!listed.has(mr.number)) listed.set(mr.number, mr);
-          if (!relevant.has(mr.number)) relevant.set(mr.number, listed.get(mr.number) ?? mr);
+        try {
+          const projectNode = await graphqlProject(query, { fullPath: project.project });
+          const result = graphqlConnection(projectNode, "mergeRequests");
+          if (result.hasNextPage) {
+            throw closureError("Issue closure requires complete evidence; GitLab's bounded inspection limit was exceeded");
+          }
+          for (const raw of result.nodes) {
+            const mr = graphqlEvidence(raw);
+            if (!mr || !batch.includes(mr.number)) continue;
+            if (!listed.has(mr.number)) listed.set(mr.number, mr);
+            if (!relevant.has(mr.number)) relevant.set(mr.number, listed.get(mr.number) ?? mr);
+          }
+        } catch (error) {
+          failed = true;
+          throw error;
         }
       }
     };

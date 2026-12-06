@@ -26,7 +26,6 @@ function gitlab(options: { host?: string; path?: string; remote?: string } = {})
   let remote = options.remote ?? `git@${host.replace(/:\d+$/u, "")}:${path.toLowerCase()}.git`;
   let failPut = false;
   let leaveOpen = false;
-  let serverNow: string | null = "2026-10-01T12:00:00Z";
   let onQuery: ((target: string, query?: string) => void) | undefined;
   const base = `projects/${encodeURIComponent(path)}`.toLowerCase();
   const run = async (command: string, args: string[]) => {
@@ -67,32 +66,31 @@ function gitlab(options: { host?: string; path?: string; remote?: string } = {})
       const fullPath = field("fullPath");
       assert.equal(fullPath?.toLowerCase(), path.toLowerCase(), "GraphQL query names the project fullPath");
       const wantsDescription = /\bdescription\b/u.test(query);
-      const wantsUpdatedAt = /\bupdatedAt\b/u.test(query);
       const formatNode = (mr: Record<string, unknown>) => ({
         iid: String(mr.iid),
         title: mr.title,
         webUrl: mr.web_url,
         diffHeadSha: mr.sha,
         state: mr.state,
-        ...(wantsUpdatedAt ? { updatedAt: mr.updated_at } : {}),
         ...(wantsDescription ? { description: mr.description } : {}),
       });
-      const wrap = (payload: Record<string, unknown>) => {
-        const json = JSON.stringify(payload);
-        if (!args.includes("--include")) return json;
-        const headers = ["HTTP/2.0 200 OK", "Content-Type: application/json",
-          ...(serverNow === null ? [] : [`Date: ${new Date(serverNow).toUTCString()}`])];
-        return `${headers.join("\r\n")}\r\n\r\n${json}`;
-      };
       const allByIid = new Map<number, Record<string, unknown>>();
       for (const raw of [...lists.open, ...lists.locked, ...mergeRequests.values()] as Array<Record<string, unknown>>) {
         if (typeof raw.iid === "number" && !allByIid.has(raw.iid)) allByIid.set(raw.iid, raw);
       }
+      const counts = () => {
+        const rows = [...allByIid.values()];
+        return {
+          all: { count: rows.length },
+          closed: { count: rows.filter((mr) => mr.state === "closed").length },
+          merged: { count: rows.filter((mr) => mr.state === "merged").length },
+        };
+      };
       const iidsMatch = /iids:(\[[^\]]*\])/u.exec(query);
       if (iidsMatch) {
         const iids = (JSON.parse(iidsMatch[1]!) as string[]).map(Number);
         const rows = iids.flatMap((iid) => (allByIid.has(iid) ? [allByIid.get(iid)!] : []));
-        return wrap({
+        return JSON.stringify({
           data: {
             project: {
               fullPath: path,
@@ -102,26 +100,25 @@ function gitlab(options: { host?: string; path?: string; remote?: string } = {})
         });
       }
       if (/opened:mergeRequests/u.test(query) && /locked:mergeRequests/u.test(query)) {
-        const openRows = lists.open as Array<Record<string, unknown>>;
-        const lockedRows = lists.locked as Array<Record<string, unknown>>;
-        return wrap({
+        const openRows = [...allByIid.values()].filter((mr) => mr.state === "opened");
+        const lockedRows = [...allByIid.values()].filter((mr) => mr.state === "locked");
+        return JSON.stringify({
           data: {
             project: {
               fullPath: path,
-              opened: { nodes: openRows.slice(0, 100).map(formatNode), pageInfo: { hasNextPage: openRows.length >= 100 } },
-              locked: { nodes: lockedRows.slice(0, 100).map(formatNode), pageInfo: { hasNextPage: lockedRows.length >= 100 } },
+              ...counts(),
+              opened: { nodes: openRows.slice(0, 100).map(formatNode), pageInfo: { hasNextPage: openRows.length > 100 } },
+              locked: { nodes: lockedRows.slice(0, 100).map(formatNode), pageInfo: { hasNextPage: lockedRows.length > 100 } },
             },
           },
         });
       }
-      assert.match(query, /state:all,sort:UPDATED_DESC,first:100/u);
-      const sorted = [...allByIid.values()].sort((a, b) => Date.parse(String(b.updated_at)) - Date.parse(String(a.updated_at)));
-      const slice = sorted.slice(0, 100);
-      return wrap({
+      assert.match(query, /all:mergeRequests\(state:all\)\{count\}/u);
+      return JSON.stringify({
         data: {
           project: {
             fullPath: path,
-            mergeRequests: { nodes: slice.map(formatNode), pageInfo: { hasNextPage: sorted.length > 100 } },
+            ...counts(),
           },
         },
       });
@@ -140,7 +137,6 @@ function gitlab(options: { host?: string; path?: string; remote?: string } = {})
   return { host, path, web, project, issue, lists, mergeRequests, mergeRequest, calls, run,
     setRemote: (value: string) => { remote = value; }, setMergeBase: (value: (commit: string) => string) => { mergeBase = value; },
     failPut: () => { failPut = true; }, leaveOpen: () => { leaveOpen = true; },
-    setServerNow: (value: string | null) => { serverNow = value; },
     setOnQuery: (value: ((target: string, query?: string) => void) | undefined) => { onQuery = value; } };
 }
 
@@ -384,23 +380,20 @@ test("#5100 GitLab closure inspection applies campaignPullRequests, scans locked
     "a null campaign list cannot exclude even an open or locked merge request without a mention");
 
   // A migrated campaign (`null` history) on a quiet project with 1,001 historical merged MRs
-  // spaced an hour apart succeeds because GitLab's `Date` header proves `recent` covers the scan.
+  // succeeds because exact counts confirm zero unresolved MRs regardless of resolved history size.
   const migrated = gitlab();
-  migrated.setServerNow("2026-10-01T12:00:00Z");
   for (let i = 0; i < 1_001; i++) {
-    const updatedAt = new Date(Date.parse("2026-10-01T11:00:00Z") - i * 3_600_000).toISOString();
-    migrated.mergeRequests.set(3000 + i, migrated.mergeRequest(3000 + i, { state: "merged", updated_at: updatedAt }));
+    migrated.mergeRequests.set(3000 + i, migrated.mergeRequest(3000 + i, { state: "merged" }));
   }
   assert.deepEqual((await inspectGithubIssueClosure(123, migrated.run, undefined, false, null)).openPullRequests, []);
 
-  // Missing HTTP `Date` header when `recent` is truncated (`hasNextPage: true`) fails closed.
-  migrated.setServerNow(null);
-  await assert.rejects(inspectGithubIssueClosure(123, migrated.run, undefined, false, null), /GitLab's bounded inspection limit was exceeded/);
-
-  // Full `opened` or `locked` pages fail closed.
-  const fullLocked = gitlab();
-  fullLocked.lists.locked = Array.from({ length: 100 }, (_, i) => fullLocked.mergeRequest(i + 2000, { state: "locked" }));
-  await assert.rejects(inspectGithubIssueClosure(123, fullLocked.run, undefined, false, null), /GitLab's bounded inspection limit was exceeded/);
+  // Exactly 100 locked MRs with `hasNextPage: false` is a complete connection and returns all 100;
+  // 101 locked MRs sets `hasNextPage: true` and fails closed.
+  const exactLocked = gitlab();
+  exactLocked.lists.locked = Array.from({ length: 100 }, (_, i) => exactLocked.mergeRequest(i + 2000, { state: "locked" }));
+  assert.equal((await inspectGithubIssueClosure(123, exactLocked.run, undefined, false, null)).openPullRequests.length, 100);
+  exactLocked.lists.locked.push(exactLocked.mergeRequest(2100, { state: "locked" }));
+  await assert.rejects(inspectGithubIssueClosure(123, exactLocked.run, undefined, false, null), /GitLab's bounded inspection limit was exceeded/);
 
   await assert.rejects(inspectGithubIssueClosure(123, f.run, undefined, false, [0]), /identities are incomplete/u);
 });
@@ -501,10 +494,9 @@ test("#5100 GitLab campaign approvals bind a distinct forgeDigest so a legacy ru
   assert.equal(mutations(f).length, 0);
 });
 
-test("#5100 GitLab closure execution catches unlock/relock, mid-scan reopen, and backward clock skew", async () => {
-  for (const mode of ["explicit", "null-relock", "null-reopen", "null-clock-skew", "null-clock-regression"] as const) {
+test("#5100 GitLab closure execution catches unlock/relock and mid-scan reopen without clock assumptions", async () => {
+  for (const mode of ["explicit", "null-reopen-skewed-clock", "null-transient-unlock", "null-persistent-flap"] as const) {
     const f = gitlab();
-    f.setServerNow("2026-10-01T12:00:00Z");
     const { state: _state, ...inspection } = await inspectGithubIssueClosure(123, f.run, undefined, false, []);
     const approved: GithubIssueClosureSnapshot = {
       ...inspection,
@@ -514,63 +506,56 @@ test("#5100 GitLab closure execution catches unlock/relock, mid-scan reopen, and
       evidence: ["Verified"],
       activeChildren: [],
     };
-    if (mode === "null-clock-skew") {
-      // Backward clock jump before inspection: 100 merged MRs carry timestamps 12:02..12:03:10
-      // (70s span, ahead of GitLab's corrected 12:00 clock), pushing relocked MR 80 (at 12:00)
-      // off the truncated `recent` page. Must fail closed before `begin()`.
-      for (let i = 0; i < 100; i++) {
-        const updatedAt = new Date(Date.parse("2026-10-01T12:02:00Z") + Math.floor((i * 70_000) / 100)).toISOString();
-        f.mergeRequests.set(3000 + i, f.mergeRequest(3000 + i, { state: "merged", updated_at: updatedAt }));
-      }
-      f.mergeRequests.set(80, f.mergeRequest(80, { state: "locked", title: "Relocked MR", updated_at: "2026-10-01T12:00:00Z" }));
-    } else if (mode === "null-clock-regression") {
-      for (let i = 0; i < 101; i++) {
-        const updatedAt = new Date(Date.parse("2026-10-01T11:00:00Z") - i * 3_600_000).toISOString();
-        f.mergeRequests.set(3000 + i, f.mergeRequest(3000 + i, { state: "merged", updated_at: updatedAt }));
-      }
-      f.setOnQuery((target, query) => {
-        if (target === "graphql" && query?.includes("UPDATED_DESC")) f.setServerNow("2026-10-01T11:55:00Z");
-      });
-    } else if (mode === "null-reopen") {
-      // 101 historical MRs; MR 5 starts closed during the first read and reopens before `recent`.
-      for (let i = 0; i < 100; i++) {
-        const updatedAt = new Date(Date.parse("2026-10-01T11:00:00Z") - i * 3_600_000).toISOString();
-        f.mergeRequests.set(3000 + i, f.mergeRequest(3000 + i, { state: "merged", updated_at: updatedAt }));
-      }
+    // 100 historical merged MRs at 11:58; MR 5 or 80 uses an older 11:57 timestamp (simulating
+    // reverse proxy / app node clock skew). Exact counts do not depend on timestamps at all.
+    for (let i = 0; i < 100; i++) {
+      f.mergeRequests.set(3000 + i, f.mergeRequest(3000 + i, { state: "merged", updated_at: "2026-10-01T11:58:00Z" }));
+    }
+    let scanCalls = 0;
+    let customRun = f.run;
+    if (mode === "explicit") {
+      f.lists.locked = [f.mergeRequest(80, { state: "locked", title: "Unmentioned campaign MR", updated_at: "2026-10-01T11:57:00Z" })];
+    } else if (mode === "null-reopen-skewed-clock") {
+      // MR 5 starts closed during the first read and reopens at 11:57 before the count-verification
+      // request. Count mismatch triggers a retry that observes MR 5 open and refuses before begin().
       f.mergeRequests.set(5, f.mergeRequest(5, { state: "closed", title: "Reopened MR", updated_at: "2026-09-01T00:00:00Z" }));
       f.setOnQuery((target, query) => {
-        if (target === "graphql" && query?.includes("UPDATED_DESC")) {
-          f.mergeRequests.set(5, f.mergeRequest(5, { state: "opened", title: "Reopened MR", updated_at: "2026-10-01T12:00:00Z" }));
+        if (target === "graphql" && !query?.includes("opened:mergeRequests")) {
+          f.mergeRequests.set(5, f.mergeRequest(5, { state: "opened", title: "Reopened MR", updated_at: "2026-10-01T11:57:00Z" }));
         }
       });
     } else {
-      // MR 80 misses the first unresolved scan (locked/unlocked transition) and is locked during `recent`.
-      for (let i = 0; i < 100; i++) {
-        const updatedAt = new Date(Date.parse("2026-10-01T11:00:00Z") - i * 3_600_000).toISOString();
-        f.mergeRequests.set(3000 + i, f.mergeRequest(3000 + i, { state: "merged", updated_at: updatedAt }));
-      }
-      const locked80 = f.mergeRequest(80, { state: "locked", title: "Unmentioned campaign MR", description: "No ref", updated_at: "2026-10-01T12:00:00Z" });
-      if (mode === "explicit") {
-        f.lists.locked = [locked80];
-      } else {
-        // Simulate MR 80 slipping past the `opened`+`locked` read and appearing locked in `recent`.
-        f.setOnQuery((target, query) => {
-          if (target === "graphql" && query?.includes("UPDATED_DESC")) f.lists.locked = [locked80];
-        });
-      }
+      // Simulate MR 80 unlocking between `opened:` and `locked:` inside the scan request (so the
+      // counts report 1 unresolved MR while both `opened` and `locked` returned empty). In
+      // `null-transient-unlock` the retry sees MR 80 open; in `null-persistent-flap` every attempt
+      // drops it and inspection fails closed.
+      f.lists.open = [f.mergeRequest(80, { state: "opened", title: "Flapping MR", updated_at: "2026-10-01T11:57:00Z" })];
+      customRun = async (command, args) => {
+        const out = await f.run(command, args);
+        if (command === "glab" && args[1] === "graphql" && args.some((arg) => arg.includes("opened:mergeRequests"))) {
+          scanCalls++;
+          if (mode === "null-persistent-flap" || scanCalls === 1) {
+            const parsed = JSON.parse(out) as { data: { project: { opened: { nodes: unknown[] }; locked: { nodes: unknown[] } } } };
+            parsed.data.project.opened.nodes = [];
+            parsed.data.project.locked.nodes = [];
+            return JSON.stringify(parsed);
+          }
+        }
+        return out;
+      };
     }
     let begun = false;
     const context = mode === "explicit" ? [80] : null;
-    if (mode === "null-clock-skew" || mode === "null-clock-regression") {
-      await assert.rejects(executeGithubIssueClosure(approved, f.run, () => { begun = true; return true; }, context),
-        /GitLab's bounded inspection limit was exceeded/, mode);
+    if (mode === "null-persistent-flap") {
+      await assert.rejects(executeGithubIssueClosure(approved, customRun, () => { begun = true; return true; }, context),
+        /GitLab merge-request state changed during inspection/, mode);
       assert.equal(begun, false, mode);
       assert.equal(mutations(f).length, 0, mode);
     } else {
-      const result = await executeGithubIssueClosure(approved, f.run, () => { begun = true; return true; }, context);
+      const result = await executeGithubIssueClosure(approved, customRun, () => { begun = true; return true; }, context);
       assert.equal(result.outcome, "refused", mode);
       assert.equal(result.refusal?.reason, "related_pull_requests_changed", mode);
-      assert.deepEqual(result.refusal?.pullRequests, mode === "null-reopen" ? [5] : [80], mode);
+      assert.deepEqual(result.refusal?.pullRequests, mode === "null-reopen-skewed-clock" ? [5] : [80], mode);
       assert.equal(result.refusal?.forgeWritten, false, mode);
       assert.equal(begun, false, mode);
       assert.equal(mutations(f).length, 0, mode);
@@ -649,16 +634,32 @@ test("#5100 GitLab closure handles 1,001 to 10,000 retained campaign MRs concurr
   assert.deepEqual(maxResult.openPullRequests.map((mr) => mr.number), [1_001]);
   assert.equal(graphqlCalls, 100);
   assert.ok(peakInFlight >= 2 && peakInFlight <= 5, `expected bounded concurrency 2..5, saw ${peakInFlight}`);
+
+  // When one in-flight batch fails, sibling workers stop immediately without launching batch #6.
+  let startedBatches = 0;
+  const releaseOthers: Array<() => void> = [];
+  const abortingRun = async (command: string, args: string[]) => {
+    if (command === "glab" && args[1] === "graphql") {
+      const index = ++startedBatches;
+      if (index === 1) return JSON.stringify({ errors: [{ message: "transient failure" }] });
+      await new Promise<void>((resolve) => releaseOthers.push(resolve));
+      return f.run(command, args);
+    }
+    return f.run(command, args);
+  };
+  await assert.rejects(inspectGithubIssueClosure(123, abortingRun, undefined, false, maxHistory),
+    /GitLab could not provide complete issue evidence/);
+  for (const release of releaseOthers) release();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(startedBatches, 5, "sibling workers must not start a 6th batch after batch #1 failed");
 });
 
 test("#5100 GitLab null-history scan stays within the 2 MiB command buffer despite 24 KiB historical MR descriptions", async () => {
   const f = gitlab();
-  f.setServerNow("2026-10-01T12:00:00Z");
   const bounded = issueClosureRun({ kind: "native" }, process.cwd());
   const hugeDescription = "x".repeat(24 * 1024);
   for (let i = 0; i < 101; i++) {
-    const updatedAt = new Date(Date.parse("2026-10-01T11:00:00Z") - i * 3_600_000).toISOString();
-    f.mergeRequests.set(3000 + i, f.mergeRequest(3000 + i, { state: "merged", description: hugeDescription, updated_at: updatedAt }));
+    f.mergeRequests.set(3000 + i, f.mergeRequest(3000 + i, { state: "merged", description: hugeDescription }));
   }
   // Confirm an unprojected response including descriptions would exceed the 2 MiB stdout bound.
   assert.ok(Buffer.byteLength(JSON.stringify([...f.mergeRequests.values()].slice(0, 100))) > 2 * 1024 * 1024);
@@ -674,10 +675,8 @@ test("#5100 GitLab null-history scan stays within the 2 MiB command buffer despi
   assert.equal(inspected.campaignPullRequests, null);
   assert.deepEqual(inspected.openPullRequests, []);
 
-  // Incomplete evidence (100+ MRs all updated within the 60s window) is still rejected.
-  for (let i = 0; i < 101; i++) {
-    f.mergeRequests.set(3000 + i, f.mergeRequest(3000 + i, { state: "merged", description: hugeDescription, updated_at: "2026-10-01T11:59:30Z" }));
-  }
+  // More than 100 open MRs (`hasNextPage: true`) is still rejected through the same path.
+  f.lists.open = Array.from({ length: 101 }, (_, i) => f.mergeRequest(4000 + i, { title: `Open MR ${i}`, description: hugeDescription }));
   await assert.rejects(inspectGithubIssueClosure(123, runThroughBoundedBuffer, undefined, false, null),
     /GitLab's bounded inspection limit was exceeded/);
 });
