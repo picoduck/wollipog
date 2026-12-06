@@ -14730,6 +14730,13 @@ export class SessionsService {
     return read;
   }
 
+  /** Whether `runnerId` supports `campaignPullRequests` on issue closures for `repository` (#4403, #5100). */
+  private runnerSupportsClosureCampaignPullRequests(runnerId: string, repository: string): boolean {
+    const capability = campaignRepositoryLocation(repository)?.forge === "gitlab"
+      ? "gitlabClosureCampaignPullRequests" : "closureCampaignPullRequests";
+    return runnerSupportsProtocol(this.db.getRunner(runnerId)?.protocolVersion, capability);
+  }
+
   /** The epic source's snapshot (#4060): the runner's inspection with the issue's members, and, when
    * they would prove the closure, its delivery verified at the same digest and member read. `false`
    * for an issue without members, or a runner whose forge has no member read (GitLab), whose
@@ -14737,6 +14744,10 @@ export class SessionsService {
   private async inspectEpicClosure(sessionId: string, target: { runnerId: string; location?: GithubIssueClosureLocation }, base: GithubIssueClosureSnapshot): Promise<GithubIssueClosureSnapshot | false | null> {
     let verificationFailure: GithubIssueClosureSnapshot["deliveryVerificationFailure"];
     const inspect = async (deliveryPullRequests?: Array<{ number: number; headSha: string }>) => {
+      if (base.campaignPullRequests !== undefined && !this.runnerSupportsClosureCampaignPullRequests(target.runnerId, base.repository)) {
+        if (deliveryPullRequests) verificationFailure = { check: "runner_unavailable" };
+        return null;
+      }
       const requestId = `issue_closure_epic_${randomUUID()}`;
       const result = await this.hub.requestFromRunner(target.runnerId, requestId, { type: "github_issue_closure", operation: "inspect", requestId, sessionId,
         ...(target.location ? { location: target.location } : {}),
@@ -14920,11 +14931,11 @@ export class SessionsService {
       const target = this.closureTarget(session, request.repository, otherRepository);
       if (!target) return fail(`No Location of ${otherRepository} is online on a runner that can close its issues, so no closure was requested. Retry once one is.`, 409);
       const routed = target.location ? { location: target.location } : {};
-      // Pass the resolved launch repository for parity with scoped campaigns (#5095). GitHub
-      // runners apply and echo `campaignPullRequests`; GitLab runners do not yet apply it and
-      // retain their existing conservative MR-matching rule (pre-existing #4453 scope).
+      // Pass the resolved launch repository for parity with scoped campaigns (#5095). GitLab
+      // runners apply and echo `campaignPullRequests` from `gitlabClosureCampaignPullRequests`
+      // (#5100); older runners omit it and retain their conservative MR-matching rule.
       const repository = otherRepository ?? launchRepository;
-      const campaignPullRequests = repository && runnerSupportsProtocol(this.db.getRunner(target.runnerId)?.protocolVersion, "closureCampaignPullRequests")
+      const campaignPullRequests = repository && this.runnerSupportsClosureCampaignPullRequests(target.runnerId, repository)
         ? closureCampaignPullRequests(this.db, session, repository) ?? null : undefined;
       const inspected = await this.hub.requestFromRunner(target.runnerId, requestId, {
         type: "github_issue_closure", operation: "inspect", requestId, sessionId, issue: request.issue, ...routed,
@@ -14972,11 +14983,15 @@ export class SessionsService {
           const delivery = closureDeliveryPullRequests(this.db, this.db.getSession(sessionId)!, request.issue, snapshot.repository);
           if (delivery.length && closureEvidence(this.db, this.db.getSession(sessionId)!, { ...snapshot, delivery })) {
             const verificationId = `issue_closure_delivery_${randomUUID()}`;
-            const verified = await this.hub.requestFromRunner(target.runnerId, verificationId, {
-              type: "github_issue_closure", operation: "inspect", requestId: verificationId, sessionId, issue: request.issue, ...routed,
-              scopeRevision: snapshot.scopeRevision, deliveryPullRequests: delivery.map(({ number, headSha }) => ({ number, headSha })),
-              ...(snapshot.campaignPullRequests === undefined ? {} : { campaignPullRequests: snapshot.campaignPullRequests }),
-            }, 60_000).catch(() => null);
+            const supportsCampaignPullRequests = snapshot.campaignPullRequests === undefined ||
+              this.runnerSupportsClosureCampaignPullRequests(target.runnerId, snapshot.repository);
+            const verified = supportsCampaignPullRequests
+              ? await this.hub.requestFromRunner(target.runnerId, verificationId, {
+                type: "github_issue_closure", operation: "inspect", requestId: verificationId, sessionId, issue: request.issue, ...routed,
+                scopeRevision: snapshot.scopeRevision, deliveryPullRequests: delivery.map(({ number, headSha }) => ({ number, headSha })),
+                ...(snapshot.campaignPullRequests === undefined ? {} : { campaignPullRequests: snapshot.campaignPullRequests }),
+              }, 60_000).catch(() => null)
+              : null;
             let failure: GithubIssueClosureSnapshot["deliveryVerificationFailure"];
             if (!verified) failure = { check: "runner_unavailable" };
             else if (verified.type !== "github_issue_closure_result" || verified.sessionId !== sessionId) failure = { check: "runner_response" };
@@ -15229,7 +15244,7 @@ export class SessionsService {
     const campaignPullRequests = snapshot.campaignPullRequests === undefined ? undefined
       : closureCampaignPullRequests(this.db, freshSession, snapshot.repository) ?? null;
     const prepare = snapshot.campaignPullRequests !== undefined;
-    if (prepare && !runnerSupportsProtocol(this.db.getRunner(target.runnerId)?.protocolVersion, "closureCampaignPullRequests")) {
+    if (prepare && !this.runnerSupportsClosureCampaignPullRequests(target.runnerId, snapshot.repository)) {
       return fail("This approved closure requires a runner supporting fresh campaign PR context and the commit fence; no closure was attempted", 409);
     }
     const consumed = this.db.consumeGithubIssueClosure(occurrenceId, now);
