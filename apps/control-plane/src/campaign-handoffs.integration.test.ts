@@ -489,6 +489,202 @@ test("delivery from merged pull requests is checked against the forge now, never
   } finally { h.db.close(); }
 });
 
+test("delivery from pull requests resolves a seed-granted Custom launch repository and fails closed on conflicting sources (#5109)", async () => {
+  const db = ControlPlaneDb.open(":memory:");
+  try {
+    const identity = db.localIdentityContext();
+    const metadata: RunnerMetadata = { runnerId: "r", hostname: "test", os: "linux", version: "test",
+      workspaces: [{ id: "w", name: "Repo", path: "/repos/test" }], agents: [{ id: "agent", name: "Agent",
+        command: "codex", args: [], env: {}, driver: "codex-app-server", available: true }] };
+    db.registerRunner(metadata, 1, PROTOCOL_VERSION);
+    const seedPolicy = resolveOrchestratorCampaignPolicy(DEFAULT_ORCHESTRATOR_DEFAULTS, "system_default");
+    delete seedPolicy.issueScope;
+    delete seedPolicy.repositories;
+    delete seedPolicy.control;
+    delete seedPolicy.issueScopeSeed;
+    seedPolicy.issueNumbers = [5109];
+    seedPolicy.issueNumbersSource = "human_launch_request";
+    seedPolicy.issueNumbersRepository = "Team/Repo";
+    db.createSession({ id: "root", runnerId: "r", workspaceId: "w", agentId: "agent", title: "root",
+      useWorktree: false, driver: "codex-app-server", config: { model: "gpt-6.1-sol" }, now: 1,
+      scope: { organizationId: identity.organizationId, owner: { kind: "user", userId: identity.userId } },
+      role: "orchestrator", orchestratorPolicy: seedPolicy,
+      parentControlPolicy: { decisions: { ...HUMAN_ONLY_PARENT_CONTROL_POLICY } } });
+    db.updateSessionStatus("root", "running", 2);
+
+    const hub = new Hub(db);
+    hub.isRunnerOnline = () => true;
+    hub.sessionChangedById = () => {};
+    hub.sendToRunner = () => true;
+    const svc = new SessionsService(db, hub, { info() {}, warn() {}, error() {} });
+    svc.hydrateHistory = async () => {};
+
+    let forgeReads = 0;
+    svc.campaignForgeReadNow = async (_campaignId, asked) => {
+      forgeReads += 1;
+      return asked.map((ref) => ({ ref, observation: merged() }));
+    };
+    const setPolicy = (policy: typeof seedPolicy) => {
+      db.raw().prepare("UPDATE sessions SET orchestrator_policy=? WHERE id='root'").run(JSON.stringify(policy));
+    };
+    const addMergedItem = (key: string, pullRequest: CampaignPullRequestRef, issue?: { repository: string; number: number }) => {
+      const planned = svc.recordCampaignPlan("root", { planComplete: true, items: [{ key, title: key, ...(issue ? { issue } : {}) }] });
+      assert.ok(planned.ok, planned.error ?? `plan ${key} refused`);
+      const workItemId = planned.data!.items[0]!.workItemId;
+      const updated = svc.updateCampaignWorkItem("root", { workItemId, stage: { stage: "merged", pullRequests: [pullRequest] } });
+      assert.ok(updated.ok, updated.error ?? `stage ${key} refused`);
+      return workItemId;
+    };
+
+    // 1. Seed-granted Custom campaign with no issueScope: issue-less item in launch repository records delivery.
+    const seedIssueless = addMergedItem("seed:issueless", { repository: "team/repo", number: 5120 });
+    const seedRecorded = await svc.recordCampaignWorkItemDelivery("root", {
+      workItemId: seedIssueless, pullRequests: [{ repository: "team/repo", number: 5120 }],
+    });
+    assert.ok(seedRecorded.ok, seedRecorded.error ?? "seed-granted issue-less delivery refused");
+    assert.equal(seedRecorded.data!.item.primaryState, "delivered");
+    assert.equal(forgeReads, 1);
+
+    // Other-repository PR is refused before any forge read, even when the work item names an issue in that repo.
+    forgeReads = 0;
+    const seedWrongRepo = addMergedItem("seed:wrong-repo", { repository: "other/repo", number: 5121 });
+    const wrongRepoResult = await svc.recordCampaignWorkItemDelivery("root", {
+      workItemId: seedWrongRepo, pullRequests: [{ repository: "other/repo", number: 5121 }],
+    });
+    assert.equal(wrongRepoResult.status, 409);
+    assert.match(wrongRepoResult.error ?? "", /not in the campaign repository team\/repo/u);
+
+    const seedOtherIssue = addMergedItem("seed:other-issue", { repository: "other/repo", number: 5122 },
+      { repository: "other/repo", number: 99 });
+    const otherIssueResult = await svc.recordCampaignWorkItemDelivery("root", {
+      workItemId: seedOtherIssue, pullRequests: [{ repository: "other/repo", number: 5122 }],
+    });
+    assert.equal(otherIssueResult.status, 409);
+    assert.match(otherIssueResult.error ?? "", /not in the campaign repository team\/repo/u);
+    assert.equal(forgeReads, 0);
+
+    // Agreeing recorded repositories keep resolving the launch repository for issue-less items.
+    const agreeingPolicy = structuredClone(seedPolicy);
+    agreeingPolicy.repositories = [
+      { repository: "Team/Repo", locationIds: ["loc_launch"] },
+      { repository: "Other/Repo", locationIds: ["loc_other"] },
+    ];
+    setPolicy(agreeingPolicy);
+    const agreeingItem = addMergedItem("seed:agreeing", { repository: "Team/Repo", number: 5123 });
+    const agreeingRecorded = await svc.recordCampaignWorkItemDelivery("root", {
+      workItemId: agreeingItem, pullRequests: [{ repository: "Team/Repo", number: 5123 }],
+    });
+    assert.ok(agreeingRecorded.ok, agreeingRecorded.error ?? "agreeing launch repository delivery refused");
+    assert.equal(agreeingRecorded.data!.item.primaryState, "delivered");
+    assert.equal(forgeReads, 1);
+
+    // 2. Conflicting recorded launch sources fail closed before any forge read, with or without an item issue.
+    forgeReads = 0;
+    const conflictedPolicy = structuredClone(seedPolicy);
+    conflictedPolicy.repositories = [{ repository: "other/repo", locationIds: ["loc_other"] }];
+    setPolicy(conflictedPolicy);
+
+    const conflictIssueless = addMergedItem("conflict:issueless", { repository: "team/repo", number: 5124 });
+    const conflictLaunchIssue = addMergedItem("conflict:launch-issue", { repository: "team/repo", number: 5125 },
+      { repository: "team/repo", number: 5109 });
+    const conflictOtherIssue = addMergedItem("conflict:other-issue", { repository: "other/repo", number: 5126 },
+      { repository: "other/repo", number: 5109 });
+    for (const [workItemId, pr] of [
+      [conflictIssueless, { repository: "team/repo", number: 5124 }],
+      [conflictLaunchIssue, { repository: "team/repo", number: 5125 }],
+      [conflictOtherIssue, { repository: "other/repo", number: 5126 }],
+    ] as const) {
+      const refused = await svc.recordCampaignWorkItemDelivery("root", { workItemId, pullRequests: [pr] });
+      assert.equal(refused.status, 409, `expected 409 conflict for ${workItemId}`);
+      assert.match(refused.error ?? "", /recorded launch repositories disagree/i);
+      assert.equal(db.campaignWorkLedger.detail("root", workItemId, Date.now())!.deliveries?.length, 0);
+    }
+    assert.equal(forgeReads, 0);
+
+    // A launch-source conflict introduced while the forge read is in flight is caught on re-check.
+    setPolicy(seedPolicy);
+    const inFlightItem = addMergedItem("conflict:in-flight", { repository: "team/repo", number: 5127 });
+    let resolveForge!: (results: ForgeReadResult[]) => void;
+    svc.campaignForgeReadNow = (_campaignId, asked) => new Promise((resolve) => {
+      resolveForge = () => resolve(asked.map((ref) => ({ ref, observation: merged() })));
+    });
+    const inFlight = svc.recordCampaignWorkItemDelivery("root", {
+      workItemId: inFlightItem, pullRequests: [{ repository: "team/repo", number: 5127 }],
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    setPolicy(conflictedPolicy);
+    resolveForge([]);
+    const inFlightResult = await inFlight;
+    assert.equal(inFlightResult.status, 409);
+    assert.match(inFlightResult.error ?? "", /recorded launch repositories disagree/i);
+    assert.equal(db.campaignWorkLedger.detail("root", inFlightItem, Date.now())!.deliveries?.length, 0);
+
+    // Restore synchronous forge stub for remaining cases.
+    svc.campaignForgeReadNow = async (_campaignId, asked) => {
+      forgeReads += 1;
+      return asked.map((ref) => ({ ref, observation: merged() }));
+    };
+
+    // 3. Campaigns with an issueScope keep using issueScope.repository unchanged.
+    forgeReads = 0;
+    const scopedPolicy = structuredClone(conflictedPolicy);
+    scopedPolicy.issueScope = {
+      repository: "Scoped/Repo", issueNumbers: [5109], revision: 1,
+      authorizedByUserId: identity.userId, authorizedAt: 1,
+    };
+    setPolicy(scopedPolicy);
+    const scopedIssueless = addMergedItem("scoped:issueless", { repository: "scoped/repo", number: 5128 });
+    const scopedRecorded = await svc.recordCampaignWorkItemDelivery("root", {
+      workItemId: scopedIssueless, pullRequests: [{ repository: "scoped/repo", number: 5128 }],
+    });
+    assert.ok(scopedRecorded.ok, scopedRecorded.error ?? "scoped delivery refused");
+    assert.equal(scopedRecorded.data!.item.primaryState, "delivered");
+    assert.equal(forgeReads, 1);
+
+    forgeReads = 0;
+    const scopedOther = addMergedItem("scoped:other", { repository: "other/repo", number: 5129 },
+      { repository: "other/repo", number: 1 });
+    const scopedOtherResult = await svc.recordCampaignWorkItemDelivery("root", {
+      workItemId: scopedOther, pullRequests: [{ repository: "other/repo", number: 5129 }],
+    });
+    assert.equal(scopedOtherResult.status, 409);
+    assert.match(scopedOtherResult.error ?? "", /not in the campaign repository Scoped\/Repo/u);
+    assert.equal(forgeReads, 0);
+
+    // 4. Legacy campaigns with no recorded launch repository keep falling back to item.issue.repository.
+    const legacyPolicy = structuredClone(seedPolicy);
+    delete legacyPolicy.issueNumbersRepository;
+    setPolicy(legacyPolicy);
+
+    const legacyIssueless = addMergedItem("legacy:issueless", { repository: "team/repo", number: 5130 });
+    const legacyNoRepo = await svc.recordCampaignWorkItemDelivery("root", {
+      workItemId: legacyIssueless, pullRequests: [{ repository: "team/repo", number: 5130 }],
+    });
+    assert.equal(legacyNoRepo.status, 409);
+    assert.match(legacyNoRepo.error ?? "", /campaign has no repository to check pull requests against; record the work item's issue first/u);
+    assert.equal(forgeReads, 0);
+
+    const legacyWithIssue = addMergedItem("legacy:with-issue", { repository: "legacy/repo", number: 5131 },
+      { repository: "legacy/repo", number: 7 });
+    const legacyRecorded = await svc.recordCampaignWorkItemDelivery("root", {
+      workItemId: legacyWithIssue, pullRequests: [{ repository: "legacy/repo", number: 5131 }],
+    });
+    assert.ok(legacyRecorded.ok, legacyRecorded.error ?? "legacy item-issue delivery refused");
+    assert.equal(legacyRecorded.data!.item.primaryState, "delivered");
+    assert.equal(forgeReads, 1);
+
+    forgeReads = 0;
+    const legacyWrongRepo = addMergedItem("legacy:wrong-repo", { repository: "other/repo", number: 5132 },
+      { repository: "legacy/repo", number: 8 });
+    const legacyWrongRepoResult = await svc.recordCampaignWorkItemDelivery("root", {
+      workItemId: legacyWrongRepo, pullRequests: [{ repository: "other/repo", number: 5132 }],
+    });
+    assert.equal(legacyWrongRepoResult.status, 409);
+    assert.match(legacyWrongRepoResult.error ?? "", /not in the campaign repository legacy\/repo/u);
+    assert.equal(forgeReads, 0);
+  } finally { db.close(); }
+});
+
 /** The #4684 reproduction through the verification: `child` delivers both items in one merged pull
  * request, is verified against its final report on the first item, then stopped and archived by
  * Stop and Archive. `other` is verified too, so `child` is the only child the campaign could wait on. */

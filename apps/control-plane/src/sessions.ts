@@ -10517,7 +10517,15 @@ export class SessionsService {
     const refs = request.pullRequests ?? [];
     const pullRequests: CampaignDeliveryEvidence["pullRequests"] = [];
     if (refs.length) {
-      const repository = root.orchestratorPolicy?.issueScope?.repository ?? item.issue?.repository;
+      const currentRoot = this.db.getSession(root.id);
+      if (!currentRoot?.orchestratorPolicy) return fail("campaign not found", 404);
+      const launchRepository = resolvedCampaignLaunchRepository(currentRoot);
+      if (launchRepository === null) {
+        return fail("This campaign's recorded launch repositories disagree; inspect and restore the campaign before recording delivery.", 409);
+      }
+      // Prefer explicit issueScope, then the campaign's resolved launch repository, and only fall
+      // back to the item's issue repository for legacy campaigns with no recorded launch repository (#5109).
+      const repository = currentRoot.orchestratorPolicy.issueScope?.repository ?? (launchRepository || item.issue?.repository);
       if (!repository) {
         return fail("the campaign has no repository to check pull requests against; record the work item's issue first", 409);
       }
