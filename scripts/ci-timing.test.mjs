@@ -4,7 +4,7 @@ import test from "node:test";
 import fc from "fast-check";
 import nodeReporter from "./ci-node-timing-reporter.mjs";
 import BrowserReporter from "./ci-browser-timing-reporter.mjs";
-import { parseTiming, TimingSummary, TIMING_MARKER } from "./ci-timing.mjs";
+import { FILE_LIMITS, parseTiming, TimingSummary, TIMING_MARKER } from "./ci-timing.mjs";
 
 test("arbitrary JSON logs either reject or retain only the safe schema", () => {
   fc.assert(fc.property(fc.jsonValue(), (value) => {
@@ -35,6 +35,32 @@ test("projections preserve durations and cannot retain generated test inputs", (
     }
     assert.deepEqual(result.slowestTests.map((row) => row.durationMs), rows.map((row) => row.durationMs).sort((a, b) => b - a).slice(0, 20));
   }), { numRuns: 100 });
+});
+
+test("browser projections report every file while Node keeps its bounded top files", () => {
+  const files = (suite, n) => {
+    const summary = new TimingSummary(suite);
+    for (let i = 0; i < n; i++) summary.add({ file: `${process.cwd()}/f${i}.spec.ts`, name: "t", durationMs: i, state: "passing" });
+    return summary.result();
+  };
+  const browser = files("browser", 60);
+  assert.equal(browser.slowestFiles.length, 60);
+  assert.equal(browser.fileCount, 60);
+  assert.deepEqual(parseTiming(TIMING_MARKER + JSON.stringify(browser)).slowestFiles, browser.slowestFiles);
+  const line = TIMING_MARKER + JSON.stringify(files("browser", FILE_LIMITS.browser + 10));
+  assert.ok(line.length < 32_000, "a full browser projection must fit the bounded log line");
+  assert.equal(parseTiming(line).slowestFiles.length, FILE_LIMITS.browser);
+  assert.equal(parseTiming(line).fileCount, FILE_LIMITS.browser + 10);
+  const node = files("node", 60);
+  assert.equal(node.slowestFiles.length, 20);
+  assert.equal(node.fileCount, 60);
+  assert.equal(parseTiming(TIMING_MARKER + JSON.stringify({ ...node, slowestFiles: browser.slowestFiles })), null,
+    "Node projections stay limited to their top files");
+  assert.equal(parseTiming(TIMING_MARKER + JSON.stringify({ ...browser, fileCount: 59 })), null,
+    "a file count cannot be smaller than the files it covers");
+  const { fileCount, ...historical } = browser;
+  assert.equal(fileCount, 60);
+  assert.equal(parseTiming(TIMING_MARKER + JSON.stringify(historical)).fileCount, undefined, "older projections remain readable");
 });
 
 test("cancelled Node and interrupted browser tests remain distinct from failures", async () => {
