@@ -10432,7 +10432,11 @@ export class SessionsService {
       if (!early.ok) return failAs(early);
       if (!this.campaignForgeReadNow) return fail("forge reads are unavailable on this control plane", 503);
       forge = await this.campaignForgeReadNow(root.id, refs).catch(() => null);
-      if (!forge) return fail("the campaign's runner could not read the forge; retry once it is online", 409);
+      if (!forge) {
+        const postRead = this.campaignDeliveryEvidence(root, callerSessionId, request, null, canAccess);
+        if (!postRead.ok) return failAs(postRead);
+        return fail("the campaign's runner could not read the forge; retry once it is online", 409);
+      }
     }
     // Nothing is awaited from here on: every check reads the ledger and sessions as they are now,
     // and the write follows in the same turn, so nothing can change between the two.
@@ -10517,7 +10521,7 @@ export class SessionsService {
     const refs = request.pullRequests ?? [];
     const pullRequests: CampaignDeliveryEvidence["pullRequests"] = [];
     if (refs.length) {
-      const currentRoot = this.db.getSession(root.id);
+      const currentRoot = this.db.getSession(root.id, { includeCampaignProjection: false });
       if (!currentRoot?.orchestratorPolicy) return fail("campaign not found", 404);
       const launchRepository = resolvedCampaignLaunchRepository(currentRoot);
       if (launchRepository === null) {

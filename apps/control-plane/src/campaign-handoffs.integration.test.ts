@@ -601,12 +601,14 @@ test("delivery from pull requests resolves a seed-granted Custom launch reposito
     }
     assert.equal(forgeReads, 0);
 
-    // A launch-source conflict introduced while the forge read is in flight is caught on re-check.
+    // A launch-source conflict introduced while the forge read is in flight is caught on re-check,
+    // both when the forge read succeeds and when it fails (returns null).
     setPolicy(seedPolicy);
     const inFlightItem = addMergedItem("conflict:in-flight", { repository: "team/repo", number: 5127 });
-    let resolveForge!: (results: ForgeReadResult[]) => void;
+    let resolveForge!: (results: ForgeReadResult[] | null) => void;
     svc.campaignForgeReadNow = (_campaignId, asked) => new Promise((resolve) => {
-      resolveForge = () => resolve(asked.map((ref) => ({ ref, observation: merged() })));
+      resolveForge = (results) => resolve(results === null ? null
+        : results.length ? results : asked.map((ref) => ({ ref, observation: merged() })));
     });
     const inFlight = svc.recordCampaignWorkItemDelivery("root", {
       workItemId: inFlightItem, pullRequests: [{ repository: "team/repo", number: 5127 }],
@@ -617,6 +619,30 @@ test("delivery from pull requests resolves a seed-granted Custom launch reposito
     const inFlightResult = await inFlight;
     assert.equal(inFlightResult.status, 409);
     assert.match(inFlightResult.error ?? "", /recorded launch repositories disagree/i);
+    assert.equal(db.campaignWorkLedger.detail("root", inFlightItem, Date.now())!.deliveries?.length, 0);
+
+    setPolicy(seedPolicy);
+    const inFlightFailedRead = svc.recordCampaignWorkItemDelivery("root", {
+      workItemId: inFlightItem, pullRequests: [{ repository: "team/repo", number: 5127 }],
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    setPolicy(conflictedPolicy);
+    resolveForge(null);
+    const inFlightFailedResult = await inFlightFailedRead;
+    assert.equal(inFlightFailedResult.status, 409);
+    assert.match(inFlightFailedResult.error ?? "", /recorded launch repositories disagree/i);
+    assert.equal(db.campaignWorkLedger.detail("root", inFlightItem, Date.now())!.deliveries?.length, 0);
+
+    // When the policy stays valid, a failed forge read still reports the runner error.
+    setPolicy(seedPolicy);
+    const runnerFailedRead = svc.recordCampaignWorkItemDelivery("root", {
+      workItemId: inFlightItem, pullRequests: [{ repository: "team/repo", number: 5127 }],
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    resolveForge(null);
+    const runnerFailedResult = await runnerFailedRead;
+    assert.equal(runnerFailedResult.status, 409);
+    assert.match(runnerFailedResult.error ?? "", /could not read the forge/u);
     assert.equal(db.campaignWorkLedger.detail("root", inFlightItem, Date.now())!.deliveries?.length, 0);
 
     // Restore synchronous forge stub for remaining cases.
