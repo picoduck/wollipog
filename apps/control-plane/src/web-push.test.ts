@@ -660,7 +660,7 @@ test("pushDecision fires on the attention transitions and stays quiet otherwise"
   // both still notify, naming the hold rather than a finished turn.
   const usageHeld = pushDecision(prev("running"), view("idle", { assistantThreadHealth: { usageLimit: { resetsAt: 1 } } }));
   assert.match(usageHeld!.title, /reached its usage limit$/);
-  assert.match(usageHeld!.body, /continues when the limit resets, or switch its account/);
+  assert.match(usageHeld!.body, /^Its account reached its usage limit\. Switch its account, or wait for the limit to reset and send again if needed\.$/);
   assert.doesNotMatch(usageHeld!.body, /finished a turn/);
   assert.match(pushDecision(prev("running"), view("completed"))!.title, /completed/);
   assert.match(pushDecision(prev("idle"), view("failed"))!.title, /failed/);

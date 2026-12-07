@@ -123,7 +123,7 @@ test("a usage-held settle names the usage limit instead of a finished turn, and 
   const usageHeld = notifyDecision(session({ status: "running" }),
     session({ status: "idle", assistantThreadHealth: { usageLimit: { resetsAt: 1 } } }));
   assert.match(usageHeld!.title, /reached its usage limit$/);
-  assert.match(usageHeld!.body, /continues when the limit resets, or switch its account/);
+  assert.match(usageHeld!.body, /^Its account reached its usage limit\. Switch its account, or wait for the limit to reset and send again if needed\.$/);
   assert.doesNotMatch(usageHeld!.body, /finished a turn/);
 });
 

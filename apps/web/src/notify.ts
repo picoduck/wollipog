@@ -83,7 +83,7 @@ export function notifyDecision(prev: SessionView | undefined, next: SessionView)
         // with apps/control-plane/src/push-decision.ts.
         if (next.assistantThreadHealth?.usageLimit) {
           return { title: `${name} reached its usage limit`, sessionId: next.id,
-            body: "Its account reached its usage limit. It continues when the limit resets, or switch its account." };
+            body: "Its account reached its usage limit. Switch its account, or wait for the limit to reset and send again if needed." };
         }
         return { title: `${name} is awaiting a prompt`, body: "The agent finished a turn and is awaiting another prompt.", sessionId: next.id };
       }

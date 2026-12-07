@@ -29,7 +29,7 @@ const TITLE_MAX = 120;
 const BODY_MAX = 400;
 const ATTENTION_REQUEST_ID_MAX = 256;
 /** Keep in agreement with apps/web/src/notify.ts. */
-const USAGE_LIMIT_BODY = "Its account reached its usage limit. It continues when the limit resets, or switch its account.";
+const USAGE_LIMIT_BODY = "Its account reached its usage limit. Switch its account, or wait for the limit to reset and send again if needed.";
 
 export type PushDecisionPrev = Pick<SessionView, "status" | "pendingApproval" | "backgroundDeliveries"> &
   Partial<Pick<SessionView, "orchestratorCampaign">>;
