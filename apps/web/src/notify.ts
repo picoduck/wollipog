@@ -78,9 +78,13 @@ export function notifyDecision(prev: SessionView | undefined, next: SessionView)
       // A turn finished and the agent is waiting for the next prompt.
       if (BUSY.has(prev.status)) {
         if (newlySettledBackgroundDelivery(prev, next)) return null;
-        // An Assistant prompt parked at its account's usage limit settles without finishing a
-        // turn; the thread's usage-limit notice says why it is waiting.
-        if (next.assistantThreadHealth?.usageLimit) return null;
+        // While the account's usage limit holds the thread, this settle may be a parked prompt
+        // that finished no turn, so name the hold instead of a finished turn. Keep in agreement
+        // with apps/control-plane/src/push-decision.ts.
+        if (next.assistantThreadHealth?.usageLimit) {
+          return { title: `${name} reached its usage limit`, sessionId: next.id,
+            body: "Its account reached its usage limit. It continues when the limit resets, or switch its account." };
+        }
         return { title: `${name} is awaiting a prompt`, body: "The agent finished a turn and is awaiting another prompt.", sessionId: next.id };
       }
       return null;

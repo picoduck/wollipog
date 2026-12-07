@@ -656,8 +656,12 @@ test("pushDecision fires on the attention transitions and stays quiet otherwise"
   assert.match(auth!.body, /^Authentication required/);
   // Turn settle + completion + failure.
   assert.match(pushDecision(prev("running"), view("idle"))!.title, /awaiting a prompt/);
-  assert.equal(pushDecision(prev("running"), view("idle", { assistantThreadHealth: { usageLimit: { resetsAt: 1 } } })), null,
-    "a prompt parked at the account's usage limit finished no turn");
+  // A usage-held settle may be a parked prompt that finished no turn, or a provider-owned turn:
+  // both still notify, naming the hold rather than a finished turn.
+  const usageHeld = pushDecision(prev("running"), view("idle", { assistantThreadHealth: { usageLimit: { resetsAt: 1 } } }));
+  assert.match(usageHeld!.title, /reached its usage limit$/);
+  assert.match(usageHeld!.body, /continues when the limit resets, or switch its account/);
+  assert.doesNotMatch(usageHeld!.body, /finished a turn/);
   assert.match(pushDecision(prev("running"), view("completed"))!.title, /completed/);
   assert.match(pushDecision(prev("idle"), view("failed"))!.title, /failed/);
   // Quiet: no transition, non-busy→idle, non-busy→completed, busy→busy, →stopped.
