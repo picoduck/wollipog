@@ -90,6 +90,9 @@ export function pushDecision(prev: PushDecisionPrev, next: SessionView): PushMes
       // Turn settled: the agent is waiting on the next prompt / review.
       if (BUSY.includes(prev.status)) {
         if (newlySettledBackgroundDelivery(prev, next)) return null;
+        // An Assistant prompt parked at its account's usage limit settles without finishing a
+        // turn; the thread's usage-limit notice says why it is waiting.
+        if (next.assistantThreadHealth?.usageLimit) return null;
         return { title: clamp(`${name} is awaiting a prompt`, TITLE_MAX), body: "The agent finished a turn and is awaiting another prompt.", sessionId: next.id, urgency: "normal" };
       }
       return null;

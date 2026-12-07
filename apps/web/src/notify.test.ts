@@ -119,6 +119,11 @@ test("running -> completed / failed / idle each notify", () => {
   assert.match(notifyDecision(session({ status: "running" }), session({ status: "idle" }))!.body, /awaiting another prompt/);
 });
 
+test("a prompt parked at the account's usage limit does not announce a finished turn", () => {
+  assert.equal(notifyDecision(session({ status: "running" }),
+    session({ status: "idle", assistantThreadHealth: { usageLimit: { resetsAt: 1 } } })), null);
+});
+
 test("only a newly settled live background delivery suppresses the trailing Awaiting Prompt", () => {
   const delivery = {
     continuationId: "bgcont-1",

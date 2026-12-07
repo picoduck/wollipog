@@ -16179,7 +16179,9 @@ export class SessionManager {
         this.scheduleDrain(sessionId);
       }, delay);
       timer.unref();
-      entry.assistantUsageHold = { limit, timer };
+      // A recheck of the same limit only renews the timer; it keeps the settlement marker so the
+      // drain it schedules does not report the same parked prompt again.
+      entry.assistantUsageHold = { limit, timer, ...(!changed && held?.settledThrough ? { settledThrough: held.settledThrough } : {}) };
       if (changed) {
         this.publishAssistantThreadHealth(sessionId);
         this.emitQueue(sessionId);

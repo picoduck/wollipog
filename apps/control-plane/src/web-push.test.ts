@@ -656,6 +656,8 @@ test("pushDecision fires on the attention transitions and stays quiet otherwise"
   assert.match(auth!.body, /^Authentication required/);
   // Turn settle + completion + failure.
   assert.match(pushDecision(prev("running"), view("idle"))!.title, /awaiting a prompt/);
+  assert.equal(pushDecision(prev("running"), view("idle", { assistantThreadHealth: { usageLimit: { resetsAt: 1 } } })), null,
+    "a prompt parked at the account's usage limit finished no turn");
   assert.match(pushDecision(prev("running"), view("completed"))!.title, /completed/);
   assert.match(pushDecision(prev("idle"), view("failed"))!.title, /failed/);
   // Quiet: no transition, non-busy→idle, non-busy→completed, busy→busy, →stopped.

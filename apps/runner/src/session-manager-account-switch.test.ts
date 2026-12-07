@@ -1296,6 +1296,23 @@ test("an Assistant thread parked at its usage limit settles its status so its ac
       await waitFor(() => statuses().length > before, `"${prompt}" never settled the session's status`);
       assert.deepEqual(statuses().slice(before), ["idle"]);
     }
+    // The hold's allowance recheck renews its timer and re-enters drain with no new prompt. Run
+    // that exact path twice against the unchanged limit: it must not report the parked prompts
+    // again.
+    const rechecks = manager as unknown as {
+      active: Map<string, unknown>;
+      accountUsageLimit: (meta: unknown, now: number) => unknown;
+      holdAssistantUsage: (sessionId: string, entry: unknown, limit: unknown, recheck: boolean) => boolean;
+      drain: (sessionId: string) => Promise<void>;
+    };
+    const settled = statuses().length;
+    for (let recheck = 0; recheck < 2; recheck++) {
+      const entry = rechecks.active.get(spec.sessionId);
+      assert.equal(rechecks.holdAssistantUsage(spec.sessionId, entry,
+        rechecks.accountUsageLimit(store.readMeta(spec.sessionId), Date.now()), true), true);
+      await rechecks.drain(spec.sessionId);
+    }
+    assert.equal(statuses().length, settled, "an allowance recheck reported the same parked prompts again");
     assert.deepEqual(delivered, []);
 
     const changed = await manager.changeAssistantThreadAccount(spec.sessionId, "claude-personal",

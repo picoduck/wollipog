@@ -78,6 +78,9 @@ export function notifyDecision(prev: SessionView | undefined, next: SessionView)
       // A turn finished and the agent is waiting for the next prompt.
       if (BUSY.has(prev.status)) {
         if (newlySettledBackgroundDelivery(prev, next)) return null;
+        // An Assistant prompt parked at its account's usage limit settles without finishing a
+        // turn; the thread's usage-limit notice says why it is waiting.
+        if (next.assistantThreadHealth?.usageLimit) return null;
         return { title: `${name} is awaiting a prompt`, body: "The agent finished a turn and is awaiting another prompt.", sessionId: next.id };
       }
       return null;
