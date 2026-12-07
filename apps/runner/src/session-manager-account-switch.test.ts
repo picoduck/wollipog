@@ -1259,3 +1259,55 @@ for (const { automatic, firstTurnRefused, title } of [
     }
   });
 }
+
+test("an Assistant thread parked at its usage limit settles its status so its account can change", async () => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-assistant-usage-settle-"));
+  const messages: RunnerToControlPlane[] = [];
+  const delivered: Array<{ home?: string; prompt: string }> = [];
+  const { manager, store } = makeManager(root, (_driver: unknown, launch: { env: Record<string, string> }) => ({
+    pid: 1, initialize: async () => {}, newSession: async () => {},
+    prompt: async (prompt: string) => {
+      delivered.push({ home: launch.env.CLAUDE_CONFIG_DIR, prompt });
+      return "end_turn" as const;
+    },
+    cancel: () => {}, dispose: () => {}, setConfig: async () => {}, resolvePermission: () => false,
+    agentSessionId: () => "claude-conversation",
+  }), messages);
+  advertiseAssistantAccounts(manager);
+  try {
+    const spec = launchSpec(root, "claude-code", "claude-work");
+    assert.equal(await manager.start(spec), true);
+    store.patchMeta(spec.sessionId, { assistant: { threadId: "thr_quota" }, agentSessionId: "claude-conversation" });
+    const resetsAt = Date.now() + 64 * 60 * 60 * 1000;
+    (manager as unknown as { subscriptionUsageInventory: () => SubscriptionUsageSnapshot[] }).subscriptionUsageInventory = () => [{
+      sourceId: "claude-work", runnerId: "runner", agentId: "claude", provider: "claude",
+      providerAccountId: "claude-work", state: "available", fetchedAt: Date.now(),
+      buckets: [{ id: "five_hour", label: "Five Hour", remainingPercent: 0, status: "exhausted", resetsAt }],
+    }];
+    const statuses = () => messages.flatMap((message) =>
+      message.type === "session_status" && message.sessionId === spec.sessionId ? [message.status] : []);
+
+    // The control plane admits each prompt as running. A prompt the usage hold parks before
+    // provider submission never starts a turn, so only the runner's own status can settle it;
+    // without that the thread shows Working with no Stop Turn and refuses Change Account.
+    for (const prompt of ["Held behind the limit", "Also held"]) {
+      const before = statuses().length;
+      assert.equal(manager.prompt(spec.sessionId, prompt), true);
+      await waitFor(() => statuses().length > before, `"${prompt}" never settled the session's status`);
+      assert.deepEqual(statuses().slice(before), ["idle"]);
+    }
+    assert.deepEqual(delivered, []);
+
+    const changed = await manager.changeAssistantThreadAccount(spec.sessionId, "claude-personal",
+      { threadId: "thr_quota", expectedProviderAccountId: "claude-work", freshConversation: false });
+    assert.equal(changed.ok, true, changed.error ?? "");
+    await waitFor(() => delivered.length === 2, "the held prompts did not run on the new account");
+    assert.deepEqual(delivered, [
+      { home: "/claude/personal", prompt: "Held behind the limit" },
+      { home: "/claude/personal", prompt: "Also held" },
+    ]);
+  } finally {
+    manager.shutdownAll();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
