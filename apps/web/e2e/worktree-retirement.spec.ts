@@ -42,7 +42,7 @@ for (const [device, viewport] of devices) test(`person-only worktree inspection 
   expect(await dialog.evaluate(element => element.scrollWidth <= element.clientWidth + 1)).toBe(true);
   if (evidence) await dialog.screenshot({ path: `${evidence}/retirement-${device}-confirmation.png` });
   await retire.click();
-  expect(confirmed).toMatchObject({ state });
+  await expect.poll(() => confirmed).toMatchObject({ state });
   await expect(row).toContainText("The branch or tip changed.");
   await expect(dialog).toHaveCount(0);
   refuse = false;
