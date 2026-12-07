@@ -5,6 +5,7 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { remoteAccessFixture } from "../../control-plane/src/remote-access-test-fixture.js";
 import { viewPath } from "../src/navigation.js";
+import { withArtifactCheckboxDiagnostics } from "./remote-access-diagnostics.js";
 
 const ROOT = resolve(fileURLToPath(new URL("../../..", import.meta.url)));
 const SHOTS = "test-results/remote-access";
@@ -121,7 +122,7 @@ test("a fresh phone follows the generated HTTPS pairing link, connects live, and
       if (await row.count()) await row.click();
     }
     await expect(remote.locator(".ev-tile img")).toBeVisible();
-    await remote.locator('.ev-tile input[type="checkbox"]').check();
+    await withArtifactCheckboxDiagnostics(remote, () => remote.locator('.ev-tile input[type="checkbox"]').check());
     await expect(remote.getByRole("button", { name: "Approve", exact: true })).toBeEnabled();
     await remote.screenshot({ path: `${SHOTS}/phone-evidence.png` });
     await remote.getByRole("button", { name: "Approve", exact: true }).click();
