@@ -972,7 +972,12 @@ interface ActiveSession {
   locationSwitchLookupRetry?: ReturnType<typeof setTimeout>;
   /** Structured exhausted-window observation from this exact provider turn. */
   usageWindowRejection?: UsageWindowRejection;
-  assistantUsageHold?: { limit: UsageWindowRejection; timer: ReturnType<typeof setTimeout> };
+  assistantUsageHold?: {
+    limit: UsageWindowRejection;
+    timer: ReturnType<typeof setTimeout>;
+    /** The newest queued prompt whose parking this runner has already reported as settled. */
+    settledThrough?: QueuedPrompt;
+  };
   assistantTurnErrorId?: string;
   /** Exact canonical roots rendered into this live process's Seatbelt profile at launch. */
   seatbeltWritableRoots?: readonly string[];
@@ -15068,7 +15073,10 @@ export class SessionManager {
         await this.rebindSelectedProviderAccount(sessionId, entry);
         return;
       }
-      if (this.holdAssistantUsage(sessionId, entry, limit)) return;
+      if (this.holdAssistantUsage(sessionId, entry, limit)) {
+        this.settleAssistantUsageHold(sessionId, entry);
+        return;
+      }
     }
     if (!this.acquireActiveTurn(sessionId)) return;
     if (!this.store.acquireLock(sessionId, this.lockOwner)) {
@@ -16171,13 +16179,28 @@ export class SessionManager {
         this.scheduleDrain(sessionId);
       }, delay);
       timer.unref();
-      entry.assistantUsageHold = { limit, timer };
+      // A recheck of the same limit only renews the timer; it keeps the settlement marker so the
+      // drain it schedules does not report the same parked prompt again.
+      entry.assistantUsageHold = { limit, timer, ...(!changed && held?.settledThrough ? { settledThrough: held.settledThrough } : {}) };
       if (changed) {
         this.publishAssistantThreadHealth(sessionId);
         this.emitQueue(sessionId);
       }
     }
     return true;
+  }
+
+  /** The control plane admits a prompt as running, but a prompt this hold parks never reaches the
+   * provider, so no turn starts or ends to correct that. Report the settled status once per newly
+   * parked prompt; otherwise the thread shows Working with no turn to stop and refuses Change
+   * Account until the limit resets. The periodic recheck re-enters drain without new prompts and
+   * stays silent. */
+  private settleAssistantUsageHold(sessionId: string, entry: ActiveSession): void {
+    const held = entry.assistantUsageHold;
+    const newest = entry.queue.at(-1);
+    if (!held || !newest || held.settledThrough === newest) return;
+    held.settledThrough = newest;
+    this.emitStatus(sessionId, this.settledTurnStatus(sessionId, entry));
   }
 
   /** Decide and persist an automatic handoff only after the rejected provider promise settled.
