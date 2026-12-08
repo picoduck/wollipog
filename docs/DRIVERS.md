@@ -1837,7 +1837,10 @@ setup (§4.2), and `apps/runner/src/acp-compatibility.ts` holds the only agent-s
   Wollipog, which does not claim otherwise. Ordinary Antigravity sessions keep their original ACP
   approval envelope and governance matching. The runner can opt a profiled launch into campaign
   operation attestation using the permission's correlated tool call name and raw input. This
-  evidence uses the existing worktree containment contract. Full Control still refuses ACP
+  evidence uses the existing worktree containment contract. An attested launch answers calls to
+  its own per-launch Agent Control MCP registration with allow once instead of delegating them,
+  because the control plane authorizes each of those tools itself. Calls to any other MCP server,
+  including a configured one named `wollipog`, stay delegated. Full Control still refuses ACP
   launches until its admission check can require the complete Antigravity contract.
 
 Tested with agy 1.5.14 on Linux (2026-11-21), signed in with the runner user's own Google sign-in,

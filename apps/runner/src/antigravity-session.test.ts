@@ -300,7 +300,7 @@ function launchDriver(
   cwd: string,
   resumeId?: string,
   overrides: { layeredEnv?: Record<string, string>; deadlines?: { handshakeMs: number; sessionMs: number }; config?: SessionConfig;
-    campaignOperationAttestation?: true;
+    campaignOperationAttestation?: true; agentControlServerName?: string;
     resolveLaunch?: AcpCompatibility["resolveLaunch"]; sessionContext?: DriverOptions["acpSessionContext"];
     fixtureIsolation?: DriverOptions["isolation"];
     appArmorFix?: (executable: string | undefined) => string | undefined; handoff?: string;
@@ -323,6 +323,7 @@ function launchDriver(
     cwd,
     config: overrides.config ?? {},
     acpSessionContext: overrides.sessionContext,
+    ...(overrides.agentControlServerName ? { acpAgentControlServerName: overrides.agentControlServerName } : {}),
     ...(overrides.handoff ? { acpConversationHandoff: overrides.handoff } : {}),
     context: { kind: "native" },
     isolation: overrides.fixtureIsolation,
@@ -827,6 +828,123 @@ test("opted-in Antigravity attests only bounded effects from the ACP permission 
   assert.ok(seen.stderr.includes(
     `Antigravity permission ${unexpected.requestId} lacks containment evidence: unexpected file argument.`));
   assert.ok(seen.stderr.every((line) => !/private-(terminal-id|field-name|field-value)/u.test(line)));
+});
+
+test("Full Control allows its own Agent Control MCP calls once and still delegates every other tool", {
+  skip: process.platform === "win32", timeout: 20_000,
+}, async () => {
+  signIn();
+  const cwd = realpathSync.native(mkdtempSync(join(root, "own-agent-control-")));
+  const inside = join(cwd, "source.ts");
+  writeFileSync(inside, "fixture");
+  const own = "wollipog0123456789abcdef";
+  // A configured server literally named "wollipog" and an unrelated one sit beside the runner's own.
+  const sessionContext = resolveAcpSessionContext({ runner: [
+    { type: "stdio", name: "wollipog", command: process.execPath },
+    { type: "stdio", name: "other", command: process.execPath },
+    { type: "stdio", name: own, command: process.execPath },
+  ] });
+  const launch = () => launchDriver(setup({ executable: { path: agy } }), PROVIDER, cwd, undefined,
+    { campaignOperationAttestation: true, sessionContext, agentControlServerName: own });
+  const ownCalls = [
+    { title: "MCP Tool get_session on Wollipog", name: `mcp_${own}_get_session`, kind: "other", input: {} },
+    { title: "MCP Tool run_campaign_command", name: "call_mcp_tool", kind: "execute",
+      input: { ServerName: own, ToolName: "run_campaign_command", Arguments: { command: "pnpm test" } } },
+  ];
+  const { driver, seen } = launch();
+  await driver.initialize();
+  await driver.newSession(cwd);
+  const ask = (fixture: object) => driver.prompt(`Fixture permission ${JSON.stringify(fixture)}`);
+  async function delegated(fixture: object) {
+    const from = seen.events.length;
+    const turn = ask(fixture);
+    const request = await waitFor(() => seen.events.slice(from).find((event) => event.kind === "permission_request"));
+    assert.equal(request.requestSource, "provider_tool");
+    assert.equal(driver.resolvePermission(request.requestId, "deny"), true);
+    assert.equal(await turn, "end_turn");
+    return { ...request, kind: "permission" as const };
+  }
+
+  for (const fixture of ownCalls) {
+    const from = seen.events.length;
+    let settled = false;
+    const turn = ask(fixture).finally(() => { settled = true; });
+    const asked = await waitFor(() =>
+      seen.events.slice(from).find((event) => event.kind === "permission_request") ?? (settled ? null : undefined));
+    if (asked) driver.resolvePermission(asked.requestId, "deny");
+    assert.equal(await turn, "end_turn");
+    assert.equal(asked, null, `${fixture.name} reached campaign policy`);
+    assert.ok(seen.events.slice(from).some((event) => event.kind === "tool_call_update" && event.status === "completed"),
+      fixture.name);
+  }
+  assert.ok(!seen.stderr.some((line) => line.includes("lacks containment evidence")));
+
+  for (const fixture of [
+    { title: "MCP Tool get_session on Wollipog", name: "mcp_wollipog_get_session", kind: "other", input: {} },
+    { title: "MCP Tool get_session on Wollipog", name: "mcp_other_get_session", kind: "other", input: {} },
+    { title: "MCP Tool get_session on Wollipog", name: `mcp_${own}0_get_session`, kind: "other", input: {} },
+    { title: "MCP Tool get_session on Wollipog", name: `mcp_${own}_get_session`, kind: "execute", input: {} },
+    { ...ownCalls[0], permissionTool: { locations: [{ path: inside }] } },
+    { title: "MCP Tool get_session", name: "call_mcp_tool", kind: "execute",
+      input: { ServerName: "wollipog", ToolName: "get_session", Arguments: {} } },
+    { title: "MCP Tool get_session", name: "call_mcp_tool", kind: "execute",
+      input: { ServerName: own, ToolName: "get_session", Arguments: {}, Extra: true } },
+    { title: `mcp_${own}_get_session`, name: "unknown_tool", kind: "other", input: {} },
+  ]) {
+    const request = await delegated(fixture);
+    assert.equal(request.context?.operation, undefined, fixture.name);
+    assert.equal(campaignContainedOperation(request, cwd), false, fixture.name);
+    assert.ok(seen.stderr.some((line) => line.startsWith(`Antigravity permission ${request.requestId} lacks containment evidence:`)),
+      fixture.name);
+  }
+
+  // Shell and file attestation are unchanged beside the exemption.
+  const view = await delegated({ title: "Read source.ts", name: "view_file", kind: "read", input: { AbsolutePath: inside, StartLine: 1 } });
+  assert.equal(view.context?.toolName, "view_file");
+  assert.equal(view.context?.operation?.filesystem?.targets[0]?.resolvedPath, inside);
+  assert.equal(campaignContainedOperation(view, cwd), true);
+  const command = await delegated({ title: "pwd", name: "run_command", kind: "execute",
+    input: { CommandLine: "pwd", Cwd: cwd, Blocking: true } });
+  assert.equal(command.context?.toolName, "run_command");
+  assert.deepEqual(command.context?.operation?.filesystem?.cwd, cwd);
+  assert.equal(campaignContainedOperation(command, cwd), true);
+  const chained = await delegated({ title: "chain", name: "run_command", kind: "execute",
+    input: { CommandLine: "pwd && node script.js", Cwd: cwd, Blocking: true } });
+  assert.equal(campaignContainedOperation(chained, cwd), false);
+  driver.dispose();
+
+  // The exemption answers only with allow once. A lasting grant stays with campaign policy.
+  process.env.FAKE_AGY_MODE = "allow_always_only";
+  const lasting = launch();
+  await lasting.driver.initialize();
+  await lasting.driver.newSession(cwd);
+  const from = lasting.seen.events.length;
+  const turn = lasting.driver.prompt(`Fixture permission ${JSON.stringify(ownCalls[0])}`);
+  const request = await waitFor(() => lasting.seen.events.slice(from).find((event) => event.kind === "permission_request"));
+  assert.equal(request.requestSource, "provider_tool");
+  assert.equal(lasting.driver.resolvePermission(request.requestId, "deny"), true);
+  assert.equal(await turn, "end_turn");
+});
+
+test("without a registered own server, Full Control delegates a call named for the provisioned server", {
+  skip: process.platform === "win32", timeout: 15_000,
+}, async () => {
+  signIn();
+  const cwd = realpathSync.native(mkdtempSync(join(root, "unregistered-agent-control-")));
+  const own = "wollipog0123456789abcdef";
+  // The launch names its server, but the session context omitted it, so the name was never registered.
+  const { driver, seen } = launchDriver(setup({ executable: { path: agy } }), PROVIDER, cwd, undefined,
+    { campaignOperationAttestation: true, agentControlServerName: own,
+      sessionContext: resolveAcpSessionContext({ runner: [{ type: "stdio", name: "other", command: process.execPath }] }) });
+  await driver.initialize();
+  await driver.newSession(cwd);
+  const turn = driver.prompt(`Fixture permission ${JSON.stringify(
+    { title: "MCP Tool get_session", name: `mcp_${own}_get_session`, kind: "other", input: {} })}`);
+  const request = await waitFor(() => seen.events.find((event) => event.kind === "permission_request"));
+  assert.equal(request.requestSource, "provider_tool");
+  assert.equal(request.context?.operation, undefined);
+  assert.equal(driver.resolvePermission(request.requestId, "deny"), true);
+  assert.equal(await turn, "end_turn");
 });
 
 test("Antigravity recovers a missing cwd only from consistent earlier updates for the active ACP call", {

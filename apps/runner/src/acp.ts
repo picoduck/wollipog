@@ -1568,7 +1568,13 @@ export class AcpClient {
       this.sessionCwd === this.antigravityWorktree && this.currentPermissionMode() === "default" &&
       this.promptInFlight && !this.promptCancelling && params.sessionId === this.sessionId &&
       this.allowsAntigravityWorktreeTool(this.antigravityWorktree, params.toolCall);
-    if (full || worktreeAuto) {
+    // Full Control sends provider approvals to campaign policy, which needs containment evidence an
+    // MCP call cannot carry. The per-launch Agent Control server the runner registered is exempt:
+    // Agent Control authorizes each of its calls for this session server-side. Every other server,
+    // including a configured one named "wollipog", stays delegated.
+    const ownAgentControl = this.delegatesAntigravityPermissions &&
+      antigravityWorktreeAgentControlCall(params.toolCall, this.registeredAgentControlServer);
+    if (full || worktreeAuto || ownAgentControl) {
       const allow = params.options?.find((option) => option.kind === "allow_once") ??
         (full ? params.options?.find((option) => option.kind === "allow_always") : undefined);
       if (allow) {
