@@ -11144,10 +11144,11 @@ export class SessionManager {
         while (servers.some(({ name }) => name === server.name)) {
           server.name = `${launchPreparation.antigravityMcp.name}-${++suffix}`;
         }
-        if (canUseWorktreeAuto) {
+        if (canUseWorktreeAuto || meta.antigravityFullControlChild) {
           // ACP tool names flatten server and tool names with underscores. Reserve a fresh
           // alphanumeric namespace for the auto-approved registration, distinct from ambient
-          // servers and any normalized names they brought into the provider.
+          // servers and any normalized names they brought into the provider. Worktree Auto and
+          // Full Control's delegated approvals both allow only this registration's calls.
           server.name = acpAgentControlServerName = `wollipog${randomUUID().replaceAll("-", "").slice(0, 16)}`;
         }
         acpSessionContext = { ...acpSessionContext, mcpServers: [...servers, server] };

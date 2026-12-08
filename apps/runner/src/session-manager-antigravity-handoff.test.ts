@@ -15,7 +15,7 @@ import { SessionStore, type SessionMeta } from "./session-store.js";
 
 async function launchWith(conversationCwd: "elsewhere" | "here" | "unknown", profile: "antigravity" | "none" = "antigravity",
   behavior: { failFresh?: boolean; captureDuringNewSession?: boolean; failMarkerClear?: "always" | "once";
-    campaignConfig?: SessionMeta["config"] } = {}) {
+    campaignConfig?: SessionMeta["config"]; fullControlChild?: boolean } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "wollipog-antigravity-handoff-")));
   const repoPath = join(root, "repo");
   execFileSync("git", ["init", "-q", repoPath]);
@@ -35,6 +35,17 @@ async function launchWith(conversationCwd: "elsewhere" | "here" | "unknown", pro
     ...(conversationCwd === "elsewhere" ? { providerConversationCwd: elsewhere }
       : conversationCwd === "here" ? { providerConversationCwd: repoPath } : {}),
   };
+  if (behavior.fullControlChild) {
+    // Full Control launches only in its generated managed worktree, beside a configured "wollipog" server.
+    const worktreePath = join(root, "worktree");
+    execFileSync("git", ["-C", repoPath, "worktree", "add", "-q", "-b", "agent/s1", worktreePath]);
+    const baseCommit = execFileSync("git", ["-C", repoPath, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+    Object.assign(meta, {
+      antigravityFullControlChild: true, worktreePath, worktreeBranch: "agent/s1", providerConversationCwd: worktreePath,
+      worktrees: [{ id: "generated", path: worktreePath, branch: "agent/s1", source: "created", baseCommit }],
+      acpSessionContext: { mcpServers: [{ type: "stdio", name: "wollipog", command: "configured-wollipog" }] },
+    } satisfies Partial<SessionMeta>);
+  }
   store.create(meta);
   store.appendEvent("s1", { kind: "user_message", text: "Remember the code word HERON-42." });
   store.appendEvent("s1", { kind: "agent_message", text: "Noted" });
@@ -94,9 +105,13 @@ async function launchWith(conversationCwd: "elsewhere" | "here" | "unknown", pro
     undefined, undefined, { agentLimits: {}, agentWeights: {} },
     { mode: "provider", network: "inherit" }, async () => undefined,
     async () => {}, async () => {}, async () => {}, undefined, [],
-    () => profile === "antigravity" ? { acpCompatibility: { profile: "antigravity" as const, resumable: true } } : undefined,
+    () => profile === "antigravity" ? { acpCompatibility: { profile: "antigravity" as const, resumable: true },
+      ...(behavior.fullControlChild ? { antigravityMcp: { type: "stdio" as const, name: "wollipog", command: "runner",
+        args: ["--agent-control-mcp"] } } : {}) } : undefined,
   );
   internals = manager;
+  // The real proof needs a bubblewrap-protected worktree; this fixture covers only what the launch registers.
+  if (behavior.fullControlChild) internals.proveAntigravityCampaignBroker = async () => {};
   assert.equal(await internals.acquireAdmission("s1"), true);
   const ok = await internals.launch(store.readMeta("s1"), "conv-a");
   const stderr = store.readEvents("s1").filter((event) => event.payload.kind === "stderr")
@@ -286,3 +301,20 @@ for (const [name, conversationCwd, profile] of [
     }
   });
 }
+
+test("a Full Control Antigravity child registers its Agent Control server under a fresh per-launch name", async () => {
+  const f = await launchWith("here", "antigravity", { fullControlChild: true });
+  try {
+    assert.equal(f.ok, true);
+    const options = f.options;
+    assert.ok(options);
+    const own = options.acpAgentControlServerName;
+    assert.match(own ?? "", /^wollipog[0-9a-f]{16}$/u);
+    assert.equal(options.acpCompatibility?.campaignOperationAttestation, true);
+    const servers = options.acpSessionContext?.mcpServers ?? [];
+    assert.deepEqual(servers.map(({ name }) => name), ["wollipog", own]);
+    // The configured server keeps its name, so the delegated exemption never matches its calls.
+    assert.deepEqual(servers[0], { type: "stdio", name: "wollipog", command: "configured-wollipog" });
+    assert.deepEqual(servers[1], { type: "stdio", name: own, command: "runner", args: ["--agent-control-mcp"] });
+  } finally { f.cleanup(); }
+});
