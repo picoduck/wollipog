@@ -85,7 +85,7 @@
   "devDependencies": {
     "@playwright/test": "1.65.2",
     "@wollipog/test-support": "workspace:*",
-    "concurrently": "^10.0.7",
+    "concurrently": "^10.1.0",
     "fast-check": "^4.11.0",
     "pnpm": "11.29.0",
     "semver": "7.8.6",
