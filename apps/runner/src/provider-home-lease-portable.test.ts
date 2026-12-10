@@ -6,7 +6,7 @@ import { hostname, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { ProviderHomeLeaseRegistry } from "./provider-home-lease.js";
-import { readLeaseIoSnapshot } from "./provider-home-lease-io.js";
+import { observeLeaseIoRunsForTest, readLeaseIoSnapshot, type LeaseIoRun } from "./provider-home-lease-io.js";
 
 const owner = "a".repeat(64);
 const modulePath = new URL("./provider-home-lease.ts", import.meta.url).href;
@@ -145,45 +145,60 @@ test("releaseAll preserves failed tokens and unchanged evidence until the finite
 test("native POSIX and Windows checkpoints recover actual killed-parent publication boundaries", { timeout: 600_000 }, async (t) => {
   const boundaries = process.platform === "win32" ? [...commonBoundaries, "retirement-moved", "retirement-flushed"] : commonBoundaries;
   for (const boundary of boundaries) {
-    const home = realpathSync(mkdtempSync(join(tmpdir(), "wollipog-portable-lease-")));
-    t.after(() => rmSync(home, { recursive: true, force: true }));
-    const root = seed(home); const marker = join(home, "ready"); const script = join(home, "writer.mts");
-    // Keep fixed-source compiler errors visible in test evidence before public lease refusals
-    // intentionally replace internal exceptions with the stable operator remedy.
-    readLeaseIoSnapshot(root);
-    writeFileSync(script, `import {ProviderHomeLeaseRegistry} from ${JSON.stringify(modulePath)};const registry=new ProviderHomeLeaseRegistry(${JSON.stringify(owner)},{nativeCheckpointBarrierForTest:{boundary:${JSON.stringify(boundary)},marker:${JSON.stringify(marker)}}});registry.acquireHome(${JSON.stringify(home)});registry.releaseAll();`);
-    const child = spawn(process.execPath, ["--import", "tsx", script], { stdio: ["ignore", "pipe", "pipe"] });
-    let output = ""; child.stdout.on("data", (value) => { output += value; }); child.stderr.on("data", (value) => { output += value; });
-    t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); });
-    const deadline = performance.now() + 60_000;
-    while (!existsSync(marker)) {
-      assert.equal(child.exitCode, null, `${boundary}: ${output}`);
-      assert.ok(performance.now() < deadline, `${boundary}: barrier timeout ${output}`);
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
-    const evidence = () => [root, join(root, "mutable-home.lock")].flatMap((directory) =>
-      readdirSync(directory).filter((name) => name !== "mutable-home.lock").map((name) =>
-        [directory, name, createHash("sha256").update(readFileSync(join(directory, name))).digest("hex")]));
-    const before = evidence();
-    assert.throws(() => new ProviderHomeLeaseRegistry(owner).acquireHome(home), /already in use/, `${boundary}: live writer/fence`);
-    assert.deepEqual(evidence(), before, `${boundary}: contender changed live writer evidence`);
-    const ended = new Promise<void>((resolve) => child.once("close", () => resolve()));
-    child.kill("SIGKILL"); await ended;
-    const registry = new ProviderHomeLeaseRegistry(owner, { onCheckpointFailureForTest: (error) => { throw error; } });
-    const recoveryDeadline = performance.now() + 5_000;
-    for (;;) {
-      try { registry.acquireHome(home); break; }
-      catch (error) {
-        if (!(error instanceof Error) || !error.message.includes("publication is in progress") || performance.now() >= recoveryDeadline) throw error;
-        await new Promise((resolve) => setTimeout(resolve, 20));
+    let helperCalls = 0;
+    let outcome = "failed";
+    // Only scalar helper results are emitted: never commands, paths, stdout or stderr.
+    // The existing finite boundary/recovery loops bound the number of diagnostic rows.
+    observeLeaseIoRunsForTest((run: LeaseIoRun) => {
+      t.diagnostic(JSON.stringify({ boundary, helperCall: ++helperCalls,
+        durationMs: Math.round(run.durationMs), timeoutMs: run.timeoutMs,
+        error: run.error ?? null, signal: run.signal, status: run.status }));
+    });
+    try {
+      const home = realpathSync(mkdtempSync(join(tmpdir(), "wollipog-portable-lease-")));
+      t.after(() => rmSync(home, { recursive: true, force: true }));
+      const root = seed(home); const marker = join(home, "ready"); const script = join(home, "writer.mts");
+      // Keep fixed-source compiler errors visible in test evidence before public lease refusals
+      // intentionally replace internal exceptions with the stable operator remedy.
+      readLeaseIoSnapshot(root);
+      writeFileSync(script, `import {ProviderHomeLeaseRegistry} from ${JSON.stringify(modulePath)};const registry=new ProviderHomeLeaseRegistry(${JSON.stringify(owner)},{nativeCheckpointBarrierForTest:{boundary:${JSON.stringify(boundary)},marker:${JSON.stringify(marker)}}});registry.acquireHome(${JSON.stringify(home)});registry.releaseAll();`);
+      const child = spawn(process.execPath, ["--import", "tsx", script], { stdio: ["ignore", "pipe", "pipe"] });
+      let output = ""; child.stdout.on("data", (value) => { output += value; }); child.stderr.on("data", (value) => { output += value; });
+      t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); });
+      const deadline = performance.now() + 60_000;
+      while (!existsSync(marker)) {
+        assert.equal(child.exitCode, null, `${boundary}: ${output}`);
+        assert.ok(performance.now() < deadline, `${boundary}: barrier timeout ${output}`);
+        await new Promise((resolve) => setTimeout(resolve, 10));
       }
+      const evidence = () => [root, join(root, "mutable-home.lock")].flatMap((directory) =>
+        readdirSync(directory).filter((name) => name !== "mutable-home.lock").map((name) =>
+          [directory, name, createHash("sha256").update(readFileSync(join(directory, name))).digest("hex")]));
+      const before = evidence();
+      assert.throws(() => new ProviderHomeLeaseRegistry(owner).acquireHome(home), /already in use/, `${boundary}: live writer/fence`);
+      assert.deepEqual(evidence(), before, `${boundary}: contender changed live writer evidence`);
+      const ended = new Promise<void>((resolve) => child.once("close", () => resolve()));
+      child.kill("SIGKILL"); await ended;
+      const registry = new ProviderHomeLeaseRegistry(owner, { onCheckpointFailureForTest: (error) => { throw error; } });
+      const recoveryDeadline = performance.now() + 5_000;
+      for (;;) {
+        try { registry.acquireHome(home); break; }
+        catch (error) {
+          if (!(error instanceof Error) || !error.message.includes("publication is in progress") || performance.now() >= recoveryDeadline) throw error;
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+      }
+      assert.deepEqual(registry.getDiagnostics(), [], boundary);
+      assert.equal(registry.releaseHome(home), true, boundary);
+      assert.equal(JSON.parse(readFileSync(join(root, "mutable-home.recovery.json"), "utf8")).version, 4);
+      assert.ok(readdirSync(root).length <= 36);
+      assert.ok(readdirSync(join(root, "mutable-home.lock")).length <= 36);
+      t.diagnostic(`${process.platform}: ${boundary} recovered`);
+      outcome = "passed";
+    } finally {
+      observeLeaseIoRunsForTest();
+      t.diagnostic(JSON.stringify({ boundary, outcome, helperCalls }));
     }
-    assert.deepEqual(registry.getDiagnostics(), [], boundary);
-    assert.equal(registry.releaseHome(home), true, boundary);
-    assert.equal(JSON.parse(readFileSync(join(root, "mutable-home.recovery.json"), "utf8")).version, 4);
-    assert.ok(readdirSync(root).length <= 36);
-    assert.ok(readdirSync(join(root, "mutable-home.lock")).length <= 36);
-    t.diagnostic(`${process.platform}: ${boundary} recovered`);
   }
 });
 
