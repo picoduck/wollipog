@@ -265,7 +265,7 @@ test("the local broker runs project code and Git without ambient credentials or 
 
     // Model the approved bootstrap using only a synthetic local tarball. The CI worktree
     // already has the real pnpm package through the workflow's frozen dependency setup.
-    const pnpm = dirname(createRequire(import.meta.url).resolve("pnpm"));
+    const pnpm = dirname(createRequire(import.meta.url).resolve("pnpm/package.json"));
     const store = campaignPackageStore(worktreePath);
     const seeded = spawnSync(process.execPath, [join(pnpm, "bin/pnpm.mjs"), "install", "--offline",
       "--no-frozen-lockfile", "--ignore-scripts"], {

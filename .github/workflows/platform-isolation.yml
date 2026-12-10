@@ -1,7 +1,7 @@
 name: Platform Isolation
 
 # These tests exercise OS-specific process isolation and spawning behavior. Run them
-# only when the runner changes, or explicitly from the Actions page.
+# when the runner or its dependency toolchain changes, or explicitly from the Actions page.
 
 on:
   pull_request:
