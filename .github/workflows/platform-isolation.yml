@@ -9,6 +9,10 @@ on:
     paths:
       - "apps/runner/**"
       - ".github/workflows/platform-isolation.yml"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - "pnpm-workspace.yaml"
+      - ".npmrc"
   workflow_dispatch:
     inputs:
       retained_disposal_validation:

@@ -275,7 +275,10 @@ test("the local broker runs project code and Git without ambient credentials or 
     assert.ok(existsSync(store), seeded.stdout + seeded.stderr);
     cpSync(pnpm, join(worktreePath, "node_modules/fixture-pnpm"), { recursive: true });
     mkdirSync(join(worktreePath, "node_modules/.bin"), { recursive: true });
-    symlinkSync("../fixture-pnpm/bin/pnpm.mjs", join(worktreePath, "node_modules/.bin/pnpm"));
+    // The approved pnpm 12 install links its native host executable into the package.
+    // Use that copied executable: the Corepack launcher would instead need the separate
+    // @pnpm/exe optional package, which is outside this synthetic worktree's namespace.
+    symlinkSync("../fixture-pnpm/pnpm", join(worktreePath, "node_modules/.bin/pnpm"));
     const lockfile = join(worktreePath, "pnpm-lock.yaml");
     const locked = readFileSync(lockfile, "utf8");
 
@@ -288,11 +291,11 @@ test("the local broker runs project code and Git without ambient credentials or 
     assert.equal(readFileSync(lockfile, "utf8"), locked);
 
     writeFileSync(packageJson, JSON.stringify({ ...manifest, dependencies: { "broker-fixture": "9.0.0" } }));
-    // pnpm 11.29 prunes the manually seeded shim because this synthetic manifest does not
+    // pnpm prunes the manually seeded shim because this synthetic manifest does not
     // declare pnpm. Restore it before the separate lockfile-drift probe; real worktrees
     // keep their declared pnpm dependency and its managed bin link through installation.
     rmSync(join(worktreePath, "node_modules/.bin/pnpm"), { force: true });
-    symlinkSync("../fixture-pnpm/bin/pnpm.mjs", join(worktreePath, "node_modules/.bin/pnpm"));
+    symlinkSync("../fixture-pnpm/pnpm", join(worktreePath, "node_modules/.bin/pnpm"));
     const drift = await runCampaignCommand(install, isolation);
     assert.equal(drift.outcome, "finished", JSON.stringify(drift));
     assert.notEqual(drift.exitCode, 0);
