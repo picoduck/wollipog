@@ -101,7 +101,7 @@ The installer places executables in `~/.local/bin`; add it to `PATH` to use `wol
 ### Prerequisites
 
 - Node.js 22.13+ within 22.x, or 23.4+ (24 recommended; 23.0–23.3 are unsupported)
-- pnpm 11.29.0 (the version pinned in `package.json`)
+- pnpm 12.27.0 (the version pinned in `package.json`)
 - Git
 - Rust and the platform C toolchain when building the desktop application
 

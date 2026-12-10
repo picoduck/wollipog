@@ -2,8 +2,15 @@ packages:
   - "apps/*"
   - "packages/*"
 
-# pnpm 11 reads engine enforcement here instead of .npmrc.
+# Current pnpm reads engine enforcement here; .npmrc retains pnpm 10 compatibility.
 engineStrict: true
+
+# Keep pnpm's existing 24-hour install guard explicit across toolchain upgrades.
+# Dependency update selection separately uses a 72-hour window in Dependabot.
+minimumReleaseAge: 1440
+
+# Fail installs when a dependency introduces an unreviewed lifecycle script.
+strictDepBuilds: true
 
 # concurrently pins the same shell parser; keep its runtime on the patched release too.
 overrides:
@@ -14,6 +21,9 @@ overrides:
 # through the allowBuilds field.
 allowBuilds:
   esbuild: true
+  # pnpm 12 links its optional host binary over the CLI placeholders. In particular,
+  # Windows needs these native executables for recursive scripts. Re-review on upgrade.
+  pnpm@12.27.0: true
   # node-pty 1.1 publishes signed-package prebuilds for supported platforms. The runner loads the
   # exact prebuild as a SEA asset, so its install scripts are unnecessary and stay disabled.
   node-pty: false
