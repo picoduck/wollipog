@@ -44,6 +44,7 @@ import {
   terminateClaudeNamespaces,
   type ClaudeNamespaceLifetime,
 } from "./claude-namespace-session.js";
+import { scrubPackageManagerEnvironment } from "./package-manager-environment.js";
 
 const isWindows = process.platform === "win32";
 /** Runner credentials and policy switches are daemon input and must never become agent input. */
@@ -862,7 +863,7 @@ export function spawnAgent(opts: SpawnAgentOptions): AgentProcess {
     if (/[^\w.:\\/+@-]/.test(file)) file = `"${file}"`;
   }
 
-  const inherited: Record<string, string | undefined> = { ...process.env };
+  const inherited = scrubPackageManagerEnvironment(process.env);
   if (remoteBoundary) {
     for (const key of Object.keys(inherited)) {
       if (sensitiveEnvironmentName(key)) {
