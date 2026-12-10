@@ -59,7 +59,9 @@ export function resolveAcpSessionContext(scopes: AcpContextScopes): AcpSessionCo
 }
 
 /** Convert secret references to ACP wire values at the last responsible moment. A caller that
- * explicitly accepts missing integrations can report each omission via onUnsupported. */
+ * explicitly accepts missing integrations can report each omission via onUnsupported. A disabled
+ * server is skipped before its transport or secrets are examined, even when a caller passes
+ * configuration that did not go through resolveAcpSessionContext. */
 export function materializeAcpMcpServers(
   configured: AcpMcpServerConfig[] | undefined,
   negotiation: AcpNegotiation,
@@ -68,6 +70,7 @@ export function materializeAcpMcpServers(
 ): McpServer[] {
   const servers: McpServer[] = [];
   for (const server of configured ?? []) {
+    if (server.disabled) continue;
     const unsupportedTransport = server.type === "http" && !negotiation.stable.mcpHttp ? "HTTP"
       : server.type === "sse" && !negotiation.stable.mcpSse ? "SSE"
       : undefined;
