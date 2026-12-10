@@ -8,7 +8,7 @@ import { layerLaunchEnvironment, spawnAgent } from "./spawn.js";
 import { parseWorktreeSetupConfig, runWorktreeSetup, runWorktreeTeardown } from "./worktree-setup.js";
 
 test("global package-manager config and unrelated PATH entries survive without lifecycle evidence", () => {
-  const env = { npm_config_registry: "https://registry.example.invalid", PNPM_HOME: "/tools/pnpm",
+  const env = { npm_config_registry: "https://registry.example.invalid", pnpm_config_verify_deps_before_run: "false", PNPM_HOME: "/tools/pnpm",
     PATH: "/runner/node_modules/.bin:/cache/pnpm/dist/node-gyp-bin:/usr/bin" };
   assert.deepEqual(scrubPackageManagerEnvironment(env), env);
 });
@@ -24,7 +24,7 @@ for (const platform of ["linux", "darwin", "win32"] as const) {
     const ordinary = windows ? "C:\\Other\\node_modules\\.bin;C:\\Tools;;C:\\Corepack" : "/Other/node_modules/.bin:/usr/bin::/Corepack";
     const env = { NPM_LIFECYCLE_EVENT: "dev:all:no-watch", NPM_CONFIG_REGISTRY: "parent-registry",
       NPM_PACKAGE_JSON: `${root}${windows ? "\\" : "/"}package.json`, PNPM_SCRIPT_SRC_DIR: root,
-      npm_execpath: execpath, COREPACK_ROOT: "/corepack", npm_config_user_agent: "pnpm/11.29.0",
+      npm_execpath: execpath, COREPACK_ROOT: "/corepack", npm_config_user_agent: "pnpm/11.29.0", pnpm_config_verify_deps_before_run: "false",
       Path: `${bin}${separator}${gyp}${separator}${ordinary}`, KEEP: "yes" };
     const clean = scrubPackageManagerEnvironment(env, platform);
     assert.deepEqual(clean, { Path: ordinary, KEEP: "yes" });
@@ -45,7 +45,7 @@ test("setup, teardown and provider launches scrub a differently pinned runner en
   const root = await mkdtemp(join(tmpdir(), "wollipog-package-env-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const inherited = { npm_lifecycle_event: "dev:all:no-watch", npm_lifecycle_script: "dev-stack",
-    npm_config_registry: "parent-registry", npm_config_user_agent: "pnpm/11.29.0",
+    npm_config_registry: "parent-registry", npm_config_user_agent: "pnpm/11.29.0", pnpm_config_verify_deps_before_run: "false",
     npm_execpath: join(root, "cache", "bin", "pnpm.mjs"), npm_package_json: join(root, "runner", "package.json"),
     PNPM_SCRIPT_SRC_DIR: join(root, "runner"), COREPACK_ROOT: join(root, "corepack"),
     PATH: [join(root, "runner", "node_modules", ".bin"), join(root, "cache", "dist", "node-gyp-bin"),
@@ -72,6 +72,8 @@ test("setup, teardown and provider launches scrub a differently pinned runner en
   const config = parseWorktreeSetupConfig(JSON.stringify({ version: 1, environment,
     setup: [
       { name: "Check Project Environment", command: [process.execPath, probe], timeoutSeconds: 10 },
+      // The repository's test toolchain includes its pinned pnpm. Exercise actual version
+      // selection as well as the offline environment probe. Provision the pinned toolchain first.
       { name: "Select Project pnpm", command: ["pnpm", "--version"], timeoutSeconds: 30 },
     ] }));
   let pnpmOutput = "";

@@ -31,7 +31,7 @@ export function scrubPackageManagerEnvironment(
   }
   for (const [key, value] of Object.entries(result)) {
     const name = key.toLowerCase();
-    if ((lifecycle && name.startsWith("npm_")) ||
+    if ((lifecycle && (name.startsWith("npm_") || name.startsWith("pnpm_config_"))) ||
         /^(?:corepack_root|pnpm_script_src_dir|npm_execpath|npm_node_execpath|npm_config_user_agent|npm_lifecycle_.+)$/u.test(name)) {
       delete result[key];
     } else if (name === "path" && value !== undefined && injected.size > 0) {
