@@ -49,10 +49,7 @@ try {
     env.NPM_CONFIG_GLOBALCONFIG = join(temporary, "empty-global.npmrc");
     env.XDG_CONFIG_HOME = join(temporary, "config");
     env.CI = "true";
-    // pnpm 11 imports node:sqlite before checking project engines. Node 23.2 needs this
-    // flag to reach that check; it does not change process.version or bypass the policy.
-    const nodeFlags = process.versions.node === "23.2.0" && index === 1 ? ["--experimental-sqlite"] : [];
-    const result = spawnSync(process.execPath, [...nodeFlags, cli, "install", "--offline", "--ignore-scripts", "--lockfile=false"], {
+    const result = spawnSync(process.execPath, [cli, "install", "--offline", "--ignore-scripts", "--lockfile=false"], {
       cwd: workspace, env, encoding: "utf8", timeout: 30_000, maxBuffer: 1024 * 1024,
     });
     const output = `${result.stdout ?? ""}${result.stderr ?? ""}`;

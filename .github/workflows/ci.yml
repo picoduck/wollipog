@@ -202,7 +202,7 @@ jobs:
           node-version: 22.13.0
       - name: Verify Node 22 Engine Boundary
         timeout-minutes: 1
-        run: node scripts/check-node-engines.mjs "$RUNNER_TEMP/engine-pnpm-10/node_modules/pnpm/bin/pnpm.cjs" "$RUNNER_TEMP/engine-pnpm-current/node_modules/pnpm/bin/pnpm.cjs"
+        run: node scripts/check-node-engines.mjs "$RUNNER_TEMP/engine-pnpm-10/node_modules/pnpm/bin/pnpm.cjs" "$RUNNER_TEMP/engine-pnpm-current/node_modules/pnpm/bin/pnpm.mjs"
 
       - name: Setup Excluded Node 23
         id: setup_excluded_node_23
@@ -217,7 +217,7 @@ jobs:
           node-version: 23.2.0
       - name: Verify Excluded Node Engine Boundary
         timeout-minutes: 1
-        run: node scripts/check-node-engines.mjs "$RUNNER_TEMP/engine-pnpm-10/node_modules/pnpm/bin/pnpm.cjs" "$RUNNER_TEMP/engine-pnpm-current/node_modules/pnpm/bin/pnpm.cjs"
+        run: node scripts/check-node-engines.mjs "$RUNNER_TEMP/engine-pnpm-10/node_modules/pnpm/bin/pnpm.cjs" "$RUNNER_TEMP/engine-pnpm-current/node_modules/pnpm/bin/pnpm.mjs"
 
       - name: Setup Minimum Node 23
         id: setup_node_23
@@ -232,7 +232,7 @@ jobs:
           node-version: 23.4.0
       - name: Verify Node 23 Engine Boundary
         timeout-minutes: 1
-        run: node scripts/check-node-engines.mjs "$RUNNER_TEMP/engine-pnpm-10/node_modules/pnpm/bin/pnpm.cjs" "$RUNNER_TEMP/engine-pnpm-current/node_modules/pnpm/bin/pnpm.cjs"
+        run: node scripts/check-node-engines.mjs "$RUNNER_TEMP/engine-pnpm-10/node_modules/pnpm/bin/pnpm.cjs" "$RUNNER_TEMP/engine-pnpm-current/node_modules/pnpm/bin/pnpm.mjs"
 
       - name: Restore Node 24
         id: restore_node_24
@@ -247,7 +247,7 @@ jobs:
           node-version-file: .nvmrc
       - name: Verify Recommended Node Engine Boundary
         timeout-minutes: 1
-        run: node scripts/check-node-engines.mjs "$RUNNER_TEMP/engine-pnpm-10/node_modules/pnpm/bin/pnpm.cjs" "$RUNNER_TEMP/engine-pnpm-current/node_modules/pnpm/bin/pnpm.cjs"
+        run: node scripts/check-node-engines.mjs "$RUNNER_TEMP/engine-pnpm-10/node_modules/pnpm/bin/pnpm.cjs" "$RUNNER_TEMP/engine-pnpm-current/node_modules/pnpm/bin/pnpm.mjs"
 
       # #975: a protocol version this commit adds must be greater than the one it lands on. A pull
       # request's merge commit, a merge-group commit and a rolling main commit each have that commit
