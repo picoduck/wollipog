@@ -2,6 +2,25 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { CANARIES, SKILL_NAMES, reviewSkillsResult } from "./codex-review-skills-probe.mjs";
 import { collectResult, markdown } from "../../../scripts/codex-assumptions.mjs";
+import { mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { spawnSync } from "@wollipog/test-support/bounded-child-process";
+
+test("a symlink invocation cannot silently succeed without running the probe", { skip: process.platform === "win32" }, () => {
+  const dir = mkdtempSync(join(tmpdir(), "review-skills-entry-"));
+  try {
+    const entry = join(dir, "probe.mjs");
+    symlinkSync(fileURLToPath(new URL("./codex-review-skills-probe.mjs", import.meta.url)), entry);
+    const result = spawnSync(process.execPath, ["--import", "tsx", entry], {
+      env: { PATH: process.env.PATH, CODEX_BIN: join(dir, "missing-codex") },
+      encoding: "utf8", timeout: 10000,
+    });
+    assert.equal(result.error, undefined);
+    assert.notEqual(result.status, 0, "a missing CLI must fail even through a symlink");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
 
 function runs(compact = false) {
   const base = { turn: "end_turn", discoveryRequests: 2, skillsListError: null, filesIntact: true, readable: true, noDeveloperCanaries: true };
