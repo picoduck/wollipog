@@ -142,6 +142,13 @@ test("the example config's MCP servers stay documentation and never activate or 
   assert.deepEqual(omitted, []);
 });
 
+test("the enabled-server ceiling applies to a merged inventory unless a narrowing caller lifts it", () => {
+  const runner = Array.from({ length: 33 }, (_, index): AcpMcpServerConfig =>
+    ({ type: "stdio", name: `server-${index}`, command: `/usr/bin/server-${index}` }));
+  assert.throws(() => resolveAcpSessionContext({ runner }), /exceeds 32 enabled servers/);
+  assert.equal(resolveAcpSessionContext({ runner, uncappedServerInventory: true }).mcpServers?.length, 33);
+});
+
 test("a disabled server is skipped before transport support or secrets are checked", () => {
   assert.deepEqual(materializeAcpMcpServers([
     { type: "sse", name: "off-sse", url: "https://mcp.example/sse", disabled: true },

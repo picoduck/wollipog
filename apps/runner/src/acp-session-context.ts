@@ -23,6 +23,9 @@ export interface AcpContextScopes {
   additionalDirectoryGrants?: string[];
   additionalDirectoriesEnabled?: boolean;
   context?: AgentContext;
+  /** Skip the enabled-server ceiling. Only for a caller that narrows the result to a list that
+   * already passed it, such as a relaunch reconciling the servers its session recorded. */
+  uncappedServerInventory?: boolean;
 }
 
 /** Merge precedence is runner < workspace < agent < session, replacing equal names in place. */
@@ -35,7 +38,9 @@ export function resolveAcpSessionContext(scopes: AcpContextScopes): AcpSessionCo
     }
   }
   const mcpServers = [...merged.values()].filter((server) => !server.disabled);
-  if (mcpServers.length > MAX_SERVERS) throw new Error(`ACP MCP configuration exceeds ${MAX_SERVERS} enabled servers`);
+  if (!scopes.uncappedServerInventory && mcpServers.length > MAX_SERVERS) {
+    throw new Error(`ACP MCP configuration exceeds ${MAX_SERVERS} enabled servers`);
+  }
 
   const requested = unique(scopes.session?.additionalDirectories ?? []);
   if (requested.length > MAX_DIRECTORIES) throw new Error(`ACP additional directories exceed ${MAX_DIRECTORIES}`);

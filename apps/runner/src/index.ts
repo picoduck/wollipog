@@ -1255,7 +1255,7 @@ const sessions: SessionManager = new SessionManager(() => {}, log, store, config
   config.dataDir,
   config.maxConcurrentSessions,
   updateAgentAuthStatus,
-  (spec) => {
+  (spec, options) => {
     const workspace = config.workspaces.find((item) => item.id === spec.workspaceId);
     const agent = config.agents.find((item) => item.id === spec.agentId);
     return resolveAcpSessionContext({
@@ -1266,6 +1266,7 @@ const sessions: SessionManager = new SessionManager(() => {}, log, store, config
       additionalDirectoryGrants: workspace?.additionalDirectoryGrants,
       additionalDirectoriesEnabled: config.features.acpAdditionalDirectories,
       context: spec.context,
+      uncappedServerInventory: options?.uncappedServerInventory,
     });
   },
   config.admission,
