@@ -467,7 +467,9 @@ class LaunchProviderHomeScope implements LaunchProviderHome {
   }
 }
 
-export type AcpContextResolver = (spec: SessionLaunchSpec) => SessionLaunchSpec["acpSessionContext"];
+export type AcpContextResolver = (
+  spec: Pick<SessionLaunchSpec, "workspaceId" | "agentId" | "acpSessionContext" | "context">,
+) => SessionLaunchSpec["acpSessionContext"];
 export type ProviderAccountResolver = (spec: SessionLaunchSpec) => {
   id: string;
   label: string;
@@ -10674,6 +10676,30 @@ export class SessionManager {
     return false;
   }
 
+  /** Every provider launch applies the runner's current ACP context, as a start and an explicit
+   * Restart already do. The recorded context was resolved when the session started, so a relaunch
+   * (a prompt after parking or a runner restart, a replacement, a worktree rebind) would otherwise
+   * keep an MCP server the configuration has since disabled or removed, and fail resolving its
+   * secret once the agent advertises that server's transport. Container and cloud targets carry no
+   * host context. A refresh the current policy rejects keeps the recorded context, as before. */
+  private refreshAcpSessionContext(meta: SessionMeta): void {
+    if (meta.driver !== "acp" || !this.resolveAcpContext || meta.agentId === null) return;
+    if (meta.executionTarget?.adapter === "container" || meta.executionTarget?.adapter === "cloud") {
+      meta.acpSessionContext = undefined;
+      return;
+    }
+    try {
+      meta.acpSessionContext = this.resolveAcpContext({
+        workspaceId: meta.workspaceId,
+        agentId: meta.agentId,
+        context: meta.context,
+        acpSessionContext: meta.acpSessionOverrides,
+      });
+    } catch (err) {
+      this.log(`session ${meta.sessionId}: kept its recorded ACP context because the current runner policy rejected a refresh: ${errText(err)}`);
+    }
+  }
+
   private async launch(
     storedMeta: SessionMeta,
     resumeId: string | undefined,
@@ -10686,6 +10712,7 @@ export class SessionManager {
   ): Promise<boolean> {
     // A cache hit can expose the store's own object. Prepare only a launch-local copy.
     const meta = structuredClone(storedMeta);
+    this.refreshAcpSessionContext(meta);
     // Launch preparation's provider-HOME reference (#3238). A launch that reaches its driver
     // reference settles it there; every path that gives up earlier settles it on the way out.
     const preparationHome = this.launchPreparationProviderHome();
