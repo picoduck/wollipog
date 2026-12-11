@@ -57,6 +57,9 @@ function supervisor(options: Partial<AntigravitySetupSupervisorOptions> = {}): {
     resolveExecutable: async () => agy,
     onUpdate: (view) => published.push(view),
     signInLinkTimeoutMs: 5_000,
+    // A re-check after a timeout would otherwise outlive its test and run against the next one's
+    // fixture state. Tests of the re-checks set their own delays.
+    transientRetryDelaysMs: [],
     ...options,
   });
   supervisors.push(setup);
@@ -364,6 +367,142 @@ test("check failures other than sign-in report verification_failed with the fail
     assert.equal(view.models, undefined);
     assertAllValid(published);
   }
+});
+
+/** The agent row the runner publishes for this setup, as `publishAntigravityAgent` builds it. */
+function agentRow(setup: AntigravitySetupSupervisor) {
+  return antigravityAgentDefinition(setup.current(), setup.credentialContext(), { mode: "provider", network: "inherit" },
+    setup.launchableTarget() !== null);
+}
+
+test("a signed-in agy whose first check times out becomes available again on its own, without Check Again", async () => {
+  // #5152: after a Wollipog upgrade the runner's first check timed out. Nothing checked again until
+  // someone pressed Check Again, so the updater's readiness check failed.
+  for (const hang of ["hang-next-version", "hang-next-session"]) {
+    state = mkdtempSync(join(root, "state-"));
+    process.env.FAKE_AGY_STATE = state;
+    writeFileSync(join(state, "signed-in"), "fixture");
+    writeFileSync(join(state, hang), "");
+    const logs: string[] = [];
+    const { setup, published } = supervisor({
+      versionTimeoutMs: 1_000, sessionTimeoutMs: 1_000, transientRetryDelaysMs: [50, 50, 50], log: (line) => logs.push(line),
+    });
+    // The runner's start-up check is the only check anyone asks for.
+    const first = await setup.check("if_managed");
+    assert.equal(first.status, "verification_failed", hang);
+    assert.equal(first.failure, "timed_out", hang);
+    assert.equal(setup.launchableTarget(), null, `${hang}: nothing is launchable after the timeout`);
+    assert.equal(agentRow(setup)?.available, false, `${hang}: the timed-out check is published as unavailable`);
+
+    const recovered = await until(setup, (view) => view.status === "ready");
+    assert.equal(recovered.failure, undefined);
+    assert.ok(setup.launchableTarget(), `${hang}: the re-check verified a launch target`);
+    assert.equal(agentRow(setup)?.available, true, `${hang}: the agent row is available again`);
+    assert.deepEqual(published.filter((view) => view.status !== "checking").map((view) => view.failure ?? view.status),
+      ["timed_out", "ready"], hang);
+    assert.match(logs.join("\n"), new RegExp(`the ${hang === "hang-next-version" ? "version" : "session"} check timed out after \\d+ ms; checking again in 50 ms \\(automatic re-check 1 of 3\\)`));
+    assertAllValid(published);
+    setup.shutdown();
+  }
+});
+
+test("a check that keeps timing out stays visible, and automatic re-checks stop at their bound", async () => {
+  writeFileSync(join(state, "signed-in"), "fixture");
+  mode("session_hang");
+  let accessChecks = 0;
+  const logs: string[] = [];
+  const { setup, published } = supervisor({
+    sessionTimeoutMs: 200, transientRetryDelaysMs: [20, 40],
+    log: (line) => logs.push(line),
+    spawn: ((...args: Parameters<typeof spawnAgent>) => {
+      if (args[0].args.at(-1) === "acp") accessChecks += 1;
+      return spawnAgent(...args);
+    }) as typeof spawnAgent,
+  });
+  await setup.check();
+  const settledTimeouts = () => published.filter((view) => view.status === "verification_failed").length;
+  // The first check and both re-checks.
+  const deadline = Date.now() + 10_000;
+  while (settledTimeouts() < 3) {
+    assert.ok(Date.now() < deadline, `only ${settledTimeouts()} timed-out checks settled`);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  // Well past the last delay, nothing else has started.
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  assert.equal(accessChecks, 3);
+  assert.equal(published.filter((view) => view.status === "checking").length, 3);
+  const view = setup.current();
+  assert.equal(view.status, "verification_failed");
+  assert.equal(view.failure, "timed_out");
+  assert.equal(setup.launchableTarget(), null);
+  assert.equal(agentRow(setup)?.available, false);
+  assert.match(logs.at(-1) ?? "", /stopped checking automatically after 2 re-checks/);
+
+  // Checking again by hand still checks, and its timeout schedules nothing more.
+  await setup.check();
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.equal(accessChecks, 4);
+  assertAllValid(published);
+});
+
+test("a timeout followed by any other outcome ends the series, and a later timeout starts a new one", async () => {
+  writeFileSync(join(state, "signed-in"), "fixture");
+  writeFileSync(join(state, "hang-next-session"), "");
+  const { setup } = supervisor({ sessionTimeoutMs: 1_000, transientRetryDelaysMs: [50] });
+  assert.equal((await setup.check()).failure, "timed_out");
+  await until(setup, (view) => view.status === "ready");
+  // The one allowed re-check was used, but it succeeded: the next timeout is retried again.
+  writeFileSync(join(state, "hang-next-session"), "");
+  assert.equal((await setup.check()).failure, "timed_out");
+  await until(setup, (view) => view.status === "ready");
+});
+
+test("sign-in required and failures that are not timeouts are not checked again automatically", async () => {
+  const cases: Array<{ modes: string[]; status: string; failure?: string; signedIn?: boolean }> = [
+    { modes: [], status: "sign_in_required" },
+    { modes: ["version_fail"], status: "verification_failed", failure: "version_check_failed", signedIn: true },
+    { modes: ["handshake_bad"], status: "verification_failed", failure: "handshake_failed", signedIn: true },
+    { modes: ["session_error"], status: "verification_failed", failure: "session_check_failed", signedIn: true },
+    { modes: ["session_no_models"], status: "verification_failed", failure: "session_check_failed", signedIn: true },
+  ];
+  for (const testCase of cases) {
+    state = mkdtempSync(join(root, "state-"));
+    process.env.FAKE_AGY_STATE = state;
+    if (testCase.signedIn) writeFileSync(join(state, "signed-in"), "fixture");
+    mode(...testCase.modes);
+    let launches = 0;
+    const logs: string[] = [];
+    const { setup, published } = supervisor({
+      transientRetryDelaysMs: [10, 10, 10],
+      log: (line) => logs.push(line),
+      spawn: ((...args: Parameters<typeof spawnAgent>) => { launches += 1; return spawnAgent(...args); }) as typeof spawnAgent,
+    });
+    const view = await setup.check();
+    const label = testCase.modes.join() || "signed out";
+    assert.equal(view.status, testCase.status, label);
+    assert.equal(view.failure, testCase.failure, label);
+    const launchesAfterCheck = launches;
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(launches, launchesAfterCheck, `${label}: no automatic re-check`);
+    assert.equal(published.filter((item) => item.status === "checking").length, 1, label);
+    assert.deepEqual(logs, [], label);
+    setup.shutdown();
+  }
+});
+
+test("shutdown cancels a scheduled re-check", async () => {
+  writeFileSync(join(state, "signed-in"), "fixture");
+  writeFileSync(join(state, "hang-next-session"), "");
+  let launches = 0;
+  const { setup } = supervisor({
+    sessionTimeoutMs: 300, transientRetryDelaysMs: [100],
+    spawn: ((...args: Parameters<typeof spawnAgent>) => { launches += 1; return spawnAgent(...args); }) as typeof spawnAgent,
+  });
+  assert.equal((await setup.check()).failure, "timed_out");
+  const launchesAfterCheck = launches;
+  setup.shutdown();
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.equal(launches, launchesAfterCheck);
 });
 
 test("an existing sign-in is reused, including agents that report session model state", async () => {
