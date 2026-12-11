@@ -554,7 +554,9 @@ test("a timed-out check does not wait for Google's release lookup before its re-
     assertAllValid(published);
   } finally {
     clearTimeout(deadline);
-    // A failure above leaves no lookup pending.
+    // A failure above leaves no lookup pending, and a check it releases late schedules nothing that
+    // could run during the next test.
+    setup.shutdown();
     releaseAll();
   }
 });
