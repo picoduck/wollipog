@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { CANARIES, SKILL_NAMES, reviewSkillsResult } from "./codex-review-skills-result.mjs";
+import { CANARIES, SKILL_NAMES, reviewSkillsResult } from "./codex-review-skills-probe.mjs";
 import { collectResult, markdown } from "../../../scripts/codex-assumptions.mjs";
 
 function runs(compact = false) {
