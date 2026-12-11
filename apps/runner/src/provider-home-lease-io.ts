@@ -125,15 +125,61 @@ export function ensureLeaseIoAvailable(): void {
 }
 
 /** Uses the same verified, packaged POSIX helper, in its separate metadata-only mode.
- * It never invokes the lease protocol or traverses provider HOME contents. */
+ * It never invokes the lease protocol or traverses provider HOME contents. `resolveHelper` is an
+ * in-process test seam, never a CLI, configuration or remote input. */
 export function runProfileRootMetadataHelper(operation: "inspect" | "repair", home: string,
-  component: "manager_root" | "profiles_root", identity?: string): unknown {
+  component: "manager_root" | "profiles_root", identity?: string, resolveHelper = nativeExecutable): unknown {
   if (process.platform !== "linux" && process.platform !== "darwin") throw new Error("Profile root maintenance is unsupported on this platform.");
   const args = ["--profile-root", operation, home, component, ...(identity === undefined ? [] : [identity])];
-  const result = spawnSync(nativeExecutable(), args, { timeout: 10_000, killSignal: "SIGKILL", maxBuffer: 4096, encoding: "utf8", env: {} });
+  const result = spawnSync(resolveHelper(), args, { timeout: 10_000, killSignal: "SIGKILL", maxBuffer: 4096, encoding: "utf8", env: {} });
   // Raw subprocess errors can include paths. Only return a safe diagnostic on this boundary.
   if (result.error || result.status !== 0) throw new Error("Profile root metadata could not be verified; preserve the directories and request operator guidance.");
   try { return JSON.parse(result.stdout); } catch { throw new Error("Profile root metadata response could not be verified."); }
+}
+
+export type ProfileCreationComponent = "os_home" | "manager_root" | "profiles_root" | "profile_home";
+export type ProfileCreationReason = "created" | "already_exists" | "symlink" | "not_directory" | "wrong_owner" |
+  "group_or_other_write" | "unavailable" | "unsupported_layout" | "unsupported_acl" | "unsupported_platform" |
+  "unsupported_helper" | "identity_changed" | "may_have_changed";
+export interface ProfileCreationResult { ok: boolean; component: ProfileCreationComponent; reason: ProfileCreationReason; failureReason?: ProfileCreationReason }
+const CREATION_COMPONENTS = new Set(["os_home", "manager_root", "profiles_root", "profile_home"]);
+const CREATION_REASONS = new Set(["created", "already_exists", "symlink", "not_directory", "wrong_owner", "group_or_other_write",
+  "unavailable", "unsupported_layout", "unsupported_acl", "unsupported_platform", "unsupported_helper", "identity_changed", "may_have_changed"]);
+
+/** Fixed creation mode uses the existing verified resolver. Capability negotiation precedes
+ * any creation request; --probe alone says nothing about this mode. The resolver argument is
+ * an in-process test seam, never a CLI, configuration or remote input. */
+export function runManagedProfileCreationHelper(home: string, profileId: string, resolveHelper = nativeExecutable): ProfileCreationResult {
+  let binary: string;
+  const refusal = (reason: ProfileCreationReason): ProfileCreationResult => ({ ok: false, component: "profile_home", reason });
+  const invoke = (args: string[]) => spawnSync(binary, args, {
+    timeout: 10_000, killSignal: "SIGKILL", maxBuffer: 4096, encoding: "utf8", env: {},
+  });
+  try {
+    binary = resolveHelper();
+    const probe = invoke(["--profile-create", "--capabilities"]);
+    if (probe.error || probe.status !== 0) return refusal("unsupported_helper");
+    const capability: unknown = JSON.parse(probe.stdout);
+    if (!capability || typeof capability !== "object" || !("version" in capability) || capability.version !== 1 ||
+        !("supported" in capability) || typeof capability.supported !== "boolean") return refusal("unsupported_helper");
+    if (!capability.supported) return refusal("unsupported_platform");
+    // Verify the same installed/staged artifact again before the mutation request.
+    if (resolveHelper() !== binary) return refusal("unsupported_helper");
+  } catch { return refusal("unsupported_helper"); }
+  try {
+    const response = invoke(["--profile-create", home, profileId]);
+    if (response.error || response.status !== 0) return refusal("may_have_changed");
+    const value: unknown = JSON.parse(response.stdout);
+    if (!value || typeof value !== "object" || !("ok" in value) || typeof value.ok !== "boolean" ||
+        !("component" in value) || typeof value.component !== "string" || !CREATION_COMPONENTS.has(value.component) ||
+        !("reason" in value) || typeof value.reason !== "string" || !CREATION_REASONS.has(value.reason) ||
+        (value.ok ? value.component !== "profile_home" || value.reason !== "created" : value.reason === "created")) return refusal("may_have_changed");
+    // Discard all unrecognized fields: raw paths, metadata and helper errors cannot escape.
+    if ("failureReason" in value && (value.ok || value.reason !== "may_have_changed" || typeof value.failureReason !== "string" ||
+        !CREATION_REASONS.has(value.failureReason) || value.failureReason === "created" || value.failureReason === "may_have_changed")) return refusal("may_have_changed");
+    return { ok: value.ok, component: value.component as ProfileCreationComponent, reason: value.reason as ProfileCreationReason,
+      ...("failureReason" in value ? { failureReason: value.failureReason as ProfileCreationReason } : {}) };
+  } catch { return refusal("may_have_changed"); }
 }
 
 class Writer {
