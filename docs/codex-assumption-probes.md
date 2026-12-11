@@ -1,5 +1,22 @@
 # Codex Assumption Probes
 
+## Review-Skills Positive Control
+
+Scheduled run 48699326989 (Refs #5146) reported `complete=true`, `excluded=true`,
+`detected=false` for 0.177.0, while 0.155.1 passed. Credential-free local replays of those exact
+npm releases reproduced the difference: both catalog entries retained their description canaries
+in `skills/list`, and both names appeared in model traffic, but 0.177.0's compact available-skills
+list contained names and paths without descriptions. Only 0.155.1 sent the two description
+canaries to the model. Both sent the `AGENTS.md` canary in the ordinary-session control; neither
+sent any fixture canary or name under the review preset.
+
+This is an upstream presentation change exposing an overly specific probe predicate, not evidence
+of broken discovery or reviewer isolation. The positive control now requires both catalog canaries,
+both skill names in model traffic and the instruction canary. Missing any of these still fails;
+`detected=false` is never accepted. Per-canary catalog/model observations now survive into the
+suite's JSON and Markdown reports, along with completion checks. No provider text or scratch paths
+are included. The production launch preset and guard trust range are unchanged.
+
 ## Guard Phase Diagnostics
 
 The guard probe records fixture setup, version lookup, CLI exec/TUI turns, inventory reads and
