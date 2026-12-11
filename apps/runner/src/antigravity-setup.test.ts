@@ -527,21 +527,36 @@ test("a timed-out check does not wait for Google's release lookup before its re-
       return new Promise<Response>((resolve) => pending.push(() => resolve(new Response("", { status: 503 }))));
     },
   });
-  // Check Again reads the release too; it is the same lookup a managed copy makes at start.
-  const first = await setup.check("always");
-  assert.equal(first.failure, "timed_out");
-  const ready = await until(setup, (view) => view.status === "ready");
-  assert.equal(lookups, 1, "the re-check makes no lookup of its own");
-  assert.equal(pending.length, 1, "the lookup is still pending");
-  assert.ok(setup.launchableTarget());
+  const releaseAll = () => { for (const release of pending.splice(0)) release(); };
+  let deadline: ReturnType<typeof setTimeout> | undefined;
+  try {
+    // Check Again reads the release too; it is the same lookup a managed copy makes at start. The
+    // check must settle without the lookup, so it gets a deadline of its own rather than hanging
+    // until the test runner gives up.
+    const first = await Promise.race([
+      setup.check("always"),
+      new Promise<never>((_, reject) => {
+        deadline = setTimeout(() => reject(new Error("the timed-out check waited for the release lookup")), 5_000);
+      }),
+    ]);
+    assert.equal(first.failure, "timed_out");
+    const ready = await until(setup, (view) => view.status === "ready", 5_000);
+    assert.equal(lookups, 1, "the re-check makes no lookup of its own");
+    assert.equal(pending.length, 1, "the lookup is still pending");
+    assert.equal(ready.managedInstall?.latest, undefined);
+    assert.ok(setup.launchableTarget());
 
-  // The lookup still lands and is published.
-  const before = published.length;
-  for (const release of pending) release();
-  await until(setup, () => published.length > before);
-  assert.equal(ready.managedInstall?.latest, undefined);
-  assert.equal(setup.current().status, "ready");
-  assertAllValid(published);
+    // The lookup still lands and is published.
+    const before = published.length;
+    releaseAll();
+    await until(setup, () => published.length > before, 5_000);
+    assert.equal(setup.current().status, "ready");
+    assertAllValid(published);
+  } finally {
+    clearTimeout(deadline);
+    // A failure above leaves no lookup pending.
+    releaseAll();
+  }
 });
 
 test("shutdown cancels a scheduled re-check", async () => {
