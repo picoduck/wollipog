@@ -490,6 +490,60 @@ test("sign-in required and failures that are not timeouts are not checked again 
   }
 });
 
+test("a re-check that comes due during a sign-in waits for it, and runs once a cancelled sign-in ends", async () => {
+  writeFileSync(join(state, "signed-in"), "fixture");
+  writeFileSync(join(state, "hang-next-session"), "");
+  const { setup, published } = supervisor({ sessionTimeoutMs: 300, transientRetryDelaysMs: [50] });
+  assert.equal((await setup.check()).failure, "timed_out");
+  // A person starts a sign-in before the re-check is due and leaves it open past that point.
+  const operationId = setup.startSignIn().signIn!.operationId;
+  await until(setup, (view) => view.signIn?.status === "awaiting_code");
+  const checksBefore = published.filter((view) => view.status === "checking").length;
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.equal(published.filter((view) => view.status === "checking").length, checksBefore, "no check overlaps the sign-in");
+  assert.equal(setup.current().failure, "timed_out");
+
+  // Cancelling runs no check of its own; the deferred re-check confirms the existing sign-in.
+  setup.cancelSignIn(operationId);
+  const ready = await until(setup, (view) => view.status === "ready");
+  assert.equal(ready.signIn?.status, "cancelled");
+  assert.ok(setup.launchableTarget());
+  assertAllValid(published);
+});
+
+test("a timed-out check does not wait for Google's release lookup before its re-check", async () => {
+  // A managed copy reads Google's latest release at start; the installer and manifest requests have
+  // a 30-second deadline each, which used to hold the timed-out result, and so its re-check, back
+  // past an upgrade's 90-second readiness window.
+  writeFileSync(join(state, "signed-in"), "fixture");
+  writeFileSync(join(state, "hang-next-session"), "");
+  const pending: Array<() => void> = [];
+  let lookups = 0;
+  const { setup, published } = supervisor({
+    arch: "x64", musl: () => false, installerTimeoutMs: 60_000,
+    sessionTimeoutMs: 300, transientRetryDelaysMs: [50],
+    fetch: () => {
+      lookups += 1;
+      return new Promise<Response>((resolve) => pending.push(() => resolve(new Response("", { status: 503 }))));
+    },
+  });
+  // Check Again reads the release too; it is the same lookup a managed copy makes at start.
+  const first = await setup.check("always");
+  assert.equal(first.failure, "timed_out");
+  const ready = await until(setup, (view) => view.status === "ready");
+  assert.equal(lookups, 1, "the re-check makes no lookup of its own");
+  assert.equal(pending.length, 1, "the lookup is still pending");
+  assert.ok(setup.launchableTarget());
+
+  // The lookup still lands and is published.
+  const before = published.length;
+  for (const release of pending) release();
+  await until(setup, () => published.length > before);
+  assert.equal(ready.managedInstall?.latest, undefined);
+  assert.equal(setup.current().status, "ready");
+  assertAllValid(published);
+});
+
 test("shutdown cancels a scheduled re-check", async () => {
   writeFileSync(join(state, "signed-in"), "fixture");
   writeFileSync(join(state, "hang-next-session"), "");

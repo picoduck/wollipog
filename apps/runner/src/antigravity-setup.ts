@@ -576,6 +576,10 @@ export class AntigravitySetupSupervisor {
    * checks have scheduled one. Any other outcome resets the count. */
   private transientRetry: ReturnType<typeof setTimeout> | null = null;
   private transientRetries = 0;
+  /** A re-check came due while a sign-in or install ran; it runs once that operation ends. */
+  private transientRetryDeferred = false;
+  /** Orders Google release lookups: only the newest one records `managed.latest`. */
+  private latestToken = 0;
   /** When the running check started, and which step of it timed out: for the runner log only. */
   private checkStartedAt = 0;
   private timedOutStep: "version" | "handshake" | "session" | undefined;
@@ -960,20 +964,29 @@ export class AntigravitySetupSupervisor {
     return (await resolveNativeCandidates("agy")).map((candidate) => candidate.path);
   }
 
-  private async refreshLatest(mode: AntigravityLatestRefresh, hasManaged: boolean): Promise<void> {
+  /** Read Google's latest release when `mode` asks for it. Resolves to whether it recorded a
+   * result, which a timed-out check publishes on its own (see `runCheck`). */
+  private async refreshLatest(mode: AntigravityLatestRefresh, hasManaged: boolean): Promise<boolean> {
     const platformKey = this.releasePlatform();
-    if (!platformKey || mode === "never" || (mode === "if_managed" && !hasManaged)) return;
+    if (!platformKey || mode === "never" || (mode === "if_managed" && !hasManaged)) return false;
+    // A timed-out check does not wait for this lookup, so an older one can still be running when a
+    // newer one starts (or an install records what it activated): only the newest applies.
+    const token = ++this.latestToken;
+    let latest: ManagedState["latest"];
     try {
       const release = await resolveAntigravityRelease(platformKey, {
         fetch: this.options.fetch ?? defaultFetch,
         timeoutMs: this.options.installerTimeoutMs ?? INSTALLER_TIMEOUT_MS,
         ...(this.installAbort ? { signal: this.installAbort.signal } : {}),
       });
-      this.managed.latest = { version: release.version, checkedAt: this.now() };
+      latest = { version: release.version, checkedAt: this.now() };
     } catch {
       // Without a readable release there is nothing newer to offer.
-      this.managed.latest = undefined;
+      latest = undefined;
     }
+    if (token !== this.latestToken) return false;
+    this.managed.latest = latest;
+    return true;
   }
 
   /** `managedOnly` checks the managed copy alone, without falling back to the PATH copy: an
@@ -994,6 +1007,20 @@ export class AntigravitySetupSupervisor {
     if (this.releasePlatform() && !this.installing) this.recoverPendingActivation();
     const managed = this.releasePlatform() ? this.readManaged() : null;
     const latestRead = this.refreshLatest(latest, !!managed);
+    // A check normally publishes its outcome with Google's latest release. A timed-out check
+    // settles at once instead, so its automatic re-check is not held back by a lookup that can take
+    // up to a minute (#5152); the lookup publishes on its own when it lands, unless a check is
+    // running then (this one has not settled yet, or a later one has started), whose settlement
+    // publishes it.
+    const awaitLatest = async (timedOut: boolean): Promise<void> => {
+      if (!timedOut) {
+        await latestRead;
+        return;
+      }
+      void latestRead.then((recorded) => {
+        if (recorded && !this.stopped && this.view.status !== "checking") this.publish();
+      });
+    };
     const pathCopy = (await this.resolvePathCandidates().catch(() => [] as string[]))
       .find((candidate) => !this.insideManagedStore(candidate)) ?? null;
     this.managed.pathExecutable = pathCopy ?? undefined;
@@ -1021,8 +1048,8 @@ export class AntigravitySetupSupervisor {
         executable = { path, ...(versioned.version ? { version: versioned.version } : {}), source: "managed" };
         targetIdentity = beforeIdentity;
       } else if (!pathCopy || options.managedOnly) {
-        await latestRead;
         if (!versioned.ok && versioned.failure === "timed_out") this.timedOutStep = "version";
+        await awaitLatest(this.timedOutStep === "version");
         return this.settleCheck({ ...base, status: "verification_failed", failure: versioned.ok ? "version_check_failed" : versioned.failure,
           executable: { path, source: "managed" }, checkedAt: this.now() });
       } else {
@@ -1039,8 +1066,8 @@ export class AntigravitySetupSupervisor {
       const versioned = await version(pathCopy, false);
       const afterIdentity = beforeIdentity ? executableTargetIdentity(pathCopy) : null;
       if (!versioned.ok || (beforeIdentity && afterIdentity !== beforeIdentity)) {
-        await latestRead;
         if (!versioned.ok && versioned.failure === "timed_out") this.timedOutStep = "version";
+        await awaitLatest(this.timedOutStep === "version");
         return this.settleCheck({ ...base, status: "verification_failed", failure: versioned.ok ? "version_check_failed" : versioned.failure,
           executable: { path: pathCopy, source: "path" }, checkedAt: this.now() });
       }
@@ -1048,7 +1075,7 @@ export class AntigravitySetupSupervisor {
       targetIdentity = beforeIdentity;
     }
     const access = await this.checkAccess(executable.path, executable.source === "managed");
-    await latestRead;
+    await awaitLatest(access.status === "verification_failed" && access.failure === "timed_out");
     if (access.status === "ready") {
       const isManaged = executable.source === "managed";
       const launchCommand = isManaged ? managedGeneration ?? executable.path : executable.path;
@@ -1182,6 +1209,7 @@ export class AntigravitySetupSupervisor {
           "The runner couldn't commit the new release.");
       }
       this.readManaged();
+      this.latestToken += 1;
       this.managed.latest = { version: release.version, checkedAt: this.now() };
       // Provenance for the runner's log and the generation's release.json: what was verified.
       this.options.log?.(`Google Antigravity ${operation.kind}: activated managed v${release.version} ` +
@@ -1211,6 +1239,8 @@ export class AntigravitySetupSupervisor {
     this.launches.discard();
     this.installing = null;
     this.installAbort = null;
+    // After the install publishes its outcome.
+    queueMicrotask(() => this.runDeferredTransientRetry());
   }
 
   private updateOperation(operationId: string, patch: Partial<AntigravityInstallOperationView>): void {
@@ -1297,16 +1327,35 @@ export class AntigravitySetupSupervisor {
     const timer = setTimeout(() => {
       if (this.transientRetry !== timer) return;
       this.transientRetry = null;
-      // While a sign-in or install runs, `check` leaves the setup to it, as it does for Check Again.
+      // `check` leaves the setup to a running sign-in or install. One that ends without a check of
+      // its own (a cancelled sign-in, say) would then leave the timeout unchecked, so the re-check
+      // waits for it instead.
+      if (this.busyWithOperation()) {
+        this.transientRetryDeferred = true;
+        return;
+      }
       void this.check().catch(() => {});
     }, delay);
     timer.unref?.();
     this.transientRetry = timer;
   }
 
+  private busyWithOperation(): boolean {
+    return !!this.installing || !!(this.signIn && !this.signIn.ended);
+  }
+
+  /** A sign-in or install ended: run the re-check that came due meanwhile, unless a check has
+   * already started (and so decides) or something else is still running. */
+  private runDeferredTransientRetry(): void {
+    if (!this.transientRetryDeferred || this.stopped || this.checking || this.busyWithOperation()) return;
+    this.transientRetryDeferred = false;
+    void this.check().catch(() => {});
+  }
+
   private cancelTransientRetry(): void {
     if (this.transientRetry) clearTimeout(this.transientRetry);
     this.transientRetry = null;
+    this.transientRetryDeferred = false;
   }
 
   private capture(active: ActiveSignIn, stream: "stdout" | "stderr", chunk: Buffer): void {
@@ -1351,6 +1400,7 @@ export class AntigravitySetupSupervisor {
     this.updateSignIn(active, { operationId: active.view.operationId, status, startedAt: active.view.startedAt,
       ...(failure ? { failure } : {}) });
     void this.kill(active.child).catch(() => false);
+    queueMicrotask(() => this.runDeferredTransientRetry());
   }
 
   private clearTimers(active: ActiveSignIn): void {
