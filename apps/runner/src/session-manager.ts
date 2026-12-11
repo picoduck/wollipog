@@ -10676,28 +10676,37 @@ export class SessionManager {
     return false;
   }
 
-  /** Every provider launch applies the runner's current ACP context, as a start and an explicit
-   * Restart already do. The recorded context was resolved when the session started, so a relaunch
-   * (a prompt after parking or a runner restart, a replacement, a worktree rebind) would otherwise
-   * keep an MCP server the configuration has since disabled or removed, and fail resolving its
-   * secret once the agent advertises that server's transport. Container and cloud targets carry no
-   * host context. A refresh the current policy rejects keeps the recorded context, as before. */
-  private refreshAcpSessionContext(meta: SessionMeta): void {
-    if (meta.driver !== "acp" || !this.resolveAcpContext || meta.agentId === null) return;
-    if (meta.executionTarget?.adapter === "container" || meta.executionTarget?.adapter === "cloud") {
-      meta.acpSessionContext = undefined;
-      return;
-    }
+  /** The recorded ACP context was resolved when the session started. A relaunch (a prompt after
+   * parking or a runner restart, a replacement, a worktree rebind) would otherwise keep an MCP
+   * server the configuration has since disabled or removed, and fail resolving its secret once the
+   * agent advertises that server's transport. This only drops recorded servers the current MCP
+   * scopes and the session's own overrides no longer enable; it never adds one (an adopted
+   * conversation, which recorded none, gains none) and leaves additional directories as recorded,
+   * so directory policy cannot make it fail. Should even the MCP-only resolution be rejected, the
+   * recorded context is kept, as before. */
+  private dropAcpServersNoLongerEnabled(meta: SessionMeta): void {
+    const recorded = meta.acpSessionContext?.mcpServers;
+    if (!recorded?.length || meta.driver !== "acp" || !this.resolveAcpContext || meta.agentId === null) return;
+    const overrides = meta.acpSessionOverrides?.mcpServers;
+    let enabled: Set<string>;
     try {
-      meta.acpSessionContext = this.resolveAcpContext({
+      const current = this.resolveAcpContext({
         workspaceId: meta.workspaceId,
         agentId: meta.agentId,
         context: meta.context,
-        acpSessionContext: meta.acpSessionOverrides,
+        acpSessionContext: overrides ? { mcpServers: overrides } : undefined,
       });
+      enabled = new Set((current?.mcpServers ?? []).map(({ name }) => name));
     } catch (err) {
-      this.log(`session ${meta.sessionId}: kept its recorded ACP context because the current runner policy rejected a refresh: ${errText(err)}`);
+      this.log(`session ${meta.sessionId}: kept its recorded MCP servers because the current runner policy rejected them: ${errText(err)}`);
+      return;
     }
+    const kept = recorded.filter(({ name }) => enabled.has(name));
+    if (kept.length === recorded.length) return;
+    this.log(`session ${meta.sessionId}: not passing MCP servers the configuration no longer enables: ${
+      recorded.filter(({ name }) => !enabled.has(name)).map(({ name }) => name).join(", ")}`);
+    const { mcpServers: _recorded, ...rest } = meta.acpSessionContext!;
+    meta.acpSessionContext = kept.length ? { ...rest, mcpServers: kept } : rest;
   }
 
   private async launch(
@@ -10712,7 +10721,7 @@ export class SessionManager {
   ): Promise<boolean> {
     // A cache hit can expose the store's own object. Prepare only a launch-local copy.
     const meta = structuredClone(storedMeta);
-    this.refreshAcpSessionContext(meta);
+    this.dropAcpServersNoLongerEnabled(meta);
     // Launch preparation's provider-HOME reference (#3238). A launch that reaches its driver
     // reference settles it there; every path that gives up earlier settles it on the way out.
     const preparationHome = this.launchPreparationProviderHome();

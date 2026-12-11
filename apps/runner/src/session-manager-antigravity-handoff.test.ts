@@ -335,17 +335,22 @@ const RECORDED_PLACEHOLDER: AcpMcpServerConfig = {
   headers: { Authorization: { fromEnv: "COMPANY_MCP_AUTH" } },
 };
 const SESSION_OVERRIDE: AcpMcpServerConfig = { type: "stdio", name: "session-tools", command: "/usr/bin/session-mcp" };
+const exampleMcpServers = () => (JSON.parse(readFileSync(new URL("../../../runner.config.example.json", import.meta.url), "utf8")) as {
+  mcpServers: AcpMcpServerConfig[];
+}).mcpServers;
+/** The runner's own resolver (index.ts): runner scope, session overrides, and directory policy,
+ * here with no directory granted. */
+const runnerResolver = (runner: AcpMcpServerConfig[], calls: unknown[] = []): AcpContextResolver => (spec) => {
+  calls.push(spec);
+  return resolveAcpSessionContext({
+    runner, session: spec.acpSessionContext, additionalDirectoryGrants: [], additionalDirectoriesEnabled: true, context: spec.context,
+  });
+};
 
 test("a relaunch applies the current example config, so a recorded placeholder MCP server is not passed again", async () => {
-  const example = JSON.parse(readFileSync(new URL("../../../runner.config.example.json", import.meta.url), "utf8")) as {
-    mcpServers: AcpMcpServerConfig[];
-  };
   const resolved: unknown[] = [];
   const f = await launchWith("here", "antigravity", { acpContext: {
-    resolve: (spec) => {
-      resolved.push(spec);
-      return resolveAcpSessionContext({ runner: example.mcpServers, session: spec.acpSessionContext, context: spec.context });
-    },
+    resolve: runnerResolver(exampleMcpServers(), resolved),
     recorded: { mcpServers: [RECORDED_PLACEHOLDER, SESSION_OVERRIDE] },
     overrides: { mcpServers: [SESSION_OVERRIDE] },
   } });
@@ -361,9 +366,34 @@ test("a relaunch applies the current example config, so a recorded placeholder M
   } finally { f.cleanup(); }
 });
 
-test("a relaunch whose context the current policy rejects keeps the recorded context", async () => {
+test("a revoked directory grant cannot keep a disabled placeholder; recorded directories stay as they were", async () => {
   const f = await launchWith("here", "antigravity", { acpContext: {
-    resolve: () => { throw new Error("ACP additional directory is not granted for this workspace: /gone"); },
+    resolve: runnerResolver(exampleMcpServers()),
+    recorded: { mcpServers: [RECORDED_PLACEHOLDER, SESSION_OVERRIDE], additionalDirectories: ["/srv/revoked"] },
+    overrides: { mcpServers: [SESSION_OVERRIDE], additionalDirectories: ["/srv/revoked"] },
+  } });
+  try {
+    assert.equal(f.ok, true);
+    assert.deepEqual(f.options?.acpSessionContext, { additionalDirectories: ["/srv/revoked"], mcpServers: [SESSION_OVERRIDE] });
+  } finally { f.cleanup(); }
+});
+
+test("a conversation that recorded no MCP servers, such as an adopted one, gains none from runner defaults", async () => {
+  const calls: unknown[] = [];
+  const f = await launchWith("here", "antigravity", { acpContext: {
+    resolve: runnerResolver([{ type: "stdio", name: "runner-tool", command: "/usr/bin/runner-mcp", env: { TOKEN: { fromEnv: "UNSET_TOKEN" } } }], calls),
+    recorded: undefined,
+  } });
+  try {
+    assert.equal(f.ok, true);
+    assert.equal(f.options?.acpSessionContext, undefined);
+    assert.deepEqual(calls, []);
+  } finally { f.cleanup(); }
+});
+
+test("a relaunch whose MCP servers the current policy rejects keeps the recorded context", async () => {
+  const f = await launchWith("here", "antigravity", { acpContext: {
+    resolve: () => { throw new Error("ACP MCP server 'session-tools' contains unsupported fields"); },
     recorded: { mcpServers: [SESSION_OVERRIDE] },
     overrides: { mcpServers: [SESSION_OVERRIDE] },
   } });
