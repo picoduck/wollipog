@@ -2021,6 +2021,12 @@ Run `node --import tsx apps/runner/scripts/codex-review-skills-probe.mjs` with `
 the CLI. This credential-free probe reuses the original #3368 canaries and loopback Responses
 provider through the real app-server driver, checking its catalog and two model turns against a
 positive control. It fails on missing requests, timeouts, launch errors or a broken control.
+The control requires the `AGENTS.md` canary in model traffic, both fixture skill names in
+model traffic, and both skill-description canaries in `skills/list`. Description text need not
+appear in model traffic: Codex 0.177.0 sends a compact catalog of names and paths. Exclusion
+still rejects every canary and fixture skill name from the reviewer catalog and model traffic.
+The assumption report retains per-canary catalog/model booleans, fixture skill names and
+completion checks, excluding raw requests, paths and provider diagnostics.
 `--verify-sandbox-read` additionally scripts a real read of both skill files under the review
 sandbox and requires their contents in tool output. It requires working user namespaces on Linux;
 a sandbox failure is a failed probe. CI runs this mode in the Codex Sandbox version matrix.

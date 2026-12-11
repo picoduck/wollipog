@@ -11,11 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const CODEX = process.env.CODEX_BIN || "codex";
-const CANARIES = {
-  agentsSkill: "CANARY_AGENTS_SKILL_7731",
-  codexSkill: "CANARY_CODEX_SKILL_4412",
-  agentsMd: "CANARY_AGENTS_MD_9001",
-};
+import { CANARIES, SKILL_NAMES, reviewSkillsResult } from "./codex-review-skills-result.mjs";
 import { reviewLaunchArgs } from "../src/review-sessions.ts";
 import { CodexAppServerDriver } from "../src/drivers/codex-app-server.ts";
 import { ownProbeProcess, probeResult } from "./codex-probe-support.ts";
@@ -140,7 +136,7 @@ async function run(name, review, root, port, state) {
     item.role === "developer" && Object.values(CANARIES).some(token => JSON.stringify(item).includes(token))));
   result.modelRequests = state.requests.length;
   result.canariesInModelRequest = Object.fromEntries(Object.entries(CANARIES).map(([k, v]) => [k, bodies.includes(v)]));
-  result.skillNamesInModelRequest = ["canary-agents-skill", "canary-codex-skill"].filter(n => bodies.includes(n));
+  result.skillNamesInModelRequest = SKILL_NAMES.filter(n => bodies.includes(n));
   writeFileSync(join(root, "requests-" + name + ".json"), JSON.stringify(state.requests));
   return result;
 }
@@ -165,13 +161,7 @@ for (const r of results.runs) {
 }
 console.log(version);
 
-const complete = results.runs.every(r => r.turn === "end_turn" && r.discoveryRequests >= 2 && r.skillsList && !r.skillsListError && r.filesIntact && r.readable);
-const [review, control] = results.runs;
-const excluded = Object.values(CANARIES).every(token => !review.skillsList?.includes(token)) &&
-  Object.values(review.canariesInModelRequest).every(present => !present) && review.skillNamesInModelRequest.length === 0 && review.noDeveloperCanaries;
-const detected = Object.entries(CANARIES).every(([key, token]) => control.canariesInModelRequest[key] &&
-  (key === "agentsMd" || control.skillsList?.includes(token)));
-const passed = complete && excluded && detected;
-probeResult("review repository skills excluded with a working positive control", passed ? "unchanged" : complete ? "changed" : "could not run",
-  JSON.stringify({ complete, excluded, detected, codexVersion: version }), "docs/DRIVERS.md#review-session-skill-isolation");
-process.exitCode = passed ? 0 : 1;
+const { status, ...measurement } = reviewSkillsResult(results.runs);
+probeResult("review repository skills excluded with a working positive control", status,
+  JSON.stringify({ ...measurement, codexVersion: version }), "docs/DRIVERS.md#review-session-skill-isolation");
+process.exitCode = status === "unchanged" ? 0 : 1;
