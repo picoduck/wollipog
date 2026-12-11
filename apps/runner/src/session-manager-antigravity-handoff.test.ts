@@ -6,16 +6,19 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { execFileSync } from "@wollipog/test-support/bounded-child-process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DriverCallbacks, DriverOptions } from "./drivers/driver.js";
-import { SessionManager } from "./session-manager.js";
+import type { AcpMcpServerConfig } from "@wollipog/protocol";
+import { resolveAcpSessionContext } from "./acp-session-context.js";
+import { SessionManager, type AcpContextResolver } from "./session-manager.js";
 import { SessionStore, type SessionMeta } from "./session-store.js";
 
 async function launchWith(conversationCwd: "elsewhere" | "here" | "unknown", profile: "antigravity" | "none" = "antigravity",
   behavior: { failFresh?: boolean; captureDuringNewSession?: boolean; failMarkerClear?: "always" | "once";
-    campaignConfig?: SessionMeta["config"]; fullControlChild?: boolean } = {}) {
+    campaignConfig?: SessionMeta["config"]; fullControlChild?: boolean;
+    acpContext?: { resolve: AcpContextResolver; recorded: SessionMeta["acpSessionContext"]; overrides?: SessionMeta["acpSessionOverrides"] } } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "wollipog-antigravity-handoff-")));
   const repoPath = join(root, "repo");
   execFileSync("git", ["init", "-q", repoPath]);
@@ -44,6 +47,12 @@ async function launchWith(conversationCwd: "elsewhere" | "here" | "unknown", pro
       antigravityFullControlChild: true, worktreePath, worktreeBranch: "agent/s1", providerConversationCwd: worktreePath,
       worktrees: [{ id: "generated", path: worktreePath, branch: "agent/s1", source: "created", baseCommit }],
       acpSessionContext: { mcpServers: [{ type: "stdio", name: "wollipog", command: "configured-wollipog" }] },
+    } satisfies Partial<SessionMeta>);
+  }
+  if (behavior.acpContext) {
+    Object.assign(meta, {
+      acpSessionContext: behavior.acpContext.recorded,
+      acpSessionOverrides: behavior.acpContext.overrides,
     } satisfies Partial<SessionMeta>);
   }
   store.create(meta);
@@ -102,7 +111,7 @@ async function launchWith(conversationCwd: "elsewhere" | "here" | "unknown", pro
   };
   const manager = new SessionManager(
     () => {}, () => {}, store, "runner", undefined, factory as never, join(root, "state"), 2,
-    undefined, undefined, { agentLimits: {}, agentWeights: {} },
+    undefined, behavior.acpContext?.resolve, { agentLimits: {}, agentWeights: {} },
     { mode: "provider", network: "inherit" }, async () => undefined,
     async () => {}, async () => {}, async () => {}, undefined, [],
     () => profile === "antigravity" ? { acpCompatibility: { profile: "antigravity" as const, resumable: true },
@@ -316,5 +325,114 @@ test("a Full Control Antigravity child registers its Agent Control server under 
     // The configured server keeps its name, so the delegated exemption never matches its calls.
     assert.deepEqual(servers[0], { type: "stdio", name: "wollipog", command: "configured-wollipog" });
     assert.deepEqual(servers[1], { type: "stdio", name: own, command: "runner", args: ["--agent-control-mcp"] });
+  } finally { f.cleanup(); }
+});
+
+/** A session started from the example config before its placeholder was disabled recorded the
+ * enabled entry; agy then skipped it, but an agy that advertises HTTP MCP would resolve its secret. */
+const RECORDED_PLACEHOLDER: AcpMcpServerConfig = {
+  type: "http", name: "company-docs", url: "https://mcp.example.com/rpc",
+  headers: { Authorization: { fromEnv: "COMPANY_MCP_AUTH" } },
+};
+const SESSION_OVERRIDE: AcpMcpServerConfig = { type: "stdio", name: "session-tools", command: "/usr/bin/session-mcp" };
+const exampleMcpServers = () => (JSON.parse(readFileSync(new URL("../../../runner.config.example.json", import.meta.url), "utf8")) as {
+  mcpServers: AcpMcpServerConfig[];
+}).mcpServers;
+/** The runner's own resolver (index.ts): runner scope, session overrides, and directory policy,
+ * here with no directory granted. */
+const runnerResolver = (runner: AcpMcpServerConfig[], calls: unknown[] = [], workspace: AcpMcpServerConfig[] = []): AcpContextResolver =>
+  (spec, options) => {
+    calls.push(spec);
+    return resolveAcpSessionContext({
+      runner, workspace, session: spec.acpSessionContext, additionalDirectoryGrants: [], additionalDirectoriesEnabled: true,
+      context: spec.context, uncappedServerInventory: options?.uncappedServerInventory,
+    });
+  };
+
+test("a relaunch applies the current example config, so a recorded placeholder MCP server is not passed again", async () => {
+  const resolved: unknown[] = [];
+  const f = await launchWith("here", "antigravity", { acpContext: {
+    resolve: runnerResolver(exampleMcpServers(), resolved),
+    recorded: { mcpServers: [RECORDED_PLACEHOLDER, SESSION_OVERRIDE] },
+    overrides: { mcpServers: [SESSION_OVERRIDE] },
+  } });
+  try {
+    assert.equal(f.ok, true);
+    assert.equal(f.options?.resumeId, "conv-a");
+    assert.deepEqual(f.options?.acpSessionContext, { mcpServers: [SESSION_OVERRIDE] },
+      "the session's own override stays; the placeholder the config now disables is dropped");
+    assert.deepEqual(resolved, [{ workspaceId: "repo", agentId: "google-antigravity", context: { kind: "native" },
+      acpSessionContext: { mcpServers: [SESSION_OVERRIDE] } }]);
+    const again = await f.relaunch();
+    assert.deepEqual(again.acpSessionContext, { mcpServers: [SESSION_OVERRIDE] });
+  } finally { f.cleanup(); }
+});
+
+test("a revoked directory grant cannot keep a disabled placeholder; recorded directories stay as they were", async () => {
+  const f = await launchWith("here", "antigravity", { acpContext: {
+    resolve: runnerResolver(exampleMcpServers()),
+    recorded: { mcpServers: [RECORDED_PLACEHOLDER, SESSION_OVERRIDE], additionalDirectories: ["/srv/revoked"] },
+    overrides: { mcpServers: [SESSION_OVERRIDE], additionalDirectories: ["/srv/revoked"] },
+  } });
+  try {
+    assert.equal(f.ok, true);
+    assert.deepEqual(f.options?.acpSessionContext, { additionalDirectories: ["/srv/revoked"], mcpServers: [SESSION_OVERRIDE] });
+  } finally { f.cleanup(); }
+});
+
+test("a conversation that recorded no MCP servers, such as an adopted one, gains none from runner defaults", async () => {
+  const calls: unknown[] = [];
+  const f = await launchWith("here", "antigravity", { acpContext: {
+    resolve: runnerResolver([{ type: "stdio", name: "runner-tool", command: "/usr/bin/runner-mcp", env: { TOKEN: { fromEnv: "UNSET_TOKEN" } } }], calls),
+    recorded: undefined,
+  } });
+  try {
+    assert.equal(f.ok, true);
+    assert.equal(f.options?.acpSessionContext, undefined);
+    assert.deepEqual(calls, []);
+  } finally { f.cleanup(); }
+});
+
+test("a relaunch whose MCP servers the current policy rejects keeps the recorded context", async () => {
+  const f = await launchWith("here", "antigravity", { acpContext: {
+    resolve: () => { throw new Error("ACP MCP server 'session-tools' contains unsupported fields"); },
+    recorded: { mcpServers: [SESSION_OVERRIDE] },
+    overrides: { mcpServers: [SESSION_OVERRIDE] },
+  } });
+  try {
+    assert.equal(f.ok, true);
+    assert.deepEqual(f.options?.acpSessionContext, { mcpServers: [SESSION_OVERRIDE] });
+  } finally { f.cleanup(); }
+});
+
+test("a merged inventory above the enabled-server ceiling still drops the disabled placeholder", async () => {
+  // Each scope passes config validation alone; together they hold 33 enabled servers.
+  const many = Array.from({ length: 32 }, (_, index): AcpMcpServerConfig =>
+    ({ type: "stdio", name: `runner-${index}`, command: `/usr/bin/runner-${index}` }));
+  const f = await launchWith("here", "antigravity", { acpContext: {
+    resolve: runnerResolver([...exampleMcpServers(), ...many], [],
+      [{ type: "stdio", name: "workspace-tool", command: "/usr/bin/workspace-tool" }]),
+    recorded: { mcpServers: [RECORDED_PLACEHOLDER, SESSION_OVERRIDE] },
+    overrides: { mcpServers: [SESSION_OVERRIDE] },
+  } });
+  try {
+    assert.equal(f.ok, true);
+    assert.deepEqual(f.options?.acpSessionContext, { mcpServers: [SESSION_OVERRIDE] });
+  } finally { f.cleanup(); }
+});
+
+test("a recorded server name now defined by another scope takes its current definition", async () => {
+  const workspaceDocs: AcpMcpServerConfig = {
+    type: "http", name: "company-docs", url: "https://docs.internal.example/mcp",
+    headers: { Authorization: { fromEnv: "WORKSPACE_DOCS_AUTH" } },
+  };
+  const f = await launchWith("here", "antigravity", { acpContext: {
+    resolve: runnerResolver(exampleMcpServers(), [], [workspaceDocs]),
+    recorded: { mcpServers: [RECORDED_PLACEHOLDER] },
+  } });
+  try {
+    assert.equal(f.ok, true);
+    assert.deepEqual(f.options?.acpSessionContext, { mcpServers: [workspaceDocs] });
+    assert.doesNotMatch(JSON.stringify(f.options?.acpSessionContext), /COMPANY_MCP_AUTH/u);
   } finally { f.cleanup(); }
 });

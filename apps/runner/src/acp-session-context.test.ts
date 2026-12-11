@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
+import type { AcpMcpServerConfig } from "@wollipog/protocol";
 import type { AcpNegotiation } from "./acp-contract.js";
 import { materializeAcpMcpServers, resolveAcpSessionContext } from "./acp-session-context.js";
 
@@ -104,4 +106,57 @@ test("unsupported remote transports fail closed and draft MCP-over-ACP is reject
   assert.throws(() => resolveAcpSessionContext({
     session: { mcpServers: [{ type: "http", name: "hidden", url: "https:\/\/example.com", password: "must-not-persist" } as never] },
   }), /unsupported fields/);
+});
+
+test("the example config's MCP servers stay documentation and never activate or read a secret", () => {
+  // scripts/dev-runner-bootstrap.mjs falls back to runner.config.example.json when no local config
+  // exists. An agent that advertises remote MCP (agy 1.5.25+) must not receive its placeholder.
+  const example = JSON.parse(readFileSync(new URL("../../../runner.config.example.json", import.meta.url), "utf8")) as {
+    mcpServers?: AcpMcpServerConfig[];
+    workspaces?: Array<{ mcpServers?: AcpMcpServerConfig[] }>;
+    agents?: Array<{ mcpServers?: AcpMcpServerConfig[] }>;
+  };
+  assert.ok(
+    example.mcpServers?.some((server) => server.type !== "stdio" && Object.keys(server.headers ?? {}).length > 0),
+    "the example still documents a remote MCP server with a header secret reference",
+  );
+  const lookups: string[] = [];
+  const env = new Proxy({} as NodeJS.ProcessEnv, {
+    get: (_target, key) => { lookups.push(String(key)); return undefined; },
+  });
+  const omitted: string[] = [];
+  const scopes = [
+    { runner: example.mcpServers },
+    ...(example.workspaces ?? []).map((workspace) => ({ runner: example.mcpServers, workspace: workspace.mcpServers })),
+    ...(example.agents ?? []).map((agent) => ({ runner: example.mcpServers, agent: agent.mcpServers })),
+  ];
+  for (const scope of scopes) {
+    const resolved = resolveAcpSessionContext(scope);
+    assert.equal(resolved.mcpServers, undefined);
+    assert.deepEqual(materializeAcpMcpServers(resolved.mcpServers, negotiation(), env, (name) => omitted.push(name)), []);
+  }
+  // A caller that materializes the configured list directly also skips the disabled entries.
+  assert.deepEqual(materializeAcpMcpServers(example.mcpServers, negotiation(), env, (name) => omitted.push(name)), []);
+  assert.deepEqual(materializeAcpMcpServers(example.mcpServers, negotiation(), env), []);
+  assert.deepEqual(lookups, []);
+  assert.deepEqual(omitted, []);
+});
+
+test("the enabled-server ceiling applies to a merged inventory unless a narrowing caller lifts it", () => {
+  const runner = Array.from({ length: 33 }, (_, index): AcpMcpServerConfig =>
+    ({ type: "stdio", name: `server-${index}`, command: `/usr/bin/server-${index}` }));
+  assert.throws(() => resolveAcpSessionContext({ runner }), /exceeds 32 enabled servers/);
+  assert.equal(resolveAcpSessionContext({ runner, uncappedServerInventory: true }).mcpServers?.length, 33);
+});
+
+test("a disabled server is skipped before transport support or secrets are checked", () => {
+  assert.deepEqual(materializeAcpMcpServers([
+    { type: "sse", name: "off-sse", url: "https://mcp.example/sse", disabled: true },
+    { type: "http", name: "off-http", url: "https://mcp.example/rpc", headers: { Authorization: { fromEnv: "MISSING" } }, disabled: true },
+    { type: "stdio", name: "off-stdio", command: "/usr/bin/mcp", env: { TOKEN: { fromEnv: "MISSING" } }, disabled: true },
+  ], negotiation({ mcpHttp: false, mcpSse: false }), {}), []);
+  // An enabled server with a missing secret still fails the launch exactly as before.
+  assert.throws(() => materializeAcpMcpServers([
+    { type: "http", name: "on-http", url: "https://mcp.example/rpc", headers: { Authorization: { fromEnv: "MISSING" } }, disabled: false },
+  ], negotiation(), {}), /ACP MCP server 'on-http' requires runner environment variable 'MISSING'/);
 });

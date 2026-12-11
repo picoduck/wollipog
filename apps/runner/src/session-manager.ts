@@ -54,6 +54,7 @@ import type { PoisonedProviderHistory } from "./drivers/poisoned-provider-histor
 import { UnclassifiedRejectionJournal } from "./drivers/unclassified-rejection-journal.js";
 import { PROVIDER_ACCOUNT_SKIP_TEXT, providerAccountExplicitRecord, providerAccountLaunchIneligibility, type ProviderAccountBilling } from "@wollipog/protocol";
 import type {
+  AcpMcpServerConfig,
   AgentCapabilities,
   AgentContext,
   AgentDefinition,
@@ -467,7 +468,10 @@ class LaunchProviderHomeScope implements LaunchProviderHome {
   }
 }
 
-export type AcpContextResolver = (spec: SessionLaunchSpec) => SessionLaunchSpec["acpSessionContext"];
+export type AcpContextResolver = (
+  spec: Pick<SessionLaunchSpec, "workspaceId" | "agentId" | "acpSessionContext" | "context">,
+  options?: { uncappedServerInventory?: boolean },
+) => SessionLaunchSpec["acpSessionContext"];
 export type ProviderAccountResolver = (spec: SessionLaunchSpec) => {
   id: string;
   label: string;
@@ -10674,6 +10678,42 @@ export class SessionManager {
     return false;
   }
 
+  /** The recorded ACP context was resolved when the session started. A relaunch (a prompt after
+   * parking or a runner restart, a replacement, a worktree rebind) would otherwise keep an MCP
+   * server the configuration has since disabled, removed or redefined, and fail resolving its
+   * secret once the agent advertises that server's transport. This reconciles each recorded server
+   * name with the current MCP scopes and the session's own overrides: a name still enabled takes
+   * its current effective definition, any other is dropped. It never adds a name (an adopted
+   * conversation, which recorded none, gains none), so the result never outgrows the recorded list
+   * and the merged inventory's ceiling does not apply. Additional directories stay as recorded, so
+   * directory policy cannot make it fail. Should the MCP-only resolution still be rejected (a
+   * configuration error), the recorded context is kept, as before. */
+  private reconcileRecordedAcpServers(meta: SessionMeta): void {
+    const recorded = meta.acpSessionContext?.mcpServers;
+    if (!recorded?.length || meta.driver !== "acp" || !this.resolveAcpContext || meta.agentId === null) return;
+    const overrides = meta.acpSessionOverrides?.mcpServers;
+    let current: Map<string, AcpMcpServerConfig>;
+    try {
+      const resolved = this.resolveAcpContext({
+        workspaceId: meta.workspaceId,
+        agentId: meta.agentId,
+        context: meta.context,
+        acpSessionContext: overrides ? { mcpServers: overrides } : undefined,
+      }, { uncappedServerInventory: true });
+      current = new Map((resolved?.mcpServers ?? []).map((server) => [server.name, server]));
+    } catch (err) {
+      this.log(`session ${meta.sessionId}: kept its recorded MCP servers because the current runner policy rejected them: ${errText(err)}`);
+      return;
+    }
+    const dropped = recorded.filter(({ name }) => !current.has(name)).map(({ name }) => name);
+    if (dropped.length) {
+      this.log(`session ${meta.sessionId}: not passing MCP servers the configuration no longer enables: ${dropped.join(", ")}`);
+    }
+    const kept = recorded.flatMap(({ name }) => current.get(name) ?? []);
+    const { mcpServers: _recorded, ...rest } = meta.acpSessionContext!;
+    meta.acpSessionContext = kept.length ? { ...rest, mcpServers: kept } : rest;
+  }
+
   private async launch(
     storedMeta: SessionMeta,
     resumeId: string | undefined,
@@ -10686,6 +10726,7 @@ export class SessionManager {
   ): Promise<boolean> {
     // A cache hit can expose the store's own object. Prepare only a launch-local copy.
     const meta = structuredClone(storedMeta);
+    this.reconcileRecordedAcpServers(meta);
     // Launch preparation's provider-HOME reference (#3238). A launch that reaches its driver
     // reference settles it there; every path that gives up earlier settles it on the way out.
     const preparationHome = this.launchPreparationProviderHome();
