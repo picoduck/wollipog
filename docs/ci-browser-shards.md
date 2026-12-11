@@ -1,5 +1,56 @@
 # Browser Shard Profile and Redistribution
 
+## Refreshing the Profile
+
+Shards are assigned before tests run, from measured whole-file durations in
+`scripts/fixtures/browser-shard-profile.json`. A spec file the profile has not
+measured is planned at `fallbackDurationMs`, so heavy new files can overload
+one shard until the profile is refreshed. Refresh it from recent passing
+merge groups whose tested trees match your checkout:
+
+```sh
+gh run list --workflow ci.yml --event merge_group --status success --limit 4 --json databaseId
+GITHUB_TOKEN=$(gh auth token) pnpm ci:browser-profile --run <id> --run <id> --run <id> --run <id>
+```
+
+The command reads each shard job's API step times and its `ci-timing-v1`
+projection, prints the planned shard loads before and after, and rewrites the
+fixture. It accepts only distinct, passing, first-attempt merge groups whose
+shards all tested the run's head commit. It refuses failed or retried tests,
+incomplete log reads, and a shard 1 that lacks either its development or its
+production-smoke projection. `--dry-run` only
+prints. Browser projections report every file, with `fileCount` recording the
+total, so a refresh from runs that include them measures the whole inventory.
+Earlier runs report only each shard's 20 slowest files; the rest share the
+measured residual.
+
+### December 1, 2026 Refresh
+
+The November 5 profile measured 202 files, and 162 of today's 362 spec files
+were planned at 9.3s each. The Assistant specs added since then take 40–146s
+each, so shard 6 averaged 1373s of suite time against a 1003s plan, while
+shard 5 averaged 847s. A refresh from merge groups 46675242714, 46655449232,
+46652540090 and 46615376994 measures 205 files. On the old assignment, it
+predicts every shard's measured mean within 3%; for example, shard 6 is
+1338s planned against 1373s measured. Its own plan is 1016–1025s per
+shard. Shards vary by about ±150s from run to run, so the
+longest hosted shard is expected above that plan, not at it.
+
+### December 10, 2026 Refresh
+
+The December 1 profile had not landed by December 10, and the suite had moved
+under it: 365 spec files (3 new, 26 modified), and about 3.5% more measured
+file time. On the assignment `main` then ran, the December 1 profile missed
+measured shard means by up to 151s (shard 4: 924s planned, 1075s measured),
+and six files it had not measured now took 16–23s each. Judged by current
+timings, its own plan would have spread 1020–1105s instead of its planned
+1016–1025s. The same command, from merge groups 48550996001, 48493307687,
+48484882289 and 48478296529, measures 204 files. It predicts the shards
+those runs executed within 5% (shard 9 bounded them, at 1173s measured
+and 1175s predicted). Its own plan is 1053–1062s per shard.
+
+## History
+
 The ten-project candidate and refreshed November 4 source profile are described in
 [the November 5 evaluation](ci-browser-ten-shards-2026-11-05.md). The five-project
 numbers below describe the historical implementation and its October 22 profile.
