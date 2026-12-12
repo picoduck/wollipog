@@ -61,6 +61,7 @@ export class AcpDriver implements Driver {
         agentControlServerName: opts.acpAgentControlServerName,
         artifactGuidance: opts.artifactGuidance,
         ...(opts.acpConversationHandoff ? { conversationHandoff: opts.acpConversationHandoff } : {}),
+        ...(opts.resumeId && opts.acpResumedConversationCwd ? { resumedConversationCwd: opts.acpResumedConversationCwd } : {}),
         isolation: opts.isolation,
         reviewWriterCgroup: opts.reviewWriterCgroup,
         containerAgentLaunch: true,

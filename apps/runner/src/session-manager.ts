@@ -11219,6 +11219,8 @@ export class SessionManager {
             artifactGuidance(meta, this.controlPlaneProtocolVersion()), shellGuidance(meta), agentControlGuidance,
           ].filter(Boolean).join(" "),
           ...(conversationHandoff ? { acpConversationHandoff: conversationHandoff } : {}),
+          ...(resumeId && meta.driver === "acp" && meta.providerConversationCwd
+            ? { acpResumedConversationCwd: meta.providerConversationCwd } : {}),
           ...(meta.review ? { review: true } : {}),
           ...(preparedProjectMemoryDirectory ? { projectMemoryDirectory: preparedProjectMemoryDirectory } : {}),
           orchestrator: meta.orchestrator,

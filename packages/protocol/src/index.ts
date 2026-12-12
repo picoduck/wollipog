@@ -4223,8 +4223,10 @@ export interface ApprovalContext {
   /** Concrete operation recovered by the provider bridge. Display reasons and tool input's
    * claimed intent never populate it. Missing/truncated operation stays unverified. */
   operation?: ({ kind: "command"; input: string; cwd?: string;
-    /** Runner observation for diagnostics only. Authorization still requires filesystem evidence. */
-    cwdSource?: "acp_tool_update" } | { kind: "file"; path: string } |
+    /** Runner observation for diagnostics only. Authorization still requires filesystem evidence.
+     * `acp_session`: agy's Cwd-less run_command runs in the folder its conversation was created in,
+     * which the runner created or verified as this session's working directory. */
+    cwdSource?: "acp_tool_update" | "acp_session" } | { kind: "file"; path: string } |
     { kind: "permission_grant"; lifetime: "session" }) & {
       /** Runner-derived physical targets. Provider-authored claims never populate this evidence. */
       filesystem?: { cwd?: string; targets: Array<{ path: string; resolvedPath: string;

@@ -1843,6 +1843,24 @@ setup (§4.2), and `apps/runner/src/acp-compatibility.ts` holds the only agent-s
   including a configured one named `wollipog`, stay delegated. Full Control still refuses ACP
   launches until its admission check can require the complete Antigravity contract.
 
+  **Native tool inputs in agy 1.5.x.** Live checks #4943 and #4973 ran agy 1.5.29, and the
+  installed binary is now 1.5.30. Its CLI harness sends `write_file {Path, Content, Overwrite?,
+  Append?}`, `edit_file {Path, Target, Replacement}` or `{Path, Edits}`, `read_file {Path,
+  StartLine?, EndLine?, ByteOffset?}` and `run_command {CommandLine, WaitMsBeforeAsync,
+  NotificationTimeoutSeconds?, IsDaemon?, BypassSandbox?, toolSummary}`. Edits items carry only
+  `Target` and `Replacement`, so `Path` is the sole target. `run_command` has no `Cwd`. The binary
+  builds that tool with one fixed working directory (`NewRunCommandToolWithWorkingDir`,
+  `effectiveWorkingDir`) and holds no shell or tracked directory between calls. A recorded probe
+  (2026-11-23) ran a Cwd-less `pwd` in four turns. Each printed the folder the conversation was
+  created in, even after the model was told to work elsewhere. The model's prompt names that
+  folder as its "Command Working Directory". Both Worktree Auto and attestation therefore treat
+  that exact argument set as running in the conversation's folder, but only when the runner
+  knows it. That holds after `session/new`, or after a resume whose recorded
+  `providerConversationCwd` equals the launch cwd. A resume with no recorded folder, any other
+  Cwd-less shape, and `IsDaemon` or `BypassSandbox` keep asking. Command chains, redirections,
+  scripts, network and forge commands, and outside paths still fail the existing containment
+  checks. An explicit `Cwd`, as older shapes send, still takes precedence.
+
 Tested with agy 1.5.14 on Linux (2026-11-21), signed in with the runner user's own Google sign-in,
 from a bwrap session whose HOME was read-only, through the runner's own code
 (`AntigravitySetupSupervisor.check()`, then `AcpDriver` with the launch above): the setup reported

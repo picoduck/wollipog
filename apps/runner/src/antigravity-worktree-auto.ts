@@ -204,7 +204,7 @@ function literalPipeline(source: string): [string[], ...string[][]] | undefined 
   if (stages.at(-1)!.length) return stages;
 }
 
-function commandAllowed(root: string, { input: command, cwd = root }: Extract<ApprovalContext["operation"], { kind: "command" }>): boolean {
+function commandAllowed(root: string, { input: command, cwd }: Extract<ApprovalContext["operation"], { kind: "command" }>): boolean {
   if (typeof cwd !== "string" || !isAbsolute(cwd) || !withinWorktree(root, root, cwd) ||
       typeof command !== "string" || command.length > 8192 || /[\x00-\x08\x0a-\x1f]/u.test(command)) return false;
   const stages = literalPipeline(command.replace(/^[ \t]+|(?<=[^ \t])[ \t]+$/gu, ""));
@@ -224,10 +224,12 @@ function commandAllowed(root: string, { input: command, cwd = root }: Extract<Ap
   }) ?? false;
 }
 
-/** Use agy's provider-specific tool name and input. The display title cannot grant authority. */
-export function antigravityWorktreeAutoAllows(root: string, tool: unknown): boolean {
+/** Use agy's provider-specific tool name and input. The display title cannot grant authority.
+ * A command without Cwd runs only where its conversation was created: pass `conversationCwd` only
+ * when the runner created or verified the conversation there. Otherwise such a command asks. */
+export function antigravityWorktreeAutoAllows(root: string, tool: unknown, conversationCwd?: string): boolean {
   if (!antigravityToolRecord(tool)) return false;
-  const operation = antigravityToolOperation(tool);
+  const operation = antigravityToolOperation(tool, conversationCwd ? { conversationCwd } : undefined);
   if (operation?.kind === "command") return commandAllowed(root, operation);
   const target = tool.kind === "edit" ? "new" : "existing";
   if (operation?.kind !== "file" || !withinWorktree(root, root, operation.path, target)) return false;
