@@ -152,6 +152,12 @@ const EFFORT_DISCOVERY_TIMEOUT_MS = 5_000;
 const EFFORT_DISCOVERY_RESTORE_MS = 1_000;
 const SIGN_IN_TIMEOUT_MS = 10 * 60_000;
 const SIGN_IN_LINK_TIMEOUT_MS = 15_000;
+/** Delays before the automatic re-checks that follow a check that timed out (#5152). A timeout
+ * says nothing about the installation or its sign-in, and the first check after a runner restart
+ * can time out while the machine is still busy starting. The first re-check comes soon enough to
+ * finish inside an upgrade's 90-second readiness window; the bound keeps a persistent timeout
+ * visible instead of probing forever. */
+export const ANTIGRAVITY_TRANSIENT_RETRY_DELAYS_MS: readonly number[] = [5_000, 15_000, 45_000];
 const OUTPUT_LIMIT = 64 * 1024;
 const CODE_LIMIT = 4_096;
 const MODEL_LIMIT = 64;
@@ -167,7 +173,7 @@ export type AntigravityAccessResult =
   | { status: "ready"; models: Array<{ id: string; name: string }>; modelEfforts: AntigravityModelEfforts;
       observedAt: number; tier?: string }
   | { status: "sign_in_required" }
-  | { status: "verification_failed"; failure: AntigravitySetupFailure };
+  | { status: "verification_failed"; failure: AntigravitySetupFailure; timedOutStep?: "handshake" | "session" };
 
 export type AntigravityModelEfforts = ReadonlyMap<string, readonly string[]>;
 
@@ -440,7 +446,8 @@ export async function checkAntigravityAccess(
         { deadlineAt: now() + (options.handshakeTimeoutMs ?? HANDSHAKE_TIMEOUT_MS), failOnDiscardedRecord: true });
       negotiateAcpInitialize(initialize);
     } catch (error) {
-      return { status: "verification_failed", failure: timedOut(error) ? "timed_out" : "handshake_failed" };
+      return timedOut(error) ? { status: "verification_failed", failure: "timed_out", timedOutStep: "handshake" }
+        : { status: "verification_failed", failure: "handshake_failed" };
     }
     let response: unknown;
     let observedAt: number;
@@ -450,7 +457,8 @@ export async function checkAntigravityAccess(
       observedAt = now();
     } catch (error) {
       if (isAgentAuthRequiredError(error)) return { status: "sign_in_required" };
-      return { status: "verification_failed", failure: timedOut(error) ? "timed_out" : "session_check_failed" };
+      return timedOut(error) ? { status: "verification_failed", failure: "timed_out", timedOutStep: "session" }
+        : { status: "verification_failed", failure: "session_check_failed" };
     }
     const sessionId = boundedText((response as { sessionId?: unknown } | null)?.sessionId, 1_024);
     const models = advertisedAntigravityModels(response);
@@ -514,6 +522,9 @@ export interface AntigravitySetupSupervisorOptions {
   installerTimeoutMs?: number;
   downloadTimeoutMs?: number;
   maxArchiveBytes?: number;
+  /** Delays before the bounded automatic re-checks after a check times out. Defaults to
+   * `ANTIGRAVITY_TRANSIENT_RETRY_DELAYS_MS`; empty turns them off. */
+  transientRetryDelaysMs?: readonly number[];
 }
 
 /** When a check also reads Google's latest release: on a person's Check Again (`always`), at runner
@@ -561,6 +572,17 @@ export class AntigravitySetupSupervisor {
   /** Why the managed copy's version check failed in the last check that fell back to the PATH copy. */
   private managedVersionFailure: AntigravitySetupFailure | undefined;
   private releasePlatformKey: string | null | undefined;
+  /** The scheduled automatic re-check after a timed-out check, and how many consecutive timed-out
+   * checks have scheduled one. Any other outcome resets the count. */
+  private transientRetry: ReturnType<typeof setTimeout> | null = null;
+  private transientRetries = 0;
+  /** A re-check came due while a sign-in or install ran; it runs once that operation ends. */
+  private transientRetryDeferred = false;
+  /** Orders Google release lookups: only the newest one records `managed.latest`. */
+  private latestToken = 0;
+  /** When the running check started, and which step of it timed out: for the runner log only. */
+  private checkStartedAt = 0;
+  private timedOutStep: "version" | "handshake" | "session" | undefined;
   private stopped = false;
   private readonly store: AntigravityManagedStore;
   private readonly spawn: typeof spawnAgent;
@@ -860,6 +882,7 @@ export class AntigravitySetupSupervisor {
 
   shutdown(): void {
     this.stopped = true;
+    this.cancelTransientRetry();
     if (this.signIn && !this.signIn.ended) this.endSignIn(this.signIn, "cancelled");
     this.installAbort?.abort();
     for (const child of this.running) trackPendingKill(this.kill(child));
@@ -941,20 +964,29 @@ export class AntigravitySetupSupervisor {
     return (await resolveNativeCandidates("agy")).map((candidate) => candidate.path);
   }
 
-  private async refreshLatest(mode: AntigravityLatestRefresh, hasManaged: boolean): Promise<void> {
+  /** Read Google's latest release when `mode` asks for it. Resolves to whether it recorded a
+   * result, which a timed-out check publishes on its own (see `runCheck`). */
+  private async refreshLatest(mode: AntigravityLatestRefresh, hasManaged: boolean): Promise<boolean> {
     const platformKey = this.releasePlatform();
-    if (!platformKey || mode === "never" || (mode === "if_managed" && !hasManaged)) return;
+    if (!platformKey || mode === "never" || (mode === "if_managed" && !hasManaged)) return false;
+    // A timed-out check does not wait for this lookup, so an older one can still be running when a
+    // newer one starts (or an install records what it activated): only the newest applies.
+    const token = ++this.latestToken;
+    let latest: ManagedState["latest"];
     try {
       const release = await resolveAntigravityRelease(platformKey, {
         fetch: this.options.fetch ?? defaultFetch,
         timeoutMs: this.options.installerTimeoutMs ?? INSTALLER_TIMEOUT_MS,
         ...(this.installAbort ? { signal: this.installAbort.signal } : {}),
       });
-      this.managed.latest = { version: release.version, checkedAt: this.now() };
+      latest = { version: release.version, checkedAt: this.now() };
     } catch {
       // Without a readable release there is nothing newer to offer.
-      this.managed.latest = undefined;
+      latest = undefined;
     }
+    if (token !== this.latestToken) return false;
+    this.managed.latest = latest;
+    return true;
   }
 
   /** `managedOnly` checks the managed copy alone, without falling back to the PATH copy: an
@@ -962,7 +994,11 @@ export class AntigravitySetupSupervisor {
   private async runCheck(latest: AntigravityLatestRefresh, options: { managedOnly?: boolean } = {}): Promise<AntigravitySetupView> {
     const signIn = this.view.signIn;
     const base = { version: 1 as const, credentialStore: "shared_os_keyring" as const, ...(signIn ? { signIn } : {}) };
-    this.view = { ...base, status: "checking", checkedAt: this.now(), ...(this.view.executable ? { executable: this.view.executable } : {}) };
+    // This check decides now; its own outcome schedules any further re-check.
+    this.cancelTransientRetry();
+    this.checkStartedAt = this.now();
+    this.timedOutStep = undefined;
+    this.view = { ...base, status: "checking", checkedAt: this.checkStartedAt, ...(this.view.executable ? { executable: this.view.executable } : {}) };
     this.publish();
     if (!antigravitySetupPlatformSupported(this.platform)) {
       return this.settleCheck({ ...base, status: "unsupported", failure: "unsupported_platform", checkedAt: this.now() });
@@ -971,6 +1007,20 @@ export class AntigravitySetupSupervisor {
     if (this.releasePlatform() && !this.installing) this.recoverPendingActivation();
     const managed = this.releasePlatform() ? this.readManaged() : null;
     const latestRead = this.refreshLatest(latest, !!managed);
+    // A check normally publishes its outcome with Google's latest release. A timed-out check
+    // settles at once instead, so its automatic re-check is not held back by a lookup that can take
+    // up to a minute (#5152); the lookup publishes on its own when it lands, unless a check is
+    // running then (this one has not settled yet, or a later one has started), whose settlement
+    // publishes it.
+    const awaitLatest = async (timedOut: boolean): Promise<void> => {
+      if (!timedOut) {
+        await latestRead;
+        return;
+      }
+      void latestRead.then((recorded) => {
+        if (recorded && !this.stopped && this.view.status !== "checking") this.publish();
+      });
+    };
     const pathCopy = (await this.resolvePathCandidates().catch(() => [] as string[]))
       .find((candidate) => !this.insideManagedStore(candidate)) ?? null;
     this.managed.pathExecutable = pathCopy ?? undefined;
@@ -998,7 +1048,8 @@ export class AntigravitySetupSupervisor {
         executable = { path, ...(versioned.version ? { version: versioned.version } : {}), source: "managed" };
         targetIdentity = beforeIdentity;
       } else if (!pathCopy || options.managedOnly) {
-        await latestRead;
+        if (!versioned.ok && versioned.failure === "timed_out") this.timedOutStep = "version";
+        await awaitLatest(this.timedOutStep === "version");
         return this.settleCheck({ ...base, status: "verification_failed", failure: versioned.ok ? "version_check_failed" : versioned.failure,
           executable: { path, source: "managed" }, checkedAt: this.now() });
       } else {
@@ -1015,7 +1066,8 @@ export class AntigravitySetupSupervisor {
       const versioned = await version(pathCopy, false);
       const afterIdentity = beforeIdentity ? executableTargetIdentity(pathCopy) : null;
       if (!versioned.ok || (beforeIdentity && afterIdentity !== beforeIdentity)) {
-        await latestRead;
+        if (!versioned.ok && versioned.failure === "timed_out") this.timedOutStep = "version";
+        await awaitLatest(this.timedOutStep === "version");
         return this.settleCheck({ ...base, status: "verification_failed", failure: versioned.ok ? "version_check_failed" : versioned.failure,
           executable: { path: pathCopy, source: "path" }, checkedAt: this.now() });
       }
@@ -1023,7 +1075,7 @@ export class AntigravitySetupSupervisor {
       targetIdentity = beforeIdentity;
     }
     const access = await this.checkAccess(executable.path, executable.source === "managed");
-    await latestRead;
+    await awaitLatest(access.status === "verification_failed" && access.failure === "timed_out");
     if (access.status === "ready") {
       const isManaged = executable.source === "managed";
       const launchCommand = isManaged ? managedGeneration ?? executable.path : executable.path;
@@ -1042,6 +1094,7 @@ export class AntigravitySetupSupervisor {
           accessObservedAt: access.observedAt,
         }, access.modelEfforts);
     }
+    if (access.status === "verification_failed") this.timedOutStep = access.timedOutStep;
     return this.settleCheck({ ...base, status: access.status, executable,
       ...(access.status === "verification_failed" ? { failure: access.failure } : {}), checkedAt: this.now() });
   }
@@ -1156,6 +1209,7 @@ export class AntigravitySetupSupervisor {
           "The runner couldn't commit the new release.");
       }
       this.readManaged();
+      this.latestToken += 1;
       this.managed.latest = { version: release.version, checkedAt: this.now() };
       // Provenance for the runner's log and the generation's release.json: what was verified.
       this.options.log?.(`Google Antigravity ${operation.kind}: activated managed v${release.version} ` +
@@ -1185,6 +1239,8 @@ export class AntigravitySetupSupervisor {
     this.launches.discard();
     this.installing = null;
     this.installAbort = null;
+    // After the install publishes its outcome.
+    queueMicrotask(() => this.runDeferredTransientRetry());
   }
 
   private updateOperation(operationId: string, patch: Partial<AntigravityInstallOperationView>): void {
@@ -1238,8 +1294,68 @@ export class AntigravitySetupSupervisor {
     const { signIn: _stale, ...rest } = view;
     this.view = { ...rest, ...(this.view.signIn ? { signIn: this.view.signIn } : {}) };
     this.modelEfforts = modelEfforts;
+    this.planTransientRetry(view);
     this.publish();
     return this.current();
+  }
+
+  /** After a check that timed out, check again on a bounded backoff (#5152); any other outcome ends
+   * the series. Meanwhile the timed-out result stays published, and only a check that confirms a
+   * session ever reports ready. A sign-in that is required, or a check that failed on what the CLI
+   * answered, is not retried: checking again would not change it. */
+  private planTransientRetry(view: AntigravitySetupView): void {
+    this.cancelTransientRetry();
+    if (view.status !== "verification_failed" || view.failure !== "timed_out") {
+      this.transientRetries = 0;
+      return;
+    }
+    if (this.stopped) return;
+    const delays = this.options.transientRetryDelaysMs ?? ANTIGRAVITY_TRANSIENT_RETRY_DELAYS_MS;
+    const attempt = this.transientRetries;
+    const timedOut = `the ${this.timedOutStep ?? "access"} check timed out after ${Math.max(0, this.now() - this.checkStartedAt)} ms`;
+    if (attempt >= delays.length) {
+      if (delays.length > 0) {
+        this.options.log?.(`Google Antigravity: ${timedOut} again; stopped checking automatically after ` +
+          `${delays.length} re-checks. Check Again in Connections checks it now.`);
+      }
+      return;
+    }
+    const delay = delays[attempt]!;
+    this.transientRetries = attempt + 1;
+    this.options.log?.(`Google Antigravity: ${timedOut}; checking again in ${delay} ms ` +
+      `(automatic re-check ${attempt + 1} of ${delays.length}).`);
+    const timer = setTimeout(() => {
+      if (this.transientRetry !== timer) return;
+      this.transientRetry = null;
+      // `check` leaves the setup to a running sign-in or install. One that ends without a check of
+      // its own (a cancelled sign-in, say) would then leave the timeout unchecked, so the re-check
+      // waits for it instead.
+      if (this.busyWithOperation()) {
+        this.transientRetryDeferred = true;
+        return;
+      }
+      void this.check().catch(() => {});
+    }, delay);
+    timer.unref?.();
+    this.transientRetry = timer;
+  }
+
+  private busyWithOperation(): boolean {
+    return !!this.installing || !!(this.signIn && !this.signIn.ended);
+  }
+
+  /** A sign-in or install ended: run the re-check that came due meanwhile, unless a check has
+   * already started (and so decides) or something else is still running. */
+  private runDeferredTransientRetry(): void {
+    if (!this.transientRetryDeferred || this.stopped || this.checking || this.busyWithOperation()) return;
+    this.transientRetryDeferred = false;
+    void this.check().catch(() => {});
+  }
+
+  private cancelTransientRetry(): void {
+    if (this.transientRetry) clearTimeout(this.transientRetry);
+    this.transientRetry = null;
+    this.transientRetryDeferred = false;
   }
 
   private capture(active: ActiveSignIn, stream: "stdout" | "stderr", chunk: Buffer): void {
@@ -1284,6 +1400,7 @@ export class AntigravitySetupSupervisor {
     this.updateSignIn(active, { operationId: active.view.operationId, status, startedAt: active.view.startedAt,
       ...(failure ? { failure } : {}) });
     void this.kill(active.child).catch(() => false);
+    queueMicrotask(() => this.runDeferredTransientRetry());
   }
 
   private clearTimers(active: ActiveSignIn): void {

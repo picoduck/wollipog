@@ -60,6 +60,8 @@ function supervisor(server: FakeReleaseServer, options: Partial<AntigravitySetup
     musl: () => false,
     resolveExecutable: async () => null,
     fetch: server.fetch,
+    // A re-check after a timeout would otherwise outlive its test.
+    transientRetryDelaysMs: [],
     ...options,
     onUpdate: (view, modelEfforts) => {
       published.push(view);
@@ -639,7 +641,7 @@ test("a runner that exits mid-verification restores the replaced version when it
 
   const restarted = new AntigravitySetupSupervisor({
     dataDir: first.dataDir, platform: "linux", arch: "x64", musl: () => false, resolveExecutable: async () => null,
-    fetch: server.fetch, onUpdate: () => {},
+    fetch: server.fetch, onUpdate: () => {}, transientRetryDelaysMs: [],
   });
   supervisors.push(restarted);
   assert.equal(readlinkSync(join(first.managedRoot, "current")), working, "restored before the first check");
