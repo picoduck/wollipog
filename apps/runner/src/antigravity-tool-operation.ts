@@ -69,6 +69,18 @@ export function antigravityToolOperation(tool: Record<string, unknown>,
       !(key === "Append" && (tool.name === "write_to_file" || tool.name === "write_file") && typeof raw.Append === "boolean"))) {
     return drop("unexpected file argument");
   }
+  // The 1.5.x payload fields are dropped from the normalized operation, so prove their schema first:
+  // anything else (an unknown field inside an edit, say) could name another effect.
+  const text = (value: unknown) => typeof value === "string";
+  const edit = (value: unknown) => antigravityToolRecord(value) && text(value.Target) && text(value.Replacement) &&
+    Object.keys(value).every((key) => key === "Target" || key === "Replacement" ||
+      (key === "AllowMultiple" && typeof value.AllowMultiple === "boolean"));
+  if ((Object.hasOwn(raw, "Content") && !text(raw.Content)) || (Object.hasOwn(raw, "Target") && !text(raw.Target)) ||
+      (Object.hasOwn(raw, "Replacement") && !text(raw.Replacement)) ||
+      (Object.hasOwn(raw, "ByteOffset") && !Number.isSafeInteger(raw.ByteOffset)) ||
+      (Object.hasOwn(raw, "Edits") && !(Array.isArray(raw.Edits) && raw.Edits.length <= 256 && raw.Edits.every(edit)))) {
+    return drop("invalid file argument");
+  }
   const targetKeys = nativeTargetKey ? [...FILE_TARGET_KEYS, nativeTargetKey] : FILE_TARGET_KEYS;
   const targets = targetKeys.map((key) => raw[key]).filter((path) => path !== undefined);
   return targets.length === 1 && typeof targets[0] === "string" ? { kind: "file", path: targets[0] } :

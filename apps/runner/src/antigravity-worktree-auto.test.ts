@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
+import { antigravityPermissionContext } from "./antigravity-tool-operation.js";
 import { antigravityWorktreeAgentControlCall, antigravityWorktreeAutoAllows } from "./antigravity-worktree-auto.js";
 
 test("Antigravity worktree Auto allows literal local commands and keeps other requests interactive", {
@@ -124,9 +125,11 @@ test("Antigravity worktree Auto checks tool identity and the physical location o
   writeFileSync(outside, "");
   symlinkSync(outside, join(root, "alias"), "file");
   symlinkSync(join(dir, "missing"), join(root, "dangling"), "file");
+  // The runner passes the conversation's folder (the worktree, after session/new) as the base for
+  // relative paths.
   const allowsEdit = (path: string, extra = {}) => antigravityWorktreeAutoAllows(root, {
     name: "write_file", kind: "edit", rawInput: { path }, ...extra,
-  });
+  }, root);
   assert.equal(allowsEdit("inside"), true);
   assert.equal(allowsEdit("new"), true);
   assert.equal(allowsEdit("new/subdir/file"), true);
@@ -157,6 +160,42 @@ test("Antigravity worktree Auto checks tool identity and the physical location o
   assert.equal(antigravityWorktreeAutoAllows(root, {
     name: "run_command", kind: "execute", rawInput: { CommandLine: "cat alias" },
   }), false);
+
+  // agy 1.5.29's native forms. A relative path needs the conversation's proven folder.
+  const native = (name: string, kind: string, rawInput: object, conversationCwd?: string) =>
+    antigravityWorktreeAutoAllows(root, { name, kind, rawInput }, conversationCwd);
+  const edit = { Target: "a", Replacement: "b" };
+  for (const [name, kind, rawInput] of [
+    ["write_file", "edit", { Content: "ok\n", Path: join(root, "new") }],
+    ["edit_file", "edit", { Path: join(root, "inside"), ...edit }],
+    ["edit_file", "edit", { Path: join(root, "inside"), Edits: [edit, { ...edit, AllowMultiple: true }] }],
+    ["read_file", "read", { Path: join(root, "inside"), ByteOffset: 0 }],
+  ] as const) {
+    assert.equal(native(name, kind, rawInput), true, `${name} with an absolute path needs no base`);
+  }
+  assert.equal(native("edit_file", "edit", { Path: "inside", ...edit }), false, "a relative path has no proven base");
+  assert.equal(native("edit_file", "edit", { Path: "inside", ...edit }, root), true);
+  assert.equal(native("write_file", "edit", { Content: "ok\n", Path: "../outside" }, root), false);
+  assert.equal(antigravityWorktreeAutoAllows(root, { name: "edit_file", kind: "edit",
+    rawInput: { Path: join(root, "inside"), ...edit }, locations: [{ path: "inside" }] }), false, "relative location without a base");
+  for (const rawInput of [
+    { Path: join(root, "inside"), Edits: [{ ...edit, Path: outside }] },
+    { Path: join(root, "inside"), Edits: [{ ...edit, AllowMultiple: "true" }] },
+    { Path: join(root, "inside"), Edits: [{ Target: "a" }] },
+    { Path: join(root, "inside"), Edits: { Target: "a", Replacement: "b" } },
+    { Path: join(root, "inside"), Edits: ["a"] },
+    { Path: join(root, "inside"), Target: 1, Replacement: "b" },
+    { Path: join(root, "inside"), Target: "a", Replacement: { path: outside } },
+  ]) assert.equal(native("edit_file", "edit", rawInput, root), false, JSON.stringify(rawInput));
+  assert.equal(native("write_file", "edit", { Content: { path: outside }, Path: join(root, "new") }, root), false);
+  assert.equal(native("read_file", "read", { Path: join(root, "inside"), ByteOffset: "0" }, root), false);
+  // Full Control gets no attested operation for the same malformed edit, and one for the valid form.
+  const drops: string[] = [];
+  const attest = (rawInput: object) => antigravityPermissionContext(
+    { toolCallId: "edit", name: "edit_file", kind: "edit", rawInput }, root, (reason) => drops.push(reason))?.operation;
+  assert.equal(attest({ Path: join(root, "inside"), Edits: [{ ...edit, Unknown: true }] }), undefined);
+  assert.deepEqual(drops, ["invalid file argument"]);
+  assert.equal(attest({ Path: join(root, "inside"), Edits: [edit] })?.filesystem?.containment?.root, root);
 });
 
 test("Worktree Auto identifies MCP calls by the registered server prefix, independent of the title", () => {

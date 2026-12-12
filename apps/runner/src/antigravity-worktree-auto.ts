@@ -225,17 +225,25 @@ function commandAllowed(root: string, { input: command, cwd }: Extract<ApprovalC
 }
 
 /** Use agy's provider-specific tool name and input. The display title cannot grant authority.
- * A command without Cwd runs only where its conversation was created: pass `conversationCwd` only
- * when the runner created or verified the conversation there. Otherwise such a command asks. */
+ * A command without Cwd, or a relative file path, resolves where its conversation was created:
+ * pass `conversationCwd` only when the runner created or verified the conversation there.
+ * Otherwise such a request asks. */
 export function antigravityWorktreeAutoAllows(root: string, tool: unknown, conversationCwd?: string): boolean {
   if (!antigravityToolRecord(tool)) return false;
   const operation = antigravityToolOperation(tool, conversationCwd ? { conversationCwd } : undefined);
   if (operation?.kind === "command") return commandAllowed(root, operation);
   const target = tool.kind === "edit" ? "new" : "existing";
-  if (operation?.kind !== "file" || !withinWorktree(root, root, operation.path, target)) return false;
+  // An absolute path needs no base. A relative one needs the folder agy resolves it against.
+  const base = (path: string) => isAbsolute(path) ? root : conversationCwd;
+  const contained = (path: string) => {
+    const cwd = base(path);
+    return !!cwd && withinWorktree(root, cwd, path, target);
+  };
+  if (operation?.kind !== "file" || !contained(operation.path)) return false;
+  const resolved = resolve(base(operation.path)!, operation.path);
   return tool.locations == null || (Array.isArray(tool.locations) &&
     tool.locations.every((location) => antigravityToolRecord(location) && typeof location.path === "string" &&
-      withinWorktree(root, root, location.path, target) && resolve(root, location.path) === resolve(root, operation.path)));
+      contained(location.path) && resolve(base(location.path)!, location.path) === resolved));
 }
 
 /** agy 1.5.24 has a named MCP tool form and a lazy call_mcp_tool wrapper with an explicit
