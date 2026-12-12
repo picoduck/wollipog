@@ -80,7 +80,14 @@ test("repository lockfile parses with the supported pnpm document layout", (t) =
 
 test("fresh checkout without installed parser reports the missing lock first", (t) => {
   const paths = fixture(t, project, null);
-  const script = join(paths[0], "..", "check-install-freshness.mjs");
+  const root = join(paths[0], "..");
+  const script = join(root, "scripts", "check-install-freshness.mjs");
+  mkdirSync(join(root, "scripts"));
+  // A nearest package with a missing entry point deterministically prevents
+  // fallback to any YAML parser in temp ancestors or Node's global folders.
+  const parser = join(root, "packages", "protocol", "node_modules", "yaml");
+  mkdirSync(parser, { recursive: true });
+  writeFileSync(join(parser, "package.json"), JSON.stringify({ name: "yaml", exports: "./missing-parser.cjs" }));
   copyFileSync(new URL("./check-install-freshness.mjs", import.meta.url), script);
   const run = () => spawnSync(process.execPath, [script, ...paths], {
     encoding: "utf8", env: { ...process.env, NODE_PATH: "" },
@@ -92,5 +99,5 @@ test("fresh checkout without installed parser reports the missing lock first", (
   writeFileSync(paths[1], project);
   const missingParser = run();
   assert.equal(missingParser.status, 1);
-  assert.match(missingParser.stderr, /Install freshness failed: Cannot find module 'yaml'/);
+  assert.match(missingParser.stderr, /Install freshness failed: Cannot find module .*missing-parser\.cjs/);
 });
