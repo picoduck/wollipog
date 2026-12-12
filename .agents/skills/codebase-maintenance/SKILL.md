@@ -182,13 +182,18 @@ checks. Correlate actual test refusal output using the job's environment-blocked
 alone does not attribute every failure or authorize silently skipping tests to claim green.
 
 Check install freshness before any job that executes code (tests, coverage, knip, type checks):
-compare the installed lockfile with the analysis checkout's wanted lockfile using
-`cmp -s node_modules/.pnpm/lock.yaml pnpm-lock.yaml`. A missing installed lockfile or a content
+compare the installed project lockfile with the analysis checkout's wanted project lock using
+`node scripts/check-install-freshness.mjs` from the analysis checkout root. The helper uses the
+workspace's existing YAML parser to validate both inputs and compare their project documents,
+handling single-document locks and pnpm 12's leading package-manager environment document without
+fixed line offsets. Formatting differences are ignored; dependency values must match. It exits
+nonzero for missing/unreadable files, malformed YAML, unsupported document layouts, or project
+content differences; never interpret a failed check as freshness. A missing installed lockfile or a content
 mismatch requires `pnpm install --frozen-lockfile --prefer-offline` as preflight, before the first
 test or analysis command. Do not use an install timestamp versus a lockfile commit timestamp:
 a checkout can receive an older-dated lockfile commit after its last install, so that comparison
 can call a stale install fresh. Record the content/version mismatch and packages linked in Tree
-State. Recheck the lockfile comparison after installation; an unexplained remaining mismatch or
+State. Re-run the same helper after installation; an unexplained remaining mismatch or
 an unreadable lockfile is an `environment` item, not evidence that the install is fresh.
 
 This is the only install Phase 1 permits, and only at this point: never after a test or analysis
