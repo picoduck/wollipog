@@ -82,6 +82,7 @@ import {
   type SkillKeptAsideMessage,
   type StartSessionMessage,
   isOrchestratorLaunch,
+  usesOrchestratorPresetPermissions,
 } from "@wollipog/protocol";
 import {
   loadRunnerConfig,
@@ -1390,6 +1391,31 @@ const sessions: SessionManager = new SessionManager(() => {}, log, store, config
     assertPreparationCurrent();
     if (antigravity?.launchRefusal) return antigravity;
     let antigravityMcp: SessionLaunchPreparation["antigravityMcp"];
+    const additiveOrchestrator = isOrchestratorLaunch(meta) && !usesOrchestratorPresetPermissions(meta.config);
+    const registrationDeadline = performance.now() + 120_000;
+    let announcedRegistrationWait = false;
+    let providerRelay: Awaited<ReturnType<typeof providerAgentControlRelay>>;
+    // The peer's protocol is unknown while a replacement socket registers. Prepare the relay and
+    // check permissions against the same registered connection, even if it changes during setup.
+    for (;;) {
+      const launchSocket = ws;
+      if (!additiveOrchestrator || (registered && launchSocket?.readyState === WebSocket.OPEN)) {
+        providerRelay = await providerAgentControlRelay(meta);
+        assertPreparationCurrent();
+        if (!additiveOrchestrator || (launchSocket === ws && registered && launchSocket?.readyState === WebSocket.OPEN)) {
+          break;
+        }
+      }
+      if (performance.now() >= registrationDeadline) {
+        throw new Error("The runner is still reconnecting to Wollipog. Try relaunching when the runner is online.");
+      }
+      if (!announcedRegistrationWait) {
+        sessions.noticeSessionLaunch(meta.sessionId, "Orchestrator launch is waiting for control-plane registration.");
+        announcedRegistrationWait = true;
+      }
+      await delay(100);
+      assertPreparationCurrent();
+    }
     await provisionAgentControl(
       meta,
       {
@@ -1403,7 +1429,7 @@ const sessions: SessionManager = new SessionManager(() => {}, log, store, config
         ...(antigravity?.acpCompatibility
           ? { onAntigravityMcp: (server) => { antigravityMcp = server; } } : {}),
         executionIsolationMode: config.executionIsolation.mode,
-        ...await providerAgentControlRelay(meta),
+        ...providerRelay,
         orchestratorProjectPaths: config.workspaces.map((workspace) => workspace.path),
         assistantProxy: assistantProxies,
         assistantConfigDir: claudeHookHost.configDir,
