@@ -1856,8 +1856,10 @@ setup (§4.2), and `apps/runner/src/acp-compatibility.ts` holds the only agent-s
   folder as its "Command Working Directory". Both Worktree Auto and attestation therefore treat
   that exact argument set as running in the conversation's folder, but only when the runner
   knows it. That holds after `session/new`, or after a resume whose recorded
-  `providerConversationCwd` equals the launch cwd. Worktree Auto resolves a relative file path
-  against that same proven folder, or asks. The new payload fields are type-checked, and an
+  `providerConversationCwd` equals the launch cwd. That evidence covers commands only. agy's file
+  tools sent absolute targets in every recorded call (about 164,000), and nothing shows how they
+  would resolve a relative one, so Worktree Auto, like attestation, asks for a relative file target
+  or location. The new payload fields are type-checked, and an
   `Edits` entry may hold only `Target`, `Replacement` and `AllowMultiple`, so nothing dropped from
   the normalized operation can name another effect. A resume with no recorded folder, any other
   Cwd-less shape, and `IsDaemon` or `BypassSandbox` keep asking. Command chains, redirections,

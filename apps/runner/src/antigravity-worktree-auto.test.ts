@@ -125,14 +125,14 @@ test("Antigravity worktree Auto checks tool identity and the physical location o
   writeFileSync(outside, "");
   symlinkSync(outside, join(root, "alias"), "file");
   symlinkSync(join(dir, "missing"), join(root, "dangling"), "file");
-  // The runner passes the conversation's folder (the worktree, after session/new) as the base for
-  // relative paths.
+  // Even with the conversation's proven folder, file targets must be absolute.
   const allowsEdit = (path: string, extra = {}) => antigravityWorktreeAutoAllows(root, {
     name: "write_file", kind: "edit", rawInput: { path }, ...extra,
   }, root);
-  assert.equal(allowsEdit("inside"), true);
-  assert.equal(allowsEdit("new"), true);
-  assert.equal(allowsEdit("new/subdir/file"), true);
+  const at = (path: string) => `${root}/${path}`;
+  assert.equal(allowsEdit(at("inside")), true);
+  assert.equal(allowsEdit(at("new")), true);
+  assert.equal(allowsEdit(at("new/subdir/file")), true);
   assert.equal(antigravityWorktreeAutoAllows(root, {
     name: "view_file", kind: "read", rawInput: { AbsolutePath: join(root, "inside"), StartLine: 1 },
   }), true);
@@ -145,23 +145,29 @@ test("Antigravity worktree Auto checks tool identity and the physical location o
       name, kind: "edit", rawInput: { ...rawInput, explanation: "Update notes." },
     }), true, name);
   }
-  for (const path of [".git", outside, "../outside", "alias", "dangling", "dangling/new", "*"]) {
-    assert.equal(allowsEdit(path), false, path);
+  for (const path of [".git", "../outside", "alias", "dangling", "dangling/new", "*"]) {
+    assert.equal(allowsEdit(at(path)), false, path);
   }
-  assert.equal(allowsEdit("inside", { locations: [{ path: outside }] }), false);
-  assert.equal(allowsEdit("inside", { locations: [{ path: "other-inside" }] }), false);
-  assert.equal(allowsEdit("inside", { rawInput: { path: "inside", explanation: { path: outside } } }), false);
-  assert.equal(allowsEdit("inside", { name: "write_to_file", rawInput: { path: "inside", Append: "true" } }), false);
-  assert.equal(allowsEdit("inside", { rawInput: { path: "inside", TargetFile: outside } }), false);
-  assert.equal(allowsEdit("inside", { rawInput: { path: "inside", destination: outside } }), false);
-  assert.equal(allowsEdit("inside", { kind: "execute" }), false);
-  assert.equal(allowsEdit("inside", { name: "unknown" }), false);
-  assert.equal(allowsEdit("inside", { rawInput: undefined, title: "Edit inside" }), false);
+  assert.equal(allowsEdit(outside), false);
+  for (const path of ["inside", "new", "./inside", "new/subdir/file"]) {
+    assert.equal(allowsEdit(path), false, `relative ${path}: agy's file-tool base is unproven`);
+  }
+  assert.equal(allowsEdit(at("inside"), { locations: [{ path: at("inside") }] }), true);
+  assert.equal(allowsEdit(at("inside"), { locations: [{ path: "inside" }] }), false, "relative location");
+  assert.equal(allowsEdit(at("inside"), { locations: [{ path: outside }] }), false);
+  assert.equal(allowsEdit(at("inside"), { locations: [{ path: at("other-inside") }] }), false);
+  assert.equal(allowsEdit(at("inside"), { rawInput: { path: at("inside"), explanation: { path: outside } } }), false);
+  assert.equal(allowsEdit(at("inside"), { name: "write_to_file", rawInput: { path: at("inside"), Append: "true" } }), false);
+  assert.equal(allowsEdit(at("inside"), { rawInput: { path: at("inside"), TargetFile: outside } }), false);
+  assert.equal(allowsEdit(at("inside"), { rawInput: { path: at("inside"), destination: outside } }), false);
+  assert.equal(allowsEdit(at("inside"), { kind: "execute" }), false);
+  assert.equal(allowsEdit(at("inside"), { name: "unknown" }), false);
+  assert.equal(allowsEdit(at("inside"), { rawInput: undefined, title: "Edit inside" }), false);
   assert.equal(antigravityWorktreeAutoAllows(root, {
     name: "run_command", kind: "execute", rawInput: { CommandLine: "cat alias" },
   }), false);
 
-  // agy 1.5.29's native forms. A relative path needs the conversation's proven folder.
+  // agy 1.5.29's native forms, which always send absolute paths.
   const native = (name: string, kind: string, rawInput: object, conversationCwd?: string) =>
     antigravityWorktreeAutoAllows(root, { name, kind, rawInput }, conversationCwd);
   const edit = { Target: "a", Replacement: "b" };
@@ -171,13 +177,11 @@ test("Antigravity worktree Auto checks tool identity and the physical location o
     ["edit_file", "edit", { Path: join(root, "inside"), Edits: [edit, { ...edit, AllowMultiple: true }] }],
     ["read_file", "read", { Path: join(root, "inside"), ByteOffset: 0 }],
   ] as const) {
-    assert.equal(native(name, kind, rawInput), true, `${name} with an absolute path needs no base`);
+    assert.equal(native(name, kind, rawInput), true, name);
   }
-  assert.equal(native("edit_file", "edit", { Path: "inside", ...edit }), false, "a relative path has no proven base");
-  assert.equal(native("edit_file", "edit", { Path: "inside", ...edit }, root), true);
+  assert.equal(native("edit_file", "edit", { Path: "inside", ...edit }), false, "relative, no conversation folder");
+  assert.equal(native("edit_file", "edit", { Path: "inside", ...edit }, root), false, "relative, even with the folder");
   assert.equal(native("write_file", "edit", { Content: "ok\n", Path: "../outside" }, root), false);
-  assert.equal(antigravityWorktreeAutoAllows(root, { name: "edit_file", kind: "edit",
-    rawInput: { Path: join(root, "inside"), ...edit }, locations: [{ path: "inside" }] }), false, "relative location without a base");
   for (const rawInput of [
     { Path: join(root, "inside"), Edits: [{ ...edit, Path: outside }] },
     { Path: join(root, "inside"), Edits: [{ ...edit, AllowMultiple: "true" }] },
