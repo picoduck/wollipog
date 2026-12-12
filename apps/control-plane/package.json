@@ -16,7 +16,7 @@
     "@fastify/static": "^11.0.0",
     "@fastify/websocket": "^11.3.8",
     "@wollipog/protocol": "workspace:*",
-    "fastify": "^5.12.8"
+    "fastify": "^5.12.9"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",
