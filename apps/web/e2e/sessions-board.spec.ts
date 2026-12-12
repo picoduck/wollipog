@@ -376,6 +376,62 @@ test("a held finger on a row opens its menu, selecting the row on desktop but ne
     .toHaveText("Running Session", "the previous press's grace must not swallow the tap");
 });
 
+/** A viewport resize can return before useIsMobile has committed the row variant. */
+async function sessionRowLayoutSettled(page: Page, width: number) {
+  await page.waitForFunction((mobile) => {
+    const rows = [...document.querySelectorAll(".inbox-row-shell")];
+    return rows.length > 0 && rows.every((row) => row.classList.contains("stacked") === mobile);
+  }, width <= 760);
+}
+
+test("pin row measurements wait for the responsive row variant", async ({ page }) => {
+  // Hold media delivery (snapshot and notifications) across the real viewport switch.
+  await page.addInitScript(() => {
+    const gate = { held: false };
+    Object.assign(window, { __rowLayoutGate: gate });
+    const hold = (event: Event) => { if (gate.held) event.stopImmediatePropagation(); };
+    window.addEventListener("resize", hold, true);
+    const matchMedia = window.matchMedia.bind(window);
+    window.matchMedia = (query) => {
+      const list = matchMedia(query);
+      const initial = list.matches;
+      const matches = Object.getOwnPropertyDescriptor(MediaQueryList.prototype, "matches")!.get!;
+      // Other React updates may also read the external store while notifications are held.
+      Object.defineProperty(list, "matches", { get: () => gate.held ? initial : matches.call(list) });
+      list.addEventListener("change", hold, true);
+      return list;
+    };
+  });
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await openHarness(page);
+  await sessionRowLayoutSettled(page, 1280);
+  const queued = page.locator(".inbox-row-shell", { hasText: "Queued Session" });
+  await queued.click({ button: "right" });
+  await page.getByRole("menuitem", { name: "Pin Session", exact: true }).click();
+  await page.evaluate(() => {
+    (window as unknown as { __rowLayoutGate: { held: boolean } }).__rowLayoutGate.held = true;
+  });
+  await page.setViewportSize({ width: 390, height: 900 });
+  const desktopHeight = await queued.locator(".inbox-row").evaluate((row) => row.getBoundingClientRect().height);
+  let measured = false;
+  const measurement = sessionRowLayoutSettled(page, 390).then(() => { measured = true; });
+  // A rendering opportunity with notifications still held must not admit stale desktop rows.
+  await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
+  expect(measured, "measurement must wait for the phone row commit").toBe(false);
+  await page.evaluate(() => {
+    (window as unknown as { __rowLayoutGate: { held: boolean } }).__rowLayoutGate.held = false;
+    window.dispatchEvent(new Event("resize"));
+  });
+  await measurement;
+  const phoneHeight = await queued.locator(".inbox-row").evaluate((row) => row.getBoundingClientRect().height);
+  const peerHeight = await page.locator(".inbox-row-shell", { hasText: "Running Session" })
+    .locator(".inbox-row").evaluate((row) => row.getBoundingClientRect().height);
+  expect(Math.abs(desktopHeight - phoneHeight), "the held notification crossed row variants").toBeGreaterThan(0.5);
+  expect(Math.abs(phoneHeight - peerHeight), "settled pinned and peer rows have the same height").toBeLessThanOrEqual(0.5);
+  test.info().annotations.push({ type: "row heights", description: `${desktopHeight} -> ${phoneHeight}; peer ${peerHeight}` });
+  await expect(page.locator(".inbox-row-shell:not(.stacked)")).toHaveCount(0);
+});
+
 test("pin indicators keep their shape and card geometry across viewports, densities, and palettes", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 900 });
   await openHarness(page);
@@ -386,6 +442,7 @@ test("pin indicators keep their shape and card geometry across viewports, densit
 
   for (const width of [1280, 390]) {
     await page.setViewportSize({ width, height: 900 });
+    await sessionRowLayoutSettled(page, width);
     for (const density of ["compact", "comfortable"] as const) {
       for (const theme of ["dark", "light"] as const) {
         for (const scheme of ["wollipog", "github", "one-dark", "dracula", "monokai"] as const) {
