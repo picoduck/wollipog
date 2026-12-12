@@ -3,12 +3,9 @@ import { createRequire } from "node:module";
 import { isDeepStrictEqual } from "node:util";
 import { pathToFileURL } from "node:url";
 
-// Reuse the workspace's declared parser, even with pnpm's isolated dependency layout.
-const { parseAllDocuments } = createRequire(new URL("../packages/protocol/package.json", import.meta.url))("yaml");
 const mapping = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 
-function documents(path) {
-  const source = new TextDecoder("utf-8", { fatal: true }).decode(readFileSync(path));
+function documents(source, path, parseAllDocuments) {
   const docs = parseAllDocuments(source);
   if (!docs.length || docs.some((doc) => doc.errors.length || doc.warnings.length)) {
     throw new Error(`Invalid YAML lockfile: ${path}`);
@@ -35,8 +32,15 @@ function validEnvironment(doc) {
 }
 
 export function checkInstallFreshness(wantedPath = "pnpm-lock.yaml", installedPath = "node_modules/.pnpm/lock.yaml") {
-  const wanted = documents(wantedPath);
-  const installed = documents(installedPath);
+  // Read both inputs before loading installed code: a new analysis checkout has
+  // neither the installed lock nor the parser, and must report the missing lock.
+  const decode = (path) => new TextDecoder("utf-8", { fatal: true }).decode(readFileSync(path));
+  const installedSource = decode(installedPath);
+  const wantedSource = decode(wantedPath);
+  // Reuse the workspace's declared parser with pnpm's isolated dependency layout.
+  const { parseAllDocuments } = createRequire(new URL("../packages/protocol/package.json", import.meta.url))("yaml");
+  const wanted = documents(wantedSource, wantedPath, parseAllDocuments);
+  const installed = documents(installedSource, installedPath, parseAllDocuments);
   // pnpm 12 prefixes the project lock with its package-manager environment lock.
   // Fail closed on unknown/ambiguous layouts instead of guessing which document wins.
   if (wanted.length > 2 || installed.length !== 1 || environment(installed[0]) ||

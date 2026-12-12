@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, writeFileSync, rmSync, mkdirSync, chmodSync, readFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync, rmSync, mkdirSync, chmodSync, readFileSync, copyFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -76,4 +76,21 @@ test("repository lockfile parses with the supported pnpm document layout", (t) =
   // Extract by YAML document markers, never by a fixed line offset.
   const projectDocument = wanted.split(/^---[^\S\r\n]*(?:#.*)?\r?\n/mu).at(-1);
   checkInstallFreshness(...fixture(t, wanted, projectDocument));
+});
+
+test("fresh checkout without installed parser reports the missing lock first", (t) => {
+  const paths = fixture(t, project, null);
+  const script = join(paths[0], "..", "check-install-freshness.mjs");
+  copyFileSync(new URL("./check-install-freshness.mjs", import.meta.url), script);
+  const run = () => spawnSync(process.execPath, [script, ...paths], {
+    encoding: "utf8", env: { ...process.env, NODE_PATH: "" },
+  });
+  const missingLock = run();
+  assert.equal(missingLock.status, 1);
+  assert.match(missingLock.stderr, /Install freshness failed: ENOENT/);
+  assert.doesNotMatch(missingLock.stderr, /Cannot find module/);
+  writeFileSync(paths[1], project);
+  const missingParser = run();
+  assert.equal(missingParser.status, 1);
+  assert.match(missingParser.stderr, /Install freshness failed: Cannot find module 'yaml'/);
 });

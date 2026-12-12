@@ -188,8 +188,9 @@ workspace's existing YAML parser to validate both inputs and compare their proje
 handling single-document locks and pnpm 12's leading package-manager environment document without
 fixed line offsets. Formatting differences are ignored; dependency values must match. It exits
 nonzero for missing/unreadable files, malformed YAML, unsupported document layouts, or project
-content differences; never interpret a failed check as freshness. A missing installed lockfile or a content
-mismatch requires `pnpm install --frozen-lockfile --prefer-offline` as preflight, before the first
+content differences; never interpret a failed check as freshness. A missing installed lockfile,
+missing workspace YAML parser (an incomplete install), or content mismatch requires
+`pnpm install --frozen-lockfile --prefer-offline` as preflight, before the first
 test or analysis command. Do not use an install timestamp versus a lockfile commit timestamp:
 a checkout can receive an older-dated lockfile commit after its last install, so that comparison
 can call a stale install fresh. Record the content/version mismatch and packages linked in Tree
