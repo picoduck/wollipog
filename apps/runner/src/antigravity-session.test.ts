@@ -305,7 +305,7 @@ function launchDriver(
     fixtureIsolation?: DriverOptions["isolation"];
     appArmorFix?: (executable: string | undefined) => string | undefined; handoff?: string;
     appArmorRestrictsUserNamespaces?: boolean;
-    handoffRecordFails?: boolean; providerTurnSettleMs?: number;
+    handoffRecordFails?: boolean; providerTurnSettleMs?: number; resumedConversationCwd?: string;
     onEvent?: (event: SessionEventPayload) => void } = {},
 ): { driver: AcpDriver; seen: Observed } {
   const context = antigravityCredentialContext();
@@ -325,6 +325,7 @@ function launchDriver(
     acpSessionContext: overrides.sessionContext,
     ...(overrides.agentControlServerName ? { acpAgentControlServerName: overrides.agentControlServerName } : {}),
     ...(overrides.handoff ? { acpConversationHandoff: overrides.handoff } : {}),
+    ...(overrides.resumedConversationCwd ? { acpResumedConversationCwd: overrides.resumedConversationCwd } : {}),
     context: { kind: "native" },
     isolation: overrides.fixtureIsolation,
     ...(resumeId ? { resumeId } : {}),
@@ -1025,6 +1026,90 @@ test("Antigravity recovers a missing cwd only from consistent earlier updates fo
   assert.equal((await request(saturated)).context?.operation, undefined, "a partial request still needs matching evidence");
 });
 
+// agy 1.5.29's run_command has no Cwd: it runs where its conversation was created. This is the exact
+// frame Full Control live check #4973 Step 3 denied ("missing Cwd").
+const AGY_1_5_29_PWD = { CommandLine: "pwd", WaitMsBeforeAsync: 5000, toolSummary: "Print working directory" };
+
+test("Full Control attests agy 1.5.29's Cwd-less command in the conversation's own folder only", {
+  skip: process.platform === "win32", timeout: 25_000,
+}, async () => {
+  signIn();
+  const cwd = realpathSync.native(mkdtempSync(join(root, "session-cwd-")));
+  const inside = join(cwd, "source.ts");
+  writeFileSync(inside, "fixture");
+  async function request(driver: AcpDriver, seen: Observed, input: object) {
+    const from = seen.events.length;
+    const turn = driver.prompt(`Fixture permission ${JSON.stringify({ name: "run_command", kind: "execute", input, title: "pwd" })}`);
+    const permission = await waitFor(() => seen.events.slice(from).find((event) => event.kind === "permission_request"));
+    assert.equal(permission.requestSource, "provider_tool");
+    assert.equal(driver.resolvePermission(permission.requestId, "deny"), true);
+    assert.equal(await turn, "end_turn");
+    return { ...permission, kind: "permission" as const };
+  }
+  const { driver, seen } = launchDriver(setup({ executable: { path: agy } }), PROVIDER, cwd, undefined,
+    { campaignOperationAttestation: true });
+  await driver.initialize();
+  const sessionId = await driver.newSession(cwd);
+
+  for (const input of [AGY_1_5_29_PWD, { ...AGY_1_5_29_PWD, NotificationTimeoutSeconds: 30 },
+    { ...AGY_1_5_29_PWD, CommandLine: "cat source.ts" }]) {
+    const permitted = await request(driver, seen, input);
+    const operation = permitted.context?.operation;
+    assert.equal(operation?.kind === "command" && operation.cwd, cwd);
+    assert.equal(operation?.kind === "command" && operation.cwdSource, "acp_session");
+    assert.equal(operation?.filesystem?.cwd, cwd);
+    assert.ok(campaignContainedOperation(permitted, cwd), input.CommandLine);
+    assert.ok(seen.stderr.includes(`Antigravity permission ${permitted.requestId} attested cwd from its conversation's working directory. ` +
+      "Cwd in permission frame: absent. Cwd in matched tool update: absent."));
+  }
+  // Chains, redirections, scripts, network, forge and outside paths stay unproven in that folder.
+  for (const command of ["pwd && cat /etc/passwd", "cat source.ts > copy.ts", "node script.js", "curl https://example.invalid",
+    "gh pr view", "git push", "cat /etc/passwd", "cat ../outside.ts"]) {
+    const refused = await request(driver, seen, { ...AGY_1_5_29_PWD, CommandLine: command });
+    assert.equal(campaignContainedOperation(refused, cwd), false, command);
+  }
+  // Execution selectors and other Cwd-less shapes keep today's refusal.
+  for (const [input, reason] of [
+    [{ ...AGY_1_5_29_PWD, IsDaemon: true }, "unsupported execution selector (IsDaemon)"],
+    [{ ...AGY_1_5_29_PWD, BypassSandbox: false }, "unsupported execution selector (BypassSandbox)"],
+    [{ ...AGY_1_5_29_PWD, NotificationTimeoutSeconds: "30" }, "unexpected command argument or invalid metadata"],
+    [{ ...AGY_1_5_29_PWD, WaitMsBeforeAsync: "5000" }, "missing Cwd"],
+    [{ CommandLine: "pwd", toolSummary: "Print working directory" }, "missing Cwd"],
+    [{ CommandLine: "pwd", Blocking: true, WaitMsBeforeAsync: 0, explanation: "Inspect" }, "missing Cwd"],
+  ] as const) {
+    const refused = await request(driver, seen, input);
+    assert.equal(refused.context?.operation?.filesystem, undefined, JSON.stringify(input));
+    assert.ok(seen.stderr.some((line) => line.startsWith(
+      `Antigravity permission ${refused.requestId} lacks containment evidence: ${reason}.`)), reason);
+  }
+  // An explicit Cwd still wins over the conversation's folder.
+  const elsewhere = await request(driver, seen, { ...AGY_1_5_29_PWD, Cwd: root });
+  assert.equal(elsewhere.context?.operation?.kind === "command" && elsewhere.context.operation.cwd, root);
+  assert.equal(campaignContainedOperation(elsewhere, cwd), false);
+  driver.dispose();
+
+  // agy keeps a resumed conversation in the folder it was created in. Only a recorded match vouches.
+  const unknown = launchDriver(setup({ executable: { path: agy } }), PROVIDER, cwd, sessionId, { campaignOperationAttestation: true });
+  await unknown.driver.initialize();
+  await unknown.driver.newSession(cwd);
+  const unrecorded = await request(unknown.driver, unknown.seen, AGY_1_5_29_PWD);
+  assert.equal(unrecorded.context?.operation?.filesystem, undefined);
+  assert.ok(unknown.seen.stderr.includes(`Antigravity permission ${unrecorded.requestId} lacks containment evidence: missing Cwd. ` +
+    "Cwd in permission frame: absent. Cwd in matched tool update: absent."));
+  unknown.driver.dispose();
+  const moved = launchDriver(setup({ executable: { path: agy } }), PROVIDER, cwd, sessionId,
+    { campaignOperationAttestation: true, resumedConversationCwd: root });
+  await moved.driver.initialize();
+  await moved.driver.newSession(cwd);
+  assert.equal((await request(moved.driver, moved.seen, AGY_1_5_29_PWD)).context?.operation?.filesystem, undefined);
+  moved.driver.dispose();
+  const recorded = launchDriver(setup({ executable: { path: agy } }), PROVIDER, cwd, sessionId,
+    { campaignOperationAttestation: true, resumedConversationCwd: cwd });
+  await recorded.driver.initialize();
+  await recorded.driver.newSession(cwd);
+  assert.ok(campaignContainedOperation(await request(recorded.driver, recorded.seen, AGY_1_5_29_PWD), cwd));
+});
+
 test("Antigravity tool IDs deduplicate updates within a conversation and differ across conversations", async () => {
   signIn();
   const cwd = mkdtempSync(join(root, "worktree-"));
@@ -1239,6 +1324,91 @@ for (const nativeMode of ["auto_unavailable", "auto_sandbox_denied", "auto_exec_
     assert.equal(await driver.prompt("fixture worktree read"), "end_turn");
   });
 }
+
+test("Worktree Auto approves agy 1.5.29's contained native edit and Cwd-less command without a prompt", { timeout: 15_000 }, async () => {
+  signIn();
+  process.env.FAKE_AGY_MODE = "auto_unavailable,worktree_auto_fixture";
+  const cwd = realpathSync.native(mkdtempSync(join(root, "worktree-")));
+  writeFileSync(join(cwd, "tracked.txt"), "base\n");
+  const { driver, seen } = launchDriver(setup({ executable: { path: agy } }), BWRAP, cwd, undefined, {
+    config: { permissionMode: "auto" },
+    fixtureIsolation: { backend: "bwrap", command: "bwrap", args: [], network: "inherit",
+      antigravityTerminalHelper: join(root, "bin"),
+      protectedWorktree: { parent: dirname(cwd), path: cwd, gitWritableRoots: [] } },
+  });
+  await driver.initialize();
+  await driver.newSession(cwd);
+  assert.ok(seen.events.some((event) => event.kind === "error" && event.source === "antigravity_worktree_auto"));
+  const fixture = (name: string, kind: string, input: object, title: string) =>
+    `Fixture permission ${JSON.stringify({ name, kind, input, title })}`;
+  // The exact frames from live check #4943 (s_dd4e93fc1dca) and agy 1.5.29 transcripts.
+  for (const [name, kind, input] of [
+    ["write_file", "edit", { Content: "ok\n", Path: join(cwd, "live-check-4943.txt") }],
+    ["write_file", "edit", { Content: "ok\n", Overwrite: true, Path: join(cwd, "tracked.txt") }],
+    ["write_file", "edit", { Append: true, Content: "ok\n", Path: join(cwd, "tracked.txt") }],
+    ["edit_file", "edit", { Path: join(cwd, "tracked.txt"), Target: "base", Replacement: "edited" }],
+    ["edit_file", "edit", { Path: join(cwd, "tracked.txt"), Edits: [{ Target: "base", Replacement: "edited" }] }],
+    ["read_file", "read", { Path: join(cwd, "tracked.txt"), StartLine: 1, EndLine: 2, ByteOffset: 0 }],
+    ["run_command", "execute", AGY_1_5_29_PWD],
+    ["run_command", "execute", { ...AGY_1_5_29_PWD, CommandLine: "git status --short", NotificationTimeoutSeconds: 30 }],
+  ] as const) {
+    assert.equal(await driver.prompt(fixture(name, kind, input, "File live-check-4943.txt")), "end_turn", name);
+    assert.deepEqual(calls().filter(({ method }) => method === "permission_response").at(-1)?.outcome,
+      { outcome: "selected", optionId: "allow" }, JSON.stringify(input));
+  }
+  assert.ok(!seen.events.some(({ kind }) => kind === "permission_request"));
+
+  for (const [name, kind, input] of [
+    ["write_file", "edit", { Content: "ok\n", Path: join(root, "outside-4943.txt") }],
+    ["write_file", "edit", { Content: "ok\n", Path: join(cwd, ".git", "config") }],
+    ["write_file", "edit", { Content: "ok\n", Path: join(cwd, "a.txt"), path: join(cwd, "b.txt") }],
+    ["write_file", "edit", { Content: "ok\n", Path: join(cwd, "a.txt"), ArtifactMetadata: { Summary: "fixture" } }],
+    ["write_to_file", "edit", { CodeContent: "ok\n", Path: join(cwd, "a.txt") }],
+    ["edit_file", "edit", { Path: join(root, "outside.ts"), Target: "a", Replacement: "b" }],
+    ["run_command", "execute", { ...AGY_1_5_29_PWD, CommandLine: "pwd && git push" }],
+    ["run_command", "execute", { ...AGY_1_5_29_PWD, CommandLine: "git push --dry-run" }],
+    ["run_command", "execute", { ...AGY_1_5_29_PWD, IsDaemon: true }],
+    ["run_command", "execute", { ...AGY_1_5_29_PWD, BypassSandbox: true }],
+  ] as const) {
+    const from = seen.events.length;
+    const turn = driver.prompt(fixture(name, kind, input, "Request"));
+    const request = await waitFor(() => seen.events.slice(from).find((event) => event.kind === "permission_request"));
+    assert.equal(driver.resolvePermission(request.requestId, "deny"), true);
+    assert.equal(await turn, "end_turn", JSON.stringify(input));
+  }
+});
+
+test("Worktree Auto asks for a Cwd-less command in a resumed conversation whose folder is unknown", { timeout: 15_000 }, async () => {
+  signIn();
+  process.env.FAKE_AGY_MODE = "auto_unavailable,worktree_auto_fixture";
+  const cwd = realpathSync.native(mkdtempSync(join(root, "worktree-")));
+  const launch = (resumeId?: string, resumedConversationCwd?: string) => launchDriver(setup({ executable: { path: agy } }),
+    PROVIDER, cwd, resumeId, { config: { permissionMode: "auto" }, ...(resumedConversationCwd ? { resumedConversationCwd } : {}),
+      fixtureIsolation: { backend: "bwrap", command: "bwrap", args: [], network: "inherit",
+        antigravityTerminalHelper: join(root, "bin"),
+        protectedWorktree: { parent: dirname(cwd), path: cwd, gitWritableRoots: [] } } });
+  const first = launch();
+  await first.driver.initialize();
+  const sessionId = await first.driver.newSession(cwd);
+  await first.driver.prompt("Say hello.");
+  first.driver.dispose();
+  const pwd = `Fixture permission ${JSON.stringify({ name: "run_command", kind: "execute", input: AGY_1_5_29_PWD, title: "pwd" })}`;
+
+  const unknown = launch(sessionId);
+  await unknown.driver.initialize();
+  await unknown.driver.newSession(cwd);
+  const turn = unknown.driver.prompt(pwd);
+  const request = await waitFor(() => unknown.seen.events.find((event) => event.kind === "permission_request"));
+  assert.equal(unknown.driver.resolvePermission(request.requestId, "deny"), true);
+  assert.equal(await turn, "end_turn");
+  unknown.driver.dispose();
+
+  const recorded = launch(sessionId, cwd);
+  await recorded.driver.initialize();
+  await recorded.driver.newSession(cwd);
+  assert.equal(await recorded.driver.prompt(pwd), "end_turn");
+  assert.ok(!recorded.seen.events.some(({ kind }) => kind === "permission_request"));
+});
 
 test("Full Permissions Mode is a live mode: agy stays in Default and Wollipog approves its requests", async () => {
   signIn();

@@ -347,13 +347,15 @@ export function campaignContainedOperation(request: PendingApproval, repositoryR
   return resolved.every(inside) && (evidence!.cwd === undefined || inside(evidence!.cwd));
 }
 
-/** Antigravity's native single-file tool selectors. */
+/** Antigravity's native single-file tool selectors. agy 1.5.x's CLI harness names its edit tool
+ * `edit_file`; earlier builds used the replace_* names. */
 export function antigravityFileOperationKind(toolName: string | undefined): "read" | "edit" | undefined {
   switch (toolName) {
     case "read_file":
     case "view_file":
       return "read";
     case "write_file":
+    case "edit_file":
     case "write_to_file":
     case "replace_file_content":
     case "multi_replace_file_content":

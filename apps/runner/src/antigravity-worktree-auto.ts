@@ -204,7 +204,7 @@ function literalPipeline(source: string): [string[], ...string[][]] | undefined 
   if (stages.at(-1)!.length) return stages;
 }
 
-function commandAllowed(root: string, { input: command, cwd = root }: Extract<ApprovalContext["operation"], { kind: "command" }>): boolean {
+function commandAllowed(root: string, { input: command, cwd }: Extract<ApprovalContext["operation"], { kind: "command" }>): boolean {
   if (typeof cwd !== "string" || !isAbsolute(cwd) || !withinWorktree(root, root, cwd) ||
       typeof command !== "string" || command.length > 8192 || /[\x00-\x08\x0a-\x1f]/u.test(command)) return false;
   const stages = literalPipeline(command.replace(/^[ \t]+|(?<=[^ \t])[ \t]+$/gu, ""));
@@ -224,16 +224,22 @@ function commandAllowed(root: string, { input: command, cwd = root }: Extract<Ap
   }) ?? false;
 }
 
-/** Use agy's provider-specific tool name and input. The display title cannot grant authority. */
-export function antigravityWorktreeAutoAllows(root: string, tool: unknown): boolean {
+/** Use agy's provider-specific tool name and input. The display title cannot grant authority.
+ * A command without Cwd runs where its conversation was created: pass `conversationCwd` only when
+ * the runner created or verified the conversation there. Otherwise such a command asks.
+ * File targets and locations must be absolute, as Full Control attestation requires. agy sends
+ * absolute paths, and nothing establishes the base its file tools would resolve a relative one
+ * against, so a relative path asks. */
+export function antigravityWorktreeAutoAllows(root: string, tool: unknown, conversationCwd?: string): boolean {
   if (!antigravityToolRecord(tool)) return false;
-  const operation = antigravityToolOperation(tool);
+  const operation = antigravityToolOperation(tool, conversationCwd ? { conversationCwd } : undefined);
   if (operation?.kind === "command") return commandAllowed(root, operation);
   const target = tool.kind === "edit" ? "new" : "existing";
-  if (operation?.kind !== "file" || !withinWorktree(root, root, operation.path, target)) return false;
+  const contained = (path: string) => isAbsolute(path) && withinWorktree(root, root, path, target);
+  if (operation?.kind !== "file" || !contained(operation.path)) return false;
   return tool.locations == null || (Array.isArray(tool.locations) &&
     tool.locations.every((location) => antigravityToolRecord(location) && typeof location.path === "string" &&
-      withinWorktree(root, root, location.path, target) && resolve(root, location.path) === resolve(root, operation.path)));
+      contained(location.path) && resolve(location.path) === resolve(operation.path)));
 }
 
 /** agy 1.5.24 has a named MCP tool form and a lazy call_mcp_tool wrapper with an explicit
