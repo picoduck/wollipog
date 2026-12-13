@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  campaignAuthorityPreflight, campaignCodeOperationTargets, campaignWorkflowOwner, completeParentControlDecisions,
+  antigravityFileOperationKind, campaignAuthorityPreflight, campaignCodeOperationTargets, campaignWorkflowOwner, completeParentControlDecisions,
   resolveCampaignAuthority, validCampaignControl, credentialFormFloor, type CredentialScreenFact,
   fullControlStandingHumanRequired, humanRequiredRulesExist, FULL_CONTROL_DECLINED_CLASSES, type GovernancePolicy,
   fullControlAutomaticResponse, fullControlAutomaticResponseText, parseFullControlAutomaticResponse, FULL_CONTROL_ROOT_QUESTION_OWNER_ROUTE_MESSAGE,
@@ -661,3 +661,11 @@ test("Full Control routes in-scope CI reruns to the Orchestrator while Custom an
   assert.deepEqual([release.owner, release.basis, release.reason], ["human", "custom_policy", "custom_owner"]);
 });
 
+
+test("agy 1.5.x's edit_file is a single-file edit, and a Cwd-less command needs the runner's cwd", () => {
+  assert.equal(antigravityFileOperationKind("edit_file"), "edit");
+  assert.deepEqual(campaignCodeOperationTargets("edit_file", { kind: "file", path: "/repo/src/a.ts" }), { paths: ["/repo/src/a.ts"] });
+  assert.equal(campaignCodeOperationTargets("run_command", { kind: "command", input: "pwd" }), null);
+  assert.deepEqual(campaignCodeOperationTargets("run_command", { kind: "command", input: "pwd", cwd: "/repo", cwdSource: "acp_session" }),
+    { cwd: "/repo", paths: [] });
+});

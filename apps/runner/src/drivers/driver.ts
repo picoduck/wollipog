@@ -273,6 +273,10 @@ export interface DriverOptions {
   /** Sent once, ahead of the first prompt of a fresh ACP conversation that replaces a resume the
    * agent cannot make in this folder (Google Antigravity): the conversation so far. */
   acpConversationHandoff?: string;
+  /** The folder the conversation named by `resumeId` was created in, as the runner recorded it.
+   * Google Antigravity runs a Cwd-less command there, so a resume vouches for it only when it
+   * equals the launch cwd. */
+  acpResumedConversationCwd?: string;
   isolation?: SpawnIsolation;
   /** Runner-private durable descendant marker for one managed worktree. */
   descendantMarker?: string;

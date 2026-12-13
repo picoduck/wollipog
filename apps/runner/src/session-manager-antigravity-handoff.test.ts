@@ -176,6 +176,7 @@ test("a conversation created in another folder continues fresh in this one, seed
   try {
     assert.equal(f.ok, true);
     assert.equal(f.options?.resumeId, undefined, "agy would keep running commands in the old folder");
+    assert.equal(f.options?.acpResumedConversationCwd, undefined, "a fresh conversation proves its own folder");
     const handoff = f.options?.acpConversationHandoff ?? "";
     assert.match(handoff, new RegExp(`moved from ${f.elsewhere} to ${f.repoPath}`, "u"));
     assert.match(handoff, /user: Remember the code word HERON-42\.\nassistant: Noted, HERON-42\./u);
@@ -282,6 +283,7 @@ test("a handoff not yet delivered survives the replacement's parking or a runner
     // and the conversation so far must still reach it.
     const again = await f.relaunch();
     assert.equal(again.resumeId, "conv-b", "the replacement conversation is resumed, not replaced again");
+    assert.equal(again.acpResumedConversationCwd, f.repoPath, "the resume carries the folder conv-b was created in");
     assert.match(again.acpConversationHandoff ?? "", /user: Remember the code word HERON-42\./u);
     // Delivered: the agent accepted the prompt that carried it.
     f.callbacks.at(-1)!.onConversationHandoffDelivered?.();
@@ -305,6 +307,9 @@ for (const [name, conversationCwd, profile] of [
       assert.equal(f.options?.resumeId, "conv-a");
       assert.equal(f.options?.acpConversationHandoff, undefined);
       assert.equal(f.meta?.agentSessionId, "conv-a");
+      // Only a recorded folder reaches the client, which vouches for it only when it equals the cwd.
+      assert.equal(f.options?.acpResumedConversationCwd,
+        conversationCwd === "here" ? f.repoPath : conversationCwd === "elsewhere" ? f.elsewhere : undefined);
     } finally {
       f.cleanup();
     }

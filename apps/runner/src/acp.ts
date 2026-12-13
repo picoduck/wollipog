@@ -218,6 +218,10 @@ export class AcpClient {
   private readonly agentControlServerName?: string;
   private registeredAgentControlServer?: string;
   private sessionCwd?: string;
+  /** The folder agy created the active conversation in, when the runner knows it: agy runs every
+   * Cwd-less command there, whatever cwd a later resume names (see session-manager). */
+  private antigravityConversationCwd?: string;
+  private readonly resumedConversationCwd?: string;
   private antigravityWorktreeAutoAvailable = false;
   private antigravityWorktreeAutoSelected = false;
   private handoffQuiet = false;
@@ -233,6 +237,8 @@ export class AcpClient {
       artifactGuidance?: string;
       /** See `DriverOptions.acpConversationHandoff`: sent once, ahead of the first prompt. */
       conversationHandoff?: string;
+      /** See `DriverOptions.acpResumedConversationCwd`. */
+      resumedConversationCwd?: string;
       sessionContext?: AcpSessionContextConfig;
       isolation?: SpawnIsolation;
       reviewWriterCgroup?: import("./linux-cgroup.js").LinuxCgroupGroup;
@@ -261,6 +267,7 @@ export class AcpClient {
   ) {
     this.artifactGuidance = opts.artifactGuidance;
     this.conversationHandoff = opts.conversationHandoff;
+    this.resumedConversationCwd = opts.resumedConversationCwd;
     this.delegatesAntigravityPermissions = opts.compatibility?.profile === "antigravity" &&
       opts.compatibility.campaignOperationAttestation === true;
     this.assertAntigravityCampaignMode(opts.initialPermissionMode);
@@ -463,6 +470,7 @@ export class AcpClient {
 
   async newSession(cwd: string): Promise<string> {
     this.sessionCwd = cwd;
+    this.antigravityConversationCwd = cwd;
     this.antigravityQuestionCalls.clear();
     this.antigravityCommandCorrelation.clear();
     this.antigravityWorktreeAutoSelected = false;
@@ -500,6 +508,8 @@ export class AcpClient {
 
   async resumeSession(sessionId: string, cwd: string): Promise<string> {
     this.sessionCwd = cwd;
+    // agy keeps the folder a conversation was created in. Without a recorded match it is unknown.
+    this.antigravityConversationCwd = this.resumedConversationCwd === cwd ? cwd : undefined;
     this.antigravityQuestionCalls.clear();
     this.antigravityCommandCorrelation.clear();
     this.antigravityWorktreeAutoSelected = false;
@@ -1620,7 +1630,7 @@ export class AcpClient {
   private allowsAntigravityWorktreeTool(root: string, toolCall: unknown): boolean {
     if (antigravityWorktreeAgentControlCall(toolCall, this.registeredAgentControlServer)) return true;
     const { tool, refusal } = this.antigravityCommandCorrelation.permission(toolCall);
-    return !refusal && antigravityWorktreeAutoAllows(root, tool);
+    return !refusal && antigravityWorktreeAutoAllows(root, tool, this.antigravityConversationCwd);
   }
 
   private attestAntigravityPermission(toolCall: unknown, root: string, requestId: string) {
@@ -1632,11 +1642,12 @@ export class AcpClient {
       reportDrop(refusal);
       return { toolName: "run_command" };
     }
-    const context = antigravityPermissionContext(tool, root, reportDrop);
+    const context = antigravityPermissionContext(tool, root, reportDrop, this.antigravityConversationCwd);
     const operation = context?.operation;
     if (diagnostic && operation?.kind === "command" && operation.filesystem?.containment) {
       if (cwdFromUpdate) operation.cwdSource = "acp_tool_update";
-      const source = cwdFromUpdate ? "matched tool update" : "permission frame";
+      const source = cwdFromUpdate ? "matched tool update"
+        : operation.cwdSource === "acp_session" ? "conversation's working directory" : "permission frame";
       this.ev.onStderr(`Antigravity permission ${requestId} attested cwd from its ${source}.${suffix}`);
     }
     return context;
