@@ -468,11 +468,12 @@ function recordingResolver(calls: IsolationState[], fail?: (call: number) => Err
 
 const LINUX_ONLY = { skip: process.platform === "linux" ? false : "managed worktrees use Linux bubblewrap" };
 
-test("a Full Control child's confined command resolves the boundary its Antigravity launch verified", LINUX_ONLY, async () => {
+test("a Full Control child's confined command resolves the boundary its Antigravity launch verified", LINUX_ONLY, async (t) => {
   // A runner without its own isolation mode (provider) protects the managed worktree with bubblewrap
   // and preserves agy's state directory, which only Antigravity's verified profile names (#4973).
   const calls: IsolationState[] = [];
   const resolver = recordingResolver(calls);
+  t.after(resolver.cleanup);
   const f = await launchWith("here", "antigravity", { fullControlChild: true, isolation: resolver.resolve });
   try {
     assert.equal(f.ok, true);
@@ -497,13 +498,14 @@ test("a Full Control child's confined command resolves the boundary its Antigrav
     }
     // agy's preserved state lives in the fixture's HOME, never the test runner's.
     assert.equal(lstatSync(join(resolver.home, ".gemini/antigravity-cli/bin")).isDirectory(), true);
-  } finally { f.cleanup(); resolver.cleanup(); }
+  } finally { f.cleanup(); }
 });
 
-test("a confined command whose boundary cannot be prepared logs why and refuses with a content-free category", LINUX_ONLY, async () => {
+test("a confined command whose boundary cannot be prepared logs why and refuses with a content-free category", LINUX_ONLY, async (t) => {
   const calls: IsolationState[] = [];
   const hostPath = "/srv/example/private-worktree";
   const resolver = recordingResolver(calls, (call) => call === 2 ? new Error(`cannot protect ${hostPath}`) : undefined);
+  t.after(resolver.cleanup);
   const f = await launchWith("here", "antigravity", { fullControlChild: true, isolation: resolver.resolve });
   try {
     assert.equal(f.ok, true);
@@ -519,5 +521,5 @@ test("a confined command whose boundary cannot be prepared logs why and refuses 
     assert.deepEqual(logged, [{ event: "campaign_command_failed", sessionId: "s1", requestId: "r2",
       stage: "sandbox_boundary", error: `cannot protect ${hostPath}` }]);
     assert.ok(!f.logs.some((line) => line.includes(command)));
-  } finally { f.cleanup(); resolver.cleanup(); }
+  } finally { f.cleanup(); }
 });
