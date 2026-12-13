@@ -60,7 +60,7 @@ import type { OperatorVideoValidationPurpose } from "@wollipog/protocol";
 import { acknowledgementRepairFrame } from "./claude-cost-repair.js";
 import type { AgentPrincipal, HumanPrincipal } from "./identity.js";
 import type { PreparedCampaignLaunch } from "@wollipog/protocol";
-import type { CampaignDeliveryEvidence, CampaignWorkLedgerStore } from "./campaign-work-ledger-store.js";
+import { campaignIssueWorkerElsewhereRefusal, type CampaignDeliveryEvidence, type CampaignWorkLedgerStore } from "./campaign-work-ledger-store.js";
 import { evaluateCampaignAuthority, campaignBoundaryCurrent, authorizeFullControl, campaignClosureIssueHeld, campaignRepositoryLimits, campaignControlForRunner, campaignControlRevisionForRunner, campaignLaunchRepository, campaignOtherRepository, campaignScopeRepositories, carriedCampaignRepositories, resolvedCampaignLaunchRepository } from "./campaign-authority.js";
 import { campaignRefusedRepositories, campaignRepositoryOutsideLimit, campaignUnreadLocations } from "./campaign-authority.js";
 import { campaignBoundaryRepositoryAt, campaignRepositoryPlaces, launchBoundaryRepositories, type CampaignRepositoryPlace } from "./campaign-repository-boundary.js";
@@ -93,6 +93,7 @@ import { CONFLICTING_LAUNCH_REPOSITORIES_SCOPE_ERROR, scopeView, scopeSnapshot, 
   everyOutstandingScopeDecision, outstandingDecisionsBearOnScopeRequest, campaignAwaitsInitialScope, campaignScopeIsProposed, participantScope, participantScopeRefusal, repositoryOutsideBoundary, scopeRequestOutsideBoundary } from "./campaign-issue-scope.js";
 import { boundedDecisionString, boundedDecisionStringProblem, issueClosureRequestInvalid, issueClosureRequestInvalidFields, issueClosureScopeRefusal } from "./issue-closure-request-refusal.js";
 import { needsCampaignIssueScopeSeed } from "./campaign-issue-scope-seed.js";
+import { priorOccurrenceEvidence, priorOccurrenceLabels, priorOccurrenceTransfer } from "./campaign-issue-transfer.js";
 import { CAMPAIGN_SCOPE_ADMISSION_REFUSALS, type CampaignScopeAdmissionFailure, campaignScopeTargetFailureMessage, heldCampaignIssues, issueBoundary, issueEvidenceDigest, closureCandidateRefs, closureCampaignPullRequests, closureCrossRepositoryDelivery, closureCrossRepositoryPullRequests, closureDeliveryPullRequests, closureDeliveryGaps, closureEvidence, closureExcludedRefs, epicSourceApplies, followUpOriginEvidence, publicationEvidence, publicationEvidenceCheck, reservedPublicationSlots, scopePublicationRecommendation, scopeSettlements } from "./campaign-issue-authority.js";
 import { CODEX_EXEC_RETIRED_REASON, githubIssueClosureRefusal, isRetiredCodexExec, validIssueAdmission, campaignPublicationSafe, type CampaignPublicationAdmissionFailure,
   CAMPAIGN_PUBLICATION_ADMISSION_MESSAGES, CAMPAIGN_PUBLICATION_CORRECTABLE_FAILURES, type CampaignPullRequestRef } from "@wollipog/protocol";
@@ -356,6 +357,7 @@ import {
   type WorkflowDecisionResumeState,
   type DecisionOccurrenceRecord,
   FORGE_RECOVERABLE_ACTION_REVOCATION_ACTORS,
+  WorkflowDecisionRevocationRolledBack,
 } from "./db.js";
 import { questionPolicyAnswers } from "./question-policy.js";
 import type { SessionEvent } from "@wollipog/protocol";
@@ -495,6 +497,13 @@ export const GITHUB_MERGE_PREFLIGHT_TIMEOUT_MS = 45_000;
 export const GITLAB_MERGE_CLOSURES_TIMEOUT_MS = 40_000;
 /** #4067: one GraphQL read (30s), an origin check and a push (60s each), or a `gh pr merge` (30s). */
 export const FORGE_DECISION_ACTION_RUNNER_TIMEOUT_MS = 120_000;
+/** #5162: applying a carry-over reads its issue first, inside the deadline of the runner tool waiting
+ * on it (30 seconds on a runner without the longer one). The read gets 20 seconds, and a resolution
+ * that hasn't reached its commit 25 seconds after the read began applies nothing. */
+const CARRY_OVER_FACTS_READ_MS = 20_000;
+const CARRY_OVER_COMMIT_DEADLINE_MS = 25_000;
+const CARRY_OVER_TOO_SLOW = "Applying the carry-over took too long, so it was rolled back. Nothing changed and the decision is still pending; " +
+  "call resolve_descendant_workflow_decision again.";
 const LIFECYCLE_MERGE_RECHECK_MS = 60_000;
 const LIFECYCLE_MERGE_CHECK_WINDOW_MS = 24 * 60 * 60_000;
 
@@ -2530,6 +2539,10 @@ export class SessionsService {
     result: Promise<ServiceResult<WorkflowDecisionView>>;
   }>();
   private readonly automaticQuestions = new Map<string, Set<string>>();
+  /** #5162: the issue facts read for a carry-over the Orchestrator is applying, by occurrence, held
+   * only for the synchronous resolution that follows the read, with the monotonic deadline its commit
+   * must meet and whether its caller has gone. */
+  private readonly carryOverIssueFacts = new Map<string, { fact: CampaignIssueFacts; commitBy: number; abandoned?: () => boolean }>();
   /** Sessions with an in-flight lazy history fetch, so a burst of gapped live events fans into one. */
   private readonly hydrating = new Map<string, Promise<void>>();
   /** Sessions that saw another gap WHILE a fetch was in flight — forces one more pass afterward so a
@@ -9466,6 +9479,10 @@ export class SessionsService {
     if (session.archived && !options.unarchive) {
       return fail("unarchive the session before restarting it", 409);
     }
+    // #5162: a stopped worker keeps its open attempt, so relaunching it is a dispatch. Nothing awaits
+    // between this check and the `starting` write below, so a dispatch elsewhere can't slip between.
+    const competing = this.db.campaignWorkLedger.restartCompetition(sessionId);
+    if (competing) return fail(campaignIssueWorkerElsewhereRefusal(competing.repository, competing.issue), 409);
     if (session.parentSessionId && isTerminal(session.status)) {
       const parent = this.db.getSession(session.parentSessionId);
       if (parent) {
@@ -13697,6 +13714,24 @@ export class SessionsService {
       const refusal = repositoryOutsideBoundary(late.repository.toLowerCase());
       return { ok: false, status: refusal.status, error: refusal.error, errorDetails: refusal.errorDetails };
     }
+    // #5162: an issue this campaign carried over to a later occurrence is that occurrence's work now.
+    // No Orchestrator lineage takes it back, however it was first admitted; the owner still can.
+    const transferredOut = !human && Array.isArray(request?.additions) ? request.additions.map((ref) => ref && typeof ref.repository === "string" &&
+      Number.isSafeInteger(ref.number) ? { ref, to: this.db.campaignIssueTransferredOut(sessionId, ref.repository, ref.number) } : null)
+      .find((entry) => entry?.to) : undefined;
+    if (transferredOut) {
+      const refusal = CAMPAIGN_SCOPE_ADMISSION_REFUSALS.issue_transferred_out;
+      return { ok: false, status: refusal.status, error: refusal.message, errorDetails: { code: "issue_transferred_out", issue: transferredOut.ref.number,
+        repository: transferredOut.ref.repository.toLowerCase(), campaignSessionId: transferredOut.to!.toCampaignSessionId } };
+    }
+    if (request?.lineage?.kind === "prior_occurrence") {
+      // Carrying work over is the Orchestrator's own claim, checked against the server's records; a
+      // person adds an issue directly. Every scope participant must read the lineage in the snapshot.
+      if (human) return fail("Prior-occurrence lineage is for an Orchestrator's proposal; propose the issue without lineage.", 400);
+      const older = scopeParticipants(this.db, root).find((member) => !runnerSupportsProtocol(this.db.getRunner(member.runnerId)?.protocolVersion, "priorOccurrenceScopeLineage"));
+      if (older) return capabilityFail(runnerCapabilityRequirementError(this.db.getRunner(older.runnerId)?.protocolVersion,
+        "priorOccurrenceScopeLineage", "carrying work over from an earlier occurrence"));
+    }
     // Under the propose-then-check flow (#4282) the Orchestrator's own additions take its proposal
     // route, and so does its initial proposal even when it adds nothing. Epic and follow-up lineage
     // keep their own rules.
@@ -13778,6 +13813,12 @@ export class SessionsService {
       // too (#4267), never refused: the owner approves or denies the exact proposal, with any Maximum
       // Issues increase it needs, instead of retyping it in Campaign Status.
       let ownerReview: CampaignScopeOwnerReview | undefined;
+      // #5162: without a delegated scope boundary there is no authority to carry work over with, and
+      // the lineage is never left for a person to read as if the server had checked it.
+      if (snapshot.lineage?.kind === "prior_occurrence" && (!boundary || !boundary.operations.includes("campaign_issue_scope"))) {
+        const refusal = CAMPAIGN_SCOPE_ADMISSION_REFUSALS.prior_occurrence_not_authorized;
+        return { ok: false, status: refusal.status, error: refusal.message, errorDetails: { code: "prior_occurrence_not_authorized" } };
+      }
       if (!human && boundary && boundary.operations.includes("campaign_issue_scope")) {
         // Each refusal names the one condition that failed, in a fixed sentence and code (#2940).
         const refuse = (code: CampaignScopeAdmissionFailure, details: Record<string, number> = {}, message?: string): ServiceResult<WorkflowDecisionView> => {
@@ -13797,6 +13838,8 @@ export class SessionsService {
         if (toOwner) ownerReview = { cause: "lineage_missing" };
         let followUpAdmissionLog: Record<string, unknown> | undefined;
         let evidence: unknown = { removals: snapshot.removals, ...(snapshot.otherRepositories ? { otherRepositories: snapshot.otherRepositories } : {}) };
+        // A carry-over's issue labels, which resolution checks against the Human Required rules then in force (#5162).
+        let checkedLabels: string[] | undefined;
         if (grantReview || ownerReview) {
           // No admission: the decision is the owner's.
         } else if (additionCount && snapshot.lineage) {
@@ -13815,6 +13858,26 @@ export class SessionsService {
                 c.issue.number === n && c.issue.repository.toLowerCase() === epicRepository && ["umbrella", "sub_issue", "member_checklist"].includes(c.source))))) return refuse("epic_members_unverified");
               evidence = { epic, ...(named ? { repository: named } : {}), members: members.data?.candidates };
             }
+          } else if (snapshot.lineage.kind === "prior_occurrence") {
+            // #5162: one open launch-repository issue an earlier occurrence of this campaign's
+            // automation holds and has stopped working on. The facts are the server's own; resolution
+            // re-derives them and transfers the issue out of that campaign in the same write.
+            if (additionCount !== 1 || snapshot.additions.length !== 1 || snapshot.removals.length || otherAdditions ||
+                (snapshot.otherRepositories ?? []).some((group) => group.removals.length)) return refuse("prior_occurrence_not_single");
+            const issue = { repository: snapshot.repository, number: snapshot.additions[0]! };
+            const found = priorOccurrenceTransfer(this.db, latest, snapshot.lineage.campaignSessionId, issue);
+            if ("failure" in found) return refuse(found.failure, { issue: issue.number });
+            // The issue is still open, an issue, and carries no Human Required label (the selection floors).
+            const facts = await this.readLaunchIssueFacts(latest, issue.repository, issue.number);
+            if ("error" in facts) return fail(facts.error, 409);
+            if (facts.fact.kind !== "issue") return refuse("not_an_issue", { issue: issue.number });
+            if (facts.fact.state !== "open") return refuse("issue_not_open", { issue: issue.number });
+            checkedLabels = priorOccurrenceLabels(facts.fact.labels);
+            if (this.priorOccurrenceLabelRule(latest, checkedLabels)) return refuse("human_required_label", { issue: issue.number });
+            evidence = priorOccurrenceEvidence(found.transfer, checkedLabels);
+            followUpAdmissionLog = { event: "campaign_issue_admission", entryPoint: "scope_proposal", sessionId, requestId: request.requestId,
+              boundaryRevision: boundary.revision, scopeRevision: snapshot.expectedRevision, lineage: "prior_occurrence", outcome: "admitted",
+              fromCampaignSessionId: found.transfer.fromCampaignSessionId, automationId: found.transfer.automationId, issue: issue.number };
           } else {
             if (!boundary.issueAuthority!.relatedFollowUps) ownerReview = { cause: "follow_ups_not_authorized" };
             if (additionCount !== 1) return refuse("follow_up_not_single");
@@ -13878,7 +13941,8 @@ export class SessionsService {
           ownerReview.maxIssuesIncrease = { from: boundary.issueAuthority!.maxIssues, increase: requested - limit };
         }
         if (!grantReview && !ownerReview) {
-          snapshot.issueAdmission = { boundaryRevision: boundary.revision, evidenceDigest: issueEvidenceDigest(evidence) };
+          snapshot.issueAdmission = { boundaryRevision: boundary.revision, evidenceDigest: issueEvidenceDigest(evidence),
+            ...(checkedLabels ? { checkedLabels } : {}) };
           if (followUpAdmissionLog) this.log.info(JSON.stringify(followUpAdmissionLog));
         }
       }
@@ -13970,6 +14034,38 @@ export class SessionsService {
       return { error: `Could not resolve the epic's members in ${repository} through its Location. Check that Location's repository and gh or glab access, and the member list, or enter an explicit set of repository-qualified issues below.` };
     }
     return { candidates: inspection.candidates };
+  }
+
+  /** #5162: the refusal for an Orchestrator carry-over whose attempt is past its commit deadline or
+   * whose caller has gone, or null. A late attempt decides nothing: the approval transaction and every
+   * revocation of the decision ask this just before COMMIT and roll back, leaving it pending. */
+  private carryOverLate(occurrenceId: string): string | null {
+    const read = this.carryOverIssueFacts.get(occurrenceId);
+    return read && (performance.now() > read.commitBy || read.abandoned?.()) ? CARRY_OVER_TOO_SLOW : null;
+  }
+
+  /** Whether a Human Required issue label rule now in force covers a carry-over's checked labels in
+   * this campaign's place (#5162). Admission and resolution both ask, so a rule enabled in between
+   * refuses the transfer. */
+  private priorOccurrenceLabelRule(root: SessionView, labels: readonly string[]): boolean {
+    return humanRequiredIssueLabel(this.db.listGovernancePolicies(), { organizationId: this.db.sessionScope(root.id)?.organizationId,
+      runnerId: root.runnerId, workspaceId: root.workspaceId ?? undefined, agentId: root.agentId ?? undefined }, [...labels]) !== null;
+  }
+
+  /** One launch-repository issue's state and labels, read through the root's runner (#5162), or a
+   * fixed sentence when it can't be read; nothing is changed either way. */
+  private async readLaunchIssueFacts(root: SessionView, repository: string, number: number, timeoutMs = 60_000): Promise<{ fact: CampaignIssueFacts } | { error: string }> {
+    const unread = { error: "The forge could not report this issue's state and labels through the campaign runner. Nothing changed; " +
+      "check the runner's gh or glab access, then retry." };
+    try {
+      const requestId = `issue_scope_facts_${randomUUID()}`;
+      const response = await this.hub.requestFromRunner(root.runnerId, requestId, { type: "campaign_issue_scope", operation: "inspect", requestId,
+        sessionId: root.id, issues: [number], facts: true }, timeoutMs);
+      if (response.type !== "campaign_issue_scope_result" || !response.ok || response.sessionId !== root.id ||
+          response.repository?.toLowerCase() !== repository.toLowerCase() || !Array.isArray(response.issueFacts)) return unread;
+      const fact = response.issueFacts.find((candidate) => validCampaignIssueFacts(candidate) && candidate.number === number);
+      return fact ? { fact } : unread;
+    } catch { return unread; }
   }
 
   private async readScopeRepositoryFacts(root: SessionView, repository: string, numbers: readonly number[]):
@@ -17311,8 +17407,43 @@ export class SessionsService {
         return fail(`Campaign scope or affected work changed (${changed.join(", ")}). Refresh Campaign Status and request approval of a new exact proposal.`, 409);
       }
       if (!actor.id) return fail("An authenticated human identity is required for scope authorization", 403);
+      // #5162: a carry-over is re-derived inside the transaction that applies it and must be exactly
+      // the transfer its admission bound; whoever owns the decision, nothing else is transferred.
+      const carried = snapshot.lineage?.kind === "prior_occurrence" ? snapshot.lineage : undefined;
+      const priorOccurrence = carried ? () => {
+        const destination = this.db.getSession(childSessionId);
+        const found = destination && snapshot.additions.length === 1
+          ? priorOccurrenceTransfer(this.db, destination, carried.campaignSessionId, { repository: snapshot.repository, number: snapshot.additions[0]! }) : null;
+        if (!destination || !found || "failure" in found) return { refusal: `The earlier occurrence can no longer hand this issue over (${found && "failure" in found ? found.failure : "prior_occurrence_unrelated"})` };
+        const checkedLabels = snapshot.issueAdmission?.checkedLabels;
+        if (!snapshot.issueAdmission || !checkedLabels ||
+            issueEvidenceDigest(priorOccurrenceEvidence(found.transfer, checkedLabels)) !== snapshot.issueAdmission.evidenceDigest) {
+          return { refusal: "The earlier occurrence's scope or work on this issue changed since the carry-over was admitted" };
+        }
+        // The Orchestrator applies it on the issue as it reads now: still an open issue. Its labels now
+        // and those the floors read go against the Human Required rules in force now, so a label added
+        // or a rule enabled since admission sends the issue to its owner instead.
+        const current = authority === "orchestrator" ? this.carryOverIssueFacts.get(occurrenceId)?.fact : undefined;
+        if (authority === "orchestrator" && (!current || current.number !== snapshot.additions[0] || current.kind !== "issue" || current.state !== "open")) {
+          return { refusal: "The issue is no longer an open issue" };
+        }
+        if (this.priorOccurrenceLabelRule(destination, [...checkedLabels, ...current?.labels ?? []])) {
+          return { refusal: "A Human Required issue label rule now covers this issue, so only its owner can add it" };
+        }
+        return { transfer: found.transfer };
+      } : undefined;
+      // Applying a carry-over needs the issue read just before it (resolveDescendantRequestWithIssueFacts).
+      // Without that read nothing is decided, and the change stays pending.
+      if (carried && authority === "orchestrator" && !this.carryOverIssueFacts.has(occurrenceId)) {
+        return fail("This carry-over must be applied with resolve_descendant_workflow_decision, which reads the issue's current state and labels first.", 409);
+      }
+      // The caller's commit deadline, checked again just before COMMIT: everything it took to get there
+      // counts, and a miss rolls back with the decision still pending. A refusal from inside the
+      // transaction revokes the decision only while the attempt is still in time.
+      const commitGuard = this.carryOverIssueFacts.has(occurrenceId) ? () => this.carryOverLate(occurrenceId) : undefined;
       const approved = this.db.approveCampaignIssueScope(occurrenceId, authority === "orchestrator" ? issueBoundary(currentChild)!.authorizedByUserId : actor.id, now,
-        authority === "orchestrator" ? actor.id : undefined);
+        authority === "orchestrator" ? actor.id : undefined, priorOccurrence, commitGuard);
+      if ("refusal" in approved && approved.retryable) return fail(approved.refusal, 409);
       if ("refusal" in approved) {
         this.revokeWorkflowDecision(decision, { reason: "approval_refused_stale", triggeredBy: actor });
         return fail(`${approved.refusal}. Refresh Campaign Status and request approval of a new exact proposal.`, 409);
@@ -17333,6 +17464,14 @@ export class SessionsService {
       // Every child's view reads the committed scope, including ordinary children that are not
       // scope participants and may work on an issue this change revoked (#3363).
       for (const id of [childSessionId, ...this.db.campaignDescendantIds(childSessionId)]) this.hub.sessionChangedById(id);
+      if (carried) {
+        // The earlier occurrence lost the issue in the same write: its runners store the narrower
+        // scope, and its views show the released work item and why.
+        this.log.info(JSON.stringify({ event: "campaign_issue_transferred", fromCampaignSessionId: carried.campaignSessionId,
+          toCampaignSessionId: childSessionId, occurrenceId, repository: snapshot.repository, issue: snapshot.additions[0] }));
+        void this.synchronizeCampaignIssueScope(carried.campaignSessionId);
+        for (const id of [carried.campaignSessionId, ...this.db.campaignDescendantIds(carried.campaignSessionId)]) this.hub.sessionChangedById(id);
+      }
       // From the campaign as it read before this approval, so the decisions it revoked are seen
       // leaving and reach the Orchestrator with their reason (#3916).
       this.publishCampaignAttentionTransition(currentParent);
@@ -20248,6 +20387,13 @@ export class SessionsService {
     // as this server revocation (#3917). The read and the write below run without yielding.
     const current = this.db.workflowDecisionByOccurrence(decision.occurrenceId);
     if (current?.status !== "pending" && current?.status !== "approved") return;
+    // An Orchestrator carry-over in flight (#5162) revokes only in time: asked before, and again inside
+    // the revocation's transaction just before COMMIT, a late attempt rolls back and throws, and
+    // resolveDescendantRequestWithIssueFacts answers it with the decision still pending.
+    const carryOverGuard = this.carryOverIssueFacts.has(decision.occurrenceId)
+      ? () => this.carryOverLate(decision.occurrenceId) : undefined;
+    const late = carryOverGuard?.();
+    if (late) throw new WorkflowDecisionRevocationRolledBack(late);
     const now = Date.now();
     const controllerBefore = this.db.getSession(decision.controllingSessionId);
     const mergeCheck = scheduleMergeCheck && current.status === "approved" ? {
@@ -20255,7 +20401,7 @@ export class SessionsService {
       expiresAt: now + LIFECYCLE_MERGE_CHECK_WINDOW_MS,
       audit: () => this.recordWorkflowDecisionRevocation(current, cause, now, rationale),
     } : undefined;
-    this.db.markWorkflowDecisionRevoked(decision.occurrenceId, now, oweRestartNotice, false, mergeCheck);
+    this.db.markWorkflowDecisionRevoked(decision.occurrenceId, now, oweRestartNotice, false, mergeCheck, carryOverGuard);
     this.settleWorkflowDecisionPause(decision.sessionId, decision.occurrenceId, now);
     if (!mergeCheck) this.recordWorkflowDecisionRevocation(current, cause, now, rationale);
     this.hub.sessionChangedById(decision.sessionId);
@@ -21338,6 +21484,58 @@ export class SessionsService {
       requests: [...durableTyped, ...generic],
       ...(blockedChildren.length ? { blockedChildren } : {}),
     });
+  }
+
+  /** {@link resolveDescendantRequest}, first reading the issue a prior-occurrence carry-over adds
+   * through the destination's runner when the Orchestrator applies it (#5162). Its state and labels
+   * then are what the change is checked against: a Human Required label added since admission sends
+   * the issue to its owner. Nothing awaits between this read and the transaction that applies it.
+   *
+   * The caller is waiting on its own deadline (the runner tool's request, 30 seconds on a runner that
+   * predates a longer one), so the read is bounded well inside it. The commit deadline, on a monotonic
+   * clock from the start of the read, is checked inside the approval transaction, and inside any
+   * revocation of the decision, just before COMMIT: past it, or with the caller's connection already
+   * closed, that transaction rolls back and the decision stays pending. That check is the control
+   * plane's alone and promises nothing about the caller's clock: a write that commits in time can
+   * still reach a caller after its own deadline, or not at all. A caller therefore treats any transport
+   * error, a timeout included, as an unknown outcome and reads the decision with get_workflow_decision
+   * before trying again. */
+  async resolveDescendantRequestWithIssueFacts(
+    parentSessionId: string,
+    childSessionId: string,
+    occurrenceId: string,
+    resolution: DescendantRequestResolution,
+    canAccess: (sessionId: string) => boolean,
+    limits: { readMs?: number; commitMs?: number; abandoned?: () => boolean } = {},
+  ): Promise<ServiceResult<SessionView & { approvedAction?: WorkflowDecisionView["approvedAction"] }>> {
+    const { readMs = CARRY_OVER_FACTS_READ_MS, commitMs = CARRY_OVER_COMMIT_DEADLINE_MS, abandoned } = limits;
+    const decision = this.db.workflowDecisionByOccurrence(occurrenceId);
+    const snapshot = decision?.resourceSnapshot;
+    const root = this.db.getSession(childSessionId);
+    const carryOver = resolution.action === "resolve_workflow_decision" && resolution.outcome === "approve" && root &&
+      decision?.sessionId === childSessionId && decision.controllingSessionId === parentSessionId &&
+      canAccess(parentSessionId) && canAccess(childSessionId) && snapshot?.category === "campaign_issue_scope" &&
+      snapshot.lineage?.kind === "prior_occurrence" && snapshot.additions.length === 1;
+    if (!carryOver) return this.resolveDescendantRequest(parentSessionId, childSessionId, occurrenceId, resolution, canAccess);
+    const commitBy = performance.now() + commitMs;
+    const facts = await this.readLaunchIssueFacts(root, snapshot.repository, snapshot.additions[0]!, readMs);
+    if ("error" in facts) return fail(facts.error, 409);
+    // An early exit only; the check that decides runs inside the transaction, just before COMMIT. The
+    // read awaited, so another request may have settled the decision meanwhile: say what it is now.
+    if (performance.now() > commitBy || abandoned?.()) {
+      const now = this.db.workflowDecisionByOccurrence(occurrenceId)?.status;
+      return fail(now === "pending" ? CARRY_OVER_TOO_SLOW : "Reading the issue took too long, so this attempt applied nothing. " +
+        `The decision is now ${now ?? "gone"}; read it with get_workflow_decision before doing anything else.`, 409);
+    }
+    this.carryOverIssueFacts.set(occurrenceId, { fact: facts.fact, commitBy, ...(abandoned ? { abandoned } : {}) });
+    try {
+      return this.resolveDescendantRequest(parentSessionId, childSessionId, occurrenceId, resolution, canAccess);
+    } catch (error) {
+      if (error instanceof WorkflowDecisionRevocationRolledBack) return fail(error.message, 409);
+      throw error;
+    } finally {
+      this.carryOverIssueFacts.delete(occurrenceId);
+    }
   }
 
   resolveDescendantRequest(

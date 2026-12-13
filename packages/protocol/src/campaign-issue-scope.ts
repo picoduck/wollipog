@@ -257,7 +257,12 @@ export function validIssueAdmission(value: unknown): boolean {
      Number.isSafeInteger(r.checkRunId) && (r.checkRunId as number) > 0 &&
      typeof r.checkName === "string" && r.checkName.trim().length > 0 && r.checkName.length <= 512 &&
      typeof r.headSha === "string" && /^[0-9a-f]{40}$/u.test(r.headSha)));
-  return related && Object.keys(v).every((key) => ["boundaryRevision", "evidenceDigest", "publicationAuthority", "relatedness"].includes(key)) &&
+  // #5162: within CAMPAIGN_ISSUE_FACT_LIMITS (100 labels of up to 255 characters), the facts they were read from.
+  const labels = v.checkedLabels;
+  const validLabels = labels === undefined || Array.isArray(labels) && labels.length <= 100 &&
+    labels.every((label) => typeof label === "string" && label.length > 0 && label.length <= 255);
+  return related && validLabels &&
+    Object.keys(v).every((key) => ["boundaryRevision", "evidenceDigest", "publicationAuthority", "relatedness", "checkedLabels"].includes(key)) &&
     (p === undefined || Boolean(p && typeof p === "object" && Object.keys(p).length === 2 &&
       typeof p.authorizedByUserId === "string" && p.authorizedByUserId.length > 0 && p.authorizedByUserId.length <= 256 &&
       typeof p.objectiveDigest === "string" && /^[0-9a-f]{64}$/u.test(p.objectiveDigest))) &&
@@ -317,6 +322,9 @@ export function validIssueLineage(value: unknown): boolean {
   if (!value || typeof value !== "object") return false;
   const v = value as Record<string, unknown>;
   if (v.kind === "selection") return Object.keys(v).length === 1;
+  // #5162: the earlier occurrence's root session; the server derives every other fact.
+  if (v.kind === "prior_occurrence") return Object.keys(v).length === 2 && typeof v.campaignSessionId === "string" &&
+    v.campaignSessionId.length > 0 && v.campaignSessionId.length <= 256;
   // An epic's `repository` names one outside the launch repository (#4118).
   if (v.kind === "epic") return Object.keys(v).every((key) => ["kind", "epic", "repository"].includes(key)) && Number.isSafeInteger(v.epic) && (v.epic as number) > 0 &&
     (v.repository === undefined || typeof v.repository === "string" && campaignRepositoryLocation(v.repository) !== null);

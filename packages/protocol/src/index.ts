@@ -572,6 +572,11 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
   closureCampaignPullRequests: 360,
   /** v426 runner applies and echoes `campaignPullRequests` on GitLab issue closures (#5100). */
   gitlabClosureCampaignPullRequests: 426,
+  /** v427 (#5162): `lineage: {kind: "prior_occurrence"}` on request_campaign_issue_scope_change, which
+   * carries one unfinished issue over from an earlier occurrence of the same automation. Checked
+   * against the control plane by the runner, and against every scope participant's runner by the
+   * control plane, because an older reader rejects the lineage in a stored snapshot. */
+  priorOccurrenceScopeLineage: 427,
   closureApprovalSteering: 360,
   /** v282 runner delivers a Full Control standing dismissal or decline with text naming the policy
    * rather than a person (#4063). Older runners keep the fixed text and the separate notices. */
@@ -4842,9 +4847,13 @@ export interface CampaignIssueScopeRequest {
   removals: CampaignIssueRef[];
   explanation: string;
   /** `selection` fills the owner's selection from the first message's scope grant (#4103). Under a
-   * healthy selection grant a proposal without lineage takes the same route. */
+   * healthy selection grant a proposal without lineage takes the same route. `prior_occurrence`
+   * (#5162, v427) carries one unfinished issue over from `campaignSessionId`, an earlier root of the
+   * automation that started this campaign; the server verifies everything else and transfers the
+   * issue out of that campaign when the change is applied. */
   lineage?: { kind: "epic"; epic: number; /** The epic's repository, defaulting to the launch repository (#4118). */ repository?: string } |
-    { kind: "follow_up"; publicationOccurrenceId: string } | { kind: "selection" };
+    { kind: "follow_up"; publicationOccurrenceId: string } | { kind: "selection" } |
+    { kind: "prior_occurrence"; campaignSessionId: string };
   /** The Orchestrator's structured proposal (#4282, protocol 308): each addition's origin and
    * rationale, the count, constraints and withheld operations it read from the owner's message. */
   proposal?: import("./scope-proposal.js").CampaignScopeProposalInput;
@@ -4879,6 +4888,9 @@ export interface CampaignIssueAdmission {
   evidenceDigest: string;
   /** Original publication authority survives compatible reauthorization, never a new grant. */
   publicationAuthority?: { authorizedByUserId: string; objectiveDigest: string };
+  /** A prior-occurrence carry-over's issue labels as its floors read them, sorted and bound by the
+   * evidence digest (#5162). Resolution checks them against the Human Required rules then in force. */
+  checkedLabels?: string[];
 }
 
 export interface CampaignIssueScopeSnapshot {

@@ -166,6 +166,7 @@ export function scopeRequestOutsideBoundary(root: SessionView, request: Campaign
 function canonicalLineage(lineage: NonNullable<CampaignIssueScopeRequest["lineage"]>, launch: string): NonNullable<CampaignIssueScopeRequest["lineage"]> {
   if (lineage.kind === "selection") return { kind: "selection" };
   if (lineage.kind === "follow_up") return { kind: "follow_up", publicationOccurrenceId: lineage.publicationOccurrenceId };
+  if (lineage.kind === "prior_occurrence") return { kind: "prior_occurrence", campaignSessionId: lineage.campaignSessionId };
   const repository = lineage.repository?.toLowerCase();
   return { kind: "epic", epic: lineage.epic, ...(repository && repository !== launch ? { repository } : {}) };
 }

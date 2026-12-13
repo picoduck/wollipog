@@ -582,6 +582,24 @@ test("descendant merge resolution returns the server action before consumption (
   assert.equal(calls.length, 1, "the resolution response suffices; no inferred or separately reconstructed command");
 });
 
+test("descendant decision resolution waits past the control plane's carry-over commit deadline (#5162)", async () => {
+  // Applying a carry-over reads its issue through the forge first and commits within 25 seconds of
+  // that read or applies nothing; the tool must not give up before then and report a failure.
+  const { deps } = makeDeps(() => ({ status: 200, body: { id: "root" } }));
+  deps.orchestrator = true;
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  const deadlines: number[] = [];
+  AbortSignal.timeout = (ms: number) => { deadlines.push(ms); return timeout(ms); };
+  try {
+    const result = await callTool(deps, "resolve_descendant_workflow_decision", { sessionId: "root", occurrenceId: "workflow_1", outcome: "approve" });
+    assert.equal(result.isError, undefined);
+  } finally {
+    AbortSignal.timeout = timeout;
+  }
+  assert.equal(deadlines.length, 1);
+  assert.ok(deadlines[0]! >= 75_000, `the request deadline is ${deadlines[0]} ms`);
+});
+
 test("descendant decision resolution and child verification return a compact child, not its full session view", async () => {
   // The control plane answers both routes with the child's full SessionView; a realistic one
   // carries a large slash-command catalog and job history that overflowed tool results (#3080).

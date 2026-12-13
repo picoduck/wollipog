@@ -62,6 +62,7 @@ import {
   validProviderHomeLaunchRefusal, validProviderHomeWait, validWorktreeSwitch,
 } from "@wollipog/protocol";
 import { sessionCommandPermissions, withHoldAdviceFor } from "./session-command-permissions.js";
+import type { PriorOccurrenceTransfer } from "./campaign-issue-transfer.js";
 import { evaluateCampaignAuthority, boundaryWithScopedEpics, campaignAwaitsFirstMessageOrInitialScope, campaignDispatchScopeRefusal, campaignBoundaryCurrent, campaignIssueInScope, campaignLaunchRepository, campaignOtherRepository, campaignRefusedRepositories, campaignRepositoryLimits, campaignRepositoryOutsideLimit, campaignScopeRepositories, campaignOwnerId, campaignUnreadLocations, remintCampaignBoundary, rememberRefusedRepositories, resolvedCampaignLaunchRepository } from "./campaign-authority.js";
 import { campaignBoundaryRepositoryAt, campaignLocationRepository, campaignRepositoryPlaces, limitedLaunchLocations } from "./campaign-repository-boundary.js";
 import { genericRequestScreenData, storedCredentialScreenFact } from "./credential-screen.js";
@@ -407,7 +408,7 @@ import {
 import type { DurableBackgroundPushDelivery, PushAudience, PushServiceOutcome } from "./web-push.js";
 import { matchWorkspaceId, matchWorkspaceIds, workspacePathsEqual } from "./workspace-match.js";
 import { installMaintenanceIndexes } from "./maintenance-indexes.js";
-import { CAMPAIGN_WORK_LEDGER_SCHEMA, CampaignWorkLedgerStore } from "./campaign-work-ledger-store.js";
+import { CAMPAIGN_WORK_LEDGER_SCHEMA, CampaignWorkLedgerStore, campaignIssueWorkerElsewhereRefusal } from "./campaign-work-ledger-store.js";
 import { CAMPAIGN_RECOVERY_SCHEMA, CampaignRecoveryStore, type CampaignRecoveryVerifiedReport } from "./campaign-recovery-store.js";
 import { RECOVERY_PROMPT_PREFIX, recoveryDecisionRefs } from "./campaign-recovery-decision.js";
 import { CAMPAIGN_HANDOFF_QUESTION_KEY, CAMPAIGN_HANDOFF_TITLE, isCampaignHandoffQuestion } from "@wollipog/protocol";
@@ -2254,6 +2255,27 @@ CREATE TABLE IF NOT EXISTS automation_session_origins (
 );
 CREATE INDEX IF NOT EXISTS idx_automation_session_origins_execution
   ON automation_session_origins(execution_id, session_id);
+
+-- #5162: an issue a later occurrence of the same automation carried over from an earlier one. Written
+-- in the transaction that applies the destination's scope change (occurrence_id) and removes the
+-- issue from the source's scope, it is the audit of the ownership transfer and keeps the source from
+-- taking the issue back on its own authority. The row belongs to the source: deleting the destination
+-- leaves it, so the source still can't reclaim the issue, and to_campaign_session_id is plain history.
+CREATE TABLE IF NOT EXISTS campaign_issue_transfers (
+  occurrence_id             TEXT PRIMARY KEY,
+  automation_id             TEXT NOT NULL,
+  repository                TEXT NOT NULL,
+  issue_number              INTEGER NOT NULL,
+  from_campaign_session_id  TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  to_campaign_session_id    TEXT NOT NULL,
+  source_scope_revision     INTEGER NOT NULL, -- the revision the carry-over wrote in the source
+  work_item_ids_json        TEXT NOT NULL,
+  transferred_at            INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_campaign_issue_transfers_from
+  ON campaign_issue_transfers(from_campaign_session_id, repository, issue_number);
+CREATE INDEX IF NOT EXISTS idx_campaign_issue_transfers_to
+  ON campaign_issue_transfers(to_campaign_session_id);
 
 CREATE TABLE IF NOT EXISTS outbound_event_subscriptions (
   subscription_id       TEXT PRIMARY KEY,
@@ -5921,6 +5943,10 @@ export type UnreadReleaseSettle = (root: SessionView, revoked: WorkflowDecisionV
  * holds (#4319). Its own message names no session. A caller that knows who asked names, through
  * `describe`, only the sessions that person can see, and counts the rest: the sessions are found by
  * runner and workspace, so they may be outside what the remover may read. */
+/** A revocation a caller's deadline rolled back before COMMIT (#5162): the decision is unchanged, and
+ * the message is the caller's refusal. */
+export class WorkflowDecisionRevocationRolledBack extends Error {}
+
 export class OccupiedUnreadLocationError extends Error {
   constructor(readonly locationNames: string[], readonly sessions: Array<{ id: string; title: string }>) {
     super(OccupiedUnreadLocationError.sentence(locationNames, [], sessions.length));
@@ -6623,7 +6649,13 @@ export class ControlPlaneDb {
       admitDispatch: (campaignId, issue) => {
         // A row, not a SessionView: the view embeds the campaign projection, which reads the ledger.
         const row = this.stmt("SELECT orchestrator_policy FROM sessions WHERE id=?").get(campaignId) as { orchestrator_policy: string | null } | undefined;
-        return campaignDispatchScopeRefusal(orchestratorCampaignPolicyFromJson(row?.orchestrator_policy ?? null) ?? undefined, issue);
+        const outside = campaignDispatchScopeRefusal(orchestratorCampaignPolicyFromJson(row?.orchestrator_policy ?? null) ?? undefined, issue);
+        if (outside || !issue) return outside;
+        // #5162: two campaigns may both hold an issue (a person can approve that), but never both have
+        // a worker on it. Checked in the same write that opens the attempt, so two campaigns can't race.
+        // The refusal names no campaign or session: the caller may have no access to either.
+        const competing = this.campaignWorkLedger.liveIssueWorkersElsewhere(campaignId, issue.repository, issue.number).length > 0;
+        return competing ? campaignIssueWorkerElsewhereRefusal(issue.repository, issue.number) : null;
       },
       acceptFollowUp: (campaignId, workItemId, subject, content) => {
         // A follow-up admitted past the limit stays bound to the approval that admitted it: another
@@ -18579,15 +18611,93 @@ export class ControlPlaneDb {
   }
 
   /** Whether another active campaign holds `issue` (#4103): an active root campaign other than
-   * `rootId` whose scope names it, or whose work ledger has a committed work item for it. */
-  issueHeldByOtherCampaign(rootId: string, repository: string, issue: number): boolean {
+   * `rootId` whose scope names it, or whose work ledger has a committed work item for it. `except`
+   * leaves out the one campaign a carry-over takes the issue from (#5162). */
+  issueHeldByOtherCampaign(rootId: string, repository: string, issue: number, except?: string): boolean {
     const wanted = repository.toLowerCase();
-    const active = new Set(this.listOrchestratorCampaignSessionIds().filter((id) => id !== rootId));
+    const active = new Set(this.listOrchestratorCampaignSessionIds().filter((id) => id !== rootId && id !== except));
     for (const id of active) {
       const scope = this.getSession(id)?.orchestratorPolicy?.issueScope;
       if (scope && campaignScopeHolds(scope, { repository: wanted, number: issue })) return true;
     }
-    return this.campaignWorkLedger.campaignsWithCommittedIssue(wanted, issue).some((id) => active.has(id));
+    // An item a campaign records after carrying the issue over claims nothing while that campaign
+    // can't dispatch it (#5162): its Full Control scope check refuses the issue. A campaign switched to
+    // Custom, or given the issue back, can dispatch it again, so its item counts again.
+    return this.campaignWorkLedger.campaignsWithCommittedIssue(wanted, issue).some((id) => active.has(id) &&
+      !(this.campaignIssueTransferredOut(id, wanted, issue) && this.campaignDispatchRefusesIssue(id, { repository: wanted, number: issue })));
+  }
+
+  /** Whether this campaign's dispatch scope check refuses work on `issue` (#4062), read from the row. */
+  private campaignDispatchRefusesIssue(campaignId: string, issue: CampaignIssueRef): boolean {
+    const row = this.stmt("SELECT orchestrator_policy FROM sessions WHERE id=?").get(campaignId) as { orchestrator_policy: string | null } | undefined;
+    return campaignDispatchScopeRefusal(orchestratorCampaignPolicyFromJson(row?.orchestrator_policy ?? null) ?? undefined, issue) !== null;
+  }
+
+  /** The later occurrence this campaign carried `issue` over to (#5162), or null. */
+  campaignIssueTransferredOut(rootId: string, repository: string, issue: number): { toCampaignSessionId: string; occurrenceId: string } | null {
+    const row = this.stmt(`SELECT to_campaign_session_id, occurrence_id FROM campaign_issue_transfers
+      WHERE from_campaign_session_id=? AND repository=? AND issue_number=? ORDER BY transferred_at DESC, occurrence_id LIMIT 1`)
+      .get(rootId, repository.toLowerCase(), issue) as { to_campaign_session_id: string; occurrence_id: string } | undefined;
+    return row ? { toCampaignSessionId: row.to_campaign_session_id, occurrenceId: row.occurrence_id } : null;
+  }
+
+  /** The audit of every carry-over into or out of this campaign (#5162), oldest first. */
+  campaignIssueTransfers(rootId: string): Array<{ occurrenceId: string; automationId: string; issue: { repository: string; number: number };
+    fromCampaignSessionId: string; toCampaignSessionId: string; sourceScopeRevision: number; workItemIds: string[]; transferredAt: number }> {
+    return (this.stmt(`SELECT * FROM campaign_issue_transfers WHERE from_campaign_session_id=? OR to_campaign_session_id=?
+      ORDER BY transferred_at, occurrence_id`).all(rootId, rootId) as Array<{ occurrence_id: string; automation_id: string; repository: string;
+        issue_number: number; from_campaign_session_id: string; to_campaign_session_id: string; source_scope_revision: number;
+        work_item_ids_json: string; transferred_at: number }>)
+      .map((row) => ({ occurrenceId: row.occurrence_id, automationId: row.automation_id, issue: { repository: row.repository, number: row.issue_number },
+        fromCampaignSessionId: row.from_campaign_session_id, toCampaignSessionId: row.to_campaign_session_id, sourceScopeRevision: row.source_scope_revision,
+        workItemIds: JSON.parse(row.work_item_ids_json) as string[], transferredAt: row.transferred_at }));
+  }
+
+  /** Take `issue` out of the earlier occurrence's scope and work (#5162), inside the transaction that
+   * applies the later occurrence's scope change `occurrenceId`. The source keeps its human provenance;
+   * the disposition names the destination root and occurrence, as an Orchestrator's own scope change
+   * names its own, and its boundary moves to the new scope revision so its standing authority over
+   * its other work stays current. Its committed items tracking the issue become `scope_removed`,
+   * which also closes any open attempt as abandoned; the eligibility check has already refused any
+   * whose session could resume. Throws, rolling everything back, when any part can't be written. */
+  private transferCampaignIssueOut(transfer: PriorOccurrenceTransfer, toRootId: string, occurrenceId: string, now: number): void {
+    const source = this.getSession(transfer.fromCampaignSessionId);
+    const policy = source?.orchestratorPolicy;
+    const held = policy?.issueScope;
+    const control = policy?.control;
+    if (!source || !held || control?.mode !== "full_control" || held.revision !== transfer.fromScopeRevision) {
+      throw new Error("The earlier occurrence's scope changed during the carry-over");
+    }
+    const kept = campaignScopeIssues(held).filter((ref) => !(ref.repository === transfer.issue.repository && ref.number === transfer.issue.number));
+    const scope: import("@wollipog/protocol").CampaignIssueScope = campaignScopeWithIssues({ repository: held.repository, issueNumbers: [],
+      revision: held.revision + 1, authorizedByUserId: held.authorizedByUserId, authorizedAt: held.authorizedAt,
+      disposition: { bySessionId: toRootId, at: now, occurrenceId, boundaryRevision: control.boundary.revision } }, kept);
+    for (const id of [source.id, ...this.campaignDescendantIds(source.id)]) {
+      const memberPolicy = this.sessionOrchestratorPolicy(id);
+      if (!memberPolicy) continue;
+      const member = this.getSession(id)!;
+      // Each participant holds its own Location repository's part, as approveCampaignIssueScope writes it.
+      const memberRepository = id === source.id ? null : this.campaignParticipantRepository(source, member);
+      const memberScope = id === source.id ? scope : memberRepository ? campaignScopeForRepository(scope, memberRepository)
+        : { ...campaignScopeForRepository(scope, scope.repository), issueNumbers: [] };
+      memberPolicy.issueNumbers = [...memberScope.issueNumbers];
+      memberPolicy.issueScope = memberScope;
+      if (memberPolicy.control?.mode === "full_control") {
+        memberPolicy.control = { ...memberPolicy.control, boundary: boundaryWithScopedEpics(memberPolicy.control.boundary, scope) };
+        memberPolicy.control.boundary.issueScopeRevision = scope.revision;
+        if (memberPolicy.control.boundary.evidenceAuthority) memberPolicy.control.boundary.evidenceAuthority.issueScopeRevision = scope.revision;
+      }
+      this.stmt("UPDATE sessions SET orchestrator_policy=?, updated_at=? WHERE id=?").run(JSON.stringify(memberPolicy), now, id);
+    }
+    const reason = `Carried over to ${toRootId}, a later occurrence of the same automation, by scope change ${occurrenceId}.`;
+    for (const workItemId of transfer.workItemIds) {
+      const removed = this.campaignWorkLedger.updateItem(source.id, toRootId, { workItemId, commitment: { state: "scope_removed", reason } }, now);
+      if (!removed.ok) throw new Error(`The earlier occurrence's work item could not be released: ${removed.error}`);
+    }
+    this.stmt(`INSERT INTO campaign_issue_transfers (occurrence_id, automation_id, repository, issue_number, from_campaign_session_id,
+        to_campaign_session_id, source_scope_revision, work_item_ids_json, transferred_at) VALUES (?,?,?,?,?,?,?,?,?)`)
+      .run(occurrenceId, transfer.automationId, transfer.issue.repository, transfer.issue.number, source.id, toRootId, scope.revision,
+        JSON.stringify(transfer.workItemIds), now);
   }
 
   /** Campaign Status's repository boundary (#4117): each entry's Locations with their current
@@ -19468,8 +19578,12 @@ export class ControlPlaneDb {
    * It revokes the outstanding decisions the exact approved snapshot names as affected (#3915). A
    * Human's approval under Full Control re-authorizes the boundary. Only existing independent
    * human approvals survive that revision; pending and delegated decisions are revoked. */
-  approveCampaignIssueScope(occurrenceId: string, userId: string, now: number, agentSessionId?: string):
-    { decision: WorkflowDecisionView; revoked: WorkflowDecisionView[] } | { refusal: string } {
+  approveCampaignIssueScope(occurrenceId: string, userId: string, now: number, agentSessionId?: string,
+    priorOccurrence?: () => { transfer: PriorOccurrenceTransfer } | { refusal: string },
+    /** #5162: asked last, just before COMMIT; a sentence rolls everything back as a retryable refusal
+     * that leaves the decision pending (a caller's deadline that passed while this ran). */
+    commitGuard?: () => string | null):
+    { decision: WorkflowDecisionView; revoked: WorkflowDecisionView[] } | { refusal: string; retryable?: true } {
     this.db.exec("BEGIN IMMEDIATE");
     const refuse = (refusal: string) => { this.db.exec("ROLLBACK"); return { refusal }; };
     try {
@@ -19510,6 +19624,15 @@ export class ControlPlaneDb {
       // Every repository the change names must still be one of the campaign's (#4118).
       const repositories = new Set([snapshot.repository, ...campaignScopeRepositories(root).map((entry) => entry.repository)]);
       if (after.some((issue) => !repositories.has(issue.repository))) return refuse("A proposed issue's repository left the campaign boundary");
+      // A carry-over from an earlier occurrence (#5162) applies only when the caller re-derives, inside
+      // this transaction, exactly the transfer its admission bound. The source loses the issue below,
+      // in the same write, so no other campaign or the source itself can act on it in between.
+      let transfer: PriorOccurrenceTransfer | undefined;
+      if (snapshot.lineage?.kind === "prior_occurrence") {
+        const checked = priorOccurrence?.();
+        if (!checked || "refusal" in checked) return refuse(checked?.refusal ?? "The carry-over from the earlier occurrence can't be verified");
+        transfer = checked.transfer;
+      }
       const scope: import("@wollipog/protocol").CampaignIssueScope = campaignScopeWithIssues({ repository: snapshot.repository,
         issueNumbers: [], revision: snapshot.expectedRevision + 1, authorizedByUserId: userId,
         authorizedAt: agentSessionId ? policy.issueScope!.authorizedAt : now,
@@ -19603,6 +19726,7 @@ export class ControlPlaneDb {
         this.stmt("UPDATE sessions SET orchestrator_policy=?, updated_at=? WHERE id=?").run(JSON.stringify(memberPolicy), now, id);
       }
       if (derivedFollowUps !== undefined && this.campaignBudgets.view(root.id)) this.campaignBudgets.setFollowUpLimit(root.id, derivedFollowUps);
+      if (transfer) this.transferCampaignIssueOut(transfer, root.id, occurrenceId, now);
       if (reminted?.mode === "full_control" && Number(this.stmt(`UPDATE sessions SET parent_control_policy_revision=parent_control_policy_revision+1
           WHERE id=? AND parent_control_policy_revision=?`).run(root.id, boundary!.revision).changes) !== 1) {
         throw new Error("Campaign authority changed concurrently");
@@ -19633,6 +19757,8 @@ export class ControlPlaneDb {
       // listed: a person's Full Control approval revokes whatever is outstanding now.
       this.stmt("UPDATE workflow_decisions SET scope_revoked_decisions=? WHERE occurrence_id=?")
         .run(JSON.stringify(revoked.map((stale) => stale.occurrenceId).sort()), occurrenceId);
+      const late = commitGuard?.();
+      if (late) return { ...refuse(late), retryable: true as const };
       this.db.exec("COMMIT");
       return { decision: this.workflowDecisionByOccurrence(occurrenceId)!, revoked };
     } catch (error) { this.db.exec("ROLLBACK"); throw error; }
@@ -19642,10 +19768,20 @@ export class ControlPlaneDb {
    * by exactly one consumed scope decision of this campaign, in this repository, that neither added
    * nor removed `issue` (#3915). An approved issue closure bound to `fromRevision` then still names
    * the same authority over its issue. A revision written any other way (a launch, a first message,
-   * a Full Control authorization) has no such record, and the answer is no. */
+   * a Full Control authorization) has no such record, and the answer is no. A carry-over to a later
+   * occurrence (#5162) writes its revision with a transfer record instead, which removes only the one
+   * launch-repository issue it names. */
   issueScopeUnchangedFor(rootId: string, repository: string, issue: number, fromRevision: number, toRevision: number): boolean {
     if (!Number.isSafeInteger(fromRevision) || !Number.isSafeInteger(toRevision) || fromRevision < 1 || toRevision < fromRevision) return false;
     for (let revision = fromRevision; revision < toRevision; revision++) {
+      const carried = this.stmt(`SELECT repository, issue_number FROM campaign_issue_transfers
+          WHERE from_campaign_session_id=? AND source_scope_revision=?`).all(rootId, revision + 1) as Array<{ repository: string; issue_number: number }>;
+      if (carried.length > 1) return false;
+      if (carried.length === 1) {
+        // As for a scope decision, a change with no part for the repository has separate authority (#4119).
+        if (carried[0]!.repository.toLowerCase() !== repository.toLowerCase() || carried[0]!.issue_number === issue) return false;
+        continue;
+      }
       const rows = (this.stmt(`SELECT * FROM workflow_decisions WHERE controlling_session_id=? AND session_id=?
           AND category='campaign_issue_scope' AND status='consumed' AND json_extract(resource_snapshot, '$.expectedRevision')=?`)
         .all(rootId, rootId, revision) as unknown[]).map(workflowDecisionFromRow);
@@ -26699,9 +26835,14 @@ export class ControlPlaneDb {
 
   /** `oweRestartNotice` records, in the revocation's own transaction, the notice a restart owes
    * the child for this occurrence (#1861): no crash can leave the revocation without it, and it
-   * stays owed whatever the decision's status becomes later (a forge-settled merge, say). */
+   * stays owed whatever the decision's status becomes later (a forge-settled merge, say).
+   *
+   * `commitGuard`, asked just before COMMIT, rolls the whole revocation back when it returns a refusal
+   * and throws it as a {@link WorkflowDecisionRevocationRolledBack}: a caller past its deadline (#5162)
+   * leaves the decision as it found it, however long the write lock took. */
   markWorkflowDecisionRevoked(occurrenceId: string, now: number, oweRestartNotice = false, stopResumeDelivery = false,
-    mergeCheck?: { nextAt: number; expiresAt: number; audit: () => void }): WorkflowDecisionView | null {
+    mergeCheck?: { nextAt: number; expiresAt: number; audit: () => void },
+    commitGuard?: () => string | null): WorkflowDecisionView | null {
     // One transaction, so a restart can never leave a revoked decision with its resume still
     // waiting to be sent.
     return this.atomic(() => {
@@ -26727,7 +26868,11 @@ export class ControlPlaneDb {
         mergeCheck.audit();
       }
       this.revokeUiEvidenceReviewReceipts(occurrenceId, now);
-      return this.workflowDecisionByOccurrence(occurrenceId);
+      const result = this.workflowDecisionByOccurrence(occurrenceId);
+      // Last, so nothing but COMMIT runs after it.
+      const late = commitGuard?.();
+      if (late) throw new WorkflowDecisionRevocationRolledBack(late);
+      return result;
     });
   }
 
@@ -34382,6 +34527,13 @@ export class ControlPlaneDb {
       "SELECT * FROM automation_trigger_invocations WHERE trigger_id=? AND event_id=?",
     ).get(triggerId, eventId) as unknown as AutomationTriggerInvocationRow | undefined;
     return row ? this.automationTriggerInvocation(row) : null;
+  }
+
+  /** The automation that started this session, as the server recorded it at creation (#5162). */
+  sessionAutomationOrigin(sessionId: string): { automationId: string; createdAt: number } | null {
+    const row = this.stmt("SELECT automation_id, created_at FROM automation_session_origins WHERE session_id=?")
+      .get(sessionId) as { automation_id: string; created_at: number } | undefined;
+    return row ? { automationId: row.automation_id, createdAt: row.created_at } : null;
   }
 
   automationOriginForExecution(executionId: string): SessionAutomationOrigin | null {
