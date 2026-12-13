@@ -5943,6 +5943,10 @@ export type UnreadReleaseSettle = (root: SessionView, revoked: WorkflowDecisionV
  * holds (#4319). Its own message names no session. A caller that knows who asked names, through
  * `describe`, only the sessions that person can see, and counts the rest: the sessions are found by
  * runner and workspace, so they may be outside what the remover may read. */
+/** A revocation a caller's deadline rolled back before COMMIT (#5162): the decision is unchanged, and
+ * the message is the caller's refusal. */
+export class WorkflowDecisionRevocationRolledBack extends Error {}
+
 export class OccupiedUnreadLocationError extends Error {
   constructor(readonly locationNames: string[], readonly sessions: Array<{ id: string; title: string }>) {
     super(OccupiedUnreadLocationError.sentence(locationNames, [], sessions.length));
@@ -26831,9 +26835,14 @@ export class ControlPlaneDb {
 
   /** `oweRestartNotice` records, in the revocation's own transaction, the notice a restart owes
    * the child for this occurrence (#1861): no crash can leave the revocation without it, and it
-   * stays owed whatever the decision's status becomes later (a forge-settled merge, say). */
+   * stays owed whatever the decision's status becomes later (a forge-settled merge, say).
+   *
+   * `commitGuard`, asked just before COMMIT, rolls the whole revocation back when it returns a refusal
+   * and throws it as a {@link WorkflowDecisionRevocationRolledBack}: a caller past its deadline (#5162)
+   * leaves the decision as it found it, however long the write lock took. */
   markWorkflowDecisionRevoked(occurrenceId: string, now: number, oweRestartNotice = false, stopResumeDelivery = false,
-    mergeCheck?: { nextAt: number; expiresAt: number; audit: () => void }): WorkflowDecisionView | null {
+    mergeCheck?: { nextAt: number; expiresAt: number; audit: () => void },
+    commitGuard?: () => string | null): WorkflowDecisionView | null {
     // One transaction, so a restart can never leave a revoked decision with its resume still
     // waiting to be sent.
     return this.atomic(() => {
@@ -26859,6 +26868,8 @@ export class ControlPlaneDb {
         mergeCheck.audit();
       }
       this.revokeUiEvidenceReviewReceipts(occurrenceId, now);
+      const late = commitGuard?.();
+      if (late) throw new WorkflowDecisionRevocationRolledBack(late);
       return this.workflowDecisionByOccurrence(occurrenceId);
     });
   }

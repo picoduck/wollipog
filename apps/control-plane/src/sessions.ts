@@ -357,6 +357,7 @@ import {
   type WorkflowDecisionResumeState,
   type DecisionOccurrenceRecord,
   FORGE_RECOVERABLE_ACTION_REVOCATION_ACTORS,
+  WorkflowDecisionRevocationRolledBack,
 } from "./db.js";
 import { questionPolicyAnswers } from "./question-policy.js";
 import type { SessionEvent } from "@wollipog/protocol";
@@ -14036,8 +14037,8 @@ export class SessionsService {
   }
 
   /** #5162: the refusal for an Orchestrator carry-over whose attempt is past its commit deadline or
-   * whose caller has gone, or null. A late attempt decides nothing: every path that would revoke the
-   * decision, or apply it, asks this first and leaves the decision pending instead. */
+   * whose caller has gone, or null. A late attempt decides nothing: the approval transaction and every
+   * revocation of the decision ask this just before COMMIT and roll back, leaving it pending. */
   private carryOverLate(occurrenceId: string): string | null {
     const read = this.carryOverIssueFacts.get(occurrenceId);
     return read && (performance.now() > read.commitBy || read.abandoned?.()) ? CARRY_OVER_TOO_SLOW : null;
@@ -17197,8 +17198,6 @@ export class SessionsService {
         isTerminal(currentParent.status) ||
         !currentPolicy || currentPolicy.revision !== decision.policyRevision ||
         !this.workflowDecisionAuthorityCurrent(currentParent, currentPolicy, decision)) {
-      const late = this.carryOverLate(occurrenceId);
-      if (late) return fail(late, 409);
       this.revokeWorkflowDecision(decision, { reason: "authority_superseded", triggeredBy: actor });
       return fail("workflow decision authority was revoked or superseded", 409);
     }
@@ -17399,8 +17398,6 @@ export class SessionsService {
       if (!latest || auditDigest(latest) !== decision.resourceDigest ||
           (personFullControl && outstandingDecisionsBearOnScopeRequest(this.db, childSessionId, snapshot)) ||
           (currentChild.orchestratorPolicy?.issueScope?.revision ?? 0) !== snapshot.expectedRevision) {
-        const late = this.carryOverLate(occurrenceId);
-        if (late) return fail(late, 409);
         this.revokeWorkflowDecision(decision, { reason: "approval_refused_stale", triggeredBy: actor });
         const changed = !latest ? ["scope snapshot unavailable"] :
           Object.keys({ ...snapshot, ...latest }).filter((key) => auditDigest((snapshot as unknown as Record<string, unknown>)[key]) !==
@@ -17448,8 +17445,6 @@ export class SessionsService {
         authority === "orchestrator" ? actor.id : undefined, priorOccurrence, commitGuard);
       if ("refusal" in approved && approved.retryable) return fail(approved.refusal, 409);
       if ("refusal" in approved) {
-        const late = this.carryOverLate(occurrenceId);
-        if (late) return fail(late, 409);
         this.revokeWorkflowDecision(decision, { reason: "approval_refused_stale", triggeredBy: actor });
         return fail(`${approved.refusal}. Refresh Campaign Status and request approval of a new exact proposal.`, 409);
       }
@@ -20392,6 +20387,13 @@ export class SessionsService {
     // as this server revocation (#3917). The read and the write below run without yielding.
     const current = this.db.workflowDecisionByOccurrence(decision.occurrenceId);
     if (current?.status !== "pending" && current?.status !== "approved") return;
+    // An Orchestrator carry-over in flight (#5162) revokes only in time: asked before, and again inside
+    // the revocation's transaction just before COMMIT, a late attempt rolls back and throws, and
+    // resolveDescendantRequestWithIssueFacts answers it with the decision still pending.
+    const carryOverGuard = this.carryOverIssueFacts.has(decision.occurrenceId)
+      ? () => this.carryOverLate(decision.occurrenceId) : undefined;
+    const late = carryOverGuard?.();
+    if (late) throw new WorkflowDecisionRevocationRolledBack(late);
     const now = Date.now();
     const controllerBefore = this.db.getSession(decision.controllingSessionId);
     const mergeCheck = scheduleMergeCheck && current.status === "approved" ? {
@@ -20399,7 +20401,7 @@ export class SessionsService {
       expiresAt: now + LIFECYCLE_MERGE_CHECK_WINDOW_MS,
       audit: () => this.recordWorkflowDecisionRevocation(current, cause, now, rationale),
     } : undefined;
-    this.db.markWorkflowDecisionRevoked(decision.occurrenceId, now, oweRestartNotice, false, mergeCheck);
+    this.db.markWorkflowDecisionRevoked(decision.occurrenceId, now, oweRestartNotice, false, mergeCheck, carryOverGuard);
     this.settleWorkflowDecisionPause(decision.sessionId, decision.occurrenceId, now);
     if (!mergeCheck) this.recordWorkflowDecisionRevocation(current, cause, now, rationale);
     this.hub.sessionChangedById(decision.sessionId);
@@ -21491,12 +21493,13 @@ export class SessionsService {
    *
    * The caller is waiting on its own deadline (the runner tool's request, 30 seconds on a runner that
    * predates a longer one), so the read is bounded well inside it. The commit deadline, on a monotonic
-   * clock from the start of the read, is checked again inside the approval transaction just before
-   * COMMIT: past it, or with the caller gone, everything rolls back and the decision stays pending, so a
-   * caller that timed out never leaves an applied change behind. A response lost after the commit is
-   * still possible (a dropped connection, or a response delayed past the caller's own deadline), so a
-   * caller treats any transport error, a timeout included, as an unknown outcome and reads the decision
-   * with get_workflow_decision before trying again. */
+   * clock from the start of the read, is checked inside the approval transaction, and inside any
+   * revocation of the decision, just before COMMIT: past it, or with the caller's connection already
+   * closed, that transaction rolls back and the decision stays pending. That check is the control
+   * plane's alone and promises nothing about the caller's clock: a write that commits in time can
+   * still reach a caller after its own deadline, or not at all. A caller therefore treats any transport
+   * error, a timeout included, as an unknown outcome and reads the decision with get_workflow_decision
+   * before trying again. */
   async resolveDescendantRequestWithIssueFacts(
     parentSessionId: string,
     childSessionId: string,
@@ -21527,6 +21530,9 @@ export class SessionsService {
     this.carryOverIssueFacts.set(occurrenceId, { fact: facts.fact, commitBy, ...(abandoned ? { abandoned } : {}) });
     try {
       return this.resolveDescendantRequest(parentSessionId, childSessionId, occurrenceId, resolution, canAccess);
+    } catch (error) {
+      if (error instanceof WorkflowDecisionRevocationRolledBack) return fail(error.message, 409);
+      throw error;
     } finally {
       this.carryOverIssueFacts.delete(occurrenceId);
     }

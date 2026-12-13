@@ -604,9 +604,11 @@ by the evidence digest). When the Orchestrator applies the change with
 `resolve_descendant_workflow_decision`, the control plane first reads the issue again through the
 destination's runner, with nothing awaited between that read and the transaction. The read gets 20
 seconds. The commit deadline is 25 seconds from the start of the read, on a monotonic clock. It is
-checked again inside the approval transaction, just before COMMIT, and before any refusal there would
-revoke the decision. If the deadline has passed or the caller has disconnected, the attempt decides
-nothing: everything rolls back, the decision stays pending, and the call can be repeated. The tool
+checked again just before COMMIT inside the approval transaction, and inside any transaction that would
+revoke the decision after a refusal. If the deadline has passed or the caller has disconnected, the
+attempt decides nothing: that transaction rolls back, the decision stays pending, and the call can be
+repeated. The check is the control plane's own; it can't promise anything about when the caller hears
+the result. The tool
 itself waits up to 75 seconds, so in the usual case it receives the committed result.
 
 That wait doesn't make a transport failure informative. The response can still be delayed past the

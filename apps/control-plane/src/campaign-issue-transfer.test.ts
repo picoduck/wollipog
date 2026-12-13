@@ -619,6 +619,27 @@ test("#5162 a late carry-over attempt never revokes its decision, and says what 
     assert.match(late.error ?? "", /still pending; call resolve_descendant_workflow_decision again/);
     assert.equal(f.db.workflowDecisionByOccurrence(occurrenceId)!.status, "pending");
     assert.equal(f.holds(prior), true);
+    // The refusal is reached in time, but its revocation then waits past the deadline before COMMIT
+    // (on the write lock, say): the deadline is checked inside that transaction too, so it rolls back.
+    const receipts = f.db as unknown as { revokeUiEvidenceReviewReceipts: (id: string, now: number) => void };
+    const revokeReceipts = receipts.revokeUiEvidenceReviewReceipts.bind(f.db);
+    let stalledRevocations = 0;
+    receipts.revokeUiEvidenceReviewReceipts = (id, now) => {
+      if (id === occurrenceId) {
+        stalledRevocations++;
+        const until = performance.now() + 60; while (performance.now() < until) { /* stall */ }
+      }
+      return revokeReceipts(id, now);
+    };
+    const lateRevocation = await f.svc.resolveDescendantRequestWithIssueFacts(next, next, occurrenceId, approve, () => true, { commitMs: 30 });
+    receipts.revokeUiEvidenceReviewReceipts = revokeReceipts;
+    assert.equal(stalledRevocations, 1, "the refusal reached its revocation in time");
+    assert.equal(lateRevocation.ok, false);
+    assert.equal(lateRevocation.status, 409);
+    assert.match(lateRevocation.error ?? "", /rolled back.*still pending; call resolve_descendant_workflow_decision again/);
+    assert.equal(f.db.workflowDecisionByOccurrence(occurrenceId)!.status, "pending");
+    assert.equal(f.holds(prior), true);
+    assert.equal(f.holds(next), false);
     // The issue reopens, and a retry in time applies the same occurrence.
     f.state.issueState = "open";
     assert.ok((await f.resolve(next, admitted.data!)).ok);
