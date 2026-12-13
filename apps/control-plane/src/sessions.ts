@@ -501,6 +501,8 @@ export const FORGE_DECISION_ACTION_RUNNER_TIMEOUT_MS = 120_000;
  * that hasn't reached its commit 25 seconds after the read began applies nothing. */
 const CARRY_OVER_FACTS_READ_MS = 20_000;
 const CARRY_OVER_COMMIT_DEADLINE_MS = 25_000;
+const CARRY_OVER_TOO_SLOW = "Applying the carry-over took too long, so it was rolled back. Nothing changed and the decision is still pending; " +
+  "call resolve_descendant_workflow_decision again.";
 const LIFECYCLE_MERGE_RECHECK_MS = 60_000;
 const LIFECYCLE_MERGE_CHECK_WINDOW_MS = 24 * 60 * 60_000;
 
@@ -2537,8 +2539,9 @@ export class SessionsService {
   }>();
   private readonly automaticQuestions = new Map<string, Set<string>>();
   /** #5162: the issue facts read for a carry-over the Orchestrator is applying, by occurrence, held
-   * only for the synchronous resolution that follows the read. */
-  private readonly carryOverIssueFacts = new Map<string, CampaignIssueFacts>();
+   * only for the synchronous resolution that follows the read, with the monotonic deadline its commit
+   * must meet and whether its caller has gone. */
+  private readonly carryOverIssueFacts = new Map<string, { fact: CampaignIssueFacts; commitBy: number; abandoned?: () => boolean }>();
   /** Sessions with an in-flight lazy history fetch, so a burst of gapped live events fans into one. */
   private readonly hydrating = new Map<string, Promise<void>>();
   /** Sessions that saw another gap WHILE a fetch was in flight — forces one more pass afterward so a
@@ -17411,7 +17414,7 @@ export class SessionsService {
         // The Orchestrator applies it on the issue as it reads now: still an open issue. Its labels now
         // and those the floors read go against the Human Required rules in force now, so a label added
         // or a rule enabled since admission sends the issue to its owner instead.
-        const current = authority === "orchestrator" ? this.carryOverIssueFacts.get(occurrenceId) : undefined;
+        const current = authority === "orchestrator" ? this.carryOverIssueFacts.get(occurrenceId)?.fact : undefined;
         if (authority === "orchestrator" && (!current || current.number !== snapshot.additions[0] || current.kind !== "issue" || current.state !== "open")) {
           return { refusal: "The issue is no longer an open issue" };
         }
@@ -17425,8 +17428,13 @@ export class SessionsService {
       if (carried && authority === "orchestrator" && !this.carryOverIssueFacts.has(occurrenceId)) {
         return fail("This carry-over must be applied with resolve_descendant_workflow_decision, which reads the issue's current state and labels first.", 409);
       }
+      // The caller's commit deadline, checked again just before COMMIT: everything it took to get there
+      // counts, and a miss rolls back with the decision still pending.
+      const read = carried && authority === "orchestrator" ? this.carryOverIssueFacts.get(occurrenceId) : undefined;
+      const commitGuard = read ? () => performance.now() > read.commitBy || read.abandoned?.() ? CARRY_OVER_TOO_SLOW : null : undefined;
       const approved = this.db.approveCampaignIssueScope(occurrenceId, authority === "orchestrator" ? issueBoundary(currentChild)!.authorizedByUserId : actor.id, now,
-        authority === "orchestrator" ? actor.id : undefined, priorOccurrence);
+        authority === "orchestrator" ? actor.id : undefined, priorOccurrence, commitGuard);
+      if ("refusal" in approved && approved.retryable) return fail(approved.refusal, 409);
       if ("refusal" in approved) {
         this.revokeWorkflowDecision(decision, { reason: "approval_refused_stale", triggeredBy: actor });
         return fail(`${approved.refusal}. Refresh Campaign Status and request approval of a new exact proposal.`, 409);
@@ -21468,9 +21476,12 @@ export class SessionsService {
    * the issue to its owner. Nothing awaits between this read and the transaction that applies it.
    *
    * The caller is waiting on its own deadline (the runner tool's request, 30 seconds on a runner that
-   * predates a longer one), so the read is bounded well inside it, and a read that ran past the commit
-   * deadline, or a caller that has gone, applies nothing: the caller can never see a failure for a
-   * change that was applied. */
+   * predates a longer one), so the read is bounded well inside it. The commit deadline, on a monotonic
+   * clock from the start of the read, is checked again inside the approval transaction just before
+   * COMMIT: past it, or with the caller gone, everything rolls back and the decision stays pending, so a
+   * caller that timed out never leaves an applied change behind. A response lost after the commit is
+   * still possible (a dropped connection); a caller that gets a transport error reads the decision with
+   * get_workflow_decision and its campaign's scope before trying again. */
   async resolveDescendantRequestWithIssueFacts(
     parentSessionId: string,
     childSessionId: string,
@@ -21488,14 +21499,12 @@ export class SessionsService {
       canAccess(parentSessionId) && canAccess(childSessionId) && snapshot?.category === "campaign_issue_scope" &&
       snapshot.lineage?.kind === "prior_occurrence" && snapshot.additions.length === 1;
     if (!carryOver) return this.resolveDescendantRequest(parentSessionId, childSessionId, occurrenceId, resolution, canAccess);
-    const started = Date.now();
+    const commitBy = performance.now() + commitMs;
     const facts = await this.readLaunchIssueFacts(root, snapshot.repository, snapshot.additions[0]!, readMs);
     if ("error" in facts) return fail(facts.error, 409);
-    if (Date.now() - started > commitMs || abandoned?.()) {
-      return fail("Reading the issue's current state and labels took too long, so the carry-over was not applied. Nothing changed; " +
-        "call resolve_descendant_workflow_decision again.", 409);
-    }
-    this.carryOverIssueFacts.set(occurrenceId, facts.fact);
+    // An early exit only; the check that decides runs inside the transaction, just before COMMIT.
+    if (performance.now() > commitBy || abandoned?.()) return fail(CARRY_OVER_TOO_SLOW, 409);
+    this.carryOverIssueFacts.set(occurrenceId, { fact: facts.fact, commitBy, ...(abandoned ? { abandoned } : {}) });
     try {
       return this.resolveDescendantRequest(parentSessionId, childSessionId, occurrenceId, resolution, canAccess);
     } finally {

@@ -19575,8 +19575,11 @@ export class ControlPlaneDb {
    * Human's approval under Full Control re-authorizes the boundary. Only existing independent
    * human approvals survive that revision; pending and delegated decisions are revoked. */
   approveCampaignIssueScope(occurrenceId: string, userId: string, now: number, agentSessionId?: string,
-    priorOccurrence?: () => { transfer: PriorOccurrenceTransfer } | { refusal: string }):
-    { decision: WorkflowDecisionView; revoked: WorkflowDecisionView[] } | { refusal: string } {
+    priorOccurrence?: () => { transfer: PriorOccurrenceTransfer } | { refusal: string },
+    /** #5162: asked last, just before COMMIT; a sentence rolls everything back as a retryable refusal
+     * that leaves the decision pending (a caller's deadline that passed while this ran). */
+    commitGuard?: () => string | null):
+    { decision: WorkflowDecisionView; revoked: WorkflowDecisionView[] } | { refusal: string; retryable?: true } {
     this.db.exec("BEGIN IMMEDIATE");
     const refuse = (refusal: string) => { this.db.exec("ROLLBACK"); return { refusal }; };
     try {
@@ -19750,6 +19753,8 @@ export class ControlPlaneDb {
       // listed: a person's Full Control approval revokes whatever is outstanding now.
       this.stmt("UPDATE workflow_decisions SET scope_revoked_decisions=? WHERE occurrence_id=?")
         .run(JSON.stringify(revoked.map((stale) => stale.occurrenceId).sort()), occurrenceId);
+      const late = commitGuard?.();
+      if (late) return { ...refuse(late), retryable: true as const };
       this.db.exec("COMMIT");
       return { decision: this.workflowDecisionByOccurrence(occurrenceId)!, revoked };
     } catch (error) { this.db.exec("ROLLBACK"); throw error; }

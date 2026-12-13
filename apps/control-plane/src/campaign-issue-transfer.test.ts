@@ -575,13 +575,24 @@ test("#5162 a carry-over read past its commit deadline, or for a caller that has
     const late = await f.svc.resolveDescendantRequestWithIssueFacts(next, next, admitted.data!.occurrenceId, approve, () => true, { commitMs: 20 });
     assert.equal(late.ok, false);
     assert.equal(late.status, 409);
-    assert.match(late.error ?? "", /took too long.*Nothing changed; call resolve_descendant_workflow_decision again/);
+    assert.match(late.error ?? "", /took too long.*Nothing changed.*call resolve_descendant_workflow_decision again/);
     unchanged();
     f.hub.requestFromRunner = answer;
     // The caller disconnected while the issue was read.
     const gone = await f.svc.resolveDescendantRequestWithIssueFacts(next, next, admitted.data!.occurrenceId, approve, () => true, { abandoned: () => true });
     assert.equal(gone.ok, false);
     unchanged();
+    // The forge answers at once, but the transaction that applies it stalls past the deadline: the
+    // deadline is checked again just before COMMIT, so everything rolls back.
+    const ledger = f.db.campaignWorkLedger;
+    const issueItems = ledger.issueItems.bind(ledger);
+    ledger.issueItems = (...args) => { const until = performance.now() + 60; while (performance.now() < until) { /* stall */ } return issueItems(...args); };
+    const stalled = await f.svc.resolveDescendantRequestWithIssueFacts(next, next, admitted.data!.occurrenceId, approve, () => true, { commitMs: 30 });
+    assert.equal(stalled.ok, false);
+    assert.equal(stalled.status, 409);
+    assert.match(stalled.error ?? "", /rolled back.*still pending; call resolve_descendant_workflow_decision again/);
+    unchanged();
+    ledger.issueItems = issueItems;
     // In time, with the caller waiting, it applies.
     assert.ok((await f.resolve(next, admitted.data!)).ok);
     assert.equal(f.holds(next), true);
