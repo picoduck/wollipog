@@ -604,14 +604,16 @@ by the evidence digest). When the Orchestrator applies the change with
 `resolve_descendant_workflow_decision`, the control plane first reads the issue again through the
 destination's runner, with nothing awaited between that read and the transaction. The read gets 20
 seconds. The commit deadline is 25 seconds from the start of the read, on a monotonic clock. It is
-checked again inside the approval transaction, just before COMMIT. If the deadline has passed or the
-caller has disconnected, everything rolls back, the decision stays pending, and the call can be
-repeated. The tool itself waits up to 75 seconds, so a timeout never hides an applied change.
+checked again inside the approval transaction, just before COMMIT, and before any refusal there would
+revoke the decision. If the deadline has passed or the caller has disconnected, the attempt decides
+nothing: everything rolls back, the decision stays pending, and the call can be repeated. The tool
+itself waits up to 75 seconds, so in the usual case it receives the committed result.
 
-A response can still be lost after the commit, for example when the connection drops. If the tool
-reports a transport error, read the decision with `get_workflow_decision` before calling again. If
-it is `consumed`, the carry-over applied and the campaign's scope already holds the issue. If it is
-still `pending`, nothing changed. The issue must still be open, and its current labels and the
+That wait doesn't make a transport failure informative. The response can still be delayed past the
+tool's deadline or lost after the commit, for example when the connection drops. Treat any transport
+error, a timeout included, as an unknown outcome: read the decision with `get_workflow_decision`
+before calling again. If it is `consumed`, the carry-over applied and the campaign's scope already
+holds the issue. If it is still `pending`, nothing changed. The issue must still be open, and its current labels and the
 checked ones go against the Human Required issue-label rules in force then. So a label added or a rule
 enabled after admission refuses the transfer and leaves the issue to its owner. An Orchestrator
 resolution that didn't come through that read is refused with 409 and decides nothing.

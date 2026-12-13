@@ -599,6 +599,55 @@ test("#5162 a carry-over read past its commit deadline, or for a caller that has
   } finally { f.db.close(); }
 });
 
+test("#5162 a late carry-over attempt never revokes its decision, and says what another request settled", async () => {
+  const f = fixture();
+  try {
+    const { prior, next } = dailyHealth(f);
+    const admitted = await f.propose(next, { kind: "prior_occurrence", campaignSessionId: prior });
+    assert.ok(admitted.ok, admitted.error ?? "admit");
+    const occurrenceId = admitted.data!.occurrenceId;
+    const approve = { action: "resolve_workflow_decision" as const, outcome: "approve" as const };
+    // The forge promptly reports the issue closed, then the transaction stalls past the deadline. The
+    // refusal it reaches is not decided: the decision stays pending.
+    f.state.issueState = "closed";
+    const ledger = f.db.campaignWorkLedger;
+    const issueItems = ledger.issueItems.bind(ledger);
+    ledger.issueItems = (...args) => { const until = performance.now() + 60; while (performance.now() < until) { /* stall */ } return issueItems(...args); };
+    const late = await f.svc.resolveDescendantRequestWithIssueFacts(next, next, occurrenceId, approve, () => true, { commitMs: 30 });
+    ledger.issueItems = issueItems;
+    assert.equal(late.ok, false);
+    assert.match(late.error ?? "", /still pending; call resolve_descendant_workflow_decision again/);
+    assert.equal(f.db.workflowDecisionByOccurrence(occurrenceId)!.status, "pending");
+    assert.equal(f.holds(prior), true);
+    // The issue reopens, and a retry in time applies the same occurrence.
+    f.state.issueState = "open";
+    assert.ok((await f.resolve(next, admitted.data!)).ok);
+    assert.equal(f.db.workflowDecisionByOccurrence(occurrenceId)!.status, "consumed");
+    assert.equal(f.holds(next), true);
+
+    // Two requests apply one occurrence: the first waits on the forge while the second applies it.
+    f.db.updateSessionStatus(next, "idle", 700);
+    const later = f.root("s_auto_later", { origin: f.occurrence("auto_daily") });
+    const onward = await f.propose(later, { kind: "prior_occurrence", campaignSessionId: next });
+    assert.ok(onward.ok, onward.error ?? "onward");
+    const answer = f.hub.requestFromRunner;
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    let calls = 0;
+    f.hub.requestFromRunner = async (...args) => { if (calls++ === 0) await held; return answer(...args); };
+    const first = f.svc.resolveDescendantRequestWithIssueFacts(later, later, onward.data!.occurrenceId, approve, () => true, { commitMs: 20 });
+    assert.ok((await f.resolve(later, onward.data!)).ok);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    release();
+    const overtaken = await first;
+    f.hub.requestFromRunner = answer;
+    assert.equal(overtaken.ok, false);
+    assert.match(overtaken.error ?? "", /this attempt applied nothing\. The decision is now consumed; read it with get_workflow_decision/);
+    assert.equal(f.db.workflowDecisionByOccurrence(onward.data!.occurrenceId)!.status, "consumed");
+    assert.equal(f.holds(later), true);
+  } finally { f.db.close(); }
+});
+
 test("#5162 a Human Required label rule enabled after admission refuses the transfer at resolution", async () => {
   const f = fixture();
   try {

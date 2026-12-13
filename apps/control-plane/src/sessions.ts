@@ -14035,6 +14035,14 @@ export class SessionsService {
     return { candidates: inspection.candidates };
   }
 
+  /** #5162: the refusal for an Orchestrator carry-over whose attempt is past its commit deadline or
+   * whose caller has gone, or null. A late attempt decides nothing: every path that would revoke the
+   * decision, or apply it, asks this first and leaves the decision pending instead. */
+  private carryOverLate(occurrenceId: string): string | null {
+    const read = this.carryOverIssueFacts.get(occurrenceId);
+    return read && (performance.now() > read.commitBy || read.abandoned?.()) ? CARRY_OVER_TOO_SLOW : null;
+  }
+
   /** Whether a Human Required issue label rule now in force covers a carry-over's checked labels in
    * this campaign's place (#5162). Admission and resolution both ask, so a rule enabled in between
    * refuses the transfer. */
@@ -17189,6 +17197,8 @@ export class SessionsService {
         isTerminal(currentParent.status) ||
         !currentPolicy || currentPolicy.revision !== decision.policyRevision ||
         !this.workflowDecisionAuthorityCurrent(currentParent, currentPolicy, decision)) {
+      const late = this.carryOverLate(occurrenceId);
+      if (late) return fail(late, 409);
       this.revokeWorkflowDecision(decision, { reason: "authority_superseded", triggeredBy: actor });
       return fail("workflow decision authority was revoked or superseded", 409);
     }
@@ -17389,6 +17399,8 @@ export class SessionsService {
       if (!latest || auditDigest(latest) !== decision.resourceDigest ||
           (personFullControl && outstandingDecisionsBearOnScopeRequest(this.db, childSessionId, snapshot)) ||
           (currentChild.orchestratorPolicy?.issueScope?.revision ?? 0) !== snapshot.expectedRevision) {
+        const late = this.carryOverLate(occurrenceId);
+        if (late) return fail(late, 409);
         this.revokeWorkflowDecision(decision, { reason: "approval_refused_stale", triggeredBy: actor });
         const changed = !latest ? ["scope snapshot unavailable"] :
           Object.keys({ ...snapshot, ...latest }).filter((key) => auditDigest((snapshot as unknown as Record<string, unknown>)[key]) !==
@@ -17429,13 +17441,15 @@ export class SessionsService {
         return fail("This carry-over must be applied with resolve_descendant_workflow_decision, which reads the issue's current state and labels first.", 409);
       }
       // The caller's commit deadline, checked again just before COMMIT: everything it took to get there
-      // counts, and a miss rolls back with the decision still pending.
-      const read = carried && authority === "orchestrator" ? this.carryOverIssueFacts.get(occurrenceId) : undefined;
-      const commitGuard = read ? () => performance.now() > read.commitBy || read.abandoned?.() ? CARRY_OVER_TOO_SLOW : null : undefined;
+      // counts, and a miss rolls back with the decision still pending. A refusal from inside the
+      // transaction revokes the decision only while the attempt is still in time.
+      const commitGuard = this.carryOverIssueFacts.has(occurrenceId) ? () => this.carryOverLate(occurrenceId) : undefined;
       const approved = this.db.approveCampaignIssueScope(occurrenceId, authority === "orchestrator" ? issueBoundary(currentChild)!.authorizedByUserId : actor.id, now,
         authority === "orchestrator" ? actor.id : undefined, priorOccurrence, commitGuard);
       if ("refusal" in approved && approved.retryable) return fail(approved.refusal, 409);
       if ("refusal" in approved) {
+        const late = this.carryOverLate(occurrenceId);
+        if (late) return fail(late, 409);
         this.revokeWorkflowDecision(decision, { reason: "approval_refused_stale", triggeredBy: actor });
         return fail(`${approved.refusal}. Refresh Campaign Status and request approval of a new exact proposal.`, 409);
       }
@@ -21480,8 +21494,9 @@ export class SessionsService {
    * clock from the start of the read, is checked again inside the approval transaction just before
    * COMMIT: past it, or with the caller gone, everything rolls back and the decision stays pending, so a
    * caller that timed out never leaves an applied change behind. A response lost after the commit is
-   * still possible (a dropped connection); a caller that gets a transport error reads the decision with
-   * get_workflow_decision and its campaign's scope before trying again. */
+   * still possible (a dropped connection, or a response delayed past the caller's own deadline), so a
+   * caller treats any transport error, a timeout included, as an unknown outcome and reads the decision
+   * with get_workflow_decision before trying again. */
   async resolveDescendantRequestWithIssueFacts(
     parentSessionId: string,
     childSessionId: string,
@@ -21502,8 +21517,13 @@ export class SessionsService {
     const commitBy = performance.now() + commitMs;
     const facts = await this.readLaunchIssueFacts(root, snapshot.repository, snapshot.additions[0]!, readMs);
     if ("error" in facts) return fail(facts.error, 409);
-    // An early exit only; the check that decides runs inside the transaction, just before COMMIT.
-    if (performance.now() > commitBy || abandoned?.()) return fail(CARRY_OVER_TOO_SLOW, 409);
+    // An early exit only; the check that decides runs inside the transaction, just before COMMIT. The
+    // read awaited, so another request may have settled the decision meanwhile: say what it is now.
+    if (performance.now() > commitBy || abandoned?.()) {
+      const now = this.db.workflowDecisionByOccurrence(occurrenceId)?.status;
+      return fail(now === "pending" ? CARRY_OVER_TOO_SLOW : "Reading the issue took too long, so this attempt applied nothing. " +
+        `The decision is now ${now ?? "gone"}; read it with get_workflow_decision before doing anything else.`, 409);
+    }
     this.carryOverIssueFacts.set(occurrenceId, { fact: facts.fact, commitBy, ...(abandoned ? { abandoned } : {}) });
     try {
       return this.resolveDescendantRequest(parentSessionId, childSessionId, occurrenceId, resolution, canAccess);
