@@ -640,6 +640,27 @@ test("#5162 a late carry-over attempt never revokes its decision, and says what 
     assert.equal(f.db.workflowDecisionByOccurrence(occurrenceId)!.status, "pending");
     assert.equal(f.holds(prior), true);
     assert.equal(f.holds(next), false);
+    // The deadline passes while the revocation reloads the decision it wrote, the last read before
+    // COMMIT: the guard runs after that read, so this rolls back too.
+    const readDecision = f.db.workflowDecisionByOccurrence.bind(f.db);
+    let stalledReloads = 0;
+    f.db.workflowDecisionByOccurrence = (id) => {
+      const read = readDecision(id);
+      if (id === occurrenceId && read?.status === "revoked") {
+        stalledReloads++;
+        const until = performance.now() + 60; while (performance.now() < until) { /* stall */ }
+      }
+      return read;
+    };
+    const lateReload = await f.svc.resolveDescendantRequestWithIssueFacts(next, next, occurrenceId, approve, () => true, { commitMs: 30 });
+    f.db.workflowDecisionByOccurrence = readDecision;
+    assert.equal(stalledReloads, 1, "the revocation reached its final reload in time");
+    assert.equal(lateReload.ok, false);
+    assert.equal(lateReload.status, 409);
+    assert.match(lateReload.error ?? "", /rolled back.*still pending; call resolve_descendant_workflow_decision again/);
+    assert.equal(f.db.workflowDecisionByOccurrence(occurrenceId)!.status, "pending");
+    assert.equal(f.holds(prior), true);
+    assert.equal(f.holds(next), false);
     // The issue reopens, and a retry in time applies the same occurrence.
     f.state.issueState = "open";
     assert.ok((await f.resolve(next, admitted.data!)).ok);

@@ -26868,9 +26868,11 @@ export class ControlPlaneDb {
         mergeCheck.audit();
       }
       this.revokeUiEvidenceReviewReceipts(occurrenceId, now);
+      const result = this.workflowDecisionByOccurrence(occurrenceId);
+      // Last, so nothing but COMMIT runs after it.
       const late = commitGuard?.();
       if (late) throw new WorkflowDecisionRevocationRolledBack(late);
-      return this.workflowDecisionByOccurrence(occurrenceId);
+      return result;
     });
   }
 
