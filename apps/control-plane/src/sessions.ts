@@ -496,6 +496,11 @@ export const GITHUB_MERGE_PREFLIGHT_TIMEOUT_MS = 45_000;
 export const GITLAB_MERGE_CLOSURES_TIMEOUT_MS = 40_000;
 /** #4067: one GraphQL read (30s), an origin check and a push (60s each), or a `gh pr merge` (30s). */
 export const FORGE_DECISION_ACTION_RUNNER_TIMEOUT_MS = 120_000;
+/** #5162: applying a carry-over reads its issue first, inside the deadline of the runner tool waiting
+ * on it (30 seconds on a runner without the longer one). The read gets 20 seconds, and a resolution
+ * that hasn't reached its commit 25 seconds after the read began applies nothing. */
+const CARRY_OVER_FACTS_READ_MS = 20_000;
+const CARRY_OVER_COMMIT_DEADLINE_MS = 25_000;
 const LIFECYCLE_MERGE_RECHECK_MS = 60_000;
 const LIFECYCLE_MERGE_CHECK_WINDOW_MS = 24 * 60 * 60_000;
 
@@ -14037,13 +14042,13 @@ export class SessionsService {
 
   /** One launch-repository issue's state and labels, read through the root's runner (#5162), or a
    * fixed sentence when it can't be read; nothing is changed either way. */
-  private async readLaunchIssueFacts(root: SessionView, repository: string, number: number): Promise<{ fact: CampaignIssueFacts } | { error: string }> {
+  private async readLaunchIssueFacts(root: SessionView, repository: string, number: number, timeoutMs = 60_000): Promise<{ fact: CampaignIssueFacts } | { error: string }> {
     const unread = { error: "The forge could not report this issue's state and labels through the campaign runner. Nothing changed; " +
       "check the runner's gh or glab access, then retry." };
     try {
       const requestId = `issue_scope_facts_${randomUUID()}`;
       const response = await this.hub.requestFromRunner(root.runnerId, requestId, { type: "campaign_issue_scope", operation: "inspect", requestId,
-        sessionId: root.id, issues: [number], facts: true }, 60_000);
+        sessionId: root.id, issues: [number], facts: true }, timeoutMs);
       if (response.type !== "campaign_issue_scope_result" || !response.ok || response.sessionId !== root.id ||
           response.repository?.toLowerCase() !== repository.toLowerCase() || !Array.isArray(response.issueFacts)) return unread;
       const fact = response.issueFacts.find((candidate) => validCampaignIssueFacts(candidate) && candidate.number === number);
@@ -17418,7 +17423,7 @@ export class SessionsService {
       // Applying a carry-over needs the issue read just before it (resolveDescendantRequestWithIssueFacts).
       // Without that read nothing is decided, and the change stays pending.
       if (carried && authority === "orchestrator" && !this.carryOverIssueFacts.has(occurrenceId)) {
-        return fail("This carry-over must be applied with resolve_workflow_decision, which reads the issue's current state and labels first.", 409);
+        return fail("This carry-over must be applied with resolve_descendant_workflow_decision, which reads the issue's current state and labels first.", 409);
       }
       const approved = this.db.approveCampaignIssueScope(occurrenceId, authority === "orchestrator" ? issueBoundary(currentChild)!.authorizedByUserId : actor.id, now,
         authority === "orchestrator" ? actor.id : undefined, priorOccurrence);
@@ -21460,14 +21465,21 @@ export class SessionsService {
   /** {@link resolveDescendantRequest}, first reading the issue a prior-occurrence carry-over adds
    * through the destination's runner when the Orchestrator applies it (#5162). Its state and labels
    * then are what the change is checked against: a Human Required label added since admission sends
-   * the issue to its owner. Nothing awaits between this read and the transaction that applies it. */
+   * the issue to its owner. Nothing awaits between this read and the transaction that applies it.
+   *
+   * The caller is waiting on its own deadline (the runner tool's request, 30 seconds on a runner that
+   * predates a longer one), so the read is bounded well inside it, and a read that ran past the commit
+   * deadline, or a caller that has gone, applies nothing: the caller can never see a failure for a
+   * change that was applied. */
   async resolveDescendantRequestWithIssueFacts(
     parentSessionId: string,
     childSessionId: string,
     occurrenceId: string,
     resolution: DescendantRequestResolution,
     canAccess: (sessionId: string) => boolean,
+    limits: { readMs?: number; commitMs?: number; abandoned?: () => boolean } = {},
   ): Promise<ServiceResult<SessionView & { approvedAction?: WorkflowDecisionView["approvedAction"] }>> {
+    const { readMs = CARRY_OVER_FACTS_READ_MS, commitMs = CARRY_OVER_COMMIT_DEADLINE_MS, abandoned } = limits;
     const decision = this.db.workflowDecisionByOccurrence(occurrenceId);
     const snapshot = decision?.resourceSnapshot;
     const root = this.db.getSession(childSessionId);
@@ -21476,8 +21488,13 @@ export class SessionsService {
       canAccess(parentSessionId) && canAccess(childSessionId) && snapshot?.category === "campaign_issue_scope" &&
       snapshot.lineage?.kind === "prior_occurrence" && snapshot.additions.length === 1;
     if (!carryOver) return this.resolveDescendantRequest(parentSessionId, childSessionId, occurrenceId, resolution, canAccess);
-    const facts = await this.readLaunchIssueFacts(root, snapshot.repository, snapshot.additions[0]!);
+    const started = Date.now();
+    const facts = await this.readLaunchIssueFacts(root, snapshot.repository, snapshot.additions[0]!, readMs);
     if ("error" in facts) return fail(facts.error, 409);
+    if (Date.now() - started > commitMs || abandoned?.()) {
+      return fail("Reading the issue's current state and labels took too long, so the carry-over was not applied. Nothing changed; " +
+        "call resolve_descendant_workflow_decision again.", 409);
+    }
     this.carryOverIssueFacts.set(occurrenceId, facts.fact);
     try {
       return this.resolveDescendantRequest(parentSessionId, childSessionId, occurrenceId, resolution, canAccess);

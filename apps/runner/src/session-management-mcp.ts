@@ -2680,6 +2680,9 @@ export const TOOLS: McpTool[] = [
             ...(typeof args.childMessage === "string" ? { childMessage: args.childMessage } : {}),
           },
         },
+        // Applying a carry-over reads its issue through the forge first (#5162); the control plane
+        // commits within 25 seconds of that read or applies nothing, so this wait outlasts it.
+        Math.max(deps.requestTimeoutMs ?? CP_TIMEOUT_MS, MERGE_DECISION_TIMEOUT_MS),
       );
       if (!r.ok) return errorResult(r.message);
       // The control plane answers with the child's full session view, tens of KB once its

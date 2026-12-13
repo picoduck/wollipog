@@ -600,9 +600,12 @@ abandons an attempt an archived worker left open), and a `campaign_issue_transfe
 transfer. Both campaigns' runners then store their new scope.
 
 The admission also records the issue labels its floors read (`issueAdmission.checkedLabels`, bound
-by the evidence digest). When the Orchestrator applies the change with `resolve_workflow_decision`, the
-control plane first reads the issue again through the destination's runner, with nothing awaited
-between that read and the transaction. The issue must still be open, and its current labels and the
+by the evidence digest). When the Orchestrator applies the change with
+`resolve_descendant_workflow_decision`, the control plane first reads the issue again through the
+destination's runner, with nothing awaited between that read and the transaction. The read gets 20
+seconds. If the commit isn't reached within 25 seconds of the read starting, or the caller has
+disconnected, nothing is applied and the call can be repeated. The tool itself waits up to 75
+seconds, so it never reports a failure for a change that was applied. The issue must still be open, and its current labels and the
 checked ones go against the Human Required issue-label rules in force then. So a label added or a rule
 enabled after admission refuses the transfer and leaves the issue to its owner. An Orchestrator
 resolution that didn't come through that read is refused with 409 and decides nothing.

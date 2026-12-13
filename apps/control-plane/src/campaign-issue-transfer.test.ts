@@ -555,6 +555,39 @@ test("#5162 the Orchestrator applies a carry-over against the issue's labels and
   } finally { f.db.close(); }
 });
 
+test("#5162 a carry-over read past its commit deadline, or for a caller that has gone, applies nothing", async () => {
+  const f = fixture();
+  try {
+    const { prior, priorItem, next } = dailyHealth(f);
+    const admitted = await f.propose(next, { kind: "prior_occurrence", campaignSessionId: prior });
+    assert.ok(admitted.ok, admitted.error ?? "admit");
+    const approve = { action: "resolve_workflow_decision" as const, outcome: "approve" as const };
+    const unchanged = () => {
+      assert.equal(f.db.workflowDecisionByOccurrence(admitted.data!.occurrenceId)!.status, "pending");
+      assert.equal(f.holds(prior), true);
+      assert.equal(f.holds(next), false);
+      assert.equal(f.commitment(prior, priorItem), "committed");
+      assert.equal(f.db.campaignIssueTransfers(prior).length, 0);
+    };
+    // The forge answers, but only after the caller's deadline would have passed.
+    const answer = f.hub.requestFromRunner;
+    f.hub.requestFromRunner = async (...args) => { await new Promise((resolve) => setTimeout(resolve, 60)); return answer(...args); };
+    const late = await f.svc.resolveDescendantRequestWithIssueFacts(next, next, admitted.data!.occurrenceId, approve, () => true, { commitMs: 20 });
+    assert.equal(late.ok, false);
+    assert.equal(late.status, 409);
+    assert.match(late.error ?? "", /took too long.*Nothing changed; call resolve_descendant_workflow_decision again/);
+    unchanged();
+    f.hub.requestFromRunner = answer;
+    // The caller disconnected while the issue was read.
+    const gone = await f.svc.resolveDescendantRequestWithIssueFacts(next, next, admitted.data!.occurrenceId, approve, () => true, { abandoned: () => true });
+    assert.equal(gone.ok, false);
+    unchanged();
+    // In time, with the caller waiting, it applies.
+    assert.ok((await f.resolve(next, admitted.data!)).ok);
+    assert.equal(f.holds(next), true);
+  } finally { f.db.close(); }
+});
+
 test("#5162 a Human Required label rule enabled after admission refuses the transfer at resolution", async () => {
   const f = fixture();
   try {

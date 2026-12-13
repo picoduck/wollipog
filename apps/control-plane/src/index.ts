@@ -4509,6 +4509,8 @@ app.post("/api/sessions/:id/descendant-requests/resolve", async (req, reply) => 
     body.occurrenceId,
     resolution,
     (sessionId) => db.canAccessSession(principal, sessionId),
+    // A carry-over reads its issue first (#5162); a caller gone by then gets nothing applied.
+    { abandoned: () => req.raw.aborted || reply.raw.destroyed },
   ));
 });
 
