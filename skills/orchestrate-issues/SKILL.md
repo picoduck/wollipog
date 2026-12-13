@@ -468,6 +468,18 @@ on approval, so Maximum Issues counts the issue once. Denial changes nothing. Fi
 (for example follow_up_not_single, publication_not_consumed, publication_already_admitted,
 payload_title_mismatch, payload_body_mismatch, payload_labels_mismatch and epic_members_unverified) remain refusals; correct them and retry. payload_read_failed means the published issue could not be read and verified; retry the read. Only trailing body whitespace is ignored; titles and labels stay exact. Older peers may report the generic payload_mismatch refusal.
 Never supply an owner-review cause or a settled publication yourself.
+
+When an automation started your Full Control campaign and an earlier occurrence of that automation
+still holds an open issue it stopped working on, accept your matching recommendation as that existing
+issue (`publicationRequired: false`, no new publication), then carry it over with
+`lineage: {kind: "prior_occurrence", campaignSessionId: <the earlier root>}`, one launch-repository
+addition per proposal. The server admits it as your own change only when both occurrences come from
+that automation under the same person's boundary and objective, the earlier root is not running and
+nothing of it works on the issue, and no other campaign holds it; resolving the change moves the issue
+out of the earlier occurrence in the same step, so don't wait for it or ask its owner. Refusals such
+as prior_occurrence_active or prior_occurrence_not_authorized are final for that lineage: if the work
+is still needed, propose the issue without lineage for the owner's approval. An issue your campaign
+carried over to a later occurrence is refused as issue_transferred_out; leave it to that occurrence.
 Resolution applies and consumes scope atomically; do not separately consume it. A root can resolve
 only an eligible occurrence backed by its standing human authorization: when the effective owner is
 `orchestrator`, resolve it with `resolve_descendant_workflow_decision` and its own session ID as

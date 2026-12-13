@@ -317,6 +317,9 @@ export function validIssueLineage(value: unknown): boolean {
   if (!value || typeof value !== "object") return false;
   const v = value as Record<string, unknown>;
   if (v.kind === "selection") return Object.keys(v).length === 1;
+  // #5162: the earlier occurrence's root session; the server derives every other fact.
+  if (v.kind === "prior_occurrence") return Object.keys(v).length === 2 && typeof v.campaignSessionId === "string" &&
+    v.campaignSessionId.length > 0 && v.campaignSessionId.length <= 256;
   // An epic's `repository` names one outside the launch repository (#4118).
   if (v.kind === "epic") return Object.keys(v).every((key) => ["kind", "epic", "repository"].includes(key)) && Number.isSafeInteger(v.epic) && (v.epic as number) > 0 &&
     (v.repository === undefined || typeof v.repository === "string" && campaignRepositoryLocation(v.repository) !== null);

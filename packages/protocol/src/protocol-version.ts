@@ -1617,6 +1617,8 @@ const PROTOCOL_VERSION_HISTORY: readonly number[] = [
   // 426: GitLab issue closure applies and records campaignPullRequests with the related-PR fence (Refs #5100).
   426,
   // v427 slot
+  // 427: Carry one unfinished issue over from an earlier occurrence of the same automation with prior_occurrence scope lineage (Refs #5162).
+  427,
   // v428 slot
   // v429 slot
   // v430 slot

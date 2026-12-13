@@ -1199,6 +1199,37 @@ export class CampaignWorkLedgerStore {
       .all(repository, issue) as Array<{ campaign_session_id: string }>).map((row) => row.campaign_session_id);
   }
 
+  /** Every item of one campaign that tracks `issue` (#5162), with its commitment and its open
+   * attempt: the attempt's session, whether that session still exists, and whether it is live, that
+   * is neither archived nor ended. A gone session can't be resumed, so it is not live. */
+  issueItems(campaignId: string, repository: string, issue: number): Array<{ id: string; commitment: CampaignWorkItemCommitmentState;
+    openAttempt: { sessionId: string | null; live: boolean } | null }> {
+    const rows = this.stmt(`SELECT i.id, i.commitment, a.id AS attempt_id, a.session_id,
+        CASE WHEN s.id IS NOT NULL AND (s.archived=0 OR s.status NOT IN ('completed','failed','stopped')) THEN 1 ELSE 0 END AS live
+      FROM campaign_work_items i
+      LEFT JOIN campaign_work_attempts a ON a.work_item_id=i.id AND a.ended_at IS NULL
+      LEFT JOIN sessions s ON s.id=a.session_id
+      WHERE i.campaign_session_id=? AND lower(i.issue_repository)=lower(?) AND i.issue_number=?
+      ORDER BY i.created_at, i.id`).all(campaignId, repository, issue) as Array<{ id: string; commitment: CampaignWorkItemCommitmentState;
+        attempt_id: string | null; session_id: string | null; live: number }>;
+    return rows.map((row) => ({ id: row.id, commitment: row.commitment,
+      openAttempt: row.attempt_id === null ? null : { sessionId: row.session_id, live: row.live === 1 } }));
+  }
+
+  /** Live workers on `issue` in campaigns other than `campaignId` (#5162): open attempts on committed
+   * items tracking it whose session is neither archived nor ended. Two campaigns may both hold an
+   * issue, as a person can approve that, but only one may have a worker on it at a time. */
+  liveIssueWorkersElsewhere(campaignId: string, repository: string, issue: number): Array<{ campaignId: string; sessionId: string }> {
+    return (this.stmt(`SELECT a.campaign_session_id, a.session_id FROM campaign_work_attempts a
+      JOIN campaign_work_items i ON i.id=a.work_item_id
+      JOIN sessions s ON s.id=a.session_id
+      WHERE a.ended_at IS NULL AND a.campaign_session_id<>? AND i.commitment='committed'
+        AND lower(i.issue_repository)=lower(?) AND i.issue_number=?
+        AND s.archived=0 AND s.status NOT IN ('completed','failed','stopped')
+      ORDER BY a.started_at, a.id`).all(campaignId, repository, issue) as Array<{ campaign_session_id: string; session_id: string }>)
+      .map((row) => ({ campaignId: row.campaign_session_id, sessionId: row.session_id }));
+  }
+
   /** Sessions an issue closure may leave out: those {@link sessionsUnrelatedToIssues} proves
    * unrelated to the one issue being closed. */
   issueClosureExcludableSessions(campaignId: string, repository: string, issueNumber: number): Set<string> {

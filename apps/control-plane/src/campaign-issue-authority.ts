@@ -186,7 +186,10 @@ export type CampaignScopeAdmissionFailure =
   | "owner_named_not_in_message" | "proposal_additions_only" | "proposal_count_exceeded" | "requested_count_not_in_message" | "requested_all_not_in_message"
   | "repository_name_not_in_message" | "repository_constraint_mismatch"
   // The Decision Model's constraint check of that proposal (#4282) refused it.
-  | "constraint_check_refused";
+  | "constraint_check_refused"
+  // Work carried over from an earlier occurrence of the same automation (#5162).
+  | "prior_occurrence_not_single" | "prior_occurrence_unrelated" | "prior_occurrence_not_authorized" | "prior_occurrence_not_holding"
+  | "prior_occurrence_active" | "issue_transferred_out";
 
 const HUMAN_SCOPE_ROUTE = "ask the campaign owner to propose this change from Campaign Status";
 
@@ -249,6 +252,20 @@ export const CAMPAIGN_SCOPE_ADMISSION_REFUSALS: Readonly<Record<CampaignScopeAdm
     "word. Give the count the owner wrote, or null when the message states none." },
   constraint_check_refused: { status: 409, message: "The Decision Model found that this proposal doesn't stay within what the owner's " +
     "message allows. Revise it and propose again; proposing the same issues with another rationale gets the same answer." },
+  prior_occurrence_not_single: { status: 400, message: "Prior-occurrence lineage carries over exactly one issue in the launch repository and " +
+    "removes nothing; propose each carried-over issue as its own change." },
+  prior_occurrence_unrelated: { status: 403, message: "The named campaign is not an earlier occurrence of the automation that started this " +
+    "campaign, so its work can't be carried over. Propose the issue without lineage so the campaign owner can approve it." },
+  prior_occurrence_not_authorized: { status: 403, message: "Both occurrences need the same Full Control issue authority, written by the same " +
+    "person for the same objective and repository, before work can be carried over. Propose the issue without lineage so the campaign " +
+    "owner can approve it." },
+  prior_occurrence_not_holding: { status: 409, message: "The earlier occurrence no longer holds this issue in its scope; it may have finished " +
+    "it, removed it, or handed it to another campaign. Read that campaign and the issue before proposing again." },
+  prior_occurrence_active: { status: 409, message: "The earlier occurrence is still running, or has a live child, an open assignment or an " +
+    "outstanding request that bears on this issue, so carrying it over could start competing work. Leave the issue to that campaign, or " +
+    "retry once it is idle and nothing of it works on the issue." },
+  issue_transferred_out: { status: 409, message: "This issue was carried over to a later occurrence of this campaign's automation, so it is " +
+    "no longer this campaign's work. Only the campaign owner can add it back, from Campaign Status." },
 };
 
 /** The accepted recommendation a consumed publication delivered as `issue`. A bounded grant names it.

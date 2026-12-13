@@ -556,6 +556,59 @@ Approval (below), instead of retyping it.
 
 Valid epic, follow-up and selection admissions, the selection review below and Custom campaigns are unchanged. Lineage requiring a person uses the owner-review route described below.
 
+### Carrying Work Over From an Earlier Occurrence (#5162)
+
+A recurring Full Control automation starts a new root campaign on every occurrence. When one stops
+before delivering an issue it holds (a timer that never fired, a stopped runner, an interrupted
+worker), the next occurrence that finds the same need adjudicates its recommendation as `accepted`
+with the existing issue as `resultingIssue` and `publicationRequired: false`, so nothing is
+republished, and proposes the one addition with
+`lineage: {kind: "prior_occurrence", campaignSessionId: <earlier root>}` (protocol v427 on the
+control plane and every scope participant's runner). The server admits it as an Orchestrator-owned
+change only when its own records prove all of the following, in this order; the first that fails
+refuses with its code and changes nothing (a campaign whose boundary doesn't delegate
+`campaign_issue_scope` is refused as `prior_occurrence_not_authorized` before any of them):
+
+1. `prior_occurrence_not_single`: exactly one addition, in the launch repository, and no removals.
+2. `prior_occurrence_unrelated`: both roots were started by the same automation
+   (`automation_session_origins`), and the named root was created strictly earlier. A campaign no
+   automation started, another automation's campaign, a child, and a later occurrence never qualify,
+   so an earlier occurrence can never take work back from a later one this way.
+3. `prior_occurrence_not_authorized`: both hold a current Full Control boundary with issue authority,
+   written by the same person for the same objective and repository, and the destination's boundary
+   delegates `campaign_issue_scope`. A changed objective, a revoked boundary or a Custom campaign
+   leaves the decision to the owner. A person's own proposal never carries this lineage.
+4. `prior_occurrence_not_holding`: the earlier root's current scope holds the issue.
+5. `prior_occurrence_active`: the earlier root is not queued, starting or running; no open attempt on
+   its items for the issue belongs to a session that could resume (one neither archived after ending
+   nor gone); no live child the ledger can't prove unrelated (the closure rule); and no outstanding
+   request that removing the issue would affect (#3915).
+6. `other_campaign_scope`: no third active campaign holds it.
+7. `not_an_issue`, `issue_not_open`, `human_required_label`: the runner reads it as an open issue
+   with no label an enabled Human Required issue-label rule names.
+8. `capacity_exhausted`: the scope plus publication reservations stay within Maximum Issues.
+
+The admission evidence binds the automation, both roots, the issue, the earlier root's scope and
+boundary revisions and its committed items for the issue. Resolving the change re-derives that
+evidence inside the transaction that applies it; any difference refuses as stale and applies
+nothing, which is how a race with the earlier root resuming, or with a second later occurrence
+claiming the same issue, resolves. In the same write the earlier root's scope (root and every
+participant) loses the issue in a new revision whose `disposition` names the destination root and
+occurrence, its boundary moves to that revision so its authority over its other work stays current,
+its committed items for the issue become `scope_removed` with a reason naming the destination (which
+abandons an attempt an archived worker left open), and a `campaign_issue_transfers` row records the
+transfer. Both campaigns' runners then store their new scope.
+
+Afterwards, no Orchestrator proposal of the earlier campaign adds the issue back, with any lineage or
+none: it is refused as `issue_transferred_out`. Its owner can still add it from Campaign Status.
+With the issue out of its scope, the earlier campaign can't dispatch a worker on it (#4062) or merge a
+pull request that closes it under its own authority.
+
+Separately from scope, opening a work-item attempt is refused while another campaign has a live
+worker (an open attempt whose session is neither archived nor ended) on a committed item for the
+same issue. Two campaigns can both hold an issue, as a person may approve that, but never both work
+on it at once.
+
 ### Scope Approvals Under Waiting for You (#4334)
 
 Campaign Status's **Waiting for You** lists every pending, person-owned `campaign_issue_scope`

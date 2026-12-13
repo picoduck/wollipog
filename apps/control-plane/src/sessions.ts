@@ -93,6 +93,7 @@ import { CONFLICTING_LAUNCH_REPOSITORIES_SCOPE_ERROR, scopeView, scopeSnapshot, 
   everyOutstandingScopeDecision, outstandingDecisionsBearOnScopeRequest, campaignAwaitsInitialScope, campaignScopeIsProposed, participantScope, participantScopeRefusal, repositoryOutsideBoundary, scopeRequestOutsideBoundary } from "./campaign-issue-scope.js";
 import { boundedDecisionString, boundedDecisionStringProblem, issueClosureRequestInvalid, issueClosureRequestInvalidFields, issueClosureScopeRefusal } from "./issue-closure-request-refusal.js";
 import { needsCampaignIssueScopeSeed } from "./campaign-issue-scope-seed.js";
+import { priorOccurrenceEvidence, priorOccurrenceTransfer } from "./campaign-issue-transfer.js";
 import { CAMPAIGN_SCOPE_ADMISSION_REFUSALS, type CampaignScopeAdmissionFailure, campaignScopeTargetFailureMessage, heldCampaignIssues, issueBoundary, issueEvidenceDigest, closureCandidateRefs, closureCampaignPullRequests, closureCrossRepositoryDelivery, closureCrossRepositoryPullRequests, closureDeliveryPullRequests, closureDeliveryGaps, closureEvidence, closureExcludedRefs, epicSourceApplies, followUpOriginEvidence, publicationEvidence, publicationEvidenceCheck, reservedPublicationSlots, scopePublicationRecommendation, scopeSettlements } from "./campaign-issue-authority.js";
 import { CODEX_EXEC_RETIRED_REASON, githubIssueClosureRefusal, isRetiredCodexExec, validIssueAdmission, campaignPublicationSafe, type CampaignPublicationAdmissionFailure,
   CAMPAIGN_PUBLICATION_ADMISSION_MESSAGES, CAMPAIGN_PUBLICATION_CORRECTABLE_FAILURES, type CampaignPullRequestRef } from "@wollipog/protocol";
@@ -13697,6 +13698,24 @@ export class SessionsService {
       const refusal = repositoryOutsideBoundary(late.repository.toLowerCase());
       return { ok: false, status: refusal.status, error: refusal.error, errorDetails: refusal.errorDetails };
     }
+    // #5162: an issue this campaign carried over to a later occurrence is that occurrence's work now.
+    // No Orchestrator lineage takes it back, however it was first admitted; the owner still can.
+    const transferredOut = !human && Array.isArray(request?.additions) ? request.additions.map((ref) => ref && typeof ref.repository === "string" &&
+      Number.isSafeInteger(ref.number) ? { ref, to: this.db.campaignIssueTransferredOut(sessionId, ref.repository, ref.number) } : null)
+      .find((entry) => entry?.to) : undefined;
+    if (transferredOut) {
+      const refusal = CAMPAIGN_SCOPE_ADMISSION_REFUSALS.issue_transferred_out;
+      return { ok: false, status: refusal.status, error: refusal.message, errorDetails: { code: "issue_transferred_out", issue: transferredOut.ref.number,
+        repository: transferredOut.ref.repository.toLowerCase(), campaignSessionId: transferredOut.to!.toCampaignSessionId } };
+    }
+    if (request?.lineage?.kind === "prior_occurrence") {
+      // Carrying work over is the Orchestrator's own claim, checked against the server's records; a
+      // person adds an issue directly. Every scope participant must read the lineage in the snapshot.
+      if (human) return fail("Prior-occurrence lineage is for an Orchestrator's proposal; propose the issue without lineage.", 400);
+      const older = scopeParticipants(this.db, root).find((member) => !runnerSupportsProtocol(this.db.getRunner(member.runnerId)?.protocolVersion, "priorOccurrenceScopeLineage"));
+      if (older) return capabilityFail(runnerCapabilityRequirementError(this.db.getRunner(older.runnerId)?.protocolVersion,
+        "priorOccurrenceScopeLineage", "carrying work over from an earlier occurrence"));
+    }
     // Under the propose-then-check flow (#4282) the Orchestrator's own additions take its proposal
     // route, and so does its initial proposal even when it adds nothing. Epic and follow-up lineage
     // keep their own rules.
@@ -13778,6 +13797,12 @@ export class SessionsService {
       // too (#4267), never refused: the owner approves or denies the exact proposal, with any Maximum
       // Issues increase it needs, instead of retyping it in Campaign Status.
       let ownerReview: CampaignScopeOwnerReview | undefined;
+      // #5162: without a delegated scope boundary there is no authority to carry work over with, and
+      // the lineage is never left for a person to read as if the server had checked it.
+      if (snapshot.lineage?.kind === "prior_occurrence" && (!boundary || !boundary.operations.includes("campaign_issue_scope"))) {
+        const refusal = CAMPAIGN_SCOPE_ADMISSION_REFUSALS.prior_occurrence_not_authorized;
+        return { ok: false, status: refusal.status, error: refusal.message, errorDetails: { code: "prior_occurrence_not_authorized" } };
+      }
       if (!human && boundary && boundary.operations.includes("campaign_issue_scope")) {
         // Each refusal names the one condition that failed, in a fixed sentence and code (#2940).
         const refuse = (code: CampaignScopeAdmissionFailure, details: Record<string, number> = {}, message?: string): ServiceResult<WorkflowDecisionView> => {
@@ -13815,6 +13840,28 @@ export class SessionsService {
                 c.issue.number === n && c.issue.repository.toLowerCase() === epicRepository && ["umbrella", "sub_issue", "member_checklist"].includes(c.source))))) return refuse("epic_members_unverified");
               evidence = { epic, ...(named ? { repository: named } : {}), members: members.data?.candidates };
             }
+          } else if (snapshot.lineage.kind === "prior_occurrence") {
+            // #5162: one open launch-repository issue an earlier occurrence of this campaign's
+            // automation holds and has stopped working on. The facts are the server's own; resolution
+            // re-derives them and transfers the issue out of that campaign in the same write.
+            if (additionCount !== 1 || snapshot.additions.length !== 1 || snapshot.removals.length || otherAdditions ||
+                (snapshot.otherRepositories ?? []).some((group) => group.removals.length)) return refuse("prior_occurrence_not_single");
+            const issue = { repository: snapshot.repository, number: snapshot.additions[0]! };
+            const found = priorOccurrenceTransfer(this.db, latest, snapshot.lineage.campaignSessionId, issue);
+            if ("failure" in found) return refuse(found.failure, { issue: issue.number });
+            // The issue is still open, an issue, and carries no Human Required label (the selection floors).
+            const facts = await this.readLaunchIssueFacts(latest, issue.repository, issue.number);
+            if ("error" in facts) return fail(facts.error, 409);
+            if (facts.fact.kind !== "issue") return refuse("not_an_issue", { issue: issue.number });
+            if (facts.fact.state !== "open") return refuse("issue_not_open", { issue: issue.number });
+            if (humanRequiredIssueLabel(this.db.listGovernancePolicies(), { organizationId: this.db.sessionScope(sessionId)?.organizationId,
+              runnerId: latest.runnerId, workspaceId: latest.workspaceId ?? undefined, agentId: latest.agentId ?? undefined }, facts.fact.labels) !== null) {
+              return refuse("human_required_label", { issue: issue.number });
+            }
+            evidence = priorOccurrenceEvidence(found.transfer);
+            followUpAdmissionLog = { event: "campaign_issue_admission", entryPoint: "scope_proposal", sessionId, requestId: request.requestId,
+              boundaryRevision: boundary.revision, scopeRevision: snapshot.expectedRevision, lineage: "prior_occurrence", outcome: "admitted",
+              fromCampaignSessionId: found.transfer.fromCampaignSessionId, automationId: found.transfer.automationId, issue: issue.number };
           } else {
             if (!boundary.issueAuthority!.relatedFollowUps) ownerReview = { cause: "follow_ups_not_authorized" };
             if (additionCount !== 1) return refuse("follow_up_not_single");
@@ -13970,6 +14017,22 @@ export class SessionsService {
       return { error: `Could not resolve the epic's members in ${repository} through its Location. Check that Location's repository and gh or glab access, and the member list, or enter an explicit set of repository-qualified issues below.` };
     }
     return { candidates: inspection.candidates };
+  }
+
+  /** One launch-repository issue's state and labels, read through the root's runner (#5162), or a
+   * fixed sentence when it can't be read; nothing is changed either way. */
+  private async readLaunchIssueFacts(root: SessionView, repository: string, number: number): Promise<{ fact: CampaignIssueFacts } | { error: string }> {
+    const unread = { error: "The forge could not report this issue's state and labels through the campaign runner. Nothing changed; " +
+      "check the runner's gh or glab access, then retry." };
+    try {
+      const requestId = `issue_scope_facts_${randomUUID()}`;
+      const response = await this.hub.requestFromRunner(root.runnerId, requestId, { type: "campaign_issue_scope", operation: "inspect", requestId,
+        sessionId: root.id, issues: [number], facts: true }, 60_000);
+      if (response.type !== "campaign_issue_scope_result" || !response.ok || response.sessionId !== root.id ||
+          response.repository?.toLowerCase() !== repository.toLowerCase() || !Array.isArray(response.issueFacts)) return unread;
+      const fact = response.issueFacts.find((candidate) => validCampaignIssueFacts(candidate) && candidate.number === number);
+      return fact ? { fact } : unread;
+    } catch { return unread; }
   }
 
   private async readScopeRepositoryFacts(root: SessionView, repository: string, numbers: readonly number[]):
@@ -17311,8 +17374,21 @@ export class SessionsService {
         return fail(`Campaign scope or affected work changed (${changed.join(", ")}). Refresh Campaign Status and request approval of a new exact proposal.`, 409);
       }
       if (!actor.id) return fail("An authenticated human identity is required for scope authorization", 403);
+      // #5162: a carry-over is re-derived inside the transaction that applies it and must be exactly
+      // the transfer its admission bound; whoever owns the decision, nothing else is transferred.
+      const carried = snapshot.lineage?.kind === "prior_occurrence" ? snapshot.lineage : undefined;
+      const priorOccurrence = carried ? () => {
+        const destination = this.db.getSession(childSessionId);
+        const found = destination && snapshot.additions.length === 1
+          ? priorOccurrenceTransfer(this.db, destination, carried.campaignSessionId, { repository: snapshot.repository, number: snapshot.additions[0]! }) : null;
+        if (!found || "failure" in found) return { refusal: `The earlier occurrence can no longer hand this issue over (${found && "failure" in found ? found.failure : "prior_occurrence_unrelated"})` };
+        if (!snapshot.issueAdmission || issueEvidenceDigest(priorOccurrenceEvidence(found.transfer)) !== snapshot.issueAdmission.evidenceDigest) {
+          return { refusal: "The earlier occurrence's scope or work on this issue changed since the carry-over was admitted" };
+        }
+        return { transfer: found.transfer };
+      } : undefined;
       const approved = this.db.approveCampaignIssueScope(occurrenceId, authority === "orchestrator" ? issueBoundary(currentChild)!.authorizedByUserId : actor.id, now,
-        authority === "orchestrator" ? actor.id : undefined);
+        authority === "orchestrator" ? actor.id : undefined, priorOccurrence);
       if ("refusal" in approved) {
         this.revokeWorkflowDecision(decision, { reason: "approval_refused_stale", triggeredBy: actor });
         return fail(`${approved.refusal}. Refresh Campaign Status and request approval of a new exact proposal.`, 409);
@@ -17333,6 +17409,14 @@ export class SessionsService {
       // Every child's view reads the committed scope, including ordinary children that are not
       // scope participants and may work on an issue this change revoked (#3363).
       for (const id of [childSessionId, ...this.db.campaignDescendantIds(childSessionId)]) this.hub.sessionChangedById(id);
+      if (carried) {
+        // The earlier occurrence lost the issue in the same write: its runners store the narrower
+        // scope, and its views show the released work item and why.
+        this.log.info(JSON.stringify({ event: "campaign_issue_transferred", fromCampaignSessionId: carried.campaignSessionId,
+          toCampaignSessionId: childSessionId, occurrenceId, repository: snapshot.repository, issue: snapshot.additions[0] }));
+        void this.synchronizeCampaignIssueScope(carried.campaignSessionId);
+        for (const id of [carried.campaignSessionId, ...this.db.campaignDescendantIds(carried.campaignSessionId)]) this.hub.sessionChangedById(id);
+      }
       // From the campaign as it read before this approval, so the decisions it revoked are seen
       // leaving and reach the Orchestrator with their reason (#3916).
       this.publishCampaignAttentionTransition(currentParent);
