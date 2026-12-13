@@ -18616,10 +18616,17 @@ export class ControlPlaneDb {
       const scope = this.getSession(id)?.orchestratorPolicy?.issueScope;
       if (scope && campaignScopeHolds(scope, { repository: wanted, number: issue })) return true;
     }
-    // A campaign that carried the issue over and no longer scopes it can't dispatch an item it records
-    // for it afterwards, so that item claims nothing (#5162). Taking the issue back puts it in scope again.
-    return this.campaignWorkLedger.campaignsWithCommittedIssue(wanted, issue)
-      .some((id) => active.has(id) && !this.campaignIssueTransferredOut(id, wanted, issue));
+    // An item a campaign records after carrying the issue over claims nothing while that campaign
+    // can't dispatch it (#5162): its Full Control scope check refuses the issue. A campaign switched to
+    // Custom, or given the issue back, can dispatch it again, so its item counts again.
+    return this.campaignWorkLedger.campaignsWithCommittedIssue(wanted, issue).some((id) => active.has(id) &&
+      !(this.campaignIssueTransferredOut(id, wanted, issue) && this.campaignDispatchRefusesIssue(id, { repository: wanted, number: issue })));
+  }
+
+  /** Whether this campaign's dispatch scope check refuses work on `issue` (#4062), read from the row. */
+  private campaignDispatchRefusesIssue(campaignId: string, issue: CampaignIssueRef): boolean {
+    const row = this.stmt("SELECT orchestrator_policy FROM sessions WHERE id=?").get(campaignId) as { orchestrator_policy: string | null } | undefined;
+    return campaignDispatchScopeRefusal(orchestratorCampaignPolicyFromJson(row?.orchestrator_policy ?? null) ?? undefined, issue) !== null;
   }
 
   /** The later occurrence this campaign carried `issue` over to (#5162), or null. */

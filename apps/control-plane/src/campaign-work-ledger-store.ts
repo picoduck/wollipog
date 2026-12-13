@@ -841,6 +841,12 @@ function pageLimit(limit: unknown): LedgerResult<number> {
     : fail(`limit must be an integer from 1 to ${L.pageSizeMax}`);
 }
 
+/** A session (`s`) whose stop the runner hasn't proven (#5162): a requested Stop still waiting on its
+ * intent, or a `stopped` row with no confirmation, as a runner disconnect writes. The runner can
+ * restore either from its inventory on reconnect without a restart, so it still holds its work. */
+const UNCONFIRMED_STOP_SQL = `(s.status='stopped' AND s.stop_confirmation IS NULL
+  OR EXISTS (SELECT 1 FROM session_stop_intents stop WHERE stop.session_id=s.id))`;
+
 /** Refusing a dispatch or restart because another campaign has a live worker on the issue (#5162).
  * It names neither that campaign nor its worker: the caller may have no access to either. */
 export function campaignIssueWorkerElsewhereRefusal(repository: string, issue: number): string {
@@ -1208,12 +1214,13 @@ export class CampaignWorkLedgerStore {
 
   /** Every item of one campaign that tracks `issue` (#5162), with its commitment and its open
    * attempt: the attempt's session, whether that session still exists, and whether it is live, that
-   * is neither archived nor ended. A gone session can't be resumed, so it is not live. */
+   * is neither archived nor ended, or has a stop its runner hasn't proven. A gone session can't be
+   * resumed, so it is not live. */
   issueItems(campaignId: string, repository: string, issue: number): Array<{ id: string; commitment: CampaignWorkItemCommitmentState;
     openAttempt: { sessionId: string | null; live: boolean } | null }> {
     const rows = this.stmt(`SELECT i.id, i.commitment, a.id AS attempt_id, a.session_id,
         CASE WHEN s.id IS NOT NULL AND (s.archived=0 OR s.status NOT IN ('completed','failed','stopped')
-          OR EXISTS (SELECT 1 FROM session_stop_intents stop WHERE stop.session_id=s.id)) THEN 1 ELSE 0 END AS live
+          OR ${UNCONFIRMED_STOP_SQL}) THEN 1 ELSE 0 END AS live
       FROM campaign_work_items i
       LEFT JOIN campaign_work_attempts a ON a.work_item_id=i.id AND a.ended_at IS NULL
       LEFT JOIN sessions s ON s.id=a.session_id
@@ -1225,8 +1232,9 @@ export class CampaignWorkLedgerStore {
   }
 
   /** Live workers on `issue` in campaigns other than `campaignId` (#5162): open attempts on committed
-   * items tracking it whose session is neither archived nor ended. A requested Stop writes `stopped`
-   * before the runner confirms it, so a session with an open stop intent is still live. Two campaigns
+   * items tracking it whose session is neither archived nor ended. A requested Stop or a runner
+   * disconnect writes `stopped` before the runner proves the worker ended, so until then it is still
+   * live, archived or not. Two campaigns
    * may both hold an issue, as a person can approve that, but only one may have a worker on it at a time. */
   liveIssueWorkersElsewhere(campaignId: string, repository: string, issue: number, exceptSessionId?: string): Array<{ campaignId: string; sessionId: string }> {
     return (this.stmt(`SELECT a.campaign_session_id, a.session_id FROM campaign_work_attempts a
@@ -1234,8 +1242,7 @@ export class CampaignWorkLedgerStore {
       JOIN sessions s ON s.id=a.session_id
       WHERE a.ended_at IS NULL AND a.campaign_session_id<>? AND i.commitment='committed'
         AND lower(i.issue_repository)=lower(?) AND i.issue_number=? AND s.id<>?
-        AND (s.archived=0 AND s.status NOT IN ('completed','failed','stopped')
-          OR EXISTS (SELECT 1 FROM session_stop_intents stop WHERE stop.session_id=s.id))
+        AND (s.archived=0 AND s.status NOT IN ('completed','failed','stopped') OR ${UNCONFIRMED_STOP_SQL})
       ORDER BY a.started_at, a.id`).all(campaignId, repository, issue, exceptSessionId ?? "") as Array<{ campaign_session_id: string; session_id: string }>)
       .map((row) => ({ campaignId: row.campaign_session_id, sessionId: row.session_id }));
   }

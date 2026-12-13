@@ -2531,6 +2531,9 @@ export class SessionsService {
     result: Promise<ServiceResult<WorkflowDecisionView>>;
   }>();
   private readonly automaticQuestions = new Map<string, Set<string>>();
+  /** #5162: the issue facts read for a carry-over the Orchestrator is applying, by occurrence, held
+   * only for the synchronous resolution that follows the read. */
+  private readonly carryOverIssueFacts = new Map<string, CampaignIssueFacts>();
   /** Sessions with an in-flight lazy history fetch, so a burst of gapped live events fans into one. */
   private readonly hydrating = new Map<string, Promise<void>>();
   /** Sessions that saw another gap WHILE a fetch was in flight — forces one more pass afterward so a
@@ -17400,13 +17403,23 @@ export class SessionsService {
             issueEvidenceDigest(priorOccurrenceEvidence(found.transfer, checkedLabels)) !== snapshot.issueAdmission.evidenceDigest) {
           return { refusal: "The earlier occurrence's scope or work on this issue changed since the carry-over was admitted" };
         }
-        // The labels the floors read, against the Human Required rules in force now: a rule enabled
-        // since admission sends the issue to its owner instead.
-        if (this.priorOccurrenceLabelRule(destination, checkedLabels)) {
+        // The Orchestrator applies it on the issue as it reads now: still an open issue. Its labels now
+        // and those the floors read go against the Human Required rules in force now, so a label added
+        // or a rule enabled since admission sends the issue to its owner instead.
+        const current = authority === "orchestrator" ? this.carryOverIssueFacts.get(occurrenceId) : undefined;
+        if (authority === "orchestrator" && (!current || current.number !== snapshot.additions[0] || current.kind !== "issue" || current.state !== "open")) {
+          return { refusal: "The issue is no longer an open issue" };
+        }
+        if (this.priorOccurrenceLabelRule(destination, [...checkedLabels, ...current?.labels ?? []])) {
           return { refusal: "A Human Required issue label rule now covers this issue, so only its owner can add it" };
         }
         return { transfer: found.transfer };
       } : undefined;
+      // Applying a carry-over needs the issue read just before it (resolveDescendantRequestWithIssueFacts).
+      // Without that read nothing is decided, and the change stays pending.
+      if (carried && authority === "orchestrator" && !this.carryOverIssueFacts.has(occurrenceId)) {
+        return fail("This carry-over must be applied with resolve_workflow_decision, which reads the issue's current state and labels first.", 409);
+      }
       const approved = this.db.approveCampaignIssueScope(occurrenceId, authority === "orchestrator" ? issueBoundary(currentChild)!.authorizedByUserId : actor.id, now,
         authority === "orchestrator" ? actor.id : undefined, priorOccurrence);
       if ("refusal" in approved) {
@@ -21442,6 +21455,35 @@ export class SessionsService {
       requests: [...durableTyped, ...generic],
       ...(blockedChildren.length ? { blockedChildren } : {}),
     });
+  }
+
+  /** {@link resolveDescendantRequest}, first reading the issue a prior-occurrence carry-over adds
+   * through the destination's runner when the Orchestrator applies it (#5162). Its state and labels
+   * then are what the change is checked against: a Human Required label added since admission sends
+   * the issue to its owner. Nothing awaits between this read and the transaction that applies it. */
+  async resolveDescendantRequestWithIssueFacts(
+    parentSessionId: string,
+    childSessionId: string,
+    occurrenceId: string,
+    resolution: DescendantRequestResolution,
+    canAccess: (sessionId: string) => boolean,
+  ): Promise<ServiceResult<SessionView & { approvedAction?: WorkflowDecisionView["approvedAction"] }>> {
+    const decision = this.db.workflowDecisionByOccurrence(occurrenceId);
+    const snapshot = decision?.resourceSnapshot;
+    const root = this.db.getSession(childSessionId);
+    const carryOver = resolution.action === "resolve_workflow_decision" && resolution.outcome === "approve" && root &&
+      decision?.sessionId === childSessionId && decision.controllingSessionId === parentSessionId &&
+      canAccess(parentSessionId) && canAccess(childSessionId) && snapshot?.category === "campaign_issue_scope" &&
+      snapshot.lineage?.kind === "prior_occurrence" && snapshot.additions.length === 1;
+    if (!carryOver) return this.resolveDescendantRequest(parentSessionId, childSessionId, occurrenceId, resolution, canAccess);
+    const facts = await this.readLaunchIssueFacts(root, snapshot.repository, snapshot.additions[0]!);
+    if ("error" in facts) return fail(facts.error, 409);
+    this.carryOverIssueFacts.set(occurrenceId, facts.fact);
+    try {
+      return this.resolveDescendantRequest(parentSessionId, childSessionId, occurrenceId, resolution, canAccess);
+    } finally {
+      this.carryOverIssueFacts.delete(occurrenceId);
+    }
   }
 
   resolveDescendantRequest(

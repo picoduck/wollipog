@@ -580,8 +580,8 @@ refuses with its code and changes nothing (a campaign whose boundary doesn't del
    leaves the decision to the owner. A person's own proposal never carries this lineage.
 4. `prior_occurrence_not_holding`: the earlier root's current scope holds the issue.
 5. `prior_occurrence_active`: the earlier root is not queued, starting or running; no open attempt on
-   its items for the issue belongs to a session that could resume (one neither archived after ending
-   nor gone); no live child the ledger can't prove unrelated (the closure rule); and no outstanding
+   its items for the issue belongs to a session that could resume (one that isn't gone, and isn't
+   archived after a stop its runner proved); no live child the ledger can't prove unrelated (the closure rule); and no outstanding
    request that removing the issue would affect (#3915).
 6. `other_campaign_scope`: no third active campaign holds it.
 7. `not_an_issue`, `issue_not_open`, `human_required_label`: the runner reads it as an open issue
@@ -600,15 +600,21 @@ abandons an attempt an archived worker left open), and a `campaign_issue_transfe
 transfer. Both campaigns' runners then store their new scope.
 
 The admission also records the issue labels its floors read (`issueAdmission.checkedLabels`, bound
-by the evidence digest). Resolution checks them against the Human Required issue-label rules in force
-then, so a rule enabled after admission refuses the transfer and leaves the issue to its owner.
+by the evidence digest). When the Orchestrator applies the change with `resolve_workflow_decision`, the
+control plane first reads the issue again through the destination's runner, with nothing awaited
+between that read and the transaction. The issue must still be open, and its current labels and the
+checked ones go against the Human Required issue-label rules in force then. So a label added or a rule
+enabled after admission refuses the transfer and leaves the issue to its owner. An Orchestrator
+resolution that didn't come through that read is refused with 409 and decides nothing.
 
 Afterwards, no Orchestrator proposal of the earlier campaign adds the issue back, with any lineage or
 none: it is refused as `issue_transferred_out`. Its owner can still add it from Campaign Status.
 With the issue out of its scope, the earlier campaign can't dispatch a worker on it (#4062) or merge a
 pull request that closes it under its own authority. A work item it records for the issue afterwards
-claims nothing: it doesn't count as the issue being held by another campaign, so a still later
-occurrence can carry the issue on from the one holding it. The transfer row belongs to the earlier
+claims nothing while its Full Control scope check refuses dispatching it: it doesn't count as the
+issue being held by another campaign, so a still later occurrence can carry the issue on from the one
+holding it. Once that campaign could dispatch it (switched to Custom, or given the issue back), its
+committed item counts again. The transfer row belongs to the earlier
 campaign and outlives the later one being deleted.
 
 The transfer writes a revision of the earlier campaign's scope that no scope decision of its own
@@ -616,9 +622,12 @@ wrote. An issue closure it approved earlier for another launch-repository issue 
 across that revision (#3915), because the transfer row proves it removed only the carried issue.
 
 Separately from scope, opening a work-item attempt is refused while another campaign has a live
-worker on a committed item for the same issue: an open attempt whose session is neither archived nor
-ended, or has a Stop the runner hasn't confirmed yet (a requested Stop reads `stopped` at once). A
-stopped worker keeps its open attempt, so restarting or unarchiving it is refused the same way. The
+worker on a committed item for the same issue. A worker is live while its open attempt's session is
+neither archived nor ended, or while its stop is unproven: a requested Stop still waiting on its
+intent, or a `stopped` row without a runner confirmation, which is what a runner disconnect writes. The
+runner can restore either kind from its inventory on reconnect, so the issue stays held until the
+runner reports the worker ended or absent. A stopped worker keeps its open attempt, so restarting or
+unarchiving it is refused the same way. The
 refusal names neither the other campaign nor its worker. Two campaigns can both hold an issue, as a
 person may approve that, but never both work on it at once.
 
