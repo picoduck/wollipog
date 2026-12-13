@@ -60,7 +60,7 @@ import type { OperatorVideoValidationPurpose } from "@wollipog/protocol";
 import { acknowledgementRepairFrame } from "./claude-cost-repair.js";
 import type { AgentPrincipal, HumanPrincipal } from "./identity.js";
 import type { PreparedCampaignLaunch } from "@wollipog/protocol";
-import type { CampaignDeliveryEvidence, CampaignWorkLedgerStore } from "./campaign-work-ledger-store.js";
+import { campaignIssueWorkerElsewhereRefusal, type CampaignDeliveryEvidence, type CampaignWorkLedgerStore } from "./campaign-work-ledger-store.js";
 import { evaluateCampaignAuthority, campaignBoundaryCurrent, authorizeFullControl, campaignClosureIssueHeld, campaignRepositoryLimits, campaignControlForRunner, campaignControlRevisionForRunner, campaignLaunchRepository, campaignOtherRepository, campaignScopeRepositories, carriedCampaignRepositories, resolvedCampaignLaunchRepository } from "./campaign-authority.js";
 import { campaignRefusedRepositories, campaignRepositoryOutsideLimit, campaignUnreadLocations } from "./campaign-authority.js";
 import { campaignBoundaryRepositoryAt, campaignRepositoryPlaces, launchBoundaryRepositories, type CampaignRepositoryPlace } from "./campaign-repository-boundary.js";
@@ -93,7 +93,7 @@ import { CONFLICTING_LAUNCH_REPOSITORIES_SCOPE_ERROR, scopeView, scopeSnapshot, 
   everyOutstandingScopeDecision, outstandingDecisionsBearOnScopeRequest, campaignAwaitsInitialScope, campaignScopeIsProposed, participantScope, participantScopeRefusal, repositoryOutsideBoundary, scopeRequestOutsideBoundary } from "./campaign-issue-scope.js";
 import { boundedDecisionString, boundedDecisionStringProblem, issueClosureRequestInvalid, issueClosureRequestInvalidFields, issueClosureScopeRefusal } from "./issue-closure-request-refusal.js";
 import { needsCampaignIssueScopeSeed } from "./campaign-issue-scope-seed.js";
-import { priorOccurrenceEvidence, priorOccurrenceTransfer } from "./campaign-issue-transfer.js";
+import { priorOccurrenceEvidence, priorOccurrenceLabels, priorOccurrenceTransfer } from "./campaign-issue-transfer.js";
 import { CAMPAIGN_SCOPE_ADMISSION_REFUSALS, type CampaignScopeAdmissionFailure, campaignScopeTargetFailureMessage, heldCampaignIssues, issueBoundary, issueEvidenceDigest, closureCandidateRefs, closureCampaignPullRequests, closureCrossRepositoryDelivery, closureCrossRepositoryPullRequests, closureDeliveryPullRequests, closureDeliveryGaps, closureEvidence, closureExcludedRefs, epicSourceApplies, followUpOriginEvidence, publicationEvidence, publicationEvidenceCheck, reservedPublicationSlots, scopePublicationRecommendation, scopeSettlements } from "./campaign-issue-authority.js";
 import { CODEX_EXEC_RETIRED_REASON, githubIssueClosureRefusal, isRetiredCodexExec, validIssueAdmission, campaignPublicationSafe, type CampaignPublicationAdmissionFailure,
   CAMPAIGN_PUBLICATION_ADMISSION_MESSAGES, CAMPAIGN_PUBLICATION_CORRECTABLE_FAILURES, type CampaignPullRequestRef } from "@wollipog/protocol";
@@ -9467,6 +9467,10 @@ export class SessionsService {
     if (session.archived && !options.unarchive) {
       return fail("unarchive the session before restarting it", 409);
     }
+    // #5162: a stopped worker keeps its open attempt, so relaunching it is a dispatch. Nothing awaits
+    // between this check and the `starting` write below, so a dispatch elsewhere can't slip between.
+    const competing = this.db.campaignWorkLedger.restartCompetition(sessionId);
+    if (competing) return fail(campaignIssueWorkerElsewhereRefusal(competing.repository, competing.issue), 409);
     if (session.parentSessionId && isTerminal(session.status)) {
       const parent = this.db.getSession(session.parentSessionId);
       if (parent) {
@@ -13822,6 +13826,8 @@ export class SessionsService {
         if (toOwner) ownerReview = { cause: "lineage_missing" };
         let followUpAdmissionLog: Record<string, unknown> | undefined;
         let evidence: unknown = { removals: snapshot.removals, ...(snapshot.otherRepositories ? { otherRepositories: snapshot.otherRepositories } : {}) };
+        // A carry-over's issue labels, which resolution checks against the Human Required rules then in force (#5162).
+        let checkedLabels: string[] | undefined;
         if (grantReview || ownerReview) {
           // No admission: the decision is the owner's.
         } else if (additionCount && snapshot.lineage) {
@@ -13854,11 +13860,9 @@ export class SessionsService {
             if ("error" in facts) return fail(facts.error, 409);
             if (facts.fact.kind !== "issue") return refuse("not_an_issue", { issue: issue.number });
             if (facts.fact.state !== "open") return refuse("issue_not_open", { issue: issue.number });
-            if (humanRequiredIssueLabel(this.db.listGovernancePolicies(), { organizationId: this.db.sessionScope(sessionId)?.organizationId,
-              runnerId: latest.runnerId, workspaceId: latest.workspaceId ?? undefined, agentId: latest.agentId ?? undefined }, facts.fact.labels) !== null) {
-              return refuse("human_required_label", { issue: issue.number });
-            }
-            evidence = priorOccurrenceEvidence(found.transfer);
+            checkedLabels = priorOccurrenceLabels(facts.fact.labels);
+            if (this.priorOccurrenceLabelRule(latest, checkedLabels)) return refuse("human_required_label", { issue: issue.number });
+            evidence = priorOccurrenceEvidence(found.transfer, checkedLabels);
             followUpAdmissionLog = { event: "campaign_issue_admission", entryPoint: "scope_proposal", sessionId, requestId: request.requestId,
               boundaryRevision: boundary.revision, scopeRevision: snapshot.expectedRevision, lineage: "prior_occurrence", outcome: "admitted",
               fromCampaignSessionId: found.transfer.fromCampaignSessionId, automationId: found.transfer.automationId, issue: issue.number };
@@ -13925,7 +13929,8 @@ export class SessionsService {
           ownerReview.maxIssuesIncrease = { from: boundary.issueAuthority!.maxIssues, increase: requested - limit };
         }
         if (!grantReview && !ownerReview) {
-          snapshot.issueAdmission = { boundaryRevision: boundary.revision, evidenceDigest: issueEvidenceDigest(evidence) };
+          snapshot.issueAdmission = { boundaryRevision: boundary.revision, evidenceDigest: issueEvidenceDigest(evidence),
+            ...(checkedLabels ? { checkedLabels } : {}) };
           if (followUpAdmissionLog) this.log.info(JSON.stringify(followUpAdmissionLog));
         }
       }
@@ -14017,6 +14022,14 @@ export class SessionsService {
       return { error: `Could not resolve the epic's members in ${repository} through its Location. Check that Location's repository and gh or glab access, and the member list, or enter an explicit set of repository-qualified issues below.` };
     }
     return { candidates: inspection.candidates };
+  }
+
+  /** Whether a Human Required issue label rule now in force covers a carry-over's checked labels in
+   * this campaign's place (#5162). Admission and resolution both ask, so a rule enabled in between
+   * refuses the transfer. */
+  private priorOccurrenceLabelRule(root: SessionView, labels: readonly string[]): boolean {
+    return humanRequiredIssueLabel(this.db.listGovernancePolicies(), { organizationId: this.db.sessionScope(root.id)?.organizationId,
+      runnerId: root.runnerId, workspaceId: root.workspaceId ?? undefined, agentId: root.agentId ?? undefined }, [...labels]) !== null;
   }
 
   /** One launch-repository issue's state and labels, read through the root's runner (#5162), or a
@@ -17381,9 +17394,16 @@ export class SessionsService {
         const destination = this.db.getSession(childSessionId);
         const found = destination && snapshot.additions.length === 1
           ? priorOccurrenceTransfer(this.db, destination, carried.campaignSessionId, { repository: snapshot.repository, number: snapshot.additions[0]! }) : null;
-        if (!found || "failure" in found) return { refusal: `The earlier occurrence can no longer hand this issue over (${found && "failure" in found ? found.failure : "prior_occurrence_unrelated"})` };
-        if (!snapshot.issueAdmission || issueEvidenceDigest(priorOccurrenceEvidence(found.transfer)) !== snapshot.issueAdmission.evidenceDigest) {
+        if (!destination || !found || "failure" in found) return { refusal: `The earlier occurrence can no longer hand this issue over (${found && "failure" in found ? found.failure : "prior_occurrence_unrelated"})` };
+        const checkedLabels = snapshot.issueAdmission?.checkedLabels;
+        if (!snapshot.issueAdmission || !checkedLabels ||
+            issueEvidenceDigest(priorOccurrenceEvidence(found.transfer, checkedLabels)) !== snapshot.issueAdmission.evidenceDigest) {
           return { refusal: "The earlier occurrence's scope or work on this issue changed since the carry-over was admitted" };
+        }
+        // The labels the floors read, against the Human Required rules in force now: a rule enabled
+        // since admission sends the issue to its owner instead.
+        if (this.priorOccurrenceLabelRule(destination, checkedLabels)) {
+          return { refusal: "A Human Required issue label rule now covers this issue, so only its owner can add it" };
         }
         return { transfer: found.transfer };
       } : undefined;

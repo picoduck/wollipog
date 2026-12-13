@@ -408,7 +408,7 @@ import {
 import type { DurableBackgroundPushDelivery, PushAudience, PushServiceOutcome } from "./web-push.js";
 import { matchWorkspaceId, matchWorkspaceIds, workspacePathsEqual } from "./workspace-match.js";
 import { installMaintenanceIndexes } from "./maintenance-indexes.js";
-import { CAMPAIGN_WORK_LEDGER_SCHEMA, CampaignWorkLedgerStore } from "./campaign-work-ledger-store.js";
+import { CAMPAIGN_WORK_LEDGER_SCHEMA, CampaignWorkLedgerStore, campaignIssueWorkerElsewhereRefusal } from "./campaign-work-ledger-store.js";
 import { CAMPAIGN_RECOVERY_SCHEMA, CampaignRecoveryStore, type CampaignRecoveryVerifiedReport } from "./campaign-recovery-store.js";
 import { RECOVERY_PROMPT_PREFIX, recoveryDecisionRefs } from "./campaign-recovery-decision.js";
 import { CAMPAIGN_HANDOFF_QUESTION_KEY, CAMPAIGN_HANDOFF_TITLE, isCampaignHandoffQuestion } from "@wollipog/protocol";
@@ -2259,14 +2259,15 @@ CREATE INDEX IF NOT EXISTS idx_automation_session_origins_execution
 -- #5162: an issue a later occurrence of the same automation carried over from an earlier one. Written
 -- in the transaction that applies the destination's scope change (occurrence_id) and removes the
 -- issue from the source's scope, it is the audit of the ownership transfer and keeps the source from
--- taking the issue back on its own authority.
+-- taking the issue back on its own authority. The row belongs to the source: deleting the destination
+-- leaves it, so the source still can't reclaim the issue, and to_campaign_session_id is plain history.
 CREATE TABLE IF NOT EXISTS campaign_issue_transfers (
   occurrence_id             TEXT PRIMARY KEY,
   automation_id             TEXT NOT NULL,
   repository                TEXT NOT NULL,
   issue_number              INTEGER NOT NULL,
   from_campaign_session_id  TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-  to_campaign_session_id    TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  to_campaign_session_id    TEXT NOT NULL,
   source_scope_revision     INTEGER NOT NULL, -- the revision the carry-over wrote in the source
   work_item_ids_json        TEXT NOT NULL,
   transferred_at            INTEGER NOT NULL
@@ -6648,9 +6649,9 @@ export class ControlPlaneDb {
         if (outside || !issue) return outside;
         // #5162: two campaigns may both hold an issue (a person can approve that), but never both have
         // a worker on it. Checked in the same write that opens the attempt, so two campaigns can't race.
-        const competing = this.campaignWorkLedger.liveIssueWorkersElsewhere(campaignId, issue.repository, issue.number)[0];
-        return competing ? `campaign ${competing.campaignId} already has a live worker (${competing.sessionId}) on ${issue.repository}#${issue.number}. ` +
-          "Leave the item undispatched until that work ends, and report it as blocked work." : null;
+        // The refusal names no campaign or session: the caller may have no access to either.
+        const competing = this.campaignWorkLedger.liveIssueWorkersElsewhere(campaignId, issue.repository, issue.number).length > 0;
+        return competing ? campaignIssueWorkerElsewhereRefusal(issue.repository, issue.number) : null;
       },
       acceptFollowUp: (campaignId, workItemId, subject, content) => {
         // A follow-up admitted past the limit stays bound to the approval that admitted it: another
@@ -18615,7 +18616,10 @@ export class ControlPlaneDb {
       const scope = this.getSession(id)?.orchestratorPolicy?.issueScope;
       if (scope && campaignScopeHolds(scope, { repository: wanted, number: issue })) return true;
     }
-    return this.campaignWorkLedger.campaignsWithCommittedIssue(wanted, issue).some((id) => active.has(id));
+    // A campaign that carried the issue over and no longer scopes it can't dispatch an item it records
+    // for it afterwards, so that item claims nothing (#5162). Taking the issue back puts it in scope again.
+    return this.campaignWorkLedger.campaignsWithCommittedIssue(wanted, issue)
+      .some((id) => active.has(id) && !this.campaignIssueTransferredOut(id, wanted, issue));
   }
 
   /** The later occurrence this campaign carried `issue` over to (#5162), or null. */
@@ -19748,10 +19752,20 @@ export class ControlPlaneDb {
    * by exactly one consumed scope decision of this campaign, in this repository, that neither added
    * nor removed `issue` (#3915). An approved issue closure bound to `fromRevision` then still names
    * the same authority over its issue. A revision written any other way (a launch, a first message,
-   * a Full Control authorization) has no such record, and the answer is no. */
+   * a Full Control authorization) has no such record, and the answer is no. A carry-over to a later
+   * occurrence (#5162) writes its revision with a transfer record instead, which removes only the one
+   * launch-repository issue it names. */
   issueScopeUnchangedFor(rootId: string, repository: string, issue: number, fromRevision: number, toRevision: number): boolean {
     if (!Number.isSafeInteger(fromRevision) || !Number.isSafeInteger(toRevision) || fromRevision < 1 || toRevision < fromRevision) return false;
     for (let revision = fromRevision; revision < toRevision; revision++) {
+      const carried = this.stmt(`SELECT repository, issue_number FROM campaign_issue_transfers
+          WHERE from_campaign_session_id=? AND source_scope_revision=?`).all(rootId, revision + 1) as Array<{ repository: string; issue_number: number }>;
+      if (carried.length > 1) return false;
+      if (carried.length === 1) {
+        // As for a scope decision, a change with no part for the repository has separate authority (#4119).
+        if (carried[0]!.repository.toLowerCase() !== repository.toLowerCase() || carried[0]!.issue_number === issue) return false;
+        continue;
+      }
       const rows = (this.stmt(`SELECT * FROM workflow_decisions WHERE controlling_session_id=? AND session_id=?
           AND category='campaign_issue_scope' AND status='consumed' AND json_extract(resource_snapshot, '$.expectedRevision')=?`)
         .all(rootId, rootId, revision) as unknown[]).map(workflowDecisionFromRow);

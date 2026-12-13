@@ -599,15 +599,28 @@ its committed items for the issue become `scope_removed` with a reason naming th
 abandons an attempt an archived worker left open), and a `campaign_issue_transfers` row records the
 transfer. Both campaigns' runners then store their new scope.
 
+The admission also records the issue labels its floors read (`issueAdmission.checkedLabels`, bound
+by the evidence digest). Resolution checks them against the Human Required issue-label rules in force
+then, so a rule enabled after admission refuses the transfer and leaves the issue to its owner.
+
 Afterwards, no Orchestrator proposal of the earlier campaign adds the issue back, with any lineage or
 none: it is refused as `issue_transferred_out`. Its owner can still add it from Campaign Status.
 With the issue out of its scope, the earlier campaign can't dispatch a worker on it (#4062) or merge a
-pull request that closes it under its own authority.
+pull request that closes it under its own authority. A work item it records for the issue afterwards
+claims nothing: it doesn't count as the issue being held by another campaign, so a still later
+occurrence can carry the issue on from the one holding it. The transfer row belongs to the earlier
+campaign and outlives the later one being deleted.
+
+The transfer writes a revision of the earlier campaign's scope that no scope decision of its own
+wrote. An issue closure it approved earlier for another launch-repository issue stays executable
+across that revision (#3915), because the transfer row proves it removed only the carried issue.
 
 Separately from scope, opening a work-item attempt is refused while another campaign has a live
-worker (an open attempt whose session is neither archived nor ended) on a committed item for the
-same issue. Two campaigns can both hold an issue, as a person may approve that, but never both work
-on it at once.
+worker on a committed item for the same issue: an open attempt whose session is neither archived nor
+ended, or has a Stop the runner hasn't confirmed yet (a requested Stop reads `stopped` at once). A
+stopped worker keeps its open attempt, so restarting or unarchiving it is refused the same way. The
+refusal names neither the other campaign nor its worker. Two campaigns can both hold an issue, as a
+person may approve that, but never both work on it at once.
 
 ### Scope Approvals Under Waiting for You (#4334)
 

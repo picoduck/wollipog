@@ -4888,6 +4888,9 @@ export interface CampaignIssueAdmission {
   evidenceDigest: string;
   /** Original publication authority survives compatible reauthorization, never a new grant. */
   publicationAuthority?: { authorizedByUserId: string; objectiveDigest: string };
+  /** A prior-occurrence carry-over's issue labels as its floors read them, sorted and bound by the
+   * evidence digest (#5162). Resolution checks them against the Human Required rules then in force. */
+  checkedLabels?: string[];
 }
 
 export interface CampaignIssueScopeSnapshot {

@@ -76,7 +76,15 @@ export function priorOccurrenceTransfer(db: ControlPlaneDb, root: SessionView, f
     fromBoundaryRevision: priorBoundary.revision, workItemIds: items.filter((item) => item.commitment === "committed").map((item) => item.id) } };
 }
 
-/** The admission evidence a transfer binds: applying the change re-derives it and must match. */
-export function priorOccurrenceEvidence(transfer: PriorOccurrenceTransfer): { kind: "prior_occurrence" } & PriorOccurrenceTransfer {
-  return { kind: "prior_occurrence", ...transfer };
+/** The issue labels the admission checked, in one order, so the evidence digest doesn't depend on
+ * the order the forge reported them. */
+export function priorOccurrenceLabels(labels: readonly string[]): string[] {
+  return [...new Set(labels)].sort();
+}
+
+/** The admission evidence a transfer binds: applying the change re-derives the transfer and must
+ * match, and the labels it was checked against are the ones resolution checks the rules against. */
+export function priorOccurrenceEvidence(transfer: PriorOccurrenceTransfer, checkedLabels: readonly string[]):
+  { kind: "prior_occurrence"; checkedLabels: string[] } & PriorOccurrenceTransfer {
+  return { kind: "prior_occurrence", ...transfer, checkedLabels: priorOccurrenceLabels(checkedLabels) };
 }

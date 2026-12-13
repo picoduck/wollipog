@@ -387,6 +387,16 @@ test("#5162 resuming the earlier occurrence cannot take transferred work back on
     const blocked = f.svc.assignCampaignWorkItem(prior, { workItemId: fresh, childSessionId: f.child("s_prior_retry2", prior) });
     assert.equal(blocked.ok, false);
     assert.match(blocked.error ?? "", /outside this Full Control campaign's issue scope/);
+    // That fresh item claims nothing: a later occurrence can still carry the issue on from the one
+    // holding it now, without the resumed earlier root counting as a third campaign.
+    f.db.updateSessionStatus(next, "idle", 510);
+    const later = f.root("s_auto_later", { origin: f.occurrence("auto_daily") });
+    const onward = await f.propose(later, { kind: "prior_occurrence", campaignSessionId: next });
+    assert.ok(onward.ok, onward.error ?? "onward");
+    assert.equal(onward.data!.authority, "orchestrator");
+    assert.ok(f.resolve(later, onward.data!).ok);
+    assert.equal(f.holds(later), true);
+    assert.equal(f.holds(next), false);
     // The owner can still decide otherwise from Campaign Status.
     const owner = await f.svc.proposeCampaignIssueScope(prior, { requestId: "owner-back", expectedRevision: f.db.getSession(prior)!.orchestratorPolicy!.issueScope!.revision,
       additions: [{ repository: REPOSITORY, number: ISSUE }], removals: [], explanation: "Owner moves it back" }, () => true, f.principal);
@@ -405,11 +415,95 @@ test("#5162 two campaigns holding one issue never both have a live worker on it"
     const worker = f.child("s_first_worker", first, firstItem);
     const competing = f.svc.assignCampaignWorkItem(second, { workItemId: secondItem, childSessionId: f.child("s_second_worker", second) });
     assert.equal(competing.ok, false);
-    assert.match(competing.error ?? "", new RegExp(`campaign s_first already has a live worker \\(${worker}\\)`));
-    // Once that worker ends, the other campaign may dispatch.
-    f.db.updateSessionStatus(worker, "completed", 600);
+    assert.match(competing.error ?? "", /another campaign already has a live worker on team\/repo#5147/);
+    // The refusal names neither the other campaign nor its worker.
+    assert.ok(!competing.error!.includes(first) && !competing.error!.includes(worker));
+    // A requested Stop reads `stopped` before the runner confirms it; until then the worker is live.
+    assert.ok(f.svc.stop(worker).ok);
+    assert.equal(f.db.getSession(worker)!.status, "stopped");
+    assert.equal(f.db.hasSessionStopIntent(worker), true);
+    assert.equal(f.svc.assignCampaignWorkItem(second, { workItemId: secondItem, childSessionId: "s_second_worker" }).ok, false);
+    // The runner's terminal frame confirms it, and the other campaign may dispatch.
+    f.svc.onSessionStatus(worker, "stopped");
+    assert.equal(f.db.hasSessionStopIntent(worker), false);
     const after = f.svc.assignCampaignWorkItem(second, { workItemId: secondItem, childSessionId: "s_second_worker" });
     assert.ok(after.ok, after.error ?? "assign after");
+    // The stopped worker keeps its open attempt, so restarting it is a dispatch and is refused.
+    let launched = 0;
+    f.hub.sendToRunner = (_runner, message) => { if (message.type === "start_session") launched++; return true; };
+    const restarted = f.svc.restart(worker);
+    assert.equal(restarted.ok, false);
+    assert.equal(restarted.status, 409);
+    assert.match(restarted.error ?? "", /another campaign already has a live worker on team\/repo#5147/);
+    assert.equal(launched, 0);
+    assert.equal(f.db.getSession(worker)!.status, "stopped");
+    // So is unarchiving and restarting it.
+    f.db.setSessionArchived(worker, true, 700);
+    assert.equal(f.svc.unarchiveAndRestart(worker).ok, false);
+    assert.equal(launched, 0);
+    assert.equal(f.db.getSession(worker)!.archived, true);
+    // Once the other campaign's worker ends, nothing competes with the restart.
+    f.db.updateSessionStatus("s_second_worker", "completed", 800);
+    assert.equal(f.db.campaignWorkLedger.restartCompetition(worker), null);
+  } finally { f.db.close(); }
+});
+
+test("#5162 a Human Required label rule enabled after admission refuses the transfer at resolution", async () => {
+  const f = fixture();
+  try {
+    const { prior, priorItem, next } = dailyHealth(f);
+    f.state.labels = ["Security", "dependencies", "Security"];
+    const admitted = await f.propose(next, { kind: "prior_occurrence", campaignSessionId: prior });
+    assert.ok(admitted.ok, admitted.error ?? "admit");
+    assert.equal(admitted.data!.authority, "orchestrator");
+    const admission = (admitted.data!.resourceSnapshot as { issueAdmission?: { checkedLabels?: string[] } }).issueAdmission;
+    assert.deepEqual(admission?.checkedLabels, ["Security", "dependencies"], "the labels the floors read, bound into the admission");
+    // The owner makes security issues theirs before the Orchestrator applies the change.
+    f.db.upsertGovernancePolicy({ policyId: "human-security", name: "Security issues", enabled: true, effect: "ask", priority: 1,
+      conditions: { issueLabels: ["security"], humanRequired: true }, scope: {} }, Date.now());
+    const refused = f.resolve(next, admitted.data!);
+    assert.equal(refused.ok, false);
+    assert.match(refused.error ?? "", /Human Required issue label rule now covers this issue/);
+    assert.equal(f.db.workflowDecisionByOccurrence(admitted.data!.occurrenceId)!.status, "revoked");
+    assert.equal(f.holds(prior), true);
+    assert.equal(f.holds(next), false);
+    assert.equal(f.commitment(prior, priorItem), "committed");
+    assert.equal(f.db.campaignIssueTransfers(prior).length, 0);
+  } finally { f.db.close(); }
+});
+
+test("#5162 deleting the later occurrence keeps the earlier one's transfer record", async () => {
+  const f = fixture();
+  try {
+    const { prior, next } = dailyHealth(f);
+    const carried = await f.propose(next, { kind: "prior_occurrence", campaignSessionId: prior });
+    assert.ok(carried.ok && f.resolve(next, carried.data!).ok);
+    assert.ok(f.svc.delete(next).ok);
+    assert.equal(f.db.getSession(next), null);
+    assert.deepEqual(f.db.campaignIssueTransferredOut(prior, REPOSITORY, ISSUE), { toCampaignSessionId: next, occurrenceId: carried.data!.occurrenceId });
+    f.db.updateSessionStatus(prior, "running", 900);
+    assert.equal(code(await f.propose(prior, undefined)), "issue_transferred_out");
+  } finally { f.db.close(); }
+});
+
+test("#5162 a carry-over leaves the earlier occurrence's approved closure of another issue executable", async () => {
+  const f = fixture();
+  try {
+    const prior = f.root("s_auto_prior", { origin: f.occurrence("auto_daily"), issues: [7, ISSUE] });
+    f.item(prior, "fix:fastify-5.12.9");
+    f.db.updateSessionStatus(prior, "idle", 100);
+    const next = f.root("s_auto_next", { origin: f.occurrence("auto_daily") });
+    const before = f.db.getSession(prior)!.orchestratorPolicy!.issueScope!.revision;
+    const carried = await f.propose(next, { kind: "prior_occurrence", campaignSessionId: prior });
+    assert.ok(carried.ok && f.resolve(next, carried.data!).ok);
+    const after = f.db.getSession(prior)!.orchestratorPolicy!.issueScope!.revision;
+    assert.equal(after, before + 1);
+    // A closure of #7 bound to the earlier revision names the same authority; one of the carried issue doesn't.
+    assert.equal(f.db.issueScopeUnchangedFor(prior, REPOSITORY, 7, before, after), true);
+    assert.equal(f.db.issueScopeUnchangedFor(prior, REPOSITORY, ISSUE, before, after), false);
+    assert.equal(f.db.issueScopeUnchangedFor(prior, "other/repo", 7, before, after), false);
+    // The destination's revision is its own consumed scope decision, which added the carried issue.
+    assert.equal(f.db.issueScopeUnchangedFor(next, REPOSITORY, ISSUE, 1, 2), false);
   } finally { f.db.close(); }
 });
 

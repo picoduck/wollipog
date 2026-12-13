@@ -841,6 +841,13 @@ function pageLimit(limit: unknown): LedgerResult<number> {
     : fail(`limit must be an integer from 1 to ${L.pageSizeMax}`);
 }
 
+/** Refusing a dispatch or restart because another campaign has a live worker on the issue (#5162).
+ * It names neither that campaign nor its worker: the caller may have no access to either. */
+export function campaignIssueWorkerElsewhereRefusal(repository: string, issue: number): string {
+  return `another campaign already has a live worker on ${repository}#${issue}. ` +
+    "Leave the item undispatched until that work ends, and report it as blocked work.";
+}
+
 export class CampaignWorkLedgerStore {
   private readonly statements = new Map<string, ReturnType<DatabaseSync["prepare"]>>();
   private readonly summaryCache = new Map<string, { key: string; part: LedgerSummaryPart }>();
@@ -1205,7 +1212,8 @@ export class CampaignWorkLedgerStore {
   issueItems(campaignId: string, repository: string, issue: number): Array<{ id: string; commitment: CampaignWorkItemCommitmentState;
     openAttempt: { sessionId: string | null; live: boolean } | null }> {
     const rows = this.stmt(`SELECT i.id, i.commitment, a.id AS attempt_id, a.session_id,
-        CASE WHEN s.id IS NOT NULL AND (s.archived=0 OR s.status NOT IN ('completed','failed','stopped')) THEN 1 ELSE 0 END AS live
+        CASE WHEN s.id IS NOT NULL AND (s.archived=0 OR s.status NOT IN ('completed','failed','stopped')
+          OR EXISTS (SELECT 1 FROM session_stop_intents stop WHERE stop.session_id=s.id)) THEN 1 ELSE 0 END AS live
       FROM campaign_work_items i
       LEFT JOIN campaign_work_attempts a ON a.work_item_id=i.id AND a.ended_at IS NULL
       LEFT JOIN sessions s ON s.id=a.session_id
@@ -1217,17 +1225,31 @@ export class CampaignWorkLedgerStore {
   }
 
   /** Live workers on `issue` in campaigns other than `campaignId` (#5162): open attempts on committed
-   * items tracking it whose session is neither archived nor ended. Two campaigns may both hold an
-   * issue, as a person can approve that, but only one may have a worker on it at a time. */
-  liveIssueWorkersElsewhere(campaignId: string, repository: string, issue: number): Array<{ campaignId: string; sessionId: string }> {
+   * items tracking it whose session is neither archived nor ended. A requested Stop writes `stopped`
+   * before the runner confirms it, so a session with an open stop intent is still live. Two campaigns
+   * may both hold an issue, as a person can approve that, but only one may have a worker on it at a time. */
+  liveIssueWorkersElsewhere(campaignId: string, repository: string, issue: number, exceptSessionId?: string): Array<{ campaignId: string; sessionId: string }> {
     return (this.stmt(`SELECT a.campaign_session_id, a.session_id FROM campaign_work_attempts a
       JOIN campaign_work_items i ON i.id=a.work_item_id
       JOIN sessions s ON s.id=a.session_id
       WHERE a.ended_at IS NULL AND a.campaign_session_id<>? AND i.commitment='committed'
-        AND lower(i.issue_repository)=lower(?) AND i.issue_number=?
-        AND s.archived=0 AND s.status NOT IN ('completed','failed','stopped')
-      ORDER BY a.started_at, a.id`).all(campaignId, repository, issue) as Array<{ campaign_session_id: string; session_id: string }>)
+        AND lower(i.issue_repository)=lower(?) AND i.issue_number=? AND s.id<>?
+        AND (s.archived=0 AND s.status NOT IN ('completed','failed','stopped')
+          OR EXISTS (SELECT 1 FROM session_stop_intents stop WHERE stop.session_id=s.id))
+      ORDER BY a.started_at, a.id`).all(campaignId, repository, issue, exceptSessionId ?? "") as Array<{ campaign_session_id: string; session_id: string }>)
       .map((row) => ({ campaignId: row.campaign_session_id, sessionId: row.session_id }));
+  }
+
+  /** The issue a restart of `sessionId` would compete for (#5162): an open attempt of that session on a
+   * committed issue item while another campaign has a live worker on the same issue. A stopped worker
+   * keeps its open attempt, so restarting it is a dispatch and is checked the same way. */
+  restartCompetition(sessionId: string): { repository: string; issue: number } | null {
+    const open = this.stmt(`SELECT a.campaign_session_id, i.issue_repository, i.issue_number FROM campaign_work_attempts a
+      JOIN campaign_work_items i ON i.id=a.work_item_id
+      WHERE a.session_id=? AND a.ended_at IS NULL AND i.commitment='committed' AND i.issue_number IS NOT NULL
+      ORDER BY a.started_at, a.id`).all(sessionId) as Array<{ campaign_session_id: string; issue_repository: string; issue_number: number }>;
+    const competing = open.find((row) => this.liveIssueWorkersElsewhere(row.campaign_session_id, row.issue_repository, row.issue_number, sessionId).length);
+    return competing ? { repository: competing.issue_repository, issue: competing.issue_number } : null;
   }
 
   /** Sessions an issue closure may leave out: those {@link sessionsUnrelatedToIssues} proves
