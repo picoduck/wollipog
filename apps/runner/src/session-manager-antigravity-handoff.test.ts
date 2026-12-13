@@ -6,18 +6,21 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { execFileSync } from "@wollipog/test-support/bounded-child-process";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DriverCallbacks, DriverOptions } from "./drivers/driver.js";
 import type { AcpMcpServerConfig } from "@wollipog/protocol";
 import { resolveAcpSessionContext } from "./acp-session-context.js";
+import { resolveExecutionIsolation } from "./execution-isolation.js";
 import { SessionManager, type AcpContextResolver } from "./session-manager.js";
 import { SessionStore, type SessionMeta } from "./session-store.js";
 
 async function launchWith(conversationCwd: "elsewhere" | "here" | "unknown", profile: "antigravity" | "none" = "antigravity",
   behavior: { failFresh?: boolean; captureDuringNewSession?: boolean; failMarkerClear?: "always" | "once";
     campaignConfig?: SessionMeta["config"]; fullControlChild?: boolean;
+    /** The runner's boundary resolver for the launch and for later broker calls. */
+    isolation?: typeof resolveExecutionIsolation;
     acpContext?: { resolve: AcpContextResolver; recorded: SessionMeta["acpSessionContext"]; overrides?: SessionMeta["acpSessionOverrides"] } } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "wollipog-antigravity-handoff-")));
   const repoPath = join(root, "repo");
@@ -109,10 +112,11 @@ async function launchWith(conversationCwd: "elsewhere" | "here" | "unknown", pro
       setConfig: () => {}, resolvePermission: () => false, agentSessionId: () => options.resumeId ?? "conv-b",
     };
   };
+  const logs: string[] = [];
   const manager = new SessionManager(
-    () => {}, () => {}, store, "runner", undefined, factory as never, join(root, "state"), 2,
+    () => {}, (line: string) => { logs.push(line); }, store, "runner", undefined, factory as never, join(root, "state"), 2,
     undefined, behavior.acpContext?.resolve, { agentLimits: {}, agentWeights: {} },
-    { mode: "provider", network: "inherit" }, async () => undefined,
+    { mode: "provider", network: "inherit" }, behavior.isolation ?? (async () => undefined),
     async () => {}, async () => {}, async () => {}, undefined, [],
     () => profile === "antigravity" ? { acpCompatibility: { profile: "antigravity" as const, resumable: true },
       ...(behavior.fullControlChild ? { antigravityMcp: { type: "stdio" as const, name: "wollipog", command: "runner",
@@ -127,6 +131,7 @@ async function launchWith(conversationCwd: "elsewhere" | "here" | "unknown", pro
     .map((event) => (event.payload as { text: string }).text);
   return {
     ok, options: launched[0], meta: store.readMeta("s1"), stderr, repoPath, elsewhere, launched, callbacks, patches, store, captured,
+    manager, internals, logs,
     /** An ordinary prompt through the manager, settled. */
     promptAndSettle: async (text: string) => {
       assert.equal(manager.prompt("s1", text), true);
@@ -439,5 +444,82 @@ test("a recorded server name now defined by another scope takes its current defi
     assert.equal(f.ok, true);
     assert.deepEqual(f.options?.acpSessionContext, { mcpServers: [workspaceDocs] });
     assert.doesNotMatch(JSON.stringify(f.options?.acpSessionContext), /COMPANY_MCP_AUTH/u);
+  } finally { f.cleanup(); }
+});
+
+/** The real boundary resolver, with bubblewrap discovered at its system path (nothing is spawned)
+ * and the runner's HOME replaced by a temporary one: agy's state and the managed caches it prepares
+ * stay inside the fixture. The session store keeps no launch environment, so HOME comes from here. */
+type IsolationState = NonNullable<Parameters<typeof resolveExecutionIsolation>[3]>;
+function recordingResolver(calls: IsolationState[], fail?: (call: number) => Error | undefined) {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "wollipog-antigravity-home-")));
+  const resolve: typeof resolveExecutionIsolation = async (policy, context, deps, state) => {
+    if (state) calls.push(state);
+    const failure = fail?.(calls.length);
+    if (failure) throw failure;
+    return resolveExecutionIsolation(policy, context, {
+      ...deps, platform: "linux", uid: () => 1000,
+      nativeHome: () => home, nativeEnvironment: () => ({ ...process.env, HOME: home }),
+      resolveNative: async () => ({ path: "/usr/bin/bwrap", via: "path", launch: { command: "/usr/bin/bwrap", args: [] } }),
+    }, state);
+  };
+  return { resolve, home, cleanup: () => rmSync(home, { recursive: true, force: true }) };
+}
+
+const LINUX_ONLY = { skip: process.platform === "linux" ? false : "managed worktrees use Linux bubblewrap" };
+
+test("a Full Control child's confined command resolves the boundary its Antigravity launch verified", LINUX_ONLY, async (t) => {
+  // A runner without its own isolation mode (provider) protects the managed worktree with bubblewrap
+  // and preserves agy's state directory, which only Antigravity's verified profile names (#4973).
+  const calls: IsolationState[] = [];
+  const resolver = recordingResolver(calls);
+  t.after(resolver.cleanup);
+  const f = await launchWith("here", "antigravity", { fullControlChild: true, isolation: resolver.resolve });
+  try {
+    assert.equal(f.ok, true);
+    const worktreePath = f.meta!.worktreePath!;
+    // An agent turn is in flight, as it is when agy calls the tool.
+    f.internals.active.get("s1").providerInitiatedTurnActive = true;
+    const answer = await f.manager.runConfinedCampaignCommand({
+      type: "run_campaign_command", requestId: "r1", sessionId: "s1", worktreePath,
+      // A directory that does not exist stops the broker before it spawns anything.
+      input: { command: "git diff -- README.md", directory: "missing" },
+    });
+    assert.equal(answer.result.outcome, "refused");
+    // The broker's own refusal: the boundary was prepared and the command reached the broker.
+    assert.match((answer.result as { reason: string }).reason,
+      /^A confined command requires a protected native Linux worktree and a usable runner sandbox\. Check: /u,
+      f.logs.filter((line) => line.includes("campaign_command_failed")).join("\n"));
+    assert.equal(calls.length, 2);
+    for (const state of calls) {
+      assert.equal(state.preserveProviderHome, true);
+      assert.equal(state.antigravityTerminalHelper, true);
+      assert.equal(state.protectedWorktree?.path, worktreePath);
+    }
+    // agy's preserved state lives in the fixture's HOME, never the test runner's.
+    assert.equal(lstatSync(join(resolver.home, ".gemini/antigravity-cli/bin")).isDirectory(), true);
+  } finally { f.cleanup(); }
+});
+
+test("a confined command whose boundary cannot be prepared logs why and refuses with a content-free category", LINUX_ONLY, async (t) => {
+  const calls: IsolationState[] = [];
+  const hostPath = "/srv/example/private-worktree";
+  const resolver = recordingResolver(calls, (call) => call === 2 ? new Error(`cannot protect ${hostPath}`) : undefined);
+  t.after(resolver.cleanup);
+  const f = await launchWith("here", "antigravity", { fullControlChild: true, isolation: resolver.resolve });
+  try {
+    assert.equal(f.ok, true);
+    f.internals.active.get("s1").providerInitiatedTurnActive = true;
+    const command = "echo do-not-log-this-command";
+    const answer = await f.manager.runConfinedCampaignCommand({
+      type: "run_campaign_command", requestId: "r2", sessionId: "s1", worktreePath: f.meta!.worktreePath!,
+      input: { command },
+    });
+    assert.deepEqual(answer.result, { outcome: "refused",
+      reason: "The runner could not prepare confined execution. Check: sandbox_boundary." });
+    const logged = f.logs.filter((line) => line.includes("campaign_command_failed")).map((line) => JSON.parse(line));
+    assert.deepEqual(logged, [{ event: "campaign_command_failed", sessionId: "s1", requestId: "r2",
+      stage: "sandbox_boundary", error: `cannot protect ${hostPath}` }]);
+    assert.ok(!f.logs.some((line) => line.includes(command)));
   } finally { f.cleanup(); }
 });

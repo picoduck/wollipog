@@ -828,6 +828,9 @@ interface ActiveSession {
   sessionId: string;
   /** Exact launch generation that owns this provider process; fences callbacks from retirees. */
   launchGeneration: number;
+  /** The ACP profile this launch verified. A boundary resolved later for this provider (the
+   * campaign command broker) uses it, so it matches the launch's (#4973). */
+  acpCompatibility?: NonNullable<DriverOptions["acpCompatibility"]>;
   client: Driver;
   /** The environment `client` was launched with, held in memory only: a later provider fork
    * through this client keys its provider-HOME lease on it (#3858). */
@@ -11523,6 +11526,7 @@ export class SessionManager {
       projectMemoryKey: effectiveProjectMemoryKey(meta),
       sessionId,
       launchGeneration,
+      ...(launchPreparation?.acpCompatibility ? { acpCompatibility: launchPreparation.acpCompatibility } : {}),
       client,
       launchEnv: meta.env,
       repoPath: meta.repoPath,
@@ -11877,7 +11881,8 @@ export class SessionManager {
     ]);
   }
 
-  private rememberAcpCompatibility(meta: SessionMeta, preparation: SessionLaunchPreparation | void | undefined): void {
+  private rememberAcpCompatibility(meta: SessionMeta,
+    preparation: Pick<SessionLaunchPreparation, "acpCompatibility"> | void | undefined): void {
     if (preparation?.acpCompatibility) this.launchAcpCompatibility.set(meta, preparation.acpCompatibility);
     else this.launchAcpCompatibility.delete(meta);
   }
@@ -23299,7 +23304,14 @@ export class SessionManager {
     if (this.runningCampaignCommands.has(sessionId)) return refuse("A confined command is already running in this session.");
     const abort = new AbortController();
     this.runningCampaignCommands.set(sessionId, abort);
+    // Which step failed, for the runner log and the refusal (#4973). A fixed category, never the
+    // error itself: its message can carry host paths the agent's refusal must not.
+    let stage: "sandbox_boundary" | "activity_record" | "broker_execution" = "sandbox_boundary";
     try {
+      // `meta` is a fresh read, not the object the launch resolved its boundary for. Without the
+      // launch's verified Antigravity profile, a runner in provider mode would ask to preserve the
+      // state of an ACP agent it cannot name and refuse every command (#4973).
+      this.rememberAcpCompatibility(meta, entry);
       const isolation = await this.resolveLaunchIsolation(meta, worktreePath);
       const current = () => {
         const latest = this.store.readMeta(sessionId);
@@ -23320,7 +23332,9 @@ export class SessionManager {
       const tool = { kind: "tool_call" as const, toolCallId: `campaign-command:${requestId}`,
         title: forge ? "Run Pinned Campaign Forge Operation" :
           input && "operation" in input ? "Install Locked Campaign Packages" : "Run Confined Campaign Command", toolKind: "execute" };
+      stage = "activity_record";
       this.onDriverEvent(sessionId, { ...tool, status: "in_progress" });
+      stage = "broker_execution";
       const result = !current()
         ? { outcome: "refused" as const, reason: "A runner guardrail paused the command before execution." }
         : forge && repository && selected?.baseCommit
@@ -23328,12 +23342,15 @@ export class SessionManager {
               options.gh ?? contextGhRunner(meta.context, "/", options.agentEnv?.(meta)), abort.signal)
           : await runCampaignCommand(input!, isolation, abort.signal);
       if (this.active.get(sessionId) === entry) {
+        stage = "activity_record";
         const success = result.outcome === "forge_completed" || (result.outcome === "finished" && result.exitCode === 0);
         this.onDriverEvent(sessionId, { ...tool, status: success ? "completed" : "failed" });
       }
       return { ...response, result };
-    } catch {
-      return refuse("The runner could not prepare confined execution.");
+    } catch (error) {
+      // The runner log keeps the cause; it never includes the command text or its output.
+      this.log(JSON.stringify({ event: "campaign_command_failed", sessionId, requestId, stage, error: errText(error) }));
+      return refuse(`The runner could not prepare confined execution. Check: ${stage}.`);
     } finally {
       this.runningCampaignCommands.delete(sessionId);
     }
