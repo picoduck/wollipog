@@ -619,42 +619,41 @@ test("#5162 a late carry-over attempt never revokes its decision, and says what 
     assert.match(late.error ?? "", /still pending; call resolve_descendant_workflow_decision again/);
     assert.equal(f.db.workflowDecisionByOccurrence(occurrenceId)!.status, "pending");
     assert.equal(f.holds(prior), true);
-    // The refusal is reached in time, but its revocation then waits past the deadline before COMMIT
-    // (on the write lock, say): the deadline is checked inside that transaction too, so it rolls back.
+    // The refusal is reached in time, but the attempt goes late while its revocation runs, before COMMIT
+    // (waiting on the write lock, say): the guard is asked inside that transaction too, so it rolls back.
+    // The caller leaving is the lateness here, flipped at that exact point, so no clock decides whether
+    // the attempt reaches it: past the deadline and gone are the same guard.
     const receipts = f.db as unknown as { revokeUiEvidenceReviewReceipts: (id: string, now: number) => void };
     const revokeReceipts = receipts.revokeUiEvidenceReviewReceipts.bind(f.db);
-    let stalledRevocations = 0;
+    let revocationLeft = false;
     receipts.revokeUiEvidenceReviewReceipts = (id, now) => {
-      if (id === occurrenceId) {
-        stalledRevocations++;
-        const until = performance.now() + 60; while (performance.now() < until) { /* stall */ }
-      }
+      if (id === occurrenceId) revocationLeft = true;
       return revokeReceipts(id, now);
     };
-    const lateRevocation = await f.svc.resolveDescendantRequestWithIssueFacts(next, next, occurrenceId, approve, () => true, { commitMs: 30 });
+    const lateRevocation = await f.svc.resolveDescendantRequestWithIssueFacts(next, next, occurrenceId, approve, () => true,
+      { abandoned: () => revocationLeft });
     receipts.revokeUiEvidenceReviewReceipts = revokeReceipts;
-    assert.equal(stalledRevocations, 1, "the refusal reached its revocation in time");
+    assert.equal(revocationLeft, true, "the refusal reached its revocation in time");
     assert.equal(lateRevocation.ok, false);
     assert.equal(lateRevocation.status, 409);
     assert.match(lateRevocation.error ?? "", /rolled back.*still pending; call resolve_descendant_workflow_decision again/);
     assert.equal(f.db.workflowDecisionByOccurrence(occurrenceId)!.status, "pending");
     assert.equal(f.holds(prior), true);
     assert.equal(f.holds(next), false);
-    // The deadline passes while the revocation reloads the decision it wrote, the last read before
-    // COMMIT: the guard runs after that read, so this rolls back too.
+    // The attempt goes late while the revocation reloads the decision it wrote, the last read before
+    // COMMIT (the reload sees it revoked only inside that uncommitted transaction): the guard runs after
+    // that read, so this rolls back too.
     const readDecision = f.db.workflowDecisionByOccurrence.bind(f.db);
-    let stalledReloads = 0;
+    let reloadLeft = false;
     f.db.workflowDecisionByOccurrence = (id) => {
       const read = readDecision(id);
-      if (id === occurrenceId && read?.status === "revoked") {
-        stalledReloads++;
-        const until = performance.now() + 60; while (performance.now() < until) { /* stall */ }
-      }
+      if (id === occurrenceId && read?.status === "revoked") reloadLeft = true;
       return read;
     };
-    const lateReload = await f.svc.resolveDescendantRequestWithIssueFacts(next, next, occurrenceId, approve, () => true, { commitMs: 30 });
+    const lateReload = await f.svc.resolveDescendantRequestWithIssueFacts(next, next, occurrenceId, approve, () => true,
+      { abandoned: () => reloadLeft });
     f.db.workflowDecisionByOccurrence = readDecision;
-    assert.equal(stalledReloads, 1, "the revocation reached its final reload in time");
+    assert.equal(reloadLeft, true, "the revocation reached its final reload in time");
     assert.equal(lateReload.ok, false);
     assert.equal(lateReload.status, 409);
     assert.match(lateReload.error ?? "", /rolled back.*still pending; call resolve_descendant_workflow_decision again/);
