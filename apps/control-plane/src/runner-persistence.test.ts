@@ -193,3 +193,32 @@ test("replaced statement methods and replaced prepare retain fault injection and
   assert.equal(patchedPrepareCount, 1);
   assert.equal(patchedRunCalls, 2);
 });
+
+test("delegating exec patches charge contention time and reports once", async (t) => {
+  let clock = 0;
+  let calls = 0;
+  t.mock.method(performance, "now", () => clock);
+  const db = runnerRetryConnection({
+    exec() {
+      const call = ++calls;
+      clock += call <= 2 ? 300 : 100;
+      if (call === 1 || call === 3) throw busy;
+    },
+  } as unknown as DatabaseSync);
+  const original = db.exec.bind(db);
+  let fault = true;
+  db.exec = (sql: string) => {
+    if (fault) {
+      fault = false;
+      throw busy;
+    }
+    return original(sql);
+  };
+  const reports: Array<[number, boolean]> = [];
+  await withRunnerPersistenceRetry(async () => {
+    db.exec("BEGIN IMMEDIATE");
+    db.exec("COMMIT");
+  }, (retries, exhausted) => reports.push([retries, exhausted]));
+  assert.equal(calls, 4);
+  assert.deepEqual(reports, [[0, false], [1, false], [2, false]]);
+});
