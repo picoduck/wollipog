@@ -47,7 +47,7 @@ Wollipog v0.39.0 lets Full Control campaigns run Google Antigravity workers with
 - The toolbar puts Search and Show above Project, Location, Agent, Status and Sort. Sort offers **Recently Archived**, the new default, **Last Activity** and **Newest Created**.
 - A Type filter selects Assistant, Orchestrator, Review or Normal sessions, with counts that follow the other filters and search.
 - A Scope selector searches **All**, **Titles & Metadata**, **Transcripts** or **Session ID**. With the All or Session ID scope, pasting a session ID, a session link, or an `agent/` branch or `.worktrees/` path that contains one finds that session directly. Typing `id:` followed by an ID switches to the Session ID scope from any scope. A **Direct Session Match** card offers Open Session and Copy Session ID, and explains which filters hid it, with a reset.
-- The Assistant's archive operation and the owner archive API support the same filters and scopes. Because the default order changed, API clients that continue from a page cursor issued by v0.38.0 or earlier must request `sort=created_at`. A cursor issued by a v0.39.0 release candidate keeps the sort it was issued with, so request that same sort. If the server reports that an older cursor no longer matches the filters, for example on a search for a session ID, restart from the first page.
+- The Assistant's archive operation and the owner archive API support the same filters and scopes. Because the default order changed, API clients that continue from a page cursor issued by v0.38.0 or earlier, or by v0.39.0-rc.1, must request `sort=created_at`. A cursor issued by v0.39.0-rc.2 or v0.39.0-rc.3 keeps the sort it was issued with, so request that same sort. If the server reports that an older cursor no longer matches the filters, for example on a search for a session ID, restart from the first page.
 
 ## Sessions, Settings and Accounts
 
@@ -82,9 +82,10 @@ Headless installations can run `wollipog update --release v0.39.0`. Plain `wolli
 
 Upgrade the control plane and its dashboard first, then update standalone and remote runners. The protocol in this release is v427, the same as v0.39.0-rc.3. Some features need both peers, or every participating runner, to be updated:
 
-- Full Control Antigravity workers need the control plane and the worker's runner at protocol v424 or later for admission. The confined command, offline install and Agent Control fixes need runners at v427, from v0.39.0-rc.3 or later. `install_campaign_packages` needs a worktree that such a runner set up; a worktree set up by an earlier runner is refused with `worktree_package_cache`.
+- Full Control Antigravity workers need the control plane and the worker's runner at protocol v424 or later for admission. The confined command, offline install and Agent Control fixes need runners at v427, from v0.39.0-rc.3 or later. `install_campaign_packages` needs a worktree that such a runner set up; a worktree set up by an earlier runner is refused with `worktree_package_store` or `worktree_package_cache` and needs to be set up again.
 - Carrying an issue over from an earlier automation occurrence needs the control plane and every runner in the new campaign's scope at v427.
-- The Codex recovery-baseline review needs a control plane at v425 or later. GitLab closure's merge request check needs the runner at v426 or later. Detailed managed-review snapshot diagnostics need updated runners.
+- The Codex recovery-baseline review needs the control plane and the session's runner at v425 or later. GitLab closure's merge request check needs the runner at v426 or later. Detailed managed-review snapshot diagnostics need updated runners.
+- On older runners, such as v0.38.0, subscription auto-refresh uses targeted refreshes for the sources they support and skips the rest.
 
 Before upgrading, stop writers and back up the control-plane database, any separate artifact store, and runner data and configuration. Keep the previous binaries and dashboard bundle. To roll back, stop the upgraded processes, restore the backup, and start the previous binaries and dashboard.
 
