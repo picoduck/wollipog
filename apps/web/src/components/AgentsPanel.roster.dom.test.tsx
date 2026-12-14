@@ -15,7 +15,7 @@ import { installDomTestCleanup } from "../dom-test-cleanup.js";
 import { assertNoDomNode } from "../dom-test-assertions.js";
 import { subagentStatusContext, type WorkerRow } from "../worker-roster.js";
 import { AgentsPanel, groupWorkerRows } from "./AgentsPanel.js";
-import { subagentStatusMeta } from "./EventTimeline.js";
+import { EventTimeline } from "./EventTimeline.js";
 
 const domWindow = new Window({ url: "http://localhost/" });
 const globals: Record<string, unknown> = {
@@ -69,13 +69,19 @@ async function mount(items: TimelineItem[], options: { session?: SessionView; ru
   const container = happyContainer as unknown as HTMLDivElement;
   const root = createRoot(container);
   await act(async () => root.render(<ApiProvider client={client}><FeedbackProvider><StoreProvider connection={connection}>
-    <AgentsPanel session={options.session ?? session} items={items} runnerOnline={options.runnerOnline ?? true}
+    <div data-roster><AgentsPanel session={options.session ?? session} items={items} runnerOnline={options.runnerOnline ?? true}
       runnerProtocolVersion={PROTOCOL_VERSION} requestedId={null} onSelect={() => {}}
-      parentTurns={new Map()} onViewTurn={() => {}} />
+      parentTurns={new Map()} onViewTurn={() => {}} /></div>
+    <div data-transcript><EventTimeline items={items} sessionActive subagentStatus={subagentStatusContext(options.session ?? session, options.runnerOnline ?? true)} /></div>
   </StoreProvider></FeedbackProvider></ApiProvider>));
   await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
+  const transcript = container.querySelector<HTMLElement>("[data-transcript]")!;
+  for (const disclosure of transcript.querySelectorAll<HTMLButtonElement>(".tl-work > .disclosure-trigger")) {
+    if (disclosure.getAttribute("aria-expanded") !== "true") await act(async () => disclosure.click());
+  }
   return {
-    container,
+    container: container.querySelector<HTMLElement>("[data-roster]")!,
+    transcript,
     async unmount() { await act(async () => root.unmount()); container.remove(); },
   };
 }
@@ -197,8 +203,10 @@ test("a nested worker indents once under its parent, and the roster and transcri
     const badges = listed.map((item) => text(item.querySelector(".status")));
     assert.deepEqual(badges, ["Running", "Approval Required", "Running"]);
     assert.equal(text(listed[1]!.querySelector(".row-sub")), "Waiting to edit src/auth/parser.ts");
-    const context = subagentStatusContext(asking, true);
-    assert.deepEqual(items.map((item) => subagentStatusMeta(item as Extract<TimelineItem, { kind: "tool_call" }>, context).label), badges,
+    for (const toggle of panel.transcript.querySelectorAll<HTMLButtonElement>(".tl-agent-toggle")) {
+      if (toggle.getAttribute("aria-expanded") !== "true") await act(async () => toggle.click());
+    }
+    assert.deepEqual([...panel.transcript.querySelectorAll(".tl-agent-status")].map(text), badges,
       "the transcript's agent rows read the roster's words");
   } finally {
     await panel.unmount();
@@ -213,7 +221,7 @@ test("an unfinished agent of a failed session on an online runner is Lost in the
     // Lost is settled, so it sits in History.
     await act(async () => panel.container.querySelector<HTMLButtonElement>('[role="radio"][aria-label="History, 1"]')!.click());
     assert.equal(text(panel.container.querySelector(".worker-row .status")), "Lost");
-    assert.equal(subagentStatusMeta(items[0] as Extract<TimelineItem, { kind: "tool_call" }>, subagentStatusContext(failed, true)).label, "Lost");
+    assert.equal(text(panel.transcript.querySelector(".tl-agent-status")), "Lost");
     await act(async () => panel.container.querySelector<HTMLButtonElement>(".worker-row")!.click());
     assert.equal(text(panel.container.querySelector(".agents-page .worker-detail-head .status")), "Lost");
   } finally {
@@ -221,7 +229,7 @@ test("an unfinished agent of a failed session on an online runner is Lost in the
   }
 });
 
-test("a request is never attributed to an owner that is unresolved or ambiguous", () => {
+test("a request is never attributed to an owner that is unresolved or ambiguous", async () => {
   const asking = { ...session, status: "input_required",
     pendingApproval: { requestId: "ask", ownerToolUseId: "reused", title: "Pick", kind: "question", options: [], questions: [],
       additionalRequests: [{ requestId: "edit", ownerToolUseId: "twice", title: "Edit: a.ts", options: [] }] },
@@ -230,7 +238,10 @@ test("a request is never attributed to an owner that is unresolved or ambiguous"
   assert.deepEqual([...subagentStatusContext(asking, true, new Set(["twice"])).attention.keys()], []);
   const reused = { kind: "tool_call", id: 1, toolCallId: "reused", title: "Agent: Reused", text: "", toolKind: "agent",
     status: "in_progress" } as Extract<TimelineItem, { kind: "tool_call" }>;
-  assert.equal(subagentStatusMeta(reused, subagentStatusContext(asking, true)).label, "Running");
+  const panel = await mount([reused], { session: asking });
+  try {
+    assert.equal(text(panel.transcript.querySelector(".tl-agent-status")), "Running");
+  } finally { await panel.unmount(); }
 });
 
 test("groups keep their first row's order, count every filtered row, and page across groups", () => {

@@ -119,16 +119,6 @@ export interface GitPresentation {
 const hasOwn = (value: object, key: PropertyKey): boolean =>
   Object.prototype.hasOwnProperty.call(value, key);
 
-export function displayBaseRef(baseRef: string): string {
-  const normalized = baseRef
-    .replace(/^refs\/remotes\//, "")
-    .replace(/^refs\/heads\//, "");
-  if (/^(?:origin\/)?main$/i.test(normalized)) return "Main";
-  if (/^(?:origin\/)?master$/i.test(normalized)) return "Master";
-  if (/^(?:origin\/)?trunk$/i.test(normalized)) return "Trunk";
-  return normalized;
-}
-
 export function deriveDirtySummary(
   facts: Pick<GitRepositoryFacts, "hasChanges" | "stagedCount" | "modifiedCount" | "untrackedCount" | "conflictedCount">,
 ): GitDirtyPresentation {

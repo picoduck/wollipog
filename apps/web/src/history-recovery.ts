@@ -1,8 +1,6 @@
 import type { SessionEvent, SessionEventsResponse } from "@wollipog/protocol";
 
 export const SESSION_EVENT_PAGE_LIMIT = 200;
-export const SESSION_HISTORY_RECOVERY_CONCURRENCY = 6;
-export const SESSION_HISTORY_FLEET_TURN_PAGES = 8;
 export const SESSION_HISTORY_RECONNECT_PAGE_BUDGET = 4;
 
 /** Events in the first opening-window round trip. Rendered geometry may request bounded aligned
@@ -69,25 +67,12 @@ export async function recoverSessionTurnStartWindow(
   return { supported: true, complete: false };
 }
 
-/** Stable scalar dependency for restarting a recovery when any selected timeline generation
- * changes in place. Length-prefix ids so arbitrary session names cannot collide. */
-export function sessionHistoryEpochKey(
-  sessionIds: readonly string[],
-  epochFor: (sessionId: string) => number,
-): string {
-  return sessionIds.map((id) => `${id.length}:${id}:${epochFor(id)}`).join("|");
-}
-
 export interface SessionHistoryRecoveryRequest {
   sessionId: string;
   after: number;
   eventEpoch: number;
   recoveryRevision: number;
 }
-
-type SessionHistoryRecoveryTurnRequest = SessionHistoryRecoveryRequest & {
-  initialPagePainted: boolean;
-};
 
 export interface SessionHistoryRecoveryOptions {
   fetchPage: (
@@ -107,13 +92,11 @@ export interface SessionHistoryRecoveryOptions {
   wait?: (ms: number) => Promise<void>;
   idlePollMs?: number;
   maxIdlePolls?: number;
-  /** Fleet chains can wait behind another same-runner index scan. Keep retrying with a bounded
+  /** History reads can wait behind a runner index scan. Keep retrying with a bounded
    * backoff while the owning view/revision remains current instead of abandoning its cursor. */
   retryOnIdleTimeout?: boolean;
   idleRetryMs?: number;
-  onRequestStart?: (request: SessionHistoryRecoveryRequest) => void;
-  onRequestError?: (request: SessionHistoryRecoveryRequest, cause: unknown) => void;
-  /** Optional cooperative page budget. Fleet recovery uses it to rotate advancing histories;
+  /** Optional page budget for bounded reconnect recovery;
    * direct single-session recovery remains continuous unless a caller opts in. */
   maxPagesPerTurn?: number;
 }
@@ -444,62 +427,4 @@ export async function loadOlderSessionEvents(
     eventEpoch: responseEpoch,
     ...(page.turnAligned === undefined ? {} : { turnAligned: page.turnAligned }),
   };
-}
-
-/** Recover a fleet view without launching one HTTP/page chain per member at once. */
-export async function recoverSessionHistories(
-  requests: readonly SessionHistoryRecoveryRequest[],
-  options: SessionHistoryRecoveryOptions,
-  concurrency = SESSION_HISTORY_RECOVERY_CONCURRENCY,
-): Promise<void> {
-  const workerLimit = Math.max(1, concurrency);
-  const wait = options.wait ?? defaultWait;
-  const idleRetryMs = options.idleRetryMs ?? 1_000;
-  let pending = requests.map((request) => ({ ...request, initialPagePainted: false }));
-  let delayed: SessionHistoryRecoveryTurnRequest[] = [];
-
-  while (pending.length && options.isCurrent()) {
-    let next = 0;
-    const immediateRetry: SessionHistoryRecoveryTurnRequest[] = [];
-    const delayedRetry: SessionHistoryRecoveryTurnRequest[] = [];
-    // A fleet turn stops at the normal idle budget even when the owning view wants persistent
-    // retries. Otherwise the first `workerLimit` same-runner sessions can occupy every worker while
-    // later members never issue even their first cache read. Incomplete members rotate to the next
-    // round; direct single-session recovery retains its continuous retry behavior.
-    const turnOptions = {
-      ...options,
-      retryOnIdleTimeout: options.retryOnIdleTimeout ? false : options.retryOnIdleTimeout,
-      maxPagesPerTurn: options.maxPagesPerTurn ?? SESSION_HISTORY_FLEET_TURN_PAGES,
-    };
-    const workers = Array.from({ length: Math.min(workerLimit, pending.length) }, async () => {
-      while (options.isCurrent()) {
-        const request = pending[next++];
-        if (!request) return;
-        let result = { complete: false, after: request.after, yielded: false, initialPagePainted: request.initialPagePainted };
-        try {
-          options.onRequestStart?.(request);
-          result = await recoverSessionHistoryTurn(request, turnOptions);
-        } catch (cause: unknown) {
-          if (options.isCurrent()) options.onRequestError?.(request, cause);
-          // One member must not abort the fleet view. Persistent fleet recovery retries it in the
-          // next fair round; one-shot callers retain the previous best-effort behavior.
-        }
-        if (!result.complete && (result.yielded || options.retryOnIdleTimeout) && options.isCurrent()) {
-          const retry = { ...request, after: result.after, initialPagePainted: result.initialPagePainted };
-          (result.yielded ? immediateRetry : delayedRetry).push(retry);
-        }
-      }
-    });
-    await Promise.all(workers);
-    if (!options.isCurrent()) return;
-    delayed.push(...delayedRetry);
-    if (immediateRetry.length) {
-      pending = immediateRetry;
-      continue;
-    }
-    if (!delayed.length) return;
-    pending = delayed;
-    delayed = [];
-    await wait(idleRetryMs);
-  }
 }

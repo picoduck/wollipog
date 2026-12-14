@@ -14,7 +14,6 @@ import { FeedbackContext } from "./FeedbackProvider.js";
 import {
   ArtifactPageActions,
   ArtifactPreviewBody,
-  ArtifactPreviewDialog,
   ArtifactPreviewMeta,
   DOWNLOAD_WARNING,
   useArtifactPreview,
@@ -414,23 +413,5 @@ describe("the artifact preview's bodies (#2855)", () => {
       URL.createObjectURL = priorCreate;
       URL.revokeObjectURL = priorRevoke;
     }
-  });
-});
-
-describe("Run detail's preview dialog (#2855)", () => {
-  test("a large dialog titled with the artifact over its meta line, with Download and Done in the footer and no ×", async () => {
-    const item = artifact("test_log", "run notes.txt", "notes");
-    let closed = 0;
-    await render(<ArtifactPreviewDialog artifact={item} onClose={() => closed++} />, exporting(item, "notes"));
-    const dialog = document.querySelector('[role="dialog"]')!;
-    await settle(ready(dialog), "the dialog's preview");
-    assert.ok(dialog.closest(".modal.lg"), "size lg (§7.1)");
-    assert.equal(dialog.querySelector(".modal-title")?.textContent, "run notes.txt");
-    assert.match(dialog.querySelector(".modal-desc .art-meta")?.textContent ?? "", /Test log.*Verified/u);
-    const foot = dialog.querySelector(".modal-foot")!;
-    assert.deepEqual([...foot.querySelectorAll("button")].map((button) => button.textContent?.trim()), ["Download", "Done"]);
-    assert.doesNotMatch(document.body.textContent ?? "", /×/u);
-    await act(async () => buttonNamed(foot, "Done")!.click());
-    assert.equal(closed, 1);
   });
 });

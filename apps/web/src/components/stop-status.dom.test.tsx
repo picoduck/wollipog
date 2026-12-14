@@ -9,7 +9,10 @@ import { StoreProvider, useStoreSelector } from "../store.js";
 import { UI_SOCKET_OPEN, type UiConnectionRuntime, type UiSocket } from "../ui-transport.js";
 import { installDomTestCleanup } from "../dom-test-cleanup.js";
 import { InboxRow } from "./InboxRow.js";
-import { SessionStatusIndicators } from "./common.js";
+import { SessionHeader } from "./SessionHeader.js";
+import { ApiProvider } from "../api-context.js";
+import { api } from "../api.js";
+import { FeedbackProvider } from "./FeedbackProvider.js";
 
 /**
  * #208: a Stop that is waiting for an offline runner is still a pending Stop — capacity may still be
@@ -97,7 +100,8 @@ function snapshot(runnerStatus: "online" | "offline" | "absent", candidate: Sess
 /** The Session header's status line, which derives `disconnected` from the runner exactly so. */
 function HeaderStatuses({ candidate }: { candidate: SessionView }) {
   const runnerOnline = useStoreSelector((state) => state.runners.get(candidate.runnerId)?.status === "online");
-  return <div className="session-header-statuses"><SessionStatusIndicators session={candidate} disconnected={!runnerOnline} /></div>;
+  return <div className="session-header-statuses"><ApiProvider client={api}><FeedbackProvider><SessionHeader session={candidate} runnerOnline={runnerOnline} onBack={() => {}}
+    runnerProtocolVersion={63} providerLogoutSupported={false} stopBeforeArchiveSupported exportReady /></FeedbackProvider></ApiProvider></div>;
 }
 
 let sequence = 0;
@@ -128,7 +132,7 @@ async function mount(candidate: SessionView) {
   });
   const surfaces = () => ({
     inbox: container.querySelector<HTMLElement>('.inbox-row [aria-label^="Status:"]'),
-    header: container.querySelector<HTMLElement>('.session-header-statuses [aria-label^="Activity:"]'),
+    header: container.querySelector<HTMLElement>('.session-header-statuses .session-status-button .status'),
   });
   return {
     socket,
@@ -137,10 +141,12 @@ async function mount(candidate: SessionView) {
   };
 }
 
-function expectBadge(badge: HTMLElement | null, label: string, tone: string, pulse: boolean, name = "Activity") {
+function expectBadge(badge: HTMLElement | null, label: string, tone: string, pulse: boolean, name = "Status") {
   assert.ok(badge, `${label} badge renders`);
   assert.equal(badge.textContent, label);
-  assert.equal(badge.getAttribute("aria-label"), `${name}: ${label}`);
+  if (badge.closest(".session-status-button")) {
+    assert.match(badge.closest(".session-status-button")!.getAttribute("aria-label") ?? "", new RegExp(`^Session Status: ${label}`));
+  } else assert.equal(badge.getAttribute("aria-label"), `${name}: ${label}`);
   assert.ok(badge.classList.contains("status"), "every status badge is the one recipe");
   assert.ok(badge.classList.contains(`t-${tone}`), `${label} is ${tone}`);
   assert.equal(badge.classList.contains("pulse"), pulse, `${label} ${pulse ? "pulses" : "does not pulse"}`);
@@ -166,7 +172,7 @@ test("a Stop waiting for an offline runner reads Stop Waiting for Runner, neutra
     expectBadge(view.surfaces().inbox, "Stop Waiting for Runner", "neutral", false, "Status");
     expectBadge(view.surfaces().header, "Stop Waiting for Runner", "neutral", false);
     // The runner is gone, not the Stop: the header still says the runner is disconnected.
-    assert.ok(domWindow.document.querySelector('[aria-label="Health: Disconnected"]'));
+    assert.match(view.surfaces().header!.closest("button")!.getAttribute("aria-label") ?? "", /Disconnected/);
 
     await act(async () => view.socket.push(snapshot("online", candidate)));
     expectBadge(view.surfaces().inbox, "Stop Pending", "info", true, "Status");
@@ -176,15 +182,15 @@ test("a Stop waiting for an offline runner reads Stop Waiting for Runner, neutra
   }
 });
 
-test("a runner this client has no record of is unknown, not offline, so the Stop keeps Stop Pending", async () => {
+test("an unknown runner keeps the Inbox Stop Pending while the live header reports its unavailable runner", async () => {
   const candidate = session("stop_pending");
   const view = await mount(candidate);
   try {
     await act(async () => view.socket.push(snapshot("absent", candidate)));
-    // Both surfaces agree, although the header still reports the runner as disconnected.
+    // Inbox distinguishes unknown from offline; SessionDetail passes runner?.status === "online".
     expectBadge(view.surfaces().inbox, "Stop Pending", "info", true, "Status");
-    expectBadge(view.surfaces().header, "Stop Pending", "info", false);
-    assert.ok(domWindow.document.querySelector('[aria-label="Health: Disconnected"]'));
+    expectBadge(view.surfaces().header, "Stop Waiting for Runner", "neutral", false);
+    assert.match(view.surfaces().header!.closest("button")!.getAttribute("aria-label") ?? "", /Disconnected/);
   } finally {
     await view.unmount();
   }
@@ -198,7 +204,8 @@ test("a failed Stop reads Stop Failed in danger whether or not the runner is onl
       await act(async () => view.socket.push(snapshot(runnerStatus, candidate)));
       expectBadge(view.surfaces().inbox, "Stop Failed", "danger", false, "Status");
       expectBadge(view.surfaces().header, "Stop Failed", "danger", false);
-      assert.equal(view.surfaces().header!.getAttribute("title"), "Automatic retries were exhausted.");
+      await act(async () => view.surfaces().header!.closest<HTMLButtonElement>("button")!.click());
+      assert.match(domWindow.document.querySelector('[role="dialog"][aria-label="Session Status"]')?.textContent ?? "", /Automatic retries were exhausted\./);
     } finally {
       await view.unmount();
     }

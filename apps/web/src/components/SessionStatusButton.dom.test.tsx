@@ -367,6 +367,39 @@ test("Escape closes the popover and returns focus to the trigger", async () => {
   }
 });
 
+test("direct questions and child requests retain separate actions in the live header", async () => {
+  const { root, opened } = await renderHeader({ status: "running", pendingApproval: question }, { childRequests: 2 });
+  try {
+    assert.equal(trigger().getAttribute("aria-label"), "Session Status: Running, Answer Required and 1 More");
+    await act(async () => trigger().click());
+    await act(async () => rowButton("Answer").click());
+    assert.equal(opened.attention, 1);
+    assert.equal(opened.requests, 0);
+    await act(async () => trigger().click());
+    await act(async () => rowButton("Open Requests").click());
+    assert.equal(opened.attention, 1);
+    assert.equal(opened.requests, 1);
+  } finally { await cleanUp(root); }
+});
+
+for (const [kind, label, description] of [
+  ["target_quota", "Target Quota", "Execution target cloud-a is using 2 of 2 slots"],
+  ["capacity_lock", "Capacity Sync", "Waiting for a concurrent Runner Capacity update"],
+  ["active_turn_capacity", "Active Turn Capacity", "Active Turn Capacity is 2 of 2 turns used"],
+  ["queue_order", "Queue Order", "Waiting behind an older capacity request"],
+] as const) test(`the live header names ${label} and explains its queue reason`, async () => {
+  const { root } = await renderHeader({ status: "queued", capacityWait: {
+    kind, description, usedUnits: 2, limitUnits: 2, requiredUnits: 1,
+  } } as Partial<SessionView>);
+  try {
+    assert.equal(trigger().getAttribute("aria-label"), `Session Status: Queued, ${label}`);
+    await act(async () => trigger().click());
+    const row = [...popover()!.querySelectorAll(".session-status-row")]
+      .find(candidate => candidate.querySelector(".session-status-fact")?.textContent === label);
+    assert.equal(row?.querySelector(".session-status-text")?.textContent, description);
+  } finally { await cleanUp(root); }
+});
+
 test("queue reasons are popover rows, not badges", async () => {
   const { root } = await renderHeader({
     status: "queued",
