@@ -144,7 +144,18 @@ export interface NewReviewSession {
  * report it, and a terminal state is final. A requester has at most one active review per pull request.
  */
 export class ReviewSessions {
+  private readonly statements = new Map<string, ReturnType<DatabaseSync["prepare"]>>();
+
   constructor(private readonly sql: DatabaseSync) {}
+
+  private stmt(text: string): ReturnType<DatabaseSync["prepare"]> {
+    let statement = this.statements.get(text);
+    if (!statement) {
+      statement = this.sql.prepare(text);
+      this.statements.set(text, statement);
+    }
+    return statement;
+  }
 
   /** Only ControlPlaneDb.open installs this table; an attached connection never does (#3789). */
   static install(sql: DatabaseSync): void {
@@ -178,48 +189,80 @@ export class ReviewSessions {
   }
 
   private row(reviewSessionId: string): Row | undefined {
-    return this.sql.prepare("SELECT * FROM review_sessions WHERE review_session_id=?").get(reviewSessionId) as Row | undefined;
+    return this.stmt("SELECT * FROM review_sessions WHERE review_session_id=?").get(reviewSessionId) as Row | undefined;
+  }
+
+  /** Bulk summary projection data in one read, omitting large output/verdict/findings payloads. */
+  summaryProjectionData(): { links: Map<string, ReviewSessionLink>; summaries: Map<string, ReviewRunsSummary> } {
+    const rows = this.stmt(
+      `SELECT review_session_id, requester_session_id, repository, pr_number, head_sha, reviewer,
+        state, updated_at, continuation_updated_at FROM review_sessions`,
+    ).all() as Array<Pick<Row,
+      "review_session_id" | "requester_session_id" | "repository" | "pr_number" | "head_sha" | "reviewer" |
+      "state" | "updated_at"
+    > & { continuation_updated_at: number | null }>;
+    const links = new Map<string, ReviewSessionLink>();
+    const summaries = new Map<string, ReviewRunsSummary>();
+    for (const row of rows) {
+      links.set(row.review_session_id, {
+        requesterSessionId: row.requester_session_id,
+        pullRequest: { repository: row.repository, number: row.pr_number },
+        headSha: row.head_sha,
+        reviewer: row.reviewer,
+      });
+      const rowUpdatedAt = Math.max(row.updated_at, row.continuation_updated_at ?? 0);
+      const active = row.state === "requested" || row.state === "running" ? 1 : 0;
+      const existing = summaries.get(row.requester_session_id);
+      if (existing) {
+        existing.count += 1;
+        existing.active += active;
+        if (rowUpdatedAt > existing.updatedAt) existing.updatedAt = rowUpdatedAt;
+      } else {
+        summaries.set(row.requester_session_id, { count: 1, active, updatedAt: rowUpdatedAt });
+      }
+    }
+    return { links, summaries };
   }
 
   sessionIds(runnerId?: string, includeArchived = false): string[] {
-    return (this.sql.prepare(`SELECT r.review_session_id FROM review_sessions r JOIN sessions s ON s.id=r.review_session_id
+    return (this.stmt(`SELECT r.review_session_id FROM review_sessions r JOIN sessions s ON s.id=r.review_session_id
       WHERE ${includeArchived ? "1" : "s.archived=0"} ${runnerId ? "AND r.runner_id=?" : ""}`)
       .all(...(runnerId ? [runnerId] : [])) as Array<{ review_session_id: string }>).map(row => row.review_session_id);
   }
 
   forRequester(requesterSessionId: string): string[] {
-    return (this.sql.prepare("SELECT review_session_id FROM review_sessions WHERE requester_session_id=?")
+    return (this.stmt("SELECT review_session_id FROM review_sessions WHERE requester_session_id=?")
       .all(requesterSessionId) as Array<{ review_session_id: string }>).map(row => row.review_session_id);
   }
 
   /** The requester's active review session, if any. */
   activeFor(requesterSessionId: string, pullRequest?: { repository: string; number: number }): string | null {
-    const row = this.sql.prepare(`SELECT review_session_id FROM review_sessions WHERE requester_session_id=? AND state IN ${ACTIVE}
+    const row = this.stmt(`SELECT review_session_id FROM review_sessions WHERE requester_session_id=? AND state IN ${ACTIVE}
       ${pullRequest ? "AND repository=? COLLATE NOCASE AND pr_number=?" : ""}`)
       .get(requesterSessionId, ...(pullRequest ? [pullRequest.repository, pullRequest.number] : [])) as { review_session_id: string } | undefined;
     return row?.review_session_id ?? null;
   }
 
   record(input: NewReviewSession, now: number): void {
-    this.sql.prepare(`INSERT INTO review_sessions(review_session_id,requester_session_id,runner_id,repository,pr_number,head_sha,
+    this.stmt(`INSERT INTO review_sessions(review_session_id,requester_session_id,runner_id,repository,pr_number,head_sha,
       reviewer,state,created_at,updated_at) VALUES (?,?,?,?,?,?,?,'requested',?,?)`).run(
       input.reviewSessionId, input.requesterSessionId, input.runnerId, input.pullRequest.repository, input.pullRequest.number,
       input.headSha, input.reviewer, now, now,
     );
-    this.sql.prepare("UPDATE review_sessions SET round_budget=? WHERE review_session_id=?")
+    this.stmt("UPDATE review_sessions SET round_budget=? WHERE review_session_id=?")
       .run(input.roundBudget ?? REVIEW_ROUND_BUDGET, input.reviewSessionId);
   }
 
   /** What every review session of a requester has cost so far, settled usage only. */
   spentFor(requesterSessionId: string): number {
-    const row = this.sql.prepare(`SELECT COALESCE(SUM(s.cost_usd), 0) AS spent FROM review_sessions r
+    const row = this.stmt(`SELECT COALESCE(SUM(s.cost_usd), 0) AS spent FROM review_sessions r
       JOIN sessions s ON s.id = r.review_session_id WHERE r.requester_session_id=?`).get(requesterSessionId) as { spent: number };
     return row.spent;
   }
 
   /** Unspent portions of active reviews' ceilings remain reserved until terminal. */
   reservedFor(requesterSessionId: string): number {
-    const row = this.sql.prepare(`SELECT COALESCE(SUM(MAX(0, s.cost_budget_usd - COALESCE(s.cost_usd, 0))), 0) AS reserved
+    const row = this.stmt(`SELECT COALESCE(SUM(MAX(0, s.cost_budget_usd - COALESCE(s.cost_usd, 0))), 0) AS reserved
       FROM review_sessions r JOIN sessions s ON s.id=r.review_session_id
       WHERE r.requester_session_id=? AND r.state IN ${ACTIVE}`).get(requesterSessionId) as { reserved: number };
     return row.reserved;
@@ -227,19 +270,19 @@ export class ReviewSessions {
 
   /** The requester's reviews summarized for its own view, or null when it has none. */
   summaryFor(requesterSessionId: string): ReviewRunsSummary | null {
-    const row = this.sql.prepare(`SELECT COUNT(*) AS count, COALESCE(SUM(state IN ${ACTIVE}), 0) AS active,
+    const row = this.stmt(`SELECT COUNT(*) AS count, COALESCE(SUM(state IN ${ACTIVE}), 0) AS active,
       MAX(MAX(updated_at, COALESCE(continuation_updated_at, 0))) AS updated_at FROM review_sessions WHERE requester_session_id=?`)
       .get(requesterSessionId) as { count: number; active: number; updated_at: number | null };
     return row.count > 0 ? { count: row.count, active: row.active, updatedAt: row.updated_at ?? 0 } : null;
   }
 
   isReviewSession(sessionId: string): boolean {
-    return !!this.sql.prepare("SELECT 1 FROM review_sessions WHERE review_session_id=?").get(sessionId);
+    return !!this.stmt("SELECT 1 FROM review_sessions WHERE review_session_id=?").get(sessionId);
   }
 
   /** Cleanup belongs to the recorded requester once the review result is final. */
   isTerminalForRequester(sessionId: string, requesterSessionId: string): boolean {
-    const row = this.sql.prepare("SELECT state FROM review_sessions WHERE review_session_id=? AND requester_session_id=?")
+    const row = this.stmt("SELECT state FROM review_sessions WHERE review_session_id=? AND requester_session_id=?")
       .get(sessionId, requesterSessionId) as Pick<Row, "state"> | undefined;
     return row !== undefined && TERMINAL.has(row.state);
   }
@@ -260,7 +303,7 @@ export class ReviewSessions {
     const verdict = json<ReviewAttemptVerdictView>(row.verdict_json);
     const snapshotFailure = sanitizedReviewSnapshotFailure(json(row.snapshot_failure_json));
     // A review of a head the pull request has since moved past.
-    const stale = !!this.sql.prepare(`SELECT 1 FROM review_sessions WHERE requester_session_id=? AND repository=? AND pr_number=?
+    const stale = !!this.stmt(`SELECT 1 FROM review_sessions WHERE requester_session_id=? AND repository=? AND pr_number=?
       AND rowid>(SELECT rowid FROM review_sessions WHERE review_session_id=?) AND head_sha<>? LIMIT 1`)
       .get(row.requester_session_id, row.repository, row.pr_number, row.review_session_id, row.head_sha);
     return {
@@ -310,7 +353,7 @@ export class ReviewSessions {
     if (view.state !== "completed" || !view.round || !view.verdict?.valid || view.verdict.effectiveVote !== "UPVOTE") {
       return refused(`The cited review is ${view.state} and has no valid UPVOTE.`);
     }
-    const newer = this.sql.prepare(`SELECT * FROM review_sessions WHERE requester_session_id=? AND repository=? COLLATE NOCASE
+    const newer = this.stmt(`SELECT * FROM review_sessions WHERE requester_session_id=? AND repository=? COLLATE NOCASE
       AND pr_number=? AND rowid>(SELECT rowid FROM review_sessions WHERE review_session_id=?) ORDER BY rowid DESC`)
       .all(requesterSessionId, snapshot.repository, snapshot.pullRequest, reviewSessionId) as Row[];
     const superseding = newer.find((candidate) => {
@@ -341,7 +384,7 @@ export class ReviewSessions {
   } {
     let rows: Array<{ occurrence_id: string; status: string; resource_snapshot: string }>;
     try {
-      rows = this.sql.prepare(`SELECT d.occurrence_id, d.status, d.resource_snapshot FROM workflow_decisions d
+      rows = this.stmt(`SELECT d.occurrence_id, d.status, d.resource_snapshot FROM workflow_decisions d
         WHERE d.session_id=? AND d.category='review_round_extension' AND d.status IN ('approved','consumed')
           AND NOT EXISTS (SELECT 1 FROM workflow_decisions newer WHERE newer.session_id=d.session_id
             AND newer.category=d.category AND newer.resource_key=d.resource_key AND newer.rowid>d.rowid)
@@ -367,7 +410,7 @@ export class ReviewSessions {
       // its exact head has started a planned extra round, it grants no budget to any other head.
       // Afterwards its remaining rounds belong to the epoch, including subsequent fixed heads.
       // A base-merge round (#4075) uses no granted round, so it activates nothing.
-      const activated = row.status === "consumed" && this.sql.prepare(`SELECT 1 FROM review_sessions
+      const activated = row.status === "consumed" && this.stmt(`SELECT 1 FROM review_sessions
         WHERE requester_session_id=? AND repository=? COLLATE NOCASE AND pr_number=? AND head_sha=?
           AND json_extract(round_json, '$.epoch')=? AND json_extract(round_json, '$.round')>?
           AND json_extract(round_json, '$.baseMerge') IS NULL LIMIT 1`)
@@ -396,7 +439,7 @@ export class ReviewSessions {
   /** The round budget a run was configured with at its first review, or `initialBudget` before it
    * has one. A setting change never expands an ongoing run. Only typed extensions grant more rounds. */
   roundBudget(requesterSessionId: string, pullRequest: { repository: string; number: number }, initialBudget = REVIEW_ROUND_BUDGET): number {
-    const saved = this.sql.prepare(`SELECT round_budget FROM review_sessions WHERE requester_session_id=?
+    const saved = this.stmt(`SELECT round_budget FROM review_sessions WHERE requester_session_id=?
       AND repository=? COLLATE NOCASE AND pr_number=? ORDER BY rowid LIMIT 1`)
       .get(requesterSessionId, pullRequest.repository, pullRequest.number) as { round_budget: number } | undefined;
     return saved?.round_budget ?? initialBudget;
@@ -404,7 +447,7 @@ export class ReviewSessions {
 
   history(requesterSessionId: string, pullRequest: { repository: string; number: number }, headSha?: string, includeExtensions = true,
     initialBudget = REVIEW_ROUND_BUDGET): ReviewRunHistory {
-    const rows = this.sql.prepare(`SELECT head_sha, round_json, verdict_json, findings_json FROM review_sessions
+    const rows = this.stmt(`SELECT head_sha, round_json, verdict_json, findings_json FROM review_sessions
       WHERE requester_session_id=? AND repository=? COLLATE NOCASE AND pr_number=? AND round_json IS NOT NULL ORDER BY rowid`)
       .all(requesterSessionId, pullRequest.repository, pullRequest.number) as Array<Pick<Row, "head_sha" | "round_json" | "verdict_json" | "findings_json">>;
     const attempts = rows.flatMap((row) => {
@@ -456,12 +499,12 @@ export class ReviewSessions {
   page(requesterSessionId: string, afterReviewSessionId: string | undefined, limit: number): ReviewSessionsPage | null {
     let afterRowId: number | undefined;
     if (afterReviewSessionId !== undefined) {
-      const after = this.sql.prepare("SELECT rowid AS r FROM review_sessions WHERE review_session_id=? AND requester_session_id=?")
+      const after = this.stmt("SELECT rowid AS r FROM review_sessions WHERE review_session_id=? AND requester_session_id=?")
         .get(afterReviewSessionId, requesterSessionId) as { r: number } | undefined;
       if (!after) return null;
       afterRowId = after.r;
     }
-    const rows = this.sql.prepare(`SELECT review_session_id FROM review_sessions WHERE requester_session_id=?
+    const rows = this.stmt(`SELECT review_session_id FROM review_sessions WHERE requester_session_id=?
       ${afterRowId === undefined ? "" : "AND rowid<?"} ORDER BY rowid DESC LIMIT ?`)
       .all(...(afterRowId === undefined ? [requesterSessionId, limit + 1] : [requesterSessionId, afterRowId, limit + 1])) as Array<{ review_session_id: string }>;
     const reviews = rows.slice(0, limit).map((row) => this.view(row.review_session_id)!);
@@ -470,12 +513,12 @@ export class ReviewSessions {
 
   /** Mark the review running once its session launches; nothing else moves it out of `requested`. */
   markRunning(reviewSessionId: string, now: number): boolean {
-    return this.sql.prepare("UPDATE review_sessions SET state='running', updated_at=? WHERE review_session_id=? AND state='requested'")
+    return this.stmt("UPDATE review_sessions SET state='running', updated_at=? WHERE review_session_id=? AND state='requested'")
       .run(now, reviewSessionId).changes > 0;
   }
 
   requestCancel(reviewSessionId: string, now: number): void {
-    this.sql.prepare(`UPDATE review_sessions SET cancel_requested=1, updated_at=? WHERE review_session_id=? AND state IN ${ACTIVE}`)
+    this.stmt(`UPDATE review_sessions SET cancel_requested=1, updated_at=? WHERE review_session_id=? AND state IN ${ACTIVE}`)
       .run(now, reviewSessionId);
   }
 
@@ -486,7 +529,7 @@ export class ReviewSessions {
     if (!row || row.runner_id !== runnerId || TERMINAL.has(row.state) || !UPDATE_STATES.has(update.state)) return false;
     // First exact admission wins. Terminal delivery repeats it to survive a lost running frame.
     const admission = row.reviewer === "codex" && row.admission_json === null ? parsedAdmission(update.admission) : null;
-    const observed = admission !== null && this.sql.prepare(
+    const observed = admission !== null && this.stmt(
       "UPDATE review_sessions SET admission_json=?, updated_at=? WHERE review_session_id=? AND admission_json IS NULL",
     ).run(JSON.stringify(admission), now, row.review_session_id).changes > 0;
     // The round is planned once; a later report cannot move the attempt to another round.
@@ -497,7 +540,7 @@ export class ReviewSessions {
       return update.state === "running" ? observed : this.acceptEquivalence(row, round, update.state, now);
     }
     if (update.state === "running") {
-      const planned = row.round_json === null && round !== null && this.sql.prepare(
+      const planned = row.round_json === null && round !== null && this.stmt(
         "UPDATE review_sessions SET round_json=?, updated_at=? WHERE review_session_id=? AND round_json IS NULL",
       ).run(JSON.stringify(round), now, row.review_session_id).changes > 0;
       return this.markRunning(row.review_session_id, now) || planned || observed;
@@ -519,7 +562,7 @@ export class ReviewSessions {
       ? sanitizedReviewSnapshotFailure(update.snapshotFailure) : null;
     // The requester is owed one continuation, recorded with the outcome so a crash cannot lose it.
     // A cancellation is the requester's own, so it is owed nothing.
-    this.sql.prepare(`UPDATE review_sessions SET state=?, output=?, output_truncated=?, reason=?, round_json=?, verdict_json=?,
+    this.stmt(`UPDATE review_sessions SET state=?, output=?, output_truncated=?, reason=?, round_json=?, verdict_json=?,
       findings_json=?, snapshot_failure_json=?, continuation_state=?, continuation_updated_at=?, updated_at=? WHERE review_session_id=?`).run(
       state, state === "completed" ? output!.text : null, truncated ? 1 : 0, reason,
       round ? JSON.stringify(round) : null, verdict ? JSON.stringify(verdict) : null, findings.length ? JSON.stringify(findings) : null,
@@ -556,7 +599,7 @@ export class ReviewSessions {
     const proven = state === "completed" && round?.mode === "equivalent" && run.lastValid?.vote === "UPVOTE" ? run.lastValid : null;
     const verdict: ReviewAttemptVerdictView | null = proven
       ? { valid: true, consumed: false, effectiveVote: "UPVOTE", failureClass: null, validationErrors: [] } : null;
-    this.sql.prepare(`UPDATE review_sessions SET state=?, output=?, output_truncated=0, reason=?, round_json=?, verdict_json=?,
+    this.stmt(`UPDATE review_sessions SET state=?, output=?, output_truncated=0, reason=?, round_json=?, verdict_json=?,
       findings_json=?, continuation_state='held', continuation_updated_at=?, updated_at=? WHERE review_session_id=?`).run(
       proven ? "completed" : "failed", proven ? REVIEW_EQUIVALENCE_OUTPUT : null,
       proven ? null : sanitizedReviewSessionReason("the recorded equivalence no longer matches the review run"),
@@ -569,21 +612,21 @@ export class ReviewSessions {
   /** Settle an unfinished review the runner can no longer report. Its requester is owed a
    * continuation unless the requester ended it (`owed` false). */
   abandon(reviewSessionId: string, reason: string, now: number, owed = true): boolean {
-    return this.sql.prepare(`UPDATE review_sessions SET state='failed', reason=?, continuation_state=?, continuation_updated_at=?,
+    return this.stmt(`UPDATE review_sessions SET state='failed', reason=?, continuation_state=?, continuation_updated_at=?,
       updated_at=? WHERE review_session_id=? AND state IN ${ACTIVE}`)
       .run(sanitizedReviewSessionReason(reason), owed ? "held" : null, now, now, reviewSessionId).changes > 0;
   }
 
   /** The finished reviews still owed to this requester as a continuation, oldest first. */
   heldContinuations(requesterSessionId: string): ReviewSessionView[] {
-    return (this.sql.prepare(`SELECT review_session_id FROM review_sessions WHERE requester_session_id=? AND continuation_state='held'
+    return (this.stmt(`SELECT review_session_id FROM review_sessions WHERE requester_session_id=? AND continuation_state='held'
       ORDER BY rowid`).all(requesterSessionId) as Array<{ review_session_id: string }>)
       .map((row) => this.view(row.review_session_id)!);
   }
 
   /** Unfinished reviews on a runner, oldest first. */
   unfinished(runnerId: string): string[] {
-    return (this.sql.prepare(`SELECT review_session_id FROM review_sessions WHERE runner_id=? AND state IN ${ACTIVE} ORDER BY rowid`)
+    return (this.stmt(`SELECT review_session_id FROM review_sessions WHERE runner_id=? AND state IN ${ACTIVE} ORDER BY rowid`)
       .all(runnerId) as Array<{ review_session_id: string }>).map((row) => row.review_session_id);
   }
 }

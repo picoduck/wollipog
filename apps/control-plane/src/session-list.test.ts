@@ -28,26 +28,206 @@ export function seedSessionList(db: ControlPlaneDb, count: number): void {
   });
 }
 
+/** Count every SQLite `prepare()` and statement execution across `ControlPlaneDb` and its satellite stores. */
+function instrumentSqliteConnection(db: ControlPlaneDb): {
+  reset(): void;
+  prepares(): number;
+  executions(): number;
+} {
+  let prepareCount = 0;
+  let execCount = 0;
+  const wrapStmt = (statement: Record<string, unknown>): void => {
+    if (statement.__instrumented) return;
+    statement.__instrumented = true;
+    for (const method of ["all", "get", "run"] as const) {
+      const original = statement[method];
+      if (typeof original !== "function") continue;
+      statement[method] = (...args: unknown[]) => {
+        execCount++;
+        return (original as (...a: unknown[]) => unknown).apply(statement, args);
+      };
+    }
+  };
+  const inspectMap = (map: unknown): void => {
+    if (!(map instanceof Map)) return;
+    for (const value of map.values()) {
+      if (value && typeof value === "object") wrapStmt(value as Record<string, unknown>);
+    }
+  };
+  const internal = db as unknown as {
+    db: DatabaseSync;
+    stmts: Map<string, unknown>;
+    arrayStmts: Map<string, unknown>;
+    reviewSessions: { sql: DatabaseSync; statements: Map<string, unknown> };
+    reviewSettings: { sql: DatabaseSync; statements: Map<string, unknown> };
+    pullRequestWatches: { sql: DatabaseSync; statements: Map<string, unknown> };
+  };
+  inspectMap(internal.stmts);
+  inspectMap(internal.arrayStmts);
+  inspectMap(internal.reviewSessions.statements);
+  inspectMap(internal.reviewSettings.statements);
+  inspectMap(internal.pullRequestWatches.statements);
+  const origPrepare = internal.db.prepare.bind(internal.db);
+  const wrappedDb = new Proxy(internal.db, {
+    get(target, prop) {
+      if (prop === "prepare") {
+        return (sql: string) => {
+          prepareCount++;
+          const st = origPrepare(sql);
+          return new Proxy(st, {
+            get(stmtTarget, member) {
+              const value = Reflect.get(stmtTarget, member, stmtTarget);
+              if (typeof value !== "function") return value;
+              if (member === "all" || member === "get" || member === "run") {
+                return (...args: unknown[]) => {
+                  execCount++;
+                  return Reflect.apply(value, stmtTarget, args);
+                };
+              }
+              return value.bind(stmtTarget);
+            },
+          });
+        };
+      }
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  internal.db = wrappedDb;
+  internal.reviewSessions.sql = wrappedDb;
+  internal.reviewSettings.sql = wrappedDb;
+  internal.pullRequestWatches.sql = wrappedDb;
+  return {
+    reset() { prepareCount = 0; execCount = 0; },
+    prepares() { return prepareCount; },
+    executions() { return execCount; },
+  };
+}
+
 test("summary SQL count stays constant and heavy fields remain on detail", () => {
-  const db = ControlPlaneDb.open(":memory:");
-  try {
-    seedSessionList(db,2000);
-    db.raw().prepare("UPDATE sessions SET agent_capabilities=?, worktrees=? WHERE id='s-0'")
-      .run(JSON.stringify({ slashCommands: [{ name: "large",description: "x".repeat(1_000_000) }] }),"[]");
-    const source = db as unknown as { stmt(sql: string): unknown };
-    const original = source.stmt.bind(db);
-    let queries=0;
-    source.stmt = (sql) => { queries++; return original(sql); };
-    const summaries = db.listSessionSummaries(sessionListPrincipal);
-    assert.equal(queries,7);
-    assert.equal(summaries.length,2000);
-    const row = summaries.find((session) => session.id === "s-0")!;
-    assert.equal(row.projection,"summary");
-    assert.equal(row.agentCapabilities,undefined);
-    assert.equal(row.worktrees,undefined);
-    assert.ok(JSON.stringify(row).length < 4000);
-    assert.equal(db.getSession("s-0")!.agentCapabilities?.slashCommands?.[0]?.description?.length,1_000_000);
-  } finally { db.close(); }
+  const measure = (count: number) => {
+    const db = ControlPlaneDb.open(":memory:");
+    try {
+      seedSessionList(db, count);
+      db.raw().prepare("UPDATE sessions SET agent_capabilities=?, worktrees=? WHERE id='s-0'")
+        .run(JSON.stringify({ slashCommands: [{ name: "large", description: "x".repeat(1_000_000) }] }), "[]");
+      // Clear cached statements on fresh open, warm once, then verify zero prepares + constant executions.
+      const spy = instrumentSqliteConnection(db);
+      db.listSessionSummaries(sessionListPrincipal);
+      spy.reset();
+      const summaries = db.listSessionSummaries(sessionListPrincipal);
+      const result = { prepares: spy.prepares(), executions: spy.executions(), summaries };
+      assert.equal(result.summaries.length, count);
+      const row = result.summaries.find((session) => session.id === "s-0")!;
+      assert.equal(row.projection, "summary");
+      assert.equal(row.agentCapabilities, undefined);
+      assert.equal(row.worktrees, undefined);
+      assert.ok(JSON.stringify(row).length < 4000);
+      assert.equal(db.getSession("s-0")!.agentCapabilities?.slashCommands?.[0]?.description?.length, 1_000_000);
+      return { prepares: result.prepares, executions: result.executions };
+    } finally { db.close(); }
+  };
+  const small = measure(20);
+  const large = measure(2000);
+  assert.equal(small.prepares, 0, "warm summary reads must reuse cached prepared statements");
+  assert.equal(large.prepares, 0, "warm summary reads must reuse cached prepared statements");
+  assert.equal(large.executions, small.executions, "summary SQL execution count must be independent of session count");
+  assert.ok(large.executions <= 10, `expected <= 10 total SQL executions, got ${large.executions}`);
+});
+
+test("summary review, policy, watch, wait, and archived-ancestor projections match detail with constant SQL", () => {
+  const runScenario = (extraSessions: number) => {
+    const db = ControlPlaneDb.open(":memory:");
+    try {
+      seedSessionList(db, extraSessions);
+      const policy = resolveOrchestratorCampaignPolicy(DEFAULT_ORCHESTRATOR_DEFAULTS, "system_default");
+      db.createSession({
+        id: "archived-root", runnerId: "r", workspaceId: null, agentId: null, title: "Archived Root",
+        useWorktree: false, driver: "codex-app-server", config: {}, now: 10_000,
+        role: "orchestrator", orchestratorPolicy: policy,
+      });
+      db.setSessionArchived("archived-root", true, 10_001);
+      db.createSession({
+        id: "requester", runnerId: "r", workspaceId: null, agentId: null, title: "Requester",
+        useWorktree: false, driver: "codex-app-server", config: {}, now: 10_002,
+        parentSessionId: "archived-root",
+        reviewPolicyCapture: {
+          fields: { reviewHarness: "claude-code", reviewModel: null, reviewEffort: "high", reviewRoundBudget: 4 },
+          implementer: { driver: "codex-app-server", agentId: "codex", context: { kind: "native" } },
+        },
+      });
+      db.createReviewSession({
+        id: "review-active", runnerId: "r", workspaceId: null, agentId: null, title: "Review Active",
+        useWorktree: false, driver: "claude-code", config: {}, now: 10_003,
+        parentSessionId: "requester",
+      }, {
+        requesterSessionId: "requester",
+        pullRequest: { repository: "owner/repo", number: 42 },
+        headSha: "a".repeat(40),
+        reviewer: "claude-code",
+      });
+      db.pullRequestWatches.register({
+        watchId: "watch_12345678",
+        sessionId: "requester",
+        runnerId: "r",
+        repository: "owner/repo",
+        number: 42,
+        headSha: "a".repeat(40),
+        now: 10_004,
+      });
+      db.sessionWaits.report("requester", {
+        waitId: "wait_12345678",
+        kind: "wait_pull_request",
+        state: "active",
+        target: { kind: "pull_request", repository: "owner/repo", number: 42 },
+        elapsedMs: 1_000,
+        remainingMs: 30_000,
+        intervalMs: 5_000,
+      }, 10_005, () => false);
+      db.appendEvent("requester", { kind: "agent_message", text: "Done", final: true }, 10_006);
+      db.appendEvent("requester", { kind: "agent_response_completed" }, 10_007);
+
+      const spy = instrumentSqliteConnection(db);
+      db.listSessionSummaries(sessionListPrincipal);
+      spy.reset();
+      const summaries = db.listSessionSummaries(sessionListPrincipal);
+      const prepares = spy.prepares();
+      const executions = spy.executions();
+
+      for (const id of ["requester", "review-active"]) {
+        const summary = summaries.find((s) => s.id === id)!;
+        const detail = db.getSession(id)!;
+        assert.equal(summary.kind, detail.kind);
+        assert.deepEqual(summary.review, detail.review);
+        assert.deepEqual(summary.reviewRuns, detail.reviewRuns);
+        assert.deepEqual(summary.reviewPolicy, detail.reviewPolicy);
+        assert.deepEqual(summary.pullRequestWatch, detail.pullRequestWatch);
+        assert.deepEqual(summary.waits, detail.waits);
+        assert.deepEqual(summary.attention?.result?.owner, detail.attention?.result?.owner);
+      }
+      assert.equal(summaries.find((s) => s.id === "requester")!.attention?.result?.owner, "orchestrator",
+        "archived orchestrator parent must still be resolved via missing-ancestry CTE");
+      assert.equal(summaries.find((s) => s.id === "requester")!.reviewRuns?.count, 1);
+      assert.equal(summaries.find((s) => s.id === "requester")!.reviewPolicy?.reviewHarness, "claude-code");
+      assert.equal(summaries.find((s) => s.id === "requester")!.pullRequestWatch?.watchId, "watch_12345678");
+      assert.equal(summaries.find((s) => s.id === "requester")!.waits?.[0]?.waitId, "wait_12345678");
+      assert.equal(summaries.find((s) => s.id === "review-active")!.kind, "review");
+      assert.equal(summaries.find((s) => s.id === "review-active")!.review?.requesterSessionId, "requester");
+
+      // Also verify json_array fallback path produces identical summaries when setReturnArrays is absent.
+      (db as unknown as { returnArraysSupported: boolean }).returnArraysSupported = false;
+      const fallback = db.listSessionSummaries(sessionListPrincipal);
+      assert.deepEqual(fallback, summaries);
+      return { prepares, executions };
+    } finally { db.close(); }
+  };
+
+  const small = runScenario(20);
+  const large = runScenario(250);
+  assert.equal(small.prepares, 0);
+  assert.equal(large.prepares, 0);
+  assert.equal(large.executions, small.executions, "SQL count must remain constant with reviews, policies, watches, and archived parents");
+  assert.ok(large.executions <= 12, `expected <= 12 total SQL executions, got ${large.executions}`);
 });
 
 test("summary snapshots retain live hold and turn state while detail retains heavy queued prompts", async () => {

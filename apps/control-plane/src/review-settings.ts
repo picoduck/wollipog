@@ -51,7 +51,18 @@ export function parseReviewSettings(value: unknown): ReviewSettings | null {
 }
 
 export class ReviewSettingsStore {
+  private readonly statements = new Map<string, ReturnType<DatabaseSync["prepare"]>>();
+
   constructor(private readonly sql: DatabaseSync) {}
+
+  private stmt(text: string): ReturnType<DatabaseSync["prepare"]> {
+    let statement = this.statements.get(text);
+    if (!statement) {
+      statement = this.sql.prepare(text);
+      this.statements.set(text, statement);
+    }
+    return statement;
+  }
 
   /** Only ControlPlaneDb.open installs these tables; an attached connection never does (#3789). */
   static install(sql: DatabaseSync): void {
@@ -70,24 +81,24 @@ export class ReviewSettingsStore {
     )`);
   }
   sessionUser(sessionId: string): string | null {
-    const row = this.sql.prepare("SELECT user_id FROM review_settings_session_users WHERE session_id=?")
+    const row = this.stmt("SELECT user_id FROM review_settings_session_users WHERE session_id=?")
       .get(sessionId) as { user_id: string } | undefined;
     return row?.user_id ?? null;
   }
   attributeSession(sessionId: string, userId: string): void {
-    this.sql.prepare(`INSERT INTO review_settings_session_users(session_id,user_id)
+    this.stmt(`INSERT INTO review_settings_session_users(session_id,user_id)
       SELECT ?,user_id FROM identity_users WHERE user_id=?`).run(sessionId, userId);
   }
   get(userId: string, projectId: string | null = null): ReviewSettings | null {
-    const row = this.sql.prepare("SELECT settings FROM review_settings WHERE user_id=? AND project_id=?")
+    const row = this.stmt("SELECT settings FROM review_settings WHERE user_id=? AND project_id=?")
       .get(userId, projectId ?? "") as { settings: string } | undefined;
     return row ? parseReviewSettings(JSON.parse(row.settings)) : null;
   }
   set(userId: string, projectId: string | null, settings: ReviewSettings | null): void {
-    if (!settings) { this.sql.prepare("DELETE FROM review_settings WHERE user_id=? AND project_id=?").run(userId, projectId ?? ""); return; }
+    if (!settings) { this.stmt("DELETE FROM review_settings WHERE user_id=? AND project_id=?").run(userId, projectId ?? ""); return; }
     const parsed = parseReviewSettings(settings);
     if (!parsed) throw new Error("invalid review settings");
-    this.sql.prepare(`INSERT INTO review_settings(user_id,project_id,settings,updated_at) VALUES (?,?,?,?)
+    this.stmt(`INSERT INTO review_settings(user_id,project_id,settings,updated_at) VALUES (?,?,?,?)
       ON CONFLICT(user_id,project_id) DO UPDATE SET settings=excluded.settings,updated_at=excluded.updated_at`)
       .run(userId, projectId ?? "", JSON.stringify(parsed), Date.now());
   }
@@ -99,7 +110,7 @@ export class ReviewSettingsStore {
   }
   captureSessionPolicy(sessionId: string, userId: string | null, projectId: string | null, capture: ReviewPolicyCapture): void {
     const policy = this.resolveSessionPolicy(userId, projectId, capture);
-    this.sql.prepare("INSERT INTO session_review_policy_snapshots(session_id,policy) VALUES (?,?)").run(sessionId, JSON.stringify(policy));
+    this.stmt("INSERT INTO session_review_policy_snapshots(session_id,policy) VALUES (?,?)").run(sessionId, JSON.stringify(policy));
   }
   resolveSessionPolicy(userId: string | null, projectId: string | null, capture: ReviewPolicyCapture): SessionReviewPolicySnapshot {
     const effective = userId ? this.effective(userId, projectId) : { settings: DEFAULT_REVIEW_SETTINGS, source: "system_default" as const };
@@ -121,9 +132,20 @@ export class ReviewSettingsStore {
     };
   }
   sessionPolicy(sessionId: string): SessionReviewPolicySnapshot | undefined {
-    const row = this.sql.prepare("SELECT policy FROM session_review_policy_snapshots WHERE session_id=?").get(sessionId) as { policy: string } | undefined;
+    const row = this.stmt("SELECT policy FROM session_review_policy_snapshots WHERE session_id=?").get(sessionId) as { policy: string } | undefined;
     if (!row) return undefined;
     return JSON.parse(row.policy) as SessionReviewPolicySnapshot;
+  }
+
+  /** Bulk preload of captured review policies for session summaries. */
+  allSessionPolicies(includeArchived = true): Map<string, SessionReviewPolicySnapshot> {
+    const rows = (includeArchived
+      ? this.stmt("SELECT session_id, policy FROM session_review_policy_snapshots").all()
+      : this.stmt("SELECT p.session_id, p.policy FROM session_review_policy_snapshots p JOIN sessions s ON s.id=p.session_id WHERE s.archived=0").all()
+    ) as Array<{ session_id: string; policy: string }>;
+    const policies = new Map<string, SessionReviewPolicySnapshot>();
+    for (const row of rows) policies.set(row.session_id, JSON.parse(row.policy) as SessionReviewPolicySnapshot);
+    return policies;
   }
 }
 

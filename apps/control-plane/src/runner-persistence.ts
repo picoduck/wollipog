@@ -49,57 +49,66 @@ function retry<T>(work: () => T): T {
 /** Native SQLite methods require their original receiver. Only single prepared operations and
  * transaction boundaries are replayable; arbitrary multi-statement exec scripts are not. */
 export function runnerRetryConnection(database: DatabaseSync): DatabaseSync {
+  const nativePrepare = database.prepare;
+  const nativeExec = database.exec;
+  const rawPrepare = typeof nativePrepare === "function" ? nativePrepare.bind(database) : undefined;
+  const rawExec = typeof nativeExec === "function" ? nativeExec.bind(database) : undefined;
+  const prepare = rawPrepare ? (sql: string) => {
+    const statement = rawPrepare(sql);
+    const wrapMethod = (name: "run" | "get" | "all") => {
+      const fn = statement[name] as (...args: unknown[]) => unknown;
+      return (...args: unknown[]) => {
+        if (!context.getStore()?.active) return Reflect.apply(fn, statement, args);
+        return retry(() => Reflect.apply(fn, statement, args));
+      };
+    };
+    const wrappedRun = wrapMethod("run");
+    const wrappedGet = wrapMethod("get");
+    const wrappedAll = wrapMethod("all");
+    return new Proxy(statement, {
+      get(stmt, member) {
+        if (member === "run") return wrappedRun;
+        if (member === "get") return wrappedGet;
+        if (member === "all") return wrappedAll;
+        const value = Reflect.get(stmt, member, stmt);
+        return typeof value === "function" ? value.bind(stmt) : value;
+      },
+    });
+  } : undefined;
+  const exec = rawExec ? (sql: string) => {
+    // A deferred read transaction cannot wait out a write-lock upgrade: SQLite skips its
+    // busy handler (and a committed competing writer can invalidate the read snapshot).
+    // Runner frames intend to persist state. Acquire write intent before any reads, so
+    // contention happens at a replayable boundary, before transaction side effects.
+    if (context.getStore()?.active && /^\s*BEGIN(?: DEFERRED)?(?: TRANSACTION)?\s*;?\s*$/i.test(sql)) {
+      return retry(() => rawExec("BEGIN IMMEDIATE"));
+    }
+    const savepoint = context.getStore()?.active && /^\s*SAVEPOINT\s+([a-z_][a-z0-9_]*)\s*;?\s*$/i.exec(sql);
+    if (savepoint) {
+      rawExec(sql);
+      try {
+        // A root SAVEPOINT also starts deferred. Acquire main-database write intent
+        // before its caller can read, without changing RELEASE/ROLLBACK semantics or
+        // introducing a hidden enclosing transaction. Zero matched rows means no row
+        // changes or trigger execution. Nested savepoints retain the existing write lock.
+        retry(() => database.prepare("UPDATE runners SET runner_id=runner_id WHERE 0").run());
+      } catch (error) {
+        // Callers open their savepoint before entering their own try/catch. If admission
+        // fails here, restore the caller's transaction state ourselves.
+        rawExec(`ROLLBACK TO ${savepoint[1]}; RELEASE ${savepoint[1]}`);
+        throw error;
+      }
+      return;
+    }
+    if (/^\s*(?:BEGIN(?: IMMEDIATE)?|COMMIT)\s*;?\s*$/i.test(sql)) {
+      return retry(() => rawExec(sql));
+    }
+    return rawExec(sql);
+  } : undefined;
   return new Proxy(database, {
     get(target, key) {
-      if (key === "prepare") {
-        const prepare = target.prepare.bind(target);
-        return (sql: string) => {
-          const statement = prepare(sql);
-          return new Proxy(statement, {
-            get(stmt, member) {
-              const value = Reflect.get(stmt, member, stmt);
-              if (typeof value !== "function") return value;
-              if (["run", "get", "all"].includes(String(member))) {
-                return (...args: unknown[]) => retry(() => Reflect.apply(value, stmt, args));
-              }
-              return value.bind(stmt);
-            },
-          });
-        };
-      }
-      if (key === "exec") {
-        const exec = target.exec.bind(target);
-        return (sql: string) => {
-          // A deferred read transaction cannot wait out a write-lock upgrade: SQLite skips its
-          // busy handler (and a committed competing writer can invalidate the read snapshot).
-          // Runner frames intend to persist state. Acquire write intent before any reads, so
-          // contention happens at a replayable boundary, before transaction side effects.
-          if (context.getStore()?.active && /^\s*BEGIN(?: DEFERRED)?(?: TRANSACTION)?\s*;?\s*$/i.test(sql)) {
-            return retry(() => exec("BEGIN IMMEDIATE"));
-          }
-          const savepoint = context.getStore()?.active && /^\s*SAVEPOINT\s+([a-z_][a-z0-9_]*)\s*;?\s*$/i.exec(sql);
-          if (savepoint) {
-            exec(sql);
-            try {
-              // A root SAVEPOINT also starts deferred. Acquire main-database write intent
-              // before its caller can read, without changing RELEASE/ROLLBACK semantics or
-              // introducing a hidden enclosing transaction. Zero matched rows means no row
-              // changes or trigger execution. Nested savepoints retain the existing write lock.
-              retry(() => target.prepare("UPDATE runners SET runner_id=runner_id WHERE 0").run());
-            } catch (error) {
-              // Callers open their savepoint before entering their own try/catch. If admission
-              // fails here, restore the caller's transaction state ourselves.
-              exec(`ROLLBACK TO ${savepoint[1]}; RELEASE ${savepoint[1]}`);
-              throw error;
-            }
-            return;
-          }
-          if (/^\s*(?:BEGIN(?: IMMEDIATE)?|COMMIT)\s*;?\s*$/i.test(sql)) {
-            return retry(() => exec(sql));
-          }
-          return exec(sql);
-        };
-      }
+      if (key === "prepare" && prepare && target.prepare === nativePrepare) return prepare;
+      if (key === "exec" && exec && target.exec === nativeExec) return exec;
       const value = Reflect.get(target, key, target);
       return typeof value === "function" ? value.bind(target) : value;
     },

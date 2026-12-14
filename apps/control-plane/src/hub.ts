@@ -909,6 +909,7 @@ export class Hub {
         try {
           const sessions = info.principal ? this.db.cachedSessionSummariesForPrincipal?.(info.principal) : undefined;
           const summaries = sessions ?? await this.db.listSessionSummariesAsync(info.principal);
+          if (summaries.length > 128) await new Promise<void>((resolve) => setImmediate(resolve));
           const snapshot = this.buildUiSnapshot(info, true, summaries);
           const frames = await serializeUiSnapshotAsync(snapshot);
           const hiddenIds = info.hiddenIndefiniteReminderSessionIds!;

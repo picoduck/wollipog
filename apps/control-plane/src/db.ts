@@ -3626,7 +3626,54 @@ interface SessionSummaryContext {
   campaignRequests: Map<string,NonNullable<SessionView["campaignRequests"]>>;
   /** Full Control campaign roots' status, derived as the projection does (#2940). */
   fullControlCampaignStatuses: Map<string,NonNullable<SessionView["fullControlCampaignStatus"]>>;
+  reviewLinks: Map<string, NonNullable<SessionView["review"]>>;
+  reviewSummaries: Map<string, NonNullable<SessionView["reviewRuns"]>>;
+  reviewPolicies: Map<string, NonNullable<SessionView["reviewPolicy"]>>;
+  pullRequestWatches: Map<string, NonNullable<SessionView["pullRequestWatch"]>>;
 }
+
+/**
+ * Maps a positional tuple returned by `StatementSync.setReturnArrays(true)` (or `json_array(...)`)
+ * into a normal-prototype, monomorphic V8 object. `node:sqlite`'s default object rows use a `null`
+ * prototype, which puts wide 80+ column rows into dictionary mode and slows property reads by >10x.
+ * Keep this property order synchronized with the computed `summary_*` columns in `sessionSummaries`.
+ */
+function summaryRowFromTuple(values: readonly unknown[]): SessionSummaryRow {
+  let i = 0;
+  return {
+    id: values[i++], runner_id: values[i++], workspace_id: values[i++], project_id: values[i++],
+    project_location_id: values[i++], agent_id: values[i++], provider_account_id: values[i++],
+    provider_account_label: values[i++], provider_account_automatically_selected: values[i++],
+    provider_account_selection: values[i++], provider_profile_id: values[i++], provider_home_wait: values[i++],
+    worktree_switch: values[i++], title: values[i++], title_source: values[i++], provider_updated_at: values[i++],
+    background_work_state: values[i++], background_follow_up: values[i++], background_work_tracking: values[i++],
+    history_quarantine: values[i++], worktree_recovery: values[i++], queue_hold: values[i++], capacity_wait: values[i++],
+    status: values[i++], board_column: values[i++], use_worktree: values[i++], worktree_path: values[i++],
+    archived: values[i++], preview: values[i++], pending_approval: values[i++], parent_control: values[i++],
+    parent_control_policy: values[i++], parent_control_policy_revision: values[i++], orchestrator_policy: values[i++],
+    session_role: values[i++], assistant_thread_id: values[i++], driver: values[i++], model: values[i++],
+    resolved_model: values[i++], effort: values[i++], service_tier: values[i++], permission_mode: values[i++],
+    input_tokens: values[i++], output_tokens: values[i++], context_tokens_used: values[i++], context_window: values[i++],
+    cost_usd: values[i++], live_input_tokens: values[i++], live_output_tokens: values[i++], live_cost_usd: values[i++],
+    adopted: values[i++], cost_budget_usd: values[i++], parent_session_id: values[i++], max_child_sessions: values[i++],
+    cost_budget_step_usd: values[i++], cost_checkpoints_usd: values[i++], cost_checkpoint_approved_usd: values[i++],
+    cost_unpriced_ack: values[i++], max_tool_calls: values[i++], max_tool_calls_step: values[i++],
+    workspace_path: values[i++], message_count: values[i++], created_at: values[i++], updated_at: values[i++],
+    last_event_at: values[i++], event_epoch: values[i++], archived_at: values[i++], history_pruned_at: values[i++],
+    history_pruned_retention_days: values[i++], history_pruned_events: values[i++],
+    summary_workspace_name: values[i++], summary_agent_name: values[i++], summary_project_name: values[i++],
+    summary_audience: values[i++], summary_owns: values[i++], summary_children: values[i++],
+    summary_jobs: values[i++], summary_tool_calls: values[i++], summary_conversion: values[i++],
+    summary_worktree: values[i++], summary_attention_revision: values[i++], summary_meaningful_at: values[i++],
+    summary_result_revision: values[i++], summary_result_at: values[i++], summary_handoff_revision: values[i++],
+    summary_ack_revision: values[i++], summary_ack_counter: values[i++],
+  } as unknown as SessionSummaryRow;
+}
+
+const SUMMARY_ROW_FIELDS = Object.keys(summaryRowFromTuple([]));
+const SUMMARY_SESSION_COLUMNS = SUMMARY_ROW_FIELDS.filter((field) => !field.startsWith("summary_"));
+const SUMMARY_SESSION_SELECT = SUMMARY_SESSION_COLUMNS.map((name) => `session.${name}`).join(",");
+const SUMMARY_JSON_ARRAY_SELECT = SUMMARY_ROW_FIELDS.join(",");
 
 interface CampaignRequestSummaryRow {
   type: "generic" | "typed";
@@ -6276,6 +6323,27 @@ export class ControlPlaneDb {
     return s;
   }
 
+  private readonly arrayStmts = new Map<string, ReturnType<DatabaseSync["prepare"]>>();
+  private returnArraysSupported: boolean | undefined;
+
+  private arrayStmt(sql: string): ReturnType<DatabaseSync["prepare"]> {
+    let s = this.arrayStmts.get(sql);
+    if (!s) {
+      s = this.db.prepare(sql);
+      (s as ReturnType<DatabaseSync["prepare"]> & { setReturnArrays?(enabled: boolean): void }).setReturnArrays?.(true);
+      this.arrayStmts.set(sql, s);
+    }
+    return s;
+  }
+
+  private supportsReturnArrays(): boolean {
+    if (this.returnArraysSupported === undefined) {
+      this.returnArraysSupported =
+        typeof (this.stmt("SELECT 1") as ReturnType<DatabaseSync["prepare"]> & { setReturnArrays?: unknown }).setReturnArrays === "function";
+    }
+    return this.returnArraysSupported;
+  }
+
   private campaignWorkLedgerStore: CampaignWorkLedgerStore | null = null;
 
   /** A durable before-dispatch fence. An interrupted creation is never replayed or inferred from
@@ -8496,6 +8564,18 @@ export class ControlPlaneDb {
     );
     backfillLegacyProjects(db, Date.now());
     db.exec("CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_session_id, id)");
+    db.exec(
+      `CREATE INDEX IF NOT EXISTS idx_sessions_live_children
+       ON sessions(parent_session_id)
+       WHERE parent_session_id IS NOT NULL AND archived=0 AND status NOT IN ('completed','failed','stopped')`,
+    );
+    db.exec("CREATE INDEX IF NOT EXISTS idx_sessions_archived_created ON sessions(archived, created_at DESC, id)");
+    db.exec("CREATE INDEX IF NOT EXISTS idx_sessions_pending_approval ON sessions(id) WHERE pending_approval IS NOT NULL");
+    db.exec(
+      `CREATE INDEX IF NOT EXISTS idx_managed_background_jobs_blocked_result
+       ON managed_background_jobs(session_id, parent_turn_id)
+       WHERE source_present=1 AND continuation_required=1 AND terminal_observed_at IS NOT NULL AND continuation_id IS NULL`,
+    );
     db.exec("UPDATE sessions SET cost_budget_step_usd=cost_budget_usd WHERE cost_budget_step_usd IS NULL AND cost_budget_usd IS NOT NULL");
     db.exec("UPDATE sessions SET max_tool_calls_step=max_tool_calls WHERE max_tool_calls_step IS NULL AND max_tool_calls IS NOT NULL");
     // The child-charge triggers and their legacy settlement below read the tool-call counter, so
@@ -14138,36 +14218,70 @@ export class ControlPlaneDb {
   /** A fixed set of SQL reads, with audience filtering before hydration. Large provider and
    * campaign inventories, queue/command bodies and worktrees remain on getSession. */
   listSessionSummaries(principal?: AuthPrincipal, includeArchived = false): SessionView[] {
-    return [...this.sessionSummaries(principal, includeArchived)];
-  }
-
-  /** Dashboard hydration yields between bounded batches, including on an uncached connect. */
-  async listSessionSummariesAsync(principal?: AuthPrincipal): Promise<SessionView[]> {
-    const sessions: SessionView[] = [];
-    for (const session of this.sessionSummaries(principal)) {
-      sessions.push(session);
-      if (sessions.length % 128 === 0) await new Promise<void>((resolve) => setImmediate(resolve));
+    const prepared = this.prepareSessionSummaries(principal, includeArchived);
+    const sessions = new Array<SessionView>(prepared.rows.length);
+    for (let index = 0; index < prepared.rows.length; index++) {
+      sessions[index] = this.hydrateSessionSummaryRow(prepared, prepared.rows[index]!);
     }
     return sessions;
   }
 
-  private *sessionSummaries(principal?: AuthPrincipal, includeArchived = false): Generator<SessionView> {
-    const authorization = principal ? this.sessionAuthorizationSql(principal) : { sql: "1", params: [] };
+  /** Dashboard hydration yields between bounded batches, including on an uncached connect. */
+  async listSessionSummariesAsync(principal?: AuthPrincipal): Promise<SessionView[]> {
+    const prepared = this.prepareSessionSummaries(principal, false);
+    if (prepared.rows.length > 128) await new Promise<void>((resolve) => setImmediate(resolve));
+    const sessions = new Array<SessionView>(prepared.rows.length);
+    for (let index = 0; index < prepared.rows.length; index++) {
+      sessions[index] = this.hydrateSessionSummaryRow(prepared, prepared.rows[index]!);
+      if ((index + 1) % 128 === 0 && index + 1 < prepared.rows.length) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+    }
+    return sessions;
+  }
+
+  private hydrateSessionSummaryRow(
+    prepared: {
+      principal?: AuthPrincipal;
+      stopIntents: Map<string, SessionStopIntentRecord>;
+      context: SessionSummaryContext;
+      humanPermissions: Map<number, SessionView["commandPermissions"]>;
+    },
+    row: SessionSummaryRow,
+  ): SessionView {
+    let view = this.sessionSummaryView(row, prepared.stopIntents.get(row.id), prepared.context);
+    const principal = prepared.principal;
+    if (!principal) return view;
+    let descendant = false;
+    if (principal.kind === "agent" && row.parent_session_id) {
+      let parentId: string | null = row.parent_session_id;
+      const seen = new Set<string>([row.id]);
+      while (parentId && !seen.has(parentId)) {
+        if (parentId === principal.credentialSessionId) { descendant = true; break; }
+        seen.add(parentId);
+        parentId = prepared.context.rows.get(parentId)?.parent_session_id ?? null;
+      }
+    }
+    const permissions = principal.kind === "human" && prepared.humanPermissions.get(row.summary_owns) ||
+      sessionCommandPermissions(principal, view, { ownsSession: row.summary_owns === 1, isDescendant: descendant,
+        archivedWorktreeRecoveryError: principal.kind === "agent" && principal.orchestrator &&
+          row.parent_session_id === principal.credentialSessionId ? this.campaignWorktreeRecoveryError(view.id) : undefined });
+    if (principal.kind === "human") prepared.humanPermissions.set(row.summary_owns, permissions);
+    // This row has not escaped yet; avoid copying its projection just to add requester-owned
+    // verdicts. Only held rows need the advice rewrite.
+    view.commandPermissions = permissions;
+    if (view.holds?.length) view = withHoldAdviceFor(view, {
+      canStopJobs: permissions.stopBackgroundJob.allowed, canRestart: permissions.restart.allowed,
+      canManageWorktrees: permissions.manageWorktrees?.allowed === true,
+    });
+    return view;
+  }
+
+  private prepareSessionSummaries(principal?: AuthPrincipal, includeArchived = false) {
+    const authorization = principal ? this.sessionAuthorizationSql(principal, "session") : { sql: "1", params: [] };
+    const ownershipAuthorization = principal ? this.sessionAuthorizationSql(principal) : { sql: "1", params: [] };
     const userId = principal?.kind === "human" ? principal.userId : null;
-    const columns = `id runner_id workspace_id project_id project_location_id agent_id
-      provider_account_id provider_account_label provider_account_automatically_selected provider_account_selection provider_profile_id
-      provider_home_wait worktree_switch title title_source provider_updated_at background_work_state background_follow_up background_work_tracking
-      history_quarantine worktree_recovery queue_hold capacity_wait status board_column
-      use_worktree worktree_path archived preview pending_approval parent_control
-      parent_control_policy parent_control_policy_revision orchestrator_policy session_role assistant_thread_id
-      driver model resolved_model effort service_tier permission_mode input_tokens output_tokens
-      context_tokens_used context_window cost_usd live_input_tokens live_output_tokens live_cost_usd
-      adopted cost_budget_usd parent_session_id
-      max_child_sessions cost_budget_step_usd cost_checkpoints_usd cost_checkpoint_approved_usd
-      cost_unpriced_ack max_tool_calls max_tool_calls_step workspace_path message_count
-      created_at updated_at last_event_at event_epoch
-      archived_at history_pruned_at history_pruned_retention_days history_pruned_events`.split(/\s+/).filter(Boolean);
-    const rowSql = `SELECT ${columns.map((name) => `session.${name}`).join(",")},
+    const rowSql = `SELECT ${SUMMARY_SESSION_SELECT},
       COALESCE(workspace_override.display_name, workspace.name, extra.name, session.workspace_id) AS summary_workspace_name,
       COALESCE(agent.name, session.agent_id) AS summary_agent_name, project.name AS summary_project_name,
       ownership.owner_kind AS summary_audience,
@@ -14180,7 +14294,9 @@ export class ControlPlaneDb {
       ) THEN 1 ELSE 0 END AS summary_owns,
       COALESCE(children.occupied,0) AS summary_children,
       EXISTS(SELECT 1 FROM managed_background_jobs job WHERE job.session_id=session.id) AS summary_jobs,
-      COALESCE(tool.tool_calls,0)+session.history_pruned_tool_calls AS summary_tool_calls,
+      CASE WHEN session.max_tool_calls IS NOT NULL
+        THEN COALESCE((SELECT tool.tool_calls FROM session_tool_call_counts tool WHERE tool.session_id=session.id),0)+session.history_pruned_tool_calls
+        ELSE 0 END AS summary_tool_calls,
       CASE WHEN conversion.state!='applied' THEN json_object('targetRole', json_extract(conversion.command,'$.targetRole'), 'phase',conversion.state) END AS summary_conversion,
       CASE WHEN session.worktree_path IS NOT NULL THEN (SELECT json_object(
         'id',json_extract(tree.value,'$.id'),'path',json_extract(tree.value,'$.path'),
@@ -14201,7 +14317,6 @@ export class ControlPlaneDb {
       LEFT JOIN projects project ON project.id=session.project_id
       LEFT JOIN session_attention attention ON attention.session_id=session.id
       LEFT JOIN session_result_acknowledgments ack ON ack.session_id=session.id AND ack.user_id=?
-      LEFT JOIN session_tool_call_counts tool ON tool.session_id=session.id
       LEFT JOIN session_role_conversions conversion ON conversion.session_id=session.id
       LEFT JOIN (SELECT parent_session_id, COUNT(*) AS occupied FROM sessions
         WHERE parent_session_id IS NOT NULL AND archived=0
@@ -14211,40 +14326,69 @@ export class ControlPlaneDb {
         GROUP BY parent_session_id) children ON children.parent_session_id=session.id
       WHERE ${authorization.sql} ${includeArchived ? "" : "AND session.archived=0"}
       ORDER BY session.created_at DESC,session.id`;
-    const summaryFields = [...columns, ...`summary_workspace_name summary_agent_name summary_project_name
-      summary_audience summary_owns summary_children summary_jobs summary_tool_calls summary_conversion summary_worktree
-      summary_attention_revision summary_meaningful_at summary_result_revision summary_result_at
-      summary_handoff_revision summary_ack_revision summary_ack_counter`.split(/\s+/).filter(Boolean)];
-    // Transfer one JSON value per row across SQLite's native boundary, rather than dozens of
-    // separately boxed columns. The selected content and SQL authorization are unchanged.
-    const rows = (this.stmt(`SELECT json_object(${summaryFields.map((field) => `'${field}',${field}`).join(",")}) AS row_json
-      FROM (${rowSql})`).all(
-        principal?.organizationId ?? null, principal?.organizationId ?? null, userId, userId, userId,
-        ...authorization.params,
-      ) as Array<{ row_json: string }>).map((row) => JSON.parse(row.row_json) as SessionSummaryRow);
-    const ancestry = this.stmt(`SELECT id,parent_session_id,session_role,permission_mode,orchestrator_policy,parent_control,parent_control_policy,parent_control_policy_revision,driver,runner_id,workspace_id,workspace_path,worktree_path,project_id
-      FROM sessions`).all() as unknown as SessionRow[];
+    const rowParams = [
+      principal?.organizationId ?? null, principal?.organizationId ?? null, userId, userId, userId,
+      ...authorization.params,
+    ];
+    const rows: SessionSummaryRow[] = this.supportsReturnArrays()
+      ? (this.arrayStmt(rowSql).all(...rowParams) as unknown as unknown[][]).map(summaryRowFromTuple)
+      : (this.stmt(`SELECT json_array(${SUMMARY_JSON_ARRAY_SELECT}) AS row_json FROM (${rowSql})`)
+        .all(...rowParams) as Array<{ row_json: string }>).map((row) => summaryRowFromTuple(JSON.parse(row.row_json) as unknown[]));
+    const reviewProjection = this.reviewSessions.summaryProjectionData();
     const context: SessionSummaryContext = {
-      rows: new Map(ancestry.map((row) => [row.id,row])),
+      rows: new Map(rows.map((row) => [row.id, row])),
       runnerProtocols: new Map((this.stmt("SELECT runner_id,protocol_version FROM runners").all() as
         Array<{ runner_id: string; protocol_version: number | null }>).map((row) => [row.runner_id,row.protocol_version])),
-      policyRequestedAt: new Map((this.stmt(`SELECT hook.session_id,hook.request_id,hook.created_at
-        FROM policy_hook_approvals hook JOIN session_ownership ownership ON ownership.session_id=hook.session_id
-        WHERE ${authorization.sql}`).all(...authorization.params) as
-        Array<{ session_id: string; request_id: string; created_at: number }>).map((row) =>
-        [JSON.stringify([row.session_id,row.request_id]),row.created_at])),
+      policyRequestedAt: new Map(),
       costSources: new Map(),
       backgroundDeliveries: new Map(),
       childObservations: new Map(),
       heldResumes: new Map(),
       campaignRequests: new Map(),
       fullControlCampaignStatuses: new Map(),
+      reviewLinks: reviewProjection.links,
+      reviewSummaries: reviewProjection.summaries,
+      reviewPolicies: this.reviewSettings.allSessionPolicies(includeArchived),
+      pullRequestWatches: this.pullRequestWatches.allVisible(),
     };
+    const loadMissingAncestry = (seedIds: Iterable<string>): void => {
+      const missing: string[] = [];
+      for (const id of seedIds) {
+        if (!context.rows.has(id)) missing.push(id);
+      }
+      if (!missing.length) return;
+      const ancestors = this.stmt(`WITH RECURSIVE ancestors(id) AS (
+        SELECT value FROM json_each(?)
+        UNION
+        SELECT s.parent_session_id FROM ancestors a JOIN sessions s ON s.id=a.id WHERE s.parent_session_id IS NOT NULL
+      ) SELECT s.id,s.parent_session_id,s.session_role,s.permission_mode,s.orchestrator_policy,
+        s.parent_control,s.parent_control_policy,s.parent_control_policy_revision,s.driver,
+        s.runner_id,s.workspace_id,s.workspace_path,s.worktree_path,s.project_id
+      FROM ancestors a JOIN sessions s ON s.id=a.id`).all(JSON.stringify(missing)) as unknown as SessionRow[];
+      for (const ancestor of ancestors) context.rows.set(ancestor.id, ancestor);
+    };
+    const missingParents = new Set<string>();
+    const policySessionIds: string[] = [];
+    for (const row of rows) {
+      if (row.parent_session_id && !context.rows.has(row.parent_session_id)) missingParents.add(row.parent_session_id);
+      if (row.pending_approval) {
+        const requests = pendingRequests(parseJson<PendingApproval>(row.pending_approval));
+        if (requests.some(isPolicyApproval)) policySessionIds.push(row.id);
+      }
+    }
+    loadMissingAncestry(missingParents);
+    if (policySessionIds.length) {
+      const hooks = this.stmt(`SELECT hook.session_id,hook.request_id,hook.created_at
+        FROM policy_hook_approvals hook
+        WHERE hook.session_id IN (SELECT value FROM json_each(?))`).all(JSON.stringify(policySessionIds)) as
+        Array<{ session_id: string; request_id: string; created_at: number }>;
+      for (const hook of hooks) context.policyRequestedAt.set(JSON.stringify([hook.session_id, hook.request_id]), hook.created_at);
+    }
     // Resolve the same outermost campaign boundary from the preloaded ancestry, with its existing
     // 64-row/cycle/missing-parent refusal. No per-session ancestry SQL is needed.
     const campaignRoots = new Map<string,string | null>();
     const campaignRoot = (sessionId: string): string | null => {
-      if (this.reviewSessions.isReviewSession(sessionId)) return null;
+      if (context.reviewLinks.has(sessionId)) return null;
       if (campaignRoots.has(sessionId)) return campaignRoots.get(sessionId)!;
       let current=context.rows.get(sessionId);
       let root: SessionRow | undefined;
@@ -14272,14 +14416,21 @@ export class ControlPlaneDb {
       }
     }
     if (context.campaignRequests.size) {
+      const rootIdsJson = JSON.stringify([...context.campaignRequests.keys()]);
       const requests=this.stmt(`SELECT 'generic' AS type,session.id AS session_id,session.runner_id,session.driver,session.workspace_id,
         session.pending_approval,NULL AS controlling_session_id,NULL AS authority,NULL AS occurrence_id
-        FROM sessions session JOIN session_ownership ownership ON ownership.session_id=session.id
+        FROM sessions session CROSS JOIN session_ownership ownership ON ownership.session_id=session.id
         WHERE session.pending_approval IS NOT NULL AND ${authorization.sql}
         UNION ALL SELECT 'typed',decision.session_id,NULL,NULL,NULL,NULL,decision.controlling_session_id,decision.authority,decision.occurrence_id
-        FROM workflow_decisions decision JOIN session_ownership ownership ON ownership.session_id=decision.session_id
-        WHERE decision.status='pending' AND ${authorization.sql}`)
-        .all(...authorization.params,...authorization.params) as unknown as CampaignRequestSummaryRow[];
+        FROM workflow_decisions decision CROSS JOIN session_ownership ownership ON ownership.session_id=decision.session_id
+        WHERE decision.controlling_session_id IN (SELECT value FROM json_each(?))
+          AND decision.status='pending' AND ${ownershipAuthorization.sql}`)
+        .all(...authorization.params,rootIdsJson,...ownershipAuthorization.params) as unknown as CampaignRequestSummaryRow[];
+      const missingRequestIds = new Set<string>();
+      for (const request of requests) {
+        if (request.type === "generic" && !context.rows.has(request.session_id)) missingRequestIds.add(request.session_id);
+      }
+      loadMissingAncestry(missingRequestIds);
       for (const request of requests) {
         if (request.type === "typed") {
           const counts=context.campaignRequests.get(request.controlling_session_id!);
@@ -14327,8 +14478,8 @@ export class ControlPlaneDb {
         FROM session_events event JOIN session_ownership ownership ON ownership.session_id=event.session_id
         JOIN json_each(?) request ON event.session_id=json_extract(request.value,'$.sessionId')
           AND json_extract(event.payload,'$.toolCallId')=json_extract(request.value,'$.toolCallId')
-        WHERE event.kind='tool_call' AND ${authorization.sql}
-      ) WHERE position<=${AGENT_SPAWN_OBSERVATION_CAP}`).all(JSON.stringify(ownedRequests),...authorization.params) as
+        WHERE event.kind='tool_call' AND ${ownershipAuthorization.sql}
+      ) WHERE position<=${AGENT_SPAWN_OBSERVATION_CAP}`).all(JSON.stringify(ownedRequests),...ownershipAuthorization.params) as
         Array<{ session_id: string; tool_id: string; payload: string }>;
       for (const observation of observations) {
         const key=JSON.stringify([observation.session_id,observation.tool_id]);
@@ -14356,8 +14507,8 @@ export class ControlPlaneDb {
           THEN 'dashboard_observation_pending' END AS watchdog_state,
         NULL AS blocked_result_revision,NULL AS blocked_result_acknowledged_at
       FROM managed_background_deliveries delivery
-      JOIN sessions session ON session.id=delivery.session_id
-      JOIN session_ownership ownership ON ownership.session_id=session.id
+      CROSS JOIN sessions session ON session.id=delivery.session_id
+      CROSS JOIN session_ownership ownership ON ownership.session_id=session.id
       LEFT JOIN managed_background_jobs job ON job.session_id=delivery.session_id AND job.continuation_id=delivery.continuation_id
       WHERE ${authorization.sql} AND session.status!='stopped'
       GROUP BY delivery.session_id,delivery.continuation_id HAVING watchdog_state IS NOT NULL
@@ -14369,8 +14520,9 @@ export class ControlPlaneDb {
         MIN(job.terminal_observed_at) AS held_since,NULL AS watchdog_state,
         json_group_array(json_array(job.job_id,job.registered_at) ORDER BY job.job_id) AS blocked_result_revision,
         CASE WHEN COUNT(*)=COUNT(ack.acknowledged_at) THEN MIN(ack.acknowledged_at) END AS blocked_result_acknowledged_at
-      FROM managed_background_jobs job JOIN sessions session ON session.id=job.session_id
-      JOIN session_ownership ownership ON ownership.session_id=session.id
+      FROM managed_background_jobs job
+      CROSS JOIN sessions session ON session.id=job.session_id
+      CROSS JOIN session_ownership ownership ON ownership.session_id=session.id
       LEFT JOIN managed_background_blocked_acknowledgements ack
         ON ack.session_id=job.session_id AND ack.parent_turn_id=job.parent_turn_id
           AND ack.result_identity=json_array(job.job_id,job.registered_at)
@@ -14413,10 +14565,13 @@ export class ControlPlaneDb {
     const usage = this.stmt(`SELECT usage.session_id,
       SUM(provider_reported_records) AS provider_reported_records,
       SUM(model_priced_records) AS model_priced_records, SUM(unpriced_records) AS unpriced_records,
-      SUM(CASE WHEN driver IN ('codex','codex-app-server') THEN input_tokens+cache_creation_tokens+output_tokens
-        ELSE input_tokens+cached_input_tokens+cache_creation_tokens+output_tokens END) AS processed_tokens
-      FROM usage_session_models usage JOIN session_ownership ownership ON ownership.session_id=usage.session_id
-      WHERE ${authorization.sql} GROUP BY usage.session_id`).all(...authorization.params) as
+      SUM(CASE WHEN usage.driver IN ('codex','codex-app-server') THEN usage.input_tokens+usage.cache_creation_tokens+usage.output_tokens
+        ELSE usage.input_tokens+usage.cached_input_tokens+usage.cache_creation_tokens+usage.output_tokens END) AS processed_tokens
+      FROM usage_session_models usage
+      CROSS JOIN sessions session ON session.id=usage.session_id
+      CROSS JOIN session_ownership ownership ON ownership.session_id=usage.session_id
+      WHERE ${authorization.sql} ${includeArchived ? "" : "AND session.archived=0"}
+      GROUP BY usage.session_id`).all(...authorization.params) as
       Array<{ session_id: string; provider_reported_records: number; model_priced_records: number;
         unpriced_records: number; processed_tokens: number }>;
     const usageBySession = new Map(usage.map((entry) => [entry.session_id,entry]));
@@ -14432,39 +14587,26 @@ export class ControlPlaneDb {
     // Human verdicts depend only on this principal's role and exact ownership. Share the two
     // possible immutable verdict objects rather than repeating every route gate for every row.
     const humanPermissions = new Map<number,SessionView["commandPermissions"]>();
-    for (const row of rows) {
-      let view = this.sessionSummaryView(row, stopIntents.get(row.id), context);
-      if (!principal) { yield view; continue; }
-      let descendant = false;
-      if (principal.kind === "agent" && row.parent_session_id) {
-        let parentId: string | null = row.parent_session_id;
-        const seen = new Set<string>([row.id]);
-        while (parentId && !seen.has(parentId)) {
-          if (parentId === principal.credentialSessionId) { descendant = true; break; }
-          seen.add(parentId);
-          parentId = context.rows.get(parentId)?.parent_session_id ?? null;
-        }
-      }
-      const permissions = principal.kind === "human" && humanPermissions.get(row.summary_owns) ||
-        sessionCommandPermissions(principal, view, { ownsSession: row.summary_owns === 1, isDescendant: descendant,
-          archivedWorktreeRecoveryError: principal.kind === "agent" && principal.orchestrator &&
-            row.parent_session_id === principal.credentialSessionId ? this.campaignWorktreeRecoveryError(view.id) : undefined });
-      if (principal.kind === "human") humanPermissions.set(row.summary_owns, permissions);
-      // This row has not escaped the generator yet; avoid copying its projection just to add
-      // requester-owned verdicts. Only held rows need the advice rewrite.
-      view.commandPermissions = permissions;
-      if (view.holds?.length) view = withHoldAdviceFor(view, {
-        canStopJobs: permissions.stopBackgroundJob.allowed, canRestart: permissions.restart.allowed,
-        canManageWorktrees: permissions.manageWorktrees?.allowed === true,
-      });
-      yield view;
-    }
+    return { principal, rows, stopIntents, context, humanPermissions };
   }
 
-  private sessionAuthorizationSql(principal: AuthPrincipal): { sql: string; params: string[] } {
+  private sessionAuthorizationSql(principal: AuthPrincipal, sessionAlias?: string): { sql: string; params: string[] } {
     const scope = this.sessionScopeAuthorizationSql(principal);
     // An Assistant thread's session acts with its owner's Assistant authority, so only that owner
     // reaches it: never an organization owner or admin, a team member or an agent (#4663).
+    if (sessionAlias) {
+      if (principal.kind === "human") {
+        return {
+          sql: `(${scope.sql}) AND (${sessionAlias}.assistant_thread_id IS NULL OR EXISTS (SELECT 1 FROM assistant_threads thread
+            WHERE thread.id=${sessionAlias}.assistant_thread_id AND thread.owner_user_id=? AND thread.organization_id=?))`,
+          params: [...scope.params, principal.userId, principal.organizationId],
+        };
+      }
+      return {
+        sql: `(${scope.sql}) AND (${sessionAlias}.assistant_thread_id IS NULL)`,
+        params: scope.params,
+      };
+    }
     const assistant = principal.kind === "human"
       ? { sql: `EXISTS (SELECT 1 FROM sessions owned_session JOIN assistant_threads thread ON thread.id=owned_session.assistant_thread_id
           WHERE owned_session.id=ownership.session_id AND thread.owner_user_id=? AND thread.organization_id=?)`,
@@ -31134,7 +31276,7 @@ export class ControlPlaneDb {
 
   /** The outermost durable Orchestrator owns descendant results, including nested helpers. */
   sessionResultOrchestrator(sessionId: string, summary?: SessionSummaryContext): string | null {
-    if (this.reviewSessions.isReviewSession(sessionId)) return null;
+    if (summary ? summary.reviewLinks.has(sessionId) : this.reviewSessions.isReviewSession(sessionId)) return null;
     const seen = new Set<string>([sessionId]);
     let parentId = (summary ? summary.rows.get(sessionId) : this.stmt("SELECT parent_session_id FROM sessions WHERE id=?").get(sessionId) as
       { parent_session_id: string | null } | undefined)?.parent_session_id;
@@ -31325,73 +31467,165 @@ export class ControlPlaneDb {
     }));
     const deliveries = context.backgroundDeliveries.get(row.id);
     const view: SessionView = {
-      projection: "summary", id: row.id, runnerId: row.runner_id,
-      workspaceId: row.workspace_id, workspaceName: row.summary_workspace_name,
-      projectId: row.project_id, projectName: row.summary_project_name, projectLocationId: row.project_location_id,
-      audience: row.summary_audience, agentId: row.agent_id, agentName: row.summary_agent_name,
-      providerAccountId: row.provider_account_id ?? undefined, providerAccountLabel: row.provider_account_label ?? undefined,
-      providerAccountAutomaticallySelected: row.provider_account_automatically_selected === 1 || undefined,
-      ...(row.provider_profile_id ? { providerProfileId: row.provider_profile_id } : {}),
-      ...providerHomeWaitField(status, row.provider_home_wait),
-      ...worktreeSwitchField(status, row.worktree_switch),
-      title: row.title, titleSource: (row.title_source as SessionTitleSource | null) ?? "generated",
-      providerUpdatedAt: row.provider_updated_at ?? undefined,
-      backgroundWorkState: row.background_work_state ? parseBackgroundWorkState(row.background_work_state) : undefined,
-      backgroundFollowUp: normalizeBackgroundFollowUp(parseJson(row.background_follow_up)),
-      backgroundWorkTracking: row.background_work_tracking ? parseBackgroundWorkTracking(row.background_work_tracking) : undefined,
-      historyQuarantine: row.history_quarantine ? parseHistoryQuarantine(row.history_quarantine) : undefined,
-      worktreeRecovery, queueHold,
-      holds: worktreeRecovery || queueHold ? sessionHolds({ worktreeRecovery, queueHold },context.heldResumes.get(row.id)) : undefined,
-      backgroundDeliveries: deliveries?.length ? deliveries : undefined,
+      projection: "summary",
+      id: row.id,
+      runnerId: row.runner_id,
+      workspaceId: row.workspace_id,
+      workspaceName: row.summary_workspace_name,
+      projectId: row.project_id,
+      projectName: row.summary_project_name,
+      projectLocationId: row.project_location_id,
+      audience: row.summary_audience,
+      agentId: row.agent_id,
+      agentName: row.summary_agent_name,
+      title: row.title,
+      titleSource: (row.title_source as SessionTitleSource | null) ?? "generated",
       backgroundJobsAvailable: row.summary_jobs === 1,
-      status, column: (row.board_column as BoardColumn | null) ?? columnForStatus(status),
-      capacityWait: status === "queued" ? parseJson<SessionView["capacityWait"]>(row.capacity_wait) ?? undefined : undefined,
+      status,
+      column: (row.board_column as BoardColumn | null) ?? columnForStatus(status),
       parentSessionId: row.parent_session_id ?? null,
-      roleConversion: row.summary_conversion ? JSON.parse(row.summary_conversion) as SessionView["roleConversion"] : undefined,
-      maxChildSessions: row.max_child_sessions ?? undefined,
-      liveChildCapacity: { limit: row.max_child_sessions ?? DEFAULT_LIVE_CHILD_LIMIT, occupied: row.summary_children,
-        remaining: Math.max(0, (row.max_child_sessions ?? DEFAULT_LIVE_CHILD_LIMIT)-row.summary_children) },
+      liveChildCapacity: {
+        limit: row.max_child_sessions ?? DEFAULT_LIVE_CHILD_LIMIT,
+        occupied: row.summary_children,
+        remaining: Math.max(0, (row.max_child_sessions ?? DEFAULT_LIVE_CHILD_LIMIT) - row.summary_children),
+      },
       parentControl: row.parent_control === "questions" || row.parent_control === "questions_and_approvals" ? row.parent_control : "off",
       role: row.assistant_thread_id ? "assistant" : sessionRole({ role: row.session_role as SessionRole | null, permissionMode: row.permission_mode }),
-      ...this.reviewSessionProjection(row.id),
-      orchestratorPolicy: row.orchestrator_policy ? orchestratorCampaignPolicyFromJson(row.orchestrator_policy) ?? undefined : undefined,
-      campaignRequests: context.campaignRequests.get(row.id),
-      fullControlCampaignStatus: context.fullControlCampaignStatuses.get(row.id),
-      useWorktree: row.use_worktree === 1, worktreePath: row.worktree_path,
-      worktrees: row.summary_worktree ? [JSON.parse(row.summary_worktree) as SessionWorktreeView] : undefined,
-      archived: row.archived === 1, ...sessionHistoryRetentionView(row),
-      archiveStatus: stopIntent?.archiveAfterStop ? stopIntent.operation.status : undefined,
-      archiveOperation: stopIntent?.archiveAfterStop ? stopIntent.operation : undefined, stopOperation: stopIntent?.operation,
-      createdAt: row.created_at, updatedAt: row.updated_at, lastEventAt: row.last_event_at,
-      messageCount: row.message_count ?? 0, eventEpoch: row.event_epoch ?? 0, preview: row.preview,
+      useWorktree: row.use_worktree === 1,
+      worktreePath: row.worktree_path,
+      archived: row.archived === 1,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      lastEventAt: row.last_event_at,
+      messageCount: row.message_count ?? 0,
+      eventEpoch: row.event_epoch ?? 0,
+      preview: row.preview,
       pendingApproval: compactRequests[0] ? { ...compactRequests[0],
         ...(compactRequests.length > 1 ? { additionalRequests: compactRequests.slice(1) } : {}) } : null,
-      pendingRequestOwners: owners, attentionOwners: attentionOwners.length ? attentionOwners : undefined,
       attention: {
-        version: 1, revision: row.summary_attention_revision ?? 0,
-        humanActions: requests.filter((request) => owners?.requests?.find((owner) => owner.requestId === request.requestId)?.owner !== "orchestrator")
-          .map((request) => ({ requestId: request.requestId, rank: attentionRequestRank(request),
-            requestedAt: request.requestedAt ?? request.workflowDecision?.createdAt ??
-              (isPolicyApproval(request) ? context.policyRequestedAt.get(JSON.stringify([row.id, request.requestId])) : undefined) ?? row.created_at })),
+        version: 1,
+        revision: row.summary_attention_revision ?? 0,
+        humanActions: requests.length
+          ? requests.filter((request) => owners?.requests?.find((owner) => owner.requestId === request.requestId)?.owner !== "orchestrator")
+            .map((request) => ({ requestId: request.requestId, rank: attentionRequestRank(request),
+              requestedAt: request.requestedAt ?? request.workflowDecision?.createdAt ??
+                (isPolicyApproval(request) ? context.policyRequestedAt.get(JSON.stringify([row.id, request.requestId])) : undefined) ?? row.created_at }))
+          : [],
         meaningfulAt: row.summary_meaningful_at ?? row.created_at,
-        acknowledgedRevision: row.summary_ack_revision ?? null, acknowledgmentRevision: row.summary_ack_counter ?? 0,
+        acknowledgedRevision: row.summary_ack_revision ?? null,
+        acknowledgmentRevision: row.summary_ack_counter ?? 0,
         result: row.summary_result_revision ? { revision: row.summary_result_revision, at: row.summary_result_at!,
           owner: controller && row.summary_handoff_revision !== row.summary_result_revision ? "orchestrator" : "human" } : null,
       },
-      driver: (row.driver as AgentDriverKind) ?? "acp", model: row.model, resolvedModel: row.resolved_model ?? undefined,
-      effort: row.effort, serviceTier: row.service_tier ?? undefined, permissionMode: row.permission_mode,
-      tokensIn: row.input_tokens ?? 0, tokensOut: row.output_tokens ?? 0,
-      contextTokensUsed: row.context_tokens_used ?? undefined, contextWindow: row.context_window ?? undefined,
-      costUsd: row.cost_usd ?? 0, costSource: context.costSources.get(row.id), ...ControlPlaneDb.liveUsageView(row),
+      driver: (row.driver as AgentDriverKind) ?? "acp",
+      model: row.model,
+      effort: row.effort,
+      permissionMode: row.permission_mode,
+      tokensIn: row.input_tokens ?? 0,
+      tokensOut: row.output_tokens ?? 0,
+      costUsd: row.cost_usd ?? 0,
       adopted: row.adopted === 1,
-      importLocationReady: row.adopted === 1 ? Boolean(row.workspace_path?.trim()) : undefined,
-      costBudgetUsd: row.cost_budget_usd ?? undefined, costBudgetStepUsd: row.cost_budget_step_usd ?? row.cost_budget_usd ?? undefined,
-      costCheckpointsUsd: row.cost_checkpoints_usd ? ControlPlaneDb.parseCheckpoints(row.cost_checkpoints_usd) : undefined,
-      costCheckpointApprovedUsd: row.cost_checkpoint_approved_usd ?? undefined,
-      costUnpricedAcknowledged: row.cost_unpriced_ack === 1 || undefined,
-      maxToolCalls: row.max_tool_calls ?? undefined, maxToolCallsStep: row.max_tool_calls_step ?? row.max_tool_calls ?? undefined,
-      toolCallCount: row.max_tool_calls != null ? row.summary_tool_calls : undefined,
     };
+    if (row.provider_account_id != null) view.providerAccountId = row.provider_account_id;
+    if (row.provider_account_label != null) view.providerAccountLabel = row.provider_account_label;
+    if (row.provider_account_automatically_selected === 1) view.providerAccountAutomaticallySelected = true;
+    if (row.provider_profile_id) view.providerProfileId = row.provider_profile_id;
+    if (row.provider_home_wait && status === "starting") {
+      const wait = providerHomeWaitField(status, row.provider_home_wait).providerHomeWait;
+      if (wait) view.providerHomeWait = wait;
+    }
+    if (row.worktree_switch && !isTerminal(status)) {
+      const ws = worktreeSwitchField(status, row.worktree_switch).worktreeSwitch;
+      if (ws) view.worktreeSwitch = ws;
+    }
+    if (row.provider_updated_at != null) view.providerUpdatedAt = row.provider_updated_at;
+    if (row.background_work_state) {
+      const bws = parseBackgroundWorkState(row.background_work_state);
+      if (bws !== undefined) view.backgroundWorkState = bws;
+    }
+    if (row.background_follow_up) {
+      const bfu = normalizeBackgroundFollowUp(parseJson(row.background_follow_up));
+      if (bfu !== undefined) view.backgroundFollowUp = bfu;
+    }
+    if (row.background_work_tracking) {
+      const bwt = parseBackgroundWorkTracking(row.background_work_tracking);
+      if (bwt !== undefined) view.backgroundWorkTracking = bwt;
+    }
+    if (row.history_quarantine) {
+      const hq = parseHistoryQuarantine(row.history_quarantine);
+      if (hq !== undefined) view.historyQuarantine = hq;
+    }
+    if (worktreeRecovery) view.worktreeRecovery = worktreeRecovery;
+    if (queueHold) view.queueHold = queueHold;
+    if (worktreeRecovery || queueHold) view.holds = sessionHolds({ worktreeRecovery, queueHold }, context.heldResumes.get(row.id));
+    if (deliveries?.length) view.backgroundDeliveries = deliveries;
+    if (status === "queued" && row.capacity_wait) {
+      const cw = parseJson<SessionView["capacityWait"]>(row.capacity_wait);
+      if (cw) view.capacityWait = cw;
+    }
+    if (row.summary_conversion) view.roleConversion = JSON.parse(row.summary_conversion) as SessionView["roleConversion"];
+    if (row.max_child_sessions != null) view.maxChildSessions = row.max_child_sessions;
+    const review = context.reviewLinks.get(row.id);
+    if (review) {
+      view.kind = "review";
+      view.review = review;
+    } else {
+      const reviewRuns = context.reviewSummaries.get(row.id);
+      if (reviewRuns) view.reviewRuns = reviewRuns;
+      const reviewPolicy = context.reviewPolicies.get(row.id);
+      if (reviewPolicy) view.reviewPolicy = reviewPolicy;
+      const pullRequestWatch = context.pullRequestWatches.get(row.id);
+      if (pullRequestWatch) view.pullRequestWatch = pullRequestWatch;
+      const waits = this.sessionWaits.views(row.id);
+      if (waits) view.waits = waits;
+    }
+    if (row.orchestrator_policy) {
+      const policy = orchestratorCampaignPolicyFromJson(row.orchestrator_policy);
+      if (policy) view.orchestratorPolicy = policy;
+    }
+    const campaignReq = context.campaignRequests.get(row.id);
+    if (campaignReq) view.campaignRequests = campaignReq;
+    const fcStatus = context.fullControlCampaignStatuses.get(row.id);
+    if (fcStatus) view.fullControlCampaignStatus = fcStatus;
+    if (row.summary_worktree) view.worktrees = [JSON.parse(row.summary_worktree) as SessionWorktreeView];
+    if (row.archived === 1 && row.archived_at != null) view.archivedAt = row.archived_at;
+    if (row.history_pruned_at != null) {
+      view.historyPruned = {
+        prunedAt: row.history_pruned_at,
+        eventCount: row.history_pruned_events ?? 0,
+        retentionDays: row.history_pruned_retention_days ?? 0,
+      };
+    }
+    if (stopIntent) {
+      if (stopIntent.archiveAfterStop) {
+        view.archiveStatus = stopIntent.operation.status;
+        view.archiveOperation = stopIntent.operation;
+      }
+      view.stopOperation = stopIntent.operation;
+    }
+    if (owners) view.pendingRequestOwners = owners;
+    if (attentionOwners.length) view.attentionOwners = attentionOwners;
+    if (row.resolved_model != null) view.resolvedModel = row.resolved_model;
+    if (row.service_tier != null) view.serviceTier = row.service_tier;
+    if (row.context_tokens_used != null) view.contextTokensUsed = row.context_tokens_used;
+    if (row.context_window != null) view.contextWindow = row.context_window;
+    const costSource = context.costSources.get(row.id);
+    if (costSource !== undefined) view.costSource = costSource;
+    const liveIn = row.live_input_tokens ?? 0, liveOut = row.live_output_tokens ?? 0, liveCost = row.live_cost_usd ?? 0;
+    if (liveIn || liveOut || liveCost) view.liveUsage = { tokensIn: liveIn, tokensOut: liveOut, costUsd: liveCost };
+    if (row.adopted === 1) view.importLocationReady = Boolean(row.workspace_path?.trim());
+    if (row.cost_budget_usd != null) view.costBudgetUsd = row.cost_budget_usd;
+    const budgetStep = row.cost_budget_step_usd ?? row.cost_budget_usd;
+    if (budgetStep != null) view.costBudgetStepUsd = budgetStep;
+    if (row.cost_checkpoints_usd) view.costCheckpointsUsd = ControlPlaneDb.parseCheckpoints(row.cost_checkpoints_usd);
+    if (row.cost_checkpoint_approved_usd != null) view.costCheckpointApprovedUsd = row.cost_checkpoint_approved_usd;
+    if (row.cost_unpriced_ack === 1) view.costUnpricedAcknowledged = true;
+    if (row.max_tool_calls != null) {
+      view.maxToolCalls = row.max_tool_calls;
+      view.toolCallCount = row.summary_tool_calls;
+    }
+    const toolStep = row.max_tool_calls_step ?? row.max_tool_calls;
+    if (toolStep != null) view.maxToolCallsStep = toolStep;
     if (!controller) {
       const actions = view.attention!.humanActions;
       if (view.historyQuarantine) actions.push({ requestId: "history-recovery", rank: 0, requestedAt: view.historyQuarantine.detectedAt });
@@ -31763,7 +31997,7 @@ export class ControlPlaneDb {
     request: PendingApproval,
     summary?: SessionSummaryContext,
   ): CampaignAuthorityEvaluation | undefined {
-    if (this.reviewSessions.isReviewSession(row.id)) return undefined;
+    if (summary ? summary.reviewLinks.has(row.id) : this.reviewSessions.isReviewSession(row.id)) return undefined;
     if (!row.parent_session_id && orchestratorCampaignPolicyFromJson(row.orchestrator_policy)?.control?.mode === "full_control") {
       if (request.kind === "workflow_decision") return request.workflowDecision?.authorityEvaluation ?? {
         owner: request.workflowDecision?.authority ?? "human", basis: "custom_policy", reason: "custom_owner",
