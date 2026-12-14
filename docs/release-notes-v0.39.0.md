@@ -82,7 +82,7 @@ Headless installations can run `wollipog update --release v0.39.0`. Plain `wolli
 
 Upgrade the control plane and its dashboard first, then update standalone and remote runners. The protocol in this release is v427, the same as v0.39.0-rc.3. Some features need both peers, or every participating runner, to be updated:
 
-- Full Control Antigravity workers need the control plane and the worker's runner at protocol v424 or later for admission. The confined command, offline install and Agent Control fixes need runners at v427, from v0.39.0-rc.3 or later. `install_campaign_packages` needs a worktree that such a runner set up; a worktree set up by an earlier runner is refused with `worktree_package_store` or `worktree_package_cache` and needs to be set up again.
+- Full Control Antigravity workers need the control plane and the worker's runner at protocol v424 or later for admission. The confined command, offline install and Agent Control fixes need runners at v427, from v0.39.0-rc.3 or later. `install_campaign_packages` needs a worktree that such a runner set up; a worktree set up by an earlier runner is refused with `worktree_package_store` or `worktree_package_cache`, and the worker needs a new managed worktree set up by the updated runner.
 - Carrying an issue over from an earlier automation occurrence needs the control plane and every runner in the new campaign's scope at v427.
 - The Codex recovery-baseline review needs the control plane and the session's runner at v425 or later. GitLab closure's merge request check needs the runner at v426 or later. Detailed managed-review snapshot diagnostics need updated runners.
 - On older runners, such as v0.38.0, subscription auto-refresh uses targeted refreshes for the sources they support and skips the rest.
