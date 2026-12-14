@@ -173,6 +173,18 @@ export class PullRequestWatches {
     return row ? PullRequestWatches.view(row) : undefined;
   }
 
+  /** Bulk preload of each session's visible watch for session summaries. */
+  allVisible(): Map<string, PullRequestWatchView> {
+    const watches = new Map<string, PullRequestWatchView>();
+    if (this.noneVisible()) return watches;
+    const rows = this.stmt(`SELECT * FROM (
+      SELECT *, ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY created_at DESC, rowid DESC) AS rn
+      FROM pull_request_watches WHERE ${VISIBLE}
+    ) WHERE rn=1`).all() as unknown as Row[];
+    for (const row of rows) watches.set(row.session_id, PullRequestWatches.view(row));
+    return watches;
+  }
+
   /** Watches count as live work even when a later prompt let the session report to its parent. */
   hasLiveWatch(sessionId: string): boolean {
     if (this.noneVisible()) return false;
