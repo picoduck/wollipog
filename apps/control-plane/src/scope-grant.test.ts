@@ -7,19 +7,19 @@ import { test } from "node:test";
 import type { CampaignAuthorityBoundary } from "@wollipog/protocol";
 import { DECISION_KINDS, decisionOutputSchema, renderDecisionInput, validateDecisionOutput } from "./decision-kinds.js";
 import {
-  boundaryRepositories, exactNamedRepositoryLimit, grantOperations, grantReviewMaxIssues, grantSelection, hasPossibleCountOutsideIssueReferences, messageNamesRepository, onlyOtherRepositories, repositoryNameInMessage, resolveGrantRepository, resolveRepositoryName,
-  writtenAsCount, writtenAsDigits, writtenAsRange, writtenForRepository, writtenRangeMembersForRepository,
+  boundaryRepositories, exactNamedRepositoryLimit, grantOperations, grantReviewMaxIssues, grantSelection, hasPossibleCountOutsideIssueReferences, messageNamesRepository, onlyOtherRepositories, repositoryNameInMessage, resolveRepositoryName,
+  writtenAsCount, writtenAsDigits, writtenForRepository, writtenRangeMembersForRepository,
 } from "./scope-grant.js";
 import { issueReferencesAcrossRepositories } from "./campaign-launch-admission.js";
 
 test("literal range spelling is bounded and keeps the first endpoint's repository", () => {
-  for (const text of ["#10–#14", "#10—#14", "#10-#14", "issues 10 through 14", "#10..#14", "#10 to #14"]) {
+  for (const text of ["#10–#14", "#10—#14", "#10-#14", "issues 10 through 14", "#10..#14", "#10 to #14", "Fix #10 to issue #14"]) {
     assert.deepEqual([...writtenRangeMembersForRepository(text, "owner/repo", "owner/repo")], [10, 11, 12, 13, 14], text);
   }
   const foreign = "other/repo#10–#14";
   assert.deepEqual([...writtenRangeMembersForRepository(foreign, "owner/repo", "owner/repo")], []);
   assert.deepEqual([...writtenRangeMembersForRepository(foreign, "other/repo", "owner/repo")], [10, 11, 12, 13, 14]);
-  for (const text of ["#10 and #14", "#10 through", "through #14", "#14–#10", "#0–#5", "#1–#101", "10–14", "#10–other/repo#14"]) {
+  for (const text of ["#10 and #14", "See #10, then fix everything up to #14", "#10 through", "through #14", "#14–#10", "#0–#5", "#1–#101", "10–14", "#10–other/repo#14"]) {
     assert.deepEqual([...writtenRangeMembersForRepository(text, "owner/repo", "owner/repo")], [], text);
   }
   assert.equal(writtenRangeMembersForRepository("#1–#100", "owner/repo", "owner/repo").size, 100);
@@ -50,14 +50,8 @@ const boundary = (maxIssues: number, acceptedFollowUps?: number): CampaignAuthor
     ...(acceptedFollowUps === undefined ? {} : { acceptedFollowUps }) },
 });
 
-test("the repository floor resolves against every repository in the campaign's boundary", () => {
+test("the repository boundary normalizes the launch repository", () => {
   assert.deepEqual(boundaryRepositories(BOUNDARY), ["owner/repo"]);
-  assert.equal(resolveGrantRepository("", ["owner/repo"]), "owner/repo", "an unqualified reference is the only boundary repository");
-  assert.equal(resolveGrantRepository("OWNER/repo", ["owner/repo"]), "owner/repo");
-  assert.equal(resolveGrantRepository("other/repo", ["owner/repo"]), null);
-  // With several boundary repositories (#4118), an unqualified name is ambiguous and grants nothing.
-  assert.equal(resolveGrantRepository("", ["owner/repo", "owner/web"]), null);
-  assert.equal(resolveGrantRepository("owner/web", ["owner/repo", "owner/web"]), "owner/web");
 });
 
 test("a repository name means one boundary repository, or nothing (#4118)", () => {
@@ -65,6 +59,9 @@ test("a repository name means one boundary repository, or nothing (#4118)", () =
     { repository: "other/tools", locationNames: ["Shared"] }, { repository: "fork/tools" }];
   for (const name of ["owner/api", "OWNER/API", "api", "the api repo", "The API repository", "Backend", "the backend repo"]) assert.equal(resolveRepositoryName(name, entries), "owner/api", name);
   assert.equal(resolveRepositoryName("web client", entries), "owner/app");
+  assert.equal(resolveRepositoryName("other/tools", entries), "other/tools");
+  assert.equal(resolveRepositoryName("fork/tools", entries), "fork/tools", "the owner disambiguates identical short names");
+  assert.equal(resolveRepositoryName("", [{ repository: "owner/repo" }]), null, "an empty repository name grants nothing");
   // Several matches, by short name or Location name, or none: nothing.
   for (const name of ["tools", "the tools repo", "shared", "billing", "repo", "the", " "]) assert.equal(resolveRepositoryName(name, entries), null, name);
   assert.equal(repositoryNameInMessage("Fix bugs in  The API\nrepo please.", "the api repo"), true);
@@ -121,11 +118,7 @@ test("a number counts only where the message writes it as a whole digit string",
   assert.equal(onlyOtherRepositories("Fix https://github.com/other/repo/pull/7", 7, ["owner/repo"]), true);
 });
 
-test("range and count spelling floors keep separate numbers separate", () => {
-  for (const text of ["Fix #10–#14", "Fix #10-#14", "Fix #10..#14", "Fix issues 10 through 14", "Fix #10 to issue #14", "Fix 10-14"])
-    assert.equal(writtenAsRange(text, 10, 14), true, text);
-  assert.equal(writtenAsRange("Fix #10 and #14", 10, 14), false);
-  assert.equal(writtenAsRange("See #10, then fix everything up to #14", 10, 14), false);
+test("count spelling requires a written count", () => {
   assert.equal(writtenAsCount("Find the five highest-priority issues", 5), true);
   assert.equal(writtenAsCount("Find the 5 highest-priority issues", 5), true);
   assert.equal(writtenAsCount("Find the highest-priority issues", 50), false);
