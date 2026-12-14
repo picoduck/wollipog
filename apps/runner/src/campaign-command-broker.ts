@@ -196,10 +196,12 @@ function prepareCampaignNamespace(
   const packedRefs = join(common, "packed-refs");
   if (lstatSync(packedRefs, { throwIfNoEntry: false })) args.push("--ro-bind", source(packedRefs, false), packedRefs);
   // The approved setup install left its lockfile verification record here. Mount it read-only in
-  // every namespace, after the writable worktree, so confined scripts cannot forge a passing check.
-  // Like the store beside it, the record carries no authority beyond the worktree: the offline
-  // install can only link packages that are already in the worktree-local store, and the provider
-  // that could edit the record outside this namespace can already write node_modules directly.
+  // every namespace, after the writable worktree, so pnpm and confined work in node_modules keep it
+  // intact. This is not an authentication boundary: like the store beside it, the record lives in
+  // the writable worktree, and a command or the provider could move its parent and plant another.
+  // That grants nothing new. The install is offline and links only packages already in that store,
+  // and whatever can replace the record can already write node_modules directly. Release age is
+  // enforced by the approved networked setup install, the only install that fetches packages.
   const cache = campaignPackageCache(root);
   if (lstatSync(cache, { throwIfNoEntry: false })) args.push("--ro-bind", source(cache, true), cache);
   args.push("--setenv", "HOME", "/command-home", "--setenv", "TMPDIR", "/tmp",
