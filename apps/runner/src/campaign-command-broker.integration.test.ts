@@ -1,18 +1,27 @@
 import assert from "node:assert/strict";
-import { cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+  cpSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync,
+} from "node:fs";
+import { createServer as createHttpServer } from "node:http";
 import { createRequire } from "node:module";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
+import { promisify } from "node:util";
 import { spawnSync } from "@wollipog/test-support/bounded-child-process";
-import { campaignBrokerNodeSupported, campaignPackageStore, prepareCampaignCommand, runCampaignCommand } from "./campaign-command-broker.js";
+import {
+  campaignBrokerNodeSupported, campaignPackageCache, campaignPackageStore, prepareCampaignCommand, runCampaignCommand,
+} from "./campaign-command-broker.js";
 import { executeCampaignForgeGit, runCampaignForge } from "./campaign-forge-broker.js";
 import type { GhRunner } from "./campaign-forge-status.js";
 import { setCampaignCredentialRoots } from "./campaign-operation-evidence.js";
 import { resolveExecutionIsolation } from "./execution-isolation.js";
 import { managedWorktreeGitWritableRoots, managedWorktreeReadOnlyPaths } from "./managed-worktree-sandbox.js";
 
+const execFileAsync = promisify(execFile);
 const bwrap = "/usr/bin/bwrap";
 const namespaceUsable = process.platform === "linux" && spawnSync(bwrap, [
   "--ro-bind", "/", "/", "--unshare-pid", "--", "/bin/true",
@@ -245,7 +254,7 @@ test("the local broker runs project code and Git without ambient credentials or 
     assert.equal(git("--git-dir=" + remote, "rev-parse", "refs/heads/worker").trim(), expectedPush);
   });
 
-  await t.test("offline package install uses the worktree store, suppresses scripts and preserves the lockfile", async () => {
+  await t.test("offline package install reuses the approved setup's store and lockfile verification", async (packages) => {
     const install = { operation: "install_packages" as const };
     const missing = await runCampaignCommand(install, isolation);
     assert.equal(missing.outcome, "refused");
@@ -256,46 +265,146 @@ test("the local broker runs project code and Git without ambient credentials or 
     writeFileSync(join(fixturePackage, "package.json"), JSON.stringify({ name: "broker-fixture", version: "1.0.0" }));
     const pack = spawnSync("tar", ["-czf", join(worktreePath, "fixture.tgz"), "-C", root, "package"], { encoding: "utf8", timeout: 10_000 });
     assert.equal(pack.status, 0, pack.stderr);
+
+    // pnpm's release-age policy checks every registry entry in the lockfile against registry
+    // metadata, including optional packages for other platforms that this host never installs.
+    // A local registry serves one such darwin-only package, published long ago.
+    const darwinPackage = join(root, "darwin", "package");
+    mkdirSync(darwinPackage, { recursive: true });
+    const darwinManifest = { name: "broker-darwin-fixture", version: "1.0.0", os: ["darwin"], cpu: ["arm64"] };
+    writeFileSync(join(darwinPackage, "package.json"), JSON.stringify(darwinManifest));
+    const darwinTarball = join(root, "darwin.tgz");
+    const packDarwin = spawnSync("tar", ["-czf", darwinTarball, "-C", join(root, "darwin"), "package"], { encoding: "utf8", timeout: 10_000 });
+    assert.equal(packDarwin.status, 0, packDarwin.stderr);
+    const tarball = readFileSync(darwinTarball);
+    const published = "2020-01-01T00:00:00.000Z";
+    const registry = createHttpServer((request, response) => {
+      const origin = `http://${request.headers.host}`;
+      if (request.url === "/broker-darwin-fixture") {
+        response.setHeader("content-type", "application/json");
+        response.end(JSON.stringify({ name: darwinManifest.name, "dist-tags": { latest: "1.0.0" }, modified: published,
+          time: { created: published, modified: published, "1.0.0": published },
+          versions: { "1.0.0": { ...darwinManifest, dist: {
+            tarball: `${origin}/broker-darwin-fixture/-/broker-darwin-fixture-1.0.0.tgz`,
+            integrity: `sha512-${createHash("sha512").update(tarball).digest("base64")}`,
+          } } } }));
+      } else if (request.url === "/broker-darwin-fixture/-/broker-darwin-fixture-1.0.0.tgz") {
+        response.end(tarball);
+      } else {
+        response.statusCode = 404;
+        response.end();
+      }
+    });
+    await new Promise<void>((resolve) => registry.listen(0, "127.0.0.1", resolve));
+    const stopRegistry = () => {
+      registry.closeAllConnections();
+      registry.close();
+    };
+    packages.after(stopRegistry);
+    const registryAddress = registry.address();
+    assert.ok(registryAddress && typeof registryAddress !== "string");
+
     const packageJson = join(worktreePath, "package.json");
     const manifest = { name: "broker-project", private: true,
-      dependencies: { "broker-fixture": "file:fixture.tgz" }, scripts: { postinstall: "touch package-script-ran" } };
+      dependencies: { "broker-fixture": "file:fixture.tgz" },
+      optionalDependencies: { "broker-darwin-fixture": "1.0.0" },
+      scripts: { postinstall: "touch package-script-ran" } };
     writeFileSync(packageJson, JSON.stringify(manifest));
     // The fixture lives under the CI checkout, which is a different pnpm workspace.
-    writeFileSync(join(worktreePath, "pnpm-workspace.yaml"), "packages: []\n");
+    writeFileSync(join(worktreePath, "pnpm-workspace.yaml"), "packages: []\nminimumReleaseAge: 1440\n");
+    writeFileSync(join(worktreePath, ".npmrc"), `registry=http://127.0.0.1:${registryAddress.port}/\n`);
 
-    // Model the approved bootstrap using only a synthetic local tarball. The CI worktree
-    // already has the real pnpm package through the workflow's frozen dependency setup.
+    // The CI worktree already has the real pnpm package through the workflow's frozen
+    // dependency setup. Asynchronous calls keep the in-process registry responsive.
     const pnpm = dirname(createRequire(import.meta.url).resolve("pnpm/package.json"));
     const store = campaignPackageStore(worktreePath);
-    const seeded = spawnSync(process.execPath, [join(pnpm, "bin/pnpm.mjs"), "install", "--offline",
-      "--no-frozen-lockfile", "--ignore-scripts"], {
-      cwd: worktreePath, env: { CI: "true", PNPM_CONFIG_STORE_DIR: store }, encoding: "utf8", timeout: 30_000,
-    });
-    assert.equal(seeded.status, 0, seeded.stdout + seeded.stderr);
-    assert.ok(existsSync(store), seeded.stdout + seeded.stderr);
-    cpSync(pnpm, join(worktreePath, "node_modules/fixture-pnpm"), { recursive: true });
-    mkdirSync(join(worktreePath, "node_modules/.bin"), { recursive: true });
+    const cache = campaignPackageCache(worktreePath);
+    const runPnpm = (args: string[], env: Record<string, string>) =>
+      execFileAsync(process.execPath, [join(pnpm, "bin/pnpm.mjs"), ...args], {
+        cwd: worktreePath, env: { CI: "true", ...env }, encoding: "utf8", timeout: 60_000,
+      });
+    // Resolve the synthetic lockfile with a scratch cache, outside the approved setup.
+    await runPnpm(["install", "--no-frozen-lockfile", "--ignore-scripts"],
+      { PNPM_CONFIG_STORE_DIR: store, PNPM_CONFIG_CACHE_DIR: join(root, "resolution-cache") });
+    assert.ok(existsSync(store));
+    const lockfile = join(worktreePath, "pnpm-lock.yaml");
+    const locked = readFileSync(lockfile, "utf8");
+    assert.match(locked, /broker-darwin-fixture@1\.0\.0/u);
     // The approved pnpm 12 install links its native host executable into the package.
     // Use that copied executable: the Corepack launcher would instead need the separate
     // @pnpm/exe optional package, which is outside this synthetic worktree's namespace.
-    symlinkSync("../fixture-pnpm/pnpm", join(worktreePath, "node_modules/.bin/pnpm"));
-    const lockfile = join(worktreePath, "pnpm-lock.yaml");
-    const locked = readFileSync(lockfile, "utf8");
+    // pnpm prunes this shim whenever it links the synthetic manifest, which does not declare
+    // pnpm; real worktrees keep their declared pnpm dependency and its managed bin link.
+    const linkPnpm = () => {
+      if (!existsSync(join(worktreePath, "node_modules/fixture-pnpm"))) {
+        cpSync(pnpm, join(worktreePath, "node_modules/fixture-pnpm"), { recursive: true });
+      }
+      mkdirSync(join(worktreePath, "node_modules/.bin"), { recursive: true });
+      rmSync(join(worktreePath, "node_modules/.bin/pnpm"), { force: true });
+      symlinkSync("../fixture-pnpm/pnpm", join(worktreePath, "node_modules/.bin/pnpm"));
+    };
+    linkPnpm();
+
+    const uncached = await runCampaignCommand(install, isolation);
+    assert.equal(uncached.outcome, "refused");
+    assert.match(uncached.reason, /worktree_package_cache/u);
+    // Without the approved setup's verification record, offline pnpm would have to repeat the
+    // release-age check and cannot fetch the metadata: the failure seen in the live check.
+    mkdirSync(cache);
+    const unverified = await runCampaignCommand(install, isolation);
+    assert.equal(unverified.outcome, "finished", JSON.stringify(unverified));
+    assert.notEqual(unverified.exitCode, 0);
+    assert.match(unverified.output, /ERR_PNPM_NO_OFFLINE_META/u);
+    rmSync(cache, { recursive: true });
+
+    // Model the approved setup step: the exact frozen install with its scoped store and cache.
+    // Setup runs trusted project scripts; remove that marker so the broker's suppression is observable.
+    await runPnpm(["install", "--frozen-lockfile"], { PNPM_CONFIG_STORE_DIR: store, PNPM_CONFIG_CACHE_DIR: cache });
+    rmSync(join(worktreePath, "package-script-ran"), { force: true });
+    linkPnpm();
+    const cacheEntries = () => readdirSync(cache, { recursive: true, encoding: "utf8" }).sort()
+      .map((entry) => [entry, statSync(join(cache, entry)).isFile() ? readFileSync(join(cache, entry), "utf8") : ""]);
+    const verified = cacheEntries();
+    assert.ok(verified.length > 0);
+    stopRegistry();
+
+    const tamper = await runCampaignCommand({ command: [
+      "! touch node_modules/.wollipog-pnpm-cache/forged",
+      "! rm -rf node_modules/.wollipog-pnpm-cache/*",
+    ].join(" && ") }, isolation);
+    assert.equal(tamper.outcome, "finished", JSON.stringify(tamper));
+    assert.equal(tamper.exitCode, 0, tamper.output);
 
     rmSync(join(worktreePath, "node_modules/broker-fixture"));
     const restored = await runCampaignCommand(install, isolation);
     assert.equal(restored.outcome, "finished", JSON.stringify(restored));
     assert.equal(restored.exitCode, 0, restored.output);
     assert.ok(existsSync(join(worktreePath, "node_modules/broker-fixture/package.json")));
+    assert.equal(existsSync(join(worktreePath, "node_modules/broker-darwin-fixture")), false);
     assert.equal(existsSync(join(worktreePath, "package-script-ran")), false);
     assert.equal(readFileSync(lockfile, "utf8"), locked);
+    assert.deepEqual(cacheEntries(), verified);
+
+    // The record covers the versions the approved setup verified. A consistent manifest and
+    // lockfile that select a different registry version need a fresh release-age check, which
+    // cannot run offline.
+    const bumpedLock = locked.replaceAll("broker-darwin-fixture@1.0.0", "broker-darwin-fixture@1.0.1")
+      .replace(/(broker-darwin-fixture:\n\s+specifier: )1\.0\.0(\n\s+version: )1\.0\.0/u, "$11.0.1$21.0.1");
+    assert.notEqual(bumpedLock, locked);
+    assert.doesNotMatch(bumpedLock, /broker-darwin-fixture@1\.0\.0|specifier: 1\.0\.0/u);
+    writeFileSync(lockfile, bumpedLock);
+    writeFileSync(packageJson, JSON.stringify({ ...manifest, optionalDependencies: { "broker-darwin-fixture": "1.0.1" } }));
+    linkPnpm();
+    const reverify = await runCampaignCommand(install, isolation);
+    assert.equal(reverify.outcome, "finished", JSON.stringify(reverify));
+    assert.notEqual(reverify.exitCode, 0);
+    assert.match(reverify.output, /ERR_PNPM_NO_OFFLINE_META/u);
+    assert.equal(readFileSync(lockfile, "utf8"), bumpedLock);
+    assert.deepEqual(cacheEntries(), verified);
+    writeFileSync(lockfile, locked);
 
     writeFileSync(packageJson, JSON.stringify({ ...manifest, dependencies: { "broker-fixture": "9.0.0" } }));
-    // pnpm prunes the manually seeded shim because this synthetic manifest does not
-    // declare pnpm. Restore it before the separate lockfile-drift probe; real worktrees
-    // keep their declared pnpm dependency and its managed bin link through installation.
-    rmSync(join(worktreePath, "node_modules/.bin/pnpm"), { force: true });
-    symlinkSync("../fixture-pnpm/pnpm", join(worktreePath, "node_modules/.bin/pnpm"));
+    linkPnpm();
     const drift = await runCampaignCommand(install, isolation);
     assert.equal(drift.outcome, "finished", JSON.stringify(drift));
     assert.notEqual(drift.exitCode, 0);

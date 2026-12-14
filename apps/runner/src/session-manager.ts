@@ -19,7 +19,7 @@ import { contextGhRunner, observeForgeStatus, type GhRunner } from "./campaign-f
 import { ciRerunResourceKey, releaseDecisionResourceKey, sameForgeMergeQueueFacts } from "@wollipog/protocol";
 import { githubMergeQueueFacts } from "./pull-request-queue.js";
 import { executeBranchDeletion, executeCiRerun, executeReleaseDecision, inspectCiRerunJob, executeTemporaryBranch, executeIssuePublication, executePullRequestEnqueue, observeIssuePublication, observePullRequestMerge, observePullRequestRetirement } from "./forge-decision-action.js";
-import { antigravityCampaignBrokerGuidance, campaignBrokerNodeSupported, campaignPackageStore, runCampaignCommand } from "./campaign-command-broker.js";
+import { antigravityCampaignBrokerGuidance, campaignBrokerNodeSupported, campaignPackageCache, campaignPackageStore, runCampaignCommand } from "./campaign-command-broker.js";
 import { parseCampaignCommand, parseCampaignForge, type CampaignCommandResultMessage, type RunCampaignCommandMessage } from "@wollipog/protocol";
 import { runCampaignForge } from "./campaign-forge-broker.js";
 import { githubSlug } from "./git-ops.js";
@@ -3647,9 +3647,11 @@ export class SessionManager {
         configHash: loaded.hash,
         environment: hostSetupEnvironment,
         // The already trust-approved frozen install is the only online bootstrap. Seed its
-        // packages inside this worktree so the broker never mounts a shared store.
+        // packages and lockfile verification inside this worktree so the broker never mounts a
+        // shared store or cache.
         ...(meta.antigravityFullControlChild && meta.context.kind === "native" && process.platform === "linux"
-          ? { campaignPnpmStore: campaignPackageStore(worktree.path) } : {}),
+          ? { campaignPnpm: { storeDir: campaignPackageStore(worktree.path), cacheDir: campaignPackageCache(worktree.path) } }
+          : {}),
         signal,
         descendantMarker: processMarker,
         ...(existing?.configHash === loaded.hash && existing.status === "failed" ? { prior: existing } : {}),

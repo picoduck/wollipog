@@ -60,7 +60,10 @@ Each launch verifies the command namespace and requires the session-scoped Wolli
 - Run local build, test, and Git commands with `run_campaign_command`. Include the project’s
   authorized commit identity when setting Git `user.name` and `user.email`.
 - Call `install_campaign_packages` without arguments when the project uses pnpm and approved
-  worktree setup has seeded the worktree-local store. The broker install is offline and frozen.
+  worktree setup has seeded the worktree-local store and cache. The broker install is offline and
+  frozen. It reuses the setup's lockfile verification, read-only, because it cannot refetch
+  registry metadata to repeat pnpm's supply-chain checks. A worktree whose setup predates the cache
+  is refused with `worktree_package_cache`.
 - Use `run_campaign_forge` for `fetch`, `push`, `open_pull_request`, `view_pull_request`, and
   `check_pull_request`. Push before opening. Prefer `Refs #N` for issue references.
   Continue to use typed decisions for merge and branch deletion.

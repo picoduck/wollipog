@@ -66,8 +66,9 @@ export interface WorktreeSetupRunOptions {
   configHash?: string;
   /** Isolation-adjusted values supplied by the manager (for example `/workspace` in containers). */
   environment?: Record<string, string>;
-  /** For the already approved, exact frozen pnpm setup step of a native campaign worker. */
-  campaignPnpmStore?: string;
+  /** For the already approved, exact frozen pnpm setup step of a native campaign worker: the
+   * worktree-local store and cache that the broker's offline install later reuses. */
+  campaignPnpm?: { storeDir: string; cacheDir: string };
   prior?: WorktreeSetupState;
   onState?: (state: WorktreeSetupState) => void;
   onOutput?: (stepIndex: number, text: string) => void;
@@ -608,9 +609,9 @@ export async function runWorktreeSetup(options: WorktreeSetupRunOptions): Promis
       try {
         const scopedPnpm = step.command.length === 3 && step.command[0] === "pnpm" &&
           step.command[1] === "install" && step.command[2] === "--frozen-lockfile"
-          ? options.campaignPnpmStore : undefined;
+          ? options.campaignPnpm : undefined;
         const stepEnvironment = scopedPnpm
-          ? { ...environment, PNPM_CONFIG_STORE_DIR: scopedPnpm }
+          ? { ...environment, PNPM_CONFIG_STORE_DIR: scopedPnpm.storeDir, PNPM_CONFIG_CACHE_DIR: scopedPnpm.cacheDir }
           : environment;
         await runWorktreeHookCommand(options, step, stepEnvironment, index, isolation);
         state.steps[index] = { ...result, status: "completed", durationMs: Date.now() - startedAt, exitCode: 0 };
