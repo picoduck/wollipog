@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentDefinition } from "@wollipog/protocol";
 import { adoptMachineSkill, type SkillAdoptionOptions } from "./skill-adoption.js";
-import { listSkillAdoptionRecovery, restoreSkillAdoptionRecovery, restoreSkillAdoptionRecoveryWithWsl } from "./skill-adoption-recovery.js";
+import { listSkillAdoptionRecoveryWithWsl, restoreSkillAdoptionRecovery, restoreSkillAdoptionRecoveryWithWsl } from "./skill-adoption-recovery.js";
 import { MachineSkillSnapshots } from "./skill-snapshots.js";
 import { cacheSkillSyncEntry, reconcileSkills } from "./skills.js";
 
@@ -70,8 +70,8 @@ test("restores an adopted harness skill after reconciliation routes it through t
     const f = fixture(t);
     const before = fs.statSync(f.source);
     const { adopted, canonical, canonicalTarget } = await adoptAndReroute(f);
-    assert.deepEqual(listSkillAdoptionRecovery(f.home, f.dataDir, agents), { truncated: false,
-      operations: [{ ...listSkillAdoptionRecovery(f.home, f.dataDir, agents).operations[0]!, state: "managed_linked" }] });
+    assert.deepEqual((await listSkillAdoptionRecoveryWithWsl(f.home, f.dataDir, agents, [], undefined)), { truncated: false,
+      operations: [{ ...(await listSkillAdoptionRecoveryWithWsl(f.home, f.dataDir, agents, [], undefined)).operations[0]!, state: "managed_linked" }] });
     const restored = f.recovery(adopted.operationId);
     assert.equal(restored.status, "restored", JSON.stringify(restored));
     assert.equal(fs.statSync(f.source).ino, before.ino);
@@ -84,21 +84,21 @@ test("restores an adopted harness skill after reconciliation routes it through t
 test("a rerouted link stays blocked unless its canonical link names the adopted version", linux, async (t) => {
   const f = fixture(t);
   const { adopted, canonical, canonicalTarget } = await adoptAndReroute(f);
-  const states = () => listSkillAdoptionRecovery(f.home, f.dataDir, agents).operations.map((entry) => entry.state);
+  const states = async () => (await listSkillAdoptionRecoveryWithWsl(f.home, f.dataDir, agents, [], undefined)).operations.map((entry) => entry.state);
   fs.unlinkSync(canonical);
   fs.symlinkSync(join(f.dataDir, "skills/store/alpha", "0".repeat(64)), canonical);
-  assert.deepEqual(states(), ["blocked"], "a canonical link naming another version");
+  assert.deepEqual((await states()), ["blocked"], "a canonical link naming another version");
   assert.equal(f.recovery(adopted.operationId).status, "blocked");
   fs.unlinkSync(canonical);
-  assert.deepEqual(states(), ["blocked"], "a dangling harness link");
+  assert.deepEqual((await states()), ["blocked"], "a dangling harness link");
   assert.equal(f.recovery(adopted.operationId).status, "blocked");
   assert.equal(fs.readlinkSync(f.source), canonical, "a blocked restore moves nothing");
   fs.symlinkSync(canonicalTarget, canonical);
-  assert.deepEqual(states(), ["managed_linked"]);
+  assert.deepEqual((await states()), ["managed_linked"]);
 });
 
 test("an unreadable harness directory, journal, or intent record makes recovery incomplete and blocks restore",
-  { skip: linux.skip || process.getuid?.() === 0 }, (t) => {
+  { skip: linux.skip || process.getuid?.() === 0 }, async (t) => {
     const f = fixture(t);
     const adopted = adoptMachineSkill(f.options);
     if (adopted.status !== "adopted") return assert.fail(JSON.stringify(adopted));
@@ -107,35 +107,35 @@ test("an unreadable harness directory, journal, or intent record makes recovery 
       const mode = fs.statSync(locked).mode & 0o777;
       fs.chmodSync(locked, 0);
       try {
-        assert.deepEqual(listSkillAdoptionRecovery(f.home, f.dataDir, agents), { operations: [], truncated: true },
+        assert.deepEqual((await listSkillAdoptionRecoveryWithWsl(f.home, f.dataDir, agents, [], undefined)), { operations: [], truncated: true },
           locked);
         const restored = f.recovery(adopted.operationId);
         assert.equal(restored.status, "blocked", JSON.stringify(restored));
         assert.match(restored.error ?? "", /\.codex\/skills could not be inspected/u);
       } finally { fs.chmodSync(locked, mode); }
     }
-    assert.deepEqual(listSkillAdoptionRecovery(f.home, f.dataDir, agents).operations.map((entry) => entry.state),
+    assert.deepEqual((await listSkillAdoptionRecoveryWithWsl(f.home, f.dataDir, agents, [], undefined)).operations.map((entry) => entry.state),
       ["managed_linked"]);
   });
 
-test("a missing or symlinked harness directory holds no journals and keeps the list complete", linux, (t) => {
+test("a missing or symlinked harness directory holds no journals and keeps the list complete", linux, async (t) => {
   const f = fixture(t);
   fs.rmSync(f.parent, { recursive: true });
-  assert.deepEqual(listSkillAdoptionRecovery(f.home, f.dataDir, agents), { operations: [], truncated: false });
+  assert.deepEqual((await listSkillAdoptionRecoveryWithWsl(f.home, f.dataDir, agents, [], undefined)), { operations: [], truncated: false });
   const elsewhere = join(f.home, "elsewhere");
   fs.mkdirSync(elsewhere);
   fs.symlinkSync(elsewhere, f.parent);
-  assert.deepEqual(listSkillAdoptionRecovery(f.home, f.dataDir, agents), { operations: [], truncated: false });
+  assert.deepEqual((await listSkillAdoptionRecoveryWithWsl(f.home, f.dataDir, agents, [], undefined)), { operations: [], truncated: false });
   assert.match(f.recovery("123e4567-e89b-42d3-a456-426614174000").error ?? "", /not found uniquely/u);
 });
 
-test("lists and restores an adopted source while preserving its managed link in the journal", linux, (t) => {
+test("lists and restores an adopted source while preserving its managed link in the journal", linux, async (t) => {
   const f = fixture(t);
   const before = fs.statSync(f.source);
   const adopted = adoptMachineSkill(f.options);
   assert.equal(adopted.status, "adopted");
   if (adopted.status !== "adopted") return;
-  const listed = listSkillAdoptionRecovery(f.home, f.dataDir, agents);
+  const listed = (await listSkillAdoptionRecoveryWithWsl(f.home, f.dataDir, agents, [], undefined));
   assert.equal(listed.truncated, false);
   assert.deepEqual(listed.operations.map((entry) => [entry.operationId, entry.state]),
     [[adopted.operationId, "managed_linked"]]);
@@ -151,7 +151,7 @@ test("lists and restores an adopted source while preserving its managed link in 
   assert.equal(f.recovery(adopted.operationId).status, "not_needed");
 });
 
-test("duplicate copied operation IDs remain visible as one blocked recovery item", linux, (t) => {
+test("duplicate copied operation IDs remain visible as one blocked recovery item", linux, async (t) => {
   const f = fixture(t);
   const adopted = adoptMachineSkill(f.options);
   assert.equal(adopted.status, "adopted");
@@ -170,7 +170,7 @@ test("duplicate copied operation IDs remain visible as one blocked recovery item
     parentIdentity: `${parent.dev}:${parent.ino}`,
   }));
 
-  const listed = listSkillAdoptionRecovery(f.home, f.dataDir, agents);
+  const listed = (await listSkillAdoptionRecoveryWithWsl(f.home, f.dataDir, agents, [], undefined));
   assert.equal(listed.operations.length, 1);
   assert.equal(listed.operations[0]?.operationId, adopted.operationId);
   assert.equal(listed.operations[0]?.state, "blocked");
@@ -249,7 +249,7 @@ test("a runner that cannot refuse to replace blocks restore without changing any
     ["intent.json", "linked.json", "original", "preserved.json"]);
 });
 
-test("a preserved original whose bytes changed is never published at the source path", linux, (t) => {
+test("a preserved original whose bytes changed is never published at the source path", linux, async (t) => {
   const f = fixture(t);
   const adopted = adoptMachineSkill(f.options);
   if (adopted.status !== "adopted") return assert.fail(JSON.stringify(adopted));
@@ -257,7 +257,7 @@ test("a preserved original whose bytes changed is never published at the source 
   const backup = join(f.home, adopted.backupDirectory);
   // Same directory inode, different contents: inspection compares identity only and still lists it.
   fs.writeFileSync(join(backup, "original", "payload"), "changed bytes");
-  assert.deepEqual(listSkillAdoptionRecovery(f.home, f.dataDir, agents).operations.map((entry) => entry.state),
+  assert.deepEqual((await listSkillAdoptionRecoveryWithWsl(f.home, f.dataDir, agents, [], undefined)).operations.map((entry) => entry.state),
     ["managed_linked"]);
   const restored = f.recovery(adopted.operationId);
   assert.equal(restored.status, "recovery_required", JSON.stringify(restored));
@@ -299,13 +299,13 @@ test("never overwrites a source occupant and rejects malformed or unsupported re
     acquireProviderHomeLease: () => assert.fail("must not lease") }).status, "blocked");
 });
 
-test("an intent-only journal is inspectable and does not mutate the original", linux, (t) => {
+test("an intent-only journal is inspectable and does not mutate the original", linux, async (t) => {
   const f = fixture(t);
   f.options.checkpoint = (stage) => { if (stage === "intent_durable") throw new Error("interrupt"); };
   const interrupted = adoptMachineSkill(f.options);
   assert.equal(interrupted.status, "recovery_required");
   if (interrupted.status !== "recovery_required") return;
-  const listed = listSkillAdoptionRecovery(f.home, f.dataDir, agents);
+  const listed = (await listSkillAdoptionRecoveryWithWsl(f.home, f.dataDir, agents, [], undefined));
   assert.deepEqual(listed.operations.map((entry) => entry.state), ["intent_only"]);
   assert.equal(f.recovery(interrupted.operationId).status, "not_needed");
   assert.equal(fs.readFileSync(join(f.source, "payload"), "utf8"), "original bytes");

@@ -1,3 +1,4 @@
+import { preparedWslLaunchArgs } from "./test-support/wsl-bwrap-launch.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createServer } from "node:http";
@@ -20,7 +21,6 @@ import { killTree, spawnAgent, waitForPendingKills, type AgentProcess, type WslB
 import { WSL_AGENT_CONTROL_HELPER_PATH } from "./wsl-agent-control.js";
 import {
   WSL_BWRAP_LAUNCHER_PATH,
-  buildWslBwrapLaunchArgs,
   buildWslBwrapPrepareArgs,
   cleanupWslBwrapSessionState,
   parseWslBwrapPreparation,
@@ -166,7 +166,7 @@ test("real WSL2 bridge carries CLI and MCP while adversarial routes fail closed 
       }),
     ]));
     await wslExec(["sh", "-c", "mv -- \"$1/cwd\" \"$1/cwd-original\"; mkdir -- \"$1/cwd\"", "sh", targetFixture]);
-    await assert.rejects(() => wslOuter(buildWslBwrapLaunchArgs({
+    await assert.rejects(() => wslOuter(preparedWslLaunchArgs({
       distro: distro!, bwrap: "/usr/bin/bwrap", preparation: cwdPreparation, network: "deny",
       pidfile: `/tmp/wollipog-adversarial-cwd-${process.pid}.pgid`, command: "/bin/true", args: [],
     })), /cwd identity changed|outer WSL cwd identity changed/u,
@@ -180,7 +180,7 @@ test("real WSL2 bridge carries CLI and MCP while adversarial routes fail closed 
         binds: [{ mode: "rw", source: `${targetFixture}/source`, target: `${targetFixture}/source` }],
       }),
     ]));
-    await wslOuter(buildWslBwrapLaunchArgs({
+    await wslOuter(preparedWslLaunchArgs({
       distro: distro!, bwrap: "/usr/bin/bwrap", preparation: writablePreparation, network: "deny",
       pidfile: `/tmp/wollipog-adversarial-bind-${process.pid}.pgid`, command: "/bin/sh",
       args: ["-c", 'if printf escaped > "$2/outside" 2>/dev/null; then exit 99; fi; printf pinned > "$1/created"',
@@ -197,7 +197,7 @@ test("real WSL2 bridge carries CLI and MCP while adversarial routes fail closed 
       }),
     ]));
     await wslExec(["sh", "-c", "mv -- \"$1/source\" \"$1/source-original\"; mkdir -- \"$1/source\"", "sh", targetFixture]);
-    await assert.rejects(() => wslOuter(buildWslBwrapLaunchArgs({
+    await assert.rejects(() => wslOuter(preparedWslLaunchArgs({
       distro: distro!, bwrap: "/usr/bin/bwrap", preparation: replacementPreparation, network: "deny",
       pidfile: `/tmp/wollipog-adversarial-source-${process.pid}.pgid`, command: "/bin/true", args: [],
     })), /bind source identity changed/u,

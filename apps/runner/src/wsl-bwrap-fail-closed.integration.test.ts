@@ -1,10 +1,10 @@
+import { preparedWslLaunchArgs } from "./test-support/wsl-bwrap-launch.js";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { test } from "node:test";
 import { resolveExecutionIsolation } from "./execution-isolation.js";
 import { runContextCommand } from "./context-command.js";
 import {
-  buildWslBwrapLaunchArgs,
   installWslBwrapLauncher,
   prepareWslBwrapIsolation,
 } from "./wsl-bwrap-launcher.js";
@@ -104,7 +104,7 @@ int main(void) {
 `,
     });
     for (const network of ["inherit", "deny"] as const) {
-      const launch = (command: string, args: string[]) => wsl(buildWslBwrapLaunchArgs({
+      const launch = (command: string, args: string[]) => wsl(preparedWslLaunchArgs({
         distro: distro!, bwrap: "/usr/bin/bwrap", preparation, network,
         pidfile: `${root}/provider.pgid`, command, args,
       }));

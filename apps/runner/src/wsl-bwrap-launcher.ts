@@ -57,17 +57,6 @@ export interface WslBwrapPrepareRequest {
   binds?: Array<{ mode: "ro" | "rw"; source: string; target: string }>;
 }
 
-export interface WslBwrapLaunchRequest {
-  distro: string;
-  launcher?: string;
-  bwrap: string;
-  preparation: WslBwrapPreparation;
-  network: "inherit" | "deny";
-  pidfile: string;
-  command: string;
-  args: string[];
-}
-
 export interface WslBwrapRelayRequest {
   distro: string;
   launcher?: string;
@@ -321,26 +310,32 @@ export function buildWslBwrapPrepareArgs(request: WslBwrapPrepareRequest): strin
   ];
 }
 
-/** Build the outer Windows launch. The same target-resolved cwd is both wsl.exe's --cd operand and
- * the value retained by SessionManager for every provider protocol request. */
-export function buildWslBwrapLaunchArgs(request: WslBwrapLaunchRequest): string[] {
-  targetDistro(request.distro);
-  const launcher = absoluteTargetPath(request.launcher ?? WSL_BWRAP_LAUNCHER_PATH, "WSL bwrap launcher");
-  const prepared = request.preparation;
+/** Identity-pinned options shared by preparation and the eventual provider launch. */
+export function buildPreparedWslBwrapArgs(
+  prepared: WslBwrapPreparation, bwrap: string, network: "inherit" | "deny",
+): string[] {
   return [
-    "-d", request.distro,
-    "--cd", prepared.cwd.path,
-    "--exec", launcher, "launch",
-    "--bwrap", absoluteTargetPath(request.bwrap, "WSL bwrap executable"),
+    "launch", "--bwrap", absoluteTargetPath(bwrap, "WSL bwrap executable"),
     "--home", prepared.home.path, prepared.home.identity,
     "--cwd", prepared.cwd.path, prepared.cwd.identity,
-    "--pidfile", absoluteTargetPath(request.pidfile, "WSL pidfile"),
-    "--network", request.network,
+    "--network", network,
     ...prepared.binds.flatMap((bind) => [
-      `--${bind.mode}`,
-      bind.source.path, bind.source.identity,
-      bind.target.path, bind.target.identity,
+      `--${bind.mode}`, bind.source.path, bind.source.identity, bind.target.path, bind.target.identity,
     ]),
+  ];
+}
+
+/** Keep the authorized cwd, launcher options and provider argv as separate native operands. */
+export function buildWslBwrapCommandArgs(request: {
+  distro: string; cwd: string; launcher: string; launchArgs: string[];
+  pidfile: string; command: string; args: string[];
+}): string[] {
+  targetDistro(request.distro);
+  return [
+    "-d", request.distro, "--cd", request.cwd,
+    "--exec", absoluteTargetPath(request.launcher, "WSL bwrap launcher"),
+    ...request.launchArgs,
+    "--pidfile", absoluteTargetPath(request.pidfile, "WSL pidfile"),
     "--", request.command, ...request.args,
   ];
 }

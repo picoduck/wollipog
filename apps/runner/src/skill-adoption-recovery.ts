@@ -287,16 +287,6 @@ export interface SkillAdoptionRecoveryPlatformOptions {
   helper?: SkillAdoptionPlatformHelper;
 }
 
-export function listSkillAdoptionRecovery(home: string, dataDir: string,
-  agents: AgentDefinition[], providerAccounts: RunnerProviderAccount[] = [],
-  platformOptions: SkillAdoptionRecoveryPlatformOptions = {}): {
-    operations: SkillAdoptionRecoveryOperation[];
-    truncated: boolean;
-  } {
-  const collected = collectRecovery(home, dataDir, agents, providerAccounts, platformOptions);
-  return { operations: markDuplicates(collected.operations), truncated: collected.truncated };
-}
-
 function collectRecovery(home: string, dataDir: string, agents: AgentDefinition[],
   providerAccounts: RunnerProviderAccount[], platformOptions: SkillAdoptionRecoveryPlatformOptions) {
   const operations: SkillAdoptionRecoveryOperation[] = [];

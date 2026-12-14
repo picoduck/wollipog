@@ -3,7 +3,8 @@ import { test } from "node:test";
 import {
   PosixMarkerScanner,
   PosixProcessBoundary,
-  parsePosixMarkedProcessIds,
+  parseEnvironmentMarkedProcessIds,
+  DESCENDANT_MARKER_ENV,
   terminatePosixProcessBoundaries,
   type PosixMarkedProcessIds,
   type PosixProcessBoundaryTestRuntime,
@@ -18,9 +19,10 @@ function processTable(...processes: PosixProcessIdentity[]): PosixProcessTable {
 }
 
 test("macOS and BSD marker parsing ignores marker-shaped process arguments", () => {
-  const markers = parsePosixMarkedProcessIds(
+  const markers = parseEnvironmentMarkedProcessIds(
     `${root.pid} provider --label WOLLIPOG_DESCENDANT_BOUNDARY=decoy WOLLIPOG_DESCENDANT_BOUNDARY=owner-a`,
     processTable(root),
+    DESCENDANT_MARKER_ENV,
   );
 
   assert.equal(markers.has("decoy"), false);

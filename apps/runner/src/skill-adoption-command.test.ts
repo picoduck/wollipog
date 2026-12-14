@@ -6,7 +6,7 @@ import { join } from "node:path";
 import type { AgentDefinition, SkillAdoptionMessage } from "@wollipog/protocol";
 import { handleSkillAdoption } from "./skill-adoption-command.js";
 import { MachineSkillSnapshots } from "./skill-snapshots.js";
-import { listSkillAdoptionRecovery, restoreSkillAdoptionRecovery } from "./skill-adoption-recovery.js";
+import { listSkillAdoptionRecoveryWithWsl, restoreSkillAdoptionRecovery } from "./skill-adoption-recovery.js";
 import { cacheSkillSyncEntry, type ReconcileSkillEntry } from "./skills.js";
 
 const linux = { skip: process.platform !== "linux" };
@@ -109,7 +109,7 @@ test("account-scoped adoption and recovery use and retain the selected credentia
   assert.equal(result.providerAccountId, "work");
   assert.deepEqual(leased, [accountHome]);
   assert.ok(fs.lstatSync(join(accountHome, "skills/alpha")).isSymbolicLink());
-  const listed = listSkillAdoptionRecovery(home, dataDir, agents, accounts);
+  const listed = (await listSkillAdoptionRecoveryWithWsl(home, dataDir, agents, accounts, undefined));
   assert.deepEqual(listed.operations.map((operation) =>
     [operation.providerAccountId, operation.sourceDirectory, operation.state]), [
     ["work", ".codex/skills", "managed_linked"],

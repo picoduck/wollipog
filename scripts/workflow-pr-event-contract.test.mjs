@@ -513,8 +513,17 @@ test("real WSL isolation CI keeps automatic PE/binfmt interop out of the provide
 
   const modes = integration.match(/for \(const network of \["inherit", "deny"\] as const\) \{([\s\S]*?)\n    \}\n  \} finally/u)?.[1];
   assert.ok(modes, "both network policies must execute the same mandatory native-launcher assertions");
-  assert.match(modes, /const launch = \(command: string, args: string\[\]\) => wsl\(buildWslBwrapLaunchArgs\(\{[\s\S]*?preparation, network,[\s\S]*?command, args,/u,
+  assert.match(modes, /const launch = \(command: string, args: string\[\]\) => wsl\(preparedWslLaunchArgs\(\{[\s\S]*?preparation, network,[\s\S]*?command, args,/u,
     "every sandbox probe must use the real launcher with the selected network policy");
+  const launchAdapter = readFileSync(new URL("../apps/runner/src/test-support/wsl-bwrap-launch.ts", import.meta.url), "utf8");
+  assert.match(launchAdapter, /return buildWslBwrapCommandArgs\(\{[\s\S]*?launchArgs: buildPreparedWslBwrapArgs\(request\.preparation, request\.bwrap, request\.network\)/u,
+    "native fixtures must compose the production preparation and command argv builders");
+  const isolation = readFileSync(new URL("../apps/runner/src/execution-isolation.ts", import.meta.url), "utf8");
+  assert.match(isolation, /args: buildPreparedWslBwrapArgs\(preparation, bridge\.bwrapRuntime, policy\.network\)/u,
+    "the live isolation path must use the same prepared options as native fixtures");
+  const spawn = readFileSync(new URL("../apps/runner/src/spawn.ts", import.meta.url), "utf8");
+  assert.match(spawn, /args = buildWslBwrapCommandArgs\(\{/u,
+    "the live spawn path must use the same command argv builder as native fixtures");
   assert.match(modes, /const smoke = await launch\("\/bin\/true", \[\]\);\n      assert\.equal\(smoke\.code, 0,/u,
     "a failed sandbox launch must not be mistaken for PE denial");
   assert.match(modes, /test ! -e \/proc\/sys\/fs\/binfmt_misc\/WSLInterop; test -z "\$\{WSL_INTEROP\+x\}"; test ! -s \/init/u,
