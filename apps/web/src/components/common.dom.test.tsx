@@ -3,13 +3,11 @@ import { test } from "node:test";
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { Window } from "happy-dom";
-import type { SessionView } from "@wollipog/protocol";
 import {
   BackgroundDeliveryBadge,
   BackgroundNotificationBadge,
   COPY_RESULT_MS,
   CopyButton,
-  SessionStatusIndicators,
 } from "./common.js";
 
 const domWindow = new Window({ url: "http://localhost/" });
@@ -195,30 +193,6 @@ test("background-work indicators become keyboard-native panel controls when acti
   }
 });
 
-test("live status indicators name an answer-required question accessibly", async () => {
-  const happyContainer = domWindow.document.createElement("div");
-  domWindow.document.body.append(happyContainer);
-  const container = happyContainer as unknown as HTMLDivElement;
-  const root = createRoot(container);
-  try {
-    await act(async () => {
-      root.render(<SessionStatusIndicators session={{
-        status: "input_required",
-        pendingApproval: {
-          requestId: "question",
-          title: "Choose a database",
-          options: [],
-          kind: "question",
-        },
-      }} />);
-    });
-    assert.equal(container.querySelector('.status[aria-label="Attention: Answer Required"]')?.textContent, "Answer Required");
-  } finally {
-    await act(async () => { root.unmount(); });
-    container.remove();
-  }
-});
-
 test("background-delivery watchdog badges use compact visible labels and explanatory accessible copy", async () => {
   const happyContainer = domWindow.document.createElement("div");
   domWindow.document.body.append(happyContainer);
@@ -283,188 +257,6 @@ test("push receipt badges expose honest Title Case boundaries", async () => {
         .map((badge) => badge.classList.contains("t-success")),
       [true, true, true],
       "settled notification history reads as done, not as attention",
-    );
-  } finally {
-    await act(async () => { root.unmount(); });
-    container.remove();
-  }
-});
-
-
-test("session indicators preserve simultaneous lifecycle and attention dimensions", async () => {
-  const happyContainer = domWindow.document.createElement("div");
-  domWindow.document.body.append(happyContainer);
-  const container = happyContainer as unknown as HTMLDivElement;
-  const root = createRoot(container);
-  try {
-    await act(async () => {
-      root.render(<>
-        <SessionStatusIndicators disconnected session={{
-          status: "running",
-          pendingApproval: {
-            requestId: "question",
-            title: "Choose a database",
-            options: [],
-            kind: "question",
-          },
-        }} />
-        <SessionStatusIndicators session={{
-          status: "queued",
-          pendingApproval: null,
-          capacityWait: {
-            kind: "target_quota",
-            description: "Execution target cloud-a is using 2 of 2 slots",
-            usedUnits: 2,
-            limitUnits: 2,
-            requiredUnits: 1,
-          },
-        }} />
-        <SessionStatusIndicators session={{
-          status: "idle",
-          pendingApproval: null,
-          orchestratorCampaign: {
-            pendingRequests: { human: 2, orchestrator: 3 },
-          } as SessionView["orchestratorCampaign"],
-        }} />
-        <SessionStatusIndicators session={{
-          status: "queued",
-          pendingApproval: null,
-          capacityWait: {
-            kind: "capacity_lock",
-            description: "Waiting for a concurrent Runner Capacity update",
-            usedUnits: 1,
-            limitUnits: 1,
-            requiredUnits: 1,
-          },
-        }} />
-      </>);
-    });
-    assert.match(container.textContent ?? "", /Running/);
-    assert.match(container.textContent ?? "", /Answer Required/);
-    assert.doesNotMatch(container.textContent ?? "", /Disconnected/);
-    assert.ok(container.querySelector('[role="group"][aria-label="Session Status"]'));
-    assert.equal(container.querySelector('[aria-label="Activity: Running"]')?.textContent?.trim(), "Running");
-    assert.equal(container.querySelector('[aria-label="Attention: Answer Required"]')?.textContent?.trim(), "Answer Required");
-    // Child requests are one status (#2206): the Orchestrator's share is counted only in the panel.
-    assert.equal(container.querySelector('[aria-label="2 Child Requests"]')?.textContent?.trim(), "2 Child Requests");
-    assert.doesNotMatch(container.textContent ?? "", /Orchestrator Action|Needs Your Input/u);
-    assert.equal(container.querySelectorAll(".session-status-indicators")[0]!.querySelectorAll(".status").length, 2);
-    assert.equal(
-      container.querySelector('[aria-label="Queue Reason: Execution target cloud-a is using 2 of 2 slots"]')
-        ?.textContent?.trim(),
-      "Target Quota",
-    );
-    assert.equal(
-      container.querySelector('[aria-label="Queue Reason: Waiting for a concurrent Runner Capacity update"]')
-        ?.textContent?.trim(),
-      "Capacity Sync",
-    );
-  } finally {
-    await act(async () => { root.unmount(); });
-    container.remove();
-  }
-});
-
-test("direct attention and the one child-request badge keep distinct destinations (#2206)", async () => {
-  const happyContainer = domWindow.document.createElement("div");
-  domWindow.document.body.append(happyContainer);
-  const container = happyContainer as unknown as HTMLDivElement;
-  const root = createRoot(container);
-  let directOpens = 0;
-  let campaignOpens = 0;
-  try {
-    await act(async () => {
-      root.render(<SessionStatusIndicators
-        session={{
-          status: "input_required",
-          pendingApproval: {
-            requestId: "root-question",
-            title: "Choose a database",
-            options: [],
-            kind: "question",
-          },
-          orchestratorCampaign: {
-            pendingRequests: { human: 2, orchestrator: 3 },
-          } as SessionView["orchestratorCampaign"],
-        }}
-        onOpenAttention={() => { directOpens += 1; }}
-        onOpenChildRequests={() => { campaignOpens += 1; }}
-      />);
-    });
-    const direct = container.querySelector('[aria-label="Attention: Answer Required"]') as HTMLButtonElement;
-    assert.equal(container.querySelectorAll(".status").length, 2, "lifecycle plus highest priority request");
-    assert.match(container.textContent ?? "", /\+1/);
-    assert.match(container.querySelector("[title='2 Child Requests']")?.textContent ?? "", /\+1/);
-    await act(async () => { direct.click();
-      (container.querySelector('[aria-label="1 More: 2 Child Requests"]') as HTMLButtonElement).click(); });
-    assert.equal(directOpens, 1);
-    assert.equal(campaignOpens, 1);
-  } finally {
-    await act(async () => root.unmount());
-    happyContainer.remove();
-  }
-});
-
-test("session indicators retain the count for requests of one kind", async () => {
-  const happyContainer = domWindow.document.createElement("div");
-  domWindow.document.body.append(happyContainer);
-  const container = happyContainer as unknown as HTMLDivElement;
-  const root = createRoot(container);
-  try {
-    await act(async () => root.render(<SessionStatusIndicators session={{
-      status: "running", pendingApproval: { requestId: "first", title: "Run?", options: [],
-        additionalRequests: [{ requestId: "second", title: "Also run?", options: [] }] },
-    }} />));
-    assert.equal(container.querySelectorAll(".status").length, 2);
-    const attention = container.querySelector('[aria-label="Attention: Approval Required, 2 Requests"]');
-    assert.equal(attention?.querySelector(".status-count")?.textContent, "2");
-  } finally {
-    await act(async () => root.unmount());
-    happyContainer.remove();
-  }
-});
-
-test("active-turn capacity and queue ordering keep distinct labels, accessible names, and tooltips", async () => {
-  const happyContainer = domWindow.document.createElement("div");
-  domWindow.document.body.append(happyContainer);
-  const container = happyContainer as unknown as HTMLDivElement;
-  const root = createRoot(container);
-  try {
-    await act(async () => {
-      root.render(<>
-        <SessionStatusIndicators session={{
-          status: "queued",
-          pendingApproval: null,
-          capacityWait: {
-            kind: "active_turn_capacity",
-            description: "Active Turn Capacity is 2 of 2 turns used",
-            usedUnits: 2,
-            limitUnits: 2,
-            requiredUnits: 1,
-          },
-        }} />
-        <SessionStatusIndicators session={{
-          status: "queued",
-          pendingApproval: null,
-          capacityWait: {
-            kind: "queue_order",
-            description: "Waiting behind an older capacity request",
-            usedUnits: 1,
-            limitUnits: 2,
-            requiredUnits: 1,
-          },
-        }} />
-      </>);
-    });
-    const activeTurnCapacityBadge = container.querySelector(
-      '[aria-label="Queue Reason: Active Turn Capacity is 2 of 2 turns used"]',
-    );
-    assert.equal(activeTurnCapacityBadge?.textContent?.trim(), "Active Turn Capacity");
-    assert.equal(activeTurnCapacityBadge?.getAttribute("title"), "Active Turn Capacity is 2 of 2 turns used");
-    assert.equal(
-      container.querySelector('[aria-label="Queue Reason: Waiting behind an older capacity request"]')
-        ?.textContent?.trim(),
-      "Queue Order",
     );
   } finally {
     await act(async () => { root.unmount(); });

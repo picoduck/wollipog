@@ -2293,16 +2293,6 @@ function flattenTimelineItemRows(
   return rows;
 }
 
-/** The worker word (§11.2) for an agent call, as the Agents roster reads it (#2857): the provider's
- * lifecycle when it reported one, otherwise the call's own status, then its pending request and its
- * runner. */
-export function subagentStatusMeta(
-  tool: Pick<ToolItem, "toolCallId" | "status" | "subagentLifecycle">,
-  context: SubagentStatusContextValue = DEFAULT_SUBAGENT_STATUS,
-) {
-  return workerStatusMeta(subagentToolWorker(tool, context));
-}
-
 function subagentToolWorker(tool: Pick<ToolItem, "toolCallId" | "status" | "subagentLifecycle">, context: SubagentStatusContextValue) {
   const lifecycle = deriveSubagentLifecycle(tool.status, context.sessionStatus, context.runnerOnline, tool.subagentLifecycle);
   return subagentWorkerStatus({ lifecycle, availability: context.runnerOnline ? "live" : "recorded" },

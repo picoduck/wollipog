@@ -21,7 +21,9 @@ for (const viewport of [{ name: "desktop", width: 1280, height: 800 }, { name: "
     await expect(card.getByRole("radio", { name: /^Retry with Backoff \(Recommended\)/u })).toBeVisible();
     await expect(page.getByText("Approval Required")).toHaveCount(0);
     await expect(page.getByText("Do Not Proceed")).toHaveCount(0);
-    await expect(page.getByRole("group", { name: "Session Status" }).getByText("Needs Your Input")).toBeVisible();
+    await expect(page.locator(".session-bar .session-status-button").getByText("Needs Your Input")).toBeVisible();
+    await expect(page.locator(".session-bar .session-status-button")).toHaveAccessibleName("Session Status: Running, Needs Your Input");
+    await expect(page.locator(".session-bar .session-status-button .status")).toHaveText(["Running", "Needs Your Input"]);
     await card.locator("input.composer-answer-input").fill("Use both approaches.");
     await card.getByRole("button", { name: "Next", exact: true }).click();
     await expect(card.locator(".answer-title")).toHaveText("Anything to add for the session?");

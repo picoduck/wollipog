@@ -1903,7 +1903,6 @@ kbd {
    in the tone's full colour and a Title Case label from `statusMeta` (§11.2). It replaced twelve
    per-surface recipes, each with its own size, border and uppercase transform, so one condition no
    longer looks different from one screen to the next. The label is never transformed here. */
-.session-status-indicators { display: inline-flex; min-width: 0; align-items: center; gap: var(--space-1); flex-wrap: wrap; }
 /* Tones (§2.2) are not tokens: a tone class sets two local properties from the palette, and every
    tinted component reads those rather than naming a hue. */
 .t-neutral { --tone: var(--text-faint); --tone-text: var(--text-dim-on-tint); }

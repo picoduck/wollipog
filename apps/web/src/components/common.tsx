@@ -3,22 +3,19 @@ import React, { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   type BackgroundDeliveryWatchdogState,
   type BackgroundNotificationReceiptState,
-  type SessionView,
 } from "@wollipog/protocol";
 import { BACKGROUND_DELIVERY_STATUS, backgroundDeliveryAccessibleName } from "../background-delivery-status.js";
 import {
   childRequestsLabel,
   quarantinedStatusMeta,
-  sessionStatusSummary,
   sessionLifecycleMeta,
   statusMeta,
   type StatusMeta,
 } from "../status-meta.js";
 
 export { quarantinedStatusMeta, sessionLifecycleMeta };
-import { useOptionalStoreSelector } from "../store.js";
 import { CheckIcon, CopyIcon, ErrorIcon, PinIcon } from "./Icons.js";
-import { StatusBadge, StatusCount } from "./StatusBadge.js";
+import { StatusBadge } from "./StatusBadge.js";
 
 export { Modal, type ModalSize } from "./Modal.js";
 
@@ -208,49 +205,6 @@ export function ThreadDot({ state, title }: { state: "blocked" | "running" | "do
         : state === "done" ? "inbox-thread-dot done" : "inbox-thread-dot"}
     title={title}
   />;
-}
-
-export function SessionStatusIndicators({
-  session,
-  disconnected = false,
-  onOpenAttention,
-  onOpenChildRequests,
-}: {
-  session: Pick<SessionView, "status" | "pendingApproval" | "archiveStatus" | "archiveOperation" |
-    "stopOperation" | "historyQuarantine" | "attentionOwners" | "capacityWait" | "queueHold" | "holds" |
-    "orchestratorCampaign" | "campaignRequests" | "pendingRequestOwners"> & Partial<Pick<SessionView, "runnerId">>;
-  /** The session's runner is not connected (offline, or not known to this client). */
-  disconnected?: boolean;
-  onOpenAttention?: () => void;
-  /** Opens the Requests panel's list of child requests; the attention target by default. */
-  onOpenChildRequests?: () => void;
-}) {
-  // A Stop waits for its runner only when the runner is known to be offline. A runner this client
-  // has no record of is unknown, not offline, so the Stop keeps its delivery wording (the Inbox row
-  // reads it the same way). Without a store, the caller's `disconnected` is the only evidence.
-  const storedRunnerStatus = useOptionalStoreSelector((state) =>
-    session.runnerId === undefined ? undefined : state.runners.get(session.runnerId)?.status ?? "unknown");
-  const runnerOnline = storedRunnerStatus === undefined ? !disconnected : storedRunnerStatus !== "offline";
-  const summary = sessionStatusSummary(session, { runnerOnline, disconnected: disconnected || !runnerOnline });
-  const extras = summary.conditions.filter((condition) => condition.needsYou && condition !== summary.secondary);
-  const extraNames = extras.map((condition) => condition.meta.label).join("; ");
-  const openExtras = extras.some((condition) => condition.kind === "child_requests")
-    ? onOpenChildRequests ?? onOpenAttention : onOpenAttention;
-  return <span className="session-status-indicators" role="group" aria-label="Session Status">
-    {[summary.primary, ...(summary.secondary ? [summary.secondary] : [])].map((condition, index) =>
-      <StatusBadge key={index} meta={condition.meta} title={condition.description}
-        ariaLabel={condition.kind === "lifecycle" ? "Activity: " + condition.meta.label :
-          condition.kind === "attention" ? "Attention: " + condition.meta.label + (condition.count ? `, ${condition.count} Requests` : "") :
-          condition.kind === "disconnected" ? "Health: Disconnected" :
-          condition.kind === "queue_reason" ? "Queue Reason: " + condition.description : condition.meta.label}
-        onClick={condition.kind === "child_requests" ? onOpenChildRequests ?? onOpenAttention : condition.needsYou ? onOpenAttention : undefined}>
-        {condition.count !== undefined && <StatusCount>{condition.count}</StatusCount>}
-      </StatusBadge>)}
-    {summary.more > 0 && (openExtras
-      ? <button type="button" className="btn sm ghost" title={extraNames}
-        aria-label={`${summary.more} More: ${extraNames}`} onClick={openExtras}>+{summary.more}</button>
-      : <span title={extraNames} aria-label={`${summary.more} More: ${extraNames}`}>+{summary.more}</span>)}
-  </span>;
 }
 
 export function BackgroundDeliveryBadge({ state, onOpen }: { state: BackgroundDeliveryWatchdogState; onOpen?: () => void }) {

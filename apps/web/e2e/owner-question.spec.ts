@@ -129,7 +129,9 @@ for (const viewport of [{ name: "desktop", width: 1280, height: 800 }, { name: "
     await expect(card).toBeVisible();
     await expect(card.getByRole("heading", { name: "Campaign Handoffs" })).toBeVisible();
     await expect(card.getByText("Status Update", { exact: true })).toBeVisible();
-    await expect(page.getByLabel("Attention: Handoffs to Acknowledge", { exact: true })).toBeVisible();
+    const status = page.locator(".session-bar .session-status-button");
+    await expect(status).toHaveAccessibleName("Session Status: Running, Handoffs to Acknowledge");
+    await expect(status.locator(".status")).toHaveText(["Running", "Handoffs to Acknowledge"]);
     await expect(card).toContainText("Owner Handoff (human)");
     await expect(card).toContainText("External Review (external)");
     await expect(card).toContainText("Next action: Choose the supported delivery path.");
@@ -166,9 +168,10 @@ for (const viewport of [{ name: "desktop", width: 1280, height: 800 }, { name: "
     await expect(background.locator("code, pre, .code-well")).toHaveCount(0);
 
     // The badge asks for input, never for an approval, and names itself as it reads.
-    const status = page.getByRole("group", { name: "Session Status" });
+    const status = page.locator(".session-bar .session-status-button");
     await expect(status.getByText("Needs Your Input", { exact: true })).toBeVisible();
-    await expect(status.getByLabel("Attention: Needs Your Input", { exact: true })).toBeVisible();
+    await expect(status).toHaveAccessibleName("Session Status: Running, Needs Your Input");
+    await expect(status.locator(".status")).toHaveText(["Running", "Needs Your Input"]);
     await expect(page.getByText("Approval Required")).toHaveCount(0);
     await expect(page.getByText("Do Not Proceed")).toHaveCount(0);
 
@@ -203,5 +206,5 @@ test("the owner answers an Owner Question in their own words, then adds an optio
     { requestId: "ask-1", action: "submit",
       answers: { owner_question_answer: "Retry twice, then stop and tell me.", owner_question_note: "Log every retry." } },
   ]);
-  await expect(page.getByRole("group", { name: "Session Status" }).getByText("Needs Your Input")).toHaveCount(0);
+  await expect(page.locator(".session-bar .session-status-button").getByText("Needs Your Input")).toHaveCount(0);
 });
