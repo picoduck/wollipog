@@ -84,16 +84,6 @@ export function exactNamedRepositoryLimit(text: string, entries: ReadonlyArray<{
   return repository;
 }
 
-/** The repository a name the model returned resolves to: an empty name is the boundary's only
- * repository, and any other must match exactly one boundary entry. Anything else is null, so the
- * reference grants nothing. */
-export function resolveGrantRepository(name: string, repositories: readonly string[]): string | null {
-  const wanted = name.trim().toLowerCase();
-  if (!wanted) return repositories.length === 1 ? repositories[0]! : null;
-  const matches = repositories.filter((repository) => repository === wanted);
-  return matches.length === 1 ? matches[0]! : null;
-}
-
 /** Where `n` is written in `text` as a whole digit string: not inside a longer number. */
 function digitOccurrences(text: string, n: number): number[] {
   const digits = String(n);
@@ -166,17 +156,6 @@ export function writtenAsCount(text: string, n: number): boolean {
 // What may stand between a range's two ends: a dash, `..`, `to`, `through` or `thru`, with an
 // optional `#` or `issue`/`issues` before the last end.
 const RANGE_JOIN = /^\s*(?:[-–—]|\.\.|to|through|thru)\s*(?:#|issues?\s+#?)?$/iu;
-
-/** Whether the message writes `first` and `last` as one range (`#2997–#3005`, `issues 10 through
- * 14`, `10..14`), so its inner numbers come from the owner's own words, not from two numbers the
- * model joined. A floor only. */
-export function writtenAsRange(text: string, first: number, last: number): boolean {
-  const ends = digitOccurrences(text, last);
-  return digitOccurrences(text, first).some((start) => {
-    const from = start + String(first).length;
-    return ends.some((end) => end > from && end - from <= 32 && RANGE_JOIN.test(text.slice(from, end)));
-  });
-}
 
 /** Literal bounded range members, proving spelling only, never intent. Interiors still need
  * named_asked_for or owner approval. A bare last endpoint inherits the first one's repository. */
