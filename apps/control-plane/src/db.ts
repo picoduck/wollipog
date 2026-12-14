@@ -14334,7 +14334,11 @@ export class ControlPlaneDb {
       ? (this.arrayStmt(rowSql).all(...rowParams) as unknown as unknown[][]).map(summaryRowFromTuple)
       : (this.stmt(`SELECT json_array(${SUMMARY_JSON_ARRAY_SELECT}) AS row_json FROM (${rowSql})`)
         .all(...rowParams) as Array<{ row_json: string }>).map((row) => summaryRowFromTuple(JSON.parse(row.row_json) as unknown[]));
-    const reviewProjection = this.reviewSessions.summaryProjectionData();
+    let rowIdsJson: string | undefined;
+    const getRowIdsJson = () => (rowIdsJson ??= JSON.stringify(rows.map((row) => row.id)));
+    const reviewProjection = rows.length
+      ? this.reviewSessions.summaryProjectionData(getRowIdsJson)
+      : { links: new Map(), summaries: new Map() };
     const context: SessionSummaryContext = {
       rows: new Map(rows.map((row) => [row.id, row])),
       runnerProtocols: new Map((this.stmt("SELECT runner_id,protocol_version FROM runners").all() as
@@ -14348,7 +14352,7 @@ export class ControlPlaneDb {
       fullControlCampaignStatuses: new Map(),
       reviewLinks: reviewProjection.links,
       reviewSummaries: reviewProjection.summaries,
-      reviewPolicies: this.reviewSettings.allSessionPolicies(includeArchived),
+      reviewPolicies: rows.length ? this.reviewSettings.sessionPoliciesFor(getRowIdsJson) : new Map(),
       pullRequestWatches: this.pullRequestWatches.allVisible(),
     };
     const loadMissingAncestry = (seedIds: Iterable<string>): void => {
@@ -14431,6 +14435,11 @@ export class ControlPlaneDb {
         if (request.type === "generic" && !context.rows.has(request.session_id)) missingRequestIds.add(request.session_id);
       }
       loadMissingAncestry(missingRequestIds);
+      if (missingRequestIds.size) {
+        for (const [id, link] of this.reviewSessions.linksFor(JSON.stringify([...missingRequestIds]))) {
+          context.reviewLinks.set(id, link);
+        }
+      }
       for (const request of requests) {
         if (request.type === "typed") {
           const counts=context.campaignRequests.get(request.controlling_session_id!);
@@ -31478,12 +31487,27 @@ export class ControlPlaneDb {
       audience: row.summary_audience,
       agentId: row.agent_id,
       agentName: row.summary_agent_name,
+      providerAccountId: row.provider_account_id ?? undefined,
+      providerAccountLabel: row.provider_account_label ?? undefined,
+      providerAccountAutomaticallySelected: row.provider_account_automatically_selected === 1 || undefined,
       title: row.title,
       titleSource: (row.title_source as SessionTitleSource | null) ?? "generated",
+      providerUpdatedAt: row.provider_updated_at ?? undefined,
+      backgroundWorkState: row.background_work_state ? parseBackgroundWorkState(row.background_work_state) : undefined,
+      backgroundFollowUp: row.background_follow_up ? normalizeBackgroundFollowUp(parseJson(row.background_follow_up)) : undefined,
+      backgroundWorkTracking: row.background_work_tracking ? parseBackgroundWorkTracking(row.background_work_tracking) : undefined,
+      historyQuarantine: row.history_quarantine ? parseHistoryQuarantine(row.history_quarantine) : undefined,
+      worktreeRecovery,
+      queueHold,
+      holds: worktreeRecovery || queueHold ? sessionHolds({ worktreeRecovery, queueHold }, context.heldResumes.get(row.id)) : undefined,
+      backgroundDeliveries: deliveries?.length ? deliveries : undefined,
       backgroundJobsAvailable: row.summary_jobs === 1,
       status,
       column: (row.board_column as BoardColumn | null) ?? columnForStatus(status),
+      capacityWait: status === "queued" && row.capacity_wait ? parseJson<SessionView["capacityWait"]>(row.capacity_wait) ?? undefined : undefined,
       parentSessionId: row.parent_session_id ?? null,
+      roleConversion: row.summary_conversion ? JSON.parse(row.summary_conversion) as SessionView["roleConversion"] : undefined,
+      maxChildSessions: row.max_child_sessions ?? undefined,
       liveChildCapacity: {
         limit: row.max_child_sessions ?? DEFAULT_LIVE_CHILD_LIMIT,
         occupied: row.summary_children,
@@ -31491,9 +31515,16 @@ export class ControlPlaneDb {
       },
       parentControl: row.parent_control === "questions" || row.parent_control === "questions_and_approvals" ? row.parent_control : "off",
       role: row.assistant_thread_id ? "assistant" : sessionRole({ role: row.session_role as SessionRole | null, permissionMode: row.permission_mode }),
+      orchestratorPolicy: row.orchestrator_policy ? orchestratorCampaignPolicyFromJson(row.orchestrator_policy) ?? undefined : undefined,
+      campaignRequests: context.campaignRequests.get(row.id),
+      fullControlCampaignStatus: context.fullControlCampaignStatuses.get(row.id),
       useWorktree: row.use_worktree === 1,
       worktreePath: row.worktree_path,
+      worktrees: row.summary_worktree ? [JSON.parse(row.summary_worktree) as SessionWorktreeView] : undefined,
       archived: row.archived === 1,
+      archiveStatus: stopIntent?.archiveAfterStop ? stopIntent.operation.status : undefined,
+      archiveOperation: stopIntent?.archiveAfterStop ? stopIntent.operation : undefined,
+      stopOperation: stopIntent?.operation,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
       lastEventAt: row.last_event_at,
@@ -31502,6 +31533,8 @@ export class ControlPlaneDb {
       preview: row.preview,
       pendingApproval: compactRequests[0] ? { ...compactRequests[0],
         ...(compactRequests.length > 1 ? { additionalRequests: compactRequests.slice(1) } : {}) } : null,
+      pendingRequestOwners: owners,
+      attentionOwners: attentionOwners.length ? attentionOwners : undefined,
       attention: {
         version: 1,
         revision: row.summary_attention_revision ?? 0,
@@ -31519,16 +31552,27 @@ export class ControlPlaneDb {
       },
       driver: (row.driver as AgentDriverKind) ?? "acp",
       model: row.model,
+      resolvedModel: row.resolved_model ?? undefined,
       effort: row.effort,
+      serviceTier: row.service_tier ?? undefined,
       permissionMode: row.permission_mode,
       tokensIn: row.input_tokens ?? 0,
       tokensOut: row.output_tokens ?? 0,
+      contextTokensUsed: row.context_tokens_used ?? undefined,
+      contextWindow: row.context_window ?? undefined,
       costUsd: row.cost_usd ?? 0,
+      costSource: context.costSources.get(row.id),
       adopted: row.adopted === 1,
+      importLocationReady: row.adopted === 1 ? Boolean(row.workspace_path?.trim()) : undefined,
+      costBudgetUsd: row.cost_budget_usd ?? undefined,
+      costBudgetStepUsd: row.cost_budget_step_usd ?? row.cost_budget_usd ?? undefined,
+      costCheckpointsUsd: row.cost_checkpoints_usd ? ControlPlaneDb.parseCheckpoints(row.cost_checkpoints_usd) : undefined,
+      costCheckpointApprovedUsd: row.cost_checkpoint_approved_usd ?? undefined,
+      costUnpricedAcknowledged: row.cost_unpriced_ack === 1 || undefined,
+      maxToolCalls: row.max_tool_calls ?? undefined,
+      maxToolCallsStep: row.max_tool_calls_step ?? row.max_tool_calls ?? undefined,
+      toolCallCount: row.max_tool_calls != null ? row.summary_tool_calls : undefined,
     };
-    if (row.provider_account_id != null) view.providerAccountId = row.provider_account_id;
-    if (row.provider_account_label != null) view.providerAccountLabel = row.provider_account_label;
-    if (row.provider_account_automatically_selected === 1) view.providerAccountAutomaticallySelected = true;
     if (row.provider_profile_id) view.providerProfileId = row.provider_profile_id;
     if (row.provider_home_wait && status === "starting") {
       const wait = providerHomeWaitField(status, row.provider_home_wait).providerHomeWait;
@@ -31538,33 +31582,6 @@ export class ControlPlaneDb {
       const ws = worktreeSwitchField(status, row.worktree_switch).worktreeSwitch;
       if (ws) view.worktreeSwitch = ws;
     }
-    if (row.provider_updated_at != null) view.providerUpdatedAt = row.provider_updated_at;
-    if (row.background_work_state) {
-      const bws = parseBackgroundWorkState(row.background_work_state);
-      if (bws !== undefined) view.backgroundWorkState = bws;
-    }
-    if (row.background_follow_up) {
-      const bfu = normalizeBackgroundFollowUp(parseJson(row.background_follow_up));
-      if (bfu !== undefined) view.backgroundFollowUp = bfu;
-    }
-    if (row.background_work_tracking) {
-      const bwt = parseBackgroundWorkTracking(row.background_work_tracking);
-      if (bwt !== undefined) view.backgroundWorkTracking = bwt;
-    }
-    if (row.history_quarantine) {
-      const hq = parseHistoryQuarantine(row.history_quarantine);
-      if (hq !== undefined) view.historyQuarantine = hq;
-    }
-    if (worktreeRecovery) view.worktreeRecovery = worktreeRecovery;
-    if (queueHold) view.queueHold = queueHold;
-    if (worktreeRecovery || queueHold) view.holds = sessionHolds({ worktreeRecovery, queueHold }, context.heldResumes.get(row.id));
-    if (deliveries?.length) view.backgroundDeliveries = deliveries;
-    if (status === "queued" && row.capacity_wait) {
-      const cw = parseJson<SessionView["capacityWait"]>(row.capacity_wait);
-      if (cw) view.capacityWait = cw;
-    }
-    if (row.summary_conversion) view.roleConversion = JSON.parse(row.summary_conversion) as SessionView["roleConversion"];
-    if (row.max_child_sessions != null) view.maxChildSessions = row.max_child_sessions;
     const review = context.reviewLinks.get(row.id);
     if (review) {
       view.kind = "review";
@@ -31579,15 +31596,6 @@ export class ControlPlaneDb {
       const waits = this.sessionWaits.views(row.id);
       if (waits) view.waits = waits;
     }
-    if (row.orchestrator_policy) {
-      const policy = orchestratorCampaignPolicyFromJson(row.orchestrator_policy);
-      if (policy) view.orchestratorPolicy = policy;
-    }
-    const campaignReq = context.campaignRequests.get(row.id);
-    if (campaignReq) view.campaignRequests = campaignReq;
-    const fcStatus = context.fullControlCampaignStatuses.get(row.id);
-    if (fcStatus) view.fullControlCampaignStatus = fcStatus;
-    if (row.summary_worktree) view.worktrees = [JSON.parse(row.summary_worktree) as SessionWorktreeView];
     if (row.archived === 1 && row.archived_at != null) view.archivedAt = row.archived_at;
     if (row.history_pruned_at != null) {
       view.historyPruned = {
@@ -31596,36 +31604,8 @@ export class ControlPlaneDb {
         retentionDays: row.history_pruned_retention_days ?? 0,
       };
     }
-    if (stopIntent) {
-      if (stopIntent.archiveAfterStop) {
-        view.archiveStatus = stopIntent.operation.status;
-        view.archiveOperation = stopIntent.operation;
-      }
-      view.stopOperation = stopIntent.operation;
-    }
-    if (owners) view.pendingRequestOwners = owners;
-    if (attentionOwners.length) view.attentionOwners = attentionOwners;
-    if (row.resolved_model != null) view.resolvedModel = row.resolved_model;
-    if (row.service_tier != null) view.serviceTier = row.service_tier;
-    if (row.context_tokens_used != null) view.contextTokensUsed = row.context_tokens_used;
-    if (row.context_window != null) view.contextWindow = row.context_window;
-    const costSource = context.costSources.get(row.id);
-    if (costSource !== undefined) view.costSource = costSource;
     const liveIn = row.live_input_tokens ?? 0, liveOut = row.live_output_tokens ?? 0, liveCost = row.live_cost_usd ?? 0;
     if (liveIn || liveOut || liveCost) view.liveUsage = { tokensIn: liveIn, tokensOut: liveOut, costUsd: liveCost };
-    if (row.adopted === 1) view.importLocationReady = Boolean(row.workspace_path?.trim());
-    if (row.cost_budget_usd != null) view.costBudgetUsd = row.cost_budget_usd;
-    const budgetStep = row.cost_budget_step_usd ?? row.cost_budget_usd;
-    if (budgetStep != null) view.costBudgetStepUsd = budgetStep;
-    if (row.cost_checkpoints_usd) view.costCheckpointsUsd = ControlPlaneDb.parseCheckpoints(row.cost_checkpoints_usd);
-    if (row.cost_checkpoint_approved_usd != null) view.costCheckpointApprovedUsd = row.cost_checkpoint_approved_usd;
-    if (row.cost_unpriced_ack === 1) view.costUnpricedAcknowledged = true;
-    if (row.max_tool_calls != null) {
-      view.maxToolCalls = row.max_tool_calls;
-      view.toolCallCount = row.summary_tool_calls;
-    }
-    const toolStep = row.max_tool_calls_step ?? row.max_tool_calls;
-    if (toolStep != null) view.maxToolCallsStep = toolStep;
     if (!controller) {
       const actions = view.attention!.humanActions;
       if (view.historyQuarantine) actions.push({ requestId: "history-recovery", rank: 0, requestedAt: view.historyQuarantine.detectedAt });

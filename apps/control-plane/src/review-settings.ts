@@ -137,13 +137,14 @@ export class ReviewSettingsStore {
     return JSON.parse(row.policy) as SessionReviewPolicySnapshot;
   }
 
-  /** Bulk preload of captured review policies for session summaries. */
-  allSessionPolicies(includeArchived = true): Map<string, SessionReviewPolicySnapshot> {
-    const rows = (includeArchived
-      ? this.stmt("SELECT session_id, policy FROM session_review_policy_snapshots").all()
-      : this.stmt("SELECT p.session_id, p.policy FROM session_review_policy_snapshots p JOIN sessions s ON s.id=p.session_id WHERE s.archived=0").all()
-    ) as Array<{ session_id: string; policy: string }>;
+  /** Bulk preload of captured review policies scoped to the in-scope session IDs. */
+  sessionPoliciesFor(sessionIdsJson: string | (() => string)): Map<string, SessionReviewPolicySnapshot> {
     const policies = new Map<string, SessionReviewPolicySnapshot>();
+    if (this.stmt("SELECT 1 FROM session_review_policy_snapshots LIMIT 1").get() === undefined) return policies;
+    const idsJson = typeof sessionIdsJson === "function" ? sessionIdsJson() : sessionIdsJson;
+    const rows = this.stmt(
+      "SELECT session_id, policy FROM session_review_policy_snapshots WHERE session_id IN (SELECT value FROM json_each(?))",
+    ).all(idsJson) as Array<{ session_id: string; policy: string }>;
     for (const row of rows) policies.set(row.session_id, JSON.parse(row.policy) as SessionReviewPolicySnapshot);
     return policies;
   }

@@ -132,3 +132,64 @@ test("only runner-scoped deferred transaction boundaries acquire write intent", 
   }, () => {});
   assert.deepEqual(calls, ["BEGIN", "BEGIN IMMEDIATE", "BEGIN IMMEDIATE", "BEGIN; SELECT 1; COMMIT"]);
 });
+
+test("replaced statement methods and replaced prepare retain fault injection and retry behavior", async () => {
+  let nativeCalls = 0;
+  let replacedRunCalls = 0;
+  let replacedGetCalls = 0;
+  let replacedAllCalls = 0;
+  const rawDb = {
+    prepare() {
+      return {
+        run() { nativeCalls++; return { changes: 1 }; },
+        get() { nativeCalls++; return { ok: 1 }; },
+        all() { nativeCalls++; return [{ ok: 1 }]; },
+      };
+    },
+    exec() {},
+  };
+  const db = runnerRetryConnection(rawDb as unknown as DatabaseSync);
+  const stmt = db.prepare("SELECT 1") as unknown as {
+    run: () => unknown;
+    get: () => unknown;
+    all: () => unknown;
+  };
+  stmt.run = () => {
+    replacedRunCalls++;
+    if (replacedRunCalls === 1) throw busy;
+    return { changes: 2 };
+  };
+  stmt.get = () => { replacedGetCalls++; return { ok: 2 }; };
+  stmt.all = () => { replacedAllCalls++; return [{ ok: 2 }]; };
+
+  assert.deepEqual(stmt.get(), { ok: 2 });
+  assert.deepEqual(stmt.all(), [{ ok: 2 }]);
+  await withRunnerPersistenceRetry(async () => {
+    assert.deepEqual(stmt.run(), { changes: 2 });
+  }, () => {});
+  assert.equal(nativeCalls, 0);
+  assert.equal(replacedRunCalls, 2);
+  assert.equal(replacedGetCalls, 1);
+  assert.equal(replacedAllCalls, 1);
+
+  let patchedPrepareCount = 0;
+  let patchedRunCalls = 0;
+  rawDb.prepare = () => {
+    patchedPrepareCount++;
+    return {
+      run() {
+        patchedRunCalls++;
+        if (patchedRunCalls === 1) throw busy;
+        return { changes: 3 };
+      },
+      get() { return { ok: 3 }; },
+      all() { return [{ ok: 3 }]; },
+    };
+  };
+  const patchedStmt = db.prepare("SELECT 2");
+  await withRunnerPersistenceRetry(async () => {
+    assert.deepEqual(patchedStmt.run(), { changes: 3 });
+  }, () => {});
+  assert.equal(patchedPrepareCount, 1);
+  assert.equal(patchedRunCalls, 2);
+});

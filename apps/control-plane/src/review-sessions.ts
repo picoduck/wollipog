@@ -192,17 +192,19 @@ export class ReviewSessions {
     return this.stmt("SELECT * FROM review_sessions WHERE review_session_id=?").get(reviewSessionId) as Row | undefined;
   }
 
-  /** Bulk summary projection data in one read, omitting large output/verdict/findings payloads. */
-  summaryProjectionData(): { links: Map<string, ReviewSessionLink>; summaries: Map<string, ReviewRunsSummary> } {
-    const rows = this.stmt(
-      `SELECT review_session_id, requester_session_id, repository, pr_number, head_sha, reviewer,
-        state, updated_at, continuation_updated_at FROM review_sessions`,
-    ).all() as Array<Pick<Row,
-      "review_session_id" | "requester_session_id" | "repository" | "pr_number" | "head_sha" | "reviewer" |
-      "state" | "updated_at"
-    > & { continuation_updated_at: number | null }>;
+  private hasAny(): boolean {
+    return this.stmt("SELECT 1 FROM review_sessions LIMIT 1").get() !== undefined;
+  }
+
+  private queryLinks(sessionIdsJson: string): Map<string, ReviewSessionLink> {
     const links = new Map<string, ReviewSessionLink>();
-    const summaries = new Map<string, ReviewRunsSummary>();
+    const rows = this.stmt(
+      `SELECT review_session_id, requester_session_id, repository, pr_number, head_sha, reviewer
+        FROM review_sessions
+        WHERE review_session_id IN (SELECT value FROM json_each(?))`,
+    ).all(sessionIdsJson) as Array<Pick<Row,
+      "review_session_id" | "requester_session_id" | "repository" | "pr_number" | "head_sha" | "reviewer"
+    >>;
     for (const row of rows) {
       links.set(row.review_session_id, {
         requesterSessionId: row.requester_session_id,
@@ -210,16 +212,32 @@ export class ReviewSessions {
         headSha: row.head_sha,
         reviewer: row.reviewer,
       });
-      const rowUpdatedAt = Math.max(row.updated_at, row.continuation_updated_at ?? 0);
-      const active = row.state === "requested" || row.state === "running" ? 1 : 0;
-      const existing = summaries.get(row.requester_session_id);
-      if (existing) {
-        existing.count += 1;
-        existing.active += active;
-        if (rowUpdatedAt > existing.updatedAt) existing.updatedAt = rowUpdatedAt;
-      } else {
-        summaries.set(row.requester_session_id, { count: 1, active, updatedAt: rowUpdatedAt });
-      }
+    }
+    return links;
+  }
+
+  /** Bulk review-session link lookup scoped to a JSON array of session IDs. */
+  linksFor(sessionIdsJson: string | (() => string)): Map<string, ReviewSessionLink> {
+    if (!this.hasAny()) return new Map();
+    return this.queryLinks(typeof sessionIdsJson === "function" ? sessionIdsJson() : sessionIdsJson);
+  }
+
+  /** Bulk summary projection data scoped to the in-scope session IDs (omitting large payload columns
+   * and unrelated requesters while retaining all historical attempts for every in-scope requester). */
+  summaryProjectionData(sessionIdsJson: string | (() => string)): { links: Map<string, ReviewSessionLink>; summaries: Map<string, ReviewRunsSummary> } {
+    const summaries = new Map<string, ReviewRunsSummary>();
+    if (!this.hasAny()) return { links: new Map(), summaries };
+    const idsJson = typeof sessionIdsJson === "function" ? sessionIdsJson() : sessionIdsJson;
+    const links = this.queryLinks(idsJson);
+    const rows = this.stmt(
+      `SELECT requester_session_id, COUNT(*) AS count, COALESCE(SUM(state IN ${ACTIVE}), 0) AS active,
+        MAX(MAX(updated_at, COALESCE(continuation_updated_at, 0))) AS updated_at
+        FROM review_sessions
+        WHERE requester_session_id IN (SELECT value FROM json_each(?))
+        GROUP BY requester_session_id`,
+    ).all(idsJson) as Array<{ requester_session_id: string; count: number; active: number; updated_at: number | null }>;
+    for (const row of rows) {
+      summaries.set(row.requester_session_id, { count: row.count, active: row.active, updatedAt: row.updated_at ?? 0 });
     }
     return { links, summaries };
   }

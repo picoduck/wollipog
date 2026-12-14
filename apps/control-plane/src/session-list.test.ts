@@ -33,10 +33,12 @@ function instrumentSqliteConnection(db: ControlPlaneDb): {
   reset(): void;
   prepares(): number;
   executions(): number;
+  reviewRows(): number;
 } {
   let prepareCount = 0;
   let execCount = 0;
-  const wrapStmt = (statement: Record<string, unknown>): void => {
+  let reviewRowsReturned = 0;
+  const wrapStmt = (statement: Record<string, unknown>, isReviewQuery = false): void => {
     if (statement.__instrumented) return;
     statement.__instrumented = true;
     for (const method of ["all", "get", "run"] as const) {
@@ -44,14 +46,18 @@ function instrumentSqliteConnection(db: ControlPlaneDb): {
       if (typeof original !== "function") continue;
       statement[method] = (...args: unknown[]) => {
         execCount++;
-        return (original as (...a: unknown[]) => unknown).apply(statement, args);
+        const result = (original as (...a: unknown[]) => unknown).apply(statement, args);
+        if (isReviewQuery && method === "all" && Array.isArray(result)) reviewRowsReturned += result.length;
+        return result;
       };
     }
   };
-  const inspectMap = (map: unknown): void => {
+  const inspectMap = (map: unknown, isReviewStore = false): void => {
     if (!(map instanceof Map)) return;
     for (const value of map.values()) {
-      if (value && typeof value === "object") wrapStmt(value as Record<string, unknown>);
+      if (value && typeof value === "object") {
+        wrapStmt(value as Record<string, unknown>, isReviewStore);
+      }
     }
   };
   const internal = db as unknown as {
@@ -64,11 +70,11 @@ function instrumentSqliteConnection(db: ControlPlaneDb): {
   };
   inspectMap(internal.stmts);
   inspectMap(internal.arrayStmts);
-  inspectMap(internal.reviewSessions.statements);
+  inspectMap(internal.reviewSessions.statements, true);
   inspectMap(internal.reviewSettings.statements);
   inspectMap(internal.pullRequestWatches.statements);
   const origPrepare = internal.db.prepare.bind(internal.db);
-  const wrappedDb = new Proxy(internal.db, {
+  const wrapDbProxy = (isReviewStore: boolean): DatabaseSync => new Proxy(internal.db, {
     get(target, prop) {
       if (prop === "prepare") {
         return (sql: string) => {
@@ -81,7 +87,9 @@ function instrumentSqliteConnection(db: ControlPlaneDb): {
               if (member === "all" || member === "get" || member === "run") {
                 return (...args: unknown[]) => {
                   execCount++;
-                  return Reflect.apply(value, stmtTarget, args);
+                  const result = Reflect.apply(value, stmtTarget, args);
+                  if (isReviewStore && member === "all" && Array.isArray(result)) reviewRowsReturned += result.length;
+                  return result;
                 };
               }
               return value.bind(stmtTarget);
@@ -93,14 +101,16 @@ function instrumentSqliteConnection(db: ControlPlaneDb): {
       return typeof value === "function" ? value.bind(target) : value;
     },
   });
+  const wrappedDb = wrapDbProxy(false);
   internal.db = wrappedDb;
-  internal.reviewSessions.sql = wrappedDb;
+  internal.reviewSessions.sql = wrapDbProxy(true);
   internal.reviewSettings.sql = wrappedDb;
   internal.pullRequestWatches.sql = wrappedDb;
   return {
-    reset() { prepareCount = 0; execCount = 0; },
+    reset() { prepareCount = 0; execCount = 0; reviewRowsReturned = 0; },
     prepares() { return prepareCount; },
     executions() { return execCount; },
+    reviewRows() { return reviewRowsReturned; },
   };
 }
 
@@ -111,10 +121,10 @@ test("summary SQL count stays constant and heavy fields remain on detail", () =>
       seedSessionList(db, count);
       db.raw().prepare("UPDATE sessions SET agent_capabilities=?, worktrees=? WHERE id='s-0'")
         .run(JSON.stringify({ slashCommands: [{ name: "large", description: "x".repeat(1_000_000) }] }), "[]");
-      // Clear cached statements on fresh open, warm once, then verify zero prepares + constant executions.
-      const spy = instrumentSqliteConnection(db);
+      // Warm statement caches BEFORE instrumenting so the spy also proves executions on pre-cached
+      // statements are observed through the retry proxy.
       db.listSessionSummaries(sessionListPrincipal);
-      spy.reset();
+      const spy = instrumentSqliteConnection(db);
       const summaries = db.listSessionSummaries(sessionListPrincipal);
       const result = { prepares: spy.prepares(), executions: spy.executions(), summaries };
       assert.equal(result.summaries.length, count);
@@ -124,6 +134,19 @@ test("summary SQL count stays constant and heavy fields remain on detail", () =>
       assert.equal(row.worktrees, undefined);
       assert.ok(JSON.stringify(row).length < 4000);
       assert.equal(db.getSession("s-0")!.agentCapabilities?.slashCommands?.[0]?.description?.length, 1_000_000);
+      // Pin own-property presence parity for optional fields initialized to undefined vs conditionally omitted.
+      for (const key of [
+        "worktrees", "stopOperation", "archiveStatus", "archiveOperation", "costSource",
+        "maxToolCalls", "maxToolCallsStep", "toolCallCount", "providerAccountId", "resolvedModel",
+      ]) {
+        assert.equal(Object.hasOwn(row, key), true, `expected summary to own optional key ${key}`);
+      }
+      for (const key of [
+        "providerProfileId", "providerHomeWait", "worktreeSwitch", "kind", "review",
+        "reviewRuns", "reviewPolicy", "pullRequestWatch", "waits", "archivedAt", "historyPruned", "liveUsage",
+      ]) {
+        assert.equal(Object.hasOwn(row, key), false, `expected summary to omit conditional key ${key} when absent`);
+      }
       return { prepares: result.prepares, executions: result.executions };
     } finally { db.close(); }
   };
@@ -131,8 +154,73 @@ test("summary SQL count stays constant and heavy fields remain on detail", () =>
   const large = measure(2000);
   assert.equal(small.prepares, 0, "warm summary reads must reuse cached prepared statements");
   assert.equal(large.prepares, 0, "warm summary reads must reuse cached prepared statements");
+  assert.ok(small.executions >= 6, `expected pre-cached statements to be counted, got ${small.executions}`);
   assert.equal(large.executions, small.executions, "summary SQL execution count must be independent of session count");
-  assert.ok(large.executions <= 10, `expected <= 10 total SQL executions, got ${large.executions}`);
+  assert.ok(large.executions <= 11, `expected <= 11 total SQL executions, got ${large.executions}`);
+});
+
+test("summary review projection scopes reads to in-scope sessions while keeping all requester history", () => {
+  const measureReviewTransfer = (unrelatedCompletedReviews: number) => {
+    const db = ControlPlaneDb.open(":memory:");
+    try {
+      seedSessionList(db, 3);
+      db.createSession({
+        id: "archived-requester", runnerId: "r", workspaceId: null, agentId: null, title: "Archived Requester",
+        useWorktree: false, driver: "codex-app-server", config: {}, now: 500,
+      });
+      db.setSessionArchived("archived-requester", true, 501);
+      for (let i = 0; i < unrelatedCompletedReviews; i++) {
+        const reviewId = `unrelated-rev-${i}`;
+        db.createReviewSession({
+          id: reviewId, runnerId: "r", workspaceId: null, agentId: null, title: `Unrelated ${i}`,
+          useWorktree: false, driver: "claude-code", config: {}, now: 600 + i,
+          parentSessionId: "archived-requester",
+        }, {
+          requesterSessionId: "archived-requester",
+          pullRequest: { repository: "owner/repo", number: i + 1 },
+          headSha: "b".repeat(40),
+          reviewer: "claude-code",
+        });
+        db.setSessionArchived(reviewId, true, 700 + i);
+      }
+      // Two historical reviews (one archived, one live) for in-scope requester s-0 must both count in reviewRuns.
+      db.createReviewSession({
+        id: "in-scope-archived-rev", runnerId: "r", workspaceId: null, agentId: null, title: "Old Review",
+        useWorktree: false, driver: "claude-code", config: {}, now: 2000,
+        parentSessionId: "s-0",
+      }, {
+        requesterSessionId: "s-0",
+        pullRequest: { repository: "owner/repo", number: 99 },
+        headSha: "c".repeat(40),
+        reviewer: "claude-code",
+      });
+      db.reviewSessions.abandon("in-scope-archived-rev", "superseded", 2001, false);
+      db.setSessionArchived("in-scope-archived-rev", true, 2002);
+      db.createReviewSession({
+        id: "in-scope-live-rev", runnerId: "r", workspaceId: null, agentId: null, title: "Live Review",
+        useWorktree: false, driver: "claude-code", config: {}, now: 2003,
+        parentSessionId: "s-0",
+      }, {
+        requesterSessionId: "s-0",
+        pullRequest: { repository: "owner/repo", number: 99 },
+        headSha: "d".repeat(40),
+        reviewer: "claude-code",
+      });
+
+      const spy = instrumentSqliteConnection(db);
+      const summaries = db.listSessionSummaries(sessionListPrincipal);
+      const s0 = summaries.find((s) => s.id === "s-0")!;
+      assert.deepEqual(s0.reviewRuns, { count: 2, active: 1, updatedAt: 2003 });
+      assert.equal(summaries.find((s) => s.id === "in-scope-live-rev")!.kind, "review");
+      assert.equal(summaries.find((s) => s.id === "in-scope-archived-rev"), undefined);
+      return spy.reviewRows();
+    } finally { db.close(); }
+  };
+
+  const baselineRows = measureReviewTransfer(0);
+  const crowdedRows = measureReviewTransfer(150);
+  assert.equal(baselineRows, 2, "only the 1 live review link + 1 aggregated requester summary row should transfer");
+  assert.equal(crowdedRows, baselineRows, "unrelated archived review history must not transfer during summary reads");
 });
 
 test("summary review, policy, watch, wait, and archived-ancestor projections match detail with constant SQL", () => {
