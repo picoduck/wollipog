@@ -197,6 +197,9 @@ function prepareCampaignNamespace(
   if (lstatSync(packedRefs, { throwIfNoEntry: false })) args.push("--ro-bind", source(packedRefs, false), packedRefs);
   // The approved setup install left its lockfile verification record here. Mount it read-only in
   // every namespace, after the writable worktree, so confined scripts cannot forge a passing check.
+  // Like the store beside it, the record carries no authority beyond the worktree: the offline
+  // install can only link packages that are already in the worktree-local store, and the provider
+  // that could edit the record outside this namespace can already write node_modules directly.
   const cache = campaignPackageCache(root);
   if (lstatSync(cache, { throwIfNoEntry: false })) args.push("--ro-bind", source(cache, true), cache);
   args.push("--setenv", "HOME", "/command-home", "--setenv", "TMPDIR", "/tmp",

@@ -385,6 +385,24 @@ test("the local broker runs project code and Git without ambient credentials or 
     assert.equal(readFileSync(lockfile, "utf8"), locked);
     assert.deepEqual(cacheEntries(), verified);
 
+    // The record covers the versions the approved setup verified. A consistent manifest and
+    // lockfile that select a different registry version need a fresh release-age check, which
+    // cannot run offline.
+    const bumpedLock = locked.replaceAll("broker-darwin-fixture@1.0.0", "broker-darwin-fixture@1.0.1")
+      .replace(/(broker-darwin-fixture:\n\s+specifier: )1\.0\.0(\n\s+version: )1\.0\.0/u, "$11.0.1$21.0.1");
+    assert.notEqual(bumpedLock, locked);
+    assert.doesNotMatch(bumpedLock, /broker-darwin-fixture@1\.0\.0|specifier: 1\.0\.0/u);
+    writeFileSync(lockfile, bumpedLock);
+    writeFileSync(packageJson, JSON.stringify({ ...manifest, optionalDependencies: { "broker-darwin-fixture": "1.0.1" } }));
+    linkPnpm();
+    const reverify = await runCampaignCommand(install, isolation);
+    assert.equal(reverify.outcome, "finished", JSON.stringify(reverify));
+    assert.notEqual(reverify.exitCode, 0);
+    assert.match(reverify.output, /ERR_PNPM_NO_OFFLINE_META/u);
+    assert.equal(readFileSync(lockfile, "utf8"), bumpedLock);
+    assert.deepEqual(cacheEntries(), verified);
+    writeFileSync(lockfile, locked);
+
     writeFileSync(packageJson, JSON.stringify({ ...manifest, dependencies: { "broker-fixture": "9.0.0" } }));
     linkPnpm();
     const drift = await runCampaignCommand(install, isolation);
