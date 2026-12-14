@@ -1,3 +1,4 @@
+import { preparedWslLaunchArgs } from "./test-support/wsl-bwrap-launch.js";
 import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -7,7 +8,6 @@ import { spawnSync } from "@wollipog/test-support/bounded-child-process";
 import {
   WSL_BWRAP_LAUNCHER_PATH,
   WSL_BWRAP_LAUNCHER_SOURCE_PATH,
-  buildWslBwrapLaunchArgs,
   buildWslBwrapPrepareArgs,
   parseWslBwrapPreparation,
   wslBwrapSessionRoot,
@@ -72,7 +72,7 @@ test("WSL launcher argv keeps paths and provider arguments as native boundaries"
     binds: [{ mode: "rw", source: { path: "/state/one", identity: "7:8:9" },
       target: { path: "/home/user name/.codex/sessions", identity: "a:b:c" } }],
   }));
-  const launch = buildWslBwrapLaunchArgs({
+  const launch = preparedWslLaunchArgs({
     distro: "Ubuntu Dev", bwrap: "/usr/bin/bwrap", preparation,
     network: "deny", pidfile: "/tmp/wlp.pgid", command: "/usr/bin/provider",
     args: ["value with spaces", "$(not-code)", "line one\nline two"],
@@ -122,7 +122,7 @@ test("target launcher refuses a prepare-to-launch directory replacement", { skip
   const plan = parseWslBwrapPreparation(prepared.stdout);
   renameSync(f.cwd, `${f.cwd}-original`);
   mkdirSync(f.cwd);
-  const wslArgs = buildWslBwrapLaunchArgs({
+  const wslArgs = preparedWslLaunchArgs({
     distro: "fixture", launcher: f.launcher, bwrap: "/usr/bin/bwrap", preparation: plan,
     network: "inherit", pidfile: join(f.root, "provider.pgid"), command: "/bin/true", args: [],
   });

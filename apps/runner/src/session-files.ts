@@ -484,7 +484,7 @@ function nativeSearch(root: string, query: string): WorkspaceReferenceSearch {
 }
 
 /** Files and folders whose path contains the lower-cased query, the first ones visited. */
-function containingQuery(visit: WorkspaceVisit, query: string): WorkspaceReferenceSearch {
+export function containingQuery(visit: WorkspaceVisit, query: string): WorkspaceReferenceSearch {
   const matches = visit.entries.filter((candidate) => candidate.path.toLocaleLowerCase().includes(query));
   return {
     results: matches.slice(0, MAX_WORKSPACE_REFERENCE_SEARCH_RESULTS),
@@ -575,14 +575,6 @@ export function parseWslWorkspaceVisit(output: string, visitCap = WORKSPACE_SEAR
     if (path) entries.push({ path, isDirectory: type === "d" });
   }
   return { entries, truncated: rows.length > visitCap };
-}
-
-export function parseWslWorkspaceReferenceSearch(
-  output: string,
-  query: string,
-  visitCap = WORKSPACE_SEARCH_VISIT_CAP,
-): WorkspaceReferenceSearch {
-  return containingQuery(parseWslWorkspaceVisit(output, visitCap), query);
 }
 
 async function wslRootFingerprint(distro: string, root: string): Promise<string> {

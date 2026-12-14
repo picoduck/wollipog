@@ -12,6 +12,7 @@ import type { SpawnIsolation } from "./spawn.js";
 import { materializeWindowsJobLauncher } from "./windows-job.js";
 import { wslAgentControlLaunch } from "./agent-control.js";
 import {
+  buildPreparedWslBwrapArgs,
   cleanupWslBwrapSessionState,
   prepareWslBwrapIsolation,
   provisionWslBwrapSessionState,
@@ -1009,15 +1010,7 @@ export async function resolveExecutionIsolation(
       backend: "wsl-bwrap",
       distro: context.distro,
       command: WSL_BWRAP_LAUNCHER_PATH,
-      args: [
-        "launch", "--bwrap", bridge.bwrapRuntime,
-        "--home", preparation.home.path, preparation.home.identity,
-        "--cwd", preparation.cwd.path, preparation.cwd.identity,
-        "--network", policy.network,
-        ...preparation.binds.flatMap((bind) => [
-          `--${bind.mode}`, bind.source.path, bind.source.identity, bind.target.path, bind.target.identity,
-        ]),
-      ],
+      args: buildPreparedWslBwrapArgs(preparation, bridge.bwrapRuntime, policy.network),
       cwd: preparation.cwd.path,
       network: policy.network,
       wslAgentControl: bridge,

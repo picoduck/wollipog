@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { AgentDefinition, MachineSkillCandidate } from "@wollipog/protocol";
 import { adoptMachineSkill, type SkillAdoptionOptions } from "./skill-adoption.js";
-import { listSkillAdoptionRecovery, restoreSkillAdoptionRecovery } from "./skill-adoption-recovery.js";
+import { listSkillAdoptionRecoveryWithWsl, restoreSkillAdoptionRecovery } from "./skill-adoption-recovery.js";
 import {
   recoveryState,
   type PlatformAdoptionOutcome,
@@ -155,7 +155,7 @@ function recoveryHelper(byDirectory: Record<string, RecoveryDirectoryFacts>, res
   return { helper, restores, inspections };
 }
 
-test("helper recovery listing validates each journal before deriving its state", () => {
+test("helper recovery listing validates each journal before deriving its state", async () => {
   const { helper } = recoveryHelper({
     ".codex/skills": { parentIdentity: "7:1", truncated: true, journals: [
       journal(),
@@ -167,7 +167,7 @@ test("helper recovery listing validates each journal before deriving its state",
         { operationId: "423e4567-e89b-42d3-a456-426614174000", sourceDirectory: ".agents/skills" }),
     ] },
   });
-  const listed = listSkillAdoptionRecovery("/home/user", "/data", agents, [], { platform: "darwin", helper });
+  const listed = (await listSkillAdoptionRecoveryWithWsl("/home/user", "/data", agents, [], undefined, { platform: "darwin", helper }));
   assert.equal(listed.truncated, true);
   assert.deepEqual(listed.operations.map((entry) => [entry.operationId.slice(0, 1), entry.state]), [
     ["1", "managed_linked"],
@@ -177,13 +177,13 @@ test("helper recovery listing validates each journal before deriving its state",
   assert.equal(listed.operations[1]!.detail, "The journal could not be inspected safely.");
 });
 
-test("helper recovery keeps copied operation IDs visible but not restorable", () => {
+test("helper recovery keeps copied operation IDs visible but not restorable", async () => {
   const { helper, restores } = recoveryHelper({
     ".codex/skills": { parentIdentity: "7:1", truncated: false, journals: [journal()] },
     ".agents/skills": { parentIdentity: "8:1", truncated: false, journals: [
       journal({}, { sourceDirectory: ".agents/skills", parentIdentity: "8:1" })] },
   });
-  const listed = listSkillAdoptionRecovery("/home/user", "/data", agents, [], { platform: "darwin", helper });
+  const listed = (await listSkillAdoptionRecoveryWithWsl("/home/user", "/data", agents, [], undefined, { platform: "darwin", helper }));
   assert.deepEqual(listed.operations.map((entry) => entry.state), ["blocked"]);
   assert.match(listed.operations[0]!.detail, /more than one recovery journal/u);
   const restored = restoreSkillAdoptionRecovery({ home: "/home/user", dataDir: "/data", agents, operationId,

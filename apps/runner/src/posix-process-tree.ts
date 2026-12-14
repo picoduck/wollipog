@@ -98,16 +98,8 @@ export function listMarkedProcessIds(table: PosixProcessTable): Promise<PosixMar
   return listEnvironmentMarkedProcessIds(table, DESCENDANT_MARKER_ENV);
 }
 
-/** Parse the macOS/BSD `ps eww` form. Command arguments precede the appended environment, so use
- * the final marker-shaped token and do not treat an earlier argv decoy as ownership evidence. */
-export function parsePosixMarkedProcessIds(
-  output: string,
-  table: PosixProcessTable,
-): PosixMarkedProcessIds {
-  return parseEnvironmentMarkedProcessIds(output, table, DESCENDANT_MARKER_ENV);
-}
-
-function parseEnvironmentMarkedProcessIds(
+/** Parse appended ps environment tokens, ignoring earlier argv decoys. */
+export function parseEnvironmentMarkedProcessIds(
   output: string,
   table: PosixProcessTable,
   environmentName: string,

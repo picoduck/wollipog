@@ -36,7 +36,7 @@ import {
   WSL_AGENT_CONTROL_PRIVATE_SOCKET,
   type WslAgentControlLaunch,
 } from "./wsl-agent-control.js";
-import { buildWslBwrapRelayArgs } from "./wsl-bwrap-launcher.js";
+import { buildWslBwrapCommandArgs, buildWslBwrapRelayArgs } from "./wsl-bwrap-launcher.js";
 import {
   cancelClaudeNamespaceProvider,
   claudeNamespaceFor,
@@ -731,8 +731,10 @@ export function spawnAgent(opts: SpawnAgentOptions): AgentProcess {
       if (!relayDirectory) throw new Error("target-local WSL launcher is missing its pinned session directory");
       const pidfile = wslProviderPidfile(relayDirectory);
       file = "wsl.exe";
-      args = ["-d", isolation.distro, "--cd", isolation.cwd, "--exec", isolation.command,
-        ...isolation.args, "--pidfile", pidfile, "--", ...target];
+      args = buildWslBwrapCommandArgs({
+        distro: isolation.distro, cwd: isolation.cwd, launcher: isolation.command,
+        launchArgs: isolation.args, pidfile, command: target[0]!, args: target.slice(1),
+      });
       cwd = undefined;
       shell = false;
       wslReap = { distro: isolation.distro, pidfile };
