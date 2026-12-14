@@ -193,14 +193,16 @@ test("setup copies only ignored files and runs steps sequentially in the worktre
   assert.equal(JSON.stringify(state).includes("SECRET=not-logged"), false);
 });
 
-test("only the approved frozen pnpm step seeds the campaign store", { skip: process.platform === "win32" }, async (t) => {
+test("only the approved frozen pnpm step seeds the campaign store and cache", { skip: process.platform === "win32" }, async (t) => {
   const root = await mkdtemp(join(tmpdir(), "wollipog-setup-pnpm-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const store = join(root, "node_modules/.wollipog-pnpm-store");
-  await writeFile(join(root, "pnpm"), "#!/bin/sh\nprintf '%s\\n' \"$PNPM_CONFIG_STORE_DIR\" >> stores.txt\n", { mode: 0o700 });
+  const cache = join(root, "node_modules/.wollipog-pnpm-cache");
+  await writeFile(join(root, "pnpm"),
+    "#!/bin/sh\nprintf '%s %s\\n' \"$PNPM_CONFIG_STORE_DIR\" \"${PNPM_CONFIG_CACHE_DIR:-unset}\" >> stores.txt\n", { mode: 0o700 });
   const state = await runWorktreeSetup({
     context: native, primaryCheckout: root, worktreePath: root, branch: "agent/test",
-    campaignPnpmStore: store,
+    campaignPnpm: { storeDir: store, cacheDir: cache },
     environment: { PATH: root, PNPM_CONFIG_STORE_DIR: "normal-store" },
     config: {
       version: 1, copyFiles: [], environment: {},
@@ -211,7 +213,7 @@ test("only the approved frozen pnpm step seeds the campaign store", { skip: proc
     },
   });
   assert.equal(state.status, "completed", state.error);
-  assert.equal(await readFile(join(root, "stores.txt"), "utf8"), `${store}\nnormal-store\n`);
+  assert.equal(await readFile(join(root, "stores.txt"), "utf8"), `${store} ${cache}\nnormal-store unset\n`);
 });
 
 test("execution isolation is prepared after copies and supplies the step environment", async (t) => {

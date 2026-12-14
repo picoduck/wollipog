@@ -9,6 +9,7 @@ import type { BwrapSpawnIsolation } from "./spawn.js";
 
 const REFUSAL = "A confined command requires a protected native Linux worktree and a usable runner sandbox.";
 const PNPM_STORE = "node_modules/.wollipog-pnpm-store";
+const PNPM_CACHE = "node_modules/.wollipog-pnpm-cache";
 
 export function campaignBrokerNodeSupported(version: string): boolean {
   const match = /^v?(\d+)\.(\d+)\.\d+$/u.exec(version.trim());
@@ -45,6 +46,13 @@ export function campaignBrokerHostReadiness(network: "inherit" | "deny"): Antigr
 
 export function campaignPackageStore(worktree: string): string {
   return join(worktree, PNPM_STORE);
+}
+
+/** pnpm's cache directory for the approved setup install. pnpm records there that it verified the
+ * lockfile against registry metadata (including `minimumReleaseAge`). The offline install reuses
+ * that record because it cannot fetch the metadata needed to repeat the check. */
+export function campaignPackageCache(worktree: string): string {
+  return join(worktree, PNPM_CACHE);
 }
 
 export function antigravityCampaignBrokerGuidance(server: string): string {
@@ -173,6 +181,9 @@ function prepareCampaignNamespace(
     if (!lstatSync(campaignPackageStore(root), { throwIfNoEntry: false })?.isDirectory()) {
       refusePreparation("worktree_package_store");
     }
+    if (!lstatSync(campaignPackageCache(root), { throwIfNoEntry: false })?.isDirectory()) {
+      refusePreparation("worktree_package_cache");
+    }
     if (!lstatSync(join(root, OFFLINE_INSTALL[0]!), { throwIfNoEntry: false })) {
       refusePreparation("worktree_pnpm");
     }
@@ -184,6 +195,10 @@ function prepareCampaignNamespace(
   }
   const packedRefs = join(common, "packed-refs");
   if (lstatSync(packedRefs, { throwIfNoEntry: false })) args.push("--ro-bind", source(packedRefs, false), packedRefs);
+  // The approved setup install left its lockfile verification record here. Mount it read-only in
+  // every namespace, after the writable worktree, so confined scripts cannot forge a passing check.
+  const cache = campaignPackageCache(root);
+  if (lstatSync(cache, { throwIfNoEntry: false })) args.push("--ro-bind", source(cache, true), cache);
   args.push("--setenv", "HOME", "/command-home", "--setenv", "TMPDIR", "/tmp",
     "--setenv", "PATH", `/command-runtime:/usr/bin:/bin:${join(root, "node_modules/.bin")}`,
     "--setenv", "LANG", "C.UTF-8",
@@ -196,7 +211,7 @@ function prepareCampaignNamespace(
     "--setenv", "GIT_CONFIG_KEY_1", "filter.lfs.required", "--setenv", "GIT_CONFIG_VALUE_1", "true",
     "--setenv", "GIT_CONFIG_KEY_2", "filter.lfs.clean", "--setenv", "GIT_CONFIG_VALUE_2", "false",
     "--remount-ro", "/", "--chdir", cwd, "--",
-    ...(installing ? [...OFFLINE_INSTALL, "--store-dir", campaignPackageStore(root)] : command.argv));
+    ...(installing ? [...OFFLINE_INSTALL, "--store-dir", campaignPackageStore(root), "--cache-dir", cache] : command.argv));
   return { executable, args };
 }
 
