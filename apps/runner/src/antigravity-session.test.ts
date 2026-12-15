@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { after, before, beforeEach, test } from "node:test";
 import type { AcpMcpStdioServer, AcpRuntimeCapabilities, AgentDefinition, AntigravitySetupView, SessionConfig, SessionEventPayload, SessionLaunchSpec } from "@wollipog/protocol";
-import { campaignContainedOperation, HUMAN_ONLY_PARENT_CONTROL_POLICY, PROTOCOL_VERSION, resolveCampaignAuthority, WOLLIPOG_AGENT_ACTOR_SESSION_HEADER } from "@wollipog/protocol";
+import { ANTIGRAVITY_FULL_PERMISSIONS_MODE, campaignContainedOperation, HUMAN_ONLY_PARENT_CONTROL_POLICY, PROTOCOL_VERSION, resolveCampaignAuthority, WOLLIPOG_AGENT_ACTOR_SESSION_HEADER } from "@wollipog/protocol";
 import { agentControlTokenPath, markAgentControlCredentialReady, provisionAgentControl, relayAgentControlRequest, removeAgentControlFiles } from "./agent-control.js";
 import { AGENT_CONTROL_RELAY_KEY_ENV, AGENT_CONTROL_RELAY_KEY_FILE_ENV, AgentControlRelaySockets } from "./agent-control-relay.js";
 import { negotiateAcpInitialize } from "./acp-contract.js";
@@ -33,6 +33,7 @@ import { effectiveAcpCompatibility } from "./session-manager.js";
 import { AntigravitySetupSupervisor, antigravityCredentialContext } from "./antigravity-setup.js";
 import { AcpDriver } from "./drivers/acp-driver.js";
 import type { AcpSessionState, DriverOptions } from "./drivers/driver.js";
+import { MANAGED_WORKTREE_BRANCH_SWITCH_REFUSAL } from "./managed-worktree-protection.js";
 import { spawnAgent } from "./spawn.js";
 
 // Google's CLI is the credential-free fixture fixtures/antigravity/fake-agy.mjs, which models the
@@ -306,6 +307,7 @@ function launchDriver(
     appArmorFix?: (executable: string | undefined) => string | undefined; handoff?: string;
     appArmorRestrictsUserNamespaces?: boolean;
     handoffRecordFails?: boolean; providerTurnSettleMs?: number; resumedConversationCwd?: string;
+    managedWorktreeProtections?: DriverOptions["managedWorktreeProtections"];
     onEvent?: (event: SessionEventPayload) => void } = {},
 ): { driver: AcpDriver; seen: Observed } {
   const context = antigravityCredentialContext();
@@ -328,6 +330,7 @@ function launchDriver(
     ...(overrides.resumedConversationCwd ? { acpResumedConversationCwd: overrides.resumedConversationCwd } : {}),
     context: { kind: "native" },
     isolation: overrides.fixtureIsolation,
+    managedWorktreeProtections: overrides.managedWorktreeProtections,
     ...(resumeId ? { resumeId } : {}),
   };
   const driver = new AcpDriver(options, {
@@ -1029,6 +1032,63 @@ test("Antigravity recovers a missing cwd only from consistent earlier updates fo
 // agy 1.5.29's run_command has no Cwd: it runs where its conversation was created. This is the exact
 // frame Full Control live check #4973 Step 3 denied ("missing Cwd").
 const AGY_1_5_29_PWD = { CommandLine: "pwd", WaitMsBeforeAsync: 5000, toolSummary: "Print working directory" };
+
+for (const mode of ["default", ANTIGRAVITY_FULL_PERMISSIONS_MODE.id, "auto", "worktree-auto", "campaign"] as const) {
+  test(`Antigravity protects the pinned worktree before handling ${mode} permissions`, {
+    skip: process.platform === "win32", timeout: 15_000,
+  }, async () => {
+    signIn();
+    const cwd = realpathSync.native(mkdtempSync(join(root, "pinned-worktree-")));
+    const other = realpathSync.native(mkdtempSync(join(root, "other-worktree-")));
+    const worktreeAuto = mode === "worktree-auto";
+    const { driver, seen } = launchDriver(setup({ executable: { path: agy } }), worktreeAuto ? BWRAP : PROVIDER, cwd, undefined, {
+      config: { permissionMode: mode === "campaign" ? "default" : worktreeAuto ? "auto" : mode },
+      ...(worktreeAuto ? {
+        appArmorRestrictsUserNamespaces: true,
+        fixtureIsolation: { backend: "bwrap", command: "bwrap", args: [], network: "inherit",
+          antigravityTerminalHelper: join(root, "bin"),
+          protectedWorktree: { parent: dirname(cwd), path: cwd, gitWritableRoots: [] } },
+      } : {}),
+      ...(mode === "campaign" ? { campaignOperationAttestation: true } : {}),
+      managedWorktreeProtections: () => [
+        { worktreePath: cwd, repoPath: root, pinnedBranch: "agent/session" },
+        { worktreePath: other, repoPath: root },
+      ],
+    });
+    await driver.initialize();
+    await driver.newSession(cwd);
+
+    async function command(input: object, denied: boolean, priorUpdates?: object[], autoAllows = false) {
+      const eventStart = seen.events.length;
+      const stderrStart = seen.stderr.length;
+      const turn = driver.prompt(`Fixture permission ${JSON.stringify({ input, priorUpdates })}`);
+      let finished = false;
+      const markFinished = () => { finished = true; };
+      void turn.then(markFinished, markFinished);
+      const result = await waitFor(() => finished ? "finished" : seen.events.slice(eventStart)
+        .find((event) => event.kind === "permission_request"));
+      const expectCard = !denied && !autoAllows && mode !== ANTIGRAVITY_FULL_PERMISSIONS_MODE.id;
+      if (result !== "finished") {
+        assert.equal(driver.resolvePermission(result.requestId, expectCard ? "allow" : "deny"), true);
+      }
+      assert.equal(await turn, "end_turn");
+      assert.equal(result !== "finished", expectCard, "a veto must bypass the permission card");
+      assert.deepEqual(calls().filter(({ method }) => method === "permission_response").at(-1)?.outcome,
+        { outcome: "selected", optionId: denied ? "deny" : "allow" });
+      assert.equal(seen.stderr.slice(stderrStart).includes(MANAGED_WORKTREE_BRANCH_SWITCH_REFUSAL), denied);
+    }
+
+    await command({ CommandLine: "git checkout -b topic", Cwd: cwd }, true);
+    await command({ ...AGY_1_5_29_PWD, CommandLine: "git switch topic" }, true);
+    const rename = { CommandLine: "git branch -m topic", Blocking: true };
+    await command(rename, true, [{ rawInput: { ...rename, Cwd: cwd } }]);
+    await command({ CommandLine: "git switch -c topic", Cwd: other }, false);
+    await command({ CommandLine: `cd '${root}' && pwd`, Cwd: cwd }, false);
+    await command({ CommandLine: `cd '${root}' && cd '${cwd}' && git switch topic`, Cwd: cwd }, true);
+    await command({ CommandLine: "git checkout -- file.txt", Cwd: cwd }, false, undefined, worktreeAuto);
+    await command({ CommandLine: "git status", Cwd: cwd }, false, undefined, worktreeAuto);
+  });
+}
 
 test("Full Control attests agy 1.5.29's Cwd-less command in the conversation's own folder only", {
   skip: process.platform === "win32", timeout: 25_000,
