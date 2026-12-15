@@ -128,8 +128,9 @@ function splitSqlStatements(sql: string): string[] {
 export function runnerRetryConnection(database: DatabaseSync, onCommit?: () => void): DatabaseSync {
   let pendingWrite = false;
   let txImmediate = false;
-  let seqDirty = false;
-  let lastSeqSum: number | null = null;
+  let seqDirty = true;
+  let committedSeqSum = 0;
+  let txSeqBaseline: number | null = null;
   const savepoints: Array<{ name: string; hadPendingWrite: boolean }> = [];
   let totalChangesStmt: ReturnType<DatabaseSync["prepare"]> | null = null;
   let sequenceSumStmt: ReturnType<DatabaseSync["prepare"]> | null = null;
@@ -153,9 +154,14 @@ export function runnerRetryConnection(database: DatabaseSync, onCommit?: () => v
       return 0;
     }
   };
-  if (onCommit && !database.isTransaction) {
-    lastSeqSum = readSequenceSum();
-  }
+  const refreshCommittedSeqBeforeTx = () => {
+    if (!onCommit || database.isTransaction) return;
+    if (seqDirty) {
+      committedSeqSum = readSequenceSum();
+      seqDirty = false;
+    }
+    txSeqBaseline = committedSeqSum;
+  };
   const recordWrite = (fromInsert = false) => {
     if (!onCommit) return;
     if (fromInsert) seqDirty = true;
@@ -163,21 +169,19 @@ export function runnerRetryConnection(database: DatabaseSync, onCommit?: () => v
     else {
       pendingWrite = false;
       txImmediate = false;
+      txSeqBaseline = null;
       savepoints.length = 0;
       onCommit();
     }
   };
   const sequenceAdvanced = (seqBefore: number | null): boolean => {
     const seqAfter = readSequenceSum();
-    if (seqBefore !== null) {
-      lastSeqSum = seqAfter;
+    const baseline = seqBefore ?? committedSeqSum;
+    if (!database.isTransaction) {
+      committedSeqSum = seqAfter;
       seqDirty = false;
-      return seqAfter !== seqBefore;
     }
-    const changed = seqAfter > 0 && (seqDirty || lastSeqSum === null || seqAfter !== lastSeqSum);
-    lastSeqSum = seqAfter;
-    seqDirty = false;
-    return changed;
+    return seqAfter !== baseline;
   };
   const finishExec = (sql: string, dmlChanged: boolean, upgradedToImmediate = false) => {
     if (!onCommit) return;
@@ -237,6 +241,7 @@ export function runnerRetryConnection(database: DatabaseSync, onCommit?: () => v
     if (!database.isTransaction) {
       savepoints.length = 0;
       txImmediate = false;
+      txSeqBaseline = null;
       if (pendingWrite) {
         pendingWrite = false;
         onCommit();
@@ -254,10 +259,12 @@ export function runnerRetryConnection(database: DatabaseSync, onCommit?: () => v
       // INSERT OR IGNORE / ON CONFLICT DO NOTHING on an AUTOINCREMENT table can advance
       // sqlite_sequence and commit a WAL frame while reporting changes=0 or empty RETURNING
       // (#5191). Never read sqlite_sequence before a statement inside a deferred transaction:
-      // a pre-read would open a WAL read snapshot before the statement acquires write intent.
+      // use the baseline captured before BEGIN/SAVEPOINT so no premature WAL snapshot opens.
       const checkSequence = isIgnorableInsert && !(database.isTransaction && pendingWrite);
       const canReadSeqBefore = checkSequence && (!database.isTransaction || txImmediate);
-      const seqBefore = canReadSeqBefore ? readSequenceSum() : null;
+      const seqBefore = canReadSeqBefore
+        ? readSequenceSum()
+        : (checkSequence ? txSeqBaseline : null);
       const result = context.getStore()?.active
         ? retry(() => Reflect.apply(fn, statement, args))
         : Reflect.apply(fn, statement, args);
@@ -274,7 +281,7 @@ export function runnerRetryConnection(database: DatabaseSync, onCommit?: () => v
         if (rowChanged) {
           recordWrite(isInsertSql);
         } else if (checkSequence && sequenceAdvanced(seqBefore)) {
-          recordWrite(false);
+          recordWrite(true);
         }
       }
       return result;
@@ -303,6 +310,8 @@ export function runnerRetryConnection(database: DatabaseSync, onCommit?: () => v
   const makeExec = (fn: DatabaseSync["exec"]) => {
     const bound = fn.bind(database);
     return (sql: string) => {
+      const startsTx = !database.isTransaction && /^\s*(?:BEGIN|SAVEPOINT)\b/i.test(sql);
+      if (startsTx) refreshCommittedSeqBeforeTx();
       // A deferred read transaction cannot wait out a write-lock upgrade: SQLite skips its
       // busy handler (and a committed competing writer can invalidate the read snapshot).
       // Runner frames intend to persist state. Acquire write intent before any reads, so
@@ -325,6 +334,7 @@ export function runnerRetryConnection(database: DatabaseSync, onCommit?: () => v
           // Callers open their savepoint before entering their own try/catch. If admission
           // fails here, restore the caller's transaction state ourselves.
           bound(`ROLLBACK TO ${savepoint[1]}; RELEASE ${savepoint[1]}`);
+          txSeqBaseline = null;
           throw error;
         }
         finishExec(sql, false);
@@ -334,14 +344,17 @@ export function runnerRetryConnection(database: DatabaseSync, onCommit?: () => v
       // SELECT total_changes() reads no table and starts no WAL read snapshot.
       const changesBefore = checkDml ? readTotalChanges() : 0;
       const checkSeq = Boolean(checkDml && IGNORABLE_INSERT_SQL.test(sql));
-      const seqBefore = checkSeq && (!database.isTransaction || txImmediate) ? readSequenceSum() : null;
+      const seqBefore = checkSeq
+        ? ((!database.isTransaction || txImmediate) ? readSequenceSum() : txSeqBaseline)
+        : null;
       const result = /^\s*(?:BEGIN(?: IMMEDIATE)?|COMMIT)\s*;?\s*$/i.test(sql)
         ? retry(() => bound(sql))
         : bound(sql);
       const rowChanged = checkDml && readTotalChanges() !== changesBefore;
       if (rowChanged && INSERT_STMT_SQL.test(sql)) seqDirty = true;
-      const dmlChanged = rowChanged || (checkSeq && sequenceAdvanced(seqBefore));
-      finishExec(sql, dmlChanged);
+      const seqChanged = !rowChanged && checkSeq && sequenceAdvanced(seqBefore);
+      if (seqChanged) seqDirty = true;
+      finishExec(sql, rowChanged || seqChanged);
       return result;
     };
   };

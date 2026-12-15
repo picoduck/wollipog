@@ -343,3 +343,58 @@ test("deferred BEGIN + INSERT OR IGNORE never reads sqlite_sequence before write
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("deferred archive no-op does not notify and rolled-back sequence-only retry notifies on commit", () => {
+  const makeFixture = () => {
+    const native = new DatabaseSync(":memory:");
+    native.exec(
+      "CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT UNIQUE); INSERT INTO events(event_id) VALUES ('a'); CREATE TABLE source (id INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT)",
+    );
+    let commits = 0;
+    const db = runnerRetryConnection(native, () => { commits++; });
+    return {
+      db,
+      commits: () => commits,
+      seq: () => Number((native.prepare("SELECT seq FROM sqlite_sequence WHERE name='events'").get() as { seq: number }).seq),
+    };
+  };
+
+  // After a successful insert, an empty deferred INSERT OR IGNORE SELECT must not notify.
+  const empty = makeFixture();
+  try {
+    empty.db.prepare("INSERT INTO source(event_id) VALUES ('b')").run();
+    const before = empty.commits();
+    empty.db.exec("BEGIN");
+    assert.equal(empty.db.prepare("INSERT OR IGNORE INTO events(event_id) SELECT event_id FROM source WHERE id < 0").run().changes, 0);
+    empty.db.exec("COMMIT");
+    assert.equal(empty.seq(), 1);
+    assert.equal(empty.commits() - before, 0, "empty deferred archive-style transaction does not signal");
+  } finally {
+    empty.db.close();
+  }
+
+  // Rolling back a deferred sequence-only duplicate insert and retrying it must notify on commit.
+  for (const returning of [false, true]) {
+    const f = makeFixture();
+    try {
+      const insert = f.db.prepare(`INSERT OR IGNORE INTO events(event_id) VALUES ('a')${returning ? " RETURNING seq" : ""}`);
+      const duplicate = () => {
+        if (returning) assert.deepEqual(insert.all(), []);
+        else assert.equal(insert.run().changes, 0);
+      };
+      f.db.exec("BEGIN");
+      duplicate();
+      f.db.exec("ROLLBACK");
+      assert.equal(f.commits(), 0);
+      assert.equal(f.seq(), 1);
+
+      f.db.exec("BEGIN");
+      duplicate();
+      f.db.exec("COMMIT");
+      assert.equal(f.seq(), 2);
+      assert.equal(f.commits(), 1, `committed sequence-only retry signals once (returning=${returning})`);
+    } finally {
+      f.db.close();
+    }
+  }
+});
