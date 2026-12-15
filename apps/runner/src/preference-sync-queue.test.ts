@@ -418,3 +418,118 @@ test("shutdown reclassifies post-enqueue promotions and promotes live saves over
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("duplicate preference matching newest pending value does not inherit priority from older in-flight fsync (#5219)", async () => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-pref-dup-inflight-"));
+  const store = new SessionStore(root);
+  const internals = store as unknown as {
+    fsyncDirectoryAsync: (path: string) => Promise<void>;
+    backgroundFlushes: Map<string, Promise<void>>;
+  };
+  let releaseDirFsync!: () => void;
+  const dirFsyncGate = new Promise<void>((resolve) => { releaseDirFsync = resolve; });
+  let dirFsyncEntered!: () => void;
+  const dirFsyncReached = new Promise<void>((resolve) => { dirFsyncEntered = resolve; });
+  try {
+    const base = {
+      repoPath: root,
+      workspaceId: "ws",
+      worktreePath: null,
+      agentId: "claude-code",
+      driver: "claude-code" as const,
+      command: "claude",
+      args: [],
+      env: {},
+      title: "test",
+      config: {},
+      tokensIn: 0,
+      tokensOut: 0,
+      costUsd: 0,
+      preview: null,
+      pendingApproval: null,
+      seq: 0,
+      createdAt: 1,
+      updatedAt: 1,
+      agentQuestions: "structured" as const,
+    };
+    store.create({
+      ...base,
+      sessionId: "s_saved",
+      status: "stopped" as const,
+      agentSessionId: null,
+      context: { kind: "native" as const },
+    });
+    store.create({
+      ...base,
+      sessionId: "s_wsl",
+      status: "failed" as const,
+      agentSessionId: "claude-wsl",
+      context: { kind: "wsl" as const, distro: "Ubuntu" },
+    });
+    const origDirAsync = internals.fsyncDirectoryAsync.bind(store);
+    internals.fsyncDirectoryAsync = async (path: string) => {
+      if (path === join(root, "s_saved")) {
+        dirFsyncEntered();
+        await dirFsyncGate;
+      }
+      return origDirAsync(path);
+    };
+
+    // Older replay writes "text" and pauses at directory fsync.
+    store.patchMeta("s_saved", { agentQuestions: "text" });
+    await dirFsyncReached;
+
+    // Live save writes "none" into pending while the older "text" flush still awaits directory fsync.
+    store.patchMeta("s_saved", { agentQuestions: "none" }, { preferencePriority: "high" });
+    assert.equal(store.wouldOverwritePendingPreference("s_saved", { agentQuestions: "none" }), false);
+    assert.equal(store.wouldOverwritePendingPreference("s_saved", { agentQuestions: "structured" }), true);
+
+    let now = 0;
+    const applied: Array<[string, string | undefined]> = [];
+    const queue = new SessionPreferenceSyncQueue(
+      (id, update, priority) => {
+        applied.push([id, priority]);
+        if (update.agentQuestions !== undefined) {
+          store.patchMeta(
+            id,
+            { agentQuestions: update.agentQuestions },
+            priority === "high" || priority === "medium" ? { preferencePriority: priority } : undefined,
+          );
+        }
+        now++;
+      },
+      {
+        now: () => now,
+        getSessionPriority: (id, update) => {
+          if (store.isPreferencePriorityCached(id) || (update && store.wouldOverwritePendingPreference(id, update))) {
+            return "high";
+          }
+          if (store.isRecoverableClaudeCached(id)) return "medium";
+          return "normal";
+        },
+      },
+    );
+
+    // Enqueue a duplicate "none" before WSL discovery confirms orphaned work.
+    queue.enqueue("s_saved", { agentQuestions: "none" });
+    queue.enqueue("s_wsl", { agentQuestions: "text" });
+    store.patchMeta("s_wsl", {
+      orphanedWork: { pendingTaskIds: ["task-1"], markedAt: 1, reason: "process_exit" },
+    });
+    queue.stop();
+    queue.flushAll(1);
+    store.flushAll();
+
+    assert.deepEqual(
+      applied,
+      [["s_wsl", "high"]],
+      "duplicate matching newest pending value must not displace confirmed WSL recovery",
+    );
+    assert.equal(new SessionStore(root).readMeta("s_wsl")?.agentQuestions, "text");
+  } finally {
+    store.flushAll();
+    releaseDirFsync();
+    await internals.backgroundFlushes.get("s_saved");
+    rmSync(root, { recursive: true, force: true });
+  }
+});

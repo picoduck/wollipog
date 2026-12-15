@@ -1551,6 +1551,7 @@ export class SessionStore {
     }
     this.pending.delete(meta.sessionId);
     this.backgroundFlushQueue.delete(meta.sessionId);
+    this.backgroundFlushPreferences.delete(meta.sessionId);
     this.cache.set(meta.sessionId, { meta, key: this.statKey(p) ?? "" });
     return meta;
   }
@@ -2224,32 +2225,34 @@ export class SessionStore {
       projectMemory?: SessionMeta["projectMemory"];
     },
   ): boolean {
-    const overwrites = (existing: Partial<SessionMeta> | undefined): boolean => {
-      if (!existing) return false;
-      if (
-        update.artifactUploads !== undefined &&
-        existing.artifactUploads !== undefined &&
-        existing.artifactUploads !== update.artifactUploads
-      ) {
-        return true;
-      }
-      if (
-        update.agentQuestions !== undefined &&
-        existing.agentQuestions !== undefined &&
-        existing.agentQuestions !== update.agentQuestions
-      ) {
-        return true;
-      }
-      if (
-        update.projectMemory !== undefined &&
-        existing.projectMemory !== undefined &&
-        JSON.stringify(existing.projectMemory) !== JSON.stringify(update.projectMemory)
-      ) {
-        return true;
-      }
-      return false;
-    };
-    return overwrites(this.pending.get(id)?.durableDelta) || overwrites(this.backgroundFlushPreferences.get(id));
+    const pending = this.pending.get(id)?.durableDelta;
+    const inFlight = this.backgroundFlushPreferences.get(id);
+    if (!pending && !inFlight) return false;
+    const currentArtifactUploads = pending?.artifactUploads ?? inFlight?.artifactUploads;
+    if (
+      update.artifactUploads !== undefined &&
+      currentArtifactUploads !== undefined &&
+      currentArtifactUploads !== update.artifactUploads
+    ) {
+      return true;
+    }
+    const currentAgentQuestions = pending?.agentQuestions ?? inFlight?.agentQuestions;
+    if (
+      update.agentQuestions !== undefined &&
+      currentAgentQuestions !== undefined &&
+      currentAgentQuestions !== update.agentQuestions
+    ) {
+      return true;
+    }
+    const currentProjectMemory = pending?.projectMemory ?? inFlight?.projectMemory;
+    if (
+      update.projectMemory !== undefined &&
+      currentProjectMemory !== undefined &&
+      JSON.stringify(currentProjectMemory) !== JSON.stringify(update.projectMemory)
+    ) {
+      return true;
+    }
+    return false;
   }
 
   /** Record a noisy-key delta and schedule its coalesced flush. */
