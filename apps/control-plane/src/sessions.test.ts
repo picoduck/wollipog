@@ -27532,6 +27532,7 @@ function worktreeRecoveryCampaign(protocolVersion = PROTOCOL_VERSION) {
   const worktreePath = `/repos/demo/.agent-worktrees/${child.id}`;
   const recovery = {
     recoveryId: "worktree-recovery:switched",
+    currentBranch: "fix/issue-1650-x",
     detectedAt: 1_000,
     selectedPath: worktreePath,
     expectedBranch: `agent/${child.id}`,
@@ -27848,6 +27849,7 @@ test("a decision resolved while its child is already held waits unsent, and a st
     svc.onSessionStatus(child.id, "idle");
     // The runner parked the child before anyone resolved its card.
     f.runnerReports(recovery, "input_required");
+    assert.equal(db.getSession(child.id)?.worktreeRecovery?.currentBranch, recovery.currentBranch);
     assert.equal(db.getSession(child.id)?.status, "input_required");
     f.approve(merge.occurrenceId);
     assert.equal(f.resolutionPrompts(merge.occurrenceId).length, 0, "nothing is sent into a known hold");

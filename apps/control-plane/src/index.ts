@@ -279,7 +279,7 @@ import { registerAssistantThreadRoutes } from "./assistant-thread-routes.js";
 import { registerAssistantDecisionHistory, registerAssistantDecisionOperations } from "./assistant-decision-operations.js";
 import { createAssistantOwnerConfirmationService, createAssistantThreads } from "./assistant-threads.js";
 import { registerAssistantConnectionOperations } from "./assistant-connection-operations.js";
-import { createSessionWorktreeManagement } from "./session-worktree-management.js";
+import { branchRecoveryRequest, createSessionWorktreeManagement } from "./session-worktree-management.js";
 import { OwnerManagement, type OwnerManagementReply } from "./owner-management.js";
 import { registerAssistantStatusOperations } from "./assistant-status-operations.js";
 import { registerAssistantOwnerManagement } from "./assistant-owner-management.js";
@@ -5446,6 +5446,16 @@ app.post("/api/sessions/:id/worktrees/select", async (req, reply) => {
     return reply.code(400).send({ error: "path must be a non-empty string of at most 4096 characters" });
   }
   return runSessionWorktreeRequest(id, { operation: "select", path }, requestPrincipal(req), reply);
+});
+
+// A person chooses the incident and method. Only the runner supplies Git coordinates.
+app.post("/api/sessions/:id/worktrees/recover-branch", async (req, reply) => {
+  const id = (req.params as { id: string }).id;
+  const request = branchRecoveryRequest(req.body);
+  if (!request) {
+    return reply.code(400).send({ error: "a worktree recovery ID and branch recovery method are required" });
+  }
+  return runSessionWorktreeRequest(id, request, requestPrincipal(req), reply);
 });
 
 app.post("/api/sessions/:id/temporary-branches", async (req, reply) => {

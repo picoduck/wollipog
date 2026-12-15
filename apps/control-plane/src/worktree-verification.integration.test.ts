@@ -154,7 +154,7 @@ test("pre-launch worktree verification produces one control-plane transcript err
         current: SessionMeta,
         path: string,
         expectedBranch: string | undefined,
-      ): Promise<string | null>;
+      ): Promise<{ detail: string } | null>;
       verifySelectedWorktreeBeforeLaunch(
         current: SessionMeta,
         worktree: { path: string; branch: string },
@@ -187,7 +187,7 @@ test("pre-launch worktree verification produces one control-plane transcript err
     ], "a distinct earlier lifecycle failure remains visible");
 
     const persistedWorktreeFailure = internals.persistedWorktreeFailure.bind(manager);
-    internals.persistedWorktreeFailure = async () => "x".repeat(4_096);
+    internals.persistedWorktreeFailure = async () => ({ detail: "x".repeat(4_096) });
     internals.launchGenerations.set(sessionId, 2);
     assert.equal(await internals.verifySelectedWorktreeBeforeLaunch(
       runnerStore.readMeta(sessionId)!,

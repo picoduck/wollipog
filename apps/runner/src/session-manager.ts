@@ -311,6 +311,7 @@ import {
 import {
   createWorktree,
   createRequestedWorktree,
+  restoreWorktreeBranch,
   createRecoveredBranchWorktree,
   captureRollbackSnapshot,
   clearWorktreeRollbackProof,
@@ -1787,6 +1788,11 @@ function configsEqual(left: SessionConfig | undefined, right: SessionConfig | un
 function worktreeBranchChanged(summary: string, path: string, expected: string, actual: string): Error {
   return new Error(`${summary}: ${path} is on ${actual}, not ${expected}. ` +
     worktreeRecoveryAction({ selectedPath: path, expectedBranch: expected }));
+}
+
+interface WorktreeVerificationFailure {
+  detail: string;
+  currentBranch?: string;
 }
 
 export class SessionManager {
@@ -3959,15 +3965,99 @@ export class SessionManager {
     }
   }
 
+  /** The dashboard supplies only a choice and the incident it displayed. Re-read the
+   * runner's own coordinates inside the serialized worktree operation and at the switch. */
+  private branchRecovery(sessionId: string, recoveryId: string) {
+    const meta = this.store.readMeta(sessionId);
+    const recovery = meta?.worktreeRecovery;
+    if (!meta || !this.sessionCanOpen(sessionId) || !recovery?.currentBranch ||
+        recovery.recoveryId !== recoveryId || meta.worktreePath !== recovery.selectedPath ||
+        recovery.expectedBranch !== this.expectedWorktreeBranch(meta, recovery.selectedPath, meta.worktreeBranch) ||
+        recovery.currentBranch === recovery.expectedBranch) {
+      throw new Error("The worktree recovery changed. Refresh the session and try again.");
+    }
+    const path = recovery.selectedPath;
+    const worktree = this.attributedWorktreeForPath(meta, path);
+    if (!worktree || worktree.branch !== recovery.expectedBranch ||
+        (worktree.setup && ["failed", "running", "awaiting_trust"].includes(worktree.setup.status))) {
+      throw new Error("The recorded worktree is unavailable or its setup is incomplete.");
+    }
+    if (meta.status !== "input_required" || meta.providerHistoryBlock || meta.pendingApproval ||
+        this.providerTurnUsesPath(sessionId, meta.context, path) || this.transitioningProviderUsesPath(sessionId, meta.context, path) ||
+        this.launchingSelectionUsesPath(sessionId, meta, path) || this.roleConversionPending(sessionId)) {
+      throw new Error("Wait for the session to finish its current operation before recovering the branch.");
+    }
+    const holder = this.worktreeHolder(sessionId, meta.context, path, { othersOnly: true });
+    if (holder) throw new Error(attachHolderRefusal(path, holder));
+    if (this.cleanupJournal.list().some((record) => sameWorktreePath(meta.context, record.worktreePath, path))) {
+      throw new Error("This worktree has pending cleanup. Resolve it before switching branches.");
+    }
+    return { ...recovery, currentBranch: recovery.currentBranch };
+  }
+
+  async recoverWorktreeBranch(sessionId: string, recoveryId: string, method: "switch_back" | "own_worktree") {
+    const recovery = this.branchRecovery(sessionId, recoveryId);
+    if (method === "switch_back") {
+      return this.selectWorktreeWithNotice(sessionId, recovery.selectedPath, { recoveryId });
+    }
+    if (method !== "own_worktree") throw new Error("Unknown branch recovery method.");
+    if (this.store.readMeta(sessionId)?.antigravityFullControlChild) {
+      throw new Error("Full Control Google Antigravity requires its original generated worktree. Switch back to its recorded branch.");
+    }
+    return this.requestWorktree(sessionId, {
+      branch: recovery.currentBranch, baseRef: `refs/heads/${recovery.currentBranch}`,
+    }, undefined, { recoveryId });
+  }
+
+  /** Keep switching, setup, activation and any rollback under the same per-session lock.
+   * A failed activation must not leave a clean checkout switched behind the notice. If setup
+   * retained the new worktree, Git owns the branch there and the same safety checks refuse. */
+  private runWorktreeSelection<T>(
+    sessionId: string,
+    recoveryId: string | undefined,
+    operation: (switchBack?: (destination?: string) => Promise<void>) => Promise<T>,
+  ): Promise<T> {
+    return this.runWorktreeOperation(sessionId, async () => {
+      if (!recoveryId) return operation();
+      const recovery = this.branchRecovery(sessionId, recoveryId);
+      const { selectedPath, expectedBranch, currentBranch } = recovery;
+      const { context, repoPath } = this.store.readMeta(sessionId)!;
+      let switching = false;
+      try {
+        return await operation((destination) => restoreWorktreeBranch(repoPath, selectedPath, expectedBranch,
+          currentBranch, { context }, () => {
+            this.branchRecovery(sessionId, recoveryId);
+            if (destination && this.worktreeHolder(sessionId, context, destination)) {
+              throw new Error("The destination worktree is already held by a session.");
+            }
+            this.verifiedWorktreeRoots.delete(sessionId);
+            switching = true;
+          }));
+      } catch (error) {
+        if (!switching || this.store.readMeta(sessionId)?.worktreeRecovery?.recoveryId !== recoveryId) throw error;
+        const actual = await registeredSessionWorktree(repoPath, selectedPath, { context }).catch(() => null);
+        if (actual?.branch !== expectedBranch) throw error;
+        try {
+          await restoreWorktreeBranch(repoPath, selectedPath, currentBranch, expectedBranch, { context },
+            () => { this.branchRecovery(sessionId, recoveryId); });
+        } catch (rollbackError) {
+          throw new Error(`${errText(error)}. The original worktree switched to ${expectedBranch}. ` +
+            `It could not be switched back to ${currentBranch}: ${errText(rollbackError)} Use Existing to select a restored worktree.`);
+        }
+        throw error;
+      }
+    });
+  }
+
   /** Session-scoped operation seam consumed by the local CLI/MCP service. */
   requestWorktree(
     sessionId: string,
     request: { baseRef?: string; branch: string },
     onProgress?: (phase: SessionWorktreeProgressPhase) => void,
-    activation: { requestedBySession?: boolean } = {},
+    activation: { requestedBySession?: boolean; recoveryId?: string } = {},
   ): Promise<{ worktree: SessionWorktreeView; snapshot: SessionSnapshot; isolation: SessionWorktreeIsolationNotice }> {
     if (this.roleConversionPending(sessionId)) return Promise.reject(new Error("wait for the session role change to finish before creating a worktree"));
-    const key = JSON.stringify([sessionId, request.baseRef ?? null, request.branch]);
+    const key = JSON.stringify([sessionId, request.baseRef ?? null, request.branch, activation.recoveryId]);
     const existing = this.worktreeCreates.get(key);
     if (existing) {
       if (onProgress) {
@@ -3987,7 +4077,7 @@ export class SessionManager {
     };
     const selectionIntentRevision = this.claimWorktreeSelectionIntent(sessionId);
     const requester = activation.requestedBySession ? this.requestingTurn(sessionId, selectionIntentRevision) : undefined;
-    const operation = this.runWorktreeOperation(sessionId, async () => {
+    const operation = this.runWorktreeSelection(sessionId, activation.recoveryId, async (switchBack) => {
       const meta = this.store.readMeta(sessionId);
       if (!meta || !this.sessionCanOpen(sessionId)) throw new Error("session is unavailable");
       if (meta.executionTarget && meta.executionTarget.adapter !== "host") {
@@ -3995,6 +4085,10 @@ export class SessionManager {
       }
       const managedWorktreeRefusal = this.managedWorktreeRefusal(meta);
       if (managedWorktreeRefusal) throw new Error(managedWorktreeRefusal);
+      const recoveryId = activation.recoveryId;
+      if (recoveryId && this.branchRecovery(sessionId, recoveryId).currentBranch !== request.branch) {
+        throw new Error("The branch to recover changed.");
+      }
       const options = {
         context: meta.context,
         dataDir: this.dataDir,
@@ -4021,6 +4115,7 @@ export class SessionManager {
       const created = await createRequestedWorktree(meta.repoPath, sessionId, {
         baseRef,
         branch: request.branch,
+        releaseBranch: switchBack,
       }, {
         ...options,
         // A slot whose directory went is this session's to make again only while its own row names that
@@ -4035,6 +4130,7 @@ export class SessionManager {
         reserveWorktree: (path, branch, createsBranchAt) => {
           const view: SessionWorktreeView = { id: worktreeIdForPath(path), path, branch, baseRef, source: "created" };
           const record = this.cleanupRecordForWorktree(meta, view, "creation_rollback", "force");
+          if (recoveryId) record.preserveBranch = true;
           record.auxiliaryWorktreeRollback = true;
           // Nothing of setup's exists yet, and an earlier worktree's hooks or marker are not this one's.
           delete record.hooks;
@@ -4145,6 +4241,17 @@ export class SessionManager {
           });
         }
         report("activating");
+        if (recoveryId) {
+          const recovery = this.branchRecovery(sessionId, recoveryId);
+          const original = await registeredSessionWorktree(meta.repoPath, recovery.selectedPath, options);
+          const actual = await registeredSessionWorktree(meta.repoPath, created.path, options);
+          if (original.branch !== recovery.expectedBranch || actual.branch !== created.branch ||
+              actual.baseCommit !== created.baseCommit) {
+            throw Object.assign(new Error("The recovered branch changed during setup. Check it before selecting it."), {
+              retainWorktree: true,
+            });
+          }
+        }
         const activated = await this.activateWorktreeWithNotice(meta, worktree, requester);
         await spendRequestProof();
         return { worktree, ...activated };
@@ -4423,12 +4530,12 @@ export class SessionManager {
   async selectWorktreeWithNotice(
     sessionId: string,
     path: string,
-    options: { requestedBySession?: boolean } = {},
+    options: { requestedBySession?: boolean; recoveryId?: string } = {},
   ): Promise<{ snapshot: SessionSnapshot; isolation: SessionWorktreeIsolationNotice }> {
     if (this.roleConversionPending(sessionId)) throw new Error("wait for the session role change to finish before selecting a worktree");
     const selectionIntentRevision = this.claimWorktreeSelectionIntent(sessionId);
     const requester = options.requestedBySession ? this.requestingTurn(sessionId, selectionIntentRevision) : undefined;
-    return this.runWorktreeOperation(sessionId, async () => {
+    return this.runWorktreeSelection(sessionId, options.recoveryId, async (switchBack) => {
       const initial = this.store.readMeta(sessionId);
       if (!initial || !this.sessionCanOpen(sessionId)) throw new Error("session is unavailable");
       // One more try before any refusal, so clearing what blocked a rollback and selecting works.
@@ -4437,6 +4544,11 @@ export class SessionManager {
       const worktree = this.attributedWorktrees(meta)
         .find((item) => sameWorktreePath(meta.context, item.path, path));
       if (!worktree) throw new Error("worktree is not linked to this session");
+      if (switchBack) {
+        const refusal = this.managedWorktreeRefusal(meta);
+        if (refusal) throw new Error(refusal);
+        await switchBack();
+      }
       const verified = await attachRequestedWorktree(meta.repoPath, sessionId, worktree.path, {
         context: meta.context,
         dataDir: this.dataDir,
@@ -9256,7 +9368,7 @@ export class SessionManager {
               }
               if (priorResumeId) this.releaseResumeLock(spec.sessionId, launchGeneration);
               this.releaseAdmissionIfInactive(spec.sessionId);
-              durable?.failed(`${failure}; this message was not sent`, "WORKTREE_RECOVERY_REQUIRED");
+              durable?.failed(`${failure.detail}; this message was not sent`, "WORKTREE_RECOVERY_REQUIRED");
               return false;
             }
           }
@@ -10481,7 +10593,7 @@ export class SessionManager {
     meta: SessionMeta,
     path: string,
     branch: string | undefined,
-  ): Promise<string | null> {
+  ): Promise<WorktreeVerificationFailure | null> {
     try {
       const verified = await attachRequestedWorktree(meta.repoPath, meta.sessionId, path, {
         context: meta.context,
@@ -10492,9 +10604,10 @@ export class SessionManager {
         // worktree health, and branch identity are all still re-proved.
         allowedProjectPaths: [path],
       });
-      return this.worktreeBranchMismatch(meta, path, branch, verified.branch);
+      const detail = this.worktreeBranchMismatch(meta, path, branch, verified.branch);
+      return detail ? { detail, currentBranch: verified.branch } : null;
     } catch (error) {
-      return errText(error);
+      return { detail: errText(error) };
     }
   }
 
@@ -10529,7 +10642,7 @@ export class SessionManager {
   private recordWorktreeRecovery(
     meta: SessionMeta,
     path: string,
-    detail: string,
+    { detail, currentBranch }: WorktreeVerificationFailure,
     phase: string,
   ): boolean {
     const latest = this.store.readMeta(meta.sessionId);
@@ -10541,7 +10654,8 @@ export class SessionManager {
       ` — restore ${path} or select another worktree for this session`;
     const existing = latest.worktreeRecovery;
     const sameIncident = existing !== undefined &&
-      sameWorktreePath(latest.context, existing.selectedPath, path) && existing.expectedBranch === branch;
+      sameWorktreePath(latest.context, existing.selectedPath, path) && existing.expectedBranch === branch &&
+      existing.currentBranch === currentBranch;
     const recovery = sameIncident
       ? { ...existing, detail: message.slice(0, 4_096) }
       : {
@@ -10549,6 +10663,7 @@ export class SessionManager {
           detectedAt: Date.now(),
           selectedPath: path,
           expectedBranch: branch,
+          ...(currentBranch ? { currentBranch } : {}),
           detail: message.slice(0, 4_096),
         };
     const updated = this.store.patchMeta(meta.sessionId, { worktreeRecovery: recovery });
@@ -17994,7 +18109,7 @@ export class SessionManager {
       if (failure) {
         if (this.recordWorktreeRecovery(selected, path, failure, "before a live turn")) {
           rearmUnsubmittedRecovery(ORPHAN_RECOVERY_RETRY_MS);
-          durable?.failed(`${failure}; this message was not sent`, "WORKTREE_RECOVERY_REQUIRED");
+          durable?.failed(`${failure.detail}; this message was not sent`, "WORKTREE_RECOVERY_REQUIRED");
         } else {
           rearmUnsubmittedRecovery();
           durable?.failed("selected worktree changed before provider submission", "COMMAND_CANCELLED");
@@ -18133,7 +18248,7 @@ export class SessionManager {
       const selected = this.store.readMeta(sessionId);
       const failure = selected ? await this.persistedWorktreeFailure(
         selected, path, entry.worktree.branch,
-      ) : "session disappeared";
+      ) : { detail: "session disappeared" };
       if (this.active.get(sessionId) !== entry) {
         await discardPreparedCheckpoint();
         durable?.failed("session stopped before provider submission", "COMMAND_CANCELLED");
@@ -18150,7 +18265,7 @@ export class SessionManager {
         await discardPreparedCheckpoint();
         if (selected && this.recordWorktreeRecovery(selected, path, failure, "before provider submission")) {
           rearmUnsubmittedRecovery(ORPHAN_RECOVERY_RETRY_MS);
-          durable?.failed(`${failure}; this message was not sent`, "WORKTREE_RECOVERY_REQUIRED");
+          durable?.failed(`${failure.detail}; this message was not sent`, "WORKTREE_RECOVERY_REQUIRED");
         } else {
           rearmUnsubmittedRecovery();
           durable?.failed("selected worktree changed before provider submission", "COMMAND_CANCELLED");
@@ -18335,7 +18450,7 @@ export class SessionManager {
           const path = entry.worktree.path;
           const branch = entry.worktree.branch;
           const selected = this.store.readMeta(sessionId);
-          const failure = selected ? await this.persistedWorktreeFailure(selected, path, branch) : "session disappeared";
+          const failure = selected ? await this.persistedWorktreeFailure(selected, path, branch) : { detail: "session disappeared" };
           if (!canRetry()) { holdRetry(); break; }
           if (!entry.worktree || entry.worktree.branch !== branch ||
               !sameWorktreePath(entry.context, entry.worktree.path, path)) { holdRetry(); break; }
@@ -19171,7 +19286,7 @@ export class SessionManager {
           source, source.worktreePath, source.worktreeBranch,
         );
         if (unverified) {
-          return { ok: false, error: `source worktree could not be verified before fork: ${unverified}` };
+          return { ok: false, error: `source worktree could not be verified before fork: ${unverified.detail}` };
         }
         const isolation = await this.resolveLaunchIsolation(source, source.worktreePath);
         // The temporary provider is a provider like any other: its guard is proven first too.
@@ -19303,7 +19418,7 @@ export class SessionManager {
         const unverified = await this.persistedWorktreeFailure(
           source, source.worktreePath, source.worktreeBranch,
         );
-        if (unverified) throw new Error(`source worktree could not be verified before fork: ${unverified}`);
+        if (unverified) throw new Error(`source worktree could not be verified before fork: ${unverified.detail}`);
         // A Pi --fork launch writes its child session beside the source session. Put a private copy
         // of that source into the target partition first, so rollback can remove every child byte
         // without mutating or leaking into the source partition.

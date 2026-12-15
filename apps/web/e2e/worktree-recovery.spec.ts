@@ -117,6 +117,49 @@ test("the worktree list opens above the notice when the space below is shorter t
 
 const phaseMs = 1500;
 
+for (const [width, height] of [[1440, 900], [360, 800]] as const) {
+  test(`branch drift at ${width}px keeps both recoveries visible and offers alternatives after refusal`, async ({ page }) => {
+    await page.setViewportSize({ width, height });
+    const url = `/recovery-notice-e2e.html?mode=expanded&height=${height - 40}&width=${width}&worktree-recovery=1&settled=1&branch-drift=`;
+    const notice = page.getByRole("region", { name: "Worktree Branch Changed" });
+    const panel = width === 360 ? page.getByRole("dialog", { name: "Recover Worktree" }) : notice;
+    const restore = panel.getByRole("button", { name: /^Switch Back to feature\/restore-/ });
+    const own = panel.getByRole("button", { name: /^Give feature\/preserve-.* Its Own Worktree$/ });
+    for (const state of ["blocked", "switch", "own"]) {
+      await page.goto(url + state);
+      await expect(notice).toContainText("feature/preserve-");
+      await expect(notice).toContainText("feature/restore-");
+      await expect(notice).toContainText("Recover the worktree to retry messages marked Not Sent.");
+      await expect(notice).not.toContainText("is gone");
+      await expect(page.getByRole("button", { name: "Retry Message" })).toBeDisabled();
+      if (width === 360) await notice.getByRole("button", { name: "Recover Worktree…" }).click();
+      if (state === "blocked") {
+        await restore.click();
+        await expect(panel.getByRole("alert")).toContainText("uncommitted changes");
+        await expect(page.locator(".composer-input")).toBeDisabled();
+      }
+      const create = panel.getByRole("button", { name: "Create New" });
+      const existing = panel.getByRole("button", { name: "Use Existing" });
+      for (const button of [restore, own, create, existing]) {
+        await expect(button).toBeInViewport({ ratio: 1 });
+        await expect(button).toBeEnabled();
+        expect(await button.evaluate((el) => el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight)).toBe(true);
+      }
+      await noHorizontalOverflow(page, width);
+      if (state === "blocked") {
+        await create.click();
+        await expect(panel.getByLabel("Branch", { exact: true })).toBeVisible();
+        await existing.click();
+        await expect(panel.getByRole("button", { name: "Use Worktree" })).toBeEnabled();
+      } else {
+        await (state === "switch" ? restore : own).click();
+        await expect(notice).toHaveCount(0);
+        await expect(page.getByRole("button", { name: "Retry Message" })).toBeEnabled();
+      }
+    }
+  });
+}
+
 test("desktop replacement creation shows an accent meter with its phase and step, and survives a reload", async ({ page }) => {
   const notice = await openRecovery(page, 1440, 900, `&create-progress=complete&phase-ms=${phaseMs}&setup-step=1`);
   const progress = notice.getByRole("status", { name: "Replacement Worktree Progress" });

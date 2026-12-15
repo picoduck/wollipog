@@ -49,6 +49,9 @@ const liveDuringPagination = params.get("live") === "1";
 const paginationDelay = Number(params.get("pagination-delay") ?? "80");
 const settled = params.get("settled") === "1";
 const worktreeRecoveryFixture = params.get("worktree-recovery") === "1";
+const drift = params.get("branch-drift");
+const recorded = drift ? "feature/restore-the-session-worktree-after-switching-branches" : "fix/missing-worktree";
+const current = "feature/preserve-the-open-pull-request-and-all-commits-on-the-new-branch";
 const createProgress = params.get("create-progress");
 const phaseMs = Number(params.get("phase-ms") ?? "400");
 const reportSetupStep = params.get("setup-step") === "1";
@@ -80,7 +83,7 @@ const runner = {
   lastSeen: 1,
   // The recovery branch advertises the version that actually carries worktree recovery state, so
   // the fixture stays a real peer; the geometry branch keeps its original legacy version.
-  protocolVersion: worktreeRecoveryFixture ? RUNNER_CAPABILITY_MIN_PROTOCOL.worktreeRecovery : 67,
+  protocolVersion: drift ? RUNNER_CAPABILITY_MIN_PROTOCOL.worktreeBranchRecovery : worktreeRecoveryFixture ? RUNNER_CAPABILITY_MIN_PROTOCOL.worktreeRecovery : 67,
 } as RunnerView;
 
 const session: SessionView = {
@@ -91,7 +94,7 @@ const session: SessionView = {
   projectId: null,
   agentId: "codex",
   agentName: "Codex",
-  title: worktreeRecoveryFixture ? "Recover Missing Worktree" : "Recovery Notice Geometry Fixture",
+  title: drift ? "Recover Worktree" : worktreeRecoveryFixture ? "Recover Missing Worktree" : "Recovery Notice Geometry Fixture",
   status: worktreeRecoveryFixture ? "input_required" : "idle",
   column: worktreeRecoveryFixture ? "input_required" : "review",
   useWorktree: true,
@@ -117,13 +120,14 @@ const session: SessionView = {
       recoveryId: "worktree-recovery:e2e",
       detectedAt: 2,
       selectedPath: "/repos/wollipog/worktrees/missing",
-      expectedBranch: "fix/missing-worktree",
-      detail: "The selected worktree is no longer registered. Restore it or select another worktree for this session.",
+      expectedBranch: recorded,
+      ...(drift ? { currentBranch: current } : {}),
+      detail: drift ? `The worktree is now on branch ${current} instead of ${recorded}.` : "The selected worktree is no longer registered. Restore it or select another worktree for this session.",
     },
     worktrees: [{
       id: "missing",
       path: "/repos/wollipog/worktrees/missing",
-      branch: "fix/missing-worktree",
+      branch: recorded,
       baseRef: "origin/main",
       source: "created" as const,
     }, {
@@ -392,6 +396,17 @@ const client = {
     }
     return new Promise<never>(() => {});
   },
+  recoverWorktreeBranch: async (_id: string, recoveryId: string, method: string) => {
+    if (recoveryId !== session.worktreeRecovery?.recoveryId) throw new Error("The worktree recovery changed.");
+    if (drift === "blocked") {
+      throw new Error("This worktree has uncommitted changes. Commit or stash them before switching branches.");
+    }
+    if ((drift === "switch" && method !== "switch_back") || (drift === "own" && method !== "own_worktree")) {
+      throw new Error("Unexpected recovery method.");
+    }
+    return { session: { ...session, status: "idle", column: "review", worktreeRecovery: undefined,
+      worktreePath: method === "switch_back" ? session.worktreeRecovery.selectedPath : "/repos/wollipog/worktrees/current" } };
+  },
   selectSessionWorktree: async (_id: string, path: string) => ({
     worktree: session.worktrees?.find((worktree) => worktree.path === path),
     session: {
@@ -479,7 +494,8 @@ const worktreeRecoveryEvents: SessionEvent[] = [{
   sessionId: SESSION_ID,
   seq: 2,
   ts: 2,
-  payload: { kind: "agent_message", text: "The earlier turn completed before the worktree disappeared.", final: true },
+  payload: { kind: "agent_message", text: drift ? "The earlier turn completed before the branch changed."
+    : "The earlier turn completed before the worktree disappeared.", final: true },
 }];
 const activeFixtureEvents = worktreeRecoveryFixture
   ? worktreeRecoveryEvents

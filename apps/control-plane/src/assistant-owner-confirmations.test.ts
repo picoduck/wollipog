@@ -386,6 +386,28 @@ test("each summary says what approving does, including what stays out of reach a
   assert.match(ownerConfirmationSummary("not_a_known_operation"), /may not be reversible/);
 });
 
+test("branch recovery tells the owner where the session will continue for the requested method", async () => {
+  const h = await harness();
+  try {
+    for (const method of ["switch_back", "own_worktree"]) {
+      const binding = { connectionId: h.connectionId, grantRevision: 1, operation: "worktree_recover_branch",
+        argumentsDigest: method, targetDigest: "target" };
+      const args = { commandId: method, sessionId: "target-1", recoveryId: "wr-1", method };
+      const shown = h.db.assistantOwnerConfirmations.request(binding,
+        { commandId: method, args, target: { kind: "session", id: args.sessionId } }, "Prototype");
+      assert.equal(shown.title, "Recover Worktree Branch");
+      assert.match(shown.summary, /back to the recorded branch\. Both branches keep their commits\./u);
+      assert.ok(shown.summary.length <= 240);
+      if (method === "switch_back") {
+        assert.match(shown.summary, /stays in this worktree/u);
+        assert.doesNotMatch(shown.summary, /new worktree/u);
+      } else {
+        assert.match(shown.summary, /moves to a new worktree at the current branch's existing tip/u);
+      }
+    }
+  } finally { await h.close(); }
+});
+
 test("every destructive operation in the production registry has its own summary sentence", {timeout: 60_000}, () => {
   // The registry's own destructive flags, read from the real control-plane composition in a
   // child process with a new fixture database (#4675).

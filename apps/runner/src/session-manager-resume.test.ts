@@ -8039,7 +8039,7 @@ test("capacity backoff re-proves worktree validity before another provider turn"
     const entry = (h.manager as any).active.get("resume-session");
     entry.worktree = { path: h.root, branch: "selected-branch" };
     h.store.patchMeta("resume-session", { worktreePath: h.root });
-    (h.manager as any).persistedWorktreeFailure = async () => { checks++; return "selected worktree was removed"; };
+    (h.manager as any).persistedWorktreeFailure = async () => { checks++; return { detail: "selected worktree was removed" }; };
     (h.manager as any).captureDiff = async () => null;
     h.callbacks().onEvent({ kind: "error", message: "overloaded_error" });
     return "refusal";

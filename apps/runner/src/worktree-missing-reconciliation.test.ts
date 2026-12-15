@@ -142,16 +142,15 @@ for (const external of ["removed", "missing_registered", "unregistered_directory
       assert.equal(store.readMeta("s_archived")?.worktreePath, replacement.worktree.path);
       assert.equal(await manager.sessionWorktreeRootFailure(store.readMeta("s_archived")!), null);
       if (external === "removed") {
-        const selected = store.readMeta("s_archived")!;
         store.patchMeta("s_archived", { status: "idle" });
         renameSync(replacement.worktree.path, `${replacement.worktree.path}.temporarily-missing`);
         const recovery = manager as unknown as {
-          recordWorktreeRecovery(meta: typeof selected, path: string, detail: string, phase: string): boolean;
+          recordWorktreeRecovery: SessionManager["recordWorktreeRecovery"];
         };
         assert.equal(recovery.recordWorktreeRecovery(store.readMeta("s_archived")!, replacement.worktree.path,
-          "the directory is missing", "fixture verification"), true);
+          { detail: "the directory is missing" }, "fixture verification"), true);
         renameSync(`${replacement.worktree.path}.temporarily-missing`, replacement.worktree.path);
-        assert.ok(store.readMeta("s_archived")?.worktreeRecovery, "an ordinary incident was recorded");
+        assert.match(store.readMeta("s_archived")?.worktreeRecovery?.detail ?? "", /the directory is missing/u);
         git(repo, "branch", "--set-upstream-to", "main", replacement.worktree.branch);
         await manager.discardWorktree("s_archived", replacement.worktree.path);
         assert.equal(store.readMeta("s_archived")?.worktreePath, null);

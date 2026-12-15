@@ -9,6 +9,20 @@ import { legacyPeerWorktreeRetirement } from "./worktree-retirement.js";
 import { WorktreeCreateOutcomeUnknown, type WorktreeCreateCoordinator } from "./worktree-create-coordinator.js";
 import type { OwnerManagementReply } from "./owner-management.js";
 
+interface BranchRecoveryRequest {
+  operation: "recover_branch";
+  recoveryId: string;
+  method: "switch_back" | "own_worktree";
+}
+
+/** Both owner adapters accept only a choice for a runner-recorded incident. */
+export function branchRecoveryRequest(body: unknown): BranchRecoveryRequest | null {
+  const { recoveryId, method } = (body ?? {}) as { recoveryId?: unknown; method?: unknown };
+  if (typeof recoveryId !== "string" || !recoveryId || recoveryId.length > 128 ||
+      (method !== "switch_back" && method !== "own_worktree")) return null;
+  return { operation: "recover_branch", recoveryId, method };
+}
+
 export function createSessionWorktreeManagement(deps: {
   db: ControlPlaneDb; hub: Hub; svc: SessionsService; worktreeCreates: WorktreeCreateCoordinator;
   runnerCapabilityError: (id: string, capability: RunnerProtocolCapability, label: string) => CapabilityRefusal | null;
@@ -19,6 +33,7 @@ export function createSessionWorktreeManagement(deps: {
     request:
       | { operation: "create"; baseRef?: string; branch: string; progress?: boolean; joinOnly?: boolean }
       | { operation: "attach" | "select" | "discard" | "retry_setup"; path: string }
+      | BranchRecoveryRequest
       | { operation: "generate_setup" }
       | { operation: "delete_refs"; path?: string; refs: import("@wollipog/protocol").SessionWorktreeRefDeletion[] },
     principal: AuthPrincipal | null,
@@ -36,11 +51,13 @@ export function createSessionWorktreeManagement(deps: {
     if (authorizationError) return reply.code(403).send({ error: authorizationError });
     const unsupported = runnerCapabilityError(
       session.runnerId,
-      request.operation === "discard" ? "sessionWorktreeDiscard"
+      request.operation === "recover_branch" ? "worktreeBranchRecovery"
+        : request.operation === "discard" ? "sessionWorktreeDiscard"
         : request.operation === "retry_setup" ? "worktreeSetup"
         : request.operation === "generate_setup" ? "worktreeSetupConfig"
         : request.operation === "delete_refs" ? "sessionWorktreeRefDeletion" : "sessionWorktrees",
-      request.operation === "discard" ? "session worktree discard"
+      request.operation === "recover_branch" ? "worktree branch recovery"
+        : request.operation === "discard" ? "session worktree discard"
         : request.operation === "retry_setup" ? "worktree setup"
         : request.operation === "generate_setup" ? "worktree setup generation"
         : request.operation === "delete_refs" ? "runner-managed worktree ref deletion" : "session worktrees",
@@ -126,7 +143,7 @@ export function createSessionWorktreeManagement(deps: {
         { ...request, ...selfRequest, ...deliveryCandidates, type: "session_worktree", requestId, sessionId },
         request.operation === "create"
           ? 65 * 60_000
-          : request.operation === "retry_setup" ? 65 * 60_000
+          : request.operation === "retry_setup" || request.operation === "recover_branch" ? 65 * 60_000
             // Discovery and deletion-boundary patch verification each have a 90-second deadline.
             : campaignDeliveredPullRequests?.length ? 330_000 : 150_000,
       );

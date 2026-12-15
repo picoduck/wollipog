@@ -19,7 +19,8 @@ function replacementBranch(expectedBranch: string): string {
   return `${prior[1]!.slice(0, 218)}-recovery-${suffix}`;
 }
 
-type RecoveryPath = "create" | "existing";
+type RecoveryPath = "create" | "existing" | "branch";
+type RecoveryAction = "create" | "select" | "switch_back" | "own_worktree";
 type RecoveryDraft = Partial<{ path: RecoveryPath; branch: string; baseRef: string; selectedPath: string }>;
 
 /** The form typed for one recovery incident, by session and incident. The session notice slot shows
@@ -71,7 +72,7 @@ export function WorktreeRecoveryCard({
    * page shows a create that is still running, and names the phase a failed create stopped in. */
   creation?: RecoveryWorktreeCreation | null;
   onCreate: (input: { branch: string; baseRef?: string }) => Promise<void>;
-  onSelect: (path: string) => Promise<void>;
+  onSelect: (path: string, method?: "switch_back" | "own_worktree") => Promise<void>;
 }) {
   const recovery = session.worktreeRecovery;
   const phone = useIsMobile();
@@ -87,13 +88,13 @@ export function WorktreeRecoveryCard({
   }, [recovery?.selectedPath, session.worktrees]);
   const draftKey = recovery ? `${session.id}:${recovery.recoveryId}` : null;
   const draft = (draftKey ? recoveryDrafts.get(draftKey) : undefined) ?? {};
-  const [path, setPath] = useState<RecoveryPath>(() => draft.path ?? "create");
+  const [path, setPath] = useState<RecoveryPath>(() => draft.path ?? (recovery?.currentBranch ? "branch" : "create"));
   const [branch, setBranch] = useState(() =>
     draft.branch ?? replacementBranch(recovery?.expectedBranch ?? "recovered-worktree"));
   const [baseRef, setBaseRef] = useState(() => draft.baseRef ?? broken?.baseRef ?? "");
   const [selectedPath, setSelectedPath] = useState(() => draft.selectedPath ?? candidates[0]?.path ?? "");
   const shownRecoveryId = useRef(recovery?.recoveryId);
-  const [action, setAction] = useState<"create" | "select" | null>(null);
+  const [action, setAction] = useState<RecoveryAction | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [outputOpen, setOutputOpen] = useState(false);
   const [sheetOpen, setSheetOpen] = useState(false);
@@ -118,7 +119,7 @@ export function WorktreeRecoveryCard({
     // the draft the person typed.
     if (!recovery || shownRecoveryId.current === recovery.recoveryId) return;
     shownRecoveryId.current = recovery.recoveryId;
-    setPath("create");
+    setPath(recovery.currentBranch ? "branch" : "create");
     setBranch(replacementBranch(recovery.expectedBranch));
     setBaseRef(broken?.baseRef ?? "");
     setSelectedPath(candidates[0]?.path ?? "");
@@ -158,7 +159,7 @@ export function WorktreeRecoveryCard({
   // announces why the notice exists rather than just the action's own name.
   const describedBy = [ids.sentence, ...(refusal === null ? [] : [ids.refusal]), ...(runnerOnline ? [] : [ids.offline]),
     ...(creationFailure ? [ids.failed] : [])].join(" ");
-  const run = async (next: "create" | "select", operation: () => Promise<void>) => {
+  const run = async (next: RecoveryAction, operation: () => Promise<void>) => {
     if (disabled) return;
     setAction(next);
     setError(null);
@@ -249,7 +250,25 @@ export function WorktreeRecoveryCard({
     </>
   );
 
-  const pathChoice = (
+  const title = recovery.currentBranch ? "Worktree Branch Changed" : "Worktree Missing";
+  const pathChoice = recovery.currentBranch ? (
+    <div className="worktree-branch-actions">
+      <BusyButton className="btn primary" busy={action === "switch_back"} progress="Restoring the recorded branch…"
+        disabled={disabled && action !== "switch_back"} aria-describedby={describedByIn(sheet ? "sheet" : "notice")}
+        onClick={() => void run("switch_back", () => onSelect(recovery.selectedPath, "switch_back"))}>
+        <span>Switch Back to <bdi>{recovery.expectedBranch}</bdi></span>
+      </BusyButton>
+      <BusyButton className="btn" busy={action === "own_worktree"} progress="Creating a worktree for the current branch…"
+        disabled={disabled && action !== "own_worktree"} aria-describedby={describedByIn(sheet ? "sheet" : "notice")}
+        onClick={() => void run("own_worktree", () => onSelect(recovery.selectedPath, "own_worktree"))}>
+        <span>Give <bdi>{recovery.currentBranch}</bdi> Its Own Worktree</span>
+      </BusyButton>
+      {PATH_OPTIONS.map(({ value, label }) => (
+        <button type="button" key={value} className="btn" disabled={disabled} aria-expanded={path === value}
+          onClick={() => edit({ path: path === value ? "branch" : value })}>{label}</button>
+      ))}
+    </div>
+  ) : (
     <SegmentedControl
       className={phone ? "block" : undefined}
       label="Recovery Method"
@@ -284,7 +303,7 @@ export function WorktreeRecoveryCard({
       Use Worktree
     </BusyButton>
   );
-  const fields = path === "create" ? (
+  const fields = path === "branch" ? null : path === "create" ? (
     <>
       <label className="field">
         <span>Base Ref</span>
@@ -324,7 +343,7 @@ export function WorktreeRecoveryCard({
   );
 
   return (
-    <Notice as="section" tone="danger" ariaLabel="Worktree Missing" title="Worktree Missing" trailing={trailing}
+    <Notice as="section" tone="danger" ariaLabel={title} title={title} trailing={trailing}
       className="worktree-missing"
       details={<p>{recovery.detail}</p>}
       actions={phone ? (
@@ -342,17 +361,23 @@ export function WorktreeRecoveryCard({
         </button>
       ) : undefined}>
       <p id={ids.sentence}>
-        The worktree for <code>{recovery.expectedBranch}</code> is gone, so messages marked <strong>Not Sent</strong>
-        {" "}wait until this session has a worktree.
+        {recovery.currentBranch ? <>
+          This worktree is on <code>{recovery.currentBranch}</code> instead of <code>{recovery.expectedBranch}</code>.
+          {" "}Both branch actions restore the recorded branch and keep your commits.
+          {" "}Recover the worktree to retry messages marked <strong>Not Sent</strong>.
+        </> : <>
+          The worktree for <code>{recovery.expectedBranch}</code> is gone, so messages marked <strong>Not Sent</strong>
+          {" "}wait until this session has a worktree.
+        </>}
       </p>
       {!sheet && statusLines("notice")}
       {!phone && (
         <div className="worktree-missing-form">
           {pathChoice}
-          <div className={`worktree-missing-row${path === "existing" ? " existing" : ""}`}>
+          {path !== "branch" && <div className={`worktree-missing-row${path === "existing" ? " existing" : ""}`}>
             {fields}
             {path === "create" ? createButton("btn primary") : useButton("btn primary")}
-          </div>
+          </div>}
         </div>
       )}
       {sheet && (
@@ -366,7 +391,7 @@ export function WorktreeRecoveryCard({
           footer={(
             <>
               <button type="button" className="btn" onClick={() => setSheetOpen(false)}>Cancel</button>
-              {path === "create" ? createButton("btn primary") : useButton("btn primary")}
+              {path !== "branch" && (path === "create" ? createButton("btn primary") : useButton("btn primary"))}
             </>
           )}
         >

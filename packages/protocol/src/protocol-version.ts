@@ -1623,6 +1623,8 @@ const PROTOCOL_VERSION_HISTORY: readonly number[] = [
   // 428: Carry the per-user Agent Questions preference to the runner, which adds its question guidance block (Refs #5197).
   428,
   // v429 slot
+  // 429: Recover a selected worktree on another branch by incident ID (Refs #5199).
+  429,
   // v430 slot
   // v431 slot
   // v432 slot

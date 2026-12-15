@@ -62,7 +62,7 @@ interface Row {
 const NOUNS: Record<string, string> = { auto: "Automation" };
 const VERBS: Record<string, string> = { review_find_set: "Update Review Finding", campaign_branch_clean: "Clean Campaign Branches",
   queue_cancel: "Cancel Queued Prompt", session_git: "Discard File Changes", campaign_start: "Start Campaign",
-  auto_propose: "Create Automation" };
+  auto_propose: "Create Automation", worktree_recover_branch: "Recover Worktree Branch" };
 const titleWord = (word: string) => word ? word[0]!.toUpperCase() + word.slice(1) : word;
 export function ownerConfirmationTitle(operation: string): string {
   const parts = operation.split("_");
@@ -96,6 +96,7 @@ const SUMMARIES: Record<string, string> = {
   queue_cancel: "Asks to remove a queued prompt before the session starts it; its text is not kept. If the session has already started it, nothing changes.",
   session_git: "Discards the staged and unstaged changes to one file in the session's worktree, deleting the file if it was newly added. The changes cannot be recovered.",
   worktree_discard: "Removes the session's worktree folder. Wollipog refuses unless the worktree is clean and its commits are pushed or already merged.",
+  worktree_recover_branch: "Switches the clean worktree back to the recorded branch. Both branches keep their commits.",
   shell_close: "Closes the session's terminal, ending its processes, and deletes its saved output. If the Machine is offline, the processes end when it reconnects.",
   reminder_set: "Sets your reminder for the session, replacing any reminder you already have on it.",
   reminder_remove: "Deletes your reminder for the session. Setting one again creates a new reminder.",
@@ -139,8 +140,13 @@ const SUMMARIES: Record<string, string> = {
   skill_orphan_preview_discard: "Discards the review of the left-over skill copy. Nothing in the Skill Library or on the Machine changes.",
 };
 const SUMMARY_FALLBACK = "Runs this destructive command once, exactly as shown. Its effect may not be reversible.";
-export function ownerConfirmationSummary(operation: string): string {
-  return Object.hasOwn(SUMMARIES, operation) ? SUMMARIES[operation]! : SUMMARY_FALLBACK;
+export function ownerConfirmationSummary(operation: string, args?: Record<string, unknown>): string {
+  const summary = Object.hasOwn(SUMMARIES, operation) ? SUMMARIES[operation]! : SUMMARY_FALLBACK;
+  if (operation === "worktree_recover_branch") {
+    if (args?.method === "switch_back") return `${summary} The session stays in this worktree.`;
+    if (args?.method === "own_worktree") return `${summary} The session moves to a new worktree at the current branch's existing tip.`;
+  }
+  return summary;
 }
 /** The operations with their own sentence, so a test can hold them to the registry's destructive set. */
 export function ownerConfirmationSummaryOperations(): string[] {
@@ -433,7 +439,7 @@ export class AssistantOwnerConfirmations {
       operation: row.operation,
       title: ownerConfirmationTitle(row.operation),
       summary: budgetless ? "Starts an independent Orchestrator campaign with the settings and authority shown here."
-        : ownerConfirmationSummary(row.operation),
+        : ownerConfirmationSummary(row.operation, args),
       target: { kind: target.kind, id: target.id, label: row.target_label },
       impact: facts ?? impactLines(row.impact_json === null ? undefined : JSON.parse(row.impact_json)),
       arguments: campaign ? [{ label: "First Message", value: String(args.prompt) }] : automation ? [] : argumentLines(args),
