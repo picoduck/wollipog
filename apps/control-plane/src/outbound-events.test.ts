@@ -6,6 +6,7 @@ import type { AddressInfo } from "node:net";
 import { verifyAutomationTriggerSignature } from "./automation-trigger-ingress.js";
 import type { ClaimedOutboundEventDelivery, ControlPlaneDb } from "./db.js";
 import {
+  OUTBOUND_EVENT_COMPACT_INTERVAL_MS,
   OUTBOUND_EVENT_REQUEST_TIMEOUT_MS,
   OUTBOUND_EVENT_RETRY_DELAYS_MS,
   OutboundEventsService,
@@ -326,4 +327,68 @@ test("revocation aborts an in-flight request before recording any successful rec
   await ticking;
   assert.equal(observedAbort, true);
   assert.equal(settled.length, 0, "revocation owns the durable drop and transport settlement stops");
+});
+
+test("tick compacts outbound deliveries at most once per compaction interval and retries after errors", async () => {
+  const compactedAt: number[] = [];
+  let shouldThrow = false;
+  const service = new OutboundEventsService({
+    claimOutboundEventDeliveries: () => [],
+    compactOutboundEventDeliveries: (now: number) => {
+      if (shouldThrow) throw new Error("transient sqlite busy");
+      compactedAt.push(now);
+      return 0;
+    },
+  } as unknown as ControlPlaneDb, quietLogger);
+
+  await service.tick(100_000);
+  await service.tick(101_000);
+  await service.tick(100_000 + OUTBOUND_EVENT_COMPACT_INTERVAL_MS - 1);
+  assert.deepEqual(compactedAt, [100_000], "compaction is skipped within the 60s interval");
+
+  shouldThrow = true;
+  await assert.rejects(() => service.tick(100_000 + OUTBOUND_EVENT_COMPACT_INTERVAL_MS), /transient sqlite busy/);
+  shouldThrow = false;
+  await service.tick(100_000 + OUTBOUND_EVENT_COMPACT_INTERVAL_MS + 1_000);
+  assert.deepEqual(compactedAt, [100_000, 100_000 + OUTBOUND_EVENT_COMPACT_INTERVAL_MS + 1_000],
+    "failed compaction does not advance the cooldown");
+
+  // Backward clock jump resets cooldown instead of stalling compaction.
+  await service.tick(50_000);
+  assert.deepEqual(compactedAt, [100_000, 100_000 + OUTBOUND_EVENT_COMPACT_INTERVAL_MS + 1_000, 50_000]);
+});
+
+test("compaction cooldown is measured from when compaction runs after deliveries finish", async () => {
+  const originalNow = Date.now;
+  let now = 100_000;
+  Date.now = () => now;
+  try {
+    let claims = 0;
+    const compactedAt: number[] = [];
+    let release!: () => void;
+    const service = new OutboundEventsService({
+      claimOutboundEventDeliveries: () => (++claims === 1 ? [delivery()] : []),
+      settleOutboundEventDelivery: () => true,
+      compactOutboundEventDeliveries: (ts: number) => { compactedAt.push(ts); return 0; },
+    } as unknown as ControlPlaneDb, quietLogger,
+    (async () => [{ address: "93.184.216.34", family: 4 }]) as never,
+    () => new Promise((resolve) => { release = () => resolve({ statusCode: 200 }); }));
+
+    const firstTick = service.tick();
+    await new Promise(setImmediate);
+    now = 109_000;
+    release();
+    await firstTick;
+    assert.deepEqual(compactedAt, [109_000], "first compaction records wall time after deliveries settle");
+
+    now = 100_000 + OUTBOUND_EVENT_COMPACT_INTERVAL_MS;
+    await service.tick();
+    assert.deepEqual(compactedAt, [109_000], "next tick waits a full 60s from actual compaction");
+
+    now = 109_000 + OUTBOUND_EVENT_COMPACT_INTERVAL_MS;
+    await service.tick();
+    assert.deepEqual(compactedAt, [109_000, 109_000 + OUTBOUND_EVENT_COMPACT_INTERVAL_MS]);
+  } finally {
+    Date.now = originalNow;
+  }
 });

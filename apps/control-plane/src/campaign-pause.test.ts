@@ -226,3 +226,36 @@ test("Send Findings during pause refuses without marking findings sent or queuei
     assert.equal((db.raw().prepare("SELECT COUNT(*) AS n FROM session_prompt_commands WHERE session_id='child'").get() as { n: number }).n, 0);
   } finally { db.close(); }
 });
+
+test("retryDuePrompts skips continuation maintenance for a paused root stopped in the same tick", () => {
+  const { db, svc, owner, hub } = fixture();
+  try {
+    const now = Date.now();
+    // Root is running when pause is requested, so it remains in-flight until it reaches idle.
+    assert.ok(svc.setCampaignPause("root", { action: "pause" }, owner).ok);
+    assert.equal(db.getSession("root")!.status, "running");
+
+    // Stage an existing continuation whose durable command is already failed so continuation
+    // maintenance would mutate the continuation record if it still processed the stopped root.
+    const outbox = new SessionPromptOutbox(db, hub, { warn() {} });
+    const commandId = "cont-cmd-1";
+    outbox.stage("root", "r", { type: "prompt_session", sessionId: "root", text: "Continue" }, now, commandId);
+    db.raw().prepare("UPDATE session_prompt_commands SET state='failed', error='expired' WHERE command_id=?").run(commandId);
+    db.raw().prepare(`INSERT INTO orchestrator_campaign_continuations
+      (continuation_id, campaign_session_id, command_id, event_from_seq, event_through_seq, observed_through_seq,
+       state, attempt_count, created_at, updated_at)
+      VALUES ('cont-1', 'root', ?, 1, 1, 1, 'pending', 1, ?, ?)`).run(commandId, now, now);
+
+    // Root reaches idle; the next retryDuePrompts tick stops it for pause and must NOT run
+    // continuation maintenance against the newly stopped root.
+    db.updateSessionStatus("root", "idle", now + 100);
+    const beforeCont = db.latestCampaignContinuation("root");
+    assert.equal(beforeCont?.state, "pending");
+
+    svc.retryDuePrompts(now + 200);
+
+    assert.equal(db.getSession("root")!.status, "stopped", "pause sweep stopped the newly idle root");
+    assert.equal(db.latestCampaignContinuation("root")?.state, "pending",
+      "continuation maintenance did not mutate a root stopped in the same tick");
+  } finally { db.close(); }
+});

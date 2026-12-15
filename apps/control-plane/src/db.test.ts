@@ -7133,6 +7133,8 @@ test("legacy Orchestrator sessions gain an inspectable fail-closed campaign snap
     initial.close();
 
     const legacy = new DatabaseSync(path);
+    // Drop partial indexes referencing orchestrator_policy before simulating a pre-column database.
+    legacy.exec("DROP INDEX IF EXISTS idx_sessions_first_message_delivering; DROP INDEX IF EXISTS idx_sessions_live_orchestrator_campaigns;");
     legacy.exec("ALTER TABLE sessions DROP COLUMN orchestrator_policy");
     legacy.close();
 
@@ -10609,6 +10611,8 @@ test("session role is persisted explicitly and backfilled for existing Orchestra
     initial.close();
 
     const legacy = new DatabaseSync(path);
+    // Drop partial index referencing session_role before simulating a pre-column database.
+    legacy.exec("DROP INDEX IF EXISTS idx_sessions_live_orchestrator_campaigns;");
     legacy.exec("ALTER TABLE sessions DROP COLUMN session_role");
     legacy.close();
 

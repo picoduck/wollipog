@@ -24,6 +24,29 @@ CREATE INDEX IF NOT EXISTS idx_outbound_event_deliveries_retry
 CREATE INDEX IF NOT EXISTS idx_managed_background_jobs_held_results
   ON managed_background_jobs(terminal_observed_at, session_id)
   WHERE source_present=1 AND continuation_required=1 AND continuation_id IS NULL AND terminal_observed_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_sessions_first_message_delivering
+  ON sessions(id)
+  WHERE CASE WHEN json_valid(orchestrator_policy)
+    THEN json_extract(orchestrator_policy, '$.firstMessageScope.state')
+    ELSE NULL END = 'delivering';
+CREATE INDEX IF NOT EXISTS idx_sessions_live_orchestrator_campaigns
+  ON sessions(archived, created_at, id, runner_id)
+  WHERE (session_role='orchestrator' OR permission_mode='orchestrator')
+    AND orchestrator_policy IS NOT NULL
+    AND parent_session_id IS NULL
+    AND archived=0
+    AND status NOT IN ('completed','failed','stopped');
+CREATE INDEX IF NOT EXISTS idx_workflow_decisions_uncertain_issue_closure
+  ON workflow_decisions(category, status, controlling_session_id)
+  WHERE category='issue_closure'
+    AND status='consumed'
+    AND json_extract(issue_closure_result, '$.outcome')='uncertain'
+    AND json_extract(issue_closure_result, '$.reconciliation.acknowledgedAt') IS NULL;
+CREATE INDEX IF NOT EXISTS idx_automation_trigger_invocations_compact
+  ON automation_trigger_invocations(updated_at)
+  WHERE state<>'pending'
+    AND (spec_json<>'{}' OR sender_hash IS NOT NULL OR delivery_metadata_json IS NOT NULL OR
+         accepted_parameters_json IS NOT NULL);
 `;
 
 const ORPHANS = /* sql */ `

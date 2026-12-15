@@ -21,6 +21,7 @@ import type { ServiceResult } from "./sessions.js";
 export const OUTBOUND_EVENT_MAX_CONCURRENCY = 16;
 export const OUTBOUND_EVENT_REQUEST_TIMEOUT_MS = 10_000;
 export const OUTBOUND_EVENT_LEASE_MS = 30_000;
+export const OUTBOUND_EVENT_COMPACT_INTERVAL_MS = 60_000;
 export const OUTBOUND_EVENT_RETRY_DELAYS_MS = [5_000, 30_000, 2 * 60_000, 10 * 60_000, 30 * 60_000] as const;
 const OUTBOUND_EVENT_KINDS = new Set<OutboundEventKind>([
   "session.created", "session.input_required", "session.idle", "session.completed",
@@ -230,6 +231,7 @@ function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
 export class OutboundEventsService {
   private readonly active = new Map<string, Set<AbortController>>();
   private activeTick?: Promise<void>;
+  private lastCompactedAt?: number;
   private readonly unsubscribeAssistantChanges?: () => void;
 
   constructor(
@@ -344,15 +346,22 @@ export class OutboundEventsService {
     return deliveries ? ok(deliveries) : fail("outbound event subscription not found", 404);
   }
 
-  async tick(now = Date.now()): Promise<void> {
+  async tick(now?: number): Promise<void> {
     if (this.activeTick) return this.activeTick;
     const operation = (async () => {
+      const startedAt = now ?? Date.now();
       const activeCount = [...this.active.values()].reduce((sum, controllers) => sum + controllers.size, 0);
       const capacity = OUTBOUND_EVENT_MAX_CONCURRENCY - activeCount;
       if (capacity <= 0) return;
-      const deliveries = this.db.claimOutboundEventDeliveries(now, capacity, OUTBOUND_EVENT_LEASE_MS);
-      await Promise.all(deliveries.map((delivery) => this.deliver(delivery, now)));
-      this.db.compactOutboundEventDeliveries(now);
+      const deliveries = this.db.claimOutboundEventDeliveries(startedAt, capacity, OUTBOUND_EVENT_LEASE_MS);
+      await Promise.all(deliveries.map((delivery) => this.deliver(delivery, startedAt)));
+      const compactAt = now ?? Date.now();
+      if (this.lastCompactedAt === undefined ||
+          compactAt - this.lastCompactedAt >= OUTBOUND_EVENT_COMPACT_INTERVAL_MS ||
+          compactAt < this.lastCompactedAt) {
+        this.db.compactOutboundEventDeliveries(compactAt);
+        this.lastCompactedAt = compactAt;
+      }
     })();
     this.activeTick = operation;
     try { await operation; } finally {
