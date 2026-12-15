@@ -549,11 +549,23 @@ export function Shell() {
   const setInboxNewSessionPreset = useCallback((preset?: NewSessionPreset) => {
     inboxNewSessionPresetRef.current = preset;
   }, []);
+  const handleOpenTerminal = useCallback(() => {
+    if (terminalSupported) openTerminal();
+  }, [openTerminal, terminalSupported]);
+  const handleComposerFocusConsumed = useCallback(() => {
+    setComposerFocusSessionId(null);
+  }, []);
+  const handleNewSession = useCallback((preset?: NewSessionPreset) => {
+    setDialog({ kind: "session", preset });
+  }, []);
   useNewSessionShortcut(!isMobile, openContextualNewSession);
   // The `b` list/board toggle, shared with the sessions-board e2e harness (see the hook's note).
   useSessionsViewToggleKey(!isMobile, view, navigate);
 
   const instanceScope = useInstanceScope();
+  const handleCollapseSession = useCallback(() => {
+    navigate(sessionsDestination(instanceScope));
+  }, [instanceScope, navigate]);
   useSessionsViewModeMemory(view, instanceScope);
   // The palette's Recent section: the sessions opened on this device, newest first (#1978).
   const openedSessionId = view.name === "session" ? view.id : null;
@@ -873,17 +885,15 @@ export function Shell() {
               attentionTarget={view.name === "session" ? view.attention : undefined}
               topbarControls={!isMobile ? sessionPanelControls : undefined}
               rightPanel={rightPanel}
-              onOpenTerminal={() => {
-                if (terminalSupported) openTerminal();
-              }}
+              onOpenTerminal={handleOpenTerminal}
               terminalOpen={dockShown}
               onHideTerminal={hideDock}
               pinnedSummary={pinnedSummary}
               focusComposerSessionId={composerFocusSessionId}
-              onComposerFocusConsumed={() => setComposerFocusSessionId(null)}
+              onComposerFocusConsumed={handleComposerFocusConsumed}
               onExpand={expandSession}
-              onCollapse={() => navigate(sessionsDestination(instanceScope))}
-              onNewSession={(preset) => setDialog({ kind: "session", preset })}
+              onCollapse={handleCollapseSession}
+              onNewSession={handleNewSession}
               onShortcutNewSessionPresetChange={setInboxNewSessionPreset}
               onOpenShortcuts={openShortcutReference}
             />

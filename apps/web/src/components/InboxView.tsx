@@ -1,15 +1,18 @@
 import { CampaignClosureReports } from "./CampaignClosureReports.js";
 import type { AssistantThreadConfirmations } from "../assistant-confirmations.js";
 import { AssistantConfirmationsNotice } from "./AssistantConfirmationCard.js";
-import { lazy, Suspense, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, memo, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { isCampaignHandoffQuestion, presentOwnerQuestionRequest, prioritizedPendingRequests, providerSupportsConversationFork, type BoardColumn, type SessionReminderView, type SessionView, type SetSessionReminderRequest, type SnoozeScheduleInput, type SourceLocation } from "@wollipog/protocol";
+import { lazy, Profiler, Suspense, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, memo, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { isCampaignHandoffQuestion, presentOwnerQuestionRequest, prioritizedPendingRequests, providerSupportsConversationFork, type BoardColumn, type BoxView, type ProjectView, type RunnerView, type SessionReminderView, type SessionView, type SetSessionReminderRequest, type SnoozeScheduleInput, type SourceLocation } from "@wollipog/protocol";
 import { archiveAndStopMessage, archiveResultMessage, archiveResultTone, sessionArchiveRequiresStop } from "../archive-actions.js";
 import { sessionArchiveActionRefusal, sessionCommandRefusal } from "../session-command-permissions.js";
 import {
   INBOX_COLLAPSED_THREADS_KEY,
+  INBOX_NO_PROJECT_SPLIT_KEY,
   INBOX_REORDER_SETTLE_MS,
+  INBOX_SPLIT_RATIO_DEFAULT,
   approvalOptionForIntent,
   buildInboxSplits,
+  durableInboxProjectKey,
   inboxPinnedAncestorIds,
   inboxProjectName,
   migrateInboxProjectPins,
@@ -28,6 +31,7 @@ import {
   threadInboxRows,
   type InboxSplit,
   type InboxApprovalIntent,
+  type InboxThreadPosition,
 } from "../inbox.js";
 import { decideDockedRequest } from "./requests/request-reveal.js";
 import { resolveCaps } from "../caps.js";
@@ -40,9 +44,17 @@ import {
   type ConversationForkAvailability,
 } from "../session-actions.js";
 import { loadKeySet, saveKeySet, SESSION_PIN_KEY } from "../pins.js";
-import { isUnread, loadSeen, markSeen, markUnread, saveSeen } from "../sessions-seen.js";
+import { isUnread, loadSeen, markSeen, markUnread, saveSeen, type SeenMap } from "../sessions-seen.js";
 import { outstandingSessionResult } from "../session-follow-up.js";
-import { projectCreationRetryAvailable, useStoreActions, useStoreSelector } from "../store.js";
+import {
+  projectCreationRetryAvailable,
+  sessionsEqualIgnoringStreaming,
+  useStoreActions,
+  useStoreSelector,
+  useStoreValueSource,
+  type InboxState,
+  type State as StoreState,
+} from "../store.js";
 import { useInstanceScope } from "../instance-scope.js";
 import { destination, encodeResourceId, type AttentionTarget, type SessionsTab } from "../navigation.js";
 import { useApi } from "../api-context.js";
@@ -100,6 +112,7 @@ import { State, useSnapshotState } from "./State.js";
 import { StaleContent } from "./StaleContent.js";
 import { useRemovedFocus } from "./useRemovedFocus.js";
 import { sessionReadingTarget } from "../focus-zones.js";
+import { INBOX_VIEW_PROBE, reportRenderProbe } from "./render-probe.js";
 
 const SessionDetail = lazy(() => import("./SessionDetail.js").then((module) => ({ default: module.SessionDetail })));
 
@@ -111,6 +124,87 @@ const inboxScrollPositions = new Map<string, number>();
 /** Why the context menu cannot fork a session no preview has loaded: only its transcript knows the
  * checkpoint a fork starts from. */
 const FORK_NEEDS_TRANSCRIPT_REASON = "Open the session to fork its latest turn.";
+const EMPTY_SESSIONS: ReadonlyMap<string, SessionView> = new Map();
+const EMPTY_PROJECTS: ReadonlyMap<string, ProjectView> = new Map();
+const EMPTY_RUNNERS: ReadonlyMap<string, RunnerView> = new Map();
+const EMPTY_BOXES: ReadonlyMap<string, BoxView> = new Map();
+const EMPTY_REMINDERS: ReadonlyMap<string, SessionReminderView> = new Map();
+const EMPTY_DISMISSALS: ReadonlySet<string> = new Set();
+const EMPTY_INBOX_STATE: InboxState = {
+  selectedSessionId: null,
+  splitKey: null,
+  selectionCleared: false,
+  splitRatio: INBOX_SPLIT_RATIO_DEFAULT,
+  selectedBySplit: new Map(),
+};
+const EMPTY_PROJECTS_LIST: ProjectView[] = [];
+const EMPTY_MACHINE_LOGINS: Array<{ runnerId: string; login: NonNullable<RunnerView["providerLogins"]>[number] }> = [];
+const EMPTY_SPLITS: InboxSplit[] = [];
+const EMPTY_REMINDER_SPLITS: { ordinary: InboxSplit[]; snoozed: InboxSplit[] } = {
+  ordinary: EMPTY_SPLITS,
+  snoozed: EMPTY_SPLITS,
+};
+const EMPTY_GROUP_LABELS = new Map<string | null, ReturnType<typeof sessionGroupLabels> extends Map<string | null, infer V> ? V : never>();
+const EMPTY_ENTRIES: InboxListEntry[] = [];
+const EMPTY_THREADED_ENTRIES: Array<InboxListEntry & { thread: InboxThreadPosition }> = [];
+const EMPTY_IDS: string[] = [];
+const EMPTY_STRING_SET: Set<string> = new Set();
+const EMPTY_SESSION_LIST: SessionView[] = [];
+
+function sameNewSessionPreset(a: NewSessionPreset | undefined, b: NewSessionPreset | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.projectId === b.projectId &&
+    a.runnerId === b.runnerId &&
+    a.workspaceId === b.workspaceId &&
+    a.projectLocationId === b.projectLocationId &&
+    a.projectName === b.projectName;
+}
+
+function sameSeenMap(a: SeenMap, b: SeenMap): boolean {
+  if (a === b) return true;
+  const aKeys = Object.keys(a);
+  const bKeys = Object.keys(b);
+  if (aKeys.length !== bKeys.length) return false;
+  for (let i = 0; i < aKeys.length; i += 1) {
+    const key = aKeys[i]!;
+    if (a[key] !== b[key]) return false;
+  }
+  return true;
+}
+
+function deriveExpandedListContext(
+  state: StoreState,
+  options: {
+    pinnedProjects: ReadonlySet<string>;
+    pinnedSessions: ReadonlySet<string>;
+    collapsedThreads: ReadonlySet<string>;
+    reminderMode: ReminderInboxMode;
+    normalizedQuery: string;
+  },
+): { activeSplit: InboxSplit | null; displayedIds: string[] } {
+  const base = buildInboxSplits(
+    state.sessions.values(),
+    options.pinnedProjects,
+    options.pinnedSessions,
+    state.projects.values(),
+    state.projectsSupported,
+  );
+  const filtered = filterInboxSplitsForReminderMode(base, state.reminders, options.reminderMode, options.pinnedSessions);
+  const split = inboxSplitByKey(filtered, state.inbox.splitKey);
+  const matching = (split?.sessions ?? [])
+    .filter((session) => sessionMatchesQuery(
+      session,
+      options.normalizedQuery,
+      inboxProjectName(session, state.projectsSupported ? state.projects : undefined),
+    ))
+    .map((session) => ({ session }));
+  const threaded = threadInboxRows(matching, options.collapsedThreads, [...state.sessions.values()]);
+  return {
+    activeSplit: split,
+    displayedIds: threaded.map((entry) => entry.session.id),
+  };
+}
 
 export function filterInboxSplitsForReminderMode(
   baseSplits: readonly InboxSplit[],
@@ -226,22 +320,43 @@ export function InboxView({
   const api = useApi();
   const { confirm, showToast, showUndo } = useFeedback();
   const markResultReviewed = useMarkResultReviewed();
-  const sessions = useStoreSelector((state) => state.sessions);
-  const projects = useStoreSelector((state) => state.projects);
-  const allProjects = useMemo(() => [...projects.values()], [projects]);
+  const expanded = expandedSessionId !== null;
+  const [query, setQuery] = useState("");
+  // The INPUT stays on `query` so typing is never dropped a frame; the filtering reads the deferred
+  // value, so a keystroke in a 200-session inbox does not block on re-filtering and re-rendering
+  // the list before the character appears.
+  const deferredQuery = useDeferredValue(query);
+  const normalizedQuery = normalizeSessionsQuery(deferredQuery);
+  const hasQuery = !expanded && normalizedQuery !== "";
+  // Pause all list/board store subscriptions while expanded full-screen so background traffic
+  // triggers zero InboxView renders or split derivations; while visible with no search query,
+  // ignore streaming-only upserts so only leaf rows update (#5192).
+  const sessions = useStoreSelector(
+    (state) => (expanded ? EMPTY_SESSIONS : state.sessions),
+    expanded ? Object.is : (hasQuery ? Object.is : sessionsEqualIgnoringStreaming),
+  );
+  const projects = useStoreSelector((state) => (expanded ? EMPTY_PROJECTS : state.projects));
+  const allProjects = useMemo(() => (expanded ? EMPTY_PROJECTS_LIST : [...projects.values()]), [expanded, projects]);
   const projectsSupported = useStoreSelector((state) => state.projectsSupported);
   const sessionRemindersSupported = useStoreSelector((state) => state.sessionRemindersSupported);
   const indefiniteSessionRemindersSupported = useStoreSelector((state) => state.indefiniteSessionRemindersSupported);
-  const reminders = useStoreSelector((state) => state.reminders);
+  const reminders = useStoreSelector((state) => (expanded ? EMPTY_REMINDERS : state.reminders));
+  const expandedReminder = useStoreSelector((state) =>
+    expanded && expandedSessionId && state.sessionRemindersSupported
+      ? state.reminders.get(expandedSessionId)
+      : undefined);
+  const expandedSessionPresent = useStoreSelector((state) =>
+    expanded && expandedSessionId !== null && state.sessions.has(expandedSessionId));
   const accessScopeManagementSupported = useStoreSelector((state) => state.accessScopeManagementSupported);
   const projectCreationRetrySupported = useStoreSelector(projectCreationRetryAvailable);
   const stopBeforeArchiveSupported = useStoreSelector((state) => state.stopBeforeArchiveSupported);
-  const runners = useStoreSelector((state) => state.runners);
-  const boxes = useStoreSelector((state) => state.boxes);
+  const runners = useStoreSelector((state) => (expanded ? EMPTY_RUNNERS : state.runners));
+  const boxes = useStoreSelector((state) => (expanded ? EMPTY_BOXES : state.boxes));
   const worktreeSetupConfigSupported = useStoreSelector((state) => state.worktreeSetupConfigSupported);
-  const worktreeSetupNoticeDismissals = useStoreSelector((state) => state.worktreeSetupNoticeDismissals);
+  const worktreeSetupNoticeDismissals = useStoreSelector((state) => (expanded ? EMPTY_DISMISSALS : state.worktreeSetupNoticeDismissals));
   const snapshotLoaded = useStoreSelector((state) => state.snapshotLoaded);
-  const inbox = useStoreSelector((state) => state.inbox);
+  const inbox = useStoreSelector((state) => (expanded ? EMPTY_INBOX_STATE : state.inbox));
+  const storeState = useStoreValueSource((state) => state);
   const {
     navigate,
     loadSession,
@@ -271,11 +386,6 @@ export function InboxView({
   const [pinnedSessions, setPinnedSessions] = useState(() => loadKeySet(SESSION_PIN_KEY, instanceScope));
   // Parents whose thread the user collapsed (#896), remembered per instance like pins.
   const [collapsedThreads, setCollapsedThreads] = useState(() => loadKeySet(INBOX_COLLAPSED_THREADS_KEY, instanceScope));
-  const [query, setQuery] = useState("");
-  // The INPUT stays on `query` so typing is never dropped a frame; the filtering reads the deferred
-  // value, so a keystroke in a 200-session inbox does not block on re-filtering and re-rendering
-  // the list before the character appears.
-  const deferredQuery = useDeferredValue(query);
   // Enter may arrive before the deferred filter has committed. Keep the request in React state so
   // the handoff uses the rows for the exact query the input displays, never the previous result set.
   const [searchFocusPending, setSearchFocusPending] = useState(false);
@@ -286,6 +396,10 @@ export function InboxView({
   const [creatingProject, setCreatingProject] = useState(false);
   const [reminderMode, setReminderMode] = useState<ReminderInboxMode>("ordinary");
   const [snoozeSessionId, setSnoozeSessionId] = useState<string | null>(null);
+  const snoozeSessionTitle = useStoreSelector((state) =>
+    snoozeSessionId ? sessionDisplayTitle(state.sessions.get(snoozeSessionId)?.title ?? "") : "");
+  const snoozeReminder = useStoreSelector((state) =>
+    snoozeSessionId ? state.reminders.get(snoozeSessionId) : undefined);
   // `unread` is read when the menu opens, so Mark Unread / Mark Read keeps its label while the menu
   // is open even when the seen dwell marks the newly selected row read under it (#2214).
   const [sessionMenu, setSessionMenu] = useState<(SessionContextMenuState & { unread: boolean }) | null>(null);
@@ -296,10 +410,10 @@ export function InboxView({
   const [snoozeReturnFocusRef, setSnoozeReturnFocusRef] = useState<{ current: HTMLElement | null } | undefined>(undefined);
   const [splitGeometry, setSplitGeometry] = useState<SessionsSplitGeometry>(UNMEASURED_SPLIT);
   const [listWidth, setListWidth] = useState(() => loadSessionsListWidth(instanceScope));
-  const machineProviderLogins = useMemo(() => [...runners.values()].flatMap((runner) =>
+  const machineProviderLogins = useMemo(() => (expanded ? EMPTY_MACHINE_LOGINS : [...runners.values()].flatMap((runner) =>
     (runner.providerLogins ?? [])
       .filter((login) => !login.sessionId && login.status !== "succeeded" && login.status !== "cancelled")
-      .map((login) => ({ runnerId: runner.runnerId, login }))), [runners]);
+      .map((login) => ({ runnerId: runner.runnerId, login })))), [expanded, runners]);
   const [heldOrder, setHeldOrder] = useState<string[] | null>(null);
   const [busySessionIds, setBusySessionIds] = useState<Set<string>>(() => new Set());
   const busySessionIdsRef = useRef(new Set<string>());
@@ -466,13 +580,22 @@ export function InboxView({
   }, [instanceScope]);
 
   useEffect(() => {
-    if (!projectsSupported) return;
+    if (expanded || !projectsSupported) return;
     const stored = loadKeySet(PROJECT_PIN_KEY, instanceScope);
     const migrated = migrateInboxProjectPins(stored, projects.values());
     if (stored.size === migrated.size && [...stored].every((key) => migrated.has(key))) return;
     saveKeySet(PROJECT_PIN_KEY, migrated, instanceScope);
     setPinnedProjects(migrated);
-  }, [instanceScope, projects, projectsSupported]);
+  }, [expanded, instanceScope, projects, projectsSupported]);
+
+  useEffect(() => {
+    if (expanded) return;
+    // Sync any seen updates written while expanded (by SessionDetail or expanded dwell) on return.
+    setSeen((current) => {
+      const latest = loadSeen(instanceScope);
+      return sameSeenMap(current, latest) ? current : latest;
+    });
+  }, [expanded, instanceScope]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -484,63 +607,96 @@ export function InboxView({
     };
   }, []);
 
-
-  const baseSplits = useMemo(() => buildInboxSplits(
+  const baseSplits = useMemo(() => (expanded ? EMPTY_SPLITS : buildInboxSplits(
     sessions.values(),
     pinnedProjects,
     pinnedSessions,
-
     projects.values(),
     projectsSupported,
-  ), [pinnedProjects, pinnedSessions, projects, projectsSupported, sessions]);
-  const reminderSplits = useMemo(() => ({
+  )), [expanded, pinnedProjects, pinnedSessions, projects, projectsSupported, sessions]);
+  const reminderSplits = useMemo(() => (expanded ? EMPTY_REMINDER_SPLITS : {
     ordinary: filterInboxSplitsForReminderMode(baseSplits, reminders, "ordinary", pinnedSessions),
     snoozed: filterInboxSplitsForReminderMode(baseSplits, reminders, "snoozed", pinnedSessions),
-  }), [baseSplits, reminders, pinnedSessions]);
+  }), [baseSplits, expanded, reminders, pinnedSessions]);
   const splits = reminderSplits[reminderMode];
   const machineName = useMemo(() => {
     const boxByRunner = new Map([...boxes.values()].map((box) => [box.runnerId, box]));
     return (runnerId: string) => runnerDisplay(runners.get(runnerId), boxByRunner.get(runnerId), runnerId).name;
   }, [boxes, runners]);
   // Two groups with one name each add their machine (#2180).
-  const groupLabels = useMemo(() => sessionGroupLabels(baseSplits, machineName), [baseSplits, machineName]);
-  const activeSplit = inboxSplitByKey(splits, inbox.splitKey);
-  const snoozedActiveSplit = inboxSplitByKey(reminderSplits.snoozed, inbox.splitKey);
+  const groupLabels = useMemo(() => (expanded ? EMPTY_GROUP_LABELS : sessionGroupLabels(baseSplits, machineName)), [baseSplits, expanded, machineName]);
+  const activeSplit = expanded ? null : inboxSplitByKey(splits, inbox.splitKey);
+  const snoozedActiveSplit = expanded ? null : inboxSplitByKey(reminderSplits.snoozed, inbox.splitKey);
   const snoozedCount = snoozedActiveSplit?.count ?? 0;
-  const activeNewSessionPreset = useMemo<NewSessionPreset | undefined>(
-    () => newSessionPresetForInboxSplit(activeSplit),
-    [activeSplit],
-  );
+  const lastActiveNewSessionPresetRef = useRef<NewSessionPreset | undefined>(undefined);
+  const expandedNewSessionPreset = useStoreSelector((state): NewSessionPreset | undefined => {
+    if (!expanded) return undefined;
+    const splitKey = state.inbox.splitKey;
+    if (splitKey === INBOX_NO_PROJECT_SPLIT_KEY) return { projectId: null };
+    if (state.projectsSupported && splitKey) {
+      for (const project of state.projects.values()) {
+        if (project.hidden) continue;
+        if (durableInboxProjectKey(project.id) !== splitKey) continue;
+        const available = project.locations.filter((location) => location.availability === "available");
+        const primary = available.find((location) => location.isDefault) ?? (available.length === 1 ? available[0]! : null);
+        return {
+          projectId: project.id,
+          ...(primary ? {
+            runnerId: primary.runnerId,
+            workspaceId: primary.workspaceId,
+            projectLocationId: primary.id,
+          } : {}),
+        };
+      }
+    }
+    return lastActiveNewSessionPresetRef.current;
+  }, sameNewSessionPreset);
+  const activeNewSessionPreset = useMemo<NewSessionPreset | undefined>(() => {
+    if (expanded) return expandedNewSessionPreset;
+    const preset = newSessionPresetForInboxSplit(activeSplit);
+    lastActiveNewSessionPresetRef.current = preset;
+    return preset;
+  }, [activeSplit, expanded, expandedNewSessionPreset]);
   useEffect(() => {
     onShortcutNewSessionPresetChange?.(activeNewSessionPreset);
     return () => onShortcutNewSessionPresetChange?.(undefined);
   }, [activeNewSessionPreset, onShortcutNewSessionPresetChange]);
   const activeSessionIds = useMemo(
-    () => (activeSplit?.sessions ?? []).map((session) => session.id),
-    [activeSplit?.sessions],
+    () => (expanded ? EMPTY_IDS : (activeSplit?.sessions ?? []).map((session) => session.id)),
+    [activeSplit?.sessions, expanded],
   );
   // Even an idle list repairs a deleted selection against the last visible order (#187).
   // Filtering a still-existing session out continues to choose the first matching result.
-  const selectedWasRemoved = inbox.selectedSessionId !== null &&
+  const selectedWasRemoved = !expanded && inbox.selectedSessionId !== null &&
     (!sessions.has(inbox.selectedSessionId) || sessions.get(inbox.selectedSessionId)?.archived === true);
   const selectionOrder = heldOrder ?? (selectedWasRemoved ? displayedIdsRef.current : null);
-  const repairedSelection = selectionOrder
+  const repairedSelection = expanded ? null : selectionOrder
     ? repairInboxSelectionForHeldOrder(
         snapshotLoaded, activeSessionIds, selectionOrder, inbox.selectedSessionId, inbox.selectionCleared,
       )
     : repairInboxSelectionAfterSnapshot(snapshotLoaded, activeSplit, inbox.selectedSessionId);
 
   useEffect(() => {
-    if (!snapshotLoaded) return;
-    if (expandedSessionId && sessions.has(expandedSessionId)) {
-      const activeContainsExpanded = activeSplit?.sessions.some((session) => session.id === expandedSessionId) === true;
-      // Expanded detail can outlive its row (archive, snooze, or project reassignment).
-      // Keep the originating list's group; repair its row selection when detail closes.
-      if (activeContainsExpanded && inbox.selectedSessionId !== expandedSessionId) {
-        selectSession(expandedSessionId, activeSplit?.key ?? null);
-      }
-      return;
+    if (!expanded || !snapshotLoaded || !expandedSessionId || !expandedSessionPresent) return;
+    const state = storeState.read();
+    if (!state.sessions.has(expandedSessionId)) return;
+    const { activeSplit: currentSplit } = deriveExpandedListContext(state, {
+      pinnedProjects,
+      pinnedSessions,
+      collapsedThreads,
+      reminderMode,
+      normalizedQuery,
+    });
+    const activeContainsExpanded = currentSplit?.sessions.some((session) => session.id === expandedSessionId) === true;
+    // Expanded detail can outlive its row (archive, snooze, or project reassignment).
+    // Keep the originating list's group; repair its row selection when detail closes.
+    if (activeContainsExpanded && state.inbox.selectedSessionId !== expandedSessionId) {
+      selectSession(expandedSessionId, currentSplit?.key ?? null);
     }
+  }, [collapsedThreads, expanded, expandedSessionId, expandedSessionPresent, normalizedQuery, pinnedProjects, pinnedSessions, reminderMode, selectSession, snapshotLoaded, storeState]);
+
+  useEffect(() => {
+    if (!snapshotLoaded || expanded) return;
     if (activeSplit?.key !== inbox.splitKey) {
       const shouldRestoreTabFocus = document.activeElement === document.body;
       selectSession(repairedSelection, activeSplit?.key ?? null, true);
@@ -552,7 +708,7 @@ export function InboxView({
     if (repairedSelection !== inbox.selectedSessionId) {
       selectSession(repairedSelection, activeSplit?.key ?? null, true);
     }
-  }, [activeSplit, expandedSessionId, inbox.selectedSessionId, inbox.splitKey, repairedSelection, selectSession, sessions, snapshotLoaded]);
+  }, [activeSplit, expanded, inbox.selectedSessionId, inbox.splitKey, repairedSelection, selectSession, sessions, snapshotLoaded]);
 
   // Return links and destination shortcuts can omit a tab. Once the snapshot has resolved
   // the remembered group, name it in this history entry so a reload keeps it on phones too.
@@ -562,14 +718,13 @@ export function InboxView({
     navigate({ name: viewMode === "board" ? "board" : "inbox", split: activeSplit.key }, { replace: true });
   }, [activeSplit?.key, expandedSessionId, navigate, routeSplit, snapshotLoaded, viewMode]);
 
-  const normalizedQuery = normalizeSessionsQuery(deferredQuery);
   // While a query is set, every tab counts its matches (#2200, §10.1).
-  const searchedSplits = useMemo(() => searchInboxSplits(
+  const searchedSplits = useMemo(() => (expanded ? EMPTY_SPLITS : searchInboxSplits(
     splits,
     normalizedQuery,
     (session) => inboxProjectName(session, projectsSupported ? projects : undefined),
-  ), [normalizedQuery, projects, projectsSupported, splits]);
-  const liveEntries = useMemo<InboxListEntry[]>(() => (activeSplit?.sessions ?? [])
+  )), [expanded, normalizedQuery, projects, projectsSupported, splits]);
+  const liveEntries = useMemo<InboxListEntry[]>(() => (expanded ? EMPTY_ENTRIES : (activeSplit?.sessions ?? [])
     .filter((session) => sessionMatchesQuery(
       session,
       normalizedQuery,
@@ -578,18 +733,18 @@ export function InboxView({
     .map((session) => ({
       session,
       projectName: inboxProjectName(session, projectsSupported ? projects : undefined),
-      unread: isUnread(seen, session.id, session.lastEventAt),
+      unread: isUnread(seenRef.current, session.id, session.lastEventAt),
       reminder: reminders.get(session.id),
-    })), [activeSplit?.sessions, normalizedQuery, projects, projectsSupported, reminders, seen]);
+    }))), [activeSplit?.sessions, expanded, normalizedQuery, projects, projectsSupported, reminders]);
   // A query that matches nothing replaces both panes with No Matches (#2200, §6.1), after the
   // offline and loading states it never claims to know better than (§12).
   const snapshot = useSnapshotState();
   const noMatches = normalizedQuery !== "" && liveEntries.length === 0 && expandedSessionId === null &&
     !snapshot.offline && !snapshot.loading;
-  const liveIds = useMemo(() => liveEntries.map((entry) => entry.session.id), [liveEntries]);
+  const liveIds = useMemo(() => (expanded ? EMPTY_IDS : liveEntries.map((entry) => entry.session.id)), [expanded, liveEntries]);
   const pinnedAncestorSessionIds = useMemo(
-    () => inboxPinnedAncestorIds(liveEntries.map((entry) => entry.session), pinnedSessions),
-    [liveEntries, pinnedSessions],
+    () => (expanded ? EMPTY_STRING_SET : inboxPinnedAncestorIds(liveEntries.map((entry) => entry.session), pinnedSessions)),
+    [expanded, liveEntries, pinnedSessions],
   );
   liveIdsRef.current = liveIds;
   const structuralOrderKey = JSON.stringify([
@@ -639,10 +794,11 @@ export function InboxView({
   // and threading only moves a child under its parent and drops a collapsed parent's children, so
   // the rows the user was browsing keep their places. Threading the live list before holding it
   // would have appended a re-expanded thread's children at the END of the held order instead.
-  const canonicalEntries = useMemo(() => threadInboxRows(
+  const canonicalEntries = useMemo(() => (expanded ? EMPTY_THREADED_ENTRIES : threadInboxRows(
     liveEntries, collapsedThreads, [...sessions.values()],
-  ), [collapsedThreads, liveEntries, sessions]);
+  )), [collapsedThreads, expanded, liveEntries, sessions]);
   const entries = useMemo(() => {
+    if (expanded) return EMPTY_THREADED_ENTRIES;
     if (!displayedHeldOrder) return canonicalEntries;
     const heldEntries = threadInboxRows(
       reconcileInboxItems(displayedHeldOrder, liveEntries, (entry) => entry.session.id),
@@ -655,10 +811,11 @@ export function InboxView({
     return heldEntries.length === canonicalEntries.length && heldEntries.every(
       (entry, index) => entry.session.id === canonicalEntries[index]?.session.id,
     ) ? canonicalEntries : heldEntries;
-  }, [canonicalEntries, collapsedThreads, displayedHeldOrder, liveEntries, sessions]);
-  const displayedIds = useMemo(() => entries.map((entry) => entry.session.id), [entries]);
+  }, [canonicalEntries, collapsedThreads, displayedHeldOrder, expanded, liveEntries, sessions]);
+  const displayedIds = useMemo(() => (expanded ? EMPTY_IDS : entries.map((entry) => entry.session.id)), [entries, expanded]);
   // Selection repair reads the last committed list, never a speculative/Strict Mode render.
-  useLayoutEffect(() => { displayedIdsRef.current = displayedIds; }, [displayedIds]);
+  // Keep the pre-expansion order while expanded so collapsing after a deletion repairs to its slot.
+  useLayoutEffect(() => { if (!expanded) displayedIdsRef.current = displayedIds; }, [displayedIds, expanded]);
   // What the list pane shows (#2220), in the §12 order: offline, loading, no results, empty, rows.
   // The board keeps its own states, and an open session shows none.
   const listView = expandedSessionId === null && !boardMode;
@@ -728,7 +885,7 @@ export function InboxView({
   // and the rest keep a target. The persisted selection itself is untouched: expanding the thread
   // again brings the child back as the selected row.
   const projectedSelection = useMemo(() => {
-    if (!repairedSelection) return null;
+    if (expanded || !repairedSelection) return null;
     const displayed = new Set(displayedIds);
     const seen = new Set<string>();
     let id: string | null = repairedSelection;
@@ -737,7 +894,7 @@ export function InboxView({
       id = sessions.get(id)?.parentSessionId ?? null;
     }
     return id && displayed.has(id) ? id : null;
-  }, [displayedIds, repairedSelection, sessions]);
+  }, [displayedIds, expanded, repairedSelection, sessions]);
   // A search that leaves the selection out of its results selects the first result, as archiving
   // the selection does (#2200), so the preview never shows a session the list excludes. An open
   // session owns the selection, and the board and a phone show no preview.
@@ -757,29 +914,44 @@ export function InboxView({
   // The dwell marks the session the reader is actually looking at: the expanded one when the view
   // is expanded (a deep link can open a child whose thread is collapsed, and the projection above
   // would otherwise name its parent), else the selected preview, which a page state hides.
-  const seenSession = expandedSessionId ? sessions.get(expandedSessionId) ?? null : pageState ? null : selectedSession;
+  const seenSessionId = expandedSessionId ?? (pageState ? null : selectedSession?.id ?? null);
+  const seenActivitySource = useStoreValueSource((state) => {
+    if (!seenSessionId) return null;
+    const target = state.sessions.get(seenSessionId);
+    return target ? (target.lastEventAt ?? target.updatedAt) : null;
+  });
 
   useEffect(() => {
-    if (seenTimerRef.current !== null) window.clearTimeout(seenTimerRef.current);
-    seenTimerRef.current = null;
-    // Board mode renders no selected preview, so dwelling there must not mark the invisible
-    // list selection as read while its activity keeps arriving.
-    if (!seenSession || boardMode) return;
-    const sessionId = seenSession.id;
-    const seenAt = seenSession.lastEventAt ?? seenSession.updatedAt;
-    seenTimerRef.current = window.setTimeout(() => {
-      const next = markSeen(loadSeen(instanceScope), sessionId, seenAt);
-      saveSeen(next, instanceScope);
-      setSeen(next);
-      seenTimerRef.current = null;
-    }, SEEN_DWELL_MS);
-    return () => {
+    const clearTimer = () => {
       if (seenTimerRef.current !== null) window.clearTimeout(seenTimerRef.current);
       seenTimerRef.current = null;
     };
-  }, [boardMode, instanceScope, seenSession?.id, seenSession?.lastEventAt, seenSession?.updatedAt]);
+    clearTimer();
+    // Board mode renders no selected preview, so dwelling there must not mark the invisible
+    // list selection as read while its activity keeps arriving.
+    if (!seenSessionId || boardMode) return clearTimer;
+    let lastScheduledAt: number | null = null;
+    const syncTimer = () => {
+      const seenAt = seenActivitySource.read();
+      if (seenAt === lastScheduledAt) return;
+      lastScheduledAt = seenAt;
+      clearTimer();
+      if (seenAt === null) return;
+      seenTimerRef.current = window.setTimeout(() => {
+        const next = markSeen(loadSeen(instanceScope), seenSessionId, seenAt);
+        saveSeen(next, instanceScope);
+        if (expandedSessionIdRef.current === null) setSeen(next);
+        seenTimerRef.current = null;
+      }, SEEN_DWELL_MS);
+    };
+    syncTimer();
+    const unsubscribe = seenActivitySource.subscribe(syncTimer);
+    return () => {
+      unsubscribe();
+      clearTimer();
+    };
+  }, [boardMode, instanceScope, seenActivitySource, seenSessionId]);
 
-  const expanded = expandedSessionId !== null;
   useEffect(() => {
     // Unmounting the list can swallow pointerup. Do not carry an interaction into another surface.
     if (!expanded && !boardMode) return;
@@ -978,7 +1150,7 @@ export function InboxView({
       viewRef.current?.querySelector<HTMLElement>(".inbox-skeleton") ??
       document.getElementById("page-title");
     // A supplied target that is gone by then (a preview's ⋯ whose session left) falls back the same way.
-    const target = sessionsRef.current.get(sessionId);
+    const target = storeState.read().sessions.get(sessionId) ?? sessionsRef.current.get(sessionId);
     holdDisplayedOrder();
     sessionMenuOpenRef.current = true;
     setSessionMenu({
@@ -988,7 +1160,7 @@ export function InboxView({
       reviewedResultRevision: target?.attention?.result?.revision,
       restoreTarget: restoreTarget ? () => restoreTarget() ?? listRestore() : listRestore,
     });
-  }, [holdDisplayedOrder]);
+  }, [holdDisplayedOrder, storeState]);
   // A desktop row's menu (its ⋯, right-click or Shift+F10) selects the row first (#2214), so the
   // menu, the preview and the list's keys all act on one session, and Fork Conversation reads the
   // preview's own availability. The displayed order is held first, as keyboard navigation holds
@@ -1159,17 +1331,17 @@ export function InboxView({
   }, [focusSplit, splits]);
 
   const setUnread = useCallback((sessionId: string) => {
-    const session = sessions.get(sessionId);
+    const session = storeState.read().sessions.get(sessionId);
     if (!session) return;
     if (seenTimerRef.current !== null) window.clearTimeout(seenTimerRef.current);
     seenTimerRef.current = null;
     const next = markUnread(loadSeen(instanceScope), sessionId, session.lastEventAt);
     saveSeen(next, instanceScope);
     setSeen(next);
-  }, [instanceScope, sessions]);
+  }, [instanceScope, storeState]);
   /** The menu's Mark Unread and Mark Read (#2214): each does what its label says. */
   const setSessionUnread = useCallback((sessionId: string, unread: boolean) => {
-    const session = sessions.get(sessionId);
+    const session = storeState.read().sessions.get(sessionId);
     if (!session) return;
     if (unread) {
       setUnread(sessionId);
@@ -1178,12 +1350,12 @@ export function InboxView({
     const next = markSeen(loadSeen(instanceScope), sessionId, session.lastEventAt ?? session.updatedAt);
     saveSeen(next, instanceScope);
     setSeen(next);
-  }, [instanceScope, sessions, setUnread]);
+  }, [instanceScope, setUnread, storeState]);
   /** U: an unread session is marked read, any other unread. */
   const toggleUnread = useCallback((sessionId: string) => {
-    const session = sessions.get(sessionId);
+    const session = storeState.read().sessions.get(sessionId);
     if (session) setSessionUnread(sessionId, !isUnread(seen, session.id, session.lastEventAt));
-  }, [seen, sessions, setSessionUnread]);
+  }, [seen, setSessionUnread, storeState]);
 
   const saveReminder = useCallback(async (
     sessionId: string,
@@ -1226,13 +1398,14 @@ export function InboxView({
   }, [api, reminders, showUndo]);
 
   const dismissReturnedReminder = useCallback(async (sessionId: string) => {
-    const current = reminders.get(sessionId);
+    const current = storeState.read().reminders.get(sessionId);
     if (current?.state !== "fired") return;
     await removeReminder(sessionId, current);
-  }, [reminders, removeReminder]);
+  }, [removeReminder, storeState]);
 
   const archive = useCallback(async (sessionId: string, back?: ConfirmationOptions["back"]) => {
-    const session = sessions.get(sessionId);
+    const state = storeState.read();
+    const session = state.sessions.get(sessionId);
     if (!session) return;
     // The `E` shortcut, the rail and the row menu all land here; a refused person is told why and
     // nothing is confirmed or sent (#1857).
@@ -1245,7 +1418,18 @@ export function InboxView({
     // Detail opened from a link need not be the remembered project's selected row.
     const expandedAtRequest = expandedSessionIdRef.current === sessionId;
     const selectionAtRequest = expandedAtRequest ? sessionId : selectedSessionIdRef.current;
-    const belongsToDisplayedList = displayedIds.includes(sessionId);
+    const expandedContext = expanded
+      ? deriveExpandedListContext(state, {
+          pinnedProjects,
+          pinnedSessions,
+          collapsedThreads,
+          reminderMode,
+          normalizedQuery,
+        })
+      : null;
+    const currentDisplayedIds = expandedContext ? expandedContext.displayedIds : displayedIds;
+    const currentSplitKey = expandedContext ? (expandedContext.activeSplit?.key ?? null) : (activeSplit?.key ?? null);
+    const belongsToDisplayedList = currentDisplayedIds.includes(sessionId);
     try {
       if (sessionArchiveRequiresStop(session, stopBeforeArchiveSupported)) {
         const retrying = session.archiveStatus === "stop_failed";
@@ -1288,7 +1472,7 @@ export function InboxView({
         return;
       }
       const archiveSelection = inboxSelectionAfterArchive(
-        expandedAtRequest && !belongsToDisplayedList ? [] : displayedIds,
+        expandedAtRequest && !belongsToDisplayedList ? [] : currentDisplayedIds,
         sessionId,
         selectionAtRequest,
         expandedAtRequest ? expandedSessionIdRef.current : selectedSessionIdRef.current,
@@ -1297,7 +1481,7 @@ export function InboxView({
         // Outside this list, close detail and retain its remembered selection rather than
         // advancing to an unrelated project row. A late response cannot close another detail.
         if (!expandedAtRequest || belongsToDisplayedList) {
-          selectSession(archiveSelection.sessionId, activeSplit?.key ?? null);
+          selectSession(archiveSelection.sessionId, currentSplitKey);
         }
         if (mountedRef.current && expandedSessionIdRef.current === sessionId) {
           if (archiveSelection.sessionId) onExpand?.(archiveSelection.sessionId, false);
@@ -1313,7 +1497,7 @@ export function InboxView({
     } finally {
       endBusy(sessionId);
     }
-  }, [activeSplit?.key, api, beginBusy, confirm, displayedIds, endBusy, loadSession, onCollapse, onExpand, selectSession, sessionRemindersSupported, sessions, showToast, showUndo, stopBeforeArchiveSupported]);
+  }, [activeSplit?.key, api, beginBusy, collapsedThreads, confirm, displayedIds, endBusy, expanded, loadSession, normalizedQuery, onCollapse, onExpand, pinnedProjects, pinnedSessions, reminderMode, selectSession, sessionRemindersSupported, showToast, showUndo, stopBeforeArchiveSupported, storeState]);
 
   // The rows' trailing Archive and Snooze (#2214): ONE stable callback each, so the memoised rows
   // do not re-render whenever archive()'s own dependencies change.
@@ -1324,22 +1508,22 @@ export function InboxView({
 
   /** Open the session with one exact request focused; the session's own request card takes it. */
   const openRequest = useCallback((targetSession: SessionView, requestId: string) => {
-    selectSession(targetSession.id, activeSplit?.key ?? null);
+    selectSession(targetSession.id, expanded ? storeState.read().inbox.splitKey : (activeSplit?.key ?? null));
     navigate({ name: "session", id: targetSession.id, attention: { eventEpoch: targetSession.eventEpoch ?? 0, requestId } });
-  }, [activeSplit?.key, navigate, selectSession]);
+  }, [activeSplit?.key, expanded, navigate, selectSession, storeState]);
 
   const openTopRequest = useCallback((sessionId: string) => {
-    const targetSession = sessions.get(sessionId);
+    const targetSession = storeState.read().sessions.get(sessionId);
     if (!targetSession) return;
     const top = prioritizedPendingRequests(targetSession.pendingApproval)[0];
     if (top) openRequest(targetSession, top.requestId);
     else expand(sessionId);
-  }, [expand, openRequest, sessions]);
+  }, [expand, openRequest, storeState]);
 
   // One-key triage acts on the TOP-PRIORITY request, not the first to arrive (#896): a session
   // with several pending requests used to be untouchable from the keyboard.
   const decide = useCallback(async (sessionId: string, intent: InboxApprovalIntent) => {
-    let targetSession = sessions.get(sessionId);
+    let targetSession = storeState.read().sessions.get(sessionId);
     if (targetSession?.projection === "summary") {
       const reads = triageDetailReadsRef.current;
       const previous = reads.get(sessionId);
@@ -1413,17 +1597,27 @@ export function InboxView({
     } finally {
       endBusy(targetSession.id);
     }
-  }, [api, beginBusy, endBusy, loadSession, beginSessionDetailLoad, openRequest, sessions, showToast]);
+  }, [api, beginBusy, endBusy, loadSession, beginSessionDetailLoad, openRequest, showToast, storeState]);
 
   const hopExpanded = useCallback((direction: "next" | "previous") => {
+    if (!expandedSessionId) return;
+    const { activeSplit: currentSplit, displayedIds: currentDisplayedIds } = expanded
+      ? deriveExpandedListContext(storeState.read(), {
+          pinnedProjects,
+          pinnedSessions,
+          collapsedThreads,
+          reminderMode,
+          normalizedQuery,
+        })
+      : { activeSplit, displayedIds };
     // A linked or filtered-out session has no neighbour in the remembered list.
-    if (!expandedSessionId || !displayedIds.includes(expandedSessionId)) return;
+    if (!currentDisplayedIds.includes(expandedSessionId)) return;
     holdOrderAfterNavigation();
-    const next = inboxSelectionAfterMove(displayedIds, expandedSessionId, direction);
+    const next = inboxSelectionAfterMove(currentDisplayedIds, expandedSessionId, direction);
     if (!next || next === expandedSessionId) return;
-    selectSession(next, activeSplit?.key ?? null);
+    selectSession(next, currentSplit?.key ?? null);
     onExpand?.(next, false);
-  }, [activeSplit?.key, displayedIds, expandedSessionId, holdOrderAfterNavigation, onExpand, selectSession]);
+  }, [activeSplit, collapsedThreads, displayedIds, expanded, expandedSessionId, holdOrderAfterNavigation, normalizedQuery, onExpand, pinnedProjects, pinnedSessions, reminderMode, selectSession, storeState]);
 
   const keyActions = useMemo<InboxKeyActions>(() => ({
     next: () => moveSelection("next"),
@@ -1524,12 +1718,12 @@ export function InboxView({
     if (copied) showToast("Session ID copied.", { tone: "success", detail: sessionId, detailStyle: "mono" });
     else showToast("Couldn't copy the session ID.", { tone: "error" });
   }, [showToast]);
-  const boardSessions = useMemo(() => liveEntries.map((entry) => entry.session), [liveEntries]);
+  const boardSessions = useMemo(() => (expanded ? EMPTY_SESSION_LIST : liveEntries.map((entry) => entry.session)), [expanded, liveEntries]);
   const setupNoticeSessionIds = useMemo(
-    () => worktreeSetupNoticeSessionIds(
+    () => (expanded ? EMPTY_STRING_SET : worktreeSetupNoticeSessionIds(
       sessions.values(), runners, worktreeSetupNoticeDismissals, worktreeSetupConfigSupported,
-    ),
-    [sessions, runners, worktreeSetupNoticeDismissals, worktreeSetupConfigSupported],
+    )),
+    [expanded, sessions, runners, worktreeSetupNoticeDismissals, worktreeSetupConfigSupported],
   );
   const openGeneratedWorktreeSetup = useCallback((sessionId: string) => {
     selectSession(sessionId, activeSplit?.key ?? null);
@@ -1700,12 +1894,15 @@ export function InboxView({
     onComposerFocusConsumed,
     onBack: onCollapse,
     ...surfaceCallbacks,
-    ...(sessionRemindersSupported && surfaceSessionId ? { reminder: reminders.get(surfaceSessionId) } : {}),
+    ...(sessionRemindersSupported && surfaceSessionId
+      ? { reminder: expanded ? expandedReminder : reminders.get(surfaceSessionId) }
+      : {}),
     onPreviewNavigationReady: expanded ? undefined : registerPreviewNavigation,
     onPreviewForkReady: expanded ? undefined : setPreviewForkControls,
   };
   return (
     <>
+    <Profiler id={INBOX_VIEW_PROBE} onRender={reportRenderProbe} />
     {/* The Sessions page header (§4.2): the view switch, the Snoozed filter, ⋯ and New Session; on a
         phone, the 48px app bar with the group picker (#2211). It goes when a session opens, and the
         view below keeps its place in the tree. */}
@@ -1859,113 +2056,118 @@ export function InboxView({
         aria-hidden={expanded || undefined}
         inert={expanded || undefined}
       >
-        {/* One mounted notice slot: above the list on desktop, below its scroller on a phone so
-            asynchronously loaded recommendations cannot move the already rendered top rows. */}
-        <div className="inbox-list-notices" ref={listNoticesRef}>
-          <AssistantConfirmationsNotice waiting={assistantConfirmations} />
-          <CampaignClosureReports />
-          <SessionsListNotices
-            signIns={machineProviderLogins}
-            machineName={machineName}
-            {...(activeSetupSession && activeDurableProject
-              ? { setup: { session: activeSetupSession, projectName: activeDurableProject.name } }
-              : {})}
-            hidden={snapshot.offline}
-            onOpenSkill={(skillId) => navigate({ name: "skills", id: skillId })}
-            onSetupGenerated={openGeneratedWorktreeSetup}
-            onFocusLost={focusListZone}
-          />
-        </div>
-        <div className="inbox-list-head" ref={listHeadRef}>
-          {listOffline && !pageState && <p className="inbox-list-status" role="status">Reconnecting…</p>}
-        </div>
-        {pageState ? (
-          // One state in both panes' place (§6.1), on the page grid. It is the list zone's landing
-          // spot while the list is replaced (F6, §16.1).
-          <div className="master-detail-state inbox-state" tabIndex={-1} ref={stateRef}>
-            {noMatches ? (
-              <SessionsNoMatches
-                query={deferredQuery}
-                group={{
-                  kind: activeSplit?.kind ?? "all",
-                  name: activeSplit ? sessionGroupFullName(groupLabels.get(activeSplit.key) ?? { name: activeSplit.name }) : "",
-                }}
-                onClearSearch={exitSearch}
-                {...(openSearchPalette ? { onSearchTranscripts: () => openSearchPalette(deferredQuery.trim()) } : {})}
-              />
-            ) : arrivalFailedCount !== null ? (
-              <SessionsArrivalFailed
-                group={activeSplit ? sessionGroupFullName(groupLabels.get(activeSplit.key) ?? { name: activeSplit.name }) : ""}
-                count={arrivalFailedCount}
-                detail={arrival.detail}
-                onRetry={retryArrival}
-              />
-            ) : situation ? (
-              <SessionsSituationState
-                situation={situation}
-                newSessionShortcut={shortcutDisplay("new-session")}
-                onNewSession={newSession}
-                {...(projectsSupported ? { onNewProject: () => setCreatingProject(true) } : {})}
-                {...(activeProjectId ? { onManageProject: () => navigate({ name: "projects", id: activeProjectId }) } : {})}
-                onShowActive={() => setReminderMode("ordinary")}
-                onShowSnoozed={() => setReminderMode("snoozed")}
-              />
-            ) : (
-              <State variant="offline" pageLevel>Reconnecting…</State>
-            )}
-          </div>
-        ) : boardMode ? (
-          <Board
-            sessions={boardSessions}
-            pinnedSessionIds={pinnedSessions}
-            reminders={reminders}
-            searchActive={normalizedQuery.length > 0 || (activeSplit?.key ?? null) !== null || reminderMode === "snoozed"}
-            onShowAll={() => {
-              exitSearch();
-              selectSplit(null);
-              setReminderMode("ordinary");
-            }}
-            onNewSession={newSession}
-            onSessionMenu={openSessionMenuAt}
-            column={boardColumn}
-            onColumnChange={setBoardColumn}
-          />
-        ) : listSkeleton ? (
-          <SessionsListSkeleton count={syncingCount} threeRow={isMobile} />
-        ) : (
+        {!expanded && (
           <>
-            {/* The last-known list stays readable and operable while the connection is down, dimmed
-                under a neutral line in the list head (§12.5). The wrapper is always there, so
-                reconnecting keeps the grid, its scroll position and its focus. */}
-            <StaleContent stale={listOffline} className="inbox-list-stale">
-              <InboxList
-                ref={captureListRef}
-                entries={entries}
-                query={normalizedQuery}
-                selectedSessionId={displayedSelection}
-                pinnedSessionIds={pinnedSessions}
-                pinnedAncestorSessionIds={pinnedAncestorSessionIds}
-                onSelect={handleSelect}
-                onExpand={expand}
-                onToggleThread={toggleThread}
-                onScrollPosition={(scrollTop, layoutCorrection) => {
-                  if (expandedSessionIdRef.current !== null) return;
-                  inboxScrollPositions.set(instanceScope, scrollTop);
-                  if (layoutCorrection) return;
-                  // Native pans cancel pointer events; wheel and momentum scrolling have no press.
-                  // Wait until all native scroll listeners record the anchor before a parent commit.
-                  // Browser-dispatched events can run microtasks between those listeners.
-                  window.requestAnimationFrame(() => { if (mountedRef.current) holdOrderAfterNavigation(); });
-                }}
-                onTouchGestureChange={handleTouchGestureChange}
-                onPointerTargetChange={handlePointerTargetChange}
-                onPointerPressChange={handlePointerPressChange}
-                onSessionMenu={openRowSessionMenu}
-                onArchive={archiveRow}
-                {...(sessionRemindersSupported ? { onSnooze: snoozeRow } : {})}
-                stopBeforeArchiveSupported={stopBeforeArchiveSupported}
+            {/* One mounted notice slot: above the list on desktop, below its scroller on a phone so
+                asynchronously loaded recommendations cannot move the already rendered top rows. */}
+            <div className="inbox-list-notices" ref={listNoticesRef}>
+              <AssistantConfirmationsNotice waiting={assistantConfirmations} />
+              <CampaignClosureReports />
+              <SessionsListNotices
+                signIns={machineProviderLogins}
+                machineName={machineName}
+                {...(activeSetupSession && activeDurableProject
+                  ? { setup: { session: activeSetupSession, projectName: activeDurableProject.name } }
+                  : {})}
+                hidden={snapshot.offline}
+                onOpenSkill={(skillId) => navigate({ name: "skills", id: skillId })}
+                onSetupGenerated={openGeneratedWorktreeSetup}
+                onFocusLost={focusListZone}
               />
-            </StaleContent>
+            </div>
+            <div className="inbox-list-head" ref={listHeadRef}>
+              {listOffline && !pageState && <p className="inbox-list-status" role="status">Reconnecting…</p>}
+            </div>
+            {pageState ? (
+              // One state in both panes' place (§6.1), on the page grid. It is the list zone's landing
+              // spot while the list is replaced (F6, §16.1).
+              <div className="master-detail-state inbox-state" tabIndex={-1} ref={stateRef}>
+                {noMatches ? (
+                  <SessionsNoMatches
+                    query={deferredQuery}
+                    group={{
+                      kind: activeSplit?.kind ?? "all",
+                      name: activeSplit ? sessionGroupFullName(groupLabels.get(activeSplit.key) ?? { name: activeSplit.name }) : "",
+                    }}
+                    onClearSearch={exitSearch}
+                    {...(openSearchPalette ? { onSearchTranscripts: () => openSearchPalette(deferredQuery.trim()) } : {})}
+                  />
+                ) : arrivalFailedCount !== null ? (
+                  <SessionsArrivalFailed
+                    group={activeSplit ? sessionGroupFullName(groupLabels.get(activeSplit.key) ?? { name: activeSplit.name }) : ""}
+                    count={arrivalFailedCount}
+                    detail={arrival.detail}
+                    onRetry={retryArrival}
+                  />
+                ) : situation ? (
+                  <SessionsSituationState
+                    situation={situation}
+                    newSessionShortcut={shortcutDisplay("new-session")}
+                    onNewSession={newSession}
+                    {...(projectsSupported ? { onNewProject: () => setCreatingProject(true) } : {})}
+                    {...(activeProjectId ? { onManageProject: () => navigate({ name: "projects", id: activeProjectId }) } : {})}
+                    onShowActive={() => setReminderMode("ordinary")}
+                    onShowSnoozed={() => setReminderMode("snoozed")}
+                  />
+                ) : (
+                  <State variant="offline" pageLevel>Reconnecting…</State>
+                )}
+              </div>
+            ) : boardMode ? (
+              <Board
+                sessions={boardSessions}
+                pinnedSessionIds={pinnedSessions}
+                reminders={reminders}
+                searchActive={normalizedQuery.length > 0 || (activeSplit?.key ?? null) !== null || reminderMode === "snoozed"}
+                onShowAll={() => {
+                  exitSearch();
+                  selectSplit(null);
+                  setReminderMode("ordinary");
+                }}
+                onNewSession={newSession}
+                onSessionMenu={openSessionMenuAt}
+                column={boardColumn}
+                onColumnChange={setBoardColumn}
+              />
+            ) : listSkeleton ? (
+              <SessionsListSkeleton count={syncingCount} threeRow={isMobile} />
+            ) : (
+              <>
+                {/* The last-known list stays readable and operable while the connection is down, dimmed
+                    under a neutral line in the list head (§12.5). The wrapper is always there, so
+                    reconnecting keeps the grid, its scroll position and its focus. */}
+                <StaleContent stale={listOffline} className="inbox-list-stale">
+                  <InboxList
+                    ref={captureListRef}
+                    entries={entries}
+                    query={normalizedQuery}
+                    selectedSessionId={displayedSelection}
+                    pinnedSessionIds={pinnedSessions}
+                    pinnedAncestorSessionIds={pinnedAncestorSessionIds}
+                    seen={seen}
+                    onSelect={handleSelect}
+                    onExpand={expand}
+                    onToggleThread={toggleThread}
+                    onScrollPosition={(scrollTop, layoutCorrection) => {
+                      if (expandedSessionIdRef.current !== null) return;
+                      inboxScrollPositions.set(instanceScope, scrollTop);
+                      if (layoutCorrection) return;
+                      // Native pans cancel pointer events; wheel and momentum scrolling have no press.
+                      // Wait until all native scroll listeners record the anchor before a parent commit.
+                      // Browser-dispatched events can run microtasks between those listeners.
+                      window.requestAnimationFrame(() => { if (mountedRef.current) holdOrderAfterNavigation(); });
+                    }}
+                    onTouchGestureChange={handleTouchGestureChange}
+                    onPointerTargetChange={handlePointerTargetChange}
+                    onPointerPressChange={handlePointerPressChange}
+                    onSessionMenu={openRowSessionMenu}
+                    onArchive={archiveRow}
+                    {...(sessionRemindersSupported ? { onSnooze: snoozeRow } : {})}
+                    stopBeforeArchiveSupported={stopBeforeArchiveSupported}
+                  />
+                </StaleContent>
+              </>
+            )}
           </>
         )}
       </section>
@@ -2068,8 +2270,8 @@ export function InboxView({
       {snoozeSessionId && sessionRemindersSupported && (
         <SnoozeDialog
           key={snoozeSessionId}
-          sessionTitle={sessionDisplayTitle(sessions.get(snoozeSessionId)?.title ?? "")}
-          reminder={reminders.get(snoozeSessionId)}
+          sessionTitle={snoozeSessionTitle}
+          reminder={snoozeReminder}
           supportsSomeday={indefiniteSessionRemindersSupported}
           {...(snoozeReturnFocusRef ? { returnFocusRef: snoozeReturnFocusRef } : {})}
           onClose={() => {

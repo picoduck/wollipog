@@ -344,3 +344,33 @@ test("a replay that rewrites an event the view already derived renders the view 
     await view.unmount();
   }
 });
+
+test("SessionDetailLoaded does not re-render on unrelated structural session upserts (#5192)", async () => {
+  const view = await mount();
+  let sessionViewRenders = 0;
+  const stop = observeRenderProbe(SESSION_DETAIL_PROBE, () => { sessionViewRenders += 1; });
+  try {
+    const baseline = sessionViewRenders;
+    await view.push({
+      type: "session_upsert",
+      session: sessionView("other-1", { status: "running", title: "Background 1", projectId: "proj-other" }),
+    });
+    await view.push({
+      type: "session_upsert",
+      session: sessionView("other-1", { status: "idle", title: "Background 1 Renamed", projectId: "proj-other" }),
+    });
+    await view.push({
+      type: "session_upsert",
+      session: sessionView("other-2", { status: "input_required", title: "Background 2" }),
+    });
+    await view.push({ type: "session_removed", sessionId: "other-1" });
+    assert.equal(
+      sessionViewRenders,
+      baseline,
+      "unrelated structural session changes must not re-render SessionDetailLoaded for showWorktreeSetupNotice",
+    );
+  } finally {
+    stop();
+    await view.unmount();
+  }
+});

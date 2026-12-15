@@ -13,7 +13,7 @@ import {
   type SessionView,
 } from "@wollipog/protocol";
 import { useApi } from "../api-context.js";
-import { useStoreActions, useStoreSelector } from "../store.js";
+import { sessionsEqualIgnoringStreaming, useStoreActions, useStoreSelector } from "../store.js";
 import { destination } from "../navigation.js";
 import { runnerDisplay } from "../runners.js";
 import { SessionPinIndicator, ThreadDot } from "./common.js";
@@ -92,7 +92,7 @@ export function Board({ sessions: scoped, reminders = new Map(), pinnedSessionId
   const api = useApi();
   const { setFilters, navigate } = useStoreActions();
   // the reader the app is broken rather than configured.
-  const allSessions = useStoreSelector((s) => s.sessions);
+  const allSessions = useStoreSelector((s) => s.sessions, sessionsEqualIgnoringStreaming);
   const snapshot = useSnapshotState();
   const runners = useStoreSelector((s) => s.runners);
   const boxes = useStoreSelector((s) => s.boxes);
@@ -493,7 +493,12 @@ function SessionCard({
   const activity = useStoreSelector((state) => state.activity.get(session.id));
   const activityNow = useStoreSelector((state) =>
     inboxRowReadsClock(session, state.activity.get(session.id), state.activityNow) ? state.activityNow : 0);
-  const lastActivityAt = inboxRowTimestamp(session, activity);
+  const liveFallbackTimestamp = useStoreSelector((state) => {
+    const live = state.sessions.get(session.id) ?? session;
+    if (live.attention?.meaningfulAt != null) return null;
+    return live.lastEventAt ?? live.updatedAt ?? live.createdAt ?? null;
+  });
+  const lastActivityAt = inboxRowTimestamp(session, activity, liveFallbackTimestamp);
   const status = sessionRowStatus(session, {
     runnerOnline: runnerConnected,
     reminder,

@@ -13,8 +13,55 @@ interface Binding {
   durable: boolean;
 }
 interface RecordEntry extends Draft { sessionId: string; key: string; savedAt: number }
+interface ScopeCache {
+  storage: Storage | undefined;
+  entries: RecordEntry[];
+  sessionIds: Set<string>;
+}
 const bindings = new Map<string, Binding>();
 const memory = new Map<string, Draft>();
+const memoryBySession = new Map<string, Set<string>>();
+const persistedCache = new Map<string, ScopeCache>();
+
+function setMemoryDraft(sessionId: string, key: string, draft: Draft): void {
+  const id = memoryKey(sessionId, key);
+  memory.delete(id);
+  memory.set(id, draft);
+  let ids = memoryBySession.get(sessionId);
+  if (!ids) {
+    ids = new Set();
+    memoryBySession.set(sessionId, ids);
+  }
+  ids.add(id);
+  while (memory.size > LIMIT) {
+    const oldest = memory.keys().next().value!;
+    deleteMemoryDraft(oldest);
+  }
+}
+
+function deleteMemoryDraft(id: string): void {
+  if (!memory.delete(id)) return;
+  try {
+    const [sessionId] = JSON.parse(id) as [string, string];
+    const ids = memoryBySession.get(sessionId);
+    if (ids) {
+      ids.delete(id);
+      if (ids.size === 0) memoryBySession.delete(sessionId);
+    }
+  } catch { /* All memory keys are JSON pairs produced by memoryKey(). */ }
+}
+
+function buildSessionIds(entries: readonly RecordEntry[]): Set<string> {
+  const sessionIds = new Set<string>();
+  for (const entry of entries) sessionIds.add(entry.sessionId);
+  return sessionIds;
+}
+
+function cacheScope(scope: string, store: Storage | undefined, entries: RecordEntry[]): ScopeCache {
+  const cached: ScopeCache = { storage: store, entries, sessionIds: buildSessionIds(entries) };
+  persistedCache.set(scope, cached);
+  return cached;
+}
 
 // A schema discriminator, not a security digest. No question/context text is written as metadata.
 function schemaDiscriminator(questions: readonly AgentQuestion[]): string {
@@ -48,16 +95,21 @@ function storage(): Storage | undefined {
 }
 
 function records(scope: string): RecordEntry[] {
+  const store = storage();
   try {
-    const raw = storage()?.getItem(STORAGE_PREFIX + scope);
-    if (!raw) return [];
+    const raw = store?.getItem(STORAGE_PREFIX + scope);
+    if (!raw) {
+      cacheScope(scope, store, []);
+      return [];
+    }
     if (raw.length > MAX_CHARS) throw new Error("oversize draft storage");
     const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed) || parsed.length > LIMIT) throw new Error("invalid draft storage");
-    return parsed.filter((entry): entry is RecordEntry => {
+    const now = Date.now();
+    const valid = parsed.filter((entry): entry is RecordEntry => {
       if (!entry || typeof entry !== "object" || typeof entry.sessionId !== "string" || typeof entry.key !== "string" ||
           !Number.isSafeInteger(entry.step) || entry.step < 0 || !Number.isFinite(entry.savedAt) ||
-          entry.savedAt > Date.now() || Date.now() - entry.savedAt > MAX_AGE_MS ||
+          entry.savedAt > now || now - entry.savedAt > MAX_AGE_MS ||
           !entry.values || typeof entry.values !== "object" || Array.isArray(entry.values)) return false;
       return Object.values(entry.values).every((value: unknown) => {
         if (!value || typeof value !== "object") return false;
@@ -67,23 +119,37 @@ function records(scope: string): RecordEntry[] {
           : (draft.kind === "entry" || draft.kind === "other") && typeof draft.value === "string" && draft.value.length <= MAX_CHARS;
       });
     });
+    cacheScope(scope, store, valid);
+    return valid;
   } catch {
-    try { storage()?.removeItem(STORAGE_PREFIX + scope); } catch { /* Storage may be disabled. */ }
+    try { store?.removeItem(STORAGE_PREFIX + scope); } catch { /* Storage may be disabled. */ }
+    cacheScope(scope, store, []);
     return [];
   }
 }
 
+function cachedRecords(scope: string): ScopeCache {
+  const store = storage();
+  const cached = persistedCache.get(scope);
+  if (cached && cached.storage === store) return cached;
+  records(scope);
+  return persistedCache.get(scope) ?? cacheScope(scope, store, []);
+}
+
 function save(scope: string, entries: RecordEntry[]): void {
+  const store = storage();
   try {
     // A record that cannot fit alone stays in page memory without evicting unrelated drafts.
     // update() already removed its previous value, so an oversized replacement cannot restore it.
     entries = entries.filter((entry) => JSON.stringify([entry]).length <= MAX_CHARS);
     while (entries.length > LIMIT || JSON.stringify(entries).length > MAX_CHARS) entries.shift();
-    if (entries.length) storage()?.setItem(STORAGE_PREFIX + scope, JSON.stringify(entries));
-    else storage()?.removeItem(STORAGE_PREFIX + scope);
+    if (entries.length) store?.setItem(STORAGE_PREFIX + scope, JSON.stringify(entries));
+    else store?.removeItem(STORAGE_PREFIX + scope);
+    cacheScope(scope, store, store ? entries : []);
   } catch {
     // Do not leave an earlier answer recoverable when its replacement could not be saved.
-    try { storage()?.removeItem(STORAGE_PREFIX + scope); } catch { /* Storage may be disabled. */ }
+    try { store?.removeItem(STORAGE_PREFIX + scope); } catch { /* Storage may be disabled. */ }
+    cacheScope(scope, store, []);
   }
 }
 
@@ -126,10 +192,7 @@ function update(sessionId: string, key: string, patch: Partial<Draft>): void {
   const binding = bindings.get(key);
   const draft = { ...read(sessionId, key), ...patch };
   if (binding) draft.values = safeValues(binding, draft.values);
-  const id = memoryKey(sessionId, key);
-  memory.delete(id);
-  memory.set(id, structuredClone(draft));
-  while (memory.size > LIMIT) memory.delete(memory.keys().next().value!);
+  setMemoryDraft(sessionId, key, structuredClone(draft));
   if (binding?.durable) save(binding.scope, [
     ...records(binding.scope).filter((entry) => entry.sessionId !== sessionId || entry.key !== key),
     { ...draft, values: safeValues(binding, draft.values, true), sessionId, key, savedAt: Date.now() },
@@ -141,7 +204,7 @@ export function storeQuestionDrafts(sessionId: string, key: string, values: Reco
 export function storeQuestionStep(sessionId: string, key: string, step: number): void { update(sessionId, key, { step }); }
 
 export function clearQuestionDrafts(sessionId: string, key: string): void {
-  memory.delete(memoryKey(sessionId, key));
+  deleteMemoryDraft(memoryKey(sessionId, key));
   const binding = bindings.get(key);
   if (binding) save(binding.scope, records(binding.scope).filter((entry) => entry.sessionId !== sessionId || entry.key !== key));
   else {
@@ -162,6 +225,12 @@ export function clearQuestionDrafts(sessionId: string, key: string): void {
 
 /** Called for authoritative session updates, even when no question card is mounted. */
 export function reconcileQuestionDrafts(sessionId: string, requests: readonly PendingApproval[], scope = "local"): void {
+  const cached = cachedRecords(scope);
+  const hasPersisted = cached.sessionIds.has(sessionId);
+  const memoryIds = memoryBySession.get(sessionId);
+  // Most sessions have no stored draft in page memory or browser storage; short-circuit in O(1)
+  // without re-reading sessionStorage or scanning the cache.
+  if (!hasPersisted && !memoryIds) return;
   const questions = requests.filter((request) => request.kind === "question");
   const live = (key: string) => {
     try {
@@ -171,12 +240,19 @@ export function reconcileQuestionDrafts(sessionId: string, requests: readonly Pe
         (request.questions === undefined || schemaDiscriminator(request.questions) === schema));
     } catch { return false; }
   };
-  const persisted = records(scope);
-  const remaining = persisted.filter((entry) => entry.sessionId !== sessionId || live(entry.key));
-  // Most upserts have no draft lifecycle change. Do not rewrite the browser store for them.
-  if (remaining.length !== persisted.length) save(scope, remaining);
-  for (const id of memory.keys()) {
-    const [owner, key] = JSON.parse(id) as [string, string];
-    if (owner === sessionId && bindings.get(key)?.scope === scope && !live(key)) memory.delete(id);
+  if (hasPersisted) {
+    const now = Date.now();
+    const persisted = cached.entries;
+    const remaining = persisted.filter((entry) =>
+      entry.savedAt <= now && now - entry.savedAt <= MAX_AGE_MS &&
+      (entry.sessionId !== sessionId || live(entry.key)));
+    // Most upserts have no draft lifecycle change. Do not rewrite the browser store for them.
+    if (remaining.length !== persisted.length) save(scope, remaining);
+  }
+  if (memoryIds) {
+    for (const id of [...memoryIds]) {
+      const [owner, key] = JSON.parse(id) as [string, string];
+      if (owner === sessionId && bindings.get(key)?.scope === scope && !live(key)) deleteMemoryDraft(id);
+    }
   }
 }

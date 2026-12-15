@@ -14,6 +14,7 @@ import type {
   AssistantThread,
   BoxView,
   ControlPlaneToUi,
+  PendingApproval,
   ProjectView,
   RunnerView,
   SessionEvent,
@@ -514,14 +515,83 @@ const STREAMING_SESSION_FIELDS: ReadonlySet<string> = new Set([
   "updatedAt", "lastEventAt", "messageCount", "preview", "tokensIn", "tokensOut", "contextTokensUsed",
   "costUsd", "liveUsage", "toolCallCount",
 ]);
+const EMPTY_PENDING_APPROVALS: readonly PendingApproval[] = [];
+
+/**
+ * Opaque structural tokens tagged on SessionView objects and sessions Maps produced by the store.
+ * A streaming-only upsert copies the previous token onto both the updated session and the new Map,
+ * letting selectors and frame batching skip O(N) map scans and deep comparisons in O(1).
+ */
+const sessionStructuralTokens = new WeakMap<SessionView, object>();
+const sessionsStructuralTokens = new WeakMap<ReadonlyMap<string, SessionView>, object>();
+
+function sameJsonValue(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (!sameJsonValue(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  if (Array.isArray(b)) return false;
+  const left = a as Record<string, unknown>;
+  const right = b as Record<string, unknown>;
+  const leftKeys = Object.keys(left);
+  let leftDefined = 0;
+  for (let i = 0; i < leftKeys.length; i += 1) {
+    const key = leftKeys[i]!;
+    const lv = left[key];
+    if (lv === undefined) continue;
+    leftDefined += 1;
+    if (!Object.hasOwn(right, key) || !sameJsonValue(lv, right[key])) return false;
+  }
+  const rightKeys = Object.keys(right);
+  let rightDefined = 0;
+  for (let i = 0; i < rightKeys.length; i += 1) {
+    if (right[rightKeys[i]!] !== undefined) rightDefined += 1;
+  }
+  return leftDefined === rightDefined;
+}
+
+function samePendingRequestIds(
+  a: SessionView["pendingApproval"],
+  b: SessionView["pendingApproval"],
+): boolean {
+  if (a === b) return true;
+  const left = a ? pendingRequests(a) : EMPTY_PENDING_APPROVALS;
+  const right = b ? pendingRequests(b) : EMPTY_PENDING_APPROVALS;
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i += 1) {
+    if (left[i]!.requestId !== right[i]!.requestId || left[i]!.occurrenceId !== right[i]!.occurrenceId) {
+      return false;
+    }
+  }
+  return true;
+}
 
 function sameSessionExceptStreaming(a: SessionView, b: SessionView): boolean {
+  if (a === b) return true;
+  const leftToken = sessionStructuralTokens.get(a);
+  if (leftToken !== undefined && leftToken === sessionStructuralTokens.get(b)) return true;
   const left = a as unknown as Record<string, unknown>;
   const right = b as unknown as Record<string, unknown>;
-  for (const key of new Set([...Object.keys(left), ...Object.keys(right)])) {
-    if (STREAMING_SESSION_FIELDS.has(key) || left[key] === right[key]) continue;
+  const leftKeys = Object.keys(left);
+  for (let i = 0; i < leftKeys.length; i += 1) {
+    const key = leftKeys[i]!;
+    if (STREAMING_SESSION_FIELDS.has(key)) continue;
+    const lv = left[key];
+    const rv = right[key];
+    if (lv === rv) continue;
     // Each upsert is freshly parsed, so an unchanged nested record is equal but not identical.
-    if (JSON.stringify(left[key]) !== JSON.stringify(right[key])) return false;
+    if (!sameJsonValue(lv, rv)) return false;
+  }
+  const rightKeys = Object.keys(right);
+  for (let i = 0; i < rightKeys.length; i += 1) {
+    const key = rightKeys[i]!;
+    if (STREAMING_SESSION_FIELDS.has(key) || Object.hasOwn(left, key)) continue;
+    if (right[key] !== undefined) return false;
   }
   return true;
 }
@@ -546,6 +616,8 @@ export function sessionsEqualIgnoringStreaming(
   b: ReadonlyMap<string, SessionView>,
 ): boolean {
   if (a === b) return true;
+  const leftToken = sessionsStructuralTokens.get(a);
+  if (leftToken !== undefined && leftToken === sessionsStructuralTokens.get(b)) return true;
   if (a.size !== b.size) return false;
   for (const [id, session] of a) {
     const other = b.get(id);
@@ -1258,8 +1330,7 @@ function reducer(state: State, action: Action): State {
             // Mounted detail views revalidate once per snapshot generation through authorized REST.
             const retainedDetail = session.projection === "summary" && previous && previous.projection !== "summary"
               && sessionEventEpoch(previous) === sessionEventEpoch(session)
-              && JSON.stringify(pendingRequests(previous.pendingApproval).map((request) => [request.requestId,request.occurrenceId]))
-                === JSON.stringify(pendingRequests(session.pendingApproval).map((request) => [request.requestId,request.occurrenceId]));
+              && samePendingRequestIds(previous.pendingApproval, session.pendingApproval);
             sessions.set(session.id, retainedDetail
               ? { ...session,projection: undefined,pendingApproval: previous.pendingApproval,
                 parentControlPolicy: previous.parentControlPolicy,
@@ -1331,6 +1402,22 @@ function reducer(state: State, action: Action): State {
           const cachedEpoch = state.eventEpochs.get(msg.session.id) ?? 0;
           const historyEpoch = state.eventHistory.get(msg.session.id)?.eventEpoch ?? cachedEpoch;
           if (cachedEpoch === nextEpoch && historyEpoch === nextEpoch) {
+            if (previousSession !== undefined && sameSessionExceptStreaming(previousSession, session)) {
+              let sessionToken = sessionStructuralTokens.get(previousSession);
+              if (!sessionToken) {
+                sessionToken = {};
+                sessionStructuralTokens.set(previousSession, sessionToken);
+              }
+              if (!sessionStructuralTokens.has(session)) {
+                sessionStructuralTokens.set(session, sessionToken);
+              }
+              let mapToken = sessionsStructuralTokens.get(state.sessions);
+              if (!mapToken) {
+                mapToken = {};
+                sessionsStructuralTokens.set(state.sessions, mapToken);
+              }
+              sessionsStructuralTokens.set(sessions, mapToken);
+            }
             return { ...state, sessions };
           }
           const events = new Map(state.events);
@@ -1842,13 +1929,35 @@ export class Store {
       const msg = action.msg;
       // Projected questions omit schemas. Reconciliation checks their occurrence only,
       // retaining drafts until a full detail read can validate the schema.
-      const sessions = msg.type === "session_upsert" ? [msg.session]
-        : msg.type === "snapshot" ? msg.sessions
-        : msg.type === "session_snapshot_page" && next !== this.state ? msg.sessions : [];
-      for (const session of sessions) {
-        reconcileQuestionDrafts(session.id, pendingRequests(session.pendingApproval), this.instanceScope);
+      if (msg.type === "session_upsert") {
+        const previousSession = this.state.sessions.get(msg.session.id);
+        const nextSession = next.sessions.get(msg.session.id);
+        const prevToken = previousSession ? sessionStructuralTokens.get(previousSession) : undefined;
+        const structurallyUnchanged = prevToken !== undefined && nextSession !== undefined &&
+          prevToken === sessionStructuralTokens.get(nextSession);
+        if (!structurallyUnchanged &&
+            (!previousSession || !nextSession || !sameJsonValue(previousSession.pendingApproval ?? null, nextSession.pendingApproval ?? null))) {
+          const approval = nextSession?.pendingApproval ?? msg.session.pendingApproval;
+          reconcileQuestionDrafts(
+            msg.session.id,
+            approval ? pendingRequests(approval) : EMPTY_PENDING_APPROVALS,
+            this.instanceScope,
+          );
+        }
+      } else {
+        const sessions = msg.type === "snapshot" ? msg.sessions
+          : msg.type === "session_snapshot_page" && next !== this.state ? msg.sessions : [];
+        for (const session of sessions) {
+          reconcileQuestionDrafts(
+            session.id,
+            session.pendingApproval ? pendingRequests(session.pendingApproval) : EMPTY_PENDING_APPROVALS,
+            this.instanceScope,
+          );
+        }
+        if (msg.type === "session_removed") {
+          reconcileQuestionDrafts(msg.sessionId, EMPTY_PENDING_APPROVALS, this.instanceScope);
+        }
       }
-      if (msg.type === "session_removed") reconcileQuestionDrafts(msg.sessionId, [], this.instanceScope);
     }
     if (next === this.state) return;
     // Explicit resets also cover rolling senders that omit the epoch. Their authoritative
