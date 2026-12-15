@@ -81,6 +81,9 @@ test("negotiateCompressionEncoding respects RFC 9110 quality weights, identity p
   assert.equal(negotiateCompressionEncoding("identity;q=1, gzip;q=0.1"), "identity");
   assert.equal(negotiateCompressionEncoding("identity;q=0.8, br;q=0.5, gzip;q=0.7"), "identity");
   assert.equal(negotiateCompressionEncoding("gzip;q=0.1"), "gzip");
+  // Positive wildcard does not promote implicit identity above an explicitly accepted coding.
+  assert.equal(negotiateCompressionEncoding("br;q=0, gzip;q=0.5, *;q=1"), "gzip");
+  assert.equal(negotiateCompressionEncoding("br;q=0, gzip;q=0.5, identity;q=0.8, *;q=1"), "identity");
 
   // Explicit q=0 rejections override wildcards; rejecting all available codings yields not-acceptable.
   assert.equal(negotiateCompressionEncoding("br;q=0, gzip"), "gzip");
@@ -733,6 +736,93 @@ test("multi-session /api/sessions payload reduces wire bytes by >= 75% with br/g
   assert.equal(warmRes.rawPayload.byteLength, 0);
   assert.equal(warmRes.headers["content-encoding"], undefined);
   assert.equal(warmRes.headers.etag, brRes.headers.etag);
+
+  // RFC 9110 §13.2.1: when Accept-Encoding rejects all available representations, both cold and
+  // matching-ETag warm GET/HEAD requests return 406 rather than 304.
+  for (const method of ["GET", "HEAD"] as const) {
+    const coldRejected = await app.inject({
+      method,
+      url: "/api/sessions",
+      headers: { "accept-encoding": "*;q=0" },
+    });
+    const warmRejected = await app.inject({
+      method,
+      url: "/api/sessions",
+      headers: {
+        "accept-encoding": "*;q=0",
+        "if-none-match": String(brRes.headers.etag),
+      },
+    });
+    assert.equal(coldRejected.statusCode, 406, `${method} cold *;q=0 must return 406`);
+    assert.equal(warmRejected.statusCode, 406, `${method} warm *;q=0 must return 406 instead of 304`);
+    assert.equal(warmRejected.headers.etag, undefined);
+    assert.ok(varyNames(warmRejected.headers.vary).includes("accept-encoding"));
+  }
+});
+
+test("unacceptable Accept-Encoding rejects mutations in preHandler before any DB write commits", async (t) => {
+  const db = ControlPlaneDb.open(":memory:");
+  t.after(() => db.close());
+
+  const identity = db.localIdentityContext();
+  const owner = makeHumanPrincipal({
+    actorId: identity.userId,
+    userId: identity.userId,
+    userName: identity.userName,
+    organizationId: identity.organizationId,
+    organizationName: identity.organizationName,
+    role: "owner",
+    deviceId: null,
+    localBootstrap: false,
+  });
+  const hub: SkillsHub = {
+    isRunnerOnline: () => false,
+    sendToRunner: () => false,
+    requestFromRunner: async () => {
+      throw new Error("runner offline");
+    },
+  };
+  const app = Fastify();
+  t.after(() => app.close());
+
+  registerApiHttpOptimization(app, { requestPrincipal: () => owner });
+  registerSkillRoutes(app, {
+    db,
+    hub,
+    requestPrincipal: () => owner,
+    requestHuman: () => owner,
+    pushSkillsSync: makeSkillsSyncPusher({ db, hub }),
+  });
+  await app.ready();
+
+  const skillName = "prehandler-406-guard";
+  const payload = {
+    name: skillName,
+    note: "x".repeat(1500),
+    files: [{
+      path: "SKILL.md",
+      content: `---\nname: ${skillName}\ndescription: Ensure 406 rejects before write.\n---\nBody\n`,
+      encoding: "utf8",
+    }],
+  };
+
+  const rejected = await app.inject({
+    method: "POST",
+    url: "/api/skills",
+    headers: { "accept-encoding": "*;q=0" },
+    payload,
+  });
+  assert.equal(rejected.statusCode, 406);
+  assert.equal(db.getSkillByName(skillName), null, "406 must reject before persisting any skill row");
+
+  const retried = await app.inject({
+    method: "POST",
+    url: "/api/skills",
+    headers: { "accept-encoding": "identity" },
+    payload,
+  });
+  assert.equal(retried.statusCode, 201, "retrying with an acceptable encoding must succeed without 409");
+  assert.ok(db.getSkillByName(skillName), "retried write must persist cleanly");
 });
 
 test("appendVaryHeader merges tokens without overwriting existing values or duplicating", async (t) => {

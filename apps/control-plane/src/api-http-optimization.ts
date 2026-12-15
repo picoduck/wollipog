@@ -131,25 +131,17 @@ export function negotiateCompressionEncoding(
     }
   }
 
-  const wildcardMentioned = rejected.has("*") || explicit.has("*");
   const wildcardQ = rejected.has("*") ? 0 : (explicit.get("*") ?? 0);
-  const identityMentioned = rejected.has("identity") || explicit.has("identity");
-
-  // RFC 9110 §12.5.3: identity is acceptable by default unless excluded by `identity;q=0` or `*;q=0`
-  // without a more specific positive entry for `identity`. An implicit fallback yields to any
-  // explicitly accepted coding (`br`/`gzip`), while an explicit `identity;q=...` competes on q-value.
-  const identityQ = rejected.has("identity")
-    ? 0
+  // RFC 9110 §12.5.3: `*` matches unlisted content codings (`br`/`gzip`); `identity` is not a
+  // content coding and only competes on q-value when explicitly listed. When unlisted, `identity`
+  // remains an implicit fallback unless excluded by `*;q=0`, so a positive wildcard never lets
+  // implicit `identity` outrank an explicitly accepted coding such as `gzip;q=0.5`.
+  const identityQ = rejected.has("identity") ? 0 : (explicit.get("identity") ?? 0);
+  const identityAcceptable = rejected.has("identity")
+    ? false
     : explicit.has("identity")
-      ? explicit.get("identity")!
-      : wildcardMentioned
-        ? wildcardQ
-        : 0;
-  const identityAcceptable = identityMentioned
-    ? identityQ > 0
-    : wildcardMentioned
-      ? wildcardQ > 0
-      : true;
+      ? identityQ > 0
+      : !rejected.has("*");
 
   const qualityFor = (candidate: SupportedCompressionEncoding | "identity"): number => {
     if (candidate === "identity") return identityQ;
@@ -296,6 +288,22 @@ export interface ApiHttpOptimizationDeps {
 export function registerApiHttpOptimization(app: FastifyInstance, deps: ApiHttpOptimizationDeps): void {
   const thresholdBytes = deps.thresholdBytes ?? API_COMPRESSION_THRESHOLD_BYTES;
 
+  // Reject unacceptable `Accept-Encoding` headers (where `br`, `gzip`, and `identity` are all
+  // explicitly rejected) BEFORE route handlers run:
+  // 1. Prevents a committed mutation (e.g. `POST /api/skills` returning 201) from being masked by
+  //    a post-write 406 in `onSend`.
+  // 2. Ensures `If-None-Match` preconditions are ignored when the unconditional request would fail
+  //    with 406 (RFC 9110 §13.2.1), so cold and warm GET/HEAD both answer 406 consistently.
+  // Registered after `registerAuthGate` in `index.ts` so 401/403 auth decisions still run first.
+  app.addHook("preHandler", async (req, reply) => {
+    if (req.method === "OPTIONS") return;
+    const routePath = req.routeOptions?.url;
+    if (!routePath || !isApiRoute(routePath)) return;
+    if (negotiateCompressionEncoding(req.headers["accept-encoding"]) !== "not-acceptable") return;
+    appendVaryHeader(reply, "Accept-Encoding");
+    return reply.code(406).send({ error: "not acceptable" });
+  });
+
   app.addHook("onSend", async (req, reply, payload) => {
     const routePath = req.routeOptions?.url;
     if (!routePath || !isApiRoute(routePath)) return payload;
@@ -345,16 +353,7 @@ export function registerApiHttpOptimization(app: FastifyInstance, deps: ApiHttpO
 
     appendVaryHeader(reply, "Accept-Encoding");
     const encoding = negotiateCompressionEncoding(req.headers["accept-encoding"]);
-    if (encoding === "identity") return payload;
-    if (encoding === "not-acceptable") {
-      reply.code(406);
-      reply.removeHeader("content-encoding");
-      reply.removeHeader("etag");
-      reply.header("content-type", "application/json; charset=utf-8");
-      const errorBody = JSON.stringify({ error: "not acceptable" });
-      reply.header("content-length", Buffer.byteLength(errorBody));
-      return req.method === "HEAD" ? "" : errorBody;
-    }
+    if (encoding === "identity" || encoding === "not-acceptable") return payload;
 
     const compressed = encoding === "br"
       ? await brotliCompressAsync(payload, {

@@ -275,4 +275,10 @@ test("live control-plane server compresses /api/sessions and serves principal-sc
     (JSON.parse(skillsAfter.body.toString("utf8")).skills as Array<{ name: string }>)
       .some((s) => s.name === "live-cache-skill"),
   );
+
+  // 5. Auth gate (401) still runs before Accept-Encoding 406 rejection on unauthenticated callers.
+  const unauthedNotAcc = await rawRequest(started.origin, "/api/sessions", {
+    headers: { "accept-encoding": "*;q=0" },
+  });
+  assert.equal(unauthedNotAcc.statusCode, 401);
 });
