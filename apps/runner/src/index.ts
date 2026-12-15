@@ -3408,6 +3408,8 @@ function handleCommand(msg: ControlPlaneToRunner): void {
       }> = msg.operation === "create"
         ? sessions.requestWorktree(msg.sessionId, { branch: msg.branch, baseRef: msg.baseRef }, reportProgress,
           { requestedBySession: msg.requestedBySession === true })
+        : msg.operation === "recover_branch"
+          ? sessions.recoverWorktreeBranch(msg.sessionId, msg.recoveryId, msg.method)
         : msg.operation === "attach"
           ? sessions.attachWorktree(msg.sessionId, msg.path, { requestedBySession: msg.requestedBySession === true })
           : msg.operation === "select"

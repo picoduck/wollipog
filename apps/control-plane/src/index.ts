@@ -5446,6 +5446,17 @@ app.post("/api/sessions/:id/worktrees/select", async (req, reply) => {
   return runSessionWorktreeRequest(id, { operation: "select", path }, requestPrincipal(req), reply);
 });
 
+// A person chooses the incident and method. Only the runner supplies Git coordinates.
+app.post("/api/sessions/:id/worktrees/recover-branch", async (req, reply) => {
+  const id = (req.params as { id: string }).id;
+  const { recoveryId, method } = (req.body ?? {}) as { recoveryId?: unknown; method?: unknown };
+  if (typeof recoveryId !== "string" || !recoveryId || recoveryId.length > 128 ||
+      (method !== "switch_back" && method !== "own_worktree")) {
+    return reply.code(400).send({ error: "a worktree recovery ID and branch recovery method are required" });
+  }
+  return runSessionWorktreeRequest(id, { operation: "recover_branch", recoveryId, method }, requestPrincipal(req), reply);
+});
+
 app.post("/api/sessions/:id/temporary-branches", async (req, reply) => {
   const id = (req.params as { id: string }).id;
   const principal = requestPrincipal(req);

@@ -6,6 +6,7 @@
     { "method": "GET", "route": "/api/sessions/:id/export", "budget": "unboundedDownload", "why": "A whole-body download whose size the client cannot bound." },
     { "method": "GET", "route": "/api/artifacts/:id/export", "budget": "unboundedDownload", "why": "A whole-body download whose size the client cannot bound." },
     { "method": "POST", "route": "/api/sessions/:id/fork", "budget": "unboundedServerWait", "why": "Fork, handoff and conversation recovery wait up to 65 minutes on the runner." },
+    { "method": "POST", "route": "/api/sessions/:id/worktrees/recover-branch", "budget": "unboundedServerWait", "why": "A recovered branch may need worktree setup (65-minute runner wait)." },
     { "method": "POST", "route": "/api/sessions/:id/worktrees/retry-setup", "budget": "unboundedServerWait", "why": "A worktree setup script may run for an hour (65-minute runner wait)." },
     { "method": "POST", "route": "/api/sessions/:id/worktrees", "budget": "unboundedServerWait", "why": "Creation answers at once with progress, but a runner without progress support makes it wait the same 65 minutes as setup." },
     { "method": "POST", "route": "/api/boxes/:id/update-runner", "budget": "unboundedServerWait", "why": "A runner update downloads its release with a per-stall limit but no total one." },

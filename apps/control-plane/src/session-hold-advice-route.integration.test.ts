@@ -173,6 +173,9 @@ test("hold advice an agent credential reads names exactly the tools its routes a
     const orchestratorRefusal = await call("orch", "POST", "/api/sessions/orch-wt/prompt", { text: "are you there?" });
     assert.equal(orchestratorRefusal.status, 409);
     assert.match(String(orchestratorRefusal.json.error), /select_worktree/u, "the controlling Orchestrator is told to use it");
+    const switchBranch = await call("orch", "POST", "/api/sessions/orch-wt/worktrees/recover-branch",
+      { recoveryId: WORKTREE_RECOVERY.recoveryId, method: "switch_back" });
+    assert.ok([401, 403].includes(switchBranch.status), "agent worktree selection does not authorize branch switches");
 
     // The controlling Orchestrator reading its direct child may take every action: it reads
     // exactly what the server writes for everyone.

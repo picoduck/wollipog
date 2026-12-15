@@ -7890,6 +7890,23 @@ body.shell-dock-dragging * {
   gap: var(--space-3);
   margin-top: var(--space-2);
 }
+.worktree-branch-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-2);
+  width: 100%;
+}
+.worktree-branch-actions > .btn {
+  min-width: 0;
+  max-width: none;
+  height: auto;
+  min-height: var(--control-h);
+  padding-block: var(--space-1);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.worktree-branch-actions > .btn:not(.primary) { border-color: var(--control-outline); }
+.worktree-missing-sheet .worktree-branch-actions > .btn:has(bdi) { grid-column: 1 / -1; }
 .worktree-missing-row {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;

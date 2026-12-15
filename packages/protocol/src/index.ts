@@ -699,6 +699,7 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
   progressAwareSessionWorktrees: 113,
   /** v161 carries durable worktree-recovery state and its exact not-delivered receipt. */
   worktreeRecovery: 161,
+  worktreeBranchRecovery: 428,
   /** v187 reports a prompt held behind a handoff barrier as `queueHold`, with `queued` status. */
   queueHolds: 187,
   /** v190 stops one managed background job by id (`stop_background_job`, #1780). */
@@ -8326,6 +8327,8 @@ export interface WorktreeRecoveryView {
   detectedAt: number;
   selectedPath: string;
   expectedBranch: string;
+  /** Only a verified branch mismatch, never inferred from the refusal text. */
+  currentBranch?: string;
   detail: string;
 }
 
@@ -11376,6 +11379,8 @@ export type SessionWorktreeRequestMessage =
   | { type: "session_worktree"; requestId: string; sessionId: string; operation: "attach" | "select"; path: string;
       /** Protocol v255: the session's own agent credential made this request (#3810). */
       requestedBySession?: boolean }
+  | { type: "session_worktree"; requestId: string; sessionId: string; operation: "recover_branch";
+      recoveryId: string; method: "switch_back" | "own_worktree" }
   | { type: "session_worktree"; requestId: string; sessionId: string; operation: "retry_setup"; path: string }
   | { type: "session_worktree"; requestId: string; sessionId: string; operation: "discard"; path: string;
       /** Protocol v193: require proof the exact checkout head was delivered before removal. */
@@ -11527,7 +11532,7 @@ export interface SessionWorktreeResultMessage {
   requestId: string;
   /** Protocol v113+: exact request coordinates echoed for cross-operation correlation. */
   sessionId?: string;
-  operation?: "create" | "attach" | "select" | "discard" | "retry_setup" | "generate_setup" | "delete_refs" | "inspect_retirement" | "confirm_retirement" | "reconcile_removal";
+  operation?: "create" | "attach" | "select" | "discard" | "recover_branch" | "retry_setup" | "generate_setup" | "delete_refs" | "inspect_retirement" | "confirm_retirement" | "reconcile_removal";
   retirementState?: CampaignWorktreeRetirementState;
   ok: boolean;
   error?: string;

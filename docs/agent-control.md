@@ -1988,6 +1988,14 @@ motivated this (#1650) is worktree recovery: the runner re-proves the selected w
 every turn, and a child that switched its worktree to another branch is parked `input_required`
 with no pending request. Before, its decision resume was dropped and nothing told its parent.
 
+With protocol v428, **Worktree Branch Changed** names both branches. **Switch Back** restores
+the recorded branch in the same clean checkout. To keep working on the current branch, give it
+its own worktree. The runner restores the original checkout, checks out the current branch at
+its existing local tip in a new managed worktree and selects it. This links the branch for pull
+request review. Neither action stashes changes or moves a branch tip. If Git refuses the switch,
+resolve the reason in the notice first. **Create New** and **Use Existing** are still available.
+An absent checkout keeps the **Worktree Missing** notice.
+
 - **The resume is kept.** On a runner at protocol v161 or later, the resolution prompt travels the
   durable prompt lane and its progress is recorded on the decision. The resume is owed from the
   moment the decision resolves: the write that records the outcome also records the resume as held

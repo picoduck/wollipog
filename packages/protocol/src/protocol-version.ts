@@ -1620,6 +1620,8 @@ const PROTOCOL_VERSION_HISTORY: readonly number[] = [
   // 427: Carry one unfinished issue over from an earlier occurrence of the same automation with prior_occurrence scope lineage (Refs #5162).
   427,
   // v428 slot
+  // 428: Recover a selected worktree on another branch by incident ID (Refs #5199).
+  428,
   // v429 slot
   // v430 slot
   // v431 slot

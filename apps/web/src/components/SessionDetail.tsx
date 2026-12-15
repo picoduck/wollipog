@@ -4865,14 +4865,16 @@ function SessionDetailLoaded({
     setRecoverySelectError(null);
     await createRecoveryWorktreeWithProgress(input);
   }, [createRecoveryWorktreeWithProgress]);
-  const selectRecoveryWorktree = useCallback(async (path: string) => {
+  const selectRecoveryWorktree = useCallback(async (path: string, method?: "switch_back" | "own_worktree") => {
     const generation = viewGenerationRef.current;
     const recoveryId = session.worktreeRecovery?.recoveryId;
     setError(null);
     setRecoverySelectError(null);
     setRecoverySelectPending(true);
     try {
-      const result = await api.selectSessionWorktree(session.id, path);
+      const result = method && recoveryId
+        ? await api.recoverWorktreeBranch(session.id, recoveryId, method)
+        : await api.selectSessionWorktree(session.id, path);
       if (viewGenerationRef.current === generation) loadSession(result.session);
     } catch (cause) {
       if (viewGenerationRef.current === generation) setRecoverySelectError({ recoveryId, message: (cause as Error).message });
@@ -5219,7 +5221,7 @@ function SessionDetailLoaded({
   if (worktreeRecovery && worktreeMissingOrder) {
     sessionNotices.push({
       ...worktreeMissingOrder,
-      title: "Worktree Missing",
+      title: worktreeRecovery.currentBranch ? "Worktree Branch Changed" : "Worktree Missing",
       render: ({ trailing }) => (
         <WorktreeRecoveryCard
           session={session}

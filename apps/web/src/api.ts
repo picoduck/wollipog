@@ -1034,6 +1034,12 @@ export function createApiClient(transport: ApiTransport) {
       { method: "POST", body: JSON.stringify({ path }) },
     ),
 
+  recoverWorktreeBranch: (id: string, recoveryId: string, method: "switch_back" | "own_worktree") =>
+    req<{ session: SessionView }>(`/api/sessions/${encodeURIComponent(id)}/worktrees/recover-branch`, {
+      method: "POST",
+      body: JSON.stringify({ recoveryId, method }),
+    }),
+
   retryWorktreeSetup: (id: string, path: string) =>
     req<{ session: SessionView }>(`/api/sessions/${encodeURIComponent(id)}/worktrees/retry-setup`, {
       method: "POST",

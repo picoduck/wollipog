@@ -37188,6 +37188,8 @@ function parseWorktreeRecovery(raw: string | null): WorktreeRecoveryView | undef
     detectedAt: value.detectedAt,
     selectedPath: value.selectedPath,
     expectedBranch: value.expectedBranch,
+    ...(typeof value.currentBranch === "string" && value.currentBranch && value.currentBranch !== value.expectedBranch
+      ? { currentBranch: value.currentBranch } : {}),
     detail: value.detail,
   } as WorktreeRecoveryView;
 }
