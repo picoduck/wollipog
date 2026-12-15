@@ -1605,16 +1605,18 @@ export class Hub {
   ): Promise<boolean> {
     if (!options.isCurrent()) return false;
     const rawSessions = this.db.runnerSessionInventory(runnerId);
-    // Sync unarchived non-stopped sessions first so active sessions, campaigns, and
-    // failed/completed sessions with queued background continuations receive fresh preferences
-    // ahead of thousands of archived/stopped sessions.
+    // Sync in three tiers: active non-terminal sessions/campaigns first (never pushed out of the
+    // first batch by completed history), then unarchived failed/completed sessions that may hold
+    // background continuations, then archived or stopped sessions last.
     const activeSessions: typeof rawSessions = [];
-    const archivedOrTerminal: typeof rawSessions = [];
+    const unarchivedTerminal: typeof rawSessions = [];
+    const archivedOrStopped: typeof rawSessions = [];
     for (const session of rawSessions) {
-      if (!session.archived && session.status !== "stopped") activeSessions.push(session);
-      else archivedOrTerminal.push(session);
+      if (!session.archived && (!session.status || !isTerminal(session.status))) activeSessions.push(session);
+      else if (!session.archived && session.status !== "stopped") unarchivedTerminal.push(session);
+      else archivedOrStopped.push(session);
     }
-    const sessions = [...activeSessions, ...archivedOrTerminal];
+    const sessions = [...activeSessions, ...unarchivedTerminal, ...archivedOrStopped];
     const batchSize = Math.max(1, options.batchSize ?? 64);
     for (let index = 0; index < sessions.length; index += batchSize) {
       if (!options.isCurrent()) return false;

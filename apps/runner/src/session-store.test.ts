@@ -1861,6 +1861,72 @@ test("shutdown flushAll prioritizes event-dirty sessions and bounds both queued 
     store2.flushAll({ preferenceBudgetMs: 10_000 });
     assert.equal(flushedOrder[0], "s_resumable", "resumable non-terminal session flushes ahead of stopped backlog");
     assert.equal(diskMeta(root, "s_resumable").agentQuestions, "none");
+
+    // A promoted live save on a stopped session must keep its shutdown priority even after its
+    // background write has renamed meta.json and is awaiting fsyncDirectoryAsync.
+    const store3 = new SessionStore(root);
+    store3.create(meta({ sessionId: "s_backlog_tmp", status: "stopped" }));
+    store3.create(meta({ sessionId: "s_promoted_dir", status: "stopped" }));
+    const internals3 = store3 as unknown as FlushInternals & {
+      writeSyncedFileInBackground(path: string, contents: string): Promise<void>;
+      fsyncDirectoryAsync(path: string): Promise<void>;
+      fsyncDirectory(path: string): void;
+    };
+    const origWrite3 = internals3.writeSyncedFileInBackground.bind(store3);
+    const origDirAsync3 = internals3.fsyncDirectoryAsync.bind(store3);
+    let releaseBacklogWrite!: () => void;
+    const backlogWriteGate = new Promise<void>((resolve) => { releaseBacklogWrite = resolve; });
+    let backlogWriteEntered!: () => void;
+    const backlogWriteReached = new Promise<void>((resolve) => { backlogWriteEntered = resolve; });
+    internals3.writeSyncedFileInBackground = async (path: string, contents: string) => {
+      if (path.includes(join("s_backlog_tmp", "meta.json"))) {
+        backlogWriteEntered();
+        await backlogWriteGate;
+      }
+      return origWrite3(path, contents);
+    };
+    let releasePromotedDir!: () => void;
+    const promotedDirGate = new Promise<void>((resolve) => { releasePromotedDir = resolve; });
+    let promotedDirEntered!: () => void;
+    const promotedDirReached = new Promise<void>((resolve) => { promotedDirEntered = resolve; });
+    internals3.fsyncDirectoryAsync = async (path: string) => {
+      if (path === join(root, "s_promoted_dir")) {
+        promotedDirEntered();
+        await promotedDirGate;
+      }
+      return origDirAsync3(path);
+    };
+    store3.patchMeta("s_backlog_tmp", { agentQuestions: "structured" });
+    store3.patchMeta("s_promoted_dir", { agentQuestions: "none" }, { priorityPreference: true });
+    await Promise.all([backlogWriteReached, promotedDirReached]);
+
+    const syncedDirs: string[] = [];
+    const origFsyncDir3 = internals3.fsyncDirectory.bind(store3);
+    internals3.fsyncDirectory = (path: string) => {
+      syncedDirs.push(path);
+      origFsyncDir3(path);
+    };
+    const origNow = performance.now.bind(performance);
+    let nowCalls = 0;
+    const origDesc = Object.getOwnPropertyDescriptor(performance, "now");
+    Object.defineProperty(performance, "now", {
+      configurable: true,
+      value: () => (++nowCalls <= 2 ? 0 : 10_000),
+    });
+    try {
+      store3.flushAll({ preferenceBudgetMs: 1 });
+    } finally {
+      if (origDesc) Object.defineProperty(performance, "now", origDesc);
+      else Object.defineProperty(performance, "now", { configurable: true, value: origNow });
+    }
+    assert.deepEqual(
+      syncedDirs,
+      [join(root, "s_promoted_dir")],
+      "promoted live save awaiting directory fsync flushes ahead of older stopped backlog",
+    );
+    releaseBacklogWrite();
+    releasePromotedDir();
+    await new Promise((resolve) => setTimeout(resolve, 25));
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

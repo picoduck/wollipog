@@ -238,22 +238,35 @@ test("cooperative registration preference fan-out yields between batches and sto
     "deleted session is skipped in post-yield batch",
   );
 
-  // Active non-archived sessions must be synced ahead of archived/stopped sessions so resumable
-  // sessions receive preferences in the first batch.
+  // Active non-archived sessions (including an older active campaign behind a full batch of newer
+  // unarchived completed sessions) must be synced in the first batch ahead of terminal history.
   const mixedSessions = [
+    ...Array.from({ length: 64 }, (_, i) => ({
+      id: `completed_${i}`,
+      runnerId: "r",
+      projectId: null,
+      status: "completed",
+      archived: false,
+    })),
     { id: "archived_0", runnerId: "r", projectId: null, status: "stopped", archived: true },
-    { id: "archived_1", runnerId: "r", projectId: null, status: "completed", archived: true },
-    { id: "active_0", runnerId: "r", projectId: null, status: "idle", archived: false },
+    { id: "active_campaign", runnerId: "r", projectId: null, status: "idle", archived: false },
   ];
   sent.length = 0;
+  let mixedCurrent = true;
   const mixedHub = new Hub({ ...db, runnerSessionInventory: () => mixedSessions } as unknown as ControlPlaneDb);
   mixedHub.attachRunner("r", { send: (data) => sent.push(data) });
-  await mixedHub.syncRunnerPreferencesCooperatively("r", { isCurrent: () => true, batchSize: 1 });
-  const orderedIds = sent
+  const mixedDone = await mixedHub.syncRunnerPreferencesCooperatively("r", {
+    isCurrent: () => mixedCurrent,
+    batchSize: 64,
+    yieldToLoop: async () => { mixedCurrent = false; },
+  });
+  assert.equal(mixedDone, false, "superseded after first batch");
+  const firstBatchIds = sent
     .map((raw) => JSON.parse(raw) as { type: string; sessionId: string })
     .filter((m) => m.type === "set_session_agent_questions")
     .map((m) => m.sessionId);
-  assert.deepEqual(orderedIds, ["active_0", "archived_0", "archived_1"]);
+  assert.equal(firstBatchIds[0], "active_campaign", "older active campaign is sent first ahead of newer completed history");
+  assert.equal(firstBatchIds.includes("archived_0"), false, "archived stopped session stays behind active and completed sessions");
 });
 
 test("fork_session pushes current source preferences ahead of the fork frame (#5219)", () => {

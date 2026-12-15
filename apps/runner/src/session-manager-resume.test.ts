@@ -4751,6 +4751,58 @@ test("restart retries queued continuation but never replays a submitted continua
     failedQueued.cleanup();
   }
 
+  // A failed Claude session with persisted pendingBackgroundTaskIds (before orphan discovery has
+  // stamped orphanedWork) must also be treated as preference-priority without an explicit priority
+  // override, so a one-write shutdown budget preserves its saved Agent Questions setting (#5219).
+  const failedPendingTask = harness({
+    driver: "claude-code",
+    agentId: "claude-code",
+    command: "claude",
+    status: "failed",
+    agentSessionId: "claude-failed-pending-task",
+    agentQuestions: "structured",
+    questionGuidanceDelivered: true,
+    pendingBackgroundTaskIds: ["bg-task-pending"],
+    backgroundWorkState: "running",
+  });
+  try {
+    const backlogMeta = {
+      ...failedPendingTask.store.readMeta("resume-session")!,
+      sessionId: "s_stopped_backlog_pending",
+      status: "stopped" as const,
+      pendingBackgroundTaskIds: [],
+      backgroundWorkState: undefined,
+    };
+    failedPendingTask.store.create(backlogMeta);
+    failedPendingTask.store.readMeta("resume-session");
+    assert.equal(failedPendingTask.manager.isPreferenceSyncPriority("resume-session"), true);
+    failedPendingTask.store.patchMeta("s_stopped_backlog_pending", { agentQuestions: "text" });
+    // Apply through the normal setter (no explicit priority override) to exercise cached priority.
+    failedPendingTask.manager.setAgentQuestions("resume-session", "none");
+    const origNow = performance.now.bind(performance);
+    let nowCalls = 0;
+    const origDesc = Object.getOwnPropertyDescriptor(performance, "now");
+    Object.defineProperty(performance, "now", {
+      configurable: true,
+      value: () => (++nowCalls <= 2 ? 0 : 10_000),
+    });
+    try {
+      failedPendingTask.manager.shutdownAll();
+    } finally {
+      if (origDesc) Object.defineProperty(performance, "now", origDesc);
+      else Object.defineProperty(performance, "now", { configurable: true, value: origNow });
+    }
+    const reopenedStore = new SessionStore(failedPendingTask.root);
+    assert.equal(
+      reopenedStore.readMeta("resume-session")?.agentQuestions,
+      "none",
+      "failed session with pendingBackgroundTaskIds persisted ahead of stopped backlog under a one-write budget",
+    );
+    assert.equal(reopenedStore.readMeta("s_stopped_backlog_pending")?.agentQuestions, "structured");
+  } finally {
+    failedPendingTask.cleanup();
+  }
+
   const accepted = harness({
     driver: "claude-code",
     agentId: "claude-code",

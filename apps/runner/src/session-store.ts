@@ -925,6 +925,8 @@ export class SessionStore {
   private readonly backgroundFlushes = new Map<string, Promise<void>>();
   /** Active background flushes that carry only session preference changes (no event/log deltas). */
   private readonly backgroundFlushPreferenceOnly = new Set<string>();
+  /** Active background flushes started from a promoted live preference save. */
+  private readonly backgroundFlushPriorityPreference = new Set<string>();
   /** Insertion-ordered sessions waiting for a bounded background-flush slot. */
   private readonly backgroundFlushQueue = new Set<string>();
   private backgroundDrainTimer: ReturnType<typeof setImmediate> | null = null;
@@ -2183,6 +2185,12 @@ export class SessionStore {
     if (status !== "completed" && status !== "failed") return true;
     const orphaned = pending && "orphanedWork" in pending.delta ? pending.delta.orphanedWork : meta?.orphanedWork;
     if (orphaned) return true;
+    const backgroundWorkState = pending && "backgroundWorkState" in pending.delta
+      ? pending.delta.backgroundWorkState
+      : meta?.backgroundWorkState;
+    if (backgroundWorkState !== undefined) return true;
+    const pendingTaskIds = pending?.delta.pendingBackgroundTaskIds ?? meta?.pendingBackgroundTaskIds;
+    if (pendingTaskIds && pendingTaskIds.length > 0) return true;
     const jobs = pending?.delta.backgroundJobs ?? meta?.backgroundJobs;
     return Boolean(jobs?.some((job) =>
       job.continuationQueuedAt && !job.continuationSubmittedAt &&
@@ -2310,11 +2318,15 @@ export class SessionStore {
   }
 
   private launchBackgroundFlush(id: string): void {
+    const entry = this.pending.get(id);
     if (this.isPreferenceOnlyPending(id)) this.backgroundFlushPreferenceOnly.add(id);
     else this.backgroundFlushPreferenceOnly.delete(id);
+    if (entry?.priorityPreference) this.backgroundFlushPriorityPreference.add(id);
+    else this.backgroundFlushPriorityPreference.delete(id);
     const finish = (): void => {
       this.backgroundFlushes.delete(id);
       this.backgroundFlushPreferenceOnly.delete(id);
+      this.backgroundFlushPriorityPreference.delete(id);
       // Preference updates that arrived while this write was in flight have no debounce timer;
       // re-queue them so the newer snapshot still lands on disk.
       if (this.pending.has(id) && !this.flushTimers.has(id)) {
@@ -2526,7 +2538,9 @@ export class SessionStore {
         continue;
       }
       const isResumableOrLiveUpdate = Boolean(
-        entry?.priorityPreference || this.isPreferencePriorityCached(id),
+        entry?.priorityPreference ||
+        this.backgroundFlushPriorityPreference.has(id) ||
+        this.isPreferencePriorityCached(id),
       );
       if (isResumableOrLiveUpdate) priorityPreferenceIds.push(id);
       else backlogPreferenceIds.push(id);
@@ -4209,6 +4223,7 @@ export class SessionStore {
     this.pending.delete(id);
     this.backgroundFlushQueue.delete(id);
     this.backgroundFlushPreferenceOnly.delete(id);
+    this.backgroundFlushPriorityPreference.delete(id);
     this.dirtyEventLogGen.delete(id);
     this.seqReconciled.delete(id);
     this.checkpointCache.delete(id);
