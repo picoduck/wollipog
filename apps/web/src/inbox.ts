@@ -464,6 +464,46 @@ function durableProjectPinned(project: ProjectView, pinnedProjects: ReadonlySet<
     pinnedProjects.has(workspaceLocationKey(location.runnerId, location.workspaceId)));
 }
 
+function sortVisibleDurableProjects(
+  projects: Iterable<ProjectView>,
+  pinnedProjects: ReadonlySet<string>,
+): ProjectView[] {
+  return [...projects].filter((project) => !project.hidden).sort((left, right) => {
+    const leftPinned = durableProjectPinned(left, pinnedProjects);
+    const rightPinned = durableProjectPinned(right, pinnedProjects);
+    if (leftPinned !== rightPinned) return leftPinned ? -1 : 1;
+    const byName = left.name.localeCompare(right.name);
+    return byName || left.id.localeCompare(right.id);
+  });
+}
+
+/** Resolve the New Session preset for a durable-Projects Inbox split key using the exact same
+ * visibility, pin/name/ID ordering, and legacy location fallback as {@link deriveInboxSplits} +
+ * {@link inboxSplitByKey}, without materializing or sorting session lists. */
+export function resolveDurableInboxNewSessionPreset(
+  projects: Iterable<ProjectView>,
+  requestedKey: InboxSplitKey | null | undefined,
+  pinnedProjects: ReadonlySet<string> = new Set(),
+): InboxNewSessionPreset | undefined {
+  if (requestedKey == null) return undefined;
+  if (requestedKey === INBOX_NO_PROJECT_SPLIT_KEY) return { projectId: null };
+  const visibleProjects = sortVisibleDurableProjects(projects, pinnedProjects);
+  const match =
+    visibleProjects.find((project) => durableInboxProjectKey(project.id) === requestedKey) ??
+    visibleProjects.find((project) =>
+      project.locations.some((location) => workspaceLocationKey(location.runnerId, location.workspaceId) === requestedKey));
+  if (!match) return undefined;
+  const location = preferredProjectLocation(match);
+  return {
+    projectId: match.id,
+    ...(location ? {
+      runnerId: location.runnerId,
+      workspaceId: location.workspaceId,
+      projectLocationId: location.id,
+    } : {}),
+  };
+}
+
 /** All first, pinned-project-aware Project groups next, and No Project last. Archived rows stay out.
  * Against a legacy control plane, retain the former exact runner/workspace grouping unchanged. */
 export function deriveInboxSplits(
@@ -499,13 +539,7 @@ export function deriveInboxSplits(
     return [all, ...groups];
   }
 
-  const visibleProjects = [...projects].filter((project) => !project.hidden).sort((left, right) => {
-    const leftPinned = durableProjectPinned(left, pinnedProjects);
-    const rightPinned = durableProjectPinned(right, pinnedProjects);
-    if (leftPinned !== rightPinned) return leftPinned ? -1 : 1;
-    const byName = left.name.localeCompare(right.name);
-    return byName || left.id.localeCompare(right.id);
-  });
+  const visibleProjects = sortVisibleDurableProjects(projects, pinnedProjects);
   const projectSplits = visibleProjects.map((project) => inboxSplit(
     durableInboxProjectKey(project.id),
     "project",

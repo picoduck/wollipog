@@ -21,6 +21,19 @@ export function workspaceLocationKey(runnerId: string, workspaceId: string): str
   return JSON.stringify([runnerId, workspaceId]);
 }
 
+/** Parse a {@link workspaceLocationKey} once so lookups can compare runner/workspace IDs directly. */
+export function parseLegacyWorkspaceLocationKey(key: string): { runnerId: string; workspaceId: string } | null {
+  try {
+    const parsed: unknown = JSON.parse(key);
+    if (Array.isArray(parsed) && parsed.length === 2 && typeof parsed[0] === "string" && typeof parsed[1] === "string") {
+      return { runnerId: parsed[0], workspaceId: parsed[1] };
+    }
+  } catch {
+    // Non-JSON split keys (e.g. durable "project:..." or sentinel keys) are not legacy location pairs.
+  }
+  return null;
+}
+
 /** Group non-archived sessions by workspace. Pinned groups sort first (alphabetical within),
  * then the rest alphabetically; Chats always sorts last (it can't be pinned). Sessions within
  * a group sort pinned-first, then most-recently-updated. */

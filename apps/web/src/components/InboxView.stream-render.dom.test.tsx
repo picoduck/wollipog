@@ -530,6 +530,168 @@ test("cold expanded route preserves remembered New Session preset for legacy wor
     workspaceId: "ws-beta",
     projectLocationId: "loc-beta",
   });
+
+  // 3. Two durable projects sharing one legacy location follow Inbox pin/name/ID order even after
+  // an in-place rename changes sort order without changing Map insertion order.
+  saveInstanceStorageValue(INBOX_SELECTION_STORAGE_KEY, JSON.stringify({
+    selectedSessionId: "s-beta",
+    splitKey: legacyKey,
+    selectedBySplit: [],
+  }), "inbox-cold-shared-location-order");
+  const projectAlpha: ProjectView = {
+    id: "proj-alpha",
+    name: "Alpha",
+    hidden: false,
+    activeSessionCount: 1,
+    unarchivedSessionCount: 1,
+    totalSessionCount: 1,
+    createdAt: 1_000,
+    updatedAt: 2_000,
+    locations: [{
+      id: "loc-alpha-shared",
+      projectId: "proj-alpha",
+      runnerId: "runner-2",
+      workspaceId: "ws-beta",
+      name: "Beta",
+      path: "/repos/beta",
+      source: "reported",
+      isDefault: true,
+      availability: "available",
+      createdAt: 1_000,
+      updatedAt: 2_000,
+    }],
+  };
+  const projectZeta: ProjectView = {
+    id: "proj-zeta",
+    name: "Zeta",
+    hidden: false,
+    activeSessionCount: 1,
+    unarchivedSessionCount: 1,
+    totalSessionCount: 1,
+    createdAt: 1_000,
+    updatedAt: 2_000,
+    locations: [{
+      id: "loc-zeta-shared",
+      projectId: "proj-zeta",
+      runnerId: "runner-2",
+      workspaceId: "ws-beta",
+      name: "Beta",
+      path: "/repos/beta",
+      source: "reported",
+      isDefault: true,
+      availability: "available",
+      createdAt: 1_000,
+      updatedAt: 2_000,
+    }],
+  };
+  let sharedPreset: NewSessionPreset | undefined;
+  const sharedView = await mountInbox("inbox-cold-shared-location-order", [
+    makeSession("s-other", 4_000, { projectId: null }),
+    makeSession("s-alpha", 3_000, { projectId: "proj-alpha" }),
+    makeSession("s-zeta", 2_000, { projectId: "proj-zeta" }),
+  ], {
+    initialExpandedId: "s-other",
+    snapshotOverrides: { capabilities: { projects: true }, projects: [projectAlpha, projectZeta] },
+    onShortcutNewSessionPresetChange: (preset) => { sharedPreset = preset; },
+  });
+  assert.equal(sharedPreset?.projectId, "proj-alpha", "initially Alpha sorts ahead of Zeta");
+
+  // Rename proj-zeta to "AAA" in place (Map insertion order stays [proj-alpha, proj-zeta]).
+  await act(async () => {
+    sharedView.socket.push({
+      type: "project_upsert",
+      project: { ...projectZeta, name: "AAA", updatedAt: 3_000 },
+    });
+  });
+  assert.equal(sharedPreset?.projectId, "proj-zeta", "expanded preset follows renamed Inbox sort order");
+  const expandedPresetAfterRename = sharedPreset;
+
+  // Collapsing must resolve the exact same project preset in visible Inbox mode.
+  await sharedView.render(null);
+  assert.deepEqual(sharedPreset, expandedPresetAfterRename, "visible Inbox and expanded preset agree on shared location");
+});
+
+test("expanded legacy preset lookup avoids scanning or serializing a 2,000-session catalog on background updates (#5192)", async () => {
+  const tailKey = workspaceLocationKey("runner-2", "ws-tail");
+  saveInstanceStorageValue(INBOX_SELECTION_STORAGE_KEY, JSON.stringify({
+    selectedSessionId: "s-1999",
+    splitKey: tailKey,
+    selectedBySplit: [],
+  }), "inbox-legacy-2000-perf");
+  const sessions = Array.from({ length: 2_000 }, (_, index) =>
+    index === 1_999
+      ? makeSession("s-1999", 10_000 - index, { runnerId: "runner-2", workspaceId: "ws-tail", workspaceName: "Tail" })
+      : makeSession(`s-${index}`, 10_000 - index, { runnerId: "runner-1", workspaceId: `ws-${index % 10}`, workspaceName: `Workspace ${index % 10}` }),
+  );
+  let latestPreset: NewSessionPreset | undefined;
+  const view = await mountInbox("inbox-legacy-2000-perf", sessions, {
+    initialExpandedId: "s-0",
+    snapshotOverrides: { capabilities: { projects: false } },
+    onShortcutNewSessionPresetChange: (preset) => { latestPreset = preset; },
+  });
+  assert.deepEqual(latestPreset, { runnerId: "runner-2", workspaceId: "ws-tail", projectName: "Tail" });
+
+  let inboxViewRenders = 0;
+  let workspaceKeySerializations = 0;
+  let largeMapScans = 0;
+  const stopProbe = observeRenderProbe(INBOX_VIEW_PROBE, () => { inboxViewRenders += 1; });
+  const originalStringify = JSON.stringify;
+  const originalMapValues = Map.prototype.values;
+  JSON.stringify = ((value: unknown, ...rest: unknown[]) => {
+    if (Array.isArray(value) && value.length === 2 && typeof value[0] === "string" && typeof value[1] === "string") {
+      workspaceKeySerializations += 1;
+    }
+    return (originalStringify as (...args: unknown[]) => string)(value, ...rest);
+  }) as typeof JSON.stringify;
+  Map.prototype.values = function patchedValues<K, V>(this: Map<K, V>) {
+    if (this.size >= 2_000) largeMapScans += 1;
+    return originalMapValues.call(this);
+  };
+  try {
+    // 25 streaming-only upserts + 5 unrelated structural upserts + session_event.
+    for (let i = 1; i <= 25; i += 1) {
+      const target = sessions[i]!;
+      await act(async () => {
+        view.socket.push({
+          type: "session_upsert",
+          session: { ...target, messageCount: target.messageCount + i, preview: `Delta ${i}`, updatedAt: 20_000 + i, lastEventAt: 20_000 + i },
+        });
+      });
+    }
+    for (let i = 30; i < 35; i += 1) {
+      const target = sessions[i]!;
+      await act(async () => {
+        view.socket.push({
+          type: "session_upsert",
+          session: { ...target, status: "idle", title: `Finished ${i}` },
+        });
+      });
+    }
+    await act(async () => {
+      view.socket.push({
+        type: "session_event",
+        event: { id: 1, sessionId: "s-1", seq: 1, ts: 25_000, payload: { kind: "agent_message", text: "delta" } },
+      });
+    });
+
+    assert.equal(workspaceKeySerializations, 0, "background publications must not serialize workspace location keys");
+    assert.equal(largeMapScans, 0, "background publications must not scan the 2,000-session catalog for legacy preset lookup");
+    assert.equal(inboxViewRenders, 0, "InboxView must not re-render on background traffic while expanded");
+    assert.deepEqual(latestPreset, { runnerId: "runner-2", workspaceId: "ws-tail", projectName: "Tail" });
+  } finally {
+    JSON.stringify = originalStringify;
+    Map.prototype.values = originalMapValues;
+    stopProbe();
+  }
+
+  // Archiving the last session in the remembered legacy workspace clears the preset.
+  await act(async () => {
+    view.socket.push({
+      type: "session_upsert",
+      session: { ...sessions[1_999]!, archived: true },
+    });
+  });
+  assert.equal(latestPreset, undefined, "archiving the last session in the remembered legacy workspace clears the preset");
 });
 
 test("evicting an older seen marker clears its row unread dot without a structural session upsert (#5192)", async () => {

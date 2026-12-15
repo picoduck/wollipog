@@ -7,16 +7,15 @@ import { archiveAndStopMessage, archiveResultMessage, archiveResultTone, session
 import { sessionArchiveActionRefusal, sessionCommandRefusal } from "../session-command-permissions.js";
 import {
   INBOX_COLLAPSED_THREADS_KEY,
-  INBOX_NO_PROJECT_SPLIT_KEY,
   INBOX_REORDER_SETTLE_MS,
   INBOX_SPLIT_RATIO_DEFAULT,
   approvalOptionForIntent,
   buildInboxSplits,
-  durableInboxProjectKey,
   inboxPinnedAncestorIds,
   inboxProjectName,
   migrateInboxProjectPins,
   newSessionPresetForInboxSplit,
+  resolveDurableInboxNewSessionPreset,
   inboxSelectionAfterMove,
   inboxSelectionAfterArchive,
   inboxSplitByKey,
@@ -98,7 +97,7 @@ import { SessionsListNotices } from "./SessionsListNotices.js";
 import { SessionGroupTabs } from "./SessionGroupTabs.js";
 import { SessionsAppBar } from "./SessionsAppBar.js";
 import { sessionGroupFullName, sessionGroupLabels, sessionGroupRunnerId } from "../session-groups.js";
-import { LEGACY_CHATS_SPLIT_KEY, workspaceLocationKey } from "../projects.js";
+import { LEGACY_CHATS_SPLIT_KEY, parseLegacyWorkspaceLocationKey } from "../projects.js";
 import { runnerDisplay } from "../runners.js";
 import { normalizeSessionsQuery, searchInboxSplits, sessionMatchesQuery } from "../sessions-search.js";
 import { SessionsNoMatches, SessionsSearchField } from "./SessionsSearch.js";
@@ -645,48 +644,106 @@ export function InboxView({
   const activeSplit = expanded ? null : inboxSplitByKey(splits, inbox.splitKey);
   const snoozedActiveSplit = expanded ? null : inboxSplitByKey(reminderSplits.snoozed, inbox.splitKey);
   const snoozedCount = snoozedActiveSplit?.count ?? 0;
-  const expandedNewSessionPreset = useStoreSelector((state): NewSessionPreset | undefined => {
-    if (!expanded) return undefined;
-    const splitKey = state.inbox.splitKey;
-    if (splitKey === null) return undefined;
-    if (state.projectsSupported) {
-      if (splitKey === INBOX_NO_PROJECT_SPLIT_KEY) return { projectId: null };
-      for (const project of state.projects.values()) {
-        if (project.hidden) continue;
-        const matches = durableInboxProjectKey(project.id) === splitKey ||
-          project.locations.some((location) => workspaceLocationKey(location.runnerId, location.workspaceId) === splitKey);
-        if (!matches) continue;
-        const available = project.locations.filter((location) => location.availability === "available");
-        const primary = available.find((location) => location.isDefault) ?? (available.length === 1 ? available[0]! : null);
-        return {
-          projectId: project.id,
-          ...(primary ? {
-            runnerId: primary.runnerId,
-            workspaceId: primary.workspaceId,
-            projectLocationId: primary.id,
-          } : {}),
-        };
-      }
+  const expandedProjects = useStoreSelector((state) => (expanded && state.projectsSupported ? state.projects : EMPTY_PROJECTS));
+  const expandedSplitKey = useStoreSelector((state) => (expanded ? state.inbox.splitKey : null));
+  const expandedDurableNewSessionPreset = useMemo<NewSessionPreset | undefined>(() => (
+    expanded && projectsSupported
+      ? resolveDurableInboxNewSessionPreset(expandedProjects.values(), expandedSplitKey, pinnedProjects)
+      : undefined
+  ), [expanded, expandedProjects, expandedSplitKey, pinnedProjects, projectsSupported]);
+  const legacyExpandedPresetCacheRef = useRef<{
+    splitKey: string | null;
+    parsedTarget: { runnerId: string; workspaceId: string } | null;
+    sessions: ReadonlyMap<string, SessionView> | null;
+    matchedSessionId: string | null;
+    preset: NewSessionPreset | undefined;
+  }>({
+    splitKey: null,
+    parsedTarget: null,
+    sessions: null,
+    matchedSessionId: null,
+    preset: undefined,
+  });
+  const expandedLegacyNewSessionPreset = useStoreSelector((state): NewSessionPreset | undefined => {
+    const cache = legacyExpandedPresetCacheRef.current;
+    if (!expanded || state.projectsSupported) {
+      cache.sessions = null;
+      cache.matchedSessionId = null;
+      cache.preset = undefined;
       return undefined;
     }
-    // Legacy control plane without durable Projects: resolve the remembered workspace or Chats
-    // group directly without rebuilding or sorting every split on background upserts.
+    const splitKey = state.inbox.splitKey;
+    if (splitKey === null) {
+      cache.splitKey = null;
+      cache.parsedTarget = null;
+      cache.sessions = state.sessions;
+      cache.matchedSessionId = null;
+      cache.preset = undefined;
+      return undefined;
+    }
+    if (cache.splitKey !== splitKey) {
+      cache.splitKey = splitKey;
+      cache.parsedTarget = splitKey === LEGACY_CHATS_SPLIT_KEY ? null : parseLegacyWorkspaceLocationKey(splitKey);
+      cache.sessions = null;
+      cache.matchedSessionId = null;
+      cache.preset = undefined;
+    }
+    if (splitKey !== LEGACY_CHATS_SPLIT_KEY && cache.parsedTarget === null) {
+      cache.sessions = state.sessions;
+      cache.matchedSessionId = null;
+      cache.preset = undefined;
+      return undefined;
+    }
+    // O(1) fast path: streaming-only upserts and non-session publications never change legacy split membership.
+    if (cache.sessions !== null && sessionsEqualIgnoringStreaming(cache.sessions, state.sessions)) {
+      cache.sessions = state.sessions;
+      return cache.preset;
+    }
+    // O(1) fast path on unrelated structural upserts: if the previously matched session still belongs
+    // to this legacy split, reuse its preset without scanning the catalog.
+    if (cache.matchedSessionId !== null) {
+      const matched = state.sessions.get(cache.matchedSessionId);
+      if (matched && !matched.archived) {
+        if (splitKey === LEGACY_CHATS_SPLIT_KEY && matched.workspaceId == null) {
+          cache.sessions = state.sessions;
+          return cache.preset;
+        }
+        if (cache.parsedTarget && matched.runnerId === cache.parsedTarget.runnerId && matched.workspaceId === cache.parsedTarget.workspaceId) {
+          const nextName = matched.workspaceName ?? matched.workspaceId;
+          cache.sessions = state.sessions;
+          if (cache.preset?.projectName === nextName) return cache.preset;
+          cache.preset = { runnerId: matched.runnerId, workspaceId: matched.workspaceId, projectName: nextName };
+          return cache.preset;
+        }
+      }
+    }
+    // Structural miss (initial snapshot, split change, or matched session left): scan with plain string comparison.
+    cache.sessions = state.sessions;
+    cache.matchedSessionId = null;
+    cache.preset = undefined;
     for (const session of state.sessions.values()) {
       if (session.archived) continue;
-      if (session.workspaceId == null) {
-        if (splitKey === LEGACY_CHATS_SPLIT_KEY) return { projectId: null };
+      if (splitKey === LEGACY_CHATS_SPLIT_KEY) {
+        if (session.workspaceId == null) {
+          cache.matchedSessionId = session.id;
+          cache.preset = { projectId: null };
+          return cache.preset;
+        }
         continue;
       }
-      if (workspaceLocationKey(session.runnerId, session.workspaceId) === splitKey) {
-        return {
+      if (session.runnerId === cache.parsedTarget!.runnerId && session.workspaceId === cache.parsedTarget!.workspaceId) {
+        cache.matchedSessionId = session.id;
+        cache.preset = {
           runnerId: session.runnerId,
           workspaceId: session.workspaceId,
           projectName: session.workspaceName ?? session.workspaceId,
         };
+        return cache.preset;
       }
     }
     return undefined;
   }, sameNewSessionPreset);
+  const expandedNewSessionPreset = projectsSupported ? expandedDurableNewSessionPreset : expandedLegacyNewSessionPreset;
   const activeNewSessionPreset = useMemo<NewSessionPreset | undefined>(() => (
     expanded ? expandedNewSessionPreset : newSessionPresetForInboxSplit(activeSplit)
   ), [activeSplit, expanded, expandedNewSessionPreset]);
