@@ -13,7 +13,7 @@ import { BehaviorPanel } from "./SettingsView.js";
 import { SettingsGroup } from "./ui/SettingsRows.js";
 
 /**
- * Settings › Behavior (#3023): six groups in a fixed order, each naming where it is kept; the rows
+ * Settings › Behavior (#3023): seven groups in a fixed order, each naming where it is kept; the rows
  * whose sentences follow their value; Keyboard Shortcuts folded into Input and withheld where no
  * hardware keyboard is likely; and the redirect from `/settings/keyboard` landing on it.
  *
@@ -58,6 +58,7 @@ const globals: Record<string, unknown> = {
   IS_REACT_ACT_ENVIRONMENT: true,
 };
 const priorArtifactUploadSettings = api.artifactUploadSettings;
+const priorAgentQuestionSettings = api.agentQuestionSettings;
 
 before(() => {
   for (const [name, value] of Object.entries(globals)) {
@@ -66,6 +67,8 @@ before(() => {
   }
   // Evidence reads the account's preference; its own suite covers that row.
   api.artifactUploadSettings = async () => ({ preference: "manual" });
+  // So does Questions (#5197), covered by its own suite.
+  api.agentQuestionSettings = async () => ({ preference: "structured" });
 });
 
 after(() => {
@@ -73,6 +76,7 @@ after(() => {
     Object.defineProperty(globalThis, name, { configurable: true, writable: true, value });
   }
   api.artifactUploadSettings = priorArtifactUploadSettings;
+  api.agentQuestionSettings = priorAgentQuestionSettings;
 });
 
 async function renderPanel(options: { on?: Device; focus?: SettingsFocus; opened?: Array<HTMLElement | null> } = {}) {
@@ -114,7 +118,7 @@ const groupHeads = (container: HTMLElement) => [...container.querySelectorAll(".
   head.querySelector(".settings-group-scope")?.textContent,
 ]);
 
-test("Behavior is six groups in order, each naming once where it is kept", async () => {
+test("Behavior is seven groups in order, each naming once where it is kept", async () => {
   const view = await renderPanel();
   try {
     assert.deepEqual(groupHeads(view.container), [
@@ -124,6 +128,7 @@ test("Behavior is six groups in order, each naming once where it is kept", async
       ["Agent Defaults", "Your Account"],
       ["Session Titles", "This Organization"],
       ["Evidence", "Your Account"],
+      ["Questions", "Your Account"],
     ]);
     // The slots hold what the shell supplies: Agent Defaults and Session Titles each a whole group.
     const groups = [...view.container.querySelectorAll(".settings-group")];

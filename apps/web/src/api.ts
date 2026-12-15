@@ -351,6 +351,14 @@ export function createApiClient(transport: ApiTransport) {
       body: JSON.stringify(input),
     }),
 
+  agentQuestionSettings: () => req<import("@wollipog/protocol").AgentQuestionSettingsView>("/api/agent-question-settings"),
+
+  updateAgentQuestionSettings: (input: import("@wollipog/protocol").AgentQuestionSettingsView) =>
+    req<import("@wollipog/protocol").AgentQuestionSettingsView>("/api/agent-question-settings", {
+      method: "PUT",
+      body: JSON.stringify(input),
+    }),
+
   sessionNamingSettings: () => req<SessionNamingSettingsView>("/api/session-naming"),
 
   /** The authenticated identity probe; `appVersion` is the control plane's release. */

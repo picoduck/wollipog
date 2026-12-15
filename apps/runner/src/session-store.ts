@@ -284,6 +284,9 @@ export interface SessionMeta {
   titleSource?: SessionTitleSource;
   providerUpdatedAt?: string;
   artifactUploads?: import("@wollipog/protocol").ArtifactUploadPreference;
+  /** v428 (#5197): the effective Agent Questions preference the control plane last sent. Read when
+   * the provider launches or resumes; absent when no supporting control plane has sent one. */
+  agentQuestions?: import("@wollipog/protocol").AgentQuestionPreference;
   projectMemory?: import("@wollipog/protocol").SessionProjectMemory;
   config: SessionConfig;
   /** Durable one-shot fence; never evicted, so old runner commands cannot replay mutations. */

@@ -7576,6 +7576,44 @@ test("artifact preference refresh reaches the next provider launch and resume wi
   } finally { h.manager.shutdownAll(); h.cleanup(); }
 });
 
+test("an Agent Questions change reaches the next launch or resume and leaves the running provider's block alone (#5197)", async () => {
+  const h = harness({ agentQuestions: "structured" });
+  const relaunch = async (count: number) => {
+    h.manager.stop("resume-session");
+    await tick();
+    h.manager.prompt("resume-session", `task ${count}`);
+    for (let i = 0; i < 100 && h.launches.length < count; i++) await shortDelay();
+    assert.equal(h.launches.length, count);
+    return h.launches[count - 1]!.options.artifactGuidance ?? "";
+  };
+  try {
+    h.manager.prompt("resume-session", "task 1");
+    for (let i = 0; i < 100 && !h.prompts.length; i++) await shortDelay();
+    assert.deepEqual(h.prompts, ["task 1"], "the user's task is unchanged");
+    const first = h.launches[0]!.options.artifactGuidance!;
+    assert.match(first, /\[Wollipog Question Guidance\] Agent Questions: Structured Questions\. .*request_user_input/);
+    assert.match(first, /^\[Wollipog Artifact Guidance\]/, "artifact guidance is kept first");
+    h.manager.setAgentQuestions("resume-session", "text");
+    assert.equal(h.launches[0]!.options.artifactGuidance, first, "the running provider keeps the block it started with");
+    assert.equal(h.store.readMeta("resume-session")!.agentQuestions, "text");
+    assert.match(await relaunch(2), /Agent Questions: Text Questions\. .*ask in chat as ordinary text/);
+    h.manager.setAgentQuestions("resume-session", "none");
+    assert.doesNotMatch(await relaunch(3), /Question Guidance/);
+    h.manager.setAgentQuestions("resume-session", "bogus" as never);
+    assert.equal(h.store.readMeta("resume-session")!.agentQuestions, "none", "an unknown value is ignored");
+  } finally { h.manager.shutdownAll(); h.cleanup(); }
+});
+
+test("a session no supporting control plane has sent a preference gets no question block (#5197)", async () => {
+  const h = harness();
+  try {
+    h.manager.prompt("resume-session", "task");
+    for (let i = 0; i < 100 && !h.prompts.length; i++) await shortDelay();
+    assert.equal(h.store.readMeta("resume-session")!.agentQuestions, undefined);
+    assert.doesNotMatch(h.launches[0]!.options.artifactGuidance ?? "", /Question Guidance/);
+  } finally { h.manager.shutdownAll(); h.cleanup(); }
+});
+
 test("Claude Code and Codex launches carry zsh guidance only when their command shell is zsh (#3272)", { skip: process.platform === "win32" }, async (t) => {
   const shells = mkdtempSync(join(tmpdir(), "wollipog-shells-"));
   t.after(() => rmSync(shells, { recursive: true, force: true }));

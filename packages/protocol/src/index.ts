@@ -104,6 +104,17 @@ export const UNIVERSAL_QUESTION_TEXT_MIN_PROTOCOL = 202;
 export type ArtifactUploadPreference = "manual" | "wollipog_automatic" | "external_hosting";
 export interface ArtifactUploadSettingsView { preference: ArtifactUploadPreference }
 
+/** Agent Questions (#5197): how Wollipog tells a session's agent to ask the user a question.
+ * `structured` (the default) names the harness's structured question tool, `text` directs questions
+ * to chat, and `none` adds no question guidance. */
+export type AgentQuestionPreference = "structured" | "text" | "none";
+export const AGENT_QUESTION_PREFERENCES: readonly AgentQuestionPreference[] = ["structured", "text", "none"];
+export const DEFAULT_AGENT_QUESTION_PREFERENCE: AgentQuestionPreference = "structured";
+export function isAgentQuestionPreference(value: unknown): value is AgentQuestionPreference {
+  return typeof value === "string" && (AGENT_QUESTION_PREFERENCES as readonly string[]).includes(value);
+}
+export interface AgentQuestionSettingsView { preference: AgentQuestionPreference }
+
 export const PROJECT_MEMORY_MIN_PROTOCOL = 195;
 /** Only Claude versions whose directory override we have verified are advertised as supported.
  * Codex native memory combines projects in a database and cannot be shared project by project. */
@@ -616,6 +627,10 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
    * attach_session_artifact tool against the connected control plane, not against a runner. */
   sessionArtifactFileAttach: 169,
   artifactSessionGuidance: 201,
+  /** v428 carries the Agent Questions preference and adds its guidance block (#5197). Checked both
+   * ways: the control plane sends it only to such a runner, and the runner adds the block only
+   * when such a control plane sent it, so either older peer keeps today's prompts. */
+  agentQuestionGuidance: 428,
   sessionVideoArtifactAttach: 186,
   worktreeSetup: 141,
   worktreeTeardownPorts: 145,
@@ -10828,6 +10843,7 @@ export interface SessionLaunchSpec {
   /** Server-owned v417 launch marker for a native Google Antigravity Full Control worker. */
   antigravityFullControlChild?: true;
   artifactUploads?: ArtifactUploadPreference;
+  agentQuestions?: AgentQuestionPreference;
   projectMemory?: SessionProjectMemory;
   /** Protocol v334 (#4353): why the control plane chose `providerAccountId`. Never names an account. */
   providerAccountSelection?: import("./provider-account-selection.js").ProviderAccountSelectionRecord;
@@ -10901,6 +10917,7 @@ export interface PromptSessionMessage {
    * receipt as eligible for safe queue promotion; public prompt APIs never accept this field. */
   issueClosureResume?: true;
   artifactUploads?: ArtifactUploadPreference;
+  agentQuestions?: AgentQuestionPreference;
   projectMemory?: SessionProjectMemory;
   type: "prompt_session";
   sessionId: string;
@@ -11038,6 +11055,7 @@ export type DurableSessionCommand =
 export interface DurableSessionCommandMessage {
   /** Current policy outside the immutable command digest; refreshed on transport retry. */
   artifactUploads?: ArtifactUploadPreference;
+  agentQuestions?: AgentQuestionPreference;
   projectMemory?: SessionProjectMemory;
   type: "durable_session_command";
   requestId: string;
@@ -12954,6 +12972,7 @@ export type ControlPlaneToRunner =
   | CampaignForgeObserveMessage
   | AgentControlCredentialRegisteredMessage
   | { type: "set_session_artifact_uploads"; sessionId: string; preference: ArtifactUploadPreference }
+  | { type: "set_session_agent_questions"; sessionId: string; preference: AgentQuestionPreference }
   | { type: "set_session_project_memory"; sessionId: string; projectMemory: SessionProjectMemory }
   | StartSessionMessage
   | PromptSessionMessage

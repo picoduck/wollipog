@@ -1,5 +1,5 @@
 import { CAMPAIGN_SCOPE_OWNER_REVIEW_REASONS, issueClosureDeliveryGap, knownProviderCommandHomeWriteSeparation } from "@wollipog/protocol";
-import { validCampaignLaunchDisclosure, ownerResourceLabel, campaignPublicationTitle } from "@wollipog/protocol";
+import { validCampaignLaunchDisclosure, ownerResourceLabel, campaignPublicationTitle, DEFAULT_AGENT_QUESTION_PREFERENCE, isAgentQuestionPreference } from "@wollipog/protocol";
 import { assistantDecisionCategory, ciRerunSubject, isRequesterForgeDecisionCategory,
   releaseDecisionSubject, type AssistantDecisionHistoryPage, type AssistantDecisionOutcome } from "@wollipog/protocol";
 import { withoutProviderAccountNames } from "./agent-account-view.js";
@@ -3153,6 +3153,13 @@ CREATE TABLE IF NOT EXISTS orchestrator_settings (
 CREATE TABLE IF NOT EXISTS artifact_upload_settings (
   user_id TEXT PRIMARY KEY,
   preference TEXT NOT NULL CHECK (preference IN ('manual','wollipog_automatic','external_hosting')),
+  FOREIGN KEY (user_id) REFERENCES identity_users(user_id) ON DELETE CASCADE
+);
+
+-- Agent Questions (#5197). No row means the default, Structured Questions.
+CREATE TABLE IF NOT EXISTS agent_question_settings (
+  user_id TEXT PRIMARY KEY,
+  preference TEXT NOT NULL CHECK (preference IN ('structured','text','none')),
   FOREIGN KEY (user_id) REFERENCES identity_users(user_id) ON DELETE CASCADE
 );
 
@@ -13137,6 +13144,29 @@ export class ControlPlaneDb {
     if (!["manual", "wollipog_automatic", "external_hosting"].includes(preference)) throw new Error("invalid artifact upload preference");
     this.stmt(`INSERT INTO artifact_upload_settings (user_id, preference) VALUES (?, ?)
       ON CONFLICT(user_id) DO UPDATE SET preference=excluded.preference`).run(userId, preference);
+  }
+
+  /** A user's Agent Questions preference (#5197): Structured Questions until they choose. */
+  agentQuestionPreference(userId: string | undefined): import("@wollipog/protocol").AgentQuestionPreference {
+    if (!userId) return DEFAULT_AGENT_QUESTION_PREFERENCE;
+    const row = this.stmt("SELECT preference FROM agent_question_settings WHERE user_id=?").get(userId) as
+      { preference: string } | undefined;
+    return isAgentQuestionPreference(row?.preference) ? row.preference : DEFAULT_AGENT_QUESTION_PREFERENCE;
+  }
+
+  setAgentQuestionPreference(userId: string, preference: import("@wollipog/protocol").AgentQuestionPreference): void {
+    if (!isAgentQuestionPreference(preference)) throw new Error("invalid agent question preference");
+    this.stmt(`INSERT INTO agent_question_settings (user_id, preference) VALUES (?, ?)
+      ON CONFLICT(user_id) DO UPDATE SET preference=excluded.preference`).run(userId, preference);
+  }
+
+  /** The Agent Questions preference a session's runner receives (#5197). The user who governs a
+   * session's Artifact Uploads governs this too. Review sessions, Orchestrators and every session
+   * under one (each campaign session, its root included) keep their existing question and decision
+   * rules, so they receive `none`. An ancestry that cannot be read is treated the same way. */
+  sessionAgentQuestionPreference(sessionId: string): import("@wollipog/protocol").AgentQuestionPreference {
+    if (this.reviewSessions.isReviewSession(sessionId) || this.campaignAncestryRoot(sessionId) !== "none") return "none";
+    return this.agentQuestionPreference(this.artifactUploadPreferenceUser(sessionId));
   }
 
   getOrchestratorDefaults(userId: string): OrchestratorDefaultsRecord | null {

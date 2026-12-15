@@ -677,8 +677,38 @@ export class Hub {
     }
   }
 
+  /** Agent Questions (#5197) rides the same commands as Artifact Uploads, as each session's effective
+   * preference, and only to a runner that adds its block. The runner reads it at launch or resume. */
+  private withAgentQuestions(runnerId: string, msg: ControlPlaneToRunner): ControlPlaneToRunner {
+    const command = msg.type === "durable_session_command" ? msg.command : msg;
+    const sessionId = command.type === "start_session" ? command.spec.sessionId
+      : "sessionId" in command ? command.sessionId : undefined;
+    if (!sessionId || !["start_session", "prompt_session", "answer_recovered_question"].includes(command.type)) return msg;
+    if (!runnerSupportsProtocol(this.runnerProtocolVersion(runnerId), "agentQuestionGuidance")) return msg;
+    const session = this.db.getSession(sessionId);
+    if (!session || session.runnerId !== runnerId) return msg;
+    const agentQuestions = this.db.sessionAgentQuestionPreference(sessionId);
+    if (msg.type === "durable_session_command") return { ...msg, agentQuestions };
+    if (msg.type === "start_session") return { ...msg, spec: { ...msg.spec, agentQuestions } };
+    if (msg.type === "prompt_session") return { ...msg, agentQuestions };
+    return msg;
+  }
+
+  private syncSessionAgentQuestions(session: Pick<SessionView, "id" | "runnerId">, userId?: string): void {
+    if (userId && this.db.artifactUploadPreferenceUser(session.id) !== userId) return;
+    if (!runnerSupportsProtocol(this.runnerProtocolVersion(session.runnerId), "agentQuestionGuidance")) return;
+    this.sendToRunner(session.runnerId, { type: "set_session_agent_questions", sessionId: session.id,
+      preference: this.db.sessionAgentQuestionPreference(session.id) });
+  }
+
+  /** After a user saves Agent Questions: their sessions keep their running block and take the new
+   * preference at their next launch or resume. */
+  syncAgentQuestions(userId: string): void {
+    for (const session of this.db.listSessions({ includeArchived: true })) this.syncSessionAgentQuestions(session, userId);
+  }
+
   sendToRunner(runnerId: string, msg: ControlPlaneToRunner): boolean {
-    msg = this.withArtifactUploads(runnerId, this.withProjectMemory(runnerId, msg));
+    msg = this.withAgentQuestions(runnerId, this.withArtifactUploads(runnerId, this.withProjectMemory(runnerId, msg)));
     const socket = this.runnerSockets.get(runnerId);
     if (!socket) return false;
     try {
@@ -1502,10 +1532,13 @@ export class Hub {
   syncProjectMemory(projectId?: string, runnerId?: string): void {
     // Reconnect runs this before credential handshakes can be answered: read only this runner's
     // routing fields, never a full view of every retained session (#2601). Artifact metadata
-    // shares the same pass instead of adding another inventory.
+    // shares the same pass instead of adding another inventory, and so does Agent Questions.
     const sessions = runnerId ? this.db.runnerSessionInventory(runnerId) : this.db.listSessions({ includeArchived: true });
     for (const session of sessions) {
-      if (runnerId) this.syncSessionArtifactUploads(session);
+      if (runnerId) {
+        this.syncSessionArtifactUploads(session);
+        this.syncSessionAgentQuestions(session);
+      }
       if (projectId && session.projectId !== projectId) continue;
       this.syncSessionProjectMemory(session);
     }

@@ -2,6 +2,7 @@ import { RemoteAccessPanel } from "./RemoteAccessPanel.js";
 import { setHideAccountEmails, useAccountEmailPrivacy } from "../account-email-privacy.js";
 import React, { createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { ArtifactUploadSettings } from "./ArtifactUploadSettings.js";
+import { AgentQuestionSettings } from "./AgentQuestionSettings.js";
 import { Notice } from "./Notice.js";
 import { State } from "./State.js";
 import { useApi } from "../api-context.js";
@@ -675,7 +676,7 @@ export function NavigationRailPanel() {
 }
 
 /**
- * Settings › Behavior (#3023): six groups, each naming once where its settings are kept (§11.3), so
+ * Settings › Behavior (#3023): seven groups, each naming once where its settings are kept (§11.3), so
  * no row repeats "Stored on this device." Keyboard is not a section of its own: its one row is here,
  * under Input, and `/settings/keyboard` lands on it (`focus`).
  *
@@ -765,6 +766,7 @@ export function BehaviorPanel({
       {agentHarnessDefaults}
       {sessionNaming}
       <ArtifactUploadSettings />
+      <AgentQuestionSettings />
     </>
   );
 }

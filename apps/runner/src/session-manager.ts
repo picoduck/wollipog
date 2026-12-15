@@ -1,8 +1,9 @@
 import { OWNER_CONFIRMATION_NOTICE_PREFIX, type PromptSessionMessage, type WollipogPromptOrigin } from "@wollipog/protocol";
-import { AUTOMATIC_TURN_RESTART_CANCELLED_REASON } from "@wollipog/protocol";
+import { AUTOMATIC_TURN_RESTART_CANCELLED_REASON, isAgentQuestionPreference } from "@wollipog/protocol";
 import { ANTIGRAVITY_AGENT_ID, ANTIGRAVITY_AUTO_MODE, managedWorktreeUnsupportedReason, type AcpMcpStdioServer } from "@wollipog/protocol";
 import { isProviderCapacityFailure, PROVIDER_RETRY_CONTINUATION } from "./provider-turn-retry.js";
 import { artifactGuidance } from "./artifact-guidance.js";
+import { questionGuidance } from "./question-guidance.js";
 import { providerCommandHomeWriteSeparationDiagnostic } from "./provider-command-home-write-separation.js";
 import { shellGuidance } from "./shell-guidance.js";
 import { restartResumeId } from "./restart-resume.js";
@@ -2752,6 +2753,7 @@ export class SessionManager {
         acpSessionContext: undefined,
         projectMemory: undefined,
         artifactUploads: undefined,
+        agentQuestions: undefined,
         // Keep the admitted generation so normal usage checkpoints settle the review allowance.
         campaignBudgetDispatch: spec.campaignBudgetDispatch,
       },
@@ -8727,6 +8729,8 @@ export class SessionManager {
             retiringProviderRunners: this.fenceRunnersWithThisProcess(prior.retiringProviderRunners, { context, executionTarget }) } : {}),
       projectMemory: spec.projectMemory ?? prior?.projectMemory,
       artifactUploads: spec.artifactUploads ?? prior?.artifactUploads ?? "manual",
+      // No default: without a preference from a supporting control plane, no question block (#5197).
+      ...(spec.agentQuestions ?? prior?.agentQuestions ? { agentQuestions: spec.agentQuestions ?? prior!.agentQuestions } : {}),
       orchestrator: this.withAppliedIssueGrant(spec.sessionId, launchGeneration, launchOrchestratorMeta(prior?.orchestrator, spec.orchestrator)),
       ...(spec.uiEvidenceReviewer ? { uiEvidenceReviewer: { reviewId: spec.uiEvidenceReviewer.reviewId } } : {}),
       ...(spec.assistant ?? prior?.assistant ? { assistant: { threadId: (spec.assistant ?? prior!.assistant)!.threadId } } : {}),
@@ -11221,7 +11225,9 @@ export class SessionManager {
             ? { ...meta.config, permissionMode: ANTIGRAVITY_AUTO_MODE.id }
             : meta.config,
           artifactGuidance: meta.review ? "" : [
-            artifactGuidance(meta, this.controlPlaneProtocolVersion()), shellGuidance(meta), agentControlGuidance,
+            artifactGuidance(meta, this.controlPlaneProtocolVersion()),
+            questionGuidance(meta, this.controlPlaneProtocolVersion(), launchPreparation?.acpCompatibility?.profile),
+            shellGuidance(meta), agentControlGuidance,
           ].filter(Boolean).join(" "),
           ...(conversationHandoff ? { acpConversationHandoff: conversationHandoff } : {}),
           ...(resumeId && meta.driver === "acp" && meta.providerConversationCwd
@@ -14878,6 +14884,12 @@ export class SessionManager {
   setArtifactUploads(sessionId: string, preference: import("@wollipog/protocol").ArtifactUploadPreference): void {
     if (!["manual", "wollipog_automatic", "external_hosting"].includes(preference)) return;
     if (this.store.readMeta(sessionId)) this.store.patchMeta(sessionId, { artifactUploads: preference });
+  }
+
+  /** Stored for the next launch or resume (#5197); a running provider keeps the block it started with. */
+  setAgentQuestions(sessionId: string, preference: import("@wollipog/protocol").AgentQuestionPreference): void {
+    if (!isAgentQuestionPreference(preference)) return;
+    if (this.store.readMeta(sessionId)) this.store.patchMeta(sessionId, { agentQuestions: preference });
   }
 
   setProjectMemory(sessionId: string, policy: import("@wollipog/protocol").SessionProjectMemory): void {

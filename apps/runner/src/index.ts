@@ -3037,6 +3037,9 @@ function handleCommand(msg: ControlPlaneToRunner): void {
     case "set_session_artifact_uploads":
       sessions.setArtifactUploads(msg.sessionId, msg.preference);
       break;
+    case "set_session_agent_questions":
+      sessions.setAgentQuestions(msg.sessionId, msg.preference);
+      break;
     case "set_session_project_memory":
       sessions.setProjectMemory(msg.sessionId, msg.projectMemory);
       break;
@@ -3055,6 +3058,7 @@ function handleCommand(msg: ControlPlaneToRunner): void {
         break;
       }
       if (msg.artifactUploads) sessions.setArtifactUploads(msg.sessionId, msg.artifactUploads);
+      if (msg.agentQuestions) sessions.setAgentQuestions(msg.sessionId, msg.agentQuestions);
       if (msg.projectMemory) sessions.setProjectMemory(msg.sessionId, msg.projectMemory);
       sessions.promptFromControlPlane(msg);
       break;
@@ -3142,6 +3146,10 @@ function handleCommand(msg: ControlPlaneToRunner): void {
       if (msg.artifactUploads) {
         if (msg.command.type === "start_session") msg.command.spec.artifactUploads = msg.artifactUploads;
         else sessions.setArtifactUploads(msg.command.sessionId, msg.artifactUploads);
+      }
+      if (msg.agentQuestions) {
+        if (msg.command.type === "start_session") msg.command.spec.agentQuestions = msg.agentQuestions;
+        else sessions.setAgentQuestions(msg.command.sessionId, msg.agentQuestions);
       }
       if (msg.projectMemory) {
         if (msg.command.type === "start_session") msg.command.spec.projectMemory = msg.projectMemory;
