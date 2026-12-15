@@ -123,8 +123,12 @@ function splitSqlStatements(sql: string): string[] {
 
 /** Native SQLite methods require their original receiver. Only single prepared operations and
  * transaction boundaries are replayable; arbitrary multi-statement exec scripts are not.
- * When `onCommit` is provided, it is invoked once each time a real write commits on this
- * connection (autocommit or committed transaction), never on empty transactions or rollbacks. */
+ * When `onCommit` is provided as a WAL checkpoint wake hint, it is invoked once each time a real
+ * write commits on this connection (autocommit or committed transaction), and never on idle empty
+ * transactions or rollbacks. If an external writer commits concurrently inside a deferred
+ * transaction and the read-only observer cannot open to disambiguate an AUTOINCREMENT sequence
+ * advance (e.g., FD exhaustion), it fails safe by signaling once rather than risking a missed
+ * commit on a WAL that already has new external frames. */
 export function runnerRetryConnection(database: DatabaseSync, onCommit?: () => void): DatabaseSync {
   let pendingWrite = false;
   let txImmediate = false;
@@ -237,6 +241,9 @@ export function runnerRetryConnection(database: DatabaseSync, onCommit?: () => v
       if (dv !== txDataVersion) {
         seqDirty = true;
         const committed = readCommittedSequenceSum();
+        // If the observer cannot open (e.g., FD exhaustion), fail safe by returning true: an
+        // external commit already wrote WAL frames (dv !== txDataVersion), and signaling once
+        // avoids risking a silently dropped main-connection sequence-only commit.
         if (committed !== null && seqAfter <= committed) {
           txSeqBaseline = seqAfter;
           txDataVersion = dv;

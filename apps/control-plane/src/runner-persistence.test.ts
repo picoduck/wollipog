@@ -317,7 +317,7 @@ test("deferred BEGIN + INSERT OR IGNORE never reads sqlite_sequence before write
     let injected = false;
     native.prepare = ((sql: string) => {
       const stmt = origPrepare(sql);
-      if (sql.includes("FROM sqlite_sequence")) {
+      if (/\bFROM\s+(?:main\.)?sqlite_sequence\b/i.test(sql)) {
         const origGet = stmt.get.bind(stmt);
         stmt.get = ((...args: Parameters<typeof origGet>) => {
           const row = origGet(...args);

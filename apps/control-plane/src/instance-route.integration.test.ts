@@ -696,7 +696,7 @@ test(`a duplicate start with ${failureMode} leaves the live control plane's runn
         // WAL permits the first server's readers while this deterministic writer lock is held.
         lock.exec("BEGIN IMMEDIATE");
         const stillEligible = lock.prepare(
-          "SELECT 1 FROM automation_trigger_invocations WHERE invocation_id = 'contention-inv' AND spec_json IS NOT NULL",
+          "SELECT 1 FROM automation_trigger_invocations WHERE invocation_id = 'contention-inv' AND spec_json <> '{}'",
         ).get();
         if (stillEligible) break;
         lock.exec("ROLLBACK");
