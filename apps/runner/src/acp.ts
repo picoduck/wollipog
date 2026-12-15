@@ -94,9 +94,10 @@ import { antigravityAppArmorFix, antigravityAppArmorRestrictsUserNamespaces } fr
 import {
   antigravityWorktreeAgentControlCall, antigravityWorktreeAutoAllows, ANTIGRAVITY_WORKTREE_AUTO_NOTICE,
 } from "./antigravity-worktree-auto.js";
-import { AntigravityCommandCorrelation } from "./antigravity-command-correlation.js";
+import { AntigravityCommandCorrelation, type AntigravityPermissionCall } from "./antigravity-command-correlation.js";
 import { antigravityPermissionContext, antigravityToolOperation, antigravityToolRecord } from "./antigravity-tool-operation.js";
-import { commandTargetsManagedWorktree, type ManagedWorktreeProtection } from "./managed-worktree-protection.js";
+import { commandTargetsManagedWorktree, MANAGED_WORKTREE_UNINSPECTABLE_REFUSAL,
+  type ManagedWorktreeProtection } from "./managed-worktree-protection.js";
 import type { AcpSessionState } from "./drivers/driver.js";
 import {
   assertClaudeAgentAcpOrchestratorIdentity,
@@ -144,7 +145,6 @@ const DEFAULT_ACP_PROVIDER_TURN_SETTLE_MS = 8_000;
 const DEFAULT_ACP_PROVIDER_TURN_RESPONSE_SETTLE_MS = 2_000;
 const FULL_CONTROL_ANTIGRAVITY_MODE_ERROR =
   "Full Control Google Antigravity sessions require Default mode or managed Worktree Auto.";
-type AntigravityPermissionCall = ReturnType<AntigravityCommandCorrelation["permission"]>;
 
 export interface AcpListedSession {
   sessionId: string;
@@ -1647,22 +1647,32 @@ export class AcpClient {
     return result;
   }
 
-  private antigravityManagedWorktreeRefusal({ tool, refusal }: AntigravityPermissionCall): string | null {
-    if (!this.managedWorktreeProtections || !antigravityToolRecord(tool) || tool.name !== "run_command" ||
-        !antigravityToolRecord(tool.rawInput) || typeof tool.rawInput.CommandLine !== "string") return null;
+  private antigravityManagedWorktreeRefusal({ tool, refusal, priorCommand }: AntigravityPermissionCall): string | null {
+    if (!this.managedWorktreeProtections) return null;
+    const permissionCommand = antigravityToolRecord(tool) && (tool.name === "run_command" ||
+      (tool.name == null && tool.kind === "execute" && antigravityToolRecord(tool.rawInput) &&
+        Object.hasOwn(tool.rawInput, "CommandLine"))) ? tool : undefined;
+    if (!permissionCommand && !priorCommand) return null;
     const protections = this.managedWorktreeProtections();
     if (!protections.length) return null;
-    const operation = refusal ? undefined : antigravityToolOperation(tool, { conversationCwd: this.antigravityConversationCwd });
-    const cwd = operation?.kind === "command" ? operation.cwd : undefined;
-    // Unknown command placement can still hit a protected worktree. Check its possible roots
-    // for vetoes without treating any guess as evidence for Worktree Auto or campaign approval.
-    const directories = cwd && isAbsolute(cwd) ? [cwd] : protections.map(({ worktreePath }) => worktreePath);
-    for (const directory of directories) {
-      const result = commandTargetsManagedWorktree(tool.rawInput.CommandLine, directory, protections,
-        this.mcpEnvironment, { persistentShell: false });
-      if (result) return result;
+    let inspected = false;
+    for (const candidate of [permissionCommand, priorCommand]) {
+      if (!candidate || !antigravityToolRecord(candidate.rawInput) || typeof candidate.rawInput.CommandLine !== "string") continue;
+      inspected = true;
+      const operation = refusal || priorCommand ? undefined :
+        antigravityToolOperation({ ...candidate, name: "run_command" }, { conversationCwd: this.antigravityConversationCwd });
+      const reportedCwd = operation?.kind === "command" ? operation.cwd : undefined;
+      const cwd = reportedCwd && isAbsolute(reportedCwd) && !reportedCwd.includes("\0") ? reportedCwd : undefined;
+      // Unknown placement can still hit a protected worktree. These roots are used only for a
+      // veto. An unrecognized shape can also select a persistent terminal, so keep its cwd guard.
+      const directories = cwd ? [cwd] : protections.map(({ worktreePath }) => worktreePath);
+      for (const directory of directories) {
+        const result = commandTargetsManagedWorktree(candidate.rawInput.CommandLine, directory, protections,
+          this.mcpEnvironment, { persistentShell: !cwd });
+        if (result) return result;
+      }
     }
-    return null;
+    return inspected ? null : MANAGED_WORKTREE_UNINSPECTABLE_REFUSAL;
   }
 
   private attestAntigravityPermission({ tool, cwdFromUpdate, diagnostic, refusal }: AntigravityPermissionCall,

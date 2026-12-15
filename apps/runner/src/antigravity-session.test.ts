@@ -33,7 +33,8 @@ import { effectiveAcpCompatibility } from "./session-manager.js";
 import { AntigravitySetupSupervisor, antigravityCredentialContext } from "./antigravity-setup.js";
 import { AcpDriver } from "./drivers/acp-driver.js";
 import type { AcpSessionState, DriverOptions } from "./drivers/driver.js";
-import { MANAGED_WORKTREE_BRANCH_SWITCH_REFUSAL } from "./managed-worktree-protection.js";
+import { MANAGED_WORKTREE_BRANCH_SWITCH_REFUSAL, MANAGED_WORKTREE_ESCAPE_REFUSAL,
+  MANAGED_WORKTREE_UNINSPECTABLE_REFUSAL } from "./managed-worktree-protection.js";
 import { spawnAgent } from "./spawn.js";
 
 // Google's CLI is the credential-free fixture fixtures/antigravity/fake-agy.mjs, which models the
@@ -1058,35 +1059,50 @@ for (const mode of ["default", ANTIGRAVITY_FULL_PERMISSIONS_MODE.id, "auto", "wo
     await driver.initialize();
     await driver.newSession(cwd);
 
-    async function command(input: object, denied: boolean, priorUpdates?: object[], autoAllows = false) {
+    async function command(input: object, { refusal, priorUpdates, permissionTool, autoAllows = false }: {
+      refusal?: string; priorUpdates?: object[]; permissionTool?: object; autoAllows?: boolean;
+    } = {}) {
       const eventStart = seen.events.length;
       const stderrStart = seen.stderr.length;
-      const turn = driver.prompt(`Fixture permission ${JSON.stringify({ input, priorUpdates })}`);
+      const turn = driver.prompt(`Fixture permission ${JSON.stringify({ input, priorUpdates, permissionTool })}`);
       let finished = false;
       const markFinished = () => { finished = true; };
       void turn.then(markFinished, markFinished);
       const result = await waitFor(() => finished ? "finished" : seen.events.slice(eventStart)
         .find((event) => event.kind === "permission_request"));
-      const expectCard = !denied && !autoAllows && mode !== ANTIGRAVITY_FULL_PERMISSIONS_MODE.id;
+      const expectCard = !refusal && !autoAllows && mode !== ANTIGRAVITY_FULL_PERMISSIONS_MODE.id;
       if (result !== "finished") {
         assert.equal(driver.resolvePermission(result.requestId, expectCard ? "allow" : "deny"), true);
       }
       assert.equal(await turn, "end_turn");
       assert.equal(result !== "finished", expectCard, "a veto must bypass the permission card");
       assert.deepEqual(calls().filter(({ method }) => method === "permission_response").at(-1)?.outcome,
-        { outcome: "selected", optionId: denied ? "deny" : "allow" });
-      assert.equal(seen.stderr.slice(stderrStart).includes(MANAGED_WORKTREE_BRANCH_SWITCH_REFUSAL), denied);
+        { outcome: "selected", optionId: refusal ? "deny" : "allow" });
+      if (refusal) assert.ok(seen.stderr.slice(stderrStart).includes(refusal));
     }
 
-    await command({ CommandLine: "git checkout -b topic", Cwd: cwd }, true);
-    await command({ ...AGY_1_5_29_PWD, CommandLine: "git switch topic" }, true);
+    const branchRefusal = { refusal: MANAGED_WORKTREE_BRANCH_SWITCH_REFUSAL };
+    await command({ CommandLine: "git checkout -b topic", Cwd: cwd }, branchRefusal);
+    await command({ ...AGY_1_5_29_PWD, CommandLine: "git switch topic" }, branchRefusal);
     const rename = { CommandLine: "git branch -m topic", Blocking: true };
-    await command(rename, true, [{ rawInput: { ...rename, Cwd: cwd } }]);
-    await command({ CommandLine: "git switch -c topic", Cwd: other }, false);
-    await command({ CommandLine: `cd '${root}' && pwd`, Cwd: cwd }, false);
-    await command({ CommandLine: `cd '${root}' && cd '${cwd}' && git switch topic`, Cwd: cwd }, true);
-    await command({ CommandLine: "git checkout -- file.txt", Cwd: cwd }, false, undefined, worktreeAuto);
-    await command({ CommandLine: "git status", Cwd: cwd }, false, undefined, worktreeAuto);
+    await command(rename, { ...branchRefusal, priorUpdates: [{ rawInput: { ...rename, Cwd: cwd } }] });
+    await command({ CommandLine: "git switch -c topic", Cwd: other });
+    await command({ CommandLine: `cd '${root}' && pwd`, Cwd: cwd });
+    await command({ CommandLine: `cd '${root}' && cd '${cwd}' && git switch topic`, Cwd: cwd }, branchRefusal);
+    await command({ CommandLine: "git checkout -- file.txt", Cwd: cwd }, { autoAllows: worktreeAuto });
+    await command({ CommandLine: "git status", Cwd: cwd }, { autoAllows: worktreeAuto });
+
+    if (mode === ANTIGRAVITY_FULL_PERMISSIONS_MODE.id) {
+      const switchBranch = { CommandLine: "git switch topic", Cwd: cwd };
+      const observedSwitch = { ...branchRefusal, priorUpdates: [{ rawInput: switchBranch }] };
+      await command({ Cwd: cwd }, observedSwitch);
+      await command(switchBranch, { ...observedSwitch, permissionTool: { name: null } });
+      await command(switchBranch, { ...branchRefusal, priorUpdates: [], permissionTool: { name: null } });
+      await command(switchBranch, { ...observedSwitch, permissionTool: { rawInput: null } });
+      await command({ Cwd: cwd }, { refusal: MANAGED_WORKTREE_UNINSPECTABLE_REFUSAL });
+      await command({ CommandLine: `cd '${root}'`, Cwd: cwd, RunPersistent: true },
+        { refusal: MANAGED_WORKTREE_ESCAPE_REFUSAL });
+    }
   });
 }
 
