@@ -20,7 +20,7 @@ import { statusMeta } from "../status-meta.js";
 import { sessionDisplayTitle } from "../session-title.js";
 import { useStoreActions, useStoreSelector, useStoreValueSource } from "../store.js";
 import { useTimelineClock } from "../timeline-clock.js";
-import { startVisiblePolling } from "../visible-polling.js";
+import { isDocumentHidden, startVisiblePolling } from "../visible-polling.js";
 import { AssistantTranscriptContext } from "./AssistantTranscriptReceipts.js";
 import { AssistantWaitingDock, type AssistantWaitingDockHandle } from "./AssistantWaitingDock.js";
 import { AssistantSpendingNotice } from "./AssistantSpendingNotice.js";
@@ -110,7 +110,8 @@ export function AssistantsView({ threadId, limits, delegation, newThread, rightP
   const generation = useRef(0);
   /** A read is in flight, and whether another was asked for while it was. */
   const reading = useRef(false);
-  const rereadQueued = useRef<"all" | "active" | null>(null);
+  const rereadQueued = useRef<"all" | "active" | "active_visible" | null>(null);
+  const pollerActive = useRef(false);
   // The control plane publishes each thread change (`assistant_thread_upsert`); the store keeps the
   // newest of them, numbered. `appliedSeq` is the newest one the list reflects.
   const events = useStoreSelector((state) => state.assistantThreadEvents);
@@ -155,22 +156,40 @@ export function AssistantsView({ threadId, limits, delegation, newThread, rightP
         reading.current = false;
         // Activity during the read asked for a newer list: read once more, now that this one landed.
         if (rereadQueued.current) {
-          const scope = rereadQueued.current;
+          const queued = rereadQueued.current;
           rereadQueued.current = null;
-          void load(scope);
+          if (queued === "active_visible") {
+            if (!isDocumentHidden() && pollerActive.current) void load("active");
+          } else {
+            void load(queued);
+          }
         }
       }
     }
   }, [api]);
   /** A background refresh: behind a read in flight it waits its turn rather than discarding it, so a
    * session that streams faster than the list answers still sees each answer land. */
-  const refresh = useCallback((scope: "all" | "active" = "all") => {
+  const refresh = useCallback((scope: "all" | "active" | "active_visible" = "all") => {
     if (reading.current) {
-      if (scope === "all" || rereadQueued.current === null) rereadQueued.current = scope;
-    } else void load(scope);
+      if (
+        scope === "all" ||
+        (scope === "active" && rereadQueued.current !== "all") ||
+        rereadQueued.current === null
+      ) {
+        rereadQueued.current = scope;
+      }
+    } else void load(scope === "active_visible" ? "active" : scope);
   }, [load]);
 
-  useEffect(() => { void load(); }, [load]);
+  useEffect(() => {
+    void load();
+    return () => {
+      // Unmounting retires any in-flight read and drops queued follow-ups so no hidden poll starts later.
+      generation.current += 1;
+      reading.current = false;
+      rereadQueued.current = null;
+    };
+  }, [load]);
   // A reconnect may have missed changes.
   useEffect(() => { if (conn === "online") refresh(); }, [conn, refresh]);
 
@@ -277,7 +296,13 @@ export function AssistantsView({ threadId, limits, delegation, newThread, rightP
   }, [api, dismissedBudgets, threads]);
   useEffect(() => {
     if (!refreshInBackground) return;
-    return startVisiblePolling(() => refresh("active"), WORKING_POLL_MS, { immediate: false });
+    pollerActive.current = true;
+    const stopPolling = startVisiblePolling(() => refresh("active_visible"), WORKING_POLL_MS, { immediate: false });
+    return () => {
+      pollerActive.current = false;
+      if (rereadQueued.current === "active_visible") rereadQueued.current = null;
+      stopPolling();
+    };
   }, [refreshInBackground, refresh]);
 
   // The open thread's backing session streams live while it is open.

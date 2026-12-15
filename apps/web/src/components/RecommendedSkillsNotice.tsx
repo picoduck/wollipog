@@ -46,20 +46,26 @@ export function useSkillRecommendations(): SkillRecommendations {
   useEffect(() => {
     if (!ready) return;
     let active = true;
-    let cancelIdle = () => {};
-    const loadIfVisible = () => {
+    let cancelIdle: (() => void) | null = null;
+    const onIdle = () => {
+      cancelIdle = null;
       if (!active || isDocumentHidden()) return;
-      cancelIdle();
       void load();
     };
-    cancelIdle = scheduleIdleWork(loadIfVisible);
-    // Assignments and dismissals made in another tab or device show up when this one is revisited.
-    document.addEventListener("visibilitychange", loadIfVisible);
+    // Assignments and dismissals made in another tab or device show up when this one is revisited,
+    // without bypassing the pending initial idle gate on Inbox load.
+    const onVisible = () => {
+      if (!active || isDocumentHidden() || cancelIdle !== null) return;
+      void load();
+    };
+    cancelIdle = scheduleIdleWork(onIdle);
+    document.addEventListener("visibilitychange", onVisible);
     return () => {
       active = false;
-      cancelIdle();
+      cancelIdle?.();
+      cancelIdle = null;
       generation.current++;
-      document.removeEventListener("visibilitychange", loadIfVisible);
+      document.removeEventListener("visibilitychange", onVisible);
     };
   }, [load, ready]);
 

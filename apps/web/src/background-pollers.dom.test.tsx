@@ -442,3 +442,174 @@ test("AssistantsView working-thread poller skips duplicate startup poll, pauses 
     visibility.restore();
   }
 });
+
+test("AssistantsView drops a queued visibility poll when the tab hides or the view unmounts before an in-flight GET settles", async () => {
+  for (const exitMode of ["hide", "unmount"] as const) {
+    const visibility = makeVisibilityController();
+    const intervals = new Map<number, () => void>();
+    let nextId = 1;
+    let activeCalls = 0;
+    let holdActive = false;
+    let releaseActive: (() => void) | undefined;
+    const client = {
+      ...api,
+      assistantThreads: async (options?: { includeArchived?: boolean }) => {
+        if (!options?.includeArchived) {
+          activeCalls += 1;
+          if (holdActive) await new Promise<void>((resolve) => { releaseActive = resolve; });
+        }
+        return { threads: [workingThread] };
+      },
+    } as unknown as ApiClient;
+    const { socket, connection } = makeConnection(`assistants-queued-${exitMode}`);
+    const container = domWindow.document.createElement("div") as unknown as HTMLDivElement;
+    domWindow.document.body.append(container as never);
+    const root = createRoot(container);
+
+    try {
+      await visibility.setHidden(false);
+      await withScopedClockOverrides(domWindow, {
+        setInterval: (callback: () => void, ms: number) => {
+          const id = nextId++;
+          if (ms === 15_000) intervals.set(id, callback);
+          return id;
+        },
+        clearInterval: (id: number) => { intervals.delete(id); },
+      }, async () => {
+        await act(async () => {
+          root.render(
+            <FeedbackProvider>
+              <ApiProvider client={client}>
+                <StoreProvider connection={connection}>
+                  <AssistantsView rightPanel={rightPanel} />
+                </StoreProvider>
+              </ApiProvider>
+            </FeedbackProvider>,
+          );
+        });
+        await act(async () => {
+          socket.push({ type: "snapshot", runners: [], boxes: [], sessions: [] });
+        });
+
+        // Start a held active GET via the visible interval.
+        holdActive = true;
+        await act(async () => { for (const poll of intervals.values()) poll(); });
+        assert.equal(activeCalls, 1);
+
+        // Queue a visibility-triggered refresh while the active GET is still in flight.
+        await visibility.setHidden(true);
+        await visibility.setHidden(false);
+        assert.equal(activeCalls, 1);
+
+        // Hide the tab again or unmount before the held GET settles.
+        if (exitMode === "hide") await visibility.setHidden(true);
+        else await act(async () => { root.unmount(); });
+
+        holdActive = false;
+        await act(async () => { releaseActive?.(); });
+        assert.equal(activeCalls, 1, `queued visibility poll must not start after ${exitMode}`);
+      });
+    } finally {
+      releaseActive?.();
+      await act(async () => { root.unmount(); });
+      container.remove();
+      visibility.restore();
+    }
+  }
+});
+
+test("CampaignClosureReports applies a successful acknowledgement even if a concurrent background poll fails", async () => {
+  const intervals = new Map<number, () => void>();
+  const idleCallbacks = new Map<number, () => void>();
+  let nextId = 1;
+  const unacknowledged = {
+    occurrenceId: "occ_1",
+    kind: "landed",
+    campaignId: "camp_1",
+    campaignTitle: "Wave 1",
+    repository: "picoduck/wollipog",
+    pullRequest: 5215,
+    issues: ["#5194"],
+    question: "Review landed closures.",
+    material: "Details",
+    acknowledgedAt: null as number | null,
+  };
+  let callIndex = 0;
+  let resolveAckGet!: (value: { reports: Array<typeof unacknowledged> }) => void;
+  let rejectPollGet!: (reason: Error) => void;
+  const client = {
+    ...api,
+    campaignClosureReports: () => {
+      callIndex += 1;
+      if (callIndex === 1) return Promise.resolve({ reports: [unacknowledged] });
+      if (callIndex === 2) {
+        return new Promise<{ reports: Array<typeof unacknowledged> }>((resolve) => {
+          resolveAckGet = resolve;
+        });
+      }
+      return new Promise<{ reports: Array<typeof unacknowledged> }>((_resolve, reject) => {
+        rejectPollGet = reject;
+      });
+    },
+    acknowledgeCampaignClosureReport: async () => ({ acknowledged: true }),
+  } as unknown as ApiClient;
+
+  const container = domWindow.document.createElement("div") as unknown as HTMLDivElement;
+  domWindow.document.body.append(container as never);
+  const root = createRoot(container);
+
+  try {
+    await withScopedClockOverrides(domWindow, {
+      setInterval: (callback: () => void, ms: number) => {
+        const id = nextId++;
+        if (ms === 30_000) intervals.set(id, callback);
+        return id;
+      },
+      clearInterval: (id: number) => { intervals.delete(id); },
+      requestIdleCallback: (callback: () => void) => {
+        const id = nextId++;
+        idleCallbacks.set(id, callback);
+        return id;
+      },
+      cancelIdleCallback: (id: number) => { idleCallbacks.delete(id); },
+    }, async () => {
+      await act(async () => {
+        root.render(
+          <ApiProvider client={client}>
+            <CampaignClosureReports />
+          </ApiProvider>,
+        );
+      });
+      await act(async () => {
+        const pending = [...idleCallbacks.values()];
+        idleCallbacks.clear();
+        for (const run of pending) run();
+      });
+      const openButton = container.querySelector<HTMLButtonElement>("button");
+      assert.ok(openButton);
+      await act(async () => { openButton.click(); });
+
+      // Click Acknowledge: POST succeeds and the follow-up GET (#2) is pending.
+      const ackButton = [...document.querySelectorAll<HTMLButtonElement>("button")]
+        .find((button) => button.textContent?.trim() === "Acknowledge");
+      assert.ok(ackButton);
+      await act(async () => { ackButton.click(); });
+      assert.equal(callIndex, 2);
+
+      // Fire a background poll (#3) while the acknowledgement GET is pending, and fail that poll.
+      await act(async () => { for (const poll of intervals.values()) poll(); });
+      assert.equal(callIndex, 3);
+      await act(async () => { rejectPollGet(new Error("transient poll failure")); });
+
+      // Now resolve the acknowledgement GET (#2): modal must immediately show Acknowledged.
+      await act(async () => {
+        resolveAckGet({ reports: [{ ...unacknowledged, acknowledgedAt: 12345 }] });
+      });
+      const status = domWindow.document.querySelector('[role="status"]')?.textContent?.trim();
+      assert.equal(status, "Acknowledged", "a failed concurrent poll must not discard the successful acknowledgement response");
+    });
+  } finally {
+    await act(async () => { root.unmount(); });
+    container.remove();
+  }
+});

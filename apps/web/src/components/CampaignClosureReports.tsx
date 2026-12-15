@@ -24,7 +24,14 @@ export function CampaignClosureReports() {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
-  const generation = useRef(0);
+  const mountedRef = useRef(true);
+  const ackVersion = useRef(0);
+  const issuedSeq = useRef(0);
+  const appliedSeq = useRef(0);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
   useEffect(() => {
     if (!ready) return;
     let active = true;
@@ -33,10 +40,14 @@ export function CampaignClosureReports() {
     const read = async () => {
       if (inFlight) return;
       inFlight = true;
-      const started = ++generation.current;
+      const ackAtStart = ackVersion.current;
+      const seq = ++issuedSeq.current;
       try {
         const result = await api.campaignClosureReports();
-        if (active && started === generation.current) setReports(result.reports);
+        if (active && ackAtStart === ackVersion.current && seq > appliedSeq.current) {
+          appliedSeq.current = seq;
+          setReports(result.reports);
+        }
       } catch { /* Older servers have no report route; keep the session Inbox usable. */ }
       finally { inFlight = false; }
     };
@@ -51,15 +62,18 @@ export function CampaignClosureReports() {
     };
   }, [api, ready]);
   const acknowledge = useCallback(async (report: Report) => {
-    generation.current++;
+    const ackAtStart = ++ackVersion.current;
     setBusy(report.occurrenceId); setError("");
     try {
       await api.acknowledgeCampaignClosureReport(report.occurrenceId, report.kind);
-      const started = ++generation.current;
+      const seq = ++issuedSeq.current;
       const result = await api.campaignClosureReports();
-      if (started === generation.current) setReports(result.reports);
-    } catch { setError("The report could not be acknowledged. Try again."); }
-    finally { setBusy(null); }
+      if (mountedRef.current && ackAtStart === ackVersion.current && seq > appliedSeq.current) {
+        appliedSeq.current = seq;
+        setReports(result.reports);
+      }
+    } catch { if (mountedRef.current) setError("The report could not be acknowledged. Try again."); }
+    finally { if (mountedRef.current) setBusy(null); }
   }, [api]);
   if (!reports.length) return null;
   const current = reports.find(report => report.occurrenceId + report.kind === selected);

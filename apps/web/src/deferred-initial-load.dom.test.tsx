@@ -258,6 +258,87 @@ test("initial Inbox load defers /api/skills, /api/campaign-closure-reports, /api
   }
 });
 
+test("visibilitychange before idle does not bypass the initial Skills idle gate on Inbox load", async () => {
+  const idleCallbacks = new Map<number, () => void>();
+  let nextIdleId = 1;
+  let skillCalls = 0;
+  let hidden = true;
+  Object.defineProperty(domWindow.document, "hidden", { configurable: true, get: () => hidden });
+  Object.defineProperty(domWindow.document, "visibilityState", {
+    configurable: true,
+    get: () => (hidden ? "hidden" : "visible"),
+  });
+  const client = {
+    ...api,
+    listSkills: async () => {
+      skillCalls += 1;
+      return { skills: [] };
+    },
+  } as unknown as ApiClient;
+  const socket = new FakeSocket();
+  const connection: UiConnectionRuntime = {
+    instanceId: "deferred-skills-visibility",
+    runtimeKey: "deferred-skills-visibility:1",
+    createSocket: () => socket,
+    close() {},
+  };
+  const navigation: ViewNavigation = { current: () => ({ name: "inbox" }), push() {}, listen: () => () => {} };
+  function SkillsProbe() {
+    useSkillRecommendations();
+    return null;
+  }
+  const container = domWindow.document.createElement("div") as unknown as HTMLDivElement;
+  domWindow.document.body.append(container as never);
+  const root = createRoot(container);
+
+  try {
+    await withScopedClockOverrides(domWindow, {
+      requestIdleCallback: (callback: () => void) => {
+        const id = nextIdleId++;
+        idleCallbacks.set(id, callback);
+        return id;
+      },
+      cancelIdleCallback: (id: number) => { idleCallbacks.delete(id); },
+    }, async () => {
+      await act(async () => {
+        root.render(
+          <ApiProvider client={client}>
+            <StoreProvider connection={connection} navigation={navigation}>
+              <SkillsProbe />
+            </StoreProvider>
+          </ApiProvider>,
+        );
+      });
+      await act(async () => {
+        socket.push({ type: "snapshot", runners: [], boxes: [], sessions: [] });
+      });
+      assert.equal(skillCalls, 0);
+      assert.equal(idleCallbacks.size, 1);
+
+      // Becoming visible before idle fires must not bypass the pending idle gate.
+      hidden = false;
+      await act(async () => {
+        domWindow.document.dispatchEvent(new domWindow.Event("visibilitychange"));
+      });
+      assert.equal(skillCalls, 0, "visibilitychange before idle keeps /api/skills deferred");
+      assert.equal(idleCallbacks.size, 1, "pending idle callback remains scheduled");
+
+      // Flushing idle runs exactly one /api/skills read.
+      await act(async () => {
+        const ready = [...idleCallbacks.values()];
+        idleCallbacks.clear();
+        for (const run of ready) run();
+      });
+      assert.equal(skillCalls, 1, "idle executes /api/skills once");
+    });
+  } finally {
+    await act(async () => { root.unmount(); });
+    container.remove();
+    Reflect.deleteProperty(domWindow.document, "hidden");
+    Reflect.deleteProperty(domWindow.document, "visibilityState");
+  }
+});
+
 test("useAssistantAttention flushes immediately on live assistant_thread_upsert without waiting for idle", async () => {
   const idleCallbacks = new Map<number, () => void>();
   let nextIdleId = 1;
