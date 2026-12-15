@@ -1,14 +1,15 @@
 # Managed Profile Directory Diagnostic Transport
 
-This is the #4437 backend transport contract for the separately assigned UI integration. It is
-independent of unmerged creation work in #4456 and bootstrap work in #4444. It does not change
-creation, repair, sign-in admission, credential handling, account persistence or readiness.
+This is the merged #4437 diagnostic transport contract, including the native creation integration
+from PR #5145 and the delivered [account directory failure UI](managed-profile-directory-ui.md).
+The backend transport, creation and UI work were originally delivered as separate slices; those
+boundaries are historical, not outstanding integration work.
 
 ## Wire Contract
 
 Protocol 362 adds optional `directoryDiagnostic?: ManagedProfileDirectoryDiagnostic` to
-`ProviderLoginResultMessage`. The new module
-`packages/protocol/src/managed-profile-directory-diagnostic.ts` exports the DTO,
+`ProviderLoginResultMessage`. The shared
+[diagnostic module](../packages/protocol/src/managed-profile-directory-diagnostic.ts) exports the DTO,
 `ManagedProfileDiagnosticComponent`, `ManagedProfileDiagnosticFailureReason`,
 `normalizeManagedProfileDirectoryDiagnostic`, the fixed failure/uncertainty sentences and
 `safeProviderLoginStartError` (an exact allowlist of existing business-validation sentences).
@@ -31,19 +32,31 @@ discarded. Accessors and inherited properties cannot supply the fixed fields.
 
 ## Current Producer Limits
 
-Only a genuine `ManagedProfileDirectoryError` instance from the already-landed #4451 class emits
-an observation. The current runner projector explicitly accepts only that class's three owned
-components (`manager_root`, `profiles_root`, `profile_home`) and five reasons (`symlink`,
-`not_directory`, `wrong_owner`, `group_or_other_write`, `unavailable`). It copies those fields
-directly; it never invokes exception serialization, follows causes, recognizes lookalike objects
-or infers diagnostics from message strings. Source `message`, `path`, `cause`, `failureReason`
-and other fields are omitted.
+Only a genuine `ManagedProfileDirectoryError` instance supplies an observation to
+[`providerLoginStartFailure`](../apps/runner/src/provider-login-start-failure.ts). The projector
+rebuilds fixed fields and applies the shared normalizer. It accepts all four components and all
+twelve reasons in the wire contract above, including `os_home` and `may_have_changed`; the newer
+creation vocabulary is no longer reserved for a future producer. It never invokes exception
+serialization, follows causes, recognizes lookalike objects or infers diagnostics from message
+strings. Source `message`, `path`, `cause` and arbitrary extra fields are omitted.
 
-The other schema variants are reserved compatibility vocabulary, exercised by pure wire tests.
-This branch does not produce them or establish safe descriptor-relative creation, OS-home ACL
-classification, no-write certainty, repair success or retry safety. Integrating a future producer
-requires its own reviewed change after that producer lands. Existing pathname-based creation on
-main remains unchanged.
+For `may_have_changed`, the projector includes `failureReason` only if the shared normalizer
+accepts its value and component combination. If that optional field is invalid, it retries
+normalization without it, preserving the uncertainty observation. Non-uncertain observations
+never carry `failureReason`. An unknown or inconsistent base variant produces no DTO; the runner
+still selects uncertainty guidance if the source reason was `may_have_changed`.
+
+[`createManagedProviderProfileHome`](../apps/runner/src/provider-profile-home.ts) now uses the
+capability-checked, descriptor-relative native Linux/Darwin creation helper. It validates the fixed
+layout and profile identity, pins the canonical OS-home identity, and rechecks that identity after
+successful creation. Before creation, OS-home lookup failures produce `os_home` / `unavailable`,
+and a canonical home that is not a real directory produces `os_home` / `identity_changed`. Changes
+after creation produce `os_home` / `may_have_changed` with `unavailable` or `identity_changed` as the
+failure reason. Helper failures are projected through `ManagedProfileDirectoryError`, including
+uncertainty after a lost or malformed mutation response. On Linux, an explicitly supplied
+group-write trust callback can permit root tightening before creation; an unverified repair
+result stops creation with `may_have_changed`. A diagnostic alone establishes neither repair
+success, unchanged directories nor retry safety.
 
 ## HTTP and UI Handoff
 
@@ -70,15 +83,19 @@ Exact existing business-validation sentences (label conflict, account limit, una
 fixed launcher/plugin-inheritance guidance, managed-profile identity/path/platform refusals,
 and other enumerated start errors) remain useful through a narrow explicit mapping. Unknown
 runner text, appended text and raw filesystem messages never pass through. Receiving diagnostics
-does not authorize login or repair and must never trigger automatic retry. The UI should validate
-the DTO again, render fixed local component/reason copy and use generic guidance on omission or
-rejection. It must not display peer error causes or synthesize an “already repaired” state.
+does not authorize login or repair and must never trigger automatic retry. The
+[web presenter](../apps/web/src/provider-login-start-failure.ts) validates the DTO again and renders fixed local component/reason copy, with safe business-error or generic
+guidance on omission or rejection. For uncertainty it displays the fixed preservation/no-retry
+sentence and affected component, without displaying `failureReason` or offering inspection/repair
+commands. It never displays peer error causes or synthesizes an “already repaired” state.
 
 Owner/admin authorization, 403/404/offline/capability behavior, request shape, profile-grant
-dispatch/settlement and 201 success behavior are unchanged. This slice touches only the runner
-start-result catch and control-plane start-409 projection, alongside the protocol and their tests.
-Submit-code/cancel/import responses, web API/dialogs, readiness and persistence regions are out
-of scope. #4437 stays open until the original criteria and actual UI delivery are complete.
+dispatch/settlement and 201 success behavior are unchanged by diagnostic transport. Historically,
+the initial transport slice covered only the runner start-result catch and control-plane
+start-409 projection, with protocol tests; it excluded web API/dialog integration. That integration
+is now delivered in Add Account and the shared provider sign-in restart, and #4437 is closed.
+Submit-code/cancel/import responses, readiness and persistence are not diagnostic start-failure
+surfaces.
 
 ## Verification
 
