@@ -1,6 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { closeSync, openSync, readSync } from "node:fs";
-import type { DatabaseSync } from "node:sqlite";
+import { DatabaseSync } from "node:sqlite";
 
 export function isSqliteBusy(error: unknown): boolean {
   return typeof error === "object" && error !== null &&
@@ -128,31 +127,42 @@ function splitSqlStatements(sql: string): string[] {
  * connection (autocommit or committed transaction), never on empty transactions or rollbacks. */
 export function runnerRetryConnection(database: DatabaseSync, onCommit?: () => void): DatabaseSync {
   let pendingWrite = false;
-  let pendingAmbiguousCommit = false;
   let txImmediate = false;
   let seqDirty = true;
   let committedSeqSum = 0;
   let committedDataVersion: number | null = null;
   let txSeqBaseline: number | null = null;
   let txDataVersion: number | null = null;
-  const savepoints: Array<{ name: string; hadPendingWrite: boolean; hadPendingAmbiguous: boolean }> = [];
+  const savepoints: Array<{ name: string; hadPendingWrite: boolean }> = [];
   let totalChangesStmt: ReturnType<DatabaseSync["prepare"]> | null = null;
   let dataVersionStmt: ReturnType<DatabaseSync["prepare"]> | null = null;
   let sequenceSumStmt: ReturnType<DatabaseSync["prepare"]> | null = null;
-  const readWalIndexHeader = (): Buffer | null => {
+  const readCommittedSequenceSum = (): number | null => {
     if (typeof database.location !== "function") return null;
+    let location: string | null = null;
     try {
-      const location = database.location();
-      if (!location) return null;
-      const fd = openSync(`${location}-shm`, "r");
+      location = database.location();
+    } catch {
+      return null;
+    }
+    if (!location) return null;
+    let observer: DatabaseSync | null = null;
+    try {
+      // Query committed state through SQLite's own connection lifecycle so its VFS lock
+      // reference counting preserves POSIX locks on the database and -shm files.
+      observer = new DatabaseSync(location, { readOnly: true, timeout: 0 });
       try {
-        const header = Buffer.allocUnsafe(32);
-        return readSync(fd, header, 0, 32, 0) === 32 ? header : null;
-      } finally {
-        closeSync(fd);
+        const row = observer.prepare("SELECT COALESCE(SUM(seq), 0) AS s FROM main.sqlite_sequence").get() as { s?: number | bigint } | undefined;
+        return Number(row?.s ?? 0);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (/no such table:\s*(?:main\.)?sqlite_sequence/i.test(message)) return 0;
+        return null;
       }
     } catch {
       return null;
+    } finally {
+      try { observer?.close(); } catch {}
     }
   };
   const readTotalChanges = (): number => {
@@ -176,7 +186,7 @@ export function runnerRetryConnection(database: DatabaseSync, onCommit?: () => v
   const readSequenceSum = (): number => {
     if (typeof database.prepare !== "function") return 0;
     try {
-      sequenceSumStmt ??= database.prepare("SELECT COALESCE(SUM(seq), 0) AS s FROM sqlite_sequence");
+      sequenceSumStmt ??= database.prepare("SELECT COALESCE(SUM(seq), 0) AS s FROM main.sqlite_sequence");
       return Number((sequenceSumStmt.get() as { s?: number | bigint } | undefined)?.s ?? 0);
     } catch {
       // sqlite_sequence does not exist until the database has an AUTOINCREMENT table.
@@ -203,7 +213,6 @@ export function runnerRetryConnection(database: DatabaseSync, onCommit?: () => v
     if (database.isTransaction) pendingWrite = true;
     else {
       pendingWrite = false;
-      pendingAmbiguousCommit = false;
       txImmediate = false;
       txSeqBaseline = null;
       txDataVersion = null;
@@ -211,24 +220,33 @@ export function runnerRetryConnection(database: DatabaseSync, onCommit?: () => v
       onCommit();
     }
   };
-  const classifySequenceAdvance = (seqBefore: number | null): "none" | "definite" | "ambiguous" => {
+  const sequenceAdvanced = (seqBefore: number | null): boolean => {
     const seqAfter = readSequenceSum();
     const baseline = seqBefore ?? committedSeqSum;
     if (!database.isTransaction) {
       committedSeqSum = seqAfter;
       seqDirty = false;
-      return seqAfter !== baseline ? "definite" : "none";
+      return seqAfter !== baseline;
     }
-    if (seqAfter === baseline) return "none";
+    if (seqAfter === baseline) return false;
     // In a deferred transaction, an external connection may have committed after BEGIN and before
-    // this statement opened its snapshot; confirm at COMMIT whether this connection wrote WAL frames.
-    if (!txImmediate && txDataVersion !== null && readDataVersion() !== txDataVersion) {
-      seqDirty = true;
-      return "ambiguous";
+    // this statement opened its snapshot. Compare this connection's uncommitted sequence sum
+    // against committed database state while this transaction is still open, before COMMIT.
+    if (!txImmediate && txDataVersion !== null) {
+      const dv = readDataVersion();
+      if (dv !== txDataVersion) {
+        seqDirty = true;
+        const committed = readCommittedSequenceSum();
+        if (committed !== null && seqAfter <= committed) {
+          txSeqBaseline = seqAfter;
+          txDataVersion = dv;
+          return false;
+        }
+      }
     }
-    return "definite";
+    return true;
   };
-  const finishExec = (sql: string, dmlChanged: boolean, upgradedToImmediate = false, walBefore: Buffer | null = null) => {
+  const finishExec = (sql: string, dmlChanged: boolean, upgradedToImmediate = false) => {
     if (!onCommit) return;
     const parts = splitSqlStatements(sql);
     for (const part of parts) {
@@ -242,11 +260,7 @@ export function runnerRetryConnection(database: DatabaseSync, onCommit?: () => v
       }
       let match = SAVEPOINT_SQL.exec(part);
       if (match) {
-        savepoints.push({
-          name: normalizeSavepointName(match[1]!),
-          hadPendingWrite: pendingWrite,
-          hadPendingAmbiguous: pendingAmbiguousCommit,
-        });
+        savepoints.push({ name: normalizeSavepointName(match[1]!), hadPendingWrite: pendingWrite });
         continue;
       }
       match = ROLLBACK_TO_SQL.exec(part);
@@ -255,7 +269,6 @@ export function runnerRetryConnection(database: DatabaseSync, onCommit?: () => v
         for (let i = savepoints.length - 1; i >= 0; i--) {
           if (savepoints[i]!.name === target) {
             pendingWrite = savepoints[i]!.hadPendingWrite;
-            pendingAmbiguousCommit = savepoints[i]!.hadPendingAmbiguous;
             savepoints.length = i + 1;
             break;
           }
@@ -276,7 +289,6 @@ export function runnerRetryConnection(database: DatabaseSync, onCommit?: () => v
       if (ROLLBACK_SQL.test(part)) {
         savepoints.length = 0;
         pendingWrite = false;
-        pendingAmbiguousCommit = false;
         txImmediate = false;
         continue;
       }
@@ -290,17 +302,10 @@ export function runnerRetryConnection(database: DatabaseSync, onCommit?: () => v
       }
     }
     if (!database.isTransaction) {
-      if (!pendingWrite && pendingAmbiguousCommit) {
-        const walAfter = readWalIndexHeader();
-        if (walBefore === null || walAfter === null || !walBefore.equals(walAfter)) {
-          pendingWrite = true;
-        }
-      }
       savepoints.length = 0;
       txImmediate = false;
       txSeqBaseline = null;
       txDataVersion = null;
-      pendingAmbiguousCommit = false;
       if (pendingWrite) {
         pendingWrite = false;
         onCommit();
@@ -339,10 +344,8 @@ export function runnerRetryConnection(database: DatabaseSync, onCommit?: () => v
         }
         if (rowChanged) {
           recordWrite(isInsertSql);
-        } else if (checkSequence) {
-          const outcome = classifySequenceAdvance(seqBefore);
-          if (outcome === "definite") recordWrite(true);
-          else if (outcome === "ambiguous") pendingAmbiguousCommit = true;
+        } else if (checkSequence && sequenceAdvanced(seqBefore)) {
+          recordWrite(true);
         }
       }
       return result;
@@ -409,25 +412,14 @@ export function runnerRetryConnection(database: DatabaseSync, onCommit?: () => v
       const seqBefore = checkSeq
         ? ((!database.isTransaction || txImmediate) ? readSequenceSum() : txSeqBaseline)
         : null;
-      const walBefore = Boolean(onCommit && database.isTransaction && !pendingWrite && pendingAmbiguousCommit)
-        ? readWalIndexHeader()
-        : null;
       const result = /^\s*(?:BEGIN(?: IMMEDIATE)?|COMMIT)\s*;?\s*$/i.test(sql)
         ? retry(() => bound(sql))
         : bound(sql);
       const rowChanged = checkDml && readTotalChanges() !== changesBefore;
       if (rowChanged && /\bINSERT\b/i.test(sql)) seqDirty = true;
-      let seqDefinite = false;
-      if (!rowChanged && checkSeq) {
-        const outcome = classifySequenceAdvance(seqBefore);
-        if (outcome === "definite") {
-          seqDefinite = true;
-          seqDirty = true;
-        } else if (outcome === "ambiguous") {
-          pendingAmbiguousCommit = true;
-        }
-      }
-      finishExec(sql, rowChanged || seqDefinite, false, walBefore);
+      const seqChanged = !rowChanged && checkSeq && sequenceAdvanced(seqBefore);
+      if (seqChanged) seqDirty = true;
+      finishExec(sql, rowChanged || seqChanged);
       return result;
     };
   };

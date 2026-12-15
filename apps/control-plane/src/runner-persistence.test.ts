@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { test } from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -428,21 +429,49 @@ test("external AUTOINCREMENT commits do not make later empty deferred transactio
     assert.equal(commits, 0, "empty deferred transactions after external commit must not notify");
 
     // External commit AFTER deferred BEGIN and before first INSERT OR IGNORE SELECT must not notify
-    // when the main connection commits zero WAL frames.
+    // when the main connection commits zero WAL frames — even when another external commit lands
+    // immediately after native COMMIT, and SQLite's cross-process WAL write lock must stay held up
+    // to native COMMIT (closing an extra raw -shm fd would drop POSIX locks on Linux).
+    const probeWalWriteLock = () => execFileSync(
+      process.execPath,
+      ["-e", `const { DatabaseSync } = require("node:sqlite");
+        const probe = new DatabaseSync(process.argv[1], { timeout: 0 });
+        try { probe.exec("BEGIN IMMEDIATE"); probe.exec("ROLLBACK"); process.stdout.write("released"); }
+        catch (err) { if (err && err.errcode === 5) process.stdout.write("held"); else throw err; }
+        finally { probe.close(); }`, path],
+      { encoding: "utf8" },
+    );
+    let interceptCommit = false;
+    let lockInsideCommit = "";
+    const rawExec = native.exec.bind(native);
+    native.exec = (sql: string) => {
+      if (interceptCommit && sql === "COMMIT") {
+        lockInsideCommit = probeWalWriteLock();
+        rawExec(sql);
+        other.prepare("INSERT INTO events(event_id) VALUES (?)").run("external-after-commit");
+        return;
+      }
+      rawExec(sql);
+    };
     db.exec("BEGIN");
     other.prepare("INSERT INTO events(event_id) VALUES (?)").run("external-after-begin");
-    const beforeEmptyAfterBegin = version();
     assert.equal(Number(insert.run().changes), 0);
+    const lockBeforeCommit = probeWalWriteLock();
+    interceptCommit = true;
     db.exec("COMMIT");
-    assert.equal(version(), beforeEmptyAfterBegin);
-    assert.equal(commits, 0, "empty deferred transaction after post-BEGIN external commit must not notify");
+    interceptCommit = false;
+    native.exec = rawExec;
+    assert.equal(lockBeforeCommit, "held", "deferred INSERT OR IGNORE holds WAL write lock before COMMIT");
+    assert.equal(lockInsideCommit, "held", "read-only sequence check preserves WAL write lock until native COMMIT");
+    assert.equal(commits, 0, "empty deferred transaction with pre- and post-COMMIT external writes must not notify");
 
     // Conversely, if the main connection ALSO commits a sequence-only duplicate insert after a
-    // post-BEGIN external commit, WAL-index verification confirms the commit and signals once.
+    // post-BEGIN external commit (or after an empty INSERT OR IGNORE in the same tx), it signals once.
     const dupInsert = db.prepare("INSERT OR IGNORE INTO events(event_id) VALUES ('seed')");
     db.exec("BEGIN");
     other.prepare("INSERT INTO events(event_id) VALUES (?)").run("external-after-begin-2");
     const beforeDupAfterBegin = version();
+    assert.equal(Number(insert.run().changes), 0);
     assert.equal(Number(dupInsert.run().changes), 0);
     db.exec("COMMIT");
     assert.notEqual(version(), beforeDupAfterBegin, "duplicate AUTOINCREMENT insert committed a WAL frame");
