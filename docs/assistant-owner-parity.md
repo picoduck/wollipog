@@ -188,7 +188,7 @@ resources through their authorized read tools; receipts contain no cached privat
 | Session Configuration | `session_config_get`, `session_config` (model, effort, service tier), `session_title` |
 | Lifecycle Recovery | `session_retry_stop`, `session_cancel`, `session_unarchive`, `session_unarchive_restart`, `session_job_stop`, `session_hold_release`, `session_pending_resolve` |
 | Steering Recovery | `steering_list`, `steering_get`, `steering_resolve` |
-| Worktrees | `worktree_get`, `worktree_create`, `worktree_attach`, `worktree_select`, `worktree_discard`, `worktree_retry_setup`, `worktree_generate_setup` |
+| Worktrees | `worktree_get`, `worktree_create`, `worktree_attach`, `worktree_select`, `worktree_discard`, `worktree_recover_branch`, `worktree_retry_setup`, `worktree_generate_setup` |
 | Projects | `project_create`, `project_update`, `project_delete`, `project_notice_dismiss`, `project_archive_sessions` |
 | Locations | `location_add`, `location_create`, `location_move`, `location_remove`, `location_rename`, `location_default`, `location_setup_get`, `location_setup_generate` |
 | Machine Capacity | `runner_capacity_get`, `runner_capacity` |
@@ -219,6 +219,11 @@ sessions. An inaccessible affected session causes a content-free refusal before 
 rather than exposing its identity or confirming an unseen effect.
 
 ## Recovery and Evidence
+
+For branch drift, read the current incident with `worktree_get`. Pass its `recoveryId` to
+`worktree_recover_branch` with `switch_back` to restore the recorded branch, or `own_worktree`
+to also select a new managed checkout at the current branch tip. Both methods honor
+`destructiveConfirmation` and require a clean checkout. Refresh the incident after a refusal.
 
 The owner HTTP and Assistant adapters share extracted Project/Location and capacity services and
 the same worktree runner path. Validation, resource ownership, campaign boundary settlement,

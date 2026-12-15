@@ -9,6 +9,20 @@ import { legacyPeerWorktreeRetirement } from "./worktree-retirement.js";
 import { WorktreeCreateOutcomeUnknown, type WorktreeCreateCoordinator } from "./worktree-create-coordinator.js";
 import type { OwnerManagementReply } from "./owner-management.js";
 
+interface BranchRecoveryRequest {
+  operation: "recover_branch";
+  recoveryId: string;
+  method: "switch_back" | "own_worktree";
+}
+
+/** Both owner adapters accept only a choice for a runner-recorded incident. */
+export function branchRecoveryRequest(body: unknown): BranchRecoveryRequest | null {
+  const { recoveryId, method } = (body ?? {}) as { recoveryId?: unknown; method?: unknown };
+  if (typeof recoveryId !== "string" || !recoveryId || recoveryId.length > 128 ||
+      (method !== "switch_back" && method !== "own_worktree")) return null;
+  return { operation: "recover_branch", recoveryId, method };
+}
+
 export function createSessionWorktreeManagement(deps: {
   db: ControlPlaneDb; hub: Hub; svc: SessionsService; worktreeCreates: WorktreeCreateCoordinator;
   runnerCapabilityError: (id: string, capability: RunnerProtocolCapability, label: string) => CapabilityRefusal | null;
@@ -19,7 +33,7 @@ export function createSessionWorktreeManagement(deps: {
     request:
       | { operation: "create"; baseRef?: string; branch: string; progress?: boolean; joinOnly?: boolean }
       | { operation: "attach" | "select" | "discard" | "retry_setup"; path: string }
-      | { operation: "recover_branch"; recoveryId: string; method: "switch_back" | "own_worktree" }
+      | BranchRecoveryRequest
       | { operation: "generate_setup" }
       | { operation: "delete_refs"; path?: string; refs: import("@wollipog/protocol").SessionWorktreeRefDeletion[] },
     principal: AuthPrincipal | null,

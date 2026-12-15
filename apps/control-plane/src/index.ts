@@ -278,7 +278,7 @@ import { registerAssistantThreadRoutes } from "./assistant-thread-routes.js";
 import { registerAssistantDecisionHistory, registerAssistantDecisionOperations } from "./assistant-decision-operations.js";
 import { createAssistantOwnerConfirmationService, createAssistantThreads } from "./assistant-threads.js";
 import { registerAssistantConnectionOperations } from "./assistant-connection-operations.js";
-import { createSessionWorktreeManagement } from "./session-worktree-management.js";
+import { branchRecoveryRequest, createSessionWorktreeManagement } from "./session-worktree-management.js";
 import { OwnerManagement, type OwnerManagementReply } from "./owner-management.js";
 import { registerAssistantStatusOperations } from "./assistant-status-operations.js";
 import { registerAssistantOwnerManagement } from "./assistant-owner-management.js";
@@ -5449,12 +5449,11 @@ app.post("/api/sessions/:id/worktrees/select", async (req, reply) => {
 // A person chooses the incident and method. Only the runner supplies Git coordinates.
 app.post("/api/sessions/:id/worktrees/recover-branch", async (req, reply) => {
   const id = (req.params as { id: string }).id;
-  const { recoveryId, method } = (req.body ?? {}) as { recoveryId?: unknown; method?: unknown };
-  if (typeof recoveryId !== "string" || !recoveryId || recoveryId.length > 128 ||
-      (method !== "switch_back" && method !== "own_worktree")) {
+  const request = branchRecoveryRequest(req.body);
+  if (!request) {
     return reply.code(400).send({ error: "a worktree recovery ID and branch recovery method are required" });
   }
-  return runSessionWorktreeRequest(id, { operation: "recover_branch", recoveryId, method }, requestPrincipal(req), reply);
+  return runSessionWorktreeRequest(id, request, requestPrincipal(req), reply);
 });
 
 app.post("/api/sessions/:id/temporary-branches", async (req, reply) => {
