@@ -1,8 +1,11 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Notice } from "./Notice.js";
 import { useApi } from "../api-context.js";
+import { scheduleIdleWork } from "../deferred-load.js";
 import { viewPath } from "../navigation.js";
 import { skillRecommended, skillsFromPayload, type SkillSummary } from "../skills.js";
+import { useOptionalStoreSelector } from "../store.js";
+import { isDocumentHidden } from "../visible-polling.js";
 
 export interface SkillRecommendations {
   skills: SkillSummary[];
@@ -22,6 +25,8 @@ export interface SkillRecommendations {
  */
 export function useSkillRecommendations(): SkillRecommendations {
   const api = useApi();
+  const snapshotLoaded = useOptionalStoreSelector((state) => state.snapshotLoaded);
+  const ready = snapshotLoaded ?? true;
   const [skills, setSkills] = useState<SkillSummary[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -39,15 +44,30 @@ export function useSkillRecommendations(): SkillRecommendations {
   }, [api]);
 
   useEffect(() => {
-    void load();
-    // Assignments and dismissals made in another tab or device show up when this one is revisited.
-    const onVisible = () => { if (document.visibilityState === "visible") void load(); };
+    if (!ready) return;
+    let active = true;
+    let cancelIdle: (() => void) | null = null;
+    const onIdle = () => {
+      cancelIdle = null;
+      if (!active || isDocumentHidden()) return;
+      void load();
+    };
+    // Assignments and dismissals made in another tab or device show up when this one is revisited,
+    // without bypassing the pending initial idle gate on Inbox load.
+    const onVisible = () => {
+      if (!active || isDocumentHidden() || cancelIdle !== null) return;
+      void load();
+    };
+    cancelIdle = scheduleIdleWork(onIdle);
     document.addEventListener("visibilitychange", onVisible);
     return () => {
+      active = false;
+      cancelIdle?.();
+      cancelIdle = null;
       generation.current++;
       document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [load]);
+  }, [load, ready]);
 
   const dismiss = useCallback(async (targets: SkillSummary[]) => {
     generation.current++;

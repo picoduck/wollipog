@@ -13,6 +13,7 @@ import { ApiError } from "../api.js";
 import { useApi } from "../api-context.js";
 import type { CampaignAuthorityView } from "../full-control-readiness.js";
 import { useStoreActions, useStoreSelector } from "../store.js";
+import { startVisiblePolling } from "../visible-polling.js";
 import {
   campaignStatusAvailability,
   campaignWorkItemsQuery,
@@ -163,11 +164,14 @@ export function useCampaignStatus({
     if (!needsFetchedRoot || !online || (summaryGeneration > 0 && !snapshotReady)) return;
     const rootId = availability.campaignSessionId;
     let cancelled = false;
-    // Polls can overlap when one outlives the interval. Only a response newer than the last one
-    // applied may land, so a slow older read never reverts a newer summary.
+    let inFlight = false;
+    // Only a response newer than the last one applied may land, so an older read never reverts a
+    // newer summary, and visibility bounces never overlap an outstanding request.
     let issued = 0;
     let applied = 0;
     const load = () => {
+      if (inFlight) return;
+      inFlight = true;
       const sequence = ++issued;
       const detailLoad = beginSessionDetailLoad(rootId);
       const current = () => !cancelled && sequence > applied;
@@ -185,13 +189,14 @@ export function useCampaignStatus({
           session: current?.id === rootId ? current.session : null,
           error: errorMessage(cause),
         }));
+      }).finally(() => {
+        inFlight = false;
       });
     };
-    load();
-    const timer = window.setInterval(load, ROOT_SESSION_POLL_MS);
+    const stopPolling = startVisiblePolling(load, ROOT_SESSION_POLL_MS);
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      stopPolling();
     };
   }, [api, availability.campaignSessionId, needsFetchedRoot, online, reconnects, retries, summaryGeneration, snapshotReady, beginSessionDetailLoad]);
 
@@ -563,7 +568,10 @@ export function useCampaignStatus({
   useEffect(() => {
     if (!selectedItemId || !detailKey || !online || !forgeRefreshable) return;
     const controller = new AbortController();
+    let inFlight = false;
     const refresh = () => {
+      if (inFlight) return;
+      inFlight = true;
       // The answer's own facts are not applied: a reply can arrive after newer details, even at the
       // same revision (the revision bump is coalesced after the store write). Re-reading the details
       // through the ordered detail load shows whatever the store holds now.
@@ -571,12 +579,13 @@ export function useCampaignStatus({
         if (!controller.signal.aborted) setForgeReads((count) => count + 1);
       }).catch(() => {
         // The shown facts already explain what is unavailable; a failed refresh changes nothing.
+      }).finally(() => {
+        inFlight = false;
       });
     };
-    refresh();
-    const timer = setInterval(refresh, CAMPAIGN_FORGE_REFRESH_MS);
+    const stopPolling = startVisiblePolling(refresh, CAMPAIGN_FORGE_REFRESH_MS);
     return () => {
-      clearInterval(timer);
+      stopPolling();
       controller.abort();
     };
   }, [api, detailKey, forgeRefreshable, online, selectedItemId, session.id]);

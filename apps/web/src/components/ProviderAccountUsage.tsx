@@ -1,6 +1,7 @@
 import React, { useEffect, useId, useState } from "react";
 import type { ProviderAccountDefinition, RunnerView, SubscriptionUsageResponse } from "@wollipog/protocol";
 import { useApi } from "../api-context.js";
+import { startVisiblePolling } from "../visible-polling.js";
 import { subscriptionResetLabel } from "../account-unavailable-reasons.js";
 import { accountLabelText } from "../personal-identifiers.js";
 import { useAccountEmailPrivacy } from "../account-email-privacy.js";
@@ -55,9 +56,8 @@ export function useMachineAccountUsage(runner: RunnerView, online: boolean) {
       } catch { /* Unknown usage does not prevent account management. */ }
       finally { inFlight = false; }
     };
-    void load();
-    const timer = window.setInterval(() => { setNow(Date.now()); void load(); }, 60_000);
-    return () => { current = false; window.clearInterval(timer); };
+    const stopPolling = startVisiblePolling(() => { setNow(Date.now()); void load(); }, 60_000);
+    return () => { current = false; stopPolling(); };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `accountKey` carries what `runner` adds
   }, [api, runner.runnerId, accountKey, online]);
   // Also while rendering: the effect above runs only after this render has painted.
