@@ -623,7 +623,12 @@ interface ParsedCommand {
   childEnvironment: Map<string, string>;
 }
 
-interface EnvSplitBudget { remaining: number; remainingTokens: number; remainingDestructive: number }
+interface EnvSplitBudget {
+  remaining: number;
+  remainingTokens: number;
+  remainingDestructive: number;
+  persistentShell?: boolean;
+}
 
 function spendTokenVisits(budget: EnvSplitBudget, count: number): void {
   budget.remainingTokens -= count;
@@ -1902,9 +1907,9 @@ function classifyReachableList(
         const target = stackForm ? null : operand === undefined
           ? (home == null ? null : resolvedPath(home, reading.cwd))
           : value === "-" ? null : resolvedOperand(operand, reading.cwd, localEnvironment);
-        if ((stackForm && shellInsideManagedRoot(reading.cwd, protections)) ||
+        if (budget.persistentShell !== false && ((stackForm && shellInsideManagedRoot(reading.cwd, protections)) ||
             (target && shellInsideManagedRoot(reading.cwd, protections) &&
-              !withinProtectedRoot(canonicalPath(target), physicalProtections(protections)))) return "escape";
+              !withinProtectedRoot(canonicalPath(target), physicalProtections(protections))))) return "escape";
         const ambiguousBuiltin = parsed.builtinWrapper &&
           (depth > 0 || parsed.builtinOptionTerminator || process.platform === "win32");
         // A successful host-side directory probe cannot prove `cd` will succeed inside the
@@ -1961,10 +1966,7 @@ function classify(
   protections: readonly ManagedWorktreeProtection[],
   providerEnvironment: ReadonlyMap<string, string>,
   depth: number,
-  envSplitBudget: EnvSplitBudget = {
-    remaining: MAX_ENV_ASSIGNMENT_READINGS, remainingTokens: MAX_CLASSIFICATION_TOKEN_VISITS,
-    remainingDestructive: MAX_DESTRUCTIVE_OPERAND_VISITS,
-  },
+  envSplitBudget: EnvSplitBudget,
 ): Verdict {
   // A nested script is rebuilt from expanded values, so it is bounded again here.
   if (command.length > MAX_COMMAND_LENGTH) throw new UnclassifiableCommandError("nested script is too long");
@@ -2064,9 +2066,9 @@ function classify(
           : value === "-" ? null : resolvedOperand(operand, currentCwd, localEnvironment);
         // A stack rotation can land anywhere; from a managed root it may escape the persistent
         // shell. Literal targets keep the existing escape check even if the change might fail.
-        if ((stackForm && shellInsideManagedRoot(currentCwd, protections)) ||
+        if (envSplitBudget.persistentShell !== false && ((stackForm && shellInsideManagedRoot(currentCwd, protections)) ||
             (target && shellInsideManagedRoot(currentCwd, protections) &&
-              !withinProtectedRoot(canonicalPath(target), physicalProtections(protections)))) return "escape";
+              !withinProtectedRoot(canonicalPath(target), physicalProtections(protections))))) return "escape";
         const ambiguousBuiltin = parsed.builtinWrapper &&
           (depth > 0 || parsed.builtinOptionTerminator || process.platform === "win32");
         // The caller does not tell us its shell dialect: sh/dash have no pushd even for an
@@ -2158,6 +2160,8 @@ export function commandTargetsManagedWorktree(
   // The environment the runner passed the provider. Omitting it resolves no variable at all, so
   // every variable in a destructive operand fails closed as unresolved.
   environment: ProviderEnvironment = {},
+  // One-shot shells still track cwd within the command, but cannot change the next call's cwd.
+  { persistentShell = true }: { persistentShell?: boolean } = {},
 ): string | null {
   if (!protections.length || !command || command.length > MAX_COMMAND_LENGTH || command.includes("\0")) return null;
   // The linked-worktree admin directory must be writable for Git's own lock-and-rename protocol,
@@ -2178,7 +2182,10 @@ export function commandTargetsManagedWorktree(
     }
   }
   try {
-    const verdict = classify(command, cwd, protections, providerEnvironmentMap(environment), 0);
+    const verdict = classify(command, cwd, protections, providerEnvironmentMap(environment), 0, {
+      remaining: MAX_ENV_ASSIGNMENT_READINGS, remainingTokens: MAX_CLASSIFICATION_TOKEN_VISITS,
+      remainingDestructive: MAX_DESTRUCTIVE_OPERAND_VISITS, persistentShell,
+    });
     if (verdict === "protected") return MANAGED_WORKTREE_REFUSAL;
     if (verdict === "escape") return MANAGED_WORKTREE_ESCAPE_REFUSAL;
     if (verdict === "branch") return MANAGED_WORKTREE_BRANCH_SWITCH_REFUSAL;

@@ -55,6 +55,7 @@ export class AcpDriver implements Driver {
         ...(opts.scrubInheritedEnv?.length ? { scrubInheritedEnv: opts.scrubInheritedEnv } : {}),
         ...(opts.acpCompatibility ? { compatibility: opts.acpCompatibility } : {}),
         initialPermissionMode: opts.config.permissionMode,
+        managedWorktreeProtections: opts.managedWorktreeProtections,
         context: opts.context,
         initialCommands: opts.resumeId ? opts.capabilities?.slashCommands : undefined,
         sessionContext: opts.acpSessionContext,

@@ -1819,9 +1819,9 @@ setup (§4.2), and `apps/runner/src/acp-compatibility.ts` holds the only agent-s
   It allows routine
   file operations confined to the selected worktree and direct local commands such as `git status`,
   `git add`, and `git commit -m "message"`. Ordinary Git hooks and filters run under the same
-  runner isolation. Branch switching and stash writes still ask because branches and the stash are
-  shared across linked worktrees. The fallback also allows contained read-only commands piped to
-  stdin-only filters, such as `find apps -name '*.test.ts' | sort` and
+  runner isolation. Branch switching in an unpinned worktree and stash writes still ask because
+  branches and the stash are shared across linked worktrees. The fallback also allows contained
+  read-only commands piped to stdin-only filters, such as `find apps -name '*.test.ts' | sort` and
   `rg -n -A 2 --glob '!*.test.ts' 'name\(' apps | head -n 20`.
   Standalone `git grep` and `git show` can take paths after `--`. Worktree Auto also allows calls
   to the runner-provisioned Agent Control MCP server, whose tools still require their own
@@ -1830,12 +1830,16 @@ setup (§4.2), and `apps/runner/src/acp-compatibility.ts` holds the only agent-s
   never retries a failed command and keeps the same filesystem and network boundary.
   **Full Permissions Mode** is Wollipog's own live mode, listed after agy's modes for every
   non-Orchestrator session, as T3 Code runs Antigravity full access: agy stays in its `default`
-  mode and the runner answers each `session/request_permission` with its allow option. It needs
-  no sandbox and no launch flag, so it can be chosen at creation or switched in or out between
+  mode and the runner answers permitted `session/request_permission` calls with their allow option.
+  It needs no sandbox and no launch flag, so it can be chosen at creation or switched in or out between
   turns, and every launch stays under the same runner isolation. agy's own file edits are agent-owned
   tools: in `default` mode real agy wrote a file without asking, so edits are not approval-gated by
   Wollipog, which does not claim otherwise. Ordinary Antigravity sessions keep their original ACP
-  approval envelope and governance matching. The runner can opt a profiled launch into campaign
+  approval envelope and governance matching. Before any Antigravity permission decision, the
+  runner applies the managed-worktree command guard to `run_command`. It refuses commands that
+  would switch, detach or rename the session's pinned branch with the existing worktree guidance,
+  including in Full Permissions Mode. A separate worktree created for another branch stays
+  unpinned. The runner can opt a profiled launch into campaign
   operation attestation using the permission's correlated tool call name and raw input. This
   evidence uses the existing worktree containment contract. An attested launch answers calls to
   its own per-launch Agent Control MCP registration with allow once instead of delegating them,
