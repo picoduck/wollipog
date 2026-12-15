@@ -2199,6 +2199,16 @@ export class SessionStore {
     ));
   }
 
+  /** Memory-only check for non-stopped Claude sessions with an established conversation that may
+   * still be discovered for orphan recovery on startup (native or WSL) (#5219). */
+  isRecoverableClaudeCached(id: string): boolean {
+    const pending = this.pending.get(id);
+    const meta = this.cache.get(id)?.meta;
+    const status = pending?.delta.status ?? meta?.status;
+    if (!status || status === "stopped") return false;
+    return meta?.driver === "claude-code" && Boolean(pending?.delta.agentSessionId ?? meta.agentSessionId);
+  }
+
   /** Record a noisy-key delta and schedule its coalesced flush. */
   private patchMetaLazy(id: string, delta: Partial<SessionMeta>): void {
     const epoch = this.readDiskMeta(id)?.logEpoch ?? 0;
@@ -2522,6 +2532,7 @@ export class SessionStore {
     const ids = new Set([...this.pending.keys(), ...this.backgroundFlushes.keys(), ...this.backgroundFlushQueue]);
     const priorityIds: string[] = [];
     const priorityPreferenceIds: string[] = [];
+    const recoverableClaudePreferenceIds: string[] = [];
     const backlogPreferenceIds: string[] = [];
     for (const id of ids) {
       const entry = this.pending.get(id);
@@ -2543,12 +2554,13 @@ export class SessionStore {
         this.isPreferencePriorityCached(id),
       );
       if (isResumableOrLiveUpdate) priorityPreferenceIds.push(id);
+      else if (this.isRecoverableClaudeCached(id)) recoverableClaudePreferenceIds.push(id);
       else backlogPreferenceIds.push(id);
     }
     for (const id of priorityIds) this.flush(id);
     const budgetMs = options?.preferenceBudgetMs;
     const started = budgetMs !== undefined ? performance.now() : 0;
-    for (const id of [...priorityPreferenceIds, ...backlogPreferenceIds]) {
+    for (const id of [...priorityPreferenceIds, ...recoverableClaudePreferenceIds, ...backlogPreferenceIds]) {
       if (budgetMs !== undefined && performance.now() - started >= budgetMs) break;
       this.flush(id);
     }

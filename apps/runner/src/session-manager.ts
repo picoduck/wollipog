@@ -15043,7 +15043,7 @@ export class SessionManager {
    * continuation on restart so preference sync drains and persists them ahead of archived
    * backlogs (#5219). */
   isPreferenceSyncPriority(sessionId: string): boolean {
-    if (this.active.has(sessionId)) return true;
+    if (this.active.has(sessionId) || this.orphanDiscoveryLaunching.has(sessionId)) return true;
     return this.store.isPreferencePriorityCached(sessionId);
   }
 

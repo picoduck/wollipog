@@ -15,6 +15,7 @@ import { claudeProjectPathKey } from "./claude-background-work.js";
 import { CodexAppServerResumeError } from "./drivers/codex-app-server.js";
 import { setGitRunnerForTests } from "./git-ops.js";
 import { QUESTION_GUIDANCE_RETRACTION } from "./question-guidance.js";
+import { SessionPreferenceSyncQueue } from "./preference-sync-queue.js";
 import type { ProviderAuthRecoveryController } from "./provider-auth-recovery.js";
 import { accrueRatePricedUsage, CODEX_EXEC_RETIRED_REASON } from "@wollipog/protocol";
 import {
@@ -5691,6 +5692,71 @@ test("WSL startup discovers markerless Claude tasks inside the selected distro",
   } finally {
     h.manager.shutdownAll();
     h.cleanup();
+  }
+
+  // A failed WSL Claude session whose async startup discovery is still pending must retain
+  // preference priority ahead of older stopped-session backlog entries on budgeted shutdown (#5219).
+  const wslFailed = harness({
+    driver: "claude-code",
+    agentId: "claude-code-wsl-Ubuntu",
+    command: "",
+    status: "failed",
+    context: { kind: "wsl", distro: "Ubuntu" },
+    agentSessionId: "claude-wsl-failed",
+    agentQuestions: "structured",
+  });
+  let releaseDiscovery!: () => void;
+  const discoveryGate = new Promise<void>((resolve) => { releaseDiscovery = resolve; });
+  try {
+    const stoppedMeta = {
+      ...wslFailed.store.readMeta("resume-session")!,
+      sessionId: "s_wsl_stopped_backlog",
+      status: "stopped" as const,
+      context: { kind: "native" as const },
+    };
+    wslFailed.store.create(stoppedMeta);
+    Object.assign(wslFailed.manager as object, {
+      discoverClaudeTasksInContext: async () => {
+        await discoveryGate;
+        return [{ id: "wsl-task", outputFile: "/tmp/wsl-task.output" }];
+      },
+    });
+    wslFailed.manager.reconcileStore();
+    assert.equal(wslFailed.manager.isPreferenceSyncPriority("resume-session"), true);
+    // Older stopped-session preference write enters the store first.
+    wslFailed.store.patchMeta("s_wsl_stopped_backlog", { agentQuestions: "text" });
+    const queue = new SessionPreferenceSyncQueue(
+      (sessionId, update, prioritized) => wslFailed.manager.applySyncedPreferences(sessionId, update, { priority: prioritized }),
+      { isPrioritySession: (sessionId) => wslFailed.manager.isPreferenceSyncPriority(sessionId) },
+    );
+    queue.enqueue("resume-session", { agentQuestions: "none" });
+    queue.stop();
+    queue.flushAll(1_000);
+
+    // Budget for exactly one preference write on shutdown.
+    const origNow = performance.now.bind(performance);
+    let nowCalls = 0;
+    const origDesc = Object.getOwnPropertyDescriptor(performance, "now");
+    Object.defineProperty(performance, "now", {
+      configurable: true,
+      value: () => (++nowCalls <= 2 ? 0 : 10_000),
+    });
+    try {
+      wslFailed.manager.shutdownAll();
+    } finally {
+      if (origDesc) Object.defineProperty(performance, "now", origDesc);
+      else Object.defineProperty(performance, "now", { configurable: true, value: origNow });
+      releaseDiscovery();
+    }
+    const reopened = new SessionStore(wslFailed.root);
+    assert.equal(
+      reopened.readMeta("resume-session")?.agentQuestions,
+      "none",
+      "failed WSL Claude session awaiting discovery persisted ahead of older stopped backlog",
+    );
+    assert.equal(reopened.readMeta("s_wsl_stopped_backlog")?.agentQuestions, "structured");
+  } finally {
+    wslFailed.cleanup();
   }
 });
 
