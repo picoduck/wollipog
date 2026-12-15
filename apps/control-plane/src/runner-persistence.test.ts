@@ -222,3 +222,39 @@ test("delegating exec patches charge contention time and reports once", async (t
   assert.equal(calls, 4);
   assert.deepEqual(reports, [[0, false], [1, false], [2, false]]);
 });
+
+test("onCommit ignores empty transactions, rollbacks, and zero-change writes while firing on real commits", () => {
+  const native = new DatabaseSync(":memory:");
+  native.exec("CREATE TABLE items (id TEXT PRIMARY KEY, value TEXT)");
+  let commits = 0;
+  const db = runnerRetryConnection(native, () => { commits++; });
+  try {
+    db.exec("BEGIN IMMEDIATE");
+    db.exec("COMMIT");
+    assert.equal(commits, 0, "empty transaction does not notify");
+
+    db.prepare("UPDATE items SET value='x' WHERE id='missing'").run();
+    assert.equal(commits, 0, "zero-change autocommit update does not notify");
+
+    db.exec("BEGIN IMMEDIATE");
+    db.prepare("INSERT INTO items(id, value) VALUES ('rolled-back', '1')").run();
+    db.exec("ROLLBACK");
+    assert.equal(commits, 0, "rolled-back write does not notify");
+
+    db.prepare("INSERT INTO items(id, value) VALUES ('a', '1')").run();
+    assert.equal(commits, 1, "autocommit insert notifies once");
+
+    db.exec("BEGIN IMMEDIATE");
+    db.prepare("UPDATE items SET value='2' WHERE id='a'").run();
+    db.prepare("INSERT INTO items(id, value) VALUES ('b', '2')").run();
+    assert.equal(commits, 1, "writes inside an open transaction wait until COMMIT");
+    db.exec("COMMIT");
+    assert.equal(commits, 2, "committed transaction notifies once");
+
+    const returned = db.prepare("DELETE FROM items WHERE id='b' RETURNING id").all();
+    assert.equal(returned.length, 1);
+    assert.equal(commits, 3, "autocommit RETURNING write notifies once");
+  } finally {
+    native.close();
+  }
+});

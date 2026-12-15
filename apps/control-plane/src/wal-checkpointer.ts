@@ -64,7 +64,6 @@ export interface WalCheckpointerOptions {
 
 /** Runs in the worker. Plain CommonJS so it also loads from the bundled single-file sidecar. */
 const WORKER_SOURCE = /* js */ `
-const { statSync } = require("node:fs");
 const { parentPort, workerData } = require("node:worker_threads");
 const { DatabaseSync } = require("node:sqlite");
 const done = new Int32Array(workerData.done);
@@ -72,34 +71,25 @@ const passes = new Int32Array(workerData.passes);
 const writeSeq = new Int32Array(workerData.writeSeq);
 const idle = new Int32Array(workerData.idle);
 const hold = workerData.hold ? new Int32Array(workerData.hold) : null;
-const walPath = workerData.location + "-wal";
 const db = new DatabaseSync(workerData.location);
 db.exec("${FILE_BACKED_PAGE_CACHE_PRAGMA}");
 // A checkpoint that copies frames flushes the log first and the database after. Set explicitly: it
 // is what makes such a pass end the exposure of commits relaxed to synchronous=NORMAL.
 db.exec("PRAGMA synchronous = FULL");
+const dataVersion = db.prepare("PRAGMA data_version");
 const checkpoint = db.prepare("PRAGMA wal_checkpoint(PASSIVE)");
-const walKey = () => {
-  try {
-    const s = statSync(walPath, { bigint: true });
-    return s.size === 0n ? "empty" : s.ino + ":" + s.size + ":" + s.mtimeNs + ":" + s.ctimeNs;
-  } catch {
-    return "missing";
-  }
-};
-let lastWriteSeq = -1;
-let lastWalKey = null;
+let lastDataVersion = null;
 let lastClean = false;
-let settled = false;
 let currentDelay = workerData.intervalMs;
 let stopped = false;
 let timer = null;
 const pass = (force) => {
   if (hold) Atomics.wait(hold, 0, 1);
   const seq = Atomics.load(writeSeq, 0);
-  const key = walKey();
-  if (!force && settled && seq === lastWriteSeq && key === lastWalKey) {
-    // No WAL writes since the confirmed clean checkpoint: advance the heartbeat and back off.
+  const version = dataVersion.get().data_version;
+  if (!force && lastClean && version === lastDataVersion) {
+    // No commits from any connection since the last complete checkpoint: advance the heartbeat
+    // and back off without running PRAGMA wal_checkpoint(PASSIVE).
     Atomics.add(passes, 0, 1);
     currentDelay = Math.min(workerData.maxIdleIntervalMs, Math.max(1, currentDelay) * 2);
     return seq;
@@ -107,19 +97,16 @@ const pass = (force) => {
   const row = checkpoint.get();
   Atomics.add(passes, 1, 1);
   const clean = row.busy === 0 && row.checkpointed === row.log;
-  const unchangedSinceClean = lastClean && seq === lastWriteSeq && key === lastWalKey;
-  // Require one confirming clean pass with unchanged writeSeq and WAL stat before skipping future
-  // passes, closing coarse-mtime-tick races for external writers.
-  settled = clean && unchangedSinceClean;
   lastClean = clean;
-  lastWriteSeq = seq;
-  lastWalKey = key;
+  // Record the version sampled before checkpoint.get(): if another connection commits during
+  // the checkpoint, the next wake observes a newer data_version and checkpoints those frames.
+  lastDataVersion = version;
   // The heartbeat: the main thread reads it without a message round trip.
   Atomics.add(passes, 0, 1);
-  if (row.log > 0 && (force || !unchangedSinceClean || !clean)) {
+  if (row.log > 0) {
     parentPort.postMessage({ type: "checkpoint", busy: row.busy, log: row.log, checkpointed: row.checkpointed });
   }
-  currentDelay = settled ? Math.min(workerData.maxIdleIntervalMs, Math.max(1, currentDelay) * 2) : workerData.intervalMs;
+  currentDelay = workerData.intervalMs;
   return seq;
 };
 const schedule = (seenSeq) => {

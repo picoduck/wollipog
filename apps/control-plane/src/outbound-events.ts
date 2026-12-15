@@ -346,19 +346,21 @@ export class OutboundEventsService {
     return deliveries ? ok(deliveries) : fail("outbound event subscription not found", 404);
   }
 
-  async tick(now = Date.now()): Promise<void> {
+  async tick(now?: number): Promise<void> {
     if (this.activeTick) return this.activeTick;
     const operation = (async () => {
+      const startedAt = now ?? Date.now();
       const activeCount = [...this.active.values()].reduce((sum, controllers) => sum + controllers.size, 0);
       const capacity = OUTBOUND_EVENT_MAX_CONCURRENCY - activeCount;
       if (capacity <= 0) return;
-      const deliveries = this.db.claimOutboundEventDeliveries(now, capacity, OUTBOUND_EVENT_LEASE_MS);
-      await Promise.all(deliveries.map((delivery) => this.deliver(delivery, now)));
+      const deliveries = this.db.claimOutboundEventDeliveries(startedAt, capacity, OUTBOUND_EVENT_LEASE_MS);
+      await Promise.all(deliveries.map((delivery) => this.deliver(delivery, startedAt)));
+      const compactAt = now ?? Date.now();
       if (this.lastCompactedAt === undefined ||
-          now - this.lastCompactedAt >= OUTBOUND_EVENT_COMPACT_INTERVAL_MS ||
-          now < this.lastCompactedAt) {
-        this.db.compactOutboundEventDeliveries(now);
-        this.lastCompactedAt = now;
+          compactAt - this.lastCompactedAt >= OUTBOUND_EVENT_COMPACT_INTERVAL_MS ||
+          compactAt < this.lastCompactedAt) {
+        this.db.compactOutboundEventDeliveries(compactAt);
+        this.lastCompactedAt = compactAt;
       }
     })();
     this.activeTick = operation;

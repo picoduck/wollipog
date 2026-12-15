@@ -7326,9 +7326,14 @@ export class SessionsService {
     for (const { sessionId } of this.db.firstMessageDeliveries()) {
       if (!this.firstMessagesInFlight.has(sessionId)) this.reconcileFirstMessageDelivery(sessionId, now);
     }
-    const resumedCampaignIds = this.maintainCampaignPauses(now, runnerId);
-    const continuationCampaignIds = resumedCampaignIds.length
-      ? [...new Set([...campaignSessionIds, ...resumedCampaignIds])]
+    const pauseChanges = this.maintainCampaignPauses(now, runnerId);
+    const continuationCampaignIds = pauseChanges.resumed.length || pauseChanges.stopped.size
+      ? [
+        ...new Set([
+          ...campaignSessionIds.filter((id) => !pauseChanges.stopped.has(id)),
+          ...pauseChanges.resumed,
+        ]),
+      ]
       : campaignSessionIds;
     this.maintainCampaignContinuations(now, runnerId, continuationCampaignIds);
     // A receipt recorded just before a restart may never have reached its decision's resume.
@@ -9204,8 +9209,9 @@ export class SessionsService {
     return ok(this.db.getSession(sessionId)!);
   }
 
-  private maintainCampaignPauses(now: number, runnerId?: string): string[] {
+  private maintainCampaignPauses(now: number, runnerId?: string): { resumed: string[]; stopped: Set<string> } {
     const resumed: string[] = [];
+    const stopped = new Set<string>();
     for (const id of this.db.pausedCampaignIds(runnerId)) {
       const pause = this.db.campaignPause(id);
       if (!pause || pause.resumedAt !== undefined) continue;
@@ -9232,13 +9238,14 @@ export class SessionsService {
         }
         pause.stoppedSessionIds.push(memberId);
         this.db.stopCampaignMemberForPause(id, pause, memberId, member.runnerId, now);
+        if (memberId === id) stopped.add(id);
         this.sendStopCommand(member.runnerId, memberId);
         this.hub.sessionChangedById(memberId);
       }
       pause.inFlightSessionIds = inFlight;
       this.db.saveCampaignPause(id, pause);
     }
-    return resumed;
+    return { resumed, stopped };
   }
 
   private resumeCampaign(id: string, actor: string, now: number): void {

@@ -374,10 +374,83 @@ test("partial indexes eliminate table scans on sessions and workflow_decisions b
     for (let i = 0; i < 2_000; i++) {
       insWd.run(...wdInc.map(c => wdGens[c.name] ? wdGens[c.name]!(i) : c.type === "INTEGER" ? 1 : `v-${i}`));
     }
+    const insInv = raw.prepare(`INSERT INTO automation_trigger_invocations
+      (invocation_id,trigger_id,automation_id,event_id,body_sha256,automation_revision,state,spec_json,received_at,updated_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?)`);
+    for (let i = 0; i < 500; i++) {
+      insInv.run(
+        `inv-${i}`, "trig-1", "auto-1", `evt-${i}`, "sha", 1, "dispatched",
+        i === 0 ? '{"a":1}' : "{}", BENCHMARK_NOW - 40 * 86_400_000,
+        i === 0 ? BENCHMARK_NOW - 35 * 86_400_000 : BENCHMARK_NOW,
+      );
+    }
     raw.exec("COMMIT; PRAGMA foreign_keys=ON;");
 
+    const principal = {
+      kind: "human" as const,
+      actorId: LOCAL_OWNER_USER_ID,
+      userId: LOCAL_OWNER_USER_ID,
+      userName: "Owner",
+      organizationId: PERSONAL_ORGANIZATION_ID,
+      organizationName: "Personal",
+      role: "owner" as const,
+      deviceId: null,
+      localBootstrap: true,
+    };
+
+    // Capture the real SQL/args emitted by listSessionSummaries and compactAutomationTriggerInvocations.
+    const capturedSummary: Array<{ sql: string; args: unknown[] }> = [];
+    const capturedCompact: Array<{ sql: string; args: unknown[] }> = [];
+    const dbTarget = db as unknown as {
+      stmt(sql: string): { all(...args: unknown[]): unknown[]; get(...args: unknown[]): unknown; run(...args: unknown[]): { changes: number } };
+      arrayStmt(sql: string): { all(...args: unknown[]): unknown[] };
+    };
+    const origStmt = dbTarget.stmt.bind(db);
+    const origArrayStmt = dbTarget.arrayStmt.bind(db);
+    dbTarget.stmt = (sql: string) => {
+      const s = origStmt(sql);
+      return {
+        all: (...args: unknown[]) => {
+          if (sql.includes("FROM sessions session JOIN session_ownership")) capturedSummary.push({ sql, args });
+          return s.all(...args);
+        },
+        get: (...args: unknown[]) => {
+          if (sql.includes("FROM automation_trigger_invocations")) capturedCompact.push({ sql, args });
+          return s.get(...args);
+        },
+        run: (...args: unknown[]) => {
+          if (sql.includes("UPDATE automation_trigger_invocations")) capturedCompact.push({ sql, args });
+          return s.run(...args);
+        },
+      };
+    };
+    dbTarget.arrayStmt = (sql: string) => {
+      const s = origArrayStmt(sql);
+      return {
+        all: (...args: unknown[]) => {
+          if (sql.includes("FROM sessions session JOIN session_ownership")) capturedSummary.push({ sql, args });
+          return s.all(...args);
+        },
+      };
+    };
+    try {
+      assert.deepEqual(db.listSessionSummaries(principal, false).map(s => s.id).sort(), ["s0", "s1", "s2"]);
+      // Capture both idle pre-check and active UPDATE SQL without permanently compacting inv-0.
+      raw.exec("BEGIN");
+      try {
+        assert.equal(db.compactAutomationTriggerInvocations(BENCHMARK_NOW), 1);
+      } finally {
+        raw.exec("ROLLBACK");
+      }
+    } finally {
+      dbTarget.stmt = origStmt;
+      dbTarget.arrayStmt = origArrayStmt;
+    }
+    assert.ok(capturedSummary.length >= 1, "captured real listSessionSummaries SQL");
+    assert.equal(capturedCompact.length, 2, "captured both pre-check and UPDATE SQL for compactAutomationTriggerInvocations");
+
     const assertPlans = (phase: string) => {
-      const checks: Array<{ label: string; sql: string; args: Array<string | number>; expectedIndex: RegExp }> = [
+      const checks: Array<{ label: string; sql: string; args: unknown[]; expectedIndex: RegExp; allowTempBTree?: boolean }> = [
         {
           label: "firstMessageDeliveries",
           sql: `SELECT id FROM sessions WHERE CASE WHEN json_valid(orchestrator_policy)
@@ -442,14 +515,39 @@ test("partial indexes eliminate table scans on sessions and workflow_decisions b
           args: [],
           expectedIndex: /idx_sessions_archived_created/,
         },
+        {
+          label: "unarchived listSessionSummaries (real query)",
+          sql: capturedSummary[0]!.sql,
+          args: capturedSummary[0]!.args,
+          expectedIndex: /SEARCH session USING INDEX idx_sessions_archived_created/,
+          allowTempBTree: true,
+        },
+        {
+          label: "compactAutomationTriggerInvocations pre-check",
+          sql: capturedCompact[0]!.sql,
+          args: capturedCompact[0]!.args,
+          expectedIndex: /idx_automation_trigger_invocations_compact/,
+        },
+        {
+          label: "compactAutomationTriggerInvocations UPDATE",
+          sql: capturedCompact[1]!.sql,
+          args: capturedCompact[1]!.args,
+          expectedIndex: /idx_automation_trigger_invocations_compact/,
+        },
       ];
       for (const check of checks) {
-        const details = (raw.prepare(`EXPLAIN QUERY PLAN ${check.sql}`).all(...check.args) as Array<{ detail: string }>)
+        const details = (raw.prepare(`EXPLAIN QUERY PLAN ${check.sql}`).all(...(check.args as Array<string | number | null>)) as Array<{ detail: string }>)
           .map(row => row.detail);
         const joined = details.join("; ");
         assert.match(joined, check.expectedIndex, `${phase} ${check.label}: ${joined}`);
-        assert.doesNotMatch(joined, /\bSCAN (?:sessions|workflow_decisions|s|wd)\b(?! USING (?:COVERING )?INDEX)/, `${phase} ${check.label} full scan: ${joined}`);
-        assert.doesNotMatch(joined, /USE TEMP B-TREE/, `${phase} ${check.label} temp sort: ${joined}`);
+        assert.doesNotMatch(
+          joined,
+          /\bSCAN (?:sessions|session|workflow_decisions|automation_trigger_invocations|s|wd)\b(?! USING (?:COVERING )?INDEX)/,
+          `${phase} ${check.label} full scan: ${joined}`,
+        );
+        if (!check.allowTempBTree) {
+          assert.doesNotMatch(joined, /USE TEMP B-TREE/, `${phase} ${check.label} temp sort: ${joined}`);
+        }
       }
     };
 
@@ -463,17 +561,6 @@ test("partial indexes eliminate table scans on sessions and workflow_decisions b
     assert.deepEqual(db.listUncertainIssueClosureSessionIds(), ["s2"]);
     assert.deepEqual(db.listUncertainIssueClosureSessionIds("bench"), ["s2"]);
     assert.deepEqual(db.listSessions({ includeArchived: false }).map(s => s.id).sort(), ["s0", "s1", "s2"]);
-    const principal = {
-      kind: "human" as const,
-      actorId: LOCAL_OWNER_USER_ID,
-      userId: LOCAL_OWNER_USER_ID,
-      userName: "Owner",
-      organizationId: PERSONAL_ORGANIZATION_ID,
-      organizationName: "Personal",
-      role: "owner" as const,
-      deviceId: null,
-      localBootstrap: true,
-    };
     assert.deepEqual(db.listSessionSummaries(principal, false).map(s => s.id).sort(), ["s0", "s1", "s2"]);
   } finally { db.close(); }
 });

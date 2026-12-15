@@ -6061,7 +6061,7 @@ export class ControlPlaneDb {
      * owner knows which blobs it is staging. */
     private readonly attached: boolean,
   ) {
-    this.db = db = runnerRetryConnection(db);
+    this.db = db = runnerRetryConnection(db, () => this.walCheckpointer?.notifyWrite());
     if (!attached) {
       // Additive, idempotent migration: receipts survive root and control-plane lifetimes.
       db.exec(`CREATE TABLE IF NOT EXISTS campaign_closure_reports (
@@ -7026,7 +7026,6 @@ export class ControlPlaneDb {
     try {
       const result = work();
       this.db.exec("COMMIT");
-      this.walCheckpointer?.notifyWrite();
       return result;
     } catch (error) {
       this.db.exec("ROLLBACK");
@@ -32273,14 +32272,10 @@ export class ControlPlaneDb {
       return work();
     }
     this.db.exec("PRAGMA synchronous = NORMAL;");
-    let committed = false;
     try {
-      const result = work();
-      committed = true;
-      return result;
+      return work();
     } finally {
       this.db.exec("PRAGMA synchronous = FULL;");
-      if (committed) this.walCheckpointer?.notifyWrite();
     }
   }
 
@@ -32294,11 +32289,9 @@ export class ControlPlaneDb {
   }
 
   appendEvent(...args: Parameters<ControlPlaneDb["appendEventTransaction"]>): SessionEvent {
-    const relaxed = args[3]?.runnerSeq !== undefined && args[1].kind !== "token_usage";
     const appended = args[3]?.runnerSeq === undefined
       ? this.appendEventTransaction(...args)
       : this.replayableCommit([args[1]], () => this.appendEventTransaction(...args));
-    if (!relaxed) this.walCheckpointer?.notifyWrite();
     this.publishAdvancedEventEpoch(args[0]);
     // Outside the relaxed commit: usage retention is not replayable from the runner's log.
     if (args[3]?.accrueUsage) this.maybeMaintainUsageAggregation();
@@ -32448,13 +32441,10 @@ export class ControlPlaneDb {
   appendHydratedPage(
     ...args: Parameters<ControlPlaneDb["appendHydratedPageTransaction"]>
   ): AppendHydratedPageResult {
-    const payloads = args[2].map((event) => event.payload);
-    const relaxed = !payloads.some((payload) => payload.kind === "token_usage");
     const result = this.replayableCommit(
-      payloads,
+      args[2].map((event) => event.payload),
       () => this.appendHydratedPageTransaction(...args),
     );
-    if (!relaxed && result.events.length) this.walCheckpointer?.notifyWrite();
     this.publishAdvancedEventEpoch(args[0]);
     if (result.events.length) this.maybeMaintainUsageAggregation();
     return result;

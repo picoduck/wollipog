@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
-import fs, { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import fs, { existsSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -546,12 +546,31 @@ test("idle checkpointer skips repeated WAL checkpoints, backs off wakes, and wak
   assert.ok(Date.now() - writeStarted < 400, "notifyWrite wakes the backed-off worker promptly");
   assert.ok(counters().checkpoints > idleEnd.checkpoints, "write triggered an actual checkpoint pass");
 
-  // External-connection write (no notifyWrite) is also detected via WAL stat on the backed-off wake.
+  // Empty atomic transactions must not break idle backoff or trigger redundant checkpoints.
+  await sleep(120);
+  const beforeEmptyTx = counters().checkpoints;
+  h.db.campaignBudgetTransaction(() => {});
+  await sleep(120);
+  assert.equal(counters().checkpoints, beforeEmptyTx, "empty atomic transaction does not interrupt idle backoff");
+
+  // Direct autocommit main-connection writes (outside atomic()) must still wake the backed-off worker promptly.
+  const beforeAutocommit = counters().checkpoints;
+  const autocommitStarted = Date.now();
+  h.db.markOffline(RUNNER_ID, Date.now());
+  await until(() => counters().checkpoints > beforeAutocommit,
+    "autocommit write wakes backed-off worker promptly", 1_000);
+  assert.ok(Date.now() - autocommitStarted < 200, "autocommit write woke worker before maxIdleIntervalMs");
+
+  // External-connection write (no notifyWrite) into a reusable WAL is detected via PRAGMA data_version
+  // even when file size and mtime/atime stay unchanged.
   await sleep(120);
   const beforeExternal = counters().checkpoints;
+  const walBefore = statSync(h.wal);
   const external = new DatabaseSync(h.location);
   h.defer(() => external.close());
   external.prepare("INSERT INTO control_plane_metadata(key, value) VALUES('external_wal_test', '1')").run();
+  utimesSync(h.wal, walBefore.atime, walBefore.mtime);
+  assert.equal(statSync(h.wal).size, walBefore.size, "external commit reused existing WAL space");
   await until(() => counters().checkpoints > beforeExternal,
-    "external write detected and checkpointed without notifyWrite", 1_500);
+    "external write detected and checkpointed without notifyWrite or stat change", 1_500);
 });

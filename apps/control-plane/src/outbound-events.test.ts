@@ -357,3 +357,38 @@ test("tick compacts outbound deliveries at most once per compaction interval and
   await service.tick(50_000);
   assert.deepEqual(compactedAt, [100_000, 100_000 + OUTBOUND_EVENT_COMPACT_INTERVAL_MS + 1_000, 50_000]);
 });
+
+test("compaction cooldown is measured from when compaction runs after deliveries finish", async () => {
+  const originalNow = Date.now;
+  let now = 100_000;
+  Date.now = () => now;
+  try {
+    let claims = 0;
+    const compactedAt: number[] = [];
+    let release!: () => void;
+    const service = new OutboundEventsService({
+      claimOutboundEventDeliveries: () => (++claims === 1 ? [delivery()] : []),
+      settleOutboundEventDelivery: () => true,
+      compactOutboundEventDeliveries: (ts: number) => { compactedAt.push(ts); return 0; },
+    } as unknown as ControlPlaneDb, quietLogger,
+    (async () => [{ address: "93.184.216.34", family: 4 }]) as never,
+    () => new Promise((resolve) => { release = () => resolve({ statusCode: 200 }); }));
+
+    const firstTick = service.tick();
+    await new Promise(setImmediate);
+    now = 109_000;
+    release();
+    await firstTick;
+    assert.deepEqual(compactedAt, [109_000], "first compaction records wall time after deliveries settle");
+
+    now = 100_000 + OUTBOUND_EVENT_COMPACT_INTERVAL_MS;
+    await service.tick();
+    assert.deepEqual(compactedAt, [109_000], "next tick waits a full 60s from actual compaction");
+
+    now = 109_000 + OUTBOUND_EVENT_COMPACT_INTERVAL_MS;
+    await service.tick();
+    assert.deepEqual(compactedAt, [109_000, 109_000 + OUTBOUND_EVENT_COMPACT_INTERVAL_MS]);
+  } finally {
+    Date.now = originalNow;
+  }
+});

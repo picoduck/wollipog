@@ -51,20 +51,64 @@ function retry<T>(work: () => T): T {
   }
 }
 
+const WRITE_STMT_SQL = /^\s*(?:INSERT|UPDATE|DELETE|REPLACE|WITH\b[\s\S]*?\b(?:INSERT|UPDATE|DELETE|REPLACE))\b/i;
+const EXEC_WRITE_SQL = /\b(?:INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER|VACUUM|PRAGMA\s+incremental_vacuum)\b/i;
+const EXEC_ROLLBACK_SQL = /^\s*ROLLBACK\b/i;
+
 /** Native SQLite methods require their original receiver. Only single prepared operations and
- * transaction boundaries are replayable; arbitrary multi-statement exec scripts are not. */
-export function runnerRetryConnection(database: DatabaseSync): DatabaseSync {
-  const wrapStatement = (statement: ReturnType<DatabaseSync["prepare"]>) => {
+ * transaction boundaries are replayable; arbitrary multi-statement exec scripts are not.
+ * When `onCommit` is provided, it is invoked once each time a real write commits on this
+ * connection (autocommit or committed transaction), never on empty transactions or rollbacks. */
+export function runnerRetryConnection(database: DatabaseSync, onCommit?: () => void): DatabaseSync {
+  let pendingWrite = false;
+  const recordWrite = () => {
+    if (!onCommit) return;
+    if (database.isTransaction) pendingWrite = true;
+    else {
+      pendingWrite = false;
+      onCommit();
+    }
+  };
+  const finishExec = (sql: string) => {
+    if (!onCommit) return;
+    if (EXEC_ROLLBACK_SQL.test(sql)) {
+      if (!database.isTransaction) pendingWrite = false;
+      return;
+    }
+    if (EXEC_WRITE_SQL.test(sql)) {
+      recordWrite();
+      return;
+    }
+    if (!database.isTransaction && pendingWrite) {
+      pendingWrite = false;
+      onCommit();
+    }
+  };
+  const wrapStatement = (statement: ReturnType<DatabaseSync["prepare"]>, sql: string) => {
     const nativeRun = statement.run;
     const nativeGet = statement.get;
     const nativeAll = statement.all;
-    const wrapMethod = (fn: (...args: unknown[]) => unknown) => (...args: unknown[]) => {
-      if (!context.getStore()?.active) return Reflect.apply(fn, statement, args);
-      return retry(() => Reflect.apply(fn, statement, args));
+    const isWriteSql = Boolean(onCommit && WRITE_STMT_SQL.test(sql));
+    const wrapMethod = (fn: (...args: unknown[]) => unknown, kind: "run" | "get" | "all") => (...args: unknown[]) => {
+      const result = context.getStore()?.active
+        ? retry(() => Reflect.apply(fn, statement, args))
+        : Reflect.apply(fn, statement, args);
+      if (onCommit) {
+        if (kind === "run") {
+          if (result && typeof result === "object" && Number((result as { changes?: number | bigint }).changes ?? 0) > 0) {
+            recordWrite();
+          }
+        } else if (isWriteSql) {
+          if (kind === "get" ? result !== undefined : Array.isArray(result) && result.length > 0) {
+            recordWrite();
+          }
+        }
+      }
+      return result;
     };
-    const wrappedRun = typeof nativeRun === "function" ? wrapMethod(nativeRun as (...args: unknown[]) => unknown) : undefined;
-    const wrappedGet = typeof nativeGet === "function" ? wrapMethod(nativeGet as (...args: unknown[]) => unknown) : undefined;
-    const wrappedAll = typeof nativeAll === "function" ? wrapMethod(nativeAll as (...args: unknown[]) => unknown) : undefined;
+    const wrappedRun = typeof nativeRun === "function" ? wrapMethod(nativeRun as (...args: unknown[]) => unknown, "run") : undefined;
+    const wrappedGet = typeof nativeGet === "function" ? wrapMethod(nativeGet as (...args: unknown[]) => unknown, "get") : undefined;
+    const wrappedAll = typeof nativeAll === "function" ? wrapMethod(nativeAll as (...args: unknown[]) => unknown, "all") : undefined;
     return new Proxy(statement, {
       get(stmt, member) {
         if (member === "run" && wrappedRun && stmt.run === nativeRun) return wrappedRun;
@@ -73,7 +117,7 @@ export function runnerRetryConnection(database: DatabaseSync): DatabaseSync {
         const value = Reflect.get(stmt, member, stmt);
         if (typeof value !== "function") return value;
         if (member === "run" || member === "get" || member === "all") {
-          return wrapMethod(value as (...args: unknown[]) => unknown);
+          return wrapMethod(value as (...args: unknown[]) => unknown, member);
         }
         return value.bind(stmt);
       },
@@ -81,7 +125,7 @@ export function runnerRetryConnection(database: DatabaseSync): DatabaseSync {
   };
   const makePrepare = (fn: DatabaseSync["prepare"]) => {
     const bound = fn.bind(database);
-    return (sql: string) => wrapStatement(bound(sql));
+    return (sql: string) => wrapStatement(bound(sql), sql);
   };
   const makeExec = (fn: DatabaseSync["exec"]) => {
     const bound = fn.bind(database);
@@ -110,10 +154,11 @@ export function runnerRetryConnection(database: DatabaseSync): DatabaseSync {
         }
         return;
       }
-      if (/^\s*(?:BEGIN(?: IMMEDIATE)?|COMMIT)\s*;?\s*$/i.test(sql)) {
-        return retry(() => bound(sql));
-      }
-      return bound(sql);
+      const result = /^\s*(?:BEGIN(?: IMMEDIATE)?|COMMIT)\s*;?\s*$/i.test(sql)
+        ? retry(() => bound(sql))
+        : bound(sql);
+      finishExec(sql);
+      return result;
     };
   };
   const nativePrepare = database.prepare;
