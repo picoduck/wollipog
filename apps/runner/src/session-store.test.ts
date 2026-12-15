@@ -1679,6 +1679,109 @@ test("a debounced flush in flight never rolls back a newer seq or resurrects a r
   });
 });
 
+test("preference patches persist off the event loop without fsyncing events and survive history resets (#5219)", async (t) => {
+  const { store, root } = tmpStore();
+  try {
+    store.create(meta({ artifactUploads: "manual" }));
+    const fsyncs = countSyncFsyncs(t);
+    const internals = store as unknown as FlushInternals & {
+      backgroundFlushQueue: Set<string>;
+      pending: Map<string, unknown>;
+    };
+    const eventFsyncs: string[] = [];
+    const fsyncFileInBackground = internals.fsyncFileInBackground!.bind(store) as (path: string) => Promise<void>;
+    (internals as Record<string, unknown>).fsyncFileInBackground = (path: string) => {
+      eventFsyncs.push(path);
+      return fsyncFileInBackground(path);
+    };
+
+    store.patchMeta("s_abc", { artifactUploads: "wollipog_automatic", agentQuestions: "structured" });
+    assert.equal(store.readMeta("s_abc")?.artifactUploads, "wollipog_automatic", "visible immediately via readMeta");
+    assert.equal(store.readMeta("s_abc")?.agentQuestions, "structured", "visible immediately via readMeta");
+    assert.equal(fsyncs.count, 0, "no synchronous fsync on the event loop");
+
+    const deadline = Date.now() + 10_000;
+    while (
+      (internals.pending.size > 0 || internals.backgroundFlushes.size > 0 || internals.backgroundFlushQueue.size > 0) &&
+      Date.now() < deadline
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(fsyncs.count, 0, "background preference flush never fsyncs synchronously");
+    assert.deepEqual(eventFsyncs, [], "pure preference writes skip fsyncing events.ndjson");
+    assert.equal(diskMeta(root).artifactUploads, "wollipog_automatic");
+    assert.equal(diskMeta(root).agentQuestions, "structured");
+
+    // A pending preference delta must survive a concurrent log-epoch reset while stale seq/preview drop.
+    store.appendEvent("s_abc", { kind: "agent_message", text: "before reset" });
+    const write = holdFirstCall(store, "writeSyncedFileInBackground");
+    store.patchMeta("s_abc", { agentQuestions: "text" });
+    await write.reached;
+    store.resetEvents("s_abc");
+    write.release();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const afterReset = diskMeta(root);
+    assert.equal(afterReset.logEpoch, 1);
+    assert.equal(afterReset.seq, 0);
+    assert.equal(afterReset.agentQuestions, "text", "durable preference survives resetEvents");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("background preference flushes bound concurrent writes and capture updates arriving mid-write (#5219)", async (t) => {
+  const { store, root } = tmpStore();
+  try {
+    const ids = Array.from({ length: 16 }, (_, i) => `s_${i}`);
+    for (const id of ids) store.create(meta({ sessionId: id }));
+    const fsyncs = countSyncFsyncs(t);
+    const internals = store as unknown as FlushInternals & {
+      backgroundFlushQueue: Set<string>;
+      pending: Map<string, unknown>;
+      writeSyncedFileInBackground(path: string, contents: string): Promise<void>;
+    };
+    const originalWrite = internals.writeSyncedFileInBackground.bind(store);
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let updatedMidFlight = false;
+    internals.writeSyncedFileInBackground = async (path: string, contents: string) => {
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      if (!updatedMidFlight && path.includes(`${join("s_0", "meta.json")}`)) {
+        updatedMidFlight = true;
+        // Update s_0 while its first background write is still running.
+        store.patchMeta("s_0", { agentQuestions: "text" });
+      }
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      try {
+        await originalWrite(path, contents);
+      } finally {
+        inFlight--;
+      }
+    };
+
+    for (const id of ids) {
+      store.patchMeta(id, { artifactUploads: "external_hosting", agentQuestions: "structured" });
+    }
+    const deadline = Date.now() + 10_000;
+    while (
+      (internals.pending.size > 0 || internals.backgroundFlushes.size > 0 || internals.backgroundFlushQueue.size > 0) &&
+      Date.now() < deadline
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(fsyncs.count, 0, "zero synchronous fsyncs across a multi-session preference burst");
+    assert.ok(maxInFlight > 0 && maxInFlight <= 4, `concurrency stayed bounded (maxInFlight=${maxInFlight})`);
+    assert.equal(diskMeta(root, "s_0").agentQuestions, "text", "mid-flight update landed on the follow-up pass");
+    for (const id of ids.slice(1)) {
+      assert.equal(diskMeta(root, id).artifactUploads, "external_hosting");
+      assert.equal(diskMeta(root, id).agentQuestions, "structured");
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("a debounced flush never republishes a snapshot whose deltas another write already consumed", async (t) => {
   const consumers = {
     "explicit flush": (store: SessionStore) => store.flush("s_abc"),

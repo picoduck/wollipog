@@ -1540,7 +1540,10 @@ app.register(async (instance) => {
               })) ?? [] }
             : {}),
         });
-        hub.syncProjectMemory(undefined, runnerId);
+        const preferencesSynced = await hub.syncRunnerPreferencesCooperatively(runnerId, {
+          isCurrent: currentSocket,
+        });
+        if (!preferencesSynced) return;
         // Close/forget requests made while this runner was offline are durable. The registered
         // frame is ordered first, so the runner can safely process these immediately afterward.
         for (const shellId of shellRegistry.pendingCloseIds(runnerId)) {

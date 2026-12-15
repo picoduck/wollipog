@@ -7752,6 +7752,48 @@ test("a session no supporting control plane has sent a preference gets no questi
   } finally { h.manager.shutdownAll(); h.cleanup(); }
 });
 
+test("replaying unchanged Artifact Uploads and Agent Questions performs zero metadata writes while real changes persist (#5219)", async () => {
+  const h = harness({ artifactUploads: undefined, agentQuestions: "structured" });
+  const metaFile = join(h.root, "resume-session", "meta.json");
+  try {
+    const before = statSync(metaFile, { bigint: true });
+    const beforeUpdatedAt = h.store.readMeta("resume-session")!.updatedAt;
+    // Unchanged effective values (including legacy undefined artifactUploads receiving "manual")
+    // must not rewrite meta.json or bump updatedAt.
+    h.manager.setArtifactUploads("resume-session", "manual");
+    h.manager.setAgentQuestions("resume-session", "structured");
+    h.manager.applySyncedPreferences("resume-session", {
+      artifactUploads: "manual",
+      agentQuestions: "structured",
+    });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    const afterUnchanged = statSync(metaFile, { bigint: true });
+    assert.equal(afterUnchanged.ino, before.ino, "unchanged replay must not replace meta.json");
+    assert.equal(afterUnchanged.mtimeNs, before.mtimeNs, "unchanged replay must not touch mtime");
+    assert.equal(h.store.readMeta("resume-session")!.updatedAt, beforeUpdatedAt, "unchanged replay must not bump updatedAt");
+
+    // Actual changes still persist durably and apply on launch/resume.
+    h.manager.applySyncedPreferences("resume-session", {
+      artifactUploads: "wollipog_automatic",
+      agentQuestions: "text",
+    });
+    const deadline = Date.now() + 5_000;
+    let persisted = JSON.parse(readFileSync(metaFile, "utf8")) as { artifactUploads?: string; agentQuestions?: string };
+    while ((persisted.artifactUploads !== "wollipog_automatic" || persisted.agentQuestions !== "text") && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      persisted = JSON.parse(readFileSync(metaFile, "utf8")) as { artifactUploads?: string; agentQuestions?: string };
+    }
+    assert.equal(persisted.artifactUploads, "wollipog_automatic");
+    assert.equal(persisted.agentQuestions, "text");
+
+    h.manager.prompt("resume-session", "use updated preferences");
+    for (let i = 0; i < 100 && !h.prompts.length; i++) await shortDelay();
+    const guidance = h.launches[0]!.options.artifactGuidance ?? "";
+    assert.match(guidance, /Artifact Uploads: Use Wollipog Automatically\./);
+    assert.match(guidance, /Agent Questions: Text Questions\./);
+  } finally { h.manager.shutdownAll(); h.cleanup(); }
+});
+
 test("Claude Code and Codex launches carry zsh guidance only when their command shell is zsh (#3272)", { skip: process.platform === "win32" }, async (t) => {
   const shells = mkdtempSync(join(tmpdir(), "wollipog-shells-"));
   t.after(() => rmSync(shells, { recursive: true, force: true }));

@@ -155,3 +155,54 @@ test("a runner older than the preference receives nothing new, so its prompts ar
   hub.sendToRunner("r", start);
   assert.equal(JSON.parse(sent.at(-1)!).spec.agentQuestions, "structured");
 });
+
+test("cooperative registration preference fan-out yields between batches and stops when superseded (#5219)", async () => {
+  const sessions = Array.from({ length: 130 }, (_, index) => ({
+    id: `s_${index}`,
+    runnerId: "r",
+    projectId: index % 2 === 0 ? "p_1" : null,
+  }));
+  let artifactPrefCalls = 0;
+  let memoryCalls = 0;
+  const db = {
+    getRunner: () => ({ protocolVersion: SUPPORTED }),
+    runnerSessionInventory: () => sessions,
+    artifactUploadPreferenceUser: () => "owner",
+    artifactUploadPreference: () => { artifactPrefCalls++; return "wollipog_automatic"; },
+    sessionAgentQuestionPreference: () => "structured",
+    projectMemorySharing: () => { memoryCalls++; return "shared"; },
+  } as unknown as ControlPlaneDb;
+  const sent: string[] = [];
+  const hub = new Hub(db);
+  hub.attachRunner("r", { send: (data) => sent.push(data) });
+
+  let yields = 0;
+  const completed = await hub.syncRunnerPreferencesCooperatively("r", {
+    isCurrent: () => true,
+    batchSize: 50,
+    yieldToLoop: async () => { yields++; },
+  });
+  assert.equal(completed, true);
+  assert.equal(yields, 2, "130 sessions at batchSize 50 yields between each batch");
+  const frames = sent.map((raw) => JSON.parse(raw) as { type: string; sessionId: string });
+  assert.equal(frames.filter((m) => m.type === "set_session_artifact_uploads").length, 130);
+  assert.equal(frames.filter((m) => m.type === "set_session_agent_questions").length, 130);
+  assert.equal(frames.filter((m) => m.type === "set_session_project_memory").length, 130);
+  assert.equal(artifactPrefCalls, 3, "per-batch memoization collapses repeated per-user lookups");
+  assert.equal(memoryCalls, 3, "per-batch memoization collapses repeated per-project lookups");
+
+  sent.length = 0;
+  let stillCurrent = true;
+  let abortedYields = 0;
+  const cancelled = await hub.syncRunnerPreferencesCooperatively("r", {
+    isCurrent: () => stillCurrent,
+    batchSize: 50,
+    yieldToLoop: async () => {
+      abortedYields++;
+      stillCurrent = false;
+    },
+  });
+  assert.equal(cancelled, false);
+  assert.equal(abortedYields, 1);
+  assert.equal(sent.length, 50 * 3, "superseded socket stops after the in-flight batch");
+});

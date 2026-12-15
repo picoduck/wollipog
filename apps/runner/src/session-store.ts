@@ -870,7 +870,17 @@ function parseLockGuard(raw: string): LockGuardRecord | null {
 const LAZY_META_KEYS = new Set<string>([
   "preview", "seq", "tokensIn", "tokensOut", "contextTokensUsed", "contextWindow", "costUsd", "ratePricedUsage", "updatedAt",
 ]);
+/** Session preferences synced from the control plane on reconnect and settings saves (#5219).
+ * Patches touching only these keys become immediately visible via `readMeta()` and persist through
+ * the bounded-concurrency background flush queue without blocking runner heartbeats. Unlike
+ * log-epoch deltas (`seq`/`preview`), they survive history resets. */
+const PREFERENCE_META_KEYS = new Set<string>([
+  "artifactUploads", "agentQuestions", "projectMemory",
+]);
 const META_FLUSH_MS = 250;
+/** Cap concurrent background metadata flushes so large reconnect preference syncs never exhaust
+ * file descriptors or starve Node's libuv thread pool. */
+const MAX_CONCURRENT_BACKGROUND_FLUSHES = 4;
 /** A warm append layout skips cold-segment checks, so a streaming session still re-validates its
  * segments' presence and size at least this often, as the uncached path did. */
 const HISTORY_LAYOUT_REVALIDATE_MS = META_FLUSH_MS;
@@ -897,14 +907,24 @@ export class SessionStore {
    * temp-file+rename pairs per second per streaming session, on NTFS. Noisy keys now batch.
    */
   private readonly cache = new Map<string, { meta: SessionMeta; key: string }>();
-  /** Unflushed noisy-key deltas + the log epoch they were recorded under (stale-epoch deltas
-   * are dropped at overlay/flush time — see SessionMeta.logEpoch). `batch` identifies one run of
-   * merged deltas: it survives later merges and is replaced once a write consumes or drops them, so a
-   * debounced flush can tell its snapshot is still covered by the newest deltas. */
-  private readonly pending = new Map<string, { delta: Partial<SessionMeta>; epoch: number; batch: object }>();
+  /** Unflushed noisy-key and preference deltas + the log epoch they were recorded under (stale-epoch
+   * log deltas are dropped at overlay/flush time — see SessionMeta.logEpoch — while `durableDelta`
+   * preferences survive resets). `batch` identifies one run of merged deltas: it survives later
+   * merges and is replaced once a write consumes or drops them, so a background flush can tell its
+   * snapshot is still covered by the newest deltas. */
+  private readonly pending = new Map<string, {
+    delta: Partial<SessionMeta>;
+    durableDelta?: Partial<SessionMeta>;
+    syncEvents: boolean;
+    epoch: number;
+    batch: object;
+  }>();
   private readonly flushTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  /** Debounced flushes whose fsyncs are running on the libuv pool, one per session. */
+  /** Background flushes whose fsyncs are running on the libuv pool, one per session. */
   private readonly backgroundFlushes = new Map<string, Promise<void>>();
+  /** Insertion-ordered sessions waiting for a bounded background-flush slot. */
+  private readonly backgroundFlushQueue = new Set<string>();
+  private backgroundDrainTimer: ReturnType<typeof setImmediate> | null = null;
   /** Reconcile once per lock-held append burst, not once per streamed delta. releaseLock clears it
    * so another process's completed turn is observed before this process writes again. */
   private readonly seqReconciled = new Set<string>();
@@ -1386,6 +1406,7 @@ export class SessionStore {
     if (!disk) throw new HistoryStoreError("history_corrupt", "session history reset lost its metadata");
     const diskEpoch = disk.logEpoch ?? 0;
     if (diskEpoch <= intent.nextEpoch) {
+      const durableDelta = this.pending.get(id)?.durableDelta;
       this.pending.delete(id);
       this.historyLayoutCache.delete(id);
       // The reset intent fences every manifest-aware reader. Publish the canonical empty legacy
@@ -1424,10 +1445,19 @@ export class SessionStore {
       if (diskEpoch < intent.nextEpoch || disk.seq !== 0 || disk.preview !== null) {
         this.writeMeta({
           ...disk,
+          ...durableDelta,
           seq: 0,
           preview: null,
           logEpoch: intent.nextEpoch,
           updatedAt: Date.now(),
+        });
+      } else if (durableDelta) {
+        this.pending.set(id, {
+          delta: { ...durableDelta },
+          durableDelta: { ...durableDelta },
+          syncEvents: false,
+          epoch: intent.nextEpoch,
+          batch: {},
         });
       }
       try { this.writeHistoryIndex(id, intent.nextEpoch, []); } catch { /* derived; rebuild later */ }
@@ -1452,16 +1482,33 @@ export class SessionStore {
     return merged;
   }
 
+  private retainDurablePending(id: string, nextEpoch: number): void {
+    const entry = this.pending.get(id);
+    if (!entry?.durableDelta) {
+      this.pending.delete(id);
+      return;
+    }
+    this.pending.set(id, {
+      delta: { ...entry.durableDelta },
+      durableDelta: { ...entry.durableDelta },
+      syncEvents: false,
+      epoch: nextEpoch,
+      batch: {},
+    });
+  }
+
   readMeta(id: string): SessionMeta | null {
     const disk = this.readDiskMeta(id);
     if (!disk) return null;
     const entry = this.pending.get(id);
     if (!entry) return disk;
-    if (entry.epoch !== (disk.logEpoch ?? 0)) {
+    const diskEpoch = disk.logEpoch ?? 0;
+    if (entry.epoch !== diskEpoch) {
       // The log was reset (possibly by another process) after these deltas were recorded —
-      // they describe a generation that no longer exists.
-      this.pending.delete(id);
-      return disk;
+      // log-generation deltas no longer apply, while durable preference deltas survive.
+      this.retainDurablePending(id, diskEpoch);
+      const retained = this.pending.get(id);
+      return retained ? this.mergeDelta(disk, retained.delta) : disk;
     }
     return this.mergeDelta(disk, entry.delta);
   }
@@ -1488,6 +1535,7 @@ export class SessionStore {
       this.flushTimers.delete(meta.sessionId);
     }
     this.pending.delete(meta.sessionId);
+    this.backgroundFlushQueue.delete(meta.sessionId);
     this.cache.set(meta.sessionId, { meta, key: this.statKey(p) ?? "" });
     return meta;
   }
@@ -2120,11 +2168,48 @@ export class SessionStore {
     const epoch = this.readDiskMeta(id)?.logEpoch ?? 0;
     const prev = this.pending.get(id);
     const continued = prev && prev.epoch === epoch ? prev : undefined;
-    const cur = continued?.delta ?? {};
+    const durableDelta = prev?.durableDelta ? { ...prev.durableDelta } : undefined;
+    const cur = continued ? continued.delta : (durableDelta ?? {});
     const merged: Partial<SessionMeta> = { ...cur, ...delta };
     if (cur.seq != null || delta.seq != null) merged.seq = Math.max(cur.seq ?? 0, delta.seq ?? 0);
-    this.pending.set(id, { delta: merged, epoch, batch: continued?.batch ?? {} });
+    this.pending.set(id, {
+      delta: merged,
+      ...(durableDelta ? { durableDelta } : {}),
+      syncEvents: true,
+      epoch,
+      batch: continued?.batch ?? {},
+    });
     this.armFlushTimer(id);
+  }
+
+  /** Record an epoch-independent preference delta and persist it off the event loop via the
+   * bounded background flush queue (#5219). Same-tick updates for one session coalesce before
+   * the first background write begins. */
+  private patchMetaPreferences(
+    id: string,
+    delta: Partial<SessionMeta>,
+    preferences: Partial<SessionMeta>,
+  ): void {
+    const epoch = this.readDiskMeta(id)?.logEpoch ?? 0;
+    const prev = this.pending.get(id);
+    const continued = prev && prev.epoch === epoch ? prev : undefined;
+    const durableDelta: Partial<SessionMeta> = { ...(prev?.durableDelta ?? {}), ...preferences };
+    const cur = continued ? continued.delta : durableDelta;
+    const merged: Partial<SessionMeta> = { ...cur, ...delta };
+    if (cur.seq != null || delta.seq != null) merged.seq = Math.max(cur.seq ?? 0, delta.seq ?? 0);
+    this.pending.set(id, {
+      delta: merged,
+      durableDelta,
+      syncEvents: continued?.syncEvents ?? false,
+      epoch,
+      batch: continued?.batch ?? {},
+    });
+    const timer = this.flushTimers.get(id);
+    if (timer) {
+      clearTimeout(timer);
+      this.flushTimers.delete(id);
+    }
+    this.enqueueBackgroundFlush(id);
   }
 
   private armFlushTimer(id: string): void {
@@ -2137,15 +2222,64 @@ export class SessionStore {
     this.flushTimers.set(id, t);
   }
 
-  /** The debounced flush runs at most once at a time per session. A timer that fires while one is
-   * in flight re-arms, so its deltas stay pending for the next pass. */
+  private enqueueBackgroundFlush(id: string): void {
+    if (!this.pending.has(id)) return;
+    this.backgroundFlushQueue.add(id);
+    this.scheduleBackgroundDrain();
+  }
+
+  private scheduleBackgroundDrain(): void {
+    if (this.backgroundDrainTimer || this.backgroundFlushQueue.size === 0) return;
+    if (this.backgroundFlushes.size >= MAX_CONCURRENT_BACKGROUND_FLUSHES) return;
+    this.backgroundDrainTimer = setImmediate(() => {
+      this.backgroundDrainTimer = null;
+      this.drainBackgroundFlushes();
+    });
+    this.backgroundDrainTimer.unref?.();
+  }
+
+  private drainBackgroundFlushes(): void {
+    while (
+      this.backgroundFlushes.size < MAX_CONCURRENT_BACKGROUND_FLUSHES &&
+      this.backgroundFlushQueue.size > 0
+    ) {
+      const nextId = this.backgroundFlushQueue.values().next().value;
+      if (nextId === undefined) break;
+      this.backgroundFlushQueue.delete(nextId);
+      if (!this.pending.has(nextId)) continue;
+      if (this.backgroundFlushes.has(nextId)) continue;
+      this.launchBackgroundFlush(nextId);
+    }
+  }
+
+  /** The debounced flush runs at most once at a time per session, bounded across sessions so
+   * large bursts never saturate file descriptors or the libuv pool. A timer that fires while one
+   * is in flight re-arms, so its deltas stay pending for the next pass. */
   private startBackgroundFlush(id: string): void {
     if (this.backgroundFlushes.has(id)) {
       this.armFlushTimer(id);
       return;
     }
+    if (this.backgroundFlushes.size >= MAX_CONCURRENT_BACKGROUND_FLUSHES) {
+      this.backgroundFlushQueue.add(id);
+      return;
+    }
+    this.backgroundFlushQueue.delete(id);
+    this.launchBackgroundFlush(id);
+  }
+
+  private launchBackgroundFlush(id: string): void {
+    const finish = (): void => {
+      this.backgroundFlushes.delete(id);
+      // Preference updates that arrived while this write was in flight have no debounce timer;
+      // re-queue them so the newer snapshot still lands on disk.
+      if (this.pending.has(id) && !this.flushTimers.has(id)) {
+        this.backgroundFlushQueue.add(id);
+      }
+      this.scheduleBackgroundDrain();
+    };
     const run = this.flushInBackground(id).then(
-      () => { this.backgroundFlushes.delete(id); },
+      () => { finish(); },
       () => new Promise<void>((resolve) => {
         // Any I/O failure retries synchronously in its own task. A persistent one then throws out of
         // a timer-like task, exactly as the synchronous debounced flush did, rather than being
@@ -2154,7 +2288,7 @@ export class SessionStore {
           try {
             this.flush(id);
           } finally {
-            this.backgroundFlushes.delete(id);
+            finish();
             resolve();
           }
         });
@@ -2176,8 +2310,10 @@ export class SessionStore {
   private async flushInBackground(id: string): Promise<void> {
     const entry = this.pending.get(id);
     if (!entry) return;
-    const events = this.flushTarget(id, entry.epoch);
-    if (events) await this.fsyncFileInBackground(events);
+    if (entry.syncEvents) {
+      const events = this.flushTarget(id, entry.epoch);
+      if (events) await this.fsyncFileInBackground(events);
+    }
     const p = this.metaPath(id);
     for (let attempt = 0; attempt < 3; attempt++) {
       if (this.pending.get(id)?.batch !== entry.batch) return;
@@ -2187,11 +2323,16 @@ export class SessionStore {
         // Taken before the read: a file replaced after it never matches at the rename.
         identity = this.metaFileIdentity(p);
         const disk = this.readDiskMeta(id);
-        if (!disk || entry.epoch !== (disk.logEpoch ?? 0)) {
+        if (!disk) {
           this.pending.delete(id);
           return;
         }
-        next = this.mergeDelta(disk, entry.delta);
+        const delta = entry.epoch === (disk.logEpoch ?? 0) ? entry.delta : entry.durableDelta;
+        if (!delta) {
+          this.pending.delete(id);
+          return;
+        }
+        next = this.mergeDelta(disk, delta);
         next.env = {};
       } catch {
         this.pending.delete(id); // removed or reset beyond repair by another process
@@ -2267,16 +2408,20 @@ export class SessionStore {
       clearTimeout(timer);
       this.flushTimers.delete(id);
     }
-    // appendFileSync only closes the descriptor; it does not establish a power-loss boundary.
-    // Flush the event log before publishing a durable command's `started` receipt.
-    let events: string | null = null;
-    try { events = this.historyLayout(id).active.path; } catch { /* handled by append/read paths */ }
-    if (events && existsSync(events)) {
-      // Windows rejects fsync on a read-only handle; r+ supplies a flushable handle without
-      // truncating or changing the append-only log.
-      this.fsyncFile(events);
-    }
+    this.backgroundFlushQueue.delete(id);
     const entry = this.pending.get(id);
+    // appendFileSync only closes the descriptor; it does not establish a power-loss boundary.
+    // Flush the event log before publishing a durable command's `started` receipt. Pure preference
+    // patches never wrote events, so skip re-fsyncing the event log for them.
+    if (!entry || entry.syncEvents) {
+      let events: string | null = null;
+      try { events = this.historyLayout(id).active.path; } catch { /* handled by append/read paths */ }
+      if (events && existsSync(events)) {
+        // Windows rejects fsync on a read-only handle; r+ supplies a flushable handle without
+        // truncating or changing the append-only log.
+        this.fsyncFile(events);
+      }
+    }
     if (!entry) {
       // A debounced flush may have renamed its meta.json and still be waiting on the directory fsync.
       if (this.backgroundFlushes.has(id) && existsSync(this.dir(id))) this.fsyncDirectory(this.dir(id));
@@ -2284,13 +2429,18 @@ export class SessionStore {
     }
     try {
       const disk = this.readDiskMeta(id);
-      if (!disk || entry.epoch !== (disk.logEpoch ?? 0)) {
-        // Session gone, or its log was reset since these deltas were recorded (a stale
+      if (!disk) {
+        this.pending.delete(id);
+        return;
+      }
+      const delta = entry.epoch === (disk.logEpoch ?? 0) ? entry.delta : entry.durableDelta;
+      if (!delta) {
+        // Session's log was reset since these log-generation deltas were recorded (a stale
         // pre-reset seq/preview must never be written over the new generation).
         this.pending.delete(id);
         return;
       }
-      this.writeMeta(this.mergeDelta(disk, entry.delta));
+      this.writeMeta(this.mergeDelta(disk, delta));
     } catch {
       this.pending.delete(id); // removed by another process mid-flush — nothing to persist to
     }
@@ -2298,7 +2448,13 @@ export class SessionStore {
 
   /** Flush every pending delta to disk now (shutdown path). */
   flushAll(): void {
-    for (const id of new Set([...this.pending.keys(), ...this.backgroundFlushes.keys()])) this.flush(id);
+    if (this.backgroundDrainTimer) {
+      clearImmediate(this.backgroundDrainTimer);
+      this.backgroundDrainTimer = null;
+    }
+    for (const id of new Set([...this.pending.keys(), ...this.backgroundFlushes.keys(), ...this.backgroundFlushQueue])) {
+      this.flush(id);
+    }
   }
 
   patchMeta(id: string, patch: Partial<SessionMeta>): SessionMeta | null {
@@ -2314,8 +2470,11 @@ export class SessionStore {
             ? cur.unlistedBackgroundTaskStarts[taskId]! : next.updatedAt]));
       patch = { ...patch, unlistedBackgroundTaskStarts: next.unlistedBackgroundTaskStarts };
     }
-    if (Object.keys(patch).every((k) => LAZY_META_KEYS.has(k))) {
+    const keys = Object.keys(patch);
+    if (keys.length > 0 && keys.every((k) => LAZY_META_KEYS.has(k))) {
       this.patchMetaLazy(id, { ...patch, updatedAt: next.updatedAt });
+    } else if (keys.length > 0 && keys.every((k) => PREFERENCE_META_KEYS.has(k))) {
+      this.patchMetaPreferences(id, { ...patch, updatedAt: next.updatedAt }, patch);
     } else {
       next = this.writeMeta(next); // folds the pending deltas readMeta overlaid into `cur`
     }
@@ -3229,12 +3388,14 @@ export class SessionStore {
   resetEvents(id: string): void {
     const disk = this.readDiskMeta(id);
     if (!disk) return;
-    this.pending.delete(id); // stale preview/seq deltas from the pre-reset log must not resurface
+    const nextEpoch = (disk.logEpoch ?? 0) + 1;
+    // Drop stale preview/seq deltas from the pre-reset log while keeping epoch-independent
+    // durable preferences so recoverHistoryReset folds them into the reset metadata.
+    this.retainDurablePending(id, nextEpoch);
     this.eventProjectionIndexes.delete(id);
     // Bump the log epoch: OTHER processes may hold pending deltas recorded against the old
     // log — their flushes see the mismatch and drop them instead of resurrecting the old
     // seq high-water over the reset (or over a shorter re-backfilled) log.
-    const nextEpoch = (disk.logEpoch ?? 0) + 1;
     this.writeHistoryResetIntent(id, nextEpoch);
     this.recoverHistoryReset(id);
   }
@@ -3958,6 +4119,7 @@ export class SessionStore {
     this.flushTimers.delete(id);
     this.cache.delete(id);
     this.pending.delete(id);
+    this.backgroundFlushQueue.delete(id);
     this.seqReconciled.delete(id);
     this.checkpointCache.delete(id);
     this.historyLayoutCache.delete(id);

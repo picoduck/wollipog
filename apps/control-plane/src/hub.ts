@@ -14,8 +14,10 @@ import { projectCampaignStatusForUi } from "./campaign-status-compatibility.js";
 import { MAX_SKILL_REPORT_REQUESTS, SKILL_REPORT_REQUEST_LIFETIME_MS, runnerSupportsProtocol, PROJECT_MEMORY_MIN_PROTOCOL, SESSION_SUMMARY_UI_PROTOCOL, isTerminal, isTerminalDurableDeliveryState,
   MAX_UI_SUBSCRIPTION_UPDATES_PER_WINDOW, SESSION_UPSERT_BACKGROUND_REUSE_UI_PROTOCOL, UI_SUBSCRIPTION_RATE_WINDOW_MS } from "@wollipog/protocol";
 import type {
+  ArtifactUploadPreference,
   ControlPlaneToRunner,
   ControlPlaneToUi,
+  ProjectMemorySharing,
   AdoptSessionResultMessage,
   GitActionResultMessage,
   GenerateSessionTitleResultMessage,
@@ -662,18 +664,27 @@ export class Hub {
     return msg;
   }
 
-  private syncSessionArtifactUploads(session: Pick<SessionView, "id" | "runnerId">, userId?: string): void {
+  private syncSessionArtifactUploads(
+    session: Pick<SessionView, "id" | "runnerId">,
+    userId?: string,
+    cache?: Map<string | undefined, ArtifactUploadPreference>,
+  ): void {
     const owner = this.db.artifactUploadPreferenceUser(session.id);
     if (userId && owner !== userId) return;
     if (!runnerSupportsProtocol(this.runnerProtocolVersion(session.runnerId), "artifactSessionGuidance")) return;
-    this.sendToRunner(session.runnerId, { type: "set_session_artifact_uploads", sessionId: session.id,
-      preference: this.db.artifactUploadPreference(owner) });
+    let preference = cache?.get(owner);
+    if (preference === undefined) {
+      preference = this.db.artifactUploadPreference(owner);
+      cache?.set(owner, preference);
+    }
+    this.sendToRunner(session.runnerId, { type: "set_session_artifact_uploads", sessionId: session.id, preference });
   }
 
   syncArtifactUploads(userId?: string, runnerId?: string): void {
+    const cache = new Map<string | undefined, ArtifactUploadPreference>();
     for (const session of this.db.listSessions({ includeArchived: true })) {
       if (runnerId && session.runnerId !== runnerId) continue;
-      this.syncSessionArtifactUploads(session, userId);
+      this.syncSessionArtifactUploads(session, userId, cache);
     }
   }
 
@@ -1522,11 +1533,39 @@ export class Hub {
     this.broadcast({ type: "project_upsert", project });
   }
 
-  private syncSessionProjectMemory(session: Pick<SessionView, "id" | "runnerId" | "projectId">): void {
+  private syncSessionProjectMemory(
+    session: Pick<SessionView, "id" | "runnerId" | "projectId">,
+    cache?: Map<string, ProjectMemorySharing>,
+  ): void {
     if ((this.runnerProtocolVersion(session.runnerId) ?? 0) < PROJECT_MEMORY_MIN_PROTOCOL) return;
+    let sharing: ProjectMemorySharing = "separate";
+    if (session.projectId) {
+      const cached = cache?.get(session.projectId);
+      if (cached !== undefined) sharing = cached;
+      else {
+        sharing = this.db.projectMemorySharing(session.projectId);
+        cache?.set(session.projectId, sharing);
+      }
+    }
     this.sendToRunner(session.runnerId, { type: "set_session_project_memory", sessionId: session.id,
-      projectMemory: { projectId: session.projectId ?? null,
-        sharing: session.projectId ? this.db.projectMemorySharing(session.projectId) : "separate" } });
+      projectMemory: { projectId: session.projectId ?? null, sharing } });
+  }
+
+  private syncSessionPreferencesForPass(
+    session: Pick<SessionView, "id" | "runnerId" | "projectId">,
+    projectId: string | undefined,
+    runnerId: string | undefined,
+    caches: {
+      artifactUploads: Map<string | undefined, ArtifactUploadPreference>;
+      projectMemory: Map<string, ProjectMemorySharing>;
+    },
+  ): void {
+    if (runnerId) {
+      this.syncSessionArtifactUploads(session, undefined, caches.artifactUploads);
+      this.syncSessionAgentQuestions(session);
+    }
+    if (projectId && session.projectId !== projectId) return;
+    this.syncSessionProjectMemory(session, caches.projectMemory);
   }
 
   syncProjectMemory(projectId?: string, runnerId?: string): void {
@@ -1534,14 +1573,46 @@ export class Hub {
     // routing fields, never a full view of every retained session (#2601). Artifact metadata
     // shares the same pass instead of adding another inventory, and so does Agent Questions.
     const sessions = runnerId ? this.db.runnerSessionInventory(runnerId) : this.db.listSessions({ includeArchived: true });
+    const caches = {
+      artifactUploads: new Map<string | undefined, ArtifactUploadPreference>(),
+      projectMemory: new Map<string, ProjectMemorySharing>(),
+    };
     for (const session of sessions) {
-      if (runnerId) {
-        this.syncSessionArtifactUploads(session);
-        this.syncSessionAgentQuestions(session);
-      }
-      if (projectId && session.projectId !== projectId) continue;
-      this.syncSessionProjectMemory(session);
+      this.syncSessionPreferencesForPass(session, projectId, runnerId, caches);
     }
+  }
+
+  /** Cooperative runner-registration preference replay (#5219). Yields between bounded batches so
+   * thousands of retained sessions never starve pings, heartbeats, or control-plane HTTP traffic,
+   * and aborts immediately when the socket is superseded. */
+  async syncRunnerPreferencesCooperatively(
+    runnerId: string,
+    options: {
+      isCurrent: () => boolean;
+      yieldToLoop?: () => Promise<void>;
+      batchSize?: number;
+    },
+  ): Promise<boolean> {
+    if (!options.isCurrent()) return false;
+    const sessions = this.db.runnerSessionInventory(runnerId);
+    const batchSize = Math.max(1, options.batchSize ?? 64);
+    for (let index = 0; index < sessions.length; index += batchSize) {
+      if (!options.isCurrent()) return false;
+      const end = Math.min(index + batchSize, sessions.length);
+      // Fresh per-batch caches avoid serving stale settings across an event-loop yield while
+      // still collapsing repeated per-user/per-project lookups inside each batch.
+      const caches = {
+        artifactUploads: new Map<string | undefined, ArtifactUploadPreference>(),
+        projectMemory: new Map<string, ProjectMemorySharing>(),
+      };
+      for (let i = index; i < end; i++) {
+        this.syncSessionPreferencesForPass(sessions[i]!, undefined, runnerId, caches);
+      }
+      if (end < sessions.length) {
+        await (options.yieldToLoop?.() ?? new Promise<void>((resolve) => setImmediate(resolve)));
+      }
+    }
+    return options.isCurrent();
   }
 
   projectChangedById(projectId: string): void {
