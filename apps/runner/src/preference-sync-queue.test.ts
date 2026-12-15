@@ -135,6 +135,32 @@ test("stop followed by flushAll applies all queued preference changes and honors
   boundedQueue.flushAll(12);
   assert.equal(boundedApplied.length, 3, "budgeted shutdown flush stops once the wall-clock cap is crossed");
   assert.equal(boundedQueue.size, 7);
+
+  // A live Settings save overwriting a queued replay entry near the back of the queue, as well as
+  // an active/resumable priority session, must both drain ahead of the archived backlog on shutdown.
+  let fakeNow2 = 0;
+  const prioritizedApplied: Array<[string, SessionPreferenceUpdate]> = [];
+  const prioritizedQueue = new SessionPreferenceSyncQueue(
+    (sessionId, update) => {
+      prioritizedApplied.push([sessionId, { ...update }]);
+      fakeNow2 += 5;
+    },
+    {
+      now: () => fakeNow2,
+      isPrioritySession: (id) => id === "s_resumable",
+    },
+  );
+  for (let i = 0; i < 20; i++) prioritizedQueue.enqueue(`archived_${i}`, { agentQuestions: "structured" });
+  prioritizedQueue.enqueue("s_resumable", { agentQuestions: "text" });
+  // Live save overwrites an entry that was already sitting near the back of the replay backlog.
+  prioritizedQueue.enqueue("archived_19", { agentQuestions: "none" });
+  prioritizedQueue.stop();
+  // Only enough budget for 2 entries (10 ms at 5 ms each): both priority entries must win.
+  prioritizedQueue.flushAll(10);
+  assert.deepEqual(prioritizedApplied, [
+    ["s_resumable", { agentQuestions: "text" }],
+    ["archived_19", { agentQuestions: "none" }],
+  ]);
 });
 
 test("command ordering barrier flushes queued preferences for fork_session sourceSessionId and session commands (#5219)", () => {

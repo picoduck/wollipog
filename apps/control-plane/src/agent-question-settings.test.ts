@@ -237,6 +237,23 @@ test("cooperative registration preference fan-out yields between batches and sto
     false,
     "deleted session is skipped in post-yield batch",
   );
+
+  // Active non-archived sessions must be synced ahead of archived/stopped sessions so resumable
+  // sessions receive preferences in the first batch.
+  const mixedSessions = [
+    { id: "archived_0", runnerId: "r", projectId: null, status: "stopped", archived: true },
+    { id: "archived_1", runnerId: "r", projectId: null, status: "completed", archived: true },
+    { id: "active_0", runnerId: "r", projectId: null, status: "idle", archived: false },
+  ];
+  sent.length = 0;
+  const mixedHub = new Hub({ ...db, runnerSessionInventory: () => mixedSessions } as unknown as ControlPlaneDb);
+  mixedHub.attachRunner("r", { send: (data) => sent.push(data) });
+  await mixedHub.syncRunnerPreferencesCooperatively("r", { isCurrent: () => true, batchSize: 1 });
+  const orderedIds = sent
+    .map((raw) => JSON.parse(raw) as { type: string; sessionId: string })
+    .filter((m) => m.type === "set_session_agent_questions")
+    .map((m) => m.sessionId);
+  assert.deepEqual(orderedIds, ["active_0", "archived_0", "archived_1"]);
 });
 
 test("fork_session pushes current source preferences ahead of the fork frame (#5219)", () => {

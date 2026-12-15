@@ -18,6 +18,9 @@ export interface SessionPreferenceSyncQueueOptions {
   /** Maximum wall-clock milliseconds spent applying preferences before yielding to heartbeats/I/O. */
   maxSliceMs?: number;
   now?: () => number;
+  /** Optional memory-only predicate identifying active/resumable sessions that should drain ahead
+   * of archived/stopped replay backlogs. */
+  isPrioritySession?: (sessionId: string) => boolean;
   onError?: (sessionId: string, error: unknown) => void;
 }
 
@@ -29,16 +32,19 @@ const DEFAULT_MAX_SLICE_MS = 8;
  * `set_session_agent_questions`, `set_session_project_memory`) and drains them in small
  * time-bounded slices so thousands of retained sessions never starve runner heartbeats (#5219).
  *
- * `flushSession(id)` provides an O(1) per-session ordering barrier before any subsequent command
- * targeting that session runs.
+ * Active/resumable sessions and live updates that overwrite a queued replay value drain ahead of
+ * the archived backlog. `flushSession(id)` provides an O(1) per-session ordering barrier before
+ * any subsequent command targeting that session runs.
  */
 export class SessionPreferenceSyncQueue {
   private readonly pending = new Map<string, SessionPreferenceUpdate>();
+  private readonly priority = new Set<string>();
   private drainHandle: ReturnType<typeof setImmediate> | null = null;
   private stopped = false;
   private readonly maxSessionsPerSlice: number;
   private readonly maxSliceMs: number;
   private readonly now: () => number;
+  private readonly isPrioritySession?: (sessionId: string) => boolean;
   private readonly onError?: (sessionId: string, error: unknown) => void;
 
   constructor(
@@ -48,6 +54,7 @@ export class SessionPreferenceSyncQueue {
     this.maxSessionsPerSlice = Math.max(1, options.maxSessionsPerSlice ?? DEFAULT_MAX_SESSIONS_PER_SLICE);
     this.maxSliceMs = Math.max(1, options.maxSliceMs ?? DEFAULT_MAX_SLICE_MS);
     this.now = options.now ?? (() => performance.now());
+    this.isPrioritySession = options.isPrioritySession;
     this.onError = options.onError;
   }
 
@@ -58,12 +65,27 @@ export class SessionPreferenceSyncQueue {
   enqueue(sessionId: string, update: SessionPreferenceUpdate): void {
     if (this.stopped) return;
     const existing = this.pending.get(sessionId);
+    let overwrote = false;
     if (existing) {
-      if (update.artifactUploads !== undefined) existing.artifactUploads = update.artifactUploads;
-      if (update.agentQuestions !== undefined) existing.agentQuestions = update.agentQuestions;
-      if (update.projectMemory !== undefined) existing.projectMemory = update.projectMemory;
+      if (update.artifactUploads !== undefined) {
+        if (existing.artifactUploads !== undefined && existing.artifactUploads !== update.artifactUploads) overwrote = true;
+        existing.artifactUploads = update.artifactUploads;
+      }
+      if (update.agentQuestions !== undefined) {
+        if (existing.agentQuestions !== undefined && existing.agentQuestions !== update.agentQuestions) overwrote = true;
+        existing.agentQuestions = update.agentQuestions;
+      }
+      if (update.projectMemory !== undefined) {
+        if (existing.projectMemory !== undefined && JSON.stringify(existing.projectMemory) !== JSON.stringify(update.projectMemory)) {
+          overwrote = true;
+        }
+        existing.projectMemory = update.projectMemory;
+      }
     } else {
       this.pending.set(sessionId, { ...update });
+    }
+    if (overwrote || this.isPrioritySession?.(sessionId)) {
+      this.priority.add(sessionId);
     }
     this.scheduleDrain();
   }
@@ -74,26 +96,26 @@ export class SessionPreferenceSyncQueue {
     const update = this.pending.get(sessionId);
     if (!update) return;
     this.pending.delete(sessionId);
+    this.priority.delete(sessionId);
     this.applySafely(sessionId, update);
   }
 
   /** Discard any queued preference update for a session that is being deleted. */
   dropSession(sessionId: string): void {
     this.pending.delete(sessionId);
+    this.priority.delete(sessionId);
   }
 
   /** Apply remaining queued entries synchronously up to an optional wall-clock budget (used on
-   * graceful shutdown so recent saves reach SessionStore without exhausting stop deadlines on a
-   * multi-thousand-session reconnect backlog under slow storage). */
+   * graceful shutdown so prioritized live saves and active/resumable sessions reach SessionStore
+   * ahead of archived backlogs without exhausting stop deadlines under slow storage). */
   flushAll(budgetMs?: number): void {
     const started = budgetMs !== undefined ? this.now() : 0;
     while (this.pending.size > 0) {
       if (budgetMs !== undefined && this.now() - started >= budgetMs) break;
-      const next = this.pending.entries().next();
-      if (next.done) break;
-      const [sessionId, update] = next.value;
-      this.pending.delete(sessionId);
-      this.applySafely(sessionId, update);
+      const next = this.shiftNext();
+      if (!next) break;
+      this.applySafely(next[0], next[1]);
     }
   }
 
@@ -103,6 +125,24 @@ export class SessionPreferenceSyncQueue {
       clearImmediate(this.drainHandle);
       this.drainHandle = null;
     }
+  }
+
+  private shiftNext(): [string, SessionPreferenceUpdate] | undefined {
+    while (this.priority.size > 0) {
+      const id = this.priority.values().next().value;
+      if (id === undefined) break;
+      this.priority.delete(id);
+      const update = this.pending.get(id);
+      if (update) {
+        this.pending.delete(id);
+        return [id, update];
+      }
+    }
+    const next = this.pending.entries().next();
+    if (next.done) return undefined;
+    const [sessionId, update] = next.value;
+    this.pending.delete(sessionId);
+    return [sessionId, update];
   }
 
   private scheduleDrain(): void {
@@ -119,11 +159,9 @@ export class SessionPreferenceSyncQueue {
     const started = this.now();
     let processed = 0;
     while (processed < this.maxSessionsPerSlice) {
-      const next = this.pending.entries().next();
-      if (next.done) break;
-      const [sessionId, update] = next.value;
-      this.pending.delete(sessionId);
-      this.applySafely(sessionId, update);
+      const next = this.shiftNext();
+      if (!next) break;
+      this.applySafely(next[0], next[1]);
       processed++;
       if (this.now() - started >= this.maxSliceMs) break;
     }

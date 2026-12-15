@@ -916,12 +916,15 @@ export class SessionStore {
     delta: Partial<SessionMeta>;
     durableDelta?: Partial<SessionMeta>;
     syncEvents: boolean;
+    priorityPreference?: boolean;
     epoch: number;
     batch: object;
   }>();
   private readonly flushTimers = new Map<string, ReturnType<typeof setTimeout>>();
   /** Background flushes whose fsyncs are running on the libuv pool, one per session. */
   private readonly backgroundFlushes = new Map<string, Promise<void>>();
+  /** Active background flushes that carry only session preference changes (no event/log deltas). */
+  private readonly backgroundFlushPreferenceOnly = new Set<string>();
   /** Insertion-ordered sessions waiting for a bounded background-flush slot. */
   private readonly backgroundFlushQueue = new Set<string>();
   private backgroundDrainTimer: ReturnType<typeof setImmediate> | null = null;
@@ -2169,6 +2172,11 @@ export class SessionStore {
     return { ok: true, completeBytes: scanned.completeBytes };
   }
 
+  /** O(1) memory-only status lookup from the validated clean cache (no disk I/O). */
+  cachedStatus(id: string): SessionMeta["status"] | undefined {
+    return this.pending.get(id)?.delta.status ?? this.cache.get(id)?.meta.status;
+  }
+
   /** Record a noisy-key delta and schedule its coalesced flush. */
   private patchMetaLazy(id: string, delta: Partial<SessionMeta>): void {
     const epoch = this.readDiskMeta(id)?.logEpoch ?? 0;
@@ -2200,6 +2208,10 @@ export class SessionStore {
     const prev = this.pending.get(id);
     const continued = prev && prev.epoch === epoch ? prev : undefined;
     const durableDelta: Partial<SessionMeta> = { ...(prev?.durableDelta ?? {}), ...preferences };
+    const overwrotePreference = Boolean(
+      prev?.durableDelta &&
+      Object.keys(preferences).some((k) => k in prev.durableDelta! && prev.durableDelta![k as keyof SessionMeta] !== preferences[k as keyof SessionMeta]),
+    );
     const cur = continued ? continued.delta : durableDelta;
     const merged: Partial<SessionMeta> = { ...cur, ...delta };
     if (cur.seq != null || delta.seq != null) merged.seq = Math.max(cur.seq ?? 0, delta.seq ?? 0);
@@ -2207,6 +2219,7 @@ export class SessionStore {
       delta: merged,
       durableDelta,
       syncEvents: continued?.syncEvents ?? false,
+      ...(prev?.priorityPreference || overwrotePreference ? { priorityPreference: true } : {}),
       epoch,
       batch: continued?.batch ?? {},
     });
@@ -2274,9 +2287,19 @@ export class SessionStore {
     this.launchBackgroundFlush(id);
   }
 
+  private isPreferenceOnlyPending(id: string): boolean {
+    if (this.dirtyEventLogGen.has(id)) return false;
+    const entry = this.pending.get(id);
+    if (!entry) return false;
+    return !entry.syncEvents && Object.keys(entry.delta).every((k) => PREFERENCE_META_KEYS.has(k) || k === "updatedAt");
+  }
+
   private launchBackgroundFlush(id: string): void {
+    if (this.isPreferenceOnlyPending(id)) this.backgroundFlushPreferenceOnly.add(id);
+    else this.backgroundFlushPreferenceOnly.delete(id);
     const finish = (): void => {
       this.backgroundFlushes.delete(id);
+      this.backgroundFlushPreferenceOnly.delete(id);
       // Preference updates that arrived while this write was in flight have no debounce timer;
       // re-queue them so the newer snapshot still lands on disk.
       if (this.pending.has(id) && !this.flushTimers.has(id)) {
@@ -2471,23 +2494,31 @@ export class SessionStore {
     }
     const ids = new Set([...this.pending.keys(), ...this.backgroundFlushes.keys(), ...this.backgroundFlushQueue]);
     const priorityIds: string[] = [];
-    const preferenceOnlyIds: string[] = [];
+    const priorityPreferenceIds: string[] = [];
+    const backlogPreferenceIds: string[] = [];
     for (const id of ids) {
       const entry = this.pending.get(id);
-      const isPreferenceOnly = Boolean(
-        entry &&
-        !entry.syncEvents &&
+      const isPreferenceOnly =
         !this.dirtyEventLogGen.has(id) &&
-        !this.backgroundFlushes.has(id) &&
-        Object.keys(entry.delta).every((k) => PREFERENCE_META_KEYS.has(k) || k === "updatedAt"),
+        (entry
+          ? !entry.syncEvents && Object.keys(entry.delta).every((k) => PREFERENCE_META_KEYS.has(k) || k === "updatedAt")
+          : this.backgroundFlushPreferenceOnly.has(id));
+      if (!isPreferenceOnly) {
+        priorityIds.push(id);
+        continue;
+      }
+      const status = this.cachedStatus(id);
+      const isResumableOrLiveUpdate = Boolean(
+        entry?.priorityPreference ||
+        (status !== undefined && status !== "stopped" && status !== "completed" && status !== "failed"),
       );
-      if (isPreferenceOnly) preferenceOnlyIds.push(id);
-      else priorityIds.push(id);
+      if (isResumableOrLiveUpdate) priorityPreferenceIds.push(id);
+      else backlogPreferenceIds.push(id);
     }
     for (const id of priorityIds) this.flush(id);
     const budgetMs = options?.preferenceBudgetMs;
     const started = budgetMs !== undefined ? performance.now() : 0;
-    for (const id of preferenceOnlyIds) {
+    for (const id of [...priorityPreferenceIds, ...backlogPreferenceIds]) {
       if (budgetMs !== undefined && performance.now() - started >= budgetMs) break;
       this.flush(id);
     }
@@ -4157,6 +4188,7 @@ export class SessionStore {
     this.cache.delete(id);
     this.pending.delete(id);
     this.backgroundFlushQueue.delete(id);
+    this.backgroundFlushPreferenceOnly.delete(id);
     this.dirtyEventLogGen.delete(id);
     this.seqReconciled.delete(id);
     this.checkpointCache.delete(id);

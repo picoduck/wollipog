@@ -1604,7 +1604,16 @@ export class Hub {
     },
   ): Promise<boolean> {
     if (!options.isCurrent()) return false;
-    const sessions = this.db.runnerSessionInventory(runnerId);
+    const rawSessions = this.db.runnerSessionInventory(runnerId);
+    // Sync active, non-archived sessions first so resumable sessions and campaigns receive fresh
+    // preferences before thousands of archived/stopped sessions.
+    const activeSessions: typeof rawSessions = [];
+    const archivedOrTerminal: typeof rawSessions = [];
+    for (const session of rawSessions) {
+      if (!session.archived && (!session.status || !isTerminal(session.status))) activeSessions.push(session);
+      else archivedOrTerminal.push(session);
+    }
+    const sessions = [...activeSessions, ...archivedOrTerminal];
     const batchSize = Math.max(1, options.batchSize ?? 64);
     for (let index = 0; index < sessions.length; index += batchSize) {
       if (!options.isCurrent()) return false;

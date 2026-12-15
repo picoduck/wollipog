@@ -2663,7 +2663,10 @@ function scheduleReconnect(): void {
 const campaignLaunchInspections = new CampaignLaunchInspections();
 const preferenceSyncQueue = new SessionPreferenceSyncQueue(
   (sessionId, update) => sessions.applySyncedPreferences(sessionId, update),
-  { onError: (sessionId, error) => log(`preference sync failed for ${sessionId}: ${errText(error)}`) },
+  {
+    isPrioritySession: (sessionId) => sessions.isPreferenceSyncPriority(sessionId),
+    onError: (sessionId, error) => log(`preference sync failed for ${sessionId}: ${errText(error)}`),
+  },
 );
 
 function runCommandTask(kind: string, task: Promise<void>): void {

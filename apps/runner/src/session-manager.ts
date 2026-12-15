@@ -15039,6 +15039,15 @@ export class SessionManager {
     }
   }
 
+  /** Memory-only check for sessions that are live or non-terminal (eligible for automatic resume
+   * or background continuation) so preference sync drains and persists them ahead of archived
+   * backlogs (#5219). */
+  isPreferenceSyncPriority(sessionId: string): boolean {
+    if (this.active.has(sessionId)) return true;
+    const status = this.store.cachedStatus(sessionId);
+    return status !== undefined && status !== "stopped" && status !== "completed" && status !== "failed";
+  }
+
   /** Apply one or more synced session preferences in a single metadata read/patch pass (#5219).
    * Unchanged values perform zero metadata writes; changed values become visible to `readMeta()`
    * immediately and persist off the event loop via SessionStore's bounded background flush queue. */

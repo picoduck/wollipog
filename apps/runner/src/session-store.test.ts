@@ -1796,22 +1796,64 @@ test("an older background event fsync cannot clear the dirty marker of a later a
   }
 });
 
-test("shutdown flushAll prioritizes event-dirty sessions and bounds pure preference-only fsyncs (#5219)", () => {
+test("shutdown flushAll prioritizes event-dirty sessions and bounds both queued and in-flight preference-only fsyncs (#5219)", async (t) => {
   const { store, root } = tmpStore();
   try {
-    store.create(meta({ sessionId: "s_active" }));
-    for (let i = 0; i < 6; i++) store.create(meta({ sessionId: `s_pref_${i}` }));
-    store.appendEvent("s_active", { kind: "agent_message", text: "important" });
-    for (let i = 0; i < 6; i++) store.patchMeta(`s_pref_${i}`, { agentQuestions: "structured" });
+    store.create(meta({ sessionId: "s_active", status: "idle" }));
+    store.create(meta({ sessionId: "s_resumable", status: "idle" }));
+    for (let i = 0; i < 6; i++) store.create(meta({ sessionId: `s_pref_${i}`, status: "stopped" }));
 
-    // Budget 0 ms: event-dirty s_active still flushes unconditionally, while pure preference-only
-    // entries stop immediately without exhausting a shutdown deadline.
+    // Hold all four in-flight background slots inside writeSyncedFileInBackground for preference-only writes.
+    const internals = store as unknown as FlushInternals & {
+      writeSyncedFileInBackground(path: string, contents: string): Promise<void>;
+    };
+    const originalWrite = internals.writeSyncedFileInBackground.bind(store);
+    let releaseAll!: () => void;
+    const gate = new Promise<void>((resolve) => { releaseAll = resolve; });
+    let entered = 0;
+    let allFourEntered!: () => void;
+    const fourHeld = new Promise<void>((resolve) => { allFourEntered = resolve; });
+    internals.writeSyncedFileInBackground = async (path: string, contents: string) => {
+      entered++;
+      if (entered === 4) allFourEntered();
+      if (entered <= 4) await gate;
+      return originalWrite(path, contents);
+    };
+
+    for (let i = 0; i < 6; i++) store.patchMeta(`s_pref_${i}`, { agentQuestions: "structured" });
+    await fourHeld;
+    store.appendEvent("s_active", { kind: "agent_message", text: "important" });
+
+    const fsyncs = countSyncFsyncs(t);
+    // Budget 0 ms: event-dirty s_active flushes unconditionally (3 sync fsyncs: events, meta tmp, dir),
+    // while all 4 in-flight AND 2 queued preference-only sessions perform zero synchronous fsyncs.
     store.flushAll({ preferenceBudgetMs: 0 });
     assert.equal(diskMeta(root, "s_active").seq, 1, "active event-dirty session always flushes");
-    assert.equal(diskMeta(root, "s_pref_0").agentQuestions, undefined, "pure preference-only entries respect the budget");
-    // Unbounded flushAll still persists every remaining preference.
-    store.flushAll();
-    assert.equal(diskMeta(root, "s_pref_5").agentQuestions, "structured");
+    assert.equal(fsyncs.count, 3, "in-flight preference-only writes must not bypass preferenceBudgetMs");
+    for (let i = 0; i < 6; i++) {
+      assert.equal(diskMeta(root, `s_pref_${i}`).agentQuestions, undefined);
+    }
+
+    releaseAll();
+    // Wait for held background promises to settle, then verify non-terminal/resumable sessions
+    // flush ahead of stopped backlog entries under a tight budget.
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    const store2 = new SessionStore(root);
+    store2.create(meta({ sessionId: "s_stopped_0", status: "stopped" }));
+    store2.create(meta({ sessionId: "s_stopped_1", status: "stopped" }));
+    store2.patchMeta("s_stopped_0", { agentQuestions: "structured" });
+    store2.patchMeta("s_stopped_1", { agentQuestions: "structured" });
+    store2.patchMeta("s_resumable", { agentQuestions: "none" });
+    // Record flush order directly: s_resumable (idle) must flush before stopped backlog sessions.
+    const flushedOrder: string[] = [];
+    const origFlush = store2.flush.bind(store2);
+    store2.flush = (id: string) => {
+      flushedOrder.push(id);
+      origFlush(id);
+    };
+    store2.flushAll({ preferenceBudgetMs: 10_000 });
+    assert.equal(flushedOrder[0], "s_resumable", "resumable non-terminal session flushes ahead of stopped backlog");
+    assert.equal(diskMeta(root, "s_resumable").agentQuestions, "none");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
