@@ -9,6 +9,7 @@ import { startControlPlaneProcess } from "@wollipog/test-support/control-plane-p
 import {
   DEFAULT_ORCHESTRATOR_DEFAULTS,
   PROTOCOL_VERSION,
+  RUNNER_CAPABILITY_MIN_PROTOCOL,
   WOLLIPOG_AGENT_ACTOR_SESSION_HEADER,
   queueHoldRecoveryAction,
   worktreeRecoveryAction,
@@ -49,6 +50,8 @@ const WORKTREE_RECOVERY: WorktreeRecoveryView = {
 test("hold advice an agent credential reads names exactly the tools its routes admit (#1863)", { timeout: 60_000 }, async () => {
   const root = mkdtempSync(join(tmpdir(), "hold-advice-route-"));
   const database = join(root, "control-plane.db");
+  const deviceToken = "hold-advice-device-token";
+  const recoveryVersion = RUNNER_CAPABILITY_MIN_PROTOCOL.worktreeBranchRecovery;
 
   // worker ─┬─ worker-queue  (restart-only queue hold)
   //         └─ worker-wt     (worktree recovery)
@@ -63,6 +66,12 @@ test("hold advice an agent credential reads names exactly the tools its routes a
   const seed = ControlPlaneDb.open(database);
   try {
     const local = seed.localIdentityContext();
+    seed.createDevice({ id: "device_hold", name: "Hold Device", tokenHash: hashToken(deviceToken), now: Date.now() });
+    seed.registerRunner({ runnerId: "legacy", hostname: "old", os: "linux", version: "test", agents: [], workspaces: [] },
+      1, recoveryVersion - 1);
+    seed.createSession({ id: "legacy-wt", runnerId: "legacy", workspaceId: null, agentId: null, title: "Legacy",
+      useWorktree: true, driver: "codex-app-server", config: {},
+      scope: { organizationId: local.organizationId, owner: { kind: "user", userId: local.userId } }, now: 2 });
     seed.registerRunner({ runnerId: "r", hostname: "test", os: "linux", version: "test", agents: [], workspaces: [] }, 1, PROTOCOL_VERSION);
     for (const [id, parentSessionId, orchestrator] of sessions) {
       seed.createSession({ id, parentSessionId, runnerId: "r", workspaceId: null, agentId: null, title: id,
@@ -176,6 +185,25 @@ test("hold advice an agent credential reads names exactly the tools its routes a
     const switchBranch = await call("orch", "POST", "/api/sessions/orch-wt/worktrees/recover-branch",
       { recoveryId: WORKTREE_RECOVERY.recoveryId, method: "switch_back" });
     assert.ok([401, 403].includes(switchBranch.status), "agent worktree selection does not authorize branch switches");
+
+    // A person can reach recovery, but an unsupported operation must never reach an older runner.
+    const recover = (id: string, recoveryId: string, method: string) =>
+      fetch(`http://127.0.0.1:${port}/api/sessions/${id}/worktrees/recover-branch`, {
+        method: "POST", signal: AbortSignal.timeout(5000),
+        headers: { authorization: `Bearer ${deviceToken}`, "content-type": "application/json" },
+        body: JSON.stringify({ recoveryId, method }),
+      });
+    for (const [id, method] of [["", "switch_back"], ["x".repeat(129), "own_worktree"], ["wr-1", "other"]] as const) {
+      assert.equal((await recover("orch-wt", id, method)).status, 400);
+    }
+    for (const method of ["switch_back", "own_worktree"]) {
+      const legacy = await recover("legacy-wt", "wr-1", method);
+      assert.equal(legacy.status, 409);
+      const refusal = await legacy.json() as Record<string, unknown>;
+      assert.match(String(refusal.error), /worktree branch recovery/u);
+      assert.equal(refusal.requiredRunnerProtocolVersion, recoveryVersion);
+      assert.equal(refusal.runnerProtocolVersion, recoveryVersion - 1);
+    }
 
     // The controlling Orchestrator reading its direct child may take every action: it reads
     // exactly what the server writes for everyone.

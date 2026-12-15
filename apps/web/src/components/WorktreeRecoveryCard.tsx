@@ -364,6 +364,7 @@ export function WorktreeRecoveryCard({
         {recovery.currentBranch ? <>
           This worktree is on <code>{recovery.currentBranch}</code> instead of <code>{recovery.expectedBranch}</code>.
           {" "}Both branch actions restore the recorded branch and keep your commits.
+          {" "}Recover the worktree to retry messages marked <strong>Not Sent</strong>.
         </> : <>
           The worktree for <code>{recovery.expectedBranch}</code> is gone, so messages marked <strong>Not Sent</strong>
           {" "}wait until this session has a worktree.

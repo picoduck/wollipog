@@ -821,7 +821,7 @@ test("selecting a newer worktree while a dequeued continuation awaits pre-submis
     },
   }, async ({ manager, store, sessionId, fake }) => {
     const internals = manager as unknown as {
-      persistedWorktreeFailure: (meta: unknown, path: string, branch: string) => Promise<string | null>;
+      persistedWorktreeFailure: SessionManager["persistedWorktreeFailure"];
       worktreeIsolationNotice: (meta: unknown, path: string) => Promise<SessionWorktreeIsolationNotice>;
     };
     const origProof = internals.persistedWorktreeFailure.bind(manager);
@@ -886,7 +886,7 @@ test("stopping a session while a stale continuation discards its prepared checkp
     },
   }, async ({ manager, store, sessionId, fake, sent }) => {
     const internals = manager as unknown as {
-      persistedWorktreeFailure: (meta: unknown, path: string, branch: string) => Promise<string | null>;
+      persistedWorktreeFailure: SessionManager["persistedWorktreeFailure"];
       worktreeIsolationNotice: (meta: unknown, path: string) => Promise<SessionWorktreeIsolationNotice>;
       active: Map<string, { running: boolean }>;
     };

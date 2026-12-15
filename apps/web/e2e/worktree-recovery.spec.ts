@@ -129,6 +129,7 @@ for (const [width, height] of [[1440, 900], [360, 800]] as const) {
       await page.goto(url + state);
       await expect(notice).toContainText("feature/preserve-");
       await expect(notice).toContainText("feature/restore-");
+      await expect(notice).toContainText("Recover the worktree to retry messages marked Not Sent.");
       await expect(notice).not.toContainText("is gone");
       await expect(page.getByRole("button", { name: "Retry Message" })).toBeDisabled();
       if (width === 360) await notice.getByRole("button", { name: "Recover Worktree…" }).click();

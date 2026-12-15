@@ -6633,7 +6633,7 @@ test("cancelling automatic identity verification cannot publish or claim capacit
       dataDir, 1,
     );
     const internals = manager as unknown as {
-      persistedWorktreeFailure: (...args: unknown[]) => Promise<string | null>;
+      persistedWorktreeFailure: SessionManager["persistedWorktreeFailure"];
       admitted: Set<string>;
     };
     const originalProof = internals.persistedWorktreeFailure.bind(manager);
@@ -8205,7 +8205,7 @@ for (const [startInWorktree, switchDuringContinuation] of [
       const started = new Promise<void>((resolve) => { proofStarted = resolve; });
       const gate = new Promise<void>((resolve) => { releaseProof = resolve; });
       const internals = manager as unknown as {
-        persistedWorktreeFailure: (meta: SessionMeta, path: string, branch?: string) => Promise<string | null>;
+        persistedWorktreeFailure: SessionManager["persistedWorktreeFailure"];
       };
       const realProof = internals.persistedWorktreeFailure.bind(manager);
       let held = false;
@@ -9988,7 +9988,7 @@ test("a selection changed during live verification never sends in the old provid
     const internals = manager as unknown as {
       drain: (sessionId: string) => Promise<void>;
       rebindSelectedWorktree: (sessionId: string, entry: never) => Promise<void>;
-      persistedWorktreeFailure: (meta: SessionMeta, path: string, branch?: string) => Promise<string | null>;
+      persistedWorktreeFailure: SessionManager["persistedWorktreeFailure"];
     };
     const realDrain = internals.drain.bind(manager);
     let promptFinished = false;
