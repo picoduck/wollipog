@@ -259,13 +259,20 @@ test("onCommit ignores empty transactions, rollbacks, and zero-change writes whi
     db.exec("UPDATE items SET value='nope' WHERE id='missing'");
     assert.equal(commits, 3, "zero-change exec UPDATE does not notify");
 
-    // Rolled-back savepoint (in separate calls) must not notify on RELEASE.
+    // Rolled-back savepoint (in separate calls) must not notify on RELEASE, including quoted names with spaces.
     db.exec("SAVEPOINT s");
     db.prepare("INSERT INTO items(id, value) VALUES ('sp-rolled-back', '1')").run();
     db.exec("ROLLBACK TO s");
     db.exec("RELEASE s");
     assert.equal(commits, 3, "rolled-back root savepoint does not notify");
     assert.equal((db.prepare("SELECT COUNT(*) AS n FROM items WHERE id='sp-rolled-back'").get() as { n: number }).n, 0);
+
+    db.exec('SAVEPOINT "receipt replay"');
+    db.prepare("INSERT INTO items(id, value) VALUES ('sp-quoted', '1')").run();
+    db.exec('ROLLBACK TO "receipt replay"');
+    db.exec('RELEASE "receipt replay"');
+    assert.equal(commits, 3, "rolled-back quoted savepoint with whitespace does not notify");
+    assert.equal((db.prepare("SELECT COUNT(*) AS n FROM items WHERE id='sp-quoted'").get() as { n: number }).n, 0);
 
     // Rolled-back inner savepoint preserves outer transaction's write notification on COMMIT.
     db.exec("BEGIN IMMEDIATE");
@@ -279,15 +286,60 @@ test("onCommit ignores empty transactions, rollbacks, and zero-change writes whi
     assert.equal(commits, 4, "outer committed write still notifies once");
 
     // Duplicate INSERT OR IGNORE on an AUTOINCREMENT table advances sqlite_sequence and commits
-    // a WAL frame despite reporting changes=0; onCommit must still fire.
+    // a WAL frame despite reporting changes=0 or empty RETURNING; onCommit must still fire.
     native.exec("CREATE TABLE events(seq INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT UNIQUE)");
     native.exec("INSERT INTO events(event_id) VALUES ('dup')");
     db.exec("BEGIN IMMEDIATE");
     const dupChanges = Number(db.prepare("INSERT OR IGNORE INTO events(event_id) VALUES ('dup')").run().changes);
     db.exec("COMMIT");
     assert.equal(dupChanges, 0);
-    assert.equal(commits, 5, "AUTOINCREMENT duplicate INSERT OR IGNORE still notifies commit");
+    assert.equal(commits, 5, "AUTOINCREMENT duplicate INSERT OR IGNORE (.run) still notifies commit");
+
+    assert.deepEqual(db.prepare("INSERT OR IGNORE INTO events(event_id) VALUES ('dup') RETURNING seq").all(), []);
+    assert.equal(commits, 6, "AUTOINCREMENT duplicate INSERT OR IGNORE RETURNING (.all) still notifies commit");
+
+    assert.equal(db.prepare("INSERT OR IGNORE INTO events(event_id) VALUES ('dup') RETURNING seq").get(), undefined);
+    assert.equal(commits, 7, "AUTOINCREMENT duplicate INSERT OR IGNORE RETURNING (.get) still notifies commit");
   } finally {
     native.close();
+  }
+});
+
+test("deferred BEGIN + INSERT OR IGNORE never reads sqlite_sequence before write admission", () => {
+  const dir = mkdtempSync(join(tmpdir(), "wollipog-runner-persistence-deferred-"));
+  const path = join(dir, "deferred.db");
+  const native = new DatabaseSync(path);
+  const other = new DatabaseSync(path);
+  try {
+    native.exec("PRAGMA journal_mode=WAL; CREATE TABLE source(v TEXT); INSERT INTO source VALUES ('x'); CREATE TABLE archive(v TEXT UNIQUE); CREATE TABLE competing(v INTEGER); CREATE TABLE seq_seed(id INTEGER PRIMARY KEY AUTOINCREMENT); INSERT INTO seq_seed DEFAULT VALUES;");
+    const origPrepare = native.prepare.bind(native);
+    let injected = false;
+    native.prepare = ((sql: string) => {
+      const stmt = origPrepare(sql);
+      if (sql.includes("FROM sqlite_sequence")) {
+        const origGet = stmt.get.bind(stmt);
+        stmt.get = ((...args: Parameters<typeof origGet>) => {
+          const row = origGet(...args);
+          if (!injected && native.isTransaction) {
+            injected = true;
+            other.exec("INSERT INTO competing VALUES (1)");
+          }
+          return row;
+        }) as typeof stmt.get;
+      }
+      return stmt;
+    }) as typeof native.prepare;
+    let commits = 0;
+    const db = runnerRetryConnection(native, () => { commits++; });
+    db.exec("BEGIN");
+    db.prepare("INSERT OR IGNORE INTO archive(v) SELECT v FROM source").run();
+    db.exec("COMMIT");
+    assert.equal((db.prepare("SELECT COUNT(*) AS n FROM archive").get() as { n: number }).n, 1);
+    assert.equal(commits, 1);
+    assert.equal(injected, false, "deferred INSERT OR IGNORE that inserted rows did not probe sqlite_sequence");
+  } finally {
+    other.close();
+    native.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

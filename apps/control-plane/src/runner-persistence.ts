@@ -52,17 +52,73 @@ function retry<T>(work: () => T): T {
 }
 
 const WRITE_STMT_SQL = /^\s*(?:INSERT|UPDATE|DELETE|REPLACE|WITH\b[\s\S]*?\b(?:INSERT|UPDATE|DELETE|REPLACE))\b/i;
+const INSERT_STMT_SQL = /^\s*(?:INSERT|WITH\b[\s\S]*?\bINSERT)\b/i;
 const IGNORABLE_INSERT_SQL = /\bINSERT\s+OR\s+IGNORE\b|\bON\s+CONFLICT\b[\s\S]*?\bDO\s+NOTHING\b/i;
 const EXEC_DML_SQL = /\b(?:INSERT|UPDATE|DELETE|REPLACE)\b/i;
 const EXEC_DDL_SQL = /\b(?:CREATE|DROP|ALTER|VACUUM|PRAGMA\s+incremental_vacuum)\b/i;
-const SAVEPOINT_SQL = /^\s*SAVEPOINT\s+([^\s;]+)\s*$/i;
-const ROLLBACK_TO_SQL = /^\s*ROLLBACK(?:\s+TRANSACTION)?\s+TO(?:\s+SAVEPOINT)?\s+([^\s;]+)\s*$/i;
-const RELEASE_SQL = /^\s*RELEASE(?:\s+SAVEPOINT)?\s+([^\s;]+)\s*$/i;
+const SQL_IDENT = `(?:"(?:""|[^"])*"|\`(?:\`\`|[^\`])*\`|\\[[^\\]]*\\]|'(?:''|[^'])*'|[^\\s;"'\`\\[\\]]+)`;
+const BEGIN_IMMEDIATE_SQL = /^\s*BEGIN\s+(?:IMMEDIATE|EXCLUSIVE)(?:\s+TRANSACTION)?\s*$/i;
+const BEGIN_DEFERRED_SQL = /^\s*BEGIN(?:\s+DEFERRED)?(?:\s+TRANSACTION)?\s*$/i;
+const SAVEPOINT_SQL = new RegExp(`^\\s*SAVEPOINT\\s+(${SQL_IDENT})\\s*$`, "i");
+const ROLLBACK_TO_SQL = new RegExp(`^\\s*ROLLBACK(?:\\s+TRANSACTION)?\\s+TO(?:\\s+SAVEPOINT)?\\s+(${SQL_IDENT})\\s*$`, "i");
+const RELEASE_SQL = new RegExp(`^\\s*RELEASE(?:\\s+SAVEPOINT)?\\s+(${SQL_IDENT})\\s*$`, "i");
 const ROLLBACK_SQL = /^\s*ROLLBACK(?:\s+TRANSACTION)?\s*$/i;
 const COMMIT_SQL = /^\s*(?:COMMIT|END)(?:\s+TRANSACTION)?\s*$/i;
 
 function normalizeSavepointName(raw: string): string {
-  return raw.replace(/^["'`[]|["'`\]]$/g, "").toLowerCase();
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('"') && trimmed.endsWith('"')) return trimmed.slice(1, -1).replace(/""/g, '"').toLowerCase();
+  if (trimmed.startsWith("`") && trimmed.endsWith("`")) return trimmed.slice(1, -1).replace(/``/g, "`").toLowerCase();
+  if (trimmed.startsWith("'") && trimmed.endsWith("'")) return trimmed.slice(1, -1).replace(/''/g, "'").toLowerCase();
+  if (trimmed.startsWith("[") && trimmed.endsWith("]")) return trimmed.slice(1, -1).toLowerCase();
+  return trimmed.toLowerCase();
+}
+
+function splitSqlStatements(sql: string): string[] {
+  const parts: string[] = [];
+  let start = 0;
+  let i = 0;
+  while (i < sql.length) {
+    const ch = sql[i]!;
+    if (ch === "'" || ch === '"' || ch === "`") {
+      i++;
+      while (i < sql.length) {
+        if (sql[i] === ch) {
+          if (sql[i + 1] === ch) { i += 2; continue; }
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (ch === "[") {
+      i++;
+      while (i < sql.length && sql[i] !== "]") i++;
+      if (i < sql.length) i++;
+      continue;
+    }
+    if (ch === "-" && sql[i + 1] === "-") {
+      i += 2;
+      while (i < sql.length && sql[i] !== "\n") i++;
+      continue;
+    }
+    if (ch === "/" && sql[i + 1] === "*") {
+      i += 2;
+      while (i < sql.length && !(sql[i] === "*" && sql[i + 1] === "/")) i++;
+      if (i < sql.length) i += 2;
+      continue;
+    }
+    if (ch === ";") {
+      const part = sql.slice(start, i).trim();
+      if (part) parts.push(part);
+      start = i + 1;
+    }
+    i++;
+  }
+  const tail = sql.slice(start).trim();
+  if (tail) parts.push(tail);
+  return parts;
 }
 
 /** Native SQLite methods require their original receiver. Only single prepared operations and
@@ -71,6 +127,9 @@ function normalizeSavepointName(raw: string): string {
  * connection (autocommit or committed transaction), never on empty transactions or rollbacks. */
 export function runnerRetryConnection(database: DatabaseSync, onCommit?: () => void): DatabaseSync {
   let pendingWrite = false;
+  let txImmediate = false;
+  let seqDirty = false;
+  let lastSeqSum: number | null = null;
   const savepoints: Array<{ name: string; hadPendingWrite: boolean }> = [];
   let totalChangesStmt: ReturnType<DatabaseSync["prepare"]> | null = null;
   let sequenceSumStmt: ReturnType<DatabaseSync["prepare"]> | null = null;
@@ -94,19 +153,44 @@ export function runnerRetryConnection(database: DatabaseSync, onCommit?: () => v
       return 0;
     }
   };
-  const recordWrite = () => {
+  if (onCommit && !database.isTransaction) {
+    lastSeqSum = readSequenceSum();
+  }
+  const recordWrite = (fromInsert = false) => {
     if (!onCommit) return;
+    if (fromInsert) seqDirty = true;
     if (database.isTransaction) pendingWrite = true;
     else {
       pendingWrite = false;
+      txImmediate = false;
       savepoints.length = 0;
       onCommit();
     }
   };
-  const finishExec = (sql: string, dmlChanged: boolean) => {
+  const sequenceAdvanced = (seqBefore: number | null): boolean => {
+    const seqAfter = readSequenceSum();
+    if (seqBefore !== null) {
+      lastSeqSum = seqAfter;
+      seqDirty = false;
+      return seqAfter !== seqBefore;
+    }
+    const changed = seqAfter > 0 && (seqDirty || lastSeqSum === null || seqAfter !== lastSeqSum);
+    lastSeqSum = seqAfter;
+    seqDirty = false;
+    return changed;
+  };
+  const finishExec = (sql: string, dmlChanged: boolean, upgradedToImmediate = false) => {
     if (!onCommit) return;
-    const parts = sql.split(";").map((part) => part.trim()).filter(Boolean);
+    const parts = splitSqlStatements(sql);
     for (const part of parts) {
+      if (upgradedToImmediate || BEGIN_IMMEDIATE_SQL.test(part)) {
+        txImmediate = true;
+        continue;
+      }
+      if (BEGIN_DEFERRED_SQL.test(part)) {
+        txImmediate = false;
+        continue;
+      }
       let match = SAVEPOINT_SQL.exec(part);
       if (match) {
         savepoints.push({ name: normalizeSavepointName(match[1]!), hadPendingWrite: pendingWrite });
@@ -138,10 +222,12 @@ export function runnerRetryConnection(database: DatabaseSync, onCommit?: () => v
       if (ROLLBACK_SQL.test(part)) {
         savepoints.length = 0;
         pendingWrite = false;
+        txImmediate = false;
         continue;
       }
       if (COMMIT_SQL.test(part)) {
         savepoints.length = 0;
+        txImmediate = false;
         continue;
       }
       if (EXEC_DDL_SQL.test(part) || (dmlChanged && EXEC_DML_SQL.test(part))) {
@@ -150,6 +236,7 @@ export function runnerRetryConnection(database: DatabaseSync, onCommit?: () => v
     }
     if (!database.isTransaction) {
       savepoints.length = 0;
+      txImmediate = false;
       if (pendingWrite) {
         pendingWrite = false;
         onCommit();
@@ -161,27 +248,33 @@ export function runnerRetryConnection(database: DatabaseSync, onCommit?: () => v
     const nativeGet = statement.get;
     const nativeAll = statement.all;
     const isWriteSql = Boolean(onCommit && WRITE_STMT_SQL.test(sql));
+    const isInsertSql = Boolean(onCommit && INSERT_STMT_SQL.test(sql));
     const isIgnorableInsert = Boolean(onCommit && IGNORABLE_INSERT_SQL.test(sql));
     const wrapMethod = (fn: (...args: unknown[]) => unknown, kind: "run" | "get" | "all") => (...args: unknown[]) => {
       // INSERT OR IGNORE / ON CONFLICT DO NOTHING on an AUTOINCREMENT table can advance
-      // sqlite_sequence and commit a WAL frame while reporting changes=0 (#5191).
-      const trackSequence = kind === "run" && isIgnorableInsert && !(database.isTransaction && pendingWrite);
-      const seqBefore = trackSequence ? readSequenceSum() : 0;
+      // sqlite_sequence and commit a WAL frame while reporting changes=0 or empty RETURNING
+      // (#5191). Never read sqlite_sequence before a statement inside a deferred transaction:
+      // a pre-read would open a WAL read snapshot before the statement acquires write intent.
+      const checkSequence = isIgnorableInsert && !(database.isTransaction && pendingWrite);
+      const canReadSeqBefore = checkSequence && (!database.isTransaction || txImmediate);
+      const seqBefore = canReadSeqBefore ? readSequenceSum() : null;
       const result = context.getStore()?.active
         ? retry(() => Reflect.apply(fn, statement, args))
         : Reflect.apply(fn, statement, args);
       if (onCommit) {
+        let rowChanged = false;
         if (kind === "run") {
-          const changes = result && typeof result === "object"
-            ? Number((result as { changes?: number | bigint }).changes ?? 0)
-            : 0;
-          if (changes > 0 || (trackSequence && readSequenceSum() !== seqBefore)) {
-            recordWrite();
-          }
+          rowChanged = Boolean(
+            result && typeof result === "object" &&
+            Number((result as { changes?: number | bigint }).changes ?? 0) > 0,
+          );
         } else if (isWriteSql) {
-          if (kind === "get" ? result !== undefined : Array.isArray(result) && result.length > 0) {
-            recordWrite();
-          }
+          rowChanged = kind === "get" ? result !== undefined : Array.isArray(result) && result.length > 0;
+        }
+        if (rowChanged) {
+          recordWrite(isInsertSql);
+        } else if (checkSequence && sequenceAdvanced(seqBefore)) {
+          recordWrite(false);
         }
       }
       return result;
@@ -215,7 +308,9 @@ export function runnerRetryConnection(database: DatabaseSync, onCommit?: () => v
       // Runner frames intend to persist state. Acquire write intent before any reads, so
       // contention happens at a replayable boundary, before transaction side effects.
       if (context.getStore()?.active && /^\s*BEGIN(?: DEFERRED)?(?: TRANSACTION)?\s*;?\s*$/i.test(sql)) {
-        return retry(() => bound("BEGIN IMMEDIATE"));
+        const result = retry(() => bound("BEGIN IMMEDIATE"));
+        finishExec(sql, false, true);
+        return result;
       }
       const savepoint = context.getStore()?.active && /^\s*SAVEPOINT\s+([a-z_][a-z0-9_]*)\s*;?\s*$/i.exec(sql);
       if (savepoint) {
@@ -236,12 +331,16 @@ export function runnerRetryConnection(database: DatabaseSync, onCommit?: () => v
         return;
       }
       const checkDml = Boolean(onCommit && EXEC_DML_SQL.test(sql));
+      // SELECT total_changes() reads no table and starts no WAL read snapshot.
       const changesBefore = checkDml ? readTotalChanges() : 0;
-      const seqBefore = checkDml ? readSequenceSum() : 0;
+      const checkSeq = Boolean(checkDml && IGNORABLE_INSERT_SQL.test(sql));
+      const seqBefore = checkSeq && (!database.isTransaction || txImmediate) ? readSequenceSum() : null;
       const result = /^\s*(?:BEGIN(?: IMMEDIATE)?|COMMIT)\s*;?\s*$/i.test(sql)
         ? retry(() => bound(sql))
         : bound(sql);
-      const dmlChanged = checkDml && (readTotalChanges() !== changesBefore || readSequenceSum() !== seqBefore);
+      const rowChanged = checkDml && readTotalChanges() !== changesBefore;
+      if (rowChanged && INSERT_STMT_SQL.test(sql)) seqDirty = true;
+      const dmlChanged = rowChanged || (checkSeq && sequenceAdvanced(seqBefore));
       finishExec(sql, dmlChanged);
       return result;
     };

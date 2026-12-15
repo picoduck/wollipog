@@ -520,10 +520,15 @@ test("idle checkpointer skips repeated WAL checkpoints, backs off wakes, and wak
 
   const h = open(t, { intervalMs: 10, maxIdleIntervalMs: 2_000, stallAfterMs: 12_000 });
   await until(() => has(h.events, "online"), "the worker to start");
-  const internals = h.checkpointer as unknown as { passes: Int32Array | null; idle: Int32Array | null };
+  const internals = h.checkpointer as unknown as {
+    passes: Int32Array | null;
+    idle: Int32Array | null;
+    writeSeq: Int32Array | null;
+  };
   const counters = () => ({
     heartbeats: Atomics.load(internals.passes!, 0),
     checkpoints: Atomics.load(internals.passes!, 1),
+    writeSeq: Atomics.load(internals.writeSeq!, 0),
   });
 
   // Let backoff ramp well past 500 ms (10 -> 20 -> 40 -> 80 -> 160 -> 320 -> 640 ms).
@@ -557,15 +562,17 @@ test("idle checkpointer skips repeated WAL checkpoints, backs off wakes, and wak
   await until(() => counters().heartbeats > hbBeforeIdleTick, "backed-off heartbeat tick", 3_000);
   assert.equal(Atomics.load(internals.idle!, 0), 1, "worker is in idle backoff");
 
-  // Empty atomic transactions and rolled-back savepoints must not wake the backed-off worker.
-  const beforeNoop = counters().checkpoints;
+  // Empty atomic transactions and rolled-back savepoints must not increment writeSeq or wake the worker.
+  const beforeNoop = counters();
   h.db.campaignBudgetTransaction(() => {});
   h.db.raw().exec("SAVEPOINT empty_sp");
   h.db.raw().prepare("INSERT INTO control_plane_metadata(key, value) VALUES('rolled_back_sp', '1')").run();
   h.db.raw().exec("ROLLBACK TO empty_sp");
   h.db.raw().exec("RELEASE empty_sp");
   await sleep(100);
-  assert.equal(counters().checkpoints, beforeNoop, "empty tx and rolled-back savepoint do not wake worker");
+  assert.equal(counters().writeSeq, beforeNoop.writeSeq,
+    "empty tx and rolled-back savepoint do not signal notifyWrite");
+  assert.equal(counters().checkpoints, beforeNoop.checkpoints, "empty tx and rolled-back savepoint do not wake worker");
   assert.equal(Atomics.load(internals.idle!, 0), 1, "worker remains in idle backoff");
 
   // Direct autocommit write (markOffline) must wake the worker well before the >1s next idle poll.
