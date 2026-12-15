@@ -524,6 +524,68 @@ const EMPTY_PENDING_APPROVALS: readonly PendingApproval[] = [];
  */
 const sessionStructuralTokens = new WeakMap<SessionView, object>();
 const sessionsStructuralTokens = new WeakMap<ReadonlyMap<string, SessionView>, object>();
+let nextSessionsRevision = 1;
+const sessionsRevisions = new WeakMap<ReadonlyMap<string, SessionView>, number>();
+
+export interface SessionMapSingleDelta {
+  prevRevision: number;
+  prevStructuralToken: object | undefined;
+  sessionId: string;
+  prevSession: SessionView | undefined;
+  nextSession: SessionView | undefined;
+}
+
+const sessionMapSingleDeltas = new WeakMap<ReadonlyMap<string, SessionView>, SessionMapSingleDelta>();
+
+function sessionsRevision(sessions: ReadonlyMap<string, SessionView>): number {
+  let revision = sessionsRevisions.get(sessions);
+  if (revision === undefined) {
+    revision = nextSessionsRevision;
+    nextSessionsRevision += 1;
+    sessionsRevisions.set(sessions, revision);
+  }
+  return revision;
+}
+
+function recordSingleSessionMapDelta(
+  prev: ReadonlyMap<string, SessionView>,
+  next: ReadonlyMap<string, SessionView>,
+  sessionId: string,
+  prevSession: SessionView | undefined,
+  nextSession: SessionView | undefined,
+): void {
+  sessionMapSingleDeltas.set(next, {
+    prevRevision: sessionsRevision(prev),
+    prevStructuralToken: sessionsStructuralTokens.get(prev),
+    sessionId,
+    prevSession,
+    nextSession,
+  });
+}
+
+/** O(1) structural-token equality for two store-owned session maps (never iterates entries). */
+export function sameSessionsStructuralToken(
+  a: ReadonlyMap<string, SessionView>,
+  b: ReadonlyMap<string, SessionView>,
+): boolean {
+  if (a === b) return true;
+  const leftToken = sessionsStructuralTokens.get(a);
+  return leftToken !== undefined && leftToken === sessionsStructuralTokens.get(b);
+}
+
+/** Returns the single-session delta from `prev` (or a streaming-only successor of `prev`) to `next`, if any. */
+export function singleSessionMapDeltaFrom(
+  prev: ReadonlyMap<string, SessionView>,
+  next: ReadonlyMap<string, SessionView>,
+): SessionMapSingleDelta | undefined {
+  const delta = sessionMapSingleDeltas.get(next);
+  if (!delta) return undefined;
+  if (delta.prevRevision === sessionsRevision(prev)) return delta;
+  if (delta.prevStructuralToken !== undefined && delta.prevStructuralToken === sessionsStructuralTokens.get(prev)) {
+    return delta;
+  }
+  return undefined;
+}
 
 function sameJsonValue(a: unknown, b: unknown): boolean {
   if (a === b) return true;
@@ -1393,6 +1455,7 @@ function reducer(state: State, action: Action): State {
             }
           }
           sessions.set(msg.session.id, session);
+          recordSingleSessionMapDelta(state.sessions, sessions, msg.session.id, previousSession, session);
           state.activity.set(msg.session.id, reconcileSessionActivity(
             state.activity.get(msg.session.id),
             previousSession,
@@ -1460,7 +1523,9 @@ function reducer(state: State, action: Action): State {
         }
         case "session_removed": {
           const sessions = new Map(state.sessions);
+          const removedSession = sessions.get(msg.sessionId);
           sessions.delete(msg.sessionId);
+          recordSingleSessionMapDelta(state.sessions, sessions, msg.sessionId, removedSession, undefined);
           const reminders = new Map(state.reminders);
           reminders.delete(msg.sessionId);
           const events = new Map(state.events);
@@ -1572,7 +1637,9 @@ function reducer(state: State, action: Action): State {
             // reach this non-relevant branch still holding a frozen cursor from the old epoch. Adopt
             // the new epoch AND drop that cursor, else reopening pages above a stale seq (issue #78).
             const sessions = new Map(state.sessions);
-            sessions.set(msg.sessionId, { ...currentSession, eventEpoch });
+            const updatedSession = { ...currentSession, eventEpoch };
+            sessions.set(msg.sessionId, updatedSession);
+            recordSingleSessionMapDelta(state.sessions, sessions, msg.sessionId, currentSession, updatedSession);
             return { ...state, sessions, ...invalidateRecoveryCursor(state, msg.sessionId) };
           }
           const events = new Map(state.events);
@@ -1594,7 +1661,9 @@ function reducer(state: State, action: Action): State {
           // Writer coalescing may move the matching metadata upsert after this durable reset. Move
           // the local row to the reset generation now so stale in-flight history cannot land first.
           const sessions = new Map(state.sessions);
-          sessions.set(msg.sessionId, { ...currentSession, eventEpoch });
+          const updatedSession = { ...currentSession, eventEpoch };
+          sessions.set(msg.sessionId, updatedSession);
+          recordSingleSessionMapDelta(state.sessions, sessions, msg.sessionId, currentSession, updatedSession);
           return {
             ...state, sessions, events, eventEpochs, eventHistory, eventWindows, ...recoveryReset,
           };
@@ -3111,18 +3180,27 @@ export function StoreProvider({
       const prev = previous.sessions;
       const cur = next.sessions;
       if (cur === prev) return;
-      for (const [id, s] of cur) {
-        const show = (payload: NotifyPayload) => notifier.show(payload, {
-          instanceId: connection.instanceId,
-          onClick: (id, attention) => {
-            const view = { name: "session" as const, id, ...(attention ? { attention } : {}) };
-            if (navigationRef.current?.activate) navigationRef.current.activate(view);
-            else store.navigate(view);
-          },
-        });
-        const statusPayload = notifyDecision(prev.get(id), s);
+      const show = (payload: NotifyPayload) => notifier.show(payload, {
+        instanceId: connection.instanceId,
+        onClick: (id, attention) => {
+          const view = { name: "session" as const, id, ...(attention ? { attention } : {}) };
+          if (navigationRef.current?.activate) navigationRef.current.activate(view);
+          else store.navigate(view);
+        },
+      });
+      const notifyFor = (prior: SessionView | undefined, current: SessionView) => {
+        if (prior === current) return;
+        const statusPayload = notifyDecision(prior, current);
         if (statusPayload) show(statusPayload);
-        for (const payload of backgroundDeliveryNotifyDecisions(prev.get(id), s)) show(payload);
+        for (const payload of backgroundDeliveryNotifyDecisions(prior, current)) show(payload);
+      };
+      const delta = singleSessionMapDeltaFrom(prev, cur);
+      if (delta) {
+        if (delta.nextSession) notifyFor(delta.prevSession, delta.nextSession);
+        return;
+      }
+      for (const [id, s] of cur) {
+        notifyFor(prev.get(id), s);
       }
     });
     return () => {

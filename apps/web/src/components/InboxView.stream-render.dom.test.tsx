@@ -609,6 +609,93 @@ test("cold expanded route preserves remembered New Session preset for legacy wor
   // Collapsing must resolve the exact same project preset in visible Inbox mode.
   await sharedView.render(null);
   assert.deepEqual(sharedPreset, expandedPresetAfterRename, "visible Inbox and expanded preset agree on shared location");
+
+  // 4. Unrelated durable project count updates (e.g. background session completion in another project)
+  // must not re-render expanded InboxView or change its resolved preset.
+  saveInstanceStorageValue(INBOX_SELECTION_STORAGE_KEY, JSON.stringify({
+    selectedSessionId: "s-alpha",
+    splitKey: "project:proj-alpha",
+    selectedBySplit: [],
+  }), "inbox-expanded-project-count-noop");
+  let countPreset: NewSessionPreset | undefined;
+  let presetCallbacks = 0;
+  const countView = await mountInbox("inbox-expanded-project-count-noop", [
+    makeSession("s-alpha", 3_000, { projectId: "proj-alpha" }),
+    makeSession("s-zeta", 2_000, { projectId: "proj-zeta" }),
+  ], {
+    initialExpandedId: "s-alpha",
+    snapshotOverrides: { capabilities: { projects: true }, projects: [projectAlpha, projectZeta] },
+    onShortcutNewSessionPresetChange: (preset) => {
+      countPreset = preset;
+      presetCallbacks += 1;
+    },
+  });
+  assert.equal(countPreset?.projectId, "proj-alpha");
+  presetCallbacks = 0;
+  let projectCountRenders = 0;
+  const stopProjectProbe = observeRenderProbe(INBOX_VIEW_PROBE, () => { projectCountRenders += 1; });
+  try {
+    await act(async () => {
+      countView.socket.push({
+        type: "session_upsert",
+        session: makeSession("s-zeta", 4_000, { projectId: "proj-zeta", status: "completed", column: "done" }),
+      });
+      countView.socket.push({
+        type: "project_upsert",
+        project: { ...projectZeta, activeSessionCount: 0, unarchivedSessionCount: 2, updatedAt: 4_000 },
+      });
+    });
+    assert.equal(projectCountRenders, 0, "unrelated count-only project_upsert must not re-render expanded InboxView");
+    assert.equal(presetCallbacks, 0, "unrelated count-only project_upsert must not churn the preset callback");
+    assert.equal(countPreset?.projectId, "proj-alpha");
+  } finally {
+    stopProjectProbe();
+  }
+});
+
+test("expanded legacy preset updates workspaceName when an earlier archived session returns (#5192)", async () => {
+  const legacyKey = workspaceLocationKey("runner-2", "ws-beta");
+  saveInstanceStorageValue(INBOX_SELECTION_STORAGE_KEY, JSON.stringify({
+    selectedSessionId: "s-late",
+    splitKey: legacyKey,
+    selectedBySplit: [],
+  }), "inbox-legacy-returning-name");
+  const earlyArchived = makeSession("s-early", 1_000, {
+    archived: true,
+    runnerId: "runner-2",
+    workspaceId: "ws-beta",
+    workspaceName: "Old Name",
+  });
+  const lateActive = makeSession("s-late", 2_000, {
+    archived: false,
+    runnerId: "runner-2",
+    workspaceId: "ws-beta",
+    workspaceName: "Old Name",
+  });
+  let latestPreset: NewSessionPreset | undefined;
+  const view = await mountInbox("inbox-legacy-returning-name", [
+    makeSession("s-other", 3_000, { runnerId: "runner-1", workspaceId: "ws-alpha", workspaceName: "Alpha" }),
+    earlyArchived,
+    lateActive,
+  ], {
+    initialExpandedId: "s-other",
+    snapshotOverrides: { capabilities: { projects: false } },
+    onShortcutNewSessionPresetChange: (preset) => { latestPreset = preset; },
+  });
+  assert.deepEqual(latestPreset, { runnerId: "runner-2", workspaceId: "ws-beta", projectName: "Old Name" });
+
+  // Unarchive the earlier session with an updated display name: Map order keeps s-early before s-late.
+  await act(async () => {
+    view.socket.push({
+      type: "session_upsert",
+      session: { ...earlyArchived, archived: false, workspaceName: "Renamed Workspace", updatedAt: 4_000 },
+    });
+  });
+  assert.deepEqual(latestPreset, { runnerId: "runner-2", workspaceId: "ws-beta", projectName: "Renamed Workspace" });
+  const expandedPreset = latestPreset;
+
+  await view.render(null);
+  assert.deepEqual(latestPreset, expandedPreset, "visible Inbox and expanded preset agree on returning session's updated workspaceName");
 });
 
 test("expanded legacy preset lookup avoids scanning or serializing a 2,000-session catalog on background updates (#5192)", async () => {
@@ -633,10 +720,12 @@ test("expanded legacy preset lookup avoids scanning or serializing a 2,000-sessi
 
   let inboxViewRenders = 0;
   let workspaceKeySerializations = 0;
-  let largeMapScans = 0;
+  let largeMapValuesCalls = 0;
+  let largeMapGetCalls = 0;
   const stopProbe = observeRenderProbe(INBOX_VIEW_PROBE, () => { inboxViewRenders += 1; });
   const originalStringify = JSON.stringify;
   const originalMapValues = Map.prototype.values;
+  const originalMapGet = Map.prototype.get;
   JSON.stringify = ((value: unknown, ...rest: unknown[]) => {
     if (Array.isArray(value) && value.length === 2 && typeof value[0] === "string" && typeof value[1] === "string") {
       workspaceKeySerializations += 1;
@@ -644,11 +733,15 @@ test("expanded legacy preset lookup avoids scanning or serializing a 2,000-sessi
     return (originalStringify as (...args: unknown[]) => string)(value, ...rest);
   }) as typeof JSON.stringify;
   Map.prototype.values = function patchedValues<K, V>(this: Map<K, V>) {
-    if (this.size >= 2_000) largeMapScans += 1;
+    if (this.size >= 2_000) largeMapValuesCalls += 1;
     return originalMapValues.call(this);
   };
+  Map.prototype.get = function patchedGet<K, V>(this: Map<K, V>, key: K) {
+    if (this.size >= 2_000) largeMapGetCalls += 1;
+    return originalMapGet.call(this, key);
+  };
   try {
-    // 25 streaming-only upserts + 5 unrelated structural upserts + session_event.
+    // 25 streaming-only upserts + 5 unrelated structural upserts near the end of the catalog + session_event.
     for (let i = 1; i <= 25; i += 1) {
       const target = sessions[i]!;
       await act(async () => {
@@ -658,7 +751,7 @@ test("expanded legacy preset lookup avoids scanning or serializing a 2,000-sessi
         });
       });
     }
-    for (let i = 30; i < 35; i += 1) {
+    for (let i = 1_994; i < 1_999; i += 1) {
       const target = sessions[i]!;
       await act(async () => {
         view.socket.push({
@@ -675,23 +768,45 @@ test("expanded legacy preset lookup avoids scanning or serializing a 2,000-sessi
     });
 
     assert.equal(workspaceKeySerializations, 0, "background publications must not serialize workspace location keys");
-    assert.equal(largeMapScans, 0, "background publications must not scan the 2,000-session catalog for legacy preset lookup");
+    assert.equal(largeMapValuesCalls, 0, "background publications must not scan sessions.values()");
+    assert.ok(
+      largeMapGetCalls < 1_000,
+      `expected bounded O(1) large-map lookups across 31 updates (not O(N) scans), got ${largeMapGetCalls}`,
+    );
     assert.equal(inboxViewRenders, 0, "InboxView must not re-render on background traffic while expanded");
     assert.deepEqual(latestPreset, { runnerId: "runner-2", workspaceId: "ws-tail", projectName: "Tail" });
+
+    // Archive the last session in the remembered legacy workspace -> clears preset (1 rescan to confirm empty).
+    await act(async () => {
+      view.socket.push({
+        type: "session_upsert",
+        session: { ...sessions[1_999]!, archived: true },
+      });
+    });
+    assert.equal(latestPreset, undefined, "archiving the last session in the remembered legacy workspace clears the preset");
+
+    // Once the remembered legacy workspace is empty, unrelated structural upserts must still do 0 catalog scans.
+    largeMapValuesCalls = 0;
+    largeMapGetCalls = 0;
+    workspaceKeySerializations = 0;
+    await act(async () => {
+      view.socket.push({
+        type: "session_upsert",
+        session: { ...sessions[1_993]!, status: "completed", title: "Unrelated After Empty" },
+      });
+    });
+    assert.equal(workspaceKeySerializations, 0, "unrelated upsert after empty workspace must not serialize keys");
+    assert.equal(largeMapValuesCalls, 0, "unrelated upsert after empty workspace must not scan sessions.values()");
+    assert.ok(
+      largeMapGetCalls < 50,
+      `expected O(1) large-map lookups on unrelated upsert after empty workspace, got ${largeMapGetCalls}`,
+    );
   } finally {
     JSON.stringify = originalStringify;
     Map.prototype.values = originalMapValues;
+    Map.prototype.get = originalMapGet;
     stopProbe();
   }
-
-  // Archiving the last session in the remembered legacy workspace clears the preset.
-  await act(async () => {
-    view.socket.push({
-      type: "session_upsert",
-      session: { ...sessions[1_999]!, archived: true },
-    });
-  });
-  assert.equal(latestPreset, undefined, "archiving the last session in the remembered legacy workspace clears the preset");
 });
 
 test("evicting an older seen marker clears its row unread dot without a structural session upsert (#5192)", async () => {
