@@ -677,6 +677,17 @@ test(`a duplicate start with ${failureMode} leaves the live control plane's runn
   let duplicateExit: number | null;
   let duplicateLogs = "";
   try {
+    if (lock) {
+      // Seed one expired trigger invocation so the 5s automation timer attempts a real periodic
+      // compaction write (idle ticks now skip writes when nothing is due, #5191).
+      lock.exec("PRAGMA busy_timeout=5000; PRAGMA foreign_keys=OFF");
+      lock.prepare(`INSERT INTO automation_trigger_invocations
+        (invocation_id, trigger_id, automation_id, event_id, body_sha256, automation_revision,
+         state, spec_json, received_at, updated_at)
+        VALUES ('contention-inv', 'contention-trig', 'contention-auto', 'contention-evt',
+                'sha', 1, 'dispatched', '{"a":1}', 1, 1)`).run();
+      lock.exec("PRAGMA foreign_keys=ON");
+    }
     // WAL permits the first server's readers while this deterministic writer lock is held.
     lock?.exec("BEGIN IMMEDIATE");
     if (lock) {

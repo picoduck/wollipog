@@ -426,6 +426,27 @@ test("external AUTOINCREMENT commits do not make later empty deferred transactio
       assert.equal(version(), before);
     }
     assert.equal(commits, 0, "empty deferred transactions after external commit must not notify");
+
+    // External commit AFTER deferred BEGIN and before first INSERT OR IGNORE SELECT must not notify
+    // when the main connection commits zero WAL frames.
+    db.exec("BEGIN");
+    other.prepare("INSERT INTO events(event_id) VALUES (?)").run("external-after-begin");
+    const beforeEmptyAfterBegin = version();
+    assert.equal(Number(insert.run().changes), 0);
+    db.exec("COMMIT");
+    assert.equal(version(), beforeEmptyAfterBegin);
+    assert.equal(commits, 0, "empty deferred transaction after post-BEGIN external commit must not notify");
+
+    // Conversely, if the main connection ALSO commits a sequence-only duplicate insert after a
+    // post-BEGIN external commit, WAL-index verification confirms the commit and signals once.
+    const dupInsert = db.prepare("INSERT OR IGNORE INTO events(event_id) VALUES ('seed')");
+    db.exec("BEGIN");
+    other.prepare("INSERT INTO events(event_id) VALUES (?)").run("external-after-begin-2");
+    const beforeDupAfterBegin = version();
+    assert.equal(Number(dupInsert.run().changes), 0);
+    db.exec("COMMIT");
+    assert.notEqual(version(), beforeDupAfterBegin, "duplicate AUTOINCREMENT insert committed a WAL frame");
+    assert.equal(commits, 1, "sequence-only commit after post-BEGIN external commit still notifies once");
   } finally {
     other.close();
     native.close();
