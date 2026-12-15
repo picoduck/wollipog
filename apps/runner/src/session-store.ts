@@ -2172,9 +2172,23 @@ export class SessionStore {
     return { ok: true, completeBytes: scanned.completeBytes };
   }
 
-  /** O(1) memory-only status lookup from the validated clean cache (no disk I/O). */
-  cachedStatus(id: string): SessionMeta["status"] | undefined {
-    return this.pending.get(id)?.delta.status ?? this.cache.get(id)?.meta.status;
+  /** Memory-only check for sessions eligible for automatic resume or background continuation
+   * after restart (any non-terminal session, or a non-stopped session with orphaned work or a
+   * queued background continuation, matching SessionManager startup recovery) (#5219). */
+  isPreferencePriorityCached(id: string): boolean {
+    const pending = this.pending.get(id);
+    const meta = this.cache.get(id)?.meta;
+    const status = pending?.delta.status ?? meta?.status;
+    if (!status || status === "stopped") return false;
+    if (status !== "completed" && status !== "failed") return true;
+    const orphaned = pending && "orphanedWork" in pending.delta ? pending.delta.orphanedWork : meta?.orphanedWork;
+    if (orphaned) return true;
+    const jobs = pending?.delta.backgroundJobs ?? meta?.backgroundJobs;
+    return Boolean(jobs?.some((job) =>
+      job.continuationQueuedAt && !job.continuationSubmittedAt &&
+      !job.assistantResultPersistedAt && !job.continuationRetryExhaustedAt &&
+      job.continuationLaunchHeldAt === undefined,
+    ));
   }
 
   /** Record a noisy-key delta and schedule its coalesced flush. */
@@ -2203,6 +2217,7 @@ export class SessionStore {
     id: string,
     delta: Partial<SessionMeta>,
     preferences: Partial<SessionMeta>,
+    priorityPreference = false,
   ): void {
     const epoch = this.readDiskMeta(id)?.logEpoch ?? 0;
     const prev = this.pending.get(id);
@@ -2219,7 +2234,7 @@ export class SessionStore {
       delta: merged,
       durableDelta,
       syncEvents: continued?.syncEvents ?? false,
-      ...(prev?.priorityPreference || overwrotePreference ? { priorityPreference: true } : {}),
+      ...(priorityPreference || prev?.priorityPreference || overwrotePreference ? { priorityPreference: true } : {}),
       epoch,
       batch: continued?.batch ?? {},
     });
@@ -2498,8 +2513,11 @@ export class SessionStore {
     const backlogPreferenceIds: string[] = [];
     for (const id of ids) {
       const entry = this.pending.get(id);
+      const hasInFlightNonPreference =
+        this.backgroundFlushes.has(id) && !this.backgroundFlushPreferenceOnly.has(id);
       const isPreferenceOnly =
         !this.dirtyEventLogGen.has(id) &&
+        !hasInFlightNonPreference &&
         (entry
           ? !entry.syncEvents && Object.keys(entry.delta).every((k) => PREFERENCE_META_KEYS.has(k) || k === "updatedAt")
           : this.backgroundFlushPreferenceOnly.has(id));
@@ -2507,10 +2525,8 @@ export class SessionStore {
         priorityIds.push(id);
         continue;
       }
-      const status = this.cachedStatus(id);
       const isResumableOrLiveUpdate = Boolean(
-        entry?.priorityPreference ||
-        (status !== undefined && status !== "stopped" && status !== "completed" && status !== "failed"),
+        entry?.priorityPreference || this.isPreferencePriorityCached(id),
       );
       if (isResumableOrLiveUpdate) priorityPreferenceIds.push(id);
       else backlogPreferenceIds.push(id);
@@ -2524,7 +2540,11 @@ export class SessionStore {
     }
   }
 
-  patchMeta(id: string, patch: Partial<SessionMeta>): SessionMeta | null {
+  patchMeta(
+    id: string,
+    patch: Partial<SessionMeta>,
+    options?: { priorityPreference?: boolean },
+  ): SessionMeta | null {
     const cur = this.readMeta(id);
     if (!cur) return null;
     let next: SessionMeta = { ...cur, ...patch, sessionId: cur.sessionId, updatedAt: Date.now() };
@@ -2541,7 +2561,7 @@ export class SessionStore {
     if (keys.length > 0 && keys.every((k) => LAZY_META_KEYS.has(k))) {
       this.patchMetaLazy(id, { ...patch, updatedAt: next.updatedAt });
     } else if (keys.length > 0 && keys.every((k) => PREFERENCE_META_KEYS.has(k))) {
-      this.patchMetaPreferences(id, { ...patch, updatedAt: next.updatedAt }, patch);
+      this.patchMetaPreferences(id, { ...patch, updatedAt: next.updatedAt }, patch, options?.priorityPreference);
     } else {
       next = this.writeMeta(next); // folds the pending deltas readMeta overlaid into `cur`
     }

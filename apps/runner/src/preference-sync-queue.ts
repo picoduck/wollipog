@@ -48,7 +48,7 @@ export class SessionPreferenceSyncQueue {
   private readonly onError?: (sessionId: string, error: unknown) => void;
 
   constructor(
-    private readonly apply: (sessionId: string, update: SessionPreferenceUpdate) => void,
+    private readonly apply: (sessionId: string, update: SessionPreferenceUpdate, prioritized?: boolean) => void,
     options: SessionPreferenceSyncQueueOptions = {},
   ) {
     this.maxSessionsPerSlice = Math.max(1, options.maxSessionsPerSlice ?? DEFAULT_MAX_SESSIONS_PER_SLICE);
@@ -96,8 +96,8 @@ export class SessionPreferenceSyncQueue {
     const update = this.pending.get(sessionId);
     if (!update) return;
     this.pending.delete(sessionId);
-    this.priority.delete(sessionId);
-    this.applySafely(sessionId, update);
+    const prioritized = this.priority.delete(sessionId);
+    this.applySafely(sessionId, update, prioritized);
   }
 
   /** Discard any queued preference update for a session that is being deleted. */
@@ -115,7 +115,7 @@ export class SessionPreferenceSyncQueue {
       if (budgetMs !== undefined && this.now() - started >= budgetMs) break;
       const next = this.shiftNext();
       if (!next) break;
-      this.applySafely(next[0], next[1]);
+      this.applySafely(next[0], next[1], next[2]);
     }
   }
 
@@ -127,7 +127,7 @@ export class SessionPreferenceSyncQueue {
     }
   }
 
-  private shiftNext(): [string, SessionPreferenceUpdate] | undefined {
+  private shiftNext(): [string, SessionPreferenceUpdate, boolean] | undefined {
     while (this.priority.size > 0) {
       const id = this.priority.values().next().value;
       if (id === undefined) break;
@@ -135,14 +135,14 @@ export class SessionPreferenceSyncQueue {
       const update = this.pending.get(id);
       if (update) {
         this.pending.delete(id);
-        return [id, update];
+        return [id, update, true];
       }
     }
     const next = this.pending.entries().next();
     if (next.done) return undefined;
     const [sessionId, update] = next.value;
     this.pending.delete(sessionId);
-    return [sessionId, update];
+    return [sessionId, update, false];
   }
 
   private scheduleDrain(): void {
@@ -161,16 +161,16 @@ export class SessionPreferenceSyncQueue {
     while (processed < this.maxSessionsPerSlice) {
       const next = this.shiftNext();
       if (!next) break;
-      this.applySafely(next[0], next[1]);
+      this.applySafely(next[0], next[1], next[2]);
       processed++;
       if (this.now() - started >= this.maxSliceMs) break;
     }
     if (this.pending.size > 0) this.scheduleDrain();
   }
 
-  private applySafely(sessionId: string, update: SessionPreferenceUpdate): void {
+  private applySafely(sessionId: string, update: SessionPreferenceUpdate, prioritized: boolean): void {
     try {
-      this.apply(sessionId, update);
+      this.apply(sessionId, update, prioritized);
     } catch (error) {
       if (this.onError) this.onError(sessionId, error);
       else throw error;

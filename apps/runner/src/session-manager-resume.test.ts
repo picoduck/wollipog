@@ -4674,6 +4674,83 @@ test("restart retries queued continuation but never replays a submitted continua
     submitted.cleanup();
   }
 
+  // A failed Claude session with an eligible queued continuation must prioritize a saved Agent
+  // Questions change ahead of a stopped replay backlog on budgeted shutdown so its automatic
+  // restart resume uses the saved guidance before control-plane replay arrives (#5219).
+  const failedQueued = harness({
+    driver: "claude-code",
+    agentId: "claude-code",
+    command: "claude",
+    status: "failed",
+    agentSessionId: "claude-failed-session",
+    agentQuestions: "structured",
+    questionGuidanceDelivered: true,
+    backgroundWorkState: "continuation_pending",
+    backgroundJobs: [queuedJob],
+  });
+  try {
+    // Seed an older stopped backlog entry in the store first.
+    const backlogMeta = {
+      ...failedQueued.store.readMeta("resume-session")!,
+      sessionId: "s_stopped_backlog",
+      status: "stopped" as const,
+      backgroundWorkState: undefined,
+      backgroundJobs: [],
+    };
+    failedQueued.store.create(backlogMeta);
+    failedQueued.store.readMeta("resume-session"); // warm cache as startup reconcile does
+    assert.equal(failedQueued.manager.isPreferenceSyncPriority("resume-session"), true);
+    assert.equal(failedQueued.manager.isPreferenceSyncPriority("s_stopped_backlog"), false);
+    failedQueued.store.patchMeta("s_stopped_backlog", { agentQuestions: "text" });
+    failedQueued.manager.applySyncedPreferences("resume-session", { agentQuestions: "none" }, { priority: true });
+    const flushedOrder: string[] = [];
+    const origFlush = failedQueued.store.flush.bind(failedQueued.store);
+    failedQueued.store.flush = (id: string) => {
+      flushedOrder.push(id);
+      origFlush(id);
+    };
+    failedQueued.manager.shutdownAll();
+    assert.equal(flushedOrder[0], "resume-session", "failed session with queued continuation flushes before stopped backlog");
+
+    // Restart with a fresh SessionStore + SessionManager (no control-plane replay sent yet).
+    const restartedStore = new SessionStore(failedQueued.root);
+    assert.equal(restartedStore.readMeta("resume-session")?.agentQuestions, "none");
+    const restartedLaunches: Array<{ options: { artifactGuidance?: string } }> = [];
+    const restarted = new SessionManager(
+      () => {},
+      () => {},
+      restartedStore,
+      "runner-restarted",
+      undefined,
+      (_driver, options) => {
+        restartedLaunches.push({ options });
+        return {
+          pid: 99,
+          initialize: async () => {},
+          newSession: async () => {},
+          prompt: async () => "end_turn" as const,
+          cancel: () => {},
+          dispose: () => {},
+          setConfig: async () => {},
+          resolvePermission: () => false,
+          agentSessionId: () => "claude-failed-session",
+        };
+      },
+    );
+    try {
+      restarted.reconcileStore();
+      for (let i = 0; i < 100 && !restartedLaunches.length; i++) await shortDelay();
+      assert.equal(restartedLaunches.length, 1, "automatic continuation launched on restart");
+      const guidance = restartedLaunches[0]!.options.artifactGuidance ?? "";
+      assert.ok(guidance.includes(QUESTION_GUIDANCE_RETRACTION), "restarted continuation retracts old Structured Questions guidance");
+      assert.doesNotMatch(guidance, /Agent Questions:/);
+    } finally {
+      restarted.shutdownAll();
+    }
+  } finally {
+    failedQueued.cleanup();
+  }
+
   const accepted = harness({
     driver: "claude-code",
     agentId: "claude-code",

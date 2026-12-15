@@ -15039,13 +15039,12 @@ export class SessionManager {
     }
   }
 
-  /** Memory-only check for sessions that are live or non-terminal (eligible for automatic resume
-   * or background continuation) so preference sync drains and persists them ahead of archived
+  /** Memory-only check for sessions that are live or eligible for automatic resume / background
+   * continuation on restart so preference sync drains and persists them ahead of archived
    * backlogs (#5219). */
   isPreferenceSyncPriority(sessionId: string): boolean {
     if (this.active.has(sessionId)) return true;
-    const status = this.store.cachedStatus(sessionId);
-    return status !== undefined && status !== "stopped" && status !== "completed" && status !== "failed";
+    return this.store.isPreferencePriorityCached(sessionId);
   }
 
   /** Apply one or more synced session preferences in a single metadata read/patch pass (#5219).
@@ -15058,6 +15057,7 @@ export class SessionManager {
       agentQuestions?: import("@wollipog/protocol").AgentQuestionPreference;
       projectMemory?: import("@wollipog/protocol").SessionProjectMemory;
     },
+    options?: { priority?: boolean },
   ): void {
     const meta = this.store.readMeta(sessionId);
     if (!meta) return;
@@ -15087,7 +15087,7 @@ export class SessionManager {
       patch.projectMemory = projectMemoryUpdated;
     }
     if (Object.keys(patch).length === 0) return;
-    this.store.patchMeta(sessionId, patch);
+    this.store.patchMeta(sessionId, patch, options?.priority ? { priorityPreference: true } : undefined);
     if (projectMemoryUpdated) {
       this.log(JSON.stringify({ event: "project_memory_policy_updated", sessionId, sharing: projectMemoryUpdated.sharing }));
       const entry = this.active.get(sessionId);

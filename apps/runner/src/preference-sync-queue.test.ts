@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import {
   SessionPreferenceSyncQueue,
   flushPreferenceSyncBarrier,
   type SessionPreferenceUpdate,
 } from "./preference-sync-queue.js";
+import { SessionStore } from "./session-store.js";
 import type { ControlPlaneToRunner } from "@wollipog/protocol";
 
 test("preference sync queue coalesces per-session frames into one apply with latest values winning", async () => {
@@ -161,6 +165,82 @@ test("stop followed by flushAll applies all queued preference changes and honors
     ["s_resumable", { agentQuestions: "text" }],
     ["archived_19", { agentQuestions: "none" }],
   ]);
+
+  // Verify live-save priority survives the handoff from SessionPreferenceSyncQueue into SessionStore:
+  // an older stopped replay already in SessionStore must not starve a coalesced live save.
+  const root = mkdtempSync(join(tmpdir(), "wollipog-pref-queue-store-"));
+  try {
+    const store = new SessionStore(root);
+    const baseMeta = (sessionId: string) => ({
+      sessionId,
+      repoPath: root,
+      workspaceId: "ws",
+      worktreePath: null,
+      agentId: "claude-code",
+      agentSessionId: null,
+      driver: "claude-code" as const,
+      command: "claude",
+      args: [],
+      env: {},
+      context: { kind: "native" as const },
+      status: "stopped" as const,
+      title: sessionId,
+      config: {},
+      tokensIn: 0,
+      tokensOut: 0,
+      costUsd: 0,
+      preview: null,
+      pendingApproval: null,
+      seq: 0,
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    store.create(baseMeta("s_older_replay"));
+    store.create(baseMeta("s_live_save"));
+    // Older stopped replay enters the store first (without priority).
+    store.patchMeta("s_older_replay", { agentQuestions: "structured" });
+
+    const queue = new SessionPreferenceSyncQueue((sessionId, update, prioritized) => {
+      if (update.agentQuestions !== undefined) {
+        store.patchMeta(
+          sessionId,
+          { agentQuestions: update.agentQuestions },
+          prioritized ? { priorityPreference: true } : undefined,
+        );
+      }
+    });
+    queue.enqueue("s_live_save", { agentQuestions: "structured" });
+    queue.enqueue("s_live_save", { agentQuestions: "none" });
+    queue.stop();
+    queue.flushAll();
+
+    // Give flushAll enough budget for exactly one synchronous write (stop after first flush).
+    let flushedCount = 0;
+    const origFlush = store.flush.bind(store);
+    store.flush = (id: string) => {
+      flushedCount++;
+      origFlush(id);
+    };
+    const origNow = performance.now.bind(performance);
+    let nowCalls = 0;
+    const origDesc = Object.getOwnPropertyDescriptor(performance, "now");
+    Object.defineProperty(performance, "now", {
+      configurable: true,
+      value: () => (++nowCalls <= 2 ? 0 : 10_000),
+    });
+    try {
+      store.flushAll({ preferenceBudgetMs: 1 });
+    } finally {
+      if (origDesc) Object.defineProperty(performance, "now", origDesc);
+      else Object.defineProperty(performance, "now", { configurable: true, value: origNow });
+    }
+    assert.equal(flushedCount, 1);
+    const reopened = new SessionStore(root);
+    assert.equal(reopened.readMeta("s_live_save")?.agentQuestions, "none", "promoted live save persisted ahead of older backlog");
+    assert.equal(reopened.readMeta("s_older_replay")?.agentQuestions, undefined, "older stopped backlog yielded to budget");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("command ordering barrier flushes queued preferences for fork_session sourceSessionId and session commands (#5219)", () => {

@@ -1594,6 +1594,13 @@ test("an explicit flush fsyncs the directory of a debounced flush that renamed b
     synced.length = 0;
     store.flushAll();
     assert.deepEqual(synced, [join(root, "s_abc")], "so does the shutdown flush");
+    // Even if a preference-only patch arrives for the same session while the non-preference
+    // directory fsync is still outstanding, a zero-budget shutdown flush must still fsync the dir.
+    store.patchMeta("s_abc", { agentQuestions: "text" });
+    synced.length = 0;
+    store.flushAll({ preferenceBudgetMs: 0 });
+    assert.deepEqual(synced, [join(root, "s_abc")], "newer preference never hides an in-flight non-preference directory fsync");
+    assert.equal(diskMeta(root).agentQuestions, "text");
     dirSync.release();
     await flushed;
   } finally {

@@ -1605,12 +1605,13 @@ export class Hub {
   ): Promise<boolean> {
     if (!options.isCurrent()) return false;
     const rawSessions = this.db.runnerSessionInventory(runnerId);
-    // Sync active, non-archived sessions first so resumable sessions and campaigns receive fresh
-    // preferences before thousands of archived/stopped sessions.
+    // Sync unarchived non-stopped sessions first so active sessions, campaigns, and
+    // failed/completed sessions with queued background continuations receive fresh preferences
+    // ahead of thousands of archived/stopped sessions.
     const activeSessions: typeof rawSessions = [];
     const archivedOrTerminal: typeof rawSessions = [];
     for (const session of rawSessions) {
-      if (!session.archived && (!session.status || !isTerminal(session.status))) activeSessions.push(session);
+      if (!session.archived && session.status !== "stopped") activeSessions.push(session);
       else archivedOrTerminal.push(session);
     }
     const sessions = [...activeSessions, ...archivedOrTerminal];
