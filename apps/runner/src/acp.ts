@@ -323,7 +323,12 @@ export class AcpClient {
     }
     const context = opts.context ?? { kind: "native" as const };
     this.filesystem = new AcpFilesystemService(opts.cwd, context);
-    this.terminals = new AcpTerminalService(this.filesystem, context, opts.isolation, { cgroup: opts.reviewWriterCgroup });
+    this.terminals = new AcpTerminalService(this.filesystem, context, opts.isolation, {
+      cgroup: opts.reviewWriterCgroup,
+      managedWorktreeProtections: launch.compatibility?.profile === "antigravity"
+        ? undefined
+        : opts.managedWorktreeProtections,
+    });
     this.kill = deps.kill ?? killTree;
     this.appArmorFix = deps.antigravityAppArmorFix ?? ((executable) => antigravityAppArmorFix(executable));
     this.providerTurnSettleMs = deps.providerTurnSettleMs ?? DEFAULT_ACP_PROVIDER_TURN_SETTLE_MS;
