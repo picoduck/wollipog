@@ -1988,7 +1988,7 @@ motivated this (#1650) is worktree recovery: the runner re-proves the selected w
 every turn, and a child that switched its worktree to another branch is parked `input_required`
 with no pending request. Before, its decision resume was dropped and nothing told its parent.
 
-With protocol v428, **Worktree Branch Changed** names both branches. **Switch Back** restores
+With protocol v429, **Worktree Branch Changed** names both branches. **Switch Back** restores
 the recorded branch in the same clean checkout. To keep working on the current branch, give it
 its own worktree. The runner restores the original checkout, checks out the current branch at
 its existing local tip in a new managed worktree and selects it. This links the branch for pull

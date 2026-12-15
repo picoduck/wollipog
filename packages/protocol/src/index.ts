@@ -699,7 +699,7 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
   progressAwareSessionWorktrees: 113,
   /** v161 carries durable worktree-recovery state and its exact not-delivered receipt. */
   worktreeRecovery: 161,
-  worktreeBranchRecovery: 428,
+  worktreeBranchRecovery: 429,
   /** v187 reports a prompt held behind a handoff barrier as `queueHold`, with `queued` status. */
   queueHolds: 187,
   /** v190 stops one managed background job by id (`stop_background_job`, #1780). */
