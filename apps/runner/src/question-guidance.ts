@@ -30,10 +30,11 @@ export function structuredQuestionTool(meta: Pick<SessionMeta, "driver" | "env">
  * ask its owner that way since v412 (#4894), so it is the structured route when the harness's own
  * tool is unavailable, for example a Codex build that rejects Default-mode questions. Campaign
  * sessions and Orchestrators never receive a block, so the route named here is always the
- * standalone one. Mirrors the MCP availability that Artifact Guidance uses.
+ * standalone one. Mirrors the MCP availability that Artifact Guidance uses; an ACP session has it
+ * only when the runner provisions the server for this launch (`acpSessionMcp`).
  */
-export function hasOwnerQuestionRoute(meta: Pick<SessionMeta, "driver" | "env">): boolean {
-  return meta.driver === "claude-code" ||
+export function hasOwnerQuestionRoute(meta: Pick<SessionMeta, "driver" | "env">, acpSessionMcp = false): boolean {
+  return meta.driver === "claude-code" || meta.driver === "acp" && acpSessionMcp ||
     meta.driver === "pi" && Boolean(meta.env.WOLLIPOG_PI_AGENT_CONTROL_COMMAND) ||
     meta.driver === "codex-app-server" && meta.env[SESSION_CODEX_MCP_MARKER] === "1";
 }
@@ -79,11 +80,11 @@ type QuestionGuidanceMeta = Pick<SessionMeta, "driver" | "env" | "orchestrator" 
   Partial<Pick<SessionMeta, "questionGuidanceDelivered">>;
 
 /** The session's own block, or undefined when it gets none. */
-function activeQuestionGuidance(meta: QuestionGuidanceMeta, acpProfile?: string): string | undefined {
+function activeQuestionGuidance(meta: QuestionGuidanceMeta, acpProfile?: string, acpSessionMcp = false): string | undefined {
   if (meta.review || meta.uiEvidenceReviewer || meta.orchestrator) return undefined;
   const preference = meta.agentQuestions;
   if (!preference || preference === "none") return undefined;
-  return questionGuidanceText(preference, structuredQuestionTool(meta, acpProfile), hasOwnerQuestionRoute(meta));
+  return questionGuidanceText(preference, structuredQuestionTool(meta, acpProfile), hasOwnerQuestionRoute(meta, acpSessionMcp));
 }
 
 /**
@@ -97,15 +98,17 @@ function activeQuestionGuidance(meta: QuestionGuidanceMeta, acpProfile?: string)
  * `continuesConversation` is true when the provider resumes, or is handed, a conversation that
  * already exists. If an earlier block reached it and none applies now, the retraction is sent so
  * the earlier instruction does not outlive the preference or role that produced it.
+ * `acpSessionMcp` is true when the runner adds Wollipog's session MCP server to an ACP launch.
  */
 export function questionGuidance(
   meta: QuestionGuidanceMeta,
   controlPlaneProtocolVersion: number | null,
   acpProfile?: string,
   continuesConversation = false,
+  acpSessionMcp = false,
 ): string | undefined {
   if (!runnerSupportsProtocol(controlPlaneProtocolVersion, "agentQuestionGuidance")) return undefined;
-  const block = activeQuestionGuidance(meta, acpProfile);
+  const block = activeQuestionGuidance(meta, acpProfile, acpSessionMcp);
   if (block) return block;
   return continuesConversation && meta.questionGuidanceDelivered ? QUESTION_GUIDANCE_RETRACTION : undefined;
 }

@@ -7633,6 +7633,71 @@ test("an Agent Questions save that lands while a launch is being prepared reache
   } finally { h.manager.shutdownAll(); h.cleanup(); }
 });
 
+test("an Agent Questions save that lands while Restart waits for the old provider reaches the replacement (#5197)", async () => {
+  let releaseClose!: () => void;
+  const closeGate = new Promise<void>((resolve) => { releaseClose = resolve; });
+  const h = harness({ driver: "acp", agentId: "gemini", agentSessionId: null, agentQuestions: "structured" }, Promise.resolve(), closeGate);
+  const spec = { ...launchSpec(h.root), driver: "acp" as const, agentId: "gemini", command: "gemini" };
+  try {
+    assert.equal(await h.manager.start({ ...spec, agentQuestions: "structured" }), true);
+    assert.match(h.launches[0]!.options.artifactGuidance ?? "", /Agent Questions: Structured Questions\./);
+    h.manager.stop("resume-session");
+    await tick();
+    assert.equal(h.closes(), 1, "the old provider is closing and its close is held");
+    // The control plane stamps the preference it knew when it sent Restart, which waits for that close.
+    const restart = h.manager.start({ ...spec, agentQuestions: "structured" });
+    await tick();
+    await tick();
+    assert.equal(h.launches.length, 1, "Restart is still waiting");
+    h.manager.setAgentQuestions("resume-session", "text");
+    releaseClose();
+    assert.equal(await restart, true);
+    for (let i = 0; i < 100 && h.launches.length < 2; i++) await shortDelay();
+    assert.match(h.launches[1]!.options.artifactGuidance ?? "", /Agent Questions: Text Questions\./, "the newer save wins");
+    assert.equal(h.store.readMeta("resume-session")!.agentQuestions, "text", "the replacement row keeps the newer save");
+  } finally { h.manager.shutdownAll(); h.cleanup(); }
+});
+
+test("an explicit Restart of the same conversation retracts guidance that no longer applies (#5197)", async () => {
+  const h = harness({ agentQuestions: "text" });
+  try {
+    h.manager.prompt("resume-session", "task");
+    for (let i = 0; i < 100 && !h.prompts.length; i++) await shortDelay();
+    assert.match(h.launches[0]!.options.artifactGuidance ?? "", /Agent Questions: Text Questions\./);
+    assert.equal(h.store.readMeta("resume-session")!.questionGuidanceDelivered, true);
+    h.manager.setAgentQuestions("resume-session", "none");
+    assert.equal(await h.manager.start({ ...launchSpec(h.root), agentQuestions: "none" }), true);
+    for (let i = 0; i < 100 && h.launches.length < 2; i++) await shortDelay();
+    assert.equal(h.launches[1]!.options.resumeId, h.launches[0]!.options.resumeId ?? "thread-persisted",
+      "Restart keeps the conversation that holds the Text Questions block");
+    assert.ok(h.launches[1]!.options.resumeId, "the replacement resumes a conversation");
+    assert.ok((h.launches[1]!.options.artifactGuidance ?? "").includes(QUESTION_GUIDANCE_RETRACTION));
+    assert.equal(h.store.readMeta("resume-session")!.questionGuidanceDelivered, true, "the replacement row keeps the marker");
+  } finally { h.manager.shutdownAll(); h.cleanup(); }
+});
+
+test("Antigravity names the Owner Question only when the runner provisions Wollipog's MCP server (#5197)", async () => {
+  for (const provisioned of [true, false]) {
+    const h = harness({ driver: "acp", agentId: "antigravity", agentSessionId: null, agentQuestions: "structured" }, undefined, undefined, undefined, () => ({
+      acpCompatibility: { profile: "antigravity" as const, resumable: true },
+      ...(provisioned ? { antigravityMcp: { type: "stdio" as const, name: "wollipog", command: "runner", args: ["--agent-control-mcp"] } } : {}),
+    }));
+    try {
+      await h.manager.start({ ...launchSpec(h.root), driver: "acp", agentId: "antigravity", command: "agy", agentQuestions: "structured" });
+      assert.equal(h.launches.length, 1, `provisioned=${provisioned}`);
+      const guidance = h.launches[0]!.options.artifactGuidance ?? "";
+      assert.match(guidance, /ask with your structured question tool, ask_question,/, `provisioned=${provisioned}`);
+      if (provisioned) {
+        assert.ok(guidance.includes("If ask_question is unavailable in this session, ask with Wollipog's request_owner_decision tool " +
+          "with kind \"question\""), "the provisioned server's Owner Question comes before chat");
+      } else {
+        assert.ok(guidance.includes("If ask_question is unavailable in this session, ask in chat and end your turn."));
+        assert.doesNotMatch(guidance, /request_owner_decision/);
+      }
+    } finally { h.manager.shutdownAll(); h.cleanup(); }
+  }
+});
+
 test("a session no supporting control plane has sent a preference gets no question block (#5197)", async () => {
   const h = harness();
   try {

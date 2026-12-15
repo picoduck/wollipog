@@ -29,6 +29,11 @@ test("the question tool follows the session's harness", () => {
     assert.equal(structuredQuestionTool({ driver: harness.driver, env: harness.env ?? {} }, harness.acpProfile), harness.tool, harness.name);
     assert.equal(hasOwnerQuestionRoute({ driver: harness.driver, env: harness.env ?? {} }), harness.owner, harness.name);
   }
+  // An ACP launch has the Owner Question only when the runner provisions Wollipog's MCP server for it.
+  assert.equal(hasOwnerQuestionRoute({ driver: "acp", env: {} }, true), true);
+  assert.equal(hasOwnerQuestionRoute({ driver: "acp", env: {} }, false), false);
+  const provisioned = questionGuidance(meta("acp", "structured", { env: {} }), SUPPORTED, "antigravity", false, true)!;
+  assert.ok(provisioned.includes("If ask_question is unavailable in this session, ask with Wollipog's request_owner_decision tool"));
   // The retired Codex exec driver never launches; it is never offered a tool either.
   assert.equal(structuredQuestionTool({ driver: "codex", env: {} }), null);
 });

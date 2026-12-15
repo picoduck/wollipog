@@ -8439,6 +8439,10 @@ export class SessionManager {
     reportMaterialized: (ready: boolean) => void,
     launchAssertionError?: string,
   ): Promise<boolean> {
+    // #5197: the stored Agent Questions preference when this start arrived. A save that commits
+    // while it waits (for the old provider to close, for a worktree operation) changes the stored
+    // value and is newer than the one the control plane stamped on this command.
+    const receivedAgentQuestions = this.store.readMeta(spec.sessionId)?.agentQuestions;
     const targetError = executionTargetLaunchError(spec, this.runnerId, this.executionIsolation, this.containerTargets, this.cloudTargets);
     if (targetError) {
       this.emitEvent(spec.sessionId, { kind: "error", message: targetError });
@@ -8731,6 +8735,8 @@ export class SessionManager {
       artifactUploads: spec.artifactUploads ?? prior?.artifactUploads ?? "manual",
       // No default: without a preference from a supporting control plane, no question block (#5197).
       ...(spec.agentQuestions ?? prior?.agentQuestions ? { agentQuestions: spec.agentQuestions ?? prior!.agentQuestions } : {}),
+      // A retained conversation still holds any block delivered before this Restart.
+      ...(prior?.questionGuidanceDelivered ? { questionGuidanceDelivered: true } : {}),
       orchestrator: this.withAppliedIssueGrant(spec.sessionId, launchGeneration, launchOrchestratorMeta(prior?.orchestrator, spec.orchestrator)),
       ...(spec.uiEvidenceReviewer ? { uiEvidenceReviewer: { reviewId: spec.uiEvidenceReviewer.reviewId } } : {}),
       ...(spec.assistant ?? prior?.assistant ? { assistant: { threadId: (spec.assistant ?? prior!.assistant)!.threadId } } : {}),
@@ -8808,6 +8814,10 @@ export class SessionManager {
           return;
         }
         prior = latest;
+        // #5197: an Agent Questions save that committed while this start waited is newer than the
+        // command's value; a block delivered meanwhile is still in a retained conversation.
+        if (latest.agentQuestions && latest.agentQuestions !== receivedAgentQuestions) meta.agentQuestions = latest.agentQuestions;
+        if (latest.questionGuidanceDelivered) meta.questionGuidanceDelivered = true;
         // Price/repair frames can commit while Restart waits for this serialized transition.
         // Bind the replacement row to the latest lifetime baseline and generation, not its preview.
         if (!!priorResumeId || latest.costReconciliationRevision !== undefined || latest.costReconciliationRepairId !== undefined) {
@@ -11220,7 +11230,8 @@ export class SessionManager {
       // Keep the launch copy current too, so a later write of it cannot restore the older value.
       if (storedQuestions) meta.agentQuestions = storedQuestions.agentQuestions;
       const questionText = meta.review ? undefined : questionGuidance(questionMeta, this.controlPlaneProtocolVersion(),
-        launchPreparation?.acpCompatibility?.profile, Boolean(resumeId || conversationHandoff));
+        launchPreparation?.acpCompatibility?.profile, Boolean(resumeId || conversationHandoff),
+        Boolean(launchPreparation?.antigravityMcp) && !meta.antigravityFullControlChild);
       if (questionText && questionText !== QUESTION_GUIDANCE_RETRACTION && !questionMeta.questionGuidanceDelivered) {
         meta.questionGuidanceDelivered = true;
         this.store.patchMeta(sessionId, { questionGuidanceDelivered: true });
