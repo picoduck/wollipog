@@ -20,6 +20,7 @@ import { statusMeta } from "../status-meta.js";
 import { sessionDisplayTitle } from "../session-title.js";
 import { useStoreActions, useStoreSelector, useStoreValueSource } from "../store.js";
 import { useTimelineClock } from "../timeline-clock.js";
+import { startVisiblePolling } from "../visible-polling.js";
 import { AssistantTranscriptContext } from "./AssistantTranscriptReceipts.js";
 import { AssistantWaitingDock, type AssistantWaitingDockHandle } from "./AssistantWaitingDock.js";
 import { AssistantSpendingNotice } from "./AssistantSpendingNotice.js";
@@ -276,8 +277,7 @@ export function AssistantsView({ threadId, limits, delegation, newThread, rightP
   }, [api, dismissedBudgets, threads]);
   useEffect(() => {
     if (!refreshInBackground) return;
-    const timer = setInterval(() => refresh("active"), WORKING_POLL_MS);
-    return () => clearInterval(timer);
+    return startVisiblePolling(() => refresh("active"), WORKING_POLL_MS, { immediate: false });
   }, [refreshInBackground, refresh]);
 
   // The open thread's backing session streams live while it is open.

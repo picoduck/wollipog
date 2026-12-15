@@ -1,9 +1,13 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useApi } from "../api-context.js";
 import type { ApiClient } from "../api.js";
+import { scheduleIdleWork } from "../deferred-load.js";
+import { useOptionalStoreSelector } from "../store.js";
+import { startVisiblePolling } from "../visible-polling.js";
 import { Modal } from "./common.js";
 
 type Report = Awaited<ReturnType<ApiClient["campaignClosureReports"]>>["reports"][number];
+const CLOSURE_REPORTS_POLL_MS = 30_000;
 const labels: Record<string, string> = {
   landed: "Unapproved Issue Closures",
   unverified: "Merge Could Not Be Verified",
@@ -13,28 +17,47 @@ const labels: Record<string, string> = {
 /** Human-only receipts remain readable after acknowledgement and never restart a root. */
 export function CampaignClosureReports() {
   const api = useApi();
+  const conn = useOptionalStoreSelector((state) => state.conn);
+  const snapshotLoaded = useOptionalStoreSelector((state) => state.snapshotLoaded);
+  const ready = (snapshotLoaded ?? true) && (conn === undefined || conn === "online");
   const [reports, setReports] = useState<Report[]>([]);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
+  const generation = useRef(0);
   useEffect(() => {
+    if (!ready) return;
     let active = true;
+    let inFlight = false;
+    let stopPolling: (() => void) | null = null;
     const read = async () => {
+      if (inFlight) return;
+      inFlight = true;
+      const started = ++generation.current;
       try {
         const result = await api.campaignClosureReports();
-        if (active) setReports(result.reports);
+        if (active && started === generation.current) setReports(result.reports);
       } catch { /* Older servers have no report route; keep the session Inbox usable. */ }
+      finally { inFlight = false; }
     };
-    void read();
-    const timer = window.setInterval(() => void read(), 30_000);
-    return () => { active = false; window.clearInterval(timer); };
-  }, [api]);
+    const cancelIdle = scheduleIdleWork(() => {
+      if (!active) return;
+      stopPolling = startVisiblePolling(() => { void read(); }, CLOSURE_REPORTS_POLL_MS);
+    });
+    return () => {
+      active = false;
+      cancelIdle();
+      stopPolling?.();
+    };
+  }, [api, ready]);
   const acknowledge = useCallback(async (report: Report) => {
+    generation.current++;
     setBusy(report.occurrenceId); setError("");
     try {
       await api.acknowledgeCampaignClosureReport(report.occurrenceId, report.kind);
+      const started = ++generation.current;
       const result = await api.campaignClosureReports();
-      setReports(result.reports);
+      if (started === generation.current) setReports(result.reports);
     } catch { setError("The report could not be acknowledged. Try again."); }
     finally { setBusy(null); }
   }, [api]);

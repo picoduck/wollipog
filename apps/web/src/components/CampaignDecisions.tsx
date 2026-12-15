@@ -2,6 +2,7 @@ import { CampaignSection, useCampaignEntries } from "./CampaignSections.js";
 import React, { useEffect, useState } from "react";
 import type { CampaignDecisionsResponse } from "@wollipog/protocol";
 import { useApi } from "../api-context.js";
+import { startVisiblePolling } from "../visible-polling.js";
 import { DecisionAnswerChecklist } from "./DecisionAnswerChecklist.js";
 import { DecisionModelFacts } from "./DecisionModelFacts.js";
 import { decisionCostText, decisionOutcomeText, isDecisionModelCheck, verdictLabel } from "./decision-model.js";
@@ -21,17 +22,21 @@ export function CampaignDecisions({ campaignId }: { campaignId: string }) {
 
   useEffect(() => {
     const controller = new AbortController();
+    let inFlight = false;
     const load = () => {
+      if (inFlight) return;
+      inFlight = true;
       void Promise.resolve().then(() => api.campaignDecisions(campaignId, controller.signal)).then((next) => {
         if (!controller.signal.aborted) setData(next);
-      }).catch(() => { /* Decisions are supplementary: keep the last answer, or none. */ });
+      }).catch(() => { /* Decisions are supplementary: keep the last answer, or none. */ }).finally(() => {
+        inFlight = false;
+      });
     };
     setData(null);
-    load();
-    const timer = window.setInterval(load, REFRESH_MS);
+    const stopPolling = startVisiblePolling(load, REFRESH_MS);
     return () => {
       controller.abort();
-      window.clearInterval(timer);
+      stopPolling();
     };
   }, [api, campaignId]);
 

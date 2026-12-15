@@ -2,7 +2,7 @@
 export async function withScopedClockOverrides<T>(
   target: object,
   overrides: Partial<Record<"setTimeout" | "clearTimeout" | "setInterval" | "clearInterval" |
-    "requestAnimationFrame" | "cancelAnimationFrame", unknown>>,
+    "requestAnimationFrame" | "cancelAnimationFrame" | "requestIdleCallback" | "cancelIdleCallback", unknown>>,
   body: () => Promise<T> | T,
 ): Promise<T> {
   const descriptors: Array<{ key: string; descriptor: PropertyDescriptor | undefined }> = [];
