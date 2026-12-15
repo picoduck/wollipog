@@ -288,30 +288,47 @@ export interface ApiHttpOptimizationDeps {
 export function registerApiHttpOptimization(app: FastifyInstance, deps: ApiHttpOptimizationDeps): void {
   const thresholdBytes = deps.thresholdBytes ?? API_COMPRESSION_THRESHOLD_BYTES;
 
-  // Reject unacceptable `Accept-Encoding` headers (where `br`, `gzip`, and `identity` are all
-  // explicitly rejected) BEFORE route handlers run:
-  // 1. Prevents a committed mutation (e.g. `POST /api/skills` returning 201) from being masked by
-  //    a post-write 406 in `onSend`.
-  // 2. Ensures `If-None-Match` preconditions are ignored when the unconditional request would fail
-  //    with 406 (RFC 9110 §13.2.1), so cold and warm GET/HEAD both answer 406 consistently.
-  // Registered after `registerAuthGate` in `index.ts` so 401/403 auth decisions still run first.
-  app.addHook("preHandler", async (req, reply) => {
-    if (req.method === "OPTIONS") return;
-    const routePath = req.routeOptions?.url;
-    if (!routePath || !isApiRoute(routePath)) return;
-    if (negotiateCompressionEncoding(req.headers["accept-encoding"]) !== "not-acceptable") return;
-    appendVaryHeader(reply, "Accept-Encoding");
-    return reply.code(406).send({ error: "not acceptable" });
-  });
-
   app.addHook("onSend", async (req, reply, payload) => {
     const routePath = req.routeOptions?.url;
     if (!routePath || !isApiRoute(routePath)) return payload;
     if (typeof payload !== "string" && !(payload instanceof Uint8Array)) return payload;
     if (!isJsonContentType(reply.getHeader("content-type"))) return payload;
 
-    // 1. Principal-scoped weak ETag & `304 Not Modified` on high-read collection routes.
-    if ((req.method === "GET" || req.method === "HEAD") &&
+    const isSafeRead = req.method === "GET" || req.method === "HEAD";
+    const byteLength = typeof payload === "string" ? Buffer.byteLength(payload) : payload.byteLength;
+    const compressionEligible =
+      reply.statusCode >= 200 &&
+      reply.statusCode !== 204 &&
+      reply.statusCode !== 304 &&
+      reply.getHeader("content-encoding") === undefined &&
+      !hasNoTransformDirective(reply.getHeader("cache-control")) &&
+      byteLength > thresholdBytes;
+
+    const negotiatedEncoding = compressionEligible
+      ? negotiateCompressionEncoding(req.headers["accept-encoding"])
+      : null;
+
+    // 1. For eligible 2xx safe reads (`GET`/`HEAD`), reject `not-acceptable` BEFORE evaluating
+    //    `If-None-Match` so preconditions are ignored when the unconditional request would fail
+    //    with 406 (RFC 9110 §13.2.1). Non-JSON responses, streams, 204s, error responses, and
+    //    committed mutations are never replaced with a synthetic 406 (RFC 9110 §15.5.7).
+    if (isSafeRead &&
+        reply.statusCode >= 200 &&
+        reply.statusCode < 300 &&
+        negotiatedEncoding === "not-acceptable") {
+      appendVaryHeader(reply, "Accept-Encoding");
+      reply.code(406);
+      reply.removeHeader("content-encoding");
+      reply.removeHeader("etag");
+      reply.header("content-type", "application/json; charset=utf-8");
+      const errorBody = JSON.stringify({ error: "not acceptable" });
+      reply.header("content-length", Buffer.byteLength(errorBody));
+      return req.method === "HEAD" ? "" : errorBody;
+    }
+
+    // 2. Principal-scoped weak ETag & `304 Not Modified` on high-read collection routes
+    //    (runs before compression so warm 304 hits skip compression work completely).
+    if (isSafeRead &&
         reply.statusCode === 200 &&
         API_CONDITIONAL_CACHE_ROUTES.has(routePath)) {
       const existingCacheControl = reply.getHeader("cache-control");
@@ -343,19 +360,13 @@ export function registerApiHttpOptimization(app: FastifyInstance, deps: ApiHttpO
       }
     }
 
-    // 2. Dynamic Brotli / gzip compression for eligible `/api/*` JSON responses over threshold.
-    if (reply.statusCode < 200 || reply.statusCode === 204 || reply.statusCode === 304) return payload;
-    if (reply.getHeader("content-encoding") !== undefined) return payload;
-    if (hasNoTransformDirective(reply.getHeader("cache-control"))) return payload;
-
-    const byteLength = typeof payload === "string" ? Buffer.byteLength(payload) : payload.byteLength;
-    if (byteLength <= thresholdBytes) return payload;
+    // 3. Dynamic Brotli / gzip compression for eligible `/api/*` JSON responses over threshold.
+    if (!compressionEligible) return payload;
 
     appendVaryHeader(reply, "Accept-Encoding");
-    const encoding = negotiateCompressionEncoding(req.headers["accept-encoding"]);
-    if (encoding === "identity" || encoding === "not-acceptable") return payload;
+    if (negotiatedEncoding !== "br" && negotiatedEncoding !== "gzip") return payload;
 
-    const compressed = encoding === "br"
+    const compressed = negotiatedEncoding === "br"
       ? await brotliCompressAsync(payload, {
         params: {
           [zlibConstants.BROTLI_PARAM_QUALITY]: API_BROTLI_QUALITY,
@@ -365,7 +376,7 @@ export function registerApiHttpOptimization(app: FastifyInstance, deps: ApiHttpO
       })
       : await gzipAsync(payload, { level: API_GZIP_LEVEL });
 
-    reply.header("content-encoding", encoding);
+    reply.header("content-encoding", negotiatedEncoding);
     reply.header("content-length", compressed.byteLength);
     return compressed;
   });

@@ -760,7 +760,7 @@ test("multi-session /api/sessions payload reduces wire bytes by >= 75% with br/g
   }
 });
 
-test("unacceptable Accept-Encoding rejects mutations in preHandler before any DB write commits", async (t) => {
+test("non-JSON, bodyless 204, and committed mutations are never masked by 406 on Accept-Encoding: *;q=0", async (t) => {
   const db = ControlPlaneDb.open(":memory:");
   t.after(() => db.close());
 
@@ -793,36 +793,58 @@ test("unacceptable Accept-Encoding rejects mutations in preHandler before any DB
     requestHuman: () => owner,
     pushSkillsSync: makeSkillsSyncPusher({ db, hub }),
   });
+  app.get("/api/markdown", async (_req, reply) =>
+    reply.type("text/markdown; charset=utf-8").send(`# Transcript\n\n${"line\n".repeat(400)}`));
+  app.post("/api/ack", async (_req, reply) => reply.code(204).send());
+  app.get("/api/large-error", async (_req, reply) =>
+    reply.code(404).send({ error: "not found", details: "x".repeat(1500) }));
   await app.ready();
 
-  const skillName = "prehandler-406-guard";
-  const payload = {
-    name: skillName,
-    note: "x".repeat(1500),
-    files: [{
-      path: "SKILL.md",
-      content: `---\nname: ${skillName}\ndescription: Ensure 406 rejects before write.\n---\nBody\n`,
-      encoding: "utf8",
-    }],
-  };
+  // Non-JSON Markdown downloads and bodyless 204 acknowledgements stay untouched.
+  const markdown = await app.inject({
+    method: "GET",
+    url: "/api/markdown",
+    headers: { "accept-encoding": "*;q=0" },
+  });
+  assert.equal(markdown.statusCode, 200);
+  assert.match(String(markdown.headers["content-type"]), /^text\/markdown/u);
+  assert.equal(markdown.headers["content-encoding"], undefined);
 
-  const rejected = await app.inject({
+  const ack = await app.inject({
+    method: "POST",
+    url: "/api/ack",
+    headers: { "accept-encoding": "*;q=0" },
+  });
+  assert.equal(ack.statusCode, 204);
+
+  // Error responses > 1 KB are not replaced by 406.
+  const largeErr = await app.inject({
+    method: "GET",
+    url: "/api/large-error",
+    headers: { "accept-encoding": "*;q=0" },
+  });
+  assert.equal(largeErr.statusCode, 404);
+
+  // Committed mutations return their true 201 outcome uncompressed (RFC 9110 §15.5.7) instead of
+  // masking a committed write behind a synthetic post-commit 406.
+  const skillName = "mutation-no-406-mask";
+  const created = await app.inject({
     method: "POST",
     url: "/api/skills",
     headers: { "accept-encoding": "*;q=0" },
-    payload,
+    payload: {
+      name: skillName,
+      note: "x".repeat(1500),
+      files: [{
+        path: "SKILL.md",
+        content: `---\nname: ${skillName}\ndescription: Ensure 406 never masks a committed mutation.\n---\nBody\n`,
+        encoding: "utf8",
+      }],
+    },
   });
-  assert.equal(rejected.statusCode, 406);
-  assert.equal(db.getSkillByName(skillName), null, "406 must reject before persisting any skill row");
-
-  const retried = await app.inject({
-    method: "POST",
-    url: "/api/skills",
-    headers: { "accept-encoding": "identity" },
-    payload,
-  });
-  assert.equal(retried.statusCode, 201, "retrying with an acceptable encoding must succeed without 409");
-  assert.ok(db.getSkillByName(skillName), "retried write must persist cleanly");
+  assert.equal(created.statusCode, 201);
+  assert.equal(created.headers["content-encoding"], undefined);
+  assert.ok(db.getSkillByName(skillName), "committed skill must match the 201 response");
 });
 
 test("appendVaryHeader merges tokens without overwriting existing values or duplicating", async (t) => {
