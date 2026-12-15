@@ -13,6 +13,7 @@
 import type { ReviewFailureClass, ReviewReportFinding } from "./review-contract.js";
 import type { ReviewRoundMode, ReviewRunHistory } from "./review-run.js";
 import type { SessionReviewHarness } from "./session-review-job.js";
+import { REVIEW_REPOSITORY_MISMATCH, validLocationSwitchBranch } from "./location-switch.js";
 
 /** Ordinary sessions omit `kind` or report "standard"; only the control plane creates "review". */
 export type SessionKind = "standard" | "review";
@@ -257,12 +258,31 @@ export function reviewerHarnessFor(driver: string | null | undefined): SessionRe
   return null;
 }
 
+const MISSING_REVIEW_WORKTREE = "none of this session's managed worktrees matches the pull request's head branch";
+const REVIEW_WORKTREE_RECOVERY = "Use create_worktree or attach_worktree for that branch";
+
+function validReviewBranch(branch: unknown): branch is string {
+  return validLocationSwitchBranch(branch) && !/\p{C}/u.test(branch);
+}
+
+export function missingReviewWorktreeReason(branch: string): string {
+  const head = validReviewBranch(branch) ? ` "${branch}"` : "";
+  return `${MISSING_REVIEW_WORKTREE}${head}. ${REVIEW_WORKTREE_RECOVERY}`;
+}
+
+export const AMBIGUOUS_REVIEW_WORKTREE = "more than one of this session's managed worktrees matches the pull request's head branch";
+
 const REVIEW_SESSION_REASONS = new Set([
   "the configured reviewer is unavailable or belongs to the implementer's model family without explicit permission",
   "the review must cover the session's own native managed worktree",
   "resume this session once so the runner can verify its automatic worktree before requesting a review",
   "the automatic worktree is no longer registered on this session's expected branch; restore it before requesting a review",
   "the pull request is not this session's open, same-repository pull request",
+  "the pull request is not open",
+  "the pull request's head branch belongs to a different repository",
+  REVIEW_REPOSITORY_MISMATCH,
+  missingReviewWorktreeReason(""),
+  AMBIGUOUS_REVIEW_WORKTREE,
   "the requested head is not the pull request's pushed head",
   REVIEW_SNAPSHOT_REFUSAL,
   "the runner cannot launch this reviewer",
@@ -285,9 +305,15 @@ const REVIEW_SESSION_REASONS = new Set([
 ]);
 
 export function sanitizedReviewSessionReason(value: unknown): string {
-  return typeof value === "string" && REVIEW_SESSION_REASONS.has(value)
-    ? value
-    : "the review could not be completed; see the runner log";
+  if (typeof value === "string") {
+    if (REVIEW_SESSION_REASONS.has(value)) return value;
+    const prefix = `${MISSING_REVIEW_WORKTREE} "`;
+    const suffix = `". ${REVIEW_WORKTREE_RECOVERY}`;
+    if (value.startsWith(prefix) && value.endsWith(suffix) && validReviewBranch(value.slice(prefix.length, -suffix.length))) {
+      return value;
+    }
+  }
+  return "the review could not be completed; see the runner log";
 }
 
 /**
