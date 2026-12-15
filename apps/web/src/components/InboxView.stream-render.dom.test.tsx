@@ -708,7 +708,12 @@ test("expanded legacy preset lookup avoids scanning or serializing a 2,000-sessi
   const sessions = Array.from({ length: 2_000 }, (_, index) =>
     index === 1_999
       ? makeSession("s-1999", 10_000 - index, { runnerId: "runner-2", workspaceId: "ws-tail", workspaceName: "Tail" })
-      : makeSession(`s-${index}`, 10_000 - index, { runnerId: "runner-1", workspaceId: `ws-${index % 10}`, workspaceName: `Workspace ${index % 10}` }),
+      : makeSession(`s-${index}`, 10_000 - index, {
+          runnerId: "runner-1",
+          workspaceId: `ws-${index % 10}`,
+          workspaceName: `Workspace ${index % 10}`,
+          ...(index === 500 ? { eventEpoch: 1 } : {}),
+        }),
   );
   let latestPreset: NewSessionPreset | undefined;
   const view = await mountInbox("inbox-legacy-2000-perf", sessions, {
@@ -776,11 +781,61 @@ test("expanded legacy preset lookup avoids scanning or serializing a 2,000-sessi
     assert.equal(inboxViewRenders, 0, "InboxView must not re-render on background traffic while expanded");
     assert.deepEqual(latestPreset, { runnerId: "runner-2", workspaceId: "ws-tail", projectName: "Tail" });
 
-    // Archive the last session in the remembered legacy workspace -> clears preset (1 rescan to confirm empty).
+    // Batched streaming-only upsert on an eventEpoch: 1 snapshot session (which refreshes local history cache)
+    // flushed immediately by an unrelated status change in the same frame must not scan sessions.values().
+    largeMapValuesCalls = 0;
+    largeMapGetCalls = 0;
+    workspaceKeySerializations = 0;
+    await act(async () => {
+      view.socket.push({
+        type: "session_upsert",
+        session: { ...sessions[500]!, messageCount: 99, preview: "Epoch 1 stream", updatedAt: 26_000, lastEventAt: 26_000 },
+      });
+      view.socket.push({
+        type: "session_upsert",
+        session: { ...sessions[501]!, status: "idle", title: "Flush Epoch Batch" },
+      });
+    });
+    assert.equal(workspaceKeySerializations, 0, "batched epoch-1 stream + unrelated status flush must not serialize keys");
+    assert.equal(largeMapValuesCalls, 0, "batched epoch-1 stream + unrelated status flush must not scan sessions.values()");
+    assert.ok(largeMapGetCalls < 100, `expected bounded lookups on batched epoch flush, got ${largeMapGetCalls}`);
+    assert.deepEqual(latestPreset, { runnerId: "runner-2", workspaceId: "ws-tail", projectName: "Tail" });
+
+    // Appending a brand-new session ID to the remembered legacy workspace cannot precede s-1999 and
+    // must keep s-1999's workspaceName with zero sessions.values() scans.
+    largeMapValuesCalls = 0;
+    workspaceKeySerializations = 0;
+    await act(async () => {
+      view.socket.push({
+        type: "session_upsert",
+        session: makeSession("s-tail-appended", 27_000, {
+          runnerId: "runner-2",
+          workspaceId: "ws-tail",
+          workspaceName: "Appended Tail Name",
+        }),
+      });
+    });
+    assert.equal(workspaceKeySerializations, 0, "appended workspace session must not serialize keys");
+    assert.equal(largeMapValuesCalls, 0, "appended workspace session must not scan sessions.values()");
+    assert.deepEqual(latestPreset, { runnerId: "runner-2", workspaceId: "ws-tail", projectName: "Tail" });
+
+    // Archive s-1999 (first match) and s-tail-appended -> clears preset.
     await act(async () => {
       view.socket.push({
         type: "session_upsert",
         session: { ...sessions[1_999]!, archived: true },
+      });
+    });
+    assert.deepEqual(latestPreset, { runnerId: "runner-2", workspaceId: "ws-tail", projectName: "Appended Tail Name" });
+    await act(async () => {
+      view.socket.push({
+        type: "session_upsert",
+        session: makeSession("s-tail-appended", 28_000, {
+          archived: true,
+          runnerId: "runner-2",
+          workspaceId: "ws-tail",
+          workspaceName: "Appended Tail Name",
+        }),
       });
     });
     assert.equal(latestPreset, undefined, "archiving the last session in the remembered legacy workspace clears the preset");

@@ -771,6 +771,11 @@ export function InboxView({
             cache.preset = legacyPresetForSession(delta.nextSession!, splitKey);
             return cache.preset;
           }
+          if (delta.prevSession === undefined) {
+            // A newly created session appends to the end of state.sessions, so it cannot precede `matchedSessionId`.
+            cache.sessions = state.sessions;
+            return cache.preset;
+          }
           // An earlier archived session may have returned ahead of `matchedSessionId` with an updated
           // workspace display name; fall through to find the first unarchived match in Map order.
         } else if (wasMatch && !isMatch) {

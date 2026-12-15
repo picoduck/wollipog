@@ -1461,26 +1461,26 @@ function reducer(state: State, action: Action): State {
             previousSession,
             session,
           ));
+          if (previousSession !== undefined && sameSessionExceptStreaming(previousSession, session)) {
+            let sessionToken = sessionStructuralTokens.get(previousSession);
+            if (!sessionToken) {
+              sessionToken = {};
+              sessionStructuralTokens.set(previousSession, sessionToken);
+            }
+            if (!sessionStructuralTokens.has(session)) {
+              sessionStructuralTokens.set(session, sessionToken);
+            }
+            let mapToken = sessionsStructuralTokens.get(state.sessions);
+            if (!mapToken) {
+              mapToken = {};
+              sessionsStructuralTokens.set(state.sessions, mapToken);
+            }
+            sessionsStructuralTokens.set(sessions, mapToken);
+          }
           const nextEpoch = sessionEventEpoch(msg.session);
           const cachedEpoch = state.eventEpochs.get(msg.session.id) ?? 0;
           const historyEpoch = state.eventHistory.get(msg.session.id)?.eventEpoch ?? cachedEpoch;
           if (cachedEpoch === nextEpoch && historyEpoch === nextEpoch) {
-            if (previousSession !== undefined && sameSessionExceptStreaming(previousSession, session)) {
-              let sessionToken = sessionStructuralTokens.get(previousSession);
-              if (!sessionToken) {
-                sessionToken = {};
-                sessionStructuralTokens.set(previousSession, sessionToken);
-              }
-              if (!sessionStructuralTokens.has(session)) {
-                sessionStructuralTokens.set(session, sessionToken);
-              }
-              let mapToken = sessionsStructuralTokens.get(state.sessions);
-              if (!mapToken) {
-                mapToken = {};
-                sessionsStructuralTokens.set(state.sessions, mapToken);
-              }
-              sessionsStructuralTokens.set(sessions, mapToken);
-            }
             return { ...state, sessions };
           }
           const events = new Map(state.events);
