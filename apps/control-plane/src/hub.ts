@@ -719,6 +719,16 @@ export class Hub {
   }
 
   sendToRunner(runnerId: string, msg: ControlPlaneToRunner): boolean {
+    if (msg.type === "fork_session" && typeof this.db.getSession === "function") {
+      // Ensure a fork issued while registration hydration or preference replay is still yielding
+      // copies the source session's current preferences rather than pre-offline values (#5219).
+      const source = this.db.getSession(msg.sourceSessionId);
+      if (source && source.runnerId === runnerId) {
+        this.syncSessionArtifactUploads(source);
+        this.syncSessionAgentQuestions(source);
+        this.syncSessionProjectMemory(source);
+      }
+    }
     msg = this.withAgentQuestions(runnerId, this.withArtifactUploads(runnerId, this.withProjectMemory(runnerId, msg)));
     const socket = this.runnerSockets.get(runnerId);
     if (!socket) return false;

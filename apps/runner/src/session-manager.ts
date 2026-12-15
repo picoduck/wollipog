@@ -22601,7 +22601,9 @@ export class SessionManager {
     // fault must not abort the return: it does not by itself leave a provider alive, so it is logged
     // rather than folded into `clean` (which gates lease release on provider-liveness only).
     try {
-      this.store.flushAll();
+      // Bound pure preference-only shutdown fsyncs so a multi-thousand-session replay backlog on
+      // slow storage never exhausts systemd's stop deadline; event/usage deltas flush unconditionally.
+      this.store.flushAll({ preferenceBudgetMs: 4_000 });
     } catch (error) {
       this.log(`shutdown flushAll failed: ${errText(error)}`);
     }

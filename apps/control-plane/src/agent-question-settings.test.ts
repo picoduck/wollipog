@@ -238,3 +238,42 @@ test("cooperative registration preference fan-out yields between batches and sto
     "deleted session is skipped in post-yield batch",
   );
 });
+
+test("fork_session pushes current source preferences ahead of the fork frame (#5219)", () => {
+  const db = ControlPlaneDb.open(":memory:");
+  const local = db.localIdentityContext().userId;
+  db.registerRunner({ runnerId: "r", hostname: "h", os: "linux", version: "1", agents: [],
+    workspaces: [{ id: "ws", name: "Repo", path: "/repo" }] }, 500, SUPPORTED);
+  db.createSession({ id: "source", runnerId: "r", workspaceId: "ws", agentId: "a", title: "Source",
+    useWorktree: false, driver: "claude-code", config: {}, now: 1000 });
+  db.setArtifactUploadPreference(local, "wollipog_automatic");
+  db.setAgentQuestionPreference(local, "text");
+  const sent: string[] = [];
+  const hub = new Hub(db);
+  hub.attachRunner("r", { send: (data) => sent.push(data) });
+  try {
+    hub.sendToRunner("r", {
+      type: "fork_session",
+      requestId: "req_fork",
+      sourceSessionId: "source",
+      targetSessionId: "target",
+      turn: 1,
+    } as never);
+    const frames = sent.map((raw) => JSON.parse(raw) as { type: string; sessionId?: string; sourceSessionId?: string; preference?: string });
+    assert.deepEqual(
+      frames.map((m) => m.type),
+      [
+        "set_session_artifact_uploads",
+        "set_session_agent_questions",
+        "set_session_project_memory",
+        "fork_session",
+      ],
+      "source session preferences arrive ahead of fork_session",
+    );
+    assert.equal(frames[0]!.preference, "wollipog_automatic");
+    assert.equal(frames[1]!.preference, "text");
+    assert.equal(frames[3]!.sourceSessionId, "source");
+  } finally {
+    db.close();
+  }
+});

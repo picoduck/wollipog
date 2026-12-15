@@ -82,10 +82,13 @@ export class SessionPreferenceSyncQueue {
     this.pending.delete(sessionId);
   }
 
-  /** Apply every remaining queued entry synchronously (used on graceful shutdown so received
-   * preference changes are handed to SessionStore before flushAll() persists them). */
-  flushAll(): void {
+  /** Apply remaining queued entries synchronously up to an optional wall-clock budget (used on
+   * graceful shutdown so recent saves reach SessionStore without exhausting stop deadlines on a
+   * multi-thousand-session reconnect backlog under slow storage). */
+  flushAll(budgetMs?: number): void {
+    const started = budgetMs !== undefined ? this.now() : 0;
     while (this.pending.size > 0) {
+      if (budgetMs !== undefined && this.now() - started >= budgetMs) break;
       const next = this.pending.entries().next();
       if (next.done) break;
       const [sessionId, update] = next.value;

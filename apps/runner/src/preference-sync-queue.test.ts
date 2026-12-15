@@ -106,7 +106,7 @@ test("flushSession applies one session ahead of the backlog and dropSession disc
   assert.equal(queue.size, 0);
 });
 
-test("stop followed by flushAll applies all queued preference changes beyond 32 sessions on graceful shutdown (#5219)", () => {
+test("stop followed by flushAll applies all queued preference changes and honors an optional time budget (#5219)", () => {
   const applied: string[] = [];
   const queue = new SessionPreferenceSyncQueue((sessionId) => {
     applied.push(sessionId);
@@ -118,8 +118,23 @@ test("stop followed by flushAll applies all queued preference changes beyond 32 
   queue.stop();
   queue.flushAll();
 
-  assert.equal(applied.length, 80, "graceful shutdown preserves every received preference change");
+  assert.equal(applied.length, 80, "unbounded flushAll drains every received preference change");
   assert.equal(queue.size, 0);
+
+  let fakeNow = 0;
+  const boundedApplied: string[] = [];
+  const boundedQueue = new SessionPreferenceSyncQueue(
+    (sessionId) => {
+      boundedApplied.push(sessionId);
+      fakeNow += 5;
+    },
+    { now: () => fakeNow },
+  );
+  for (let i = 0; i < 10; i++) boundedQueue.enqueue(`b_${i}`, { agentQuestions: "text" });
+  boundedQueue.stop();
+  boundedQueue.flushAll(12);
+  assert.equal(boundedApplied.length, 3, "budgeted shutdown flush stops once the wall-clock cap is crossed");
+  assert.equal(boundedQueue.size, 7);
 });
 
 test("command ordering barrier flushes queued preferences for fork_session sourceSessionId and session commands (#5219)", () => {

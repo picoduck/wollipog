@@ -4920,7 +4920,7 @@ function shutdown(exitCode = 0): void {
     discoveryCoordinator.stop();
     if (reconnectTimer) clearTimeout(reconnectTimer);
     preferenceSyncQueue.stop();
-    preferenceSyncQueue.flushAll();
+    preferenceSyncQueue.flushAll(1_000);
   });
   bestEffort("stop subscription usage", () => subscriptionUsage.shutdown());
   bestEffort("stop provider sign-ins", () => providerLoginSupervisor.shutdown());

@@ -925,11 +925,11 @@ export class SessionStore {
   /** Insertion-ordered sessions waiting for a bounded background-flush slot. */
   private readonly backgroundFlushQueue = new Set<string>();
   private backgroundDrainTimer: ReturnType<typeof setImmediate> | null = null;
-  /** Monotonic generation per session whose event log has been appended without a subsequent
-   * fsync. Tracked independently of `pending` so a critical `writeMeta()` followed by a
-   * preference-only patch never causes an explicit `flush()` / `flushAll()` to skip fsyncing
-   * the dirty event log (#5219). */
+  /** Strictly monotonic process-wide generation per session whose event log has been appended
+   * without a subsequent fsync. Never reuses a cleared generation so an older background fsync
+   * continuation can never clear a later append's dirty marker (#5219). */
   private readonly dirtyEventLogGen = new Map<string, number>();
+  private nextDirtyEventLogGen = 1;
   /** Reconcile once per lock-held append burst, not once per streamed delta. releaseLock clears it
    * so another process's completed turn is observed before this process writes again. */
   private readonly seqReconciled = new Set<string>();
@@ -2460,13 +2460,35 @@ export class SessionStore {
     }
   }
 
-  /** Flush every pending delta to disk now (shutdown path). */
-  flushAll(): void {
+  /** Flush every pending delta to disk now (shutdown path). When `preferenceBudgetMs` is set,
+   * all event-dirty / non-preference deltas still flush unconditionally while pure preference-only
+   * backlog flushes are time-bounded so a multi-thousand-session reconnect backlog on slow storage
+   * never exhausts the service shutdown deadline (#5219). */
+  flushAll(options?: { preferenceBudgetMs?: number }): void {
     if (this.backgroundDrainTimer) {
       clearImmediate(this.backgroundDrainTimer);
       this.backgroundDrainTimer = null;
     }
-    for (const id of new Set([...this.pending.keys(), ...this.backgroundFlushes.keys(), ...this.backgroundFlushQueue])) {
+    const ids = new Set([...this.pending.keys(), ...this.backgroundFlushes.keys(), ...this.backgroundFlushQueue]);
+    const priorityIds: string[] = [];
+    const preferenceOnlyIds: string[] = [];
+    for (const id of ids) {
+      const entry = this.pending.get(id);
+      const isPreferenceOnly = Boolean(
+        entry &&
+        !entry.syncEvents &&
+        !this.dirtyEventLogGen.has(id) &&
+        !this.backgroundFlushes.has(id) &&
+        Object.keys(entry.delta).every((k) => PREFERENCE_META_KEYS.has(k) || k === "updatedAt"),
+      );
+      if (isPreferenceOnly) preferenceOnlyIds.push(id);
+      else priorityIds.push(id);
+    }
+    for (const id of priorityIds) this.flush(id);
+    const budgetMs = options?.preferenceBudgetMs;
+    const started = budgetMs !== undefined ? performance.now() : 0;
+    for (const id of preferenceOnlyIds) {
+      if (budgetMs !== undefined && performance.now() - started >= budgetMs) break;
       this.flush(id);
     }
   }
@@ -2611,7 +2633,7 @@ export class SessionStore {
     const anchor = this.readMeta(id)?.historyTurnAnchor;
     const semanticPrompt = payload.kind === "user_message" && payload.deliveryIntent !== "steer" &&
       payload.commandInvocation === undefined;
-    this.dirtyEventLogGen.set(id, (this.dirtyEventLogGen.get(id) ?? 0) + 1);
+    this.dirtyEventLogGen.set(id, this.nextDirtyEventLogGen++);
     this.patchMetaLazy(id, { seq, updatedAt: ts,
       ...((semanticPrompt || anchor?.logEpoch === epoch) ? { historyTurnAnchor: {
         logEpoch: epoch, seq: semanticPrompt ? seq : anchor!.seq, throughSeq: seq,

@@ -1759,6 +1759,64 @@ test("explicit flush still fsyncs dirty events.ndjson when a critical patch and 
   }
 });
 
+test("an older background event fsync cannot clear the dirty marker of a later append (#5219)", async () => {
+  const { store, root } = tmpStore();
+  try {
+    store.create(meta({ artifactUploads: "manual" }));
+    assert.ok(store.appendEvent("s_abc", { kind: "agent_message", text: "append A" }));
+    const oldFsync = holdFirstCall(store, "fsyncFileInBackground");
+    const bg = fireDebouncedFlush(store, "s_abc");
+    await oldFsync.reached;
+
+    // Explicit flush syncs append A and clears its marker while the old background fsync is paused.
+    store.flush("s_abc");
+    // Append B gets a strictly newer generation, then a critical write + preference patch lands.
+    assert.ok(store.appendEvent("s_abc", { kind: "stderr", text: "append B" }));
+    store.patchMeta("s_abc", { status: "failed" });
+    store.patchMeta("s_abc", { agentQuestions: "text" });
+
+    // Release the stale background fsync from append A; it must not clear append B's dirty marker.
+    oldFsync.release();
+    await bg;
+
+    const internals = store as unknown as { fsyncFile(path: string): void };
+    const syncedPaths: string[] = [];
+    const originalFsyncFile = internals.fsyncFile.bind(store);
+    internals.fsyncFile = (path: string) => {
+      syncedPaths.push(path);
+      originalFsyncFile(path);
+    };
+    store.flushAll();
+    assert.ok(
+      syncedPaths.includes(join(root, "s_abc", "events.ndjson")),
+      `stale background fsync must not clear later append's dirty marker (synced=${JSON.stringify(syncedPaths)})`,
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("shutdown flushAll prioritizes event-dirty sessions and bounds pure preference-only fsyncs (#5219)", () => {
+  const { store, root } = tmpStore();
+  try {
+    store.create(meta({ sessionId: "s_active" }));
+    for (let i = 0; i < 6; i++) store.create(meta({ sessionId: `s_pref_${i}` }));
+    store.appendEvent("s_active", { kind: "agent_message", text: "important" });
+    for (let i = 0; i < 6; i++) store.patchMeta(`s_pref_${i}`, { agentQuestions: "structured" });
+
+    // Budget 0 ms: event-dirty s_active still flushes unconditionally, while pure preference-only
+    // entries stop immediately without exhausting a shutdown deadline.
+    store.flushAll({ preferenceBudgetMs: 0 });
+    assert.equal(diskMeta(root, "s_active").seq, 1, "active event-dirty session always flushes");
+    assert.equal(diskMeta(root, "s_pref_0").agentQuestions, undefined, "pure preference-only entries respect the budget");
+    // Unbounded flushAll still persists every remaining preference.
+    store.flushAll();
+    assert.equal(diskMeta(root, "s_pref_5").agentQuestions, "structured");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("background preference flushes bound concurrent writes and capture updates arriving mid-write (#5219)", async (t) => {
   const { store, root } = tmpStore();
   try {
