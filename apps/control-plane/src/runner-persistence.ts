@@ -52,8 +52,18 @@ function retry<T>(work: () => T): T {
 }
 
 const WRITE_STMT_SQL = /^\s*(?:INSERT|UPDATE|DELETE|REPLACE|WITH\b[\s\S]*?\b(?:INSERT|UPDATE|DELETE|REPLACE))\b/i;
-const EXEC_WRITE_SQL = /\b(?:INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER|VACUUM|PRAGMA\s+incremental_vacuum)\b/i;
-const EXEC_ROLLBACK_SQL = /^\s*ROLLBACK\b/i;
+const IGNORABLE_INSERT_SQL = /\bINSERT\s+OR\s+IGNORE\b|\bON\s+CONFLICT\b[\s\S]*?\bDO\s+NOTHING\b/i;
+const EXEC_DML_SQL = /\b(?:INSERT|UPDATE|DELETE|REPLACE)\b/i;
+const EXEC_DDL_SQL = /\b(?:CREATE|DROP|ALTER|VACUUM|PRAGMA\s+incremental_vacuum)\b/i;
+const SAVEPOINT_SQL = /^\s*SAVEPOINT\s+([^\s;]+)\s*$/i;
+const ROLLBACK_TO_SQL = /^\s*ROLLBACK(?:\s+TRANSACTION)?\s+TO(?:\s+SAVEPOINT)?\s+([^\s;]+)\s*$/i;
+const RELEASE_SQL = /^\s*RELEASE(?:\s+SAVEPOINT)?\s+([^\s;]+)\s*$/i;
+const ROLLBACK_SQL = /^\s*ROLLBACK(?:\s+TRANSACTION)?\s*$/i;
+const COMMIT_SQL = /^\s*(?:COMMIT|END)(?:\s+TRANSACTION)?\s*$/i;
+
+function normalizeSavepointName(raw: string): string {
+  return raw.replace(/^["'`[]|["'`\]]$/g, "").toLowerCase();
+}
 
 /** Native SQLite methods require their original receiver. Only single prepared operations and
  * transaction boundaries are replayable; arbitrary multi-statement exec scripts are not.
@@ -61,27 +71,89 @@ const EXEC_ROLLBACK_SQL = /^\s*ROLLBACK\b/i;
  * connection (autocommit or committed transaction), never on empty transactions or rollbacks. */
 export function runnerRetryConnection(database: DatabaseSync, onCommit?: () => void): DatabaseSync {
   let pendingWrite = false;
+  const savepoints: Array<{ name: string; hadPendingWrite: boolean }> = [];
+  let totalChangesStmt: ReturnType<DatabaseSync["prepare"]> | null = null;
+  let sequenceSumStmt: ReturnType<DatabaseSync["prepare"]> | null = null;
+  const readTotalChanges = (): number => {
+    if (typeof database.prepare !== "function") return 0;
+    try {
+      totalChangesStmt ??= database.prepare("SELECT total_changes() AS n");
+      return Number((totalChangesStmt.get() as { n?: number | bigint } | undefined)?.n ?? 0);
+    } catch {
+      return 0;
+    }
+  };
+  const readSequenceSum = (): number => {
+    if (typeof database.prepare !== "function") return 0;
+    try {
+      sequenceSumStmt ??= database.prepare("SELECT COALESCE(SUM(seq), 0) AS s FROM sqlite_sequence");
+      return Number((sequenceSumStmt.get() as { s?: number | bigint } | undefined)?.s ?? 0);
+    } catch {
+      // sqlite_sequence does not exist until the database has an AUTOINCREMENT table.
+      sequenceSumStmt = null;
+      return 0;
+    }
+  };
   const recordWrite = () => {
     if (!onCommit) return;
     if (database.isTransaction) pendingWrite = true;
     else {
       pendingWrite = false;
+      savepoints.length = 0;
       onCommit();
     }
   };
-  const finishExec = (sql: string) => {
+  const finishExec = (sql: string, dmlChanged: boolean) => {
     if (!onCommit) return;
-    if (EXEC_ROLLBACK_SQL.test(sql)) {
-      if (!database.isTransaction) pendingWrite = false;
-      return;
+    const parts = sql.split(";").map((part) => part.trim()).filter(Boolean);
+    for (const part of parts) {
+      let match = SAVEPOINT_SQL.exec(part);
+      if (match) {
+        savepoints.push({ name: normalizeSavepointName(match[1]!), hadPendingWrite: pendingWrite });
+        continue;
+      }
+      match = ROLLBACK_TO_SQL.exec(part);
+      if (match) {
+        const target = normalizeSavepointName(match[1]!);
+        for (let i = savepoints.length - 1; i >= 0; i--) {
+          if (savepoints[i]!.name === target) {
+            pendingWrite = savepoints[i]!.hadPendingWrite;
+            savepoints.length = i + 1;
+            break;
+          }
+        }
+        continue;
+      }
+      match = RELEASE_SQL.exec(part);
+      if (match) {
+        const target = normalizeSavepointName(match[1]!);
+        for (let i = savepoints.length - 1; i >= 0; i--) {
+          if (savepoints[i]!.name === target) {
+            savepoints.length = i;
+            break;
+          }
+        }
+        continue;
+      }
+      if (ROLLBACK_SQL.test(part)) {
+        savepoints.length = 0;
+        pendingWrite = false;
+        continue;
+      }
+      if (COMMIT_SQL.test(part)) {
+        savepoints.length = 0;
+        continue;
+      }
+      if (EXEC_DDL_SQL.test(part) || (dmlChanged && EXEC_DML_SQL.test(part))) {
+        pendingWrite = true;
+      }
     }
-    if (EXEC_WRITE_SQL.test(sql)) {
-      recordWrite();
-      return;
-    }
-    if (!database.isTransaction && pendingWrite) {
-      pendingWrite = false;
-      onCommit();
+    if (!database.isTransaction) {
+      savepoints.length = 0;
+      if (pendingWrite) {
+        pendingWrite = false;
+        onCommit();
+      }
     }
   };
   const wrapStatement = (statement: ReturnType<DatabaseSync["prepare"]>, sql: string) => {
@@ -89,13 +161,21 @@ export function runnerRetryConnection(database: DatabaseSync, onCommit?: () => v
     const nativeGet = statement.get;
     const nativeAll = statement.all;
     const isWriteSql = Boolean(onCommit && WRITE_STMT_SQL.test(sql));
+    const isIgnorableInsert = Boolean(onCommit && IGNORABLE_INSERT_SQL.test(sql));
     const wrapMethod = (fn: (...args: unknown[]) => unknown, kind: "run" | "get" | "all") => (...args: unknown[]) => {
+      // INSERT OR IGNORE / ON CONFLICT DO NOTHING on an AUTOINCREMENT table can advance
+      // sqlite_sequence and commit a WAL frame while reporting changes=0 (#5191).
+      const trackSequence = kind === "run" && isIgnorableInsert && !(database.isTransaction && pendingWrite);
+      const seqBefore = trackSequence ? readSequenceSum() : 0;
       const result = context.getStore()?.active
         ? retry(() => Reflect.apply(fn, statement, args))
         : Reflect.apply(fn, statement, args);
       if (onCommit) {
         if (kind === "run") {
-          if (result && typeof result === "object" && Number((result as { changes?: number | bigint }).changes ?? 0) > 0) {
+          const changes = result && typeof result === "object"
+            ? Number((result as { changes?: number | bigint }).changes ?? 0)
+            : 0;
+          if (changes > 0 || (trackSequence && readSequenceSum() !== seqBefore)) {
             recordWrite();
           }
         } else if (isWriteSql) {
@@ -152,12 +232,17 @@ export function runnerRetryConnection(database: DatabaseSync, onCommit?: () => v
           bound(`ROLLBACK TO ${savepoint[1]}; RELEASE ${savepoint[1]}`);
           throw error;
         }
+        finishExec(sql, false);
         return;
       }
+      const checkDml = Boolean(onCommit && EXEC_DML_SQL.test(sql));
+      const changesBefore = checkDml ? readTotalChanges() : 0;
+      const seqBefore = checkDml ? readSequenceSum() : 0;
       const result = /^\s*(?:BEGIN(?: IMMEDIATE)?|COMMIT)\s*;?\s*$/i.test(sql)
         ? retry(() => bound(sql))
         : bound(sql);
-      finishExec(sql);
+      const dmlChanged = checkDml && (readTotalChanges() !== changesBefore || readSequenceSum() !== seqBefore);
+      finishExec(sql, dmlChanged);
       return result;
     };
   };

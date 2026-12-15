@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
-import fs, { existsSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import fs, { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -513,28 +513,33 @@ test("the control plane logs failures, stalls and recoveries, and nothing for ro
 });
 
 test("idle checkpointer skips repeated WAL checkpoints, backs off wakes, and wakes promptly on writes", LIVE, async (t) => {
-  const h = open(t, { intervalMs: 10, maxIdleIntervalMs: 250, stallAfterMs: 3_000 });
+  // Confirm the worker uses SQLite PRAGMA data_version (not filesystem stat/mtime) for change detection.
+  const workerSource = readFileSync(new URL("./wal-checkpointer.ts", import.meta.url), "utf8");
+  assert.match(workerSource, /PRAGMA data_version/);
+  assert.doesNotMatch(workerSource, /statSync/);
+
+  const h = open(t, { intervalMs: 10, maxIdleIntervalMs: 2_000, stallAfterMs: 12_000 });
   await until(() => has(h.events, "online"), "the worker to start");
-  const internals = h.checkpointer as unknown as { passes: Int32Array | null };
+  const internals = h.checkpointer as unknown as { passes: Int32Array | null; idle: Int32Array | null };
   const counters = () => ({
     heartbeats: Atomics.load(internals.passes!, 0),
     checkpoints: Atomics.load(internals.passes!, 1),
   });
 
-  // Let the initial pass + confirming clean pass settle.
-  await sleep(120);
+  // Let backoff ramp well past 500 ms (10 -> 20 -> 40 -> 80 -> 160 -> 320 -> 640 ms).
+  await sleep(750);
   const idleStart = counters();
   const eventsBeforeIdle = h.events.length;
 
-  // Over 600 ms of idle time with intervalMs=10 and maxIdleIntervalMs=250:
-  // without backoff we would run ~60 passes and ~60 checkpoints; with backoff we run <= 8 wakes and 0 checkpoints.
+  // Over 600 ms of idle time with intervalMs=10 and maxIdleIntervalMs=2000:
+  // without backoff we would run ~60 passes and ~60 checkpoints; with backoff we run <= 2 wakes and 0 checkpoints.
   await sleep(600);
   const idleEnd = counters();
   assert.equal(idleEnd.checkpoints - idleStart.checkpoints, 0,
     "no PRAGMA wal_checkpoint(PASSIVE) runs while the WAL is clean and unchanged");
   assert.equal(h.events.length, eventsBeforeIdle, "no idle checkpoint messages posted to the main thread");
   const idleWakes = idleEnd.heartbeats - idleStart.heartbeats;
-  assert.ok(idleWakes >= 1 && idleWakes <= 8,
+  assert.ok(idleWakes <= 3,
     `expected idle wakes to back off sharply (got ${idleWakes} in 600 ms at intervalMs=10)`);
 
   // Main-connection write wakes the backed-off worker promptly via notifyWrite().
@@ -543,34 +548,46 @@ test("idle checkpointer skips repeated WAL checkpoints, backs off wakes, and wak
   h.ingest(50);
   await until(() => h.events.slice(beforeWrite).some((event) => event.type === "checkpoint" && event.checkpointed > 0),
     "prompt checkpoint after main-connection write", 1_000);
-  assert.ok(Date.now() - writeStarted < 400, "notifyWrite wakes the backed-off worker promptly");
+  assert.ok(Date.now() - writeStarted < 300, "notifyWrite wakes the backed-off worker promptly");
   assert.ok(counters().checkpoints > idleEnd.checkpoints, "write triggered an actual checkpoint pass");
 
-  // Empty atomic transactions must not break idle backoff or trigger redundant checkpoints.
-  await sleep(120);
-  const beforeEmptyTx = counters().checkpoints;
-  h.db.campaignBudgetTransaction(() => {});
-  await sleep(120);
-  assert.equal(counters().checkpoints, beforeEmptyTx, "empty atomic transaction does not interrupt idle backoff");
+  // Wait for a backed-off heartbeat tick once currentDelay >= 1000 ms so the next idle poll is >1s away.
+  await sleep(750);
+  const hbBeforeIdleTick = counters().heartbeats;
+  await until(() => counters().heartbeats > hbBeforeIdleTick, "backed-off heartbeat tick", 3_000);
+  assert.equal(Atomics.load(internals.idle!, 0), 1, "worker is in idle backoff");
 
-  // Direct autocommit main-connection writes (outside atomic()) must still wake the backed-off worker promptly.
+  // Empty atomic transactions and rolled-back savepoints must not wake the backed-off worker.
+  const beforeNoop = counters().checkpoints;
+  h.db.campaignBudgetTransaction(() => {});
+  h.db.raw().exec("SAVEPOINT empty_sp");
+  h.db.raw().prepare("INSERT INTO control_plane_metadata(key, value) VALUES('rolled_back_sp', '1')").run();
+  h.db.raw().exec("ROLLBACK TO empty_sp");
+  h.db.raw().exec("RELEASE empty_sp");
+  await sleep(100);
+  assert.equal(counters().checkpoints, beforeNoop, "empty tx and rolled-back savepoint do not wake worker");
+  assert.equal(Atomics.load(internals.idle!, 0), 1, "worker remains in idle backoff");
+
+  // Direct autocommit write (markOffline) must wake the worker well before the >1s next idle poll.
   const beforeAutocommit = counters().checkpoints;
   const autocommitStarted = Date.now();
   h.db.markOffline(RUNNER_ID, Date.now());
   await until(() => counters().checkpoints > beforeAutocommit,
     "autocommit write wakes backed-off worker promptly", 1_000);
-  assert.ok(Date.now() - autocommitStarted < 200, "autocommit write woke worker before maxIdleIntervalMs");
+  assert.ok(Date.now() - autocommitStarted < 250,
+    `autocommit write woke worker via notifyWrite in ${Date.now() - autocommitStarted} ms (next idle poll was >1s away)`);
 
-  // External-connection write (no notifyWrite) into a reusable WAL is detected via PRAGMA data_version
-  // even when file size and mtime/atime stay unchanged.
-  await sleep(120);
-  const beforeExternal = counters().checkpoints;
-  const walBefore = statSync(h.wal);
-  const external = new DatabaseSync(h.location);
-  h.defer(() => external.close());
+  // External-connection commit into a reusable WAL (no notifyWrite) is detected via PRAGMA data_version.
+  const fastExternal = open(t, { intervalMs: 10, maxIdleIntervalMs: 120, stallAfterMs: 3_000 });
+  await until(() => has(fastExternal.events, "online"), "second worker to start");
+  const extInternals = fastExternal.checkpointer as unknown as { passes: Int32Array | null };
+  await sleep(100);
+  const beforeExternal = Atomics.load(extInternals.passes!, 1);
+  const walSizeBefore = statSync(fastExternal.wal).size;
+  const external = new DatabaseSync(fastExternal.location);
+  fastExternal.defer(() => external.close());
   external.prepare("INSERT INTO control_plane_metadata(key, value) VALUES('external_wal_test', '1')").run();
-  utimesSync(h.wal, walBefore.atime, walBefore.mtime);
-  assert.equal(statSync(h.wal).size, walBefore.size, "external commit reused existing WAL space");
-  await until(() => counters().checkpoints > beforeExternal,
-    "external write detected and checkpointed without notifyWrite or stat change", 1_500);
+  assert.equal(statSync(fastExternal.wal).size, walSizeBefore, "external commit reused existing WAL space");
+  await until(() => Atomics.load(extInternals.passes!, 1) > beforeExternal,
+    "external write detected and checkpointed via PRAGMA data_version", 1_500);
 });

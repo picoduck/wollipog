@@ -254,6 +254,39 @@ test("onCommit ignores empty transactions, rollbacks, and zero-change writes whi
     const returned = db.prepare("DELETE FROM items WHERE id='b' RETURNING id").all();
     assert.equal(returned.length, 1);
     assert.equal(commits, 3, "autocommit RETURNING write notifies once");
+
+    // Zero-row exec() UPDATE must not notify.
+    db.exec("UPDATE items SET value='nope' WHERE id='missing'");
+    assert.equal(commits, 3, "zero-change exec UPDATE does not notify");
+
+    // Rolled-back savepoint (in separate calls) must not notify on RELEASE.
+    db.exec("SAVEPOINT s");
+    db.prepare("INSERT INTO items(id, value) VALUES ('sp-rolled-back', '1')").run();
+    db.exec("ROLLBACK TO s");
+    db.exec("RELEASE s");
+    assert.equal(commits, 3, "rolled-back root savepoint does not notify");
+    assert.equal((db.prepare("SELECT COUNT(*) AS n FROM items WHERE id='sp-rolled-back'").get() as { n: number }).n, 0);
+
+    // Rolled-back inner savepoint preserves outer transaction's write notification on COMMIT.
+    db.exec("BEGIN IMMEDIATE");
+    db.prepare("INSERT INTO items(id, value) VALUES ('outer', '1')").run();
+    db.exec("SAVEPOINT inner_sp");
+    db.prepare("INSERT INTO items(id, value) VALUES ('inner', '1')").run();
+    db.exec("ROLLBACK TO inner_sp");
+    db.exec("RELEASE inner_sp");
+    assert.equal(commits, 3, "outer transaction still open");
+    db.exec("COMMIT");
+    assert.equal(commits, 4, "outer committed write still notifies once");
+
+    // Duplicate INSERT OR IGNORE on an AUTOINCREMENT table advances sqlite_sequence and commits
+    // a WAL frame despite reporting changes=0; onCommit must still fire.
+    native.exec("CREATE TABLE events(seq INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT UNIQUE)");
+    native.exec("INSERT INTO events(event_id) VALUES ('dup')");
+    db.exec("BEGIN IMMEDIATE");
+    const dupChanges = Number(db.prepare("INSERT OR IGNORE INTO events(event_id) VALUES ('dup')").run().changes);
+    db.exec("COMMIT");
+    assert.equal(dupChanges, 0);
+    assert.equal(commits, 5, "AUTOINCREMENT duplicate INSERT OR IGNORE still notifies commit");
   } finally {
     native.close();
   }
