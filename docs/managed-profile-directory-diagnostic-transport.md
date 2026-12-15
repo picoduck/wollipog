@@ -49,8 +49,9 @@ still selects uncertainty guidance if the source reason was `may_have_changed`.
 [`createManagedProviderProfileHome`](../apps/runner/src/provider-profile-home.ts) now uses the
 capability-checked, descriptor-relative native Linux/Darwin creation helper. It validates the fixed
 layout and profile identity, pins the canonical OS-home identity, and rechecks that identity after
-successful creation. OS-home lookup failures can produce `os_home` / `unavailable`; changes after
-creation produce `os_home` / `may_have_changed` with `unavailable` or `identity_changed` as the
+successful creation. Before creation, OS-home lookup failures produce `os_home` / `unavailable`,
+and a canonical home that is not a real directory produces `os_home` / `identity_changed`. Changes
+after creation produce `os_home` / `may_have_changed` with `unavailable` or `identity_changed` as the
 failure reason. Helper failures are projected through `ManagedProfileDirectoryError`, including
 uncertainty after a lost or malformed mutation response. On Linux, an explicitly supplied
 group-write trust callback can permit root tightening before creation; an unverified repair
