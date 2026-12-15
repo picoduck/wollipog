@@ -28,6 +28,13 @@ export function antigravityToolRecord(value: unknown): value is Record<string, u
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/** Identifies command-shaped frames for correlation or a veto. An approval still needs the
+ * permission frame's explicit tool identity and kind. */
+export function isAntigravityCommandFrame(tool: Record<string, unknown>): boolean {
+  return tool.name === "run_command" || (tool.name == null && antigravityToolRecord(tool.rawInput) &&
+    Object.hasOwn(tool.rawInput, "CommandLine"));
+}
+
 /** Decode the effect selectors in agy's ACP extension. The permission request's toolCall is
  * itself the correlated ToolCallUpdate. Titles, rendered content and partial updates cannot
  * supply missing selectors. Keep content arguments out of the normalized operation.

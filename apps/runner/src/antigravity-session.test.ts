@@ -1098,6 +1098,9 @@ for (const mode of ["default", ANTIGRAVITY_FULL_PERMISSIONS_MODE.id, "auto", "wo
       await command({ Cwd: cwd }, observedSwitch);
       await command(switchBranch, { ...observedSwitch, permissionTool: { name: null } });
       await command(switchBranch, { ...branchRefusal, priorUpdates: [], permissionTool: { name: null } });
+      const unnamed = { priorUpdates: [], permissionTool: { name: null, kind: null } };
+      await command(switchBranch, { ...branchRefusal, ...unnamed });
+      await command({ ...switchBranch, Cwd: other }, unnamed);
       await command(switchBranch, { ...observedSwitch, permissionTool: { rawInput: null } });
       await command({ Cwd: cwd }, { refusal: MANAGED_WORKTREE_UNINSPECTABLE_REFUSAL });
       await command({ CommandLine: `cd '${root}'`, Cwd: cwd, RunPersistent: true },

@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import { antigravityToolRecord } from "./antigravity-tool-operation.js";
+import { antigravityToolRecord, isAntigravityCommandFrame } from "./antigravity-tool-operation.js";
 
 const MAX_CALLS = 128;
 const MAX_UPDATE_LENGTH = 8192;
@@ -69,9 +69,7 @@ export class AntigravityCommandCorrelation {
     const id = callId(tool);
     if (!id) return;
     const earlier = this.updates.get(id);
-    const unnamedCommand = tool.name == null && antigravityToolRecord(tool.rawInput) &&
-      Object.hasOwn(tool.rawInput, "CommandLine");
-    if (earlier === null || (!earlier && tool.name !== "run_command" && !unnamedCommand)) return;
+    if (earlier === null || (!earlier && !isAntigravityCommandFrame(tool))) return;
     if (!earlier && this.updates.size >= MAX_CALLS) {
       this.overflow = true;
       return;

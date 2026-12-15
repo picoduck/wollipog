@@ -95,7 +95,8 @@ import {
   antigravityWorktreeAgentControlCall, antigravityWorktreeAutoAllows, ANTIGRAVITY_WORKTREE_AUTO_NOTICE,
 } from "./antigravity-worktree-auto.js";
 import { AntigravityCommandCorrelation, type AntigravityPermissionCall } from "./antigravity-command-correlation.js";
-import { antigravityPermissionContext, antigravityToolOperation, antigravityToolRecord } from "./antigravity-tool-operation.js";
+import { antigravityPermissionContext, antigravityToolOperation, antigravityToolRecord,
+  isAntigravityCommandFrame } from "./antigravity-tool-operation.js";
 import { commandTargetsManagedWorktree, MANAGED_WORKTREE_UNINSPECTABLE_REFUSAL,
   type ManagedWorktreeProtection } from "./managed-worktree-protection.js";
 import type { AcpSessionState } from "./drivers/driver.js";
@@ -1649,9 +1650,7 @@ export class AcpClient {
 
   private antigravityManagedWorktreeRefusal({ tool, refusal, priorCommand }: AntigravityPermissionCall): string | null {
     if (!this.managedWorktreeProtections) return null;
-    const permissionCommand = antigravityToolRecord(tool) && (tool.name === "run_command" ||
-      (tool.name == null && tool.kind === "execute" && antigravityToolRecord(tool.rawInput) &&
-        Object.hasOwn(tool.rawInput, "CommandLine"))) ? tool : undefined;
+    const permissionCommand = antigravityToolRecord(tool) && isAntigravityCommandFrame(tool) ? tool : undefined;
     if (!permissionCommand && !priorCommand) return null;
     const protections = this.managedWorktreeProtections();
     if (!protections.length) return null;
@@ -1660,7 +1659,8 @@ export class AcpClient {
       if (!candidate || !antigravityToolRecord(candidate.rawInput) || typeof candidate.rawInput.CommandLine !== "string") continue;
       inspected = true;
       const operation = refusal || priorCommand ? undefined :
-        antigravityToolOperation({ ...candidate, name: "run_command" }, { conversationCwd: this.antigravityConversationCwd });
+        antigravityToolOperation({ ...candidate, name: "run_command", kind: candidate.kind ?? "execute" },
+          { conversationCwd: this.antigravityConversationCwd });
       const reportedCwd = operation?.kind === "command" ? operation.cwd : undefined;
       const cwd = reportedCwd && isAbsolute(reportedCwd) && !reportedCwd.includes("\0") ? reportedCwd : undefined;
       // Unknown placement can still hit a protected worktree. These roots are used only for a
