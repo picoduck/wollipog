@@ -6,11 +6,24 @@ import { useInstanceScope } from "../instance-scope.js";
 import { ChevronRightIcon } from "./Icons.js";
 import { SAVED_MS, SelectRow, SettingsGroup, type RowFailure } from "./ui/SettingsRows.js";
 
+/** Labels only: the shared menu's description line is smaller than this row's text needs, so each
+ * choice's sentence is the row description and the foot states what the choices add. */
 export const AGENT_QUESTION_OPTIONS = [
-  { value: "structured", label: "Structured Questions", description: "Adds instructions when a session starts telling agents to ask with their question tool, so you get a question card and a notification." },
-  { value: "text", label: "Text Questions", description: "Adds instructions when a session starts telling agents to ask in chat. Nothing alerts you that an answer is needed." },
-  { value: "none", label: "No Guidance", description: "Adds nothing. Agents follow only their own instruction files." },
+  { value: "structured", label: "Structured Questions" },
+  { value: "text", label: "Text Questions" },
+  { value: "none", label: "No Guidance" },
 ] as const;
+
+/** The chosen option's sentence, shown as the row's description. */
+export const AGENT_QUESTION_DESCRIPTIONS: Record<AgentQuestionPreference, string> = {
+  structured: "Adds instructions when a session starts telling agents to ask with their question tool, so you get a question card and a notification.",
+  text: "Adds instructions when a session starts telling agents to ask in chat. Nothing alerts you that an answer is needed.",
+  none: "Adds nothing. Agents follow only their own instruction files.",
+};
+
+/** Always visible under the row, before anyone changes the choice (#5197). */
+export const AGENT_QUESTIONS_NOTICE = "Structured Questions and Text Questions add instructions to what Wollipog sends agents when a session starts or resumes. " +
+  "With Text Questions, nothing alerts you when an agent is waiting for your answer. Changes apply at the next session launch or resume.";
 
 /** The disabled reason for a server that predates the preference. */
 export const AGENT_QUESTIONS_UNSUPPORTED = "Update Wollipog to change this setting.";
@@ -115,20 +128,23 @@ function AgentQuestionSettingsEditor() {
       scope="Your Account"
       failure={groupFailure}
       foot={(
-        <details className="disclosure">
-          <summary><ChevronRightIcon size={14} className="disclosure-chevron" />About Agent Questions</summary>
-          <div className="disclosure-body">
-            <p>Saved for your sessions on this instance. Applies when sessions launch or resume; live sessions keep their current instructions until then.</p>
-            <p>Structured Questions and Text Questions add a short guidance block to what Wollipog sends the agent when a session starts or resumes. No Guidance adds nothing.</p>
-            <p>With Text Questions, a question creates no question card or notification, so nothing tells you that a response is needed.</p>
-            <p>Review sessions, Orchestrators and campaign sessions keep their own question rules.</p>
-          </div>
-        </details>
+        <>
+          <p>{AGENT_QUESTIONS_NOTICE}</p>
+          <details className="disclosure">
+            <summary><ChevronRightIcon size={14} className="disclosure-chevron" />About Agent Questions</summary>
+            <div className="disclosure-body">
+              <p>Saved for your sessions on this instance. Live sessions keep their current instructions until they launch or resume.</p>
+              <p>With Text Questions, a question creates no question card or notification, so nothing tells you that a response is needed.</p>
+              <p>No Guidance adds nothing; agents follow only their own instruction files.</p>
+              <p>Review sessions, Orchestrators and campaign sessions keep their own question rules.</p>
+            </div>
+          </details>
+        </>
       )}
     >
       <SelectRow
         title="Agent Questions"
-        description={settings ? AGENT_QUESTION_OPTIONS.find((option) => option.value === value)?.description : undefined}
+        description={settings ? AGENT_QUESTION_DESCRIPTIONS[value] : undefined}
         options={AGENT_QUESTION_OPTIONS}
         value={value}
         disabled={!settings || loading || saving || unsupported}
@@ -137,7 +153,6 @@ function AgentQuestionSettingsEditor() {
         busyLabel={loading ? "Loading your choice…" : undefined}
         saved={saved}
         onChange={(next) => { void save(next as AgentQuestionPreference); }}
-        menuWidth={360}
       />
     </SettingsGroup>
   );

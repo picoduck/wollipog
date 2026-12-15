@@ -6,7 +6,7 @@ import { Window } from "happy-dom";
 import { api, ApiError } from "../api.js";
 import { assertNoDomNode } from "../dom-test-assertions.js";
 import { installDomTestCleanup } from "../dom-test-cleanup.js";
-import { AgentQuestionSettings, AGENT_QUESTIONS_UNSUPPORTED } from "./AgentQuestionSettings.js";
+import { AgentQuestionSettings, AGENT_QUESTIONS_NOTICE, AGENT_QUESTIONS_UNSUPPORTED } from "./AgentQuestionSettings.js";
 
 const dom = new Window({ url: "http://localhost/" });
 installDomTestCleanup(dom);
@@ -58,22 +58,29 @@ test("Agent Questions shows Structured Questions by default and says what each c
     assert.equal(trigger(container).getAttribute("aria-label"), "Agent Questions: Structured Questions");
     assert.match(description(container) ?? "", /^Adds instructions when a session starts telling agents to ask with their question tool/);
 
-    // The menu offers exactly the three choices, each saying what Wollipog adds.
+    // The menu offers exactly the three choices as labels; their sentences are the row's description.
     await act(async () => trigger(container).click());
     const options = [...document.querySelectorAll<HTMLElement>("[role=option]")].map((el) => el.textContent ?? "");
-    assert.equal(options.length, 3);
-    assert.ok(options[0]!.startsWith("Structured Questions") && /Adds instructions when a session starts/.test(options[0]!));
-    assert.ok(options[1]!.startsWith("Text Questions") && /Adds instructions when a session starts/.test(options[1]!) &&
-      /Nothing alerts you that an answer is needed/.test(options[1]!), options[1]);
-    assert.ok(options[2]!.startsWith("No Guidance") && /Adds nothing/.test(options[2]!));
+    assert.deepEqual(options, ["Structured Questions", "Text Questions", "No Guidance"]);
+    assertNoDomNode(document.querySelector("[role=option] .menu-desc"), "no option carries a description line");
     await act(async () => trigger(container).click());
+
+    // Before any change, the foot says what the first two choices add, warns about Text Questions and
+    // says when a change applies, without opening a disclosure.
+    const notice = container.querySelector<HTMLElement>(".settings-group-foot > p")!;
+    assert.equal(notice.textContent, AGENT_QUESTIONS_NOTICE);
+    assert.match(notice.textContent ?? "", /^Structured Questions and Text Questions add instructions to what Wollipog sends agents when a session starts or resumes\. /);
+    assert.match(notice.textContent ?? "", /With Text Questions, nothing alerts you when an agent is waiting for your answer\. /);
+    assert.match(notice.textContent ?? "", /Changes apply at the next session launch or resume\.$/);
+    assert.ok(!notice.closest("details"), "the notice is never inside the closed disclosure");
 
     const about = container.querySelector<HTMLDetailsElement>(".settings-group-foot > details.disclosure")!;
     assert.equal(about.querySelector("summary")?.textContent, "About Agent Questions");
+    assert.equal(about.open, false);
     const text = about.textContent ?? "";
-    assert.match(text, /Applies when sessions launch or resume; live sessions keep their current instructions until then\./);
-    assert.match(text, /Structured Questions and Text Questions add a short guidance block to what Wollipog sends the agent when a session starts or resumes/);
+    assert.match(text, /Live sessions keep their current instructions until they launch or resume\./);
     assert.match(text, /With Text Questions, a question creates no question card or notification, so nothing tells you that a response is needed/);
+    assert.match(text, /No Guidance adds nothing; agents follow only their own instruction files\./);
     assert.match(text, /Review sessions, Orchestrators and campaign sessions keep their own question rules/);
 
     for (const [label, value, sentence] of [

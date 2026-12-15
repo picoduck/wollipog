@@ -16,14 +16,15 @@ for (const theme of ["dark", "light"]) {
       await expect(group.locator(".settings-group-title")).toHaveText("Questions");
       await expect(group.locator(".settings-group-scope")).toHaveText("Your Account");
       await expect(group).toContainText("Adds instructions when a session starts telling agents to ask with their question tool");
+      // Visible before any change, outside the closed disclosure.
+      const notice = group.locator(".settings-group-foot > p");
+      await expect(notice).toBeVisible();
+      await expect(notice).toHaveText("Structured Questions and Text Questions add instructions to what Wollipog sends agents when a session starts or resumes. " +
+        "With Text Questions, nothing alerts you when an agent is waiting for your answer. Changes apply at the next session launch or resume.");
 
       await picker.click();
       const options = page.getByRole("option");
-      await expect(options).toHaveCount(3);
-      await expect(options.nth(0)).toContainText("Structured Questions");
-      await expect(options.nth(1)).toContainText("Text Questions");
-      await expect(options.nth(1)).toContainText("Nothing alerts you that an answer is needed.");
-      await expect(options.nth(2)).toContainText("No Guidance");
+      await expect(options).toHaveText(["Structured Questions", "Text Questions", "No Guidance"]);
       await page.keyboard.press("Escape");
 
       for (const [label, sentence] of [
@@ -39,9 +40,14 @@ for (const theme of ["dark", "light"]) {
       }
 
       await group.getByText("About Agent Questions", { exact: true }).click();
-      await expect(group).toContainText("Structured Questions and Text Questions add a short guidance block to what Wollipog sends the agent when a session starts or resumes.");
       await expect(group).toContainText("With Text Questions, a question creates no question card or notification, so nothing tells you that a response is needed.");
-      await expect(group).toContainText("Applies when sessions launch or resume; live sessions keep their current instructions until then.");
+      await expect(group).toContainText("Review sessions, Orchestrators and campaign sessions keep their own question rules.");
+      // Every text in the group, open disclosure included, is at least 12 CSS px.
+      const sizes = await group.evaluate((element) => [...element.querySelectorAll("*")]
+        .filter((node) => [...node.childNodes].some((child) => child.nodeType === 3 && child.textContent!.trim()))
+        .filter((node) => !node.closest(".sr-only") && (node as HTMLElement).getBoundingClientRect().width > 0)
+        .map((node) => parseFloat(getComputedStyle(node).fontSize)));
+      expect(Math.min(...sizes)).toBeGreaterThanOrEqual(12);
 
       // Inside the panel's gutters, with no horizontal overflow, and the picker a full-size target.
       expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(0);
