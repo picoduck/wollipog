@@ -217,7 +217,10 @@ export class PiRpcDriver implements Driver {
       throw new Error(`Pi permission mode ${JSON.stringify(configuredMode || "default")} requires the verified Agent Control bridge`);
     }
     if (!trustBridgeReady && this.pinnedWorktreeProtections().length) {
-      throw new Error("Pi requires the verified Agent Control bridge to protect a pinned managed worktree.");
+      throw new Error(
+        "Pi requires the verified Agent Control bridge to protect a pinned managed worktree. " +
+        "Use a runner and Pi installation that support Agent Control in this execution context.",
+      );
     }
     // Unverified bridges and strict Orchestrators must never load repository-controlled Pi code.
     // Verified ordinary sessions let Pi dispatch project_trust, which the runner extension always

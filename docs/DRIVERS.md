@@ -2001,6 +2001,11 @@ Strict Orchestrators and unverified bridges keep `--no-approve`. The decision ap
 the next launch asks again. A nonce-bound `select` envelope claiming project trust is cancelled
 rather than shown. `pnpm probe:pi-assumptions` re-measures each Pi behavior this relies on.
 
+Pi also requires the verified Agent Control bridge to start or resume a session with a pinned
+managed worktree, including in Full Permissions Mode. Launches without the bridge, such as an
+unverified Pi installation or an execution context where the runner cannot provision it, retain
+the existing permission-mode requirements when the session has no pinned worktree to protect.
+
 
 ## Provider Failure Categories and Background Retry Exhaustion
 
