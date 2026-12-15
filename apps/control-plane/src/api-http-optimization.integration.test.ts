@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { brotliDecompressSync, gunzipSync } from "node:zlib";
 import { startControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
+import { WOLLIPOG_AGENT_ACTOR_SESSION_HEADER } from "@wollipog/protocol";
 import { hashToken } from "./auth.js";
 import { ControlPlaneDb } from "./db.js";
 
@@ -132,7 +133,25 @@ test("live control-plane server compresses /api/sessions and serves principal-sc
   });
   t.after(() => started.stop());
 
+  // Put s_live_0 into an active running state with a live control credential after cold-start
+  // recovery so the agent bearer token + session header authenticates genuinely against the server.
+  const liveDb = ControlPlaneDb.attach(database);
+  try {
+    const liveNow = Date.now();
+    liveDb.updateSessionStatus("s_live_0", "running", liveNow);
+    assert.equal(
+      liveDb.setAgentControlCredential("s_live_0", "runner_live", hashToken(agentToken), liveNow),
+      true,
+    );
+  } finally {
+    liveDb.close();
+  }
+
   const auth = (token: string) => ({ authorization: `Bearer ${token}` });
+  const agentAuth = () => ({
+    authorization: `Bearer ${agentToken}`,
+    [WOLLIPOG_AGENT_ACTOR_SESSION_HEADER]: "s_live_0",
+  });
 
   // 1. Live /api/sessions compression (Brotli, gzip, identity) + CORS exposed ETag.
   const rawSessions = await rawRequest(started.origin, "/api/sessions", {
@@ -184,13 +203,23 @@ test("live control-plane server compresses /api/sessions and serves principal-sc
     assert.equal(operatorRes.statusCode, 200);
     assert.notEqual(operatorRes.headers.etag, ownerEtag);
 
-    // Agent cannot get a 304 by presenting Owner's ETag (if permitted on route).
-    const agentRes = await rawRequest(started.origin, path, {
-      headers: { ...auth(agentToken), "if-none-match": ownerEtag },
-    });
-    assert.notEqual(agentRes.statusCode, 304);
-    if (agentRes.statusCode === 200) {
-      assert.notEqual(agentRes.headers.etag, ownerEtag);
+    // Authenticated agent (permitted on /api/sessions and /api/runners) never receives 304 for
+    // Owner's ETag, gets its own distinct weak ETag, and receives 304 for its own ETag.
+    if (path === "/api/sessions" || path === "/api/runners") {
+      const agentWithOwnerEtag = await rawRequest(started.origin, path, {
+        headers: { ...agentAuth(), "if-none-match": ownerEtag },
+      });
+      assert.equal(agentWithOwnerEtag.statusCode, 200, `${path} must authenticate the agent and reject Owner's ETag`);
+      const agentEtag = String(agentWithOwnerEtag.headers.etag);
+      assert.match(agentEtag, /^W\/"[0-9a-f]{32}"$/u);
+      assert.notEqual(agentEtag, ownerEtag);
+
+      const agentWarm = await rawRequest(started.origin, path, {
+        headers: { ...agentAuth(), "if-none-match": agentEtag },
+      });
+      assert.equal(agentWarm.statusCode, 304, `${path} must return 304 for the agent's own ETag`);
+      assert.equal(agentWarm.body.byteLength, 0);
+      assert.equal(agentWarm.headers.etag, agentEtag);
     }
   }
 

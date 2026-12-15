@@ -63,32 +63,42 @@ function makeAgentPrincipal(overrides: Partial<AgentPrincipal> = {}): AgentPrinc
   };
 }
 
-test("negotiateCompressionEncoding respects RFC 9110 quality weights, preference, and rejections", () => {
-  assert.equal(negotiateCompressionEncoding(undefined), null);
-  assert.equal(negotiateCompressionEncoding(""), null);
-  assert.equal(negotiateCompressionEncoding("identity"), null);
-  assert.equal(negotiateCompressionEncoding("deflate, zstd"), null);
+test("negotiateCompressionEncoding respects RFC 9110 quality weights, identity preference, and rejections", () => {
+  assert.equal(negotiateCompressionEncoding(undefined), "identity");
+  assert.equal(negotiateCompressionEncoding(""), "identity");
+  assert.equal(negotiateCompressionEncoding("identity"), "identity");
+  assert.equal(negotiateCompressionEncoding("deflate, zstd"), "identity");
 
-  // Ties prefer Brotli over gzip.
+  // Ties prefer Brotli > gzip > identity.
   assert.equal(negotiateCompressionEncoding("gzip, deflate, br, zstd"), "br");
   assert.equal(negotiateCompressionEncoding("BR, gzip"), "br");
   assert.equal(negotiateCompressionEncoding("gzip, deflate"), "gzip");
+  assert.equal(negotiateCompressionEncoding("identity;q=0.5, gzip;q=0.5"), "gzip");
 
-  // Explicit quality weights override tie-breaking order.
+  // Explicit quality weights override tie-breaking order, including explicit identity preference.
   assert.equal(negotiateCompressionEncoding("br;q=0.5, gzip;q=0.9"), "gzip");
   assert.equal(negotiateCompressionEncoding("br; foo=bar; q=0.8, gzip; q=0.6"), "br");
+  assert.equal(negotiateCompressionEncoding("identity;q=1, gzip;q=0.1"), "identity");
+  assert.equal(negotiateCompressionEncoding("identity;q=0.8, br;q=0.5, gzip;q=0.7"), "identity");
+  assert.equal(negotiateCompressionEncoding("gzip;q=0.1"), "gzip");
 
-  // Explicit q=0 rejections override wildcards.
+  // Explicit q=0 rejections override wildcards; rejecting all available codings yields not-acceptable.
   assert.equal(negotiateCompressionEncoding("br;q=0, gzip"), "gzip");
   assert.equal(negotiateCompressionEncoding("br;q=0, *"), "gzip");
-  assert.equal(negotiateCompressionEncoding("br;q=0, gzip;q=0, *"), null);
-  assert.equal(negotiateCompressionEncoding("*;q=0"), null);
+  assert.equal(negotiateCompressionEncoding("br;q=0, gzip;q=0, *"), "identity");
+  assert.equal(negotiateCompressionEncoding("br;q=0, gzip;q=0"), "identity");
+  assert.equal(negotiateCompressionEncoding("gzip;q=0, br;q=0, identity;q=0"), "not-acceptable");
+  assert.equal(negotiateCompressionEncoding("identity;q=0"), "not-acceptable");
+  assert.equal(negotiateCompressionEncoding("*;q=0"), "not-acceptable");
+  assert.equal(negotiateCompressionEncoding("*;q=0, identity;q=1"), "identity");
+  assert.equal(negotiateCompressionEncoding("*;q=0, gzip;q=0.5"), "gzip");
+  assert.equal(negotiateCompressionEncoding("identity;q=0, gzip;q=0.5"), "gzip");
   assert.equal(negotiateCompressionEncoding("*"), "br");
 
   // Malformed q-values are ignored instead of silently defaulting to q=1.
   assert.equal(negotiateCompressionEncoding("br;q=invalid, gzip;q=0.5"), "gzip");
-  assert.equal(negotiateCompressionEncoding("br;q=1.5"), null);
-  assert.equal(negotiateCompressionEncoding("br;q=-0.1"), null);
+  assert.equal(negotiateCompressionEncoding("br;q=1.5"), "identity");
+  assert.equal(negotiateCompressionEncoding("br;q=-0.1"), "identity");
 
   // Array header values are joined per RFC 9110.
   assert.equal(negotiateCompressionEncoding(["gzip;q=0.4", "br;q=0.8"]), "br");
@@ -201,13 +211,39 @@ test("compression negotiates br/gzip above 1 KB threshold and leaves <= 1 KB unc
   assert.equal(Number(gzRes.headers["content-length"]), gzRes.rawPayload.byteLength);
   assert.equal(gunzipSync(gzRes.rawPayload).toString("utf8"), overThreshold);
 
-  // Identity / omitted Accept-Encoding: uncompressed, still carries Vary: Accept-Encoding.
-  for (const headers of [{ "accept-encoding": "identity" }, {}]) {
+  // Identity / omitted / explicitly preferred identity: uncompressed, still carries Vary: Accept-Encoding.
+  for (const headers of [
+    { "accept-encoding": "identity" },
+    { "accept-encoding": "identity;q=1, gzip;q=0.1" },
+    {},
+  ]) {
     const idRes = await app.inject({ method: "GET", url: "/api/over-threshold", headers });
     assert.equal(idRes.statusCode, 200);
     assert.equal(idRes.headers["content-encoding"], undefined);
     assert.equal(idRes.body, overThreshold);
     assert.ok(varyNames(idRes.headers.vary).includes("accept-encoding"));
+  }
+
+  // Rejecting all available representations returns 406 Not Acceptable (both GET and HEAD).
+  for (const acceptEncoding of ["gzip;q=0, br;q=0, identity;q=0", "*;q=0"]) {
+    const notAcc = await app.inject({
+      method: "GET",
+      url: "/api/over-threshold",
+      headers: { "accept-encoding": acceptEncoding },
+    });
+    assert.equal(notAcc.statusCode, 406);
+    assert.equal(notAcc.headers["content-encoding"], undefined);
+    assert.equal(notAcc.headers.etag, undefined);
+    assert.ok(varyNames(notAcc.headers.vary).includes("accept-encoding"));
+    assert.deepEqual(JSON.parse(notAcc.body), { error: "not acceptable" });
+
+    const notAccHead = await app.inject({
+      method: "HEAD",
+      url: "/api/over-threshold",
+      headers: { "accept-encoding": acceptEncoding },
+    });
+    assert.equal(notAccHead.statusCode, 406);
+    assert.equal(notAccHead.rawPayload.byteLength, 0);
   }
 
   // Cache-Control: no-transform skips compression.

@@ -46,8 +46,13 @@ export const API_CONDITIONAL_CACHE_ROUTES: ReadonlySet<string> = new Set([
 ]);
 
 export type SupportedCompressionEncoding = "br" | "gzip";
+export type NegotiatedCompressionEncoding = SupportedCompressionEncoding | "identity" | "not-acceptable";
 
-const SERVER_ENCODING_PREFERENCE: readonly SupportedCompressionEncoding[] = ["br", "gzip"];
+const SERVER_ENCODING_PREFERENCE: readonly (SupportedCompressionEncoding | "identity")[] = [
+  "br",
+  "gzip",
+  "identity",
+];
 const VALID_QVALUE = /^(?:0(?:\.\d{0,3})?|1(?:\.0{0,3})?)$/u;
 const JSON_MEDIA_TYPE = /^application\/(?:[a-z0-9.+-]+\+)?json$/u;
 
@@ -77,15 +82,17 @@ function hasNoStoreDirective(cacheControl: string | number | string[] | undefine
 }
 
 /**
- * Negotiate `br` or `gzip` from an HTTP `Accept-Encoding` header per RFC 9110 §12.5.3.
- * Returns `null` (uncompressed) when the header is absent, empty, or rejects both encodings.
- * Ties in quality weight prefer `br` over `gzip`.
+ * Negotiate `br`, `gzip`, or `identity` from an HTTP `Accept-Encoding` header per RFC 9110 §12.5.3.
+ * Returns `"identity"` when the header is absent, empty, or when `identity` has the highest
+ * explicit quality (or serves as the RFC 9110 default fallback). Returns `"not-acceptable"` when
+ * `br`, `gzip`, and `identity` are all explicitly rejected (e.g. `identity;q=0` or `*;q=0` without
+ * an acceptable supported coding). Ties in quality weight prefer `br` > `gzip` > `identity`.
  */
 export function negotiateCompressionEncoding(
   acceptEncoding: string | string[] | undefined,
-): SupportedCompressionEncoding | null {
+): NegotiatedCompressionEncoding {
   const raw = headerToString(acceptEncoding).trim();
-  if (!raw) return null;
+  if (!raw) return "identity";
 
   const explicit = new Map<string, number>();
   const rejected = new Set<string>();
@@ -124,21 +131,45 @@ export function negotiateCompressionEncoding(
     }
   }
 
+  const wildcardMentioned = rejected.has("*") || explicit.has("*");
   const wildcardQ = rejected.has("*") ? 0 : (explicit.get("*") ?? 0);
-  let bestEncoding: SupportedCompressionEncoding | null = null;
+  const identityMentioned = rejected.has("identity") || explicit.has("identity");
+
+  // RFC 9110 §12.5.3: identity is acceptable by default unless excluded by `identity;q=0` or `*;q=0`
+  // without a more specific positive entry for `identity`. An implicit fallback yields to any
+  // explicitly accepted coding (`br`/`gzip`), while an explicit `identity;q=...` competes on q-value.
+  const identityQ = rejected.has("identity")
+    ? 0
+    : explicit.has("identity")
+      ? explicit.get("identity")!
+      : wildcardMentioned
+        ? wildcardQ
+        : 0;
+  const identityAcceptable = identityMentioned
+    ? identityQ > 0
+    : wildcardMentioned
+      ? wildcardQ > 0
+      : true;
+
+  const qualityFor = (candidate: SupportedCompressionEncoding | "identity"): number => {
+    if (candidate === "identity") return identityQ;
+    if (rejected.has(candidate)) return 0;
+    return explicit.has(candidate) ? explicit.get(candidate)! : wildcardQ;
+  };
+
+  let bestEncoding: SupportedCompressionEncoding | "identity" | null = null;
   let bestQ = 0;
 
   for (const candidate of SERVER_ENCODING_PREFERENCE) {
-    const q = rejected.has(candidate)
-      ? 0
-      : (explicit.has(candidate) ? explicit.get(candidate)! : wildcardQ);
+    const q = qualityFor(candidate);
     if (q > bestQ) {
       bestQ = q;
       bestEncoding = candidate;
     }
   }
 
-  return bestEncoding;
+  if (bestEncoding !== null) return bestEncoding;
+  return identityAcceptable ? "identity" : "not-acceptable";
 }
 
 /**
@@ -314,7 +345,16 @@ export function registerApiHttpOptimization(app: FastifyInstance, deps: ApiHttpO
 
     appendVaryHeader(reply, "Accept-Encoding");
     const encoding = negotiateCompressionEncoding(req.headers["accept-encoding"]);
-    if (!encoding) return payload;
+    if (encoding === "identity") return payload;
+    if (encoding === "not-acceptable") {
+      reply.code(406);
+      reply.removeHeader("content-encoding");
+      reply.removeHeader("etag");
+      reply.header("content-type", "application/json; charset=utf-8");
+      const errorBody = JSON.stringify({ error: "not acceptable" });
+      reply.header("content-length", Buffer.byteLength(errorBody));
+      return req.method === "HEAD" ? "" : errorBody;
+    }
 
     const compressed = encoding === "br"
       ? await brotliCompressAsync(payload, {
