@@ -32,7 +32,7 @@ import { DatabaseSync } from "node:sqlite";
 import { CampaignLaunchInspections } from "./campaign-launch-inspection.js";
 import WebSocket from "ws";
 import { ProcessingWindow } from "./processing-window.js";
-import { SessionPreferenceSyncQueue } from "./preference-sync-queue.js";
+import { SessionPreferenceSyncQueue, flushPreferenceSyncBarrier } from "./preference-sync-queue.js";
 import { durableUpdateMessage, sessionCommandUpdateMessage, projectReconnectOutboxMessage, republishReconnectState } from "./reconnect-republish.js";
 import {
   parseMessage,
@@ -2672,20 +2672,7 @@ function runCommandTask(kind: string, task: Promise<void>): void {
 
 function handleCommand(msg: ControlPlaneToRunner): void {
   if (controlPlanePeerRefused) return;
-  if (
-    msg.type !== "set_session_artifact_uploads" &&
-    msg.type !== "set_session_agent_questions" &&
-    msg.type !== "set_session_project_memory" &&
-    msg.type !== "delete_session"
-  ) {
-    const targetSessionId =
-      msg.type === "start_session" ? msg.spec?.sessionId
-      : msg.type === "durable_session_command"
-        ? (msg.command?.type === "start_session" ? msg.command.spec?.sessionId : msg.command?.sessionId)
-      : "sessionId" in msg && typeof msg.sessionId === "string" ? msg.sessionId
-      : undefined;
-    if (targetSessionId) preferenceSyncQueue.flushSession(targetSessionId);
-  }
+  flushPreferenceSyncBarrier(preferenceSyncQueue, msg);
   switch (msg.type) {
     case "registered": {
       const refusal = reviewRetirementPeerRefusal(msg.protocolVersion);
@@ -4933,7 +4920,7 @@ function shutdown(exitCode = 0): void {
     discoveryCoordinator.stop();
     if (reconnectTimer) clearTimeout(reconnectTimer);
     preferenceSyncQueue.stop();
-    preferenceSyncQueue.flushBounded(32);
+    preferenceSyncQueue.flushAll();
   });
   bestEffort("stop subscription usage", () => subscriptionUsage.shutdown());
   bestEffort("stop provider sign-ins", () => providerLoginSupervisor.shutdown());

@@ -31460,6 +31460,15 @@ export class ControlPlaneDb {
     });
   }
 
+  /** Live runner and project routing for one session, used after a cooperative registration yield
+   * so stale inventory snapshots never overwrite a concurrent Project move or deletion (#5219). */
+  sessionRouting(sessionId: string): { runnerId: string; projectId: string | null } | null {
+    const row = this.stmt("SELECT runner_id, project_id FROM sessions WHERE id=?").get(sessionId) as
+      | { runner_id: string; project_id: string | null }
+      | undefined;
+    return row ? { runnerId: row.runner_id, projectId: row.project_id } : null;
+  }
+
   listSessions(opts: { includeArchived?: boolean } = {}): SessionView[] {
     const where = opts.includeArchived ? "" : "WHERE archived=0";
     const rows = this.stmt(`SELECT * FROM sessions ${where} ORDER BY created_at DESC`)

@@ -121,7 +121,7 @@ function fixture(t: TestContext) {
     };
     const marker = serverSource.indexOf('          type: "registered",');
     const from = serverSource.lastIndexOf("        send(socket, {", marker);
-    const to = serverSource.indexOf("        hub.syncProjectMemory", marker);
+    const to = serverSource.indexOf("        // Close/forget requests", marker);
     assert.ok(from >= 0 && to > from);
     install(serverSource.slice(from, to), registeredScope);
     return registeredScope.result;

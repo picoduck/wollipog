@@ -1606,7 +1606,21 @@ export class Hub {
         projectMemory: new Map<string, ProjectMemorySharing>(),
       };
       for (let i = index; i < end; i++) {
-        this.syncSessionPreferencesForPass(sessions[i]!, undefined, runnerId, caches);
+        let session = sessions[i]!;
+        if (index > 0) {
+          // Re-read live routing after yielding so a concurrent Project move, runner reassignment,
+          // or deletion is never overwritten by the initial inventory snapshot.
+          const live = typeof this.db.sessionRouting === "function"
+            ? this.db.sessionRouting(session.id)
+            : typeof this.db.getSession === "function"
+              ? this.db.getSession(session.id)
+              : session;
+          if (!live || live.runnerId !== runnerId) continue;
+          if (live.projectId !== session.projectId) {
+            session = { ...session, projectId: live.projectId };
+          }
+        }
+        this.syncSessionPreferencesForPass(session, undefined, runnerId, caches);
       }
       if (end < sessions.length) {
         await (options.yieldToLoop?.() ?? new Promise<void>((resolve) => setImmediate(resolve)));

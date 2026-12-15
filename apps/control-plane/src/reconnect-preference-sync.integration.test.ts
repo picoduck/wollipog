@@ -387,13 +387,17 @@ setInterval(() => {
     assert.ok(pass1Statuses[campaignRootId] !== "stopped", `campaign root was interrupted: ${JSON.stringify(pass1Statuses)}`);
     assert.equal(pass1Statuses[campaignChildId], "idle");
 
-    // Stop Pass 1 cleanly, then verify Pass 2 (subsequent reconnect) performs zero metadata writes.
+    // Stop Pass 1 cleanly, then wait until the control plane finishes recording Pass 1's intentional
+    // shutdown disconnect before resetting campaign state for Pass 2.
     await stopRunner(pass1.child);
     runner = null;
-    // Wait for control plane to process the intentional shutdown disconnect before Pass 2 begins.
-    await delay(300);
-    // Reset campaign sessions to their active pre-disconnect states and clear any disconnect event
-    // from the intentional test restart so Pass 2 asserts 0 new interruptions.
+    const disconnectDeadline = Date.now() + 10_000;
+    while (countDisconnectEvents() < 2 && Date.now() < disconnectDeadline) {
+      await delay(50);
+    }
+    assert.equal(countDisconnectEvents(), 2, "control plane recorded Pass 1's intentional shutdown before Pass 2");
+    // Reset campaign sessions to their active pre-disconnect states and clear the disconnect events
+    // from Pass 1's intentional test restart so Pass 2 asserts 0 new interruptions.
     const resetDb = new DatabaseSync(dbPath);
     try {
       resetDb.prepare(`DELETE FROM session_events WHERE session_id IN (?, ?)`).run(campaignRootId, campaignChildId);

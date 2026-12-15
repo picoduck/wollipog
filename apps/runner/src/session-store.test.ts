@@ -1729,6 +1729,36 @@ test("preference patches persist off the event loop without fsyncing events and 
   }
 });
 
+test("explicit flush still fsyncs dirty events.ndjson when a critical patch and preference patch follow appendEvent (#5219)", () => {
+  const { store, root } = tmpStore();
+  try {
+    store.create(meta({ artifactUploads: "manual" }));
+    const internals = store as unknown as { fsyncFile(path: string): void };
+    const syncedPaths: string[] = [];
+    const originalFsyncFile = internals.fsyncFile.bind(store);
+    internals.fsyncFile = (path: string) => {
+      syncedPaths.push(path);
+      originalFsyncFile(path);
+    };
+
+    assert.ok(store.appendEvent("s_abc", { kind: "stderr", text: "provider exited" }));
+    // Critical status write clears pending without fsyncing events.ndjson.
+    store.patchMeta("s_abc", { status: "failed" });
+    // A subsequent preference patch starts a pending entry with syncEvents=false.
+    store.patchMeta("s_abc", { agentQuestions: "text" });
+    syncedPaths.length = 0;
+
+    store.flushAll();
+    assert.ok(
+      syncedPaths.includes(join(root, "s_abc", "events.ndjson")),
+      `explicit flush must still fsync dirty events.ndjson (synced=${JSON.stringify(syncedPaths)})`,
+    );
+    assert.equal(diskMeta(root).agentQuestions, "text");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("background preference flushes bound concurrent writes and capture updates arriving mid-write (#5219)", async (t) => {
   const { store, root } = tmpStore();
   try {

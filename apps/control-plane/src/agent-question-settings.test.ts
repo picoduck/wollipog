@@ -205,4 +205,36 @@ test("cooperative registration preference fan-out yields between batches and sto
   assert.equal(cancelled, false);
   assert.equal(abortedYields, 1);
   assert.equal(sent.length, 50 * 3, "superseded socket stops after the in-flight batch");
+
+  // A session moved out of a Project or deleted during a yield must never receive its stale
+  // initial Project Memory policy in a later batch.
+  const routing = new Map<string, { runnerId: string; projectId: string | null }>(
+    sessions.map((s) => [s.id, { runnerId: s.runnerId, projectId: s.projectId }]),
+  );
+  const liveDb = {
+    ...db,
+    sessionRouting: (id: string) => routing.get(id) ?? null,
+    projectMemorySharing: (projectId: string) => projectId === "p_1" ? "shared" : "separate",
+  } as unknown as ControlPlaneDb;
+  sent.length = 0;
+  const liveHub = new Hub(liveDb);
+  liveHub.attachRunner("r", { send: (data) => sent.push(data) });
+  const refreshed = await liveHub.syncRunnerPreferencesCooperatively("r", {
+    isCurrent: () => true,
+    batchSize: 50,
+    yieldToLoop: async () => {
+      // Simulate moving s_60 out of p_1 and deleting s_61 while batch 1 yields.
+      routing.set("s_60", { runnerId: "r", projectId: null });
+      routing.delete("s_61");
+    },
+  });
+  assert.equal(refreshed, true);
+  const refreshedFrames = sent.map((raw) => JSON.parse(raw) as { type: string; sessionId: string; projectMemory?: { projectId: string | null; sharing: string } });
+  const movedFrame = refreshedFrames.find((m) => m.type === "set_session_project_memory" && m.sessionId === "s_60");
+  assert.deepEqual(movedFrame?.projectMemory, { projectId: null, sharing: "separate" }, "post-yield batch sends live project assignment");
+  assert.equal(
+    refreshedFrames.some((m) => m.sessionId === "s_61"),
+    false,
+    "deleted session is skipped in post-yield batch",
+  );
 });

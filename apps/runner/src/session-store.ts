@@ -925,6 +925,11 @@ export class SessionStore {
   /** Insertion-ordered sessions waiting for a bounded background-flush slot. */
   private readonly backgroundFlushQueue = new Set<string>();
   private backgroundDrainTimer: ReturnType<typeof setImmediate> | null = null;
+  /** Monotonic generation per session whose event log has been appended without a subsequent
+   * fsync. Tracked independently of `pending` so a critical `writeMeta()` followed by a
+   * preference-only patch never causes an explicit `flush()` / `flushAll()` to skip fsyncing
+   * the dirty event log (#5219). */
+  private readonly dirtyEventLogGen = new Map<string, number>();
   /** Reconcile once per lock-held append burst, not once per streamed delta. releaseLock clears it
    * so another process's completed turn is observed before this process writes again. */
   private readonly seqReconciled = new Set<string>();
@@ -1420,6 +1425,7 @@ export class SessionStore {
       } catch { /* the following canonical write reports a durable reset failure */ }
       writeFileSync(legacyEvents, "");
       this.fsyncFile(this.eventsPath(id));
+      this.dirtyEventLogGen.delete(id);
       rmSync(this.historyManifestPath(id), { force: true });
       rmSync(this.historyLegacyFencePath(id), { force: true });
       this.fsyncDirectory(this.dir(id));
@@ -2311,8 +2317,14 @@ export class SessionStore {
     const entry = this.pending.get(id);
     if (!entry) return;
     if (entry.syncEvents) {
+      const dirtyGen = this.dirtyEventLogGen.get(id);
       const events = this.flushTarget(id, entry.epoch);
-      if (events) await this.fsyncFileInBackground(events);
+      if (events) {
+        await this.fsyncFileInBackground(events);
+        if (dirtyGen !== undefined && this.dirtyEventLogGen.get(id) === dirtyGen) {
+          this.dirtyEventLogGen.delete(id);
+        }
+      }
     }
     const p = this.metaPath(id);
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -2412,14 +2424,16 @@ export class SessionStore {
     const entry = this.pending.get(id);
     // appendFileSync only closes the descriptor; it does not establish a power-loss boundary.
     // Flush the event log before publishing a durable command's `started` receipt. Pure preference
-    // patches never wrote events, so skip re-fsyncing the event log for them.
-    if (!entry || entry.syncEvents) {
+    // patches never wrote events, so skip re-fsyncing the event log only when no unsynced event
+    // append is outstanding for this session.
+    if (!entry || entry.syncEvents || this.dirtyEventLogGen.has(id)) {
       let events: string | null = null;
       try { events = this.historyLayout(id).active.path; } catch { /* handled by append/read paths */ }
       if (events && existsSync(events)) {
         // Windows rejects fsync on a read-only handle; r+ supplies a flushable handle without
         // truncating or changing the append-only log.
         this.fsyncFile(events);
+        this.dirtyEventLogGen.delete(id);
       }
     }
     if (!entry) {
@@ -2597,6 +2611,7 @@ export class SessionStore {
     const anchor = this.readMeta(id)?.historyTurnAnchor;
     const semanticPrompt = payload.kind === "user_message" && payload.deliveryIntent !== "steer" &&
       payload.commandInvocation === undefined;
+    this.dirtyEventLogGen.set(id, (this.dirtyEventLogGen.get(id) ?? 0) + 1);
     this.patchMetaLazy(id, { seq, updatedAt: ts,
       ...((semanticPrompt || anchor?.logEpoch === epoch) ? { historyTurnAnchor: {
         logEpoch: epoch, seq: semanticPrompt ? seq : anchor!.seq, throughSeq: seq,
@@ -4120,6 +4135,7 @@ export class SessionStore {
     this.cache.delete(id);
     this.pending.delete(id);
     this.backgroundFlushQueue.delete(id);
+    this.dirtyEventLogGen.delete(id);
     this.seqReconciled.delete(id);
     this.checkpointCache.delete(id);
     this.historyLayoutCache.delete(id);

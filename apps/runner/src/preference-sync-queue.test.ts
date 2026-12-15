@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { SessionPreferenceSyncQueue, type SessionPreferenceUpdate } from "./preference-sync-queue.js";
+import {
+  SessionPreferenceSyncQueue,
+  flushPreferenceSyncBarrier,
+  type SessionPreferenceUpdate,
+} from "./preference-sync-queue.js";
+import type { ControlPlaneToRunner } from "@wollipog/protocol";
 
 test("preference sync queue coalesces per-session frames into one apply with latest values winning", async () => {
   const applied: Array<[string, SessionPreferenceUpdate]> = [];
@@ -28,9 +33,9 @@ test("preference sync queue coalesces per-session frames into one apply with lat
   ]);
 });
 
-test("preference sync queue yields between bounded slices so timers stay responsive", async () => {
+test("preference sync queue yields between bounded slices so event-loop callbacks stay responsive", async () => {
   const applied: string[] = [];
-  let timerFiredWhileDraining = false;
+  let interleavedTurnObserved = false;
   const queue = new SessionPreferenceSyncQueue(
     (sessionId) => { applied.push(sessionId); },
     { maxSessionsPerSlice: 4, maxSliceMs: 1_000 },
@@ -40,18 +45,20 @@ test("preference sync queue yields between bounded slices so timers stay respons
     queue.enqueue(`s_${i}`, { agentQuestions: "structured" });
   }
 
-  setTimeout(() => {
-    if (applied.length > 0 && applied.length < 20) timerFiredWhileDraining = true;
-  }, 0);
+  // Enqueueing schedules the first slice via setImmediate; a second setImmediate queued afterward
+  // runs right after slice 1 and must observe partial progress before the remaining slices run.
+  setImmediate(() => {
+    if (applied.length === 4 && queue.size === 16) interleavedTurnObserved = true;
+  });
 
   const deadline = Date.now() + 5_000;
   while (applied.length < 20 && Date.now() < deadline) {
-    await new Promise<void>((resolve) => setTimeout(resolve, 5));
+    await new Promise<void>((resolve) => setImmediate(resolve));
   }
 
   assert.equal(applied.length, 20);
   assert.equal(queue.size, 0);
-  assert.equal(timerFiredWhileDraining, true, "event-loop timers run between preference-sync slices");
+  assert.equal(interleavedTurnObserved, true, "event-loop turns run between preference-sync slices");
 });
 
 test("preference sync queue honors wall-clock slice budget for slow storage", async () => {
@@ -97,4 +104,50 @@ test("flushSession applies one session ahead of the backlog and dropSession disc
     ["s_1", { agentQuestions: "text" }],
   ]);
   assert.equal(queue.size, 0);
+});
+
+test("stop followed by flushAll applies all queued preference changes beyond 32 sessions on graceful shutdown (#5219)", () => {
+  const applied: string[] = [];
+  const queue = new SessionPreferenceSyncQueue((sessionId) => {
+    applied.push(sessionId);
+  });
+
+  for (let i = 0; i < 80; i++) {
+    queue.enqueue(`s_${i}`, { agentQuestions: "text" });
+  }
+  queue.stop();
+  queue.flushAll();
+
+  assert.equal(applied.length, 80, "graceful shutdown preserves every received preference change");
+  assert.equal(queue.size, 0);
+});
+
+test("command ordering barrier flushes queued preferences for fork_session sourceSessionId and session commands (#5219)", () => {
+  const applied: Array<[string, SessionPreferenceUpdate]> = [];
+  const queue = new SessionPreferenceSyncQueue((sessionId, update) => {
+    applied.push([sessionId, { ...update }]);
+  });
+
+  queue.enqueue("s_source", { artifactUploads: "wollipog_automatic", agentQuestions: "text" });
+  queue.enqueue("s_other", { agentQuestions: "none" });
+  queue.enqueue("s_prompt", { agentQuestions: "structured" });
+
+  flushPreferenceSyncBarrier(queue, {
+    type: "fork_session",
+    requestId: "req_fork",
+    sourceSessionId: "s_source",
+    targetSessionId: "s_target",
+    turn: 1,
+  } as unknown as ControlPlaneToRunner);
+
+  assert.deepEqual(applied, [["s_source", { artifactUploads: "wollipog_automatic", agentQuestions: "text" }]]);
+  assert.equal(queue.size, 2, "unrelated sessions remain queued");
+
+  flushPreferenceSyncBarrier(queue, {
+    type: "prompt_session",
+    sessionId: "s_prompt",
+    text: "continue",
+  } as unknown as ControlPlaneToRunner);
+  assert.deepEqual(applied.map(([id]) => id), ["s_source", "s_prompt"]);
+  queue.stop();
 });

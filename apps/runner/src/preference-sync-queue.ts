@@ -2,6 +2,7 @@ import { performance } from "node:perf_hooks";
 import type {
   AgentQuestionPreference,
   ArtifactUploadPreference,
+  ControlPlaneToRunner,
   SessionProjectMemory,
 } from "@wollipog/protocol";
 
@@ -81,11 +82,10 @@ export class SessionPreferenceSyncQueue {
     this.pending.delete(sessionId);
   }
 
-  /** Apply up to `limit` queued entries synchronously (used on shutdown for small recent saves
-   * without blocking exit on a multi-thousand-session reconnect backlog). */
-  flushBounded(limit: number): void {
-    const count = Math.max(0, limit);
-    for (let i = 0; i < count; i++) {
+  /** Apply every remaining queued entry synchronously (used on graceful shutdown so received
+   * preference changes are handed to SessionStore before flushAll() persists them). */
+  flushAll(): void {
+    while (this.pending.size > 0) {
       const next = this.pending.entries().next();
       if (next.done) break;
       const [sessionId, update] = next.value;
@@ -135,4 +135,32 @@ export class SessionPreferenceSyncQueue {
       else throw error;
     }
   }
+}
+
+/** Flush queued preferences for any session referenced by a non-preference control-plane frame so
+ * FIFO per-session ordering is preserved before that command runs (#5219). */
+export function flushPreferenceSyncBarrier(
+  queue: Pick<SessionPreferenceSyncQueue, "flushSession">,
+  msg: ControlPlaneToRunner,
+): void {
+  if (
+    msg.type === "set_session_artifact_uploads" ||
+    msg.type === "set_session_agent_questions" ||
+    msg.type === "set_session_project_memory" ||
+    msg.type === "delete_session"
+  ) {
+    return;
+  }
+  if (msg.type === "fork_session") {
+    if (msg.sourceSessionId) queue.flushSession(msg.sourceSessionId);
+    if (msg.targetSessionId) queue.flushSession(msg.targetSessionId);
+    return;
+  }
+  const targetSessionId =
+    msg.type === "start_session" ? msg.spec?.sessionId
+    : msg.type === "durable_session_command"
+      ? (msg.command?.type === "start_session" ? msg.command.spec?.sessionId : msg.command?.sessionId)
+    : "sessionId" in msg && typeof msg.sessionId === "string" ? msg.sessionId
+    : undefined;
+  if (targetSessionId) queue.flushSession(targetSessionId);
 }

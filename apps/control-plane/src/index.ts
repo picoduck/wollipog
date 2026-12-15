@@ -1540,10 +1540,6 @@ app.register(async (instance) => {
               })) ?? [] }
             : {}),
         });
-        const preferencesSynced = await hub.syncRunnerPreferencesCooperatively(runnerId, {
-          isCurrent: currentSocket,
-        });
-        if (!preferencesSynced) return;
         // Close/forget requests made while this runner was offline are durable. The registered
         // frame is ordered first, so the runner can safely process these immediately afterward.
         for (const shellId of shellRegistry.pendingCloseIds(runnerId)) {
@@ -1561,17 +1557,26 @@ app.register(async (instance) => {
         }
         // Phase 2: hydrate from the box's session snapshots (the source of truth) when present —
         // this subsumes reconcile and lets a dashboard see sessions it didn't create. Fall back to
-        // reconcile for pre-Phase-2 runners.
-        if (msg.sessionSnapshots) {
-          reconcilingInventory = true;
-          try {
+        // reconcile for pre-Phase-2 runners. Keep reconcilingInventory active across both snapshot
+        // hydration and cooperative preference replay so no yield precedes the credential deferral
+        // guard and newly-materialized sessions receive their preferences in the same pass (#5219).
+        reconcilingInventory = Boolean(msg.sessionSnapshots);
+        try {
+          if (msg.sessionSnapshots) {
             const completed = await svc.hydrateRunnerSessionsCooperatively(runnerId, msg.sessionSnapshots, {
               isCurrent: currentSocket,
             });
             if (!completed) return;
-          } finally { reconcilingInventory = false; }
+          } else {
+            svc.reconcileRunnerSessions(runnerId, msg.liveSessions ?? []);
+          }
+          const preferencesSynced = await hub.syncRunnerPreferencesCooperatively(runnerId, {
+            isCurrent: currentSocket,
+          });
+          if (!preferencesSynced) return;
+        } finally {
+          reconcilingInventory = false;
         }
-        else svc.reconcileRunnerSessions(runnerId, msg.liveSessions ?? []);
         svc.reconcileArchivedCampaignWorktrees(runnerId);
         svc.recoverCampaignBudgetAllocations(runnerId);
         svc.recoverCampaignReviewJobs(runnerId);
