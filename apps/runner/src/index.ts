@@ -2664,7 +2664,7 @@ const campaignLaunchInspections = new CampaignLaunchInspections();
 const preferenceSyncQueue = new SessionPreferenceSyncQueue(
   (sessionId, update, priority) => sessions.applySyncedPreferences(sessionId, update, { priority }),
   {
-    getSessionPriority: (sessionId) => sessions.preferenceSyncPriority(sessionId),
+    getSessionPriority: (sessionId, update) => sessions.preferenceSyncPriority(sessionId, update),
     onError: (sessionId, error) => log(`preference sync failed for ${sessionId}: ${errText(error)}`),
   },
 );

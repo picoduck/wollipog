@@ -22,7 +22,7 @@ export interface SessionPreferenceSyncQueueOptions {
   now?: () => number;
   /** Optional memory-only classifier ordering live/confirmed-recovery sessions ("high") ahead of
    * pending orphan-discovery sessions ("medium") and archived/stopped replay backlogs ("normal"). */
-  getSessionPriority?: (sessionId: string) => SessionPreferencePriority;
+  getSessionPriority?: (sessionId: string, update?: SessionPreferenceUpdate) => SessionPreferencePriority;
   onError?: (sessionId: string, error: unknown) => void;
 }
 
@@ -48,7 +48,10 @@ export class SessionPreferenceSyncQueue {
   private readonly maxSessionsPerSlice: number;
   private readonly maxSliceMs: number;
   private readonly now: () => number;
-  private readonly getSessionPriority?: (sessionId: string) => SessionPreferencePriority;
+  private readonly getSessionPriority?: (
+    sessionId: string,
+    update?: SessionPreferenceUpdate,
+  ) => SessionPreferencePriority;
   private readonly onError?: (sessionId: string, error: unknown) => void;
 
   constructor(
@@ -92,9 +95,10 @@ export class SessionPreferenceSyncQueue {
     } else {
       this.pending.set(sessionId, { ...update });
     }
+    const current = this.pending.get(sessionId)!;
     const tier: SessionPreferencePriority = overwrote
       ? "high"
-      : (this.getSessionPriority?.(sessionId) ?? "normal");
+      : (this.getSessionPriority?.(sessionId, current) ?? "normal");
     if (tier === "high") {
       this.highPriority.add(sessionId);
       this.mediumPriority.delete(sessionId);
@@ -112,7 +116,13 @@ export class SessionPreferenceSyncQueue {
     this.pending.delete(sessionId);
     const isHigh = this.highPriority.delete(sessionId);
     const isMedium = this.mediumPriority.delete(sessionId);
-    const priority: SessionPreferencePriority = isHigh ? "high" : isMedium ? "medium" : "normal";
+    let priority: SessionPreferencePriority = isHigh ? "high" : isMedium ? "medium" : "normal";
+    if (priority !== "high" && this.getSessionPriority) {
+      const current = this.getSessionPriority(sessionId, update);
+      if (current === "high" || (current === "medium" && priority === "normal")) {
+        priority = current;
+      }
+    }
     this.applySafely(sessionId, update, priority);
   }
 
@@ -126,14 +136,35 @@ export class SessionPreferenceSyncQueue {
   /** Apply remaining queued entries synchronously up to an optional wall-clock budget (used on
    * graceful shutdown so high-priority live saves and active/resumable sessions reach SessionStore
    * ahead of pending discovery and archived backlogs without exhausting stop deadlines under slow
-   * storage). */
+   * storage). Re-evaluates dynamic session priority once before draining so entries promoted after
+   * enqueue (e.g. WSL discovery confirming orphaned work) drain in their upgraded tier. */
   flushAll(budgetMs?: number): void {
+    this.reclassifyPending();
     const started = budgetMs !== undefined ? this.now() : 0;
     while (this.pending.size > 0) {
       if (budgetMs !== undefined && this.now() - started >= budgetMs) break;
       const next = this.shiftNext();
       if (!next) break;
       this.applySafely(next[0], next[1], next[2]);
+    }
+  }
+
+  /** Promote any queued entry whose session priority upgraded since enqueue (e.g. async discovery
+   * confirming orphaned work or a pending store write being overwritten). Never demotes an entry
+   * already promoted to high priority. */
+  private reclassifyPending(): void {
+    if (!this.getSessionPriority || this.pending.size === 0) return;
+    for (const [id, update] of this.pending) {
+      if (this.highPriority.has(id)) continue;
+      const tier = this.getSessionPriority(id, update);
+      if (tier === "high") {
+        this.highPriority.add(id);
+        this.mediumPriority.delete(id);
+      } else if (tier === "medium") {
+        this.mediumPriority.add(id);
+      } else {
+        this.mediumPriority.delete(id);
+      }
     }
   }
 

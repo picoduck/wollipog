@@ -280,3 +280,141 @@ test("command ordering barrier flushes queued preferences for fork_session sourc
   assert.deepEqual(applied.map(([id]) => id), ["s_source", "s_prompt"]);
   queue.stop();
 });
+
+test("shutdown reclassifies post-enqueue promotions and promotes live saves overwriting pending SessionStore writes (#5219)", () => {
+  // Finding 1: A queued medium-tier session promoted to high after enqueue (e.g. WSL discovery
+  // confirming orphaned work) must drain ahead of older medium-tier entries on shutdown.
+  let now1 = 0;
+  let wslConfirmed = false;
+  const applied1: Array<[string, string | undefined]> = [];
+  const q1 = new SessionPreferenceSyncQueue(
+    (id, _update, priority) => {
+      applied1.push([id, priority]);
+      now1++;
+    },
+    {
+      now: () => now1,
+      getSessionPriority: (id) => (id === "s_wsl_confirmed" && wslConfirmed ? "high" : "medium"),
+    },
+  );
+  q1.enqueue("s_older_medium", { agentQuestions: "text" });
+  q1.enqueue("s_wsl_confirmed", { agentQuestions: "none" });
+  wslConfirmed = true;
+  q1.stop();
+  q1.flushAll(1);
+  assert.deepEqual(applied1, [["s_wsl_confirmed", "high"]]);
+
+  // Finding 2: A live save replacing a replay value already pending in SessionStore must classify
+  // as high priority in the queue and reach SessionStore ahead of eligible WSL discovery replay
+  // under a 1-entry queue shutdown budget.
+  const root = mkdtempSync(join(tmpdir(), "wollipog-pref-store-overwrite-"));
+  try {
+    const store = new SessionStore(root);
+    const base = {
+      repoPath: root,
+      workspaceId: "ws",
+      worktreePath: null,
+      agentId: "claude-code",
+      driver: "claude-code" as const,
+      command: "claude",
+      args: [],
+      env: {},
+      title: "test",
+      config: {},
+      tokensIn: 0,
+      tokensOut: 0,
+      costUsd: 0,
+      preview: null,
+      pendingApproval: null,
+      seq: 0,
+      createdAt: 1,
+      updatedAt: 1,
+      agentQuestions: "structured" as const,
+    };
+    store.create({
+      ...base,
+      sessionId: "s_saved",
+      status: "stopped" as const,
+      agentSessionId: null,
+      context: { kind: "native" as const },
+    });
+    store.create({
+      ...base,
+      sessionId: "s_wsl_eligible",
+      status: "failed" as const,
+      agentSessionId: "claude-wsl-session",
+      context: { kind: "wsl" as const, distro: "Ubuntu" },
+    });
+    // Warm cache as startup reconcile does.
+    store.readMeta("s_saved");
+    store.readMeta("s_wsl_eligible");
+
+    let now2 = 0;
+    const applied2: Array<[string, string | undefined]> = [];
+    const q2 = new SessionPreferenceSyncQueue(
+      (id, update, priority) => {
+        applied2.push([id, priority]);
+        if (update.agentQuestions !== undefined) {
+          store.patchMeta(
+            id,
+            { agentQuestions: update.agentQuestions },
+            priority === "high" || priority === "medium" ? { preferencePriority: priority } : undefined,
+          );
+        }
+        now2++;
+      },
+      {
+        now: () => now2,
+        getSessionPriority: (id, update) => {
+          if (store.isPreferencePriorityCached(id) || (update && store.wouldOverwritePendingPreference(id, update))) {
+            return "high";
+          }
+          if (store.isRecoverableClaudeCached(id)) return "medium";
+          return "normal";
+        },
+      },
+    );
+    // First replay for s_saved leaves the queue and stays pending in SessionStore.
+    q2.enqueue("s_saved", { agentQuestions: "text" });
+    q2.flushSession("s_saved");
+    applied2.length = 0;
+    now2 = 0;
+
+    // Live save replaces the pending store value, followed by eligible WSL discovery replay.
+    q2.enqueue("s_saved", { agentQuestions: "none" });
+    q2.enqueue("s_wsl_eligible", { agentQuestions: "text" });
+    q2.stop();
+    q2.flushAll(1);
+
+    assert.deepEqual(
+      applied2,
+      [["s_saved", "high"]],
+      "live save overwriting a pending store write drains ahead of WSL medium replay",
+    );
+    assert.equal(store.readMeta("s_saved")?.agentQuestions, "none");
+
+    // Flush with a 1-write budget on SessionStore: s_saved must also persist on disk first.
+    let flushedCount = 0;
+    const origFlush = store.flush.bind(store);
+    store.flush = (id: string) => {
+      flushedCount++;
+      origFlush(id);
+    };
+    const origNow = performance.now.bind(performance);
+    const origDesc = Object.getOwnPropertyDescriptor(performance, "now");
+    Object.defineProperty(performance, "now", {
+      configurable: true,
+      value: () => (flushedCount < 1 ? 0 : 10_000),
+    });
+    try {
+      store.flushAll({ preferenceBudgetMs: 1 });
+    } finally {
+      if (origDesc) Object.defineProperty(performance, "now", origDesc);
+      else Object.defineProperty(performance, "now", { configurable: true, value: origNow });
+    }
+    const reopened = new SessionStore(root);
+    assert.equal(reopened.readMeta("s_saved")?.agentQuestions, "none");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

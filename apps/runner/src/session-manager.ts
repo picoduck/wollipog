@@ -15040,12 +15040,26 @@ export class SessionManager {
   }
 
   /** Memory-only priority tier for preference sync and budgeted shutdown (#5219):
-   * - "high": live sessions and sessions with confirmed recovery/continuation work.
+   * - "high": live sessions, sessions with confirmed recovery/continuation work, and live saves
+   *   overwriting an already-pending/in-flight preference write in SessionStore.
    * - "medium": non-stopped Claude sessions awaiting async discovery (e.g., WSL) or eligible for
    *   orphan discovery, which stay behind live saves and ahead of stopped replay backlogs.
    * - "normal": archived/stopped replay backlog. */
-  preferenceSyncPriority(sessionId: string): "high" | "medium" | "normal" {
-    if (this.active.has(sessionId) || this.store.isPreferencePriorityCached(sessionId)) return "high";
+  preferenceSyncPriority(
+    sessionId: string,
+    update?: {
+      artifactUploads?: import("@wollipog/protocol").ArtifactUploadPreference;
+      agentQuestions?: import("@wollipog/protocol").AgentQuestionPreference;
+      projectMemory?: import("@wollipog/protocol").SessionProjectMemory;
+    },
+  ): "high" | "medium" | "normal" {
+    if (
+      this.active.has(sessionId) ||
+      this.store.isPreferencePriorityCached(sessionId) ||
+      (update && this.store.wouldOverwritePendingPreference(sessionId, update))
+    ) {
+      return "high";
+    }
     if (this.orphanDiscoveryLaunching.has(sessionId) || this.store.isRecoverableClaudeCached(sessionId)) {
       return "medium";
     }

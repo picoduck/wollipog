@@ -5749,7 +5749,7 @@ test("WSL startup discovers markerless Claude tasks inside the selected distro",
       wslFailed.store.patchMeta("s_wsl_stopped_backlog", { agentQuestions: "text" });
       const queue = new SessionPreferenceSyncQueue(
         (sessionId, update, priority) => wslFailed.manager.applySyncedPreferences(sessionId, update, { priority }),
-        { getSessionPriority: (sessionId) => wslFailed.manager.preferenceSyncPriority(sessionId) },
+        { getSessionPriority: (sessionId, update) => wslFailed.manager.preferenceSyncPriority(sessionId, update) },
       );
       // Enqueue the WSL discovery replay FIRST, then simulate a live Settings save overwriting a
       // queued replay preference for a different session.

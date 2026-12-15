@@ -928,6 +928,9 @@ export class SessionStore {
   /** Priority tier of an active background flush started from a promoted live save ("high") or
    * pending discovery replay ("medium"). */
   private readonly backgroundFlushPreferencePriority = new Map<string, "high" | "medium">();
+  /** Preference deltas captured when an active background flush started, so live overwrites
+   * arriving between `renameSync` and `fsyncDirectoryAsync` still detect the overwrite (#5219). */
+  private readonly backgroundFlushPreferences = new Map<string, Partial<SessionMeta>>();
   /** Insertion-ordered sessions waiting for a bounded background-flush slot. */
   private readonly backgroundFlushQueue = new Set<string>();
   private backgroundDrainTimer: ReturnType<typeof setImmediate> | null = null;
@@ -2210,6 +2213,45 @@ export class SessionStore {
     return meta?.driver === "claude-code" && Boolean(pending?.delta.agentSessionId ?? meta.agentSessionId);
   }
 
+  /** Memory-only check for whether `update` changes a preference field that is still pending in
+   * `pending` or in flight in `backgroundFlushes`, identifying a live settings save that
+   * superseded an earlier replay write (#5219). */
+  wouldOverwritePendingPreference(
+    id: string,
+    update: {
+      artifactUploads?: SessionMeta["artifactUploads"];
+      agentQuestions?: SessionMeta["agentQuestions"];
+      projectMemory?: SessionMeta["projectMemory"];
+    },
+  ): boolean {
+    const overwrites = (existing: Partial<SessionMeta> | undefined): boolean => {
+      if (!existing) return false;
+      if (
+        update.artifactUploads !== undefined &&
+        existing.artifactUploads !== undefined &&
+        existing.artifactUploads !== update.artifactUploads
+      ) {
+        return true;
+      }
+      if (
+        update.agentQuestions !== undefined &&
+        existing.agentQuestions !== undefined &&
+        existing.agentQuestions !== update.agentQuestions
+      ) {
+        return true;
+      }
+      if (
+        update.projectMemory !== undefined &&
+        existing.projectMemory !== undefined &&
+        JSON.stringify(existing.projectMemory) !== JSON.stringify(update.projectMemory)
+      ) {
+        return true;
+      }
+      return false;
+    };
+    return overwrites(this.pending.get(id)?.durableDelta) || overwrites(this.backgroundFlushPreferences.get(id));
+  }
+
   /** Record a noisy-key delta and schedule its coalesced flush. */
   private patchMetaLazy(id: string, delta: Partial<SessionMeta>): void {
     const epoch = this.readDiskMeta(id)?.logEpoch ?? 0;
@@ -2242,10 +2284,7 @@ export class SessionStore {
     const prev = this.pending.get(id);
     const continued = prev && prev.epoch === epoch ? prev : undefined;
     const durableDelta: Partial<SessionMeta> = { ...(prev?.durableDelta ?? {}), ...preferences };
-    const overwrotePreference = Boolean(
-      prev?.durableDelta &&
-      Object.keys(preferences).some((k) => k in prev.durableDelta! && prev.durableDelta![k as keyof SessionMeta] !== preferences[k as keyof SessionMeta]),
-    );
+    const overwrotePreference = this.wouldOverwritePendingPreference(id, preferences);
     const preferencePriority: "high" | "medium" | undefined =
       overwrotePreference || priority === "high" || prev?.preferencePriority === "high"
         ? "high"
@@ -2338,10 +2377,13 @@ export class SessionStore {
     else this.backgroundFlushPreferenceOnly.delete(id);
     if (entry?.preferencePriority) this.backgroundFlushPreferencePriority.set(id, entry.preferencePriority);
     else this.backgroundFlushPreferencePriority.delete(id);
+    if (entry?.durableDelta) this.backgroundFlushPreferences.set(id, { ...entry.durableDelta });
+    else this.backgroundFlushPreferences.delete(id);
     const finish = (): void => {
       this.backgroundFlushes.delete(id);
       this.backgroundFlushPreferenceOnly.delete(id);
       this.backgroundFlushPreferencePriority.delete(id);
+      this.backgroundFlushPreferences.delete(id);
       // Preference updates that arrived while this write was in flight have no debounce timer;
       // re-queue them so the newer snapshot still lands on disk.
       if (this.pending.has(id) && !this.flushTimers.has(id)) {
@@ -4250,6 +4292,7 @@ export class SessionStore {
     this.backgroundFlushQueue.delete(id);
     this.backgroundFlushPreferenceOnly.delete(id);
     this.backgroundFlushPreferencePriority.delete(id);
+    this.backgroundFlushPreferences.delete(id);
     this.dirtyEventLogGen.delete(id);
     this.seqReconciled.delete(id);
     this.checkpointCache.delete(id);
