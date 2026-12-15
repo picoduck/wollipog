@@ -314,6 +314,7 @@ import {
   shouldCacheWebIndex,
 } from "./web-dist.js";
 import { appShellHeaders, registerWebAppStatic } from "./web-static.js";
+import { registerApiHttpOptimization } from "./api-http-optimization.js";
 import { normalizeDriverTelemetry, telemetryWindowDays } from "./driver-telemetry.js";
 import { registerUsageRoutes } from "./usage-routes.js";
 import { UsageRateTableService, defaultUsagePricingCachePath, resolveUsagePricingUrl } from "./usage-rate-table.js";
@@ -1307,7 +1308,8 @@ const orchestrator = new BoxOrchestrator({
 // Registered without await (Fastify loads plugins in order on ready) so this module
 // has no top-level await — required to bundle the control plane into a CJS single
 // executable (the Tauri sidecar) without an ESM wrapper.
-app.register(cors, { origin: isLocalOrigin, methods: [...CORS_METHODS] });
+app.register(cors, { origin: isLocalOrigin, methods: [...CORS_METHODS], exposedHeaders: ["ETag"] });
+registerApiHttpOptimization(app, { requestPrincipal: (req) => requestPrincipals.get(req) ?? null });
 app.addHook("preSerialization", (req, _reply, payload, done) => {
   // Agent tools understand data rather than the UI enum; only human clients need this downgrade.
   // An agent's credential never receives an account label or raw account id (#4508).
