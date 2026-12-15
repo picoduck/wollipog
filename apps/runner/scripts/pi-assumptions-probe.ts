@@ -5,6 +5,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { basename, dirname, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { MANAGED_WORKTREE_BRANCH_SWITCH_REFUSAL } from "../src/managed-worktree-protection.js";
 import {
   PI_AGENT_CONTROL_PROBE_COMMAND,
   PI_AGENT_CONTROL_PROBE_NONCE_ENV,
@@ -17,6 +18,7 @@ import {
   PI_SECURITY_REQUEST_NONCE_ENV,
   PI_SECURITY_REQUEST_PREFIX,
   PI_SECURITY_REQUEST_TITLE,
+  PI_SHELL_APPROVAL_ALLOW,
   piAgentControlExtensionSource,
   piAgentControlProbeSource,
 } from "../src/pi-agent-control-extension.js";
@@ -35,6 +37,7 @@ const USER_SKILL = "probe-skill";
 const USER_PROMPT = "probe-prompt";
 const PROJECT_EXTENSION_COMMAND = "wollipog-probe-project-extension";
 const PROJECT_PROMPT = "wollipog-probe-project-prompt";
+const REFUSED_SHELL_MARKER = "wollipog-probe-refused-shell-ran";
 
 /** Fixture fields the comparison deliberately does not hold real Pi to. Each needs a reason. */
 export const FIXTURE_SHAPE_EXCEPTIONS: ReadonlySet<string> = new Set<string>([]);
@@ -210,7 +213,15 @@ function sessionReply(body: Json): ScriptedTurn {
   const last = Array.isArray(body.messages) ? body.messages.at(-1) : undefined;
   return last?.role === "tool"
     ? { text: "Tool finished" }
-    : { reasoning: "Reason carefully", text: "Hello from Pi", toolCalls: [{ name: "read", arguments: { path: "README.md" } }, { name: "bash", arguments: { command: "printf partial" } }] };
+    : {
+        reasoning: "Reason carefully",
+        text: "Hello from Pi",
+        toolCalls: [
+          { name: "read", arguments: { path: "README.md" } },
+          { name: "bash", arguments: { command: "printf partial" } },
+          { name: "bash", arguments: { command: `touch ${REFUSED_SHELL_MARKER}` } },
+        ],
+      };
 }
 
 interface TrustLaunch { client: PiRpcClient; nonce: string; trustNonce: string }
@@ -252,17 +263,20 @@ function trustEnvelope(event: Json, nonce: string): Json | undefined {
   try { return JSON.parse(Buffer.from(event.title.slice(prefix.length), "base64url").toString("utf8")) as Json; } catch { return undefined; }
 }
 
-function confirmEnvelope(event: Json, nonce: string): Json | undefined {
-  const prefix = `${PI_SECURITY_REQUEST_PREFIX}${nonce}.`;
-  if (event.type !== "extension_ui_request" || event.method !== "confirm" || event.title !== PI_SECURITY_REQUEST_TITLE ||
-    typeof event.message !== "string" || !event.message.startsWith(prefix)) return undefined;
-  try { return JSON.parse(Buffer.from(event.message.slice(prefix.length), "base64url").toString("utf8")) as Json; } catch { return undefined; }
+function toolApprovalEnvelope(event: Json, nonce: string): Json | undefined {
+  if (event.type !== "extension_ui_request") return undefined;
+  const marker = `${PI_SECURITY_REQUEST_PREFIX}${nonce}.`;
+  const [envelope, prefix] = event.method === "input"
+    ? [event.title, `${PI_SECURITY_REQUEST_TITLE}\n${marker}`]
+    : event.method === "confirm" && event.title === PI_SECURITY_REQUEST_TITLE ? [event.message, marker] : [];
+  if (typeof envelope !== "string" || !prefix || !envelope.startsWith(prefix)) return undefined;
+  try { return JSON.parse(Buffer.from(envelope.slice(prefix.length), "base64url").toString("utf8")) as Json; } catch { return undefined; }
 }
 
-interface SessionExchange { events: Json[]; approvals: Json[]; toolOutput: string }
+interface SessionExchange { events: Json[]; approvals: Json[]; toolOutput: string; refusedShellRan: boolean }
 
 /** Mirror PiRpcDriver.initialize, one turn, and its checkpoint reads. Tool approvals are answered
- * as the driver does in bypassPermissions mode. */
+ * as the driver does in bypassPermissions mode, with one shell refusal to verify delivery. */
 async function sessionExchange(fake: boolean): Promise<SessionExchange> {
   return withSandbox(fake ? "fake-session" : "session", async sandbox => {
     const provider = await startScriptedProvider(sessionReply);
@@ -274,10 +288,14 @@ async function sessionExchange(fake: boolean): Promise<SessionExchange> {
     const { client, nonce } = agentControlLaunch(sandbox, [], fake, fake ? "project-trust" : undefined);
     const approvals: Json[] = [];
     client.listen(event => {
-      const payload = confirmEnvelope(event, nonce);
+      const payload = toolApprovalEnvelope(event, nonce);
       if (!payload) return;
-      approvals.push(payload);
-      client.send({ type: "extension_ui_response", id: event.id, confirmed: true });
+      approvals.push({ ...payload, method: event.method });
+      const refusedCall = payload.toolName === "bash" && payload.input === JSON.stringify({ command: `touch ${REFUSED_SHELL_MARKER}` });
+      const reply = event.method === "input"
+        ? { value: refusedCall ? MANAGED_WORKTREE_BRANCH_SWITCH_REFUSAL : PI_SHELL_APPROVAL_ALLOW }
+        : { confirmed: true };
+      client.send({ type: "extension_ui_response", id: event.id, ...reply });
     });
     try {
       const established = await client.request({ type: "get_state" }, 30_000);
@@ -295,7 +313,7 @@ async function sessionExchange(fake: boolean): Promise<SessionExchange> {
       const toolOutput = (provider.requests[1]?.messages ?? []).filter((m: Json) => m?.role === "tool")
         .map((m: Json) => typeof m.content === "string" ? m.content : Array.isArray(m.content) ? m.content.map((p: Json) => p?.text ?? "").join("") : "")
         .join("\n");
-      return { events: client.events, approvals, toolOutput };
+      return { events: client.events, approvals, toolOutput, refusedShellRan: existsSync(join(sandbox.project, REFUSED_SHELL_MARKER)) };
     } finally { await client.close(); await provider.close(); }
   });
 }
@@ -391,13 +409,16 @@ async function contractGroup(): Promise<PiProbeStatus[]> {
     ], `${types.length} startup entries (${types.join(", ")}) ending at the string leafId; since=<leafId> returned no entries and the same leaf, so conversation fork is advertised`);
   }));
   let realSession: SessionExchange | undefined;
-  statuses.push(await measure("Tool calls reach the driver as nonce-bound security confirms, and confirmed: true runs the tool", "apps/runner/src/drivers/pi-rpc.ts; apps/runner/src/pi-agent-control-extension.ts", async () => {
+  statuses.push(await measure("Nonce-bound tool approvals can allow tools or return a shell refusal to the model", "apps/runner/src/drivers/pi-rpc.ts; apps/runner/src/pi-agent-control-extension.ts", async () => {
     realSession = await sessionExchange(false);
-    const kinds = realSession.approvals.map(approval => approval?.kind);
+    const methods = realSession.approvals.filter(approval => approval.kind === "tool_call")
+      .map(approval => `${approval.toolName}:${approval.method}`).sort();
     return outcome([
-      ...(kinds.length === 2 && kinds.every(kind => kind === "tool_call") ? [] : [`the read and bash calls raised security confirms of kinds ${JSON.stringify(kinds)}`]),
+      ...(methods.join(",") === "bash:input,bash:input,read:confirm" ? [] : [`unexpected nonce-bound tool requests: ${JSON.stringify(methods)}`]),
       ...(realSession.toolOutput.includes("WOLLIPOG_PROBE_README") && realSession.toolOutput.includes("partial") ? [] : ["a confirmed tool did not return its output to the model"]),
-    ], "one tool_call confirm per tool call (read, bash); confirmed: true ran both and their output reached the provider");
+      ...(realSession.toolOutput.includes(MANAGED_WORKTREE_BRANCH_SWITCH_REFUSAL) ? [] : ["the shared refusal did not reach the model"]),
+      ...(realSession.refusedShellRan ? ["the refused shell command ran"] : []),
+    ], "allowed read and bash outputs and the refusal reason reached the provider; the refused command did not run");
   }));
   let realInterrupt: InterruptExchange | undefined;
   statuses.push(await measure("A mid-turn steer is acknowledged and abort settles the run with stopReason aborted", "apps/runner/src/drivers/pi-rpc.ts", async () => {

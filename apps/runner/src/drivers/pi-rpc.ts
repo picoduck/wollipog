@@ -17,6 +17,10 @@ import {
 } from "../pi-rpc-peer.js";
 import { runContextCommand } from "../context-command.js";
 import {
+  commandTargetsManagedWorktree,
+  MANAGED_WORKTREE_UNINSPECTABLE_REFUSAL,
+} from "../managed-worktree-protection.js";
+import {
   PI_AGENT_CONTROL_EXTENSION_SUFFIX,
   PI_AGENT_CONTROL_STATUS_KEY,
   PI_PROJECT_TRUST_DECLINED,
@@ -25,6 +29,7 @@ import {
   PI_SECURITY_REQUEST_NONCE_ENV,
   PI_SECURITY_REQUEST_PREFIX,
   PI_SECURITY_REQUEST_TITLE,
+  PI_SHELL_APPROVAL_ALLOW,
 } from "../pi-agent-control-extension.js";
 import {
   killTree,
@@ -210,6 +215,12 @@ export class PiRpcDriver implements Driver {
     const configuredMode = this.config.permissionMode;
     if (!trustBridgeReady && permissionModeRequiresAgentControl(configuredMode)) {
       throw new Error(`Pi permission mode ${JSON.stringify(configuredMode || "default")} requires the verified Agent Control bridge`);
+    }
+    if (!trustBridgeReady && this.pinnedWorktreeProtections().length) {
+      throw new Error(
+        "Pi requires the verified Agent Control bridge to protect a pinned managed worktree. " +
+        "Use a runner and Pi installation that support Agent Control in this execution context.",
+      );
     }
     // Unverified bridges and strict Orchestrators must never load repository-controlled Pi code.
     // Verified ordinary sessions let Pi dispatch project_trust, which the runner extension always
@@ -947,14 +958,15 @@ export class PiRpcDriver implements Driver {
     const marker = nonce ? `${PI_SECURITY_REQUEST_PREFIX}${nonce}.` : "";
     const confirmEnvelope = event.method === "confirm" && event.title === PI_SECURITY_REQUEST_TITLE &&
       typeof event.message === "string" ? event.message : "";
-    const selectPrefix = `${PI_SECURITY_REQUEST_TITLE}\n`;
-    const selectEnvelope = event.method === "select" && typeof event.title === "string" &&
-      event.title.startsWith(selectPrefix) ? event.title.slice(selectPrefix.length) : "";
-    const envelope = confirmEnvelope || selectEnvelope;
+    const titlePrefix = `${PI_SECURITY_REQUEST_TITLE}\n`;
+    const shellRequest = event.method === "input";
+    const titleEnvelope = (event.method === "select" || shellRequest) && typeof event.title === "string" &&
+      event.title.startsWith(titlePrefix) ? event.title.slice(titlePrefix.length) : "";
+    const envelope = confirmEnvelope || titleEnvelope;
     if (!marker || !envelope.startsWith(marker)) return false;
     const requestId = string(event.id);
     if (!requestId) return true;
-    const blockedResponse = event.method === "select" ? { cancelled: true } : { confirmed: false };
+    const blockedResponse = event.method === "confirm" ? { confirmed: false } : { cancelled: true };
     let payload: Json | undefined;
     try {
       const encoded = envelope.slice(marker.length);
@@ -977,21 +989,31 @@ export class PiRpcDriver implements Driver {
       this.peer?.send({ type: "extension_ui_response", id: requestId, ...blockedResponse });
       return true;
     }
-    if (event.method !== "confirm") {
+    if (event.method !== "confirm" && !(shellRequest && payload.toolName === "bash")) {
       this.peer?.send({ type: "extension_ui_response", id: requestId, ...blockedResponse });
       return true;
     }
+    if (payload.toolName === "bash") {
+      const refusal = this.managedWorktreeShellRefusal(payload.input);
+      if (refusal) {
+        this.cb.onStderr(refusal);
+        this.peer?.send({ type: "extension_ui_response", id: requestId,
+          ...(shellRequest ? { value: refusal } : blockedResponse) });
+        return true;
+      }
+    }
+    const allowedResponse = shellRequest ? { value: PI_SHELL_APPROVAL_ALLOW } : { confirmed: true };
     const mode = this.config.permissionMode || "default";
     if (mode === "bypassPermissions" || mode === "orchestrator") {
-      this.peer?.send({ type: "extension_ui_response", id: requestId, confirmed: true });
+      this.peer?.send({ type: "extension_ui_response", id: requestId, ...allowedResponse });
       return true;
     }
     if (mode === "dontAsk") {
-      this.peer?.send({ type: "extension_ui_response", id: requestId, confirmed: false });
+      this.peer?.send({ type: "extension_ui_response", id: requestId, ...blockedResponse });
       return true;
     }
     if (mode !== "default") {
-      this.peer?.send({ type: "extension_ui_response", id: requestId, confirmed: false });
+      this.peer?.send({ type: "extension_ui_response", id: requestId, ...blockedResponse });
       this.cb.onStderr(`Unsupported Pi permission mode ${JSON.stringify(mode)} was blocked.`);
       return true;
     }
@@ -1003,11 +1025,11 @@ export class PiRpcDriver implements Driver {
       ? payload.toolCallId.slice(0, 512)
       : undefined;
     this.pendingPermissions.set(requestId, {
-      responses: new Map([
-        ["allow", { confirmed: true }],
-        ["deny", { confirmed: false }],
+      responses: new Map<string, Json>([
+        ["allow", allowedResponse],
+        ["deny", blockedResponse],
       ]),
-      fallback: { confirmed: false },
+      fallback: blockedResponse,
     });
     this.cb.onEvent({
       kind: "permission_request",
@@ -1021,6 +1043,30 @@ export class PiRpcDriver implements Driver {
       ...(toolCallId ? { ownerToolUseId: toolCallId } : {}),
     });
     return true;
+  }
+
+  private pinnedWorktreeProtections() {
+    return (this.opts.managedWorktreeProtections?.() ?? []).filter(({ pinnedBranch }) => pinnedBranch);
+  }
+
+  private managedWorktreeShellRefusal(input: unknown): string | null {
+    const protections = this.pinnedWorktreeProtections();
+    if (!protections.length) return null;
+    let command: unknown;
+    try {
+      // The display payload is exact JSON within its bound. Truncated or malformed input
+      // cannot be used to approve a command that the guard has only partially inspected.
+      if (typeof input === "string" && input.length <= PI_APPROVAL_INPUT_LIMIT) {
+        command = object(JSON.parse(input))?.command;
+      }
+    } catch {
+      // Handled as uninspectable below.
+    }
+    if (typeof command !== "string" || command.includes("\0")) return MANAGED_WORKTREE_UNINSPECTABLE_REFUSAL;
+    // Pi starts a fresh shell for each built-in bash call, rooted at the session's launch cwd.
+    return commandTargetsManagedWorktree(
+      command, this.cwd, protections, { ...process.env, ...this.opts.env }, { persistentShell: false },
+    );
   }
 
   private async finishSettledTurn(): Promise<void> {

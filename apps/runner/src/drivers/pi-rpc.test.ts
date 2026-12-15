@@ -6,9 +6,14 @@ import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import type { SessionEventPayload } from "@wollipog/protocol";
 import {
+  MANAGED_WORKTREE_BRANCH_SWITCH_REFUSAL,
+  MANAGED_WORKTREE_UNINSPECTABLE_REFUSAL,
+} from "../managed-worktree-protection.js";
+import {
   PI_SECURITY_REQUEST_NONCE_ENV,
   PI_SECURITY_REQUEST_PREFIX,
   PI_SECURITY_REQUEST_TITLE,
+  PI_SHELL_APPROVAL_ALLOW,
 } from "../pi-agent-control-extension.js";
 import { PiRpcDriver } from "./pi-rpc.js";
 import type { DriverCallbacks, DriverOptions } from "./driver.js";
@@ -47,6 +52,15 @@ function securityRequest(nonce: string, id: string, payload: Record<string, unkn
     method: "confirm",
     title: PI_SECURITY_REQUEST_TITLE,
     message: `${PI_SECURITY_REQUEST_PREFIX}${nonce}.${Buffer.from(JSON.stringify(payload)).toString("base64url")}`,
+  };
+}
+
+function shellRequest(nonce: string, id: string, input: string) {
+  const request = securityRequest(nonce, id, {
+    kind: "tool_call", toolCallId: id, toolName: "bash", input,
+  });
+  return {
+    type: request.type, id, method: "input", title: `${request.title}\n${request.message}`,
   };
 }
 
@@ -278,6 +292,62 @@ test("Pi RPC enforces live pre-execution permission modes before answering the e
   driver.dispose();
 });
 
+test("Pi RPC guards shell calls before both permission prompts and automatic decisions", async (t) => {
+  const events: SessionEventPayload[] = [];
+  const sent: Record<string, unknown>[] = [];
+  const diagnostics: string[] = [];
+  const nonce = "shell-policy-nonce";
+  const opts = options();
+  const worktreePath = mkdtempSync(join(tmpdir(), "pi-worktree-"));
+  t.after(() => rmSync(worktreePath, { recursive: true, force: true }));
+  opts.cwd = worktreePath;
+  let pinnedBranch: string | undefined = "agent/pi";
+  opts.managedWorktreeProtections = () => [{ worktreePath, repoPath: worktreePath, pinnedBranch }];
+  opts.env[PI_SECURITY_REQUEST_NONCE_ENV] = nonce;
+  opts.env.WOLLIPOG_PI_AGENT_CONTROL_READY_NONCE = "shell-policy-ready";
+  const driver = new PiRpcDriver(opts, callbacks(events, { onStderr: (value) => diagnostics.push(value) }));
+  (driver as any).peer = {
+    send: (message: Record<string, unknown>) => { sent.push(message); return true; },
+    dispose: () => {},
+  };
+  t.after(() => driver.dispose());
+  const call = (id: string, input: string) => (driver as any).onRpcEvent(shellRequest(nonce, id, input));
+  const requests = () => events.filter((event) => event.kind === "permission_request" || event.kind === "question_request");
+  const switchCommand = JSON.stringify({ command: "git switch other" });
+
+  for (const permissionMode of [undefined, "default", "bypassPermissions", "dontAsk", "orchestrator"] as const) {
+    await driver.setConfig({ permissionMode });
+    const id = `branch-${permissionMode}`;
+    call(id, switchCommand);
+    assert.deepEqual(sent.shift(), { type: "extension_ui_response", id, value: MANAGED_WORKTREE_BRANCH_SWITCH_REFUSAL });
+    assert.equal(diagnostics.at(-1), MANAGED_WORKTREE_BRANCH_SWITCH_REFUSAL);
+    assert.equal(requests().length, 0, "the blocked shell call must never create an approval");
+  }
+
+  await driver.setConfig({ permissionMode: "bypassPermissions" });
+  call("truncated", '{"command":"truncated');
+  assert.deepEqual(sent.shift(), { type: "extension_ui_response", id: "truncated", value: MANAGED_WORKTREE_UNINSPECTABLE_REFUSAL });
+  call("status-auto", JSON.stringify({ command: "git status" }));
+  assert.deepEqual(sent.shift(), { type: "extension_ui_response", id: "status-auto", value: PI_SHELL_APPROVAL_ALLOW });
+
+  await driver.setConfig({ permissionMode: "default" });
+  call("status-prompt", JSON.stringify({ command: "git status" }));
+  assert.equal(requests().at(-1)?.requestId, "status-prompt");
+  assert.equal(sent.length, 0);
+  assert.equal(driver.resolvePermission("status-prompt", "allow"), true);
+  assert.deepEqual(sent.shift(), { type: "extension_ui_response", id: "status-prompt", value: PI_SHELL_APPROVAL_ALLOW });
+
+  pinnedBranch = undefined;
+  call("unpinned-prompt", switchCommand);
+  assert.equal(requests().at(-1)?.requestId, "unpinned-prompt");
+  assert.equal(sent.length, 0);
+  assert.equal(driver.resolvePermission("unpinned-prompt", "deny"), true);
+  assert.deepEqual(sent.shift(), { type: "extension_ui_response", id: "unpinned-prompt", cancelled: true });
+  await driver.setConfig({ permissionMode: "bypassPermissions" });
+  call("unpinned-auto", switchCommand);
+  assert.deepEqual(sent.shift(), { type: "extension_ui_response", id: "unpinned-auto", value: PI_SHELL_APPROVAL_ALLOW });
+});
+
 test("Pi RPC accepts only the exact Agent Control readiness nonce and fails on extension errors", async () => {
   const extension = "/tmp/session.pi-agent-control.mjs";
   const driverOptions = options();
@@ -364,6 +434,16 @@ test("Pi RPC refuses safe permission modes when the Agent Control bridge is inco
   }
   await legacy.setConfig({ permissionMode: "bypassPermissions" });
   legacy.dispose();
+});
+
+test("Pi RPC cannot launch a pinned managed worktree without the pre-execution bridge", async (t) => {
+  const opts = options();
+  opts.config = { permissionMode: "bypassPermissions" };
+  opts.managedWorktreeProtections = () => [{ worktreePath: opts.cwd, repoPath: opts.cwd, pinnedBranch: "agent/pi" }];
+  const driver = new PiRpcDriver(opts, callbacks([]));
+  t.after(() => driver.dispose());
+  await assert.rejects(driver.initialize(), /requires the verified Agent Control bridge to protect a pinned managed worktree/);
+  assert.equal(driver.pid, undefined);
 });
 
 test("Pi RPC ignores user extension errors but fails startup for its exact Agent Control extension", async (t) => {
