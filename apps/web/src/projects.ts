@@ -14,11 +14,24 @@ export interface LegacyWorkspaceGroup {
   sessions: SessionView[];
 }
 
-const CHATS_KEY = " chats"; // sentinel so a real workspaceId can never collide
+export const LEGACY_CHATS_SPLIT_KEY = " chats"; // sentinel so a real workspaceId can never collide
 
 /** Unambiguous (runner, workspace) group key — JSON keeps ids with spaces/delimiters distinct. */
 export function workspaceLocationKey(runnerId: string, workspaceId: string): string {
   return JSON.stringify([runnerId, workspaceId]);
+}
+
+/** Parse a {@link workspaceLocationKey} once so lookups can compare runner/workspace IDs directly. */
+export function parseLegacyWorkspaceLocationKey(key: string): { runnerId: string; workspaceId: string } | null {
+  try {
+    const parsed: unknown = JSON.parse(key);
+    if (Array.isArray(parsed) && parsed.length === 2 && typeof parsed[0] === "string" && typeof parsed[1] === "string") {
+      return { runnerId: parsed[0], workspaceId: parsed[1] };
+    }
+  } catch {
+    // Non-JSON split keys (e.g. durable "project:..." or sentinel keys) are not legacy location pairs.
+  }
+  return null;
 }
 
 /** Group non-archived sessions by workspace. Pinned groups sort first (alphabetical within),
@@ -36,7 +49,7 @@ export function groupLegacySessionsByWorkspace(
     // merging unrelated workspace groups from different machines. Repo-less sessions share Chats.
     // JSON-encoded pair: a plain delimiter would collide when ids themselves contain it
     // (("box a","repo") vs ("box","a repo")), merging unrelated projects.
-    const key = s.workspaceId == null ? CHATS_KEY : workspaceLocationKey(s.runnerId, s.workspaceId);
+    const key = s.workspaceId == null ? LEGACY_CHATS_SPLIT_KEY : workspaceLocationKey(s.runnerId, s.workspaceId);
     let g = groups.get(key);
     if (!g) {
       g = {

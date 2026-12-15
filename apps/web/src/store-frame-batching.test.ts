@@ -279,3 +279,55 @@ test("one session differing only in streaming fields counts as unchanged for the
   assert.equal(sessionEqualIgnoringStreaming(base, undefined), false, "a removed session is a change");
   assert.equal(sessionEqualIgnoringStreaming(undefined, base), false, "an arriving session is a change");
 });
+
+test("structural equality avoids JSON.stringify and reuses O(1) tokens on hot streaming upserts (#5192)", () => {
+  const originalStringify = JSON.stringify;
+  let stringifyCalls = 0;
+  const nestedSession = (id: string, patch: Partial<SessionView> = {}): SessionView => session(id, {
+    attention: { version: 1, meaningfulAt: 100, result: null, acknowledgedRevision: null, humanActions: [] },
+    worktrees: [{ id: "wt-1", path: "/repo/wt", branch: "feat", source: "created", baseCommit: "a".repeat(40) }],
+    ...patch,
+  });
+  const s1 = nestedSession("s1");
+  // Same nested values with reversed key order and an explicit undefined property.
+  const s1Streamed = {
+    ...nestedSession("s1"),
+    attention: { humanActions: [], acknowledgedRevision: null, result: null, meaningfulAt: 100, version: 1 as const },
+    worktrees: [{ baseCommit: "a".repeat(40), source: "created" as const, branch: "feat", path: "/repo/wt", id: "wt-1", extra: undefined } as unknown as NonNullable<SessionView["worktrees"]>[number]],
+    messageCount: 42,
+    preview: "streaming delta",
+    updatedAt: 999,
+    lastEventAt: 999,
+    costUsd: 0.42,
+  };
+  const store = new Store({ name: "inbox" });
+  const initialSessions = [s1, ...Array.from({ length: 1_999 }, (_, index) => nestedSession(`bg-${index}`))];
+  store.dispatch({ type: "msg", msg: { type: "snapshot", runners: [], boxes: [], sessions: initialSessions } });
+  const beforeMap = store.getState().sessions;
+
+  JSON.stringify = ((...args: Parameters<typeof JSON.stringify>) => {
+    stringifyCalls += 1;
+    return originalStringify(...args);
+  }) as typeof JSON.stringify;
+  try {
+    assert.equal(sessionEqualIgnoringStreaming(s1, s1Streamed), true);
+    store.receiveFrame({ type: "session_upsert", session: s1Streamed });
+    const afterMap = store.getState().sessions;
+    assert.notEqual(afterMap, beforeMap);
+    assert.equal(sessionsEqualIgnoringStreaming(beforeMap, afterMap), true);
+    assert.equal(sessionEqualIgnoringStreaming(beforeMap.get("s1"), afterMap.get("s1")), true);
+    assert.equal(stringifyCalls, 0, "hot structural comparison and streaming upserts must not call JSON.stringify");
+
+    // A nested non-streaming change is still detected without JSON.stringify.
+    const changed = {
+      ...s1Streamed,
+      worktrees: [{ id: "wt-1", path: "/repo/wt", branch: "feat-2", source: "created" as const, baseCommit: "a".repeat(40) }],
+    };
+    store.receiveFrame({ type: "session_upsert", session: changed });
+    assert.equal(sessionsEqualIgnoringStreaming(afterMap, store.getState().sessions), false);
+    assert.equal(sessionEqualIgnoringStreaming(afterMap.get("s1"), store.getState().sessions.get("s1")), false);
+    assert.equal(stringifyCalls, 0);
+  } finally {
+    JSON.stringify = originalStringify;
+  }
+});

@@ -63,7 +63,7 @@ import { startVisiblePolling } from "../visible-polling.js";
 import { outstandingSessionResult } from "../session-follow-up.js";
 import { SkillsUnavailableNotice, skillsUnavailableSentence, useSessionSkillsUnavailable, useSkillsNoticeDismissal } from "./SkillsUnavailableNotice.js";
 import {
-  isPartialHistory, isRebuiltEventsArray, sessionEqualIgnoringStreaming, sessionsEqualIgnoringStreaming, useStoreActions,
+  isPartialHistory, isRebuiltEventsArray, sessionEqualIgnoringStreaming, useStoreActions,
   useStoreSelector, useStoreSelectorUnlessQuiet, useStoreValueSource,
 } from "../store.js";
 import { useShowAgentLogs } from "../agent-logs.js";
@@ -266,7 +266,7 @@ import { SessionHeader } from "./SessionHeader.js";
 import { useWorktreeSetupSuggestion, WorktreeSetupNotice } from "./WorktreeSetupNotice.js";
 import { WorktreeRecoveryCard } from "./WorktreeRecoveryCard.js";
 import { useRecoveryWorktreeCreation } from "../recovery-worktree-creation.js";
-import { worktreeSetupNoticeSessionIds } from "../worktree-setup-notice.js";
+import { shouldShowWorktreeSetupNotice } from "../worktree-setup-notice.js";
 import { useInstanceScope } from "../instance-scope.js";
 import { useAccessibleMenu } from "./interactions.js";
 import { MenuItem, MenuLabel, MenuSeparator, MenuSurface } from "./Menu.js";
@@ -1327,14 +1327,11 @@ function SessionDetailLoaded({
   const eventWindow = historyPreview.active ? historyPreview.window : cachedEventWindow;
   const runner = useStoreSelector((s) => s.runners.get(session.runnerId));
   const showAgentLogs = useShowAgentLogs();
-  // Which session first used each project's worktree reads no streaming field (#2872).
-  const allSessions = useStoreSelector((s) => s.sessions, sessionsEqualIgnoringStreaming);
+  // Select only the derived boolean so unrelated session changes do not re-render SessionDetailLoaded (#5192).
   const allRunners = useStoreSelector((s) => s.runners);
-  const worktreeSetupConfigSupported = useStoreSelector((s) => s.worktreeSetupConfigSupported);
-  const setupDismissals = useStoreSelector((s) => s.worktreeSetupNoticeDismissals);
-  const showWorktreeSetupNotice = useMemo(() => worktreeSetupNoticeSessionIds(
-    allSessions.values(), allRunners, setupDismissals, worktreeSetupConfigSupported,
-  ).has(sessionId), [allRunners, allSessions, sessionId, setupDismissals, worktreeSetupConfigSupported]);
+  const showWorktreeSetupNotice = useStoreSelector((s) => shouldShowWorktreeSetupNotice(
+    sessionId, s.sessions, s.runners, s.worktreeSetupNoticeDismissals, s.worktreeSetupConfigSupported,
+  ));
   const activeWorktreeSetupConfig = session.worktreePath
     ? session.worktrees?.find((worktree) => worktree.path === session.worktreePath)?.setupConfig
     : undefined;

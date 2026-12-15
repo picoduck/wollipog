@@ -35,3 +35,31 @@ export function worktreeSetupNoticeSessionIds(
   }
   return result;
 }
+
+/**
+ * Single-session counterpart to {@link worktreeSetupNoticeSessionIds}, returning a boolean directly
+ * so callers like `SessionDetailLoaded` can select it without subscribing to the full sessions map.
+ */
+export function shouldShowWorktreeSetupNotice(
+  sessionId: string,
+  sessions: ReadonlyMap<string, SessionView>,
+  runners: ReadonlyMap<string, RunnerView>,
+  dismissedProjectIds: ReadonlySet<string>,
+  controlPlaneSupported = true,
+): boolean {
+  if (!controlPlaneSupported) return false;
+  const current = sessions.get(sessionId);
+  if (!current || !current.projectId || !current.worktreePath || current.archived) return false;
+  if (dismissedProjectIds.has(current.projectId)) return false;
+  const runner = runners.get(current.runnerId);
+  if (!runnerSupportsProtocol(runner?.protocolVersion, "worktreeSetupConfig")) return false;
+  if (activeWorktree(current)?.setupConfig?.status !== "absent") return false;
+  for (const candidate of sessions.values()) {
+    if (candidate.id === current.id || candidate.projectId !== current.projectId || !candidate.worktreePath) continue;
+    if (candidate.createdAt < current.createdAt ||
+        (candidate.createdAt === current.createdAt && candidate.id.localeCompare(current.id) < 0)) {
+      return false;
+    }
+  }
+  return true;
+}

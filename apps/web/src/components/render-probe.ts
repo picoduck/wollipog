@@ -18,6 +18,10 @@ export const SESSION_DETAIL_PROBE = "session-detail";
 /** One transcript row (#2763). Each row reports as `timeline-row:<item id>`; observing the bare
  * prefix receives every row with its full id, so a test can tell which rows rendered. */
 export const TIMELINE_ROW_PROBE = "timeline-row";
+/** InboxView commits, used to verify streaming-only and hidden expanded updates skip it (#5192). */
+export const INBOX_VIEW_PROBE = "inbox-view";
+/** One InboxRow commit (`inbox-row:<session id>`), used to verify leaf-row streaming isolation (#5192). */
+export const INBOX_ROW_PROBE = "inbox-row";
 
 const listeners = new Map<string, Set<(id: string) => void>>();
 
