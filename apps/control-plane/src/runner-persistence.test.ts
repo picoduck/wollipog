@@ -398,3 +398,37 @@ test("deferred archive no-op does not notify and rolled-back sequence-only retry
     }
   }
 });
+
+test("external AUTOINCREMENT commits do not make later empty deferred transactions signal", () => {
+  const dir = mkdtempSync(join(tmpdir(), "wollipog-runner-persistence-external-seq-"));
+  const path = join(dir, "db");
+  const native = new DatabaseSync(path);
+  const other = new DatabaseSync(path);
+  try {
+    native.exec(
+      "PRAGMA journal_mode=WAL; CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT UNIQUE); CREATE TABLE source (event_id TEXT)",
+    );
+    native.prepare("INSERT INTO events(event_id) VALUES (?)").run("seed");
+    let commits = 0;
+    const db = runnerRetryConnection(native, () => { commits++; });
+    // Warm main connection's cached baseline.
+    db.exec("BEGIN");
+    db.exec("COMMIT");
+    // External connection advances sqlite_sequence.
+    other.prepare("INSERT INTO events(event_id) VALUES (?)").run("external");
+    const version = () => Number((other.prepare("PRAGMA data_version").get() as { data_version: number }).data_version);
+    const before = version();
+    const insert = db.prepare("INSERT OR IGNORE INTO events(event_id) SELECT event_id FROM source");
+    for (let i = 0; i < 2; i++) {
+      db.exec("BEGIN");
+      assert.equal(Number(insert.run().changes), 0);
+      db.exec("COMMIT");
+      assert.equal(version(), before);
+    }
+    assert.equal(commits, 0, "empty deferred transactions after external commit must not notify");
+  } finally {
+    other.close();
+    native.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -130,15 +130,26 @@ export function runnerRetryConnection(database: DatabaseSync, onCommit?: () => v
   let txImmediate = false;
   let seqDirty = true;
   let committedSeqSum = 0;
+  let committedDataVersion: number | null = null;
   let txSeqBaseline: number | null = null;
   const savepoints: Array<{ name: string; hadPendingWrite: boolean }> = [];
   let totalChangesStmt: ReturnType<DatabaseSync["prepare"]> | null = null;
+  let dataVersionStmt: ReturnType<DatabaseSync["prepare"]> | null = null;
   let sequenceSumStmt: ReturnType<DatabaseSync["prepare"]> | null = null;
   const readTotalChanges = (): number => {
     if (typeof database.prepare !== "function") return 0;
     try {
       totalChangesStmt ??= database.prepare("SELECT total_changes() AS n");
       return Number((totalChangesStmt.get() as { n?: number | bigint } | undefined)?.n ?? 0);
+    } catch {
+      return 0;
+    }
+  };
+  const readDataVersion = (): number => {
+    if (typeof database.prepare !== "function") return 0;
+    try {
+      dataVersionStmt ??= database.prepare("PRAGMA data_version");
+      return Number((dataVersionStmt.get() as { data_version?: number | bigint } | undefined)?.data_version ?? 0);
     } catch {
       return 0;
     }
@@ -156,8 +167,12 @@ export function runnerRetryConnection(database: DatabaseSync, onCommit?: () => v
   };
   const refreshCommittedSeqBeforeTx = () => {
     if (!onCommit || database.isTransaction) return;
-    if (seqDirty) {
+    // PRAGMA data_version changes whenever another connection commits, so checking it outside
+    // the transaction keeps committedSeqSum current across attached/external writers too.
+    const dv = readDataVersion();
+    if (seqDirty || dv !== committedDataVersion) {
       committedSeqSum = readSequenceSum();
+      committedDataVersion = dv;
       seqDirty = false;
     }
     txSeqBaseline = committedSeqSum;
