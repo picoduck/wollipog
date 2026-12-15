@@ -21,6 +21,7 @@ import type { ServiceResult } from "./sessions.js";
 export const OUTBOUND_EVENT_MAX_CONCURRENCY = 16;
 export const OUTBOUND_EVENT_REQUEST_TIMEOUT_MS = 10_000;
 export const OUTBOUND_EVENT_LEASE_MS = 30_000;
+export const OUTBOUND_EVENT_COMPACT_INTERVAL_MS = 60_000;
 export const OUTBOUND_EVENT_RETRY_DELAYS_MS = [5_000, 30_000, 2 * 60_000, 10 * 60_000, 30 * 60_000] as const;
 const OUTBOUND_EVENT_KINDS = new Set<OutboundEventKind>([
   "session.created", "session.input_required", "session.idle", "session.completed",
@@ -230,6 +231,7 @@ function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
 export class OutboundEventsService {
   private readonly active = new Map<string, Set<AbortController>>();
   private activeTick?: Promise<void>;
+  private lastCompactedAt?: number;
   private readonly unsubscribeAssistantChanges?: () => void;
 
   constructor(
@@ -352,7 +354,12 @@ export class OutboundEventsService {
       if (capacity <= 0) return;
       const deliveries = this.db.claimOutboundEventDeliveries(now, capacity, OUTBOUND_EVENT_LEASE_MS);
       await Promise.all(deliveries.map((delivery) => this.deliver(delivery, now)));
-      this.db.compactOutboundEventDeliveries(now);
+      if (this.lastCompactedAt === undefined ||
+          now - this.lastCompactedAt >= OUTBOUND_EVENT_COMPACT_INTERVAL_MS ||
+          now < this.lastCompactedAt) {
+        this.db.compactOutboundEventDeliveries(now);
+        this.lastCompactedAt = now;
+      }
     })();
     this.activeTick = operation;
     try { await operation; } finally {

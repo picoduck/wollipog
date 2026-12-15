@@ -99,8 +99,14 @@ recovers it.
   changes nothing. A runner's registration and its going offline are status changes and stay
   `FULL`.
 - Checkpoints run on a worker thread (`WalCheckpointer` in `apps/control-plane/src/wal-checkpointer.ts`),
-  started by the control plane after it opens the database. About every 250 ms the worker runs
-  `wal_checkpoint(PASSIVE)` on its own connection, which uses `synchronous=FULL`. PASSIVE never
+  started by the control plane after it opens the database. While writes are arriving or frames
+  remain uncheckpointed, the worker runs `wal_checkpoint(PASSIVE)` about every 250 ms on its own
+  connection, which uses `synchronous=FULL`. Once a confirming clean pass observes no further WAL
+  changes, the worker skips repeated `wal_checkpoint(PASSIVE)` calls and backs off exponentially up
+  to 5 seconds (bounded below the stall threshold), while still advancing its shared-memory
+  heartbeat; main-connection commits signal the worker immediately so active writes keep the
+  250 ms checkpoint cadence, and external-connection writes are detected on the next wake via WAL
+  metadata. PASSIVE never
   takes the write lock and never waits for one, so the main connection's readers and writers never
   wait for the worker; frames it cannot copy yet wait for the next pass. While the worker runs, the
   main connection's automatic checkpoint is raised from SQLite's default of 1,000 pages to a

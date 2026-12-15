@@ -24,6 +24,8 @@ export const WAL_CHECKPOINT_BACKSTOP_PAGES = 16_384;
 /** SQLite's default automatic checkpoint threshold, restored when the worker stops. */
 export const DEFAULT_WAL_AUTOCHECKPOINT_PAGES = 1_000;
 export const WAL_CHECKPOINT_INTERVAL_MS = 250;
+/** Maximum delay between idle wakes once the WAL is cleanly checkpointed and unchanged. */
+export const WAL_CHECKPOINT_MAX_IDLE_INTERVAL_MS = 5_000;
 const RESTART_DELAYS_MS = [1_000, 5_000, 30_000];
 /** A worker that stayed up this long is healthy again: its next restart waits the first delay. */
 const HEALTHY_AFTER_MS = 60_000;
@@ -46,6 +48,7 @@ export type WalCheckpointerEvent =
 
 export interface WalCheckpointerOptions {
   intervalMs?: number;
+  maxIdleIntervalMs?: number;
   backstopPages?: number;
   restartDelaysMs?: readonly number[];
   healthyAfterMs?: number;
@@ -61,31 +64,100 @@ export interface WalCheckpointerOptions {
 
 /** Runs in the worker. Plain CommonJS so it also loads from the bundled single-file sidecar. */
 const WORKER_SOURCE = /* js */ `
+const { statSync } = require("node:fs");
 const { parentPort, workerData } = require("node:worker_threads");
 const { DatabaseSync } = require("node:sqlite");
 const done = new Int32Array(workerData.done);
 const passes = new Int32Array(workerData.passes);
+const writeSeq = new Int32Array(workerData.writeSeq);
+const idle = new Int32Array(workerData.idle);
 const hold = workerData.hold ? new Int32Array(workerData.hold) : null;
+const walPath = workerData.location + "-wal";
 const db = new DatabaseSync(workerData.location);
 db.exec("${FILE_BACKED_PAGE_CACHE_PRAGMA}");
 // A checkpoint that copies frames flushes the log first and the database after. Set explicitly: it
 // is what makes such a pass end the exposure of commits relaxed to synchronous=NORMAL.
 db.exec("PRAGMA synchronous = FULL");
 const checkpoint = db.prepare("PRAGMA wal_checkpoint(PASSIVE)");
-const pass = () => {
+const walKey = () => {
+  try {
+    const s = statSync(walPath, { bigint: true });
+    return s.size === 0n ? "empty" : s.ino + ":" + s.size + ":" + s.mtimeNs + ":" + s.ctimeNs;
+  } catch {
+    return "missing";
+  }
+};
+let lastWriteSeq = -1;
+let lastWalKey = null;
+let lastClean = false;
+let settled = false;
+let currentDelay = workerData.intervalMs;
+let stopped = false;
+let timer = null;
+const pass = (force) => {
   if (hold) Atomics.wait(hold, 0, 1);
+  const seq = Atomics.load(writeSeq, 0);
+  const key = walKey();
+  if (!force && settled && seq === lastWriteSeq && key === lastWalKey) {
+    // No WAL writes since the confirmed clean checkpoint: advance the heartbeat and back off.
+    Atomics.add(passes, 0, 1);
+    currentDelay = Math.min(workerData.maxIdleIntervalMs, Math.max(1, currentDelay) * 2);
+    return seq;
+  }
   const row = checkpoint.get();
+  Atomics.add(passes, 1, 1);
+  const clean = row.busy === 0 && row.checkpointed === row.log;
+  const unchangedSinceClean = lastClean && seq === lastWriteSeq && key === lastWalKey;
+  // Require one confirming clean pass with unchanged writeSeq and WAL stat before skipping future
+  // passes, closing coarse-mtime-tick races for external writers.
+  settled = clean && unchangedSinceClean;
+  lastClean = clean;
+  lastWriteSeq = seq;
+  lastWalKey = key;
   // The heartbeat: the main thread reads it without a message round trip.
   Atomics.add(passes, 0, 1);
-  if (row.log > 0) parentPort.postMessage({ type: "checkpoint", busy: row.busy, log: row.log, checkpointed: row.checkpointed });
+  if (row.log > 0 && (force || !unchangedSinceClean || !clean)) {
+    parentPort.postMessage({ type: "checkpoint", busy: row.busy, log: row.log, checkpointed: row.checkpointed });
+  }
+  currentDelay = settled ? Math.min(workerData.maxIdleIntervalMs, Math.max(1, currentDelay) * 2) : workerData.intervalMs;
+  return seq;
+};
+const schedule = (seenSeq) => {
+  if (stopped) return;
+  if (timer) clearTimeout(timer);
+  if (currentDelay > workerData.intervalMs) {
+    Atomics.store(idle, 0, 1);
+    // Store-load fence against notifyWrite(): if a write arrived before entering idle backoff,
+    // stay at intervalMs instead of sleeping for the backed-off delay.
+    if (Atomics.load(writeSeq, 0) !== seenSeq) {
+      Atomics.store(idle, 0, 0);
+      currentDelay = workerData.intervalMs;
+    }
+  } else {
+    Atomics.store(idle, 0, 0);
+  }
+  timer = setTimeout(() => {
+    timer = null;
+    const nextSeq = pass(false);
+    schedule(nextSeq);
+  }, currentDelay);
 };
 // Online only once a pass has succeeded, so a worker that cannot checkpoint keeps backing off.
-pass();
-const timer = setInterval(pass, workerData.intervalMs);
+const initialSeq = pass(false);
+schedule(initialSeq);
 parentPort.on("message", (message) => {
+  if (message === "wake") {
+    if (stopped) return;
+    currentDelay = workerData.intervalMs;
+    Atomics.store(idle, 0, 0);
+    schedule(Atomics.load(writeSeq, 0));
+    return;
+  }
   if (message !== "stop") return;
-  clearInterval(timer);
-  try { pass(); } finally {
+  stopped = true;
+  if (timer) clearTimeout(timer);
+  timer = null;
+  try { pass(true); } finally {
     db.close();
     Atomics.store(done, 0, 1);
     Atomics.notify(done, 0);
@@ -106,8 +178,10 @@ export class WalCheckpointer {
   private failures = 0;
   private onlineAt: number | null = null;
   private stopped = false;
-  /** The running worker's completed passes, and what the main thread last saw of them. */
+  /** The running worker's completed passes ([0] heartbeat, [1] WAL checkpoints), and write/idle state. */
   private passes: Int32Array | null = null;
+  private writeSeq: Int32Array | null = null;
+  private idle: Int32Array | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private seenPasses = 0;
   private seenPassAt = 0;
@@ -119,6 +193,7 @@ export class WalCheckpointer {
    * kept only for the stretch without a pass that requested it. */
   private generation = 0;
   private readonly intervalMs: number;
+  private readonly maxIdleIntervalMs: number;
   private readonly backstopPages: number;
   private readonly restartDelaysMs: readonly number[];
   private readonly healthyAfterMs: number;
@@ -137,6 +212,11 @@ export class WalCheckpointer {
     this.restartDelaysMs = options.restartDelaysMs ?? RESTART_DELAYS_MS;
     this.healthyAfterMs = options.healthyAfterMs ?? HEALTHY_AFTER_MS;
     this.stallAfterMs = options.stallAfterMs ?? WAL_CHECKPOINT_STALL_MS;
+    const requestedIdleMax = options.maxIdleIntervalMs ?? WAL_CHECKPOINT_MAX_IDLE_INTERVAL_MS;
+    const stallSafeIdleMax = this.stallAfterMs > 0
+      ? Math.min(requestedIdleMax, Math.floor(this.stallAfterMs / 4))
+      : requestedIdleMax;
+    this.maxIdleIntervalMs = Math.max(this.intervalMs, stallSafeIdleMax);
     this.holdPasses = options.holdPasses;
     this.sqliteVersion = "sqliteVersion" in options ? options.sqliteVersion : process.versions.sqlite;
     this.onEvent = options.onEvent ?? (() => {});
@@ -162,6 +242,19 @@ export class WalCheckpointer {
     return this.worker !== null;
   }
 
+  /** Signal that the main connection committed a WAL write, waking an idle-backed-off worker. */
+  notifyWrite(): void {
+    if (!this.writeSeq || !this.idle || !this.worker) return;
+    Atomics.add(this.writeSeq, 0, 1);
+    if (Atomics.compareExchange(this.idle, 0, 1, 2) === 1) {
+      try {
+        this.worker.postMessage("wake");
+      } catch {
+        // The worker already exited; the next worker checks the WAL on startup.
+      }
+    }
+  }
+
   /** End the worker after one last checkpoint pass and restore SQLite's automatic checkpoint. Waits
    * up to two seconds so the main connection, closed next, is the last one and checkpoints at close. */
   stop(): void {
@@ -173,6 +266,8 @@ export class WalCheckpointer {
     const worker = this.worker;
     const done = this.done;
     this.worker = null;
+    this.writeSeq = null;
+    this.idle = null;
     if (worker && done) {
       try {
         worker.postMessage("stop");
@@ -191,13 +286,21 @@ export class WalCheckpointer {
 
   private spawn(): void {
     const done = new Int32Array(new SharedArrayBuffer(4));
-    const passes = new Int32Array(new SharedArrayBuffer(4));
+    const passes = new Int32Array(new SharedArrayBuffer(8));
+    const writeSeq = new Int32Array(new SharedArrayBuffer(4));
+    const idle = new Int32Array(new SharedArrayBuffer(4));
     let worker: Worker;
     try {
       worker = new Worker(WORKER_SOURCE, {
         eval: true,
         workerData: {
-          location: this.location, intervalMs: this.intervalMs, done: done.buffer, passes: passes.buffer,
+          location: this.location,
+          intervalMs: this.intervalMs,
+          maxIdleIntervalMs: this.maxIdleIntervalMs,
+          done: done.buffer,
+          passes: passes.buffer,
+          writeSeq: writeSeq.buffer,
+          idle: idle.buffer,
           hold: this.holdPasses?.buffer,
         },
       });
@@ -209,6 +312,8 @@ export class WalCheckpointer {
     worker.unref();
     this.worker = worker;
     this.done = done;
+    this.writeSeq = writeSeq;
+    this.idle = idle;
     this.startHeartbeat(passes);
     worker.on("message", (message: WalCheckpointerEvent) => {
       if (message.type === "online") this.onlineAt = Date.now();
@@ -221,6 +326,8 @@ export class WalCheckpointer {
       if (this.worker !== worker) return;
       this.worker = null;
       this.done = null;
+      this.writeSeq = null;
+      this.idle = null;
       this.stopHeartbeat();
       if (this.onlineAt !== null && Date.now() - this.onlineAt >= this.healthyAfterMs) this.failures = 0;
       this.onlineAt = null;

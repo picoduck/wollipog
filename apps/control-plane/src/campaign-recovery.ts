@@ -43,9 +43,12 @@ export class CampaignRecoveryService {
     private readonly changed: (campaignId: string) => void,
     private readonly log: { info(message: string): void }) {}
 
-  maintain(now: number, runnerId?: string): void {
+  maintain(now: number, runnerId?: string, campaignSessionIds?: readonly string[]): void {
     const retained = new Set(this.db.campaignRecovery.campaignIds());
-    const roots = new Set([...this.db.listOrchestratorCampaignSessionIds(runnerId), ...retained]);
+    const roots = new Set([
+      ...(campaignSessionIds ?? this.db.listOrchestratorCampaignSessionIds(runnerId)),
+      ...retained,
+    ]);
     for (const rootId of roots) {
       const root = this.db.getSession(rootId, { includeCampaignProjection: false });
       if (!root || (runnerId && root.runnerId !== runnerId)) continue;

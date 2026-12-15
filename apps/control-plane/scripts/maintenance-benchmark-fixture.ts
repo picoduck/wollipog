@@ -98,6 +98,7 @@ export interface MaintenanceQuery { method: string; sql: string; args: SQLInputV
  * predicates, without firing reminders or retrying network deliveries in the benchmark fixture. */
 export function captureMaintenanceQueries(db: ControlPlaneDb): MaintenanceQuery[] {
   const captured: MaintenanceQuery[] = [];
+  const seen = new Set<string>();
   const target = db as unknown as { stmt(sql: string): {
     all(...args: SQLInputValue[]): unknown[];
     get(...args: SQLInputValue[]): unknown;
@@ -105,14 +106,21 @@ export function captureMaintenanceQueries(db: ControlPlaneDb): MaintenanceQuery[
   } };
   const original = target.stmt;
   let method = "";
+  let getResult: unknown = undefined;
+  const record = (sql: string, args: SQLInputValue[]) => {
+    const key = `${method}\0${sql}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    captured.push({ method, sql, args });
+  };
   target.stmt = sql => ({
-    all: (...args) => { captured.push({ method, sql, args }); return []; },
-    get: (...args) => { captured.push({ method, sql, args }); return undefined; },
-    run: (...args) => { captured.push({ method, sql, args }); return { changes: 0 }; },
+    all: (...args) => { record(sql, args); return []; },
+    get: (...args) => { record(sql, args); return getResult; },
+    run: (...args) => { record(sql, args); return { changes: 0 }; },
   });
   const now = BENCHMARK_NOW;
-  const actions: Array<[string, () => unknown]> = [
-    ["fireDueSessionReminders", () => db.fireDueSessionReminders(now)],
+  const actions: Array<[string, () => unknown, boolean?]> = [
+    ["fireDueSessionReminders", () => db.fireDueSessionReminders(now), true],
     ["pendingSessionStopIntents", () => db.pendingSessionStopIntents()],
     ["dueSessionCommandInvocationRunnerIds", () => db.dueSessionCommandInvocationRunnerIds(now)],
     ["dueSessionCommandInvocationMessages", () => db.dueSessionCommandInvocationMessages("bench", now)],
@@ -125,14 +133,27 @@ export function captureMaintenanceQueries(db: ControlPlaneDb): MaintenanceQuery[
     ["sessionsWithHeldWorkflowDecisionResumes", () => db.sessionsWithHeldWorkflowDecisionResumes()],
     ["settledRestartNoticeCommands", () => db.settledRestartNoticeCommands()],
     ["sessionsWithHeldRestartNotices", () => db.sessionsWithHeldRestartNotices()],
+    ["firstMessageDeliveries", () => db.firstMessageDeliveries()],
     ["listOrchestratorCampaignSessionIds", () => db.listOrchestratorCampaignSessionIds()],
-    ["claimDueBackgroundPushDeliveries", () => db.claimDueBackgroundPushDeliveries(now)],
-    ["claimOutboundEventDeliveries", () => db.claimOutboundEventDeliveries(now, 16, 30_000)],
-    ["compactOutboundEventDeliveries", () => db.compactOutboundEventDeliveries(now)],
+    ["listOrchestratorCampaignSessionIds(runner)", () => db.listOrchestratorCampaignSessionIds("bench")],
+    ["listUncertainIssueClosureSessionIds", () => db.listUncertainIssueClosureSessionIds()],
+    ["listUncertainIssueClosureSessionIds(runner)", () => db.listUncertainIssueClosureSessionIds("bench")],
+    ["claimDueBackgroundPushDeliveries", () => db.claimDueBackgroundPushDeliveries(now), true],
+    ["claimOutboundEventDeliveries", () => db.claimOutboundEventDeliveries(now, 16, 30_000), true],
+    ["compactOutboundEventDeliveries", () => db.compactOutboundEventDeliveries(now), true],
+    ["compactAutomationTriggerInvocations", () => db.compactAutomationTriggerInvocations(now), true],
     ["sessionsWithHeldResultsReachingBound", () => db.sessionsWithHeldResultsReachingBound(now - 5_000, now)],
   ];
   try {
-    for (const [name, action] of actions) { method = name; action(); }
+    for (const [name, action, hasIdleGuard] of actions) {
+      method = name;
+      getResult = undefined;
+      action();
+      if (hasIdleGuard) {
+        getResult = { found: 1 };
+        action();
+      }
+    }
   } finally {
     target.stmt = original;
   }

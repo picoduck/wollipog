@@ -511,3 +511,47 @@ test("the control plane logs failures, stalls and recoveries, and nothing for ro
     ["info", "WAL checkpoint worker disabled"],
   ]);
 });
+
+test("idle checkpointer skips repeated WAL checkpoints, backs off wakes, and wakes promptly on writes", LIVE, async (t) => {
+  const h = open(t, { intervalMs: 10, maxIdleIntervalMs: 250, stallAfterMs: 3_000 });
+  await until(() => has(h.events, "online"), "the worker to start");
+  const internals = h.checkpointer as unknown as { passes: Int32Array | null };
+  const counters = () => ({
+    heartbeats: Atomics.load(internals.passes!, 0),
+    checkpoints: Atomics.load(internals.passes!, 1),
+  });
+
+  // Let the initial pass + confirming clean pass settle.
+  await sleep(120);
+  const idleStart = counters();
+  const eventsBeforeIdle = h.events.length;
+
+  // Over 600 ms of idle time with intervalMs=10 and maxIdleIntervalMs=250:
+  // without backoff we would run ~60 passes and ~60 checkpoints; with backoff we run <= 8 wakes and 0 checkpoints.
+  await sleep(600);
+  const idleEnd = counters();
+  assert.equal(idleEnd.checkpoints - idleStart.checkpoints, 0,
+    "no PRAGMA wal_checkpoint(PASSIVE) runs while the WAL is clean and unchanged");
+  assert.equal(h.events.length, eventsBeforeIdle, "no idle checkpoint messages posted to the main thread");
+  const idleWakes = idleEnd.heartbeats - idleStart.heartbeats;
+  assert.ok(idleWakes >= 1 && idleWakes <= 8,
+    `expected idle wakes to back off sharply (got ${idleWakes} in 600 ms at intervalMs=10)`);
+
+  // Main-connection write wakes the backed-off worker promptly via notifyWrite().
+  const beforeWrite = h.events.length;
+  const writeStarted = Date.now();
+  h.ingest(50);
+  await until(() => h.events.slice(beforeWrite).some((event) => event.type === "checkpoint" && event.checkpointed > 0),
+    "prompt checkpoint after main-connection write", 1_000);
+  assert.ok(Date.now() - writeStarted < 400, "notifyWrite wakes the backed-off worker promptly");
+  assert.ok(counters().checkpoints > idleEnd.checkpoints, "write triggered an actual checkpoint pass");
+
+  // External-connection write (no notifyWrite) is also detected via WAL stat on the backed-off wake.
+  await sleep(120);
+  const beforeExternal = counters().checkpoints;
+  const external = new DatabaseSync(h.location);
+  h.defer(() => external.close());
+  external.prepare("INSERT INTO control_plane_metadata(key, value) VALUES('external_wal_test', '1')").run();
+  await until(() => counters().checkpoints > beforeExternal,
+    "external write detected and checkpointed without notifyWrite", 1_500);
+});

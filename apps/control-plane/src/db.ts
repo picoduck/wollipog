@@ -7026,6 +7026,7 @@ export class ControlPlaneDb {
     try {
       const result = work();
       this.db.exec("COMMIT");
+      this.walCheckpointer?.notifyWrite();
       return result;
     } catch (error) {
       this.db.exec("ROLLBACK");
@@ -15429,6 +15430,13 @@ export class ControlPlaneDb {
 
   claimDueBackgroundPushDeliveries(now: number, limit = 16): DurableBackgroundPushDelivery[] {
     if (!Number.isSafeInteger(now) || now < 0 || !Number.isInteger(limit) || limit < 1 || limit > 64) return [];
+    const due = this.stmt(
+      `SELECT 1 AS found FROM background_push_deliveries
+        WHERE state IN ('pending','retry')
+          AND (expires_at<=? OR (endpoint IS NOT NULL AND next_attempt_at<=? AND (lease_expires_at IS NULL OR lease_expires_at<=?)))
+        LIMIT 1`,
+    ).get(now, now, now) as { found: number } | undefined;
+    if (!due) return [];
     return this.atomic(() => {
       this.stmt(
         `UPDATE background_push_deliveries
@@ -22729,6 +22737,13 @@ export class ControlPlaneDb {
   }
 
   fireDueSessionReminders(now: number): Array<{ userId: string; reminder: SessionReminderView }> {
+    // Avoid a write transaction on the 1-second idle timer when no timed reminder is due.
+    const due = this.stmt(
+      `SELECT 1 AS found FROM session_reminders r JOIN sessions s ON s.id=r.session_id
+       WHERE r.state='pending' AND r.scheduled_for<=? AND s.archived=0
+         AND r.schedule_kind='timed' LIMIT 1`,
+    ).get(now) as { found: number } | undefined;
+    if (!due) return [];
     return this.atomic(() => {
       const rows = this.stmt(
         `SELECT r.* FROM session_reminders r JOIN sessions s ON s.id=r.session_id
@@ -32258,10 +32273,14 @@ export class ControlPlaneDb {
       return work();
     }
     this.db.exec("PRAGMA synchronous = NORMAL;");
+    let committed = false;
     try {
-      return work();
+      const result = work();
+      committed = true;
+      return result;
     } finally {
       this.db.exec("PRAGMA synchronous = FULL;");
+      if (committed) this.walCheckpointer?.notifyWrite();
     }
   }
 
@@ -32275,9 +32294,11 @@ export class ControlPlaneDb {
   }
 
   appendEvent(...args: Parameters<ControlPlaneDb["appendEventTransaction"]>): SessionEvent {
+    const relaxed = args[3]?.runnerSeq !== undefined && args[1].kind !== "token_usage";
     const appended = args[3]?.runnerSeq === undefined
       ? this.appendEventTransaction(...args)
       : this.replayableCommit([args[1]], () => this.appendEventTransaction(...args));
+    if (!relaxed) this.walCheckpointer?.notifyWrite();
     this.publishAdvancedEventEpoch(args[0]);
     // Outside the relaxed commit: usage retention is not replayable from the runner's log.
     if (args[3]?.accrueUsage) this.maybeMaintainUsageAggregation();
@@ -32427,10 +32448,13 @@ export class ControlPlaneDb {
   appendHydratedPage(
     ...args: Parameters<ControlPlaneDb["appendHydratedPageTransaction"]>
   ): AppendHydratedPageResult {
+    const payloads = args[2].map((event) => event.payload);
+    const relaxed = !payloads.some((payload) => payload.kind === "token_usage");
     const result = this.replayableCommit(
-      args[2].map((event) => event.payload),
+      payloads,
       () => this.appendHydratedPageTransaction(...args),
     );
+    if (!relaxed && result.events.length) this.walCheckpointer?.notifyWrite();
     this.publishAdvancedEventEpoch(args[0]);
     if (result.events.length) this.maybeMaintainUsageAggregation();
     return result;
@@ -34717,13 +34741,22 @@ export class ControlPlaneDb {
   }
 
   compactAutomationTriggerInvocations(now: number): number {
+    const cutoff = now - 30 * 24 * 60 * 60 * 1_000;
+    const due = this.stmt(
+      `SELECT 1 AS found FROM automation_trigger_invocations
+       WHERE state<>'pending' AND updated_at<?
+         AND (spec_json<>'{}' OR sender_hash IS NOT NULL OR delivery_metadata_json IS NOT NULL OR
+              accepted_parameters_json IS NOT NULL)
+       LIMIT 1`,
+    ).get(cutoff) as { found: number } | undefined;
+    if (!due) return 0;
     const compacted = this.stmt(
       `UPDATE automation_trigger_invocations
        SET spec_json='{}', sender_hash=NULL, delivery_metadata_json=NULL, accepted_parameters_json=NULL
        WHERE state<>'pending' AND updated_at<?
          AND (spec_json<>'{}' OR sender_hash IS NOT NULL OR delivery_metadata_json IS NOT NULL OR
               accepted_parameters_json IS NOT NULL)`,
-    ).run(now - 30 * 24 * 60 * 60 * 1_000);
+    ).run(cutoff);
     return Number(compacted.changes);
   }
 
@@ -34887,6 +34920,22 @@ export class ControlPlaneDb {
   }
 
   claimOutboundEventDeliveries(now: number, limit: number, leaseMs: number): ClaimedOutboundEventDelivery[] {
+    // Avoid a write transaction on the 1-second idle timer when no lease expired and no delivery is due.
+    const expiredLease = this.stmt(
+      `SELECT 1 AS found FROM outbound_event_deliveries
+       WHERE status='delivering' AND lease_expires_at<=? LIMIT 1`,
+    ).get(now) as { found: number } | undefined;
+    const claimable = expiredLease ?? (this.stmt(
+      `SELECT 1 AS found
+       FROM outbound_event_deliveries delivery INDEXED BY idx_outbound_event_deliveries_retry
+       JOIN outbound_event_subscriptions subscription
+         ON subscription.subscription_id=delivery.subscription_id
+       WHERE subscription.revoked_at IS NULL AND subscription.state='active'
+         AND delivery.status IN ('pending','retrying') AND delivery.next_attempt_at<=?
+         AND delivery.payload_json IS NOT NULL
+       LIMIT 1`,
+    ).get(now) as { found: number } | undefined);
+    if (!claimable) return [];
     return this.atomic(() => {
       this.stmt(
         `UPDATE outbound_event_deliveries SET status='retrying',next_attempt_at=?,lease_id=NULL,
@@ -34976,11 +35025,20 @@ export class ControlPlaneDb {
   }
 
   compactOutboundEventDeliveries(now: number): number {
+    const cutoff = now - 30 * 24 * 60 * 60 * 1_000;
+    const expired = this.stmt(
+      `SELECT 1 AS found FROM outbound_event_deliveries
+       WHERE status IN ('delivered','failed','dropped') AND updated_at<? LIMIT 1`,
+    ).get(cutoff) as { found: number } | undefined;
+    const orphan = expired ?? (this.stmt(
+      `SELECT 1 AS found FROM outbound_event_orphans LIMIT 1`,
+    ).get() as { found: number } | undefined);
+    if (!orphan) return 0;
     return this.atomic(() => {
       const removed = this.stmt(
         `DELETE FROM outbound_event_deliveries
          WHERE status IN ('delivered','failed','dropped') AND updated_at<?`,
-      ).run(now - 30 * 24 * 60 * 60 * 1_000);
+      ).run(cutoff);
       this.stmt(
         `DELETE FROM outbound_events WHERE event_id IN (SELECT event_id FROM outbound_event_orphans)`,
       ).run();

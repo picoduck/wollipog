@@ -7313,20 +7313,24 @@ export class SessionsService {
       this.log.warn(`lifecycle merge observation sweep deferred: ${String(error)}`));
     this.maintainImageReviewerRetirement(now, runnerId);
     this.maintainArchivedWorktreeRemoval(now, runnerId);
+    const campaignSessionIds = this.db.listOrchestratorCampaignSessionIds(runnerId);
     for (const targetSessionId of new Set([
-      ...this.db.listOrchestratorCampaignSessionIds(runnerId),
+      ...campaignSessionIds,
       ...this.db.listUncertainIssueClosureSessionIds(runnerId),
     ])) {
       void this.reconcileUncertainIssueClosures(targetSessionId).catch(() => this.log.warn(`Issue closure recovery is pending for ${targetSessionId}`));
     }
-    this.campaignRecovery.maintain(now, runnerId);
+    this.campaignRecovery.maintain(now, runnerId, campaignSessionIds);
     this.maintainRequesterRecoveries(now, runnerId);
     // A first message whose command expired or failed without a receipt reopens its wait.
     for (const { sessionId } of this.db.firstMessageDeliveries()) {
       if (!this.firstMessagesInFlight.has(sessionId)) this.reconcileFirstMessageDelivery(sessionId, now);
     }
-    this.maintainCampaignPauses(now, runnerId);
-    this.maintainCampaignContinuations(now, runnerId);
+    const resumedCampaignIds = this.maintainCampaignPauses(now, runnerId);
+    const continuationCampaignIds = resumedCampaignIds.length
+      ? [...new Set([...campaignSessionIds, ...resumedCampaignIds])]
+      : campaignSessionIds;
+    this.maintainCampaignContinuations(now, runnerId, continuationCampaignIds);
     // A receipt recorded just before a restart may never have reached its decision's resume.
     for (const commandId of this.db.settledWorkflowDecisionResumeCommands(runnerId)) {
       this.reconcileWorkflowDecisionResumeCommand(commandId, now);
@@ -7381,8 +7385,8 @@ export class SessionsService {
     return handled;
   }
 
-  private maintainCampaignContinuations(now: number, runnerId?: string): void {
-    for (const campaignSessionId of this.db.listOrchestratorCampaignSessionIds(runnerId)) {
+  private maintainCampaignContinuations(now: number, runnerId?: string, campaignSessionIds?: readonly string[]): void {
+    for (const campaignSessionId of campaignSessionIds ?? this.db.listOrchestratorCampaignSessionIds(runnerId)) {
       // #4146: an idle campaign with leftovers gets the server's one repair before it reads
       // Complete, Needs Cleanup or Campaign Stuck. Its wake-up, if any, is delivered below.
       void this.reconcileCampaignHandoffQuestion(campaignSessionId).catch(() =>
@@ -9200,12 +9204,17 @@ export class SessionsService {
     return ok(this.db.getSession(sessionId)!);
   }
 
-  private maintainCampaignPauses(now: number, runnerId?: string): void {
+  private maintainCampaignPauses(now: number, runnerId?: string): string[] {
+    const resumed: string[] = [];
     for (const id of this.db.pausedCampaignIds(runnerId)) {
       const pause = this.db.campaignPause(id);
       if (!pause || pause.resumedAt !== undefined) continue;
       if (pause.resumeRequestedBy || pause.resumeAt !== null && pause.resumeAt <= now) {
         this.resumeCampaign(id, pause.resumeRequestedBy ?? "scheduled", now);
+        const resumedCampaign = this.db.campaignContinuationLifecycle(id);
+        if (resumedCampaign && !resumedCampaign.archived && !isTerminal(resumedCampaign.status)) {
+          resumed.push(id);
+        }
         continue;
       }
       const inFlight: string[] = [];
@@ -9229,6 +9238,7 @@ export class SessionsService {
       pause.inFlightSessionIds = inFlight;
       this.db.saveCampaignPause(id, pause);
     }
+    return resumed;
   }
 
   private resumeCampaign(id: string, actor: string, now: number): void {
