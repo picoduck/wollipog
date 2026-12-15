@@ -1620,6 +1620,8 @@ const PROTOCOL_VERSION_HISTORY: readonly number[] = [
   // 427: Carry one unfinished issue over from an earlier occurrence of the same automation with prior_occurrence scope lineage (Refs #5162).
   427,
   // v428 slot
+  // 428: Carry the per-user Agent Questions preference to the runner, which adds its question guidance block (Refs #5197).
+  428,
   // v429 slot
   // v430 slot
   // v431 slot

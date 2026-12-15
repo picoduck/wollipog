@@ -230,6 +230,7 @@ import { AgentHarnessDefaultsSettings } from "./agent-harness-defaults.js";
 import { registerAgentHarnessDefaultsRoutes } from "./agent-harness-defaults-route.js";
 import { OrchestratorSettings, childHarnessAgents, childModelMachines } from "./orchestrator-settings.js";
 import { registerArtifactUploadSettingsRoutes } from "./artifact-upload-settings-route.js";
+import { registerAgentQuestionSettingsRoutes } from "./agent-question-settings-route.js";
 import { registerOrchestratorSettingsRoutes } from "./orchestrator-settings-route.js";
 import { registerReviewSettingsRoutes } from "./review-settings-route.js";
 import { ReviewSettingsService } from "./review-settings.js";
@@ -1134,6 +1135,7 @@ const campaignLocations = new CampaignLocations({ db, hub, synchronize: (rootId)
 registerCampaignLocationRoutes(app, { campaignLocations, requestPrincipal });
 registerHostingVideoEvidenceRoutes(app, { video: videoEvidence, requestPrincipal });
 registerArtifactUploadSettingsRoutes(app, db, hub, requestPrincipal);
+registerAgentQuestionSettingsRoutes(app, db, hub, requestPrincipal);
 
 // An attempt session's observed status moves its work item without a ledger write; give such
 // changes a coalesced ledger revision so Campaign Status lists and details reload (#2417).

@@ -39,6 +39,8 @@ const client = createApiClient({
       if (init?.method === "PUT") localStorage.setItem("synthetic-artifact-upload-preference", JSON.parse(String(init.body)).preference);
       return Response.json({ preference: localStorage.getItem("synthetic-artifact-upload-preference") ?? "manual" });
     }
+    // Behavior also shows Agent Questions (#5197); only Artifact Uploads plays an older server here.
+    if (path === "/api/agent-question-settings") return Response.json({ preference: "structured" });
     if (path.includes("/artifacts")) return Response.json({ artifacts: [] });
     return Response.json({ error: "Not supported in synthetic fixture" }, { status: 404 });
   },

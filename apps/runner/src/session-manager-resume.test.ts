@@ -14,6 +14,7 @@ import { ClaudeCodeDriver } from "./drivers/claude-code.js";
 import { claudeProjectPathKey } from "./claude-background-work.js";
 import { CodexAppServerResumeError } from "./drivers/codex-app-server.js";
 import { setGitRunnerForTests } from "./git-ops.js";
+import { QUESTION_GUIDANCE_RETRACTION } from "./question-guidance.js";
 import type { ProviderAuthRecoveryController } from "./provider-auth-recovery.js";
 import { accrueRatePricedUsage, CODEX_EXEC_RETIRED_REASON } from "@wollipog/protocol";
 import {
@@ -7573,6 +7574,181 @@ test("artifact preference refresh reaches the next provider launch and resume wi
     assert.equal(h.launches.length, 2);
     assert.match(h.launches[1]!.options.artifactGuidance!, /Use External Hosting/);
     assert.equal(h.store.readMeta("resume-session")!.artifactUploads, "external_hosting");
+  } finally { h.manager.shutdownAll(); h.cleanup(); }
+});
+
+test("an Agent Questions change reaches the next launch or resume and leaves the running provider's block alone (#5197)", async () => {
+  const h = harness({ agentQuestions: "structured" });
+  const relaunch = async (count: number) => {
+    h.manager.stop("resume-session");
+    await tick();
+    h.manager.prompt("resume-session", `task ${count}`);
+    for (let i = 0; i < 100 && h.launches.length < count; i++) await shortDelay();
+    assert.equal(h.launches.length, count);
+    return h.launches[count - 1]!.options.artifactGuidance ?? "";
+  };
+  try {
+    h.manager.prompt("resume-session", "task 1");
+    for (let i = 0; i < 100 && !h.prompts.length; i++) await shortDelay();
+    assert.deepEqual(h.prompts, ["task 1"], "the user's task is unchanged");
+    const first = h.launches[0]!.options.artifactGuidance!;
+    assert.match(first, /\[Wollipog Question Guidance\] Agent Questions: Structured Questions\. .*request_user_input/);
+    assert.match(first, /^\[Wollipog Artifact Guidance\]/, "artifact guidance is kept first");
+    h.manager.setAgentQuestions("resume-session", "text");
+    assert.equal(h.launches[0]!.options.artifactGuidance, first, "the running provider keeps the block it started with");
+    assert.equal(h.store.readMeta("resume-session")!.agentQuestions, "text");
+    assert.match(await relaunch(2), /Agent Questions: Text Questions\. .*ask in chat as ordinary text/);
+    assert.equal(h.store.readMeta("resume-session")!.questionGuidanceDelivered, true);
+    h.manager.setAgentQuestions("resume-session", "none");
+    const third = await relaunch(3);
+    assert.ok(h.launches[2]!.options.resumeId, "the provider resumes the conversation that holds the earlier blocks");
+    // The resumed conversation still holds the Text Questions block, so it is told that block no longer applies.
+    assert.ok(third.includes(QUESTION_GUIDANCE_RETRACTION));
+    assert.doesNotMatch(third, /Agent Questions:/);
+    h.manager.setAgentQuestions("resume-session", "bogus" as never);
+    assert.equal(h.store.readMeta("resume-session")!.agentQuestions, "none", "an unknown value is ignored");
+  } finally { h.manager.shutdownAll(); h.cleanup(); }
+});
+
+test("an Agent Questions save that lands while a launch is being prepared reaches that launch (#5197)", async () => {
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  let preparing!: () => void;
+  const started = new Promise<void>((resolve) => { preparing = resolve; });
+  let calls = 0;
+  const h = harness({ agentQuestions: "structured" }, undefined, undefined, undefined, async () => {
+    if (calls++ === 0) { preparing(); await held; }
+  });
+  try {
+    h.manager.prompt("resume-session", "task");
+    await started;
+    assert.equal(h.launches.length, 0, "no provider exists yet");
+    h.manager.setAgentQuestions("resume-session", "text");
+    release();
+    for (let i = 0; i < 100 && !h.prompts.length; i++) await shortDelay();
+    const guidance = h.launches[0]!.options.artifactGuidance ?? "";
+    assert.match(guidance, /Agent Questions: Text Questions\./, "the first provider starts with the saved choice");
+    assert.doesNotMatch(guidance, /Structured Questions/);
+    assert.equal(h.store.readMeta("resume-session")!.agentQuestions, "text", "the launch does not write the older value back");
+  } finally { h.manager.shutdownAll(); h.cleanup(); }
+});
+
+test("an Agent Questions save that lands while Restart waits for the old provider reaches the replacement (#5197)", async () => {
+  let releaseClose!: () => void;
+  const closeGate = new Promise<void>((resolve) => { releaseClose = resolve; });
+  const h = harness({ driver: "acp", agentId: "gemini", agentSessionId: null, agentQuestions: "structured" }, Promise.resolve(), closeGate);
+  const spec = { ...launchSpec(h.root), driver: "acp" as const, agentId: "gemini", command: "gemini" };
+  try {
+    assert.equal(await h.manager.start({ ...spec, agentQuestions: "structured" }), true);
+    assert.match(h.launches[0]!.options.artifactGuidance ?? "", /Agent Questions: Structured Questions\./);
+    h.manager.stop("resume-session");
+    await tick();
+    assert.equal(h.closes(), 1, "the old provider is closing and its close is held");
+    // The control plane stamps the preference it knew when it sent Restart, which waits for that close.
+    const restart = h.manager.start({ ...spec, agentQuestions: "structured" });
+    await tick();
+    await tick();
+    assert.equal(h.launches.length, 1, "Restart is still waiting");
+    h.manager.setAgentQuestions("resume-session", "text");
+    releaseClose();
+    assert.equal(await restart, true);
+    for (let i = 0; i < 100 && h.launches.length < 2; i++) await shortDelay();
+    assert.match(h.launches[1]!.options.artifactGuidance ?? "", /Agent Questions: Text Questions\./, "the newer save wins");
+    assert.equal(h.store.readMeta("resume-session")!.agentQuestions, "text", "the replacement row keeps the newer save");
+  } finally { h.manager.shutdownAll(); h.cleanup(); }
+});
+
+test("an Agent Questions save that lands while a start waits for checkpoint cleanup reaches that launch (#5197)", async () => {
+  const h = harness({ agentQuestions: "structured" });
+  let releaseCleanup!: () => void;
+  const cleanup = new Promise<void>((resolve) => { releaseCleanup = resolve; });
+  let cleanupStarted!: () => void;
+  const waiting = new Promise<void>((resolve) => { cleanupStarted = resolve; });
+  const internals = h.manager as unknown as {
+    hasCheckpointRefCleanupForSession(sessionId: string): boolean;
+    awaitCheckpointRefCleanupForSession(sessionId: string): Promise<void>;
+  };
+  let held = true;
+  internals.hasCheckpointRefCleanupForSession = () => held;
+  internals.awaitCheckpointRefCleanupForSession = async () => { cleanupStarted(); await cleanup; held = false; };
+  try {
+    const start = h.manager.start({ ...launchSpec(h.root), agentQuestions: "structured" });
+    await waiting;
+    h.manager.setAgentQuestions("resume-session", "text");
+    releaseCleanup();
+    assert.equal(await start, true);
+    for (let i = 0; i < 100 && !h.launches.length; i++) await shortDelay();
+    assert.match(h.launches[0]!.options.artifactGuidance ?? "", /Agent Questions: Text Questions\./, "the newer save wins");
+    assert.equal(h.store.readMeta("resume-session")!.agentQuestions, "text");
+  } finally { h.manager.shutdownAll(); h.cleanup(); }
+});
+
+test("a Restart into a fresh conversation clears the marker, so its later resumes carry no retraction (#5197)", async () => {
+  const h = harness({ agentQuestions: "none", questionGuidanceDelivered: true });
+  try {
+    // A driver change cannot keep the old conversation, so the replacement holds no earlier block.
+    assert.equal(await h.manager.start({ ...launchSpec(h.root), driver: "claude-code", command: "claude", agentQuestions: "none" },
+      "first task"), true);
+    for (let i = 0; i < 100 && !h.prompts.length; i++) await shortDelay();
+    assert.equal(h.launches[0]!.options.resumeId, undefined, "a fresh conversation");
+    assert.doesNotMatch(h.launches[0]!.options.artifactGuidance ?? "", /Question Guidance/);
+    assert.equal(h.store.readMeta("resume-session")!.questionGuidanceDelivered, false);
+    h.manager.stop("resume-session");
+    await tick();
+    h.manager.prompt("resume-session", "later task");
+    for (let i = 0; i < 100 && h.launches.length < 2; i++) await shortDelay();
+    assert.ok(h.launches[1]!.options.resumeId, "the later launch resumes the replacement conversation");
+    assert.doesNotMatch(h.launches[1]!.options.artifactGuidance ?? "", /Question Guidance/, "nothing to retract");
+  } finally { h.manager.shutdownAll(); h.cleanup(); }
+});
+
+test("an explicit Restart of the same conversation retracts guidance that no longer applies (#5197)", async () => {
+  const h = harness({ agentQuestions: "text" });
+  try {
+    h.manager.prompt("resume-session", "task");
+    for (let i = 0; i < 100 && !h.prompts.length; i++) await shortDelay();
+    assert.match(h.launches[0]!.options.artifactGuidance ?? "", /Agent Questions: Text Questions\./);
+    assert.equal(h.store.readMeta("resume-session")!.questionGuidanceDelivered, true);
+    h.manager.setAgentQuestions("resume-session", "none");
+    assert.equal(await h.manager.start({ ...launchSpec(h.root), agentQuestions: "none" }), true);
+    for (let i = 0; i < 100 && h.launches.length < 2; i++) await shortDelay();
+    assert.equal(h.launches[1]!.options.resumeId, h.launches[0]!.options.resumeId ?? "thread-persisted",
+      "Restart keeps the conversation that holds the Text Questions block");
+    assert.ok(h.launches[1]!.options.resumeId, "the replacement resumes a conversation");
+    assert.ok((h.launches[1]!.options.artifactGuidance ?? "").includes(QUESTION_GUIDANCE_RETRACTION));
+    assert.equal(h.store.readMeta("resume-session")!.questionGuidanceDelivered, true, "the replacement row keeps the marker");
+  } finally { h.manager.shutdownAll(); h.cleanup(); }
+});
+
+test("Antigravity names the Owner Question only when the runner provisions Wollipog's MCP server (#5197)", async () => {
+  for (const provisioned of [true, false]) {
+    const h = harness({ driver: "acp", agentId: "antigravity", agentSessionId: null, agentQuestions: "structured" }, undefined, undefined, undefined, () => ({
+      acpCompatibility: { profile: "antigravity" as const, resumable: true },
+      ...(provisioned ? { antigravityMcp: { type: "stdio" as const, name: "wollipog", command: "runner", args: ["--agent-control-mcp"] } } : {}),
+    }));
+    try {
+      await h.manager.start({ ...launchSpec(h.root), driver: "acp", agentId: "antigravity", command: "agy", agentQuestions: "structured" });
+      assert.equal(h.launches.length, 1, `provisioned=${provisioned}`);
+      const guidance = h.launches[0]!.options.artifactGuidance ?? "";
+      assert.match(guidance, /ask with your structured question tool, ask_question,/, `provisioned=${provisioned}`);
+      if (provisioned) {
+        assert.ok(guidance.includes("If ask_question is unavailable in this session, ask with Wollipog's request_owner_decision tool " +
+          "with kind \"question\""), "the provisioned server's Owner Question comes before chat");
+      } else {
+        assert.ok(guidance.includes("If ask_question is unavailable in this session, ask in chat and end your turn."));
+        assert.doesNotMatch(guidance, /request_owner_decision/);
+      }
+    } finally { h.manager.shutdownAll(); h.cleanup(); }
+  }
+});
+
+test("a session no supporting control plane has sent a preference gets no question block (#5197)", async () => {
+  const h = harness();
+  try {
+    h.manager.prompt("resume-session", "task");
+    for (let i = 0; i < 100 && !h.prompts.length; i++) await shortDelay();
+    assert.equal(h.store.readMeta("resume-session")!.agentQuestions, undefined);
+    assert.doesNotMatch(h.launches[0]!.options.artifactGuidance ?? "", /Question Guidance/);
   } finally { h.manager.shutdownAll(); h.cleanup(); }
 });
 
