@@ -6,6 +6,8 @@ import type {
   SessionProjectMemory,
 } from "@wollipog/protocol";
 
+export type SessionPreferencePriority = "high" | "medium" | "normal";
+
 export interface SessionPreferenceUpdate {
   artifactUploads?: ArtifactUploadPreference;
   agentQuestions?: AgentQuestionPreference;
@@ -18,9 +20,9 @@ export interface SessionPreferenceSyncQueueOptions {
   /** Maximum wall-clock milliseconds spent applying preferences before yielding to heartbeats/I/O. */
   maxSliceMs?: number;
   now?: () => number;
-  /** Optional memory-only predicate identifying active/resumable sessions that should drain ahead
-   * of archived/stopped replay backlogs. */
-  isPrioritySession?: (sessionId: string) => boolean;
+  /** Optional memory-only classifier ordering live/confirmed-recovery sessions ("high") ahead of
+   * pending orphan-discovery sessions ("medium") and archived/stopped replay backlogs ("normal"). */
+  getSessionPriority?: (sessionId: string) => SessionPreferencePriority;
   onError?: (sessionId: string, error: unknown) => void;
 }
 
@@ -32,29 +34,35 @@ const DEFAULT_MAX_SLICE_MS = 8;
  * `set_session_agent_questions`, `set_session_project_memory`) and drains them in small
  * time-bounded slices so thousands of retained sessions never starve runner heartbeats (#5219).
  *
- * Active/resumable sessions and live updates that overwrite a queued replay value drain ahead of
- * the archived backlog. `flushSession(id)` provides an O(1) per-session ordering barrier before
- * any subsequent command targeting that session runs.
+ * Priority order: live overwrites and active/confirmed-recovery sessions ("high") drain ahead of
+ * sessions with pending startup discovery ("medium"), which drain ahead of archived/stopped
+ * replay backlogs ("normal"). `flushSession(id)` provides an O(1) per-session ordering barrier
+ * before any subsequent command targeting that session runs.
  */
 export class SessionPreferenceSyncQueue {
   private readonly pending = new Map<string, SessionPreferenceUpdate>();
-  private readonly priority = new Set<string>();
+  private readonly highPriority = new Set<string>();
+  private readonly mediumPriority = new Set<string>();
   private drainHandle: ReturnType<typeof setImmediate> | null = null;
   private stopped = false;
   private readonly maxSessionsPerSlice: number;
   private readonly maxSliceMs: number;
   private readonly now: () => number;
-  private readonly isPrioritySession?: (sessionId: string) => boolean;
+  private readonly getSessionPriority?: (sessionId: string) => SessionPreferencePriority;
   private readonly onError?: (sessionId: string, error: unknown) => void;
 
   constructor(
-    private readonly apply: (sessionId: string, update: SessionPreferenceUpdate, prioritized?: boolean) => void,
+    private readonly apply: (
+      sessionId: string,
+      update: SessionPreferenceUpdate,
+      priority?: SessionPreferencePriority,
+    ) => void,
     options: SessionPreferenceSyncQueueOptions = {},
   ) {
     this.maxSessionsPerSlice = Math.max(1, options.maxSessionsPerSlice ?? DEFAULT_MAX_SESSIONS_PER_SLICE);
     this.maxSliceMs = Math.max(1, options.maxSliceMs ?? DEFAULT_MAX_SLICE_MS);
     this.now = options.now ?? (() => performance.now());
-    this.isPrioritySession = options.isPrioritySession;
+    this.getSessionPriority = options.getSessionPriority;
     this.onError = options.onError;
   }
 
@@ -84,8 +92,14 @@ export class SessionPreferenceSyncQueue {
     } else {
       this.pending.set(sessionId, { ...update });
     }
-    if (overwrote || this.isPrioritySession?.(sessionId)) {
-      this.priority.add(sessionId);
+    const tier: SessionPreferencePriority = overwrote
+      ? "high"
+      : (this.getSessionPriority?.(sessionId) ?? "normal");
+    if (tier === "high") {
+      this.highPriority.add(sessionId);
+      this.mediumPriority.delete(sessionId);
+    } else if (tier === "medium" && !this.highPriority.has(sessionId)) {
+      this.mediumPriority.add(sessionId);
     }
     this.scheduleDrain();
   }
@@ -96,19 +110,23 @@ export class SessionPreferenceSyncQueue {
     const update = this.pending.get(sessionId);
     if (!update) return;
     this.pending.delete(sessionId);
-    const prioritized = this.priority.delete(sessionId);
-    this.applySafely(sessionId, update, prioritized);
+    const isHigh = this.highPriority.delete(sessionId);
+    const isMedium = this.mediumPriority.delete(sessionId);
+    const priority: SessionPreferencePriority = isHigh ? "high" : isMedium ? "medium" : "normal";
+    this.applySafely(sessionId, update, priority);
   }
 
   /** Discard any queued preference update for a session that is being deleted. */
   dropSession(sessionId: string): void {
     this.pending.delete(sessionId);
-    this.priority.delete(sessionId);
+    this.highPriority.delete(sessionId);
+    this.mediumPriority.delete(sessionId);
   }
 
   /** Apply remaining queued entries synchronously up to an optional wall-clock budget (used on
-   * graceful shutdown so prioritized live saves and active/resumable sessions reach SessionStore
-   * ahead of archived backlogs without exhausting stop deadlines under slow storage). */
+   * graceful shutdown so high-priority live saves and active/resumable sessions reach SessionStore
+   * ahead of pending discovery and archived backlogs without exhausting stop deadlines under slow
+   * storage). */
   flushAll(budgetMs?: number): void {
     const started = budgetMs !== undefined ? this.now() : 0;
     while (this.pending.size > 0) {
@@ -127,22 +145,33 @@ export class SessionPreferenceSyncQueue {
     }
   }
 
-  private shiftNext(): [string, SessionPreferenceUpdate, boolean] | undefined {
-    while (this.priority.size > 0) {
-      const id = this.priority.values().next().value;
+  private shiftNext(): [string, SessionPreferenceUpdate, SessionPreferencePriority] | undefined {
+    while (this.highPriority.size > 0) {
+      const id = this.highPriority.values().next().value;
       if (id === undefined) break;
-      this.priority.delete(id);
+      this.highPriority.delete(id);
+      this.mediumPriority.delete(id);
       const update = this.pending.get(id);
       if (update) {
         this.pending.delete(id);
-        return [id, update, true];
+        return [id, update, "high"];
+      }
+    }
+    while (this.mediumPriority.size > 0) {
+      const id = this.mediumPriority.values().next().value;
+      if (id === undefined) break;
+      this.mediumPriority.delete(id);
+      const update = this.pending.get(id);
+      if (update) {
+        this.pending.delete(id);
+        return [id, update, "medium"];
       }
     }
     const next = this.pending.entries().next();
     if (next.done) return undefined;
     const [sessionId, update] = next.value;
     this.pending.delete(sessionId);
-    return [sessionId, update, false];
+    return [sessionId, update, "normal"];
   }
 
   private scheduleDrain(): void {
@@ -168,9 +197,13 @@ export class SessionPreferenceSyncQueue {
     if (this.pending.size > 0) this.scheduleDrain();
   }
 
-  private applySafely(sessionId: string, update: SessionPreferenceUpdate, prioritized: boolean): void {
+  private applySafely(
+    sessionId: string,
+    update: SessionPreferenceUpdate,
+    priority: SessionPreferencePriority,
+  ): void {
     try {
-      this.apply(sessionId, update, prioritized);
+      this.apply(sessionId, update, priority);
     } catch (error) {
       if (this.onError) this.onError(sessionId, error);
       else throw error;

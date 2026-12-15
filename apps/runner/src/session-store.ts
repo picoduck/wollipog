@@ -916,7 +916,7 @@ export class SessionStore {
     delta: Partial<SessionMeta>;
     durableDelta?: Partial<SessionMeta>;
     syncEvents: boolean;
-    priorityPreference?: boolean;
+    preferencePriority?: "high" | "medium";
     epoch: number;
     batch: object;
   }>();
@@ -925,8 +925,9 @@ export class SessionStore {
   private readonly backgroundFlushes = new Map<string, Promise<void>>();
   /** Active background flushes that carry only session preference changes (no event/log deltas). */
   private readonly backgroundFlushPreferenceOnly = new Set<string>();
-  /** Active background flushes started from a promoted live preference save. */
-  private readonly backgroundFlushPriorityPreference = new Set<string>();
+  /** Priority tier of an active background flush started from a promoted live save ("high") or
+   * pending discovery replay ("medium"). */
+  private readonly backgroundFlushPreferencePriority = new Map<string, "high" | "medium">();
   /** Insertion-ordered sessions waiting for a bounded background-flush slot. */
   private readonly backgroundFlushQueue = new Set<string>();
   private backgroundDrainTimer: ReturnType<typeof setImmediate> | null = null;
@@ -2235,7 +2236,7 @@ export class SessionStore {
     id: string,
     delta: Partial<SessionMeta>,
     preferences: Partial<SessionMeta>,
-    priorityPreference = false,
+    priority?: "high" | "medium",
   ): void {
     const epoch = this.readDiskMeta(id)?.logEpoch ?? 0;
     const prev = this.pending.get(id);
@@ -2245,6 +2246,10 @@ export class SessionStore {
       prev?.durableDelta &&
       Object.keys(preferences).some((k) => k in prev.durableDelta! && prev.durableDelta![k as keyof SessionMeta] !== preferences[k as keyof SessionMeta]),
     );
+    const preferencePriority: "high" | "medium" | undefined =
+      overwrotePreference || priority === "high" || prev?.preferencePriority === "high"
+        ? "high"
+        : (priority === "medium" || prev?.preferencePriority === "medium" ? "medium" : undefined);
     const cur = continued ? continued.delta : durableDelta;
     const merged: Partial<SessionMeta> = { ...cur, ...delta };
     if (cur.seq != null || delta.seq != null) merged.seq = Math.max(cur.seq ?? 0, delta.seq ?? 0);
@@ -2252,7 +2257,7 @@ export class SessionStore {
       delta: merged,
       durableDelta,
       syncEvents: continued?.syncEvents ?? false,
-      ...(priorityPreference || prev?.priorityPreference || overwrotePreference ? { priorityPreference: true } : {}),
+      ...(preferencePriority ? { preferencePriority } : {}),
       epoch,
       batch: continued?.batch ?? {},
     });
@@ -2331,12 +2336,12 @@ export class SessionStore {
     const entry = this.pending.get(id);
     if (this.isPreferenceOnlyPending(id)) this.backgroundFlushPreferenceOnly.add(id);
     else this.backgroundFlushPreferenceOnly.delete(id);
-    if (entry?.priorityPreference) this.backgroundFlushPriorityPreference.add(id);
-    else this.backgroundFlushPriorityPreference.delete(id);
+    if (entry?.preferencePriority) this.backgroundFlushPreferencePriority.set(id, entry.preferencePriority);
+    else this.backgroundFlushPreferencePriority.delete(id);
     const finish = (): void => {
       this.backgroundFlushes.delete(id);
       this.backgroundFlushPreferenceOnly.delete(id);
-      this.backgroundFlushPriorityPreference.delete(id);
+      this.backgroundFlushPreferencePriority.delete(id);
       // Preference updates that arrived while this write was in flight have no debounce timer;
       // re-queue them so the newer snapshot still lands on disk.
       if (this.pending.has(id) && !this.flushTimers.has(id)) {
@@ -2548,14 +2553,23 @@ export class SessionStore {
         priorityIds.push(id);
         continue;
       }
+      const inFlightPriority = this.backgroundFlushPreferencePriority.get(id);
       const isResumableOrLiveUpdate = Boolean(
-        entry?.priorityPreference ||
-        this.backgroundFlushPriorityPreference.has(id) ||
+        entry?.preferencePriority === "high" ||
+        inFlightPriority === "high" ||
         this.isPreferencePriorityCached(id),
       );
-      if (isResumableOrLiveUpdate) priorityPreferenceIds.push(id);
-      else if (this.isRecoverableClaudeCached(id)) recoverableClaudePreferenceIds.push(id);
-      else backlogPreferenceIds.push(id);
+      if (isResumableOrLiveUpdate) {
+        priorityPreferenceIds.push(id);
+      } else if (
+        entry?.preferencePriority === "medium" ||
+        inFlightPriority === "medium" ||
+        this.isRecoverableClaudeCached(id)
+      ) {
+        recoverableClaudePreferenceIds.push(id);
+      } else {
+        backlogPreferenceIds.push(id);
+      }
     }
     for (const id of priorityIds) this.flush(id);
     const budgetMs = options?.preferenceBudgetMs;
@@ -2569,7 +2583,7 @@ export class SessionStore {
   patchMeta(
     id: string,
     patch: Partial<SessionMeta>,
-    options?: { priorityPreference?: boolean },
+    options?: { preferencePriority?: "high" | "medium" },
   ): SessionMeta | null {
     const cur = this.readMeta(id);
     if (!cur) return null;
@@ -2587,7 +2601,7 @@ export class SessionStore {
     if (keys.length > 0 && keys.every((k) => LAZY_META_KEYS.has(k))) {
       this.patchMetaLazy(id, { ...patch, updatedAt: next.updatedAt });
     } else if (keys.length > 0 && keys.every((k) => PREFERENCE_META_KEYS.has(k))) {
-      this.patchMetaPreferences(id, { ...patch, updatedAt: next.updatedAt }, patch, options?.priorityPreference);
+      this.patchMetaPreferences(id, { ...patch, updatedAt: next.updatedAt }, patch, options?.preferencePriority);
     } else {
       next = this.writeMeta(next); // folds the pending deltas readMeta overlaid into `cur`
     }
@@ -4235,7 +4249,7 @@ export class SessionStore {
     this.pending.delete(id);
     this.backgroundFlushQueue.delete(id);
     this.backgroundFlushPreferenceOnly.delete(id);
-    this.backgroundFlushPriorityPreference.delete(id);
+    this.backgroundFlushPreferencePriority.delete(id);
     this.dirtyEventLogGen.delete(id);
     this.seqReconciled.delete(id);
     this.checkpointCache.delete(id);

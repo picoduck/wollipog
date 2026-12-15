@@ -140,34 +140,39 @@ test("stop followed by flushAll applies all queued preference changes and honors
   assert.equal(boundedApplied.length, 3, "budgeted shutdown flush stops once the wall-clock cap is crossed");
   assert.equal(boundedQueue.size, 7);
 
-  // A live Settings save overwriting a queued replay entry near the back of the queue, as well as
-  // an active/resumable priority session, must both drain ahead of the archived backlog on shutdown.
+  // Priority tiers must drain strictly in order: high (live saves and active/confirmed-recovery
+  // sessions) -> medium (pending orphan discovery) -> normal (stopped/archived replay backlog).
   let fakeNow2 = 0;
-  const prioritizedApplied: Array<[string, SessionPreferenceUpdate]> = [];
+  const prioritizedApplied: Array<[string, SessionPreferenceUpdate, string | undefined]> = [];
   const prioritizedQueue = new SessionPreferenceSyncQueue(
-    (sessionId, update) => {
-      prioritizedApplied.push([sessionId, { ...update }]);
+    (sessionId, update, priority) => {
+      prioritizedApplied.push([sessionId, { ...update }, priority]);
       fakeNow2 += 5;
     },
     {
       now: () => fakeNow2,
-      isPrioritySession: (id) => id === "s_resumable",
+      getSessionPriority: (id) =>
+        id === "s_resumable" ? "high" : id === "s_wsl_discovery" ? "medium" : "normal",
     },
   );
   for (let i = 0; i < 20; i++) prioritizedQueue.enqueue(`archived_${i}`, { agentQuestions: "structured" });
+  // Medium-tier discovery replay is enqueued BEFORE the high-tier resumable and live-save entries.
+  prioritizedQueue.enqueue("s_wsl_discovery", { agentQuestions: "text" });
   prioritizedQueue.enqueue("s_resumable", { agentQuestions: "text" });
   // Live save overwrites an entry that was already sitting near the back of the replay backlog.
   prioritizedQueue.enqueue("archived_19", { agentQuestions: "none" });
   prioritizedQueue.stop();
-  // Only enough budget for 2 entries (10 ms at 5 ms each): both priority entries must win.
-  prioritizedQueue.flushAll(10);
+  // Budget for 3 entries (15 ms at 5 ms each): high entries drain before medium, which drains before backlog.
+  prioritizedQueue.flushAll(15);
   assert.deepEqual(prioritizedApplied, [
-    ["s_resumable", { agentQuestions: "text" }],
-    ["archived_19", { agentQuestions: "none" }],
+    ["s_resumable", { agentQuestions: "text" }, "high"],
+    ["archived_19", { agentQuestions: "none" }, "high"],
+    ["s_wsl_discovery", { agentQuestions: "text" }, "medium"],
   ]);
 
-  // Verify live-save priority survives the handoff from SessionPreferenceSyncQueue into SessionStore:
-  // an older stopped replay already in SessionStore must not starve a coalesced live save.
+  // Verify 3-tier priority survives the handoff from SessionPreferenceSyncQueue into SessionStore:
+  // even when a medium discovery replay and an older stopped replay enter SessionStore first, a
+  // coalesced live save still flushes first under a 1-write shutdown budget.
   const root = mkdtempSync(join(tmpdir(), "wollipog-pref-queue-store-"));
   try {
     const store = new SessionStore(root);
@@ -196,16 +201,18 @@ test("stop followed by flushAll applies all queued preference changes and honors
       updatedAt: 1,
     });
     store.create(baseMeta("s_older_replay"));
+    store.create(baseMeta("s_medium_discovery"));
     store.create(baseMeta("s_live_save"));
-    // Older stopped replay enters the store first (without priority).
+    // Older stopped replay and earlier medium discovery replay enter the store before the live save.
     store.patchMeta("s_older_replay", { agentQuestions: "structured" });
+    store.patchMeta("s_medium_discovery", { agentQuestions: "text" }, { preferencePriority: "medium" });
 
-    const queue = new SessionPreferenceSyncQueue((sessionId, update, prioritized) => {
+    const queue = new SessionPreferenceSyncQueue((sessionId, update, priority) => {
       if (update.agentQuestions !== undefined) {
         store.patchMeta(
           sessionId,
           { agentQuestions: update.agentQuestions },
-          prioritized ? { priorityPreference: true } : undefined,
+          priority === "high" || priority === "medium" ? { preferencePriority: priority } : undefined,
         );
       }
     });
@@ -236,7 +243,8 @@ test("stop followed by flushAll applies all queued preference changes and honors
     }
     assert.equal(flushedCount, 1);
     const reopened = new SessionStore(root);
-    assert.equal(reopened.readMeta("s_live_save")?.agentQuestions, "none", "promoted live save persisted ahead of older backlog");
+    assert.equal(reopened.readMeta("s_live_save")?.agentQuestions, "none", "promoted live save persisted ahead of medium discovery and older backlog");
+    assert.equal(reopened.readMeta("s_medium_discovery")?.agentQuestions, undefined, "medium discovery replay yielded to live save under 1-write budget");
     assert.equal(reopened.readMeta("s_older_replay")?.agentQuestions, undefined, "older stopped backlog yielded to budget");
   } finally {
     rmSync(root, { recursive: true, force: true });

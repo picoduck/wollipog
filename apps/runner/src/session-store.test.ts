@@ -1897,7 +1897,7 @@ test("shutdown flushAll prioritizes event-dirty sessions and bounds both queued 
       return origDirAsync3(path);
     };
     store3.patchMeta("s_backlog_tmp", { agentQuestions: "structured" });
-    store3.patchMeta("s_promoted_dir", { agentQuestions: "none" }, { priorityPreference: true });
+    store3.patchMeta("s_promoted_dir", { agentQuestions: "none" }, { preferencePriority: "high" });
     await Promise.all([backlogWriteReached, promotedDirReached]);
 
     const syncedDirs: string[] = [];

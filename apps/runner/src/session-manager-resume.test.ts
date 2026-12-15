@@ -4700,10 +4700,10 @@ test("restart retries queued continuation but never replays a submitted continua
     };
     failedQueued.store.create(backlogMeta);
     failedQueued.store.readMeta("resume-session"); // warm cache as startup reconcile does
-    assert.equal(failedQueued.manager.isPreferenceSyncPriority("resume-session"), true);
-    assert.equal(failedQueued.manager.isPreferenceSyncPriority("s_stopped_backlog"), false);
+    assert.equal(failedQueued.manager.preferenceSyncPriority("resume-session"), "high");
+    assert.equal(failedQueued.manager.preferenceSyncPriority("s_stopped_backlog"), "normal");
     failedQueued.store.patchMeta("s_stopped_backlog", { agentQuestions: "text" });
-    failedQueued.manager.applySyncedPreferences("resume-session", { agentQuestions: "none" }, { priority: true });
+    failedQueued.manager.applySyncedPreferences("resume-session", { agentQuestions: "none" }, { priority: "high" });
     const flushedOrder: string[] = [];
     const origFlush = failedQueued.store.flush.bind(failedQueued.store);
     failedQueued.store.flush = (id: string) => {
@@ -4776,7 +4776,7 @@ test("restart retries queued continuation but never replays a submitted continua
     };
     failedPendingTask.store.create(backlogMeta);
     failedPendingTask.store.readMeta("resume-session");
-    assert.equal(failedPendingTask.manager.isPreferenceSyncPriority("resume-session"), true);
+    assert.equal(failedPendingTask.manager.preferenceSyncPriority("resume-session"), "high");
     failedPendingTask.store.patchMeta("s_stopped_backlog_pending", { agentQuestions: "text" });
     // Apply through the normal setter (no explicit priority override) to exercise cached priority.
     failedPendingTask.manager.setAgentQuestions("resume-session", "none");
@@ -5694,69 +5694,117 @@ test("WSL startup discovers markerless Claude tasks inside the selected distro",
     h.cleanup();
   }
 
-  // A failed WSL Claude session whose async startup discovery is still pending must retain
-  // preference priority ahead of older stopped-session backlog entries on budgeted shutdown (#5219).
-  const wslFailed = harness({
-    driver: "claude-code",
-    agentId: "claude-code-wsl-Ubuntu",
-    command: "",
-    status: "failed",
-    context: { kind: "wsl", distro: "Ubuntu" },
-    agentSessionId: "claude-wsl-failed",
-    agentQuestions: "structured",
-  });
-  let releaseDiscovery!: () => void;
-  const discoveryGate = new Promise<void>((resolve) => { releaseDiscovery = resolve; });
-  try {
-    const stoppedMeta = {
-      ...wslFailed.store.readMeta("resume-session")!,
-      sessionId: "s_wsl_stopped_backlog",
-      status: "stopped" as const,
-      context: { kind: "native" as const },
-    };
-    wslFailed.store.create(stoppedMeta);
-    Object.assign(wslFailed.manager as object, {
-      discoverClaudeTasksInContext: async () => {
-        await discoveryGate;
-        return [{ id: "wsl-task", outputFile: "/tmp/wsl-task.output" }];
-      },
+  // A non-stopped WSL Claude session whose async startup discovery is still pending must stay in
+  // the middle preference tier: behind a competing live preference save for another session, yet
+  // ahead of older stopped-session replay backlog entries on budgeted shutdown (#5219).
+  for (const writeBudget of [1, 2] as const) {
+    const wslFailed = harness({
+      driver: "claude-code",
+      agentId: "claude-code-wsl-Ubuntu",
+      command: "",
+      status: "failed",
+      context: { kind: "wsl", distro: "Ubuntu" },
+      agentSessionId: "claude-wsl-failed",
+      agentQuestions: "structured",
     });
-    wslFailed.manager.reconcileStore();
-    assert.equal(wslFailed.manager.isPreferenceSyncPriority("resume-session"), true);
-    // Older stopped-session preference write enters the store first.
-    wslFailed.store.patchMeta("s_wsl_stopped_backlog", { agentQuestions: "text" });
-    const queue = new SessionPreferenceSyncQueue(
-      (sessionId, update, prioritized) => wslFailed.manager.applySyncedPreferences(sessionId, update, { priority: prioritized }),
-      { isPrioritySession: (sessionId) => wslFailed.manager.isPreferenceSyncPriority(sessionId) },
-    );
-    queue.enqueue("resume-session", { agentQuestions: "none" });
-    queue.stop();
-    queue.flushAll(1_000);
-
-    // Budget for exactly one preference write on shutdown.
-    const origNow = performance.now.bind(performance);
-    let nowCalls = 0;
-    const origDesc = Object.getOwnPropertyDescriptor(performance, "now");
-    Object.defineProperty(performance, "now", {
-      configurable: true,
-      value: () => (++nowCalls <= 2 ? 0 : 10_000),
-    });
+    let releaseDiscovery!: () => void;
+    const discoveryGate = new Promise<void>((resolve) => { releaseDiscovery = resolve; });
+    let releaseBgWrites!: () => void;
+    const bgWriteGate = new Promise<void>((resolve) => { releaseBgWrites = resolve; });
     try {
-      wslFailed.manager.shutdownAll();
+      const baseMeta = wslFailed.store.readMeta("resume-session")!;
+      wslFailed.store.create({
+        ...baseMeta,
+        sessionId: "s_wsl_stopped_backlog",
+        status: "stopped" as const,
+        context: { kind: "native" as const },
+      });
+      wslFailed.store.create({
+        ...baseMeta,
+        sessionId: "s_wsl_live_save",
+        status: "stopped" as const,
+        context: { kind: "native" as const },
+      });
+      // Hold background writes so all pending preference writes remain unflushed until shutdown.
+      const storeInternals = wslFailed.store as unknown as {
+        writeSyncedFileInBackground: (path: string, contents: string) => Promise<void>;
+      };
+      const origBgWrite = storeInternals.writeSyncedFileInBackground.bind(wslFailed.store);
+      storeInternals.writeSyncedFileInBackground = async (path: string, contents: string) => {
+        await bgWriteGate;
+        return origBgWrite(path, contents);
+      };
+      Object.assign(wslFailed.manager as object, {
+        discoverClaudeTasksInContext: async () => {
+          await discoveryGate;
+          return [{ id: "wsl-task", outputFile: "/tmp/wsl-task.output" }];
+        },
+      });
+      wslFailed.manager.reconcileStore();
+      assert.equal(wslFailed.manager.preferenceSyncPriority("resume-session"), "medium");
+      assert.equal(wslFailed.manager.preferenceSyncPriority("s_wsl_live_save"), "normal");
+      assert.equal(wslFailed.manager.preferenceSyncPriority("s_wsl_stopped_backlog"), "normal");
+
+      // Older stopped-session preference write enters the store first.
+      wslFailed.store.patchMeta("s_wsl_stopped_backlog", { agentQuestions: "text" });
+      const queue = new SessionPreferenceSyncQueue(
+        (sessionId, update, priority) => wslFailed.manager.applySyncedPreferences(sessionId, update, { priority }),
+        { getSessionPriority: (sessionId) => wslFailed.manager.preferenceSyncPriority(sessionId) },
+      );
+      // Enqueue the WSL discovery replay FIRST, then simulate a live Settings save overwriting a
+      // queued replay preference for a different session.
+      queue.enqueue("resume-session", { agentQuestions: "none" });
+      queue.enqueue("s_wsl_live_save", { agentQuestions: "text" });
+      queue.enqueue("s_wsl_live_save", { agentQuestions: "none" });
+      queue.stop();
+      queue.flushAll(1_000);
+
+      // Budget shutdown for exactly `writeBudget` synchronous preference writes.
+      const flushedIds: string[] = [];
+      const origFlush = wslFailed.store.flush.bind(wslFailed.store);
+      wslFailed.store.flush = (id: string) => {
+        flushedIds.push(id);
+        origFlush(id);
+      };
+      const origNow = performance.now.bind(performance);
+      const origDesc = Object.getOwnPropertyDescriptor(performance, "now");
+      Object.defineProperty(performance, "now", {
+        configurable: true,
+        value: () => (flushedIds.length < writeBudget ? 0 : 10_000),
+      });
+      try {
+        wslFailed.manager.shutdownAll();
+      } finally {
+        if (origDesc) Object.defineProperty(performance, "now", origDesc);
+        else Object.defineProperty(performance, "now", { configurable: true, value: origNow });
+      }
+
+      const reopened = new SessionStore(wslFailed.root);
+      if (writeBudget === 1) {
+        assert.deepEqual(flushedIds, ["s_wsl_live_save"]);
+        assert.equal(
+          reopened.readMeta("s_wsl_live_save")?.agentQuestions,
+          "none",
+          "live preference save persisted ahead of earlier WSL discovery replay under 1-write budget",
+        );
+        assert.equal(reopened.readMeta("resume-session")?.agentQuestions, "structured");
+        assert.equal(reopened.readMeta("s_wsl_stopped_backlog")?.agentQuestions, "structured");
+      } else {
+        assert.deepEqual(flushedIds, ["s_wsl_live_save", "resume-session"]);
+        assert.equal(reopened.readMeta("s_wsl_live_save")?.agentQuestions, "none");
+        assert.equal(
+          reopened.readMeta("resume-session")?.agentQuestions,
+          "none",
+          "WSL discovery update persisted second, ahead of older stopped replay under 2-write budget",
+        );
+        assert.equal(reopened.readMeta("s_wsl_stopped_backlog")?.agentQuestions, "structured");
+      }
     } finally {
-      if (origDesc) Object.defineProperty(performance, "now", origDesc);
-      else Object.defineProperty(performance, "now", { configurable: true, value: origNow });
+      releaseBgWrites();
       releaseDiscovery();
+      await shortDelay();
+      wslFailed.cleanup();
     }
-    const reopened = new SessionStore(wslFailed.root);
-    assert.equal(
-      reopened.readMeta("resume-session")?.agentQuestions,
-      "none",
-      "failed WSL Claude session awaiting discovery persisted ahead of older stopped backlog",
-    );
-    assert.equal(reopened.readMeta("s_wsl_stopped_backlog")?.agentQuestions, "structured");
-  } finally {
-    wslFailed.cleanup();
   }
 });
 

@@ -2662,9 +2662,9 @@ function scheduleReconnect(): void {
 // shuts the runner down — defeating the whole point of isolating a bad frame. Log and drop instead.
 const campaignLaunchInspections = new CampaignLaunchInspections();
 const preferenceSyncQueue = new SessionPreferenceSyncQueue(
-  (sessionId, update, prioritized) => sessions.applySyncedPreferences(sessionId, update, { priority: prioritized }),
+  (sessionId, update, priority) => sessions.applySyncedPreferences(sessionId, update, { priority }),
   {
-    isPrioritySession: (sessionId) => sessions.isPreferenceSyncPriority(sessionId),
+    getSessionPriority: (sessionId) => sessions.preferenceSyncPriority(sessionId),
     onError: (sessionId, error) => log(`preference sync failed for ${sessionId}: ${errText(error)}`),
   },
 );
