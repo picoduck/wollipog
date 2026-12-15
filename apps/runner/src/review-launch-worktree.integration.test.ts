@@ -137,7 +137,10 @@ for (const method of ["switch_back", "own_worktree"] as const) {
       pullRequest: async () => ({ state: "open", baseRepository: "acme/widget", headRepository: "acme/widget",
         headRef: branch, headSha: head, baseSha: base }),
     });
-    await assert.rejects(bind(), /same-repository pull request/);
+    await assert.rejects(bind(), {
+      message: `none of this session's managed worktrees matches the pull request's head branch "${branch}". ` +
+        "Use create_worktree or attach_worktree for that branch",
+    });
     // Even a late failure, after Git switched the checkout, leaves both tips and the hold intact.
     const activation = t.mock.method(manager as unknown as { activateWorktree(): Promise<never> },
       "activateWorktree", async () => { throw new Error("activation failed"); });
