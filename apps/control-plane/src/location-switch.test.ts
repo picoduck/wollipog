@@ -517,9 +517,19 @@ test("repository-mismatch refusals carry each role's recovery, and other refusal
     /^worktree path is not registered.*\(\/src\/app\)\. If the task belongs to another repository, call request_location_switch .*trigger "worktree_attach"/u);
   assert.equal(withRepositoryMismatchGuidance("orchestrator", "worktree_attach", attach), `${attach}. ${LOCATION_SWITCH_GUIDANCE.orchestrator}`);
   assert.equal(withRepositoryMismatchGuidance("report_to_parent", "worktree_attach", attach), `${attach}. ${LOCATION_SWITCH_GUIDANCE.report_to_parent}`);
-  const review = "the review must cover the session's own native managed worktree";
+  const review = "the pull request's repository differs from the session's repository";
   assert.match(withRepositoryMismatchGuidance("offer", "review", review), /trigger "review"/u);
-  assert.equal(withRepositoryMismatchGuidance("offer", "review", "the requested head is not the pull request's pushed head"),
-    "the requested head is not the pull request's pushed head");
+  assert.equal(withRepositoryMismatchGuidance("report_to_parent", "review", review), `${review}. ${LOCATION_SWITCH_GUIDANCE.report_to_parent}`);
+  for (const refusal of [
+    "the review must cover the session's own native managed worktree",
+    "the pull request is not this session's open, same-repository pull request",
+    "the pull request is not open",
+    "the pull request's head branch belongs to a different repository",
+    "the requested head is not the pull request's pushed head",
+    "more than one of this session's managed worktrees matches the pull request's head branch",
+    `none of this session's managed worktrees matches the pull request's head branch "feature/topic". Use create_worktree or attach_worktree for that branch`,
+  ]) {
+    assert.equal(withRepositoryMismatchGuidance("offer", "review", refusal), refusal);
+  }
   assert.equal(withRepositoryMismatchGuidance("offer", "worktree_attach", review), review, "each trigger matches only its own refusals");
 });

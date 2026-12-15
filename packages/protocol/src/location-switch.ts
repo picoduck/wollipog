@@ -34,23 +34,21 @@ export const LOCATION_SWITCH_GUIDANCE = {
     "that started you (your Orchestrator) so it can reassign the work; do not switch Locations.",
 } as const satisfies Record<LocationSwitchRole, string>;
 
-/** Refusals a repository-bound operation gives when the session is in the wrong repository. */
-const REPOSITORY_MISMATCH_REFUSALS: Record<Exclude<LocationSwitchTrigger, "early">, readonly RegExp[]> = {
-  worktree_attach: [
-    /worktree path is not registered by the repository it was matched against/u,
-    /registered worktree belongs to a different repository than the session/u,
-    /worktree path matched none of the runner's configured Project Locations/u,
-  ],
-  review: [
-    /the pull request is not this session's open, same-repository pull request/u,
-    /the review must cover the session's own native managed worktree/u,
-  ],
-};
+export const REVIEW_REPOSITORY_MISMATCH = "the pull request's repository differs from the session's repository";
+
+const WORKTREE_ATTACH_REPOSITORY_MISMATCHES = [
+  /worktree path is not registered by the repository it was matched against/u,
+  /registered worktree belongs to a different repository than the session/u,
+  /worktree path matched none of the runner's configured Project Locations/u,
+];
 
 /** `error` with the role's recovery appended when it is a repository mismatch refusal, else
  * unchanged. Recovery is offered where the mismatch is discovered, not only before implementation. */
 export function withRepositoryMismatchGuidance(role: LocationSwitchRole, trigger: Exclude<LocationSwitchTrigger, "early">, error: string): string {
-  if (!REPOSITORY_MISMATCH_REFUSALS[trigger].some((pattern) => pattern.test(error))) return error;
+  const mismatch = trigger === "review"
+    ? error === REVIEW_REPOSITORY_MISMATCH
+    : WORKTREE_ATTACH_REPOSITORY_MISMATCHES.some((pattern) => pattern.test(error));
+  if (!mismatch) return error;
   const guidance = role === "offer"
     ? `If the task belongs to another repository, call request_location_switch (or \`wollipog location-switch request\`) ` +
       `with that repository and trigger "${trigger}", so your person can approve continuing in one of its Project Locations ` +

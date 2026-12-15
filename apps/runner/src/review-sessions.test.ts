@@ -30,6 +30,8 @@ const AGENTS = [
 const GIT = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
 /** A GitLab project in a nested namespace on a self-managed host. */
 const GITLAB = "gitlab.example.com/acme/team/widget";
+const UNMANAGED_HEAD_REFUSAL = `none of this session's managed worktrees matches the pull request's head branch "other-branch". ` +
+  "Use create_worktree or attach_worktree for that branch";
 
 function git(cwd: string, ...args: string[]): string {
   return execFileSync(GIT, ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", ...args], {
@@ -591,7 +593,7 @@ test("prepare refuses attached and ambiguous branch matches even when unselected
     else f.requester.worktrees![0]!.source = "attached";
     f.requester.worktreePath = "/other/selected";
     assert.equal(await refusal(f.launcher.prepare("s_review", f.policy(), CODEX, "b")), duplicate
-      ? "the pull request is not this session's open, same-repository pull request"
+      ? "more than one of this session's managed worktrees matches the pull request's head branch"
       : "the review must cover the session's own native managed worktree");
   }
 });
@@ -599,7 +601,7 @@ test("prepare refuses attached and ambiguous branch matches even when unselected
 test("prepare refuses every request outside the requester's own pull request at its pushed head", async (t) => {
   const f = fixture(t);
   assert.equal(await refusal(f.launcher.prepare("s_review", f.policy({ pullRequest: { repository: "acme/other", number: 7 } }), CODEX, "b")),
-    "the pull request is not this session's open, same-repository pull request");
+    "the pull request's repository differs from the session's repository");
   assert.equal(await refusal(f.launcher.prepare("s_review", f.policy({ headSha: f.base }), CODEX, "b")),
     "the requested head is not the pull request's pushed head");
   assert.equal(await refusal(f.launcher.prepare("s_review", f.policy({ headSha: "not-a-sha" }), CODEX, "b")),
@@ -614,9 +616,9 @@ test("prepare refuses every request outside the requester's own pull request at 
     "the review must cover the session's own native managed worktree");
 
   for (const [pr, reason] of [
-    [{ headRepository: "fork/widget" }, "the pull request is not this session's open, same-repository pull request"],
-    [{ headRef: "other-branch" }, "the pull request is not this session's open, same-repository pull request"],
-    [{ state: "closed" }, "the pull request is not this session's open, same-repository pull request"],
+    [{ headRepository: "fork/widget" }, "the pull request's head branch belongs to a different repository"],
+    [{ headRef: "other-branch" }, UNMANAGED_HEAD_REFUSAL],
+    [{ state: "closed" }, "the pull request is not open"],
   ] as const) {
     const g = fixture(t, { pr });
     assert.equal(await refusal(g.launcher.prepare("s_review", g.policy(), CODEX, "b")), reason);
@@ -669,15 +671,15 @@ test("prepare refuses a GitLab merge request outside the session's own project, 
   // Another project on the same host, or the same path on another host, is not the origin's.
   for (const repository of ["gitlab.example.com/acme/team/other", "gitlab.other.example/acme/team/widget"]) {
     assert.equal(await refusal(f.launcher.prepare("s_review", policy({ pullRequest: { repository, number: 12 } }), CODEX, "b")),
-      "the pull request is not this session's open, same-repository pull request");
+      "the pull request's repository differs from the session's repository");
   }
   // A bare namespace names no host, and is never guessed to be gitlab.com.
   assert.equal(await refusal(f.launcher.prepare("s_review", policy({ pullRequest: { repository: "acme/team/widget", number: 12 } }), CODEX, "b")),
     "the pull request is not this session's open, same-repository pull request");
   for (const [pr, reason] of [
-    [{ state: "locked" }, "the pull request is not this session's open, same-repository pull request"],
+    [{ state: "locked" }, "the pull request is not open"],
     [{ headRepository: "" }, "the pull request is not this session's open, same-repository pull request"],
-    [{ headRef: "other-branch" }, "the pull request is not this session's open, same-repository pull request"],
+    [{ headRef: "other-branch" }, UNMANAGED_HEAD_REFUSAL],
     [{ baseSha: "" }, "the review snapshot could not be prepared"],
   ] as const) {
     const g = fixture(t, { gitlab: true, pr });
