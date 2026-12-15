@@ -27,7 +27,7 @@ import type {
   UiToControlPlane,
 } from "@wollipog/protocol";
 import { pendingRequests, UI_SUBSCRIPTION_RATE_WINDOW_MS } from "@wollipog/protocol";
-import { reconcileQuestionDrafts } from "./question-drafts.js";
+import { reconcileQuestionDrafts, warmQuestionDraftCache } from "./question-drafts.js";
 import { CONTROL_PLANE_WS } from "./config.js";
 import { expireFollowTailAnchor } from "./useFollowTail.js";
 import { DEVICE_TOKEN_CHANGED_EVENT, deviceToken } from "./device-token.js";
@@ -1945,6 +1945,9 @@ export class Store {
           );
         }
       } else {
+        if (msg.type === "snapshot" || (msg.type === "session_snapshot_page" && next !== this.state)) {
+          warmQuestionDraftCache(this.instanceScope);
+        }
         const sessions = msg.type === "snapshot" ? msg.sessions
           : msg.type === "session_snapshot_page" && next !== this.state ? msg.sessions : [];
         for (const session of sessions) {

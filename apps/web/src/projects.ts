@@ -14,7 +14,7 @@ export interface LegacyWorkspaceGroup {
   sessions: SessionView[];
 }
 
-const CHATS_KEY = " chats"; // sentinel so a real workspaceId can never collide
+export const LEGACY_CHATS_SPLIT_KEY = " chats"; // sentinel so a real workspaceId can never collide
 
 /** Unambiguous (runner, workspace) group key — JSON keeps ids with spaces/delimiters distinct. */
 export function workspaceLocationKey(runnerId: string, workspaceId: string): string {
@@ -36,7 +36,7 @@ export function groupLegacySessionsByWorkspace(
     // merging unrelated workspace groups from different machines. Repo-less sessions share Chats.
     // JSON-encoded pair: a plain delimiter would collide when ids themselves contain it
     // (("box a","repo") vs ("box","a repo")), merging unrelated projects.
-    const key = s.workspaceId == null ? CHATS_KEY : workspaceLocationKey(s.runnerId, s.workspaceId);
+    const key = s.workspaceId == null ? LEGACY_CHATS_SPLIT_KEY : workspaceLocationKey(s.runnerId, s.workspaceId);
     let g = groups.get(key);
     if (!g) {
       g = {

@@ -98,6 +98,7 @@ import { SessionsListNotices } from "./SessionsListNotices.js";
 import { SessionGroupTabs } from "./SessionGroupTabs.js";
 import { SessionsAppBar } from "./SessionsAppBar.js";
 import { sessionGroupFullName, sessionGroupLabels, sessionGroupRunnerId } from "../session-groups.js";
+import { LEGACY_CHATS_SPLIT_KEY, workspaceLocationKey } from "../projects.js";
 import { runnerDisplay } from "../runners.js";
 import { normalizeSessionsQuery, searchInboxSplits, sessionMatchesQuery } from "../sessions-search.js";
 import { SessionsNoMatches, SessionsSearchField } from "./SessionsSearch.js";
@@ -181,8 +182,9 @@ function deriveExpandedListContext(
     collapsedThreads: ReadonlySet<string>;
     reminderMode: ReminderInboxMode;
     normalizedQuery: string;
+    heldOrder?: readonly string[] | null;
   },
-): { activeSplit: InboxSplit | null; displayedIds: string[] } {
+): { activeSplit: InboxSplit | null; liveIds: string[]; displayedIds: string[] } {
   const base = buildInboxSplits(
     state.sessions.values(),
     options.pinnedProjects,
@@ -199,9 +201,13 @@ function deriveExpandedListContext(
       inboxProjectName(session, state.projectsSupported ? state.projects : undefined),
     ))
     .map((session) => ({ session }));
-  const threaded = threadInboxRows(matching, options.collapsedThreads, [...state.sessions.values()]);
+  const ordered = options.heldOrder
+    ? reconcileInboxItems(options.heldOrder, matching, (entry) => entry.session.id)
+    : matching;
+  const threaded = threadInboxRows(ordered, options.collapsedThreads, [...state.sessions.values()]);
   return {
     activeSplit: split,
+    liveIds: matching.map((entry) => entry.session.id),
     displayedIds: threaded.map((entry) => entry.session.id),
   };
 }
@@ -345,8 +351,16 @@ export function InboxView({
     expanded && expandedSessionId && state.sessionRemindersSupported
       ? state.reminders.get(expandedSessionId)
       : undefined);
-  const expandedSessionPresent = useStoreSelector((state) =>
-    expanded && expandedSessionId !== null && state.sessions.has(expandedSessionId));
+  // Track only fields that can change whether the expanded session belongs to the active split
+  // (e.g., a snoozed session returning when its reminder fires, archival, or project/split change),
+  // ignoring streaming updates and unrelated session churn.
+  const expandedSessionMembershipKey = useStoreSelector((state) => {
+    if (!expanded || !expandedSessionId) return "";
+    const target = state.sessions.get(expandedSessionId);
+    if (!target) return "missing";
+    const reminder = state.reminders.get(expandedSessionId);
+    return `${target.archived ? 1 : 0}:${target.projectId ?? ""}:${target.runnerId}:${target.workspaceId ?? ""}:${target.parentSessionId ?? ""}:${reminder?.state ?? ""}:${state.inbox.splitKey ?? ""}`;
+  });
   const accessScopeManagementSupported = useStoreSelector((state) => state.accessScopeManagementSupported);
   const projectCreationRetrySupported = useStoreSelector(projectCreationRetryAvailable);
   const stopBeforeArchiveSupported = useStoreSelector((state) => state.stopBeforeArchiveSupported);
@@ -415,6 +429,8 @@ export function InboxView({
       .filter((login) => !login.sessionId && login.status !== "succeeded" && login.status !== "cancelled")
       .map((login) => ({ runnerId: runner.runnerId, login })))), [expanded, runners]);
   const [heldOrder, setHeldOrder] = useState<string[] | null>(null);
+  const heldOrderRef = useRef<string[] | null>(null);
+  heldOrderRef.current = heldOrder;
   const [busySessionIds, setBusySessionIds] = useState<Set<string>>(() => new Set());
   const busySessionIdsRef = useRef(new Set<string>());
   const viewRef = useRef<HTMLDivElement>(null);
@@ -476,6 +492,7 @@ export function InboxView({
   const clearHeldOrder = useCallback(() => {
     if (settleTimerRef.current !== null) window.clearTimeout(settleTimerRef.current);
     settleTimerRef.current = null;
+    heldOrderRef.current = null;
     setHeldOrder(null);
   }, []);
 
@@ -628,15 +645,17 @@ export function InboxView({
   const activeSplit = expanded ? null : inboxSplitByKey(splits, inbox.splitKey);
   const snoozedActiveSplit = expanded ? null : inboxSplitByKey(reminderSplits.snoozed, inbox.splitKey);
   const snoozedCount = snoozedActiveSplit?.count ?? 0;
-  const lastActiveNewSessionPresetRef = useRef<NewSessionPreset | undefined>(undefined);
   const expandedNewSessionPreset = useStoreSelector((state): NewSessionPreset | undefined => {
     if (!expanded) return undefined;
     const splitKey = state.inbox.splitKey;
-    if (splitKey === INBOX_NO_PROJECT_SPLIT_KEY) return { projectId: null };
-    if (state.projectsSupported && splitKey) {
+    if (splitKey === null) return undefined;
+    if (state.projectsSupported) {
+      if (splitKey === INBOX_NO_PROJECT_SPLIT_KEY) return { projectId: null };
       for (const project of state.projects.values()) {
         if (project.hidden) continue;
-        if (durableInboxProjectKey(project.id) !== splitKey) continue;
+        const matches = durableInboxProjectKey(project.id) === splitKey ||
+          project.locations.some((location) => workspaceLocationKey(location.runnerId, location.workspaceId) === splitKey);
+        if (!matches) continue;
         const available = project.locations.filter((location) => location.availability === "available");
         const primary = available.find((location) => location.isDefault) ?? (available.length === 1 ? available[0]! : null);
         return {
@@ -648,15 +667,29 @@ export function InboxView({
           } : {}),
         };
       }
+      return undefined;
     }
-    return lastActiveNewSessionPresetRef.current;
+    // Legacy control plane without durable Projects: resolve the remembered workspace or Chats
+    // group directly without rebuilding or sorting every split on background upserts.
+    for (const session of state.sessions.values()) {
+      if (session.archived) continue;
+      if (session.workspaceId == null) {
+        if (splitKey === LEGACY_CHATS_SPLIT_KEY) return { projectId: null };
+        continue;
+      }
+      if (workspaceLocationKey(session.runnerId, session.workspaceId) === splitKey) {
+        return {
+          runnerId: session.runnerId,
+          workspaceId: session.workspaceId,
+          projectName: session.workspaceName ?? session.workspaceId,
+        };
+      }
+    }
+    return undefined;
   }, sameNewSessionPreset);
-  const activeNewSessionPreset = useMemo<NewSessionPreset | undefined>(() => {
-    if (expanded) return expandedNewSessionPreset;
-    const preset = newSessionPresetForInboxSplit(activeSplit);
-    lastActiveNewSessionPresetRef.current = preset;
-    return preset;
-  }, [activeSplit, expanded, expandedNewSessionPreset]);
+  const activeNewSessionPreset = useMemo<NewSessionPreset | undefined>(() => (
+    expanded ? expandedNewSessionPreset : newSessionPresetForInboxSplit(activeSplit)
+  ), [activeSplit, expanded, expandedNewSessionPreset]);
   useEffect(() => {
     onShortcutNewSessionPresetChange?.(activeNewSessionPreset);
     return () => onShortcutNewSessionPresetChange?.(undefined);
@@ -677,7 +710,7 @@ export function InboxView({
     : repairInboxSelectionAfterSnapshot(snapshotLoaded, activeSplit, inbox.selectedSessionId);
 
   useEffect(() => {
-    if (!expanded || !snapshotLoaded || !expandedSessionId || !expandedSessionPresent) return;
+    if (!expanded || !snapshotLoaded || !expandedSessionId || expandedSessionMembershipKey === "" || expandedSessionMembershipKey === "missing") return;
     const state = storeState.read();
     if (!state.sessions.has(expandedSessionId)) return;
     const { activeSplit: currentSplit } = deriveExpandedListContext(state, {
@@ -693,7 +726,7 @@ export function InboxView({
     if (activeContainsExpanded && state.inbox.selectedSessionId !== expandedSessionId) {
       selectSession(expandedSessionId, currentSplit?.key ?? null);
     }
-  }, [collapsedThreads, expanded, expandedSessionId, expandedSessionPresent, normalizedQuery, pinnedProjects, pinnedSessions, reminderMode, selectSession, snapshotLoaded, storeState]);
+  }, [collapsedThreads, expanded, expandedSessionId, expandedSessionMembershipKey, normalizedQuery, pinnedProjects, pinnedSessions, reminderMode, selectSession, snapshotLoaded, storeState]);
 
   useEffect(() => {
     if (!snapshotLoaded || expanded) return;
@@ -733,7 +766,8 @@ export function InboxView({
     .map((session) => ({
       session,
       projectName: inboxProjectName(session, projectsSupported ? projects : undefined),
-      unread: isUnread(seenRef.current, session.id, session.lastEventAt),
+      // InboxList computes live unread state directly from `seen` and the row's latest timestamp.
+      unread: false,
       reminder: reminders.get(session.id),
     }))), [activeSplit?.sessions, expanded, normalizedQuery, projects, projectsSupported, reminders]);
   // A query that matches nothing replaces both panes with No Matches (#2200, §6.1), after the
@@ -765,22 +799,27 @@ export function InboxView({
     structuralOrderKeyRef.current = structuralOrderKey;
     if (settleTimerRef.current !== null) window.clearTimeout(settleTimerRef.current);
     settleTimerRef.current = null;
-    setHeldOrder(activePointerIdsRef.current.size > 0 || activeTouchRef.current || sessionMenuOpenRef.current
+    const nextHeld = activePointerIdsRef.current.size > 0 || activeTouchRef.current || sessionMenuOpenRef.current
       ? liveIdsRef.current
-      : null);
+      : null;
+    heldOrderRef.current = nextHeld;
+    setHeldOrder(nextHeld);
   }, [structuralOrderKey]);
 
   useLayoutEffect(() => {
+    if (expanded) return;
     setHeldOrder((current) => {
       // During an interaction, keep current targets while updating their content and appending
       // new arrivals. Otherwise use canonical follow-up order immediately (#3301).
       if (!current) return current;
       const extended = extendInboxHeldOrder(current, liveIds, selectedSessionIdRef.current);
-      return extended.length === current.length && extended.every((id, index) => id === current[index])
+      const next = extended.length === current.length && extended.every((id, index) => id === current[index])
         ? current
         : extended;
+      heldOrderRef.current = next;
+      return next;
     });
-  }, [liveIds]);
+  }, [expanded, liveIds]);
 
   // Until the layout effect above renders its replacement, the held order belongs to the previous
   // structural key. Projecting a new search's rows through it led the first commit with the old
@@ -1042,6 +1081,7 @@ export function InboxView({
     settleTimerRef.current = window.setTimeout(() => {
       settleTimerRef.current = null;
       if (activePointerIdsRef.current.size > 0 || activeTouchRef.current || sessionMenuOpenRef.current) return;
+      heldOrderRef.current = null;
       setHeldOrder(null);
     }, INBOX_REORDER_SETTLE_MS);
   }, []);
@@ -1049,6 +1089,8 @@ export function InboxView({
   const holdDisplayedOrder = useCallback(() => {
     if (settleTimerRef.current !== null) window.clearTimeout(settleTimerRef.current);
     settleTimerRef.current = null;
+    const next = heldOrderRef.current ?? displayedIdsRef.current;
+    heldOrderRef.current = next;
     setHeldOrder((current) => current ?? displayedIdsRef.current);
   }, []);
 
@@ -1425,6 +1467,7 @@ export function InboxView({
           collapsedThreads,
           reminderMode,
           normalizedQuery,
+          heldOrder: heldOrderRef.current,
         })
       : null;
     const currentDisplayedIds = expandedContext ? expandedContext.displayedIds : displayedIds;
@@ -1601,23 +1644,40 @@ export function InboxView({
 
   const hopExpanded = useCallback((direction: "next" | "previous") => {
     if (!expandedSessionId) return;
-    const { activeSplit: currentSplit, displayedIds: currentDisplayedIds } = expanded
-      ? deriveExpandedListContext(storeState.read(), {
-          pinnedProjects,
-          pinnedSessions,
-          collapsedThreads,
-          reminderMode,
-          normalizedQuery,
-        })
-      : { activeSplit, displayedIds };
-    // A linked or filtered-out session has no neighbour in the remembered list.
-    if (!currentDisplayedIds.includes(expandedSessionId)) return;
+    if (expanded) {
+      const {
+        activeSplit: currentSplit,
+        liveIds: currentLiveIds,
+        displayedIds: currentDisplayedIds,
+      } = deriveExpandedListContext(storeState.read(), {
+        pinnedProjects,
+        pinnedSessions,
+        collapsedThreads,
+        reminderMode,
+        normalizedQuery,
+        heldOrder: heldOrderRef.current,
+      });
+      // A linked or filtered-out session has no neighbour in the remembered list.
+      if (!currentDisplayedIds.includes(expandedSessionId)) return;
+      const nextHeld = heldOrderRef.current
+        ? extendInboxHeldOrder(heldOrderRef.current, currentLiveIds, expandedSessionId)
+        : currentDisplayedIds;
+      heldOrderRef.current = nextHeld;
+      setHeldOrder(nextHeld);
+      scheduleOrderRelease();
+      const next = inboxSelectionAfterMove(currentDisplayedIds, expandedSessionId, direction);
+      if (!next || next === expandedSessionId) return;
+      selectSession(next, currentSplit?.key ?? null);
+      onExpand?.(next, false);
+      return;
+    }
+    if (!displayedIds.includes(expandedSessionId)) return;
     holdOrderAfterNavigation();
-    const next = inboxSelectionAfterMove(currentDisplayedIds, expandedSessionId, direction);
+    const next = inboxSelectionAfterMove(displayedIds, expandedSessionId, direction);
     if (!next || next === expandedSessionId) return;
-    selectSession(next, currentSplit?.key ?? null);
+    selectSession(next, activeSplit?.key ?? null);
     onExpand?.(next, false);
-  }, [activeSplit, collapsedThreads, displayedIds, expanded, expandedSessionId, holdOrderAfterNavigation, normalizedQuery, onExpand, pinnedProjects, pinnedSessions, reminderMode, selectSession, storeState]);
+  }, [activeSplit, collapsedThreads, displayedIds, expanded, expandedSessionId, holdOrderAfterNavigation, normalizedQuery, onExpand, pinnedProjects, pinnedSessions, reminderMode, scheduleOrderRelease, selectSession, storeState]);
 
   const keyActions = useMemo<InboxKeyActions>(() => ({
     next: () => moveSelection("next"),
@@ -1787,7 +1847,7 @@ export function InboxView({
   // inside the notice's own scroller without moving the list or taking focus elsewhere.
   useLayoutEffect(() => {
     const notices = listNoticesRef.current;
-    if (!isMobile || !notices || typeof ResizeObserver === "undefined") return;
+    if (expanded || !isMobile || !notices || typeof ResizeObserver === "undefined") return;
     const revealFocusedControl = () => {
       const focused = notices.ownerDocument.activeElement;
       if (!(focused instanceof HTMLElement) || !notices.contains(focused)) return;
@@ -1806,7 +1866,7 @@ export function InboxView({
       observer.disconnect();
       notices.removeEventListener("focusin", revealFocusedControl);
     };
-  }, [isMobile]);
+  }, [expanded, isMobile]);
   // A list notice that held focus and went (Dismiss All took the last skill) leaves focus in the list.
   const focusListZone = useCallback(() => {
     const target = listRef.current ?? stateRef.current ?? document.getElementById("page-title");

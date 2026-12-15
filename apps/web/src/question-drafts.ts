@@ -136,6 +136,11 @@ function cachedRecords(scope: string): ScopeCache {
   return persistedCache.get(scope) ?? cacheScope(scope, store, []);
 }
 
+/** Prime the in-memory draft index once per scope (e.g. on empty snapshots) so later upserts never touch sessionStorage. */
+export function warmQuestionDraftCache(scope = "local"): void {
+  cachedRecords(scope);
+}
+
 function save(scope: string, entries: RecordEntry[]): void {
   const store = storage();
   try {

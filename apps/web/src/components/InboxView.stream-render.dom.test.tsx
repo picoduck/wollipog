@@ -4,24 +4,29 @@ import test from "node:test";
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { Window } from "happy-dom";
-import type { ControlPlaneToUi, SessionView, UiSnapshotMessage } from "@wollipog/protocol";
-import type { ViewNavigation } from "../navigation.js";
+import type { ControlPlaneToUi, ProjectView, SessionReminderView, SessionView, UiSnapshotMessage } from "@wollipog/protocol";
+import { INBOX_SELECTION_STORAGE_KEY } from "../inbox.js";
+import { saveInstanceStorageValue } from "../instance-storage.js";
+import { encodeResourceId, type ViewNavigation } from "../navigation.js";
+import { workspaceLocationKey } from "../projects.js";
 import { StoreProvider } from "../store.js";
 import { UI_SOCKET_OPEN, type UiConnectionRuntime, type UiSocket } from "../ui-transport.js";
 import { installDomTestCleanup } from "../dom-test-cleanup.js";
-import { saveSeen } from "../sessions-seen.js";
+import { saveSeen, SEEN_CAP, type SeenMap } from "../sessions-seen.js";
 import { FeedbackProvider } from "./FeedbackProvider.js";
 import { InboxView } from "./InboxView.js";
+import type { NewSessionPreset } from "./NewSessionDialog.js";
 import type { RightPanelState } from "./RightPanel.js";
 import { INBOX_ROW_PROBE, INBOX_VIEW_PROBE, observeRenderProbe } from "./render-probe.js";
 import { assertNoDomNode } from "../dom-test-assertions.js";
 
 const domWindow = new Window({ url: "http://localhost/" });
 const { cleanup } = installDomTestCleanup(domWindow);
+let mobileViewport = false;
 Object.defineProperty(domWindow, "matchMedia", {
   configurable: true,
   value: (media: string) => ({
-    matches: false,
+    get matches() { return mobileViewport && media.includes("max-width"); },
     media,
     onchange: null,
     addEventListener() {},
@@ -33,15 +38,38 @@ Object.defineProperty(domWindow, "matchMedia", {
 });
 const VIEWPORT_HEIGHT = 2_000;
 const ROW_HEIGHT = 56;
+let customRects = new WeakMap<Element, DOMRect>();
 Object.defineProperty(domWindow.Element.prototype, "getBoundingClientRect", {
   configurable: true,
   value(this: Element) {
+    const custom = customRects.get(this);
+    if (custom) return custom;
     const height = this.classList?.contains("inbox-list") ? VIEWPORT_HEIGHT : ROW_HEIGHT;
     return { x: 0, y: 0, top: 0, left: 0, right: 800, bottom: height, width: 800, height, toJSON: () => ({}) };
   },
 });
 for (const [name, value] of [["clientHeight", VIEWPORT_HEIGHT], ["offsetHeight", ROW_HEIGHT]] as const) {
   Object.defineProperty(domWindow.HTMLElement.prototype, name, { configurable: true, get: () => value });
+}
+const activeResizeObservers = new Set<{ targets: Set<Element>; trigger: () => void }>();
+class TrackingResizeObserver {
+  private readonly callback: ResizeObserverCallback;
+  readonly targets = new Set<Element>();
+  private readonly record: { targets: Set<Element>; trigger: () => void };
+  constructor(callback: ResizeObserverCallback) {
+    this.callback = callback;
+    this.record = {
+      targets: this.targets,
+      trigger: () => this.callback([], this as unknown as ResizeObserver),
+    };
+    activeResizeObservers.add(this.record);
+  }
+  observe(target: Element) { this.targets.add(target); }
+  unobserve(target: Element) { this.targets.delete(target); }
+  disconnect() {
+    this.targets.clear();
+    activeResizeObservers.delete(this.record);
+  }
 }
 for (const [name, value] of Object.entries({
   window: domWindow,
@@ -57,11 +85,12 @@ for (const [name, value] of Object.entries({
   PointerEvent: domWindow.PointerEvent,
   KeyboardEvent: domWindow.KeyboardEvent,
   MutationObserver: domWindow.MutationObserver,
+  getComputedStyle: domWindow.getComputedStyle.bind(domWindow),
   requestAnimationFrame: domWindow.requestAnimationFrame.bind(domWindow),
   cancelAnimationFrame: domWindow.cancelAnimationFrame.bind(domWindow),
   React,
   IS_REACT_ACT_ENVIRONMENT: true,
-  ResizeObserver: class { observe() {} unobserve() {} disconnect() {} },
+  ResizeObserver: TrackingResizeObserver,
 })) Object.defineProperty(globalThis, name, { configurable: true, writable: true, value });
 Object.defineProperty(domWindow.document, "visibilityState", { configurable: true, value: "visible" });
 Object.defineProperty(domWindow.document, "hasFocus", { configurable: true, value: () => true });
@@ -138,7 +167,10 @@ function makeSession(id: string, at: number, overrides: Partial<SessionView> = {
   };
 }
 
-function makeSnapshot(sessions: SessionView[]): UiSnapshotMessage {
+function makeSnapshot(
+  sessions: SessionView[],
+  overrides: Partial<UiSnapshotMessage> = {},
+): UiSnapshotMessage {
   return {
     type: "snapshot",
     capabilities: {
@@ -146,20 +178,34 @@ function makeSnapshot(sessions: SessionView[]): UiSnapshotMessage {
       boundedDelivery: false,
       paginatedSessionHistory: false,
       projects: false,
+      ...(overrides.capabilities ?? {}),
     },
-    runners: [],
-    boxes: [],
+    runners: overrides.runners ?? [],
+    boxes: overrides.boxes ?? [],
+    projects: overrides.projects,
+    reminders: overrides.reminders,
     sessions,
   };
 }
 
-async function mountInbox(instanceId: string, initialSessions: SessionView[]) {
+async function mountInbox(
+  instanceId: string,
+  initialSessions: SessionView[],
+  options: {
+    initialExpandedId?: string | null;
+    snapshotOverrides?: Partial<UiSnapshotMessage>;
+    onShortcutNewSessionPresetChange?: (preset?: NewSessionPreset) => void;
+  } = {},
+) {
   const mountPoint = domWindow.document.createElement("div") as unknown as HTMLDivElement;
   domWindow.document.body.append(mountPoint as never);
   const root = createRoot(mountPoint);
   cleanup(async () => {
+    mobileViewport = false;
+    customRects = new WeakMap();
     await act(async () => { root.unmount(); });
     mountPoint.remove();
+    domWindow.localStorage.clear();
   });
   const socket = new FakeSocket();
   const connection: UiConnectionRuntime = {
@@ -168,7 +214,7 @@ async function mountInbox(instanceId: string, initialSessions: SessionView[]) {
     createSocket: () => socket,
     close() {},
   };
-  let expandedId: string | null = null;
+  let expandedId: string | null = options.initialExpandedId ?? null;
   const render = async (nextExpanded: string | null) => {
     expandedId = nextExpanded;
     await act(async () => {
@@ -181,16 +227,17 @@ async function mountInbox(instanceId: string, initialSessions: SessionView[]) {
               onOpenTerminal={() => undefined}
               onExpand={(id) => { void render(id); }}
               onCollapse={() => { void render(null); }}
+              onShortcutNewSessionPresetChange={options.onShortcutNewSessionPresetChange}
             />
           </FeedbackProvider>
         </StoreProvider>,
       );
     });
   };
-  await render(null);
-  await act(async () => { socket.push(makeSnapshot(initialSessions)); });
+  await render(expandedId);
+  await act(async () => { socket.push(makeSnapshot(initialSessions, options.snapshotOverrides)); });
   await act(async () => { await new Promise((resolve) => setTimeout(resolve, 25)); });
-  return { container: mountPoint, socket, render };
+  return { container: mountPoint, socket, render, currentExpanded: () => expandedId };
 }
 
 test("expanding a session pauses InboxView renders on streaming and structural background upserts while preserving scroll and shortcuts on collapse (#5192)", async () => {
@@ -334,4 +381,208 @@ test("visible InboxView skips full-list re-renders on streaming upserts and upda
   } finally {
     stops.forEach((stop) => stop());
   }
+});
+
+test("expanded J/K holds navigation order across live reorders within the settle window (#5192)", async () => {
+  const sessions = [
+    makeSession("s-a", 3_000),
+    makeSession("s-b", 2_000),
+    makeSession("s-c", 1_000),
+  ];
+  const view = await mountInbox("inbox-expanded-held-order", sessions);
+  await view.render("s-a");
+  // Wait for lazy SessionDetail to mount and register its expanded reading shortcuts.
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 40)); });
+
+  // First Alt+ArrowDown moves A -> B and starts the 500 ms held-order settle window.
+  await act(async () => {
+    domWindow.dispatchEvent(new domWindow.KeyboardEvent("keydown", { key: "ArrowDown", altKey: true, bubbles: true, cancelable: true }) as never);
+  });
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
+  assert.equal(view.currentExpanded(), "s-b", "first Alt+ArrowDown advances from s-a to s-b");
+
+  // Promote s-c ahead of s-a while the settle window is active (live order becomes [s-c, s-a, s-b]).
+  await act(async () => {
+    view.socket.push({
+      type: "session_upsert",
+      session: {
+        ...sessions[2]!,
+        status: "input_required",
+        pendingApproval: { requestId: "req-1", kind: "permission", title: "Approve", options: [] },
+        attention: { version: 1, meaningfulAt: 4_000, result: null, acknowledgedRevision: null, humanActions: [{ requestId: "req-1", rank: 0, requestedAt: 4_000 }] },
+      },
+    });
+  });
+
+  // Second Alt+ArrowDown within the settle window must follow the held [s-a, s-b, s-c] order to s-c.
+  await act(async () => {
+    domWindow.dispatchEvent(new domWindow.KeyboardEvent("keydown", { key: "ArrowDown", altKey: true, bubbles: true, cancelable: true }) as never);
+  });
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
+  assert.equal(view.currentExpanded(), "s-c", "second Alt+ArrowDown follows held order to s-c instead of clamping on reordered s-b");
+});
+
+test("expanded selection updates when a snoozed session returns while open (#5192)", async () => {
+  const sessions = [
+    makeSession("s-active", 3_000),
+    makeSession("s-snoozed", 2_000),
+  ];
+  const pendingReminder: SessionReminderView = {
+    sessionId: "s-snoozed",
+    reminderId: "rem-1",
+    scheduledFor: Date.now() + 60_000,
+    timeZone: "UTC",
+    originalExpression: "in 1 minute",
+    revision: 1,
+    state: "pending",
+    wakePolicy: "until_activity",
+    createdAt: 2_000,
+    updatedAt: 2_000,
+  };
+  const view = await mountInbox("inbox-expanded-snooze-return", sessions, {
+    snapshotOverrides: {
+      capabilities: { sessionReminders: true },
+      reminders: [pendingReminder],
+    },
+  });
+  // Ordinary Inbox initially selects s-active because s-snoozed is hidden by its pending reminder.
+  const gridBefore = view.container.querySelector<HTMLElement>(".inbox-list")!;
+  assert.equal(gridBefore.getAttribute("aria-activedescendant"), `inbox-session-${encodeResourceId("s-active")}`);
+
+  // Open s-snoozed expanded (e.g. via deep link), then fire its reminder so it returns to ordinary Inbox.
+  await view.render("s-snoozed");
+  await act(async () => {
+    view.socket.push({
+      type: "session_reminder_upsert",
+      userId: "user-1",
+      reminder: { ...pendingReminder, revision: 2, state: "fired", firedAt: 4_000, wakeReason: "scheduled" },
+    });
+  });
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+
+  // Collapsing must keep s-snoozed selected rather than reverting to s-active.
+  await view.render(null);
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
+  const gridAfter = view.container.querySelector<HTMLElement>(".inbox-list")!;
+  assert.equal(gridAfter.getAttribute("aria-activedescendant"), `inbox-session-${encodeResourceId("s-snoozed")}`);
+});
+
+test("cold expanded route preserves remembered New Session preset for legacy workspaces and legacy project keys (#5192)", async () => {
+  // 1. Legacy control plane (projectsSupported: false) with remembered workspace split on another machine.
+  const legacyKey = workspaceLocationKey("runner-2", "ws-beta");
+  saveInstanceStorageValue(INBOX_SELECTION_STORAGE_KEY, JSON.stringify({
+    selectedSessionId: "s-beta",
+    splitKey: legacyKey,
+    selectedBySplit: [],
+  }), "inbox-cold-legacy-preset");
+  let latestPreset: NewSessionPreset | undefined;
+  await mountInbox("inbox-cold-legacy-preset", [
+    makeSession("s-alpha", 3_000, { runnerId: "runner-1", workspaceId: "ws-alpha", workspaceName: "Alpha" }),
+    makeSession("s-beta", 2_000, { runnerId: "runner-2", workspaceId: "ws-beta", workspaceName: "Beta" }),
+  ], {
+    initialExpandedId: "s-alpha",
+    snapshotOverrides: { capabilities: { projects: false } },
+    onShortcutNewSessionPresetChange: (preset) => { latestPreset = preset; },
+  });
+  assert.deepEqual(latestPreset, { runnerId: "runner-2", workspaceId: "ws-beta", projectName: "Beta" });
+
+  // 2. Durable Projects control plane with a persisted legacy location key still resolves the project preset.
+  saveInstanceStorageValue(INBOX_SELECTION_STORAGE_KEY, JSON.stringify({
+    selectedSessionId: "s-beta",
+    splitKey: legacyKey,
+    selectedBySplit: [],
+  }), "inbox-cold-durable-legacy-key");
+  const durableProject: ProjectView = {
+    id: "proj-beta",
+    name: "Beta Project",
+    hidden: false,
+    activeSessionCount: 1,
+    unarchivedSessionCount: 1,
+    totalSessionCount: 1,
+    createdAt: 1_000,
+    updatedAt: 2_000,
+    locations: [{
+      id: "loc-beta",
+      projectId: "proj-beta",
+      runnerId: "runner-2",
+      workspaceId: "ws-beta",
+      name: "Beta",
+      path: "/repos/beta",
+      source: "reported",
+      isDefault: true,
+      availability: "available",
+      createdAt: 1_000,
+      updatedAt: 2_000,
+    }],
+  };
+  let durablePreset: NewSessionPreset | undefined;
+  await mountInbox("inbox-cold-durable-legacy-key", [
+    makeSession("s-alpha", 3_000, { projectId: null }),
+    makeSession("s-beta", 2_000, { projectId: "proj-beta", runnerId: "runner-2", workspaceId: "ws-beta" }),
+  ], {
+    initialExpandedId: "s-alpha",
+    snapshotOverrides: { capabilities: { projects: true }, projects: [durableProject] },
+    onShortcutNewSessionPresetChange: (preset) => { durablePreset = preset; },
+  });
+  assert.deepEqual(durablePreset, {
+    projectId: "proj-beta",
+    runnerId: "runner-2",
+    workspaceId: "ws-beta",
+    projectLocationId: "loc-beta",
+  });
+});
+
+test("evicting an older seen marker clears its row unread dot without a structural session upsert (#5192)", async () => {
+  const initialSeen: SeenMap = { "s-evict": 1_000 };
+  for (let i = 1; i < SEEN_CAP; i += 1) initialSeen[`s-pad-${i}`] = 2_000 + i;
+  saveSeen(initialSeen);
+  cleanup(() => { saveSeen({}); });
+
+  const view = await mountInbox("inbox-seen-eviction", [
+    makeSession("s-fresh", 9_000),
+    makeSession("s-evict", 8_000),
+  ]);
+  assert.equal(view.container.querySelectorAll(".inbox-unread-dot").length, 1, "s-evict starts unread");
+
+  // Select s-fresh and toggle unread -> read via keyboard U twice so markSeen writes the 201st entry
+  // and evicts the oldest marker (s-evict) without any session_upsert arriving.
+  const grid = view.container.querySelector<HTMLElement>(".inbox-list")!;
+  assert.equal(grid.getAttribute("aria-activedescendant"), `inbox-session-${encodeResourceId("s-fresh")}`);
+  grid.focus();
+  await act(async () => {
+    domWindow.dispatchEvent(new domWindow.KeyboardEvent("keydown", { key: "u", bubbles: true, cancelable: true }) as never);
+  });
+  await act(async () => {
+    domWindow.dispatchEvent(new domWindow.KeyboardEvent("keydown", { key: "u", bubbles: true, cancelable: true }) as never);
+  });
+  assert.equal(view.container.querySelectorAll(".inbox-unread-dot").length, 0, "evicting s-evict from seen clears its unread dot");
+});
+
+test("mobile notice focus ResizeObserver reattaches after collapsing from expanded mode (#5192)", async () => {
+  mobileViewport = true;
+  const view = await mountInbox("inbox-mobile-notices-remount", [makeSession("s-0", 5_000)]);
+  await view.render("s-0");
+  assertNoDomNode(view.container.querySelector(".inbox-list-notices"), "notices unmount while expanded");
+
+  await view.render(null);
+  const notices = view.container.querySelector<HTMLElement>(".inbox-list-notices")!;
+  assert.ok(notices, "notices remount on collapse");
+  const button = domWindow.document.createElement("button") as unknown as HTMLButtonElement;
+  button.textContent = "Notice Action";
+  button.style.outlineStyle = "none";
+  button.style.outlineWidth = "0px";
+  button.style.outlineOffset = "0px";
+  notices.append(button as never);
+  customRects.set(notices, { x: 0, y: 0, top: 0, left: 0, right: 320, bottom: 100, width: 320, height: 100, toJSON: () => ({}) } as DOMRect);
+  customRects.set(button, { x: 0, y: 120, top: 120, left: 0, right: 200, bottom: 150, width: 200, height: 30, toJSON: () => ({}) } as DOMRect);
+  notices.scrollTop = 0;
+  button.focus();
+  assert.equal(notices.ownerDocument.activeElement, button, "focused notice button owns document focus");
+  assert.equal(notices.scrollTop, 51, "remounted mobile notices focusin reveals focused control");
+
+  notices.scrollTop = 0;
+  const matchingObservers = [...activeResizeObservers].filter((entry) => entry.targets.has(notices));
+  assert.ok(matchingObservers.length > 0, "ResizeObserver must be attached to the remounted mobile notices node");
+  matchingObservers.forEach((entry) => entry.trigger());
+  assert.equal(notices.scrollTop, 51, "remounted mobile notices ResizeObserver reveals focused control on resize");
 });

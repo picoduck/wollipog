@@ -269,3 +269,42 @@ test("2,000-session snapshot triggers at most one sessionStorage.getItem per sco
     Object.defineProperty(window, "sessionStorage", { configurable: true, value: browserStorage });
   }
 });
+
+test("an empty snapshot warms the question-draft cache so the first approval-free upsert reads storage zero times (#5192)", () => {
+  const scope = "empty-snapshot-warm-cache";
+  let getItemCalls = 0;
+  const countingStorage = {
+    getItem: (key: string) => {
+      getItemCalls += 1;
+      return data.get(key) ?? null;
+    },
+    setItem: (key: string, value: string) => data.set(key, value),
+    removeItem: (key: string) => data.delete(key),
+  };
+  Object.defineProperty(window, "sessionStorage", { configurable: true, value: countingStorage });
+  try {
+    const store = new Store({ name: "inbox" }, undefined, scope);
+    store.dispatch({ type: "msg", msg: { type: "snapshot", runners: [], boxes: [], sessions: [] } });
+    assert.equal(getItemCalls, 1, "empty snapshot warms the scope cache once");
+
+    getItemCalls = 0;
+    store.dispatch({
+      type: "msg",
+      msg: {
+        type: "session_upsert",
+        session: {
+          id: "s-first",
+          status: "running",
+          title: "First Live Session",
+          pendingApproval: null,
+          messageCount: 1,
+          updatedAt: 1000,
+          lastEventAt: 1000,
+        } as SessionView,
+      },
+    });
+    assert.equal(getItemCalls, 0, "first approval-free upsert after an empty snapshot must not read sessionStorage");
+  } finally {
+    Object.defineProperty(window, "sessionStorage", { configurable: true, value: browserStorage });
+  }
+});

@@ -56,7 +56,8 @@ export interface InboxListEntry {
   thread?: InboxThreadPosition;
 }
 
-const ConnectedInboxRow = memo(function ConnectedInboxRow({ seenAt, ...props }: Omit<InboxRowProps, "activity" | "activityNow" | "liveTimestamp"> & {
+const ConnectedInboxRow = memo(function ConnectedInboxRow({ hasSeenMap, seenAt, ...props }: Omit<InboxRowProps, "activity" | "activityNow" | "liveTimestamp"> & {
+  hasSeenMap: boolean;
   seenAt?: number;
 }) {
   const activity = useStoreSelector((state) => state.activity.get(props.session.id));
@@ -66,8 +67,11 @@ const ConnectedInboxRow = memo(function ConnectedInboxRow({ seenAt, ...props }: 
       : 0);
   // Subscribe only to the scalar live fields this row displays so streaming-only upserts update
   // just the affected leaf row without recomputing InboxView's split tree (#5192).
+  // When a seen map is supplied, an absent or evicted marker means read; reserve `props.unread`
+  // solely for standalone callers that supply no seen map.
   const liveUnread = useStoreSelector((state) => {
-    if (seenAt === undefined) return props.unread;
+    if (!hasSeenMap) return props.unread;
+    if (seenAt === undefined) return false;
     const live = state.sessions.get(props.session.id) ?? props.session;
     return live.lastEventAt != null && live.lastEventAt > seenAt;
   });
@@ -265,7 +269,7 @@ export const InboxList = forwardRef<HTMLDivElement, {
           } satisfies Omit<InboxRowProps, "activity" | "activityNow" | "liveTimestamp">;
           return activityBySession && activityNow !== undefined
             ? <InboxRow {...rowProps} activity={activityBySession.get(session.id)} activityNow={activityNow} />
-            : <ConnectedInboxRow {...rowProps} seenAt={seen?.[session.id]} />;
+            : <ConnectedInboxRow {...rowProps} hasSeenMap={seen !== undefined} seenAt={seen?.[session.id]} />;
         }}
       />
     </div>
