@@ -7658,6 +7658,50 @@ test("an Agent Questions save that lands while Restart waits for the old provide
   } finally { h.manager.shutdownAll(); h.cleanup(); }
 });
 
+test("an Agent Questions save that lands while a start waits for checkpoint cleanup reaches that launch (#5197)", async () => {
+  const h = harness({ agentQuestions: "structured" });
+  let releaseCleanup!: () => void;
+  const cleanup = new Promise<void>((resolve) => { releaseCleanup = resolve; });
+  let cleanupStarted!: () => void;
+  const waiting = new Promise<void>((resolve) => { cleanupStarted = resolve; });
+  const internals = h.manager as unknown as {
+    hasCheckpointRefCleanupForSession(sessionId: string): boolean;
+    awaitCheckpointRefCleanupForSession(sessionId: string): Promise<void>;
+  };
+  let held = true;
+  internals.hasCheckpointRefCleanupForSession = () => held;
+  internals.awaitCheckpointRefCleanupForSession = async () => { cleanupStarted(); await cleanup; held = false; };
+  try {
+    const start = h.manager.start({ ...launchSpec(h.root), agentQuestions: "structured" });
+    await waiting;
+    h.manager.setAgentQuestions("resume-session", "text");
+    releaseCleanup();
+    assert.equal(await start, true);
+    for (let i = 0; i < 100 && !h.launches.length; i++) await shortDelay();
+    assert.match(h.launches[0]!.options.artifactGuidance ?? "", /Agent Questions: Text Questions\./, "the newer save wins");
+    assert.equal(h.store.readMeta("resume-session")!.agentQuestions, "text");
+  } finally { h.manager.shutdownAll(); h.cleanup(); }
+});
+
+test("a Restart into a fresh conversation clears the marker, so its later resumes carry no retraction (#5197)", async () => {
+  const h = harness({ agentQuestions: "none", questionGuidanceDelivered: true });
+  try {
+    // A driver change cannot keep the old conversation, so the replacement holds no earlier block.
+    assert.equal(await h.manager.start({ ...launchSpec(h.root), driver: "claude-code", command: "claude", agentQuestions: "none" },
+      "first task"), true);
+    for (let i = 0; i < 100 && !h.prompts.length; i++) await shortDelay();
+    assert.equal(h.launches[0]!.options.resumeId, undefined, "a fresh conversation");
+    assert.doesNotMatch(h.launches[0]!.options.artifactGuidance ?? "", /Question Guidance/);
+    assert.equal(h.store.readMeta("resume-session")!.questionGuidanceDelivered, false);
+    h.manager.stop("resume-session");
+    await tick();
+    h.manager.prompt("resume-session", "later task");
+    for (let i = 0; i < 100 && h.launches.length < 2; i++) await shortDelay();
+    assert.ok(h.launches[1]!.options.resumeId, "the later launch resumes the replacement conversation");
+    assert.doesNotMatch(h.launches[1]!.options.artifactGuidance ?? "", /Question Guidance/, "nothing to retract");
+  } finally { h.manager.shutdownAll(); h.cleanup(); }
+});
+
 test("an explicit Restart of the same conversation retracts guidance that no longer applies (#5197)", async () => {
   const h = harness({ agentQuestions: "text" });
   try {

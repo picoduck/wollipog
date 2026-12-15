@@ -1,5 +1,5 @@
 import { OWNER_CONFIRMATION_NOTICE_PREFIX, type PromptSessionMessage, type WollipogPromptOrigin } from "@wollipog/protocol";
-import { AUTOMATIC_TURN_RESTART_CANCELLED_REASON, isAgentQuestionPreference } from "@wollipog/protocol";
+import { AUTOMATIC_TURN_RESTART_CANCELLED_REASON, isAgentQuestionPreference, type AgentQuestionPreference } from "@wollipog/protocol";
 import { ANTIGRAVITY_AGENT_ID, ANTIGRAVITY_AUTO_MODE, managedWorktreeUnsupportedReason, type AcpMcpStdioServer } from "@wollipog/protocol";
 import { isProviderCapacityFailure, PROVIDER_RETRY_CONTINUATION } from "./provider-turn-retry.js";
 import { artifactGuidance } from "./artifact-guidance.js";
@@ -8260,6 +8260,10 @@ export class SessionManager {
     durable?: DurableCommandLifecycle,
     onMaterialized?: (ready: boolean) => void,
   ): Promise<boolean> {
+    // #5197: the stored Agent Questions preference when this start arrived, read before any wait
+    // (checkpoint cleanup, the old provider's close, a worktree operation). A save that commits
+    // during those waits changes the stored value and is newer than the command's stamped value.
+    const receivedAgentQuestions = this.store.readMeta(spec.sessionId)?.agentQuestions;
     const recovery = pendingRequests(this.store.readMeta(spec.sessionId)?.pendingApproval)
       .find((request) => request.kind === "runner_recovery");
     const previousGeneration = this.latestLaunchGenerations.get(spec.sessionId);
@@ -8267,7 +8271,7 @@ export class SessionManager {
     let started = false;
     try {
       return started = await this.startAttempt(spec, initialPrompt, initialImages, durable, onMaterialized,
-        (generation) => { recoveryGeneration = generation; });
+        (generation) => { recoveryGeneration = generation; }, receivedAgentQuestions);
     } finally {
       const current = this.store.readMeta(spec.sessionId);
       if (!started && recovery && current && !this.shuttingDown && !this.active.has(spec.sessionId) &&
@@ -8289,6 +8293,7 @@ export class SessionManager {
     durable?: DurableCommandLifecycle,
     onMaterialized?: (ready: boolean) => void,
     onLaunchGeneration?: (generation: number) => void,
+    receivedAgentQuestions?: AgentQuestionPreference,
   ): Promise<boolean> {
     const admittedAntigravity = this.store.readMeta(spec.sessionId)?.antigravityFullControlChild;
     if ((admittedAntigravity && spec.antigravityFullControlChild !== true) ||
@@ -8406,6 +8411,7 @@ export class SessionManager {
         launchGeneration,
         reportMaterialized,
         authorization.error,
+        receivedAgentQuestions,
       );
     } finally {
       this.preparedReviewRounds.delete(spec.sessionId);
@@ -8438,11 +8444,8 @@ export class SessionManager {
     launchGeneration: number,
     reportMaterialized: (ready: boolean) => void,
     launchAssertionError?: string,
+    receivedAgentQuestions?: AgentQuestionPreference,
   ): Promise<boolean> {
-    // #5197: the stored Agent Questions preference when this start arrived. A save that commits
-    // while it waits (for the old provider to close, for a worktree operation) changes the stored
-    // value and is newer than the one the control plane stamped on this command.
-    const receivedAgentQuestions = this.store.readMeta(spec.sessionId)?.agentQuestions;
     const targetError = executionTargetLaunchError(spec, this.runnerId, this.executionIsolation, this.containerTargets, this.cloudTargets);
     if (targetError) {
       this.emitEvent(spec.sessionId, { kind: "error", message: targetError });
@@ -11229,12 +11232,17 @@ export class SessionManager {
       };
       // Keep the launch copy current too, so a later write of it cannot restore the older value.
       if (storedQuestions) meta.agentQuestions = storedQuestions.agentQuestions;
+      const continuesConversation = Boolean(resumeId || conversationHandoff);
       const questionText = meta.review ? undefined : questionGuidance(questionMeta, this.controlPlaneProtocolVersion(),
-        launchPreparation?.acpCompatibility?.profile, Boolean(resumeId || conversationHandoff),
+        launchPreparation?.acpCompatibility?.profile, continuesConversation,
         Boolean(launchPreparation?.antigravityMcp) && !meta.antigravityFullControlChild);
-      if (questionText && questionText !== QUESTION_GUIDANCE_RETRACTION && !questionMeta.questionGuidanceDelivered) {
-        meta.questionGuidanceDelivered = true;
-        this.store.patchMeta(sessionId, { questionGuidanceDelivered: true });
+      // The marker describes the conversation this provider holds: set when a block reaches it, kept
+      // while the same conversation continues, and cleared for a fresh one, which holds no block.
+      const questionGuidanceDelivered = questionText !== undefined && questionText !== QUESTION_GUIDANCE_RETRACTION ||
+        continuesConversation && !!questionMeta.questionGuidanceDelivered;
+      if (questionGuidanceDelivered !== !!questionMeta.questionGuidanceDelivered) {
+        meta.questionGuidanceDelivered = questionGuidanceDelivered;
+        this.store.patchMeta(sessionId, { questionGuidanceDelivered });
       }
       client = this.createDriver(
         meta.driver,
