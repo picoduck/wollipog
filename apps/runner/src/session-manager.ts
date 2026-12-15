@@ -3,7 +3,7 @@ import { AUTOMATIC_TURN_RESTART_CANCELLED_REASON, isAgentQuestionPreference } fr
 import { ANTIGRAVITY_AGENT_ID, ANTIGRAVITY_AUTO_MODE, managedWorktreeUnsupportedReason, type AcpMcpStdioServer } from "@wollipog/protocol";
 import { isProviderCapacityFailure, PROVIDER_RETRY_CONTINUATION } from "./provider-turn-retry.js";
 import { artifactGuidance } from "./artifact-guidance.js";
-import { questionGuidance } from "./question-guidance.js";
+import { QUESTION_GUIDANCE_RETRACTION, questionGuidance } from "./question-guidance.js";
 import { providerCommandHomeWriteSeparationDiagnostic } from "./provider-command-home-write-separation.js";
 import { shellGuidance } from "./shell-guidance.js";
 import { restartResumeId } from "./restart-resume.js";
@@ -11209,6 +11209,22 @@ export class SessionManager {
             "Follow the tool's nextStep before editing or running commands there.";
         }
       }
+      // #5197: a save can land while this launch waits for admission or preparation, so read the
+      // stored preference now rather than the copy this launch started with.
+      const storedQuestions = this.store.readMeta(sessionId);
+      const questionMeta = {
+        ...meta,
+        agentQuestions: storedQuestions ? storedQuestions.agentQuestions : meta.agentQuestions,
+        questionGuidanceDelivered: storedQuestions?.questionGuidanceDelivered ?? meta.questionGuidanceDelivered,
+      };
+      // Keep the launch copy current too, so a later write of it cannot restore the older value.
+      if (storedQuestions) meta.agentQuestions = storedQuestions.agentQuestions;
+      const questionText = meta.review ? undefined : questionGuidance(questionMeta, this.controlPlaneProtocolVersion(),
+        launchPreparation?.acpCompatibility?.profile, Boolean(resumeId || conversationHandoff));
+      if (questionText && questionText !== QUESTION_GUIDANCE_RETRACTION && !questionMeta.questionGuidanceDelivered) {
+        meta.questionGuidanceDelivered = true;
+        this.store.patchMeta(sessionId, { questionGuidanceDelivered: true });
+      }
       client = this.createDriver(
         meta.driver,
         {
@@ -11226,7 +11242,7 @@ export class SessionManager {
             : meta.config,
           artifactGuidance: meta.review ? "" : [
             artifactGuidance(meta, this.controlPlaneProtocolVersion()),
-            questionGuidance(meta, this.controlPlaneProtocolVersion(), launchPreparation?.acpCompatibility?.profile),
+            questionText,
             shellGuidance(meta), agentControlGuidance,
           ].filter(Boolean).join(" "),
           ...(conversationHandoff ? { acpConversationHandoff: conversationHandoff } : {}),

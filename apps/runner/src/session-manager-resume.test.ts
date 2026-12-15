@@ -14,6 +14,7 @@ import { ClaudeCodeDriver } from "./drivers/claude-code.js";
 import { claudeProjectPathKey } from "./claude-background-work.js";
 import { CodexAppServerResumeError } from "./drivers/codex-app-server.js";
 import { setGitRunnerForTests } from "./git-ops.js";
+import { QUESTION_GUIDANCE_RETRACTION } from "./question-guidance.js";
 import type { ProviderAuthRecoveryController } from "./provider-auth-recovery.js";
 import { accrueRatePricedUsage, CODEX_EXEC_RETIRED_REASON } from "@wollipog/protocol";
 import {
@@ -7597,10 +7598,38 @@ test("an Agent Questions change reaches the next launch or resume and leaves the
     assert.equal(h.launches[0]!.options.artifactGuidance, first, "the running provider keeps the block it started with");
     assert.equal(h.store.readMeta("resume-session")!.agentQuestions, "text");
     assert.match(await relaunch(2), /Agent Questions: Text Questions\. .*ask in chat as ordinary text/);
+    assert.equal(h.store.readMeta("resume-session")!.questionGuidanceDelivered, true);
     h.manager.setAgentQuestions("resume-session", "none");
-    assert.doesNotMatch(await relaunch(3), /Question Guidance/);
+    const third = await relaunch(3);
+    assert.ok(h.launches[2]!.options.resumeId, "the provider resumes the conversation that holds the earlier blocks");
+    // The resumed conversation still holds the Text Questions block, so it is told that block no longer applies.
+    assert.ok(third.includes(QUESTION_GUIDANCE_RETRACTION));
+    assert.doesNotMatch(third, /Agent Questions:/);
     h.manager.setAgentQuestions("resume-session", "bogus" as never);
     assert.equal(h.store.readMeta("resume-session")!.agentQuestions, "none", "an unknown value is ignored");
+  } finally { h.manager.shutdownAll(); h.cleanup(); }
+});
+
+test("an Agent Questions save that lands while a launch is being prepared reaches that launch (#5197)", async () => {
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  let preparing!: () => void;
+  const started = new Promise<void>((resolve) => { preparing = resolve; });
+  let calls = 0;
+  const h = harness({ agentQuestions: "structured" }, undefined, undefined, undefined, async () => {
+    if (calls++ === 0) { preparing(); await held; }
+  });
+  try {
+    h.manager.prompt("resume-session", "task");
+    await started;
+    assert.equal(h.launches.length, 0, "no provider exists yet");
+    h.manager.setAgentQuestions("resume-session", "text");
+    release();
+    for (let i = 0; i < 100 && !h.prompts.length; i++) await shortDelay();
+    const guidance = h.launches[0]!.options.artifactGuidance ?? "";
+    assert.match(guidance, /Agent Questions: Text Questions\./, "the first provider starts with the saved choice");
+    assert.doesNotMatch(guidance, /Structured Questions/);
+    assert.equal(h.store.readMeta("resume-session")!.agentQuestions, "text", "the launch does not write the older value back");
   } finally { h.manager.shutdownAll(); h.cleanup(); }
 });
 
