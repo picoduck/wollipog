@@ -185,6 +185,10 @@ test("every prepared matrix path exists and browser/provider coverage is explici
   }
   assert.deepEqual(recovery.pending, ["actual-integrated-steering-recovery",
     "actual-integrated-descendant-decision-inspection"]);
+  const handoffs = acceptanceMatrix.find((suite) => suite.id === "operator-handoffs");
+  for (const issue of [4137, 3715, 3810]) {
+    assert.ok(handoffs.pending.some((item) => item.startsWith(`#${issue}-`)), `#${issue} still needs live evidence`);
+  }
 });
 
 test("certification binds the proposed capability and separate reservation before measured authorization", () => {

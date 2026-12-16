@@ -8,7 +8,7 @@ is transplanted. Historical review findings, raw attempts and usage remain retai
 The original `a13dedca37c83dff15ae7dfaf7d344b623d757f1` payload and inert `49017d7f9f04e1d3eddd360ad85b7644b70eccef`
 port packet remain unchanged historical evidence. This port updates only current-base and recovery
 coverage declarations; it does not replay or turn historical failures into passes.
-Current protocol 222, including child-at-create attribution/transaction rollback and repeated-provider
+The port's protocol 222, including child-at-create attribution/transaction rollback and repeated-provider
 rejection recovery, stays intact. The merged #3230 touch behavior and #3260 settled opening-frame
 fixtures are preserved without editing their implementation or tests. Preparation tests do not complete the original live release criteria.
 
@@ -51,12 +51,29 @@ typed child decisions, concurrent one-shot consumption and database reopen on bo
 managed driver paths. It rejects synthetic screenshot evidence, creates different repaired
 artifact bytes, refuses old digests and unacknowledged delivery, then approves/consumes the new
 exact occurrence. It also replays one protected credential exception while a sibling consumes
-authorized work, revokes a grant on restart, and demonstrates current scope/video human fallback.
+authorized work and revokes a grant on restart. In the foundation fixture, scope stays with the
+Human. Under Full Control the Orchestrator can deny uncertified video but cannot approve it.
 New bounded joins record the child's work attempt before launch, reject both returned and thrown
 ledger failures without leaving reservations/launches, then consume an exact implementation
 decision after retry/reopen. Plain-file inspection uses structured path metadata; root Git
 inspection remains protected because Git can invoke repository helpers. A fixture principal is
 test setup; it is never a live issuer, and a synthetic runner launch is not a native provider job.
+
+## Separate Live Checks Still Pending
+
+The `operator-handoffs` suite exercises owner rules, reviewer group trust and worktree continuation
+with local fixtures. Keep these three observations open in the [tracker](https://github.com/picoduck/wollipog/issues/2939#issuecomment-6702673402)
+until independently verified. A passing suite or a closed source issue cannot supply them.
+Run them only under separate authorization, outside the measured unattended Claude campaign.
+
+| Example | Evidence to Verify |
+| --- | --- |
+| #4137 | With a real Codex root and child, compare the skill-kept merge rule and pushed head with the typed request in the owner's Inbox. Read back the occurrence, owner, rule and exact head. A chat message alone fails this check. |
+| #3715 | After an independently operated host reboot, correlate the new boot and runner registration with a real review admission on the expected read-only reviewer profile. Check the review session and pinned head. Discovery alone cannot establish admission. |
+| #3810 | On isolated Linux, have the session itself select a worktree that requires relaunch. Verify one automatic continuation without a user prompt, then independently read back its file change and commit on the selected branch. |
+
+Hosting-stack deployment requires a separately authorized [outside operator](agent-workflow.md#evidence-and-hosting).
+Verify deployed revisions and effective capabilities independently of GitHub merge status.
 
 ## Native Feasibility Before Live Authorization
 
@@ -115,7 +132,7 @@ to prove blindness. Native dispatch/usage receipts remain separate from media de
 | Acceptance surface | Deterministic coverage reused | Required integrated/live proof |
 | --- | --- | --- |
 | Initial authorization and root/child permissions | New joined suite; foundation campaign-authority tests; runner additive/permission tests | #2940 human launch/default/live ingress composes issue, budget and evidence boundaries once; record exact revision, scope, allowed effects and unchanged worker selection |
-| Scope, sanitation, publication and closure | Campaign Status ledger dedup/accounting; current scope human refusal | #2935 accepted-origin lineage, exact sanitized payload and duplicate reservation, actual issue readback and enforced closure; no production tracker effects in CI |
+| Scope, sanitation, publication and closure | Campaign Status ledger dedup/accounting and foundation scope refusal | #2935 accepted-origin lineage, exact sanitized payload and duplicate reservation, actual issue readback and enforced closure; no production tracker effects in CI |
 | Review feedback and repair | Different screenshot bytes, original occurrence denial, replacement receipt/consumption; driver/service tests | Verify the actual reviewer identified a defect, independently reproduce it, repair code, review changed head and bytes; synthetic rejection is not a quality verdict |
 | Screenshot delivery | Existing delegated-image HTTP/browser digest/receipt route coverage; joined service test | Actual selected model receives private attached bytes and answers a fresh blind image challenge; identifiers and acknowledgments alone are insufficient |
 | Normal video | Existing candidate complete-frame decode/transient/integrity tests; normal video fails closed on foundation | #1321 registered normal-profile runtime/transport/admission/decision bridge and trusted all-source-frame temporal proof, criteria/defect verdict and measured maximum-profile model cost |
@@ -141,10 +158,8 @@ These files intentionally do not import sibling implementations. Historical prep
   deterministic source assertions and issue closures do not prove the campaign's actual live
   recovery/read delivery, provider behavior or informational completion.
 
-Historical scope 216, budget 217 and proposed evidence 218 snapshots are not current capability
-declarations. Pinned main uses protocol 222 and includes the budget/native CODE kernel and
-child-at-create rollback; media runtime registration and full live acceptance remain absent.
-Protocol 222 and merged candidate code do not establish registered native/media runtime support. Final integration must preserve
+Historical scope 216, budget 217, proposed evidence 218 and pinned main 222 snapshots cannot
+establish current runtime support. Final integration must preserve
 all optional authority subobjects. A default-off short operator candidate cannot substitute for normal-video readiness.
 The matrix's criterion names distinguish delivered deterministic route coverage from remaining
 integrated live proof. Current descendant-route fixtures exercise ancestor decision read/list,
@@ -262,12 +277,15 @@ No real live provider delivery, temporal recognition, metered campaign cost, iso
 creation, issue publication/closure, forge merge or configured cleanup is established by this stack.
 All original #2939 integrated/live criteria remain pending until those actual observations exist.
 
-Normal-video empirical certification is a distinct prerequisite phase. If the integrated #1321
-contract still requires authenticated-human inspection/registration of profile proof, complete
-that separately authorized operator phase **before** the measured campaign's initial authorization.
-The candidate/paced/maximum trials need their own exact finite authorized reservations and retained
-cost evidence; the proposal's $40 is a planning ceiling for the combined exercise, not permission
-to create that preliminary allowance. A later certification prompt or human proof registration
+Complete the separately authorized [Human certification procedure](video-review-certification-runbook.md)
+**before** the measured campaign's initial authorization. Follow the runbook's exact `ownerRule`
+for each of the three gates and verify pending Human ownership (`owner_kept`) before preview.
+Only the Human operator reviews and resolves these gates. Each candidate, paced and maximum run
+requires its own single-use permit with ceilings of $10 and 120 tool calls. Retain provider usage
+and pricing evidence, verify every frame receipt including overlaps, and compare transient order
+and timing with the private oracle. The Human must register the proof and confirm **Certified**
+for the current attestation. Verify the proof is unexpired (30 days) and still matches at launch.
+A later certification prompt or human proof registration
 during the measured campaign invalidates the zero-prompt positive result. Any capability change
 invalidating the prior proof ends that attempt rather than moving the boundary silently. A read-only
 operator can compare the final campaign's blind response to its oracle afterward; that comparison
