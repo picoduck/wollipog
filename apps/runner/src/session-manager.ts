@@ -1346,7 +1346,7 @@ export function leaseRetirementProcessProof(probe: LeaseProcessProbe | undefined
     },
     abandoned: (runner) => {
       if (!isLeaseProcessEvidence(runner.process) || !Number.isSafeInteger(runner.pid) || runner.pid <= 1) return false;
-      const result = proveLeaseAbandoned(runner.process, runner.pid, probe);
+      const result = proveLeaseAbandoned(runner.process, runner.pid, probe, { wholeTreeOnly: true, diagnostics: false });
       return result.proven && WHOLE_TREE_ABANDONMENT_PROOFS.has(result.proof);
     },
   };

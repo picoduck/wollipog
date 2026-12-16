@@ -90,7 +90,7 @@ export class ReviewWriterRegistry {
       let reason = "legacy_boundary_unavailable", retired = false;
       if (entry.process?.containment?.kind === "linux-cgroup-v2" && entry.runnerPid) {
         const key = JSON.stringify([entry.runnerPid, entry.process]);
-        if (!proofs.has(key)) proofs.set(key, proveLeaseAbandoned(entry.process, entry.runnerPid, this.probe));
+        if (!proofs.has(key)) proofs.set(key, proveLeaseAbandoned(entry.process, entry.runnerPid, this.probe, { diagnostics: false }));
         const proof = proofs.get(key)!;
         retired = proof.proven && this.retire(id, true);
         reason = proof.proven ? retired ? proof.proof : "record_not_removed" : proof.reason;
