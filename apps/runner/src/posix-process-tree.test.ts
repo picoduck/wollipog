@@ -599,14 +599,15 @@ test("listLinuxProcesses revalidates parents after scanning to prevent mixed-gen
   assert.equal(extendOwnedProcessTree(ownedOld, recycledOwnedTable), 0, "foreign child of recycled parent is never adopted");
   assert.equal(ownedOld.has(300), false);
 
-  // CR-4.3: foreign parent PID 200 recycled into a new descendant of owned root 100 must adopt 200
-  // without attaching old foreign child 300 from pass 1.
+  // CR-4.3 & CR-6.4: foreign parent PID 200 recycled into a new descendant of owned root 100 must
+  // adopt 200 and its own post-replacement helper 301 without attaching old foreign child 300.
   let foreignReads = 0;
   const recycledForeignTable = await listLinuxProcesses("/proc", {
-    readdir: async () => ["100", "200", "300"],
+    readdir: async () => ["100", "200", "300", "301"],
     readStat: async (pid) => {
       if (pid === 100) return mkStat(100, 1, "900");
       if (pid === 300) return mkStat(300, 200, "1001");
+      if (pid === 301) return mkStat(301, 200, "2005");
       if (pid === 200) return mkStat(200, ++foreignReads === 1 ? 1 : 100, foreignReads === 1 ? "1000" : "2000");
       throw Object.assign(new Error("gone"), { code: "ENOENT" });
     },
@@ -617,6 +618,14 @@ test("listLinuxProcesses revalidates parents after scanning to prevent mixed-gen
   extendOwnedProcessTree(ownedRoot, recycledForeignTable);
   assert.equal(ownedRoot.has(200), true, "new provider descendant on recycled PID 200 is adopted");
   assert.equal(ownedRoot.has(300), false, "old foreign child 300 is never transferred to recycled PID 200");
+  assert.equal(ownedRoot.has(301), true, "post-replacement helper 301 of recycled PID 200 is adopted");
+  // Even after PID 200 exits, helper 301 stays tracked.
+  const afterParentExit = processTable(
+    { pid: 100, ppid: 1, state: "S", startedAt: "900" },
+    { pid: 301, ppid: 1, state: "S", startedAt: "2005" },
+  );
+  extendOwnedProcessTree(ownedRoot, afterParentExit);
+  assert.equal(ownedRoot.get(301)?.startedAt, "2005");
 
   // CR-4.4 & CR-5.2: tracked parent exiting cleanly (ENOENT) before recheck retains its pass-1
   // link to its detached helper without authorizing signals to the departed parent's PID or PGID.
@@ -696,9 +705,10 @@ test("listLinuxProcesses revalidates parents after scanning to prevent mixed-gen
   assert.equal(ownedTwoHop.has(200), false, "unrelated replacement on intermediate PID stays outside boundary");
 });
 
-test("an older close scan cannot unregister a boundary when newer scans learned a live child and pruned its parent (CR-4.2, CR-5.1)", async (t) => {
+test("an older close scan cannot unregister a boundary or overwrite a newer helper identity (CR-4.2, CR-5.1, CR-6.1)", async (t) => {
   const owner = {};
   const parent = { pid: 101, ppid: 1, state: "S", startedAt: "1010" };
+  const oldMarked = { pid: 102, ppid: 1, state: "S", startedAt: "old-102" };
   const child = { pid: 102, ppid: parent.pid, state: "S", startedAt: "1020" };
   const reparented = { pid: 102, ppid: 1, state: "S", startedAt: "1020" };
   let enteredMarkers!: () => void;
@@ -708,7 +718,8 @@ test("an older close scan cannot unregister a boundary when newer scans learned 
   let markerCall = 0;
 
   const runtime = scriptedRuntime([
-    processTable(parent),
+    processTable(parent, oldMarked),
+    processTable(reparented),
     processTable(reparented),
     processTable(reparented),
     processTable(),
@@ -718,7 +729,8 @@ test("an older close scan cannot unregister a boundary when newer scans learned 
     if (++markerCall === 1) {
       enteredMarkers();
       await closeBlocked;
-      return new Map();
+      // Stale close scan returns an older marked identity on PID 102 before PID reuse by `child`.
+      return new Map([["owner-b", new Set([oldMarked.pid])]]);
     }
     return new Map();
   };
@@ -735,6 +747,7 @@ test("an older close scan cannot unregister a boundary when newer scans learned 
   boundary.extend(processTable(reparented), undefined, allocateSnapshotSeqForTest());
   releaseClose();
   assert.equal(await closePromise, false, "superseded close scan must not unregister a boundary with a live child");
+  assert.equal(await boundary.releaseIfEmpty(), false, "subsequent empty check preserves newer helper identity");
 
   const disposal = terminatePosixProcessBoundaries(owner);
   assert.equal(disposal.length, 1, "boundary remains registered for owner disposal");
@@ -742,6 +755,62 @@ test("an older close scan cannot unregister a boundary when newer scans learned 
   assert.ok(
     runtime.signals.some(([pid, signal]) => pid === child.pid && signal === "SIGTERM"),
     "owner disposal terminates the surviving reparented child",
+  );
+});
+
+test("a superseded termination marker scan cannot re-add or signal a departed PID (CR-6.2)", async () => {
+  const mkStat = (pid: number, ppid: number, start: string) =>
+    `${pid} (fixture) S ${ppid} 0 0 0 0 0 ${"0 ".repeat(12)}${start} 4096\n`;
+  let parentReads = 0;
+  const departedScan = await listLinuxProcesses("/proc", {
+    readdir: async () => ["101", "102"],
+    readStat: async (pid) => {
+      if (pid === 102) return mkStat(102, 101, "1020");
+      if (++parentReads === 1) return mkStat(101, 1, "1010");
+      throw Object.assign(new Error("gone"), { code: "ENOENT" });
+    },
+  });
+  const staleParent = { pid: 101, ppid: 1, state: "S", startedAt: "1010" };
+  const reusedForeign = { pid: 101, ppid: 1, state: "S", startedAt: "2000" };
+  const helper = { pid: 102, ppid: 1, state: "S", startedAt: "1020" };
+
+  let enteredMarkers!: () => void;
+  const markerEntered = new Promise<void>((resolve) => { enteredMarkers = resolve; });
+  let releaseMarkers!: () => void;
+  const markersBlocked = new Promise<void>((resolve) => { releaseMarkers = resolve; });
+  let markerCall = 0;
+
+  const runtime = scriptedRuntime([
+    processTable(staleParent),
+    processTable(reusedForeign, helper),
+    processTable(reusedForeign, helper),
+    processTable(reusedForeign),
+    processTable(reusedForeign),
+  ]);
+  runtime.listMarkers = async () => {
+    if (++markerCall === 1) {
+      enteredMarkers();
+      await markersBlocked;
+      return new Map([["owner-c", new Set([staleParent.pid])]]);
+    }
+    return new Map();
+  };
+
+  const boundary = new PosixProcessBoundary(100, {}, "owner-c", runtime);
+  (boundary as unknown as { owned: Map<number, PosixProcessIdentity> }).owned.set(staleParent.pid, staleParent);
+  boundary.markRootExited();
+
+  const terminatePromise = boundary.terminate();
+  await markerEntered;
+  // Newer scan observes parent 101 gone during revalidation, discovers helper 102, and prunes 101.
+  boundary.extend(departedScan, undefined, allocateSnapshotSeqForTest());
+  releaseMarkers();
+
+  assert.equal(await terminatePromise, true);
+  assert.ok(runtime.signals.some(([pid]) => pid === helper.pid), "surviving helper is still terminated");
+  assert.ok(
+    runtime.signals.every(([pid]) => Math.abs(pid) !== staleParent.pid),
+    "superseded termination scan never signals a departed/reused parent PID",
   );
 });
 
