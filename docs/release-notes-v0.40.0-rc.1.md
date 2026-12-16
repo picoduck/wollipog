@@ -29,7 +29,7 @@ Headless installations can select this candidate with `wollipog update --release
 
 ## Upgrade and Rollback
 
-Upgrade the control plane and dashboard first, then update standalone and remote runners. Agent Questions guidance and managed worktree branch recovery need a compatible control plane and runner. The reconnect improvements also work best when both peers are updated.
+Upgrade the control plane and dashboard first, then update standalone and remote runners. This release uses protocol v430. Agent Questions guidance needs v428, managed worktree branch recovery needs v429, and reconnecting live Orchestrators to Agent Control and reporting verified refusals needs v430. Update both the control plane and the affected runner to use these features.
 
 Before upgrading, stop writers and back up the control-plane database, separately stored artifacts, and runner data and configuration. Keep the previous executables and dashboard bundle. To roll back, stop the upgraded processes, restore the backup, and start the previous binaries and dashboard. [Headless Deployment](https://github.com/picoduck/wollipog/blob/v0.40.0-rc.1/docs/headless-deployment.md#database-rollback-and-recovery)
 
