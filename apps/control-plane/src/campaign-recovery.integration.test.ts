@@ -316,7 +316,10 @@ test("campaign continuation respects owner-day holds and the existing shared roo
       assert.notEqual(initial, "budget_held");
       db.appendEvent(shared ? "root" : "child", { kind: "token_usage", model: "codex-no-rate", inputTokens: 1 },
         Date.now(), { accrueUsage: true });
-      assert.equal(admission(), "budget_held", shared ? "shared root's own usage" : "owner's other session");
+      const hold = db.campaignContinuationAdmission("root");
+      assert.equal(hold.state, "budget_held", shared ? "shared root's own usage" : "owner's other session");
+      assert.match(hold.reason ?? "", /no rate/);
+      assert.doesNotMatch(hold.reason ?? "", /Continue|\?/, "automatic recovery cannot answer a session's question");
       db.acknowledgeSessionCostUnpriced("root", Date.now());
       assert.equal(admission(), initial);
     } finally { db.close(); }
