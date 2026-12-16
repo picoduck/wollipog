@@ -11177,9 +11177,11 @@ export class SessionManager {
       if (resumeId && this.unusedCodexThread(meta, resumeId)) {
         if (!this.launchIsCurrent(sessionId, launchGeneration)) return false;
         resumeId = undefined;
-        meta.agentSessionId = null;
-        meta.providerUnstartedThreadId = undefined;
-        this.store.patchMeta(sessionId, { agentSessionId: null, providerUnstartedThreadId: undefined });
+        // Keep retries eligible for a fresh launch until captureAgentSessionId records the
+        // replacement. A failed initialization can leave diagnostics but no thread ID.
+        const reset = { agentSessionId: null, providerUnstartedThreadId: undefined, handoffPending: true };
+        Object.assign(meta, reset);
+        this.store.patchMeta(sessionId, reset);
         this.store.flush(sessionId);
       }
       // Credential homes also own provider transcript stores. A same-id resume cannot find its

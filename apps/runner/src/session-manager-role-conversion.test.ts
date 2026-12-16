@@ -22,12 +22,13 @@ function fixture(driver: AgentDriverKind = "codex-app-server", close?: () => Pro
   const hookDir = join(root, "hooks");
   const localLaunch = { command: "agent", args: ["user-arg"], env: {} };
   const prompts: string[] = [];
+  const provider = { initialize: async () => {} };
   let disposed = 0;
   const manager = new SessionManager((message) => messages.push(message), () => {}, store, "r", () => localLaunch,
     ((_driver: unknown, opts: { resumeId?: string; orchestrator?: unknown; config?: unknown; args: string[]; env: Record<string, string>; artifactGuidance?: string }) => {
       launches.push({ resumeId: opts.resumeId, orchestrator: opts.orchestrator, config: opts.config, args: [...opts.args], env: { ...opts.env }, artifactGuidance: opts.artifactGuidance });
       return {
-        pid: 1000 + launches.length, initialize: async () => {}, newSession: async () => {},
+        pid: 1000 + launches.length, initialize: provider.initialize, newSession: async () => {},
         prompt: async (text: string) => { prompts.push(text); return "end_turn"; }, cancel() {}, dispose() { disposed++; }, setConfig: async () => {},
         resolvePermission: () => false, agentSessionId: () => "same-provider-conversation",
         ...(close ? { close } : {}),
@@ -59,7 +60,7 @@ function fixture(driver: AgentDriverKind = "codex-app-server", close?: () => Pro
   });
   const revoke = () => { removeAgentControlFiles("s", controlDir); removeClaudeHookFiles("s", hookDir); };
   const cleanup = async () => { manager.shutdownAll(); revoke(); rmSync(root, { recursive: true, force: true }); };
-  return { manager, store, spec, command, prompts, messages, launches, root, registrations, revoke, localLaunch, disposed: () => disposed, cleanup };
+  return { manager, store, spec, command, provider, prompts, messages, launches, root, registrations, revoke, localLaunch, disposed: () => disposed, cleanup };
 }
 
 for (const driver of ["claude-code", "codex-app-server", "pi"] as const) {
@@ -183,6 +184,25 @@ for (const target of ["orchestrator", "full_control", "normal"] as const) {
     } finally { await h.cleanup(); }
   });
 }
+
+test("Codex can retry the first prompt if the replacement process fails to initialize (#5257)", async (t) => {
+  const h = fixture();
+  try {
+    assert.ok(await h.manager.start(h.spec));
+    h.store.appendEvent("s", { kind: "stderr", text: "startup diagnostic" });
+    assert.ok((await h.manager.prepareSessionRole(h.command(), h.revoke)).ok);
+    assert.ok(h.manager.commitSessionRole({ type: "commit_session_role", requestId: "commit", sessionId: "s", conversionId: "promotion" }).ok);
+    t.mock.method(h.provider, "initialize", async () => { throw new Error("startup failed"); }, { times: 1 });
+    assert.ok(h.manager.prompt("s", "First message"));
+    await settle(() => h.store.readMeta("s")?.status === "failed");
+    assert.deepEqual(h.prompts, []);
+    assert.ok(h.manager.prompt("s", "Retry"));
+    await settle(() => ["idle", "stopped"].includes(h.store.readMeta("s")!.status));
+    assert.deepEqual(h.prompts, ["Retry"]);
+    assert.equal(h.launches[2]!.resumeId, undefined);
+    assert.equal(h.store.readMeta("s")!.handoffPending, undefined);
+  } finally { await h.cleanup(); }
+});
 
 test("Codex preserves the thread on conversion when it cannot verify unused history (#5257)", async (t) => {
   const h = fixture();
