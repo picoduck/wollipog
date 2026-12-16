@@ -7697,6 +7697,20 @@ test("cancelling recovery during deferred launch preparation releases its lock",
 });
 
 
+test("reprocessing an adopted Claude transcript resets its old accounting cursor", async () => {
+  const id = "resume-session";
+  const h = harness({ driver: "claude-code", adopted: true, agentSessionId: "claude-existing",
+    seq: 3, claudeUsageCheckpointSeq: 3, costUsd: 1 });
+  try {
+    assert.equal(h.manager.reprocess(id, [{ kind: "agent_message", text: "shorter transcript" }])?.seq, 1);
+    h.manager.prompt(id, "continue");
+    for (let index = 0; index < 20 && h.launches.length === 0; index++) await tick();
+    assert.equal(h.launches[0]?.options.resumeId, "claude-existing");
+    assert.equal(h.store.readMeta(id)?.costUsd, 1);
+    assert.equal(h.store.readMeta(id)?.claudeUsageCheckpointSeq, 1);
+  } finally { h.manager.shutdownAll(); h.cleanup(); }
+});
+
 test("verified crash recovery resumes the original Claude conversation without replaying usage", async () => {
   const id = "resume-session";
   const checkpoint = { sessionId: "claude-conversation", totalCostUsd: 1, models: {} };

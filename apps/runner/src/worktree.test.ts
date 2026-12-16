@@ -7318,8 +7318,10 @@ test("a resuming launch claims its captured worktree just as a fresh start does"
       worktreePath: null, driver: "claude-code", command: "claude", args: [], env: {},
       context: { kind: "native" }, agentSessionId: "provider-session-id", status: "idle",
       title: "cleanup", config: {}, tokensIn: 0, tokensOut: 0, costUsd: 0, preview: null,
-      pendingApproval: null, seq: 1, createdAt: 1, updatedAt: 1,
+      pendingApproval: null, seq: 0, createdAt: 1, updatedAt: 1,
     });
+    store.appendEvent("s_resume_captured", { kind: "agent_message", text: "prior" });
+    store.flush("s_resume_captured");
     const captured = await manager.requestWorktree("s_resume_captured", {
       baseRef: "HEAD", branch: "fix/resume-captured-target",
     });

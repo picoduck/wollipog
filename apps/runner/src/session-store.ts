@@ -1468,6 +1468,9 @@ export class SessionStore {
           ...durableDelta,
           seq: 0,
           contiguousHistoryBytes: undefined,
+          // The raw baseline and lifetime totals survive reprocessing. Its coverage
+          // cursor belongs to the old sequence space and is seeded again at launch.
+          claudeUsageCheckpointSeq: undefined,
           preview: null,
           logEpoch: intent.nextEpoch,
           updatedAt: Date.now(),
@@ -1540,8 +1543,11 @@ export class SessionStore {
     // A critical patch consumes pending appends just like flush(). Sync their active file
     // before publishing the sequence or accounting cursor, even during a background flush.
     if (this.dirtyEventLogGen.has(input.sessionId)) {
-      this.fsyncFile(this.historyLayout(input.sessionId).active.path);
-      this.dirtyEventLogGen.delete(input.sessionId);
+      const disk = this.pending.get(input.sessionId)?.syncEvents ? null : this.readDiskMetaRaw(input.sessionId);
+      if (!disk || input.seq !== disk.seq || input.claudeUsageCheckpointSeq !== disk.claudeUsageCheckpointSeq) {
+        this.fsyncFile(this.historyLayout(input.sessionId).active.path);
+        this.dirtyEventLogGen.delete(input.sessionId);
+      }
     }
     // Store and cache only durable metadata, even if a caller hands back a launch object.
     const meta: SessionMeta = { ...input, env: {} };
@@ -2575,7 +2581,10 @@ export class SessionStore {
       }
       this.writeMeta(this.mergeDelta(disk, delta));
     } catch {
-      this.pending.delete(id); // removed by another process mid-flush — nothing to persist to
+      // Discarding the delta allows a failure status to persist against the previous
+      // durable sequence. The next append must first reconcile the actual log again.
+      this.pending.delete(id);
+      this.forgetLockedHistoryState(id);
     }
   }
 
@@ -2887,7 +2896,9 @@ export class SessionStore {
     const meta = this.readMeta(id);
     if (!meta) throw new Error("Cannot read durable Claude usage history");
     const tail = this.historyTail(id);
-    if (tail.seq < Math.max(meta.seq, meta.claudeUsageCheckpointSeq ?? 0)) {
+    // Older reprocess operations can leave a checkpoint from the prior log epoch.
+    // Only the current metadata sequence is authoritative for gap detection.
+    if (tail.seq < meta.seq) {
       throw new HistoryStoreError("history_corrupt", `Claude history ends at ${tail.seq}. ${HISTORY_GAP_ACTION}`);
     }
     if (tail.seq && (meta.contiguousHistoryBytes !== tail.completeBytes || tail.seq !== meta.seq)) {

@@ -1258,6 +1258,20 @@ test("critical metadata keeps checkpoint history contiguous after a host crash",
   }
 });
 
+test("a discarded flush can still record failure without publishing an unsynced sequence", () => {
+  const { store, root } = tmpStore();
+  try {
+    store.create(meta());
+    store.appendEvent("s_abc", { kind: "agent_response_completed" });
+    rmSync(join(root, "s_abc", "events.ndjson"));
+    store.flush("s_abc");
+    store.patchMeta("s_abc", { status: "failed" });
+    assert.equal(diskMeta(root).seq, 0);
+    assert.equal(diskMeta(root).status, "failed");
+    assert.throws(() => store.appendEvent("s_abc", { kind: "agent_response_completed" }), /missing/);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test("a lost tail blocks warm appends and a torn prefix must agree with the verified copy", () => {
   const { store, root } = tmpStore();
   const id = "s_abc";
