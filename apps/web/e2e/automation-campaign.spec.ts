@@ -272,16 +272,17 @@ for (const width of [390, 1440]) test(`all Custom decisions survive save rejecti
   for (const owner of await owners.all()) await expect(owner).toBeChecked();
 });
 
-test("Custom checks the scheduled machine even when another offers the Child Effort", async ({ page }) => {
+for (const [scenario, machine] of [["limited", "build-box"], ["alternate-installation", "backup-box"]] as const)
+test(`Custom checks the Child Effort on ${machine} before confirmation`, async ({ page }) => {
   const id = Buffer.from("automation-nightly-sweep", "utf16le").toString("base64url");
-  await page.goto(`/automations-e2e.html?campaign&authority&limited&route=/automations/~${id}/edit`);
+  await page.goto(`/automations-e2e.html?campaign&authority&${scenario}&route=/automations/~${id}/edit`);
   const button = (name: string) => page.getByRole("button", { name, exact: true });
   await button("Customize…").click();
   await page.getByRole("tab", { name: /Decisions/ }).click();
   await page.getByRole("radio", { name: "Custom", exact: true }).click();
   await button("Apply Policy").click();
   await button("Save Changes").click();
-  await expect(page.locator(".automation-editor-form .notice.t-danger")).toContainText(/build-box.*Child Effort.*Automatic/);
+  await expect(page.locator(".automation-editor-form .notice.t-danger")).toContainText(new RegExp(`${machine}.*Child Effort.*Automatic`));
   await expect(page.getByRole("dialog")).toHaveCount(0);
   expect(await page.evaluate(() => "savedCampaignAutomation" in window)).toBe(false);
   await button("Customize…").click();

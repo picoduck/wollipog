@@ -643,6 +643,13 @@ if (params.has("campaign")) {
     supportsImages: true, supportsApprovals: true, orchestratorAdditive: true };
   runner.agents.push({ ...runner.agents[0]!, id: "worker", name: "Codex", driver: "codex-app-server",
     capabilities: { ...runner.agents[0]!.capabilities, models: [{ id: "child-model", efforts: params.has("limited") ? ["medium"] : ["medium", "high"] }] } });
+  if (alternateRunner) {
+    alternateRunner.protocolVersion = PROTOCOL_VERSION;
+    alternateRunner.agents[0]!.capabilities = runner.agents[0]!.capabilities;
+    const worker = structuredClone(runner.agents[1]!);
+    worker.capabilities!.models[0]!.efforts = ["medium"];
+    alternateRunner.agents.push(worker);
+  }
   items[0]!.action = { kind: "create_session", request: { runnerId: runner.runnerId, workspaceId: runner.workspaces[0]!.id,
     agentId: "agent-1", role: "orchestrator", prompt: "Review the daily reports and implement accepted follow-ups.", useWorktree: false,
     config: { model: "parent-model", effort: "high", permissionMode: "default" },
