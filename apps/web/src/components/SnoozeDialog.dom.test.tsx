@@ -1344,11 +1344,10 @@ test("a pointer on an already chosen Custom… goes to its field at once and lea
 // operation: the callback and its arguments, the busy control and its progress line, which controls
 // are locked, closing on success, and the feedback after a failure or an HTTP 409.
 
-/** The busy line BusyButton renders beside its button. */
-const progressOf = (button: HTMLButtonElement | undefined) => {
-  const line = button?.nextElementSibling;
-  return line?.getAttribute("role") === "status" ? line.textContent ?? "" : "";
-};
+/** The mutation progress lines the dialog's status regions announce now. */
+const progressAnnouncements = () => [...body.querySelectorAll('[role="status"]')]
+  .map((region) => region.textContent ?? "")
+  .filter((text) => mutationCases.some((scenario) => scenario.progress === text));
 const firedReminder = () => pendingReminder({
   scheduledFor: Date.now() - 60_000,
   originalExpression: "one minute ago",
@@ -1461,7 +1460,7 @@ test("each mutation runs its callback once with its inputs, shows only its own b
     try {
       const control = scenario.control()!;
       assert.equal(control.textContent, scenario.name, scenario.name);
-      assert.equal(progressOf(control), "", `${scenario.name}: no progress at rest`);
+      assert.deepEqual(progressAnnouncements(), [], `${scenario.name}: no progress at rest`);
       control.focus();
       await press(control);
 
@@ -1483,13 +1482,12 @@ test("each mutation runs its callback once with its inputs, shows only its own b
       assert.equal(control.getAttribute("aria-busy"), "true", `${scenario.name}: busy`);
       assert.equal(control.getAttribute("aria-disabled"), "true", scenario.name);
       assert.equal(control.textContent, scenario.name, `${scenario.name}: the label stays`);
-      assert.equal(progressOf(control), scenario.progress, scenario.name);
+      assert.deepEqual(progressAnnouncements(), [scenario.progress], scenario.name);
       assertFocused(control, `${scenario.name}: the pressed control keeps focus`);
       const other = scenario.other();
       if (other) {
         assert.equal(other.disabled, true, `${scenario.name}: the other mutation is locked`);
         assert.equal(other.getAttribute("aria-busy"), null, `${scenario.name}: only one control is busy`);
-        assert.equal(progressOf(other), "", scenario.name);
       }
       assert.equal(buttonNamed("Cancel")?.disabled, true, `${scenario.name}: Cancel is locked`);
       assert.equal(calls.closes, 0, `${scenario.name}: open while running`);
@@ -1525,7 +1523,7 @@ test("a non-conflict failure stays open with its message, reads nothing and sett
       assertFocused(control, `${scenario.name}: focus stays on the pressed control`);
       assert.equal(control.getAttribute("aria-busy"), null, `${scenario.name}: settled`);
       assert.equal(control.getAttribute("aria-disabled"), null, scenario.name);
-      assert.equal(progressOf(control), "", scenario.name);
+      assert.deepEqual(progressAnnouncements(), [], scenario.name);
       assert.equal(scenario.other()?.disabled ?? false, false, `${scenario.name}: the other mutation is unlocked`);
       assert.equal(buttonNamed("Cancel")?.disabled, false, scenario.name);
 
@@ -1629,6 +1627,56 @@ test("after a 409 a failed read offers Retry Reconciliation, which repeats only 
   }
 });
 
+test("pressing the control again after a failed read clears Retry Reconciliation from the next failure", async () => {
+  for (const scenario of withReminder) {
+    let attempts = 0;
+    const { view, calls, mutations } = await mountMutation(
+      scenario,
+      async () => {
+        attempts++;
+        throw attempts === 1 ? new ApiError("stale reminder", 409) : new ApiError("Wollipog is unavailable", 503);
+      },
+      async () => { throw new ApiError("not found", 404); },
+    );
+    try {
+      const control = scenario.control()!;
+      await pressAndSettle(control);
+      assert.ok(buttonNamed("Retry Reconciliation"), `${scenario.name}: the failed read offers its retry`);
+
+      // The failed read left the live reminder in place, so the control is not refused.
+      await pressAndSettle(control);
+      assert.equal(mutations(), 2, scenario.name);
+      assert.equal(calls.reads, 1, `${scenario.name}: a non-409 failure reads nothing`);
+      assert.equal(body.querySelector('.notice.t-danger[role="alert"]')?.textContent, "Wollipog is unavailable", scenario.name);
+      assert.ok(buttonNamed("Retry Reconciliation") === undefined, `${scenario.name}: no stale retry on the new failure`);
+      assert.equal(calls.closes, 0, scenario.name);
+    } finally {
+      await view.unmount();
+    }
+  }
+});
+
+test("a second removal press before the busy state renders is refused", async () => {
+  for (const scenario of mutationCases.filter((candidate) => candidate.removal)) {
+    const pending = deferred<void>();
+    const { view, calls } = await mountMutation(scenario, () => pending.promise, async () => null);
+    try {
+      const control = scenario.control()!;
+      // Both clicks land in one act, so the second reaches the handler before React commits busy.
+      await act(async () => {
+        control.click();
+        control.click();
+        await Promise.resolve();
+      });
+      assert.equal(calls.removes.length, 1, `${scenario.name}: one removal`);
+      await act(async () => { pending.resolve(); await pending.promise; });
+      assert.equal(calls.closes, 1, scenario.name);
+    } finally {
+      await view.unmount();
+    }
+  }
+});
+
 test("a mutation stays in flight through its 409 read and refuses duplicate submissions until it settles", async () => {
   for (const scenario of withReminder) {
     const original = scenario.reminder!;
@@ -1644,7 +1692,7 @@ test("a mutation stays in flight through its 409 read and refuses duplicate subm
       assert.equal(calls.reads, 1, scenario.name);
       assert.equal(body.querySelector(".snooze-reconciling")?.textContent, "Loading the current reminder…", scenario.name);
       assert.equal(control.getAttribute("aria-busy"), "true", `${scenario.name}: busy through the read`);
-      assert.equal(progressOf(control), scenario.progress, scenario.name);
+      assert.deepEqual(progressAnnouncements(), [scenario.progress], scenario.name);
       assert.equal(scenario.other()?.disabled, true, `${scenario.name}: the other mutation stays locked`);
       assert.equal(buttonNamed("Cancel")?.disabled, true, scenario.name);
 
@@ -1664,7 +1712,7 @@ test("a mutation stays in flight through its 409 read and refuses duplicate subm
 
       await act(async () => { read.resolve(newerRevision(original)); await read.promise; });
       assert.equal(control.getAttribute("aria-busy"), null, `${scenario.name}: settles after the read`);
-      assert.equal(progressOf(control), "", scenario.name);
+      assert.deepEqual(progressAnnouncements(), [], scenario.name);
       assert.equal(buttonNamed("Cancel")?.disabled, false, scenario.name);
       assert.match(alertText(), /updated in another client/i, scenario.name);
       assert.equal(calls.closes, 0, scenario.name);
