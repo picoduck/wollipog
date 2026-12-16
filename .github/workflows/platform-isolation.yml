@@ -218,9 +218,10 @@ jobs:
           exit 1
 
       # A provider's TMPDIR must be writable under its real bwrap boundary (#4150), or Codex's inner
-      # sandbox panics on its mount registry lock. The real-Codex variant needs a Codex install, so
+      # sandbox panics on its mount registry lock. Both providers also need writable Bun temp and
+      # cache directories on launch and relaunch (#5187). The real-Codex variant needs Codex, so
       # this job leaves it out by name rather than skipping it.
-      - name: Verify Provider TMPDIR Inside the Bubblewrap Boundary
+      - name: Verify Provider TMPDIR and Bun Storage Inside the Bubblewrap Boundary
         if: startsWith(matrix.os, 'ubuntu-')
         shell: bash
         run: |
@@ -228,8 +229,8 @@ jobs:
           bash scripts/configure-ci-bubblewrap.sh
           output=$(node --import tsx --test --test-reporter=tap --test-skip-pattern='real codex sandbox' apps/runner/src/bwrap-temporary-directory.integration.test.ts < /dev/null)
           printf '%s\n' "$output"
-          if printf '%s' "$output" | grep -q '^# skipped 0$' && printf '%s' "$output" | grep -q '^# pass 2$'; then exit 0; fi
-          echo "the bubblewrap TMPDIR test must run both cases rather than skip on this job" >&2
+          if printf '%s' "$output" | grep -q '^# skipped 0$' && printf '%s' "$output" | grep -q '^# pass 4$'; then exit 0; fi
+          echo "all four bubblewrap TMPDIR and Bun storage cases must pass with zero skips" >&2
           exit 1
 
       # The injected CLI from inside a sandbox built like Codex's network-off worker sandbox (#3270):

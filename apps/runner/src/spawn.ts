@@ -562,8 +562,12 @@ export function bwrapPathMayBeWritable(options: readonly string[], path: string)
   return writable;
 }
 
-/** Temporary-directory variables POSIX tools read, `TMPDIR` first. */
-const POSIX_TEMP_ENV = ["TMPDIR", "TMP", "TEMP"] as const;
+// Bun can fail staging packages under a read-only HOME even with a writable TMPDIR (#5187).
+// Supply both paths on every fresh namespace. Bun creates the cache on first use.
+const BUN_DEFAULTS: Readonly<Record<string, string>> = {
+  BUN_TMPDIR: "/tmp",
+  BUN_INSTALL_CACHE_DIR: "/tmp/bun-cache",
+};
 
 /**
  * Point each set temporary-directory variable that the sandbox leaves read-only at its private
@@ -578,9 +582,13 @@ export function bwrapTemporaryEnvironment(
   options: readonly string[],
 ): Record<string, string> {
   const overrides: Record<string, string> = {};
-  for (const key of POSIX_TEMP_ENV) {
+  for (const key of ["TMPDIR", "TMP", "TEMP", ...Object.keys(BUN_DEFAULTS)]) {
     const value = env[key];
-    if (value === undefined) continue;
+    const fallback = BUN_DEFAULTS[key];
+    if (value === undefined) {
+      if (fallback) overrides[key] = fallback;
+      continue;
+    }
     const spellings = [value];
     try {
       const real = realpathSync(value);
@@ -588,7 +596,7 @@ export function bwrapTemporaryEnvironment(
     } catch {
       // A missing directory is judged by its lexical path; the provider creates it if it can.
     }
-    if (!spellings.every((spelling) => bwrapPathWritable(options, spelling))) overrides[key] = "/tmp";
+    if (!spellings.every((spelling) => bwrapPathWritable(options, spelling))) overrides[key] = fallback ?? "/tmp";
   }
   return overrides;
 }

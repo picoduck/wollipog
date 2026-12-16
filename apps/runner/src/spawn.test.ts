@@ -761,18 +761,21 @@ test("bwrapPathMayBeWritable counts what the provider could create and treats th
     "the command after -- is not a bwrap option");
 });
 
-test("bwrapTemporaryEnvironment points only an unwritable temporary directory at the private /tmp", async () => {
+test("bwrapTemporaryEnvironment preserves writable paths and supplies private Bun defaults", async () => {
   const args = buildBwrapArgs({ command: "/usr/bin/codex", args: ["app-server"], cwd: "/work/tree" }, await codexBwrapIsolation());
+  const bun = { BUN_TMPDIR: "/tmp", BUN_INSTALL_CACHE_DIR: "/tmp/bun-cache" };
   const overrides = bwrapTemporaryEnvironment({
     TMPDIR: "/var/lib/wollipog/runner/helper-staging", TMP: "/work/tree/.scratch", HOME: "/home/me",
   }, args);
-  assert.deepEqual(overrides, { TMPDIR: "/tmp" });
+  assert.deepEqual(overrides, { ...bun, TMPDIR: "/tmp" });
+  assert.deepEqual(bwrapTemporaryEnvironment({ BUN_TMPDIR: "/var/tmp", BUN_INSTALL_CACHE_DIR: "/home/me/.bun" }, args), bun);
+  assert.deepEqual(bwrapTemporaryEnvironment({ BUN_TMPDIR: "/work/tree", BUN_INSTALL_CACHE_DIR: "/work/tree/cache" }, args), {});
   // The regression the issue asks for: $TMPDIR, as the provider will see it, is writable.
   assert.equal(bwrapPathWritable(args, overrides.TMPDIR!), true);
-  assert.deepEqual(bwrapTemporaryEnvironment({ TMPDIR: "/work/tree" }, args), {},
+  assert.deepEqual(bwrapTemporaryEnvironment({ TMPDIR: "/work/tree" }, args), bun,
     "an Orchestrator's writable scratch cwd stays its TMPDIR");
-  assert.deepEqual(bwrapTemporaryEnvironment({}, args), {}, "an unset TMPDIR already resolves to /tmp");
-  assert.deepEqual(bwrapTemporaryEnvironment({ TMPDIR: "", TEMP: "/var/tmp" }, args), { TMPDIR: "/tmp", TEMP: "/tmp" });
+  assert.deepEqual(bwrapTemporaryEnvironment({}, args), bun, "an unset TMPDIR already resolves to /tmp");
+  assert.deepEqual(bwrapTemporaryEnvironment({ TMPDIR: "", TEMP: "/var/tmp" }, args), { ...bun, TMPDIR: "/tmp", TEMP: "/tmp" });
 });
 
 test("spawnAgent hands a bwrap provider a writable TMPDIR instead of the runner's read-only one", {
