@@ -30,7 +30,7 @@ function fixture(path = ":memory:", historyEpoch = 1) {
   }
   const snapshot: SessionSnapshot = { id: "session", agentId: "claude", workspaceId: null, driver: "claude-code", title: "Fixture", status: "idle", config: {}, useWorktree: false, worktreePath: null, preview: null, pendingApproval: null, costUsd: 0.04, tokensIn: 40, tokensOut: 4, seq: 4, historyEpoch, createdAt: now, updatedAt: now };
   const correct = (offset: number) => { const input = evidence(offset); return applyClaudeReconciliation(db, principal, input, previewClaudeReconciliation(db, principal, input).digest); };
-  return { db, now, snapshot, evidence, correct };
+  return { db, now, snapshot, events, evidence, correct };
 }
 function repairEvidence(db: ControlPlaneDb, snapshot: SessionSnapshot) {
   return { ...exportClaudeRepairCheckpoint(db, principal, "session"), importAuthorized: true, sourceSha256: "f".repeat(64), runner: {
@@ -55,9 +55,12 @@ for (const driver of ["claude-code", "codex-app-server"] as const) for (const co
     store.create({ sessionId: "session", agentId: "claude", workspaceId: "repo", repoPath: root,
       worktreePath: null, driver: "claude-code", command: "claude", args: [], env: {}, context: { kind: "native" },
       agentSessionId: "old-conversation", status: "idle", title: "Fixture", config: {},
-      costUsd: corrupt.costUsd, tokensIn: corrupt.tokensIn, tokensOut: corrupt.tokensOut, seq: corrupt.seq, logEpoch: 1,
+      costUsd: corrupt.costUsd, tokensIn: corrupt.tokensIn, tokensOut: corrupt.tokensOut, seq: 0, logEpoch: 1,
       costReconciliationRevision: corrupt.costReconciliationRevision, costReconciliationIdentity: corrupt.costReconciliationIdentity,
       costReconciliationDeltaUsd: corrupt.costReconciliationDeltaUsd, preview: null, pendingApproval: null, createdAt: f.now, updatedAt: f.now });
+    for (const event of f.events) store.appendEvent("session", event.payload, event.ts);
+    store.flush("session");
+    assert.equal(store.readMeta("session")!.seq, corrupt.seq);
     const factory = (_kind: unknown, options: { resumeId?: string }) => ({ initialize: async () => {}, newSession: async () => {}, close: async () => {},
       prompt: async () => "end_turn", cancel() {}, dispose() {}, setConfig() {}, resolvePermission: () => false,
       agentSessionId: () => options.resumeId ?? "fresh-conversation" });
