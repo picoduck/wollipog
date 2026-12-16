@@ -9436,6 +9436,7 @@ export class SessionManager {
     // Worktree setup has RESOLVED (created, or one of the in-place fallbacks above) — unblock
     // Files/shells root resolution in the same patch that records the outcome.
     meta.worktreePending = false;
+    const launchSelection = this.worktreeSelectionRevisions.get(spec.sessionId);
     let launchStateFinalized = false;
     await this.runWorktreeOperation(spec.sessionId, async () => {
       const latest = this.store.readMeta(spec.sessionId);
@@ -9618,8 +9619,10 @@ export class SessionManager {
       // pointing at it, so the reported error is about a tree the user can still inspect.
       const unverified = this.worktreeVerificationRefusals.get(spec.sessionId) === launchGeneration;
       this.worktreeVerificationRefusals.delete(spec.sessionId);
-      // The session never started; if WE just created its worktree, it's garbage — reap it.
-      if (worktree && worktreeOwnedByLaunch && !deleted && !unverified) {
+      // A selection during preparation took ownership of the inventory. A failed retry must
+      // neither clear that selection nor roll back the originally materialized tree (#1332).
+      if (worktree && worktreeOwnedByLaunch && !deleted && !unverified &&
+          this.worktreeSelectionRevisions.get(spec.sessionId) === launchSelection) {
         const cleanup = launchWorktreeCleanup();
         cleanup.checkpointGenerationDisposable = true;
         await this.journalLaunchRollback(cleanup, launchSetupEnded);
@@ -10867,24 +10870,38 @@ export class SessionManager {
     /** The relaunch after a worktree switch (#4902). Its conversation and history are intact, so a
      * failure leaves the session idle with the error, where the next message or Restart retries,
      * rather than Failed. Setup failures keep their own Retry Setup state either way. */
-    options: { recoverableFailure?: boolean } = {},
+    options: { worktreeRebind?: boolean } = {},
   ): Promise<boolean> {
-    // A cache hit can expose the store's own object. Prepare only a launch-local copy.
-    const meta = structuredClone(storedMeta);
-    this.reconcileRecordedAcpServers(meta);
-    // Launch preparation's provider-HOME reference (#3238). A launch that reaches its driver
-    // reference settles it there; every path that gives up earlier settles it on the way out.
-    const preparationHome = this.launchPreparationProviderHome();
-    const waitGeneration = this.providerHomeWaitLaunches.get(meta.sessionId);
+    const { sessionId } = storedMeta;
+    const waitGeneration = this.providerHomeWaitLaunches.get(sessionId);
     const providerHomeWait = waitGeneration !== undefined && waitGeneration === launchGeneration
-      ? this.providerHomeWaiter(meta, launchGeneration)
+      ? this.providerHomeWaiter(storedMeta, launchGeneration)
       : undefined;
     try {
-      return await this.launchPrepared(meta, resumeId, launchGeneration, approvedAuthentication, preparationHome,
-        providerHomeWait, options.recoverableFailure === true);
+      while (this.launchIsCurrent(sessionId, launchGeneration)) {
+        // Each attempt needs its own copy and HOME scope. Setup environment, command discovery
+        // and isolation all depend on the captured worktree and cannot follow a change of cwd.
+        const meta = structuredClone(storedMeta);
+        this.reconcileRecordedAcpServers(meta);
+        const preparationHome = this.launchPreparationProviderHome();
+        try {
+          const result = await this.launchPrepared(meta, resumeId, launchGeneration, approvedAuthentication,
+            preparationHome, providerHomeWait, options.worktreeRebind === true);
+          if (result !== "worktree_changed") return result;
+          // An account transfer may have retired an unused Codex thread during preparation.
+          // Do not resurrect it on retry. A folder-specific ACP handoff is recomputed instead.
+          if (meta.driver === "codex-app-server" && resumeId === meta.providerUnstartedThreadId &&
+              meta.agentSessionId === null) resumeId = undefined;
+        } finally {
+          await preparationHome.settle();
+        }
+        const latest = this.store.readMeta(sessionId);
+        if (!latest) return false;
+        storedMeta = latest;
+      }
+      return false;
     } finally {
-      if (providerHomeWait) this.endProviderHomeWait(meta.sessionId, launchGeneration);
-      await preparationHome.settle();
+      if (providerHomeWait) this.endProviderHomeWait(sessionId, launchGeneration);
     }
   }
 
@@ -10966,13 +10983,13 @@ export class SessionManager {
     approvedAuthentication: ApprovedProviderAuthentication | undefined,
     preparationHome: LaunchProviderHomeScope,
     providerHomeWait?: ProviderHomeWaiter,
-    recoverableFailure = false,
-  ): Promise<boolean> {
+    worktreeRebind = false,
+  ): Promise<boolean | "worktree_changed"> {
     const launchStarted = Date.now();
     const sessionId = meta.sessionId;
-    // See `launch`'s `recoverableFailure`: the generic failure exits below report through this.
+    // See `launch`'s `worktreeRebind`: the generic failure exits below report through this.
     const failLaunch = (message: string, launchFailure?: SessionLaunchFailureCode): void => {
-      if (recoverableFailure) this.emitStatus(sessionId, "idle", message);
+      if (worktreeRebind) this.emitStatus(sessionId, "idle", message);
       else this.emitStatus(sessionId, "failed", message, undefined, undefined, false, launchFailure);
     };
     if (!this.launchIsCurrent(sessionId, launchGeneration)) return false;
@@ -10994,7 +11011,7 @@ export class SessionManager {
       : null;
     // The single capture boundary every launch path crosses — start, resume, queued app-server
     // recovery, and worktree rebind all arrive here. This generation owns exactly this path from
-    // now until it finishes, whatever the selection does next; a launch with no worktree drops any
+    // now until it finishes or restarts preparation after a selection. A launch with no worktree drops any
     // claim its own preparation made.
     if (worktree) this.recordLaunchingWorktreePath(sessionId, launchGeneration, worktree.path);
     else this.forgetLaunchingWorktreePath(sessionId, launchGeneration);
@@ -11282,9 +11299,27 @@ export class SessionManager {
         if (repository !== preparedScope.repository.toLowerCase()) throw new Error("Launch repository differs from the authorized campaign issue scope; restore the campaign repository before restarting");
         if (!this.launchIsCurrent(sessionId, launchGeneration)) throw new Error("session launch changed during repository verification");
       }
+      // Last synchronous boundary before driver construction and active publication. A selection
+      // made during preparation had no live provider to notify (#1332). Start over under this
+      // generation before creating a conversation that may not support resuming elsewhere.
+      // A worktree rebind already owns its own follow-up handoff and retirement fences.
+      const latest = this.store.readMeta(sessionId);
+      if (!worktreeRebind && latest?.worktreePath &&
+          (!worktree || !sameWorktreePath(meta.context, worktree.path, latest.worktreePath))) {
+        if (launchHome) {
+          await this.releaseProviderHomeReference(launchHome);
+          launchHome = null;
+        }
+        if (worktreeLeaseOwner) this.store.releaseWorktreeLease(sessionId, worktreeLeaseOwner);
+        await this.cancelNewCloudHandoff(meta, hadCloudHandoffBeforeLaunch, "worktree selection changed", launchGeneration);
+        if (!hadCloudHandoffBeforeLaunch && meta.cloudAdapterHandoffKey) {
+          throw new Error("could not retire the cloud handoff for the previous worktree");
+        }
+        return "worktree_changed";
+      }
       // Scope synchronization can finish during any preparation or provider-home wait.
       // Refresh at the last synchronous boundary before the driver captures its live policy.
-      const stored = this.store.readMeta(sessionId)?.orchestrator;
+      const stored = latest?.orchestrator;
       const authoritativeScope = stored?.issueScope;
       if (meta.orchestrator && authoritativeScope && authoritativeScope.revision > (meta.orchestrator.issueScope?.revision ?? 0)) {
         meta.orchestrator.issueNumbers = [...authoritativeScope.issueNumbers];
@@ -11684,7 +11719,7 @@ export class SessionManager {
         .filter((path) => path !== cwd && !!isolation.writableBinds?.some((bind) => bind.target === path))
       : [];
     const entry: ActiveSession = {
-      ...(recoverableFailure ? { recoverableLaunch: true as const } : {}),
+      ...(worktreeRebind ? { recoverableLaunch: true as const } : {}),
       ...(meta.driver === "acp" && !resumeId
         ? { freshConversation: { cwd, ...(replacedConversationCwd ? { handoffFrom: replacedConversationCwd } : {}) } }
         : {}),
@@ -17784,7 +17819,7 @@ export class SessionManager {
       try {
         launched = await this.launch(
           { ...fresh, worktreePath: verifiedWorktreePath }, resumeId, launchGeneration, undefined,
-          { recoverableFailure: true },
+          { worktreeRebind: true },
         );
       } catch (error) {
         // launch() contains expected preparation/driver failures. This final boundary keeps an
