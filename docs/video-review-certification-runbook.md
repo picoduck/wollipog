@@ -10,7 +10,8 @@ them; every route below refuses a Session credential.
 
 ## Prerequisites
 
-- The deployed control plane and runner include PR C, PR D and PR E.
+- The deployed control plane and runner include PR C, PR D and PR E and support
+  `ownerRule` on `request_workflow_decision` (#4241, control-plane protocol v296 or later).
 - The reviewer machine is a non-root Linux runner with unprivileged user namespaces and a Node
   runtime (not a single-executable runner).
 - It has a native Claude Code agent on CLI `2.1.296` offering `claude-opus-5-5` at `high` effort.
@@ -52,13 +53,36 @@ them; every route below refuses a Session credential.
    `oracleCommitmentSha256`. Do not open, paste or attach `oracle.json` anywhere an agent can read it
    until step 6. Never reuse a challenge, a fixture recipe or an earlier oracle.
 
-3. **Attach the three captures as UI evidence.** Launch a Full Control campaign yourself, with UI
-   Evidence Approval delegated and its root on the attested Claude Code agent at `claude-opus-5-5`, so
-   that its evidence envelope names that reviewer under provider `claude-code`. A child Session
-   attaches each `.webm` as a private Session artifact and requests one `ui_evidence_approval` gate
-   per capture, with the exact `artifactId`, `video/webm` and `sha256` from `challenge.json`. While
-   no proof exists, each video gate is Human-owned. Leave the gates pending and keep the child Session
-   running until the runs finish, because a pending gate needs a live child.
+3. **Attach the three captures as UI evidence.** Launch a Full Control campaign yourself with UI
+   Evidence Approval delegated, private Session uploads authorized and the reviewer disclosure
+   accepted. Use the attested native Claude Code agent at `claude-opus-5-5` for the root and a
+   native Claude Code child that also advertises the paced contract. Check that the evidence
+   envelope names the exact reviewer under provider `claude-code`. Assign the child the in-scope
+   certification issue on the repository with the attested reviewer. Allow enough campaign budget
+   and concurrency for the root, child and one reviewer at a time.
+
+   Only the Human operator reviews and resolves the three certification gates.
+   Full Control normally keeps even uncertified video with the Orchestrator. For these three
+   captures, have the child attach each `.webm` as a private Session artifact and call
+   `request_workflow_decision` separately for each one. Use distinct request IDs and resource keys.
+   Take `artifactId`, `mediaType` (`video/webm`) and `sha256` from the attachment receipt and check
+   the digest against the matching `captures[].sourceSha256` in `challenge.json`. Put the item and
+   its `evidenceId` in `resourceSnapshot.evidence` under category `ui_evidence_approval`. Include
+   this top-level field alongside `resourceSnapshot` in each request.
+
+   ```json
+   {
+     "ownerRule": {
+       "source": "docs/video-review-certification-runbook.md",
+       "quote": "Only the Human operator reviews and resolves the three certification gates."
+     }
+   }
+   ```
+
+   Read back each occurrence before preview. Verify that `authority` is `human`,
+   `authorityEvaluation.reason` is `owner_kept` and `status` is `pending`. Stop if any check fails.
+   Keep the gates pending and the child running through inspection. Certification never
+   approves a UI gate.
 
 4. **Mint one permit per run.** Every call below is made signed in as you; Session credentials are
    refused. For each gate, first preview the exact scope. The server derives the capture with its
@@ -70,7 +94,8 @@ them; every route below refuses a Session credential.
      "privateOracleCommitmentSha256": "<step 2 oracleCommitmentSha256>" }
    ```
 
-   Check the returned `scope`:
+   Set `profile` to `candidate`, `paced` or `maximum` for the corresponding capture.
+   Check the returned `scope`.
    - `gate.authority` is `human` and its status is `pending`;
    - `source.sha256` is the capture's digest, and its frame count, size and duration match the
      profile;
@@ -112,7 +137,8 @@ them; every route below refuses a Session credential.
    - `pricingEvidenceSha256`: the sha256 of the current official pricing you checked.
    - `oracleIsolationEvidenceSha256`: the sha256 of the step 1 probe output.
    - Each boolean: `true` only if you verified it. `allSourceFramesDelivered` is checked against
-     `receiptCount`, and `blindOracleMatched` against the oracle comparison.
+     `receiptCount`, including a separate receipt for each repetition of an overlap frame across
+     delivery windows. Verify `blindOracleMatched` against the private oracle independently.
 
 7. **Record the proof.** Post the three completed `run` objects and their shared `target` to the
    Human-only ingress, signed in as the owner or admin who inspected them:
@@ -130,7 +156,7 @@ them; every route below refuses a Session credential.
 8. **Confirm.** Settings shows the machine as **Certified** with its dates. The proof expires 30
    days after recording. Re-certify before then with a fresh challenge (steps 1–7). A changed CLI,
    executable, namespace, key arrangement, model or effort changes the attestation, and the row
-   returns to **Not Certified**.
+   returns to **Not Certified**. Resolve the three certification gates yourself after inspection.
 
 ## On Failure
 

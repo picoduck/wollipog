@@ -12,7 +12,7 @@ import { composeHostingVideoEvidence, registerHostingVideoEvidenceRoutes } from 
 import { Hub } from "./hub.js";
 import type { AgentPrincipal, AuthPrincipal, HumanPrincipal } from "./identity.js";
 import { resolveOrchestratorCampaignPolicy } from "./orchestrator-settings.js";
-import { SessionsService, normalizeWorkflowDecisionSnapshot } from "./sessions.js";
+import { SessionsService } from "./sessions.js";
 import type { VideoPreparationResult } from "./video-evidence-preparation.js";
 import type { VideoReviewDecoder } from "./video-evidence-runtime.js";
 import { syntheticInspectedVideoRuns, syntheticMediaReviewerAttestation } from "./video-live-validation-test-fixture.js";
@@ -47,7 +47,7 @@ const syntheticDecoder: VideoReviewDecoder = {
   candidate: async () => ({ ok: false, code: "decoder_unavailable", reason: "No candidate decoder in this test.", retryable: false }),
 };
 
-async function harness(t: { after(fn: () => unknown): void }) {
+async function harness(t: { after(fn: () => unknown): void }, keepForOwner = true) {
   const db = ControlPlaneDb.open(":memory:");
   const identity = db.localIdentityContext();
   const owner: HumanPrincipal = { ...identity, kind: "human", actorId: identity.userId, role: "owner" };
@@ -96,14 +96,6 @@ async function harness(t: { after(fn: () => unknown): void }) {
   db.createArtifactBytes({ artifactId: "source", sessionId: "child", kind: "video", name: "Paced.webm", mimeType: "video/webm",
     encoding: "base64", sha256: sha(source), sizeBytes: source.length, createdBy: { kind: "agent", id: "child" },
     metadata: { purpose: "session_attachment" }, createdAt: 6 }, source);
-  const normalized = normalizeWorkflowDecisionSnapshot({ category: "ui_evidence_approval",
-    evidence: [{ evidenceId: "paced-capture", artifactId: "source", sha256: sha(source), mediaType: "video/webm" }] });
-  assert.ok(normalized.ok && normalized.data);
-  // No proof exists, so the video gate stays with the Human: the original occurrence is Human-owned.
-  assert.ok(db.createWorkflowDecision({ requestId: "synthetic-ui", occurrenceId: "paced-gate", sessionId: "child",
-    controllingSessionId: "root", category: "ui_evidence_approval", resourceKey: "synthetic", resourceSnapshot: normalized.data,
-    resourceDigest: sha(json(normalized.data)), policyRevision: boundary.revision, authority: "human", createdAt: 7 }));
-
   let now = Date.now();
   // `hold` parks every derivation forever, standing in for a process stopped between the reviewer's
   // commit and its dispatch. Nothing resolves it; a restart composes a fresh coordinator instead.
@@ -133,6 +125,17 @@ async function harness(t: { after(fn: () => unknown): void }) {
   let server = routes();
   const retired: Array<{ close(): void }> = [];
   t.after(async () => { await server.close(); video.delegated.close(); for (const old of retired) old.close(); db.close(); });
+  const gate = await sessions.createWorkflowDecisionWithVideo("child", {
+    requestId: "synthetic-ui", resourceKey: "synthetic",
+    ...(keepForOwner ? { ownerRule: { source: "docs/video-review-certification-runbook.md",
+      quote: "Only the Human operator reviews and resolves the three certification gates." } } : {}),
+    resourceSnapshot: { category: "ui_evidence_approval",
+      evidence: [{ evidenceId: "paced-capture", artifactId: "source", sha256: sha(source), mediaType: "video/webm" }] },
+  });
+  assert.ok(gate.ok && gate.data, gate.error);
+  assert.equal(gate.data.authority, keepForOwner ? "human" : "orchestrator");
+  if (keepForOwner) assert.equal(gate.data.authorityEvaluation?.reason, "owner_kept");
+  const { occurrenceId } = gate.data;
   /** A control-plane restart over the same database: a fresh composition and routes, attached to
    * Sessions and the hub unless `attach` is false (to exercise recovery on inspection alone). */
   const restart = async (attach = true) => {
@@ -148,7 +151,7 @@ async function harness(t: { after(fn: () => unknown): void }) {
     return { status: response.statusCode, body: response.json() as Record<string, any> };
   };
   const preview = (as: string | null = "owner", profile = "paced") => call(as, "POST", "/api/video-evidence/validation-permits/preview",
-    { occurrenceId: "paced-gate", evidenceId: "paced-capture", profile, privateOracleCommitmentSha256: commitment });
+    { occurrenceId, evidenceId: "paced-capture", profile, privateOracleCommitmentSha256: commitment });
   const mint = (as: string, previewed: Record<string, any>, expiresAt = now + 30 * 60_000, scopeSha256 = previewed.scopeSha256) =>
     call(as, "POST", "/api/video-evidence/validation-permits", { identity: previewed.identity, subject: previewed.subject,
       expectedScopeSha256: scopeSha256, expiresAt });
@@ -186,10 +189,18 @@ async function harness(t: { after(fn: () => unknown): void }) {
       criteria: [{ criterionId: "every_frame_in_order", outcome: "pass", observedFrameIndices: [0, 359], observation: "Synthetic." },
         { criterionId: "transient_overlays", outcome: "pass", observedFrameIndices: [42], observation: "Synthetic: a red rectangle at frame 42." }] } });
   };
-  return { db, get video() { return video; }, get sessions() { return sessions; }, sent, call, preview, mint, dispatches, runner, review,
+  return { db, occurrenceId, get video() { return video; }, get sessions() { return sessions; }, sent, call, preview, mint, dispatches, runner, review,
     owner, control, restart,
     advance: (ms: number) => { now += ms; }, now: () => now };
 }
+
+test("an uncertified Full Control video without the certification rule cannot enter validation", async (t) => {
+  const h = await harness(t, false);
+  const preview = await h.preview();
+  assert.equal(preview.status, 403, json(preview.body));
+  assert.equal(preview.body.code, "not_authorized");
+  assert.equal(h.dispatches().length, 0);
+});
 
 test("only an owner or admin reaches the validation routes; Session credentials and members are refused", async (t) => {
   const h = await harness(t);
@@ -255,7 +266,7 @@ test("a Human mints a permit for the exact previewed scope, runs it once, inspec
   assert.equal(await h.video.delegated.onDispatchReceipt("r", h.runner.accepted(dispatch)), true);
   // Before any proof exists, the run's own reviewer reaches the media routes; the owner routes still refuse.
   const prepare = await h.call("orchestrator", "POST", "/api/sessions/root/video-evidence-review/prepare",
-    { childSessionId: "child", occurrenceId: "paced-gate", evidenceId: "paced-capture" });
+    { childSessionId: "child", occurrenceId: h.occurrenceId, evidenceId: "paced-capture" });
   assert.equal(prepare.body.code, "live_validation");
   const verdict = await h.review(dispatch);
   assert.equal(verdict.status, 200, json(verdict.body));
