@@ -1,6 +1,6 @@
 # Durable automations
 
-Automations are control-plane-owned schedules and signed triggers for unattended session and workflow actions. They
+Automations are control-plane-owned schedules and signed triggers for unattended session actions. They
 persist in the same SQLite database as sessions, expose their execution history in the Automations
 view, and use the existing paired-device authentication boundary for every API mutation.
 
@@ -28,11 +28,59 @@ The same enabled switch is the master pause for signed webhook and chat-ops trig
 
 ## Actions, availability, and limits
 
-An automation can create a session, prompt an existing session, or start a workflow run. Stored
-actions are secret-free and image-free and must define finite positive cost and tool-call ceilings.
-For a workflow, both ceilings apply separately to every member session. A prompt action never raises
+An automation can create a session or prompt an existing session. Stored actions are secret-free
+and image-free and must define finite positive cost and tool-call ceilings. A prompt action never raises
 an existing session ceiling; the strictest existing, per-action, or automation ceiling wins, and an
 already-exhausted session fails without a prompt.
+
+### Capability admission at save
+
+Creating a `create_session` automation checks capability settings even if the new schedule is
+disabled. Updating one checks when the resulting schedule is enabled. The control plane checks
+explicit `request.config` settings against the advertised capabilities of the agent installation
+on the primary target and on every configured alternate. It uses the saved installation binding
+when present and the target's agent ID otherwise. Each installation must support the configured model, reasoning effort
+and permission mode. The check uses model-specific efforts when available and the installation's
+effort list otherwise. It also checks an explicit service tier.
+
+A **Latest** model family must resolve on every target. Campaign automations and automations using
+the `orchestrator` role, settings, or permission preset require a specific model. A **Latest**
+selection with an explicit execution target requires that target to be advertised as a host on
+every configured runner. These refusals also return HTTP `409`.
+
+An advertised incompatibility rejects the save with HTTP `409`. This example uses synthetic IDs
+and shows what the response includes for an unsupported effort. It omits prompts, credentials,
+and workspace paths.
+
+```json
+{
+  "error": "automation target \"runner-2/ws-1/agent-1\" cannot honor config: effort \"high\" is not supported by this agent installation"
+}
+```
+
+For mixed-version compatibility, missing capability metadata leaves ordinary settings permissive
+at this check. The `orchestrator` permission preset requires explicit advertised support when the
+installation is found. Separate launch requirements still apply. An existing schedule can be
+disabled with `enabled: false` after capability drift because that update skips capability
+admission. Re-enabling checks the settings again.
+
+Save-time admission uses the metadata available at the time of the edit. At dispatch the control
+plane resolves the selected target again and the session launch validates against current
+capabilities. If a saved setting has become unsupported, the launch can fail safely before
+starting the session and Run History records the failure. A target that becomes unavailable is
+handled by the configured runner policy.
+
+### Retired workflow-run action
+
+On versions that supported `workflow_run`, admission checked the effective worker installations
+and any configured orchestrator on the primary target and every alternate. An alternate's worker
+bindings overrode the request bindings for those roles, and an unbound role used its own agent ID.
+The alternate's orchestrator selection took precedence when present. Saved installation pins
+resolved to the installed agent IDs on each target.
+
+Current versions reject `workflow_run` on save. Existing workflow schedules were paused and retain
+their execution history. To replace one, create a scheduled Orchestrator campaign. See the
+[v0.37.0 release notes](./release-notes-v0.37.0.md).
 
 ### Scheduled Orchestrator campaigns
 
@@ -111,7 +159,7 @@ active and authorized. Another person's edits or trigger credentials invalidate 
 launches; review and recreate that schedule to establish a new author. Capability drift, unsupported
 accounting and repository changes fail visibly instead of falling back to ordinary sessions.
 Older control planes reject the added fields; supported runner campaign/accounting capabilities are
-checked at save and launch. Existing session and workflow automations retain their behavior.
+checked at save and launch.
 
 The root, authority, allowance, original task ledger and exact durable launch command commit in one
 transaction. Recovery activates that retained command and allowance generation without recreating
@@ -130,14 +178,12 @@ Runner policy is explicit:
 Concurrency can wait, record a skip, or run parallel actions. Parallel prompt-existing-session is
 rejected because two turns cannot safely share one provider session, and a prompt occurrence remains
 unclaimed until its target session is idle. Accepted actions reconcile to
-success or failure from their durable session or workflow status. A validated runner governance
+success or failure from their durable session status. A validated runner governance
 report instead records `ceiling_paused`, with `governancePause` naming its session, trip ID,
 `cost_budget` or `max_tool_calls`, configured threshold and observed value. This is a receipt of
 interrupted work, not a claim that no output exists; the session's approval card remains available
 to continue or stop it. Run History and Run Details show a warning and the configured ceiling.
-Workflow pauses retain failure cleanup semantics: pending sibling commands are terminalized,
-active sibling turns receive cancellation, and the workflow instance finishes before the execution
-releases its concurrency slot. Matching requires a started command or workflow attempt and the exact
+Matching requires a started command and the exact
 runner trip's authenticated audit record at or after that start and the execution claim. Retained
 cards from earlier work cannot classify an undelivered occurrence, and later turns' reports cannot
 classify a completed command. Terminal executions cannot gain
@@ -165,8 +211,7 @@ This is **exactly-once runner acceptance**, not an overclaim of exactly-once pro
 Acceptance, actual start, and exact-command completion are separate monotonic receipts. If a runner
 dies after provider submission begins and provider evidence cannot prove the outcome, the receipt
 becomes `uncertain` and is never automatically replayed. Prompt automations settle only from their
-matching command receipt, not from an unrelated session becoming idle. Workflow runs use a stable
-command per member and retain the workflow instance as their overall completion boundary.
+matching command receipt, not from an unrelated session becoming idle.
 
 The box-wide journal serializes ownership with a per-command lock and a live process lease. It
 fsyncs new records and parent-directory entries before acceptance, and fsyncs the command-tagged
@@ -211,6 +256,9 @@ Authenticated routes are:
 - `GET /api/automations/:id`
 - `PUT /api/automations/:id`
 - `DELETE /api/automations/:id`
+
+See [capability admission at save](#capability-admission-at-save) for the compatibility checks and
+HTTP `409` response on create and update.
 
 Trigger management adds authenticated routes under `/api/automations/:id/triggers`. Signed delivery
 uses the separate `/hooks/v1/automation-triggers/:triggerId` HMAC boundary; it does not use the
