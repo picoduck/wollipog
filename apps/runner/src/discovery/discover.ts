@@ -20,6 +20,7 @@ import type {
   AgentSlashCommand,
 } from "@wollipog/protocol";
 import { AcpClient } from "../acp.js";
+import { spawnDiscoveryProbe } from "./probes.js";
 import type { CodexProbeObserver } from "../codex-probe.js";
 import { capabilitiesFor } from "../catalog.js";
 import {
@@ -100,7 +101,7 @@ export async function probeConfiguredAcpAgent(
       onStderr: (text) => { if (text.startsWith("spawn error:")) spawnFailed = true; },
       onExit: () => { exited = true; },
       onAcpCapabilities: (value) => { capabilities = value; },
-    });
+    }, { spawn: spawnDiscoveryProbe });
     await Promise.race([
       client.initialize(),
       new Promise<never>((_, reject) => {
@@ -703,10 +704,12 @@ export async function discoverAgents(options: Pick<ConfiguredAcpProbeOptions, "a
   // adopt the PATH-first installation even when its version/update probe finishes last.
   const nativeSlots: AgentDefinition[][][] = KNOWN.map(() => []);
 
+  // Runner integration tests opt out of host discovery, or supply only fixture providers.
+  const fixtureBin = process.env.WOLLIPOG_TEST_PROVIDER_BIN;
   // Native host.
   await Promise.all(
     KNOWN.map(async (k, knownIndex) => {
-      const bins = await resolveNativeCandidates(k.bin);
+      const bins = await resolveNativeCandidates(k.bin, fixtureBin);
       if (bins.length === 0) {
         if (k.bin === "codex") nativeSlots[knownIndex]![0] = [unavailableCodexAgentDefinition("codex", "Codex", { kind: "native" })];
         if (k.bin === "claude") nativeSlots[knownIndex]![0] = [unavailableClaudeAgentDefinition("claude-code", "Claude Code", { kind: "native" })];
@@ -860,7 +863,7 @@ export async function discoverAgents(options: Pick<ConfiguredAcpProbeOptions, "a
   );
 
   // Each WSL distro (Windows only; empty elsewhere).
-  const distros = await listWslDistros();
+  const distros = fixtureBin === undefined ? await listWslDistros() : [];
   const wslSlots: AgentDefinition[][][][] = distros.map(() => KNOWN.map(() => []));
   await Promise.all(
     distros.flatMap((distro, distroIndex) =>

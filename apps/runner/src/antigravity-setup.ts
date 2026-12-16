@@ -961,7 +961,7 @@ export class AntigravitySetupSupervisor {
       const path = await this.options.resolveExecutable();
       return path ? [path] : [];
     }
-    return (await resolveNativeCandidates("agy")).map((candidate) => candidate.path);
+    return (await resolveNativeCandidates("agy", process.env.WOLLIPOG_TEST_PROVIDER_BIN)).map((candidate) => candidate.path);
   }
 
   /** Read Google's latest release when `mode` asks for it. Resolves to whether it recorded a

@@ -22,6 +22,13 @@ pnpm build
 
 Run `pnpm check:rust` when changing the Tauri application. Run the relevant Playwright coverage for user-interface changes.
 
+Integration tests that start a runner should use `transportRunnerEnvironment` from
+`apps/runner/src/fixtures/transport-runner-environment.ts`. It sets the test-only
+`WOLLIPOG_TEST_PROVIDER_BIN` to an empty string to disable installed provider discovery and
+its model probes, including WSL. To exercise discovery, set it on the child to an absolute
+directory containing only test-owned fake providers. Explicitly configured agents still run,
+so use fixture commands for those too. Leave the variable unset on real runners.
+
 ## Pull Requests
 
 - Keep each pull request scoped to one coherent change.

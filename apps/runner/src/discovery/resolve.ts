@@ -16,6 +16,8 @@ import { delimiter, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import type { AgentContext } from "@wollipog/protocol";
 import { windowsCommandSpec } from "../windows-cmd.js";
 import { startCodexProbe } from "../codex-probe.js";
+import type { AgentProcess } from "../spawn.js";
+import { discoveryStopped, trackDiscoveryProbe } from "./probes.js";
 import type { CodexProbeObserver } from "../codex-probe.js";
 
 const isWindows = platform() === "win32";
@@ -57,6 +59,9 @@ export function run(
   opts: { timeoutMs?: number; env?: Record<string, string>; replaceEnv?: boolean; maxBuffer?: number;
     trackDescendants?: boolean } & CodexProbeObserver = {},
 ): Promise<ExecResult> {
+  if (opts.trackDescendants && discoveryStopped()) {
+    return Promise.resolve({ code: 1, stdout: "", stderr: "", errorCode: "ECANCELED" });
+  }
   if (opts.trackDescendants && !isWindows) return runTrackedDiscoveryProbe(file, args, opts);
   return new Promise((resolve) => {
     let spec;
@@ -66,7 +71,7 @@ export function run(
       resolve({ code: 1, stdout: "", stderr: (error as Error).message, errorCode: "EINVAL" });
       return;
     }
-    execFile(
+    const child = execFile(
       spec.file,
       spec.args,
       {
@@ -92,6 +97,8 @@ export function run(
         });
       },
     );
+    // Windows execFile always pipes all three streams. POSIX uses startCodexProbe below.
+    if (opts.trackDescendants) trackDiscoveryProbe(child as AgentProcess);
     opts.onProcess?.(Promise.resolve(false));
   });
 }
@@ -109,6 +116,8 @@ async function runTrackedDiscoveryProbe(
   catch (error) { return { code: 1, stdout: "", stderr: "", errorCode: (error as NodeJS.ErrnoException).code ?? "SPAWN_FAILED",
     provenProcessTreeExit: false }; }
   const { child } = probe;
+  // Without an injected spawner startCodexProbe always returns an AgentProcess.
+  trackDiscoveryProbe(child as AgentProcess);
   const result = await new Promise<ExecResult>((resolve) => {
     const stdout: Buffer[] = [];
     const stderr: Buffer[] = [];
@@ -343,7 +352,7 @@ export function isProjectLocalExecutable(path: string, realPath: string, cwd: st
 
 /** Enumerate every plausible native installation, including user-local copies hidden by an SSH
  * runner's non-login PATH. No project-local PATH entry is executed during discovery. */
-export async function resolveNativeCandidates(name: string): Promise<ResolvedBinary[]> {
+export async function resolveNativeCandidates(name: string, onlyDirectory?: string): Promise<ResolvedBinary[]> {
   if (!/^[a-z][a-z0-9-]*$/i.test(name)) return [];
   const hits: ResolvedBinary[] = [];
   const add = (path: string, via: ResolvedBinary["via"]) => {
@@ -368,6 +377,14 @@ export async function resolveNativeCandidates(name: string): Promise<ResolvedBin
     const identity = nativeLaunchIdentity(launch);
     if (identity) hits.push({ path, via, launch, identity });
   };
+
+  // A restricted search must not fall back to host installations, even on a miss.
+  if (onlyDirectory !== undefined) {
+    if (isAbsolute(onlyDirectory)) {
+      for (const candidate of candidateNames(name)) add(join(onlyDirectory, candidate), "path");
+    }
+    return hits;
+  }
 
   // The runner's PATH order determines only the default, never the complete candidate set.
   for (const dir of (process.env.PATH ?? "").split(delimiter)) {
