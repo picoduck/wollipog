@@ -26,6 +26,7 @@ import {
   usesOrchestratorPresetPermissions,
   type AcpMcpStdioServer,
   type AgentContext,
+  type AgentControlCredentialRegisteredMessage,
   type AgentDefinition,
   type RunnerProtocolCapability,
   type SessionLaunchSpec,
@@ -201,7 +202,7 @@ export function agentControlRegistrationsToResend(
 /** Consume one control-plane answer and report whether it is stale: it names a superseded
  * credential, or it answers a frame sent before the current fence was armed. A stale answer must
  * neither ready nor revoke the current credential. */
-export function isStaleAgentControlAnswer(configDir: string, sessionId: string, tokenHash: string): boolean {
+function isStaleAgentControlAnswer(configDir: string, sessionId: string, tokenHash: string): boolean {
   if (!isCurrentAgentControlCredential(configDir, sessionId, tokenHash)) return true;
   const answers = registrationAnswers.get(sessionId);
   if (!answers || answers.tokenHash !== tokenHash) return false;
@@ -1210,6 +1211,28 @@ export function markAgentControlCredentialReady(configDir: string, sessionId: st
   }
   protectedWrite(agentControlReadyPath(configDir, sessionId), tokenHash);
   unacknowledgedRegistrations.delete(sessionId);
+}
+
+/** Apply the socket answer before resolving any launch waiter. */
+export function applyAgentControlRegistrationAnswer(
+  configDir: string,
+  message: AgentControlCredentialRegisteredMessage,
+): "stale" | "ready" | "suspended" | "rejected" {
+  const { sessionId, tokenHash } = message;
+  if (isStaleAgentControlAnswer(configDir, sessionId, tokenHash)) return "stale";
+  if (message.accepted) {
+    markAgentControlCredentialReady(configDir, sessionId, tokenHash);
+    return "ready";
+  }
+  // A temporary refusal neither opens a launch fence nor retires the live binding.
+  // Its recovery registration stays queued for the next retry.
+  if (message.retryAfterRoleConversion === true) {
+    const registration = unacknowledgedRegistrations.get(sessionId);
+    if (!registration) return "stale"; // A prior answer already settled the retry.
+    if (registration.recovery) return "suspended";
+  }
+  markAgentControlCredentialRejected(configDir, sessionId);
+  return "rejected";
 }
 
 /** A rejected binding cannot remain callable or be accidentally reused on resume. */

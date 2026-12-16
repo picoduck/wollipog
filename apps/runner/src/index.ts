@@ -147,9 +147,8 @@ import {
   revalidateLiveAgentControl,
   defaultAgentControlHost,
   forgetAgentControlRegistrationAnswers,
-  isStaleAgentControlAnswer,
+  applyAgentControlRegistrationAnswer,
   noteAgentControlRegistrationSent,
-  markAgentControlCredentialReady,
   markAgentControlCredentialRejected,
   provisionAgentControl,
   relayAgentControlRequest,
@@ -3022,7 +3021,9 @@ function handleCommand(msg: ControlPlaneToRunner): void {
         // Registrations are re-sent until answered (#1841), so an answer can arrive after its
         // credential was superseded, torn down, or re-armed by a relaunch. It says nothing about
         // the current fence, which it must neither open nor revoke.
-        if (isStaleAgentControlAnswer(agentControlHost.configDir, msg.sessionId, msg.tokenHash)) {
+        const outcome = applyAgentControlRegistrationAnswer(agentControlHost.configDir, msg);
+        if (outcome === "suspended") break;
+        if (outcome === "stale") {
           if (pending) {
             clearTimeout(pending.timer);
             pendingAgentControlRegistrations.delete(pendingKey);
@@ -3030,11 +3031,7 @@ function handleCommand(msg: ControlPlaneToRunner): void {
           }
           break;
         }
-        // The existing retry queue retains this recovery while the control plane
-        // denies access. No acknowledgement or launch fence is opened here.
-        if (!msg.accepted && msg.retryAfterRoleConversion === true && !pending) break;
-        if (msg.accepted) {
-          markAgentControlCredentialReady(agentControlHost.configDir, msg.sessionId, msg.tokenHash);
+        if (outcome === "ready") {
           if (pending) {
             clearTimeout(pending.timer);
             pendingAgentControlRegistrations.delete(pendingKey);
@@ -3042,7 +3039,6 @@ function handleCommand(msg: ControlPlaneToRunner): void {
           }
         }
         else {
-          markAgentControlCredentialRejected(agentControlHost.configDir, msg.sessionId);
           if (pending) {
             clearTimeout(pending.timer);
             pendingAgentControlRegistrations.delete(pendingKey);

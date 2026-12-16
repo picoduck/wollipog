@@ -22,6 +22,7 @@ import {
   agentControlMcpConfigPath,
   agentControlCliPath,
   agentControlRegistrationsToResend,
+  applyAgentControlRegistrationAnswer,
   revalidateLiveAgentControl,
   agentControlTokenPath,
   agentControlReadyPath,
@@ -29,7 +30,6 @@ import {
   ORCHESTRATOR_PERMISSIONS_NEED_NEWER_WOLLIPOG,
   forgetAgentControlRegistrationAnswers,
   isCurrentAgentControlCredential,
-  isStaleAgentControlAnswer,
   noteAgentControlRegistrationSent,
   markAgentControlCredentialReady,
   markAgentControlCredentialRejected,
@@ -782,12 +782,10 @@ function staleAnswerHarness(sessionId: string) {
       if (entry.sessionId === launch.sessionId) outbox.push(entry.tokenHash);
     }
   };
-  // The control plane answers each written frame in order. Mirror index.ts: a stale answer is dropped.
-  const answer = () => {
-    if (!isStaleAgentControlAnswer(root, launch.sessionId, hashes[0]!)) {
-      markAgentControlCredentialReady(root, launch.sessionId, hashes[0]!);
-    }
-  };
+  const answer = (accepted = true, retryAfterRoleConversion?: true) =>
+    applyAgentControlRegistrationAnswer(root, {
+      type: "agent_control_credential_registered", sessionId, tokenHash: hashes[0]!, accepted, retryAfterRoleConversion,
+    });
   const relay = (status = 200) => relayAgentControlRequest(launch.sessionId, {
     key: launch.env[AGENT_CONTROL_RELAY_KEY_ENV]!, method: "GET", path: "/api/compatibility",
   }, AbortSignal.timeout(400), async () => new Response("{}", { status }));
@@ -798,6 +796,37 @@ function staleAnswerHarness(sessionId: string) {
   };
   return { hashes, wire, resend, answer, relay, provision, cleanup, launch };
 }
+
+test("a suspended recovery keeps the live relay and retries until the role change settles (#5188)", async () => {
+  const id = "s_suspended_recovery";
+  const harness = staleAnswerHarness(id);
+  const due = () => agentControlRegistrationsToResend(0).find((entry) => entry.sessionId === id);
+  try {
+    harness.provision();
+    harness.wire();
+    assert.equal(harness.answer(), "ready");
+    assert.equal((await harness.relay(401)).status, 401);
+    harness.wire();
+    assert.equal(harness.answer(false, true), "suspended");
+    assert.equal(due()?.recovery, "refused");
+    harness.resend();
+    harness.wire();
+    harness.resend();
+    harness.wire();
+    assert.equal(harness.answer(), "ready");
+    assert.equal(harness.answer(false, true), "stale", "a duplicate retry cannot tear down a settled binding");
+    assert.equal(due(), undefined);
+    assert.equal((await harness.relay()).status, 200);
+
+    // A definitive role revocation still tears down the same binding.
+    revalidateLiveAgentControl([id]);
+    harness.resend();
+    harness.wire();
+    assert.equal(harness.answer(false), "rejected");
+    assert.equal(due(), undefined);
+    await assert.rejects(harness.relay, /authentication failed/);
+  } finally { harness.cleanup(); }
+});
 
 test("a route-specific 401 does not rebind or repeat a mutation (#5188)", async () => {
   const harness = staleAnswerHarness("s_route_refusal");
