@@ -22139,10 +22139,15 @@ export class SessionsService {
         const next = pending.kind === "cost_checkpoint"
           ? rulesFromSession(session).find((rule): rule is Extract<PolicyRule, { kind: "cost_checkpoint" }> => rule.kind === "cost_checkpoint")
           : undefined;
+        const fields = this.guardrailFields(session);
+        // A daily-only hold can outlive its UTC day. Releasing it after rollover must not
+        // opt this session out of future checks when there is nothing left to acknowledge.
+        const acknowledgeUnpriced = pending.kind === "cost_unpriced" &&
+          (!pending.requestId.startsWith(DAILY_UNPRICED_REQUEST_PREFIX) || fields.dailyBudget?.unpriced);
         const prospective: GuardrailFields = {
-          ...this.guardrailFields(session),
+          ...fields,
           ...(next ? { costCheckpointApprovedUsd: Math.max(session.costCheckpointApprovedUsd ?? 0, next.checkpointUsd) } : {}),
-          ...(pending.kind === "cost_unpriced" ? { costUnpricedAcknowledged: true } : {}),
+          ...(acknowledgeUnpriced ? { costUnpricedAcknowledged: true } : {}),
         };
         const holdFor = this.runnerHoldAfter(session, prospective);
         if (!this.rearmRunnerAfterCard(session, holdFor)) {
@@ -22150,7 +22155,7 @@ export class SessionsService {
           return fail("runner is offline", 409);
         }
         if (next) this.db.approveSessionCostCheckpoint(sessionId, next.checkpointUsd, now);
-        else if (pending.kind === "cost_unpriced") this.db.acknowledgeSessionCostUnpriced(sessionId, now);
+        else if (acknowledgeUnpriced) this.db.acknowledgeSessionCostUnpriced(sessionId, now);
         const remaining = removePendingRequest(this.db.getSession(sessionId)?.pendingApproval, pending.requestId);
         this.db.setPendingApproval(sessionId, remaining);
         // These cards never cancelled the provider turn: a session parked mid-turn is still
@@ -23837,7 +23842,7 @@ export class SessionsService {
     if (!daily) return null;
     if (daily.spentUsd < daily.budgetUsd) {
       return daily.unpriced
-        ? "daily budget incomplete — some usage today has no rate. Acknowledge it in an existing session to continue there, or wait for the next UTC day."
+        ? "daily budget incomplete — some usage today has no rate. Continue applies only to an existing session. New sessions, including children and reviewers, must wait for the next UTC day or budget removal."
         : null;
     }
     return `daily budget reached — $${daily.spentUsd.toFixed(2)} of $${daily.budgetUsd.toFixed(2)} today${
@@ -23981,6 +23986,11 @@ export class SessionsService {
     if (!ask) return false;
     const occupied = pendingRequests(s.pendingApproval);
     const approval = approvalForDecision(ask, sessionId, now);
+    if (ask.rule.kind === "cost_unpriced" && fields.dailyBudget?.unpriced) {
+      // Persist the source across restarts so a stale daily card can clear without granting
+      // a session-wide waiver. Any separate session guardrail is rechecked on Continue.
+      approval.requestId = `${DAILY_UNPRICED_REQUEST_PREFIX}${sessionId}:${now}`;
+    }
     if (ask.rule.kind === "cost_budget" && s.assistantThreadBudget) {
       approval.title = "The Assistant thread budget has been reached. Change it in Thread Settings to continue.";
       approval.options = approval.options.filter((option) => option.optionId !== "continue");
@@ -26582,6 +26592,7 @@ export class SessionsService {
 
 type RunnerHoldKind = RunnerGuardrailKind | "control_plane";
 
+const DAILY_UNPRICED_REQUEST_PREFIX = "daily-unpriced:";
 type DailyBudget = NonNullable<GuardrailFields["dailyBudget"]>;
 
 /** A sum of float USD amounts at the ledger's micro-USD precision, so ten $0.01 requests reach a

@@ -24650,6 +24650,11 @@ test("settled unrated Codex usage holds the owner's sessions until each acknowle
   assert.match(svc.prompt(b, "retry", []).error ?? "", /daily budget.*rate/i);
   const resumed = svc.prompt(a, "continue", []);
   assert.ok(resumed.ok, resumed.error);
+  svc.onSessionStatus(a, "running");
+  const child = svc.createSession({ runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentId: AGENT_ID, useWorktree: false },
+    undefined, undefined, false, false, false, { parentSessionId: a });
+  assert.equal(child.status, 409);
+  assert.match(child.error ?? "", /daily budget.*rate/i, "a child cannot inherit its parent's acknowledgment");
   svc.onSessionEvent(a, { kind: "token_usage", model: "codex-no-rate", inputTokens: 20 });
   assert.equal(db.getSession(a)!.pendingApproval, null);
   svc.onSessionEvent(a, { kind: "token_usage", inputTokens: 100, costUsd: 1.5 });
@@ -24689,9 +24694,38 @@ test("daily admission sees only today's unpriced user buckets, even after rollup
   assert.match(create().error ?? "", /daily budget.*rate/i);
   t.mock.timers.setTime(start + day);
   assert.ok(create().ok);
+  assert.ok(svc.approve(b, db.getSession(b)!.pendingApproval!.requestId, "continue").ok);
+  assert.equal(db.getSession(b)!.costUnpricedAcknowledged, false, "an expired hold grants no lasting acknowledgment");
   db.updateSessionStatus(a, "running", start + day);
   svc.onSessionStatus(a, "idle");
   assert.equal(db.getSession(a)!.pendingApproval, null);
+  svc.onSessionEvent(a, { kind: "token_usage", model: "codex-no-rate", inputTokens: 100 });
+  assert.equal(db.getSession(b)!.pendingApproval?.kind, "cost_unpriced");
+});
+
+test("provider commands and retained prompt retries recheck settled daily usage (#3235)", () => {
+  for (const retry of [true, false]) {
+    const { db, hub, svc, seed } = liveDailyBudgetHarness(10);
+    const id = seed(), other = seed();
+    db.updateSessionStatus(id, "starting", Date.now());
+    hub.sentToRunner.length = 0;
+    assert.ok(svc.prompt(id, "recoverable submission").ok);
+    const sent = hub.sentOfType("durable_session_command")[0]!;
+    assert.ok(svc.onDurablePromptReceipt(RUNNER_ID, {
+      type: "durable_session_command_update", commandId: sent.commandId, sessionId: id, state: "failed",
+      revision: 2, error: "message was not sent", code: "PROVIDER_AUTHENTICATION_REQUIRED",
+    }));
+    db.updateSessionStatus(id, "idle", Date.now());
+    db.appendEvent(other, { kind: "token_usage", model: "codex-no-rate", inputTokens: 10 }, Date.now(), { accrueUsage: true });
+    const result = retry ? svc.retryPendingWork(id, sent.commandId) : svc.invokeSessionCommand(id, {
+      submissionId: "daily-command", providerCommandId: "compact", catalogRevision: "revision", argumentText: "",
+    });
+    assert.equal(result.status, 409);
+    assert.match(result.error ?? "", /daily budget.*rate/i);
+    assert.equal(db.getSession(id)!.pendingApproval?.kind, "cost_unpriced");
+    assert.equal(db.getSessionPromptCommand(sent.commandId)?.state, "failed");
+    db.close();
+  }
 });
 
 test("a stream without live records, as from a peer before v216, gates the daily budget on settled cost alone (#3196)", () => {

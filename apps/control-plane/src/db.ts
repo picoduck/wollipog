@@ -6493,9 +6493,8 @@ export class ControlPlaneDb {
     const used = this.stmt(`SELECT MAX(cost_usd,usage_peak_cost_usd)+CASE WHEN ? THEN 0 ELSE MAX(0,child_cost_reserved_usd) END AS cost,
       MAX(${toolCallCountSql("sessions.id")},usage_peak_tool_calls)+CASE WHEN ? THEN 0 ELSE MAX(0,child_tool_calls_reserved) END AS tools
       FROM sessions WHERE id=?`).get(ownAllocation ? 1 : 0, ownAllocation ? 1 : 0, campaignId) as { cost: number; tools: number };
-    const checkpoints = ControlPlaneDb.parseCheckpoints(row.cost_checkpoints_usd);
     const rules = rulesFromSession({ costBudgetUsd: row.cost_budget_usd, maxToolCalls: row.max_tool_calls,
-      costCheckpointsUsd: checkpoints,
+      costCheckpointsUsd: ControlPlaneDb.parseCheckpoints(row.cost_checkpoints_usd),
       costCheckpointApprovedUsd: row.cost_checkpoint_approved_usd, costUnpricedAcknowledged: row.cost_unpriced_ack === 1,
       dailyBudget: owner && daily !== null && daily > 0
         ? { budgetUsd: daily, spentUsd: this.userCostTodayUsd(owner.organizationId, owner.userId) } : null });
@@ -6503,8 +6502,7 @@ export class ControlPlaneDb {
     const sessionAsk = firstAsk(evaluatePolicies({ status: row.status as SessionStatus,
       costUsd: used.cost, toolCallCount: used.tools,
       dailyUnpriced: owner?.isOwner && daily !== null && daily > 0 && this.userUsageUnpricedToday(owner.organizationId, owner.userId),
-      unpriced: rules.some(rule => rule.kind === "cost_unpriced") &&
-        ((row.cost_budget_usd ?? 0) > 0 || checkpoints?.some(usd => usd > 0)) && this.sessionUsageUnpriced(campaignId) }, rules));
+      unpriced: rules.some(rule => rule.kind === "cost_unpriced") && this.sessionUsageUnpriced(campaignId) }, rules));
     if (allowanceError || sessionAsk) {
       // This reason also rides on the root's shared projection. Apply the same audience gate
       // as its budget field, including to organization-daily/session policy details.

@@ -505,7 +505,7 @@ export function evaluatePolicies(input: PolicyInput, rules: PolicyRule[]): Polic
         return {
           rule,
           decision: "ask",
-          title: "Daily budget incomplete — some usage today has no rate. Continue this session with only priced spend counted?",
+          title: "Daily budget incomplete — some recorded usage has no rate. Continue this session with only priced spend counted?",
         };
       }
       if (input.unpriced) {

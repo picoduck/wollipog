@@ -961,8 +961,8 @@ const DOCK_SCENARIOS: Record<string, { title: string; requests: () => PendingApp
   "budget-estimate": { title: "Budgeted Claude Turn", requests: () => [budgetRequest(true)] },
   "daily-budget-estimate": { title: "Claude Turn Past the Daily Budget", requests: () => [dailyBudgetEstimateRequest()] },
   "daily-unpriced": { title: "Codex Daily Budget", requests: () => [{
-    ...budgetRequest(), requestId: "cost-unpriced:session:1", kind: "cost_unpriced",
-    title: "Daily budget incomplete — some usage today has no rate. Continue this session with only priced spend counted?",
+    ...budgetRequest(), requestId: "daily-unpriced:session:1", kind: "cost_unpriced",
+    title: "Daily budget incomplete — some recorded usage has no rate. Continue this session with only priced spend counted?",
   }] },
   "tool-calls": { title: "Tool-Limited Session", requests: () => [toolCallsRequest()] },
   "review-extension": { title: "Post-Upvote Fix", requests: () => [workflowRequest()] },
