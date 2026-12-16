@@ -324,6 +324,10 @@ export function RequestCard({
   // The sign-in method chosen among several; the first until the person picks another.
   const [chosenMethod, setChosenMethod] = useState<string | null>(null);
   const method = methods.find((option) => option.optionId === chosenMethod) ?? methods[0] ?? null;
+  const campaignAutomationDeny = presentation === "dock" &&
+    snapshot?.category === "automation_creation" && snapshot.spec.action.kind === "create_session" &&
+    snapshot.spec.action.request.campaign && primary?.kind === "allow_once"
+    ? requestOptionForIntent(cardOptions, "deny") : null;
   const keyHint = (option: PermissionOption): string | null => {
     if (!showKeyHints) return null;
     if (requestOptionForIntent(cardOptions, "approve") === option) return "A";
@@ -335,7 +339,8 @@ export function RequestCard({
     return (
       <BusyButton
         key={option.optionId}
-        className={variant === "primary" ? "btn primary" : variant === "tertiary" ? "btn ghost request-card-tertiary" : "btn"}
+        className={variant === "primary" ? "btn primary" : variant === "tertiary" ? "btn ghost request-card-tertiary"
+          : option === campaignAutomationDeny ? "btn request-card-campaign-automation-deny" : "btn"}
         busy={busy === option.optionId}
         progress={REQUEST_CARD_COPY.sending}
         disabled={(busy !== null && busy !== option.optionId) || unavailable(option)}

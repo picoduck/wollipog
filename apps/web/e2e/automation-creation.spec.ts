@@ -1,4 +1,51 @@
 import { expect, test } from "@playwright/test";
+import { contrast } from "../src/palettes.js";
+
+const rgbToHex = (color: string) => "#" + color.match(/\d+/g)!
+  .map(channel => Number(channel).toString(16).padStart(2, "0")).join("");
+
+for (const [width, height] of [[1440, 900], [390, 844]] as const) for (const theme of ["light", "dark"]) {
+  test(`campaign automation Deny has a visible resting outline at ${width}px in ${theme}`, async ({ page }) => {
+    await page.setViewportSize({ width, height });
+    const url = `/request-surfaces-e2e.html?scenario=automation-creation&theme=${theme}`;
+    const foot = page.locator(".request-dock .request-card-foot");
+    const deny = foot.getByRole("button", { name: "Deny" });
+    const approve = foot.getByRole("button", { name: "Approve" });
+    const appearance = () => deny.evaluate(button => {
+      const { borderTopColor, backgroundColor } = getComputedStyle(button);
+      return { borderTopColor, backgroundColor };
+    });
+    await page.goto(url);
+    await page.mouse.move(1, 1);
+    await expect(deny).toBeEnabled();
+    await page.evaluate(() => document.fonts.ready);
+    const baseline = await appearance();
+    const baselineWidth = (await deny.boundingBox())!.width;
+
+    await page.goto(url + "&campaign");
+    await expect(deny).toBeEnabled();
+    await expect(deny).toBeInViewport({ ratio: 1 });
+    await expect(approve).toBeInViewport({ ratio: 1 });
+    await expect(deny).not.toBeFocused();
+    await page.evaluate(() => document.fonts.ready);
+    const { borderTopColor, backgroundColor } = await appearance();
+    expect(contrast(rgbToHex(borderTopColor), rgbToHex(backgroundColor))).toBeGreaterThanOrEqual(3);
+    expect(borderTopColor).not.toBe(baseline.borderTopColor);
+    expect(backgroundColor).toBe(baseline.backgroundColor);
+    const denyBox = (await deny.boundingBox())!;
+    const approveBox = (await approve.boundingBox())!;
+    // Label widths vary with the browser's installed fonts.
+    expect(denyBox.width).toBe(baselineWidth);
+    expect(denyBox.height).toBe(32);
+    expect(approveBox.x - (denyBox.x + denyBox.width)).toBe(8);
+
+    await deny.hover();
+    await expect(deny).toHaveCSS("border-top-color", baseline.borderTopColor);
+    await page.mouse.move(1, 1);
+    await deny.focus();
+    await expect(deny).toHaveCSS("border-top-color", baseline.borderTopColor);
+  });
+}
 
 for (const width of [1440, 390]) {
   for (const outcome of ["approve", "deny"]) {
