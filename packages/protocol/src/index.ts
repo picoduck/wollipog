@@ -10160,6 +10160,8 @@ export interface AssistantCredentialRevokedMessage {
 /** Secret-free registration acknowledgement used for operational diagnosis and future fencing. */
 export interface AgentControlCredentialRegisteredMessage {
   type: "agent_control_credential_registered";
+  /** v430: retain an existing binding while a role change temporarily suspends access. */
+  retryAfterRoleConversion?: true;
   sessionId: string;
   tokenHash: string;
   accepted: boolean;

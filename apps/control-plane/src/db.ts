@@ -10999,7 +10999,7 @@ export class ControlPlaneDb {
         "SELECT id FROM sessions WHERE project_id=? AND archived<>? ORDER BY id",
       ).all(projectId, value) as unknown as Array<{ id: string }>).map((row) => row.id);
       if (ids.length === 0) return [];
-      this.stmt("UPDATE sessions SET archived=?, archived_at=?, updated_at=? WHERE project_id=? AND archived<>?")
+      this.stmt("UPDATE sessions SET archived=?, archived_at=?, updated_at=?, agent_control_refused=NULL WHERE project_id=? AND archived<>?")
         .run(value, archived ? now : null, now, projectId, value);
       return ids.map((id) => this.getSession(id)!);
     });
@@ -22472,6 +22472,11 @@ export class ControlPlaneDb {
     stop: SessionStopWrite,
     now: number,
   ): void {
+    // A disconnect can be provisional. Only a final stop ends this access incident.
+    if (isTerminal(status) && (status !== "stopped" ||
+        !sessionStopRestorable({ cause: stop.cause, confirmation: stop.confirmation ?? null, confirmedAt: null }))) {
+      this.stmt("UPDATE sessions SET agent_control_refused=NULL WHERE id=? AND agent_control_refused IS NOT NULL").run(id);
+    }
     if (status !== "stopped") {
       this.stmt(
         `UPDATE sessions SET stop_cause=NULL, stop_confirmation=NULL, stop_confirmed_at=NULL
@@ -22492,7 +22497,7 @@ export class ControlPlaneDb {
 
   private confirmSessionStopInTransaction(id: string, confirmation: SessionStopConfirmation, now: number): boolean {
     const result = this.stmt(
-      `UPDATE sessions SET stop_cause=COALESCE(stop_cause, 'unrecorded'), stop_confirmation=?, stop_confirmed_at=?
+      `UPDATE sessions SET agent_control_refused=NULL, stop_cause=COALESCE(stop_cause, 'unrecorded'), stop_confirmation=?, stop_confirmed_at=?
         WHERE id=? AND status='stopped' AND stop_confirmation IS NULL`,
     ).run(confirmation, now, id);
     if (Number(result.changes) === 0) return false;
@@ -22812,9 +22817,10 @@ export class ControlPlaneDb {
   setSessionArchived(id: string, archived: boolean, now: number): void {
     // Re-archiving an archived session keeps its archive time, so retention's clock never restarts.
     this.stmt(`UPDATE sessions SET archived=?, updated_at=?,
+        agent_control_refused=CASE WHEN ?=1 THEN NULL ELSE agent_control_refused END,
         archived_at=CASE WHEN ?=0 THEN NULL WHEN archived=1 THEN COALESCE(archived_at, ?) ELSE ? END
       WHERE id=?`)
-      .run(archived ? 1 : 0, now, archived ? 1 : 0, now, now, id);
+      .run(archived ? 1 : 0, now, archived ? 1 : 0, archived ? 1 : 0, now, now, id);
     if (!archived) this.stmt("DELETE FROM orchestrator_campaign_worktree_cleanup WHERE child_session_id=?").run(id);
   }
 
@@ -29288,7 +29294,19 @@ export class ControlPlaneDb {
   setAgentControlRefused(sessionId: string, runnerId: string, refused: boolean): boolean {
     const value = refused ? 1 : null;
     return this.stmt(`UPDATE sessions SET agent_control_refused=?
-      WHERE id=? AND runner_id=? AND agent_control_refused IS NOT ?`).run(value, sessionId, runnerId, value).changes > 0;
+      WHERE id=? AND runner_id=? AND agent_control_refused IS NOT ?
+        AND archived=0 AND status NOT IN ('completed','failed')
+        AND (status<>'stopped' OR (stop_confirmation IS NULL AND stop_cause IN ('runner_disconnect','startup_settlement')))`)
+      .run(value, sessionId, runnerId, value).changes > 0;
+  }
+
+  /** Preparation suspends access without retiring the current binding. Abandoning the
+   * conversion restores it, while commit revokes it before changing the role. */
+  agentControlRecoverySuspended(sessionId: string, runnerId: string, tokenHash: string): boolean {
+    return Boolean(this.stmt(`SELECT 1 FROM agent_control_credentials c
+      JOIN session_role_conversions r ON r.session_id=c.session_id
+      WHERE c.session_id=? AND c.runner_id=? AND c.token_hash=? AND r.state='preparing'`)
+      .get(sessionId, runnerId, tokenHash));
   }
 
   /** Replace the hash-only credential accepted for one exact session's CLI/MCP surface. */
@@ -29697,7 +29715,7 @@ export class ControlPlaneDb {
       this.stmt("DELETE FROM session_stop_intents WHERE session_id=?").run(sessionId);
       this.confirmSessionStopInTransaction(sessionId, confirmation, now);
       if (row.archive_after_stop === 1) {
-        this.stmt(`UPDATE sessions SET archived=1, updated_at=?,
+        this.stmt(`UPDATE sessions SET archived=1, updated_at=?, agent_control_refused=NULL,
             archived_at=CASE WHEN archived=1 THEN COALESCE(archived_at, ?) ELSE ? END WHERE id=?`)
           .run(now, now, now, sessionId);
         return { archived: true };

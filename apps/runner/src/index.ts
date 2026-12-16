@@ -3030,6 +3030,9 @@ function handleCommand(msg: ControlPlaneToRunner): void {
           }
           break;
         }
+        // The existing retry queue retains this recovery while the control plane
+        // denies access. No acknowledgement or launch fence is opened here.
+        if (!msg.accepted && msg.retryAfterRoleConversion === true && !pending) break;
         if (msg.accepted) {
           markAgentControlCredentialReady(agentControlHost.configDir, msg.sessionId, msg.tokenHash);
           if (pending) {

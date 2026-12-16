@@ -11,8 +11,10 @@ binding but cannot replace a different launch's binding or undo a role revocatio
 
 **Access Refused** in the Inbox and Session Status means the runner reported a refusal, the
 control plane rejected registration, or a verified session was unavailable. The warning clears
-on authenticated use. It does not grant a restart, authorize access while idle or override a
-stop. A runner process restart still requires the checks below.
+on authenticated use, termination or archival. While the machine is offline, **Disconnected**
+takes precedence and Session Status keeps the refusal detail. A pending role change suspends
+access while the runner retries the existing registration. Committing the change revokes the
+old binding. Recovery cannot authorize access while idle or override a stop.
 
 ## Startup Recovery
 

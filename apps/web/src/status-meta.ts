@@ -844,14 +844,14 @@ export function sessionStatusSummary(
   // is the lifecycle's own context, ahead of background work (#1280, #4249).
   const waits = sessionWaitConditions(session);
   const conditions: SessionCondition[] = [...needs];
+  if (lost) conditions.push(lost);
+  if (disconnected) conditions.push(disconnected);
   if (session.agentControlRefused) conditions.push({
     kind: "agent_control_refused",
     meta: { label: "Access Refused", tone: "warning", pulse: false },
     description: "Wollipog refused this session’s credential. The warning clears when the session successfully connects again.",
     needsYou: false,
   });
-  if (lost) conditions.push(lost);
-  if (disconnected) conditions.push(disconnected);
   for (const wait of waits) if (wait.broken) conditions.push(sessionWaitCondition(wait));
   if (waiting) conditions.push(waiting);
   const switching = worktreeSwitchCondition(session);

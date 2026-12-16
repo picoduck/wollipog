@@ -232,10 +232,12 @@ test("running Orchestrator resumes Agent Control after disconnect and reports a 
   const ownerView = async () => (await (await fetch(origin + "/api/sessions/root", {
     headers: { authorization: "Bearer " + OWNER_TOKEN },
   })).json() as { session: SessionView }).session;
-  const register = async (token: string, recovery?: "refused" | "reconnect") => {
+  const register = async (token: string, recovery?: "refused" | "reconnect", retry = false) => {
     const inbox = new JsonInbox(socket!);
     socket!.send(JSON.stringify({ type: "agent_control_credential", sessionId: "root", tokenHash: hashToken(token), recovery }));
-    return (await inbox.take((m) => m.type === "agent_control_credential_registered")).accepted;
+    const answer = await inbox.take((m) => m.type === "agent_control_credential_registered");
+    assert.equal(answer.retryAfterRoleConversion, retry || undefined);
+    return answer.accepted;
   };
   socket = await connect();
   await waitForRouteState(origin, runnerId, "root", "", { sessionStatus: "running" });
@@ -257,6 +259,19 @@ test("running Orchestrator resumes Agent Control after disconnect and reports a 
   assert.equal(await register("previous", "refused"), false);
   assert.equal(await access("previous"), 401);
   assert.equal(await access("fixture"), 200);
+  const conversion = ControlPlaneDb.open(databasePath);
+  try {
+    conversion.beginSessionRoleConversion({
+      type: "prepare_session_role", sessionId: "root", requestId: "request", conversionId: "conversion",
+      expectedRole: "orchestrator", targetRole: "normal", permissionMode: null, command: "fixture", args: [],
+    }, undefined, Date.now());
+    assert.equal(await access("fixture"), 401);
+    assert.equal(await register("fixture", "refused", true), false);
+    assert.equal(await register("previous", "reconnect"), false);
+    conversion.abandonSessionRoleConversion("root", "conversion");
+    assert.equal(await register("fixture", "refused"), true);
+    assert.equal(await access("fixture"), 200);
+  } finally { conversion.close(); }
 });
 
 test("real /runner disconnect applies protocol-gated cleanup and ignores a replaced socket", { timeout: 45_000 }, async (t) => {

@@ -22,6 +22,13 @@ test("a refused credential appears in the Inbox and session header without inven
     assert.equal(summary.secondary?.meta.label, "Access Refused");
     assert.equal(summary.secondary?.needsYou, false);
     assert.match(summary.secondary!.description, /credential/);
+    const offline = { runnerOnline: false };
+    const row = sessionRowStatus(refused, offline);
+    assert.equal(row.badge?.meta.label, "Disconnected");
+    assert.match(row.details, /Access Refused/);
+    const header = sessionHeaderStatusSummary(refused, offline);
+    assert.equal(header.secondary?.meta.label, "Disconnected");
+    assert.ok(header.conditions.some((condition) => condition.kind === "agent_control_refused"));
     assert.equal(sessionRowStatus(session({ status })).badge, null);
   }
 });
