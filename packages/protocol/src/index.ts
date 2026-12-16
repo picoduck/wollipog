@@ -715,6 +715,7 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
   /** v161 carries durable worktree-recovery state and its exact not-delivered receipt. */
   worktreeRecovery: 161,
   worktreeBranchRecovery: 429,
+  agentControlRecovery: 430,
   /** v187 reports a prompt held behind a handoff barrier as `queueHold`, with `queued` status. */
   queueHolds: 187,
   /** v190 stops one managed background job by id (`stop_background_job`, #1780). */
@@ -8745,6 +8746,8 @@ export interface SessionAttentionSummary {
 
 /** Denormalised session record for the UI (board cards + lists). */
 export interface SessionView {
+  /** The last proven Agent Control refusal has not yet been followed by authenticated use. */
+  agentControlRefused?: boolean;
   /** Immutable review selection captured when this campaign child launched. */
   reviewPolicy?: import("./orchestrator-review-policy.js").SessionReviewPolicySnapshot;
   /** Lightweight list projection. Open the authorized detail endpoint before rendering controls
@@ -10123,6 +10126,8 @@ export interface WorkflowActionReconciliationResultMessage {
  * in a protected runner-local file and is never placed in argv or a durable command snapshot. */
 export interface AgentControlCredentialMessage {
   type: "agent_control_credential";
+  /** v430: a current binding check cannot supersede a different registered launch. */
+  recovery?: "reconnect" | "refused";
   sessionId: string;
   tokenHash: string;
 }
@@ -10155,6 +10160,8 @@ export interface AssistantCredentialRevokedMessage {
 /** Secret-free registration acknowledgement used for operational diagnosis and future fencing. */
 export interface AgentControlCredentialRegisteredMessage {
   type: "agent_control_credential_registered";
+  /** v430: retain an existing binding while a role change temporarily suspends access. */
+  retryAfterRoleConversion?: true;
   sessionId: string;
   tokenHash: string;
   accepted: boolean;

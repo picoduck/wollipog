@@ -735,6 +735,9 @@ function authedApiPrincipal(
   if (agentControl && (ownerReturnAttempt || isAgentControlApiRouteAllowed(req.method, routePath, sessionRole(agentControl), mediaPurpose, imageReviewer))) {
     const delegatedScope = db.sessionScope(agentControl.id);
     if (!delegatedScope) return null;
+    if (agentControl.agentControlRefused && db.setAgentControlRefused(agentControl.id, agentControl.runnerId, false)) {
+      hub.sessionChangedById(agentControl.id);
+    }
     return {
       id: agentControl.id,
       name: agentControl.agentName ?? "Agent",
@@ -922,6 +925,14 @@ registerAuthGate(app, {
   authenticationRefusal: (req) => {
     const refusal = sessionCredentialRefusal(req.headers, db);
     if (refusal) app.log.warn({ reason: refusal.reason }, "session agent credential refused");
+    // Direct CLI clients may not have a runner relay. Only a verified binding can
+    // raise this warning, and a denied owner-only operation is not a lost binding.
+    if (refusal && ["runner_reconnecting", "root_unavailable"].includes(refusal.reason) &&
+        isAgentControlApiRouteAllowed(req.method, req.routeOptions.url ?? "", "orchestrator")) {
+      const id = req.headers[WOLLIPOG_AGENT_ACTOR_SESSION_HEADER];
+      const session = typeof id === "string" && db.getSession(id);
+      if (session && db.setAgentControlRefused(session.id, session.runnerId, true)) hub.sessionChangedById(session.id);
+    }
     return refusal?.error;
   },
   isAllowedOrigin,
@@ -1718,17 +1729,23 @@ app.register(async (instance) => {
             if (diagnose) app.log.info({ event: "runner_credential_deferred" }, "runner credential awaits materialization");
             break;
           }
-          const accepted = db.setAgentControlCredential(msg.sessionId, runnerId!, msg.tokenHash, Date.now());
+          const accepted = db.setAgentControlCredential(msg.sessionId, runnerId!, msg.tokenHash, Date.now(), !!msg.recovery);
+          const suspended = !accepted && !!msg.recovery &&
+            db.agentControlRecoverySuspended(msg.sessionId, runnerId!, msg.tokenHash);
+          // An unauthenticated HTTP actor header alone must never raise another session's alarm.
+          if ((msg.recovery === "refused" || (!accepted && !suspended)) && db.setAgentControlRefused(msg.sessionId, runnerId!, true)) {
+            hub.sessionChangedById(msg.sessionId);
+          }
           send(socket, {
             type: "agent_control_credential_registered",
             sessionId: msg.sessionId,
             tokenHash: msg.tokenHash,
             accepted,
-            ...(!accepted ? { error: "session binding was rejected" } : {}),
+            ...(suspended ? { retryAfterRoleConversion: true as const } : !accepted ? { error: "session binding was rejected" } : {}),
           });
           if (diagnose) app.log.info({ event: "runner_credential_ack_sent", durationMs: Math.round(performance.now() - started) },
             "runner credential acknowledgement sent");
-          if (!accepted) {
+          if (!accepted && !suspended) {
             app.log.warn(`runner ${runnerId} sent invalid agent-control credential binding for ${msg.sessionId}`);
           }
         }

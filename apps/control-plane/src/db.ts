@@ -1055,6 +1055,7 @@ CREATE TABLE IF NOT EXISTS sessions (
   worktree_recovery TEXT,
   queue_hold TEXT,
   capacity_wait TEXT,
+  agent_control_refused INTEGER,
   initial_prompt_state TEXT CHECK (initial_prompt_state IN ('submitted','interrupted')),
   status         TEXT NOT NULL DEFAULT 'queued',
   board_column   TEXT,
@@ -3540,6 +3541,7 @@ interface SessionRow {
   worktree_recovery: string | null;
   queue_hold: string | null;
   capacity_wait: string | null;
+  agent_control_refused: number | null;
   status: string;
   board_column: string | null;
   use_worktree: number;
@@ -3654,7 +3656,7 @@ function summaryRowFromTuple(values: readonly unknown[]): SessionSummaryRow {
     provider_account_selection: values[i++], provider_profile_id: values[i++], provider_home_wait: values[i++],
     worktree_switch: values[i++], title: values[i++], title_source: values[i++], provider_updated_at: values[i++],
     background_work_state: values[i++], background_follow_up: values[i++], background_work_tracking: values[i++],
-    history_quarantine: values[i++], worktree_recovery: values[i++], queue_hold: values[i++], capacity_wait: values[i++],
+    history_quarantine: values[i++], worktree_recovery: values[i++], queue_hold: values[i++], capacity_wait: values[i++], agent_control_refused: values[i++],
     status: values[i++], board_column: values[i++], use_worktree: values[i++], worktree_path: values[i++],
     archived: values[i++], preview: values[i++], pending_approval: values[i++], parent_control: values[i++],
     parent_control_policy: values[i++], parent_control_policy_revision: values[i++], orchestrator_policy: values[i++],
@@ -8341,6 +8343,7 @@ export class ControlPlaneDb {
       "worktree_recovery TEXT",
       // Protocol v187: a runner-reported prompt held behind a handoff barrier (#1651).
       "queue_hold TEXT",
+      "agent_control_refused INTEGER",
       "initial_prompt_state TEXT CHECK (initial_prompt_state IN ('submitted','interrupted'))",
       // Secret-free ACP MCP environment references and explicit directory selections.
       "acp_session_context TEXT",
@@ -10996,7 +10999,7 @@ export class ControlPlaneDb {
         "SELECT id FROM sessions WHERE project_id=? AND archived<>? ORDER BY id",
       ).all(projectId, value) as unknown as Array<{ id: string }>).map((row) => row.id);
       if (ids.length === 0) return [];
-      this.stmt("UPDATE sessions SET archived=?, archived_at=?, updated_at=? WHERE project_id=? AND archived<>?")
+      this.stmt("UPDATE sessions SET archived=?, archived_at=?, updated_at=?, agent_control_refused=NULL WHERE project_id=? AND archived<>?")
         .run(value, archived ? now : null, now, projectId, value);
       return ids.map((id) => this.getSession(id)!);
     });
@@ -22469,6 +22472,11 @@ export class ControlPlaneDb {
     stop: SessionStopWrite,
     now: number,
   ): void {
+    // A disconnect can be provisional. Only a final stop ends this access incident.
+    if (isTerminal(status) && (status !== "stopped" ||
+        !sessionStopRestorable({ cause: stop.cause, confirmation: stop.confirmation ?? null, confirmedAt: null }))) {
+      this.stmt("UPDATE sessions SET agent_control_refused=NULL WHERE id=? AND agent_control_refused IS NOT NULL").run(id);
+    }
     if (status !== "stopped") {
       this.stmt(
         `UPDATE sessions SET stop_cause=NULL, stop_confirmation=NULL, stop_confirmed_at=NULL
@@ -22489,7 +22497,7 @@ export class ControlPlaneDb {
 
   private confirmSessionStopInTransaction(id: string, confirmation: SessionStopConfirmation, now: number): boolean {
     const result = this.stmt(
-      `UPDATE sessions SET stop_cause=COALESCE(stop_cause, 'unrecorded'), stop_confirmation=?, stop_confirmed_at=?
+      `UPDATE sessions SET agent_control_refused=NULL, stop_cause=COALESCE(stop_cause, 'unrecorded'), stop_confirmation=?, stop_confirmed_at=?
         WHERE id=? AND status='stopped' AND stop_confirmation IS NULL`,
     ).run(confirmation, now, id);
     if (Number(result.changes) === 0) return false;
@@ -22809,9 +22817,10 @@ export class ControlPlaneDb {
   setSessionArchived(id: string, archived: boolean, now: number): void {
     // Re-archiving an archived session keeps its archive time, so retention's clock never restarts.
     this.stmt(`UPDATE sessions SET archived=?, updated_at=?,
+        agent_control_refused=CASE WHEN ?=1 THEN NULL ELSE agent_control_refused END,
         archived_at=CASE WHEN ?=0 THEN NULL WHEN archived=1 THEN COALESCE(archived_at, ?) ELSE ? END
       WHERE id=?`)
-      .run(archived ? 1 : 0, now, archived ? 1 : 0, now, now, id);
+      .run(archived ? 1 : 0, now, archived ? 1 : 0, archived ? 1 : 0, now, now, id);
     if (!archived) this.stmt("DELETE FROM orchestrator_campaign_worktree_cleanup WHERE child_session_id=?").run(id);
   }
 
@@ -29281,13 +29290,35 @@ export class ControlPlaneDb {
     ).get(sessionId, runnerId, tokenHash));
   }
 
+  /** Only the owning runner or an already verified claim can change this diagnostic. */
+  setAgentControlRefused(sessionId: string, runnerId: string, refused: boolean): boolean {
+    const value = refused ? 1 : null;
+    return this.stmt(`UPDATE sessions SET agent_control_refused=?
+      WHERE id=? AND runner_id=? AND agent_control_refused IS NOT ?
+        AND archived=0 AND status NOT IN ('completed','failed')
+        AND (status<>'stopped' OR (stop_confirmation IS NULL AND stop_cause IN ('runner_disconnect','startup_settlement')))`)
+      .run(value, sessionId, runnerId, value).changes > 0;
+  }
+
+  /** Preparation suspends access without retiring the current binding. Abandoning the
+   * conversion restores it, while commit revokes it before changing the role. */
+  agentControlRecoverySuspended(sessionId: string, runnerId: string, tokenHash: string): boolean {
+    return Boolean(this.stmt(`SELECT 1 FROM agent_control_credentials c
+      JOIN session_role_conversions r ON r.session_id=c.session_id
+      WHERE c.session_id=? AND c.runner_id=? AND c.token_hash=? AND r.state='preparing'`)
+      .get(sessionId, runnerId, tokenHash));
+  }
+
   /** Replace the hash-only credential accepted for one exact session's CLI/MCP surface. */
-  setAgentControlCredential(sessionId: string, runnerId: string, tokenHash: string, now: number): boolean {
+  setAgentControlCredential(sessionId: string, runnerId: string, tokenHash: string, now: number, recovery = false): boolean {
     if (!/^[0-9a-f]{64}$/u.test(tokenHash)) return false;
     if (this.sessionRoleConversionPending(sessionId) ||
         this.stmt("SELECT 1 FROM role_revoked_credentials WHERE session_id=? AND token_hash=?").get(sessionId, tokenHash)) return false;
     const owned = this.stmt("SELECT 1 FROM sessions WHERE id=? AND runner_id=?").get(sessionId, runnerId);
     if (!owned) return false;
+    // A later launch or role change wins over delayed recovery from the previous one.
+    if (recovery && this.stmt("SELECT 1 FROM agent_control_credentials WHERE session_id=? AND token_hash<>?")
+      .get(sessionId, tokenHash)) return false;
     this.stmt(
       `INSERT INTO agent_control_credentials (session_id, runner_id, token_hash, updated_at)
        VALUES (?, ?, ?, ?)
@@ -29684,7 +29715,7 @@ export class ControlPlaneDb {
       this.stmt("DELETE FROM session_stop_intents WHERE session_id=?").run(sessionId);
       this.confirmSessionStopInTransaction(sessionId, confirmation, now);
       if (row.archive_after_stop === 1) {
-        this.stmt(`UPDATE sessions SET archived=1, updated_at=?,
+        this.stmt(`UPDATE sessions SET archived=1, updated_at=?, agent_control_refused=NULL,
             archived_at=CASE WHEN archived=1 THEN COALESCE(archived_at, ?) ELSE ? END WHERE id=?`)
           .run(now, now, now, sessionId);
         return { archived: true };
@@ -31557,6 +31588,7 @@ export class ControlPlaneDb {
       backgroundJobsAvailable: row.summary_jobs === 1,
       status,
       column: (row.board_column as BoardColumn | null) ?? columnForStatus(status),
+      ...(row.agent_control_refused ? { agentControlRefused: true } : {}),
       capacityWait: status === "queued" && row.capacity_wait ? parseJson<SessionView["capacityWait"]>(row.capacity_wait) ?? undefined : undefined,
       parentSessionId: row.parent_session_id ?? null,
       roleConversion: row.summary_conversion ? JSON.parse(row.summary_conversion) as SessionView["roleConversion"] : undefined,
@@ -31805,6 +31837,7 @@ export class ControlPlaneDb {
         } : { backgroundJobsAvailable: false };
       })() : { backgroundJobsAvailable: this.managedBackgroundJobsPresent(row.id) }),
       status,
+      ...(row.agent_control_refused ? { agentControlRefused: true } : {}),
       capacityWait: status === "queued"
         ? (parseJson<SessionView["capacityWait"]>(row.capacity_wait) ?? undefined)
         : undefined,

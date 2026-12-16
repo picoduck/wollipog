@@ -7,6 +7,9 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { startControlPlaneProcess, type StartedControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
 import {
+  PROTOCOL_VERSION,
+  WOLLIPOG_AGENT_ACTOR_SESSION_HEADER,
+  type SessionSnapshot,
   type RunnerMetadata,
   type RunnerView,
   type SessionView,
@@ -84,6 +87,7 @@ async function openRegisteredRunner(
   token: string,
   protocolVersion: number,
   liveSessionId: string,
+  snapshot?: SessionSnapshot,
 ): Promise<WebSocket> {
   const socket = new WebSocket(`${wsBase}/runner`);
   const inbox = new JsonInbox(socket);
@@ -97,6 +101,7 @@ async function openRegisteredRunner(
     protocolVersion,
     runner,
     liveSessions: [liveSessionId],
+    sessionSnapshots: snapshot && [snapshot],
   }));
   await inbox.take((message) => message.type === "registered");
   return socket;
@@ -187,6 +192,87 @@ function runnerMetadata(runnerId: string, workspaceId: string): RunnerMetadata {
     workspaces: [{ id: workspaceId, name: workspaceId, path: `/workspaces/${workspaceId}` }],
   };
 }
+
+test("running Orchestrator resumes Agent Control after disconnect and reports a refused binding until verified use (#5188)", { timeout: 45_000 }, async (t) => {
+  const temp = mkdtempSync(join(tmpdir(), "wollipog-access-reconnect-"));
+  const databasePath = join(temp, "control-plane.db");
+  const runner = runnerMetadata("runner-access", "workspace");
+  const { runnerId } = runner;
+  const now = Date.now();
+  const snapshot: SessionSnapshot = {
+    id: "root", title: "Orchestrator", driver: "codex-app-server", config: { permissionMode: "orchestrator" },
+    workspaceId: "workspace", agentId: null, status: "running", useWorktree: false, worktreePath: null,
+    preview: null, pendingApproval: null, tokensIn: 0, tokensOut: 0, costUsd: 0, seq: 0, createdAt: now, updatedAt: now,
+  };
+  let cp: StartedControlPlaneProcess | undefined;
+  let socket: WebSocket | undefined;
+  t.after(async () => {
+    socket?.close();
+    await cp?.stop();
+    rmSync(temp, { recursive: true, force: true });
+  });
+  const db = ControlPlaneDb.open(databasePath);
+  try {
+    const local = db.localIdentityContext();
+    db.createDevice({ id: "device_access", name: "Owner", tokenHash: hashToken(OWNER_TOKEN), now });
+    db.registerRunner(runner, now, PROTOCOL_VERSION);
+    db.issueRunnerCredential({
+      credentialId: "rcred_73000000000000000000000000000000", runnerId, organizationId: local.organizationId,
+      ownerKind: "organization", ownerId: local.organizationId, label: "Fixture", tokenHash: hashToken(MODERN_TOKEN),
+      createdByUserId: local.userId, now, expiresAt: now + 60_000,
+    });
+    db.createSession({ ...snapshot, runnerId, role: "orchestrator", now });
+  } finally { db.close(); }
+  cp = await startControlPlaneProcess({ cwd: REPO_ROOT, env: { PATH: process.env.PATH, HOME: temp, CONTROL_PLANE_DB: databasePath } });
+  const { origin, wsOrigin } = cp;
+  const connect = () => openRegisteredRunner(wsOrigin, runner, MODERN_TOKEN, PROTOCOL_VERSION, "root", snapshot);
+  const access = async (token: string) => (await fetch(origin + "/api/compatibility", {
+    headers: { authorization: "Bearer " + token, [WOLLIPOG_AGENT_ACTOR_SESSION_HEADER]: "root" },
+  })).status;
+  const ownerView = async () => (await (await fetch(origin + "/api/sessions/root", {
+    headers: { authorization: "Bearer " + OWNER_TOKEN },
+  })).json() as { session: SessionView }).session;
+  const register = async (token: string, recovery?: "refused" | "reconnect", retry = false) => {
+    const inbox = new JsonInbox(socket!);
+    socket!.send(JSON.stringify({ type: "agent_control_credential", sessionId: "root", tokenHash: hashToken(token), recovery }));
+    const answer = await inbox.take((m) => m.type === "agent_control_credential_registered");
+    assert.equal(answer.retryAfterRoleConversion, retry || undefined);
+    return answer.accepted;
+  };
+  socket = await connect();
+  await waitForRouteState(origin, runnerId, "root", "", { sessionStatus: "running" });
+  assert.equal(await access("fixture"), 401);
+  assert.equal((await ownerView()).agentControlRefused, undefined, "an actor header is not evidence");
+  assert.equal(await register("fixture", "refused"), true);
+  assert.equal((await ownerView()).agentControlRefused, true);
+  assert.equal(await access("fixture"), 200);
+  assert.equal((await ownerView()).agentControlRefused, undefined);
+  socket.close();
+  await closed(socket);
+  await waitForRouteState(origin, runnerId, "root", "", { sessionStatus: "stopped" });
+  assert.equal(await access("fixture"), 401);
+  assert.equal((await ownerView()).agentControlRefused, true, "a verified refusal survives the disconnect");
+  socket = await connect();
+  await waitForRouteState(origin, runnerId, "root", "", { sessionStatus: "running" });
+  assert.equal(await register("fixture", "reconnect"), true);
+  assert.equal(await access("fixture"), 200);
+  assert.equal(await register("previous", "refused"), false);
+  assert.equal(await access("previous"), 401);
+  assert.equal(await access("fixture"), 200);
+  const conversion = ControlPlaneDb.open(databasePath);
+  try {
+    conversion.beginSessionRoleConversion({
+      type: "prepare_session_role", sessionId: "root", requestId: "request", conversionId: "conversion",
+      expectedRole: "orchestrator", targetRole: "normal", permissionMode: null, command: "fixture", args: [],
+    }, undefined, Date.now());
+    assert.equal(await access("fixture"), 401);
+    assert.equal(await register("fixture", "refused", true), false);
+    assert.equal(await register("previous", "reconnect"), false);
+    conversion.abandonSessionRoleConversion("root", "conversion");
+    assert.equal(await register("fixture", "refused"), true);
+    assert.equal(await access("fixture"), 200);
+  } finally { conversion.close(); }
+});
 
 test("real /runner disconnect applies protocol-gated cleanup and ignores a replaced socket", { timeout: 45_000 }, async (t) => {
   const temp = mkdtempSync(join(tmpdir(), "wollipog-runner-disconnect-"));

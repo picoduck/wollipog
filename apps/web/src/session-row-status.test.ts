@@ -14,6 +14,25 @@ const reminder = (extra: Partial<SessionReminderView>): SessionReminderView => (
 
 const label = (status: ReturnType<typeof sessionRowStatus>) => status.badge?.meta.label ?? (status.lifecycle.meta.label === "Awaiting Prompt" ? null : status.lifecycle.meta.label);
 
+test("a refused credential appears in the Inbox and session header without inventing an owner action", () => {
+  for (const status of ["running", "idle"] as const) {
+    const refused = session({ status, agentControlRefused: true });
+    assert.equal(sessionRowStatus(refused).badge?.meta.label, "Access Refused");
+    const summary = sessionHeaderStatusSummary(refused);
+    assert.equal(summary.secondary?.meta.label, "Access Refused");
+    assert.equal(summary.secondary?.needsYou, false);
+    assert.match(summary.secondary!.description, /credential/);
+    const offline = { runnerOnline: false };
+    const row = sessionRowStatus(refused, offline);
+    assert.equal(row.badge?.meta.label, "Disconnected");
+    assert.match(row.details, /Access Refused/);
+    const header = sessionHeaderStatusSummary(refused, offline);
+    assert.equal(header.secondary?.meta.label, "Disconnected");
+    assert.ok(header.conditions.some((condition) => condition.kind === "agent_control_refused"));
+    assert.equal(sessionRowStatus(session({ status })).badge, null);
+  }
+});
+
 test("outstanding human results use the single row badge without overriding human input", () => {
   const attention = { version: 1 as const, humanActions: [], meaningfulAt: 1,
     result: { revision: "r1", at: 1, owner: "human" as const }, acknowledgedRevision: null };

@@ -571,6 +571,7 @@ export type SessionConditionKind =
   | "background_delivery"
   /** The session's machine is offline. */
   | "disconnected"
+  | "agent_control_refused"
   /** Live workers. */
   | "workers"
   /** Why a queued session is waiting: capacity, or a worktree or account handoff; or that a starting
@@ -638,7 +639,7 @@ export type SessionStatusSource = Pick<SessionView, "status" | "pendingApproval"
     "fullControlCampaignStatus" | "campaignRequests" | "pendingRequestOwners" | "archived" |
     "archiveStatus" | "archiveOperation" | "stopOperation" | "historyQuarantine" | "capacityWait" |
     "queueHold" | "holds" | "backgroundWorkState" | "backgroundFollowUp" | "backgroundDeliveries" |
-    "providerHomeWait" | "worktreeSwitch" | "waits" | "pullRequestWatch">>;
+    "agentControlRefused" | "providerHomeWait" | "worktreeSwitch" | "waits" | "pullRequestWatch">>;
 
 const FOLLOW_UP_BLOCKERS: Record<NonNullable<NonNullable<SessionView["backgroundFollowUp"]>["blocker"]>, string> = {
   governance: "The session is paused by a governance limit. Review the session's pending action to continue.",
@@ -845,6 +846,12 @@ export function sessionStatusSummary(
   const conditions: SessionCondition[] = [...needs];
   if (lost) conditions.push(lost);
   if (disconnected) conditions.push(disconnected);
+  if (session.agentControlRefused) conditions.push({
+    kind: "agent_control_refused",
+    meta: { label: "Access Refused", tone: "warning", pulse: false },
+    description: "Wollipog refused this session’s credential. The warning clears when the session successfully connects again.",
+    needsYou: false,
+  });
   for (const wait of waits) if (wait.broken) conditions.push(sessionWaitCondition(wait));
   if (waiting) conditions.push(waiting);
   const switching = worktreeSwitchCondition(session);
