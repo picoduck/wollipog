@@ -1344,10 +1344,10 @@ test("a pointer on an already chosen Custom… goes to its field at once and lea
 // operation: the callback and its arguments, the busy control and its progress line, which controls
 // are locked, closing on success, and the feedback after a failure or an HTTP 409.
 
-/** The mutation progress lines the dialog's status regions announce now. */
-const progressAnnouncements = () => [...body.querySelectorAll('[role="status"]')]
+/** Every line the action controls' status regions (footer and tertiary) announce now. */
+const progressAnnouncements = () => [...body.querySelectorAll('.modal-foot [role="status"], .modal-tertiary [role="status"]')]
   .map((region) => region.textContent ?? "")
-  .filter((text) => mutationCases.some((scenario) => scenario.progress === text));
+  .filter((text) => text !== "");
 const firedReminder = () => pendingReminder({
   scheduledFor: Date.now() - 60_000,
   originalExpression: "one minute ago",
