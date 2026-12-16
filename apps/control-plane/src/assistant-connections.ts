@@ -20,6 +20,7 @@ export interface AssistantOperationReceipt {
   target: AssistantTarget;
   status: "accepted" | "running" | "succeeded" | "failed" | "uncertain";
   resourceId?: string;
+  automationRevisions?: {automationId: string; revision: number}[];
 }
 export class AssistantRefusal extends Error {}
 /** A command service may explicitly supply content-safe guidance for the activity log. Never
@@ -272,7 +273,9 @@ export class AssistantOperations {
     if (connection.threadId && THREAD_EXCLUDED_OPERATIONS.has(name)) {
       const guidance = name === "auto_create"
         ? " Use auto_propose to submit a complete automation for owner approval in Wollipog, or ask your owner to do it."
-        : " Ask your owner to do it.";
+        : name === "auto_update" || name === "auto_enable"
+          ? " Use auto_edit with the current revision to request owner approval."
+          : " Ask your owner to do it.";
       throw new AssistantRefusal(`A Wollipog Assistant thread cannot call ${name}: it schedules work outside the thread's limits.${guidance}`);
     }
     if (!operation.metadata && connection.grant.projects !== "all" && (!target.projectId || !connection.grant.projects.includes(target.projectId))) throw new AssistantRefusal("The target project is excluded by this connection. The owner can select it or grant all projects in Assistant Connections.");

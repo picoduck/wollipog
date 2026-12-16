@@ -229,6 +229,9 @@ test("AC1: thread discovery exposes auto_propose and omits thread-excluded autom
     } while (cursor);
 
     assert.ok(names.includes("auto_propose"), "built-in thread discovers auto_propose");
+    assert.ok(names.includes("auto_edit"));
+    const edit = await h.call("assistant_discover", {operations: ["auto_edit"]});
+    assert.deepEqual(edit.operations[0].inputSchema.required, ["commandId", "updates"]);
     assert.ok(names.includes("auto_list") && names.includes("auto_get"), "read tools remain discoverable");
     for (const excluded of ["auto_create", "auto_update", "auto_enable", "auto_test", "session_role", "session_adopt", "session_fork"]) {
       assert.equal(names.includes(excluded), false, `thread discovery must omit ${excluded}`);
@@ -262,6 +265,277 @@ test("AC1: thread discovery exposes auto_propose and omits thread-excluded autom
   } finally {
     await h.close();
   }
+});
+
+type Harness = Awaited<ReturnType<typeof harness>>;
+function seed(h: Harness, spec = h.standaloneSpec()) {
+  const result = h.automations.create(spec, { kind: "human", id: h.owner.userId }, h.now());
+  assert.ok(result.ok, result.error);
+  const { automationId, revision: expectedRevision } = result.data!;
+  return { automationId, expectedRevision };
+}
+
+function approveEdit(h: Harness, card = h.pending()[0]!) {
+  return h.confirmations.approve(h.owner, h.thread.id, card.id, { kind: "automation", digest: card.automationEdit!.digest });
+}
+
+test("auto_edit uses standing access only for metadata and reconciles concurrent retries", async () => {
+  const h = await harness();
+  try {
+    const id = seed(h);
+    const original = h.db.getAutomation(id.automationId)!;
+    const args = { commandId: "rename", updates: [{ ...id, changes: { name: "New Name" } }] };
+    await assert.rejects(h.outsideCall("auto_edit", args), /Assistant thread/);
+    const [first, retry] = await Promise.all([h.call("auto_edit", args), h.call("auto_edit", args)]);
+    assert.equal(first.receipt.status, "succeeded");
+    assert.deepEqual(first.receipt, retry.receipt);
+    assert.equal(h.pending().length, 0);
+    const saved = h.db.getAutomation(id.automationId)!;
+    assert.equal(saved.name, "New Name");
+    const history = h.db.listAutomationEvents(id.automationId);
+    assert.equal(history.filter(event => event.kind === "metadata_updated").length, 1);
+    assert.equal(history[0]?.actor.id, h.thread.connectionId);
+    assert.equal(saved.nextFireAt, original.nextFireAt);
+    assert.equal(saved.revision, original.revision + 1);
+    assert.equal(h.db.automationSoleHumanAuthor(id.automationId), h.owner.userId);
+    await assert.rejects(h.call("auto_edit", { ...args, commandId: "stale" }), /revision changed/);
+    await assert.rejects(h.call("auto_edit", { ...args, updates: [{ ...id, changes: {enabled: false} }] }), /another request/);
+  } finally { await h.close(); }
+});
+
+test("auto_edit reviews and applies a standalone and Full Control expansion together exactly once", async () => {
+  const h = await harness();
+  try {
+    const a = seed(h), b = seed(h, h.campaignSpec());
+    const original = h.db.getAutomation(b.automationId)!;
+    const action = structuredClone(original.action);
+    assert.ok(action.kind === "create_session" && action.request.campaign);
+    action.request.campaign.fullControl!.operations!.push("pr_merge");
+    action.request.orchestrator!.behavior = { followUps: "execute_approved" };
+    action.request.prompt = "Coordinate the updated tasks.";
+    const args = { commandId: "pair", updates: [
+      { ...a, changes: {enabled: false} },
+      { ...b, changes: {action, cron: "0 5 * * *", limits: {maxCostUsd: 20, maxToolCalls: 180}} },
+    ] };
+    const preview = await h.call("auto_edit", args);
+    assert.equal(preview.ownerConfirmationRequired, true);
+    await h.call("auto_edit", args);
+    assert.equal(h.pending().length, 1);
+    const card = h.pending()[0]!;
+    const edit = card.automationEdit!;
+    assert.equal(edit.updates.length, 2);
+    assert.deepEqual(edit.updates[1]!.before.action, original.action);
+    assert.equal(edit.updates[1]!.campaign?.decisionOwners?.pr_merge, "orchestrator");
+    assert.equal(edit.updates[1]!.campaign?.decisions.pr_merge, "human");
+    assert.equal(edit.updates[1]!.beforeNextFireAt, Date.UTC(2026, 10, 29, 2));
+    assert.equal(edit.updates[1]!.nextFireAt, Date.UTC(2026, 10, 29, 5));
+    await assert.rejects(h.call("auto_edit", {...args, confirmationId: card.id}), /Only the owner/);
+    await assert.rejects(h.confirmations.approve(h.owner, h.thread.id, card.id), /Review/);
+    await assert.rejects(h.confirmations.approve(h.owner, h.thread.id, card.id, {kind: "automation", digest: "bad"}), /Review/);
+    assert.equal(h.db.getAutomation(a.automationId)!.enabled, true);
+    const [one, two] = await Promise.all([approveEdit(h, card), approveEdit(h, card)]);
+    assert.equal(one.status, "executed", one.outcome?.reason);
+    assert.equal(two.status, "executed");
+    const receipt = (await h.call("command_get", {commandId: args.commandId})).receipt;
+    assert.deepEqual(receipt, (await h.call("auto_edit", args)).receipt);
+    assert.equal(receipt.automationRevisions.length, 2);
+    assert.equal(h.db.getAutomation(a.automationId)!.enabled, false);
+    const read = await h.call("auto_get", {automationId: b.automationId});
+    assert.equal(read.automation.revision, b.expectedRevision + 1);
+    assert.equal(read.automation.nextFireAt, edit.updates[1]!.nextFireAt);
+    assert.equal(read.effectiveCampaign.behavior.followUps, "execute_approved");
+    assert.equal(read.effectiveCampaign.decisionOwners.pr_merge, "orchestrator");
+    assert.deepEqual(read.automation.notifications, original.notifications);
+    assert.equal(read.executions.length, 0);
+    assert.ok(read.events.some((event: {kind: string}) => event.kind === "created"));
+  } finally { await h.close(); }
+});
+
+test("auto_edit rechecks the whole grant, preserves Custom inheritance and recovers an interrupted approval", async () => {
+  const h = await harness();
+  try {
+    const campaign = seed(h, h.campaignSpec("custom"));
+    const originalAction = h.db.getAutomation(campaign.automationId)!.action;
+    const otherAction = h.standaloneSpec().action;
+    assert.ok(otherAction.kind === "create_session");
+    Object.assign(otherAction.request, {workspaceId: "w-other", projectId: h.projectB.id, projectLocationId: h.locationB.id});
+    const other = seed(h, h.standaloneSpec({action: otherAction}));
+    const updates = [campaign, other].map(id => ({ ...id, changes: { cron: "0 7 * * *" } }));
+    await h.call("auto_edit", {commandId: "narrow", updates});
+    const stale = h.pending()[0]!;
+    const grant = (projects: string[] | "all") => h.db.assistantConnections.configure(h.thread.connectionId!, {
+      operations: "all", projects, destructiveConfirmation: "confirm",
+    });
+    grant([h.projectA.id]);
+    assert.equal((await approveEdit(h, stale)).status, "refused");
+    await assert.rejects(h.call("auto_edit", {commandId: "excluded", updates}), /outside/);
+    const standalone = seed(h);
+    await assert.rejects(h.call("auto_edit", {commandId: "move", updates: [
+      {...standalone, changes: {action: otherAction}},
+    ]}), /outside/);
+    grant("all");
+    await h.call("auto_edit", {commandId: "drift", updates});
+    const defaults = h.orchestratorSettings.view(h.owner).defaults;
+    h.orchestratorSettings.update(h.owner, {defaults: {...defaults, delegation: {...defaults.delegation,
+      decisions: {...defaults.delegation.decisions, follow_up_issue_publication: "orchestrator"}}}});
+    assert.equal((await approveEdit(h)).status, "refused");
+    assert.equal(h.db.getAutomation(campaign.automationId)!.revision, campaign.expectedRevision);
+    await h.call("auto_edit", {commandId: "resume", updates});
+    const pending = h.pending()[0]!;
+    assert.ok(h.db.assistantOwnerConfirmations.approve(pending.id, h.owner, h.now()));
+    await h.confirmations.resumeInterrupted();
+    await h.confirmations.resumeInterrupted();
+    const saved = h.db.getAutomation(campaign.automationId)!;
+    assert.equal(saved.revision, campaign.expectedRevision + 1, h.db.assistantOwnerConfirmations.get(pending.id)?.outcome?.reason);
+    assert.ok(saved.action.kind === "create_session");
+    assert.deepEqual(saved.action, originalAction);
+    const readback = await h.call("auto_get", {automationId: campaign.automationId});
+    assert.equal(readback.effectiveCampaign.delegation.decisions.follow_up_issue_publication, "orchestrator");
+    grant([h.projectA.id]);
+    await assert.rejects(h.call("command_get", {commandId: "resume"}), /excluded/);
+  } finally { await h.close(); }
+});
+
+test("auto_edit shows the UTC fire time and applies the smaller schedule or campaign allowance", async () => {
+  const h = await harness();
+  try {
+    const { automationId } = seed(h, h.campaignSpec());
+    const next = Date.UTC(2026, 10, 29, 2);
+    for (const [maxCostUsd, maxToolCalls, costUsd, toolCalls] of [[17, 120, 10, 100], [8, 90, 8, 90]] as const) {
+      const previous = h.db.getAutomation(automationId)!;
+      const limits = { maxCostUsd, maxToolCalls };
+      await h.call("auto_edit", {commandId: `limits-${maxCostUsd}`, updates: [
+        {automationId, expectedRevision: previous.revision, changes: {limits}},
+      ]});
+      const card = h.pending()[0]!;
+      const preview = card.automationEdit!.updates[0]!;
+      assert.equal(preview.beforeNextFireAt, next);
+      assert.equal(preview.nextFireAt, next);
+      assert.deepEqual(preview.after.limits, limits);
+      assert.equal(preview.campaign?.budget.costUsd, costUsd);
+      assert.equal(preview.campaign?.budget.toolCalls, toolCalls);
+      const result = await approveEdit(h, card);
+      assert.equal(result.status, "executed", result.outcome?.reason);
+      const read = await h.call("auto_get", {automationId});
+      assert.equal(read.automation.nextFireAt, next);
+      assert.deepEqual(read.automation.limits, limits);
+      assert.deepEqual(read.automation.action, previous.action);
+      assert.deepEqual(read.effectiveCampaign.budget, preview.campaign!.budget);
+      assert.equal(read.executions.length, 0);
+    }
+  } finally { await h.close(); }
+});
+
+test("auto_edit refuses a changed occurrence but permits an approved pause after capability drift", async () => {
+  const h = await harness();
+  try {
+    const id = seed(h);
+    await h.call("auto_edit", {commandId: "fast", updates: [{...id, changes: {cron: "* * * * *"}}]});
+    h.advance(61_000);
+    const stale = await approveEdit(h);
+    assert.equal(stale.status, "refused");
+    assert.match(stale.outcome?.reason ?? "", /occurrence/);
+    h.db.registerRunner({
+      runnerId: "r-primary", hostname: "primary-host", os: "linux", version: "fixture",
+      workspaces: [{id: "w-main", name: "Main Repo", path: "/srv/main-repo"}], agents: [],
+    }, h.now(), PROTOCOL_VERSION);
+    await h.call("auto_edit", {commandId: "stop", updates: [{...id, changes: {enabled: false}}]});
+    assert.equal(h.db.getAutomation(id.automationId)!.enabled, true);
+    assert.equal((await approveEdit(h)).status, "executed");
+    assert.equal(h.db.getAutomation(id.automationId)!.enabled, false);
+    await assert.rejects(h.call("auto_edit", {commandId: "start", updates: [
+      {...id, expectedRevision: id.expectedRevision + 1, changes: {enabled: true}},
+    ]}), /unavailable/);
+  } finally { await h.close(); }
+});
+
+test("auto_edit permits a pure pause after a scheduler tick, but rechecks other edits", async () => {
+  const h = await harness();
+  try {
+    const pause = seed(h, h.standaloneSpec({cron: "* * * * *"}));
+    const edit = seed(h, h.standaloneSpec({cron: "* * * * *"}));
+    const propose = async (commandId: string, schedule: typeof pause, changes: Partial<AutomationSpec>) => {
+      await h.call("auto_edit", {commandId, updates: [{...schedule, changes}]});
+      return h.pending().find(card => card.target.id === schedule.automationId)!;
+    };
+    const pauseCard = await propose("pause", pause, {enabled: false});
+    const editCard = await propose("change", edit, {enabled: false, cron: "0 9 * * 1"});
+    const due = pauseCard.automationEdit!.updates[0]!.beforeNextFireAt!;
+    h.advance(due - h.now());
+    h.automations.tick(h.now());
+    for (const schedule of [pause, edit]) {
+      const fired = h.db.getAutomation(schedule.automationId)!;
+      assert.equal(fired.nextFireAt, due + 60_000);
+      assert.equal(fired.revision, schedule.expectedRevision);
+    }
+    const result = await approveEdit(h, pauseCard);
+    assert.equal(result.status, "executed", result.outcome?.reason);
+    assert.equal(h.db.getAutomation(pause.automationId)!.nextFireAt, undefined);
+    assert.equal(h.db.listAutomationExecutions(pause.automationId).length, 1);
+    const stale = await approveEdit(h, editCard);
+    assert.equal(stale.status, "refused");
+    assert.match(stale.outcome?.reason ?? "", /occurrence/);
+    assert.equal(h.db.getAutomation(edit.automationId)!.enabled, true);
+  } finally { await h.close(); }
+});
+
+test("auto_edit preserves a live campaign, occurrence snapshot and history", async () => {
+  const h = await harness();
+  try {
+    const schedule = seed(h, h.campaignSpec("custom"));
+    const { automationId } = schedule;
+    h.hub.sendToRunner = (runnerId, message) => {
+      if (message.type === "campaign_launch_inspect") queueMicrotask(() => h.hub.resolveRunnerRequest({
+        type: "campaign_launch_inspection_result", requestId: message.requestId, workspaceId: message.workspaceId,
+        ok: true, repository: "picoduck/wollipog", issueNumbers: [], digest: "d".repeat(64),
+      }, runnerId));
+      return true;
+    };
+    h.advance(h.db.getAutomation(automationId)!.nextFireAt! - h.now());
+    h.automations.tick(h.now());
+    for (let i = 0; i < 10; i++) await new Promise<void>(resolve => setImmediate(resolve));
+    const execution = h.db.listAutomationExecutions(automationId)[0]!;
+    assert.ok(execution.sessionId, execution.error);
+    const campaign = h.db.getSession(execution.sessionId)!.orchestratorCampaign;
+    assert.ok(campaign);
+    await h.call("auto_edit", {commandId: "pause", updates: [{...schedule, changes: {enabled: false}}]});
+    const result = await approveEdit(h);
+    assert.equal(result.status, "executed", result.outcome?.reason);
+    assert.equal(h.db.getAutomation(automationId)!.nextFireAt, undefined);
+    assert.deepEqual(h.db.listAutomationExecutions(automationId), [execution]);
+    assert.deepEqual(h.db.getSession(execution.sessionId)!.orchestratorCampaign, campaign);
+  } finally { await h.close(); }
+});
+
+test("auto_edit rejects stale, superseded, denied and expired batches, and rolls back a late write failure", async () => {
+  const h = await harness();
+  try {
+    const a = seed(h), b = seed(h);
+    const updates = [a,b].map(id => ({...id, changes: {enabled: false}}));
+    const propose = async (commandId: string) => {
+      await h.call("auto_edit", { commandId, updates });
+      return h.pending()[0]!;
+    };
+    const older = await propose("old");
+    const newer = await propose("new");
+    assert.equal((await approveEdit(h, older)).status, "refused");
+    assert.equal(h.confirmations.deny(h.owner, h.thread.id, newer.id).status, "denied");
+    await assert.rejects(propose("new"), /denied/);
+    const expired = await propose("expired");
+    h.advance(ASSISTANT_OWNER_CONFIRMATION_TTL_MS + 1);
+    assert.equal((await approveEdit(h, expired)).status, "expired");
+    const fault = await propose("fault");
+    h.db.raw().exec(`CREATE TEMP TRIGGER reject_second BEFORE UPDATE ON automations
+      WHEN OLD.automation_id='${b.automationId}' BEGIN SELECT RAISE(ABORT,'fixture'); END`);
+    assert.equal((await approveEdit(h, fault)).status, "refused");
+    assert.equal((await h.call("command_get", {commandId: "fault"})).receipt, null);
+    h.db.raw().exec("DROP TRIGGER reject_second");
+    const raced = await propose("race");
+    await h.call("auto_edit", {commandId: "rename", updates: [{...b, changes: {name: "Intervening edit"}}]});
+    assert.equal((await approveEdit(h, raced)).status, "refused");
+    assert.equal(h.db.getAutomation(a.automationId)!.revision, a.expectedRevision);
+    assert.equal(h.db.getAutomation(b.automationId)!.enabled, true);
+  } finally { await h.close(); }
 });
 
 test("AC2 & AC3: standalone automation approval saves exact owner-authorized schedule once and supports readback without a test run", async () => {

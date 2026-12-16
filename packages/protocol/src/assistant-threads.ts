@@ -385,6 +385,18 @@ export interface AssistantAutomationConfirmationPreview {
   campaignDecisions?: AssistantAutomationCampaignDecisionsPreview;
 }
 
+export interface AssistantAutomationEdit {
+  automationId: string;
+  expectedRevision: number;
+  before: import("./index.js").AutomationSpec;
+  beforeNextFireAt: number | null;
+  beforeCampaign?: AssistantAutomationCampaignDecisionsPreview | { error: string };
+  after: import("./index.js").AutomationSpec;
+  nextFireAt: number | null;
+  effectiveTargets: import("./index.js").AutomationCreationSnapshot["effectiveTargets"];
+  campaign?: AssistantAutomationCampaignDecisionsPreview;
+}
+
 /** A destructive command a Wollipog Assistant thread's assistant asked to run (#4665). Only its
  * owner can answer it, from the thread or the Inbox. It is bound to the exact connection,
  * operation, target, arguments and grant revision; approving runs that command once, and its id
@@ -416,6 +428,8 @@ export interface AssistantOwnerConfirmation {
   };
   /** Automation-proposal-only fields (#4976). Approval sends the digest of the exact owner-visible schedule. */
   automation?: AssistantAutomationConfirmationPreview;
+  /** Older clients cannot approve a batch as a creation. */
+  automationEdit?: { digest: string; updates: AssistantAutomationEdit[] };
   status: AssistantOwnerConfirmationStatus;
   createdAt: number;
   expiresAt: number;

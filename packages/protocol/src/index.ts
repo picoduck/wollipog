@@ -9734,6 +9734,7 @@ export interface AutomationExecution {
 export type AutomationAuditEventKind =
   | "created"
   | "updated"
+  | "metadata_updated"
   | "enabled"
   | "disabled"
   | "deleted"

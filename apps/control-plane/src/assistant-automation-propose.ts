@@ -7,6 +7,7 @@ import {
   type AutomationSpec,
 } from "@wollipog/protocol";
 import { nextCronFire } from "@wollipog/protocol/cron-schedule";
+import { registerAssistantAutomationEdit } from "./assistant-automation-edit.js";
 import { AssistantCommandConfirmations } from "./assistant-command-confirmations.js";
 import { assistantRequestDigest, type AssistantCommandReceipt, type AssistantCommandReceipts } from "./assistant-command-receipts.js";
 import { AssistantRefusal, assistantCallContext, type AssistantOperations, type AssistantTarget } from "./assistant-connections.js";
@@ -119,6 +120,7 @@ export function registerAssistantAutomationPropose(
     now?: () => number;
   },
 ): void {
+  registerAssistantAutomationEdit(operations, deps);
   const { db, campaigns, receipts } = deps;
   const confirmations = new AssistantCommandConfirmations(db.raw(), db.assistantOwnerConfirmations);
   const currentTime = () => deps.now?.() ?? Date.now();

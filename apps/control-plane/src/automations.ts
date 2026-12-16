@@ -626,8 +626,8 @@ export class AutomationsService {
     }
     try {
       const saved = this.db.updateAutomation({ automationId, spec, nextFireAt, actor, now,
-        ...(assistant ? {assistantAuthorization: {connectionId: actor.id!, operation: assistantOperation}} : {}) })!;
-      return ok(saved);
+        ...(assistant ? {assistantAuthorization: {connectionId: actor.id!, operation: assistantOperation}} : {}) });
+      return saved ? ok(saved) : fail("Automation changed while saving. Reload it and try again.", 409);
     } catch (error) { if (error instanceof AssistantRefusal) return fail(error.message, 403); throw error; }
   }
 
