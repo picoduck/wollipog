@@ -10959,6 +10959,25 @@ export class SessionManager {
     if (meta) this.send({ type: "session_runtime_updated", snapshot: this.snapshot(meta) });
   }
 
+  /** Codex allocates an in-memory id before the first rollout. Only replace that exact
+   * allocation with complete evidence of startup diagnostics or account switches alone. */
+  private unusedCodexThread(meta: SessionMeta, resumeId: string): boolean {
+    if (meta.driver !== "codex-app-server" || meta.providerUnstartedThreadId !== resumeId) return false;
+    let afterSeq = 0;
+    let frozen: { logEpoch: number; throughSeq: number } | undefined;
+    for (;;) {
+      const page = this.store.readEventPage(meta.sessionId, { afterSeq, limit: HISTORY_PAGE_MAX_EVENTS, ...frozen });
+      if (!page.ok) return false;
+      for (const event of page.events) {
+        afterSeq += 1;
+        if (event.seq !== afterSeq ||
+            (event.payload.kind !== "stderr" && event.payload.kind !== "provider_account_switched")) return false;
+      }
+      if (!page.page.hasMore) return afterSeq === page.page.throughSeq && afterSeq >= meta.seq;
+      frozen = { logEpoch: page.page.logEpoch, throughSeq: page.page.throughSeq };
+    }
+  }
+
   private async launchPrepared(
     meta: SessionMeta,
     resumeId: string | undefined,
@@ -11154,6 +11173,15 @@ export class SessionManager {
           meta.providerStateVersion !== (meta.context.kind === "wsl" ? 3 : 2)) {
         await this.ensureProviderStateLayout(meta, launchGeneration);
       }
+      // A role change also retires the process, even when the account stays the same.
+      if (resumeId && this.unusedCodexThread(meta, resumeId)) {
+        if (!this.launchIsCurrent(sessionId, launchGeneration)) return false;
+        resumeId = undefined;
+        meta.agentSessionId = null;
+        meta.providerUnstartedThreadId = undefined;
+        this.store.patchMeta(sessionId, { agentSessionId: null, providerUnstartedThreadId: undefined });
+        this.store.flush(sessionId);
+      }
       // Credential homes also own provider transcript stores. A same-id resume cannot find its
       // conversation after an account switch until its exact history is in the new home. Bwrap
       // already mounts the same session-owned store across credential contexts.
@@ -11167,11 +11195,7 @@ export class SessionManager {
       }
       if (accountHistoryDriver && resumeId && meta.providerConversationHome &&
           meta.providerCredentialHome && meta.providerConversationHome !== meta.providerCredentialHome) {
-        const unusedCodexThread = meta.driver === "codex-app-server" &&
-          meta.providerUnstartedThreadId === resumeId &&
-          this.store.readEvents(sessionId).every((event) =>
-            event.payload.kind === "provider_account_switched" || event.payload.kind === "stderr");
-        if (this.executionIsolation.mode !== "bwrap" && !unusedCodexThread) {
+        if (this.executionIsolation.mode !== "bwrap") {
           try {
             const transferred = await this.transferAccountTranscript(
               meta.context, resumeId, meta.providerConversationHome, meta.providerCredentialHome, meta.driver,
@@ -11188,13 +11212,6 @@ export class SessionManager {
           }
         }
         if (!this.launchIsCurrent(sessionId, launchGeneration)) return false;
-        if (unusedCodexThread) {
-          // App-server allocates an id before writing its first rollout. Recreate only a known
-          // unused allocation; attempted, imported, or forked conversations always keep their id.
-          resumeId = undefined;
-          meta.agentSessionId = null;
-          this.store.patchMeta(sessionId, { agentSessionId: null });
-        }
         meta.providerConversationHome = meta.providerCredentialHome;
         this.store.patchMeta(sessionId, { providerConversationHome: meta.providerConversationHome });
         this.store.flush(sessionId);
