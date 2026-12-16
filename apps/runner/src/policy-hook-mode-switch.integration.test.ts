@@ -326,6 +326,7 @@ async function startStack(t: TestContext, label: string, options: {
     cwd: REPO_ROOT,
     env: {
       ...transportRunnerEnvironment(temp),
+      WOLLIPOG_TEST_PROVIDER_BIN: runnerBin,
       WOLLIPOG_CLAUDE_HOOKS: "1",
       WOLLIPOG_CLAUDE_PERSISTENT: options.persistent === false ? "0" : "1",
       PATH: [runnerBin, dirname(process.execPath), "/usr/bin", "/bin"].join(":"),

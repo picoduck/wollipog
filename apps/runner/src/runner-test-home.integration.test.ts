@@ -1,10 +1,17 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { discoverAgentModels } from "./discovery/models.js";
+import { shutdownDiscoveryProbes } from "./discovery/probes.js";
+import { waitForPendingKills } from "./spawn.js";
+import { startFakeControlPlane, withTimeout } from "./fixtures/fake-control-plane.js";
+import { transportRunnerEnvironment } from "./fixtures/transport-runner-environment.js";
 
 const REPO_ROOT = resolve(fileURLToPath(new URL("../../..", import.meta.url)));
 
@@ -43,6 +50,7 @@ setTimeout(() => console.log("0.71.0"), 10000);
           HOME: home,
           USERPROFILE: home,
           WOLLIPOG_TEST_DISCOVERY_PROBE_READY: ready,
+          WOLLIPOG_TEST_PROVIDER_BIN: bin,
           CODEX_HOME: join(home, "codex"),
           CLAUDE_CONFIG_DIR: join(home, "claude"),
           OPENAI_API_KEY: "synthetic-credential-must-not-be-inherited",
@@ -85,4 +93,106 @@ setTimeout(() => console.log("0.71.0"), 10000);
       rmSync(temp, { recursive: true, force: true });
     }
   });
+}
+
+function installFakeCodex(temp: string) {
+  const bin = join(temp, "bin");
+  const marker = join(temp, "probe");
+  const invoked = join(temp, "invoked");
+  mkdirSync(bin);
+  writeFileSync(join(bin, "codex"), `#!${process.execPath}
+const fs = require("node:fs");
+fs.appendFileSync(${JSON.stringify(invoked)}, process.argv.slice(2).join(" ") + "\\n");
+if (process.argv[2] === "--version") console.log("0.155.1");
+else if (process.argv[2] === "app-server" && process.argv.length === 3) {
+  process.on("SIGTERM", () => {});
+  // Bound this fake even if the test runner itself dies.
+  setTimeout(() => process.exit(1), 30000);
+  process.stdin.once("data", chunk => {
+    if (String(chunk).includes("wollipog-discovery")) {
+      const path = ${JSON.stringify(marker)};
+      fs.writeFileSync(path + ".tmp", String(process.pid));
+      fs.renameSync(path + ".tmp", path);
+    }
+  });
+} else console.log("Usage: codex app-server stdio:// generate-json-schema");
+`, { mode: 0o700 });
+  return { bin, marker, invoked };
+}
+
+// Exercise the discovery drain on its own: the daemon's final POSIX sweep could otherwise
+// mask an unregistered model probe, and cannot cover launches after that sweep.
+test("discovery shutdown drains a stalled model probe and prevents a late launch",
+  { skip: process.platform === "win32", timeout: 20_000 }, async (t) => {
+    const temp = mkdtempSync(join(tmpdir(), "wollipog-test-drain-"));
+    t.after(() => rmSync(temp, { recursive: true, force: true }));
+    const { bin, marker, invoked } = installFakeCodex(temp);
+    const discover = () => discoverAgentModels({
+      id: "codex", name: "Codex", command: join(bin, "codex"), args: [], env: { HOME: temp },
+      driver: "codex-app-server", available: true,
+    }, { refresh: true });
+    const pending = discover();
+    try {
+      const deadline = performance.now() + 5_000;
+      while (!existsSync(marker)) {
+        assert.ok(performance.now() < deadline, "model initialization never arrived");
+        await delay(25);
+      }
+    } finally {
+      shutdownDiscoveryProbes();
+    }
+    assert.equal(await waitForPendingKills(6_000), true);
+    await pending;
+    const pid = Number(readFileSync(marker, "utf8"));
+    assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+    await discover();
+    assert.equal(readFileSync(invoked, "utf8"), "app-server\n");
+  });
+
+for (const probe of [false, true]) {
+  test(probe ? "SIGTERM reaps a Codex model probe ignoring TERM and EOF" : "transport runners ignore installed providers by default",
+    { skip: process.platform === "win32", timeout: 45_000 }, async () => {
+      const temp = mkdtempSync(join(tmpdir(), "wollipog-test-discovery-"));
+      const { bin, marker, invoked } = installFakeCodex(temp);
+      const cp = await startFakeControlPlane();
+      const env = transportRunnerEnvironment(temp, { ...process.env, PATH: [bin, "/usr/bin", "/bin"].join(delimiter) });
+      if (probe) {
+        env.WOLLIPOG_TEST_PROVIDER_BIN = bin;
+        // Only signed-in installations are eligible for model discovery.
+        mkdirSync(join(env.HOME!, ".codex"));
+        writeFileSync(join(env.HOME!, ".codex", "auth.json"), "{}");
+      }
+      const runner = spawn(process.execPath, ["--import", "tsx", "apps/runner/src/cli.ts"], {
+        cwd: REPO_ROOT,
+        env: { ...env, RUNNER_ID: "test-discovery", RUNNER_TOKEN: "test-discovery-token",
+          CONTROL_PLANE_URL: `ws://127.0.0.1:${cp.port}/runner` },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let output = "";
+      const capture = (data: Buffer) => { output = (output + String(data)).slice(-65536); };
+      runner.stdout.on("data", capture);
+      runner.stderr.on("data", capture);
+      const exited = once(runner, "exit");
+      try {
+        const deadline = performance.now() + 25_000;
+        while (probe ? !existsSync(marker) : !output.includes("provider_discovery_completed")) {
+          assert.ok(runner.exitCode === null && runner.signalCode === null && performance.now() < deadline, output);
+          await delay(25);
+        }
+        runner.kill("SIGTERM");
+        const [code] = await withTimeout(exited, 10_000, () => output);
+        assert.equal(code, 0, output);
+        if (probe) {
+          const pid = Number(readFileSync(marker, "utf8"));
+          assert.throws(() => process.kill(pid, 0), { code: "ESRCH" }, "the model probe must be gone when the runner exits");
+        } else {
+          assert.equal(existsSync(invoked), false, "the inherited Codex must never run");
+        }
+      } finally {
+        if (runner.exitCode === null && runner.signalCode === null) runner.kill("SIGKILL");
+        await exited;
+        await cp.close();
+        rmSync(temp, { recursive: true, force: true });
+      }
+    });
 }

@@ -215,6 +215,7 @@ test("a relaunch whose policy-hook credential registration is lost recovers afte
     // An isolated HOME keeps the runner's provider-home lease and hook state off any real runner.
     env: {
       ...transportRunnerEnvironment(temp),
+      WOLLIPOG_TEST_PROVIDER_BIN: runnerBin,
       WOLLIPOG_CLAUDE_HOOKS: "1",
       // Only the fake, node, and system tools: discovery must not find or probe a real harness.
       PATH: [runnerBin, dirname(process.execPath), "/usr/bin", "/bin"].join(":"),

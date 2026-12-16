@@ -17,7 +17,8 @@ import {
   PI_AGENT_CONTROL_PROTOCOL,
   piAgentControlProbeSource,
 } from "../pi-agent-control-extension.js";
-import { killTree, provenProcessTreeExit, spawnAgent, type AgentProcess } from "../spawn.js";
+import { killTree, provenProcessTreeExit, type AgentProcess } from "../spawn.js";
+import { spawnDiscoveryProbe } from "./probes.js";
 import type { CodexProbeObserver } from "../codex-probe.js";
 import type { ResolvedLaunch } from "./resolve.js";
 
@@ -80,11 +81,11 @@ export async function probePiRpc(
     env?: Record<string, string>;
     /** Empty probe state still proves installation/RPC compatibility, never authentication. */
     installationOnly?: boolean;
-    spawn?: typeof spawnAgent;
+    spawn?: typeof spawnDiscoveryProbe;
     kill?: typeof killTree;
   } & CodexProbeObserver = {},
 ): Promise<PiRpcDiscoveryResult> {
-  const spawn = options.spawn ?? spawnAgent;
+  const spawn = options.spawn ?? spawnDiscoveryProbe;
   const kill = options.kill ?? killTree;
   const timeoutMs = options.timeoutMs ?? 12_000;
   const deadlineAt = Date.now() + timeoutMs;

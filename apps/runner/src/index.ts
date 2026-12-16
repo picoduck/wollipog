@@ -240,6 +240,7 @@ import {
 } from "./spawn.js";
 import { providerContainmentEmpty, providerContainmentIdentity } from "./linux-cgroup.js";
 import { watchSshLifetime } from "./ssh-supervision.js";
+import { shutdownDiscoveryProbes } from "./discovery/probes.js";
 import {
   cleanupPiExternalSession,
   findExternalSession,
@@ -4940,6 +4941,7 @@ function shutdown(exitCode = 0): void {
     preferenceSyncQueue.stop();
     preferenceSyncQueue.flushAll(1_000);
   });
+  bestEffort("stop discovery probes", shutdownDiscoveryProbes);
   bestEffort("stop subscription usage", () => subscriptionUsage.shutdown());
   bestEffort("stop provider sign-ins", () => providerLoginSupervisor.shutdown());
   bestEffort("stop Google Antigravity sign-in and install", () => antigravitySetup.shutdown());

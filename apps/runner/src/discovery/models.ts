@@ -13,7 +13,8 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import type { AgentContext, AgentDefinition, AgentDriverKind, AgentModel } from "@wollipog/protocol";
 import { JsonRpcPeer, type RpcError } from "../jsonrpc.js";
-import { killTree, provenProcessTreeExit, spawnAgent, type AgentProcess, type SpawnAgentOptions } from "../spawn.js";
+import { killTree, provenProcessTreeExit, type AgentProcess, type SpawnAgentOptions } from "../spawn.js";
+import { spawnDiscoveryProbe } from "./probes.js";
 import type { CodexProbeObserver } from "../codex-probe.js";
 import { run } from "./resolve.js";
 
@@ -368,7 +369,7 @@ async function queryCodexAppServerModels(agent: AgentDefinition, observer: Codex
   let completeProof!: (value: boolean) => void;
   observer.onProcess?.(new Promise<boolean>((resolve) => { completeProof = resolve; }));
   let child: AgentProcess;
-  try { child = spawnAgent({
+  try { child = spawnDiscoveryProbe({
     command: agent.command,
     args: [...(agent.args ?? []), "app-server"],
     cwd: context.kind === "wsl" ? "/" : process.cwd(),
@@ -499,7 +500,7 @@ export function collectClaudeModelsFromProcess(child: AgentProcess, requestId: s
 }
 
 interface ClaudeModelQueryDeps {
-  spawn?: typeof spawnAgent;
+  spawn?: typeof spawnDiscoveryProbe;
   kill?: typeof killTree;
   timeoutMs?: number;
   requestId?: string;
@@ -514,7 +515,7 @@ export async function queryClaudeModels(
   let completeProof!: (value: boolean) => void;
   deps.onProcess?.(new Promise<boolean>((resolve) => { completeProof = resolve; }));
   let child: AgentProcess;
-  try { child = (deps.spawn ?? spawnAgent)(claudeModelProbeOptions(agent)); }
+  try { child = (deps.spawn ?? spawnDiscoveryProbe)(claudeModelProbeOptions(agent)); }
   catch (error) { completeProof?.(false); throw error; }
   child.stderr.resume();
   const requestId = deps.requestId ?? `wollipog-model-discovery-${Date.now().toString(36)}`;
