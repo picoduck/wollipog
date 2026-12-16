@@ -17757,6 +17757,23 @@ button.review-finding-location {
 
 
 /* --------------------------- Durable automations -------------------------- */
+.tabs.automation-policy-tabs { gap: var(--space-3); }
+.automation-operations {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-4);
+  font: var(--type-body);
+  color: var(--text);
+}
+.automation-operations p { margin: 0; }
+.automation-operation-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 212px), 1fr));
+  gap: var(--space-1) var(--space-3);
+}
+.feedback-confirmation:has(.automation-authority-message) .modal-foot > .btn:not(.primary),
+.automation-operations .btn { border-color: var(--control-outline); }
+
 .automation-checks { display: flex; flex-wrap: wrap; column-gap: var(--space-5); }
 /* The Automations list (#2969; docs/design-system.md §5.2, §11.3, §12): the Scheduled and Paused
    groups, each a group header over one Surface of two-line rows. A row's one open target is its

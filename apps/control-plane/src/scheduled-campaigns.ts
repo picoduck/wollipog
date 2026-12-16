@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import {
-  campaignLaunchDisclosure, campaignRepositoryLocation, validCampaignBudgetAuthority, humanRequiredRulesExist, supportsPacedVideoReviewPeer, runnerSupportsProtocol,
+  scheduledOperations, campaignLaunchDisclosure, campaignRepositoryLocation, validCampaignBudgetAuthority, humanRequiredRulesExist, supportsPacedVideoReviewPeer, runnerSupportsProtocol,
   WORKFLOW_DECISION_CATEGORIES, type AutomationDecisionPreview, type AssistantAutomationCampaignDecisionsPreview,
   type AutomationCampaign, type AutomationExecution, type AutomationRunnerTarget, type AutomationSchedule,
   type AutomationSessionRequest, type AutomationSpec, type CreateSessionRequest, type FullControlLaunchRequest, type GovernanceActor,
@@ -12,7 +12,7 @@ import type { EvidenceAuthorityDisclosures } from "./evidence-authority.js";
 import type { HumanPrincipal } from "./identity.js";
 import { childHarnessAgents, childModelMachines, parseOrchestratorOverrides, type OrchestratorSettings } from "./orchestrator-settings.js";
 import { parseAgentHarnessIdentity } from "./agent-harness-defaults.js";
-import { FULL_CONTROL_LAUNCH_OPERATIONS, previewFullControlOwners, campaignLaunchDigest, campaignLaunchPreflight, parseFullControlLaunchRequest } from "./campaign-launch-admission.js";
+import { previewFullControlOwners, campaignLaunchDigest, campaignLaunchPreflight, parseFullControlLaunchRequest } from "./campaign-launch-admission.js";
 import { authorizeFullControl } from "./campaign-authority.js";
 import { inspectCampaignWorkspace } from "./project-location-inspection.js";
 import { evaluateUiEvidenceReviewClient } from "./ui-evidence-review.js";
@@ -214,11 +214,6 @@ function effectiveBudgetError(budget: ReturnType<typeof scheduledCampaignBudget>
     }
   }
   return `${at}.checkpointsUsd must be at most 100 increasing positive amounts within the effective cost limit of ${budget.costUsd}${refused}`;
-}
-
-// Pre-v414 schedules must not silently gain CI reruns (#4915).
-function scheduledOperations(campaign: AutomationCampaign) {
-  return campaign.fullControl?.operations ?? FULL_CONTROL_LAUNCH_OPERATIONS.filter(operation => operation !== "ci_rerun");
 }
 
 export interface ScheduledCampaignPreview extends AutomationDecisionPreview {

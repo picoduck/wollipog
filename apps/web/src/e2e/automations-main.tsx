@@ -673,6 +673,12 @@ const client = {
       ] },
   }),
   ...(accountPreview ? { providerAccountSelection: async () => structuredClone(accountPreview) } : {}),
+  ...(params.has("campaign") ? {
+    createAutomation: async (spec: AutomationSpec) => {
+      Object.assign(window, { savedCampaignAutomation: structuredClone(spec) });
+      return { ...items[0]!, ...spec, automationId: "created-campaign" };
+    },
+  } : {}),
   ...(params.has("campaign") || params.has("managedLatest") ? {
     updateAutomation: async (id: string, spec: AutomationSpec) => {
       const index = items.findIndex(item => item.automationId === id);

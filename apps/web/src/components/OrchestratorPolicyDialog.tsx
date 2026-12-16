@@ -3,6 +3,7 @@ import { orchestratorReviewPolicyProblem } from "@wollipog/protocol";
 import { useId, useState, type ReactNode, type Ref } from "react";
 import {
   MAX_LIVE_CHILD_LIMIT,
+  scheduledOperations, type AutomationCampaign, type CampaignAuthorityOperation,
   WORKFLOW_DECISION_CATEGORIES,
   agentHarnessIdentityKey,
   type DelegatableWorkflowDecisionCategory,
@@ -35,6 +36,7 @@ import {
   type OrchestratorPolicyPath,
   type OrchestratorPolicyTab,
 } from "../orchestrator-policy.js";
+import { AutomationOperations } from "./AutomationOperations.js";
 import { FieldError } from "./FieldError.js";
 import { ChevronRightIcon, LockIcon } from "./Icons.js";
 import { Modal } from "./Modal.js";
@@ -131,6 +133,7 @@ function optionLabel(options: ReadonlyArray<{ value: string; label: string }>, v
 export function OrchestratorPolicyDialog({
   context,
   draft: applied,
+  schedule,
   initialTab = "behavior",
   returnFocusRef,
   onApply,
@@ -140,11 +143,18 @@ export function OrchestratorPolicyDialog({
   draft: OrchestratorPolicyDraft;
   initialTab?: OrchestratorPolicyTab;
   returnFocusRef?: { current: HTMLElement | null };
-  onApply: (draft: OrchestratorPolicyDraft) => void;
+  schedule?: AutomationCampaign;
+  onApply: (draft: OrchestratorPolicyDraft, operations?: CampaignAuthorityOperation[]) => void;
   onClose: () => void;
 }) {
   const ids = useId();
   const [draft, setDraft] = useState(applied);
+  // Omission on an existing schedule is meaningful. Only write an explicit list after an edit.
+  const [edited, setEdited] = useState<CampaignAuthorityOperation[]>();
+  const operations = schedule && (edited ?? scheduledOperations(schedule));
+  const followUpNote = schedule
+    ? "Execute Approved keeps existing restrictions. Review the delegated operations and any steps that need you in Decisions."
+    : FULL_CONTROL_FOLLOW_UPS_NOTE;
   const [tab, setTab] = useState<OrchestratorPolicyTab>(initialTab);
   const { view } = context;
   const defaults: OrchestratorDefaults = view.defaults;
@@ -259,7 +269,7 @@ export function OrchestratorPolicyDialog({
       <SelectRow
         title="Follow-Ups"
         description={draft.controlMode === "full_control" && behavior.followUps === "execute_approved"
-          ? `${FOLLOW_UP_OPTIONS.find((option) => option.value === behavior.followUps)?.description} ${FULL_CONTROL_FOLLOW_UPS_NOTE}`
+          ? `${FOLLOW_UP_OPTIONS.find((option) => option.value === behavior.followUps)?.description} ${followUpNote}`
           : FOLLOW_UP_OPTIONS.find((option) => option.value === behavior.followUps)?.description}
         badge={mark("behavior.followUps", resetLabels.followUps)}
         options={FOLLOW_UP_OPTIONS}
@@ -326,10 +336,16 @@ export function OrchestratorPolicyDialog({
       <SegmentedRow
         title="Orchestrator Control"
         badge={mark("controlMode", resetLabels.controlMode)}
-        options={CONTROL_MODE_OPTIONS}
+        options={schedule ? CONTROL_MODE_OPTIONS.map(option => {
+          if (option.value === "full_control") return { ...option, description: "Delegate eligible operations for future runs." };
+          return schedule.controlMode === "full_control"
+            ? { ...option, description: "Saving Custom removes Full Control overrides." } : option;
+        }) : CONTROL_MODE_OPTIONS}
         value={draft.controlMode}
         onChange={(value) => setDraft((current) => ({ ...current, controlMode: value as OrchestratorPolicyDraft["controlMode"] }))}
       />
+      {schedule && operations && fullControl && <AutomationOperations campaign={schedule} operations={operations}
+        protocol={context.runnerProtocolVersion} execute={behavior.followUps === "execute_approved"} onChange={setEdited} />}
       {(!fullControl || problemFor("delegation.parentControl") !== null) && <SelectRow
         title="Descendant Requests"
         description={PARENT_CONTROL_OPTIONS.find((option) => option.value === evaluation.parentControl.value)?.description}
@@ -376,10 +392,12 @@ export function OrchestratorPolicyDialog({
   return (
     <Modal
       title="Orchestrator Policy"
-      description="For this session only. Your defaults live in Settings."
+      description={schedule ? "Save the automation to update future runs." : "For this session only. Your defaults live in Settings."}
       returnFocusRef={returnFocusRef}
       onClose={onClose}
       footer={<>
+        {fullControl && operations?.length === 0 && tab !== "decisions" &&
+          <p className="orchestrator-policy-reason">Select an operation in Decisions.</p>}
         {!evaluation.limit.valid && <p className="orchestrator-policy-reason" id={reasonId}>{evaluation.limit.error}</p>}
         <button
           type="button"
@@ -393,15 +411,15 @@ export function OrchestratorPolicyDialog({
         <button
           type="button"
           className="btn primary"
-          disabled={!evaluation.limit.valid}
+          disabled={!evaluation.limit.valid || (fullControl && operations?.length === 0)}
           aria-describedby={evaluation.limit.valid ? undefined : reasonId}
-          onClick={() => onApply(draft)}
+          onClick={() => onApply(draft, edited)}
         >
           Apply Policy
         </button>
       </>}
     >
-      <TabList label="Orchestrator Policy" className="orchestrator-policy-tabs" onKeyDown={(event) => handleRovingChoiceKeyDown(event, "tab")}>
+      <TabList label="Orchestrator Policy" className={schedule ? "orchestrator-policy-tabs automation-policy-tabs" : "orchestrator-policy-tabs"} onKeyDown={(event) => handleRovingChoiceKeyDown(event, "tab")}>
         {TABS.map((item) => (
           <button
             key={item.id}
