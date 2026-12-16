@@ -7711,6 +7711,73 @@ test("reprocessing an adopted Claude transcript resets its old accounting cursor
   } finally { h.manager.shutdownAll(); h.cleanup(); }
 });
 
+test("a legacy reprocessed Claude history recovers outstanding usage despite a stale cursor (#5264)", async () => {
+  const id = "resume-session";
+  const checkpoint = { sessionId: "claude-conversation", totalCostUsd: 1, models: {} };
+  const live = { kind: "token_usage" as const, model: "claude-opus-5", inputTokens: 9,
+    outputTokens: 2, liveUsage: "provisional" as const };
+  const h = harness({ driver: "claude-code", agentSessionId: checkpoint.sessionId, logEpoch: 1,
+    claudeUsageCheckpoint: checkpoint, tokensIn: 11, costUsd: 1, seq: 1 });
+  const settled = { ...checkpoint, totalCostUsd: 1.25 };
+  try {
+    h.store.appendEvent(id, live);
+    h.store.patchMeta(id, { claudeUsageCheckpointSeq: 5 });
+    for (const phase of ["unsettled", "settling", "settled"]) {
+      const store = new SessionStore(h.root);
+      const manager = new SessionManager(() => {}, () => {}, store, "runner", undefined, h.factory);
+      try {
+        const index = h.launches.length;
+        manager.prompt(id, "resume");
+        for (let i = 0; i < 20 && h.launches.length === index; i++) await tick();
+        const options = h.launches[index]!.options;
+        assert.equal(options.resumeId, checkpoint.sessionId);
+        const meta = store.readMeta(id)!;
+        if (phase === "settled") {
+          assert.deepEqual(options.claudeUsageCheckpoint, settled);
+          assert.equal(options.claudeLiveUsage, undefined);
+          assert.deepEqual([meta.tokensIn, meta.tokensOut, meta.costUsd], [20, 2, 1.25]);
+        } else {
+          assert.deepEqual(options.claudeUsageCheckpoint, checkpoint);
+          assert.deepEqual(options.claudeLiveUsage, [live]);
+          assert.deepEqual([meta.tokensIn, meta.tokensOut, meta.costUsd], [11, 0, 1]);
+          if (phase === "settling") {
+            h.callbacks().onEvent({ ...live, liveUsage: "settled", costUsd: 0.25, claudeUsageCheckpoint: settled });
+            h.callbacks().onClaudeUsageCheckpoint?.(settled);
+          }
+        }
+      } finally { manager.shutdownAll(); }
+    }
+  } finally { h.manager.shutdownAll(); h.cleanup(); }
+});
+
+test("a current Claude cursor still excludes covered requests in a reprocessed log (#5264)", async () => {
+  const id = "resume-session";
+  const checkpoint = { sessionId: "claude-conversation", totalCostUsd: 1, models: {} };
+  const h = harness({ driver: "claude-code", agentSessionId: checkpoint.sessionId, logEpoch: 1 });
+  try {
+    h.store.appendEvent(id, { kind: "token_usage", liveUsage: "provisional", inputTokens: 11 });
+    h.store.patchMeta(id, { claudeUsageCheckpoint: checkpoint, claudeUsageCheckpointSeq: 1 });
+    const live = { kind: "token_usage" as const, liveUsage: "provisional" as const, inputTokens: 9 };
+    h.store.appendEvent(id, live);
+    h.manager.prompt(id, "resume");
+    for (let i = 0; i < 20 && !h.launches.length; i++) await tick();
+    assert.deepEqual(h.launches[0]!.options.claudeUsageCheckpoint, checkpoint);
+    assert.deepEqual(h.launches[0]!.options.claudeLiveUsage, [live]);
+  } finally { h.manager.shutdownAll(); h.cleanup(); }
+});
+
+test("a stale Claude cursor cannot excuse a missing event in the current history (#5264)", () => {
+  const id = "resume-session";
+  const h = harness({ driver: "claude-code", logEpoch: 1, seq: 1 });
+  try {
+    h.store.patchMeta(id, { claudeUsageCheckpointSeq: 5 });
+    writeFileSync(join(h.root, id, "events.ndjson"), "");
+    const store = new SessionStore(h.root);
+    assert.throws(() => store.usageHistoryTail(id), /Restore the missing events/);
+    assert.throws(() => store.appendEvent(id, { kind: "agent_response_completed" }), /Restore the missing events/);
+  } finally { h.manager.shutdownAll(); h.cleanup(); }
+});
+
 test("verified crash recovery resumes the original Claude conversation without replaying usage", async () => {
   const id = "resume-session";
   const checkpoint = { sessionId: "claude-conversation", totalCostUsd: 1, models: {} };

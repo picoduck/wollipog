@@ -1495,7 +1495,15 @@ export class SessionStore {
   /** The recovered on-disk meta, WITHOUT pending-delta overlay. */
   private readDiskMeta(id: string): SessionMeta | null {
     this.recoverHistoryReset(id);
-    return this.readDiskMetaRaw(id);
+    const disk = this.readDiskMetaRaw(id);
+    // Legacy reprocessing kept the previous log's cursor. Detect it before pending
+    // appends can mask the mismatch. Zero replays this epoch against the saved
+    // baseline, whereas an absent cursor would skip directly to the current tail.
+    if (disk && (disk.logEpoch ?? 0) > 0 && disk.claudeUsageCheckpointSeq !== undefined &&
+        disk.claudeUsageCheckpointSeq > disk.seq) {
+      return { ...disk, claudeUsageCheckpointSeq: 0 };
+    }
+    return disk;
   }
 
   private mergeDelta(disk: SessionMeta, delta: Partial<SessionMeta>): SessionMeta {
