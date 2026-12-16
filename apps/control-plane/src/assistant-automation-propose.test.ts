@@ -292,6 +292,9 @@ test("auto_edit uses standing access only for metadata and reconciles concurrent
     assert.equal(h.pending().length, 0);
     const saved = h.db.getAutomation(id.automationId)!;
     assert.equal(saved.name, "New Name");
+    const history = h.db.listAutomationEvents(id.automationId);
+    assert.equal(history.filter(event => event.kind === "metadata_updated").length, 1);
+    assert.equal(history[0]?.actor.id, h.thread.connectionId);
     assert.equal(saved.nextFireAt, original.nextFireAt);
     assert.equal(saved.revision, original.revision + 1);
     assert.equal(h.db.automationSoleHumanAuthor(id.automationId), h.owner.userId);
@@ -324,6 +327,8 @@ test("auto_edit reviews and applies a standalone and Full Control expansion toge
     assert.deepEqual(edit.updates[1]!.before.action, original.action);
     assert.equal(edit.updates[1]!.campaign?.decisionOwners?.pr_merge, "orchestrator");
     assert.equal(edit.updates[1]!.campaign?.decisions.pr_merge, "human");
+    assert.equal(edit.updates[1]!.beforeNextFireAt, Date.UTC(2026, 10, 29, 2));
+    assert.equal(edit.updates[1]!.nextFireAt, Date.UTC(2026, 10, 29, 5));
     await assert.rejects(h.call("auto_edit", {...args, confirmationId: card.id}), /Only the owner/);
     await assert.rejects(h.confirmations.approve(h.owner, h.thread.id, card.id), /Review/);
     await assert.rejects(h.confirmations.approve(h.owner, h.thread.id, card.id, {kind: "automation", digest: "bad"}), /Review/);
@@ -346,10 +351,11 @@ test("auto_edit reviews and applies a standalone and Full Control expansion toge
   } finally { await h.close(); }
 });
 
-test("auto_edit rechecks the whole grant, pins Custom decisions and recovers an interrupted approval", async () => {
+test("auto_edit rechecks the whole grant, preserves Custom inheritance and recovers an interrupted approval", async () => {
   const h = await harness();
   try {
     const campaign = seed(h, h.campaignSpec("custom"));
+    const originalAction = h.db.getAutomation(campaign.automationId)!.action;
     const otherAction = h.standaloneSpec().action;
     assert.ok(otherAction.kind === "create_session");
     Object.assign(otherAction.request, {workspaceId: "w-other", projectId: h.projectB.id, projectLocationId: h.locationB.id});
@@ -382,9 +388,64 @@ test("auto_edit rechecks the whole grant, pins Custom decisions and recovers an 
     const saved = h.db.getAutomation(campaign.automationId)!;
     assert.equal(saved.revision, campaign.expectedRevision + 1, h.db.assistantOwnerConfirmations.get(pending.id)?.outcome?.reason);
     assert.ok(saved.action.kind === "create_session");
-    assert.equal(saved.action.request.orchestrator?.delegation?.decisions?.follow_up_issue_publication, "orchestrator");
+    assert.deepEqual(saved.action, originalAction);
+    const readback = await h.call("auto_get", {automationId: campaign.automationId});
+    assert.equal(readback.effectiveCampaign.delegation.decisions.follow_up_issue_publication, "orchestrator");
     grant([h.projectA.id]);
     await assert.rejects(h.call("command_get", {commandId: "resume"}), /excluded/);
+  } finally { await h.close(); }
+});
+
+test("auto_edit shows the UTC fire time and applies the smaller schedule or campaign allowance", async () => {
+  const h = await harness();
+  try {
+    const { automationId } = seed(h, h.campaignSpec());
+    const next = Date.UTC(2026, 10, 29, 2);
+    for (const [maxCostUsd, maxToolCalls, costUsd, toolCalls] of [[17, 120, 10, 100], [8, 90, 8, 90]] as const) {
+      const previous = h.db.getAutomation(automationId)!;
+      const limits = { maxCostUsd, maxToolCalls };
+      await h.call("auto_edit", {commandId: `limits-${maxCostUsd}`, updates: [
+        {automationId, expectedRevision: previous.revision, changes: {limits}},
+      ]});
+      const card = h.pending()[0]!;
+      const preview = card.automationEdit!.updates[0]!;
+      assert.equal(preview.beforeNextFireAt, next);
+      assert.equal(preview.nextFireAt, next);
+      assert.deepEqual(preview.after.limits, limits);
+      assert.equal(preview.campaign?.budget.costUsd, costUsd);
+      assert.equal(preview.campaign?.budget.toolCalls, toolCalls);
+      const result = await approveEdit(h, card);
+      assert.equal(result.status, "executed", result.outcome?.reason);
+      const read = await h.call("auto_get", {automationId});
+      assert.equal(read.automation.nextFireAt, next);
+      assert.deepEqual(read.automation.limits, limits);
+      assert.deepEqual(read.automation.action, previous.action);
+      assert.deepEqual(read.effectiveCampaign.budget, preview.campaign!.budget);
+      assert.equal(read.executions.length, 0);
+    }
+  } finally { await h.close(); }
+});
+
+test("auto_edit refuses a changed occurrence but permits an approved pause after capability drift", async () => {
+  const h = await harness();
+  try {
+    const id = seed(h);
+    await h.call("auto_edit", {commandId: "fast", updates: [{...id, changes: {cron: "* * * * *"}}]});
+    h.advance(61_000);
+    const stale = await approveEdit(h);
+    assert.equal(stale.status, "refused");
+    assert.match(stale.outcome?.reason ?? "", /occurrence/);
+    h.db.registerRunner({
+      runnerId: "r-primary", hostname: "primary-host", os: "linux", version: "fixture",
+      workspaces: [{id: "w-main", name: "Main Repo", path: "/srv/main-repo"}], agents: [],
+    }, h.now(), PROTOCOL_VERSION);
+    await h.call("auto_edit", {commandId: "stop", updates: [{...id, changes: {enabled: false}}]});
+    assert.equal(h.db.getAutomation(id.automationId)!.enabled, true);
+    assert.equal((await approveEdit(h)).status, "executed");
+    assert.equal(h.db.getAutomation(id.automationId)!.enabled, false);
+    await assert.rejects(h.call("auto_edit", {commandId: "start", updates: [
+      {...id, expectedRevision: id.expectedRevision + 1, changes: {enabled: true}},
+    ]}), /unavailable/);
   } finally { await h.close(); }
 });
 

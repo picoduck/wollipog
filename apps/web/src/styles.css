@@ -7834,8 +7834,8 @@ body.shell-dock-dragging * {
   margin-top: var(--space-1);
   font: var(--type-body);
 }
-.automation-edit-summary summary + .facts { margin-block: var(--space-3); }
-.automation-edit-summary details { margin-block: var(--space-2); }
+.automation-edit-summary summary + .facts { margin: var(--space-3) 0; }
+.automation-edit-summary details { margin: var(--space-2) 0; }
 .automation-edit-summary pre { white-space: pre-wrap; }
 .automation-edit-summary .facts { grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); }
 @media (max-width: 600px) {

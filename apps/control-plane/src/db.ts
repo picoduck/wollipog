@@ -34433,6 +34433,21 @@ export class ControlPlaneDb {
     }
   }
 
+  /** The calling Assistant command owns the transaction. A metadata event must not
+   * replace the defining author or reset the scheduler's clock or pending waits. */
+  updateAutomationMetadataInTransaction(input: {
+    automationId: string; expectedRevision: number; spec: AutomationSpec;
+    connectionId: string; commandId: string; now: number;
+  }): boolean {
+    const { automationId, expectedRevision, spec, connectionId, commandId, now } = input;
+    if (!this.stmt(`UPDATE automations SET name=?, notifications_json=?, revision=revision+1, updated_at=?
+      WHERE automation_id=? AND revision=? AND deleted_at IS NULL`).run(spec.name,
+      JSON.stringify(spec.notifications), now, automationId, expectedRevision).changes) return false;
+    this.insertAutomationEvent({ automationId, kind: "metadata_updated", actor: {kind: "agent", id: connectionId},
+      detail: {commandId, revision: expectedRevision + 1}, now });
+    return true;
+  }
+
   updateAutomation(input: {
     automationId: string;
     spec: AutomationSpec;

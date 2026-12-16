@@ -1,7 +1,6 @@
 import type { AssistantAutomationEdit, AutomationSchedule } from "@wollipog/protocol";
 import { nextCronFire } from "@wollipog/protocol/cron-schedule";
 import { automationManagementTargets, ownerCanAccessAutomation } from "./assistant-automation-authority.js";
-import { pinReviewedCampaign } from "./assistant-automation-policy.js";
 import { specOf } from "./assistant-automations.js";
 import { AssistantCommandConfirmations } from "./assistant-command-confirmations.js";
 import { assistantRequestDigest, type AssistantCommandReceipts } from "./assistant-command-receipts.js";
@@ -135,8 +134,16 @@ export function registerAssistantAutomationEdit(operations: AssistantOperations,
           const bindings: string[] = [];
           reviewed = updates.map((update, index) => {
             const { automationId, before, after } = update;
-            if (after.action.kind === "create_session" && after.action.request.campaign &&
-              db.automationSoleHumanAuthor(automationId, true) !== owner.userId) {
+            const isAuthor = db.automationSoleHumanAuthor(automationId, true) === owner.userId;
+            const beforeCampaign = before.action.kind === "create_session" && before.action.request.campaign &&
+              !isAuthor ? { error: "The schedule does not have the same sole author." } : campaigns?.previewSpec(before, owner);
+            // A pure pause cannot start future work. It still requires access and approval,
+            // but the owner must be able to stop a schedule whose installation no longer works.
+            if (before.enabled && !after.enabled &&
+              assistantRequestDigest({ ...before, enabled: false }) === assistantRequestDigest(after)) {
+              return { ...update, beforeCampaign: beforeCampaign ?? undefined, effectiveTargets: [], nextFireAt: null };
+            }
+            if (after.action.kind === "create_session" && after.action.request.campaign && !isAuthor) {
               throw new AssistantRefusal("This campaign needs a single trusted author. Review its history and recreate it.");
             }
             const result = prepareAutomationCreationSpec(deps, owner, after, undefined, current[index]);
@@ -144,15 +151,19 @@ export function registerAssistantAutomationEdit(operations: AssistantOperations,
             const { spec, targetDigest, executionTargetDigest, effectiveTargets } = result.data!;
             authorize(spec);
             bindings.push(targetDigest, executionTargetDigest);
-            const campaign = metadataOnly[index] ? campaigns?.previewSpec(after, owner)
-              : pinReviewedCampaign(spec, owner, campaigns, current[index]);
+            // Bind effective defaults for approval, but retain the owner's saved inheritance.
+            const campaign = campaigns?.previewSpec(spec, owner);
             if (campaign && "error" in campaign) throw new AssistantRefusal(campaign.error);
-            const beforeCampaign = before.action.kind === "create_session" && before.action.request.campaign &&
-              db.automationSoleHumanAuthor(automationId, true) !== owner.userId
-              ? { error: "The schedule does not have the same sole author." } : campaigns?.previewSpec(before, owner);
-            return { ...update, after: metadataOnly[index] ? after : spec, effectiveTargets, beforeCampaign: beforeCampaign ?? undefined,
+            const unchangedTargets = assistantRequestDigest([before.action, before.runnerPolicy]) ===
+              assistantRequestDigest([after.action, after.runnerPolicy]);
+            return { ...update, after: unchangedTargets ? after : spec, effectiveTargets, beforeCampaign: beforeCampaign ?? undefined,
               campaign: campaign ?? undefined, nextFireAt: metadataOnly[index] ? update.beforeNextFireAt : spec.enabled ? nextCronFire(spec.cron, spec.timezone, now) : null };
           });
+          const priorReview = approvedId && db.assistantOwnerConfirmations.get(approvedId)?.automationEdit;
+          if (priorReview && reviewed.some((item, i) => item.nextFireAt !== priorReview.updates[i]?.nextFireAt ||
+              item.beforeNextFireAt !== priorReview.updates[i]?.beforeNextFireAt)) {
+            throw new AssistantRefusal("The next scheduled occurrence changed. Request a fresh review.");
+          }
           digest = assistantRequestDigest({ reviewed, bindings });
         }
         const binding = { connectionId, operation, grantRevision: live.revision, argumentsDigest, targetDigest: digest ?? argumentsDigest };
@@ -177,10 +188,8 @@ export function registerAssistantAutomationEdit(operations: AssistantOperations,
               actor: { kind: "human", id: owner.userId }, now,
               eventDetail: { ownerConfirmationId: approvedId, commandId, targetDigest: digest } })) throw conflict();
           } else {
-            // Do not replace the author, clear pending work, reset the clock or reauthorize execution.
-            if (!sql.prepare(`UPDATE automations SET name=?, notifications_json=?, revision=revision+1, updated_at=?
-              WHERE automation_id=? AND revision=? AND deleted_at IS NULL`).run(update.after.name,
-              JSON.stringify(update.after.notifications), now, automationId, expectedRevision).changes) throw conflict();
+            if (!db.updateAutomationMetadataInTransaction({ automationId, expectedRevision, spec: update.after,
+              connectionId, commandId, now })) throw conflict();
           }
           const saved = db.getAutomation(automationId);
           if (!saved || saved.revision !== expectedRevision + 1 ||
