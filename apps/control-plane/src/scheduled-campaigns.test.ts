@@ -356,6 +356,46 @@ test("an intervening trigger author cannot reuse an earlier Assistant campaign a
   } finally {f.db.close();}
 });
 
+for (const scenario of ["restricted", "inherited", "custom"] as const) test(`${scenario} decision preview matches the launched campaign without altering the schedule`, async t => {
+  const f = fixture();
+  t.after(() => f.db.close());
+  const spec = f.spec(scenario === "custom" ? "custom" : "full_control");
+  if (spec.action.kind !== "create_session") assert.fail();
+  const request = spec.action.request;
+  if (scenario === "inherited") delete request.orchestrator!.delegation;
+  else request.orchestrator!.delegation = { parentControl: "questions_and_approvals", decisions: {
+    implementation_question: "orchestrator", pr_merge: "orchestrator", merged_branch_deletion: "orchestrator",
+    follow_up_issue_publication: "orchestrator", ui_evidence_approval: "orchestrator",
+  } };
+  if (scenario === "restricted") request.campaign!.fullControl = { operations: ["implementation_question", "question"] };
+  const saved = f.service.create(spec, f.actor).data!;
+  const preview = f.service.campaignPreview(saved, f.human);
+  const proposal = f.runtime.previewSpec(spec, f.human);
+  assert.ok(preview && !("error" in preview));
+  assert.ok(proposal && !("error" in proposal));
+  assert.deepEqual(f.db.getAutomation(saved.automationId)!.action, saved.action);
+  assert.deepEqual(f.sent, []);
+  f.service.tick(saved.nextFireAt!);
+  await f.drain();
+  const execution = f.service.get(saved.automationId).data!.executions[0]!;
+  assert.ok(execution.sessionId, execution.error);
+  const actual = f.db.getSession(execution.sessionId)!.orchestratorCampaign!.decisionOwners;
+  assert.deepEqual(f.service.get(saved.automationId, f.human).data!.effectiveCampaign, preview);
+  assert.deepEqual(preview.delegation.decisions, actual);
+  assert.deepEqual(proposal.decisions, actual);
+  assert.deepEqual(preview.configuredDecisions, proposal.configuredDecisions);
+  if (scenario === "restricted") {
+    assert.equal(preview.configuredDecisions.pr_merge, "orchestrator");
+    assert.equal(actual.pr_merge, "human");
+    assert.match(preview.decisionReasons.pr_merge!, /Full Control/);
+  }
+  if (scenario === "custom") {
+    assert.equal(actual.pr_merge, "orchestrator");
+    assert.equal(actual.ui_evidence_approval, "human");
+    assert.ok(preview.decisionReasons.ui_evidence_approval);
+  }
+});
+
 for (const mode of ["custom", "full_control"] as const) test(`${mode} occurrence atomically creates a campaign, allowance, task ledger and durable command`, async () => {
   const f = fixture();
   try {
@@ -742,6 +782,12 @@ test("agent campaign proposals preserve the complete configuration and require e
     assert.equal(occurrence.resourceSnapshot.category, "automation_creation");
     if (occurrence.resourceSnapshot.category !== "automation_creation") assert.fail();
     assert.deepEqual(occurrence.resourceSnapshot.spec.action, f.spec().action);
+    assert.equal(service.campaignPreview(occurrence.occurrenceId, agent), null);
+    assert.equal(service.campaignPreview(occurrence.occurrenceId, { ...f.human, userId: "other" }), null);
+    const preview = service.campaignPreview(occurrence.occurrenceId, f.human);
+    assert.ok(preview && !("error" in preview));
+    assert.equal(preview.decisions.pr_merge, "orchestrator");
+    assert.equal(preview.configuredDecisions.pr_merge, "human");
     assert.equal(service.execute("requester", occurrence.occurrenceId, occurrence.resourceDigest, agent).ok, false);
     const approved = f.sessions.resolveWorkflowDecision("requester", "requester", occurrence.occurrenceId,
       { outcome: "approve" }, "human", f.actor, () => true);

@@ -32,6 +32,7 @@
   "GET /api/automations": {"tools":["auto_list"]},
   "GET /api/automations/:id": {"tools":["auto_get"]},
   "GET /api/automations/:id/triggers": {"tools":["auto_triggers"]},
+  "GET /api/automations/proposals/:occurrenceId/campaign-preview": {"exclusion":"human_authority","reason":"Resolves a pending session proposal against the authenticated approver's personal defaults, which the requesting session cannot inspect.","remedy":"Review effective decision owners on the session's Create Automation approval card. Assistant proposals include their own preview."},
   "GET /api/projects": {"tools":["project_list"]},
   "GET /api/projects/:id": {"tools":["project_list"]},
   "GET /api/projects/:id/access-scope": {"tools":["project_scope_get"]},

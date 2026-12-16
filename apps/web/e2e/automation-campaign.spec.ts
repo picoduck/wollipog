@@ -1,5 +1,35 @@
 import { expect, test } from "@playwright/test";
 import { join } from "node:path";
+import { expectNoHorizontalOverflow, expectPageNoHorizontalOverflow, expectTextContrast } from "./layout-invariants.js";
+
+for (const width of [390, 1440]) for (const surface of ["dashboard", "session"]) {
+  test(`${surface} shows effective campaign owners and restrictions at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
+    const id = Buffer.from("automation-nightly-sweep", "utf16le").toString("base64url");
+    const url = surface === "dashboard" ? `/automations-e2e.html?campaign&authority&route=/automations/~${id}`
+      : "/request-surfaces-e2e.html?scenario=automation-creation&campaign";
+    await page.goto(url + "&previewError");
+    await expect(page.getByText("Decision Preview Unavailable")).toBeVisible();
+    await expect(page.getByText("Effective Decision Owners")).toHaveCount(0);
+    await page.goto(url + "&dense");
+    const facts = page.locator("dl.facts").filter({ hasText: "Effective Decision Owners" });
+    await expect(facts).toContainText("PR Merge Approval: Human (configured as Orchestrator)");
+    await expect(facts).toContainText("Follow-Up Issue Publication: Orchestrator (configured as Human)");
+    await expect(facts).toContainText("A human handles excluded operations.");
+    await expectNoHorizontalOverflow(facts);
+    await expectPageNoHorizontalOverflow(page);
+    await expectTextContrast(facts);
+    if (surface === "session") {
+      await facts.getByText("Full Control Rules").scrollIntoViewIfNeeded();
+      for (const name of [/^Approve/, /^Deny/]) {
+        await expect(page.locator(".request-card-foot").getByRole("button", { name })).toBeInViewport({ ratio: 1 });
+      }
+    } else {
+      await expect(page.getByRole("button", { name: "Edit", exact: true })).toBeInViewport({ ratio: 1 });
+      await expect(page.getByRole("heading", { name: "What It Does" })).toBeInViewport({ ratio: 1 });
+    }
+  });
+}
 
 for (const width of [1440, 390]) for (const theme of ["dark", "light"]) {
   test(`scheduled campaign settings and recurring child tasks survive editing at ${width}px in ${theme}`, async ({ page }) => {

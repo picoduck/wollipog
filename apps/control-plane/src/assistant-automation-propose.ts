@@ -226,7 +226,7 @@ export function registerAssistantAutomationPropose(
           },
           delegation: {
             parentControl: campaignDecisions.parentControl,
-            decisions: { ...campaignDecisions.decisions },
+            decisions: { ...campaignDecisions.configuredDecisions },
           },
         };
         if (campaignDecisions.controlMode === "full_control" && campaignDecisions.fullControlOperations) {

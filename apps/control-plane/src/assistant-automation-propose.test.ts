@@ -389,6 +389,8 @@ test("AC2, AC3 & AC5: scheduled Orchestrator campaign works even when thread lau
     assert.equal(proposal.campaignDecisions.controlMode, "full_control");
     assert.equal(proposal.campaignDecisions.parentControl, "questions");
     assert.equal(proposal.campaignDecisions.decisions.pr_merge, "human");
+    assert.equal(proposal.campaignDecisions.configuredDecisions.follow_up_issue_publication, "human");
+    assert.equal(proposal.campaignDecisions.decisions.follow_up_issue_publication, "orchestrator");
     assert.equal(proposal.campaignDecisions.decisions.implementation_question, "orchestrator");
     assert.deepEqual(proposal.campaignDecisions.fullControlOperations, ["implementation_question", "follow_up_issue_publication"]);
     assert.equal(proposal.campaignDecisions.budget.costUsd, 10);
@@ -411,6 +413,8 @@ test("AC2, AC3 & AC5: scheduled Orchestrator campaign works even when thread lau
     assert.equal(readback.effectiveCampaign.repository, "picoduck/wollipog");
     assert.equal(readback.effectiveCampaign.tasks.length, 2);
     assert.equal(readback.effectiveCampaign.delegation.decisions.pr_merge, "human");
+    assert.equal(readback.automation.action.request.orchestrator.delegation.decisions.follow_up_issue_publication, "human");
+    assert.deepEqual(readback.effectiveCampaign.delegation.decisions, proposal.campaignDecisions.decisions);
     assert.equal(readback.effectiveCampaign.budget.costUsd, 10);
     assert.deepEqual(readback.executions, []);
 

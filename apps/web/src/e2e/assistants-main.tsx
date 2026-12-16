@@ -1,3 +1,4 @@
+import { automationDecisions } from "./automation-decisions.js";
 import React from "react";
 import { createRoot } from "react-dom/client";
 import {
@@ -425,7 +426,7 @@ function confirmation(index: number): AssistantOwnerConfirmation {
                   orchestrator: {
                     delegation: {
                       parentControl: "questions" as const,
-                      decisions: { pr_merge: "human" as const, implementation_question: "orchestrator" as const },
+                      decisions: automationDecisions.configuredDecisions,
                     },
                   },
                   campaign: {
@@ -437,7 +438,7 @@ function confirmation(index: number): AssistantOwnerConfirmation {
                     ],
                     fullControl: {
                       objective: "Maintain repository health within strict read-only review bounds.",
-                      operations: ["implementation_question", "follow_up_issue_publication"],
+                      operations: automationDecisions.fullControlOperations,
                       budget: { costUsd: 10, toolCalls: 100, concurrency: 2, acceptedFollowUps: 1 },
                     },
                   },
@@ -458,13 +459,7 @@ function confirmation(index: number): AssistantOwnerConfirmation {
           campaignDecisions: {
             controlMode: "full_control",
             parentControl: "questions",
-            decisions: {
-              implementation_question: "orchestrator",
-              pr_merge: "human",
-              follow_up_issue_publication: "orchestrator",
-              issue_closure: "human",
-            },
-            fullControlOperations: ["implementation_question", "follow_up_issue_publication"],
+            ...automationDecisions,
             delegatablePolicyIds: [],
             budget: { costUsd: 10, toolCalls: 100, concurrency: 2, acceptedFollowUps: 1 },
           },

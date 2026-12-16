@@ -7,6 +7,11 @@ export function registerAutomationCreationRoutes(app: FastifyInstance, deps: {
   service: AutomationCreationService;
   requestPrincipal(req: FastifyRequest): AuthPrincipal | null;
 }): void {
+  app.get("/api/automations/proposals/:occurrenceId/campaign-preview", async (req, reply) => {
+    const preview = deps.service.campaignPreview((req.params as { occurrenceId: string }).occurrenceId, deps.requestPrincipal(req));
+    reply.header("cache-control", "no-store");
+    return preview ?? reply.code(404).send({ error: "Campaign preview unavailable" });
+  });
   const base = "/api/sessions/:id/automation-proposals";
   for (const [method, suffix] of [["POST", ""], ["GET", "/:occurrenceId"], ["POST", "/:occurrenceId/execute"]] as const) {
     app.route({ method, url: base + suffix, handler: async (req, reply) => {

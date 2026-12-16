@@ -1,4 +1,5 @@
-import React from "react";
+import React, { useEffect, useState } from "react";
+import { useApi } from "../../api-context.js";
 import { CampaignIssueScopeSummary } from "../CampaignIssueScopePanel.js";
 import { temporaryBranchDecisionKeptByPolicy, type CampaignAuthorityEvaluation, type PendingApproval, type PullRequestClosingReferenceCheck, type WorkflowDecisionOwnerRule, type WorkflowDecisionResourceSnapshot } from "@wollipog/protocol";
 import { IssueClosureSummary } from "../IssueClosureSummary.js";
@@ -45,10 +46,32 @@ export function OwnerRuleSummary({ rule }: { rule: WorkflowDecisionOwnerRule }) 
   </>;
 }
 
+function CampaignProposal({ snapshot, occurrenceId }: {
+  snapshot: Extract<WorkflowDecisionResourceSnapshot, { category: "automation_creation" }>;
+  occurrenceId: string;
+}) {
+  const api = useApi();
+  const [preview, setPreview] = useState<Awaited<ReturnType<typeof api.automationProposalPreview>>>();
+  useEffect(() => {
+    const controller = new AbortController();
+    api.automationProposalPreview(occurrenceId, controller.signal).then(result => {
+      if (!controller.signal.aborted) setPreview(result);
+    }, () => {
+      if (!controller.signal.aborted) setPreview({ error: "Reopen this request to try again." });
+    });
+    return () => controller.abort();
+  }, [api, occurrenceId]);
+  return <>
+    {!preview && <p role="status">Checking decision owners…</p>}
+    <AutomationCreationSummary snapshot={snapshot} campaignDecisions={preview} />
+  </>;
+}
+
 /** What a workflow decision decides, as facts (§5.4): the Request Card's body for the kinds without
  * a review of their own, and the read-only summary of a decision the Orchestrator owns. */
-export function WorkflowDecisionSummary({ snapshot, closingReferenceCheck, scopeMaxIssuesIncrease, authority, authorityReason, scopeDecisionDetails, nonBlocking = true }: {
+export function WorkflowDecisionSummary({ snapshot, occurrenceId, closingReferenceCheck, scopeMaxIssuesIncrease, authority, authorityReason, scopeDecisionDetails, nonBlocking = true }: {
   snapshot: WorkflowDecisionResourceSnapshot;
+  occurrenceId?: string;
   authority?: "human" | "orchestrator";
   authorityReason?: CampaignAuthorityEvaluation["reason"];
   /** The card's server-derived Maximum Issues increase, for a scope request (#4334). */
@@ -64,7 +87,9 @@ export function WorkflowDecisionSummary({ snapshot, closingReferenceCheck, scope
     "Your approval is required for this deletion; a creation receipt does not delegate the decision.";
   switch (snapshot.category) {
     case "automation_creation":
-      return <AutomationCreationSummary snapshot={snapshot} />;
+      return occurrenceId && snapshot.spec.action.kind === "create_session" && snapshot.spec.action.request.campaign
+        ? <CampaignProposal key={occurrenceId} occurrenceId={occurrenceId} snapshot={snapshot} />
+        : <AutomationCreationSummary snapshot={snapshot} />;
     case "location_switch":
       return <LocationSwitchSummary snapshot={snapshot} />;
     case "campaign_recovery":

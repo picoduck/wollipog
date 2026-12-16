@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import {
   campaignLaunchDisclosure, campaignRepositoryLocation, validCampaignBudgetAuthority, humanRequiredRulesExist, supportsPacedVideoReviewPeer, runnerSupportsProtocol,
-  type AssistantAutomationCampaignDecisionsPreview,
+  WORKFLOW_DECISION_CATEGORIES, type AutomationDecisionPreview, type AssistantAutomationCampaignDecisionsPreview,
   type AutomationCampaign, type AutomationExecution, type AutomationRunnerTarget, type AutomationSchedule,
   type AutomationSessionRequest, type AutomationSpec, type CreateSessionRequest, type FullControlLaunchRequest, type GovernanceActor,
   type PreparedCampaignLaunch, type SessionView,
@@ -12,7 +12,7 @@ import type { EvidenceAuthorityDisclosures } from "./evidence-authority.js";
 import type { HumanPrincipal } from "./identity.js";
 import { childHarnessAgents, childModelMachines, parseOrchestratorOverrides, type OrchestratorSettings } from "./orchestrator-settings.js";
 import { parseAgentHarnessIdentity } from "./agent-harness-defaults.js";
-import { FULL_CONTROL_LAUNCH_OPERATIONS, campaignLaunchDigest, campaignLaunchPreflight, parseFullControlLaunchRequest } from "./campaign-launch-admission.js";
+import { FULL_CONTROL_LAUNCH_OPERATIONS, previewFullControlOwners, campaignLaunchDigest, campaignLaunchPreflight, parseFullControlLaunchRequest } from "./campaign-launch-admission.js";
 import { authorizeFullControl } from "./campaign-authority.js";
 import { inspectCampaignWorkspace } from "./project-location-inspection.js";
 import { evaluateUiEvidenceReviewClient } from "./ui-evidence-review.js";
@@ -216,7 +216,12 @@ function effectiveBudgetError(budget: ReturnType<typeof scheduledCampaignBudget>
   return `${at}.checkpointsUsd must be at most 100 increasing positive amounts within the effective cost limit of ${budget.costUsd}${refused}`;
 }
 
-export interface ScheduledCampaignPreview {
+// Pre-v414 schedules must not silently gain CI reruns (#4915).
+function scheduledOperations(campaign: AutomationCampaign) {
+  return campaign.fullControl?.operations ?? FULL_CONTROL_LAUNCH_OPERATIONS.filter(operation => operation !== "ci_rerun");
+}
+
+export interface ScheduledCampaignPreview extends Omit<AutomationDecisionPreview, "decisions"> {
   controlMode: AutomationCampaign["controlMode"];
   repository: string;
   tasks: Array<{ key: string; title: string }>;
@@ -294,6 +299,34 @@ export class ScheduledCampaignRuntime {
     return plan ?? result.error ?? "The scheduled campaign configuration is unavailable";
   }
 
+  private decisionPreview(campaign: AutomationCampaign, launch: PreparedCampaignLaunch): AutomationDecisionPreview | { error: string } {
+    const configuredDecisions = { ...launch.policy.delegation.decisions };
+    const decisionReasons: AutomationDecisionPreview["decisionReasons"] = {};
+    if (campaign.controlMode === "full_control") {
+      const fullControlOperations = [...scheduledOperations(campaign)];
+      const owners = previewFullControlOwners(launch, fullControlOperations, this.db.getRunner(launch.runnerId)?.protocolVersion);
+      if (!owners.decisions) return { error: owners.error };
+      const { decisions } = owners;
+      for (const category of WORKFLOW_DECISION_CATEGORIES) {
+        if (category === "review_round_extension") {
+          if (decisions[category] !== configuredDecisions[category]) {
+            decisionReasons[category] = "Full Control delegates extra review rounds up to the per-PR limit.";
+          }
+        } else if (decisions[category] === "human") {
+          decisionReasons[category] = "The Full Control operations list excludes this decision.";
+        } else if (configuredDecisions[category] === "human") {
+          decisionReasons[category] = "The Full Control operations list includes this decision.";
+        }
+      }
+      return { configuredDecisions, decisions, decisionReasons, fullControlOperations };
+    }
+    const review = evaluateUiEvidenceReviewClient(this.db.uiEvidenceReviewClient({
+      runnerId: launch.runnerId, agentId: launch.agentId, driver: launch.driver, model: launch.config.model ?? null,
+    }, configuredDecisions.ui_evidence_approval));
+    if (review.effectiveOwner === "human" && review.fallback) decisionReasons.ui_evidence_approval = review.fallback.reason;
+    return { configuredDecisions, decisionReasons, decisions: { ...configuredDecisions, ui_evidence_approval: review.effectiveOwner } };
+  }
+
   /** The settings an occurrence would launch with now on `target`, the scheduler's current choice,
    * for the principal launch would act as: the schedule's still-authorized Assistant owner or its
    * sole human author, never the reader. Derived by the same preparation as save, without writes,
@@ -320,17 +353,20 @@ export class ScheduledCampaignRuntime {
     if ("error" in budget) return budget;
     const budgetError = campaign.fullControl ? effectiveBudgetError(budget, campaign.fullControl.budget?.checkpointsUsd) : null;
     if (budgetError) return { error: budgetError };
+    const preview = this.decisionPreview(campaign, launch);
+    if ("error" in preview) return preview;
+    const { decisions, ...authority } = preview;
     const { behavior, delegation, execution } = structuredClone(launch.policy);
     return { controlMode: campaign.controlMode, repository: campaign.repository,
       tasks: campaign.tasks.map(({ key, title }) => ({ key, title })),
       root: { runnerId: launch.runnerId, workspaceId: launch.workspaceId, agentId: launch.agentId,
         model: launch.config.model ?? null, effort: launch.config.effort ?? null },
-      behavior, delegation, execution, budget };
+      behavior, delegation: { ...delegation, decisions }, ...authority, execution, budget };
   }
 
   /** Read-only preview of effective delegated decisions and allowance for a proposed scheduled
    * campaign before it is saved (#4976). Performs no writes, repository inspection or launches. */
-  previewSpec(spec: AutomationSpec, owner: HumanPrincipal): AssistantAutomationCampaignDecisionsPreview | { error: string } | null {
+  previewSpec(spec: AutomationSpec, owner: HumanPrincipal): (AssistantAutomationCampaignDecisionsPreview & AutomationDecisionPreview) | { error: string } | null {
     const action = spec.action;
     if (action.kind !== "create_session" || !action.request.campaign) return null;
     const campaign = action.request.campaign;
@@ -347,19 +383,17 @@ export class ScheduledCampaignRuntime {
     if ("error" in budget) return budget;
     const budgetError = campaign.fullControl ? effectiveBudgetError(budget, campaign.fullControl.budget?.checkpointsUsd) : null;
     if (budgetError) return { error: budgetError };
-    const fullControlOperations = campaign.controlMode === "full_control"
-      ? (campaign.fullControl?.operations ?? FULL_CONTROL_LAUNCH_OPERATIONS.filter((operation) => operation !== "ci_rerun"))
-      : undefined;
+    const preview = this.decisionPreview(campaign, launch);
+    if ("error" in preview) return preview;
     const delegatablePolicyIds = campaign.controlMode === "full_control"
       ? (campaign.fullControl?.delegatablePolicyIds ?? [])
       : undefined;
     return {
       controlMode: campaign.controlMode,
       parentControl: launch.policy.delegation.parentControl,
-      decisions: { ...launch.policy.delegation.decisions },
+      ...preview,
       maximumConcurrentChildren: launch.policy.behavior.maximumConcurrentChildren,
       followUps: launch.policy.behavior.followUps,
-      ...(fullControlOperations ? { fullControlOperations: [...fullControlOperations] } : {}),
       ...(delegatablePolicyIds ? { delegatablePolicyIds: [...delegatablePolicyIds] } : {}),
       budget,
     };
@@ -458,13 +492,9 @@ export class ScheduledCampaignRuntime {
       return this.sessions.createSession(body, delivery, ownerScope, false, false, false,
         { ...context, scheduledCampaign: scheduled });
     }
-    // Schedules without an explicit operations list keep the pre-v414 operation set rather than
-    // silently gaining newly added Full Control operations (such as ci_rerun) on upgrade (#4915).
-    const scheduledOperations = campaign.fullControl?.operations ??
-      FULL_CONTROL_LAUNCH_OPERATIONS.filter((operation) => operation !== "ci_rerun");
     const request: FullControlLaunchRequest = { runnerId: target.runnerId, workspaceId: target.workspaceId,
       task: (campaign.fullControl?.objective ?? stored.prompt?.trim() ?? automation.name).slice(0, 4000),
-      overrides: { ...campaign.fullControl, operations: scheduledOperations, budget: { ...campaign.fullControl?.budget, ...budget } } };
+      overrides: { ...campaign.fullControl, operations: scheduledOperations(campaign), budget: { ...campaign.fullControl?.budget, ...budget } } };
     const agent = runner.agents.find(a => a.id === launch.agentId);
     const { preflight, proposal } = campaignLaunchPreflight({ request, plan: launch, runner, inspection,
       organizationId: human.organizationId, projectDefaults: launch.projectId ? this.db.projectChildSessionDefaults(launch.projectId) : null,

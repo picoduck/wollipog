@@ -104,6 +104,12 @@ or persisting anything, and grants nothing. When the occurrence would be refused
 authorizing connection lost the operation, or no target is available), it reads `{error}` with
 the reason instead.
 
+Within `effectiveCampaign`, read `delegation.decisions` for effective owners, `configuredDecisions`
+for the settings after inheritance, and `decisionReasons` for restrictions and overrides.
+`fullControlOperations` lists the operations a Full Control schedule uses. For example, omitting
+`pr_merge` from an explicit list leaves merge approval with a human even when its configured owner
+is the Orchestrator. The approval card and automation detail page use the same rules.
+
 Skill impact reports potentially affected machines within the skill's ownership audience, including
 offline targets. Reported state is the last runner report, not a promise that an offline machine
 has synchronized. Shared push-on-change logic sends the desired state to online compatible runners;

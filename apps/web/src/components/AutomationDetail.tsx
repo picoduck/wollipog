@@ -7,7 +7,8 @@ import type {
   AutomationTriggerView,
 } from "@wollipog/protocol";
 import { AUTOMATION_INSTALLATION_UNAVAILABLE } from "@wollipog/protocol";
-import { ApiError } from "../api.js";
+import { AutomationDecisionFacts } from "./AutomationDecisionFacts.js";
+import { ApiError, type ApiClient } from "../api.js";
 import { useApi } from "../api-context.js";
 import { actionSentence, actionText, describeSchedule, policyCopy, specOf } from "../automation-form.js";
 import { automationInstallationUnavailable } from "../automation-installations.js";
@@ -52,7 +53,8 @@ const NO_LINK_REASON = "Open Wollipog in a browser to copy a link.";
 
 type Stored =
   | { state: "loading" }
-  | { state: "loaded"; automation: AutomationSchedule; executions: AutomationExecution[] }
+  | { state: "loaded"; automation: AutomationSchedule; executions: AutomationExecution[];
+      effectiveCampaign?: Awaited<ReturnType<ApiClient["automation"]>>["effectiveCampaign"] }
   | { state: "missing" };
 
 /** "Today, 2:00 AM", or a dash when there is no time. */
@@ -157,7 +159,7 @@ export function AutomationDetail({ automationId }: { automationId: string }) {
       }
       throw cause;
     }
-    if (current()) setStored({ state: "loaded", automation: detail.automation, executions: detail.executions });
+    if (current()) setStored({ state: "loaded", automation: detail.automation, executions: detail.executions, effectiveCampaign: detail.effectiveCampaign });
     await triggersLoaded;
   }, [api, automationId]);
 
@@ -220,6 +222,7 @@ export function AutomationDetail({ automationId }: { automationId: string }) {
   }
 
   const executions = stored.state === "loaded" ? stored.executions : [];
+  const preview = stored.state === "loaded" ? stored.effectiveCampaign : undefined;
   const latest = executions[0];
   const lastRunFailed = latest?.status === "failed";
   const now = Date.now();
@@ -474,6 +477,13 @@ export function AutomationDetail({ automationId }: { automationId: string }) {
           <p className="automation-sentence">{actionSentence(automation.action, actionNames)}</p>
           {text && <p className="automation-prompt">{text}</p>}
         </section>
+
+        {preview && <section className="section" aria-labelledby="automation-authority">
+          <div className="section-head"><h2 className="section-title" id="automation-authority">Campaign Authority</h2></div>
+          <dl className="facts">
+            <AutomationDecisionFacts preview={"error" in preview ? preview : { ...preview, decisions: preview.delegation.decisions }} />
+          </dl>
+        </section>}
 
         <section className="section" aria-labelledby="automation-rules">
           <div className="section-head"><h2 className="section-title" id="automation-rules">Rules and Limits</h2></div>

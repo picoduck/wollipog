@@ -229,6 +229,16 @@ export class AutomationCreationService {
     return decision?.sessionId === sessionId && decision.category === "automation_creation" ? ok(decision) : fail("Automation proposal not found", 404);
   }
 
+  // Keep the approver's inherited defaults out of the snapshot returned to the requesting agent.
+  campaignPreview(occurrenceId: string, principal: AuthPrincipal | null) {
+    if (principal?.kind !== "human") return null;
+    const decision = this.db.workflowDecisionByOccurrence(occurrenceId);
+    if (!decision || decision.status !== "pending" || decision.resourceSnapshot.category !== "automation_creation" ||
+        !this.db.isSessionOwner(principal, decision.sessionId) || !this.db.canAccessSession(principal, decision.sessionId) ||
+        !this.db.automationCreationHuman(principal.userId, principal.organizationId)) return null;
+    return this.campaigns?.previewSpec(decision.resourceSnapshot.spec, principal) ?? null;
+  }
+
   execute(sessionId: string, occurrenceId: string, digest: string, principal: AgentPrincipal, now = Date.now()): ServiceResult<WorkflowDecisionView> {
     const read = this.get(sessionId, occurrenceId, principal, now);
     if (!read.ok) return read;

@@ -214,7 +214,8 @@ test("an Assistant discovers, saves, updates and reads back a multi-task campaig
   assert.equal(effective.behavior.reviewRoundBudget, 3);
   assert.equal(effective.delegation.parentControl, "questions_and_approvals");
   assert.equal(effective.delegation.decisions.pr_merge, "orchestrator");
-  assert.equal(effective.delegation.decisions.merged_branch_deletion, "human", "an omitted category keeps the saved default");
+  assert.equal(effective.delegation.decisions.merged_branch_deletion, "orchestrator");
+  assert.equal(effective.configuredDecisions.merged_branch_deletion, "human", "an omitted category keeps the saved default");
   assert.equal(effective.execution.integrationIsolation, true);
   assert.deepEqual(effective.budget, { costUsd: 15, toolCalls: 200, concurrency: 2, acceptedFollowUps: 3 });
 
