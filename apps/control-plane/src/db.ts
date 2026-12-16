@@ -4920,11 +4920,11 @@ type UsageDimensions = {
   launcherUserId: string | null;
 };
 
-/** The sessions one user's daily budget governs in an organization: the ones they own, and the
- * organization- and team-owned ones they launched while they remain a member (#3840, #3898). Bind
- * `dailyBudgetSessionIdParams`. */
-const DAILY_BUDGET_SESSION_IDS_SQL = `
-  SELECT session_id FROM session_ownership WHERE organization_id=? AND owner_kind='user' AND owner_id=?
+const USER_OWNED_SESSION_IDS_SQL = `
+  SELECT session_id FROM session_ownership WHERE organization_id=? AND owner_kind='user' AND owner_id=?`;
+/** Priced spend also includes organization- and team-owned sessions the user launched while
+ * they remain a member (#3840, #3898). Bind `dailyBudgetSessionIdParams`. */
+const DAILY_BUDGET_SESSION_IDS_SQL = `${USER_OWNED_SESSION_IDS_SQL}
   UNION ALL
   SELECT launcher.session_id FROM session_launchers launcher
     JOIN session_ownership ownership ON ownership.session_id=launcher.session_id
@@ -6501,6 +6501,7 @@ export class ControlPlaneDb {
     const allowanceError = this.campaignBudgets.admissionError(campaignId);
     const sessionAsk = firstAsk(evaluatePolicies({ status: row.status as SessionStatus,
       costUsd: used.cost, toolCallCount: used.tools,
+      dailyUnpriced: owner?.isOwner && daily !== null && daily > 0 && this.userUsageUnpricedToday(owner.organizationId, owner.userId),
       unpriced: rules.some(rule => rule.kind === "cost_unpriced") && this.sessionUsageUnpriced(campaignId) }, rules));
     if (allowanceError || sessionAsk) {
       // This reason also rides on the root's shared projection. Apply the same audience gate
@@ -6514,7 +6515,7 @@ export class ControlPlaneDb {
         ? ` Campaign cost: ${usd(budget.actual.costUsd)} USD spent, ${usd(budget.outstanding.costUsd)} USD reserved, limit ${budget.authority.costUsd ?? "unset"} USD; tool calls: ${budget.actual.toolCalls} used, ${budget.outstanding.toolCalls} reserved, limit ${budget.authority.toolCalls ?? "unset"}. Session allocation: ${allocation?.costUsd ?? "unset"} USD, ${allocation?.toolCalls ?? "unset"} tool calls; evaluated usage: ${usd(used.cost)} USD, ${used.tools} tool calls.`
         : "";
       const cause = (allowanceError ?? sessionAsk!.title ?? "an existing allowance was reached")
-        .replace(/ Continue(?: without it)?\?$/u, "").replace(/across your sessions/u, "across the owner's sessions").replace(/[.\s]+$/u, "");
+        .replace(/ Continue\b[^.?!]*\?$/u, "").replace(/across your sessions/u, "across the owner's sessions").replace(/[.\s]+$/u, "");
       return { state: "budget_held", reason: `Automatic continuation is blocked: ${cause}.${amounts} Recovery cannot reset spend or request an override.` };
     }
     return { state: "available" };
@@ -22907,10 +22908,11 @@ export class ControlPlaneDb {
 
   /** Live owned sessions eligible for an owner-budget card. Filter blocking requests before the
    * 200-result limit, or newer parked sessions can hide an older sibling with an async question. */
-  listOpenSessionIdsForOwner(organizationId: string, userId: string): string[] {
+  listOpenSessionIdsForOwner(organizationId: string, userId: string, unpricedOnly = false): string[] {
     const rows = this.stmt(
       `SELECT s.id FROM sessions s
-        WHERE s.id IN (${DAILY_BUDGET_SESSION_IDS_SQL})
+        WHERE s.id IN (${unpricedOnly ? USER_OWNED_SESSION_IDS_SQL : DAILY_BUDGET_SESSION_IDS_SQL})
+          ${unpricedOnly ? "AND s.cost_unpriced_ack=0" : ""}
           AND s.status NOT IN ('completed','failed','stopped')
           AND CASE
             WHEN s.pending_approval IS NULL THEN 1
@@ -22925,7 +22927,7 @@ export class ControlPlaneDb {
             ELSE 0
           END
         ORDER BY s.updated_at DESC LIMIT 200`,
-    ).all(...dailyBudgetSessionIdParams(organizationId, userId)) as unknown as Array<{ id: string }>;
+    ).all(...(unpricedOnly ? [organizationId, userId] : dailyBudgetSessionIdParams(organizationId, userId))) as unknown as Array<{ id: string }>;
     return rows.map((row) => row.id);
   }
 
@@ -22942,7 +22944,7 @@ export class ControlPlaneDb {
    * user who launched an organization- or team-owned session, while they remain a member of its
    * organization (#3840, #3898, #3899). A departed launcher's rules never act on the organization's
    * sessions. A session with neither has no daily allowance and no policy answers. */
-  sessionPersonalUser(sessionId: string): { organizationId: string; userId: string } | null {
+  sessionPersonalUser(sessionId: string): { organizationId: string; userId: string; isOwner: boolean } | null {
     const row = this.stmt(
       `SELECT ownership.organization_id, ownership.owner_kind, ownership.owner_id, membership.user_id AS launcher_id
          FROM session_ownership ownership LEFT JOIN session_launchers launcher ON launcher.session_id=ownership.session_id
@@ -22952,7 +22954,7 @@ export class ControlPlaneDb {
     ).get(sessionId) as { organization_id: string; owner_kind: string; owner_id: string; launcher_id: string | null } | undefined;
     if (!row) return null;
     const userId = row.owner_kind === "user" ? row.owner_id : row.launcher_id;
-    return userId ? { organizationId: row.organization_id, userId } : null;
+    return userId ? { organizationId: row.organization_id, userId, isOwner: row.owner_kind === "user" } : null;
   }
 
   /** A user's cost since a UTC instant, summed from the owner-scoped buckets (hourly rows plus any
@@ -22973,8 +22975,21 @@ export class ControlPlaneDb {
     return Number(row.microusd ?? 0);
   }
 
-  /** One user's cost since the start of the current UTC day: the single figure the daily-budget
-   * gate needs on the ingestion path. */
+  /** Only a user's own buckets trigger the unpriced hold (#3235). Shared sessions still
+   * contribute priced spend through their launcher, but cannot disclose or inherit this hold. */
+  userUsageUnpricedToday(organizationId: string, userId: string, now = Date.now()): boolean {
+    const start = Math.floor(now / 86_400_000) * 86_400_000;
+    const args = [organizationId, userId, start, start + 86_400_000];
+    return Boolean(this.stmt(
+      `SELECT 1 FROM usage_hourly WHERE organization_id=? AND owner_kind='user' AND owner_id=?
+          AND bucket_ts>=? AND bucket_ts<? AND unpriced_records>0
+       UNION ALL
+       SELECT 1 FROM usage_daily WHERE organization_id=? AND owner_kind='user' AND owner_id=?
+          AND bucket_ts>=? AND bucket_ts<? AND unpriced_records>0 LIMIT 1`,
+    ).get(...args, ...args));
+  }
+
+  /** Settled priced cost since the start of the current UTC day. */
   userCostTodayUsd(organizationId: string, userId: string, now = Date.now()): number {
     return this.userCostSinceMicrousd(organizationId, userId, Math.floor(now / 86_400_000) * 86_400_000) / 1_000_000;
   }

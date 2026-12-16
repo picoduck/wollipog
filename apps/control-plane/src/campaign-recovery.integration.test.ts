@@ -300,6 +300,32 @@ test("automatic recovery respects existing session checkpoints and organization 
   }
 });
 
+test("campaign continuation respects owner-day holds and the existing shared root's unpriced guard (#3235)", () => {
+  for (const shared of [false, true]) {
+    const { db, identity } = fixture();
+    try {
+      db.updateSessionStatus("root", "idle", 4);
+      if (shared) {
+        db.raw().prepare("UPDATE session_ownership SET owner_kind='organization', owner_id=? WHERE session_id='root'")
+          .run(identity.organizationId);
+        db.raw().prepare("INSERT INTO session_launchers VALUES ('root', ?, 4)").run(identity.userId);
+      }
+      db.setUsageDailyBudget(identity.organizationId, 10, 5);
+      const admission = () => db.campaignContinuationAdmission("root").state;
+      const initial = admission();
+      assert.notEqual(initial, "budget_held");
+      db.appendEvent(shared ? "root" : "child", { kind: "token_usage", model: "codex-no-rate", inputTokens: 1 },
+        Date.now(), { accrueUsage: true });
+      const hold = db.campaignContinuationAdmission("root");
+      assert.equal(hold.state, "budget_held", shared ? "shared root's own usage" : "owner's other session");
+      assert.match(hold.reason ?? "", /no rate/);
+      assert.doesNotMatch(hold.reason ?? "", /Continue|\?/, "automatic recovery cannot answer a session's question");
+      db.acknowledgeSessionCostUnpriced("root", Date.now());
+      assert.equal(admission(), initial);
+    } finally { db.close(); }
+  }
+});
+
 test("fresh Full Control grants cannot rebind an old queued continuation", () => {
   const h = fixture();
   try {
@@ -1072,6 +1098,15 @@ test("typed recovery restores the archived requester and dispatches one bounded 
     assert.equal(db.getSession("child")!.archived, true, "a missing read cannot spend or restore from cached proof");
     assert.equal(db.campaignRecovery.record("root", record.id)!.attempts, 4);
     svc.campaignForgeReadNow = h.read;
+    // The root's acknowledgment does not authorize the requester to resume (#3235).
+    db.setUsageDailyBudget(h.identity.organizationId, 10, Date.now());
+    db.appendEvent("unaffected", { kind: "token_usage", model: "codex-no-rate", inputTokens: 1 },
+      Date.now(), { accrueUsage: true });
+    db.acknowledgeSessionCostUnpriced("root", Date.now());
+    await h.tick();
+    assert.equal(db.getSession("child")!.worktreePath, null);
+    assert.equal(db.getSession("child")!.archived, true);
+    db.acknowledgeSessionCostUnpriced("child", Date.now());
     await h.tick();
     assert.equal(db.getSession("child")!.worktreePath, worktree.path, JSON.stringify({
       decision: db.workflowDecisionByOccurrence(decision.occurrenceId)?.status,

@@ -7009,18 +7009,15 @@ export class SessionsService {
     if (session.pendingApproval?.kind === "policy_hook") {
       return fail("a tool approval is pending — choose Allow or Deny before sending another prompt", 409);
     }
+    if (session.pendingApproval?.kind === "cost_unpriced") return fail(session.pendingApproval.title, 409);
     if (isGuardrailApproval(session.pendingApproval)) {
       return fail("tool-call limit reached — choose Continue or Stop before sending another prompt", 409);
     }
     // The owner's daily allowance is a fleet-wide fact: another of their sessions may have spent
     // it since this one last settled, so it is checked before a new turn is admitted, and the
     // session is parked with the card rather than silently refused.
-    const daily = this.dailyBudgetFor(sessionId);
-    if (daily && daily.spentUsd >= daily.budgetUsd) {
-      this.gateOnPolicy(sessionId, Date.now());
-      this.hub.sessionChangedById(sessionId);
-      return fail("daily budget reached — new turns pause until the day rolls over or an owner or admin raises it", 409);
-    }
+    const dailyError = this.dailyTurnError(session);
+    if (dailyError) return fail(dailyError, 409);
     if (!pausedCampaign && !this.hub.isRunnerOnline(session.runnerId)) return fail("runner is offline", 409);
     const admissionQueuedPrompt = !delivery &&
       (session.status === "queued" || session.status === "starting");
@@ -7961,15 +7958,12 @@ export class SessionsService {
     if (session.pendingApproval?.kind === "policy_hook") {
       return fail("a tool approval is pending — choose Allow or Deny before retrying this prompt", 409);
     }
+    if (session.pendingApproval?.kind === "cost_unpriced") return fail(session.pendingApproval.title, 409);
     if (isGuardrailApproval(session.pendingApproval)) {
       return fail("tool-call limit reached — choose Continue or Stop before retrying this prompt", 409);
     }
-    const daily = this.dailyBudgetFor(sessionId);
-    if (daily && daily.spentUsd >= daily.budgetUsd) {
-      this.gateOnPolicy(sessionId, now);
-      this.hub.sessionChangedById(sessionId);
-      return fail("daily budget reached — new turns pause until the day rolls over or an owner or admin raises it", 409);
-    }
+    const dailyError = this.dailyTurnError(session);
+    if (dailyError) return fail(dailyError, 409);
     if (!this.hub.isRunnerOnline(session.runnerId)) return fail("runner is offline", 409);
     if (candidate.runnerId !== session.runnerId) {
       return fail("the retained prompt belongs to a different runner generation", 409);
@@ -8344,15 +8338,12 @@ export class SessionsService {
     }
     // A provider command is a billable turn like any prompt, so the owner's daily allowance is
     // checked here too, parking the session with the card rather than silently refusing.
-    const dailyForCommand = this.dailyBudgetFor(sessionId);
-    if (dailyForCommand && dailyForCommand.spentUsd >= dailyForCommand.budgetUsd) {
-      this.gateOnPolicy(sessionId, Date.now());
-      this.hub.sessionChangedById(sessionId);
-      return fail("daily budget reached — new turns pause until the day rolls over or an owner or admin raises it", 409);
-    }
+    const dailyError = this.dailyTurnError(session);
+    if (dailyError) return fail(dailyError, 409);
     if (session.pendingApproval?.kind === "policy_hook") {
       return fail("a tool approval is pending — choose Allow or Deny before invoking a provider command", 409);
     }
+    if (session.pendingApproval?.kind === "cost_unpriced") return fail(session.pendingApproval.title, 409);
     if (isGuardrailApproval(session.pendingApproval)) {
       return fail("tool-call limit reached — choose Continue or Stop before invoking a provider command", 409);
     }
@@ -15898,7 +15889,7 @@ export class SessionsService {
         requester.backgroundWorkState === "running" || requester.backgroundWorkState === "continuation_pending" ||
         this.db.campaignBudgets.admissionError(requester.id)) return;
     const daily = this.dailyBudgetFor(requester.id);
-    if (daily && daily.spentUsd >= daily.budgetUsd) return;
+    if (daily && (daily.spentUsd >= daily.budgetUsd || (daily.unpriced && !requester.costUnpricedAcknowledged))) return;
     if (requester.worktreePath !== snapshot.worktree.path) {
       await this.selectCampaignRecoveryWorktree?.(requester.id, snapshot.worktree.path, owner);
       // Selection can wait on the runner. Revalidate placement and forge state on the next pass.
@@ -22148,10 +22139,15 @@ export class SessionsService {
         const next = pending.kind === "cost_checkpoint"
           ? rulesFromSession(session).find((rule): rule is Extract<PolicyRule, { kind: "cost_checkpoint" }> => rule.kind === "cost_checkpoint")
           : undefined;
+        const fields = this.guardrailFields(session);
+        // A daily-only hold can outlive its UTC day. Releasing it after rollover must not
+        // opt this session out of future checks when there is nothing left to acknowledge.
+        const acknowledgeUnpriced = pending.kind === "cost_unpriced" &&
+          (!pending.requestId.startsWith(DAILY_UNPRICED_REQUEST_PREFIX) || fields.dailyBudget?.unpriced);
         const prospective: GuardrailFields = {
-          ...this.guardrailFields(session),
+          ...fields,
           ...(next ? { costCheckpointApprovedUsd: Math.max(session.costCheckpointApprovedUsd ?? 0, next.checkpointUsd) } : {}),
-          ...(pending.kind === "cost_unpriced" ? { costUnpricedAcknowledged: true } : {}),
+          ...(acknowledgeUnpriced ? { costUnpricedAcknowledged: true } : {}),
         };
         const holdFor = this.runnerHoldAfter(session, prospective);
         if (!this.rearmRunnerAfterCard(session, holdFor)) {
@@ -22159,7 +22155,7 @@ export class SessionsService {
           return fail("runner is offline", 409);
         }
         if (next) this.db.approveSessionCostCheckpoint(sessionId, next.checkpointUsd, now);
-        else if (pending.kind === "cost_unpriced") this.db.acknowledgeSessionCostUnpriced(sessionId, now);
+        else if (acknowledgeUnpriced) this.db.acknowledgeSessionCostUnpriced(sessionId, now);
         const remaining = removePendingRequest(this.db.getSession(sessionId)?.pendingApproval, pending.requestId);
         this.db.setPendingApproval(sessionId, remaining);
         // These cards never cancelled the provider turn: a session parked mid-turn is still
@@ -23810,11 +23806,23 @@ export class SessionsService {
    * inputs re-derived each call, so re-application is idempotent. Returns true if it gated.
    */
   /** The daily allowance and spend of the session's user owner, or of the user who launched an
-   * organization- or team-owned session (#3840), in an organization that set one. Four statements
-   * at most on the ingestion path: budget user, budget, today's sum, and the open live estimates. */
+   * organization- or team-owned session (#3840). Only a user owner meets the settled unpriced gate. */
   private dailyBudgetFor(sessionId: string): DailyBudget | null {
     const owner = this.db.sessionPersonalUser(sessionId);
-    return owner ? this.dailyBudgetForOwner(owner.organizationId, owner.userId) : null;
+    return owner ? this.dailyBudgetForOwner(owner.organizationId, owner.userId, owner.isOwner) : null;
+  }
+
+  /** Admission must recheck other sessions' spend even when this session has been idle. */
+  private dailyTurnError(session: SessionView): string | null {
+    const daily = this.dailyBudgetFor(session.id);
+    if (!daily) return null;
+    const reached = daily.spentUsd >= daily.budgetUsd;
+    if (!reached && (!daily.unpriced || session.costUnpricedAcknowledged)) return null;
+    this.gateOnPolicy(session.id, Date.now());
+    this.hub.sessionChangedById(session.id);
+    return reached
+      ? "daily budget reached — new turns pause until the day rolls over or an owner or admin raises it"
+      : "daily budget incomplete — some usage today has no rate. Choose Continue or Stop on the unpriced usage request.";
   }
 
   /** Whose daily allowance a new session in a scope meets: its user owner, else its launcher (#3840)
@@ -23830,8 +23838,13 @@ export class SessionsService {
     if (!scope) return null;
     const userId = this.scopeBudgetUserId(scope, launcherUserId);
     if (!userId) return null;
-    const daily = this.dailyBudgetForOwner(scope.organizationId, userId);
-    if (!daily || daily.spentUsd < daily.budgetUsd) return null;
+    const daily = this.dailyBudgetForOwner(scope.organizationId, userId, scope.owner.kind === "user");
+    if (!daily) return null;
+    if (daily.spentUsd < daily.budgetUsd) {
+      return daily.unpriced
+        ? "daily budget incomplete — some usage today has no rate. Continue applies only to an existing session. New sessions, including children and reviewers, must wait for the next UTC day or budget removal."
+        : null;
+    }
     return `daily budget reached — $${daily.spentUsd.toFixed(2)} of $${daily.budgetUsd.toFixed(2)} today${
       daily.includesEstimate ? ", including an estimate for running turns" : ""}; new sessions wait for the day to roll over or an owner or admin to raise it`;
   }
@@ -23839,14 +23852,16 @@ export class SessionsService {
   /** Today's settled spend plus the open live estimates of the owner's running Claude turns, which
    * no settled total includes yet (#3196), at micro-USD precision. The estimate is never accrued:
    * once the turns settle, the figure is the ledger's again. */
-  private dailyBudgetForOwner(organizationId: string, userId: string): DailyBudget | null {
+  private dailyBudgetForOwner(organizationId: string, userId: string, userOwned: boolean): DailyBudget | null {
     const budget = this.db.getUsageDailyBudget(organizationId).perUserUsd;
     if (budget == null || budget <= 0) return null;
-    const settled = this.db.userCostTodayUsd(organizationId, userId);
-    const live = this.db.ownerLiveCostUsd(organizationId, userId);
+    const now = Date.now();
+    const settled = this.db.userCostTodayUsd(organizationId, userId, now);
+    const unpriced = userOwned && this.db.userUsageUnpricedToday(organizationId, userId, now);
+    const live = this.db.ownerLiveCostUsd(organizationId, userId, now);
     return live > 0
-      ? { budgetUsd: budget, spentUsd: roundUsdMicros(settled + live), includesEstimate: true }
-      : { budgetUsd: budget, spentUsd: settled };
+      ? { budgetUsd: budget, spentUsd: roundUsdMicros(settled + live), includesEstimate: true, unpriced }
+      : { budgetUsd: budget, spentUsd: settled, unpriced };
   }
 
   /** The guardrail fields the rule builder reads for a session, including the owner's allowance. */
@@ -23860,7 +23875,7 @@ export class SessionsService {
    * run past a soft card (they still stop at the runner-owned thresholds). */
   private runnerHoldAfter(session: SessionView, fields: GuardrailFields): RunnerHoldKind | undefined {
     const rules = rulesFromSession(fields);
-    const ask = firstAsk(evaluatePolicies(this.policyInput(session, rules, "idle"), rules));
+    const ask = firstAsk(evaluatePolicies(this.policyInput(session, rules, fields.dailyBudget, "idle"), rules));
     if (!ask) return undefined;
     const hard = this.runnerTrips(session, ask);
     if (hard) return hard;
@@ -23873,10 +23888,9 @@ export class SessionsService {
    * without a rate count as unpriced usage rather than free. While a checkpoint is accounting the
    * window, its records are already in the settled cost, so the estimate is left out until the
    * window closes. The unpriced check costs a ledger read, so it runs only when a rule can act. */
-  private policyInput(s: SessionView, rules: readonly PolicyRule[], status = s.status): PolicyInput {
+  private policyInput(s: SessionView, rules: readonly PolicyRule[], daily?: DailyBudget | null, status = s.status): PolicyInput {
     const live = this.db.sessionLiveGuardrail(s.id);
-    // Recorded unpriced usage concerns the session's own budget and checkpoints; the daily budget
-    // fails closed only on a live request it would otherwise read as free (#3196).
+    // The session ledger spans all days. Only its own guardrails look beyond today.
     const ownCostGuardrail = (s.costBudgetUsd ?? 0) > 0 || (s.costCheckpointsUsd ?? []).some((usd) => usd > 0);
     const unpriced = rules.some((rule) => rule.kind === "cost_unpriced") &&
       ((ownCostGuardrail && this.db.sessionUsageUnpriced(s.id)) || live.unpriced);
@@ -23885,6 +23899,7 @@ export class SessionsService {
       costUsd: live.costUsd > 0 ? roundUsdMicros(s.costUsd + live.costUsd) : s.costUsd,
       toolCallCount: s.toolCallCount ?? 0,
       unpriced,
+      dailyUnpriced: daily?.unpriced,
       ...(live.costUsd > 0 ? { includesEstimate: true } : {}),
     };
   }
@@ -23934,15 +23949,15 @@ export class SessionsService {
   }
 
   /** The guardrail ask gateOnPolicy would park on right now, without parking. */
-  private pendingPolicyAsk(s: SessionView, softOnly = false) {
+  private pendingPolicyAsk(s: SessionView, softOnly = false, fields = this.guardrailFields(s)) {
     const occupied = pendingRequests(s.pendingApproval);
     // Typed workflow decisions and async questions do not block the provider turn. Soft
     // guardrails must park alongside them before the runner drains another queued prompt.
     if (occupied.some((request) => request.kind !== "workflow_decision" && !request.async)) return null;
-    const rules = rulesFromSession(this.guardrailFields(s));
+    const rules = rulesFromSession(fields);
     if (rules.length === 0) return null;
     // sessionView already computed the tool-call count when the guardrail is armed — don't re-query.
-    const ask = firstAsk(evaluatePolicies(this.policyInput(s, rules), rules));
+    const ask = firstAsk(evaluatePolicies(this.policyInput(s, rules, fields.dailyBudget), rules));
     if (!ask) return null;
     // A runner-enforced threshold armed on a live session is the runner's to trip: it receives
     // the threshold with the config write, cancels at the crossing, and settles into this gate.
@@ -23955,10 +23970,27 @@ export class SessionsService {
     if (this.enforceCampaignBudget(sessionId, now)) return true;
     const s = this.db.getSession(sessionId);
     if (!s) return false;
-    const ask = this.pendingPolicyAsk(s, softOnly);
+    const fields = this.guardrailFields(s);
+    const ask = this.pendingPolicyAsk(s, softOnly, fields);
+    // A session that already acknowledged live usage can still settle the first unpriced
+    // record of the day. Its acknowledgment cannot release another session's queue.
+    if (fanOut && (ask?.rule.kind === "daily_budget" || fields.dailyBudget?.unpriced)) {
+      const owner = this.db.sessionPersonalUser(sessionId);
+      if (owner) {
+        const unpricedOnly = ask?.rule.kind !== "daily_budget";
+        for (const siblingId of this.db.listOpenSessionIdsForOwner(owner.organizationId, owner.userId, unpricedOnly)) {
+          if (siblingId !== sessionId) this.gateOnPolicy(siblingId, now, false);
+        }
+      }
+    }
     if (!ask) return false;
     const occupied = pendingRequests(s.pendingApproval);
     const approval = approvalForDecision(ask, sessionId, now);
+    if (ask.rule.kind === "cost_unpriced" && fields.dailyBudget?.unpriced) {
+      // Persist the source across restarts so a stale daily card can clear without granting
+      // a session-wide waiver. Any separate session guardrail is rechecked on Continue.
+      approval.requestId = `${DAILY_UNPRICED_REQUEST_PREFIX}${sessionId}:${now}`;
+    }
     if (ask.rule.kind === "cost_budget" && s.assistantThreadBudget) {
       approval.title = "The Assistant thread budget has been reached. Change it in Thread Settings to continue.";
       approval.options = approval.options.filter((option) => option.optionId !== "continue");
@@ -23970,17 +24002,6 @@ export class SessionsService {
     let combined = approval;
     for (const request of occupied) combined = appendPendingApproval(combined, request);
     this.db.setPendingApproval(sessionId, combined);
-    // The daily allowance is the owner's, not this session's: every other live session they own or
-    // launched (#3840) is parked now, before a queued turn elsewhere can dequeue behind the breach.
-    if (ask.rule.kind === "daily_budget" && fanOut) {
-      const owner = this.db.sessionPersonalUser(sessionId);
-      if (owner) {
-        // One bounded pass from the session that crossed the line; siblings never fan out again.
-        for (const siblingId of this.db.listOpenSessionIdsForOwner(owner.organizationId, owner.userId)) {
-          if (siblingId !== sessionId) this.gateOnPolicy(siblingId, now, false);
-        }
-      }
-    }
     this.db.updateSessionStatus(sessionId, "input_required", now);
     this.recordGovernanceAudit(s, approval, "policy_decision", "asked", { kind: "policy", id: ask.rule.kind }, now, {
       policyRule: ask.rule,
@@ -26571,6 +26592,7 @@ export class SessionsService {
 
 type RunnerHoldKind = RunnerGuardrailKind | "control_plane";
 
+const DAILY_UNPRICED_REQUEST_PREFIX = "daily-unpriced:";
 type DailyBudget = NonNullable<GuardrailFields["dailyBudget"]>;
 
 /** A sum of float USD amounts at the ledger's micro-USD precision, so ten $0.01 requests reach a

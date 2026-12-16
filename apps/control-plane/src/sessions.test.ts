@@ -24509,8 +24509,8 @@ function liveDailyBudgetHarness(budgetUsd: number) {
   }));
   harness.db.setUsageDailyBudget("org_personal", budgetUsd, Date.now());
   const own = harness.db.raw().prepare("UPDATE session_ownership SET owner_kind='user', owner_id='usr_local_owner' WHERE session_id=?");
-  const seed = () => {
-    const id = seedSession(harness.svc, harness.hub, { prompt: "Spend" });
+  const seed = (agentId = AGENT_ID) => {
+    const id = seedSession(harness.svc, harness.hub, { prompt: "Spend", agentId });
     own.run(id);
     harness.db.updateSessionStatus(id, "running", Date.now());
     return id;
@@ -24612,7 +24612,7 @@ test("an interrupted turn's open estimate counts toward the day it ran, not ever
   assert.ok(created.ok, created.error);
 });
 
-test("live tokens without a rate are not free toward the daily budget, while recorded unpriced usage keeps its old handling (#3196)", () => {
+test("live tokens without a rate are not free toward the daily budget (#3196)", () => {
   const { db, svc, seed, live } = liveDailyBudgetHarness(10);
   const a = seed();
   live(a, 10, 5, "unrated-model");
@@ -24622,11 +24622,110 @@ test("live tokens without a rate are not free toward the daily budget, while rec
   assert.ok(svc.approve(a, session.pendingApproval!.requestId, "continue").ok);
   session = db.getSession(a)!;
   assert.deepEqual([session.status, session.pendingApproval], ["running", null], "Continue acknowledges it for the session");
-
   const b = seed();
-  db.appendEvent(b, { kind: "token_usage", model: "unrated-model", inputTokens: 10, outputTokens: 5 }, Date.now(), { accrueUsage: true });
-  svc.onSessionStatus(b, "idle");
-  assert.equal(db.getSession(b)!.pendingApproval, null, "recorded unpriced usage concerns only a session's own cost guardrails");
+  svc.onSessionEvent(a, { kind: "token_usage", model: "unrated-model", inputTokens: 10, outputTokens: 5, liveUsage: "settled" });
+  assert.equal(db.getSession(a)!.pendingApproval, null);
+  assert.equal(db.getSession(b)!.pendingApproval?.kind, "cost_unpriced", "settlement still holds unacknowledged siblings");
+});
+
+test("settled unrated Codex usage holds the owner's sessions until each acknowledges it (#3235)", () => {
+  const { db, svc, seed, today } = liveDailyBudgetHarness(2);
+  const a = seed(CODEX_APP_AGENT_ID), b = seed();
+  svc.onSessionEvent(a, { kind: "token_usage", inputTokens: 100, costUsd: 0.5 });
+  assert.equal(today(), 0.5);
+  assert.equal(db.getSession(a)!.pendingApproval, null);
+  svc.onSessionEvent(a, { kind: "token_usage", model: "codex-no-rate", inputTokens: 500, outputTokens: 20 });
+  for (const id of [a, b]) {
+    const session = db.getSession(id)!;
+    assert.equal(session.status, "input_required");
+    assert.equal(session.pendingApproval?.kind, "cost_unpriced");
+    assert.match(session.pendingApproval!.title, /daily budget.*rate/i);
+  }
+  svc.onSessionStatus(a, "idle");
+  assert.ok(svc.approve(a, db.getSession(a)!.pendingApproval!.requestId, "continue").ok);
+  assert.equal(db.getSession(a)!.costUnpricedAcknowledged, true);
+  assert.equal(db.getSession(a)!.pendingApproval, null);
+  assert.equal(db.getSession(b)!.costUnpricedAcknowledged, false);
+  assert.equal(db.getSession(b)!.pendingApproval?.kind, "cost_unpriced");
+  assert.match(svc.prompt(b, "retry", []).error ?? "", /daily budget.*rate/i);
+  const resumed = svc.prompt(a, "continue", []);
+  assert.ok(resumed.ok, resumed.error);
+  svc.onSessionStatus(a, "running");
+  const child = svc.createSession({ runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentId: AGENT_ID, useWorktree: false },
+    undefined, undefined, false, false, false, { parentSessionId: a });
+  assert.equal(child.status, 409);
+  assert.match(child.error ?? "", /daily budget.*rate/i, "a child cannot inherit its parent's acknowledgment");
+  svc.onSessionEvent(a, { kind: "token_usage", model: "codex-no-rate", inputTokens: 20 });
+  assert.equal(db.getSession(a)!.pendingApproval, null);
+  svc.onSessionEvent(a, { kind: "token_usage", inputTokens: 100, costUsd: 1.5 });
+  assert.equal(today(), 2);
+  assert.equal(db.getSession(a)!.pendingApproval?.kind, "daily_budget", "Continue never waives priced spend");
+});
+
+test("daily admission sees only today's unpriced user buckets, even after rollup (#3235)", (t) => {
+  const { db, svc, seed } = liveDailyBudgetHarness(10);
+  const day = 86_400_000, start = Math.floor(Date.now() / day) * day + day / 2;
+  t.mock.timers.enable({ apis: ["Date"], now: start });
+  const a = seed(), b = seed(), shared = seed(), team = seed(), other = seed();
+  db.raw().prepare("UPDATE session_ownership SET owner_kind='organization', owner_id='org_personal' WHERE session_id=?").run(shared);
+  db.raw().prepare("UPDATE session_ownership SET owner_kind='team', owner_id='test-team' WHERE session_id=?").run(team);
+  for (const id of [shared, team]) {
+    db.raw().prepare("INSERT OR REPLACE INTO session_launchers VALUES (?, 'usr_local_owner', ?)").run(id, start);
+    assert.equal(db.sessionPersonalUser(id)?.userId, "usr_local_owner");
+  }
+  db.raw().prepare("UPDATE session_ownership SET owner_id='other' WHERE session_id=?").run(other);
+  db.setUsageDailyBudget("org_personal", null, start);
+  svc.onSessionEvent(a, { kind: "token_usage", model: "codex-no-rate", inputTokens: 100 });
+  svc.onSessionStatus(a, "idle");
+  assert.equal(db.getSession(a)!.pendingApproval, null);
+  db.setUsageDailyBudget("org_personal", 10, start);
+  db.updateSessionStatus(a, "stopped", start);
+  db.maintainUsageAggregation(start + 60 * day);
+  assert.ok(db.raw().prepare("SELECT 1 FROM usage_daily WHERE unpriced_records>0").get());
+  for (const id of [shared, team, other]) {
+    svc.onSessionStatus(id, "idle");
+    assert.equal(db.getSession(id)!.pendingApproval, null);
+  }
+  db.updateSessionStatus(b, "idle", start);
+  assert.match(svc.prompt(b, "new turn", []).error ?? "", /daily budget.*rate/i);
+  assert.equal(db.getSession(b)!.pendingApproval?.kind, "cost_unpriced");
+  const create = () => svc.createSession({ runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentId: AGENT_ID, useWorktree: false },
+    undefined, { organizationId: "org_personal", owner: { kind: "user", userId: "usr_local_owner" } });
+  assert.match(create().error ?? "", /daily budget.*rate/i);
+  t.mock.timers.setTime(start + day);
+  assert.ok(create().ok);
+  assert.ok(svc.approve(b, db.getSession(b)!.pendingApproval!.requestId, "continue").ok);
+  assert.equal(db.getSession(b)!.costUnpricedAcknowledged, false, "an expired hold grants no lasting acknowledgment");
+  db.updateSessionStatus(a, "running", start + day);
+  svc.onSessionStatus(a, "idle");
+  assert.equal(db.getSession(a)!.pendingApproval, null);
+  svc.onSessionEvent(a, { kind: "token_usage", model: "codex-no-rate", inputTokens: 100 });
+  assert.equal(db.getSession(b)!.pendingApproval?.kind, "cost_unpriced");
+});
+
+test("provider commands and retained prompt retries recheck settled daily usage (#3235)", () => {
+  for (const retry of [true, false]) {
+    const { db, hub, svc, seed } = liveDailyBudgetHarness(10);
+    const id = seed(), other = seed();
+    db.updateSessionStatus(id, "starting", Date.now());
+    hub.sentToRunner.length = 0;
+    assert.ok(svc.prompt(id, "recoverable submission").ok);
+    const sent = hub.sentOfType("durable_session_command")[0]!;
+    assert.ok(svc.onDurablePromptReceipt(RUNNER_ID, {
+      type: "durable_session_command_update", commandId: sent.commandId, sessionId: id, state: "failed",
+      revision: 2, error: "message was not sent", code: "PROVIDER_AUTHENTICATION_REQUIRED",
+    }));
+    db.updateSessionStatus(id, "idle", Date.now());
+    db.appendEvent(other, { kind: "token_usage", model: "codex-no-rate", inputTokens: 10 }, Date.now(), { accrueUsage: true });
+    const result = retry ? svc.retryPendingWork(id, sent.commandId) : svc.invokeSessionCommand(id, {
+      submissionId: "daily-command", providerCommandId: "compact", catalogRevision: "revision", argumentText: "",
+    });
+    assert.equal(result.status, 409);
+    assert.match(result.error ?? "", /daily budget.*rate/i);
+    assert.equal(db.getSession(id)!.pendingApproval?.kind, "cost_unpriced");
+    assert.equal(db.getSessionPromptCommand(sent.commandId)?.state, "failed");
+    db.close();
+  }
 });
 
 test("a stream without live records, as from a peer before v216, gates the daily budget on settled cost alone (#3196)", () => {
@@ -29151,7 +29250,8 @@ test("a restart notice the daily budget refuses waits for the budget to be raise
     f.approve(approved.occurrenceId);
     db.raw().prepare("UPDATE session_ownership SET owner_kind='user', owner_id='usr_local_owner' WHERE session_id=?").run(child.id);
     db.setUsageDailyBudget("org_personal", 2, Date.now());
-    db.appendEvent(child.id, { kind: "token_usage", inputTokens: 1, costUsd: 2.5 }, Date.now(), { accrueUsage: true });
+    // Match runnerReports' token totals so the snapshot adds no unrated residual tokens.
+    db.appendEvent(child.id, { kind: "token_usage", inputTokens: 10, outputTokens: 20, costUsd: 2.5 }, Date.now(), { accrueUsage: true });
 
     assert.ok(svc.restart(child.id).ok);
     assert.equal(db.workflowDecisionByOccurrence(approved.occurrenceId)?.status, "revoked");

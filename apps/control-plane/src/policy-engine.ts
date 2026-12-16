@@ -29,6 +29,8 @@ export interface PolicyInput {
   /** Tokens are recorded but none of them could be priced, so `costUsd` says nothing (v105), or a
    * running Claude turn has live tokens without a rate (#3112). */
   unpriced?: boolean;
+  /** The user's UTC-day ledger includes settled usage without a rate (#3235). */
+  dailyUnpriced?: boolean;
   /** `costUsd` includes a running Claude turn's live rate-table estimate (#3112). */
   includesEstimate?: boolean;
 }
@@ -41,7 +43,7 @@ export interface GuardrailFields {
   costCheckpointsUsd?: number[] | null;
   costCheckpointApprovedUsd?: number | null;
   costUnpricedAcknowledged?: boolean;
-  dailyBudget?: { budgetUsd: number; spentUsd: number; includesEstimate?: boolean } | null;
+  dailyBudget?: { budgetUsd: number; spentUsd: number; includesEstimate?: boolean; unpriced?: boolean } | null;
 }
 
 export interface ApprovalPolicyInput {
@@ -499,6 +501,13 @@ export function evaluatePolicies(input: PolicyInput, rules: PolicyRule[]): Polic
       return { rule, decision: "ok" };
     }
     if (rule.kind === "cost_unpriced") {
+      if (input.dailyUnpriced) {
+        return {
+          rule,
+          decision: "ask",
+          title: "Daily budget incomplete — some recorded usage has no rate. Continue this session with only priced spend counted?",
+        };
+      }
       if (input.unpriced) {
         return {
           rule,

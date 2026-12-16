@@ -7529,7 +7529,7 @@ body.shell-dock-dragging * {
   justify-content: flex-end;
   gap: var(--space-2);
 }
-.request-card-campaign-automation-deny:not(:disabled, [aria-disabled="true"], :hover, :active, :focus) {
+.request-card-outlined-deny:not(:disabled, [aria-disabled="true"], :hover, :active, :focus) {
   border-color: var(--control-outline);
 }
 /* A tertiary option sits at the far left, apart from the rest (§3.2): a sign-in's Dismiss Recovery. */
