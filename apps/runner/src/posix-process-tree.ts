@@ -68,9 +68,21 @@ export function parseLinuxProcStat(pid: number, raw: string): PosixProcessIdenti
  * any boundary whose own unreaped root or tracked PID appears here fails closed. */
 const tableInaccessiblePids = new WeakMap<PosixProcessTable, Set<number>>();
 
+/** Side-table of parent PIDs observed gone (`ENOENT`/`ESRCH`) during post-scan revalidation.
+ * Their pass-1 rows stay in the table for ancestry discovery only and must never be treated as
+ * live or authorize signals. */
+const tableDepartedParentPids = new WeakMap<PosixProcessTable, Set<number>>();
+
+interface ReplacedParentRecord {
+  original: PosixProcessIdentity;
+  replacementStartedAt: string;
+}
+
 /** Side-table of parent PIDs whose start stamp changed during post-scan revalidation. Pass-1
- * child rows referencing a recycled parent PID must not be attached to the new identity. */
-const tableRecycledParentPids = new WeakMap<PosixProcessTable, Set<number>>();
+ * child rows referencing a replaced parent PID must not be attached to the replacement, while
+ * already-owned original parents may still adopt pass-1 children whose start ticks fall in
+ * `[original.startedAt, replacementStartedAt)`. */
+const tableReplacedParents = new WeakMap<PosixProcessTable, Map<number, ReplacedParentRecord>>();
 
 function recordTableInaccessiblePid(table: PosixProcessTable, pid: number): void {
   let set = tableInaccessiblePids.get(table);
@@ -81,13 +93,27 @@ function recordTableInaccessiblePid(table: PosixProcessTable, pid: number): void
   set.add(pid);
 }
 
-function recordTableRecycledParentPid(table: PosixProcessTable, pid: number): void {
-  let set = tableRecycledParentPids.get(table);
+function recordTableDepartedParentPid(table: PosixProcessTable, pid: number): void {
+  let set = tableDepartedParentPids.get(table);
   if (!set) {
     set = new Set<number>();
-    tableRecycledParentPids.set(table, set);
+    tableDepartedParentPids.set(table, set);
   }
   set.add(pid);
+}
+
+function recordTableReplacedParent(
+  table: PosixProcessTable,
+  pid: number,
+  original: PosixProcessIdentity,
+  replacementStartedAt: string,
+): void {
+  let map = tableReplacedParents.get(table);
+  if (!map) {
+    map = new Map<number, ReplacedParentRecord>();
+    tableReplacedParents.set(table, map);
+  }
+  map.set(pid, { original, replacementStartedAt });
 }
 
 /** Test-only helper to inspect PIDs marked inaccessible on a Linux process table snapshot. */
@@ -170,14 +196,16 @@ export async function listLinuxProcesses(
         if (rechecked.kind === "inaccessible") {
           table.delete(ppid);
           recordTableInaccessiblePid(table, ppid);
+        } else if (rechecked.kind === "gone") {
+          // Keep the pass-1 row for ancestry only so a detached helper whose parent exited between
+          // pass 1 and pass 2 still links through it, while live/signal checks treat it as gone.
+          recordTableDepartedParentPid(table, ppid);
         } else if (rechecked.kind === "ok" && rechecked.identity.startedAt !== original.startedAt) {
           // PID was recycled mid-scan: publish the replacement identity (so its own parent link
-          // remains visible) and invalidate pass-1 child edges pointing at this recycled PID.
+          // remains visible) and record the original identity for bounded pre-replacement ancestry.
           table.set(ppid, rechecked.identity);
-          recordTableRecycledParentPid(table, ppid);
+          recordTableReplacedParent(table, ppid, original, rechecked.identity.startedAt);
         }
-        // On `gone` (ENOENT/ESRCH), keep the pass-1 row for this snapshot so a detached helper
-        // whose parent exited between pass 1 and pass 2 still links through its observed parent.
       }));
     }
   }
@@ -250,9 +278,11 @@ export async function listEnvironmentMarkedProcessIds(
     const minStart = options.minStartedAtTicks;
     const prefix = Buffer.from(`${environmentName}=`);
     const pids: number[] = [];
+    const departedParents = tableDepartedParentPids.get(table);
     for (const proc of table.values()) {
-      // Kernel threads have no userspace environment, and Linux zombies release mm before EXIT_ZOMBIE.
-      if (proc.kernelThread) continue;
+      // Kernel threads have no userspace environment, Linux zombies release mm before EXIT_ZOMBIE,
+      // and pass-2 departed parents exist only as pass-1 ancestry evidence.
+      if (proc.kernelThread || departedParents?.has(proc.pid)) continue;
       if (proc.state?.startsWith("Z") || proc.state?.startsWith("X")) continue;
       if (minStart !== undefined && LINUX_START_TICKS.test(proc.startedAt) && BigInt(proc.startedAt) < minStart) continue;
       pids.push(proc.pid);
@@ -381,16 +411,17 @@ export function ownsPosixRootProcessGroup(
   owned: Map<number, PosixProcessIdentity>,
   table: PosixProcessTable,
 ): boolean {
+  if (tableDepartedParentPids.get(table)?.has(rootPid)) return false;
   const root = owned.get(rootPid);
   return root !== undefined && sameProcess(root, table.get(rootPid));
 }
 
 /** Build a parent-PID adjacency index once per process table so multi-boundary extension runs in O(N). */
 export function buildProcessChildrenIndex(table: PosixProcessTable): PosixProcessChildrenIndex {
-  const recycledParents = tableRecycledParentPids.get(table);
+  const replacedParents = tableReplacedParents.get(table);
   const index: PosixProcessChildrenIndex = new Map();
   for (const process of table.values()) {
-    if (recycledParents?.has(process.ppid)) continue;
+    if (replacedParents?.has(process.ppid)) continue;
     let children = index.get(process.ppid);
     if (!children) {
       children = [];
@@ -407,6 +438,20 @@ function childPredatesLinuxParent(parent: PosixProcessIdentity, child: PosixProc
     BigInt(child.startedAt) < BigInt(parent.startedAt);
 }
 
+function childWithinReplacedParentWindow(
+  original: PosixProcessIdentity,
+  replacementStartedAt: string,
+  child: PosixProcessIdentity,
+): boolean {
+  if (!LINUX_START_TICKS.test(original.startedAt) ||
+      !LINUX_START_TICKS.test(replacementStartedAt) ||
+      !LINUX_START_TICKS.test(child.startedAt)) {
+    return false;
+  }
+  const childStart = BigInt(child.startedAt);
+  return childStart >= BigInt(original.startedAt) && childStart < BigInt(replacementStartedAt);
+}
+
 /** Add every descendant of any already-owned live process. Starting from the whole owned set lets
  * the monitor keep following an escaped session even after its original provider parent exits. */
 export function extendOwnedProcessTree(
@@ -415,22 +460,91 @@ export function extendOwnedProcessTree(
   childrenByPpid?: PosixProcessChildrenIndex,
 ): number {
   if (owned.size === 0) return 0;
-  const queue: PosixProcessIdentity[] = [];
+  const replacedParents = tableReplacedParents.get(table);
+  const queue: Array<{ proc: PosixProcessIdentity; replaced?: ReplacedParentRecord }> = [];
+  const visitedReplacedPids = new Set<number>();
   for (const process of owned.values()) {
-    if (sameProcess(process, table.get(process.pid))) queue.push(process);
+    if (sameProcess(process, table.get(process.pid))) {
+      queue.push({ proc: process });
+    } else {
+      const replaced = replacedParents?.get(process.pid);
+      if (replaced && sameProcess(process, replaced.original)) {
+        visitedReplacedPids.add(process.pid);
+        queue.push({ proc: process, replaced });
+      }
+    }
   }
   if (queue.length === 0) return 0;
   const index = childrenByPpid ?? buildProcessChildrenIndex(table);
+  let childrenOfReplacedParent: Map<number, PosixProcessIdentity[]> | undefined;
+  let replacedOriginalsByPpid: Map<number, ReplacedParentRecord[]> | undefined;
+  if (replacedParents?.size) {
+    childrenOfReplacedParent = new Map();
+    for (const proc of table.values()) {
+      if (!replacedParents.has(proc.ppid)) continue;
+      let list = childrenOfReplacedParent.get(proc.ppid);
+      if (!list) {
+        list = [];
+        childrenOfReplacedParent.set(proc.ppid, list);
+      }
+      list.push(proc);
+    }
+    replacedOriginalsByPpid = new Map();
+    for (const record of replacedParents.values()) {
+      let list = replacedOriginalsByPpid.get(record.original.ppid);
+      if (!list) {
+        list = [];
+        replacedOriginalsByPpid.set(record.original.ppid, list);
+      }
+      list.push(record);
+    }
+  }
   let added = 0;
   for (let cursor = 0; cursor < queue.length; cursor++) {
-    const parent = queue[cursor]!;
+    const { proc: parent, replaced } = queue[cursor]!;
+    if (replaced) {
+      const children = childrenOfReplacedParent?.get(parent.pid);
+      if (children) {
+        for (const child of children) {
+          if (owned.has(child.pid) || !childWithinReplacedParentWindow(parent, replaced.replacementStartedAt, child)) {
+            continue;
+          }
+          owned.set(child.pid, child);
+          added++;
+          queue.push({ proc: child });
+        }
+      }
+      const nestedReplaced = replacedOriginalsByPpid?.get(parent.pid);
+      if (nestedReplaced) {
+        for (const childRecord of nestedReplaced) {
+          if (visitedReplacedPids.has(childRecord.original.pid) ||
+              !childWithinReplacedParentWindow(parent, replaced.replacementStartedAt, childRecord.original)) {
+            continue;
+          }
+          visitedReplacedPids.add(childRecord.original.pid);
+          queue.push({ proc: childRecord.original, replaced: childRecord });
+        }
+      }
+      continue;
+    }
     const children = index.get(parent.pid);
-    if (!children) continue;
-    for (const child of children) {
-      if (owned.has(child.pid) || childPredatesLinuxParent(parent, child)) continue;
-      owned.set(child.pid, child);
-      added++;
-      queue.push(child);
+    if (children) {
+      for (const child of children) {
+        if (owned.has(child.pid) || childPredatesLinuxParent(parent, child)) continue;
+        owned.set(child.pid, child);
+        added++;
+        queue.push({ proc: child });
+      }
+    }
+    const replacedChildren = replacedOriginalsByPpid?.get(parent.pid);
+    if (replacedChildren) {
+      for (const childRecord of replacedChildren) {
+        if (visitedReplacedPids.has(childRecord.original.pid) || childPredatesLinuxParent(parent, childRecord.original)) {
+          continue;
+        }
+        visitedReplacedPids.add(childRecord.original.pid);
+        queue.push({ proc: childRecord.original, replaced: childRecord });
+      }
     }
   }
   return added;
@@ -440,7 +554,9 @@ function liveOwned(
   owned: Map<number, PosixProcessIdentity>,
   table: PosixProcessTable,
 ): PosixProcessIdentity[] {
+  const departed = tableDepartedParentPids.get(table);
   return [...owned.values()].filter((process) => {
+    if (departed?.has(process.pid)) return false;
     const current = table.get(process.pid);
     return sameProcess(process, current) && !current?.state?.startsWith("Z");
   });
@@ -452,6 +568,7 @@ function signalIdentity(
   signal: NodeJS.Signals,
   kill: (pid: number, signal: NodeJS.Signals) => void = globalThis.process.kill.bind(globalThis.process),
 ): boolean {
+  if (tableDepartedParentPids.get(table)?.has(process.pid)) return false;
   if (!sameProcess(process, table.get(process.pid))) return false;
   try {
     kill(process.pid, signal);
@@ -597,6 +714,11 @@ export function posixMonitorStateForTest(): { scheduled: boolean; intervalMs: nu
   return { scheduled: refreshTimer !== undefined || monitorTickInFlight, intervalMs: monitorIntervalMs };
 }
 
+/** Allocate the next monotonic snapshot sequence number for deterministic test interleavings. */
+export function allocateSnapshotSeqForTest(): number {
+  return ++nextSnapshotSeq;
+}
+
 /** Internal-only deterministic seam for process-boundary tests. Production construction never
  * supplies this object, and no runner configuration or provider input can select it. */
 export interface PosixProcessBoundaryTestRuntime {
@@ -669,7 +791,7 @@ export class PosixProcessBoundary {
     return false;
   }
 
-  private async refreshFresh(): Promise<PosixProcessTable> {
+  private async refreshFresh(): Promise<{ table: PosixProcessTable; seq: number }> {
     const seq = ++nextSnapshotSeq;
     let table: PosixProcessTable;
     let markedProcessIds: PosixMarkedProcessIds | undefined;
@@ -695,7 +817,7 @@ export class PosixProcessBoundary {
     const root = table.get(this.rootPid);
     if (root && !this.rootExited && !this.owned.has(this.rootPid)) this.owned.set(this.rootPid, root);
     this.extend(table, undefined, seq);
-    return table;
+    return { table, seq };
   }
 
   private async refreshTracked(): Promise<PosixProcessTable> {
@@ -739,12 +861,13 @@ export class PosixProcessBoundary {
     }
     if (allowPrune) {
       const inaccessible = tableInaccessiblePids.get(table);
+      const departed = tableDepartedParentPids.get(table);
       // A dead identity cannot acquire new children. Prune it after extending the live tree so
       // long-running sessions do not retain every short-lived tool process forever.
       for (const [pid, process] of this.owned) {
         if (inaccessible?.has(pid)) continue;
         const current = table.get(pid);
-        if (pid !== this.rootPid && (!sameProcess(process, current) || current?.state?.startsWith("Z"))) {
+        if (pid !== this.rootPid && (departed?.has(pid) || !sameProcess(process, current) || current?.state?.startsWith("Z"))) {
           this.owned.delete(pid);
           changed = true;
         }
@@ -781,9 +904,9 @@ export class PosixProcessBoundary {
         return true;
       }
       // A shared monitor read may have started before the close event. Ownership release always
-      // gets a fresh post-close process table.
-      const table = await this.refreshFresh();
-      if (liveOwned(this.owned, table).length > 0 || this.hasInaccessibleTrackedPid(table)) {
+      // gets a fresh post-close process table, and a superseded snapshot must never release.
+      const { table, seq } = await this.refreshFresh();
+      if (seq < this.lastAppliedSnapshotSeq || liveOwned(this.owned, table).length > 0 || this.hasInaccessibleTrackedPid(table)) {
         if (!this.testRuntime) syncMonitor(resetBackoff);
         return false;
       }
@@ -902,7 +1025,7 @@ export class PosixProcessBoundary {
     this.signalUnreapedRoot("SIGSTOP");
     try {
       // Do not make an ownership-critical stop decision from a possibly stale shared monitor read.
-      table = await this.refreshFresh();
+      table = (await this.refreshFresh()).table;
       // A negative PID may have been recycled as an unrelated process group after the provider
       // exited. Signal the group only while its leader still matches the captured start stamp.
       this.signalRootGroup(table, "SIGSTOP");
@@ -967,14 +1090,16 @@ export class PosixProcessBoundary {
       if (!liveOwned(this.owned, table).length && !this.hasInaccessibleTrackedPid(table)) {
         // A TERM handler can fork an immediately reparented setsid helper after SIGCONT. Parent
         // links cannot recover it once the handler exits, so success requires one exact-marker scan.
+        let fresh: { table: PosixProcessTable; seq: number };
         try {
-          table = await this.refreshFresh();
+          fresh = await this.refreshFresh();
+          table = fresh.table;
         } catch (error) {
           console.error(`[runner] could not verify marked provider descendants for pid ${this.rootPid}: ${(error as Error).message}`);
           return false;
         }
         const rediscovered = liveOwned(this.owned, table);
-        if (!rediscovered.length && !this.hasInaccessibleTrackedPid(table)) return true;
+        if (fresh.seq >= this.lastAppliedSnapshotSeq && !rediscovered.length && !this.hasInaccessibleTrackedPid(table)) return true;
         for (const process of rediscovered) this.signal(process, table, "SIGTERM");
         signalInaccessibleRoot(table, "SIGTERM");
         gracefulPollMs = 40;
@@ -1002,14 +1127,16 @@ export class PosixProcessBoundary {
       this.signalRootGroup(table, "SIGKILL");
       signalInaccessibleRoot(table, "SIGKILL");
       if (!live.length && !this.hasInaccessibleTrackedPid(table)) {
+        let fresh: { table: PosixProcessTable; seq: number };
         try {
-          table = await this.refreshFresh();
+          fresh = await this.refreshFresh();
+          table = fresh.table;
         } catch (error) {
           console.error(`[runner] could not verify forced marked-provider cleanup for pid ${this.rootPid}: ${(error as Error).message}`);
           return false;
         }
         const rediscovered = liveOwned(this.owned, table);
-        if (!rediscovered.length && !this.hasInaccessibleTrackedPid(table)) return true;
+        if (fresh.seq >= this.lastAppliedSnapshotSeq && !rediscovered.length && !this.hasInaccessibleTrackedPid(table)) return true;
         for (const process of rediscovered) this.signal(process, table, "SIGKILL");
         signalInaccessibleRoot(table, "SIGKILL");
         killPollMs = 40;

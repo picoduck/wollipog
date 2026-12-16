@@ -8,6 +8,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
 import { LinuxCgroupBoundary } from "./linux-cgroup.js";
 import {
+  allocateSnapshotSeqForTest,
   buildProcessChildrenIndex,
   computeMonitorDelayMs,
   DESCENDANT_MARKER_ENV,
@@ -18,6 +19,7 @@ import {
   MONITOR_ACTIVE_INTERVAL_MS,
   MONITOR_MAX_IDLE_INTERVAL_MS,
   nextMonitorIntervalMs,
+  ownsPosixRootProcessGroup,
   parseEnvironmentMarkedProcessIds,
   parseLinuxProcStat,
   PosixMarkerScanner,
@@ -616,7 +618,8 @@ test("listLinuxProcesses revalidates parents after scanning to prevent mixed-gen
   assert.equal(ownedRoot.has(200), true, "new provider descendant on recycled PID 200 is adopted");
   assert.equal(ownedRoot.has(300), false, "old foreign child 300 is never transferred to recycled PID 200");
 
-  // CR-4.4: tracked parent exiting cleanly (ENOENT) before recheck retains its pass-1 link to its detached helper.
+  // CR-4.4 & CR-5.2: tracked parent exiting cleanly (ENOENT) before recheck retains its pass-1
+  // link to its detached helper without authorizing signals to the departed parent's PID or PGID.
   let exitingParentReads = 0;
   const exitingParentTable = await listLinuxProcesses("/proc", {
     readdir: async () => ["100", "300"],
@@ -634,13 +637,72 @@ test("listLinuxProcesses revalidates parents after scanning to prevent mixed-gen
   ]);
   assert.equal(extendOwnedProcessTree(ownedExiting, exitingParentTable), 1, "exiting parent's observed link to helper is retained");
   assert.equal(ownedExiting.has(300), true);
+  assert.equal(ownsPosixRootProcessGroup(100, ownedExiting, exitingParentTable), false, "departed parent cannot authorize PGID signals");
+
+  const signals: Array<[number, NodeJS.Signals]> = [];
+  let reads = 0;
+  let now = 0;
+  const helper = { pid: 300, ppid: 1, state: "S", startedAt: "905" };
+  const departedBoundary = new PosixProcessBoundary(100, {}, "marker", {
+    listProcesses: async () => ++reads === 1 ? exitingParentTable : reads <= 3 ? processTable(helper) : processTable(),
+    listMarkers: async () => new Map(),
+    signal: (pid, signal) => { signals.push([pid, signal]); },
+    sleep: async () => { now += 2_500; },
+    now: () => now,
+  });
+  (departedBoundary as unknown as { owned: Map<number, PosixProcessIdentity> }).owned.set(100, { pid: 100, ppid: 1, state: "S", startedAt: "900" });
+  departedBoundary.markRootExited();
+  assert.equal(await departedBoundary.terminate(), true);
+  assert.ok(signals.some(([pid]) => pid === 300), "detached helper is still signalled");
+  assert.ok(signals.every(([pid]) => Math.abs(pid) !== 100), "departed parent PID and PGID are never signalled");
+
+  // CR-5.4: owned parent recycled mid-scan retains a surviving child whose start tick predates the
+  // replacement while keeping the unrelated replacement and its newer children outside the boundary.
+  let recycledWithHelperReads = 0;
+  const recycledWithHelperTable = await listLinuxProcesses("/proc", {
+    readdir: async () => ["100", "300", "400"],
+    readStat: async (pid) => {
+      if (pid === 100) return mkStat(100, 1, ++recycledWithHelperReads === 1 ? "1000" : "2000");
+      if (pid === 300) return mkStat(300, 100, "1010");
+      if (pid === 400) return mkStat(400, 100, "2005");
+      throw Object.assign(new Error("gone"), { code: "ENOENT" });
+    },
+  });
+  const ownedRecycled = new Map<number, PosixProcessIdentity>([
+    [100, { pid: 100, ppid: 1, state: "S", startedAt: "1000" }],
+  ]);
+  assert.equal(extendOwnedProcessTree(ownedRecycled, recycledWithHelperTable), 1, "genuine pre-replacement helper is retained");
+  assert.equal(ownedRecycled.has(300), true, "helper predating replacement stays tracked");
+  assert.equal(ownedRecycled.has(400), false, "foreign child of replacement stays outside boundary");
+  assert.equal(ownedRecycled.get(100)?.startedAt, "1000", "unrelated replacement is never adopted");
+  assert.equal(ownsPosixRootProcessGroup(100, ownedRecycled, recycledWithHelperTable), false, "recycled PID cannot authorize PGID signals");
+
+  // CR-5.4 (2-hop): unowned intermediate child recycled mid-scan still links root -> intermediate -> helper.
+  let intermediateReads = 0;
+  const recycledIntermediateTable = await listLinuxProcesses("/proc", {
+    readdir: async () => ["100", "200", "300"],
+    readStat: async (pid) => {
+      if (pid === 100) return mkStat(100, 1, "900");
+      if (pid === 200) return mkStat(200, ++intermediateReads === 1 ? 100 : 1, intermediateReads === 1 ? "1000" : "2000");
+      if (pid === 300) return mkStat(300, 200, "1010");
+      throw Object.assign(new Error("gone"), { code: "ENOENT" });
+    },
+  });
+  const ownedTwoHop = new Map<number, PosixProcessIdentity>([
+    [100, { pid: 100, ppid: 1, state: "S", startedAt: "900" }],
+  ]);
+  assert.equal(extendOwnedProcessTree(ownedTwoHop, recycledIntermediateTable), 1);
+  assert.equal(ownedTwoHop.has(300), true, "helper beneath recycled intermediate parent is retained");
+  assert.equal(ownedTwoHop.has(200), false, "unrelated replacement on intermediate PID stays outside boundary");
 });
 
-test("an older close scan cannot prune a markerless child learned by a newer monitor scan (CR-4.2)", async (t) => {
+test("an older close scan cannot unregister a boundary when newer scans learned a live child and pruned its parent (CR-4.2, CR-5.1)", async (t) => {
   const owner = {};
-  const parent = { pid: 101, ppid: 1, state: "S", startedAt: "parent-start" };
-  const child = { pid: 102, ppid: parent.pid, state: "S", startedAt: "child-start" };
-  const reparented = { pid: 102, ppid: 1, state: "S", startedAt: "child-start" };
+  const parent = { pid: 101, ppid: 1, state: "S", startedAt: "1010" };
+  const child = { pid: 102, ppid: parent.pid, state: "S", startedAt: "1020" };
+  const reparented = { pid: 102, ppid: 1, state: "S", startedAt: "1020" };
+  let enteredMarkers!: () => void;
+  const markerEntered = new Promise<void>((resolve) => { enteredMarkers = resolve; });
   let releaseClose!: () => void;
   const closeBlocked = new Promise<void>((resolve) => { releaseClose = resolve; });
   let markerCall = 0;
@@ -654,29 +716,32 @@ test("an older close scan cannot prune a markerless child learned by a newer mon
   ]);
   runtime.listMarkers = async () => {
     if (++markerCall === 1) {
+      enteredMarkers();
       await closeBlocked;
-      return new Map([["owner-b", new Set([parent.pid])]]);
+      return new Map();
     }
     return new Map();
   };
-  const boundary = new PosixProcessBoundary(parent.pid, owner, "owner-b", runtime);
+  // Root 100 already exited; only markerless intermediate parent 101 is present in the stale close table.
+  const boundary = new PosixProcessBoundary(100, owner, "owner-b", runtime);
   t.after(async () => { await Promise.all(terminatePosixProcessBoundaries(owner)); });
-  // Seed parent before close starts, then pause close during its marker read while a newer monitor learns `child`.
   (boundary as unknown as { owned: Map<number, PosixProcessIdentity> }).owned.set(parent.pid, parent);
   boundary.markRootExited();
 
   const closePromise = boundary.releaseIfEmpty();
-  await Promise.resolve();
-  boundary.extend(processTable(parent, child), undefined, Number.MAX_SAFE_INTEGER);
+  await markerEntered;
+  // Newer monitor scans learn `child`, then observe `parent` exit and prune `parent` while `child` survives.
+  boundary.extend(processTable(parent, child), undefined, allocateSnapshotSeqForTest());
+  boundary.extend(processTable(reparented), undefined, allocateSnapshotSeqForTest());
   releaseClose();
-  assert.equal(await closePromise, false);
+  assert.equal(await closePromise, false, "superseded close scan must not unregister a boundary with a live child");
 
   const disposal = terminatePosixProcessBoundaries(owner);
-  assert.equal(disposal.length, 1);
+  assert.equal(disposal.length, 1, "boundary remains registered for owner disposal");
   assert.deepEqual(await Promise.all(disposal), [true]);
   assert.ok(
     runtime.signals.some(([pid, signal]) => pid === child.pid && signal === "SIGTERM"),
-    "older close scan preserved markerless child learned by newer monitor scan",
+    "owner disposal terminates the surviving reparented child",
   );
 });
 
