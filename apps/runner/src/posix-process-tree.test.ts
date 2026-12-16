@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -13,7 +13,6 @@ import {
   extendOwnedProcessTree,
   listEnvironmentMarkedProcessIds,
   listLinuxProcesses,
-  listLinuxSubtreeProcesses,
   MONITOR_ACTIVE_INTERVAL_MS,
   MONITOR_MAX_IDLE_INTERVAL_MS,
   nextMonitorIntervalMs,
@@ -471,37 +470,39 @@ test("adaptive monitor interval backs off up to 5s while idle and resets to 1s o
   assert.equal(nextMonitorIntervalMs(interval, true), MONITOR_ACTIVE_INTERVAL_MS);
 });
 
-test("listLinuxProcesses and listLinuxSubtreeProcesses fail closed on unexpected stat errors (CR-1.2)", async (t) => {
+test("listLinuxProcesses fails closed on unexpected stat errors and skips verified foreign-UID hidepid=1 EACCES (CR-1.2, CR-2.6)", {
+  skip: process.platform === "win32" || process.geteuid?.() === 0 ? "requires non-root POSIX permissions" : false,
+}, async (t) => {
   const procRoot = mkdtempSync(join(tmpdir(), "wollipog-posix-stat-err-"));
-  t.after(() => rmSync(procRoot, { recursive: true, force: true }));
+  const unreadableStat = join(procRoot, "43", "stat");
+  t.after(() => {
+    try { chmodSync(unreadableStat, 0o600); } catch { /* already gone */ }
+    rmSync(procRoot, { recursive: true, force: true });
+  });
   mkdirSync(join(procRoot, "42", "stat"), { recursive: true });
-
   await assert.rejects(listLinuxProcesses(procRoot), { code: "EISDIR" });
-  await assert.rejects(listLinuxSubtreeProcesses([42], procRoot), { code: "EISDIR" });
+  rmSync(join(procRoot, "42"), { recursive: true, force: true });
+
+  const fields = ["S", "1", "0", "0", "0", "0", String(0x00400000), ...Array.from({ length: 12 }, () => "0"), "100", "4096"];
+  mkdirSync(join(procRoot, "100"));
+  writeFileSync(join(procRoot, "100", "stat"), `100 (runner) ${fields.join(" ")}\n`);
+  mkdirSync(join(procRoot, "43"));
+  writeFileSync(unreadableStat, `43 (foreign) ${fields.join(" ")}\n`);
+  chmodSync(unreadableStat, 0o000);
+
+  const myUid = process.geteuid!();
+  await assert.rejects(listLinuxProcesses(procRoot, { uid: myUid }), { code: "EACCES" },
+    "an unreadable stat file owned by the runner's own UID must fail closed");
+  await assert.rejects(listLinuxProcesses(procRoot, { uid: 0 }), { code: "EACCES" },
+    "root must fail closed on unreadable stat files");
+
+  const hidepidTable = await listLinuxProcesses(procRoot, { uid: myUid + 1 });
+  assert.equal(hidepidTable.has(100), true, "readable processes remain visible on hidepid=1 hosts");
+  assert.equal(hidepidTable.has(43), false, "foreign-UID hidepid=1 EACCES PIDs are skipped");
 });
 
-test("listLinuxSubtreeProcesses follows /proc/<pid>/task/<tid>/children without scanning unrelated PIDs", async (t) => {
-  const procRoot = mkdtempSync(join(tmpdir(), "wollipog-posix-subtree-"));
-  t.after(() => rmSync(procRoot, { recursive: true, force: true }));
-  const add = (pid: number, ppid: number, start: string, children: number[] = []) => {
-    const dir = join(procRoot, String(pid));
-    mkdirSync(join(dir, "task", String(pid)), { recursive: true });
-    const fields = ["S", String(ppid), "0", "0", "0", "0", String(0x00400000), ...Array.from({ length: 12 }, () => "0"), start, "4096"];
-    writeFileSync(join(dir, "stat"), `${pid} (proc-${pid}) ${fields.join(" ")}\n`);
-    writeFileSync(join(dir, "task", String(pid), "children"), children.join(" "));
-  };
-  add(100, 1, "100", [101]);
-  add(101, 100, "101", [102]);
-  add(102, 101, "102");
-  // Unrelated process with unreadable stat must never be touched by subtree traversal.
-  mkdirSync(join(procRoot, "999", "stat"), { recursive: true });
-
-  const table = await listLinuxSubtreeProcesses([100], procRoot);
-  assert.deepEqual([...table.keys()].sort((a, b) => a - b), [100, 101, 102]);
-});
-
-test("Linux subtree monitoring captures a clean-environment detached helper spawned after idle ticks (CR-1.1)", {
-  skip: process.platform !== "linux" ? "requires Linux /proc/<pid>/task/*/children" : false,
+test("uncontained monitoring keeps 1s cadence after idle ticks and captures clean-environment detached helpers (CR-1.1, CR-2.1)", {
+  skip: process.platform === "win32" ? "requires POSIX process boundary" : false,
   timeout: 15_000,
 }, async (t) => {
   const root = spawn(
@@ -520,7 +521,7 @@ test("Linux subtree monitoring captures a clean-environment detached helper spaw
     { detached: true },
   );
   const owner = {};
-  const boundary = new PosixProcessBoundary(root.pid!, owner, "idle-subtree-fixture");
+  const boundary = new PosixProcessBoundary(root.pid!, owner, "idle-monitor-fixture");
   root.once("exit", () => boundary.markRootExited());
   const closed = once(root, "close");
   let leafPid = 0;
@@ -530,7 +531,7 @@ test("Linux subtree monitoring captures a clean-environment detached helper spaw
     try { root.kill("SIGKILL"); } catch { /* already gone */ }
   });
 
-  // Wait through multiple idle monitor ticks and confirm Linux subtree polling keeps the 1s cadence.
+  // Wait through multiple idle monitor ticks and confirm active uncontained polling keeps 1s cadence.
   await delay(2_500);
   assert.equal(posixMonitorStateForTest().intervalMs, MONITOR_ACTIVE_INTERVAL_MS);
 
@@ -541,7 +542,7 @@ test("Linux subtree monitoring captures a clean-environment detached helper spaw
   await closed;
 
   assert.doesNotThrow(() => process.kill(leafPid, 0), "detached helper is still alive after parent exit");
-  assert.equal(await boundary.releaseIfEmpty(), false, "boundary retains detached helper discovered via subtree monitor");
+  assert.equal(await boundary.releaseIfEmpty(), false, "boundary retains detached helper discovered via monitor");
   assert.deepEqual(await Promise.all(terminatePosixProcessBoundaries(owner)), [true], "owner disposal terminates the helper");
 });
 
@@ -589,7 +590,7 @@ test("failed termination of a closed cgroup keeps release polling active until t
   assert.equal(released, true, "monitor automatically releases the cgroup once it empties");
 });
 
-test("an unchanged populated cgroup does not reset shared backoff on every poll (CR-1.4)", {
+test("an unchanged populated cgroup does not reset backoff on every poll (CR-1.4)", {
   timeout: 15_000,
 }, async (t) => {
   let checks = 0;
@@ -610,11 +611,10 @@ test("an unchanged populated cgroup does not reset shared backoff on every poll 
     },
   );
   (cgroup as unknown as { admit: (value: boolean) => void }).admit(true);
-  const uncontained = new PosixProcessBoundary(0, {}, "review-uncontained-cr14");
   const contained = new PosixProcessBoundary(0, {}, "review-contained-cr14", undefined, undefined, cgroup);
   t.after(async () => {
     populated = false;
-    await Promise.all([uncontained.terminate(), contained.terminate()]);
+    await contained.terminate();
   });
 
   assert.equal(await contained.releaseIfEmpty(), false);

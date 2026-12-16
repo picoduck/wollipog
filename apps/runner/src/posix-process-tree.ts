@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
-import { readdir, readFile, stat } from "node:fs/promises";
+import { readFileSync } from "node:fs";
+import { lstat, readdir, readFile, stat } from "node:fs/promises";
 import type { LinuxCgroupBoundary, LinuxCgroupIdentity, ProviderProcessProofStandard } from "./linux-cgroup.js";
 
 /** A PID plus its kernel-reported start stamp. The stamp prevents a late cleanup pass from
@@ -31,6 +31,11 @@ function isProcessGoneError(error: unknown): boolean {
   return code === "ENOENT" || code === "ESRCH";
 }
 
+function isPermissionError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException).code;
+  return code === "EACCES" || code === "EPERM";
+}
+
 export function parsePosixProcessTable(stdout: string): PosixProcessTable {
   const table: PosixProcessTable = new Map();
   for (const line of stdout.split(/\r?\n/u)) {
@@ -58,17 +63,37 @@ export function parseLinuxProcStat(pid: number, raw: string): PosixProcessIdenti
   return { pid, ppid, state, startedAt, ...(kernelThread ? { kernelThread: true } : {}) };
 }
 
-export async function readLinuxProcessIdentity(pid: number, procRoot = "/proc"): Promise<PosixProcessIdentity | undefined> {
+export async function readLinuxProcessIdentity(
+  pid: number,
+  procRoot = "/proc",
+  options: { uid?: number } = {},
+): Promise<PosixProcessIdentity | undefined> {
   if (!Number.isSafeInteger(pid) || pid <= 1) return undefined;
   try {
     return parseLinuxProcStat(pid, await readFile(`${procRoot}/${pid}/stat`, "utf8"));
   } catch (error) {
     if (isProcessGoneError(error)) return undefined;
+    // On hidepid=1 hosts, foreign PID directories remain visible in /proc while their stat files
+    // return EACCES/EPERM. Skip only verified foreign-UID processes; keep own-UID permission errors
+    // and resource errors (EMFILE/EIO/EISDIR) fail-closed.
+    const myUid = options.uid ?? process.geteuid?.() ?? process.getuid?.();
+    if (isPermissionError(error) && myUid !== undefined && myUid !== 0) {
+      try {
+        const info = await lstat(`${procRoot}/${pid}`);
+        if (info.uid !== myUid) return undefined;
+      } catch (statError) {
+        if (isProcessGoneError(statError)) return undefined;
+        throw error;
+      }
+    }
     throw error;
   }
 }
 
-export async function listLinuxProcesses(procRoot = "/proc"): Promise<PosixProcessTable> {
+export async function listLinuxProcesses(
+  procRoot = "/proc",
+  options: { uid?: number } = {},
+): Promise<PosixProcessTable> {
   const names = await readdir(procRoot);
   const pids: number[] = [];
   for (const name of names) {
@@ -78,77 +103,13 @@ export async function listLinuxProcesses(procRoot = "/proc"): Promise<PosixProce
   }
   const table: PosixProcessTable = new Map();
   // Bound concurrency so /proc inspection cannot exhaust the runner's file descriptors.
-  // Only ENOENT/ESRCH proves a listed process exited; propagate EMFILE/EIO/EISDIR so callers fail closed.
+  // Only ENOENT/ESRCH (or verified foreign-UID hidepid=1 EACCES/EPERM) excuses a PID;
+  // propagate EMFILE/EIO/EISDIR/own-UID errors so callers fail closed.
   for (let offset = 0; offset < pids.length; offset += PROC_STAT_CONCURRENCY) {
     await Promise.all(pids.slice(offset, offset + PROC_STAT_CONCURRENCY).map(async (pid) => {
-      const identity = await readLinuxProcessIdentity(pid, procRoot);
+      const identity = await readLinuxProcessIdentity(pid, procRoot, options);
       if (identity) table.set(pid, identity);
     }));
-  }
-  return table;
-}
-
-let cachedProcChildrenSupported: boolean | undefined;
-function linuxProcChildrenSupported(): boolean {
-  if (process.platform !== "linux") return false;
-  if (cachedProcChildrenSupported === undefined) {
-    cachedProcChildrenSupported = existsSync(`/proc/self/task/${process.pid}/children`);
-  }
-  return cachedProcChildrenSupported;
-}
-
-/** Read only the Linux process subtrees rooted at `seedPids` using `/proc/<pid>/task/<tid>/children`.
- * Runs in O(|subtree|) instead of scanning the entire host `/proc` table during steady-state monitoring. */
-export async function listLinuxSubtreeProcesses(
-  seedPids: Iterable<number>,
-  procRoot = "/proc",
-): Promise<PosixProcessTable> {
-  const table: PosixProcessTable = new Map();
-  const visited = new Set<number>();
-  let frontier: number[] = [];
-  for (const pid of seedPids) {
-    if (Number.isSafeInteger(pid) && pid > 1 && !visited.has(pid)) {
-      visited.add(pid);
-      frontier.push(pid);
-    }
-  }
-  while (frontier.length > 0) {
-    const nextFrontier: number[] = [];
-    for (let offset = 0; offset < frontier.length; offset += PROC_STAT_CONCURRENCY) {
-      const batch = frontier.slice(offset, offset + PROC_STAT_CONCURRENCY);
-      await Promise.all(batch.map(async (pid) => {
-        const identity = await readLinuxProcessIdentity(pid, procRoot);
-        if (!identity) return;
-        table.set(pid, identity);
-        let tids: string[];
-        try {
-          tids = await readdir(`${procRoot}/${pid}/task`);
-        } catch (error) {
-          if (isProcessGoneError(error)) return;
-          throw error;
-        }
-        for (let tOffset = 0; tOffset < tids.length; tOffset += PROC_ENVIRON_CONCURRENCY) {
-          const tidBatch = tids.slice(tOffset, tOffset + PROC_ENVIRON_CONCURRENCY);
-          await Promise.all(tidBatch.map(async (tid) => {
-            if (!/^[1-9][0-9]*$/u.test(tid)) return;
-            try {
-              const raw = (await readFile(`${procRoot}/${pid}/task/${tid}/children`, "utf8")).trim();
-              if (!raw) return;
-              for (const token of raw.split(/\s+/u)) {
-                const childPid = Number(token);
-                if (Number.isSafeInteger(childPid) && childPid > 1 && !visited.has(childPid)) {
-                  visited.add(childPid);
-                  nextFrontier.push(childPid);
-                }
-              }
-            } catch (error) {
-              if (!isProcessGoneError(error)) throw error;
-            }
-          }));
-        }
-      }));
-    }
-    frontier = nextFrontier;
   }
   return table;
 }
@@ -452,30 +413,12 @@ function monitorRequirements(): { uncontained: boolean; closedContained: boolean
   return { uncontained, closedContained };
 }
 
-function collectMonitorSeedPids(liveUncontained: readonly PosixProcessBoundary[]): Set<number> {
-  const seeds = new Set<number>();
-  for (const boundary of liveUncontained) boundary.addMonitorSeedPids(seeds);
-  return seeds;
-}
-
-async function refreshAllWithChangeTracking(preferLinuxSubtree = false): Promise<{ table: PosixProcessTable; changed: boolean; usedLinuxSubtree: boolean }> {
+async function refreshAllWithChangeTracking(): Promise<{ table: PosixProcessTable; changed: boolean }> {
   const liveUncontained: PosixProcessBoundary[] = [];
   for (const boundary of boundaries) {
     if (!boundary.containmentIdentity && !boundary.isTestControlled()) liveUncontained.push(boundary);
   }
-  let table: PosixProcessTable;
-  let usedLinuxSubtree = false;
-  if (liveUncontained.length === 0) {
-    table = new Map<number, PosixProcessIdentity>();
-  } else if (preferLinuxSubtree && linuxProcChildrenSupported()) {
-    const seeds = collectMonitorSeedPids(liveUncontained);
-    // When every live uncontained boundary has concrete seed PIDs (owned PIDs or an unreaped root),
-    // traverse only their subtrees via /proc/<pid>/task/<tid>/children in O(|subtree|).
-    table = seeds.size > 0 ? await listLinuxSubtreeProcesses(seeds) : new Map<number, PosixProcessIdentity>();
-    usedLinuxSubtree = seeds.size > 0;
-  } else {
-    table = await refreshTable();
-  }
+  const table = liveUncontained.length > 0 ? await refreshTable() : new Map<number, PosixProcessIdentity>();
   let changed = false;
   if (liveUncontained.length > 0 && table.size > 0) {
     const childrenByPpid = buildProcessChildrenIndex(table);
@@ -488,11 +431,11 @@ async function refreshAllWithChangeTracking(preferLinuxSubtree = false): Promise
     if (!boundary.isTestControlled()) boundary.releaseFromMonitor(table);
   }
   if (boundaries.size !== beforeSize) changed = true;
-  return { table, changed, usedLinuxSubtree };
+  return { table, changed };
 }
 
 async function refreshAll(): Promise<PosixProcessTable> {
-  return (await refreshAllWithChangeTracking(false)).table;
+  return (await refreshAllWithChangeTracking()).table;
 }
 
 async function runMonitorTick(): Promise<void> {
@@ -504,18 +447,16 @@ async function runMonitorTick(): Promise<void> {
       return;
     }
     let changed = false;
-    let usedLinuxSubtree = false;
     try {
-      const outcome = await refreshAllWithChangeTracking(true);
-      changed = outcome.changed;
-      usedLinuxSubtree = outcome.usedLinuxSubtree;
+      changed = (await refreshAllWithChangeTracking()).changed;
     } catch {
       /* keep monitoring on transient enumeration failures */
     }
-    // On Linux with CONFIG_PROC_CHILDREN, subtree monitoring is O(|owned|) with zero ps spawns and
-    // zero full /proc scans, so keep the 1s cadence to preserve parent-link capture of detached
-    // clean-environment helpers. Back off on non-Linux ps polling and idle closed-cgroup polling.
-    monitorIntervalMs = usedLinuxSubtree
+    // Keep the 1s cadence whenever any uncontained boundary is active so parent-link tracking
+    // retains its capture window for detached clean-environment helpers (Linux reads /proc directly
+    // with zero ps spawns). Back off when only closed populated cgroups await release.
+    const nextNeed = monitorRequirements();
+    monitorIntervalMs = nextNeed.uncontained
       ? MONITOR_ACTIVE_INTERVAL_MS
       : nextMonitorIntervalMs(monitorIntervalMs, changed);
   } finally {
@@ -534,7 +475,7 @@ function syncMonitor(resetBackoff = false): void {
     monitorIntervalMs = MONITOR_ACTIVE_INTERVAL_MS;
     return;
   }
-  if (resetBackoff) {
+  if (resetBackoff || need.uncontained) {
     const shouldReschedule = refreshTimer !== undefined && monitorIntervalMs > MONITOR_ACTIVE_INTERVAL_MS;
     monitorIntervalMs = MONITOR_ACTIVE_INTERVAL_MS;
     if (shouldReschedule) {
@@ -543,8 +484,8 @@ function syncMonitor(resetBackoff = false): void {
     }
   }
   if (refreshTimer || monitorTickInFlight) return;
-  // One shared timer covers active uncontained boundaries (O(|subtree|) at 1s on Linux, adaptive
-  // 1s -> 5s backoff on non-Linux ps hosts) and closed cgroups awaiting retained work to finish.
+  // One shared timer covers active uncontained boundaries (1s cadence; direct /proc on Linux with
+  // zero ps spawns) and closed cgroups awaiting retained background work (1s -> 5s backoff).
   refreshTimer = setTimeout(() => {
     refreshTimer = undefined;
     void runMonitorTick();
@@ -607,11 +548,6 @@ export class PosixProcessBoundary {
 
   needsContainmentReleaseMonitor(): boolean {
     return Boolean(this.containment && this.rootClosed && !this.released && !this.terminating);
-  }
-
-  addMonitorSeedPids(seeds: Set<number>): void {
-    for (const pid of this.owned.keys()) if (pid > 1) seeds.add(pid);
-    if (this.rootPid > 1 && !this.rootExited) seeds.add(this.rootPid);
   }
 
   private async seedRootProcess(): Promise<void> {
