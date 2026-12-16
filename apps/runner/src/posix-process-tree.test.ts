@@ -599,15 +599,19 @@ test("listLinuxProcesses revalidates parents after scanning to prevent mixed-gen
   assert.equal(extendOwnedProcessTree(ownedOld, recycledOwnedTable), 0, "foreign child of recycled parent is never adopted");
   assert.equal(ownedOld.has(300), false);
 
-  // CR-4.3 & CR-6.4: foreign parent PID 200 recycled into a new descendant of owned root 100 must
-  // adopt 200 and its own post-replacement helper 301 without attaching old foreign child 300.
+  // CR-4.3, CR-6.4 & CR-7.4: foreign parent PID 200 recycled into a new descendant of owned root
+  // 100 must adopt 200, its post-replacement helper 301, and a verified same-tick helper 302
+  // without attaching old foreign child 300 (or an unverified reparented same-tick child 303).
   let foreignReads = 0;
+  let reparentedTiedReads = 0;
   const recycledForeignTable = await listLinuxProcesses("/proc", {
-    readdir: async () => ["100", "200", "300", "301"],
+    readdir: async () => ["100", "200", "300", "301", "302", "303"],
     readStat: async (pid) => {
       if (pid === 100) return mkStat(100, 1, "900");
       if (pid === 300) return mkStat(300, 200, "1001");
       if (pid === 301) return mkStat(301, 200, "2005");
+      if (pid === 302) return mkStat(302, 200, "2000");
+      if (pid === 303) return mkStat(303, ++reparentedTiedReads === 1 ? 200 : 1, "2000");
       if (pid === 200) return mkStat(200, ++foreignReads === 1 ? 1 : 100, foreignReads === 1 ? "1000" : "2000");
       throw Object.assign(new Error("gone"), { code: "ENOENT" });
     },
@@ -619,13 +623,39 @@ test("listLinuxProcesses revalidates parents after scanning to prevent mixed-gen
   assert.equal(ownedRoot.has(200), true, "new provider descendant on recycled PID 200 is adopted");
   assert.equal(ownedRoot.has(300), false, "old foreign child 300 is never transferred to recycled PID 200");
   assert.equal(ownedRoot.has(301), true, "post-replacement helper 301 of recycled PID 200 is adopted");
-  // Even after PID 200 exits, helper 301 stays tracked.
+  assert.equal(ownedRoot.has(302), true, "verified same-tick helper 302 of recycled PID 200 is adopted");
+  assert.equal(ownedRoot.has(303), false, "reparented same-tick child 303 from old generation is excluded");
+  // Even after PID 200 exits, helpers 301 and 302 stay tracked.
   const afterParentExit = processTable(
     { pid: 100, ppid: 1, state: "S", startedAt: "900" },
     { pid: 301, ppid: 1, state: "S", startedAt: "2005" },
+    { pid: 302, ppid: 1, state: "S", startedAt: "2000" },
   );
   extendOwnedProcessTree(ownedRoot, afterParentExit);
   assert.equal(ownedRoot.get(301)?.startedAt, "2005");
+  assert.equal(ownedRoot.get(302)?.startedAt, "2000");
+
+  // CR-7.3: intermediate parent becoming EACCES during pass-2 revalidation preserves its pass-1
+  // ancestry link to its markerless helper while marking the parent inaccessible/departed.
+  let inaccessibleParentReads = 0;
+  const inaccessibleParentTable = await listLinuxProcesses("/proc", {
+    readdir: async () => ["100", "200", "300"],
+    readStat: async (pid) => {
+      if (pid === 100) return mkStat(100, 1, "900");
+      if (pid === 300) return mkStat(300, 200, "1100");
+      if (++inaccessibleParentReads === 1) return mkStat(200, 100, "1000");
+      throw Object.assign(new Error("inaccessible"), { code: "EACCES" });
+    },
+  });
+  const reparentedHelper = { pid: 300, ppid: 1, state: "S", startedAt: "1100" };
+  const inaccessibleLinkBoundary = new PosixProcessBoundary(100, {}, "fixture-cr73", {
+    listProcesses: async () => processTable(reparentedHelper),
+    listMarkers: async () => new Map(),
+  });
+  (inaccessibleLinkBoundary as unknown as { owned: Map<number, PosixProcessIdentity> }).owned.set(100, inaccessibleParentTable.get(100)!);
+  inaccessibleLinkBoundary.extend(inaccessibleParentTable, undefined, allocateSnapshotSeqForTest());
+  inaccessibleLinkBoundary.markRootExited();
+  assert.equal(await inaccessibleLinkBoundary.releaseIfEmpty(), false, "helper beneath pass-2 EACCES parent is retained");
 
   // CR-4.4 & CR-5.2: tracked parent exiting cleanly (ENOENT) before recheck retains its pass-1
   // link to its detached helper without authorizing signals to the departed parent's PID or PGID.
@@ -812,6 +842,60 @@ test("a superseded termination marker scan cannot re-add or signal a departed PI
     runtime.signals.every(([pid]) => Math.abs(pid) !== staleParent.pid),
     "superseded termination scan never signals a departed/reused parent PID",
   );
+});
+
+test("superseded grace scans never SIGKILL a recycled root group and repeated monitor overlap still terminates tracked helpers (CR-7.1, CR-7.2)", async () => {
+  // CR-7.1: zombie root reaped and PID recycled during grace-period marker scan must never receive SIGKILL.
+  const rootRow = { pid: 100, ppid: 1, startedAt: "1000", state: "S" };
+  const zombieRow = { ...rootRow, state: "Z" };
+  const replacementRow = { ...rootRow, startedAt: "2000" };
+  const rows = [rootRow, rootRow, zombieRow, zombieRow];
+  const signals1: Array<[number, NodeJS.Signals]> = [];
+  let now1 = 0;
+  let markers1 = 0;
+  const boundary1 = new PosixProcessBoundary(100, {}, "fixture-cr71", {
+    listProcesses: async () => processTable(rows.shift() ?? replacementRow),
+    listMarkers: async () => {
+      if (++markers1 === 2) {
+        boundary1.markRootExited();
+        boundary1.extend(processTable(replacementRow), undefined, allocateSnapshotSeqForTest());
+        now1 += 2_000;
+      }
+      return new Map();
+    },
+    signal: (pid, sig) => { signals1.push([pid, sig]); },
+    now: () => now1,
+    sleep: async (ms) => { now1 += ms; },
+  });
+  await boundary1.terminate();
+  assert.ok(
+    !signals1.some(([pid, sig]) => pid === -100 && sig === "SIGKILL"),
+    `recycled root group must never receive SIGKILL: ${JSON.stringify(signals1)}`,
+  );
+
+  // CR-7.2: overlapping identical monitor ticks on every marker scan still terminate tracked helpers.
+  const helper = { pid: 102, ppid: 1, startedAt: "1020", state: "S" };
+  let alive = true;
+  let now2 = 0;
+  const signals2: Array<[number, NodeJS.Signals]> = [];
+  const boundary2 = new PosixProcessBoundary(100, {}, "fixture-cr72", {
+    listProcesses: async () => (alive ? processTable(helper) : processTable()),
+    listMarkers: async (snapshot) => {
+      boundary2.extend(snapshot, undefined, allocateSnapshotSeqForTest());
+      return new Map();
+    },
+    signal: (pid, sig) => {
+      signals2.push([pid, sig]);
+      if (pid === 102 && (sig === "SIGTERM" || sig === "SIGKILL")) alive = false;
+    },
+    now: () => now2,
+    sleep: async (ms) => { now2 += ms; },
+  });
+  (boundary2 as unknown as { owned: Map<number, PosixProcessIdentity> }).owned.set(102, helper);
+  boundary2.markRootExited();
+  const complete = await boundary2.terminate();
+  assert.ok(signals2.some(([pid]) => pid === 102), "known helper must be signalled despite monitor overlap");
+  assert.equal(complete, true, "termination completes cleanly once helper exits");
 });
 
 test("computeMonitorDelayMs preserves start-to-start cadence under slow enumerations (CR-3.5)", () => {

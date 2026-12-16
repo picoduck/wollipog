@@ -84,11 +84,24 @@ interface ReplacedParentRecord {
  * `[original.startedAt, replacementStartedAt)`. */
 const tableReplacedParents = new WeakMap<PosixProcessTable, Map<number, ReplacedParentRecord>>();
 
+/** Side-table of child PIDs whose start tick tied a mid-scan replaced parent's start tick and
+ * whose PPID was re-verified after the replacement was observed. */
+const tableVerifiedReplacementChildren = new WeakMap<PosixProcessTable, Set<number>>();
+
 function recordTableInaccessiblePid(table: PosixProcessTable, pid: number): void {
   let set = tableInaccessiblePids.get(table);
   if (!set) {
     set = new Set<number>();
     tableInaccessiblePids.set(table, set);
+  }
+  set.add(pid);
+}
+
+function recordTableVerifiedReplacementChild(table: PosixProcessTable, pid: number): void {
+  let set = tableVerifiedReplacementChildren.get(table);
+  if (!set) {
+    set = new Set<number>();
+    tableVerifiedReplacementChildren.set(table, set);
   }
   set.add(pid);
 }
@@ -194,8 +207,11 @@ export async function listLinuxProcesses(
         if (!original) return;
         const rechecked = await readLinuxProcessStatInternal(ppid, procRoot, io);
         if (rechecked.kind === "inaccessible") {
-          table.delete(ppid);
+          // Keep the pass-1 row for ancestry only so a helper beneath a parent that just became
+          // non-dumpable is still discovered, while marking the parent both inaccessible (fail
+          // closed) and departed (never signal from pass-1 identity).
           recordTableInaccessiblePid(table, ppid);
+          recordTableDepartedParentPid(table, ppid);
         } else if (rechecked.kind === "gone") {
           // Keep the pass-1 row for ancestry only so a detached helper whose parent exited between
           // pass 1 and pass 2 still links through it, while live/signal checks treat it as gone.
@@ -205,6 +221,30 @@ export async function listLinuxProcesses(
           // remains visible) and record the original identity for bounded pre-replacement ancestry.
           table.set(ppid, rechecked.identity);
           recordTableReplacedParent(table, ppid, original, rechecked.identity.startedAt);
+        }
+      }));
+    }
+  }
+  // If any parent PID was recycled mid-scan and a pass-1 child tied the replacement's start tick,
+  // re-read that child once after observing the replacement: if its PPID still names the recycled
+  // PID with the same start tick, it belongs to the replacement (earlier generations' children are
+  // reparented before a PID can be reused).
+  const replacedParents = tableReplacedParents.get(table);
+  if (replacedParents?.size) {
+    const tiedChildren: PosixProcessIdentity[] = [];
+    for (const proc of table.values()) {
+      const replaced = replacedParents.get(proc.ppid);
+      if (replaced && proc.startedAt === replaced.replacementStartedAt) {
+        tiedChildren.push(proc);
+      }
+    }
+    for (let offset = 0; offset < tiedChildren.length; offset += PROC_STAT_CONCURRENCY) {
+      await Promise.all(tiedChildren.slice(offset, offset + PROC_STAT_CONCURRENCY).map(async (child) => {
+        const rechecked = await readLinuxProcessStatInternal(child.pid, procRoot, io);
+        if (rechecked.kind === "ok" &&
+            rechecked.identity.startedAt === child.startedAt &&
+            rechecked.identity.ppid === child.ppid) {
+          recordTableVerifiedReplacementChild(table, child.pid);
         }
       }));
     }
@@ -419,16 +459,19 @@ export function ownsPosixRootProcessGroup(
 /** Build a parent-PID adjacency index once per process table so multi-boundary extension runs in O(N). */
 export function buildProcessChildrenIndex(table: PosixProcessTable): PosixProcessChildrenIndex {
   const replacedParents = tableReplacedParents.get(table);
+  const verifiedChildren = tableVerifiedReplacementChildren.get(table);
   const index: PosixProcessChildrenIndex = new Map();
   for (const process of table.values()) {
     const replaced = replacedParents?.get(process.ppid);
     if (replaced) {
-      // Only children started strictly after a mid-scan replacement's own start tick can belong
-      // to the replacement; earlier pass-1 rows belong to prior generations and are handled only
-      // through `replaced.original` when that original identity was owned.
-      if (!LINUX_START_TICKS.test(process.startedAt) ||
-          !LINUX_START_TICKS.test(replaced.replacementStartedAt) ||
-          BigInt(process.startedAt) <= BigInt(replaced.replacementStartedAt)) {
+      // Children started strictly after a mid-scan replacement's own start tick belong to it; a
+      // same-tick child is admitted only when a post-replacement stat recheck confirmed its PPID.
+      const strictlyAfter = LINUX_START_TICKS.test(process.startedAt) &&
+        LINUX_START_TICKS.test(replaced.replacementStartedAt) &&
+        BigInt(process.startedAt) > BigInt(replaced.replacementStartedAt);
+      const verifiedSameTick = process.startedAt === replaced.replacementStartedAt &&
+        Boolean(verifiedChildren?.has(process.pid));
+      if (!strictlyAfter && !verifiedSameTick) {
         continue;
       }
     }
@@ -742,6 +785,7 @@ export interface PosixProcessBoundaryTestRuntime {
 export class PosixProcessBoundary {
   private readonly owned = new Map<number, PosixProcessIdentity>();
   private lastAppliedSnapshotSeq = 0;
+  private lastAppliedTable?: PosixProcessTable;
   private releaseCheck?: Promise<boolean>;
   private released = false;
   private rootClosed = false;
@@ -801,8 +845,9 @@ export class PosixProcessBoundary {
     return false;
   }
 
-  private async refreshFresh(): Promise<{ table: PosixProcessTable; seq: number }> {
+  private async refreshFresh(): Promise<{ table: PosixProcessTable; seq: number; supersededWithLiveWork: boolean }> {
     const seq = ++nextSnapshotSeq;
+    const ownedBeforeScan = new Map(this.owned);
     let table: PosixProcessTable;
     let markedProcessIds: PosixMarkedProcessIds | undefined;
     if (this.marker) {
@@ -817,11 +862,29 @@ export class PosixProcessBoundary {
     } else {
       table = this.testRuntime ? await this.testRuntime.listProcesses() : await listPosixProcesses();
     }
-    // If a newer snapshot was already applied while this scan was in flight, do not mutate
-    // `this.owned` with stale marked/root identities or overwrite newer helpers. Callers see
-    // `seq < this.lastAppliedSnapshotSeq` and refuse to release or signal from the stale table.
-    if (seq < this.lastAppliedSnapshotSeq) {
-      return { table, seq };
+    // If a newer snapshot was already applied while this scan was in flight, never overwrite newer
+    // identities or authorize signals from the stale table. Reconcile any still-live marked PIDs
+    // against the latest applied snapshot and return that latest snapshot for callers.
+    if (seq < this.lastAppliedSnapshotSeq && this.lastAppliedTable) {
+      const latest = this.lastAppliedTable;
+      const latestDeparted = tableDepartedParentPids.get(latest);
+      let sawMarkedOrLiveInOlderTable = liveOwned(ownedBeforeScan, table).length > 0;
+      if (markedProcessIds && this.marker) {
+        const markedPids = markedProcessIds.get(this.marker);
+        if (markedPids?.size) sawMarkedOrLiveInOlderTable = true;
+        for (const pid of markedPids ?? []) {
+          const process = table.get(pid);
+          if (process && !this.owned.has(pid) && !latestDeparted?.has(pid) && sameProcess(process, latest.get(pid))) {
+            this.owned.set(pid, process);
+          }
+        }
+      }
+      const latestRoot = latest.get(this.rootPid);
+      if (latestRoot && !this.rootExited && !this.owned.has(this.rootPid) && !latestDeparted?.has(this.rootPid)) {
+        this.owned.set(this.rootPid, latestRoot);
+      }
+      extendOwnedProcessTree(this.owned, latest);
+      return { table: latest, seq: this.lastAppliedSnapshotSeq, supersededWithLiveWork: sawMarkedOrLiveInOlderTable };
     }
     if (markedProcessIds && this.marker) {
       for (const pid of markedProcessIds.get(this.marker) ?? []) {
@@ -835,23 +898,22 @@ export class PosixProcessBoundary {
     const root = table.get(this.rootPid);
     if (root && !this.rootExited && !this.owned.has(this.rootPid)) this.owned.set(this.rootPid, root);
     this.extend(table, undefined, seq);
-    return { table, seq };
+    return { table, seq, supersededWithLiveWork: false };
   }
 
   private async refreshTracked(): Promise<PosixProcessTable> {
     if (!this.testRuntime) {
       const result = await refreshAllWithChangeTracking();
-      if (result.seq < this.lastAppliedSnapshotSeq) {
-        // A shared monitor read was already in flight before our latest snapshot; take a fresh read.
-        const seq = ++nextSnapshotSeq;
-        const table = await listPosixProcesses();
-        this.extend(table, undefined, seq);
-        return table;
+      if (result.seq < this.lastAppliedSnapshotSeq && this.lastAppliedTable) {
+        return this.lastAppliedTable;
       }
       return result.table;
     }
     const seq = ++nextSnapshotSeq;
     const table = await this.testRuntime.listProcesses();
+    if (seq < this.lastAppliedSnapshotSeq && this.lastAppliedTable) {
+      return this.lastAppliedTable;
+    }
     this.extend(table, undefined, seq);
     return table;
   }
@@ -884,8 +946,11 @@ export class PosixProcessBoundary {
     const allowPrune = snapshotSeq !== undefined
       ? snapshotSeq >= this.lastAppliedSnapshotSeq
       : this.lastAppliedSnapshotSeq === 0;
-    if (snapshotSeq !== undefined) {
-      this.lastAppliedSnapshotSeq = Math.max(this.lastAppliedSnapshotSeq, snapshotSeq);
+    if (snapshotSeq !== undefined && snapshotSeq >= this.lastAppliedSnapshotSeq) {
+      this.lastAppliedSnapshotSeq = snapshotSeq;
+      this.lastAppliedTable = table;
+    } else if (snapshotSeq === undefined && this.lastAppliedSnapshotSeq === 0) {
+      this.lastAppliedTable = table;
     }
     if (allowPrune) {
       const inaccessible = tableInaccessiblePids.get(table);
@@ -932,9 +997,10 @@ export class PosixProcessBoundary {
         return true;
       }
       // A shared monitor read may have started before the close event. Ownership release always
-      // gets a fresh post-close process table, and a superseded snapshot must never release.
-      const { table, seq } = await this.refreshFresh();
-      if (seq < this.lastAppliedSnapshotSeq || liveOwned(this.owned, table).length > 0 || this.hasInaccessibleTrackedPid(table)) {
+      // gets a fresh post-close process table, and a superseded scan with live/marked work must
+      // never certify emptiness without another marker pass.
+      const { table, supersededWithLiveWork } = await this.refreshFresh();
+      if (supersededWithLiveWork || liveOwned(this.owned, table).length > 0 || this.hasInaccessibleTrackedPid(table)) {
         if (!this.testRuntime) syncMonitor(resetBackoff);
         return false;
       }
@@ -1052,16 +1118,9 @@ export class PosixProcessBoundary {
     // descendants are frozen at the same point, and through the same identity checks, as before.
     this.signalUnreapedRoot("SIGSTOP");
     try {
-      // Do not make an ownership-critical stop decision from a possibly stale shared monitor read,
-      // and never signal from a snapshot superseded while marker enumeration was in flight.
-      let fresh = await this.refreshFresh();
-      for (let retry = 0; fresh.seq < this.lastAppliedSnapshotSeq && retry < 8; retry++) {
-        fresh = await this.refreshFresh();
-      }
-      if (fresh.seq < this.lastAppliedSnapshotSeq) {
-        throw new Error("process snapshot superseded during termination");
-      }
-      table = fresh.table;
+      // Do not make an ownership-critical stop decision from a possibly stale shared monitor read;
+      // refreshFresh() reconciles any concurrent newer monitor snapshot onto the latest table.
+      table = (await this.refreshFresh()).table;
       // A negative PID may have been recycled as an unrelated process group after the provider
       // exited. Signal the group only while its leader still matches the captured start stamp.
       this.signalRootGroup(table, "SIGSTOP");
@@ -1084,10 +1143,11 @@ export class PosixProcessBoundary {
     } catch (error) {
       console.error(`[runner] could not enumerate provider descendants for pid ${this.rootPid}: ${(error as Error).message}`);
       // Anything successfully stopped cannot fork while we unwind. Resume the identities from the
-      // last successful table instead of abandoning escaped descendants in state T forever.
-      if (table) {
-        for (const process of frozen.values()) this.signal(process, table, "SIGCONT");
-        this.signalRootGroup(table, "SIGCONT");
+      // latest applied table instead of abandoning escaped descendants in state T forever.
+      const resumeTable = this.lastAppliedTable ?? table;
+      if (resumeTable) {
+        for (const process of frozen.values()) this.signal(process, resumeTable, "SIGCONT");
+        this.signalRootGroup(resumeTable, "SIGCONT");
       }
       await this.fallbackRootGroupAfterEnumerationFailure();
       return false;
@@ -1126,7 +1186,7 @@ export class PosixProcessBoundary {
       if (!liveOwned(this.owned, table).length && !this.hasInaccessibleTrackedPid(table)) {
         // A TERM handler can fork an immediately reparented setsid helper after SIGCONT. Parent
         // links cannot recover it once the handler exits, so success requires one exact-marker scan.
-        let fresh: { table: PosixProcessTable; seq: number };
+        let fresh: { table: PosixProcessTable; seq: number; supersededWithLiveWork: boolean };
         try {
           fresh = await this.refreshFresh();
           table = fresh.table;
@@ -1134,18 +1194,15 @@ export class PosixProcessBoundary {
           console.error(`[runner] could not verify marked provider descendants for pid ${this.rootPid}: ${(error as Error).message}`);
           return false;
         }
-        if (fresh.seq < this.lastAppliedSnapshotSeq) {
-          gracefulPollMs = 40;
-          continue;
-        }
         const rediscovered = liveOwned(this.owned, table);
-        if (!rediscovered.length && !this.hasInaccessibleTrackedPid(table)) return true;
+        if (!fresh.supersededWithLiveWork && !rediscovered.length && !this.hasInaccessibleTrackedPid(table)) return true;
         for (const process of rediscovered) this.signal(process, table, "SIGTERM");
         signalInaccessibleRoot(table, "SIGTERM");
         gracefulPollMs = 40;
       }
     }
 
+    table = this.lastAppliedTable ?? table;
     for (const process of liveOwned(this.owned, table)) this.signal(process, table, "SIGKILL");
     this.signalRootGroup(table, "SIGKILL");
     signalInaccessibleRoot(table, "SIGKILL");
@@ -1167,7 +1224,7 @@ export class PosixProcessBoundary {
       this.signalRootGroup(table, "SIGKILL");
       signalInaccessibleRoot(table, "SIGKILL");
       if (!live.length && !this.hasInaccessibleTrackedPid(table)) {
-        let fresh: { table: PosixProcessTable; seq: number };
+        let fresh: { table: PosixProcessTable; seq: number; supersededWithLiveWork: boolean };
         try {
           fresh = await this.refreshFresh();
           table = fresh.table;
@@ -1175,12 +1232,8 @@ export class PosixProcessBoundary {
           console.error(`[runner] could not verify forced marked-provider cleanup for pid ${this.rootPid}: ${(error as Error).message}`);
           return false;
         }
-        if (fresh.seq < this.lastAppliedSnapshotSeq) {
-          killPollMs = 40;
-          continue;
-        }
         const rediscovered = liveOwned(this.owned, table);
-        if (!rediscovered.length && !this.hasInaccessibleTrackedPid(table)) return true;
+        if (!fresh.supersededWithLiveWork && !rediscovered.length && !this.hasInaccessibleTrackedPid(table)) return true;
         for (const process of rediscovered) this.signal(process, table, "SIGKILL");
         signalInaccessibleRoot(table, "SIGKILL");
         killPollMs = 40;
