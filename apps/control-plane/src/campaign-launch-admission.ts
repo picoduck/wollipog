@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import {
-  CAMPAIGN_LAUNCH_INSPECTION_ERRORS, campaignAuthorityPreflight, campaignBoundaryFieldError, campaignRepositoryLocation, canonicalCampaignIssues, runnerCapabilityRequirementError, runnerSupportsProtocol, validCampaignControl,
+  WORKFLOW_DECISION_CATEGORIES, campaignWorkflowOwner, CAMPAIGN_LAUNCH_INSPECTION_ERRORS, campaignAuthorityPreflight, campaignBoundaryFieldError, campaignRepositoryLocation, canonicalCampaignIssues, runnerCapabilityRequirementError, runnerSupportsProtocol, validCampaignControl,
   CAMPAIGN_ISSUE_SCOPE_MAX, MAX_LIVE_CHILD_LIMIT, campaignBudgetAuthorityError, campaignIssueLimitsError,
   FULL_CONTROL_EVIDENCE_EXCEPTIONS, FULL_CONTROL_HUMAN_REQUIRED_LABELS, FULL_CONTROL_STANDING_HUMAN_REQUIRED_REASON,
   FULL_CONTROL_DECLINED_NOTE, fullControlStandingHumanRequired,
@@ -56,6 +56,31 @@ function schemaControl(p: CampaignLaunchProposal) {
     delegatablePolicyIds: p.delegatablePolicyIds, issueAuthority: p.issueAuthority, budgetAuthority: p.budgetAuthority,
     ...(p.repositories !== undefined ? { repositories: p.repositories } : {}),
   } };
+}
+
+// Check the provider contract before repository inspection. This value stays local to validation.
+function validationControl(operations: CampaignAuthorityOperation[]) {
+  return schemaControl({
+    repository: "schema/validation", issueNumbers: [], objective: "schema validation", operations, delegatablePolicyIds: [],
+    issueAuthority: { epics: [], relatedFollowUps: false, maxIssues: 1, closureReasons: ["completed"] },
+    budgetAuthority: { version: 1, costUsd: 1, toolCalls: 1, concurrency: 1, acceptedFollowUps: 0, accounting: "managed_workers_only", unpriced: "stop" },
+  });
+}
+
+/** Project only the decision owners. No principal, repository or launch grant is produced. */
+export function previewFullControlOwners(plan: PreparedCampaignLaunch, operations: CampaignAuthorityOperation[], protocol: number | null | undefined) {
+  const control = validationControl(operations);
+  const check = campaignAuthorityPreflight(control, plan.driver, protocol);
+  if (!check.supported) return { error: check.reason ?? "This machine cannot enforce Full Control." };
+  if (operations.includes("ci_rerun") && !runnerSupportsProtocol(protocol, "fullControlCiRerun")) {
+    return { error: "This machine cannot enforce delegated CI reruns." };
+  }
+  const decisions = { ...plan.policy.delegation.decisions };
+  const capped = runnerSupportsProtocol(protocol, "fullControlReviewExtensions");
+  for (const category of WORKFLOW_DECISION_CATEGORIES) {
+    decisions[category] = campaignWorkflowOwner(control, plan.policy.delegation.decisions, category, true, capped);
+  }
+  return { decisions };
 }
 
 const record = (value: unknown): value is Record<string, unknown> => Boolean(value && typeof value === "object" && !Array.isArray(value));
@@ -530,11 +555,8 @@ export function campaignLaunchPreflight(facts: CampaignLaunchFacts): {
     : authorityFieldRefusal ? { reason: authorityFieldRefusal, assistantCanRetry: invalidField === "objective" && overrides.objective === undefined }
     : null;
 
-  const authority = campaignAuthorityPreflight(proposal ? schemaControl(proposal) : schemaControl({
-    repository: "schema/validation", issueNumbers: [], objective: "schema validation", operations: defaultOperations, delegatablePolicyIds: [],
-    issueAuthority: { epics: [], relatedFollowUps: false, maxIssues: 1, closureReasons: ["completed"] },
-    budgetAuthority: { version: 1, costUsd: 1, toolCalls: 1, concurrency: 1, acceptedFollowUps: 0, accounting: "managed_workers_only", unpriced: "stop" },
-  }), plan.driver, runner.protocolVersion);
+  const authority = campaignAuthorityPreflight(proposal ? schemaControl(proposal) : validationControl(defaultOperations),
+    plan.driver, runner.protocolVersion);
   const authorityReason = invalidPolicyAsk
     ? `${policyAskRefusal}: ${facts.invalidPolicyIds.join(", ")}.` : authorityFieldRefusal;
   add("authority_contract", "Full Control Authority", authority.supported && !authorityFieldRefusal ? "verified" : "unsupported",

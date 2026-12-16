@@ -352,10 +352,18 @@ export interface AssistantAutomationTargetDisplay {
   sessionTitle?: string | null;
 }
 
+/** Only decisionOwners reflects runtime restrictions. Never save these as delegation settings. */
+export interface AutomationDecisionPreview {
+  decisionOwners: import("./index.js").ParentControlDecisionPolicy;
+  decisionReasons: Partial<Record<import("./index.js").DelegatableWorkflowDecisionCategory, string>>;
+  fullControlOperations?: import("./index.js").CampaignAuthorityOperation[];
+}
+
 /** Resolved delegated decisions and allowance for a proposed scheduled Orchestrator campaign (#4976). */
-export interface AssistantAutomationCampaignDecisionsPreview {
+export type AssistantAutomationCampaignDecisionsPreview = {
   controlMode: "custom" | "full_control";
   parentControl: "off" | "questions" | "questions_and_approvals";
+  /** Configured delegation including inherited defaults, also present on older pending cards. */
   decisions: Record<string, "human" | "orchestrator">;
   maximumConcurrentChildren?: number;
   followUps?: "recommend_only" | "execute_approved";
@@ -367,7 +375,7 @@ export interface AssistantAutomationCampaignDecisionsPreview {
     concurrency: number;
     acceptedFollowUps: number;
   };
-}
+} & (AutomationDecisionPreview | { decisionOwners?: undefined });
 
 /** Automation-proposal-only fields (#4976). Approval sends the digest of the exact owner-visible schedule. */
 export interface AssistantAutomationConfirmationPreview {

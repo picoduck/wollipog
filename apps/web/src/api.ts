@@ -4,6 +4,8 @@ import { assistantThreadRoutes } from "./assistant-threads.js";
 import type { OrchestratorCampaignBehaviorView, UpdateOrchestratorCampaignBehaviorRequest } from "@wollipog/protocol";
 import type {
   CampaignForgeRefreshResponse,
+  AutomationDecisionPreview,
+  AssistantAutomationCampaignDecisionsPreview,
   CampaignWorkItemDetailResponse,
   CampaignWorkItemsPage,
   AddBoxRequest,
@@ -590,8 +592,14 @@ export function createApiClient(transport: ApiTransport) {
 
   automations: () => req<{ automations: AutomationSchedule[] }>("/api/automations"),
 
+  automationProposalPreview: (occurrenceId: string, signal?: AbortSignal) =>
+    req<AssistantAutomationCampaignDecisionsPreview | { error: string }>(
+      `/api/automations/proposals/${encodeURIComponent(occurrenceId)}/campaign-preview`, { signal },
+    ),
+
   automation: (id: string) =>
-    req<{ automation: AutomationSchedule; executions: AutomationExecution[]; events: AutomationAuditEvent[] }>(
+    req<{ automation: AutomationSchedule; executions: AutomationExecution[]; events: AutomationAuditEvent[];
+      effectiveCampaign?: (AutomationDecisionPreview & { delegation: { decisions: AutomationDecisionPreview["decisionOwners"] } }) | { error: string } }>(
       `/api/automations/${encodeURIComponent(id)}`,
     ),
 

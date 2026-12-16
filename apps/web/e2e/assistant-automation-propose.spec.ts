@@ -34,8 +34,9 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 
     await expect(details).toContainText("Enabled");
     await expect(details).toContainText("Dead Code Sweep");
     await expect(details).toContainText("Flaky Tests Check");
-    await expect(details).toContainText("PR Merge: Human");
-    await expect(details).toContainText("Implementation Question: Orchestrator");
+    await expect(details).toContainText("PR Merge Approval: Human (configured as Orchestrator)");
+    await expect(details).toContainText("Implementation Questions: Orchestrator");
+    await expect(details).toContainText("A human handles excluded operations.");
     await expect(details).toContainText("$12");
     await expect(details).toContainText("120");
 

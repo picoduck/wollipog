@@ -9,11 +9,7 @@ import { CAMPAIGN_EVIDENCE_RETENTION_DISCLOSURE } from "@wollipog/protocol";
 import { useHasStore, useStoreSelector } from "../store.js";
 import { AccountIdentifier } from "./AccountIdentifier.js";
 import { AutomationExpectedProviderAccount, providerAccountPreviewPlacement } from "./ProviderAccountSelection.js";
-
-const formatTokenLabel = (value: string) => value.split("_").map((word) =>
-  word === "pr" || word === "ui" || word === "ci" ? word.toUpperCase()
-    : word === "and" ? "and"
-    : word.charAt(0).toUpperCase() + word.slice(1)).join(" ");
+import { AutomationDecisionFacts, formatTokenLabel } from "./AutomationDecisionFacts.js";
 
 const formatNamedId = (name: string | null | undefined, id: string | null | undefined, fallback?: string) => {
   if (name && id && name !== id) return `${name} (${id})`;
@@ -41,7 +37,7 @@ function ProviderAccountFact({ request }: { request: CreateSessionRequest }) {
 export function AutomationCreationSummary({ snapshot, targetDisplay, campaignDecisions }: {
   snapshot: AutomationCreationSnapshot;
   targetDisplay?: AssistantAutomationTargetDisplay;
-  campaignDecisions?: AssistantAutomationCampaignDecisionsPreview;
+  campaignDecisions?: AssistantAutomationCampaignDecisionsPreview | { error: string };
 }) {
   const hasStore = useHasStore();
   const { spec } = snapshot;
@@ -61,13 +57,17 @@ export function AutomationCreationSummary({ snapshot, targetDisplay, campaignDec
         <div><dt>Session Role</dt><dd>Orchestrator</dd></div>
         <div><dt>Orchestrator Control</dt><dd>{action.request.campaign.controlMode === "full_control" ? "Full Control" : "Custom"}</dd></div>
         <div><dt>Campaign Repository</dt><dd>{action.request.campaign.repository}</dd></div>
-        {campaignDecisions && <>
+        {campaignDecisions && ("error" in campaignDecisions ? <AutomationDecisionFacts preview={campaignDecisions} /> : <>
           <div><dt>Parent Control</dt><dd>{formatTokenLabel(campaignDecisions.parentControl)}</dd></div>
-          <div><dt>Decision Owners</dt><dd>{Object.entries(campaignDecisions.decisions).map(([key, owner]) => `${formatTokenLabel(key)}: ${formatTokenLabel(owner)}`).join("\n")}</dd></div>
-          {campaignDecisions.fullControlOperations && <div><dt>Delegated Operations</dt><dd>{campaignDecisions.fullControlOperations.map(formatTokenLabel).join(", ")}</dd></div>}
+          {campaignDecisions.decisionOwners ? <AutomationDecisionFacts preview={campaignDecisions} /> : <>
+            <div><dt>Configured Decision Owners</dt><dd>{Object.entries(campaignDecisions.decisions).map(([key, owner]) =>
+              <div key={key}>{formatTokenLabel(key)}: {formatTokenLabel(owner)}</div>)}</dd></div>
+            {campaignDecisions.fullControlOperations && <div><dt>Delegated Operations</dt><dd>{campaignDecisions.fullControlOperations.map(formatTokenLabel).join(", ")}</dd></div>}
+            <div><dt>Decision Preview Unavailable</dt><dd>Request a new proposal to verify effective owners.</dd></div>
+          </>}
           {!!campaignDecisions.delegatablePolicyIds?.length && <div><dt>Delegatable Policy IDs</dt><dd>{campaignDecisions.delegatablePolicyIds.join(", ")}</dd></div>}
           <div><dt>Effective Campaign Allowance</dt><dd>{`$${campaignDecisions.budget.costUsd} USD · ${campaignDecisions.budget.toolCalls} tool calls · ${campaignDecisions.budget.concurrency} concurrent children · ${campaignDecisions.budget.acceptedFollowUps} accepted follow-ups`}</dd></div>
-        </>}
+        </>)}
         <div><dt>Campaign Settings</dt><dd><div className="code-well"><pre>{JSON.stringify(action.request.orchestrator ?? {}, null, 2)}</pre></div></dd></div>
         <div><dt>Full Control Overrides</dt><dd><div className="code-well"><pre>{JSON.stringify(action.request.campaign.fullControl ?? {}, null, 2)}</pre></div></dd></div>
         <div><dt>Recurring Child Tasks</dt><dd>{action.request.campaign.tasks.length

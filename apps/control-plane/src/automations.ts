@@ -540,7 +540,8 @@ export class AutomationsService {
     };
   }
 
-  get(automationId: string): ServiceResult<{
+  get(automationId: string, reader?: HumanPrincipal): ServiceResult<{
+    effectiveCampaign?: ScheduledCampaignPreview | { error: string };
     automation: AutomationSchedule;
     executions: AutomationExecution[];
     events: AutomationAuditEvent[];
@@ -548,8 +549,10 @@ export class AutomationsService {
   }> {
     const automation = this.db.getAutomation(automationId);
     if (!automation) return fail("automation not found", 404);
+    const effectiveCampaign = reader && this.campaignPreview(automation, reader);
     return ok({
       automation,
+      ...(effectiveCampaign ? { effectiveCampaign } : {}),
       executions: this.db.listAutomationExecutions(automationId).map(execution => {
         const view = automationExecutionView(execution);
         const campaignSessionId = execution.sessionId && execution.specSnapshot?.action.kind === "create_session" &&

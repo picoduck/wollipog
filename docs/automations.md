@@ -92,6 +92,14 @@ aggregate allowance covers children in the inspected root Location. Agent-create
 require human approval of the complete configuration through the existing automation proposal flow.
 Signed triggers can fire the saved campaign but cannot replace its prompt, parameters or task scope.
 
+Open **Campaign Authority** on a saved automation to check decision owners without starting a run,
+even while the schedule is paused. The approval preview uses the primary target. The saved schedule
+uses the machine the scheduler would choose now. In Full Control the operations list overrides
+individual owners in either direction. Extra review rounds use a separate delegation and per-PR
+limit. In Custom mode, UI evidence approval falls back to a human if the Orchestrator cannot inspect
+images. A preview leaves the saved settings unchanged. Launch and individual requests still check
+current capabilities and authority.
+
 Scheduled authority is attributed to the schedule's sole human author while that person remains
 active and authorized. Another person's edits or trigger credentials invalidate unattended campaign
 launches; review and recreate that schedule to establish a new author. Capability drift, unsupported

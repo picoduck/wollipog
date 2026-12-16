@@ -5817,7 +5817,7 @@ app.post("/api/automations", async (req, reply) =>
 );
 
 app.get("/api/automations/:id", async (req, reply) =>
-  respond(reply, automations.get((req.params as { id: string }).id)),
+  respond(reply.header("cache-control", "no-store"), automations.get((req.params as { id: string }).id, requestHuman(req) ?? undefined)),
 );
 
 app.put("/api/automations/:id", async (req, reply) =>

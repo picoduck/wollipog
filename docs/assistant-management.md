@@ -104,6 +104,15 @@ or persisting anything, and grants nothing. When the occurrence would be refused
 authorizing connection lost the operation, or no target is available), it reads `{error}` with
 the reason instead.
 
+Within `effectiveCampaign`, read `decisionOwners` for effective owners, `delegation.decisions`
+for the settings after inheritance, and `decisionReasons` for restrictions and overrides.
+`fullControlOperations` lists the operations a Full Control schedule uses. For example, omitting
+`pr_merge` from an explicit list leaves merge approval with a human even when its configured owner
+is the Orchestrator. The approval card and automation detail page use the same rules. Edit the
+stored automation. Copying effective owners into delegation could turn capped review rounds into
+an uncapped grant. Assistant confirmation binds the preview, including reasons. If a capability
+change or upgrade alters that preview, request a new proposal and review it before approving.
+
 Skill impact reports potentially affected machines within the skill's ownership audience, including
 offline targets. Reported state is the last runner report, not a promise that an offline machine
 has synchronized. Shared push-on-change logic sends the desired state to online compatible runners;

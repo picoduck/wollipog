@@ -1,3 +1,4 @@
+import { automationDecisions } from "./automation-decisions.js";
 import React from "react";
 import { DEFAULT_ORCHESTRATOR_DEFAULTS, PROTOCOL_VERSION, type OrchestratorSettingsView } from "@wollipog/protocol";
 import { Shell } from "../App.js";
@@ -651,6 +652,10 @@ if (params.has("campaign")) {
       { key: "coverage", title: "Coverage Review", prompt: "Find meaningful coverage gaps." },
     ] },
   } };
+  if (params.has("authority")) {
+    items[0]!.action.request.orchestrator!.delegation = { decisions: automationDecisions.decisions };
+    items[0]!.action.request.campaign!.fullControl = { operations: automationDecisions.fullControlOperations };
+  }
 }
 
 const client = {
@@ -690,7 +695,9 @@ const client = {
     if (pollingFixture?.failure === "detail") throw new Error("Synthetic polling failure");
     const automation = items.find((item) => item.automationId === id);
     if (!automation) throw new ApiError("automation not found", 404);
-    return { automation, executions: id === "automation-nightly-sweep" ? executions : [], events: [] };
+    const effectiveCampaign = params.has("previewError") ? { error: "The scheduled campaign target is unavailable." }
+      : { ...automationDecisions, delegation: { decisions: automationDecisions.decisions } };
+    return { automation, ...(params.has("authority") ? { effectiveCampaign } : {}), executions: id === "automation-nightly-sweep" ? executions : [], events: [] };
   },
   deleteAutomation: async (id: string) => {
     items.splice(items.findIndex((item) => item.automationId === id), 1);
