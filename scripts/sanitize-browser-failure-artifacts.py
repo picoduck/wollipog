@@ -1,10 +1,11 @@
-"""Fail-closed, bounded projection of allowlisted synthetic Playwright failures.
+"""Fail-closed, bounded projection of explicitly allowlisted Playwright failures.
 
 Uses only Python's standard library. No raw resources, images, network records,
 source files, arbitrary keys or text survive the projection.
 """
 
 import argparse
+import importlib.util
 import hashlib
 import json
 import os
@@ -13,6 +14,10 @@ import re
 import shutil
 import zipfile
 
+projection_spec = importlib.util.spec_from_file_location("remote_projection", Path(__file__).with_name("remote-browser-failure-projection.py"))
+remote_projection = importlib.util.module_from_spec(projection_spec)
+projection_spec.loader.exec_module(remote_projection)
+
 ALLOWLIST = {"app-container.spec.ts", "ci-failure-artifacts.spec.ts"}
 MAX_REPORT = 32 * 1024 * 1024
 MAX_INPUT = 16 * 1024 * 1024
@@ -20,6 +25,7 @@ MAX_EXPANDED = 32 * 1024 * 1024
 MAX_OUTPUT = 8 * 1024 * 1024
 MAX_FAILURES = 3
 MAX_ENTRIES = 128
+MAX_REMOTE_ENTRIES = 2048
 MAX_RECORDS = 20_000
 MAX_LINE = 1024 * 1024
 SAFE_TEXT = {"Synthetic Button", "Synthetic Ready", "Synthetic Complete", "Synthetic Link"}
@@ -171,6 +177,7 @@ def collect(report, results, output, outcome, receipt):
     output.mkdir(parents=True)
     files = []
     rejected = 0
+    retained = 0
     if outcome == "failure" and report.is_file() and report.stat().st_size <= MAX_REPORT:
         document = json.loads(report.read_text())
         def specs(suites):
@@ -179,7 +186,8 @@ def collect(report, results, output, outcome, receipt):
                 yield from specs(suite.get("suites", []))
         attempts = 0
         for spec in specs(document.get("suites", [])):
-            if spec.get("file") not in ALLOWLIST:
+            remote = spec.get("file") == "remote-access.spec.ts" and spec.get("title") == remote_projection.PHONE_TEST
+            if spec.get("file") not in ALLOWLIST and not remote:
                 continue
             for case in spec.get("tests", []):
                 for result in case.get("results", []):
@@ -189,6 +197,21 @@ def collect(report, results, output, outcome, receipt):
                     directory = output / f"synthetic-failure-{attempts}"
                     directory.mkdir()
                     try:
+                        if remote:
+                            attachment = next((item for item in result.get("attachments", []) if item.get("name") == "trace" and "path" in item), None)
+                            if attachment is None:
+                                raise ValueError("missing trace")
+                            source = bounded_file(attachment["path"], results)
+                            if source.name != "trace.zip":
+                                raise ValueError("unexpected trace basename")
+                            data = json.dumps(remote_projection.project(source, result, globals()), allow_nan=False, indent=2)
+                            if len(data.encode()) > MAX_OUTPUT:
+                                raise ValueError("projection output limit")
+                            target = directory / "remote-phone.json"
+                            target.write_text(data + "\n")
+                            files.append(target)
+                            retained += 1
+                            continue
                         for name, basename in (("trace", "trace.zip"), ("error-context", "error-context.md")):
                             attachment = next((item for item in result.get("attachments", []) if item.get("name") == name and "path" in item), None)
                             if attachment is None:
@@ -202,10 +225,11 @@ def collect(report, results, output, outcome, receipt):
                             else:
                                 target.write_text(error_context(source))
                         files.extend(directory.iterdir())
+                        retained += 1
                     except (ValueError, KeyError, TypeError, AttributeError, OSError, zipfile.BadZipFile, RecursionError):
                         shutil.rmtree(directory)
                         rejected += 1
-    manifest = {"schema": 1, "synthetic": True, "failures": len(files) // 2, "rejected": rejected,
+    manifest = {"schema": 1, "synthetic": all(path.name != "remote-phone.json" for path in files), "failures": retained, "rejected": rejected,
                 **receipt, "files": [{"path": str(path.relative_to(output)), "sizeBytes": path.stat().st_size,
                                      "sha256": hashlib.sha256(path.read_bytes()).hexdigest()} for path in files]}
     if files:

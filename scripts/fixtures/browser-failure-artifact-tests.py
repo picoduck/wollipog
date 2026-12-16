@@ -13,6 +13,8 @@ sanitizer = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(sanitizer)
 SENTINELS = [f"SYNTHETIC_{kind}_SENTINEL" for kind in
              ("SECRET", "PROMPT", "TRANSCRIPT", "COOKIE", "AUTH", "PERSONAL", "PRIVATE_URL", "ERROR")]
+SENTINELS += ["https://phone-private.example/pair?token=pair_123456#code=849201",
+              "Bearer credential_abc", "cookie=session_abc"]
 DIRTY = " ".join(SENTINELS)
 RECEIPT = {"runId": "123", "attempt": "1", "shard": "2", "headSha": "a" * 40}
 
@@ -176,6 +178,94 @@ class ArtifactTests(unittest.TestCase):
             context.truncate(sanitizer.MAX_INPUT + 1)
         with self.assertRaises(ValueError):
             sanitizer.error_context(self.context)
+
+    def phone_report(self):
+        self.write_report(file="remote-access.spec.ts", ok=True)
+        document = json.loads(self.report.read_text())
+        spec = document["suites"][0]["suites"][0]["specs"][0]
+        spec["title"] = sanitizer.remote_projection.PHONE_TEST
+        result = spec["tests"][0]["results"][0]
+        result["stdout"] = [{"text": "artifact-checkbox-diagnostic " + json.dumps({
+            "trigger": "slow", "roundTripMs": 12, "secret": DIRTY,
+            "checkbox": {"hidden": True, "text": DIRTY, "interceptor": {
+                "tagName": "DIV", "role": "dialog", "dataTestId": DIRTY}}}) + "\n"}]
+        spec["tests"][0]["results"].append({"status": "passed", "attachments": []})
+        self.report.write_text(json.dumps(document))
+        return document
+
+    def test_phone_projection_and_flaky_attempt_exclude_secrets_in_every_channel(self):
+        self.phone_report()
+        with zipfile.ZipFile(self.trace, "a") as archive:
+            archive.writestr("2-trace.trace", "\n".join(json.dumps(row) for row in [
+                {"type": "context-options", "version": 10, "options": {"storageState": DIRTY}},
+                {"type": "console", "messageType": "warning", "text": DIRTY, "args": [DIRTY]},
+                {"type": "event", "method": "navigated", "time": 6, "params": {"url": DIRTY}},
+                {"type": "event", "method": "webSocketClosed", "params": {"url": DIRTY, "payload": DIRTY}},
+                {"type": "before", "method": DIRTY, "class": DIRTY, "params": {"url": DIRTY}, "callId": DIRTY},
+                {"type": "resource-snapshot", "snapshot": {"request": {"url": DIRTY, "headers": DIRTY, "postData": DIRTY}, "response": {"body": DIRTY}}},
+            ]))
+        self.assertEqual(self.collect()["failures"], 1)
+        files = list((self.output / "synthetic-failure-1").iterdir())
+        self.assertEqual([p.name for p in files], ["remote-phone.json"])
+        text = files[0].read_text()
+        for secret in [*SENTINELS, "phone-private.example", "pair_123456", "849201", "credential_abc", "session_abc", "Synthetic Button"]:
+            self.assertNotIn(secret, text)
+        data = json.loads(text)
+        self.assertEqual(data["actions"][0]["durationMs"], 2)
+        self.assertEqual(data["actions"][0]["outcome"], "failed")
+        self.assertEqual(data["actions"][0]["errorClass"], "Error")
+        self.assertEqual(data["actions"][1]["outcome"], "incomplete")
+        self.assertEqual(data["finalFailingAction"], 0)
+        self.assertEqual(data["consoleCounts"], {"warning": 1})
+        self.assertEqual(len(data["events"]), 2)
+        self.assertTrue(data["checkboxDiagnostics"][0]["checkbox"]["hidden"])
+
+    def test_phone_retention_does_not_admit_other_tests_or_malformed_inputs(self):
+        for file, title in [("remote-access.spec.ts", "another journey"),
+                            ("other.spec.ts", sanitizer.remote_projection.PHONE_TEST),
+                            ("../remote-access.spec.ts", sanitizer.remote_projection.PHONE_TEST)]:
+            doc = self.phone_report()
+            spec = doc["suites"][0]["suites"][0]["specs"][0]
+            spec.update(file=file, title=title)
+            self.report.write_text(json.dumps(doc))
+            self.assertEqual(self.collect()["failures"], 0)
+            self.output.rmdir()
+        self.phone_report()
+        for raw in ('not-json', '[]', '{"type":"context-options","version":11}'):
+            with zipfile.ZipFile(self.trace, "w") as archive:
+                archive.writestr("0-trace.trace", raw)
+            self.assertEqual(self.collect()["rejected"], 1)
+            self.assertEqual(list(self.output.iterdir()), [])
+            self.output.rmdir()
+
+    def test_phone_timeout_missing_context_and_limits(self):
+        doc = self.phone_report()
+        result = doc["suites"][0]["suites"][0]["specs"][0]["tests"][0]["results"][0]
+        result["status"] = "timedOut"
+        self.report.write_text(json.dumps(doc))
+        self.context.unlink()
+        for limit in ("MAX_INPUT", "MAX_REMOTE_ENTRIES", "MAX_EXPANDED", "MAX_OUTPUT", "MAX_RECORDS", "MAX_LINE"):
+            with patch.object(sanitizer, limit, 1):
+                self.assertEqual(self.collect()["rejected"], 1)
+            self.output.rmdir()
+        self.assertEqual(self.collect()["failures"], 1)
+        data = json.loads((self.output / "synthetic-failure-1/remote-phone.json").read_text())
+        self.assertEqual(data["status"], "timedOut")
+        self.assertEqual(data["attemptErrorClass"], "TimeoutError")
+
+    def test_malformed_diagnostic_interceptor_does_not_discard_timeline(self):
+        doc = self.phone_report()
+        result = doc["suites"][0]["suites"][0]["specs"][0]["tests"][0]["results"][0]
+        result["stdout"].append({"text": "artifact-checkbox-diagnostic " + json.dumps({
+            "trigger": "failed", "roundTripMs": 1,
+            "checkbox": {"interceptor": {"tagName": [DIRTY], "role": {"secret": DIRTY}}}}) + "\n"})
+        self.report.write_text(json.dumps(doc))
+        self.assertEqual(self.collect()["failures"], 1)
+        data = json.loads((self.output / "synthetic-failure-1/remote-phone.json").read_text())
+        self.assertEqual(data["actions"][0]["outcome"], "failed")
+        self.assertEqual(data["checkboxDiagnostics"][1]["checkbox"]["interceptor"], {
+            "tagName": None, "role": None, "dataTestId": None})
+        self.assertNotIn(DIRTY, json.dumps(data))
 
 
 if __name__ == "__main__":

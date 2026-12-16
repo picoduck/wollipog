@@ -749,6 +749,7 @@ jobs:
             ${{ runner.temp }}/sanitized-synthetic-browser/manifest.json
             ${{ runner.temp }}/sanitized-synthetic-browser/synthetic-failure-*/trace.zip
             ${{ runner.temp }}/sanitized-synthetic-browser/synthetic-failure-*/error-context.md
+            ${{ runner.temp }}/sanitized-synthetic-browser/synthetic-failure-*/remote-phone.json
           retention-days: 3
           if-no-files-found: error
           include-hidden-files: false

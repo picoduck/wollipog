@@ -53,7 +53,7 @@ test("only successful sanitization of an exact failing shard can publish", () =>
   assert.match(upload, /include-hidden-files: false\n/);
   assert.match(upload, /name: synthetic-browser-failure-\$\{\{ github.run_id \}\}-\$\{\{ github.run_attempt \}\}-shard-\$\{\{ matrix.shard \}\}/);
   const paths = upload.match(/          path: \|\n((?:            .*\n)+)/)[1].trim().split("\n").map((line) => line.trim());
-  assert.deepEqual(paths, ["manifest.json", "synthetic-failure-*/trace.zip", "synthetic-failure-*/error-context.md"]
+  assert.deepEqual(paths, ["manifest.json", "synthetic-failure-*/trace.zip", "synthetic-failure-*/error-context.md", "synthetic-failure-*/remote-phone.json"]
     .map((path) => `\${{ runner.temp }}/sanitized-synthetic-browser/${path}`));
 });
 
