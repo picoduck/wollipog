@@ -1626,6 +1626,8 @@ const PROTOCOL_VERSION_HISTORY: readonly number[] = [
   // 429: Recover a selected worktree on another branch by incident ID (Refs #5199).
   429,
   // v430 slot
+  // 430: Revalidate live Agent Control registrations and report refusals (Refs #5188).
+  430,
   // v431 slot
   // v432 slot
   // v433 slot

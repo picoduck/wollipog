@@ -1055,6 +1055,7 @@ CREATE TABLE IF NOT EXISTS sessions (
   worktree_recovery TEXT,
   queue_hold TEXT,
   capacity_wait TEXT,
+  agent_control_refused INTEGER,
   initial_prompt_state TEXT CHECK (initial_prompt_state IN ('submitted','interrupted')),
   status         TEXT NOT NULL DEFAULT 'queued',
   board_column   TEXT,
@@ -3540,6 +3541,7 @@ interface SessionRow {
   worktree_recovery: string | null;
   queue_hold: string | null;
   capacity_wait: string | null;
+  agent_control_refused: number | null;
   status: string;
   board_column: string | null;
   use_worktree: number;
@@ -3654,7 +3656,7 @@ function summaryRowFromTuple(values: readonly unknown[]): SessionSummaryRow {
     provider_account_selection: values[i++], provider_profile_id: values[i++], provider_home_wait: values[i++],
     worktree_switch: values[i++], title: values[i++], title_source: values[i++], provider_updated_at: values[i++],
     background_work_state: values[i++], background_follow_up: values[i++], background_work_tracking: values[i++],
-    history_quarantine: values[i++], worktree_recovery: values[i++], queue_hold: values[i++], capacity_wait: values[i++],
+    history_quarantine: values[i++], worktree_recovery: values[i++], queue_hold: values[i++], capacity_wait: values[i++], agent_control_refused: values[i++],
     status: values[i++], board_column: values[i++], use_worktree: values[i++], worktree_path: values[i++],
     archived: values[i++], preview: values[i++], pending_approval: values[i++], parent_control: values[i++],
     parent_control_policy: values[i++], parent_control_policy_revision: values[i++], orchestrator_policy: values[i++],
@@ -8341,6 +8343,7 @@ export class ControlPlaneDb {
       "worktree_recovery TEXT",
       // Protocol v187: a runner-reported prompt held behind a handoff barrier (#1651).
       "queue_hold TEXT",
+      "agent_control_refused INTEGER",
       "initial_prompt_state TEXT CHECK (initial_prompt_state IN ('submitted','interrupted'))",
       // Secret-free ACP MCP environment references and explicit directory selections.
       "acp_session_context TEXT",
@@ -29281,13 +29284,23 @@ export class ControlPlaneDb {
     ).get(sessionId, runnerId, tokenHash));
   }
 
+  /** Only the owning runner or an already verified claim can change this diagnostic. */
+  setAgentControlRefused(sessionId: string, runnerId: string, refused: boolean): boolean {
+    const value = refused ? 1 : null;
+    return this.stmt(`UPDATE sessions SET agent_control_refused=?
+      WHERE id=? AND runner_id=? AND agent_control_refused IS NOT ?`).run(value, sessionId, runnerId, value).changes > 0;
+  }
+
   /** Replace the hash-only credential accepted for one exact session's CLI/MCP surface. */
-  setAgentControlCredential(sessionId: string, runnerId: string, tokenHash: string, now: number): boolean {
+  setAgentControlCredential(sessionId: string, runnerId: string, tokenHash: string, now: number, recovery = false): boolean {
     if (!/^[0-9a-f]{64}$/u.test(tokenHash)) return false;
     if (this.sessionRoleConversionPending(sessionId) ||
         this.stmt("SELECT 1 FROM role_revoked_credentials WHERE session_id=? AND token_hash=?").get(sessionId, tokenHash)) return false;
     const owned = this.stmt("SELECT 1 FROM sessions WHERE id=? AND runner_id=?").get(sessionId, runnerId);
     if (!owned) return false;
+    // A later launch or role change wins over delayed recovery from the previous one.
+    if (recovery && this.stmt("SELECT 1 FROM agent_control_credentials WHERE session_id=? AND token_hash<>?")
+      .get(sessionId, tokenHash)) return false;
     this.stmt(
       `INSERT INTO agent_control_credentials (session_id, runner_id, token_hash, updated_at)
        VALUES (?, ?, ?, ?)
@@ -31557,6 +31570,7 @@ export class ControlPlaneDb {
       backgroundJobsAvailable: row.summary_jobs === 1,
       status,
       column: (row.board_column as BoardColumn | null) ?? columnForStatus(status),
+      ...(row.agent_control_refused ? { agentControlRefused: true } : {}),
       capacityWait: status === "queued" && row.capacity_wait ? parseJson<SessionView["capacityWait"]>(row.capacity_wait) ?? undefined : undefined,
       parentSessionId: row.parent_session_id ?? null,
       roleConversion: row.summary_conversion ? JSON.parse(row.summary_conversion) as SessionView["roleConversion"] : undefined,
@@ -31805,6 +31819,7 @@ export class ControlPlaneDb {
         } : { backgroundJobsAvailable: false };
       })() : { backgroundJobsAvailable: this.managedBackgroundJobsPresent(row.id) }),
       status,
+      ...(row.agent_control_refused ? { agentControlRefused: true } : {}),
       capacityWait: status === "queued"
         ? (parseJson<SessionView["capacityWait"]>(row.capacity_wait) ?? undefined)
         : undefined,

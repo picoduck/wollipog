@@ -22,6 +22,7 @@ import {
   agentControlMcpConfigPath,
   agentControlCliPath,
   agentControlRegistrationsToResend,
+  revalidateLiveAgentControl,
   agentControlTokenPath,
   agentControlReadyPath,
   INTEGRATION_ISOLATION_NEEDS_NEWER_WOLLIPOG,
@@ -787,16 +788,78 @@ function staleAnswerHarness(sessionId: string) {
       markAgentControlCredentialReady(root, launch.sessionId, hashes[0]!);
     }
   };
-  const relay = () => relayAgentControlRequest(launch.sessionId, {
+  const relay = (status = 200) => relayAgentControlRequest(launch.sessionId, {
     key: launch.env[AGENT_CONTROL_RELAY_KEY_ENV]!, method: "GET", path: "/api/compatibility",
-  }, AbortSignal.timeout(400), async () => new Response("{}", { status: 200 }));
+  }, AbortSignal.timeout(400), async () => new Response("{}", { status }));
   const provision = () => provisionAgentControl(launch, control, () => {}, host);
   const cleanup = () => {
     removeAgentControlFiles(launch.sessionId, root);
     rmSync(root, { recursive: true, force: true });
   };
-  return { hashes, wire, resend, answer, relay, provision, cleanup };
+  return { hashes, wire, resend, answer, relay, provision, cleanup, launch };
 }
+
+test("a route-specific 401 does not rebind or repeat a mutation (#5188)", async () => {
+  const harness = staleAnswerHarness("s_route_refusal");
+  try {
+    harness.provision();
+    harness.wire();
+    harness.answer();
+    const calls: string[] = [];
+    const response = await relayAgentControlRequest(harness.launch.sessionId, {
+      key: harness.launch.env[AGENT_CONTROL_RELAY_KEY_ENV]!, method: "POST", path: "/api/owner-only",
+    }, AbortSignal.timeout(400), async (input, init) => {
+      calls.push((init?.method ?? "GET") + " " + new URL(String(input)).pathname);
+      return calls.length === 1 ? new Response("denied", { status: 401 }) : new Response("{}");
+    });
+    assert.deepEqual(calls, ["POST /api/owner-only", "GET /api/compatibility"]);
+    assert.deepEqual(response, { status: 401, body: "denied" });
+    assert.equal(harness.hashes.length, 1);
+  } finally { harness.cleanup(); }
+});
+
+test("a live acknowledged registration is revalidated on reconnect, without adopting absent sessions (#5188)", () => {
+  const id = "s_live_reconnect";
+  const harness = staleAnswerHarness(id);
+  const due = () => agentControlRegistrationsToResend(0).filter((entry) => entry.sessionId === id);
+  try {
+    harness.provision();
+    harness.wire();
+    harness.answer();
+    forgetAgentControlRegistrationAnswers();
+    revalidateLiveAgentControl([]);
+    assert.deepEqual(due(), []);
+    revalidateLiveAgentControl([id]);
+    assert.deepEqual(due(), [{ sessionId: id, tokenHash: harness.hashes[0], recovery: "reconnect" }]);
+    harness.resend();
+    harness.wire();
+    harness.answer();
+    assert.deepEqual(due(), []);
+  } finally {
+    harness.cleanup();
+  }
+  revalidateLiveAgentControl([id]);
+  assert.deepEqual(due(), []);
+});
+
+test("a refused live relay recovers registration without a provider restart (#5188)", async () => {
+  const harness = staleAnswerHarness("s_live_refusal");
+  try {
+    harness.provision();
+    harness.wire();
+    harness.answer();
+    assert.equal((await harness.relay(401)).status, 401);
+    assert.equal(harness.hashes.length, 2, "a refused credential must re-register automatically");
+    assert.equal(harness.hashes[0], harness.hashes[1]);
+    assert.equal((await harness.relay(401)).status, 401);
+    assert.equal(harness.hashes.length, 2, "coalesce outstanding repairs");
+    harness.wire();
+    harness.answer();
+    assert.equal((await harness.relay()).status, 200);
+  } finally {
+    harness.cleanup();
+  }
+});
 
 test("a late answer to a frame sent before a same-hash relaunch cannot open the relaunch's fence (#1841)", async () => {
   const harness = staleAnswerHarness("s_stale_answer");

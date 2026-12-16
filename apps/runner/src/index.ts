@@ -144,6 +144,7 @@ import type { ManagedWorktreeProtection } from "./managed-worktree-protection.js
 import { runnerReentryCommand } from "./runner-reentry.js";
 import {
   agentControlRegistrationsToResend,
+  revalidateLiveAgentControl,
   defaultAgentControlHost,
   forgetAgentControlRegistrationAnswers,
   isStaleAgentControlAnswer,
@@ -959,8 +960,19 @@ const resendPolicyHookRegistrations = (minAgeMs: number) => {
     registerPolicyHookCredential(sessionId, tokenHash);
   }
 };
-const registerAgentControlCredential = (sessionId: string, tokenHash: string) =>
-  sendUp({ type: "agent_control_credential", sessionId, tokenHash });
+const registerAgentControlCredential = (sessionId: string, tokenHash: string, recovery?: "reconnect" | "refused") => {
+  if (recovery) {
+    // Never let an older peer treat a check as an unconditional replacement.
+    if (!registered || !runnerSupportsProtocol(controlPlaneProtocolVersion, "agentControlRecovery")) return;
+    if (recovery === "refused") {
+      const meta = store.readMeta(sessionId);
+      if (meta && sessions.liveSessionIds().includes(sessionId)) {
+        sendUp({ type: "session_runtime_updated", snapshot: sessions.snapshotForControlPlane(meta) });
+      }
+    }
+  }
+  sendUp({ type: "agent_control_credential", sessionId, tokenHash, recovery });
+};
 const pendingAgentControlRegistrations = new Map<string, {
   resolve: () => void;
   reject: (error: Error) => void;
@@ -973,8 +985,8 @@ const agentControlRegistrationKey = (sessionId: string, tokenHash: string) => `$
  * next registration replays whatever is still due. */
 const resendAgentControlRegistrations = (minAgeMs: number) => {
   if (!ws || ws.readyState !== WebSocket.OPEN || !registered) return;
-  for (const { sessionId, tokenHash } of agentControlRegistrationsToResend(minAgeMs)) {
-    registerAgentControlCredential(sessionId, tokenHash);
+  for (const { sessionId, tokenHash, recovery } of agentControlRegistrationsToResend(minAgeMs)) {
+    registerAgentControlCredential(sessionId, tokenHash, recovery);
   }
 };
 const registerAgentControlCredentialAndWait = (sessionId: string, tokenHash: string): Promise<void> => {
@@ -1813,7 +1825,8 @@ function sendUp(msg: RunnerToControlPlane): void {
   // the waiting HTTP request cannot outlive this socket, so a buffered copy has no recipient.
   // Google Antigravity setup frames are connection-local too (#4780): registration republishes the
   // current setup, so a buffered copy could only reach an older peer or overwrite a newer report.
-  const ephemeral = msg.type === "inspect_provider_authentication_result" ||
+  const ephemeral = (msg.type === "agent_control_credential" && !!msg.recovery) ||
+    msg.type === "inspect_provider_authentication_result" ||
     msg.type === "antigravity_setup_updated" || msg.type === "antigravity_setup_result";
   if (ws && ws.readyState === WebSocket.OPEN && registered) {
     let projected: RunnerToControlPlane | null;
@@ -2728,6 +2741,9 @@ function handleCommand(msg: ControlPlaneToRunner): void {
       if (ws) startHeartbeat(ws, msg.heartbeatIntervalMs);
       flushOutbox();
       // Whatever registration the previous socket lost, this control plane has not seen (#1841).
+      if (runnerSupportsProtocol(controlPlaneProtocolVersion, "agentControlRecovery")) {
+        revalidateLiveAgentControl(sessions.liveSessionIds());
+      }
       resendAgentControlRegistrations(0);
       resendAssistantRegistrations();
       resendPolicyHookRegistrations(0);
