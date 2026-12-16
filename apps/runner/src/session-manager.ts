@@ -8894,6 +8894,7 @@ export class SessionManager {
         ? prior.checkpointRefVersion
         : (this.runnerOwnerHash ? 2 : undefined),
       seq: prior?.seq ?? 0,
+      contiguousHistoryBytes: prior?.contiguousHistoryBytes,
       logEpoch: prior?.logEpoch,
       createdAt: prior?.createdAt ?? now,
       updatedAt: now,
@@ -8960,6 +8961,7 @@ export class SessionManager {
           meta.costReconciliationRepairId = latest.costReconciliationRepairId;
         }
         meta.seq = latest.seq;
+        meta.contiguousHistoryBytes = latest.contiguousHistoryBytes;
         meta.logEpoch = latest.logEpoch;
         // An exit proof can lift the fence while this write waits its turn (#3788).
         meta.retiringProviderGeneration = latest.retiringProviderGeneration !== undefined &&
@@ -11456,8 +11458,7 @@ export class SessionManager {
             // An appended result can survive a crash before its metadata flush. Only read that
             // uncovered suffix, not the whole retained conversation on each launch.
             let checkpoint = meta.claudeUsageCheckpoint;
-            const tail = this.store.logTailSeqResult(sessionId);
-            if (!tail.ok) throw new Error("Cannot read durable Claude usage history");
+            const tail = this.store.usageHistoryTail(sessionId);
             let cursor = meta.claudeUsageCheckpointSeq;
             if (cursor === undefined) {
               // First accounting-aware launch: old events contain no raw baselines. Persist the
