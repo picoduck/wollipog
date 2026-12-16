@@ -34436,28 +34436,30 @@ export class ControlPlaneDb {
   updateAutomation(input: {
     automationId: string;
     spec: AutomationSpec;
+    expectedRevision?: number;
+    eventDetail?: Record<string, unknown>;
     nextFireAt: number | null;
     actor: GovernanceActor;
     assistantAuthorization?: {connectionId: string; operation: AssistantAutomationOperation};
     now: number;
   }): AutomationSchedule | null {
     const current = this.getAutomation(input.automationId);
-    if (!current) return null;
+    if (!current || (input.expectedRevision !== undefined && current.revision !== input.expectedRevision)) return null;
     const { spec } = input;
-    this.db.exec("BEGIN IMMEDIATE");
+    this.db.exec("SAVEPOINT automation_update");
     try {
       const changed = this.stmt(
         `UPDATE automations SET revision=revision+1, name=?, cron_expression=?, timezone=?, enabled=?, next_fire_at=?,
           misfire_policy=?, runner_policy=?, concurrency_policy=?, limits_json=?, notifications_json=?,
-          action_json=?, updated_at=? WHERE automation_id=? AND deleted_at IS NULL`,
+          action_json=?, updated_at=? WHERE automation_id=? AND deleted_at IS NULL AND revision=?`,
       ).run(
         spec.name, spec.cron, spec.timezone, spec.enabled ? 1 : 0, input.nextFireAt,
         JSON.stringify(spec.misfirePolicy), JSON.stringify(spec.runnerPolicy), spec.concurrencyPolicy,
         JSON.stringify(spec.limits), JSON.stringify(spec.notifications), JSON.stringify(spec.action),
-        input.now, input.automationId,
+        input.now, input.automationId, current.revision,
       );
       if (Number(changed.changes) !== 1) {
-        this.db.exec("ROLLBACK");
+        this.db.exec("ROLLBACK TO automation_update; RELEASE automation_update");
         return null;
       }
       this.stmt("DELETE FROM automation_resolution_waits WHERE automation_id=?").run(input.automationId);
@@ -34475,14 +34477,14 @@ export class ControlPlaneDb {
       }
       this.insertAutomationEvent({
         automationId: input.automationId, kind, actor: input.actor,
-        detail: { enabled: spec.enabled, nextFireAt: input.nextFireAt }, now: input.now,
+        detail: { ...input.eventDetail, enabled: spec.enabled, nextFireAt: input.nextFireAt }, now: input.now,
       });
       if (input.assistantAuthorization) bindAssistantAutomation(this, this.getAutomation(input.automationId)!,
         input.assistantAuthorization.connectionId, input.assistantAuthorization.operation);
       else this.stmt("DELETE FROM assistant_automation_authority WHERE automation_id=?").run(input.automationId);
-      this.db.exec("COMMIT");
+      this.db.exec("RELEASE automation_update");
     } catch (error) {
-      this.db.exec("ROLLBACK");
+      this.db.exec("ROLLBACK TO automation_update; RELEASE automation_update");
       throw error;
     }
     return this.getAutomation(input.automationId);

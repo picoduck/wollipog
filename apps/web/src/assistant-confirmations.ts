@@ -72,6 +72,7 @@ export function assistantThreadPendingKey(thread: AssistantThread): string {
   if (thread.status === "archived") return "";
   return (thread.confirmations ?? []).filter((confirmation) => confirmation.status === "pending")
     .map((confirmation) => confirmation.campaign ? `${confirmation.id}:${confirmation.campaign.digest}`
+      : confirmation.automationEdit ? `${confirmation.id}:${confirmation.automationEdit.digest}`
       : confirmation.automation ? `${confirmation.id}:${confirmation.automation.digest}`
       : confirmation.id).sort().join("\n");
 }

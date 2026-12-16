@@ -16,7 +16,7 @@ function spec(value: unknown, previous?: AutomationSchedule, deferStoredLimits =
   if (!parsed.ok) throw new AssistantRefusal(parsed.error ?? "Automation configuration is invalid.");
   return parsed.data!;
 }
-function specOf(schedule: AutomationSchedule): AutomationSpec {
+export function specOf(schedule: AutomationSchedule): AutomationSpec {
   const {name, cron, timezone, enabled, misfirePolicy, runnerPolicy, concurrencyPolicy, limits, notifications, action} = schedule;
   if (action.kind === "retired") throw new AssistantRefusal("The automation action was retired.");
   return {name, cron, timezone, enabled, misfirePolicy, runnerPolicy, concurrencyPolicy, limits, notifications, action};

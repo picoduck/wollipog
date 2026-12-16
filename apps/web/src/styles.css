@@ -7818,6 +7818,29 @@ body.shell-dock-dragging * {
   gap: var(--space-4);
   min-width: 0;
 }
+.automation-edit-summary {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.automation-edit-summary summary {
+  cursor: pointer;
+  padding: var(--space-2);
+  border: 1px solid var(--control-outline);
+  border-radius: var(--radius-sm);
+  font: var(--type-label);
+}
+.automation-edit-summary summary span {
+  display: block;
+  margin-top: var(--space-1);
+  font: var(--type-body);
+}
+.automation-edit-summary summary + .facts { margin-block: var(--space-3); }
+.automation-edit-summary details { margin-block: var(--space-2); }
+.automation-edit-summary pre { white-space: pre-wrap; }
+.automation-edit-summary .facts { grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); }
+@media (max-width: 600px) {
+  .automation-edit-summary .facts { grid-template-columns: minmax(0, 1fr); }
+}
 .assistant-campaign-review .facts dd,
 .assistant-campaign-message > p {
   overflow-wrap: anywhere;

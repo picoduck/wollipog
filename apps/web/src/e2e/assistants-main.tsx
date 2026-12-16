@@ -362,7 +362,7 @@ function confirmation(index: number): AssistantOwnerConfirmation {
   if (params.get("automation") !== null) {
     const campaignMode = params.get("automation") === "campaign";
     const digest = index.toString(16).repeat(64);
-    return {
+    const creation: AssistantOwnerConfirmation = {
       id: `aoc_auto_${index}`,
       threadId: "thr_triage",
       operation: "auto_propose",
@@ -470,6 +470,29 @@ function confirmation(index: number): AssistantOwnerConfirmation {
       expiresAt: NOW + 59 * minute,
       resolvedAt: null,
     };
+    if (!params.has("edit")) return creation;
+    const { automation, ...card } = creation;
+    const { spec, nextFireAt, effectiveTargets } = automation!.snapshot;
+    const count = params.has("dense") ? 8 : 1;
+    const updates = Array.from({length: count}, (_, i) => {
+      const before = structuredClone(spec);
+      before.name += count > 1 ? ` · Team ${i+1} · ${"LongTeamIdentifier".repeat(4)}` : "";
+      const after = structuredClone(before);
+      after.limits.maxCostUsd += 5;
+      if (after.action.kind === "create_session" && after.action.request.campaign) {
+        after.action.request.orchestrator!.behavior = { followUps: "execute_approved" };
+      }
+      return { automationId: `auto_team_${i}`, expectedRevision: 2, before, after,
+        beforeNextFireAt: nextFireAt, nextFireAt, effectiveTargets,
+        beforeCampaign: automation!.campaignDecisions, campaign: automation!.campaignDecisions && {
+          ...automation!.campaignDecisions, followUps: "execute_approved" as const,
+        } };
+    });
+    return { ...card, operation: "auto_edit", title: "Update Automations",
+      target: { kind: "automation", id: "auto_team_0", label: count === 1 ? spec.name : `${count} automations` },
+      impact: [{ label: "Schedules", value: String(count) }],
+      summary: "Applies all changes together to future runs under your authority. History and active campaigns stay unchanged. Pausing rejects pending trigger deliveries.",
+      automationEdit: { digest, updates } };
   }
   if (campaignScenario !== null) return {
     id: `aoc_campaign_${index}`, threadId: "thr_triage", operation: "campaign_start", title: "Start Campaign",
@@ -1275,7 +1298,12 @@ const client = {
     return settleConfirmation(threadId, confirmationId, "approve");
   },
   approveAssistantAutomation: async (threadId: string, confirmationId: string, digest: string) => {
-    if (found(threadId).confirmations?.find(candidate => candidate.id === confirmationId)?.automation?.digest !== digest) {
+    const request = found(threadId).confirmations?.find(candidate => candidate.id === confirmationId);
+    if (params.has("editError")) {
+      params.delete("editError");
+      throw new Error("Connection interrupted. Try again.");
+    }
+    if ((request?.automation ?? request?.automationEdit)?.digest !== digest) {
       throw new Error("Review the automation again.");
     }
     return settleConfirmation(threadId, confirmationId, "approve");

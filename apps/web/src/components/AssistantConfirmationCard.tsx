@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { validOrchestratorCampaignBudgetDefault, type AssistantOwnerConfirmation, type AssistantOwnerConfirmationResponse } from "@wollipog/protocol";
 import { useApi } from "../api-context.js";
 import {
@@ -10,6 +10,7 @@ import { assistantThreadTitle } from "../assistant-threads.js";
 import { effortLabel, formatClock } from "../format.js";
 import { useStoreActions } from "../store.js";
 import { useFeedback } from "./FeedbackProvider.js";
+import { AutomationEditSummary } from "./AutomationEditSummary.js";
 import { AutomationCreationSummary } from "./AutomationCreationSummary.js";
 import { CopyButton } from "./common.js";
 import { Modal } from "./Modal.js";
@@ -36,7 +37,7 @@ function useConfirmationAnswer(confirmation: AssistantOwnerConfirmation, onAnswe
       const response = await answerAssistantConfirmation(api, confirmation, intent);
       const outcome = assistantConfirmationOutcome(response.confirmation);
       showToast(outcome.message, { tone: outcome.tone });
-      if (confirmation.campaign || confirmation.automation) announceAssistantThread(response.thread);
+      if (confirmation.campaign || confirmation.automation || confirmation.automationEdit) announceAssistantThread(response.thread);
       onAnswered(response, intent);
     } catch (cause) {
       setFailure({
@@ -55,6 +56,7 @@ function useConfirmationAnswer(confirmation: AssistantOwnerConfirmation, onAnswe
 export function answerAssistantConfirmation(api: ReturnType<typeof useApi>, confirmation: AssistantOwnerConfirmation, intent: "approve" | "deny") {
   const { threadId, id, campaign, automation } = confirmation;
   if (intent === "deny") return api.denyAssistantConfirmation(threadId, id);
+  if (confirmation.automationEdit) return api.approveAssistantAutomation(threadId, id, confirmation.automationEdit.digest);
   if (automation) return api.approveAssistantAutomation(threadId, id, automation.digest);
   return campaign
     ? api.approveAssistantCampaign(threadId, id, campaign.digest)
@@ -189,19 +191,26 @@ export function AutomationReviewDialog({ confirmation, onClose, onAnswered }: {
 }) {
   const automation = confirmation.automation;
   const { busy, answer, failure } = useConfirmationAnswer(confirmation, (response, intent) => { onClose(); onAnswered?.(response, intent); });
-  if (!automation) return null;
+  const review = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (failure && confirmation.automationEdit) review.current?.scrollIntoView({block: "start"});
+  }, [failure, confirmation.automationEdit]);
+  if (!automation && !confirmation.automationEdit) return null;
   return (
     <Modal title={confirmation.title}
       onClose={() => { if (!busy) onClose(); }}
       size="lg" phoneSheet="full"
       footer={<ConfirmationActions busy={busy} answer={answer} />}>
-      <div className="assistant-campaign-review">
+      <div className="assistant-campaign-review" ref={review}>
         {failure && <Notice tone="danger" role="alert" details={<div className="code-well"><pre>{failure.detail}</pre></div>}>
           {failure.message}
         </Notice>}
-        <AutomationCreationSummary snapshot={automation.snapshot} targetDisplay={automation.targetDisplay}
-          campaignDecisions={automation.campaignDecisions} />
-        <p className="request-card-reasons">{confirmation.summary}</p>
+        {confirmation.automationEdit ? <AutomationEditSummary updates={confirmation.automationEdit.updates} summary={confirmation.summary} />
+          : automation && <>
+            <AutomationCreationSummary snapshot={automation.snapshot} targetDisplay={automation.targetDisplay}
+              campaignDecisions={automation.campaignDecisions} />
+            <p className="request-card-reasons">{confirmation.summary}</p>
+          </>}
       </div>
     </Modal>
   );
@@ -253,9 +262,9 @@ export function AssistantConfirmationsNotice({ waiting }: { waiting: readonly As
   const { navigate } = useStoreActions();
   const [reviewThreadId, setReviewThreadId] = useState<string | null>(null);
   const reviewThread = waiting.find(thread => thread.threadId === reviewThreadId);
-  const reviewable = reviewThread?.confirmations.filter(confirmation => confirmation.campaign || confirmation.automation) ?? [];
+  const reviewable = reviewThread?.confirmations.filter(confirmation => confirmation.campaign || confirmation.automation || confirmation.automationEdit) ?? [];
   const hasCampaigns = reviewable.some(confirmation => confirmation.campaign);
-  const hasAutomations = reviewable.some(confirmation => confirmation.automation);
+  const hasAutomations = reviewable.some(confirmation => confirmation.automation || confirmation.automationEdit);
   const modalTitle = hasCampaigns && hasAutomations ? "Assistant Approvals"
     : hasAutomations ? "Automation Approvals" : "Campaign Approvals";
   if (!waiting.length) return null;
@@ -273,7 +282,7 @@ export function AssistantConfirmationsNotice({ waiting }: { waiting: readonly As
                 <span className="request-card-kind">{thread.confirmations.length} {thread.confirmations.length === 1 ? "Approval" : "Approvals"}</span>
                 <span className="assistant-approvals-expiry">Expires {formatClock(thread.expiresAt)}</span>
                 <button type="button" className="btn sm ghost" aria-describedby={titleId}
-                  onClick={() => thread.confirmations.some(confirmation => confirmation.campaign || confirmation.automation)
+                  onClick={() => thread.confirmations.some(confirmation => confirmation.campaign || confirmation.automation || confirmation.automationEdit)
                     ? setReviewThreadId(thread.threadId)
                     : navigate({ name: "assistants", threadId: thread.threadId })}>
                   Review
@@ -295,7 +304,7 @@ export function AssistantConfirmationsNotice({ waiting }: { waiting: readonly As
             navigate({ name: "assistants", threadId: reviewThread.threadId });
           }}>Open Thread</button>}>
           <ul className="assistant-inbox-campaigns" aria-label={modalTitle}>
-            {reviewable.map(confirmation => confirmation.automation
+            {reviewable.map(confirmation => confirmation.automation || confirmation.automationEdit
               ? <AutomationApprovalCard key={confirmation.id} confirmation={confirmation} />
               : <CampaignApprovalCard key={confirmation.id} confirmation={confirmation} />)}
           </ul>

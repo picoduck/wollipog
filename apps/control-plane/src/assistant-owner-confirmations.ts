@@ -29,9 +29,11 @@ export interface OwnerConfirmationRequest {
   impact?: unknown;
   campaign?: CampaignConfirmationPreview;
   automation?: AssistantAutomationConfirmationPreview;
+  automationEdit?: AssistantOwnerConfirmation["automationEdit"];
 }
 
 export const ASSISTANT_CAMPAIGN_START = "campaign_start";
+export const ASSISTANT_AUTOMATION_EDIT = "auto_edit";
 export const ASSISTANT_AUTOMATION_PROPOSE = "auto_propose";
 export const assistantCampaignLaunchId = (confirmationId: string) => `assistant-${confirmationId}`;
 export interface CampaignConfirmationPreview {
@@ -62,7 +64,7 @@ interface Row {
 const NOUNS: Record<string, string> = { auto: "Automation" };
 const VERBS: Record<string, string> = { review_find_set: "Update Review Finding", campaign_branch_clean: "Clean Campaign Branches",
   queue_cancel: "Cancel Queued Prompt", session_git: "Discard File Changes", campaign_start: "Start Campaign",
-  auto_propose: "Create Automation", worktree_recover_branch: "Recover Worktree Branch" };
+  auto_edit: "Update Automations", auto_propose: "Create Automation", worktree_recover_branch: "Recover Worktree Branch" };
 const titleWord = (word: string) => word ? word[0]!.toUpperCase() + word.slice(1) : word;
 export function ownerConfirmationTitle(operation: string): string {
   const parts = operation.split("_");
@@ -78,6 +80,7 @@ export function ownerConfirmationTitle(operation: string): string {
  * the registry marks destructive has one (#4675); the fallback is for an unregistered name. */
 const SUMMARIES: Record<string, string> = {
   campaign_start: "Starts an independent Orchestrator campaign with the settings and authority shown here. Its usage is charged to its own campaign allowance.",
+  auto_edit: "Applies all changes together to future runs under your authority. History and active campaigns stay unchanged. Pausing rejects pending trigger deliveries.",
   auto_propose: "Creates this automation as an owner-authorized schedule with its own limits. It can keep running after this thread closes.",
   // Sessions
   session_stop: "Stops the session and cancels its queued prompts and background jobs. Its transcript and worktree are kept, but it takes no further messages until it is restarted.",
@@ -246,7 +249,8 @@ export class AssistantOwnerConfirmations {
         return this.view(prior);
       }
     }
-    if (input.automation) {
+    const automation = input.automation ?? input.automationEdit;
+    if (automation) {
       const prior = this.db.prepare(`SELECT * FROM assistant_owner_confirmations
         WHERE connection_id=? AND operation=? AND command_id=? ORDER BY created_at DESC LIMIT 1`)
         .get(binding.connectionId, binding.operation, input.commandId) as Row | undefined;
@@ -259,7 +263,7 @@ export class AssistantOwnerConfirmations {
           return this.view(prior);
         }
         const endedState = prior.status === "pending" ? "expired" : prior.status;
-        throw new AssistantRefusal(`This command ID already belongs to a ${endedState} automation proposal. Nothing was created. Ask your owner before submitting a new proposal with a new command ID.`);
+        throw new AssistantRefusal(`This command ID already belongs to a ${endedState} automation proposal. Nothing ran. Ask your owner before submitting a new proposal with a new command ID.`);
       }
     }
     const existing = this.db.prepare(`SELECT id FROM assistant_owner_confirmations
@@ -271,14 +275,14 @@ export class AssistantOwnerConfirmations {
       throw new AssistantRefusal(`Your owner already has ${pending} of your requests waiting. Nothing ran. Wait for them to answer before asking for another destructive command.`);
     }
     const argumentsJson = JSON.stringify(input.args);
-    const maxArguments = input.automation ? AUTOMATION_LIMIT : ARGUMENTS_LIMIT;
+    const maxArguments = automation ? AUTOMATION_LIMIT : ARGUMENTS_LIMIT;
     if (argumentsJson.length > maxArguments) throw new AssistantRefusal("This command's arguments are too large to show your owner for approval. Nothing ran. Use smaller arguments.");
-    let impactJson: string | null = input.automation ? JSON.stringify(input.automation)
+    let impactJson: string | null = automation ? JSON.stringify(automation)
       : input.campaign ? JSON.stringify(input.campaign)
       : input.impact === undefined ? null : JSON.stringify(input.impact);
     if (input.campaign && impactJson!.length > ARGUMENTS_LIMIT) throw new AssistantRefusal("This campaign's settings are too large to review. No campaign was started.");
-    if (input.automation && impactJson!.length > AUTOMATION_LIMIT) throw new AssistantRefusal("This automation's configuration is too large to review. No automation was created.");
-    if (impactJson && !input.automation && impactJson.length > ARGUMENTS_LIMIT) impactJson = JSON.stringify("The preview is too large to show here; open the target to inspect it.");
+    if (automation && impactJson!.length > AUTOMATION_LIMIT) throw new AssistantRefusal("This automation's configuration is too large to review. Nothing ran.");
+    if (impactJson && !automation && impactJson.length > ARGUMENTS_LIMIT) impactJson = JSON.stringify("The preview is too large to show here; open the target to inspect it.");
     // A launched campaign is also counted against this thread's launch limit. Preserve its card
     // record, including an executed request whose launch receipt has yet to be reconciled.
     this.db.prepare(`DELETE FROM assistant_owner_confirmations WHERE status NOT IN ('pending','approved') AND resolved_at<?
@@ -290,6 +294,15 @@ export class AssistantOwnerConfirmations {
       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'pending',?,?)`)
       .run(id, binding.connectionId, thread.threadId, thread.ownerUserId, thread.organizationId, binding.operation, input.commandId,
         bindingJson, argumentsJson, JSON.stringify(input.target), targetLabel, impactJson, now, now + ASSISTANT_OWNER_CONFIRMATION_TTL_MS);
+    // Replacing one member supersedes the entire pending batch.
+    if (input.automationEdit) {
+      this.db.prepare(`UPDATE assistant_owner_confirmations SET status='refused', resolved_at=?, outcome_json=?
+        WHERE connection_id=? AND operation=? AND status='pending' AND id<>? AND EXISTS (
+          SELECT 1 FROM json_each(impact_json, '$.updates') old JOIN json_each(?, '$.updates') fresh
+          ON json_extract(old.value, '$.automationId')=json_extract(fresh.value, '$.automationId'))`)
+        .run(now, JSON.stringify({reason: "A newer automation proposal superseded this request."}),
+          binding.connectionId, binding.operation, id, impactJson);
+    }
     const view = this.view(this.row(id)!);
     assistantCallContext.getStore()?.recordTranscriptReceipt?.({
       kind: "request", confirmationId: view.id, title: view.title,
@@ -417,6 +430,8 @@ export class AssistantOwnerConfirmations {
   view(row: Row): AssistantOwnerConfirmation {
     const target = JSON.parse(row.target_json) as AssistantTarget;
     const campaign = row.operation === ASSISTANT_CAMPAIGN_START && row.impact_json ? JSON.parse(row.impact_json) as CampaignConfirmationPreview : undefined;
+    const automationEdit = row.operation === ASSISTANT_AUTOMATION_EDIT && row.impact_json
+      ? JSON.parse(row.impact_json) as AssistantOwnerConfirmation["automationEdit"] : undefined;
     const automation = row.operation === ASSISTANT_AUTOMATION_PROPOSE && row.impact_json ? JSON.parse(row.impact_json) as AssistantAutomationConfirmationPreview : undefined;
     const args = JSON.parse(row.arguments_json) as Record<string, unknown>;
     const mode = args.mode === "custom" || args.mode === "full_control" ? args.mode : undefined;
@@ -441,11 +456,12 @@ export class AssistantOwnerConfirmations {
       summary: budgetless ? "Starts an independent Orchestrator campaign with the settings and authority shown here."
         : ownerConfirmationSummary(row.operation, args),
       target: { kind: target.kind, id: target.id, label: row.target_label },
-      impact: facts ?? impactLines(row.impact_json === null ? undefined : JSON.parse(row.impact_json)),
-      arguments: campaign ? [{ label: "First Message", value: String(args.prompt) }] : automation ? [] : argumentLines(args),
+      impact: automationEdit ? [{ label: "Schedules", value: String(automationEdit.updates.length) }] : facts ?? impactLines(row.impact_json === null ? undefined : JSON.parse(row.impact_json)),
+      arguments: campaign ? [{ label: "First Message", value: String(args.prompt) }] : automation || automationEdit ? [] : argumentLines(args),
       ...(campaign ? { campaign: { digest: (JSON.parse(row.binding_json) as OwnerConfirmationBinding).targetDigest, budget: campaign.budget, mode,
         ...(campaign.blockingReason ? { blockingReason: campaign.blockingReason } : {}) } } : {}),
       ...(automation ? { automation } : {}),
+      ...(automationEdit ? { automationEdit } : {}),
       status: row.status,
       createdAt: row.created_at,
       expiresAt: row.expires_at,
@@ -509,8 +525,8 @@ export class AssistantOwnerConfirmationService {
       if (current.status === "pending" && current.campaign.blockingReason) {
         throw new AssistantOwnerConfirmationRefusal(current.campaign.blockingReason, 409);
       }
-    } else if (current.operation === ASSISTANT_AUTOMATION_PROPOSE || current.automation) {
-      if (approval?.kind !== "automation" || !current.automation || current.automation.digest !== approval.digest) {
+    } else if (current.operation === ASSISTANT_AUTOMATION_PROPOSE || current.operation === ASSISTANT_AUTOMATION_EDIT || current.automation) {
+      if (approval?.kind !== "automation" || (current.automation ?? current.automationEdit)?.digest !== approval.digest) {
         throw new AssistantOwnerConfirmationRefusal("Review the current automation settings before approving this schedule.", 409);
       }
     } else if (approval !== undefined) {

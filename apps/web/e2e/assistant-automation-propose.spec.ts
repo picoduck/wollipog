@@ -76,3 +76,36 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 
     await expect(cards(page)).toHaveCount(0);
   });
 }
+
+for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
+  test(`review coordinated automation edits at ${viewport.width}px`, async ({ page }) => {
+    await page.setViewportSize(viewport);
+    await page.clock.setFixedTime(new Date("2026-11-19T19:00:00Z"));
+    for (const inbox of [false, true]) {
+      const path = inbox ? "/inbox" : threadPath;
+      await page.goto(`/assistants-e2e.html?automation=campaign&edit&editError&dense&confirm=1&theme=${inbox ? "light" : "dark"}&path=${encodeURIComponent(path)}`);
+      if (inbox) await page.getByRole("region", {name: "Assistant Approvals"}).getByRole("button", {name: "Review", exact: true}).click();
+      const card = page.getByRole("listitem", {name: "Update Automations", exact: true}).first();
+      await expect(card.getByRole("button", {name: "Approve Once"})).toHaveCount(0);
+      await reviewButton(card).click();
+      const dialog = page.getByRole("dialog", {name: "Update Automations"});
+      await expect(dialog).toContainText("PR Merge Approval: Human (configured as Orchestrator)");
+      await expect(dialog).toContainText("Execute Approved");
+      await expect(dialog).toContainText("Before · 12");
+      await expect(dialog).toContainText("After · 17");
+      await expect(dialog.getByText("8 of 8", {exact: false})).toBeVisible();
+      await expectNoHorizontalOverflow(dialog);
+      await expectTextContrast(dialog);
+      for (const name of ["Current Configuration", "Proposed Configuration"]) {
+        await dialog.getByText(name, {exact: true}).first().click();
+        await expectNoHorizontalOverflow(dialog);
+      }
+      const approve = dialog.getByRole("button", {name: "Approve Once"});
+      await expect(approve).toBeInViewport({ratio: 1});
+      await approve.click();
+      await expect(dialog.getByRole("alert")).toBeVisible();
+      await approve.click();
+      await expect(page.getByText("Update Automations ran once.", {exact: true})).toBeVisible();
+    }
+  });
+}

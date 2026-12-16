@@ -140,8 +140,8 @@ deleted. These settings are owner-only.
   from thread discovery and authorization, since standing scheduled work, a converted role, an
   adopted session or a fork (materialized on the runner without that session creation) would run
   outside these limits. To propose a recurring automation (standalone session or scheduled
-  Orchestrator campaign), use `auto_propose` for owner approval in Wollipog. The owner can still do
-  any of these directly.
+  Orchestrator campaign), use `auto_propose` for owner approval in Wollipog. Use `auto_edit` to
+  change existing schedules. The owner can still do any of these directly.
 - `usage` on the thread view reports both limits and what the thread has used of them.
   `launchedSessionIds` lists the thread-budgeted work, and `launchedCampaignIds` lists its
   independent campaign roots.
@@ -388,3 +388,35 @@ confirmation endpoint.
    `[Wollipog Owner Confirmation]` message with the Automation ID and can verify the saved
    configuration and next occurrence with `command_get` and `auto_get` without firing a test run.
    An older web client cannot approve an automation through the legacy confirmation endpoint.
+
+### Editing Existing Automations
+
+Call `auto_get` for each schedule. Use its ID and revision with `auto_edit`. Each entry
+replaces only the named top-level fields. Supply nested fields such as `action` in full,
+starting with the saved configuration. For campaigns, use the configured delegation and
+Full Control operations. Copying effective decision owners into delegation can change authority.
+
+```json
+{
+  "commandId": "weekly-review-1",
+  "updates": [
+    {"automationId": "auto_example1", "expectedRevision": 3, "changes": {"cron": "0 8 * * 1"}},
+    {"automationId": "auto_example2", "expectedRevision": 7, "changes": {"enabled": false}}
+  ]
+}
+```
+
+A thread can change names and notification routing under its standing grant. Execution changes
+require the owner's **Approve Once** on **Update Automations**. Select **Review Automation** in
+the thread or Inbox to compare settings, targets, permissions, decision owners and upcoming runs.
+The review covers every member of the batch (up to ten distinct schedules, subject to the
+confirmation size limit). A newer proposal in the thread for any member supersedes the pending batch.
+
+Approval applies all edits in place together. Scheduled campaigns still require a single trusted
+author. Pausing rejects pending trigger deliveries. Running campaigns keep their original settings.
+A denied, expired or superseded proposal, a changed revision or a change to the reviewed authorization
+leaves the whole batch unapplied. Use a new command ID for a revised proposal.
+
+After an interruption, reconcile the same command ID with `command_get`. A successful receipt
+lists the saved IDs and revisions in `automationRevisions`. Use `auto_get` to compare each revision,
+`automation.nextFireAt` (absent while paused) and `effectiveCampaign` without launching work.
