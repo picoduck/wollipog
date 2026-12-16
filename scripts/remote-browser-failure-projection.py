@@ -54,8 +54,8 @@ def checkbox_diagnostics(result):
             hit = state.get("interceptor")
             if isinstance(hit, dict):
                 clean["checkbox"]["interceptor"] = {
-                    "tagName": hit.get("tagName") if hit.get("tagName") in TAGS else None,
-                    "role": hit.get("role") if hit.get("role") in ROLES else None,
+                    "tagName": hit.get("tagName") if isinstance(hit.get("tagName"), str) and hit["tagName"] in TAGS else None,
+                    "role": hit.get("role") if isinstance(hit.get("role"), str) and hit["role"] in ROLES else None,
                     "dataTestId": "redacted" if hit.get("dataTestId") == "redacted" else None,
                 }
         projected.append(clean)

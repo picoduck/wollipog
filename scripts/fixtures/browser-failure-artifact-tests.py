@@ -253,6 +253,20 @@ class ArtifactTests(unittest.TestCase):
         self.assertEqual(data["status"], "timedOut")
         self.assertEqual(data["attemptErrorClass"], "TimeoutError")
 
+    def test_malformed_diagnostic_interceptor_does_not_discard_timeline(self):
+        doc = self.phone_report()
+        result = doc["suites"][0]["suites"][0]["specs"][0]["tests"][0]["results"][0]
+        result["stdout"].append({"text": "artifact-checkbox-diagnostic " + json.dumps({
+            "trigger": "failed", "roundTripMs": 1,
+            "checkbox": {"interceptor": {"tagName": [DIRTY], "role": {"secret": DIRTY}}}}) + "\n"})
+        self.report.write_text(json.dumps(doc))
+        self.assertEqual(self.collect()["failures"], 1)
+        data = json.loads((self.output / "synthetic-failure-1/remote-phone.json").read_text())
+        self.assertEqual(data["actions"][0]["outcome"], "failed")
+        self.assertEqual(data["checkboxDiagnostics"][1]["checkbox"]["interceptor"], {
+            "tagName": None, "role": None, "dataTestId": None})
+        self.assertNotIn(DIRTY, json.dumps(data))
+
 
 if __name__ == "__main__":
     unittest.main()
