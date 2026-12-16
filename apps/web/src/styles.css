@@ -7529,6 +7529,9 @@ body.shell-dock-dragging * {
   justify-content: flex-end;
   gap: var(--space-2);
 }
+.request-card-campaign-automation-deny:not(:disabled, [aria-disabled="true"], :hover, :active, :focus) {
+  border-color: var(--control-outline);
+}
 /* A tertiary option sits at the far left, apart from the rest (§3.2): a sign-in's Dismiss Recovery. */
 .request-card-foot > .request-card-tertiary { margin-right: auto; }
 /* The Inbox's Assistant Approvals (#4665): one request card above the Sessions list, a line for each
