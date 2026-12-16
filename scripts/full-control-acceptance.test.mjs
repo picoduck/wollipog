@@ -17,27 +17,124 @@ test("the concrete live proposal identifies missing empirical/authoritative inpu
   assert.equal(report.status, "blocked");
   assert.equal(report.liveExecutionAvailable, false);
   assert.equal(report.releaseAcceptanceProven, false);
-  assert.deepEqual(report.blockers, ["integrated_main_proof", "exact_media_profile_disclosure", "native_media_boundary", "accounted_native_review_profile", "normal_video_certification", "blind_oracle_namespace"]);
+  assert.deepEqual(report.blockers, ["integrated_main_proof", "exact_media_profile_disclosure", "native_media_boundary", "review_session_identity", "review_session_admission", "normal_video_certification", "blind_oracle_namespace"]);
 });
 
-test("filling JSON with fixture proof digests is still incapable of authorizing a real campaign", () => {
+function completeProposal() {
   const plan = proposal();
   plan.integration = { reviewedMainSha: "a".repeat(40), mergedPrerequisites:
     [2934, 2935, 2936, 2937, 2938, 2940, 1321, 1448, 1469].map((issue) => ({ issue, mergeCommitSha: "b".repeat(40) })) };
   plan.provider.media.capabilitiesSha256 = "c".repeat(64);
   Object.assign(plan.provider.media.nativeBoundary, enforcedBoundary(plan.provider.media.capabilitiesSha256));
-  Object.assign(plan.provider.codeReview, { controllerSha256: "d".repeat(64), executableSha256: "e".repeat(64), cliVersion: "fixture" });
+  Object.assign(plan.provider.codeReview, {
+    runnerId: "fixture-runner", agentId: "fixture-codex", accountProfile: "fixture",
+    model: "gpt-6.1-sol", effort: "high", roundBudget: 4,
+    advertisedModel: { id: "gpt-6.1-sol", efforts: ["medium", "high"] },
+    runnerProtocol: 420, controlPlaneProtocol: 420, configuration: true, capabilitiesSha256: "d".repeat(64),
+  });
   plan.oracle.namespaceProbeSha256 = "f".repeat(64);
   plan.evidence.normalVideoCertification = { proofId: "fixture-proof", proofSha256: "a".repeat(64),
     capabilitiesSha256: plan.provider.media.capabilitiesSha256, separateOperatorReservationId: "fixture-reservation",
     completedBeforeAuthorization: true };
-  const report = inspectLivePlan(plan);
+  return plan;
+}
+
+test("filling JSON with fixture inputs is still incapable of authorizing a real campaign", () => {
+  const report = inspectLivePlan(completeProposal());
   assert.equal(report.planComplete, true);
+  assert.equal(report.releaseAcceptanceProven, false);
   assert.equal(report.status, "blocked");
   assert.equal(report.liveExecutionAvailable, false);
   assert.ok(report.requiredIndependentChecks.includes("authenticated_human_envelope"));
   assert.ok(report.requiredIndependentChecks.includes("actual_media_and_cost_proof"));
-  assert.ok(report.requiredIndependentChecks.includes("review_session_plan_migration"));
+  for (const check of ["actual_review_session_admission", "verified_review_session_identity_and_verdict",
+    "settled_review_session_usage"]) assert.ok(report.requiredIndependentChecks.includes(check), check);
+  assert.ok(!report.requiredIndependentChecks.includes("review_session_plan_migration"));
+});
+
+test("a historical plan or mixed native-job profile cannot supply managed review admission", () => {
+  const historical = { profile: "native_opus_5_5_high_read_only", accountProfile: "fixture", cliVersion: "fixture",
+    controllerSha256: "d".repeat(64), executableSha256: "e".repeat(64) };
+  const plan = completeProposal();
+  plan.version = 1;
+  assert.deepEqual(inspectLivePlan(plan).blockers, ["plan_format"]);
+  plan.provider.codeReview = historical;
+  delete plan.evidence.codeReview;
+  assert.deepEqual(inspectLivePlan(plan).blockers, ["plan_format", "review_session_identity",
+    "review_session_admission", "review_session_verdict_evidence", "review_session_usage_evidence"]);
+  const mixed = completeProposal();
+  Object.assign(mixed.provider.codeReview, historical);
+  assert.deepEqual(inspectLivePlan(mixed).blockers, ["review_session_admission"]);
+});
+
+test("the configured cross-model identity and bounded review session admission are independently required", () => {
+  const invalid = {
+    review_session_identity: {
+      harness: "claude-code", driver: "claude-code", runnerId: " ", agentId: 123, accountProfile: "",
+      model: "gpt-5-codex", effort: "low", advertisedModel: { id: "gpt-6.1-sol", efforts: "high" },
+      capabilitiesSha256: "short",
+    },
+    review_session_admission: {
+      route: "campaign_review_job", runnerProtocol: 231, controlPlaneProtocol: 253, configuration: false, snapshot: "working_tree",
+      roundBudget: 33, attemptsPerRound: 3, accounting: "external", unpriced: "continue", reserveBeforeLaunch: false,
+    },
+  };
+  for (const [code, fields] of Object.entries(invalid)) {
+    for (const [key, value] of Object.entries(fields)) {
+      const plan = completeProposal();
+      plan.provider.codeReview[key] = value;
+      assert.deepEqual(inspectLivePlan(plan).blockers, [code], key);
+      delete plan.provider.codeReview[key];
+      assert.deepEqual(inspectLivePlan(plan).blockers, [code], key);
+    }
+  }
+  const plan = completeProposal();
+  plan.provider.codeReview.advertisedModel.hidden = true;
+  assert.deepEqual(inspectLivePlan(plan).blockers, ["review_session_identity"]);
+  plan.provider.codeReview.model = plan.provider.root.model;
+  plan.provider.codeReview.advertisedModel = { id: plan.provider.root.model, efforts: ["high"] };
+  plan.provider.codeReview.roundBudget = 0;
+  assert.deepEqual(inspectLivePlan(plan).blockers, ["review_session_identity", "review_session_admission"]);
+});
+
+test("OpenAI family detection accepts bare and mixed-case model IDs but the catalog match stays exact", () => {
+  const plan = completeProposal();
+  const review = plan.provider.codeReview;
+  for (const model of ["o3", "codex", "GPT-5", "openai/O4"]) {
+    review.model = review.advertisedModel.id = model;
+    assert.deepEqual(inspectLivePlan(plan).blockers, [], model);
+  }
+  review.model = "openai/o4";
+  assert.deepEqual(inspectLivePlan(plan).blockers, ["review_session_identity"]);
+});
+
+test("the plan must collect exact attempt, vote and usage records even for the follow-up", () => {
+  for (const [group, required, code] of [
+    ["reviewSession", ["requesterSessionId", "reviewSessionId", "pullRequest", "headSha", "round", "validated", "verdict"],
+      "review_session_verdict_evidence"],
+    ["session", ["id", "model", "effort", "toolCallCount", "tokensIn", "tokensOut", "costUsd", "costSource"],
+      "review_session_usage_evidence"],
+    ["campaign", ["allocation", "campaignBudgetDispatch", "campaignBudgetCheckpoint", "actual", "outstanding"],
+      "review_session_usage_evidence"],
+  ]) {
+    const plan = completeProposal();
+    const evidence = plan.evidence.codeReview;
+    const fields = evidence[group];
+    for (const field of required) {
+      evidence[group] = fields.map(name => name === field ? "legacyJobId" : name);
+      assert.deepEqual(inspectLivePlan(plan).blockers, [code], field);
+    }
+    evidence[group] = fields.join(",");
+    assert.deepEqual(inspectLivePlan(plan).blockers, [code], group);
+  }
+  const plan = completeProposal();
+  const evidence = plan.evidence.codeReview;
+  evidence.coverage = "successful_only";
+  evidence.reconcileFinalCheckpoint = false;
+  assert.deepEqual(inspectLivePlan(plan).blockers, ["review_session_verdict_evidence", "review_session_usage_evidence"]);
+  evidence.coverage = proposal().evidence.codeReview.coverage;
+  evidence.requireVerifiedUpvoteOnMergeHead = false;
+  assert.ok(inspectLivePlan(plan).blockers.includes("review_session_verdict_evidence"));
 });
 
 test("native schema, image modality and added dynamic tools cannot replace an enforced media boundary", () => {
@@ -185,6 +282,10 @@ test("every prepared matrix path exists and browser/provider coverage is explici
   }
   assert.deepEqual(recovery.pending, ["actual-integrated-steering-recovery",
     "actual-integrated-descendant-decision-inspection"]);
+  const reviews = acceptanceMatrix.find((suite) => suite.id === "budget-and-review-sessions");
+  assert.ok(reviews.files.includes("apps/runner/src/session-manager-review.test.ts"));
+  assert.ok(reviews.pending.includes("actual-managed-review-session-dispatch"));
+  assert.ok(reviews.pending.includes("actual-review-session-usage-settlement"));
   const handoffs = acceptanceMatrix.find((suite) => suite.id === "operator-handoffs");
   for (const issue of [4137, 3715, 3810]) {
     assert.ok(handoffs.pending.some((item) => item.startsWith(`#${issue}-`)), `#${issue} still needs live evidence`);
@@ -255,6 +356,11 @@ test("CLI rejects live execution and malformed plans without echoing private inp
     const checked = run(["check-plan", file]);
     assert.equal(checked.status, 2);
     assert.equal(JSON.parse(checked.stdout).status, "blocked");
+    writeFileSync(file, JSON.stringify(completeProposal()));
+    const filled = run(["check-plan", file]);
+    assert.equal(filled.status, 2);
+    assert.deepEqual(JSON.parse(filled.stdout), inspectLivePlan(completeProposal()));
+    assert.ok(!filled.stdout.includes("fixture-runner"));
     writeFileSync(file, "x".repeat(256 * 1024 + 1));
     assert.equal(run(["check-plan", file]).status, 2);
     if (process.platform !== "win32" && existsSync("/dev/zero")) {
