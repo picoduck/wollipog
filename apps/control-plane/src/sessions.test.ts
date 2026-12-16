@@ -8613,7 +8613,8 @@ test("Guardian-direct merge receipts consume once and fail closed across every c
     }
   });
 
-  await t.test("outer-boundary same-turn enqueue without a Guardian receipt consumes once and unblocks verification (#3889)", async () => {
+  const reconcileSquash = async (laterTurn: boolean) => {
+    const { parseWorktreePullRequestState } = await import("../../runner/src/worktree.js");
     const { CodexAppServerDriver } = await import("../../runner/src/drivers/codex-app-server.js");
     const { SessionManager } = await import("../../runner/src/session-manager.js");
     const { db, hub, svc, child, parent, arm } = setup();
@@ -8641,11 +8642,20 @@ test("Guardian-direct merge receipts consume once and fail closed across every c
       const manager = Object.create(SessionManager.prototype);
       Object.assign(manager, {
         store: { readMeta: () => ({ driver: "codex-app-server", agentSessionId: "thread-1",
-          repoPath: "/fixture", logEpoch: 0 }), readEvents: () => [] },
+          worktreePath: laterTurn ? "/reclaimed" : "/active", repoPath: "/fixture", logEpoch: 0 }), readEvents: () => [] },
         active: new Map([[child.id, { client: driver }]]),
       });
-      let forgeHead = armed.snapshot.headSha;
-      manager.resolveWorktreePullRequestState = async () => ({ state: "merged", headOid: forgeHead });
+      const canonicalUrl = "https://github.com/PicoDuck/Wollipog/pull/3889";
+      const forge = { url: canonicalUrl, state: "OPEN", headRefOid: armed.snapshot.headSha,
+        mergeCommit: null as { oid: string } | null };
+      manager.resolveWorktreePullRequestState = async (path: string, url: string) => {
+        if (path === "/reclaimed") return null;
+        const proof = parseWorktreePullRequestState(JSON.stringify(forge), url);
+        if (path === "/fixture" && !laterTurn && proof) {
+          assert.fail("a contrary observation from the active worktree must not trigger a second read");
+        }
+        return proof;
+      };
       let requests = 0;
       hub.requestHandler = async (message) => {
         assert.equal(message.type, "reconcile_workflow_action");
@@ -8656,24 +8666,45 @@ test("Guardian-direct merge receipts consume once and fail closed across every c
       };
       const retry = () => svc.reconcileWorkflowDecision(child.id, armed.decision.occurrenceId,
         { resourceSnapshot: armed.snapshot }, () => true);
-      forgeHead = "f".repeat(40);
-      assert.equal((await retry()).status, 409, "even a real successful command needs the approved merged head");
-      assert.equal(db.workflowDecisionByOccurrence(armed.decision.occurrenceId)?.status, "approved");
-      forgeHead = armed.snapshot.headSha;
+      const refused = async (reason: RegExp) => {
+        const result = await retry();
+        assert.equal(result.status, 409);
+        assert.match(result.error!, reason);
+        assert.equal(db.workflowDecisionByOccurrence(armed.decision.occurrenceId)?.status, "approved");
+      };
+      await refused(/state.*OPEN/);
+      forge.state = "MERGED";
+      forge.mergeCommit = { oid: "f".repeat(40) };
+      forge.headRefOid = "";
+      await refused(/head SHA.*unavailable/);
+      forge.headRefOid = "b".repeat(40);
+      await refused(new RegExp(`head SHA.*${forge.headRefOid}`));
+      forge.url = "https://github.com/picoduck/wollipog/pull/3890";
+      forge.headRefOid = armed.snapshot.headSha;
+      await refused(/state.*unavailable/);
+      forge.url = canonicalUrl;
+      if (laterTurn) {
+        turn.status = "completed";
+        hub.setSessionQueue(child.id, [], false, "session-turn-2");
+      }
       const result = await retry();
       assert.ok(result.ok, result.error);
-      assert.equal(result.data?.status, "consumed", "the active provider turn need not finish first");
+      assert.equal(result.data?.status, "consumed", "only the original head proves the squash merge");
       turn.status = "completed";
       hub.setSessionQueue(child.id, [], false, "session-turn-2");
+      const beforeReplay = requests;
       assert.equal((await retry()).status, 409, "unchanged next-turn retry cannot consume twice");
-      assert.equal(requests, 2, "consumed occurrence rejects before asking the runner again");
+      assert.equal(requests, beforeReplay, "consumed occurrence rejects before asking the runner again");
       svc.onSessionStatus(child.id, "idle");
       const report = db.appendEvent(child.id, { kind: "agent_message", text: "Delivered.", final: true }, Date.now());
       const verified = svc.verifyCampaignChild(parent.id, { childSessionId: child.id,
         reportEventSeq: report.seq, followUpsAccounted: true });
       assert.ok(verified.ok, verified.error);
     } finally { db.close(); }
-  });
+  };
+  await t.test("same-turn squash enqueue without a Guardian receipt consumes once and unblocks verification (#3889)",
+    () => reconcileSquash(false));
+  await t.test("a later turn reconciles a squash merge after worktree reclamation (#5149)", () => reconcileSquash(true));
 
   await t.test("a same-head re-enqueue reconciles the landed occurrence and supersedes the ejected one (#3991)", async () => {
     const { CodexAppServerDriver } = await import("../../runner/src/drivers/codex-app-server.js");
