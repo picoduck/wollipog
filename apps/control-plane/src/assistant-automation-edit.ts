@@ -86,7 +86,8 @@ export function registerAssistantAutomationEdit(operations: AssistantOperations,
       sql.exec("BEGIN IMMEDIATE");
       try {
         const now = deps.now?.() ?? Date.now();
-        if (approvedId && (db.assistantOwnerConfirmations.get(approvedId)?.expiresAt ?? 0) <= now) {
+        const approval = approvedId ? db.assistantOwnerConfirmations.get(approvedId) : undefined;
+        if (approvedId && (approval?.expiresAt ?? 0) <= now) {
           throw new AssistantRefusal("The automation edit approval expired. Request a fresh review.");
         }
         const target = resolveTarget(args);
@@ -132,6 +133,7 @@ export function registerAssistantAutomationEdit(operations: AssistantOperations,
         let reviewed: AssistantAutomationEdit[] = [];
         if (!metadataOnly.every(Boolean)) {
           const bindings: string[] = [];
+          const priorReview = approval?.automationEdit;
           reviewed = updates.map((update, index) => {
             const { automationId, before, after } = update;
             const isAuthor = db.automationSoleHumanAuthor(automationId, true) === owner.userId;
@@ -141,7 +143,11 @@ export function registerAssistantAutomationEdit(operations: AssistantOperations,
             // but the owner must be able to stop a schedule whose installation no longer works.
             if (before.enabled && !after.enabled &&
               assistantRequestDigest({ ...before, enabled: false }) === assistantRequestDigest(after)) {
-              return { ...update, beforeCampaign: beforeCampaign ?? undefined, effectiveTargets: [], nextFireAt: null };
+              // A tick advances the clock without editing the schedule. Keep the time
+              // shown on the card for the digest. The only approved outcome is paused.
+              const prior = priorReview?.updates[index];
+              return { ...update, beforeNextFireAt: prior ? prior.beforeNextFireAt : update.beforeNextFireAt,
+                beforeCampaign: beforeCampaign ?? undefined, effectiveTargets: [], nextFireAt: null };
             }
             if (after.action.kind === "create_session" && after.action.request.campaign && !isAuthor) {
               throw new AssistantRefusal("This campaign needs a single trusted author. Review its history and recreate it.");
@@ -159,7 +165,6 @@ export function registerAssistantAutomationEdit(operations: AssistantOperations,
             return { ...update, after: unchangedTargets ? after : spec, effectiveTargets, beforeCampaign: beforeCampaign ?? undefined,
               campaign: campaign ?? undefined, nextFireAt: metadataOnly[index] ? update.beforeNextFireAt : spec.enabled ? nextCronFire(spec.cron, spec.timezone, now) : null };
           });
-          const priorReview = approvedId && db.assistantOwnerConfirmations.get(approvedId)?.automationEdit;
           if (priorReview && reviewed.some((item, i) => item.nextFireAt !== priorReview.updates[i]?.nextFireAt ||
               item.beforeNextFireAt !== priorReview.updates[i]?.beforeNextFireAt)) {
             throw new AssistantRefusal("The next scheduled occurrence changed. Request a fresh review.");

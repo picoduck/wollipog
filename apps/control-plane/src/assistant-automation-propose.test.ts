@@ -449,6 +449,36 @@ test("auto_edit refuses a changed occurrence but permits an approved pause after
   } finally { await h.close(); }
 });
 
+test("auto_edit permits a pure pause after a scheduler tick, but rechecks other edits", async () => {
+  const h = await harness();
+  try {
+    const pause = seed(h, h.standaloneSpec({cron: "* * * * *"}));
+    const edit = seed(h, h.standaloneSpec({cron: "* * * * *"}));
+    const propose = async (commandId: string, schedule: typeof pause, changes: Partial<AutomationSpec>) => {
+      await h.call("auto_edit", {commandId, updates: [{...schedule, changes}]});
+      return h.pending().find(card => card.target.id === schedule.automationId)!;
+    };
+    const pauseCard = await propose("pause", pause, {enabled: false});
+    const editCard = await propose("change", edit, {enabled: false, cron: "0 9 * * 1"});
+    const due = pauseCard.automationEdit!.updates[0]!.beforeNextFireAt!;
+    h.advance(due - h.now());
+    h.automations.tick(h.now());
+    for (const schedule of [pause, edit]) {
+      const fired = h.db.getAutomation(schedule.automationId)!;
+      assert.equal(fired.nextFireAt, due + 60_000);
+      assert.equal(fired.revision, schedule.expectedRevision);
+    }
+    const result = await approveEdit(h, pauseCard);
+    assert.equal(result.status, "executed", result.outcome?.reason);
+    assert.equal(h.db.getAutomation(pause.automationId)!.nextFireAt, undefined);
+    assert.equal(h.db.listAutomationExecutions(pause.automationId).length, 1);
+    const stale = await approveEdit(h, editCard);
+    assert.equal(stale.status, "refused");
+    assert.match(stale.outcome?.reason ?? "", /occurrence/);
+    assert.equal(h.db.getAutomation(edit.automationId)!.enabled, true);
+  } finally { await h.close(); }
+});
+
 test("auto_edit preserves a live campaign, occurrence snapshot and history", async () => {
   const h = await harness();
   try {
