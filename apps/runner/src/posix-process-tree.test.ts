@@ -573,30 +573,111 @@ test("listLinuxProcesses handles hidepid=1 EACCES per-PID, fails closed on owned
   assert.ok(ownedRuntime.signals.some(([pid, sig]) => pid === 43 && sig === "SIGKILL"), "inaccessible unreaped root receives SIGKILL");
 });
 
-test("listLinuxProcesses revalidates parents after scanning to prevent mixed-generation PID reuse (CR-3.3)", async () => {
+test("listLinuxProcesses revalidates parents after scanning to prevent mixed-generation PID reuse while retaining exiting parent edges (CR-3.3, CR-4.3, CR-4.4)", async () => {
   const mkStat = (pid: number, ppid: number, start: string) =>
     `${pid} (proc-${pid}) S ${ppid} 0 0 0 0 ${0x00400000} ${Array.from({ length: 12 }, () => "0").join(" ")} ${start} 4096\n`;
 
+  // CR-3.3: old owned parent recycled mid-scan cannot adopt replacement's foreign child.
   let parentReads = 0;
-  const table = await listLinuxProcesses("/proc", {
+  const recycledOwnedTable = await listLinuxProcesses("/proc", {
     readdir: async () => ["100", "300"],
     readStat: async (pid) => {
       if (pid === 100) {
         parentReads++;
-        // First read sees old owned parent (start=1000); post-scan revalidation sees recycled parent (start=2000).
         return mkStat(100, 1, parentReads === 1 ? "1000" : "2000");
       }
       if (pid === 300) return mkStat(300, 100, "2001");
       throw Object.assign(new Error("gone"), { code: "ENOENT" });
     },
   });
-
-  assert.equal(table.get(100)?.startedAt, "2000", "revalidation updates the recycled parent's start stamp");
-  const owned = new Map<number, PosixProcessIdentity>([
+  assert.equal(recycledOwnedTable.get(100)?.startedAt, "2000");
+  const ownedOld = new Map<number, PosixProcessIdentity>([
     [100, { pid: 100, ppid: 1, state: "S", startedAt: "1000" }],
   ]);
-  assert.equal(extendOwnedProcessTree(owned, table), 0, "foreign child of recycled parent is never adopted");
-  assert.equal(owned.has(300), false);
+  assert.equal(extendOwnedProcessTree(ownedOld, recycledOwnedTable), 0, "foreign child of recycled parent is never adopted");
+  assert.equal(ownedOld.has(300), false);
+
+  // CR-4.3: foreign parent PID 200 recycled into a new descendant of owned root 100 must adopt 200
+  // without attaching old foreign child 300 from pass 1.
+  let foreignReads = 0;
+  const recycledForeignTable = await listLinuxProcesses("/proc", {
+    readdir: async () => ["100", "200", "300"],
+    readStat: async (pid) => {
+      if (pid === 100) return mkStat(100, 1, "900");
+      if (pid === 300) return mkStat(300, 200, "1001");
+      if (pid === 200) return mkStat(200, ++foreignReads === 1 ? 1 : 100, foreignReads === 1 ? "1000" : "2000");
+      throw Object.assign(new Error("gone"), { code: "ENOENT" });
+    },
+  });
+  const ownedRoot = new Map<number, PosixProcessIdentity>([
+    [100, { pid: 100, ppid: 1, state: "S", startedAt: "900" }],
+  ]);
+  extendOwnedProcessTree(ownedRoot, recycledForeignTable);
+  assert.equal(ownedRoot.has(200), true, "new provider descendant on recycled PID 200 is adopted");
+  assert.equal(ownedRoot.has(300), false, "old foreign child 300 is never transferred to recycled PID 200");
+
+  // CR-4.4: tracked parent exiting cleanly (ENOENT) before recheck retains its pass-1 link to its detached helper.
+  let exitingParentReads = 0;
+  const exitingParentTable = await listLinuxProcesses("/proc", {
+    readdir: async () => ["100", "300"],
+    readStat: async (pid) => {
+      if (pid === 100) {
+        if (++exitingParentReads === 1) return mkStat(100, 1, "900");
+        throw Object.assign(new Error("gone"), { code: "ENOENT" });
+      }
+      if (pid === 300) return mkStat(300, 100, "905");
+      throw Object.assign(new Error("gone"), { code: "ENOENT" });
+    },
+  });
+  const ownedExiting = new Map<number, PosixProcessIdentity>([
+    [100, { pid: 100, ppid: 1, state: "S", startedAt: "900" }],
+  ]);
+  assert.equal(extendOwnedProcessTree(ownedExiting, exitingParentTable), 1, "exiting parent's observed link to helper is retained");
+  assert.equal(ownedExiting.has(300), true);
+});
+
+test("an older close scan cannot prune a markerless child learned by a newer monitor scan (CR-4.2)", async (t) => {
+  const owner = {};
+  const parent = { pid: 101, ppid: 1, state: "S", startedAt: "parent-start" };
+  const child = { pid: 102, ppid: parent.pid, state: "S", startedAt: "child-start" };
+  const reparented = { pid: 102, ppid: 1, state: "S", startedAt: "child-start" };
+  let releaseClose!: () => void;
+  const closeBlocked = new Promise<void>((resolve) => { releaseClose = resolve; });
+  let markerCall = 0;
+
+  const runtime = scriptedRuntime([
+    processTable(parent),
+    processTable(reparented),
+    processTable(reparented),
+    processTable(),
+    processTable(),
+  ]);
+  runtime.listMarkers = async () => {
+    if (++markerCall === 1) {
+      await closeBlocked;
+      return new Map([["owner-b", new Set([parent.pid])]]);
+    }
+    return new Map();
+  };
+  const boundary = new PosixProcessBoundary(parent.pid, owner, "owner-b", runtime);
+  t.after(async () => { await Promise.all(terminatePosixProcessBoundaries(owner)); });
+  // Seed parent before close starts, then pause close during its marker read while a newer monitor learns `child`.
+  (boundary as unknown as { owned: Map<number, PosixProcessIdentity> }).owned.set(parent.pid, parent);
+  boundary.markRootExited();
+
+  const closePromise = boundary.releaseIfEmpty();
+  await Promise.resolve();
+  boundary.extend(processTable(parent, child), undefined, Number.MAX_SAFE_INTEGER);
+  releaseClose();
+  assert.equal(await closePromise, false);
+
+  const disposal = terminatePosixProcessBoundaries(owner);
+  assert.equal(disposal.length, 1);
+  assert.deepEqual(await Promise.all(disposal), [true]);
+  assert.ok(
+    runtime.signals.some(([pid, signal]) => pid === child.pid && signal === "SIGTERM"),
+    "older close scan preserved markerless child learned by newer monitor scan",
+  );
 });
 
 test("computeMonitorDelayMs preserves start-to-start cadence under slow enumerations (CR-3.5)", () => {

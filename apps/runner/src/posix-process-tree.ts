@@ -68,11 +68,24 @@ export function parseLinuxProcStat(pid: number, raw: string): PosixProcessIdenti
  * any boundary whose own unreaped root or tracked PID appears here fails closed. */
 const tableInaccessiblePids = new WeakMap<PosixProcessTable, Set<number>>();
 
+/** Side-table of parent PIDs whose start stamp changed during post-scan revalidation. Pass-1
+ * child rows referencing a recycled parent PID must not be attached to the new identity. */
+const tableRecycledParentPids = new WeakMap<PosixProcessTable, Set<number>>();
+
 function recordTableInaccessiblePid(table: PosixProcessTable, pid: number): void {
   let set = tableInaccessiblePids.get(table);
   if (!set) {
     set = new Set<number>();
     tableInaccessiblePids.set(table, set);
+  }
+  set.add(pid);
+}
+
+function recordTableRecycledParentPid(table: PosixProcessTable, pid: number): void {
+  let set = tableRecycledParentPids.get(table);
+  if (!set) {
+    set = new Set<number>();
+    tableRecycledParentPids.set(table, set);
   }
   set.add(pid);
 }
@@ -154,14 +167,17 @@ export async function listLinuxProcesses(
         const original = table.get(ppid);
         if (!original) return;
         const rechecked = await readLinuxProcessStatInternal(ppid, procRoot, io);
-        if (rechecked.kind === "gone") {
-          table.delete(ppid);
-        } else if (rechecked.kind === "inaccessible") {
+        if (rechecked.kind === "inaccessible") {
           table.delete(ppid);
           recordTableInaccessiblePid(table, ppid);
-        } else if (rechecked.identity.startedAt !== original.startedAt) {
+        } else if (rechecked.kind === "ok" && rechecked.identity.startedAt !== original.startedAt) {
+          // PID was recycled mid-scan: publish the replacement identity (so its own parent link
+          // remains visible) and invalidate pass-1 child edges pointing at this recycled PID.
           table.set(ppid, rechecked.identity);
+          recordTableRecycledParentPid(table, ppid);
         }
+        // On `gone` (ENOENT/ESRCH), keep the pass-1 row for this snapshot so a detached helper
+        // whose parent exited between pass 1 and pass 2 still links through its observed parent.
       }));
     }
   }
@@ -371,8 +387,10 @@ export function ownsPosixRootProcessGroup(
 
 /** Build a parent-PID adjacency index once per process table so multi-boundary extension runs in O(N). */
 export function buildProcessChildrenIndex(table: PosixProcessTable): PosixProcessChildrenIndex {
+  const recycledParents = tableRecycledParentPids.get(table);
   const index: PosixProcessChildrenIndex = new Map();
   for (const process of table.values()) {
+    if (recycledParents?.has(process.ppid)) continue;
     let children = index.get(process.ppid);
     if (!children) {
       children = [];
@@ -381,6 +399,12 @@ export function buildProcessChildrenIndex(table: PosixProcessTable): PosixProces
     children.push(process);
   }
   return index;
+}
+
+function childPredatesLinuxParent(parent: PosixProcessIdentity, child: PosixProcessIdentity): boolean {
+  return LINUX_START_TICKS.test(parent.startedAt) &&
+    LINUX_START_TICKS.test(child.startedAt) &&
+    BigInt(child.startedAt) < BigInt(parent.startedAt);
 }
 
 /** Add every descendant of any already-owned live process. Starting from the whole owned set lets
@@ -403,7 +427,7 @@ export function extendOwnedProcessTree(
     const children = index.get(parent.pid);
     if (!children) continue;
     for (const child of children) {
-      if (owned.has(child.pid)) continue;
+      if (owned.has(child.pid) || childPredatesLinuxParent(parent, child)) continue;
       owned.set(child.pid, child);
       added++;
       queue.push(child);
@@ -585,7 +609,7 @@ export interface PosixProcessBoundaryTestRuntime {
 
 export class PosixProcessBoundary {
   private readonly owned = new Map<number, PosixProcessIdentity>();
-  private lastFreshSnapshotSeq = 0;
+  private lastAppliedSnapshotSeq = 0;
   private releaseCheck?: Promise<boolean>;
   private released = false;
   private rootClosed = false;
@@ -670,7 +694,6 @@ export class PosixProcessBoundary {
     // inherited marker may add identities.
     const root = table.get(this.rootPid);
     if (root && !this.rootExited && !this.owned.has(this.rootPid)) this.owned.set(this.rootPid, root);
-    this.lastFreshSnapshotSeq = Math.max(this.lastFreshSnapshotSeq, seq);
     this.extend(table, undefined, seq);
     return table;
   }
@@ -706,12 +729,14 @@ export class PosixProcessBoundary {
       changed = true;
     }
     if (extendOwnedProcessTree(this.owned, table, childrenByPpid) > 0) changed = true;
-    // Never prune identities using a snapshot that predates a newer refreshFresh() scan (which may
-    // have learned a markerless descendant whose parent exited before the older monitor finished),
-    // and never prune an owned PID whose /proc/<pid>/stat was inaccessible (hidepid=1 EACCES).
+    // Never prune identities using a snapshot that predates a newer applied scan (either monitor
+    // or refreshFresh), and never prune an owned PID whose /proc/<pid>/stat was inaccessible.
     const allowPrune = snapshotSeq !== undefined
-      ? snapshotSeq >= this.lastFreshSnapshotSeq
-      : this.lastFreshSnapshotSeq === 0;
+      ? snapshotSeq >= this.lastAppliedSnapshotSeq
+      : this.lastAppliedSnapshotSeq === 0;
+    if (snapshotSeq !== undefined) {
+      this.lastAppliedSnapshotSeq = Math.max(this.lastAppliedSnapshotSeq, snapshotSeq);
+    }
     if (allowPrune) {
       const inaccessible = tableInaccessiblePids.get(table);
       // A dead identity cannot acquire new children. Prune it after extending the live tree so
@@ -774,7 +799,7 @@ export class PosixProcessBoundary {
   releaseFromMonitor(table: PosixProcessTable, snapshotSeq?: number): void {
     // A shared monitor read can predate the post-close marker scan even if it finishes afterward.
     // Its empty tracked set is only a reason to check again, never proof that marked work is gone.
-    if (snapshotSeq !== undefined && snapshotSeq < this.lastFreshSnapshotSeq) return;
+    if (snapshotSeq !== undefined && snapshotSeq < this.lastAppliedSnapshotSeq) return;
     if (!this.rootClosed || this.releaseCheck || this.terminating || this.released ||
         liveOwned(this.owned, table).length > 0 || this.hasInaccessibleTrackedPid(table)) return;
     void this.releaseIfEmpty();
