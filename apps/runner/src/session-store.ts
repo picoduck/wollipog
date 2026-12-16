@@ -130,6 +130,9 @@ export interface LocationHistoryEntry {
 
 /** A session's persisted metadata (superset of the protocol SessionSnapshot with runner-only fields). */
 export interface SessionMeta {
+  /** Logical byte length through seq after a gap-checked append. Legacy writers could skip a
+   * missing sequence, even far behind the last sparse checkpoint. Validate those logs once. */
+  contiguousHistoryBytes?: number;
   /** Derived semantic anchor in the local log; never a CP event identity. Missing after an
    * upgrade until ordinary append/index maintenance proves it. A read never scans the whole log. */
   historyTurnAnchor?: { logEpoch: number; seq: number; throughSeq: number };
@@ -787,6 +790,8 @@ interface SessionEventProjectionIndex {
   completeBytes: number;
   omittedSeqs: number[];
 }
+
+const HISTORY_GAP_ACTION = "Restore the missing events from a verified copy before retrying (docs/session-history-recovery.md).";
 
 class HistoryStoreError extends Error {
   constructor(readonly code: SessionHistoryPageErrorCode, message: string) {
@@ -1462,6 +1467,7 @@ export class SessionStore {
           ...disk,
           ...durableDelta,
           seq: 0,
+          contiguousHistoryBytes: undefined,
           preview: null,
           logEpoch: intent.nextEpoch,
           updatedAt: Date.now(),
@@ -1531,6 +1537,12 @@ export class SessionStore {
   /** Immediate durable write. Callers must have FOLDED any pending deltas into `meta`
    * (readMeta does) — this clears them and any scheduled flush. */
   private writeMeta(input: SessionMeta): SessionMeta {
+    // A critical patch consumes pending appends just like flush(). Sync their active file
+    // before publishing the sequence or accounting cursor, even during a background flush.
+    if (this.dirtyEventLogGen.has(input.sessionId)) {
+      this.fsyncFile(this.historyLayout(input.sessionId).active.path);
+      this.dirtyEventLogGen.delete(input.sessionId);
+    }
     // Store and cache only durable metadata, even if a caller hands back a launch object.
     const meta: SessionMeta = { ...input, env: {} };
     // Write to a temp file then rename, so a reader never sees a half-written meta.json.
@@ -1819,7 +1831,7 @@ export class SessionStore {
       if (!historySequenceFollows(expectedSeq, event.seq, prunedThrough)) {
         throw new HistoryStoreError(
           "history_corrupt",
-          `session history sequence is not contiguous at ${event.seq} (expected ${expectedSeq})`,
+          `session history sequence is not contiguous at ${event.seq} (expected ${expectedSeq}). ${HISTORY_GAP_ACTION}`,
         );
       }
       tailOffset = offset;
@@ -1847,7 +1859,7 @@ export class SessionStore {
       if (!historySequenceFollows(expectedSeq, event.seq, prunedThrough) || event.seq > throughSeq) {
         throw new HistoryStoreError(
           "history_corrupt",
-          `session history sequence is not contiguous at ${event.seq} (expected ${expectedSeq})`,
+          `session history sequence is not contiguous at ${event.seq} (expected ${expectedSeq}). ${HISTORY_GAP_ACTION}`,
         );
       }
       expectedSeq = event.seq + 1;
@@ -2149,7 +2161,7 @@ export class SessionStore {
       if (!historySequenceFollows(expectedSeq, event.seq, prunedThrough)) {
         throw new HistoryStoreError(
           "history_corrupt",
-          `session history sequence is not contiguous at ${event.seq} (expected ${expectedSeq})`,
+          `session history sequence is not contiguous at ${event.seq} (expected ${expectedSeq}). ${HISTORY_GAP_ACTION}`,
         );
       }
       if (event.seq === checkpoint.seq && offset !== checkpoint.offset) {
@@ -2429,6 +2441,7 @@ export class SessionStore {
     if (entry.syncEvents) {
       const dirtyGen = this.dirtyEventLogGen.get(id);
       const events = this.flushTarget(id, entry.epoch);
+      if (!events && dirtyGen !== undefined) throw new Error("Cannot sync pending session history");
       if (events) {
         await this.fsyncFileInBackground(events);
         if (dirtyGen !== undefined && this.dirtyEventLogGen.get(id) === dirtyGen) {
@@ -2492,13 +2505,9 @@ export class SessionStore {
   }
 
   private async fsyncFileInBackground(path: string): Promise<void> {
-    let handle: FileHandle;
-    try {
-      handle = await open(path, "r+");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return; // removed: nothing to make durable
-      throw error;
-    }
+    // Even ENOENT must take the synchronous retry path. Only a fresh read can distinguish
+    // a deleted session from a missing active file whose sequence must not be published.
+    const handle = await open(path, "r+");
     try { await handle.sync(); } finally { await handle.close(); }
   }
 
@@ -2687,6 +2696,10 @@ export class SessionStore {
       // Reconciliation re-derives the whole layout from disk; nothing cached may outlive it.
       this.historyLayoutCache.delete(id);
       let tail = this.historyTail(id, true);
+      if (tail.seq < meta.seq) {
+        throw new HistoryStoreError("history_corrupt",
+          `session history ends at ${tail.seq} but metadata records ${meta.seq}. ${HISTORY_GAP_ACTION}`);
+      }
       if (tail.completeBytes < tail.fileBytes) {
         // A crash can leave an incomplete JSON suffix. Appending onto it would corrupt the next
         // event; only bytes after the final newline are non-events, so remove them before continuing.
@@ -2703,7 +2716,7 @@ export class SessionStore {
         // complete append state. Rebuilding validates that exceptional authoritative prefix before
         // we mint another sequence. The normal indexed path stays bounded to its final checkpoint
         // interval rather than rescanning healthy history from byte zero on every lock burst.
-        tail = tail.seq === meta.seq
+        tail = tail.seq === meta.seq && (tail.seq === 0 || meta.contiguousHistoryBytes === tail.completeBytes)
           ? this.ensureHistoryIndex(id, epoch, tail)
           : this.rebuildHistoryIndex(id, epoch);
         let info = this.readHistoryIndexInfo(id, epoch);
@@ -2724,17 +2737,26 @@ export class SessionStore {
         // The index is derived and must never make a valid authoritative append fail. Structural
         // log errors still fail closed; index I/O is retried by the next paged read.
         if (error instanceof HistoryStoreError) throw error;
+        // Even if the index could not be opened, never bypass the legacy gap check.
+        this.scanHistoryPrefix(id, tail.completeBytes, () => {});
         this.checkpointCache.delete(id);
       }
       this.seqReconciled.add(id);
-      seq = Math.max(meta.seq, tail.seq) + 1;
+      seq = tail.seq + 1;
       offset = tail.completeBytes;
     } else {
       seq = meta.seq + 1;
     }
     const layout = this.appendHistoryLayout(id, epoch);
+    if (offset === undefined && meta.contiguousHistoryBytes !== undefined &&
+        layout.totalBytes !== meta.contiguousHistoryBytes) {
+      // A changed layout within this burst invalidates the fast path as well.
+      this.seqReconciled.delete(id);
+      return this.appendEvent(id, payload, ts);
+    }
     offset ??= layout.totalBytes;
     let ev: StoredEvent = { seq, ts, payload };
+    let contiguousHistoryBytes: number;
     try {
       // The reader refuses any record above its page budget, and one refused record makes the
       // whole session unreadable (#4288). Shorten an oversized record's bulky text before it is
@@ -2753,6 +2775,7 @@ export class SessionStore {
         ev = { seq, ts, payload: bounded };
         line = JSON.stringify(ev);
       }
+      contiguousHistoryBytes = offset + Buffer.byteLength(line) + 1;
       appendFileSync(layout.active.path, `${line}\n`);
     } catch (error) {
       // A failed write can leave a torn suffix. Reconcile the tail and layout from disk next time
@@ -2770,7 +2793,7 @@ export class SessionStore {
     const semanticPrompt = payload.kind === "user_message" && payload.deliveryIntent !== "steer" &&
       payload.commandInvocation === undefined;
     this.dirtyEventLogGen.set(id, this.nextDirtyEventLogGen++);
-    this.patchMetaLazy(id, { seq, updatedAt: ts,
+    this.patchMetaLazy(id, { seq, contiguousHistoryBytes, updatedAt: ts,
       ...((semanticPrompt || anchor?.logEpoch === epoch) ? { historyTurnAnchor: {
         logEpoch: epoch, seq: semanticPrompt ? seq : anchor!.seq, throughSeq: seq,
       } } : {}),
@@ -2778,12 +2801,101 @@ export class SessionStore {
     return ev;
   }
 
-  /**
-   * Next event seq. On the FIRST append for a session this process-lifetime, reconcile with the
-   * ndjson tail: a crash between an append and its debounced meta flush leaves meta.seq lagging
-   * the log, and blindly resuming from it would mint DUPLICATE seqs (which would corrupt the
-   * control plane's gap-free hydration cursor). Reading the tail once per session is cheap.
-   */
+  /** Offline repair under the runner data-directory lease, on a fresh store. Only insert
+   * independently verified records at proven gaps. Never replay them through the driver,
+   * adjust usage or rewrite surviving lines. A crash leaves the old or new active file and
+   * at worst a missing derived index, which normal reads rebuild. */
+  restoreHistoryGap(id: string, copy: {
+    sessionId: string; logEpoch: number; activeSha256: string; events: StoredEvent[];
+  }): number {
+    const meta = this.readDiskMetaRaw(id);
+    if (!meta || meta.sessionId !== id || copy.sessionId !== id || (meta.logEpoch ?? 0) !== copy.logEpoch ||
+        this.isDeleted(id) || existsSync(this.historyResetPath(id)) || existsSync(this.historyLegacyFencePath(id)) ||
+        !Number.isSafeInteger(meta.seq) || meta.seq < 0 || !Array.isArray(copy.events) || !copy.events.length) {
+      throw new Error("Invalid recovery scope or pending history transition");
+    }
+    const layout = this.historyLayout(id, copy.logEpoch);
+    const active = layout.active.path;
+    if (this.hashFile(active) !== copy.activeSha256) throw new Error("Damaged history has changed");
+    const pruned = layout.manifest?.retention?.throughSeq ?? 0;
+    const tmp = `${active}.${randomUUID()}.tmp`;
+    let fd: number | undefined;
+    try {
+      const out = openSync(tmp, "wx", 0o600);
+      fd = out;
+      let next = 1;
+      let inserted = 0;
+      const newline = Buffer.from("\n");
+      const fill = (until: number) => {
+        next = Math.max(next, pruned + 1);
+        while (next < until) {
+          const event = copy.events[inserted++];
+          if (!event || event.seq !== next || typeof event.payload?.kind !== "string") {
+            throw new Error(`Expected verified event ${next}`);
+          }
+          const line = Buffer.from(JSON.stringify(event));
+          if (line.length > HISTORY_PAGE_EVENT_BUDGET) throw new Error("Recovery event too large");
+          this.parseStoredEvent(line);
+          this.writeAll(out, line);
+          this.writeAll(out, newline);
+          next++;
+        }
+      };
+      const scanned = this.scanHistoryLines(id, 0, layout.totalBytes, (line, offset) => {
+        const event = this.parseStoredEvent(line);
+        if (offset >= layout.coldBytes) {
+          if (event.seq > next && event.seq > pruned) fill(event.seq);
+          this.writeAll(out, line);
+          this.writeAll(out, newline);
+        }
+        if (!historySequenceFollows(next, event.seq, pruned)) throw new Error("Conflicting or immutable history");
+        next = event.seq + 1;
+      }, layout);
+      // An interrupted append can leave a prefix of the missing record. Accept only
+      // a byte-for-byte match, never discard unexplained bytes during gap recovery.
+      if (scanned.trailingBytes) {
+        const candidate = copy.events[inserted];
+        if (!candidate || scanned.completeBytes < layout.coldBytes) throw new Error("Unverified torn suffix");
+        const prefix = Buffer.alloc(scanned.trailingBytes);
+        const source = openSync(active, "r");
+        try {
+          if (readSync(source, prefix, 0, prefix.length, scanned.completeBytes - layout.coldBytes) !== prefix.length ||
+              !Buffer.from(JSON.stringify(candidate)).subarray(0, prefix.length).equals(prefix)) {
+            throw new Error("Unverified torn suffix");
+          }
+        } finally { closeSync(source); }
+      }
+      fill(meta.seq + 1);
+      if (inserted !== copy.events.length) throw new Error("Recovery includes events outside the gap");
+      fsyncSync(out);
+      closeSync(out);
+      fd = undefined;
+      rmSync(this.historyIndexPath(id), { force: true });
+      this.fsyncDirectory(this.dir(id));
+      renameSync(tmp, active);
+      this.fsyncDirectory(this.dir(id));
+      return inserted;
+    } finally {
+      if (fd !== undefined) closeSync(fd);
+      rmSync(tmp, { force: true });
+    }
+  }
+
+  /** A cursor at or beyond a lost event must not let Claude skip recovery and start billing.
+   * Legacy logs can have an interior gap before the checkpoint, beyond the last index stride. */
+  usageHistoryTail(id: string): { seq: number } {
+    const meta = this.readMeta(id);
+    if (!meta) throw new Error("Cannot read durable Claude usage history");
+    const tail = this.historyTail(id);
+    if (tail.seq < Math.max(meta.seq, meta.claudeUsageCheckpointSeq ?? 0)) {
+      throw new HistoryStoreError("history_corrupt", `Claude history ends at ${tail.seq}. ${HISTORY_GAP_ACTION}`);
+    }
+    if (tail.seq && (meta.contiguousHistoryBytes !== tail.completeBytes || tail.seq !== meta.seq)) {
+      this.scanHistoryPrefix(id, tail.completeBytes, () => {});
+    }
+    return tail;
+  }
+
   /** Highest seq in the ndjson log — public so callers can consult the DURABLE tail (a
    * concurrent writer's appends are visible here before its debounced meta flush lands). */
   logTailSeq(id: string): number {
@@ -4115,7 +4227,7 @@ export class SessionStore {
         if (!historySequenceFollows(expectedSeq, event.seq, prunedThrough)) {
           throw new HistoryStoreError(
             "history_corrupt",
-            `session history sequence is not contiguous at ${event.seq} (expected ${expectedSeq})`,
+            `session history sequence is not contiguous at ${event.seq} (expected ${expectedSeq}). ${HISTORY_GAP_ACTION}`,
           );
         }
         expectedSeq = event.seq + 1;

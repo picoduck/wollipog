@@ -1,6 +1,6 @@
 import { PROVIDER_RETRY_CONTINUATION } from "./provider-turn-retry.js";
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { execFileSync } from "@wollipog/test-support/bounded-child-process";
 import { EventEmitter } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
@@ -369,7 +369,10 @@ function harness(
 ) {
   const root = mkdtempSync(join(tmpdir(), "wollipog-resume-"));
   const store = new SessionStore(root);
-  store.create(stored(root, metaOverrides));
+  const { seq = 0, ...fields } = metaOverrides;
+  store.create(stored(root, fields));
+  for (let i = 0; i < seq; i++) store.appendEvent("resume-session", { kind: "agent_message", text: "prior" });
+  if (seq) store.flush("resume-session");
   const sent: RunnerToControlPlane[] = [];
   const logs: string[] = [];
   const launches: Array<{ kind: AgentDriverKind; options: DriverOptions }> = [];
@@ -7693,6 +7696,41 @@ test("cancelling recovery during deferred launch preparation releases its lock",
   }
 });
 
+
+test("verified crash recovery resumes the original Claude conversation without replaying usage", async () => {
+  const id = "resume-session";
+  const checkpoint = { sessionId: "claude-conversation", totalCostUsd: 1, models: {} };
+  const h = harness({ driver: "claude-code", command: "claude", agentId: "claude-native", agentVersion: "2.1.296",
+    agentSessionId: checkpoint.sessionId, tokensIn: 11, costUsd: 1, claudeUsageCheckpointSeq: 0 });
+  try {
+    const writer = new SessionStore(h.root);
+    writer.appendEvent(id, { kind: "user_message", text: "first" });
+    const path = join(h.root, id, "events.ndjson");
+    const prefix = readFileSync(path);
+    const usage = writer.appendEvent(id, { kind: "token_usage", inputTokens: 11, costUsd: 1,
+      claudeUsageCheckpoint: checkpoint, liveUsage: "settled" })!;
+    writer.patchMeta(id, { status: "idle" });
+    writeFileSync(path, prefix); // simulate the old writer losing its unflushed event
+    const recovery = new SessionStore(h.root);
+    assert.throws(() => recovery.appendEvent(id, { kind: "agent_response_completed" }), /Restore the missing events/);
+    assert.throws(() => recovery.usageHistoryTail(id), /Restore the missing events/);
+    assert.deepEqual(readFileSync(path), prefix);
+    assert.equal(recovery.restoreHistoryGap(id, { sessionId: id, logEpoch: 0, events: [usage],
+      activeSha256: createHash("sha256").update(prefix).digest("hex") }), 1);
+    h.manager.prompt(id, "resume");
+    for (let index = 0; index < 20 && h.launches.length === 0; index++) await tick();
+    assert.equal(h.launches[0]?.options.resumeId, checkpoint.sessionId);
+    assert.deepEqual(h.launches[0]?.options.claudeUsageCheckpoint, checkpoint);
+    assert.equal(h.launches[0]?.options.claudeLiveUsage, undefined);
+    const meta = h.store.readMeta(id)!;
+    assert.equal(meta.tokensIn, 11);
+    assert.equal(meta.costUsd, 1);
+    const page = h.store.readEventPage(id, { afterSeq: 0, limit: 20 });
+    assert.ok(page.ok);
+    assert.deepEqual(page.events.filter(e => e.payload.kind === "token_usage"), [usage]);
+    assert.ok(page.events.length > 2 && page.events.every((e, i) => e.seq === i + 1));
+  } finally { h.manager.shutdownAll(); h.cleanup(); }
+});
 
 test("Claude resume recovers the latest raw checkpoint from a paged crash suffix", async () => {
   const h = harness({ driver: "claude-code", command: "claude", agentId: "claude-native", agentVersion: "2.1.287",

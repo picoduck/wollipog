@@ -44,6 +44,8 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { join } from "node:path";
+import { restoreSessionHistory } from "../scripts/restore-session-history.js";
+import { acquireRunnerDataDirLease } from "./runner-data-dir.js";
 import {
   HISTORY_PAGE_MAX_BYTES,
   SessionStore,
@@ -1216,6 +1218,113 @@ test("critical meta patches flush immediately (visible to a fresh instance, no f
   }
 });
 
+test("critical metadata keeps checkpoint history contiguous after a host crash", (t) => {
+  const { store, root } = tmpStore();
+  const id = "s_abc";
+  const path = join(root, id, "events.ndjson");
+  const checkpoint = { sessionId: "claude-existing", totalCostUsd: 1, models: {} };
+  store.create(meta({ driver: "claude-code", agentSessionId: checkpoint.sessionId }));
+  store.appendEvent(id, { kind: "token_usage", costUsd: 1, claudeUsageCheckpoint: checkpoint });
+  store.flush(id);
+  store.patchMeta(id, { claudeUsageCheckpoint: checkpoint, claudeUsageCheckpointSeq: 1 });
+  let durable = readFileSync(path);
+  const ino = statSync(path).ino;
+  const sync = fs.fsyncSync;
+  let refuse = true;
+  t.mock.method(fs, "fsyncSync", (fd: number) => {
+    if (fs.fstatSync(fd).ino === ino && refuse) throw new Error("injected event sync failure");
+    sync(fd);
+    if (fs.fstatSync(fd).ino === ino) durable = readFileSync(path);
+  });
+  syncBuiltinESMExports();
+  try {
+    store.appendEvent(id, { kind: "agent_response_completed" });
+    assert.throws(() => store.patchMeta(id, { status: "idle" }), /injected event sync failure/);
+    assert.equal(diskMeta(root).seq, 1, "failed sync never publishes sequence 2");
+    refuse = false;
+    store.patchMeta(id, { status: "idle" });
+    assert.equal(diskMeta(root).seq, 2);
+    writeFileSync(path, durable);
+    const revived = new SessionStore(root);
+    revived.appendEvent(id, { kind: "agent_message", text: "after crash" });
+    const page = revived.readEventPage(id, { afterSeq: 1, limit: 10 });
+    assert.ok(page.ok, JSON.stringify(page));
+    assert.deepEqual(page.events.map(e => e.seq), [2, 3]);
+    revived.flush(id);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a lost tail blocks warm appends and a torn prefix must agree with the verified copy", () => {
+  const { store, root } = tmpStore();
+  const id = "s_abc";
+  const path = join(root, id, "events.ndjson");
+  try {
+    store.create(meta());
+    const missing = store.appendEvent(id, { kind: "agent_response_completed" }, 12345)!;
+    store.flush(id);
+    const original = readFileSync(path);
+    const torn = original.subarray(0, original.length - 4);
+    writeFileSync(path, torn);
+    assert.throws(() => store.appendEvent(id, { kind: "agent_response_completed" }), /Restore the missing/);
+    const copy = { sessionId: id, logEpoch: 0, activeSha256: createHash("sha256").update(torn).digest("hex") };
+    const recovery = new SessionStore(root);
+    assert.throws(() => recovery.restoreHistoryGap(id, { ...copy, events: [{ ...missing, ts: 456 }] }), /torn/);
+    assert.deepEqual(readFileSync(path), torn);
+    recovery.restoreHistoryGap(id, { ...copy, events: [missing] });
+    assert.deepEqual(readFileSync(path), original);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("offline recovery only fills verified gaps, including one behind later sparse checkpoints", () => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-history-repair-"));
+  const identity = { runnerId: "runner", controlPlaneUrl: "ws://localhost:4317/runner",
+    controlPlaneInstanceId: "11111111-1111-4111-8111-111111111111" };
+  const sessions = join(root, "sessions");
+  const id = "s_abc";
+  const path = join(sessions, id, "events.ndjson");
+  const file = join(root, "verified.json");
+  const sha256 = (data: Buffer) => createHash("sha256").update(data).digest("hex");
+  try {
+    const lease = acquireRunnerDataDirLease(root, identity);
+    const store = new SessionStore(sessions);
+    store.create(meta({ logEpoch: 7 }));
+    store.appendEvent(id, { kind: "agent_message", text: "before" });
+    const missing = store.appendEvent(id, { kind: "agent_response_completed" })!;
+    for (let i = 0; i < 800; i++) store.appendEvent(id, { kind: "agent_thought", text: "after" });
+    store.flush(id);
+    const original = readFileSync(path);
+    const lines = original.toString().split("\n");
+    lines.splice(1, 1);
+    writeFileSync(path, lines.join("\n"));
+    const damaged = readFileSync(path);
+    const copy = { ...identity, sessionId: id, logEpoch: 7, activeSha256: sha256(damaged), events: [missing] };
+    const repair = (overrides = {}, digest?: string) => {
+      writeFileSync(file, JSON.stringify({ ...copy, ...overrides }));
+      return restoreSessionHistory(root, id, file, digest ?? sha256(readFileSync(file)));
+    };
+    assert.throws(() => repair(), /already|active|lease/i);
+    lease.release();
+    assert.throws(() => new SessionStore(sessions).appendEvent(id, { kind: "agent_response_completed" }),
+      /expected 2.*Restore the missing events/);
+    assert.throws(() => repair({}, "unverified"), /digest mismatch/);
+    assert.throws(() => repair({ logEpoch: 8 }), /scope/);
+    assert.throws(() => repair({ sessionId: "s_other" }), /mismatch/);
+    assert.throws(() => repair({ events: [missing, missing] }), /outside the gap/);
+    assert.throws(() => repair({ events: [{ ...missing, seq: 3 }] }), /Expected verified event 2/);
+    assert.deepEqual(readFileSync(path), damaged);
+    assert.equal(repair(), 1);
+    assert.deepEqual(readFileSync(path), original);
+    assert.throws(() => repair(), /changed/);
+    const restarted = new SessionStore(sessions);
+    assert.equal(restarted.appendEvent(id, { kind: "agent_response_completed" })?.seq, 803);
+    restarted.flush(id);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test("appendEvent self-heals a seq lagging the ndjson tail (crash between append and flush)", () => {
   const root = mkdtempSync(join(tmpdir(), "wollipog-store-heal-"));
   try {
@@ -1736,7 +1845,7 @@ test("preference patches persist off the event loop without fsyncing events and 
   }
 });
 
-test("explicit flush still fsyncs dirty events.ndjson when a critical patch and preference patch follow appendEvent (#5219)", () => {
+test("critical patches sync dirty events before preferences start a new batch (#5219)", () => {
   const { store, root } = tmpStore();
   try {
     store.create(meta({ artifactUploads: "manual" }));
@@ -1749,16 +1858,14 @@ test("explicit flush still fsyncs dirty events.ndjson when a critical patch and 
     };
 
     assert.ok(store.appendEvent("s_abc", { kind: "stderr", text: "provider exited" }));
-    // Critical status write clears pending without fsyncing events.ndjson.
+    // Critical status now supplies the durability boundary itself.
     store.patchMeta("s_abc", { status: "failed" });
     // A subsequent preference patch starts a pending entry with syncEvents=false.
     store.patchMeta("s_abc", { agentQuestions: "text" });
-    syncedPaths.length = 0;
-
     store.flushAll();
     assert.ok(
       syncedPaths.includes(join(root, "s_abc", "events.ndjson")),
-      `explicit flush must still fsync dirty events.ndjson (synced=${JSON.stringify(syncedPaths)})`,
+      `critical patch must sync dirty events.ndjson (synced=${JSON.stringify(syncedPaths)})`,
     );
     assert.equal(diskMeta(root).agentQuestions, "text");
   } finally {
@@ -1777,10 +1884,8 @@ test("an older background event fsync cannot clear the dirty marker of a later a
 
     // Explicit flush syncs append A and clears its marker while the old background fsync is paused.
     store.flush("s_abc");
-    // Append B gets a strictly newer generation, then a critical write + preference patch lands.
+    // Append B gets a strictly newer generation.
     assert.ok(store.appendEvent("s_abc", { kind: "stderr", text: "append B" }));
-    store.patchMeta("s_abc", { status: "failed" });
-    store.patchMeta("s_abc", { agentQuestions: "text" });
 
     // Release the stale background fsync from append A; it must not clear append B's dirty marker.
     oldFsync.release();
@@ -1793,7 +1898,7 @@ test("an older background event fsync cannot clear the dirty marker of a later a
       syncedPaths.push(path);
       originalFsyncFile(path);
     };
-    store.flushAll();
+    store.patchMeta("s_abc", { status: "failed" });
     assert.ok(
       syncedPaths.includes(join(root, "s_abc", "events.ndjson")),
       `stale background fsync must not clear later append's dirty marker (synced=${JSON.stringify(syncedPaths)})`,
