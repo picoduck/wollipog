@@ -24266,6 +24266,32 @@ export class SessionManager {
     }
   }
 
+  /** A squash commit has its own OID. Only the original change-request head proves the
+   * approved revision. Retry an unavailable worktree read from the repository (cleanup may
+   * already have reclaimed the worktree), never a contrary observation. */
+  private async proveMergedHead(
+    meta: SessionMeta,
+    url: string,
+    expectedHeadSha: string,
+    agentEnv?: (meta: SessionMeta) => Record<string, string>,
+  ): Promise<{ forgeHeadSha: string } | { error: string }> {
+    const options = forgeProofOptions(meta, url, agentEnv);
+    for (const root of new Set([meta.worktreePath, meta.repoPath])) {
+      if (!root) continue;
+      const forge = await this.resolveWorktreePullRequestState(root, url, options);
+      if (!forge) continue;
+      if (forge.state !== "merged") {
+        return { error: `expected forge state MERGED, observed ${forge.state.toUpperCase()}` };
+      }
+      const head = forge.headOid?.toLowerCase();
+      if (head !== expectedHeadSha) {
+        return { error: `expected approved head SHA ${expectedHeadSha}, observed ${head ?? "unavailable"}` };
+      }
+      return { forgeHeadSha: head };
+    }
+    return { error: "expected forge state MERGED, observed state and head SHA unavailable for the approved change request" };
+  }
+
   /** Prove an already-completed PR merge action without executing it again. Provider history
    * supplies the exact successful command after its exact Wollipog admission, and the forge
    * supplies the authoritative merged head. Every source must agree. */
@@ -24322,28 +24348,13 @@ export class SessionManager {
       // These paths can enqueue without a correlated command receipt. The forge read uses
       // persisted session metadata, so a stopped child can still settle its armed approval.
       if (hasRunnerFence) return fail(occurrenceId, `${antigravity ? "Google Antigravity" : "Claude Code"} reconciliation has no runner fence`);
-      const pullRequestUrl = raw.pullRequestUrl as string;
-      const roots = [...new Set([meta.worktreePath, meta.repoPath].filter(
-        (root): root is string => typeof root === "string" && root.length > 0,
-      ))];
-      let forge: Awaited<ReturnType<typeof worktreePullRequestState>> = null;
-      // A merged PR's worktree may already have been reclaimed; the repository still resolves it.
-      for (const root of roots) {
-        forge = await this.resolveWorktreePullRequestState(
-          root,
-          pullRequestUrl,
-          forgeProofOptions(meta, pullRequestUrl, options.agentEnv),
-        );
-        if (forge) break;
-      }
-      if (forge?.state !== "merged" || forge.headOid?.toLowerCase() !== raw.expectedHeadSha) {
-        return fail(occurrenceId, "forge did not prove the exact approved head was merged");
-      }
+      const forge = await this.proveMergedHead(meta, raw.pullRequestUrl as string, raw.expectedHeadSha, options.agentEnv);
+      if ("error" in forge) return fail(occurrenceId, forge.error);
       return {
         accepted: true,
         occurrenceId,
         commandDigest: createHash("sha256").update(raw.command as string, "utf8").digest("hex"),
-        forgeHeadSha: forge.headOid.toLowerCase(),
+        ...forge,
       };
     }
     let localRunnerHistoryEpoch = raw.runnerHistoryEpoch as number | undefined;
@@ -24457,14 +24468,8 @@ export class SessionManager {
     if (!nativeAdmission && !durableAdmission) {
       return fail(occurrenceId, "provider history did not contain the exact action admission");
     }
-    const forge = await this.resolveWorktreePullRequestState(
-      meta.worktreePath ?? meta.repoPath,
-      raw.pullRequestUrl as string,
-      forgeProofOptions(meta, raw.pullRequestUrl as string, options.agentEnv),
-    );
-    if (forge?.state !== "merged" || forge.headOid?.toLowerCase() !== raw.expectedHeadSha) {
-      return fail(occurrenceId, "forge did not prove the exact approved head was merged");
-    }
+    const forge = await this.proveMergedHead(meta, raw.pullRequestUrl as string, raw.expectedHeadSha, options.agentEnv);
+    if ("error" in forge) return fail(occurrenceId, forge.error);
     return {
       accepted: true,
       occurrenceId,
@@ -24485,7 +24490,7 @@ export class SessionManager {
               : this.store.projectedEventSeq(sessionId, durableReceipt.completionEventSeq, protocolVersion) }
           : {}),
       } : {}),
-      forgeHeadSha: forge.headOid.toLowerCase(),
+      ...forge,
     };
   }
 

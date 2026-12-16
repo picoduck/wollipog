@@ -2103,6 +2103,13 @@ function linkedChangeRequest(value: string): LinkedChangeRequest | null {
   }
 }
 
+// GitHub returns the canonical spelling even when the approved owner/repo is lowercase.
+// Fold only ASCII owner and repository names, leaving the entire remaining URL exact.
+function githubPullRequestIdentity(url: string): string {
+  return url.replace(/^https:\/\/github\.com\/[A-Za-z0-9-]+\/[A-Za-z0-9_.-]+\//u,
+    (prefix) => prefix.toLowerCase());
+}
+
 export function parseWorktreePullRequestState(
   raw: string,
   expectedUrl: string,
@@ -2118,8 +2125,10 @@ export function parseWorktreePullRequestState(
       sha?: unknown;
     };
     const headOid = expected.provider === "github" ? parsed.headRefOid : parsed.sha;
-    if ((expected.provider === "github" ? parsed.url : parsed.web_url) !== expectedUrl ||
-        typeof parsed.state !== "string") return null;
+    const matches = expected.provider === "github"
+      ? typeof parsed.url === "string" && githubPullRequestIdentity(parsed.url) === githubPullRequestIdentity(expectedUrl)
+      : parsed.web_url === expectedUrl;
+    if (!matches || typeof parsed.state !== "string") return null;
     const proof = typeof headOid === "string" && /^[a-f0-9]{40,64}$/iu.test(headOid)
       ? { headOid: headOid.toLowerCase() }
       : {};

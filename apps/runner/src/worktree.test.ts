@@ -80,6 +80,18 @@ async function checkWithRewrittenHistory(
   }
 }
 
+test("GitHub lifecycle proof tolerates only owner and repository case differences (#5149)", () => {
+  const url = "https://github.com/PicoDuck/Wollipog/pull/701";
+  const parse = (actual: string) => parseWorktreePullRequestState(
+    JSON.stringify({ url: actual, state: "MERGED", headRefOid: "a".repeat(40) }), url);
+  assert.deepEqual(parse(url.toLowerCase()), { state: "merged", headOid: "a".repeat(40) });
+  for (const other of [
+    url.replace("PicoDuck", "other"), url.replace("Wollipog", "other"), url.replace("701", "702"),
+    url.replace("pull", "PULL"), url.replace("github.com", "github.com.example"), url + "?query",
+    url.replace("PicoDuck", "PicoDuc\u212a"), // Unicode Kelvin sign lowercases to ASCII k.
+  ]) assert.equal(parse(other), null, other);
+});
+
 test("change-request lifecycle parsing requires an exact forge URL and terminal vocabulary", () => {
   const url = "https://github.com/picoduck/wollipog/pull/701";
   const githubHead = "A".repeat(40);
