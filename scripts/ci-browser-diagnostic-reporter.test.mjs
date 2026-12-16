@@ -2,6 +2,25 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import Reporter from "./ci-browser-diagnostic-reporter.mjs";
 
+test("both CI reporter configurations retain checkbox diagnostics", async () => {
+  const previous = { CI: process.env.CI, PLAYWRIGHT_JSON_OUTPUT_NAME: process.env.PLAYWRIGHT_JSON_OUTPUT_NAME };
+  try {
+    process.env.CI = "true";
+    for (const json of [false, true]) {
+      if (json) process.env.PLAYWRIGHT_JSON_OUTPUT_NAME = "unused-report.json";
+      else delete process.env.PLAYWRIGHT_JSON_OUTPUT_NAME;
+      const { default: config } = await import(`../playwright.config.ts?diagnostic-json=${json}`);
+      assert.ok(config.reporter.some(([path]) => path === "./scripts/ci-browser-diagnostic-reporter.mjs"),
+        `diagnostics must survive with JSON output ${json ? "enabled" : "disabled"}`);
+    }
+  } finally {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+});
+
 function output(stdout) {
   const lines = [];
   const log = console.log;
