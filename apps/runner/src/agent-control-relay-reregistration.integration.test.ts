@@ -7,6 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { execFileSync } from "@wollipog/test-support/bounded-child-process";
 import { startControlPlaneProcess, type StartedControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
 import { defaultLocalDeviceTokenPath, loadOrCreateLocalDeviceToken } from "../../control-plane/src/local-device-credential.js";
 import {
@@ -53,6 +54,19 @@ async function stopChild(child: ChildProcess): Promise<void> {
   if (await Promise.race([exited.then(() => "exited"), timer]) === "exited") return;
   child.kill("SIGKILL");
   await exited;
+}
+
+// kill() confirms signal delivery, not that the target has stopped executing. Observe the
+// kernel's stopped state before allowing the other process across the registration boundary.
+async function freezeChild(child: ChildProcess): Promise<void> {
+  assert.ok(child.pid);
+  assert.ok(child.kill("SIGSTOP"));
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const state = execFileSync("ps", ["-o", "state=", "-p", String(child.pid)], { encoding: "utf8" }).trim();
+    if (state.startsWith("T")) return;
+    await delay(10);
+  }
+  assert.fail(`child ${child.pid} never entered the stopped state`);
 }
 
 function launches(dir: string): string[] {
@@ -242,6 +256,9 @@ test("a relaunch whose credential registration is lost recovers after the runner
   await waitForRunner("offline");
   runner = spawnRunner();
   await waitForRunner("online");
+  // Dispatch while the consumer is stopped. HTTP 200 confirms dispatch, but a running runner
+  // can register the new credential before the test reads that response (#5249).
+  await freezeChild(runner);
   const prompted = await fetch(`${httpBase}/api/sessions/${sessionId}/prompt`, {
     method: "POST",
     headers: { ...owner, "content-type": "application/json" },
@@ -250,9 +267,9 @@ test("a relaunch whose credential registration is lost recovers after the runner
   assert.equal(prompted.status, 200, output);
   // Freeze the control plane before the relaunch registers: the frame lands in a socket no one
   // will ever read, and the replacement control plane never sees it.
-  controlPlane.child.kill("SIGSTOP");
+  await freezeChild(controlPlane.child);
+  assert.ok(runner.kill("SIGCONT"));
   const relaunch = await waitForLaunch(2);
-  await delay(1_000);
   const exited = new Promise((resolvePromise) => controlPlane!.child.once("exit", resolvePromise));
   controlPlane.child.kill("SIGKILL");
   await exited;
