@@ -1339,3 +1339,364 @@ test("a pointer on an already chosen Custom… goes to its field at once and lea
     await view.unmount();
   }
 });
+
+// Save and removal share one mutation lifecycle (#5228). These record its contract for every
+// operation: the callback and its arguments, the busy control and its progress line, which controls
+// are locked, closing on success, and the feedback after a failure or an HTTP 409.
+
+/** The busy line BusyButton renders beside its button. */
+const progressOf = (button: HTMLButtonElement | undefined) => {
+  const line = button?.nextElementSibling;
+  return line?.getAttribute("role") === "status" ? line.textContent ?? "" : "";
+};
+const firedReminder = () => pendingReminder({
+  scheduledFor: Date.now() - 60_000,
+  originalExpression: "one minute ago",
+  state: "fired",
+  revision: 2,
+  firedAt: Date.now() - 60_000,
+  wakeReason: "scheduled",
+} as Partial<SessionReminderView>);
+
+type MutationCase = {
+  name: string;
+  reminder?: SessionReminderView;
+  removal: boolean;
+  /** The control that starts the mutation and shows its progress. */
+  control: () => HTMLButtonElement | undefined;
+  /** The other mutation's control, locked while this one runs. */
+  other: () => HTMLButtonElement | undefined;
+  progress: string;
+  /** Chooses a schedule where the draft has none. */
+  prepare?: () => Promise<void>;
+};
+
+const mutationCases: MutationCase[] = [
+  {
+    name: "Snooze Session",
+    removal: false,
+    control: () => primary(),
+    other: () => undefined,
+    progress: "Snoozing the session…",
+    prepare: () => chooseTile("Next Week"),
+  },
+  {
+    name: "Update Reminder",
+    reminder: pendingReminder(),
+    removal: false,
+    control: () => primary(),
+    other: () => buttonNamed("Remove Reminder"),
+    progress: "Updating the reminder…",
+  },
+  {
+    name: "Snooze Again",
+    reminder: firedReminder(),
+    removal: false,
+    control: () => primary(),
+    other: () => buttonNamed("Dismiss Reminder"),
+    progress: "Snoozing the session…",
+    prepare: () => chooseTile("Next Week"),
+  },
+  {
+    name: "Remove Reminder",
+    reminder: pendingReminder(),
+    removal: true,
+    control: () => buttonNamed("Remove Reminder"),
+    other: () => primary(),
+    progress: "Removing the reminder…",
+  },
+  {
+    name: "Dismiss Reminder",
+    reminder: firedReminder(),
+    removal: true,
+    control: () => buttonNamed("Dismiss Reminder"),
+    other: () => primary(),
+    progress: "Dismissing the reminder…",
+    // A fired reminder's draft has no schedule; choosing one shows the draft survives a conflict.
+    prepare: () => chooseTile("Next Week"),
+  },
+];
+const withReminder = mutationCases.filter((scenario) => scenario.reminder);
+const newerRevision = (reminder: SessionReminderView) =>
+  ({ ...reminder, revision: reminder.revision + 1, updatedAt: 9 }) as SessionReminderView;
+
+/** Mounts one case with recording callbacks; `mutation` answers the save or the removal. */
+async function mountMutation(
+  scenario: MutationCase,
+  mutation: () => Promise<void>,
+  reconcile?: () => Promise<SessionReminderView | null>,
+) {
+  const calls = {
+    saves: [] as Array<{ request: SetSessionReminderRequest; previous: SessionReminderView | undefined }>,
+    removes: [] as SessionReminderView[],
+    reads: 0,
+    closes: 0,
+  };
+  const dialog = (reminder: SessionReminderView | undefined) => <SnoozeDialog
+    sessionTitle={TITLE}
+    reminder={reminder}
+    onClose={() => { calls.closes++; }}
+    onSave={(request, previous) => { calls.saves.push({ request, previous }); return mutation(); }}
+    onRemove={(previous) => { calls.removes.push(previous); return mutation(); }}
+    {...(reconcile ? { onReconcile: () => { calls.reads++; return reconcile(); } } : {})}
+  />;
+  const view = await mount(dialog(scenario.reminder));
+  await scenario.prepare?.();
+  const mutations = () => calls.saves.length + calls.removes.length;
+  return { view, calls, mutations, rerender: (reminder: SessionReminderView | undefined) => view.rerender(dialog(reminder)) };
+}
+
+/** Presses the control and lets a 409's read, which starts after the rejection, run too. */
+async function pressAndSettle(control: HTMLButtonElement) {
+  await act(async () => {
+    control.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+}
+
+test("each mutation runs its callback once with its inputs, shows only its own busy state and closes once on success", async () => {
+  for (const scenario of mutationCases) {
+    const pending = deferred<void>();
+    const { view, calls, mutations } = await mountMutation(scenario, () => pending.promise, async () => null);
+    try {
+      const control = scenario.control()!;
+      assert.equal(control.textContent, scenario.name, scenario.name);
+      assert.equal(progressOf(control), "", `${scenario.name}: no progress at rest`);
+      control.focus();
+      await press(control);
+
+      assert.equal(mutations(), 1, `${scenario.name}: one call`);
+      if (scenario.removal) {
+        assert.equal(calls.saves.length, 0, scenario.name);
+        assert.ok(calls.removes[0] === scenario.reminder, `${scenario.name}: removes the loaded reminder`);
+      } else {
+        assert.equal(calls.removes.length, 0, scenario.name);
+        const { request, previous } = calls.saves[0]!;
+        assert.ok(previous === scenario.reminder, `${scenario.name}: the reminder it replaces`);
+        assert.equal(request.expectedRevision, scenario.reminder?.revision ?? 0, scenario.name);
+        assert.equal(request.expectedReminderId, scenario.reminder?.reminderId, scenario.name);
+        assert.equal(request.rescheduleFired, scenario.reminder?.state === "fired" ? true : undefined, scenario.name);
+        assert.equal(request.wakePolicy, scenario.reminder?.wakePolicy ?? "until_activity", scenario.name);
+      }
+      assert.equal(calls.reads, 0, `${scenario.name}: no read without a conflict`);
+
+      assert.equal(control.getAttribute("aria-busy"), "true", `${scenario.name}: busy`);
+      assert.equal(control.getAttribute("aria-disabled"), "true", scenario.name);
+      assert.equal(control.textContent, scenario.name, `${scenario.name}: the label stays`);
+      assert.equal(progressOf(control), scenario.progress, scenario.name);
+      assertFocused(control, `${scenario.name}: the pressed control keeps focus`);
+      const other = scenario.other();
+      if (other) {
+        assert.equal(other.disabled, true, `${scenario.name}: the other mutation is locked`);
+        assert.equal(other.getAttribute("aria-busy"), null, `${scenario.name}: only one control is busy`);
+        assert.equal(progressOf(other), "", scenario.name);
+      }
+      assert.equal(buttonNamed("Cancel")?.disabled, true, `${scenario.name}: Cancel is locked`);
+      assert.equal(calls.closes, 0, `${scenario.name}: open while running`);
+
+      await act(async () => { pending.resolve(); await pending.promise; });
+      assert.equal(calls.closes, 1, `${scenario.name}: closes once on success`);
+      assert.equal(alertText(), "", `${scenario.name}: no failure`);
+      assert.equal(mutations(), 1, `${scenario.name}: still one call`);
+      assert.equal(calls.reads, 0, scenario.name);
+    } finally {
+      await view.unmount();
+    }
+  }
+});
+
+test("a non-conflict failure stays open with its message, reads nothing and settles every control", async () => {
+  for (const scenario of mutationCases) {
+    let attempts = 0;
+    const { view, calls } = await mountMutation(scenario, async () => {
+      attempts++;
+      if (attempts === 1) throw new ApiError("Wollipog is unavailable", 503);
+    }, async () => null);
+    try {
+      const control = scenario.control()!;
+      control.focus();
+      await pressAndSettle(control);
+
+      assert.equal(attempts, 1, scenario.name);
+      assert.equal(calls.reads, 0, `${scenario.name}: only a 409 reads`);
+      assert.equal(calls.closes, 0, `${scenario.name}: stays open`);
+      assert.equal(body.querySelector('.notice.t-danger[role="alert"]')?.textContent, "Wollipog is unavailable", scenario.name);
+      assert.ok(buttonNamed("Retry Reconciliation") === undefined, `${scenario.name}: nothing to reconcile`);
+      assertFocused(control, `${scenario.name}: focus stays on the pressed control`);
+      assert.equal(control.getAttribute("aria-busy"), null, `${scenario.name}: settled`);
+      assert.equal(control.getAttribute("aria-disabled"), null, scenario.name);
+      assert.equal(progressOf(control), "", scenario.name);
+      assert.equal(scenario.other()?.disabled ?? false, false, `${scenario.name}: the other mutation is unlocked`);
+      assert.equal(buttonNamed("Cancel")?.disabled, false, scenario.name);
+
+      // Pressing again is the person's own retry; its success clears the message and closes.
+      await press(control);
+      assert.equal(attempts, 2, scenario.name);
+      assert.equal(calls.closes, 1, scenario.name);
+      assert.equal(alertText(), "", scenario.name);
+    } finally {
+      await view.unmount();
+    }
+  }
+});
+
+test("a 409 with no reconciliation read shows its message like any other failure", async () => {
+  for (const scenario of mutationCases) {
+    const { view, calls, mutations } = await mountMutation(scenario, async () => {
+      throw new ApiError("reminder changed", 409);
+    });
+    try {
+      await pressAndSettle(scenario.control()!);
+      assert.equal(mutations(), 1, scenario.name);
+      assert.equal(calls.closes, 0, scenario.name);
+      assert.equal(body.querySelector('.notice.t-danger[role="alert"]')?.textContent, "reminder changed", scenario.name);
+      assert.ok(buttonNamed("Retry Reconciliation") === undefined, scenario.name);
+      assert.equal(scenario.control()?.getAttribute("aria-busy"), null, scenario.name);
+    } finally {
+      await view.unmount();
+    }
+  }
+});
+
+test("a 409 reads once, never retries the mutation and keeps the draft, the conflict notice and focus", async () => {
+  for (const scenario of withReminder) {
+    const original = scenario.reminder!;
+    const { view, calls, mutations } = await mountMutation(
+      scenario,
+      async () => { throw new ApiError("reminder changed in another client", 409); },
+      async () => newerRevision(original),
+    );
+    try {
+      if (original.state === "pending") await typeSchedule("in 3 hours");
+      await act(async () => { returnEarly().click(); });
+      const control = scenario.control()!;
+      await act(async () => { control.focus(); });
+      await pressAndSettle(control);
+
+      assert.equal(mutations(), 1, `${scenario.name}: zero automatic retries`);
+      assert.equal(calls.reads, 1, `${scenario.name}: one authoritative read`);
+      assert.equal(calls.closes, 0, scenario.name);
+      assert.match(alertText(), /updated in another client/i, scenario.name);
+      assert.ok(buttonNamed("Reload Reminder"), scenario.name);
+      assertNoDomNode(body.querySelector(".notice.t-danger"), `${scenario.name}: the read cleared the failure`);
+      assertFocused(control, `${scenario.name}: focus stays on the pressed control`);
+      assert.equal(control.getAttribute("aria-busy"), null, `${scenario.name}: settled`);
+      assert.equal(control.getAttribute("aria-disabled"), "true", `${scenario.name}: refused during the conflict`);
+      assert.equal(returnEarly().checked, false, `${scenario.name}: Return Early kept`);
+      if (original.state === "pending") assert.equal(field()?.value, "in 3 hours", `${scenario.name}: typed draft kept`);
+      else assert.equal(tileNamed("Next Week")?.getAttribute("aria-checked"), "true", `${scenario.name}: chosen tile kept`);
+
+      await press(control);
+      assert.equal(mutations(), 1, `${scenario.name}: refused while the conflict stands`);
+    } finally {
+      await view.unmount();
+    }
+  }
+});
+
+test("after a 409 a failed read offers Retry Reconciliation, which repeats only the read", async () => {
+  for (const scenario of withReminder) {
+    const original = scenario.reminder!;
+    let reads = 0;
+    const { view, calls, mutations } = await mountMutation(
+      scenario,
+      async () => { throw new ApiError("stale reminder", 409); },
+      async () => {
+        reads++;
+        if (reads === 1) throw new ApiError("Wollipog is unavailable", 503);
+        return newerRevision(original);
+      },
+    );
+    try {
+      const control = scenario.control()!;
+      control.focus();
+      await pressAndSettle(control);
+      assert.equal(body.querySelector('.notice.t-danger[role="alert"]')?.textContent?.startsWith(
+        "Couldn't load the current reminder. Wollipog is unavailable"), true, scenario.name);
+      assert.equal(calls.reads, 1, scenario.name);
+      assertFocused(control, scenario.name);
+      assert.equal(control.getAttribute("aria-busy"), null, scenario.name);
+
+      await press(buttonNamed("Retry Reconciliation"));
+      assert.equal(mutations(), 1, `${scenario.name}: the mutation is never retried`);
+      assert.equal(calls.reads, 2, scenario.name);
+      assert.match(alertText(), /updated in another client/i, scenario.name);
+      assert.ok(buttonNamed("Retry Reconciliation") === undefined, scenario.name);
+      assert.equal(calls.closes, 0, scenario.name);
+    } finally {
+      await view.unmount();
+    }
+  }
+});
+
+test("a mutation stays in flight through its 409 read and refuses duplicate submissions until it settles", async () => {
+  for (const scenario of withReminder) {
+    const original = scenario.reminder!;
+    const read = deferred<SessionReminderView | null>();
+    const { view, calls, mutations } = await mountMutation(
+      scenario,
+      async () => { throw new ApiError("stale reminder", 409); },
+      () => read.promise,
+    );
+    try {
+      const control = scenario.control()!;
+      await pressAndSettle(control);
+      assert.equal(calls.reads, 1, scenario.name);
+      assert.equal(body.querySelector(".snooze-reconciling")?.textContent, "Loading the current reminder…", scenario.name);
+      assert.equal(control.getAttribute("aria-busy"), "true", `${scenario.name}: busy through the read`);
+      assert.equal(progressOf(control), scenario.progress, scenario.name);
+      assert.equal(scenario.other()?.disabled, true, `${scenario.name}: the other mutation stays locked`);
+      assert.equal(buttonNamed("Cancel")?.disabled, true, scenario.name);
+
+      // Every route to a mutation is refused: both controls, the form's own submit (Enter in the
+      // field) and Enter on the chosen tile.
+      await press(control);
+      await press(scenario.other());
+      await act(async () => {
+        fireDomEvent.submit(body.querySelector("#snooze-session-form")!);
+        await Promise.resolve();
+      });
+      const chosen = tiles().find((tile) => tile.getAttribute("aria-checked") === "true") ?? tileNamed("Next Week")!;
+      chosen.focus();
+      await keyOnFocus("Enter");
+      assert.equal(mutations(), 1, `${scenario.name}: no duplicate submission`);
+      assert.equal(calls.reads, 1, `${scenario.name}: no second read`);
+
+      await act(async () => { read.resolve(newerRevision(original)); await read.promise; });
+      assert.equal(control.getAttribute("aria-busy"), null, `${scenario.name}: settles after the read`);
+      assert.equal(progressOf(control), "", scenario.name);
+      assert.equal(buttonNamed("Cancel")?.disabled, false, scenario.name);
+      assert.match(alertText(), /updated in another client/i, scenario.name);
+      assert.equal(calls.closes, 0, scenario.name);
+      assert.equal(mutations(), 1, scenario.name);
+    } finally {
+      await view.unmount();
+    }
+  }
+});
+
+test("a live update during a removal's 409 read wins over the read", async () => {
+  for (const scenario of mutationCases.filter((candidate) => candidate.removal)) {
+    const original = scenario.reminder!;
+    const read = deferred<SessionReminderView | null>();
+    const { view, calls, rerender } = await mountMutation(
+      scenario,
+      async () => { throw new ApiError("stale reminder", 409); },
+      () => read.promise,
+    );
+    try {
+      await pressAndSettle(scenario.control()!);
+      const newerLive = pendingReminder({ originalExpression: "in 3 hours", revision: original.revision + 2, updatedAt: 3 });
+      await rerender(newerLive);
+      await act(async () => { read.resolve(null); await read.promise; });
+      assert.match(alertText(), /updated in another client/i, `${scenario.name}: the newer live reminder, not the read's removal`);
+      await press(buttonNamed("Reload Reminder"));
+      assert.equal(field()?.value, "in 3 hours", scenario.name);
+      await press(buttonNamed("Remove Reminder"));
+      assert.equal(calls.removes.length, 2, scenario.name);
+      assert.ok(calls.removes[1] === newerLive, `${scenario.name}: removes the reloaded reminder`);
+    } finally {
+      await view.unmount();
+    }
+  }
+});
