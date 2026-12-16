@@ -9,8 +9,10 @@ import { test } from "node:test";
 import { LinuxCgroupBoundary } from "./linux-cgroup.js";
 import {
   buildProcessChildrenIndex,
+  computeMonitorDelayMs,
   DESCENDANT_MARKER_ENV,
   extendOwnedProcessTree,
+  inaccessiblePidsForTable,
   listEnvironmentMarkedProcessIds,
   listLinuxProcesses,
   MONITOR_ACTIVE_INTERVAL_MS,
@@ -470,9 +472,53 @@ test("adaptive monitor interval backs off up to 5s while idle and resets to 1s o
   assert.equal(nextMonitorIntervalMs(interval, true), MONITOR_ACTIVE_INTERVAL_MS);
 });
 
-test("listLinuxProcesses fails closed on unexpected stat errors and skips verified foreign-UID hidepid=1 EACCES (CR-1.2, CR-2.6)", {
+test("a stale monitor snapshot cannot prune a markerless child learned during close (CR-3.2)", async (t) => {
+  const owner = {};
+  const markedParent = { pid: 101, ppid: 1, state: "S", startedAt: "marked-parent-start" };
+  const markerlessChild = { pid: 102, ppid: markedParent.pid, state: "S", startedAt: "markerless-child-start" };
+  const reparentedChild = { pid: 102, ppid: 1, state: "S", startedAt: "markerless-child-start" };
+  const runtime = scriptedRuntime([
+    processTable(markedParent, markerlessChild),
+    processTable(reparentedChild),
+    processTable(reparentedChild),
+    processTable(reparentedChild),
+    processTable(),
+    processTable(),
+  ]);
+  let closePass = true;
+  runtime.listMarkers = async () => (closePass ? new Map([["owner-a", new Set([markedParent.pid])]]) : new Map());
+  const boundary = new PosixProcessBoundary(root.pid, owner, "owner-a", runtime);
+  t.after(async () => { await Promise.all(terminatePosixProcessBoundaries(owner)); });
+  boundary.markRootExited();
+
+  let finishMonitor!: (table: PosixProcessTable) => void;
+  const monitor = new Promise<PosixProcessTable>((resolve) => { finishMonitor = resolve; }).then((table) => {
+    boundary.extend(table);
+    boundary.releaseFromMonitor(table);
+  });
+
+  // Close scan discovers markedParent by marker and markerlessChild via PPID.
+  assert.equal(await boundary.releaseIfEmpty(), false, "the post-close scan retains the branch");
+  closePass = false;
+
+  // Stale monitor scan that started before close arrives empty; it must not prune markerlessChild.
+  finishMonitor(processTable());
+  await monitor;
+
+  // markedParent exits and markerlessChild is reparented to PID 1 with no marker; disposal still kills it.
+  const disposal = terminatePosixProcessBoundaries(owner);
+  assert.equal(disposal.length, 1);
+  assert.deepEqual(await Promise.all(disposal), [true]);
+  assert.ok(
+    runtime.signals.some(([pid, signal]) => pid === markerlessChild.pid && signal === "SIGTERM"),
+    "owner disposal still signals the reparented markerless child's original identity",
+  );
+});
+
+test("listLinuxProcesses handles hidepid=1 EACCES per-PID, fails closed on owned inaccessible roots, and rejects EISDIR (CR-1.2, CR-3.1, CR-3.4)", {
   skip: process.platform === "win32" || process.geteuid?.() === 0 ? "requires non-root POSIX permissions" : false,
 }, async (t) => {
+  t.mock.method(console, "error", () => {});
   const procRoot = mkdtempSync(join(tmpdir(), "wollipog-posix-stat-err-"));
   const unreadableStat = join(procRoot, "43", "stat");
   t.after(() => {
@@ -487,18 +533,76 @@ test("listLinuxProcesses fails closed on unexpected stat errors and skips verifi
   mkdirSync(join(procRoot, "100"));
   writeFileSync(join(procRoot, "100", "stat"), `100 (runner) ${fields.join(" ")}\n`);
   mkdirSync(join(procRoot, "43"));
-  writeFileSync(unreadableStat, `43 (foreign) ${fields.join(" ")}\n`);
+  writeFileSync(unreadableStat, `43 (inaccessible) ${fields.join(" ")}\n`);
   chmodSync(unreadableStat, 0o000);
 
-  const myUid = process.geteuid!();
-  await assert.rejects(listLinuxProcesses(procRoot, { uid: myUid }), { code: "EACCES" },
-    "an unreadable stat file owned by the runner's own UID must fail closed");
-  await assert.rejects(listLinuxProcesses(procRoot, { uid: 0 }), { code: "EACCES" },
-    "root must fail closed on unreadable stat files");
+  // Unrelated EACCES PID (foreign or same-UID non-dumpable on hidepid=1) does not break enumeration.
+  const table = await listLinuxProcesses(procRoot);
+  assert.equal(table.has(100), true, "readable processes remain visible");
+  assert.equal(table.has(43), false, "inaccessible PID is omitted from readable table");
+  assert.equal(inaccessiblePidsForTable(table)?.has(43), true, "inaccessible PID is tracked on the table");
 
-  const hidepidTable = await listLinuxProcesses(procRoot, { uid: myUid + 1 });
-  assert.equal(hidepidTable.has(100), true, "readable processes remain visible on hidepid=1 hosts");
-  assert.equal(hidepidTable.has(43), false, "foreign-UID hidepid=1 EACCES PIDs are skipped");
+  // An unrelated boundary (root PID 100) cleans up normally despite PID 43 being inaccessible.
+  const unrelatedOwner = {};
+  const unrelatedRuntime = scriptedRuntime([table, table, processTable(), processTable()]);
+  const unrelatedBoundary = new PosixProcessBoundary(100, unrelatedOwner, undefined, unrelatedRuntime);
+  assert.equal(await unrelatedBoundary.terminate(), true, "unrelated inaccessible PID does not block cleanup");
+
+  // A boundary whose own unreaped root (PID 43) is inaccessible fails closed and still signals it.
+  const ownedOwner = {};
+  const inaccessibleTable1 = await listLinuxProcesses(procRoot);
+  const inaccessibleTable2 = await listLinuxProcesses(procRoot);
+  const inaccessibleTable3 = await listLinuxProcesses(procRoot);
+  const inaccessibleTable4 = await listLinuxProcesses(procRoot);
+  const ownedRuntime = scriptedRuntime([
+    inaccessibleTable1,
+    inaccessibleTable2,
+    inaccessibleTable3,
+    inaccessibleTable4,
+  ]);
+  const ownedBoundary = new PosixProcessBoundary(43, ownedOwner, undefined, ownedRuntime);
+  t.after(async () => {
+    ownedBoundary.markRootExited();
+    const emptyRuntime = scriptedRuntime([processTable(), processTable(), processTable(), processTable()]);
+    ownedRuntime.listProcesses = emptyRuntime.listProcesses;
+    await ownedBoundary.terminate();
+  });
+
+  assert.equal(await ownedBoundary.terminate(), false, "termination refuses to report success while unreaped root is inaccessible");
+  assert.ok(ownedRuntime.signals.some(([pid, sig]) => pid === 43 && sig === "SIGTERM"), "inaccessible unreaped root receives SIGTERM");
+  assert.ok(ownedRuntime.signals.some(([pid, sig]) => pid === 43 && sig === "SIGKILL"), "inaccessible unreaped root receives SIGKILL");
+});
+
+test("listLinuxProcesses revalidates parents after scanning to prevent mixed-generation PID reuse (CR-3.3)", async () => {
+  const mkStat = (pid: number, ppid: number, start: string) =>
+    `${pid} (proc-${pid}) S ${ppid} 0 0 0 0 ${0x00400000} ${Array.from({ length: 12 }, () => "0").join(" ")} ${start} 4096\n`;
+
+  let parentReads = 0;
+  const table = await listLinuxProcesses("/proc", {
+    readdir: async () => ["100", "300"],
+    readStat: async (pid) => {
+      if (pid === 100) {
+        parentReads++;
+        // First read sees old owned parent (start=1000); post-scan revalidation sees recycled parent (start=2000).
+        return mkStat(100, 1, parentReads === 1 ? "1000" : "2000");
+      }
+      if (pid === 300) return mkStat(300, 100, "2001");
+      throw Object.assign(new Error("gone"), { code: "ENOENT" });
+    },
+  });
+
+  assert.equal(table.get(100)?.startedAt, "2000", "revalidation updates the recycled parent's start stamp");
+  const owned = new Map<number, PosixProcessIdentity>([
+    [100, { pid: 100, ppid: 1, state: "S", startedAt: "1000" }],
+  ]);
+  assert.equal(extendOwnedProcessTree(owned, table), 0, "foreign child of recycled parent is never adopted");
+  assert.equal(owned.has(300), false);
+});
+
+test("computeMonitorDelayMs preserves start-to-start cadence under slow enumerations (CR-3.5)", () => {
+  assert.equal(computeMonitorDelayMs(1_000, 0), 1_000);
+  assert.equal(computeMonitorDelayMs(1_000, 600), 400);
+  assert.equal(computeMonitorDelayMs(1_000, 1_200), 0);
 });
 
 test("uncontained monitoring keeps 1s cadence after idle ticks and captures clean-environment detached helpers (CR-1.1, CR-2.1)", {
