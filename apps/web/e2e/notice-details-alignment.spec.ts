@@ -7,7 +7,7 @@ import { expectGeometry } from "./geometry-margins.js";
  * action keeps that button's edge at the sentence and the toggle 8px after it. A compact notice
  * keeps the toggle at its trailing edge while the row fits beside the sentence and lines it up
  * once the row wraps under it. The shapes come from the primitives harness's
- * `?view=notices`; the Automation editor's save failure is the notice #3501 aligned on its own.
+ * `?view=notices`. The Automation editor now shows the refusal directly (#5233).
  */
 
 /** The left edge of an element's first line of text, not of its box. */
@@ -86,7 +86,7 @@ for (const theme of ["dark", "light"]) {
   }
 }
 
-test("the Automation editor's save failure keeps its Show Details at the sentence", async ({ page }) => {
+test("the Automation editor brings the specific save failure into view without a disclosure", async ({ page }) => {
   const route = `/automations/~${Buffer.from("automation-nightly-sweep", "utf16le").toString("base64url")}`;
   await page.goto(`/automations-e2e.html?theme=dark&save-error&route=${encodeURIComponent(route)}`);
   await page.getByRole("button", { name: "Edit", exact: true }).click();
@@ -94,6 +94,7 @@ test("the Automation editor's save failure keeps its Show Details at the sentenc
   await name.fill(`${await name.inputValue()} Again`);
   await page.getByRole("button", { name: "Save Changes" }).click();
   const notice = page.locator(".automation-editor-form .notice.t-danger");
-  await expect(notice).toBeVisible();
-  await expectToggleAligned(notice);
+  await expect(notice).toContainText("permission mode plan is not advertised");
+  await expect(notice).toBeFocused();
+  await expect(notice).toBeInViewport({ ratio: 1 });
 });

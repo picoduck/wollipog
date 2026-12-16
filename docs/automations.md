@@ -92,6 +92,12 @@ aggregate allowance covers children in the inspected root Location. Agent-create
 require human approval of the complete configuration through the existing automation proposal flow.
 Signed triggers can fire the saved campaign but cannot replace its prompt, parameters or task scope.
 
+To switch a saved schedule to Custom, open **Customize…** and select **Custom** under **Decisions**.
+Choose the owner of each decision, apply the policy, then review the removal of Full Control overrides
+when saving. Each scheduled machine must support the fixed child choices together. If a machine
+cannot run the selection, return to **Behavior** and change the indicated setting or choose
+**Automatic**. A refused save keeps the draft and brings the error into view.
+
 Open **Campaign Authority** on a saved automation to check decision owners without starting a run,
 even while the schedule is paused. The approval preview uses the primary target. The saved schedule
 uses the machine the scheduler would choose now. In Full Control the operations list overrides

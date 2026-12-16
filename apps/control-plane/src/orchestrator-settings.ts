@@ -2,6 +2,7 @@ import { agentAvailableForRunnerDefault, DEFAULT_ORCHESTRATOR_REVIEW_POLICY, ORC
 import { reviewReviewerCatalog } from "./review-settings.js";
 import {
   DEFAULT_ORCHESTRATOR_DEFAULTS,
+  installationSupportsBehavior, machineSupportsChildModel,
   WORKFLOW_DECISION_CATEGORIES,
   completeParentControlDecisions,
   builtInAgentHarnessName,
@@ -163,22 +164,6 @@ const UNSUPPORTED_COMBINATION_REASON = "No connected machine supports this Child
 
 function sameHarness(left: AgentHarnessIdentity, right: AgentHarnessIdentity): boolean {
   return agentHarnessIdentityKey(left) === agentHarnessIdentityKey(right);
-}
-
-function installationSupportsBehavior(
-  installation: { identity: AgentHarnessIdentity; capabilities: AgentCapabilities },
-  defaults: OrchestratorDefaults["behavior"],
-): boolean {
-  if (defaults.childHarness && !sameHarness(installation.identity, defaults.childHarness)) return false;
-  const capabilities = installation.capabilities;
-  const visible = capabilities.models.filter((model) => model.id !== "default" && !model.hidden);
-  const model = defaults.childModel ? visible.find((candidate) => candidate.id === defaults.childModel) : undefined;
-  if (defaults.childModel && !model) return false;
-  if (!defaults.childEffort) return true;
-  const effort = defaults.childEffort;
-  if (model) return (model.efforts?.length ? model.efforts : capabilities.effortLevels).includes(effort);
-  return capabilities.effortLevels.includes(effort) ||
-    visible.some((candidate) => candidate.efforts?.includes(effort));
 }
 
 function harnessCatalogs(installations: Array<{
@@ -516,19 +501,10 @@ export function childModelMachines(
   runners: readonly RunnerView[],
 ): OrchestratorChildModelMachine[] | undefined {
   if (policy.behavior.childModel === null && policy.behavior.childEffort === null) return undefined;
-  // The harness is checked by childHarnessAdmits, which knows how this campaign matches it.
-  const pair = { ...policy.behavior, childHarness: null };
   return runners.filter((runner) => runner.status === "online").map((runner) => ({
     runnerId: runner.runnerId,
     machineName: machineName(runner),
-    supported: runner.agents.some((agent) => {
-      // A row the Machine's installation choice excludes cannot launch (getAgentLaunch refuses it).
-      if (!agentAvailableForRunnerDefault(agent, runner.providerAccountDefaults) || !agent.capabilities || isRetiredCodexExec(agent) ||
-          agent.installation?.selection === "other" || agent.harnessSelectionBlocked === true) return false;
-      const identity = agentHarnessIdentityFor(agent);
-      return childHarnessAdmits(policy, identity) &&
-        installationSupportsBehavior({ identity, capabilities: agent.capabilities }, pair);
-    }),
+    supported: machineSupportsChildModel(runner, policy.behavior, policy.childHarnessMatch),
   })).sort((left, right) => left.machineName.localeCompare(right.machineName) || left.runnerId.localeCompare(right.runnerId));
 }
 

@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import {
-  scheduledOperations, campaignLaunchDisclosure, campaignRepositoryLocation, validCampaignBudgetAuthority, humanRequiredRulesExist, supportsPacedVideoReviewPeer, runnerSupportsProtocol,
+  customScheduleChildError, scheduledOperations, campaignLaunchDisclosure, campaignRepositoryLocation, validCampaignBudgetAuthority, humanRequiredRulesExist, supportsPacedVideoReviewPeer, runnerSupportsProtocol,
   WORKFLOW_DECISION_CATEGORIES, type AutomationDecisionPreview, type AssistantAutomationCampaignDecisionsPreview,
   type AutomationCampaign, type AutomationExecution, type AutomationRunnerTarget, type AutomationSchedule,
   type AutomationSessionRequest, type AutomationSpec, type CreateSessionRequest, type FullControlLaunchRequest, type GovernanceActor,
@@ -10,7 +10,7 @@ import type { ControlPlaneDb } from "./db.js";
 import type { Hub } from "./hub.js";
 import type { EvidenceAuthorityDisclosures } from "./evidence-authority.js";
 import type { HumanPrincipal } from "./identity.js";
-import { childHarnessAgents, childModelMachines, parseOrchestratorOverrides, type OrchestratorSettings } from "./orchestrator-settings.js";
+import { parseOrchestratorOverrides, type OrchestratorSettings } from "./orchestrator-settings.js";
 import { parseAgentHarnessIdentity } from "./agent-harness-defaults.js";
 import { previewFullControlOwners, campaignLaunchDigest, campaignLaunchPreflight, parseFullControlLaunchRequest } from "./campaign-launch-admission.js";
 import { authorizeFullControl } from "./campaign-authority.js";
@@ -402,10 +402,8 @@ export class ScheduledCampaignRuntime {
 
   private customChildError(campaign: AutomationCampaign, launch: PreparedCampaignLaunch, human: HumanPrincipal, runnerId: string) {
     if (campaign.controlMode !== "custom") return null;
-    const runners = this.db.listRunnersForPrincipal(human).filter(runner => runner.runnerId === runnerId);
-    return childHarnessAgents(launch.policy, runners)?.some(entry => entry.agentId === null) ||
-      childModelMachines(launch.policy, runners)?.some(entry => !entry.supported)
-      ? "The Custom campaign's machine cannot run its fixed Child Harness, Model and Effort together" : null;
+    const runner = this.db.listRunnersForPrincipal(human).find(runner => runner.runnerId === runnerId);
+    return runner ? customScheduleChildError(runner, launch.policy.behavior) : null;
   }
 
   private context(human: HumanPrincipal) {

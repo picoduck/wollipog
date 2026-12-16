@@ -1,6 +1,5 @@
 import type {
   AgentCapabilities,
-  AgentDefinition,
   AgentHarnessDefaultConfig,
   AgentHarnessDefaultInstallation,
   AgentHarnessDefaultOption,
@@ -12,6 +11,7 @@ import type {
 import {
   ANTIGRAVITY_FULL_PERMISSIONS_MODE,
   ANTIGRAVITY_AGENT_ID,
+  agentHarnessIdentityFor,
   agentHarnessIdentityKey,
   builtInAgentHarnessName,
   canonicalAgentHarnessIdentity,
@@ -19,7 +19,7 @@ import {
   managedModelChoices,
   normalizeAgentHarnessIdentity,
 } from "@wollipog/protocol";
-export { agentHarnessIdentityKey, installationSupportsDefault } from "@wollipog/protocol";
+export { agentHarnessIdentityFor, agentHarnessIdentityKey, installationSupportsDefault } from "@wollipog/protocol";
 import type { ControlPlaneDb } from "./db.js";
 import type { HumanPrincipal } from "./identity.js";
 
@@ -50,16 +50,6 @@ export function parseAgentHarnessDefaultConfig(value: unknown): AgentHarnessDefa
     config.permissionMode = input.permissionMode;
   }
   return Object.keys(config).length > 0 ? config : null;
-}
-
-export function agentHarnessIdentityFor(agent: Pick<AgentDefinition, "id" | "driver" | "context">): AgentHarnessIdentity {
-  return {
-    agentId: agent.id,
-    driver: agent.driver ?? "acp",
-    context: agent.context?.kind === "wsl"
-      ? { kind: "wsl", distro: agent.context.distro }
-      : { kind: "native" },
-  };
 }
 
 function visibleModels(capabilities: AgentCapabilities | undefined): AgentModel[] {
