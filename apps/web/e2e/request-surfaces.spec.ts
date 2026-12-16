@@ -343,6 +343,19 @@ test("the session's notices wait behind the card's +N More and the request comes
 });
 
 for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
+  test(`unpriced daily usage can be acknowledged at ${viewport.width} (#3235)`, async ({ page }) => {
+    await page.setViewportSize(viewport);
+    await page.goto("/request-surfaces-e2e.html?scenario=daily-unpriced");
+    const reason = card(page).locator(".request-card-title");
+    await expect(reason).toContainText("some usage today has no rate");
+    await assertInside(page, ".request-dock", reason);
+    await assertNoHorizontalOverflow(page, ".request-dock");
+    await expect(footButton(page, "Stop")).toBeInViewport();
+    await footButton(page, "Continue").click();
+    await expect(card(page)).toHaveCount(0);
+    expect(await submissions(page)).toMatchObject([{ requestId: "cost-unpriced:session:1", optionId: "continue" }]);
+  });
+
   test(`a daily budget card says when today's spend includes running turns' estimates at ${viewport.width}`, async ({ page }) => {
     await page.setViewportSize(viewport);
     await page.goto("/request-surfaces-e2e.html?scenario=daily-budget-estimate");

@@ -960,6 +960,10 @@ const DOCK_SCENARIOS: Record<string, { title: string; requests: () => PendingApp
   budget: { title: "Budgeted Session", requests: () => [budgetRequest()] },
   "budget-estimate": { title: "Budgeted Claude Turn", requests: () => [budgetRequest(true)] },
   "daily-budget-estimate": { title: "Claude Turn Past the Daily Budget", requests: () => [dailyBudgetEstimateRequest()] },
+  "daily-unpriced": { title: "Codex Daily Budget", requests: () => [{
+    ...budgetRequest(), requestId: "cost-unpriced:session:1", kind: "cost_unpriced",
+    title: "Daily budget incomplete — some usage today has no rate. Continue this session with only priced spend counted?",
+  }] },
   "tool-calls": { title: "Tool-Limited Session", requests: () => [toolCallsRequest()] },
   "review-extension": { title: "Post-Upvote Fix", requests: () => [workflowRequest()] },
   workflow: { title: "Campaign Merge", requests: () => [workflowRequest()] },
@@ -974,8 +978,9 @@ function dockSession(): SessionView {
     ...evidenceSession(),
     id: "dock-session",
     title: entry.title,
-    agentName: "Claude Code",
-    driver: "claude-code",
+    ...(scenario === "daily-unpriced"
+      ? { agentName: "Codex App Server", driver: "codex-app-server", model: "codex-experimental-long-context-model-without-a-published-rate" }
+      : { agentName: "Claude Code", driver: "claude-code" }),
     pendingApproval: { ...first!, ...(rest.length ? { additionalRequests: rest } : {}) },
   } as SessionView;
 }
@@ -1206,7 +1211,10 @@ function Fixture() {
       return updated;
     },
   } as ApiClient;
-  const transcriptMessages = scenario === "follow-up-batch" ? [
+  const transcriptMessages = scenario === "daily-unpriced" ? [
+    "Check the daily budget for this model.",
+    `Model: ${session.model}`,
+  ] : scenario === "follow-up-batch" ? [
     "Please publish the reviewed follow-up drafts for picoduck/wollipog.",
     "The merge retry draft is sanitized and ready. Runner contention is a separate recommendation awaiting admission.",
     "Include both exact payloads in one review.",
@@ -1272,7 +1280,7 @@ function Fixture() {
         session={viewedSession}
         requests={docked}
         runnerOnline={runnerOnline}
-        owner="Claude Code"
+        owner={scenario === "daily-unpriced" ? "Codex App Server" : "Claude Code"}
         createdAt={(request) => request.workflowDecision?.createdAt ?? permissionTimes.get(request.requestId)}
         headTrailing={trailing}
         onSessionUpdate={setSession}
