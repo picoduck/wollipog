@@ -19,7 +19,7 @@
     "fastify": "^5.12.9"
   },
   "devDependencies": {
-    "@types/node": "^26.6.11",
+    "@types/node": "^26.6.12",
     "@wollipog/test-support": "workspace:*",
     "tsx": "^4.23.15",
     "typescript": "^5.7.3"
