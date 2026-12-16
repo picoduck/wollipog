@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
 import { LinuxCgroupBoundary } from "./linux-cgroup.js";
 import {
@@ -10,6 +13,7 @@ import {
   extendOwnedProcessTree,
   listEnvironmentMarkedProcessIds,
   listLinuxProcesses,
+  listLinuxSubtreeProcesses,
   MONITOR_ACTIVE_INTERVAL_MS,
   MONITOR_MAX_IDLE_INTERVAL_MS,
   nextMonitorIntervalMs,
@@ -456,15 +460,166 @@ test("indexed extendOwnedProcessTree follows deep chains and rejects reused pare
   assert.deepEqual([...owned.keys()].sort((a, b) => a - b), [100, 101, 102, 103, 200]);
 });
 
-test("adaptive monitor interval backs off up to 10s while idle and resets to 1s on change", () => {
+test("adaptive monitor interval backs off up to 5s while idle and resets to 1s on change", () => {
   let interval = MONITOR_ACTIVE_INTERVAL_MS;
   const sequence: number[] = [];
-  for (let i = 0; i < 6; i++) {
+  for (let i = 0; i < 5; i++) {
     interval = nextMonitorIntervalMs(interval, false);
     sequence.push(interval);
   }
-  assert.deepEqual(sequence, [2_000, 4_000, 8_000, MONITOR_MAX_IDLE_INTERVAL_MS, MONITOR_MAX_IDLE_INTERVAL_MS, MONITOR_MAX_IDLE_INTERVAL_MS]);
+  assert.deepEqual(sequence, [2_000, 4_000, MONITOR_MAX_IDLE_INTERVAL_MS, MONITOR_MAX_IDLE_INTERVAL_MS, MONITOR_MAX_IDLE_INTERVAL_MS]);
   assert.equal(nextMonitorIntervalMs(interval, true), MONITOR_ACTIVE_INTERVAL_MS);
+});
+
+test("listLinuxProcesses and listLinuxSubtreeProcesses fail closed on unexpected stat errors (CR-1.2)", async (t) => {
+  const procRoot = mkdtempSync(join(tmpdir(), "wollipog-posix-stat-err-"));
+  t.after(() => rmSync(procRoot, { recursive: true, force: true }));
+  mkdirSync(join(procRoot, "42", "stat"), { recursive: true });
+
+  await assert.rejects(listLinuxProcesses(procRoot), { code: "EISDIR" });
+  await assert.rejects(listLinuxSubtreeProcesses([42], procRoot), { code: "EISDIR" });
+});
+
+test("listLinuxSubtreeProcesses follows /proc/<pid>/task/<tid>/children without scanning unrelated PIDs", async (t) => {
+  const procRoot = mkdtempSync(join(tmpdir(), "wollipog-posix-subtree-"));
+  t.after(() => rmSync(procRoot, { recursive: true, force: true }));
+  const add = (pid: number, ppid: number, start: string, children: number[] = []) => {
+    const dir = join(procRoot, String(pid));
+    mkdirSync(join(dir, "task", String(pid)), { recursive: true });
+    const fields = ["S", String(ppid), "0", "0", "0", "0", String(0x00400000), ...Array.from({ length: 12 }, () => "0"), start, "4096"];
+    writeFileSync(join(dir, "stat"), `${pid} (proc-${pid}) ${fields.join(" ")}\n`);
+    writeFileSync(join(dir, "task", String(pid), "children"), children.join(" "));
+  };
+  add(100, 1, "100", [101]);
+  add(101, 100, "101", [102]);
+  add(102, 101, "102");
+  // Unrelated process with unreadable stat must never be touched by subtree traversal.
+  mkdirSync(join(procRoot, "999", "stat"), { recursive: true });
+
+  const table = await listLinuxSubtreeProcesses([100], procRoot);
+  assert.deepEqual([...table.keys()].sort((a, b) => a - b), [100, 101, 102]);
+});
+
+test("Linux subtree monitoring captures a clean-environment detached helper spawned after idle ticks (CR-1.1)", {
+  skip: process.platform !== "linux" ? "requires Linux /proc/<pid>/task/*/children" : false,
+  timeout: 15_000,
+}, async (t) => {
+  const root = spawn(
+    process.execPath,
+    [
+      "-e",
+      `process.stdin.once('data', () => {
+        const leaf = require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+          detached: true, stdio: 'ignore', env: {},
+        });
+        leaf.unref();
+        process.stdout.write(String(leaf.pid) + '\\n');
+        setTimeout(() => process.exit(0), 2200);
+      });`,
+    ],
+    { detached: true },
+  );
+  const owner = {};
+  const boundary = new PosixProcessBoundary(root.pid!, owner, "idle-subtree-fixture");
+  root.once("exit", () => boundary.markRootExited());
+  const closed = once(root, "close");
+  let leafPid = 0;
+  t.after(async () => {
+    await Promise.all(terminatePosixProcessBoundaries(owner));
+    if (leafPid > 1) { try { process.kill(leafPid, "SIGKILL"); } catch { /* already gone */ } }
+    try { root.kill("SIGKILL"); } catch { /* already gone */ }
+  });
+
+  // Wait through multiple idle monitor ticks and confirm Linux subtree polling keeps the 1s cadence.
+  await delay(2_500);
+  assert.equal(posixMonitorStateForTest().intervalMs, MONITOR_ACTIVE_INTERVAL_MS);
+
+  const output = once(root.stdout, "data");
+  root.stdin.write("start\n");
+  leafPid = Number(String((await output)[0]).trim());
+  assert.ok(leafPid > 1, "detached clean-env helper started");
+  await closed;
+
+  assert.doesNotThrow(() => process.kill(leafPid, 0), "detached helper is still alive after parent exit");
+  assert.equal(await boundary.releaseIfEmpty(), false, "boundary retains detached helper discovered via subtree monitor");
+  assert.deepEqual(await Promise.all(terminatePosixProcessBoundaries(owner)), [true], "owner disposal terminates the helper");
+});
+
+test("failed termination of a closed cgroup keeps release polling active until the cgroup empties (CR-1.3)", {
+  timeout: 10_000,
+}, async (t) => {
+  let populated = true;
+  let fail = false;
+  let released = false;
+  const cgroup = new LinuxCgroupBoundary(
+    { kind: "linux-cgroup-v2", bootId: "0a1b2c3d-4e5f-4a6b-8c7d-8e9fa0b1c2d3", mountRoot: "/", cgroupPath: "review/leaf-cr13", inode: "42" },
+    {
+      populated: () => {
+        if (fail) throw new Error("transient cgroup read error");
+        return populated;
+      },
+      term: async () => {
+        await delay(1_250);
+        fail = true;
+      },
+      kill: () => {},
+      remove: () => {},
+      close: () => {},
+      sleep: delay,
+      now: Date.now,
+    },
+  );
+  (cgroup as unknown as { admit: (value: boolean) => void }).admit(true);
+  cgroup.onReleased(() => { released = true; });
+  const boundary = new PosixProcessBoundary(0, {}, "review-cr13", undefined, undefined, cgroup);
+  t.after(async () => {
+    fail = false;
+    populated = false;
+    await boundary.terminate();
+  });
+
+  assert.equal(await boundary.releaseIfEmpty(), false);
+  assert.equal(await boundary.terminate(), false);
+  assert.equal(posixMonitorStateForTest().scheduled, true, "failed termination must re-arm release polling");
+
+  fail = false;
+  populated = false;
+  const deadline = Date.now() + 3_000;
+  while (!released && Date.now() < deadline) await delay(50);
+  assert.equal(released, true, "monitor automatically releases the cgroup once it empties");
+});
+
+test("an unchanged populated cgroup does not reset shared backoff on every poll (CR-1.4)", {
+  timeout: 15_000,
+}, async (t) => {
+  let checks = 0;
+  let populated = true;
+  const cgroup = new LinuxCgroupBoundary(
+    { kind: "linux-cgroup-v2", bootId: "0a1b2c3d-4e5f-4a6b-8c7d-8e9fa0b1c2d3", mountRoot: "/", cgroupPath: "review/leaf-cr14", inode: "43" },
+    {
+      populated: () => {
+        checks++;
+        return populated;
+      },
+      term: async () => {},
+      kill: () => { populated = false; },
+      remove: () => {},
+      close: () => {},
+      sleep: delay,
+      now: Date.now,
+    },
+  );
+  (cgroup as unknown as { admit: (value: boolean) => void }).admit(true);
+  const uncontained = new PosixProcessBoundary(0, {}, "review-uncontained-cr14");
+  const contained = new PosixProcessBoundary(0, {}, "review-contained-cr14", undefined, undefined, cgroup);
+  t.after(async () => {
+    populated = false;
+    await Promise.all([uncontained.terminate(), contained.terminate()]);
+  });
+
+  assert.equal(await contained.releaseIfEmpty(), false);
+  await delay(8_250);
+  assert.ok(checks <= 4, `expected at most 4 cgroup checks with backoff, got ${checks}`);
 });
 
 test("cgroup-contained boundaries leave the monitor idle while live and monitor only retained closed cgroups", async (t) => {

@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import {
   currentLeaseProcessEvidence, currentProviderHomeRunnerMarker, isLeaseProcessEvidence, linuxLeaseProcessProbe,
-  PROVIDER_HOME_RUNNER_MARKER_ENV, proveLeaseAbandoned, proveLeaseAbandonedAsync, providerHomeRunnerMarker, type LeaseProcessProbe,
+  PROVIDER_HOME_RUNNER_MARKER_ENV, proveLeaseAbandoned, providerHomeRunnerMarker, type LeaseProcessProbe,
 } from "./provider-home-lease-evidence.js";
 
 const BOOT = "0a1b2c3d-4e5f-4a6b-8c7d-8e9fa0b1c2d3";
@@ -283,49 +283,15 @@ test("versioned cgroup evidence proves replacement and PID reuse without scannin
   }
 });
 
-test("scanAsync and proveLeaseAbandonedAsync match sync semantics, skip kernel threads, and keep the event loop responsive", { skip: process.platform !== "linux" }, async (t) => {
+test("linuxLeaseProcessProbe skips PF_KTHREAD kernel threads without reading their status or environ", { skip: process.platform !== "linux" }, (t) => {
   const proc = fakeProc(t);
-  proc.add(101, { start: "777", command: "node (runner) x" });
   proc.add(200, { flags: 0x00200000, environ: "directory", command: "kworker/0:0" });
   proc.add(201, { env: ["PATH=/bin", `${PROVIDER_HOME_RUNNER_MARKER_ENV}=${MARKER}`] });
-  proc.add(202, { env: [`${PROVIDER_HOME_RUNNER_MARKER_ENV}=${OTHER_MARKER}`] });
-  proc.add(203, { env: [`${PROVIDER_HOME_RUNNER_MARKER_ENV}=${MARKER}`], uid: [0, 0] });
-  proc.add(204, { uid: [UID, 0] });
-  proc.add(205, { environ: "directory" });
-  proc.add(206, { environ: "directory", state: "Z" });
-  proc.add(207, { environ: "directory", ppid: 208 });
-  proc.add(208, { environ: "directory", ppid: 300 });
-  proc.add(209, { environ: "directory", ppid: 999 });
-  proc.add(300, { env: [`${PROVIDER_HOME_RUNNER_MARKER_ENV}=${MARKER}`] });
   const probe = linuxLeaseProcessProbe(proc.root, UID, 300)!;
-
-  assert.deepEqual(await probe.scanAsync!(MARKER, "100"), probe.scan(MARKER, "100"),
-    "async scan matches sync scan including skipping PF_KTHREAD kernel threads");
-  assert.deepEqual(await probe.scanAsync!(MARKER, "5000"), probe.scan(MARKER, "5000"));
-  assert.deepEqual(await probe.scanAsync!(MARKER, "100", true, true), probe.scan(MARKER, "100", true, true));
-
-  const evidence = { bootId: BOOT, startTime: "100", marker: MARKER };
-  assert.deepEqual(await proveLeaseAbandonedAsync(evidence, 101, probe), proveLeaseAbandoned(evidence, 101, probe));
-
-  // Verify race detection in scanAsync (listed parent forks a marked child and exits before read).
-  const raceProc = fakeProc(t);
-  raceProc.add(220, { env: [`${PROVIDER_HOME_RUNNER_MARKER_ENV}=${MARKER}`] });
-  const raceProbe = linuxLeaseProcessProbe(raceProc.root, UID, 300, {
-    afterListing: (round) => {
-      if (round !== 0) return;
-      rmSync(join(raceProc.root, "220"), { recursive: true });
-      raceProc.add(221, { env: [`${PROVIDER_HOME_RUNNER_MARKER_ENV}=${MARKER}`], ppid: 1 });
-    },
-  })!;
-  assert.deepEqual(await raceProbe.scanAsync!(MARKER, "1"), { marked: [221], uninspectable: [] });
-
-  // Verify boundaryMemberAsync matches boundaryMember.
-  const boundary = { kind: "linux-cgroup-v2" as const, bootId: BOOT, mountRoot: "/", cgroupPath: "private/unit/provider", inode: "123" };
-  writeFileSync(join(proc.root, "201/cgroup"), "0::/private/unit/provider/leaf\n");
-  assert.deepEqual(await probe.boundaryMemberAsync!(boundary), probe.boundaryMember!(boundary));
+  assert.deepEqual(probe.scan(MARKER, "100"), { marked: [201], uninspectable: [] });
 });
 
-test("wholeTreeOnly and diagnostics:false skip process scans and boundary-member lookups", async () => {
+test("wholeTreeOnly and diagnostics:false skip process scans and boundary-member lookups", () => {
   const containment = { kind: "linux-cgroup-v2" as const, bootId: BOOT, mountRoot: "/", cgroupPath: "runner/providers", inode: "1234" };
   const legacyEvidence = { bootId: BOOT, startTime: "777", marker: MARKER };
   const cgroupEvidence = { version: 2 as const, bootId: BOOT, startTime: "777", marker: MARKER, containment };
@@ -336,9 +302,7 @@ test("wholeTreeOnly and diagnostics:false skip process scans and boundary-member
     startTime: () => null,
     containment: () => "populated",
     scan: () => { scanCalls++; return { marked: [], uninspectable: [] }; },
-    scanAsync: async () => { scanCalls++; return { marked: [], uninspectable: [] }; },
     boundaryMember: () => { boundaryMemberCalls++; return undefined; },
-    boundaryMemberAsync: async () => { boundaryMemberCalls++; return undefined; },
   };
 
   assert.deepEqual(
@@ -346,15 +310,7 @@ test("wholeTreeOnly and diagnostics:false skip process scans and boundary-member
     { proven: false, reason: "boundary_unverifiable" },
   );
   assert.deepEqual(
-    await proveLeaseAbandonedAsync(legacyEvidence, 101, probe, { wholeTreeOnly: true, diagnostics: false }),
-    { proven: false, reason: "boundary_unverifiable" },
-  );
-  assert.deepEqual(
     proveLeaseAbandoned(cgroupEvidence, 101, probe, { wholeTreeOnly: true, diagnostics: false }),
-    { proven: false, reason: "boundary_populated" },
-  );
-  assert.deepEqual(
-    await proveLeaseAbandonedAsync(cgroupEvidence, 101, probe, { wholeTreeOnly: true, diagnostics: false }),
     { proven: false, reason: "boundary_populated" },
   );
   assert.equal(scanCalls, 0, "wholeTreeOnly never invokes /proc marker scans");
