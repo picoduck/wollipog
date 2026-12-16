@@ -34,6 +34,7 @@ import { agentOptions } from "./agent-options.js";
 import { useFeedback } from "./FeedbackProvider.js";
 import { FieldError } from "./FieldError.js";
 import { AutomationScheduleFields } from "./AutomationScheduleFields.js";
+import { authorityConfirmation } from "./AutomationOperations.js";
 import { AutomationCampaignFields, orchestratorProviderAccounts } from "./AutomationCampaignFields.js";
 import { automationProjectPlacement } from "../automation-project-placement.js";
 import { AutomationExpectedProviderAccount, providerAccountPreviewPlacement } from "./ProviderAccountSelection.js";
@@ -470,6 +471,8 @@ function AutomationEditorForm({
       });
       return;
     }
+    const authority = authorityConfirmation(baseline.form, spec);
+    if (authority && !await confirm(authority)) return;
     setSaving(true);
     try {
       if (automation) {
@@ -704,7 +707,7 @@ function AutomationEditorForm({
             )}
             {form.actionKind === "create_session" && (
               <>
-                <AutomationCampaignFields form={form} runner={runners.get(form.runnerId)} accountPlacement={accountPlacement}
+                <AutomationCampaignFields form={form} savedCampaign={baseline.form.campaign} runner={runners.get(form.runnerId)} accountPlacement={accountPlacement}
                   onChange={next => setForm(() => next)} />
                 {(modelOptions.length > 0 || effortOptions.length > 0 || isManagedModelChoice(form.model)) && (
                   <div className="field-row">

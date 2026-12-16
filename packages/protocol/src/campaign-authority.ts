@@ -5,7 +5,7 @@ import { validCampaignBudgetAuthority, type CampaignBudgetAuthority } from "./ca
 import { canonicalCampaignIssues } from "./campaign-issue-scope.js";
 import { campaignRepositoryLocation, type CampaignIssueRef } from "./campaign-work-ledger.js";
 import type { CampaignPublicationAdmissionFailure } from "./campaign-issue-publication.js";
-import type { ApprovalContext, GovernancePolicy, ParentControlDecisionPolicy, ParentControlMode, PendingApproval, WorkflowDecisionCategory, WorkflowDecisionResourceSnapshot } from "./index.js";
+import type { AutomationCampaign, ApprovalContext, GovernancePolicy, ParentControlDecisionPolicy, ParentControlMode, PendingApproval, WorkflowDecisionCategory, WorkflowDecisionResourceSnapshot } from "./index.js";
 import { isReleaseDecisionCategory } from "./release-decision.js";
 
 export type CampaignControlMode = "custom" | "full_control";
@@ -175,9 +175,14 @@ export interface CampaignAuthorityEvaluation {
   verifiedLocationId?: string;
 }
 
-const operations: CampaignAuthorityOperation[] = ["implementation_question", "pr_merge", "merged_branch_deletion",
+export const FULL_CONTROL_LAUNCH_OPERATIONS: readonly CampaignAuthorityOperation[] = ["implementation_question", "pr_merge", "merged_branch_deletion",
   "follow_up_issue_publication", "ui_evidence_approval", "issue_closure", "campaign_issue_scope", "ci_rerun",
   "question", "tool_approval", "policy_ask"];
+
+// Pre-v414 schedules must not silently gain CI reruns (#4915).
+export function scheduledOperations(campaign: AutomationCampaign) {
+  return campaign.fullControl?.operations ?? FULL_CONTROL_LAUNCH_OPERATIONS.filter(operation => operation !== "ci_rerun");
+}
 
 /** Category-level projection only. A concrete request still needs provenance, resource and
  * sensitive-effect evaluation; this value is never a consumable grant. `fullControlReviewExtensions`
@@ -211,8 +216,8 @@ export function campaignBoundaryFieldError(b: Pick<CampaignAuthorityBoundary, "r
   if (!bounded(b.repository, 256) || campaignRepositoryLocation(b.repository) === null ||
       (b.repositories !== undefined && !validBoundaryRepositories(b.repositories, b.repository))) return "repository";
   if (!bounded(b.objective, 4000)) return "objective";
-  if (!Array.isArray(b.operations) || b.operations.length > operations.length || new Set(b.operations).size !== b.operations.length ||
-      !b.operations.every((operation) => operations.includes(operation))) return "operations";
+  if (!Array.isArray(b.operations) || b.operations.length > FULL_CONTROL_LAUNCH_OPERATIONS.length || new Set(b.operations).size !== b.operations.length ||
+      !b.operations.every((operation) => FULL_CONTROL_LAUNCH_OPERATIONS.includes(operation))) return "operations";
   if (!Array.isArray(b.delegatablePolicyIds) || b.delegatablePolicyIds.length > 100 ||
       new Set(b.delegatablePolicyIds).size !== b.delegatablePolicyIds.length ||
       !b.delegatablePolicyIds.every((id) => bounded(id, 256))) return "delegatablePolicyIds";

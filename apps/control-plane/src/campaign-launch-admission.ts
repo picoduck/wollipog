@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import {
-  WORKFLOW_DECISION_CATEGORIES, campaignWorkflowOwner, CAMPAIGN_LAUNCH_INSPECTION_ERRORS, campaignAuthorityPreflight, campaignBoundaryFieldError, campaignRepositoryLocation, canonicalCampaignIssues, runnerCapabilityRequirementError, runnerSupportsProtocol, validCampaignControl,
+  FULL_CONTROL_LAUNCH_OPERATIONS, WORKFLOW_DECISION_CATEGORIES, campaignWorkflowOwner, CAMPAIGN_LAUNCH_INSPECTION_ERRORS, campaignAuthorityPreflight, campaignBoundaryFieldError, campaignRepositoryLocation, canonicalCampaignIssues, runnerCapabilityRequirementError, runnerSupportsProtocol, validCampaignControl,
   CAMPAIGN_ISSUE_SCOPE_MAX, MAX_LIVE_CHILD_LIMIT, campaignBudgetAuthorityError, campaignIssueLimitsError,
   FULL_CONTROL_EVIDENCE_EXCEPTIONS, FULL_CONTROL_HUMAN_REQUIRED_LABELS, FULL_CONTROL_STANDING_HUMAN_REQUIRED_REASON,
   FULL_CONTROL_DECLINED_NOTE, fullControlStandingHumanRequired,
@@ -19,11 +19,7 @@ import { issueReferenceSpans, MAX_MESSAGE_ISSUES } from "./first-message-issue-i
 
 const keys = ["repository", "repositories", "issueNumbers", "otherIssues", "objective", "operations", "delegatablePolicyIds", "issueAuthority", "budgetAuthority"];
 
-/** The derived default: every operation Full Control can own. Overrides may only narrow it. */
-export const FULL_CONTROL_LAUNCH_OPERATIONS: readonly CampaignAuthorityOperation[] = [
-  "implementation_question", "pr_merge", "merged_branch_deletion", "follow_up_issue_publication",
-  "ui_evidence_approval", "issue_closure", "campaign_issue_scope", "ci_rerun", "question", "tool_approval", "policy_ask",
-];
+export { FULL_CONTROL_LAUNCH_OPERATIONS };
 const MAX_DERIVED_FOLLOW_UPS = 10;
 
 /** The existing bounded launch default, also used after server-admitted scope becomes known. */

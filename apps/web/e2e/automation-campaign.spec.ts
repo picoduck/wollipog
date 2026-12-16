@@ -81,3 +81,141 @@ for (const width of [1440, 390]) for (const theme of ["dark", "light"]) {
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
   });
 }
+
+test("restricted operations survive unrelated edits, cancellation and confirmed expansion", async ({ page }) => {
+  const id = Buffer.from("automation-nightly-sweep", "utf16le").toString("base64url");
+  await page.goto(`/automations-e2e.html?campaign&authority&route=/automations/~${id}/edit`);
+  const button = (name: string) => page.getByRole("button", { name, exact: true });
+  const open = async () => {
+    await button("Customize…").click();
+    await page.getByRole("tab", { name: /Decisions/ }).click();
+  };
+  const operations = () => page.evaluate(() => (window as unknown as {
+    savedCampaignAutomation?: { action: { request: { campaign: { fullControl: { operations: string[] } } } } }
+  }).savedCampaignAutomation?.action.request.campaign.fullControl.operations);
+  await open();
+  const merge = page.getByRole("checkbox", { name: "PR Merge" });
+  await expect(merge).not.toBeChecked();
+  await button("Restore All Operations").click();
+  await expect(merge).toBeChecked();
+  await button("Cancel").click();
+  await open();
+  await expect(merge).not.toBeChecked();
+  await page.getByRole("tab", { name: /Behavior/ }).click();
+  await page.getByRole("button", { name: /^Follow-Ups:/ }).click();
+  await page.getByRole("option", { name: /Recommend Only/ }).click();
+  await button("Apply Policy").click();
+  await page.getByRole("textbox", { name: "Task Title" }).first().fill("Updated Review");
+  await button("Save Changes").click();
+  const original = ["implementation_question", "follow_up_issue_publication"];
+  await expect.poll(operations).toEqual(original);
+  await button("Customize…").click();
+  await page.getByRole("button", { name: /^Follow-Ups:/ }).click();
+  await page.getByRole("option", { name: /Execute Approved/ }).click();
+  await page.getByRole("tab", { name: /Decisions/ }).click();
+  await expect(page.getByRole("dialog")).toContainText("admitting follow-ups for implementation");
+  await expect(page.getByRole("dialog")).toContainText("merging PRs");
+  await merge.check();
+  await button("Apply Policy").click();
+  await open();
+  await expect(page.getByRole("dialog")).toContainText("Saving adds PR Merge.");
+  await button("Cancel").click();
+  await button("Save Changes").click();
+  const confirm = page.getByRole("dialog", { name: "Save Expanded Authority" });
+  await expect(confirm).toContainText("PR Merge");
+  await expect(confirm).toContainText("Execute Approved Follow-Ups");
+  await expect(confirm).not.toContainText("Implementation Questions");
+  await button("Cancel").click();
+  expect(await operations()).toEqual(original);
+  await button("Save Changes").click();
+  await button("Save Authority").click();
+  await expect.poll(operations).toEqual([...original, "pr_merge"]);
+  await open();
+  await expect(merge).toBeChecked();
+  await expect(page.getByRole("checkbox", { name: "CI Rerun" })).not.toBeChecked();
+});
+
+test("new schedules omit CI until explicitly restored and cannot save an empty operation list", async ({ page }) => {
+  await page.goto("/automations-e2e.html?campaign&route=/automations/new");
+  const button = (name: string) => page.getByRole("button", { name, exact: true });
+  await page.getByRole("textbox", { name: "Name" }).fill("Review Issues");
+  await page.getByRole("textbox", { name: "Prompt" }).fill("Review outstanding issues.");
+  await page.getByRole("button", { name: "Session Role" }).click();
+  await page.getByRole("option", { name: /Orchestrator/ }).click();
+  await page.getByRole("textbox", { name: "Campaign Repository" }).fill("example/project");
+  await button("Customize…").click();
+  await page.getByRole("tab", { name: /Decisions/ }).click();
+  await page.getByRole("radio", { name: "Full Control", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByRole("checkbox", { name: "CI Rerun" })).not.toBeChecked();
+  for (const checkbox of await dialog.getByRole("checkbox").all()) await checkbox.uncheck();
+  await expect(button("Apply Policy")).toBeDisabled();
+  await button("Restore All Operations").click();
+  await expect(dialog.getByRole("checkbox", { checked: true })).toHaveCount(11);
+  await button("Apply Policy").click();
+  await button("Create Automation").click();
+  await expect(dialog).toContainText("CI Rerun");
+  await button("Save Authority").click();
+  await expect.poll(() => page.evaluate(() => (window as unknown as { savedCampaignAutomation?: unknown }).savedCampaignAutomation))
+    .toMatchObject({ action: { request: { campaign: { controlMode: "full_control", fullControl: {
+      operations: ["implementation_question", "pr_merge", "merged_branch_deletion", "follow_up_issue_publication",
+        "ui_evidence_approval", "issue_closure", "campaign_issue_scope", "ci_rerun", "question", "tool_approval", "policy_ask"],
+    } } } } });
+});
+
+test("switching modes preserves saved restrictions until Custom is confirmed", async ({ page }) => {
+  const id = Buffer.from("automation-nightly-sweep", "utf16le").toString("base64url");
+  await page.goto(`/automations-e2e.html?campaign&authority&route=/automations/~${id}/edit`);
+  const button = (name: string) => page.getByRole("button", { name, exact: true });
+  const switchTo = async (name: string) => {
+    await button("Customize…").click();
+    await page.getByRole("tab", { name: /Decisions/ }).click();
+    await page.getByRole("radio", { name, exact: true }).click();
+  };
+  await switchTo("Custom");
+  await expect(page.locator(".setting-row-desc").filter({ hasText: /Saving Custom removes/ })).toBeVisible();
+  await button("Apply Policy").click();
+  await button("Save Changes").click();
+  await button("Cancel").click();
+  await button("Customize…").click();
+  await page.getByRole("tab", { name: /Decisions/ }).click();
+  await expect(page.locator(".setting-row-desc").filter({ hasText: /Saving Custom removes/ })).toBeVisible();
+  await page.getByRole("radio", { name: "Full Control", exact: true }).click();
+  await expect(page.getByRole("dialog")).not.toContainText("Saving adds");
+  await expect(page.getByRole("checkbox", { name: "PR Merge" })).not.toBeChecked();
+  await expect(page.getByRole("dialog").getByRole("checkbox", { checked: true })).toHaveCount(2);
+  await button("Cancel").click();
+  await button("Save Changes").click();
+  await button("Remove Full Control").click();
+  const saved = await page.evaluate(() => (window as unknown as {
+    savedCampaignAutomation: { action: { request: { campaign: unknown } } }
+  }).savedCampaignAutomation.action.request.campaign);
+  expect(saved).toMatchObject({ controlMode: "custom" });
+  expect(saved).not.toHaveProperty("fullControl");
+});
+
+test("confirmation compares effective scheduled limits when switching to and from Automatic", async ({ page }) => {
+  const id = Buffer.from("automation-nightly-sweep", "utf16le").toString("base64url");
+  await page.goto(`/automations-e2e.html?campaign&authority&route=/automations/~${id}/edit`);
+  const button = (name: string) => page.getByRole("button", { name, exact: true });
+  const max = page.getByRole("spinbutton", { name: "Maximum Issues" });
+  const allowance = page.getByRole("spinbutton", { name: "Follow-Ups Without Approval" });
+  const confirmation = page.getByRole("dialog", { name: "Save Expanded Authority" });
+  await max.fill("5");
+  await button("Save Changes").click();
+  await expect(confirmation).toContainText("Maximum Issues · 5");
+  await button("Cancel").click();
+  await max.fill("");
+  await allowance.fill("2");
+  await button("Save Changes").click();
+  await expect(confirmation).toContainText("Follow-Ups Without Approval · 2");
+  await expect(confirmation).toContainText("Maximum Issues · 2");
+  await button("Save Authority").click();
+  await expect(confirmation).toBeHidden();
+  await allowance.fill("");
+  await button("Save Changes").click();
+  await expect.poll(() => page.evaluate(() => (window as unknown as {
+    savedCampaignAutomation: { action: { request: { campaign: { fullControl: { budget: { acceptedFollowUps?: number } } } } } }
+  }).savedCampaignAutomation.action.request.campaign.fullControl.budget.acceptedFollowUps)).toBeUndefined();
+  await expect(confirmation).toBeHidden();
+});

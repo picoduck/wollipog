@@ -385,6 +385,11 @@ for (const scenario of ["restricted", "inherited", "custom"] as const) test(`${s
   assert.deepEqual(proposal.decisionOwners, actual);
   assert.deepEqual(preview.delegation.decisions, proposal.decisions);
   if (scenario === "restricted") {
+    const control = f.db.getSession(execution.sessionId)!.orchestratorPolicy!.control;
+    assert.ok(control?.mode === "full_control");
+    assert.equal(control.boundary.budgetAuthority?.acceptedFollowUps, 1);
+    assert.equal(control.boundary.issueAuthority?.maxIssues, 1);
+    assert.equal(preview.budget.acceptedFollowUps, 1);
     assert.equal(preview.delegation.decisions.pr_merge, "orchestrator");
     assert.equal(actual.pr_merge, "human");
     assert.match(preview.decisionReasons.pr_merge!, /Full Control/);
