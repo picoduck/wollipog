@@ -699,11 +699,14 @@ test("only a reboot or an empty provider cgroup proves an earlier runner gone, n
   const recordedBoot = "22222222-2222-4222-8222-222222222222";
   let boot = recordedBoot;
   let containment: "empty" | "populated" | "unit_removed" | "unverifiable" = "empty";
+  let scanCalls = 0;
+  let boundaryMemberCalls = 0;
   const probe: LeaseProcessProbe = {
     bootId: () => boot,
     // The earlier runner is gone, and no readable process carries its marker.
     startTime: (pid) => pid === process.pid ? "100" : null,
-    scan: () => ({ marked: [], uninspectable: [] }),
+    scan: () => { scanCalls++; return { marked: [], uninspectable: [] }; },
+    boundaryMember: () => { boundaryMemberCalls++; return undefined; },
     containment: () => containment,
   };
   const proof = leaseRetirementProcessProof(probe);
@@ -719,6 +722,8 @@ test("only a reboot or an empty provider cgroup proves an earlier runner gone, n
   assert.equal(proof.abandoned(contained), false, "an unverifiable one proves nothing");
   boot = "33333333-3333-4333-8333-333333333333";
   assert.equal(proof.abandoned(markerOnly), true, "a reboot ended every process");
+  assert.equal(scanCalls, 0, "whole-tree retirement proof never runs a synchronous /proc marker scan");
+  assert.equal(boundaryMemberCalls, 0, "whole-tree retirement proof never scans /proc for populated cgroup diagnostics");
 
   assert.ok(proof.current({ context: { kind: "native" } }), "a host-native provider records evidence");
   assert.equal(proof.current({ context: { kind: "wsl", distro: "Ubuntu" } }), undefined, "a WSL provider can outlive the runner's evidence");

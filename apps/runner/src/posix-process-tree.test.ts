@@ -1,11 +1,25 @@
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
+import { LinuxCgroupBoundary } from "./linux-cgroup.js";
 import {
+  buildProcessChildrenIndex,
+  DESCENDANT_MARKER_ENV,
+  extendOwnedProcessTree,
+  listEnvironmentMarkedProcessIds,
+  listLinuxProcesses,
+  MONITOR_ACTIVE_INTERVAL_MS,
+  MONITOR_MAX_IDLE_INTERVAL_MS,
+  nextMonitorIntervalMs,
+  parseEnvironmentMarkedProcessIds,
+  parseLinuxProcStat,
   PosixMarkerScanner,
   PosixProcessBoundary,
-  parseEnvironmentMarkedProcessIds,
-  DESCENDANT_MARKER_ENV,
+  posixMonitorStateForTest,
   terminatePosixProcessBoundaries,
+  WORKTREE_DESCENDANT_MARKER_ENV,
   type PosixMarkedProcessIds,
   type PosixProcessBoundaryTestRuntime,
   type PosixProcessIdentity,
@@ -362,4 +376,127 @@ test("a reaped root is never signalled by its recyclable PID", async () => {
     runtime.signals.some(([pid, signal]) => pid === marked.pid && signal === "SIGTERM"),
     "descendants proven by the exact marker are still terminated by identity",
   );
+});
+
+test("parseLinuxProcStat handles spaced parenthesized commands, PF_KTHREAD flags, and container PID 2", () => {
+  const fields = (state: string, ppid: number, flags: number, start: string) =>
+    `${state} ${ppid} 0 0 0 0 ${flags} ${Array.from({ length: 12 }, () => "0").join(" ")} ${start} 4096`;
+
+  const userProc = parseLinuxProcStat(2, `2 (node (agent) main) ${fields("S", 1, 0x00400000, "418096517")}\n`);
+  assert.deepEqual(userProc, { pid: 2, ppid: 1, state: "S", startedAt: "418096517" },
+    "PID 2 without PF_KTHREAD (e.g. inside a PID namespace) is never misclassified as a kernel thread");
+
+  const kthread = parseLinuxProcStat(42, `42 (kworker/0:1) ${fields("I", 2, 0x04208060, "12")}\n`);
+  assert.deepEqual(kthread, { pid: 42, ppid: 2, state: "I", startedAt: "12", kernelThread: true });
+
+  assert.equal(parseLinuxProcStat(1, `1 (init) ${fields("S", 0, 0x00400100, "1")}\n`), undefined);
+  assert.equal(parseLinuxProcStat(50, "malformed stat line"), undefined);
+});
+
+test("listLinuxProcesses and scoped listEnvironmentMarkedProcessIds skip kernel threads, zombies, and pre-floor processes", async (t) => {
+  const procRoot = mkdtempSync(join(tmpdir(), "wollipog-posix-proc-"));
+  t.after(() => rmSync(procRoot, { recursive: true, force: true }));
+  const add = (pid: number, opts: { state?: string; ppid?: number; flags?: number; start: string; env?: string[]; environUnreadable?: boolean }) => {
+    const dir = join(procRoot, String(pid));
+    mkdirSync(dir);
+    const fields = [opts.state ?? "S", String(opts.ppid ?? 1), "0", "0", "0", "0", String(opts.flags ?? 0x00400000),
+      ...Array.from({ length: 12 }, () => "0"), opts.start, "4096"];
+    writeFileSync(join(dir, "stat"), `${pid} (proc-${pid}) ${fields.join(" ")}\n`);
+    if (opts.environUnreadable) mkdirSync(join(dir, "environ"));
+    else writeFileSync(join(dir, "environ"), Buffer.from((opts.env ?? []).map((e) => `${e}\0`).join("")));
+  };
+
+  add(1, { start: "1", env: [`${DESCENDANT_MARKER_ENV}=ignored-pid1`] });
+  add(10, { start: "50", flags: 0x00200000, env: [`${DESCENDANT_MARKER_ENV}=kthread`] });
+  add(20, { start: "600", state: "Z", env: [`${DESCENDANT_MARKER_ENV}=zombie`] });
+  add(30, { start: "100", env: [`${DESCENDANT_MARKER_ENV}=pre-runner`, `${WORKTREE_DESCENDANT_MARKER_ENV}=durable-wt`] });
+  add(40, { start: "500", env: [`${DESCENDANT_MARKER_ENV}=same-tick`] });
+  add(50, { start: "700", env: ["PATH=/bin", `${DESCENDANT_MARKER_ENV}=post-runner`] });
+  add(60, { start: "701", environUnreadable: true });
+  writeFileSync(join(procRoot, "self-note"), "ignored");
+
+  const table = await listLinuxProcesses(procRoot);
+  assert.equal(table.has(1), false, "PID 1 is excluded");
+  assert.equal(table.get(10)?.kernelThread, true);
+  assert.equal(table.size, 6);
+
+  const sessionMarkers = await listEnvironmentMarkedProcessIds(table, DESCENDANT_MARKER_ENV, {
+    procRoot,
+    minStartedAtTicks: 500n,
+  });
+  assert.equal(sessionMarkers.has("kthread"), false, "kernel threads are skipped");
+  assert.equal(sessionMarkers.has("zombie"), false, "zombies are skipped");
+  assert.equal(sessionMarkers.has("pre-runner"), false, "processes started before the runner floor are skipped");
+  assert.deepEqual(sessionMarkers.get("same-tick"), new Set([40]), "processes in the same start tick are kept");
+  assert.deepEqual(sessionMarkers.get("post-runner"), new Set([50]), "processes started after the runner are found");
+
+  const worktreeMarkers = await listEnvironmentMarkedProcessIds(table, WORKTREE_DESCENDANT_MARKER_ENV, {
+    procRoot,
+  });
+  assert.deepEqual(worktreeMarkers.get("durable-wt"), new Set([30]),
+    "worktree marker scans without a runner-start floor still recover processes from an earlier runner");
+});
+
+test("indexed extendOwnedProcessTree follows deep chains and rejects reused parents", () => {
+  const table = processTable(
+    { pid: 100, ppid: 1, state: "S", startedAt: "100" },
+    { pid: 101, ppid: 100, state: "S", startedAt: "101" },
+    { pid: 102, ppid: 101, state: "S", startedAt: "102" },
+    { pid: 103, ppid: 102, state: "S", startedAt: "103" },
+    { pid: 200, ppid: 1, state: "S", startedAt: "200" },
+    { pid: 201, ppid: 200, state: "S", startedAt: "201" },
+  );
+  const index = buildProcessChildrenIndex(table);
+  const owned = new Map<number, PosixProcessIdentity>([
+    [100, table.get(100)!],
+    [200, { pid: 200, ppid: 1, state: "S", startedAt: "stale-start" }],
+  ]);
+
+  assert.equal(extendOwnedProcessTree(owned, table, index), 3);
+  assert.deepEqual([...owned.keys()].sort((a, b) => a - b), [100, 101, 102, 103, 200]);
+});
+
+test("adaptive monitor interval backs off up to 10s while idle and resets to 1s on change", () => {
+  let interval = MONITOR_ACTIVE_INTERVAL_MS;
+  const sequence: number[] = [];
+  for (let i = 0; i < 6; i++) {
+    interval = nextMonitorIntervalMs(interval, false);
+    sequence.push(interval);
+  }
+  assert.deepEqual(sequence, [2_000, 4_000, 8_000, MONITOR_MAX_IDLE_INTERVAL_MS, MONITOR_MAX_IDLE_INTERVAL_MS, MONITOR_MAX_IDLE_INTERVAL_MS]);
+  assert.equal(nextMonitorIntervalMs(interval, true), MONITOR_ACTIVE_INTERVAL_MS);
+});
+
+test("cgroup-contained boundaries leave the monitor idle while live and monitor only retained closed cgroups", async (t) => {
+  let populated = true;
+  const containment = new LinuxCgroupBoundary(
+    { kind: "linux-cgroup-v2", bootId: "0a1b2c3d-4e5f-4a6b-8c7d-8e9fa0b1c2d3", mountRoot: "/", cgroupPath: "user.slice/wollipog-test", inode: "42" },
+    {
+      populated: () => populated,
+      term: async () => {},
+      kill: () => { populated = false; },
+      remove: () => {},
+      close: () => {},
+      sleep: async () => {},
+      now: () => 0,
+    },
+  );
+  // Admit the fake boundary immediately through its internal pipe contract.
+  (containment as unknown as { admit: (value: boolean) => void }).admit(true);
+
+  const owner = {};
+  const boundary = new PosixProcessBoundary(999_999, owner, "contained-marker", undefined, undefined, containment);
+  t.after(async () => {
+    populated = false;
+    await boundary.terminate();
+  });
+
+  assert.equal(posixMonitorStateForTest().scheduled, false, "live cgroup-contained boundary does not start the monitor timer");
+
+  assert.equal(await boundary.releaseIfEmpty(), false, "a populated cgroup stays retained on root close");
+  assert.equal(posixMonitorStateForTest().scheduled, true, "closed populated cgroup schedules lightweight release polling");
+
+  populated = false;
+  assert.equal(await boundary.releaseIfEmpty(), true, "empty cgroup releases the boundary");
+  assert.equal(posixMonitorStateForTest().scheduled, false, "releasing the last boundary stops the monitor timer");
 });

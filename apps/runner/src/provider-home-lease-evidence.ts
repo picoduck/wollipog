@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
+import { readdir, readFile } from "node:fs/promises";
 import { join, posix } from "node:path";
 import type { ProviderHomeBlockingProcess } from "@wollipog/protocol";
 import { inspectLeaseCgroup, isLeaseContainmentEvidence, type LeaseContainmentEvidence, type LeaseContainmentResult, type LeaseCgroupEvidence } from "./provider-home-lease-containment.js";
@@ -41,6 +42,20 @@ export interface LeaseScanBlocker {
   reason: "marked" | "uninspectable";
 }
 
+export interface LeaseScanResult {
+  marked: number[];
+  uninspectable: number[];
+  blockingProcess?: ProviderHomeBlockingProcess;
+  blockers?: LeaseScanBlocker[];
+}
+
+export interface ProveLeaseAbandonmentOptions {
+  /** When true, only whole-tree proofs (reboot or linux-cgroup-v2) are evaluated; never invokes `probe.scan()`. */
+  wholeTreeOnly?: boolean;
+  /** When false, omits diagnostic boundary-member and blocker lookups. Defaults to true. */
+  diagnostics?: boolean;
+}
+
 /** The process view a proof is made from. Injected in tests. */
 export interface LeaseProcessProbe {
   bootId(): string;
@@ -50,8 +65,11 @@ export interface LeaseProcessProbe {
    * Every process of this user carrying `marker`, and every process of this user that cannot be
    * inspected and might descend from the runner that started at `runnerStartTime` in this boot.
    */
-  scan(marker: string, runnerStartTime: string, diagnostics?: boolean, detailed?: boolean): { marked: number[]; uninspectable: number[]; blockingProcess?: ProviderHomeBlockingProcess; blockers?: LeaseScanBlocker[] };
+  scan(marker: string, runnerStartTime: string, diagnostics?: boolean, detailed?: boolean): LeaseScanResult;
+  /** Asynchronous, event-loop-friendly counterpart to `scan`. */
+  scanAsync?(marker: string, runnerStartTime: string, diagnostics?: boolean, detailed?: boolean): Promise<LeaseScanResult>;
   boundaryMember?(identity: LeaseCgroupEvidence): ProviderHomeBlockingProcess | undefined;
+  boundaryMemberAsync?(identity: LeaseCgroupEvidence): Promise<ProviderHomeBlockingProcess | undefined>;
   membership?(pid: number, startTime: string, identity: LeaseCgroupEvidence): ProviderHomeBlockingProcess["cgroupMembership"];
   containment?(identity: LeaseCgroupEvidence): LeaseContainmentResult;
 }
@@ -101,7 +119,7 @@ function gone(error: unknown): boolean {
   return code === "ENOENT" || code === "ESRCH";
 }
 
-/** Fields after the parenthesized command name, which may hold spaces: [0] state, [1] ppid, [19] starttime. */
+/** Fields after the parenthesized command name, which may hold spaces: [0] state, [1] ppid, [6] flags, [19] starttime. */
 function statFields(stat: string): string[] {
   return stat.slice(stat.lastIndexOf(")") + 2).split(" ");
 }
@@ -109,6 +127,39 @@ function statFields(stat: string): string[] {
 function statStartTime(stat: string): string | null {
   const value = statFields(stat)[19];
   return value && START_TIME.test(value) ? value : null;
+}
+
+const LINUX_PF_KTHREAD = 0x00200000n;
+const PROC_SCAN_CONCURRENCY = 32;
+
+function isKernelThread(fields: string[]): boolean {
+  const raw = fields[6];
+  if (!raw || !/^\d+$/u.test(raw)) return false;
+  return (BigInt(raw) & LINUX_PF_KTHREAD) !== 0n;
+}
+
+function parseStatusUid(status: Buffer): [number, number] | null {
+  const text = status.toString("utf8");
+  const lineStart = text.startsWith("Uid:") ? 0 : text.indexOf("\nUid:") + 1;
+  if (lineStart <= 0 && !text.startsWith("Uid:")) return null;
+  const lineEnd = text.indexOf("\n", lineStart);
+  const line = lineEnd === -1 ? text.slice(lineStart + 4) : text.slice(lineStart + 4, lineEnd);
+  const parts = line.trim().split(/\s+/u);
+  if (parts.length < 2) return null;
+  const ids = parts.map(Number);
+  if (!ids.every(Number.isSafeInteger)) return null;
+  return [ids[0]!, ids[1]!];
+}
+
+function bufferHasEnvEntry(environ: Buffer, entry: Buffer): boolean {
+  let cursor = 0;
+  while (cursor < environ.length) {
+    const end = environ.indexOf(0, cursor);
+    const limit = end === -1 ? environ.length : end;
+    if (environ.subarray(cursor, limit).equals(entry)) return true;
+    cursor = limit + 1;
+  }
+  return false;
 }
 
 const MAX_ANCESTRY = 256;
@@ -143,6 +194,34 @@ export function linuxLeaseProcessProbe(
             if (statStartTime(readFileSync(join(root, name, "stat"), "utf8")) !== before) continue;
             return { pid: Number(name), startTime: before, kind: "boundary_member", cgroupMembership: "recorded_boundary" };
           } catch { /* Disappeared or unreadable: do not guess an identity. */ }
+        }
+      } catch { /* Unavailable diagnostics do not change the refusal. */ }
+      return undefined;
+    },
+    boundaryMemberAsync: async (identity) => {
+      // Asynchronous diagnostic lookup so finding a blocking member does not stall the event loop.
+      const boundary = posix.join(identity.mountRoot, identity.cgroupPath);
+      try {
+        const names = (await readdir(root)).slice(0, 16_384).filter((name) => /^[1-9][0-9]*$/u.test(name));
+        for (let offset = 0; offset < names.length; offset += PROC_SCAN_CONCURRENCY) {
+          const batch = names.slice(offset, offset + PROC_SCAN_CONCURRENCY);
+          const matches = await Promise.all(batch.map(async (name) => {
+            try {
+              const [statRaw, cgroupRaw] = await Promise.all([
+                readFile(join(root, name, "stat"), "utf8"),
+                readFile(join(root, name, "cgroup"), "utf8"),
+              ]);
+              const before = statStartTime(statRaw);
+              const member = /^0::(\/.*)$/mu.exec(cgroupRaw)?.[1];
+              if (!before || !member || (member !== boundary && !member.startsWith(boundary + "/"))) return undefined;
+              if (statStartTime(await readFile(join(root, name, "stat"), "utf8")) !== before) return undefined;
+              return { pid: Number(name), startTime: before, kind: "boundary_member" as const, cgroupMembership: "recorded_boundary" as const };
+            } catch {
+              return undefined;
+            }
+          }));
+          const found = matches.find((item) => item !== undefined);
+          if (found) return found;
         }
       } catch { /* Unavailable diagnostics do not change the refusal. */ }
       return undefined;
@@ -193,33 +272,24 @@ export function linuxLeaseProcessProbe(
         return false;
       };
       type Verdict = "clear" | "marked" | "uninspectable";
-      const inspect = (pid: number): Verdict => {
+      const inspect = (pid: number, own: string[]): Verdict => {
+        // Exited processes cannot write and kernel threads have no userspace environment; inspect
+        // surviving children separately without reading /proc/<pid>/status or environ.
+        if (own[0] === "Z" || own[0] === "X" || isKernelThread(own)) return "clear";
         const status = read(pid, "status");
         if (status === "gone") return "clear";
         if (status === "failed") return "uninspectable";
-        const line = status.toString("utf8").split("\n").find((item) => item.startsWith("Uid:"));
-        const ids = line?.slice(4).trim().split(/\s+/u).map(Number);
-        if (!ids || ids.length < 2 || !ids.every(Number.isSafeInteger)) return "uninspectable";
-        const [real, effective] = ids as [number, number];
+        const ids = parseStatusUid(status);
+        if (!ids) return "uninspectable";
+        const [real, effective] = ids;
         // Another user's process cannot have been launched by this user's runner, except through a
         // set-id program: its real uid is still ours, and it is treated as uninspectable below.
         if (real !== uid && effective !== uid) return "clear";
-        // Exited processes cannot write. Inspect their surviving children separately. This also
-        // applies to readable empty zombie environments and set-id processes.
-        const own = fields(pid);
-        if (typeof own !== "string" && (own[0] === "Z" || own[0] === "X")) return "clear";
         if (effective !== uid) return cannotDescend(pid) ? "clear" : "uninspectable";
         const environ = read(pid, "environ");
         if (environ === "gone") return "clear";
         if (environ === "failed") return cannotDescend(pid) ? "clear" : "uninspectable";
-        let cursor = 0;
-        while (cursor < environ.length) {
-          const end = environ.indexOf(0, cursor);
-          const limit = end === -1 ? environ.length : end;
-          if (environ.subarray(cursor, limit).equals(entry)) return "marked";
-          cursor = limit + 1;
-        }
-        return "clear";
+        return bufferHasEnvEntry(environ, entry) ? "marked" : "clear";
       };
       // One listing misses a process forked after it by a listed process that then exits before it
       // is read. Repeat the listing until one shows only identities (pid and start time) already
@@ -270,7 +340,7 @@ export function linuxLeaseProcessProbe(
           const key = own === "failed" ? `${pid}:?` : `${pid}:${own[19] ?? "?"}`;
           if (verdicts.has(key)) continue;
           fresh = true;
-          const verdict = own === "failed" ? "uninspectable" : inspect(pid);
+          const verdict = own === "failed" ? "uninspectable" : inspect(pid, own);
           const startTime = diagnostics && typeof own !== "string" && START_TIME.test(own[19] ?? "") ? own[19] : undefined;
           verdicts.set(key, { pid, verdict, ...(startTime ? { startTime } : {}) });
         }
@@ -280,6 +350,125 @@ export function linuxLeaseProcessProbe(
       // The process table never settled (a busy host may need a later retry); nothing can be proved
       // from a view that keeps changing, but every marked process seen is still reported.
       return { marked: of("marked"), uninspectable: [...of("uninspectable"), -1], ...diagnostic() };
+    },
+    scanAsync: async (marker, runnerStartTime, diagnostics, detailed) => {
+      const entry = Buffer.from(`${PROVIDER_HOME_RUNNER_MARKER_ENV}=${marker}`);
+      const readAsync = async (pid: number, file: string): Promise<Buffer | "gone" | "failed"> => {
+        try { return await readFile(join(root, String(pid), file)); }
+        catch (error) { return gone(error) ? "gone" : "failed"; }
+      };
+      const stats = new Map<number, Promise<string[] | "gone" | "failed">>();
+      const fieldsAsync = (pid: number): Promise<string[] | "gone" | "failed"> => {
+        let pending = stats.get(pid);
+        if (!pending) {
+          pending = readAsync(pid, "stat").then((raw) => (typeof raw === "string" ? raw : statFields(raw.toString("utf8"))));
+          stats.set(pid, pending);
+        }
+        return pending;
+      };
+      const cannotDescendAsync = async (pid: number): Promise<boolean> => {
+        const own = await fieldsAsync(pid);
+        if (own === "gone") return true;
+        if (own === "failed") return false;
+        if (own[0] === "Z" || own[0] === "X") return true;
+        const started = own[19];
+        if (!started || !START_TIME.test(started) || !START_TIME.test(runnerStartTime)) return false;
+        if (BigInt(started) < BigInt(runnerStartTime)) return true;
+        let parent = Number(own[1]);
+        for (let depth = 0; depth < MAX_ANCESTRY && parent > 1; depth++) {
+          if (parent === self) return true;
+          const next = await fieldsAsync(parent);
+          if (typeof next === "string") return false;
+          parent = Number(next[1]);
+        }
+        return false;
+      };
+      type Verdict = "clear" | "marked" | "uninspectable";
+      const inspectAsync = async (pid: number, own: string[]): Promise<Verdict> => {
+        if (own[0] === "Z" || own[0] === "X" || isKernelThread(own)) return "clear";
+        const status = await readAsync(pid, "status");
+        if (status === "gone") return "clear";
+        if (status === "failed") return "uninspectable";
+        const ids = parseStatusUid(status);
+        if (!ids) return "uninspectable";
+        const [real, effective] = ids;
+        if (real !== uid && effective !== uid) return "clear";
+        if (effective !== uid) return (await cannotDescendAsync(pid)) ? "clear" : "uninspectable";
+        const environ = await readAsync(pid, "environ");
+        if (environ === "gone") return "clear";
+        if (environ === "failed") return (await cannotDescendAsync(pid)) ? "clear" : "uninspectable";
+        return bufferHasEnvEntry(environ, entry) ? "marked" : "clear";
+      };
+      const verdicts = new Map<string, { pid: number; verdict: Verdict; startTime?: string }>();
+      const diagnosticAsync = async () => {
+        if (!diagnostics) return {};
+        const blockers: LeaseScanBlocker[] = [];
+        if (detailed) {
+          const nonClear = [...verdicts.values()].filter((item) => item.verdict !== "clear");
+          for (let offset = 0; offset < nonClear.length; offset += PROC_SCAN_CONCURRENCY) {
+            const batch = nonClear.slice(offset, offset + PROC_SCAN_CONCURRENCY);
+            blockers.push(...await Promise.all(batch.map(async (item) => {
+              const raw = await readAsync(item.pid, "stat");
+              const stable = Buffer.isBuffer(raw) && statStartTime(raw.toString("utf8")) === item.startTime;
+              const command = stable ? /\((.*)\)/u.exec(raw.toString("utf8"))?.[1] : undefined;
+              return { pid: item.pid, ...(stable && item.startTime ? { startTime: item.startTime } : {}),
+                ...(command ? { command: command.slice(0, 128) } : {}), reason: item.verdict as "marked" | "uninspectable" };
+            })));
+          }
+        }
+        const item = [...verdicts.values()].find((value) => value.verdict === "marked") ??
+          [...verdicts.values()].find((value) => value.verdict === "uninspectable");
+        if (!item) return detailed ? { blockers } : {};
+        let startTime: string | undefined;
+        if (item.startTime) {
+          testHooks?.afterInspection?.(item.pid);
+          const after = await readAsync(item.pid, "stat");
+          if (Buffer.isBuffer(after) && statStartTime(after.toString("utf8")) === item.startTime) startTime = item.startTime;
+        }
+        const blockingProcess: ProviderHomeBlockingProcess = {
+          pid: item.pid, ...(startTime ? { startTime } : {}),
+          kind: item.verdict === "marked" ? "provider_descendant" : "uninspectable", cgroupMembership: "unavailable",
+        };
+        return { blockingProcess, ...(detailed ? { blockers } : {}) };
+      };
+      const of = (verdict: Verdict) => [...verdicts.values()].filter((item) => item.verdict === verdict).map((item) => item.pid);
+      for (let round = 0; round < MAX_SCAN_ROUNDS; round++) {
+        stats.clear();
+        let fresh = false;
+        const names = await readdir(root);
+        testHooks?.afterListing?.(round);
+        const pids: number[] = [];
+        for (const name of names) {
+          if (!/^[1-9][0-9]*$/u.test(name)) continue;
+          const pid = Number(name);
+          if (pid === self) continue;
+          pids.push(pid);
+        }
+        // Inspect in bounded async batches so each batch yields back to the event loop and runner
+        // heartbeats stay responsive even across thousands of host processes.
+        for (let offset = 0; offset < pids.length; offset += PROC_SCAN_CONCURRENCY) {
+          const batch = pids.slice(offset, offset + PROC_SCAN_CONCURRENCY);
+          const outcomes = await Promise.all(batch.map(async (pid) => {
+            const own = await fieldsAsync(pid);
+            if (own === "gone") return { kind: "gone" as const };
+            const key = own === "failed" ? `${pid}:?` : `${pid}:${own[19] ?? "?"}`;
+            if (verdicts.has(key)) return { kind: "cached" as const };
+            const verdict = own === "failed" ? "uninspectable" as const : await inspectAsync(pid, own);
+            const startTime = diagnostics && typeof own !== "string" && START_TIME.test(own[19] ?? "") ? own[19] : undefined;
+            return { kind: "inspected" as const, key, pid, verdict, startTime };
+          }));
+          for (const outcome of outcomes) {
+            if (outcome.kind === "gone") { fresh = true; continue; }
+            if (outcome.kind === "cached") continue;
+            if (!verdicts.has(outcome.key)) {
+              fresh = true;
+              verdicts.set(outcome.key, { pid: outcome.pid, verdict: outcome.verdict, ...(outcome.startTime ? { startTime: outcome.startTime } : {}) });
+            }
+          }
+        }
+        if (!fresh && round > 0) return { marked: of("marked"), uninspectable: of("uninspectable"), ...(await diagnosticAsync()) };
+      }
+      return { marked: of("marked"), uninspectable: [...of("uninspectable"), -1], ...(await diagnosticAsync()) };
     },
   };
 }
@@ -303,8 +492,14 @@ export function currentLeaseProcessEvidence(probe: LeaseProcessProbe | undefined
  * Prove that nothing launched under `evidence` survives. Never throws for an unprovable view: an
  * unreadable boot identity or process table is reported as uninspectable.
  */
-export function proveLeaseAbandoned(evidence: LeaseProcessEvidence, pid: number, probe: LeaseProcessProbe | undefined): LeaseAbandonmentResult {
+export function proveLeaseAbandoned(
+  evidence: LeaseProcessEvidence,
+  pid: number,
+  probe: LeaseProcessProbe | undefined,
+  options?: ProveLeaseAbandonmentOptions,
+): LeaseAbandonmentResult {
   if (!probe) return { proven: false, reason: "uninspectable" };
+  const diagnostics = options?.diagnostics !== false;
   try {
     if (probe.bootId() !== evidence.bootId) return { proven: true, proof: "reboot" };
     if (probe.startTime(pid) === evidence.startTime) return { proven: false, reason: "runner_alive" };
@@ -312,18 +507,66 @@ export function proveLeaseAbandoned(evidence: LeaseProcessEvidence, pid: number,
       const boundary = probe.containment?.(evidence.containment) ?? "unverifiable";
       if (boundary === "populated") {
         let blockingProcess: ProviderHomeBlockingProcess | undefined;
-        try { blockingProcess = probe.boundaryMember?.(evidence.containment); } catch { /* diagnostic only */ }
+        if (diagnostics) {
+          try { blockingProcess = probe.boundaryMember?.(evidence.containment); } catch { /* diagnostic only */ }
+        }
         return { proven: false, reason: "boundary_populated", ...(blockingProcess ? { blockingProcess } : {}) };
       }
       if (boundary !== "empty" && boundary !== "unit_removed") return { proven: false, reason: "boundary_unverifiable" };
       if (probe.startTime(pid) === evidence.startTime) return { proven: false, reason: "runner_alive" };
       return { proven: true, proof: boundary === "unit_removed" ? "linux_cgroup_unit_removed" : "linux_cgroup" };
     }
-    const scan = probe.scan(evidence.marker, evidence.startTime, true);
+    if (options?.wholeTreeOnly) return { proven: false, reason: "boundary_unverifiable" };
+    const scan = probe.scan(evidence.marker, evidence.startTime, diagnostics);
     if (scan.marked.length) return { proven: false, reason: "marked_process", ...(scan.blockingProcess ? { blockingProcess: scan.blockingProcess } : {}) };
     if (scan.uninspectable.length) return { proven: false, reason: "uninspectable", ...(scan.blockingProcess ? { blockingProcess: scan.blockingProcess } : {}) };
     // A runner process that started between the first check and the scan would carry no marker
     // of the recorded runner; confirm the recorded identity is still gone after the scan.
+    if (probe.startTime(pid) === evidence.startTime) return { proven: false, reason: "runner_alive" };
+    return { proven: true, proof: "process_scan" };
+  } catch {
+    return { proven: false, reason: "uninspectable" };
+  }
+}
+
+/**
+ * Asynchronous counterpart to `proveLeaseAbandoned` that keeps the runner event loop responsive
+ * during multi-round `/proc` scans and populated-boundary diagnostic lookups.
+ */
+export async function proveLeaseAbandonedAsync(
+  evidence: LeaseProcessEvidence,
+  pid: number,
+  probe: LeaseProcessProbe | undefined,
+  options?: ProveLeaseAbandonmentOptions,
+): Promise<LeaseAbandonmentResult> {
+  if (!probe) return { proven: false, reason: "uninspectable" };
+  const diagnostics = options?.diagnostics !== false;
+  try {
+    if (probe.bootId() !== evidence.bootId) return { proven: true, proof: "reboot" };
+    if (probe.startTime(pid) === evidence.startTime) return { proven: false, reason: "runner_alive" };
+    if (evidence.containment?.kind === "linux-cgroup-v2") {
+      const boundary = probe.containment?.(evidence.containment) ?? "unverifiable";
+      if (boundary === "populated") {
+        let blockingProcess: ProviderHomeBlockingProcess | undefined;
+        if (diagnostics) {
+          try {
+            blockingProcess = probe.boundaryMemberAsync
+              ? await probe.boundaryMemberAsync(evidence.containment)
+              : probe.boundaryMember?.(evidence.containment);
+          } catch { /* diagnostic only */ }
+        }
+        return { proven: false, reason: "boundary_populated", ...(blockingProcess ? { blockingProcess } : {}) };
+      }
+      if (boundary !== "empty" && boundary !== "unit_removed") return { proven: false, reason: "boundary_unverifiable" };
+      if (probe.startTime(pid) === evidence.startTime) return { proven: false, reason: "runner_alive" };
+      return { proven: true, proof: boundary === "unit_removed" ? "linux_cgroup_unit_removed" : "linux_cgroup" };
+    }
+    if (options?.wholeTreeOnly) return { proven: false, reason: "boundary_unverifiable" };
+    const scan = probe.scanAsync
+      ? await probe.scanAsync(evidence.marker, evidence.startTime, diagnostics)
+      : probe.scan(evidence.marker, evidence.startTime, diagnostics);
+    if (scan.marked.length) return { proven: false, reason: "marked_process", ...(scan.blockingProcess ? { blockingProcess: scan.blockingProcess } : {}) };
+    if (scan.uninspectable.length) return { proven: false, reason: "uninspectable", ...(scan.blockingProcess ? { blockingProcess: scan.blockingProcess } : {}) };
     if (probe.startTime(pid) === evidence.startTime) return { proven: false, reason: "runner_alive" };
     return { proven: true, proof: "process_scan" };
   } catch {

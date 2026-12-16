@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
-import { readFile } from "node:fs/promises";
+import { readFileSync } from "node:fs";
+import { readdir, readFile, stat } from "node:fs/promises";
 import type { LinuxCgroupBoundary, LinuxCgroupIdentity, ProviderProcessProofStandard } from "./linux-cgroup.js";
 
 /** A PID plus its kernel-reported start stamp. The stamp prevents a late cleanup pass from
@@ -9,11 +10,21 @@ export interface PosixProcessIdentity {
   ppid: number;
   startedAt: string;
   state?: string;
+  /** Linux-only metadata from `/proc/<pid>/stat` (`PF_KTHREAD`) used to skip kernel threads during environ scans. */
+  kernelThread?: boolean;
 }
 
 export type PosixProcessTable = Map<number, PosixProcessIdentity>;
+export type PosixProcessChildrenIndex = Map<number, PosixProcessIdentity[]>;
 
 const PROCESS_TABLE_ARGS = ["-axo", "pid=,ppid=,state=,lstart="];
+const LINUX_PF_KTHREAD = 0x00200000n;
+const LINUX_START_TICKS = /^[1-9][0-9]{0,19}$/u;
+const PROC_STAT_CONCURRENCY = 64;
+const PROC_ENVIRON_CONCURRENCY = 32;
+
+export const MONITOR_ACTIVE_INTERVAL_MS = 1_000;
+export const MONITOR_MAX_IDLE_INTERVAL_MS = 10_000;
 
 export function parsePosixProcessTable(stdout: string): PosixProcessTable {
   const table: PosixProcessTable = new Map();
@@ -28,7 +39,54 @@ export function parsePosixProcessTable(stdout: string): PosixProcessTable {
   return table;
 }
 
+/** Parse Linux `/proc/<pid>/stat`, tolerating spaces and parentheses in the command name. */
+export function parseLinuxProcStat(pid: number, raw: string): PosixProcessIdentity | undefined {
+  if (!Number.isSafeInteger(pid) || pid <= 1) return undefined;
+  const closeParen = raw.lastIndexOf(")");
+  if (closeParen === -1 || raw[closeParen + 1] !== " ") return undefined;
+  const fields = raw.slice(closeParen + 2).split(" ");
+  const state = fields[0];
+  const ppid = Number(fields[1]);
+  const startedAt = fields[19];
+  if (!state || !Number.isSafeInteger(ppid) || ppid < 0 || !startedAt || !/^\d+$/u.test(startedAt)) return undefined;
+  const kernelThread = Boolean(fields[6] && /^\d+$/u.test(fields[6]) && (BigInt(fields[6]) & LINUX_PF_KTHREAD) !== 0n);
+  return { pid, ppid, state, startedAt, ...(kernelThread ? { kernelThread: true } : {}) };
+}
+
+export async function readLinuxProcessIdentity(pid: number, procRoot = "/proc"): Promise<PosixProcessIdentity | undefined> {
+  if (!Number.isSafeInteger(pid) || pid <= 1) return undefined;
+  try {
+    return parseLinuxProcStat(pid, await readFile(`${procRoot}/${pid}/stat`, "utf8"));
+  } catch {
+    return undefined;
+  }
+}
+
+export async function listLinuxProcesses(procRoot = "/proc"): Promise<PosixProcessTable> {
+  const names = await readdir(procRoot);
+  const pids: number[] = [];
+  for (const name of names) {
+    if (!/^[1-9][0-9]*$/u.test(name)) continue;
+    const pid = Number(name);
+    if (Number.isSafeInteger(pid) && pid > 1) pids.push(pid);
+  }
+  const table: PosixProcessTable = new Map();
+  // Bound concurrency so /proc inspection cannot exhaust the runner's file descriptors.
+  for (let offset = 0; offset < pids.length; offset += PROC_STAT_CONCURRENCY) {
+    await Promise.all(pids.slice(offset, offset + PROC_STAT_CONCURRENCY).map(async (pid) => {
+      try {
+        const identity = parseLinuxProcStat(pid, await readFile(`${procRoot}/${pid}/stat`, "utf8"));
+        if (identity) table.set(pid, identity);
+      } catch {
+        /* exited between directory listing and stat read */
+      }
+    }));
+  }
+  return table;
+}
+
 export function listPosixProcesses(): Promise<PosixProcessTable> {
+  if (process.platform === "linux") return listLinuxProcesses();
   return new Promise((resolve, reject) => {
     execFile("ps", PROCESS_TABLE_ARGS, { maxBuffer: 8 * 1024 * 1024 }, (error, stdout) => {
       if (error) reject(error);
@@ -37,10 +95,42 @@ export function listPosixProcesses(): Promise<PosixProcessTable> {
   });
 }
 
+function readSinglePosixProcess(pid: number): Promise<PosixProcessIdentity | undefined> {
+  if (!Number.isSafeInteger(pid) || pid <= 1) return Promise.resolve(undefined);
+  if (process.platform === "linux") return readLinuxProcessIdentity(pid);
+  return new Promise((resolve) => {
+    execFile("ps", ["-p", String(pid), "-o", "pid=,ppid=,state=,lstart="], { maxBuffer: 64 * 1024 }, (error, stdout) => {
+      if (error) resolve(undefined);
+      else resolve(parsePosixProcessTable(String(stdout)).get(pid));
+    });
+  });
+}
+
+let cachedSelfStartTicks: bigint | null | undefined;
+function currentLinuxProcessStartTicks(): bigint | undefined {
+  if (process.platform !== "linux") return undefined;
+  if (cachedSelfStartTicks === undefined) {
+    try {
+      const identity = parseLinuxProcStat(process.pid, readFileSync("/proc/self/stat", "utf8"));
+      cachedSelfStartTicks = identity && LINUX_START_TICKS.test(identity.startedAt) ? BigInt(identity.startedAt) : null;
+    } catch {
+      cachedSelfStartTicks = null;
+    }
+  }
+  return cachedSelfStartTicks ?? undefined;
+}
+
 export const DESCENDANT_MARKER_ENV = "WOLLIPOG_DESCENDANT_BOUNDARY";
 export const WORKTREE_DESCENDANT_MARKER_ENV = "WOLLIPOG_WORKTREE_DESCENDANT_BOUNDARY";
 
 export type PosixMarkedProcessIds = Map<string, Set<number>>;
+
+export interface LinuxMarkerScanOptions {
+  procRoot?: string;
+  uid?: number;
+  /** Skip Linux processes whose monotonic boottime start ticks strictly predate this floor. */
+  minStartedAtTicks?: bigint;
+}
 
 function addMarkedProcess(result: PosixMarkedProcessIds, marker: string, pid: number): void {
   if (!marker) return;
@@ -49,20 +139,37 @@ function addMarkedProcess(result: PosixMarkedProcessIds, marker: string, pid: nu
   result.set(marker, matches);
 }
 
-async function listEnvironmentMarkedProcessIds(
+export async function listEnvironmentMarkedProcessIds(
   table: PosixProcessTable,
   environmentName: string,
+  options: LinuxMarkerScanOptions = {},
 ): Promise<PosixMarkedProcessIds> {
   const result: PosixMarkedProcessIds = new Map();
-  if (process.platform === "linux") {
+  if (process.platform === "linux" || options.procRoot !== undefined) {
+    const procRoot = options.procRoot ?? "/proc";
+    const myUid = options.uid ?? process.geteuid?.() ?? process.getuid?.();
+    const minStart = options.minStartedAtTicks;
     const prefix = Buffer.from(`${environmentName}=`);
-    const pids = [...table.keys()];
-    // Ownership-critical reads are infrequent, but a large host can have thousands of processes.
+    const pids: number[] = [];
+    for (const proc of table.values()) {
+      // Kernel threads have no userspace environment, and Linux zombies release mm before EXIT_ZOMBIE.
+      if (proc.kernelThread) continue;
+      if (proc.state?.startsWith("Z") || proc.state?.startsWith("X")) continue;
+      if (minStart !== undefined && LINUX_START_TICKS.test(proc.startedAt) && BigInt(proc.startedAt) < minStart) continue;
+      pids.push(proc.pid);
+    }
     // Bound concurrency so /proc inspection cannot exhaust the runner's file descriptors.
-    for (let offset = 0; offset < pids.length; offset += 32) {
-      await Promise.all(pids.slice(offset, offset + 32).map(async (pid) => {
+    for (let offset = 0; offset < pids.length; offset += PROC_ENVIRON_CONCURRENCY) {
+      await Promise.all(pids.slice(offset, offset + PROC_ENVIRON_CONCURRENCY).map(async (pid) => {
         try {
-          const environ = await readFile(`/proc/${pid}/environ`);
+          // For non-root callers, /proc/<pid>/environ is 0400 owned by task_dump_owner (euid or root
+          // when non-dumpable), so a mismatched directory owner cannot be read anyway. Checking stat
+          // avoids repeated EACCES error allocations across unrelated system daemons.
+          if (myUid !== undefined && myUid !== 0) {
+            const info = await stat(`${procRoot}/${pid}`);
+            if (info.uid !== myUid) return;
+          }
+          const environ = await readFile(`${procRoot}/${pid}/environ`);
           let cursor = 0;
           while (cursor < environ.length) {
             const end = environ.indexOf(0, cursor);
@@ -95,7 +202,11 @@ async function listEnvironmentMarkedProcessIds(
 }
 
 export function listMarkedProcessIds(table: PosixProcessTable): Promise<PosixMarkedProcessIds> {
-  return listEnvironmentMarkedProcessIds(table, DESCENDANT_MARKER_ENV);
+  // Session descendant markers are random per-launch values generated by this runner process, so
+  // processes started strictly before this runner cannot carry one.
+  return listEnvironmentMarkedProcessIds(table, DESCENDANT_MARKER_ENV, {
+    minStartedAtTicks: currentLinuxProcessStartTicks(),
+  });
 }
 
 /** Parse appended ps environment tokens, ignoring earlier argv decoys. */
@@ -175,23 +286,44 @@ export function ownsPosixRootProcessGroup(
   return root !== undefined && sameProcess(root, table.get(rootPid));
 }
 
+/** Build a parent-PID adjacency index once per process table so multi-boundary extension runs in O(N). */
+export function buildProcessChildrenIndex(table: PosixProcessTable): PosixProcessChildrenIndex {
+  const index: PosixProcessChildrenIndex = new Map();
+  for (const process of table.values()) {
+    let children = index.get(process.ppid);
+    if (!children) {
+      children = [];
+      index.set(process.ppid, children);
+    }
+    children.push(process);
+  }
+  return index;
+}
+
 /** Add every descendant of any already-owned live process. Starting from the whole owned set lets
  * the monitor keep following an escaped session even after its original provider parent exits. */
 export function extendOwnedProcessTree(
   owned: Map<number, PosixProcessIdentity>,
   table: PosixProcessTable,
+  childrenByPpid?: PosixProcessChildrenIndex,
 ): number {
+  if (owned.size === 0) return 0;
+  const queue: PosixProcessIdentity[] = [];
+  for (const process of owned.values()) {
+    if (sameProcess(process, table.get(process.pid))) queue.push(process);
+  }
+  if (queue.length === 0) return 0;
+  const index = childrenByPpid ?? buildProcessChildrenIndex(table);
   let added = 0;
-  let changed = true;
-  while (changed) {
-    changed = false;
-    for (const process of table.values()) {
-      if (owned.has(process.pid)) continue;
-      const parent = owned.get(process.ppid);
-      if (!parent || !sameProcess(parent, table.get(parent.pid))) continue;
-      owned.set(process.pid, process);
+  for (let cursor = 0; cursor < queue.length; cursor++) {
+    const parent = queue[cursor]!;
+    const children = index.get(parent.pid);
+    if (!children) continue;
+    for (const child of children) {
+      if (owned.has(child.pid)) continue;
+      owned.set(child.pid, child);
       added++;
-      changed = true;
+      queue.push(child);
     }
   }
   return added;
@@ -223,8 +355,13 @@ function signalIdentity(
   }
 }
 
+export function nextMonitorIntervalMs(currentIntervalMs: number, changed: boolean): number {
+  return changed ? MONITOR_ACTIVE_INTERVAL_MS : Math.min(MONITOR_MAX_IDLE_INTERVAL_MS, Math.max(MONITOR_ACTIVE_INTERVAL_MS, currentIntervalMs) * 2);
+}
+
 const boundaries = new Set<PosixProcessBoundary>();
-let refreshTimer: ReturnType<typeof setInterval> | undefined;
+let refreshTimer: ReturnType<typeof setTimeout> | undefined;
+let monitorIntervalMs = MONITOR_ACTIVE_INTERVAL_MS;
 let refreshInFlight: Promise<PosixProcessTable> | undefined;
 
 function refreshTable(): Promise<PosixProcessTable> {
@@ -234,25 +371,96 @@ function refreshTable(): Promise<PosixProcessTable> {
   return refreshInFlight;
 }
 
-async function refreshAll(): Promise<PosixProcessTable> {
-  const table = [...boundaries].some((boundary) => !boundary.containmentIdentity) ? await refreshTable() : new Map();
-  for (const boundary of boundaries) if (!boundary.containmentIdentity) boundary.extend(table);
-  for (const boundary of [...boundaries]) boundary.releaseFromMonitor(table);
-  return table;
+function monitorRequirements(): { uncontained: boolean; closedContained: boolean } {
+  let uncontained = false;
+  let closedContained = false;
+  for (const boundary of boundaries) {
+    if (boundary.isTestControlled()) continue;
+    if (!boundary.containmentIdentity) uncontained = true;
+    else if (boundary.needsContainmentReleaseMonitor()) closedContained = true;
+    if (uncontained && closedContained) break;
+  }
+  return { uncontained, closedContained };
 }
 
-function startMonitor(): void {
+async function refreshAllWithChangeTracking(): Promise<{ table: PosixProcessTable; changed: boolean }> {
+  const liveUncontained: PosixProcessBoundary[] = [];
+  for (const boundary of boundaries) {
+    if (!boundary.containmentIdentity && !boundary.isTestControlled()) liveUncontained.push(boundary);
+  }
+  const table = liveUncontained.length > 0 ? await refreshTable() : new Map<number, PosixProcessIdentity>();
+  let changed = false;
+  if (liveUncontained.length > 0) {
+    const childrenByPpid = buildProcessChildrenIndex(table);
+    for (const boundary of liveUncontained) {
+      if (boundary.extend(table, childrenByPpid)) changed = true;
+    }
+  }
+  const beforeSize = boundaries.size;
+  for (const boundary of [...boundaries]) {
+    if (!boundary.isTestControlled()) boundary.releaseFromMonitor(table);
+  }
+  if (boundaries.size !== beforeSize) changed = true;
+  return { table, changed };
+}
+
+async function refreshAll(): Promise<PosixProcessTable> {
+  return (await refreshAllWithChangeTracking()).table;
+}
+
+async function runMonitorTick(): Promise<void> {
+  const need = monitorRequirements();
+  if (!need.uncontained && !need.closedContained) {
+    monitorIntervalMs = MONITOR_ACTIVE_INTERVAL_MS;
+    return;
+  }
+  let changed = false;
+  try {
+    changed = (await refreshAllWithChangeTracking()).changed;
+  } catch {
+    /* keep monitoring on transient enumeration failures */
+  }
+  monitorIntervalMs = nextMonitorIntervalMs(monitorIntervalMs, changed);
+  scheduleMonitor(false);
+}
+
+function scheduleMonitor(resetBackoff = false): void {
+  const need = monitorRequirements();
+  if (!need.uncontained && !need.closedContained) {
+    stopMonitorIfIdle();
+    return;
+  }
+  if (resetBackoff) {
+    const shouldReschedule = refreshTimer !== undefined && monitorIntervalMs > MONITOR_ACTIVE_INTERVAL_MS;
+    monitorIntervalMs = MONITOR_ACTIVE_INTERVAL_MS;
+    if (shouldReschedule) {
+      clearTimeout(refreshTimer);
+      refreshTimer = undefined;
+    }
+  }
   if (refreshTimer) return;
-  // One shared process-table read covers every active provider. This catches a provider that exits
-  // unexpectedly after launching a detached tool while avoiding one `ps` process per session.
-  refreshTimer = setInterval(() => { void refreshAll().catch(() => {}); }, 1_000);
+  // One shared adaptive timer covers active uncontained boundaries (and closed cgroups awaiting
+  // retained background work to finish), backing off from 1s to 10s while process trees are idle.
+  refreshTimer = setTimeout(() => {
+    refreshTimer = undefined;
+    void runMonitorTick();
+  }, monitorIntervalMs);
   refreshTimer.unref?.();
 }
 
 function stopMonitorIfIdle(): void {
-  if (boundaries.size || !refreshTimer) return;
-  clearInterval(refreshTimer);
-  refreshTimer = undefined;
+  const need = monitorRequirements();
+  if (need.uncontained || need.closedContained) return;
+  if (refreshTimer) {
+    clearTimeout(refreshTimer);
+    refreshTimer = undefined;
+  }
+  monitorIntervalMs = MONITOR_ACTIVE_INTERVAL_MS;
+}
+
+/** Read-only monitor state for deterministic verification tests. */
+export function posixMonitorStateForTest(): { scheduled: boolean; intervalMs: number } {
+  return { scheduled: refreshTimer !== undefined, intervalMs: monitorIntervalMs };
 }
 
 /** Internal-only deterministic seam for process-boundary tests. Production construction never
@@ -283,10 +491,12 @@ export class PosixProcessBoundary {
   ) {
     boundaries.add(this);
     if (testRuntime) return;
-    startMonitor();
-    // Do not reuse a monitor read that may predate this spawn: the first ownership snapshot must
-    // start after the provider PID exists.
-    if (!containment) void this.refreshFresh().catch(() => {});
+    if (!containment) {
+      scheduleMonitor(true);
+      // Seed the unreaped root PID directly without a full process-table or environ scan; close
+      // and terminate still run refreshFresh() with exact marker discovery.
+      if (this.rootPid > 1) void this.seedRootProcess().catch(() => {});
+    }
   }
 
   get proofStandard(): ProviderProcessProofStandard {
@@ -295,6 +505,20 @@ export class PosixProcessBoundary {
 
   get containmentIdentity(): Readonly<LinuxCgroupIdentity> | undefined {
     return this.containment?.identity;
+  }
+
+  isTestControlled(): boolean {
+    return this.testRuntime !== undefined;
+  }
+
+  needsContainmentReleaseMonitor(): boolean {
+    return Boolean(this.containment && this.rootClosed && !this.released && !this.terminating);
+  }
+
+  private async seedRootProcess(): Promise<void> {
+    if (this.rootExited || this.rootPid <= 1 || this.owned.has(this.rootPid)) return;
+    const root = await readSinglePosixProcess(this.rootPid);
+    if (root && !this.rootExited && !this.owned.has(this.rootPid)) this.owned.set(this.rootPid, root);
   }
 
   private async refreshFresh(): Promise<PosixProcessTable> {
@@ -344,21 +568,27 @@ export class PosixProcessBoundary {
     return this.testRuntime?.now?.() ?? Date.now();
   }
 
-  extend(table: PosixProcessTable): void {
+  extend(table: PosixProcessTable, childrenByPpid?: PosixProcessChildrenIndex): boolean {
+    let changed = false;
     const root = table.get(this.rootPid);
-    // Marker-backed boundaries anchor the root only through refreshFresh(), which either proves the
-    // exact token or observes that Node still owns the live child handle. A monitor tick alone must
-    // not adopt a recycled PID.
-    if (root && !this.marker && !this.owned.has(this.rootPid)) this.owned.set(this.rootPid, root);
-    extendOwnedProcessTree(this.owned, table);
+    // Marker-backed boundaries anchor the root only through refreshFresh() or seedRootProcess(),
+    // which either proves the exact token or observes that Node still owns the live child handle.
+    // A monitor tick alone must not adopt a recycled PID.
+    if (root && !this.marker && !this.owned.has(this.rootPid)) {
+      this.owned.set(this.rootPid, root);
+      changed = true;
+    }
+    if (extendOwnedProcessTree(this.owned, table, childrenByPpid) > 0) changed = true;
     // A dead identity cannot acquire new children. Prune it after extending the live tree so
     // long-running sessions do not retain every short-lived tool process forever.
     for (const [pid, process] of this.owned) {
       const current = table.get(pid);
       if (pid !== this.rootPid && (!sameProcess(process, current) || current?.state?.startsWith("Z"))) {
         this.owned.delete(pid);
+        changed = true;
       }
     }
+    return changed;
   }
 
   /** Node's waitpid-backed exit event permanently ends safe numeric-PGID fallback authority. */
@@ -380,18 +610,25 @@ export class PosixProcessBoundary {
   private async releaseIfEmptyOnce(): Promise<boolean> {
     try {
       if (this.containment) {
-        if (!await this.containment.releaseIfEmpty()) return false;
+        if (!await this.containment.releaseIfEmpty()) {
+          if (!this.testRuntime) scheduleMonitor(true);
+          return false;
+        }
         this.release();
         return true;
       }
       // A shared monitor read may have started before the close event. Ownership release always
       // gets a fresh post-close process table.
       const table = await this.refreshFresh();
-      if (liveOwned(this.owned, table).length > 0) return false;
+      if (liveOwned(this.owned, table).length > 0) {
+        if (!this.testRuntime) scheduleMonitor(true);
+        return false;
+      }
       this.release();
       return true;
     } catch {
       // Enumeration failure is not proof of emptiness. Keep the boundary for disposal/shutdown.
+      if (!this.testRuntime) scheduleMonitor(true);
       return false;
     }
   }
@@ -547,8 +784,10 @@ export class PosixProcessBoundary {
     this.signalUnreapedRoot("SIGCONT");
 
     const gracefulDeadline = this.now() + 2_000;
+    let gracefulPollMs = 40;
     while (this.now() < gracefulDeadline) {
-      await this.sleep(40);
+      await this.sleep(Math.min(gracefulPollMs, Math.max(1, gracefulDeadline - this.now())));
+      gracefulPollMs = Math.min(160, gracefulPollMs * 2);
       try {
         table = await this.refreshTracked();
       } catch (error) {
@@ -567,14 +806,17 @@ export class PosixProcessBoundary {
         const rediscovered = liveOwned(this.owned, table);
         if (!rediscovered.length) return true;
         for (const process of rediscovered) this.signal(process, table, "SIGTERM");
+        gracefulPollMs = 40;
       }
     }
 
     for (const process of liveOwned(this.owned, table)) this.signal(process, table, "SIGKILL");
     this.signalRootGroup(table, "SIGKILL");
     const killDeadline = this.now() + 2_000;
+    let killPollMs = 40;
     while (this.now() < killDeadline) {
-      await this.sleep(40);
+      await this.sleep(Math.min(killPollMs, Math.max(1, killDeadline - this.now())));
+      killPollMs = Math.min(160, killPollMs * 2);
       try {
         table = await this.refreshTracked();
       } catch (error) {
@@ -596,6 +838,7 @@ export class PosixProcessBoundary {
         const rediscovered = liveOwned(this.owned, table);
         if (!rediscovered.length) return true;
         for (const process of rediscovered) this.signal(process, table, "SIGKILL");
+        killPollMs = 40;
       }
     }
 
