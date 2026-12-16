@@ -347,6 +347,29 @@ export function SnoozeDialog({
     }
   };
 
+  /**
+   * The one lifecycle a save or a removal runs once its handler has decided it may (#5228): the
+   * operation's own busy control, closing on success, and the failure's message. A 409 reads the
+   * authoritative reminder once and never repeats the mutation. The operation stays in flight, and
+   * every other submission is refused, until that read settles.
+   */
+  const runMutation = async (operation: "save" | "remove", mutate: () => Promise<void>) => {
+    submittingRef.current = true;
+    setPending(operation);
+    setError(null);
+    setReconciliationFailed(false);
+    try {
+      await mutate();
+      onClose();
+    } catch (cause) {
+      setError((cause as Error).message);
+      if (cause instanceof ApiError && cause.status === 409) await reconcile();
+    } finally {
+      submittingRef.current = false;
+      setPending(null);
+    }
+  };
+
   const submit = async (schedule = parsed) => {
     if (submittingRef.current || conflict) return;
     if (!schedule) {
@@ -360,27 +383,14 @@ export function SnoozeDialog({
       }
       return;
     }
-    submittingRef.current = true;
-    setPending("save");
-    setError(null);
-    setReconciliationFailed(false);
-    try {
-      const request: SetSessionReminderRequest = {
-        ...schedule,
-        wakePolicy,
-        expectedRevision: mutationReminder?.revision ?? 0,
-        ...(mutationReminder ? { expectedReminderId: mutationReminder.reminderId } : {}),
-        ...(reschedulingFiredReminder ? { rescheduleFired: true } : {}),
-      };
-      await onSave(request, mutationReminder);
-      onClose();
-    } catch (cause) {
-      setError((cause as Error).message);
-      if (cause instanceof ApiError && cause.status === 409) await reconcile();
-    } finally {
-      submittingRef.current = false;
-      setPending(null);
-    }
+    const request: SetSessionReminderRequest = {
+      ...schedule,
+      wakePolicy,
+      expectedRevision: mutationReminder?.revision ?? 0,
+      ...(mutationReminder ? { expectedReminderId: mutationReminder.reminderId } : {}),
+      ...(reschedulingFiredReminder ? { rescheduleFired: true } : {}),
+    };
+    await runMutation("save", () => onSave(request, mutationReminder));
   };
 
   const selectSuggestion = (suggestion: ParsedReminderSchedule, submitAfterSelection = false) => {
@@ -393,20 +403,7 @@ export function SnoozeDialog({
 
   const remove = async () => {
     if (!onRemove || !loadedReminder || creatingFromDraft || submittingRef.current || conflict) return;
-    submittingRef.current = true;
-    setPending("remove");
-    setError(null);
-    setReconciliationFailed(false);
-    try {
-      await onRemove(loadedReminder);
-      onClose();
-    } catch (cause) {
-      setError((cause as Error).message);
-      if (cause instanceof ApiError && cause.status === 409) await reconcile();
-    } finally {
-      submittingRef.current = false;
-      setPending(null);
-    }
+    await runMutation("remove", () => onRemove(loadedReminder));
   };
 
   const dismissing = loadedReminder?.state === "fired";
