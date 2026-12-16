@@ -3597,7 +3597,15 @@ test("attach_session_artifact refuses before reading or uploading when the reque
     });
     const unknown = await callTool(dropped.deps, "attach_session_artifact", { path: file });
     assert.equal(unknown.isError, true);
-    assert.match(resultText(unknown), /outcome is unknown\. Attach the same file again/u);
+    assert.match(resultText(unknown), /outcome is unknown\. If you attach the same file again/u);
+    const unreadable = await callTool({
+      ...current.deps,
+      controlPlaneProtocolVersion: PROTOCOL_VERSION,
+      fetch: async () => ({ ok: true, status: 201, text: async () => { throw new Error("connection reset"); } }),
+    }, "attach_session_artifact", { path: file });
+    assert.equal(unreadable.isError, true);
+    assert.match(resultText(unreadable), /inspect current state before retrying/);
+    assert.match(resultText(unreadable), /If you attach the same file again, a previous upload is returned without creating a duplicate/);
     // Committed, success status sent, body lost: the same unknown outcome one step later. It must
     // not be reported as the control plane having stored different bytes.
     for (const body of [null, "", { ok: true }, { artifactId: "art_1" }]) {
@@ -3606,7 +3614,7 @@ test("attach_session_artifact refuses before reading or uploading when the reque
         : { status: 201, body });
       const lost = await callTool(truncated.deps, "attach_session_artifact", { path: file });
       assert.equal(lost.isError, true, JSON.stringify(body));
-      assert.match(resultText(lost), /answer did not arrive intact\. The upload's outcome is unknown\. Attach the same file again/u);
+      assert.match(resultText(lost), /answer did not arrive intact\. The upload's outcome is unknown\. If you attach the same file again/u);
       assert.doesNotMatch(resultText(lost), /stored different bytes/u, JSON.stringify(body));
     }
     const rejected = makeDeps((call) => call.url.endsWith("/api/compatibility")

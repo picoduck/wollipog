@@ -3745,16 +3745,14 @@ export const TOOLS: McpTool[] = [
         },
         deps.requestTimeoutMs ?? ARTIFACT_UPLOAD_TIMEOUT_MS,
       );
-      // The route answers a repeat of the same file with the artifact it already made, so whenever
-      // the outcome cannot be known the honest instruction is to attach again, not to guess.
+      // Reattaching the same file is idempotent. Explain what a retry does alongside any
+      // instruction from cpFetch to inspect the current state before retrying.
       const unknownOutcome = (detail: string) => errorResult(
-        `${detail}. The upload's outcome is unknown. Attach the same file again: if it was stored, the same artifact is returned rather than a duplicate.`,
+        `${detail}. The upload's outcome is unknown. If you attach the same file again, a previous upload is returned without creating a duplicate.`,
       );
-      // No HTTP status means the request died in transit or timed out, possibly after the control
-      // plane committed it.
+      // A transport failure can happen after the control plane stored the artifact.
       if (!r.ok) return r.status === undefined ? unknownOutcome(r.message) : errorResult(r.message);
-      // A success status whose body was cut off or is not an artifact is the same situation one step
-      // later: committed, but the id never arrived. It is not evidence that the wrong bytes were stored.
+      // A readable success response can still omit the artifact receipt.
       if (typeof r.data?.artifactId !== "string" || typeof r.data?.sha256 !== "string" ||
           typeof r.data?.sizeBytes !== "number") {
         return unknownOutcome("the control plane accepted the upload but its answer did not arrive intact");
