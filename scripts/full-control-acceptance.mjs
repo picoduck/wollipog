@@ -73,10 +73,12 @@ function checkReviewPlan(review, evidence, need) {
   // Session driver have different names. Compare the selection to the operator's
   // catalog excerpt. Only discovery can prove the excerpt and capability digest.
   const advertised = review?.advertisedModel;
+  // Match explicit OpenAI IDs as in reviewModelFamily (protocol/review-settings.ts).
+  // A driver fallback alone cannot establish the model family in an offline plan.
+  const openAIModel = identifier(review?.model) && /^(gpt|codex|o[134])(?:[-\d.]|$)/iu.test(review.model.split("/").at(-1));
   need(review?.harness === "codex" && review.driver === "codex-app-server" &&
     identifier(review.runnerId) && identifier(review.agentId) && text(review.accountProfile) &&
-    identifier(review.model) && /^(?:gpt|codex|o[134])[-\d.]/u.test(review.model.split("/").at(-1)) &&
-    advertised?.id === review.model && advertised.hidden !== true &&
+    openAIModel && advertised?.id === review.model && advertised.hidden !== true &&
     identifier(review.effort, 64) && Array.isArray(advertised.efforts) && advertised.efforts.includes(review.effort) &&
     digest(review.capabilitiesSha256), "review_session_identity");
   // Campaign charging needs runner v232. Require the retirement-aware control plane (v254)

@@ -97,6 +97,17 @@ test("the configured cross-model identity and bounded review session admission a
   assert.deepEqual(inspectLivePlan(plan).blockers, ["review_session_identity", "review_session_admission"]);
 });
 
+test("OpenAI family detection accepts bare and mixed-case model IDs but the catalog match stays exact", () => {
+  const plan = completeProposal();
+  const review = plan.provider.codeReview;
+  for (const model of ["o3", "codex", "GPT-5", "openai/O4"]) {
+    review.model = review.advertisedModel.id = model;
+    assert.deepEqual(inspectLivePlan(plan).blockers, [], model);
+  }
+  review.model = "openai/o4";
+  assert.deepEqual(inspectLivePlan(plan).blockers, ["review_session_identity"]);
+});
+
 test("the plan must collect exact attempt, vote and usage records even for the follow-up", () => {
   for (const [group, required, code] of [
     ["reviewSession", ["requesterSessionId", "reviewSessionId", "pullRequest", "headSha", "round", "validated", "verdict"],
