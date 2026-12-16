@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { useApi } from "../../api-context.js";
+import { ApiError } from "../../api.js";
 import { CampaignIssueScopeSummary } from "../CampaignIssueScopePanel.js";
 import { temporaryBranchDecisionKeptByPolicy, type CampaignAuthorityEvaluation, type PendingApproval, type PullRequestClosingReferenceCheck, type WorkflowDecisionOwnerRule, type WorkflowDecisionResourceSnapshot } from "@wollipog/protocol";
 import { IssueClosureSummary } from "../IssueClosureSummary.js";
@@ -56,8 +57,9 @@ function CampaignProposal({ snapshot, occurrenceId }: {
     const controller = new AbortController();
     api.automationProposalPreview(occurrenceId, controller.signal).then(result => {
       if (!controller.signal.aborted) setPreview(result);
-    }, () => {
-      if (!controller.signal.aborted) setPreview({ error: "Reopen this request to try again." });
+    }, error => {
+      if (!controller.signal.aborted) setPreview({ error: error instanceof ApiError && error.status === 404
+        ? "Only the session owner can preview a pending proposal." : "Reopen this request to try again." });
     });
     return () => controller.abort();
   }, [api, occurrenceId]);

@@ -426,7 +426,7 @@ function confirmation(index: number): AssistantOwnerConfirmation {
                   orchestrator: {
                     delegation: {
                       parentControl: "questions" as const,
-                      decisions: automationDecisions.configuredDecisions,
+                      decisions: automationDecisions.decisions,
                     },
                   },
                   campaign: {

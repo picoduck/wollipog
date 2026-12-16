@@ -381,11 +381,11 @@ for (const scenario of ["restricted", "inherited", "custom"] as const) test(`${s
   assert.ok(execution.sessionId, execution.error);
   const actual = f.db.getSession(execution.sessionId)!.orchestratorCampaign!.decisionOwners;
   assert.deepEqual(f.service.get(saved.automationId, f.human).data!.effectiveCampaign, preview);
-  assert.deepEqual(preview.delegation.decisions, actual);
-  assert.deepEqual(proposal.decisions, actual);
-  assert.deepEqual(preview.configuredDecisions, proposal.configuredDecisions);
+  assert.deepEqual(preview.decisionOwners, actual);
+  assert.deepEqual(proposal.decisionOwners, actual);
+  assert.deepEqual(preview.delegation.decisions, proposal.decisions);
   if (scenario === "restricted") {
-    assert.equal(preview.configuredDecisions.pr_merge, "orchestrator");
+    assert.equal(preview.delegation.decisions.pr_merge, "orchestrator");
     assert.equal(actual.pr_merge, "human");
     assert.match(preview.decisionReasons.pr_merge!, /Full Control/);
   }
@@ -786,8 +786,8 @@ test("agent campaign proposals preserve the complete configuration and require e
     assert.equal(service.campaignPreview(occurrence.occurrenceId, { ...f.human, userId: "other" }), null);
     const preview = service.campaignPreview(occurrence.occurrenceId, f.human);
     assert.ok(preview && !("error" in preview));
-    assert.equal(preview.decisions.pr_merge, "orchestrator");
-    assert.equal(preview.configuredDecisions.pr_merge, "human");
+    assert.equal(preview.decisionOwners.pr_merge, "orchestrator");
+    assert.equal(preview.decisions.pr_merge, "human");
     assert.equal(service.execute("requester", occurrence.occurrenceId, occurrence.resourceDigest, agent).ok, false);
     const approved = f.sessions.resolveWorkflowDecision("requester", "requester", occurrence.occurrenceId,
       { outcome: "approve" }, "human", f.actor, () => true);

@@ -653,7 +653,7 @@ if (params.has("campaign")) {
     ] },
   } };
   if (params.has("authority")) {
-    items[0]!.action.request.orchestrator!.delegation = { decisions: automationDecisions.configuredDecisions };
+    items[0]!.action.request.orchestrator!.delegation = { decisions: automationDecisions.decisions };
     items[0]!.action.request.campaign!.fullControl = { operations: automationDecisions.fullControlOperations };
   }
 }

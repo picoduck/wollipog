@@ -25,7 +25,7 @@ import { useStoreActions, useStoreSelector } from "../store.js";
 import { AutomationRunHistory, RunDetailsDialog } from "./AutomationRunHistory.js";
 import { AutomationTriggers } from "./AutomationTriggers.js";
 import { useFeedback, type ConfirmationOptions } from "./FeedbackProvider.js";
-import { EditIcon } from "./Icons.js";
+import { ChevronDownIcon, ChevronUpIcon, EditIcon } from "./Icons.js";
 import { Notice } from "./Notice.js";
 import { DetailBar, type ActionsMenuChoice, type PageMenuAction } from "./PageHeader.js";
 import { SessionNoticeSlot, type SessionNoticeEntry } from "./SessionNoticeSlot.js";
@@ -87,6 +87,7 @@ export function AutomationDetail({ automationId }: { automationId: string }) {
   const conn = useStoreSelector((state) => state.conn);
   const phone = useIsMobile();
   const [stored, setStored] = useState<Stored>({ state: "loading" });
+  const [showAuthority, setShowAuthority] = useState(false);
   const [triggers, setTriggers] = useState<AutomationTriggerView[]>([]);
   /** The kind New Trigger is open for: Add Trigger and the bar's ⋯ both open it. */
   const [newTriggerKind, setNewTriggerKind] = useState<AutomationTriggerKind | null>(null);
@@ -478,15 +479,18 @@ export function AutomationDetail({ automationId }: { automationId: string }) {
           {text && <p className="automation-prompt">{text}</p>}
         </section>
 
-        {preview && <section className="section" aria-labelledby="automation-authority">
-          <div className="section-head"><h2 className="section-title" id="automation-authority">Campaign Authority</h2></div>
-          <dl className="facts">
-            <AutomationDecisionFacts preview={"error" in preview ? preview : { ...preview, decisions: preview.delegation.decisions }} />
-          </dl>
-        </section>}
-
         <section className="section" aria-labelledby="automation-rules">
-          <div className="section-head"><h2 className="section-title" id="automation-rules">Rules and Limits</h2></div>
+          <div className="section-head">
+            <h2 className="section-title" id="automation-rules">Rules and Limits</h2>
+            {preview && <button type="button" className="btn sm automation-authority-toggle"
+              aria-expanded={showAuthority} onClick={() => setShowAuthority(open => !open)}>
+              Campaign Authority
+              {showAuthority ? <ChevronUpIcon size={14} aria-hidden="true" /> : <ChevronDownIcon size={14} aria-hidden="true" />}
+            </button>}
+          </div>
+          {preview && showAuthority && <dl className="facts" aria-label="Campaign Authority">
+            <AutomationDecisionFacts preview={"error" in preview ? preview : { ...preview, decisions: preview.delegation.decisions }} />
+          </dl>}
           <dl className="facts">
             <div><dt>If a Run Is Missed</dt><dd>{policyCopy.missed(automation.misfirePolicy)}</dd></div>
             <div><dt>{offlineLabel}</dt><dd>{offlineAnswer}</dd></div>

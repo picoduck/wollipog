@@ -8,18 +8,20 @@ export const formatTokenLabel = (value: string) => value.split("_").map((word) =
     : word.charAt(0).toUpperCase() + word.slice(1)).join(" ");
 
 /** Rows shared by the saved schedule and both approval surfaces. */
-export function AutomationDecisionFacts({ preview }: { preview: AutomationDecisionPreview | { error: string } }) {
+export function AutomationDecisionFacts({ preview }: {
+  preview: (AutomationDecisionPreview & { decisions: Record<string, "human" | "orchestrator"> }) | { error: string };
+}) {
   if ("error" in preview) return <div><dt>Decision Preview Unavailable</dt><dd>{preview.error}</dd></div>;
-  const { decisions, configuredDecisions, decisionReasons, fullControlOperations } = preview;
+  const { decisionOwners, decisions, decisionReasons, fullControlOperations } = preview;
   return <>
     <div className="automation-decision-owners">
       <dt>Effective Decision Owners</dt>
       <dd>
         {WORKFLOW_DECISION_CATEGORIES.map(category => {
-          const configured = configuredDecisions[category];
-          const owner = decisions[category];
+          const configured = decisions[category];
+          const owner = decisionOwners[category];
           return <div key={category}>{WORKFLOW_DECISION_LABELS[category]}: <strong>{formatTokenLabel(owner)}</strong>
-            {configured !== owner && ` (configured as ${formatTokenLabel(configured)})`}</div>;
+            {configured && configured !== owner && ` (configured as ${formatTokenLabel(configured)})`}</div>;
         })}
       </dd>
     </div>

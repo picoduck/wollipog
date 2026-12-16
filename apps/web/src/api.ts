@@ -599,7 +599,7 @@ export function createApiClient(transport: ApiTransport) {
 
   automation: (id: string) =>
     req<{ automation: AutomationSchedule; executions: AutomationExecution[]; events: AutomationAuditEvent[];
-      effectiveCampaign?: (Omit<AutomationDecisionPreview, "decisions"> & { delegation: Pick<AutomationDecisionPreview, "decisions"> }) | { error: string } }>(
+      effectiveCampaign?: (AutomationDecisionPreview & { delegation: { decisions: AutomationDecisionPreview["decisionOwners"] } }) | { error: string } }>(
       `/api/automations/${encodeURIComponent(id)}`,
     ),
 

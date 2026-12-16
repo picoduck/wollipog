@@ -352,10 +352,9 @@ export interface AssistantAutomationTargetDisplay {
   sessionTitle?: string | null;
 }
 
-/** Configured owners include inherited defaults. Only decisions reflects runtime restrictions. */
+/** Only decisionOwners reflects runtime restrictions. Never save these as delegation settings. */
 export interface AutomationDecisionPreview {
-  decisions: import("./index.js").ParentControlDecisionPolicy;
-  configuredDecisions: import("./index.js").ParentControlDecisionPolicy;
+  decisionOwners: import("./index.js").ParentControlDecisionPolicy;
   decisionReasons: Partial<Record<import("./index.js").DelegatableWorkflowDecisionCategory, string>>;
   fullControlOperations?: import("./index.js").CampaignAuthorityOperation[];
 }
@@ -364,6 +363,8 @@ export interface AutomationDecisionPreview {
 export type AssistantAutomationCampaignDecisionsPreview = {
   controlMode: "custom" | "full_control";
   parentControl: "off" | "questions" | "questions_and_approvals";
+  /** Configured delegation including inherited defaults, also present on older pending cards. */
+  decisions: Record<string, "human" | "orchestrator">;
   maximumConcurrentChildren?: number;
   followUps?: "recommend_only" | "execute_approved";
   fullControlOperations?: import("./index.js").CampaignAuthorityOperation[];
@@ -374,11 +375,7 @@ export type AssistantAutomationCampaignDecisionsPreview = {
     concurrency: number;
     acceptedFollowUps: number;
   };
-} & (AutomationDecisionPreview | {
-  /** Older pending cards have configured decisions only. */
-  decisions: Record<string, "human" | "orchestrator">;
-  configuredDecisions?: undefined;
-});
+} & (AutomationDecisionPreview | { decisionOwners?: undefined });
 
 /** Automation-proposal-only fields (#4976). Approval sends the digest of the exact owner-visible schedule. */
 export interface AssistantAutomationConfirmationPreview {

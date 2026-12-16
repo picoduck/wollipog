@@ -2947,6 +2947,7 @@ button.status { cursor: pointer; }
   overflow-wrap: anywhere;
 }
 .automation-decision-owners > :is(dt, dd) { grid-column: 1 / -1; }
+.btn.automation-authority-toggle { border-color: var(--control-outline); }
 .ci-rerun-target {
   grid-template-columns: auto minmax(0, 1fr) auto minmax(0, 1fr);
   gap: var(--space-1);

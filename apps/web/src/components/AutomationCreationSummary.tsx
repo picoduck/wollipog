@@ -59,7 +59,7 @@ export function AutomationCreationSummary({ snapshot, targetDisplay, campaignDec
         <div><dt>Campaign Repository</dt><dd>{action.request.campaign.repository}</dd></div>
         {campaignDecisions && ("error" in campaignDecisions ? <AutomationDecisionFacts preview={campaignDecisions} /> : <>
           <div><dt>Parent Control</dt><dd>{formatTokenLabel(campaignDecisions.parentControl)}</dd></div>
-          {campaignDecisions.configuredDecisions ? <AutomationDecisionFacts preview={campaignDecisions} /> : <>
+          {campaignDecisions.decisionOwners ? <AutomationDecisionFacts preview={campaignDecisions} /> : <>
             <div><dt>Configured Decision Owners</dt><dd>{Object.entries(campaignDecisions.decisions).map(([key, owner]) =>
               <div key={key}>{formatTokenLabel(key)}: {formatTokenLabel(owner)}</div>)}</dd></div>
             {campaignDecisions.fullControlOperations && <div><dt>Delegated Operations</dt><dd>{campaignDecisions.fullControlOperations.map(formatTokenLabel).join(", ")}</dd></div>}

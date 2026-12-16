@@ -399,7 +399,7 @@ function automationCreationSession(): SessionView {
   if (query.has("campaign") && snapshot.spec.action.kind === "create_session") {
     const request = snapshot.spec.action.request;
     request.role = "orchestrator";
-    request.orchestrator = { delegation: { decisions: automationDecisions.configuredDecisions } };
+    request.orchestrator = { delegation: { decisions: automationDecisions.decisions } };
     request.campaign = { controlMode: "full_control", repository: "example/project", tasks: [],
       fullControl: { operations: automationDecisions.fullControlOperations } };
   }
@@ -1148,9 +1148,12 @@ function Fixture() {
   };
   const client = {
     ...api,
-    automationProposalPreview: async () => query.has("previewError") ? { error: "The scheduled campaign target is unavailable." }
-      : { ...automationDecisions, controlMode: "full_control" as const, parentControl: "questions" as const,
-        budget: { costUsd: 5, toolCalls: 50, concurrency: 2, acceptedFollowUps: 1 } },
+    automationProposalPreview: async () => {
+      if (query.has("ended")) throw new ApiError("Campaign preview unavailable", 404);
+      return query.has("previewError") ? { error: "The scheduled campaign target is unavailable." }
+        : { ...automationDecisions, controlMode: "full_control" as const, parentControl: "questions" as const,
+          budget: { costUsd: 5, toolCalls: 50, concurrency: 2, acceptedFollowUps: 1 } };
+    },
     authenticationCurrentIdentity: async () => ({
       identity: { status: "unauthenticated" as const, emailSupported: true, email: null, observedAt: Date.now() - 60_000 },
     }),

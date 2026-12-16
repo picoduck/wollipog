@@ -1,11 +1,11 @@
 import type { AutomationDecisionPreview } from "@wollipog/protocol";
 
-export const automationDecisions: AutomationDecisionPreview = {
-  configuredDecisions: {
+export const automationDecisions: AutomationDecisionPreview & { decisions: AutomationDecisionPreview["decisionOwners"] } = {
+  decisions: {
     implementation_question: "orchestrator", pr_merge: "orchestrator", merged_branch_deletion: "orchestrator",
     follow_up_issue_publication: "human", ui_evidence_approval: "orchestrator", review_round_extension: "human",
   },
-  decisions: {
+  decisionOwners: {
     implementation_question: "orchestrator", pr_merge: "human", merged_branch_deletion: "human",
     follow_up_issue_publication: "orchestrator", ui_evidence_approval: "human", review_round_extension: "orchestrator",
   },

@@ -221,7 +221,7 @@ function scheduledOperations(campaign: AutomationCampaign) {
   return campaign.fullControl?.operations ?? FULL_CONTROL_LAUNCH_OPERATIONS.filter(operation => operation !== "ci_rerun");
 }
 
-export interface ScheduledCampaignPreview extends Omit<AutomationDecisionPreview, "decisions"> {
+export interface ScheduledCampaignPreview extends AutomationDecisionPreview {
   controlMode: AutomationCampaign["controlMode"];
   repository: string;
   tasks: Array<{ key: string; title: string }>;
@@ -300,7 +300,7 @@ export class ScheduledCampaignRuntime {
   }
 
   private decisionPreview(campaign: AutomationCampaign, launch: PreparedCampaignLaunch): AutomationDecisionPreview | { error: string } {
-    const configuredDecisions = { ...launch.policy.delegation.decisions };
+    const configuredDecisions = launch.policy.delegation.decisions;
     const decisionReasons: AutomationDecisionPreview["decisionReasons"] = {};
     if (campaign.controlMode === "full_control") {
       const fullControlOperations = [...scheduledOperations(campaign)];
@@ -318,13 +318,13 @@ export class ScheduledCampaignRuntime {
           decisionReasons[category] = "The Full Control operations list includes this decision.";
         }
       }
-      return { configuredDecisions, decisions, decisionReasons, fullControlOperations };
+      return { decisionOwners: decisions, decisionReasons, fullControlOperations };
     }
     const review = evaluateUiEvidenceReviewClient(this.db.uiEvidenceReviewClient({
       runnerId: launch.runnerId, agentId: launch.agentId, driver: launch.driver, model: launch.config.model ?? null,
     }, configuredDecisions.ui_evidence_approval));
     if (review.effectiveOwner === "human" && review.fallback) decisionReasons.ui_evidence_approval = review.fallback.reason;
-    return { configuredDecisions, decisionReasons, decisions: { ...configuredDecisions, ui_evidence_approval: review.effectiveOwner } };
+    return { decisionReasons, decisionOwners: { ...configuredDecisions, ui_evidence_approval: review.effectiveOwner } };
   }
 
   /** The settings an occurrence would launch with now on `target`, the scheduler's current choice,
@@ -355,13 +355,14 @@ export class ScheduledCampaignRuntime {
     if (budgetError) return { error: budgetError };
     const preview = this.decisionPreview(campaign, launch);
     if ("error" in preview) return preview;
-    const { decisions, ...authority } = preview;
+    // Keep the writable policy separate. Copying a capped Full Control review extension into
+    // delegation would turn it into an explicit, uncapped grant on a round trip.
     const { behavior, delegation, execution } = structuredClone(launch.policy);
     return { controlMode: campaign.controlMode, repository: campaign.repository,
       tasks: campaign.tasks.map(({ key, title }) => ({ key, title })),
       root: { runnerId: launch.runnerId, workspaceId: launch.workspaceId, agentId: launch.agentId,
         model: launch.config.model ?? null, effort: launch.config.effort ?? null },
-      behavior, delegation: { ...delegation, decisions }, ...authority, execution, budget };
+      behavior, delegation, ...preview, execution, budget };
   }
 
   /** Read-only preview of effective delegated decisions and allowance for a proposed scheduled
@@ -391,6 +392,7 @@ export class ScheduledCampaignRuntime {
     return {
       controlMode: campaign.controlMode,
       parentControl: launch.policy.delegation.parentControl,
+      decisions: { ...launch.policy.delegation.decisions },
       ...preview,
       maximumConcurrentChildren: launch.policy.behavior.maximumConcurrentChildren,
       followUps: launch.policy.behavior.followUps,
