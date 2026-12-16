@@ -235,7 +235,7 @@ function mapAgentModel(model: Json, harnessEfforts: string[]): Json {
   };
 }
 
-/** One REST round-trip. A non-2xx reply (or network failure) comes back as a message the
+/** One REST round-trip. HTTP and transport failures come back as a message the
  * handler wraps into an isError tool result — the CP's own error text is preserved verbatim
  * so the model can explain WHY (offline / busy / guardrail-parked). */
 async function cpFetch(
@@ -256,6 +256,8 @@ async function cpFetch(
   if (deps.token) headers["authorization"] = `Bearer ${deps.token}`;
   const actorHeader = deps.actorHeader === undefined ? WOLLIPOG_AGENT_ACTOR_SESSION_HEADER : deps.actorHeader;
   if (actorHeader && deps.selfSessionId) headers[actorHeader] = deps.selfSessionId;
+  const mutationUncertainty = method === "GET" ? ""
+    : "; the control plane may already have applied it — inspect current state before retrying";
   let res: McpFetchResponse;
   try {
     const timeoutSignal = AbortSignal.timeout(timeoutMs);
@@ -272,16 +274,19 @@ async function cpFetch(
       const message = deps.signal?.aborted ? "request cancelled" : `control plane request failed: ${err.message}`;
       return { ok: false, message, notSent: true };
     }
-    if (deps.signal?.aborted) return { ok: false, message: method === "GET"
-      ? "request cancelled"
-      : "request cancelled; the control plane may already have applied it — inspect current state before retrying" };
+    if (deps.signal?.aborted) return { ok: false, message: `request cancelled${mutationUncertainty}` };
     return { ok: false, message: `control plane request failed: ${(err as Error)?.message ?? String(err)}` };
   }
   let raw = "";
   try {
     raw = await res.text();
   } catch {
-    /* body unreadable — fall through with what we have */
+    if (deps.signal?.aborted) return { ok: false, message: `request cancelled${mutationUncertainty}` };
+    if (res.ok) {
+      // With no receipt, callers must handle this like a transport failure even after 2xx headers.
+      return { ok: false, message: `control plane response body could not be read${mutationUncertainty}` };
+    }
+    // Preserve the HTTP failure status when its details could not be read.
   }
   let data: Json = null;
   try {
@@ -3419,8 +3424,6 @@ export const TOOLS: McpTool[] = [
         do {
           const r = await cpFetch(deps, "GET", `/api/sessions/${encodeURIComponent(args.sessionId)}`);
           if (!r.ok) return errorResult(r.message);
-          // cpFetch reports a 2xx whose body could not be read as ok with no data; that read, like
-          // one cancelled mid-body, is a failure and must never become a timeout result.
           if (deps.signal?.aborted) return errorResult("request cancelled");
           session = r.data?.session;
           if (typeof session?.status !== "string") {
