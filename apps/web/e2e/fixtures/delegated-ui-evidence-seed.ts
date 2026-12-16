@@ -77,7 +77,7 @@ export function seedDelegatedUiEvidence(databasePath: string, workspacePath: str
       throw new Error("parent credential binding failed");
     }
     return { parentId: parent.data.id, childId: child.data.id, occurrenceId: decision.data.occurrenceId,
-      parentToken, evidence };
+      parentToken, evidence, runner, decisions };
   } finally {
     db.close();
   }
