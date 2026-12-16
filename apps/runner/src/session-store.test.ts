@@ -1594,6 +1594,13 @@ test("an explicit flush fsyncs the directory of a debounced flush that renamed b
     synced.length = 0;
     store.flushAll();
     assert.deepEqual(synced, [join(root, "s_abc")], "so does the shutdown flush");
+    // Even if a preference-only patch arrives for the same session while the non-preference
+    // directory fsync is still outstanding, a zero-budget shutdown flush must still fsync the dir.
+    store.patchMeta("s_abc", { agentQuestions: "text" });
+    synced.length = 0;
+    store.flushAll({ preferenceBudgetMs: 0 });
+    assert.deepEqual(synced, [join(root, "s_abc")], "newer preference never hides an in-flight non-preference directory fsync");
+    assert.equal(diskMeta(root).agentQuestions, "text");
     dirSync.release();
     await flushed;
   } finally {
@@ -1677,6 +1684,305 @@ test("a debounced flush in flight never rolls back a newer seq or resurrects a r
       rmSync(root, { recursive: true, force: true });
     }
   });
+});
+
+test("preference patches persist off the event loop without fsyncing events and survive history resets (#5219)", async (t) => {
+  const { store, root } = tmpStore();
+  try {
+    store.create(meta({ artifactUploads: "manual" }));
+    const fsyncs = countSyncFsyncs(t);
+    const internals = store as unknown as FlushInternals & {
+      backgroundFlushQueue: Set<string>;
+      pending: Map<string, unknown>;
+    };
+    const eventFsyncs: string[] = [];
+    const fsyncFileInBackground = internals.fsyncFileInBackground!.bind(store) as (path: string) => Promise<void>;
+    (internals as Record<string, unknown>).fsyncFileInBackground = (path: string) => {
+      eventFsyncs.push(path);
+      return fsyncFileInBackground(path);
+    };
+
+    store.patchMeta("s_abc", { artifactUploads: "wollipog_automatic", agentQuestions: "structured" });
+    assert.equal(store.readMeta("s_abc")?.artifactUploads, "wollipog_automatic", "visible immediately via readMeta");
+    assert.equal(store.readMeta("s_abc")?.agentQuestions, "structured", "visible immediately via readMeta");
+    assert.equal(fsyncs.count, 0, "no synchronous fsync on the event loop");
+
+    const deadline = Date.now() + 10_000;
+    while (
+      (internals.pending.size > 0 || internals.backgroundFlushes.size > 0 || internals.backgroundFlushQueue.size > 0) &&
+      Date.now() < deadline
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(fsyncs.count, 0, "background preference flush never fsyncs synchronously");
+    assert.deepEqual(eventFsyncs, [], "pure preference writes skip fsyncing events.ndjson");
+    assert.equal(diskMeta(root).artifactUploads, "wollipog_automatic");
+    assert.equal(diskMeta(root).agentQuestions, "structured");
+
+    // A pending preference delta must survive a concurrent log-epoch reset while stale seq/preview drop.
+    store.appendEvent("s_abc", { kind: "agent_message", text: "before reset" });
+    const write = holdFirstCall(store, "writeSyncedFileInBackground");
+    store.patchMeta("s_abc", { agentQuestions: "text" });
+    await write.reached;
+    store.resetEvents("s_abc");
+    write.release();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const afterReset = diskMeta(root);
+    assert.equal(afterReset.logEpoch, 1);
+    assert.equal(afterReset.seq, 0);
+    assert.equal(afterReset.agentQuestions, "text", "durable preference survives resetEvents");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("explicit flush still fsyncs dirty events.ndjson when a critical patch and preference patch follow appendEvent (#5219)", () => {
+  const { store, root } = tmpStore();
+  try {
+    store.create(meta({ artifactUploads: "manual" }));
+    const internals = store as unknown as { fsyncFile(path: string): void };
+    const syncedPaths: string[] = [];
+    const originalFsyncFile = internals.fsyncFile.bind(store);
+    internals.fsyncFile = (path: string) => {
+      syncedPaths.push(path);
+      originalFsyncFile(path);
+    };
+
+    assert.ok(store.appendEvent("s_abc", { kind: "stderr", text: "provider exited" }));
+    // Critical status write clears pending without fsyncing events.ndjson.
+    store.patchMeta("s_abc", { status: "failed" });
+    // A subsequent preference patch starts a pending entry with syncEvents=false.
+    store.patchMeta("s_abc", { agentQuestions: "text" });
+    syncedPaths.length = 0;
+
+    store.flushAll();
+    assert.ok(
+      syncedPaths.includes(join(root, "s_abc", "events.ndjson")),
+      `explicit flush must still fsync dirty events.ndjson (synced=${JSON.stringify(syncedPaths)})`,
+    );
+    assert.equal(diskMeta(root).agentQuestions, "text");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("an older background event fsync cannot clear the dirty marker of a later append (#5219)", async () => {
+  const { store, root } = tmpStore();
+  try {
+    store.create(meta({ artifactUploads: "manual" }));
+    assert.ok(store.appendEvent("s_abc", { kind: "agent_message", text: "append A" }));
+    const oldFsync = holdFirstCall(store, "fsyncFileInBackground");
+    const bg = fireDebouncedFlush(store, "s_abc");
+    await oldFsync.reached;
+
+    // Explicit flush syncs append A and clears its marker while the old background fsync is paused.
+    store.flush("s_abc");
+    // Append B gets a strictly newer generation, then a critical write + preference patch lands.
+    assert.ok(store.appendEvent("s_abc", { kind: "stderr", text: "append B" }));
+    store.patchMeta("s_abc", { status: "failed" });
+    store.patchMeta("s_abc", { agentQuestions: "text" });
+
+    // Release the stale background fsync from append A; it must not clear append B's dirty marker.
+    oldFsync.release();
+    await bg;
+
+    const internals = store as unknown as { fsyncFile(path: string): void };
+    const syncedPaths: string[] = [];
+    const originalFsyncFile = internals.fsyncFile.bind(store);
+    internals.fsyncFile = (path: string) => {
+      syncedPaths.push(path);
+      originalFsyncFile(path);
+    };
+    store.flushAll();
+    assert.ok(
+      syncedPaths.includes(join(root, "s_abc", "events.ndjson")),
+      `stale background fsync must not clear later append's dirty marker (synced=${JSON.stringify(syncedPaths)})`,
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("shutdown flushAll prioritizes event-dirty sessions and bounds both queued and in-flight preference-only fsyncs (#5219)", async (t) => {
+  const { store, root } = tmpStore();
+  try {
+    store.create(meta({ sessionId: "s_active", status: "idle" }));
+    store.create(meta({ sessionId: "s_resumable", status: "idle" }));
+    for (let i = 0; i < 6; i++) store.create(meta({ sessionId: `s_pref_${i}`, status: "stopped" }));
+
+    // Hold all four in-flight background slots inside writeSyncedFileInBackground for preference-only writes.
+    const internals = store as unknown as FlushInternals & {
+      writeSyncedFileInBackground(path: string, contents: string): Promise<void>;
+    };
+    const originalWrite = internals.writeSyncedFileInBackground.bind(store);
+    let releaseAll!: () => void;
+    const gate = new Promise<void>((resolve) => { releaseAll = resolve; });
+    let entered = 0;
+    let allFourEntered!: () => void;
+    const fourHeld = new Promise<void>((resolve) => { allFourEntered = resolve; });
+    internals.writeSyncedFileInBackground = async (path: string, contents: string) => {
+      entered++;
+      if (entered === 4) allFourEntered();
+      if (entered <= 4) await gate;
+      return originalWrite(path, contents);
+    };
+
+    for (let i = 0; i < 6; i++) store.patchMeta(`s_pref_${i}`, { agentQuestions: "structured" });
+    await fourHeld;
+    store.appendEvent("s_active", { kind: "agent_message", text: "important" });
+
+    const fsyncs = countSyncFsyncs(t);
+    // Budget 0 ms: event-dirty s_active flushes unconditionally (3 sync fsyncs: events, meta tmp, dir),
+    // while all 4 in-flight AND 2 queued preference-only sessions perform zero synchronous fsyncs.
+    store.flushAll({ preferenceBudgetMs: 0 });
+    assert.equal(diskMeta(root, "s_active").seq, 1, "active event-dirty session always flushes");
+    assert.equal(fsyncs.count, 3, "in-flight preference-only writes must not bypass preferenceBudgetMs");
+    for (let i = 0; i < 6; i++) {
+      assert.equal(diskMeta(root, `s_pref_${i}`).agentQuestions, undefined);
+    }
+
+    releaseAll();
+    // Wait for held background promises to settle, then verify non-terminal/resumable sessions
+    // flush ahead of stopped backlog entries under a tight budget.
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    const store2 = new SessionStore(root);
+    store2.create(meta({ sessionId: "s_stopped_0", status: "stopped" }));
+    store2.create(meta({ sessionId: "s_stopped_1", status: "stopped" }));
+    store2.patchMeta("s_stopped_0", { agentQuestions: "structured" });
+    store2.patchMeta("s_stopped_1", { agentQuestions: "structured" });
+    store2.patchMeta("s_resumable", { agentQuestions: "none" });
+    // Record flush order directly: s_resumable (idle) must flush before stopped backlog sessions.
+    const flushedOrder: string[] = [];
+    const origFlush = store2.flush.bind(store2);
+    store2.flush = (id: string) => {
+      flushedOrder.push(id);
+      origFlush(id);
+    };
+    store2.flushAll({ preferenceBudgetMs: 10_000 });
+    assert.equal(flushedOrder[0], "s_resumable", "resumable non-terminal session flushes ahead of stopped backlog");
+    assert.equal(diskMeta(root, "s_resumable").agentQuestions, "none");
+
+    // A promoted live save on a stopped session must keep its shutdown priority even after its
+    // background write has renamed meta.json and is awaiting fsyncDirectoryAsync.
+    const store3 = new SessionStore(root);
+    store3.create(meta({ sessionId: "s_backlog_tmp", status: "stopped" }));
+    store3.create(meta({ sessionId: "s_promoted_dir", status: "stopped" }));
+    const internals3 = store3 as unknown as FlushInternals & {
+      writeSyncedFileInBackground(path: string, contents: string): Promise<void>;
+      fsyncDirectoryAsync(path: string): Promise<void>;
+      fsyncDirectory(path: string): void;
+    };
+    const origWrite3 = internals3.writeSyncedFileInBackground.bind(store3);
+    const origDirAsync3 = internals3.fsyncDirectoryAsync.bind(store3);
+    let releaseBacklogWrite!: () => void;
+    const backlogWriteGate = new Promise<void>((resolve) => { releaseBacklogWrite = resolve; });
+    let backlogWriteEntered!: () => void;
+    const backlogWriteReached = new Promise<void>((resolve) => { backlogWriteEntered = resolve; });
+    internals3.writeSyncedFileInBackground = async (path: string, contents: string) => {
+      if (path.includes(join("s_backlog_tmp", "meta.json"))) {
+        backlogWriteEntered();
+        await backlogWriteGate;
+      }
+      return origWrite3(path, contents);
+    };
+    let releasePromotedDir!: () => void;
+    const promotedDirGate = new Promise<void>((resolve) => { releasePromotedDir = resolve; });
+    let promotedDirEntered!: () => void;
+    const promotedDirReached = new Promise<void>((resolve) => { promotedDirEntered = resolve; });
+    internals3.fsyncDirectoryAsync = async (path: string) => {
+      if (path === join(root, "s_promoted_dir")) {
+        promotedDirEntered();
+        await promotedDirGate;
+      }
+      return origDirAsync3(path);
+    };
+    store3.patchMeta("s_backlog_tmp", { agentQuestions: "structured" });
+    store3.patchMeta("s_promoted_dir", { agentQuestions: "none" }, { preferencePriority: "high" });
+    await Promise.all([backlogWriteReached, promotedDirReached]);
+
+    const syncedDirs: string[] = [];
+    const origFsyncDir3 = internals3.fsyncDirectory.bind(store3);
+    internals3.fsyncDirectory = (path: string) => {
+      syncedDirs.push(path);
+      origFsyncDir3(path);
+    };
+    const origNow = performance.now.bind(performance);
+    let nowCalls = 0;
+    const origDesc = Object.getOwnPropertyDescriptor(performance, "now");
+    Object.defineProperty(performance, "now", {
+      configurable: true,
+      value: () => (++nowCalls <= 2 ? 0 : 10_000),
+    });
+    try {
+      store3.flushAll({ preferenceBudgetMs: 1 });
+    } finally {
+      if (origDesc) Object.defineProperty(performance, "now", origDesc);
+      else Object.defineProperty(performance, "now", { configurable: true, value: origNow });
+    }
+    assert.deepEqual(
+      syncedDirs,
+      [join(root, "s_promoted_dir")],
+      "promoted live save awaiting directory fsync flushes ahead of older stopped backlog",
+    );
+    releaseBacklogWrite();
+    releasePromotedDir();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("background preference flushes bound concurrent writes and capture updates arriving mid-write (#5219)", async (t) => {
+  const { store, root } = tmpStore();
+  try {
+    const ids = Array.from({ length: 16 }, (_, i) => `s_${i}`);
+    for (const id of ids) store.create(meta({ sessionId: id }));
+    const fsyncs = countSyncFsyncs(t);
+    const internals = store as unknown as FlushInternals & {
+      backgroundFlushQueue: Set<string>;
+      pending: Map<string, unknown>;
+      writeSyncedFileInBackground(path: string, contents: string): Promise<void>;
+    };
+    const originalWrite = internals.writeSyncedFileInBackground.bind(store);
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let updatedMidFlight = false;
+    internals.writeSyncedFileInBackground = async (path: string, contents: string) => {
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      if (!updatedMidFlight && path.includes(`${join("s_0", "meta.json")}`)) {
+        updatedMidFlight = true;
+        // Update s_0 while its first background write is still running.
+        store.patchMeta("s_0", { agentQuestions: "text" });
+      }
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      try {
+        await originalWrite(path, contents);
+      } finally {
+        inFlight--;
+      }
+    };
+
+    for (const id of ids) {
+      store.patchMeta(id, { artifactUploads: "external_hosting", agentQuestions: "structured" });
+    }
+    const deadline = Date.now() + 10_000;
+    while (
+      (internals.pending.size > 0 || internals.backgroundFlushes.size > 0 || internals.backgroundFlushQueue.size > 0) &&
+      Date.now() < deadline
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(fsyncs.count, 0, "zero synchronous fsyncs across a multi-session preference burst");
+    assert.ok(maxInFlight > 0 && maxInFlight <= 4, `concurrency stayed bounded (maxInFlight=${maxInFlight})`);
+    assert.equal(diskMeta(root, "s_0").agentQuestions, "text", "mid-flight update landed on the follow-up pass");
+    for (const id of ids.slice(1)) {
+      assert.equal(diskMeta(root, id).artifactUploads, "external_hosting");
+      assert.equal(diskMeta(root, id).agentQuestions, "structured");
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("a debounced flush never republishes a snapshot whose deltas another write already consumed", async (t) => {

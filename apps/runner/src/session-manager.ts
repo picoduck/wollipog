@@ -7742,12 +7742,20 @@ export class SessionManager {
         });
       }
       if (m.driver === "claude-code" && m.status === "stopped") {
-        reconciled = this.store.patchMeta(m.sessionId, {
-          backgroundWorkState: undefined,
-          backgroundJobs: [],
-          pendingBackgroundTaskIds: [],
-          orphanedWork: undefined,
-        }) ?? m;
+        const hasBackgroundState =
+          m.backgroundWorkState !== undefined ||
+          (m.backgroundJobs?.length ?? 0) > 0 ||
+          (m.pendingBackgroundTaskIds?.length ?? 0) > 0 ||
+          m.orphanedWork !== undefined ||
+          (m.unlistedBackgroundTaskStarts !== undefined && Object.keys(m.unlistedBackgroundTaskStarts).length > 0);
+        if (hasBackgroundState) {
+          reconciled = this.store.patchMeta(m.sessionId, {
+            backgroundWorkState: undefined,
+            backgroundJobs: [],
+            pendingBackgroundTaskIds: [],
+            orphanedWork: undefined,
+          }) ?? m;
+        }
       } else if (m.driver === "claude-code" &&
           (m.backgroundWorkState === "running" || (m.pendingBackgroundTaskIds?.length ?? 0) > 0)) {
         const recovered = new Set(m.recoveredBackgroundTaskIds ?? []);
@@ -15031,28 +15039,101 @@ export class SessionManager {
     }
   }
 
+  /** Memory-only priority tier for preference sync and budgeted shutdown (#5219):
+   * - "high": live sessions, sessions with confirmed recovery/continuation work, and live saves
+   *   overwriting an already-pending/in-flight preference write in SessionStore.
+   * - "medium": non-stopped Claude sessions awaiting async discovery (e.g., WSL) or eligible for
+   *   orphan discovery, which stay behind live saves and ahead of stopped replay backlogs.
+   * - "normal": archived/stopped replay backlog. */
+  preferenceSyncPriority(
+    sessionId: string,
+    update?: {
+      artifactUploads?: import("@wollipog/protocol").ArtifactUploadPreference;
+      agentQuestions?: import("@wollipog/protocol").AgentQuestionPreference;
+      projectMemory?: import("@wollipog/protocol").SessionProjectMemory;
+    },
+  ): "high" | "medium" | "normal" {
+    if (
+      this.active.has(sessionId) ||
+      this.store.isPreferencePriorityCached(sessionId) ||
+      (update && this.store.wouldOverwritePendingPreference(sessionId, update))
+    ) {
+      return "high";
+    }
+    if (this.orphanDiscoveryLaunching.has(sessionId) || this.store.isRecoverableClaudeCached(sessionId)) {
+      return "medium";
+    }
+    return "normal";
+  }
+
+  /** Apply one or more synced session preferences in a single metadata read/patch pass (#5219).
+   * Unchanged values perform zero metadata writes; changed values become visible to `readMeta()`
+   * immediately and persist off the event loop via SessionStore's bounded background flush queue. */
+  applySyncedPreferences(
+    sessionId: string,
+    update: {
+      artifactUploads?: import("@wollipog/protocol").ArtifactUploadPreference;
+      agentQuestions?: import("@wollipog/protocol").AgentQuestionPreference;
+      projectMemory?: import("@wollipog/protocol").SessionProjectMemory;
+    },
+    options?: { priority?: "high" | "medium" | "normal" },
+  ): void {
+    const meta = this.store.readMeta(sessionId);
+    if (!meta) return;
+    const patch: Partial<SessionMeta> = {};
+    if (
+      update.artifactUploads !== undefined &&
+      ["manual", "wollipog_automatic", "external_hosting"].includes(update.artifactUploads) &&
+      (meta.artifactUploads ?? "manual") !== update.artifactUploads
+    ) {
+      patch.artifactUploads = update.artifactUploads;
+    }
+    if (
+      update.agentQuestions !== undefined &&
+      isAgentQuestionPreference(update.agentQuestions) &&
+      meta.agentQuestions !== update.agentQuestions
+    ) {
+      patch.agentQuestions = update.agentQuestions;
+    }
+    let projectMemoryUpdated: import("@wollipog/protocol").SessionProjectMemory | undefined;
+    if (
+      update.projectMemory &&
+      (update.projectMemory.projectId === null || typeof update.projectMemory.projectId === "string" && update.projectMemory.projectId.length > 0) &&
+      (update.projectMemory.sharing === "separate" || update.projectMemory.sharing === "shared") &&
+      projectMemoryKey(meta) !== JSON.stringify(update.projectMemory)
+    ) {
+      projectMemoryUpdated = { projectId: update.projectMemory.projectId, sharing: update.projectMemory.sharing };
+      patch.projectMemory = projectMemoryUpdated;
+    }
+    if (Object.keys(patch).length === 0) return;
+    const preferencePriority =
+      options?.priority === "high" || options?.priority === "medium"
+        ? options.priority
+        : undefined;
+    this.store.patchMeta(
+      sessionId,
+      patch,
+      preferencePriority ? { preferencePriority } : undefined,
+    );
+    if (projectMemoryUpdated) {
+      this.log(JSON.stringify({ event: "project_memory_policy_updated", sessionId, sharing: projectMemoryUpdated.sharing }));
+      const entry = this.active.get(sessionId);
+      if (entry) entry.projectMemoryFailureKey = undefined;
+      if (entry && !entry.running) setImmediate(() => this.scheduleDrain(sessionId));
+    }
+  }
+
   setArtifactUploads(sessionId: string, preference: import("@wollipog/protocol").ArtifactUploadPreference): void {
-    if (!["manual", "wollipog_automatic", "external_hosting"].includes(preference)) return;
-    if (this.store.readMeta(sessionId)) this.store.patchMeta(sessionId, { artifactUploads: preference });
+    this.applySyncedPreferences(sessionId, { artifactUploads: preference });
   }
 
   /** Stored for the next launch or resume (#5197); a running provider keeps the block it started with. */
   setAgentQuestions(sessionId: string, preference: import("@wollipog/protocol").AgentQuestionPreference): void {
-    if (!isAgentQuestionPreference(preference)) return;
-    if (this.store.readMeta(sessionId)) this.store.patchMeta(sessionId, { agentQuestions: preference });
+    this.applySyncedPreferences(sessionId, { agentQuestions: preference });
   }
 
   setProjectMemory(sessionId: string, policy: import("@wollipog/protocol").SessionProjectMemory): void {
-    if (!policy || !(policy.projectId === null || typeof policy.projectId === "string" && policy.projectId.length > 0) ||
-        policy.sharing !== "separate" && policy.sharing !== "shared") return;
-    const meta = this.store.readMeta(sessionId);
-    if (!meta || projectMemoryKey(meta) === JSON.stringify(policy)) return;
-    this.store.patchMeta(sessionId, { projectMemory: { projectId: policy.projectId, sharing: policy.sharing } });
-    this.store.flush(sessionId);
-    this.log(JSON.stringify({ event: "project_memory_policy_updated", sessionId, sharing: policy.sharing }));
-    const entry = this.active.get(sessionId);
-    if (entry) entry.projectMemoryFailureKey = undefined;
-    if (entry && !entry.running) setImmediate(() => this.scheduleDrain(sessionId));
+    this.applySyncedPreferences(sessionId, { projectMemory: policy });
   }
 
   private projectMemoryChanged(sessionId: string, entry: ActiveSession): boolean {
@@ -22556,7 +22637,9 @@ export class SessionManager {
     // fault must not abort the return: it does not by itself leave a provider alive, so it is logged
     // rather than folded into `clean` (which gates lease release on provider-liveness only).
     try {
-      this.store.flushAll();
+      // Bound pure preference-only shutdown fsyncs so a multi-thousand-session replay backlog on
+      // slow storage never exhausts systemd's stop deadline; event/usage deltas flush unconditionally.
+      this.store.flushAll({ preferenceBudgetMs: 4_000 });
     } catch (error) {
       this.log(`shutdown flushAll failed: ${errText(error)}`);
     }

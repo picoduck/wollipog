@@ -15,6 +15,7 @@ import { claudeProjectPathKey } from "./claude-background-work.js";
 import { CodexAppServerResumeError } from "./drivers/codex-app-server.js";
 import { setGitRunnerForTests } from "./git-ops.js";
 import { QUESTION_GUIDANCE_RETRACTION } from "./question-guidance.js";
+import { SessionPreferenceSyncQueue } from "./preference-sync-queue.js";
 import type { ProviderAuthRecoveryController } from "./provider-auth-recovery.js";
 import { accrueRatePricedUsage, CODEX_EXEC_RETIRED_REASON } from "@wollipog/protocol";
 import {
@@ -4674,6 +4675,135 @@ test("restart retries queued continuation but never replays a submitted continua
     submitted.cleanup();
   }
 
+  // A failed Claude session with an eligible queued continuation must prioritize a saved Agent
+  // Questions change ahead of a stopped replay backlog on budgeted shutdown so its automatic
+  // restart resume uses the saved guidance before control-plane replay arrives (#5219).
+  const failedQueued = harness({
+    driver: "claude-code",
+    agentId: "claude-code",
+    command: "claude",
+    status: "failed",
+    agentSessionId: "claude-failed-session",
+    agentQuestions: "structured",
+    questionGuidanceDelivered: true,
+    backgroundWorkState: "continuation_pending",
+    backgroundJobs: [queuedJob],
+  });
+  try {
+    // Seed an older stopped backlog entry in the store first.
+    const backlogMeta = {
+      ...failedQueued.store.readMeta("resume-session")!,
+      sessionId: "s_stopped_backlog",
+      status: "stopped" as const,
+      backgroundWorkState: undefined,
+      backgroundJobs: [],
+    };
+    failedQueued.store.create(backlogMeta);
+    failedQueued.store.readMeta("resume-session"); // warm cache as startup reconcile does
+    assert.equal(failedQueued.manager.preferenceSyncPriority("resume-session"), "high");
+    assert.equal(failedQueued.manager.preferenceSyncPriority("s_stopped_backlog"), "normal");
+    failedQueued.store.patchMeta("s_stopped_backlog", { agentQuestions: "text" });
+    failedQueued.manager.applySyncedPreferences("resume-session", { agentQuestions: "none" }, { priority: "high" });
+    const flushedOrder: string[] = [];
+    const origFlush = failedQueued.store.flush.bind(failedQueued.store);
+    failedQueued.store.flush = (id: string) => {
+      flushedOrder.push(id);
+      origFlush(id);
+    };
+    failedQueued.manager.shutdownAll();
+    assert.equal(flushedOrder[0], "resume-session", "failed session with queued continuation flushes before stopped backlog");
+
+    // Restart with a fresh SessionStore + SessionManager (no control-plane replay sent yet).
+    const restartedStore = new SessionStore(failedQueued.root);
+    assert.equal(restartedStore.readMeta("resume-session")?.agentQuestions, "none");
+    const restartedLaunches: Array<{ options: { artifactGuidance?: string } }> = [];
+    const restarted = new SessionManager(
+      () => {},
+      () => {},
+      restartedStore,
+      "runner-restarted",
+      undefined,
+      (_driver, options) => {
+        restartedLaunches.push({ options });
+        return {
+          pid: 99,
+          initialize: async () => {},
+          newSession: async () => {},
+          prompt: async () => "end_turn" as const,
+          cancel: () => {},
+          dispose: () => {},
+          setConfig: async () => {},
+          resolvePermission: () => false,
+          agentSessionId: () => "claude-failed-session",
+        };
+      },
+    );
+    try {
+      restarted.reconcileStore();
+      for (let i = 0; i < 100 && !restartedLaunches.length; i++) await shortDelay();
+      assert.equal(restartedLaunches.length, 1, "automatic continuation launched on restart");
+      const guidance = restartedLaunches[0]!.options.artifactGuidance ?? "";
+      assert.ok(guidance.includes(QUESTION_GUIDANCE_RETRACTION), "restarted continuation retracts old Structured Questions guidance");
+      assert.doesNotMatch(guidance, /Agent Questions:/);
+    } finally {
+      restarted.shutdownAll();
+    }
+  } finally {
+    failedQueued.cleanup();
+  }
+
+  // A failed Claude session with persisted pendingBackgroundTaskIds (before orphan discovery has
+  // stamped orphanedWork) must also be treated as preference-priority without an explicit priority
+  // override, so a one-write shutdown budget preserves its saved Agent Questions setting (#5219).
+  const failedPendingTask = harness({
+    driver: "claude-code",
+    agentId: "claude-code",
+    command: "claude",
+    status: "failed",
+    agentSessionId: "claude-failed-pending-task",
+    agentQuestions: "structured",
+    questionGuidanceDelivered: true,
+    pendingBackgroundTaskIds: ["bg-task-pending"],
+    backgroundWorkState: "running",
+  });
+  try {
+    const backlogMeta = {
+      ...failedPendingTask.store.readMeta("resume-session")!,
+      sessionId: "s_stopped_backlog_pending",
+      status: "stopped" as const,
+      pendingBackgroundTaskIds: [],
+      backgroundWorkState: undefined,
+    };
+    failedPendingTask.store.create(backlogMeta);
+    failedPendingTask.store.readMeta("resume-session");
+    assert.equal(failedPendingTask.manager.preferenceSyncPriority("resume-session"), "high");
+    failedPendingTask.store.patchMeta("s_stopped_backlog_pending", { agentQuestions: "text" });
+    // Apply through the normal setter (no explicit priority override) to exercise cached priority.
+    failedPendingTask.manager.setAgentQuestions("resume-session", "none");
+    const origNow = performance.now.bind(performance);
+    let nowCalls = 0;
+    const origDesc = Object.getOwnPropertyDescriptor(performance, "now");
+    Object.defineProperty(performance, "now", {
+      configurable: true,
+      value: () => (++nowCalls <= 2 ? 0 : 10_000),
+    });
+    try {
+      failedPendingTask.manager.shutdownAll();
+    } finally {
+      if (origDesc) Object.defineProperty(performance, "now", origDesc);
+      else Object.defineProperty(performance, "now", { configurable: true, value: origNow });
+    }
+    const reopenedStore = new SessionStore(failedPendingTask.root);
+    assert.equal(
+      reopenedStore.readMeta("resume-session")?.agentQuestions,
+      "none",
+      "failed session with pendingBackgroundTaskIds persisted ahead of stopped backlog under a one-write budget",
+    );
+    assert.equal(reopenedStore.readMeta("s_stopped_backlog_pending")?.agentQuestions, "structured");
+  } finally {
+    failedPendingTask.cleanup();
+  }
+
   const accepted = harness({
     driver: "claude-code",
     agentId: "claude-code",
@@ -5562,6 +5692,119 @@ test("WSL startup discovers markerless Claude tasks inside the selected distro",
   } finally {
     h.manager.shutdownAll();
     h.cleanup();
+  }
+
+  // A non-stopped WSL Claude session whose async startup discovery is still pending must stay in
+  // the middle preference tier: behind a competing live preference save for another session, yet
+  // ahead of older stopped-session replay backlog entries on budgeted shutdown (#5219).
+  for (const writeBudget of [1, 2] as const) {
+    const wslFailed = harness({
+      driver: "claude-code",
+      agentId: "claude-code-wsl-Ubuntu",
+      command: "",
+      status: "failed",
+      context: { kind: "wsl", distro: "Ubuntu" },
+      agentSessionId: "claude-wsl-failed",
+      agentQuestions: "structured",
+    });
+    let releaseDiscovery!: () => void;
+    const discoveryGate = new Promise<void>((resolve) => { releaseDiscovery = resolve; });
+    let releaseBgWrites!: () => void;
+    const bgWriteGate = new Promise<void>((resolve) => { releaseBgWrites = resolve; });
+    try {
+      const baseMeta = wslFailed.store.readMeta("resume-session")!;
+      wslFailed.store.create({
+        ...baseMeta,
+        sessionId: "s_wsl_stopped_backlog",
+        status: "stopped" as const,
+        context: { kind: "native" as const },
+      });
+      wslFailed.store.create({
+        ...baseMeta,
+        sessionId: "s_wsl_live_save",
+        status: "stopped" as const,
+        context: { kind: "native" as const },
+      });
+      // Hold background writes so all pending preference writes remain unflushed until shutdown.
+      const storeInternals = wslFailed.store as unknown as {
+        writeSyncedFileInBackground: (path: string, contents: string) => Promise<void>;
+      };
+      const origBgWrite = storeInternals.writeSyncedFileInBackground.bind(wslFailed.store);
+      storeInternals.writeSyncedFileInBackground = async (path: string, contents: string) => {
+        await bgWriteGate;
+        return origBgWrite(path, contents);
+      };
+      Object.assign(wslFailed.manager as object, {
+        discoverClaudeTasksInContext: async () => {
+          await discoveryGate;
+          return [{ id: "wsl-task", outputFile: "/tmp/wsl-task.output" }];
+        },
+      });
+      wslFailed.manager.reconcileStore();
+      assert.equal(wslFailed.manager.preferenceSyncPriority("resume-session"), "medium");
+      assert.equal(wslFailed.manager.preferenceSyncPriority("s_wsl_live_save"), "normal");
+      assert.equal(wslFailed.manager.preferenceSyncPriority("s_wsl_stopped_backlog"), "normal");
+
+      // Older stopped-session preference write enters the store first.
+      wslFailed.store.patchMeta("s_wsl_stopped_backlog", { agentQuestions: "text" });
+      const queue = new SessionPreferenceSyncQueue(
+        (sessionId, update, priority) => wslFailed.manager.applySyncedPreferences(sessionId, update, { priority }),
+        { getSessionPriority: (sessionId, update) => wslFailed.manager.preferenceSyncPriority(sessionId, update) },
+      );
+      // Enqueue the WSL discovery replay FIRST, then simulate a live Settings save overwriting a
+      // queued replay preference for a different session.
+      queue.enqueue("resume-session", { agentQuestions: "none" });
+      queue.enqueue("s_wsl_live_save", { agentQuestions: "text" });
+      queue.enqueue("s_wsl_live_save", { agentQuestions: "none" });
+      queue.stop();
+      queue.flushAll(1_000);
+
+      // Budget shutdown for exactly `writeBudget` synchronous preference writes.
+      const flushedIds: string[] = [];
+      const origFlush = wslFailed.store.flush.bind(wslFailed.store);
+      wslFailed.store.flush = (id: string) => {
+        flushedIds.push(id);
+        origFlush(id);
+      };
+      const origNow = performance.now.bind(performance);
+      const origDesc = Object.getOwnPropertyDescriptor(performance, "now");
+      Object.defineProperty(performance, "now", {
+        configurable: true,
+        value: () => (flushedIds.length < writeBudget ? 0 : 10_000),
+      });
+      try {
+        wslFailed.manager.shutdownAll();
+      } finally {
+        if (origDesc) Object.defineProperty(performance, "now", origDesc);
+        else Object.defineProperty(performance, "now", { configurable: true, value: origNow });
+      }
+
+      const reopened = new SessionStore(wslFailed.root);
+      if (writeBudget === 1) {
+        assert.deepEqual(flushedIds, ["s_wsl_live_save"]);
+        assert.equal(
+          reopened.readMeta("s_wsl_live_save")?.agentQuestions,
+          "none",
+          "live preference save persisted ahead of earlier WSL discovery replay under 1-write budget",
+        );
+        assert.equal(reopened.readMeta("resume-session")?.agentQuestions, "structured");
+        assert.equal(reopened.readMeta("s_wsl_stopped_backlog")?.agentQuestions, "structured");
+      } else {
+        assert.deepEqual(flushedIds, ["s_wsl_live_save", "resume-session"]);
+        assert.equal(reopened.readMeta("s_wsl_live_save")?.agentQuestions, "none");
+        assert.equal(
+          reopened.readMeta("resume-session")?.agentQuestions,
+          "none",
+          "WSL discovery update persisted second, ahead of older stopped replay under 2-write budget",
+        );
+        assert.equal(reopened.readMeta("s_wsl_stopped_backlog")?.agentQuestions, "structured");
+      }
+    } finally {
+      releaseBgWrites();
+      releaseDiscovery();
+      await shortDelay();
+      wslFailed.cleanup();
+    }
   }
 });
 
@@ -7749,6 +7992,48 @@ test("a session no supporting control plane has sent a preference gets no questi
     for (let i = 0; i < 100 && !h.prompts.length; i++) await shortDelay();
     assert.equal(h.store.readMeta("resume-session")!.agentQuestions, undefined);
     assert.doesNotMatch(h.launches[0]!.options.artifactGuidance ?? "", /Question Guidance/);
+  } finally { h.manager.shutdownAll(); h.cleanup(); }
+});
+
+test("replaying unchanged Artifact Uploads and Agent Questions performs zero metadata writes while real changes persist (#5219)", async () => {
+  const h = harness({ artifactUploads: undefined, agentQuestions: "structured" });
+  const metaFile = join(h.root, "resume-session", "meta.json");
+  try {
+    const before = statSync(metaFile, { bigint: true });
+    const beforeUpdatedAt = h.store.readMeta("resume-session")!.updatedAt;
+    // Unchanged effective values (including legacy undefined artifactUploads receiving "manual")
+    // must not rewrite meta.json or bump updatedAt.
+    h.manager.setArtifactUploads("resume-session", "manual");
+    h.manager.setAgentQuestions("resume-session", "structured");
+    h.manager.applySyncedPreferences("resume-session", {
+      artifactUploads: "manual",
+      agentQuestions: "structured",
+    });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    const afterUnchanged = statSync(metaFile, { bigint: true });
+    assert.equal(afterUnchanged.ino, before.ino, "unchanged replay must not replace meta.json");
+    assert.equal(afterUnchanged.mtimeNs, before.mtimeNs, "unchanged replay must not touch mtime");
+    assert.equal(h.store.readMeta("resume-session")!.updatedAt, beforeUpdatedAt, "unchanged replay must not bump updatedAt");
+
+    // Actual changes still persist durably and apply on launch/resume.
+    h.manager.applySyncedPreferences("resume-session", {
+      artifactUploads: "wollipog_automatic",
+      agentQuestions: "text",
+    });
+    const deadline = Date.now() + 5_000;
+    let persisted = JSON.parse(readFileSync(metaFile, "utf8")) as { artifactUploads?: string; agentQuestions?: string };
+    while ((persisted.artifactUploads !== "wollipog_automatic" || persisted.agentQuestions !== "text") && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      persisted = JSON.parse(readFileSync(metaFile, "utf8")) as { artifactUploads?: string; agentQuestions?: string };
+    }
+    assert.equal(persisted.artifactUploads, "wollipog_automatic");
+    assert.equal(persisted.agentQuestions, "text");
+
+    h.manager.prompt("resume-session", "use updated preferences");
+    for (let i = 0; i < 100 && !h.prompts.length; i++) await shortDelay();
+    const guidance = h.launches[0]!.options.artifactGuidance ?? "";
+    assert.match(guidance, /Artifact Uploads: Use Wollipog Automatically\./);
+    assert.match(guidance, /Agent Questions: Text Questions\./);
   } finally { h.manager.shutdownAll(); h.cleanup(); }
 });
 

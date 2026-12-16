@@ -155,3 +155,155 @@ test("a runner older than the preference receives nothing new, so its prompts ar
   hub.sendToRunner("r", start);
   assert.equal(JSON.parse(sent.at(-1)!).spec.agentQuestions, "structured");
 });
+
+test("cooperative registration preference fan-out yields between batches and stops when superseded (#5219)", async () => {
+  const sessions = Array.from({ length: 130 }, (_, index) => ({
+    id: `s_${index}`,
+    runnerId: "r",
+    projectId: index % 2 === 0 ? "p_1" : null,
+  }));
+  let artifactPrefCalls = 0;
+  let memoryCalls = 0;
+  const db = {
+    getRunner: () => ({ protocolVersion: SUPPORTED }),
+    runnerSessionInventory: () => sessions,
+    artifactUploadPreferenceUser: () => "owner",
+    artifactUploadPreference: () => { artifactPrefCalls++; return "wollipog_automatic"; },
+    sessionAgentQuestionPreference: () => "structured",
+    projectMemorySharing: () => { memoryCalls++; return "shared"; },
+  } as unknown as ControlPlaneDb;
+  const sent: string[] = [];
+  const hub = new Hub(db);
+  hub.attachRunner("r", { send: (data) => sent.push(data) });
+
+  let yields = 0;
+  const completed = await hub.syncRunnerPreferencesCooperatively("r", {
+    isCurrent: () => true,
+    batchSize: 50,
+    yieldToLoop: async () => { yields++; },
+  });
+  assert.equal(completed, true);
+  assert.equal(yields, 2, "130 sessions at batchSize 50 yields between each batch");
+  const frames = sent.map((raw) => JSON.parse(raw) as { type: string; sessionId: string });
+  assert.equal(frames.filter((m) => m.type === "set_session_artifact_uploads").length, 130);
+  assert.equal(frames.filter((m) => m.type === "set_session_agent_questions").length, 130);
+  assert.equal(frames.filter((m) => m.type === "set_session_project_memory").length, 130);
+  assert.equal(artifactPrefCalls, 3, "per-batch memoization collapses repeated per-user lookups");
+  assert.equal(memoryCalls, 3, "per-batch memoization collapses repeated per-project lookups");
+
+  sent.length = 0;
+  let stillCurrent = true;
+  let abortedYields = 0;
+  const cancelled = await hub.syncRunnerPreferencesCooperatively("r", {
+    isCurrent: () => stillCurrent,
+    batchSize: 50,
+    yieldToLoop: async () => {
+      abortedYields++;
+      stillCurrent = false;
+    },
+  });
+  assert.equal(cancelled, false);
+  assert.equal(abortedYields, 1);
+  assert.equal(sent.length, 50 * 3, "superseded socket stops after the in-flight batch");
+
+  // A session moved out of a Project or deleted during a yield must never receive its stale
+  // initial Project Memory policy in a later batch.
+  const routing = new Map<string, { runnerId: string; projectId: string | null }>(
+    sessions.map((s) => [s.id, { runnerId: s.runnerId, projectId: s.projectId }]),
+  );
+  const liveDb = {
+    ...db,
+    sessionRouting: (id: string) => routing.get(id) ?? null,
+    projectMemorySharing: (projectId: string) => projectId === "p_1" ? "shared" : "separate",
+  } as unknown as ControlPlaneDb;
+  sent.length = 0;
+  const liveHub = new Hub(liveDb);
+  liveHub.attachRunner("r", { send: (data) => sent.push(data) });
+  const refreshed = await liveHub.syncRunnerPreferencesCooperatively("r", {
+    isCurrent: () => true,
+    batchSize: 50,
+    yieldToLoop: async () => {
+      // Simulate moving s_60 out of p_1 and deleting s_61 while batch 1 yields.
+      routing.set("s_60", { runnerId: "r", projectId: null });
+      routing.delete("s_61");
+    },
+  });
+  assert.equal(refreshed, true);
+  const refreshedFrames = sent.map((raw) => JSON.parse(raw) as { type: string; sessionId: string; projectMemory?: { projectId: string | null; sharing: string } });
+  const movedFrame = refreshedFrames.find((m) => m.type === "set_session_project_memory" && m.sessionId === "s_60");
+  assert.deepEqual(movedFrame?.projectMemory, { projectId: null, sharing: "separate" }, "post-yield batch sends live project assignment");
+  assert.equal(
+    refreshedFrames.some((m) => m.sessionId === "s_61"),
+    false,
+    "deleted session is skipped in post-yield batch",
+  );
+
+  // Active non-archived sessions (including an older active campaign behind a full batch of newer
+  // unarchived completed sessions) must be synced in the first batch ahead of terminal history.
+  const mixedSessions = [
+    ...Array.from({ length: 64 }, (_, i) => ({
+      id: `completed_${i}`,
+      runnerId: "r",
+      projectId: null,
+      status: "completed",
+      archived: false,
+    })),
+    { id: "archived_0", runnerId: "r", projectId: null, status: "stopped", archived: true },
+    { id: "active_campaign", runnerId: "r", projectId: null, status: "idle", archived: false },
+  ];
+  sent.length = 0;
+  let mixedCurrent = true;
+  const mixedHub = new Hub({ ...db, runnerSessionInventory: () => mixedSessions } as unknown as ControlPlaneDb);
+  mixedHub.attachRunner("r", { send: (data) => sent.push(data) });
+  const mixedDone = await mixedHub.syncRunnerPreferencesCooperatively("r", {
+    isCurrent: () => mixedCurrent,
+    batchSize: 64,
+    yieldToLoop: async () => { mixedCurrent = false; },
+  });
+  assert.equal(mixedDone, false, "superseded after first batch");
+  const firstBatchIds = sent
+    .map((raw) => JSON.parse(raw) as { type: string; sessionId: string })
+    .filter((m) => m.type === "set_session_agent_questions")
+    .map((m) => m.sessionId);
+  assert.equal(firstBatchIds[0], "active_campaign", "older active campaign is sent first ahead of newer completed history");
+  assert.equal(firstBatchIds.includes("archived_0"), false, "archived stopped session stays behind active and completed sessions");
+});
+
+test("fork_session pushes current source preferences ahead of the fork frame (#5219)", () => {
+  const db = ControlPlaneDb.open(":memory:");
+  const local = db.localIdentityContext().userId;
+  db.registerRunner({ runnerId: "r", hostname: "h", os: "linux", version: "1", agents: [],
+    workspaces: [{ id: "ws", name: "Repo", path: "/repo" }] }, 500, SUPPORTED);
+  db.createSession({ id: "source", runnerId: "r", workspaceId: "ws", agentId: "a", title: "Source",
+    useWorktree: false, driver: "claude-code", config: {}, now: 1000 });
+  db.setArtifactUploadPreference(local, "wollipog_automatic");
+  db.setAgentQuestionPreference(local, "text");
+  const sent: string[] = [];
+  const hub = new Hub(db);
+  hub.attachRunner("r", { send: (data) => sent.push(data) });
+  try {
+    hub.sendToRunner("r", {
+      type: "fork_session",
+      requestId: "req_fork",
+      sourceSessionId: "source",
+      targetSessionId: "target",
+      turn: 1,
+    } as never);
+    const frames = sent.map((raw) => JSON.parse(raw) as { type: string; sessionId?: string; sourceSessionId?: string; preference?: string });
+    assert.deepEqual(
+      frames.map((m) => m.type),
+      [
+        "set_session_artifact_uploads",
+        "set_session_agent_questions",
+        "set_session_project_memory",
+        "fork_session",
+      ],
+      "source session preferences arrive ahead of fork_session",
+    );
+    assert.equal(frames[0]!.preference, "wollipog_automatic");
+    assert.equal(frames[1]!.preference, "text");
+    assert.equal(frames[3]!.sourceSessionId, "source");
+  } finally {
+    db.close();
+  }
+});

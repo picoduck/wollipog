@@ -12,6 +12,7 @@ import {
   reviewRetirementPeerRefusal,
 } from "@wollipog/protocol";
 import { assertLegacyReviewsDrained, retiredReviewReceipt } from "./retired-review-jobs.js";
+import { flushPreferenceSyncBarrier } from "./preference-sync-queue.js";
 
 const campaignId = "review_12345678-1234-1234-1234-123456789abc";
 const bridgeId = "srj_12345678";
@@ -28,7 +29,12 @@ function frameHandler(globals: Record<string, unknown>): (message: unknown) => v
   visit(source);
   assert.ok(handler);
   const js = ts.transpileModule(handler.getText(source), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
-  const context = vm.createContext({ controlPlanePeerRefused: false, ...globals });
+  const context = vm.createContext({
+    controlPlanePeerRefused: false,
+    preferenceSyncQueue: { flushSession: () => {}, enqueue: () => {}, dropSession: () => {} },
+    flushPreferenceSyncBarrier,
+    ...globals,
+  });
   vm.runInContext(`${js}\nglobalThis.receive = handleCommand;`, context);
   return context.receive;
 }

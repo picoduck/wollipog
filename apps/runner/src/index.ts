@@ -32,6 +32,7 @@ import { DatabaseSync } from "node:sqlite";
 import { CampaignLaunchInspections } from "./campaign-launch-inspection.js";
 import WebSocket from "ws";
 import { ProcessingWindow } from "./processing-window.js";
+import { SessionPreferenceSyncQueue, flushPreferenceSyncBarrier } from "./preference-sync-queue.js";
 import { durableUpdateMessage, sessionCommandUpdateMessage, projectReconnectOutboxMessage, republishReconnectState } from "./reconnect-republish.js";
 import {
   parseMessage,
@@ -2660,6 +2661,13 @@ function scheduleReconnect(): void {
 // returned, so without this the rejection reaches the process-level unhandledRejection net and
 // shuts the runner down — defeating the whole point of isolating a bad frame. Log and drop instead.
 const campaignLaunchInspections = new CampaignLaunchInspections();
+const preferenceSyncQueue = new SessionPreferenceSyncQueue(
+  (sessionId, update, priority) => sessions.applySyncedPreferences(sessionId, update, { priority }),
+  {
+    getSessionPriority: (sessionId, update) => sessions.preferenceSyncPriority(sessionId, update),
+    onError: (sessionId, error) => log(`preference sync failed for ${sessionId}: ${errText(error)}`),
+  },
+);
 
 function runCommandTask(kind: string, task: Promise<void>): void {
   void task.catch((error) => log(`dropping unhandled control-plane frame (${kind}): ${errText(error)}`));
@@ -2667,6 +2675,7 @@ function runCommandTask(kind: string, task: Promise<void>): void {
 
 function handleCommand(msg: ControlPlaneToRunner): void {
   if (controlPlanePeerRefused) return;
+  flushPreferenceSyncBarrier(preferenceSyncQueue, msg);
   switch (msg.type) {
     case "registered": {
       const refusal = reviewRetirementPeerRefusal(msg.protocolVersion);
@@ -3035,13 +3044,13 @@ function handleCommand(msg: ControlPlaneToRunner): void {
       }
       break;
     case "set_session_artifact_uploads":
-      sessions.setArtifactUploads(msg.sessionId, msg.preference);
+      preferenceSyncQueue.enqueue(msg.sessionId, { artifactUploads: msg.preference });
       break;
     case "set_session_agent_questions":
-      sessions.setAgentQuestions(msg.sessionId, msg.preference);
+      preferenceSyncQueue.enqueue(msg.sessionId, { agentQuestions: msg.preference });
       break;
     case "set_session_project_memory":
-      sessions.setProjectMemory(msg.sessionId, msg.projectMemory);
+      preferenceSyncQueue.enqueue(msg.sessionId, { projectMemory: msg.projectMemory });
       break;
     case "start_session":
       log(`start_session ${msg.spec.sessionId} (${msg.spec.agentId})`);
@@ -3057,9 +3066,13 @@ function handleCommand(msg: ControlPlaneToRunner): void {
         log("ignored prompt_session with malformed prompt images");
         break;
       }
-      if (msg.artifactUploads) sessions.setArtifactUploads(msg.sessionId, msg.artifactUploads);
-      if (msg.agentQuestions) sessions.setAgentQuestions(msg.sessionId, msg.agentQuestions);
-      if (msg.projectMemory) sessions.setProjectMemory(msg.sessionId, msg.projectMemory);
+      if (msg.artifactUploads || msg.agentQuestions || msg.projectMemory) {
+        sessions.applySyncedPreferences(msg.sessionId, {
+          ...(msg.artifactUploads ? { artifactUploads: msg.artifactUploads } : {}),
+          ...(msg.agentQuestions ? { agentQuestions: msg.agentQuestions } : {}),
+          ...(msg.projectMemory ? { projectMemory: msg.projectMemory } : {}),
+        });
+      }
       sessions.promptFromControlPlane(msg);
       break;
     case "steer_session": {
@@ -3143,17 +3156,16 @@ function handleCommand(msg: ControlPlaneToRunner): void {
       sendUp(response);
       if (!("handle" in claim)) break;
       const lifecycle = durableLifecycle(claim.handle);
-      if (msg.artifactUploads) {
-        if (msg.command.type === "start_session") msg.command.spec.artifactUploads = msg.artifactUploads;
-        else sessions.setArtifactUploads(msg.command.sessionId, msg.artifactUploads);
-      }
-      if (msg.agentQuestions) {
-        if (msg.command.type === "start_session") msg.command.spec.agentQuestions = msg.agentQuestions;
-        else sessions.setAgentQuestions(msg.command.sessionId, msg.agentQuestions);
-      }
-      if (msg.projectMemory) {
-        if (msg.command.type === "start_session") msg.command.spec.projectMemory = msg.projectMemory;
-        else sessions.setProjectMemory(msg.command.sessionId, msg.projectMemory);
+      if (msg.command.type === "start_session") {
+        if (msg.artifactUploads) msg.command.spec.artifactUploads = msg.artifactUploads;
+        if (msg.agentQuestions) msg.command.spec.agentQuestions = msg.agentQuestions;
+        if (msg.projectMemory) msg.command.spec.projectMemory = msg.projectMemory;
+      } else if (msg.artifactUploads || msg.agentQuestions || msg.projectMemory) {
+        sessions.applySyncedPreferences(msg.command.sessionId, {
+          ...(msg.artifactUploads ? { artifactUploads: msg.artifactUploads } : {}),
+          ...(msg.agentQuestions ? { agentQuestions: msg.agentQuestions } : {}),
+          ...(msg.projectMemory ? { projectMemory: msg.projectMemory } : {}),
+        });
       }
       if (msg.command.type === "start_session") {
         startTrackedSession(msg.command, lifecycle);
@@ -3294,6 +3306,7 @@ function handleCommand(msg: ControlPlaneToRunner): void {
       sessions.syncPricedSessionCost(msg.sessionId, msg.costUsd, msg.costReconciliationRevision, msg.costReconciliationDeltaUsd, msg);
       break;
     case "delete_session":
+      preferenceSyncQueue.dropSession(msg.sessionId);
       sessionStarts.cancel(msg.sessionId);
       void sessions.delete(msg.sessionId).catch((error) => {
         log(`session deletion failed for ${msg.sessionId}: ${errText(error)}`);
@@ -4909,6 +4922,8 @@ function shutdown(exitCode = 0): void {
     if (discoveryTimer) clearInterval(discoveryTimer);
     discoveryCoordinator.stop();
     if (reconnectTimer) clearTimeout(reconnectTimer);
+    preferenceSyncQueue.stop();
+    preferenceSyncQueue.flushAll(1_000);
   });
   bestEffort("stop subscription usage", () => subscriptionUsage.shutdown());
   bestEffort("stop provider sign-ins", () => providerLoginSupervisor.shutdown());
