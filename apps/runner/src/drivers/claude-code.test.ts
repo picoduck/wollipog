@@ -4478,17 +4478,19 @@ test("managed-worktree shell retirement is denied before Claude permission resol
 
   assert.deepEqual(h.events, []);
   assert.equal((h.driver as any).pendingApprovals.size, 0);
-  assert.deepEqual(JSON.parse(writes[0]!), {
+  const message = "Wollipog protects this runner-owned worktree. Use discard_worktree so retirement can wait for the provider to exit and then apply the managed safety checks.";
+  assert.deepEqual(writes.map((value) => JSON.parse(value)), [{
     type: "control_response",
     response: {
       subtype: "success",
       request_id: "managed-remove",
       response: {
         behavior: "deny",
-        message: "Wollipog protects this runner-owned worktree. Use discard_worktree so retirement can wait for the provider to exit and then apply the managed safety checks.",
+        message,
       },
     },
-  });
+  }]);
+  assert.deepEqual(h.stderr, [`Bash was refused. ${message}`]);
 });
 
 test("managed bypass mode keeps ordinary Claude tools autonomous while retaining the retirement veto", () => {
@@ -4768,8 +4770,16 @@ test("an Orchestrator with independent provider permissions keeps the routine-op
     request_id: "ordinary-edit",
     request: { subtype: "can_use_tool", tool_name: "Write", input: { file_path: "/tmp/work/notes.md", content: "plan" } },
   });
-  assert.equal(writes.length, 2, "non-routine work is answered, never parked");
-  assert.equal(JSON.parse(writes[1]!).response.response.behavior, "deny");
+  const message = "Claude permission mode acceptEdits does not authorize this operation, and it is outside the Orchestrator routine-operation contract. Only that contract is added in a fixed-rule mode; a different provider permission mode is a human decision.";
+  assert.deepEqual(writes.slice(1).map((value) => JSON.parse(value)), [{
+    type: "control_response",
+    response: {
+      subtype: "success",
+      request_id: "ordinary-edit",
+      response: { behavior: "deny", message },
+    },
+  }]);
+  assert.deepEqual(h.stderr, [`Write was refused. ${message}`]);
   assert.equal(h.events.length, 0,
     "the fixed rule blocks what it does not allow rather than escalating it to a human");
 });
