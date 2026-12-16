@@ -641,6 +641,15 @@ if (params.has("campaign")) {
   runner.agents[0]!.capabilities = { models: [{ id: "parent-model", displayName: "Parent Model", efforts: ["medium", "high"] }],
     effortLevels: ["medium", "high"], permissionModes: ["default", "orchestrator"], slashCommands: [],
     supportsImages: true, supportsApprovals: true, orchestratorAdditive: true };
+  runner.agents.push({ ...runner.agents[0]!, id: "worker", name: "Codex", driver: "codex-app-server",
+    capabilities: { ...runner.agents[0]!.capabilities, models: [{ id: "child-model", efforts: params.has("limited") ? ["medium"] : ["medium", "high"] }] } });
+  if (alternateRunner) {
+    alternateRunner.protocolVersion = PROTOCOL_VERSION;
+    alternateRunner.agents[0]!.capabilities = runner.agents[0]!.capabilities;
+    const worker = structuredClone(runner.agents[1]!);
+    worker.capabilities!.models[0]!.efforts = ["medium"];
+    alternateRunner.agents.push(worker);
+  }
   items[0]!.action = { kind: "create_session", request: { runnerId: runner.runnerId, workspaceId: runner.workspaces[0]!.id,
     agentId: "agent-1", role: "orchestrator", prompt: "Review the daily reports and implement accepted follow-ups.", useWorktree: false,
     config: { model: "parent-model", effort: "high", permissionMode: "default" },
@@ -658,6 +667,7 @@ if (params.has("campaign")) {
   }
 }
 
+let rejectCampaign = params.has("rejectCampaign");
 const client = {
   ...api,
   orchestratorSettings: async (): Promise<OrchestratorSettingsView> => ({
@@ -681,6 +691,11 @@ const client = {
   } : {}),
   ...(params.has("campaign") || params.has("managedLatest") ? {
     updateAutomation: async (id: string, spec: AutomationSpec) => {
+      if (rejectCampaign) {
+        rejectCampaign = false;
+        throw new ApiError("Child Effort high is unavailable for the selected Child Model. Choose Automatic in Orchestrator Policy." +
+          (params.has("dense") ? " Unavailable model: " + "long-model-name-".repeat(12) : ""), 400);
+      }
       const index = items.findIndex(item => item.automationId === id);
       items[index] = { ...items[index]!, ...spec };
       Object.assign(window, { savedCampaignAutomation: structuredClone(spec) });

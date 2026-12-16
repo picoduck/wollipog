@@ -219,3 +219,77 @@ test("confirmation compares effective scheduled limits when switching to and fro
   }).savedCampaignAutomation.action.request.campaign.fullControl.budget.acceptedFollowUps)).toBeUndefined();
   await expect(confirmation).toBeHidden();
 });
+
+for (const width of [390, 1440]) test(`all Custom decisions survive save rejection, retry and reopen at ${width}px`, async ({ page }) => {
+  await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
+  const id = Buffer.from("automation-nightly-sweep", "utf16le").toString("base64url");
+  await page.goto(`/automations-e2e.html?campaign&authority&rejectCampaign&dense&route=/automations/~${id}/edit`);
+  const button = (name: string) => page.getByRole("button", { name, exact: true });
+  const decisions = async () => {
+    await button("Customize…").click();
+    await page.getByRole("tab", { name: /Decisions/ }).click();
+  };
+  const owners = page.getByRole("radio", { name: "Orchestrator", exact: true });
+  await decisions();
+  await page.getByRole("radio", { name: "Custom", exact: true }).click();
+  await expect(owners).toHaveCount(6);
+  for (const owner of await owners.all()) await owner.click();
+  await button("Apply Policy").click();
+  const task = page.getByRole("textbox", { name: "Task Title" }).first();
+  await task.fill("Edited maintenance");
+  await button("Save Changes").click();
+  await button("Remove Full Control").click();
+  const notice = page.locator(".automation-editor-form .notice.t-danger");
+  await expect(notice).toContainText("Child Effort high is unavailable");
+  await expect(notice).toBeFocused();
+  await expect(notice).toBeInViewport({ ratio: 1 });
+  await expectNoHorizontalOverflow(notice);
+  await expectPageNoHorizontalOverflow(page);
+  await expect(button("Try Again")).toBeInViewport({ ratio: 1 });
+  await expect(task).toHaveValue("Edited maintenance");
+  await button("Try Again").click();
+  await button("Remove Full Control").click();
+  await expect(page.getByText("Changes saved.")).toBeVisible();
+  await expect(notice).toHaveCount(0);
+  expect(await page.evaluate(() => (window as unknown as { savedCampaignAutomation: unknown }).savedCampaignAutomation))
+    .toMatchObject({
+      cron: "0 2 * * *", timezone: "America/Chicago", enabled: true, limits: { maxCostUsd: 5, maxToolCalls: 50 },
+      runnerPolicy: { kind: "wait" }, notifications: { pushEvents: [] },
+      action: { request: {
+        config: { model: "parent-model", effort: "high", permissionMode: "default" },
+        orchestrator: { behavior: { childModel: "child-model", childEffort: "high", maximumConcurrentChildren: 3 } },
+        campaign: { controlMode: "custom", repository: "example/project", tasks: [
+          { key: "maintenance", title: "Edited maintenance" }, { key: "coverage", title: "Coverage Review" },
+        ] },
+      } },
+    });
+  await page.getByRole("button", { name: /^Back to Nightly/ }).click();
+  await button("Edit").click();
+  await expect(task).toHaveValue("Edited maintenance");
+  await decisions();
+  await expect(page.getByRole("radio", { name: "Custom", exact: true })).toBeChecked();
+  await expect(owners).toHaveCount(6);
+  for (const owner of await owners.all()) await expect(owner).toBeChecked();
+});
+
+for (const [scenario, machine] of [["limited", "build-box"], ["alternate-installation", "backup-box"]] as const)
+test(`Custom checks the Child Effort on ${machine} before confirmation`, async ({ page }) => {
+  const id = Buffer.from("automation-nightly-sweep", "utf16le").toString("base64url");
+  await page.goto(`/automations-e2e.html?campaign&authority&${scenario}&route=/automations/~${id}/edit`);
+  const button = (name: string) => page.getByRole("button", { name, exact: true });
+  await button("Customize…").click();
+  await page.getByRole("tab", { name: /Decisions/ }).click();
+  await page.getByRole("radio", { name: "Custom", exact: true }).click();
+  await button("Apply Policy").click();
+  await button("Save Changes").click();
+  await expect(page.locator(".automation-editor-form .notice.t-danger")).toContainText(new RegExp(`${machine}.*Child Effort.*Automatic`));
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  expect(await page.evaluate(() => "savedCampaignAutomation" in window)).toBe(false);
+  await button("Customize…").click();
+  await page.getByRole("button", { name: /^Child Effort:/ }).click();
+  await page.getByRole("option", { name: /^Automatic/ }).click();
+  await button("Apply Policy").click();
+  await button("Try Again").click();
+  await button("Remove Full Control").click();
+  await expect(page.getByText("Changes saved.")).toBeVisible();
+});

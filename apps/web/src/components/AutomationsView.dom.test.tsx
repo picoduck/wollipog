@@ -2237,12 +2237,10 @@ test("a save refused for the other machine marks Other Machine; any other refusa
     assert.equal(choiceTrigger(fixture.container, "Other Machine")?.getAttribute("aria-invalid"), null);
     const notices = [...fixture.container.querySelectorAll(".notice.t-danger")];
     assert.equal(notices.length, 1);
-    assert.match(notices[0]!.textContent ?? "",
-      /These changes weren't saved\. Fix what the details below describe, then try again\./);
+    assert.ok(fixture.container.ownerDocument.activeElement === notices[0]);
     const form = fixture.container.querySelector(".automation-editor-form")!;
     assert.ok(form.lastElementChild === notices[0], "the notice ends the form");
     assert.ok(form.nextElementSibling?.classList.contains("save-bar"), "the save bar follows it directly");
-    await act(async () => { button(fixture.container, "Show Details").click(); });
     assert.match(notices[0]!.textContent ?? "", /Synthetic control plane failure/);
     // Nothing at the top of the page: the detail bar is followed by the form's column.
     assertNoDomNode(fixture.container.querySelector(".automation-error"));
@@ -2281,7 +2279,7 @@ test("on an edit route the save bar appears with a change, discards it, saves it
     await setLabeledInput(fixture.container, "Name", "Nightly Again");
     await saveChanges(fixture);
     assert.ok(bar()?.classList.contains("is-error"));
-    assert.match(bar()?.textContent ?? "", /Couldn't save the changes\./);
+    assert.match(bar()?.textContent ?? "", /Review the error above/);
     assert.ok(button(fixture.container, "Try Again"));
   } finally {
     await unmountFixture(fixture);
