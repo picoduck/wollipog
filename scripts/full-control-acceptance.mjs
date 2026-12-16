@@ -22,6 +22,9 @@ export const acceptanceMatrix = Object.freeze([
     files: ["apps/control-plane/src/campaign-budget.test.ts", "apps/control-plane/src/review-sessions.test.ts", "apps/runner/src/retired-review-jobs.test.ts"] },
   { id: "provider-rejection-recovery", criteria: ["identical-rejection-hold", "uncertain-failure-not-rejection", "successful-turn-recovery"],
     files: ["apps/runner/src/session-manager-rejection-hold.test.ts"] },
+  { id: "operator-handoffs", criteria: ["owner-rule-routing", "reviewer-group-trust", "worktree-continuation"],
+    pending: ["#4137-live-codex-owner-gate", "#3715-post-reboot-review-admission", "#3810-linux-relaunch-write-and-commit"],
+    files: ["apps/control-plane/src/owner-rule.test.ts", "apps/runner/src/review-private-group.test.ts", "apps/runner/src/session-manager-worktree-continuation.test.ts"] },
 ]);
 
 export const liveSteps = Object.freeze([
@@ -30,7 +33,7 @@ export const liveSteps = Object.freeze([
   "Operator establishes disposable services/state and the exact Human-authorized target repository; never reuse hosting ports or databases.",
   "Operator verifies existing account/profile, official prices and stricter limits; authenticate outside the campaign if needed.",
   "Probe the actual media-only reviewer namespace and tools; generate fresh private oracle afterward, outside that namespace.",
-  "Complete normal-video candidate/paced/maximum certification under a separately human-authorized metered operator reservation; finish required human inspection/registration before the measured campaign authorization.",
+  "Complete normal-video certification separately per docs/video-review-certification-runbook.md. Only the Human operator inspects and resolves the three certification gates and registers proof. Verify current certification before measured authorization.",
   "One authenticated-human ingress composes exact repository/objective/scope/effects, finite aggregate allowance and private evidence disclosure.",
   "Capture authoritative server authorization and admission digests; record all later human requests, acknowledgments and policy edits as failures of the positive run.",
   "Resolve epic membership; implement the sanitized test UI interaction; capture screenshot and normal paced video through approved private Session storage.",
