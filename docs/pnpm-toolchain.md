@@ -1,6 +1,6 @@
 # pnpm Toolchain
 
-The root `packageManager` and `devDependencies.pnpm` pin pnpm 12.27.0 together.
+The root `packageManager` and `devDependencies.pnpm` pin pnpm 12.29.0 together.
 GitHub workflows use the pinned `pnpm/action-setup`, which reads `packageManager`;
 the engine-boundary job separately provisions that same release with npm and calls
 its Corepack-compatible `bin/pnpm.mjs`. The pnpm 10 compatibility probe deliberately
@@ -8,11 +8,10 @@ keeps `bin/pnpm.cjs` and `.npmrc`.
 
 ## Version Selection
 
-The npm registry records 12.27.0 at 2026-12-04T13:22:18.802Z. It clears the
-dependency updater's 72-hour selection window as of December 10. At selection time,
-12.28.0 (December 7 at 21:14 UTC) and 12.29.0 (December 10 at 00:47 UTC) do not.
-[12.27 release notes](https://pnpm.io/blog/releases/12.27.0) include the bundled
-node-gyp tar security update and native Windows executable support.
+The npm registry published 12.29.0 on December 10, 2026 at 00:47 UTC, clearing
+both the updater's 72-hour selection window and the install guard by December 16.
+This update includes upstream fixes from [12.28](https://pnpm.io/blog/releases/12.28.0)
+and [12.29](https://pnpm.io/blog/releases/12.29.0).
 
 The install guard is separate from updater selection: `minimumReleaseAge: 1440`
 preserves pnpm's existing 24-hour install default. Do not relax it or add release-age
@@ -30,11 +29,16 @@ decision belongs in `allowBuilds`; do not enable all dependency builds.
 
 - `esbuild: true`: its postinstall selects and validates the native binary required
   by tsx, Vite and the sidecar bundler.
-- `pnpm@12.27.0: true`: the published `install.js` links the installed optional
+- `pnpm@12.29.0: true`: the published `install.js` links the installed optional
   `@pnpm/exe` host binary over the CLI placeholders. On Windows it also creates
   `.exe` entries and repairs npm shims during npm postinstall. It does not download
   an unpinned executable; `native-binary.mjs` resolves the versioned optional package.
-  Reinspect this script when changing pnpm versions.
+  Compared the published 12.27.0 and 12.29.0 tarballs: `install.js` changes only
+  a comment, and its sole local import, `native-binary.mjs`, is byte-identical.
+  The resolver searches only the wrapper's own optional dependency directories;
+  setup atomically links or copies that binary. Windows npm shim repair retains
+  its project-containment check and invokes `npm rebuild --ignore-scripts`.
+  Reinspect these files when changing pnpm versions.
 - `node-pty: false`: the runner consumes its signed, published prebuilds directly;
   compiling replacement binaries is unnecessary.
 

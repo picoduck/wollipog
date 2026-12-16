@@ -23,7 +23,7 @@ allowBuilds:
   esbuild: true
   # pnpm 12 links its optional host binary over the CLI placeholders. In particular,
   # Windows needs these native executables for recursive scripts. Re-review on upgrade.
-  pnpm@12.27.0: true
+  pnpm@12.29.0: true
   # node-pty 1.1 publishes signed-package prebuilds for supported platforms. The runner loads the
   # exact prebuild as a SEA asset, so its install scripts are unnecessary and stay disabled.
   node-pty: false
