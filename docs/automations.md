@@ -35,12 +35,18 @@ already-exhausted session fails without a prompt.
 
 ### Capability admission at save
 
-Creating or updating an enabled `create_session` automation checks explicit `request.config`
-settings against the advertised capabilities of the agent installation on the primary target and
-on every configured alternate. The check uses the saved installation binding when present and the
-target's agent ID otherwise. Each installation must support the configured model, reasoning effort
+Creating a `create_session` automation checks capability settings even if the new schedule is
+disabled. Updating one checks when the resulting schedule is enabled. The control plane checks
+explicit `request.config` settings against the advertised capabilities of the agent installation
+on the primary target and on every configured alternate. It uses the saved installation binding
+when present and the target's agent ID otherwise. Each installation must support the configured model, reasoning effort
 and permission mode. The check uses model-specific efforts when available and the installation's
 effort list otherwise. It also checks an explicit service tier.
+
+A **Latest** model family must resolve on every target. Campaign automations and automations using
+the `orchestrator` role, settings, or permission preset require a specific model. A **Latest**
+selection with an explicit execution target requires that target to be advertised as a host on
+every configured runner. These refusals also return HTTP `409`.
 
 An advertised incompatibility rejects the save with HTTP `409`. This example uses synthetic IDs
 and shows what the response includes for an unsupported effort. It omits prompts, credentials,
