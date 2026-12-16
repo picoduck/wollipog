@@ -117,6 +117,9 @@ test("restricted operations survive unrelated edits, cancellation and confirmed 
   await expect(page.getByRole("dialog")).toContainText("merging PRs");
   await merge.check();
   await button("Apply Policy").click();
+  await open();
+  await expect(page.getByRole("dialog")).toContainText("Saving adds PR Merge.");
+  await button("Cancel").click();
   await button("Save Changes").click();
   const confirm = page.getByRole("dialog", { name: "Save Expanded Authority" });
   await expect(confirm).toContainText("PR Merge");
@@ -174,7 +177,11 @@ test("switching modes preserves saved restrictions until Custom is confirmed", a
   await button("Apply Policy").click();
   await button("Save Changes").click();
   await button("Cancel").click();
-  await switchTo("Full Control");
+  await button("Customize…").click();
+  await page.getByRole("tab", { name: /Decisions/ }).click();
+  await expect(page.locator(".setting-row-desc").filter({ hasText: /Saving Custom removes/ })).toBeVisible();
+  await page.getByRole("radio", { name: "Full Control", exact: true }).click();
+  await expect(page.getByRole("dialog")).not.toContainText("Saving adds");
   await expect(page.getByRole("checkbox", { name: "PR Merge" })).not.toBeChecked();
   await expect(page.getByRole("dialog").getByRole("checkbox", { checked: true })).toHaveCount(2);
   await button("Cancel").click();
@@ -185,4 +192,30 @@ test("switching modes preserves saved restrictions until Custom is confirmed", a
   }).savedCampaignAutomation.action.request.campaign);
   expect(saved).toMatchObject({ controlMode: "custom" });
   expect(saved).not.toHaveProperty("fullControl");
+});
+
+test("confirmation compares effective scheduled limits when switching to and from Automatic", async ({ page }) => {
+  const id = Buffer.from("automation-nightly-sweep", "utf16le").toString("base64url");
+  await page.goto(`/automations-e2e.html?campaign&authority&route=/automations/~${id}/edit`);
+  const button = (name: string) => page.getByRole("button", { name, exact: true });
+  const max = page.getByRole("spinbutton", { name: "Maximum Issues" });
+  const allowance = page.getByRole("spinbutton", { name: "Follow-Ups Without Approval" });
+  const confirmation = page.getByRole("dialog", { name: "Save Expanded Authority" });
+  await max.fill("5");
+  await button("Save Changes").click();
+  await expect(confirmation).toContainText("Maximum Issues · 5");
+  await button("Cancel").click();
+  await max.fill("");
+  await allowance.fill("2");
+  await button("Save Changes").click();
+  await expect(confirmation).toContainText("Follow-Ups Without Approval · 2");
+  await expect(confirmation).toContainText("Maximum Issues · 2");
+  await button("Save Authority").click();
+  await expect(confirmation).toBeHidden();
+  await allowance.fill("");
+  await button("Save Changes").click();
+  await expect.poll(() => page.evaluate(() => (window as unknown as {
+    savedCampaignAutomation: { action: { request: { campaign: { fullControl: { budget: { acceptedFollowUps?: number } } } } } }
+  }).savedCampaignAutomation.action.request.campaign.fullControl.budget.acceptedFollowUps)).toBeUndefined();
+  await expect(confirmation).toBeHidden();
 });

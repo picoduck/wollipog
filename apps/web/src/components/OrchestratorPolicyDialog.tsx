@@ -143,7 +143,7 @@ export function OrchestratorPolicyDialog({
   draft: OrchestratorPolicyDraft;
   initialTab?: OrchestratorPolicyTab;
   returnFocusRef?: { current: HTMLElement | null };
-  schedule?: AutomationCampaign;
+  schedule?: { current: AutomationCampaign; saved?: AutomationCampaign };
   onApply: (draft: OrchestratorPolicyDraft, operations?: CampaignAuthorityOperation[]) => void;
   onClose: () => void;
 }) {
@@ -151,7 +151,7 @@ export function OrchestratorPolicyDialog({
   const [draft, setDraft] = useState(applied);
   // Omission on an existing schedule is meaningful. Only write an explicit list after an edit.
   const [edited, setEdited] = useState<CampaignAuthorityOperation[]>();
-  const operations = schedule && (edited ?? scheduledOperations(schedule));
+  const operations = schedule && (edited ?? scheduledOperations(schedule.current));
   const followUpNote = schedule
     ? "Execute Approved keeps existing restrictions. Review the delegated operations and any steps that need you in Decisions."
     : FULL_CONTROL_FOLLOW_UPS_NOTE;
@@ -338,13 +338,13 @@ export function OrchestratorPolicyDialog({
         badge={mark("controlMode", resetLabels.controlMode)}
         options={schedule ? CONTROL_MODE_OPTIONS.map(option => {
           if (option.value === "full_control") return { ...option, description: "Delegate eligible operations for future runs." };
-          return schedule.controlMode === "full_control"
+          return schedule.saved?.controlMode === "full_control"
             ? { ...option, description: "Saving Custom removes Full Control overrides." } : option;
         }) : CONTROL_MODE_OPTIONS}
         value={draft.controlMode}
         onChange={(value) => setDraft((current) => ({ ...current, controlMode: value as OrchestratorPolicyDraft["controlMode"] }))}
       />
-      {schedule && operations && fullControl && <AutomationOperations campaign={schedule} operations={operations}
+      {schedule && operations && fullControl && <AutomationOperations campaign={schedule.current} saved={schedule.saved} operations={operations}
         protocol={context.runnerProtocolVersion} execute={behavior.followUps === "execute_approved"} onChange={setEdited} />}
       {(!fullControl || problemFor("delegation.parentControl") !== null) && <SelectRow
         title="Descendant Requests"

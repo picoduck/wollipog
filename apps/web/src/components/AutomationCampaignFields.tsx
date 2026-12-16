@@ -24,8 +24,8 @@ export function orchestratorProviderAccounts(runner: RunnerView | undefined, age
 
 /** The same policy dialog as New Session. The stored schedule holds the applied settings rather
  * than silently following changes to the owner's account defaults on a later day. */
-export function AutomationCampaignFields({ form, runner, accountPlacement, onChange, savedOverrides }: {
-  savedOverrides?: NonNullable<FormState["campaign"]>["fullControl"];
+export function AutomationCampaignFields({ form, runner, accountPlacement, onChange, savedCampaign }: {
+  savedCampaign?: FormState["campaign"];
   form: FormState; runner: RunnerView | undefined; onChange: (form: FormState) => void;
   /** Where a run would start, for the Default account's preview; null when it can't be derived. */
   accountPlacement: ComponentProps<typeof AutomationExpectedProviderAccount>["placement"];
@@ -45,6 +45,7 @@ export function AutomationCampaignFields({ form, runner, accountPlacement, onCha
   }, [api]);
   // Until the automation is saved, returning from Custom restores the saved restrictions.
   const campaign = form.campaign;
+  const savedOverrides = savedCampaign?.fullControl;
   const agent = runner?.agents.find(a => a.id === form.agentId);
   const accounts = orchestratorProviderAccounts(runner, form.agentId);
   const accountTitles = maskedAccountTitles(accounts.map(account => account.label));
@@ -142,7 +143,8 @@ export function AutomationCampaignFields({ form, runner, accountPlacement, onCha
       </fieldset>)}
       <button type="button" className="btn" disabled={campaign.tasks.length >= 100} onClick={() => onChange({ ...form,
         campaign: { ...campaign, tasks: [...campaign.tasks, { key: browserRandomUUID(), title: "", prompt: "" }] } })}>Add Child Task</button>
-      {editing && context && <OrchestratorPolicyDialog schedule={campaign.fullControl || !savedOverrides ? campaign : { ...campaign, fullControl: savedOverrides }} context={context} draft={draft} returnFocusRef={customizeRef}
+      {editing && context && <OrchestratorPolicyDialog schedule={{ saved: savedCampaign,
+        current: { ...campaign, fullControl: campaign.fullControl ?? savedOverrides } }} context={context} draft={draft} returnFocusRef={customizeRef}
         onApply={apply} onClose={() => setEditing(false)} />}
     </>}
   </>;

@@ -30,12 +30,14 @@ export function authorityConfirmation(baseline: FormState, spec: AutomationSpec)
       const next = campaign.fullControl;
       const execute = request?.orchestrator?.behavior?.followUps === "execute_approved";
       if (execute && baseline.orchestrator?.behavior?.followUps !== "execute_approved") labels.push("Execute Approved Follow-Ups");
-      const automatic = execute ? 1 : 0;
-      const limit = next?.budget?.acceptedFollowUps ?? automatic;
-      if (limit > (before?.budget?.acceptedFollowUps ?? (baseline.orchestrator?.behavior?.followUps === "execute_approved" ? 1 : 0))) labels.push("Follow-Ups Without Approval · " + limit);
-      const max = next?.issues?.maxIssues;
-      if (max !== before?.issues?.maxIssues && (max === undefined || max > (before?.issues?.maxIssues ?? 0)))
-        labels.push("Maximum Issues · " + (max ?? "Automatic"));
+      // Schedules start with an empty issue scope and a fixed follow-up budget. They never
+      // derive a larger allowance from the first message of an interactive launch.
+      const previousLimit = before?.budget?.acceptedFollowUps ?? (baseline.orchestrator?.behavior?.followUps === "execute_approved" ? 1 : 0);
+      const limit = next?.budget?.acceptedFollowUps ?? (execute ? 1 : 0);
+      if (limit > previousLimit) labels.push("Follow-Ups Without Approval · " + limit);
+      const previousMax = before?.issues?.maxIssues ?? Math.min(100, Math.max(1, previousLimit));
+      const max = next?.issues?.maxIssues ?? Math.min(100, Math.max(1, limit));
+      if (max > previousMax) labels.push("Maximum Issues · " + max);
     }
     if (!labels.length) return null;
     title = "Save Expanded Authority";
@@ -73,8 +75,9 @@ function followUpRestrictions(campaign: AutomationCampaign) {
   return steps.length ? `You may need to step in for ${steps.join(", ")}.` : "";
 }
 
-export function AutomationOperations({ campaign, operations, protocol, execute, onChange }: {
+export function AutomationOperations({ campaign, saved, operations, protocol, execute, onChange }: {
   campaign: AutomationCampaign;
+  saved?: AutomationCampaign;
   operations: CampaignAuthorityOperation[];
   protocol: number | null | undefined;
   execute: boolean;
@@ -82,7 +85,7 @@ export function AutomationOperations({ campaign, operations, protocol, execute, 
 }) {
   const ci = runnerSupportsProtocol(protocol, "fullControlCiRerun");
   const current = { ...campaign, fullControl: { ...campaign.fullControl, operations } };
-  const added = addedOperations(campaign, current);
+  const added = addedOperations(saved, current);
   return <div className="automation-operations">
     <strong>Delegated Operations · {operationSummary(operations)}</strong>
     <p>The Orchestrator handles checked operations when eligible. You handle unchecked ones. This overrides Custom owners.

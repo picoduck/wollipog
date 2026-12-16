@@ -707,7 +707,7 @@ function AutomationEditorForm({
             )}
             {form.actionKind === "create_session" && (
               <>
-                <AutomationCampaignFields form={form} savedOverrides={baseline.form.campaign?.fullControl} runner={runners.get(form.runnerId)} accountPlacement={accountPlacement}
+                <AutomationCampaignFields form={form} savedCampaign={baseline.form.campaign} runner={runners.get(form.runnerId)} accountPlacement={accountPlacement}
                   onChange={next => setForm(() => next)} />
                 {(modelOptions.length > 0 || effortOptions.length > 0 || isManagedModelChoice(form.model)) && (
                   <div className="field-row">
