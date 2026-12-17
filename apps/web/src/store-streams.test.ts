@@ -20,6 +20,9 @@ const userEvent = (sessionId: string, seq: number): SessionEvent => ({
   ts: seq,
   payload: { kind: "user_message", text: `${sessionId}:${seq}`, images: [] },
 });
+/** A read of an old epoch's whole log, seqs 1..8. Without a window only a log read from its start
+ * proves contiguity, so this is what gives the frozen cursor its nonzero old-epoch tail (#1728). */
+const oldEpochHistory = (): SessionEvent[] => Array.from({ length: 8 }, (_, index) => event("s1", index + 1));
 
 function message(store: Store, msg: ControlPlaneToUi, now?: number): void {
   store.dispatch({ type: "msg", msg, now });
@@ -602,7 +605,7 @@ test("a reconnect snapshot invalidates cursors and stale history from an older e
     runners: [], boxes: [], sessions: [session("s1", 0)]
   });
   store.navigate({ name: "session", id: "s1" });
-  store.loadEvents("s1", [event("s1", 8)], 0);
+  store.loadEvents("s1", oldEpochHistory(), 0);
 
   message(store, {
     type: "snapshot",
@@ -630,7 +633,7 @@ test("a mid-connection reset invalidates the frozen recovery cursor from the old
     runners: [], boxes: [], sessions: [session("s1", 0)]
   });
   store.navigate({ name: "session", id: "s1" });
-  store.loadEvents("s1", [event("s1", 8)], 0);
+  store.loadEvents("s1", oldEpochHistory(), 0);
 
   // Freeze a targeted recovery cursor above zero for the OLD epoch's sequence space.
   store.prepareSubscriptionRecovery(1, ["s1"]);
@@ -669,7 +672,7 @@ test("a reset re-epochs a non-relevant (off-view) session and still drops its fr
     runners: [], boxes: [], sessions: [session("s1", 0)]
   });
   store.navigate({ name: "session", id: "s1" });
-  store.loadEvents("s1", [event("s1", 8)], 0);
+  store.loadEvents("s1", oldEpochHistory(), 0);
   store.prepareSubscriptionRecovery(1, ["s1"]);
   message(store, {
     type: "session_subscriptions_applied", revision: 1, sessionIds: ["s1"],
@@ -708,7 +711,7 @@ test("a pending pre-ack recovery cursor is cleared when a reset re-epochs the se
     runners: [], boxes: [], sessions: [session("s1", 0)]
   });
   store.navigate({ name: "session", id: "s1" });
-  store.loadEvents("s1", [event("s1", 8)], 0);
+  store.loadEvents("s1", oldEpochHistory(), 0);
 
   // A subscription is requested but not yet acknowledged: the stale cursor lives in the pending set.
   store.prepareSubscriptionRecovery(1, ["s1"]);
@@ -728,7 +731,7 @@ test("a session_upsert epoch bump invalidates the frozen recovery cursor", () =>
     runners: [], boxes: [], sessions: [session("s1", 0)]
   });
   store.navigate({ name: "session", id: "s1" });
-  store.loadEvents("s1", [event("s1", 8)], 0);
+  store.loadEvents("s1", oldEpochHistory(), 0);
   store.prepareSubscriptionRecovery(1, ["s1"]);
   message(store, {
     type: "session_subscriptions_applied", revision: 1, sessionIds: ["s1"],
@@ -746,7 +749,7 @@ test("a reset carries its epoch even when a coalesced session upsert is delivere
     type: "snapshot", runners: [], boxes: [], sessions: [session("s1", 0)]
   });
   store.navigate({ name: "session", id: "s1" });
-  store.loadEvents("s1", [event("s1", 8)], 0);
+  store.loadEvents("s1", oldEpochHistory(), 0);
 
   message(store, { type: "session_events_reset", sessionId: "s1", eventEpoch: 1, events: [event("s1", 1)] });
   assert.deepEqual(store.getState().events.get("s1")?.map((entry) => entry.seq), [1]);

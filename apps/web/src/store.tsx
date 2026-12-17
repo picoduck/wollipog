@@ -746,10 +746,15 @@ function sessionEventEpoch(session: SessionView | undefined): number {
   return session?.eventEpoch ?? 0;
 }
 
+/** Only a recorded window may omit the rows below its base. Rows with no window are live traffic
+ * that reached an opened session before any history read landed (a busy session is already
+ * subscribed for its heartbeat), so contiguity starts at the beginning of the log: measuring it
+ * from the first live row would send the acknowledged read forward from the latest turn and leave
+ * the earlier activity unloaded until a page refresh (#1728). */
 function captureRecoveryCursors(state: State, sessionIds: Iterable<string>): Map<string, number> {
   return new Map([...sessionIds].map((sessionId) => {
     const events = state.events.get(sessionId);
-    const base = state.eventWindows.get(sessionId)?.baseSeq ?? events?.[0]?.seq ?? 1;
+    const base = state.eventWindows.get(sessionId)?.baseSeq ?? 1;
     return [sessionId, events?.length ? contiguousEventHighWater(events, Math.max(0, base - 1)) : 0];
   }));
 }

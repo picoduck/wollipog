@@ -115,6 +115,58 @@ test("a distant visible live row prevents staging without clipping a possible sa
   assert.equal(store.recoveryAfter("s1"), 110, "a subscription captures only loaded contiguity, never the distant live maximum");
 });
 
+test("live rows that arrive before any history read cannot become the recovery cursor (#1728)", () => {
+  // A busy session is already subscribed for its heartbeat, so opening it appends its live tail at
+  // once. If the subscription is replaced before the opening read lands (another session became
+  // busy, or a paced send fired late), that tail is all the store holds. Treating it as a proven
+  // contiguous prefix sent the acknowledged read forward from the latest turn and never loaded the
+  // earlier activity until a page refresh.
+  const store = new Store();
+  store.dispatch({ type: "msg", msg: { type: "snapshot",
+    capabilities: { sessionSubscriptionsV2: true, boundedDelivery: true },
+    runners: [], boxes: [], sessions: [{ id: "s1", eventEpoch: 0 } as SessionView],
+  } });
+  store.navigate({ name: "session", id: "s1" });
+  const generation = store.getState().snapshotRevision;
+  store.beginEventHistoryLoad("s1", 0, -1, generation);
+  for (const row of events(4_001, 4_003)) store.dispatch({ type: "msg", msg: { type: "session_event", event: row } });
+  assert.deepEqual(store.getState().events.get("s1")!.map((row) => row.seq), [4_001, 4_002, 4_003]);
+  store.prepareSubscriptionRecovery(1, ["s1", "busy-elsewhere"]);
+  store.dispatch({ type: "msg", msg: { type: "session_subscriptions_applied", revision: 1, sessionIds: ["s1", "busy-elsewhere"] } });
+  assert.equal(store.recoveryAfter("s1"), 0, "an unread prefix keeps the opening window read");
+  assert.equal(store.recoveryReadAfter("s1", 0, generation), 0);
+  // A loaded window still anchors contiguity at its own base, exactly as before.
+  store.beginEventHistoryLoad("s1", 0, 1, generation);
+  store.loadEvents("s1", events(3_990, 4_003), 0, 1, true, generation, true, true);
+  store.prepareSubscriptionRecovery(2, ["s1"]);
+  store.dispatch({ type: "msg", msg: { type: "session_subscriptions_applied", revision: 2, sessionIds: ["s1"] } });
+  assert.equal(store.recoveryAfter("s1"), 4_003);
+});
+
+test("switching away and back during an opening keeps the opening read for the returning session (#1728)", () => {
+  const store = new Store();
+  store.dispatch({ type: "msg", msg: { type: "snapshot",
+    capabilities: { sessionSubscriptionsV2: true, boundedDelivery: true },
+    runners: [], boxes: [], sessions: [{ id: "s1", eventEpoch: 0 } as SessionView, { id: "s2", eventEpoch: 0 } as SessionView],
+  } });
+  store.setInboxSelection("s1", null);
+  const generation = store.getState().snapshotRevision;
+  store.beginEventHistoryLoad("s1", 0, -1, generation);
+  store.dispatch({ type: "msg", msg: { type: "session_event", event: event(700) } });
+  store.setInboxSelection("s2", null);
+  assert.equal(store.getState().events.has("s1"), false, "leaving drops the unread live tail");
+  store.setInboxSelection("s1", null);
+  for (const row of events(701, 702)) store.dispatch({ type: "msg", msg: { type: "session_event", event: row } });
+  store.prepareSubscriptionRecovery(1, ["s1", "s2"]);
+  store.dispatch({ type: "msg", msg: { type: "session_subscriptions_applied", revision: 1, sessionIds: ["s1", "s2"] } });
+  assert.equal(store.recoveryAfter("s1"), 0);
+  // The opening window then merges with the live rows without duplicating a seq.
+  store.beginEventHistoryLoad("s1", 0, 1, generation);
+  store.loadEvents("s1", events(690, 701), 0, 1, true, generation, true, true);
+  assert.deepEqual(store.getState().events.get("s1")!.map((row) => row.seq), events(690, 702).map((row) => row.seq));
+  assert.equal(store.eventWindowBase("s1"), 690);
+});
+
 test("cancelled, replaced, inactive and epoch-obsolete operations cannot stage or promote", () => {
   const { store, fence, generation } = fixture();
   const replacement = store.beginEventGapRecovery("s1", 0, 2, generation)!;
