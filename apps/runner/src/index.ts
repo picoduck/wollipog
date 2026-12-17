@@ -157,6 +157,7 @@ import {
   sweepAgentControlFiles,
 } from "./agent-control.js";
 import { AgentControlRelaySockets } from "./agent-control-relay.js";
+import { LAUNCH_REGISTRATION_WAIT_NOTICE, prepareOnRegisteredConnection } from "./launch-registration-wait.js";
 import { AgentControlFifoRelays, agentControlFifoRelayBase } from "./agent-control-fifo-relay.js";
 import {
   projectOrchestratorPresetForPeer,
@@ -1405,31 +1406,20 @@ const sessions: SessionManager = new SessionManager(() => {}, log, store, config
     assertPreparationCurrent();
     if (antigravity?.launchRefusal) return antigravity;
     let antigravityMcp: SessionLaunchPreparation["antigravityMcp"];
-    const additiveOrchestrator = isOrchestratorLaunch(meta) && !usesOrchestratorPresetPermissions(meta.config);
-    const registrationDeadline = performance.now() + 120_000;
-    let announcedRegistrationWait = false;
-    let providerRelay: Awaited<ReturnType<typeof providerAgentControlRelay>>;
-    // The peer's protocol is unknown while a replacement socket registers. Prepare the relay and
-    // check permissions against the same registered connection, even if it changes during setup.
-    for (;;) {
-      const launchSocket = ws;
-      if (!additiveOrchestrator || (registered && launchSocket?.readyState === WebSocket.OPEN)) {
-        providerRelay = await providerAgentControlRelay(meta);
-        assertPreparationCurrent();
-        if (!additiveOrchestrator || (launchSocket === ws && registered && launchSocket?.readyState === WebSocket.OPEN)) {
-          break;
-        }
-      }
-      if (performance.now() >= registrationDeadline) {
-        throw new Error("The runner is still reconnecting to Wollipog. Try relaunching when the runner is online.");
-      }
-      if (!announcedRegistrationWait) {
-        sessions.noticeSessionLaunch(meta.sessionId, "Orchestrator launch is waiting for control-plane registration.");
-        announcedRegistrationWait = true;
-      }
-      await delay(100);
-      assertPreparationCurrent();
-    }
+    // The peer's protocol is unknown while a replacement socket registers (#5076). An Orchestrator
+    // with independent provider permissions prepares its relay and checks those permissions
+    // against one registered connection, preparing again if that connection is replaced meanwhile.
+    // Nothing below awaits before `provisionAgentControl` reads the negotiated protocol.
+    const providerRelay = isOrchestratorLaunch(meta) && !usesOrchestratorPresetPermissions(meta.config)
+      ? await prepareOnRegisteredConnection({
+          registeredConnection: () => (registered && ws?.readyState === WebSocket.OPEN ? ws : null),
+          prepare: () => providerAgentControlRelay(meta),
+          assertCurrent: assertPreparationCurrent,
+          onWaiting: () => sessions.noticeSessionLaunch(meta.sessionId, LAUNCH_REGISTRATION_WAIT_NOTICE),
+          ...(cancellation?.signal ? { signal: cancellation.signal } : {}),
+        })
+      : await providerAgentControlRelay(meta);
+    assertPreparationCurrent();
     await provisionAgentControl(
       meta,
       {
