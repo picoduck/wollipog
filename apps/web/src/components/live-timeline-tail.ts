@@ -140,11 +140,20 @@ export function useLiveTimelineTail(
   items: TimelineItem[],
 ): TimelineItem[] {
   const live = useStoreSelector((state) => state.events.get(sessionId));
+  return useFoldedTimelineTail(items, derivedFrom, live);
+}
+
+export function useFoldedTimelineTail(
+  items: TimelineItem[],
+  derivedFrom: SessionEvent[] | undefined,
+  live: SessionEvent[] | undefined,
+): TimelineItem[] {
   const previousRef = useRef<TimelineItem[] | null>(null);
   const foldRef = useRef<TrailingFold | null>(null);
   return useMemo(() => {
     const previous = previousRef.current;
-    const fold = foldTrailingText(items, derivedFrom, live, foldRef.current);
+    const prior = foldRef.current;
+    const fold = foldTrailingText(items, derivedFrom, live, prior);
     foldRef.current = fold;
     const folded = fold?.folded ?? null;
     // Without chunks to add, the session view's items pass through, unless the transcript last
@@ -154,7 +163,13 @@ export function useLiveTimelineTail(
       return items;
     }
     const next = folded ?? items.slice();
-    if (previous) {
+    // Two folds of the same input at the same index agree everywhere else.
+    if (previous && fold && (previous === items ||
+        (previous === prior?.folded && prior.items === items && prior.index === fold.index))) {
+      publishTimelineSnapshotDelta(next, {
+        previous, dirtyFrom: fold.index, dirtyIndexes: [fold.index], dirtyHasParentItems: false,
+      });
+    } else if (previous) {
       const dirtyIndexes: number[] = [];
       let dirtyHasParentItems = false;
       for (let index = 0; index < Math.max(previous.length, next.length); index += 1) {

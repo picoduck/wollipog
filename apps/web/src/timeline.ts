@@ -319,7 +319,21 @@ export function advanceAutomaticAccountSwitchNotice(
 }
 
 type AgentTextItem = Extract<TimelineItem, { kind: "agent_message" | "agent_thought" }>;
-const streamingTimelineItems = new WeakSet<AgentTextItem>();
+// One identity per linear append sequence. A replay or a second consumer branching from
+// an older generation must start a new sequence. No token retains any text or predecessor.
+const streamingTimelineItems = new WeakMap<AgentTextItem, { stream: object; extended: boolean }>();
+
+function markStreaming(item: AgentTextItem, previous?: AgentTextItem) {
+  const prior = previous && streamingTimelineItems.get(previous);
+  const stream = prior && !prior.extended ? prior.stream : {};
+  if (prior) prior.extended = true;
+  streamingTimelineItems.set(item, { stream, extended: false });
+}
+
+export function textAppendStream(item: TimelineItem): object | undefined {
+  return item.kind === "agent_message" || item.kind === "agent_thought"
+    ? streamingTimelineItems.get(item)?.stream : undefined;
+}
 
 /** True only for the current object generation of an agent text item that can still gain chunks. */
 export function timelineItemIsStreaming(item: TimelineItem): boolean {
@@ -339,7 +353,7 @@ export function continueStreamingText(item: AgentTextItem, seq: number, text: st
     text: item.text + text,
     ...(activityAt != null ? { lastActivityAt: activityAt } : {}),
   };
-  streamingTimelineItems.add(updated);
+  markStreaming(updated, item);
   return updated;
 }
 
@@ -820,7 +834,7 @@ export class TimelineBuilder {
           ...(final && activityAt != null ? { completedAt: activityAt } : {}),
         };
         this.items[idx] = updated;
-        if (!final) streamingTimelineItems.add(updated);
+        if (!final) markStreaming(updated, it);
         this.markDirty(idx);
         this.openProviderTexts.delete(key);
         if (!final) this.rememberProviderText(key, idx);
@@ -842,7 +856,7 @@ export class TimelineBuilder {
             }
           : {}),
       };
-      if (!final) streamingTimelineItems.add(item);
+      if (!final) markStreaming(item);
       const index = this.items.push(item) - 1;
       this.markDirty(index);
       if (!final) this.rememberProviderText(key, index);
@@ -875,7 +889,7 @@ export class TimelineBuilder {
       } as TimelineItem;
       this.items[idx] = updated;
       if (!final && (updated.kind === "agent_message" || updated.kind === "agent_thought")) {
-        streamingTimelineItems.add(updated);
+        markStreaming(updated, it as AgentTextItem);
       }
       this.markDirty(idx);
       this.lastText = { kind, index: idx, parent: parentToolUseId };
@@ -898,7 +912,7 @@ export class TimelineBuilder {
         : {}),
     } as TimelineItem;
     if (!final && (item.kind === "agent_message" || item.kind === "agent_thought")) {
-      streamingTimelineItems.add(item);
+      markStreaming(item);
     }
     const index = this.items.push(item) - 1;
     this.markDirty(index);

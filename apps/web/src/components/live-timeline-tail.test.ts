@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import fc from "fast-check";
 import type { SessionEvent } from "@wollipog/protocol";
-import { continueStreamingText, TimelineBuilder, timelineItemIsStreaming, type TimelineItem } from "../timeline.js";
+import { continueStreamingText, textAppendStream, TimelineBuilder, timelineItemIsStreaming, type TimelineItem } from "../timeline.js";
 import { onlyContinuesTrailingText } from "./live-timeline-tail.js";
 
 /**
@@ -92,4 +92,16 @@ test("folding chunks onto the derived reply equals deriving them, for any split"
       assert.deepEqual(items.slice(0, index), expected.slice(0, index), "nothing before the reply changes");
     },
   ), { numRuns: 500 });
+});
+
+test("only linear appends share an incremental Markdown cursor", () => {
+  const start = derive([chunk("First")])[0]!;
+  assert.ok(start.kind === "agent_message");
+  const next = continueStreamingText(start, 2, " branch", 2);
+  const replay = continueStreamingText(start, 2, " replacement", 2);
+  assert.ok(textAppendStream(start));
+  assert.equal(textAppendStream(next), textAppendStream(start));
+  assert.notEqual(textAppendStream(next), textAppendStream(replay));
+  assert.equal(textAppendStream(continueStreamingText(next, 3, " end", 3)), textAppendStream(next));
+  assert.equal(textAppendStream(derive([chunk("First", { final: true })])[0]!), undefined);
 });
