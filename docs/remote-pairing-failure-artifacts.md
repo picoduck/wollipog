@@ -30,6 +30,9 @@ never copied; malformed records, unsupported trace versions, oversized inputs/ou
 unsafe attachment paths reject the attempt. Trace versions 9 and 10 are supported; the
 phone-only ZIP member bound is 2048 (synthetic captures retain their bound of 128). No error-context attachment is required.
 Existing synthetic-only trace handling is unchanged. The December 16–17 natural captures show an
-intercepted checkbox and incomplete check, but only identify a DIV/SPAN. The root cause remains
-unknown; the next retained natural failure can distinguish the allowlisted overlay and tile
-structures. Unknown structures still appear as `other` and cannot establish causality by themselves.
+intercepted checkbox and incomplete check, but only identify a DIV/SPAN. A local recurrence showed
+the phone's empty descendant Requests panel covering the session's own evidence dock and making
+its checkbox inert. The phone journey now waits for its seeded request on that dock instead of
+opening the unrelated panel while request data is still arriving. Future retained failures can
+distinguish allowlisted overlay and tile structures; unknown structures still appear as `other`
+and cannot establish causality by themselves.
