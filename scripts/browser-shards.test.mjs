@@ -89,8 +89,12 @@ test("profile weights reconcile the safe reporter projection and measured phase 
   }
   const residual = profile.sources.reduce((sum, source) => sum + source.suiteSeconds * 1000, 0) / profile.sourceRuns.length
     - Object.values(profile.files).reduce((sum, duration) => sum + duration, 0);
-  assert.equal(profile.fallbackDurationMs,
-    Math.ceil(residual / (profile.inventoryFiles - measured.size)));
+  // Once the reporter covers every file, new files fall back to the measured per-file mean.
+  const unmeasured = profile.inventoryFiles - measured.size;
+  const weights = Object.values(profile.files);
+  assert.equal(profile.fallbackDurationMs, unmeasured > 0
+    ? Math.max(1, Math.ceil(residual / unmeasured))
+    : Math.ceil(weights.reduce((sum, value) => sum + value, 0) / weights.length));
 });
 
 test("all ten CI projects cover every configured development test once with intact file fixtures", () => {

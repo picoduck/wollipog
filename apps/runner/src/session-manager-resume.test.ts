@@ -1,6 +1,6 @@
 import { PROVIDER_RETRY_CONTINUATION } from "./provider-turn-retry.js";
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { execFileSync } from "@wollipog/test-support/bounded-child-process";
 import { EventEmitter } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
@@ -14,6 +14,8 @@ import { ClaudeCodeDriver } from "./drivers/claude-code.js";
 import { claudeProjectPathKey } from "./claude-background-work.js";
 import { CodexAppServerResumeError } from "./drivers/codex-app-server.js";
 import { setGitRunnerForTests } from "./git-ops.js";
+import { QUESTION_GUIDANCE_RETRACTION } from "./question-guidance.js";
+import { SessionPreferenceSyncQueue } from "./preference-sync-queue.js";
 import type { ProviderAuthRecoveryController } from "./provider-auth-recovery.js";
 import { accrueRatePricedUsage, CODEX_EXEC_RETIRED_REASON } from "@wollipog/protocol";
 import {
@@ -367,7 +369,10 @@ function harness(
 ) {
   const root = mkdtempSync(join(tmpdir(), "wollipog-resume-"));
   const store = new SessionStore(root);
-  store.create(stored(root, metaOverrides));
+  const { seq = 0, ...fields } = metaOverrides;
+  store.create(stored(root, fields));
+  for (let i = 0; i < seq; i++) store.appendEvent("resume-session", { kind: "agent_message", text: "prior" });
+  if (seq) store.flush("resume-session");
   const sent: RunnerToControlPlane[] = [];
   const logs: string[] = [];
   const launches: Array<{ kind: AgentDriverKind; options: DriverOptions }> = [];
@@ -4673,6 +4678,135 @@ test("restart retries queued continuation but never replays a submitted continua
     submitted.cleanup();
   }
 
+  // A failed Claude session with an eligible queued continuation must prioritize a saved Agent
+  // Questions change ahead of a stopped replay backlog on budgeted shutdown so its automatic
+  // restart resume uses the saved guidance before control-plane replay arrives (#5219).
+  const failedQueued = harness({
+    driver: "claude-code",
+    agentId: "claude-code",
+    command: "claude",
+    status: "failed",
+    agentSessionId: "claude-failed-session",
+    agentQuestions: "structured",
+    questionGuidanceDelivered: true,
+    backgroundWorkState: "continuation_pending",
+    backgroundJobs: [queuedJob],
+  });
+  try {
+    // Seed an older stopped backlog entry in the store first.
+    const backlogMeta = {
+      ...failedQueued.store.readMeta("resume-session")!,
+      sessionId: "s_stopped_backlog",
+      status: "stopped" as const,
+      backgroundWorkState: undefined,
+      backgroundJobs: [],
+    };
+    failedQueued.store.create(backlogMeta);
+    failedQueued.store.readMeta("resume-session"); // warm cache as startup reconcile does
+    assert.equal(failedQueued.manager.preferenceSyncPriority("resume-session"), "high");
+    assert.equal(failedQueued.manager.preferenceSyncPriority("s_stopped_backlog"), "normal");
+    failedQueued.store.patchMeta("s_stopped_backlog", { agentQuestions: "text" });
+    failedQueued.manager.applySyncedPreferences("resume-session", { agentQuestions: "none" }, { priority: "high" });
+    const flushedOrder: string[] = [];
+    const origFlush = failedQueued.store.flush.bind(failedQueued.store);
+    failedQueued.store.flush = (id: string) => {
+      flushedOrder.push(id);
+      origFlush(id);
+    };
+    failedQueued.manager.shutdownAll();
+    assert.equal(flushedOrder[0], "resume-session", "failed session with queued continuation flushes before stopped backlog");
+
+    // Restart with a fresh SessionStore + SessionManager (no control-plane replay sent yet).
+    const restartedStore = new SessionStore(failedQueued.root);
+    assert.equal(restartedStore.readMeta("resume-session")?.agentQuestions, "none");
+    const restartedLaunches: Array<{ options: { artifactGuidance?: string } }> = [];
+    const restarted = new SessionManager(
+      () => {},
+      () => {},
+      restartedStore,
+      "runner-restarted",
+      undefined,
+      (_driver, options) => {
+        restartedLaunches.push({ options });
+        return {
+          pid: 99,
+          initialize: async () => {},
+          newSession: async () => {},
+          prompt: async () => "end_turn" as const,
+          cancel: () => {},
+          dispose: () => {},
+          setConfig: async () => {},
+          resolvePermission: () => false,
+          agentSessionId: () => "claude-failed-session",
+        };
+      },
+    );
+    try {
+      restarted.reconcileStore();
+      for (let i = 0; i < 100 && !restartedLaunches.length; i++) await shortDelay();
+      assert.equal(restartedLaunches.length, 1, "automatic continuation launched on restart");
+      const guidance = restartedLaunches[0]!.options.artifactGuidance ?? "";
+      assert.ok(guidance.includes(QUESTION_GUIDANCE_RETRACTION), "restarted continuation retracts old Structured Questions guidance");
+      assert.doesNotMatch(guidance, /Agent Questions:/);
+    } finally {
+      restarted.shutdownAll();
+    }
+  } finally {
+    failedQueued.cleanup();
+  }
+
+  // A failed Claude session with persisted pendingBackgroundTaskIds (before orphan discovery has
+  // stamped orphanedWork) must also be treated as preference-priority without an explicit priority
+  // override, so a one-write shutdown budget preserves its saved Agent Questions setting (#5219).
+  const failedPendingTask = harness({
+    driver: "claude-code",
+    agentId: "claude-code",
+    command: "claude",
+    status: "failed",
+    agentSessionId: "claude-failed-pending-task",
+    agentQuestions: "structured",
+    questionGuidanceDelivered: true,
+    pendingBackgroundTaskIds: ["bg-task-pending"],
+    backgroundWorkState: "running",
+  });
+  try {
+    const backlogMeta = {
+      ...failedPendingTask.store.readMeta("resume-session")!,
+      sessionId: "s_stopped_backlog_pending",
+      status: "stopped" as const,
+      pendingBackgroundTaskIds: [],
+      backgroundWorkState: undefined,
+    };
+    failedPendingTask.store.create(backlogMeta);
+    failedPendingTask.store.readMeta("resume-session");
+    assert.equal(failedPendingTask.manager.preferenceSyncPriority("resume-session"), "high");
+    failedPendingTask.store.patchMeta("s_stopped_backlog_pending", { agentQuestions: "text" });
+    // Apply through the normal setter (no explicit priority override) to exercise cached priority.
+    failedPendingTask.manager.setAgentQuestions("resume-session", "none");
+    const origNow = performance.now.bind(performance);
+    let nowCalls = 0;
+    const origDesc = Object.getOwnPropertyDescriptor(performance, "now");
+    Object.defineProperty(performance, "now", {
+      configurable: true,
+      value: () => (++nowCalls <= 2 ? 0 : 10_000),
+    });
+    try {
+      failedPendingTask.manager.shutdownAll();
+    } finally {
+      if (origDesc) Object.defineProperty(performance, "now", origDesc);
+      else Object.defineProperty(performance, "now", { configurable: true, value: origNow });
+    }
+    const reopenedStore = new SessionStore(failedPendingTask.root);
+    assert.equal(
+      reopenedStore.readMeta("resume-session")?.agentQuestions,
+      "none",
+      "failed session with pendingBackgroundTaskIds persisted ahead of stopped backlog under a one-write budget",
+    );
+    assert.equal(reopenedStore.readMeta("s_stopped_backlog_pending")?.agentQuestions, "structured");
+  } finally {
+    failedPendingTask.cleanup();
+  }
+
   const accepted = harness({
     driver: "claude-code",
     agentId: "claude-code",
@@ -5561,6 +5695,119 @@ test("WSL startup discovers markerless Claude tasks inside the selected distro",
   } finally {
     h.manager.shutdownAll();
     h.cleanup();
+  }
+
+  // A non-stopped WSL Claude session whose async startup discovery is still pending must stay in
+  // the middle preference tier: behind a competing live preference save for another session, yet
+  // ahead of older stopped-session replay backlog entries on budgeted shutdown (#5219).
+  for (const writeBudget of [1, 2] as const) {
+    const wslFailed = harness({
+      driver: "claude-code",
+      agentId: "claude-code-wsl-Ubuntu",
+      command: "",
+      status: "failed",
+      context: { kind: "wsl", distro: "Ubuntu" },
+      agentSessionId: "claude-wsl-failed",
+      agentQuestions: "structured",
+    });
+    let releaseDiscovery!: () => void;
+    const discoveryGate = new Promise<void>((resolve) => { releaseDiscovery = resolve; });
+    let releaseBgWrites!: () => void;
+    const bgWriteGate = new Promise<void>((resolve) => { releaseBgWrites = resolve; });
+    try {
+      const baseMeta = wslFailed.store.readMeta("resume-session")!;
+      wslFailed.store.create({
+        ...baseMeta,
+        sessionId: "s_wsl_stopped_backlog",
+        status: "stopped" as const,
+        context: { kind: "native" as const },
+      });
+      wslFailed.store.create({
+        ...baseMeta,
+        sessionId: "s_wsl_live_save",
+        status: "stopped" as const,
+        context: { kind: "native" as const },
+      });
+      // Hold background writes so all pending preference writes remain unflushed until shutdown.
+      const storeInternals = wslFailed.store as unknown as {
+        writeSyncedFileInBackground: (path: string, contents: string) => Promise<void>;
+      };
+      const origBgWrite = storeInternals.writeSyncedFileInBackground.bind(wslFailed.store);
+      storeInternals.writeSyncedFileInBackground = async (path: string, contents: string) => {
+        await bgWriteGate;
+        return origBgWrite(path, contents);
+      };
+      Object.assign(wslFailed.manager as object, {
+        discoverClaudeTasksInContext: async () => {
+          await discoveryGate;
+          return [{ id: "wsl-task", outputFile: "/tmp/wsl-task.output" }];
+        },
+      });
+      wslFailed.manager.reconcileStore();
+      assert.equal(wslFailed.manager.preferenceSyncPriority("resume-session"), "medium");
+      assert.equal(wslFailed.manager.preferenceSyncPriority("s_wsl_live_save"), "normal");
+      assert.equal(wslFailed.manager.preferenceSyncPriority("s_wsl_stopped_backlog"), "normal");
+
+      // Older stopped-session preference write enters the store first.
+      wslFailed.store.patchMeta("s_wsl_stopped_backlog", { agentQuestions: "text" });
+      const queue = new SessionPreferenceSyncQueue(
+        (sessionId, update, priority) => wslFailed.manager.applySyncedPreferences(sessionId, update, { priority }),
+        { getSessionPriority: (sessionId, update) => wslFailed.manager.preferenceSyncPriority(sessionId, update) },
+      );
+      // Enqueue the WSL discovery replay FIRST, then simulate a live Settings save overwriting a
+      // queued replay preference for a different session.
+      queue.enqueue("resume-session", { agentQuestions: "none" });
+      queue.enqueue("s_wsl_live_save", { agentQuestions: "text" });
+      queue.enqueue("s_wsl_live_save", { agentQuestions: "none" });
+      queue.stop();
+      queue.flushAll(1_000);
+
+      // Budget shutdown for exactly `writeBudget` synchronous preference writes.
+      const flushedIds: string[] = [];
+      const origFlush = wslFailed.store.flush.bind(wslFailed.store);
+      wslFailed.store.flush = (id: string) => {
+        flushedIds.push(id);
+        origFlush(id);
+      };
+      const origNow = performance.now.bind(performance);
+      const origDesc = Object.getOwnPropertyDescriptor(performance, "now");
+      Object.defineProperty(performance, "now", {
+        configurable: true,
+        value: () => (flushedIds.length < writeBudget ? 0 : 10_000),
+      });
+      try {
+        wslFailed.manager.shutdownAll();
+      } finally {
+        if (origDesc) Object.defineProperty(performance, "now", origDesc);
+        else Object.defineProperty(performance, "now", { configurable: true, value: origNow });
+      }
+
+      const reopened = new SessionStore(wslFailed.root);
+      if (writeBudget === 1) {
+        assert.deepEqual(flushedIds, ["s_wsl_live_save"]);
+        assert.equal(
+          reopened.readMeta("s_wsl_live_save")?.agentQuestions,
+          "none",
+          "live preference save persisted ahead of earlier WSL discovery replay under 1-write budget",
+        );
+        assert.equal(reopened.readMeta("resume-session")?.agentQuestions, "structured");
+        assert.equal(reopened.readMeta("s_wsl_stopped_backlog")?.agentQuestions, "structured");
+      } else {
+        assert.deepEqual(flushedIds, ["s_wsl_live_save", "resume-session"]);
+        assert.equal(reopened.readMeta("s_wsl_live_save")?.agentQuestions, "none");
+        assert.equal(
+          reopened.readMeta("resume-session")?.agentQuestions,
+          "none",
+          "WSL discovery update persisted second, ahead of older stopped replay under 2-write budget",
+        );
+        assert.equal(reopened.readMeta("s_wsl_stopped_backlog")?.agentQuestions, "structured");
+      }
+    } finally {
+      releaseBgWrites();
+      releaseDiscovery();
+      await shortDelay();
+      wslFailed.cleanup();
+    }
   }
 });
 
@@ -7450,6 +7697,122 @@ test("cancelling recovery during deferred launch preparation releases its lock",
 });
 
 
+test("reprocessing an adopted Claude transcript resets its old accounting cursor", async () => {
+  const id = "resume-session";
+  const h = harness({ driver: "claude-code", adopted: true, agentSessionId: "claude-existing",
+    seq: 3, claudeUsageCheckpointSeq: 3, costUsd: 1 });
+  try {
+    assert.equal(h.manager.reprocess(id, [{ kind: "agent_message", text: "shorter transcript" }])?.seq, 1);
+    h.manager.prompt(id, "continue");
+    for (let index = 0; index < 20 && h.launches.length === 0; index++) await tick();
+    assert.equal(h.launches[0]?.options.resumeId, "claude-existing");
+    assert.equal(h.store.readMeta(id)?.costUsd, 1);
+    assert.equal(h.store.readMeta(id)?.claudeUsageCheckpointSeq, 1);
+  } finally { h.manager.shutdownAll(); h.cleanup(); }
+});
+
+test("a legacy reprocessed Claude history recovers outstanding usage despite a stale cursor (#5264)", async () => {
+  const id = "resume-session";
+  const checkpoint = { sessionId: "claude-conversation", totalCostUsd: 1, models: {} };
+  const live = { kind: "token_usage" as const, model: "claude-opus-5", inputTokens: 9,
+    outputTokens: 2, liveUsage: "provisional" as const };
+  const h = harness({ driver: "claude-code", agentSessionId: checkpoint.sessionId, logEpoch: 1,
+    claudeUsageCheckpoint: checkpoint, tokensIn: 11, costUsd: 1, seq: 1 });
+  const settled = { ...checkpoint, totalCostUsd: 1.25 };
+  try {
+    h.store.appendEvent(id, live);
+    h.store.patchMeta(id, { claudeUsageCheckpointSeq: 5 });
+    for (const phase of ["unsettled", "settling", "settled"]) {
+      const store = new SessionStore(h.root);
+      const manager = new SessionManager(() => {}, () => {}, store, "runner", undefined, h.factory);
+      try {
+        const index = h.launches.length;
+        manager.prompt(id, "resume");
+        for (let i = 0; i < 20 && h.launches.length === index; i++) await tick();
+        const options = h.launches[index]!.options;
+        assert.equal(options.resumeId, checkpoint.sessionId);
+        const meta = store.readMeta(id)!;
+        if (phase === "settled") {
+          assert.deepEqual(options.claudeUsageCheckpoint, settled);
+          assert.equal(options.claudeLiveUsage, undefined);
+          assert.deepEqual([meta.tokensIn, meta.tokensOut, meta.costUsd], [20, 2, 1.25]);
+        } else {
+          assert.deepEqual(options.claudeUsageCheckpoint, checkpoint);
+          assert.deepEqual(options.claudeLiveUsage, [live]);
+          assert.deepEqual([meta.tokensIn, meta.tokensOut, meta.costUsd], [11, 0, 1]);
+          if (phase === "settling") {
+            h.callbacks().onEvent({ ...live, liveUsage: "settled", costUsd: 0.25, claudeUsageCheckpoint: settled });
+            h.callbacks().onClaudeUsageCheckpoint?.(settled);
+          }
+        }
+      } finally { manager.shutdownAll(); }
+    }
+  } finally { h.manager.shutdownAll(); h.cleanup(); }
+});
+
+test("a current Claude cursor still excludes covered requests in a reprocessed log (#5264)", async () => {
+  const id = "resume-session";
+  const checkpoint = { sessionId: "claude-conversation", totalCostUsd: 1, models: {} };
+  const h = harness({ driver: "claude-code", agentSessionId: checkpoint.sessionId, logEpoch: 1 });
+  try {
+    h.store.appendEvent(id, { kind: "token_usage", liveUsage: "provisional", inputTokens: 11 });
+    h.store.patchMeta(id, { claudeUsageCheckpoint: checkpoint, claudeUsageCheckpointSeq: 1 });
+    const live = { kind: "token_usage" as const, liveUsage: "provisional" as const, inputTokens: 9 };
+    h.store.appendEvent(id, live);
+    h.manager.prompt(id, "resume");
+    for (let i = 0; i < 20 && !h.launches.length; i++) await tick();
+    assert.deepEqual(h.launches[0]!.options.claudeUsageCheckpoint, checkpoint);
+    assert.deepEqual(h.launches[0]!.options.claudeLiveUsage, [live]);
+  } finally { h.manager.shutdownAll(); h.cleanup(); }
+});
+
+test("a stale Claude cursor cannot excuse a missing event in the current history (#5264)", () => {
+  const id = "resume-session";
+  const h = harness({ driver: "claude-code", logEpoch: 1, seq: 1 });
+  try {
+    h.store.patchMeta(id, { claudeUsageCheckpointSeq: 5 });
+    writeFileSync(join(h.root, id, "events.ndjson"), "");
+    const store = new SessionStore(h.root);
+    assert.throws(() => store.usageHistoryTail(id), /Restore the missing events/);
+    assert.throws(() => store.appendEvent(id, { kind: "agent_response_completed" }), /Restore the missing events/);
+  } finally { h.manager.shutdownAll(); h.cleanup(); }
+});
+
+test("verified crash recovery resumes the original Claude conversation without replaying usage", async () => {
+  const id = "resume-session";
+  const checkpoint = { sessionId: "claude-conversation", totalCostUsd: 1, models: {} };
+  const h = harness({ driver: "claude-code", command: "claude", agentId: "claude-native", agentVersion: "2.1.296",
+    agentSessionId: checkpoint.sessionId, tokensIn: 11, costUsd: 1, claudeUsageCheckpointSeq: 0 });
+  try {
+    const writer = new SessionStore(h.root);
+    writer.appendEvent(id, { kind: "user_message", text: "first" });
+    const path = join(h.root, id, "events.ndjson");
+    const prefix = readFileSync(path);
+    const usage = writer.appendEvent(id, { kind: "token_usage", inputTokens: 11, costUsd: 1,
+      claudeUsageCheckpoint: checkpoint, liveUsage: "settled" })!;
+    writer.patchMeta(id, { status: "idle" });
+    writeFileSync(path, prefix); // simulate the old writer losing its unflushed event
+    const recovery = new SessionStore(h.root);
+    assert.throws(() => recovery.appendEvent(id, { kind: "agent_response_completed" }), /Restore the missing events/);
+    assert.throws(() => recovery.usageHistoryTail(id), /Restore the missing events/);
+    assert.deepEqual(readFileSync(path), prefix);
+    assert.equal(recovery.restoreHistoryGap(id, { sessionId: id, logEpoch: 0, events: [usage],
+      activeSha256: createHash("sha256").update(prefix).digest("hex") }), 1);
+    h.manager.prompt(id, "resume");
+    for (let index = 0; index < 20 && h.launches.length === 0; index++) await tick();
+    assert.equal(h.launches[0]?.options.resumeId, checkpoint.sessionId);
+    assert.deepEqual(h.launches[0]?.options.claudeUsageCheckpoint, checkpoint);
+    assert.equal(h.launches[0]?.options.claudeLiveUsage, undefined);
+    const meta = h.store.readMeta(id)!;
+    assert.equal(meta.tokensIn, 11);
+    assert.equal(meta.costUsd, 1);
+    const page = h.store.readEventPage(id, { afterSeq: 0, limit: 20 });
+    assert.ok(page.ok);
+    assert.deepEqual(page.events.filter(e => e.payload.kind === "token_usage"), [usage]);
+    assert.ok(page.events.length > 2 && page.events.every((e, i) => e.seq === i + 1));
+  } finally { h.manager.shutdownAll(); h.cleanup(); }
+});
+
 test("Claude resume recovers the latest raw checkpoint from a paged crash suffix", async () => {
   const h = harness({ driver: "claude-code", command: "claude", agentId: "claude-native", agentVersion: "2.1.287",
     agentSessionId: "claude-conversation", claudeUsageCheckpointSeq: 0 });
@@ -7573,6 +7936,223 @@ test("artifact preference refresh reaches the next provider launch and resume wi
     assert.equal(h.launches.length, 2);
     assert.match(h.launches[1]!.options.artifactGuidance!, /Use External Hosting/);
     assert.equal(h.store.readMeta("resume-session")!.artifactUploads, "external_hosting");
+  } finally { h.manager.shutdownAll(); h.cleanup(); }
+});
+
+test("an Agent Questions change reaches the next launch or resume and leaves the running provider's block alone (#5197)", async () => {
+  const h = harness({ agentQuestions: "structured" });
+  const relaunch = async (count: number) => {
+    h.manager.stop("resume-session");
+    await tick();
+    h.manager.prompt("resume-session", `task ${count}`);
+    for (let i = 0; i < 100 && h.launches.length < count; i++) await shortDelay();
+    assert.equal(h.launches.length, count);
+    return h.launches[count - 1]!.options.artifactGuidance ?? "";
+  };
+  try {
+    h.manager.prompt("resume-session", "task 1");
+    for (let i = 0; i < 100 && !h.prompts.length; i++) await shortDelay();
+    assert.deepEqual(h.prompts, ["task 1"], "the user's task is unchanged");
+    const first = h.launches[0]!.options.artifactGuidance!;
+    assert.match(first, /\[Wollipog Question Guidance\] Agent Questions: Structured Questions\. .*request_user_input/);
+    assert.match(first, /^\[Wollipog Artifact Guidance\]/, "artifact guidance is kept first");
+    h.manager.setAgentQuestions("resume-session", "text");
+    assert.equal(h.launches[0]!.options.artifactGuidance, first, "the running provider keeps the block it started with");
+    assert.equal(h.store.readMeta("resume-session")!.agentQuestions, "text");
+    assert.match(await relaunch(2), /Agent Questions: Text Questions\. .*ask in chat as ordinary text/);
+    assert.equal(h.store.readMeta("resume-session")!.questionGuidanceDelivered, true);
+    h.manager.setAgentQuestions("resume-session", "none");
+    const third = await relaunch(3);
+    assert.ok(h.launches[2]!.options.resumeId, "the provider resumes the conversation that holds the earlier blocks");
+    // The resumed conversation still holds the Text Questions block, so it is told that block no longer applies.
+    assert.ok(third.includes(QUESTION_GUIDANCE_RETRACTION));
+    assert.doesNotMatch(third, /Agent Questions:/);
+    h.manager.setAgentQuestions("resume-session", "bogus" as never);
+    assert.equal(h.store.readMeta("resume-session")!.agentQuestions, "none", "an unknown value is ignored");
+  } finally { h.manager.shutdownAll(); h.cleanup(); }
+});
+
+test("an Agent Questions save that lands while a launch is being prepared reaches that launch (#5197)", async () => {
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  let preparing!: () => void;
+  const started = new Promise<void>((resolve) => { preparing = resolve; });
+  let calls = 0;
+  const h = harness({ agentQuestions: "structured" }, undefined, undefined, undefined, async () => {
+    if (calls++ === 0) { preparing(); await held; }
+  });
+  try {
+    h.manager.prompt("resume-session", "task");
+    await started;
+    assert.equal(h.launches.length, 0, "no provider exists yet");
+    h.manager.setAgentQuestions("resume-session", "text");
+    release();
+    for (let i = 0; i < 100 && !h.prompts.length; i++) await shortDelay();
+    const guidance = h.launches[0]!.options.artifactGuidance ?? "";
+    assert.match(guidance, /Agent Questions: Text Questions\./, "the first provider starts with the saved choice");
+    assert.doesNotMatch(guidance, /Structured Questions/);
+    assert.equal(h.store.readMeta("resume-session")!.agentQuestions, "text", "the launch does not write the older value back");
+  } finally { h.manager.shutdownAll(); h.cleanup(); }
+});
+
+test("an Agent Questions save that lands while Restart waits for the old provider reaches the replacement (#5197)", async () => {
+  let releaseClose!: () => void;
+  const closeGate = new Promise<void>((resolve) => { releaseClose = resolve; });
+  const h = harness({ driver: "acp", agentId: "gemini", agentSessionId: null, agentQuestions: "structured" }, Promise.resolve(), closeGate);
+  const spec = { ...launchSpec(h.root), driver: "acp" as const, agentId: "gemini", command: "gemini" };
+  try {
+    assert.equal(await h.manager.start({ ...spec, agentQuestions: "structured" }), true);
+    assert.match(h.launches[0]!.options.artifactGuidance ?? "", /Agent Questions: Structured Questions\./);
+    h.manager.stop("resume-session");
+    await tick();
+    assert.equal(h.closes(), 1, "the old provider is closing and its close is held");
+    // The control plane stamps the preference it knew when it sent Restart, which waits for that close.
+    const restart = h.manager.start({ ...spec, agentQuestions: "structured" });
+    await tick();
+    await tick();
+    assert.equal(h.launches.length, 1, "Restart is still waiting");
+    h.manager.setAgentQuestions("resume-session", "text");
+    releaseClose();
+    assert.equal(await restart, true);
+    for (let i = 0; i < 100 && h.launches.length < 2; i++) await shortDelay();
+    assert.match(h.launches[1]!.options.artifactGuidance ?? "", /Agent Questions: Text Questions\./, "the newer save wins");
+    assert.equal(h.store.readMeta("resume-session")!.agentQuestions, "text", "the replacement row keeps the newer save");
+  } finally { h.manager.shutdownAll(); h.cleanup(); }
+});
+
+test("an Agent Questions save that lands while a start waits for checkpoint cleanup reaches that launch (#5197)", async () => {
+  const h = harness({ agentQuestions: "structured" });
+  let releaseCleanup!: () => void;
+  const cleanup = new Promise<void>((resolve) => { releaseCleanup = resolve; });
+  let cleanupStarted!: () => void;
+  const waiting = new Promise<void>((resolve) => { cleanupStarted = resolve; });
+  const internals = h.manager as unknown as {
+    hasCheckpointRefCleanupForSession(sessionId: string): boolean;
+    awaitCheckpointRefCleanupForSession(sessionId: string): Promise<void>;
+  };
+  let held = true;
+  internals.hasCheckpointRefCleanupForSession = () => held;
+  internals.awaitCheckpointRefCleanupForSession = async () => { cleanupStarted(); await cleanup; held = false; };
+  try {
+    const start = h.manager.start({ ...launchSpec(h.root), agentQuestions: "structured" });
+    await waiting;
+    h.manager.setAgentQuestions("resume-session", "text");
+    releaseCleanup();
+    assert.equal(await start, true);
+    for (let i = 0; i < 100 && !h.launches.length; i++) await shortDelay();
+    assert.match(h.launches[0]!.options.artifactGuidance ?? "", /Agent Questions: Text Questions\./, "the newer save wins");
+    assert.equal(h.store.readMeta("resume-session")!.agentQuestions, "text");
+  } finally { h.manager.shutdownAll(); h.cleanup(); }
+});
+
+test("a Restart into a fresh conversation clears the marker, so its later resumes carry no retraction (#5197)", async () => {
+  const h = harness({ agentQuestions: "none", questionGuidanceDelivered: true });
+  try {
+    // A driver change cannot keep the old conversation, so the replacement holds no earlier block.
+    assert.equal(await h.manager.start({ ...launchSpec(h.root), driver: "claude-code", command: "claude", agentQuestions: "none" },
+      "first task"), true);
+    for (let i = 0; i < 100 && !h.prompts.length; i++) await shortDelay();
+    assert.equal(h.launches[0]!.options.resumeId, undefined, "a fresh conversation");
+    assert.doesNotMatch(h.launches[0]!.options.artifactGuidance ?? "", /Question Guidance/);
+    assert.equal(h.store.readMeta("resume-session")!.questionGuidanceDelivered, false);
+    h.manager.stop("resume-session");
+    await tick();
+    h.manager.prompt("resume-session", "later task");
+    for (let i = 0; i < 100 && h.launches.length < 2; i++) await shortDelay();
+    assert.ok(h.launches[1]!.options.resumeId, "the later launch resumes the replacement conversation");
+    assert.doesNotMatch(h.launches[1]!.options.artifactGuidance ?? "", /Question Guidance/, "nothing to retract");
+  } finally { h.manager.shutdownAll(); h.cleanup(); }
+});
+
+test("an explicit Restart of the same conversation retracts guidance that no longer applies (#5197)", async () => {
+  const h = harness({ agentQuestions: "text" });
+  try {
+    h.manager.prompt("resume-session", "task");
+    for (let i = 0; i < 100 && !h.prompts.length; i++) await shortDelay();
+    assert.match(h.launches[0]!.options.artifactGuidance ?? "", /Agent Questions: Text Questions\./);
+    assert.equal(h.store.readMeta("resume-session")!.questionGuidanceDelivered, true);
+    h.manager.setAgentQuestions("resume-session", "none");
+    assert.equal(await h.manager.start({ ...launchSpec(h.root), agentQuestions: "none" }), true);
+    for (let i = 0; i < 100 && h.launches.length < 2; i++) await shortDelay();
+    assert.equal(h.launches[1]!.options.resumeId, h.launches[0]!.options.resumeId ?? "thread-persisted",
+      "Restart keeps the conversation that holds the Text Questions block");
+    assert.ok(h.launches[1]!.options.resumeId, "the replacement resumes a conversation");
+    assert.ok((h.launches[1]!.options.artifactGuidance ?? "").includes(QUESTION_GUIDANCE_RETRACTION));
+    assert.equal(h.store.readMeta("resume-session")!.questionGuidanceDelivered, true, "the replacement row keeps the marker");
+  } finally { h.manager.shutdownAll(); h.cleanup(); }
+});
+
+test("Antigravity names the Owner Question only when the runner provisions Wollipog's MCP server (#5197)", async () => {
+  for (const provisioned of [true, false]) {
+    const h = harness({ driver: "acp", agentId: "antigravity", agentSessionId: null, agentQuestions: "structured" }, undefined, undefined, undefined, () => ({
+      acpCompatibility: { profile: "antigravity" as const, resumable: true },
+      ...(provisioned ? { antigravityMcp: { type: "stdio" as const, name: "wollipog", command: "runner", args: ["--agent-control-mcp"] } } : {}),
+    }));
+    try {
+      await h.manager.start({ ...launchSpec(h.root), driver: "acp", agentId: "antigravity", command: "agy", agentQuestions: "structured" });
+      assert.equal(h.launches.length, 1, `provisioned=${provisioned}`);
+      const guidance = h.launches[0]!.options.artifactGuidance ?? "";
+      assert.match(guidance, /ask with your structured question tool, ask_question,/, `provisioned=${provisioned}`);
+      if (provisioned) {
+        assert.ok(guidance.includes("If ask_question is unavailable in this session, ask with Wollipog's request_owner_decision tool " +
+          "with kind \"question\""), "the provisioned server's Owner Question comes before chat");
+      } else {
+        assert.ok(guidance.includes("If ask_question is unavailable in this session, ask in chat and end your turn."));
+        assert.doesNotMatch(guidance, /request_owner_decision/);
+      }
+    } finally { h.manager.shutdownAll(); h.cleanup(); }
+  }
+});
+
+test("a session no supporting control plane has sent a preference gets no question block (#5197)", async () => {
+  const h = harness();
+  try {
+    h.manager.prompt("resume-session", "task");
+    for (let i = 0; i < 100 && !h.prompts.length; i++) await shortDelay();
+    assert.equal(h.store.readMeta("resume-session")!.agentQuestions, undefined);
+    assert.doesNotMatch(h.launches[0]!.options.artifactGuidance ?? "", /Question Guidance/);
+  } finally { h.manager.shutdownAll(); h.cleanup(); }
+});
+
+test("replaying unchanged Artifact Uploads and Agent Questions performs zero metadata writes while real changes persist (#5219)", async () => {
+  const h = harness({ artifactUploads: undefined, agentQuestions: "structured" });
+  const metaFile = join(h.root, "resume-session", "meta.json");
+  try {
+    const before = statSync(metaFile, { bigint: true });
+    const beforeUpdatedAt = h.store.readMeta("resume-session")!.updatedAt;
+    // Unchanged effective values (including legacy undefined artifactUploads receiving "manual")
+    // must not rewrite meta.json or bump updatedAt.
+    h.manager.setArtifactUploads("resume-session", "manual");
+    h.manager.setAgentQuestions("resume-session", "structured");
+    h.manager.applySyncedPreferences("resume-session", {
+      artifactUploads: "manual",
+      agentQuestions: "structured",
+    });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    const afterUnchanged = statSync(metaFile, { bigint: true });
+    assert.equal(afterUnchanged.ino, before.ino, "unchanged replay must not replace meta.json");
+    assert.equal(afterUnchanged.mtimeNs, before.mtimeNs, "unchanged replay must not touch mtime");
+    assert.equal(h.store.readMeta("resume-session")!.updatedAt, beforeUpdatedAt, "unchanged replay must not bump updatedAt");
+
+    // Actual changes still persist durably and apply on launch/resume.
+    h.manager.applySyncedPreferences("resume-session", {
+      artifactUploads: "wollipog_automatic",
+      agentQuestions: "text",
+    });
+    const deadline = Date.now() + 5_000;
+    let persisted = JSON.parse(readFileSync(metaFile, "utf8")) as { artifactUploads?: string; agentQuestions?: string };
+    while ((persisted.artifactUploads !== "wollipog_automatic" || persisted.agentQuestions !== "text") && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      persisted = JSON.parse(readFileSync(metaFile, "utf8")) as { artifactUploads?: string; agentQuestions?: string };
+    }
+    assert.equal(persisted.artifactUploads, "wollipog_automatic");
+    assert.equal(persisted.agentQuestions, "text");
+
+    h.manager.prompt("resume-session", "use updated preferences");
+    for (let i = 0; i < 100 && !h.prompts.length; i++) await shortDelay();
+    const guidance = h.launches[0]!.options.artifactGuidance ?? "";
+    assert.match(guidance, /Artifact Uploads: Use Wollipog Automatically\./);
+    assert.match(guidance, /Agent Questions: Text Questions\./);
   } finally { h.manager.shutdownAll(); h.cleanup(); }
 });
 
@@ -7863,7 +8443,7 @@ test("capacity backoff re-proves worktree validity before another provider turn"
     const entry = (h.manager as any).active.get("resume-session");
     entry.worktree = { path: h.root, branch: "selected-branch" };
     h.store.patchMeta("resume-session", { worktreePath: h.root });
-    (h.manager as any).persistedWorktreeFailure = async () => { checks++; return "selected worktree was removed"; };
+    (h.manager as any).persistedWorktreeFailure = async () => { checks++; return { detail: "selected worktree was removed" }; };
     (h.manager as any).captureDiff = async () => null;
     h.callbacks().onEvent({ kind: "error", message: "overloaded_error" });
     return "refusal";

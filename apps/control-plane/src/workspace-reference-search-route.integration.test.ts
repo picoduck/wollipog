@@ -1,12 +1,11 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { startControlPlaneProcess, type StartedControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
 import { PROTOCOL_VERSION, RUNNER_CAPABILITY_MIN_PROTOCOL, type RunnerMetadata } from "@wollipog/protocol";
 import { hashToken } from "./auth.js";
 import { ControlPlaneDb } from "./db.js";
@@ -65,12 +64,6 @@ async function connectRunner(url: string, runnerId: string, token: string, proto
 test("workspace search route validates, forwards and echoes its options and keeps its failure statuses (#4254)", { timeout: 90_000 }, async (t) => {
   const root = mkdtempSync(join(tmpdir(), "workspace-search-route-"));
   const database = join(root, "control-plane.db");
-  const listener = createServer();
-  await new Promise<void>((done) => listener.listen(0, "127.0.0.1", done));
-  const address = listener.address();
-  assert.ok(address && typeof address === "object");
-  const port = address.port;
-  await new Promise<void>((done) => listener.close(() => done()));
 
   const seed = ControlPlaneDb.open(database);
   try {
@@ -94,35 +87,21 @@ test("workspace search route validates, forwards and echoes its options and keep
     }
   } finally { seed.close(); }
 
-  let logs = "";
-  const child = spawn(process.execPath, ["--import", "tsx", "apps/control-plane/src/index.ts"], {
-    cwd: resolve(fileURLToPath(new URL("../../..", import.meta.url))),
-    env: { ...process.env, CONTROL_PLANE_HOST: "127.0.0.1", CONTROL_PLANE_PORT: String(port),
-      CONTROL_PLANE_DB: database, CONTROL_PLANE_TOKEN: "workspace-search-fixture-token" },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  const capture = (chunk: unknown) => { logs = (logs + String(chunk)).slice(-8192); };
-  child.stdout.on("data", capture); child.stderr.on("data", capture);
   const sockets: WebSocket[] = [];
+  let cp: StartedControlPlaneProcess | undefined;
   t.after(async () => {
     for (const socket of sockets) socket.close();
-    if (child.exitCode === null && child.signalCode === null) {
-      const exited = new Promise<void>((done) => child.once("exit", () => done()));
-      child.kill("SIGTERM");
-      if (!await Promise.race([exited.then(() => true), delay(3000).then(() => false)])) {
-        child.kill("SIGKILL"); await exited;
-      }
-    }
+    await cp?.stop();
     rmSync(root, { recursive: true, force: true });
   });
+  cp = await startControlPlaneProcess({
+    cwd: resolve(fileURLToPath(new URL("../../..", import.meta.url))),
+    env: { ...process.env, CONTROL_PLANE_DB: database, CONTROL_PLANE_TOKEN: "workspace-search-fixture-token" },
+    timeoutMs: 20_000,
+    logLimit: 8_192,
+  });
 
-  const url = `http://127.0.0.1:${port}`;
-  let healthy = false;
-  for (let i = 0; i < 400 && !healthy; i++) {
-    try { healthy = (await fetch(url + "/healthz", { signal: AbortSignal.timeout(1000) })).ok; } catch {}
-    if (!healthy) await delay(50);
-  }
-  assert.ok(healthy, logs);
+  const url = cp.origin;
 
   const search = async (query: string, sessionId = "s") => {
     const response = await fetch(`${url}/api/sessions/${sessionId}/workspace-references/search${query}`, {
@@ -134,7 +113,7 @@ test("workspace search route validates, forwards and echoes its options and keep
   // Offline before any runner connects: 409, with nothing to ask.
   assert.deepEqual(await search("?q=app&match=fuzzy"), { status: 409, body: { error: "runner is offline" } });
 
-  const live = await connectRunner(url, "r", RUNNER_TOKEN, PROTOCOL_VERSION, () => logs);
+  const live = await connectRunner(url, "r", RUNNER_TOKEN, PROTOCOL_VERSION, cp.logs);
   sockets.push(live.socket);
 
   // Validation: each refusal names its rule and never reaches the runner.
@@ -205,7 +184,7 @@ test("workspace search route validates, forwards and echoes its options and keep
   live.answer(() => ({ ok: false }));
   assert.deepEqual(await search("?q=app"), { status: 502, body: { error: "could not search workspace paths" } });
 
-  const old = await connectRunner(url, "old", OLD_RUNNER_TOKEN, RUNNER_CAPABILITY_MIN_PROTOCOL.workspaceReferences - 1, () => logs);
+  const old = await connectRunner(url, "old", OLD_RUNNER_TOKEN, RUNNER_CAPABILITY_MIN_PROTOCOL.workspaceReferences - 1, cp.logs);
   sockets.push(old.socket);
   const unsupported = await search("?q=app&fuzzyWithDirectories=true", "old-s");
   assert.equal(unsupported.status, 409);

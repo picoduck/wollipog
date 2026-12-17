@@ -477,31 +477,6 @@ export function ArtifactPreviewBody({ model, onOpenImage }: {
 }
 
 /**
- * Run detail's preview (#2855; §7.1, §7.5): a large dialog, a sheet on a phone, titled with the
- * artifact over its meta line, with Enlarge in the header and Download and Done in the footer.
- */
-export function ArtifactPreviewDialog({ artifact, onClose }: { artifact: ArtifactView; onClose: () => void }) {
-  const model = useArtifactPreview(artifact);
-  return (
-    <Modal
-      title={artifact.name}
-      description={<span className="art-meta"><ArtifactMetaFacts model={model} /></span>}
-      onClose={onClose}
-      size="lg"
-      headerActions={<EnlargeButton model={model} />}
-      footer={(
-        <>
-          <ArtifactDownloadMenu model={model} inline />
-          <button type="button" className="btn" onClick={onClose}>Done</button>
-        </>
-      )}
-    >
-      <ArtifactPreviewBody model={model} />
-    </Modal>
-  );
-}
-
-/**
  * One artifact as a two-line row (§5.2): its kind on a 32px tile, the title over the kind, who saved
  * it where the host shows that, and when, and the size trailing on one line however narrow it gets.
  * No ids or hashes. `pageKey` names the side panel page the row opens (§4.9), where focus returns.

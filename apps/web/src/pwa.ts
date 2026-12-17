@@ -38,5 +38,5 @@ export function registerServiceWorker(): void {
     navigator.serviceWorker.register("/sw.js").catch(() => {
       /* registration is an enhancement — the dashboard works identically without it */
     });
-  });
+  }, { once: true });
 }

@@ -15,6 +15,10 @@
       "types": "./src/bounded-child-process.ts",
       "default": "./src/bounded-child-process.ts"
     },
+    "./control-plane-process": {
+      "types": "./src/control-plane-process.ts",
+      "default": "./src/control-plane-process.ts"
+    },
     "./slash-command-names": {
       "types": "./src/slash-command-names.ts",
       "default": "./src/slash-command-names.ts"
@@ -29,7 +33,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json"
   },
   "devDependencies": {
-    "@types/node": "^26.6.11",
+    "@types/node": "^26.6.12",
     "typescript": "^5.7.3"
   }
 }

@@ -238,6 +238,7 @@ test("routes the server bounds past the default get that bound plus a margin, or
   for (const [method, path] of [
     ["POST", "/api/sessions/s_1/fork"],
     ["POST", "/api/sessions/s_1/worktrees"],
+    ["POST", "/api/sessions/s_1/worktrees/recover-branch"],
     ["POST", "/api/sessions/s_1/worktrees/retry-setup"],
     ["POST", "/api/boxes/b_1/update-runner"],
     ["POST", "/api/runners/r_1/skills/sync"],

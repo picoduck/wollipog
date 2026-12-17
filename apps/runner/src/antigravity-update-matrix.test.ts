@@ -128,6 +128,8 @@ for (const managed of MANAGED) {
           versionTimeoutMs: managed === "version_timeout" ? 1_000 : 10_000,
           sessionTimeoutMs: candidate === "timeout" ? 1_000 : 10_000,
           handshakeTimeoutMs: 10_000,
+          // The matrix judges single checks; a later automatic re-check would outlive the case.
+          transientRetryDelaysMs: [],
         });
         supervisors.push(setup);
         await setup.check("never");

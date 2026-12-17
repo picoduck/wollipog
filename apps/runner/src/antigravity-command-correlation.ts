@@ -1,8 +1,17 @@
 import { isDeepStrictEqual } from "node:util";
-import { antigravityToolRecord } from "./antigravity-tool-operation.js";
+import { antigravityToolRecord, isAntigravityCommandFrame } from "./antigravity-tool-operation.js";
 
 const MAX_CALLS = 128;
 const MAX_UPDATE_LENGTH = 8192;
+
+export interface AntigravityPermissionCall {
+  tool: unknown;
+  cwdFromUpdate?: true;
+  diagnostic?: string;
+  refusal?: string;
+  /** An earlier command that can inform a veto, without supplying approval evidence. */
+  priorCommand?: Record<string, unknown>;
+}
 
 function callId(tool: Record<string, unknown>): string | undefined {
   const id = tool.toolCallId;
@@ -60,9 +69,7 @@ export class AntigravityCommandCorrelation {
     const id = callId(tool);
     if (!id) return;
     const earlier = this.updates.get(id);
-    const unnamedCommand = tool.name == null && antigravityToolRecord(tool.rawInput) &&
-      Object.hasOwn(tool.rawInput, "CommandLine");
-    if (earlier === null || (!earlier && tool.name !== "run_command" && !unnamedCommand)) return;
+    if (earlier === null || (!earlier && !isAntigravityCommandFrame(tool))) return;
     if (!earlier && this.updates.size >= MAX_CALLS) {
       this.overflow = true;
       return;
@@ -76,11 +83,12 @@ export class AntigravityCommandCorrelation {
     this.updates.set(id, merged && bounded(merged) ? merged : null);
   }
 
-  permission(tool: unknown): { tool: unknown; cwdFromUpdate?: true; diagnostic?: string; refusal?: string } {
-    if (!antigravityToolRecord(tool) || tool.name !== "run_command") return { tool };
+  permission(tool: unknown): AntigravityPermissionCall {
+    if (!antigravityToolRecord(tool)) return { tool };
     const id = callId(tool);
     const earlier = id === undefined ? undefined : this.updates.get(id);
     if (id !== undefined && earlier !== undefined) this.updates.set(id, null);
+    if (tool.name !== "run_command") return earlier ? { tool, priorCommand: earlier } : { tool };
     const priorUnavailable = earlier === undefined && this.overflow;
     const diagnostic = `Cwd in permission frame: ${hasCwd(tool) ? "present" : "absent"}. ` +
       `Cwd in matched tool update: ${earlier === null || priorUnavailable ? "unverifiable" : hasCwd(earlier) ? "present" : "absent"}.`;
@@ -94,10 +102,12 @@ export class AntigravityCommandCorrelation {
     const { name, kind, locations, rawInput } = tool;
     const fields = { name, kind, locations, rawInput };
     const merged = bounded(fields) ? reconcileFrames(earlier, fields, "permission") : null;
-    if (!merged || !bounded(merged)) return { tool, diagnostic, refusal: "permission frame disagrees with the matched tool update or exceeds bounds" };
+    if (!merged || !bounded(merged)) return { tool, diagnostic, priorCommand: earlier,
+      refusal: "permission frame disagrees with the matched tool update or exceeds bounds" };
     // Keep the permission frame's tool identity and kind requirements. Recover only arguments
     // and previously reported locations, which the same attestation checks still validate.
     return { tool: { ...tool, rawInput: merged.rawInput, locations: merged.locations }, diagnostic,
+      ...(merged.rawInput == null ? { priorCommand: earlier } : {}),
       ...(!hasCwd(tool) && hasCwd(merged) ? { cwdFromUpdate: true } : {}) };
   }
 }

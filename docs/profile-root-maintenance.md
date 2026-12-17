@@ -1,7 +1,10 @@
 # Managed Profile Root Diagnostics and Repair
 
-This backend/CLI slice addresses existing SSH account roots for Refs #4437. It does not complete
-the issue's diagnostic transport, UI projection or account-creation race-hardening criteria.
+This guide covers backend/CLI maintenance of existing SSH account roots delivered for #4437.
+The original slice boundary is historical: #4437 is closed, with diagnostic transport, UI
+projection and account-creation hardening delivered by PRs #4457, #4461, #5144 and #5145.
+See the current [diagnostic transport](managed-profile-directory-diagnostic-transport.md) and
+[account directory failure UI](managed-profile-directory-ui.md) guides for the integrated behavior.
 
 `wollipog profile-root inspect --component manager_root --json` inspects the current OS user's
 managed root. `profiles_root` selects its fixed `profiles` child. There is no arbitrary path or
@@ -45,4 +48,6 @@ between checks; a successful report describes the verified result at that observ
 Synthetic regression fixtures cover content/mode preservation, stale and replayed metadata,
 extended ACL refusal, cancellation and unattended refusal, and substitution both before and
 after mutation. Native race barriers exist only in a test compilation, never the packaged
-helper. Platform packaging and hosted cross-model review remain required before delivery.
+helper. The packaging and hosted cross-model review requirements described for the original
+slice were delivery gates, not outstanding work on the now-closed #4437; the linked guides
+describe the merged transport, creation and UI integration.

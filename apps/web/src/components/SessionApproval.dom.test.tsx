@@ -532,6 +532,106 @@ test("a capped card whose body is squeezed below a row scrolls as a whole, thoug
   }
 });
 
+test("re-measuring an expanded question preserves card and dock scrollTop and skips body-only re-clamps (#5082)", async () => {
+  const long = "A long expanded question whose text scrolls above the answer choices.";
+  const proto = domWindow.HTMLElement.prototype as unknown as Record<string, unknown>;
+  const names = ["scrollHeight", "clientHeight", "offsetHeight"] as const;
+  const prior = Object.fromEntries(names.map((name) => [name, Object.getOwnPropertyDescriptor(proto, name)]));
+  let clampCount = 0;
+  let cardNode: HTMLElement | null = null;
+  let dockNode: HTMLElement | null = null;
+  for (const name of names) {
+    Object.defineProperty(proto, name, {
+      configurable: true,
+      get(this: HTMLElement) {
+        if (this.classList?.contains("question-text")) {
+          if (name === "scrollHeight") return 600;
+          if (this.classList.contains("is-clamped")) {
+            clampCount += 1;
+            // Simulate browser scroll clamping during synchronous layout while the title is clamped.
+            if (cardNode) cardNode.scrollTop = 0;
+            if (dockNode) dockNode.scrollTop = 0;
+            return 60;
+          }
+          return 600;
+        }
+        if (this.classList?.contains("request-card-body")) return name === "scrollHeight" ? 200 : 120;
+        if (this.classList?.contains("question-card")) return name === "scrollHeight" ? 800 : 300;
+        return 0;
+      },
+    });
+  }
+  type ObserverCallback = (entries: ResizeObserverEntry[]) => void;
+  const observed: Array<{ target: Element; callback: ObserverCallback }> = [];
+  const priorObserver = (globalThis as { ResizeObserver?: unknown }).ResizeObserver;
+  (globalThis as { ResizeObserver?: unknown }).ResizeObserver = class {
+    constructor(private readonly callback: ObserverCallback) {}
+    observe(target: Element) { observed.push({ target, callback: this.callback }); }
+    unobserve() {}
+    disconnect() {
+      for (let index = observed.length - 1; index >= 0; index -= 1) {
+        if (observed[index]!.callback === this.callback) observed.splice(index, 1);
+      }
+    }
+  };
+  const { container, root } = mount();
+  try {
+    await act(async () => {
+      root.render(
+        <ApiProvider client={api}>
+          <div className="request-dock">
+            <SessionQuestionBanner
+              sessionId="session-1"
+              requestId="question-scroll-preserve"
+              questions={[{ id: "plan", question: long, options: [{ label: "Proceed" }, { label: "Hold" }] }]}
+              runnerOnline
+              readingExpanded
+            />
+          </div>
+        </ApiProvider>,
+      );
+    });
+    const dock = container.querySelector<HTMLElement>(".request-dock")!;
+    const card = container.querySelector<HTMLElement>(".question-card")!;
+    const body = container.querySelector<HTMLElement>(".request-card-body")!;
+    const title = container.querySelector<HTMLElement>(".question-text")!;
+    cardNode = card;
+    dockNode = dock;
+    assert.equal(title.classList.contains("is-clamped"), false, "expanded title stays unclamped");
+
+    // Body-only resize (e.g. expanding a checked option's description) skips temporary re-clamping.
+    card.scrollTop = 420;
+    dock.scrollTop = 80;
+    clampCount = 0;
+    const bodyEntry = { target: body } as unknown as ResizeObserverEntry;
+    await act(async () => {
+      for (const entry of observed.filter((candidate) => candidate.target === body)) entry.callback([bodyEntry]);
+    });
+    assert.equal(clampCount, 0, "body-only resize while expanded must not temporarily clamp the title");
+    assert.equal(card.scrollTop, 420);
+    assert.equal(dock.scrollTop, 80);
+
+    // Card/title resize still measures truncation and restores every scrolled container afterwards.
+    const cardEntry = { target: card } as unknown as ResizeObserverEntry;
+    await act(async () => {
+      for (const entry of observed.filter((candidate) => candidate.target === card)) entry.callback([cardEntry]);
+    });
+    assert.ok(clampCount > 0, "card resize re-measures clamped height");
+    assert.equal(title.classList.contains("is-clamped"), false, "expanded title is unclamped again after measuring");
+    assert.equal(card.scrollTop, 420, "card scrollTop is restored after measurement");
+    assert.equal(dock.scrollTop, 80, "dock scrollTop is restored after measurement");
+  } finally {
+    await act(async () => { root.unmount(); });
+    container.remove();
+    for (const [name, descriptor] of Object.entries(prior)) {
+      if (descriptor) Object.defineProperty(proto, name, descriptor);
+      else delete proto[name];
+    }
+    (globalThis as { ResizeObserver?: unknown }).ResizeObserver = priorObserver;
+    clearQuestionDrafts("session-1", "question-scroll-preserve");
+  }
+});
+
 test("the compact Composer Response card measures a long question too, and offers Show Full Question (#2212, #2683)", async () => {
   const long = "Campaign scope request epic-initial-scope is still pending, and dispatch waits on it.";
   const layout = stubQuestionLayout({ [long]: 8 });

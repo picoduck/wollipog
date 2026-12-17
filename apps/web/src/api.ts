@@ -4,6 +4,8 @@ import { assistantThreadRoutes } from "./assistant-threads.js";
 import type { OrchestratorCampaignBehaviorView, UpdateOrchestratorCampaignBehaviorRequest } from "@wollipog/protocol";
 import type {
   CampaignForgeRefreshResponse,
+  AutomationDecisionPreview,
+  AssistantAutomationCampaignDecisionsPreview,
   CampaignWorkItemDetailResponse,
   CampaignWorkItemsPage,
   AddBoxRequest,
@@ -351,6 +353,14 @@ export function createApiClient(transport: ApiTransport) {
       body: JSON.stringify(input),
     }),
 
+  agentQuestionSettings: () => req<import("@wollipog/protocol").AgentQuestionSettingsView>("/api/agent-question-settings"),
+
+  updateAgentQuestionSettings: (input: import("@wollipog/protocol").AgentQuestionSettingsView) =>
+    req<import("@wollipog/protocol").AgentQuestionSettingsView>("/api/agent-question-settings", {
+      method: "PUT",
+      body: JSON.stringify(input),
+    }),
+
   sessionNamingSettings: () => req<SessionNamingSettingsView>("/api/session-naming"),
 
   /** The authenticated identity probe; `appVersion` is the control plane's release. */
@@ -582,8 +592,14 @@ export function createApiClient(transport: ApiTransport) {
 
   automations: () => req<{ automations: AutomationSchedule[] }>("/api/automations"),
 
+  automationProposalPreview: (occurrenceId: string, signal?: AbortSignal) =>
+    req<AssistantAutomationCampaignDecisionsPreview | { error: string }>(
+      `/api/automations/proposals/${encodeURIComponent(occurrenceId)}/campaign-preview`, { signal },
+    ),
+
   automation: (id: string) =>
-    req<{ automation: AutomationSchedule; executions: AutomationExecution[]; events: AutomationAuditEvent[] }>(
+    req<{ automation: AutomationSchedule; executions: AutomationExecution[]; events: AutomationAuditEvent[];
+      effectiveCampaign?: (AutomationDecisionPreview & { delegation: { decisions: AutomationDecisionPreview["decisionOwners"] } }) | { error: string } }>(
       `/api/automations/${encodeURIComponent(id)}`,
     ),
 
@@ -1033,6 +1049,12 @@ export function createApiClient(transport: ApiTransport) {
       `/api/sessions/${encodeURIComponent(id)}/worktrees/select`,
       { method: "POST", body: JSON.stringify({ path }) },
     ),
+
+  recoverWorktreeBranch: (id: string, recoveryId: string, method: "switch_back" | "own_worktree") =>
+    req<{ session: SessionView }>(`/api/sessions/${encodeURIComponent(id)}/worktrees/recover-branch`, {
+      method: "POST",
+      body: JSON.stringify({ recoveryId, method }),
+    }),
 
   retryWorktreeSetup: (id: string, path: string) =>
     req<{ session: SessionView }>(`/api/sessions/${encodeURIComponent(id)}/worktrees/retry-setup`, {

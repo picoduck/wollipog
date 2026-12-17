@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import Fastify from "fastify";
 import {
-  CAMPAIGN_EVIDENCE_RETENTION_DISCLOSURE, CONTROLLED_REVIEW_PROFILE, FULL_CONTROL_FIRST_MESSAGE_OBJECTIVE, DEFAULT_ORCHESTRATOR_DEFAULTS, HUMAN_ONLY_PARENT_CONTROL_POLICY, PROTOCOL_VERSION, RUNNER_CAPABILITY_MIN_PROTOCOL, WORKFLOW_DECISION_CATEGORIES,
+  ANTIGRAVITY_AGENT_ID, CAMPAIGN_EVIDENCE_RETENTION_DISCLOSURE, CONTROLLED_REVIEW_PROFILE, DEFAULT_REVIEW_SETTINGS, FULL_CONTROL_FIRST_MESSAGE_OBJECTIVE, DEFAULT_ORCHESTRATOR_DEFAULTS, HUMAN_ONLY_PARENT_CONTROL_POLICY, PROTOCOL_VERSION, RUNNER_CAPABILITY_MIN_PROTOCOL, WORKFLOW_DECISION_CATEGORIES,
   campaignScopeHolds, campaignWorkflowOwner, SCOPE_GRANT_DEFAULT_SELECTION_COUNT, SCOPE_PROPOSAL_ANSWER_ID, SCOPE_PROPOSAL_APPROVE_LABEL,
   type OrchestratorCampaignPolicy, type CampaignIssueFacts, type CampaignIssueScopeRequest, type CampaignIssueScopeSnapshot, type FullControlScopeGrant, type CampaignLaunchInspectionResult, type CampaignLaunchPreflight, type CampaignLaunchProposal, type ControlledReviewCapability,
   isOwnerQuestionRequest, pendingRequests, presentOwnerQuestionRequest, scopeProposalMaterial, scopeProposalOfRequest,
@@ -25,7 +25,7 @@ import { hostingEvidenceAuthorityDisclosures } from "./hosting-evidence-disclosu
 import { composeHostingVideoEvidence } from "./hosting-video-evidence.js";
 import { syntheticInspectedVideoRuns, syntheticMediaReviewerAttestation, syntheticVideoReviewerTarget } from "./video-live-validation-test-fixture.js";
 import type { AgentPrincipal, AuthPrincipal, HumanPrincipal } from "./identity.js";
-import { registerFullControlLaunchRoutes } from "./full-control-launch-route.js";
+import { prepareFullControlLaunch, registerFullControlLaunchRoutes } from "./full-control-launch-route.js";
 import { campaignBoundaryRepositoryAt } from "./campaign-repository-boundary.js";
 import { CampaignForgeObserver } from "./campaign-forge-observations.js";
 import { registerCampaignStatusRoutes } from "./campaign-status-routes.js";
@@ -191,7 +191,8 @@ async function preflight(server: Awaited<ReturnType<typeof app>>["server"], body
 const sessionCount = (f: ReturnType<typeof fixture>) => f.db.raw().prepare("SELECT count(*) AS n FROM sessions").get()!.n;
 
 async function assistantCampaignFixture(protocolVersion = PROTOCOL_VERSION, extraAgents?: RunnerMetadata["agents"]) {
-  const f = fixture({ protocolVersion, extraAgents });
+  const f = fixture({ protocolVersion, extraAgents, runtime: { ...runtime, antigravityCampaignBroker: "ready",
+    reviewSession: { configuration: true, reviewers: [{ harness: "claude-code", agentId: "claude" }] } } });
   const workspace = f.db.createWorkspace("r", { name: "Assistant Test Project", path: "/fixture/assistant-project" }, f.scope);
   const location = f.db.findProjectLocation("r", workspace.id)!;
   const operations = createAssistantOperations(f.db);
@@ -205,7 +206,8 @@ async function assistantCampaignFixture(protocolVersion = PROTOCOL_VERSION, extr
   } }, operations);
   const { server } = await app(f);
   registerAssistantThreadRoutes(server, { threads, confirmations, reviseCampaign,
-    requestHuman: (req) => req.headers.authorization === "Bearer human" ? f.human : null });
+    requestHuman: (req) => req.headers.authorization === "Bearer human" ? f.human
+      : req.headers.authorization === "Bearer other-human" ? { ...f.human, userId: "other", actorId: "other" } : null });
   const thread = threads.create(f.human, {});
   const token = `wollipoga_${Buffer.from(randomUUID().replaceAll("-", "").repeat(2), "hex").toString("base64url")}`;
   assert.equal(threads.registerCredential("r", thread.sessionId, hashToken(token)).accepted, true);
@@ -218,7 +220,7 @@ async function assistantCampaignFixture(protocolVersion = PROTOCOL_VERSION, extr
   const answer = (id: string, resource: string, payload?: object, authorization = "Bearer human") =>
     server.inject({ method: resource === "campaign-budget" ? "PUT" : "POST", headers: { authorization },
       url: `/api/assistant-threads/${thread.id}/confirmations/${id}/${resource}`, ...(payload ? { payload } : {}) });
-  return { ...f, operations, receipts, threads, confirmations, thread, notices, server, args, call, pending, answer,
+  return { ...f, operations, receipts, threads, confirmations, thread, notices, server, location, args, call, pending, answer,
     close: async () => { await server.close(); f.db.close(); } };
 }
 
@@ -229,7 +231,8 @@ test("an Assistant campaign uses the reviewed New Session settings and its own f
       const budget = { costUsd: 40, toolCalls: 400 };
       saveBudget(h, budget);
       h.threads.setLimits(h.human, h.thread.id, { costUsd: 2, launchedSessions: 1 });
-      const args = { ...h.args, mode, ...(mode === "custom" ? { issueNumbers: undefined } : {}) };
+      const args = { ...h.args, mode, ...(mode === "custom" ? { issueNumbers: undefined }
+        : { prompt: "  Summarize the current work\r\n\r\n\t- Include issue #7.\n  " }) };
       const count = sessionCount(h);
       assert.equal((await h.call(args) as { ownerConfirmationRequired: boolean }).ownerConfirmationRequired, true);
       const [card] = h.pending();
@@ -281,8 +284,9 @@ test("an Assistant campaign uses the reviewed New Session settings and its own f
       assert.equal(sessionCount(h), Number(count) + 1, "repeating approval does not create another campaign");
       const control = root.orchestratorPolicy?.control;
       if (mode === "full_control") {
+        const objective = "Summarize the current work - Include issue #7.";
         const ordinary = await preflight(h.server, { runnerId: "r", workspaceId: root.workspaceId!, projectId: root.projectId,
-          projectLocationId: args.locationId, task: args.prompt, issueNumbers: [7],
+          projectLocationId: args.locationId, task: objective, issueNumbers: [7],
           overrides: { session: { agentId: args.agentId, config: { model: args.model, effort: args.effort },
             orchestrator: { behavior: { childHarness: { agentId: "claude", context: { kind: "native" }, driver: "claude-code" },
               childModel: args.childModel, childEffort: args.childEffort } } } } });
@@ -291,6 +295,7 @@ test("an Assistant campaign uses the reviewed New Session settings and its own f
         assert.equal(control?.mode, "full_control");
         if (control?.mode !== "full_control") throw new Error("expected Full Control");
         assert.equal(control.boundary.authorizedByUserId, h.human.userId);
+        assert.equal(control.boundary.objective, objective);
         assert.equal(control.boundary.objective, proposal.objective);
         assert.deepEqual(control.boundary.budgetAuthority, proposal.budgetAuthority);
         assert.deepEqual(control.boundary.operations, proposal.operations);
@@ -315,6 +320,41 @@ test("Assistant campaign discovery advertises optional nullable child effort", a
     assert.equal(operation!.name, "campaign_start");
     assert.deepEqual(operation!.inputSchema.properties.childEffort.type, ["string", "null"]);
     assert.ok(!operation!.inputSchema.required.includes("childEffort"));
+  } finally { await h.close(); }
+});
+
+test("Assistant Full Control names repository and issue refusals and records the exact safe recovery text", async () => {
+  const h = await assistantCampaignFixture();
+  try {
+    const inspect = h.state.inspect;
+    const count = sessionCount(h);
+    const activity = new AssistantConnectionManagement(h.db);
+    const cases: Array<{ commandId: string; inspect: typeof inspect; reason: RegExp }> = [
+      { commandId: "invalid-repository", inspect: message => ({ ...inspect(message)!, repository: "unsafe private repository value" }),
+        reason: /repository or its Locations.*The owner needs to review/ },
+      { commandId: "unknown-issue", inspect: message => ({ ...inspect(message)!, ok: false, failure: "issue_read_failed" }),
+        reason: /Repository and issue scope.*selected issues.*The Assistant can revise the request/ },
+    ];
+    for (const item of cases) {
+      h.state.inspect = item.inspect;
+      let refusal: string | undefined;
+      await assert.rejects(h.call({ ...h.args, commandId: item.commandId }), (error: Error) => {
+        refusal = error.message;
+        assert.match(refusal, item.reason);
+        return true;
+      });
+      const { receipt } = await h.call({ commandId: item.commandId }, "command_get") as {
+        receipt: { status: string; refusalReason: string };
+      };
+      assert.equal(receipt.status, "failed");
+      assert.equal(receipt.refusalReason, refusal);
+      const row = activity.activity(h.human, h.thread.connectionId!).activity.find(item => item.refusalReason === refusal)!;
+      assert.equal(row.outcome, "refused");
+      assert.equal(row.refusalReason, refusal);
+      assert.doesNotMatch(JSON.stringify({ receipt, row }), /unsafe private repository value|Summarize the current work/);
+    }
+    assert.deepEqual(h.pending(), []);
+    assert.equal(sessionCount(h), count);
   } finally { await h.close(); }
 });
 
@@ -393,8 +433,7 @@ for (const mode of ["custom", "full_control"] as const) {
     }]);
     try {
       const defaults = { ...DEFAULT_ORCHESTRATOR_DEFAULTS,
-        behavior: { ...DEFAULT_ORCHESTRATOR_DEFAULTS.behavior, childEffort: "high" },
-        campaignBudget: { costUsd: 40, toolCalls: 400 } };
+        behavior: { ...DEFAULT_ORCHESTRATOR_DEFAULTS.behavior, childEffort: "high" } };
       h.db.setOrchestratorDefaults(h.human.userId, defaults, Date.now());
       const { childEffort: _fixtureEffort, ...base } = h.args;
       const args = { ...base, mode, ...(mode === "custom" ? { issueNumbers: undefined } : {}) };
@@ -422,7 +461,7 @@ for (const mode of ["custom", "full_control"] as const) {
         assert.equal(facts.get("Child Effort"), expectedEffort ?? "Automatic");
         assert.equal(facts.get("Orchestrator Model"), request.model);
         assert.equal(facts.get("Orchestrator Effort"), request.effort);
-        assert.deepEqual(card!.campaign?.budget, defaults.campaignBudget);
+        assert.equal(card!.campaign?.budget, null);
         assert.equal(sessionCount(h), before);
         assert.equal(h.starts.length, starts);
 
@@ -504,7 +543,7 @@ test("campaign confirmation rejects agent approval, forged settings, stale plans
     assert.equal(card!.campaign?.mode, "full_control");
     assert.equal((await h.answer(card!.id, "approve")).statusCode, 409, "old web route refuses");
     assert.equal((await h.answer(card!.id, "approve-campaign", { digest: "f".repeat(64) })).statusCode, 409);
-    assert.equal((await h.answer(card!.id, "approve-campaign", { digest: card!.campaign!.digest })).statusCode, 409, "Full Control requires an owner-set budget");
+    assert.equal((await h.answer(card!.id, "approve-campaign", { digest: card!.campaign!.digest }, "Bearer other-human")).statusCode, 404);
     assert.equal((await h.answer(card!.id, "campaign-budget", { digest: card!.campaign!.digest, budget: { costUsd: 10, toolCalls: 100 } }, "Bearer agent")).statusCode, 403);
     const revised = await h.answer(card!.id, "campaign-budget", { digest: card!.campaign!.digest, budget: { costUsd: 10, toolCalls: 100 } });
     assert.equal(revised.statusCode, 200, revised.body);
@@ -531,55 +570,156 @@ test("campaign confirmation rejects agent approval, forged settings, stale plans
   } finally { await h.close(); }
 });
 
-test("a Custom Assistant campaign without a budget still requires exact owner approval", async () => {
-  const h = await assistantCampaignFixture();
+for (const mode of ["full_control", "custom"] as const) {
+  test(`a ${mode} Assistant campaign without a budget still requires exact owner approval`, async () => {
+    const h = await assistantCampaignFixture();
+    try {
+      const prompt = "  Summarize the current work\r\n\r\n\t- Include issue #7.\n  ";
+      const args = { ...h.args, mode, ...(mode === "custom" ? { issueNumbers: undefined } : { prompt }) };
+      const before = sessionCount(h);
+      const starts = h.starts.length;
+      const preview = async (commandId: string) => {
+        await h.call({ ...args, commandId });
+        const [card] = h.pending();
+        assert.equal(card!.campaign?.budget, null);
+        assert.equal(card!.campaign?.mode, mode);
+        assert.equal(card!.impact.find(fact => fact.label === "Campaign Budget")?.value, "No campaign budget applies.");
+        return { id: card!.id, digest: card!.campaign!.digest };
+      };
+
+      const denied = await preview("denied");
+      assert.equal((await h.answer(denied.id, "deny")).json().confirmation.status, "denied");
+      assert.equal((await h.answer(denied.id, "approve-campaign", { digest: denied.digest })).json().confirmation.status, "denied");
+
+      const expired = await preview("expired");
+      h.db.raw().prepare("UPDATE assistant_owner_confirmations SET expires_at=0 WHERE id=?").run(expired.id);
+      assert.equal((await h.answer(expired.id, "approve-campaign", { digest: expired.digest })).json().confirmation.status, "expired");
+
+      const approved = await preview(args.commandId);
+      assert.equal((await h.answer(approved.id, "approve-campaign", { digest: approved.digest }, "Bearer agent")).statusCode, 403);
+      assert.equal((await h.answer(approved.id, "approve-campaign", { digest: "f".repeat(64) })).statusCode, 409);
+      assert.equal(sessionCount(h), before);
+      assert.equal(h.starts.length, starts);
+
+      const approvals = await Promise.all(Array.from({ length: 2 }, () =>
+        h.answer(approved.id, "approve-campaign", { digest: approved.digest })));
+      const outcomes = approvals.map(response => {
+        assert.equal(response.statusCode, 200, response.body);
+        const { outcome } = response.json().confirmation;
+        assert.equal(outcome.receiptStatus, "succeeded", response.body);
+        return outcome;
+      });
+      const id = outcomes[0].sessionId;
+      assert.equal(outcomes[1].sessionId, id);
+      assert.equal(sessionCount(h), Number(before) + 1);
+      assert.equal(h.starts.length, starts + 1);
+      const root = h.db.getSession(id)!;
+      assert.equal(root.parentSessionId, null);
+      const control = root.orchestratorPolicy?.control;
+      if (mode === "full_control") {
+        assert.equal(control?.mode, "full_control");
+        const start = h.starts.at(-1);
+        assert.equal(start?.type === "start_session" && start.initialPrompt, prompt);
+        const checked = await preflight(h.server, { runnerId: "r", workspaceId: h.location.workspaceId,
+          projectId: h.location.projectId, projectLocationId: h.location.id, issueNumbers: [7] });
+        assert.equal(checked.preflight?.ready, true, checked.response.body);
+        assert.deepEqual(h.db.campaignBudgets.view(id)!.authority, checked.preflight!.advanced.proposal!.budgetAuthority);
+        h.sessions.onSessionEvent(id, { kind: "tool_call", toolCallId: "read", title: "Read", status: "completed" });
+        h.sessions.onSessionEvent(id, { kind: "token_usage", inputTokens: 100, outputTokens: 2, model: args.model });
+        const metered = h.db.campaignBudgets.view(id)!;
+        assert.deepEqual(metered.remaining, { costUsd: null, toolCalls: null });
+        assert.equal(metered.actual.toolCalls, 1);
+        assert.ok((metered.actual.costUsd ?? 0) > 0);
+      } else assert.notEqual(control?.mode, "full_control");
+      assert.equal(root.costBudgetUsd, null);
+      assert.equal(root.maxToolCalls, null);
+      const { costUsd, toolCalls } = h.db.campaignBudgets.view(id)!.authority;
+      assert.deepEqual({ costUsd, toolCalls }, { costUsd: undefined, toolCalls: undefined });
+      assert.equal(h.settings.view(h.human).defaults.campaignBudget, undefined);
+    } finally { await h.close(); }
+  });
+}
+
+const antigravityHarness = { agentId: ANTIGRAVITY_AGENT_ID, driver: "acp", context: { kind: "native" } } as const;
+const antigravityAgent: RunnerMetadata["agents"][number] = {
+  id: ANTIGRAVITY_AGENT_ID, name: "Google Antigravity", command: "agy", args: [], env: {},
+  driver: "acp", context: { kind: "native" }, source: "discovered", available: true,
+  capabilities: { models: [{ id: "gemini-fixture" }], effortLevels: [], slashCommands: [],
+    permissionModes: ["auto", "antigravity-full-permissions"], supportsImages: true, supportsApprovals: true },
+};
+const antigravityCostRefusal = "Google Antigravity cannot run under a cost allowance because its ACP usage cannot be reliably priced.";
+
+test("a budgetless Full Control Assistant campaign can dispatch its Antigravity child", async () => {
+  const h = await assistantCampaignFixture(PROTOCOL_VERSION, [antigravityAgent]);
   try {
-    const args = { ...h.args, mode: "custom", issueNumbers: undefined };
+    h.db.reviewSettings.set(h.human.userId, null, { ...DEFAULT_REVIEW_SETTINGS,
+      reviewers: [{ implementer: antigravityHarness, harness: "claude-code", model: "claude-opus-5-5", effort: "high", allowSameFamily: false }] });
+    await h.call({ ...h.args, childAgentId: ANTIGRAVITY_AGENT_ID, childModel: "gemini-fixture", childEffort: null });
+    const [card] = h.pending();
+    assert.equal(card!.campaign?.budget, null);
+    assert.equal(card!.campaign?.blockingReason, undefined);
+    const response = await h.answer(card!.id, "approve-campaign", { digest: card!.campaign!.digest });
+    assert.equal(response.statusCode, 200, response.body);
+    const outcome = response.json().confirmation.outcome;
+    assert.equal(outcome.receiptStatus, "succeeded", response.body);
+    h.db.updateSessionStatus(outcome.sessionId, "running", Date.now());
+    const child = h.sessions.createSession({ runnerId: "r", workspaceId: h.location.workspaceId, agentId: ANTIGRAVITY_AGENT_ID,
+      useWorktree: true, prompt: "Work on issue #7." }, undefined, h.scope, false, false, false, { parentSessionId: outcome.sessionId });
+    assert.ok(child.ok && child.data, child.error);
+    const start = h.starts.at(-1);
+    assert.ok(start?.type === "start_session" && start.spec.sessionId === child.data.id);
+    assert.ok(start.spec.campaignBudgetDispatch);
+    h.sessions.onSessionEvent(child.data.id, { kind: "tool_call", toolCallId: "read", title: "Read", status: "completed" });
+    const budget = h.db.campaignBudgets.view(outcome.sessionId)!;
+    assert.deepEqual(budget.remaining, { costUsd: null, toolCalls: null });
+    assert.equal(budget.actual.toolCalls, 1);
+  } finally { await h.close(); }
+});
+
+test("a fixed Antigravity child blocks a cost ceiling in both Assistant and New Session", async () => {
+  const h = await assistantCampaignFixture(PROTOCOL_VERSION, [antigravityAgent]);
+  try {
     const before = sessionCount(h);
-    const starts = h.starts.length;
-    const preview = async (commandId: string) => {
-      await h.call({ ...args, commandId });
-      const [card] = h.pending();
-      assert.equal(card!.campaign?.budget, null);
-      assert.equal(card!.campaign?.mode, "custom");
-      assert.equal(card!.impact.find(fact => fact.label === "Campaign Budget")?.value, "No campaign budget applies.");
-      return { id: card!.id, digest: card!.campaign!.digest };
-    };
+    const args = { ...h.args, childAgentId: ANTIGRAVITY_AGENT_ID, childModel: "gemini-fixture", childEffort: null };
+    const budget = { costUsd: 40, toolCalls: 400 };
+    await h.call(args);
+    const [budgetless] = h.pending();
+    const edit = await h.answer(budgetless!.id, "campaign-budget", { digest: budgetless!.campaign!.digest, budget });
+    assert.equal(edit.statusCode, 409, edit.body);
+    assert.equal(edit.json().error, antigravityCostRefusal);
+    assert.deepEqual(h.pending()[0]!.campaign, budgetless!.campaign, "an incompatible override does not replace the preview");
 
-    const denied = await preview("denied");
-    assert.equal((await h.answer(denied.id, "deny")).json().confirmation.status, "denied");
-    assert.equal((await h.answer(denied.id, "approve-campaign", { digest: denied.digest })).json().confirmation.status, "denied");
+    saveBudget(h, budget);
+    const stale = await h.answer(budgetless!.id, "approve-campaign", { digest: budgetless!.campaign!.digest });
+    assert.equal(stale.statusCode, 200, stale.body);
+    assert.equal(stale.json().confirmation.outcome.reason, antigravityCostRefusal);
+    await h.call({ ...args, commandId: "saved-antigravity-budget" });
+    const [blocked] = h.pending();
+    assert.deepEqual(blocked!.campaign?.budget, budget);
+    assert.equal(blocked!.campaign?.blockingReason, antigravityCostRefusal);
+    const refused = await h.answer(blocked!.id, "approve-campaign", { digest: blocked!.campaign!.digest });
+    assert.equal(refused.statusCode, 409, refused.body);
+    assert.equal(refused.json().error, antigravityCostRefusal);
+    assert.equal(h.pending()[0]!.id, blocked!.id);
 
-    const expired = await preview("expired");
-    h.db.raw().prepare("UPDATE assistant_owner_confirmations SET expires_at=0 WHERE id=?").run(expired.id);
-    assert.equal((await h.answer(expired.id, "approve-campaign", { digest: expired.digest })).json().confirmation.status, "expired");
-
-    const approved = await preview(args.commandId);
-    assert.equal((await h.answer(approved.id, "approve-campaign", { digest: approved.digest }, "Bearer agent")).statusCode, 403);
-    assert.equal((await h.answer(approved.id, "approve-campaign", { digest: "f".repeat(64) })).statusCode, 409);
+    const body = { runnerId: "r", workspaceId: h.location.workspaceId, issueNumbers: [7], overrides: {
+      session: { orchestrator: { behavior: { childHarness: antigravityHarness, childModel: "gemini-fixture" } } },
+    } };
+    for (const source of ["saved_defaults", "override"] as const) {
+      if (source === "override") saveBudget(h, null);
+      const launch = source === "override" ? { ...body, overrides: { ...body.overrides, budget } } : body;
+      const { preflight: checked } = await preflight(h.server, launch);
+      assert.equal(checked?.summary.budget.source, source);
+      assert.equal(checked?.ready, false);
+      assert.deepEqual(checked?.summary.blockers, [{ capability: "Child Cost Accounting", reason: antigravityCostRefusal }]);
+      const admitted = await h.server.inject({ method: "POST", url: "/api/full-control-campaigns",
+        headers: { authorization: "Bearer human" }, payload: { ...launch, requestId: source, preflightDigest: checked!.digest } });
+      assert.equal(admitted.statusCode, 409, admitted.body);
+      assert.match(admitted.json().error, /Google Antigravity cannot run under a cost allowance/);
+    }
+    const toolsOnly = await preflight(h.server, { ...body, overrides: { ...body.overrides, budget: { toolCalls: 100 } } });
+    assert.equal(toolsOnly.preflight?.ready, true, toolsOnly.response.body);
     assert.equal(sessionCount(h), before);
-    assert.equal(h.starts.length, starts);
-
-    const approvals = await Promise.all(Array.from({ length: 2 }, () =>
-      h.answer(approved.id, "approve-campaign", { digest: approved.digest })));
-    const outcomes = approvals.map(response => {
-      assert.equal(response.statusCode, 200, response.body);
-      const { outcome } = response.json().confirmation;
-      assert.equal(outcome.receiptStatus, "succeeded", response.body);
-      return outcome;
-    });
-    const id = outcomes[0].sessionId;
-    assert.equal(outcomes[1].sessionId, id);
-    assert.equal(sessionCount(h), Number(before) + 1);
-    assert.equal(h.starts.length, starts + 1);
-    const root = h.db.getSession(id)!;
-    assert.equal(root.parentSessionId, null);
-    assert.notEqual(root.orchestratorPolicy?.control?.mode, "full_control");
-    assert.equal(root.costBudgetUsd, null);
-    assert.equal(root.maxToolCalls, null);
-    const { costUsd, toolCalls } = h.db.campaignBudgets.view(id)!.authority;
-    assert.deepEqual({ costUsd, toolCalls }, { costUsd: undefined, toolCalls: undefined });
-    assert.equal(h.settings.view(h.human).defaults.campaignBudget, undefined);
   } finally { await h.close(); }
 });
 
@@ -780,7 +920,14 @@ test("each genuine impossibility blocks launch with a specific reason and create
     { name: "old runner", options: { protocolVersion: 217 }, id: "authority_contract",
       reason: /^This machine needs a newer runner for campaign limits\. Update and restart the runner\.$/ },
     { name: "no inspection", options: { runtime: { ...runtime, campaignLaunchInspection: undefined } }, id: "repository_scope", reason: /cannot inspect the authorized project location/ },
-    { name: "unknown policy ask", body: { ...launch, overrides: { ...launch.overrides, delegatablePolicyIds: ["missing"] } }, id: "authority_contract", reason: /missing/ },
+    { name: "invalid objective", body: { ...launch, overrides: { ...launch.overrides, objective: "Line one\nLine two" } },
+      id: "authority_contract", reason: /campaign objective must be a single line/ },
+    { name: "multiline task from ordinary launch", body: { ...launch, task: "Line one\nLine two" },
+      id: "authority_contract", reason: /campaign objective must be a single line/ },
+    { name: "duplicate policy asks", body: { ...launch, overrides: { ...launch.overrides, delegatablePolicyIds: ["duplicate", "duplicate"] } },
+      id: "authority_contract", reason: /Policy asks must have distinct, valid policy IDs/ },
+    { name: "unknown policy ask", body: { ...launch, overrides: { ...launch.overrides, delegatablePolicyIds: ["missing"] } },
+      id: "authority_contract", reason: /policy asks are unknown.*: missing\./ },
   ];
   for (const item of cases) {
     const f = fixture(item.options);
@@ -801,6 +948,36 @@ test("each genuine impossibility blocks launch with a specific reason and create
       assert.deepEqual(f.starts, [], item.name);
     } finally { await server.close(); f.db.close(); }
   }
+});
+
+test("Full Control preparation gives each invalid boundary field a safe refusal and identifies who can retry", async () => {
+  const f = fixture();
+  const cases: Array<{ request: FullControlLaunchRequest; reason: string; ownerReason?: string; assistantCanRetry: boolean }> = [
+    { request: { ...launch, overrides: { ...launch.overrides, objective: "Line one\nLine two" } },
+      reason: "The campaign objective must be a single line of 1 to 4,000 characters without control characters.", assistantCanRetry: false },
+    { request: { ...launch, task: "\n\t " },
+      reason: "The campaign objective must be a single line of 1 to 4,000 characters without control characters.", assistantCanRetry: true },
+    // HTTP request validation rejects duplicate operations. Exercise the boundary validator
+    // directly so an invalid server-derived proposal also fails with a field-specific reason.
+    { request: { ...launch, overrides: { ...launch.overrides, operations: ["pr_merge", "pr_merge"] } },
+      reason: "Delegated operations must be distinct operations supported by Full Control.", assistantCanRetry: false },
+    { request: { ...launch, overrides: { ...launch.overrides, delegatablePolicyIds: ["private-id", "private-id"] } },
+      reason: "Policy asks must have distinct, valid policy IDs.", assistantCanRetry: false },
+    { request: { ...launch, overrides: { ...launch.overrides, delegatablePolicyIds: ["private-id"] } },
+      reason: "Named policy asks are unknown, disabled, built in or Human Required.",
+      ownerReason: "Named policy asks are unknown, disabled, built in or Human Required: private-id.", assistantCanRetry: false },
+  ];
+  try {
+    for (const { request, reason, ownerReason = reason, assistantCanRetry } of cases) {
+      const prepared = await prepareFullControlLaunch(f, f.human, request, new AbortController().signal);
+      assert.ok(prepared.preflight, prepared.error);
+      assert.equal(prepared.preflight.ready, false);
+      assert.deepEqual(prepared.boundaryRefusal, { reason, assistantCanRetry });
+      assert.ok(prepared.preflight.summary.blockers.some(blocker => blocker.reason === ownerReason));
+    }
+    assert.equal(sessionCount(f), 0);
+    assert.deepEqual(f.starts, []);
+  } finally { f.db.close(); }
 });
 
 test("Full Control preflight identifies invalid derived limits and their sources", async () => {
@@ -4552,7 +4729,7 @@ test("Full Control launch preflight omits ci_rerun on pre-v414 runners and rejec
     assert.equal(explicit!.ready, false);
     const authorityCap = explicit!.capabilities.find((item) => item.id === "authority_contract");
     assert.equal(authorityCap?.state, "unsupported");
-    assert.match(authorityCap?.reason ?? "", /delegated CI reruns/u);
+    assert.match(authorityCap?.reason ?? "", /Delegated operations include CI reruns/u);
   } finally { await server.close(); f.db.close(); }
 });
 

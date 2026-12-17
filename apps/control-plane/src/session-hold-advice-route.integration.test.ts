@@ -1,16 +1,15 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
-import { createServer } from "node:net";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { startControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
 import {
   DEFAULT_ORCHESTRATOR_DEFAULTS,
   PROTOCOL_VERSION,
+  RUNNER_CAPABILITY_MIN_PROTOCOL,
   WOLLIPOG_AGENT_ACTOR_SESSION_HEADER,
   queueHoldRecoveryAction,
   worktreeRecoveryAction,
@@ -51,12 +50,8 @@ const WORKTREE_RECOVERY: WorktreeRecoveryView = {
 test("hold advice an agent credential reads names exactly the tools its routes admit (#1863)", { timeout: 60_000 }, async () => {
   const root = mkdtempSync(join(tmpdir(), "hold-advice-route-"));
   const database = join(root, "control-plane.db");
-  const listener = createServer();
-  await new Promise<void>((done) => listener.listen(0, "127.0.0.1", done));
-  const address = listener.address();
-  assert.ok(address && typeof address === "object");
-  const port = address.port;
-  await new Promise<void>((done) => listener.close(() => done()));
+  const deviceToken = "hold-advice-device-token";
+  const recoveryVersion = RUNNER_CAPABILITY_MIN_PROTOCOL.worktreeBranchRecovery;
 
   // worker ─┬─ worker-queue  (restart-only queue hold)
   //         └─ worker-wt     (worktree recovery)
@@ -71,6 +66,12 @@ test("hold advice an agent credential reads names exactly the tools its routes a
   const seed = ControlPlaneDb.open(database);
   try {
     const local = seed.localIdentityContext();
+    seed.createDevice({ id: "device_hold", name: "Hold Device", tokenHash: hashToken(deviceToken), now: Date.now() });
+    seed.registerRunner({ runnerId: "legacy", hostname: "old", os: "linux", version: "test", agents: [], workspaces: [] },
+      1, recoveryVersion - 1);
+    seed.createSession({ id: "legacy-wt", runnerId: "legacy", workspaceId: null, agentId: null, title: "Legacy",
+      useWorktree: true, driver: "codex-app-server", config: {},
+      scope: { organizationId: local.organizationId, owner: { kind: "user", userId: local.userId } }, now: 2 });
     seed.registerRunner({ runnerId: "r", hostname: "test", os: "linux", version: "test", agents: [], workspaces: [] }, 1, PROTOCOL_VERSION);
     for (const [id, parentSessionId, orchestrator] of sessions) {
       seed.createSession({ id, parentSessionId, runnerId: "r", workspaceId: null, agentId: null, title: id,
@@ -95,23 +96,15 @@ test("hold advice an agent credential reads names exactly the tools its routes a
     }
   } finally { raw.close(); }
 
-  let logs = "";
-  const child = spawn(process.execPath, ["--import", "tsx", "apps/control-plane/src/index.ts"], {
-    cwd: resolve(fileURLToPath(new URL("../../..", import.meta.url))),
-    env: { ...process.env, CONTROL_PLANE_HOST: "127.0.0.1", CONTROL_PLANE_PORT: String(port),
-      CONTROL_PLANE_DB: database, CONTROL_PLANE_TOKEN: "hold-advice-fixture-token" },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  const capture = (chunk: unknown) => { logs = (logs + String(chunk)).slice(-8192); };
-  child.stdout.on("data", capture); child.stderr.on("data", capture);
+  let cp: Awaited<ReturnType<typeof startControlPlaneProcess>> | null = null;
   try {
-    const deadline = Date.now() + 20_000;
-    let healthy = false;
-    while (Date.now() < deadline) {
-      try { if ((await fetch(`http://127.0.0.1:${port}/healthz`, { signal: AbortSignal.timeout(1000) })).ok) { healthy = true; break; } } catch {}
-      await delay(50);
-    }
-    assert.ok(healthy, logs);
+    cp = await startControlPlaneProcess({
+      cwd: resolve(fileURLToPath(new URL("../../..", import.meta.url))),
+      env: { ...process.env, CONTROL_PLANE_DB: database, CONTROL_PLANE_TOKEN: "hold-advice-fixture-token" },
+      timeoutMs: 20_000,
+      logLimit: 8_192,
+    });
+    const { port } = cp;
     const live = ControlPlaneDb.attach(database);
     try {
       for (const [id] of sessions) {
@@ -189,6 +182,28 @@ test("hold advice an agent credential reads names exactly the tools its routes a
     const orchestratorRefusal = await call("orch", "POST", "/api/sessions/orch-wt/prompt", { text: "are you there?" });
     assert.equal(orchestratorRefusal.status, 409);
     assert.match(String(orchestratorRefusal.json.error), /select_worktree/u, "the controlling Orchestrator is told to use it");
+    const switchBranch = await call("orch", "POST", "/api/sessions/orch-wt/worktrees/recover-branch",
+      { recoveryId: WORKTREE_RECOVERY.recoveryId, method: "switch_back" });
+    assert.ok([401, 403].includes(switchBranch.status), "agent worktree selection does not authorize branch switches");
+
+    // A person can reach recovery, but an unsupported operation must never reach an older runner.
+    const recover = (id: string, recoveryId: string, method: string) =>
+      fetch(`http://127.0.0.1:${port}/api/sessions/${id}/worktrees/recover-branch`, {
+        method: "POST", signal: AbortSignal.timeout(5000),
+        headers: { authorization: `Bearer ${deviceToken}`, "content-type": "application/json" },
+        body: JSON.stringify({ recoveryId, method }),
+      });
+    for (const [id, method] of [["", "switch_back"], ["x".repeat(129), "own_worktree"], ["wr-1", "other"]] as const) {
+      assert.equal((await recover("orch-wt", id, method)).status, 400);
+    }
+    for (const method of ["switch_back", "own_worktree"]) {
+      const legacy = await recover("legacy-wt", "wr-1", method);
+      assert.equal(legacy.status, 409);
+      const refusal = await legacy.json() as Record<string, unknown>;
+      assert.match(String(refusal.error), /worktree branch recovery/u);
+      assert.equal(refusal.requiredRunnerProtocolVersion, recoveryVersion);
+      assert.equal(refusal.runnerProtocolVersion, recoveryVersion - 1);
+    }
 
     // The controlling Orchestrator reading its direct child may take every action: it reads
     // exactly what the server writes for everyone.
@@ -229,8 +244,7 @@ test("hold advice an agent credential reads names exactly the tools its routes a
     assert.match(advice.get("worker-wt>worker-wt")!, /select_worktree/u);
     assert.doesNotMatch(advice.get("worker>worker-wt")!, /select_worktree/u);
   } finally {
-    child.kill();
-    await new Promise((done) => child.once("exit", done));
+    await cp?.stop();
     rmSync(root, { recursive: true, force: true });
   }
 });

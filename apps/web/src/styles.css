@@ -1903,7 +1903,6 @@ kbd {
    in the tone's full colour and a Title Case label from `statusMeta` (§11.2). It replaced twelve
    per-surface recipes, each with its own size, border and uppercase transform, so one condition no
    longer looks different from one screen to the next. The label is never transformed here. */
-.session-status-indicators { display: inline-flex; min-width: 0; align-items: center; gap: var(--space-1); flex-wrap: wrap; }
 /* Tones (§2.2) are not tokens: a tone class sets two local properties from the palette, and every
    tinted component reads those rather than naming a hue. */
 .t-neutral { --tone: var(--text-faint); --tone-text: var(--text-dim-on-tint); }
@@ -2947,6 +2946,8 @@ button.status { cursor: pointer; }
   color: var(--text);
   overflow-wrap: anywhere;
 }
+.automation-decision-owners > :is(dt, dd) { grid-column: 1 / -1; }
+.btn.automation-authority-toggle { border-color: var(--control-outline); }
 .ci-rerun-target {
   grid-template-columns: auto minmax(0, 1fr) auto minmax(0, 1fr);
   gap: var(--space-1);
@@ -7528,6 +7529,9 @@ body.shell-dock-dragging * {
   justify-content: flex-end;
   gap: var(--space-2);
 }
+.request-card-outlined-deny:not(:disabled, [aria-disabled="true"], :hover, :active, :focus) {
+  border-color: var(--control-outline);
+}
 /* A tertiary option sits at the far left, apart from the rest (§3.2): a sign-in's Dismiss Recovery. */
 .request-card-foot > .request-card-tertiary { margin-right: auto; }
 /* The Inbox's Assistant Approvals (#4665): one request card above the Sessions list, a line for each
@@ -7817,6 +7821,29 @@ body.shell-dock-dragging * {
   gap: var(--space-4);
   min-width: 0;
 }
+.automation-edit-summary {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.automation-edit-summary summary {
+  cursor: pointer;
+  padding: var(--space-2);
+  border: 1px solid var(--control-outline);
+  border-radius: var(--radius-sm);
+  font: var(--type-label);
+}
+.automation-edit-summary summary span {
+  display: block;
+  margin-top: var(--space-1);
+  font: var(--type-body);
+}
+.automation-edit-summary summary + .facts { margin: var(--space-3) 0; }
+.automation-edit-summary details { margin: var(--space-2) 0; }
+.automation-edit-summary pre { white-space: pre-wrap; }
+.automation-edit-summary .facts { grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); }
+@media (max-width: 600px) {
+  .automation-edit-summary .facts { grid-template-columns: minmax(0, 1fr); }
+}
 .assistant-campaign-review .facts dd,
 .assistant-campaign-message > p {
   overflow-wrap: anywhere;
@@ -7891,6 +7918,23 @@ body.shell-dock-dragging * {
   gap: var(--space-3);
   margin-top: var(--space-2);
 }
+.worktree-branch-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-2);
+  width: 100%;
+}
+.worktree-branch-actions > .btn {
+  min-width: 0;
+  max-width: none;
+  height: auto;
+  min-height: var(--control-h);
+  padding-block: var(--space-1);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.worktree-branch-actions > .btn:not(.primary) { border-color: var(--control-outline); }
+.worktree-missing-sheet .worktree-branch-actions > .btn:has(bdi) { grid-column: 1 / -1; }
 .worktree-missing-row {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
@@ -8306,6 +8350,48 @@ textarea.composer-answer-input {
 .composer-idle-preview {
   display: none;
 }
+/* The idle capsule (#2174): the card's own 12px corners and side insets, so expanding it changes
+   only its height, and one bar row with 4px above and below counting the edge: 44px on touch,
+   around the 36px +, mic and Send, whose hit areas are 44px too. Applied on phone-width and
+   landscape touch-phone viewports whenever SessionDetail marks `.idle-collapsed` (#5083). */
+.composer-box.idle-collapsed {
+  justify-content: center;
+  height: calc(var(--composer-ctl) + 2 * var(--space-1));
+  gap: 0;
+  padding-block: 0;
+  border-radius: var(--radius-lg);
+}
+.composer-box.idle-collapsed > .composer-input {
+  display: none;
+}
+.composer-box.idle-collapsed .composer-bar {
+  width: 100%;
+}
+.composer-box.idle-collapsed .cbar-left > .permission-mode-menu,
+.composer-box.idle-collapsed .cbar-left > .cbar-permission-badge,
+.composer-box.idle-collapsed .cbar-left > .plan-toggle,
+.composer-box.idle-collapsed .cbar-left > .model-settings-menu {
+  display: none;
+}
+.composer-box.idle-collapsed .composer-idle-preview {
+  display: block;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 30px;
+  padding: var(--space-1) var(--space-0-5);
+  overflow: hidden;
+  border: 0;
+  background: transparent;
+  color: var(--text-dim);
+  font: inherit;
+  line-height: 1.35;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: text;
+}
+/* An empty capsule names the agent in the placeholder's tier (#2154). */
+.composer-box.idle-collapsed .composer-idle-preview.is-empty { color: var(--text-faint); }
 .cbar-left,
 .cbar-right {
   display: flex;
@@ -16611,47 +16697,6 @@ button.review-finding-location {
 
   /* Composer: six lines at most, above the software keyboard. */
   .composer-input { max-height: calc(6 * 22px); }
-  /* The idle capsule (#2174): the card's own 12px corners and side insets, so expanding it changes
-     only its height, and one bar row with 4px above and below counting the edge: 44px on touch,
-     around the 36px +, mic and Send, whose hit areas are 44px too. */
-  .composer-box.idle-collapsed {
-    justify-content: center;
-    height: calc(var(--composer-ctl) + 2 * var(--space-1));
-    gap: 0;
-    padding-block: 0;
-    border-radius: var(--radius-lg);
-  }
-  .composer-box.idle-collapsed > .composer-input {
-    display: none;
-  }
-  .composer-box.idle-collapsed .composer-bar {
-    width: 100%;
-  }
-  .composer-box.idle-collapsed .cbar-left > .permission-mode-menu,
-  .composer-box.idle-collapsed .cbar-left > .cbar-permission-badge,
-  .composer-box.idle-collapsed .cbar-left > .plan-toggle,
-  .composer-box.idle-collapsed .cbar-left > .model-settings-menu {
-    display: none;
-  }
-  .composer-box.idle-collapsed .composer-idle-preview {
-    display: block;
-    flex: 1 1 auto;
-    min-width: 0;
-    min-height: 30px;
-    padding: 4px 2px;
-    overflow: hidden;
-    border: 0;
-    background: transparent;
-    color: var(--text-dim);
-    font: inherit;
-    line-height: 1.35;
-    text-align: left;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    cursor: text;
-  }
-  /* An empty capsule names the agent in the placeholder's tier (#2154). */
-  .composer-box.idle-collapsed .composer-idle-preview.is-empty { color: var(--text-faint); }
 
   /* The palette fills the screen (§15.1), inside the safe areas so its edge controls stay
      tappable, with 48px rows so two-line results fit a finger. */
@@ -17738,6 +17783,23 @@ button.review-finding-location {
 
 
 /* --------------------------- Durable automations -------------------------- */
+.tabs.automation-policy-tabs { gap: var(--space-3); }
+.automation-operations {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-4);
+  font: var(--type-body);
+  color: var(--text);
+}
+.automation-operations p { margin: 0; }
+.automation-operation-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 212px), 1fr));
+  gap: var(--space-1) var(--space-3);
+}
+.feedback-confirmation:has(.automation-authority-message) .modal-foot > .btn:not(.primary),
+.automation-operations .btn { border-color: var(--control-outline); }
+
 .automation-checks { display: flex; flex-wrap: wrap; column-gap: var(--space-5); }
 /* The Automations list (#2969; docs/design-system.md §5.2, §11.3, §12): the Scheduled and Paused
    groups, each a group header over one Surface of two-line rows. A row's one open target is its

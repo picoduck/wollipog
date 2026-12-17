@@ -1,12 +1,11 @@
 import assert from "node:assert/strict";
-import { spawn, type ChildProcess } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { startControlPlaneProcess, type StartedControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
 import {
   PROTOCOL_VERSION,
   WOLLIPOG_AGENT_ACTOR_SESSION_HEADER,
@@ -51,24 +50,6 @@ function hermeticEnv(): NodeJS.ProcessEnv {
   return env;
 }
 
-async function reservePort(): Promise<number> {
-  const server = createServer();
-  await new Promise<void>((done, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", done); });
-  const address = server.address();
-  assert.ok(address && typeof address === "object");
-  await new Promise<void>((done, reject) => server.close((error) => error ? reject(error) : done()));
-  return address.port;
-}
-
-async function stopChild(child: ChildProcess): Promise<void> {
-  if (child.exitCode !== null || child.signalCode !== null) return;
-  const exited = new Promise<void>((done) => child.once("exit", () => done()));
-  child.kill("SIGTERM");
-  if (await Promise.race([exited.then(() => true), delay(5_000).then(() => false)])) return;
-  child.kill("SIGKILL");
-  await exited;
-}
-
 async function waitFor(condition: () => boolean, what: string, timeoutMs = 10_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (!condition()) {
@@ -95,8 +76,6 @@ function runnerMeta(runnerId: string, temp: string, providerAccounts?: ProviderA
 /** A real control plane with one online synthetic organization runner, and the identities and
  * Machines both scenarios need. */
 async function stack(t: TestContext, providerAccounts?: ProviderAccountDefinition[]) {
-  const port = await reservePort();
-  const base = `http://127.0.0.1:${port}`;
   const temp = mkdtempSync(join(tmpdir(), "wollipog-full-control-runner-access-"));
   mkdirSync(join(temp, PEER_WORKSPACE));
   const databasePath = join(temp, "control-plane.db");
@@ -145,28 +124,19 @@ async function stack(t: TestContext, providerAccounts?: ProviderAccountDefinitio
     projectId = location.projectId;
   } finally { seed.close(); }
 
-  let output = "";
-  const controlPlane = spawn(process.execPath, ["--import", "tsx", "apps/control-plane/src/index.ts"], {
-    cwd: REPO_ROOT,
-    env: { ...hermeticEnv(), CONTROL_PLANE_HOST: "127.0.0.1", CONTROL_PLANE_PORT: String(port), CONTROL_PLANE_DB: databasePath,
-      CONTROL_PLANE_USAGE_PRICING_URL: PRICING_URL },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  const capture = (chunk: unknown) => { output = (output + String(chunk)).slice(-32_768); };
-  controlPlane.stdout?.on("data", capture); controlPlane.stderr?.on("data", capture);
+  let controlPlane: StartedControlPlaneProcess | null = null;
   const sockets: WebSocket[] = [];
   t.after(async () => {
     for (const socket of sockets) socket.close();
-    await stopChild(controlPlane);
+    if (controlPlane) await controlPlane.stop(5_000);
     rmSync(temp, { recursive: true, force: true });
   });
-  let healthy = false;
-  for (let attempt = 0; attempt < 400 && !healthy; attempt++) {
-    if (controlPlane.exitCode !== null) assert.fail(output);
-    try { healthy = (await fetch(`${base}/healthz`)).ok; } catch { /* starting */ }
-    if (!healthy) await delay(50);
-  }
-  assert.ok(healthy, output);
+  controlPlane = await startControlPlaneProcess({
+    cwd: REPO_ROOT,
+    env: { ...hermeticEnv(), CONTROL_PLANE_DB: databasePath, CONTROL_PLANE_USAGE_PRICING_URL: PRICING_URL },
+    timeoutMs: 20_000,
+  });
+  const { port, origin: base } = controlPlane;
 
   // The synthetic organization runner: it answers the launch inspection, and for every session the
   // control plane starts it reports the session running and binds that session's own credential.

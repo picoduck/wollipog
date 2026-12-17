@@ -31,6 +31,13 @@ export type StopReason =
   | "refusal"
   | "cancelled";
 
+export interface AcpSessionState {
+  capabilities: AgentCapabilities;
+  config: SessionConfig;
+  /** Native Auto was requested, but this Antigravity process is in interactive Default. */
+  antigravityAutoFallback?: true;
+}
+
 export interface DriverCommandInput {
   commandName: string;
   argumentText: string;
@@ -192,7 +199,7 @@ export interface DriverCallbacks {
   onAcpCapabilities?: (capabilities: AcpRuntimeCapabilities) => void;
   /** Session-scoped ACP controls/config; never merge these onto the agent row because two live
    * sessions may advertise different modes or commands. */
-  onAcpSessionState?: (state: { capabilities: AgentCapabilities; config: SessionConfig }) => void;
+  onAcpSessionState?: (state: AcpSessionState) => void;
   /** The agent accepted the prompt that carried `acpConversationHandoff`. */
   onConversationHandoffDelivered?: () => void;
   /** The driver's complete invocable session command catalog changed. */
@@ -261,9 +268,15 @@ export interface DriverOptions {
    * transport never treats them as pending again, whatever Claude reports for them afterwards. */
   endedBackgroundTaskIds?: string[];
   acpSessionContext?: AcpSessionContextConfig;
+  /** Name of the runner's per-launch server, separate from user-supplied ACP context. */
+  acpAgentControlServerName?: string;
   /** Sent once, ahead of the first prompt of a fresh ACP conversation that replaces a resume the
    * agent cannot make in this folder (Google Antigravity): the conversation so far. */
   acpConversationHandoff?: string;
+  /** The folder the conversation named by `resumeId` was created in, as the runner recorded it.
+   * Google Antigravity runs a Cwd-less command there, so a resume vouches for it only when it
+   * equals the launch cwd. */
+  acpResumedConversationCwd?: string;
   isolation?: SpawnIsolation;
   /** Runner-private durable descendant marker for one managed worktree. */
   descendantMarker?: string;

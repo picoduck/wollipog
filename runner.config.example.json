@@ -33,6 +33,7 @@
     {
       "type": "http",
       "name": "company-docs",
+      "disabled": true,
       "url": "https://mcp.example.com/rpc",
       "headers": {
         "Authorization": { "fromEnv": "COMPANY_MCP_AUTH" }

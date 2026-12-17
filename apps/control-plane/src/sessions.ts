@@ -60,8 +60,8 @@ import type { OperatorVideoValidationPurpose } from "@wollipog/protocol";
 import { acknowledgementRepairFrame } from "./claude-cost-repair.js";
 import type { AgentPrincipal, HumanPrincipal } from "./identity.js";
 import type { PreparedCampaignLaunch } from "@wollipog/protocol";
-import type { CampaignDeliveryEvidence, CampaignWorkLedgerStore } from "./campaign-work-ledger-store.js";
-import { evaluateCampaignAuthority, campaignBoundaryCurrent, authorizeFullControl, campaignClosureIssueHeld, campaignRepositoryLimits, campaignControlForRunner, campaignControlRevisionForRunner, campaignLaunchRepository, campaignOtherRepository, campaignScopeRepositories, carriedCampaignRepositories } from "./campaign-authority.js";
+import { campaignIssueWorkerElsewhereRefusal, type CampaignDeliveryEvidence, type CampaignWorkLedgerStore } from "./campaign-work-ledger-store.js";
+import { evaluateCampaignAuthority, campaignBoundaryCurrent, authorizeFullControl, campaignClosureIssueHeld, campaignRepositoryLimits, campaignControlForRunner, campaignControlRevisionForRunner, campaignLaunchRepository, campaignOtherRepository, campaignScopeRepositories, carriedCampaignRepositories, resolvedCampaignLaunchRepository } from "./campaign-authority.js";
 import { campaignRefusedRepositories, campaignRepositoryOutsideLimit, campaignUnreadLocations } from "./campaign-authority.js";
 import { campaignBoundaryRepositoryAt, campaignRepositoryPlaces, launchBoundaryRepositories, type CampaignRepositoryPlace } from "./campaign-repository-boundary.js";
 import { CAMPAIGN_LOCATION_GATES_MIN_PROTOCOL, type CampaignBoundaryRepository, type CampaignExcludedLocation } from "@wollipog/protocol";
@@ -89,10 +89,11 @@ import { RECOVERY_PROMPT_PREFIX, RECOVERY_REQUEST_PREFIX, recoveryDecisionRefs, 
 import { exhaustedPullRequest } from "./campaign-recovery-store.js";
 import type { CampaignRecoveryDecisionSnapshot } from "@wollipog/protocol";
 import { CAMPAIGN_HANDOFF_QUESTION_KEY, isCampaignHandoffQuestion } from "@wollipog/protocol";
-import { scopeView, scopeSnapshot, scopeParticipants, scopeCompatibility, compatibilityFields, campaignNeedsEpicScope, gitlabIssueCompatibility,
+import { CONFLICTING_LAUNCH_REPOSITORIES_SCOPE_ERROR, scopeView, scopeSnapshot, scopeParticipants, scopeCompatibility, compatibilityFields, campaignNeedsEpicScope, gitlabIssueCompatibility,
   everyOutstandingScopeDecision, outstandingDecisionsBearOnScopeRequest, campaignAwaitsInitialScope, campaignScopeIsProposed, participantScope, participantScopeRefusal, repositoryOutsideBoundary, scopeRequestOutsideBoundary } from "./campaign-issue-scope.js";
 import { boundedDecisionString, boundedDecisionStringProblem, issueClosureRequestInvalid, issueClosureRequestInvalidFields, issueClosureScopeRefusal } from "./issue-closure-request-refusal.js";
 import { needsCampaignIssueScopeSeed } from "./campaign-issue-scope-seed.js";
+import { priorOccurrenceEvidence, priorOccurrenceLabels, priorOccurrenceTransfer } from "./campaign-issue-transfer.js";
 import { CAMPAIGN_SCOPE_ADMISSION_REFUSALS, type CampaignScopeAdmissionFailure, campaignScopeTargetFailureMessage, heldCampaignIssues, issueBoundary, issueEvidenceDigest, closureCandidateRefs, closureCampaignPullRequests, closureCrossRepositoryDelivery, closureCrossRepositoryPullRequests, closureDeliveryPullRequests, closureDeliveryGaps, closureEvidence, closureExcludedRefs, epicSourceApplies, followUpOriginEvidence, publicationEvidence, publicationEvidenceCheck, reservedPublicationSlots, scopePublicationRecommendation, scopeSettlements } from "./campaign-issue-authority.js";
 import { CODEX_EXEC_RETIRED_REASON, githubIssueClosureRefusal, isRetiredCodexExec, validIssueAdmission, campaignPublicationSafe, type CampaignPublicationAdmissionFailure,
   CAMPAIGN_PUBLICATION_ADMISSION_MESSAGES, CAMPAIGN_PUBLICATION_CORRECTABLE_FAILURES, type CampaignPullRequestRef } from "@wollipog/protocol";
@@ -356,6 +357,7 @@ import {
   type WorkflowDecisionResumeState,
   type DecisionOccurrenceRecord,
   FORGE_RECOVERABLE_ACTION_REVOCATION_ACTORS,
+  WorkflowDecisionRevocationRolledBack,
 } from "./db.js";
 import { questionPolicyAnswers } from "./question-policy.js";
 import type { SessionEvent } from "@wollipog/protocol";
@@ -495,6 +497,13 @@ export const GITHUB_MERGE_PREFLIGHT_TIMEOUT_MS = 45_000;
 export const GITLAB_MERGE_CLOSURES_TIMEOUT_MS = 40_000;
 /** #4067: one GraphQL read (30s), an origin check and a push (60s each), or a `gh pr merge` (30s). */
 export const FORGE_DECISION_ACTION_RUNNER_TIMEOUT_MS = 120_000;
+/** #5162: applying a carry-over reads its issue first, inside the deadline of the runner tool waiting
+ * on it (30 seconds on a runner without the longer one). The read gets 20 seconds, and a resolution
+ * that hasn't reached its commit 25 seconds after the read began applies nothing. */
+const CARRY_OVER_FACTS_READ_MS = 20_000;
+const CARRY_OVER_COMMIT_DEADLINE_MS = 25_000;
+const CARRY_OVER_TOO_SLOW = "Applying the carry-over took too long, so it was rolled back. Nothing changed and the decision is still pending; " +
+  "call resolve_descendant_workflow_decision again.";
 const LIFECYCLE_MERGE_RECHECK_MS = 60_000;
 const LIFECYCLE_MERGE_CHECK_WINDOW_MS = 24 * 60 * 60_000;
 
@@ -2530,6 +2539,10 @@ export class SessionsService {
     result: Promise<ServiceResult<WorkflowDecisionView>>;
   }>();
   private readonly automaticQuestions = new Map<string, Set<string>>();
+  /** #5162: the issue facts read for a carry-over the Orchestrator is applying, by occurrence, held
+   * only for the synchronous resolution that follows the read, with the monotonic deadline its commit
+   * must meet and whether its caller has gone. */
+  private readonly carryOverIssueFacts = new Map<string, { fact: CampaignIssueFacts; commitBy: number; abandoned?: () => boolean }>();
   /** Sessions with an in-flight lazy history fetch, so a burst of gapped live events fans into one. */
   private readonly hydrating = new Map<string, Promise<void>>();
   /** Sessions that saw another gap WHILE a fetch was in flight — forces one more pass afterward so a
@@ -4444,6 +4457,8 @@ export class SessionsService {
         customBudget?: never;
         control: Extract<import("@wollipog/protocol").CampaignControl, { mode: "full_control" }>;
         issueScope: import("@wollipog/protocol").CampaignIssueScope;
+        /** Exact first prompt bound by the Assistant's owner confirmation. */
+        initialPrompt?: string;
         /** Project Locations the reviewed launch inspection left out of the boundary (#4117). */
         excludedLocations?: import("@wollipog/protocol").CampaignExcludedLocation[];
         /** What the reviewed preflight disclosed about capabilities and evidence (#2940), kept for
@@ -5555,7 +5570,7 @@ export class SessionsService {
       orchestratorPolicy.issueNumbers = [...humanLaunch.issueScope.issueNumbers];
       if (humanLaunch.firstMessage) orchestratorPolicy.firstMessageScope = { state: "pending", derivedLimits: { ...humanLaunch.firstMessage.derivedLimits } };
       parentControlPolicy = { decisions: structuredClone(orchestratorPolicy.delegation.decisions) };
-      text = humanLaunch.firstMessage ? "" : requestedText || control.boundary.objective;
+      text = humanLaunch.firstMessage ? "" : humanLaunch.initialPrompt ?? (requestedText || control.boundary.objective);
     }
     const commandSpec: SessionLaunchSpec = {
       sessionId: id,
@@ -6188,6 +6203,8 @@ export class SessionsService {
           !gitlabIssueCompatibility(this.db, root, response.repository)) repository = response.repository.toLowerCase();
     } catch { /* An unreachable runner verifies no repository. */ }
     if (!repository) return null;
+    const boundLaunch = resolvedCampaignLaunchRepository(root);
+    if (boundLaunch === null || (boundLaunch !== "" && boundLaunch !== repository)) return null;
     // Transcript messages record no author, and a restart's reading reads the transcript, so only
     // numbers the Decision Model's reading of the Human's own launch request granted count (#4259).
     // Anything else, including a reading that failed or was uncertain, grants no issue here.
@@ -6411,6 +6428,10 @@ export class SessionsService {
     if (outside) return outsideRepositories(outside);
     const repository = await this.inspectCampaignRepository(root);
     if (!repository) return refused("repository_unverified", "The runner couldn't read the campaign repository from its checkout. Check its GitHub access, then propose again.");
+    const recordedLaunch = root.orchestratorPolicy?.repositories?.[0]?.repository.toLowerCase();
+    if (recordedLaunch && repository !== recordedLaunch) {
+      return refused("repository_unverified", "The runner's checkout repository does not match this campaign's recorded launch repository. Restore the checkout and propose again.");
+    }
     const scopeEntries = campaignScopeRepositories(root).map((entry) => ({ repository: entry.repository,
       locationNames: entry.locationIds.flatMap((id) => this.db.getProjectLocation(id)?.name ?? []) }));
     const repositories = [...new Set([repository, ...scopeEntries.map((entry) => entry.repository)])];
@@ -6544,7 +6565,7 @@ export class SessionsService {
     // them, in a repository the campaign can scope. Anything else is the owner's, as with the reading.
     if (gitlabIssueCompatibility(this.db, root, repository) || !runnerSupportsProtocol(protocolVersion, "orchestratorIssueScope") ||
         (seed.author !== "launch_request" && seed.author !== "owner")) return owner("configuration", ownerMessage, checkOccurrenceId);
-    const grant = { issueNumbers: [...numbers].sort((a, b) => a - b), launchRequest: seed.author === "launch_request" };
+    const grant = { issueNumbers: [...numbers].sort((a, b) => a - b), launchRequest: seed.author === "launch_request", repository };
     if (!this.db.settleCampaignIssueScopeSeed(sessionId, messageDigest, { state: "none", ...occurrence, grant }, Date.now())) {
       return { ok: false, status: 409, error: "This campaign's first-message seed changed concurrently; read it again." };
     }
@@ -6988,18 +7009,15 @@ export class SessionsService {
     if (session.pendingApproval?.kind === "policy_hook") {
       return fail("a tool approval is pending — choose Allow or Deny before sending another prompt", 409);
     }
+    if (session.pendingApproval?.kind === "cost_unpriced") return fail(session.pendingApproval.title, 409);
     if (isGuardrailApproval(session.pendingApproval)) {
       return fail("tool-call limit reached — choose Continue or Stop before sending another prompt", 409);
     }
     // The owner's daily allowance is a fleet-wide fact: another of their sessions may have spent
     // it since this one last settled, so it is checked before a new turn is admitted, and the
     // session is parked with the card rather than silently refused.
-    const daily = this.dailyBudgetFor(sessionId);
-    if (daily && daily.spentUsd >= daily.budgetUsd) {
-      this.gateOnPolicy(sessionId, Date.now());
-      this.hub.sessionChangedById(sessionId);
-      return fail("daily budget reached — new turns pause until the day rolls over or an owner or admin raises it", 409);
-    }
+    const dailyError = this.dailyTurnError(session);
+    if (dailyError) return fail(dailyError, 409);
     if (!pausedCampaign && !this.hub.isRunnerOnline(session.runnerId)) return fail("runner is offline", 409);
     const admissionQueuedPrompt = !delivery &&
       (session.status === "queued" || session.status === "starting");
@@ -7292,20 +7310,29 @@ export class SessionsService {
       this.log.warn(`lifecycle merge observation sweep deferred: ${String(error)}`));
     this.maintainImageReviewerRetirement(now, runnerId);
     this.maintainArchivedWorktreeRemoval(now, runnerId);
+    const campaignSessionIds = this.db.listOrchestratorCampaignSessionIds(runnerId);
     for (const targetSessionId of new Set([
-      ...this.db.listOrchestratorCampaignSessionIds(runnerId),
+      ...campaignSessionIds,
       ...this.db.listUncertainIssueClosureSessionIds(runnerId),
     ])) {
       void this.reconcileUncertainIssueClosures(targetSessionId).catch(() => this.log.warn(`Issue closure recovery is pending for ${targetSessionId}`));
     }
-    this.campaignRecovery.maintain(now, runnerId);
+    this.campaignRecovery.maintain(now, runnerId, campaignSessionIds);
     this.maintainRequesterRecoveries(now, runnerId);
     // A first message whose command expired or failed without a receipt reopens its wait.
     for (const { sessionId } of this.db.firstMessageDeliveries()) {
       if (!this.firstMessagesInFlight.has(sessionId)) this.reconcileFirstMessageDelivery(sessionId, now);
     }
-    this.maintainCampaignPauses(now, runnerId);
-    this.maintainCampaignContinuations(now, runnerId);
+    const pauseChanges = this.maintainCampaignPauses(now, runnerId);
+    const continuationCampaignIds = pauseChanges.resumed.length || pauseChanges.stopped.size
+      ? [
+        ...new Set([
+          ...campaignSessionIds.filter((id) => !pauseChanges.stopped.has(id)),
+          ...pauseChanges.resumed,
+        ]),
+      ]
+      : campaignSessionIds;
+    this.maintainCampaignContinuations(now, runnerId, continuationCampaignIds);
     // A receipt recorded just before a restart may never have reached its decision's resume.
     for (const commandId of this.db.settledWorkflowDecisionResumeCommands(runnerId)) {
       this.reconcileWorkflowDecisionResumeCommand(commandId, now);
@@ -7360,8 +7387,8 @@ export class SessionsService {
     return handled;
   }
 
-  private maintainCampaignContinuations(now: number, runnerId?: string): void {
-    for (const campaignSessionId of this.db.listOrchestratorCampaignSessionIds(runnerId)) {
+  private maintainCampaignContinuations(now: number, runnerId?: string, campaignSessionIds?: readonly string[]): void {
+    for (const campaignSessionId of campaignSessionIds ?? this.db.listOrchestratorCampaignSessionIds(runnerId)) {
       // #4146: an idle campaign with leftovers gets the server's one repair before it reads
       // Complete, Needs Cleanup or Campaign Stuck. Its wake-up, if any, is delivered below.
       void this.reconcileCampaignHandoffQuestion(campaignSessionId).catch(() =>
@@ -7931,15 +7958,12 @@ export class SessionsService {
     if (session.pendingApproval?.kind === "policy_hook") {
       return fail("a tool approval is pending — choose Allow or Deny before retrying this prompt", 409);
     }
+    if (session.pendingApproval?.kind === "cost_unpriced") return fail(session.pendingApproval.title, 409);
     if (isGuardrailApproval(session.pendingApproval)) {
       return fail("tool-call limit reached — choose Continue or Stop before retrying this prompt", 409);
     }
-    const daily = this.dailyBudgetFor(sessionId);
-    if (daily && daily.spentUsd >= daily.budgetUsd) {
-      this.gateOnPolicy(sessionId, now);
-      this.hub.sessionChangedById(sessionId);
-      return fail("daily budget reached — new turns pause until the day rolls over or an owner or admin raises it", 409);
-    }
+    const dailyError = this.dailyTurnError(session);
+    if (dailyError) return fail(dailyError, 409);
     if (!this.hub.isRunnerOnline(session.runnerId)) return fail("runner is offline", 409);
     if (candidate.runnerId !== session.runnerId) {
       return fail("the retained prompt belongs to a different runner generation", 409);
@@ -8314,15 +8338,12 @@ export class SessionsService {
     }
     // A provider command is a billable turn like any prompt, so the owner's daily allowance is
     // checked here too, parking the session with the card rather than silently refusing.
-    const dailyForCommand = this.dailyBudgetFor(sessionId);
-    if (dailyForCommand && dailyForCommand.spentUsd >= dailyForCommand.budgetUsd) {
-      this.gateOnPolicy(sessionId, Date.now());
-      this.hub.sessionChangedById(sessionId);
-      return fail("daily budget reached — new turns pause until the day rolls over or an owner or admin raises it", 409);
-    }
+    const dailyError = this.dailyTurnError(session);
+    if (dailyError) return fail(dailyError, 409);
     if (session.pendingApproval?.kind === "policy_hook") {
       return fail("a tool approval is pending — choose Allow or Deny before invoking a provider command", 409);
     }
+    if (session.pendingApproval?.kind === "cost_unpriced") return fail(session.pendingApproval.title, 409);
     if (isGuardrailApproval(session.pendingApproval)) {
       return fail("tool-call limit reached — choose Continue or Stop before invoking a provider command", 409);
     }
@@ -9179,12 +9200,18 @@ export class SessionsService {
     return ok(this.db.getSession(sessionId)!);
   }
 
-  private maintainCampaignPauses(now: number, runnerId?: string): void {
+  private maintainCampaignPauses(now: number, runnerId?: string): { resumed: string[]; stopped: Set<string> } {
+    const resumed: string[] = [];
+    const stopped = new Set<string>();
     for (const id of this.db.pausedCampaignIds(runnerId)) {
       const pause = this.db.campaignPause(id);
       if (!pause || pause.resumedAt !== undefined) continue;
       if (pause.resumeRequestedBy || pause.resumeAt !== null && pause.resumeAt <= now) {
         this.resumeCampaign(id, pause.resumeRequestedBy ?? "scheduled", now);
+        const resumedCampaign = this.db.campaignContinuationLifecycle(id);
+        if (resumedCampaign && !resumedCampaign.archived && !isTerminal(resumedCampaign.status)) {
+          resumed.push(id);
+        }
         continue;
       }
       const inFlight: string[] = [];
@@ -9202,12 +9229,14 @@ export class SessionsService {
         }
         pause.stoppedSessionIds.push(memberId);
         this.db.stopCampaignMemberForPause(id, pause, memberId, member.runnerId, now);
+        if (memberId === id) stopped.add(id);
         this.sendStopCommand(member.runnerId, memberId);
         this.hub.sessionChangedById(memberId);
       }
       pause.inFlightSessionIds = inFlight;
       this.db.saveCampaignPause(id, pause);
     }
+    return { resumed, stopped };
   }
 
   private resumeCampaign(id: string, actor: string, now: number): void {
@@ -9458,6 +9487,10 @@ export class SessionsService {
     if (session.archived && !options.unarchive) {
       return fail("unarchive the session before restarting it", 409);
     }
+    // #5162: a stopped worker keeps its open attempt, so relaunching it is a dispatch. Nothing awaits
+    // between this check and the `starting` write below, so a dispatch elsewhere can't slip between.
+    const competing = this.db.campaignWorkLedger.restartCompetition(sessionId);
+    if (competing) return fail(campaignIssueWorkerElsewhereRefusal(competing.repository, competing.issue), 409);
     if (session.parentSessionId && isTerminal(session.status)) {
       const parent = this.db.getSession(session.parentSessionId);
       if (parent) {
@@ -10424,7 +10457,11 @@ export class SessionsService {
       if (!early.ok) return failAs(early);
       if (!this.campaignForgeReadNow) return fail("forge reads are unavailable on this control plane", 503);
       forge = await this.campaignForgeReadNow(root.id, refs).catch(() => null);
-      if (!forge) return fail("the campaign's runner could not read the forge; retry once it is online", 409);
+      if (!forge) {
+        const postRead = this.campaignDeliveryEvidence(root, callerSessionId, request, null, canAccess);
+        if (!postRead.ok) return failAs(postRead);
+        return fail("the campaign's runner could not read the forge; retry once it is online", 409);
+      }
     }
     // Nothing is awaited from here on: every check reads the ledger and sessions as they are now,
     // and the write follows in the same turn, so nothing can change between the two.
@@ -10509,7 +10546,15 @@ export class SessionsService {
     const refs = request.pullRequests ?? [];
     const pullRequests: CampaignDeliveryEvidence["pullRequests"] = [];
     if (refs.length) {
-      const repository = root.orchestratorPolicy?.issueScope?.repository ?? item.issue?.repository;
+      const currentRoot = this.db.getSession(root.id, { includeCampaignProjection: false });
+      if (!currentRoot?.orchestratorPolicy) return fail("campaign not found", 404);
+      const launchRepository = resolvedCampaignLaunchRepository(currentRoot);
+      if (launchRepository === null) {
+        return fail("This campaign's recorded launch repositories disagree; inspect and restore the campaign before recording delivery.", 409);
+      }
+      // Prefer explicit issueScope, then the campaign's resolved launch repository, and only fall
+      // back to the item's issue repository for legacy campaigns with no recorded launch repository (#5109).
+      const repository = currentRoot.orchestratorPolicy.issueScope?.repository ?? (launchRepository || item.issue?.repository);
       if (!repository) {
         return fail("the campaign has no repository to check pull requests against; record the work item's issue first", 409);
       }
@@ -12856,6 +12901,9 @@ export class SessionsService {
         if (isTerminal(requesting.status)) return fail("a terminal session cannot request a workflow decision", 409);
         const unsupported = this.capabilityFailure(requesting.runnerId, "standaloneOwnerDecisions", "custom campaign root own-work approvals");
         if (unsupported) return unsupported;
+        if (resolvedCampaignLaunchRepository(requesting) === null) {
+          return fail("This campaign's recorded launch repositories disagree; inspect and restore the campaign before requesting forge decisions.", 409);
+        }
         const repo = normalized.data.repository;
         const scopeRepos = campaignScopeRepositories(requesting);
         if (scopeRepos.length > 0 && !scopeRepos.some((entry) => entry.repository === repo.toLowerCase())) {
@@ -12873,12 +12921,15 @@ export class SessionsService {
         if (unsupported) return unsupported;
       }
       if (normalized.data.category === "follow_up_issue_publication") {
+        if (resolvedCampaignLaunchRepository(requesting) === null) {
+          return fail("This campaign's recorded launch repositories disagree; inspect and restore the campaign before requesting forge decisions.", 409);
+        }
         const repo = normalized.data.repository;
         const scopeRepos = campaignScopeRepositories(requesting);
         if (scopeRepos.length > 0 && !scopeRepos.some((entry) => entry.repository === repo.toLowerCase())) {
           return fail("The requested repository is outside this campaign's authorized repositories", 403);
         }
-        if (scopeRepos.length === 0 && this.requesterForgeDecisionLocation(requesting)) {
+        if (this.customRootPublicationNeedsLiveLocation(requesting) && this.requesterForgeDecisionLocation(requesting)) {
           if (!canAccess(requesting.id)) return fail("session not found", 404);
           if (isTerminal(requesting.status)) return fail("a terminal session cannot request a workflow decision", 409);
           const verified = await this.verifyStandaloneRepositoryLocation(requesting, repo, null);
@@ -13425,11 +13476,12 @@ export class SessionsService {
     { root: SessionView; entry: CampaignBoundaryRepository; requester?: SessionView } | null {
     const rootId = this.db.campaignRootForMember(requester.id);
     const root = (rootId ? this.db.getSession(rootId) : null) ?? controller;
+    if (resolvedCampaignLaunchRepository(root) === null) return null;
     const entries = campaignScopeRepositories(root);
     const repository = snapshot.repository.toLowerCase();
     const entry = entries.find((candidate) => candidate.repository === repository);
     if (!entry) {
-      if (includeOwn && requester.id === controller.id && this.directOwnerSelfControlled(requester, "follow_up_issue_publication")) {
+      if (includeOwn && !entries.length && requester.id === controller.id && this.directOwnerSelfControlled(requester, "follow_up_issue_publication")) {
         const location = this.requesterForgeDecisionLocation(requester);
         if (location) {
           return { root, entry: { repository, locationIds: [location.id] }, requester };
@@ -13534,13 +13586,16 @@ export class SessionsService {
 
   private async readPublishedIssuePayload(root: SessionView,
     publication: Extract<WorkflowDecisionResourceSnapshot, { category: "follow_up_issue_publication" }>, issue: number): Promise<PublishedIssueFailure | null> {
+    const launch = resolvedCampaignLaunchRepository(root);
+    if (launch === null) return "read_failed";
+    const repository = publication.repository.toLowerCase();
     // An issue published in another boundary repository (or a standalone session's Location) is read through its Location (#4119, #4894).
-    if (publication.repository !== campaignLaunchRepository(root)) {
-      const entry = campaignScopeRepositories(root).find((candidate) => candidate.repository === publication.repository) ??
-        (() => {
+    if (repository !== launch) {
+      const entry = campaignScopeRepositories(root).find((candidate) => candidate.repository === repository) ??
+        (!launch ? (() => {
           const location = this.requesterForgeDecisionLocation(root);
-          return location ? { repository: publication.repository, locationIds: [location.id] } : undefined;
-        })();
+          return location ? { repository, locationIds: [location.id] } : undefined;
+        })() : undefined);
       return entry ? verifyBoundaryPublishedIssue({ db: this.db, hub: this.hub }, root, entry,
         { sanitizedTitle: publication.sanitizedTitle, sanitizedBody: publication.sanitizedBody, labels: publication.labels }, issue) : "read_failed";
     }
@@ -13550,8 +13605,8 @@ export class SessionsService {
         sessionId: root.id, issues: [issue], publication: { sanitizedTitle: publication.sanitizedTitle, sanitizedBody: publication.sanitizedBody, labels: publication.labels } }, 60_000);
       if (inspected.type !== "campaign_issue_scope_result" || inspected.sessionId !== root.id) return "read_failed";
       if (!inspected.ok) return publishedIssueFailure(inspected.publicationFailure);
-      if (inspected.publicationFailure !== undefined || inspected.repository?.toLowerCase() !== publication.repository) return "read_failed";
-      const candidate = inspected.candidates?.find((c) => c.issue.number === issue && c.issue.repository.toLowerCase() === publication.repository);
+      if (inspected.publicationFailure !== undefined || inspected.repository?.toLowerCase() !== repository) return "read_failed";
+      const candidate = inspected.candidates?.find((c) => c.issue.number === issue && c.issue.repository.toLowerCase() === repository);
       if (!candidate) return "read_failed";
       return candidate.title === publication.sanitizedTitle ? null : "title";
     } catch { return "read_failed"; }
@@ -13580,9 +13635,11 @@ export class SessionsService {
     this.settleInterruptedIssueScopeSeed(root);
     const compatibility = scopeCompatibility(this.db, root);
     const stored = root.orchestratorPolicy.issueScope;
-    if (compatibility) return ok({ ...scopeView(this.db, root, stored?.repository ?? ""), supported: false, ...compatibilityFields(compatibility) });
+    const boundRepository = resolvedCampaignLaunchRepository(root);
+    if (boundRepository === null) return fail(CONFLICTING_LAUNCH_REPOSITORIES_SCOPE_ERROR, 409);
+    if (compatibility) return ok({ ...scopeView(this.db, root, boundRepository), supported: false, ...compatibilityFields(compatibility) });
     if (!this.hub.isRunnerOnline(root.runnerId)) return ok({
-      ...scopeView(this.db, root, stored?.repository ?? ""), supported: false, runnerDisconnected: true,
+      ...scopeView(this.db, root, boundRepository), supported: false, runnerDisconnected: true,
       compatibilityMessage: "The campaign runner is disconnected. Saved issue scope is shown; reconnect the runner to verify the repository and request changes.",
     });
     try {
@@ -13604,7 +13661,7 @@ export class SessionsService {
       }
       if (response.type !== "campaign_issue_scope_result" || response.sessionId !== root.id || !response.ok ||
           !response.repository || !campaignRepositoryLocation(response.repository) ||
-          stored && stored.repository.toLowerCase() !== response.repository.toLowerCase()) return fail("Cannot verify the campaign repository and members. Check the runner's GitHub or GitLab origin and gh or glab authentication, then retry.", 409);
+          boundRepository && boundRepository !== response.repository.toLowerCase()) return fail("Cannot verify the campaign repository and members. Check the runner's GitHub or GitLab origin and gh or glab authentication, then retry.", 409);
       // #3539: a GitLab repository needs every participating runner to read GitLab issues.
       const gitlab = gitlabIssueCompatibility(this.db, root, response.repository);
       if (gitlab) return ok({ ...scopeView(this.db, root, response.repository.toLowerCase()), supported: false, ...compatibilityFields(gitlab) });
@@ -13664,6 +13721,24 @@ export class SessionsService {
     if (late) {
       const refusal = repositoryOutsideBoundary(late.repository.toLowerCase());
       return { ok: false, status: refusal.status, error: refusal.error, errorDetails: refusal.errorDetails };
+    }
+    // #5162: an issue this campaign carried over to a later occurrence is that occurrence's work now.
+    // No Orchestrator lineage takes it back, however it was first admitted; the owner still can.
+    const transferredOut = !human && Array.isArray(request?.additions) ? request.additions.map((ref) => ref && typeof ref.repository === "string" &&
+      Number.isSafeInteger(ref.number) ? { ref, to: this.db.campaignIssueTransferredOut(sessionId, ref.repository, ref.number) } : null)
+      .find((entry) => entry?.to) : undefined;
+    if (transferredOut) {
+      const refusal = CAMPAIGN_SCOPE_ADMISSION_REFUSALS.issue_transferred_out;
+      return { ok: false, status: refusal.status, error: refusal.message, errorDetails: { code: "issue_transferred_out", issue: transferredOut.ref.number,
+        repository: transferredOut.ref.repository.toLowerCase(), campaignSessionId: transferredOut.to!.toCampaignSessionId } };
+    }
+    if (request?.lineage?.kind === "prior_occurrence") {
+      // Carrying work over is the Orchestrator's own claim, checked against the server's records; a
+      // person adds an issue directly. Every scope participant must read the lineage in the snapshot.
+      if (human) return fail("Prior-occurrence lineage is for an Orchestrator's proposal; propose the issue without lineage.", 400);
+      const older = scopeParticipants(this.db, root).find((member) => !runnerSupportsProtocol(this.db.getRunner(member.runnerId)?.protocolVersion, "priorOccurrenceScopeLineage"));
+      if (older) return capabilityFail(runnerCapabilityRequirementError(this.db.getRunner(older.runnerId)?.protocolVersion,
+        "priorOccurrenceScopeLineage", "carrying work over from an earlier occurrence"));
     }
     // Under the propose-then-check flow (#4282) the Orchestrator's own additions take its proposal
     // route, and so does its initial proposal even when it adds nothing. Epic and follow-up lineage
@@ -13746,6 +13821,12 @@ export class SessionsService {
       // too (#4267), never refused: the owner approves or denies the exact proposal, with any Maximum
       // Issues increase it needs, instead of retyping it in Campaign Status.
       let ownerReview: CampaignScopeOwnerReview | undefined;
+      // #5162: without a delegated scope boundary there is no authority to carry work over with, and
+      // the lineage is never left for a person to read as if the server had checked it.
+      if (snapshot.lineage?.kind === "prior_occurrence" && (!boundary || !boundary.operations.includes("campaign_issue_scope"))) {
+        const refusal = CAMPAIGN_SCOPE_ADMISSION_REFUSALS.prior_occurrence_not_authorized;
+        return { ok: false, status: refusal.status, error: refusal.message, errorDetails: { code: "prior_occurrence_not_authorized" } };
+      }
       if (!human && boundary && boundary.operations.includes("campaign_issue_scope")) {
         // Each refusal names the one condition that failed, in a fixed sentence and code (#2940).
         const refuse = (code: CampaignScopeAdmissionFailure, details: Record<string, number> = {}, message?: string): ServiceResult<WorkflowDecisionView> => {
@@ -13765,6 +13846,8 @@ export class SessionsService {
         if (toOwner) ownerReview = { cause: "lineage_missing" };
         let followUpAdmissionLog: Record<string, unknown> | undefined;
         let evidence: unknown = { removals: snapshot.removals, ...(snapshot.otherRepositories ? { otherRepositories: snapshot.otherRepositories } : {}) };
+        // A carry-over's issue labels, which resolution checks against the Human Required rules then in force (#5162).
+        let checkedLabels: string[] | undefined;
         if (grantReview || ownerReview) {
           // No admission: the decision is the owner's.
         } else if (additionCount && snapshot.lineage) {
@@ -13783,6 +13866,26 @@ export class SessionsService {
                 c.issue.number === n && c.issue.repository.toLowerCase() === epicRepository && ["umbrella", "sub_issue", "member_checklist"].includes(c.source))))) return refuse("epic_members_unverified");
               evidence = { epic, ...(named ? { repository: named } : {}), members: members.data?.candidates };
             }
+          } else if (snapshot.lineage.kind === "prior_occurrence") {
+            // #5162: one open launch-repository issue an earlier occurrence of this campaign's
+            // automation holds and has stopped working on. The facts are the server's own; resolution
+            // re-derives them and transfers the issue out of that campaign in the same write.
+            if (additionCount !== 1 || snapshot.additions.length !== 1 || snapshot.removals.length || otherAdditions ||
+                (snapshot.otherRepositories ?? []).some((group) => group.removals.length)) return refuse("prior_occurrence_not_single");
+            const issue = { repository: snapshot.repository, number: snapshot.additions[0]! };
+            const found = priorOccurrenceTransfer(this.db, latest, snapshot.lineage.campaignSessionId, issue);
+            if ("failure" in found) return refuse(found.failure, { issue: issue.number });
+            // The issue is still open, an issue, and carries no Human Required label (the selection floors).
+            const facts = await this.readLaunchIssueFacts(latest, issue.repository, issue.number);
+            if ("error" in facts) return fail(facts.error, 409);
+            if (facts.fact.kind !== "issue") return refuse("not_an_issue", { issue: issue.number });
+            if (facts.fact.state !== "open") return refuse("issue_not_open", { issue: issue.number });
+            checkedLabels = priorOccurrenceLabels(facts.fact.labels);
+            if (this.priorOccurrenceLabelRule(latest, checkedLabels)) return refuse("human_required_label", { issue: issue.number });
+            evidence = priorOccurrenceEvidence(found.transfer, checkedLabels);
+            followUpAdmissionLog = { event: "campaign_issue_admission", entryPoint: "scope_proposal", sessionId, requestId: request.requestId,
+              boundaryRevision: boundary.revision, scopeRevision: snapshot.expectedRevision, lineage: "prior_occurrence", outcome: "admitted",
+              fromCampaignSessionId: found.transfer.fromCampaignSessionId, automationId: found.transfer.automationId, issue: issue.number };
           } else {
             if (!boundary.issueAuthority!.relatedFollowUps) ownerReview = { cause: "follow_ups_not_authorized" };
             if (additionCount !== 1) return refuse("follow_up_not_single");
@@ -13846,7 +13949,8 @@ export class SessionsService {
           ownerReview.maxIssuesIncrease = { from: boundary.issueAuthority!.maxIssues, increase: requested - limit };
         }
         if (!grantReview && !ownerReview) {
-          snapshot.issueAdmission = { boundaryRevision: boundary.revision, evidenceDigest: issueEvidenceDigest(evidence) };
+          snapshot.issueAdmission = { boundaryRevision: boundary.revision, evidenceDigest: issueEvidenceDigest(evidence),
+            ...(checkedLabels ? { checkedLabels } : {}) };
           if (followUpAdmissionLog) this.log.info(JSON.stringify(followUpAdmissionLog));
         }
       }
@@ -13938,6 +14042,38 @@ export class SessionsService {
       return { error: `Could not resolve the epic's members in ${repository} through its Location. Check that Location's repository and gh or glab access, and the member list, or enter an explicit set of repository-qualified issues below.` };
     }
     return { candidates: inspection.candidates };
+  }
+
+  /** #5162: the refusal for an Orchestrator carry-over whose attempt is past its commit deadline or
+   * whose caller has gone, or null. A late attempt decides nothing: the approval transaction and every
+   * revocation of the decision ask this just before COMMIT and roll back, leaving it pending. */
+  private carryOverLate(occurrenceId: string): string | null {
+    const read = this.carryOverIssueFacts.get(occurrenceId);
+    return read && (performance.now() > read.commitBy || read.abandoned?.()) ? CARRY_OVER_TOO_SLOW : null;
+  }
+
+  /** Whether a Human Required issue label rule now in force covers a carry-over's checked labels in
+   * this campaign's place (#5162). Admission and resolution both ask, so a rule enabled in between
+   * refuses the transfer. */
+  private priorOccurrenceLabelRule(root: SessionView, labels: readonly string[]): boolean {
+    return humanRequiredIssueLabel(this.db.listGovernancePolicies(), { organizationId: this.db.sessionScope(root.id)?.organizationId,
+      runnerId: root.runnerId, workspaceId: root.workspaceId ?? undefined, agentId: root.agentId ?? undefined }, [...labels]) !== null;
+  }
+
+  /** One launch-repository issue's state and labels, read through the root's runner (#5162), or a
+   * fixed sentence when it can't be read; nothing is changed either way. */
+  private async readLaunchIssueFacts(root: SessionView, repository: string, number: number, timeoutMs = 60_000): Promise<{ fact: CampaignIssueFacts } | { error: string }> {
+    const unread = { error: "The forge could not report this issue's state and labels through the campaign runner. Nothing changed; " +
+      "check the runner's gh or glab access, then retry." };
+    try {
+      const requestId = `issue_scope_facts_${randomUUID()}`;
+      const response = await this.hub.requestFromRunner(root.runnerId, requestId, { type: "campaign_issue_scope", operation: "inspect", requestId,
+        sessionId: root.id, issues: [number], facts: true }, timeoutMs);
+      if (response.type !== "campaign_issue_scope_result" || !response.ok || response.sessionId !== root.id ||
+          response.repository?.toLowerCase() !== repository.toLowerCase() || !Array.isArray(response.issueFacts)) return unread;
+      const fact = response.issueFacts.find((candidate) => validCampaignIssueFacts(candidate) && candidate.number === number);
+      return fact ? { fact } : unread;
+    } catch { return unread; }
   }
 
   private async readScopeRepositoryFacts(root: SessionView, repository: string, numbers: readonly number[]):
@@ -14671,8 +14807,9 @@ export class SessionsService {
    * root's own checkout; another's runs in the first of that repository's Locations that is in the
    * campaign's Project, online, and on a runner that closes issues through a Location, with that
    * runner's own forge login. Null when none is, so nothing is ever sent to a runner that can't. */
-  private closureTarget(root: SessionView, repository: string | undefined): { runnerId: string; location?: GithubIssueClosureLocation } | null {
-    const other = campaignOtherRepository(root, repository);
+  private closureTarget(root: SessionView, repository: string | undefined, otherRepository?: string | null): { runnerId: string; location?: GithubIssueClosureLocation } | null {
+    if (resolvedCampaignLaunchRepository(root) === null) return null;
+    const other = otherRepository !== undefined ? otherRepository : campaignOtherRepository(root, repository);
     if (!other) return { runnerId: root.runnerId };
     const entry = campaignScopeRepositories(root).find((candidate) => candidate.repository === other);
     const place = entry && campaignRepositoryPlaces(this.db, root, entry).find((candidate) => this.hub.isRunnerOnline(candidate.runnerId) &&
@@ -14697,6 +14834,13 @@ export class SessionsService {
     return read;
   }
 
+  /** Whether `runnerId` supports `campaignPullRequests` on issue closures for `repository` (#4403, #5100). */
+  private runnerSupportsClosureCampaignPullRequests(runnerId: string, repository: string): boolean {
+    const capability = campaignRepositoryLocation(repository)?.forge === "gitlab"
+      ? "gitlabClosureCampaignPullRequests" : "closureCampaignPullRequests";
+    return runnerSupportsProtocol(this.db.getRunner(runnerId)?.protocolVersion, capability);
+  }
+
   /** The epic source's snapshot (#4060): the runner's inspection with the issue's members, and, when
    * they would prove the closure, its delivery verified at the same digest and member read. `false`
    * for an issue without members, or a runner whose forge has no member read (GitLab), whose
@@ -14704,6 +14848,10 @@ export class SessionsService {
   private async inspectEpicClosure(sessionId: string, target: { runnerId: string; location?: GithubIssueClosureLocation }, base: GithubIssueClosureSnapshot): Promise<GithubIssueClosureSnapshot | false | null> {
     let verificationFailure: GithubIssueClosureSnapshot["deliveryVerificationFailure"];
     const inspect = async (deliveryPullRequests?: Array<{ number: number; headSha: string }>) => {
+      if (base.campaignPullRequests !== undefined && !this.runnerSupportsClosureCampaignPullRequests(target.runnerId, base.repository)) {
+        if (deliveryPullRequests) verificationFailure = { check: "runner_unavailable" };
+        return null;
+      }
       const requestId = `issue_closure_epic_${randomUUID()}`;
       const result = await this.hub.requestFromRunner(target.runnerId, requestId, { type: "github_issue_closure", operation: "inspect", requestId, sessionId,
         ...(target.location ? { location: target.location } : {}),
@@ -14826,8 +14974,16 @@ export class SessionsService {
     }
     const orchestratorPolicy = session.orchestratorPolicy;
     if (!orchestratorPolicy) return fail("Issue closure requires a root campaign Orchestrator or standalone Normal session.", 403);
+    // #4119, #5084: resolve the stored launch repository from the boundary/scope, recorded Custom
+    // repository list, and seed grant. Conflicting sources fail closed, and we never re-read the
+    // live checkout to guess it, which would let a changed git origin rebind bare seed-granted
+    // issue numbers to another repository and add a second runner RPC inside the closure deadline.
+    const resolvedLaunch = resolvedCampaignLaunchRepository(session);
+    const launchRepository = resolvedLaunch ?? "";
+    const requestedRepository = typeof request?.repository === "string" ? request.repository.toLowerCase() : undefined;
+    const otherRepository = requestedRepository && launchRepository && requestedRepository !== launchRepository ? requestedRepository : null;
     // #3539: closing a GitLab issue needs a runner that reads and closes GitLab issues.
-    const gitlabUnsupported = gitlabIssueCompatibility(this.db, session, campaignOtherRepository(session, typeof request?.repository === "string" ? request.repository : undefined) ?? orchestratorPolicy.issueScope?.repository);
+    const gitlabUnsupported = gitlabIssueCompatibility(this.db, session, otherRepository ?? (launchRepository || undefined));
     if (gitlabUnsupported) return capabilityFail(gitlabUnsupported);
     if (issueBoundary(session)) {
       const compatibility = scopeCompatibility(this.db, session);
@@ -14838,31 +14994,52 @@ export class SessionsService {
     // apart (#3382), and a scope refusal stops here: no synchronization, inspection or decision.
     const invalidFields = issueClosureRequestInvalidFields(request);
     if (invalidFields.length) return issueClosureRequestInvalid(invalidFields);
-    // #4119: another repository's issue is that repository's. One the campaign has no entry for stays
-    // with a person: nothing here can inspect it, and an owner's approved addition is the way in.
-    const otherRepository = campaignOtherRepository(session, request.repository);
-    if (request.repository !== undefined && !campaignLaunchRepository(session)) return { ok: false, ...repositoryOutsideBoundary(request.repository.toLowerCase()) };
+    if (request.repository !== undefined && !launchRepository) {
+      this.log.info(JSON.stringify({ event: "campaign_issue_closure_refused", entryPoint: "closure_proposal", sessionId, requestId: request.requestId,
+        issue: request.issue, reason: "launch_repository_unknown", repository: requestedRepository }));
+      return {
+        ok: false,
+        status: 409,
+        errorDetails: { code: "launch_repository_unknown", repository: requestedRepository! },
+        error: "This campaign's launch repository is unknown, so an explicit repository cannot be checked against it. " +
+          "Establish an issue scope in Campaign Status and retry.",
+      };
+    }
     if (otherRepository && !campaignScopeRepositories(session).some((entry) => entry.repository === otherRepository)) {
       this.log.info(JSON.stringify({ event: "campaign_issue_closure_refused", entryPoint: "closure_proposal", sessionId, requestId: request.requestId,
         issue: request.issue, reason: "repository_outside_boundary", repository: otherRepository }));
       const excluded = this.excludedRepositorySentence(session, otherRepository, session);
       return { ok: false, ...repositoryOutsideBoundary(otherRepository), ...(excluded ? { error: excluded } : {}) };
     }
-    const scopeRefusal = issueClosureScopeRefusal(this.db, session, request.issue, this.scopeGrantReview(session)?.cause, request.repository);
+    const scopeRefusal = issueClosureScopeRefusal(this.db, session, request.issue, this.scopeGrantReview(session)?.cause, request.repository, otherRepository);
     if (scopeRefusal) {
       this.log.info(JSON.stringify({ event: "campaign_issue_closure_refused", entryPoint: "closure_proposal", sessionId, requestId: request.requestId,
         issue: request.issue, reason: scopeRefusal.errorDetails.code, scopeRevision: scopeRefusal.errorDetails.scopeRevision, recovery: scopeRefusal.errorDetails.recovery }));
       return scopeRefusal;
     }
+    if (!launchRepository) {
+      this.log.info(JSON.stringify({ event: "campaign_issue_closure_refused", entryPoint: "closure_proposal", sessionId, requestId: request.requestId,
+        issue: request.issue, reason: "launch_repository_unknown" }));
+      return {
+        ok: false,
+        status: 409,
+        errorDetails: { code: "launch_repository_unknown" },
+        error: "This campaign's launch repository is unknown, so its bare issue numbers cannot be verified against a repository. " +
+          "Establish an issue scope in Campaign Status and retry.",
+      };
+    }
     try {
       if (orchestratorPolicy.issueScope && !await this.synchronizeCampaignIssueScope(sessionId)) return fail("Campaign scope synchronization is pending; reconnect every participating runner and retry.", 409);
       const requestId = `issue_closure_inspect_${randomUUID()}`;
       const fullBoundary = issueBoundary(session);
-      const target = this.closureTarget(session, request.repository);
+      const target = this.closureTarget(session, request.repository, otherRepository);
       if (!target) return fail(`No Location of ${otherRepository} is online on a runner that can close its issues, so no closure was requested. Retry once one is.`, 409);
       const routed = target.location ? { location: target.location } : {};
-      const repository = otherRepository ?? orchestratorPolicy.issueScope?.repository;
-      const campaignPullRequests = repository && runnerSupportsProtocol(this.db.getRunner(target.runnerId)?.protocolVersion, "closureCampaignPullRequests")
+      // Pass the resolved launch repository for parity with scoped campaigns (#5095). GitLab
+      // runners apply and echo `campaignPullRequests` from `gitlabClosureCampaignPullRequests`
+      // (#5100); older runners omit it and retain their conservative MR-matching rule.
+      const repository = otherRepository ?? launchRepository;
+      const campaignPullRequests = repository && this.runnerSupportsClosureCampaignPullRequests(target.runnerId, repository)
         ? closureCampaignPullRequests(this.db, session, repository) ?? null : undefined;
       const inspected = await this.hub.requestFromRunner(target.runnerId, requestId, {
         type: "github_issue_closure", operation: "inspect", requestId, sessionId, issue: request.issue, ...routed,
@@ -14874,7 +15051,8 @@ export class SessionsService {
         return fail(inspected.type === "github_issue_closure_result" && inspected.error
           ? inspected.error : "runner could not inspect the issue and its related open pull requests", 409);
       }
-      if (orchestratorPolicy.issueScope && inspected.inspection.repository.toLowerCase() !== (otherRepository ?? orchestratorPolicy.issueScope.repository)) return fail("The runner repository changed from the authorized campaign scope; restore the repository and retry.", 409);
+      const expectedRepository = otherRepository ?? launchRepository;
+      if (expectedRepository && inspected.inspection.repository.toLowerCase() !== expectedRepository) return fail("The runner repository changed from the authorized campaign scope; restore the repository and retry.", 409);
       const inspectedGitlab = gitlabIssueCompatibility(this.db, session, inspected.inspection.repository);
       if (inspectedGitlab) return capabilityFail(inspectedGitlab);
       if (inspected.inspection.state === "CLOSED") return ok({ outcome: "already_closed", url: inspected.inspection.url });
@@ -14909,11 +15087,15 @@ export class SessionsService {
           const delivery = closureDeliveryPullRequests(this.db, this.db.getSession(sessionId)!, request.issue, snapshot.repository);
           if (delivery.length && closureEvidence(this.db, this.db.getSession(sessionId)!, { ...snapshot, delivery })) {
             const verificationId = `issue_closure_delivery_${randomUUID()}`;
-            const verified = await this.hub.requestFromRunner(target.runnerId, verificationId, {
-              type: "github_issue_closure", operation: "inspect", requestId: verificationId, sessionId, issue: request.issue, ...routed,
-              scopeRevision: snapshot.scopeRevision, deliveryPullRequests: delivery.map(({ number, headSha }) => ({ number, headSha })),
-              ...(snapshot.campaignPullRequests === undefined ? {} : { campaignPullRequests: snapshot.campaignPullRequests }),
-            }, 60_000).catch(() => null);
+            const supportsCampaignPullRequests = snapshot.campaignPullRequests === undefined ||
+              this.runnerSupportsClosureCampaignPullRequests(target.runnerId, snapshot.repository);
+            const verified = supportsCampaignPullRequests
+              ? await this.hub.requestFromRunner(target.runnerId, verificationId, {
+                type: "github_issue_closure", operation: "inspect", requestId: verificationId, sessionId, issue: request.issue, ...routed,
+                scopeRevision: snapshot.scopeRevision, deliveryPullRequests: delivery.map(({ number, headSha }) => ({ number, headSha })),
+                ...(snapshot.campaignPullRequests === undefined ? {} : { campaignPullRequests: snapshot.campaignPullRequests }),
+              }, 60_000).catch(() => null)
+              : null;
             let failure: GithubIssueClosureSnapshot["deliveryVerificationFailure"];
             if (!verified) failure = { check: "runner_unavailable" };
             else if (verified.type !== "github_issue_closure_result" || verified.sessionId !== sessionId) failure = { check: "runner_response" };
@@ -15166,7 +15348,7 @@ export class SessionsService {
     const campaignPullRequests = snapshot.campaignPullRequests === undefined ? undefined
       : closureCampaignPullRequests(this.db, freshSession, snapshot.repository) ?? null;
     const prepare = snapshot.campaignPullRequests !== undefined;
-    if (prepare && !runnerSupportsProtocol(this.db.getRunner(target.runnerId)?.protocolVersion, "closureCampaignPullRequests")) {
+    if (prepare && !this.runnerSupportsClosureCampaignPullRequests(target.runnerId, snapshot.repository)) {
       return fail("This approved closure requires a runner supporting fresh campaign PR context and the commit fence; no closure was attempted", 409);
     }
     const consumed = this.db.consumeGithubIssueClosure(occurrenceId, now);
@@ -15707,7 +15889,7 @@ export class SessionsService {
         requester.backgroundWorkState === "running" || requester.backgroundWorkState === "continuation_pending" ||
         this.db.campaignBudgets.admissionError(requester.id)) return;
     const daily = this.dailyBudgetFor(requester.id);
-    if (daily && daily.spentUsd >= daily.budgetUsd) return;
+    if (daily && (daily.spentUsd >= daily.budgetUsd || (daily.unpriced && !requester.costUnpricedAcknowledged))) return;
     if (requester.worktreePath !== snapshot.worktree.path) {
       await this.selectCampaignRecoveryWorktree?.(requester.id, snapshot.worktree.path, owner);
       // Selection can wait on the runner. Revalidate placement and forge state on the next pass.
@@ -17233,8 +17415,43 @@ export class SessionsService {
         return fail(`Campaign scope or affected work changed (${changed.join(", ")}). Refresh Campaign Status and request approval of a new exact proposal.`, 409);
       }
       if (!actor.id) return fail("An authenticated human identity is required for scope authorization", 403);
+      // #5162: a carry-over is re-derived inside the transaction that applies it and must be exactly
+      // the transfer its admission bound; whoever owns the decision, nothing else is transferred.
+      const carried = snapshot.lineage?.kind === "prior_occurrence" ? snapshot.lineage : undefined;
+      const priorOccurrence = carried ? () => {
+        const destination = this.db.getSession(childSessionId);
+        const found = destination && snapshot.additions.length === 1
+          ? priorOccurrenceTransfer(this.db, destination, carried.campaignSessionId, { repository: snapshot.repository, number: snapshot.additions[0]! }) : null;
+        if (!destination || !found || "failure" in found) return { refusal: `The earlier occurrence can no longer hand this issue over (${found && "failure" in found ? found.failure : "prior_occurrence_unrelated"})` };
+        const checkedLabels = snapshot.issueAdmission?.checkedLabels;
+        if (!snapshot.issueAdmission || !checkedLabels ||
+            issueEvidenceDigest(priorOccurrenceEvidence(found.transfer, checkedLabels)) !== snapshot.issueAdmission.evidenceDigest) {
+          return { refusal: "The earlier occurrence's scope or work on this issue changed since the carry-over was admitted" };
+        }
+        // The Orchestrator applies it on the issue as it reads now: still an open issue. Its labels now
+        // and those the floors read go against the Human Required rules in force now, so a label added
+        // or a rule enabled since admission sends the issue to its owner instead.
+        const current = authority === "orchestrator" ? this.carryOverIssueFacts.get(occurrenceId)?.fact : undefined;
+        if (authority === "orchestrator" && (!current || current.number !== snapshot.additions[0] || current.kind !== "issue" || current.state !== "open")) {
+          return { refusal: "The issue is no longer an open issue" };
+        }
+        if (this.priorOccurrenceLabelRule(destination, [...checkedLabels, ...current?.labels ?? []])) {
+          return { refusal: "A Human Required issue label rule now covers this issue, so only its owner can add it" };
+        }
+        return { transfer: found.transfer };
+      } : undefined;
+      // Applying a carry-over needs the issue read just before it (resolveDescendantRequestWithIssueFacts).
+      // Without that read nothing is decided, and the change stays pending.
+      if (carried && authority === "orchestrator" && !this.carryOverIssueFacts.has(occurrenceId)) {
+        return fail("This carry-over must be applied with resolve_descendant_workflow_decision, which reads the issue's current state and labels first.", 409);
+      }
+      // The caller's commit deadline, checked again just before COMMIT: everything it took to get there
+      // counts, and a miss rolls back with the decision still pending. A refusal from inside the
+      // transaction revokes the decision only while the attempt is still in time.
+      const commitGuard = this.carryOverIssueFacts.has(occurrenceId) ? () => this.carryOverLate(occurrenceId) : undefined;
       const approved = this.db.approveCampaignIssueScope(occurrenceId, authority === "orchestrator" ? issueBoundary(currentChild)!.authorizedByUserId : actor.id, now,
-        authority === "orchestrator" ? actor.id : undefined);
+        authority === "orchestrator" ? actor.id : undefined, priorOccurrence, commitGuard);
+      if ("refusal" in approved && approved.retryable) return fail(approved.refusal, 409);
       if ("refusal" in approved) {
         this.revokeWorkflowDecision(decision, { reason: "approval_refused_stale", triggeredBy: actor });
         return fail(`${approved.refusal}. Refresh Campaign Status and request approval of a new exact proposal.`, 409);
@@ -17255,6 +17472,14 @@ export class SessionsService {
       // Every child's view reads the committed scope, including ordinary children that are not
       // scope participants and may work on an issue this change revoked (#3363).
       for (const id of [childSessionId, ...this.db.campaignDescendantIds(childSessionId)]) this.hub.sessionChangedById(id);
+      if (carried) {
+        // The earlier occurrence lost the issue in the same write: its runners store the narrower
+        // scope, and its views show the released work item and why.
+        this.log.info(JSON.stringify({ event: "campaign_issue_transferred", fromCampaignSessionId: carried.campaignSessionId,
+          toCampaignSessionId: childSessionId, occurrenceId, repository: snapshot.repository, issue: snapshot.additions[0] }));
+        void this.synchronizeCampaignIssueScope(carried.campaignSessionId);
+        for (const id of [carried.campaignSessionId, ...this.db.campaignDescendantIds(carried.campaignSessionId)]) this.hub.sessionChangedById(id);
+      }
       // From the campaign as it read before this approval, so the decisions it revoked are seen
       // leaving and reach the Orchestrator with their reason (#3916).
       this.publishCampaignAttentionTransition(currentParent);
@@ -17454,6 +17679,11 @@ export class SessionsService {
       if (held) return this.mergeHeld(child, occurrenceId, held);
     }
     if (normalized.data.category === "follow_up_issue_publication") {
+      const rootId = this.db.campaignRootForMember(child.id);
+      const publicationRoot = (rootId ? this.db.getSession(rootId) : null) ?? parent;
+      if (resolvedCampaignLaunchRepository(publicationRoot) === null) {
+        return fail("This campaign's recorded launch repositories disagree; inspect and restore the campaign before publishing.", 409);
+      }
       // Consuming is what hands an issue's creation to the requester's own login, so a publication
       // in another of the campaign's repositories never gets it (#4119). The approval still stands.
       if (this.publicationRoute(child, parent, normalized.data)) {
@@ -18792,6 +19022,14 @@ export class SessionsService {
       this.directOwnerSelfControlled(child, decision.category);
   }
 
+  /** Whether a Custom campaign root has neither an explicit `issueScope` nor a recorded
+   * `repositories` list (including a legacy root with a missing or unreadable campaign policy), so
+   * its direct follow-up publications must verify its registered checkout Location live (#4894, #5088). */
+  private customRootPublicationNeedsLiveLocation(session: SessionView): boolean {
+    const policy = session.orchestratorPolicy;
+    return policy?.control?.mode !== "full_control" && !policy?.issueScope && !policy?.repositories?.length;
+  }
+
   private requiresDirectLocationVerification(
     session: SessionView,
     category: WorkflowDecisionCategory,
@@ -18804,8 +19042,9 @@ export class SessionsService {
     if (!this.customRootOwnWorkSession(session, category)) return false;
     if (category === "pr_merge" || category === "merged_branch_deletion") return true;
     if (category !== "follow_up_issue_publication") return false;
+    if (resolvedCampaignLaunchRepository(session) === null) return false;
     if (decision?.authorityEvaluation?.verifiedLocationId) return true;
-    return campaignScopeRepositories(session).length === 0 &&
+    return this.customRootPublicationNeedsLiveLocation(session) &&
       Boolean(this.requesterForgeDecisionLocation(session));
   }
 
@@ -20156,6 +20395,13 @@ export class SessionsService {
     // as this server revocation (#3917). The read and the write below run without yielding.
     const current = this.db.workflowDecisionByOccurrence(decision.occurrenceId);
     if (current?.status !== "pending" && current?.status !== "approved") return;
+    // An Orchestrator carry-over in flight (#5162) revokes only in time: asked before, and again inside
+    // the revocation's transaction just before COMMIT, a late attempt rolls back and throws, and
+    // resolveDescendantRequestWithIssueFacts answers it with the decision still pending.
+    const carryOverGuard = this.carryOverIssueFacts.has(decision.occurrenceId)
+      ? () => this.carryOverLate(decision.occurrenceId) : undefined;
+    const late = carryOverGuard?.();
+    if (late) throw new WorkflowDecisionRevocationRolledBack(late);
     const now = Date.now();
     const controllerBefore = this.db.getSession(decision.controllingSessionId);
     const mergeCheck = scheduleMergeCheck && current.status === "approved" ? {
@@ -20163,7 +20409,7 @@ export class SessionsService {
       expiresAt: now + LIFECYCLE_MERGE_CHECK_WINDOW_MS,
       audit: () => this.recordWorkflowDecisionRevocation(current, cause, now, rationale),
     } : undefined;
-    this.db.markWorkflowDecisionRevoked(decision.occurrenceId, now, oweRestartNotice, false, mergeCheck);
+    this.db.markWorkflowDecisionRevoked(decision.occurrenceId, now, oweRestartNotice, false, mergeCheck, carryOverGuard);
     this.settleWorkflowDecisionPause(decision.sessionId, decision.occurrenceId, now);
     if (!mergeCheck) this.recordWorkflowDecisionRevocation(current, cause, now, rationale);
     this.hub.sessionChangedById(decision.sessionId);
@@ -21248,6 +21494,58 @@ export class SessionsService {
     });
   }
 
+  /** {@link resolveDescendantRequest}, first reading the issue a prior-occurrence carry-over adds
+   * through the destination's runner when the Orchestrator applies it (#5162). Its state and labels
+   * then are what the change is checked against: a Human Required label added since admission sends
+   * the issue to its owner. Nothing awaits between this read and the transaction that applies it.
+   *
+   * The caller is waiting on its own deadline (the runner tool's request, 30 seconds on a runner that
+   * predates a longer one), so the read is bounded well inside it. The commit deadline, on a monotonic
+   * clock from the start of the read, is checked inside the approval transaction, and inside any
+   * revocation of the decision, just before COMMIT: past it, or with the caller's connection already
+   * closed, that transaction rolls back and the decision stays pending. That check is the control
+   * plane's alone and promises nothing about the caller's clock: a write that commits in time can
+   * still reach a caller after its own deadline, or not at all. A caller therefore treats any transport
+   * error, a timeout included, as an unknown outcome and reads the decision with get_workflow_decision
+   * before trying again. */
+  async resolveDescendantRequestWithIssueFacts(
+    parentSessionId: string,
+    childSessionId: string,
+    occurrenceId: string,
+    resolution: DescendantRequestResolution,
+    canAccess: (sessionId: string) => boolean,
+    limits: { readMs?: number; commitMs?: number; abandoned?: () => boolean } = {},
+  ): Promise<ServiceResult<SessionView & { approvedAction?: WorkflowDecisionView["approvedAction"] }>> {
+    const { readMs = CARRY_OVER_FACTS_READ_MS, commitMs = CARRY_OVER_COMMIT_DEADLINE_MS, abandoned } = limits;
+    const decision = this.db.workflowDecisionByOccurrence(occurrenceId);
+    const snapshot = decision?.resourceSnapshot;
+    const root = this.db.getSession(childSessionId);
+    const carryOver = resolution.action === "resolve_workflow_decision" && resolution.outcome === "approve" && root &&
+      decision?.sessionId === childSessionId && decision.controllingSessionId === parentSessionId &&
+      canAccess(parentSessionId) && canAccess(childSessionId) && snapshot?.category === "campaign_issue_scope" &&
+      snapshot.lineage?.kind === "prior_occurrence" && snapshot.additions.length === 1;
+    if (!carryOver) return this.resolveDescendantRequest(parentSessionId, childSessionId, occurrenceId, resolution, canAccess);
+    const commitBy = performance.now() + commitMs;
+    const facts = await this.readLaunchIssueFacts(root, snapshot.repository, snapshot.additions[0]!, readMs);
+    if ("error" in facts) return fail(facts.error, 409);
+    // An early exit only; the check that decides runs inside the transaction, just before COMMIT. The
+    // read awaited, so another request may have settled the decision meanwhile: say what it is now.
+    if (performance.now() > commitBy || abandoned?.()) {
+      const now = this.db.workflowDecisionByOccurrence(occurrenceId)?.status;
+      return fail(now === "pending" ? CARRY_OVER_TOO_SLOW : "Reading the issue took too long, so this attempt applied nothing. " +
+        `The decision is now ${now ?? "gone"}; read it with get_workflow_decision before doing anything else.`, 409);
+    }
+    this.carryOverIssueFacts.set(occurrenceId, { fact: facts.fact, commitBy, ...(abandoned ? { abandoned } : {}) });
+    try {
+      return this.resolveDescendantRequest(parentSessionId, childSessionId, occurrenceId, resolution, canAccess);
+    } catch (error) {
+      if (error instanceof WorkflowDecisionRevocationRolledBack) return fail(error.message, 409);
+      throw error;
+    } finally {
+      this.carryOverIssueFacts.delete(occurrenceId);
+    }
+  }
+
   resolveDescendantRequest(
     parentSessionId: string,
     childSessionId: string,
@@ -21613,6 +21911,24 @@ export class SessionsService {
     }
   }
 
+  /** Fresh authorization at the runner's commit boundary, never inferred from a prior preview. */
+  authorizeProviderAuthenticationBaseline(runnerId: string, request: {
+    sessionId: string; recoveryRequestId: string; optionId: string; ownerUserId: string;
+  }): boolean {
+    if (![request.sessionId, request.recoveryRequestId, request.optionId, request.ownerUserId].every(
+      value => typeof value === "string" && value.length > 0 && value.length <= 256)) return false;
+    const session = this.db.getSession(request.sessionId);
+    const owner = this.db.sessionOwnerUser(request.sessionId);
+    const principal = owner && this.db.operatingHumanPrincipal(owner.userId, owner.organizationId);
+    return runnerSupportsProtocol(this.db.getRunner(runnerId)?.protocolVersion,
+      "providerAuthenticationBaselineTransition") && session?.runnerId === runnerId &&
+      session.status !== "stopped" && owner?.userId === request.ownerUserId && !!principal &&
+      this.db.canAccessSession(principal, request.sessionId) && session.pendingApproval?.kind === "authentication" &&
+      session.pendingApproval.requestId === request.recoveryRequestId &&
+      session.pendingApproval.options.some(option => option.optionId === request.optionId &&
+        option.optionId.startsWith("auth:baseline:"));
+  }
+
   approve(
     sessionId: string,
     requestId: string,
@@ -21783,6 +22099,17 @@ export class SessionsService {
       if (optionId !== null && !pending.options.some((option) => option.optionId === optionId)) {
         return fail("authentication action is not offered by the current recovery request", 409);
       }
+      const baselineAction = optionId?.startsWith("auth:baseline:") === true;
+      if (baselineAction) {
+        const owner = this.db.sessionOwnerUser(sessionId);
+        if (actor.kind !== "human" || !actor.id || resolvedByParentSessionId ||
+            owner?.userId !== actor.id || !canAccess(sessionId)) {
+          return fail("Only the current session owner can establish a recovery baseline.", 403);
+        }
+        const unsupported = this.capabilityFailure(session.runnerId,
+          "providerAuthenticationBaselineTransition", "explicit recovery baseline transitions");
+        if (unsupported) return unsupported;
+      }
       // Who chose this sign-in action (#2742): the runner names them on this session's outcome only,
       // never on the other sessions the same recovery completes automatically.
       const resolvedBy: PermissionResolver | undefined = actor.kind === "human" && actor.id && !resolvedByParentSessionId
@@ -21794,6 +22121,7 @@ export class SessionsService {
         requestId,
         optionId,
         ...(resolvedBy ? { resolvedBy } : {}),
+        ...(baselineAction && actor.id ? { providerBaselineOwnerUserId: actor.id } : {}),
       });
       if (!sent) return fail("runner is offline", 409);
       this.recordGovernanceAudit(session, pending, "resolution", optionId === null ? "dismissed" : "allowed", actor, now, { optionId });
@@ -21811,10 +22139,15 @@ export class SessionsService {
         const next = pending.kind === "cost_checkpoint"
           ? rulesFromSession(session).find((rule): rule is Extract<PolicyRule, { kind: "cost_checkpoint" }> => rule.kind === "cost_checkpoint")
           : undefined;
+        const fields = this.guardrailFields(session);
+        // A daily-only hold can outlive its UTC day. Releasing it after rollover must not
+        // opt this session out of future checks when there is nothing left to acknowledge.
+        const acknowledgeUnpriced = pending.kind === "cost_unpriced" &&
+          (!pending.requestId.startsWith(DAILY_UNPRICED_REQUEST_PREFIX) || fields.dailyBudget?.unpriced);
         const prospective: GuardrailFields = {
-          ...this.guardrailFields(session),
+          ...fields,
           ...(next ? { costCheckpointApprovedUsd: Math.max(session.costCheckpointApprovedUsd ?? 0, next.checkpointUsd) } : {}),
-          ...(pending.kind === "cost_unpriced" ? { costUnpricedAcknowledged: true } : {}),
+          ...(acknowledgeUnpriced ? { costUnpricedAcknowledged: true } : {}),
         };
         const holdFor = this.runnerHoldAfter(session, prospective);
         if (!this.rearmRunnerAfterCard(session, holdFor)) {
@@ -21822,7 +22155,7 @@ export class SessionsService {
           return fail("runner is offline", 409);
         }
         if (next) this.db.approveSessionCostCheckpoint(sessionId, next.checkpointUsd, now);
-        else if (pending.kind === "cost_unpriced") this.db.acknowledgeSessionCostUnpriced(sessionId, now);
+        else if (acknowledgeUnpriced) this.db.acknowledgeSessionCostUnpriced(sessionId, now);
         const remaining = removePendingRequest(this.db.getSession(sessionId)?.pendingApproval, pending.requestId);
         this.db.setPendingApproval(sessionId, remaining);
         // These cards never cancelled the provider turn: a session parked mid-turn is still
@@ -23473,11 +23806,23 @@ export class SessionsService {
    * inputs re-derived each call, so re-application is idempotent. Returns true if it gated.
    */
   /** The daily allowance and spend of the session's user owner, or of the user who launched an
-   * organization- or team-owned session (#3840), in an organization that set one. Four statements
-   * at most on the ingestion path: budget user, budget, today's sum, and the open live estimates. */
+   * organization- or team-owned session (#3840). Only a user owner meets the settled unpriced gate. */
   private dailyBudgetFor(sessionId: string): DailyBudget | null {
     const owner = this.db.sessionPersonalUser(sessionId);
-    return owner ? this.dailyBudgetForOwner(owner.organizationId, owner.userId) : null;
+    return owner ? this.dailyBudgetForOwner(owner.organizationId, owner.userId, owner.isOwner) : null;
+  }
+
+  /** Admission must recheck other sessions' spend even when this session has been idle. */
+  private dailyTurnError(session: SessionView): string | null {
+    const daily = this.dailyBudgetFor(session.id);
+    if (!daily) return null;
+    const reached = daily.spentUsd >= daily.budgetUsd;
+    if (!reached && (!daily.unpriced || session.costUnpricedAcknowledged)) return null;
+    this.gateOnPolicy(session.id, Date.now());
+    this.hub.sessionChangedById(session.id);
+    return reached
+      ? "daily budget reached — new turns pause until the day rolls over or an owner or admin raises it"
+      : "daily budget incomplete — some usage today has no rate. Choose Continue or Stop on the unpriced usage request.";
   }
 
   /** Whose daily allowance a new session in a scope meets: its user owner, else its launcher (#3840)
@@ -23493,8 +23838,13 @@ export class SessionsService {
     if (!scope) return null;
     const userId = this.scopeBudgetUserId(scope, launcherUserId);
     if (!userId) return null;
-    const daily = this.dailyBudgetForOwner(scope.organizationId, userId);
-    if (!daily || daily.spentUsd < daily.budgetUsd) return null;
+    const daily = this.dailyBudgetForOwner(scope.organizationId, userId, scope.owner.kind === "user");
+    if (!daily) return null;
+    if (daily.spentUsd < daily.budgetUsd) {
+      return daily.unpriced
+        ? "daily budget incomplete — some usage today has no rate. Continue applies only to an existing session. New sessions, including children and reviewers, must wait for the next UTC day or budget removal."
+        : null;
+    }
     return `daily budget reached — $${daily.spentUsd.toFixed(2)} of $${daily.budgetUsd.toFixed(2)} today${
       daily.includesEstimate ? ", including an estimate for running turns" : ""}; new sessions wait for the day to roll over or an owner or admin to raise it`;
   }
@@ -23502,14 +23852,16 @@ export class SessionsService {
   /** Today's settled spend plus the open live estimates of the owner's running Claude turns, which
    * no settled total includes yet (#3196), at micro-USD precision. The estimate is never accrued:
    * once the turns settle, the figure is the ledger's again. */
-  private dailyBudgetForOwner(organizationId: string, userId: string): DailyBudget | null {
+  private dailyBudgetForOwner(organizationId: string, userId: string, userOwned: boolean): DailyBudget | null {
     const budget = this.db.getUsageDailyBudget(organizationId).perUserUsd;
     if (budget == null || budget <= 0) return null;
-    const settled = this.db.userCostTodayUsd(organizationId, userId);
-    const live = this.db.ownerLiveCostUsd(organizationId, userId);
+    const now = Date.now();
+    const settled = this.db.userCostTodayUsd(organizationId, userId, now);
+    const unpriced = userOwned && this.db.userUsageUnpricedToday(organizationId, userId, now);
+    const live = this.db.ownerLiveCostUsd(organizationId, userId, now);
     return live > 0
-      ? { budgetUsd: budget, spentUsd: roundUsdMicros(settled + live), includesEstimate: true }
-      : { budgetUsd: budget, spentUsd: settled };
+      ? { budgetUsd: budget, spentUsd: roundUsdMicros(settled + live), includesEstimate: true, unpriced }
+      : { budgetUsd: budget, spentUsd: settled, unpriced };
   }
 
   /** The guardrail fields the rule builder reads for a session, including the owner's allowance. */
@@ -23523,7 +23875,7 @@ export class SessionsService {
    * run past a soft card (they still stop at the runner-owned thresholds). */
   private runnerHoldAfter(session: SessionView, fields: GuardrailFields): RunnerHoldKind | undefined {
     const rules = rulesFromSession(fields);
-    const ask = firstAsk(evaluatePolicies(this.policyInput(session, rules, "idle"), rules));
+    const ask = firstAsk(evaluatePolicies(this.policyInput(session, rules, fields.dailyBudget, "idle"), rules));
     if (!ask) return undefined;
     const hard = this.runnerTrips(session, ask);
     if (hard) return hard;
@@ -23536,10 +23888,9 @@ export class SessionsService {
    * without a rate count as unpriced usage rather than free. While a checkpoint is accounting the
    * window, its records are already in the settled cost, so the estimate is left out until the
    * window closes. The unpriced check costs a ledger read, so it runs only when a rule can act. */
-  private policyInput(s: SessionView, rules: readonly PolicyRule[], status = s.status): PolicyInput {
+  private policyInput(s: SessionView, rules: readonly PolicyRule[], daily?: DailyBudget | null, status = s.status): PolicyInput {
     const live = this.db.sessionLiveGuardrail(s.id);
-    // Recorded unpriced usage concerns the session's own budget and checkpoints; the daily budget
-    // fails closed only on a live request it would otherwise read as free (#3196).
+    // The session ledger spans all days. Only its own guardrails look beyond today.
     const ownCostGuardrail = (s.costBudgetUsd ?? 0) > 0 || (s.costCheckpointsUsd ?? []).some((usd) => usd > 0);
     const unpriced = rules.some((rule) => rule.kind === "cost_unpriced") &&
       ((ownCostGuardrail && this.db.sessionUsageUnpriced(s.id)) || live.unpriced);
@@ -23548,6 +23899,7 @@ export class SessionsService {
       costUsd: live.costUsd > 0 ? roundUsdMicros(s.costUsd + live.costUsd) : s.costUsd,
       toolCallCount: s.toolCallCount ?? 0,
       unpriced,
+      dailyUnpriced: daily?.unpriced,
       ...(live.costUsd > 0 ? { includesEstimate: true } : {}),
     };
   }
@@ -23597,15 +23949,15 @@ export class SessionsService {
   }
 
   /** The guardrail ask gateOnPolicy would park on right now, without parking. */
-  private pendingPolicyAsk(s: SessionView, softOnly = false) {
+  private pendingPolicyAsk(s: SessionView, softOnly = false, fields = this.guardrailFields(s)) {
     const occupied = pendingRequests(s.pendingApproval);
     // Typed workflow decisions and async questions do not block the provider turn. Soft
     // guardrails must park alongside them before the runner drains another queued prompt.
     if (occupied.some((request) => request.kind !== "workflow_decision" && !request.async)) return null;
-    const rules = rulesFromSession(this.guardrailFields(s));
+    const rules = rulesFromSession(fields);
     if (rules.length === 0) return null;
     // sessionView already computed the tool-call count when the guardrail is armed — don't re-query.
-    const ask = firstAsk(evaluatePolicies(this.policyInput(s, rules), rules));
+    const ask = firstAsk(evaluatePolicies(this.policyInput(s, rules, fields.dailyBudget), rules));
     if (!ask) return null;
     // A runner-enforced threshold armed on a live session is the runner's to trip: it receives
     // the threshold with the config write, cancels at the crossing, and settles into this gate.
@@ -23618,10 +23970,27 @@ export class SessionsService {
     if (this.enforceCampaignBudget(sessionId, now)) return true;
     const s = this.db.getSession(sessionId);
     if (!s) return false;
-    const ask = this.pendingPolicyAsk(s, softOnly);
+    const fields = this.guardrailFields(s);
+    const ask = this.pendingPolicyAsk(s, softOnly, fields);
+    // A session that already acknowledged live usage can still settle the first unpriced
+    // record of the day. Its acknowledgment cannot release another session's queue.
+    if (fanOut && (ask?.rule.kind === "daily_budget" || fields.dailyBudget?.unpriced)) {
+      const owner = this.db.sessionPersonalUser(sessionId);
+      if (owner) {
+        const unpricedOnly = ask?.rule.kind !== "daily_budget";
+        for (const siblingId of this.db.listOpenSessionIdsForOwner(owner.organizationId, owner.userId, unpricedOnly)) {
+          if (siblingId !== sessionId) this.gateOnPolicy(siblingId, now, false);
+        }
+      }
+    }
     if (!ask) return false;
     const occupied = pendingRequests(s.pendingApproval);
     const approval = approvalForDecision(ask, sessionId, now);
+    if (ask.rule.kind === "cost_unpriced" && fields.dailyBudget?.unpriced) {
+      // Persist the source across restarts so a stale daily card can clear without granting
+      // a session-wide waiver. Any separate session guardrail is rechecked on Continue.
+      approval.requestId = `${DAILY_UNPRICED_REQUEST_PREFIX}${sessionId}:${now}`;
+    }
     if (ask.rule.kind === "cost_budget" && s.assistantThreadBudget) {
       approval.title = "The Assistant thread budget has been reached. Change it in Thread Settings to continue.";
       approval.options = approval.options.filter((option) => option.optionId !== "continue");
@@ -23633,17 +24002,6 @@ export class SessionsService {
     let combined = approval;
     for (const request of occupied) combined = appendPendingApproval(combined, request);
     this.db.setPendingApproval(sessionId, combined);
-    // The daily allowance is the owner's, not this session's: every other live session they own or
-    // launched (#3840) is parked now, before a queued turn elsewhere can dequeue behind the breach.
-    if (ask.rule.kind === "daily_budget" && fanOut) {
-      const owner = this.db.sessionPersonalUser(sessionId);
-      if (owner) {
-        // One bounded pass from the session that crossed the line; siblings never fan out again.
-        for (const siblingId of this.db.listOpenSessionIdsForOwner(owner.organizationId, owner.userId)) {
-          if (siblingId !== sessionId) this.gateOnPolicy(siblingId, now, false);
-        }
-      }
-    }
     this.db.updateSessionStatus(sessionId, "input_required", now);
     this.recordGovernanceAudit(s, approval, "policy_decision", "asked", { kind: "policy", id: ask.rule.kind }, now, {
       policyRule: ask.rule,
@@ -26234,6 +26592,7 @@ export class SessionsService {
 
 type RunnerHoldKind = RunnerGuardrailKind | "control_plane";
 
+const DAILY_UNPRICED_REQUEST_PREFIX = "daily-unpriced:";
 type DailyBudget = NonNullable<GuardrailFields["dailyBudget"]>;
 
 /** A sum of float USD amounts at the ledger's micro-USD precision, so ten $0.01 requests reach a

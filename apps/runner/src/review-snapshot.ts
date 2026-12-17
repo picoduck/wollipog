@@ -18,7 +18,8 @@ import { randomBytes, randomUUID, createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, realpathSync, renameSync, rmSync, symlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
-  campaignRepositoryLocation, REVIEW_SNAPSHOT_REFUSAL, retryableReviewSnapshotFailure, type ReviewSnapshotFailure,
+  AMBIGUOUS_REVIEW_WORKTREE, campaignRepositoryLocation, missingReviewWorktreeReason, REVIEW_REPOSITORY_MISMATCH,
+  REVIEW_SNAPSHOT_REFUSAL, retryableReviewSnapshotFailure, type ReviewSnapshotFailure,
 } from "@wollipog/protocol";
 import { githubSlug, parseForgeRemote } from "./git-ops.js";
 import type { ReviewTools } from "./review-trust.js";
@@ -207,7 +208,9 @@ export async function bindPullRequestScope(input: {
     // GitLab: the origin names exactly this host and project; glab proves both.
     : remote?.host.toLowerCase() === named!.host.toLowerCase() &&
       remote.project.toLowerCase() === named!.project.toLowerCase();
-  if (!sameRepository) refuseReview("the pull request is not this session's open, same-repository pull request");
+  if (!sameRepository) {
+    refuseReview(remote ? REVIEW_REPOSITORY_MISMATCH : "the pull request is not this session's open, same-repository pull request");
+  }
   if (named!.forge === "github" && !tools.gh) refuseReview("the runner is missing a trusted gh for GitHub reviews");
   if (named!.forge === "gitlab" && !tools.glab) refuseReview("the runner is missing a trusted glab for GitLab reviews");
   // The origin is session-writable. Never send glab credentials to a self-managed host the
@@ -220,9 +223,13 @@ export async function bindPullRequestScope(input: {
     ? input.pullRequest(tools.gh!, repository, request.number, env)
     : input.mergeRequest!(tools.glab!, named!.host, named!.project, request.number, env))
     .catch((error: unknown) => { throw forgeSnapshotFailure("forge_read", error); });
-  if (pr.state !== "open" || pr.baseRepository.toLowerCase() !== repository.toLowerCase() ||
-      (request.mode !== "contributor" && pr.headRepository.toLowerCase() !== repository.toLowerCase())) {
+  if (pr.state !== "open") refuseReview("the pull request is not open");
+  if (pr.baseRepository.toLowerCase() !== repository.toLowerCase()) {
     refuseReview("the pull request is not this session's open, same-repository pull request");
+  }
+  if (request.mode !== "contributor" && pr.headRepository.toLowerCase() !== repository.toLowerCase()) {
+    refuseReview(pr.headRepository ? "the pull request's head branch belongs to a different repository" :
+      "the pull request is not this session's open, same-repository pull request");
   }
   if (request.mode === "contributor") {
     if (!reviewRepository(pr.headRepository)) throw new ReviewSnapshotPreparationError("scope_binding", "invalid_repository");
@@ -241,7 +248,8 @@ export async function bindPullRequestScope(input: {
     return { repoPath, commonDir, branch: "", pullRequest: pr, forgeUrl, contributorRef };
   }
   const matches = meta!.worktrees!.filter((candidate) => candidate.branch === pr.headRef);
-  if (matches.length !== 1) refuseReview("the pull request is not this session's open, same-repository pull request");
+  if (matches.length === 0) refuseReview(missingReviewWorktreeReason(pr.headRef));
+  if (matches.length > 1) refuseReview(AMBIGUOUS_REVIEW_WORKTREE);
   const worktree = matches[0]!;
   // A worktree a Location switch reused in place (#4138) is the session's own through the same
   // verified-Location identity as a created one; it is proven registered again below.

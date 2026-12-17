@@ -211,8 +211,14 @@ Only counts, duration, retry index, state and SHA-256 identities are emitted;
 test titles, errors, stdout, inputs, screenshots and attachments are excluded.
 No artifact upload or additional CI run is introduced.
 
-The projection keeps the slowest 20 files and tests, at most 5,000 file accumulators,
-and an explicit truncation flag. Node file duration sums outermost tests/suites to
+The projection keeps up to 20 slowest Node file rows or 120 slowest browser file
+rows, and up to 20 slowest test rows for either suite. `fileCount` records the
+number of accumulated files before the file rows are sliced, with at most 5,000
+file accumulators; `truncated` flags overflow of that accumulator limit, not the
+file-row slice. Older projections may omit `fileCount`; when present, the parser
+requires it to be at least the number of reported file rows. A bounded file-row
+list does not necessarily contain the full file inventory.
+Node file duration sums outermost tests/suites to
 avoid counting nested execution twice; individual test durations are inclusive.
 Browser file duration sums observed test attempts, including retries; this is not
 wall time. Retry-only test counts describe passing retry attempts, including
@@ -225,7 +231,7 @@ complete test inventory or a source of failure text.
 
 The optional bounded reliability projection and its offline triage report are
 documented in [CI Reliability Triage](ci-reliability-triage.md). It preserves
-fast failure identities independently of the slowest-20 timing sample, with
+fast failure identities independently of the slowest-20 test timing sample, with
 explicit overflow; it never grants merge or quarantine authority.
 
 File IDs hash repository-relative POSIX paths. Resolve them at the exact suite

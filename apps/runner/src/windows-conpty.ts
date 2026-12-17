@@ -20,6 +20,7 @@ import { Socket } from "node:net";
 import { Worker } from "node:worker_threads";
 import { RUNNER_CREDENTIAL_ENVIRONMENT } from "./env-security.js";
 import { trackPendingKill } from "./spawn.js";
+import { scrubPackageManagerEnvironment } from "./package-manager-environment.js";
 
 const requireFromHere = createRequire(typeof __filename === "string" ? __filename : import.meta.url);
 const CONPTY_ASSET = "node-pty/conpty.node";
@@ -139,7 +140,7 @@ export function windowsEnvironmentForLaunch(
   const runnerOnly = new Set(RUNNER_CREDENTIAL_ENVIRONMENT.map((key) => key.toLowerCase()));
   const scrubbed = new Set([...RUNNER_CREDENTIAL_ENVIRONMENT, ...scrubInheritedEnv].map((key) => key.toLowerCase()));
   const merged = new Map<string, [string, string]>();
-  for (const [key, value] of Object.entries(inherited)) {
+  for (const [key, value] of Object.entries(scrubPackageManagerEnvironment(inherited, "win32"))) {
     if (value === undefined || scrubbed.has(key.toLowerCase())) continue;
     merged.set(key.toLowerCase(), [key, value]);
   }

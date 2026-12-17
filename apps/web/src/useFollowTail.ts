@@ -70,6 +70,8 @@ export interface UseFollowTailOptions {
 export interface FollowTailApi {
   state: FollowTailState;
   isFollowing: boolean;
+  /** Synchronous even between a scroll gesture and the next React commit. */
+  isFollowingNow: () => boolean;
   /** Rows appended since the reader left the tail; 0 while following. */
   newRowCount: number;
   /** Whether the transcript overflows at all. One that cannot scroll is at its latest message, so
@@ -752,6 +754,7 @@ export function useFollowTail({
   const getInitialAnchor = useCallback(() =>
     stateRef.current === "following" ? null : anchorRef.current, []);
 
+  const isFollowingNow = useCallback(() => stateRef.current === "following", []);
   const currentState = stateRef.current;
   // A position restored away from the tail has no detach moment: its first loaded rows are the
   // baseline, so reopening a session never reports its whole history as new.
@@ -765,6 +768,7 @@ export function useFollowTail({
   return {
     state: currentState,
     isFollowing: currentState === "following",
+    isFollowingNow,
     newRowCount,
     canScroll,
     pause,

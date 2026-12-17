@@ -20,6 +20,13 @@ const VERSION = "0.28.0";
 const REPO = "picoduck/wollipog";
 const TAG = "v0.28.0";
 
+test("desktop bundle targets stay within the verified release package inventory", () => {
+  const config = JSON.parse(readFileSync(new URL("../apps/desktop/src-tauri/tauri.conf.json", import.meta.url), "utf8"));
+  // Tauri 2.13 adds Pacman to `all`. Supporting another format also requires updating
+  // release asset counts, checksums, signatures and native package validation.
+  assert.deepEqual([...config.bundle.targets].sort(), ["app", "appimage", "deb", "dmg", "msi", "nsis", "rpm"]);
+});
+
 /**
  * A minisign key pair, encoded the way `tauri signer generate` and the bundler encode them, so the
  * verifier is tested against the real format rather than against its own parser's idea of it.

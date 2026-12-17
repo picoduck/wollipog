@@ -8,7 +8,7 @@ import { join } from "node:path";
 import type { AgentDefinition } from "@wollipog/protocol";
 import { linuxNoReplaceRename } from "./linux-skill-rename.js";
 import { adoptMachineSkill, type SkillAdoptionOptions } from "./skill-adoption.js";
-import { listSkillAdoptionRecovery } from "./skill-adoption-recovery.js";
+import { listSkillAdoptionRecoveryWithWsl } from "./skill-adoption-recovery.js";
 import { MachineSkillSnapshots } from "./skill-snapshots.js";
 import { cacheSkillSyncEntry, reconcileSkills } from "./skills.js";
 
@@ -232,14 +232,14 @@ test("a runner that cannot refuse to replace rejects adoption before creating a 
   assert.deepEqual(f.backups(), []);
 });
 
-test("a filesystem without a no-replace move stops with only the intent-only journal", linux, (t) => {
+test("a filesystem without a no-replace move stops with only the intent-only journal", linux, async (t) => {
   const f = fixture(t);
   f.options.noReplaceRename = () => () => { throw new Error("EINVAL"); };
   const result = adoptMachineSkill(f.options);
   assert.equal(result.status, "recovery_required", JSON.stringify(result));
   assert.ok(fs.lstatSync(f.source).isDirectory());
   assert.deepEqual(fs.readdirSync(join(f.parent, f.backups()[0]!)), ["intent.json"]);
-  assert.deepEqual(listSkillAdoptionRecovery(f.home, f.dataDir, agents).operations.map((entry) => entry.state),
+  assert.deepEqual((await listSkillAdoptionRecoveryWithWsl(f.home, f.dataDir, agents, [], undefined)).operations.map((entry) => entry.state),
     ["intent_only"]);
 });
 

@@ -11,8 +11,10 @@ import type {
   WaitForTerminalExitResponse,
 } from "@agentclientprotocol/sdk";
 import type { AgentContext } from "@wollipog/protocol";
+import { quote } from "shell-quote";
 import { runContextCommand } from "./context-command.js";
 import { sensitiveEnvironmentName } from "./env-security.js";
+import { commandTargetsManagedWorktree, type ManagedWorktreeProtection } from "./managed-worktree-protection.js";
 import {
   killTreeAndWait,
   spawnAgent,
@@ -289,7 +291,11 @@ export class AcpTerminalService {
     private readonly fs: AcpFilesystemService,
     private readonly context: AgentContext = nativeContext,
     private readonly isolation?: SpawnIsolation,
-    deps: { spawn?: typeof spawnAgent; cgroup?: import("./linux-cgroup.js").LinuxCgroupGroup } = {},
+    private readonly deps: {
+      spawn?: typeof spawnAgent;
+      cgroup?: import("./linux-cgroup.js").LinuxCgroupGroup;
+      managedWorktreeProtections?: () => readonly ManagedWorktreeProtection[];
+    } = {},
   ) {
     const spawn = deps.spawn ?? spawnAgent;
     this.spawn = (options) => deps.cgroup ? deps.cgroup.run(() => spawn(options)) : spawn(options);
@@ -318,6 +324,14 @@ export class AcpTerminalService {
         throw new Error("ACP terminal arguments cannot contain newlines for Windows command shims");
       }
       const outputLimit = normalizeOutputLimit(params.outputByteLimit);
+      const protections = this.deps.managedWorktreeProtections?.();
+      if (protections?.length) {
+        // ACP supplies argv. Preserve those boundaries for the shared shell-text classifier.
+        const refusal = commandTargetsManagedWorktree(
+          quote([launch.command, ...args]), cwd, protections, { ...process.env, ...env }, { persistentShell: false },
+        );
+        if (refusal) throw new Error(refusal);
+      }
       // One owner per terminal: releasing one terminal must not end another's retained work.
       const descendantOwner = {};
       const child = this.spawn({

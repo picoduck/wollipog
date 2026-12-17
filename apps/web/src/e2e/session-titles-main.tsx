@@ -124,6 +124,7 @@ const client = createApiClient({
     const method = init?.method ?? "GET";
     const body = typeof init?.body === "string" ? JSON.parse(init.body) as Record<string, unknown> : {};
     if (path === "/api/artifact-upload-settings") return respond({ preference: "manual" });
+    if (path === "/api/agent-question-settings") return respond({ preference: "structured" });
     if (!path.startsWith("/api/session-naming")) return respond({ error: "Not supported in synthetic fixture" }, 404);
     if (method === "GET") {
       if (params.get("fail") === "load") throw new TypeError("Failed to fetch");

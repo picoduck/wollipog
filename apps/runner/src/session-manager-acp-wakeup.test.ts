@@ -858,7 +858,7 @@ test("ACP wakeup during prompt preparation does not suppress the upcoming turn's
     const sessionId = "s_acp_wakeup_pre_submit";
     await manager.start(acpSpec(sessionId, repo));
     const internals = manager as unknown as {
-      persistedWorktreeFailure: (meta: unknown, path: string, branch: string) => Promise<string | null>;
+      persistedWorktreeFailure: SessionManager["persistedWorktreeFailure"];
       configuredProjectPaths: string[];
       active: Map<string, {
         running: boolean;

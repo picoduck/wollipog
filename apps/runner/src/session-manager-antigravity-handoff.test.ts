@@ -6,16 +6,22 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { execFileSync } from "@wollipog/test-support/bounded-child-process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DriverCallbacks, DriverOptions } from "./drivers/driver.js";
-import { SessionManager } from "./session-manager.js";
+import type { AcpMcpServerConfig } from "@wollipog/protocol";
+import { resolveAcpSessionContext } from "./acp-session-context.js";
+import { resolveExecutionIsolation } from "./execution-isolation.js";
+import { SessionManager, type AcpContextResolver } from "./session-manager.js";
 import { SessionStore, type SessionMeta } from "./session-store.js";
 
 async function launchWith(conversationCwd: "elsewhere" | "here" | "unknown", profile: "antigravity" | "none" = "antigravity",
   behavior: { failFresh?: boolean; captureDuringNewSession?: boolean; failMarkerClear?: "always" | "once";
-    campaignConfig?: SessionMeta["config"] } = {}) {
+    campaignConfig?: SessionMeta["config"]; fullControlChild?: boolean;
+    /** The runner's boundary resolver for the launch and for later broker calls. */
+    isolation?: typeof resolveExecutionIsolation;
+    acpContext?: { resolve: AcpContextResolver; recorded: SessionMeta["acpSessionContext"]; overrides?: SessionMeta["acpSessionOverrides"] } } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "wollipog-antigravity-handoff-")));
   const repoPath = join(root, "repo");
   execFileSync("git", ["init", "-q", repoPath]);
@@ -35,6 +41,23 @@ async function launchWith(conversationCwd: "elsewhere" | "here" | "unknown", pro
     ...(conversationCwd === "elsewhere" ? { providerConversationCwd: elsewhere }
       : conversationCwd === "here" ? { providerConversationCwd: repoPath } : {}),
   };
+  if (behavior.fullControlChild) {
+    // Full Control launches only in its generated managed worktree, beside a configured "wollipog" server.
+    const worktreePath = join(root, "worktree");
+    execFileSync("git", ["-C", repoPath, "worktree", "add", "-q", "-b", "agent/s1", worktreePath]);
+    const baseCommit = execFileSync("git", ["-C", repoPath, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+    Object.assign(meta, {
+      antigravityFullControlChild: true, worktreePath, worktreeBranch: "agent/s1", providerConversationCwd: worktreePath,
+      worktrees: [{ id: "generated", path: worktreePath, branch: "agent/s1", source: "created", baseCommit }],
+      acpSessionContext: { mcpServers: [{ type: "stdio", name: "wollipog", command: "configured-wollipog" }] },
+    } satisfies Partial<SessionMeta>);
+  }
+  if (behavior.acpContext) {
+    Object.assign(meta, {
+      acpSessionContext: behavior.acpContext.recorded,
+      acpSessionOverrides: behavior.acpContext.overrides,
+    } satisfies Partial<SessionMeta>);
+  }
   store.create(meta);
   store.appendEvent("s1", { kind: "user_message", text: "Remember the code word HERON-42." });
   store.appendEvent("s1", { kind: "agent_message", text: "Noted" });
@@ -89,20 +112,26 @@ async function launchWith(conversationCwd: "elsewhere" | "here" | "unknown", pro
       setConfig: () => {}, resolvePermission: () => false, agentSessionId: () => options.resumeId ?? "conv-b",
     };
   };
+  const logs: string[] = [];
   const manager = new SessionManager(
-    () => {}, () => {}, store, "runner", undefined, factory as never, join(root, "state"), 2,
-    undefined, undefined, { agentLimits: {}, agentWeights: {} },
-    { mode: "provider", network: "inherit" }, async () => undefined,
+    () => {}, (line: string) => { logs.push(line); }, store, "runner", undefined, factory as never, join(root, "state"), 2,
+    undefined, behavior.acpContext?.resolve, { agentLimits: {}, agentWeights: {} },
+    { mode: "provider", network: "inherit" }, behavior.isolation ?? (async () => undefined),
     async () => {}, async () => {}, async () => {}, undefined, [],
-    () => profile === "antigravity" ? { acpCompatibility: { profile: "antigravity" as const, resumable: true } } : undefined,
+    () => profile === "antigravity" ? { acpCompatibility: { profile: "antigravity" as const, resumable: true },
+      ...(behavior.fullControlChild ? { antigravityMcp: { type: "stdio" as const, name: "wollipog", command: "runner",
+        args: ["--agent-control-mcp"] } } : {}) } : undefined,
   );
   internals = manager;
+  // The real proof needs a bubblewrap-protected worktree; this fixture covers only what the launch registers.
+  if (behavior.fullControlChild) internals.proveAntigravityCampaignBroker = async () => {};
   assert.equal(await internals.acquireAdmission("s1"), true);
   const ok = await internals.launch(store.readMeta("s1"), "conv-a");
   const stderr = store.readEvents("s1").filter((event) => event.payload.kind === "stderr")
     .map((event) => (event.payload as { text: string }).text);
   return {
     ok, options: launched[0], meta: store.readMeta("s1"), stderr, repoPath, elsewhere, launched, callbacks, patches, store, captured,
+    manager, internals, logs,
     /** An ordinary prompt through the manager, settled. */
     promptAndSettle: async (text: string) => {
       assert.equal(manager.prompt("s1", text), true);
@@ -152,6 +181,7 @@ test("a conversation created in another folder continues fresh in this one, seed
   try {
     assert.equal(f.ok, true);
     assert.equal(f.options?.resumeId, undefined, "agy would keep running commands in the old folder");
+    assert.equal(f.options?.acpResumedConversationCwd, undefined, "a fresh conversation proves its own folder");
     const handoff = f.options?.acpConversationHandoff ?? "";
     assert.match(handoff, new RegExp(`moved from ${f.elsewhere} to ${f.repoPath}`, "u"));
     assert.match(handoff, /user: Remember the code word HERON-42\.\nassistant: Noted, HERON-42\./u);
@@ -258,6 +288,7 @@ test("a handoff not yet delivered survives the replacement's parking or a runner
     // and the conversation so far must still reach it.
     const again = await f.relaunch();
     assert.equal(again.resumeId, "conv-b", "the replacement conversation is resumed, not replaced again");
+    assert.equal(again.acpResumedConversationCwd, f.repoPath, "the resume carries the folder conv-b was created in");
     assert.match(again.acpConversationHandoff ?? "", /user: Remember the code word HERON-42\./u);
     // Delivered: the agent accepted the prompt that carried it.
     f.callbacks.at(-1)!.onConversationHandoffDelivered?.();
@@ -281,8 +312,214 @@ for (const [name, conversationCwd, profile] of [
       assert.equal(f.options?.resumeId, "conv-a");
       assert.equal(f.options?.acpConversationHandoff, undefined);
       assert.equal(f.meta?.agentSessionId, "conv-a");
+      // Only a recorded folder reaches the client, which vouches for it only when it equals the cwd.
+      assert.equal(f.options?.acpResumedConversationCwd,
+        conversationCwd === "here" ? f.repoPath : conversationCwd === "elsewhere" ? f.elsewhere : undefined);
     } finally {
       f.cleanup();
     }
   });
 }
+
+test("a Full Control Antigravity child registers its Agent Control server under a fresh per-launch name", async () => {
+  const f = await launchWith("here", "antigravity", { fullControlChild: true });
+  try {
+    assert.equal(f.ok, true);
+    const options = f.options;
+    assert.ok(options);
+    const own = options.acpAgentControlServerName;
+    assert.match(own ?? "", /^wollipog[0-9a-f]{16}$/u);
+    assert.equal(options.acpCompatibility?.campaignOperationAttestation, true);
+    const servers = options.acpSessionContext?.mcpServers ?? [];
+    assert.deepEqual(servers.map(({ name }) => name), ["wollipog", own]);
+    // The configured server keeps its name, so the delegated exemption never matches its calls.
+    assert.deepEqual(servers[0], { type: "stdio", name: "wollipog", command: "configured-wollipog" });
+    assert.deepEqual(servers[1], { type: "stdio", name: own, command: "runner", args: ["--agent-control-mcp"] });
+  } finally { f.cleanup(); }
+});
+
+/** A session started from the example config before its placeholder was disabled recorded the
+ * enabled entry; agy then skipped it, but an agy that advertises HTTP MCP would resolve its secret. */
+const RECORDED_PLACEHOLDER: AcpMcpServerConfig = {
+  type: "http", name: "company-docs", url: "https://mcp.example.com/rpc",
+  headers: { Authorization: { fromEnv: "COMPANY_MCP_AUTH" } },
+};
+const SESSION_OVERRIDE: AcpMcpServerConfig = { type: "stdio", name: "session-tools", command: "/usr/bin/session-mcp" };
+const exampleMcpServers = () => (JSON.parse(readFileSync(new URL("../../../runner.config.example.json", import.meta.url), "utf8")) as {
+  mcpServers: AcpMcpServerConfig[];
+}).mcpServers;
+/** The runner's own resolver (index.ts): runner scope, session overrides, and directory policy,
+ * here with no directory granted. */
+const runnerResolver = (runner: AcpMcpServerConfig[], calls: unknown[] = [], workspace: AcpMcpServerConfig[] = []): AcpContextResolver =>
+  (spec, options) => {
+    calls.push(spec);
+    return resolveAcpSessionContext({
+      runner, workspace, session: spec.acpSessionContext, additionalDirectoryGrants: [], additionalDirectoriesEnabled: true,
+      context: spec.context, uncappedServerInventory: options?.uncappedServerInventory,
+    });
+  };
+
+test("a relaunch applies the current example config, so a recorded placeholder MCP server is not passed again", async () => {
+  const resolved: unknown[] = [];
+  const f = await launchWith("here", "antigravity", { acpContext: {
+    resolve: runnerResolver(exampleMcpServers(), resolved),
+    recorded: { mcpServers: [RECORDED_PLACEHOLDER, SESSION_OVERRIDE] },
+    overrides: { mcpServers: [SESSION_OVERRIDE] },
+  } });
+  try {
+    assert.equal(f.ok, true);
+    assert.equal(f.options?.resumeId, "conv-a");
+    assert.deepEqual(f.options?.acpSessionContext, { mcpServers: [SESSION_OVERRIDE] },
+      "the session's own override stays; the placeholder the config now disables is dropped");
+    assert.deepEqual(resolved, [{ workspaceId: "repo", agentId: "google-antigravity", context: { kind: "native" },
+      acpSessionContext: { mcpServers: [SESSION_OVERRIDE] } }]);
+    const again = await f.relaunch();
+    assert.deepEqual(again.acpSessionContext, { mcpServers: [SESSION_OVERRIDE] });
+  } finally { f.cleanup(); }
+});
+
+test("a revoked directory grant cannot keep a disabled placeholder; recorded directories stay as they were", async () => {
+  const f = await launchWith("here", "antigravity", { acpContext: {
+    resolve: runnerResolver(exampleMcpServers()),
+    recorded: { mcpServers: [RECORDED_PLACEHOLDER, SESSION_OVERRIDE], additionalDirectories: ["/srv/revoked"] },
+    overrides: { mcpServers: [SESSION_OVERRIDE], additionalDirectories: ["/srv/revoked"] },
+  } });
+  try {
+    assert.equal(f.ok, true);
+    assert.deepEqual(f.options?.acpSessionContext, { additionalDirectories: ["/srv/revoked"], mcpServers: [SESSION_OVERRIDE] });
+  } finally { f.cleanup(); }
+});
+
+test("a conversation that recorded no MCP servers, such as an adopted one, gains none from runner defaults", async () => {
+  const calls: unknown[] = [];
+  const f = await launchWith("here", "antigravity", { acpContext: {
+    resolve: runnerResolver([{ type: "stdio", name: "runner-tool", command: "/usr/bin/runner-mcp", env: { TOKEN: { fromEnv: "UNSET_TOKEN" } } }], calls),
+    recorded: undefined,
+  } });
+  try {
+    assert.equal(f.ok, true);
+    assert.equal(f.options?.acpSessionContext, undefined);
+    assert.deepEqual(calls, []);
+  } finally { f.cleanup(); }
+});
+
+test("a relaunch whose MCP servers the current policy rejects keeps the recorded context", async () => {
+  const f = await launchWith("here", "antigravity", { acpContext: {
+    resolve: () => { throw new Error("ACP MCP server 'session-tools' contains unsupported fields"); },
+    recorded: { mcpServers: [SESSION_OVERRIDE] },
+    overrides: { mcpServers: [SESSION_OVERRIDE] },
+  } });
+  try {
+    assert.equal(f.ok, true);
+    assert.deepEqual(f.options?.acpSessionContext, { mcpServers: [SESSION_OVERRIDE] });
+  } finally { f.cleanup(); }
+});
+
+test("a merged inventory above the enabled-server ceiling still drops the disabled placeholder", async () => {
+  // Each scope passes config validation alone; together they hold 33 enabled servers.
+  const many = Array.from({ length: 32 }, (_, index): AcpMcpServerConfig =>
+    ({ type: "stdio", name: `runner-${index}`, command: `/usr/bin/runner-${index}` }));
+  const f = await launchWith("here", "antigravity", { acpContext: {
+    resolve: runnerResolver([...exampleMcpServers(), ...many], [],
+      [{ type: "stdio", name: "workspace-tool", command: "/usr/bin/workspace-tool" }]),
+    recorded: { mcpServers: [RECORDED_PLACEHOLDER, SESSION_OVERRIDE] },
+    overrides: { mcpServers: [SESSION_OVERRIDE] },
+  } });
+  try {
+    assert.equal(f.ok, true);
+    assert.deepEqual(f.options?.acpSessionContext, { mcpServers: [SESSION_OVERRIDE] });
+  } finally { f.cleanup(); }
+});
+
+test("a recorded server name now defined by another scope takes its current definition", async () => {
+  const workspaceDocs: AcpMcpServerConfig = {
+    type: "http", name: "company-docs", url: "https://docs.internal.example/mcp",
+    headers: { Authorization: { fromEnv: "WORKSPACE_DOCS_AUTH" } },
+  };
+  const f = await launchWith("here", "antigravity", { acpContext: {
+    resolve: runnerResolver(exampleMcpServers(), [], [workspaceDocs]),
+    recorded: { mcpServers: [RECORDED_PLACEHOLDER] },
+  } });
+  try {
+    assert.equal(f.ok, true);
+    assert.deepEqual(f.options?.acpSessionContext, { mcpServers: [workspaceDocs] });
+    assert.doesNotMatch(JSON.stringify(f.options?.acpSessionContext), /COMPANY_MCP_AUTH/u);
+  } finally { f.cleanup(); }
+});
+
+/** The real boundary resolver, with bubblewrap discovered at its system path (nothing is spawned)
+ * and the runner's HOME replaced by a temporary one: agy's state and the managed caches it prepares
+ * stay inside the fixture. The session store keeps no launch environment, so HOME comes from here. */
+type IsolationState = NonNullable<Parameters<typeof resolveExecutionIsolation>[3]>;
+function recordingResolver(calls: IsolationState[], fail?: (call: number) => Error | undefined) {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "wollipog-antigravity-home-")));
+  const resolve: typeof resolveExecutionIsolation = async (policy, context, deps, state) => {
+    if (state) calls.push(state);
+    const failure = fail?.(calls.length);
+    if (failure) throw failure;
+    return resolveExecutionIsolation(policy, context, {
+      ...deps, platform: "linux", uid: () => 1000,
+      nativeHome: () => home, nativeEnvironment: () => ({ ...process.env, HOME: home }),
+      resolveNative: async () => ({ path: "/usr/bin/bwrap", via: "path", launch: { command: "/usr/bin/bwrap", args: [] } }),
+    }, state);
+  };
+  return { resolve, home, cleanup: () => rmSync(home, { recursive: true, force: true }) };
+}
+
+const LINUX_ONLY = { skip: process.platform === "linux" ? false : "managed worktrees use Linux bubblewrap" };
+
+test("a Full Control child's confined command resolves the boundary its Antigravity launch verified", LINUX_ONLY, async (t) => {
+  // A runner without its own isolation mode (provider) protects the managed worktree with bubblewrap
+  // and preserves agy's state directory, which only Antigravity's verified profile names (#4973).
+  const calls: IsolationState[] = [];
+  const resolver = recordingResolver(calls);
+  t.after(resolver.cleanup);
+  const f = await launchWith("here", "antigravity", { fullControlChild: true, isolation: resolver.resolve });
+  try {
+    assert.equal(f.ok, true);
+    const worktreePath = f.meta!.worktreePath!;
+    // An agent turn is in flight, as it is when agy calls the tool.
+    f.internals.active.get("s1").providerInitiatedTurnActive = true;
+    const answer = await f.manager.runConfinedCampaignCommand({
+      type: "run_campaign_command", requestId: "r1", sessionId: "s1", worktreePath,
+      // A directory that does not exist stops the broker before it spawns anything.
+      input: { command: "git diff -- README.md", directory: "missing" },
+    });
+    assert.equal(answer.result.outcome, "refused");
+    // The broker's own refusal: the boundary was prepared and the command reached the broker.
+    assert.match((answer.result as { reason: string }).reason,
+      /^A confined command requires a protected native Linux worktree and a usable runner sandbox\. Check: /u,
+      f.logs.filter((line) => line.includes("campaign_command_failed")).join("\n"));
+    assert.equal(calls.length, 2);
+    for (const state of calls) {
+      assert.equal(state.preserveProviderHome, true);
+      assert.equal(state.antigravityTerminalHelper, true);
+      assert.equal(state.protectedWorktree?.path, worktreePath);
+    }
+    // agy's preserved state lives in the fixture's HOME, never the test runner's.
+    assert.equal(lstatSync(join(resolver.home, ".gemini/antigravity-cli/bin")).isDirectory(), true);
+  } finally { f.cleanup(); }
+});
+
+test("a confined command whose boundary cannot be prepared logs why and refuses with a content-free category", LINUX_ONLY, async (t) => {
+  const calls: IsolationState[] = [];
+  const hostPath = "/srv/example/private-worktree";
+  const resolver = recordingResolver(calls, (call) => call === 2 ? new Error(`cannot protect ${hostPath}`) : undefined);
+  t.after(resolver.cleanup);
+  const f = await launchWith("here", "antigravity", { fullControlChild: true, isolation: resolver.resolve });
+  try {
+    assert.equal(f.ok, true);
+    f.internals.active.get("s1").providerInitiatedTurnActive = true;
+    const command = "echo do-not-log-this-command";
+    const answer = await f.manager.runConfinedCampaignCommand({
+      type: "run_campaign_command", requestId: "r2", sessionId: "s1", worktreePath: f.meta!.worktreePath!,
+      input: { command },
+    });
+    assert.deepEqual(answer.result, { outcome: "refused",
+      reason: "The runner could not prepare confined execution. Check: sandbox_boundary." });
+    const logged = f.logs.filter((line) => line.includes("campaign_command_failed")).map((line) => JSON.parse(line));
+    assert.deepEqual(logged, [{ event: "campaign_command_failed", sessionId: "s1", requestId: "r2",
+      stage: "sandbox_boundary", error: `cannot protect ${hostPath}` }]);
+    assert.ok(!f.logs.some((line) => line.includes(command)));
+  } finally { f.cleanup(); }
+});

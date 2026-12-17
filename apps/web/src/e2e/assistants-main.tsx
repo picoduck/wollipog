@@ -1,3 +1,5 @@
+import { nextCronFire } from "@wollipog/protocol/cron-schedule";
+import { automationDecisions } from "./automation-decisions.js";
 import React from "react";
 import { createRoot } from "react-dom/client";
 import {
@@ -348,17 +350,21 @@ if (attentionCount > 1) {
 }
 
 const access = { level: "full_access", destructive: "ask" } as const;
+const antigravityCostRefusal = "Google Antigravity cannot run under a cost allowance because its ACP usage cannot be reliably priced.";
 
 /** `?confirm=N` (#4665): the first thread's assistant asked for N destructive commands (1–8) and waits
  * for its owner: stop a session it launched, archive another, then stop a third, and so on round the
  * three. Approve Once and Deny settle one and republish the thread. */
 function confirmation(index: number): AssistantOwnerConfirmation {
   const customCampaign = campaignScenario === "custom" || campaignScenario === "custom-saved";
-  const budget = campaignScenario === "custom" ? null : { costUsd: 20, toolCalls: 150 };
+  const antigravity = campaignScenario === "antigravity" || campaignScenario === "antigravity-saved";
+  const budget = ["custom", "full-unlimited", "antigravity"].includes(campaignScenario ?? "") ? null : { costUsd: 20, toolCalls: 150 };
+  const blockingReason = antigravity && budget ? antigravityCostRefusal : undefined;
   if (params.get("automation") !== null) {
     const campaignMode = params.get("automation") === "campaign";
+    const cron = campaignMode ? "0 2 * * *" : "0 9 * * 1";
     const digest = index.toString(16).repeat(64);
-    return {
+    const creation: AssistantOwnerConfirmation = {
       id: `aoc_auto_${index}`,
       threadId: "thr_triage",
       operation: "auto_propose",
@@ -385,7 +391,7 @@ function confirmation(index: number): AssistantOwnerConfirmation {
           category: "automation_creation",
           targetDigest: "a".repeat(64),
           requestedSpecDigest: "b".repeat(64),
-          nextFireAt: Date.parse("2026-11-23T09:00:00Z"),
+          nextFireAt: nextCronFire(cron, "UTC", NOW),
           expiresAt: NOW + 59 * minute,
           effectiveTargets: [{
             runnerId: "runner-build",
@@ -396,7 +402,7 @@ function confirmation(index: number): AssistantOwnerConfirmation {
           }],
           spec: {
             name: campaignMode ? "Nightly Maintenance Campaign" : "Weekly Read-Only Review",
-            cron: campaignMode ? "0 2 * * *" : "0 9 * * 1",
+            cron,
             timezone: "UTC",
             enabled: index !== 1,
             misfirePolicy: { kind: "skip" },
@@ -422,7 +428,7 @@ function confirmation(index: number): AssistantOwnerConfirmation {
                   orchestrator: {
                     delegation: {
                       parentControl: "questions" as const,
-                      decisions: { pr_merge: "human" as const, implementation_question: "orchestrator" as const },
+                      decisions: automationDecisions.decisions,
                     },
                   },
                   campaign: {
@@ -434,7 +440,7 @@ function confirmation(index: number): AssistantOwnerConfirmation {
                     ],
                     fullControl: {
                       objective: "Maintain repository health within strict read-only review bounds.",
-                      operations: ["implementation_question", "follow_up_issue_publication"],
+                      operations: automationDecisions.fullControlOperations,
                       budget: { costUsd: 10, toolCalls: 100, concurrency: 2, acceptedFollowUps: 1 },
                     },
                   },
@@ -455,13 +461,7 @@ function confirmation(index: number): AssistantOwnerConfirmation {
           campaignDecisions: {
             controlMode: "full_control",
             parentControl: "questions",
-            decisions: {
-              implementation_question: "orchestrator",
-              pr_merge: "human",
-              follow_up_issue_publication: "orchestrator",
-              issue_closure: "human",
-            },
-            fullControlOperations: ["implementation_question", "follow_up_issue_publication"],
+            ...automationDecisions,
             delegatablePolicyIds: [],
             budget: { costUsd: 10, toolCalls: 100, concurrency: 2, acceptedFollowUps: 1 },
           },
@@ -472,6 +472,39 @@ function confirmation(index: number): AssistantOwnerConfirmation {
       expiresAt: NOW + 59 * minute,
       resolvedAt: null,
     };
+    if (!params.has("edit")) return creation;
+    const { automation, ...card } = creation;
+    const { spec, effectiveTargets } = automation!.snapshot;
+    const occurrence = (schedule: typeof spec) => schedule.enabled ? nextCronFire(schedule.cron, schedule.timezone, NOW) : null;
+    const count = params.has("dense") ? 8 : 1;
+    const updates = Array.from({length: count}, (_, i) => {
+      const before = structuredClone(spec);
+      before.name += count > 1 ? ` · Team ${i+1} · ${"LongTeamIdentifier".repeat(4)}` : "";
+      const after = structuredClone(before);
+      after.limits.maxCostUsd += 5;
+      const override = after.action.kind === "create_session" ? after.action.request.campaign?.fullControl?.budget : undefined;
+      if (after.action.kind === "create_session" && after.action.request.campaign) {
+        after.action.request.orchestrator!.behavior = { followUps: "execute_approved" };
+        if (i === 0) after.cron = "0 5 * * *";
+        if (i === 1 && override) override.acceptedFollowUps = 2;
+      }
+      return { automationId: `auto_team_${i}`, expectedRevision: 2, before, after,
+        beforeNextFireAt: occurrence(before), nextFireAt: occurrence(after), effectiveTargets,
+        beforeCampaign: automation!.campaignDecisions, campaign: automation!.campaignDecisions && override && {
+          ...automation!.campaignDecisions, followUps: "execute_approved" as const,
+          budget: {
+            ...automation!.campaignDecisions.budget,
+            acceptedFollowUps: override.acceptedFollowUps ?? 1,
+            costUsd: Math.min(after.limits.maxCostUsd, override.costUsd ?? Infinity),
+            toolCalls: Math.min(after.limits.maxToolCalls, override.toolCalls ?? Infinity),
+          },
+        } };
+    });
+    return { ...card, operation: "auto_edit", title: "Update Automations",
+      target: { kind: "automation", id: "auto_team_0", label: count === 1 ? spec.name : `${count} automations` },
+      impact: [{ label: "Schedules", value: String(count) }],
+      summary: "Applies all changes together to future runs under your authority. History and active campaigns stay unchanged. Pausing rejects pending trigger deliveries.",
+      automationEdit: { digest, updates } };
   }
   if (campaignScenario !== null) return {
     id: `aoc_campaign_${index}`, threadId: "thr_triage", operation: "campaign_start", title: "Start Campaign",
@@ -486,8 +519,8 @@ function confirmation(index: number): AssistantOwnerConfirmation {
       { label: "Orchestrator Harness", value: "Codex (App Server)" },
       { label: "Orchestrator Model", value: "gpt-6.2-sol" },
       { label: "Orchestrator Effort", value: "high" },
-      { label: "Child Harness", value: "Claude Code" },
-      { label: "Child Model", value: index === 0
+      { label: "Child Harness", value: antigravity ? "Google Antigravity (google-antigravity)" : "Claude Code" },
+      { label: "Child Model", value: antigravity ? "Gemini" : index === 0
         ? "claude-opus-5-5-release-engineering-long-context-verification-preview-fixture"
         : "claude-opus-5-5" },
       { label: "Child Effort", value: customCampaign ? "Automatic" : "high" },
@@ -514,7 +547,7 @@ function confirmation(index: number): AssistantOwnerConfirmation {
       ? "Plan the release and check issues #38 and #41. Run the existing verification on the disposable Release Engineering project, then report the checks that passed and any fixes that need review. Match the results against ReleaseEngineeringCrossPlatformPackagingReadinessChecklistWithoutAdditionalSeparators."
       : customCampaign ? "Audit the release checklist and report the verification results."
         : `Audit the release checklist for issue #38. ${"LongUnbrokenReleaseChecklistIdentifier".repeat(20)}` }],
-    campaign: { digest: index.toString(16).repeat(64), budget, mode: customCampaign ? "custom" : "full_control" },
+    campaign: { digest: index.toString(16).repeat(64), budget, mode: customCampaign ? "custom" : "full_control", blockingReason },
     status: "pending", createdAt: NOW - minute + index, expiresAt: NOW + 59 * minute, resolvedAt: null,
   };
   const stop = index % 3 !== 1;
@@ -1277,7 +1310,12 @@ const client = {
     return settleConfirmation(threadId, confirmationId, "approve");
   },
   approveAssistantAutomation: async (threadId: string, confirmationId: string, digest: string) => {
-    if (found(threadId).confirmations?.find(candidate => candidate.id === confirmationId)?.automation?.digest !== digest) {
+    const request = found(threadId).confirmations?.find(candidate => candidate.id === confirmationId);
+    if (params.has("editError")) {
+      params.delete("editError");
+      throw new Error("Connection interrupted. Try again.");
+    }
+    if ((request?.automation ?? request?.automationEdit)?.digest !== digest) {
       throw new Error("Review the automation again.");
     }
     return settleConfirmation(threadId, confirmationId, "approve");
@@ -1286,6 +1324,7 @@ const client = {
     const current = found(threadId);
     const previous = current.confirmations?.find(candidate => candidate.id === confirmationId);
     if (!previous?.campaign || previous.campaign.digest !== digest) throw new Error("Review the campaign again.");
+    if (campaignScenario === "antigravity" || campaignScenario === "antigravity-saved") throw new Error(antigravityCostRefusal);
     const confirmation = { ...previous, campaign: { ...previous.campaign, digest: "e".repeat(64), budget },
       summary: "Starts an independent Orchestrator campaign with the settings and authority shown here. Its usage is charged to its own campaign allowance.",
       impact: previous.impact.map(line => line.label === "Campaign Budget"

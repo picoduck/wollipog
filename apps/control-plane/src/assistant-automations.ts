@@ -16,7 +16,7 @@ function spec(value: unknown, previous?: AutomationSchedule, deferStoredLimits =
   if (!parsed.ok) throw new AssistantRefusal(parsed.error ?? "Automation configuration is invalid.");
   return parsed.data!;
 }
-function specOf(schedule: AutomationSchedule): AutomationSpec {
+export function specOf(schedule: AutomationSchedule): AutomationSpec {
   const {name, cron, timezone, enabled, misfirePolicy, runnerPolicy, concurrencyPolicy, limits, notifications, action} = schedule;
   if (action.kind === "retired") throw new AssistantRefusal("The automation action was retired.");
   return {name, cron, timezone, enabled, misfirePolicy, runnerPolicy, concurrencyPolicy, limits, notifications, action};
@@ -47,7 +47,7 @@ export function registerAssistantAutomations(operations: AssistantOperations, db
       const targets = automationManagementTargets(db, submitted);
       return {kind: "automation", id: name === "auto_create" ? "new" : load(a, name === "auto_delete").automationId, projectId: targets[0]?.projectId};
     };
-    operations.register({name, description: ({auto_list: "List accessible automations and latest execution status.", auto_get: "Inspect configuration, revision, execution status and affected targets.",
+    operations.register({name, description: ({auto_list: "List accessible automations and latest execution status.", auto_get: "Inspect configuration, revision, execution status and affected targets. For campaigns, effectiveCampaign.decisionOwners reports runtime owners. delegation.decisions is configured policy. Edit the stored automation, never the preview.",
       auto_create: "Create an automation using the owner's standing grant.", auto_update: "Replace an automation configuration with an expectedRevision.",
       auto_enable: "Enable or resume an automation with an expectedRevision.", auto_pause: "Pause an automation with an expectedRevision.", auto_delete: "Delete an automation under the owner's confirmation policy."})[name],
       inputSchema: {type: "object", properties: {automationId: {type: "string"}, expectedRevision: {type: "integer"},
@@ -72,10 +72,8 @@ export function registerAssistantAutomations(operations: AssistantOperations, db
         })};
         if (name === "auto_get") {
           const schedule = load(a), targets = authorize(schedule);
-          const result = service.get(schedule.automationId);
-          // A scheduled campaign also reports the settings its next occurrence would use now.
-          const effectiveCampaign = service.campaignPreview(schedule, context.owner);
-          return {...result.data, impact: {targets}, ...(effectiveCampaign ? {effectiveCampaign} : {})};
+          const result = service.get(schedule.automationId, context.owner);
+          return {...result.data, impact: {targets}};
         }
         let resultId: string | undefined;
         return mutations.run({connection: db.assistantConnections.get(context.connection.id)!, operation: name, args: a,

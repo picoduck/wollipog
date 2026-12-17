@@ -4109,6 +4109,26 @@ test("runner registration identifies only its own root Orchestrators, including 
   } finally { db.close(); }
 });
 
+test("Agent Control warnings survive provisional disconnects but not termination or archival", () => {
+  const db = withRunner();
+  try {
+    db.createSession(newSession({ id: "root" }));
+    const refused = () => db.getSession("root")!.agentControlRefused;
+    for (const end of ["completed", "failed", "stopped", "confirmed", "archived"] as const) {
+      db.updateSessionStatus("root", "running", 2);
+      assert.equal(db.setAgentControlRefused("root", "runner-1", true), true);
+      if (end === "archived") db.setSessionArchived("root", true, 3);
+      else if (end === "confirmed") {
+        db.updateSessionStatus("root", "stopped", 3, { cause: "runner_disconnect" });
+        assert.equal(refused(), true);
+        db.confirmSessionStop("root", "runner_absent", 4);
+      } else db.updateSessionStatus("root", end, 3);
+      assert.equal(refused(), undefined, end);
+      assert.equal(db.setAgentControlRefused("root", "runner-1", true), false, "ignore delayed reports");
+    }
+  } finally { db.close(); }
+});
+
 test("root credential refusals name owner recovery rather than referring the root to itself", () => {
   const db = withRunner();
   try {
@@ -7133,6 +7153,8 @@ test("legacy Orchestrator sessions gain an inspectable fail-closed campaign snap
     initial.close();
 
     const legacy = new DatabaseSync(path);
+    // Drop partial indexes referencing orchestrator_policy before simulating a pre-column database.
+    legacy.exec("DROP INDEX IF EXISTS idx_sessions_first_message_delivering; DROP INDEX IF EXISTS idx_sessions_live_orchestrator_campaigns;");
     legacy.exec("ALTER TABLE sessions DROP COLUMN orchestrator_policy");
     legacy.close();
 
@@ -10609,6 +10631,8 @@ test("session role is persisted explicitly and backfilled for existing Orchestra
     initial.close();
 
     const legacy = new DatabaseSync(path);
+    // Drop partial index referencing session_role before simulating a pre-column database.
+    legacy.exec("DROP INDEX IF EXISTS idx_sessions_live_orchestrator_campaigns;");
     legacy.exec("ALTER TABLE sessions DROP COLUMN session_role");
     legacy.close();
 

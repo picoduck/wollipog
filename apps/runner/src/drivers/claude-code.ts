@@ -3047,6 +3047,13 @@ export class ClaudeCodeDriver implements Driver {
     else this.cb.onStderr(text);
   }
 
+  private reportToolRefusal(toolName: unknown, message: string): void {
+    const label = typeof toolName === "string" && /^[a-zA-Z0-9_-]{1,128}$/u.test(toolName)
+      ? toolName
+      : "Tool";
+    this.cb.onStderr(`${label} was refused. ${message}`);
+  }
+
   private signalAuthenticationFailure(): void {
     if (this.cb.onAuthenticationFailure) this.cb.onAuthenticationFailure();
     else this.cb.onStderr("provider authentication is required");
@@ -3180,6 +3187,7 @@ export class ClaudeCodeDriver implements Driver {
                 },
               }) + "\n");
             } catch { /* the provider process ended before the refusal could be written */ }
+            this.reportToolRefusal(req.tool_name, managedRefusal);
             return null;
           }
           // Emulation exists only for the mediated launch, and the RUNNING child's launch decides
@@ -3276,19 +3284,18 @@ export class ClaudeCodeDriver implements Driver {
           // AskUserQuestion still reaches the human as it does in every other mode.
           const routineChannelMode = this.launchedRoutineControlChannelMode;
           if (routineChannelMode && req.tool_name !== "AskUserQuestion") {
+            const message = `Claude permission mode ${routineChannelMode} does not authorize this operation, and it is outside the Orchestrator routine-operation contract. Only that contract is added in a fixed-rule mode; a different provider permission mode is a human decision.`;
             try {
               this.child.stdin.write(JSON.stringify({
                 type: "control_response",
                 response: {
                   subtype: "success",
                   request_id: msg.request_id,
-                  response: {
-                    behavior: "deny",
-                    message: `Claude permission mode ${routineChannelMode} does not authorize this operation, and it is outside the Orchestrator routine-operation contract. Only that contract is added in a fixed-rule mode; a different provider permission mode is a human decision.`,
-                  },
+                  response: { behavior: "deny", message },
                 },
               }) + "\n");
             } catch { /* the provider process ended before the denial could be written */ }
+            this.reportToolRefusal(req.tool_name, message);
             return null;
           }
           if (!this.pendingApprovals.has(msg.request_id) && this.pendingApprovals.size >= 128) {

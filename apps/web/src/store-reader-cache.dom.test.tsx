@@ -5,6 +5,8 @@ import { createRoot } from "react-dom/client";
 import { Window } from "happy-dom";
 import type { SessionEvent, SessionView } from "@wollipog/protocol";
 import { Store } from "./store.js";
+import { useTimeline } from "./components/useTimeline.js";
+import { IncrementalTimelineRows } from "./components/EventTimeline.js";
 import { installDomTestCleanup } from "./dom-test-cleanup.js";
 import { hasSavedFollowTailAnchor, useFollowTail, type FollowTailApi } from "./useFollowTail.js";
 
@@ -86,6 +88,65 @@ async function mountReader(store: Store, scope: string) {
     },
   };
 }
+
+test("a live reader drops old locations, pages back exactly, and releases scrollback on Resume", async () => {
+  const scope = "live-window";
+  const store = new Store({ name: "session", id: "s1" }, undefined, scope);
+  snapshot(store, [session("s1")]);
+  const log = events("s1", 1, 6_000).map(row => ({
+    ...row, payload: { kind: "agent_message" as const, text: String(row.seq), final: true },
+  }));
+  load(store, "s1", log.slice(0, 200));
+  const root = createRoot(document.createElement("div"));
+  const projector = new IncrementalTimelineRows();
+  const disclosure = new Map<string, boolean>();
+  let api!: FollowTailApi;
+  function Reader() {
+    const state = React.useSyncExternalStore(store.subscribe, store.getState);
+    const rows = state.events.get("s1")!;
+    const items = useTimeline("s1", rows);
+    projector.project(items, disclosure);
+    const scrollRef = React.useRef<HTMLDivElement>(null);
+    api = useFollowTail({ scrollRef, contentRevision: rows, sessionId: "s1", persistenceScope: scope });
+    React.useLayoutEffect(() => store.watchEventReader("s1", api.isFollowingNow), [api.state]);
+    return <div ref={scrollRef}>{items.length}</div>;
+  }
+  const append = (from: number, to: number) => {
+    for (const event of log.slice(from, to)) store.receiveFrame({ type: "session_event", event });
+  };
+  try {
+    await act(async () => root.render(<Reader />));
+    assert.ok(projector.resolveRevealTarget(1));
+    await act(async () => append(200, 5_000));
+    const base = store.eventWindowBase("s1");
+    assert.ok(base > 3_000);
+    assert.equal(projector.resolveRevealTarget(1), null);
+    assert.ok(projector.resolveRevealTarget(5_000));
+    assert.deepEqual(store.getState().events.get("s1"), log.slice(base - 1, 5_000));
+    await act(async () => {
+      api.pause();
+      append(5_000, 6_000);
+      assert.equal(store.eventWindowBase("s1"), base);
+      for (let before = base; before > 1;) {
+        const start = Math.max(1, before - 200);
+        assert.ok(store.beginOlderEventsLoad("s1", before));
+        store.loadOlderEvents("s1", log.slice(start - 1, before - 1), start > 1, before);
+        assert.equal(store.eventWindowBase("s1"), start);
+        before = start;
+      }
+    });
+    assert.deepEqual(store.getState().events.get("s1"), log);
+    assert.ok(projector.resolveRevealTarget(1));
+    await act(async () => api.follow());
+    assert.ok(store.eventWindowBase("s1") > 4_000);
+    assert.equal(projector.resolveRevealTarget(1), null);
+    assert.ok(projector.resolveRevealTarget(6_000));
+    await act(async () => acknowledge(store, "s1", 2));
+    assert.equal(store.recoveryAfter("s1"), 6_000);
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
 
 test("mounted-reader cleanup cannot recreate a position navigation or an epoch change expired", async () => {
   for (const scenario of ["oversized", "gapped", "epoch", "legacy"] as const) {

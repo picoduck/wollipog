@@ -215,6 +215,9 @@ test("an Assistant discovers, saves, updates and reads back a multi-task campaig
   assert.equal(effective.delegation.parentControl, "questions_and_approvals");
   assert.equal(effective.delegation.decisions.pr_merge, "orchestrator");
   assert.equal(effective.delegation.decisions.merged_branch_deletion, "human", "an omitted category keeps the saved default");
+  assert.equal(effective.decisionOwners.merged_branch_deletion, "orchestrator");
+  assert.equal(effective.delegation.decisions.review_round_extension, "human", "a capped extension is not an explicit delegation");
+  assert.equal(effective.decisionOwners.review_round_extension, "orchestrator");
   assert.equal(effective.execution.integrationIsolation, true);
   assert.deepEqual(effective.budget, { costUsd: 15, toolCalls: 200, concurrency: 2, acceptedFollowUps: 3 });
 
@@ -224,6 +227,8 @@ test("an Assistant discovers, saves, updates and reads back a multi-task campaig
   assert.equal(updated.result.revision, read.automation.revision + 1);
   const reread = await f.call("auto_get", { automationId });
   assert.equal(reread.automation.enabled, false);
+  assert.equal(reread.effectiveCampaign.delegation.decisions.review_round_extension, "human");
+  assert.deepEqual(reread.effectiveCampaign.decisionOwners, effective.decisionOwners);
   assert.equal(reread.automation.nextFireAt, undefined, "a paused schedule has no next occurrence");
   assert.deepEqual(reread.automation.action.request.campaign.tasks, tasks);
   assert.deepEqual(reread.effectiveCampaign.tasks.map((task: { key: string }) => task.key), ["maintenance", "coverage", "security"]);

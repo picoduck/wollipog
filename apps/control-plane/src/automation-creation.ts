@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { isTerminal, managedWorktreeUnsupportedReason, runnerSupportsProtocol, type AutomationCreationRequest, type AutomationCreationSnapshot,
-  type AutomationCreationResult, type AutomationSpec, type AutomationRunnerTarget, type SessionConfig,
+  type AutomationCreationResult, type AutomationSpec, type AutomationSchedule, type AutomationRunnerTarget, type SessionConfig,
   type WorkflowDecisionView } from "@wollipog/protocol";
 import type { ControlPlaneDb } from "./db.js";
 import type { AgentPrincipal, AuthPrincipal } from "./identity.js";
@@ -25,10 +25,11 @@ export function prepareAutomationCreationSpec(
   principal: AuthPrincipal,
   input: AutomationSpec,
   requesterId?: string,
+  previous?: AutomationSchedule,
 ): ServiceResult<Pick<AutomationCreationSnapshot, "spec" | "targetDigest" | "effectiveTargets"> & { executionTargetDigest: string }> {
-  const parsed = validateAutomationSpec(input);
+  const parsed = validateAutomationSpec(input, previous);
   if (!parsed.ok) return fail(parsed.error ?? "Invalid automation configuration", 400);
-  const spec = pinAutomationSpec(deps.db, structuredClone(parsed.data!));
+  const spec = pinAutomationSpec(deps.db, structuredClone(parsed.data!), previous);
   const states: unknown[] = requesterId
     ? [deps.db.sessionScope(requesterId)]
     : [principal.kind === "human" ? { ownerUserId: principal.userId, organizationId: principal.organizationId } : { kind: principal.kind }];
@@ -169,7 +170,7 @@ export function prepareAutomationCreationSpec(
       (!deps.campaigns ? "Scheduled campaigns are unavailable on this server" : null);
     if (error) return fail(error);
   }
-  const normalizedSpec = validateAutomationSpec(spec);
+  const normalizedSpec = validateAutomationSpec(spec, previous);
   if (!normalizedSpec.ok) return fail(normalizedSpec.error ?? "Prepared automation configuration is invalid", 400);
   return ok({ spec, targetDigest: auditDigest(states)!, executionTargetDigest: auditDigest(executionTargetStates)!, effectiveTargets });
 }
@@ -227,6 +228,16 @@ export class AutomationCreationService {
     this.sessions.expireAutomationCreationDecisions(now, sessionId);
     const decision = this.db.workflowDecisionByOccurrence(occurrenceId);
     return decision?.sessionId === sessionId && decision.category === "automation_creation" ? ok(decision) : fail("Automation proposal not found", 404);
+  }
+
+  // Keep the approver's inherited defaults out of the snapshot returned to the requesting agent.
+  campaignPreview(occurrenceId: string, principal: AuthPrincipal | null) {
+    if (principal?.kind !== "human") return null;
+    const decision = this.db.workflowDecisionByOccurrence(occurrenceId);
+    if (!decision || decision.status !== "pending" || decision.resourceSnapshot.category !== "automation_creation" ||
+        !this.db.isSessionOwner(principal, decision.sessionId) || !this.db.canAccessSession(principal, decision.sessionId) ||
+        !this.db.automationCreationHuman(principal.userId, principal.organizationId)) return null;
+    return this.campaigns?.previewSpec(decision.resourceSnapshot.spec, principal) ?? null;
   }
 
   execute(sessionId: string, occurrenceId: string, digest: string, principal: AgentPrincipal, now = Date.now()): ServiceResult<WorkflowDecisionView> {

@@ -1,5 +1,23 @@
 # Native Orchestrator Recovery After Runner Restart
 
+## Live Connections
+
+With protocol 430 on both peers, reconnecting runners revalidate Agent Control registrations
+for providers still active in that runner process. A provider relay that gets HTTP 401 checks
+the session-readable compatibility route to distinguish a lost binding from an owner-only
+operation. A confirmed refusal triggers re-registration and a fresh runtime snapshot for a
+live structured provider. The original request is never replayed. Recovery can restore a missing
+binding but cannot replace a different launch's binding or undo a role revocation.
+
+**Access Refused** in the Inbox and Session Status means the runner reported a refusal, the
+control plane rejected registration, or a verified session was unavailable. The warning clears
+on authenticated use, termination or archival. While the machine is offline, **Disconnected**
+takes precedence and Session Status keeps the refusal detail. A pending role change suspends
+access while the runner retries the existing registration. Committing the change revokes the
+old binding. Recovery cannot authorize access while idle or override a stop.
+
+## Startup Recovery
+
 A native provider can outlive the runner that launched it. The replacement runner cannot adopt
 that provider's loaded guard socket, in-memory policy state or credential transport. Startup
 therefore records nonterminal native Orchestrators as recovery candidates. After registration with

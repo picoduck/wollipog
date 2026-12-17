@@ -2,12 +2,12 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { startControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
 import {
   DEFAULT_ORCHESTRATOR_DEFAULTS,
   HUMAN_ONLY_PARENT_CONTROL_POLICY,
@@ -22,12 +22,6 @@ import { resolveOrchestratorCampaignPolicy } from "./orchestrator-settings.js";
 test("HTTP agent management scopes descendants and composes governance policy visibility", { timeout: 30_000 }, async () => {
   const root = mkdtempSync(join(tmpdir(), "descendant-route-"));
   const database = join(root, "control-plane.db");
-  const listener = createServer();
-  await new Promise<void>((done) => listener.listen(0, "127.0.0.1", done));
-  const address = listener.address();
-  assert.ok(address && typeof address === "object");
-  const port = address.port;
-  await new Promise<void>((done) => listener.close(() => done()));
   const seed = ControlPlaneDb.open(database);
   let childReportSeq = 0;
   let grandchildReportSeq = 0;
@@ -114,24 +108,16 @@ test("HTTP agent management scopes descendants and composes governance policy vi
       kind: "agent_message", text: "Nested campaign route report", final: true,
     }, 4).seq;
   } finally { seed.close(); }
-  let logs = "";
   let liveDb: ControlPlaneDb | null = null;
-  const child = spawn(process.execPath, ["--import", "tsx", "apps/control-plane/src/index.ts"], {
-    cwd: resolve(fileURLToPath(new URL("../../..", import.meta.url))),
-    env: { ...process.env, CONTROL_PLANE_HOST: "127.0.0.1", CONTROL_PLANE_PORT: String(port),
-      CONTROL_PLANE_DB: database, CONTROL_PLANE_TOKEN: "descendant-fixture-token" },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  const capture = (chunk: unknown) => { logs = (logs + String(chunk)).slice(-8192); };
-  child.stdout.on("data", capture); child.stderr.on("data", capture);
+  let cp: Awaited<ReturnType<typeof startControlPlaneProcess>> | null = null;
   try {
-    const deadline = Date.now() + 15_000;
-    let healthy = false;
-    while (Date.now() < deadline) {
-      try { if ((await fetch(`http://127.0.0.1:${port}/healthz`, { signal: AbortSignal.timeout(1000) })).ok) { healthy = true; break; } } catch {}
-      await delay(50);
-    }
-    assert.ok(healthy, logs);
+    cp = await startControlPlaneProcess({
+      cwd: resolve(fileURLToPath(new URL("../../..", import.meta.url))),
+      env: { ...process.env, CONTROL_PLANE_DB: database, CONTROL_PLANE_TOKEN: "descendant-fixture-token" },
+      timeoutMs: 15_000,
+      logLimit: 8_192,
+    });
+    const { port } = cp;
     liveDb = ControlPlaneDb.attach(database);
     for (const mode of ["normal", "orchestrator", "orchestrator-provider", "orchestrator-child", "policy-agent", "question-hidden-root", "question-visible-child"]) {
       liveDb.updateSessionStatus(mode, "running", Date.now());
@@ -694,13 +680,7 @@ test("HTTP agent management scopes descendants and composes governance policy vi
     }
   } finally {
     liveDb?.close();
-    if (child.exitCode === null && child.signalCode === null) {
-      const exited = new Promise<void>((done) => child.once("exit", () => done()));
-      child.kill("SIGTERM");
-      if (!await Promise.race([exited.then(() => true), delay(3000).then(() => false)])) {
-        child.kill("SIGKILL"); await exited;
-      }
-    }
+    await cp?.stop();
     rmSync(root, { recursive: true, force: true });
   }
 });

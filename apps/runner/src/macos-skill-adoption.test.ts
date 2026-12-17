@@ -19,7 +19,7 @@ import {
   resolveMacosSkillSnapshotHelper,
 } from "./macos-skill-snapshots.js";
 import { adoptMachineSkill, type SkillAdoptionOptions } from "./skill-adoption.js";
-import { listSkillAdoptionRecovery, restoreSkillAdoptionRecovery } from "./skill-adoption-recovery.js";
+import { listSkillAdoptionRecoveryWithWsl, restoreSkillAdoptionRecovery } from "./skill-adoption-recovery.js";
 import { MachineSkillSnapshots } from "./skill-snapshots.js";
 import { cacheSkillSyncEntry, reconcileSkills } from "./skills.js";
 
@@ -165,7 +165,7 @@ for (const sourceDirectory of [".codex/skills", ".agents/skills"]) {
       assert.equal(adoptMachineSkill(f.options).status, "rejected", "a stale retry never replaces the new link");
       assert.equal(f.backups().length, 1);
 
-      const listed = listSkillAdoptionRecovery(f.home, f.dataDir, agents, [], f.recovery);
+      const listed = (await listSkillAdoptionRecoveryWithWsl(f.home, f.dataDir, agents, [], undefined, f.recovery));
       assert.deepEqual(listed.operations.map((entry) => [entry.operationId, entry.state]),
         [[result.operationId, "managed_linked"]]);
       const deployed = await reconcileSkills({ dataDir: f.dataDir, home: f.home, agents, desired: [f.entry],
@@ -234,7 +234,7 @@ for (const stage of ["intent_durable", "source_preserved", "link_created"] as co
     assert.equal(fs.existsSync(join(backup, "linked.json")), false);
     if (stage === "source_preserved") assert.equal(fs.existsSync(f.source), false);
     if (stage === "link_created") assert.ok(fs.lstatSync(f.source).isSymbolicLink());
-    const listed = listSkillAdoptionRecovery(f.home, f.dataDir, agents, [], f.recovery);
+    const listed = (await listSkillAdoptionRecoveryWithWsl(f.home, f.dataDir, agents, [], undefined, f.recovery));
     assert.deepEqual(listed.operations.map((entry) => entry.state), [
       stage === "intent_durable" ? "intent_only" : stage === "source_preserved" ? "source_preserved" : "managed_linked",
     ]);
@@ -254,7 +254,7 @@ test("macOS adoption never overwrites a concurrent source occupant", native, asy
   assert.deepEqual(macosAdoptionOutcome(run.lines, false), { journal: true, adopted: false });
   assert.equal(fs.readFileSync(join(f.source, "new-user-file"), "utf8"), "keep me");
   assert.match(fs.readFileSync(join(f.parent, f.backups()[0]!, "original/SKILL.md"), "utf8"), /Original instructions/u);
-  const listed = listSkillAdoptionRecovery(f.home, f.dataDir, agents, [], f.recovery);
+  const listed = (await listSkillAdoptionRecoveryWithWsl(f.home, f.dataDir, agents, [], undefined, f.recovery));
   assert.deepEqual(listed.operations.map((entry) => entry.state), ["blocked"]);
   assert.equal(f.restore(operationId).status, "blocked");
   assert.equal(fs.readFileSync(join(f.source, "new-user-file"), "utf8"), "keep me");
@@ -376,13 +376,13 @@ test("a macOS restore never moves the managed link into a relocated journal", na
   assert.equal(fs.existsSync(join(relocated, "managed-link")), false);
 });
 
-test("a targeted macOS restore finds its journal beyond the bounded listing scan", native, (t) => {
+test("a targeted macOS restore finds its journal beyond the bounded listing scan", native, async (t) => {
   const f = fixture(t);
   const adopted = adoptMachineSkill(f.options);
   assert.equal(adopted.status, "adopted");
   if (adopted.status !== "adopted") return;
   for (let index = 0; index < 20_000; index++) fs.writeFileSync(join(f.parent, `filler-${index}`), "");
-  assert.equal(listSkillAdoptionRecovery(f.home, f.dataDir, agents, [], f.recovery).truncated, true);
+  assert.equal((await listSkillAdoptionRecoveryWithWsl(f.home, f.dataDir, agents, [], undefined, f.recovery)).truncated, true);
   const restored = f.restore(adopted.operationId);
   assert.equal(restored.status, "restored", JSON.stringify(restored));
   assert.match(fs.readFileSync(join(f.source, "SKILL.md"), "utf8"), /Original instructions/u);
@@ -407,7 +407,7 @@ for (const stage of ["restore_intent_durable", "managed_link_preserved", "recove
   });
 }
 
-test("macOS account-scoped adoption and recovery stay in the selected credential home", native, (t) => {
+test("macOS account-scoped adoption and recovery stay in the selected credential home", native, async (t) => {
   const root = fs.mkdtempSync(join(tmpdir(), "macos-skill-adoption-account-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const home = join(root, "home"), dataDir = join(root, "data"), accountHome = join(root, "work");
@@ -435,7 +435,7 @@ test("macOS account-scoped adoption and recovery stay in the selected credential
   const intent = JSON.parse(fs.readFileSync(join(accountHome, "skills", `.wollipog-adoption-${adopted.operationId}`,
     "intent.json"), "utf8"));
   assert.deepEqual([intent.format, intent.localSourceDirectory, intent.providerAccountId], [2, "skills", "work"]);
-  assert.deepEqual(listSkillAdoptionRecovery(home, dataDir, agents, accounts, platform).operations.map((operation) =>
+  assert.deepEqual((await listSkillAdoptionRecoveryWithWsl(home, dataDir, agents, accounts, undefined, platform)).operations.map((operation) =>
     [operation.providerAccountId, operation.sourceDirectory, operation.state]), [["work", ".claude/skills", "managed_linked"]]);
   const leased: string[] = [];
   const restored = restoreSkillAdoptionRecovery({ home, dataDir, agents, providerAccounts: accounts,
@@ -459,12 +459,12 @@ test("a macOS restore recovers an adopted harness skill after reconciliation rou
     const canonical = join(f.home, ".agents/skills/alpha");
     assert.equal(fs.readlinkSync(f.source), canonical, "reconciliation routes the harness link through the canonical link");
     const canonicalTarget = fs.readlinkSync(canonical);
-    const states = () => listSkillAdoptionRecovery(f.home, f.dataDir, agents, [], f.recovery).operations
+    const states = async () => (await listSkillAdoptionRecoveryWithWsl(f.home, f.dataDir, agents, [], undefined, f.recovery)).operations
       .map((entry) => entry.state);
-    assert.deepEqual(states(), ["managed_linked"]);
+    assert.deepEqual((await states()), ["managed_linked"]);
     fs.unlinkSync(canonical);
     fs.symlinkSync(join(f.dataDir, "skills/store/alpha", "0".repeat(64)), canonical);
-    assert.deepEqual(states(), ["blocked"], "a canonical link naming another version");
+    assert.deepEqual((await states()), ["blocked"], "a canonical link naming another version");
     assert.equal(f.restore(adopted.operationId).status, "blocked");
     assert.equal(fs.readlinkSync(f.source), canonical, "a blocked restore moves nothing");
     fs.unlinkSync(canonical);
@@ -477,28 +477,28 @@ test("a macOS restore recovers an adopted harness skill after reconciliation rou
   });
 
 test("an unreadable macOS harness directory, journal, or intent record fails inspection instead of looking empty",
-  { skip: native.skip || process.getuid?.() === 0 }, (t) => {
+  { skip: native.skip || process.getuid?.() === 0 }, async (t) => {
     const f = fixture(t);
     const adopted = adoptMachineSkill(f.options);
     assert.equal(adopted.status, "adopted", JSON.stringify(adopted));
     if (adopted.status !== "adopted") return;
-    const list = () => listSkillAdoptionRecovery(f.home, f.dataDir, agents, [], f.recovery);
+    const list = async () => (await listSkillAdoptionRecoveryWithWsl(f.home, f.dataDir, agents, [], undefined, f.recovery));
     const journal = join(f.home, adopted.backupDirectory);
     for (const locked of [f.parent, journal, join(journal, "intent.json")]) {
       const mode = fs.statSync(locked).mode & 0o777;
       fs.chmodSync(locked, 0);
       try {
-        assert.deepEqual(list(), { operations: [], truncated: true }, locked);
+        assert.deepEqual((await list()), { operations: [], truncated: true }, locked);
         const restored = f.restore(adopted.operationId);
         assert.equal(restored.status, "blocked", JSON.stringify(restored));
         assert.match(restored.error ?? "", /\.codex\/skills could not be inspected/u);
       } finally { fs.chmodSync(locked, mode); }
     }
-    assert.deepEqual(list().operations.map((entry) => entry.state), ["managed_linked"]);
+    assert.deepEqual((await list()).operations.map((entry) => entry.state), ["managed_linked"]);
     // A missing or symlinked harness directory holds no journals and keeps the list complete.
     const moved = `${f.parent}-moved`;
     fs.renameSync(f.parent, moved);
-    assert.deepEqual(list(), { operations: [], truncated: false });
+    assert.deepEqual((await list()), { operations: [], truncated: false });
     fs.symlinkSync(moved, f.parent);
-    assert.deepEqual(list(), { operations: [], truncated: false });
+    assert.deepEqual((await list()), { operations: [], truncated: false });
   });

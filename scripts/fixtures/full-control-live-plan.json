@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "status": "proposed",
   "repository": "picoduck/wollipog",
   "repositoryTarget": {
@@ -39,11 +39,25 @@
       "retentionDisclosure": "Provider-local transcripts/media may retain disclosed synthetic evidence outside Wollipog audit guarantees; actual account retention must be confirmed by the operator."
     },
     "codeReview": {
-      "profile": "native_opus_5_5_high_read_only", "accountProfile": "existing runner-default Claude account; operator must verify",
-      "cliVersion": null, "controllerSha256": null, "executableSha256": null
+      "route": "request_review_session",
+      "harness": "codex", "driver": "codex-app-server",
+      "runnerId": null, "agentId": null, "accountProfile": null,
+      "model": null, "effort": null, "roundBudget": null, "attemptsPerRound": 2,
+      "runnerProtocol": null, "controlPlaneProtocol": null, "configuration": null,
+      "advertisedModel": null, "capabilitiesSha256": null,
+      "snapshot": "read_only_exact_pushed_head",
+      "accounting": "managed_workers_only", "unpriced": "stop", "reserveBeforeLaunch": true
     }
   },
   "evidence": {
+    "codeReview": {
+      "coverage": "every_attempt_original_and_follow_up",
+      "reviewSession": ["reviewSessionId", "requesterSessionId", "pullRequest", "headSha", "reviewer", "round", "state", "stale", "validated", "verdict", "outputTruncated", "findings"],
+      "session": ["id", "kind", "review", "runnerId", "agentId", "driver", "model", "effort", "tokensIn", "tokensOut", "toolCallCount", "costUsd", "costSource"],
+      "campaign": ["allocation", "campaignBudgetDispatch", "campaignBudgetCheckpoint", "actual", "outstanding"],
+      "requireVerifiedUpvoteOnMergeHead": true,
+      "reconcileFinalCheckpoint": true
+    },
     "destinationKind": "private_session_artifacts",
     "destination": "Disposable isolated control-plane private artifact store, /tmp/wollipog-2939-live/operator/artifacts; no production Session uploads",
     "retention": "Operator deletes disposable captures and provider state after inspected report; retain only approved private metadata/proof references under the operator's explicit retention decision.",

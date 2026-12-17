@@ -12,7 +12,7 @@ import {
   listSessionFiles,
   nativeWorkspaceVisit,
   normalizeRelPath,
-  parseWslWorkspaceReferenceSearch,
+  containingQuery,
   parseWslWorkspaceVisit,
   readSessionFile,
   resolveWorkspaceReference,
@@ -524,17 +524,17 @@ test("wslSearchArgs: preserves find grouping and emits type metadata in one boun
 
 test("WSL search parsing bounds matches and reports both result and traversal truncation", () => {
   const exactMatches = Array.from({ length: 50 }, (_, index) => `f\tsrc/item-${index}\n`).join("");
-  const exact = parseWslWorkspaceReferenceSearch(exactMatches, "src");
+  const exact = containingQuery(parseWslWorkspaceVisit(exactMatches), "src");
   assert.equal(exact.results.length, 50);
   assert.equal(exact.truncated, false);
 
   const matches = Array.from({ length: 51 }, (_, index) => `${index % 2 ? "d" : "f"}\tsrc/item-${index}\n`).join("");
-  const resultBound = parseWslWorkspaceReferenceSearch(matches, "src");
+  const resultBound = containingQuery(parseWslWorkspaceVisit(matches), "src");
   assert.equal(resultBound.results.length, 50);
   assert.equal(resultBound.results[1]?.isDirectory, true);
   assert.equal(resultBound.truncated, true);
 
-  const visitBound = parseWslWorkspaceReferenceSearch("f\tone\nf\ttwo\nf\tthree\n", "o", 2);
+  const visitBound = containingQuery(parseWslWorkspaceVisit("f\tone\nf\ttwo\nf\tthree\n", 2), "o");
   assert.deepEqual(visitBound.results.map((candidate) => candidate.path), ["one", "two"]);
   assert.equal(visitBound.truncated, true);
 });

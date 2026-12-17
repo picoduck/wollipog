@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createRequire } from "node:module";
@@ -9,6 +8,10 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import {
+  stopControlPlaneProcess,
+  waitForControlPlaneListeningPort,
+} from "@wollipog/test-support/control-plane-process";
 import {
   PROTOCOL_VERSION,
   PROVIDER_LOGIN_START_FAILURE,
@@ -39,7 +42,6 @@ const REPO_ROOT = resolve(fileURLToPath(new URL("../../..", import.meta.url)));
 const CONTROL_PLANE_TOKEN = "ui-route-integration-token";
 
 test("missing-limit event reads page 50,000 cached events with exact continuation and validation", { timeout: 45_000 }, async (t) => {
-  const port = await reservePort();
   const temp = mkdtempSync(join(tmpdir(), "wollipog-default-events-"));
   const databasePath = join(temp, "control-plane.db");
   const ownerToken = loadOrCreateLocalDeviceToken(defaultLocalDeviceTokenPath(databasePath));
@@ -85,15 +87,15 @@ test("missing-limit event reads page 50,000 cached events with exact continuatio
   let output = "";
   const child = spawn(process.execPath, ["--import", "tsx", "apps/control-plane/src/index.ts"], {
     cwd: REPO_ROOT,
-    env: { ...process.env, CONTROL_PLANE_HOST: "127.0.0.1", CONTROL_PLANE_PORT: String(port),
+    env: { ...process.env, CONTROL_PLANE_HOST: "127.0.0.1", CONTROL_PLANE_PORT: "0",
       CONTROL_PLANE_DB: databasePath, CONTROL_PLANE_TOKEN, CONTROL_PLANE_USAGE_PRICING_URL: "off" },
     stdio: ["ignore", "pipe", "pipe"],
   });
   child.stdout?.on("data", chunk => { output += chunk; });
   child.stderr?.on("data", chunk => { output += chunk; });
-  t.after(async () => { await stopChild(child); rmSync(temp, { recursive: true, force: true }); });
+  t.after(async () => { await stopControlPlaneProcess(child); rmSync(temp, { recursive: true, force: true }); });
+  const port = await waitForControlPlaneListeningPort(child, { getLogs: () => output });
   const base = `http://127.0.0.1:${port}`;
-  await waitForHealth(base, child, () => output);
   // Startup settles orphaned sessions. Restore only these disposable credential actors as live,
   // so the production auth path, rather than a forged header, determines the reader's runner.
   const actors = ControlPlaneDb.attach(databasePath);
@@ -240,18 +242,6 @@ class JsonInbox {
   }
 }
 
-async function reservePort(): Promise<number> {
-  const server = createServer();
-  await new Promise<void>((resolvePromise, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", resolvePromise);
-  });
-  const address = server.address();
-  assert.ok(address && typeof address === "object");
-  await new Promise<void>((resolvePromise, reject) => server.close((error) => error ? reject(error) : resolvePromise()));
-  return address.port;
-}
-
 async function openSocketWithInbox(url: string): Promise<{ socket: WebSocket; inbox: JsonInbox }> {
   const socket = new WebSocket(url);
   // Attach before awaiting `open`: the /ui route sends its snapshot immediately and a fast local
@@ -336,32 +326,6 @@ async function rejectedSocket(
   });
 }
 
-async function stopChild(child: ChildProcess): Promise<void> {
-  if (child.exitCode !== null || child.signalCode !== null) return;
-  child.kill("SIGTERM");
-  const exited = new Promise<void>((resolvePromise) => child.once("exit", () => resolvePromise()));
-  if (await Promise.race([exited.then(() => true), delay(3_000).then(() => false)])) return;
-  child.kill("SIGKILL");
-  await Promise.race([exited, delay(3_000)]);
-}
-
-async function waitForHealth(baseUrl: string, child: ChildProcess, logs: () => string): Promise<void> {
-  // The repository suite starts every test file concurrently. On a busy Windows host the tsx
-  // child can spend several seconds waiting for CPU before it reaches Fastify.listen(), so this
-  // readiness budget must cover suite contention rather than only the focused-test fast path.
-  for (let attempt = 0; attempt < 400; attempt++) {
-    if (child.exitCode !== null) throw new Error(`control plane exited early (${child.exitCode})\n${logs()}`);
-    try {
-      const response = await fetch(`${baseUrl}/healthz`);
-      if (response.ok) return;
-    } catch {
-      /* listen has not completed */
-    }
-    await delay(50);
-  }
-  throw new Error(`control plane did not become healthy\n${logs()}`);
-}
-
 function sessionSnapshot(id: string) {
   return {
     id,
@@ -388,7 +352,6 @@ function sessionSnapshot(id: string) {
 test("only the requester can stop and archive its terminal review sessions", { timeout: 45_000 }, async (t) => {
   const temp = mkdtempSync(join(tmpdir(), "wollipog-review-cleanup-"));
   const databasePath = join(temp, "control-plane.db");
-  const port = await reservePort();
   const seed = ControlPlaneDb.open(databasePath);
   const headSha = "a".repeat(40);
   const findings = [{ severity: "high", blocking: true, file: "src/a.ts", line: 3, title: "Wrong result",
@@ -421,15 +384,15 @@ test("only the requester can stop and archive its terminal review sessions", { t
   let logs = "";
   const child = spawn(process.execPath, ["--import", "tsx", "apps/control-plane/src/index.ts"], {
     cwd: REPO_ROOT,
-    env: { ...process.env, CONTROL_PLANE_HOST: "127.0.0.1", CONTROL_PLANE_PORT: String(port),
+    env: { ...process.env, CONTROL_PLANE_HOST: "127.0.0.1", CONTROL_PLANE_PORT: "0",
       CONTROL_PLANE_DB: databasePath, CONTROL_PLANE_TOKEN, CONTROL_PLANE_USAGE_PRICING_URL: "off" },
     stdio: ["ignore", "pipe", "pipe"],
   });
   child.stdout?.on("data", (chunk) => { logs += chunk; });
   child.stderr?.on("data", (chunk) => { logs += chunk; });
-  t.after(async () => { await stopChild(child); rmSync(temp, { recursive: true, force: true }); });
+  t.after(async () => { await stopControlPlaneProcess(child); rmSync(temp, { recursive: true, force: true }); });
+  const port = await waitForControlPlaneListeningPort(child, { getLogs: () => logs });
   const base = `http://127.0.0.1:${port}`;
-  await waitForHealth(base, child, () => logs);
   const live = ControlPlaneDb.attach(databasePath);
   try {
     for (const id of ["requester", "unrelated", "review-to-stop", "active-review"]) {
@@ -501,7 +464,6 @@ function runnerRegistration(runnerId: string, token: string) {
 }
 
 test("Add Account completes its profile grant after the start reply is lost", { timeout: 45_000 }, async (t) => {
-  const port = await reservePort();
   const temp = mkdtempSync(join(tmpdir(), "wollipog-add-account-"));
   const databasePath = join(temp, "control-plane.db");
   const ownerToken = loadOrCreateLocalDeviceToken(defaultLocalDeviceTokenPath(databasePath));
@@ -520,7 +482,7 @@ test("Add Account completes its profile grant after the start reply is lost", { 
   seed.close();
   const child = spawn(process.execPath, ["--import", "tsx", "apps/control-plane/src/index.ts"], {
     cwd: REPO_ROOT,
-    env: { ...process.env, CONTROL_PLANE_HOST: "127.0.0.1", CONTROL_PLANE_PORT: String(port),
+    env: { ...process.env, CONTROL_PLANE_HOST: "127.0.0.1", CONTROL_PLANE_PORT: "0",
       CONTROL_PLANE_DB: databasePath, CONTROL_PLANE_TOKEN, CONTROL_PLANE_USAGE_PRICING_URL: "off" },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -528,9 +490,9 @@ test("Add Account completes its profile grant after the start reply is lost", { 
   const capture = (chunk: unknown) => { output = (output + String(chunk)).slice(-32_768); };
   child.stdout?.on("data", capture);
   child.stderr?.on("data", capture);
-  t.after(async () => { await stopChild(child); rmSync(temp, { recursive: true, force: true }); });
+  t.after(async () => { await stopControlPlaneProcess(child); rmSync(temp, { recursive: true, force: true }); });
+  const port = await waitForControlPlaneListeningPort(child, { getLogs: () => output });
   const httpBase = `http://127.0.0.1:${port}`;
-  await waitForHealth(httpBase, child, () => output);
   const { socket, inbox } = await openSocketWithInbox(`ws://127.0.0.1:${port}/runner`);
   t.after(() => socket.close());
   socket.send(JSON.stringify(registration));
@@ -576,7 +538,6 @@ test("Add Account completes its profile grant after the start reply is lost", { 
 });
 
 test("real /ui route advertises and acknowledges targeted bounded subscriptions", { timeout: 45_000 }, async (t) => {
-  const port = await reservePort();
   const temp = mkdtempSync(join(tmpdir(), "wollipog-ui-route-"));
   const databasePath = join(temp, "control-plane.db");
   const ownerToken = loadOrCreateLocalDeviceToken(defaultLocalDeviceTokenPath(databasePath));
@@ -739,7 +700,7 @@ test("real /ui route advertises and acknowledges targeted bounded subscriptions"
       env: {
         ...process.env,
         CONTROL_PLANE_HOST: "127.0.0.1",
-        CONTROL_PLANE_PORT: String(port),
+        CONTROL_PLANE_PORT: "0",
         CONTROL_PLANE_DB: databasePath,
         CONTROL_PLANE_TOKEN,
       },
@@ -761,13 +722,13 @@ test("real /ui route advertises and acknowledges targeted bounded subscriptions"
     for (const socket of strictSockets) {
       if (socket.readyState < 2) socket.close();
     }
-    await stopChild(child);
+    await stopControlPlaneProcess(child);
     rmSync(temp, { recursive: true, force: true });
   });
 
+  const port = await waitForControlPlaneListeningPort(child, { getLogs: () => output });
   const httpBase = `http://127.0.0.1:${port}`;
   const wsBase = `ws://127.0.0.1:${port}`;
-  await waitForHealth(httpBase, child, () => output);
 
   const invalidLegacy = await openSocketWithInbox(`${wsBase}/runner`);
   sockets.add(invalidLegacy.socket);
@@ -2976,7 +2937,6 @@ test("real /ui route advertises and acknowledges targeted bounded subscriptions"
 });
 
 test("legacy workspace rename cannot bypass durable Project management authority", { timeout: 30_000 }, async (t) => {
-  const port = await reservePort();
   const temp = mkdtempSync(join(tmpdir(), "wollipog-project-rename-auth-"));
   const databasePath = join(temp, "control-plane.db");
   const ownerToken = loadOrCreateLocalDeviceToken(defaultLocalDeviceTokenPath(databasePath));
@@ -3143,7 +3103,7 @@ test("legacy workspace rename cannot bypass durable Project management authority
       env: {
         ...process.env,
         CONTROL_PLANE_HOST: "127.0.0.1",
-        CONTROL_PLANE_PORT: String(port),
+        CONTROL_PLANE_PORT: "0",
         CONTROL_PLANE_DB: databasePath,
         CONTROL_PLANE_TOKEN,
       },
@@ -3157,10 +3117,11 @@ test("legacy workspace rename cannot bypass durable Project management authority
   child.stdout?.on("data", capture);
   child.stderr?.on("data", capture);
   t.after(async () => {
-    await stopChild(child);
+    await stopControlPlaneProcess(child);
     rmSync(temp, { recursive: true, force: true });
   });
 
+  const port = await waitForControlPlaneListeningPort(child, { getLogs: () => output });
   const httpBase = `http://127.0.0.1:${port}`;
   const ownerFetch = (path: string, init?: RequestInit) => {
     const headers = new Headers(init?.headers);
@@ -3171,7 +3132,6 @@ test("legacy workspace rename cannot bypass durable Project management authority
     authorization: `Bearer ${operatorToken}`,
     "content-type": "application/json",
   };
-  await waitForHealth(httpBase, child, () => output);
 
   const visibleProject = await (await fetch(`${httpBase}/api/projects/${project.id}`, {
     headers: { authorization: `Bearer ${operatorToken}` },
@@ -3332,7 +3292,6 @@ test("legacy workspace rename cannot bypass durable Project management authority
 });
 
 test("directory changes refresh dashboards in place; only a member's own access change closes theirs (#2606)", { timeout: 30_000 }, async (t) => {
-  const port = await reservePort();
   const temp = mkdtempSync(join(tmpdir(), "wollipog-member-directory-"));
   const databasePath = join(temp, "control-plane.db");
   const ownerToken = loadOrCreateLocalDeviceToken(defaultLocalDeviceTokenPath(databasePath));
@@ -3362,7 +3321,7 @@ test("directory changes refresh dashboards in place; only a member's own access 
       env: {
         ...process.env,
         CONTROL_PLANE_HOST: "127.0.0.1",
-        CONTROL_PLANE_PORT: String(port),
+        CONTROL_PLANE_PORT: "0",
         CONTROL_PLANE_DB: databasePath,
         CONTROL_PLANE_TOKEN,
       },
@@ -3376,12 +3335,12 @@ test("directory changes refresh dashboards in place; only a member's own access 
   child.stdout?.on("data", capture);
   child.stderr?.on("data", capture);
   t.after(async () => {
-    await stopChild(child);
+    await stopControlPlaneProcess(child);
     rmSync(temp, { recursive: true, force: true });
   });
 
+  const port = await waitForControlPlaneListeningPort(child, { getLogs: () => output });
   const httpBase = `http://127.0.0.1:${port}`;
-  await waitForHealth(httpBase, child, () => output);
   const json = { "content-type": "application/json" };
   const tokens = [ownerToken, members[0]!.deviceToken, members[1]!.deviceToken];
   const dashboards = await Promise.all(tokens.map(async (token) => {
@@ -3464,7 +3423,6 @@ test("directory changes refresh dashboards in place; only a member's own access 
 });
 
 test("saving your own name ends the default name and reconnects no dashboard (#3001)", { timeout: 30_000 }, async (t) => {
-  const port = await reservePort();
   const temp = mkdtempSync(join(tmpdir(), "wollipog-own-name-"));
   const databasePath = join(temp, "control-plane.db");
   const ownerToken = loadOrCreateLocalDeviceToken(defaultLocalDeviceTokenPath(databasePath));
@@ -3489,7 +3447,7 @@ test("saving your own name ends the default name and reconnects no dashboard (#3
       env: {
         ...process.env,
         CONTROL_PLANE_HOST: "127.0.0.1",
-        CONTROL_PLANE_PORT: String(port),
+        CONTROL_PLANE_PORT: "0",
         CONTROL_PLANE_DB: databasePath,
         CONTROL_PLANE_TOKEN,
       },
@@ -3503,12 +3461,12 @@ test("saving your own name ends the default name and reconnects no dashboard (#3
   child.stdout?.on("data", capture);
   child.stderr?.on("data", capture);
   t.after(async () => {
-    await stopChild(child);
+    await stopControlPlaneProcess(child);
     rmSync(temp, { recursive: true, force: true });
   });
 
+  const port = await waitForControlPlaneListeningPort(child, { getLogs: () => output });
   const httpBase = `http://127.0.0.1:${port}`;
-  await waitForHealth(httpBase, child, () => output);
   const json = { "content-type": "application/json" };
   type Context = { userId: string; userName: string; defaultName?: true };
   const contextOf = async (token: string) =>
@@ -3557,7 +3515,6 @@ test("saving your own name ends the default name and reconnects no dashboard (#3
 });
 
 test("renaming a team is audited and reconnects no UI client, unlike a membership change (#3000)", { timeout: 30_000 }, async (t) => {
-  const port = await reservePort();
   const temp = mkdtempSync(join(tmpdir(), "wollipog-team-rename-"));
   const databasePath = join(temp, "control-plane.db");
   const ownerToken = loadOrCreateLocalDeviceToken(defaultLocalDeviceTokenPath(databasePath));
@@ -3582,7 +3539,7 @@ test("renaming a team is audited and reconnects no UI client, unlike a membershi
       env: {
         ...process.env,
         CONTROL_PLANE_HOST: "127.0.0.1",
-        CONTROL_PLANE_PORT: String(port),
+        CONTROL_PLANE_PORT: "0",
         CONTROL_PLANE_DB: databasePath,
         CONTROL_PLANE_TOKEN,
       },
@@ -3596,12 +3553,12 @@ test("renaming a team is audited and reconnects no UI client, unlike a membershi
   child.stdout?.on("data", capture);
   child.stderr?.on("data", capture);
   t.after(async () => {
-    await stopChild(child);
+    await stopControlPlaneProcess(child);
     rmSync(temp, { recursive: true, force: true });
   });
 
+  const port = await waitForControlPlaneListeningPort(child, { getLogs: () => output });
   const httpBase = `http://127.0.0.1:${port}`;
-  await waitForHealth(httpBase, child, () => output);
   const json = { "content-type": "application/json" };
   const created = await fetchWithBearer(`${httpBase}/api/identity/teams`, ownerToken, {
     method: "POST", headers: json, body: JSON.stringify({ name: "Support", memberUserIds: [] }),

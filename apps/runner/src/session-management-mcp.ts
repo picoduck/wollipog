@@ -235,7 +235,7 @@ function mapAgentModel(model: Json, harnessEfforts: string[]): Json {
   };
 }
 
-/** One REST round-trip. A non-2xx reply (or network failure) comes back as a message the
+/** One REST round-trip. HTTP and transport failures come back as a message the
  * handler wraps into an isError tool result — the CP's own error text is preserved verbatim
  * so the model can explain WHY (offline / busy / guardrail-parked). */
 async function cpFetch(
@@ -256,6 +256,8 @@ async function cpFetch(
   if (deps.token) headers["authorization"] = `Bearer ${deps.token}`;
   const actorHeader = deps.actorHeader === undefined ? WOLLIPOG_AGENT_ACTOR_SESSION_HEADER : deps.actorHeader;
   if (actorHeader && deps.selfSessionId) headers[actorHeader] = deps.selfSessionId;
+  const mutationUncertainty = method === "GET" ? ""
+    : "; the control plane may already have applied it — inspect current state before retrying";
   let res: McpFetchResponse;
   try {
     const timeoutSignal = AbortSignal.timeout(timeoutMs);
@@ -272,16 +274,19 @@ async function cpFetch(
       const message = deps.signal?.aborted ? "request cancelled" : `control plane request failed: ${err.message}`;
       return { ok: false, message, notSent: true };
     }
-    if (deps.signal?.aborted) return { ok: false, message: method === "GET"
-      ? "request cancelled"
-      : "request cancelled; the control plane may already have applied it — inspect current state before retrying" };
+    if (deps.signal?.aborted) return { ok: false, message: `request cancelled${mutationUncertainty}` };
     return { ok: false, message: `control plane request failed: ${(err as Error)?.message ?? String(err)}` };
   }
   let raw = "";
   try {
     raw = await res.text();
   } catch {
-    /* body unreadable — fall through with what we have */
+    if (deps.signal?.aborted) return { ok: false, message: `request cancelled${mutationUncertainty}` };
+    if (res.ok) {
+      // With no receipt, callers must handle this like a transport failure even after 2xx headers.
+      return { ok: false, message: `control plane response body could not be read${mutationUncertainty}` };
+    }
+    // Preserve the HTTP failure status when its details could not be read.
   }
   let data: Json = null;
   try {
@@ -1799,7 +1804,7 @@ export const TOOLS: McpTool[] = [
   },
   {
     name: "request_campaign_issue_scope_change",
-    description: "Propose exact repository-qualified issue additions/removals at the current scope revision, in any of the campaign's repositories; the same number in two repositories is two issues. Each repository is verified through one of its own online Locations. A repository outside the campaign is refused with repository_outside_boundary before any runner call. Under Full Control whose owner's first message started the campaign, you read that message and propose its scope (#4282): your first campaign action is the initial proposal, and nothing is dispatched until it is admitted. A proposal may add issues in any of the campaign's repositories: a bare #N in the message means the launch repository, so an issue in another repository counts as owner-named only when the message writes owner/repo#N or its URL. When the message limits the work to some of the campaign's repositories, send its words for each as `repositoryNames`. Send the issues as additions with `proposal`: for each issue whether the owner named it (owner_named: its number is in the owner's message) or you chose it (orchestrator_chosen), with a one-line rationale; `requestedCount`, the number the owner asked for or null; `constraints`, each checkable limit you read (\"open\", \"UI only\", \"skip anything labeled security\"), never ranking criteria such as priority, which are your call; and `withheldOperations`, operations the message rules out (\"don't merge\" withholds pr_merge). A task that needs no issues proposes no additions. Deterministic floors refuse, naming the issue: an owner-named number the message doesn't write, an issue outside the campaign's repositories, a pull request, a closed issue, one already in scope or held by another campaign, one past an explicit Maximum Issues, and one with a Human Required label; revise and propose again. A proposal of only owner-named issues the message writes as issue references (#12, owner/repo#12 or a URL), with nothing else to check, returns an Orchestrator-owned change: resolve it with resolve_descendant_workflow_decision and your own session ID. Anything else goes to the Decision Model's constraint check, which checks only what the owner's words allow, never priority: its admit returns an Orchestrator-owned change, its refusal (constraint_check_refused) names the question and issue so you revise, and when it is uncertain or fails the proposal becomes the owner's one approval, asked as an Owner Question; proposing the same issues again returns the recorded outcome. A stated count must be written in the message, and chosen issues stay within it (3 when none is stated; later additions within the admitted count). Custom requires a human, except a Custom root's first-message proposal (#4282): when create_session refuses with seed_proposal_required, propose exactly the issues the person's first message asks for, each owner_named, or none; the server checks it against their words, and an admit seeds the epic the person approves (one issue with members) or makes the issues the campaign's issue numbers with no person step, while an uncertain or failed check leaves the scope to the person. A human-established Full Control issue boundary admits verified epic or exact published follow-up lineage within its limits. When the owner's first message asked the campaign to choose issues (a selection grant), propose the issues you chose with lineage {kind:\"selection\"} and your ranking as the explanation, additions only: the server refuses, with a fixed code and no model call, an issue outside the campaign's repositories, a pull request, a closed issue, one already in scope, one in another active campaign's scope, one past the selection count or Maximum Issues, and one with a Human Required label; otherwise the owner decides. Under Full Control, additions without lineage that no grant admits become the owner's one typed approval, stating any Maximum Issues increase they need; tell the owner to approve it, and a repeat while it is pending returns the same request. Lineage that needs a person becomes the same single, person-owned Scope Approval: epic_not_authorized, follow_ups_not_authorized, publication_unapproved, publication_authority_changed, publication_approved_under_earlier_boundary, publication_approver_not_owner and selection_not_granted. The server derives the cause, explains it in plain words and states any Maximum Issues increase. Keep published follow-up lineage: only server-verified consumed payloads settle their reserved slots on approval, so Maximum Issues counts the issue once. Denial changes nothing. Fixable errors (for example follow_up_not_single, publication_not_consumed, publication_already_admitted, payload_title_mismatch, payload_body_mismatch, payload_labels_mismatch and epic_members_unverified) remain refusals; correct them and retry. payload_read_failed means the published issue could not be read and verified; retry the read. Only trailing body whitespace is ignored; titles and labels stay exact. Older peers may report the generic payload_mismatch refusal. Never supply an owner-review cause or a settled publication yourself. Resolution atomically applies and consumes scope; do not consume it yourself. Pending, denied, stale and replayed requests never widen authority.",
+    description: "Propose exact repository-qualified issue additions/removals at the current scope revision, in any of the campaign's repositories; the same number in two repositories is two issues. Each repository is verified through one of its own online Locations. A repository outside the campaign is refused with repository_outside_boundary before any runner call. Under Full Control whose owner's first message started the campaign, you read that message and propose its scope (#4282): your first campaign action is the initial proposal, and nothing is dispatched until it is admitted. A proposal may add issues in any of the campaign's repositories: a bare #N in the message means the launch repository, so an issue in another repository counts as owner-named only when the message writes owner/repo#N or its URL. When the message limits the work to some of the campaign's repositories, send its words for each as `repositoryNames`. Send the issues as additions with `proposal`: for each issue whether the owner named it (owner_named: its number is in the owner's message) or you chose it (orchestrator_chosen), with a one-line rationale; `requestedCount`, the number the owner asked for or null; `constraints`, each checkable limit you read (\"open\", \"UI only\", \"skip anything labeled security\"), never ranking criteria such as priority, which are your call; and `withheldOperations`, operations the message rules out (\"don't merge\" withholds pr_merge). A task that needs no issues proposes no additions. Deterministic floors refuse, naming the issue: an owner-named number the message doesn't write, an issue outside the campaign's repositories, a pull request, a closed issue, one already in scope or held by another campaign, one past an explicit Maximum Issues, and one with a Human Required label; revise and propose again. A proposal of only owner-named issues the message writes as issue references (#12, owner/repo#12 or a URL), with nothing else to check, returns an Orchestrator-owned change: resolve it with resolve_descendant_workflow_decision and your own session ID. Anything else goes to the Decision Model's constraint check, which checks only what the owner's words allow, never priority: its admit returns an Orchestrator-owned change, its refusal (constraint_check_refused) names the question and issue so you revise, and when it is uncertain or fails the proposal becomes the owner's one approval, asked as an Owner Question; proposing the same issues again returns the recorded outcome. A stated count must be written in the message, and chosen issues stay within it (3 when none is stated; later additions within the admitted count). Custom requires a human, except a Custom root's first-message proposal (#4282): when create_session refuses with seed_proposal_required, propose exactly the issues the person's first message asks for, each owner_named, or none; the server checks it against their words, and an admit seeds the epic the person approves (one issue with members) or makes the issues the campaign's issue numbers with no person step, while an uncertain or failed check leaves the scope to the person. A human-established Full Control issue boundary admits verified epic or exact published follow-up lineage within its limits. When the owner's first message asked the campaign to choose issues (a selection grant), propose the issues you chose with lineage {kind:\"selection\"} and your ranking as the explanation, additions only: the server refuses, with a fixed code and no model call, an issue outside the campaign's repositories, a pull request, a closed issue, one already in scope, one in another active campaign's scope, one past the selection count or Maximum Issues, and one with a Human Required label; otherwise the owner decides. Under Full Control, additions without lineage that no grant admits become the owner's one typed approval, stating any Maximum Issues increase they need; tell the owner to approve it, and a repeat while it is pending returns the same request. Lineage that needs a person becomes the same single, person-owned Scope Approval: epic_not_authorized, follow_ups_not_authorized, publication_unapproved, publication_authority_changed, publication_approved_under_earlier_boundary, publication_approver_not_owner and selection_not_granted. The server derives the cause, explains it in plain words and states any Maximum Issues increase. Keep published follow-up lineage: only server-verified consumed payloads settle their reserved slots on approval, so Maximum Issues counts the issue once. Denial changes nothing. Fixable errors (for example follow_up_not_single, publication_not_consumed, publication_already_admitted, payload_title_mismatch, payload_body_mismatch, payload_labels_mismatch and epic_members_unverified) remain refusals; correct them and retry. payload_read_failed means the published issue could not be read and verified; retry the read. Only trailing body whitespace is ignored; titles and labels stay exact. Older peers may report the generic payload_mismatch refusal. Under Full Control started by an automation, an open issue that an earlier occurrence of the same automation still holds but has stopped working on can be carried over with lineage {kind:\"prior_occurrence\", campaignSessionId: that earlier root}, one launch-repository addition at a time, and needs no publication: the server checks that both occurrences come from that automation under the same person's boundary and objective, that the earlier one is not running and nothing of it works on the issue, that no other campaign holds it, and the open and Human Required floors; resolving the change moves the issue out of the earlier occurrence's scope and work in the same step. Its refusals (prior_occurrence_not_single, prior_occurrence_unrelated, prior_occurrence_not_authorized, prior_occurrence_not_holding, prior_occurrence_active) are final for that lineage: when the issue is still needed, propose it without lineage for the owner's approval. An issue this campaign carried over to a later occurrence is refused as issue_transferred_out. Never supply an owner-review cause or a settled publication yourself. Resolution atomically applies and consumes scope; do not consume it yourself. Pending, denied, stale and replayed requests never widen authority.",
     inputSchema: { type: "object", properties: {
       requestId: { type: "string" }, expectedRevision: { type: "integer", minimum: 0 }, explanation: { type: "string", minLength: 1, maxLength: 4000 },
       additions: { type: "array", maxItems: 100, items: { type: "object", properties: { repository: { type: "string" }, number: { type: "integer", minimum: 1 } }, required: ["repository", "number"], additionalProperties: false } },
@@ -1807,7 +1812,10 @@ export const TOOLS: McpTool[] = [
       lineage: { oneOf: [ { type: "object", properties: { kind: { const: "epic" }, epic: { type: "integer", minimum: 1 },
         repository: { type: "string", minLength: 1, maxLength: 256, description: "The epic's repository, defaulting to the launch repository. Its members must all be in it." } }, required: ["kind", "epic"], additionalProperties: false },
         { type: "object", properties: { kind: { const: "follow_up" }, publicationOccurrenceId: { type: "string" } }, required: ["kind", "publicationOccurrenceId"], additionalProperties: false },
-        { type: "object", properties: { kind: { const: "selection" } }, required: ["kind"], additionalProperties: false } ] },
+        { type: "object", properties: { kind: { const: "selection" } }, required: ["kind"], additionalProperties: false },
+        { type: "object", properties: { kind: { const: "prior_occurrence" }, campaignSessionId: { type: "string", minLength: 1, maxLength: 256,
+          description: "The root session of an earlier occurrence of the automation that started this campaign, which holds the issue." } },
+          required: ["kind", "campaignSessionId"], additionalProperties: false } ] },
       proposal: { type: "object", description: "Under Full Control (#4282): how you read the owner's message. Its issues are exactly the additions.",
         properties: {
           issues: { type: "array", maxItems: 100, items: { type: "object", properties: {
@@ -1834,6 +1842,11 @@ export const TOOLS: McpTool[] = [
         }
         const { repositoryNames: _names, ...proposal } = args.proposal as Record<string, unknown>;
         sent = { ...args, proposal: { ...proposal, repositoryName: names[0] } };
+      }
+      // An older control plane refuses the unknown lineage as a malformed proposal; say why instead.
+      if ((args.lineage as { kind?: unknown } | undefined)?.kind === "prior_occurrence" &&
+          !await controlPlaneSupports(deps, RUNNER_CAPABILITY_MIN_PROTOCOL.priorOccurrenceScopeLineage)) {
+        return errorResult("This campaign's control plane can't carry work over from an earlier occurrence yet. Update the control plane, or propose the issue without lineage for the owner's approval.");
       }
       if ((args.lineage as { repository?: unknown } | undefined)?.repository !== undefined &&
           !await controlPlaneSupports(deps, RUNNER_CAPABILITY_MIN_PROTOCOL.repositoryQualifiedEpics)) {
@@ -2672,6 +2685,9 @@ export const TOOLS: McpTool[] = [
             ...(typeof args.childMessage === "string" ? { childMessage: args.childMessage } : {}),
           },
         },
+        // Applying a carry-over reads its issue through the forge first (#5162); the control plane
+        // commits within 25 seconds of that read or applies nothing, so this wait outlasts it.
+        Math.max(deps.requestTimeoutMs ?? CP_TIMEOUT_MS, MERGE_DECISION_TIMEOUT_MS),
       );
       if (!r.ok) return errorResult(r.message);
       // The control plane answers with the child's full session view, tens of KB once its
@@ -3408,8 +3424,6 @@ export const TOOLS: McpTool[] = [
         do {
           const r = await cpFetch(deps, "GET", `/api/sessions/${encodeURIComponent(args.sessionId)}`);
           if (!r.ok) return errorResult(r.message);
-          // cpFetch reports a 2xx whose body could not be read as ok with no data; that read, like
-          // one cancelled mid-body, is a failure and must never become a timeout result.
           if (deps.signal?.aborted) return errorResult("request cancelled");
           session = r.data?.session;
           if (typeof session?.status !== "string") {
@@ -3731,16 +3745,14 @@ export const TOOLS: McpTool[] = [
         },
         deps.requestTimeoutMs ?? ARTIFACT_UPLOAD_TIMEOUT_MS,
       );
-      // The route answers a repeat of the same file with the artifact it already made, so whenever
-      // the outcome cannot be known the honest instruction is to attach again, not to guess.
+      // Reattaching the same file is idempotent. Explain what a retry does alongside any
+      // instruction from cpFetch to inspect the current state before retrying.
       const unknownOutcome = (detail: string) => errorResult(
-        `${detail}. The upload's outcome is unknown. Attach the same file again: if it was stored, the same artifact is returned rather than a duplicate.`,
+        `${detail}. The upload's outcome is unknown. If you attach the same file again, a previous upload is returned without creating a duplicate.`,
       );
-      // No HTTP status means the request died in transit or timed out, possibly after the control
-      // plane committed it.
+      // A transport failure can happen after the control plane stored the artifact.
       if (!r.ok) return r.status === undefined ? unknownOutcome(r.message) : errorResult(r.message);
-      // A success status whose body was cut off or is not an artifact is the same situation one step
-      // later: committed, but the id never arrived. It is not evidence that the wrong bytes were stored.
+      // A readable success response can still omit the artifact receipt.
       if (typeof r.data?.artifactId !== "string" || typeof r.data?.sha256 !== "string" ||
           typeof r.data?.sizeBytes !== "number") {
         return unknownOutcome("the control plane accepted the upload but its answer did not arrive intact");

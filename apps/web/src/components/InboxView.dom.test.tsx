@@ -3756,14 +3756,18 @@ for (const userScroll of [false, true]) {
       outgoingGrid.scrollTop = 116;
       outgoingGrid.dispatchEvent(new domWindow.Event("scroll", { bubbles: true }) as unknown as Event);
     });
-    // App navigation can remount Inbox already expanded. The saved viewport survives that
-    // remount, but the new virtual list must seed its own measurements before restoring it.
+    // App navigation can remount Inbox already expanded. The hidden list stays unmounted while
+    // expanded (#5192); on collapse, the saved viewport survives and the newly mounted virtual
+    // list must seed its own measurements before restoring it.
     await act(async () => { root.render(null); });
     await render("restore-target");
     await act(async () => { socket.push(snapshot([session("restore-target", 10)])); });
-    await frame(); // Record the expanded surface; measurement seeding is still deferred.
+    await frame(); // Record the expanded surface.
+    assertNoDomNode(container.querySelector(".inbox-list"), "hidden list unmounts while expanded");
+
+    await render(null);
     const grid = container.querySelector<HTMLElement>(".inbox-list")!;
-    assert.ok(grid !== outgoingGrid, "the returning list must be a new DOM node");
+    assert.ok(grid && grid !== outgoingGrid, "the returning list must be a new DOM node");
     const measurements = () => grid.querySelector<HTMLElement>("[data-virtual-measurements]")!;
     assert.equal(measurements().dataset.virtualMeasurements, "pending");
 
@@ -3784,12 +3788,6 @@ for (const userScroll of [false, true]) {
         writes.push({ requested, actual: scrollTop });
       },
     });
-    await act(async () => {
-      grid.scrollTop = 0;
-      grid.dispatchEvent(new domWindow.Event("scroll", { bubbles: true }) as unknown as Event);
-    });
-    await render(null);
-    assert.ok(container.querySelector(".inbox-list") === grid);
     writes.length = 0;
     await frame(); // First restore precedes the deferred measurement commit.
     assert.equal(measurements().dataset.virtualMeasurements, "pending");
@@ -3805,7 +3803,9 @@ for (const userScroll of [false, true]) {
         grid.dispatchEvent(new domWindow.Event("scroll", { bubbles: true }) as unknown as Event);
       });
     }
-    await frame(); // Measurements are still pending on the third frame.
+    await frame(); // Second measurement frame is still pending.
+    assert.equal(measurements().dataset.virtualMeasurements, "pending");
+    await frame(); // Third measurement frame is still pending.
     assert.equal(measurements().dataset.virtualMeasurements, "pending");
     await frame(); // The fourth measurement frame commits readiness.
     assert.equal(measurements().dataset.virtualMeasurements, "ready");

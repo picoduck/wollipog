@@ -3,12 +3,12 @@ import { createHash } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
 import { spawnSync } from "@wollipog/test-support/bounded-child-process";
 import { closeSync, existsSync, lstatSync, mkdtempSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { startControlPlaneProcess, type StartedControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
 import { defaultLocalDeviceTokenPath, loadOrCreateLocalDeviceToken } from "../../control-plane/src/local-device-credential.js";
 import { linuxLeaseProcessProbe, proveLeaseAbandoned, type LeaseProcessEvidence } from "./provider-home-lease-evidence.js";
 import { agentControlFifoRelayBase, sweepAgentControlFifoRelays } from "./agent-control-fifo-relay.js";
@@ -28,18 +28,6 @@ const MOCK_AGENT = fileURLToPath(new URL("../../mock-agent/index.mjs", import.me
 const LEASE_AGENT = fileURLToPath(new URL("./fixtures/pipeline-lease-agent.mjs", import.meta.url));
 const RUNNER_ID = "e2e-pipeline-runner";
 const CONTROL_PLANE_TOKEN = "e2e-pipeline-control-plane-token";
-
-async function reservePort(): Promise<number> {
-  const server = createServer();
-  await new Promise<void>((resolvePromise, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", resolvePromise);
-  });
-  const address = server.address();
-  assert.ok(address && typeof address === "object");
-  await new Promise<void>((resolvePromise, reject) => server.close((error) => (error ? reject(error) : resolvePromise())));
-  return address.port;
-}
 
 // Race an exit against a timeout, cancelling the losing timer. A bare delay(ms) in the race would
 // stay pending after a fast exit and keep the test worker alive for the full timeout (~5s/run).
@@ -131,20 +119,6 @@ async function openUiSocket(wsBase: string, token: string): Promise<{ socket: We
     socket.addEventListener("error", () => reject(new Error("the /ui socket failed to open")), { once: true });
   });
   return { socket, inbox };
-}
-
-async function waitForHealth(baseUrl: string, child: ChildProcess, logs: () => string): Promise<void> {
-  for (let attempt = 0; attempt < 400; attempt++) {
-    if (child.exitCode !== null) throw new Error(`control plane exited early (${child.exitCode})\n${logs()}`);
-    try {
-      const response = await fetch(`${baseUrl}/healthz`);
-      if (response.ok) return;
-    } catch {
-      /* listen has not completed */
-    }
-    await delay(50);
-  }
-  throw new Error(`control plane did not become healthy\n${logs()}`);
 }
 
 type LeaseRecord = {
@@ -302,9 +276,6 @@ for (const stopMode of ["smoke", "SIGTERM", "SIGINT", "SIGHUP", "SIGKILL", "seco
       : `provider-HOME pipeline handoff after ${stopMode}: journal ownership and completed turns`,
     { timeout: 150_000, skip: stopMode !== "smoke" && process.platform !== "linux" ? "lease process evidence uses Linux procfs" : false },
     async (t) => {
-      const port = await reservePort();
-      const httpBase = `http://127.0.0.1:${port}`;
-      const wsBase = `ws://127.0.0.1:${port}`;
       const temp = mkdtempSync(join(tmpdir(), "wollipog-e2e-pipeline-"));
       const databasePath = join(temp, "control-plane.db");
       const workspaceDir = join(temp, "workspace");
@@ -330,32 +301,7 @@ for (const stopMode of ["smoke", "SIGTERM", "SIGINT", "SIGHUP", "SIGKILL", "seco
       // first so the test can authenticate owner HTTP calls and the /ui route with a known secret.
       const ownerToken = loadOrCreateLocalDeviceToken(defaultLocalDeviceTokenPath(databasePath));
 
-      let cpOutput = "";
-      const controlPlane = spawn(process.execPath, ["--import", "tsx", "apps/control-plane/src/index.ts"], {
-        cwd: REPO_ROOT,
-        env: {
-          ...transportRunnerEnvironment(temp),
-          RUNNER_DATA_DIR: runnerDataDir,
-          HOME: runnerHome,
-          USERPROFILE: runnerHome,
-          XDG_CONFIG_HOME: join(runnerHome, ".config"),
-          XDG_DATA_HOME: join(runnerHome, ".local", "share"),
-          XDG_STATE_HOME: join(runnerHome, ".local", "state"),
-          XDG_CACHE_HOME: join(runnerHome, ".cache"),
-          CONTROL_PLANE_HOST: "127.0.0.1",
-          CONTROL_PLANE_PORT: String(port),
-          CONTROL_PLANE_DB: databasePath,
-          CONTROL_PLANE_TOKEN,
-        },
-        stdio: ["ignore", "pipe", "pipe"],
-        windowsHide: true,
-      });
-      const captureCp = (chunk: unknown) => {
-        cpOutput = (cpOutput + String(chunk)).slice(-65_536);
-      };
-      controlPlane.stdout?.on("data", captureCp);
-      controlPlane.stderr?.on("data", captureCp);
-
+      let controlPlane: StartedControlPlaneProcess | null = null;
       let runner: ChildProcess | null = null;
       let unrelated: FixtureIdentity | undefined;
       let unrelatedChild: ChildProcess | undefined;
@@ -422,7 +368,7 @@ for (const stopMode of ["smoke", "SIGTERM", "SIGINT", "SIGHUP", "SIGKILL", "seco
         await until(() => [...supervisedCleanup.values()].every((entry) => !liveFixtureProcess(entry.pid, entry.startedAt)),
           "the supervisor, launcher, and real daemon must be gone before deleting temporary state", 3_000);
         await killFixtureProcesses();
-        await stopChild(controlPlane);
+        if (controlPlane) await controlPlane.stop(5_000);
         if (unrelated) {
           killFixtureIdentity(unrelated);
           await until(() => !liveFixtureProcess(unrelated!.pid, unrelated!.startedAt), "the test-owned unrelated fixture was reaped");
@@ -445,7 +391,25 @@ for (const stopMode of ["smoke", "SIGTERM", "SIGINT", "SIGHUP", "SIGKILL", "seco
       };
       t.after(() => cleanup());
 
-      await waitForHealth(httpBase, controlPlane, () => cpOutput);
+      controlPlane = await startControlPlaneProcess({
+        cwd: REPO_ROOT,
+        env: {
+          ...transportRunnerEnvironment(temp),
+          RUNNER_DATA_DIR: runnerDataDir,
+          HOME: runnerHome,
+          USERPROFILE: runnerHome,
+          XDG_CONFIG_HOME: join(runnerHome, ".config"),
+          XDG_DATA_HOME: join(runnerHome, ".local", "share"),
+          XDG_STATE_HOME: join(runnerHome, ".local", "state"),
+          XDG_CACHE_HOME: join(runnerHome, ".cache"),
+          CONTROL_PLANE_DB: databasePath,
+          CONTROL_PLANE_TOKEN,
+        },
+        timeoutMs: 20_000,
+        logLimit: 65_536,
+      });
+      const httpBase = controlPlane.origin;
+      const wsBase = controlPlane.wsOrigin;
 
       // Issue a runner credential the way an operator would: an owner POST for a brand-new runner id.
       const credentialResponse = await fetch(`${httpBase}/api/runner-credentials`, {
@@ -453,7 +417,7 @@ for (const stopMode of ["smoke", "SIGTERM", "SIGINT", "SIGHUP", "SIGKILL", "seco
         headers: { authorization: `Bearer ${ownerToken}`, "content-type": "application/json" },
         body: JSON.stringify({ runnerId: RUNNER_ID, label: "E2E pipeline" }),
       });
-      assert.equal(credentialResponse.status, 201, `credential issue failed\n${cpOutput}`);
+      assert.equal(credentialResponse.status, 201, `credential issue failed\n${controlPlane.logs()}`);
       const runnerToken = (await credentialResponse.json() as { token: string }).token;
       assert.match(runnerToken, /^wollipogr_[A-Za-z0-9_-]{43}$/u);
 

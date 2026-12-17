@@ -26,6 +26,7 @@ import {
   usesOrchestratorPresetPermissions,
   type AcpMcpStdioServer,
   type AgentContext,
+  type AgentControlCredentialRegisteredMessage,
   type AgentDefinition,
   type RunnerProtocolCapability,
   type SessionLaunchSpec,
@@ -137,6 +138,7 @@ function projectPathMatchesContext(path: string, context: AgentContext, platform
 const wslLaunches = new Map<string, WslAgentControlLaunch>();
 
 interface AgentControlMemoryState {
+  register?: RegisterCredential;
   token: string;
   tokenHash: string;
   ready: boolean;
@@ -149,12 +151,15 @@ interface AgentControlMemoryState {
  * alive but is not a credential the control plane accepts. */
 const agentControlMemory = new Map<string, AgentControlMemoryState>();
 
+type Recovery = "refused" | "reconnect";
+type RegisterCredential = (sessionId: string, tokenHash: string, recovery?: Recovery) => void;
+
 /** Registrations the control plane has not acknowledged yet, one per session: only the current
  * credential is ever tracked, so a superseded hash is never sent again, and an acknowledgement,
  * rejection, or teardown removes it. A registration frame lost on its way to the control plane
  * would otherwise leave every Agent Control call waiting on an acknowledgement that never comes
  * for the rest of the provider's life (#1841), so the runner re-sends these until answered. */
-const unacknowledgedRegistrations = new Map<string, { tokenHash: string; sentAt: number }>();
+const unacknowledgedRegistrations = new Map<string, { tokenHash: string; sentAt: number; recovery?: Recovery }>();
 
 /** Registration frames of each session's current hash, keyed from provisioning, that the control
  * plane has not answered on the current socket. It answers every frame, in order, on the socket
@@ -184,12 +189,12 @@ export function forgetAgentControlRegistrationAnswers(): void {
 export function agentControlRegistrationsToResend(
   minAgeMs: number,
   now = Date.now(),
-): Array<{ sessionId: string; tokenHash: string }> {
-  const due: Array<{ sessionId: string; tokenHash: string }> = [];
+): Array<{ sessionId: string; tokenHash: string; recovery?: Recovery }> {
+  const due = [];
   for (const [sessionId, registration] of unacknowledgedRegistrations) {
     if (now - registration.sentAt < minAgeMs) continue;
     registration.sentAt = now;
-    due.push({ sessionId, tokenHash: registration.tokenHash });
+    due.push({ sessionId, tokenHash: registration.tokenHash, ...(registration.recovery && { recovery: registration.recovery }) });
   }
   return due;
 }
@@ -197,7 +202,7 @@ export function agentControlRegistrationsToResend(
 /** Consume one control-plane answer and report whether it is stale: it names a superseded
  * credential, or it answers a frame sent before the current fence was armed. A stale answer must
  * neither ready nor revoke the current credential. */
-export function isStaleAgentControlAnswer(configDir: string, sessionId: string, tokenHash: string): boolean {
+function isStaleAgentControlAnswer(configDir: string, sessionId: string, tokenHash: string): boolean {
   if (!isCurrentAgentControlCredential(configDir, sessionId, tokenHash)) return true;
   const answers = registrationAnswers.get(sessionId);
   if (!answers || answers.tokenHash !== tokenHash) return false;
@@ -218,6 +223,15 @@ export function isCurrentAgentControlCredential(configDir: string, sessionId: st
     return createHash("sha256").update(readFileSync(file, "utf8").trim()).digest("hex") === tokenHash;
   } catch {
     return false;
+  }
+}
+
+/** Only check live bindings provisioned in this runner process. Preserve launch fences. */
+export function revalidateLiveAgentControl(live: readonly string[]): void {
+  for (const sessionId of live) {
+    const answers = registrationAnswers.get(sessionId);
+    if (!answers || unacknowledgedRegistrations.has(sessionId)) continue;
+    unacknowledgedRegistrations.set(sessionId, { tokenHash: answers.tokenHash, sentAt: 0, recovery: "reconnect" });
   }
 }
 
@@ -406,12 +420,34 @@ export async function relayAgentControlRequest(
     [WOLLIPOG_AGENT_ACTOR_SESSION_HEADER]: sessionId,
   };
   if (request.contentType) headers["content-type"] = request.contentType;
+  const registration = state.register;
   const response = await fetchImpl(destination, {
     method: request.method,
     headers,
     ...(request.body !== undefined ? { body: request.body } : {}),
     signal,
   });
+  // Owner-only routes can also return 401. Confirm on a session-readable route before
+  // reporting lost access. Never replay the caller's request (it might have side effects).
+  if (response.status === 401 && registration && state.ready && agentControlMemory.get(sessionId) === state) {
+    let refused = request.method === "GET" && destination.pathname === "/api/compatibility";
+    if (!refused) {
+      try {
+        const probe = await fetchImpl(new URL("/api/compatibility", base), {
+          headers, signal: AbortSignal.timeout(5_000), redirect: "error",
+        });
+        refused = probe.status === 401;
+        await probe.body?.cancel();
+      } catch { /* A failed probe must not replace the original response. */ }
+    }
+    if (refused && state.ready && state.register === registration && agentControlMemory.get(sessionId) === state &&
+        unacknowledgedRegistrations.get(sessionId)?.recovery !== "refused") {
+      const answers = registrationAnswers.get(sessionId)!;
+      answers.stale = answers.unanswered;
+      unacknowledgedRegistrations.set(sessionId, { tokenHash: state.tokenHash, sentAt: Date.now(), recovery: "refused" });
+      registration(sessionId, state.tokenHash, "refused");
+    }
+  }
   return { status: response.status, body: await response.text() };
 }
 
@@ -501,7 +537,7 @@ export function provisionAgentControl(
     controlPlaneUrl: string;
     controlPlaneProtocolVersion: number | null;
     allowInsecureTransport?: boolean;
-    registerCredential?: (sessionId: string, tokenHash: string) => void;
+    registerCredential?: RegisterCredential;
     /** WSL only: registration acknowledgement is a launch fence because its private tmpfs is
      * created with the provider and cannot receive a later native ready-file update. */
     registerCredentialAndWait?: (sessionId: string, tokenHash: string) => Promise<void>;
@@ -726,6 +762,10 @@ export function provisionAgentControl(
   // token. A stale marker must never let the first request race a rejected re-binding.
   if (memory) {
     memory.ready = false;
+    const register = config.registerCredential;
+    // A launch-specific callback fences late HTTP responses even on a same-hash resume.
+    memory.register = register && runnerSupportsProtocol(config.controlPlaneProtocolVersion, "agentControlRecovery")
+      ? (...args) => register(...args) : undefined;
     removeAgentControlCredentialFiles(host.configDir, spec.sessionId);
   } else {
     rmSync(readyFile, { force: true });
@@ -1171,6 +1211,28 @@ export function markAgentControlCredentialReady(configDir: string, sessionId: st
   }
   protectedWrite(agentControlReadyPath(configDir, sessionId), tokenHash);
   unacknowledgedRegistrations.delete(sessionId);
+}
+
+/** Apply the socket answer before resolving any launch waiter. */
+export function applyAgentControlRegistrationAnswer(
+  configDir: string,
+  message: AgentControlCredentialRegisteredMessage,
+): "stale" | "ready" | "suspended" | "rejected" {
+  const { sessionId, tokenHash } = message;
+  if (isStaleAgentControlAnswer(configDir, sessionId, tokenHash)) return "stale";
+  if (message.accepted) {
+    markAgentControlCredentialReady(configDir, sessionId, tokenHash);
+    return "ready";
+  }
+  // A temporary refusal neither opens a launch fence nor retires the live binding.
+  // Its recovery registration stays queued for the next retry.
+  if (message.retryAfterRoleConversion === true) {
+    const registration = unacknowledgedRegistrations.get(sessionId);
+    if (!registration) return "stale"; // A prior answer already settled the retry.
+    if (registration.recovery) return "suspended";
+  }
+  markAgentControlCredentialRejected(configDir, sessionId);
+  return "rejected";
 }
 
 /** A rejected binding cannot remain callable or be accidentally reused on resume. */

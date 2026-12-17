@@ -352,10 +352,18 @@ export interface AssistantAutomationTargetDisplay {
   sessionTitle?: string | null;
 }
 
+/** Only decisionOwners reflects runtime restrictions. Never save these as delegation settings. */
+export interface AutomationDecisionPreview {
+  decisionOwners: import("./index.js").ParentControlDecisionPolicy;
+  decisionReasons: Partial<Record<import("./index.js").DelegatableWorkflowDecisionCategory, string>>;
+  fullControlOperations?: import("./index.js").CampaignAuthorityOperation[];
+}
+
 /** Resolved delegated decisions and allowance for a proposed scheduled Orchestrator campaign (#4976). */
-export interface AssistantAutomationCampaignDecisionsPreview {
+export type AssistantAutomationCampaignDecisionsPreview = {
   controlMode: "custom" | "full_control";
   parentControl: "off" | "questions" | "questions_and_approvals";
+  /** Configured delegation including inherited defaults, also present on older pending cards. */
   decisions: Record<string, "human" | "orchestrator">;
   maximumConcurrentChildren?: number;
   followUps?: "recommend_only" | "execute_approved";
@@ -367,7 +375,7 @@ export interface AssistantAutomationCampaignDecisionsPreview {
     concurrency: number;
     acceptedFollowUps: number;
   };
-}
+} & (AutomationDecisionPreview | { decisionOwners?: undefined });
 
 /** Automation-proposal-only fields (#4976). Approval sends the digest of the exact owner-visible schedule. */
 export interface AssistantAutomationConfirmationPreview {
@@ -375,6 +383,18 @@ export interface AssistantAutomationConfirmationPreview {
   snapshot: import("./index.js").AutomationCreationSnapshot;
   targetDisplay?: AssistantAutomationTargetDisplay;
   campaignDecisions?: AssistantAutomationCampaignDecisionsPreview;
+}
+
+export interface AssistantAutomationEdit {
+  automationId: string;
+  expectedRevision: number;
+  before: import("./index.js").AutomationSpec;
+  beforeNextFireAt: number | null;
+  beforeCampaign?: AssistantAutomationCampaignDecisionsPreview | { error: string };
+  after: import("./index.js").AutomationSpec;
+  nextFireAt: number | null;
+  effectiveTargets: import("./index.js").AutomationCreationSnapshot["effectiveTargets"];
+  campaign?: AssistantAutomationCampaignDecisionsPreview;
 }
 
 /** A destructive command a Wollipog Assistant thread's assistant asked to run (#4665). Only its
@@ -403,9 +423,13 @@ export interface AssistantOwnerConfirmation {
     budget: OrchestratorCampaignBudgetDefault | null;
     /** Older control planes omit this and require a budget in both modes. */
     mode?: "custom" | "full_control";
+    /** This exact preview cannot be approved. */
+    blockingReason?: string;
   };
   /** Automation-proposal-only fields (#4976). Approval sends the digest of the exact owner-visible schedule. */
   automation?: AssistantAutomationConfirmationPreview;
+  /** Older clients cannot approve a batch as a creation. */
+  automationEdit?: { digest: string; updates: AssistantAutomationEdit[] };
   status: AssistantOwnerConfirmationStatus;
   createdAt: number;
   expiresAt: number;

@@ -5,7 +5,7 @@ import { AssistantRefusal, type AssistantOperations, type AssistantTarget, type 
 import { AssistantCommandReceipts, assistantRequestDigest } from "./assistant-command-receipts.js";
 import { AssistantCommandConfirmations } from "./assistant-command-confirmations.js";
 import { OwnerManagement, type OwnerManagementResult } from "./owner-management.js";
-import type { createSessionWorktreeManagement } from "./session-worktree-management.js";
+import { branchRecoveryRequest, type createSessionWorktreeManagement } from "./session-worktree-management.js";
 import { validParentControlCoordinate } from "./identity.js";
 
 const str = {type: "string"};
@@ -177,6 +177,22 @@ export function registerAssistantOwnerManagement(operations: AssistantOperations
       if (!db.isSessionOwner(ctx.owner, text(args, "sessionId"))) throw new AssistantRefusal("Releasing a handoff requires the session owner's authority.");
       return result(await svc.releaseQueueHold(text(args, "sessionId"), args.holdId, {kind: "user", userId: ctx.owner.userId}));
     });
+  const manageWorktree = (args: Record<string, unknown>, ctx: Context, input: Parameters<typeof worktree>[1]) => {
+    const service = new OwnerManagement();
+    service.define("POST", "/worktree", (_req, reply) => worktree(text(args, "sessionId"), input, ctx.owner, reply));
+    return service.execute("POST /worktree", {principal: ctx.owner, params: {}, body: {}, query: {}});
+  };
+  // POST /api/sessions/:id/worktrees/recover-branch
+  define("worktree_recover_branch", "Use the recoveryId from worktree_get. Restore the recorded branch in place (switch_back) or also select a new worktree at the current branch tip (own_worktree).",
+    {sessionId: str, recoveryId: str, method: {type: "string", enum: ["switch_back", "own_worktree"]}},
+    ["sessionId", "recoveryId", "method"], sessionTarget, true, true, (args, ctx) => {
+      const input = branchRecoveryRequest(args);
+      if (!input) throw new AssistantRefusal("A worktree recovery ID and branch recovery method are required.");
+      return manageWorktree(args, ctx, input);
+    }, args => {
+      const session = db.getSession(text(args, "sessionId"))!;
+      return {recovery: session.worktreeRecovery, worktrees: session.worktrees};
+    });
   for (const operation of ["create", "attach", "select", "discard", "retry_setup", "generate_setup"] as const) {
     define(`worktree_${operation}`, "Manage a session worktree using the owner's runner path; dirty-tree, repository and retirement safety checks remain mandatory.",
       {sessionId: str, path: str, branch: str, baseRef: str}, ["sessionId", ...(operation === "create" ? ["branch"] : operation === "generate_setup" ? [] : ["path"])],
@@ -185,9 +201,7 @@ export function registerAssistantOwnerManagement(operations: AssistantOperations
           : operation === "generate_setup" ? {operation} : {operation, path: text(args, "path")};
         if (("path" in input && input.path && input.path.length > 4096) || ("branch" in input && input.branch.length > 255) ||
             ("baseRef" in input && input.baseRef!.length > 1024)) throw new AssistantRefusal("Worktree path, branch or baseRef exceeds the owner API limit.");
-        const service = new OwnerManagement();
-        service.define("POST", "/worktree", (_req, reply) => worktree(text(args, "sessionId"), input, ctx.owner, reply));
-        return service.execute("POST /worktree", {principal: ctx.owner, params: {}, body: {}, query: {}});
+        return manageWorktree(args, ctx, input);
       }, args => db.getSession(text(args, "sessionId"))?.worktrees);
   }
   const checkLocationResources = (name: string, payload: Record<string, unknown>, ctx: Context) => {

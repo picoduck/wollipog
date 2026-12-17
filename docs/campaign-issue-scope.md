@@ -556,6 +556,94 @@ Approval (below), instead of retyping it.
 
 Valid epic, follow-up and selection admissions, the selection review below and Custom campaigns are unchanged. Lineage requiring a person uses the owner-review route described below.
 
+### Carrying Work Over From an Earlier Occurrence (#5162)
+
+A recurring Full Control automation starts a new root campaign on every occurrence. When one stops
+before delivering an issue it holds (a timer that never fired, a stopped runner, an interrupted
+worker), the next occurrence that finds the same need adjudicates its recommendation as `accepted`
+with the existing issue as `resultingIssue` and `publicationRequired: false`, so nothing is
+republished, and proposes the one addition with
+`lineage: {kind: "prior_occurrence", campaignSessionId: <earlier root>}` (protocol v427 on the
+control plane and every scope participant's runner). The server admits it as an Orchestrator-owned
+change only when its own records prove all of the following, in this order; the first that fails
+refuses with its code and changes nothing (a campaign whose boundary doesn't delegate
+`campaign_issue_scope` is refused as `prior_occurrence_not_authorized` before any of them):
+
+1. `prior_occurrence_not_single`: exactly one addition, in the launch repository, and no removals.
+2. `prior_occurrence_unrelated`: both roots were started by the same automation
+   (`automation_session_origins`), and the named root was created strictly earlier. A campaign no
+   automation started, another automation's campaign, a child, and a later occurrence never qualify,
+   so an earlier occurrence can never take work back from a later one this way.
+3. `prior_occurrence_not_authorized`: both hold a current Full Control boundary with issue authority,
+   written by the same person for the same objective and repository, and the destination's boundary
+   delegates `campaign_issue_scope`. A changed objective, a revoked boundary or a Custom campaign
+   leaves the decision to the owner. A person's own proposal never carries this lineage.
+4. `prior_occurrence_not_holding`: the earlier root's current scope holds the issue.
+5. `prior_occurrence_active`: the earlier root is not queued, starting or running; no open attempt on
+   its items for the issue belongs to a session that could resume (one that isn't gone, and isn't
+   archived after a stop its runner proved); no live child the ledger can't prove unrelated (the closure rule); and no outstanding
+   request that removing the issue would affect (#3915).
+6. `other_campaign_scope`: no third active campaign holds it.
+7. `not_an_issue`, `issue_not_open`, `human_required_label`: the runner reads it as an open issue
+   with no label an enabled Human Required issue-label rule names.
+8. `capacity_exhausted`: the scope plus publication reservations stay within Maximum Issues.
+
+The admission evidence binds the automation, both roots, the issue, the earlier root's scope and
+boundary revisions and its committed items for the issue. Resolving the change re-derives that
+evidence inside the transaction that applies it; any difference refuses as stale and applies
+nothing, which is how a race with the earlier root resuming, or with a second later occurrence
+claiming the same issue, resolves. In the same write the earlier root's scope (root and every
+participant) loses the issue in a new revision whose `disposition` names the destination root and
+occurrence, its boundary moves to that revision so its authority over its other work stays current,
+its committed items for the issue become `scope_removed` with a reason naming the destination (which
+abandons an attempt an archived worker left open), and a `campaign_issue_transfers` row records the
+transfer. Both campaigns' runners then store their new scope.
+
+The admission also records the issue labels its floors read (`issueAdmission.checkedLabels`, bound
+by the evidence digest). When the Orchestrator applies the change with
+`resolve_descendant_workflow_decision`, the control plane first reads the issue again through the
+destination's runner, with nothing awaited between that read and the transaction. The read gets 20
+seconds. The commit deadline is 25 seconds from the start of the read, on a monotonic clock. It is
+checked again just before COMMIT inside the approval transaction, and inside any transaction that would
+revoke the decision after a refusal. If the deadline has passed or the caller has disconnected, the
+attempt decides nothing: that transaction rolls back, the decision stays pending, and the call can be
+repeated. The check is the control plane's own; it can't promise anything about when the caller hears
+the result. The tool
+itself waits up to 75 seconds, so in the usual case it receives the committed result.
+
+That wait doesn't make a transport failure informative. The response can still be delayed past the
+tool's deadline or lost after the commit, for example when the connection drops. Treat any transport
+error, a timeout included, as an unknown outcome: read the decision with `get_workflow_decision`
+before calling again. If it is `consumed`, the carry-over applied and the campaign's scope already
+holds the issue. If it is still `pending`, nothing changed. The issue must still be open, and its current labels and the
+checked ones go against the Human Required issue-label rules in force then. So a label added or a rule
+enabled after admission refuses the transfer and leaves the issue to its owner. An Orchestrator
+resolution that didn't come through that read is refused with 409 and decides nothing.
+
+Afterwards, no Orchestrator proposal of the earlier campaign adds the issue back, with any lineage or
+none: it is refused as `issue_transferred_out`. Its owner can still add it from Campaign Status.
+With the issue out of its scope, the earlier campaign can't dispatch a worker on it (#4062) or merge a
+pull request that closes it under its own authority. A work item it records for the issue afterwards
+claims nothing while its Full Control scope check refuses dispatching it: it doesn't count as the
+issue being held by another campaign, so a still later occurrence can carry the issue on from the one
+holding it. Once that campaign could dispatch it (switched to Custom, or given the issue back), its
+committed item counts again. The transfer row belongs to the earlier
+campaign and outlives the later one being deleted.
+
+The transfer writes a revision of the earlier campaign's scope that no scope decision of its own
+wrote. An issue closure it approved earlier for another launch-repository issue stays executable
+across that revision (#3915), because the transfer row proves it removed only the carried issue.
+
+Separately from scope, opening a work-item attempt is refused while another campaign has a live
+worker on a committed item for the same issue. A worker is live while its open attempt's session is
+neither archived nor ended, or while its stop is unproven: a requested Stop still waiting on its
+intent, or a `stopped` row without a runner confirmation, which is what a runner disconnect writes. The
+runner can restore either kind from its inventory on reconnect, so the issue stays held until the
+runner reports the worker ended or absent. A stopped worker keeps its open attempt, so restarting or
+unarchiving it is refused the same way. The
+refusal names neither the other campaign nor its worker. Two campaigns can both hold an issue, as a
+person may approve that, but never both work on it at once.
+
 ### Scope Approvals Under Waiting for You (#4334)
 
 Campaign Status's **Waiting for You** lists every pending, person-owned `campaign_issue_scope`
@@ -777,11 +865,12 @@ still covers a stale boundary, another repository, an issue outside the scope, a
 operation the boundary does not delegate (whose `deliveryFailure` reads `outside_boundary`, with no
 gaps), and an admission bound to another boundary revision.
 
-**Closure relatedness uses closing references and campaign history (#4403).** On runner protocol
-360+, the server supplies append-only campaign PR identities. Every open campaign PR remains a
-gap, even without an issue mention. An outside PR is related only when its forge closing references
+**Closure relatedness uses closing references and campaign history (#4403, #5100).** On runner
+protocol 360+ (426+ for GitLab, `gitlabClosureCampaignPullRequests`), the server supplies
+append-only campaign PR/MR identities. Every open campaign PR/MR remains a
+gap, even without an issue mention. An outside PR/MR is related only when its forge closing references
 include the issue. An unreadable closing-reference connection counts that PR as related; incomplete
-or unreadable campaign history counts every open PR as related. A bare outside mention or retained
+or unreadable campaign history counts every open PR/MR as related. A bare outside mention or retained
 timeline event is not a gap when both facts are known. Older peers retain the conservative mention
 and timeline rule.
 

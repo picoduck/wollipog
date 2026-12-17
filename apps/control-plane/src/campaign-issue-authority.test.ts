@@ -13,7 +13,7 @@ import { Hub, RunnerRequestNotSentError } from "./hub.js";
 import { SessionsService, canonicalPrMergeEnqueueCommand } from "./sessions.js";
 import { resolveOrchestratorCampaignPolicy } from "./orchestrator-settings.js";
 import { campaignBoundaryCurrent, evaluateCampaignAuthority } from "./campaign-authority.js";
-import { closureCampaignPullRequests, closureEvidence, closureDeliveryGaps, issueEvidenceDigest, followUpOriginEvidence, publicationEvidence } from "./campaign-issue-authority.js";
+import { closureCampaignPullRequests, closureCandidateRefs, closureEvidence, closureDeliveryGaps, issueEvidenceDigest, issueWork, followUpOriginEvidence, publicationEvidence } from "./campaign-issue-authority.js";
 import { CampaignRecoveryService, recoveryCoordinate } from "./campaign-recovery.js";
 import { CampaignForgeObserver } from "./campaign-forge-observations.js";
 import type { AgentPrincipal, HumanPrincipal } from "./identity.js";
@@ -124,6 +124,285 @@ test("#4991 a thrown ledger read returns unknown campaign PRs despite retained h
     h.db.campaignWorkLedger.page = () => { throw new Error("Ledger page unavailable"); };
     assert.equal(closureCampaignPullRequests(h.db, root, "team/repo"), undefined, "a thrown read cannot return partial history or an empty array");
   } finally { h.db.close(); }
+});
+
+test("#5095 seed-granted Custom campaign includes campaignPullRequests on launch-repository closure and fails closed on conflicting sources", async () => {
+  const h = harness(false, 5, [5095]);
+  try {
+    const policy = h.db.getSession("root")!.orchestratorPolicy!;
+    delete policy.issueScope;
+    policy.issueNumbers = [5095];
+    policy.issueNumbersSource = "human_launch_request";
+    policy.issueNumbersRepository = "Team/Repo";
+    h.db.raw().prepare("UPDATE sessions SET orchestrator_policy=? WHERE id=?").run(JSON.stringify(policy), "root");
+    assert.ok(h.svc.recordCampaignPlan("root", {
+      items: [{ key: "issue:5095", issue: { repository: "team/repo", number: 5095 } }], planComplete: true,
+    }).ok);
+    const page = h.db.campaignWorkLedger.page("root", { state: "all", limit: 100 }, Date.now());
+    assert.ok(page.ok);
+    const workItem = page.data.items.find((item) => item.issue?.number === 5095)!;
+    assert.ok(workItem);
+    assert.ok(h.svc.updateCampaignWorkItem("root", { workItemId: workItem.id,
+      stage: { stage: "in_review", pullRequests: [{ repository: "team/repo", number: 77 }] } }).ok);
+
+    const seedRoot = h.db.getSession("root")!;
+    assert.deepEqual(issueWork(h.db, seedRoot, 5095).map((item) => item.id), [workItem.id],
+      "issueWork default resolves the seed-granted launch repository");
+    assert.deepEqual(closureCandidateRefs(h.db, seedRoot, 5095), [{ repository: "team/repo", number: 77 }],
+      "closureCandidateRefs default resolves the seed-granted launch repository");
+
+    assert.ok(h.svc.updateCampaignWorkItem("root", { workItemId: workItem.id, stage: null }).ok);
+
+    const implicit = await h.svc.requestGithubIssueClosure("root", {
+      requestId: "seed-5095-implicit", issue: 5095, reason: "completed",
+      explanation: "Delivered", evidence: ["PR #77"],
+    });
+    assert.ok(implicit.ok && implicit.data?.decision, implicit.error);
+    assert.deepEqual(closureSnapshot(implicit.data.decision).campaignPullRequests, [77]);
+
+    const explicit = await h.svc.requestGithubIssueClosure("root", {
+      requestId: "seed-5095-explicit", issue: 5095, repository: "Team/Repo", reason: "completed",
+      explanation: "Delivered", evidence: ["PR #77"],
+    });
+    assert.ok(explicit.ok && explicit.data?.decision, explicit.error);
+    assert.deepEqual(closureSnapshot(explicit.data.decision).campaignPullRequests, [77]);
+
+    const inspectMessages = h.state.closureMessages.filter((raw) => (raw as { operation: string }).operation === "inspect") as Array<{
+      campaignPullRequests?: number[] | null }>;
+    assert.equal(inspectMessages.length, 2);
+    assert.deepEqual(inspectMessages.map((msg) => msg.campaignPullRequests), [[77], [77]]);
+
+    assert.ok(h.approve(explicit.data.decision).ok);
+    const executed = await h.svc.executeGithubIssueClosure("root", explicit.data.decision.occurrenceId, explicit.data.decision.resourceDigest);
+    assert.ok(executed.ok, executed.error);
+    const executeMessage = h.state.closureMessages.find((raw) => (raw as { operation: string }).operation === "execute") as {
+      prepare?: boolean; campaignPullRequests?: number[] | null; snapshot: { campaignPullRequests?: number[] | null } };
+    assert.equal(executeMessage.prepare, true);
+    assert.deepEqual(executeMessage.campaignPullRequests, [77]);
+    assert.deepEqual(executeMessage.snapshot.campaignPullRequests, [77]);
+
+    // Conflicting recorded launch sources fail closed without dispatching runner RPCs.
+    const conflicted = structuredClone(policy);
+    conflicted.repositories = [{ repository: "other/repo", locationIds: ["loc_other"] }];
+    h.db.raw().prepare("UPDATE sessions SET orchestrator_policy=? WHERE id=?").run(JSON.stringify(conflicted), "root");
+    const conflictedRoot = h.db.getSession("root")!;
+    assert.deepEqual(issueWork(h.db, conflictedRoot, 5095), []);
+    assert.deepEqual(closureCandidateRefs(h.db, conflictedRoot, 5095), []);
+
+    const beforeConflict = h.state.closureMessages.length;
+    for (const [requestId, repository] of [
+      ["conflict-omitted", undefined],
+      ["conflict-seeded", "team/repo"],
+      ["conflict-listed", "other/repo"],
+    ] as const) {
+      const refused = await h.svc.requestGithubIssueClosure("root", {
+        requestId, issue: 5095, ...(repository ? { repository } : {}), reason: "completed",
+        explanation: "Delivered", evidence: ["PR #77"],
+      });
+      assert.equal(refused.ok, false);
+      assert.equal(refused.status, 409);
+      assert.equal(refused.errorDetails?.code, "launch_repository_unknown");
+    }
+    assert.equal(h.state.closureMessages.length, beforeConflict, "conflicting sources dispatch no runner RPCs");
+  } finally { h.db.close(); }
+});
+
+test("#5100 GitLab issue closure gates campaignPullRequests on gitlabClosureCampaignPullRequests", async () => {
+  const h = harness(false, 5, [5100]);
+  try {
+    const repository = "gitlab.example.com/platform/backend/service";
+    const canonicalRepository = "gitlab.example.com/Platform/Backend/Service";
+    const web = `https://${canonicalRepository}`;
+    const policy = h.db.getSession("root")!.orchestratorPolicy!;
+    policy.issueScope = { repository, issueNumbers: [5100], revision: 1, authorizedByUserId: h.principal.userId, authorizedAt: 1 };
+    policy.issueNumbers = [5100];
+    h.db.raw().prepare("UPDATE sessions SET orchestrator_policy=? WHERE id=?").run(JSON.stringify(policy), "root");
+    assert.ok(h.svc.recordCampaignPlan("root", {
+      items: [{ key: "issue:5100", issue: { repository, number: 5100 } }], planComplete: true,
+    }).ok);
+    const page = h.db.campaignWorkLedger.page("root", { state: "all", limit: 100 }, Date.now());
+    assert.ok(page.ok);
+    const workItem = page.data.items.find((item) => item.issue?.number === 5100)!;
+    assert.ok(workItem);
+    assert.ok(h.svc.updateCampaignWorkItem("root", { workItemId: workItem.id,
+      stage: { stage: "in_review", pullRequests: [{ repository, number: 77 }] } }).ok);
+    assert.ok(h.svc.updateCampaignWorkItem("root", { workItemId: workItem.id, stage: null }).ok);
+
+    h.hub.requestFromRunner = async (_runner, requestId, message) => {
+      if (message.type === "campaign_issue_scope") {
+        return { type: "campaign_issue_scope_result", requestId, sessionId: message.sessionId, ok: true, repository,
+          ...(message.operation === "synchronize" ? { revision: message.scope.revision } : { candidates: [] }) };
+      }
+      if (message.type === "github_issue_closure") {
+        h.state.closureMessages.push(message);
+        if (message.operation === "execute" && message.prepare) {
+          return { type: "github_issue_closure_result", requestId, sessionId: message.sessionId, ok: true, prepared: true };
+        }
+        if (message.operation !== "inspect") {
+          h.state.executes++;
+          return { type: "github_issue_closure_result", requestId, sessionId: message.sessionId, ok: true,
+            result: { outcome: "closed", completedAt: Date.now() } };
+        }
+        return { type: "github_issue_closure_result", requestId, sessionId: message.sessionId, ok: true, inspection: {
+          repository: canonicalRepository, issue: message.issue, title: "GitLab issue", url: `${web}/-/issues/${message.issue}`,
+          state: "OPEN", forgeDigest: "a".repeat(64), openPullRequests: [],
+          ...(message.campaignPullRequests === undefined ? {} : { campaignPullRequests: message.campaignPullRequests }),
+        } };
+      }
+      throw new Error("Unexpected runner command");
+    };
+
+    // Runner below gitlabClosureCampaignPullRequests (even if >= closureCampaignPullRequests):
+    // control plane must not send campaignPullRequests to a runner that would silently ignore it.
+    const older = RUNNER_CAPABILITY_MIN_PROTOCOL.gitlabClosureCampaignPullRequests - 1;
+    assert.ok(older >= RUNNER_CAPABILITY_MIN_PROTOCOL.closureCampaignPullRequests);
+    h.db.registerRunner(h.metadata, Date.now(), older);
+    const legacy = await h.svc.requestGithubIssueClosure("root", {
+      requestId: "gitlab-5100-older", issue: 5100, reason: "not_planned",
+      explanation: "Superseded", evidence: ["No open MR"],
+    });
+    assert.ok(legacy.ok && legacy.data?.decision, legacy.error);
+    assert.equal(closureSnapshot(legacy.data.decision).campaignPullRequests, undefined);
+    const legacyInspect = h.state.closureMessages.at(-1) as Record<string, unknown>;
+    assert.equal(legacyInspect.operation, "inspect");
+    assert.equal("campaignPullRequests" in legacyInspect, false);
+
+    // Runner at gitlabClosureCampaignPullRequests: control plane sends campaignPullRequests and
+    // records it on the snapshot; execution refuses if the runner later downgrades below that floor.
+    h.db.registerRunner(h.metadata, Date.now(), RUNNER_CAPABILITY_MIN_PROTOCOL.gitlabClosureCampaignPullRequests);
+    const current = await h.svc.requestGithubIssueClosure("root", {
+      requestId: "gitlab-5100-current", issue: 5100, reason: "not_planned",
+      explanation: "Superseded", evidence: ["No open MR"],
+    });
+    assert.ok(current.ok && current.data?.decision, current.error);
+    assert.deepEqual(closureSnapshot(current.data.decision).campaignPullRequests, [77]);
+    const currentInspect = h.state.closureMessages.at(-1) as { operation: string; campaignPullRequests?: number[] | null };
+    assert.equal(currentInspect.operation, "inspect");
+    assert.deepEqual(currentInspect.campaignPullRequests, [77]);
+
+    assert.ok(h.approve(current.data.decision).ok);
+    h.db.registerRunner(h.metadata, Date.now(), older);
+    const downgraded = await h.svc.executeGithubIssueClosure("root", current.data.decision.occurrenceId, current.data.decision.resourceDigest);
+    assert.equal(downgraded.ok, false);
+    assert.equal(downgraded.status, 409);
+    assert.match(downgraded.error!, /requires a runner supporting fresh campaign PR context/u);
+    assert.equal(h.state.executes, 0);
+
+    h.db.registerRunner(h.metadata, Date.now(), RUNNER_CAPABILITY_MIN_PROTOCOL.gitlabClosureCampaignPullRequests);
+    const executed = await h.svc.executeGithubIssueClosure("root", current.data.decision.occurrenceId, current.data.decision.resourceDigest);
+    assert.ok(executed.ok, executed.error);
+    assert.equal(h.state.executes, 1);
+    const executeMessage = h.state.closureMessages.find((raw) => (raw as { operation: string }).operation === "execute") as {
+      prepare?: boolean; campaignPullRequests?: number[] | null; snapshot: { campaignPullRequests?: number[] | null } };
+    assert.equal(executeMessage.prepare, true);
+    assert.deepEqual(executeMessage.campaignPullRequests, [77]);
+    assert.deepEqual(executeMessage.snapshot.campaignPullRequests, [77]);
+  } finally { h.db.close(); }
+});
+
+test("#5100 GitLab follow-up delivery and epic inspections recheck gitlabClosureCampaignPullRequests after runner downgrade", async () => {
+  for (const mode of ["downgraded", "current_delivery_failed"] as const) {
+    const h = harness(false, 5, [5100]);
+    try {
+      const repository = "gitlab.example.com/platform/backend/service";
+      const canonicalRepository = "gitlab.example.com/Platform/Backend/Service";
+      const web = `https://${canonicalRepository}`;
+      const head = "b".repeat(40);
+      const policy = h.db.getSession("root")!.orchestratorPolicy!;
+      policy.issueScope = { repository, issueNumbers: [5100], revision: 1, authorizedByUserId: h.principal.userId, authorizedAt: 1 };
+      policy.issueNumbers = [5100];
+      h.db.raw().prepare("UPDATE sessions SET orchestrator_policy=? WHERE id=?").run(JSON.stringify(policy), "root");
+      assert.ok(h.svc.setCampaignControl("root", {
+        mode: "full_control",
+        objective: "Deliver GitLab issue 5100",
+        operations: ["campaign_issue_scope", "issue_closure"],
+        delegatablePolicyIds: [],
+        issueAuthority: { epics: [5100], relatedFollowUps: false, maxIssues: 5, closureReasons: ["completed"] },
+      }, 1, h.principal).ok);
+
+      assert.ok(h.svc.recordCampaignPlan("root", {
+        items: [{ key: "issue:5100", issue: { repository, number: 5100 } }], planComplete: true,
+      }).ok);
+      const page = h.db.campaignWorkLedger.page("root", { state: "all", limit: 100 }, Date.now());
+      assert.ok(page.ok);
+      const workItem = page.data.items.find((item) => item.issue?.number === 5100)!;
+      assert.ok(workItem);
+      assert.ok(h.svc.assignCampaignWorkItem("root", { workItemId: workItem.id, childSessionId: "child" }).ok);
+      assert.ok(h.svc.updateCampaignWorkItem("root", {
+        workItemId: workItem.id,
+        stage: { stage: "merged", pullRequests: [{ repository, number: 77 }] },
+      }).ok);
+      h.db.campaignForgeObservations.record("root", "r", [{
+        ref: { repository, number: 77 },
+        observation: {
+          state: "merged", draft: false, headSha: head, baseRef: "main",
+          reviewDecision: "approved", checks: { state: "passing", passing: 1, failing: 0, pending: 0 },
+          requiredChecks: { state: "passing", passing: 1, failing: 0, pending: 0 }, mergeQueue: null,
+          mergeCommitSha: "c".repeat(40),
+        },
+      }], Date.now());
+      h.svc.onSessionStatus("child", "idle");
+      const report = h.db.appendEvent("child", { kind: "agent_message", text: "Delivered MR !77.", final: true }, Date.now()).seq;
+      assert.ok(h.svc.verifyCampaignChild("root", {
+        childSessionId: "child", reportEventSeq: report, followUpsAccounted: true,
+        workItem: { id: workItem.id, outcome: "delivered" },
+      }).ok);
+
+      const older = RUNNER_CAPABILITY_MIN_PROTOCOL.gitlabClosureCampaignPullRequests - 1;
+      const inspectMessages: Array<{ deliveryPullRequests?: unknown; epicMembers?: boolean; campaignPullRequests?: number[] | null }> = [];
+      h.db.registerRunner(h.metadata, Date.now(), RUNNER_CAPABILITY_MIN_PROTOCOL.gitlabClosureCampaignPullRequests);
+      h.hub.requestFromRunner = async (_runner, requestId, message) => {
+        if (message.type === "campaign_issue_scope") {
+          return { type: "campaign_issue_scope_result", requestId, sessionId: message.sessionId, ok: true, repository,
+            ...(message.operation === "synchronize" ? { revision: message.scope.revision } : { candidates: [] }) };
+        }
+        if (message.type === "github_issue_closure" && message.operation === "inspect") {
+          inspectMessages.push({
+            deliveryPullRequests: message.deliveryPullRequests,
+            epicMembers: message.epicMembers,
+            campaignPullRequests: message.campaignPullRequests,
+          });
+          if (!message.deliveryPullRequests && !message.epicMembers) {
+            if (mode === "downgraded") h.db.registerRunner(h.metadata, Date.now(), older);
+            return { type: "github_issue_closure_result", requestId, sessionId: message.sessionId, ok: true, inspection: {
+              repository: canonicalRepository, issue: message.issue, title: "GitLab issue", url: `${web}/-/issues/${message.issue}`,
+              state: "OPEN", forgeDigest: "a".repeat(64), openPullRequests: [],
+              ...(message.campaignPullRequests === undefined ? {} : { campaignPullRequests: message.campaignPullRequests }),
+            } };
+          }
+          if (message.deliveryPullRequests) {
+            return { type: "github_issue_closure_result", requestId, sessionId: message.sessionId, ok: false,
+              deliveryVerificationFailure: { check: "head", pullRequest: 77 } };
+          }
+          return { type: "github_issue_closure_result", requestId, sessionId: message.sessionId, ok: true, inspection: {
+            repository: canonicalRepository, issue: message.issue, title: "GitLab issue", url: `${web}/-/issues/${message.issue}`,
+            state: "OPEN", forgeDigest: "a".repeat(64), openPullRequests: [],
+            ...(message.campaignPullRequests === undefined ? {} : { campaignPullRequests: message.campaignPullRequests }),
+          } };
+        }
+        throw new Error(`Unexpected runner command: ${message.type}`);
+      };
+
+      const requested = await h.svc.requestGithubIssueClosure("root", {
+        requestId: `gitlab-5100-followup-${mode}`, issue: 5100, reason: "completed",
+        explanation: "Delivered MR !77", evidence: ["Verified report"],
+      });
+      assert.ok(requested.ok && requested.data?.decision, requested.error);
+      assert.equal(requested.data.decision.authority, "human", mode);
+      const snapshot = closureSnapshot(requested.data.decision);
+      if (mode === "downgraded") {
+        assert.equal(inspectMessages.length, 1, "neither delivery nor epic follow-up may dispatch campaignPullRequests to a downgraded v425 runner");
+        assert.deepEqual(inspectMessages[0]!.campaignPullRequests, [77]);
+        assert.equal(snapshot.deliveryVerificationFailure?.check, "runner_unavailable");
+      } else {
+        assert.equal(inspectMessages.length, 3, "a current v426 runner runs initial, delivery, and epic follow-up inspections");
+        assert.ok(inspectMessages[1]!.deliveryPullRequests);
+        assert.deepEqual(inspectMessages[1]!.campaignPullRequests, [77]);
+        assert.equal(inspectMessages[2]!.epicMembers, true);
+        assert.deepEqual(inspectMessages[2]!.campaignPullRequests, [77]);
+      }
+    } finally { h.db.close(); }
+  }
 });
 
 test("#4403 an upgraded campaign cannot exclude an outside PR when historical membership is unknown", async () => {
@@ -381,6 +660,25 @@ test("#4403 a bound child can leave for unrelated work, but new issue work, deci
       assert.equal(issueClosureActiveChildrenMatch(h.db, "root", legacy), false, "old approvals keep their old assignment check");
     } finally { h.db.close(); }
   }
+});
+
+test("#5101 a thrown reassignment ledger read refuses an unchanged approved child binding", async () => {
+  const h = harness(false);
+  try {
+    h.db.appendEvent("child", { kind: "user_message", text: "Implement issue 100" }, Date.now());
+    assert.ok(h.svc.assignCampaignWorkItem("root", { workItemId: h.item.id, childSessionId: "child" }).ok);
+    const requested = await h.svc.requestGithubIssueClosure("root", { requestId: "reassignment-read-error", issue: 100, reason: "completed",
+      explanation: "Owner reviews exact work state", evidence: ["Report"] });
+    assert.ok(requested.ok, requested.error);
+    const decision = requested.data!.decision!;
+    const snapshot = closureSnapshot(decision);
+    assert.ok(snapshot.activeChildren.find((child) => child.sessionId === "child")?.issueWorkDigest);
+    assert.ok(h.approve(decision).ok);
+    assert.equal(issueClosureActiveChildrenMatch(h.db, "root", snapshot), true, "the unchanged approved binding matches");
+
+    h.db.campaignWorkLedger.closureReassignedSessions = () => { throw new Error("Reassignment ledger unavailable"); };
+    assert.equal(issueClosureActiveChildrenMatch(h.db, "root", snapshot), false, "a thrown ledger read refuses without propagating");
+  } finally { h.db.close(); }
 });
 
 test("#4164 real runner inspection admits a merge-queue squash delivery and rejects invalid merges", async () => {

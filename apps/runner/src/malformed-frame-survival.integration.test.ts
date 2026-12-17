@@ -4,7 +4,6 @@ import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { createRequire } from "node:module";
-import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
@@ -19,18 +18,6 @@ const REPO_ROOT = resolve(fileURLToPath(new URL("../../..", import.meta.url)));
 // The `ws` server the runner's own client talks to — resolve the exact copy the runner depends on.
 const testRequire = createRequire(import.meta.url);
 const { WebSocketServer } = testRequire("ws") as typeof import("ws");
-
-async function reservePort(): Promise<number> {
-  const server = createNetServer();
-  await new Promise<void>((resolvePromise, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", resolvePromise);
-  });
-  const address = server.address();
-  assert.ok(address && typeof address === "object");
-  await new Promise<void>((resolvePromise, reject) => server.close((error) => error ? reject(error) : resolvePromise()));
-  return address.port;
-}
 
 // Race a promise against a deadline WITHOUT leaking the timer: an uncancelled timers/promises delay
 // keeps the event loop alive and delays the whole test file by its full duration.
@@ -66,7 +53,6 @@ interface FakeControlPlane {
 // A minimal control plane: answer the runner's attestation probe, then upgrade its /runner socket so
 // we can push it a frame of our choosing.
 async function startFakeControlPlane(): Promise<FakeControlPlane> {
-  const port = await reservePort();
   const wss = new WebSocketServer({ noServer: true });
   let resolveFirst: (socket: import("ws").WebSocket) => void;
   const firstRunnerSocket = new Promise<import("ws").WebSocket>((resolvePromise) => {
@@ -91,7 +77,13 @@ async function startFakeControlPlane(): Promise<FakeControlPlane> {
     }
     wss.handleUpgrade(req, socket, head, (ws) => resolveFirst(ws));
   });
-  await new Promise<void>((resolvePromise) => server.listen(port, "127.0.0.1", resolvePromise));
+  await new Promise<void>((resolvePromise, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolvePromise);
+  });
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const { port } = address;
   return {
     port,
     server,

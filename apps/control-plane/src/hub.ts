@@ -14,8 +14,10 @@ import { projectCampaignStatusForUi } from "./campaign-status-compatibility.js";
 import { MAX_SKILL_REPORT_REQUESTS, SKILL_REPORT_REQUEST_LIFETIME_MS, runnerSupportsProtocol, PROJECT_MEMORY_MIN_PROTOCOL, SESSION_SUMMARY_UI_PROTOCOL, isTerminal, isTerminalDurableDeliveryState,
   MAX_UI_SUBSCRIPTION_UPDATES_PER_WINDOW, SESSION_UPSERT_BACKGROUND_REUSE_UI_PROTOCOL, UI_SUBSCRIPTION_RATE_WINDOW_MS } from "@wollipog/protocol";
 import type {
+  ArtifactUploadPreference,
   ControlPlaneToRunner,
   ControlPlaneToUi,
+  ProjectMemorySharing,
   AdoptSessionResultMessage,
   GitActionResultMessage,
   GenerateSessionTitleResultMessage,
@@ -662,23 +664,72 @@ export class Hub {
     return msg;
   }
 
-  private syncSessionArtifactUploads(session: Pick<SessionView, "id" | "runnerId">, userId?: string): void {
+  private syncSessionArtifactUploads(
+    session: Pick<SessionView, "id" | "runnerId">,
+    userId?: string,
+    cache?: Map<string | undefined, ArtifactUploadPreference>,
+  ): void {
     const owner = this.db.artifactUploadPreferenceUser(session.id);
     if (userId && owner !== userId) return;
     if (!runnerSupportsProtocol(this.runnerProtocolVersion(session.runnerId), "artifactSessionGuidance")) return;
-    this.sendToRunner(session.runnerId, { type: "set_session_artifact_uploads", sessionId: session.id,
-      preference: this.db.artifactUploadPreference(owner) });
+    let preference = cache?.get(owner);
+    if (preference === undefined) {
+      preference = this.db.artifactUploadPreference(owner);
+      cache?.set(owner, preference);
+    }
+    this.sendToRunner(session.runnerId, { type: "set_session_artifact_uploads", sessionId: session.id, preference });
   }
 
   syncArtifactUploads(userId?: string, runnerId?: string): void {
+    const cache = new Map<string | undefined, ArtifactUploadPreference>();
     for (const session of this.db.listSessions({ includeArchived: true })) {
       if (runnerId && session.runnerId !== runnerId) continue;
-      this.syncSessionArtifactUploads(session, userId);
+      this.syncSessionArtifactUploads(session, userId, cache);
     }
   }
 
+  /** Agent Questions (#5197) rides the same commands as Artifact Uploads, as each session's effective
+   * preference, and only to a runner that adds its block. The runner reads it at launch or resume. */
+  private withAgentQuestions(runnerId: string, msg: ControlPlaneToRunner): ControlPlaneToRunner {
+    const command = msg.type === "durable_session_command" ? msg.command : msg;
+    const sessionId = command.type === "start_session" ? command.spec.sessionId
+      : "sessionId" in command ? command.sessionId : undefined;
+    if (!sessionId || !["start_session", "prompt_session", "answer_recovered_question"].includes(command.type)) return msg;
+    if (!runnerSupportsProtocol(this.runnerProtocolVersion(runnerId), "agentQuestionGuidance")) return msg;
+    const session = this.db.getSession(sessionId);
+    if (!session || session.runnerId !== runnerId) return msg;
+    const agentQuestions = this.db.sessionAgentQuestionPreference(sessionId);
+    if (msg.type === "durable_session_command") return { ...msg, agentQuestions };
+    if (msg.type === "start_session") return { ...msg, spec: { ...msg.spec, agentQuestions } };
+    if (msg.type === "prompt_session") return { ...msg, agentQuestions };
+    return msg;
+  }
+
+  private syncSessionAgentQuestions(session: Pick<SessionView, "id" | "runnerId">, userId?: string): void {
+    if (userId && this.db.artifactUploadPreferenceUser(session.id) !== userId) return;
+    if (!runnerSupportsProtocol(this.runnerProtocolVersion(session.runnerId), "agentQuestionGuidance")) return;
+    this.sendToRunner(session.runnerId, { type: "set_session_agent_questions", sessionId: session.id,
+      preference: this.db.sessionAgentQuestionPreference(session.id) });
+  }
+
+  /** After a user saves Agent Questions: their sessions keep their running block and take the new
+   * preference at their next launch or resume. */
+  syncAgentQuestions(userId: string): void {
+    for (const session of this.db.listSessions({ includeArchived: true })) this.syncSessionAgentQuestions(session, userId);
+  }
+
   sendToRunner(runnerId: string, msg: ControlPlaneToRunner): boolean {
-    msg = this.withArtifactUploads(runnerId, this.withProjectMemory(runnerId, msg));
+    if (msg.type === "fork_session" && typeof this.db.getSession === "function") {
+      // Ensure a fork issued while registration hydration or preference replay is still yielding
+      // copies the source session's current preferences rather than pre-offline values (#5219).
+      const source = this.db.getSession(msg.sourceSessionId);
+      if (source && source.runnerId === runnerId) {
+        this.syncSessionArtifactUploads(source);
+        this.syncSessionAgentQuestions(source);
+        this.syncSessionProjectMemory(source);
+      }
+    }
+    msg = this.withAgentQuestions(runnerId, this.withArtifactUploads(runnerId, this.withProjectMemory(runnerId, msg)));
     const socket = this.runnerSockets.get(runnerId);
     if (!socket) return false;
     try {
@@ -909,6 +960,7 @@ export class Hub {
         try {
           const sessions = info.principal ? this.db.cachedSessionSummariesForPrincipal?.(info.principal) : undefined;
           const summaries = sessions ?? await this.db.listSessionSummariesAsync(info.principal);
+          if (summaries.length > 128) await new Promise<void>((resolve) => setImmediate(resolve));
           const snapshot = this.buildUiSnapshot(info, true, summaries);
           const frames = await serializeUiSnapshotAsync(snapshot);
           const hiddenIds = info.hiddenIndefiniteReminderSessionIds!;
@@ -1491,23 +1543,112 @@ export class Hub {
     this.broadcast({ type: "project_upsert", project });
   }
 
-  private syncSessionProjectMemory(session: Pick<SessionView, "id" | "runnerId" | "projectId">): void {
+  private syncSessionProjectMemory(
+    session: Pick<SessionView, "id" | "runnerId" | "projectId">,
+    cache?: Map<string, ProjectMemorySharing>,
+  ): void {
     if ((this.runnerProtocolVersion(session.runnerId) ?? 0) < PROJECT_MEMORY_MIN_PROTOCOL) return;
+    let sharing: ProjectMemorySharing = "separate";
+    if (session.projectId) {
+      const cached = cache?.get(session.projectId);
+      if (cached !== undefined) sharing = cached;
+      else {
+        sharing = this.db.projectMemorySharing(session.projectId);
+        cache?.set(session.projectId, sharing);
+      }
+    }
     this.sendToRunner(session.runnerId, { type: "set_session_project_memory", sessionId: session.id,
-      projectMemory: { projectId: session.projectId ?? null,
-        sharing: session.projectId ? this.db.projectMemorySharing(session.projectId) : "separate" } });
+      projectMemory: { projectId: session.projectId ?? null, sharing } });
+  }
+
+  private syncSessionPreferencesForPass(
+    session: Pick<SessionView, "id" | "runnerId" | "projectId">,
+    projectId: string | undefined,
+    runnerId: string | undefined,
+    caches: {
+      artifactUploads: Map<string | undefined, ArtifactUploadPreference>;
+      projectMemory: Map<string, ProjectMemorySharing>;
+    },
+  ): void {
+    if (runnerId) {
+      this.syncSessionArtifactUploads(session, undefined, caches.artifactUploads);
+      this.syncSessionAgentQuestions(session);
+    }
+    if (projectId && session.projectId !== projectId) return;
+    this.syncSessionProjectMemory(session, caches.projectMemory);
   }
 
   syncProjectMemory(projectId?: string, runnerId?: string): void {
     // Reconnect runs this before credential handshakes can be answered: read only this runner's
     // routing fields, never a full view of every retained session (#2601). Artifact metadata
-    // shares the same pass instead of adding another inventory.
+    // shares the same pass instead of adding another inventory, and so does Agent Questions.
     const sessions = runnerId ? this.db.runnerSessionInventory(runnerId) : this.db.listSessions({ includeArchived: true });
+    const caches = {
+      artifactUploads: new Map<string | undefined, ArtifactUploadPreference>(),
+      projectMemory: new Map<string, ProjectMemorySharing>(),
+    };
     for (const session of sessions) {
-      if (runnerId) this.syncSessionArtifactUploads(session);
-      if (projectId && session.projectId !== projectId) continue;
-      this.syncSessionProjectMemory(session);
+      this.syncSessionPreferencesForPass(session, projectId, runnerId, caches);
     }
+  }
+
+  /** Cooperative runner-registration preference replay (#5219). Yields between bounded batches so
+   * thousands of retained sessions never starve pings, heartbeats, or control-plane HTTP traffic,
+   * and aborts immediately when the socket is superseded. */
+  async syncRunnerPreferencesCooperatively(
+    runnerId: string,
+    options: {
+      isCurrent: () => boolean;
+      yieldToLoop?: () => Promise<void>;
+      batchSize?: number;
+    },
+  ): Promise<boolean> {
+    if (!options.isCurrent()) return false;
+    const rawSessions = this.db.runnerSessionInventory(runnerId);
+    // Sync in three tiers: active non-terminal sessions/campaigns first (never pushed out of the
+    // first batch by completed history), then unarchived failed/completed sessions that may hold
+    // background continuations, then archived or stopped sessions last.
+    const activeSessions: typeof rawSessions = [];
+    const unarchivedTerminal: typeof rawSessions = [];
+    const archivedOrStopped: typeof rawSessions = [];
+    for (const session of rawSessions) {
+      if (!session.archived && (!session.status || !isTerminal(session.status))) activeSessions.push(session);
+      else if (!session.archived && session.status !== "stopped") unarchivedTerminal.push(session);
+      else archivedOrStopped.push(session);
+    }
+    const sessions = [...activeSessions, ...unarchivedTerminal, ...archivedOrStopped];
+    const batchSize = Math.max(1, options.batchSize ?? 64);
+    for (let index = 0; index < sessions.length; index += batchSize) {
+      if (!options.isCurrent()) return false;
+      const end = Math.min(index + batchSize, sessions.length);
+      // Fresh per-batch caches avoid serving stale settings across an event-loop yield while
+      // still collapsing repeated per-user/per-project lookups inside each batch.
+      const caches = {
+        artifactUploads: new Map<string | undefined, ArtifactUploadPreference>(),
+        projectMemory: new Map<string, ProjectMemorySharing>(),
+      };
+      for (let i = index; i < end; i++) {
+        let session = sessions[i]!;
+        if (index > 0) {
+          // Re-read live routing after yielding so a concurrent Project move, runner reassignment,
+          // or deletion is never overwritten by the initial inventory snapshot.
+          const live = typeof this.db.sessionRouting === "function"
+            ? this.db.sessionRouting(session.id)
+            : typeof this.db.getSession === "function"
+              ? this.db.getSession(session.id)
+              : session;
+          if (!live || live.runnerId !== runnerId) continue;
+          if (live.projectId !== session.projectId) {
+            session = { ...session, projectId: live.projectId };
+          }
+        }
+        this.syncSessionPreferencesForPass(session, undefined, runnerId, caches);
+      }
+      if (end < sessions.length) {
+        await (options.yieldToLoop?.() ?? new Promise<void>((resolve) => setImmediate(resolve)));
+      }
+    }
+    return options.isCurrent();
   }
 
   projectChangedById(projectId: string): void {

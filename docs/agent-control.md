@@ -1047,8 +1047,15 @@ then. When launched in the original worktree, a worktree the provider requests *
 created inside the session's requested-worktree boundary, which is already writable, and a switch
 schedules a relaunch rather than rebinding a live sandbox — so that new worktree's link is writable
 until the relaunch, exactly as the **Attach** notice already reports for the worktree root itself.
-This is the same-turn window the command-approval boundary has, tracked separately; closing it
-means retiring the provider at creation time, not changing the sandbox rule.
+Unlike the sandbox rule, the command-approval boundary does not share this window on a guarded
+launch: since [#1303](https://github.com/picoduck/wollipog/issues/1303) /
+[PR #1342](https://github.com/picoduck/wollipog/pull/1342), the runner installs the managed-worktree
+guard (`apps/runner/src/managed-worktree-guard.ts`) from spawn with a live protection list that
+refreshes when the session's attributed worktrees change, so on a guarded launch the
+command-approval boundary covers a worktree created mid-turn while the launch-bound sandbox rule
+does not until the next relaunch. Closing the sandbox window itself still means retiring the
+provider at creation time rather than changing the sandbox rule; the residual case where a running
+launch carries no guard is tracked in [#1345](https://github.com/picoduck/wollipog/issues/1345).
 
 For a native Linux provider already launched in a *selected requested worktree*, its requested-
 worktree boundary is the read-only parent of that selected child. A newly requested sibling is
@@ -1980,6 +1987,14 @@ A child can be unable to start its next turn while nothing is asking a question.
 motivated this (#1650) is worktree recovery: the runner re-proves the selected worktree before
 every turn, and a child that switched its worktree to another branch is parked `input_required`
 with no pending request. Before, its decision resume was dropped and nothing told its parent.
+
+With protocol v429, **Worktree Branch Changed** names both branches. **Switch Back** restores
+the recorded branch in the same clean checkout. To keep working on the current branch, give it
+its own worktree. The runner restores the original checkout, checks out the current branch at
+its existing local tip in a new managed worktree and selects it. This links the branch for pull
+request review. Neither action stashes changes or moves a branch tip. If Git refuses the switch,
+resolve the reason in the notice first. **Create New** and **Use Existing** are still available.
+An absent checkout keeps the **Worktree Missing** notice.
 
 - **The resume is kept.** On a runner at protocol v161 or later, the resolution prompt travels the
   durable prompt lane and its progress is recorded on the decision. The resume is owed from the

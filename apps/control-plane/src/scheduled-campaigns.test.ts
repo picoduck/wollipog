@@ -15,7 +15,7 @@ import { AutomationsService, validateAutomationSpec } from "./automations.js";
 import { ScheduledCampaignRuntime, scheduledCampaignPrompt } from "./scheduled-campaigns.js";
 import { signAutomationTrigger } from "./automation-trigger-ingress.js";
 
-function fixture() {
+function fixture(protocol = PROTOCOL_VERSION) {
   const db = ControlPlaneDb.open(":memory:");
   const human: HumanPrincipal = { ...db.localIdentityContext(), kind: "human", actorId: db.localIdentityContext().userId };
   const capabilities = { models: [{ id: "claude-opus-5-5", default: true, efforts: ["high", "medium"] }],
@@ -31,7 +31,7 @@ function fixture() {
         permissionModes: ["auto-review"] } }],
     runtime: { dataDir: "/fixture/data", worktreeRoot: "/fixture/worktrees", maxConcurrentSessions: 4,
       campaignLaunchInspection: { version: 3 }, executionIsolation: { mode: "provider", network: "inherit" } } };
-  db.registerRunner(meta, Date.now(), PROTOCOL_VERSION);
+  db.registerRunner(meta, Date.now(), protocol);
   const rate = { inputCostPerToken: 0.000001, outputCostPerToken: 0.000001, cacheReadCostPerToken: 0.000001, cacheCreationCostPerToken: 0.000001 };
   db.setUsageRateTable(new Map([["claude-opus-5-5", rate], ["codex-fixture-model", rate]]));
   const hub = new Hub(db);
@@ -354,6 +354,109 @@ test("an intervening trigger author cannot reuse an earlier Assistant campaign a
     assert.equal(f.db.listSessions().length, 0);
     assert.equal(f.sent.some(m => m.type === "durable_session_command"), false);
   } finally {f.db.close();}
+});
+
+for (const choice of ["Harness", "Model", "Effort"]) test(`Custom rejects a Child ${choice} available only on another machine without replacing Full Control`, t => {
+  const f = fixture();
+  t.after(() => f.db.close());
+  const spec = f.spec();
+  if (spec.action.kind !== "create_session") assert.fail();
+  const saved = f.service.create(spec, f.actor).data!;
+  f.db.registerRunner({ ...f.meta, runnerId: "other", hostname: "other" }, Date.now(), PROTOCOL_VERSION);
+  const agents = structuredClone(f.meta.agents);
+  if (choice === "Harness") agents.pop();
+  else if (choice === "Model") agents[1]!.capabilities!.models = [];
+  else agents[1]!.capabilities!.models[0]!.efforts = ["high"];
+  f.db.updateRunnerAgents("r", agents, Date.now());
+  spec.action.request.campaign!.controlMode = "custom";
+  const refused = f.service.update(saved.automationId, spec, f.actor);
+  assert.equal(refused.ok, false);
+  assert.match(refused.error!, new RegExp(`fixture.*Child ${choice}.*Automatic`));
+  assert.deepEqual(f.db.getAutomation(saved.automationId)!.action, saved.action);
+  const behavior = spec.action.request.orchestrator!.behavior!;
+  behavior.childEffort = null;
+  if (choice !== "Effort") behavior.childModel = null;
+  if (choice === "Harness") behavior.childHarness = null;
+  const retry = f.service.update(saved.automationId, spec, f.actor);
+  assert.ok(retry.ok, retry.error);
+});
+
+test("editing Full Control to all Custom decisions persists and launches the previewed authority", async t => {
+  const f = fixture(424);
+  t.after(() => f.db.close());
+  const spec = f.spec();
+  if (spec.action.kind !== "create_session") assert.fail();
+  const request = spec.action.request;
+  request.campaign!.fullControl = { operations: ["question"], issues: { maxIssues: 4 } };
+  const created = f.service.create(spec, f.actor);
+  assert.ok(created.ok, created.error);
+  const id = created.data!.automationId;
+  request.campaign!.controlMode = "custom";
+  delete request.campaign!.fullControl;
+  request.orchestrator!.delegation = { parentControl: "questions_and_approvals", decisions: {
+    implementation_question: "orchestrator", pr_merge: "orchestrator", merged_branch_deletion: "orchestrator",
+    follow_up_issue_publication: "orchestrator", ui_evidence_approval: "orchestrator", review_round_extension: "orchestrator",
+  } };
+  const edited = f.service.update(id, spec, f.actor);
+  assert.ok(edited.ok, edited.error);
+  const reopened = f.db.getAutomation(id)!;
+  assert.deepEqual(reopened.action, { ...created.data!.action, request });
+  const preview = f.service.campaignPreview(reopened, f.human);
+  assert.ok(preview && !("error" in preview));
+  assert.deepEqual(preview.delegation, request.orchestrator!.delegation);
+  f.service.tick(reopened.nextFireAt!);
+  await f.drain();
+  const execution = f.service.get(id).data!.executions[0]!;
+  assert.ok(execution.sessionId, execution.error);
+  const actual = f.db.getSession(execution.sessionId)!.orchestratorCampaign!.decisionOwners;
+  assert.deepEqual(actual, preview.decisionOwners);
+  assert.deepEqual(actual, { ...request.orchestrator!.delegation.decisions, ui_evidence_approval: "human" });
+  assert.ok(preview.decisionReasons.ui_evidence_approval);
+});
+
+for (const scenario of ["restricted", "inherited", "custom"] as const) test(`${scenario} decision preview matches the launched campaign without altering the schedule`, async t => {
+  const f = fixture();
+  t.after(() => f.db.close());
+  const spec = f.spec(scenario === "custom" ? "custom" : "full_control");
+  if (spec.action.kind !== "create_session") assert.fail();
+  const request = spec.action.request;
+  if (scenario === "inherited") delete request.orchestrator!.delegation;
+  else request.orchestrator!.delegation = { parentControl: "questions_and_approvals", decisions: {
+    implementation_question: "orchestrator", pr_merge: "orchestrator", merged_branch_deletion: "orchestrator",
+    follow_up_issue_publication: "orchestrator", ui_evidence_approval: "orchestrator",
+  } };
+  if (scenario === "restricted") request.campaign!.fullControl = { operations: ["implementation_question", "question"] };
+  const saved = f.service.create(spec, f.actor).data!;
+  const preview = f.service.campaignPreview(saved, f.human);
+  const proposal = f.runtime.previewSpec(spec, f.human);
+  assert.ok(preview && !("error" in preview));
+  assert.ok(proposal && !("error" in proposal));
+  assert.deepEqual(f.db.getAutomation(saved.automationId)!.action, saved.action);
+  assert.deepEqual(f.sent, []);
+  f.service.tick(saved.nextFireAt!);
+  await f.drain();
+  const execution = f.service.get(saved.automationId).data!.executions[0]!;
+  assert.ok(execution.sessionId, execution.error);
+  const actual = f.db.getSession(execution.sessionId)!.orchestratorCampaign!.decisionOwners;
+  assert.deepEqual(f.service.get(saved.automationId, f.human).data!.effectiveCampaign, preview);
+  assert.deepEqual(preview.decisionOwners, actual);
+  assert.deepEqual(proposal.decisionOwners, actual);
+  assert.deepEqual(preview.delegation.decisions, proposal.decisions);
+  if (scenario === "restricted") {
+    const control = f.db.getSession(execution.sessionId)!.orchestratorPolicy!.control;
+    assert.ok(control?.mode === "full_control");
+    assert.equal(control.boundary.budgetAuthority?.acceptedFollowUps, 1);
+    assert.equal(control.boundary.issueAuthority?.maxIssues, 1);
+    assert.equal(preview.budget.acceptedFollowUps, 1);
+    assert.equal(preview.delegation.decisions.pr_merge, "orchestrator");
+    assert.equal(actual.pr_merge, "human");
+    assert.match(preview.decisionReasons.pr_merge!, /Full Control/);
+  }
+  if (scenario === "custom") {
+    assert.equal(actual.pr_merge, "orchestrator");
+    assert.equal(actual.ui_evidence_approval, "human");
+    assert.ok(preview.decisionReasons.ui_evidence_approval);
+  }
 });
 
 for (const mode of ["custom", "full_control"] as const) test(`${mode} occurrence atomically creates a campaign, allowance, task ledger and durable command`, async () => {
@@ -742,6 +845,12 @@ test("agent campaign proposals preserve the complete configuration and require e
     assert.equal(occurrence.resourceSnapshot.category, "automation_creation");
     if (occurrence.resourceSnapshot.category !== "automation_creation") assert.fail();
     assert.deepEqual(occurrence.resourceSnapshot.spec.action, f.spec().action);
+    assert.equal(service.campaignPreview(occurrence.occurrenceId, agent), null);
+    assert.equal(service.campaignPreview(occurrence.occurrenceId, { ...f.human, userId: "other" }), null);
+    const preview = service.campaignPreview(occurrence.occurrenceId, f.human);
+    assert.ok(preview && !("error" in preview));
+    assert.equal(preview.decisionOwners.pr_merge, "orchestrator");
+    assert.equal(preview.decisions.pr_merge, "human");
     assert.equal(service.execute("requester", occurrence.occurrenceId, occurrence.resourceDigest, agent).ok, false);
     const approved = f.sessions.resolveWorkflowDecision("requester", "requester", occurrence.occurrenceId,
       { outcome: "approve" }, "human", f.actor, () => true);

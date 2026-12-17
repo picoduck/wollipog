@@ -36,6 +36,7 @@ test("native root repair pins the inspected object and preserves contents", { sk
   }
   assert.equal(initial.reason, "group_or_other_write");
   assert.equal(initial.repairable, true);
+  assert.deepEqual([initial.gid, initial.mode], [statSync(manager).gid, 0o775], "the snapshot names the group and mode a caller may trust");
   assert.equal(run("repair", "manager_root", initial.identity).ok, true);
   assert.equal(statSync(manager).mode & 0o777, 0o755, "only group/other write bits are removed");
   assert.equal(readFileSync(join(manager, "sentinel"), "utf8"), "preserve");

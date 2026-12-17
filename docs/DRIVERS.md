@@ -1814,27 +1814,61 @@ setup (§4.2), and `apps/runner/src/acp-compatibility.ts` holds the only agent-s
   sandbox. Other protected launches continue to prefer native Auto, and fall back if agy
   withholds Auto or reports the exact nested exec refusal. Wollipog keeps Auto Mode selected and
   handles a limited set of ACP permission requests once agy confirms that it is in Default mode.
-  The transcript explains the fallback. It allows routine
+  If agy withholds Auto in the primary checkout, Wollipog runs in Default there and remembers
+  the Auto choice for a later protected worktree relaunch. The transcript explains the fallback.
+  It allows routine
   file operations confined to the selected worktree and direct local commands such as `git status`,
   `git add`, and `git commit -m "message"`. Ordinary Git hooks and filters run under the same
-  runner isolation. Branch switching and stash writes still ask because branches and the stash are
-  shared across linked worktrees. The fallback also allows contained read-only commands piped to
-  stdin-only filters, such as `rg -n 'name\(' notes.txt | head -n 20`. Quoted `rg` and `grep`
-  search patterns can include backslashes that the shell passes through literally. Git commands
-  stay standalone. Remote Git operations, command chains, redirections, config overrides, unknown
+  runner isolation. Branch switching in an unpinned worktree and stash writes still ask because
+  branches and the stash are shared across linked worktrees. The fallback also allows contained
+  read-only commands piped to stdin-only filters, such as `find apps -name '*.test.ts' | sort` and
+  `rg -n -A 2 --glob '!*.test.ts' 'name\(' apps | head -n 20`.
+  Standalone `git grep` and `git show` can take paths after `--`. Worktree Auto also allows calls
+  to the runner-provisioned Agent Control MCP server, whose tools still require their own
+  control-plane authorization. Remote Git operations, command chains, redirections, config overrides, unknown
   tool inputs, and requests that only offer a lasting grant still require approval. The runner
   never retries a failed command and keeps the same filesystem and network boundary.
   **Full Permissions Mode** is Wollipog's own live mode, listed after agy's modes for every
   non-Orchestrator session, as T3 Code runs Antigravity full access: agy stays in its `default`
-  mode and the runner answers each `session/request_permission` with its allow option. It needs
-  no sandbox and no launch flag, so it can be chosen at creation or switched in or out between
+  mode and the runner answers permitted `session/request_permission` calls with their allow option.
+  It needs no sandbox and no launch flag, so it can be chosen at creation or switched in or out between
   turns, and every launch stays under the same runner isolation. agy's own file edits are agent-owned
   tools: in `default` mode real agy wrote a file without asking, so edits are not approval-gated by
   Wollipog, which does not claim otherwise. Ordinary Antigravity sessions keep their original ACP
-  approval envelope and governance matching. The runner can opt a profiled launch into campaign
+  approval envelope and governance matching. Before any Antigravity permission decision, the
+  runner applies the managed-worktree command guard to `run_command`. It refuses commands that
+  would switch, detach or rename the session's pinned branch with the existing worktree guidance,
+  including in Full Permissions Mode. A separate worktree created for another branch stays
+  unpinned. The runner can opt a profiled launch into campaign
   operation attestation using the permission's correlated tool call name and raw input. This
-  evidence uses the existing worktree containment contract. Full Control still refuses ACP
+  evidence uses the existing worktree containment contract. An attested launch answers calls to
+  its own per-launch Agent Control MCP registration with allow once instead of delegating them,
+  because the control plane authorizes each of those tools itself. Calls to any other MCP server,
+  including a configured one named `wollipog`, stay delegated. Full Control still refuses ACP
   launches until its admission check can require the complete Antigravity contract.
+
+  **Native tool inputs in agy 1.5.x.** Live checks #4943 and #4973 ran agy 1.5.29, and the
+  installed binary is now 1.5.30. Its CLI harness sends `write_file {Path, Content, Overwrite?,
+  Append?}`, `edit_file {Path, Target, Replacement}` or `{Path, Edits}`, `read_file {Path,
+  StartLine?, EndLine?, ByteOffset?}` and `run_command {CommandLine, WaitMsBeforeAsync,
+  NotificationTimeoutSeconds?, IsDaemon?, BypassSandbox?, toolSummary}`. Edits items carry only
+  `Target` and `Replacement`, so `Path` is the sole target. `run_command` has no `Cwd`. The binary
+  builds that tool with one fixed working directory (`NewRunCommandToolWithWorkingDir`,
+  `effectiveWorkingDir`) and holds no shell or tracked directory between calls. A recorded probe
+  (2026-11-23) ran a Cwd-less `pwd` in four turns. Each printed the folder the conversation was
+  created in, even after the model was told to work elsewhere. The model's prompt names that
+  folder as its "Command Working Directory". Both Worktree Auto and attestation therefore treat
+  that exact argument set as running in the conversation's folder, but only when the runner
+  knows it. That holds after `session/new`, or after a resume whose recorded
+  `providerConversationCwd` equals the launch cwd. That evidence covers commands only. agy's file
+  tools sent absolute targets in every recorded call (about 164,000), and nothing shows how they
+  would resolve a relative one, so Worktree Auto, like attestation, asks for a relative file target
+  or location. The new payload fields are type-checked, and an
+  `Edits` entry may hold only `Target`, `Replacement` and `AllowMultiple`, so nothing dropped from
+  the normalized operation can name another effect. A resume with no recorded folder, any other
+  Cwd-less shape, and `IsDaemon` or `BypassSandbox` keep asking. Command chains, redirections,
+  scripts, network and forge commands, and outside paths still fail the existing containment
+  checks. An explicit `Cwd`, as older shapes send, still takes precedence.
 
 Tested with agy 1.5.14 on Linux (2026-11-21), signed in with the runner user's own Google sign-in,
 from a bwrap session whose HOME was read-only, through the runner's own code
@@ -1967,6 +2001,11 @@ Strict Orchestrators and unverified bridges keep `--no-approve`. The decision ap
 the next launch asks again. A nonce-bound `select` envelope claiming project trust is cancelled
 rather than shown. `pnpm probe:pi-assumptions` re-measures each Pi behavior this relies on.
 
+Pi also requires the verified Agent Control bridge to start or resume a session with a pinned
+managed worktree, including in Full Permissions Mode. Launches without the bridge, such as an
+unverified Pi installation or an execution context where the runner cannot provision it, retain
+the existing permission-mode requirements when the session has no pinned worktree to protect.
+
 
 ## Provider Failure Categories and Background Retry Exhaustion
 
@@ -2014,6 +2053,12 @@ Run `node --import tsx apps/runner/scripts/codex-review-skills-probe.mjs` with `
 the CLI. This credential-free probe reuses the original #3368 canaries and loopback Responses
 provider through the real app-server driver, checking its catalog and two model turns against a
 positive control. It fails on missing requests, timeouts, launch errors or a broken control.
+The control requires the `AGENTS.md` canary in model traffic, both fixture skill names in
+model traffic, and both skill-description canaries in `skills/list`. Description text need not
+appear in model traffic: Codex 0.177.0 sends a compact catalog of names and paths. Exclusion
+still rejects every canary and fixture skill name from the reviewer catalog and model traffic.
+The assumption report retains per-canary catalog/model booleans, fixture skill names and
+completion checks, excluding raw requests, paths and provider diagnostics.
 `--verify-sandbox-read` additionally scripts a real read of both skill files under the review
 sandbox and requires their contents in tool output. It requires working user namespaces on Linux;
 a sandbox failure is a failed probe. CI runs this mode in the Codex Sandbox version matrix.

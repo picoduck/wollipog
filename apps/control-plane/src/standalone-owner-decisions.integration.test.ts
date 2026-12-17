@@ -1671,3 +1671,108 @@ test("review round 6 regressions: overlapping prerequisite merge execute never r
     h2.db.close();
   }
 });
+
+test("seed-only Custom root keeps live checkout Location verification for direct follow-up publication (#5088)", async () => {
+  const h = makeHarness({ driver: "acp" });
+  try {
+    const policy = resolveOrchestratorCampaignPolicy(DEFAULT_ORCHESTRATOR_DEFAULTS, "system_default");
+    policy.execution = { ...policy.execution, strictProjectIsolation: false };
+    policy.issueNumbers = [5088];
+    policy.issueNumbersSource = "human_launch_request";
+    policy.issueNumbersRepository = "team/repo";
+    h.db.createSession({
+      id: "custom-seed-only", runnerId: "r", workspaceId: "w", agentId: "agent-acp", title: "Custom Seed Only",
+      useWorktree: false, driver: "acp", role: "orchestrator",
+      projectId: h.project.id, projectLocationId: h.location!.id,
+      orchestratorPolicy: policy, parentControlPolicy: { decisions: { ...HUMAN_ONLY_PARENT_CONTROL_POLICY } },
+      now: 1, config: {},
+    });
+    h.db.updateSessionStatus("custom-seed-only", "running", 2);
+
+    const pubSameSnap: WorkflowDecisionResourceSnapshot = {
+      category: "follow_up_issue_publication", repository: "team/repo",
+      sanitizedTitle: "Seed-only verified checkout issue", sanitizedBody: "Details", labels: ["bug"],
+    };
+
+    // Another repository is refused at creation.
+    const pubOther = await h.svc.createWorkflowDecisionWithVideo("custom-seed-only", {
+      requestId: "seed-pub-other", resourceKey: "seed-pub-other",
+      resourceSnapshot: { ...pubSameSnap, repository: "team/other-repo" },
+    });
+    assert.equal(pubOther.status, 403);
+
+    // Same launch repository verifies the live checkout Location and records verifiedLocationId.
+    const pubMoved = await h.svc.createWorkflowDecisionWithVideo("custom-seed-only", {
+      requestId: "seed-pub-moved", resourceKey: "seed-pub-moved", resourceSnapshot: pubSameSnap,
+    });
+    assert.equal(pubMoved.status, 201, pubMoved.error ?? "seed-only Custom root creates launch-repo publication");
+    assert.equal(pubMoved.data!.authorityEvaluation?.verifiedLocationId, h.location!.id);
+    assert.equal(h.svc.approve("custom-seed-only", pubMoved.data!.occurrenceId, "approve", h.owner).ok, true);
+
+    // If the checkout origin drifts to another repository before consumption, consumption refuses 409 and revokes.
+    h.setRepo("team/other-repo");
+    const consumedMoved = await h.svc.consumeWorkflowDecision("custom-seed-only", pubMoved.data!.occurrenceId, { resourceSnapshot: pubSameSnap });
+    assert.equal(consumedMoved.ok, false);
+    assert.equal(consumedMoved.status, 409);
+    assert.equal(h.db.workflowDecisionByOccurrence(pubMoved.data!.occurrenceId)!.status, "revoked");
+
+    // If the verified Project Location is removed before consumption, consumption also refuses 409 and revokes.
+    h.setRepo("team/repo");
+    const pubRemoved = await h.svc.createWorkflowDecisionWithVideo("custom-seed-only", {
+      requestId: "seed-pub-removed", resourceKey: "seed-pub-removed", resourceSnapshot: pubSameSnap,
+    });
+    assert.equal(pubRemoved.status, 201);
+    assert.equal(pubRemoved.data!.authorityEvaluation?.verifiedLocationId, h.location!.id);
+    assert.equal(h.svc.approve("custom-seed-only", pubRemoved.data!.occurrenceId, "approve", h.owner).ok, true);
+    assert.ok(h.db.removeProjectLocation(h.location!.id), "Project Location removed");
+    const consumedRemoved = await h.svc.consumeWorkflowDecision("custom-seed-only", pubRemoved.data!.occurrenceId, { resourceSnapshot: pubSameSnap });
+    assert.equal(consumedRemoved.ok, false);
+    assert.equal(consumedRemoved.status, 409);
+    assert.equal(h.db.workflowDecisionByOccurrence(pubRemoved.data!.occurrenceId)!.status, "revoked");
+  } finally {
+    h.db.close();
+  }
+});
+
+test("legacy Orchestrator root without a campaign policy keeps live checkout Location verification for direct follow-up publication (#5088)", async () => {
+  const h = makeHarness({ driver: "acp" });
+  try {
+    h.db.createSession({
+      id: "legacy-root-no-policy", runnerId: "r", workspaceId: "w", agentId: "agent-acp", title: "Legacy Root No Policy",
+      useWorktree: false, driver: "acp", role: "orchestrator",
+      projectId: h.project.id, projectLocationId: h.location!.id,
+      parentControlPolicy: { decisions: { ...HUMAN_ONLY_PARENT_CONTROL_POLICY } },
+      now: 1, config: {},
+    });
+    h.db.updateSessionStatus("legacy-root-no-policy", "running", 2);
+    assert.equal(h.db.getSession("legacy-root-no-policy")!.orchestratorPolicy, undefined);
+
+    const pubSameSnap: WorkflowDecisionResourceSnapshot = {
+      category: "follow_up_issue_publication", repository: "team/repo",
+      sanitizedTitle: "Legacy verified checkout issue", sanitizedBody: "Details", labels: ["bug"],
+    };
+
+    // Another repository is refused at creation by live checkout verification.
+    const pubOther = await h.svc.createWorkflowDecisionWithVideo("legacy-root-no-policy", {
+      requestId: "legacy-pub-other", resourceKey: "legacy-pub-other",
+      resourceSnapshot: { ...pubSameSnap, repository: "team/other-repo" },
+    });
+    assert.equal(pubOther.status, 403);
+
+    // Same checkout repository verifies the Location, records verifiedLocationId, and revokes if origin drifts before consume.
+    const pubSame = await h.svc.createWorkflowDecisionWithVideo("legacy-root-no-policy", {
+      requestId: "legacy-pub-same", resourceKey: "legacy-pub-same", resourceSnapshot: pubSameSnap,
+    });
+    assert.equal(pubSame.status, 201, pubSame.error ?? "legacy root without policy creates checkout-verified publication");
+    assert.equal(pubSame.data!.authorityEvaluation?.verifiedLocationId, h.location!.id);
+    assert.equal(h.svc.approve("legacy-root-no-policy", pubSame.data!.occurrenceId, "approve", h.owner).ok, true);
+
+    h.setRepo("team/other-repo");
+    const consumedMoved = await h.svc.consumeWorkflowDecision("legacy-root-no-policy", pubSame.data!.occurrenceId, { resourceSnapshot: pubSameSnap });
+    assert.equal(consumedMoved.ok, false);
+    assert.equal(consumedMoved.status, 409);
+    assert.equal(h.db.workflowDecisionByOccurrence(pubSame.data!.occurrenceId)!.status, "revoked");
+  } finally {
+    h.db.close();
+  }
+});

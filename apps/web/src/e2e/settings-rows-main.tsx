@@ -249,6 +249,8 @@ harnessDefaultsRepairedView.defaults[0]!.installations[0]!.effortLevels = ["low"
 
 /** Behavior › Evidence's preference, kept for the page's life so a saved change reads back. */
 let artifactUploadPreference = "manual";
+/** Behavior › Questions' preference, likewise kept for the page's life. */
+let agentQuestionPreference = "structured";
 /** What a save in Settings › Orchestrator stored, for as long as the page is open. */
 let reviewsSaved: import("@wollipog/protocol").ReviewSettings | null = null;
 let reviewsProjectSaved: import("@wollipog/protocol").ReviewSettings | null = null;
@@ -366,6 +368,11 @@ const harnessDefaultsTransport: ApiTransport = {
         artifactUploadPreference = (JSON.parse(String(init.body)) as { preference: string }).preference;
       }
       return Response.json({ preference: artifactUploadPreference });
+    }
+    // Behavior › Questions (#5197): unstubbed, the read would fail like Evidence's once did.
+    if (path === "/api/agent-question-settings") {
+      if (init?.method === "PUT") agentQuestionPreference = (JSON.parse(String(init.body)) as { preference: string }).preference;
+      return Response.json({ preference: agentQuestionPreference });
     }
     if (path.startsWith("/api/archived-history-retention")) {
       if (init?.method === "PUT") {

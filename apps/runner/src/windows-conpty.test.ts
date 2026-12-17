@@ -54,6 +54,19 @@ test("ConPTY environment scrubs inherited provider keys but preserves explicit c
   );
 });
 
+test("ConPTY removes the runner's pnpm lifecycle context before explicit overrides", () => {
+  const inherited = { npm_lifecycle_event: "dev:all:no-watch", npm_config_registry: "parent-registry",
+    COREPACK_ROOT: "C:\\Corepack", PNPM_SCRIPT_SRC_DIR: "C:\\Runner",
+    npm_execpath: "C:\\Cache\\bin\\pnpm.mjs", npm_config_user_agent: "pnpm/11.29.0",
+    Path: "C:\\Runner\\node_modules\\.bin;C:\\Cache\\dist\\node-gyp-bin;C:\\Tools" };
+  assert.deepEqual(windowsEnvironmentForLaunch({}, [], inherited), ["Path=C:\\Tools"]);
+  assert.deepEqual(windowsEnvironmentForLaunch({ corepack_root: "configured", PATH: "configured-path",
+    npm_config_registry: "configured-registry" }, [], inherited),
+  ["corepack_root=configured", "npm_config_registry=configured-registry", "PATH=configured-path"]);
+  assert.deepEqual(windowsEnvironmentForLaunch({}, [], { npm_config_registry: "global", Path: "C:\\Tools" }),
+    ["npm_config_registry=global", "Path=C:\\Tools"]);
+});
+
 test("runner credential environment is never admitted to ConPTY launches", () => {
   assert.deepEqual(
     windowsEnvironmentForLaunch(

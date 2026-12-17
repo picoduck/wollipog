@@ -101,7 +101,7 @@ The installer places executables in `~/.local/bin`; add it to `PATH` to use `wol
 ### Prerequisites
 
 - Node.js 22.13+ within 22.x, or 23.4+ (24 recommended; 23.0–23.3 are unsupported)
-- pnpm 11.29.0 (the version pinned in `package.json`)
+- pnpm 12.29.0 (the version pinned in `package.json`)
 - Git
 - Rust and the platform C toolchain when building the desktop application
 
@@ -197,7 +197,7 @@ For a WSL installation, set an explicit execution context:
 }
 ```
 
-The checked-in [runner.config.example.json](runner.config.example.json) contains additional examples. Keep credentials out of that file; use the agent's own host-side login or protected secret files and environment injection. Detailed lifecycle and capability behavior is documented in [Drivers](docs/DRIVERS.md), and repository hooks plus stable worktree port blocks are documented in [Worktree Hooks and Ports](docs/worktree-hooks-and-ports.md).
+The checked-in [runner.config.example.json](runner.config.example.json) contains additional examples. Its `mcpServers` entry shows the remote MCP server format, including a header resolved from a runner environment variable, and is marked `"disabled": true` so a stack started from the example never launches agents with it; remove that flag in your own copy once the server and its environment variable are real. Keep credentials out of that file; use the agent's own host-side login or protected secret files and environment injection. Detailed lifecycle and capability behavior is documented in [Drivers](docs/DRIVERS.md), and repository hooks plus stable worktree port blocks are documented in [Worktree Hooks and Ports](docs/worktree-hooks-and-ports.md).
 
 To use more than one Claude or Codex subscription on one runner, configure `providerAccounts`
 with an opaque id, display label, provider, and absolute credential directory, then optionally set

@@ -36,7 +36,7 @@ import {
   WSL_AGENT_CONTROL_PRIVATE_SOCKET,
   type WslAgentControlLaunch,
 } from "./wsl-agent-control.js";
-import { buildWslBwrapRelayArgs } from "./wsl-bwrap-launcher.js";
+import { buildWslBwrapCommandArgs, buildWslBwrapRelayArgs } from "./wsl-bwrap-launcher.js";
 import {
   cancelClaudeNamespaceProvider,
   claudeNamespaceFor,
@@ -44,6 +44,7 @@ import {
   terminateClaudeNamespaces,
   type ClaudeNamespaceLifetime,
 } from "./claude-namespace-session.js";
+import { scrubPackageManagerEnvironment } from "./package-manager-environment.js";
 
 const isWindows = process.platform === "win32";
 /** Runner credentials and policy switches are daemon input and must never become agent input. */
@@ -561,8 +562,12 @@ export function bwrapPathMayBeWritable(options: readonly string[], path: string)
   return writable;
 }
 
-/** Temporary-directory variables POSIX tools read, `TMPDIR` first. */
-const POSIX_TEMP_ENV = ["TMPDIR", "TMP", "TEMP"] as const;
+// Bun can fail staging packages under a read-only HOME even with a writable TMPDIR (#5187).
+// Supply both paths on every fresh namespace. Bun creates the cache on first use.
+const BUN_DEFAULTS: Readonly<Record<string, string>> = {
+  BUN_TMPDIR: "/tmp",
+  BUN_INSTALL_CACHE_DIR: "/tmp/bun-cache",
+};
 
 /**
  * Point each set temporary-directory variable that the sandbox leaves read-only at its private
@@ -577,9 +582,13 @@ export function bwrapTemporaryEnvironment(
   options: readonly string[],
 ): Record<string, string> {
   const overrides: Record<string, string> = {};
-  for (const key of POSIX_TEMP_ENV) {
+  for (const key of ["TMPDIR", "TMP", "TEMP", ...Object.keys(BUN_DEFAULTS)]) {
     const value = env[key];
-    if (value === undefined) continue;
+    const fallback = BUN_DEFAULTS[key];
+    if (value === undefined) {
+      if (fallback) overrides[key] = fallback;
+      continue;
+    }
     const spellings = [value];
     try {
       const real = realpathSync(value);
@@ -587,7 +596,7 @@ export function bwrapTemporaryEnvironment(
     } catch {
       // A missing directory is judged by its lexical path; the provider creates it if it can.
     }
-    if (!spellings.every((spelling) => bwrapPathWritable(options, spelling))) overrides[key] = "/tmp";
+    if (!spellings.every((spelling) => bwrapPathWritable(options, spelling))) overrides[key] = fallback ?? "/tmp";
   }
   return overrides;
 }
@@ -730,8 +739,10 @@ export function spawnAgent(opts: SpawnAgentOptions): AgentProcess {
       if (!relayDirectory) throw new Error("target-local WSL launcher is missing its pinned session directory");
       const pidfile = wslProviderPidfile(relayDirectory);
       file = "wsl.exe";
-      args = ["-d", isolation.distro, "--cd", isolation.cwd, "--exec", isolation.command,
-        ...isolation.args, "--pidfile", pidfile, "--", ...target];
+      args = buildWslBwrapCommandArgs({
+        distro: isolation.distro, cwd: isolation.cwd, launcher: isolation.command,
+        launchArgs: isolation.args, pidfile, command: target[0]!, args: target.slice(1),
+      });
       cwd = undefined;
       shell = false;
       wslReap = { distro: isolation.distro, pidfile };
@@ -862,7 +873,7 @@ export function spawnAgent(opts: SpawnAgentOptions): AgentProcess {
     if (/[^\w.:\\/+@-]/.test(file)) file = `"${file}"`;
   }
 
-  const inherited: Record<string, string | undefined> = { ...process.env };
+  const inherited = scrubPackageManagerEnvironment(process.env);
   if (remoteBoundary) {
     for (const key of Object.keys(inherited)) {
       if (sensitiveEnvironmentName(key)) {

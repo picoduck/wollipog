@@ -1,5 +1,4 @@
 import { mkdtempSync, rmSync, readFileSync } from "node:fs";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { once } from "node:events";
@@ -8,12 +7,8 @@ import { createHash } from "node:crypto";
 import { CAMPAIGN_SESSION_PROTOCOL_ROUTES, RESIDUAL_SESSION_PROTOCOL_ROUTES } from "../src/campaign-session-protocol.js";
 // Runs only in a child process with a new fixture database. Never import the hosting instance.
 const root = mkdtempSync(join(tmpdir(), "owner-parity-"));
-const listener = createServer();
-await new Promise<void>(resolve => listener.listen(0, "127.0.0.1", resolve));
-const port = (listener.address() as {port: number}).port;
-await new Promise<void>((resolve, reject) => listener.close(error => error ? reject(error) : resolve()));
 for (const key of Object.keys(process.env)) if (key.startsWith("CONTROL_PLANE_")) delete process.env[key];
-Object.assign(process.env, {CONTROL_PLANE_HOST: "127.0.0.1", CONTROL_PLANE_PORT: String(port),
+Object.assign(process.env, {CONTROL_PLANE_HOST: "127.0.0.1", CONTROL_PLANE_PORT: "0",
   CONTROL_PLANE_DB: join(root, "fixture.db"), CONTROL_PLANE_ARTIFACT_DIR: join(root, "artifacts"),
   CONTROL_PLANE_TOKEN: "owner-parity-fixture-token", CONTROL_PLANE_USAGE_PRICING_URL: "off"});
 const {app, ownerManagementInventory, assistantOperations} = await import("../src/index.js");

@@ -96,6 +96,31 @@ const artifact = (id: string, sessionId = "s1"): ArtifactView => ({
 });
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
+test("replaying the same oversized attachment set does not notify readers again", () => {
+  const directory = new SessionArtifactDirectory("s1", async () => ({ artifacts: [] }));
+  const attachments = Array.from({ length: 600 }, (_, index) => artifact(String(index)));
+  directory.remember(attachments);
+  const version = directory.getVersion();
+  directory.remember(attachments);
+  assert.equal(directory.getVersion(), version);
+});
+
+test("artifact resolutions and misses evict cold entries and remain reloadable", async () => {
+  const directory = new SessionArtifactDirectory("s1", async () => ({ artifacts: [artifact("1")] }));
+  directory.remember(Array.from({ length: 512 }, (_, index) => artifact(String(index))));
+  const hot = directory.resolve("0");
+  directory.request(["absent"]);
+  await settle();
+  assert.equal(directory.resolve("absent").state, "missing");
+  assert.equal(directory.resolve("0"), hot);
+  assert.equal(directory.resolve("1").state, "pending");
+  directory.request(["1"]);
+  await settle();
+  assert.equal(directory.resolve("1").state, "resolved");
+  directory.remember(Array.from({ length: 512 }, (_, index) => artifact("next" + index)));
+  assert.equal(directory.resolve("absent").state, "pending");
+});
+
 test("the directory names attachments without a read, and pages the list only as far as asked", async () => {
   const pages: Record<string, ArtifactPage> = {
     first: { artifacts: [artifact("art_000000000001")], nextCursor: "2" },

@@ -2,7 +2,8 @@ import type { FastifyInstance, FastifyRequest } from "fastify";
 import type { ControlPlaneDb } from "./db.js";
 import type { AuthPrincipal } from "./identity.js";
 import type { SessionsService } from "./sessions.js";
-import { scopeView } from "./campaign-issue-scope.js";
+import { resolvedCampaignLaunchRepository } from "./campaign-authority.js";
+import { CONFLICTING_LAUNCH_REPOSITORIES_SCOPE_ERROR, scopeView } from "./campaign-issue-scope.js";
 import { failureBody } from "./capability-refusal.js";
 import { OwnerManagement } from "./owner-management.js";
 
@@ -24,7 +25,9 @@ management.define("GET", "/api/sessions/:id/campaign/issue-scope", async (req, r
       (!principal.orchestrator || db.resolvedCampaignSessionId(principal.credentialSessionId ?? "") !== rootId)) return reply.code(403).send({ error: "campaign scope requires access to its Orchestrator" });
   const root = db.getSession(rootId)!;
   if (principal.kind !== "agent" && (!db.canAccessRunner(principal, root.runnerId) || req.access && !req.access.runner(root.runnerId))) {
-    return reply.send(scopeView(db, root, root.orchestratorPolicy?.issueScope?.repository ?? ""));
+    const boundRepository = resolvedCampaignLaunchRepository(root);
+    if (boundRepository === null) return reply.code(409).send({ error: CONFLICTING_LAUNCH_REPOSITORIES_SCOPE_ERROR });
+    return reply.send(scopeView(db, root, boundRepository));
   }
   const epicRaw = (req.query as { epic?: string }).epic;
   const epic = epicRaw === undefined ? undefined : /^[1-9][0-9]*$/u.test(epicRaw) ? Number(epicRaw) : Number.NaN;

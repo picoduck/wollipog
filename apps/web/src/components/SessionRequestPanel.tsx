@@ -1,3 +1,4 @@
+import { LruMap } from "../lru-map.js";
 import {
   useEffect,
   useId,
@@ -76,7 +77,7 @@ export function requestPanelPositionLabel(position: number, count: number): stri
 }
 
 /** Where the list was scrolled for each session, so returning from a detail keeps the place (§6.2). */
-const listScrollPositions = new Map<string, number>();
+const listScrollPositions = new LruMap<string, number>(128);
 
 function itemKey(sessionId: string, occurrenceId: string): string {
   return JSON.stringify([sessionId, occurrenceId]);

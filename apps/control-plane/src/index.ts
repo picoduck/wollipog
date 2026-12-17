@@ -230,6 +230,7 @@ import { AgentHarnessDefaultsSettings } from "./agent-harness-defaults.js";
 import { registerAgentHarnessDefaultsRoutes } from "./agent-harness-defaults-route.js";
 import { OrchestratorSettings, childHarnessAgents, childModelMachines } from "./orchestrator-settings.js";
 import { registerArtifactUploadSettingsRoutes } from "./artifact-upload-settings-route.js";
+import { registerAgentQuestionSettingsRoutes } from "./agent-question-settings-route.js";
 import { registerOrchestratorSettingsRoutes } from "./orchestrator-settings-route.js";
 import { registerReviewSettingsRoutes } from "./review-settings-route.js";
 import { ReviewSettingsService } from "./review-settings.js";
@@ -278,7 +279,7 @@ import { registerAssistantThreadRoutes } from "./assistant-thread-routes.js";
 import { registerAssistantDecisionHistory, registerAssistantDecisionOperations } from "./assistant-decision-operations.js";
 import { createAssistantOwnerConfirmationService, createAssistantThreads } from "./assistant-threads.js";
 import { registerAssistantConnectionOperations } from "./assistant-connection-operations.js";
-import { createSessionWorktreeManagement } from "./session-worktree-management.js";
+import { branchRecoveryRequest, createSessionWorktreeManagement } from "./session-worktree-management.js";
 import { OwnerManagement, type OwnerManagementReply } from "./owner-management.js";
 import { registerAssistantStatusOperations } from "./assistant-status-operations.js";
 import { registerAssistantOwnerManagement } from "./assistant-owner-management.js";
@@ -314,6 +315,7 @@ import {
   shouldCacheWebIndex,
 } from "./web-dist.js";
 import { appShellHeaders, registerWebAppStatic } from "./web-static.js";
+import { registerApiHttpOptimization } from "./api-http-optimization.js";
 import { normalizeDriverTelemetry, telemetryWindowDays } from "./driver-telemetry.js";
 import { registerUsageRoutes } from "./usage-routes.js";
 import { UsageRateTableService, defaultUsagePricingCachePath, resolveUsagePricingUrl } from "./usage-rate-table.js";
@@ -389,7 +391,13 @@ import {
 
 // Consume inherited launch material before initialization can create any descendants.
 const MANAGED_DESKTOP_IDENTITY = takeManagedDesktopIdentity();
-const PORT = Number(process.env.CONTROL_PLANE_PORT ?? 4317);
+const RAW_CONTROL_PLANE_PORT = process.env.CONTROL_PLANE_PORT;
+const CONFIGURED_PORT = RAW_CONTROL_PLANE_PORT === undefined
+  ? 4317
+  : /^\d+$/u.test(RAW_CONTROL_PLANE_PORT.trim())
+    ? Number(RAW_CONTROL_PLANE_PORT.trim())
+    : Number.NaN;
+let boundPort = CONFIGURED_PORT;
 const HOST = process.env.CONTROL_PLANE_HOST ?? "127.0.0.1";
 const TAILNET_ONLY = process.env.CONTROL_PLANE_TAILNET_ONLY === "1";
 const TOKEN = process.env.CONTROL_PLANE_TOKEN ?? "dev-local-token";
@@ -428,7 +436,7 @@ if (process.argv.includes("--version")) {
 if (process.argv.includes("--print-pair-url")) {
   try {
     const token = readLocalDeviceToken(LOCAL_DEVICE_TOKEN_PATH);
-    writeSync(1, `${localPairingUrl(PORT, token)}\n`);
+    writeSync(1, `${localPairingUrl(CONFIGURED_PORT, token)}\n`);
     process.exit(0);
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
@@ -450,6 +458,10 @@ if (PUBLIC_ORIGIN.error) {
   writeSync(2, `[control-plane] ${PUBLIC_ORIGIN.error}\n`);
   process.exit(1);
 }
+if (!Number.isInteger(CONFIGURED_PORT) || CONFIGURED_PORT < 0 || CONFIGURED_PORT > 65_535) {
+  writeSync(2, `[control-plane] invalid CONTROL_PLANE_PORT: ${RAW_CONTROL_PLANE_PORT}\n`);
+  process.exit(1);
+}
 
 const LOCAL_DEVICE_TOKEN = (() => {
   try {
@@ -461,7 +473,6 @@ const LOCAL_DEVICE_TOKEN = (() => {
   }
 })();
 const LOCAL_DEVICE_TOKEN_HASH = hashToken(LOCAL_DEVICE_TOKEN);
-const LOCAL_PAIRING_URL = localPairingUrl(PORT, LOCAL_DEVICE_TOKEN);
 
 const db = ControlPlaneDb.open(DB_PATH, {
   ...(ARTIFACT_BLOB_DIR ? { artifactBlobDir: ARTIFACT_BLOB_DIR } : {}),
@@ -549,7 +560,9 @@ app.addContentTypeParser("application/json", { parseAs: "string" }, (_req, body,
 registerAutomationTriggerContentTypeParser(app);
 
 const remoteAccess = new RemoteAccess({
-  statePath: `${DB_PATH}.remote-access.json`, port: PORT, instanceId: db.instanceId(),
+  statePath: `${DB_PATH}.remote-access.json`,
+  get port() { return boundPort; },
+  instanceId: db.instanceId(),
   configuredOrigin: PUBLIC_ORIGIN.origin,
   log: (data) => app.log.info(data, "remote access operation completed"),
 });
@@ -722,6 +735,9 @@ function authedApiPrincipal(
   if (agentControl && (ownerReturnAttempt || isAgentControlApiRouteAllowed(req.method, routePath, sessionRole(agentControl), mediaPurpose, imageReviewer))) {
     const delegatedScope = db.sessionScope(agentControl.id);
     if (!delegatedScope) return null;
+    if (agentControl.agentControlRefused && db.setAgentControlRefused(agentControl.id, agentControl.runnerId, false)) {
+      hub.sessionChangedById(agentControl.id);
+    }
     return {
       id: agentControl.id,
       name: agentControl.agentName ?? "Agent",
@@ -909,6 +925,14 @@ registerAuthGate(app, {
   authenticationRefusal: (req) => {
     const refusal = sessionCredentialRefusal(req.headers, db);
     if (refusal) app.log.warn({ reason: refusal.reason }, "session agent credential refused");
+    // Direct CLI clients may not have a runner relay. Only a verified binding can
+    // raise this warning, and a denied owner-only operation is not a lost binding.
+    if (refusal && ["runner_reconnecting", "root_unavailable"].includes(refusal.reason) &&
+        isAgentControlApiRouteAllowed(req.method, req.routeOptions.url ?? "", "orchestrator")) {
+      const id = req.headers[WOLLIPOG_AGENT_ACTOR_SESSION_HEADER];
+      const session = typeof id === "string" && db.getSession(id);
+      if (session && db.setAgentControlRefused(session.id, session.runnerId, true)) hub.sessionChangedById(session.id);
+    }
     return refusal?.error;
   },
   isAllowedOrigin,
@@ -1122,6 +1146,7 @@ const campaignLocations = new CampaignLocations({ db, hub, synchronize: (rootId)
 registerCampaignLocationRoutes(app, { campaignLocations, requestPrincipal });
 registerHostingVideoEvidenceRoutes(app, { video: videoEvidence, requestPrincipal });
 registerArtifactUploadSettingsRoutes(app, db, hub, requestPrincipal);
+registerAgentQuestionSettingsRoutes(app, db, hub, requestPrincipal);
 
 // An attempt session's observed status moves its work item without a ledger write; give such
 // changes a coalesced ledger revision so Campaign Status lists and details reload (#2417).
@@ -1277,7 +1302,7 @@ const pushSkillsSync = makeSkillsSyncPusher({
 const orchestrator = new BoxOrchestrator({
   db,
   hub,
-  cpPort: PORT,
+  get cpPort() { return boundPort; },
   issueCredential: makeManagedBoxRunnerCredentialIssuer(db),
   resolveBinary: makeBinaryResolver({
     repo: "picoduck/wollipog",
@@ -1296,7 +1321,8 @@ const orchestrator = new BoxOrchestrator({
 // Registered without await (Fastify loads plugins in order on ready) so this module
 // has no top-level await — required to bundle the control plane into a CJS single
 // executable (the Tauri sidecar) without an ESM wrapper.
-app.register(cors, { origin: isLocalOrigin, methods: [...CORS_METHODS] });
+app.register(cors, { origin: isLocalOrigin, methods: [...CORS_METHODS], exposedHeaders: ["ETag"] });
+registerApiHttpOptimization(app, { requestPrincipal: (req) => requestPrincipals.get(req) ?? null });
 app.addHook("preSerialization", (req, _reply, payload, done) => {
   // Agent tools understand data rather than the UI enum; only human clients need this downgrade.
   // An agent's credential never receives an account label or raw account id (#4508).
@@ -1525,7 +1551,6 @@ app.register(async (instance) => {
               })) ?? [] }
             : {}),
         });
-        hub.syncProjectMemory(undefined, runnerId);
         // Close/forget requests made while this runner was offline are durable. The registered
         // frame is ordered first, so the runner can safely process these immediately afterward.
         for (const shellId of shellRegistry.pendingCloseIds(runnerId)) {
@@ -1543,17 +1568,26 @@ app.register(async (instance) => {
         }
         // Phase 2: hydrate from the box's session snapshots (the source of truth) when present —
         // this subsumes reconcile and lets a dashboard see sessions it didn't create. Fall back to
-        // reconcile for pre-Phase-2 runners.
-        if (msg.sessionSnapshots) {
-          reconcilingInventory = true;
-          try {
+        // reconcile for pre-Phase-2 runners. Keep reconcilingInventory active across both snapshot
+        // hydration and cooperative preference replay so no yield precedes the credential deferral
+        // guard and newly-materialized sessions receive their preferences in the same pass (#5219).
+        reconcilingInventory = Boolean(msg.sessionSnapshots);
+        try {
+          if (msg.sessionSnapshots) {
             const completed = await svc.hydrateRunnerSessionsCooperatively(runnerId, msg.sessionSnapshots, {
               isCurrent: currentSocket,
             });
             if (!completed) return;
-          } finally { reconcilingInventory = false; }
+          } else {
+            svc.reconcileRunnerSessions(runnerId, msg.liveSessions ?? []);
+          }
+          const preferencesSynced = await hub.syncRunnerPreferencesCooperatively(runnerId, {
+            isCurrent: currentSocket,
+          });
+          if (!preferencesSynced) return;
+        } finally {
+          reconcilingInventory = false;
         }
-        else svc.reconcileRunnerSessions(runnerId, msg.liveSessions ?? []);
         svc.reconcileArchivedCampaignWorktrees(runnerId);
         svc.recoverCampaignBudgetAllocations(runnerId);
         svc.recoverCampaignReviewJobs(runnerId);
@@ -1695,17 +1729,23 @@ app.register(async (instance) => {
             if (diagnose) app.log.info({ event: "runner_credential_deferred" }, "runner credential awaits materialization");
             break;
           }
-          const accepted = db.setAgentControlCredential(msg.sessionId, runnerId!, msg.tokenHash, Date.now());
+          const accepted = db.setAgentControlCredential(msg.sessionId, runnerId!, msg.tokenHash, Date.now(), !!msg.recovery);
+          const suspended = !accepted && !!msg.recovery &&
+            db.agentControlRecoverySuspended(msg.sessionId, runnerId!, msg.tokenHash);
+          // An unauthenticated HTTP actor header alone must never raise another session's alarm.
+          if ((msg.recovery === "refused" || (!accepted && !suspended)) && db.setAgentControlRefused(msg.sessionId, runnerId!, true)) {
+            hub.sessionChangedById(msg.sessionId);
+          }
           send(socket, {
             type: "agent_control_credential_registered",
             sessionId: msg.sessionId,
             tokenHash: msg.tokenHash,
             accepted,
-            ...(!accepted ? { error: "session binding was rejected" } : {}),
+            ...(suspended ? { retryAfterRoleConversion: true as const } : !accepted ? { error: "session binding was rejected" } : {}),
           });
           if (diagnose) app.log.info({ event: "runner_credential_ack_sent", durationMs: Math.round(performance.now() - started) },
             "runner credential acknowledgement sent");
-          if (!accepted) {
+          if (!accepted && !suspended) {
             app.log.warn(`runner ${runnerId} sent invalid agent-control credential binding for ${msg.sessionId}`);
           }
         }
@@ -1948,6 +1988,11 @@ app.register(async (instance) => {
             code: "unavailable",
           }, runnerId!);
         }
+        break;
+      }
+      case "provider_baseline_authorization": {
+        const allowed = svc.authorizeProviderAuthenticationBaseline(runnerId!, msg);
+        hub.sendToRunner(runnerId!, { type: "provider_baseline_authorization_result", requestId: msg.requestId, allowed });
         break;
       }
       case "durable_session_command_result":
@@ -2518,7 +2563,7 @@ registerInstanceRoute(app, {
 registerHostAdminRoute(app, {
   localBootstrapPrincipal: (req) => authedLocalBootstrap(req),
   startedAt: STARTED_AT,
-  bind: { host: HOST, port: PORT, tailnetOnly: TAILNET_ONLY },
+  bind: { host: HOST, get port() { return boundPort; }, tailnetOnly: TAILNET_ONLY },
   get publicOrigin() { return remoteAccess.publicOrigin(); },
   publicOriginWarning: PUBLIC_ORIGIN.warning,
   webServed: () => webDist !== null,
@@ -2549,9 +2594,9 @@ registerRunnerAttestationRoute(app, db);
 app.get("/api/onboarding", async (): Promise<OnboardingInfo> => {
   const reachableIps = TAILNET_ONLY ? tailnetIpv4(lanIpv4()) : lanIpv4();
   return {
-    runnerWsUrl: buildRunnerWsUrl(HOST, PORT),
+    runnerWsUrl: buildRunnerWsUrl(HOST, boundPort),
     host: HOST,
-    port: PORT,
+    port: boundPort,
     lanIps: reachableIps,
     existingRunnerIds: db.listRunners().map((r) => r.runnerId),
   };
@@ -2652,7 +2697,7 @@ app.post("/api/devices", async (req, reply) => {
     token,
     pairing: {
       hosts: pairingHosts(HOST, TAILNET_ONLY ? tailnetIpv4(lanIpv4()) : lanIpv4()),
-      port: PORT,
+      port: boundPort,
       webServed: webDist !== null,
       boundBeyondLoopback: !isLoopbackBindHost(HOST),
       // Protocol v114+: the operator-configured dashboard origin, so a host CLI can print a
@@ -4487,12 +4532,14 @@ app.post("/api/sessions/:id/descendant-requests/resolve", async (req, reply) => 
     (resolution.action === "resolve_workflow_decision" &&
       (resolution.outcome === "approve" || resolution.outcome === "deny"));
   if (!valid) return reply.code(400).send({ error: "invalid descendant request resolution" });
-  return respond(reply, svc.resolveDescendantRequest(
+  return respond(reply, await svc.resolveDescendantRequestWithIssueFacts(
     id,
     body.sessionId,
     body.occurrenceId,
     resolution,
     (sessionId) => db.canAccessSession(principal, sessionId),
+    // A carry-over reads its issue first (#5162); a caller gone by then gets nothing applied.
+    { abandoned: () => req.raw.aborted || reply.raw.destroyed },
   ));
 });
 
@@ -5426,6 +5473,16 @@ app.post("/api/sessions/:id/worktrees/select", async (req, reply) => {
   return runSessionWorktreeRequest(id, { operation: "select", path }, requestPrincipal(req), reply);
 });
 
+// A person chooses the incident and method. Only the runner supplies Git coordinates.
+app.post("/api/sessions/:id/worktrees/recover-branch", async (req, reply) => {
+  const id = (req.params as { id: string }).id;
+  const request = branchRecoveryRequest(req.body);
+  if (!request) {
+    return reply.code(400).send({ error: "a worktree recovery ID and branch recovery method are required" });
+  }
+  return runSessionWorktreeRequest(id, request, requestPrincipal(req), reply);
+});
+
 app.post("/api/sessions/:id/temporary-branches", async (req, reply) => {
   const id = (req.params as { id: string }).id;
   const principal = requestPrincipal(req);
@@ -5777,7 +5834,7 @@ app.post("/api/automations", async (req, reply) =>
 );
 
 app.get("/api/automations/:id", async (req, reply) =>
-  respond(reply, automations.get((req.params as { id: string }).id)),
+  respond(reply.header("cache-control", "no-store"), automations.get((req.params as { id: string }).id, requestHuman(req) ?? undefined)),
 );
 
 app.put("/api/automations/:id", async (req, reply) =>
@@ -6157,7 +6214,11 @@ void (async () => {
     // Records are priced at ingestion and never re-priced, so on a first boot with no disk cache
     // give the rate table a bounded head start before runners reconnect and replay usage.
     await Promise.race([usagePricingReady, new Promise((resolve) => setTimeout(resolve, 5_000))]);
-    await app.listen({ port: PORT, host: HOST });
+    await app.listen({ port: CONFIGURED_PORT, host: HOST });
+    const listeningAddress = app.server.address();
+    if (listeningAddress && typeof listeningAddress === "object" && listeningAddress.port > 0) {
+      boundPort = listeningAddress.port;
+    }
     // Shell reconciliation is connection-owned state like the reset above: a duplicate process
     // that loses the port race must not flip the survivor's running shells to reconnecting.
     db.settleStartupState(Date.now());
@@ -6166,12 +6227,12 @@ void (async () => {
     db.campaignWorkLedger.openAttemptsChanged(Date.now());
     shellRegistry.reconcileStartup(Date.now());
     markStartupReady();
-    app.log.info(`control plane listening on http://${HOST}:${PORT}`);
+    app.log.info({ host: HOST, port: boundPort }, `control plane listening on http://${HOST}:${boundPort}`);
     if (PUBLIC_ORIGIN.origin) app.log.info(`public dashboard origin for pairing links: ${PUBLIC_ORIGIN.origin}`);
     if (PUBLIC_ORIGIN.warning) app.log.warn(PUBLIC_ORIGIN.warning);
     // Normal service stdout is commonly captured as a log. Reveal the credential automatically
     // only to an interactive terminal; `--print-pair-url` is the explicit non-interactive path.
-    if (process.stdout.isTTY) process.stdout.write(`[control-plane] Pair This Device: ${LOCAL_PAIRING_URL}\n`);
+    if (process.stdout.isTTY) process.stdout.write(`[control-plane] Pair This Device: ${localPairingUrl(boundPort, LOCAL_DEVICE_TOKEN)}\n`);
     // Re-bootstrap persisted boxes (auto_reconnect) now the control plane is up.
     orchestrator.rehydrate();
   } catch (err) {

@@ -513,8 +513,17 @@ test("real WSL isolation CI keeps automatic PE/binfmt interop out of the provide
 
   const modes = integration.match(/for \(const network of \["inherit", "deny"\] as const\) \{([\s\S]*?)\n    \}\n  \} finally/u)?.[1];
   assert.ok(modes, "both network policies must execute the same mandatory native-launcher assertions");
-  assert.match(modes, /const launch = \(command: string, args: string\[\]\) => wsl\(buildWslBwrapLaunchArgs\(\{[\s\S]*?preparation, network,[\s\S]*?command, args,/u,
+  assert.match(modes, /const launch = \(command: string, args: string\[\]\) => wsl\(preparedWslLaunchArgs\(\{[\s\S]*?preparation, network,[\s\S]*?command, args,/u,
     "every sandbox probe must use the real launcher with the selected network policy");
+  const launchAdapter = readFileSync(new URL("../apps/runner/src/test-support/wsl-bwrap-launch.ts", import.meta.url), "utf8");
+  assert.match(launchAdapter, /return buildWslBwrapCommandArgs\(\{[\s\S]*?launchArgs: buildPreparedWslBwrapArgs\(request\.preparation, request\.bwrap, request\.network\)/u,
+    "native fixtures must compose the production preparation and command argv builders");
+  const isolation = readFileSync(new URL("../apps/runner/src/execution-isolation.ts", import.meta.url), "utf8");
+  assert.match(isolation, /args: buildPreparedWslBwrapArgs\(preparation, bridge\.bwrapRuntime, policy\.network\)/u,
+    "the live isolation path must use the same prepared options as native fixtures");
+  const spawn = readFileSync(new URL("../apps/runner/src/spawn.ts", import.meta.url), "utf8");
+  assert.match(spawn, /args = buildWslBwrapCommandArgs\(\{/u,
+    "the live spawn path must use the same command argv builder as native fixtures");
   assert.match(modes, /const smoke = await launch\("\/bin\/true", \[\]\);\n      assert\.equal\(smoke\.code, 0,/u,
     "a failed sandbox launch must not be mistaken for PE denial");
   assert.match(modes, /test ! -e \/proc\/sys\/fs\/binfmt_misc\/WSLInterop; test -z "\$\{WSL_INTEROP\+x\}"; test ! -s \/init/u,
@@ -550,10 +559,10 @@ test("native Linux isolation CI proves the managed-worktree read-only rule again
     "kept-aside discard and restore delete user-edited content, so their tests must run on the macOS and Windows legs (#1725)");
   assert.match(platform, /bash scripts\/configure-ci-bubblewrap\.sh\r?\n          output=\$\(node --import tsx --test --test-reporter=tap --test-skip-pattern='real codex sandbox' apps\/runner\/src\/agent-control-sandbox-cli\.integration\.test\.ts < \/dev\/null\)\r?\n          printf '%s\\n' "\$output"\r?\n          if printf '%s' "\$output" \| grep -q '\^# skipped 0\$' && printf '%s' "\$output" \| grep -q '\^# pass 3\$'; then exit 0; fi/u,
     "the CLI must be proven from inside a network-off sandbox on the Linux leg, and all three cases must run (#3270)");
-  assert.match(platform, /bash scripts\/configure-ci-bubblewrap\.sh\r?\n          output=\$\(node --import tsx --test --test-reporter=tap --test-skip-pattern='real codex sandbox' apps\/runner\/src\/bwrap-temporary-directory\.integration\.test\.ts < \/dev\/null\)\r?\n          printf '%s\\n' "\$output"\r?\n          if printf '%s' "\$output" \| grep -q '\^# skipped 0\$' && printf '%s' "\$output" \| grep -q '\^# pass 2\$'; then exit 0; fi/u,
-    "a provider's TMPDIR must be proven writable under a real bwrap boundary on the Linux leg, and both cases must run (#4150)");
+  assert.match(platform, /bash scripts\/configure-ci-bubblewrap\.sh\r?\n          output=\$\(node --import tsx --test --test-reporter=tap --test-skip-pattern='real codex sandbox' apps\/runner\/src\/bwrap-temporary-directory\.integration\.test\.ts < \/dev\/null\)\r?\n          printf '%s\\n' "\$output"\r?\n          if printf '%s' "\$output" \| grep -q '\^# skipped 0\$' && printf '%s' "\$output" \| grep -q '\^# pass 4\$'; then exit 0; fi/u,
+    "all four TMPDIR and Bun storage cases must run under real bubblewrap on Linux (#4150, #5187)");
   assert.equal(platform.match(/grep -q '\^# skipped 0\$'/gu)?.length, 8,
-    "neither sandbox's enforcement test, the provider TMPDIR test, the network-off CLI test, the native adoption tests, nor the kept-aside removal tests may pass by skipping");
+    "neither sandbox's enforcement test, the provider TMPDIR and Bun storage tests, the network-off CLI test, the native adoption tests, nor the kept-aside removal tests may pass by skipping");
   assert.match(platform, /grep -q '\^# skipped 0\$'/u,
     "a host that cannot create a user namespace must fail the job rather than report skipped coverage");
 });

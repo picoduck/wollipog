@@ -5,7 +5,7 @@ import { validCampaignBudgetAuthority, type CampaignBudgetAuthority } from "./ca
 import { canonicalCampaignIssues } from "./campaign-issue-scope.js";
 import { campaignRepositoryLocation, type CampaignIssueRef } from "./campaign-work-ledger.js";
 import type { CampaignPublicationAdmissionFailure } from "./campaign-issue-publication.js";
-import type { ApprovalContext, GovernancePolicy, ParentControlDecisionPolicy, ParentControlMode, PendingApproval, WorkflowDecisionCategory, WorkflowDecisionResourceSnapshot } from "./index.js";
+import type { AutomationCampaign, ApprovalContext, GovernancePolicy, ParentControlDecisionPolicy, ParentControlMode, PendingApproval, WorkflowDecisionCategory, WorkflowDecisionResourceSnapshot } from "./index.js";
 import { isReleaseDecisionCategory } from "./release-decision.js";
 
 export type CampaignControlMode = "custom" | "full_control";
@@ -175,9 +175,14 @@ export interface CampaignAuthorityEvaluation {
   verifiedLocationId?: string;
 }
 
-const operations: CampaignAuthorityOperation[] = ["implementation_question", "pr_merge", "merged_branch_deletion",
+export const FULL_CONTROL_LAUNCH_OPERATIONS: readonly CampaignAuthorityOperation[] = ["implementation_question", "pr_merge", "merged_branch_deletion",
   "follow_up_issue_publication", "ui_evidence_approval", "issue_closure", "campaign_issue_scope", "ci_rerun",
   "question", "tool_approval", "policy_ask"];
+
+// Pre-v414 schedules must not silently gain CI reruns (#4915).
+export function scheduledOperations(campaign: AutomationCampaign) {
+  return campaign.fullControl?.operations ?? FULL_CONTROL_LAUNCH_OPERATIONS.filter(operation => operation !== "ci_rerun");
+}
 
 /** Category-level projection only. A concrete request still needs provenance, resource and
  * sensitive-effect evaluation; this value is never a consumable grant. `fullControlReviewExtensions`
@@ -203,25 +208,36 @@ export function campaignWorkflowOwner(control: CampaignControl | undefined, deci
   return validCampaignControl(control) && control.boundary.operations.includes(category) ? "orchestrator" : "human";
 }
 
+const bounded = (v: unknown, max: number) => typeof v === "string" && v.trim().length > 0 && v.length <= max && !/[\x00-\x1f\x7f]/u.test(v);
+
+/** Shared field checks for boundary validation and safe launch diagnostics. */
+export function campaignBoundaryFieldError(b: Pick<CampaignAuthorityBoundary, "repository" | "repositories" |
+  "objective" | "operations" | "delegatablePolicyIds">): "repository" | "objective" | "operations" | "delegatablePolicyIds" | null {
+  if (!bounded(b.repository, 256) || campaignRepositoryLocation(b.repository) === null ||
+      (b.repositories !== undefined && !validBoundaryRepositories(b.repositories, b.repository))) return "repository";
+  if (!bounded(b.objective, 4000)) return "objective";
+  if (!Array.isArray(b.operations) || b.operations.length > FULL_CONTROL_LAUNCH_OPERATIONS.length || new Set(b.operations).size !== b.operations.length ||
+      !b.operations.every((operation) => FULL_CONTROL_LAUNCH_OPERATIONS.includes(operation))) return "operations";
+  if (!Array.isArray(b.delegatablePolicyIds) || b.delegatablePolicyIds.length > 100 ||
+      new Set(b.delegatablePolicyIds).size !== b.delegatablePolicyIds.length ||
+      !b.delegatablePolicyIds.every((id) => bounded(id, 256))) return "delegatablePolicyIds";
+  return null;
+}
+
 export function validCampaignControl(value: unknown): value is CampaignControl {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const control = value as CampaignControl;
   if (control.mode === "custom") return Object.keys(control).every((key) => key === "mode");
   if (control.mode !== "full_control" || Object.keys(control).some((key) => !["mode", "boundary"].includes(key))) return false;
   const b = control.boundary;
-  const bounded = (v: unknown, max: number) => typeof v === "string" && v.trim().length > 0 && v.length <= max && !/[\x00-\x1f\x7f]/u.test(v);
   return Boolean(b && !Array.isArray(b) && b.version === 1 &&
     Object.keys(b).every((key) => ["version", "revision", "issueScopeRevision", "repository", "objective", "authorizedByUserId", "authorizedAt", "operations", "delegatablePolicyIds", "issueAuthority", "budgetAuthority", "evidenceAuthority", "repositories"].includes(key)) &&
+    campaignBoundaryFieldError(b) === null &&
     (b.issueAuthority === undefined || validIssueAuthority(b.issueAuthority, b)) &&
-    (b.repositories === undefined || typeof b.repository === "string" && validBoundaryRepositories(b.repositories, b.repository)) &&
     (b.budgetAuthority === undefined || validCampaignBudgetAuthority(b.budgetAuthority)) &&
-    Number.isSafeInteger(b.revision) && b.revision > 0 && bounded(b.repository, 256) && campaignRepositoryLocation(b.repository) !== null &&
+    Number.isSafeInteger(b.revision) && b.revision > 0 &&
     Number.isSafeInteger(b.issueScopeRevision) && b.issueScopeRevision > 0 &&
-    bounded(b.objective, 4000) && bounded(b.authorizedByUserId, 256) && Number.isSafeInteger(b.authorizedAt) && b.authorizedAt > 0 &&
-    Array.isArray(b.operations) && b.operations.length <= operations.length && new Set(b.operations).size === b.operations.length &&
-    b.operations.every((operation) => operations.includes(operation)) &&
-    Array.isArray(b.delegatablePolicyIds) && b.delegatablePolicyIds.length <= 100 &&
-    new Set(b.delegatablePolicyIds).size === b.delegatablePolicyIds.length && b.delegatablePolicyIds.every((id) => bounded(id, 256)) &&
+    bounded(b.authorizedByUserId, 256) && Number.isSafeInteger(b.authorizedAt) && b.authorizedAt > 0 &&
     (b.evidenceAuthority === undefined || campaignEvidenceAuthorityBound(b.evidenceAuthority, b)));
 }
 
@@ -336,13 +352,15 @@ export function campaignContainedOperation(request: PendingApproval, repositoryR
   return resolved.every(inside) && (evidence!.cwd === undefined || inside(evidence!.cwd));
 }
 
-/** Antigravity's native single-file tool selectors. */
+/** Antigravity's native single-file tool selectors. agy 1.5.x's CLI harness names its edit tool
+ * `edit_file`; earlier builds used the replace_* names. */
 export function antigravityFileOperationKind(toolName: string | undefined): "read" | "edit" | undefined {
   switch (toolName) {
     case "read_file":
     case "view_file":
       return "read";
     case "write_file":
+    case "edit_file":
     case "write_to_file":
     case "replace_file_content":
     case "multi_replace_file_content":

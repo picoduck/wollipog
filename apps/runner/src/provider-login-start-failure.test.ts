@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { PROVIDER_LOGIN_START_FAILURE } from "@wollipog/protocol";
+import { normalizeManagedProfileDirectoryDiagnostic, PROVIDER_LOGIN_START_FAILURE, PROVIDER_LOGIN_START_UNCERTAIN } from "@wollipog/protocol";
 import { ManagedProfileDirectoryError } from "./provider-profile-home.js";
 import { providerLoginStartFailure } from "./provider-login-start-failure.js";
 
@@ -17,12 +17,51 @@ test("only genuine landed errors emit fixed fields, omitting source fields and t
   }
 });
 
-test("lookalikes, wrapped causes, raw filesystem failures and unlanded producer variants stay generic", () => {
+test("native creation diagnostics, including uncertainty, reach the start response as fixed fields", () => {
+  const cases: Array<[ConstructorParameters<typeof ManagedProfileDirectoryError>, Record<string, string>]> = [
+    [["os_home", "may_have_changed", "identity_changed"], { component: "os_home", reason: "may_have_changed", failureReason: "identity_changed" }],
+    [["profiles_root", "may_have_changed"], { component: "profiles_root", reason: "may_have_changed" }],
+    [["os_home", "unsupported_acl"], { component: "os_home", reason: "unsupported_acl" }],
+    [["manager_root", "unsupported_layout"], { component: "manager_root", reason: "unsupported_layout" }],
+    [["profile_home", "already_exists"], { component: "profile_home", reason: "already_exists" }],
+    [["profile_home", "unsupported_helper"], { component: "profile_home", reason: "unsupported_helper" }],
+    [["manager_root", "identity_changed"], { component: "manager_root", reason: "identity_changed" }],
+  ];
+  for (const [args, expected] of cases) {
+    const error = Object.assign(new ManagedProfileDirectoryError(...args), {
+      message: "secret /private", cause: { token: "secret" }, path: "/private",
+      toJSON() { throw new Error("must not serialize exceptions"); },
+    });
+    assert.deepEqual(providerLoginStartFailure(error), {
+      error: expected.reason === "may_have_changed" ? PROVIDER_LOGIN_START_UNCERTAIN : PROVIDER_LOGIN_START_FAILURE,
+      directoryDiagnostic: { code: "managed_profile_directory", ...expected },
+    });
+  }
+});
+
+test("inconsistent variants stay generic, and uncertainty is never downgraded", () => {
+  // already_exists belongs to profile_home only; a failureReason without uncertainty is dropped.
+  assert.deepEqual(providerLoginStartFailure(new ManagedProfileDirectoryError("manager_root", "already_exists")),
+    { error: PROVIDER_LOGIN_START_FAILURE });
+  assert.deepEqual(providerLoginStartFailure(new ManagedProfileDirectoryError("manager_root", "wrong_owner", "symlink")),
+    { error: PROVIDER_LOGIN_START_FAILURE, directoryDiagnostic: { code: "managed_profile_directory", component: "manager_root", reason: "wrong_owner" } });
+  // An inconsistent or unknown optional reason is dropped; the uncertainty diagnostic survives the
+  // control plane's own normalization, which keeps its uncertainty guidance.
+  for (const failureReason of ["unsupported_helper", "secret /private"]) {
+    const result = providerLoginStartFailure(Object.assign(new ManagedProfileDirectoryError("os_home", "may_have_changed"), { failureReason }));
+    const expected = { code: "managed_profile_directory", component: "os_home", reason: "may_have_changed" };
+    assert.deepEqual(result, { error: PROVIDER_LOGIN_START_UNCERTAIN, directoryDiagnostic: expected });
+    assert.deepEqual(normalizeManagedProfileDirectoryDiagnostic(result.directoryDiagnostic), expected);
+  }
+  assert.deepEqual(providerLoginStartFailure(Object.assign(new ManagedProfileDirectoryError("os_home", "may_have_changed"),
+    { component: "secret /private" })), { error: PROVIDER_LOGIN_START_UNCERTAIN });
+});
+
+test("lookalikes, wrapped causes and raw filesystem failures stay generic", () => {
   const genuine = new ManagedProfileDirectoryError("manager_root", "wrong_owner");
   for (const error of [{ ...genuine }, genuine.toJSON(), new Error("secret /private", { cause: genuine }),
     Object.assign(new Error("ENOENT /private"), { code: "managed_profile_directory", component: "manager_root", reason: "wrong_owner" }),
-    Object.assign(new ManagedProfileDirectoryError("manager_root", "unavailable"), { reason: "may_have_changed" }),
-    Object.assign(new ManagedProfileDirectoryError("manager_root", "unavailable"), { component: "os_home" }),
+    Object.assign(new ManagedProfileDirectoryError("manager_root", "unavailable"), { component: "secret /private" }),
     "secret /private", undefined]) {
     assert.deepEqual(providerLoginStartFailure(error), { error: PROVIDER_LOGIN_START_FAILURE });
   }

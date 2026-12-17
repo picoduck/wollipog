@@ -22,12 +22,12 @@ function fakeProc(t: { after: (fn: () => void) => void }) {
   t.after(() => rmSync(root, { recursive: true, force: true }));
   mkdirSync(join(root, "sys/kernel/random"), { recursive: true });
   writeFileSync(join(root, "sys/kernel/random/boot_id"), `${BOOT}\n`);
-  const add = (pid: number, options: { uid?: [number, number]; env?: string[]; start?: string; command?: string; environ?: "directory"; stat?: "directory"; state?: string; ppid?: number }) => {
+  const add = (pid: number, options: { uid?: [number, number]; env?: string[]; start?: string; command?: string; environ?: "directory"; stat?: "directory"; state?: string; ppid?: number; flags?: number }) => {
     const dir = join(root, String(pid));
     mkdirSync(dir);
     const [real, effective] = options.uid ?? [UID, UID];
     writeFileSync(join(dir, "status"), `Name:\tx\nUid:\t${real}\t${effective}\t${effective}\t${effective}\n`);
-    const fields = [options.state ?? "S", String(options.ppid ?? 1), ...Array.from({ length: 17 }, () => "0"), options.start ?? "4242", "0"];
+    const fields = [options.state ?? "S", String(options.ppid ?? 1), "0", "0", "0", "0", String(options.flags ?? 0), ...Array.from({ length: 12 }, () => "0"), options.start ?? "4242", "0"];
     if (options.stat === "directory") mkdirSync(join(dir, "stat"));
     else writeFileSync(join(dir, "stat"), `${pid} (${options.command ?? "node"}) ${fields.join(" ")}\n`);
     if (options.environ === "directory") mkdirSync(join(dir, "environ"));
@@ -281,4 +281,38 @@ test("versioned cgroup evidence proves replacement and PID reuse without scannin
     { ...evidence, containment: { ...containment, bootId: OTHER_BOOT } }, { ...evidence, containment: undefined } ]) {
     assert.equal(isLeaseProcessEvidence(bad), false, JSON.stringify(bad));
   }
+});
+
+test("linuxLeaseProcessProbe skips PF_KTHREAD kernel threads without reading their status or environ", { skip: process.platform !== "linux" }, (t) => {
+  const proc = fakeProc(t);
+  proc.add(200, { flags: 0x00200000, environ: "directory", command: "kworker/0:0" });
+  proc.add(201, { env: ["PATH=/bin", `${PROVIDER_HOME_RUNNER_MARKER_ENV}=${MARKER}`] });
+  const probe = linuxLeaseProcessProbe(proc.root, UID, 300)!;
+  assert.deepEqual(probe.scan(MARKER, "100"), { marked: [201], uninspectable: [] });
+});
+
+test("wholeTreeOnly and diagnostics:false skip process scans and boundary-member lookups", () => {
+  const containment = { kind: "linux-cgroup-v2" as const, bootId: BOOT, mountRoot: "/", cgroupPath: "runner/providers", inode: "1234" };
+  const legacyEvidence = { bootId: BOOT, startTime: "777", marker: MARKER };
+  const cgroupEvidence = { version: 2 as const, bootId: BOOT, startTime: "777", marker: MARKER, containment };
+  let scanCalls = 0;
+  let boundaryMemberCalls = 0;
+  const probe: LeaseProcessProbe = {
+    bootId: () => BOOT,
+    startTime: () => null,
+    containment: () => "populated",
+    scan: () => { scanCalls++; return { marked: [], uninspectable: [] }; },
+    boundaryMember: () => { boundaryMemberCalls++; return undefined; },
+  };
+
+  assert.deepEqual(
+    proveLeaseAbandoned(legacyEvidence, 101, probe, { wholeTreeOnly: true, diagnostics: false }),
+    { proven: false, reason: "boundary_unverifiable" },
+  );
+  assert.deepEqual(
+    proveLeaseAbandoned(cgroupEvidence, 101, probe, { wholeTreeOnly: true, diagnostics: false }),
+    { proven: false, reason: "boundary_populated" },
+  );
+  assert.equal(scanCalls, 0, "wholeTreeOnly never invokes /proc marker scans");
+  assert.equal(boundaryMemberCalls, 0, "diagnostics:false never scans /proc for boundary members");
 });

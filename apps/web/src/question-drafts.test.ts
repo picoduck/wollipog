@@ -198,5 +198,113 @@ test("serialized escaping and metadata count toward the individual and total sto
   storeQuestionDrafts("second", key("second"), { note: { kind: "entry", value: "b".repeat(110000) } });
   raw = data.get(`wollipog:question-drafts:v1:${scope}`)!;
   assert.ok(raw.length <= 200000);
+  assert.equal(JSON.parse(raw).length, 1);
   assert.deepEqual(JSON.parse(raw).map((entry: { sessionId: string }) => entry.sessionId), ["second"]);
+});
+
+test("2,000-session snapshot triggers at most one sessionStorage.getItem per scope and zero on unchanged upserts (#5192)", () => {
+  const scope = "snapshot-2000-perf";
+  let getItemCalls = 0;
+  const countingStorage = {
+    getItem: (key: string) => {
+      getItemCalls += 1;
+      return data.get(key) ?? null;
+    },
+    setItem: (key: string, value: string) => data.set(key, value),
+    removeItem: (key: string) => data.delete(key),
+  };
+  Object.defineProperty(window, "sessionStorage", { configurable: true, value: countingStorage });
+  try {
+    const store = new Store({ name: "inbox" }, undefined, scope);
+    const sessions: SessionView[] = Array.from({ length: 2_000 }, (_, index) => ({
+      id: `s-${index}`,
+      status: index === 0 ? "input_required" : "running",
+      title: `Session ${index}`,
+      pendingApproval: index === 0 ? request : null,
+      messageCount: 1,
+      updatedAt: 1000 + index,
+      lastEventAt: 1000 + index,
+    } as SessionView));
+
+    store.dispatch({ type: "msg", msg: { type: "snapshot", runners: [], boxes: [], sessions } });
+    assert.ok(getItemCalls <= 1, `expected at most 1 sessionStorage.getItem during 2,000-session snapshot, got ${getItemCalls}`);
+
+    // Save a durable draft on s-0, then stream 200 upserts with unchanged approvals.
+    const key = questionDraftIdentity(request.requestId, questions, request.occurrenceId, undefined, scope);
+    storeQuestionDrafts("s-0", key, { target: { kind: "choice", labels: ["Staging"] } });
+    getItemCalls = 0;
+
+    for (let index = 0; index < 200; index += 1) {
+      const target = sessions[index % 20]!;
+      store.dispatch({
+        type: "msg",
+        msg: {
+          type: "session_upsert",
+          session: {
+            ...target,
+            pendingApproval: target.pendingApproval ? JSON.parse(JSON.stringify(target.pendingApproval)) as PendingApproval : null,
+            messageCount: target.messageCount + index + 1,
+            preview: `Delta ${index}`,
+            updatedAt: 5000 + index,
+            lastEventAt: 5000 + index,
+          },
+        },
+      });
+    }
+    assert.equal(getItemCalls, 0, "upserts for sessions without drafts or unchanged approvals must not read sessionStorage");
+    assert.equal(storedQuestionDrafts("s-0", key).target?.kind, "choice");
+
+    // Resolving s-0's approval still retires its draft using the in-memory cache (0 storage reads).
+    store.dispatch({
+      type: "msg",
+      msg: {
+        type: "session_upsert",
+        session: { ...sessions[0]!, status: "running", pendingApproval: null },
+      },
+    });
+    assert.equal(getItemCalls, 0, "retiring a cached draft must not re-read sessionStorage");
+    assert.equal(data.has(`wollipog:question-drafts:v1:${scope}`), false, "resolved question draft is removed from storage");
+    assert.deepEqual(storedQuestionDrafts("s-0", key), {});
+  } finally {
+    Object.defineProperty(window, "sessionStorage", { configurable: true, value: browserStorage });
+  }
+});
+
+test("an empty snapshot warms the question-draft cache so the first approval-free upsert reads storage zero times (#5192)", () => {
+  const scope = "empty-snapshot-warm-cache";
+  let getItemCalls = 0;
+  const countingStorage = {
+    getItem: (key: string) => {
+      getItemCalls += 1;
+      return data.get(key) ?? null;
+    },
+    setItem: (key: string, value: string) => data.set(key, value),
+    removeItem: (key: string) => data.delete(key),
+  };
+  Object.defineProperty(window, "sessionStorage", { configurable: true, value: countingStorage });
+  try {
+    const store = new Store({ name: "inbox" }, undefined, scope);
+    store.dispatch({ type: "msg", msg: { type: "snapshot", runners: [], boxes: [], sessions: [] } });
+    assert.equal(getItemCalls, 1, "empty snapshot warms the scope cache once");
+
+    getItemCalls = 0;
+    store.dispatch({
+      type: "msg",
+      msg: {
+        type: "session_upsert",
+        session: {
+          id: "s-first",
+          status: "running",
+          title: "First Live Session",
+          pendingApproval: null,
+          messageCount: 1,
+          updatedAt: 1000,
+          lastEventAt: 1000,
+        } as SessionView,
+      },
+    });
+    assert.equal(getItemCalls, 0, "first approval-free upsert after an empty snapshot must not read sessionStorage");
+  } finally {
+    Object.defineProperty(window, "sessionStorage", { configurable: true, value: browserStorage });
+  }
 });

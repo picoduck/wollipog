@@ -5,8 +5,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { after, before, beforeEach, test } from "node:test";
-import type { AcpMcpStdioServer, AcpRuntimeCapabilities, AgentCapabilities, AgentDefinition, AntigravitySetupView, SessionConfig, SessionEventPayload, SessionLaunchSpec } from "@wollipog/protocol";
-import { campaignContainedOperation, HUMAN_ONLY_PARENT_CONTROL_POLICY, PROTOCOL_VERSION, resolveCampaignAuthority, WOLLIPOG_AGENT_ACTOR_SESSION_HEADER } from "@wollipog/protocol";
+import type { AcpMcpStdioServer, AcpRuntimeCapabilities, AgentDefinition, AntigravitySetupView, SessionConfig, SessionEventPayload, SessionLaunchSpec } from "@wollipog/protocol";
+import { ANTIGRAVITY_FULL_PERMISSIONS_MODE, campaignContainedOperation, HUMAN_ONLY_PARENT_CONTROL_POLICY, PROTOCOL_VERSION, resolveCampaignAuthority, WOLLIPOG_AGENT_ACTOR_SESSION_HEADER } from "@wollipog/protocol";
 import { agentControlTokenPath, markAgentControlCredentialReady, provisionAgentControl, relayAgentControlRequest, removeAgentControlFiles } from "./agent-control.js";
 import { AGENT_CONTROL_RELAY_KEY_ENV, AGENT_CONTROL_RELAY_KEY_FILE_ENV, AgentControlRelaySockets } from "./agent-control-relay.js";
 import { negotiateAcpInitialize } from "./acp-contract.js";
@@ -32,7 +32,9 @@ import {
 import { effectiveAcpCompatibility } from "./session-manager.js";
 import { AntigravitySetupSupervisor, antigravityCredentialContext } from "./antigravity-setup.js";
 import { AcpDriver } from "./drivers/acp-driver.js";
-import type { DriverOptions } from "./drivers/driver.js";
+import type { AcpSessionState, DriverOptions } from "./drivers/driver.js";
+import { MANAGED_WORKTREE_BRANCH_SWITCH_REFUSAL, MANAGED_WORKTREE_ESCAPE_REFUSAL,
+  MANAGED_WORKTREE_UNINSPECTABLE_REFUSAL } from "./managed-worktree-protection.js";
 import { spawnAgent } from "./spawn.js";
 
 // Google's CLI is the credential-free fixture fixtures/antigravity/fake-agy.mjs, which models the
@@ -288,7 +290,7 @@ interface Observed {
   stderr: string[];
   auth: string[];
   acp: AcpRuntimeCapabilities[];
-  state: Array<{ capabilities: AgentCapabilities; config: SessionConfig }>;
+  state: AcpSessionState[];
   handoffDelivered: number;
   providerTurns: Array<["started" | "settled", string]>;
 }
@@ -300,12 +302,13 @@ function launchDriver(
   cwd: string,
   resumeId?: string,
   overrides: { layeredEnv?: Record<string, string>; deadlines?: { handshakeMs: number; sessionMs: number }; config?: SessionConfig;
-    campaignOperationAttestation?: true;
+    campaignOperationAttestation?: true; agentControlServerName?: string;
     resolveLaunch?: AcpCompatibility["resolveLaunch"]; sessionContext?: DriverOptions["acpSessionContext"];
     fixtureIsolation?: DriverOptions["isolation"];
     appArmorFix?: (executable: string | undefined) => string | undefined; handoff?: string;
     appArmorRestrictsUserNamespaces?: boolean;
-    handoffRecordFails?: boolean; providerTurnSettleMs?: number;
+    handoffRecordFails?: boolean; providerTurnSettleMs?: number; resumedConversationCwd?: string;
+    managedWorktreeProtections?: DriverOptions["managedWorktreeProtections"];
     onEvent?: (event: SessionEventPayload) => void } = {},
 ): { driver: AcpDriver; seen: Observed } {
   const context = antigravityCredentialContext();
@@ -323,9 +326,12 @@ function launchDriver(
     cwd,
     config: overrides.config ?? {},
     acpSessionContext: overrides.sessionContext,
+    ...(overrides.agentControlServerName ? { acpAgentControlServerName: overrides.agentControlServerName } : {}),
     ...(overrides.handoff ? { acpConversationHandoff: overrides.handoff } : {}),
+    ...(overrides.resumedConversationCwd ? { acpResumedConversationCwd: overrides.resumedConversationCwd } : {}),
     context: { kind: "native" },
     isolation: overrides.fixtureIsolation,
+    managedWorktreeProtections: overrides.managedWorktreeProtections,
     ...(resumeId ? { resumeId } : {}),
   };
   const driver = new AcpDriver(options, {
@@ -338,7 +344,7 @@ function launchDriver(
     onProviderInitiatedTurn: (state: "started" | "settled", id: string) => seen.providerTurns.push([state, id]),
     onAuthStatus: (status: string) => seen.auth.push(status),
     onAcpCapabilities: (capabilities: AcpRuntimeCapabilities) => seen.acp.push(capabilities),
-    onAcpSessionState: (update: { capabilities: AgentCapabilities; config: SessionConfig }) => seen.state.push(update),
+    onAcpSessionState: (update: AcpSessionState) => seen.state.push(update),
     onConversationHandoffDelivered: () => {
       seen.handoffDelivered += 1;
       if (overrides.handoffRecordFails) throw new Error("EIO: metadata write failed");
@@ -829,6 +835,123 @@ test("opted-in Antigravity attests only bounded effects from the ACP permission 
   assert.ok(seen.stderr.every((line) => !/private-(terminal-id|field-name|field-value)/u.test(line)));
 });
 
+test("Full Control allows its own Agent Control MCP calls once and still delegates every other tool", {
+  skip: process.platform === "win32", timeout: 20_000,
+}, async () => {
+  signIn();
+  const cwd = realpathSync.native(mkdtempSync(join(root, "own-agent-control-")));
+  const inside = join(cwd, "source.ts");
+  writeFileSync(inside, "fixture");
+  const own = "wollipog0123456789abcdef";
+  // A configured server literally named "wollipog" and an unrelated one sit beside the runner's own.
+  const sessionContext = resolveAcpSessionContext({ runner: [
+    { type: "stdio", name: "wollipog", command: process.execPath },
+    { type: "stdio", name: "other", command: process.execPath },
+    { type: "stdio", name: own, command: process.execPath },
+  ] });
+  const launch = () => launchDriver(setup({ executable: { path: agy } }), PROVIDER, cwd, undefined,
+    { campaignOperationAttestation: true, sessionContext, agentControlServerName: own });
+  const ownCalls = [
+    { title: "MCP Tool get_session on Wollipog", name: `mcp_${own}_get_session`, kind: "other", input: {} },
+    { title: "MCP Tool run_campaign_command", name: "call_mcp_tool", kind: "execute",
+      input: { ServerName: own, ToolName: "run_campaign_command", Arguments: { command: "pnpm test" } } },
+  ];
+  const { driver, seen } = launch();
+  await driver.initialize();
+  await driver.newSession(cwd);
+  const ask = (fixture: object) => driver.prompt(`Fixture permission ${JSON.stringify(fixture)}`);
+  async function delegated(fixture: object) {
+    const from = seen.events.length;
+    const turn = ask(fixture);
+    const request = await waitFor(() => seen.events.slice(from).find((event) => event.kind === "permission_request"));
+    assert.equal(request.requestSource, "provider_tool");
+    assert.equal(driver.resolvePermission(request.requestId, "deny"), true);
+    assert.equal(await turn, "end_turn");
+    return { ...request, kind: "permission" as const };
+  }
+
+  for (const fixture of ownCalls) {
+    const from = seen.events.length;
+    let settled = false;
+    const turn = ask(fixture).finally(() => { settled = true; });
+    const asked = await waitFor(() =>
+      seen.events.slice(from).find((event) => event.kind === "permission_request") ?? (settled ? null : undefined));
+    if (asked) driver.resolvePermission(asked.requestId, "deny");
+    assert.equal(await turn, "end_turn");
+    assert.equal(asked, null, `${fixture.name} reached campaign policy`);
+    assert.ok(seen.events.slice(from).some((event) => event.kind === "tool_call_update" && event.status === "completed"),
+      fixture.name);
+  }
+  assert.ok(!seen.stderr.some((line) => line.includes("lacks containment evidence")));
+
+  for (const fixture of [
+    { title: "MCP Tool get_session on Wollipog", name: "mcp_wollipog_get_session", kind: "other", input: {} },
+    { title: "MCP Tool get_session on Wollipog", name: "mcp_other_get_session", kind: "other", input: {} },
+    { title: "MCP Tool get_session on Wollipog", name: `mcp_${own}0_get_session`, kind: "other", input: {} },
+    { title: "MCP Tool get_session on Wollipog", name: `mcp_${own}_get_session`, kind: "execute", input: {} },
+    { ...ownCalls[0], permissionTool: { locations: [{ path: inside }] } },
+    { title: "MCP Tool get_session", name: "call_mcp_tool", kind: "execute",
+      input: { ServerName: "wollipog", ToolName: "get_session", Arguments: {} } },
+    { title: "MCP Tool get_session", name: "call_mcp_tool", kind: "execute",
+      input: { ServerName: own, ToolName: "get_session", Arguments: {}, Extra: true } },
+    { title: `mcp_${own}_get_session`, name: "unknown_tool", kind: "other", input: {} },
+  ]) {
+    const request = await delegated(fixture);
+    assert.equal(request.context?.operation, undefined, fixture.name);
+    assert.equal(campaignContainedOperation(request, cwd), false, fixture.name);
+    assert.ok(seen.stderr.some((line) => line.startsWith(`Antigravity permission ${request.requestId} lacks containment evidence:`)),
+      fixture.name);
+  }
+
+  // Shell and file attestation are unchanged beside the exemption.
+  const view = await delegated({ title: "Read source.ts", name: "view_file", kind: "read", input: { AbsolutePath: inside, StartLine: 1 } });
+  assert.equal(view.context?.toolName, "view_file");
+  assert.equal(view.context?.operation?.filesystem?.targets[0]?.resolvedPath, inside);
+  assert.equal(campaignContainedOperation(view, cwd), true);
+  const command = await delegated({ title: "pwd", name: "run_command", kind: "execute",
+    input: { CommandLine: "pwd", Cwd: cwd, Blocking: true } });
+  assert.equal(command.context?.toolName, "run_command");
+  assert.deepEqual(command.context?.operation?.filesystem?.cwd, cwd);
+  assert.equal(campaignContainedOperation(command, cwd), true);
+  const chained = await delegated({ title: "chain", name: "run_command", kind: "execute",
+    input: { CommandLine: "pwd && node script.js", Cwd: cwd, Blocking: true } });
+  assert.equal(campaignContainedOperation(chained, cwd), false);
+  driver.dispose();
+
+  // The exemption answers only with allow once. A lasting grant stays with campaign policy.
+  process.env.FAKE_AGY_MODE = "allow_always_only";
+  const lasting = launch();
+  await lasting.driver.initialize();
+  await lasting.driver.newSession(cwd);
+  const from = lasting.seen.events.length;
+  const turn = lasting.driver.prompt(`Fixture permission ${JSON.stringify(ownCalls[0])}`);
+  const request = await waitFor(() => lasting.seen.events.slice(from).find((event) => event.kind === "permission_request"));
+  assert.equal(request.requestSource, "provider_tool");
+  assert.equal(lasting.driver.resolvePermission(request.requestId, "deny"), true);
+  assert.equal(await turn, "end_turn");
+});
+
+test("without a registered own server, Full Control delegates a call named for the provisioned server", {
+  skip: process.platform === "win32", timeout: 15_000,
+}, async () => {
+  signIn();
+  const cwd = realpathSync.native(mkdtempSync(join(root, "unregistered-agent-control-")));
+  const own = "wollipog0123456789abcdef";
+  // The launch names its server, but the session context omitted it, so the name was never registered.
+  const { driver, seen } = launchDriver(setup({ executable: { path: agy } }), PROVIDER, cwd, undefined,
+    { campaignOperationAttestation: true, agentControlServerName: own,
+      sessionContext: resolveAcpSessionContext({ runner: [{ type: "stdio", name: "other", command: process.execPath }] }) });
+  await driver.initialize();
+  await driver.newSession(cwd);
+  const turn = driver.prompt(`Fixture permission ${JSON.stringify(
+    { title: "MCP Tool get_session", name: `mcp_${own}_get_session`, kind: "other", input: {} })}`);
+  const request = await waitFor(() => seen.events.find((event) => event.kind === "permission_request"));
+  assert.equal(request.requestSource, "provider_tool");
+  assert.equal(request.context?.operation, undefined);
+  assert.equal(driver.resolvePermission(request.requestId, "deny"), true);
+  assert.equal(await turn, "end_turn");
+});
+
 test("Antigravity recovers a missing cwd only from consistent earlier updates for the active ACP call", {
   skip: process.platform === "win32", timeout: 15_000,
 }, async () => {
@@ -907,6 +1030,165 @@ test("Antigravity recovers a missing cwd only from consistent earlier updates fo
   assert.equal((await request(saturated)).context?.operation, undefined, "a partial request still needs matching evidence");
 });
 
+// agy 1.5.29's run_command has no Cwd: it runs where its conversation was created. This is the exact
+// frame Full Control live check #4973 Step 3 denied ("missing Cwd").
+const AGY_1_5_29_PWD = { CommandLine: "pwd", WaitMsBeforeAsync: 5000, toolSummary: "Print working directory" };
+
+for (const mode of ["default", ANTIGRAVITY_FULL_PERMISSIONS_MODE.id, "auto", "worktree-auto", "campaign"] as const) {
+  test(`Antigravity protects the pinned worktree before handling ${mode} permissions`, {
+    skip: process.platform === "win32", timeout: 15_000,
+  }, async () => {
+    signIn();
+    const cwd = realpathSync.native(mkdtempSync(join(root, "pinned-worktree-")));
+    const other = realpathSync.native(mkdtempSync(join(root, "other-worktree-")));
+    const worktreeAuto = mode === "worktree-auto";
+    const { driver, seen } = launchDriver(setup({ executable: { path: agy } }), worktreeAuto ? BWRAP : PROVIDER, cwd, undefined, {
+      config: { permissionMode: mode === "campaign" ? "default" : worktreeAuto ? "auto" : mode },
+      ...(worktreeAuto ? {
+        appArmorRestrictsUserNamespaces: true,
+        fixtureIsolation: { backend: "bwrap", command: "bwrap", args: [], network: "inherit",
+          antigravityTerminalHelper: join(root, "bin"),
+          protectedWorktree: { parent: dirname(cwd), path: cwd, gitWritableRoots: [] } },
+      } : {}),
+      ...(mode === "campaign" ? { campaignOperationAttestation: true } : {}),
+      managedWorktreeProtections: () => [
+        { worktreePath: cwd, repoPath: root, pinnedBranch: "agent/session" },
+        { worktreePath: other, repoPath: root },
+      ],
+    });
+    await driver.initialize();
+    await driver.newSession(cwd);
+
+    async function command(input: object, { refusal, priorUpdates, permissionTool, autoAllows = false }: {
+      refusal?: string; priorUpdates?: object[]; permissionTool?: object; autoAllows?: boolean;
+    } = {}) {
+      const eventStart = seen.events.length;
+      const stderrStart = seen.stderr.length;
+      const turn = driver.prompt(`Fixture permission ${JSON.stringify({ input, priorUpdates, permissionTool })}`);
+      let finished = false;
+      const markFinished = () => { finished = true; };
+      void turn.then(markFinished, markFinished);
+      const result = await waitFor(() => finished ? "finished" : seen.events.slice(eventStart)
+        .find((event) => event.kind === "permission_request"));
+      const expectCard = !refusal && !autoAllows && mode !== ANTIGRAVITY_FULL_PERMISSIONS_MODE.id;
+      if (result !== "finished") {
+        assert.equal(driver.resolvePermission(result.requestId, expectCard ? "allow" : "deny"), true);
+      }
+      assert.equal(await turn, "end_turn");
+      assert.equal(result !== "finished", expectCard, "a veto must bypass the permission card");
+      assert.deepEqual(calls().filter(({ method }) => method === "permission_response").at(-1)?.outcome,
+        { outcome: "selected", optionId: refusal ? "deny" : "allow" });
+      if (refusal) assert.ok(seen.stderr.slice(stderrStart).includes(refusal));
+    }
+
+    const branchRefusal = { refusal: MANAGED_WORKTREE_BRANCH_SWITCH_REFUSAL };
+    await command({ CommandLine: "git checkout -b topic", Cwd: cwd }, branchRefusal);
+    await command({ ...AGY_1_5_29_PWD, CommandLine: "git switch topic" }, branchRefusal);
+    const rename = { CommandLine: "git branch -m topic", Blocking: true };
+    await command(rename, { ...branchRefusal, priorUpdates: [{ rawInput: { ...rename, Cwd: cwd } }] });
+    await command({ CommandLine: "git switch -c topic", Cwd: other });
+    await command({ CommandLine: `cd '${root}' && pwd`, Cwd: cwd });
+    await command({ CommandLine: `cd '${root}' && cd '${cwd}' && git switch topic`, Cwd: cwd }, branchRefusal);
+    await command({ CommandLine: "git checkout -- file.txt", Cwd: cwd }, { autoAllows: worktreeAuto });
+    await command({ CommandLine: "git status", Cwd: cwd }, { autoAllows: worktreeAuto });
+
+    if (mode === ANTIGRAVITY_FULL_PERMISSIONS_MODE.id) {
+      const switchBranch = { CommandLine: "git switch topic", Cwd: cwd };
+      const observedSwitch = { ...branchRefusal, priorUpdates: [{ rawInput: switchBranch }] };
+      await command({ Cwd: cwd }, observedSwitch);
+      await command(switchBranch, { ...observedSwitch, permissionTool: { name: null } });
+      await command(switchBranch, { ...branchRefusal, priorUpdates: [], permissionTool: { name: null } });
+      const unnamed = { priorUpdates: [], permissionTool: { name: null, kind: null } };
+      await command(switchBranch, { ...branchRefusal, ...unnamed });
+      await command({ ...switchBranch, Cwd: other }, unnamed);
+      await command(switchBranch, { ...observedSwitch, permissionTool: { rawInput: null } });
+      await command({ Cwd: cwd }, { refusal: MANAGED_WORKTREE_UNINSPECTABLE_REFUSAL });
+      await command({ CommandLine: `cd '${root}'`, Cwd: cwd, RunPersistent: true },
+        { refusal: MANAGED_WORKTREE_ESCAPE_REFUSAL });
+    }
+  });
+}
+
+test("Full Control attests agy 1.5.29's Cwd-less command in the conversation's own folder only", {
+  skip: process.platform === "win32", timeout: 25_000,
+}, async () => {
+  signIn();
+  const cwd = realpathSync.native(mkdtempSync(join(root, "session-cwd-")));
+  const inside = join(cwd, "source.ts");
+  writeFileSync(inside, "fixture");
+  async function request(driver: AcpDriver, seen: Observed, input: object) {
+    const from = seen.events.length;
+    const turn = driver.prompt(`Fixture permission ${JSON.stringify({ name: "run_command", kind: "execute", input, title: "pwd" })}`);
+    const permission = await waitFor(() => seen.events.slice(from).find((event) => event.kind === "permission_request"));
+    assert.equal(permission.requestSource, "provider_tool");
+    assert.equal(driver.resolvePermission(permission.requestId, "deny"), true);
+    assert.equal(await turn, "end_turn");
+    return { ...permission, kind: "permission" as const };
+  }
+  const { driver, seen } = launchDriver(setup({ executable: { path: agy } }), PROVIDER, cwd, undefined,
+    { campaignOperationAttestation: true });
+  await driver.initialize();
+  const sessionId = await driver.newSession(cwd);
+
+  for (const input of [AGY_1_5_29_PWD, { ...AGY_1_5_29_PWD, NotificationTimeoutSeconds: 30 },
+    { ...AGY_1_5_29_PWD, CommandLine: "cat source.ts" }]) {
+    const permitted = await request(driver, seen, input);
+    const operation = permitted.context?.operation;
+    assert.equal(operation?.kind === "command" && operation.cwd, cwd);
+    assert.equal(operation?.kind === "command" && operation.cwdSource, "acp_session");
+    assert.equal(operation?.filesystem?.cwd, cwd);
+    assert.ok(campaignContainedOperation(permitted, cwd), input.CommandLine);
+    assert.ok(seen.stderr.includes(`Antigravity permission ${permitted.requestId} attested cwd from its conversation's working directory. ` +
+      "Cwd in permission frame: absent. Cwd in matched tool update: absent."));
+  }
+  // Chains, redirections, scripts, network, forge and outside paths stay unproven in that folder.
+  for (const command of ["pwd && cat /etc/passwd", "cat source.ts > copy.ts", "node script.js", "curl https://example.invalid",
+    "gh pr view", "git push", "cat /etc/passwd", "cat ../outside.ts"]) {
+    const refused = await request(driver, seen, { ...AGY_1_5_29_PWD, CommandLine: command });
+    assert.equal(campaignContainedOperation(refused, cwd), false, command);
+  }
+  // Execution selectors and other Cwd-less shapes keep today's refusal.
+  for (const [input, reason] of [
+    [{ ...AGY_1_5_29_PWD, IsDaemon: true }, "unsupported execution selector (IsDaemon)"],
+    [{ ...AGY_1_5_29_PWD, BypassSandbox: false }, "unsupported execution selector (BypassSandbox)"],
+    [{ ...AGY_1_5_29_PWD, NotificationTimeoutSeconds: "30" }, "unexpected command argument or invalid metadata"],
+    [{ ...AGY_1_5_29_PWD, WaitMsBeforeAsync: "5000" }, "missing Cwd"],
+    [{ CommandLine: "pwd", toolSummary: "Print working directory" }, "missing Cwd"],
+    [{ CommandLine: "pwd", Blocking: true, WaitMsBeforeAsync: 0, explanation: "Inspect" }, "missing Cwd"],
+  ] as const) {
+    const refused = await request(driver, seen, input);
+    assert.equal(refused.context?.operation?.filesystem, undefined, JSON.stringify(input));
+    assert.ok(seen.stderr.some((line) => line.startsWith(
+      `Antigravity permission ${refused.requestId} lacks containment evidence: ${reason}.`)), reason);
+  }
+  // An explicit Cwd still wins over the conversation's folder.
+  const elsewhere = await request(driver, seen, { ...AGY_1_5_29_PWD, Cwd: root });
+  assert.equal(elsewhere.context?.operation?.kind === "command" && elsewhere.context.operation.cwd, root);
+  assert.equal(campaignContainedOperation(elsewhere, cwd), false);
+  driver.dispose();
+
+  // agy keeps a resumed conversation in the folder it was created in. Only a recorded match vouches.
+  const unknown = launchDriver(setup({ executable: { path: agy } }), PROVIDER, cwd, sessionId, { campaignOperationAttestation: true });
+  await unknown.driver.initialize();
+  await unknown.driver.newSession(cwd);
+  const unrecorded = await request(unknown.driver, unknown.seen, AGY_1_5_29_PWD);
+  assert.equal(unrecorded.context?.operation?.filesystem, undefined);
+  assert.ok(unknown.seen.stderr.includes(`Antigravity permission ${unrecorded.requestId} lacks containment evidence: missing Cwd. ` +
+    "Cwd in permission frame: absent. Cwd in matched tool update: absent."));
+  unknown.driver.dispose();
+  const moved = launchDriver(setup({ executable: { path: agy } }), PROVIDER, cwd, sessionId,
+    { campaignOperationAttestation: true, resumedConversationCwd: root });
+  await moved.driver.initialize();
+  await moved.driver.newSession(cwd);
+  assert.equal((await request(moved.driver, moved.seen, AGY_1_5_29_PWD)).context?.operation?.filesystem, undefined);
+  moved.driver.dispose();
+  const recorded = launchDriver(setup({ executable: { path: agy } }), PROVIDER, cwd, sessionId,
+    { campaignOperationAttestation: true, resumedConversationCwd: cwd });
+  await recorded.driver.initialize();
+  await recorded.driver.newSession(cwd);
+  assert.ok(campaignContainedOperation(await request(recorded.driver, recorded.seen, AGY_1_5_29_PWD), cwd));
+});
+
 test("Antigravity tool IDs deduplicate updates within a conversation and differ across conversations", async () => {
   signIn();
   const cwd = mkdtempSync(join(root, "worktree-"));
@@ -972,6 +1254,7 @@ test("Auto Mode is restored on resume and falls back visibly when Antigravity wi
   await fallback.driver.initialize();
   assert.equal(await fallback.driver.newSession(cwd), id);
   assert.equal(fallback.seen.state.at(-1)?.config.permissionMode, "default");
+  assert.equal(fallback.seen.state.at(-1)?.antigravityAutoFallback, true);
   assert.ok(fallback.seen.state.at(-1)?.capabilities.permissionModes?.includes("antigravity-full-permissions"),
     "Full Permissions Mode stays available where Auto is not");
   const warning = fallback.seen.events.find((event) => event.kind === "error" && event.nonFatal &&
@@ -984,6 +1267,10 @@ test("Auto Mode is restored on resume and falls back visibly when Antigravity wi
   fallback.driver.resolvePermission(request.requestId, "deny");
   assert.equal(await prompt, "end_turn");
   assert.equal(existsSync(join(cwd, "fixture-command-ran")), false);
+  await fallback.driver.setConfig({ permissionMode: "plan" });
+  await fallback.driver.setConfig({ permissionMode: "default" });
+  assert.equal(fallback.seen.state.at(-1)?.config.permissionMode, "default");
+  assert.equal(fallback.seen.state.at(-1)?.antigravityAutoFallback, undefined, "an explicit mode change supersedes the fallback");
 });
 
 test("where AppArmor withholds Auto, the warning carries the exact host command for the agy this session launched", async () => {
@@ -1117,6 +1404,91 @@ for (const nativeMode of ["auto_unavailable", "auto_sandbox_denied", "auto_exec_
   });
 }
 
+test("Worktree Auto approves agy 1.5.29's contained native edit and Cwd-less command without a prompt", { timeout: 15_000 }, async () => {
+  signIn();
+  process.env.FAKE_AGY_MODE = "auto_unavailable,worktree_auto_fixture";
+  const cwd = realpathSync.native(mkdtempSync(join(root, "worktree-")));
+  writeFileSync(join(cwd, "tracked.txt"), "base\n");
+  const { driver, seen } = launchDriver(setup({ executable: { path: agy } }), BWRAP, cwd, undefined, {
+    config: { permissionMode: "auto" },
+    fixtureIsolation: { backend: "bwrap", command: "bwrap", args: [], network: "inherit",
+      antigravityTerminalHelper: join(root, "bin"),
+      protectedWorktree: { parent: dirname(cwd), path: cwd, gitWritableRoots: [] } },
+  });
+  await driver.initialize();
+  await driver.newSession(cwd);
+  assert.ok(seen.events.some((event) => event.kind === "error" && event.source === "antigravity_worktree_auto"));
+  const fixture = (name: string, kind: string, input: object, title: string) =>
+    `Fixture permission ${JSON.stringify({ name, kind, input, title })}`;
+  // The exact frames from live check #4943 (s_dd4e93fc1dca) and agy 1.5.29 transcripts.
+  for (const [name, kind, input] of [
+    ["write_file", "edit", { Content: "ok\n", Path: join(cwd, "live-check-4943.txt") }],
+    ["write_file", "edit", { Content: "ok\n", Overwrite: true, Path: join(cwd, "tracked.txt") }],
+    ["write_file", "edit", { Append: true, Content: "ok\n", Path: join(cwd, "tracked.txt") }],
+    ["edit_file", "edit", { Path: join(cwd, "tracked.txt"), Target: "base", Replacement: "edited" }],
+    ["edit_file", "edit", { Path: join(cwd, "tracked.txt"), Edits: [{ Target: "base", Replacement: "edited" }] }],
+    ["read_file", "read", { Path: join(cwd, "tracked.txt"), StartLine: 1, EndLine: 2, ByteOffset: 0 }],
+    ["run_command", "execute", AGY_1_5_29_PWD],
+    ["run_command", "execute", { ...AGY_1_5_29_PWD, CommandLine: "git status --short", NotificationTimeoutSeconds: 30 }],
+  ] as const) {
+    assert.equal(await driver.prompt(fixture(name, kind, input, "File live-check-4943.txt")), "end_turn", name);
+    assert.deepEqual(calls().filter(({ method }) => method === "permission_response").at(-1)?.outcome,
+      { outcome: "selected", optionId: "allow" }, JSON.stringify(input));
+  }
+  assert.ok(!seen.events.some(({ kind }) => kind === "permission_request"));
+
+  for (const [name, kind, input] of [
+    ["write_file", "edit", { Content: "ok\n", Path: join(root, "outside-4943.txt") }],
+    ["write_file", "edit", { Content: "ok\n", Path: join(cwd, ".git", "config") }],
+    ["write_file", "edit", { Content: "ok\n", Path: join(cwd, "a.txt"), path: join(cwd, "b.txt") }],
+    ["write_file", "edit", { Content: "ok\n", Path: join(cwd, "a.txt"), ArtifactMetadata: { Summary: "fixture" } }],
+    ["write_to_file", "edit", { CodeContent: "ok\n", Path: join(cwd, "a.txt") }],
+    ["edit_file", "edit", { Path: join(root, "outside.ts"), Target: "a", Replacement: "b" }],
+    ["run_command", "execute", { ...AGY_1_5_29_PWD, CommandLine: "pwd && git push" }],
+    ["run_command", "execute", { ...AGY_1_5_29_PWD, CommandLine: "git push --dry-run" }],
+    ["run_command", "execute", { ...AGY_1_5_29_PWD, IsDaemon: true }],
+    ["run_command", "execute", { ...AGY_1_5_29_PWD, BypassSandbox: true }],
+  ] as const) {
+    const from = seen.events.length;
+    const turn = driver.prompt(fixture(name, kind, input, "Request"));
+    const request = await waitFor(() => seen.events.slice(from).find((event) => event.kind === "permission_request"));
+    assert.equal(driver.resolvePermission(request.requestId, "deny"), true);
+    assert.equal(await turn, "end_turn", JSON.stringify(input));
+  }
+});
+
+test("Worktree Auto asks for a Cwd-less command in a resumed conversation whose folder is unknown", { timeout: 15_000 }, async () => {
+  signIn();
+  process.env.FAKE_AGY_MODE = "auto_unavailable,worktree_auto_fixture";
+  const cwd = realpathSync.native(mkdtempSync(join(root, "worktree-")));
+  const launch = (resumeId?: string, resumedConversationCwd?: string) => launchDriver(setup({ executable: { path: agy } }),
+    PROVIDER, cwd, resumeId, { config: { permissionMode: "auto" }, ...(resumedConversationCwd ? { resumedConversationCwd } : {}),
+      fixtureIsolation: { backend: "bwrap", command: "bwrap", args: [], network: "inherit",
+        antigravityTerminalHelper: join(root, "bin"),
+        protectedWorktree: { parent: dirname(cwd), path: cwd, gitWritableRoots: [] } } });
+  const first = launch();
+  await first.driver.initialize();
+  const sessionId = await first.driver.newSession(cwd);
+  await first.driver.prompt("Say hello.");
+  first.driver.dispose();
+  const pwd = `Fixture permission ${JSON.stringify({ name: "run_command", kind: "execute", input: AGY_1_5_29_PWD, title: "pwd" })}`;
+
+  const unknown = launch(sessionId);
+  await unknown.driver.initialize();
+  await unknown.driver.newSession(cwd);
+  const turn = unknown.driver.prompt(pwd);
+  const request = await waitFor(() => unknown.seen.events.find((event) => event.kind === "permission_request"));
+  assert.equal(unknown.driver.resolvePermission(request.requestId, "deny"), true);
+  assert.equal(await turn, "end_turn");
+  unknown.driver.dispose();
+
+  const recorded = launch(sessionId, cwd);
+  await recorded.driver.initialize();
+  await recorded.driver.newSession(cwd);
+  assert.equal(await recorded.driver.prompt(pwd), "end_turn");
+  assert.ok(!recorded.seen.events.some(({ kind }) => kind === "permission_request"));
+});
+
 test("Full Permissions Mode is a live mode: agy stays in Default and Wollipog approves its requests", async () => {
   signIn();
   // Real agy 1.5.14 withholds Auto where its terminal sandbox is unavailable; Full Permissions must not need it.
@@ -1241,7 +1613,7 @@ test("Full Control managed Worktree Auto sends even contained operations to the 
     const turn = driver.prompt("fixture worktree edit");
     const request = await waitFor(() => seen.events.slice(from).find((event) => event.kind === "permission_request"));
     assert.equal(request.requestSource, "provider_tool");
-    assert.equal(request.context?.toolName, "write_file");
+    assert.equal(request.context?.toolName, "write_to_file");
     assert.ok(campaignContainedOperation({ ...request, kind: "permission" }, cwd));
     assert.equal(readFileSync(path, "utf8"), "base\n", "the edit is still pending");
     assert.equal(driver.resolvePermission(request.requestId, decision), true);

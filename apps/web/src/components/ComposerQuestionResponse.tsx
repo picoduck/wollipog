@@ -96,7 +96,7 @@ export interface ComposerQuestionResponseProps {
    * (#2212) and this renders nothing, keeping the answers given so far. */
   active: boolean;
   inputRef: RefObject<AnswerField | null>;
-  onExit: () => void;
+  onExit: (reason?: "resolved") => void;
   onSessionUpdate?: (session: SessionView) => void;
   /** The session's context and cost triggers, which Answer Mode keeps in reach while it replaces
    * the composer bar (#2166). Beside Submit, or on their own row when the column is narrow. */
@@ -476,7 +476,7 @@ export function ComposerQuestionResponse({
       });
       if (liveRequestRef.current !== submittedRequest) return;
       clearQuestionDrafts(sessionId, answerKey);
-      onExit();
+      onExit("resolved");
       onSessionUpdate?.(updated);
     } catch (cause) {
       if (liveRequestRef.current === submittedRequest) {
@@ -635,7 +635,7 @@ export function ComposerQuestionResponse({
           aria-label={QUESTION_CARD_COPY.exitAnswerMode}
           title={QUESTION_CARD_COPY.exitAnswerMode}
           disabled={busy}
-          onClick={onExit}
+          onClick={() => onExit()}
         >
           <CloseIcon size={16} />
         </button>

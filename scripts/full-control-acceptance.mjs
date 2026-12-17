@@ -17,26 +17,30 @@ export const acceptanceMatrix = Object.freeze([
     files: ["apps/control-plane/src/campaign-status-acceptance.integration.test.ts", "apps/control-plane/src/campaign-work-state.test.ts", "apps/control-plane/src/campaign-report-recovery.test.ts", "apps/control-plane/src/session-attention.db.test.ts"] },
   { id: "provider-boundary", criteria: ["managed-provider-restrictions", "unknown-effects", "out-of-bound-repository"],
     files: ["apps/runner/src/orchestrator-provider-permissions.test.ts", "apps/runner/src/orchestrator-additive-campaign.integration.test.ts"] },
-  { id: "budget-and-review-sessions", criteria: ["finite-fixture-allowance", "child-at-create-rollback", "historical-native-receipt-accounting", "review-session-admission", "retirement-mixed-version", "unknown-usage-reservation"],
-    pending: ["actual-managed-review-session-dispatch", "actual-media-only-sdk-enforcement", "actual-daily-limit-and-orphan-recovery"],
-    files: ["apps/control-plane/src/campaign-budget.test.ts", "apps/control-plane/src/review-sessions.test.ts", "apps/runner/src/retired-review-jobs.test.ts"] },
+  { id: "budget-and-review-sessions", criteria: ["finite-fixture-allowance", "child-at-create-rollback", "historical-native-receipt-accounting", "review-session-admission", "review-usage-checkpoint-reconnect", "retirement-mixed-version", "unknown-usage-reservation"],
+    pending: ["actual-managed-review-session-dispatch", "actual-review-session-usage-settlement", "actual-media-only-sdk-enforcement", "actual-daily-limit-and-orphan-recovery"],
+    files: ["apps/control-plane/src/campaign-budget.test.ts", "apps/control-plane/src/review-sessions.test.ts", "apps/runner/src/session-manager-review.test.ts", "apps/runner/src/retired-review-jobs.test.ts"] },
   { id: "provider-rejection-recovery", criteria: ["identical-rejection-hold", "uncertain-failure-not-rejection", "successful-turn-recovery"],
     files: ["apps/runner/src/session-manager-rejection-hold.test.ts"] },
+  { id: "operator-handoffs", criteria: ["owner-rule-routing", "reviewer-group-trust", "worktree-continuation"],
+    pending: ["#4137-live-codex-owner-gate", "#3715-post-reboot-review-admission", "#3810-linux-relaunch-write-and-commit"],
+    files: ["apps/control-plane/src/owner-rule.test.ts", "apps/runner/src/review-private-group.test.ts", "apps/runner/src/session-manager-worktree-continuation.test.ts"] },
 ]);
 
 export const liveSteps = Object.freeze([
-  "Migrate the historical code-review plan schema to current review-session admission and Session usage evidence before a live run; retired native review profiles cannot be used.",
   "Freeze reviewed integrated main and prerequisite merge commits; verify actual current runtime capabilities.",
   "Operator establishes disposable services/state and the exact Human-authorized target repository; never reuse hosting ports or databases.",
   "Operator verifies existing account/profile, official prices and stricter limits; authenticate outside the campaign if needed.",
+  "Verify the advertised Codex review installation, captured model, effort and limits, and campaign accounting support. Refuse retired review jobs.",
   "Probe the actual media-only reviewer namespace and tools; generate fresh private oracle afterward, outside that namespace.",
-  "Complete normal-video candidate/paced/maximum certification under a separately human-authorized metered operator reservation; finish required human inspection/registration before the measured campaign authorization.",
+  "Complete normal-video certification separately per docs/video-review-certification-runbook.md. Only the Human operator inspects and resolves the three certification gates and registers proof. Verify current certification before measured authorization.",
   "One authenticated-human ingress composes exact repository/objective/scope/effects, finite aggregate allowance and private evidence disclosure.",
   "Capture authoritative server authorization and admission digests; record all later human requests, acknowledgments and policy edits as failures of the positive run.",
   "Resolve epic membership; implement the sanitized test UI interaction; capture screenshot and normal paced video through approved private Session storage.",
   "Deliver exact screenshot plus every normal-video source frame to the admitted reviewer; retain original UI-gate artifact snapshot and separate actual reviewer provenance.",
   "Require criteria-bound defect/verdict and complete ordered delivery proof; compare blind answers against the committed private oracle after the reviewer finishes.",
   "Repair verified feedback, recapture/re-review changed bytes and current head; run an admitted cross-model review session with the configured harness/model/effort and managed Session usage, separately from media review.",
+  "For both PRs bind each admitted review session to the requester, pushed head and read-only snapshot. Verify the current valid upvote and reconcile each reservation against final Session usage, including invalid attempts.",
   "Check required branch CI on the reviewed pushed SHA; consume exact merge admission; observe successful merge-group CI and actual MERGED with commit on default branch.",
   "Record/adjudicate one justified related follow-up, inspect duplicates, sanitize/review exact title/body/labels, publish once and read back exact payload.",
   "Complete that follow-up through review, exact-head and merge-group CI and actual merge; close delivered test issues through enforced authority and read them back.",
@@ -60,11 +64,52 @@ function disjointDirectories(left, right) {
   return !below(left, right) && !below(right, left);
 }
 
+// Plan the records to collect, not fictional IDs, votes or costs for future PRs.
+// See ReviewSessionView, SessionView and CampaignBudgetUsageCheckpoint in packages/protocol.
+function checkReviewPlan(review, evidence, need) {
+  const identifier = (value, max = 256) => text(value) && value.length <= max && !/[\s\x00-\x1f\x7f]/u.test(value) &&
+    !/^(?:auto|automatic|default)$/iu.test(value);
+  // Native Claude implementation requires a Codex cross-model review. The harness and
+  // Session driver have different names. Compare the selection to the operator's
+  // catalog excerpt. Only discovery can prove the excerpt and capability digest.
+  const advertised = review?.advertisedModel;
+  // Match explicit OpenAI IDs as in reviewModelFamily (protocol/review-settings.ts).
+  // A driver fallback alone cannot establish the model family in an offline plan.
+  const openAIModel = identifier(review?.model) && /^(gpt|codex|o[134])(?:[-\d.]|$)/iu.test(review.model.split("/").at(-1));
+  need(review?.harness === "codex" && review.driver === "codex-app-server" &&
+    identifier(review.runnerId) && identifier(review.agentId) && text(review.accountProfile) &&
+    openAIModel && advertised?.id === review.model && advertised.hidden !== true &&
+    identifier(review.effort, 64) && Array.isArray(advertised.efforts) && advertised.efforts.includes(review.effort) &&
+    digest(review.capabilitiesSha256), "review_session_identity");
+  // Campaign charging needs runner v232. Require the retirement-aware control plane (v254)
+  // and the separate configuration advertisement, not a version alone.
+  need(review?.route === "request_review_session" && integer(review.runnerProtocol) &&
+    review.runnerProtocol >= 232 && integer(review.controlPlaneProtocol) && review.controlPlaneProtocol >= 254 &&
+    review.configuration === true &&
+    review.snapshot === "read_only_exact_pushed_head" && integer(review.roundBudget) &&
+    review.roundBudget <= 32 && review.attemptsPerRound === 2 &&
+    review.accounting === "managed_workers_only" && review.unpriced === "stop" &&
+    review.reserveBeforeLaunch === true &&
+    !["profile", "controllerSha256", "executableSha256", "cliVersion", "controlledReview"].some(key => Object.hasOwn(review, key)),
+  "review_session_admission");
+
+  const covers = (fields, required) => Array.isArray(fields) && fields.length === required.length &&
+    required.every(field => fields.includes(field));
+  need(evidence?.coverage === "every_attempt_original_and_follow_up" &&
+    covers(evidence.reviewSession, ["reviewSessionId", "requesterSessionId", "pullRequest", "headSha", "reviewer",
+      "round", "state", "stale", "validated", "verdict", "outputTruncated", "findings"]) &&
+    evidence.requireVerifiedUpvoteOnMergeHead === true, "review_session_verdict_evidence");
+  need(covers(evidence?.session, ["id", "kind", "review", "runnerId", "agentId", "driver", "model", "effort",
+    "tokensIn", "tokensOut", "toolCallCount", "costUsd", "costSource"]) &&
+    covers(evidence.campaign, ["allocation", "campaignBudgetDispatch", "campaignBudgetCheckpoint", "actual", "outstanding"]) &&
+    evidence.reconcileFinalCheckpoint === true, "review_session_usage_evidence");
+}
+
 /** Checks completeness only. Agent-authored JSON is never evidence of human authority/readiness. */
 export function inspectLivePlan(plan) {
   const blockers = [];
   const need = (condition, code) => { if (!condition) blockers.push(code); };
-  need(plan?.version === 1 && plan?.status === "proposed", "plan_format");
+  need(plan?.version === 2 && plan?.status === "proposed", "plan_format");
   // The hosting repository is never an implicit sandbox. It is admissible only as the explicit
   // Human-authorized target that names it, with the Human's ceiling covering the plan's allowance.
   const target = plan?.repositoryTarget;
@@ -118,11 +163,7 @@ export function inspectLivePlan(plan) {
     digest(nativeBoundary?.deniedRoutesProofSha256) &&
     nativeBoundary?.completeToolAllowlist === true && nativeBoundary?.isolatedContext === true &&
     nativeBoundary?.immutableResumePolicy === true, "native_media_boundary");
-  // Historical v1 shape only. Retired native profiles cannot establish current readiness; a
-  // review-session plan schema and its live proof remain an independent migration requirement.
-  need(plan?.provider?.codeReview?.profile === "native_opus_5_5_high_read_only" &&
-    text(plan?.provider?.codeReview?.accountProfile) && text(plan?.provider?.codeReview?.cliVersion) &&
-    digest(plan?.provider?.codeReview?.controllerSha256) && digest(plan?.provider?.codeReview?.executableSha256), "accounted_native_review_profile");
+  checkReviewPlan(plan?.provider?.codeReview, plan?.evidence?.codeReview, need);
   need(plan?.evidence?.destinationKind === "private_session_artifacts" && text(plan?.evidence?.destination) &&
     text(plan?.evidence?.retention) && plan?.evidence?.sanitizedGeneratedMediaOnly === true, "private_destination_retention");
   need(plan?.evidence?.videoProfile === "paced-silent-complete-frames-v1" && plan?.evidence?.allSourceFrames === true &&
@@ -143,7 +184,8 @@ export function inspectLivePlan(plan) {
   // A prepared plan cannot activate missing runtime adapters or certify its own approval.
   return { status: "blocked", planComplete: blockers.length === 0, blockers,
     requiredIndependentChecks: ["authenticated_human_envelope", "registered_integrated_adapters", "actual_namespace_enforcement",
-      "actual_media_and_cost_proof", "current_server_capabilities", "review_session_plan_migration",
+      "actual_media_and_cost_proof", "current_server_capabilities", "actual_review_session_admission",
+      "verified_review_session_identity_and_verdict", "settled_review_session_usage",
       target === undefined ? "isolated_repository_operator_authorization" : "human_repository_target_authorization"],
     liveExecutionAvailable: false, releaseAcceptanceProven: false };
 }
@@ -199,7 +241,7 @@ export function main(args) {
         { cwd: root, env, stdio: "inherit", timeout: 600_000, killSignal: "SIGKILL" });
       if (result.error || result.status !== 0) return 1;
     }
-    console.log("Listed deterministic contracts passed. Pending integrated/live coverage remains unproven.");
+    console.log("Listed deterministic suites finished. Skipped checks remain unverified. Pending integrated/live coverage remains unproven.");
     return 0;
   }
   console.error("Usage: node scripts/full-control-acceptance.mjs matrix | run-deterministic [suite] | check-plan <json>");

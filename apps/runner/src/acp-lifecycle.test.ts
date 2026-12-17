@@ -1,15 +1,18 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { ANTIGRAVITY_FULL_PERMISSIONS_MODE } from "@wollipog/protocol";
+import { execFileSync } from "@wollipog/test-support/bounded-child-process";
 import { AcpClient } from "./acp.js";
 import { AcpDriver } from "./drivers/acp-driver.js";
 import type { DriverOptions } from "./drivers/driver.js";
+import { JsonRpcPeer } from "./jsonrpc.js";
+import { MANAGED_WORKTREE_BRANCH_SWITCH_REFUSAL } from "./managed-worktree-protection.js";
 import type { AgentProcess } from "./spawn.js";
 
 function fakeAgentProcess(): AgentProcess {
@@ -24,6 +27,75 @@ function fakeAgentProcess(): AgentProcess {
 function nextTask(): Promise<void> {
   return new Promise((resolve) => setImmediate(resolve));
 }
+
+test("generic ACP terminals refuse pinned branch changes before launch", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "wollipog-acp-terminal-pin-")));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
+  const repo = join(root, "repo");
+  const worktree = join(root, "managed worktree");
+  const pinnedBranch = "agent/acp-test";
+  await mkdir(repo);
+  const git = (cwd: string, ...args: string[]) =>
+    execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  git(repo, "init", "-q");
+  git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+    "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "init");
+  git(repo, "branch", "other-branch");
+  git(repo, "worktree", "add", "-q", "-b", pinnedBranch, worktree);
+  const explicitCwd = join(worktree, "nested");
+  await mkdir(explicitCwd);
+
+  const child = fakeAgentProcess();
+  const adapter = new JsonRpcPeer(child.stdout, child.stdin);
+  adapter.onRequest("initialize", () => ({ protocolVersion: 1, agentCapabilities: {} }));
+  adapter.onRequest("session/new", () => ({ sessionId: "acp-terminal-test" }));
+  let pinned = true;
+  const client = new AcpClient({
+    command: "agent",
+    args: [],
+    cwd: worktree,
+    env: {},
+    managedWorktreeProtections: () => [{
+      worktreePath: worktree,
+      repoPath: repo,
+      pinnedBranch: pinned ? pinnedBranch : undefined,
+    }],
+  }, quietCallbacks, { spawn: () => child, kill: () => {} });
+  t.after(() => {
+    client.dispose();
+    adapter.dispose("test finished");
+  });
+  const terminals = (client as unknown as { terminals: object }).terminals;
+  const launch = t.mock.method(terminals, "spawn");
+  await client.initialize();
+  const sessionId = await client.newSession(worktree);
+
+  for (const cwd of [explicitCwd, undefined]) {
+    await assert.rejects(adapter.request("terminal/create", {
+      sessionId, command: "git", args: ["switch", "other-branch"], cwd,
+    }), { message: MANAGED_WORKTREE_BRANCH_SWITCH_REFUSAL });
+    assert.equal(launch.mock.callCount(), 0);
+    assert.equal(git(worktree, "branch", "--show-current"), pinnedBranch);
+  }
+
+  const createAndWait = async (args: string[]) => {
+    const { terminalId } = await adapter.request("terminal/create", { sessionId, command: "git", args }) as {
+      terminalId: string;
+    };
+    assert.deepEqual(await adapter.request("terminal/wait_for_exit", { sessionId, terminalId }), {
+      exitCode: 0, signal: null,
+    });
+    await adapter.request("terminal/release", { sessionId, terminalId });
+  };
+  await createAndWait(["status", "--short"]);
+  assert.equal(launch.mock.callCount(), 1);
+  assert.equal(git(worktree, "branch", "--show-current"), pinnedBranch);
+
+  pinned = false;
+  await createAndWait(["switch", "other-branch"]);
+  assert.equal(launch.mock.callCount(), 2);
+  assert.equal(git(worktree, "branch", "--show-current"), "other-branch");
+});
 
 test("ACP accepts a final JSON-RPC response delivered between exit and close", async () => {
   const child = fakeAgentProcess();

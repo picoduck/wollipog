@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { EventEmitter, once } from "node:events";
 import { execFileSync } from "@wollipog/test-support/bounded-child-process";
 import { PROTOCOL_VERSION, type SessionLaunchSpec } from "@wollipog/protocol";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
@@ -97,13 +98,19 @@ function bytes(root: string, prefix = ""): Record<string, string> {
 
 interface Provider { cwd: string; prompts: string[] }
 
-function fakeProvider() {
+interface ProviderHooks {
+  close?: (provider: Provider) => Promise<void>;
+  initialize?: (provider: Provider) => Promise<void>;
+}
+
+function fakeProvider(hooks: ProviderHooks) {
   const providers: Provider[] = [];
   const factory = (_driver: unknown, launch: { cwd: string }, cb: { onPromptAccepted?: () => void; onEvent: (event: unknown) => void }) => {
     const provider: Provider = { cwd: launch.cwd, prompts: [] };
     providers.push(provider);
     return {
-      pid: providers.length, newSession: async () => {}, close: async () => {}, initialize: async () => {},
+      pid: providers.length, newSession: async () => {}, close: async () => { await hooks.close?.(provider); },
+      initialize: async () => { await hooks.initialize?.(provider); },
       prompt: async (text: string) => {
         provider.prompts.push(text);
         cb.onPromptAccepted?.();
@@ -122,6 +129,8 @@ interface Harness {
   store: SessionStore;
   sessionId: string;
   providers: Provider[];
+  providerHooks: ProviderHooks;
+  lifecycle: EventEmitter;
   app: string;
   root: string;
   logs: string[];
@@ -134,9 +143,11 @@ interface Harness {
 
 async function withSession(name: string, body: (h: Harness) => Promise<void>): Promise<void> {
   const root = realpathSync(mkdtempSync(join(tmpdir(), `wollipog-launch-hardening-${name}-`)));
-  const fake = fakeProvider();
+  const providerHooks: ProviderHooks = {};
+  const fake = fakeProvider(providerHooks);
   const dataDir = join(root, "data");
   const managers: SessionManager[] = [];
+  const lifecycle = new EventEmitter();
   const logs: string[] = [];
   const app = join(root, "app");
   mkdirSync(app);
@@ -145,7 +156,9 @@ async function withSession(name: string, body: (h: Harness) => Promise<void>): P
   const locations = [{ id: "app", name: "App", path: realpathSync(app) }];
   const runner = () => {
     const store = new SessionStore(join(dataDir, "sessions"));
-    const manager = new SessionManager(() => {}, (line: string) => { logs.push(line); }, store, "runner", undefined,
+    const manager = new SessionManager((message) => {
+      if (message.type === "session_status") lifecycle.emit("status", message.sessionId);
+    }, (line: string) => { logs.push(line); }, store, "runner", undefined,
       fake.factory as never, dataDir, 2);
     manager.configureSharedDirectories(locations as never);
     managers.push(manager);
@@ -158,7 +171,7 @@ async function withSession(name: string, body: (h: Harness) => Promise<void>): P
       command: "claude-code", args: [], env: {}, useWorktree: false, driver: "claude-code", context: { kind: "native" } };
     await manager.start(spec);
     const harness: Harness = {
-      manager, store, sessionId, providers: fake.providers, app: realpathSync(app), root, logs, spec,
+      manager, store, sessionId, providers: fake.providers, providerHooks, lifecycle, app: realpathSync(app), root, logs, spec,
       restart: () => {
         harness.manager.shutdownAll();
         const lock = join(dataDir, "sessions", sessionId, "lock");
@@ -372,14 +385,57 @@ test("a requested worktree whose directory was deleted by hand is made again on 
  * Git admin directories byte for byte waits for it first. */
 async function relaunchedIn(h: Harness, path: string): Promise<void> {
   const startedAt = performance.now();
-  await waitFor(() => h.providers.at(-1)?.cwd === path && h.store.readMeta(h.sessionId)?.status !== "starting",
-    // Read these when the wait expires, so a recurrence distinguishes a slow launch from a missing one.
-    () => `the session did not relaunch in ${path}: ${JSON.stringify({
-      sessionStatus: h.store.readMeta(h.sessionId)?.status ?? null,
-      lastProviderCwd: h.providers.at(-1)?.cwd ?? null,
+  // Provider construction precedes initialize/setup. The idle status signals that launch
+  // preparation (including Git admin reservations) has finished.
+  const signal = AbortSignal.timeout(15_000); // Failure watchdog, not a polling budget.
+  try {
+    while (h.providers.at(-1)?.cwd !== path || h.store.readMeta(h.sessionId)?.status !== "idle") {
+      await once(h.lifecycle, "status", { signal });
+    }
+  } catch (error) {
+    assert.fail(`the session did not relaunch in ${path}: ${JSON.stringify({
+      sessionStatus: h.store.readMeta(h.sessionId)?.status,
+      lastProviderCwd: h.providers.at(-1)?.cwd,
       expectedPath: path,
       elapsedMs: Math.round(performance.now() - startedAt),
+      errors: errorText(h),
+      cause: String(error),
     })}`);
+  }
+}
+
+for (const phase of ["close", "initialize"] as const) {
+  test(`successive idle worktree requests reach the latest selection during provider ${phase}`, { timeout: 30_000 }, async () => {
+    await withSession(`successive-${phase}`, async (h) => {
+      let markEntered!: () => void;
+      let release!: () => void;
+      const entered = new Promise<void>(resolve => { markEntered = resolve; });
+      const released = new Promise<void>(resolve => { release = resolve; });
+      let blocked = false;
+      h.providerHooks[phase] = async () => {
+        if (blocked) return;
+        blocked = true;
+        markEntered();
+        await released;
+      };
+      try {
+        const first = await h.manager.requestWorktree(h.sessionId, { baseRef: "main", branch: "fix/first" });
+        await entered;
+        const second = await h.manager.requestWorktree(h.sessionId, { baseRef: "main", branch: "fix/latest" });
+        assert.equal(h.store.readMeta(h.sessionId)?.worktreePath, second.worktree.path);
+        release();
+        await relaunchedIn(h, second.worktree.path);
+        assert.deepEqual(errorText(h), []);
+        if (phase === "initialize") {
+          assert.ok(h.providers.some(provider => provider.cwd === first.worktree.path),
+            "the first replacement was already launching when selection advanced");
+        }
+      } finally {
+        release();
+        delete h.providerHooks[phase];
+      }
+    });
+  });
 }
 
 for (const holder of ["a person, with no row of this session's", "another session that lists it"] as const) {

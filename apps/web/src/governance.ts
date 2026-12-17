@@ -371,17 +371,6 @@ function anchorSeqFrom(
 }
 
 /**
- * Sequence of the last loaded event at or before `timestamp`.
- *
- * -Infinity means the decision predates the loaded window: it pins to the head of the window
- * (directly under the "earlier activity" control) rather than being dropped, so paging older
- * activity moves it into place without ever omitting it.
- */
-export function governanceAnchorSeq(events: readonly GovernanceAnchorEvent[], timestamp: number): number {
-  return anchorSeqFrom(events, suffixMinTimestamps(events), timestamp);
-}
-
-/**
  * Synthetic ids for governance rows, kept negative so they can never collide with an event
  * sequence in the reveal index, and stable per audit id so a row keeps its virtual-list identity
  * (and its open disclosure) across refetches.

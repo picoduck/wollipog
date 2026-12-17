@@ -1611,11 +1611,23 @@ const PROTOCOL_VERSION_HISTORY: readonly number[] = [
   // 424: Require a ready command broker for Full Control Antigravity worker admission (Refs #4973).
   424,
   // v425 slot
+  // 425: Owner-authorized explicit provider recovery baseline transitions (#4450).
+  425,
   // v426 slot
+  // 426: GitLab issue closure applies and records campaignPullRequests with the related-PR fence (Refs #5100).
+  426,
   // v427 slot
+  // 427: Carry one unfinished issue over from an earlier occurrence of the same automation with prior_occurrence scope lineage (Refs #5162).
+  427,
   // v428 slot
+  // 428: Carry the per-user Agent Questions preference to the runner, which adds its question guidance block (Refs #5197).
+  428,
   // v429 slot
+  // 429: Recover a selected worktree on another branch by incident ID (Refs #5199).
+  429,
   // v430 slot
+  // 430: Revalidate live Agent Control registrations and report refusals (Refs #5188).
+  430,
   // v431 slot
   // v432 slot
   // v433 slot

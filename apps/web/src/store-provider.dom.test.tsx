@@ -318,6 +318,34 @@ test("compact session upserts restore the socket inventory before updating the s
   }
 });
 
+test("socket inventory pressure retains compact-frame hits and reconnects on a cold miss", async () => {
+  const root = createRoot(domWindow.document.createElement("div") as unknown as HTMLDivElement);
+  const sockets: FakeSocket[] = [];
+  try {
+    await act(async () => {
+      root.render(<StoreProvider connection={runtime("lru", "lru:1", sockets)}><div /></StoreProvider>);
+    });
+    const socket = sockets[0]!;
+    const frame = JSON.parse(snapshot("s0", "Inventory"));
+    const send = (index: number, reuse = false) => socket.onmessage?.({ data: JSON.stringify({
+      type: "session_upsert", reuseBackgroundInventory: reuse,
+      session: { ...frame.sessions[0], id: "s" + index, backgroundJobs: reuse ? undefined : [] },
+    }) });
+    await act(async () => {
+      socket.onmessage?.({ data: JSON.stringify(frame) });
+      for (let index = 0; index < 1_536; index++) send(index);
+      send(0, true);
+      send(1_536);
+      send(0, true);
+    });
+    assert.equal(socket.closeCount, 0);
+    await act(async () => { send(1, true); });
+    assert.equal(socket.closeCount, 1);
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+
 test("paged loading sends one complete stream selection, then reacts to live changes", async () => {
   const container = domWindow.document.createElement("div") as unknown as HTMLDivElement;
   domWindow.document.body.append(container as never);

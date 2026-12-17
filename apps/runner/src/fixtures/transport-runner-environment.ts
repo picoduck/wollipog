@@ -17,6 +17,11 @@ export function transportRunnerEnvironment(temp: string, inherited: NodeJS.Proce
   }
   return {
     ...env,
+    // Test-only discovery switch. An empty value disables host provider discovery, including
+    // login-shell and WSL fallbacks. Tests needing discovery opt in with one fake bin directory.
+    // Keep PATH available for Git, Node and other non-provider tools.
+    WOLLIPOG_TEST_PROVIDER_BIN: inherited.WOLLIPOG_TEST_DISCOVERY_PROBE_READY
+      ? inherited.WOLLIPOG_TEST_PROVIDER_BIN ?? "" : "",
     HOME: home,
     USERPROFILE: home,
     APPDATA: join(home, "AppData", "Roaming"),

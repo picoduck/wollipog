@@ -32,6 +32,7 @@ import { DatabaseSync } from "node:sqlite";
 import { CampaignLaunchInspections } from "./campaign-launch-inspection.js";
 import WebSocket from "ws";
 import { ProcessingWindow } from "./processing-window.js";
+import { SessionPreferenceSyncQueue, flushPreferenceSyncBarrier } from "./preference-sync-queue.js";
 import { durableUpdateMessage, sessionCommandUpdateMessage, projectReconnectOutboxMessage, republishReconnectState } from "./reconnect-republish.js";
 import {
   parseMessage,
@@ -144,11 +145,11 @@ import type { ManagedWorktreeProtection } from "./managed-worktree-protection.js
 import { runnerReentryCommand } from "./runner-reentry.js";
 import {
   agentControlRegistrationsToResend,
+  revalidateLiveAgentControl,
   defaultAgentControlHost,
   forgetAgentControlRegistrationAnswers,
-  isStaleAgentControlAnswer,
+  applyAgentControlRegistrationAnswer,
   noteAgentControlRegistrationSent,
-  markAgentControlCredentialReady,
   markAgentControlCredentialRejected,
   provisionAgentControl,
   relayAgentControlRequest,
@@ -240,6 +241,7 @@ import {
 } from "./spawn.js";
 import { providerContainmentEmpty, providerContainmentIdentity } from "./linux-cgroup.js";
 import { watchSshLifetime } from "./ssh-supervision.js";
+import { shutdownDiscoveryProbes } from "./discovery/probes.js";
 import {
   cleanupPiExternalSession,
   findExternalSession,
@@ -281,6 +283,7 @@ import {
 import {
   discoverAgents,
   enrichAgentModels,
+  enrichModelsForProjectedAvailability,
   mergeAgents,
   probeConfiguredAcpAgents,
   probeConfiguredPiAgents,
@@ -959,8 +962,19 @@ const resendPolicyHookRegistrations = (minAgeMs: number) => {
     registerPolicyHookCredential(sessionId, tokenHash);
   }
 };
-const registerAgentControlCredential = (sessionId: string, tokenHash: string) =>
-  sendUp({ type: "agent_control_credential", sessionId, tokenHash });
+const registerAgentControlCredential = (sessionId: string, tokenHash: string, recovery?: "reconnect" | "refused") => {
+  if (recovery) {
+    // Never let an older peer treat a check as an unconditional replacement.
+    if (!registered || !runnerSupportsProtocol(controlPlaneProtocolVersion, "agentControlRecovery")) return;
+    if (recovery === "refused") {
+      const meta = store.readMeta(sessionId);
+      if (meta && sessions.liveSessionIds().includes(sessionId)) {
+        sendUp({ type: "session_runtime_updated", snapshot: sessions.snapshotForControlPlane(meta) });
+      }
+    }
+  }
+  sendUp({ type: "agent_control_credential", sessionId, tokenHash, recovery });
+};
 const pendingAgentControlRegistrations = new Map<string, {
   resolve: () => void;
   reject: (error: Error) => void;
@@ -973,8 +987,8 @@ const agentControlRegistrationKey = (sessionId: string, tokenHash: string) => `$
  * next registration replays whatever is still due. */
 const resendAgentControlRegistrations = (minAgeMs: number) => {
   if (!ws || ws.readyState !== WebSocket.OPEN || !registered) return;
-  for (const { sessionId, tokenHash } of agentControlRegistrationsToResend(minAgeMs)) {
-    registerAgentControlCredential(sessionId, tokenHash);
+  for (const { sessionId, tokenHash, recovery } of agentControlRegistrationsToResend(minAgeMs)) {
+    registerAgentControlCredential(sessionId, tokenHash, recovery);
   }
 };
 const registerAgentControlCredentialAndWait = (sessionId: string, tokenHash: string): Promise<void> => {
@@ -1256,7 +1270,7 @@ const sessions: SessionManager = new SessionManager(() => {}, log, store, config
   config.dataDir,
   config.maxConcurrentSessions,
   updateAgentAuthStatus,
-  (spec) => {
+  (spec, options) => {
     const workspace = config.workspaces.find((item) => item.id === spec.workspaceId);
     const agent = config.agents.find((item) => item.id === spec.agentId);
     return resolveAcpSessionContext({
@@ -1267,6 +1281,7 @@ const sessions: SessionManager = new SessionManager(() => {}, log, store, config
       additionalDirectoryGrants: workspace?.additionalDirectoryGrants,
       additionalDirectoriesEnabled: config.features.acpAdditionalDirectories,
       context: spec.context,
+      uncappedServerInventory: options?.uncappedServerInventory,
     });
   },
   config.admission,
@@ -1837,7 +1852,8 @@ function sendUp(msg: RunnerToControlPlane): void {
   // the waiting HTTP request cannot outlive this socket, so a buffered copy has no recipient.
   // Google Antigravity setup frames are connection-local too (#4780): registration republishes the
   // current setup, so a buffered copy could only reach an older peer or overwrite a newer report.
-  const ephemeral = msg.type === "inspect_provider_authentication_result" ||
+  const ephemeral = (msg.type === "agent_control_credential" && !!msg.recovery) ||
+    msg.type === "inspect_provider_authentication_result" ||
     msg.type === "antigravity_setup_updated" || msg.type === "antigravity_setup_result";
   if (ws && ws.readyState === WebSocket.OPEN && registered) {
     let projected: RunnerToControlPlane | null;
@@ -2507,18 +2523,20 @@ async function discoverAndPublish(refreshModels: boolean, refreshSubscriptionUsa
   }
   // Enrich the merged list with dynamic per-version/context models (live app-server model/list,
   // labeled cache fallback, codex-exec cache, or Claude aliases), replacing the catalog list.
+  const mergedAgents = mergeAgents(configAgents, discovered, [...configuredAcpAgents, ...configuredPiAgents],
+    new Set(config.agents.filter((agent) => Object.keys(agent.env ?? {}).length > 0).map((agent) => agent.id)));
+  const modelEnrichment = {
+    refresh: refreshModels,
+    authorize: (agent: AgentDefinition, env: Record<string, string>) => sessions.prepareDiscoveryProbe(agent, env),
+    authorizeLaunchHome: authorizeDiscoveryLaunchHome,
+    resolveEnv: (agent: AgentDefinition) => {
+      const configured = config.agents.find((candidate) => candidate.id === agent.id);
+      return configured ? resolveRunnerLocalAgentEnvironment(configured, agent.env) : agent.env;
+    },
+    log,
+  };
   metadata.agents = applyClaudeHookCapability(
-    await enrichAgentModels(
-      mergeAgents(configAgents, discovered, [...configuredAcpAgents, ...configuredPiAgents],
-        new Set(config.agents.filter((agent) => Object.keys(agent.env ?? {}).length > 0).map((agent) => agent.id))), {
-      refresh: refreshModels,
-      authorize: (agent, env) => sessions.prepareDiscoveryProbe(agent, env),
-      authorizeLaunchHome: authorizeDiscoveryLaunchHome,
-      resolveEnv: (agent) => {
-        const configured = config.agents.find((candidate) => candidate.id === agent.id);
-        return configured ? resolveRunnerLocalAgentEnvironment(configured, agent.env) : agent.env;
-      },
-    }),
+    await enrichAgentModels(mergedAgents, modelEnrichment),
     claudeHookFeatureEnabled,
     log,
   );
@@ -2554,6 +2572,10 @@ async function discoverAndPublish(refreshModels: boolean, refreshSubscriptionUsa
   for (const [accountId, status] of accountStatus) providerAccountAuthStatus.set(accountId, status);
   metadata.agents = projectProviderAccountDiscoveryReadiness(metadata.agents, config.providerAccounts, accountStatus,
     (account) => providerProfileGrants.usable(account));
+  // A row whose native launch HOME another runner holds was unavailable during enrichment above;
+  // its provider account can make it launchable here, and it must not keep the catalog models.
+  metadata.agents = await enrichModelsForProjectedAvailability(mergedAgents, metadata.agents,
+    (agents) => enrichAgentModels(agents, modelEnrichment));
   metadata.agents = metadata.agents.map((agent) => {
     if (agent.driver !== "claude-code" && agent.driver !== "codex-app-server") return agent;
     const installationReport = agent.providerReadiness ?? providerReadinessObservation(agent, agent.authStatus ?? "unknown");
@@ -2685,6 +2707,13 @@ function scheduleReconnect(): void {
 // returned, so without this the rejection reaches the process-level unhandledRejection net and
 // shuts the runner down — defeating the whole point of isolating a bad frame. Log and drop instead.
 const campaignLaunchInspections = new CampaignLaunchInspections();
+const preferenceSyncQueue = new SessionPreferenceSyncQueue(
+  (sessionId, update, priority) => sessions.applySyncedPreferences(sessionId, update, { priority }),
+  {
+    getSessionPriority: (sessionId, update) => sessions.preferenceSyncPriority(sessionId, update),
+    onError: (sessionId, error) => log(`preference sync failed for ${sessionId}: ${errText(error)}`),
+  },
+);
 
 function runCommandTask(kind: string, task: Promise<void>): void {
   void task.catch((error) => log(`dropping unhandled control-plane frame (${kind}): ${errText(error)}`));
@@ -2692,6 +2721,7 @@ function runCommandTask(kind: string, task: Promise<void>): void {
 
 function handleCommand(msg: ControlPlaneToRunner): void {
   if (controlPlanePeerRefused) return;
+  flushPreferenceSyncBarrier(preferenceSyncQueue, msg);
   switch (msg.type) {
     case "registered": {
       const refusal = reviewRetirementPeerRefusal(msg.protocolVersion);
@@ -2744,6 +2774,9 @@ function handleCommand(msg: ControlPlaneToRunner): void {
       if (ws) startHeartbeat(ws, msg.heartbeatIntervalMs);
       flushOutbox();
       // Whatever registration the previous socket lost, this control plane has not seen (#1841).
+      if (runnerSupportsProtocol(controlPlaneProtocolVersion, "agentControlRecovery")) {
+        revalidateLiveAgentControl(sessions.liveSessionIds());
+      }
       resendAgentControlRegistrations(0);
       resendAssistantRegistrations();
       resendPolicyHookRegistrations(0);
@@ -3022,7 +3055,9 @@ function handleCommand(msg: ControlPlaneToRunner): void {
         // Registrations are re-sent until answered (#1841), so an answer can arrive after its
         // credential was superseded, torn down, or re-armed by a relaunch. It says nothing about
         // the current fence, which it must neither open nor revoke.
-        if (isStaleAgentControlAnswer(agentControlHost.configDir, msg.sessionId, msg.tokenHash)) {
+        const outcome = applyAgentControlRegistrationAnswer(agentControlHost.configDir, msg);
+        if (outcome === "suspended") break;
+        if (outcome === "stale") {
           if (pending) {
             clearTimeout(pending.timer);
             pendingAgentControlRegistrations.delete(pendingKey);
@@ -3030,8 +3065,7 @@ function handleCommand(msg: ControlPlaneToRunner): void {
           }
           break;
         }
-        if (msg.accepted) {
-          markAgentControlCredentialReady(agentControlHost.configDir, msg.sessionId, msg.tokenHash);
+        if (outcome === "ready") {
           if (pending) {
             clearTimeout(pending.timer);
             pendingAgentControlRegistrations.delete(pendingKey);
@@ -3039,7 +3073,6 @@ function handleCommand(msg: ControlPlaneToRunner): void {
           }
         }
         else {
-          markAgentControlCredentialRejected(agentControlHost.configDir, msg.sessionId);
           if (pending) {
             clearTimeout(pending.timer);
             pendingAgentControlRegistrations.delete(pendingKey);
@@ -3060,10 +3093,13 @@ function handleCommand(msg: ControlPlaneToRunner): void {
       }
       break;
     case "set_session_artifact_uploads":
-      sessions.setArtifactUploads(msg.sessionId, msg.preference);
+      preferenceSyncQueue.enqueue(msg.sessionId, { artifactUploads: msg.preference });
+      break;
+    case "set_session_agent_questions":
+      preferenceSyncQueue.enqueue(msg.sessionId, { agentQuestions: msg.preference });
       break;
     case "set_session_project_memory":
-      sessions.setProjectMemory(msg.sessionId, msg.projectMemory);
+      preferenceSyncQueue.enqueue(msg.sessionId, { projectMemory: msg.projectMemory });
       break;
     case "start_session":
       log(`start_session ${msg.spec.sessionId} (${msg.spec.agentId})`);
@@ -3079,8 +3115,13 @@ function handleCommand(msg: ControlPlaneToRunner): void {
         log("ignored prompt_session with malformed prompt images");
         break;
       }
-      if (msg.artifactUploads) sessions.setArtifactUploads(msg.sessionId, msg.artifactUploads);
-      if (msg.projectMemory) sessions.setProjectMemory(msg.sessionId, msg.projectMemory);
+      if (msg.artifactUploads || msg.agentQuestions || msg.projectMemory) {
+        sessions.applySyncedPreferences(msg.sessionId, {
+          ...(msg.artifactUploads ? { artifactUploads: msg.artifactUploads } : {}),
+          ...(msg.agentQuestions ? { agentQuestions: msg.agentQuestions } : {}),
+          ...(msg.projectMemory ? { projectMemory: msg.projectMemory } : {}),
+        });
+      }
       sessions.promptFromControlPlane(msg);
       break;
     case "steer_session": {
@@ -3164,13 +3205,16 @@ function handleCommand(msg: ControlPlaneToRunner): void {
       sendUp(response);
       if (!("handle" in claim)) break;
       const lifecycle = durableLifecycle(claim.handle);
-      if (msg.artifactUploads) {
-        if (msg.command.type === "start_session") msg.command.spec.artifactUploads = msg.artifactUploads;
-        else sessions.setArtifactUploads(msg.command.sessionId, msg.artifactUploads);
-      }
-      if (msg.projectMemory) {
-        if (msg.command.type === "start_session") msg.command.spec.projectMemory = msg.projectMemory;
-        else sessions.setProjectMemory(msg.command.sessionId, msg.projectMemory);
+      if (msg.command.type === "start_session") {
+        if (msg.artifactUploads) msg.command.spec.artifactUploads = msg.artifactUploads;
+        if (msg.agentQuestions) msg.command.spec.agentQuestions = msg.agentQuestions;
+        if (msg.projectMemory) msg.command.spec.projectMemory = msg.projectMemory;
+      } else if (msg.artifactUploads || msg.agentQuestions || msg.projectMemory) {
+        sessions.applySyncedPreferences(msg.command.sessionId, {
+          ...(msg.artifactUploads ? { artifactUploads: msg.artifactUploads } : {}),
+          ...(msg.agentQuestions ? { agentQuestions: msg.agentQuestions } : {}),
+          ...(msg.projectMemory ? { projectMemory: msg.projectMemory } : {}),
+        });
       }
       if (msg.command.type === "start_session") {
         startTrackedSession(msg.command, lifecycle);
@@ -3311,6 +3355,7 @@ function handleCommand(msg: ControlPlaneToRunner): void {
       sessions.syncPricedSessionCost(msg.sessionId, msg.costUsd, msg.costReconciliationRevision, msg.costReconciliationDeltaUsd, msg);
       break;
     case "delete_session":
+      preferenceSyncQueue.dropSession(msg.sessionId);
       sessionStarts.cancel(msg.sessionId);
       void sessions.delete(msg.sessionId).catch((error) => {
         log(`session deletion failed for ${msg.sessionId}: ${errText(error)}`);
@@ -3323,9 +3368,12 @@ function handleCommand(msg: ControlPlaneToRunner): void {
       void agentControlFifoRelays?.close(msg.sessionId);
       void assistantProxies.revoke(msg.sessionId);
       break;
+    case "provider_baseline_authorization_result":
+      sessions.resolveProviderBaselineAuthorization(msg.requestId, msg.allowed);
+      break;
     case "resolve_permission":
       sessions.resolvePermission(msg.sessionId, msg.requestId, msg.optionId, msg.resolvedByParentSessionId, msg.resolvedBy,
-        msg.automaticResponse);
+        msg.automaticResponse, msg.providerBaselineOwnerUserId);
       break;
     case "answer_question":
       sessions.answerQuestion(msg.sessionId, msg.requestId, msg.answers, msg.action, msg.resolvedByParentSessionId,
@@ -3430,6 +3478,8 @@ function handleCommand(msg: ControlPlaneToRunner): void {
       }> = msg.operation === "create"
         ? sessions.requestWorktree(msg.sessionId, { branch: msg.branch, baseRef: msg.baseRef }, reportProgress,
           { requestedBySession: msg.requestedBySession === true })
+        : msg.operation === "recover_branch"
+          ? sessions.recoverWorktreeBranch(msg.sessionId, msg.recoveryId, msg.method)
         : msg.operation === "attach"
           ? sessions.attachWorktree(msg.sessionId, msg.path, { requestedBySession: msg.requestedBySession === true })
           : msg.operation === "select"
@@ -4921,7 +4971,10 @@ function shutdown(exitCode = 0): void {
     if (discoveryTimer) clearInterval(discoveryTimer);
     discoveryCoordinator.stop();
     if (reconnectTimer) clearTimeout(reconnectTimer);
+    preferenceSyncQueue.stop();
+    preferenceSyncQueue.flushAll(1_000);
   });
+  bestEffort("stop discovery probes", shutdownDiscoveryProbes);
   bestEffort("stop subscription usage", () => subscriptionUsage.shutdown());
   bestEffort("stop provider sign-ins", () => providerLoginSupervisor.shutdown());
   bestEffort("stop Google Antigravity sign-in and install", () => antigravitySetup.shutdown());

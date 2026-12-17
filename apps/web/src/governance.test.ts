@@ -8,7 +8,6 @@ import {
   humanDecisionPresentation,
   indexTranscriptDecisionRows,
   landedGovernanceAnchors,
-  governanceAnchorSeq,
   governanceAuditPresentation,
   governanceDecisions,
   mergeGovernanceDecisions,
@@ -277,9 +276,11 @@ test("a native hook event suppresses matching audit outcomes but not a later fai
 });
 
 test("a governance row lands after the last event at or before its timestamp", () => {
-  assert.equal(governanceAnchorSeq(events, 250), 2);
-  assert.equal(governanceAnchorSeq(events, 300), 3);
-  assert.equal(governanceAnchorSeq(events, 99), Number.NEGATIVE_INFINITY);
+  for (const [timestamp, index] of [[250, 2], [300, 3], [99, 0]]) {
+    const merged = mergeGovernanceDecisions([message(1), message(2), message(3)],
+      governanceDecisions([entry({ auditId: `at-${timestamp}`, timestamp })]), events);
+    assert.equal(merged.findIndex(item => item.kind === "governance_decision"), index);
+  }
 
   const decisions = governanceDecisions([entry({ auditId: "h", timestamp: 250 })]);
   const merged = mergeGovernanceDecisions([message(1), message(2), message(3)], decisions, events);
@@ -467,13 +468,11 @@ test("anchoring stays well defined when a recovered history steps backwards in t
   // last event at or before the decision, so an outcome never lands before the request it
   // resolves when that request is the latest qualifying event.
   const jumbled = [{ seq: 1, ts: 100 }, { seq: 2, ts: 300 }, { seq: 3, ts: 200 }, { seq: 4, ts: 400 }];
-  assert.equal(governanceAnchorSeq(jumbled, 250), 3);
-  assert.equal(governanceAnchorSeq(jumbled, 350), 3);
-  assert.equal(governanceAnchorSeq(jumbled, 100), 1);
-  assert.equal(governanceAnchorSeq(jumbled, 50), Number.NEGATIVE_INFINITY);
-  assert.equal(governanceAnchorSeq(jumbled, 400), 4);
-  // Well-behaved histories are unaffected.
-  assert.equal(governanceAnchorSeq(events, 250), 2);
+  for (const [timestamp, index] of [[250, 3], [350, 3], [100, 1], [50, 0], [400, 4]]) {
+    const merged = mergeGovernanceDecisions([message(1), message(2), work(3), message(4)],
+      governanceDecisions([entry({ auditId: `jumbled-${timestamp}`, timestamp })]), jumbled);
+    assert.equal(merged.findIndex(item => item.kind === "governance_decision"), index);
+  }
 
   // The resolved tool call (seq 3) recorded an earlier timestamp than the message before it; the
   // outcome still follows it.

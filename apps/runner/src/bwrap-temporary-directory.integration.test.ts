@@ -27,9 +27,9 @@ const REGISTRY_PANIC = /synthetic bubblewrap mount registry/u;
 const roots: string[] = [];
 after(() => { for (const root of roots) rmSync(root, { recursive: true, force: true, maxRetries: 5 }); });
 
-/** A Codex App Server boundary resolved by the runner, with the runner's own TMPDIR inside its data
+/** A provider boundary resolved by the runner, with the runner's own TMPDIR inside its data
  * directory the way an installed runner stages helpers: outside /tmp and outside every writable bind. */
-async function codexSessionFixture() {
+async function sessionFixture(driver: "codex-app-server" | "claude-code" = "codex-app-server") {
   // Outside /tmp, so the runner's TMPDIR is a real host directory the private /tmp cannot cover.
   const root = realpathSync(mkdtempSync(join(process.cwd(), "wollipog-bwrap-tmpdir-")));
   roots.push(root);
@@ -37,7 +37,7 @@ async function codexSessionFixture() {
   const runnerTmp = join(dataDir, "runner", "helper-staging");
   for (const path of [cwd, home, runnerTmp]) mkdirSync(path, { recursive: true });
   const isolation = await resolveExecutionIsolation({ mode: "bwrap", network: "inherit" }, { kind: "native" }, {}, {
-    driver: "codex-app-server", dataDir, env: { HOME: home }, sessionId: "s_tmpdir", cwd,
+    driver, dataDir, env: { HOME: home }, sessionId: "s_tmpdir", cwd,
   });
   assert.ok(isolation?.backend === "bwrap");
   return { cwd, home, runnerTmp, isolation };
@@ -45,7 +45,10 @@ async function codexSessionFixture() {
 
 async function runSpawned(command: string, args: string[], cwd: string, env: Record<string, string>,
   isolation: BwrapSpawnIsolation): Promise<{ code: number | null; out: string; err: string }> {
-  const child = spawnAgent({ command, args, cwd, env, isolation, windowsShell: false });
+  const child = spawnAgent({
+    command, args, cwd, env, isolation, windowsShell: false,
+    scrubInheritedEnv: ["BUN_TMPDIR", "BUN_INSTALL_CACHE_DIR"],
+  });
   child.stdin.end();
   let out = "", err = "";
   child.stdout.setEncoding("utf8");
@@ -65,7 +68,7 @@ const TAKE_REGISTRY_LOCK = [
 ];
 
 test("a Codex session's TMPDIR is writable under its real bwrap boundary", { skip: SKIP_BWRAP }, async () => {
-  const { cwd, runnerTmp, isolation } = await codexSessionFixture();
+  const { cwd, runnerTmp, isolation } = await sessionFixture();
   // Control: the same boundary with the runner's TMPDIR passed straight through is the reported bug.
   const raw = spawnSync(isolation.command, buildBwrapArgs({ command: "/bin/sh", args: TAKE_REGISTRY_LOCK, cwd }, isolation),
     { ...RUN, cwd, env: { ...process.env, TMPDIR: runnerTmp } });
@@ -78,18 +81,39 @@ test("a Codex session's TMPDIR is writable under its real bwrap boundary", { ski
 });
 
 test("a writable TMPDIR keeps its value under the real bwrap boundary", { skip: SKIP_BWRAP }, async () => {
-  const { cwd, isolation } = await codexSessionFixture();
+  const { cwd, isolation } = await sessionFixture();
   const launched = await runSpawned("/bin/sh", TAKE_REGISTRY_LOCK, cwd, { TMPDIR: cwd }, isolation);
   assert.equal(launched.code, 0, launched.err);
   assert.equal(launched.out, cwd);
 });
+
+for (const driver of ["codex-app-server", "claude-code"] as const) {
+  test(`${driver} can write Bun temp and cache files on launch and relaunch`, { skip: SKIP_BWRAP }, async () => {
+    const { cwd, home, runnerTmp, isolation } = await sessionFixture(driver);
+    const probe = [
+      "-ec", `
+        test "$BUN_TMPDIR" = /tmp
+        test "$BUN_INSTALL_CACHE_DIR" = /tmp/bun-cache
+        mkdir "$BUN_INSTALL_CACHE_DIR"
+        echo temp > "$BUN_TMPDIR/probe"
+        echo cache > "$BUN_INSTALL_CACHE_DIR/probe"
+      `,
+    ];
+    const first = await runSpawned("/bin/sh", probe, cwd, { HOME: home }, isolation);
+    assert.equal(first.code, 0, first.err);
+    const relaunched = await runSpawned("/bin/sh", probe, cwd, {
+      HOME: home, BUN_TMPDIR: runnerTmp, BUN_INSTALL_CACHE_DIR: join(home, ".bun/install/cache"),
+    }, isolation);
+    assert.equal(relaunched.code, 0, relaunched.err);
+  });
+}
 
 test("real codex sandbox: the inner sandbox takes its registry lock from a runner-launched session", {
   skip: SKIP_BWRAP,
 }, async (t) => {
   const version = spawnSync(CODEX, ["--version"], RUN);
   if (version.error || version.status !== 0) { t.skip(`codex is not installed (${version.error?.message ?? version.stderr})`); return; }
-  const { cwd, home, runnerTmp, isolation } = await codexSessionFixture();
+  const { cwd, home, runnerTmp, isolation } = await sessionFixture();
   const codexHome = join(cwd, ".codex-home");
   mkdirSync(codexHome);
   const env = { HOME: home, CODEX_HOME: codexHome, TMPDIR: runnerTmp };

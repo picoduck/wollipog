@@ -10,6 +10,7 @@ export const PI_AGENT_CONTROL_PROBE_NONCE_ENV = "WOLLIPOG_PI_AGENT_CONTROL_PROBE
 export const PI_SECURITY_REQUEST_TITLE = "Wollipog Security Approval";
 export const PI_SECURITY_REQUEST_PREFIX = "wollipog-security-v1:";
 export const PI_SECURITY_REQUEST_NONCE_ENV = "WOLLIPOG_PI_SECURITY_REQUEST_NONCE";
+export const PI_SHELL_APPROVAL_ALLOW = "allow";
 /** Reported once per launch at session_start as `<launch nonce>.<state>.<base64url cwd>`, where the
  * nonce is minted by the driver for that one process. `declined` means Pi dispatched project_trust
  * for that canonical cwd and the extension declined it without remembering; `not_requested` means
@@ -82,6 +83,7 @@ const HANDSHAKE_TIMEOUT_MS = 35_000;
 const STATUS_KEY = ${JSON.stringify(PI_AGENT_CONTROL_STATUS_KEY)};
 const SECURITY_TITLE = ${JSON.stringify(PI_SECURITY_REQUEST_TITLE)};
 const SECURITY_PREFIX = ${JSON.stringify(PI_SECURITY_REQUEST_PREFIX)};
+const SHELL_APPROVAL_ALLOW = ${JSON.stringify(PI_SHELL_APPROVAL_ALLOW)};
 const PROJECT_TRUST_STATUS_KEY = ${JSON.stringify(PI_PROJECT_TRUST_STATUS_KEY)};
 const APPROVAL_INPUT_LIMIT = 16000;
 const APPROVAL_INPUT_TRUNCATED = "\\n… [truncated by Wollipog]";
@@ -95,9 +97,12 @@ function approvalInput(value) {
 
 async function securityApproval(ctx, payload) {
   const nonce = process.env.${PI_SECURITY_REQUEST_NONCE_ENV};
-  if (!nonce || !ctx?.hasUI || typeof ctx.ui?.confirm !== "function") return undefined;
+  if (!nonce || !ctx?.hasUI) return undefined;
   const encoded = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
-  return ctx.ui.confirm(SECURITY_TITLE, SECURITY_PREFIX + nonce + "." + encoded);
+  const envelope = SECURITY_PREFIX + nonce + "." + encoded;
+  // Pi's input reply can carry a refusal reason back to the tool-call hook.
+  if (payload.toolName === "bash") return ctx.ui?.input?.(SECURITY_TITLE + "\\n" + envelope);
+  return ctx.ui?.confirm?.(SECURITY_TITLE, envelope);
 }
 
 function text(message) {
@@ -168,13 +173,18 @@ export default function (pi) {
   // tool_call is Pi's documented pre-execution interception point. A missing/cancelled bridge
   // blocks rather than falling through to execution; the driver applies the selected live mode.
   pi.on("tool_call", async (event, ctx) => {
+    const toolName = typeof event?.toolName === "string" ? event.toolName.slice(0, 256) : "Pi Tool";
     const approved = await securityApproval(ctx, {
       kind: "tool_call",
       toolCallId: typeof event?.toolCallId === "string" ? event.toolCallId.slice(0, 512) : "",
-      toolName: typeof event?.toolName === "string" ? event.toolName.slice(0, 256) : "Pi Tool",
+      toolName,
       input: approvalInput(event?.input),
     });
-    if (approved !== true) return { block: true, reason: "Blocked by Wollipog permission policy." };
+    if (approved === (toolName === "bash" ? SHELL_APPROVAL_ALLOW : true)) return;
+    return {
+      block: true,
+      reason: typeof approved === "string" ? approved : "Blocked by Wollipog permission policy.",
+    };
   });
 
   const failPending = (error) => {

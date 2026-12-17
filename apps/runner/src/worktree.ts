@@ -923,13 +923,55 @@ async function validateBranch(context: AgentContext, repoPath: string, branch: s
   return branch;
 }
 
+/** Restore only the verified, selected linked checkout. Never reset a branch, guess a remote,
+ * stash changes or overwrite ignored files. Git also checks branch occupancy at switch time. */
+export async function restoreWorktreeBranch(
+  repoPath: string,
+  path: string,
+  expected: string,
+  current: string,
+  options: WorktreeOptions,
+  beforeSwitch: () => void,
+): Promise<void> {
+  const context = options.context ?? nativeContext;
+  await validateBranch(context, repoPath, expected);
+  await validateBranch(context, repoPath, current);
+  const listed = parseWorktreePorcelain(await command(context, repoPath, ["worktree", "list", "--porcelain", "-z"]));
+  if (listed.some((item) => item.branch === current && !sameWorktreePath(context, item.path, path))) {
+    throw new Error(`Branch ${current} is checked out in another worktree. Check which branch this session should use.`);
+  }
+  if (listed.some((item) => item.branch === expected)) {
+    throw new Error(`Branch ${expected} is already checked out in another worktree. Free that branch and try again.`);
+  }
+  const ref = `refs/heads/${expected}`;
+  if (!(await command(context, repoPath, ["for-each-ref", "--format=%(refname)", ref])).split("\n").includes(ref)) {
+    throw new Error(`The recorded branch ${expected} no longer exists locally. Restore it before switching back.`);
+  }
+  // Also proves the link back to this exact checkout and the branch in its own HEAD.
+  await verifyRecoveredBranchWorktree(repoPath, path, current, options);
+  const dirty = await command(context, path,
+    ["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"]);
+  if (dirty) {
+    throw new Error("This worktree has uncommitted changes. Commit or stash them before switching branches.");
+  }
+  beforeSwitch();
+  await command(context, path, ["switch", "--no-guess", "--no-overwrite-ignore", "--no-recurse-submodules", "--", expected], 120_000);
+  const restored = await registeredSessionWorktree(repoPath, path, options);
+  if (restored.branch !== expected) throw new Error("The selected worktree changed during recovery. Check its branch and try again.");
+}
+
 /** Create a distinct session-owned worktree from an explicit ref without consulting the primary
  * checkout's HEAD. The branch is created, never reset: a pre-existing branch fails closed instead
  * of moving an unrelated ref. */
 export async function createRequestedWorktree(
   repoPath: string,
   sessionId: string,
-  request: { baseRef: string; branch: string },
+  request: {
+    baseRef: string;
+    branch: string;
+    /** Only incident-bound recovery may release and check out an existing local branch. */
+    releaseBranch?: (destination: string) => Promise<void>;
+  },
   options: RequestedWorktreeOptions = {},
 ): Promise<SessionWorktreeHandle> {
   const context = options.context ?? nativeContext;
@@ -950,6 +992,21 @@ export async function createRequestedWorktree(
   options.onProgress?.("validating");
   let listed = await command(context, repoPath, ["worktree", "list", "--porcelain", "-z"]);
   let matching = parseWorktreePorcelain(listed).find((entry) => sameWorktreePath(context, entry.path, path));
+  if (request.releaseBranch) {
+    if (matching || !await worktreePathAbsent(path, options)) {
+      throw new Error("The destination for this branch is already in use. Check the session's linked worktrees.");
+    }
+    await request.releaseBranch(path);
+    const tip = (await command(context, repoPath, ["rev-parse", "--verify", `refs/heads/${branch}`])).trim();
+    if (tip !== baseCommit) throw new Error("The branch tip changed during recovery. Check the branch before continuing.");
+    options.reserveWorktree?.(path, branch);
+    await materializeWorktree(context, repoPath, path, [path, branch], options);
+    const created = await registeredSessionWorktree(repoPath, path, options);
+    if (created.branch !== branch || created.baseCommit !== baseCommit) {
+      throw new Error("The recovered worktree changed during checkout. Check the branch before continuing.");
+    }
+    return { path, branch, baseRef, baseCommit, attached: false, created: true, branchPreexisted: true };
+  }
   // The slot, registered on this branch, whose directory has gone (#4209). Its registration still holds
   // an index, a reflog and private refs, so it goes only when the caller proves it is its own and no
   // one else's: then just it goes, never another worktree's, and the worktree is made again on the
@@ -1211,6 +1268,18 @@ async function reuseRecoveredBranchWorktree(
   branch: string,
   options: WorktreeOptions,
 ): Promise<RecoveredBranchWorktree> {
+  const verified = await verifyRecoveredBranchWorktree(repoPath, path, branch, options);
+  const uncommittedChanges = await worktreeUncommittedChanges(verified.path, options);
+  return { ...verified, baseRef: branch, attached: true, created: false,
+    reusedInPlace: uncommittedChanges === undefined ? {} : { uncommittedChanges } };
+}
+
+async function verifyRecoveredBranchWorktree(
+  repoPath: string,
+  path: string,
+  branch: string,
+  options: WorktreeOptions,
+): Promise<SessionWorktreeHandle> {
   const context = options.context ?? nativeContext;
   const unverified = (reason: string) => new Error(`branch ${branch} is checked out in worktree ${path}, which could not be ` +
     `verified as this Location's repository: ${reason}`);
@@ -1255,9 +1324,7 @@ async function reuseRecoveredBranchWorktree(
       throw unverified("its Git admin directory belongs to another worktree");
     }
   }
-  const uncommittedChanges = await worktreeUncommittedChanges(verified.path, options);
-  return { ...verified, baseRef: branch, attached: true, created: false,
-    reusedInPlace: uncommittedChanges === undefined ? {} : { uncommittedChanges } };
+  return verified;
 }
 
 class RemoteDefaultBaseError extends Error {
@@ -2036,6 +2103,13 @@ function linkedChangeRequest(value: string): LinkedChangeRequest | null {
   }
 }
 
+// GitHub returns the canonical spelling even when the approved owner/repo is lowercase.
+// Fold only ASCII owner and repository names, leaving the entire remaining URL exact.
+function githubPullRequestIdentity(url: string): string {
+  return url.replace(/^https:\/\/github\.com\/[A-Za-z0-9-]+\/[A-Za-z0-9_.-]+\//u,
+    (prefix) => prefix.toLowerCase());
+}
+
 export function parseWorktreePullRequestState(
   raw: string,
   expectedUrl: string,
@@ -2051,8 +2125,10 @@ export function parseWorktreePullRequestState(
       sha?: unknown;
     };
     const headOid = expected.provider === "github" ? parsed.headRefOid : parsed.sha;
-    if ((expected.provider === "github" ? parsed.url : parsed.web_url) !== expectedUrl ||
-        typeof parsed.state !== "string") return null;
+    const matches = expected.provider === "github"
+      ? typeof parsed.url === "string" && githubPullRequestIdentity(parsed.url) === githubPullRequestIdentity(expectedUrl)
+      : parsed.web_url === expectedUrl;
+    if (!matches || typeof parsed.state !== "string") return null;
     const proof = typeof headOid === "string" && /^[a-f0-9]{40,64}$/iu.test(headOid)
       ? { headOid: headOid.toLowerCase() }
       : {};

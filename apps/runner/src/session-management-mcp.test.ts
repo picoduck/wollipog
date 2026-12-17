@@ -582,6 +582,24 @@ test("descendant merge resolution returns the server action before consumption (
   assert.equal(calls.length, 1, "the resolution response suffices; no inferred or separately reconstructed command");
 });
 
+test("descendant decision resolution waits past the control plane's carry-over commit deadline (#5162)", async () => {
+  // Applying a carry-over reads its issue through the forge first and commits within 25 seconds of
+  // that read or applies nothing; the tool must not give up before then and report a failure.
+  const { deps } = makeDeps(() => ({ status: 200, body: { id: "root" } }));
+  deps.orchestrator = true;
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  const deadlines: number[] = [];
+  AbortSignal.timeout = (ms: number) => { deadlines.push(ms); return timeout(ms); };
+  try {
+    const result = await callTool(deps, "resolve_descendant_workflow_decision", { sessionId: "root", occurrenceId: "workflow_1", outcome: "approve" });
+    assert.equal(result.isError, undefined);
+  } finally {
+    AbortSignal.timeout = timeout;
+  }
+  assert.equal(deadlines.length, 1);
+  assert.ok(deadlines[0]! >= 75_000, `the request deadline is ${deadlines[0]} ms`);
+});
+
 test("descendant decision resolution and child verification return a compact child, not its full session view", async () => {
   // The control plane answers both routes with the child's full SessionView; a realistic one
   // carries a large slash-command catalog and job history that overflowed tool results (#3080).
@@ -1399,8 +1417,12 @@ test("wait progress reports are throttled, skip short waits, stop when refused, 
 });
 
 test("wait_session never turns an unreadable or cancelled session read into a timeout result", async () => {
-  // A 2xx whose body fails to read reaches the handler without a session; past the deadline that
-  // must stay an error rather than a timeout carrying empty metadata.
+  // Even past the deadline, these replies must be errors rather than timeouts with empty metadata.
+  const errors = {
+    reset: "control plane response body could not be read",
+    cancelled: "request cancelled",
+    "no session": "control plane returned no session status for child",
+  };
   for (const mode of ["reset", "cancelled", "no session"] as const) {
     let now = 0;
     const controller = new AbortController();
@@ -1414,7 +1436,7 @@ test("wait_session never turns an unreadable or cancelled session read into a ti
       } }),
     });
     assert.equal(result.isError, true, mode);
-    assert.match(resultText(result), mode === "cancelled" ? /^request cancelled$/ : /^control plane returned no session status for child$/, mode);
+    assert.equal(resultText(result), errors[mode], mode);
   }
 });
 
@@ -1644,6 +1666,49 @@ test("cancelling an in-flight mutation reports its potentially committed outcome
   assert.match(resultText(result), /may already have applied it/);
   assert.match(resultText(result), /inspect current state before retrying/);
 });
+
+for (const tool of [
+  { name: "get_session", method: "GET", args: { sessionId: "s_child" } },
+  { name: "prompt_session", method: "POST", args: { sessionId: "s_child", text: "continue" } },
+]) {
+  for (const cancel of [false, true]) {
+    test(`${tool.name} reports ${cancel ? "cancellation during" : "failure reading"} a successful response body`, { timeout: 5_000 }, async () => {
+      const controller = new AbortController();
+      const readingBody = Promise.withResolvers<void>();
+      const fetch: McpFetch = async (_url, init) => {
+        assert.equal(init?.method, tool.method);
+        return {
+          ok: true,
+          status: 200,
+          text: () => new Promise((_resolve, reject) => {
+            if (cancel) {
+              init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), { once: true });
+              readingBody.resolve();
+            } else {
+              reject(new Error("connection reset during body read"));
+            }
+          }),
+        };
+      };
+      const pending = callTool({
+        fetch, cpUrl: CP_URL, selfSessionId: SELF_ID, token: "", signal: controller.signal,
+      }, tool.name, tool.args);
+      if (cancel) {
+        await readingBody.promise;
+        controller.abort();
+      }
+      const result = await pending;
+      assert.equal(result.isError, true);
+      const message = resultText(result);
+      assert.match(message, cancel ? /^request cancelled\b/ : /^control plane response body could not be read\b/);
+      if (tool.method === "POST") {
+        assert.match(message, /may already have applied it — inspect current state before retrying/);
+      } else {
+        assert.doesNotMatch(message, /may already have applied it/);
+      }
+    });
+  }
+}
 
 /* -------------------------------------------------------------------------- */
 /* Per-tool dispatch: exact method + URL + body                                */
@@ -3532,7 +3597,15 @@ test("attach_session_artifact refuses before reading or uploading when the reque
     });
     const unknown = await callTool(dropped.deps, "attach_session_artifact", { path: file });
     assert.equal(unknown.isError, true);
-    assert.match(resultText(unknown), /outcome is unknown\. Attach the same file again/u);
+    assert.match(resultText(unknown), /outcome is unknown\. If you attach the same file again/u);
+    const unreadable = await callTool({
+      ...current.deps,
+      controlPlaneProtocolVersion: PROTOCOL_VERSION,
+      fetch: async () => ({ ok: true, status: 201, text: async () => { throw new Error("connection reset"); } }),
+    }, "attach_session_artifact", { path: file });
+    assert.equal(unreadable.isError, true);
+    assert.match(resultText(unreadable), /inspect current state before retrying/);
+    assert.match(resultText(unreadable), /If you attach the same file again, a previous upload is returned without creating a duplicate/);
     // Committed, success status sent, body lost: the same unknown outcome one step later. It must
     // not be reported as the control plane having stored different bytes.
     for (const body of [null, "", { ok: true }, { artifactId: "art_1" }]) {
@@ -3541,7 +3614,7 @@ test("attach_session_artifact refuses before reading or uploading when the reque
         : { status: 201, body });
       const lost = await callTool(truncated.deps, "attach_session_artifact", { path: file });
       assert.equal(lost.isError, true, JSON.stringify(body));
-      assert.match(resultText(lost), /answer did not arrive intact\. The upload's outcome is unknown\. Attach the same file again/u);
+      assert.match(resultText(lost), /answer did not arrive intact\. The upload's outcome is unknown\. If you attach the same file again/u);
       assert.doesNotMatch(resultText(lost), /stored different bytes/u, JSON.stringify(body));
     }
     const rejected = makeDeps((call) => call.url.endsWith("/api/compatibility")

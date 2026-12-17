@@ -62,7 +62,7 @@ import {
 import { dispatch as dispatchManagerTool } from "../../runner/src/session-management-mcp.js";
 import { ControlPlaneDb, campaignRequestToken } from "./db.js";
 import { WITHHELD_RUNNER_ERROR, issueClosureBindingSnapshot, issueClosureChildren, normalizeIssueClosureSnapshot } from "./github-issue-closure.js";
-import { scopeView } from "./campaign-issue-scope.js";
+import { scopeCompatibility, scopeView } from "./campaign-issue-scope.js";
 import { CAMPAIGN_WORK_LEDGER_SCHEMA } from "./campaign-work-ledger-store.js";
 import { applyClaudeReconciliation, previewClaudeReconciliation, observeReconciliationRevision } from "./claude-cost-reconciliation.js";
 import { parseRateTable } from "./usage-pricing.js";
@@ -137,7 +137,7 @@ async function proposeSeedEpic(svc: SessionsService, db: ControlPlaneDb, hub: Fa
  * runtime and runner handler restored.
  */
 async function createWithIssueListReading<T extends { ok: boolean; data?: { id: string } }>(
-  svc: SessionsService, db: ControlPlaneDb, hub: FakeHub, numbers: number[], create: () => T): Promise<T> {
+  svc: SessionsService, db: ControlPlaneDb, hub: FakeHub, numbers: number[], create: () => T, repository = "team/repo"): Promise<T> {
   const internals = svc as unknown as { decisionRuntime: DecisionRuntime };
   const previousRuntime = internals.decisionRuntime;
   const previousHandler = hub.requestHandler;
@@ -147,8 +147,8 @@ async function createWithIssueListReading<T extends { ok: boolean; data?: { id: 
   hub.requestHandler = (message) => {
     if (message.type === "campaign_issue_scope" && message.operation === "inspect") {
       const issues = message.issues ?? [];
-      return { type: "campaign_issue_scope_result", requestId: message.requestId, sessionId: message.sessionId, ok: true, repository: "team/repo",
-        candidates: issues.map((number) => ({ issue: { repository: "team/repo", number }, title: `Issue ${number}`, source: "member_checklist" as const })),
+      return { type: "campaign_issue_scope_result", requestId: message.requestId, sessionId: message.sessionId, ok: true, repository,
+        candidates: issues.map((number) => ({ issue: { repository, number }, title: `Issue ${number}`, source: "member_checklist" as const })),
         ...(message.facts ? { issueFacts: issues.map((number) => ({ number, kind: "issue" as const, state: "open" as const, labels: [], assignees: [],
           title: `Issue ${number}`, bodyExcerpt: "" })) } : {}) };
     }
@@ -166,8 +166,8 @@ async function createWithIssueListReading<T extends { ok: boolean; data?: { id: 
       const prompt = hub.sentOfType("start_session").filter((message) => message.spec.sessionId === id).at(-1)?.initialPrompt;
       if (db.initialUserMessageText(id) === null && prompt) db.appendEvent(id, { kind: "user_message", text: prompt }, Date.now());
       await svc.proposeCampaignSeedScope(id, { requestId: `seed-${id}`, expectedRevision: 0, removals: [],
-        additions: numbers.map((number) => ({ repository: "team/repo", number })), explanation: "The issues the message names.",
-        proposal: { issues: numbers.map((number) => ({ repository: "team/repo", number, origin: "owner_named" as const, rationale: "Named." })),
+        additions: numbers.map((number) => ({ repository, number })), explanation: "The issues the message names.",
+        proposal: { issues: numbers.map((number) => ({ repository, number, origin: "owner_named" as const, rationale: "Named." })),
           requestedCount: null, constraints: [], withheldOperations: [] } });
     }
     return created;
@@ -1819,7 +1819,7 @@ async function stopAndArchiveCampaignFixture(completion: "retain" | "stop_and_ar
       },
     },
     validateOrchestratorDefaults: () => null,
-  }));
+  }), "picoduck/wollipog");
   assert.ok(created.ok && created.data, created.error);
   assert.deepEqual(db.getSession(created.data.id)!.orchestratorPolicy!.issueNumbers, [1440], "the reading granted the named issue");
   const parent = db.getSession(created.data.id)!;
@@ -8613,7 +8613,8 @@ test("Guardian-direct merge receipts consume once and fail closed across every c
     }
   });
 
-  await t.test("outer-boundary same-turn enqueue without a Guardian receipt consumes once and unblocks verification (#3889)", async () => {
+  const reconcileSquash = async (laterTurn: boolean) => {
+    const { parseWorktreePullRequestState } = await import("../../runner/src/worktree.js");
     const { CodexAppServerDriver } = await import("../../runner/src/drivers/codex-app-server.js");
     const { SessionManager } = await import("../../runner/src/session-manager.js");
     const { db, hub, svc, child, parent, arm } = setup();
@@ -8641,11 +8642,20 @@ test("Guardian-direct merge receipts consume once and fail closed across every c
       const manager = Object.create(SessionManager.prototype);
       Object.assign(manager, {
         store: { readMeta: () => ({ driver: "codex-app-server", agentSessionId: "thread-1",
-          repoPath: "/fixture", logEpoch: 0 }), readEvents: () => [] },
+          worktreePath: laterTurn ? "/reclaimed" : "/active", repoPath: "/fixture", logEpoch: 0 }), readEvents: () => [] },
         active: new Map([[child.id, { client: driver }]]),
       });
-      let forgeHead = armed.snapshot.headSha;
-      manager.resolveWorktreePullRequestState = async () => ({ state: "merged", headOid: forgeHead });
+      const canonicalUrl = "https://github.com/PicoDuck/Wollipog/pull/3889";
+      const forge = { url: canonicalUrl, state: "OPEN", headRefOid: armed.snapshot.headSha,
+        mergeCommit: null as { oid: string } | null };
+      manager.resolveWorktreePullRequestState = async (path: string, url: string) => {
+        if (path === "/reclaimed") return null;
+        const proof = parseWorktreePullRequestState(JSON.stringify(forge), url);
+        if (path === "/fixture" && !laterTurn && proof) {
+          assert.fail("a contrary observation from the active worktree must not trigger a second read");
+        }
+        return proof;
+      };
       let requests = 0;
       hub.requestHandler = async (message) => {
         assert.equal(message.type, "reconcile_workflow_action");
@@ -8656,24 +8666,45 @@ test("Guardian-direct merge receipts consume once and fail closed across every c
       };
       const retry = () => svc.reconcileWorkflowDecision(child.id, armed.decision.occurrenceId,
         { resourceSnapshot: armed.snapshot }, () => true);
-      forgeHead = "f".repeat(40);
-      assert.equal((await retry()).status, 409, "even a real successful command needs the approved merged head");
-      assert.equal(db.workflowDecisionByOccurrence(armed.decision.occurrenceId)?.status, "approved");
-      forgeHead = armed.snapshot.headSha;
+      const refused = async (reason: RegExp) => {
+        const result = await retry();
+        assert.equal(result.status, 409);
+        assert.match(result.error!, reason);
+        assert.equal(db.workflowDecisionByOccurrence(armed.decision.occurrenceId)?.status, "approved");
+      };
+      await refused(/state.*OPEN/);
+      forge.state = "MERGED";
+      forge.mergeCommit = { oid: "f".repeat(40) };
+      forge.headRefOid = "";
+      await refused(/head SHA.*unavailable/);
+      forge.headRefOid = "b".repeat(40);
+      await refused(new RegExp(`head SHA.*${forge.headRefOid}`));
+      forge.url = "https://github.com/picoduck/wollipog/pull/3890";
+      forge.headRefOid = armed.snapshot.headSha;
+      await refused(/state.*unavailable/);
+      forge.url = canonicalUrl;
+      if (laterTurn) {
+        turn.status = "completed";
+        hub.setSessionQueue(child.id, [], false, "session-turn-2");
+      }
       const result = await retry();
       assert.ok(result.ok, result.error);
-      assert.equal(result.data?.status, "consumed", "the active provider turn need not finish first");
+      assert.equal(result.data?.status, "consumed", "only the original head proves the squash merge");
       turn.status = "completed";
       hub.setSessionQueue(child.id, [], false, "session-turn-2");
+      const beforeReplay = requests;
       assert.equal((await retry()).status, 409, "unchanged next-turn retry cannot consume twice");
-      assert.equal(requests, 2, "consumed occurrence rejects before asking the runner again");
+      assert.equal(requests, beforeReplay, "consumed occurrence rejects before asking the runner again");
       svc.onSessionStatus(child.id, "idle");
       const report = db.appendEvent(child.id, { kind: "agent_message", text: "Delivered.", final: true }, Date.now());
       const verified = svc.verifyCampaignChild(parent.id, { childSessionId: child.id,
         reportEventSeq: report.seq, followUpsAccounted: true });
       assert.ok(verified.ok, verified.error);
     } finally { db.close(); }
-  });
+  };
+  await t.test("same-turn squash enqueue without a Guardian receipt consumes once and unblocks verification (#3889)",
+    () => reconcileSquash(false));
+  await t.test("a later turn reconciles a squash merge after worktree reclamation (#5149)", () => reconcileSquash(true));
 
   await t.test("a same-head re-enqueue reconciles the landed occurrence and supersedes the ejected one (#3991)", async () => {
     const { CodexAppServerDriver } = await import("../../runner/src/drivers/codex-app-server.js");
@@ -16785,6 +16816,37 @@ test("a member's permission decision names them to the runner, and nothing else 
   assert.equal(parent.resolvedBy, undefined, "a Parent Control decision names its parent session instead");
 });
 
+test("baseline transitions require current owner authority at dispatch and commit", () => {
+  const { db, hub, svc } = makeHarness();
+  const id = seedSession(svc, hub);
+  db.raw().prepare("UPDATE session_ownership SET owner_kind='user', owner_id='usr_local_owner' WHERE session_id=?").run(id);
+  const owner = db.sessionOwnerUser(id)!;
+  assert.ok(owner);
+  const requestId = "provider-auth:baseline";
+  const optionId = "auth:baseline:preview";
+  db.setPendingApproval(id, { requestId, title: "Authentication Required", kind: "authentication",
+    options: [{ optionId, name: "Review Recovery Baseline", kind: "allow_once" }] });
+  const request = { sessionId: id, recoveryRequestId: requestId, optionId, ownerUserId: owner.userId };
+  const before = hub.sentOfType("resolve_permission").length;
+  for (const actor of [{ kind: "agent" as const, id: "agent" }, { kind: "human" as const },
+    { kind: "human" as const, id: "other" }]) {
+    assert.equal(svc.approve(id, requestId, optionId, actor).status, 403);
+  }
+  assert.equal(svc.approve(id, requestId, optionId, { kind: "human", id: owner.userId }, "parent").status, 403);
+  assert.equal(svc.approve(id, requestId, optionId, { kind: "human", id: owner.userId }, undefined, () => false).status, 403);
+  assert.equal(hub.sentOfType("resolve_permission").length, before);
+  assert.ok(svc.approve(id, requestId, optionId, { kind: "human", id: owner.userId }).ok);
+  assert.equal(hub.sentOfType("resolve_permission").at(-1)!.providerBaselineOwnerUserId, owner.userId);
+  assert.equal(svc.authorizeProviderAuthenticationBaseline(RUNNER_ID, request), true);
+  assert.equal(svc.authorizeProviderAuthenticationBaseline("other-runner", request), false);
+  assert.equal(svc.authorizeProviderAuthenticationBaseline(RUNNER_ID, { ...request, ownerUserId: "other" }), false);
+  assert.equal(svc.authorizeProviderAuthenticationBaseline(RUNNER_ID, { ...request, optionId: "auth:baseline:old" }), false);
+  db.raw().prepare("UPDATE session_ownership SET owner_kind='organization', owner_id=organization_id WHERE session_id=?").run(id);
+  assert.equal(svc.authorizeProviderAuthenticationBaseline(RUNNER_ID, request), false);
+  db.setPendingApproval(id, null);
+  assert.equal(svc.authorizeProviderAuthenticationBaseline(RUNNER_ID, request), false);
+});
+
 test("authentication actions remain parked until the runner reports their outcome", () => {
   const { db, hub, svc } = makeHarness();
   const id = seedSession(svc, hub);
@@ -24447,8 +24509,8 @@ function liveDailyBudgetHarness(budgetUsd: number) {
   }));
   harness.db.setUsageDailyBudget("org_personal", budgetUsd, Date.now());
   const own = harness.db.raw().prepare("UPDATE session_ownership SET owner_kind='user', owner_id='usr_local_owner' WHERE session_id=?");
-  const seed = () => {
-    const id = seedSession(harness.svc, harness.hub, { prompt: "Spend" });
+  const seed = (agentId = AGENT_ID) => {
+    const id = seedSession(harness.svc, harness.hub, { prompt: "Spend", agentId });
     own.run(id);
     harness.db.updateSessionStatus(id, "running", Date.now());
     return id;
@@ -24550,7 +24612,7 @@ test("an interrupted turn's open estimate counts toward the day it ran, not ever
   assert.ok(created.ok, created.error);
 });
 
-test("live tokens without a rate are not free toward the daily budget, while recorded unpriced usage keeps its old handling (#3196)", () => {
+test("live tokens without a rate are not free toward the daily budget (#3196)", () => {
   const { db, svc, seed, live } = liveDailyBudgetHarness(10);
   const a = seed();
   live(a, 10, 5, "unrated-model");
@@ -24560,11 +24622,110 @@ test("live tokens without a rate are not free toward the daily budget, while rec
   assert.ok(svc.approve(a, session.pendingApproval!.requestId, "continue").ok);
   session = db.getSession(a)!;
   assert.deepEqual([session.status, session.pendingApproval], ["running", null], "Continue acknowledges it for the session");
-
   const b = seed();
-  db.appendEvent(b, { kind: "token_usage", model: "unrated-model", inputTokens: 10, outputTokens: 5 }, Date.now(), { accrueUsage: true });
-  svc.onSessionStatus(b, "idle");
-  assert.equal(db.getSession(b)!.pendingApproval, null, "recorded unpriced usage concerns only a session's own cost guardrails");
+  svc.onSessionEvent(a, { kind: "token_usage", model: "unrated-model", inputTokens: 10, outputTokens: 5, liveUsage: "settled" });
+  assert.equal(db.getSession(a)!.pendingApproval, null);
+  assert.equal(db.getSession(b)!.pendingApproval?.kind, "cost_unpriced", "settlement still holds unacknowledged siblings");
+});
+
+test("settled unrated Codex usage holds the owner's sessions until each acknowledges it (#3235)", () => {
+  const { db, svc, seed, today } = liveDailyBudgetHarness(2);
+  const a = seed(CODEX_APP_AGENT_ID), b = seed();
+  svc.onSessionEvent(a, { kind: "token_usage", inputTokens: 100, costUsd: 0.5 });
+  assert.equal(today(), 0.5);
+  assert.equal(db.getSession(a)!.pendingApproval, null);
+  svc.onSessionEvent(a, { kind: "token_usage", model: "codex-no-rate", inputTokens: 500, outputTokens: 20 });
+  for (const id of [a, b]) {
+    const session = db.getSession(id)!;
+    assert.equal(session.status, "input_required");
+    assert.equal(session.pendingApproval?.kind, "cost_unpriced");
+    assert.match(session.pendingApproval!.title, /daily budget.*rate/i);
+  }
+  svc.onSessionStatus(a, "idle");
+  assert.ok(svc.approve(a, db.getSession(a)!.pendingApproval!.requestId, "continue").ok);
+  assert.equal(db.getSession(a)!.costUnpricedAcknowledged, true);
+  assert.equal(db.getSession(a)!.pendingApproval, null);
+  assert.equal(db.getSession(b)!.costUnpricedAcknowledged, false);
+  assert.equal(db.getSession(b)!.pendingApproval?.kind, "cost_unpriced");
+  assert.match(svc.prompt(b, "retry", []).error ?? "", /daily budget.*rate/i);
+  const resumed = svc.prompt(a, "continue", []);
+  assert.ok(resumed.ok, resumed.error);
+  svc.onSessionStatus(a, "running");
+  const child = svc.createSession({ runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentId: AGENT_ID, useWorktree: false },
+    undefined, undefined, false, false, false, { parentSessionId: a });
+  assert.equal(child.status, 409);
+  assert.match(child.error ?? "", /daily budget.*rate/i, "a child cannot inherit its parent's acknowledgment");
+  svc.onSessionEvent(a, { kind: "token_usage", model: "codex-no-rate", inputTokens: 20 });
+  assert.equal(db.getSession(a)!.pendingApproval, null);
+  svc.onSessionEvent(a, { kind: "token_usage", inputTokens: 100, costUsd: 1.5 });
+  assert.equal(today(), 2);
+  assert.equal(db.getSession(a)!.pendingApproval?.kind, "daily_budget", "Continue never waives priced spend");
+});
+
+test("daily admission sees only today's unpriced user buckets, even after rollup (#3235)", (t) => {
+  const { db, svc, seed } = liveDailyBudgetHarness(10);
+  const day = 86_400_000, start = Math.floor(Date.now() / day) * day + day / 2;
+  t.mock.timers.enable({ apis: ["Date"], now: start });
+  const a = seed(), b = seed(), shared = seed(), team = seed(), other = seed();
+  db.raw().prepare("UPDATE session_ownership SET owner_kind='organization', owner_id='org_personal' WHERE session_id=?").run(shared);
+  db.raw().prepare("UPDATE session_ownership SET owner_kind='team', owner_id='test-team' WHERE session_id=?").run(team);
+  for (const id of [shared, team]) {
+    db.raw().prepare("INSERT OR REPLACE INTO session_launchers VALUES (?, 'usr_local_owner', ?)").run(id, start);
+    assert.equal(db.sessionPersonalUser(id)?.userId, "usr_local_owner");
+  }
+  db.raw().prepare("UPDATE session_ownership SET owner_id='other' WHERE session_id=?").run(other);
+  db.setUsageDailyBudget("org_personal", null, start);
+  svc.onSessionEvent(a, { kind: "token_usage", model: "codex-no-rate", inputTokens: 100 });
+  svc.onSessionStatus(a, "idle");
+  assert.equal(db.getSession(a)!.pendingApproval, null);
+  db.setUsageDailyBudget("org_personal", 10, start);
+  db.updateSessionStatus(a, "stopped", start);
+  db.maintainUsageAggregation(start + 60 * day);
+  assert.ok(db.raw().prepare("SELECT 1 FROM usage_daily WHERE unpriced_records>0").get());
+  for (const id of [shared, team, other]) {
+    svc.onSessionStatus(id, "idle");
+    assert.equal(db.getSession(id)!.pendingApproval, null);
+  }
+  db.updateSessionStatus(b, "idle", start);
+  assert.match(svc.prompt(b, "new turn", []).error ?? "", /daily budget.*rate/i);
+  assert.equal(db.getSession(b)!.pendingApproval?.kind, "cost_unpriced");
+  const create = () => svc.createSession({ runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentId: AGENT_ID, useWorktree: false },
+    undefined, { organizationId: "org_personal", owner: { kind: "user", userId: "usr_local_owner" } });
+  assert.match(create().error ?? "", /daily budget.*rate/i);
+  t.mock.timers.setTime(start + day);
+  assert.ok(create().ok);
+  assert.ok(svc.approve(b, db.getSession(b)!.pendingApproval!.requestId, "continue").ok);
+  assert.equal(db.getSession(b)!.costUnpricedAcknowledged, false, "an expired hold grants no lasting acknowledgment");
+  db.updateSessionStatus(a, "running", start + day);
+  svc.onSessionStatus(a, "idle");
+  assert.equal(db.getSession(a)!.pendingApproval, null);
+  svc.onSessionEvent(a, { kind: "token_usage", model: "codex-no-rate", inputTokens: 100 });
+  assert.equal(db.getSession(b)!.pendingApproval?.kind, "cost_unpriced");
+});
+
+test("provider commands and retained prompt retries recheck settled daily usage (#3235)", () => {
+  for (const retry of [true, false]) {
+    const { db, hub, svc, seed } = liveDailyBudgetHarness(10);
+    const id = seed(), other = seed();
+    db.updateSessionStatus(id, "starting", Date.now());
+    hub.sentToRunner.length = 0;
+    assert.ok(svc.prompt(id, "recoverable submission").ok);
+    const sent = hub.sentOfType("durable_session_command")[0]!;
+    assert.ok(svc.onDurablePromptReceipt(RUNNER_ID, {
+      type: "durable_session_command_update", commandId: sent.commandId, sessionId: id, state: "failed",
+      revision: 2, error: "message was not sent", code: "PROVIDER_AUTHENTICATION_REQUIRED",
+    }));
+    db.updateSessionStatus(id, "idle", Date.now());
+    db.appendEvent(other, { kind: "token_usage", model: "codex-no-rate", inputTokens: 10 }, Date.now(), { accrueUsage: true });
+    const result = retry ? svc.retryPendingWork(id, sent.commandId) : svc.invokeSessionCommand(id, {
+      submissionId: "daily-command", providerCommandId: "compact", catalogRevision: "revision", argumentText: "",
+    });
+    assert.equal(result.status, 409);
+    assert.match(result.error ?? "", /daily budget.*rate/i);
+    assert.equal(db.getSession(id)!.pendingApproval?.kind, "cost_unpriced");
+    assert.equal(db.getSessionPromptCommand(sent.commandId)?.state, "failed");
+    db.close();
+  }
 });
 
 test("a stream without live records, as from a peer before v216, gates the daily budget on settled cost alone (#3196)", () => {
@@ -27501,6 +27662,7 @@ function worktreeRecoveryCampaign(protocolVersion = PROTOCOL_VERSION) {
   const worktreePath = `/repos/demo/.agent-worktrees/${child.id}`;
   const recovery = {
     recoveryId: "worktree-recovery:switched",
+    currentBranch: "fix/issue-1650-x",
     detectedAt: 1_000,
     selectedPath: worktreePath,
     expectedBranch: `agent/${child.id}`,
@@ -27817,6 +27979,7 @@ test("a decision resolved while its child is already held waits unsent, and a st
     svc.onSessionStatus(child.id, "idle");
     // The runner parked the child before anyone resolved its card.
     f.runnerReports(recovery, "input_required");
+    assert.equal(db.getSession(child.id)?.worktreeRecovery?.currentBranch, recovery.currentBranch);
     assert.equal(db.getSession(child.id)?.status, "input_required");
     f.approve(merge.occurrenceId);
     assert.equal(f.resolutionPrompts(merge.occurrenceId).length, 0, "nothing is sent into a known hold");
@@ -29087,7 +29250,8 @@ test("a restart notice the daily budget refuses waits for the budget to be raise
     f.approve(approved.occurrenceId);
     db.raw().prepare("UPDATE session_ownership SET owner_kind='user', owner_id='usr_local_owner' WHERE session_id=?").run(child.id);
     db.setUsageDailyBudget("org_personal", 2, Date.now());
-    db.appendEvent(child.id, { kind: "token_usage", inputTokens: 1, costUsd: 2.5 }, Date.now(), { accrueUsage: true });
+    // Match runnerReports' token totals so the snapshot adds no unrated residual tokens.
+    db.appendEvent(child.id, { kind: "token_usage", inputTokens: 10, outputTokens: 20, costUsd: 2.5 }, Date.now(), { accrueUsage: true });
 
     assert.ok(svc.restart(child.id).ok);
     assert.equal(db.workflowDecisionByOccurrence(approved.occurrenceId)?.status, "revoked");
@@ -31771,6 +31935,472 @@ test("GitLab campaign scope and issue closure require a v249 runner and then rea
     assert.equal(snapshot.url, `${web}/-/issues/123`);
     assert.equal(snapshot.reason, "not_planned");
     assert.deepEqual(snapshot.openPullRequests.map((mr) => mr.url), [`${web}/-/merge_requests/7`]);
+  } finally { db.close(); }
+});
+
+test("seed-granted GitLab Custom campaign enforces gitlabCampaignIssues on scope read and change and fails closed on conflicting sources (#5095)", async () => {
+  const { db, hub, svc } = makeHarness();
+  try {
+    const meta = runnerMeta();
+    meta.agents.find((agent) => agent.id === "test-orchestrator")!.capabilities = {
+      models: [], effortLevels: [], slashCommands: [], supportsImages: false, supportsApprovals: true, permissionModes: ["default", "orchestrator"],
+    };
+    const register = (version: number) => db.registerRunner(meta, Date.now(), version);
+    const previous = RUNNER_CAPABILITY_MIN_PROTOCOL.gitlabCampaignIssues - 1;
+    register(PROTOCOL_VERSION);
+    const created = svc.createSession({
+      runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentId: "test-orchestrator",
+      config: { permissionMode: "orchestrator" }, prompt: "Fix #5095.",
+    }, undefined, undefined, false, false, false, { defaultOwnerUserId: "owner" });
+    assert.ok(created.ok && created.data, created.error);
+    const id = created.data.id;
+    db.updateSessionStatus(id, "running", Date.now());
+
+    const repository = "gitlab.example.com/platform/backend/service";
+    const seedPolicy = db.getSession(id)!.orchestratorPolicy!;
+    delete seedPolicy.issueScope;
+    delete seedPolicy.repositories;
+    delete seedPolicy.control;
+    delete seedPolicy.issueScopeSeed;
+    seedPolicy.issueNumbers = [5095];
+    seedPolicy.issueNumbersSource = "human_launch_request";
+    seedPolicy.issueNumbersRepository = "gitlab.example.com/Platform/Backend/Service";
+    db.raw().prepare("UPDATE sessions SET orchestrator_policy=? WHERE id=?").run(JSON.stringify(seedPolicy), id);
+
+    const requests: string[] = [];
+    hub.requestHandler = (message) => {
+      requests.push(`${message.type}:${"operation" in message ? message.operation : ""}`);
+      if (message.type === "campaign_issue_scope") {
+        return {
+          type: "campaign_issue_scope_result", requestId: message.requestId, sessionId: message.sessionId,
+          ok: true, repository,
+          ...(message.operation === "synchronize"
+            ? { revision: message.scope.revision }
+            : { candidates: (message.issues ?? [5095, 5096]).map((number) => ({ issue: { repository, number }, title: `Issue ${number}`, source: "member_checklist" as const })) }),
+        };
+      }
+      throw new Error(`unexpected fixture command: ${message.type}`);
+    };
+
+    // Outdated runner (< v249): scopeCompatibility, scope read, and scope change refuse without contacting the runner.
+    register(previous);
+    const compat = scopeCompatibility(db, db.getSession(id)!);
+    assert.ok(compat, "scopeCompatibility enforces gitlabCampaignIssues for a seed-granted GitLab launch repository");
+    assert.equal(compat.requiredRunnerProtocolVersion, 249);
+    assert.equal(compat.runnerProtocolVersion, previous);
+
+    const outdatedView = await svc.campaignIssueScope(id);
+    assert.ok(outdatedView.ok && outdatedView.data, outdatedView.error);
+    assert.equal(outdatedView.data.supported, false);
+    assert.equal(outdatedView.data.repository, repository);
+    assert.equal(outdatedView.data.compatibilityMessage, "This machine needs a newer runner for GitLab campaign issues. Update and restart the runner.");
+    assert.equal(outdatedView.data.requiredRunnerProtocolVersion, 249);
+    assert.equal(outdatedView.data.runnerProtocolVersion, previous);
+
+    const proposal = { requestId: "seed-gitlab-scope", expectedRevision: 0, additions: [{ repository, number: 5096 }], removals: [], explanation: "Add #5096" };
+    const refusedProposal = await svc.proposeCampaignIssueScope(id, proposal);
+    assert.equal(refusedProposal.ok, false);
+    assert.equal(refusedProposal.status, 409);
+    assert.equal(refusedProposal.error, "This machine needs a newer runner for GitLab campaign issues. Update and restart the runner.");
+    assert.equal(refusedProposal.capabilityRequirement?.requiredRunnerProtocolVersion, 249);
+    assert.equal(refusedProposal.capabilityRequirement?.runnerProtocolVersion, previous);
+    assert.deepEqual(requests, [], "nothing reaches an older runner before GitLab floor enforcement");
+
+    // Current runner: scope read and scope change succeed.
+    register(PROTOCOL_VERSION);
+    assert.equal(scopeCompatibility(db, db.getSession(id)!), null);
+    const currentView = await svc.campaignIssueScope(id);
+    assert.ok(currentView.ok && currentView.data, currentView.error);
+    assert.equal(currentView.data.supported, true);
+    assert.equal(currentView.data.repository, repository);
+
+    const proposed = await svc.proposeCampaignIssueScope(id, proposal);
+    assert.ok(proposed.ok && proposed.data, proposed.error);
+    assert.equal(proposed.data.category, "campaign_issue_scope");
+
+    // Conflicting recorded launch sources fail closed on both scope read and scope change, regardless of runner version.
+    const conflictedPolicy = structuredClone(seedPolicy);
+    conflictedPolicy.repositories = [{ repository: "other/repo", locationIds: ["loc_other"] }];
+    db.raw().prepare("UPDATE sessions SET orchestrator_policy=? WHERE id=?").run(JSON.stringify(conflictedPolicy), id);
+
+    for (const version of [previous, PROTOCOL_VERSION]) {
+      register(version);
+      const before = requests.length;
+      const conflictView = await svc.campaignIssueScope(id);
+      assert.equal(conflictView.ok, false);
+      assert.equal(conflictView.status, 409);
+      assert.match(conflictView.error!, /recorded launch repositories disagree/i);
+
+      const conflictProposal = await svc.proposeCampaignIssueScope(id, { ...proposal, requestId: `seed-gitlab-conflict-${version}` });
+      assert.equal(conflictProposal.ok, false);
+      assert.equal(conflictProposal.status, 409);
+      assert.match(conflictProposal.error!, /recorded launch repositories disagree/i);
+      assert.deepEqual(requests.slice(before), [], "conflicting launch sources dispatch no runner RPCs");
+    }
+  } finally { db.close(); }
+});
+
+test("Custom campaign with seed-granted issue numbers accepts explicit launch repository on issue closure and refuses other repositories (#5084)", async () => {
+  const { db, hub, svc } = makeHarness();
+  try {
+    const meta = runnerMeta();
+    meta.agents.find((agent) => agent.id === "test-orchestrator")!.capabilities = {
+      models: [], effortLevels: [], slashCommands: [], supportsImages: false, supportsApprovals: true, permissionModes: ["default", "orchestrator"],
+    };
+    meta.workspaces.push({ id: "ws-third", name: "Third", path: "/tmp/third" });
+    db.registerRunner(meta, Date.now(), PROTOCOL_VERSION);
+    const local = db.localIdentityContext();
+    const ownerScope = { organizationId: local.organizationId, owner: { kind: "user" as const, userId: local.userId } };
+    const project = db.createProject({ name: "Seed Drift Project", scope: ownerScope });
+    const launchLoc = db.addProjectLocation(project.id, { runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, addedByUserId: local.userId });
+    const thirdLoc = db.addProjectLocation(project.id, { runnerId: RUNNER_ID, workspaceId: "ws-third", addedByUserId: local.userId });
+    const created = await createWithIssueListReading(svc, db, hub, [5084], () =>
+      svc.createSession({ runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, projectId: project.id, projectLocationId: launchLoc.id,
+        agentId: "test-orchestrator", config: { permissionMode: "orchestrator" }, prompt: "Fix issue #5084." },
+      undefined, ownerScope, false, false, false, { defaultOwnerUserId: local.userId }));
+    assert.ok(created.ok && created.data, created.error);
+    const id = created.data.id;
+    db.updateSessionStatus(id, "running", Date.now());
+    const policy = db.getSession(id)!.orchestratorPolicy!;
+    assert.deepEqual(policy.issueNumbers, [5084]);
+    assert.equal(policy.issueNumbersSource, "human_launch_request");
+    assert.equal(policy.issueNumbersRepository, "team/repo");
+    assert.equal(policy.issueScope, undefined);
+    assert.equal(policy.repositories, undefined);
+    assert.equal(policy.control, undefined);
+
+    const commands: string[] = [];
+    let checkoutOrigin = "team/repo";
+    hub.requestHandler = (message) => {
+      commands.push(message.type);
+      if (message.type === "campaign_issue_scope" && message.operation === "inspect") {
+        return { type: "campaign_issue_scope_result", requestId: message.requestId, sessionId: message.sessionId, ok: true, repository: checkoutOrigin };
+      }
+      if (message.type === "github_issue_closure" && message.operation === "inspect") {
+        return { type: "github_issue_closure_result", requestId: message.requestId, sessionId: id, ok: true,
+          inspection: { repository: checkoutOrigin, issue: message.issue, title: "Bug #5084",
+            url: `https://github.com/${checkoutOrigin}/issues/${message.issue}`,
+            state: "OPEN", forgeDigest: "a".repeat(64), openPullRequests: [] } };
+      }
+      throw new Error(`unexpected fixture command: ${message.type}`);
+    };
+
+    const scope = await svc.campaignIssueScope(id);
+    assert.ok(scope.ok && scope.data, scope.error);
+    assert.equal(scope.data.repository, "team/repo");
+    assert.deepEqual(scope.data.repositories, [{ repository: "team/repo", issueNumbers: [5084], state: "verified" }]);
+
+    commands.length = 0;
+    const base = { issue: 5084, reason: "completed" as const, explanation: "Delivered and verified", evidence: ["Merged PR"] };
+    const implicit = await svc.requestGithubIssueClosure(id, { ...base, requestId: "closure-implicit" });
+    assert.ok(implicit.ok && implicit.data?.decision, implicit.error);
+    const explicit = await svc.requestGithubIssueClosure(id, { ...base, requestId: "closure-explicit", repository: "Team/Repo" });
+    assert.ok(explicit.ok && explicit.data?.decision, explicit.error);
+    assert.deepEqual(commands, ["github_issue_closure", "github_issue_closure"],
+      "explicit launch-repository closure uses the stored seed repository with one runner RPC");
+    assert.equal(explicit.data.decision.resourceKey, implicit.data.decision.resourceKey);
+    assert.equal(explicit.data.decision.resourceDigest, implicit.data.decision.resourceDigest);
+    assert.deepEqual(explicit.data.decision.resourceSnapshot, implicit.data.decision.resourceSnapshot);
+    assert.equal(explicit.data.decision.authority, implicit.data.decision.authority);
+    assert.equal(explicit.data.decision.status, implicit.data.decision.status);
+
+    const commandsBeforeRefusals = commands.length;
+    const foreign = await svc.requestGithubIssueClosure(id, { ...base, requestId: "closure-foreign", repository: "other/repo" });
+    assert.equal(foreign.ok, false);
+    assert.equal(foreign.status, 409);
+    assert.deepEqual(foreign.errorDetails, { code: "repository_outside_boundary", repository: "other/repo" });
+
+    const outOfScope = await svc.requestGithubIssueClosure(id, { ...base, issue: 9999, requestId: "closure-unscoped", repository: "team/repo" });
+    assert.equal(outOfScope.ok, false);
+    assert.equal(outOfScope.status, 403);
+    assert.equal(outOfScope.errorDetails?.code, "campaign_issue_outside_scope");
+    assert.equal(commands.length, commandsBeforeRefusals, "refusals dispatch no runner RPCs");
+
+    // If the checkout origin changes after the seed grant, bare seed-granted numbers cannot be
+    // rebound to the new origin, and closure against the drifted checkout is refused.
+    checkoutOrigin = "other/repo";
+    const decisionsBeforeDrift = db.unconsumedWorkflowDecisionsForSession(id).length;
+    const rebound = await svc.requestGithubIssueClosure(id, { ...base, requestId: "closure-rebound", repository: "other/repo" });
+    assert.equal(rebound.ok, false);
+    assert.equal(rebound.status, 409);
+    assert.deepEqual(rebound.errorDetails, { code: "repository_outside_boundary", repository: "other/repo" });
+    assert.equal(commands.length, commandsBeforeRefusals, "rebind attempt is refused before any runner call");
+
+    const driftedExplicit = await svc.requestGithubIssueClosure(id, { ...base, requestId: "closure-drifted-explicit", repository: "team/repo" });
+    assert.equal(driftedExplicit.ok, false);
+    assert.equal(driftedExplicit.status, 409);
+    assert.match(driftedExplicit.error!, /repository changed/);
+
+    const driftedImplicit = await svc.requestGithubIssueClosure(id, { ...base, requestId: "closure-drifted-implicit" });
+    assert.equal(driftedImplicit.ok, false);
+    assert.equal(driftedImplicit.status, 409);
+    assert.match(driftedImplicit.error!, /repository changed/);
+
+    // A first scope edit while the checkout origin has drifted cannot transfer the bound seed
+    // grant to the drifted repository (#5084 review round 2).
+    const driftedScope = await svc.proposeCampaignIssueScope(id, {
+      requestId: "scope-drifted-transfer", expectedRevision: 0,
+      additions: [{ repository: "other/repo", number: 5085 }], removals: [], explanation: "Add #5085",
+    });
+    assert.equal(driftedScope.ok, false);
+    assert.equal(driftedScope.status, 409);
+    assert.equal(db.getSession(id)!.orchestratorPolicy!.issueScope, undefined);
+    const forgedScope = svc.createWorkflowDecision(id, {
+      requestId: "forged-drifted-scope", resourceKey: `campaign_issue_scope:${id}`,
+      resourceSnapshot: {
+        category: "campaign_issue_scope", repository: "other/repo", expectedRevision: 0,
+        before: [5084], additions: [5085], removals: [], explanation: "Add #5085",
+        affectedAssignments: [], affectedDecisions: [], activeChildren: [],
+      },
+    }, () => true, { trustedIssueScope: true });
+    assert.ok(forgedScope.ok && forgedScope.data, forgedScope.error);
+    const forgedApproval = db.approveCampaignIssueScope(forgedScope.data.occurrenceId, local.userId, Date.now());
+    assert.ok("refusal" in forgedApproval, "DB approval refuses transferring bound seed repository");
+    assert.equal(db.getSession(id)!.orchestratorPolicy!.issueScope, undefined);
+
+    // A later repository addition after checkout drift cannot replace the settled seed grant's
+    // repository with the drifted checkout (#5084 review round 3).
+    const { CampaignRepositoryAdditions } = await import("./campaign-repository-additions.js");
+    const plan = svc.recordCampaignPlan(id, { items: [{ key: "third-work", title: "Third Repo Work" }], planComplete: true });
+    assert.ok(plan.ok && plan.data, plan.error);
+    const workItemId = plan.data.items[0]!.workItemId;
+    const additions = new CampaignRepositoryAdditions({
+      db, hub: hub as unknown as Hub, sessions: svc, synchronize: async () => true,
+      inspect: async (locationId) => ({
+        ok: true,
+        location: {
+          locationId, runnerId: RUNNER_ID, workspaceId: locationId === launchLoc.id ? WORKSPACE_ID : "ws-third",
+          repository: locationId === launchLoc.id ? checkoutOrigin : "third/repo",
+          forge: "github", digest: "b".repeat(64), verifiedAt: Date.now(),
+        },
+      }),
+    });
+    const agentPrincipal = {
+      kind: "agent" as const, actorId: id, credentialSessionId: id, orchestrator: true,
+      organizationId: local.organizationId, organizationName: local.organizationName, delegatedScope: ownerScope,
+    };
+    const addReq = await additions.request(id, {
+      requestId: "add-third-after-drift", locationId: thirdLoc.id, reason: "Needs third/repo.",
+      work: { kind: "work_item", id: workItemId },
+    }, agentPrincipal);
+    assert.ok(addReq.ok && addReq.data, addReq.error);
+    assert.ok(svc.resolveWorkflowDecision(id, id, addReq.data.occurrenceId, { outcome: "approve" }, "human",
+      { kind: "human", id: local.userId }, () => true).ok);
+    const executedAdd = await additions.execute(id, addReq.data.occurrenceId, addReq.data.resourceDigest, agentPrincipal);
+    assert.equal(executedAdd.ok, false, "drifted launch checkout cannot establish a conflicting repository list");
+    assert.equal(executedAdd.status, 409);
+    assert.equal(db.getSession(id)!.orchestratorPolicy!.repositories, undefined);
+    // DB guards also refuse conflicting repository writes directly.
+    assert.equal(db.recordCustomCampaignRepositories(id, { projectId: project.id, projectLocationId: launchLoc.id },
+      [{ repository: "other/repo", locationIds: [launchLoc.id] }, { repository: "third/repo", locationIds: [thirdLoc.id] }],
+      [], Date.now()), false);
+    const dbAdd = db.recordCampaignLocations(id, local.userId, {
+      joins: [{ locationId: thirdLoc.id, name: "Third", repository: "third/repo", source: "addition_approved" }],
+      excluded: [], pending: [],
+    }, Date.now(), {
+      consume: { occurrenceId: addReq.data.occurrenceId, resourceDigest: addReq.data.resourceDigest },
+      customBase: { repository: "other/repo", locationIds: [launchLoc.id] },
+    });
+    assert.equal(dbAdd.ok, false);
+    // Even if a conflicting list were present on disk, closure and scope approval fail closed.
+    const conflictedPolicy = db.getSession(id)!.orchestratorPolicy!;
+    conflictedPolicy.repositories = [
+      { repository: "other/repo", locationIds: [launchLoc.id] },
+      { repository: "third/repo", locationIds: [thirdLoc.id] },
+    ];
+    db.raw().prepare("UPDATE sessions SET orchestrator_policy=? WHERE id=?").run(JSON.stringify(conflictedPolicy), id);
+    const conflictedClosure = await svc.requestGithubIssueClosure(id, { ...base, requestId: "closure-conflicted", repository: "other/repo" });
+    assert.equal(conflictedClosure.ok, false);
+    assert.equal(conflictedClosure.status, 409);
+    assert.equal(conflictedClosure.errorDetails?.code, "launch_repository_unknown");
+    const conflictedScopeApproval = db.approveCampaignIssueScope(forgedScope.data.occurrenceId, local.userId, Date.now());
+    assert.ok("refusal" in conflictedScopeApproval, "conflicting launch repositories fail closed on scope approval");
+
+    assert.equal(db.unconsumedWorkflowDecisionsForSession(id).filter((d) => d.category === "issue_closure").length, decisionsBeforeDrift,
+      "no closure decision is stored after checkout origin drift or repository addition");
+
+    // An existing owner-approved issueScope for team/repo stays authoritative even if a stale
+    // pre-upgrade Custom repository list has another repository first (#5084 review round 4).
+    const scopedPolicy = db.getSession(id)!.orchestratorPolicy!;
+    delete scopedPolicy.issueNumbersRepository;
+    scopedPolicy.issueScope = {
+      repository: "team/repo", issueNumbers: [5084],
+      issues: [{ repository: "team/repo", number: 5084 }],
+      revision: 1, authorizedByUserId: local.userId, authorizedAt: Date.now(),
+    };
+    scopedPolicy.repositories = [
+      { repository: "other/repo", locationIds: [launchLoc.id] },
+      { repository: "third/repo", locationIds: [thirdLoc.id] },
+    ];
+    db.raw().prepare("UPDATE sessions SET orchestrator_policy=? WHERE id=?").run(JSON.stringify(scopedPolicy), id);
+    checkoutOrigin = "team/repo";
+    const prevHandler = hub.requestHandler!;
+    hub.requestHandler = (message) => {
+      if (message.type === "campaign_issue_scope" && message.operation === "synchronize") {
+        return { type: "campaign_issue_scope_result", requestId: message.requestId, sessionId: message.sessionId, ok: true, repository: "team/repo", revision: message.scope.revision };
+      }
+      if (message.type === "campaign_issue_scope" && message.operation === "inspect" && message.issues) {
+        return { type: "campaign_issue_scope_result", requestId: message.requestId, sessionId: message.sessionId, ok: true, repository: checkoutOrigin,
+          candidates: message.issues.map((number) => ({ issue: { repository: checkoutOrigin, number }, title: `Issue ${number}`, source: "member_checklist" as const })) };
+      }
+      return prevHandler(message);
+    };
+    const scopedClosure = await svc.requestGithubIssueClosure(id, { ...base, requestId: "closure-scoped-with-stale-list", repository: "team/repo" });
+    assert.ok(scopedClosure.ok && scopedClosure.data?.decision, scopedClosure.error);
+    const staleListOther = await svc.requestGithubIssueClosure(id, { ...base, requestId: "closure-stale-list-other", repository: "other/repo" });
+    assert.equal(staleListOther.ok, false);
+    assert.equal(staleListOther.status, 403);
+    assert.equal(staleListOther.errorDetails?.code, "campaign_issue_scope_missing");
+    const scopedEdit = await svc.proposeCampaignIssueScope(id, {
+      requestId: "scope-edit-with-stale-list", expectedRevision: 1,
+      additions: [{ repository: "team/repo", number: 5085 }], removals: [], explanation: "Add #5085 in team/repo",
+    });
+    assert.ok(scopedEdit.ok && scopedEdit.data, scopedEdit.error);
+    const approvedEdit = svc.resolveWorkflowDecision(id, id, scopedEdit.data.occurrenceId, { outcome: "approve" }, "human",
+      { kind: "human", id: local.userId }, () => true);
+    assert.ok(approvedEdit.ok, approvedEdit.error);
+    assert.deepEqual(db.getSession(id)!.orchestratorPolicy!.issueScope!.issueNumbers, [5084, 5085]);
+  } finally { db.close(); }
+});
+
+test("issue closure refuses clearly when a campaign's launch repository is unknown, for both explicit and omitted repository (#5084)", async () => {
+  const { db, hub, svc } = makeHarness();
+  try {
+    const meta = runnerMeta();
+    meta.agents.find((agent) => agent.id === "test-orchestrator")!.capabilities = {
+      models: [], effortLevels: [], slashCommands: [], supportsImages: false, supportsApprovals: true, permissionModes: ["default", "orchestrator"],
+    };
+    db.registerRunner(meta, Date.now(), PROTOCOL_VERSION);
+    const created = await createWithIssueListReading(svc, db, hub, [5084], () =>
+      svc.createSession({ runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentId: "test-orchestrator",
+        config: { permissionMode: "orchestrator" }, prompt: "Fix issue #5084." }, undefined, undefined, false, false, false, { defaultOwnerUserId: "owner" }));
+    assert.ok(created.ok && created.data, created.error);
+    const id = created.data.id;
+    db.updateSessionStatus(id, "running", Date.now());
+    // Simulate a legacy or pre-upgrade campaign that recorded bare issueNumbers without any repository.
+    const legacyPolicy = db.getSession(id)!.orchestratorPolicy!;
+    delete legacyPolicy.issueNumbersRepository;
+    db.raw().prepare("UPDATE sessions SET orchestrator_policy=? WHERE id=?").run(JSON.stringify(legacyPolicy), id);
+
+    let runnerCalls = 0;
+    hub.requestHandler = (message) => {
+      runnerCalls += 1;
+      if (message.type === "github_issue_closure" && message.operation === "inspect") {
+        return { type: "github_issue_closure_result", requestId: message.requestId, sessionId: id, ok: true,
+          inspection: { repository: "other/repo", issue: message.issue, title: "Bug #5084",
+            url: `https://github.com/other/repo/issues/${message.issue}`,
+            state: "OPEN", forgeDigest: "a".repeat(64), openPullRequests: [] } };
+      }
+      throw new Error(`unexpected fixture command: ${message.type}`);
+    };
+
+    const explicit = await svc.requestGithubIssueClosure(id, { requestId: "unknown-explicit", issue: 5084, repository: "team/repo",
+      reason: "completed", explanation: "Delivered", evidence: ["Merged PR"] });
+    assert.equal(explicit.ok, false);
+    assert.equal(explicit.status, 409);
+    assert.deepEqual(explicit.errorDetails, { code: "launch_repository_unknown", repository: "team/repo" });
+    assert.match(explicit.error!, /launch repository is unknown/i);
+    assert.doesNotMatch(explicit.error!, /request_campaign_repository_addition/);
+    assert.doesNotMatch(explicit.error!, /omit repository/i);
+
+    const implicit = await svc.requestGithubIssueClosure(id, { requestId: "unknown-implicit", issue: 5084,
+      reason: "completed", explanation: "Delivered", evidence: ["Merged PR"] });
+    assert.equal(implicit.ok, false);
+    assert.equal(implicit.status, 409);
+    assert.deepEqual(implicit.errorDetails, { code: "launch_repository_unknown" });
+    assert.match(implicit.error!, /launch repository is unknown/i);
+    assert.doesNotMatch(implicit.error!, /request_campaign_repository_addition/);
+    assert.equal(runnerCalls, 0, "unknown launch repository refuses both explicit and implicit closure without trusting live checkout origin");
+    assert.equal(db.unconsumedWorkflowDecisionsForSession(id).length, 0);
+  } finally { db.close(); }
+});
+
+test("Custom campaign with recorded repositories refuses seed binding to a secondary repository and keeps other repositories out of launch issue scope (#5084)", async () => {
+  const { db, hub, svc } = makeHarness();
+  try {
+    const meta = runnerMeta();
+    meta.agents.find((agent) => agent.id === "test-orchestrator")!.capabilities = {
+      models: [], effortLevels: [], slashCommands: [], supportsImages: false, supportsApprovals: true, permissionModes: ["default", "orchestrator"],
+    };
+    db.registerRunner(meta, Date.now(), PROTOCOL_VERSION);
+    svc.setDecisionRuntime(epicSeedReading(db));
+    const created = svc.createSession({ runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentId: "test-orchestrator",
+      config: { permissionMode: "orchestrator" }, prompt: "Fix issue #5084." }, undefined, undefined, false, false, false, { defaultOwnerUserId: "owner" });
+    assert.ok(created.ok && created.data, created.error);
+    const id = created.data.id;
+    db.updateSessionStatus(id, "running", Date.now());
+    db.appendEvent(id, { kind: "user_message", text: "Fix issue #5084." }, Date.now());
+    const storedPolicy = db.getSession(id)!.orchestratorPolicy!;
+    storedPolicy.repositories = [
+      { repository: "team/repo", locationIds: ["loc_launch"] },
+      { repository: "other/repo", locationIds: ["loc_other"] },
+    ];
+    db.raw().prepare("UPDATE sessions SET orchestrator_policy=? WHERE id=?").run(JSON.stringify(storedPolicy), id);
+
+    // If checkout origin drifts to a secondary recorded repository before the seed settles, the
+    // seed cannot bind the bare number to that secondary repository (#5084 review round 2).
+    let checkoutOrigin = "other/repo";
+    const commands: string[] = [];
+    hub.requestHandler = (message) => {
+      commands.push(message.type);
+      if (message.type === "campaign_issue_scope" && message.operation === "inspect") {
+        const issues = message.issues ?? [];
+        return { type: "campaign_issue_scope_result", requestId: message.requestId, sessionId: message.sessionId, ok: true, repository: checkoutOrigin,
+          candidates: issues.map((number) => ({ issue: { repository: checkoutOrigin, number }, title: `Issue ${number}`, source: "member_checklist" as const })),
+          ...(message.facts ? { issueFacts: issues.map((number) => ({ number, kind: "issue" as const, state: "open" as const, labels: [], assignees: [],
+            title: `Issue ${number}`, bodyExcerpt: "" })) } : {}) };
+      }
+      if (message.type === "campaign_issue_scope" && message.operation === "grant_issue_numbers") {
+        return { type: "campaign_issue_scope_result", requestId: message.requestId, sessionId: message.sessionId, ok: true, issueNumbersGrant: "applied" };
+      }
+      if (message.type === "github_issue_closure" && message.operation === "inspect") {
+        return { type: "github_issue_closure_result", requestId: message.requestId, sessionId: id, ok: true,
+          inspection: { repository: checkoutOrigin, issue: message.issue, title: "Bug #5084",
+            url: `https://github.com/${checkoutOrigin}/issues/${message.issue}`,
+            state: "OPEN", forgeDigest: "a".repeat(64), openPullRequests: [] } };
+      }
+      throw new Error(`unexpected fixture command: ${message.type}`);
+    };
+
+    const driftedSeed = await svc.proposeCampaignSeedScope(id, {
+      requestId: "seed-drifted-secondary", expectedRevision: 0, removals: [],
+      additions: [{ repository: "other/repo", number: 5084 }], explanation: "Issue from prompt.",
+      proposal: { issues: [{ repository: "other/repo", number: 5084, origin: "owner_named", rationale: "Named." }],
+        requestedCount: null, constraints: [], withheldOperations: [] },
+    });
+    assert.equal(driftedSeed?.ok, false);
+    assert.equal(driftedSeed?.errorDetails?.code, "repository_unverified");
+    assert.equal(db.settleCampaignIssueScopeSeed(id, db.getSession(id)!.orchestratorPolicy!.issueScopeSeed!.messageDigest,
+      { state: "none", grant: { issueNumbers: [5084], launchRequest: true, repository: "other/repo" } }, Date.now()), false,
+      "DB seed settlement refuses binding to a secondary repository");
+    assert.equal(db.getSession(id)!.orchestratorPolicy!.issueNumbers, undefined);
+
+    // Restoring checkout to the recorded launch repository allows the seed grant to settle.
+    checkoutOrigin = "team/repo";
+    const settledSeed = await svc.proposeCampaignSeedScope(id, {
+      requestId: "seed-launch-restored", expectedRevision: 0, removals: [],
+      additions: [{ repository: "team/repo", number: 5084 }], explanation: "Issue from prompt.",
+      proposal: { issues: [{ repository: "team/repo", number: 5084, origin: "owner_named", rationale: "Named." }],
+        requestedCount: null, constraints: [], withheldOperations: [] },
+    });
+    assert.equal(settledSeed?.data?.seedProposal.outcome, "issues_granted", settledSeed?.error ?? "");
+
+    commands.length = 0;
+    const base = { issue: 5084, reason: "completed" as const, explanation: "Delivered", evidence: ["Merged PR"] };
+    const own = await svc.requestGithubIssueClosure(id, { ...base, requestId: "multi-own", repository: "team/repo" });
+    assert.ok(own.ok && own.data?.decision, own.error);
+    assert.deepEqual(commands, ["github_issue_closure"], "recorded launch repository resolves without a scope inspect RPC");
+
+    const otherRepo = await svc.requestGithubIssueClosure(id, { ...base, requestId: "multi-other", repository: "other/repo" });
+    assert.equal(otherRepo.ok, false);
+    assert.equal(otherRepo.status, 403);
+    assert.equal(otherRepo.errorDetails?.code, "campaign_issue_scope_missing");
+
+    const foreign = await svc.requestGithubIssueClosure(id, { ...base, requestId: "multi-foreign", repository: "third/repo" });
+    assert.equal(foreign.ok, false);
+    assert.equal(foreign.status, 409);
+    assert.deepEqual(foreign.errorDetails, { code: "repository_outside_boundary", repository: "third/repo" });
+    assert.deepEqual(commands, ["github_issue_closure"], "refusals dispatch no runner RPCs");
   } finally { db.close(); }
 });
 

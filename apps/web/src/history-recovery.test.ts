@@ -4,12 +4,10 @@ import type { SessionEvent, SessionEventsResponse, SessionView } from "@wollipog
 import { Store } from "./store.js";
 import {
   loadOlderSessionEvents,
-  recoverSessionHistories,
   recoverSessionHistory,
   recoverSessionHistoryGap,
   recoverSessionHistoryWindow,
   recoverSessionTurnStartWindow,
-  sessionHistoryEpochKey,
   shouldReadOpeningWindow,
 } from "./history-recovery.js";
 
@@ -235,16 +233,44 @@ test("current direct views retry a transient page failure without losing their f
   assert.deepEqual(applied, [[9]]);
 });
 
-test("history epoch keys change for in-place resets without session-id collisions", () => {
-  const epochs = new Map([["a", 1], ["b:c", 2]]);
-  const first = sessionHistoryEpochKey(["a", "b:c"], (id) => epochs.get(id) ?? 0);
-  epochs.set("b:c", 3);
-  const reset = sessionHistoryEpochKey(["a", "b:c"], (id) => epochs.get(id) ?? 0);
-  assert.notEqual(first, reset);
-  assert.notEqual(
-    sessionHistoryEpochKey(["a:b", "c"], () => 1),
-    sessionHistoryEpochKey(["a", "b:c"], () => 1),
-  );
+test("single-session recovery keeps empty-page cursor progress and stops at a stalled budget", async () => {
+  const afters: number[] = [];
+  assert.equal(await recoverSessionHistory(
+    { sessionId: "s1", after: 0, eventEpoch: 1, recoveryRevision: 1 },
+    {
+      fetchPage: async (_id, after) => {
+        afters.push(after);
+        return { events: [], eventEpoch: 1, nextAfter: after < 4 ? after + 1 : after,
+          hasMoreCached: after < 4, cacheComplete: after === 4 };
+      },
+      applyPage: () => {}, isCurrent: () => true, wait: async () => {},
+    },
+  ), true);
+  assert.deepEqual(afters, [0, 1, 2, 3, 4]);
+  let calls = 0;
+  assert.equal(await recoverSessionHistory(
+    { sessionId: "s1", after: 4, eventEpoch: 1, recoveryRevision: 1 },
+    { fetchPage: async () => { calls++; return { events: [], eventEpoch: 1,
+      nextAfter: 4, hasMoreCached: false, cacheComplete: false }; },
+      applyPage: () => {}, isCurrent: () => true, maxIdlePolls: 0, maxPagesPerTurn: 1 },
+  ), false);
+  assert.equal(calls, 1);
+});
+
+test("cancelled single-session recovery never paints an in-flight page or retries its failure", async () => {
+  for (const fails of [false, true]) {
+    let current = true;
+    assert.equal(await recoverSessionHistory(
+      { sessionId: "s1", after: 0, eventEpoch: 1, recoveryRevision: 1 },
+      { fetchPage: async () => {
+        current = false;
+        if (fails) throw new Error("obsolete read");
+        return { events: [event(1)], eventEpoch: 1, cacheComplete: true };
+      }, applyPage: () => assert.fail("cancelled page must not paint"),
+      wait: async () => assert.fail("cancelled failure must not retry"),
+      isCurrent: () => current, retryOnIdleTimeout: true },
+    ), false);
+  }
 });
 
 test("a stale epoch or non-advancing cached cursor is rejected without consuming recovery", async () => {
@@ -270,292 +296,6 @@ test("a stale epoch or non-advancing cached cursor is rejected without consuming
     },
   ), false);
   assert.equal(applied, 1, "the page can merge, but the frozen cursor remains unconsumed");
-});
-
-test("fleet recovery enforces the requested concurrency ceiling", async () => {
-  let active = 0;
-  let peak = 0;
-  await recoverSessionHistories(
-    Array.from({ length: 12 }, (_, index) => ({
-      sessionId: `s${index}`,
-      after: 0,
-      eventEpoch: 0,
-      recoveryRevision: 1,
-    })),
-    {
-      fetchPage: async () => {
-        active += 1;
-        peak = Math.max(peak, active);
-        await new Promise<void>((resolve) => setImmediate(resolve));
-        active -= 1;
-        return { events: [] };
-      },
-      applyPage: () => {},
-      isCurrent: () => true,
-      wait: async () => {},
-    },
-    4,
-  );
-  assert.equal(peak, 4);
-});
-
-test("fleet recovery rotates stalled members so later requests get a fair worker turn", async () => {
-  let active = 0;
-  let peak = 0;
-  let current = true;
-  let releaseFirstPair!: () => void;
-  const firstPair = new Promise<void>((resolve) => { releaseFirstPair = resolve; });
-  const calls: string[] = [];
-
-  await recoverSessionHistories(
-    ["s1", "s2", "s3"].map((sessionId) => ({
-      sessionId,
-      after: 0,
-      eventEpoch: 0,
-      recoveryRevision: 1,
-    })),
-    {
-      fetchPage: async (sessionId) => {
-        calls.push(sessionId);
-        active += 1;
-        peak = Math.max(peak, active);
-        if (sessionId === "s1" || sessionId === "s2") {
-          if (active === 2) releaseFirstPair();
-          await firstPair;
-          active -= 1;
-          return { events: [], eventEpoch: 0, nextAfter: 0, hasMoreCached: false, cacheComplete: false };
-        }
-        active -= 1;
-        current = false;
-        return { events: [] };
-      },
-      applyPage: () => {},
-      isCurrent: () => current,
-      wait: async () => {},
-      maxIdlePolls: 0,
-      retryOnIdleTimeout: true,
-    },
-    2,
-  );
-
-  assert.equal(peak, 2);
-  assert.deepEqual(calls.slice(0, 2).sort(), ["s1", "s2"]);
-  assert.ok(calls.includes("s3"), "the third member must run even though the first two never advance");
-});
-
-test("fleet recovery rotates continuously advancing histories after a fixed page budget", async () => {
-  let current = true;
-  const calls: string[] = [];
-  await recoverSessionHistories(
-    ["s1", "s2", "s3"].map((sessionId) => ({
-      sessionId,
-      after: 0,
-      eventEpoch: 0,
-      recoveryRevision: 1,
-    })),
-    {
-      fetchPage: async (sessionId, after) => {
-        calls.push(sessionId);
-        if (sessionId === "s3") {
-          current = false;
-          return { events: [] };
-        }
-        const next = after + 1;
-        return {
-          events: [{ ...event(next), sessionId }],
-          eventEpoch: 0,
-          nextAfter: next,
-          hasMoreCached: true,
-          cacheComplete: false,
-        };
-      },
-      applyPage: () => {},
-      isCurrent: () => current,
-      wait: async () => {},
-      retryOnIdleTimeout: true,
-      maxPagesPerTurn: 2,
-    },
-    2,
-  );
-
-  assert.ok(calls.includes("s3"), "a later member must start while earlier caches keep advancing");
-  assert.equal(calls.filter((sessionId) => sessionId === "s1").length <= 2, true);
-  assert.equal(calls.filter((sessionId) => sessionId === "s2").length <= 2, true);
-});
-
-test("fleet page-budget yields resume immediately even without persistent idle retries", async () => {
-  let calls = 0;
-  const waits: number[] = [];
-  const applied: Array<{ seqs: number[]; complete: boolean }> = [];
-  await recoverSessionHistories(
-    [{ sessionId: "s1", after: 0, eventEpoch: 0, recoveryRevision: 1 }],
-    {
-      fetchPage: async (_sessionId, after) => {
-        calls += 1;
-        const next = after + 1;
-        return {
-          events: [event(next)],
-          eventEpoch: 0,
-          nextAfter: next,
-          hasMoreCached: next < 10,
-          cacheComplete: next === 10,
-        };
-      },
-      applyPage: (_id, events, _epoch, _revision, complete) =>
-        applied.push({ seqs: events.map((entry) => entry.seq), complete }),
-      isCurrent: () => true,
-      wait: async (ms) => { waits.push(ms); },
-    },
-    1,
-  );
-
-  assert.equal(calls, 10, "the default eight-page turn budget never truncates a healthy chain");
-  assert.deepEqual(applied, [
-    { seqs: [1], complete: false },
-    { seqs: [2, 3, 4, 5, 6, 7, 8], complete: false },
-    { seqs: [9, 10], complete: true },
-  ], "only the initial paint is special; each later fair turn folds one batch");
-  assert.deepEqual(waits, [], "cooperative advancing yields do not incur idle backoff");
-});
-
-test("fleet page-budget yields retain empty-page cursor progress across turns", async () => {
-  const afters: number[] = [];
-  const completions: boolean[] = [];
-  await recoverSessionHistories(
-    [{ sessionId: "s1", after: 0, eventEpoch: 1, recoveryRevision: 1 }],
-    {
-      fetchPage: async (_sessionId, after) => {
-        afters.push(after);
-        if (after < 4) {
-          return {
-            events: [],
-            eventEpoch: 1,
-            nextAfter: after + 1,
-            hasMoreCached: true,
-            cacheComplete: false,
-          };
-        }
-        return {
-          events: [],
-          eventEpoch: 1,
-          nextAfter: after,
-          hasMoreCached: false,
-          cacheComplete: true,
-        };
-      },
-      applyPage: (_id, _events, _epoch, _revision, complete) => { completions.push(complete); },
-      isCurrent: () => true,
-      wait: async () => {},
-      maxPagesPerTurn: 2,
-    },
-    1,
-  );
-
-  assert.deepEqual(afters, [0, 1, 2, 3, 4], "every cooperative turn resumes at its fetched cursor");
-  assert.equal(completions.at(-1), true);
-  assert.equal(afters.length, 5, "empty cached pages cannot trigger a repeated-cursor request storm");
-});
-
-test("a stalled poll is not misclassified as an immediate page-budget yield", async () => {
-  let calls = 0;
-  await recoverSessionHistories(
-    [{ sessionId: "stalled", after: 0, eventEpoch: 0, recoveryRevision: 1 }],
-    {
-      fetchPage: async () => {
-        calls += 1;
-        return { events: [], eventEpoch: 0, nextAfter: 0, hasMoreCached: false, cacheComplete: false };
-      },
-      applyPage: () => {},
-      isCurrent: () => true,
-      wait: async () => {},
-      maxIdlePolls: 0,
-      maxPagesPerTurn: 1,
-    },
-    1,
-  );
-  assert.equal(calls, 1);
-});
-
-test("a stalled member's backoff does not delay a healthy advancing member", async () => {
-  let current = true;
-  let advancingCalls = 0;
-  const advancingCallsAtWait: number[] = [];
-  await recoverSessionHistories(
-    ["advancing", "stalled"].map((sessionId) => ({
-      sessionId,
-      after: 0,
-      eventEpoch: 0,
-      recoveryRevision: 1,
-    })),
-    {
-      fetchPage: async (sessionId, after) => {
-        if (sessionId === "stalled") {
-          return { events: [], eventEpoch: 0, nextAfter: 0, hasMoreCached: false, cacheComplete: false };
-        }
-        advancingCalls += 1;
-        const next = after + 1;
-        return {
-          events: [{ ...event(next), sessionId }],
-          eventEpoch: 0,
-          nextAfter: next,
-          hasMoreCached: next < 5,
-          cacheComplete: next === 5,
-        };
-      },
-      applyPage: () => {},
-      isCurrent: () => current,
-      wait: async () => {
-        advancingCallsAtWait.push(advancingCalls);
-        current = false;
-      },
-      retryOnIdleTimeout: true,
-      maxIdlePolls: 0,
-      maxPagesPerTurn: 2,
-    },
-    2,
-  );
-  assert.equal(advancingCalls, 5);
-  assert.deepEqual(advancingCallsAtWait, [5], "idle backoff begins only after immediate advancing turns finish");
-});
-
-test("fleet recovery reports per-member starts and failures without aborting peers", async () => {
-  const started: string[] = [];
-  const failed: string[] = [];
-  const applied: string[] = [];
-  await recoverSessionHistories(
-    ["bad", "good"].map((sessionId) => ({ sessionId, after: 0, eventEpoch: 4, recoveryRevision: 2 })),
-    {
-      fetchPage: async (sessionId) => {
-        if (sessionId === "bad") throw new Error("offline");
-        return { events: [], eventEpoch: 4, nextAfter: 0, hasMoreCached: false, cacheComplete: true };
-      },
-      applyPage: (sessionId) => { applied.push(sessionId); },
-      isCurrent: () => true,
-      onRequestStart: (request) => { started.push(request.sessionId); },
-      onRequestError: (request) => { failed.push(request.sessionId); },
-    },
-  );
-  assert.deepEqual(started.sort(), ["bad", "good"]);
-  assert.deepEqual(failed, ["bad"]);
-  assert.deepEqual(applied, ["good"]);
-});
-
-test("fleet recovery does not report an obsolete failure after its view is cancelled", async () => {
-  let current = true;
-  let failures = 0;
-  await recoverSessionHistories(
-    [{ sessionId: "old", after: 0, eventEpoch: 0, recoveryRevision: 1 }],
-    {
-      fetchPage: async () => {
-        current = false;
-        throw new Error("obsolete request failed");
-      },
-      applyPage: () => {},
-      isCurrent: () => current,
-      onRequestError: () => { failures += 1; },
-    },
-  );
-  assert.equal(failures, 0);
 });
 
 test("the opening window paints the newest events in one request, whatever the session's length", async () => {

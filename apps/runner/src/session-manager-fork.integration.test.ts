@@ -327,7 +327,9 @@ for (const sourceDriver of ["codex-app-server", "claude-code"] as const) {
       assert.equal(git(child.worktreePath!, ["rev-parse", "HEAD"]), baseCommit);
       assert.equal(readFileSync(join(worktree.path, "file.txt"), "utf8"), "later source state");
       const after = store.readMeta(source.sessionId)!;
+      assert.equal(after.contiguousHistoryBytes, readFileSync(join(store.sessionPath(source.sessionId), "events.ndjson")).length);
       const stableMeta = (value: typeof after) => JSON.parse(JSON.stringify({ ...value, seq: 0, updatedAt: 0,
+        contiguousHistoryBytes: undefined,
         historyTurnAnchor: value.historyTurnAnchor ? { ...value.historyTurnAnchor, throughSeq: 0 } : undefined }));
       const sourcePage = store.readEventPageForProtocol(source.sessionId, { afterSeq: 0, limit: 1 }, PROTOCOL_VERSION);
       assert.ok(sourcePage.ok);

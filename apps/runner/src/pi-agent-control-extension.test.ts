@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { MANAGED_WORKTREE_BRANCH_SWITCH_REFUSAL } from "./managed-worktree-protection.js";
 import {
   PI_AGENT_CONTROL_PROBE_COMMAND,
   PI_PROJECT_TRUST_DECLINED,
@@ -8,6 +9,8 @@ import {
   PI_PROJECT_TRUST_STATUS_KEY,
   PI_SECURITY_REQUEST_NONCE_ENV,
   PI_SECURITY_REQUEST_PREFIX,
+  PI_SECURITY_REQUEST_TITLE,
+  PI_SHELL_APPROVAL_ALLOW,
   piAgentControlExtensionSource,
   piAgentControlProbeSource,
 } from "./pi-agent-control-extension.js";
@@ -132,13 +135,14 @@ test("generated Pi Agent Control extension blocks tools fail-closed", async (t) 
   withEnv(t, { [PI_SECURITY_REQUEST_NONCE_ENV]: "security-nonce" });
   const bridge = await import(`data:text/javascript;base64,${Buffer.from(piAgentControlExtensionSource()).toString("base64")}`);
   const handlers = loadExtensionHandlers(bridge);
-  const messages: Array<{ title: string; message?: string }> = [];
+  const titles: string[] = [];
+  let reply = PI_SHELL_APPROVAL_ALLOW;
   const ctx = {
     hasUI: true,
     ui: {
-      confirm: async (title: string, message: string) => {
-        messages.push({ title, message });
-        return true;
+      input: async (title: string) => {
+        titles.push(title);
+        return reply;
       },
     },
   };
@@ -153,11 +157,18 @@ test("generated Pi Agent Control extension blocks tools fail-closed", async (t) 
     toolName: "bash",
     input: { command: "x".repeat(20_000) },
   }, ctx);
-  const longEnvelope = messages.at(-1)?.message ?? "";
-  const encoded = longEnvelope.slice(`${PI_SECURITY_REQUEST_PREFIX}security-nonce.`.length);
+  const longEnvelope = titles.at(-1) ?? "";
+  const prefix = `${PI_SECURITY_REQUEST_TITLE}\n${PI_SECURITY_REQUEST_PREFIX}security-nonce.`;
+  assert.ok(longEnvelope.startsWith(prefix));
+  const encoded = longEnvelope.slice(prefix.length);
   const longPayload = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8"));
   assert.equal(longPayload.input.length, 16_000);
   assert.match(longPayload.input, /… \[truncated by Wollipog\]$/);
+
+  reply = MANAGED_WORKTREE_BRANCH_SWITCH_REFUSAL;
+  assert.deepEqual(await handlers.get("tool_call")?.({
+    toolCallId: "call-switch", toolName: "bash", input: { command: "git switch other" },
+  }, ctx), { block: true, reason: MANAGED_WORKTREE_BRANCH_SWITCH_REFUSAL });
 
   delete process.env[PI_SECURITY_REQUEST_NONCE_ENV];
   assert.deepEqual(await handlers.get("tool_call")?.({ toolCallId: "call-2", toolName: "write" }, ctx), {

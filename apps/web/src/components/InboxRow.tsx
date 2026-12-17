@@ -1,5 +1,5 @@
 import type { SessionReminderView, SessionView } from "@wollipog/protocol";
-import { memo, useLayoutEffect, useRef, type MouseEvent } from "react";
+import { memo, Profiler, useLayoutEffect, useRef, type MouseEvent } from "react";
 import { useLongPress } from "./interactions.js";
 import { sessionArchiveControlLabel } from "../archive-actions.js";
 import { showsActivityStrip, type SessionActivity } from "../activity.js";
@@ -21,6 +21,7 @@ import { fitStatusLine, observeStatusLine } from "./status-line-fit.js";
 import { SessionTypeIcon } from "./SessionTypeIcon.js";
 import { sessionAgentLabel } from "./agent-options.js";
 import { inboxThreadChildrenLabel, type InboxThreadChildren } from "../inbox.js";
+import { INBOX_ROW_PROBE, reportRenderProbe } from "./render-probe.js";
 
 export interface InboxRowProps {
   optionId: string;
@@ -52,6 +53,8 @@ export interface InboxRowProps {
   activity?: SessionActivity;
   /** The row clock. Rows that cannot change with time get 0, so they do not re-render every minute. */
   activityNow: number;
+  /** Live fallback timestamp for legacy control planes without `attention.meaningfulAt`. */
+  liveTimestamp?: number | null;
   reminder?: SessionReminderView;
   /**
    * The row's place in its thread (#896). `threadDepth` is 1 for a child rendered under its parent,
@@ -82,8 +85,9 @@ export interface InboxRowProps {
 
 /** When a row last did something: its newest event, else its last update, so no row shows "—". */
 export function inboxRowTimestamp(session: Pick<SessionView, "lastEventAt" | "updatedAt" | "createdAt">,
-  activity?: Pick<SessionActivity, "lastEventAt">): number | null {
-  return Math.max(session.lastEventAt ?? 0, activity?.lastEventAt ?? 0) || session.updatedAt || session.createdAt || null;
+  activity?: Pick<SessionActivity, "lastEventAt">, liveFallbackAt?: number | null): number | null {
+  return Math.max(session.lastEventAt ?? 0, activity?.lastEventAt ?? 0, liveFallbackAt ?? 0) ||
+    session.updatedAt || session.createdAt || null;
 }
 
 /**
@@ -130,6 +134,7 @@ function InboxRowInner({
   threeRow,
   activity,
   activityNow,
+  liveTimestamp,
   reminder,
   threadDepth = 0,
   threadLast = false,
@@ -158,7 +163,7 @@ function InboxRowInner({
   // A surface without a store (a harness page) cannot see the runner, so it keeps the conservative
   // delivery wording rather than claiming the runner is offline.
   const runnerOnline = useOptionalStoreSelector((state) => state.runners.get(session.runnerId)?.status !== "offline") ?? true;
-  const lastActivityAt = inboxRowTimestamp(session, activity);
+  const lastActivityAt = inboxRowTimestamp(session, activity, liveTimestamp);
   const meaningfulAt = session.attention?.meaningfulAt ?? lastActivityAt;
   const children: InboxThreadChildren | null = threadChildren ? JSON.parse(threadChildren) as InboxThreadChildren : null;
   const status = sessionRowStatus(session, {
@@ -334,6 +339,7 @@ function InboxRowInner({
       }}
     >
       <div role="gridcell" className="inbox-row-primary-cell">
+        <Profiler id={`${INBOX_ROW_PROBE}:${session.id}`} onRender={reportRenderProbe} />
         {/* The chevron (§5.5, #2215) is a SIBLING of the row button, absolutely positioned into the
             card's leading padding: a button cannot nest a button, and the list owns the keyboard (t
             toggles), so it is not a tab stop. */}

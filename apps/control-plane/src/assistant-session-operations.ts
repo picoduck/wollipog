@@ -6,6 +6,7 @@ import { AssistantCommandReceipts, assistantRequestDigest, type AssistantCommand
 import type { AssistantWorkOriginStore, AssistantSessionWorkOrigin, AuthenticatedAssistantWorkOrigin } from "./assistant-work-origin.js";
 import { AssistantCommandConfirmations } from "./assistant-command-confirmations.js";
 import { OrchestratorSettings } from "./orchestrator-settings.js";
+import { automationManagementTargets } from "./assistant-automation-authority.js";
 import { machineWorkspaceCoordinates } from "./assistant-machine-management.js";
 
 function object(value: unknown): Record<string, unknown> {
@@ -246,6 +247,13 @@ export function registerAssistantSessionOperations(operations: AssistantOperatio
       }
       const target = receipt.target.kind === "session" ? sessionTarget({sessionId: receipt.target.id}) : receipt.target;
       operations.authorize(ctx.connection.id, receipt.operation, target);
+      for (const { automationId } of receipt.automationRevisions ?? []) {
+        const schedule = db.getAutomation(automationId);
+        if (!schedule) throw new AssistantRefusal("An edited automation is no longer available.");
+        for (const placement of automationManagementTargets(db, schedule)) {
+          operations.authorize(ctx.connection.id, receipt.operation, {kind: "automation", id: automationId, projectId: placement.projectId});
+        }
+      }
       if (receipt.resourceId && db.getSession(receipt.resourceId)) {
         operations.authorize(ctx.connection.id, receipt.operation, sessionTarget({sessionId: receipt.resourceId}));
       }

@@ -540,7 +540,8 @@ export class AutomationsService {
     };
   }
 
-  get(automationId: string): ServiceResult<{
+  get(automationId: string, reader?: HumanPrincipal): ServiceResult<{
+    effectiveCampaign?: ScheduledCampaignPreview | { error: string };
     automation: AutomationSchedule;
     executions: AutomationExecution[];
     events: AutomationAuditEvent[];
@@ -548,8 +549,10 @@ export class AutomationsService {
   }> {
     const automation = this.db.getAutomation(automationId);
     if (!automation) return fail("automation not found", 404);
+    const effectiveCampaign = reader && this.campaignPreview(automation, reader);
     return ok({
       automation,
+      ...(effectiveCampaign ? { effectiveCampaign } : {}),
       executions: this.db.listAutomationExecutions(automationId).map(execution => {
         const view = automationExecutionView(execution);
         const campaignSessionId = execution.sessionId && execution.specSnapshot?.action.kind === "create_session" &&
@@ -623,8 +626,8 @@ export class AutomationsService {
     }
     try {
       const saved = this.db.updateAutomation({ automationId, spec, nextFireAt, actor, now,
-        ...(assistant ? {assistantAuthorization: {connectionId: actor.id!, operation: assistantOperation}} : {}) })!;
-      return ok(saved);
+        ...(assistant ? {assistantAuthorization: {connectionId: actor.id!, operation: assistantOperation}} : {}) });
+      return saved ? ok(saved) : fail("Automation changed while saving. Reload it and try again.", 409);
     } catch (error) { if (error instanceof AssistantRefusal) return fail(error.message, 403); throw error; }
   }
 

@@ -22,6 +22,8 @@ type Loadable<T> =
  * the dismiss-only card for contexts the runner cannot probe offer neither Recheck nor Cancel. */
 export function authenticationRecoveryPanelApplies(session: SessionView, approval: PendingApproval): boolean {
   return approval.kind === "authentication" && !approval.requestId.endsWith(":retained-messages") &&
+    approval.context?.providerRecoveryBaseline !== true &&
+    !approval.options.some(option => option.optionId.startsWith("auth:baseline:") && option.optionId !== "auth:baseline:preview") &&
     approval.options.some((option) => option.optionId === "auth:revalidate" || option.optionId === "auth:cancel") &&
     (session.driver === "claude-code" || session.driver === "codex" || session.driver === "codex-app-server");
 }

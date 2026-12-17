@@ -4,7 +4,7 @@ import { campaignBoundaryRepository, runnerSupportsProtocol, campaignPublication
   ISSUE_CLOSURE_DELIVERY_GAPS_MAX, issueClosureDeliveryGap, type IssueClosureDeliveryGap, type IssueClosureDeliveryGapCode,
   type IssueClosureEpicMembers, type CampaignForgeChangeRequestObservation } from "@wollipog/protocol";
 import type { ControlPlaneDb } from "./db.js";
-import { campaignBoundaryCurrent, campaignClosureIssueHeld, campaignIssueInScope, campaignScopeRepositories } from "./campaign-authority.js";
+import { campaignBoundaryCurrent, campaignClosureIssueHeld, campaignIssueInScope, campaignScopeRepositories, resolvedCampaignLaunchRepository } from "./campaign-authority.js";
 import { forgeRefKey, type ForgeFactEntry } from "./campaign-forge-observations.js";
 
 export const issueEvidenceDigest = (value: unknown): string => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -68,8 +68,10 @@ export function issueBoundary(root: SessionView) {
   return control?.mode === "full_control" && campaignBoundaryCurrent(root) && control.boundary.issueAuthority ? control.boundary : null;
 }
 
+/** Production callers pass `repository` explicitly inside Full Control boundary paths; the default
+ * falls back to the resolved launch repository (failing closed on conflicting sources). */
 export function issueWork(db: ControlPlaneDb, root: SessionView, issue: number,
-  repository: string | undefined = root.orchestratorPolicy?.issueScope?.repository): CampaignWorkItemDetail[] {
+  repository: string | undefined = resolvedCampaignLaunchRepository(root) || undefined): CampaignWorkItemDetail[] {
   const fixedBy = repository && db.campaignWorkLedger.fixedBy(root.id, repository, issue);
   const items: CampaignWorkItemDetail[] = [];
   if (fixedBy) {
@@ -184,7 +186,10 @@ export type CampaignScopeAdmissionFailure =
   | "owner_named_not_in_message" | "proposal_additions_only" | "proposal_count_exceeded" | "requested_count_not_in_message" | "requested_all_not_in_message"
   | "repository_name_not_in_message" | "repository_constraint_mismatch"
   // The Decision Model's constraint check of that proposal (#4282) refused it.
-  | "constraint_check_refused";
+  | "constraint_check_refused"
+  // Work carried over from an earlier occurrence of the same automation (#5162).
+  | "prior_occurrence_not_single" | "prior_occurrence_unrelated" | "prior_occurrence_not_authorized" | "prior_occurrence_not_holding"
+  | "prior_occurrence_active" | "issue_transferred_out";
 
 const HUMAN_SCOPE_ROUTE = "ask the campaign owner to propose this change from Campaign Status";
 
@@ -247,6 +252,20 @@ export const CAMPAIGN_SCOPE_ADMISSION_REFUSALS: Readonly<Record<CampaignScopeAdm
     "word. Give the count the owner wrote, or null when the message states none." },
   constraint_check_refused: { status: 409, message: "The Decision Model found that this proposal doesn't stay within what the owner's " +
     "message allows. Revise it and propose again; proposing the same issues with another rationale gets the same answer." },
+  prior_occurrence_not_single: { status: 400, message: "Prior-occurrence lineage carries over exactly one issue in the launch repository and " +
+    "removes nothing; propose each carried-over issue as its own change." },
+  prior_occurrence_unrelated: { status: 403, message: "The named campaign is not an earlier occurrence of the automation that started this " +
+    "campaign, so its work can't be carried over. Propose the issue without lineage so the campaign owner can approve it." },
+  prior_occurrence_not_authorized: { status: 403, message: "Both occurrences need the same Full Control issue authority, written by the same " +
+    "person for the same objective and repository, before work can be carried over. Propose the issue without lineage so the campaign " +
+    "owner can approve it." },
+  prior_occurrence_not_holding: { status: 409, message: "The earlier occurrence no longer holds this issue in its scope; it may have finished " +
+    "it, removed it, or handed it to another campaign. Read that campaign and the issue before proposing again." },
+  prior_occurrence_active: { status: 409, message: "The earlier occurrence is still running, or has a live child, an open assignment or an " +
+    "outstanding request that bears on this issue, so carrying it over could start competing work. Leave the issue to that campaign, or " +
+    "retry once it is idle and nothing of it works on the issue." },
+  issue_transferred_out: { status: 409, message: "This issue was carried over to a later occurrence of this campaign's automation, so it is " +
+    "no longer this campaign's work. Only the campaign owner can add it back, from Campaign Status." },
 };
 
 /** The accepted recommendation a consumed publication delivered as `issue`. A bounded grant names it.
@@ -344,7 +363,7 @@ function deliveryCandidates(db: ControlPlaneDb, root: SessionView, item: Campaig
  * a repository outside the proof's (#4120) is left out: no runner holding a Location of that
  * repository could read it, and the root's login never stands in. The proof still names it as a gap. */
 export function closureCandidateRefs(db: ControlPlaneDb, root: SessionView, issue: number,
-  repository: string | undefined = root.orchestratorPolicy?.issueScope?.repository): CampaignPullRequestRef[] {
+  repository: string | undefined = resolvedCampaignLaunchRepository(root) || undefined): CampaignPullRequestRef[] {
   const proof = proofRepositories(root, repository?.toLowerCase());
   const refs = new Map<string, CampaignPullRequestRef>();
   for (const item of issueWork(db, root, issue, repository)) for (const { ref } of deliveryCandidates(db, root, item, issue, repository)) {
@@ -361,7 +380,7 @@ export function closureExcludedRefs(proof: ReturnType<typeof closureEvidence>): 
 
 /** The candidates freshly observed merged, for the runner to re-verify at their exact heads. */
 export function closureDeliveryPullRequests(db: ControlPlaneDb, root: SessionView, issue: number,
-  repository: string | undefined = root.orchestratorPolicy?.issueScope?.repository) {
+  repository: string | undefined = resolvedCampaignLaunchRepository(root) || undefined) {
   const delivery = new Map<number, { number: number; headSha: string; mergeCommitSha: string }>();
   for (const item of issueWork(db, root, issue, repository)) for (const { ref, fact } of deliveryCandidates(db, root, item, issue, repository)) {
     // The closure repository's runner verifies only its own repository's pull requests (#4120).
@@ -376,7 +395,7 @@ export function closureDeliveryPullRequests(db: ControlPlaneDb, root: SessionVie
 /** #4120: the candidates in the campaign's other repositories freshly observed merged, for an
  * authoritative read through a Location of each one's own repository. */
 export function closureCrossRepositoryPullRequests(db: ControlPlaneDb, root: SessionView, issue: number,
-  repository: string | undefined = root.orchestratorPolicy?.issueScope?.repository): CampaignPullRequestRef[] {
+  repository: string | undefined = resolvedCampaignLaunchRepository(root) || undefined): CampaignPullRequestRef[] {
   const proof = proofRepositories(root, repository);
   const own = repository?.toLowerCase();
   const refs = new Map<string, CampaignPullRequestRef>();

@@ -14,6 +14,7 @@ import type {
   AssistantThread,
   BoxView,
   ControlPlaneToUi,
+  PendingApproval,
   ProjectView,
   RunnerView,
   SessionEvent,
@@ -26,9 +27,10 @@ import type {
   UiToControlPlane,
 } from "@wollipog/protocol";
 import { pendingRequests, UI_SUBSCRIPTION_RATE_WINDOW_MS } from "@wollipog/protocol";
-import { reconcileQuestionDrafts } from "./question-drafts.js";
+import { reconcileQuestionDrafts, warmQuestionDraftCache } from "./question-drafts.js";
 import { CONTROL_PLANE_WS } from "./config.js";
-import { expireFollowTailAnchor } from "./useFollowTail.js";
+import { expireFollowTailAnchor, hasSavedFollowTailAnchor } from "./useFollowTail.js";
+import { LruMap } from "./lru-map.js";
 import { DEVICE_TOKEN_CHANGED_EVENT, deviceToken } from "./device-token.js";
 import {
   createBrowserUiConnection,
@@ -514,14 +516,145 @@ const STREAMING_SESSION_FIELDS: ReadonlySet<string> = new Set([
   "updatedAt", "lastEventAt", "messageCount", "preview", "tokensIn", "tokensOut", "contextTokensUsed",
   "costUsd", "liveUsage", "toolCallCount",
 ]);
+const EMPTY_PENDING_APPROVALS: readonly PendingApproval[] = [];
+
+/**
+ * Opaque structural tokens tagged on SessionView objects and sessions Maps produced by the store.
+ * A streaming-only upsert copies the previous token onto both the updated session and the new Map,
+ * letting selectors and frame batching skip O(N) map scans and deep comparisons in O(1).
+ */
+const sessionStructuralTokens = new WeakMap<SessionView, object>();
+const sessionsStructuralTokens = new WeakMap<ReadonlyMap<string, SessionView>, object>();
+let nextSessionsRevision = 1;
+const sessionsRevisions = new WeakMap<ReadonlyMap<string, SessionView>, number>();
+
+export interface SessionMapSingleDelta {
+  prevRevision: number;
+  prevStructuralToken: object | undefined;
+  sessionId: string;
+  prevSession: SessionView | undefined;
+  nextSession: SessionView | undefined;
+}
+
+const sessionMapSingleDeltas = new WeakMap<ReadonlyMap<string, SessionView>, SessionMapSingleDelta>();
+
+function sessionsRevision(sessions: ReadonlyMap<string, SessionView>): number {
+  let revision = sessionsRevisions.get(sessions);
+  if (revision === undefined) {
+    revision = nextSessionsRevision;
+    nextSessionsRevision += 1;
+    sessionsRevisions.set(sessions, revision);
+  }
+  return revision;
+}
+
+function recordSingleSessionMapDelta(
+  prev: ReadonlyMap<string, SessionView>,
+  next: ReadonlyMap<string, SessionView>,
+  sessionId: string,
+  prevSession: SessionView | undefined,
+  nextSession: SessionView | undefined,
+): void {
+  sessionMapSingleDeltas.set(next, {
+    prevRevision: sessionsRevision(prev),
+    prevStructuralToken: sessionsStructuralTokens.get(prev),
+    sessionId,
+    prevSession,
+    nextSession,
+  });
+}
+
+/** O(1) structural-token equality for two store-owned session maps (never iterates entries). */
+export function sameSessionsStructuralToken(
+  a: ReadonlyMap<string, SessionView>,
+  b: ReadonlyMap<string, SessionView>,
+): boolean {
+  if (a === b) return true;
+  const leftToken = sessionsStructuralTokens.get(a);
+  return leftToken !== undefined && leftToken === sessionsStructuralTokens.get(b);
+}
+
+/** Returns the single-session delta from `prev` (or a streaming-only successor of `prev`) to `next`, if any. */
+export function singleSessionMapDeltaFrom(
+  prev: ReadonlyMap<string, SessionView>,
+  next: ReadonlyMap<string, SessionView>,
+): SessionMapSingleDelta | undefined {
+  const delta = sessionMapSingleDeltas.get(next);
+  if (!delta) return undefined;
+  if (delta.prevRevision === sessionsRevision(prev)) return delta;
+  if (delta.prevStructuralToken !== undefined && delta.prevStructuralToken === sessionsStructuralTokens.get(prev)) {
+    return delta;
+  }
+  return undefined;
+}
+
+function sameJsonValue(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (!sameJsonValue(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  if (Array.isArray(b)) return false;
+  const left = a as Record<string, unknown>;
+  const right = b as Record<string, unknown>;
+  const leftKeys = Object.keys(left);
+  let leftDefined = 0;
+  for (let i = 0; i < leftKeys.length; i += 1) {
+    const key = leftKeys[i]!;
+    const lv = left[key];
+    if (lv === undefined) continue;
+    leftDefined += 1;
+    if (!Object.hasOwn(right, key) || !sameJsonValue(lv, right[key])) return false;
+  }
+  const rightKeys = Object.keys(right);
+  let rightDefined = 0;
+  for (let i = 0; i < rightKeys.length; i += 1) {
+    if (right[rightKeys[i]!] !== undefined) rightDefined += 1;
+  }
+  return leftDefined === rightDefined;
+}
+
+function samePendingRequestIds(
+  a: SessionView["pendingApproval"],
+  b: SessionView["pendingApproval"],
+): boolean {
+  if (a === b) return true;
+  const left = a ? pendingRequests(a) : EMPTY_PENDING_APPROVALS;
+  const right = b ? pendingRequests(b) : EMPTY_PENDING_APPROVALS;
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i += 1) {
+    if (left[i]!.requestId !== right[i]!.requestId || left[i]!.occurrenceId !== right[i]!.occurrenceId) {
+      return false;
+    }
+  }
+  return true;
+}
 
 function sameSessionExceptStreaming(a: SessionView, b: SessionView): boolean {
+  if (a === b) return true;
+  const leftToken = sessionStructuralTokens.get(a);
+  if (leftToken !== undefined && leftToken === sessionStructuralTokens.get(b)) return true;
   const left = a as unknown as Record<string, unknown>;
   const right = b as unknown as Record<string, unknown>;
-  for (const key of new Set([...Object.keys(left), ...Object.keys(right)])) {
-    if (STREAMING_SESSION_FIELDS.has(key) || left[key] === right[key]) continue;
+  const leftKeys = Object.keys(left);
+  for (let i = 0; i < leftKeys.length; i += 1) {
+    const key = leftKeys[i]!;
+    if (STREAMING_SESSION_FIELDS.has(key)) continue;
+    const lv = left[key];
+    const rv = right[key];
+    if (lv === rv) continue;
     // Each upsert is freshly parsed, so an unchanged nested record is equal but not identical.
-    if (JSON.stringify(left[key]) !== JSON.stringify(right[key])) return false;
+    if (!sameJsonValue(lv, rv)) return false;
+  }
+  const rightKeys = Object.keys(right);
+  for (let i = 0; i < rightKeys.length; i += 1) {
+    const key = rightKeys[i]!;
+    if (STREAMING_SESSION_FIELDS.has(key) || Object.hasOwn(left, key)) continue;
+    if (right[key] !== undefined) return false;
   }
   return true;
 }
@@ -546,6 +679,8 @@ export function sessionsEqualIgnoringStreaming(
   b: ReadonlyMap<string, SessionView>,
 ): boolean {
   if (a === b) return true;
+  const leftToken = sessionsStructuralTokens.get(a);
+  if (leftToken !== undefined && leftToken === sessionsStructuralTokens.get(b)) return true;
   if (a.size !== b.size) return false;
   for (const [id, session] of a) {
     const other = b.get(id);
@@ -582,7 +717,7 @@ function contiguousEventHighWater(events: readonly SessionEvent[], afterSeq: num
   return cursor;
 }
 
-/** Fast path: live events arrive in seq order, so append in place; only reconcile
+/** Fast path: live events arrive in seq order, so append to a bounded snapshot; only reconcile
  * (dedupe + sort) when something arrives out of order or duplicated. */
 function appendEvent(existing: SessionEvent[] | undefined, e: SessionEvent): SessionEvent[] {
   const arr = existing ?? [];
@@ -873,7 +1008,13 @@ function reducer(state: State, action: Action): State {
         ? events.get(action.sessionId)
         : events.get(action.sessionId)?.filter((entry) => entry.seq >= (windowBase ?? 0) &&
           (action.windowThroughSeq === undefined || entry.seq <= action.windowThroughSeq));
-      const merged = mergeEvents(retained, action.events);
+      // A frozen forward cursor can predate a live trim. Only an explicit older read or a
+      // replacement window may prepend below the new base, never a detached forward page.
+      const base = state.eventWindows.get(action.sessionId)?.baseSeq ?? 0;
+      const incoming = action.windowHasOlder === undefined && base > 0 && (action.events[0]?.seq ?? base) < base
+        ? action.events.filter(row => row.seq >= base)
+        : action.events;
+      const merged = mergeEvents(retained, incoming);
       events.set(action.sessionId, merged);
       const session = state.sessions.get(action.sessionId);
       // A bounded window holds only the newest events, so folding a ring from it would erase
@@ -1258,8 +1399,7 @@ function reducer(state: State, action: Action): State {
             // Mounted detail views revalidate once per snapshot generation through authorized REST.
             const retainedDetail = session.projection === "summary" && previous && previous.projection !== "summary"
               && sessionEventEpoch(previous) === sessionEventEpoch(session)
-              && JSON.stringify(pendingRequests(previous.pendingApproval).map((request) => [request.requestId,request.occurrenceId]))
-                === JSON.stringify(pendingRequests(session.pendingApproval).map((request) => [request.requestId,request.occurrenceId]));
+              && samePendingRequestIds(previous.pendingApproval, session.pendingApproval);
             sessions.set(session.id, retainedDetail
               ? { ...session,projection: undefined,pendingApproval: previous.pendingApproval,
                 parentControlPolicy: previous.parentControlPolicy,
@@ -1322,11 +1462,28 @@ function reducer(state: State, action: Action): State {
             }
           }
           sessions.set(msg.session.id, session);
+          recordSingleSessionMapDelta(state.sessions, sessions, msg.session.id, previousSession, session);
           state.activity.set(msg.session.id, reconcileSessionActivity(
             state.activity.get(msg.session.id),
             previousSession,
             session,
           ));
+          if (previousSession !== undefined && sameSessionExceptStreaming(previousSession, session)) {
+            let sessionToken = sessionStructuralTokens.get(previousSession);
+            if (!sessionToken) {
+              sessionToken = {};
+              sessionStructuralTokens.set(previousSession, sessionToken);
+            }
+            if (!sessionStructuralTokens.has(session)) {
+              sessionStructuralTokens.set(session, sessionToken);
+            }
+            let mapToken = sessionsStructuralTokens.get(state.sessions);
+            if (!mapToken) {
+              mapToken = {};
+              sessionsStructuralTokens.set(state.sessions, mapToken);
+            }
+            sessionsStructuralTokens.set(sessions, mapToken);
+          }
           const nextEpoch = sessionEventEpoch(msg.session);
           const cachedEpoch = state.eventEpochs.get(msg.session.id) ?? 0;
           const historyEpoch = state.eventHistory.get(msg.session.id)?.eventEpoch ?? cachedEpoch;
@@ -1373,7 +1530,9 @@ function reducer(state: State, action: Action): State {
         }
         case "session_removed": {
           const sessions = new Map(state.sessions);
+          const removedSession = sessions.get(msg.sessionId);
           sessions.delete(msg.sessionId);
+          recordSingleSessionMapDelta(state.sessions, sessions, msg.sessionId, removedSession, undefined);
           const reminders = new Map(state.reminders);
           reminders.delete(msg.sessionId);
           const events = new Map(state.events);
@@ -1485,7 +1644,9 @@ function reducer(state: State, action: Action): State {
             // reach this non-relevant branch still holding a frozen cursor from the old epoch. Adopt
             // the new epoch AND drop that cursor, else reopening pages above a stale seq (issue #78).
             const sessions = new Map(state.sessions);
-            sessions.set(msg.sessionId, { ...currentSession, eventEpoch });
+            const updatedSession = { ...currentSession, eventEpoch };
+            sessions.set(msg.sessionId, updatedSession);
+            recordSingleSessionMapDelta(state.sessions, sessions, msg.sessionId, currentSession, updatedSession);
             return { ...state, sessions, ...invalidateRecoveryCursor(state, msg.sessionId) };
           }
           const events = new Map(state.events);
@@ -1507,7 +1668,9 @@ function reducer(state: State, action: Action): State {
           // Writer coalescing may move the matching metadata upsert after this durable reset. Move
           // the local row to the reset generation now so stale in-flight history cannot land first.
           const sessions = new Map(state.sessions);
-          sessions.set(msg.sessionId, { ...currentSession, eventEpoch });
+          const updatedSession = { ...currentSession, eventEpoch };
+          sessions.set(msg.sessionId, updatedSession);
+          recordSingleSessionMapDelta(state.sessions, sessions, msg.sessionId, currentSession, updatedSession);
           return {
             ...state, sessions, events, eventEpochs, eventHistory, eventWindows, ...recoveryReset,
           };
@@ -1739,6 +1902,7 @@ export class Store {
     bytes: number;
   }>();
   private readerCacheBytes = 0;
+  private readonly eventReaders = new Set<{ sessionId: string; following: () => boolean }>();
   private gapRequestSequence = 0;
   private readonly gapOperations = new Map<string, EventGapFence>();
   /** The session ids each in-flight session backfill must leave alone (#2803). */
@@ -1842,13 +2006,38 @@ export class Store {
       const msg = action.msg;
       // Projected questions omit schemas. Reconciliation checks their occurrence only,
       // retaining drafts until a full detail read can validate the schema.
-      const sessions = msg.type === "session_upsert" ? [msg.session]
-        : msg.type === "snapshot" ? msg.sessions
-        : msg.type === "session_snapshot_page" && next !== this.state ? msg.sessions : [];
-      for (const session of sessions) {
-        reconcileQuestionDrafts(session.id, pendingRequests(session.pendingApproval), this.instanceScope);
+      if (msg.type === "session_upsert") {
+        const previousSession = this.state.sessions.get(msg.session.id);
+        const nextSession = next.sessions.get(msg.session.id);
+        const prevToken = previousSession ? sessionStructuralTokens.get(previousSession) : undefined;
+        const structurallyUnchanged = prevToken !== undefined && nextSession !== undefined &&
+          prevToken === sessionStructuralTokens.get(nextSession);
+        if (!structurallyUnchanged &&
+            (!previousSession || !nextSession || !sameJsonValue(previousSession.pendingApproval ?? null, nextSession.pendingApproval ?? null))) {
+          const approval = nextSession?.pendingApproval ?? msg.session.pendingApproval;
+          reconcileQuestionDrafts(
+            msg.session.id,
+            approval ? pendingRequests(approval) : EMPTY_PENDING_APPROVALS,
+            this.instanceScope,
+          );
+        }
+      } else {
+        if (msg.type === "snapshot" || (msg.type === "session_snapshot_page" && next !== this.state)) {
+          warmQuestionDraftCache(this.instanceScope);
+        }
+        const sessions = msg.type === "snapshot" ? msg.sessions
+          : msg.type === "session_snapshot_page" && next !== this.state ? msg.sessions : [];
+        for (const session of sessions) {
+          reconcileQuestionDrafts(
+            session.id,
+            session.pendingApproval ? pendingRequests(session.pendingApproval) : EMPTY_PENDING_APPROVALS,
+            this.instanceScope,
+          );
+        }
+        if (msg.type === "session_removed") {
+          reconcileQuestionDrafts(msg.sessionId, EMPTY_PENDING_APPROVALS, this.instanceScope);
+        }
       }
-      if (msg.type === "session_removed") reconcileQuestionDrafts(msg.sessionId, [], this.instanceScope);
     }
     if (next === this.state) return;
     // Explicit resets also cover rolling senders that omit the epoch. Their authoritative
@@ -1860,6 +2049,9 @@ export class Store {
     }
     if (action.type === "msg" && action.msg.type === "session_event") {
       next = this.reconcileDeferredLive(this.state, next, action.msg.event);
+      next = this.boundLiveWindow(next, action.msg.event.sessionId);
+    } else if (action.type === "msg" && action.msg.type === "session_events_reset") {
+      next = this.boundLiveWindow(next, action.msg.sessionId);
     }
     // Any authoritative replacement invalidates the prior reading-window owner, even if its
     // numerical base happens to match. Ordinary older prepends extend that same window instead.
@@ -1882,6 +2074,57 @@ export class Store {
       saveInboxState(next.inbox, this.instanceScope, this.inboxStorage);
     }
     if (filtersChanged) saveSessionFilters(next.filters, this.instanceScope, this.inboxStorage);
+  }
+
+  /** Check the mounted reader even if persistence was evicted or no anchor has painted yet.
+   * Re-registering on Resume releases a large reading window even on a quiet session. */
+  watchEventReader = (sessionId: string, following: () => boolean): (() => void) => {
+    const reader = { sessionId, following };
+    this.eventReaders.add(reader);
+    this.trimAfterReading(sessionId);
+    return () => { this.eventReaders.delete(reader); };
+  };
+
+  private trimAfterReading(sessionId: string): void {
+    const next = this.boundLiveWindow(this.state, sessionId);
+    if (next !== this.state) {
+      this.commit(next);
+      this.publish();
+    }
+  }
+
+  private boundLiveWindow(state: State, sessionId: string): State {
+    const rows = state.events.get(sessionId);
+    if (!rows || rows.length <= 2_000) return state;
+    const window = state.eventWindows.get(sessionId);
+    // Never move a page fence or invalidate an explicit reading position. An older prepend
+    // itself does not trigger eviction, even if the reader is still filling the viewport.
+    if (window?.loadingOlder || window?.laterGap || this.gapOperations.has(sessionId) ||
+        hasSavedFollowTailAnchor(this.instanceScope, sessionId)) return state;
+    for (const reader of this.eventReaders) {
+      if (reader.sessionId === sessionId && !reader.following()) return state;
+    }
+
+    // Discard in batches to amortize rebuilding TimelineBuilder, timestamps and row indexes.
+    // Prefer a whole turn. As with bounded REST openings a very long turn can start offscreen.
+    let start = rows.length - 1_000;
+    const earliest = rows.length - 1_500;
+    while (start > earliest && rows[start]!.payload.kind !== "user_message") start--;
+    if (rows[start]!.payload.kind !== "user_message") start = rows.length - 1_000;
+    const first = rows[start]!;
+    const events = new Map(state.events);
+    events.set(sessionId, tagRebuilt(rows.slice(start)));
+    const eventWindows = new Map(state.eventWindows);
+    eventWindows.set(sessionId, {
+      eventEpoch: state.eventEpochs.get(sessionId) ?? 0,
+      baseSeq: first.seq,
+      hasOlder: true,
+      complete: window?.complete ?? state.eventHistory.get(sessionId)?.everComplete ?? false,
+      turnAligned: first.payload.kind === "user_message",
+      loadingOlder: false,
+      error: null,
+    });
+    return { ...state, events, eventWindows };
   }
 
   /** Prepending older history extends the same window and keeps its forward boundary valid.
@@ -2480,6 +2723,7 @@ export class Store {
     this.pendingGapLive.delete(fence.sessionId);
     this.gapPauseChecks.delete(fence.sessionId);
     this.gapOperations.delete(fence.sessionId);
+    this.trimAfterReading(fence.sessionId);
   };
 
   loadEventGapWindow = (
@@ -2804,8 +3048,10 @@ export function StoreProvider({
       wsRef.current = ws;
       // These bases belong to this socket alone. A REST response or a paged snapshot may have
       // a different inventory, so restore compact frames before they reach the store or observers.
-      const backgroundInventories = new Map<string,
-        Pick<SessionView, "backgroundJobs" | "backgroundJobsTruncated" | "backgroundDeliveries">>();
+      // Cover the Hub's 1,024 dispatched bases plus 512 queued frames that may already
+      // refer to an older base. Compact frames refresh recency just like full frames.
+      const backgroundInventories = new LruMap<string,
+        Pick<SessionView, "backgroundJobs" | "backgroundJobsTruncated" | "backgroundDeliveries">>(1_536);
       const backgroundObservations = new BackgroundDeliveryObservationTracker();
       let backgroundObservationRetryTimer: number | null = null;
       const cancelObservations = () => {
@@ -2999,18 +3245,27 @@ export function StoreProvider({
       const prev = previous.sessions;
       const cur = next.sessions;
       if (cur === prev) return;
-      for (const [id, s] of cur) {
-        const show = (payload: NotifyPayload) => notifier.show(payload, {
-          instanceId: connection.instanceId,
-          onClick: (id, attention) => {
-            const view = { name: "session" as const, id, ...(attention ? { attention } : {}) };
-            if (navigationRef.current?.activate) navigationRef.current.activate(view);
-            else store.navigate(view);
-          },
-        });
-        const statusPayload = notifyDecision(prev.get(id), s);
+      const show = (payload: NotifyPayload) => notifier.show(payload, {
+        instanceId: connection.instanceId,
+        onClick: (id, attention) => {
+          const view = { name: "session" as const, id, ...(attention ? { attention } : {}) };
+          if (navigationRef.current?.activate) navigationRef.current.activate(view);
+          else store.navigate(view);
+        },
+      });
+      const notifyFor = (prior: SessionView | undefined, current: SessionView) => {
+        if (prior === current) return;
+        const statusPayload = notifyDecision(prior, current);
         if (statusPayload) show(statusPayload);
-        for (const payload of backgroundDeliveryNotifyDecisions(prev.get(id), s)) show(payload);
+        for (const payload of backgroundDeliveryNotifyDecisions(prior, current)) show(payload);
+      };
+      const delta = singleSessionMapDeltaFrom(prev, cur);
+      if (delta) {
+        if (delta.nextSession) notifyFor(delta.prevSession, delta.nextSession);
+        return;
+      }
+      for (const [id, s] of cur) {
+        notifyFor(prev.get(id), s);
       }
     });
     return () => {
@@ -3050,7 +3305,7 @@ export function useHasStore(): boolean {
 }
 
 /** Stable action handles (never cause re-renders). */
-export function useStoreActions(): Pick<Store, "dispatch" | "navigate" | "setInboxPersistenceEnabled" | "setInboxSelection" | "setInboxSplit" | "setInboxRatio" | "setFilters" | "loadEvents" | "loadTurnStartWindow" | "loadHistoryPreviewHandoff" | "loadOlderEvents" | "beginOlderEventsLoad" | "failOlderEventsLoad" | "eventWindowBase" | "loadSession" | "beginSessionDetailLoad" | "getSession" | "beginSessionsBackfill" | "beginEventHistoryLoad" | "failEventHistoryLoad" | "isEventGapRecoveryCurrent" | "beginEventGapRecovery" | "cancelEventGapRecovery" | "finishEventGapRecovery" | "loadEventGapWindow" | "deferEventTail" | "beginLaterEventsLoad" | "loadLaterEvents" | "failLaterEventsLoad" | "promoteDeferredEventTail" | "eventHighWater" | "recoveryAfter" | "recoveryReadAfter" | "eventEpoch" | "reconcileShellOutputs" | "loadShellHistory" | "removeShellOutput" | "reconnectNow"> {
+export function useStoreActions(): Pick<Store, "dispatch" | "navigate" | "setInboxPersistenceEnabled" | "setInboxSelection" | "setInboxSplit" | "setInboxRatio" | "setFilters" | "loadEvents" | "loadTurnStartWindow" | "loadHistoryPreviewHandoff" | "loadOlderEvents" | "beginOlderEventsLoad" | "failOlderEventsLoad" | "eventWindowBase" | "loadSession" | "beginSessionDetailLoad" | "getSession" | "beginSessionsBackfill" | "beginEventHistoryLoad" | "failEventHistoryLoad" | "isEventGapRecoveryCurrent" | "beginEventGapRecovery" | "cancelEventGapRecovery" | "finishEventGapRecovery" | "loadEventGapWindow" | "deferEventTail" | "beginLaterEventsLoad" | "loadLaterEvents" | "failLaterEventsLoad" | "promoteDeferredEventTail" | "watchEventReader" | "eventHighWater" | "recoveryAfter" | "recoveryReadAfter" | "eventEpoch" | "reconcileShellOutputs" | "loadShellHistory" | "removeShellOutput" | "reconnectNow"> {
   return useStoreHandle();
 }
 

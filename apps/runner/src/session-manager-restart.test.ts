@@ -841,6 +841,12 @@ test("a reused task id does not cost the replaced conversation's result that is 
   }
 });
 
+function seedAccountingHistory(store: SessionStore, prior: SessionMeta): void {
+  store.create({ ...prior, seq: 0 });
+  for (let i = 0; i < prior.seq; i++) store.appendEvent(prior.sessionId, { kind: "agent_message", text: "prior" });
+  store.flush(prior.sessionId);
+}
+
 for (const revision of [0, 1, Number.MAX_SAFE_INTEGER]) test(`Claude Restart retains corrected lifetime accounting and repair generation: revision=${revision}`, { skip: !haveGit() }, async () => {
   const f = fixture("accounting");
   let manager: SessionManager | undefined;
@@ -854,7 +860,7 @@ for (const revision of [0, 1, Number.MAX_SAFE_INTEGER]) test(`Claude Restart ret
       costReconciliationIdentity: revision ? "a".repeat(64) : undefined,
       costReconciliationRepairId: revision === Number.MAX_SAFE_INTEGER ? undefined : "b".repeat(64),
     });
-    f.store.create(prior);
+    seedAccountingHistory(f.store, prior);
     const fake = fakeProvider();
     manager = new SessionManager((message) => f.sent.push(message), () => {}, f.store, "runner", undefined,
       fake.factory as never, f.dataDir, 1);
@@ -881,7 +887,7 @@ test("a repair committed while Restart waits for its row transition retains the 
   let manager: SessionManager | undefined;
   try {
     const spec = claudeSpec("s_restart_concurrent_repair", f.repo);
-    f.store.create(storedClaudeSession(spec.sessionId, f.repo, { costUsd: 0.036, tokensIn: 40, tokensOut: 4,
+    seedAccountingHistory(f.store, storedClaudeSession(spec.sessionId, f.repo, { costUsd: 0.036, tokensIn: 40, tokensOut: 4,
       seq: 4, logEpoch: 1, costReconciliationRevision: 1, costReconciliationDeltaUsd: -0.004,
       costReconciliationIdentity: "a".repeat(64), costReconciliationRepairId: "b".repeat(64) }));
     const fake = fakeProvider();

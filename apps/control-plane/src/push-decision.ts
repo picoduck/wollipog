@@ -28,6 +28,8 @@ function clamp(s: string, max: number): string {
 const TITLE_MAX = 120;
 const BODY_MAX = 400;
 const ATTENTION_REQUEST_ID_MAX = 256;
+/** Keep in agreement with apps/web/src/notify.ts. */
+const USAGE_LIMIT_BODY = "Its account reached its usage limit. Switch its account, or wait for the limit to reset and send again if needed.";
 
 export type PushDecisionPrev = Pick<SessionView, "status" | "pendingApproval" | "backgroundDeliveries"> &
   Partial<Pick<SessionView, "orchestratorCampaign">>;
@@ -90,6 +92,11 @@ export function pushDecision(prev: PushDecisionPrev, next: SessionView): PushMes
       // Turn settled: the agent is waiting on the next prompt / review.
       if (BUSY.includes(prev.status)) {
         if (newlySettledBackgroundDelivery(prev, next)) return null;
+        // While the account's usage limit holds the thread, this settle may be a parked prompt
+        // that finished no turn, so name the hold instead of a finished turn.
+        if (next.assistantThreadHealth?.usageLimit) {
+          return { title: clamp(`${name} reached its usage limit`, TITLE_MAX), body: USAGE_LIMIT_BODY, sessionId: next.id, urgency: "normal" };
+        }
         return { title: clamp(`${name} is awaiting a prompt`, TITLE_MAX), body: "The agent finished a turn and is awaiting another prompt.", sessionId: next.id, urgency: "normal" };
       }
       return null;

@@ -13,7 +13,7 @@
 //! plane and local runner, so the restart goes through the same work-in-flight guard as closing
 //! the window: a first attempt while work is live is held and warned about, and the user decides.
 //!
-//! Some installs cannot be replaced by this process at all. A `.deb` or `.rpm` belongs to the
+//! Some installs cannot be replaced by this process at all. A `.deb`, `.rpm`, or Pacman package belongs to the
 //! system package manager, and a build without an update key cannot verify anything, so those
 //! report the new release and point at its page instead of attempting an install.
 
@@ -87,6 +87,9 @@ pub(crate) fn install_mode(
         ),
         Some(BundleType::Rpm) => release_page(
             "This app was installed from an .rpm package. Install the new package from the release page.",
+        ),
+        Some(BundleType::Pacman) => release_page(
+            "This app was installed from a Pacman package. Install the new package from the release page.",
         ),
         None => release_page(
             "This build was not installed from a release package. Install the new release from its page.",
@@ -763,7 +766,7 @@ mod tests {
 
     #[test]
     fn package_manager_installs_point_to_the_release_page() {
-        for bundle in [BundleType::Deb, BundleType::Rpm] {
+        for bundle in [BundleType::Deb, BundleType::Rpm, BundleType::Pacman] {
             let InstallMode::ReleasePage { reason } =
                 install_mode(Some(bundle.clone()), true, true)
             else {
@@ -777,9 +780,13 @@ mod tests {
     fn a_build_without_an_update_key_never_installs() {
         for bundle in [
             Some(BundleType::App),
+            Some(BundleType::Dmg),
             Some(BundleType::Msi),
             Some(BundleType::Nsis),
             Some(BundleType::AppImage),
+            Some(BundleType::Deb),
+            Some(BundleType::Rpm),
+            Some(BundleType::Pacman),
             None,
         ] {
             assert!(matches!(

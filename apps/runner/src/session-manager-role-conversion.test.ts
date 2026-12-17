@@ -21,13 +21,15 @@ function fixture(driver: AgentDriverKind = "codex-app-server", close?: () => Pro
   const controlDir = join(root, "control");
   const hookDir = join(root, "hooks");
   const localLaunch = { command: "agent", args: ["user-arg"], env: {} };
+  const prompts: string[] = [];
+  const provider = { initialize: async () => {} };
   let disposed = 0;
   const manager = new SessionManager((message) => messages.push(message), () => {}, store, "r", () => localLaunch,
     ((_driver: unknown, opts: { resumeId?: string; orchestrator?: unknown; config?: unknown; args: string[]; env: Record<string, string>; artifactGuidance?: string }) => {
       launches.push({ resumeId: opts.resumeId, orchestrator: opts.orchestrator, config: opts.config, args: [...opts.args], env: { ...opts.env }, artifactGuidance: opts.artifactGuidance });
       return {
-        pid: 1000 + launches.length, initialize: async () => {}, newSession: async () => {},
-        prompt: async () => "end_turn", cancel() {}, dispose() { disposed++; }, setConfig: async () => {},
+        pid: 1000 + launches.length, initialize: provider.initialize, newSession: async () => {},
+        prompt: async (text: string) => { prompts.push(text); return "end_turn"; }, cancel() {}, dispose() { disposed++; }, setConfig: async () => {},
         resolvePermission: () => false, agentSessionId: () => "same-provider-conversation",
         ...(close ? { close } : {}),
       };
@@ -58,7 +60,7 @@ function fixture(driver: AgentDriverKind = "codex-app-server", close?: () => Pro
   });
   const revoke = () => { removeAgentControlFiles("s", controlDir); removeClaudeHookFiles("s", hookDir); };
   const cleanup = async () => { manager.shutdownAll(); revoke(); rmSync(root, { recursive: true, force: true }); };
-  return { manager, store, spec, command, messages, launches, root, registrations, revoke, localLaunch, disposed: () => disposed, cleanup };
+  return { manager, store, spec, command, provider, prompts, messages, launches, root, registrations, revoke, localLaunch, disposed: () => disposed, cleanup };
 }
 
 for (const driver of ["claude-code", "codex-app-server", "pi"] as const) {
@@ -141,6 +143,79 @@ async function settle(predicate: () => boolean, diagnostics?: () => string) {
   for (let i = 0; i < 100 && !predicate(); i++) await new Promise((resolve) => setTimeout(resolve, 10));
   assert.ok(predicate(), diagnostics?.() ?? "provider turn did not settle");
 }
+
+for (const target of ["orchestrator", "full_control", "normal"] as const) {
+  test(`Codex starts a fresh thread for the first prompt after conversion to ${target} (#5257)`, async () => {
+    const h = fixture();
+    try {
+      const demote = target === "normal";
+      const command = h.command(demote ? "demotion" : "promotion");
+      assert.ok(await h.manager.start({ ...h.spec, orchestrator: demote ? command.orchestrator : undefined }));
+      h.store.appendEvent("s", { kind: "stderr", text: "startup diagnostic" });
+      if (demote) {
+        command.expectedRole = "orchestrator";
+        command.targetRole = "normal";
+        command.orchestrator = undefined;
+      }
+      assert.ok((await h.manager.prepareSessionRole(command, h.revoke)).ok);
+      assert.ok(h.manager.commitSessionRole({ type: "commit_session_role", requestId: "commit",
+        sessionId: "s", conversionId: command.conversionId }).ok);
+      if (target === "full_control") {
+        execFileSync("git", ["init", "--quiet", h.root]);
+        execFileSync("git", ["-C", h.root, "remote", "add", "origin", "https://github.com/example/project.git"]);
+        const authority = { repository: "example/project", revision: 1, authorizedByUserId: "owner", authorizedAt: 1 };
+        const result = await h.manager.campaignIssueScope({
+          type: "campaign_issue_scope", operation: "synchronize", sessionId: "s", requestId: "sync",
+          scope: { ...authority, issueNumbers: [] }, controlRevision: 1,
+          control: { mode: "full_control", boundary: { ...authority, version: 1, issueScopeRevision: 1,
+            objective: "Review issues", operations: ["issue_closure"], delegatablePolicyIds: [] } },
+        });
+        assert.ok(result.ok, result.error);
+        assert.equal(h.store.readMeta("s")!.orchestrator?.control?.mode, "full_control");
+      }
+      const before = h.store.readMeta("s")!;
+      assert.ok(h.manager.prompt("s", "First message"));
+      await settle(() => h.prompts.length > 0 && h.store.readMeta("s")?.status === "idle");
+      assert.equal(h.launches.length, 2);
+      assert.equal(h.launches[1]!.resumeId, undefined);
+      assert.deepEqual(h.prompts, ["First message"]);
+      assert.deepEqual(h.store.readMeta("s")!.orchestrator, before.orchestrator);
+      assert.equal(h.store.readMeta("s")!.providerUnstartedThreadId, undefined);
+    } finally { await h.cleanup(); }
+  });
+}
+
+test("Codex can retry the first prompt if the replacement process fails to initialize (#5257)", async (t) => {
+  const h = fixture();
+  try {
+    assert.ok(await h.manager.start(h.spec));
+    h.store.appendEvent("s", { kind: "stderr", text: "startup diagnostic" });
+    assert.ok((await h.manager.prepareSessionRole(h.command(), h.revoke)).ok);
+    assert.ok(h.manager.commitSessionRole({ type: "commit_session_role", requestId: "commit", sessionId: "s", conversionId: "promotion" }).ok);
+    t.mock.method(h.provider, "initialize", async () => { throw new Error("startup failed"); }, { times: 1 });
+    assert.ok(h.manager.prompt("s", "First message"));
+    await settle(() => h.store.readMeta("s")?.status === "failed");
+    assert.deepEqual(h.prompts, []);
+    assert.ok(h.manager.prompt("s", "Retry"));
+    await settle(() => ["idle", "stopped"].includes(h.store.readMeta("s")!.status));
+    assert.deepEqual(h.prompts, ["Retry"]);
+    assert.equal(h.launches[2]!.resumeId, undefined);
+    assert.equal(h.store.readMeta("s")!.handoffPending, undefined);
+  } finally { await h.cleanup(); }
+});
+
+test("Codex preserves the thread on conversion when it cannot verify unused history (#5257)", async (t) => {
+  const h = fixture();
+  try {
+    assert.ok(await h.manager.start(h.spec));
+    assert.ok((await h.manager.prepareSessionRole(h.command(), h.revoke)).ok);
+    assert.ok(h.manager.commitSessionRole({ type: "commit_session_role", requestId: "commit", sessionId: "s", conversionId: "promotion" }).ok);
+    t.mock.method(h.store, "readEventPage", () => ({ ok: false, code: "history_corrupt", error: "unreadable" }));
+    assert.ok(h.manager.prompt("s", "Continue"));
+    await settle(() => h.launches.length === 2 && h.store.readMeta("s")?.status === "idle");
+    assert.equal(h.launches[1]!.resumeId, "same-provider-conversation");
+  } finally { await h.cleanup(); }
+});
 
 test("an adopted Pi conversation keeps its managed session directory through both role conversions and prompt resumes", async () => {
   const h = fixture("pi");

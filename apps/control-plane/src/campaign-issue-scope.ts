@@ -7,17 +7,23 @@ import { boundedIssueNumbers, campaignIssueLimitsRequirement, campaignIssueScope
 import type { ControlPlaneDb } from "./db.js";
 import { issueClosureActiveChildren } from "./github-issue-closure.js";
 import { campaignSeedHoldsDelegation } from "./campaign-issue-scope-seed.js";
-import { campaignLaunchRepository, campaignScopeRepositories } from "./campaign-authority.js";
+import { campaignLaunchRepository, campaignScopeRepositories, resolvedCampaignLaunchRepository } from "./campaign-authority.js";
 import { scopeCheckView } from "./scope-check.js";
 
 export function scopeParticipants(db: ControlPlaneDb, root: SessionView): SessionView[] {
   return [root, ...db.campaignDescendantIds(root.id).flatMap((id) => { const s = db.getSession(id); return s?.orchestratorPolicy && !s.archived && !isTerminal(s.status) ? [s] : []; })];
 }
 
+export const CONFLICTING_LAUNCH_REPOSITORIES_SCOPE_ERROR =
+  "This campaign's recorded launch repositories disagree; inspect and restore the campaign before changing scope.";
+
 /** Why an Orchestrator participant cannot hold the campaign's scope (#4118), or null. It must be in
  * a Location of a boundary repository; outside the launch repository its runner needs v313. */
 export function participantScopeRefusal(db: ControlPlaneDb, root: SessionView, member: Pick<SessionView, "id" | "runnerId" | "workspaceId">):
   { error: string; status: number; capability?: RunnerCapabilityRequirementDetails } | null {
+  if (resolvedCampaignLaunchRepository(root) === null) {
+    return { status: 409, error: CONFLICTING_LAUNCH_REPOSITORIES_SCOPE_ERROR };
+  }
   // The root's own workspace always qualifies, even before the campaign records its repository.
   if (db.campaignSharesRepositoryWorkspace(root, member)) return null;
   const repository = db.campaignParticipantRepository(root, member);
@@ -59,9 +65,10 @@ export function gitlabIssueCompatibility(db: ControlPlaneDb, root: SessionView, 
 
 /** The runner floor that blocks issue scope work, as the shared sentence plus the versions of the
  * first participant below it, or null when every participating Orchestrator runner is current.
- * `repository` defaults to the stored scope's; a GitLab one also needs `gitlabCampaignIssues`. */
+ * `repository` defaults to the resolved launch repository; a GitLab one also needs
+ * `gitlabCampaignIssues`. */
 export function scopeCompatibility(db: ControlPlaneDb, root: SessionView,
-  repository: string | undefined = root.orchestratorPolicy?.issueScope?.repository): ({ error: string } & RunnerCapabilityRequirementDetails) | null {
+  repository: string | undefined = resolvedCampaignLaunchRepository(root) || undefined): ({ error: string } & RunnerCapabilityRequirementDetails) | null {
   const participants = scopeParticipants(db, root);
   if (root.orchestratorPolicy?.control?.mode === "full_control" && root.orchestratorPolicy.control.boundary.issueAuthority) {
     const outdated = participants.find((s) =>
@@ -159,6 +166,7 @@ export function scopeRequestOutsideBoundary(root: SessionView, request: Campaign
 function canonicalLineage(lineage: NonNullable<CampaignIssueScopeRequest["lineage"]>, launch: string): NonNullable<CampaignIssueScopeRequest["lineage"]> {
   if (lineage.kind === "selection") return { kind: "selection" };
   if (lineage.kind === "follow_up") return { kind: "follow_up", publicationOccurrenceId: lineage.publicationOccurrenceId };
+  if (lineage.kind === "prior_occurrence") return { kind: "prior_occurrence", campaignSessionId: lineage.campaignSessionId };
   const repository = lineage.repository?.toLowerCase();
   return { kind: "epic", epic: lineage.epic, ...(repository && repository !== launch ? { repository } : {}) };
 }

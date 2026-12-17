@@ -5,6 +5,7 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { remoteAccessFixture } from "../../control-plane/src/remote-access-test-fixture.js";
 import { viewPath } from "../src/navigation.js";
+import { checkPhoneArtifact } from "./remote-access-phone-review.js";
 
 const ROOT = resolve(fileURLToPath(new URL("../../..", import.meta.url)));
 const SHOTS = "test-results/remote-access";
@@ -109,19 +110,7 @@ test("a fresh phone follows the generated HTTPS pairing link, connects live, and
     await expect(remote.getByText("Evidence Child", { exact: true }).first()).toBeVisible({ timeout: 20_000 });
     expect(await remote.evaluate(() => window.isSecureContext && Boolean(crypto.subtle))).toBe(true);
     expect(remote.url()).not.toContain("#pair=");
-    // Open the human request directly from the session's request notification.
-    const review = remote.getByRole("button", { name: /Review|Request/u });
-    if (await review.count()) await review.first().click();
-    if (!await remote.locator(".ev-tile").count()) {
-      const toggle = remote.getByRole("button", { name: "Side Panel", exact: true }).first();
-      if (await toggle.count() && await toggle.getAttribute("aria-pressed") !== "true") await toggle.click();
-      const requests = remote.locator('.session-tools [data-tool="requests"]');
-      if (await requests.count()) await requests.click();
-      const row = remote.locator(".request-panel-row").first();
-      if (await row.count()) await row.click();
-    }
-    await expect(remote.locator(".ev-tile img")).toBeVisible();
-    await remote.locator('.ev-tile input[type="checkbox"]').check();
+    await checkPhoneArtifact(remote);
     await expect(remote.getByRole("button", { name: "Approve", exact: true })).toBeEnabled();
     await remote.screenshot({ path: `${SHOTS}/phone-evidence.png` });
     await remote.getByRole("button", { name: "Approve", exact: true }).click();

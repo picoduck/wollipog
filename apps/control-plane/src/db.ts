@@ -1,5 +1,5 @@
 import { CAMPAIGN_SCOPE_OWNER_REVIEW_REASONS, issueClosureDeliveryGap, knownProviderCommandHomeWriteSeparation } from "@wollipog/protocol";
-import { validCampaignLaunchDisclosure, ownerResourceLabel, campaignPublicationTitle } from "@wollipog/protocol";
+import { validCampaignLaunchDisclosure, ownerResourceLabel, campaignPublicationTitle, DEFAULT_AGENT_QUESTION_PREFERENCE, isAgentQuestionPreference } from "@wollipog/protocol";
 import { assistantDecisionCategory, ciRerunSubject, isRequesterForgeDecisionCategory,
   releaseDecisionSubject, type AssistantDecisionHistoryPage, type AssistantDecisionOutcome } from "@wollipog/protocol";
 import { withoutProviderAccountNames } from "./agent-account-view.js";
@@ -62,7 +62,8 @@ import {
   validProviderHomeLaunchRefusal, validProviderHomeWait, validWorktreeSwitch,
 } from "@wollipog/protocol";
 import { sessionCommandPermissions, withHoldAdviceFor } from "./session-command-permissions.js";
-import { evaluateCampaignAuthority, boundaryWithScopedEpics, campaignAwaitsFirstMessageOrInitialScope, campaignDispatchScopeRefusal, campaignBoundaryCurrent, campaignIssueInScope, campaignLaunchRepository, campaignOtherRepository, campaignRefusedRepositories, campaignRepositoryLimits, campaignRepositoryOutsideLimit, campaignScopeRepositories, campaignOwnerId, campaignUnreadLocations, remintCampaignBoundary, rememberRefusedRepositories } from "./campaign-authority.js";
+import type { PriorOccurrenceTransfer } from "./campaign-issue-transfer.js";
+import { evaluateCampaignAuthority, boundaryWithScopedEpics, campaignAwaitsFirstMessageOrInitialScope, campaignDispatchScopeRefusal, campaignBoundaryCurrent, campaignIssueInScope, campaignLaunchRepository, campaignOtherRepository, campaignRefusedRepositories, campaignRepositoryLimits, campaignRepositoryOutsideLimit, campaignScopeRepositories, campaignOwnerId, campaignUnreadLocations, remintCampaignBoundary, rememberRefusedRepositories, resolvedCampaignLaunchRepository } from "./campaign-authority.js";
 import { campaignBoundaryRepositoryAt, campaignLocationRepository, campaignRepositoryPlaces, limitedLaunchLocations } from "./campaign-repository-boundary.js";
 import { genericRequestScreenData, storedCredentialScreenFact } from "./credential-screen.js";
 import { scopeSettlements } from "./campaign-issue-authority.js";
@@ -407,7 +408,7 @@ import {
 import type { DurableBackgroundPushDelivery, PushAudience, PushServiceOutcome } from "./web-push.js";
 import { matchWorkspaceId, matchWorkspaceIds, workspacePathsEqual } from "./workspace-match.js";
 import { installMaintenanceIndexes } from "./maintenance-indexes.js";
-import { CAMPAIGN_WORK_LEDGER_SCHEMA, CampaignWorkLedgerStore } from "./campaign-work-ledger-store.js";
+import { CAMPAIGN_WORK_LEDGER_SCHEMA, CampaignWorkLedgerStore, campaignIssueWorkerElsewhereRefusal } from "./campaign-work-ledger-store.js";
 import { CAMPAIGN_RECOVERY_SCHEMA, CampaignRecoveryStore, type CampaignRecoveryVerifiedReport } from "./campaign-recovery-store.js";
 import { RECOVERY_PROMPT_PREFIX, recoveryDecisionRefs } from "./campaign-recovery-decision.js";
 import { CAMPAIGN_HANDOFF_QUESTION_KEY, CAMPAIGN_HANDOFF_TITLE, isCampaignHandoffQuestion } from "@wollipog/protocol";
@@ -1054,6 +1055,7 @@ CREATE TABLE IF NOT EXISTS sessions (
   worktree_recovery TEXT,
   queue_hold TEXT,
   capacity_wait TEXT,
+  agent_control_refused INTEGER,
   initial_prompt_state TEXT CHECK (initial_prompt_state IN ('submitted','interrupted')),
   status         TEXT NOT NULL DEFAULT 'queued',
   board_column   TEXT,
@@ -2255,6 +2257,27 @@ CREATE TABLE IF NOT EXISTS automation_session_origins (
 CREATE INDEX IF NOT EXISTS idx_automation_session_origins_execution
   ON automation_session_origins(execution_id, session_id);
 
+-- #5162: an issue a later occurrence of the same automation carried over from an earlier one. Written
+-- in the transaction that applies the destination's scope change (occurrence_id) and removes the
+-- issue from the source's scope, it is the audit of the ownership transfer and keeps the source from
+-- taking the issue back on its own authority. The row belongs to the source: deleting the destination
+-- leaves it, so the source still can't reclaim the issue, and to_campaign_session_id is plain history.
+CREATE TABLE IF NOT EXISTS campaign_issue_transfers (
+  occurrence_id             TEXT PRIMARY KEY,
+  automation_id             TEXT NOT NULL,
+  repository                TEXT NOT NULL,
+  issue_number              INTEGER NOT NULL,
+  from_campaign_session_id  TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  to_campaign_session_id    TEXT NOT NULL,
+  source_scope_revision     INTEGER NOT NULL, -- the revision the carry-over wrote in the source
+  work_item_ids_json        TEXT NOT NULL,
+  transferred_at            INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_campaign_issue_transfers_from
+  ON campaign_issue_transfers(from_campaign_session_id, repository, issue_number);
+CREATE INDEX IF NOT EXISTS idx_campaign_issue_transfers_to
+  ON campaign_issue_transfers(to_campaign_session_id);
+
 CREATE TABLE IF NOT EXISTS outbound_event_subscriptions (
   subscription_id       TEXT PRIMARY KEY,
   callback_url          TEXT NOT NULL,
@@ -3134,6 +3157,13 @@ CREATE TABLE IF NOT EXISTS artifact_upload_settings (
   FOREIGN KEY (user_id) REFERENCES identity_users(user_id) ON DELETE CASCADE
 );
 
+-- Agent Questions (#5197). No row means the default, Structured Questions.
+CREATE TABLE IF NOT EXISTS agent_question_settings (
+  user_id TEXT PRIMARY KEY,
+  preference TEXT NOT NULL CHECK (preference IN ('structured','text','none')),
+  FOREIGN KEY (user_id) REFERENCES identity_users(user_id) ON DELETE CASCADE
+);
+
 -- Human launch identity survives Session deletion: deletion cannot authorize replay or refund.
 CREATE TABLE IF NOT EXISTS human_campaign_launches (
   user_id TEXT NOT NULL,
@@ -3511,6 +3541,7 @@ interface SessionRow {
   worktree_recovery: string | null;
   queue_hold: string | null;
   capacity_wait: string | null;
+  agent_control_refused: number | null;
   status: string;
   board_column: string | null;
   use_worktree: number;
@@ -3604,7 +3635,54 @@ interface SessionSummaryContext {
   campaignRequests: Map<string,NonNullable<SessionView["campaignRequests"]>>;
   /** Full Control campaign roots' status, derived as the projection does (#2940). */
   fullControlCampaignStatuses: Map<string,NonNullable<SessionView["fullControlCampaignStatus"]>>;
+  reviewLinks: Map<string, NonNullable<SessionView["review"]>>;
+  reviewSummaries: Map<string, NonNullable<SessionView["reviewRuns"]>>;
+  reviewPolicies: Map<string, NonNullable<SessionView["reviewPolicy"]>>;
+  pullRequestWatches: Map<string, NonNullable<SessionView["pullRequestWatch"]>>;
 }
+
+/**
+ * Maps a positional tuple returned by `StatementSync.setReturnArrays(true)` (or `json_array(...)`)
+ * into a normal-prototype, monomorphic V8 object. `node:sqlite`'s default object rows use a `null`
+ * prototype, which puts wide 80+ column rows into dictionary mode and slows property reads by >10x.
+ * Keep this property order synchronized with the computed `summary_*` columns in `sessionSummaries`.
+ */
+function summaryRowFromTuple(values: readonly unknown[]): SessionSummaryRow {
+  let i = 0;
+  return {
+    id: values[i++], runner_id: values[i++], workspace_id: values[i++], project_id: values[i++],
+    project_location_id: values[i++], agent_id: values[i++], provider_account_id: values[i++],
+    provider_account_label: values[i++], provider_account_automatically_selected: values[i++],
+    provider_account_selection: values[i++], provider_profile_id: values[i++], provider_home_wait: values[i++],
+    worktree_switch: values[i++], title: values[i++], title_source: values[i++], provider_updated_at: values[i++],
+    background_work_state: values[i++], background_follow_up: values[i++], background_work_tracking: values[i++],
+    history_quarantine: values[i++], worktree_recovery: values[i++], queue_hold: values[i++], capacity_wait: values[i++], agent_control_refused: values[i++],
+    status: values[i++], board_column: values[i++], use_worktree: values[i++], worktree_path: values[i++],
+    archived: values[i++], preview: values[i++], pending_approval: values[i++], parent_control: values[i++],
+    parent_control_policy: values[i++], parent_control_policy_revision: values[i++], orchestrator_policy: values[i++],
+    session_role: values[i++], assistant_thread_id: values[i++], driver: values[i++], model: values[i++],
+    resolved_model: values[i++], effort: values[i++], service_tier: values[i++], permission_mode: values[i++],
+    input_tokens: values[i++], output_tokens: values[i++], context_tokens_used: values[i++], context_window: values[i++],
+    cost_usd: values[i++], live_input_tokens: values[i++], live_output_tokens: values[i++], live_cost_usd: values[i++],
+    adopted: values[i++], cost_budget_usd: values[i++], parent_session_id: values[i++], max_child_sessions: values[i++],
+    cost_budget_step_usd: values[i++], cost_checkpoints_usd: values[i++], cost_checkpoint_approved_usd: values[i++],
+    cost_unpriced_ack: values[i++], max_tool_calls: values[i++], max_tool_calls_step: values[i++],
+    workspace_path: values[i++], message_count: values[i++], created_at: values[i++], updated_at: values[i++],
+    last_event_at: values[i++], event_epoch: values[i++], archived_at: values[i++], history_pruned_at: values[i++],
+    history_pruned_retention_days: values[i++], history_pruned_events: values[i++],
+    summary_workspace_name: values[i++], summary_agent_name: values[i++], summary_project_name: values[i++],
+    summary_audience: values[i++], summary_owns: values[i++], summary_children: values[i++],
+    summary_jobs: values[i++], summary_tool_calls: values[i++], summary_conversion: values[i++],
+    summary_worktree: values[i++], summary_attention_revision: values[i++], summary_meaningful_at: values[i++],
+    summary_result_revision: values[i++], summary_result_at: values[i++], summary_handoff_revision: values[i++],
+    summary_ack_revision: values[i++], summary_ack_counter: values[i++],
+  } as unknown as SessionSummaryRow;
+}
+
+const SUMMARY_ROW_FIELDS = Object.keys(summaryRowFromTuple([]));
+const SUMMARY_SESSION_COLUMNS = SUMMARY_ROW_FIELDS.filter((field) => !field.startsWith("summary_"));
+const SUMMARY_SESSION_SELECT = SUMMARY_SESSION_COLUMNS.map((name) => `session.${name}`).join(",");
+const SUMMARY_JSON_ARRAY_SELECT = SUMMARY_ROW_FIELDS.join(",");
 
 interface CampaignRequestSummaryRow {
   type: "generic" | "typed";
@@ -4842,11 +4920,11 @@ type UsageDimensions = {
   launcherUserId: string | null;
 };
 
-/** The sessions one user's daily budget governs in an organization: the ones they own, and the
- * organization- and team-owned ones they launched while they remain a member (#3840, #3898). Bind
- * `dailyBudgetSessionIdParams`. */
-const DAILY_BUDGET_SESSION_IDS_SQL = `
-  SELECT session_id FROM session_ownership WHERE organization_id=? AND owner_kind='user' AND owner_id=?
+const USER_OWNED_SESSION_IDS_SQL = `
+  SELECT session_id FROM session_ownership WHERE organization_id=? AND owner_kind='user' AND owner_id=?`;
+/** Priced spend also includes organization- and team-owned sessions the user launched while
+ * they remain a member (#3840, #3898). Bind `dailyBudgetSessionIdParams`. */
+const DAILY_BUDGET_SESSION_IDS_SQL = `${USER_OWNED_SESSION_IDS_SQL}
   UNION ALL
   SELECT launcher.session_id FROM session_launchers launcher
     JOIN session_ownership ownership ON ownership.session_id=launcher.session_id
@@ -5921,6 +5999,10 @@ export type UnreadReleaseSettle = (root: SessionView, revoked: WorkflowDecisionV
  * holds (#4319). Its own message names no session. A caller that knows who asked names, through
  * `describe`, only the sessions that person can see, and counts the rest: the sessions are found by
  * runner and workspace, so they may be outside what the remover may read. */
+/** A revocation a caller's deadline rolled back before COMMIT (#5162): the decision is unchanged, and
+ * the message is the caller's refusal. */
+export class WorkflowDecisionRevocationRolledBack extends Error {}
+
 export class OccupiedUnreadLocationError extends Error {
   constructor(readonly locationNames: string[], readonly sessions: Array<{ id: string; title: string }>) {
     super(OccupiedUnreadLocationError.sentence(locationNames, [], sessions.length));
@@ -5988,7 +6070,7 @@ export class ControlPlaneDb {
      * owner knows which blobs it is staging. */
     private readonly attached: boolean,
   ) {
-    this.db = db = runnerRetryConnection(db);
+    this.db = db = runnerRetryConnection(db, () => this.walCheckpointer?.notifyWrite());
     if (!attached) {
       // Additive, idempotent migration: receipts survive root and control-plane lifetimes.
       db.exec(`CREATE TABLE IF NOT EXISTS campaign_closure_reports (
@@ -6250,6 +6332,27 @@ export class ControlPlaneDb {
     return s;
   }
 
+  private readonly arrayStmts = new Map<string, ReturnType<DatabaseSync["prepare"]>>();
+  private returnArraysSupported: boolean | undefined;
+
+  private arrayStmt(sql: string): ReturnType<DatabaseSync["prepare"]> {
+    let s = this.arrayStmts.get(sql);
+    if (!s) {
+      s = this.db.prepare(sql);
+      (s as ReturnType<DatabaseSync["prepare"]> & { setReturnArrays?(enabled: boolean): void }).setReturnArrays?.(true);
+      this.arrayStmts.set(sql, s);
+    }
+    return s;
+  }
+
+  private supportsReturnArrays(): boolean {
+    if (this.returnArraysSupported === undefined) {
+      this.returnArraysSupported =
+        typeof (this.stmt("SELECT 1") as ReturnType<DatabaseSync["prepare"]> & { setReturnArrays?: unknown }).setReturnArrays === "function";
+    }
+    return this.returnArraysSupported;
+  }
+
   private campaignWorkLedgerStore: CampaignWorkLedgerStore | null = null;
 
   /** A durable before-dispatch fence. An interrupted creation is never replayed or inferred from
@@ -6398,6 +6501,7 @@ export class ControlPlaneDb {
     const allowanceError = this.campaignBudgets.admissionError(campaignId);
     const sessionAsk = firstAsk(evaluatePolicies({ status: row.status as SessionStatus,
       costUsd: used.cost, toolCallCount: used.tools,
+      dailyUnpriced: owner?.isOwner && daily !== null && daily > 0 && this.userUsageUnpricedToday(owner.organizationId, owner.userId),
       unpriced: rules.some(rule => rule.kind === "cost_unpriced") && this.sessionUsageUnpriced(campaignId) }, rules));
     if (allowanceError || sessionAsk) {
       // This reason also rides on the root's shared projection. Apply the same audience gate
@@ -6411,7 +6515,7 @@ export class ControlPlaneDb {
         ? ` Campaign cost: ${usd(budget.actual.costUsd)} USD spent, ${usd(budget.outstanding.costUsd)} USD reserved, limit ${budget.authority.costUsd ?? "unset"} USD; tool calls: ${budget.actual.toolCalls} used, ${budget.outstanding.toolCalls} reserved, limit ${budget.authority.toolCalls ?? "unset"}. Session allocation: ${allocation?.costUsd ?? "unset"} USD, ${allocation?.toolCalls ?? "unset"} tool calls; evaluated usage: ${usd(used.cost)} USD, ${used.tools} tool calls.`
         : "";
       const cause = (allowanceError ?? sessionAsk!.title ?? "an existing allowance was reached")
-        .replace(/ Continue(?: without it)?\?$/u, "").replace(/across your sessions/u, "across the owner's sessions").replace(/[.\s]+$/u, "");
+        .replace(/ Continue\b[^.?!]*\?$/u, "").replace(/across your sessions/u, "across the owner's sessions").replace(/[.\s]+$/u, "");
       return { state: "budget_held", reason: `Automatic continuation is blocked: ${cause}.${amounts} Recovery cannot reset spend or request an override.` };
     }
     return { state: "available" };
@@ -6623,7 +6727,13 @@ export class ControlPlaneDb {
       admitDispatch: (campaignId, issue) => {
         // A row, not a SessionView: the view embeds the campaign projection, which reads the ledger.
         const row = this.stmt("SELECT orchestrator_policy FROM sessions WHERE id=?").get(campaignId) as { orchestrator_policy: string | null } | undefined;
-        return campaignDispatchScopeRefusal(orchestratorCampaignPolicyFromJson(row?.orchestrator_policy ?? null) ?? undefined, issue);
+        const outside = campaignDispatchScopeRefusal(orchestratorCampaignPolicyFromJson(row?.orchestrator_policy ?? null) ?? undefined, issue);
+        if (outside || !issue) return outside;
+        // #5162: two campaigns may both hold an issue (a person can approve that), but never both have
+        // a worker on it. Checked in the same write that opens the attempt, so two campaigns can't race.
+        // The refusal names no campaign or session: the caller may have no access to either.
+        const competing = this.campaignWorkLedger.liveIssueWorkersElsewhere(campaignId, issue.repository, issue.number).length > 0;
+        return competing ? campaignIssueWorkerElsewhereRefusal(issue.repository, issue.number) : null;
       },
       acceptFollowUp: (campaignId, workItemId, subject, content) => {
         // A follow-up admitted past the limit stays bound to the approval that admitted it: another
@@ -6808,6 +6918,7 @@ export class ControlPlaneDb {
     // known, since a Custom campaign may have none. While an excluded Location's repository is still
     // unnamed, that is every repository without an entry.
     if (root) {
+      if (resolvedCampaignLaunchRepository(root) === null) return null;
       const named = repository!.toLowerCase();
       if (campaignRefusedRepositories(root).some((item) => item.repository === named)) return null;
       if (!campaignScopeRepositories(root).some((entry) => entry.repository === named) &&
@@ -8233,6 +8344,7 @@ export class ControlPlaneDb {
       "worktree_recovery TEXT",
       // Protocol v187: a runner-reported prompt held behind a handoff barrier (#1651).
       "queue_hold TEXT",
+      "agent_control_refused INTEGER",
       "initial_prompt_state TEXT CHECK (initial_prompt_state IN ('submitted','interrupted'))",
       // Secret-free ACP MCP environment references and explicit directory selections.
       "acp_session_context TEXT",
@@ -8463,6 +8575,18 @@ export class ControlPlaneDb {
     );
     backfillLegacyProjects(db, Date.now());
     db.exec("CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_session_id, id)");
+    db.exec(
+      `CREATE INDEX IF NOT EXISTS idx_sessions_live_children
+       ON sessions(parent_session_id)
+       WHERE parent_session_id IS NOT NULL AND archived=0 AND status NOT IN ('completed','failed','stopped')`,
+    );
+    db.exec("CREATE INDEX IF NOT EXISTS idx_sessions_archived_created ON sessions(archived, created_at DESC, id)");
+    db.exec("CREATE INDEX IF NOT EXISTS idx_sessions_pending_approval ON sessions(id) WHERE pending_approval IS NOT NULL");
+    db.exec(
+      `CREATE INDEX IF NOT EXISTS idx_managed_background_jobs_blocked_result
+       ON managed_background_jobs(session_id, parent_turn_id)
+       WHERE source_present=1 AND continuation_required=1 AND terminal_observed_at IS NOT NULL AND continuation_id IS NULL`,
+    );
     db.exec("UPDATE sessions SET cost_budget_step_usd=cost_budget_usd WHERE cost_budget_step_usd IS NULL AND cost_budget_usd IS NOT NULL");
     db.exec("UPDATE sessions SET max_tool_calls_step=max_tool_calls WHERE max_tool_calls_step IS NULL AND max_tool_calls IS NOT NULL");
     // The child-charge triggers and their legacy settlement below read the tool-call counter, so
@@ -10876,7 +11000,7 @@ export class ControlPlaneDb {
         "SELECT id FROM sessions WHERE project_id=? AND archived<>? ORDER BY id",
       ).all(projectId, value) as unknown as Array<{ id: string }>).map((row) => row.id);
       if (ids.length === 0) return [];
-      this.stmt("UPDATE sessions SET archived=?, archived_at=?, updated_at=? WHERE project_id=? AND archived<>?")
+      this.stmt("UPDATE sessions SET archived=?, archived_at=?, updated_at=?, agent_control_refused=NULL WHERE project_id=? AND archived<>?")
         .run(value, archived ? now : null, now, projectId, value);
       return ids.map((id) => this.getSession(id)!);
     });
@@ -13026,6 +13150,29 @@ export class ControlPlaneDb {
       ON CONFLICT(user_id) DO UPDATE SET preference=excluded.preference`).run(userId, preference);
   }
 
+  /** A user's Agent Questions preference (#5197): Structured Questions until they choose. */
+  agentQuestionPreference(userId: string | undefined): import("@wollipog/protocol").AgentQuestionPreference {
+    if (!userId) return DEFAULT_AGENT_QUESTION_PREFERENCE;
+    const row = this.stmt("SELECT preference FROM agent_question_settings WHERE user_id=?").get(userId) as
+      { preference: string } | undefined;
+    return isAgentQuestionPreference(row?.preference) ? row.preference : DEFAULT_AGENT_QUESTION_PREFERENCE;
+  }
+
+  setAgentQuestionPreference(userId: string, preference: import("@wollipog/protocol").AgentQuestionPreference): void {
+    if (!isAgentQuestionPreference(preference)) throw new Error("invalid agent question preference");
+    this.stmt(`INSERT INTO agent_question_settings (user_id, preference) VALUES (?, ?)
+      ON CONFLICT(user_id) DO UPDATE SET preference=excluded.preference`).run(userId, preference);
+  }
+
+  /** The Agent Questions preference a session's runner receives (#5197). The user who governs a
+   * session's Artifact Uploads governs this too. Review sessions, Orchestrators and every session
+   * under one (each campaign session, its root included) keep their existing question and decision
+   * rules, so they receive `none`. An ancestry that cannot be read is treated the same way. */
+  sessionAgentQuestionPreference(sessionId: string): import("@wollipog/protocol").AgentQuestionPreference {
+    if (this.reviewSessions.isReviewSession(sessionId) || this.campaignAncestryRoot(sessionId) !== "none") return "none";
+    return this.agentQuestionPreference(this.artifactUploadPreferenceUser(sessionId));
+  }
+
   getOrchestratorDefaults(userId: string): OrchestratorDefaultsRecord | null {
     const row = this.stmt(
       `SELECT control_mode, campaign_budget, review_policy, child_harness, child_model, child_effort, maximum_concurrent_children, follow_ups, completion,
@@ -14105,36 +14252,70 @@ export class ControlPlaneDb {
   /** A fixed set of SQL reads, with audience filtering before hydration. Large provider and
    * campaign inventories, queue/command bodies and worktrees remain on getSession. */
   listSessionSummaries(principal?: AuthPrincipal, includeArchived = false): SessionView[] {
-    return [...this.sessionSummaries(principal, includeArchived)];
-  }
-
-  /** Dashboard hydration yields between bounded batches, including on an uncached connect. */
-  async listSessionSummariesAsync(principal?: AuthPrincipal): Promise<SessionView[]> {
-    const sessions: SessionView[] = [];
-    for (const session of this.sessionSummaries(principal)) {
-      sessions.push(session);
-      if (sessions.length % 128 === 0) await new Promise<void>((resolve) => setImmediate(resolve));
+    const prepared = this.prepareSessionSummaries(principal, includeArchived);
+    const sessions = new Array<SessionView>(prepared.rows.length);
+    for (let index = 0; index < prepared.rows.length; index++) {
+      sessions[index] = this.hydrateSessionSummaryRow(prepared, prepared.rows[index]!);
     }
     return sessions;
   }
 
-  private *sessionSummaries(principal?: AuthPrincipal, includeArchived = false): Generator<SessionView> {
-    const authorization = principal ? this.sessionAuthorizationSql(principal) : { sql: "1", params: [] };
+  /** Dashboard hydration yields between bounded batches, including on an uncached connect. */
+  async listSessionSummariesAsync(principal?: AuthPrincipal): Promise<SessionView[]> {
+    const prepared = this.prepareSessionSummaries(principal, false);
+    if (prepared.rows.length > 128) await new Promise<void>((resolve) => setImmediate(resolve));
+    const sessions = new Array<SessionView>(prepared.rows.length);
+    for (let index = 0; index < prepared.rows.length; index++) {
+      sessions[index] = this.hydrateSessionSummaryRow(prepared, prepared.rows[index]!);
+      if ((index + 1) % 128 === 0 && index + 1 < prepared.rows.length) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+    }
+    return sessions;
+  }
+
+  private hydrateSessionSummaryRow(
+    prepared: {
+      principal?: AuthPrincipal;
+      stopIntents: Map<string, SessionStopIntentRecord>;
+      context: SessionSummaryContext;
+      humanPermissions: Map<number, SessionView["commandPermissions"]>;
+    },
+    row: SessionSummaryRow,
+  ): SessionView {
+    let view = this.sessionSummaryView(row, prepared.stopIntents.get(row.id), prepared.context);
+    const principal = prepared.principal;
+    if (!principal) return view;
+    let descendant = false;
+    if (principal.kind === "agent" && row.parent_session_id) {
+      let parentId: string | null = row.parent_session_id;
+      const seen = new Set<string>([row.id]);
+      while (parentId && !seen.has(parentId)) {
+        if (parentId === principal.credentialSessionId) { descendant = true; break; }
+        seen.add(parentId);
+        parentId = prepared.context.rows.get(parentId)?.parent_session_id ?? null;
+      }
+    }
+    const permissions = principal.kind === "human" && prepared.humanPermissions.get(row.summary_owns) ||
+      sessionCommandPermissions(principal, view, { ownsSession: row.summary_owns === 1, isDescendant: descendant,
+        archivedWorktreeRecoveryError: principal.kind === "agent" && principal.orchestrator &&
+          row.parent_session_id === principal.credentialSessionId ? this.campaignWorktreeRecoveryError(view.id) : undefined });
+    if (principal.kind === "human") prepared.humanPermissions.set(row.summary_owns, permissions);
+    // This row has not escaped yet; avoid copying its projection just to add requester-owned
+    // verdicts. Only held rows need the advice rewrite.
+    view.commandPermissions = permissions;
+    if (view.holds?.length) view = withHoldAdviceFor(view, {
+      canStopJobs: permissions.stopBackgroundJob.allowed, canRestart: permissions.restart.allowed,
+      canManageWorktrees: permissions.manageWorktrees?.allowed === true,
+    });
+    return view;
+  }
+
+  private prepareSessionSummaries(principal?: AuthPrincipal, includeArchived = false) {
+    const authorization = principal ? this.sessionAuthorizationSql(principal, "session") : { sql: "1", params: [] };
+    const ownershipAuthorization = principal ? this.sessionAuthorizationSql(principal) : { sql: "1", params: [] };
     const userId = principal?.kind === "human" ? principal.userId : null;
-    const columns = `id runner_id workspace_id project_id project_location_id agent_id
-      provider_account_id provider_account_label provider_account_automatically_selected provider_account_selection provider_profile_id
-      provider_home_wait worktree_switch title title_source provider_updated_at background_work_state background_follow_up background_work_tracking
-      history_quarantine worktree_recovery queue_hold capacity_wait status board_column
-      use_worktree worktree_path archived preview pending_approval parent_control
-      parent_control_policy parent_control_policy_revision orchestrator_policy session_role assistant_thread_id
-      driver model resolved_model effort service_tier permission_mode input_tokens output_tokens
-      context_tokens_used context_window cost_usd live_input_tokens live_output_tokens live_cost_usd
-      adopted cost_budget_usd parent_session_id
-      max_child_sessions cost_budget_step_usd cost_checkpoints_usd cost_checkpoint_approved_usd
-      cost_unpriced_ack max_tool_calls max_tool_calls_step workspace_path message_count
-      created_at updated_at last_event_at event_epoch
-      archived_at history_pruned_at history_pruned_retention_days history_pruned_events`.split(/\s+/).filter(Boolean);
-    const rowSql = `SELECT ${columns.map((name) => `session.${name}`).join(",")},
+    const rowSql = `SELECT ${SUMMARY_SESSION_SELECT},
       COALESCE(workspace_override.display_name, workspace.name, extra.name, session.workspace_id) AS summary_workspace_name,
       COALESCE(agent.name, session.agent_id) AS summary_agent_name, project.name AS summary_project_name,
       ownership.owner_kind AS summary_audience,
@@ -14147,7 +14328,9 @@ export class ControlPlaneDb {
       ) THEN 1 ELSE 0 END AS summary_owns,
       COALESCE(children.occupied,0) AS summary_children,
       EXISTS(SELECT 1 FROM managed_background_jobs job WHERE job.session_id=session.id) AS summary_jobs,
-      COALESCE(tool.tool_calls,0)+session.history_pruned_tool_calls AS summary_tool_calls,
+      CASE WHEN session.max_tool_calls IS NOT NULL
+        THEN COALESCE((SELECT tool.tool_calls FROM session_tool_call_counts tool WHERE tool.session_id=session.id),0)+session.history_pruned_tool_calls
+        ELSE 0 END AS summary_tool_calls,
       CASE WHEN conversion.state!='applied' THEN json_object('targetRole', json_extract(conversion.command,'$.targetRole'), 'phase',conversion.state) END AS summary_conversion,
       CASE WHEN session.worktree_path IS NOT NULL THEN (SELECT json_object(
         'id',json_extract(tree.value,'$.id'),'path',json_extract(tree.value,'$.path'),
@@ -14168,7 +14351,6 @@ export class ControlPlaneDb {
       LEFT JOIN projects project ON project.id=session.project_id
       LEFT JOIN session_attention attention ON attention.session_id=session.id
       LEFT JOIN session_result_acknowledgments ack ON ack.session_id=session.id AND ack.user_id=?
-      LEFT JOIN session_tool_call_counts tool ON tool.session_id=session.id
       LEFT JOIN session_role_conversions conversion ON conversion.session_id=session.id
       LEFT JOIN (SELECT parent_session_id, COUNT(*) AS occupied FROM sessions
         WHERE parent_session_id IS NOT NULL AND archived=0
@@ -14178,40 +14360,73 @@ export class ControlPlaneDb {
         GROUP BY parent_session_id) children ON children.parent_session_id=session.id
       WHERE ${authorization.sql} ${includeArchived ? "" : "AND session.archived=0"}
       ORDER BY session.created_at DESC,session.id`;
-    const summaryFields = [...columns, ...`summary_workspace_name summary_agent_name summary_project_name
-      summary_audience summary_owns summary_children summary_jobs summary_tool_calls summary_conversion summary_worktree
-      summary_attention_revision summary_meaningful_at summary_result_revision summary_result_at
-      summary_handoff_revision summary_ack_revision summary_ack_counter`.split(/\s+/).filter(Boolean)];
-    // Transfer one JSON value per row across SQLite's native boundary, rather than dozens of
-    // separately boxed columns. The selected content and SQL authorization are unchanged.
-    const rows = (this.stmt(`SELECT json_object(${summaryFields.map((field) => `'${field}',${field}`).join(",")}) AS row_json
-      FROM (${rowSql})`).all(
-        principal?.organizationId ?? null, principal?.organizationId ?? null, userId, userId, userId,
-        ...authorization.params,
-      ) as Array<{ row_json: string }>).map((row) => JSON.parse(row.row_json) as SessionSummaryRow);
-    const ancestry = this.stmt(`SELECT id,parent_session_id,session_role,permission_mode,orchestrator_policy,parent_control,parent_control_policy,parent_control_policy_revision,driver,runner_id,workspace_id,workspace_path,worktree_path,project_id
-      FROM sessions`).all() as unknown as SessionRow[];
+    const rowParams = [
+      principal?.organizationId ?? null, principal?.organizationId ?? null, userId, userId, userId,
+      ...authorization.params,
+    ];
+    const rows: SessionSummaryRow[] = this.supportsReturnArrays()
+      ? (this.arrayStmt(rowSql).all(...rowParams) as unknown as unknown[][]).map(summaryRowFromTuple)
+      : (this.stmt(`SELECT json_array(${SUMMARY_JSON_ARRAY_SELECT}) AS row_json FROM (${rowSql})`)
+        .all(...rowParams) as Array<{ row_json: string }>).map((row) => summaryRowFromTuple(JSON.parse(row.row_json) as unknown[]));
+    let rowIdsJson: string | undefined;
+    const getRowIdsJson = () => (rowIdsJson ??= JSON.stringify(rows.map((row) => row.id)));
+    const reviewProjection = rows.length
+      ? this.reviewSessions.summaryProjectionData(getRowIdsJson)
+      : { links: new Map(), summaries: new Map() };
     const context: SessionSummaryContext = {
-      rows: new Map(ancestry.map((row) => [row.id,row])),
+      rows: new Map(rows.map((row) => [row.id, row])),
       runnerProtocols: new Map((this.stmt("SELECT runner_id,protocol_version FROM runners").all() as
         Array<{ runner_id: string; protocol_version: number | null }>).map((row) => [row.runner_id,row.protocol_version])),
-      policyRequestedAt: new Map((this.stmt(`SELECT hook.session_id,hook.request_id,hook.created_at
-        FROM policy_hook_approvals hook JOIN session_ownership ownership ON ownership.session_id=hook.session_id
-        WHERE ${authorization.sql}`).all(...authorization.params) as
-        Array<{ session_id: string; request_id: string; created_at: number }>).map((row) =>
-        [JSON.stringify([row.session_id,row.request_id]),row.created_at])),
+      policyRequestedAt: new Map(),
       costSources: new Map(),
       backgroundDeliveries: new Map(),
       childObservations: new Map(),
       heldResumes: new Map(),
       campaignRequests: new Map(),
       fullControlCampaignStatuses: new Map(),
+      reviewLinks: reviewProjection.links,
+      reviewSummaries: reviewProjection.summaries,
+      reviewPolicies: rows.length ? this.reviewSettings.sessionPoliciesFor(getRowIdsJson) : new Map(),
+      pullRequestWatches: this.pullRequestWatches.allVisible(),
     };
+    const loadMissingAncestry = (seedIds: Iterable<string>): void => {
+      const missing: string[] = [];
+      for (const id of seedIds) {
+        if (!context.rows.has(id)) missing.push(id);
+      }
+      if (!missing.length) return;
+      const ancestors = this.stmt(`WITH RECURSIVE ancestors(id) AS (
+        SELECT value FROM json_each(?)
+        UNION
+        SELECT s.parent_session_id FROM ancestors a JOIN sessions s ON s.id=a.id WHERE s.parent_session_id IS NOT NULL
+      ) SELECT s.id,s.parent_session_id,s.session_role,s.permission_mode,s.orchestrator_policy,
+        s.parent_control,s.parent_control_policy,s.parent_control_policy_revision,s.driver,
+        s.runner_id,s.workspace_id,s.workspace_path,s.worktree_path,s.project_id
+      FROM ancestors a JOIN sessions s ON s.id=a.id`).all(JSON.stringify(missing)) as unknown as SessionRow[];
+      for (const ancestor of ancestors) context.rows.set(ancestor.id, ancestor);
+    };
+    const missingParents = new Set<string>();
+    const policySessionIds: string[] = [];
+    for (const row of rows) {
+      if (row.parent_session_id && !context.rows.has(row.parent_session_id)) missingParents.add(row.parent_session_id);
+      if (row.pending_approval) {
+        const requests = pendingRequests(parseJson<PendingApproval>(row.pending_approval));
+        if (requests.some(isPolicyApproval)) policySessionIds.push(row.id);
+      }
+    }
+    loadMissingAncestry(missingParents);
+    if (policySessionIds.length) {
+      const hooks = this.stmt(`SELECT hook.session_id,hook.request_id,hook.created_at
+        FROM policy_hook_approvals hook
+        WHERE hook.session_id IN (SELECT value FROM json_each(?))`).all(JSON.stringify(policySessionIds)) as
+        Array<{ session_id: string; request_id: string; created_at: number }>;
+      for (const hook of hooks) context.policyRequestedAt.set(JSON.stringify([hook.session_id, hook.request_id]), hook.created_at);
+    }
     // Resolve the same outermost campaign boundary from the preloaded ancestry, with its existing
     // 64-row/cycle/missing-parent refusal. No per-session ancestry SQL is needed.
     const campaignRoots = new Map<string,string | null>();
     const campaignRoot = (sessionId: string): string | null => {
-      if (this.reviewSessions.isReviewSession(sessionId)) return null;
+      if (context.reviewLinks.has(sessionId)) return null;
       if (campaignRoots.has(sessionId)) return campaignRoots.get(sessionId)!;
       let current=context.rows.get(sessionId);
       let root: SessionRow | undefined;
@@ -14239,14 +14454,26 @@ export class ControlPlaneDb {
       }
     }
     if (context.campaignRequests.size) {
+      const rootIdsJson = JSON.stringify([...context.campaignRequests.keys()]);
       const requests=this.stmt(`SELECT 'generic' AS type,session.id AS session_id,session.runner_id,session.driver,session.workspace_id,
         session.pending_approval,NULL AS controlling_session_id,NULL AS authority,NULL AS occurrence_id
-        FROM sessions session JOIN session_ownership ownership ON ownership.session_id=session.id
+        FROM sessions session CROSS JOIN session_ownership ownership ON ownership.session_id=session.id
         WHERE session.pending_approval IS NOT NULL AND ${authorization.sql}
         UNION ALL SELECT 'typed',decision.session_id,NULL,NULL,NULL,NULL,decision.controlling_session_id,decision.authority,decision.occurrence_id
-        FROM workflow_decisions decision JOIN session_ownership ownership ON ownership.session_id=decision.session_id
-        WHERE decision.status='pending' AND ${authorization.sql}`)
-        .all(...authorization.params,...authorization.params) as unknown as CampaignRequestSummaryRow[];
+        FROM workflow_decisions decision CROSS JOIN session_ownership ownership ON ownership.session_id=decision.session_id
+        WHERE decision.controlling_session_id IN (SELECT value FROM json_each(?))
+          AND decision.status='pending' AND ${ownershipAuthorization.sql}`)
+        .all(...authorization.params,rootIdsJson,...ownershipAuthorization.params) as unknown as CampaignRequestSummaryRow[];
+      const missingRequestIds = new Set<string>();
+      for (const request of requests) {
+        if (request.type === "generic" && !context.rows.has(request.session_id)) missingRequestIds.add(request.session_id);
+      }
+      loadMissingAncestry(missingRequestIds);
+      if (missingRequestIds.size) {
+        for (const [id, link] of this.reviewSessions.linksFor(JSON.stringify([...missingRequestIds]))) {
+          context.reviewLinks.set(id, link);
+        }
+      }
       for (const request of requests) {
         if (request.type === "typed") {
           const counts=context.campaignRequests.get(request.controlling_session_id!);
@@ -14294,8 +14521,8 @@ export class ControlPlaneDb {
         FROM session_events event JOIN session_ownership ownership ON ownership.session_id=event.session_id
         JOIN json_each(?) request ON event.session_id=json_extract(request.value,'$.sessionId')
           AND json_extract(event.payload,'$.toolCallId')=json_extract(request.value,'$.toolCallId')
-        WHERE event.kind='tool_call' AND ${authorization.sql}
-      ) WHERE position<=${AGENT_SPAWN_OBSERVATION_CAP}`).all(JSON.stringify(ownedRequests),...authorization.params) as
+        WHERE event.kind='tool_call' AND ${ownershipAuthorization.sql}
+      ) WHERE position<=${AGENT_SPAWN_OBSERVATION_CAP}`).all(JSON.stringify(ownedRequests),...ownershipAuthorization.params) as
         Array<{ session_id: string; tool_id: string; payload: string }>;
       for (const observation of observations) {
         const key=JSON.stringify([observation.session_id,observation.tool_id]);
@@ -14323,8 +14550,8 @@ export class ControlPlaneDb {
           THEN 'dashboard_observation_pending' END AS watchdog_state,
         NULL AS blocked_result_revision,NULL AS blocked_result_acknowledged_at
       FROM managed_background_deliveries delivery
-      JOIN sessions session ON session.id=delivery.session_id
-      JOIN session_ownership ownership ON ownership.session_id=session.id
+      CROSS JOIN sessions session ON session.id=delivery.session_id
+      CROSS JOIN session_ownership ownership ON ownership.session_id=session.id
       LEFT JOIN managed_background_jobs job ON job.session_id=delivery.session_id AND job.continuation_id=delivery.continuation_id
       WHERE ${authorization.sql} AND session.status!='stopped'
       GROUP BY delivery.session_id,delivery.continuation_id HAVING watchdog_state IS NOT NULL
@@ -14336,8 +14563,9 @@ export class ControlPlaneDb {
         MIN(job.terminal_observed_at) AS held_since,NULL AS watchdog_state,
         json_group_array(json_array(job.job_id,job.registered_at) ORDER BY job.job_id) AS blocked_result_revision,
         CASE WHEN COUNT(*)=COUNT(ack.acknowledged_at) THEN MIN(ack.acknowledged_at) END AS blocked_result_acknowledged_at
-      FROM managed_background_jobs job JOIN sessions session ON session.id=job.session_id
-      JOIN session_ownership ownership ON ownership.session_id=session.id
+      FROM managed_background_jobs job
+      CROSS JOIN sessions session ON session.id=job.session_id
+      CROSS JOIN session_ownership ownership ON ownership.session_id=session.id
       LEFT JOIN managed_background_blocked_acknowledgements ack
         ON ack.session_id=job.session_id AND ack.parent_turn_id=job.parent_turn_id
           AND ack.result_identity=json_array(job.job_id,job.registered_at)
@@ -14380,10 +14608,13 @@ export class ControlPlaneDb {
     const usage = this.stmt(`SELECT usage.session_id,
       SUM(provider_reported_records) AS provider_reported_records,
       SUM(model_priced_records) AS model_priced_records, SUM(unpriced_records) AS unpriced_records,
-      SUM(CASE WHEN driver IN ('codex','codex-app-server') THEN input_tokens+cache_creation_tokens+output_tokens
-        ELSE input_tokens+cached_input_tokens+cache_creation_tokens+output_tokens END) AS processed_tokens
-      FROM usage_session_models usage JOIN session_ownership ownership ON ownership.session_id=usage.session_id
-      WHERE ${authorization.sql} GROUP BY usage.session_id`).all(...authorization.params) as
+      SUM(CASE WHEN usage.driver IN ('codex','codex-app-server') THEN usage.input_tokens+usage.cache_creation_tokens+usage.output_tokens
+        ELSE usage.input_tokens+usage.cached_input_tokens+usage.cache_creation_tokens+usage.output_tokens END) AS processed_tokens
+      FROM usage_session_models usage
+      CROSS JOIN sessions session ON session.id=usage.session_id
+      CROSS JOIN session_ownership ownership ON ownership.session_id=usage.session_id
+      WHERE ${authorization.sql} ${includeArchived ? "" : "AND session.archived=0"}
+      GROUP BY usage.session_id`).all(...authorization.params) as
       Array<{ session_id: string; provider_reported_records: number; model_priced_records: number;
         unpriced_records: number; processed_tokens: number }>;
     const usageBySession = new Map(usage.map((entry) => [entry.session_id,entry]));
@@ -14399,39 +14630,26 @@ export class ControlPlaneDb {
     // Human verdicts depend only on this principal's role and exact ownership. Share the two
     // possible immutable verdict objects rather than repeating every route gate for every row.
     const humanPermissions = new Map<number,SessionView["commandPermissions"]>();
-    for (const row of rows) {
-      let view = this.sessionSummaryView(row, stopIntents.get(row.id), context);
-      if (!principal) { yield view; continue; }
-      let descendant = false;
-      if (principal.kind === "agent" && row.parent_session_id) {
-        let parentId: string | null = row.parent_session_id;
-        const seen = new Set<string>([row.id]);
-        while (parentId && !seen.has(parentId)) {
-          if (parentId === principal.credentialSessionId) { descendant = true; break; }
-          seen.add(parentId);
-          parentId = context.rows.get(parentId)?.parent_session_id ?? null;
-        }
-      }
-      const permissions = principal.kind === "human" && humanPermissions.get(row.summary_owns) ||
-        sessionCommandPermissions(principal, view, { ownsSession: row.summary_owns === 1, isDescendant: descendant,
-          archivedWorktreeRecoveryError: principal.kind === "agent" && principal.orchestrator &&
-            row.parent_session_id === principal.credentialSessionId ? this.campaignWorktreeRecoveryError(view.id) : undefined });
-      if (principal.kind === "human") humanPermissions.set(row.summary_owns, permissions);
-      // This row has not escaped the generator yet; avoid copying its projection just to add
-      // requester-owned verdicts. Only held rows need the advice rewrite.
-      view.commandPermissions = permissions;
-      if (view.holds?.length) view = withHoldAdviceFor(view, {
-        canStopJobs: permissions.stopBackgroundJob.allowed, canRestart: permissions.restart.allowed,
-        canManageWorktrees: permissions.manageWorktrees?.allowed === true,
-      });
-      yield view;
-    }
+    return { principal, rows, stopIntents, context, humanPermissions };
   }
 
-  private sessionAuthorizationSql(principal: AuthPrincipal): { sql: string; params: string[] } {
+  private sessionAuthorizationSql(principal: AuthPrincipal, sessionAlias?: string): { sql: string; params: string[] } {
     const scope = this.sessionScopeAuthorizationSql(principal);
     // An Assistant thread's session acts with its owner's Assistant authority, so only that owner
     // reaches it: never an organization owner or admin, a team member or an agent (#4663).
+    if (sessionAlias) {
+      if (principal.kind === "human") {
+        return {
+          sql: `(${scope.sql}) AND (${sessionAlias}.assistant_thread_id IS NULL OR EXISTS (SELECT 1 FROM assistant_threads thread
+            WHERE thread.id=${sessionAlias}.assistant_thread_id AND thread.owner_user_id=? AND thread.organization_id=?))`,
+          params: [...scope.params, principal.userId, principal.organizationId],
+        };
+      }
+      return {
+        sql: `(${scope.sql}) AND (${sessionAlias}.assistant_thread_id IS NULL)`,
+        params: scope.params,
+      };
+    }
     const assistant = principal.kind === "human"
       ? { sql: `EXISTS (SELECT 1 FROM sessions owned_session JOIN assistant_threads thread ON thread.id=owned_session.assistant_thread_id
           WHERE owned_session.id=ownership.session_id AND thread.owner_user_id=? AND thread.organization_id=?)`,
@@ -15245,6 +15463,13 @@ export class ControlPlaneDb {
 
   claimDueBackgroundPushDeliveries(now: number, limit = 16): DurableBackgroundPushDelivery[] {
     if (!Number.isSafeInteger(now) || now < 0 || !Number.isInteger(limit) || limit < 1 || limit > 64) return [];
+    const due = this.stmt(
+      `SELECT 1 AS found FROM background_push_deliveries
+        WHERE state IN ('pending','retry')
+          AND (expires_at<=? OR (endpoint IS NOT NULL AND next_attempt_at<=? AND (lease_expires_at IS NULL OR lease_expires_at<=?)))
+        LIMIT 1`,
+    ).get(now, now, now) as { found: number } | undefined;
+    if (!due) return [];
     return this.atomic(() => {
       this.stmt(
         `UPDATE background_push_deliveries
@@ -18516,20 +18741,25 @@ export class ControlPlaneDb {
    * a recorded transcript message is never marked. */
   settleCampaignIssueScopeSeed(id: string, messageDigest: string,
     next: { state: "seeded"; epic: number; occurrenceId?: string }
-      | { state: "none"; occurrenceId?: string; grant?: { issueNumbers: readonly number[]; launchRequest: boolean } }
+      | { state: "none"; occurrenceId?: string; grant?: { issueNumbers: readonly number[]; launchRequest: boolean; repository?: string } }
       | { state: "owner"; occurrenceId?: string }, now: number,
     from: "pending" | "owner" = "pending"): boolean {
     const policy = this.sessionOrchestratorPolicy(id);
     if (!policy || policy.issueScope || policy.issueScopeSeed?.state !== from || policy.issueScopeSeed.messageDigest !== messageDigest) return false;
     const grant = next.state === "none" ? next.grant : undefined;
+    const recordedLaunch = policy.repositories?.[0]?.repository.toLowerCase();
     if (grant && (from !== "pending" || policy.control?.mode === "full_control" || policy.issueNumbers?.length ||
         grant.issueNumbers.length < 1 || grant.issueNumbers.length > 100 || new Set(grant.issueNumbers).size !== grant.issueNumbers.length ||
-        grant.issueNumbers.some((n) => !Number.isSafeInteger(n) || n < 1))) return false;
+        grant.issueNumbers.some((n) => !Number.isSafeInteger(n) || n < 1) ||
+        (grant.repository !== undefined && (!campaignRepositoryLocation(grant.repository) ||
+          (recordedLaunch !== undefined && grant.repository.toLowerCase() !== recordedLaunch))))) return false;
     const previous = JSON.stringify(policy);
     policy.issueScopeSeed = { state: next.state, messageDigest, ...(next.occurrenceId ? { occurrenceId: next.occurrenceId } : {}) };
     if (next.state === "seeded") policy.issueScopeProposalEpic = next.epic;
     if (grant) {
       policy.issueNumbers = [...grant.issueNumbers];
+      if (grant.repository !== undefined) policy.issueNumbersRepository = grant.repository.toLowerCase();
+      else delete policy.issueNumbersRepository;
       if (grant.launchRequest) policy.issueNumbersSource = "human_launch_request";
       else delete policy.issueNumbersSource;
     }
@@ -18573,15 +18803,93 @@ export class ControlPlaneDb {
   }
 
   /** Whether another active campaign holds `issue` (#4103): an active root campaign other than
-   * `rootId` whose scope names it, or whose work ledger has a committed work item for it. */
-  issueHeldByOtherCampaign(rootId: string, repository: string, issue: number): boolean {
+   * `rootId` whose scope names it, or whose work ledger has a committed work item for it. `except`
+   * leaves out the one campaign a carry-over takes the issue from (#5162). */
+  issueHeldByOtherCampaign(rootId: string, repository: string, issue: number, except?: string): boolean {
     const wanted = repository.toLowerCase();
-    const active = new Set(this.listOrchestratorCampaignSessionIds().filter((id) => id !== rootId));
+    const active = new Set(this.listOrchestratorCampaignSessionIds().filter((id) => id !== rootId && id !== except));
     for (const id of active) {
       const scope = this.getSession(id)?.orchestratorPolicy?.issueScope;
       if (scope && campaignScopeHolds(scope, { repository: wanted, number: issue })) return true;
     }
-    return this.campaignWorkLedger.campaignsWithCommittedIssue(wanted, issue).some((id) => active.has(id));
+    // An item a campaign records after carrying the issue over claims nothing while that campaign
+    // can't dispatch it (#5162): its Full Control scope check refuses the issue. A campaign switched to
+    // Custom, or given the issue back, can dispatch it again, so its item counts again.
+    return this.campaignWorkLedger.campaignsWithCommittedIssue(wanted, issue).some((id) => active.has(id) &&
+      !(this.campaignIssueTransferredOut(id, wanted, issue) && this.campaignDispatchRefusesIssue(id, { repository: wanted, number: issue })));
+  }
+
+  /** Whether this campaign's dispatch scope check refuses work on `issue` (#4062), read from the row. */
+  private campaignDispatchRefusesIssue(campaignId: string, issue: CampaignIssueRef): boolean {
+    const row = this.stmt("SELECT orchestrator_policy FROM sessions WHERE id=?").get(campaignId) as { orchestrator_policy: string | null } | undefined;
+    return campaignDispatchScopeRefusal(orchestratorCampaignPolicyFromJson(row?.orchestrator_policy ?? null) ?? undefined, issue) !== null;
+  }
+
+  /** The later occurrence this campaign carried `issue` over to (#5162), or null. */
+  campaignIssueTransferredOut(rootId: string, repository: string, issue: number): { toCampaignSessionId: string; occurrenceId: string } | null {
+    const row = this.stmt(`SELECT to_campaign_session_id, occurrence_id FROM campaign_issue_transfers
+      WHERE from_campaign_session_id=? AND repository=? AND issue_number=? ORDER BY transferred_at DESC, occurrence_id LIMIT 1`)
+      .get(rootId, repository.toLowerCase(), issue) as { to_campaign_session_id: string; occurrence_id: string } | undefined;
+    return row ? { toCampaignSessionId: row.to_campaign_session_id, occurrenceId: row.occurrence_id } : null;
+  }
+
+  /** The audit of every carry-over into or out of this campaign (#5162), oldest first. */
+  campaignIssueTransfers(rootId: string): Array<{ occurrenceId: string; automationId: string; issue: { repository: string; number: number };
+    fromCampaignSessionId: string; toCampaignSessionId: string; sourceScopeRevision: number; workItemIds: string[]; transferredAt: number }> {
+    return (this.stmt(`SELECT * FROM campaign_issue_transfers WHERE from_campaign_session_id=? OR to_campaign_session_id=?
+      ORDER BY transferred_at, occurrence_id`).all(rootId, rootId) as Array<{ occurrence_id: string; automation_id: string; repository: string;
+        issue_number: number; from_campaign_session_id: string; to_campaign_session_id: string; source_scope_revision: number;
+        work_item_ids_json: string; transferred_at: number }>)
+      .map((row) => ({ occurrenceId: row.occurrence_id, automationId: row.automation_id, issue: { repository: row.repository, number: row.issue_number },
+        fromCampaignSessionId: row.from_campaign_session_id, toCampaignSessionId: row.to_campaign_session_id, sourceScopeRevision: row.source_scope_revision,
+        workItemIds: JSON.parse(row.work_item_ids_json) as string[], transferredAt: row.transferred_at }));
+  }
+
+  /** Take `issue` out of the earlier occurrence's scope and work (#5162), inside the transaction that
+   * applies the later occurrence's scope change `occurrenceId`. The source keeps its human provenance;
+   * the disposition names the destination root and occurrence, as an Orchestrator's own scope change
+   * names its own, and its boundary moves to the new scope revision so its standing authority over
+   * its other work stays current. Its committed items tracking the issue become `scope_removed`,
+   * which also closes any open attempt as abandoned; the eligibility check has already refused any
+   * whose session could resume. Throws, rolling everything back, when any part can't be written. */
+  private transferCampaignIssueOut(transfer: PriorOccurrenceTransfer, toRootId: string, occurrenceId: string, now: number): void {
+    const source = this.getSession(transfer.fromCampaignSessionId);
+    const policy = source?.orchestratorPolicy;
+    const held = policy?.issueScope;
+    const control = policy?.control;
+    if (!source || !held || control?.mode !== "full_control" || held.revision !== transfer.fromScopeRevision) {
+      throw new Error("The earlier occurrence's scope changed during the carry-over");
+    }
+    const kept = campaignScopeIssues(held).filter((ref) => !(ref.repository === transfer.issue.repository && ref.number === transfer.issue.number));
+    const scope: import("@wollipog/protocol").CampaignIssueScope = campaignScopeWithIssues({ repository: held.repository, issueNumbers: [],
+      revision: held.revision + 1, authorizedByUserId: held.authorizedByUserId, authorizedAt: held.authorizedAt,
+      disposition: { bySessionId: toRootId, at: now, occurrenceId, boundaryRevision: control.boundary.revision } }, kept);
+    for (const id of [source.id, ...this.campaignDescendantIds(source.id)]) {
+      const memberPolicy = this.sessionOrchestratorPolicy(id);
+      if (!memberPolicy) continue;
+      const member = this.getSession(id)!;
+      // Each participant holds its own Location repository's part, as approveCampaignIssueScope writes it.
+      const memberRepository = id === source.id ? null : this.campaignParticipantRepository(source, member);
+      const memberScope = id === source.id ? scope : memberRepository ? campaignScopeForRepository(scope, memberRepository)
+        : { ...campaignScopeForRepository(scope, scope.repository), issueNumbers: [] };
+      memberPolicy.issueNumbers = [...memberScope.issueNumbers];
+      memberPolicy.issueScope = memberScope;
+      if (memberPolicy.control?.mode === "full_control") {
+        memberPolicy.control = { ...memberPolicy.control, boundary: boundaryWithScopedEpics(memberPolicy.control.boundary, scope) };
+        memberPolicy.control.boundary.issueScopeRevision = scope.revision;
+        if (memberPolicy.control.boundary.evidenceAuthority) memberPolicy.control.boundary.evidenceAuthority.issueScopeRevision = scope.revision;
+      }
+      this.stmt("UPDATE sessions SET orchestrator_policy=?, updated_at=? WHERE id=?").run(JSON.stringify(memberPolicy), now, id);
+    }
+    const reason = `Carried over to ${toRootId}, a later occurrence of the same automation, by scope change ${occurrenceId}.`;
+    for (const workItemId of transfer.workItemIds) {
+      const removed = this.campaignWorkLedger.updateItem(source.id, toRootId, { workItemId, commitment: { state: "scope_removed", reason } }, now);
+      if (!removed.ok) throw new Error(`The earlier occurrence's work item could not be released: ${removed.error}`);
+    }
+    this.stmt(`INSERT INTO campaign_issue_transfers (occurrence_id, automation_id, repository, issue_number, from_campaign_session_id,
+        to_campaign_session_id, source_scope_revision, work_item_ids_json, transferred_at) VALUES (?,?,?,?,?,?,?,?,?)`)
+      .run(occurrenceId, transfer.automationId, transfer.issue.repository, transfer.issue.number, source.id, toRootId, scope.revision,
+        JSON.stringify(transfer.workItemIds), now);
   }
 
   /** Campaign Status's repository boundary (#4117): each entry's Locations with their current
@@ -19112,9 +19420,11 @@ export class ControlPlaneDb {
     try {
       const session = this.getSession(rootId);
       const policy = this.sessionOrchestratorPolicy(rootId);
+      const boundLaunch = policy?.issueScope?.repository.toLowerCase() ?? policy?.issueNumbersRepository?.toLowerCase();
       if (!session || !policy || (session.archived && !this.campaignRootBindsRunningMembers(rootId)) || session.parentSessionId || policy.control?.mode === "full_control" || policy.repositories ||
           session.projectId !== inspected.projectId || session.projectLocationId !== inspected.projectLocationId ||
-          !validCampaignRepositoryList(repositories)) {
+          !validCampaignRepositoryList(repositories) ||
+          (boundLaunch !== undefined && repositories[0]!.repository.toLowerCase() !== boundLaunch)) {
         this.db.exec("ROLLBACK");
         return false;
       }
@@ -19219,6 +19529,10 @@ export class ControlPlaneDb {
           else repositories.push({ repository: join.repository.toLowerCase(), locationIds: [join.locationId] });
         }
         if (!validCampaignRepositoryList(repositories)) return refuse(409, "The campaign cannot hold more repositories or Locations.");
+        const boundLaunch = policy.issueScope?.repository.toLowerCase() ?? policy.issueNumbersRepository?.toLowerCase();
+        if (boundLaunch !== undefined && repositories[0]?.repository.toLowerCase() !== boundLaunch) {
+          return refuse(409, "This campaign's own Location no longer verifies as its recorded launch repository; restore it and retry.");
+        }
         // With no list, the own Location's base is recorded only when another Location joins it.
         if (!listed || policy.repositories) policy.repositories = repositories;
         if (!listed) {
@@ -19260,6 +19574,10 @@ export class ControlPlaneDb {
           else repositories.push({ repository: name, locationIds: [join.locationId] });
         }
         if (!validCampaignRepositoryList(repositories)) return refuse(409, "The campaign cannot hold more repositories or Locations.");
+        const boundLaunch = policy.issueScope?.repository.toLowerCase() ?? policy.issueNumbersRepository?.toLowerCase();
+        if (boundLaunch !== undefined && repositories[0]?.repository.toLowerCase() !== boundLaunch) {
+          return refuse(409, "This campaign's own Location no longer verifies as its recorded launch repository; restore it and retry.");
+        }
         policy.repositories = repositories;
         if (joins.length) {
           policy.locationJoins = [...(policy.locationJoins ?? []), ...joins.map((join) => ({ locationId: join.locationId, name: join.name,
@@ -19452,8 +19770,12 @@ export class ControlPlaneDb {
    * It revokes the outstanding decisions the exact approved snapshot names as affected (#3915). A
    * Human's approval under Full Control re-authorizes the boundary. Only existing independent
    * human approvals survive that revision; pending and delegated decisions are revoked. */
-  approveCampaignIssueScope(occurrenceId: string, userId: string, now: number, agentSessionId?: string):
-    { decision: WorkflowDecisionView; revoked: WorkflowDecisionView[] } | { refusal: string } {
+  approveCampaignIssueScope(occurrenceId: string, userId: string, now: number, agentSessionId?: string,
+    priorOccurrence?: () => { transfer: PriorOccurrenceTransfer } | { refusal: string },
+    /** #5162: asked last, just before COMMIT; a sentence rolls everything back as a retryable refusal
+     * that leaves the decision pending (a caller's deadline that passed while this ran). */
+    commitGuard?: () => string | null):
+    { decision: WorkflowDecisionView; revoked: WorkflowDecisionView[] } | { refusal: string; retryable?: true } {
     this.db.exec("BEGIN IMMEDIATE");
     const refuse = (refusal: string) => { this.db.exec("ROLLBACK"); return { refusal }; };
     try {
@@ -19464,10 +19786,11 @@ export class ControlPlaneDb {
       // The change starts from exactly the scope the campaign holds, in every repository (#4118).
       const held = policy?.issueScope ? campaignScopeIssues(policy.issueScope)
         : (policy?.issueNumbers ?? []).map((number) => ({ repository: snapshot?.category === "campaign_issue_scope" ? snapshot.repository : "", number }));
+      const boundRepository = root ? resolvedCampaignLaunchRepository(root) : "";
       if (!decision || decision.status !== "pending" || decision.authority !== (agentSessionId ? "orchestrator" : "human") || snapshot?.category !== "campaign_issue_scope" ||
           !root || !policy || (policy.issueScope?.revision ?? 0) !== snapshot.expectedRevision ||
           JSON.stringify([...(policy.issueNumbers ?? [])].sort((a,b) => a-b)) !== JSON.stringify(snapshot.before) ||
-          (policy.issueScope && policy.issueScope.repository.toLowerCase() !== snapshot.repository) ||
+          boundRepository === null || (boundRepository !== "" && boundRepository !== snapshot.repository) ||
           JSON.stringify(canonicalCampaignIssues(held)) !== JSON.stringify(campaignScopeChangeBefore(snapshot))) {
         return refuse("Scope revision, repository, held issues or pending decision authority changed");
       }
@@ -19493,6 +19816,15 @@ export class ControlPlaneDb {
       // Every repository the change names must still be one of the campaign's (#4118).
       const repositories = new Set([snapshot.repository, ...campaignScopeRepositories(root).map((entry) => entry.repository)]);
       if (after.some((issue) => !repositories.has(issue.repository))) return refuse("A proposed issue's repository left the campaign boundary");
+      // A carry-over from an earlier occurrence (#5162) applies only when the caller re-derives, inside
+      // this transaction, exactly the transfer its admission bound. The source loses the issue below,
+      // in the same write, so no other campaign or the source itself can act on it in between.
+      let transfer: PriorOccurrenceTransfer | undefined;
+      if (snapshot.lineage?.kind === "prior_occurrence") {
+        const checked = priorOccurrence?.();
+        if (!checked || "refusal" in checked) return refuse(checked?.refusal ?? "The carry-over from the earlier occurrence can't be verified");
+        transfer = checked.transfer;
+      }
       const scope: import("@wollipog/protocol").CampaignIssueScope = campaignScopeWithIssues({ repository: snapshot.repository,
         issueNumbers: [], revision: snapshot.expectedRevision + 1, authorizedByUserId: userId,
         authorizedAt: agentSessionId ? policy.issueScope!.authorizedAt : now,
@@ -19586,6 +19918,7 @@ export class ControlPlaneDb {
         this.stmt("UPDATE sessions SET orchestrator_policy=?, updated_at=? WHERE id=?").run(JSON.stringify(memberPolicy), now, id);
       }
       if (derivedFollowUps !== undefined && this.campaignBudgets.view(root.id)) this.campaignBudgets.setFollowUpLimit(root.id, derivedFollowUps);
+      if (transfer) this.transferCampaignIssueOut(transfer, root.id, occurrenceId, now);
       if (reminted?.mode === "full_control" && Number(this.stmt(`UPDATE sessions SET parent_control_policy_revision=parent_control_policy_revision+1
           WHERE id=? AND parent_control_policy_revision=?`).run(root.id, boundary!.revision).changes) !== 1) {
         throw new Error("Campaign authority changed concurrently");
@@ -19616,6 +19949,8 @@ export class ControlPlaneDb {
       // listed: a person's Full Control approval revokes whatever is outstanding now.
       this.stmt("UPDATE workflow_decisions SET scope_revoked_decisions=? WHERE occurrence_id=?")
         .run(JSON.stringify(revoked.map((stale) => stale.occurrenceId).sort()), occurrenceId);
+      const late = commitGuard?.();
+      if (late) return { ...refuse(late), retryable: true as const };
       this.db.exec("COMMIT");
       return { decision: this.workflowDecisionByOccurrence(occurrenceId)!, revoked };
     } catch (error) { this.db.exec("ROLLBACK"); throw error; }
@@ -19625,10 +19960,20 @@ export class ControlPlaneDb {
    * by exactly one consumed scope decision of this campaign, in this repository, that neither added
    * nor removed `issue` (#3915). An approved issue closure bound to `fromRevision` then still names
    * the same authority over its issue. A revision written any other way (a launch, a first message,
-   * a Full Control authorization) has no such record, and the answer is no. */
+   * a Full Control authorization) has no such record, and the answer is no. A carry-over to a later
+   * occurrence (#5162) writes its revision with a transfer record instead, which removes only the one
+   * launch-repository issue it names. */
   issueScopeUnchangedFor(rootId: string, repository: string, issue: number, fromRevision: number, toRevision: number): boolean {
     if (!Number.isSafeInteger(fromRevision) || !Number.isSafeInteger(toRevision) || fromRevision < 1 || toRevision < fromRevision) return false;
     for (let revision = fromRevision; revision < toRevision; revision++) {
+      const carried = this.stmt(`SELECT repository, issue_number FROM campaign_issue_transfers
+          WHERE from_campaign_session_id=? AND source_scope_revision=?`).all(rootId, revision + 1) as Array<{ repository: string; issue_number: number }>;
+      if (carried.length > 1) return false;
+      if (carried.length === 1) {
+        // As for a scope decision, a change with no part for the repository has separate authority (#4119).
+        if (carried[0]!.repository.toLowerCase() !== repository.toLowerCase() || carried[0]!.issue_number === issue) return false;
+        continue;
+      }
       const rows = (this.stmt(`SELECT * FROM workflow_decisions WHERE controlling_session_id=? AND session_id=?
           AND category='campaign_issue_scope' AND status='consumed' AND json_extract(resource_snapshot, '$.expectedRevision')=?`)
         .all(rootId, rootId, revision) as unknown[]).map(workflowDecisionFromRow);
@@ -22128,6 +22473,11 @@ export class ControlPlaneDb {
     stop: SessionStopWrite,
     now: number,
   ): void {
+    // A disconnect can be provisional. Only a final stop ends this access incident.
+    if (isTerminal(status) && (status !== "stopped" ||
+        !sessionStopRestorable({ cause: stop.cause, confirmation: stop.confirmation ?? null, confirmedAt: null }))) {
+      this.stmt("UPDATE sessions SET agent_control_refused=NULL WHERE id=? AND agent_control_refused IS NOT NULL").run(id);
+    }
     if (status !== "stopped") {
       this.stmt(
         `UPDATE sessions SET stop_cause=NULL, stop_confirmation=NULL, stop_confirmed_at=NULL
@@ -22148,7 +22498,7 @@ export class ControlPlaneDb {
 
   private confirmSessionStopInTransaction(id: string, confirmation: SessionStopConfirmation, now: number): boolean {
     const result = this.stmt(
-      `UPDATE sessions SET stop_cause=COALESCE(stop_cause, 'unrecorded'), stop_confirmation=?, stop_confirmed_at=?
+      `UPDATE sessions SET agent_control_refused=NULL, stop_cause=COALESCE(stop_cause, 'unrecorded'), stop_confirmation=?, stop_confirmed_at=?
         WHERE id=? AND status='stopped' AND stop_confirmation IS NULL`,
     ).run(confirmation, now, id);
     if (Number(result.changes) === 0) return false;
@@ -22425,6 +22775,13 @@ export class ControlPlaneDb {
   }
 
   fireDueSessionReminders(now: number): Array<{ userId: string; reminder: SessionReminderView }> {
+    // Avoid a write transaction on the 1-second idle timer when no timed reminder is due.
+    const due = this.stmt(
+      `SELECT 1 AS found FROM session_reminders r JOIN sessions s ON s.id=r.session_id
+       WHERE r.state='pending' AND r.scheduled_for<=? AND s.archived=0
+         AND r.schedule_kind='timed' LIMIT 1`,
+    ).get(now) as { found: number } | undefined;
+    if (!due) return [];
     return this.atomic(() => {
       const rows = this.stmt(
         `SELECT r.* FROM session_reminders r JOIN sessions s ON s.id=r.session_id
@@ -22461,9 +22818,10 @@ export class ControlPlaneDb {
   setSessionArchived(id: string, archived: boolean, now: number): void {
     // Re-archiving an archived session keeps its archive time, so retention's clock never restarts.
     this.stmt(`UPDATE sessions SET archived=?, updated_at=?,
+        agent_control_refused=CASE WHEN ?=1 THEN NULL ELSE agent_control_refused END,
         archived_at=CASE WHEN ?=0 THEN NULL WHEN archived=1 THEN COALESCE(archived_at, ?) ELSE ? END
       WHERE id=?`)
-      .run(archived ? 1 : 0, now, archived ? 1 : 0, now, now, id);
+      .run(archived ? 1 : 0, now, archived ? 1 : 0, archived ? 1 : 0, now, now, id);
     if (!archived) this.stmt("DELETE FROM orchestrator_campaign_worktree_cleanup WHERE child_session_id=?").run(id);
   }
 
@@ -22550,10 +22908,11 @@ export class ControlPlaneDb {
 
   /** Live owned sessions eligible for an owner-budget card. Filter blocking requests before the
    * 200-result limit, or newer parked sessions can hide an older sibling with an async question. */
-  listOpenSessionIdsForOwner(organizationId: string, userId: string): string[] {
+  listOpenSessionIdsForOwner(organizationId: string, userId: string, unpricedOnly = false): string[] {
     const rows = this.stmt(
       `SELECT s.id FROM sessions s
-        WHERE s.id IN (${DAILY_BUDGET_SESSION_IDS_SQL})
+        WHERE s.id IN (${unpricedOnly ? USER_OWNED_SESSION_IDS_SQL : DAILY_BUDGET_SESSION_IDS_SQL})
+          ${unpricedOnly ? "AND s.cost_unpriced_ack=0" : ""}
           AND s.status NOT IN ('completed','failed','stopped')
           AND CASE
             WHEN s.pending_approval IS NULL THEN 1
@@ -22568,7 +22927,7 @@ export class ControlPlaneDb {
             ELSE 0
           END
         ORDER BY s.updated_at DESC LIMIT 200`,
-    ).all(...dailyBudgetSessionIdParams(organizationId, userId)) as unknown as Array<{ id: string }>;
+    ).all(...(unpricedOnly ? [organizationId, userId] : dailyBudgetSessionIdParams(organizationId, userId))) as unknown as Array<{ id: string }>;
     return rows.map((row) => row.id);
   }
 
@@ -22585,7 +22944,7 @@ export class ControlPlaneDb {
    * user who launched an organization- or team-owned session, while they remain a member of its
    * organization (#3840, #3898, #3899). A departed launcher's rules never act on the organization's
    * sessions. A session with neither has no daily allowance and no policy answers. */
-  sessionPersonalUser(sessionId: string): { organizationId: string; userId: string } | null {
+  sessionPersonalUser(sessionId: string): { organizationId: string; userId: string; isOwner: boolean } | null {
     const row = this.stmt(
       `SELECT ownership.organization_id, ownership.owner_kind, ownership.owner_id, membership.user_id AS launcher_id
          FROM session_ownership ownership LEFT JOIN session_launchers launcher ON launcher.session_id=ownership.session_id
@@ -22595,7 +22954,7 @@ export class ControlPlaneDb {
     ).get(sessionId) as { organization_id: string; owner_kind: string; owner_id: string; launcher_id: string | null } | undefined;
     if (!row) return null;
     const userId = row.owner_kind === "user" ? row.owner_id : row.launcher_id;
-    return userId ? { organizationId: row.organization_id, userId } : null;
+    return userId ? { organizationId: row.organization_id, userId, isOwner: row.owner_kind === "user" } : null;
   }
 
   /** A user's cost since a UTC instant, summed from the owner-scoped buckets (hourly rows plus any
@@ -22616,8 +22975,21 @@ export class ControlPlaneDb {
     return Number(row.microusd ?? 0);
   }
 
-  /** One user's cost since the start of the current UTC day: the single figure the daily-budget
-   * gate needs on the ingestion path. */
+  /** Only a user's own buckets trigger the unpriced hold (#3235). Shared sessions still
+   * contribute priced spend through their launcher, but cannot disclose or inherit this hold. */
+  userUsageUnpricedToday(organizationId: string, userId: string, now = Date.now()): boolean {
+    const start = Math.floor(now / 86_400_000) * 86_400_000;
+    const args = [organizationId, userId, start, start + 86_400_000];
+    return Boolean(this.stmt(
+      `SELECT 1 FROM usage_hourly WHERE organization_id=? AND owner_kind='user' AND owner_id=?
+          AND bucket_ts>=? AND bucket_ts<? AND unpriced_records>0
+       UNION ALL
+       SELECT 1 FROM usage_daily WHERE organization_id=? AND owner_kind='user' AND owner_id=?
+          AND bucket_ts>=? AND bucket_ts<? AND unpriced_records>0 LIMIT 1`,
+    ).get(...args, ...args));
+  }
+
+  /** Settled priced cost since the start of the current UTC day. */
   userCostTodayUsd(organizationId: string, userId: string, now = Date.now()): number {
     return this.userCostSinceMicrousd(organizationId, userId, Math.floor(now / 86_400_000) * 86_400_000) / 1_000_000;
   }
@@ -26682,9 +27054,14 @@ export class ControlPlaneDb {
 
   /** `oweRestartNotice` records, in the revocation's own transaction, the notice a restart owes
    * the child for this occurrence (#1861): no crash can leave the revocation without it, and it
-   * stays owed whatever the decision's status becomes later (a forge-settled merge, say). */
+   * stays owed whatever the decision's status becomes later (a forge-settled merge, say).
+   *
+   * `commitGuard`, asked just before COMMIT, rolls the whole revocation back when it returns a refusal
+   * and throws it as a {@link WorkflowDecisionRevocationRolledBack}: a caller past its deadline (#5162)
+   * leaves the decision as it found it, however long the write lock took. */
   markWorkflowDecisionRevoked(occurrenceId: string, now: number, oweRestartNotice = false, stopResumeDelivery = false,
-    mergeCheck?: { nextAt: number; expiresAt: number; audit: () => void }): WorkflowDecisionView | null {
+    mergeCheck?: { nextAt: number; expiresAt: number; audit: () => void },
+    commitGuard?: () => string | null): WorkflowDecisionView | null {
     // One transaction, so a restart can never leave a revoked decision with its resume still
     // waiting to be sent.
     return this.atomic(() => {
@@ -26710,7 +27087,11 @@ export class ControlPlaneDb {
         mergeCheck.audit();
       }
       this.revokeUiEvidenceReviewReceipts(occurrenceId, now);
-      return this.workflowDecisionByOccurrence(occurrenceId);
+      const result = this.workflowDecisionByOccurrence(occurrenceId);
+      // Last, so nothing but COMMIT runs after it.
+      const late = commitGuard?.();
+      if (late) throw new WorkflowDecisionRevocationRolledBack(late);
+      return result;
     });
   }
 
@@ -28924,13 +29305,35 @@ export class ControlPlaneDb {
     ).get(sessionId, runnerId, tokenHash));
   }
 
+  /** Only the owning runner or an already verified claim can change this diagnostic. */
+  setAgentControlRefused(sessionId: string, runnerId: string, refused: boolean): boolean {
+    const value = refused ? 1 : null;
+    return this.stmt(`UPDATE sessions SET agent_control_refused=?
+      WHERE id=? AND runner_id=? AND agent_control_refused IS NOT ?
+        AND archived=0 AND status NOT IN ('completed','failed')
+        AND (status<>'stopped' OR (stop_confirmation IS NULL AND stop_cause IN ('runner_disconnect','startup_settlement')))`)
+      .run(value, sessionId, runnerId, value).changes > 0;
+  }
+
+  /** Preparation suspends access without retiring the current binding. Abandoning the
+   * conversion restores it, while commit revokes it before changing the role. */
+  agentControlRecoverySuspended(sessionId: string, runnerId: string, tokenHash: string): boolean {
+    return Boolean(this.stmt(`SELECT 1 FROM agent_control_credentials c
+      JOIN session_role_conversions r ON r.session_id=c.session_id
+      WHERE c.session_id=? AND c.runner_id=? AND c.token_hash=? AND r.state='preparing'`)
+      .get(sessionId, runnerId, tokenHash));
+  }
+
   /** Replace the hash-only credential accepted for one exact session's CLI/MCP surface. */
-  setAgentControlCredential(sessionId: string, runnerId: string, tokenHash: string, now: number): boolean {
+  setAgentControlCredential(sessionId: string, runnerId: string, tokenHash: string, now: number, recovery = false): boolean {
     if (!/^[0-9a-f]{64}$/u.test(tokenHash)) return false;
     if (this.sessionRoleConversionPending(sessionId) ||
         this.stmt("SELECT 1 FROM role_revoked_credentials WHERE session_id=? AND token_hash=?").get(sessionId, tokenHash)) return false;
     const owned = this.stmt("SELECT 1 FROM sessions WHERE id=? AND runner_id=?").get(sessionId, runnerId);
     if (!owned) return false;
+    // A later launch or role change wins over delayed recovery from the previous one.
+    if (recovery && this.stmt("SELECT 1 FROM agent_control_credentials WHERE session_id=? AND token_hash<>?")
+      .get(sessionId, tokenHash)) return false;
     this.stmt(
       `INSERT INTO agent_control_credentials (session_id, runner_id, token_hash, updated_at)
        VALUES (?, ?, ?, ?)
@@ -29327,7 +29730,7 @@ export class ControlPlaneDb {
       this.stmt("DELETE FROM session_stop_intents WHERE session_id=?").run(sessionId);
       this.confirmSessionStopInTransaction(sessionId, confirmation, now);
       if (row.archive_after_stop === 1) {
-        this.stmt(`UPDATE sessions SET archived=1, updated_at=?,
+        this.stmt(`UPDATE sessions SET archived=1, updated_at=?, agent_control_refused=NULL,
             archived_at=CASE WHEN archived=1 THEN COALESCE(archived_at, ?) ELSE ? END WHERE id=?`)
           .run(now, now, now, sessionId);
         return { archived: true };
@@ -30972,7 +31375,7 @@ export class ControlPlaneDb {
 
   /** The outermost durable Orchestrator owns descendant results, including nested helpers. */
   sessionResultOrchestrator(sessionId: string, summary?: SessionSummaryContext): string | null {
-    if (this.reviewSessions.isReviewSession(sessionId)) return null;
+    if (summary ? summary.reviewLinks.has(sessionId) : this.reviewSessions.isReviewSession(sessionId)) return null;
     const seen = new Set<string>([sessionId]);
     let parentId = (summary ? summary.rows.get(sessionId) : this.stmt("SELECT parent_session_id FROM sessions WHERE id=?").get(sessionId) as
       { parent_session_id: string | null } | undefined)?.parent_session_id;
@@ -31103,6 +31506,15 @@ export class ControlPlaneDb {
     });
   }
 
+  /** Live runner and project routing for one session, used after a cooperative registration yield
+   * so stale inventory snapshots never overwrite a concurrent Project move or deletion (#5219). */
+  sessionRouting(sessionId: string): { runnerId: string; projectId: string | null } | null {
+    const row = this.stmt("SELECT runner_id, project_id FROM sessions WHERE id=?").get(sessionId) as
+      | { runner_id: string; project_id: string | null }
+      | undefined;
+    return row ? { runnerId: row.runner_id, projectId: row.project_id } : null;
+  }
+
   listSessions(opts: { includeArchived?: boolean } = {}): SessionView[] {
     const where = opts.includeArchived ? "" : "WHERE archived=0";
     const rows = this.stmt(`SELECT * FROM sessions ${where} ORDER BY created_at DESC`)
@@ -31163,73 +31575,137 @@ export class ControlPlaneDb {
     }));
     const deliveries = context.backgroundDeliveries.get(row.id);
     const view: SessionView = {
-      projection: "summary", id: row.id, runnerId: row.runner_id,
-      workspaceId: row.workspace_id, workspaceName: row.summary_workspace_name,
-      projectId: row.project_id, projectName: row.summary_project_name, projectLocationId: row.project_location_id,
-      audience: row.summary_audience, agentId: row.agent_id, agentName: row.summary_agent_name,
-      providerAccountId: row.provider_account_id ?? undefined, providerAccountLabel: row.provider_account_label ?? undefined,
+      projection: "summary",
+      id: row.id,
+      runnerId: row.runner_id,
+      workspaceId: row.workspace_id,
+      workspaceName: row.summary_workspace_name,
+      projectId: row.project_id,
+      projectName: row.summary_project_name,
+      projectLocationId: row.project_location_id,
+      audience: row.summary_audience,
+      agentId: row.agent_id,
+      agentName: row.summary_agent_name,
+      providerAccountId: row.provider_account_id ?? undefined,
+      providerAccountLabel: row.provider_account_label ?? undefined,
       providerAccountAutomaticallySelected: row.provider_account_automatically_selected === 1 || undefined,
-      ...(row.provider_profile_id ? { providerProfileId: row.provider_profile_id } : {}),
-      ...providerHomeWaitField(status, row.provider_home_wait),
-      ...worktreeSwitchField(status, row.worktree_switch),
-      title: row.title, titleSource: (row.title_source as SessionTitleSource | null) ?? "generated",
+      title: row.title,
+      titleSource: (row.title_source as SessionTitleSource | null) ?? "generated",
       providerUpdatedAt: row.provider_updated_at ?? undefined,
       backgroundWorkState: row.background_work_state ? parseBackgroundWorkState(row.background_work_state) : undefined,
-      backgroundFollowUp: normalizeBackgroundFollowUp(parseJson(row.background_follow_up)),
+      backgroundFollowUp: row.background_follow_up ? normalizeBackgroundFollowUp(parseJson(row.background_follow_up)) : undefined,
       backgroundWorkTracking: row.background_work_tracking ? parseBackgroundWorkTracking(row.background_work_tracking) : undefined,
       historyQuarantine: row.history_quarantine ? parseHistoryQuarantine(row.history_quarantine) : undefined,
-      worktreeRecovery, queueHold,
-      holds: worktreeRecovery || queueHold ? sessionHolds({ worktreeRecovery, queueHold },context.heldResumes.get(row.id)) : undefined,
+      worktreeRecovery,
+      queueHold,
+      holds: worktreeRecovery || queueHold ? sessionHolds({ worktreeRecovery, queueHold }, context.heldResumes.get(row.id)) : undefined,
       backgroundDeliveries: deliveries?.length ? deliveries : undefined,
       backgroundJobsAvailable: row.summary_jobs === 1,
-      status, column: (row.board_column as BoardColumn | null) ?? columnForStatus(status),
-      capacityWait: status === "queued" ? parseJson<SessionView["capacityWait"]>(row.capacity_wait) ?? undefined : undefined,
+      status,
+      column: (row.board_column as BoardColumn | null) ?? columnForStatus(status),
+      ...(row.agent_control_refused ? { agentControlRefused: true } : {}),
+      capacityWait: status === "queued" && row.capacity_wait ? parseJson<SessionView["capacityWait"]>(row.capacity_wait) ?? undefined : undefined,
       parentSessionId: row.parent_session_id ?? null,
       roleConversion: row.summary_conversion ? JSON.parse(row.summary_conversion) as SessionView["roleConversion"] : undefined,
       maxChildSessions: row.max_child_sessions ?? undefined,
-      liveChildCapacity: { limit: row.max_child_sessions ?? DEFAULT_LIVE_CHILD_LIMIT, occupied: row.summary_children,
-        remaining: Math.max(0, (row.max_child_sessions ?? DEFAULT_LIVE_CHILD_LIMIT)-row.summary_children) },
+      liveChildCapacity: {
+        limit: row.max_child_sessions ?? DEFAULT_LIVE_CHILD_LIMIT,
+        occupied: row.summary_children,
+        remaining: Math.max(0, (row.max_child_sessions ?? DEFAULT_LIVE_CHILD_LIMIT) - row.summary_children),
+      },
       parentControl: row.parent_control === "questions" || row.parent_control === "questions_and_approvals" ? row.parent_control : "off",
       role: row.assistant_thread_id ? "assistant" : sessionRole({ role: row.session_role as SessionRole | null, permissionMode: row.permission_mode }),
-      ...this.reviewSessionProjection(row.id),
       orchestratorPolicy: row.orchestrator_policy ? orchestratorCampaignPolicyFromJson(row.orchestrator_policy) ?? undefined : undefined,
       campaignRequests: context.campaignRequests.get(row.id),
       fullControlCampaignStatus: context.fullControlCampaignStatuses.get(row.id),
-      useWorktree: row.use_worktree === 1, worktreePath: row.worktree_path,
+      useWorktree: row.use_worktree === 1,
+      worktreePath: row.worktree_path,
       worktrees: row.summary_worktree ? [JSON.parse(row.summary_worktree) as SessionWorktreeView] : undefined,
-      archived: row.archived === 1, ...sessionHistoryRetentionView(row),
+      archived: row.archived === 1,
       archiveStatus: stopIntent?.archiveAfterStop ? stopIntent.operation.status : undefined,
-      archiveOperation: stopIntent?.archiveAfterStop ? stopIntent.operation : undefined, stopOperation: stopIntent?.operation,
-      createdAt: row.created_at, updatedAt: row.updated_at, lastEventAt: row.last_event_at,
-      messageCount: row.message_count ?? 0, eventEpoch: row.event_epoch ?? 0, preview: row.preview,
+      archiveOperation: stopIntent?.archiveAfterStop ? stopIntent.operation : undefined,
+      stopOperation: stopIntent?.operation,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      lastEventAt: row.last_event_at,
+      messageCount: row.message_count ?? 0,
+      eventEpoch: row.event_epoch ?? 0,
+      preview: row.preview,
       pendingApproval: compactRequests[0] ? { ...compactRequests[0],
         ...(compactRequests.length > 1 ? { additionalRequests: compactRequests.slice(1) } : {}) } : null,
-      pendingRequestOwners: owners, attentionOwners: attentionOwners.length ? attentionOwners : undefined,
+      pendingRequestOwners: owners,
+      attentionOwners: attentionOwners.length ? attentionOwners : undefined,
       attention: {
-        version: 1, revision: row.summary_attention_revision ?? 0,
-        humanActions: requests.filter((request) => owners?.requests?.find((owner) => owner.requestId === request.requestId)?.owner !== "orchestrator")
-          .map((request) => ({ requestId: request.requestId, rank: attentionRequestRank(request),
-            requestedAt: request.requestedAt ?? request.workflowDecision?.createdAt ??
-              (isPolicyApproval(request) ? context.policyRequestedAt.get(JSON.stringify([row.id, request.requestId])) : undefined) ?? row.created_at })),
+        version: 1,
+        revision: row.summary_attention_revision ?? 0,
+        humanActions: requests.length
+          ? requests.filter((request) => owners?.requests?.find((owner) => owner.requestId === request.requestId)?.owner !== "orchestrator")
+            .map((request) => ({ requestId: request.requestId, rank: attentionRequestRank(request),
+              requestedAt: request.requestedAt ?? request.workflowDecision?.createdAt ??
+                (isPolicyApproval(request) ? context.policyRequestedAt.get(JSON.stringify([row.id, request.requestId])) : undefined) ?? row.created_at }))
+          : [],
         meaningfulAt: row.summary_meaningful_at ?? row.created_at,
-        acknowledgedRevision: row.summary_ack_revision ?? null, acknowledgmentRevision: row.summary_ack_counter ?? 0,
+        acknowledgedRevision: row.summary_ack_revision ?? null,
+        acknowledgmentRevision: row.summary_ack_counter ?? 0,
         result: row.summary_result_revision ? { revision: row.summary_result_revision, at: row.summary_result_at!,
           owner: controller && row.summary_handoff_revision !== row.summary_result_revision ? "orchestrator" : "human" } : null,
       },
-      driver: (row.driver as AgentDriverKind) ?? "acp", model: row.model, resolvedModel: row.resolved_model ?? undefined,
-      effort: row.effort, serviceTier: row.service_tier ?? undefined, permissionMode: row.permission_mode,
-      tokensIn: row.input_tokens ?? 0, tokensOut: row.output_tokens ?? 0,
-      contextTokensUsed: row.context_tokens_used ?? undefined, contextWindow: row.context_window ?? undefined,
-      costUsd: row.cost_usd ?? 0, costSource: context.costSources.get(row.id), ...ControlPlaneDb.liveUsageView(row),
+      driver: (row.driver as AgentDriverKind) ?? "acp",
+      model: row.model,
+      resolvedModel: row.resolved_model ?? undefined,
+      effort: row.effort,
+      serviceTier: row.service_tier ?? undefined,
+      permissionMode: row.permission_mode,
+      tokensIn: row.input_tokens ?? 0,
+      tokensOut: row.output_tokens ?? 0,
+      contextTokensUsed: row.context_tokens_used ?? undefined,
+      contextWindow: row.context_window ?? undefined,
+      costUsd: row.cost_usd ?? 0,
+      costSource: context.costSources.get(row.id),
       adopted: row.adopted === 1,
       importLocationReady: row.adopted === 1 ? Boolean(row.workspace_path?.trim()) : undefined,
-      costBudgetUsd: row.cost_budget_usd ?? undefined, costBudgetStepUsd: row.cost_budget_step_usd ?? row.cost_budget_usd ?? undefined,
+      costBudgetUsd: row.cost_budget_usd ?? undefined,
+      costBudgetStepUsd: row.cost_budget_step_usd ?? row.cost_budget_usd ?? undefined,
       costCheckpointsUsd: row.cost_checkpoints_usd ? ControlPlaneDb.parseCheckpoints(row.cost_checkpoints_usd) : undefined,
       costCheckpointApprovedUsd: row.cost_checkpoint_approved_usd ?? undefined,
       costUnpricedAcknowledged: row.cost_unpriced_ack === 1 || undefined,
-      maxToolCalls: row.max_tool_calls ?? undefined, maxToolCallsStep: row.max_tool_calls_step ?? row.max_tool_calls ?? undefined,
+      maxToolCalls: row.max_tool_calls ?? undefined,
+      maxToolCallsStep: row.max_tool_calls_step ?? row.max_tool_calls ?? undefined,
       toolCallCount: row.max_tool_calls != null ? row.summary_tool_calls : undefined,
     };
+    if (row.provider_profile_id) view.providerProfileId = row.provider_profile_id;
+    if (row.provider_home_wait && status === "starting") {
+      const wait = providerHomeWaitField(status, row.provider_home_wait).providerHomeWait;
+      if (wait) view.providerHomeWait = wait;
+    }
+    if (row.worktree_switch && !isTerminal(status)) {
+      const ws = worktreeSwitchField(status, row.worktree_switch).worktreeSwitch;
+      if (ws) view.worktreeSwitch = ws;
+    }
+    const review = context.reviewLinks.get(row.id);
+    if (review) {
+      view.kind = "review";
+      view.review = review;
+    } else {
+      const reviewRuns = context.reviewSummaries.get(row.id);
+      if (reviewRuns) view.reviewRuns = reviewRuns;
+      const reviewPolicy = context.reviewPolicies.get(row.id);
+      if (reviewPolicy) view.reviewPolicy = reviewPolicy;
+      const pullRequestWatch = context.pullRequestWatches.get(row.id);
+      if (pullRequestWatch) view.pullRequestWatch = pullRequestWatch;
+      const waits = this.sessionWaits.views(row.id);
+      if (waits) view.waits = waits;
+    }
+    if (row.archived === 1 && row.archived_at != null) view.archivedAt = row.archived_at;
+    if (row.history_pruned_at != null) {
+      view.historyPruned = {
+        prunedAt: row.history_pruned_at,
+        eventCount: row.history_pruned_events ?? 0,
+        retentionDays: row.history_pruned_retention_days ?? 0,
+      };
+    }
+    const liveIn = row.live_input_tokens ?? 0, liveOut = row.live_output_tokens ?? 0, liveCost = row.live_cost_usd ?? 0;
+    if (liveIn || liveOut || liveCost) view.liveUsage = { tokensIn: liveIn, tokensOut: liveOut, costUsd: liveCost };
     if (!controller) {
       const actions = view.attention!.humanActions;
       if (view.historyQuarantine) actions.push({ requestId: "history-recovery", rank: 0, requestedAt: view.historyQuarantine.detectedAt });
@@ -31376,6 +31852,7 @@ export class ControlPlaneDb {
         } : { backgroundJobsAvailable: false };
       })() : { backgroundJobsAvailable: this.managedBackgroundJobsPresent(row.id) }),
       status,
+      ...(row.agent_control_refused ? { agentControlRefused: true } : {}),
       capacityWait: status === "queued"
         ? (parseJson<SessionView["capacityWait"]>(row.capacity_wait) ?? undefined)
         : undefined,
@@ -31601,7 +32078,7 @@ export class ControlPlaneDb {
     request: PendingApproval,
     summary?: SessionSummaryContext,
   ): CampaignAuthorityEvaluation | undefined {
-    if (this.reviewSessions.isReviewSession(row.id)) return undefined;
+    if (summary ? summary.reviewLinks.has(row.id) : this.reviewSessions.isReviewSession(row.id)) return undefined;
     if (!row.parent_session_id && orchestratorCampaignPolicyFromJson(row.orchestrator_policy)?.control?.mode === "full_control") {
       if (request.kind === "workflow_decision") return request.workflowDecision?.authorityEvaluation ?? {
         owner: request.workflowDecision?.authority ?? "human", basis: "custom_policy", reason: "custom_owner",
@@ -34004,31 +34481,48 @@ export class ControlPlaneDb {
     }
   }
 
+  /** The calling Assistant command owns the transaction. A metadata event must not
+   * replace the defining author or reset the scheduler's clock or pending waits. */
+  updateAutomationMetadataInTransaction(input: {
+    automationId: string; expectedRevision: number; spec: AutomationSpec;
+    connectionId: string; commandId: string; now: number;
+  }): boolean {
+    const { automationId, expectedRevision, spec, connectionId, commandId, now } = input;
+    if (!this.stmt(`UPDATE automations SET name=?, notifications_json=?, revision=revision+1, updated_at=?
+      WHERE automation_id=? AND revision=? AND deleted_at IS NULL`).run(spec.name,
+      JSON.stringify(spec.notifications), now, automationId, expectedRevision).changes) return false;
+    this.insertAutomationEvent({ automationId, kind: "metadata_updated", actor: {kind: "agent", id: connectionId},
+      detail: {commandId, revision: expectedRevision + 1}, now });
+    return true;
+  }
+
   updateAutomation(input: {
     automationId: string;
     spec: AutomationSpec;
+    expectedRevision?: number;
+    eventDetail?: Record<string, unknown>;
     nextFireAt: number | null;
     actor: GovernanceActor;
     assistantAuthorization?: {connectionId: string; operation: AssistantAutomationOperation};
     now: number;
   }): AutomationSchedule | null {
     const current = this.getAutomation(input.automationId);
-    if (!current) return null;
+    if (!current || (input.expectedRevision !== undefined && current.revision !== input.expectedRevision)) return null;
     const { spec } = input;
-    this.db.exec("BEGIN IMMEDIATE");
+    this.db.exec("SAVEPOINT automation_update");
     try {
       const changed = this.stmt(
         `UPDATE automations SET revision=revision+1, name=?, cron_expression=?, timezone=?, enabled=?, next_fire_at=?,
           misfire_policy=?, runner_policy=?, concurrency_policy=?, limits_json=?, notifications_json=?,
-          action_json=?, updated_at=? WHERE automation_id=? AND deleted_at IS NULL`,
+          action_json=?, updated_at=? WHERE automation_id=? AND deleted_at IS NULL AND revision=?`,
       ).run(
         spec.name, spec.cron, spec.timezone, spec.enabled ? 1 : 0, input.nextFireAt,
         JSON.stringify(spec.misfirePolicy), JSON.stringify(spec.runnerPolicy), spec.concurrencyPolicy,
         JSON.stringify(spec.limits), JSON.stringify(spec.notifications), JSON.stringify(spec.action),
-        input.now, input.automationId,
+        input.now, input.automationId, current.revision,
       );
       if (Number(changed.changes) !== 1) {
-        this.db.exec("ROLLBACK");
+        this.db.exec("ROLLBACK TO automation_update; RELEASE automation_update");
         return null;
       }
       this.stmt("DELETE FROM automation_resolution_waits WHERE automation_id=?").run(input.automationId);
@@ -34046,14 +34540,14 @@ export class ControlPlaneDb {
       }
       this.insertAutomationEvent({
         automationId: input.automationId, kind, actor: input.actor,
-        detail: { enabled: spec.enabled, nextFireAt: input.nextFireAt }, now: input.now,
+        detail: { ...input.eventDetail, enabled: spec.enabled, nextFireAt: input.nextFireAt }, now: input.now,
       });
       if (input.assistantAuthorization) bindAssistantAutomation(this, this.getAutomation(input.automationId)!,
         input.assistantAuthorization.connectionId, input.assistantAuthorization.operation);
       else this.stmt("DELETE FROM assistant_automation_authority WHERE automation_id=?").run(input.automationId);
-      this.db.exec("COMMIT");
+      this.db.exec("RELEASE automation_update");
     } catch (error) {
-      this.db.exec("ROLLBACK");
+      this.db.exec("ROLLBACK TO automation_update; RELEASE automation_update");
       throw error;
     }
     return this.getAutomation(input.automationId);
@@ -34341,13 +34835,22 @@ export class ControlPlaneDb {
   }
 
   compactAutomationTriggerInvocations(now: number): number {
+    const cutoff = now - 30 * 24 * 60 * 60 * 1_000;
+    const due = this.stmt(
+      `SELECT 1 AS found FROM automation_trigger_invocations
+       WHERE state<>'pending' AND updated_at<?
+         AND (spec_json<>'{}' OR sender_hash IS NOT NULL OR delivery_metadata_json IS NOT NULL OR
+              accepted_parameters_json IS NOT NULL)
+       LIMIT 1`,
+    ).get(cutoff) as { found: number } | undefined;
+    if (!due) return 0;
     const compacted = this.stmt(
       `UPDATE automation_trigger_invocations
        SET spec_json='{}', sender_hash=NULL, delivery_metadata_json=NULL, accepted_parameters_json=NULL
        WHERE state<>'pending' AND updated_at<?
          AND (spec_json<>'{}' OR sender_hash IS NOT NULL OR delivery_metadata_json IS NOT NULL OR
               accepted_parameters_json IS NOT NULL)`,
-    ).run(now - 30 * 24 * 60 * 60 * 1_000);
+    ).run(cutoff);
     return Number(compacted.changes);
   }
 
@@ -34365,6 +34868,13 @@ export class ControlPlaneDb {
       "SELECT * FROM automation_trigger_invocations WHERE trigger_id=? AND event_id=?",
     ).get(triggerId, eventId) as unknown as AutomationTriggerInvocationRow | undefined;
     return row ? this.automationTriggerInvocation(row) : null;
+  }
+
+  /** The automation that started this session, as the server recorded it at creation (#5162). */
+  sessionAutomationOrigin(sessionId: string): { automationId: string; createdAt: number } | null {
+    const row = this.stmt("SELECT automation_id, created_at FROM automation_session_origins WHERE session_id=?")
+      .get(sessionId) as { automation_id: string; created_at: number } | undefined;
+    return row ? { automationId: row.automation_id, createdAt: row.created_at } : null;
   }
 
   automationOriginForExecution(executionId: string): SessionAutomationOrigin | null {
@@ -34504,6 +35014,22 @@ export class ControlPlaneDb {
   }
 
   claimOutboundEventDeliveries(now: number, limit: number, leaseMs: number): ClaimedOutboundEventDelivery[] {
+    // Avoid a write transaction on the 1-second idle timer when no lease expired and no delivery is due.
+    const expiredLease = this.stmt(
+      `SELECT 1 AS found FROM outbound_event_deliveries
+       WHERE status='delivering' AND lease_expires_at<=? LIMIT 1`,
+    ).get(now) as { found: number } | undefined;
+    const claimable = expiredLease ?? (this.stmt(
+      `SELECT 1 AS found
+       FROM outbound_event_deliveries delivery INDEXED BY idx_outbound_event_deliveries_retry
+       JOIN outbound_event_subscriptions subscription
+         ON subscription.subscription_id=delivery.subscription_id
+       WHERE subscription.revoked_at IS NULL AND subscription.state='active'
+         AND delivery.status IN ('pending','retrying') AND delivery.next_attempt_at<=?
+         AND delivery.payload_json IS NOT NULL
+       LIMIT 1`,
+    ).get(now) as { found: number } | undefined);
+    if (!claimable) return [];
     return this.atomic(() => {
       this.stmt(
         `UPDATE outbound_event_deliveries SET status='retrying',next_attempt_at=?,lease_id=NULL,
@@ -34593,11 +35119,20 @@ export class ControlPlaneDb {
   }
 
   compactOutboundEventDeliveries(now: number): number {
+    const cutoff = now - 30 * 24 * 60 * 60 * 1_000;
+    const expired = this.stmt(
+      `SELECT 1 AS found FROM outbound_event_deliveries
+       WHERE status IN ('delivered','failed','dropped') AND updated_at<? LIMIT 1`,
+    ).get(cutoff) as { found: number } | undefined;
+    const orphan = expired ?? (this.stmt(
+      `SELECT 1 AS found FROM outbound_event_orphans LIMIT 1`,
+    ).get() as { found: number } | undefined);
+    if (!orphan) return 0;
     return this.atomic(() => {
       const removed = this.stmt(
         `DELETE FROM outbound_event_deliveries
          WHERE status IN ('delivered','failed','dropped') AND updated_at<?`,
-      ).run(now - 30 * 24 * 60 * 60 * 1_000);
+      ).run(cutoff);
       this.stmt(
         `DELETE FROM outbound_events WHERE event_id IN (SELECT event_id FROM outbound_event_orphans)`,
       ).run();
@@ -36398,6 +36933,10 @@ function orchestratorCampaignPolicyFromJson(raw: string | null): OrchestratorCam
         /^first_message_[a-f0-9-]{36}$/.test(first.deliveryId) && limits(first.derivedLimits) && context(first.contextIssueNumbers) ||
       first.state === "established" && digest(first.messageDigest) && Number.isSafeInteger(first.establishedAt) && context(first.contextIssueNumbers)))) return null;
   if (value.issueNumbersSource !== undefined && value.issueNumbersSource !== "human_launch_request") return null;
+  if (value.issueNumbersRepository !== undefined) {
+    if (typeof value.issueNumbersRepository !== "string" || !campaignRepositoryLocation(value.issueNumbersRepository)) return null;
+    value.issueNumbersRepository = value.issueNumbersRepository.toLowerCase();
+  }
   // Informational only (#4117): a malformed list is dropped instead of discarding the policy.
   // Each item stands alone (#4319 follow-on C): a malformed one no longer drops the rest, with any
   // refusal they hold that the durable record hasn't copied yet. A malformed item that still names a
@@ -36753,6 +37292,8 @@ function parseWorktreeRecovery(raw: string | null): WorktreeRecoveryView | undef
     detectedAt: value.detectedAt,
     selectedPath: value.selectedPath,
     expectedBranch: value.expectedBranch,
+    ...(typeof value.currentBranch === "string" && value.currentBranch && value.currentBranch !== value.expectedBranch
+      ? { currentBranch: value.currentBranch } : {}),
     detail: value.detail,
   } as WorktreeRecoveryView;
 }

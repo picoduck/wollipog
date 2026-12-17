@@ -19,7 +19,9 @@ import { ResolverGallery, SignInResolverGallery } from "./resolver-gallery.js";
 import { setQuestionResponseStyle, useQuestionResponseStyle } from "../question-response-style.js";
 import { useSessionReadingKeys } from "../useSessionReadingKeys.js";
 import { useFollowTail } from "../useFollowTail.js";
-import { SessionStatusIndicators } from "../components/common.js";
+import { SessionStatusButton } from "../components/SessionStatusButton.js";
+import { sessionHeaderStatusSummary } from "../session-row-status.js";
+import { useDismissiblePopover } from "../components/interactions.js";
 import { withPresentedOwnerQuestions } from "../owner-question-presentation.js";
 import "../styles.css";
 
@@ -176,6 +178,16 @@ const longTextQuestions: AgentQuestion[] = [{
   header: "Plan",
   question: Array.from({ length: 30 }, (_, index) => `Paragraph ${index + 1} explains one more part of the plan.`).join("\n\n"),
   options: [{ label: "Proceed" }, { label: "Hold" }],
+}];
+
+// A long question whose options have multi-line descriptions that expand when selected (#5082).
+const longTextDescriptionQuestions: AgentQuestion[] = [{
+  ...longTextQuestions[0]!,
+  options: [
+    { label: "Approve Publish", description: longDescription },
+    { label: "Hold", description: "Leave the verified draft unpublished." },
+    { label: "Stage Longer Verification", description: `${longDescription} Keep reviewing every check before continuing.` },
+  ],
 }];
 
 // The same question with enough answers that, expanded, the first can scroll up under the head line
@@ -442,6 +454,8 @@ function Fixture() {
       ? longQuestions
       : params.get("set") === "long-text"
         ? longTextQuestions
+      : params.get("set") === "long-text-descriptions"
+        ? longTextDescriptionQuestions
       : params.get("set") === "long-choices"
         ? longChoiceQuestions
         : params.get("set") === "long-label"
@@ -558,6 +572,8 @@ function Fixture() {
   useQuestionDraftRetirement(session);
   // The session header's badges (#4270): from the Owner Question card the control plane stores, as the
   // session detail presents it, on a root that keeps working while it waits.
+  const [statusOpen, setStatusOpen] = useState(false);
+  const statusPopover = useDismissiblePopover(statusOpen, setStatusOpen, "fixture-session-status");
   const ownerStatusSession = useMemo(() => ownerQuestion || childQuestion || childRaw ? withPresentedOwnerQuestions({
     id: SESSION_ID, runnerId: "runner-1", title: "Agent Questions", status: "running",
     pendingApproval: resolved ? undefined : childQuestion || childRaw ? childQuestionCard(requestId) : ownerRawCard(requestId, ownerQuestionSnapshot),
@@ -654,7 +670,9 @@ function Fixture() {
         <SessionShell>
         <section className="session-detail expanded" style={{ height: "100%" }}>
           {ownerStatusSession && (
-            <header className="session-bar"><SessionStatusIndicators session={ownerStatusSession} /></header>
+            <header className="session-bar"><SessionStatusButton summary={sessionHeaderStatusSummary(ownerStatusSession, { runnerOnline })}
+              open={statusOpen} popover={statusPopover} onToggle={statusPopover.toggle}
+              onTriggerKeyDown={statusPopover.onTriggerKeyDown} actions={{}} /></header>
           )}
           <div className="detail-columns">
             <div className="detail-chat">

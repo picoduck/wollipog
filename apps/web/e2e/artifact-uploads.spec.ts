@@ -19,7 +19,7 @@ for (const width of [1280, 390]) {
       await picker.click();
       await page.getByRole("option", { name: label, exact: true }).click();
       await expect(picker).toHaveAccessibleName(`Artifact Uploads: ${label}`);
-      await expect(page.getByRole("status")).toHaveText("Artifact Uploads saved");
+      await expect(page.getByRole("region", { name: "Evidence" }).getByRole("status")).toHaveText("Artifact Uploads saved");
       await page.reload();
       await expect(picker).toHaveAccessibleName(`Artifact Uploads: ${label}`);
     }

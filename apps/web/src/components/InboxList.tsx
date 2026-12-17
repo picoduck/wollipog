@@ -1,4 +1,4 @@
-import { forwardRef, useCallback, useMemo, useRef, type MutableRefObject } from "react";
+import { forwardRef, memo, useCallback, useMemo, useRef, type MutableRefObject } from "react";
 import type { SessionReminderView, SessionView } from "@wollipog/protocol";
 import { hasRecentActivity, type SessionActivity } from "../activity.js";
 import { VIRTUAL_VIEWPORT_CORRECTION_EVENT } from "../viewport-intent.js";
@@ -56,14 +56,40 @@ export interface InboxListEntry {
   thread?: InboxThreadPosition;
 }
 
-function ConnectedInboxRow(props: Omit<InboxRowProps, "activity" | "activityNow">) {
+const ConnectedInboxRow = memo(function ConnectedInboxRow({ hasSeenMap, seenAt, ...props }: Omit<InboxRowProps, "activity" | "activityNow" | "liveTimestamp"> & {
+  hasSeenMap: boolean;
+  seenAt?: number;
+}) {
   const activity = useStoreSelector((state) => state.activity.get(props.session.id));
   const activityNow = useStoreSelector((state) =>
     inboxRowReadsClock(props.session, state.activity.get(props.session.id), state.activityNow)
       ? state.activityNow
       : 0);
-  return <InboxRow {...props} activity={activity} activityNow={activityNow} />;
-}
+  // Subscribe only to the scalar live fields this row displays so streaming-only upserts update
+  // just the affected leaf row without recomputing InboxView's split tree (#5192).
+  // When a seen map is supplied, an absent or evicted marker means read; reserve `props.unread`
+  // solely for standalone callers that supply no seen map.
+  const liveUnread = useStoreSelector((state) => {
+    if (!hasSeenMap) return props.unread;
+    if (seenAt === undefined) return false;
+    const live = state.sessions.get(props.session.id) ?? props.session;
+    return live.lastEventAt != null && live.lastEventAt > seenAt;
+  });
+  const liveTimestamp = useStoreSelector((state) => {
+    const live = state.sessions.get(props.session.id) ?? props.session;
+    if (live.attention?.meaningfulAt != null) return null;
+    return live.lastEventAt ?? live.updatedAt ?? live.createdAt ?? null;
+  });
+  return (
+    <InboxRow
+      {...props}
+      unread={liveUnread}
+      activity={activity}
+      activityNow={activityNow}
+      liveTimestamp={liveTimestamp}
+    />
+  );
+});
 
 export const InboxList = forwardRef<HTMLDivElement, {
   entries: InboxListEntry[];
@@ -75,6 +101,8 @@ export const InboxList = forwardRef<HTMLDivElement, {
   selectedSessionId: string | null;
   pinnedSessionIds: ReadonlySet<string>;
   pinnedAncestorSessionIds?: ReadonlySet<string>;
+  /** Per-session seen timestamps so connected rows track live unread flips without InboxView re-renders. */
+  seen?: Readonly<Record<string, number>>;
   /** Test/story override. Production rows subscribe to their own activity entry. */
   activityBySession?: ReadonlyMap<string, SessionActivity>;
   /** Test/story override paired with `activityBySession`. */
@@ -99,6 +127,7 @@ export const InboxList = forwardRef<HTMLDivElement, {
   selectedSessionId,
   pinnedSessionIds,
   pinnedAncestorSessionIds = new Set(),
+  seen,
   activityBySession,
 
   activityNow,
@@ -237,10 +266,10 @@ export const InboxList = forwardRef<HTMLDivElement, {
             onSnooze,
             onArchive,
             stopBeforeArchiveSupported,
-          } satisfies Omit<InboxRowProps, "activity" | "activityNow">;
+          } satisfies Omit<InboxRowProps, "activity" | "activityNow" | "liveTimestamp">;
           return activityBySession && activityNow !== undefined
             ? <InboxRow {...rowProps} activity={activityBySession.get(session.id)} activityNow={activityNow} />
-            : <ConnectedInboxRow {...rowProps} />;
+            : <ConnectedInboxRow {...rowProps} hasSeenMap={seen !== undefined} seenAt={seen?.[session.id]} />;
         }}
       />
     </div>

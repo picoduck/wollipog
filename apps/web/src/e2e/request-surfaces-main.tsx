@@ -1,3 +1,4 @@
+import { automationDecisions } from "./automation-decisions.js";
 import { useCallback, useRef, useState, type MutableRefObject } from "react";
 import { createRoot } from "react-dom/client";
 import {
@@ -395,6 +396,13 @@ function automationCreationSession(): SessionView {
         installationBindings: { agent: { driver: "acp" as const, context: { kind: "native" as const }, installationId: "example-installation" } } },
       misfirePolicy: { kind: "skip" as const }, runnerPolicy: { kind: "wait" as const }, concurrencyPolicy: "wait" as const,
       limits: { maxCostUsd: 5, maxToolCalls: 50 }, notifications: { pushEvents: ["succeeded" as const, "failed" as const] } } };
+  if (query.has("campaign") && snapshot.spec.action.kind === "create_session") {
+    const request = snapshot.spec.action.request;
+    request.role = "orchestrator";
+    request.orchestrator = { delegation: { decisions: automationDecisions.decisions } };
+    request.campaign = { controlMode: "full_control", repository: "example/project", tasks: [],
+      fullControl: { operations: automationDecisions.fullControlOperations } };
+  }
   if (query.get("action") === "prompt") {
     snapshot.spec.action = { kind: "prompt_session", sessionId: "example-target-session", request: { text: "", slashCommand: "/inspect-ci" } };
     snapshot.effectiveTargets[0]!.config.permissionMode = "read-only";
@@ -952,6 +960,10 @@ const DOCK_SCENARIOS: Record<string, { title: string; requests: () => PendingApp
   budget: { title: "Budgeted Session", requests: () => [budgetRequest()] },
   "budget-estimate": { title: "Budgeted Claude Turn", requests: () => [budgetRequest(true)] },
   "daily-budget-estimate": { title: "Claude Turn Past the Daily Budget", requests: () => [dailyBudgetEstimateRequest()] },
+  "daily-unpriced": { title: "Codex Daily Budget", requests: () => [{
+    ...budgetRequest(), requestId: "daily-unpriced:session:1", kind: "cost_unpriced",
+    title: "Daily budget incomplete — some recorded usage has no rate. Continue this session with only priced spend counted?",
+  }] },
   "tool-calls": { title: "Tool-Limited Session", requests: () => [toolCallsRequest()] },
   "review-extension": { title: "Post-Upvote Fix", requests: () => [workflowRequest()] },
   workflow: { title: "Campaign Merge", requests: () => [workflowRequest()] },
@@ -966,8 +978,9 @@ function dockSession(): SessionView {
     ...evidenceSession(),
     id: "dock-session",
     title: entry.title,
-    agentName: "Claude Code",
-    driver: "claude-code",
+    ...(scenario === "daily-unpriced"
+      ? { agentName: "Codex App Server", driver: "codex-app-server", model: "codex-experimental-long-context-model-without-a-published-rate" }
+      : { agentName: "Claude Code", driver: "claude-code" }),
     pendingApproval: { ...first!, ...(rest.length ? { additionalRequests: rest } : {}) },
   } as SessionView;
 }
@@ -1140,6 +1153,12 @@ function Fixture() {
   };
   const client = {
     ...api,
+    automationProposalPreview: async () => {
+      if (query.has("ended")) throw new ApiError("Campaign preview unavailable", 404);
+      return query.has("previewError") ? { error: "The scheduled campaign target is unavailable." }
+        : { ...automationDecisions, controlMode: "full_control" as const, parentControl: "questions" as const,
+          budget: { costUsd: 5, toolCalls: 50, concurrency: 2, acceptedFollowUps: 1 } };
+    },
     authenticationCurrentIdentity: async () => ({
       identity: { status: "unauthenticated" as const, emailSupported: true, email: null, observedAt: Date.now() - 60_000 },
     }),
@@ -1192,7 +1211,10 @@ function Fixture() {
       return updated;
     },
   } as ApiClient;
-  const transcriptMessages = scenario === "follow-up-batch" ? [
+  const transcriptMessages = scenario === "daily-unpriced" ? [
+    "Check the daily budget for this model.",
+    `Model: ${session.model}`,
+  ] : scenario === "follow-up-batch" ? [
     "Please publish the reviewed follow-up drafts for picoduck/wollipog.",
     "The merge retry draft is sanitized and ready. Runner contention is a separate recommendation awaiting admission.",
     "Include both exact payloads in one review.",
@@ -1258,7 +1280,7 @@ function Fixture() {
         session={viewedSession}
         requests={docked}
         runnerOnline={runnerOnline}
-        owner="Claude Code"
+        owner={scenario === "daily-unpriced" ? "Codex App Server" : "Claude Code"}
         createdAt={(request) => request.workflowDecision?.createdAt ?? permissionTimes.get(request.requestId)}
         headTrailing={trailing}
         onSessionUpdate={setSession}

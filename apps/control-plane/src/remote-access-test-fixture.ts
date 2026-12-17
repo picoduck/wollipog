@@ -1,27 +1,20 @@
 import assert from "node:assert/strict";
-import { spawn, execFileSync, type ChildProcess } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer as httpsServer } from "node:https";
 import { request as httpRequest } from "node:http";
-import { connect, createServer as netServer, type Socket } from "node:net";
+import { connect, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { setTimeout as delay } from "node:timers/promises";
+import { startControlPlaneProcess, type StartedControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
 import { defaultLocalDeviceTokenPath, loadOrCreateLocalDeviceToken } from "./local-device-credential.js";
 
 const ROOT = resolve(fileURLToPath(new URL("../../..", import.meta.url)));
-async function port() {
-  const server = netServer();
-  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
-  const address = server.address(); assert.ok(address && typeof address === "object");
-  await new Promise<void>((done) => server.close(() => done()));
-  return address.port;
-}
 
 export async function remoteAccessFixture(options: { webDist?: string } = {}) {
   const temp = mkdtempSync(join(tmpdir(), "wollipog-https-integration-"));
-  const backendPort = await port();
+  let backendPort = 0;
   const database = join(temp, "control-plane.db");
   const owner = loadOrCreateLocalDeviceToken(defaultLocalDeviceTokenPath(database));
   const web = options.webDist ?? join(temp, "web");
@@ -58,11 +51,14 @@ export async function remoteAccessFixture(options: { webDist?: string } = {}) {
   await new Promise<void>((done) => proxy.listen(0, "127.0.0.1", done));
   const external = proxy.address(); assert.ok(external && typeof external === "object");
   const origin = `https://localhost:${external.port}`;
-  let child: ChildProcess | null = null;
+  let started: StartedControlPlaneProcess | null = null;
   let log = "";
   const stop = async () => {
-    if (child && child.exitCode === null) { child.kill("SIGTERM"); await new Promise<void>((done) => child!.once("exit", () => done())); }
-    child = null;
+    if (started) {
+      await started.stop();
+      log = started.logs();
+    }
+    started = null;
   };
   const close = async () => {
     await stop();
@@ -73,24 +69,19 @@ export async function remoteAccessFixture(options: { webDist?: string } = {}) {
   const launch = async (trust: boolean) => {
     const env = { ...process.env };
     for (const key of Object.keys(env)) if (/^(WOLLIPOG_|CONTROL_PLANE_|RUNNER_)/u.test(key)) delete env[key];
-    child = spawn(process.execPath, ["--import", "tsx", "apps/control-plane/src/index.ts"], {
-      cwd: ROOT, env: { ...env, CONTROL_PLANE_HOST: "127.0.0.1", CONTROL_PLANE_PORT: String(backendPort),
-        CONTROL_PLANE_DB: database, CONTROL_PLANE_USAGE_PRICING_URL: "off", WOLLIPOG_WEB_DIST: web,
-        ...(trust ? { NODE_EXTRA_CA_CERTS: cert } : {}) }, stdio: ["ignore", "pipe", "pipe"],
+    started = await startControlPlaneProcess({
+      cwd: ROOT,
+      env: { ...env, CONTROL_PLANE_DB: database, CONTROL_PLANE_USAGE_PRICING_URL: "off", WOLLIPOG_WEB_DIST: web,
+        ...(trust ? { NODE_EXTRA_CA_CERTS: cert } : {}) },
+      timeoutMs: 15_000,
+      logLimit: 16_384,
     });
-    child.stdout?.on("data", (data) => { log = (log + data).slice(-16_384); });
-    child.stderr?.on("data", (data) => { log = (log + data).slice(-16_384); });
-    for (let i = 0; i < 200; i++) {
-      assert.equal(child.exitCode, null, log);
-      try { if ((await fetch(`http://127.0.0.1:${backendPort}/healthz`)).ok) return; } catch { /* startup */ }
-      await delay(50);
-    }
-    assert.fail("control plane did not start");
+    backendPort = started.port;
   };
   const api = (path: string, method = "GET", body?: unknown, extra: Record<string, string> = {}) => fetch(`http://127.0.0.1:${backendPort}${path}`, {
     method, headers: { authorization: `Bearer ${owner}`, "content-type": "application/json", ...extra },
     ...(body ? { body: JSON.stringify(body) } : {}),
   });
-  return { root: temp, database, owner, origin, base: `http://127.0.0.1:${backendPort}`, api, launch, stop, close,
-    probeTokens, get forwarded() { return forwarded; }, log: () => log };
+  return { root: temp, database, owner, origin, get base() { return `http://127.0.0.1:${backendPort}`; }, api, launch, stop, close,
+    probeTokens, get forwarded() { return forwarded; }, log: () => started ? started.logs() : log };
 }

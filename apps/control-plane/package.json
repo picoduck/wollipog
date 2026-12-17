@@ -14,12 +14,12 @@
   "dependencies": {
     "@fastify/cors": "^11.4.3",
     "@fastify/static": "^11.0.0",
-    "@fastify/websocket": "^11.3.7",
+    "@fastify/websocket": "^11.3.8",
     "@wollipog/protocol": "workspace:*",
-    "fastify": "^5.12.8"
+    "fastify": "^5.12.10"
   },
   "devDependencies": {
-    "@types/node": "^26.6.11",
+    "@types/node": "^26.6.12",
     "@wollipog/test-support": "workspace:*",
     "tsx": "^4.23.15",
     "typescript": "^5.7.3"

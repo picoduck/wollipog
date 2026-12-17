@@ -98,6 +98,19 @@ const reply$ = () => [...container!.querySelectorAll<HTMLElement>(".tl-agent-msg
 const chips = (scope: ParentNode) => [...scope.querySelectorAll<HTMLButtonElement>(".art-ref")];
 const dialog = () => domWindow.document.querySelector("[role='dialog']") as unknown as HTMLElement | null;
 
+test("a mounted reply keeps its resolved chip across attachment cache pressure", async () => {
+  const items = [prompt("Which capture?"), reply(A)];
+  await render(items);
+  assert.equal(chips(reply$())[0]?.dataset.artifactId, A);
+  const attachments = Array.from({ length: 600 }, (_, index) =>
+    attached(shot("art_" + String(index).padStart(12, "0"))));
+  await act(async () => {
+    root!.render(<EventTimeline items={[...items, ...attachments]} historyKey="session_1:0" artifactSessionId="session_1" />);
+  });
+  assert.equal(chips(reply$())[0]?.dataset.artifactId, A);
+  assert.deepEqual(listed, [undefined], "eviction does not cause a list-read loop");
+});
+
 test("cited ids of the session's artifacts become chips; others, and fenced code, stay as written", async () => {
   nextId = 1;
   await render([

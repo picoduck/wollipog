@@ -7,6 +7,7 @@ import type {
   RunnerView,
 } from "@wollipog/protocol";
 import {
+  customScheduleChildError, runnerSupportsProtocol,
   AUTOMATION_CHOOSE_ALTERNATE_INSTALLATION, AUTOMATION_CHOOSE_INSTALLATION,
   AUTOMATION_SAVED_ALTERNATE_INSTALLATION_UNAVAILABLE, AUTOMATION_SAVED_ALTERNATE_ORCHESTRATOR_INSTALLATION_UNAVAILABLE,
   AUTOMATION_SAVED_ALTERNATE_ROLE_INSTALLATION_UNAVAILABLE, AUTOMATION_SAVED_INSTALLATION_UNAVAILABLE,
@@ -34,6 +35,7 @@ import { agentOptions } from "./agent-options.js";
 import { useFeedback } from "./FeedbackProvider.js";
 import { FieldError } from "./FieldError.js";
 import { AutomationScheduleFields } from "./AutomationScheduleFields.js";
+import { authorityConfirmation } from "./AutomationOperations.js";
 import { AutomationCampaignFields, orchestratorProviderAccounts } from "./AutomationCampaignFields.js";
 import { automationProjectPlacement } from "../automation-project-placement.js";
 import { AutomationExpectedProviderAccount, providerAccountPreviewPlacement } from "./ProviderAccountSelection.js";
@@ -380,6 +382,19 @@ function AutomationEditorForm({
       alternateDriver: alternateAgent?.driver,
     });
     if (spec.action.kind === "create_session") {
+      const request = spec.action.request;
+      if (request.campaign?.controlMode === "custom") {
+        const targets = spec.runnerPolicy.kind === "alternate" ? [request, ...spec.runnerPolicy.targets] : [request];
+        for (const target of targets) {
+          const runner = runners.get(target.runnerId);
+          if (!runner) continue;
+          if (runner.protocolVersion != null && !runnerSupportsProtocol(runner.protocolVersion, "campaignBudgetAdmission")) {
+            throw new Error(`Update Wollipog on ${runner.displayName || runner.hostname} to support scheduled campaign limits.`);
+          }
+          const problem = customScheduleChildError(runner, request.orchestrator?.behavior ?? {});
+          if (problem) throw new Error(problem);
+        }
+      }
       const previous = editingSpec?.action.kind === "create_session" ? editingSpec.action : undefined;
       if (draft.primaryAgentTouched && previous?.installationBindings?.agent &&
           form.runnerId === previous.request.runnerId && form.agentId === previous.request.agentId &&
@@ -414,9 +429,15 @@ function AutomationEditorForm({
 
   // A field error moves focus to the field it marks (§8.5), which announces it.
   const rootRef = useRef<HTMLDivElement>(null);
+  const noticeRef = useRef<HTMLElement>(null);
   useLayoutEffect(() => {
-    if (!failure?.field) return;
-    rootRef.current?.querySelector<HTMLElement>('.automation-editor-form [aria-invalid="true"]')?.focus();
+    if (!failure) return;
+    const target = failure.field
+      ? rootRef.current?.querySelector<HTMLElement>('.automation-editor-form [aria-invalid="true"]')
+      : noticeRef.current;
+    target?.focus({ preventScroll: true });
+    // Keep the refusal above the sticky save bar.
+    target?.scrollIntoView?.({ block: failure.field ? "center" : "start" });
   }, [failure]);
 
   // Leaving with unsaved changes asks first (§8.6). Cancel and a finished create leave on purpose.
@@ -462,7 +483,7 @@ function AutomationEditorForm({
     try {
       spec = currentSpec();
     } catch (cause) {
-      const message = (cause as Error).message;
+      const message = cause instanceof Error && cause.message.trim() ? cause.message : "Check the automation settings and try again.";
       setFailure({
         field: cause instanceof AutomationFieldError ? cause.field
           : isAlternateTargetError(message, form) ? "fallbackRunner" : null,
@@ -470,6 +491,8 @@ function AutomationEditorForm({
       });
       return;
     }
+    const authority = authorityConfirmation(baseline.form, spec);
+    if (authority && !await confirm(authority)) return;
     setSaving(true);
     try {
       if (automation) {
@@ -492,7 +515,7 @@ function AutomationEditorForm({
         if (mounted.current) leaveTo(() => navigate({ name: "automations" }, { replace: true }));
       }
     } catch (cause) {
-      const message = (cause as Error).message;
+      const message = cause instanceof Error && cause.message.trim() ? cause.message : "Check your connection and try again.";
       if (mounted.current) setFailure({ field: isAlternateTargetError(message, form) ? "fallbackRunner" : null, message });
     } finally {
       if (mounted.current) setSaving(false);
@@ -704,7 +727,7 @@ function AutomationEditorForm({
             )}
             {form.actionKind === "create_session" && (
               <>
-                <AutomationCampaignFields form={form} runner={runners.get(form.runnerId)} accountPlacement={accountPlacement}
+                <AutomationCampaignFields form={form} savedCampaign={baseline.form.campaign} runner={runners.get(form.runnerId)} accountPlacement={accountPlacement}
                   onChange={next => setForm(() => next)} />
                 {(modelOptions.length > 0 || effortOptions.length > 0 || isManagedModelChoice(form.model)) && (
                   <div className="field-row">
@@ -937,16 +960,16 @@ function AutomationEditorForm({
           </section>
 
           {failure && !failure.field && (
-            <Notice tone="danger" details={failure.message}>
-              {isNew ? "This automation wasn't created." : "These changes weren't saved."} Fix what the details
-              below describe, then try again.
+            <Notice tone="danger" noticeRef={noticeRef} tabIndex={-1} role="alert"
+              title={isNew ? "Couldn't Create Automation" : "Couldn't Save Changes"}>
+              {failure.message}
             </Notice>
           )}
         </form>
         <SaveBar
           dirty={dirty || saving}
           busy={saving}
-          error={failure ? (isNew ? "Couldn't create the automation." : "Couldn't save the changes.") : null}
+          error={failure ? "Review the error above and try again." : null}
           alwaysShown={isNew}
           saveLabel={isNew ? "Create Automation" : "Save Changes"}
           discardLabel={isNew ? "Cancel" : "Discard"}

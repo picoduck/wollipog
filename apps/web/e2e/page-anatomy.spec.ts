@@ -194,7 +194,11 @@ test.describe("at 1440×900", () => {
     await page.keyboard.press(digit!.trim());
     const title = page.getByRole("heading", { level: 1, name: "Archived Sessions" });
     await expect(title).toBeFocused();
-    expect(await title.evaluate((element) => getComputedStyle(element).outlineStyle)).toBe("none");
+    // The lazy route's loading heading has the same name and receives focus first. Check the
+    // resolved page too: its commit replaces that heading and recovers focus onto the new one.
+    await expect(page.locator("[data-route-loading]")).toHaveCount(0);
+    await expect(title).toBeFocused();
+    await expect(title).toHaveCSS("outline-style", "none");
     await expect(page.getByRole("region", { name: "Archived Sessions", exact: true })).toBeVisible();
   });
 });

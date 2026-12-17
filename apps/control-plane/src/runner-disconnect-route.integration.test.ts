@@ -1,13 +1,16 @@
 import assert from "node:assert/strict";
-import { spawn, type ChildProcess } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { startControlPlaneProcess, type StartedControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
 import {
+  PROTOCOL_VERSION,
+  WOLLIPOG_AGENT_ACTOR_SESSION_HEADER,
+  type SessionSnapshot,
   type RunnerMetadata,
   type RunnerView,
   type SessionView,
@@ -71,41 +74,6 @@ class JsonInbox {
   }
 }
 
-async function reservePort(): Promise<number> {
-  const server = createServer();
-  await new Promise<void>((resolvePromise, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", resolvePromise);
-  });
-  const address = server.address();
-  assert.ok(address && typeof address === "object");
-  await new Promise<void>((resolvePromise, reject) => server.close((error) => error ? reject(error) : resolvePromise()));
-  return address.port;
-}
-
-async function stopChild(child: ChildProcess): Promise<void> {
-  if (child.exitCode !== null || child.signalCode !== null) return;
-  child.kill("SIGTERM");
-  const exited = new Promise<void>((resolvePromise) => child.once("exit", () => resolvePromise()));
-  if (await Promise.race([exited.then(() => true), delay(3_000).then(() => false)])) return;
-  child.kill("SIGKILL");
-  await Promise.race([exited, delay(3_000)]);
-}
-
-async function waitForHealth(baseUrl: string, child: ChildProcess, logs: () => string): Promise<void> {
-  for (let attempt = 0; attempt < 400; attempt++) {
-    if (child.exitCode !== null) throw new Error(`control plane exited early (${child.exitCode})\n${logs()}`);
-    try {
-      const response = await fetch(`${baseUrl}/healthz`);
-      if (response.ok) return;
-    } catch {
-      /* listen has not completed */
-    }
-    await delay(50);
-  }
-  throw new Error(`control plane did not become healthy\n${logs()}`);
-}
-
 async function waitForLog(logs: () => string, needle: string): Promise<void> {
   const deadline = Date.now() + 5_000;
   while (!logs().includes(needle)) {
@@ -119,7 +87,8 @@ async function openRegisteredRunner(
   runner: RunnerMetadata,
   token: string,
   protocolVersion: number,
-  liveSessionId: string,
+  liveSessionId: string | null,
+  snapshot?: SessionSnapshot,
 ): Promise<WebSocket> {
   const socket = new WebSocket(`${wsBase}/runner`);
   const inbox = new JsonInbox(socket);
@@ -132,9 +101,11 @@ async function openRegisteredRunner(
     token,
     protocolVersion,
     runner,
-    liveSessions: [liveSessionId],
+    liveSessions: liveSessionId ? [liveSessionId] : [],
+    sessionSnapshots: snapshot && [snapshot],
   }));
-  await inbox.take((message) => message.type === "registered");
+  const registered = await inbox.take((message) => message.type === "registered");
+  if (liveSessionId === null && snapshot) assert.deepEqual(registered.rootOrchestratorSessionIds, [snapshot.id]);
   return socket;
 }
 
@@ -224,8 +195,149 @@ function runnerMetadata(runnerId: string, workspaceId: string): RunnerMetadata {
   };
 }
 
+test("Orchestrator regains child access on live reconnect and after owner-admitted cold relaunch (#5188)", { timeout: 45_000 }, async (t) => {
+  const temp = mkdtempSync(join(tmpdir(), "wollipog-access-reconnect-"));
+  const databasePath = join(temp, "control-plane.db");
+  const runner = runnerMetadata("runner-access", "workspace");
+  runner.agents.push({ id: "planner", name: "Planner", driver: "codex-app-server", command: "codex",
+    args: [], env: {}, available: true, context: { kind: "native" } });
+  const { runnerId } = runner;
+  const now = Date.now();
+  const snapshot: SessionSnapshot = {
+    id: "root", title: "Orchestrator", driver: "codex-app-server", config: { permissionMode: "orchestrator" },
+    workspaceId: "workspace", agentId: "planner", status: "running", useWorktree: false, worktreePath: null,
+    preview: null, pendingApproval: null, tokensIn: 0, tokensOut: 0, costUsd: 0, seq: 0, createdAt: now, updatedAt: now,
+  };
+  let cp: StartedControlPlaneProcess | undefined;
+  let socket: WebSocket | undefined;
+  t.after(async () => {
+    socket?.close();
+    await cp?.stop();
+    rmSync(temp, { recursive: true, force: true });
+  });
+  const db = ControlPlaneDb.open(databasePath);
+  try {
+    const local = db.localIdentityContext();
+    db.createDevice({ id: "device_access", name: "Owner", tokenHash: hashToken(OWNER_TOKEN), now });
+    db.registerRunner(runner, now, PROTOCOL_VERSION);
+    db.issueRunnerCredential({
+      credentialId: "rcred_73000000000000000000000000000000", runnerId, organizationId: local.organizationId,
+      ownerKind: "organization", ownerId: local.organizationId, label: "Fixture", tokenHash: hashToken(MODERN_TOKEN),
+      createdByUserId: local.userId, now, expiresAt: now + 60_000,
+    });
+    db.createSession({ ...snapshot, runnerId, role: "orchestrator", now });
+    db.createSession({ ...snapshot, id: "child", parentSessionId: "root", title: "Child", runnerId, now });
+  } finally { db.close(); }
+  cp = await startControlPlaneProcess({ cwd: REPO_ROOT, env: { PATH: process.env.PATH, HOME: temp, CONTROL_PLANE_DB: databasePath } });
+  const { origin, wsOrigin } = cp;
+  const connect = () => openRegisteredRunner(wsOrigin, runner, MODERN_TOKEN, PROTOCOL_VERSION, "root", snapshot);
+  const access = async (token: string) => (await fetch(origin + "/api/compatibility", {
+    headers: { authorization: "Bearer " + token, [WOLLIPOG_AGENT_ACTOR_SESSION_HEADER]: "root" },
+  })).status;
+  const ownerView = async () => (await (await fetch(origin + "/api/sessions/root", {
+    headers: { authorization: "Bearer " + OWNER_TOKEN },
+  })).json() as { session: SessionView }).session;
+  const ownerSummary = async () => {
+    const response = await fetch(origin + "/api/sessions", { headers: { authorization: "Bearer " + OWNER_TOKEN } });
+    const { sessions } = await response.json() as { sessions: SessionView[] };
+    const root = sessions.find((session) => session.id === "root");
+    assert.ok(root);
+    return root;
+  };
+  const readChild = async (token: string) => {
+    const response = await fetch(origin + "/api/sessions/child", {
+      headers: { authorization: "Bearer " + token, [WOLLIPOG_AGENT_ACTOR_SESSION_HEADER]: "root" },
+    });
+    assert.equal(response.status, 200);
+    assert.equal((await response.json() as { session: SessionView }).session.id, "child");
+  };
+  const register = async (token: string, recovery?: "refused" | "reconnect", retry = false) => {
+    const inbox = new JsonInbox(socket!);
+    socket!.send(JSON.stringify({ type: "agent_control_credential", sessionId: "root", tokenHash: hashToken(token), recovery }));
+    const answer = await inbox.take((m) => m.type === "agent_control_credential_registered");
+    assert.equal(answer.retryAfterRoleConversion, retry || undefined);
+    return answer.accepted;
+  };
+  socket = await connect();
+  await waitForRouteState(origin, runnerId, "root", "", { sessionStatus: "running" });
+  assert.equal(await access("fixture"), 401);
+  assert.equal((await ownerView()).agentControlRefused, undefined, "an actor header is not evidence");
+  assert.equal(await register("fixture", "refused"), true);
+  assert.equal((await ownerView()).agentControlRefused, true);
+  assert.equal(await access("fixture"), 200);
+  assert.equal((await ownerView()).agentControlRefused, undefined);
+  await readChild("fixture");
+  socket.close();
+  await closed(socket);
+  await waitForRouteState(origin, runnerId, "root", "", { sessionStatus: "stopped" });
+  assert.equal(await access("fixture"), 401);
+  assert.equal((await ownerView()).agentControlRefused, true, "a verified refusal survives the disconnect");
+  // Model loss of the binding so a successful child read requires re-registration.
+  const storage = new DatabaseSync(databasePath);
+  try {
+    assert.equal(storage.prepare("DELETE FROM agent_control_credentials WHERE session_id='root'").run().changes, 1);
+  } finally { storage.close(); }
+  socket = await connect();
+  await waitForRouteState(origin, runnerId, "root", "", { sessionStatus: "running" });
+  assert.equal(await access("fixture"), 401);
+  assert.equal(await register("fixture", "reconnect"), true);
+  assert.equal((await ownerSummary()).agentControlRefused, true, "registration alone cannot clear the Inbox warning");
+  await readChild("fixture");
+  assert.equal((await ownerSummary()).agentControlRefused, undefined);
+  assert.equal(await access("fixture"), 200);
+  assert.equal(await register("previous", "refused"), false);
+  assert.equal(await access("previous"), 401);
+  assert.equal(await access("fixture"), 200);
+  const conversion = ControlPlaneDb.open(databasePath);
+  try {
+    conversion.beginSessionRoleConversion({
+      type: "prepare_session_role", sessionId: "root", requestId: "request", conversionId: "conversion",
+      expectedRole: "orchestrator", targetRole: "normal", permissionMode: null, command: "fixture", args: [],
+    }, undefined, Date.now());
+    assert.equal(await access("fixture"), 401);
+    assert.equal(await register("fixture", "refused", true), false);
+    assert.equal(await register("previous", "reconnect"), false);
+    conversion.abandonSessionRoleConversion("root", "conversion");
+    assert.equal(await register("fixture", "refused"), true);
+    assert.equal(await access("fixture"), 200);
+  } finally { conversion.close(); }
+
+  // A replacement runner reports no live provider. Drive the owner action through the
+  // same HTTP route as the Inbox, then emulate the admitted launch on the fixture socket.
+  socket.close();
+  await closed(socket);
+  await waitForRouteState(origin, runnerId, "root", "", { sessionStatus: "stopped" });
+  socket = await openRegisteredRunner(wsOrigin, runner, MODERN_TOKEN, PROTOCOL_VERSION, null,
+    { ...snapshot, status: "idle" });
+  await waitForRouteState(origin, runnerId, "root", "", { sessionStatus: "idle" });
+  const inbox = new JsonInbox(socket);
+  const recovery = { requestId: "runner-recovery:fixture", kind: "runner_recovery",
+    title: "Relaunch Orchestrator After Runner Restart",
+    options: [{ optionId: "relaunch", name: "Relaunch Orchestrator", kind: "allow_once" }] };
+  socket.send(JSON.stringify({ type: "session_runtime_updated",
+    snapshot: { ...snapshot, status: "input_required", pendingApproval: recovery } }));
+  await waitForRouteState(origin, runnerId, "root", "", { sessionStatus: "input_required" });
+  assert.equal((await ownerSummary()).pendingApproval?.requestId, recovery.requestId);
+  const relaunch = (token: string) => fetch(origin + "/api/sessions/root/approve", {
+    method: "POST", headers: { authorization: "Bearer " + token, "content-type": "application/json",
+      ...(token === OWNER_TOKEN ? {} : { [WOLLIPOG_AGENT_ACTOR_SESSION_HEADER]: "root" }) },
+    body: JSON.stringify({ requestId: recovery.requestId, optionId: "relaunch" }),
+  });
+  assert.equal((await relaunch("fixture")).status, 401);
+  assert.equal((await ownerView()).pendingApproval?.requestId, recovery.requestId);
+  const approve = await relaunch(OWNER_TOKEN);
+  assert.ok(approve.ok, await approve.text());
+  const launch = await inbox.take((m) => m.type === "start_session");
+  assert.equal((launch.spec as JsonObject).sessionId, "root");
+  assert.equal(await register("replacement"), true);
+  socket.send(JSON.stringify({ type: "session_runtime_updated", snapshot }));
+  await waitForRouteState(origin, runnerId, "root", "", { sessionStatus: "running" });
+  await readChild("replacement");
+  assert.equal(await access("fixture"), 401);
+  assert.equal((await ownerView()).pendingApproval, null);
+});
+
 test("real /runner disconnect applies protocol-gated cleanup and ignores a replaced socket", { timeout: 45_000 }, async (t) => {
-  const port = await reservePort();
   const temp = mkdtempSync(join(tmpdir(), "wollipog-runner-disconnect-"));
   const databasePath = join(temp, "control-plane.db");
   const modernRunner = runnerMetadata("runner-modern-disconnect", "workspace-modern-disconnect");
@@ -271,33 +383,26 @@ test("real /runner disconnect applies protocol-gated cleanup and ignores a repla
   }
   seed.close();
 
-  let output = "";
-  const child = spawn(process.execPath, ["--import", "tsx", "apps/control-plane/src/index.ts"], {
-    cwd: REPO_ROOT,
-    env: {
-      ...process.env,
-      CONTROL_PLANE_HOST: "127.0.0.1",
-      CONTROL_PLANE_PORT: String(port),
-      CONTROL_PLANE_DB: databasePath,
-    },
-    stdio: ["ignore", "pipe", "pipe"],
-    windowsHide: true,
-  });
-  const capture = (chunk: unknown) => { output = (output + String(chunk)).slice(-32_768); };
-  child.stdout?.on("data", capture);
-  child.stderr?.on("data", capture);
   const sockets = new Set<WebSocket>();
+  let cp: StartedControlPlaneProcess | undefined;
   t.after(async () => {
     for (const socket of sockets) {
       if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) socket.close();
     }
-    await stopChild(child);
+    await cp?.stop();
     rmSync(temp, { recursive: true, force: true });
   });
+  cp = await startControlPlaneProcess({
+    cwd: REPO_ROOT,
+    env: {
+      ...process.env,
+      CONTROL_PLANE_DB: databasePath,
+    },
+    timeoutMs: 20_000,
+  });
 
-  const httpBase = `http://127.0.0.1:${port}`;
-  const wsBase = `ws://127.0.0.1:${port}`;
-  await waitForHealth(httpBase, child, () => output);
+  const httpBase = cp.origin;
+  const wsBase = cp.wsOrigin;
 
   const firstModern = await openRegisteredRunner(
     wsBase,
@@ -324,7 +429,7 @@ test("real /runner disconnect applies protocol-gated cleanup and ignores a repla
   );
   sockets.add(replacementModern);
   await firstModernClosed;
-  await waitForLog(() => output, `stale socket closed for ${modernRunner.runnerId}`);
+  await waitForLog(cp.logs, `stale socket closed for ${modernRunner.runnerId}`);
   assert.deepEqual(
     await readRouteState(httpBase, modernRunner.runnerId, "session-modern-disconnect", "shell-modern-disconnect"),
     { runnerStatus: "online", sessionStatus: "idle", shellStatus: "running" },

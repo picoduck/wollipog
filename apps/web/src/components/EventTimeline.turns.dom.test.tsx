@@ -3,7 +3,10 @@ import { test } from "node:test";
 import React, { act, useRef } from "react";
 import { createRoot } from "react-dom/client";
 import { Window } from "happy-dom";
-import type { TimelineItem } from "../timeline.js";
+import type { SessionEvent } from "@wollipog/protocol";
+import { TimelineBuilder, timelineSnapshotDelta, type TimelineItem } from "../timeline.js";
+import { useFoldedTimelineTail } from "./live-timeline-tail.js";
+import { observeRenderProbe, TIMELINE_ROW_PROBE } from "./render-probe.js";
 import { installDomTestCleanup } from "../dom-test-cleanup.js";
 import { EventTimeline } from "./EventTimeline.js";
 
@@ -11,9 +14,17 @@ import { EventTimeline } from "./EventTimeline.js";
 // padding, as a browser's border box does, so the list's committed row positions are exactly the
 // rhythm the transcript asks for.
 const domWindow = new Window({ url: "http://localhost/" });
-class NoopResizeObserver {
-  observe() {}
-  unobserve() {}
+const rowMeasurements = new WeakMap<Element, () => void>();
+class RowResizeObserver {
+  constructor(private callback: ResizeObserverCallback) {}
+  observe(target: HTMLElement) {
+    if (!isRow(target)) return;
+    rowMeasurements.set(target, () => {
+      const entry = { target, borderBoxSize: [{ blockSize: rowHeight(target) }] } as unknown as ResizeObserverEntry;
+      this.callback([entry], this as unknown as ResizeObserver);
+    });
+  }
+  unobserve(target: HTMLElement) { rowMeasurements.delete(target); }
   disconnect() {}
 }
 for (const [name, value] of Object.entries({
@@ -27,9 +38,11 @@ for (const [name, value] of Object.entries({
   MutationObserver: domWindow.MutationObserver,
   React,
   IS_REACT_ACT_ENVIRONMENT: true,
-  ResizeObserver: NoopResizeObserver,
+  ResizeObserver: RowResizeObserver,
+  requestAnimationFrame: domWindow.requestAnimationFrame.bind(domWindow),
+  cancelAnimationFrame: domWindow.cancelAnimationFrame.bind(domWindow),
 })) Object.defineProperty(globalThis, name, { configurable: true, writable: true, value });
-Object.defineProperty(domWindow, "ResizeObserver", { configurable: true, writable: true, value: NoopResizeObserver });
+Object.defineProperty(domWindow, "ResizeObserver", { configurable: true, writable: true, value: RowResizeObserver });
 
 const { cleanup } = installDomTestCleanup(domWindow);
 
@@ -63,11 +76,11 @@ const turn = (base: number, number: number): TimelineItem[] => [
 ];
 const threeTurns: TimelineItem[] = [...turn(10, 1), ...turn(20, 2), ...turn(30, 3)];
 
-function Reader({ items, sessionActive }: { items: TimelineItem[]; sessionActive: boolean }) {
+function Reader({ items, sessionActive, ariaLabel }: { items: TimelineItem[]; sessionActive: boolean; ariaLabel?: string }) {
   const scrollRef = useRef<HTMLDivElement>(null);
   return (
     <div ref={scrollRef} className="detail-scroll" style={{ height: READER_HEIGHT, overflow: "auto" }}>
-      <EventTimeline items={items} sessionActive={sessionActive} scrollRef={scrollRef} historyKey="turns" />
+      <EventTimeline ariaLabel={ariaLabel} items={items} sessionActive={sessionActive} scrollRef={scrollRef} historyKey="turns" />
     </div>
   );
 }
@@ -82,8 +95,75 @@ async function mount(items: TimelineItem[], sessionActive: boolean) {
   const rows = [...container.querySelectorAll<HTMLElement>("[data-virtual-row]")]
     .sort((left, right) => Number(left.dataset.index) - Number(right.dataset.index));
   cleanup(() => act(async () => root.unmount()));
-  return { container, rows };
+  const update = (next: TimelineItem[], active: boolean) =>
+    act(async () => root.render(<Reader ariaLabel="Updated" items={next} sessionActive={active} />));
+  return { container, rows, update };
 }
+
+test("a cited artifact on the final row does not invalidate it on list renders", async () => {
+  const reply: TimelineItem[] = [{ kind: "agent_message", id: 9, text: "See art_123456789abc" }];
+  let renders = 0;
+  cleanup(observeRenderProbe(`${TIMELINE_ROW_PROBE}:9`, () => { renders++; }));
+  const { update } = await mount(reply, false);
+  assert.ok(renders > 0);
+  const before = renders;
+  await update(reply, false);
+  assert.equal(renders, before);
+});
+
+test("the final turn refreshes its footer and virtual spacing after streaming", async () => {
+  const builder = new TimelineBuilder();
+  let seq = 0;
+  function push(payload: Parameters<typeof builder.push>[0]["payload"]) {
+    builder.push({ id: ++seq, seq, ts: at(seq), sessionId: "fixture", payload });
+    return builder.snapshot();
+  }
+  push({ kind: "user_message", text: "Go" });
+  const { container, update } = await mount(push({ kind: "agent_message", text: "One" }), true);
+  for (const text of [" two", " three"]) await update(push({ kind: "agent_message", text }), true);
+  assert.equal(container.querySelectorAll(".tl-turn-footer").length, 0);
+  await update(builder.snapshot(), false);
+  const footer = container.querySelector(".tl-turn-footer")!;
+  assert.equal(footer.querySelector("time")?.getAttribute("datetime"), new Date(at(seq)).toISOString());
+  const copied: string[] = [];
+  Object.defineProperty(domWindow.navigator, "clipboard", {
+    configurable: true, value: { writeText: async (text: string) => { copied.push(text); } },
+  });
+  await act(async () => footer.querySelector<HTMLButtonElement>("[aria-label='Copy Response']")!.click());
+  assert.deepEqual(copied, ["One two three"]);
+  await update(push({ kind: "user_message", text: "Next" }), true);
+  const rows = container.querySelectorAll<HTMLElement>("[data-virtual-row]");
+  assert.equal(rows[1]!.style.paddingBottom, "32px");
+  await act(async () => { rowMeasurements.get(rows[1]!)!(); });
+  assert.equal(rowTop(rows[2]!) - rowTop(rows[1]!) - CONTENT_HEIGHT, 32);
+});
+
+test("live folds publish exactly the changed slots against the preceding snapshot", async () => {
+  const event = (seq: number, payload: SessionEvent["payload"]): SessionEvent =>
+    ({ id: seq, seq, ts: at(seq), sessionId: "fixture", payload });
+  const derived = [event(1, { kind: "user_message", text: "Go" }), event(2, { kind: "agent_message", text: "One" })];
+  const builder = new TimelineBuilder();
+  for (const item of derived) builder.push(item);
+  const items = builder.snapshot();
+  let result = items;
+  function Probe({ live }: { live: SessionEvent[] }) {
+    result = useFoldedTimelineTail(items, derived, live);
+    return null;
+  }
+  const root = createRoot(domWindow.document.createElement("div") as unknown as HTMLElement);
+  cleanup(() => act(async () => root.unmount()));
+  let live = derived;
+  await act(async () => root.render(<Probe live={live} />));
+  for (const text of [" two", " three"]) {
+    const previous = result;
+    live = [...live, event(live.length + 1, { kind: "agent_message", text })];
+    await act(async () => root.render(<Probe live={live} />));
+    const delta = timelineSnapshotDelta(result)!;
+    assert.equal(delta.previous, previous);
+    assert.deepEqual(delta.dirtyIndexes, [1]);
+    assert.deepEqual(delta.dirtyIndexes, result.flatMap((item, i) => item === previous[i] ? [] : [i]));
+  }
+});
 
 test("rows inside a turn are 12px apart and each new turn opens 32px below the previous footer", async () => {
   const { container, rows } = await mount(threeTurns, false);

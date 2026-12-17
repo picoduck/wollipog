@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { spawnSync } from "@wollipog/test-support/bounded-child-process";
 import type { DurableSessionCommand, DurableSessionCommandMessage, StartSessionMessage } from "@wollipog/protocol";
 import { DurableCommandStore, durableCommandPayloadDigest } from "./durable-command-store.js";
 
@@ -41,6 +42,67 @@ function message(
     ...overrides,
   };
 }
+
+test("a constructor losing receipt-key publication uses the complete peer key", () => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-command-key-publication-"));
+  try {
+    // Isolate the builtin hook from other tests; the real link must produce EEXIST.
+    const code = `
+      import assert from "node:assert/strict";
+      import fs from "node:fs";
+      import { syncBuiltinESMExports } from "node:module";
+      import { join } from "node:path";
+      import { DurableCommandStore } from ${JSON.stringify(new URL("./durable-command-store.ts", import.meta.url).href)};
+
+      const root = ${JSON.stringify(root)};
+      const file = join(root, "receipt-hmac.key");
+      const originalLink = fs.linkSync;
+      let peerKey;
+      let collisions = 0;
+      assert.equal(fs.existsSync(file), false);
+      fs.linkSync = (source, destination) => {
+        if (destination !== file) return originalLink(source, destination);
+        assert.equal(fs.existsSync(file), false, "publication follows the missing-key check");
+        const candidate = fs.readFileSync(source);
+        assert.equal(candidate.length, 32, "candidate is complete before publication");
+        // Guarantee distinct keys without depending on random-byte collisions.
+        peerKey = Buffer.from(candidate.map(byte => byte ^ 0xff));
+        fs.writeFileSync(file, peerKey, { flag: "wx", mode: 0o600 });
+        try {
+          return originalLink(source, destination);
+        } catch (error) {
+          assert.equal(error.code, "EEXIST");
+          collisions++;
+          throw error;
+        }
+      };
+      syncBuiltinESMExports();
+      let losing;
+      try {
+        losing = new DurableCommandStore(root, { ownerId: "loser", now: () => 1 });
+      } finally {
+        fs.linkSync = originalLink;
+        syncBuiltinESMExports();
+      }
+      assert.equal(collisions, 1, "constructor lost the actual no-replace link");
+      assert.deepEqual(fs.readFileSync(file), peerKey);
+      assert.deepEqual(fs.readdirSync(root).filter(name => name.endsWith(".tmp")), [], "constructor removes its temporary key");
+      const envelope = ${JSON.stringify(message())};
+      assert.equal(losing.claim(envelope).kind, "new");
+      const later = new DurableCommandStore(root, { ownerId: "later", now: () => 1 });
+      assert.equal(later.claim(envelope).kind, "duplicate", "retry uses the published peer key");
+      assert.deepEqual(fs.readFileSync(file), peerKey, "later store preserves the peer key");
+      assert.deepEqual(fs.readdirSync(root).filter(name => name.endsWith(".tmp")), []);
+    `;
+    const child = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "--eval", code], {
+      encoding: "utf8",
+    });
+    assert.ifError(child.error);
+    assert.equal(child.status, 0, child.stderr || child.stdout);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 for (const rejected of [false, true]) {
   test(`durable async steering ${rejected ? "confirmed refusal remains replayable" : "interrupted delivery is never replayed"}`, () => {

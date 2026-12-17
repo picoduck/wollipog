@@ -2,13 +2,17 @@ import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
+import {
+  startControlPlaneProcess,
+  stopControlPlaneProcess,
+  type StartedControlPlaneProcess,
+} from "@wollipog/test-support/control-plane-process";
 import { hashToken } from "./auth.js";
 import { ATTACHED_DB_BUSY_TIMEOUT_MS, ControlPlaneDb } from "./db.js";
 import {
@@ -25,41 +29,6 @@ const RUNNER_ID = "runner-hook-route";
 const CURRENT_RUNNER_ID = "runner-hook-route-current";
 const WORKSPACE_ID = "workspace-hook-route";
 const HOOK_TOKEN = "mamh_exact_session_secret";
-
-async function reservePort(): Promise<number> {
-  const server = createServer();
-  await new Promise<void>((resolvePromise, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", resolvePromise);
-  });
-  const address = server.address();
-  assert.ok(address && typeof address === "object");
-  await new Promise<void>((resolvePromise, reject) =>
-    server.close((error) => error ? reject(error) : resolvePromise()));
-  return address.port;
-}
-
-async function stopChild(child: ChildProcess): Promise<void> {
-  if (child.exitCode !== null || child.signalCode !== null) return;
-  child.kill("SIGTERM");
-  await Promise.race([
-    new Promise<void>((resolvePromise) => child.once("exit", () => resolvePromise())),
-    delay(3_000),
-  ]);
-}
-
-async function waitForHealth(port: number, logs: () => string): Promise<void> {
-  const deadline = Date.now() + 15_000;
-  while (Date.now() < deadline) {
-    try {
-      if ((await fetch(`http://127.0.0.1:${port}/healthz`)).ok) return;
-    } catch {
-      // Startup races are expected.
-    }
-    await delay(50);
-  }
-  throw new Error(`control plane did not become healthy:\n${logs()}`);
-}
 
 function seed(database: string): void {
   const db = ControlPlaneDb.open(database);
@@ -142,26 +111,20 @@ function seed(database: string): void {
 test("real policy-hook route enforces the per-session credential, lifecycle, driver, and route", async () => {
   const root = mkdtempSync(join(tmpdir(), "wollipog-hook-route-"));
   const database = join(root, "control-plane.db");
-  const port = await reservePort();
-  seed(database);
-  let logs = "";
-  const child = spawn(process.execPath, ["--import", "tsx", "apps/control-plane/src/index.ts"], {
-    cwd: REPO_ROOT,
-    env: {
-      ...process.env,
-      CONTROL_PLANE_HOST: "127.0.0.1",
-      CONTROL_PLANE_PORT: String(port),
-      CONTROL_PLANE_DB: database,
-      CONTROL_PLANE_LOCAL_TOKEN_FILE: join(root, "local-device.token"),
-    },
-    stdio: ["ignore", "pipe", "pipe"],
-    windowsHide: true,
-  });
-  child.stdout?.on("data", (chunk) => (logs += String(chunk)));
-  child.stderr?.on("data", (chunk) => (logs += String(chunk)));
+  let cp: StartedControlPlaneProcess | undefined;
   let hookChild: ChildProcess | null = null;
   try {
-    await waitForHealth(port, () => logs);
+    seed(database);
+    cp = await startControlPlaneProcess({
+      cwd: REPO_ROOT,
+      env: {
+        ...process.env,
+        CONTROL_PLANE_DB: database,
+        CONTROL_PLANE_LOCAL_TOKEN_FILE: join(root, "local-device.token"),
+      },
+      timeoutMs: 15_000,
+    });
+    const { port } = cp;
     const live = new DatabaseSync(database, { timeout: ATTACHED_DB_BUSY_TIMEOUT_MS });
     live.prepare(
       "UPDATE sessions SET status=CASE WHEN id='session-idle' THEN 'idle' ELSE 'running' END",
@@ -349,7 +312,7 @@ test("real policy-hook route enforces the per-session credential, lifecycle, dri
       }
       await delay(50);
     }
-    assert.ok(childApprovalId, `runner hook did not park an approval: ${hookStderr || logs}`);
+    assert.ok(childApprovalId, `runner hook did not park an approval: ${hookStderr || cp.logs()}`);
     assert.equal(hookChild.exitCode, null, "the same hook process stays alive while the manager decides");
 
     const childApproved = await fetch(`http://127.0.0.1:${port}/api/sessions/session-exact/approve`, {
@@ -381,8 +344,8 @@ test("real policy-hook route enforces the per-session credential, lifecycle, dri
       headers: { authorization: `Bearer ${HOOK_TOKEN}` },
     })).status, 401, "a hook token is not a general API credential");
   } finally {
-    if (hookChild) await stopChild(hookChild);
-    await stopChild(child);
+    if (hookChild) await stopControlPlaneProcess(hookChild);
+    await cp?.stop();
     rmSync(root, { recursive: true, force: true });
   }
 });

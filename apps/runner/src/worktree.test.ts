@@ -80,6 +80,18 @@ async function checkWithRewrittenHistory(
   }
 }
 
+test("GitHub lifecycle proof tolerates only owner and repository case differences (#5149)", () => {
+  const url = "https://github.com/PicoDuck/Wollipog/pull/701";
+  const parse = (actual: string) => parseWorktreePullRequestState(
+    JSON.stringify({ url: actual, state: "MERGED", headRefOid: "a".repeat(40) }), url);
+  assert.deepEqual(parse(url.toLowerCase()), { state: "merged", headOid: "a".repeat(40) });
+  for (const other of [
+    url.replace("PicoDuck", "other"), url.replace("Wollipog", "other"), url.replace("701", "702"),
+    url.replace("pull", "PULL"), url.replace("github.com", "github.com.example"), url + "?query",
+    url.replace("PicoDuck", "PicoDuc\u212a"), // Unicode Kelvin sign lowercases to ASCII k.
+  ]) assert.equal(parse(other), null, other);
+});
+
 test("change-request lifecycle parsing requires an exact forge URL and terminal vocabulary", () => {
   const url = "https://github.com/picoduck/wollipog/pull/701";
   const githubHead = "A".repeat(40);
@@ -6633,7 +6645,7 @@ test("cancelling automatic identity verification cannot publish or claim capacit
       dataDir, 1,
     );
     const internals = manager as unknown as {
-      persistedWorktreeFailure: (...args: unknown[]) => Promise<string | null>;
+      persistedWorktreeFailure: SessionManager["persistedWorktreeFailure"];
       admitted: Set<string>;
     };
     const originalProof = internals.persistedWorktreeFailure.bind(manager);
@@ -7190,6 +7202,62 @@ test("replay never retires the worktree a launch generation is preparing to use"
   }
 });
 
+for (const failRetry of [false, true]) {
+  test(failRetry
+    ? "a selection during launch isolation preserves both worktrees when the new sandbox fails"
+    : "a selection during launch isolation starts the provider only in the selected worktree",
+  { skip: !haveGit() }, async () => {
+    const root = mkdtempSync(join(tmpdir(), "wollipog-launch-selection-"));
+    const dataDir = join(root, "data");
+    const store = new SessionStore(join(dataDir, "sessions"));
+    const sessionId = "s_launch_selection";
+    const started: string[] = [];
+    const factory = () => ({
+      pid: 1, initialize: async () => {}, newSession: async (cwd: string) => { started.push(cwd); },
+      prompt: async () => "end_turn" as const, cancel: () => {}, dispose: () => {}, setConfig: () => {},
+      resolvePermission: () => false, agentSessionId: () => null,
+    });
+    const manager = new SessionManager(() => {}, () => {}, store, "runner", undefined, factory as never, dataDir, 1);
+    try {
+      const { repo } = initRepoWithOrigin(root);
+      let captured = "";
+      let selected = "";
+      const internals = manager as unknown as {
+        resolveLaunchIsolation: (meta: SessionMeta, cwd: string, ...rest: unknown[]) => unknown;
+      };
+      const resolveIsolation = internals.resolveLaunchIsolation.bind(manager);
+      internals.resolveLaunchIsolation = async (meta, cwd, ...rest) => {
+        if (!captured) {
+          // The launch has finalized its worktree but has not published a provider yet.
+          captured = cwd;
+          writeFileSync(join(captured, "draft"), "first");
+          selected = (await manager.requestWorktree(sessionId, {
+            baseRef: "HEAD", branch: "fix/selected-during-launch",
+          })).worktree.path;
+          writeFileSync(join(selected, "draft"), "second");
+        } else if (failRetry) {
+          throw new Error("selected worktree isolation failed");
+        }
+        return resolveIsolation(meta, cwd, ...rest);
+      };
+      assert.equal(await manager.start({
+        sessionId, workspaceId: "repo", workspacePath: repo, agentId: "claude",
+        command: "claude", args: [], env: {}, useWorktree: true, driver: "claude-code",
+        context: { kind: "native" },
+      }), !failRetry);
+      assert.notEqual(captured, selected);
+      assert.deepEqual(started, failRetry ? [] : [selected], "no provider should start in the stale sandbox");
+      assert.equal(store.readMeta(sessionId)?.worktreePath, selected);
+      assert.equal(store.readMeta(sessionId)?.status, failRetry ? "failed" : "idle");
+      assert.equal(readFileSync(join(captured, "draft"), "utf8"), "first");
+      assert.equal(readFileSync(join(selected, "draft"), "utf8"), "second");
+    } finally {
+      manager.shutdownAll();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+}
+
 test("replay never retires a launch's captured worktree after the selection moves on", { skip: !haveGit() }, async () => {
   const root = mkdtempSync(join(tmpdir(), "wollipog-replay-captured-path-"));
   const dataDir = join(root, "data");
@@ -7261,19 +7329,15 @@ test("replay never retires a launch's captured worktree after the selection move
 
     releaseIsolation();
     assert.equal(await launch, true);
-    // The launch started in the path it captured, so ownership passes straight from the launch
-    // generation to the live provider and the retirement stays deferred rather than converging.
+    // The launch releases A only after abandoning its preparation. The live provider owns B.
     assert.equal(
       (manager as unknown as { active: Map<string, { cwd: string }> }).active.get("s_captured_path")?.cwd,
-      captured.worktree.path);
+      advanced.worktree.path);
     await manager.reconcileWorktreePullRequests();
-    assert.equal(existsSync(captured.worktree.path), true,
-      "a live provider resident in the captured path keeps the retirement deferred");
-
-    // Only once that provider retires does the journal converge — with no second discard.
-    manager.stop("s_captured_path");
     await waitForCondition(() => !existsSync(captured.worktree.path),
-      "the captured path was never released once its provider retired");
+      "the explicit discard never completed after launch released its captured path");
+    assert.equal(existsSync(advanced.worktree.path), true);
+    manager.stop("s_captured_path");
     assert.equal(
       (manager as unknown as { launchingWorktreePaths: Map<string, unknown> }).launchingWorktreePaths.size,
       0,
@@ -7306,8 +7370,10 @@ test("a resuming launch claims its captured worktree just as a fresh start does"
       worktreePath: null, driver: "claude-code", command: "claude", args: [], env: {},
       context: { kind: "native" }, agentSessionId: "provider-session-id", status: "idle",
       title: "cleanup", config: {}, tokensIn: 0, tokensOut: 0, costUsd: 0, preview: null,
-      pendingApproval: null, seq: 1, createdAt: 1, updatedAt: 1,
+      pendingApproval: null, seq: 0, createdAt: 1, updatedAt: 1,
     });
+    store.appendEvent("s_resume_captured", { kind: "agent_message", text: "prior" });
+    store.flush("s_resume_captured");
     const captured = await manager.requestWorktree("s_resume_captured", {
       baseRef: "HEAD", branch: "fix/resume-captured-target",
     });
@@ -8205,7 +8271,7 @@ for (const [startInWorktree, switchDuringContinuation] of [
       const started = new Promise<void>((resolve) => { proofStarted = resolve; });
       const gate = new Promise<void>((resolve) => { releaseProof = resolve; });
       const internals = manager as unknown as {
-        persistedWorktreeFailure: (meta: SessionMeta, path: string, branch?: string) => Promise<string | null>;
+        persistedWorktreeFailure: SessionManager["persistedWorktreeFailure"];
       };
       const realProof = internals.persistedWorktreeFailure.bind(manager);
       let held = false;
@@ -9988,7 +10054,7 @@ test("a selection changed during live verification never sends in the old provid
     const internals = manager as unknown as {
       drain: (sessionId: string) => Promise<void>;
       rebindSelectedWorktree: (sessionId: string, entry: never) => Promise<void>;
-      persistedWorktreeFailure: (meta: SessionMeta, path: string, branch?: string) => Promise<string | null>;
+      persistedWorktreeFailure: SessionManager["persistedWorktreeFailure"];
     };
     const realDrain = internals.drain.bind(manager);
     let promptFinished = false;

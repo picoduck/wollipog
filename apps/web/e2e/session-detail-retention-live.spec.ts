@@ -1,12 +1,11 @@
 import { expect, test, type CDPSession, type Page } from "@playwright/test";
-import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { startControlPlaneProcess, type StartedControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
 import { defaultLocalDeviceTokenPath, loadOrCreateLocalDeviceToken } from "../../control-plane/src/local-device-credential.js";
 import { previewRetainers } from "./fixtures/heap-retainers.js";
 import { RETENTION_SESSION_COUNT, retentionPrompt, retentionSessionId, retentionSessionTitle, seedSessionRetention } from "./fixtures/session-retention-seed.js";
@@ -21,8 +20,7 @@ const evidenceDir = process.env.SESSION_RETENTION_EVIDENCE_DIR;
 let scratch: string;
 let base: string;
 let token: string;
-let child: ChildProcess | undefined;
-let logs = "";
+let controlPlane: StartedControlPlaneProcess | undefined;
 let assetSha256: string;
 
 // Playwright tracing snapshots inject their own DOM/style observers and can retain inspected
@@ -52,36 +50,19 @@ test.beforeAll(async ({}, info) => {
   const hash = createHash("sha256");
   for (const asset of assets) hash.update(asset).update("\0").update(readFileSync(join(dist, "assets", asset)));
   assetSha256 = hash.digest("hex");
-  const server = createServer();
-  await new Promise<void>((done, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", done); });
-  const address = server.address();
-  if (!address || typeof address === "string") throw new Error("no retention probe port");
-  const port = address.port;
-  await new Promise<void>((done, reject) => server.close(error => error ? reject(error) : done()));
-  base = `http://127.0.0.1:${port}`;
   // Use the current seed-compatible CP for every reference bundle. Only browser source changes;
   // the transport, complete synthetic event rows and measurements stay identical.
-  child = spawn(process.execPath, ["--import", "tsx", "apps/control-plane/src/index.ts"], {
-    cwd: root, env: { ...isolatedEnv(), CONTROL_PLANE_HOST: "127.0.0.1", CONTROL_PLANE_PORT: String(port),
-      CONTROL_PLANE_DB: databasePath, CONTROL_PLANE_USAGE_PRICING_URL: "off", WOLLIPOG_WEB_DIST: dist },
-    stdio: ["ignore", "pipe", "pipe"],
+  controlPlane = await startControlPlaneProcess({
+    cwd: root,
+    env: { ...isolatedEnv(), CONTROL_PLANE_DB: databasePath, CONTROL_PLANE_USAGE_PRICING_URL: "off", WOLLIPOG_WEB_DIST: dist },
+    timeoutMs: 20_000,
+    logLimit: 8_192,
   });
-  child.stdout?.on("data", data => { logs = (logs + String(data)).slice(-8_192); });
-  child.stderr?.on("data", data => { logs = (logs + String(data)).slice(-8_192); });
-  for (let attempt = 0; attempt < 400; attempt++) {
-    if (child.exitCode !== null) throw new Error(`isolated CP exited: ${logs}`);
-    try { if ((await fetch(`${base}/healthz`)).ok) return; } catch { /* starting */ }
-    await delay(50);
-  }
-  throw new Error(`isolated CP did not start: ${logs}`);
+  base = controlPlane.origin;
 });
 
 test.afterAll(async () => {
-  if (child && child.exitCode === null) {
-    child.kill("SIGTERM");
-    await Promise.race([new Promise<void>(done => child!.once("exit", () => done())), delay(5_000)]);
-    if (child.exitCode === null) { child.kill("SIGKILL"); await new Promise<void>(done => child!.once("exit", () => done())); }
-  }
+  if (controlPlane) await controlPlane.stop(5_000);
   if (scratch) rmSync(scratch, { recursive: true, force: true });
 });
 

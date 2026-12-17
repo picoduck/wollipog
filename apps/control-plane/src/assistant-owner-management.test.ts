@@ -176,6 +176,49 @@ test("runner capacity preserves revision checks and worktree refuses dirty retir
   } finally {h.db.close();}
 });
 
+test("branch recovery binds the incident and method to one confirmed owner request", async () => {
+  const h = harness();
+  try {
+    const name = "worktree_recover_branch";
+    const args = {sessionId: "unrelated", commandId: "restore", recoveryId: "wr-1", method: "switch_back"};
+    const sent: unknown[] = [];
+    h.hub.requestFromRunner = async (_runnerId, requestId, message) => {
+      sent.push(message);
+      return {type: "session_worktree_result", requestId, sessionId: "unrelated", operation: "recover_branch",
+        ok: false, error: "Worktree has uncommitted changes."};
+    };
+    const invalid = await h.call(name, {...args, commandId: "invalid", recoveryId: "x".repeat(129)});
+    assert.equal(invalid.receipt.status, "failed");
+    h.db.assistantConnections.configure(h.issued.connection.id, {operations: "all", projects: "all", destructiveConfirmation: "confirm"});
+    const preview = await h.call(name, args);
+    assert.equal(preview.confirmationRequired, true);
+    const confirmed = {...args, confirmationId: preview.confirmationId};
+    await assert.rejects(h.call(name, {...confirmed, method: "own_worktree"}), /confirmation/);
+    await assert.rejects(h.call(name, {...confirmed, recoveryId: "wr-2"}), /confirmation/);
+    assert.equal(sent.length, 0);
+    const refused = await h.call(name, confirmed);
+    assert.equal(refused.receipt.status, "failed");
+    assert.match(refused.body.error, /uncommitted/);
+    await h.call(name, confirmed);
+    assert.equal(sent.length, 1);
+    assert.deepEqual(sent[0], {type: "session_worktree", requestId: (sent[0] as {requestId: string}).requestId,
+      sessionId: args.sessionId, operation: "recover_branch", recoveryId: args.recoveryId, method: args.method});
+    const own = {...args, commandId: "own", method: "own_worktree"};
+    const ownPreview = await h.call(name, own);
+    h.hub.requestFromRunner = async (_runnerId, _requestId, message) => {
+      sent.push(message);
+      throw new Error("Runner reply lost");
+    };
+    const ownConfirmed = {...own, confirmationId: ownPreview.confirmationId};
+    assert.equal((await h.call(name, ownConfirmed)).receipt.status, "uncertain");
+    assert.equal((await h.call(name, ownConfirmed)).receipt.status, "uncertain");
+    assert.equal(sent.length, 2);
+    assert.equal((sent[1] as {method: string}).method, "own_worktree");
+    h.db.assistantConnections.configure(h.issued.connection.id, {operations: "all", projects: [h.second.id]});
+    await assert.rejects(h.call(name, {...args, commandId: "denied"}), /excluded/);
+  } finally {h.db.close();}
+});
+
 test("discard sends only server-derived patch candidates and omits them for old runners", async () => {
   const h = harness();
   try {

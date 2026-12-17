@@ -8,7 +8,6 @@ import {
   deriveGitPresentation,
   deriveHost,
   formatRemoteRefsAt,
-  displayBaseRef,
   fixChecksPrompt,
   formatGitOperation,
   legacyLocalGitFacts,
@@ -325,7 +324,6 @@ test("detached, rolling-skew, dirty overlaps, operation, and custom base copy re
     detail: "1 conflicted, 2 staged, 2 modified, 1 untracked",
     tone: "warning",
   });
-  assert.equal(displayBaseRef("refs/remotes/upstream/release/2026"), "upstream/release/2026");
   assert.equal(formatGitOperation("cherry_pick"), "Cherry-Pick in Progress");
 
   const detached = deriveGitPresentation({
