@@ -8,7 +8,7 @@ export async function sampleArtifactCheckbox(page: Page) {
   try {
     return await Promise.race([
       page.evaluate(async (classNames) => {
-        const input = document.querySelector<HTMLInputElement>('.ev-tile input[type="checkbox"]');
+        const input = document.querySelector<HTMLInputElement>('.request-dock .ev-tile input[type="checkbox"]');
         if (!input) return { missing: true };
         const before = input.getBoundingClientRect();
         await new Promise((done) => setTimeout(done, 50));

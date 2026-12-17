@@ -1,7 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 import { sampleArtifactCheckbox, withArtifactCheckboxDiagnostics } from "./remote-access-diagnostics.js";
 
-const checkbox = '<label class="ev-tile"><input type="checkbox">Reviewed</label>';
+const checkbox = '<div class="request-dock"><label class="ev-tile"><input type="checkbox">Reviewed</label></div>';
 
 test("checkbox diagnostics distinguish hidden, disabled, and intercepted controls without private content", async ({ page }) => {
   for (const [markup, expected] of [
@@ -41,6 +41,11 @@ test("interceptor identity includes bounded structural ancestors and excludes pr
     ],
   } } });
   expect(JSON.stringify(sample)).not.toMatch(/private|secret|https|modal-backdrop/);
+});
+
+test("diagnostics sample the checked dock rather than an earlier panel tile", async ({ page }) => {
+  await page.setContent('<div class="rpanel"><label class="ev-tile"><input type="checkbox" disabled></label></div>' + checkbox);
+  expect(await sampleArtifactCheckbox(page)).toMatchObject({ checkbox: { missing: false, disabled: false } });
 });
 
 test("checkbox failure logs one compact projection and rethrows the identical error", async ({ page }) => {
