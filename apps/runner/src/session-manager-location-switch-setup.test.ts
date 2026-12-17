@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { claudeProjectPathKey } from "./claude-background-work.js";
 import { SessionManager } from "./session-manager.js";
+import { parseLinuxProcStat } from "./posix-process-tree.js";
 import { shutdownLocationSwitchManagers, stopLocationSwitchManager } from "./test-support/location-switch-shutdown.js";
 import { SessionStore } from "./session-store.js";
 import { requestedSlot, requestedWorktreeBoundary, worktreeIdForPath, type WorktreeCleanupRecord } from "./worktree.js";
@@ -3074,20 +3075,34 @@ interface KeepInternals {
 }
 const keepInternalsOf = (h: Harness) => h.manager as unknown as KeepInternals;
 
+// An exited orphan retains its PID until its adopter reaps it. kill(pid, 0) still
+// succeeds for that zombie, although it can no longer run a setup server.
 const alive = (pid: number): boolean => {
   try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
+    const identity = parseLinuxProcStat(pid, readFileSync(`/proc/${pid}/stat`, "utf8"));
+    assert.ok(identity, `could not parse process ${pid}'s stat`);
+    return identity.state !== "Z" && identity.state !== "X";
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
   }
 };
+
+async function assertProcessEnded(pid: number): Promise<void> {
+  // spawnAgent starts boundary termination on close. Allow its asynchronous
+  // completion to become observable, without signalling from this assertion.
+  const deadline = performance.now() + 500;
+  while (alive(pid) && performance.now() < deadline) {
+    await new Promise<void>((resolve) => setTimeout(resolve, 10));
+  }
+  assert.equal(alive(pid), false, "the step's server ended with the step, before the request failed");
+}
 
 const keptNotices = (h: Harness) => errorText(h).filter((text) => /^Kept the (worktree|directory)/u.test(text));
 
 /** In docs, a request for `fix/other` whose activation fails while its removal is stuck, then a person
  * writes notes in it, so the rollback keeps it. `setup` is the request's setup step. */
-async function keptRequest(h: Harness, setup: unknown, beforeKeep?: (slot: string) => void) {
+async function keptRequest(h: Harness, setup: unknown, beforeKeep?: (slot: string) => void | Promise<void>) {
   git(h.docs, "checkout", "--quiet", "-b", "config-base");
   writeFileSync(join(h.docs, ".wollipog.json"), JSON.stringify({ version: 1, setup: [setup] }));
   git(h.docs, "add", ".wollipog.json");
@@ -3107,7 +3122,7 @@ async function keptRequest(h: Harness, setup: unknown, beforeKeep?: (slot: strin
   const slot = record!.worktreePath;
   const row = h.store.readMeta(h.sessionId)!.worktrees!.find((item) => item.path === slot)!;
   writeFileSync(join(slot, "notes.txt"), "a person's notes\n");
-  beforeKeep?.(slot);
+  await beforeKeep?.(slot);
   const before = files(slot);
   removal.free();
   dueLater(h);
@@ -3698,6 +3713,13 @@ test("deleting a session leaves a worktree whose retirement its switch overtook,
   });
 });
 
+test("setup process exit observation rejects a surviving process", async () => {
+  if (process.platform !== "linux") return;
+  assert.equal(alive(process.pid), true);
+  await assert.rejects(assertProcessEnded(process.pid), /the step's server ended with the step/u);
+  assert.equal(alive(process.pid), true, "observation never terminates the process under test");
+});
+
 // Not a behavior test: it records why a kept request has no setup process to stop. A setup step owns
 // no descendants past its own end (spawnAgent ends the step's whole boundary when it closes), and a
 // request reaches its activation only once every step has ended.
@@ -3710,9 +3732,9 @@ test("a request's setup leaves no process running once its step ends, so a kept 
       "['-e','setTimeout(()=>{},120000)'],{detached:true,stdio:'ignore'}).pid));process.exit(0)"] };
     let pid: number | undefined;
     try {
-      const { slot, before } = await keptRequest(h, server, () => {
+      const { slot, before } = await keptRequest(h, server, async () => {
         pid = Number(readFileSync(pidFile, "utf8"));
-        assert.equal(alive(pid), false, "the step's server ended with the step, before the request failed");
+        await assertProcessEnded(pid);
       });
       assert.deepEqual(journal(h), []);
       assert.ok(h.store.readMeta(h.sessionId)!.worktrees!.some((item) => item.path === slot), "the row stays");
