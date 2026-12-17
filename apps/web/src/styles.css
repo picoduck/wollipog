@@ -9431,6 +9431,12 @@ textarea {
   inset-inline-end: calc(100% + var(--space-1));
   bottom: 0;
 }
+/* The cluster hangs outside its stack, so a long message leaves room for it: on a phone the 80%
+   share alone would push Copy Message past the left edge (#5138). The room is its three small
+   buttons, their two gaps and its offset from the bubble. */
+.tl-row.user > .tl-message-stack:has(> .tl-user-actions) {
+  max-width: min(80%, calc(100% - 3 * var(--control-h-sm) - 3 * var(--space-1)));
+}
 .tl-user-actions,
 .tl-hover-action {
   opacity: 0;

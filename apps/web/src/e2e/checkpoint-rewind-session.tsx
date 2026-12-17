@@ -24,7 +24,8 @@ import { SessionDetail } from "../components/SessionDetail.js";
  * `?draft=<text>` puts a draft in the composer; `?fork=ambiguous` makes a fork's outcome uncertain
  * (a 504) and `?fork=hold` keeps it running; `?rewind=refused` makes the server refuse a rewind (a
  * 409); `?quarantine=fork|handoff` quarantines the
- * conversation with a recovery from Turn 2. Requests land in `document.body.dataset`
+ * conversation with a recovery from Turn 2; `?dense` makes it a long transcript of short turns that
+ * ends in a long, wrapped prompt (#5138). Requests land in `document.body.dataset`
  * (`navigated`, `rewound`, `forked`, `prompted`).
  */
 const params = new URLSearchParams(window.location.search);
@@ -34,6 +35,7 @@ const quarantine = params.get("quarantine");
 const forkMode = params.get("fork");
 const rewindMode = params.get("rewind");
 const draftText = params.get("draft");
+const dense = params.has("dense");
 
 const SESSION_ID = "checkpoint-rewind-session";
 
@@ -121,7 +123,18 @@ const session: SessionView = {
     : {}),
 } as SessionView;
 
-const payloads: SessionEvent["payload"][] = retryMode ? [
+const DENSE_LAST_PROMPT = "Refactor the session notice slot so that every composer error becomes one entry, "
+  + "ranked after the session's own conditions, and keep the focus order unchanged. ".repeat(4)
+  + "Then check " + "apps/web/src/components/".repeat(5) + "SessionNoticeSlot.tsx.";
+
+const densePayloads = [1, 2, 3, 4, 5, 6, 7].flatMap((turn) => [
+  { kind: "user_message", text: turn === 7 ? DENSE_LAST_PROMPT : `Check notice ${turn}.` },
+  { kind: "checkpoint", turn },
+  { kind: "agent_message", text: `Notice ${turn} is checked.`, final: true },
+  { kind: "conversation_checkpoint", turn },
+]) as SessionEvent["payload"][];
+
+const payloads: SessionEvent["payload"][] = dense ? densePayloads : retryMode ? [
   { kind: "user_message", text: "Continue the existing task after reloading the MCP configuration.", images: [] },
   { kind: "error", message: "prompt failed: Rate limit reached" },
 ] : [
