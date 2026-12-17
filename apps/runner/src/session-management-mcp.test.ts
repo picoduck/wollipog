@@ -2160,6 +2160,26 @@ test("get_session -> GET /api/sessions/:id", async () => {
   assert.equal(resultJson(result).session.id, "s_9");
 });
 
+test("get_session distinguishes an unconfigured review snapshot from a legacy session and omits private settings", async () => {
+  const snapshot = { reviewHarness: "codex", reviewModel: null, reviewEffort: "high",
+    reviewRoundBudget: 4, configured: false, source: "system_default" };
+  const child = { id: "s_child", reviewSettings: { reviewers: [] },
+    reviewPolicy: { ...snapshot, allowSameFamily: true, reviewers: [] } };
+  const { deps } = makeDeps(call => ({ status: 200, body: call.url.endsWith("/s_child")
+    ? { session: child } : { sessions: [child] } }));
+  const detail = resultJson(await callTool(deps, "get_session", { sessionId: child.id })).session;
+  assert.deepEqual(detail.reviewPolicy, snapshot);
+  assert.equal(Object.hasOwn(detail, "reviewSettings"), false);
+  const summary = resultJson(await callTool(deps, "list_sessions", {})).sessions[0];
+  assert.equal(Object.hasOwn(summary, "reviewPolicy"), false);
+
+  for (const legacy of [{}, { reviewPolicy: null }]) {
+    const { deps } = makeDeps(() => ({ status: 200, body: { session: { id: "legacy", ...legacy } } }));
+    const session = resultJson(await callTool(deps, "get_session", { sessionId: "legacy" })).session;
+    assert.equal(Object.hasOwn(session, "reviewPolicy"), false);
+  }
+});
+
 test("campaign tools read policy state, deduplicate follow-ups, and verify exact reports", async () => {
   const campaign = {
     status: "waiting_human",

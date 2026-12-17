@@ -36,6 +36,7 @@ import {
   type SessionWaitReport,
   type SessionWaitReportTarget,
   type SessionStatus,
+  type SessionReviewPolicySnapshot,
   type UiEvidenceReviewDelivery,
 } from "@wollipog/protocol";
 import { contextGhRunner, type GhRunner } from "./campaign-forge-status.js";
@@ -1103,6 +1104,23 @@ const CAPACITY_RECOVERY_ACTION: Record<RunnerCapacityBlocker["kind"], string> = 
   diagnostic_overflow: "Check the Machine's capacity status for more detail.",
 };
 
+/** Only creation and detail return launch choices. Never infer a missing snapshot from live settings. */
+function sessionLaunchChoices(s: Json) {
+  const policy: SessionReviewPolicySnapshot | undefined = s?.reviewPolicy;
+  return {
+    model: s?.model ?? null,
+    effort: s?.effort ?? null,
+    ...(policy ? { reviewPolicy: {
+      reviewHarness: policy.reviewHarness,
+      reviewModel: policy.reviewModel,
+      reviewEffort: policy.reviewEffort,
+      reviewRoundBudget: policy.reviewRoundBudget,
+      configured: policy.configured,
+      source: policy.source,
+    } } : {}),
+  };
+}
+
 /** Field-map a SessionView to the compact shape every session-returning tool shares. */
 function mapSession(s: Json): Json {
   const capacityWait: RunnerCapacityBlocker | undefined = s?.status === "queued" ? s.capacityWait : undefined;
@@ -2089,7 +2107,7 @@ export const TOOLS: McpTool[] = [
   },
   {
     name: "get_session",
-    description: "Get one session's full metadata by id, including any hold or runner capacity blocker that keeps its next turn from starting and the recovery action that clears it. tokensIn keeps the provider's meaning: Claude Code counts only uncached input while Codex includes cache reads, as tokensInIncludesCachedInput says. providerAccountRef names the session's account as an opaque reference that create_session accepts in providerAccountId.",
+    description: "Get one session's full metadata by id. When captured, reviewPolicy shows the reviewer settings at launch. Includes any hold or runner capacity blocker that keeps its next turn from starting and the recovery action that clears it. tokensIn keeps the provider's meaning: Claude Code counts only uncached input while Codex includes cache reads, as tokensInIncludesCachedInput says. providerAccountRef names the session's account as an opaque reference that create_session accepts in providerAccountId.",
     inputSchema: {
       type: "object",
       properties: { sessionId: { type: "string" } },
@@ -2114,8 +2132,7 @@ export const TOOLS: McpTool[] = [
                 workspaceName: s.workspaceName ?? null,
                 agentName: s.agentName ?? null,
                 driver: s.driver,
-                model: s.model ?? null,
-                effort: s.effort ?? null,
+                ...sessionLaunchChoices(s),
                 // The bound account as an opaque reference, never its id or label (#4508); a
                 // control plane older than that omits it, and so does a session with no account.
                 ...(typeof s.providerAccountRef === "string" ? { providerAccountRef: s.providerAccountRef } : {}),
@@ -4053,8 +4070,7 @@ export const TOOLS: McpTool[] = [
       return textResult({
         session: {
           ...mapSession(view),
-          model: view?.model ?? null,
-          effort: view?.effort ?? null,
+          ...sessionLaunchChoices(view),
           ...(view?.providerAccountSelection?.modelCompatibility === "unknown"
             ? { modelCompatibility: "unknown", modelNote: PROVIDER_ACCOUNT_MODEL_UNKNOWN_SENTENCE } : {}),
         },

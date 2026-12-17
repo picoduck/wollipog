@@ -421,7 +421,11 @@ or a fixed discovered choice (a round budget is 1–32). Automatic inherits the 
 complete project override, then personal settings, then built-in defaults. Fixed campaign fields
 take precedence. New campaigns carry `reviewPolicySnapshotVersion: 1`; each child's selected fields,
 including its concrete discovered model when available, are persisted atomically at launch and
-projected as `SessionView.reviewPolicy`. Later settings or campaign edits affect future children.
+projected as `SessionView.reviewPolicy`. The agent tools `create_session` and `get_session` return
+this snapshot under `session.reviewPolicy` so the parent can check the reviewer harness, model,
+effort, round budget, configuration status and source before review. An absent snapshot is omitted,
+which differs from a captured policy with `configured: false`. Later settings or campaign edits
+affect future children.
 Same-family consent is never frozen: admission rechecks the current user's effective project-over-user
 rule. Its explicit consent applies only when that rule selects the actual reviewer harness; a retained
 toggle on another harness cannot authorize a campaign override.

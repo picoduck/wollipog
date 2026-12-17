@@ -15,6 +15,7 @@ import {
   type ProviderAccountDefinition,
   type ResourceScope,
   type RunnerMetadata,
+  type SessionReviewPolicySnapshot,
 } from "@wollipog/protocol";
 import { hashToken } from "../../control-plane/src/auth.js";
 import { ControlPlaneDb } from "../../control-plane/src/db.js";
@@ -221,6 +222,49 @@ async function stack(t: TestContext, providerAccounts?: ProviderAccountDefinitio
       return listed.json!.runners as Array<{ runnerId: string; workspaces: Array<{ id: string }> }>;
     },
   };
+}
+
+for (const source of ["user_default", "project_override", "campaign_policy"] as const) {
+  test(`a Full Control parent can verify a child's launch reviewer before review (${source}, #5283)`, async (t) => {
+    const s = await stack(t);
+    const settings = (model: string, roundBudget: number) => ({
+      version: 1 as const, roundBudget, reviewers: [{
+        implementer: { driver: "claude-code" as const, agentId: AGENT, context: { kind: "native" as const } },
+        harness: "codex" as const, model, effort: "high", allowSameFamily: false,
+      }],
+    });
+    const db = ControlPlaneDb.attach(s.databasePath);
+    t.after(() => db.close());
+    db.reviewSettings.set(s.admin, null, settings("gpt-6.2-sol", 5));
+    if (source !== "user_default") db.reviewSettings.set(s.admin, s.projectId, settings("gpt-6.1-sol", 3));
+
+    const launch: FullControlLaunchRequest = { runnerId: RUNNER, workspaceId: WORKSPACE, issueNumbers: [12],
+      task: "Deliver issue 12", overrides: { session: { agentId: AGENT, config: { model: MODEL, permissionMode: "orchestrator" },
+        orchestrator: { behavior: { childModel: MODEL,
+          childHarness: { agentId: AGENT, driver: "claude-code", context: { kind: "native" } },
+          ...(source === "campaign_policy" ? { reviewRoundBudget: 2 } : {}) } } } } };
+    const checked = await s.human("/api/full-control-campaigns/preflight", launch);
+    assert.equal(checked.status, 200, JSON.stringify(checked.json));
+    const preflight = checked.json.preflight as CampaignLaunchPreflight;
+    const admitted = await s.human("/api/full-control-campaigns", { ...launch, requestId: "launch-5283", preflightDigest: preflight.digest });
+    assert.equal(admitted.status, 201, JSON.stringify(admitted.json));
+    const rootId = admitted.json.id as string;
+    await s.running(rootId, "the root starts");
+    const created = await s.tool(rootId, "create_session", { runnerId: RUNNER, workspaceId: WORKSPACE, agentId: AGENT,
+      prompt: "Implement issue 12", useWorktree: false });
+    assert.equal(created.isError, false, created.text);
+    const child = created.json!.session as { id: string; reviewPolicy?: SessionReviewPolicySnapshot };
+    const expected: SessionReviewPolicySnapshot = {
+      reviewHarness: "codex", reviewModel: source === "user_default" ? "gpt-6.2-sol" : "gpt-6.1-sol", reviewEffort: "high",
+      reviewRoundBudget: { user_default: 5, project_override: 3, campaign_policy: 2 }[source], configured: true, source,
+    };
+    assert.deepEqual(db.getSession(child.id)?.reviewPolicy, expected);
+    db.reviewSettings.set(s.admin, s.projectId, settings("another-model", 9));
+    const inspected = await s.tool(rootId, "get_session", { sessionId: child.id });
+    assert.equal(inspected.isError, false, inspected.text);
+    assert.deepEqual((inspected.json!.session as typeof child).reviewPolicy, expected);
+    assert.deepEqual(child.reviewPolicy, expected);
+  });
 }
 
 test("a Full Control root and its descendants reach the organization runner their Human can use, and nothing else (#2940)", {
