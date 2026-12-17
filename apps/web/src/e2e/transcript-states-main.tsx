@@ -280,6 +280,7 @@ declare global {
     __emptyOpeningRace: { emit: (seqs: number[]) => void; release: () => void; sequences: () => number[] };
     __renegotiatedOpening: {
       emit: (seqs: number[]) => void;
+      emitLiveOnly: (seqs: number[]) => void;
       busyElsewhere: () => void;
       idleElsewhere: () => void;
       switchTo: (sessionId: string) => void;
@@ -448,6 +449,11 @@ function EventSeeder() {
           durableTail = Math.max(durableTail, seq);
           dispatch({ type: "msg", msg: { type: "session_event", event } });
         }
+      },
+      // Live delivery only: no later read can return these rows, so the reader shows them only
+      // when it kept the copy that arrived live.
+      emitLiveOnly: (seqs) => {
+        for (const seq of seqs) dispatch({ type: "msg", msg: { type: "session_event", event: renegotiatedLog[seq - 1]! } });
       },
       // Another session starting or finishing work changes the busy set, so the live subscription
       // is replaced.

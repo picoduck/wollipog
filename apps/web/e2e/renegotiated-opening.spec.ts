@@ -55,9 +55,10 @@ for (const viewport of [{ width: 1280, height: 800 }, { width: 390, height: 844 
     test("a live row that lands after the opening response was assembled is kept once", async ({ page }) => {
       const reader = await openRunningSession(page, "/transcript-states-e2e.html?state=renegotiated-opening");
       // The server assembles the opening (the current turn through seq 63), then seq 64 reaches the
-      // browser live while that response is still in flight.
+      // browser live while that response is still in flight. Later reads cannot return seq 64, so
+      // only the copy that arrived live can show it.
       await page.evaluate(() => window.__renegotiatedOpening.capture());
-      await page.evaluate(() => window.__renegotiatedOpening.emit([64]));
+      await page.evaluate(() => window.__renegotiatedOpening.emitLiveOnly([64]));
       await page.evaluate(() => window.__renegotiatedOpening.release());
       // The opening window ends at its response's tail, so the newer row waits behind the reader's
       // later-activity control rather than being dropped.
