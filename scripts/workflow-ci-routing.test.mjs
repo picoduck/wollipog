@@ -7,6 +7,9 @@ import vm from "node:vm";
 import { spawnSync, execFileSync } from "@wollipog/test-support/bounded-child-process";
 import { computePrRoute, prRoute } from "./ci-pr-routing.mjs";
 
+// Allow scheduling headroom on loaded CI hosts while still bounding a hung shell.
+const SHELL_TIMEOUT_MS = 10_000;
+
 const workflow = readFileSync(".github/workflows/ci.yml", "utf8");
 const job = (id) => workflow.match(new RegExp(`^  ${id}:\\n[\\s\\S]*?(?=^  [\\w-]+:|$(?![\\s\\S]))`, "m"))?.[0];
 const expression = (text, key) => text.match(new RegExp(`^\\s+${key}: (.+)$`, "m"))?.[1];
@@ -87,7 +90,7 @@ test("the separate benchmark aggregate fails on every non-success dependency", (
   const keys = ["CHECKS_RESULT", "UNIT_RESULT", "BROWSER_RESULT", "WIN32_RESULT", "WEBKIT_RESULT", "DELEGATED_PIPELINE_RESULT"];
   const success = Object.fromEntries(keys.map((key) => [key, "success"]));
   for (const key of keys) for (const result of states) {
-    const run = spawnSync("bash", ["-c", shell], { env: { ...success, [key]: result }, encoding: "utf8", timeout: 1000 });
+    const run = spawnSync("bash", ["-c", shell], { env: { ...success, [key]: result }, encoding: "utf8", timeout: SHELL_TIMEOUT_MS });
     assert.ifError(run.error);
     assert.equal(run.status, result === "success" ? 0 : 1, `${key}/${result}`);
   }
@@ -100,7 +103,7 @@ test("reduced dispatch fails the literal protected aggregate even when every wor
     CHECKS_RESULT: "success", UNIT_RESULT: "success", BROWSER_RESULT: "success",
     WIN32_RESULT: "success", WEBKIT_RESULT: "success", DELEGATED_PIPELINE_RESULT: "success" };
   for (const value of ["true", "", "unexpected"]) {
-    const run = spawnSync("bash", ["-c", shell], { env: { ...success, BROWSER_BENCHMARK: value }, encoding: "utf8", timeout: 1000 });
+    const run = spawnSync("bash", ["-c", shell], { env: { ...success, BROWSER_BENCHMARK: value }, encoding: "utf8", timeout: SHELL_TIMEOUT_MS });
     assert.equal(run.status, 1);
     assert.match(run.stdout, /Reduced benchmark cannot satisfy the protected required check/);
   }
@@ -167,7 +170,7 @@ test("every gate and routing variable, mode and event keeps full coverage unless
 test("the actual aggregate requires an active plan's success and unambiguous output", () => {
   const shell = shellOf(job("check"), "Require Every Job to Have Succeeded");
   for (const variable of variables) for (const plan of states) for (const mode of ["", "full", "fast", "affected", "unknown"]) {
-    const run = spawnSync("bash", ["-c", shell], { encoding: "utf8", timeout: 1000, env: {
+    const run = spawnSync("bash", ["-c", shell], { encoding: "utf8", timeout: SHELL_TIMEOUT_MS, env: {
       BROWSER_BENCHMARK: "false", GATE_ENABLED: "false", GATE_RESULT: "skipped", GATE_MODE: "",
       ROUTING_SWITCH: variable, ROUTING_ENABLED: String(variable.toLowerCase() === "enabled"), PLAN_RESULT: plan, PLAN_MODE: mode,
       CHECKS_RESULT: "success", UNIT_RESULT: "success", BROWSER_RESULT: "success", WIN32_RESULT: "success", WEBKIT_RESULT: "success",
@@ -180,7 +183,7 @@ test("the actual aggregate requires an active plan's success and unambiguous out
   }
   for (const mode of ["full", "fast"]) for (const key of ["CHECKS_RESULT", "UNIT_RESULT", "BROWSER_RESULT", "WIN32_RESULT", "WEBKIT_RESULT", "DELEGATED_PIPELINE_RESULT"]) {
     for (const result of states.filter((state) => state !== "success")) {
-      const run = spawnSync("bash", ["-c", shell], { encoding: "utf8", timeout: 1000, env: {
+      const run = spawnSync("bash", ["-c", shell], { encoding: "utf8", timeout: SHELL_TIMEOUT_MS, env: {
         BROWSER_BENCHMARK: "false", GATE_ENABLED: "false", GATE_RESULT: "skipped", GATE_MODE: "",
         ROUTING_SWITCH: "enabled", ROUTING_ENABLED: "true", PLAN_RESULT: "success", PLAN_MODE: mode,
         CHECKS_RESULT: "success", UNIT_RESULT: "success", BROWSER_RESULT: "success", WIN32_RESULT: "success", WEBKIT_RESULT: "success",
@@ -198,7 +201,7 @@ test("the actual aggregate requires an admitted gate's success and unambiguous o
     BROWSER_BENCHMARK: "false", ROUTING_SWITCH: "", ROUTING_ENABLED: "false", PLAN_RESULT: "skipped", PLAN_MODE: "" };
   for (const gate of variables) for (const admitted of [true, false]) for (const result of states) {
     for (const mode of ["", "full", "fast", "affected", "unknown"]) {
-      const run = spawnSync("bash", ["-c", shell], { encoding: "utf8", timeout: 1000, env: {
+      const run = spawnSync("bash", ["-c", shell], { encoding: "utf8", timeout: SHELL_TIMEOUT_MS, env: {
         ...work, GATE_SWITCH: gate, GATE_ENABLED: String(admitted), GATE_RESULT: result, GATE_MODE: mode,
       } });
       assert.ifError(run.error);
@@ -209,7 +212,7 @@ test("the actual aggregate requires an admitted gate's success and unambiguous o
   }
   for (const mode of ["full", "fast"]) for (const key of ["CHECKS_RESULT", "UNIT_RESULT", "BROWSER_RESULT", "WIN32_RESULT", "WEBKIT_RESULT", "DELEGATED_PIPELINE_RESULT"]) {
     for (const result of states.filter((state) => state !== "success")) {
-      const run = spawnSync("bash", ["-c", shell], { encoding: "utf8", timeout: 1000, env: {
+      const run = spawnSync("bash", ["-c", shell], { encoding: "utf8", timeout: SHELL_TIMEOUT_MS, env: {
         ...work, GATE_SWITCH: "enabled", GATE_ENABLED: "true", GATE_RESULT: "success", GATE_MODE: mode, [key]: result,
       } });
       assert.ifError(run.error);
@@ -226,7 +229,7 @@ test("the actual gate shell checks exact casing before invoking Git or the gate"
     const stub = `git() { echo "git-called"; return ${fetches ? 0 : 1}; }; node() { echo "node-called"; echo mode=fast >> "$GITHUB_OUTPUT"; };\n`;
     const output = join(cwd, "output");
     writeFileSync(output, "");
-    const run = spawnSync("bash", ["-e", "-c", stub + shell], { encoding: "utf8", timeout: 1000, cwd: process.cwd(),
+    const run = spawnSync("bash", ["-e", "-c", stub + shell], { encoding: "utf8", timeout: SHELL_TIMEOUT_MS, cwd: process.cwd(),
       env: { GATE_SWITCH: raw, GITHUB_OUTPUT: output, TESTED_SHA: "fixture" } });
     assert.ifError(run.error);
     assert.equal(run.status, 0);
@@ -277,7 +280,7 @@ test("the actual plan shell checks exact casing before invoking Git or the selec
   for (const raw of variables) {
     const output = join(cwd, "output");
     writeFileSync(output, "");
-    const run = spawnSync("bash", ["-e", "-c", stub + shell], { encoding: "utf8", timeout: 1000,
+    const run = spawnSync("bash", ["-e", "-c", stub + shell], { encoding: "utf8", timeout: SHELL_TIMEOUT_MS,
       env: { ROUTING_SWITCH: raw, GITHUB_OUTPUT: output, TESTED_SHA: "fixture", CHANGE_HEAD_SHA: "fixture" } });
     assert.ifError(run.error);
     assert.equal(run.status, 0);
@@ -292,7 +295,7 @@ test("the actual benchmark shell uses benchmark files as data and propagates fai
   const files = '["apps/web/e2e/authentication-recovery.spec.ts"]';
   const stub = 'pnpm() { printf "%s\\n%s\\n" "$*" "$PR_BROWSER_FILES"; return "$STUB_EXIT"; };\n';
   for (const exit of [0, 7]) {
-    const run = spawnSync("bash", ["-e", "-c", stub + shell], { encoding: "utf8", timeout: 1000,
+    const run = spawnSync("bash", ["-e", "-c", stub + shell], { encoding: "utf8", timeout: SHELL_TIMEOUT_MS,
       env: { BROWSER_BENCHMARK: "true", BENCHMARK_BROWSER_FILES: files, PR_BROWSER_FILES: "stale PR output",
         PR_FAST: "false", GROUP_FAST: "false", STUB_EXIT: String(exit) } });
     assert.ifError(run.error);
@@ -309,7 +312,7 @@ test("both actual execution branches preserve commands, propagate errors and nev
     const shell = shellOf(job(id), name).replaceAll("${{ matrix.shard }}", "1");
     const env = path === "pr" ? { ROUTING_SWITCH: raw, PR_FAST: String(isFast), GATE_SWITCH: "", GROUP_FAST: "false" }
       : { ROUTING_SWITCH: "", PR_FAST: "false", GATE_SWITCH: raw, GROUP_FAST: String(isFast) };
-    const run = spawnSync("bash", ["-e", "-c", stub + shell], { encoding: "utf8", timeout: 1000,
+    const run = spawnSync("bash", ["-e", "-c", stub + shell], { encoding: "utf8", timeout: SHELL_TIMEOUT_MS,
       env: { ...env, STUB_EXIT: String(exit) } });
     assert.ifError(run.error);
     assert.equal(run.status, exit);
