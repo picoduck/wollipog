@@ -6,6 +6,7 @@ import React, {
   useContext,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -27,7 +28,7 @@ import {
   type HighlightNode,
 } from "../markdown-highlight.js";
 import { CopyButton } from "./common.js";
-import { markdownBlockStarts } from "./markdown-blocks.js";
+import { scanMarkdownBlocks } from "./markdown-blocks.js";
 import { MarkdownContentCache, type MarkdownContentProfile } from "./markdown-content-cache.js";
 import { rehypeStreamingCaret, STREAMING_CARET_TAG, streamMarkdownTail } from "./markdown-streaming.js";
 import { CheckIcon, ImageIcon, ImageOffIcon, WrapLinesIcon } from "./Icons.js";
@@ -117,28 +118,31 @@ function renderHighlightNodes(nodes: readonly HighlightNode[]): ReactNode[] {
   });
 }
 
+// Parse the opener once. While this block is a single open fence, changes to its
+// literal body reach only the existing pre, keeping the wrap toggle through closure.
+const OpenFence = createContext<{ stream?: object; text: string } | undefined>(undefined);
+
 function CodeBlockPre({ children, node: _node, ...props }: ComponentProps<"pre"> & { node?: unknown }) {
   const { highlight, highlighter } = useContext(MarkdownContext);
-  const source = reactNodeText(children);
-  const text = markdownCodeText(children);
+  const body = useContext(OpenFence);
+  const text = body?.text ?? markdownCodeText(children);
   const language = markdownCodeLanguage(children);
   const defaultWrap = markdownCodeWrapsByDefault(language);
-  // React reuses this instance across content changes (a streamed info string growing `m` →
-  // `markdown`, or a whole document swap), so the language-derived default cannot live in a state
-  // initializer. Keep only the user's explicit choice in state, remember which block it belonged to
-  // as {language, text}, and — during render, per React's state-adjustment pattern (StrictMode's
-  // double render sees the updated state and takes the stable branch) — drop the choice whenever a
-  // different block replaces this one. Streaming growth of the same block keeps the toggle.
-  const [userWrap, setUserWrap] = useState<boolean | null>(null);
-  const [seenBlock, setSeenBlock] = useState({ language, text });
-  if (seenBlock.language !== language || seenBlock.text !== text) {
-    if (!markdownCodeBlockContinues(seenBlock, { language, text })) setUserWrap(null);
-    setSeenBlock({ language, text });
-  }
-  const wrap = userWrap ?? defaultWrap;
+  // A toggle belongs to the committed block. Invalidate it on replacement, including
+  // A → B → A, without scheduling a second render or comparing code when nobody toggled.
+  const choice = useRef<{ language: string; text: string; wrap: boolean; stream?: object } | null>(null);
+  const [, refresh] = useState(0);
+  const selected = choice.current;
+  const stream = body?.stream;
+  const keep = selected && ((stream && selected.stream === stream && selected.language === language) ||
+    markdownCodeBlockContinues(selected, { language, text }));
+  const wrap = keep ? selected.wrap : defaultWrap;
+  useLayoutEffect(() => {
+    choice.current = keep ? { language, text, wrap, stream } : null;
+  });
   // A settled block highlights in the render that first paints it, and from the cache when the same
   // language and text were highlighted before (scrolling back), so it never flashes plain first.
-  const nodes = highlight && language ? highlightCodeBlock(language, source, highlighter) : undefined;
+  const nodes = highlight && language ? highlightCodeBlock(language, reactNodeText(children), highlighter) : undefined;
   // Wrapping is presentation-only: `text` always carries the original characters, so copying a
   // visually wrapped block still yields the exact fenced content.
   return (
@@ -152,7 +156,10 @@ function CodeBlockPre({ children, node: _node, ...props }: ComponentProps<"pre">
             title="Wrap Lines"
             aria-label="Wrap Lines"
             aria-pressed={wrap}
-            onClick={() => setUserWrap(!wrap)}
+            onClick={() => {
+              choice.current = { language, text, wrap: !wrap, stream };
+              refresh((version) => version + 1);
+            }}
           >
             <WrapLinesIcon size={16} />
           </button>
@@ -160,7 +167,11 @@ function CodeBlockPre({ children, node: _node, ...props }: ComponentProps<"pre">
         </div>
       </div>
       <pre {...props}>
-        {nodes ? <code>{renderHighlightNodes(nodes)}</code> : children}
+        {body ? (
+          <code className={isValidElement<{ className?: string }>(children) ? children.props.className : undefined}>
+            {text}<StreamingCaret />{text ? "\n" : null}
+          </code>
+        ) : nodes ? <code>{renderHighlightNodes(nodes)}</code> : children}
       </pre>
     </div>
   );
@@ -711,6 +722,7 @@ function rehypeCachedTree(options: CachedParseOptions) {
  */
 const ParsedMarkdown = memo(function ParsedMarkdown({ source, profile, admit, streaming = false }: {
   source: string; profile: MarkdownProfile; admit: boolean; streaming?: boolean;
+  appendStream?: object;
 }) {
   const options: CachedParseOptions = { source, profile, admit, streaming };
   const plugins: RemarkPlugins = [...(profile === "inline" ? INLINE_PLUGINS : DOCUMENT_PLUGINS),
@@ -720,8 +732,11 @@ const ParsedMarkdown = memo(function ParsedMarkdown({ source, profile, admit, st
     components={MARKDOWN_COMPONENTS}>{source}</ReactMarkdown>;
 // Admission is a resource policy, not rendered content. A tail becoming stable must not parse
 // identical text again just to populate the LRU; its next natural render/remount may admit it.
-}, (previous, next) => previous.source === next.source && previous.profile === next.profile
-  && previous.streaming === next.streaming);
+// Each block is keyed by its starting offset, so equal lengths on the same linear
+// stream prove equal content without comparing fresh slices of every settled prefix.
+}, (previous, next) => previous.profile === next.profile && previous.streaming === next.streaming &&
+  previous.source.length === next.source.length &&
+  ((next.appendStream !== undefined && next.appendStream === previous.appendStream) || previous.source === next.source));
 
 /**
  * Markdown renderer for agent messages, reasoning, user messages and markdown previews. GFM
@@ -744,6 +759,7 @@ const ParsedMarkdown = memo(function ParsedMarkdown({ source, profile, admit, st
  */
 export const Markdown = memo(function Markdown({
   children,
+  appendStream,
   profile = "document",
   highlightEligible = true,
   inlineMedia = false,
@@ -752,6 +768,8 @@ export const Markdown = memo(function Markdown({
   compactUrls = false,
 }: {
   children: string;
+  /** Shared only by successive prefixes of one append-only timeline text stream. */
+  appendStream?: object;
   profile?: MarkdownProfile;
   /** False opts out of highlighting; timeline virtualization passes whether the row is in view. */
   highlightEligible?: boolean;
@@ -768,7 +786,7 @@ export const Markdown = memo(function Markdown({
   compactUrls?: boolean;
 }) {
   const highlighter = useSyncExternalStore(subscribeCodeHighlighter, loadedCodeHighlighter, () => null);
-  const eligible = markdownHighlightEligible(children, highlightEligible);
+  const eligible = settled && markdownHighlightEligible(children, highlightEligible);
   useEffect(() => {
     // The highlighter loads once, as soon as any document with a fence could use it, so a row is
     // usually highlighted in its first paint. A failed load leaves safe, plain Markdown.
@@ -782,46 +800,51 @@ export const Markdown = memo(function Markdown({
   const [blockwise] = useState(() => !settled && !inline);
   // Settlement is monotonic for one streamed document: a later session-active transition must not
   // hide or refetch media that already loaded. An unrelated replacement starts its own lifecycle.
-  const [mediaActivation, setMediaActivation] = useState({ text: children, enabled: settled });
-  let activeMedia = mediaActivation;
-  const previousMedia = mediaActivation;
-  if (previousMedia.text !== children) {
-    const continues = children.startsWith(previousMedia.text) || previousMedia.text.startsWith(children);
-    activeMedia = {
-      text: children,
-      enabled: settled || (continues && previousMedia.enabled),
-    };
-    setMediaActivation(activeMedia);
-  } else if (settled && !previousMedia.enabled) {
-    activeMedia = { text: children, enabled: true };
-    setMediaActivation(activeMedia);
-  }
+  const committed = useRef<{
+    text: string; stream?: object; media: boolean; blocks?: ReturnType<typeof scanMarkdownBlocks>;
+  } | null>(null);
+  const prior = committed.current;
+  const sameStream = appendStream !== undefined && prior?.stream === appendStream;
+  const media = settled || Boolean(prior?.media && (sameStream ||
+    children.startsWith(prior.text) || prior.text.startsWith(children)));
+  const blocks = blockwise ? scanMarkdownBlocks(children,
+    sameStream && children.length >= prior.text.length ? prior.blocks : undefined) : undefined;
+  useLayoutEffect(() => {
+    committed.current = { text: children, stream: appendStream, media, blocks };
+  });
   // ReactMarkdown uses each renderer function as the React element type. Keep these identities
   // stable across scroll-driven highlightEligible changes so loaded media is updated in place
   // instead of remounting, collapsing its row, and issuing another remote request.
   const context = useMemo<MarkdownRenderContext>(() => ({
     inlineMedia: inlineMedia && !inline,
-    mediaSettled: activeMedia.enabled,
+    mediaSettled: media,
     compactUrls,
-    highlight: eligible && settled,
+    highlight: eligible,
     highlighter,
-  }), [activeMedia.enabled, compactUrls, eligible, highlighter, inline, inlineMedia, settled]);
+  }), [media, compactUrls, eligible, highlighter, inline, inlineMedia]);
   return (
     <div className="md">
       <MarkdownContext.Provider value={context}>
-        {blockwise ? (
-          markdownBlockStarts(children).map((start, index, starts) => (
-            // A whole document separates its top-level blocks with a newline text node; keep it.
-            <Fragment key={start}>
-              {index > 0 ? "\n" : null}
-              <ParsedMarkdown
-                profile={profile}
-                admit={settled || index < starts.length - 1}
-                streaming={streaming && !settled && index === starts.length - 1}
-                source={children.slice(start, starts[index + 1])}
-              />
-            </Fragment>
-          ))
+        {blocks ? (
+          blocks.starts.map((start, index, starts) => {
+            const live = streaming && !settled && index === starts.length - 1;
+            const code = live ? blocks.openCode : undefined;
+            return (
+              // A whole document separates its top-level blocks with a newline text node; keep it.
+              <Fragment key={start}>
+                {index > 0 ? "\n" : null}
+                <OpenFence.Provider value={code && { stream: appendStream, text: code.value }}>
+                  <ParsedMarkdown
+                    profile={profile}
+                    appendStream={appendStream}
+                    admit={settled || index < starts.length - 1}
+                    streaming={live}
+                    source={children.slice(start, code?.bodyStart ?? starts[index + 1])}
+                  />
+                </OpenFence.Provider>
+              </Fragment>
+            );
+          })
         ) : (
           <ParsedMarkdown source={children} profile={profile} admit={settled} />
         )}

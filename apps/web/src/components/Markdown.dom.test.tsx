@@ -670,3 +670,36 @@ for (const [name, prefix, partial, completion, formatted, visible] of streamingC
     } finally { await cleanup(container, root); }
   });
 }
+
+test("an incremental fence preserves literal code, caret, wrap and canonical settlement", async () => {
+  const { container, root } = await renderMarkdown("", false, false);
+  const appendStream = {};
+  const render = (source: string, settled = false) => act(async () => {
+    root.render(<Markdown appendStream={appendStream} highlightEligible={false} settled={settled} streaming={!settled}>{source}</Markdown>);
+  });
+  try {
+    let source = "First paragraph.\n\n~~~TS\n";
+    for (const chunk of ["", "\tconst x = ", "a < b;\n", "\n", "~~", "~\n\n", "More **words"]) {
+      source += chunk;
+      await render(source);
+      const canonical = await renderMarkdown(source);
+      try {
+        const expected = canonical.container.querySelector("pre code")!;
+        const code = container.querySelector("pre code")!;
+        assert.equal(code.textContent, expected.textContent, source);
+        assert.equal(code.className, expected.className);
+        assert.equal(container.querySelectorAll(".md-streaming-caret").length, 1);
+        if (!chunk) await act(async () => { wrapToggle(container).click(); });
+        assert.equal(pressed(wrapToggle(container)), "true");
+      } finally { await cleanup(canonical.container, canonical.root); }
+    }
+    await render(source, true);
+    assert.equal(pressed(wrapToggle(container)), "true");
+    assertNoDomNode(container.querySelector(".md-streaming-caret"), "no caret after settlement");
+    await act(async () => {
+      root.render(<Markdown appendStream={{}} settled={false} streaming>{"~~~TS\nreplacement"}</Markdown>);
+    });
+    assert.equal(pressed(wrapToggle(container)), "false");
+    assert.equal(container.querySelector("pre code")!.textContent, "replacement\n");
+  } finally { await cleanup(container, root); }
+});

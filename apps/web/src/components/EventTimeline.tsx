@@ -16,6 +16,7 @@ import { type TurnUsage,
   SubagentTreeProjector,
   timelineBoundaryKey,
   timelineItemIsStreaming,
+  textAppendStream,
   timelineSnapshotDelta,
   withoutPromptFailedPrefix,
   type TimelineGroup,
@@ -576,6 +577,20 @@ export function layoutReplyArtifactPreviews(
   turns: TimelineTurns,
   previous?: ReadonlyMap<string, ReplyArtifactPreviews>,
 ): Map<string, ReplyArtifactPreviews> {
+  const { layout, tail } = replyPreviewLayout(rows, turns, previous);
+  const last = rows.at(-1);
+  if (last?.kind === "item" && last.item.kind === "agent_message") {
+    const preview = tail?.(last.item.text);
+    if (preview) layout.set(last.key, preview);
+  }
+  return layout;
+}
+
+function replyPreviewLayout(
+  rows: readonly TimelineRenderRow[],
+  turns: TimelineTurns,
+  previous?: ReadonlyMap<string, ReplyArtifactPreviews>,
+) {
   // The turn's attachments first, wherever its replies fall: they keep their own previews.
   const turnState = new Map<number, { cited: Set<string>; previews: number }>();
   const stateOf = (turn: number) => {
@@ -593,19 +608,26 @@ export function layoutReplyArtifactPreviews(
   const layout = new Map<string, ReplyArtifactPreviews>();
   for (const row of rows) {
     if (row.kind !== "item" || row.depth > 0 || row.item.kind !== "agent_message" || row.item.parentToolUseId) continue;
-    const ids = replyArtifactIds(row.item.text);
-    if (ids.length === 0) continue;
     const state = stateOf(turns.segmentOf.get(row.item.id) ?? -1);
-    const fresh = ids.filter((id) => !state.cited.has(id));
-    for (const id of fresh) state.cited.add(id);
     const budget = Math.max(0, INLINE_ARTIFACT_LIMIT - state.previews);
-    state.previews += Math.min(budget, fresh.length);
     const prior = previous?.get(row.key);
-    const same = prior && prior.budget === budget && prior.ids.length === fresh.length &&
-      prior.ids.every((id, index) => id === fresh[index]);
-    layout.set(row.key, same ? prior : { ids: fresh, budget });
+    const preview = (text: string) => {
+      const ids = replyArtifactIds(text);
+      if (!ids.length) return undefined;
+      const fresh = ids.filter((id) => !state.cited.has(id));
+      const same = prior && prior.budget === budget && prior.ids.length === fresh.length &&
+        prior.ids.every((id, index) => id === fresh[index]);
+      return same ? prior : { ids: fresh, budget };
+    };
+    // Only the final reply can grow without affecting any later row's budget.
+    if (row === rows.at(-1)) return { layout, tail: preview };
+    const entry = preview(row.item.text);
+    if (!entry) continue;
+    for (const id of entry.ids) state.cited.add(id);
+    state.previews += Math.min(budget, entry.ids.length);
+    layout.set(row.key, entry);
   }
-  return layout;
+  return { layout, tail: undefined };
 }
 
 export type TimelineRenderRow =
@@ -908,26 +930,42 @@ function EventTimelineBody({
     readingStateRef.current = { rows, items, disclosure, showAgentLogs };
     return () => { readingStateRef.current = null; };
   }, [readingStateRef, rows, projection.revision, items, disclosure, showAgentLogs]);
-  const forkTurns = useMemo(() => assistantForkTurns(items), [items]);
-  const rewindTurns = useMemo(() => userRewindTurns(items), [items]);
-  // Rows are patched in place between revisions, so the revision (not the array) keys this pass.
-  const turns = useMemo(() => summarizeTimelineTurns(items, forkTurns), [items, forkTurns]);
+  // An append to the open final turn only changes its response and finish time. Neither
+  // is used until its footer appears. Keep the structural input stable, but always project
+  // fresh rows above, and rebuild on settlement, replay, history changes or another turn.
+  const structure = useRef({ latest: items, base: items });
+  const layoutItems = useMemo(() => {
+    const { latest, base } = structure.current;
+    const delta = timelineSnapshotDelta(items);
+    const tail = items.at(-1);
+    const append = sessionActive && tail && (tail.kind === "agent_message" || tail.kind === "agent_thought") &&
+      !tail.parentToolUseId && delta?.previous === latest && latest.length === items.length &&
+      delta.dirtyIndexes.length === 1 && delta.dirtyFrom === items.length - 1 &&
+      textAppendStream(tail) && textAppendStream(tail) === textAppendStream(latest.at(-1)!);
+    const next = append || (sessionActive && latest === items) ? base : items;
+    structure.current = { latest: items, base: next };
+    return next;
+  }, [items, sessionActive]);
+  const forkTurns = useMemo(() => assistantForkTurns(layoutItems), [layoutItems]);
+  const rewindTurns = useMemo(() => userRewindTurns(layoutItems), [layoutItems]);
+  // Disclosure and log visibility can change row layout without changing the items.
+  const turns = useMemo(() => summarizeTimelineTurns(layoutItems, forkTurns), [layoutItems, forkTurns]);
   const { footers: turnFooters, turnStarts, standaloneReplies } = useMemo(
     () => layoutTurns(rows, turns, sessionActive),
-    [rows, projection.revision, turns, sessionActive],
+    [rows, disclosure, showAgentLogs, turns, sessionActive],
   );
   const artifactSlotsRef = useRef<ReadonlyMap<string, TranscriptArtifactSlot> | undefined>(undefined);
   const artifactSlots = useMemo(() => {
     const slots = layoutTranscriptArtifacts(rows, turns, artifactSlotsRef.current);
     artifactSlotsRef.current = slots;
     return slots;
-  }, [rows, projection.revision, turns]);
+  }, [rows, disclosure, showAgentLogs, turns]);
   const replyPreviewsRef = useRef<ReadonlyMap<string, ReplyArtifactPreviews> | undefined>(undefined);
   const replyPreviews = useMemo(() => {
-    const layout = layoutReplyArtifactPreviews(rows, turns, replyPreviewsRef.current);
+    const { layout, tail } = replyPreviewLayout(rows, turns, replyPreviewsRef.current);
     replyPreviewsRef.current = layout;
-    return layout;
-  }, [rows, projection.revision, turns]);
+    return { layout, tail };
+  }, [rows, disclosure, showAgentLogs, turns]);
   // The transcript's attachments name their ids for a reply's references without a list read.
   const artifactDirectory = useArtifactDirectory();
   useEffect(() => {
@@ -976,7 +1014,7 @@ function EventTimelineBody({
   );
   const liveWorkKey = useMemo(
     () => sessionActive ? liveWorkSummaryKey(rows) : null,
-    [rows, projection.revision, sessionActive],
+    [rows, disclosure, showAgentLogs, turns, sessionActive],
   );
   const revealTarget = revealRequest == null
     ? null
@@ -1100,7 +1138,8 @@ function EventTimelineBody({
           failedTurnPrompt={item.kind === "error" ? turns.segments[turns.segmentOf.get(item.id) ?? -1]?.prompt : undefined}
           questionContext={item.kind === "question" ? questionContext : undefined}
           artifactSlot={item.kind === "artifact_attached" ? artifactSlots.get(row.key) : undefined}
-          replyArtifacts={item.kind === "agent_message" ? replyPreviews.get(row.key) : undefined}
+          replyArtifacts={item.kind !== "agent_message" ? undefined :
+            row === rows.at(-1) ? replyPreviews.tail?.(item.text) : replyPreviews.layout.get(row.key)}
         />
       </WorkRule>
     );
@@ -1118,6 +1157,7 @@ function EventTimelineBody({
       ariaLabel={ariaLabel}
       dataKind="timeline"
       itemsVersion={projection.revision}
+      measurementKey={layoutItems}
       itemsDirtyFrom={projection.keyDirtyFrom}
       getInitialAnchor={getInitialAnchor}
       preserveAnchor={preserveAnchor}
@@ -2531,7 +2571,7 @@ function TimelineRowContent({
         <div className="tl-agent-msg">
           <MessageTimestamp timestamp={item.createdAt} />
           <ReplyArtifactScope text={item.text} settled={mediaSettled} previews={replyArtifacts}>
-            <Markdown highlightEligible={highlightEligible} inlineMedia settled={mediaSettled} streaming={!mediaSettled}>{item.text}</Markdown>
+            <Markdown appendStream={textAppendStream(item)} highlightEligible={highlightEligible} inlineMedia settled={mediaSettled} streaming={!mediaSettled}>{item.text}</Markdown>
           </ReplyArtifactScope>
           <AssistantMessageReceipts id={item.id} />
           {(standaloneCopy || insertable) && item.text && (
@@ -2841,7 +2881,7 @@ function ThoughtStep({ item, open, onToggle, highlightEligible, mediaSettled }: 
     >
       {item.text && (
         <div className="tl-step-prose">
-          <Markdown highlightEligible={highlightEligible} inlineMedia settled={mediaSettled}>{item.text}</Markdown>
+          <Markdown appendStream={textAppendStream(item)} highlightEligible={highlightEligible} inlineMedia settled={mediaSettled}>{item.text}</Markdown>
         </div>
       )}
     </ToolStep>
@@ -3336,7 +3376,7 @@ export function turnActions({ responseText, forkAvailability, onFork, forkTurn, 
  * turn's actions at the trailing end. More Turn Actions stays visible at rest on every pointer, so
  * every action, Rewind included, is found without hovering (#599); on a fine pointer, Copy Response
  * and a usable Fork After This Turn sit before it and show on hover or focus. */
-function TurnFooter({ summary, onFork, forkAvailability, prompt, alone = false, ...messageInput }: MessageActionInput & {
+const TurnFooter = memo(function TurnFooter({ summary, onFork, forkAvailability, prompt, alone = false, ...messageInput }: MessageActionInput & {
   /** The footer is its row's only content (a stop's row), so the row gap already spaces it. */
   alone?: boolean;
   summary: TurnFooterSummary;
@@ -3407,7 +3447,7 @@ function TurnFooter({ summary, onFork, forkAvailability, prompt, alone = false, 
       </div>
     </div>
   );
-}
+});
 
 const PLAN_STATUS_TEXT: Record<PlanEntry["status"], string> = {
   completed: "Done",

@@ -34,15 +34,44 @@ const UNUSUAL_TEXT = /[\r\u2028\u2029\uFEFF]/;
 
 /** The offsets at which `text`'s blocks start; always begins with 0. */
 export function markdownBlockStarts(text: string): number[] {
-  const starts = [0];
-  if (UNUSUAL_TEXT.test(text) || text.includes("[^") || text.includes("]:") || HTML_LINE.test(text)) return starts;
-  let fence: { marker: string; length: number } | null = null;
-  let afterBlank = false;
-  /** The last non-blank line outside a fence ended a plain block (and there was one). */
-  let plainBefore = false;
-  let offset = 0;
+  return scanMarkdownBlocks(text).starts;
+}
+
+interface BlockCursor {
+  starts: number[];
+  offset: number;
+  fence: { marker: string; length: number; start: number } | null;
+  afterBlank: boolean;
+  plainBefore: boolean;
+  stopped: boolean;
+  openCode?: { bodyStart: number; value: string };
+}
+
+/** Resume only for a proven append. Save state before the incomplete line: even a single
+ * character can turn it into a list marker or invalidate a closing fence. Document-wide
+ * hazards can still revoke every previous cut, including across a chunk boundary. */
+export function scanMarkdownBlocks(text: string, prior?: BlockCursor): BlockCursor {
+  let offset = prior?.offset ?? 0;
+  const suffix = text.slice(offset);
+  if ((prior?.stopped && prior.starts.length === 1) || suffix.includes("\0") || UNUSUAL_TEXT.test(suffix) ||
+      suffix.includes("[^") || suffix.includes("]:") || HTML_LINE.test(suffix)) {
+    return { starts: [0], offset: text.length, fence: null, afterBlank: false, plainBefore: false, stopped: true };
+  }
+  let fence = prior?.fence ?? null;
+  let afterBlank = prior?.afterBlank ?? false;
+  let plainBefore = prior?.plainBefore ?? false;
+  const starts = prior ? prior.starts.slice(0, prior.starts.at(-1) === offset ? -1 : undefined) : [0];
+  if (!starts.length) starts.push(0);
+  let stopped = prior?.stopped ?? false;
+  let cursor: BlockCursor | undefined;
   while (offset < text.length) {
     const newline = text.indexOf("\n", offset);
+    if (newline === -1) cursor = { starts, offset, fence, afterBlank, plainBefore, stopped };
+    if (stopped) {
+      if (newline === -1) break;
+      offset = newline + 1;
+      continue;
+    }
     const end = newline === -1 ? text.length : newline;
     const line = text.slice(offset, end);
     if (fence) {
@@ -60,11 +89,23 @@ export function markdownBlockStarts(text: string): number[] {
       if (open && !(open[1]![0] === "`" && open[2]!.includes("`"))) {
         // An indented fence may belong to a list item, where a later unindented fence line opens a
         // new fence instead of closing it. Without tracking containers, stop cutting from here on.
-        if (line[0] === " ") return starts;
-        fence = { marker: open[1]![0]!, length: open[1]!.length };
+        if (line[0] === " ") stopped = true;
+        fence = { start: offset, marker: open[1]![0]!, length: open[1]!.length };
       }
     }
     offset = end + 1;
   }
-  return starts;
+  const result = cursor ?? { starts, offset, fence, afterBlank, plainBefore, stopped };
+  // Inside an isolated unindented fence the body is literal, with one final LF
+  // removed by remark. Defer complex info strings and closing lines to the parser.
+  if (fence && !stopped && fence.start === starts.at(-1)) {
+    const newline = text.indexOf("\n", fence.start);
+    if (newline !== -1) {
+      const lang = text.slice(fence.start + fence.length, newline);
+      if (/^[a-zA-Z0-9_-]*$/.test(lang)) {
+        result.openCode = { bodyStart: newline + 1, value: text.slice(newline + 1, text.endsWith("\n") ? -1 : undefined) };
+      }
+    }
+  }
+  return result;
 }

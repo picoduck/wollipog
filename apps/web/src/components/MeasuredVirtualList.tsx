@@ -167,6 +167,8 @@ interface MeasuredVirtualListProps<T> {
   items: readonly T[];
   /** Bumps when a cache-owned items array is updated in place at its tail. */
   itemsVersion?: number;
+  /** Stable across payload-only edits that preserve all row keys and estimates. */
+  measurementKey?: object;
   /** Earliest index whose key or position may have changed for an in-place version bump. */
   itemsDirtyFrom?: number;
   getKey: (item: T) => string;
@@ -365,6 +367,7 @@ function VirtualList<T>({
   rootRole = "list",
   rowRole = "listitem",
   itemsVersion = 0,
+  measurementKey,
   itemsDirtyFrom = 0,
   getInitialAnchor,
   preserveAnchor = true,
@@ -558,10 +561,14 @@ function VirtualList<T>({
   const rangeExtractor = useCallback((range: Range) => pinnedRangeExtractor(range, pinned), [pinned]);
 
   const gapAt = (index: number) => typeof rowGap === "function" ? rowGap(items[index]!, index) : rowGap;
+  // TanStack rebuilds measurements from zero for a new key function. Text-only
+  // edits still bump itemsVersion for anchor correction and ResizeObserver sizing.
+  const getItemKey = useCallback((index: number) => getKey(items[index]!),
+    [items, getKey, measurementKey ?? itemsVersion, rowGap, estimateSize]);
   const virtualizer = useVirtualizer({
     count: items.length,
     getScrollElement: () => scrollRef.current,
-    getItemKey: (index) => getKey(items[index]!),
+    getItemKey,
     estimateSize: (index) => estimateSize(items[index]!, index) + gapAt(index),
     overscan,
     rangeExtractor,

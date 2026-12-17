@@ -63,8 +63,8 @@ export function streamMarkdownTail(
       return preview;
     }
   }
-  const { text } = previewMarkers(source, ranges, 0, end);
-  return text === source.slice(0, end) ? tree : parse(text + source.slice(end), file);
+  const preview = previewMarkers(source, ranges, 0, end);
+  return preview.changed ? parse(preview.text + source.slice(end), file) : tree;
 }
 
 function previewMarkers(
@@ -107,8 +107,9 @@ function previewMarkers(
   const openCode = markers.at(-1)?.[0] === "`";
   const closers = markers.reverse().join("");
   // Place the closers against the text so a whitespace-only chunk can't turn them into openers.
-  const text = closers || danglingAt < end ? source.slice(start, danglingAt).trimEnd() + closers : original;
-  return { text, closers, openCode };
+  const changed = closers.length > 0 || danglingAt < end;
+  const text = changed ? source.slice(start, danglingAt).trimEnd() + closers : original;
+  return { text, closers, openCode, changed };
 }
 
 /** Locate the unfinished label, including the chunk boundary between its closing bracket and URL. */

@@ -4,7 +4,7 @@ import fc from "fast-check";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { Markdown } from "./Markdown.js";
-import { markdownBlockStarts } from "./markdown-blocks.js";
+import { markdownBlockStarts, scanMarkdownBlocks } from "./markdown-blocks.js";
 
 /**
  * A streaming reply renders block by block (#2763). Cutting it must never change what it shows:
@@ -110,4 +110,17 @@ test("generated documents render blockwise exactly as whole", () => {
     }),
     { numRuns: 2000 },
   );
+});
+
+test("resuming across incomplete markers and document-wide hazards matches a fresh scan", () => {
+  for (const text of [...Object.values(cases), "a\n\nb\n\n  ~~~\n\nbody\n~~~\n\nnext", "a\n\n2. list"]) {
+    let prior = scanMarkdownBlocks("");
+    for (let end = 1; end <= text.length; end++) {
+      const source = text.slice(0, end);
+      prior = scanMarkdownBlocks(source, prior);
+      const fresh = scanMarkdownBlocks(source);
+      assert.deepEqual(prior.starts, fresh.starts, source);
+      assert.deepEqual(prior.openCode, fresh.openCode, source);
+    }
+  }
 });
