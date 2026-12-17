@@ -64,7 +64,7 @@ function expectInside(result: Awaited<ReturnType<typeof measure>>) {
   }
 }
 
-test("a long Side Chat prompt keeps its full width beside its two actions", async ({ page }) => {
+for (const panelWidth of [400, 320]) test(`a long prompt in a ${panelWidth}px Side Chat keeps both actions inside the content edge`, async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto("/command-inbox-projects-e2e.html?fullShell=1&sideChat=conversation");
   await page.evaluate(() => localStorage.clear());
@@ -78,6 +78,12 @@ test("a long Side Chat prompt keeps its full width beside its two actions", asyn
   const panel = page.locator("#right-panel");
   await panel.locator(".rpanel-switcher").click();
   await page.getByRole("menuitemradio", { name: "Side Chat" }).click();
+  const resize = page.getByRole("separator", { name: "Resize Panel" });
+  if (panelWidth === 320) {
+    await resize.focus();
+    await page.keyboard.press("End");
+  }
+  await expect(resize).toHaveAttribute("aria-valuenow", String(panelWidth));
   const row = panel.locator(".tl-row.user");
   await row.locator(".bubble-text").evaluate((element) => {
     element.textContent = "What does the frozen lockfile flag change in CI? ".repeat(8);
@@ -93,7 +99,8 @@ test("a long Side Chat prompt keeps its full width beside its two actions", asyn
     };
   });
   expect(sizes.buttons.map((button) => button.label)).toEqual(["Copy Message", "More Message Actions"]);
-  expect(sizes.stack).toBeCloseTo(sizes.row * 0.8, 0);
+  // 80% of the row, unless that leaves less than the two buttons' 64px: the 320px minimum does.
+  expect(sizes.stack).toBeCloseTo(Math.min(sizes.row * 0.8, sizes.row - 64), 0);
   expect(sizes.buttons[0]!.left).toBeGreaterThanOrEqual(sizes.rowLeft - 0.5);
 });
 
