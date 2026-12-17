@@ -4,6 +4,9 @@ import { spawnSync } from "@wollipog/test-support/bounded-child-process";
 import test from "node:test";
 import vm from "node:vm";
 
+// Allow scheduling headroom on loaded CI hosts while still bounding a hung shell.
+const SHELL_TIMEOUT_MS = 10_000;
+
 const workflow = readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8");
 const check = workflow.slice(workflow.indexOf("\n  check:\n"));
 const condition = check.match(/^    if: \$\{\{ (.+) \}\}$/m)?.[1];
@@ -82,7 +85,7 @@ test("the actual aggregator shell succeeds only for all-success and names every 
   for (const outcomes of [...combinations, ...work.map((id) => ({ ...Object.fromEntries(work.map((other) => [other, "success"])), [id]: "" }))]) {
     const env = { BROWSER_BENCHMARK: "false", ROUTING_ENABLED: "false", PLAN_MODE: "", GATE_ENABLED: "false", GATE_MODE: "",
       ...Object.fromEntries(resultEnv.map((match) => [match[1], ["suite_plan", "merge_group_gate"].includes(match[2]) ? "skipped" : outcomes[match[2]]])) };
-    const run = spawnSync("bash", ["-c", shell], { env, encoding: "utf8", timeout: 1_000 });
+    const run = spawnSync("bash", ["-c", shell], { env, encoding: "utf8", timeout: SHELL_TIMEOUT_MS });
     assert.ifError(run.error);
     assert.equal(run.signal, null);
     const allSucceeded = Object.values(outcomes).every((result) => result === "success");
@@ -168,17 +171,17 @@ test("merge groups keep the full required aggregation whatever the disabled gate
     assert.equal(eligible(condition, merge, { ...outcomes, suite_plan: "skipped", merge_group_gate: "skipped" }, true), true);
   }
   for (const result of results) for (const mode of ["", "full", "fast"]) {
-    const run = spawnSync("bash", ["-c", shell], { encoding: "utf8", timeout: 1_000,
+    const run = spawnSync("bash", ["-c", shell], { encoding: "utf8", timeout: SHELL_TIMEOUT_MS,
       env: { ...success, GATE_SWITCH: "", GATE_ENABLED: "false", GATE_RESULT: result, GATE_MODE: mode } });
     assert.ifError(run.error);
     assert.equal(run.status, result === "skipped" && mode === "" ? 0 : 1, `${result}/${mode}`);
     if (run.status) assert.ok(run.stdout.includes("::error::Unexpected Merge Group Gate admission or output"));
   }
-  const missing = spawnSync("bash", ["-c", shell], { encoding: "utf8", timeout: 1_000,
+  const missing = spawnSync("bash", ["-c", shell], { encoding: "utf8", timeout: SHELL_TIMEOUT_MS,
     env: { ...success, GATE_SWITCH: "enabled", GATE_ENABLED: "true", GATE_RESULT: "success", GATE_MODE: "" } });
   assert.equal(missing.status, 1);
   assert.ok(missing.stdout.includes("::error::Merge Group Gate returned missing or unknown mode ''"));
-  const caseVariant = spawnSync("bash", ["-c", shell], { encoding: "utf8", timeout: 1_000,
+  const caseVariant = spawnSync("bash", ["-c", shell], { encoding: "utf8", timeout: SHELL_TIMEOUT_MS,
     env: { ...success, GATE_SWITCH: "Enabled", GATE_ENABLED: "true", GATE_RESULT: "success", GATE_MODE: "fast" } });
   assert.equal(caseVariant.status, 1);
   assert.ok(caseVariant.stdout.includes("::error::A reduced merge group requires the exact lowercase enabled gate"));
