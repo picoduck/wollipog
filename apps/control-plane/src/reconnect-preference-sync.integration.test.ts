@@ -400,6 +400,8 @@ setInterval(() => {
     // from Pass 1's intentional test restart so Pass 2 asserts 0 new interruptions.
     const resetDb = new DatabaseSync(dbPath);
     try {
+      // The control plane is still writing; wait out brief contention as other live DB fixtures do.
+      resetDb.exec("PRAGMA busy_timeout=5000");
       resetDb.prepare(`DELETE FROM session_events WHERE session_id IN (?, ?)`).run(campaignRootId, campaignChildId);
       resetDb.prepare(`UPDATE sessions SET status=? WHERE id=?`).run(pass1Statuses[campaignRootId]!, campaignRootId);
       resetDb.prepare(`UPDATE sessions SET status='idle' WHERE id=?`).run(campaignChildId);
