@@ -57,3 +57,26 @@ test("only bounded structural values survive diagnostic forwarding", () => {
     "artifact-checkbox-diagnostic " + "x".repeat(2048),
   ]), []);
 });
+
+test("forwarded interceptor ancestry preserves fixed identity and rejects planted private values", () => {
+  const structure = [
+    { tagName: "SPAN", classes: ["toast-message", "PRIVATE", "PRIVATE"], text: "PRIVATE" },
+    { tagName: "DIV", classes: ["toast-copy"] },
+    { tagName: "PRIVATE", classes: ["modal", {}, null, "ev-frame", "ev-mark"] },
+    null,
+    { tagName: "DIV", classes: ["modal-backdrop"] },
+  ];
+  const lines = output(["artifact-checkbox-diagnostic " + JSON.stringify({
+    trigger: "slow", roundTripMs: 56, checkbox: { intercepted: true, interceptor: {
+      tagName: "SPAN", structure,
+    } },
+  })]);
+  assert.equal(lines.length, 1);
+  assert.doesNotMatch(lines[0], /PRIVATE|modal-backdrop/);
+  assert.deepEqual(JSON.parse(lines[0].slice("artifact-checkbox-diagnostic ".length)).checkbox.interceptor.structure, [
+    { tagName: "SPAN", classes: ["toast-message", "other"] },
+    { tagName: "DIV", classes: ["toast-copy"] },
+    { tagName: "other", classes: ["modal", "other", "ev-frame", "ev-mark"] },
+    { tagName: "other", classes: [] },
+  ]);
+});
