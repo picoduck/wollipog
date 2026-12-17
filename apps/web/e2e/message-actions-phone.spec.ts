@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import { waitForSessionPreview } from "./session-readiness.js";
 
 /**
  * Message actions on phones (#5138): the last prompt of a dense transcript is long and wrapped, and
@@ -63,6 +64,39 @@ function expectInside(result: Awaited<ReturnType<typeof measure>>) {
   }
 }
 
+test("a long Side Chat prompt keeps its full width beside its two actions", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto("/command-inbox-projects-e2e.html?fullShell=1&sideChat=conversation");
+  await page.evaluate(() => localStorage.clear());
+  await page.reload();
+  await page.getByRole("button", { name: /Alpha Session/ }).first().click();
+  const open = page.getByRole("button", { name: "Open Session", exact: true });
+  await waitForSessionPreview(page);
+  if (await open.isVisible()) await open.click();
+  await expect(page.locator(".composer-input")).toBeAttached();
+  await page.getByRole("button", { name: "Side Panel", exact: true }).click();
+  const panel = page.locator("#right-panel");
+  await panel.locator(".rpanel-switcher").click();
+  await page.getByRole("menuitemradio", { name: "Side Chat" }).click();
+  const row = panel.locator(".tl-row.user");
+  await row.locator(".bubble-text").evaluate((element) => {
+    element.textContent = "What does the frozen lockfile flag change in CI? ".repeat(8);
+  });
+  const sizes = await row.evaluate((element) => {
+    const stack = element.querySelector(".tl-message-stack")!.getBoundingClientRect();
+    return {
+      row: element.getBoundingClientRect().width,
+      rowLeft: element.getBoundingClientRect().left,
+      stack: stack.width,
+      buttons: [...element.querySelectorAll(".tl-user-actions button")]
+        .map((button) => ({ label: button.getAttribute("aria-label"), left: button.getBoundingClientRect().left })),
+    };
+  });
+  expect(sizes.buttons.map((button) => button.label)).toEqual(["Copy Message", "More Message Actions"]);
+  expect(sizes.stack).toBeCloseTo(sizes.row * 0.8, 0);
+  expect(sizes.buttons[0]!.left).toBeGreaterThanOrEqual(sizes.rowLeft - 0.5);
+});
+
 for (const viewport of [{ width: 390, height: 844 }, { width: 320, height: 640 }, { width: 1280, height: 800 }]) {
   for (const touch of [false, true]) {
     const pointer = touch ? "touch" : "fine pointer";
@@ -75,6 +109,9 @@ for (const viewport of [{ width: 390, height: 844 }, { width: 320, height: 640 }
       const result = await measure(page);
       await testInfo.attach("message-action-rects", { body: JSON.stringify(result), contentType: "application/json" });
       expectInside(result);
+      // The last prompt's whole set, so a missing action cannot pass by measuring fewer.
+      expect(result.groups.filter((group) => group.name === "Message Actions").at(-1)!.buttons.map((button) => button.label))
+        .toEqual(touch ? ["Copy Message"] : ["Copy Message", "Edit as a New Turn", "More Message Actions"]);
       await expect(copy).toBeInViewport({ ratio: 1 });
 
       await page.evaluate(() => {

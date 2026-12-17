@@ -9432,9 +9432,16 @@ textarea {
   bottom: 0;
 }
 /* The cluster hangs outside its stack, so a long message leaves room for it: on a phone the 80%
-   share alone would push Copy Message past the left edge (#5138). The room is its three small
-   buttons, their two gaps and its offset from the bubble. */
+   share alone would push Copy Message past the left edge (#5138). Each small button takes its width
+   and one space, a gap or the offset from the bubble. The room follows the buttons shown, so a
+   two-button cluster such as Side Chat's keeps its width. */
 .tl-row.user > .tl-message-stack:has(> .tl-user-actions) {
+  max-width: min(80%, calc(100% - var(--control-h-sm) - var(--space-1)));
+}
+.tl-row.user > .tl-message-stack:has(> .tl-user-actions > button ~ button) {
+  max-width: min(80%, calc(100% - 2 * var(--control-h-sm) - 2 * var(--space-1)));
+}
+.tl-row.user > .tl-message-stack:has(> .tl-user-actions > button ~ button ~ button) {
   max-width: min(80%, calc(100% - 3 * var(--control-h-sm) - 3 * var(--space-1)));
 }
 .tl-user-actions,
