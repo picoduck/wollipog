@@ -35,6 +35,7 @@ test("an accepted Orchestrator relaunch waits for registration on the current so
 }, async (t) => {
   const registrations = new Set<number>();
   const credentialConnections: number[] = [];
+  const statuses: string[] = [];
   let fixtureAvailable = false;
   const cp = await startFakeControlPlane({
     manualRegistration: true,
@@ -51,6 +52,13 @@ test("an accepted Orchestrator relaunch waits for registration on the current so
       }
       if (message.type === "agent_control_credential" && message.sessionId === "relaunch") {
         credentialConnections.push(connection);
+        // Answer as the control plane does, so the runner has no unacknowledged registration to
+        // re-send and every further credential frame is a defect, not a retry.
+        const { tokenHash } = message as { tokenHash?: string };
+        socket.send(JSON.stringify({ type: "agent_control_credential_registered", sessionId: "relaunch", tokenHash, accepted: true }));
+      }
+      if (message.type === "session_status" && message.sessionId === "relaunch") {
+        statuses.push(`${connection}:${(message as { status?: string }).status}`);
       }
     },
   });
@@ -175,7 +183,10 @@ SessionManager.prototype.start = async function(...args) {
   await until(() => registrations.has(2), "second reconnect registration not received");
   assert.deepEqual(credentialConnections, [], "no credential is registered before the replacement registers");
   register(third);
-  await until(() => credentialConnections.length > 0, "relaunch did not register its credential");
+  // The provider launch settling is the milestone: by then every credential frame the launch sends
+  // has been sent, and the acknowledgement leaves no legitimate retry to count.
+  await until(() => statuses.includes("2:idle"), "the relaunched provider did not finish launching");
+  assert.deepEqual(statuses, ["2:starting", "2:idle"], "the relaunch starts once, on the registered replacement");
   assert.deepEqual(credentialConnections, [2], "the credential is registered once, on the registered replacement");
   assert.doesNotMatch(output, /control plane protocol unknown|still reconnecting to Wollipog/);
 });
