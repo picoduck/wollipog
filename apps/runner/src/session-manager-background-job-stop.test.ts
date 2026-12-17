@@ -17,7 +17,7 @@ import type {
   DriverOptions,
 } from "./drivers/driver.js";
 import { SessionManager, type DurableCommandLifecycle } from "./session-manager.js";
-import { SessionStore } from "./session-store.js";
+import { SessionStore, type SessionMeta } from "./session-store.js";
 
 // #1780: an authorized actor stops one managed background job by id from outside the session. Only
 // that job ends; what waited on it proceeds as though it had ended on its own.
@@ -846,7 +846,14 @@ test("a restored model stop keeps its own continuation through a later backgroun
   }
 });
 
-test("the Claude terminal barrier waits for all four Agent-tool jobs (#5044)", async () => {
+async function withClaudeBarrier(run: (fixture: {
+  prompt: (text: string) => void;
+  frame: (value: unknown) => void;
+  complete: (id: string) => void;
+  submitted: string[];
+  meta: () => SessionMeta;
+  queued: () => boolean;
+}) => Promise<void>) {
   const root = mkdtempSync(join(tmpdir(), "wollipog-agent-barrier-"));
   const dataDir = join(root, "data");
   const store = new SessionStore(join(dataDir, "sessions"));
@@ -863,7 +870,10 @@ test("the Claude terminal barrier waits for all four Agent-tool jobs (#5044)", a
   const frame = (value: unknown) => child.stdout.write(JSON.stringify(value) + "\n");
   const factory = (_kind: unknown, options: DriverOptions, callbacks: DriverCallbacks) =>
     new ClaudeCodeDriver(options, callbacks, { spawn: () => child, kill: () => {} } as never);
-  const manager = new SessionManager(() => {}, () => {}, store, "runner", undefined, factory as never, dataDir, 1);
+  let queued = false;
+  const manager = new SessionManager(message => {
+    if (message.type === "session_queue") queued = message.queue.length > 0;
+  }, () => {}, store, "runner", undefined, factory as never, dataDir, 1);
   try {
     const spec = claudeSpec("s_agent_barrier", root);
     await manager.start(spec);
@@ -871,7 +881,17 @@ test("the Claude terminal barrier waits for all four Agent-tool jobs (#5044)", a
     const complete = (id: string) => frame({
       type: "system", subtype: "task_notification", task_id: id, status: "completed",
     });
-    manager.prompt(spec.sessionId, "delegate four independent tasks");
+    await run({ prompt: text => manager.prompt(spec.sessionId, text), frame, complete, submitted, meta, queued: () => queued });
+  } finally {
+    lines.close();
+    manager.shutdownAll();
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test("the Claude terminal barrier waits for all four Agent-tool jobs (#5044)", () =>
+  withClaudeBarrier(async ({ prompt, frame, complete, submitted, meta }) => {
+    prompt("delegate four independent tasks");
     await waitFor(() => submitted.length === 1, "the launching turn was not submitted");
 
     const agents = ["agent-a", "agent-b", "agent-c", "agent-d"];
@@ -919,12 +939,71 @@ test("the Claude terminal barrier waits for all four Agent-tool jobs (#5044)", a
         ["unknown-task", "unknown", "completed"]]);
     frame({ type: "result", subtype: "success" });
     await waitFor(() => meta().status === "idle", "the barrier turn did not finish");
-  } finally {
-    lines.close();
-    manager.shutdownAll();
-    rmSync(root, { recursive: true, force: true });
-  }
-});
+  }));
+
+for (const scenario of ["shell", "unknown", "already queued shell"] as const) {
+  const launchType = scenario === "unknown" ? "unknown" : "shell";
+  test(`the ${scenario} continuation waits for the last Agent (#5150)`, () =>
+    withClaudeBarrier(async ({ prompt, frame, complete, submitted, meta, queued }) => {
+      if (launchType === "shell") {
+        prompt("run a background command");
+        await waitFor(() => submitted.length === 1, "the shell turn was not submitted");
+        frame({ type: "assistant", message: { content: [{
+          type: "tool_use", id: "toolu_bash", name: "Bash", input: { run_in_background: true },
+        }] } });
+        frame({ type: "system", subtype: "task_started", task_id: "bash", tool_use_id: "toolu_bash" });
+        frame({ type: "result", subtype: "success" });
+        await waitFor(() => meta().status === "idle", "the shell turn did not finish");
+      }
+
+      const turns = submitted.length + 1;
+      prompt("delegate three tasks");
+      await waitFor(() => submitted.length === turns, "the Agent turn was not submitted");
+      if (scenario === "already queued shell") {
+        complete("bash");
+        await waitFor(queued, "the Bash continuation was not queued behind the Agent turn");
+      }
+      const agents = ["agent-a", "agent-b", "agent-c"];
+      for (const id of agents) {
+        frame({ type: "assistant", message: { content: [{
+          type: "tool_use", id: `toolu_${id}`, name: "Agent", input: { run_in_background: true },
+        }] } });
+        frame({ type: "user", message: { content: [{
+          type: "tool_result", tool_use_id: `toolu_${id}`, content: "Async agent launched successfully.",
+        }] }, tool_use_result: { status: "async_launched", agentId: id } });
+      }
+      frame({ type: "result", subtype: "success" });
+      await waitFor(() => meta().status === "idle", "the Agent turn did not finish");
+
+      complete("agent-a");
+      complete("agent-b");
+      // A task first observed between turns has neither a tool alias nor a known parent.
+      if (launchType === "unknown") frame({ type: "system", subtype: "task_started", task_id: "bash" });
+      if (scenario !== "already queued shell") complete("bash");
+      await waitFor(() => meta().backgroundJobs?.some(job => job.id === "bash" &&
+        job.launchType === launchType && job.terminalStatus === "completed") === true, "missing Bash completion");
+      await waitFor(() => meta().pendingBackgroundTaskIds?.length === 1, "expected one remaining Agent");
+      assert.deepEqual(meta().pendingBackgroundTaskIds, ["agent-c"]);
+      await new Promise(resolve => setTimeout(resolve, 50));
+      assert.equal(submitted.length, turns, "Claude received a premature terminal barrier");
+
+      complete("agent-c");
+      const results: string[] = [];
+      for (let i = 0; i < 2; i++) {
+        await waitFor(() => submitted.length === turns + i + 1, "missing continuation");
+        const text = submitted[turns + i]!;
+        assert.ok(text.includes(CONTINUATION_PREFIX));
+        const summary = text.match(/Runner-managed terminal results:\n(\[[^\n]*\])/)?.[1];
+        assert.ok(summary);
+        for (const job of JSON.parse(summary)) results.push(job.id);
+        frame({ type: "stream_event", event: { type: "content_block_delta",
+          delta: { type: "text_delta", text: "Results received." } } });
+        frame({ type: "result", subtype: "success" });
+      }
+      await waitFor(() => meta().status === "idle" && !meta().backgroundWorkState, "results were not settled");
+      assert.deepEqual(results.sort(), [...agents, "bash"]);
+    }));
+}
 
 test("with the real Claude driver, a model stop in a later turn starts no continuation turn (#1855)", async () => {
   const root = mkdtempSync(join(tmpdir(), "wollipog-job-model-stop-driver-"));

@@ -1433,6 +1433,26 @@ function owesBackgroundContinuation(job: DurableBackgroundJob): boolean {
     !job.continuationMissingResultAt && !job.continuationRetryExhaustedAt);
 }
 
+/** A Bash task can predate the Agent turn or be discovered without a parent between
+ * turns (#5150). Its continuation asks Claude for a final answer for the whole workflow.
+ * Keep delivery receipts grouped by parent, but defer the entire affected continuation
+ * until the live Agent jobs finish. Historical ledger rows alone cannot hold delivery. */
+function agentBlockedContinuations(meta: SessionMeta | null): Set<string> {
+  const blocked = new Set<string>();
+  if (meta?.driver !== "claude-code" || !meta.pendingBackgroundTaskIds?.length) return blocked;
+  const pending = new Set(meta.pendingBackgroundTaskIds);
+  const jobs = meta.backgroundJobs ?? [];
+  if (jobs.some(job => job.launchType === "agent" && pending.has(job.id) && !job.terminalObservedAt)) {
+    for (const job of jobs) {
+      if (job.continuationId && job.restartedAt === undefined &&
+          (job.launchType === "shell" || job.launchType === "unknown")) {
+        blocked.add(job.continuationId);
+      }
+    }
+  }
+  return blocked;
+}
+
 /** The owed continuations whose automatic attempts stopped after bounded launch failures (#3542). */
 function launchHeldBackgroundJobs(meta: Pick<SessionMeta, "backgroundJobs">): DurableBackgroundJob[] {
   return (meta.backgroundJobs ?? []).filter((job) =>
@@ -18475,6 +18495,15 @@ export class SessionManager {
         this.emitStatus(sessionId, current?.status === "stopped" ? "stopped" : "idle");
         return;
       }
+      // A turn ahead of this queued prompt may have launched Agents since selection.
+      // Their lifecycle updates wake the durable scheduler again.
+      if (managedContinuation) {
+        const blocked = agentBlockedContinuations(current);
+        if (managedJobs.some(job => job.continuationId && blocked.has(job.continuationId))) {
+          this.emitStatus(sessionId, "idle");
+          return;
+        }
+      }
       const submittedAt = Date.now();
       if (managedContinuation) {
         const selected = new Set(backgroundJobIds);
@@ -25003,8 +25032,10 @@ export class SessionManager {
   }
 
   private queuedBackgroundJobIds(meta: SessionMeta | null): string[] {
+    const blocked = agentBlockedContinuations(meta);
     const queued = (meta?.backgroundJobs ?? [])
       .filter((job) => job.continuationQueuedAt && !job.continuationSubmittedAt &&
+        !(job.continuationId && blocked.has(job.continuationId)) &&
         !job.assistantResultPersistedAt && !job.continuationRetryExhaustedAt &&
         job.continuationLaunchHeldAt === undefined)
       .sort((left, right) => left.continuationQueuedAt! - right.continuationQueuedAt!);
