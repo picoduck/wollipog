@@ -163,6 +163,7 @@ import {
   launchRegistrationDeadline,
   prepareOnRegisteredConnection,
   prepareWithNegotiatedProtocol,
+  releaseRelaysUnlessLive,
   waitForLaunchRegistration,
 } from "./launch-registration-wait.js";
 import { AgentControlFifoRelays, agentControlFifoRelayBase } from "./agent-control-fifo-relay.js";
@@ -1359,15 +1360,16 @@ const sessions: SessionManager = new SessionManager(() => {}, log, store, config
     }
     // An Orchestrator with independent provider permissions needs the peer's protocol to launch at
     // all (#5076). Each of its registration waits shares one deadline, and a launch that runs out of
-    // time releases its relays as preparation against an unknown peer always has.
+    // time releases its relays as preparation against an unknown peer always has, unless a live
+    // provider of the session (an identity check's subject) still owns them.
     const additiveOrchestrator = isOrchestratorLaunch(meta) && !usesOrchestratorPresetPermissions(meta.config);
     let registrationDeadline: number | undefined;
     const registrationTiming = (): LaunchRegistrationTiming => ({
       assertCurrent: assertPreparationCurrent,
       deadline: registrationDeadline ??= launchRegistrationDeadline(),
-      onTimeout: async () => {
-        await Promise.all([agentControlRelays.close(meta.sessionId), agentControlFifoRelays?.close(meta.sessionId)]);
-      },
+      onTimeout: releaseRelaysUnlessLive(meta.sessionId, () => sessions.liveSessionIds(), async (sessionId) => {
+        await Promise.all([agentControlRelays.close(sessionId), agentControlFifoRelays?.close(sessionId)]);
+      }),
       ...(cancellation?.signal ? { signal: cancellation.signal } : {}),
     });
     if (requiresClaudeManagerHook(meta, claudeHookFeatureEnabled) && controlPlaneProtocolVersion == null) {

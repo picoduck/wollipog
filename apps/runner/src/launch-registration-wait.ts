@@ -45,6 +45,22 @@ export interface PreparedForProtocol<Prepared> {
 const abortableSleep = (ms: number, signal?: AbortSignal) =>
   delay(ms, undefined, signal ? { signal } : undefined).catch(() => undefined);
 
+/**
+ * The relay cleanup for a launch that ran out of time. The same preparation also serves identity
+ * checks for a session whose provider is still running, and that provider owns the relays it was
+ * given: release them only when no provider of the session is live. A worktree rebind retires its
+ * old provider before preparing the replacement, so its relays are released.
+ */
+export function releaseRelaysUnlessLive(
+  sessionId: string,
+  liveSessionIds: () => readonly string[],
+  close: (sessionId: string) => Promise<void>,
+): () => Promise<void> {
+  return async () => {
+    if (!liveSessionIds().includes(sessionId)) await close(sessionId);
+  };
+}
+
 export function launchRegistrationDeadline(now: number = performance.now()): number {
   return now + LAUNCH_REGISTRATION_WAIT_MS;
 }

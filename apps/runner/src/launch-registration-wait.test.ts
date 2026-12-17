@@ -5,6 +5,7 @@ import {
   LAUNCH_REGISTRATION_WAIT_MS,
   prepareOnRegisteredConnection,
   prepareWithNegotiatedProtocol,
+  releaseRelaysUnlessLive,
   waitForLaunchRegistration,
 } from "./launch-registration-wait.js";
 
@@ -178,6 +179,30 @@ test("a launch that does not wait keeps the protocol negotiated when its prepara
   });
   assert.deepEqual(result, { prepared: "relay", protocolVersion: 500 },
     "an ordinary or preset launch provisions for the peer that dispatched it, as before #5076");
+});
+
+test("a timed-out preparation never closes relays a live provider of the session still owns", async () => {
+  const closed: string[] = [];
+  const close = async (sessionId: string) => { closed.push(sessionId); };
+  // An identity check prepares against a provider that keeps running: its endpoints stay open.
+  await releaseRelaysUnlessLive("orchestrator", () => ["orchestrator", "other"], close)();
+  assert.deepEqual(closed, []);
+  // A relaunch, or a worktree rebind whose old provider has retired, owns them and releases them.
+  await releaseRelaysUnlessLive("orchestrator", () => ["other"], close)();
+  assert.deepEqual(closed, ["orchestrator"]);
+});
+
+test("timeout cleanup reads provider liveness when the deadline passes, not when the wait began", async () => {
+  const h = harness();
+  const live = ["orchestrator"];
+  const closed: string[] = [];
+  h.at(300, () => { live.length = 0; });
+  await assert.rejects(waitForLaunchRegistration(() => false, {
+    ...h.wait,
+    deadline: 500,
+    onTimeout: releaseRelaysUnlessLive("orchestrator", () => live, async (sessionId) => { closed.push(sessionId); }),
+  }), { message: LAUNCH_REGISTRATION_TIMEOUT_MESSAGE });
+  assert.deepEqual(closed, ["orchestrator"]);
 });
 
 test("an abort signal wakes the real sleep at once instead of after the poll interval", async () => {
