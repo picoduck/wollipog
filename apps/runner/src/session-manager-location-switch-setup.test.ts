@@ -3075,9 +3075,18 @@ interface KeepInternals {
 }
 const keepInternalsOf = (h: Harness) => h.manager as unknown as KeepInternals;
 
+const alive = (pid: number): boolean => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
 // An exited orphan retains its PID until its adopter reaps it. kill(pid, 0) still
 // succeeds for that zombie, although it can no longer run a setup server.
-const alive = (pid: number): boolean => {
+const running = (pid: number): boolean => {
   try {
     const identity = parseLinuxProcStat(pid, readFileSync(`/proc/${pid}/stat`, "utf8"));
     assert.ok(identity, `could not parse process ${pid}'s stat`);
@@ -3092,10 +3101,10 @@ async function assertProcessEnded(pid: number): Promise<void> {
   // spawnAgent starts boundary termination on close. Allow its asynchronous
   // completion to become observable, without signalling from this assertion.
   const deadline = performance.now() + 500;
-  while (alive(pid) && performance.now() < deadline) {
+  while (running(pid) && performance.now() < deadline) {
     await new Promise<void>((resolve) => setTimeout(resolve, 10));
   }
-  assert.equal(alive(pid), false, "the step's server ended with the step, before the request failed");
+  assert.equal(running(pid), false, "the step's server ended with the step, before the request failed");
 }
 
 const keptNotices = (h: Harness) => errorText(h).filter((text) => /^Kept the (worktree|directory)/u.test(text));
@@ -3715,9 +3724,9 @@ test("deleting a session leaves a worktree whose retirement its switch overtook,
 
 test("setup process exit observation rejects a surviving process", async () => {
   if (process.platform !== "linux") return;
-  assert.equal(alive(process.pid), true);
+  assert.equal(running(process.pid), true);
   await assert.rejects(assertProcessEnded(process.pid), /the step's server ended with the step/u);
-  assert.equal(alive(process.pid), true, "observation never terminates the process under test");
+  assert.equal(running(process.pid), true, "observation never terminates the process under test");
 });
 
 // Not a behavior test: it records why a kept request has no setup process to stop. A setup step owns
