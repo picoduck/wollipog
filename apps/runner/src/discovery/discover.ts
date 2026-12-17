@@ -419,7 +419,7 @@ function modelKey(a: AgentDefinition): string {
  */
 export async function enrichAgentModels(
   agents: AgentDefinition[],
-  options: { refresh?: boolean; authorize?: ConfiguredAcpProbeOptions["authorize"]; authorizeLaunchHome?: ConfiguredAcpProbeOptions["authorize"]; resolveEnv?: (agent: AgentDefinition) => Record<string, string> } = {},
+  options: { refresh?: boolean; authorize?: ConfiguredAcpProbeOptions["authorize"]; authorizeLaunchHome?: ConfiguredAcpProbeOptions["authorize"]; resolveEnv?: (agent: AgentDefinition) => Record<string, string>; log?: (message: string) => void } = {},
 ): Promise<AgentDefinition[]> {
   const pairs = new Map<string, AgentDefinition>();
   for (const agent of agents) pairs.set(modelKey(agent), agent);
@@ -435,11 +435,34 @@ export async function enrichAgentModels(
         try { authorization = await options.authorizeLaunchHome?.(agent, env); } catch { /* Busy launch HOME: use isolated installation state. */ }
         authorization ??= await options.authorize(agent, env);
         discoveries.set(key, await discoverAgentModels({ ...agent, env: authorization.env ?? env }, { ...options, onProcess: (proof) => processes.push(proof) }));
-      } catch { /* discovery cannot bypass another runner's HOME lease */ }
+      } catch (error) {
+        // Discovery cannot bypass another runner's HOME lease. The catalog list stays in place, so
+        // say why: silently advertising catalog models hides which model list a picker shows.
+        options.log?.(`model discovery for ${agent.id} did not run; advertising catalog models: ${
+          error instanceof Error ? error.message : String(error)}`);
+      }
       finally { await authorization?.settle(processes); }
     }),
   );
   return agents.map((agent) => applyAgentModelDiscovery(agent, discoveries.get(modelKey(agent))));
+}
+
+/**
+ * Model enrichment runs on the merged list, before provider-account projection. A native launch
+ * HOME held by another runner leaves the merged row unavailable then, and the projection makes
+ * it launchable through its account afterward, so it would otherwise advertise only the static
+ * catalog. Enrich exactly the agents the projection made available; earlier results stay as-is.
+ */
+export async function enrichModelsForProjectedAvailability(
+  enrichedFrom: readonly AgentDefinition[],
+  projected: AgentDefinition[],
+  enrich: (agents: AgentDefinition[]) => Promise<AgentDefinition[]>,
+): Promise<AgentDefinition[]> {
+  const alreadyEligible = new Set(enrichedFrom.filter((agent) => agent.available === true).map((agent) => agent.id));
+  const pending = projected.filter((agent) => agent.available === true && !alreadyEligible.has(agent.id));
+  if (!pending.length) return projected;
+  const enriched = new Map((await enrich(pending)).map((agent) => [agent.id, agent]));
+  return projected.map((agent) => enriched.get(agent.id) ?? agent);
 }
 
 /** Pure normalized-capability projection, exported so hidden-model aggregation stays regression-tested. */

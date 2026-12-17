@@ -282,6 +282,7 @@ import {
 import {
   discoverAgents,
   enrichAgentModels,
+  enrichModelsForProjectedAvailability,
   mergeAgents,
   probeConfiguredAcpAgents,
   probeConfiguredPiAgents,
@@ -2496,18 +2497,20 @@ async function discoverAndPublish(refreshModels: boolean, refreshSubscriptionUsa
   }
   // Enrich the merged list with dynamic per-version/context models (live app-server model/list,
   // labeled cache fallback, codex-exec cache, or Claude aliases), replacing the catalog list.
+  const mergedAgents = mergeAgents(configAgents, discovered, [...configuredAcpAgents, ...configuredPiAgents],
+    new Set(config.agents.filter((agent) => Object.keys(agent.env ?? {}).length > 0).map((agent) => agent.id)));
+  const modelEnrichment = {
+    refresh: refreshModels,
+    authorize: (agent: AgentDefinition, env: Record<string, string>) => sessions.prepareDiscoveryProbe(agent, env),
+    authorizeLaunchHome: authorizeDiscoveryLaunchHome,
+    resolveEnv: (agent: AgentDefinition) => {
+      const configured = config.agents.find((candidate) => candidate.id === agent.id);
+      return configured ? resolveRunnerLocalAgentEnvironment(configured, agent.env) : agent.env;
+    },
+    log,
+  };
   metadata.agents = applyClaudeHookCapability(
-    await enrichAgentModels(
-      mergeAgents(configAgents, discovered, [...configuredAcpAgents, ...configuredPiAgents],
-        new Set(config.agents.filter((agent) => Object.keys(agent.env ?? {}).length > 0).map((agent) => agent.id))), {
-      refresh: refreshModels,
-      authorize: (agent, env) => sessions.prepareDiscoveryProbe(agent, env),
-      authorizeLaunchHome: authorizeDiscoveryLaunchHome,
-      resolveEnv: (agent) => {
-        const configured = config.agents.find((candidate) => candidate.id === agent.id);
-        return configured ? resolveRunnerLocalAgentEnvironment(configured, agent.env) : agent.env;
-      },
-    }),
+    await enrichAgentModels(mergedAgents, modelEnrichment),
     claudeHookFeatureEnabled,
     log,
   );
@@ -2543,6 +2546,10 @@ async function discoverAndPublish(refreshModels: boolean, refreshSubscriptionUsa
   for (const [accountId, status] of accountStatus) providerAccountAuthStatus.set(accountId, status);
   metadata.agents = projectProviderAccountDiscoveryReadiness(metadata.agents, config.providerAccounts, accountStatus,
     (account) => providerProfileGrants.usable(account));
+  // A row whose native launch HOME another runner holds was unavailable during enrichment above;
+  // its provider account can make it launchable here, and it must not keep the catalog models.
+  metadata.agents = await enrichModelsForProjectedAvailability(mergedAgents, metadata.agents,
+    (agents) => enrichAgentModels(agents, modelEnrichment));
   metadata.agents = metadata.agents.map((agent) => {
     if (agent.driver !== "claude-code" && agent.driver !== "codex-app-server") return agent;
     const installationReport = agent.providerReadiness ?? providerReadinessObservation(agent, agent.authStatus ?? "unknown");

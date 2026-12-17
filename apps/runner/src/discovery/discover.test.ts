@@ -20,6 +20,7 @@ import {
   probeConfiguredAcpAgents,
   probeConfiguredPiAgents as realProbeConfiguredPiAgents,
   discoverAgents,
+  enrichModelsForProjectedAvailability,
   unavailableCodexAgentDefinition,
   unavailableClaudeAgentDefinition,
 } from "./discover.js";
@@ -688,6 +689,38 @@ test("model enrichment excludes hidden capabilities from aggregate knobs while r
   assert.deepEqual(enriched.capabilities?.effortLevels, ["low"]);
   assert.equal(enriched.capabilities?.supportsImages, false, "hidden image model does not advertise picker capability");
   assert.equal(enriched.capabilities?.modelSource, "live");
+});
+
+test("an agent made available by its provider account after enrichment still gets live models", async () => {
+  // Another runner holds the native launch HOME, so the merged Codex row is unavailable when the
+  // first enrichment runs; the provider-account projection then makes it launchable.
+  const catalog = capabilitiesFor("codex-app-server")!;
+  const heldCodex = cfg({ id: "codex-app", command: "codex", driver: "codex-app-server", available: false,
+    capabilities: catalog, unavailableReason: "The launch account could not be inspected." });
+  const claude = cfg({ id: "claude-native", available: true });
+  const projected = [{ ...heldCodex, available: true, unavailableReason: undefined }, claude];
+  const enrichedBatches: string[][] = [];
+  const result = await enrichModelsForProjectedAvailability([heldCodex, claude], projected, async (agents) => {
+    enrichedBatches.push(agents.map((agent) => agent.id));
+    return agents.map((agent) => applyAgentModelDiscovery(agent, { source: "live", models: [{ id: "gpt-live", default: true }] }));
+  });
+  assert.deepEqual(enrichedBatches, [["codex-app"]], "only the newly available agent is probed again");
+  assert.equal(result[0]!.capabilities?.modelSource, "live");
+  assert.deepEqual(result[0]!.capabilities?.models.map((model) => model.id), ["gpt-live"]);
+  assert.equal(result[1], claude, "an agent already enriched before projection is untouched");
+});
+
+test("projection-gated model enrichment skips agents that stay unavailable or were already probed", async () => {
+  const signedOut = cfg({ id: "codex-app", command: "codex", driver: "codex-app-server", available: false });
+  const ready = cfg({ id: "claude-native", available: true });
+  let calls = 0;
+  const projected = [signedOut, { ...ready, available: true }];
+  const result = await enrichModelsForProjectedAvailability([signedOut, ready], projected, async (agents) => {
+    calls += 1;
+    return agents;
+  });
+  assert.equal(calls, 0);
+  assert.equal(result, projected);
 });
 
 test("Claude model metadata cannot re-enable unverified effort or image transport", () => {
