@@ -29,7 +29,8 @@ import type {
 import { pendingRequests, UI_SUBSCRIPTION_RATE_WINDOW_MS } from "@wollipog/protocol";
 import { reconcileQuestionDrafts, warmQuestionDraftCache } from "./question-drafts.js";
 import { CONTROL_PLANE_WS } from "./config.js";
-import { expireFollowTailAnchor } from "./useFollowTail.js";
+import { expireFollowTailAnchor, hasSavedFollowTailAnchor } from "./useFollowTail.js";
+import { LruMap } from "./lru-map.js";
 import { DEVICE_TOKEN_CHANGED_EVENT, deviceToken } from "./device-token.js";
 import {
   createBrowserUiConnection,
@@ -716,7 +717,7 @@ function contiguousEventHighWater(events: readonly SessionEvent[], afterSeq: num
   return cursor;
 }
 
-/** Fast path: live events arrive in seq order, so append in place; only reconcile
+/** Fast path: live events arrive in seq order, so append to a bounded snapshot; only reconcile
  * (dedupe + sort) when something arrives out of order or duplicated. */
 function appendEvent(existing: SessionEvent[] | undefined, e: SessionEvent): SessionEvent[] {
   const arr = existing ?? [];
@@ -1007,7 +1008,13 @@ function reducer(state: State, action: Action): State {
         ? events.get(action.sessionId)
         : events.get(action.sessionId)?.filter((entry) => entry.seq >= (windowBase ?? 0) &&
           (action.windowThroughSeq === undefined || entry.seq <= action.windowThroughSeq));
-      const merged = mergeEvents(retained, action.events);
+      // A frozen forward cursor can predate a live trim. Only an explicit older read or a
+      // replacement window may prepend below the new base, never a detached forward page.
+      const base = state.eventWindows.get(action.sessionId)?.baseSeq ?? 0;
+      const incoming = action.windowHasOlder === undefined && base > 0 && (action.events[0]?.seq ?? base) < base
+        ? action.events.filter(row => row.seq >= base)
+        : action.events;
+      const merged = mergeEvents(retained, incoming);
       events.set(action.sessionId, merged);
       const session = state.sessions.get(action.sessionId);
       // A bounded window holds only the newest events, so folding a ring from it would erase
@@ -1895,6 +1902,7 @@ export class Store {
     bytes: number;
   }>();
   private readerCacheBytes = 0;
+  private readonly eventReaders = new Set<{ sessionId: string; following: () => boolean }>();
   private gapRequestSequence = 0;
   private readonly gapOperations = new Map<string, EventGapFence>();
   /** The session ids each in-flight session backfill must leave alone (#2803). */
@@ -2041,6 +2049,9 @@ export class Store {
     }
     if (action.type === "msg" && action.msg.type === "session_event") {
       next = this.reconcileDeferredLive(this.state, next, action.msg.event);
+      next = this.boundLiveWindow(next, action.msg.event.sessionId);
+    } else if (action.type === "msg" && action.msg.type === "session_events_reset") {
+      next = this.boundLiveWindow(next, action.msg.sessionId);
     }
     // Any authoritative replacement invalidates the prior reading-window owner, even if its
     // numerical base happens to match. Ordinary older prepends extend that same window instead.
@@ -2063,6 +2074,57 @@ export class Store {
       saveInboxState(next.inbox, this.instanceScope, this.inboxStorage);
     }
     if (filtersChanged) saveSessionFilters(next.filters, this.instanceScope, this.inboxStorage);
+  }
+
+  /** Check the mounted reader even if persistence was evicted or no anchor has painted yet.
+   * Re-registering on Resume releases a large reading window even on a quiet session. */
+  watchEventReader = (sessionId: string, following: () => boolean): (() => void) => {
+    const reader = { sessionId, following };
+    this.eventReaders.add(reader);
+    this.trimAfterReading(sessionId);
+    return () => { this.eventReaders.delete(reader); };
+  };
+
+  private trimAfterReading(sessionId: string): void {
+    const next = this.boundLiveWindow(this.state, sessionId);
+    if (next !== this.state) {
+      this.commit(next);
+      this.publish();
+    }
+  }
+
+  private boundLiveWindow(state: State, sessionId: string): State {
+    const rows = state.events.get(sessionId);
+    if (!rows || rows.length <= 2_000) return state;
+    const window = state.eventWindows.get(sessionId);
+    // Never move a page fence or invalidate an explicit reading position. An older prepend
+    // itself does not trigger eviction, even if the reader is still filling the viewport.
+    if (window?.loadingOlder || window?.laterGap || this.gapOperations.has(sessionId) ||
+        hasSavedFollowTailAnchor(this.instanceScope, sessionId)) return state;
+    for (const reader of this.eventReaders) {
+      if (reader.sessionId === sessionId && !reader.following()) return state;
+    }
+
+    // Discard in batches to amortize rebuilding TimelineBuilder, timestamps and row indexes.
+    // Prefer a whole turn. As with bounded REST openings a very long turn can start offscreen.
+    let start = rows.length - 1_000;
+    const earliest = rows.length - 1_500;
+    while (start > earliest && rows[start]!.payload.kind !== "user_message") start--;
+    if (rows[start]!.payload.kind !== "user_message") start = rows.length - 1_000;
+    const first = rows[start]!;
+    const events = new Map(state.events);
+    events.set(sessionId, tagRebuilt(rows.slice(start)));
+    const eventWindows = new Map(state.eventWindows);
+    eventWindows.set(sessionId, {
+      eventEpoch: state.eventEpochs.get(sessionId) ?? 0,
+      baseSeq: first.seq,
+      hasOlder: true,
+      complete: window?.complete ?? state.eventHistory.get(sessionId)?.everComplete ?? false,
+      turnAligned: first.payload.kind === "user_message",
+      loadingOlder: false,
+      error: null,
+    });
+    return { ...state, events, eventWindows };
   }
 
   /** Prepending older history extends the same window and keeps its forward boundary valid.
@@ -2661,6 +2723,7 @@ export class Store {
     this.pendingGapLive.delete(fence.sessionId);
     this.gapPauseChecks.delete(fence.sessionId);
     this.gapOperations.delete(fence.sessionId);
+    this.trimAfterReading(fence.sessionId);
   };
 
   loadEventGapWindow = (
@@ -2985,8 +3048,10 @@ export function StoreProvider({
       wsRef.current = ws;
       // These bases belong to this socket alone. A REST response or a paged snapshot may have
       // a different inventory, so restore compact frames before they reach the store or observers.
-      const backgroundInventories = new Map<string,
-        Pick<SessionView, "backgroundJobs" | "backgroundJobsTruncated" | "backgroundDeliveries">>();
+      // Cover the Hub's 1,024 dispatched bases plus 512 queued frames that may already
+      // refer to an older base. Compact frames refresh recency just like full frames.
+      const backgroundInventories = new LruMap<string,
+        Pick<SessionView, "backgroundJobs" | "backgroundJobsTruncated" | "backgroundDeliveries">>(1_536);
       const backgroundObservations = new BackgroundDeliveryObservationTracker();
       let backgroundObservationRetryTimer: number | null = null;
       const cancelObservations = () => {
@@ -3240,7 +3305,7 @@ export function useHasStore(): boolean {
 }
 
 /** Stable action handles (never cause re-renders). */
-export function useStoreActions(): Pick<Store, "dispatch" | "navigate" | "setInboxPersistenceEnabled" | "setInboxSelection" | "setInboxSplit" | "setInboxRatio" | "setFilters" | "loadEvents" | "loadTurnStartWindow" | "loadHistoryPreviewHandoff" | "loadOlderEvents" | "beginOlderEventsLoad" | "failOlderEventsLoad" | "eventWindowBase" | "loadSession" | "beginSessionDetailLoad" | "getSession" | "beginSessionsBackfill" | "beginEventHistoryLoad" | "failEventHistoryLoad" | "isEventGapRecoveryCurrent" | "beginEventGapRecovery" | "cancelEventGapRecovery" | "finishEventGapRecovery" | "loadEventGapWindow" | "deferEventTail" | "beginLaterEventsLoad" | "loadLaterEvents" | "failLaterEventsLoad" | "promoteDeferredEventTail" | "eventHighWater" | "recoveryAfter" | "recoveryReadAfter" | "eventEpoch" | "reconcileShellOutputs" | "loadShellHistory" | "removeShellOutput" | "reconnectNow"> {
+export function useStoreActions(): Pick<Store, "dispatch" | "navigate" | "setInboxPersistenceEnabled" | "setInboxSelection" | "setInboxSplit" | "setInboxRatio" | "setFilters" | "loadEvents" | "loadTurnStartWindow" | "loadHistoryPreviewHandoff" | "loadOlderEvents" | "beginOlderEventsLoad" | "failOlderEventsLoad" | "eventWindowBase" | "loadSession" | "beginSessionDetailLoad" | "getSession" | "beginSessionsBackfill" | "beginEventHistoryLoad" | "failEventHistoryLoad" | "isEventGapRecoveryCurrent" | "beginEventGapRecovery" | "cancelEventGapRecovery" | "finishEventGapRecovery" | "loadEventGapWindow" | "deferEventTail" | "beginLaterEventsLoad" | "loadLaterEvents" | "failLaterEventsLoad" | "promoteDeferredEventTail" | "watchEventReader" | "eventHighWater" | "recoveryAfter" | "recoveryReadAfter" | "eventEpoch" | "reconcileShellOutputs" | "loadShellHistory" | "removeShellOutput" | "reconnectNow"> {
   return useStoreHandle();
 }
 

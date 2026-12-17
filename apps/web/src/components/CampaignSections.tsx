@@ -1,3 +1,4 @@
+import { LruMap } from "../lru-map.js";
 import { createContext, useCallback, useContext, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { ChevronDownIcon, ChevronRightIcon, CollapseAllIcon, ExpandAllIcon, ListIcon } from "./Icons.js";
 import { useAccessibleMenu } from "./interactions.js";
@@ -5,8 +6,8 @@ import { MenuItem, MenuSurface } from "./Menu.js";
 
 /** `count` is absent for a section that is always one thing (Summary), where a count says nothing. */
 interface Entry { title: string; count?: number; attention: string; heading: HTMLHeadingElement | null; open: () => void }
-const attentionMemory = new Map<string, Map<string, string>>();
-const sectionMemory = new Map<string, Map<string, boolean>>();
+const attentionMemory = new LruMap<string, Map<string, string>>(128);
+const sectionMemory = new LruMap<string, Map<string, boolean>>(128);
 export function forgetCampaignSections(): void { sectionMemory.clear(); attentionMemory.clear(); }
 const Context = createContext<{
   memory: Map<string, boolean>;

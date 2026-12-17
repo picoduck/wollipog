@@ -1,3 +1,4 @@
+import { LruMap } from "../lru-map.js";
 import { CampaignClosureReports } from "./CampaignClosureReports.js";
 import type { AssistantThreadConfirmations } from "../assistant-confirmations.js";
 import { AssistantConfirmationsNotice } from "./AssistantConfirmationCard.js";
@@ -122,7 +123,7 @@ const PROJECT_PIN_KEY = "wollipog.projects.pinned";
 const SEEN_DWELL_MS = 1_500;
 /** Before the split area is measured, the list keeps its minimum rows (sessions-split.ts). */
 const UNMEASURED_SPLIT: SessionsSplitGeometry = { area: 0, rowHeight: 0, pad: 0 };
-const inboxScrollPositions = new Map<string, number>();
+const inboxScrollPositions = new LruMap<string, number>(128);
 /** Why the context menu cannot fork a session no preview has loaded: only its transcript knows the
  * checkpoint a fork starts from. */
 const FORK_NEEDS_TRANSCRIPT_REASON = "Open the session to fork its latest turn.";

@@ -1273,6 +1273,7 @@ function SessionDetailLoaded({
     loadLaterEvents,
     failLaterEventsLoad,
     promoteDeferredEventTail,
+    watchEventReader,
   } = useStoreActions();
   const openSourceLocation = useCallback((location: SourceLocation) => {
     navigate({ name: "session", id: sessionId, location });
@@ -4173,6 +4174,8 @@ function SessionDetailLoaded({
       ? { key: `item:${evs[0].payload.kind}:${eventWindow.openingStartSeq}`, offset: 0 }
       : null,
   });
+  useLayoutEffect(() => watchEventReader(sessionId, followTail.isFollowingNow),
+    [watchEventReader, sessionId, followTail.isFollowingNow, followTail.state]);
   previewHandlers.current = {
     anchor: () => {
       const anchor = followTail.getInitialAnchor();

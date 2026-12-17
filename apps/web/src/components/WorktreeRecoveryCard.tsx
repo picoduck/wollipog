@@ -1,3 +1,4 @@
+import { LruMap } from "../lru-map.js";
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { Notice } from "./Notice.js";
 import type { SessionView } from "@wollipog/protocol";
@@ -26,7 +27,7 @@ type RecoveryDraft = Partial<{ path: RecoveryPath; branch: string; baseRef: stri
 /** The form typed for one recovery incident, by session and incident. The session notice slot shows
  * one notice at a time, so choosing another from "+N More" unmounts this card; the draft outlives
  * that for the life of the page (#1966). */
-const recoveryDrafts = new Map<string, RecoveryDraft>();
+const recoveryDrafts = new LruMap<string, RecoveryDraft>(128);
 
 const PATH_OPTIONS = [
   { value: "create" as const, label: "Create New" },
