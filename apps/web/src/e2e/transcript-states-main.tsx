@@ -147,7 +147,11 @@ const currentTurn: SessionEvent[] = ([
   id: events.length + index + 1, sessionId: SESSION_ID, seq: events.length + index + 1,
   ts: 1_760_000_000_000 + (events.length + index) * 1000, payload,
 }));
-const renegotiatedLog = [...events, ...currentTurn];
+// Timed relative to page load, a minute apart, so the running turn's Working timer reads seconds.
+const renegotiatedLogStart = Date.now() - (events.length + 1) * 60_000;
+const renegotiatedLog = [...events, ...currentTurn].map((event, index) => ({
+  ...event, ts: index < events.length ? renegotiatedLogStart + index * 60_000 : Date.now() - (currentTurn.length - (index - events.length)) * 1_000,
+}));
 const hasEvents = state === "earlier" || state === "history-partial" || state === "prune-scheduled" || renegotiatedOpening;
 // What a prune keeps of a streamed session: every prompt and the final response, the last answer.
 const finalResponse = events.filter((event) => event.payload.kind === "agent_message").at(-1)!;
