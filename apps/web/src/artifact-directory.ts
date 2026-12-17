@@ -20,6 +20,9 @@ const MISSING: ArtifactResolution = Object.freeze({ state: "missing" });
 export class SessionArtifactDirectory {
   // One cache for hits and misses so evicting metadata also releases its stable resolution.
   private readonly known = new LruMap<string, ArtifactResolution>(512);
+  // The timeline supplies the full attachment set on each revision. Replaying the same
+  // objects through a smaller LRU would evict every entry and notify every reader again.
+  private readonly seen = new WeakSet<ArtifactView>();
   /** A late request may have missed the first page and needs another pass. */
   private readonly wanted = new LruMap<string, "current" | "late">(512);
   private loading = false;
@@ -43,6 +46,8 @@ export class SessionArtifactDirectory {
     let changed = false;
     for (const artifact of artifacts) {
       if (artifact.sessionId !== undefined && artifact.sessionId !== this.sessionId) continue;
+      if (this.seen.has(artifact) && !this.wanted.has(artifact.artifactId) && !this.known.has(artifact.artifactId)) continue;
+      this.seen.add(artifact);
       const prior = this.known.get(artifact.artifactId);
       if (prior?.state === "resolved" && prior.artifact === artifact) continue;
       this.known.set(artifact.artifactId, { state: "resolved", artifact });

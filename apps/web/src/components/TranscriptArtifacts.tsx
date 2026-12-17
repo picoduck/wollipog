@@ -229,12 +229,21 @@ function useResolvedArtifacts(ids: readonly string[], active: boolean): Artifact
   useEffect(() => {
     if (directory && active && ids.length > 0) directory.request(ids);
   }, [active, directory, ids]);
-  return useMemo(() => directory
+  // A cache miss after eviction isn't a retraction. Keep only the current mounted reply's
+  // displayed metadata, scoped to this directory. Remounting does a fresh lookup as usual.
+  const displayed = useRef<{ directory: typeof directory; group: ArtifactView[] } | null>(null);
+  const group = useMemo(() => directory
     ? ids.flatMap((id) => {
       const resolution = directory.resolve(id);
-      return resolution.state === "resolved" ? [resolution.artifact] : [];
+      if (resolution.state === "resolved") return [resolution.artifact];
+      const prior = displayed.current;
+      const retained = resolution.state === "pending" && prior?.directory === directory
+        ? prior.group.find(artifact => artifact.artifactId === id) : undefined;
+      return retained ? [retained] : [];
     })
     : [], [directory, ids, version]);
+  useEffect(() => { displayed.current = { directory, group }; }, [directory, group]);
+  return group;
 }
 
 const ReplyReferenceContext = createContext<{ ids: readonly string[]; settled: boolean } | null>(null);

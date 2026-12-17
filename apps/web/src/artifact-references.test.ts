@@ -96,6 +96,15 @@ const artifact = (id: string, sessionId = "s1"): ArtifactView => ({
 });
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
+test("replaying the same oversized attachment set does not notify readers again", () => {
+  const directory = new SessionArtifactDirectory("s1", async () => ({ artifacts: [] }));
+  const attachments = Array.from({ length: 600 }, (_, index) => artifact(String(index)));
+  directory.remember(attachments);
+  const version = directory.getVersion();
+  directory.remember(attachments);
+  assert.equal(directory.getVersion(), version);
+});
+
 test("artifact resolutions and misses evict cold entries and remain reloadable", async () => {
   const directory = new SessionArtifactDirectory("s1", async () => ({ artifacts: [artifact("1")] }));
   directory.remember(Array.from({ length: 512 }, (_, index) => artifact(String(index))));
