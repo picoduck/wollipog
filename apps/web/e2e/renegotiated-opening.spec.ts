@@ -52,6 +52,26 @@ for (const viewport of [{ width: 1280, height: 800 }, { width: 390, height: 844 
       await expect(page.getByRole("button", { name: "Retry", exact: true })).toHaveCount(0);
     });
 
+    test("a live row that lands after the opening response was assembled is kept once", async ({ page }) => {
+      const reader = await openRunningSession(page, "/transcript-states-e2e.html?state=renegotiated-opening");
+      // The server assembles the opening (the current turn through seq 63), then seq 64 reaches the
+      // browser live while that response is still in flight.
+      await page.evaluate(() => window.__renegotiatedOpening.capture());
+      await page.evaluate(() => window.__renegotiatedOpening.emit([64]));
+      await page.evaluate(() => window.__renegotiatedOpening.release());
+      // The opening window ends at its response's tail, so the newer row waits behind the reader's
+      // later-activity control rather than being dropped.
+      await expect(reader.getByText("Current turn: keep the earlier activity after the subscription changes.", { exact: true }))
+        .toBeVisible();
+      const later = page.getByRole("region", { name: "Later Activity", exact: true });
+      await later.getByRole("button", { name: "Load Later Activity", exact: true }).click();
+      await expect(reader.getByText("A later live answer lands after the history recovered.", { exact: true })).toHaveCount(1);
+      await expect(later).toHaveCount(0);
+      await expect(reader).toHaveAttribute("aria-busy", "false");
+      await expect.poll(() => page.evaluate(() => window.__renegotiatedOpening.sequences())).toEqual([61, 62, 63, 64]);
+      await expectEarlierActivityReachable(page);
+    });
+
     test("switching away and back, then another renegotiation, still loads the opening", async ({ page }) => {
       await openRunningSession(page, "/transcript-states-e2e.html?state=renegotiated-opening");
       const body = page.locator("body");

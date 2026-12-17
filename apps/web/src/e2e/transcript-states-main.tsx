@@ -283,17 +283,21 @@ declare global {
       busyElsewhere: () => void;
       idleElsewhere: () => void;
       switchTo: (sessionId: string) => void;
+      capture: () => void;
       release: () => void;
       sequences: () => number[];
     };
   }
 }
 /** `renegotiated-opening`: the durable tail grows as the browser delivers the current turn live, and
- * every current-turn opening waits for `release()`. With `?opening=fail` the held openings reject. */
+ * every current-turn opening waits for `release()`. With `?opening=fail` the held openings reject.
+ * `capture()` assembles the held response at that moment, so rows emitted afterwards reach the
+ * browser live while that response is still in flight. */
 let durableTail = events.length;
 let failHeldOpenings = failFirstOpening;
 let openingsReleased = false;
 let openingRequestCount = 0;
+let capturedOpening: SessionEventsResponse | undefined;
 const heldOpenings: { resolve: (page: SessionEventsResponse) => void; reject: (error: Error) => void }[] = [];
 const durableLog = () => renegotiatedLog.filter((event) => event.seq <= durableTail);
 const renegotiatedOpeningPage = (): SessionEventsResponse => {
@@ -309,8 +313,9 @@ const releaseRenegotiatedOpenings = () => {
   openingsReleased = true;
   for (const held of heldOpenings.splice(0)) {
     if (reject) held.reject(new Error("GET /api/sessions/transcript-states-session/events/turn-start failed: 502 Bad Gateway"));
-    else held.resolve(renegotiatedOpeningPage());
+    else held.resolve(capturedOpening ?? renegotiatedOpeningPage());
   }
+  capturedOpening = undefined;
 };
 let tailRequestCount = 0;
 let earlierRequestCount = 0;
@@ -449,6 +454,7 @@ function EventSeeder() {
       busyElsewhere: () => dispatch({ type: "msg", msg: { type: "session_upsert", session: otherSession("running") } }),
       idleElsewhere: () => dispatch({ type: "msg", msg: { type: "session_upsert", session: otherSession("idle") } }),
       switchTo: (id) => navigate({ name: "session", id }),
+      capture: () => { capturedOpening = renegotiatedOpeningPage(); },
       release: releaseRenegotiatedOpenings,
       sequences: () => (rendered ?? []).map((event) => event.seq),
     };
