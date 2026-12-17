@@ -1,3 +1,5 @@
+import structuralClasses from "./remote-checkbox-classes.json" with { type: "json" };
+
 const marker = "artifact-checkbox-diagnostic ";
 const tags = new Set(["DIV", "SPAN", "INPUT", "LABEL", "BUTTON", "DIALOG", "SECTION", "MAIN", "ASIDE", "HEADER", "FOOTER", "SVG", "PATH", "other"]);
 const roles = new Set(["dialog", "button", "checkbox", "region", "complementary", "alert", "status", "redacted"]);
@@ -26,6 +28,13 @@ export default class BrowserDiagnosticReporter {
           role: roles.has(hit.role) ? hit.role : null,
           dataTestId: hit.dataTestId === "redacted" ? "redacted" : null,
         };
+        if (checkbox.interceptor && Array.isArray(hit.structure)) {
+          checkbox.interceptor.structure = hit.structure.slice(0, 4).map((node) => ({
+            tagName: tags.has(node?.tagName) ? node.tagName : "other",
+            classes: Array.isArray(node?.classes)
+              ? [...new Set(node.classes.map((name) => structuralClasses.includes(name) ? name : "other"))].slice(0, 4) : [],
+          }));
+        }
         safe.checkbox = checkbox;
       }
       console.log(marker + JSON.stringify(safe));

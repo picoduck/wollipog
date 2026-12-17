@@ -7,6 +7,7 @@ import json
 import math
 import re
 import zipfile
+from pathlib import Path
 
 PHONE_TEST = "a fresh phone follows the generated HTTPS pairing link, connects live, and reviews an artifact"
 METHODS = set("goto click check fill press evaluate waitForSelector isVisible count getAttribute close newPage newContext screenshot toBeVisible toBeEnabled toBe toContain".split())
@@ -16,6 +17,7 @@ EVENTS = {"page", "close", "crash", "load", "domcontentloaded", "frameAttached",
 LEVELS = {"log", "debug", "info", "error", "warning", "warn", "trace", "assert"}
 TAGS = set("DIV SPAN INPUT LABEL BUTTON DIALOG SECTION MAIN ASIDE HEADER FOOTER SVG PATH other".split())
 ROLES = set("dialog button checkbox region complementary alert status redacted".split())
+STRUCTURAL_CLASSES = set(json.loads(Path(__file__).with_name("remote-checkbox-classes.json").read_text()))
 
 
 def numeric(value):
@@ -58,6 +60,23 @@ def checkbox_diagnostics(result):
                     "role": hit.get("role") if isinstance(hit.get("role"), str) and hit["role"] in ROLES else None,
                     "dataTestId": "redacted" if hit.get("dataTestId") == "redacted" else None,
                 }
+                structure = hit.get("structure")
+                if isinstance(structure, list):
+                    nodes = []
+                    for node in structure[:4]:
+                        node = node if isinstance(node, dict) else {}
+                        tag = node.get("tagName")
+                        classes = node.get("classes")
+                        safe_classes = []
+                        for name in classes if isinstance(classes, list) else []:
+                            name = name if isinstance(name, str) and name in STRUCTURAL_CLASSES else "other"
+                            if name not in safe_classes:
+                                safe_classes.append(name)
+                            if len(safe_classes) == 4:
+                                break
+                        nodes.append({"tagName": tag if isinstance(tag, str) and tag in TAGS else "other",
+                                      "classes": safe_classes})
+                    clean["checkbox"]["interceptor"]["structure"] = nodes
         projected.append(clean)
     return projected[:8]
 

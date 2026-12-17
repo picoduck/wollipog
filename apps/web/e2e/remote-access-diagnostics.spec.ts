@@ -1,7 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 import { sampleArtifactCheckbox, withArtifactCheckboxDiagnostics } from "./remote-access-diagnostics.js";
 
-const checkbox = '<label class="ev-tile"><input type="checkbox">Reviewed</label>';
+const checkbox = '<div class="request-dock"><label class="ev-tile"><input type="checkbox">Reviewed</label></div>';
 
 test("checkbox diagnostics distinguish hidden, disabled, and intercepted controls without private content", async ({ page }) => {
   for (const [markup, expected] of [
@@ -24,6 +24,28 @@ test("checkbox diagnostics distinguish hidden, disabled, and intercepted control
   } });
   await page.setContent("");
   expect(await sampleArtifactCheckbox(page)).toMatchObject({ checkbox: { missing: true } });
+});
+
+test("interceptor identity includes bounded structural ancestors and excludes private attributes", async ({ page }) => {
+  await page.setContent(checkbox + `<div class="modal-backdrop private-secret" data-testid="private-secret">
+    <div class="modal private-secret"><div class="modal-panel"><div class="toast-copy">
+    <span class="toast-message private-secret" role="private-secret" style="position:fixed;inset:0">private-secret https://private.invalid/</span>
+    </div></div></div></div>`);
+  const sample = await sampleArtifactCheckbox(page);
+  expect(sample).toMatchObject({ checkbox: { intercepted: true, interceptor: {
+    tagName: "SPAN", role: "redacted", structure: [
+      { tagName: "SPAN", classes: ["toast-message", "other"] },
+      { tagName: "DIV", classes: ["toast-copy"] },
+      { tagName: "DIV", classes: ["modal-panel"] },
+      { tagName: "DIV", classes: ["modal", "other"] },
+    ],
+  } } });
+  expect(JSON.stringify(sample)).not.toMatch(/private|secret|https|modal-backdrop/);
+});
+
+test("diagnostics sample the checked dock rather than an earlier panel tile", async ({ page }) => {
+  await page.setContent('<div class="rpanel"><label class="ev-tile"><input type="checkbox" disabled></label></div>' + checkbox);
+  expect(await sampleArtifactCheckbox(page)).toMatchObject({ checkbox: { missing: false, disabled: false } });
 });
 
 test("checkbox failure logs one compact projection and rethrows the identical error", async ({ page }) => {

@@ -220,6 +220,31 @@ class ArtifactTests(unittest.TestCase):
         self.assertEqual(len(data["events"]), 2)
         self.assertTrue(data["checkboxDiagnostics"][0]["checkbox"]["hidden"])
 
+    def test_phone_interceptor_identity_is_bounded_and_private_values_are_excluded(self):
+        doc = self.phone_report()
+        result = doc["suites"][0]["suites"][0]["specs"][0]["tests"][0]["results"][0]
+        result["stdout"] = [{"text": "artifact-checkbox-diagnostic " + json.dumps({
+            "trigger": "slow", "roundTripMs": 56, "checkbox": {"intercepted": True, "interceptor": {
+                "tagName": "SPAN", "structure": [
+                    {"tagName": "SPAN", "classes": ["toast-message", DIRTY], "text": DIRTY},
+                    {"tagName": "DIV", "classes": ["toast-copy"]},
+                    {"tagName": DIRTY, "classes": ["modal", {}, None, "ev-frame", "ev-mark"]},
+                    None,
+                    {"tagName": "DIV", "classes": ["modal-backdrop"]},
+                ]}}})}]
+        self.report.write_text(json.dumps(doc))
+        self.assertEqual(self.collect()["failures"], 1)
+        text = (self.output / "synthetic-failure-1/remote-phone.json").read_text()
+        self.assertNotIn(DIRTY, text)
+        self.assertNotIn("modal-backdrop", text)
+        data = json.loads(text)
+        self.assertEqual(data["checkboxDiagnostics"][0]["checkbox"]["interceptor"]["structure"], [
+            {"tagName": "SPAN", "classes": ["toast-message", "other"]},
+            {"tagName": "DIV", "classes": ["toast-copy"]},
+            {"tagName": "other", "classes": ["modal", "other", "ev-frame", "ev-mark"]},
+            {"tagName": "other", "classes": []},
+        ])
+
     def test_phone_retention_does_not_admit_other_tests_or_malformed_inputs(self):
         for file, title in [("remote-access.spec.ts", "another journey"),
                             ("other.spec.ts", sanitizer.remote_projection.PHONE_TEST),

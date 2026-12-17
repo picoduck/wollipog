@@ -1,4 +1,5 @@
 import type { Page } from "@playwright/test";
+import structuralClasses from "../../../scripts/remote-checkbox-classes.json" with { type: "json" };
 
 /** Read-only, bounded projection: never emit DOM text, URLs, storage, or error messages. */
 export async function sampleArtifactCheckbox(page: Page) {
@@ -6,8 +7,8 @@ export async function sampleArtifactCheckbox(page: Page) {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
-      page.evaluate(async () => {
-        const input = document.querySelector<HTMLInputElement>('.ev-tile input[type="checkbox"]');
+      page.evaluate(async (classNames) => {
+        const input = document.querySelector<HTMLInputElement>('.request-dock .ev-tile input[type="checkbox"]');
         if (!input) return { missing: true };
         const before = input.getBoundingClientRect();
         await new Promise((done) => setTimeout(done, 50));
@@ -23,6 +24,14 @@ export async function sampleArtifactCheckbox(page: Page) {
         const tags = ["DIV", "SPAN", "INPUT", "LABEL", "BUTTON", "DIALOG", "SECTION", "MAIN", "ASIDE", "HEADER", "FOOTER", "SVG", "PATH"];
         const roles = ["dialog", "button", "checkbox", "region", "complementary", "alert", "status"];
         const role = hit?.getAttribute("role");
+        // Hit first, then at most three parents. Never copy arbitrary attributes or text.
+        const structure: { tagName: string; classes: string[] }[] = [];
+        for (let node = hit; node && structure.length < 4; node = node.parentElement) {
+          structure.push({
+            tagName: tags.includes(node.tagName.toUpperCase()) ? node.tagName.toUpperCase() : "other",
+            classes: [...new Set([...node.classList].map((name) => classNames.includes(name) ? name : "other"))].slice(0, 4),
+          });
+        }
         return {
           missing: false,
           detached: !input.isConnected,
@@ -35,9 +44,10 @@ export async function sampleArtifactCheckbox(page: Page) {
             tagName: hit ? tags.includes(hit.tagName.toUpperCase()) ? hit.tagName.toUpperCase() : "other" : null,
             role: role ? roles.includes(role) ? role : "redacted" : null,
             dataTestId: hit?.hasAttribute("data-testid") ? "redacted" : null,
+            structure,
           } } : {}),
         };
-      }).then((checkbox) => ({ roundTripMs: Math.round(performance.now() - started), checkbox }),
+      }, structuralClasses).then((checkbox) => ({ roundTripMs: Math.round(performance.now() - started), checkbox }),
         () => ({ roundTripMs: Math.round(performance.now() - started), unavailable: true })),
       new Promise<{ roundTripMs: "timed out" }>((done) => {
         timer = setTimeout(() => done({ roundTripMs: "timed out" }), 500);
