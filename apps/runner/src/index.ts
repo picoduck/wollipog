@@ -1443,6 +1443,8 @@ const sessions: SessionManager = new SessionManager(() => {}, log, store, config
           onWaiting: () => sessions.noticeSessionLaunch(meta.sessionId, LAUNCH_REGISTRATION_WAIT_NOTICE),
         })
       : await prepareWithNegotiatedProtocol(() => controlPlaneProtocolVersion, () => providerAgentControlRelay(meta));
+    // A launch cancelled or superseded while its relay was prepared mints no credential.
+    assertPreparationCurrent();
     await provisionAgentControl(
       meta,
       {
