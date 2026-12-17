@@ -31,6 +31,19 @@ function fixture(
   return { store, generation, fence };
 }
 
+test("a reconnect owns its base until it finishes, even when live output outruns the read", () => {
+  const { store, fence, generation } = fixture();
+  for (const row of events(121, 2_500)) store.receiveFrame({ type: "session_event", event: row });
+  assert.equal(store.eventWindowBase("s1"), 101);
+  assert.equal(store.recoveryAfter("s1"), 110);
+  store.loadEvents("s1", events(111, 120), 0, 2, true, generation);
+  assert.equal(store.recoveryAfter("s1"), 2_500);
+  store.finishEventGapRecovery(fence);
+  const base = store.eventWindowBase("s1");
+  assert.ok(base > 500);
+  assert.deepEqual(store.getState().events.get("s1"), events(base, 2_500));
+});
+
 test("staging current activity preserves reading rows and exposes an honest settled gap", () => {
   const { store, fence } = fixture();
   const before = store.getState().events.get("s1");

@@ -1,3 +1,4 @@
+import { LruMap } from "../lru-map.js";
 import { useDashboardPublicOrigin } from "../remote-access-context.js";
 import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { Notice } from "./Notice.js";
@@ -100,7 +101,7 @@ const MARKDOWN_ROW_COMPACT_PANEL_REM = 25;
  * Files opened in this visit, most recent first, per session: Go to File ranks them with the changed
  * files (#2852). Kept in memory only, so "earlier in this session" means this page's visit.
  */
-const recentFiles = new Map<string, string[]>();
+const recentFiles = new LruMap<string, string[]>(128);
 
 /** "4m ago", or "a moment ago" where `relativeTime` would say "just now". */
 function shownAge(at: number): string {

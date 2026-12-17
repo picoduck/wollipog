@@ -25,6 +25,26 @@ function message(store: Store, msg: ControlPlaneToUi, now?: number): void {
   store.dispatch({ type: "msg", msg, now });
 }
 
+test("live trims prefer a turn boundary, preserve in-flight scrollback and reject detached recovery prefixes", () => {
+  const store = new Store({ name: "session", id: "s1" });
+  message(store, { type: "snapshot", runners: [], boxes: [], sessions: [session("s1")] });
+  store.beginEventHistoryLoad("s1", 0, -1);
+  const rows = Array.from({ length: 2_100 }, (_, index) =>
+    index === 900 ? userEvent("s1", 901) : event("s1", index + 1));
+  store.loadEvents("s1", rows.slice(100, 200), 0, -1, true, store.getState().snapshotRevision, true);
+  assert.ok(store.beginOlderEventsLoad("s1", 101));
+  for (const row of rows.slice(200)) message(store, { type: "session_event", event: row });
+  assert.equal(store.eventWindowBase("s1"), 101);
+  store.loadOlderEvents("s1", rows.slice(0, 100), false, 101);
+  assert.deepEqual(store.getState().events.get("s1"), rows);
+  message(store, { type: "session_event", event: event("s1", 2_101) });
+  assert.equal(store.eventWindowBase("s1"), 901);
+  assert.equal(store.getState().eventWindows.get("s1")?.turnAligned, true);
+  store.loadEvents("s1", rows.slice(200, 400), 0, -1);
+  assert.equal(store.getState().events.get("s1")![0]?.seq, 901);
+  assert.equal(store.getState().events.get("s1")!.at(-1)?.seq, 2_101);
+});
+
 function emptyOpeningRace(rows: SessionEvent[], complete = true) {
   const store = new Store({ name: "session", id: "s1" });
   message(store, { type: "snapshot", runners: [], boxes: [], sessions: [session("s1")] });

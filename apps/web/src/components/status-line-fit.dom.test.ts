@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { Window } from "happy-dom";
-import { fitStatusLine, STATUS_LINE_BRANCH_MIN_PX } from "./status-line-fit.js";
+import { fitStatusLine, observeStatusLine, STATUS_LINE_BRANCH_MIN_PX } from "./status-line-fit.js";
 
 /**
  * The give-way order of a phone card's status line (#4791), with the geometry stubbed: happy-dom lays
@@ -11,6 +11,40 @@ import { fitStatusLine, STATUS_LINE_BRANCH_MIN_PX } from "./status-line-fit.js";
  */
 const domWindow = new Window({ url: "http://localhost/" });
 const GAP = 8;
+
+test("the last phone card releases the observer and font listener, including after remount", () => {
+  const listeners = new Set<() => void>();
+  let disconnected = 0;
+  const fonts = {
+    addEventListener(_name: string, listener: () => void) { listeners.add(listener); },
+    removeEventListener(_name: string, listener: () => void) { listeners.delete(listener); },
+  };
+  class Observer {
+    observe() {}
+    unobserve() {}
+    disconnect() { disconnected++; }
+  }
+  const prior = Object.getOwnPropertyDescriptors(globalThis);
+  try {
+    Object.defineProperty(globalThis, "ResizeObserver", { configurable: true, value: Observer });
+    Object.defineProperty(globalThis, "document", { configurable: true, value: { fonts } });
+    for (let index = 0; index < 2; index++) {
+      const first = observeStatusLine(domWindow.document.createElement("div") as unknown as HTMLElement);
+      const second = observeStatusLine(domWindow.document.createElement("div") as unknown as HTMLElement);
+      first();
+      assert.equal(listeners.size, 1);
+      assert.equal(disconnected, index);
+      second();
+      assert.equal(listeners.size, 0);
+      assert.equal(disconnected, index + 1);
+    }
+  } finally {
+    for (const key of ["document", "ResizeObserver"] as const) {
+      if (prior[key]) Object.defineProperty(globalThis, key, prior[key]);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+  }
+});
 
 interface Widths {
   line: number;

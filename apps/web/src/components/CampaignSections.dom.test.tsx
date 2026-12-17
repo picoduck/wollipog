@@ -62,6 +62,32 @@ test("defaults, per-campaign memory, all controls, index focus and new attention
   await act(async () => root.unmount()); container.remove();
 });
 
+test("switching through campaigns evicts the coldest section state", async () => {
+  forgetCampaignSections();
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  const visit = async (id: number) => act(async () => root.render(
+    <CampaignSections key={id} campaignId={String(id)}>
+      <CampaignSection title="Summary" defaultOpen>Progress</CampaignSection>
+    </CampaignSections>));
+  const button = () => container.querySelector<HTMLButtonElement>("h3 button")!;
+  try {
+    for (let id = 0; id < 128; id++) {
+      await visit(id);
+      if (id < 2) await act(async () => button().click());
+    }
+    await visit(0);
+    await visit(128);
+    await visit(0);
+    assert.equal(button().getAttribute("aria-expanded"), "false");
+    await visit(1);
+    assert.equal(button().getAttribute("aria-expanded"), "true");
+  } finally {
+    await act(async () => root.unmount());
+    forgetCampaignSections();
+  }
+});
+
 test("distinct requests can reach the same heading without replaying a handled request", async () => {
   const container = document.createElement("div"); container.className = "campaign-status"; document.body.append(container);
   container.scrollTo = () => {};

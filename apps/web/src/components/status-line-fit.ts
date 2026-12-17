@@ -73,21 +73,30 @@ export function fitStatusLine(line: HTMLElement): StatusLineDrop[] {
  */
 let observer: ResizeObserver | null = null;
 const observed = new Set<HTMLElement>();
-let fontsHooked = false;
+let fonts: FontFaceSet | null = null;
+function refitObserved(): void {
+  for (const line of observed) fitStatusLine(line);
+}
 
 export function observeStatusLine(line: HTMLElement): () => void {
   if (typeof ResizeObserver === "undefined") return () => {};
   observer ??= new ResizeObserver((entries) => {
     for (const entry of entries) fitStatusLine(entry.target as HTMLElement);
   });
-  if (!fontsHooked && typeof document !== "undefined" && document.fonts?.addEventListener) {
-    fontsHooked = true;
-    document.fonts.addEventListener("loadingdone", () => { for (const each of observed) fitStatusLine(each); });
+  if (!fonts && typeof document !== "undefined" && typeof document.fonts?.addEventListener === "function") {
+    fonts = document.fonts;
+    fonts.addEventListener("loadingdone", refitObserved);
   }
   observed.add(line);
   observer.observe(line);
   return () => {
-    observed.delete(line);
+    if (!observed.delete(line)) return;
     observer?.unobserve(line);
+    if (!observed.size) {
+      observer?.disconnect();
+      observer = null;
+      fonts?.removeEventListener("loadingdone", refitObserved);
+      fonts = null;
+    }
   };
 }
