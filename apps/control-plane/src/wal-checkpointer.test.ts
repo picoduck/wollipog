@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { performance } from "node:perf_hooks";
 import { test, type TestContext } from "node:test";
 import fs, { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
@@ -549,11 +550,20 @@ test("idle checkpointer skips repeated WAL checkpoints, backs off wakes, and wak
 
   // Main-connection write wakes the backed-off worker promptly via notifyWrite().
   const beforeWrite = h.events.length;
-  const writeStarted = Date.now();
+  const writeStarted = performance.now();
   h.ingest(50);
+  // Ingest is synchronous and can occupy the main thread longer than the wake budget on CI.
+  // Start observing after it returns: checkpoint I/O and message delivery still count, but ingest
+  // does not. Keep 300 ms well below the backed-off heartbeat (currently at least 640 ms).
+  const ingestFinished = performance.now();
+  const checkpointsAfterIngest = counters().checkpoints;
   await until(() => h.events.slice(beforeWrite).some((event) => event.type === "checkpoint" && event.checkpointed > 0),
     "prompt checkpoint after main-connection write", 1_000);
-  assert.ok(Date.now() - writeStarted < 300, "notifyWrite wakes the backed-off worker promptly");
+  const observedAfterIngestMs = performance.now() - ingestFinished;
+  t.diagnostic(`write ingest=${(ingestFinished - writeStarted).toFixed(1)} ms; `
+    + `checkpoints during ingest=${checkpointsAfterIngest - idleEnd.checkpoints}; `
+    + `checkpoint event observed after ingest=${observedAfterIngestMs.toFixed(1)} ms`);
+  assert.ok(observedAfterIngestMs < 300, "notifyWrite wakes the backed-off worker promptly after ingest");
   assert.ok(counters().checkpoints > idleEnd.checkpoints, "write triggered an actual checkpoint pass");
 
   // Wait for a backed-off heartbeat tick once currentDelay >= 1000 ms so the next idle poll is >1s away.
@@ -577,12 +587,12 @@ test("idle checkpointer skips repeated WAL checkpoints, backs off wakes, and wak
 
   // Direct autocommit write (markOffline) must wake the worker well before the >1s next idle poll.
   const beforeAutocommit = counters().checkpoints;
-  const autocommitStarted = Date.now();
   h.db.markOffline(RUNNER_ID, Date.now());
+  const autocommitStarted = performance.now();
   await until(() => counters().checkpoints > beforeAutocommit,
     "autocommit write wakes backed-off worker promptly", 1_000);
-  assert.ok(Date.now() - autocommitStarted < 250,
-    `autocommit write woke worker via notifyWrite in ${Date.now() - autocommitStarted} ms (next idle poll was >1s away)`);
+  assert.ok(performance.now() - autocommitStarted < 250,
+    `autocommit write woke worker via notifyWrite in ${performance.now() - autocommitStarted} ms (next idle poll was >1s away)`);
 
   // External-connection commit into a reusable WAL (no notifyWrite) is detected via PRAGMA data_version.
   const fastExternal = open(t, { intervalMs: 10, maxIdleIntervalMs: 120, stallAfterMs: 3_000 });
