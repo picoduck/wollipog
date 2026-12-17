@@ -18438,6 +18438,22 @@ export class SessionManager {
       }
       return;
     }
+    // A turn ahead of this prompt may have launched Agents since selection. Defer
+    // before publishing a prompt or checkpoint for a turn that will not run.
+    if (backgroundJobIds?.length) {
+      const current = this.store.readMeta(sessionId);
+      const blocked = agentBlockedContinuations(current);
+      if (blocked.size && current?.backgroundJobs?.some(job =>
+        job.continuationId && blocked.has(job.continuationId) && backgroundJobIds.includes(job.id))) {
+        await discardPreparedCheckpoint();
+        // The last Agent may have finished while the checkpoint was being discarded.
+        rearmUnsubmittedRecovery();
+        if (this.active.get(sessionId) === entry && !entry.historyIntegrityFailure) {
+          this.emitStatus(sessionId, this.settledTurnStatus(sessionId, entry));
+        }
+        return;
+      }
+    }
     const userEvent = publishUserEvent();
     if (!userEvent) {
       await discardPreparedCheckpoint();
@@ -18494,15 +18510,6 @@ export class SessionManager {
           (!managedContinuation && current?.orphanedWork?.recoveryAttemptedAt)) {
         this.emitStatus(sessionId, current?.status === "stopped" ? "stopped" : "idle");
         return;
-      }
-      // A turn ahead of this queued prompt may have launched Agents since selection.
-      // Their lifecycle updates wake the durable scheduler again.
-      if (managedContinuation) {
-        const blocked = agentBlockedContinuations(current);
-        if (managedJobs.some(job => job.continuationId && blocked.has(job.continuationId))) {
-          this.emitStatus(sessionId, "idle");
-          return;
-        }
       }
       const submittedAt = Date.now();
       if (managedContinuation) {

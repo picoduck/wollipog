@@ -853,6 +853,7 @@ async function withClaudeBarrier(run: (fixture: {
   submitted: string[];
   meta: () => SessionMeta;
   queued: () => boolean;
+  recordedPrompts: () => string[];
 }) => Promise<void>) {
   const root = mkdtempSync(join(tmpdir(), "wollipog-agent-barrier-"));
   const dataDir = join(root, "data");
@@ -881,7 +882,12 @@ async function withClaudeBarrier(run: (fixture: {
     const complete = (id: string) => frame({
       type: "system", subtype: "task_notification", task_id: id, status: "completed",
     });
-    await run({ prompt: text => manager.prompt(spec.sessionId, text), frame, complete, submitted, meta, queued: () => queued });
+    const recordedPrompts = () => store.readEvents(spec.sessionId).flatMap(({ payload }) =>
+      payload.kind === "stderr" && payload.backgroundPrompt ? [payload.backgroundPrompt.text] : []);
+    await run({
+      prompt: text => manager.prompt(spec.sessionId, text), frame, complete, submitted, meta,
+      queued: () => queued, recordedPrompts,
+    });
   } finally {
     lines.close();
     manager.shutdownAll();
@@ -944,7 +950,7 @@ test("the Claude terminal barrier waits for all four Agent-tool jobs (#5044)", (
 for (const scenario of ["shell", "unknown", "already queued shell"] as const) {
   const launchType = scenario === "unknown" ? "unknown" : "shell";
   test(`the ${scenario} continuation waits for the last Agent (#5150)`, () =>
-    withClaudeBarrier(async ({ prompt, frame, complete, submitted, meta, queued }) => {
+    withClaudeBarrier(async ({ prompt, frame, complete, submitted, meta, queued, recordedPrompts }) => {
       if (launchType === "shell") {
         prompt("run a background command");
         await waitFor(() => submitted.length === 1, "the shell turn was not submitted");
@@ -987,6 +993,7 @@ for (const scenario of ["shell", "unknown", "already queued shell"] as const) {
       await new Promise(resolve => setTimeout(resolve, 50));
       assert.equal(submitted.length, turns, "Claude received a premature terminal barrier");
 
+      assert.deepEqual(recordedPrompts(), []);
       complete("agent-c");
       const results: string[] = [];
       for (let i = 0; i < 2; i++) {
@@ -1002,6 +1009,7 @@ for (const scenario of ["shell", "unknown", "already queued shell"] as const) {
       }
       await waitFor(() => meta().status === "idle" && !meta().backgroundWorkState, "results were not settled");
       assert.deepEqual(results.sort(), [...agents, "bash"]);
+      assert.deepEqual(recordedPrompts(), submitted.slice(turns));
     }));
 }
 
