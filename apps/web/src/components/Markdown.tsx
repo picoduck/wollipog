@@ -22,6 +22,7 @@ import {
   highlightCodeBlock,
   loadCodeHighlighter,
   loadedCodeHighlighter,
+  MARKDOWN_HIGHLIGHT_MAX_BYTES,
   markdownHighlightEligible,
   subscribeCodeHighlighter,
   type CodeHighlighter,
@@ -86,6 +87,7 @@ interface MarkdownRenderContext {
   compactUrls: boolean;
   /** The document is settled, in view and small enough to highlight its fenced blocks now. */
   highlight: boolean;
+  preload: boolean;
   highlighter: CodeHighlighter | null;
 }
 
@@ -102,6 +104,7 @@ const MarkdownContext = createContext<MarkdownRenderContext>({
   mediaSettled: true,
   compactUrls: false,
   highlight: false,
+  preload: false,
   highlighter: null,
 });
 
@@ -123,7 +126,12 @@ function renderHighlightNodes(nodes: readonly HighlightNode[]): ReactNode[] {
 const OpenFence = createContext<{ stream?: object; text: string } | undefined>(undefined);
 
 function CodeBlockPre({ children, node: _node, ...props }: ComponentProps<"pre"> & { node?: unknown }) {
-  const { highlight, highlighter } = useContext(MarkdownContext);
+  const { highlight, highlighter, preload } = useContext(MarkdownContext);
+  // The parser has already found code. Warm the lazy module without scanning
+  // an unsettled document for fences or counting its UTF-8 bytes.
+  useEffect(() => {
+    if (preload && !loadedCodeHighlighter()) loadCodeHighlighter().catch(() => undefined);
+  }, [preload]);
   const body = useContext(OpenFence);
   const text = body?.text ?? markdownCodeText(children);
   const language = markdownCodeLanguage(children);
@@ -785,8 +793,9 @@ export const Markdown = memo(function Markdown({
   /** Replace generated absolute-URL text with a bounded, query-free label while retaining href. */
   compactUrls?: boolean;
 }) {
-  const highlighter = useSyncExternalStore(subscribeCodeHighlighter, loadedCodeHighlighter, () => null);
   const eligible = settled && markdownHighlightEligible(children, highlightEligible);
+  const preload = !settled && highlightEligible && children.length <= MARKDOWN_HIGHLIGHT_MAX_BYTES;
+  const highlighter = useSyncExternalStore(subscribeCodeHighlighter, eligible ? loadedCodeHighlighter : () => null, () => null);
   useEffect(() => {
     // The highlighter loads once, as soon as any document with a fence could use it, so a row is
     // usually highlighted in its first paint. A failed load leaves safe, plain Markdown.
@@ -820,8 +829,9 @@ export const Markdown = memo(function Markdown({
     mediaSettled: media,
     compactUrls,
     highlight: eligible,
+    preload,
     highlighter,
-  }), [media, compactUrls, eligible, highlighter, inline, inlineMedia]);
+  }), [media, compactUrls, eligible, preload, highlighter, inline, inlineMedia]);
   return (
     <div className="md">
       <MarkdownContext.Provider value={context}>

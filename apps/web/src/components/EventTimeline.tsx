@@ -966,6 +966,11 @@ function EventTimelineBody({
     replyPreviewsRef.current = layout;
     return { layout, tail };
   }, [rows, disclosure, showAgentLogs, turns]);
+  // Virtual row rendering also runs for scroll and resize. Keep the same preview
+  // object until the final reply or its available artifact budget changes.
+  const lastRow = rows.at(-1);
+  const tailPreview = useMemo(() => lastRow?.kind === "item" && lastRow.item.kind === "agent_message"
+    ? replyPreviews.tail?.(lastRow.item.text) : undefined, [lastRow, replyPreviews]);
   // The transcript's attachments name their ids for a reply's references without a list read.
   const artifactDirectory = useArtifactDirectory();
   useEffect(() => {
@@ -1139,7 +1144,7 @@ function EventTimelineBody({
           questionContext={item.kind === "question" ? questionContext : undefined}
           artifactSlot={item.kind === "artifact_attached" ? artifactSlots.get(row.key) : undefined}
           replyArtifacts={item.kind !== "agent_message" ? undefined :
-            row === rows.at(-1) ? replyPreviews.tail?.(item.text) : replyPreviews.layout.get(row.key)}
+            row === lastRow ? tailPreview : replyPreviews.layout.get(row.key)}
         />
       </WorkRule>
     );

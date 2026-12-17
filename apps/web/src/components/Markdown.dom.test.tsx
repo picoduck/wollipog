@@ -4,7 +4,7 @@ import React, { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { Window } from "happy-dom";
 import { Markdown, markdownContentCache } from "./Markdown.js";
-import { codeHighlighterRuns, loadCodeHighlighter } from "../markdown-highlight.js";
+import { codeHighlighterRuns, loadCodeHighlighter, loadedCodeHighlighter, subscribeCodeHighlighter } from "../markdown-highlight.js";
 import { assertNoDomNode } from "../dom-test-assertions.js";
 
 const domWindow = new Window({ url: "http://localhost/" });
@@ -306,6 +306,24 @@ test("copying a visually wrapped block yields the original fenced text", async (
 
     assert.deepEqual(copied, [proseLines.join("\n"), proseLines.join("\n")], "wrapping never alters the copied bytes");
   } finally {
+    await cleanup(container, root);
+  }
+});
+
+test("a visible streaming fence warms the highlighter before settlement", { timeout: 5000 }, async () => {
+  assert.equal(loadedCodeHighlighter(), null);
+  const { container, root } = await renderMarkdown("", false, false);
+  const fence = "~~~ts\nconst warm = true;\n~~~";
+  let unsubscribe = () => {};
+  const ready = new Promise<void>((resolve) => { unsubscribe = subscribeCodeHighlighter(resolve); });
+  try {
+    await act(async () => root.render(<Markdown settled={false} streaming>{fence}</Markdown>));
+    await act(async () => { await ready; });
+    assertNoDomNode(container.querySelector(".hljs-keyword"), "streaming code stays plain");
+    await act(async () => root.render(<Markdown settled>{fence}</Markdown>));
+    assert.ok(container.querySelector(".hljs-keyword"));
+  } finally {
+    unsubscribe();
     await cleanup(container, root);
   }
 });

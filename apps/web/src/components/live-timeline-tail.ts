@@ -140,6 +140,14 @@ export function useLiveTimelineTail(
   items: TimelineItem[],
 ): TimelineItem[] {
   const live = useStoreSelector((state) => state.events.get(sessionId));
+  return useFoldedTimelineTail(items, derivedFrom, live);
+}
+
+export function useFoldedTimelineTail(
+  items: TimelineItem[],
+  derivedFrom: SessionEvent[] | undefined,
+  live: SessionEvent[] | undefined,
+): TimelineItem[] {
   const previousRef = useRef<TimelineItem[] | null>(null);
   const foldRef = useRef<TrailingFold | null>(null);
   return useMemo(() => {
