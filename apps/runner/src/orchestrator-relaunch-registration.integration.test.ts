@@ -52,8 +52,8 @@ test("an accepted Orchestrator relaunch waits for registration on the current so
       }
       if (message.type === "agent_control_credential" && message.sessionId === "relaunch") {
         credentialConnections.push(connection);
-        // Answer as the control plane does, so the runner has no unacknowledged registration to
-        // re-send and every further credential frame is a defect, not a retry.
+        // Answer as the control plane does. The runner may still re-send a frame it sent before this
+        // acknowledgement arrived, so the test checks which connection each frame uses, not how many.
         const { tokenHash } = message as { tokenHash?: string };
         socket.send(JSON.stringify({ type: "agent_control_credential_registered", sessionId: "relaunch", tokenHash, accepted: true }));
       }
