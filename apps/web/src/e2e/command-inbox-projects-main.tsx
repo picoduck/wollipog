@@ -2546,7 +2546,7 @@ const client = {
     dismissWorktreeSetupNotice: async () => undefined,
   } : {}),
   // Deciding a request removes it, so the session's next request comes up (#2210).
-  ...(SCENARIO === "preview-bar" ? { approve: async (id: string, body: { requestId: string; optionId: string | null }) => {
+  ...(SCENARIO === "preview-bar" || SCENARIO === "runner-recovery" ? { approve: async (id: string, body: { requestId: string; optionId: string | null }) => {
     const value = model.sessions.find((candidate) => candidate.id === id);
     if (!value) throw new Error("session not found");
     approvalRequests.push({ sessionId: id, ...body });

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -86,7 +87,7 @@ async function openRegisteredRunner(
   runner: RunnerMetadata,
   token: string,
   protocolVersion: number,
-  liveSessionId: string,
+  liveSessionId: string | null,
   snapshot?: SessionSnapshot,
 ): Promise<WebSocket> {
   const socket = new WebSocket(`${wsBase}/runner`);
@@ -100,10 +101,11 @@ async function openRegisteredRunner(
     token,
     protocolVersion,
     runner,
-    liveSessions: [liveSessionId],
+    liveSessions: liveSessionId ? [liveSessionId] : [],
     sessionSnapshots: snapshot && [snapshot],
   }));
-  await inbox.take((message) => message.type === "registered");
+  const registered = await inbox.take((message) => message.type === "registered");
+  if (liveSessionId === null && snapshot) assert.deepEqual(registered.rootOrchestratorSessionIds, [snapshot.id]);
   return socket;
 }
 
@@ -193,15 +195,17 @@ function runnerMetadata(runnerId: string, workspaceId: string): RunnerMetadata {
   };
 }
 
-test("running Orchestrator resumes Agent Control after disconnect and reports a refused binding until verified use (#5188)", { timeout: 45_000 }, async (t) => {
+test("Orchestrator regains child access on live reconnect and after owner-admitted cold relaunch (#5188)", { timeout: 45_000 }, async (t) => {
   const temp = mkdtempSync(join(tmpdir(), "wollipog-access-reconnect-"));
   const databasePath = join(temp, "control-plane.db");
   const runner = runnerMetadata("runner-access", "workspace");
+  runner.agents.push({ id: "planner", name: "Planner", driver: "codex-app-server", command: "codex",
+    args: [], env: {}, available: true, context: { kind: "native" } });
   const { runnerId } = runner;
   const now = Date.now();
   const snapshot: SessionSnapshot = {
     id: "root", title: "Orchestrator", driver: "codex-app-server", config: { permissionMode: "orchestrator" },
-    workspaceId: "workspace", agentId: null, status: "running", useWorktree: false, worktreePath: null,
+    workspaceId: "workspace", agentId: "planner", status: "running", useWorktree: false, worktreePath: null,
     preview: null, pendingApproval: null, tokensIn: 0, tokensOut: 0, costUsd: 0, seq: 0, createdAt: now, updatedAt: now,
   };
   let cp: StartedControlPlaneProcess | undefined;
@@ -222,6 +226,7 @@ test("running Orchestrator resumes Agent Control after disconnect and reports a 
       createdByUserId: local.userId, now, expiresAt: now + 60_000,
     });
     db.createSession({ ...snapshot, runnerId, role: "orchestrator", now });
+    db.createSession({ ...snapshot, id: "child", parentSessionId: "root", title: "Child", runnerId, now });
   } finally { db.close(); }
   cp = await startControlPlaneProcess({ cwd: REPO_ROOT, env: { PATH: process.env.PATH, HOME: temp, CONTROL_PLANE_DB: databasePath } });
   const { origin, wsOrigin } = cp;
@@ -232,6 +237,20 @@ test("running Orchestrator resumes Agent Control after disconnect and reports a 
   const ownerView = async () => (await (await fetch(origin + "/api/sessions/root", {
     headers: { authorization: "Bearer " + OWNER_TOKEN },
   })).json() as { session: SessionView }).session;
+  const ownerSummary = async () => {
+    const response = await fetch(origin + "/api/sessions", { headers: { authorization: "Bearer " + OWNER_TOKEN } });
+    const { sessions } = await response.json() as { sessions: SessionView[] };
+    const root = sessions.find((session) => session.id === "root");
+    assert.ok(root);
+    return root;
+  };
+  const readChild = async (token: string) => {
+    const response = await fetch(origin + "/api/sessions/child", {
+      headers: { authorization: "Bearer " + token, [WOLLIPOG_AGENT_ACTOR_SESSION_HEADER]: "root" },
+    });
+    assert.equal(response.status, 200);
+    assert.equal((await response.json() as { session: SessionView }).session.id, "child");
+  };
   const register = async (token: string, recovery?: "refused" | "reconnect", retry = false) => {
     const inbox = new JsonInbox(socket!);
     socket!.send(JSON.stringify({ type: "agent_control_credential", sessionId: "root", tokenHash: hashToken(token), recovery }));
@@ -247,14 +266,24 @@ test("running Orchestrator resumes Agent Control after disconnect and reports a 
   assert.equal((await ownerView()).agentControlRefused, true);
   assert.equal(await access("fixture"), 200);
   assert.equal((await ownerView()).agentControlRefused, undefined);
+  await readChild("fixture");
   socket.close();
   await closed(socket);
   await waitForRouteState(origin, runnerId, "root", "", { sessionStatus: "stopped" });
   assert.equal(await access("fixture"), 401);
   assert.equal((await ownerView()).agentControlRefused, true, "a verified refusal survives the disconnect");
+  // Model loss of the binding so a successful child read requires re-registration.
+  const storage = new DatabaseSync(databasePath);
+  try {
+    assert.equal(storage.prepare("DELETE FROM agent_control_credentials WHERE session_id='root'").run().changes, 1);
+  } finally { storage.close(); }
   socket = await connect();
   await waitForRouteState(origin, runnerId, "root", "", { sessionStatus: "running" });
+  assert.equal(await access("fixture"), 401);
   assert.equal(await register("fixture", "reconnect"), true);
+  assert.equal((await ownerSummary()).agentControlRefused, true, "registration alone cannot clear the Inbox warning");
+  await readChild("fixture");
+  assert.equal((await ownerSummary()).agentControlRefused, undefined);
   assert.equal(await access("fixture"), 200);
   assert.equal(await register("previous", "refused"), false);
   assert.equal(await access("previous"), 401);
@@ -272,6 +301,40 @@ test("running Orchestrator resumes Agent Control after disconnect and reports a 
     assert.equal(await register("fixture", "refused"), true);
     assert.equal(await access("fixture"), 200);
   } finally { conversion.close(); }
+
+  // A replacement runner reports no live provider. Drive the owner action through the
+  // same HTTP route as the Inbox, then emulate the admitted launch on the fixture socket.
+  socket.close();
+  await closed(socket);
+  await waitForRouteState(origin, runnerId, "root", "", { sessionStatus: "stopped" });
+  socket = await openRegisteredRunner(wsOrigin, runner, MODERN_TOKEN, PROTOCOL_VERSION, null,
+    { ...snapshot, status: "idle" });
+  await waitForRouteState(origin, runnerId, "root", "", { sessionStatus: "idle" });
+  const inbox = new JsonInbox(socket);
+  const recovery = { requestId: "runner-recovery:fixture", kind: "runner_recovery",
+    title: "Relaunch Orchestrator After Runner Restart",
+    options: [{ optionId: "relaunch", name: "Relaunch Orchestrator", kind: "allow_once" }] };
+  socket.send(JSON.stringify({ type: "session_runtime_updated",
+    snapshot: { ...snapshot, status: "input_required", pendingApproval: recovery } }));
+  await waitForRouteState(origin, runnerId, "root", "", { sessionStatus: "input_required" });
+  assert.equal((await ownerSummary()).pendingApproval?.requestId, recovery.requestId);
+  const relaunch = (token: string) => fetch(origin + "/api/sessions/root/approve", {
+    method: "POST", headers: { authorization: "Bearer " + token, "content-type": "application/json",
+      ...(token === OWNER_TOKEN ? {} : { [WOLLIPOG_AGENT_ACTOR_SESSION_HEADER]: "root" }) },
+    body: JSON.stringify({ requestId: recovery.requestId, optionId: "relaunch" }),
+  });
+  assert.equal((await relaunch("fixture")).status, 401);
+  assert.equal((await ownerView()).pendingApproval?.requestId, recovery.requestId);
+  const approve = await relaunch(OWNER_TOKEN);
+  assert.ok(approve.ok, await approve.text());
+  const launch = await inbox.take((m) => m.type === "start_session");
+  assert.equal((launch.spec as JsonObject).sessionId, "root");
+  assert.equal(await register("replacement"), true);
+  socket.send(JSON.stringify({ type: "session_runtime_updated", snapshot }));
+  await waitForRouteState(origin, runnerId, "root", "", { sessionStatus: "running" });
+  await readChild("replacement");
+  assert.equal(await access("fixture"), 401);
+  assert.equal((await ownerView()).pendingApproval, null);
 });
 
 test("real /runner disconnect applies protocol-gated cleanup and ignores a replaced socket", { timeout: 45_000 }, async (t) => {
