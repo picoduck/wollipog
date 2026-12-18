@@ -297,7 +297,14 @@ export function spawnDevelopmentRunner(args, options = {}, host = process) {
   const terminate = () => forward("SIGTERM");
   // tsx watch relays INT/TERM only. Translate terminal hang-up to graceful TERM
   // rather than killing the watcher and orphaning its daemon in the new session.
-  const hangup = () => forward("SIGTERM");
+  let hungUp = false;
+  const hangup = () => {
+    // A terminal's shell and kernel can both deliver hang-up. Keep listening so
+    // duplicates are absorbed instead of reverting to SIGHUP's fatal default.
+    if (hungUp) return;
+    hungUp = true;
+    forward("SIGTERM");
+  };
   host.on("SIGINT", interrupt);
   host.on("SIGTERM", terminate);
   host.on("SIGHUP", hangup);

@@ -42,7 +42,7 @@ async function waitFor(predicate, output) {
 }
 
 for (const watch of [false, true]) {
-  for (const trigger of ["terminal", "SIGINT", "SIGTERM", "SIGHUP", "second", "launcher-terminal", "launcher-SIGTERM", "launcher-SIGHUP", "launcher-sibling", "launcher-second"]) {
+  for (const trigger of ["terminal", "SIGINT", "SIGTERM", "SIGHUP", "SIGHUP-twice", "second", "launcher-terminal", "launcher-SIGTERM", "launcher-SIGHUP", "launcher-SIGHUP-twice", "launcher-sibling", "launcher-second"]) {
     test(`runner signal supervision: ${watch ? "watch" : "no-watch"} ${trigger}`, {
       skip: process.platform !== "linux", timeout: 30_000,
     }, async (t) => {
@@ -53,6 +53,8 @@ for (const watch of [false, true]) {
       const drained = join(root, "drained");
       const entry = join(root, "daemon.ts");
       const supervisor = join(root, "bootstrap.mjs");
+      const identities = join(root, "identities");
+      const hangups = join(root, "hangups");
       const second = trigger.endsWith("second");
       const throughLauncher = trigger.startsWith("launcher-");
       writeFileSync(entry, `
@@ -77,9 +79,12 @@ for (const watch of [false, true]) {
       `);
       writeFileSync(supervisor, `
         import { runnerLaunchArgs, spawnDevelopmentRunner } from ${JSON.stringify(bootstrap)};
+        import { writeFileSync } from 'node:fs';
         const args = runnerLaunchArgs(${JSON.stringify(fileURLToPath(import.meta.resolve("tsx/cli")))}, '/unused', ${watch});
         args[args.indexOf('apps/runner/src/cli.ts')] = ${JSON.stringify(entry)};
         const child = spawnDevelopmentRunner(args, { cwd: ${JSON.stringify(cwd)}, stdio: 'inherit' });
+        writeFileSync(${JSON.stringify(identities)}, JSON.stringify({ bootstrap: process.pid, launch: child.pid }));
+        ${throughLauncher ? "" : `let count = 0; process.on('SIGHUP', () => writeFileSync(${JSON.stringify(hangups)}, String(++count)));`}
         child.on('exit', (code, signal) => { process.exitCode = signal ? 1 : code; });
       `);
       const launcherEntry = join(root, "launcher.mjs");
@@ -91,10 +96,12 @@ for (const watch of [false, true]) {
       `);
       writeFileSync(launcherEntry, `
         import { runDevelopmentCommands } from ${JSON.stringify(launcher)};
+        import { writeFileSync } from 'node:fs';
         const run = runDevelopmentCommands([
           {name: 'runner', command: 'synthetic-runner'},
           {name: 'sibling', command: ${JSON.stringify(`${JSON.stringify(process.execPath)} ${JSON.stringify(siblingEntry)}`)}}
         ], [${JSON.stringify(supervisor)}]);
+        let count = 0; process.on('SIGHUP', () => writeFileSync(${JSON.stringify(hangups)}, String(++count)));
         run.result.then(() => {process.exitCode = 0}, () => {process.exitCode = 1});
       `);
       const child = spawn(process.execPath, [throughLauncher ? launcherEntry : supervisor], {
@@ -106,7 +113,13 @@ for (const watch of [false, true]) {
       let daemon;
       let daemonStart;
       let daemonGroup;
+      let suspended;
+      let suspendedStart;
       t.after(async () => {
+        if (suspended && stat(suspended)?.[19] === suspendedStart) {
+          process.kill(suspended, "SIGCONT");
+          process.kill(suspended, "SIGKILL");
+        }
         if (daemon && stat(daemon)?.[19] === daemonStart) {
           try { process.kill(-daemonGroup, "SIGKILL"); } catch (error) { if (error.code !== "ESRCH") throw error; }
         }
@@ -127,8 +140,8 @@ for (const watch of [false, true]) {
       daemonGroup = Number(stat(daemon)[2]);
       if (trigger === "launcher-sibling") {
         writeFileSync(siblingRelease, "exit sibling and trigger kill-others");
-      } else if (trigger === "launcher-terminal" || trigger === "launcher-SIGHUP") {
-        process.kill(-child.pid, trigger === "launcher-SIGHUP" ? "SIGHUP" : "SIGINT");
+      } else if (trigger === "launcher-terminal" || trigger.startsWith("launcher-SIGHUP")) {
+        process.kill(-child.pid, trigger.startsWith("launcher-SIGHUP") ? "SIGHUP" : "SIGINT");
       } else if (trigger === "terminal") {
         // Freeze the bootstrap so direct group delivery is handled before its relay.
         process.kill(child.pid, "SIGSTOP");
@@ -139,7 +152,7 @@ for (const watch of [false, true]) {
         }
         process.kill(child.pid, "SIGCONT");
       } else {
-        child.kill(trigger.endsWith("SIGHUP") ? "SIGHUP" : trigger.endsWith("SIGTERM") ? "SIGTERM" : "SIGINT");
+        child.kill(trigger.startsWith("SIGHUP") ? "SIGHUP" : trigger.endsWith("SIGTERM") ? "SIGTERM" : "SIGINT");
       }
       await waitFor(() => {
         assert.equal(child.signalCode, null, output);
@@ -147,13 +160,30 @@ for (const watch of [false, true]) {
       }, () => output);
       if (second) child.kill("SIGINT");
       else {
+        if (trigger.endsWith("-twice")) {
+          const pids = JSON.parse(readFileSync(identities, "utf8"));
+          suspended = throughLauncher ? pids.bootstrap : pids.launch;
+          suspendedStart = stat(suspended)[19];
+          process.kill(suspended, "SIGSTOP");
+          await waitFor(() => stat(suspended)?.[0] === "T", () => output);
+          process.kill(-child.pid, "SIGHUP");
+          await waitFor(() => readFileSync(hangups, "utf8") === "2", () => output);
+          const status = readFileSync(`/proc/${suspended}/status`, "utf8");
+          const signalBit = 1n << BigInt(throughLauncher ? 0 : 14);
+          for (const key of ["SigPnd", "ShdPnd"]) {
+            const mask = status.match(new RegExp(`^${key}:\\s+([0-9a-f]+)`, "m"))[1];
+            assert.equal(BigInt(`0x${mask}`) & signalBit, 0n, "duplicate hang-up must not queue another shutdown");
+          }
+          process.kill(suspended, "SIGCONT");
+          suspended = undefined;
+        }
         // A separate process group is what prevents a delayed second delivery.
         assert.notEqual(daemonGroup, child.pid, "daemon must not receive terminal signals directly");
         writeFileSync(release, "finish pending drain");
       }
       await waitFor(() => child.exitCode !== null || child.signalCode !== null, () => output);
       // tsx watch reports 0 after force-killing its daemon on a second signal.
-      const expected = ["launcher-SIGTERM", "launcher-SIGHUP"].includes(trigger) || (second && !watch && !throughLauncher) ? 1 : 0;
+      const expected = trigger === "launcher-SIGTERM" || trigger.startsWith("launcher-SIGHUP") || (second && !watch && !throughLauncher) ? 1 : 0;
       assert.equal(child.exitCode, expected, output);
       if (throughLauncher && !second) assert.match(output, /synthetic-runner exited with code 0/u);
       assert.equal(existsSync(drained), !second, output);
