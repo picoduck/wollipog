@@ -1577,4 +1577,108 @@ test("permission refresh advances above 448 queued events, defers same-session b
     assert.ok(resetIdx >= 0 && upsertIdx > resetIdx,
       `expected session_events_reset (${resetIdx}) before refreshed session_upsert (${upsertIdx})`);
   }
+
+  // Case 4 (CR-9.1): continuous streaming on the exact changed session itself delivers refreshed verdict
+  // right after the originally queued event without growing pendingPermissionRefresh.ids.
+  {
+    assert.equal(db.setResourceScope({
+      resource: "session", resourceId: "s_p_076", now: 10_000,
+      scope: { organizationId: local.organizationId, owner: { kind: "user", userId: "usr_owner" } },
+    }), true);
+    const hub = new Hub(db, { maxUiVisibleSessionIds: 16, maxUiSentCommandPermissions: 16 });
+    let closedCode: number | undefined;
+    let holdCallbacks = false;
+    const received: ControlPlaneToUi[] = [];
+    const held: Array<() => void> = [];
+    const socket = {
+      asyncDelivery: true,
+      send(data: string, complete?: (error?: Error) => void) {
+        received.push(JSON.parse(data) as ControlPlaneToUi);
+        if (holdCallbacks && complete) held.push(() => complete());
+        else complete?.();
+      },
+    };
+    hub.addUiClient(socket, { deviceId: null, principal: adminPrincipal, close: (c?: number) => { closedCode = c ?? 1000; } });
+    received.length = 0;
+    holdCallbacks = true;
+    // Start with 1 event in flight (seq 1) and 1 event queued (seq 2) for s_p_076.
+    hub.sessionEvent({ id: 1, sessionId: "s_p_076", seq: 1, ts: 10_100, payload: { kind: "agent_message", text: "ev1" } });
+    hub.sessionEvent({ id: 2, sessionId: "s_p_076", seq: 2, ts: 10_101, payload: { kind: "agent_message", text: "ev2" } });
+
+    assert.equal(db.setResourceScope({
+      resource: "session", resourceId: "s_p_076", now: 10_200,
+      scope: { organizationId: local.organizationId, owner: { kind: "organization", organizationId: local.organizationId } },
+    }), true);
+    hub.closeScopedUiClients();
+
+    const privateHub = hub as unknown as { uiClients: Map<unknown, { pendingPermissionRefresh?: { ids: string[] } }> };
+    const initialIdsLen = privateHub.uiClients.get(socket)?.pendingPermissionRefresh?.ids.length ?? 0;
+    let nextSeq = 3;
+    let delivered = false;
+    for (let step = 0; step < 200 && held.length > 0; step++) {
+      held.shift()!();
+      const currentIdsLen = privateHub.uiClients.get(socket)?.pendingPermissionRefresh?.ids.length ?? 0;
+      assert.ok(currentIdsLen <= initialIdsLen, `pending refresh list must not grow (${currentIdsLen} > ${initialIdsLen})`);
+      hub.sessionEvent({ id: nextSeq, sessionId: "s_p_076", seq: nextSeq, ts: 10_200 + nextSeq, payload: { kind: "agent_message", text: `ev${nextSeq}` } });
+      nextSeq += 1;
+      if (received.some((m) => m.type === "session_upsert" && m.session.id === "s_p_076" && m.session.commandPermissions?.stopBackgroundJob?.allowed === true)) {
+        delivered = true;
+        break;
+      }
+    }
+    assert.equal(closedCode, undefined);
+    assert.equal(delivered, true, "verdict arrived while same-session events continued streaming");
+    const ev2Idx = received.findIndex((m) => m.type === "session_event" && m.event.sessionId === "s_p_076" && m.event.seq === 2);
+    const verdictIdx = received.findIndex((m) => m.type === "session_upsert" && m.session.id === "s_p_076" && m.session.commandPermissions?.stopBackgroundJob?.allowed === true);
+    assert.ok(ev2Idx >= 0 && verdictIdx > ev2Idx, `expected verdict (${verdictIdx}) after originally queued ev2 (${ev2Idx})`);
+  }
+
+  // Case 5 (CR-9.2): 1 send in flight + all 512 outbound slots filled -> refresh + 1 completion + 1 new event stays connected and delivers verdict.
+  {
+    assert.equal(db.setResourceScope({
+      resource: "session", resourceId: "s_p_075", now: 11_000,
+      scope: { organizationId: local.organizationId, owner: { kind: "user", userId: "usr_owner" } },
+    }), true);
+    const hub = new Hub(db, { maxUiVisibleSessionIds: 16, maxUiSentCommandPermissions: 16 });
+    let closedCode: number | undefined;
+    let holdCallbacks = false;
+    const received: ControlPlaneToUi[] = [];
+    const held: Array<() => void> = [];
+    const socket = {
+      asyncDelivery: true,
+      send(data: string, complete?: (error?: Error) => void) {
+        received.push(JSON.parse(data) as ControlPlaneToUi);
+        if (holdCallbacks && complete) held.push(() => complete());
+        else complete?.();
+      },
+    };
+    hub.addUiClient(socket, { deviceId: null, principal: adminPrincipal, close: (c?: number) => { closedCode = c ?? 1000; } });
+    received.length = 0;
+    holdCallbacks = true;
+    // 1 in-flight + 512 queued = 513 events (exact MAX_UI_QUEUED_MESSAGES = 512 queue ceiling).
+    for (let i = 1; i <= 513; i++) {
+      hub.sessionEvent({ id: i, sessionId: "s_p_000", seq: i, ts: 11_100 + i, payload: { kind: "agent_message", text: `f${i}` } });
+    }
+    assert.equal(closedCode, undefined, "filling exactly 512 outbound slots keeps socket open");
+
+    assert.equal(db.setResourceScope({
+      resource: "session", resourceId: "s_p_075", now: 11_800,
+      scope: { organizationId: local.organizationId, owner: { kind: "organization", organizationId: local.organizationId } },
+    }), true);
+    hub.closeScopedUiClients();
+
+    // Complete 1 send and immediately publish 1 more event: pump must have shifted 1 outbound frame first.
+    assert.equal(held.length, 1);
+    held.shift()!();
+    hub.sessionEvent({ id: 514, sessionId: "s_p_000", seq: 514, ts: 11_900, payload: { kind: "agent_message", text: "f514" } });
+    assert.equal(closedCode, undefined, "socket stays connected when an event arrives right after a 512-slot completion");
+
+    while (held.length > 0) held.shift()!();
+    assert.equal(closedCode, undefined);
+    assert.equal(
+      received.some((m) => m.type === "session_upsert" && m.session.id === "s_p_075" && m.session.commandPermissions?.stopBackgroundJob?.allowed === true),
+      true,
+      "changed verdict delivered after draining from hard queue limit",
+    );
+  }
 });

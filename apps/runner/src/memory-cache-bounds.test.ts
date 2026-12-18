@@ -607,6 +607,8 @@ test("SessionStore bounds lock-guard retry work per eviction and maintenance pas
     assert.equal(backoffStore.evictColdSession(id), false, `${id} enters retry backoff`);
   }
 
+  // Queue a lazy metadata delta (preview is in LAZY_META_KEYS) BEFORE counting lock reads so flush() commits real pending deltas (CR-9.3).
+  backoffStore.patchMeta("u5", { preview: "under-limit-lazy-preview" });
   const backoffLockPaths = new Set(backoffIds.map((id) => join(backoffRoot, id, "lock")));
   let underLimitLockReads = 0;
   const originalReadFileSync = fs.readFileSync;
@@ -616,16 +618,16 @@ test("SessionStore bounds lock-guard retry work per eviction and maintenance pas
   }) as typeof fs.readFileSync;
   syncBuiltinESMExports();
   try {
-    backoffStore.patchMeta("u5", { title: "Under-limit Unrelated Flush" });
     backoffStore.flush("u5");
   } finally {
     fs.readFileSync = originalReadFileSync;
     syncBuiltinESMExports();
   }
-  assert.equal(underLimitLockReads, 0, "under-limit unrelated flush performs zero probes of backed-off locks");
+  assert.equal(underLimitLockReads, 0, "under-limit pending-delta flush performs zero probes of backed-off locks");
+  assert.equal(new SessionStore(backoffRoot).readMeta("u5")?.preview, "under-limit-lazy-preview", "pending delta reached disk");
 
-  // Now shrink meta limit to 5 (already holding u0..u4 pinned + u5) and force an over-limit eviction scan on u6:
-  // backed-off entries must still incur zero lock-file probes during the eviction scan (CR-8.4).
+  // Now shrink meta limit to 5 (already holding o0..o4 pinned + o5) and force an over-limit eviction scan on o6:
+  // backed-off entries must still incur zero lock-file probes during the pending-delta flush eviction scan (CR-8.4, CR-9.3).
   const overLimitStore = new SessionStore(backoffRoot, undefined, undefined, false, { meta: 5 });
   const overIds = ["o0", "o1", "o2", "o3", "o4"];
   for (const id of [...overIds, "o5", "o6"]) {
@@ -643,6 +645,7 @@ test("SessionStore bounds lock-guard retry work per eviction and maintenance pas
   assert.equal(overLimitStore.cacheStats().pinnedSessions, 5);
   for (const id of overIds) assert.equal(overLimitStore.evictColdSession(id), false);
   overLimitStore.readMeta("o5");
+  overLimitStore.patchMeta("o6", { preview: "over-limit-lazy-preview" });
 
   const overLockPaths = new Set(overIds.map((id) => join(backoffRoot, id, "lock")));
   let overLimitLockReads = 0;
@@ -652,13 +655,13 @@ test("SessionStore bounds lock-guard retry work per eviction and maintenance pas
   }) as typeof fs.readFileSync;
   syncBuiltinESMExports();
   try {
-    overLimitStore.patchMeta("o6", { title: "Over-limit Unrelated Flush" });
     overLimitStore.flush("o6");
   } finally {
     fs.readFileSync = originalReadFileSync;
     syncBuiltinESMExports();
   }
-  assert.equal(overLimitLockReads, 0, "over-limit eviction scan performs zero probes of backed-off locks");
+  assert.equal(overLimitLockReads, 0, "over-limit pending-delta flush eviction scan performs zero probes of backed-off locks");
+  assert.equal(new SessionStore(backoffRoot).readMeta("o6")?.preview, "over-limit-lazy-preview", "pending delta reached disk");
 
   for (const id of failedIds) rmSync(join(root, id, "lock.guard"), { force: true });
 });
