@@ -6192,6 +6192,44 @@ export class ControlPlaneDb {
     this.eventEpochAdvancedListener = listener;
   }
 
+  /** Sessions whose project_id changed in SQLite and still need runner project-memory sync on
+   * Hub.sessionChanged, so cold archived sessions never keep stale runner policy while unchanged
+   * archived updates (such as attention reconciliation) do not emit spurious runner frames (#5224). */
+  private readonly pendingProjectMemorySyncIds = new Set<string>();
+  private readonly pendingProjectMemorySyncOverflows = new Map<string, number>();
+
+  private notePendingProjectMemorySync(
+    sessionId: string,
+    targetProjectId: string | null,
+    updatedAt: number,
+  ): void {
+    if (this.pendingProjectMemorySyncIds.has(sessionId)) return;
+    if (this.pendingProjectMemorySyncIds.size < 4_096) {
+      this.pendingProjectMemorySyncIds.add(sessionId);
+      return;
+    }
+    const key = `${targetProjectId ?? ""}\u0000${updatedAt}`;
+    this.pendingProjectMemorySyncOverflows.delete(key);
+    this.pendingProjectMemorySyncOverflows.set(key, updatedAt);
+    while (this.pendingProjectMemorySyncOverflows.size > 64) {
+      const oldest = this.pendingProjectMemorySyncOverflows.keys().next().value;
+      if (oldest === undefined) break;
+      this.pendingProjectMemorySyncOverflows.delete(oldest);
+    }
+  }
+
+  consumePendingProjectMemorySync(
+    sessionId: string,
+    projectId: string | null,
+    updatedAt?: number,
+  ): boolean {
+    if (this.pendingProjectMemorySyncIds.delete(sessionId)) return true;
+    if (updatedAt !== undefined && this.pendingProjectMemorySyncOverflows.size > 0) {
+      return this.pendingProjectMemorySyncOverflows.has(`${projectId ?? ""}\u0000${updatedAt}`);
+    }
+    return false;
+  }
+
   /** Sessions whose project_id was cleared by a DB ownership-scope mutation, pending Hub sync (#5224). */
   private readonly pendingProjectMembershipChanges = new Set<string>();
   private pendingProjectMembershipOverflowed = false;
@@ -10636,9 +10674,10 @@ export class ControlPlaneDb {
       location.workspaceId,
     );
     const sourceProjectId = location.projectId;
-    for (const sessionId of (this.stmt(
+    const movedSessionIds = (this.stmt(
       "SELECT id FROM sessions WHERE project_location_id=?",
-    ).all(locationId) as unknown as Array<{ id: string }>).map((row) => row.id)) {
+    ).all(locationId) as unknown as Array<{ id: string }>).map((row) => row.id);
+    for (const sessionId of movedSessionIds) {
       const sessionScope = this.sessionScope(sessionId);
       if (!sessionScope || !this.scopeAudienceContainedWithMembership(sessionScope, targetScope)) {
         throw new Error("target project cannot contain every session at this location");
@@ -10704,6 +10743,11 @@ export class ControlPlaneDb {
       released = this.releaseUnreadLocation(counting, new Set([locationId]), now,
         { places: new Map([[locationId, { runnerId: location.runnerId, workspaceId: location.workspaceId }]]), ...(targetLocation ? { repointTo: targetLocation.id } : {}) });
     });
+    if (sourceProjectId !== targetProjectId) {
+      for (const sessionId of movedSessionIds) {
+        this.notePendingProjectMemorySync(sessionId, targetProjectId, now);
+      }
+    }
     this.settleReleasedUnread(released, settle);
     return targetLocation ? this.projectLocation(targetLocation.id) : this.projectLocation(locationId);
   }
@@ -11012,6 +11056,9 @@ export class ControlPlaneDb {
       this.stmt("UPDATE sessions SET project_id=?, project_location_id=?, updated_at=? WHERE id=?")
         .run(projectId, projectLocationId, now, sessionId);
     });
+    if ((session.projectId ?? null) !== projectId) {
+      this.notePendingProjectMemorySync(sessionId, projectId, now);
+    }
     return this.getSession(sessionId);
   }
 
@@ -11130,6 +11177,9 @@ export class ControlPlaneDb {
       // Its Locations go with it: that lift revokes what their unread records covered.
       released = this.releaseUnreadLocation(counting, leaving, now);
     });
+    for (const sessionId of sessionIds) {
+      this.notePendingProjectMemorySync(sessionId, null, now);
+    }
     this.settleReleasedUnread(released, settle);
     return { sessionIds };
   }
@@ -15425,7 +15475,10 @@ export class ControlPlaneDb {
         if (cleared > 0) unboundSessions.push({ sessionId: input.resourceId, projectId: previousProjectId });
       }
     });
-    for (const entry of unboundSessions) this.notePendingProjectMembershipChange(entry.sessionId, entry.projectId);
+    for (const entry of unboundSessions) {
+      this.notePendingProjectMembershipChange(entry.sessionId, entry.projectId);
+      this.notePendingProjectMemorySync(entry.sessionId, null, input.now);
+    }
     return changed;
   }
 
@@ -18528,10 +18581,15 @@ export class ControlPlaneDb {
     const scope = this.sessionScope(reviewSessionId);
     const projectScope = requester.projectId ? this.projectScope(requester.projectId) : null;
     const keepProject = !!(scope && projectScope && this.scopeAudienceContainedWithMembership(scope, projectScope));
-    this.stmt(`UPDATE sessions SET parent_session_id=?, project_id=?, project_location_id=?
+    const nextProjectId = keepProject ? requester.projectId ?? null : null;
+    const nextLocationId = keepProject ? requester.projectLocationId ?? null : null;
+    const res = this.stmt(`UPDATE sessions SET parent_session_id=?, project_id=?, project_location_id=?
       WHERE id=? AND (parent_session_id IS NOT ? OR project_id IS NOT ? OR project_location_id IS NOT ?)`)
-      .run(requester.id, keepProject ? requester.projectId ?? null : null, keepProject ? requester.projectLocationId ?? null : null,
-        reviewSessionId, requester.id, keepProject ? requester.projectId ?? null : null, keepProject ? requester.projectLocationId ?? null : null);
+      .run(requester.id, nextProjectId, nextLocationId,
+        reviewSessionId, requester.id, nextProjectId, nextLocationId);
+    if (Number(res.changes) > 0 && (review.projectId ?? null) !== nextProjectId) {
+      this.notePendingProjectMemorySync(reviewSessionId, nextProjectId, review.updatedAt);
+    }
   }
 
   /** The scope a new session will carry: the explicit one, else what the workspace or runner
@@ -20877,14 +20935,18 @@ export class ControlPlaneDb {
         now,
         id,
       );
+      const nextProjectId = authoritativeProjectLocation?.projectId ?? null;
       this.stmt(
         `UPDATE sessions SET workspace_id=?, project_id=?, project_location_id=? WHERE id=?`,
       ).run(
         authoritativeWorkspaceId,
-        authoritativeProjectLocation?.projectId ?? null,
+        nextProjectId,
         authoritativeProjectLocation?.id ?? null,
         id,
       );
+      if (existing && (existing.project_id ?? null) !== nextProjectId) {
+        this.notePendingProjectMemorySync(id, nextProjectId, now);
+      }
     } else if (existing && snap.workspaceId && snap.workspaceId !== existing.workspace_id) {
       // A live session its runner moved under an approved Location switch (#4138). A runner never
       // moves the session row by itself: only a consumed switch naming exactly this Location does.
@@ -20892,6 +20954,9 @@ export class ControlPlaneDb {
       if (target) {
         this.stmt("UPDATE sessions SET workspace_id=?, project_id=?, project_location_id=? WHERE id=?")
           .run(target.workspaceId, target.projectId, target.id, id);
+        if ((existing.project_id ?? null) !== target.projectId) {
+          this.notePendingProjectMemorySync(id, target.projectId, now);
+        }
       }
     }
     this.stmt(
@@ -22669,8 +22734,8 @@ export class ControlPlaneDb {
   /** Legacy compatibility grouping by workspace identity. Durable Project clients use
    * setSessionProject; runner snapshots never overwrite either CP-owned assignment. */
   setSessionWorkspace(id: string, workspaceId: string | null, now: number): void {
-    const session = this.stmt("SELECT runner_id FROM sessions WHERE id=?").get(id) as
-      | { runner_id: string }
+    const session = this.stmt("SELECT runner_id, project_id FROM sessions WHERE id=?").get(id) as
+      | { runner_id: string; project_id: string | null }
       | undefined;
     const inferred = session && workspaceId ? this.findProjectLocation(session.runner_id, workspaceId) : null;
     const sessionScope = this.sessionScope(id);
@@ -22679,9 +22744,13 @@ export class ControlPlaneDb {
       this.scopeAudienceContainedWithMembership(sessionScope, projectScope)
       ? inferred
       : null;
+    const nextProjectId = location?.projectId ?? null;
     this.stmt(
       "UPDATE sessions SET workspace_id=?, project_id=?, project_location_id=?, updated_at=? WHERE id=?",
-    ).run(workspaceId, location?.projectId ?? null, location?.id ?? null, now, id);
+    ).run(workspaceId, nextProjectId, location?.id ?? null, now, id);
+    if (session && (session.project_id ?? null) !== nextProjectId) {
+      this.notePendingProjectMemorySync(id, nextProjectId, now);
+    }
   }
 
   setSessionTitle(id: string, title: string, now: number, source: SessionTitleSource = "generated"): void {
@@ -29331,6 +29400,7 @@ export class ControlPlaneDb {
   }
 
   deleteSession(id: string): void {
+    this.pendingProjectMemorySyncIds.delete(id);
     this.deleteSessionRows(id);
     this.collectArtifactBlobs();
   }
@@ -36779,6 +36849,8 @@ export class ControlPlaneDb {
     this.collectArtifactBlobs();
     this.stmts.clear();
     this.arrayStmts.clear();
+    this.pendingProjectMemorySyncIds.clear();
+    this.pendingProjectMemorySyncOverflows.clear();
     this.pendingProjectMembershipChanges.clear();
     this.pendingProjectMembershipOverflowed = false;
     this.pendingProjectMembershipProjectIds.clear();

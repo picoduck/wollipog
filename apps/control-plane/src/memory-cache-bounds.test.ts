@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync } from "@wollipog/test-support/bounded-child-process";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -782,6 +782,16 @@ test("Cold archived sessions still sync runner project memory on Project move an
     PROTOCOL_VERSION,
   );
 
+  // Unchanged cold archived session updates (e.g. attention reconciliation) must NOT emit spurious
+  // set_session_project_memory frames to the runner.
+  runnerFrames.length = 0;
+  hub.sessionChangedById("s_cold_archived");
+  assert.equal(
+    runnerFrames.filter((m) => m.type === "set_session_project_memory").length,
+    0,
+    "unchanged cold archived session update emits zero set_session_project_memory frames",
+  );
+
   // Move Location from Project A to Project B and notify via management route path.
   const moved = db.moveProjectLocation(locationA.id, projectB.id, 20);
   assert.ok(moved);
@@ -1176,8 +1186,13 @@ test("5,000-session control-plane process-level forced-GC retained-byte reductio
       const uiSocket = { send: () => {} };
       hub.addUiClient(uiSocket, { deviceId: null, principal, close: () => {} });
 
-      // Warm up one-time DB prepared statements & JIT ICs before measuring pure 5,000-session cold-cache growth.
-      for (let w = 0; w < 20; w++) hub.sessionChangedById("s_00000", false);
+      // Warm up one-time DB prepared statements & JIT ICs on both active and archived paths before
+      // measuring pure 5,000-session cold-cache growth.
+      for (let w = 0; w < 20; w++) {
+        hub.sessionChangedById("s_00000", false);
+        hub.sessionChangedById("s_00020", false);
+      }
+      global.gc();
       global.gc();
       const baselineRss = process.memoryUsage().rss;
       const h0 = process.memoryUsage().heapUsed;
@@ -1191,6 +1206,7 @@ test("5,000-session control-plane process-level forced-GC retained-byte reductio
           const id = "s_" + String(idx).padStart(5, "0");
           hub.sessionChangedById(id, false);
         }
+        global.gc();
         global.gc();
         batchHeaps.push(process.memoryUsage().heapUsed);
       }

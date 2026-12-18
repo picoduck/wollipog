@@ -1765,7 +1765,7 @@ export class Hub {
     this.sessionObservers.push(observer);
   }
 
-  sessionChanged(session: SessionView, refreshProject = true): void {
+  sessionChanged(session: SessionView, refreshProject = true, forceProjectMemorySync = false): void {
     for (const observer of this.sessionObservers) observer.changed(session.id);
     const previousState = this.sessionProjectState.get(session.id);
     const nextState = this.projectStateKey(session);
@@ -1787,12 +1787,20 @@ export class Hub {
       const parent = this.db.getSession(session.parentSessionId);
       if (parent) this.publishSessionUpsert(parent);
     }
-    if (!refreshProject || previousState === nextState) return;
+    if (!refreshProject) return;
+    const projectMemoryDirty = this.db.consumePendingProjectMemorySync?.(
+      session.id,
+      session.projectId ?? null,
+      session.updatedAt,
+    ) ?? false;
+    if (previousState === nextState && !projectMemoryDirty && !forceProjectMemorySync) return;
+    if (previousState === undefined && session.archived && !projectMemoryDirty && !forceProjectMemorySync) return;
     const previousProjectId = previousState?.split("\u0000", 1)[0] || null;
     if (
-      previousState === undefined
-        ? (session.archived || this.sessionProjectStateOverflowed || session.projectId !== null)
-        : previousProjectId !== session.projectId
+      forceProjectMemorySync || projectMemoryDirty ||
+      (previousState === undefined
+        ? (!session.archived && (this.sessionProjectStateOverflowed || session.projectId !== null))
+        : previousProjectId !== session.projectId)
     ) {
       this.syncSessionProjectMemory(session);
     }
@@ -2093,9 +2101,9 @@ export class Hub {
     });
   }
 
-  sessionChangedById(sessionId: string, refreshProject = true): void {
+  sessionChangedById(sessionId: string, refreshProject = true, forceProjectMemorySync = false): void {
     const session = this.db.getSession(sessionId);
-    if (session) this.sessionChanged(session, refreshProject);
+    if (session) this.sessionChanged(session, refreshProject, forceProjectMemorySync);
   }
 
   /** Reconcile the Project-count cache after a database mutation that can change Project
@@ -2128,10 +2136,11 @@ export class Hub {
       const nextKey = this.projectStateKey(row);
       if (dbUnboundSessionIds.has(row.id) || (tracked !== undefined && tracked !== nextKey)) {
         const full = fullSession ?? this.db.getSession(row.id);
-        if (full) this.sessionChanged(full);
+        if (full) this.sessionChanged(full, true, dbUnboundSessionIds.has(row.id));
       } else if (pendingChanges.overflowed && (row.projectId ?? null) === null) {
         // An ownership-scope cascade unbound more than 4,096 sessions at once; sync runner project
         // memory for every unbound session (including cold archived or evicted entries).
+        this.db.consumePendingProjectMemorySync?.(row.id, null);
         this.syncSessionProjectMemory(row, memoryCaches);
         if (!row.archived) this.setSessionProjectState(row.id, nextKey);
         else this.sessionProjectState.delete(row.id);

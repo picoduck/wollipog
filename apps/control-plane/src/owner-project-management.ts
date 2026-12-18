@@ -137,7 +137,7 @@ export function createOwnerProjectManagement(deps: {
     }
     if (!deleted) return reply.code(404).send({ error: "project not found" });
     hub.projectRemoved(id);
-    for (const sessionId of deleted.sessionIds) hub.sessionChangedById(sessionId);
+    for (const sessionId of deleted.sessionIds) hub.sessionChangedById(sessionId, true, true);
     return { deleted: true };
   });
 
@@ -245,7 +245,7 @@ export function createOwnerProjectManagement(deps: {
     }
     hub.projectChangedById(sourceProjectId);
     hub.projectChangedById(id);
-    for (const sessionId of affectedSessionIds) hub.sessionChangedById(sessionId);
+    for (const sessionId of affectedSessionIds) hub.sessionChangedById(sessionId, true, sourceProjectId !== id);
     if (moved && sourceProjectId !== id) void campaignLocations.locationAdded(moved.id, principal);
     return { project: db.getProjectForPrincipal(principal, id)! };
   });
