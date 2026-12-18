@@ -224,7 +224,7 @@ export const MAX_UI_BACKGROUND_OBSERVATIONS_PER_CONNECTION = 1_024;
 export const MAX_UI_BACKGROUND_OBSERVATIONS_PER_WINDOW = 128;
 export const UI_BACKGROUND_OBSERVATION_RATE_WINDOW_MS = 10_000;
 /** Upper bounds for Hub's per-session tracking maps and per-UI-client tracking sets (#5224). */
-export const MAX_SESSION_PROJECT_STATE_ENTRIES = 1_024;
+export const MAX_SESSION_PROJECT_STATE_ENTRIES = 512;
 export const MAX_UI_VISIBLE_SESSION_IDS = 4_096;
 export const MAX_UI_SENT_COMMAND_PERMISSIONS = 2_048;
 export const MAX_UI_HIDDEN_REMINDER_SESSION_IDS = 4_096;
@@ -634,11 +634,33 @@ export class Hub {
     let audience: Set<Socket> | undefined;
     for (const [client, info] of this.uiClients) {
       if (!info.visibleSessionIdsOverflowed) continue;
+      audience ??= new Set();
       if (info.principal === undefined || this.clientCanAccessSession(info.principal, sessionId, info)) {
-        (audience ??= new Set()).add(client);
+        audience.add(client);
       }
     }
     return audience;
+  }
+
+  /** Capture pre-deletion overflow audiences for every session owned by `runnerId` before bulk
+   * runner or box deletion removes those rows and their ownership records (#5224). */
+  captureRunnerSessionRemovalAudiences(runnerId: string): Map<string, Set<Socket>> | undefined {
+    let hasOverflowed = false;
+    for (const info of this.uiClients.values()) {
+      if (info.visibleSessionIdsOverflowed) {
+        hasOverflowed = true;
+        break;
+      }
+    }
+    if (!hasOverflowed) return undefined;
+    const sessions = typeof this.db.listSessionRouting === "function"
+      ? this.db.listSessionRouting(runnerId)
+      : this.db.listSessions({ includeArchived: true }).filter((session) => session.runnerId === runnerId);
+    const audiences = new Map<string, Set<Socket>>();
+    for (const session of sessions) {
+      audiences.set(session.id, this.captureSessionRemovalAudience(session.id) ?? new Set());
+    }
+    return audiences;
   }
 
   private hasPendingSomedayReminder(info: UiClientInfo, sessionId: string): boolean {
@@ -1887,12 +1909,13 @@ export class Hub {
    * the transport layer. The state map is updated even with no connected dashboards. */
   synchronizeProjectSessionState(): void {
     const liveSessionIds = new Set<string>();
+    const dbUnboundSessionIds = new Set(this.db.consumeProjectMembershipChangedSessionIds?.() ?? []);
     if (typeof this.db.listSessionHubStates === "function") {
       for (const row of this.db.listSessionHubStates(true)) {
         liveSessionIds.add(row.id);
         const tracked = this.sessionProjectState.get(row.id);
         const nextKey = this.projectStateKey(row);
-        if (tracked !== undefined ? tracked !== nextKey : !row.archived) {
+        if (dbUnboundSessionIds.has(row.id) || (tracked !== undefined ? tracked !== nextKey : !row.archived)) {
           const full = this.db.getSession(row.id);
           if (full) this.sessionChanged(full);
         }
@@ -1902,7 +1925,7 @@ export class Hub {
         liveSessionIds.add(session.id);
         const tracked = this.sessionProjectState.get(session.id);
         const nextKey = this.projectStateKey(session);
-        if (tracked !== undefined ? tracked !== nextKey : !session.archived) {
+        if (dbUnboundSessionIds.has(session.id) || (tracked !== undefined ? tracked !== nextKey : !session.archived)) {
           this.sessionChanged(session);
         }
       }
@@ -2291,13 +2314,19 @@ export class Hub {
         ? [{ type: "session_upsert", session: this.withQueue(session) }, msg]
         : [msg];
     }
-    if (
-      msg.type === "session_reminder_removed" &&
-      (hidden.delete(msg.sessionId) ||
-        (info.hiddenIndefiniteReminderOverflowed === true && !info.visibleSessionIds?.has(msg.sessionId)))
-    ) {
-      const session = this.db.getSession(msg.sessionId);
-      return session ? [{ type: "session_upsert", session: this.withQueue(session) }] : [];
+    if (msg.type === "session_reminder_removed") {
+      if (hidden.delete(msg.sessionId)) {
+        const session = this.db.getSession(msg.sessionId);
+        return session ? [{ type: "session_upsert", session: this.withQueue(session) }] : [];
+      }
+      if (info.hiddenIndefiniteReminderOverflowed === true && !info.visibleSessionIds?.has(msg.sessionId)) {
+        const session = this.db.getSession(msg.sessionId);
+        // On overflow we cannot distinguish an evicted Someday reminder from an ordinary timed
+        // reminder whose session fell out of visibleSessionIds: reveal the session AND forward
+        // session_reminder_removed so dismissed timed reminders are never swallowed (#5224).
+        return session ? [{ type: "session_upsert", session: this.withQueue(session) }, msg] : [msg];
+      }
+      return [msg];
     }
     const sessionId = this.sessionIdForCompatibility(msg);
     const isHidden = Boolean(

@@ -119,9 +119,12 @@ export function createOwnerMachineManagement(db: ControlPlaneDb, hub: Hub, svc: 
     if (!db.canManageRunner(req.principal, id)) return reply.code(403).send({error: "Machine owner or organization admin permission is required"});
     if (hub.isRunnerOnline(id)) return reply.code(409).send({error: "runner is online — stop it before removing"});
     if (db.boxIdForRunner(id)) return reply.code(409).send({error: "this runner belongs to a box — remove the box instead (DELETE /api/boxes/:id)"});
+    const removalAudiences = hub.captureRunnerSessionRemovalAudiences?.(id);
     const projectIds = db.projectIdsForRunner(id), removed = db.deleteRunner(id);
     if (!removed) return reply.code(404).send({error: "runner not found"});
-    for (const sessionId of removed.sessionIds) hub.sessionRemoved(sessionId, false);
+    for (const sessionId of removed.sessionIds) {
+      hub.sessionRemoved(sessionId, false, undefined, removalAudiences?.get(sessionId));
+    }
     hub.runnerRemoved(id);
     for (const projectId of projectIds) hub.projectChangedById(projectId);
     return reply.code(204).send(undefined);

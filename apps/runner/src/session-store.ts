@@ -5035,6 +5035,16 @@ export class SessionStore {
     }
   }
 
+  /** True only when the lock file is conclusively absent (ENOENT) or names another owner.
+   * Transient read errors (EIO, EACCES, EBUSY) fail closed and keep the active lock pinned. */
+  private lockDefinitivelyLost(id: string, owner: string): boolean {
+    try {
+      return readFileSync(this.lockPath(id), "utf8") !== owner;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === "ENOENT";
+    }
+  }
+
   /** Refresh only while `owner` still holds the lock. A stale holder must not overwrite a lock
    * that another process legitimately stole after the stale window elapsed. Only the mtime moves. */
   refreshLock(id: string, owner: string): boolean {
@@ -5048,7 +5058,7 @@ export class SessionStore {
         }
       }) ?? false;
       if (refreshed) this.activeLocks.set(id, owner);
-      else if (this.activeLocks.get(id) === owner && !this.ownsLock(id, owner)) {
+      else if (this.activeLocks.get(id) === owner && this.lockDefinitivelyLost(id, owner)) {
         this.activeLocks.delete(id);
         this.evictOverLimitCaches();
       }
@@ -5076,7 +5086,7 @@ export class SessionStore {
     } catch {
       return; // the lock stays and goes stale
     }
-    if (this.activeLocks.get(id) === owner && (released || !this.ownsLock(id, owner))) {
+    if (this.activeLocks.get(id) === owner && (released || this.lockDefinitivelyLost(id, owner))) {
       this.activeLocks.delete(id);
     }
     if (released) this.forgetLockedHistoryState(id);

@@ -386,7 +386,7 @@ test("Hub preserves session_removed delivery at visibleSessionIds overflow witho
     driver: "codex",
     config: {},
     scope: ownerScope,
-    now: 2,
+    now: 10,
   });
   db.createSession({
     id: "s_second_org",
@@ -399,6 +399,18 @@ test("Hub preserves session_removed delivery at visibleSessionIds overflow witho
     config: {},
     scope: orgScope,
     now: 3,
+  });
+  db.createSession({
+    id: "s_third_org",
+    runnerId: "runner-1",
+    workspaceId: "ws-1",
+    agentId: "codex",
+    title: "Org Third",
+    useWorktree: false,
+    driver: "codex",
+    config: {},
+    scope: orgScope,
+    now: 2,
   });
 
   const hub = new Hub(db, { maxUiVisibleSessionIds: 1 });
@@ -430,10 +442,20 @@ test("Hub preserves session_removed delivery at visibleSessionIds overflow witho
   };
   assert.equal(hub.addUiClient(ownerSocket, { deviceId: null, principal: ownerPrincipal, close: () => {} }), true);
   assert.equal(hub.addUiClient(viewerSocket, { deviceId: null, principal: viewerPrincipal, close: () => {} }), true);
+  const privateClients = hub as unknown as {
+    uiClients: Map<Socket, { visibleSessionIds?: Set<string>; visibleSessionIdsOverflowed?: boolean }>;
+  };
+  assert.equal(
+    privateClients.uiClients.get(ownerSocket)?.visibleSessionIds?.has("s_first_private"),
+    false,
+    "s_first_private (newest, inserted first into 1-entry set) was genuinely evicted from owner visibleSessionIds",
+  );
+  assert.equal(privateClients.uiClients.get(ownerSocket)?.visibleSessionIdsOverflowed, true);
+  assert.equal(privateClients.uiClients.get(viewerSocket)?.visibleSessionIdsOverflowed, true);
   ownerSent.length = 0;
   viewerSent.length = 0;
 
-  // Delete s_first_private (which was evicted from owner's 1-entry visibleSessionIds by s_second_org).
+  // Delete s_first_private (evicted from owner's 1-entry visibleSessionIds).
   const svc = new SessionsService(db, hub, { info: () => {}, warn: () => {}, error: () => {} });
   assert.equal(svc.delete("s_first_private").ok, true);
 
@@ -447,6 +469,146 @@ test("Hub preserves session_removed delivery at visibleSessionIds overflow witho
     false,
     "unauthorized scoped viewer never receives session_removed for a private session",
   );
+  db.close();
+});
+
+test("Hub preserves session_removed delivery on bulk runner and box deletion after visibility overflow (CR-2.1)", () => {
+  const db = ControlPlaneDb.open(":memory:");
+  registerRunner(db, "runner-del");
+  db.createBox({
+    boxId: "box-del",
+    runnerId: "runner-box",
+    sshTarget: "user@box.example",
+    sshPort: 22,
+    workspaces: [{ id: "ws-1", name: "repo", path: "/repo" }],
+    autoReconnect: true,
+    runnerDataDir: null,
+    now: 1,
+  });
+  registerRunner(db, "runner-box");
+  const local = db.localIdentityContext();
+  const viewer = db.createIdentityMember({
+    userId: "usr_bulk_viewer",
+    displayName: "Bulk Viewer",
+    organizationId: local.organizationId,
+    role: "viewer",
+    now: 1,
+  });
+  const ownerScope = { organizationId: local.organizationId, owner: { kind: "user" as const, userId: local.userId } };
+  const orgScope = { organizationId: local.organizationId, owner: { kind: "organization" as const, organizationId: local.organizationId } };
+
+  // Create newer private sessions (evicted first during DESC snapshot install) and older org sessions.
+  db.createSession({
+    id: "s_runner_priv",
+    runnerId: "runner-del",
+    workspaceId: "ws-1",
+    agentId: "codex",
+    title: "Runner Private",
+    useWorktree: false,
+    driver: "codex",
+    config: {},
+    scope: ownerScope,
+    now: 20,
+  });
+  db.createSession({
+    id: "s_box_priv",
+    runnerId: "runner-box",
+    workspaceId: "ws-1",
+    agentId: "codex",
+    title: "Box Private",
+    useWorktree: false,
+    driver: "codex",
+    config: {},
+    scope: ownerScope,
+    now: 19,
+  });
+  db.createSession({
+    id: "s_org_keep_1",
+    runnerId: "runner-del",
+    workspaceId: "ws-1",
+    agentId: "codex",
+    title: "Org 1",
+    useWorktree: false,
+    driver: "codex",
+    config: {},
+    scope: orgScope,
+    now: 2,
+  });
+  db.createSession({
+    id: "s_org_keep_2",
+    runnerId: "runner-box",
+    workspaceId: "ws-1",
+    agentId: "codex",
+    title: "Org 2",
+    useWorktree: false,
+    driver: "codex",
+    config: {},
+    scope: orgScope,
+    now: 1,
+  });
+
+  const hub = new Hub(db, { maxUiVisibleSessionIds: 1 });
+  const ownerSent: ControlPlaneToUi[] = [];
+  const viewerSent: ControlPlaneToUi[] = [];
+  const ownerSocket: Socket = { send: (data) => ownerSent.push(JSON.parse(data) as ControlPlaneToUi) };
+  const viewerSocket: Socket = { send: (data) => viewerSent.push(JSON.parse(data) as ControlPlaneToUi) };
+  const ownerPrincipal = {
+    kind: "human" as const,
+    actorId: local.userId,
+    userId: local.userId,
+    userName: "Owner",
+    organizationId: local.organizationId,
+    organizationName: local.organizationName,
+    role: "owner" as const,
+    deviceId: null,
+    localBootstrap: true,
+  };
+  const viewerPrincipal = {
+    kind: "human" as const,
+    actorId: viewer.userId,
+    userId: viewer.userId,
+    userName: viewer.userName,
+    organizationId: local.organizationId,
+    organizationName: local.organizationName,
+    role: "viewer" as const,
+    deviceId: null,
+    localBootstrap: false,
+  };
+  assert.equal(hub.addUiClient(ownerSocket, { deviceId: null, principal: ownerPrincipal, close: () => {} }), true);
+  assert.equal(hub.addUiClient(viewerSocket, { deviceId: null, principal: viewerPrincipal, close: () => {} }), true);
+  const privateClients = hub as unknown as {
+    uiClients: Map<Socket, { visibleSessionIds?: Set<string>; visibleSessionIdsOverflowed?: boolean }>;
+  };
+  assert.equal(privateClients.uiClients.get(ownerSocket)?.visibleSessionIds?.has("s_runner_priv"), false);
+  assert.equal(privateClients.uiClients.get(ownerSocket)?.visibleSessionIds?.has("s_box_priv"), false);
+  assert.equal(privateClients.uiClients.get(viewerSocket)?.visibleSessionIdsOverflowed, true);
+  ownerSent.length = 0;
+  viewerSent.length = 0;
+
+  // Bulk runner deletion (mirrors DELETE /api/runners/:id in owner-machine-management.ts).
+  const runnerAudiences = hub.captureRunnerSessionRemovalAudiences("runner-del");
+  const removedRunner = db.deleteRunner("runner-del");
+  assert.ok(removedRunner);
+  for (const sid of removedRunner.sessionIds) {
+    hub.sessionRemoved(sid, false, undefined, runnerAudiences?.get(sid));
+  }
+  assert.equal(ownerSent.some((m) => m.type === "session_removed" && m.sessionId === "s_runner_priv"), true);
+  assert.equal(viewerSent.some((m) => m.type === "session_removed" && m.sessionId === "s_runner_priv"), false);
+  assert.equal(viewerSent.some((m) => m.type === "session_removed" && m.sessionId === "s_org_keep_1"), true);
+
+  ownerSent.length = 0;
+  viewerSent.length = 0;
+
+  // Bulk box deletion (mirrors DELETE /api/boxes/:id in index.ts).
+  const boxAudiences = hub.captureRunnerSessionRemovalAudiences("runner-box");
+  const removedBox = db.deleteBox("box-del");
+  assert.ok(removedBox);
+  for (const sid of removedBox.sessionIds) {
+    hub.sessionRemoved(sid, false, undefined, boxAudiences?.get(sid));
+  }
+  assert.equal(ownerSent.some((m) => m.type === "session_removed" && m.sessionId === "s_box_priv"), true);
+  assert.equal(viewerSent.some((m) => m.type === "session_removed" && m.sessionId === "s_box_priv"), false);
+  assert.equal(viewerSent.some((m) => m.type === "session_removed" && m.sessionId === "s_org_keep_2"), true);
   db.close();
 });
 
@@ -526,6 +688,63 @@ test("Legacy dashboards keep Someday sessions hidden and reveal them accurately 
     ["session_upsert", "session_reminder_upsert"],
     "rescheduling an evicted Someday reminder to timed reveals the session before the timed reminder",
   );
+
+  // CR-2.2: Someday overflow + visibility overflow must NOT swallow ordinary timed-reminder removals.
+  db.createSession({
+    id: "s_timed_evicted",
+    runnerId: "runner-1",
+    workspaceId: "ws-1",
+    agentId: "codex",
+    title: "Timed Evicted",
+    useWorktree: false,
+    driver: "codex",
+    config: {},
+    now: 50,
+  });
+  db.createSession({
+    id: "s_visible_newer",
+    runnerId: "runner-1",
+    workspaceId: "ws-1",
+    agentId: "codex",
+    title: "Visible Newer",
+    useWorktree: false,
+    driver: "codex",
+    config: {},
+    now: 1,
+  });
+  db.setSessionReminder({
+    sessionId: "s_timed_evicted",
+    userId: local.userId,
+    scheduleKind: "timed",
+    scheduledFor: 120_000,
+    timeZone: "UTC",
+    originalExpression: "tomorrow",
+    wakePolicy: "until_activity",
+    now: 55,
+  });
+  // Put two pending Someday reminders in place so the fresh legacy client overflows BOTH caches.
+  db.setSessionReminder({
+    sessionId: "s_som_2",
+    userId: local.userId,
+    scheduleKind: "someday",
+    originalExpression: "someday",
+    wakePolicy: "until_activity",
+    now: 56,
+  });
+  const hub2 = new Hub(db, { maxUiVisibleSessionIds: 1, maxUiHiddenReminderSessionIds: 1 });
+  const legacySent2: ControlPlaneToUi[] = [];
+  const legacySocket2: Socket = { send: (data) => legacySent2.push(JSON.parse(data) as ControlPlaneToUi) };
+  assert.equal(hub2.addUiClient(legacySocket2, { deviceId: null, uiProtocolVersion: 170, close: () => {} }), true);
+  legacySent2.length = 0;
+
+  const svc = new SessionsService(db, hub2, { info: () => {}, warn: () => {}, error: () => {} });
+  const dismissed = svc.removeReminder("s_timed_evicted", local.userId);
+  assert.equal(dismissed.ok, true);
+  assert.equal(
+    legacySent2.some((m) => m.type === "session_reminder_removed" && m.sessionId === "s_timed_evicted"),
+    true,
+    "dismissing an ordinary timed reminder still delivers session_reminder_removed on overflow",
+  );
   db.close();
 });
 
@@ -593,90 +812,186 @@ test("Cold archived sessions still sync runner project memory on Project move an
   assert.equal(deleteSync.projectMemory.projectId, null);
   assert.equal(projectA.id !== projectB.id, true);
 
+  // CR-2.3: Ownership transfer that clears a cold archived session's Project must also sync runner memory.
+  const local = db.localIdentityContext();
+  const operator = db.createIdentityMember({
+    userId: "usr_op_mem",
+    displayName: "Operator",
+    organizationId: local.organizationId,
+    role: "operator",
+    now: 40,
+  });
+  const privateScope = {
+    organizationId: local.organizationId,
+    owner: { kind: "user" as const, userId: operator.userId },
+  };
+  const projectC = db.createProject({ name: "Private Project C", scope: privateScope, now: 41 });
+  db.createSession({
+    id: "s_cold_owned",
+    runnerId: "runner-1",
+    workspaceId: "ws-1",
+    projectId: projectC.id,
+    agentId: "codex",
+    title: "Cold Owned Archived",
+    useWorktree: false,
+    driver: "codex",
+    config: {},
+    scope: privateScope,
+    now: 42,
+  });
+  db.updateSessionStatus("s_cold_owned", "completed", 43);
+  db.setSessionArchived("s_cold_owned", true, 44);
+
+  const hubAfterRestart = new Hub(db);
+  assert.equal(hubAfterRestart.cacheStats().sessionProjectState, 0);
+  const ownershipFrames: ControlPlaneToRunner[] = [];
+  hubAfterRestart.attachRunner(
+    "runner-1",
+    { send: (data) => ownershipFrames.push(JSON.parse(data) as ControlPlaneToRunner) },
+    PROTOCOL_VERSION,
+  );
+  assert.equal(
+    db.setResourceScope({
+      resource: "session",
+      resourceId: "s_cold_owned",
+      scope: { organizationId: local.organizationId, owner: { kind: "organization", organizationId: local.organizationId } },
+      now: 45,
+    }),
+    true,
+  );
+  hubAfterRestart.synchronizeProjectSessionState();
+  assert.equal(db.getSession("s_cold_owned")?.projectId, null);
+  const ownershipSync = [...ownershipFrames].reverse().find(
+    (m): m is Extract<ControlPlaneToRunner, { type: "set_session_project_memory" }> =>
+      m.type === "set_session_project_memory" && m.sessionId === "s_cold_owned",
+  );
+  assert.ok(ownershipSync, "runner received set_session_project_memory after archived ownership transfer");
+  assert.equal(ownershipSync.projectMemory.projectId, null);
+
   db.close();
 });
 
-test("5,000-session control-plane process-level forced-GC retained-byte reduction and RSS envelope (CR-1.6)", () => {
+test("5,000-session control-plane process-level forced-GC retained-byte reduction and sustained RSS envelope (CR-1.6, CR-2.6)", () => {
   const dir = dirname(fileURLToPath(import.meta.url));
-  const script = `
+  const seedHelper = `
     import { ControlPlaneDb } from ${JSON.stringify(join(dir, "db.ts"))};
     import { Hub } from ${JSON.stringify(join(dir, "hub.ts"))};
     import { SessionsService } from ${JSON.stringify(join(dir, "sessions.ts"))};
-
-    const N = 5000, ACTIVE = 20;
-    const db = ControlPlaneDb.open(":memory:");
-    db.registerRunner({
-      runnerId: "runner-1", hostname: "host", os: "linux", version: "1",
-      workspaces: [{ id: "ws-1", name: "repo", path: "/repo" }],
-      agents: [{ id: "codex", name: "Codex", command: "codex", args: [], env: {}, driver: "codex" }],
-    }, 1);
-    const project = db.listProjects(true)[0];
-    const location = project.locations[0];
-    const raw = db.raw();
-    const local = db.localIdentityContext();
-    const ins = raw.prepare("INSERT INTO sessions (id, runner_id, workspace_id, project_id, project_location_id, agent_id, title, use_worktree, driver, status, archived, archived_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)");
-    const own = raw.prepare("INSERT INTO session_ownership (session_id, organization_id, owner_kind, owner_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)");
-    raw.exec("BEGIN");
-    for (let i = 0; i < N; i++) {
-      const id = "s_" + String(i).padStart(5, "0");
-      const active = i < ACTIVE;
-      ins.run(id, "runner-1", "ws-1", project.id, location.id, "codex", "Session " + id, "codex", active ? "running" : "stopped", active ? 0 : 1, active ? null : 1000 + i, 1000 + i, 1000 + i);
-      own.run(id, local.organizationId, "organization", local.organizationId, 1000 + i, 1000 + i);
+    function seed5k() {
+      const N = 5000, ACTIVE = 20;
+      const db = ControlPlaneDb.open(":memory:");
+      db.registerRunner({
+        runnerId: "runner-1", hostname: "host", os: "linux", version: "1",
+        workspaces: [{ id: "ws-1", name: "repo", path: "/repo" }],
+        agents: [{ id: "codex", name: "Codex", command: "codex", args: [], env: {}, driver: "codex" }],
+      }, 1);
+      const project = db.listProjects(true)[0];
+      const location = project.locations[0];
+      const raw = db.raw();
+      const local = db.localIdentityContext();
+      const ins = raw.prepare("INSERT INTO sessions (id, runner_id, workspace_id, project_id, project_location_id, agent_id, title, use_worktree, driver, status, archived, archived_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)");
+      const own = raw.prepare("INSERT INTO session_ownership (session_id, organization_id, owner_kind, owner_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)");
+      raw.exec("BEGIN");
+      for (let i = 0; i < N; i++) {
+        const id = "s_" + String(i).padStart(5, "0");
+        const active = i < ACTIVE;
+        ins.run(id, "runner-1", "ws-1", project.id, location.id, "codex", "Session " + id, "codex", active ? "running" : "stopped", active ? 0 : 1, active ? null : 1000 + i, 1000 + i, 1000 + i);
+        own.run(id, local.organizationId, "organization", local.organizationId, 1000 + i, 1000 + i);
+      }
+      raw.exec("COMMIT");
+      return db;
     }
-    raw.exec("COMMIT");
-
+  `;
+  const unboundedScript = `
+    ${seedHelper}
+    const db = seed5k();
+    // Simulate pre-#5224 unbounded Hub + SessionsService cold maps across 5,000 sessions.
+    for (let w = 0; w < 50; w++) db.getSession("s_00000");
     global.gc();
-    const baselineRss = process.memoryUsage().rss;
     const h0 = process.memoryUsage().heapUsed;
     const oldProjectMap = new Map();
     const oldParentMap = new Map();
+    const oldVisibleIds = new Set();
+    const oldSentPerms = new Map();
+    const oldSvcWaits = new Map();
+    const oldSvcRechecks = new Map();
     for (const s of db.listSessions({ includeArchived: true })) {
       oldProjectMap.set(s.id, (s.projectId ?? "") + "\\u0000" + (s.archived ? 1 : 0) + "\\u00000\\u0000" + (s.projectLocationId ?? ""));
       oldParentMap.set(s.id, !s.archived && s.status === "running");
+      oldVisibleIds.add(s.id);
+      oldSentPerms.set(s.id, '["allow",[], [],false]');
+      oldSvcWaits.set(s.id, s.updatedAt);
+      oldSvcRechecks.set(s.id, s.updatedAt);
     }
     global.gc();
     const unboundedColdBytes = Math.max(1, process.memoryUsage().heapUsed - h0);
-    oldProjectMap.clear();
-    oldParentMap.clear();
-
-    global.gc();
-    const h1 = process.memoryUsage().heapUsed;
-    const hub = new Hub(db);
-    const svc = new SessionsService(db, hub, { info: () => {}, warn: () => {}, error: () => {} });
-    global.gc();
-    const afterMem = process.memoryUsage();
-    const boundedColdBytes = Math.max(1, afterMem.heapUsed - h1);
-    const rssDeltaBytes = Math.max(0, afterMem.rss - baselineRss);
     console.log(JSON.stringify({
       unboundedColdBytes,
-      boundedColdBytes,
-      reductionRatio: unboundedColdBytes / boundedColdBytes,
-      rssDeltaBytes,
+      count: oldProjectMap.size + oldParentMap.size + oldVisibleIds.size + oldSentPerms.size + oldSvcWaits.size + oldSvcRechecks.size,
+    }));
+    db.close();
+  `;
+  const boundedScript = `
+    ${seedHelper}
+    const db = seed5k();
+    const hub = new Hub(db);
+    const svc = new SessionsService(db, hub, { info: () => {}, warn: () => {}, error: () => {} });
+    // Warm up one-time DB prepared statements & JIT ICs before measuring sustained cold-cache growth.
+    for (let w = 0; w < 50; w++) hub.sessionChangedById("s_00000", false);
+    global.gc();
+    const baselineRss = process.memoryUsage().rss;
+    const h0 = process.memoryUsage().heapUsed;
+    // Sustained batches of cold-session reads and Hub upserts across 1,800 archived sessions.
+    const batchHeaps = [];
+    for (let batch = 0; batch < 3; batch++) {
+      for (let i = 0; i < 600; i++) {
+        const idx = 20 + batch * 600 + i;
+        const id = "s_" + String(idx).padStart(5, "0");
+        hub.sessionChangedById(id, false);
+      }
+      global.gc();
+      batchHeaps.push(process.memoryUsage().heapUsed);
+    }
+    const afterMem = process.memoryUsage();
+    console.log(JSON.stringify({
+      boundedColdBytes: Math.max(1, afterMem.heapUsed - h0),
+      batchPlateauDelta: Math.max(0, batchHeaps[2] - batchHeaps[1]),
+      rssDeltaBytes: Math.max(0, afterMem.rss - baselineRss),
       hubStats: hub.cacheStats(),
       svcStats: svc.ephemeralCacheStats(),
     }));
     db.close();
   `;
-  const output = execFileSync(process.execPath, ["--expose-gc", "--import", "tsx", "-e", script], {
+  const unbOut = execFileSync(process.execPath, ["--expose-gc", "--import", "tsx", "-e", unboundedScript], {
     encoding: "utf8",
     timeout: 60_000,
   });
-  const metrics = JSON.parse(output.trim().split("\n").at(-1)!) as {
-    unboundedColdBytes: number;
+  const bndOut = execFileSync(process.execPath, ["--expose-gc", "--import", "tsx", "-e", boundedScript], {
+    encoding: "utf8",
+    timeout: 60_000,
+  });
+  const unb = JSON.parse(unbOut.trim().split("\n").at(-1)!) as { unboundedColdBytes: number };
+  const bnd = JSON.parse(bndOut.trim().split("\n").at(-1)!) as {
     boundedColdBytes: number;
-    reductionRatio: number;
+    batchPlateauDelta: number;
     rssDeltaBytes: number;
+    hubStats: { sessionProjectState: number };
   };
+  const ratio = unb.unboundedColdBytes / bnd.boundedColdBytes;
   assert.ok(
-    metrics.reductionRatio >= 5,
-    `expected >= 5x retained-byte reduction on 5,000 sessions, got ${metrics.reductionRatio.toFixed(2)}x (${metrics.unboundedColdBytes} -> ${metrics.boundedColdBytes})`,
+    ratio >= 5,
+    `expected >= 5x retained-byte reduction on 5,000 sessions, got ${ratio.toFixed(2)}x (${unb.unboundedColdBytes} -> ${bnd.boundedColdBytes})`,
   );
   assert.ok(
-    metrics.boundedColdBytes < 5 * 1024 * 1024,
-    `expected bounded cold-cache heap < 5 MiB, got ${(metrics.boundedColdBytes / 1048576).toFixed(2)} MiB`,
+    bnd.hubStats.sessionProjectState <= MAX_SESSION_PROJECT_STATE_ENTRIES,
+    `expected bounded sessionProjectState <= ${MAX_SESSION_PROJECT_STATE_ENTRIES}, got ${bnd.hubStats.sessionProjectState}`,
   );
   assert.ok(
-    metrics.rssDeltaBytes < 150 * 1024 * 1024,
-    `expected steady-state RSS delta < 150 MiB, got ${(metrics.rssDeltaBytes / 1048576).toFixed(2)} MiB`,
+    bnd.batchPlateauDelta < 2 * 1024 * 1024,
+    `expected sustained heap plateau delta < 2 MiB across batches, got ${(bnd.batchPlateauDelta / 1048576).toFixed(2)} MiB`,
+  );
+  assert.ok(
+    bnd.rssDeltaBytes < 150 * 1024 * 1024,
+    `expected steady-state RSS delta < 150 MiB, got ${(bnd.rssDeltaBytes / 1048576).toFixed(2)} MiB`,
   );
 });

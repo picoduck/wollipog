@@ -6192,6 +6192,27 @@ export class ControlPlaneDb {
     this.eventEpochAdvancedListener = listener;
   }
 
+  /** Sessions whose project_id was cleared by a DB ownership-scope mutation, pending Hub sync (#5224). */
+  private readonly pendingProjectMembershipChanges = new Set<string>();
+
+  /** Drain session IDs whose project membership changed via DB ownership containment. */
+  consumeProjectMembershipChangedSessionIds(): string[] {
+    if (this.pendingProjectMembershipChanges.size === 0) return [];
+    const ids = [...this.pendingProjectMembershipChanges];
+    this.pendingProjectMembershipChanges.clear();
+    return ids;
+  }
+
+  private notePendingProjectMembershipChange(sessionId: string): void {
+    this.pendingProjectMembershipChanges.delete(sessionId);
+    this.pendingProjectMembershipChanges.add(sessionId);
+    while (this.pendingProjectMembershipChanges.size > 4_096) {
+      const oldest = this.pendingProjectMembershipChanges.values().next().value;
+      if (oldest === undefined) break;
+      this.pendingProjectMembershipChanges.delete(oldest);
+    }
+  }
+
   /** Content keys with a stageArtifactBlob in flight, counted per staging. Their pending row and
    * file must outlive every staging, so pending cleanup and blob collection skip them. */
   private readonly stagingArtifactBlobs = new Map<string, number>();
@@ -15352,6 +15373,7 @@ export class ControlPlaneDb {
     if (input.resource === "workspace" && !input.runnerId) throw new Error("workspace scope requires a runner id");
     const args: string[] = input.resource === "workspace" ? [input.runnerId!, input.resourceId] : [input.resourceId];
     let changed = false;
+    const unboundSessionIds: string[] = [];
     this.atomic(() => {
       changed = Number(this.stmt(
         `UPDATE ${table} SET organization_id=?, owner_kind=?, owner_id=?, updated_at=? WHERE ${where}`,
@@ -15363,18 +15385,21 @@ export class ControlPlaneDb {
         for (const sessionId of this.sessionIdsForProject(cascadedProjectId)) {
           const scope = this.sessionScope(sessionId);
           if (!scope || !this.scopeAudienceContainedWithMembership(scope, input.scope)) {
-            this.stmt(
+            const cleared = Number(this.stmt(
               "UPDATE sessions SET project_id=NULL, project_location_id=NULL, updated_at=? WHERE id=?",
-            ).run(input.now, sessionId);
+            ).run(input.now, sessionId).changes);
+            if (cleared > 0) unboundSessionIds.push(sessionId);
           }
         }
       }
       if (clearSessionProject) {
-        this.stmt(
+        const cleared = Number(this.stmt(
           "UPDATE sessions SET project_id=NULL, project_location_id=NULL, updated_at=? WHERE id=?",
-        ).run(input.now, input.resourceId);
+        ).run(input.now, input.resourceId).changes);
+        if (cleared > 0) unboundSessionIds.push(input.resourceId);
       }
     });
+    for (const sessionId of unboundSessionIds) this.notePendingProjectMembershipChange(sessionId);
     return changed;
   }
 
@@ -36713,6 +36738,7 @@ export class ControlPlaneDb {
     this.collectArtifactBlobs();
     this.stmts.clear();
     this.arrayStmts.clear();
+    this.pendingProjectMembershipChanges.clear();
     this.sessionSummaryReads.clear();
     this.sessionSummaryReadBytes = 0;
     this.db.close();
