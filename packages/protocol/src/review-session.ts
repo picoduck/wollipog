@@ -134,6 +134,12 @@ export interface ReviewRunsSummary {
   count: number;
   /** Requested or running. */
   active: number;
+  /** Finished reviews awaiting automatic delivery (held or in flight). Omitted when zero or unknown. */
+  pending?: number;
+  /** How many pending deliveries report a review failure. */
+  pendingFailed?: number;
+  /** An undelivered outcome on the latest attempt of a PR. A blocked delivery outranks a cancellation. */
+  interrupted?: "blocked" | "canceled";
   /** The newest change to any of them. */
   updatedAt: number;
 }

@@ -445,6 +445,27 @@ if (new URLSearchParams(location.search).has("campaigns")) {
   }
 }
 
+if (new URLSearchParams(location.search).has("managed-reviews")) {
+  const at = Date.now() - 60_000;
+  const requester = (id: string, title: string, reviews: Partial<NonNullable<SessionView["reviewRuns"]>>) =>
+    session(id, title, "review", {
+      updatedAt: at, lastEventAt: at,
+      attention: { version: 1, meaningfulAt: at, humanActions: [], result: { revision: id, at, owner: "human" },
+        acknowledgedRevision: null },
+      reviewRuns: { count: 2, active: 0, updatedAt: at + 100, ...reviews },
+    });
+  sessions.splice(0, sessions.length,
+    requester("a", "Review the storage migration and verify backwards compatibility with earlier clients", { active: 2 }),
+    requester("b", "Audit release checks", { pending: 1 }),
+    requester("c", "Validate the mobile layout", { pending: 1, pendingFailed: 1 }),
+    requester("d", "Check the delivery receipt", { interrupted: "blocked" }),
+    requester("e", "Inspect the canceled run", { interrupted: "canceled" }),
+    requester("f", "Assess the final report", {}),
+    requester("g", "Compare two changes", { active: 1, pending: 1 }),
+    requester("h", "Verify the updated documentation", { active: 1 }),
+  );
+}
+
 const reminders: SessionReminderView[] = [
   {
     reminderId: "reminder-s-snoozed",

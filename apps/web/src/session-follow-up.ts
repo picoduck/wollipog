@@ -73,11 +73,12 @@ export function activeFullControlCampaign(session: CampaignFacts): boolean {
  * the server's column.
  */
 export function sessionBoardColumn(session: Pick<SessionView, "column" | "status"> &
-  Partial<Pick<SessionView, "stopOperation">> & CampaignFacts, { reminderFired = false }: { reminderFired?: boolean } = {}): BoardColumn {
+  Partial<Pick<SessionView, "stopOperation" | "reviewRuns">> & CampaignFacts, { reminderFired = false }: { reminderFired?: boolean } = {}): BoardColumn {
   const column = session.column;
   if (session.status !== "idle" || column !== columnForStatus("idle") || session.stopOperation || reminderFired) return column;
   if ((session.attention?.humanActions?.length ?? 0) > 0 || (sessionCampaignRequests(session)?.human ?? 0) > 0) return column;
-  if (activeFullControlCampaign(session)) return "running";
+  if (reviewInterruption(session) === "blocked") return "input_required";
+  if (reviewWorking(session) || activeFullControlCampaign(session)) return "running";
   if (completedFullControlCampaign(session)) return "done";
   return column;
 }
@@ -90,10 +91,20 @@ export function outstandingSessionResult(session: Pick<SessionView, "attention">
     ? facts.result : null;
 }
 
-/** Foreground work, a pending stop, or background work still returning to the conversation. */
-export function sessionWorking(session: Pick<SessionView, "status" | "stopOperation" | "backgroundWorkState">) {
+function reviewWorking({ reviewRuns }: Pick<SessionView, "reviewRuns">) {
+  return (reviewRuns?.active ?? 0) > 0 || (reviewRuns?.pending ?? 0) > 0;
+}
+
+/** A canceled review owes no wake. A failed or uncertain delivery needs inspection.
+ * Neither should keep displacing a subsequent assessment. */
+export function reviewInterruption(session: Pick<SessionView, "reviewRuns" | "status">) {
+  return session.status === "idle" ? session.reviewRuns?.interrupted : undefined;
+}
+
+/** Foreground work, a pending stop, or background work and reviews still returning to the conversation. */
+export function sessionWorking(session: Pick<SessionView, "status" | "stopOperation" | "backgroundWorkState" | "reviewRuns">) {
   return ["running", "starting", "queued"].includes(session.status) || session.stopOperation?.status === "stop_pending" ||
-    session.backgroundWorkState === "running" || session.backgroundWorkState === "continuation_pending";
+    session.backgroundWorkState === "running" || session.backgroundWorkState === "continuation_pending" || reviewWorking(session);
 }
 
 /** Ancestors whose work is unfinished, even when intermediate turns or sibling results are at rest.
@@ -128,8 +139,9 @@ export function sessionFollowUp(session: SessionView, { familyWorking = false }:
   const recovery = !session.attention && (session.historyQuarantine || session.worktreeRecovery || session.stopOperation?.status === "stop_failed" ||
     session.backgroundDeliveries?.some((delivery) =>
       delivery.watchdogState === "continuation_blocked" || delivery.watchdogState === "accepted_without_result"));
-  const result = sessionWorking(session) || familyWorking ? null : outstandingSessionResult(session);
-  const group: SessionFollowUpGroup = firstAction || recovery || (sessionCampaignRequests(session)?.human ?? 0) > 0 ||
+  const interruption = reviewInterruption(session);
+  const result = sessionWorking(session) || familyWorking || interruption ? null : outstandingSessionResult(session);
+  const group: SessionFollowUpGroup = firstAction || recovery || interruption === "blocked" || (sessionCampaignRequests(session)?.human ?? 0) > 0 ||
     (!session.attention && !session.pendingRequestOwners && session.status === "input_required")
     ? "needs_input" : result ? "ready_for_review" :
       sessionWorking(session) || familyWorking || session.status === "input_required" ? "working" : "quiet";

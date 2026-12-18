@@ -27043,11 +27043,14 @@ export class ControlPlaneDb {
 
   setReviewContinuationCommandState(commandId: string, state: "delivered" | "uncertain" | "failed", now: number): number {
     return Number(this.stmt(
-      `UPDATE review_sessions SET continuation_state=?, continuation_updated_at=MAX(?,
+      `UPDATE review_sessions SET continuation_state=?,
+         interruption_revision=CASE WHEN ? IN ('failed','uncertain') THEN COALESCE(
+           (SELECT result_revision FROM session_attention WHERE session_id=requester_session_id), '') END,
+         continuation_updated_at=MAX(?,
          (SELECT MAX(MAX(r.updated_at, COALESCE(r.continuation_updated_at, 0)))+1
           FROM review_sessions r WHERE r.requester_session_id=review_sessions.requester_session_id))
        WHERE continuation_command_id=? AND continuation_state='delivering'`,
-    ).run(state, now, commandId).changes);
+    ).run(state, state, now, commandId).changes);
   }
 
   /** A proven-unsent command needs a fresh delivery after worktree recovery, Restart, or a

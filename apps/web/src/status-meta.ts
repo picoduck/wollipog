@@ -1,4 +1,4 @@
-import { sessionFollowUp } from "./session-follow-up.js";
+import { reviewInterruption, sessionFollowUp } from "./session-follow-up.js";
 import { sessionCampaignRequests } from "@wollipog/protocol";
 /**
  * The one status vocabulary (docs/design-system.md §11.2).
@@ -70,6 +70,11 @@ const VOCABULARY = {
     children_working: info("Children Working", { pulse: true }),
     children_pending: neutral("Child Work Pending"),
     ready_for_review: { label: "Ready for Review", tone: "review" },
+    review_active: info("Review in Progress"),
+    review_pending: info("Review Result Pending"),
+    review_failed: warning("Failed Review Pending"),
+    review_blocked: warning("Review Blocked"),
+    review_canceled: neutral("Review Canceled"),
     /** A Full Control campaign's verified normal completion: informational, not review work (#2940). */
     campaign_complete: success("Campaign Complete"),
     /** An at-rest Full Control root whose campaign continues automatically: informational, not
@@ -569,6 +574,7 @@ export type SessionConditionKind =
   | "background_work"
   /** A background result that has not come back to the conversation. */
   | "background_delivery"
+  | "managed_review"
   /** The session's machine is offline. */
   | "disconnected"
   | "agent_control_refused"
@@ -638,7 +644,7 @@ export type SessionStatusSource = Pick<SessionView, "status" | "pendingApproval"
   Partial<Pick<SessionView, "attention" | "orchestratorCampaign" | "orchestratorPolicy" | "parentSessionId" |
     "fullControlCampaignStatus" | "campaignRequests" | "pendingRequestOwners" | "archived" |
     "archiveStatus" | "archiveOperation" | "stopOperation" | "historyQuarantine" | "capacityWait" |
-    "queueHold" | "holds" | "backgroundWorkState" | "backgroundFollowUp" | "backgroundDeliveries" |
+    "queueHold" | "holds" | "backgroundWorkState" | "backgroundFollowUp" | "backgroundDeliveries" | "reviewRuns" |
     "agentControlRefused" | "providerHomeWait" | "worktreeSwitch" | "waits" | "pullRequestWatch">>;
 
 const FOLLOW_UP_BLOCKERS: Record<NonNullable<NonNullable<SessionView["backgroundFollowUp"]>["blocker"]>, string> = {
@@ -762,6 +768,29 @@ function sessionWaitCondition(wait: SessionWaitCondition): SessionCondition {
   return { kind: "session_wait", meta: wait.meta, description: wait.description, needsYou: false };
 }
 
+function managedReviewWork(session: SessionStatusSource): SessionCondition | null {
+  const { active = 0, pending = 0, pendingFailed = 0 } = session.reviewRuns ?? {};
+  if (!active && !pending) return null;
+  const detail = [];
+  if (active) detail.push(`${active} ${plural(active, "review is", "reviews are")} requested or running.`);
+  if (pending) detail.push(`${pending} ${plural(pending, "result awaits", "results await")} automatic delivery to this session.`);
+  if (pendingFailed) detail.push("A review failed. See Cross-Model Reviews for details.");
+  return { kind: "managed_review", needsYou: false, description: detail.join(" "),
+    meta: statusMeta("session", active ? "review_active" : pendingFailed ? "review_failed" : "review_pending") };
+}
+
+function managedReviewInterruption(session: SessionStatusSource): SessionCondition | null {
+  const interruption = reviewInterruption(session);
+  if (interruption === "blocked") return {
+    kind: "managed_review", meta: statusMeta("session", "review_blocked"), needsYou: true,
+    description: "The review could not start or its delivery was not confirmed. Check Cross-Model Reviews and the conversation before continuing.",
+  };
+  return interruption === "canceled" ? {
+    kind: "managed_review", meta: statusMeta("session", "review_canceled"), needsYou: false,
+    description: "The review was canceled. No result will arrive for that attempt. Ask the session to request another review if needed.",
+  } : null;
+}
+
 export function sessionStatusSummary(
   session: SessionStatusSource,
   context: SessionStatusContext = {},
@@ -857,7 +886,16 @@ export function sessionStatusSummary(
   const switching = worktreeSwitchCondition(session);
   if (switching) conditions.push(switching);
   // Listed even under a request, so the popover still says the agent is Running (#3073).
-  conditions.push({ kind: "lifecycle", meta: lifecycle, description: session.stopOperation?.failure?.message ?? session.archiveOperation?.failure?.message ?? lifecycleDescription(lifecycle), needsYou: false });
+  const review = managedReviewWork(session);
+  const interruption = managedReviewInterruption(session);
+  const idleReview = awaitingPrompt && (review ?? interruption);
+  if (idleReview) {
+    if (review && interruption?.needsYou) conditions.push(interruption);
+    conditions.push({ ...idleReview, kind: "lifecycle" });
+  } else {
+    conditions.push({ kind: "lifecycle", meta: lifecycle, description: session.stopOperation?.failure?.message ?? session.archiveOperation?.failure?.message ?? lifecycleDescription(lifecycle), needsYou: false });
+    if (review) conditions.push(review);
+  }
   for (const wait of waits) if (!wait.broken) conditions.push(sessionWaitCondition(wait));
   if (background && !background.needsYou && background !== lost && background !== waiting) conditions.push(background);
   if (delivery && !delivery.needsYou) conditions.push(delivery);
