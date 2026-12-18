@@ -80,12 +80,18 @@ const DURATION_DAYS: Record<string, number> = { ms: 1 / 86_400_000, s: 1 / 86_40
  * generously (every number with a duration unit anywhere). With any other date format, or an end
  * given as `until` another task, an end date is walked too, and its length cannot be told from the
  * source: that is Infinity.
+ *
+ * Mermaid's lexer finds its keywords anywhere, in any case: after a directive (`%%{…}%%gantt`) or
+ * another statement on the same line (`gantt excludes weekends`), not only at the start of a line.
+ * So the source is searched as a whole, as generously as that. A date format is read the way
+ * Mermaid reads it, up to `#`, `;` or a line ending, and must be exactly `YYYY-MM-DD`. Without one,
+ * Mermaid's format is empty, which parses no end date at all, so every end is a duration.
+ * `until` counts only where Mermaid reads it: starting a task's data field, after its `:` or a `,`.
  */
 export function mermaidGanttExcludedDays(source: string): number {
-  const lines = source.split(/\r\n|\r|\n/).map((line) => line.trim());
-  if (!lines.some((line) => /^gantt\b/i.test(line)) || !lines.some((line) => /^excludes\b/i.test(line))) return 0;
-  const formats = lines.filter((line) => /^dateformat\b/i.test(line));
-  if (formats.some((line) => !/^dateFormat\s+YYYY-MM-DD$/.test(line)) || /\buntil\b/i.test(source)) return Infinity;
+  if (!/gantt/i.test(source) || !/excludes\s/i.test(source)) return 0;
+  const formats = [...source.matchAll(/dateFormat\s[^#\n;]*/gi)].map((match) => match[0].slice("dateFormat ".length));
+  if (formats.some((format) => format !== "YYYY-MM-DD") || /[:,][^\S\n]*until\s/i.test(source)) return Infinity;
   let days = 0;
   for (const match of source.matchAll(/(\d+(?:\.\d+)?)\s*(ms|[smhdwMy])(?![A-Za-z])/g)) {
     days += Number(match[1]) * DURATION_DAYS[match[2]!]!;

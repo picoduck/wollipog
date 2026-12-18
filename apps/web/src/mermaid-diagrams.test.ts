@@ -93,6 +93,25 @@ test("a Gantt chart whose excluded dates Mermaid would walk day by day for too l
   assert.equal(mermaidPreflight("gantt\n  dateFormat YYYY\n  excludes weekends\n  a :0001, 9999"), reason);
   assert.equal(mermaidPreflight("gantt\n  dateFormat x\n  excludes weekends\n  a :0, 1000000000000"), reason);
   assert.equal(mermaidPreflight(gantt("  a :a, 2000-01-01, 1d\n  b :1990-01-01, until a")), reason);
+  assert.equal(mermaidPreflight(gantt("  a :a, 2000-01-01, 1d\n  b :until a")), reason);
+  assert.equal(mermaidPreflight(gantt("  a :a, 2000-01-01, 1d\n  b :1990-01-01,\u00a0until a")), reason);
+  // Display text is not read as `until`.
+  assert.equal(mermaidPreflight(`gantt\n  title Support until launch\n  dateFormat YYYY-MM-DD\n  excludes weekends\n  section Hold until launch\n  Wait until launch :a, 2026-12-01, 5d`), null);
+  // Mermaid finds its keywords anywhere and in any case, so the source is searched as a whole. Its own
+  // parser walks the dates of every chart below; it strips the directive before parsing the first.
+  const costly = "  a :2000-01-01, 1000000d";
+  for (const source of [
+    `%%{init: {}}%%gantt\n  dateFormat YYYY-MM-DD\n  excludes weekends\n${costly}`,
+    `gantt excludes weekends\n  dateFormat YYYY-MM-DD\n${costly}`,
+    `gantt\n  topAxis excludes weekends\n${costly}`,
+    `GANTT\n  EXCLUDES weekends\n${costly}`,
+    `gantt\n\texcludes\tweekends\n${costly}`,
+  ]) assert.equal(mermaidPreflight(source), reason, source);
+  // A date format is read up to `#`, `;` or a line ending, and must be exactly YYYY-MM-DD.
+  for (const format of ["DATEFORMAT YYYY", "dateFormat YYYY-MM-DD ", "dateFormat  YYYY-MM-DD", "dateFormat YYYY # note", "gantt dateFormat YYYY"]) {
+    assert.equal(mermaidGanttExcludedDays(`gantt\n  ${format}\n  excludes weekends\n  a :2000-01-01, 1d`), Infinity, format);
+  }
+  assert.equal(mermaidGanttExcludedDays("gantt\n  excludes weekends\n  a :2000-01-01, 2d"), 2);
 });
 
 test("the cache is least-recently-used and bounded by entries", () => {
