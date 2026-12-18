@@ -3700,39 +3700,6 @@ async function readRegularTextFile(filePath: string): Promise<string | null> {
   }
 }
 
-/** Resolve a loose ref under `gitDir` (for per-worktree refs) or `commonDir` (for shared refs)
- * through up to 5 symbolic dereferences (matching Git's `SYMREF_MAXDEPTH`) without blocking on
- * FIFOs or following symlinks. Returns the OID string when resolved directly, or `null` when a hop
- * is absent (e.g., packed ref) and must fall back to Git. Throws immediately on FIFOs, symlinks,
- * or unreadable entries. */
-async function resolveLooseRefOid(
-  gitDir: string,
-  commonDir: string,
-  refName: string,
-): Promise<string | null> {
-  let current = refName;
-  for (let hop = 0; hop < 6; hop++) {
-    const segments = current.split("/");
-    if (!current.startsWith("refs/") || segments.some((part) => !part || part === "." || part === "..")) {
-      return null;
-    }
-    const baseDir =
-      current.startsWith("refs/worktree/") ||
-      current.startsWith("refs/bisect/") ||
-      current.startsWith("refs/rewritten/")
-        ? gitDir
-        : commonDir;
-    const raw = await readRegularTextFile(join(baseDir, ...segments));
-    if (raw === null) return null;
-    const trimmed = raw.trim();
-    if (/^[a-f0-9]{40,64}$/u.test(trimmed)) return trimmed;
-    const symMatch = /^ref:\s*(.+)$/u.exec(trimmed);
-    if (!symMatch) return null;
-    current = symMatch[1]!.trim();
-  }
-  return null;
-}
-
 async function verifyWorktreeCheckoutWithGit(
   context: AgentContext,
   path: string,
@@ -3817,27 +3784,37 @@ export async function verifyWorktreeCheckoutPresent(
   if (headContents !== `ref: ${expectedBranchRef}`) {
     throw new Error(`worktree checkout at ${path} moved off branch ${expected.branch} before activation`);
   }
-  // Verify the branch tip still equals `expected.head` via the loose ref file on the files backend,
-  // falling back to Git when the ref is packed or symbolic. Non-regular files (such as a FIFO or
-  // symlink) throw immediately from `readRegularTextFile` instead of hanging or falling back.
+  // Verify the branch tip still equals `expected.head` via the loose ref file on the files backend.
+  // Only absent loose files (`ENOENT`, e.g., packed into `packed-refs`) fall back to Git: any
+  // non-regular file (FIFO/symlink) throws immediately from `readRegularTextFile`, and any
+  // non-OID loose ref (such as a symbolic branch alias, which `git rev-parse --symbolic-full-name
+  // HEAD` also rejects and which could target a FIFO) is rejected directly.
   const commonDirRaw = (await readRegularTextFile(join(gitDir, "commondir")))?.trim() ?? "";
   if (!commonDirRaw) {
     await verifyWorktreeCheckoutWithGit(context, path, expected, expectedBranchRef, proofRef);
     return;
   }
   const commonDir = resolve(gitDir, commonDirRaw);
-  const looseBranchOid = await resolveLooseRefOid(gitDir, commonDir, expectedBranchRef);
-  if (looseBranchOid === null) {
+  const looseBranchRaw = await readRegularTextFile(join(commonDir, ...expectedBranchRef.split("/")));
+  if (looseBranchRaw === null) {
     await verifyWorktreeCheckoutWithGit(context, path, expected, expectedBranchRef, proofRef);
     return;
+  }
+  const looseBranchOid = looseBranchRaw.trim();
+  if (!/^[a-f0-9]{40,64}$/u.test(looseBranchOid)) {
+    throw new Error(`worktree checkout at ${path} changed branch ${expected.branch} to a non-direct ref before activation`);
   }
   if (looseBranchOid !== expected.head) {
     throw new Error(`worktree checkout at ${path} moved HEAD before activation`);
   }
   if (proofRef) {
-    const looseProofOid = await resolveLooseRefOid(gitDir, commonDir, proofRef);
-    if (looseProofOid === null) {
+    const looseProofRaw = await readRegularTextFile(join(gitDir, ...proofRef.split("/")));
+    if (looseProofRaw === null) {
       await verifyWorktreeCheckoutWithGit(context, path, expected, expectedBranchRef, proofRef);
+      return;
+    }
+    if (!/^[a-f0-9]{40,64}$/u.test(looseProofRaw.trim())) {
+      throw new Error(`worktree checkout at ${path} has an invalid rollback proof ref before activation`);
     }
   }
 }

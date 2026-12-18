@@ -1090,3 +1090,23 @@ test("verifyWorktreeCheckoutPresent rejects a symlinked .git marker pointing to 
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("verifyWorktreeCheckoutPresent rejects a symbolic branch alias pointing to another valid branch", { skip: !HAVE_GIT }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-5226-sym-alias-"));
+  const repo = join(root, "repo");
+  const wt = join(root, "linked");
+  try {
+    await initRepo(repo);
+    await git(repo, "worktree", "add", "-qb", "fix/sym-alias", wt);
+    const gitDir = (await git(wt, "rev-parse", "--absolute-git-dir")).trim();
+    const head = (await git(wt, "rev-parse", "HEAD")).trim();
+    await git(repo, "symbolic-ref", "refs/heads/fix/sym-alias", "refs/heads/main");
+
+    await assert.rejects(
+      verifyWorktreeCheckoutPresent(wt, { gitDir, head, branch: "fix/sym-alias" }),
+      /non-direct ref|changed before activation/u,
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
