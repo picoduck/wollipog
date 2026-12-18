@@ -155,7 +155,7 @@ if (args[0] === "acp" && args[1] === "--login") {
     send({ id, result: { stopReason } });
   };
   const runCommand = (sessionId, cwd, fixture = null) => {
-    const toolCallId = "call_fixture_command";
+    const toolCallId = fixture?.toolCallId ?? "call_fixture_command";
     const title = fixture?.title ?? "touch fixture-command-ran";
     const args = fixture?.input ?? {
       CommandLine: title, Cwd: cwd, Blocking: true, WaitMsBeforeAsync: 0,
@@ -197,6 +197,14 @@ if (args[0] === "acp" && args[1] === "--login") {
       }
       update(sessionId, { sessionUpdate: "tool_call_update", ...tool, status: "failed", rawOutput: { output: "" },
         content: [{ type: "content", content: { type: "text", text: "" } }] });
+      // Possible ACP outcomes after rejection, not claims about a particular agy release.
+      if (fixture?.afterDenial === "empty") return endTurn("end_turn");
+      if (fixture?.afterDenial === "wait") return;
+      if (fixture?.afterDenial === "exit") return process.exit(1);
+      if (fixture?.afterDenial === "continue") {
+        return runCommand(sessionId, cwd, { toolCallId: "other", title: "pwd", input: { CommandLine: "pwd", Cwd: cwd },
+          run: () => ({ status: 0, output: "Checked the working directory instead." }) });
+      }
       if (outcome?.outcome === "cancelled") return endTurn("cancelled");
       update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "The command was denied, so nothing ran." } });
       return endTurn("end_turn");
@@ -205,7 +213,7 @@ if (args[0] === "acp" && args[1] === "--login") {
     send({ id: permissionId, method: "session/request_permission", params: { sessionId, toolCall: {
       sessionUpdate: "tool_call", ...tool, status: "pending", ...fixture?.permissionTool },
       options: [{ optionId: "allow", name: "Allow", kind: modes.has("allow_always_only") ? "allow_always" : "allow_once" },
-        { optionId: "deny", name: "Deny", kind: "reject_once" }] } });
+        ...(fixture?.omitReject ? [] : [{ optionId: "deny", name: "Deny", kind: "reject_once" }])] } });
   };
   function worktreeOperation(action, cwd) {
     const path = join(cwd, "tracked.txt");
