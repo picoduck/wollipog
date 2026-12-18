@@ -3669,11 +3669,11 @@ export interface ExpectedWorktreeCheckout {
 
 /** Read a regular UTF-8 file without blocking on FIFOs or following symlinks (including on
  * Windows, where `O_NOFOLLOW` is unavailable). Returns `null` on ENOENT, and throws on symlinks,
- * FIFOs, directories, or unreadable entries. */
+ * FIFOs, directories, concurrent path swaps, or unreadable entries. */
 async function readRegularTextFile(filePath: string): Promise<string | null> {
   let linkStat: Awaited<ReturnType<typeof lstat>>;
   try {
-    linkStat = await lstat(filePath);
+    linkStat = await lstat(filePath, { bigint: true });
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw error;
@@ -3690,8 +3690,14 @@ async function readRegularTextFile(filePath: string): Promise<string | null> {
     throw error;
   }
   try {
-    const st = await handle.stat();
-    if (!st.isFile()) {
+    const st = await handle.stat({ bigint: true });
+    if (!st.isFile() || st.dev !== linkStat.dev || st.ino !== linkStat.ino) {
+      throw new Error(`${filePath} cannot be read as a regular file`);
+    }
+    // Re-check the path with `lstat` while the handle stays open so a platform without `O_NOFOLLOW`
+    // (Windows) rejects a rename-and-symlink swap targeting the same inode between `lstat` and `open`.
+    const postLinkStat = await lstat(filePath, { bigint: true });
+    if (!postLinkStat.isFile() || postLinkStat.dev !== st.dev || postLinkStat.ino !== st.ino) {
       throw new Error(`${filePath} cannot be read as a regular file`);
     }
     return await handle.readFile("utf8");
@@ -3882,7 +3888,7 @@ export async function captureRollbackSnapshotDetails(
     command(
       context,
       path,
-      ["--no-optional-locks", "status", "--porcelain=v2", "--branch", "--untracked-files=normal", "--ignore-submodules=none", "--no-renames"],
+      ["--no-optional-locks", "--no-replace-objects", "status", "--porcelain=v2", "--branch", "--untracked-files=normal", "--ignore-submodules=none", "--no-renames"],
       120_000,
     ),
   ]);
@@ -3907,9 +3913,10 @@ export async function captureRollbackSnapshotDetails(
   }
   let tree: string;
   if (parsedStatus?.clean && parsedStatus.branchOid === head) {
-    // Resolve the tree from the immutable commit OID `head` (never mutable `HEAD^{tree}`) so no
-    // concurrent branch update can ever pair commit A's clean status with commit B's tree.
-    const commitTree = (await command(context, path, ["rev-parse", "--verify", "--end-of-options", `${head}^{tree}`])).trim();
+    // Resolve the tree from the immutable commit OID `head` with replacement refs disabled (never
+    // mutable `HEAD^{tree}`) so neither a concurrent branch update nor a `git replace` ref can pair
+    // commit A's clean status with commit B's tree.
+    const commitTree = (await command(context, path, ["--no-replace-objects", "rev-parse", "--verify", "--end-of-options", `${head}^{tree}`])).trim();
     if (!/^[a-f0-9]{40,64}$/u.test(commitTree)) {
       throw new Error("git rev-parse did not return a valid commit tree OID");
     }

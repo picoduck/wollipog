@@ -408,7 +408,7 @@ export async function captureWorktreeTree(
   if (!options?.skipCleanFastPath) {
     const statusPromise = git(
       cwd,
-      ["--no-optional-locks", "status", "--porcelain=v2", "--branch", "--untracked-files=normal", "--ignore-submodules=none", "--no-renames"],
+      ["--no-optional-locks", "--no-replace-objects", "status", "--porcelain=v2", "--branch", "--untracked-files=normal", "--ignore-submodules=none", "--no-renames"],
       { timeoutMs: SNAPSHOT_TIMEOUT_MS },
     ).then((stdout) => ({ ok: true as const, stdout }), () => ({ ok: false as const, stdout: "" }));
 
@@ -434,9 +434,10 @@ export async function captureWorktreeTree(
       }
     }
     if (cleanCommitOid) {
-      // Resolve the tree from the immutable commit OID reported by `status`, never from mutable
-      // `HEAD^{tree}`, so a concurrent branch update cannot pair commit A's status with commit B's tree.
-      const commitTree = (await gitSoft(cwd, ["rev-parse", "--verify", "--quiet", `${cleanCommitOid}^{tree}`])).trim();
+      // Resolve the tree from the immutable commit OID reported by `status` with replacement refs
+      // disabled, never from mutable `HEAD^{tree}`, so neither a concurrent branch update nor a
+      // `git replace` ref can pair commit A's clean status with commit B's tree.
+      const commitTree = (await gitSoft(cwd, ["--no-replace-objects", "rev-parse", "--verify", "--quiet", `${cleanCommitOid}^{tree}`])).trim();
       if (GIT_OID_RE.test(commitTree)) {
         return commitTree;
       }

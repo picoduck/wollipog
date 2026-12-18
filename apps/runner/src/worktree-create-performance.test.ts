@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import childProcess, { type ChildProcess, type ExecFileOptions } from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
-import { mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { constants, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import fsPromises from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
@@ -1106,6 +1107,112 @@ test("verifyWorktreeCheckoutPresent rejects a symbolic branch alias pointing to 
       verifyWorktreeCheckoutPresent(wt, { gitDir, head, branch: "fix/sym-alias" }),
       /non-direct ref|changed before activation/u,
     );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("clean fast path ignores git replace refs installed after status completes", { skip: !HAVE_GIT }, async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-5226-replace-ref-"));
+  const repo = join(root, "repo");
+  const wt = join(root, "linked");
+  try {
+    await initRepo(repo);
+    const commitA = (await git(repo, "rev-parse", "HEAD")).trim();
+    const treeA = (await git(repo, "rev-parse", `${commitA}^{tree}`)).trim();
+    writeFileSync(join(repo, "tracked.txt"), "commit-b\n");
+    await git(repo, "commit", "-qam", "commit B");
+    const commitB = (await git(repo, "rev-parse", "HEAD")).trim();
+    await git(repo, "reset", "--hard", commitA);
+    await git(repo, "worktree", "add", "-qb", "fix/replace-ref", wt, commitA);
+
+    let replaceCount = 0;
+    const wrapped = ((
+      file: string,
+      args?: readonly string[] | ExecFileOptions | ((err: Error | null, stdout: string | Buffer, stderr: string | Buffer) => void),
+      options?: ExecFileOptions | ((err: Error | null, stdout: string | Buffer, stderr: string | Buffer) => void),
+      callback?: (err: Error | null, stdout: string | Buffer, stderr: string | Buffer) => void,
+    ): ChildProcess => {
+      if (file === "git" && Array.isArray(args) && args.includes("status")) {
+        const opts = typeof options === "function" ? {} : (options ?? {});
+        const cb = typeof options === "function" ? options : callback;
+        return realExecFile(file, args, opts, (err, stdout, stderr) => {
+          if (err) {
+            cb?.(err, stdout, stderr);
+            return;
+          }
+          replaceCount += 1;
+          void git(repo, "replace", "-f", commitA, commitB).then(
+            () => cb?.(null, stdout, stderr),
+            (replaceErr) => cb?.(replaceErr, stdout, stderr),
+          );
+        });
+      }
+      if (Array.isArray(args)) {
+        if (typeof options === "function") return realExecFile(file, args, options as never);
+        return realExecFile(file, args, options as ExecFileOptions, callback as never);
+      }
+      if (typeof args === "function") return realExecFile(file, args as never);
+      return realExecFile(file, args as ExecFileOptions, options as never);
+    }) as typeof childProcess.execFile;
+    t.mock.method(childProcess, "execFile", wrapped);
+    syncBuiltinESMExports();
+    t.after(() => {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    });
+
+    const tree = await captureWorktreeTree(wt);
+    assert.equal(tree, treeA, "captureWorktreeTree must return commit A's unreplaced tree matching working files");
+
+    await git(repo, "replace", "-d", commitA);
+    const details = await captureRollbackSnapshotDetails(wt);
+    assert.ok(details);
+    assert.equal(details.tree, treeA, "captureRollbackSnapshotDetails must return commit A's unreplaced tree matching working files");
+    assert.equal(replaceCount, 2);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("verifyWorktreeCheckoutPresent rejects a .git marker renamed and symlinked after lstat when O_NOFOLLOW is unavailable", { skip: !HAVE_GIT || process.platform === "win32" }, async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-5226-win-marker-toctou-"));
+  const repo = join(root, "repo");
+  const wt = join(root, "linked");
+  const savedMarker = join(root, "saved-git-marker");
+  try {
+    await initRepo(repo);
+    await git(repo, "worktree", "add", "-qb", "fix/marker-toctou", wt);
+    const gitDir = (await git(wt, "rev-parse", "--absolute-git-dir")).trim();
+    const head = (await git(wt, "rev-parse", "HEAD")).trim();
+    const markerPath = join(wt, ".git");
+
+    const realOpen = fsPromises.open;
+    let swapped = false;
+    t.mock.method(fsPromises, "open", (async (filePath: Parameters<typeof realOpen>[0], flags?: Parameters<typeof realOpen>[1], mode?: Parameters<typeof realOpen>[2]) => {
+      let effectiveFlags = flags;
+      if (String(filePath) === markerPath && !swapped) {
+        swapped = true;
+        // Simulate a same-inode rename + symlink swap between lstat and open on Windows (no O_NOFOLLOW).
+        renameSync(markerPath, savedMarker);
+        symlinkSync(savedMarker, markerPath);
+        if (typeof effectiveFlags === "number") {
+          effectiveFlags &= ~(constants.O_NOFOLLOW ?? 0);
+        }
+      }
+      return realOpen(filePath, effectiveFlags, mode);
+    }) as typeof realOpen);
+    syncBuiltinESMExports();
+    t.after(() => {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    });
+
+    await assert.rejects(
+      verifyWorktreeCheckoutPresent(wt, { gitDir, head, branch: "fix/marker-toctou" }),
+      /cannot be read as a regular file/u,
+    );
+    assert.equal(swapped, true);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
