@@ -42,7 +42,7 @@ async function waitFor(predicate, output) {
 }
 
 for (const watch of [false, true]) {
-  for (const trigger of ["terminal", "SIGINT", "SIGTERM", "second", "launcher-terminal", "launcher-SIGTERM", "launcher-sibling", "launcher-second"]) {
+  for (const trigger of ["terminal", "SIGINT", "SIGTERM", "SIGHUP", "second", "launcher-terminal", "launcher-SIGTERM", "launcher-SIGHUP", "launcher-sibling", "launcher-second"]) {
     test(`runner signal supervision: ${watch ? "watch" : "no-watch"} ${trigger}`, {
       skip: process.platform !== "linux", timeout: 30_000,
     }, async (t) => {
@@ -127,8 +127,8 @@ for (const watch of [false, true]) {
       daemonGroup = Number(stat(daemon)[2]);
       if (trigger === "launcher-sibling") {
         writeFileSync(siblingRelease, "exit sibling and trigger kill-others");
-      } else if (trigger === "launcher-terminal") {
-        process.kill(-child.pid, "SIGINT");
+      } else if (trigger === "launcher-terminal" || trigger === "launcher-SIGHUP") {
+        process.kill(-child.pid, trigger === "launcher-SIGHUP" ? "SIGHUP" : "SIGINT");
       } else if (trigger === "terminal") {
         // Freeze the bootstrap so direct group delivery is handled before its relay.
         process.kill(child.pid, "SIGSTOP");
@@ -139,9 +139,12 @@ for (const watch of [false, true]) {
         }
         process.kill(child.pid, "SIGCONT");
       } else {
-        child.kill(trigger.endsWith("SIGTERM") ? "SIGTERM" : "SIGINT");
+        child.kill(trigger.endsWith("SIGHUP") ? "SIGHUP" : trigger.endsWith("SIGTERM") ? "SIGTERM" : "SIGINT");
       }
-      await waitFor(() => existsSync(draining), () => output);
+      await waitFor(() => {
+        assert.equal(child.signalCode, null, output);
+        return existsSync(draining);
+      }, () => output);
       if (second) child.kill("SIGINT");
       else {
         // A separate process group is what prevents a delayed second delivery.
@@ -150,7 +153,7 @@ for (const watch of [false, true]) {
       }
       await waitFor(() => child.exitCode !== null || child.signalCode !== null, () => output);
       // tsx watch reports 0 after force-killing its daemon on a second signal.
-      const expected = trigger === "launcher-SIGTERM" || (second && !watch && !throughLauncher) ? 1 : 0;
+      const expected = ["launcher-SIGTERM", "launcher-SIGHUP"].includes(trigger) || (second && !watch && !throughLauncher) ? 1 : 0;
       assert.equal(child.exitCode, expected, output);
       if (throughLauncher && !second) assert.match(output, /synthetic-runner exited with code 0/u);
       assert.equal(existsSync(drained), !second, output);

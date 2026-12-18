@@ -62,9 +62,11 @@ export function runDevelopmentCommands(commands, runnerArgs) {
   });
   process.on("SIGINT", forward);
   process.on("SIGTERM", forward);
+  process.on("SIGHUP", forward);
   const cleanup = () => {
     process.off("SIGINT", forward);
     process.off("SIGTERM", forward);
+    process.off("SIGHUP", forward);
   };
   run.result.then(cleanup, cleanup);
   return run;
