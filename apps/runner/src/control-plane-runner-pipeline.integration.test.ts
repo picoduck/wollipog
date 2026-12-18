@@ -186,7 +186,7 @@ function liveFixtureProcess(pid: number, startedAt: string): boolean {
 }
 
 function hasFixtureAncestor(pid: number, ancestor: { pid: number; startedAt: string }): boolean {
-  // tsx/cli is a supervisor itself: its Node child is the daemon that records the lease.
+  // The fixture supervisor owns the daemon that records the lease.
   for (let depth = 0; depth < 32 && pid > 1; depth++) {
     if (pid === ancestor.pid) return liveFixtureProcess(pid, ancestor.startedAt);
     const stat = readFileSync(`/proc/${pid}/stat`, "utf8").split(") ").at(-1)!.split(" ");
@@ -357,7 +357,7 @@ for (const stopMode of ["smoke", "SIGTERM", "SIGINT", "SIGHUP", "SIGKILL", "seco
         for (const socket of uiSockets) {
           if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) socket.close();
         }
-        // Capture BEFORE stopping either supervisor: parent links disappear when tsx/cli dies.
+        // Capture BEFORE stopping the supervisor: parent links disappear when it dies.
         // Keep PID/start-time identities so forced teardown reaches its real inner daemon too.
         if (existsSync(supervisedRunner)) {
           const launcher = JSON.parse(readFileSync(supervisedRunner, "utf8")) as FixtureIdentity;

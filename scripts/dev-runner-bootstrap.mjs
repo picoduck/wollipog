@@ -218,10 +218,12 @@ export function developmentRunnerWatch(env = process.env, argv = process.argv, w
   return configured !== "0";
 }
 
-/** Runner argv for tsx, with or without the watcher. Split out so the shape stays testable. */
+/** Keep the watcher when requested, but run the daemon directly otherwise. The tsx CLI's
+ * signal relay can SIGKILL a busy daemon after two 30ms acknowledgement windows, before
+ * shutdown drains providers and releases their HOME leases. --import needs no relay process. */
 export function runnerLaunchArgs(tsxCli, configPath, watch) {
   const runner = ["apps/runner/src/cli.ts", "--config", configPath];
-  return watch ? [tsxCli, "watch", ...runner] : [tsxCli, ...runner];
+  return watch ? [tsxCli, "watch", ...runner] : ["--import", "tsx", ...runner];
 }
 
 /** Materialize the short-lived bootstrap handoff outside the source checkout. The runner persists

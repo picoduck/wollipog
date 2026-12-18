@@ -317,7 +317,7 @@ test("runner watch mode honors the legacy alias and warns only on that fallback"
   assert.deepEqual(quiet, []);
 });
 
-test("runner launch argv drops only the watcher and keeps the config pairing intact", () => {
+test("runner launch argv uses the loader without a relay when unwatched", () => {
   const watched = runnerLaunchArgs("/tsx/cli.mjs", "/repo/runner.config.json", true);
   assert.deepEqual(watched, [
     "/tsx/cli.mjs", "watch", "apps/runner/src/cli.ts", "--config", "/repo/runner.config.json",
@@ -325,12 +325,87 @@ test("runner launch argv drops only the watcher and keeps the config pairing int
 
   const unwatched = runnerLaunchArgs("/tsx/cli.mjs", "/repo/runner.config.json", false);
   assert.deepEqual(unwatched, [
-    "/tsx/cli.mjs", "apps/runner/src/cli.ts", "--config", "/repo/runner.config.json",
+    "--import", "tsx", "apps/runner/src/cli.ts", "--config", "/repo/runner.config.json",
   ]);
   assert.ok(!unwatched.includes("watch"));
   // The config path must stay adjacent to its flag, and must never be parsed as the entrypoint.
   assert.equal(unwatched[unwatched.indexOf("--config") + 1], "/repo/runner.config.json");
-  assert.equal(unwatched[1], "apps/runner/src/cli.ts");
+  assert.equal(unwatched[2], "apps/runner/src/cli.ts");
+});
+
+// Suspend a ready daemon, rather than racing a millisecond deadline on a loaded worker.
+// A direct Node launch retains SIGTERM pending until SIGCONT. The tsx CLI relay instead
+// kills its stopped child when its signal acknowledgement cannot arrive, and returns 143.
+test("unwatched runner drains after a supervisor signal while its daemon is suspended", {
+  skip: process.platform !== "linux", timeout: 30_000,
+}, async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-bootstrap-signal-"));
+  const ready = join(root, "ready.json");
+  const drained = join(root, "drained");
+  const entry = join(root, "daemon.ts");
+  writeFileSync(entry, `
+    import { writeFileSync } from "node:fs";
+    process.on("SIGTERM", () => {
+      writeFileSync(${JSON.stringify(drained)}, "drained");
+      process.exit(0);
+    });
+    writeFileSync(${JSON.stringify(ready)}, JSON.stringify({ pid: process.pid }));
+    setInterval(() => {}, 1000);
+  `);
+  const args = runnerLaunchArgs(fileURLToPath(import.meta.resolve("tsx/cli")), "/unused/config", false);
+  args[args.indexOf("apps/runner/src/cli.ts")] = entry;
+  const child = spawn(process.execPath, args, {
+    cwd: repoRoot, env: { PATH: process.env.PATH }, stdio: ["ignore", "pipe", "pipe"],
+  });
+  let output = "";
+  child.stdout.on("data", (chunk) => { output += chunk; });
+  child.stderr.on("data", (chunk) => { output += chunk; });
+  let daemonPid;
+  let daemonStart;
+  const stat = (pid) => {
+    try { return readFileSync(`/proc/${pid}/stat`, "utf8").split(") ").at(-1).split(" "); }
+    catch (error) { if (error.code === "ENOENT") return undefined; throw error; }
+  };
+  const waitFor = async (predicate) => {
+    const deadline = performance.now() + 15_000;
+    while (!predicate()) {
+      assert.ok(performance.now() < deadline, `signal fixture did not progress: ${output}`);
+      await delay(20);
+    }
+  };
+  t.after(async () => {
+    if (daemonPid && stat(daemonPid)?.[19] === daemonStart) {
+      process.kill(daemonPid, "SIGCONT");
+      process.kill(daemonPid, "SIGKILL");
+    }
+    await stopChild(child);
+    rmSync(root, { recursive: true, force: true });
+  });
+  await waitFor(() => {
+    assert.equal(child.exitCode, null, output);
+    return existsSync(ready);
+  });
+  daemonPid = JSON.parse(readFileSync(ready, "utf8")).pid;
+  daemonStart = stat(daemonPid)[19];
+  process.kill(daemonPid, "SIGSTOP");
+  await waitFor(() => stat(daemonPid)?.[0] === "T");
+  const exited = new Promise((resolveExit) => child.once("exit", resolveExit));
+  assert.ok(child.kill("SIGTERM"));
+  await waitFor(() => {
+    if (child.exitCode !== null || child.signalCode !== null) return true;
+    const status = readFileSync(`/proc/${child.pid}/status`, "utf8");
+    return ["SigPnd", "ShdPnd"].some((key) => {
+      const mask = status.match(new RegExp(`^${key}:\\s+([0-9a-f]+)`, "m"))?.[1];
+      return mask && (BigInt(`0x${mask}`) & (1n << 14n)) !== 0n;
+    });
+  });
+  if (child.exitCode === null && child.signalCode === null) {
+    assert.equal(existsSync(drained), false, "shutdown cannot run while the daemon is stopped");
+    process.kill(daemonPid, "SIGCONT");
+    await exited;
+  }
+  assert.equal(child.exitCode, 0, output);
+  assert.equal(readFileSync(drained, "utf8"), "drained");
 });
 
 test("development runner credential handoff uses a protected temporary file and no token environment", (t) => {
