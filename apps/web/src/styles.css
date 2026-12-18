@@ -10670,6 +10670,48 @@ textarea {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+/* A rendered Mermaid fence (#5305) keeps the code block's container and header. Its header wraps
+   its actions onto a second row rather than widening a narrow bubble; the diagram is an image sized
+   to the column, never wider, and opens the expanded viewer on click. */
+.md-diagram > .md-code-head {
+  flex-wrap: wrap;
+  height: auto;
+  min-height: var(--control-h);
+  padding-block: var(--space-0-5);
+}
+.md .md-diagram-notice {
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  border-bottom: 1px solid var(--border);
+  color: var(--text-dim);
+  font: var(--type-small);
+}
+.md-diagram-figure {
+  display: flex;
+  justify-content: center;
+  padding: var(--space-3);
+  overflow: hidden;
+  cursor: zoom-in;
+}
+.md .md-diagram-image {
+  display: block;
+  max-width: 100%;
+  height: auto;
+}
+/* The expanded viewer's stage fills what its header and footer leave, on the diagram's own ground. */
+.md-diagram-viewer .modal-body { padding: 0; }
+.md-diagram-stage {
+  background: var(--code-bg);
+}
+.md-diagram-zoom {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin-right: auto;
+}
+@media (max-width: 760px) {
+  .modal-foot > .btn.md-diagram-done { flex: none; }
+}
 /* GFM tables. The bordered wrapper scrolls a wide table sideways rather than squeezing its cells
    to one glyph, and fades its trailing edge while columns lie beyond it. Cells keep their words
    whole; a column aligned right or center in the markdown is a figures column (.num). */

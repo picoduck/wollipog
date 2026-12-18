@@ -87,6 +87,11 @@ function modelPickerCatalog(): Plugin {
 // talks to it directly over CORS + websocket; override via VITE_CONTROL_PLANE_*.
 export default defineConfig(({ mode }) => ({
   plugins: [react(), modelPickerCatalog(), inboxEntryBudget(), jsFloorGuard(), excludePwaAssetsFromDesktop(), precompressAssets(mode)],
+  // The Mermaid renderer frame's script is the only "worker" bundle (#5305). ES output keeps each
+  // diagram type a lazy chunk of that bundle, which shares nothing with the application's chunks.
+  worker: {
+    format: "es",
+  },
   build: {
     target: WOLLIPOG_WEBVIEW_TARGETS,
     cssTarget: WOLLIPOG_WEBVIEW_TARGETS,

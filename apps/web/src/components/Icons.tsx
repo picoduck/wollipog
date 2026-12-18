@@ -162,6 +162,8 @@ import {
   WrapText as LucideWrapText,
   X as LucideX,
   Zap as LucideZap,
+  ZoomIn as LucideZoomIn,
+  ZoomOut as LucideZoomOut,
   type LucideIcon,
 } from "lucide-react";
 
@@ -586,6 +588,15 @@ export function Maximize2Icon(props: IconProps) {
 /** Restore Panel: an expanded side panel returns beside the chat (#2845). */
 export function Minimize2Icon(props: IconProps) {
   return <LibraryIcon glyph={LucideMinimize2} {...props} />;
+}
+
+/** Zoom In and Zoom Out in the expanded diagram viewer (#5305). */
+export function ZoomInIcon(props: IconProps) {
+  return <LibraryIcon glyph={LucideZoomIn} {...props} />;
+}
+
+export function ZoomOutIcon(props: IconProps) {
+  return <LibraryIcon glyph={LucideZoomOut} {...props} />;
 }
 
 /** Preview Below: the Sessions preview under the list (#2219). */

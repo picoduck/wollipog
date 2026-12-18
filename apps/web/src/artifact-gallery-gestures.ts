@@ -38,10 +38,11 @@ export const isZoomed = (transform: ZoomTransform): boolean => transform.scale >
 
 /**
  * Keep the image covering the stage wherever it is zoomed: it pans no further than its edges, and
- * an axis it does not overflow stays centered. At fit it is exactly centered.
+ * an axis it does not overflow stays centered. At fit it is exactly centered. `maxZoom` lets a
+ * viewer whose fitted content is far smaller than its detail (a wide diagram) zoom further.
  */
-export function clampTransform(transform: ZoomTransform, stage: Size, content: Size): ZoomTransform {
-  const scale = Math.min(MAX_ZOOM, Math.max(1, Number.isFinite(transform.scale) ? transform.scale : 1));
+export function clampTransform(transform: ZoomTransform, stage: Size, content: Size, maxZoom = MAX_ZOOM): ZoomTransform {
+  const scale = Math.min(maxZoom, Math.max(1, Number.isFinite(transform.scale) ? transform.scale : 1));
   if (scale <= 1.001) return FIT_TRANSFORM;
   const limit = (contentLength: number, stageLength: number) => Math.max(0, (contentLength * scale - stageLength) / 2);
   const clampAxis = (value: number, max: number) => (Number.isFinite(value) ? Math.min(max, Math.max(-max, value)) : 0);

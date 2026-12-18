@@ -1,0 +1,274 @@
+/**
+ * The application-controlled side of Mermaid rendering (#5305), shared by the page and the isolated
+ * renderer frame. Nothing here imports Mermaid: the page decides limits, theme and failure wording,
+ * and the frame applies them.
+ */
+
+/** Longer sources fall back to their text without ever reaching the renderer. */
+export const MERMAID_SOURCE_MAX_CHARS = 20_000;
+/** Mermaid's own edge ceiling, applied to every diagram type that counts edges. */
+export const MERMAID_MAX_EDGES = 500;
+/** A sanitized SVG larger than this is refused rather than kept, shown or cached. */
+export const MERMAID_SVG_MAX_CHARS = 2_000_000;
+/** Either side of a laid-out diagram beyond this is refused as too complex to read or rasterize. */
+export const MERMAID_MAX_DIMENSION = 16_384;
+/** One render may not take longer; the renderer frame is discarded and rebuilt after it. */
+export const MERMAID_RENDER_TIMEOUT_MS = 15_000;
+
+/**
+ * Configuration keys a `%%{init}%%` directive or front-matter `config:` block may not change. Mermaid
+ * deletes these from every directive before applying it, so a diagram cannot turn scripts, HTML
+ * labels or its own styling back on, lift the size limits, or restyle itself away from the app's
+ * readable theme. `secure` must list itself, or a directive could replace the list.
+ */
+export const MERMAID_SECURE_KEYS = [
+  "secure",
+  "securityLevel",
+  "startOnLoad",
+  "maxTextSize",
+  "maxEdges",
+  "suppressErrorRendering",
+  "htmlLabels",
+  "theme",
+  "themeVariables",
+  "themeCSS",
+  "darkMode",
+  "fontFamily",
+  "altFontFamily",
+  "fontSize",
+  "dompurifyConfig",
+  "arrowMarkerAbsolute",
+  "deterministicIds",
+  "deterministicIDSeed",
+  "legacyMathML",
+  "forceLegacyMathML",
+  "logLevel",
+] as const;
+
+export type MermaidTheme = "light" | "dark";
+
+/** The app palette as concrete sRGB hex colors, which Mermaid's color math can read. */
+export interface MermaidPalette {
+  /** Distinguishes every palette that renders differently; part of the diagram cache key. */
+  key: string;
+  theme: MermaidTheme;
+  background: string;
+  surface: string;
+  surfaceAlt: string;
+  text: string;
+  textDim: string;
+  border: string;
+  accent: string;
+  accent2: string;
+  series: readonly string[];
+  fontFamily: string;
+}
+
+/** Wollipog's default palette, for environments without computed styles (tests, a failed read). */
+export const FALLBACK_PALETTES: Readonly<Record<MermaidTheme, Omit<MermaidPalette, "key">>> = {
+  dark: {
+    theme: "dark",
+    background: "#0d1117",
+    surface: "#121a24",
+    surfaceAlt: "#182430",
+    text: "#e6edf3",
+    textDim: "#9aa9b8",
+    border: "#374b5c",
+    accent: "#45d6cc",
+    accent2: "#ef8f3f",
+    series: ["#d95926", "#3987e5", "#199e70", "#9085e9", "#c7648b"],
+    fontFamily: "\"Segoe UI\", system-ui, -apple-system, \"Helvetica Neue\", Arial, sans-serif",
+  },
+  light: {
+    theme: "light",
+    background: "#eef2f6",
+    surface: "#ffffff",
+    surfaceAlt: "#f6f8fa",
+    text: "#17212b",
+    textDim: "#4f5d6a",
+    border: "#afb8c1",
+    accent: "#055d56",
+    accent2: "#bc4c00",
+    series: ["#d75f30", "#2a78d6", "#18966a", "#7d6fd9", "#b9547c"],
+    fontFamily: "\"Segoe UI\", system-ui, -apple-system, \"Helvetica Neue\", Arial, sans-serif",
+  },
+};
+
+export function paletteKey(palette: Omit<MermaidPalette, "key">): string {
+  return [palette.theme, palette.background, palette.surface, palette.surfaceAlt, palette.text, palette.textDim,
+    palette.border, palette.accent, palette.accent2, ...palette.series, palette.fontFamily].join("|");
+}
+
+const HEX_COLOR = /^#[0-9a-f]{6}$/i;
+
+/** A palette color is only ever a six-digit hex value; anything else uses the fallback's. */
+export function safePaletteColor(value: string | undefined, fallback: string): string {
+  return value && HEX_COLOR.test(value) ? value.toLowerCase() : fallback;
+}
+
+/** A font stack that cannot close the CSS declaration or attribute Mermaid writes it into. */
+export function safeFontFamily(value: string | undefined, fallback: string): string {
+  return value && /^[\w\s"',.-]+$/.test(value) ? value : fallback;
+}
+
+/** The full Mermaid configuration for one render. Directives can change only what this omits. */
+export function mermaidConfig(palette: MermaidPalette): Record<string, unknown> {
+  const dark = palette.theme === "dark";
+  const [s1, s2, s3, s4, s5] = palette.series as [string, string, string, string, string];
+  const scale = [palette.surface, s2, s3, s4, s5, s1, palette.surfaceAlt, s2, s3, s4, s5, s1];
+  return {
+    startOnLoad: false,
+    // Scripts, click callbacks and links stay off; labels pass through Mermaid's own sanitizer.
+    securityLevel: "strict",
+    // Throw instead of drawing Mermaid's error picture: the page shows the source and a reason.
+    suppressErrorRendering: true,
+    // Text labels are SVG text rather than HTML in a foreignObject: smaller, sharper when zoomed,
+    // and drawable onto a canvas for PNG export in every engine.
+    htmlLabels: false,
+    maxTextSize: MERMAID_SOURCE_MAX_CHARS,
+    maxEdges: MERMAID_MAX_EDGES,
+    deterministicIds: true,
+    deterministicIDSeed: "wollipog",
+    logLevel: 5,
+    arrowMarkerAbsolute: false,
+    theme: "base",
+    darkMode: dark,
+    fontFamily: palette.fontFamily,
+    themeVariables: {
+      darkMode: dark,
+      fontFamily: palette.fontFamily,
+      fontSize: "14px",
+      background: palette.background,
+      primaryColor: palette.surface,
+      primaryTextColor: palette.text,
+      primaryBorderColor: palette.accent,
+      secondaryColor: palette.surfaceAlt,
+      secondaryTextColor: palette.text,
+      secondaryBorderColor: palette.border,
+      tertiaryColor: palette.background,
+      tertiaryTextColor: palette.text,
+      tertiaryBorderColor: palette.border,
+      mainBkg: palette.surface,
+      nodeBorder: palette.accent,
+      nodeTextColor: palette.text,
+      textColor: palette.text,
+      titleColor: palette.text,
+      lineColor: palette.textDim,
+      defaultLinkColor: palette.textDim,
+      edgeLabelBackground: palette.background,
+      clusterBkg: palette.surfaceAlt,
+      clusterBorder: palette.border,
+      noteBkgColor: palette.surfaceAlt,
+      noteTextColor: palette.text,
+      noteBorderColor: palette.accent2,
+      actorBkg: palette.surface,
+      actorBorder: palette.accent,
+      actorTextColor: palette.text,
+      actorLineColor: palette.textDim,
+      signalColor: palette.text,
+      signalTextColor: palette.text,
+      labelBoxBkgColor: palette.surface,
+      labelBoxBorderColor: palette.border,
+      labelTextColor: palette.text,
+      loopTextColor: palette.text,
+      activationBkgColor: palette.surfaceAlt,
+      activationBorderColor: palette.accent,
+      sequenceNumberColor: palette.background,
+      sectionBkgColor: palette.surfaceAlt,
+      altSectionBkgColor: palette.background,
+      sectionBkgColor2: palette.surface,
+      taskBkgColor: palette.surface,
+      taskBorderColor: palette.accent,
+      taskTextColor: palette.text,
+      taskTextOutsideColor: palette.text,
+      taskTextLightColor: palette.text,
+      taskTextDarkColor: palette.text,
+      activeTaskBkgColor: palette.surfaceAlt,
+      activeTaskBorderColor: palette.accent2,
+      doneTaskBkgColor: palette.background,
+      doneTaskBorderColor: palette.border,
+      critBkgColor: palette.surface,
+      critBorderColor: palette.accent2,
+      gridColor: palette.border,
+      todayLineColor: palette.accent2,
+      pieTitleTextColor: palette.text,
+      pieSectionTextColor: dark ? palette.background : "#ffffff",
+      pieLegendTextColor: palette.text,
+      pieStrokeColor: palette.background,
+      pieOuterStrokeColor: palette.border,
+      pie1: s1, pie2: s2, pie3: s3, pie4: s4, pie5: s5,
+      pie6: palette.accent, pie7: palette.accent2, pie8: palette.textDim,
+      git0: palette.accent, git1: s2, git2: s3, git3: s4, git4: s5, git5: s1, git6: palette.accent2, git7: palette.textDim,
+      gitBranchLabel0: palette.background,
+      commitLabelColor: palette.text,
+      commitLabelBackground: palette.surfaceAlt,
+      tagLabelColor: palette.text,
+      tagLabelBackground: palette.surfaceAlt,
+      tagLabelBorder: palette.border,
+      ...Object.fromEntries(scale.map((color, index) => [`cScale${index}`, color])),
+      ...Object.fromEntries(scale.map((_, index) => [`cScaleLabel${index}`, palette.text])),
+      archEdgeColor: palette.textDim,
+      archEdgeArrowColor: palette.textDim,
+      archGroupBorderColor: palette.border,
+    },
+    secure: [...MERMAID_SECURE_KEYS],
+  };
+}
+
+/** What the renderer frame is asked to do. Only plain data crosses between the two realms. */
+export interface MermaidFrameRequest {
+  id: string;
+  source: string;
+  palette: MermaidPalette;
+}
+
+export interface RenderedMermaidDiagram {
+  /** A standalone, sanitized SVG document with explicit width and height. */
+  svg: string;
+  width: number;
+  height: number;
+  /** Mermaid's diagram type, such as `flowchart-v2` or `sequence`. */
+  type: string;
+  /** The diagram's own `accTitle` and `accDescr`, when it declares them. */
+  title: string;
+  description: string;
+}
+
+export type MermaidFrameResult =
+  | { ok: true; diagram: RenderedMermaidDiagram }
+  | { ok: false; reason: string };
+
+export interface MermaidFrameApi {
+  render(request: MermaidFrameRequest): Promise<MermaidFrameResult>;
+}
+
+/** The renderer iframe, through whose one property the frame's module hands the page its API. */
+export interface MermaidFrameHost extends HTMLIFrameElement {
+  __wollipogMermaidConnect?: (api: MermaidFrameApi) => void;
+}
+/** Data attribute marking the renderer iframe, which the frame's module checks before connecting. */
+export const MERMAID_FRAME_MARKER = "wollipogMermaidFrame";
+
+/**
+ * A short, single-line reason from a Mermaid failure. Parse errors keep their location ("Parse
+ * error on line 3") and drop the multi-line caret picture; anything longer is cut, so the source
+ * never floods the notice.
+ */
+export function mermaidFailureReason(error: unknown): string {
+  const raw = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  const firstLine = raw.split("\n").map((line) => line.trim()).find(Boolean) ?? "";
+  // Mermaid's detector error repeats the whole source after its colon.
+  if (/^No diagram type detected/i.test(firstLine)) return "Mermaid doesn't recognize this diagram type.";
+  // An image shape whose picture the renderer's policy refused to load (#5305).
+  if (/source image cannot be decoded|image.*(?:failed to load|could not be loaded)/i.test(firstLine)) {
+    return "Diagrams can't load images from other sites.";
+  }
+  const text = firstLine
+    .replace(/[\u0000-\u001f\u007f]/g, " ")
+    .replace(/\s+/g, " ")
+    .replace(/[:\s]+$/, "")
+    .trim();
+  if (!text) return "Mermaid could not read it.";
+  const bounded = text.length > 140 ? `${text.slice(0, 139).trimEnd()}…` : text;
+  return /[.!?…]$/.test(bounded) ? bounded : `${bounded}.`;
+}

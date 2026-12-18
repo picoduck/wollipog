@@ -1,0 +1,211 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import {
+  FALLBACK_PALETTES,
+  MERMAID_SECURE_KEYS,
+  MERMAID_SOURCE_MAX_CHARS,
+  mermaidConfig,
+  mermaidFailureReason,
+  paletteKey,
+  safeFontFamily,
+  safePaletteColor,
+  type MermaidPalette,
+} from "./mermaid-config.js";
+import {
+  MERMAID_CACHE_ENTRIES,
+  MERMAID_FRAME_CSP,
+  MERMAID_PNG_MAX_PIXELS,
+  MERMAID_PNG_MAX_SIDE,
+  MermaidDiagramCache,
+  isMermaidLanguage,
+  mermaidFileName,
+  mermaidPngScale,
+  mermaidPreflight,
+  mermaidSvgDataUrl,
+  type MermaidRenderResult,
+} from "./mermaid-diagrams.js";
+import { cssLoadsResource, decodeCssEscapes, safeMermaidReference } from "./mermaid-svg.js";
+import { fencedBodyConfirmed } from "./components/markdown-blocks.js";
+import { MERMAID_INLINE_MAX_HEIGHT, mermaidDiagramLabel, mermaidDiagramName, mermaidInlineSize } from "./components/MermaidDiagram.js";
+
+const palette: MermaidPalette = { ...FALLBACK_PALETTES.dark, key: paletteKey(FALLBACK_PALETTES.dark) };
+
+function rendered(svg: string): MermaidRenderResult {
+  return { status: "rendered", diagram: { svg, width: 10, height: 10, type: "flowchart-v2", title: "", description: "" } };
+}
+
+test("only a mermaid fence is a diagram, whatever its case", () => {
+  assert.equal(isMermaidLanguage("mermaid"), true);
+  assert.equal(isMermaidLanguage("Mermaid"), true);
+  assert.equal(isMermaidLanguage("mmd"), false);
+  assert.equal(isMermaidLanguage(""), false);
+});
+
+test("empty and oversized sources fail before anything loads", () => {
+  assert.equal(mermaidPreflight("  \n"), "This diagram is empty.");
+  assert.equal(mermaidPreflight("flowchart TD\nA-->B"), null);
+  assert.equal(mermaidPreflight("x".repeat(MERMAID_SOURCE_MAX_CHARS)), null);
+  assert.equal(mermaidPreflight("x".repeat(MERMAID_SOURCE_MAX_CHARS + 1)),
+    "This diagram is too large to render (over 20,000 characters).");
+});
+
+test("the cache is least-recently-used and bounded by entries", () => {
+  const cache = new MermaidDiagramCache(3, 1_000_000);
+  for (const source of ["a", "b", "c"]) cache.set("p", source, rendered(`<svg>${source}</svg>`));
+  assert.ok(cache.get("p", "a"));
+  cache.set("p", "d", rendered("<svg>d</svg>"));
+  assert.equal(cache.size, 3);
+  assert.equal(cache.get("p", "b"), undefined, "the least recently used entry is evicted");
+  assert.ok(cache.get("p", "a"));
+  assert.ok(cache.get("p", "d"));
+  assert.equal(MERMAID_CACHE_ENTRIES > 0, true);
+});
+
+test("the cache keys by palette as well as source", () => {
+  const cache = new MermaidDiagramCache();
+  cache.set("dark", "a", rendered("<svg>dark</svg>"));
+  assert.equal(cache.get("light", "a"), undefined);
+  assert.ok(cache.get("dark", "a"));
+});
+
+test("the cache is bounded by characters, and never keeps one larger than its budget", () => {
+  const cache = new MermaidDiagramCache(100, 100);
+  cache.set("p", "a", rendered("x".repeat(40)));
+  cache.set("p", "b", rendered("x".repeat(40)));
+  assert.equal(cache.size, 2);
+  cache.set("p", "c", rendered("x".repeat(40)));
+  assert.equal(cache.size, 2);
+  assert.ok(cache.totalChars <= 100);
+  assert.equal(cache.get("p", "a"), undefined);
+  cache.set("p", "huge", rendered("x".repeat(500)));
+  assert.equal(cache.get("p", "huge"), undefined);
+  assert.ok(cache.totalChars <= 100);
+  // Replacing an entry does not count it twice.
+  cache.set("p", "c", rendered("y".repeat(40)));
+  assert.ok(cache.totalChars <= 100);
+});
+
+test("Mermaid's configuration is strict and locks every security and theme key against directives", () => {
+  const config = mermaidConfig(palette) as Record<string, unknown>;
+  assert.equal(config.securityLevel, "strict");
+  assert.equal(config.htmlLabels, false);
+  assert.equal(config.maxTextSize, MERMAID_SOURCE_MAX_CHARS);
+  assert.deepEqual(config.secure, [...MERMAID_SECURE_KEYS]);
+  for (const key of ["secure", "securityLevel", "htmlLabels", "maxTextSize", "maxEdges", "theme", "themeVariables", "themeCSS", "fontFamily"]) {
+    assert.ok(MERMAID_SECURE_KEYS.includes(key as (typeof MERMAID_SECURE_KEYS)[number]), `${key} is locked`);
+  }
+  const variables = config.themeVariables as Record<string, unknown>;
+  assert.equal(variables.background, palette.background);
+  assert.equal(variables.darkMode, true);
+  const light = mermaidConfig({ ...FALLBACK_PALETTES.light, key: "light" }) as { themeVariables: Record<string, unknown> };
+  assert.equal(light.themeVariables.darkMode, false);
+});
+
+test("palette values that are not plain colors or font names are replaced", () => {
+  assert.equal(safePaletteColor("#AbCdEf", "#000000"), "#abcdef");
+  assert.equal(safePaletteColor("red;background:url(x)", "#000000"), "#000000");
+  assert.equal(safePaletteColor(undefined, "#111111"), "#111111");
+  assert.equal(safeFontFamily('"Inter", system-ui, sans-serif', "sans-serif"), '"Inter", system-ui, sans-serif');
+  assert.equal(safeFontFamily("x; } @import url(evil)", "sans-serif"), "sans-serif");
+  assert.notEqual(paletteKey(FALLBACK_PALETTES.dark), paletteKey(FALLBACK_PALETTES.light));
+});
+
+test("a failure reason is one short sentence, never Mermaid's whole parse dump", () => {
+  assert.equal(mermaidFailureReason(new Error("No diagram type detected matching given configuration for text: zzz")),
+    "Mermaid doesn't recognize this diagram type.");
+  assert.equal(mermaidFailureReason(new Error("The source image cannot be decoded.")), "Diagrams can't load images from other sites.");
+  const parse = mermaidFailureReason(new Error("Parse error on line 2:\n...A-->\n---^\nExpecting 'NODE', got 'EOF'"));
+  assert.equal(parse, "Parse error on line 2.");
+  assert.ok(mermaidFailureReason(new Error("x".repeat(400))).length <= 141);
+  assert.equal(mermaidFailureReason("\u0000\u0007"), "Mermaid could not read it.");
+  assert.equal(mermaidFailureReason(undefined), "Mermaid could not read it.");
+});
+
+test("the renderer frame's policy blocks every fetch and allows only same-origin script", () => {
+  assert.match(MERMAID_FRAME_CSP, /default-src 'none'/);
+  assert.match(MERMAID_FRAME_CSP, /script-src 'self'/);
+  assert.match(MERMAID_FRAME_CSP, /img-src data:/);
+  assert.match(MERMAID_FRAME_CSP, /connect-src 'none'/);
+  assert.doesNotMatch(MERMAID_FRAME_CSP, /unsafe-eval|https?:|\*/);
+});
+
+test("exported file names come from the diagram's title or type, never its source", () => {
+  assert.equal(mermaidFileName({ title: "Release Flow", type: "flowchart-v2" }, "svg"), "release-flow-diagram.svg");
+  assert.equal(mermaidFileName({ title: "", type: "flowchart-v2" }, "png"), "flowchart-diagram.png");
+  assert.equal(mermaidFileName({ title: "", type: "" }, "svg"), "mermaid-diagram.svg");
+  assert.equal(mermaidFileName({ title: "../../etc/passwd", type: "" }, "svg"), "etc-passwd-diagram.svg");
+  assert.equal(mermaidFileName({ title: "日本", type: "" }, "svg"), "mermaid-diagram.svg");
+});
+
+test("a PNG is drawn at 2x unless that exceeds the side or pixel limits", () => {
+  assert.equal(mermaidPngScale(400, 300), 2);
+  const wide = mermaidPngScale(10_000, 100);
+  assert.ok(10_000 * wide <= MERMAID_PNG_MAX_SIDE);
+  const big = mermaidPngScale(8_000, 8_000);
+  assert.ok(8_000 * big * 8_000 * big <= MERMAID_PNG_MAX_PIXELS + 1);
+});
+
+test("an inline diagram keeps its proportions under the height cap", () => {
+  assert.deepEqual(mermaidInlineSize({ width: 400, height: 300 }), { width: 400, height: 300 });
+  const tall = mermaidInlineSize({ width: 300, height: 3_000 });
+  assert.equal(tall.height, MERMAID_INLINE_MAX_HEIGHT);
+  assert.equal(tall.width, 56);
+});
+
+test("a diagram's accessible name says what kind it is, then its title", () => {
+  assert.equal(mermaidDiagramName("flowchart-v2"), "Flowchart");
+  assert.equal(mermaidDiagramName("sequence"), "Sequence Diagram");
+  assert.equal(mermaidDiagramName("er"), "Entity Relationship Diagram");
+  assert.equal(mermaidDiagramName("unknown-thing"), "Diagram");
+  assert.equal(mermaidDiagramLabel({ type: "gantt", title: "Q3 Plan" }), "Gantt Chart: Q3 Plan");
+});
+
+test("the SVG data URL encodes every character that could end the attribute", () => {
+  const url = mermaidSvgDataUrl(`<svg><text>" #%</text></svg>`);
+  assert.match(url, /^data:image\/svg\+xml;charset=utf-8,/);
+  assert.doesNotMatch(url.slice(url.indexOf(",") + 1), /["#<>\s]/);
+});
+
+test("a streaming fence's body counts as complete only once its closing fence line has ended", () => {
+  const body = "flowchart TD\n  A-->B";
+  assert.equal(fencedBodyConfirmed("```mermaid\nflowchart TD\n  A-->B", body), false);
+  assert.equal(fencedBodyConfirmed("```mermaid\nflowchart TD\n  A-->B\n", body), false);
+  assert.equal(fencedBodyConfirmed("```mermaid\nflowchart TD\n  A-->B\n``", body), false);
+  assert.equal(fencedBodyConfirmed("```mermaid\nflowchart TD\n  A-->B\n```", body), false);
+  assert.equal(fencedBodyConfirmed("```mermaid\nflowchart TD\n  A-->B\n```\n", body), true);
+  assert.equal(fencedBodyConfirmed("```mermaid\nflowchart TD\n  A-->B\n```\nMore text", body), true);
+  assert.equal(fencedBodyConfirmed("~~~mermaid\nflowchart TD\n  A-->B\n~~~~\n", body), true);
+  // The body only as a prefix of a longer line is not the block.
+  assert.equal(fencedBodyConfirmed("```mermaid\nflowchart TD\n  A-->BC\n```\n", body), false);
+});
+
+test("CSS escapes decode the way a CSS parser reads them", () => {
+  assert.equal(decodeCssEscapes("u\\72 l("), "url(");
+  assert.equal(decodeCssEscapes("\\75\\72\\6c("), "url(");
+  assert.equal(decodeCssEscapes("\\@import"), "@import");
+});
+
+test("CSS that could load anything is recognized, fragment references are not", () => {
+  for (const css of [
+    "@import 'https://example.com/x.css';",
+    "@font-face { font-family: x; src: url(https://example.com/f.woff) }",
+    "fill: url(https://example.com/x)",
+    "background: url( 'data:image/png;base64,AAAA' )",
+    "background:u\\72 l(https://example.com/x)",
+    "background-image: image-set('a.png' 1x)",
+    "behavior: url(x.htc)",
+    "fill: url(/*x*/https://example.com/x)",
+  ]) assert.equal(cssLoadsResource(css), true, css);
+  for (const css of ["fill: url(#gradient)", "marker-end: url( '#arrow' )", "fill: #fff; stroke: red", ".node rect { fill: #333 }"]) {
+    assert.equal(cssLoadsResource(css), false, css);
+  }
+});
+
+test("only fragment references, and inline rasters on images, survive as hrefs", () => {
+  assert.equal(safeMermaidReference("use", "#marker"), true);
+  assert.equal(safeMermaidReference("use", "https://example.com/#x"), false);
+  assert.equal(safeMermaidReference("image", "data:image/png;base64,AAAA"), true);
+  assert.equal(safeMermaidReference("image", "data:image/svg+xml;base64,AAAA"), false);
+  assert.equal(safeMermaidReference("use", "data:image/png;base64,AAAA"), false);
+  assert.equal(safeMermaidReference("image", "javascript:alert(1)"), false);
+});

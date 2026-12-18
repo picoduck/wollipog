@@ -29,7 +29,9 @@ import {
   type HighlightNode,
 } from "../markdown-highlight.js";
 import { CopyButton } from "./common.js";
-import { scanMarkdownBlocks } from "./markdown-blocks.js";
+import { fencedBodyConfirmed, scanMarkdownBlocks } from "./markdown-blocks.js";
+import { MermaidDiagram } from "./MermaidDiagram.js";
+import { isMermaidLanguage } from "../mermaid-diagrams.js";
 import { MarkdownContentCache, type MarkdownContentProfile } from "./markdown-content-cache.js";
 import { rehypeStreamingCaret, STREAMING_CARET_TAG, streamMarkdownTail } from "./markdown-streaming.js";
 import { CheckIcon, ImageIcon, ImageOffIcon, WrapLinesIcon } from "./Icons.js";
@@ -125,7 +127,29 @@ function renderHighlightNodes(nodes: readonly HighlightNode[]): ReactNode[] {
 // literal body reach only the existing pre, keeping the wrap toggle through closure.
 const OpenFence = createContext<{ stream?: object; text: string } | undefined>(undefined);
 
-function CodeBlockPre({ children, node: _node, ...props }: ComponentProps<"pre"> & { node?: unknown }) {
+/**
+ * The Markdown of the block that is still streaming, if this is it. A fence there may look closed
+ * to the parser before its closing line is final, or be an open fence the block scanner could not
+ * isolate; a Mermaid diagram waits for `fencedBodyConfirmed` before it renders (#5305).
+ */
+const LiveTail = createContext<string | undefined>(undefined);
+
+/**
+ * A fenced block. A completed ```` ```mermaid ```` fence renders as a diagram; while it streams, and
+ * for every other language, it is the code block below. The stored Markdown never changes, so an
+ * older client keeps showing the fence's source.
+ */
+function CodeBlockPre(props: ComponentProps<"pre"> & { node?: unknown }) {
+  const open = useContext(OpenFence);
+  const tail = useContext(LiveTail);
+  if (!open && isMermaidLanguage(markdownCodeLanguage(props.children))) {
+    const source = markdownCodeText(props.children);
+    if (tail === undefined || fencedBodyConfirmed(tail, source)) return <MermaidDiagram source={source} />;
+  }
+  return <CodeBlock {...props} />;
+}
+
+function CodeBlock({ children, node: _node, ...props }: ComponentProps<"pre"> & { node?: unknown }) {
   const { highlight, highlighter, preload } = useContext(MarkdownContext);
   // The parser has already found code. Warm the lazy module without scanning
   // an unsettled document for fences or counting its UTF-8 bytes.
@@ -839,24 +863,29 @@ export const Markdown = memo(function Markdown({
           blocks.starts.map((start, index, starts) => {
             const live = streaming && !settled && index === starts.length - 1;
             const code = live ? blocks.openCode : undefined;
+            const source = children.slice(start, code?.bodyStart ?? starts[index + 1]);
             return (
               // A whole document separates its top-level blocks with a newline text node; keep it.
               <Fragment key={start}>
                 {index > 0 ? "\n" : null}
                 <OpenFence.Provider value={code && { stream: appendStream, text: code.value }}>
-                  <ParsedMarkdown
-                    profile={profile}
-                    appendStream={appendStream}
-                    admit={settled || index < starts.length - 1}
-                    streaming={live}
-                    source={children.slice(start, code?.bodyStart ?? starts[index + 1])}
-                  />
+                  <LiveTail.Provider value={!settled && index === starts.length - 1 ? source : undefined}>
+                    <ParsedMarkdown
+                      profile={profile}
+                      appendStream={appendStream}
+                      admit={settled || index < starts.length - 1}
+                      streaming={live}
+                      source={source}
+                    />
+                  </LiveTail.Provider>
                 </OpenFence.Provider>
               </Fragment>
             );
           })
         ) : (
-          <ParsedMarkdown source={children} profile={profile} admit={settled} />
+          <LiveTail.Provider value={settled ? undefined : children}>
+            <ParsedMarkdown source={children} profile={profile} admit={settled} />
+          </LiveTail.Provider>
         )}
       </MarkdownContext.Provider>
     </div>

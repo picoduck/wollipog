@@ -116,8 +116,10 @@ keycap's display key or a multiplication sign in a label, is exempted there by n
 | `EyeOffIcon` | Lucide | `EyeOff` | Hide a revealed personal identifier. |
 | `PanelRightIcon` | Lucide | `PanelRight` | Right panel placement; Preview Right, the Sessions preview beside the list (#2219). |
 | `PanelBottomIcon` | Lucide | `PanelBottom` | Preview Below, the Sessions preview under the list (#2219). |
-| `Maximize2Icon` | Lucide | `Maximize2` | Show something larger: Expand Panel, where the side panel fills the session's content area (#2845), and an artifact preview's Enlarge, which opens an image or HTML preview in a full dialog (#2855). |
-| `Minimize2Icon` | Lucide | `Minimize2` | Restore Panel: an expanded side panel returns beside the chat (#2845). |
+| `Maximize2Icon` | Lucide | `Maximize2` | Show something larger: Expand Panel, where the side panel fills the session's content area (#2845), an artifact preview's Enlarge, which opens an image or HTML preview in a full dialog (#2855), and a Mermaid diagram's Expand Diagram (#5305). |
+| `Minimize2Icon` | Lucide | `Minimize2` | Restore Panel: an expanded side panel returns beside the chat (#2845); an expanded diagram's Fit to View (#5305). |
+| `ZoomInIcon` | Lucide | `ZoomIn` | Zoom In in the expanded diagram viewer (#5305). |
+| `ZoomOutIcon` | Lucide | `ZoomOut` | Zoom Out in the expanded diagram viewer (#5305). |
 | `PanelLeftOpenIcon` | Lucide | `PanelLeftOpen` | Expand Navigation: show names in the desktop rail. |
 | `PanelLeftCloseIcon` | Lucide | `PanelLeftClose` | Collapse Navigation: return the desktop rail to icons. |
 | `CommandLineIcon` | Lucide | `SquareTerminal` | Command-line destination; the session bar's Terminal toggle. |
