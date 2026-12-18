@@ -168,6 +168,9 @@ test("with no jobs to count, Background Work takes the Background Work panel's o
   // An older control plane that omits both the inventory and whether it exists.
   assert.equal(backgroundInventoryGap({ backgroundWorkTracking: "managed" }, null), "unverified");
   assert.equal(backgroundInventoryGap({ backgroundWorkState: "running" }, null), "reported");
+  const provider = { backgroundWorkState: "provider_running", backgroundWorkTracking: "untracked" } as const;
+  assert.equal(backgroundInventoryGap(provider, null), "reported");
+  assert.equal(backgroundInventoryGap(provider, null, false), "untracked");
   assert.equal(backgroundInventoryGap({ backgroundWorkState: "continuation_pending", backgroundJobs: [] }, null), "reported");
   assert.equal(backgroundInventoryGap({ backgroundWorkState: "orphaned" }, null), "lost");
   // Delivery receipts the panel lists as history, ahead of every other state.

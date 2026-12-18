@@ -14,7 +14,7 @@ export function SessionRowStatusBadge({ status, collapsible = false }: { status:
   return (
     <span className="row-status" title={status.details}>
       <StatusBadge meta={lifecycle.meta} title={lifecycle.title} ariaLabel={lifecycle.ariaLabel} />
-      {badge && <StatusBadge meta={badge.meta} title={badge.title} ariaLabel={badge.ariaLabel}>
+      {badge && <StatusBadge meta={badge.meta} label={badge.meta.compactLabel} title={badge.title} ariaLabel={badge.ariaLabel}>
         {badge.count !== undefined && <StatusCount>{badge.count}</StatusCount>}
       </StatusBadge>}
       {others.length > 0 && (

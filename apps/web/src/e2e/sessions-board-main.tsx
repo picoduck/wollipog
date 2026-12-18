@@ -468,7 +468,8 @@ if (new URLSearchParams(location.search).has("campaigns")) {
 }
 
 // Same transcript before and after delivery of the superseding attention fact (#5289).
-const unfinished = new URLSearchParams(location.search).has("unfinished");
+const providerActivity = new URLSearchParams(location.search).has("providerActivity");
+const unfinished = providerActivity || new URLSearchParams(location.search).has("unfinished");
 const migrationHistory: SessionEventPayload[] = unfinished ? [
   { kind: "user_message", text: "Check the migration and request review." },
   { kind: "agent_message", text: "The migration is waiting for review.", final: true },
@@ -478,13 +479,15 @@ const migrationHistory: SessionEventPayload[] = unfinished ? [
   { kind: "turn_interrupted" },
 ] : [];
 if (unfinished) {
+  // The activity fixture has a genuine result with no interrupted continuation (#5291).
+  if (providerActivity) migrationHistory.splice(3);
   const at = Date.now() - 60_000;
   sessions.splice(0, sessions.length, ...[
     "Check the migration", "Compare the release candidates on every supported operating system and architecture",
     "Verify the upgrade", "Review logs", "Audit browser tests", "Update screenshots",
   ].map((title, index) => session(`migration-${index}`, title, "review", {
     createdAt: at - 5000, updatedAt: at - index, lastEventAt: at - index,
-    ...(index ? {} : { messageCount: migrationHistory.length, preview: "Inspect review findings",
+    ...(index ? {} : { messageCount: migrationHistory.length, preview: providerActivity ? "The migration is waiting for review." : "Inspect review findings",
       attention: { version: 1, revision: 1, meaningfulAt: at, humanActions: [], acknowledgedRevision: null,
         result: { revision: "first", at, owner: "human" } } }),
   })));

@@ -289,10 +289,13 @@ test("an ACP terminal without a POSIX boundary keeps every later terminal proof 
   try {
     const { terminalId } = await terminals.create({ sessionId: "session-unbounded", command: process.execPath, args: [], cwd: root });
     const child = spawned[0]!;
+    assert.equal(terminals.hasRunning("session-unbounded"), true);
+    assert.equal(terminals.hasRunning("another-session"), false);
+    child.emit("exit", 0, null);
+    assert.equal(terminals.hasRunning("session-unbounded"), false, "draining a dead command is not live work");
     (child.stdout as PassThrough).end();
     (child.stderr as PassThrough).end();
     (child as { closeObserved?: boolean }).closeObserved = true;
-    child.emit("exit", 0, null);
     child.emit("close", 0, null);
     await terminals.wait("session-unbounded", terminalId);
     terminals.release("session-unbounded", terminalId);

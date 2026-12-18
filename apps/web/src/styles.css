@@ -14526,6 +14526,15 @@ button.chip[aria-pressed="true"] { background: var(--surface-selected); }
    that needs the person, #604), then the strip, then folds the secondary badge into its count, and
    last ends that pull request in an ellipsis. The lifecycle badge always stays. */
 .inbox-row-shell.stacked .row-status > .status { flex: none; padding-inline: var(--space-1); }
+/* Beside a preview, keep both badges and let the strip's grid contract before a
+   long review label and background activity squeeze the provider icon or time (#5291). */
+@container list (max-width: 479px) {
+  .inbox-row-trail > .row-status:has(.status + .status) > .status { padding-inline: var(--space-1); }
+  .inbox-row-shell:not(.stacked) .inbox-row-status-line { gap: var(--space-1); }
+  .inbox-row-status-line > .inbox-row-sender { min-width: calc(var(--icon) + var(--space-2) + 2em); }
+  .inbox-row-status-line > .inbox-row-trail { min-width: 0; flex-shrink: 1; gap: var(--space-1); }
+  .inbox-row-trail > .inbox-row-activity { min-width: 0; flex-shrink: 1; }
+}
 .inbox-row-shell.stacked .inbox-row-status-line > .inbox-row-git { flex-shrink: 100000; }
 /* Once its branch has gone, the group holds only a pull request that needs the person, which no longer
    shrinks: the line overflows instead, so the later steps run. */

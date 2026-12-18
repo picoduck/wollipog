@@ -638,6 +638,7 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
   worktreeSetupConfig: 146,
   workerAttention: 108,
   backgroundWorkTracking: 83,
+  providerBackgroundActivity: 431,
   correlatedRestartEcho: 84,
   stopFailureRecovery: 85,
   stopAttemptCorrelation: 89,
@@ -7919,10 +7920,10 @@ export type ThreadType = "chat" | "project";
  * an explicit user title; optional on pre-v37 snapshots/rows. */
 export type SessionTitleSource = "generated" | "user" | "provider";
 
-/** Runner-observed durable Claude background-work lifecycle. Absent means no managed work is
- * currently active or awaiting delivery. `resumed` is accepted only for rolling compatibility
- * with pre-v106 runners and must never be presented as a current state. */
-export type BackgroundWorkState = "running" | "continuation_pending" | "orphaned" | "resumed";
+/** The managed Claude background-work lifecycle, or a live provider observation.
+ * `provider_running` grants no job controls or result delivery. Absent means no known activity.
+ * `resumed` is accepted only for pre-v106 runners and is never a current state. */
+export type BackgroundWorkState = "provider_running" | "running" | "continuation_pending" | "orphaned" | "resumed";
 
 /** Display-only facts about the automatic turn returning managed background results. These
  * never authorize a retry. Running requires the runner's exact current background-job ids. */

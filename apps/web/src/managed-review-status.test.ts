@@ -99,3 +99,25 @@ test("a person's question or approval outranks concurrent reviews", () => {
     assert.equal(sessionRowStatus(session).badge?.meta.label, sessionHeaderStatusSummary(session).secondary?.meta.label);
   }
 });
+
+test("live activity keeps review delivery and human priority visible (#5291)", () => {
+  for (const [facts, label] of [
+    [{ active: 1, pending: 1 }, "Review in Progress"],
+    [{ pending: 1 }, "Review Result Pending"],
+  ] as const) {
+    const session = requester(facts);
+    session.backgroundWorkState = "provider_running";
+    checkStatus(session, label);
+    assert.equal(sessionHeaderStatusSummary(session).secondary?.meta.label, "Background Work Running");
+    assert.equal(sessionBoardColumn(session), "running");
+    session.reviewRuns!.interrupted = "blocked";
+    assert.equal(sessionHeaderStatusSummary(session).secondary?.meta.label, "Review Blocked");
+    assert.equal(sessionBoardColumn(session), "input_required");
+    assert.equal(sessionFollowUp(session).group, "needs_input");
+    session.pendingApproval = { kind: "question", requestId: "q", title: "Continue?", options: [] };
+    session.attention!.humanActions = [{ requestId: "q", rank: 3, requestedAt: 3 }];
+    assert.equal(sessionBoardColumn(session), "review");
+    assert.equal(sessionHeaderStatusSummary(session).secondary?.kind, "attention");
+    assert.equal(sessionRowStatus(session).badge?.meta.label, "Answer Required");
+  }
+});

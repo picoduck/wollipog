@@ -185,3 +185,15 @@ test("a superseded unread result never becomes ready again after work stops", ()
   assert.equal(sessionFollowUp({ ...session, attention: { ...attention,
     result: { ...attention.result, revision: "r2" } } }).group, "ready_for_review");
 });
+
+test("live provider work defers assessment without changing result history, requests or explicit filing (#5291)", () => {
+  const session = root({ column: "review", orchestratorCampaign: undefined, backgroundWorkState: "provider_running" });
+  assert.equal(sessionFollowUp(session).group, "working");
+  assert.equal(sessionBoardColumn(session), "running");
+  assert.equal(sessionBoardColumn({ ...session, column: "done" }), "done");
+  assert.equal(sessionBoardColumn(session, { reminderFired: true }), "review");
+  const ask = { ...session, attention: { ...attention, humanActions: [{ requestId: "q", rank: 3 as const, requestedAt: 1 }] } };
+  assert.equal(sessionFollowUp(ask).group, "needs_input");
+  assert.equal(sessionBoardColumn(ask), "review");
+  assert.equal(sessionFollowUp({ ...session, backgroundWorkState: undefined }).group, "ready_for_review");
+});

@@ -5925,3 +5925,74 @@ test("a canceled unconfirmed prompt's announced turn is never adopted by the nex
   server.notify("turn/completed", { turn: { id: "turn-b", status: "completed" } });
   assert.equal(await second, "end_turn");
 });
+
+test("Codex background observations require current owned thread evidence and never expose commands (#5291)", async () => {
+  const h = makeHarness();
+  const d = h.driver as any;
+  const changes: boolean[] = [];
+  const reads: string[] = [];
+  const active = new Set<string>();
+  d.cb.onProviderActivity = (running: boolean) => changes.push(running);
+  d.threadId = "root";
+  const notifications = notificationHandlers(h.driver);
+  let terminals: unknown = { data: [{ processId: "11", itemId: "item", command: "private-command" }] };
+  d.peer = {
+    notify() {}, dispose() {},
+    requestWithDeadline: async (method: string, params: { threadId: string }) => {
+      reads.push(params.threadId);
+      if (method === "thread/backgroundTerminals/list") {
+        if (terminals === null) throw new Error("unsupported");
+        return terminals;
+      }
+      assert.equal(method, "thread/read");
+      return { thread: { id: params.threadId, status: { type: active.has(params.threadId) ? "active" : "idle" } } };
+    },
+  };
+  const turn = async (threadId: string, status: string) => {
+    notifications.get(status === "inProgress" ? "turn/started" : "turn/completed")!({
+      threadId, turn: { id: "turn-" + threadId, status },
+    });
+    await nextTask();
+  };
+  try {
+    await turn("foreign", "inProgress");
+    assert.deepEqual(reads, []);
+    d.promptBusy = true;
+    d.turnResolve = () => {};
+    d.turnId = "turn-root";
+    await turn("root", "completed");
+    assert.deepEqual(changes, [true]);
+    assert.doesNotMatch(JSON.stringify([h.events, h.stderr]), /private-command/);
+    terminals = { data: [{}] };
+    await turn("root", "completed");
+    assert.equal(changes.at(-1), false);
+    terminals = null;
+    active.add("child");
+    notifications.get("item/completed")!({ threadId: "root", item: {
+      type: "collabAgentToolCall", id: "spawn", tool: "spawnAgent", status: "completed",
+      senderThreadId: "root", receiverThreadIds: ["child"], agentsStates: { child: { status: "running" } },
+    } });
+    await turn("child", "inProgress");
+    assert.equal(changes.at(-1), true);
+    active.clear();
+    await turn("child", "interrupted");
+    assert.equal(changes.at(-1), false);
+    active.add("root");
+    await turn("root", "inProgress");
+    assert.equal(changes.at(-1), true);
+    assert.equal(d.turnResolve, null, "no fabricated foreground prompt");
+    active.clear();
+    d.promptBusy = true;
+    d.turnResolve = () => {};
+    d.turnId = "cancel";
+    h.driver.cancel();
+    await nextTask();
+    assert.equal(changes.at(-1), false, "cancellation rechecks current evidence");
+    terminals = { data: [{ processId: "12" }] };
+    notifications.get("thread/status/changed")!({ threadId: "root", status: { type: "idle" } });
+    await nextTask();
+    assert.equal(changes.at(-1), true);
+    assert.ok(!reads.includes("foreign"));
+  } finally { h.driver.dispose(); }
+  assert.equal(changes.at(-1), false);
+});

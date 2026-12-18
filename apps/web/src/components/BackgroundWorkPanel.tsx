@@ -235,6 +235,7 @@ export function BackgroundWorkPanel({
   const inventoryProjectionUnknown = session.backgroundJobsAvailable === undefined &&
     session.backgroundWorkTracking === "managed" && aggregateState === undefined;
   const untracked = session.backgroundWorkTracking === "untracked";
+  const providerActive = aggregateState === "provider_running" && runnerOnline;
   // An unknown runner version is not proof of an old runner.
   const runnerTooOld = runnerProtocolVersion != null && !inventorySupported;
   const showSkeleton = useDelayedFlag(inventoryPending && !inventoryError, BACKGROUND_WORK_SKELETON_DELAY_MS);
@@ -622,10 +623,13 @@ export function BackgroundWorkPanel({
       actions={onRetryInventory && <button type="button" className="btn sm" onClick={onRetryInventory}>Retry</button>}>
       The machine's list of background jobs didn't load.
     </State>
-  ) : untracked ? (
-    <State compact title="Background Work Isn't Tracked"
+  ) : providerActive || untracked ? (
+    <State compact title={providerActive ? "Background Work Running" : "Background Work Isn't Tracked"}
       actions={onOpenTerminal && <button type="button" className="btn sm" onClick={onOpenTerminal}>Open Terminal</button>}>
-      {driverLabel(session.driver)} doesn't report background jobs, so Wollipog can't list them or tell when they finish.
+      {providerActive ? "The provider reports activity. Wollipog can’t list or cancel individual jobs or confirm that a result will return."
+        : session.driver === "codex-app-server" || session.driver === "acp"
+          ? "Wollipog can’t verify detached jobs without a live provider signal."
+          : `${driverLabel(session.driver)} doesn't report background jobs, so Wollipog can't list them or tell when they finish.`}
     </State>
   ) : runnerTooOld ? (
     <State compact title="Runner Update Required"
@@ -658,8 +662,8 @@ export function BackgroundWorkPanel({
       <PanelHeaderActions>
         <InfoPopover tool="Background Work">
           <p>
-            Jobs the agent leaves running after a turn, grouped by the turn that started them. When they finish,
-            their result returns to this conversation.
+            {untracked ? "Live activity can appear here without a job list or a guaranteed follow-up."
+              : "Jobs the agent leaves running after a turn, grouped by the turn that started them. When they finish, their result returns to this conversation."}
           </p>
           <p>
             Commands, file paths, credentials and output stay on {machine ?? "this machine"}. Wollipog only shows

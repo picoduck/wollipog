@@ -178,12 +178,14 @@ export function backgroundInventoryGap(
   session: Pick<SessionView,
     "backgroundJobs" | "backgroundJobsAvailable" | "backgroundWorkState" | "backgroundWorkTracking" | "backgroundDeliveries">,
   inventoryError: string | null,
+  runnerOnline = true,
 ): BackgroundInventoryGap | null {
   if ((session.backgroundJobs?.length ?? 0) > 0) return null;
   // The panel lists retained delivery receipts as history even when no job is listed.
   if ((session.backgroundDeliveries?.length ?? 0) > 0) return "delivered";
   if (session.backgroundJobsAvailable === true && session.backgroundJobs === undefined) return inventoryError ? "error" : "loading";
   const aggregate = session.backgroundWorkState === "resumed" ? undefined : session.backgroundWorkState;
+  if (aggregate === "provider_running" && !runnerOnline) return "untracked";
   if (session.backgroundJobsAvailable === undefined && session.backgroundWorkTracking === "managed" && aggregate === undefined) {
     return "unverified";
   }

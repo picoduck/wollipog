@@ -27,6 +27,7 @@ import {
 import { createHash } from "node:crypto";
 import { dirname, isAbsolute, join, posix } from "node:path";
 import { JsonRpcPeer, type RpcError } from "../jsonrpc.js";
+import { CodexBackgroundActivity } from "./codex-background.js";
 import { mcpElicitationResponse, normalizeMcpFormElicitation, type NormalizedQuestionRequest } from "../form-elicitation.js";
 import { assistantTranscriptReceiptKey } from "./assistant-tool-result.js";
 import { campaignOperationEvidence } from "../campaign-operation-evidence.js";
@@ -561,6 +562,14 @@ export class CodexAppServerDriver implements Driver {
   private child: AgentProcess | null = null;
   private peer: JsonRpcPeer | null = null;
   private threadId: string | null = null;
+  private activity?: CodexBackgroundActivity;
+
+  private background(): CodexBackgroundActivity | undefined {
+    if (!this.cb.onProviderActivity || this.opts.review || this.disposed || !this.threadId || !this.peer) return;
+    return this.activity ??= new CodexBackgroundActivity(
+      this.peer, this.threadId, this.cb.onProviderActivity, () => this.promptBusy,
+    );
+  }
   private turnId: string | null = null;
   /** Last provider turn remains available for post-turn fork checkpoints after active admission closes. */
   private lastTurnId: string | null = null;
@@ -1180,6 +1189,7 @@ export class CodexAppServerDriver implements Driver {
       // The persistent server is gone: drop our handles so a later prompt() fails fast
       // instead of parking a turn/start request that never settles.
       if (this.peer === peer) this.peer = null;
+      this.activity?.close();
       if (this.child === child) this.child = null;
       this.declinePendingRequests();
       this.closeTurnUsage();
@@ -1401,7 +1411,10 @@ export class CodexAppServerDriver implements Driver {
         false,
       );
     }
+    this.activity?.close();
+    this.activity = undefined;
     this.threadId = actualId;
+    if (resumeId) this.background()?.hint(actualId);
     this.threadCarriesLegacySandboxPolicy = false;
     await this.observeInferenceConfiguration(res?.modelProvider, resumeId ? "thread_resume" : "thread_start");
     this.refreshSkillCatalog();
@@ -1973,6 +1986,7 @@ export class CodexAppServerDriver implements Driver {
 
   dispose(): void {
     this.disposed = true;
+    this.activity?.close();
     this.cancelled = true;
     // Match cancel(): settleTurn owns the live-turn transition, while pre-turn async work needs an
     // immediate generation fence so it cannot launch or submit after disposal.
@@ -2050,6 +2064,7 @@ export class CodexAppServerDriver implements Driver {
     this.provisionalRootTurnIds.clear();
     this.clearTurnConfirmationTimer();
     this.turnStartResponseGeneration = null;
+    this.background()?.refresh();
     void this.cleanupStagedImages(owner).finally(() => {
       resolve(r);
     });
@@ -2422,6 +2437,8 @@ export class CodexAppServerDriver implements Driver {
         this.cb.onEvent({ kind: "question_request", requestId: id, questions: normalized.questions, requestSource: "provider_elicitation", ...ownership });
       }));
 
+    peer.onNotification("thread/status/changed", (p: Json) => this.background()?.hint(p?.threadId));
+    peer.onNotification("thread/closed", (p: Json) => this.background()?.hint(p?.threadId));
     peer.onNotification("skills/changed", () => this.refreshSkillCatalog());
     peer.onNotification("warning", (params: Json) => {
       if (this.disposed || this.peer !== transport) return;
@@ -2515,6 +2532,7 @@ export class CodexAppServerDriver implements Driver {
       if (decision) this.cb.onEvent({ kind: "review_decision", ...decision });
     });
     peer.onNotification("turn/started", (p: Json) => {
+      this.background()?.hint(p?.threadId);
       if (p?.threadId && p.threadId !== this.threadId) {
         if (this.subagentToolByThread.has(p.threadId)) {
           const turnId = p?.turn?.id;
@@ -2690,6 +2708,7 @@ export class CodexAppServerDriver implements Driver {
       this.cb.onSubscriptionUsage?.({ provider: "codex", kind: "sparse", payload });
     });
     peer.onNotification("turn/completed", (p: Json) => {
+      this.background()?.hint(p?.threadId);
       if (p?.threadId && p.threadId !== this.threadId) {
         if (this.subagentToolByThread.has(p.threadId)) {
           const turnId = typeof p?.turn?.id === "string" && p.turn.id ? p.turn.id : null;
@@ -2714,6 +2733,7 @@ export class CodexAppServerDriver implements Driver {
       this.completeRootTurn(p, this.promptGeneration, id);
     });
     peer.onNotification("turn/failed", (p: Json) => {
+      this.background()?.hint(p?.threadId);
       if (p?.threadId && p.threadId !== this.threadId) {
         if (this.subagentToolByThread.has(p.threadId)) {
           const turnId = typeof p?.turn?.id === "string" && p.turn.id ? p.turn.id : null;
@@ -3005,6 +3025,13 @@ export class CodexAppServerDriver implements Driver {
       }
       case "collabAgentToolCall":
         this.onCollabItem(item, completed, id, parentToolUseId);
+        if (completed && item.status === "completed" && threadId === item.senderThreadId &&
+            typeof threadId === "string" && ["spawnAgent", "resumeAgent", "sendInput"].includes(item.tool) &&
+            Array.isArray(item.receiverThreadIds)) {
+          for (const receiver of item.receiverThreadIds) {
+            if (boundedProviderCorrelationId(receiver)) this.background()?.bind(threadId, receiver);
+          }
+        }
         break;
     }
   }

@@ -106,6 +106,8 @@ const TABLE: readonly Row[] = [
   ["jobGroup", "missing_acknowledged", "Missing Result Acknowledged", "neutral"],
   ["jobGroup", "unverified", "Unverified", "neutral"],
   // Session header, background work
+  ["background_work", "provider_running", "Background Work Running", "info"],
+  ["background_work", "running", "Waiting on External Job", "info"],
   ["background_work", "orphaned", "Background Work Lost", "danger"],
   // Queued message (the transcript's pending bubbles and the composer's queue)
   ["queuedMessage", "pending", "Pending", "neutral"],
@@ -425,4 +427,11 @@ test("with only passive deliveries the first listed is shown (#2329)", () => {
   }));
   const shown = summary.conditions.filter((condition) => condition.kind === "background_delivery");
   assert.deepEqual(shown.map((condition) => condition.meta.label), ["Notification Pending"]);
+});
+
+test("provider activity does not promise a managed continuation or replace foreground work (#5291)", () => {
+  const source = { status: "idle", pendingApproval: null, backgroundWorkState: "provider_running" } as const;
+  assert.equal(sessionStatusSummary(source).conditions[0]?.meta.label, "Background Work Running");
+  assert.equal(sessionStatusSummary({ ...source, status: "running" }).conditions[0]?.meta.label, "Running");
+  assert.equal(sessionStatusSummary(source, { runnerOnline: false }).conditions.some(c => c.meta.label === "Background Work Running"), false);
 });
