@@ -5846,12 +5846,13 @@ export class SessionsService {
         // The runner can disconnect after the online preflight. Keep the durable row observable but
         // terminal instead of reporting that a launch was accepted when no runner owns it.
         if (cleanupUndelivered) {
+          const removalAudience = this.hub.captureSessionRemovalAudience?.(id);
           this.db.deleteSession(id);
           this.pruneSessionEphemeralState(id, "delete");
           // An undelivered review never ran: it settles, so it no longer holds its requester's one
           // active review, and stays on record.
           if (creationContext?.review) this.db.reviewSessions.abandon(id, "the review session could not be launched", Date.now(), false);
-          this.hub.sessionRemoved(id, true, session.projectId);
+          this.hub.sessionRemoved(id, true, session.projectId, removalAudience);
           if (session.parentSessionId) this.hub.sessionChangedById(session.parentSessionId);
           return fail("runner disconnected while launching the session", 409);
         }
@@ -23169,9 +23170,10 @@ export class SessionsService {
     if (this.hub.isRunnerOnline(session.runnerId)) {
       this.hub.sendToRunner(session.runnerId, { type: "delete_session", sessionId: session.id });
     }
+    const removalAudience = this.hub.captureSessionRemovalAudience?.(session.id);
     this.db.deleteSession(session.id);
     this.pruneSessionEphemeralState(session.id, "delete");
-    this.hub.sessionRemoved(session.id, true, session.projectId);
+    this.hub.sessionRemoved(session.id, true, session.projectId, removalAudience);
     this.publishCampaignAttentionTransition(campaignBefore);
     if (session.parentSessionId && session.parentSessionId !== campaignBefore?.id) {
       this.hub.sessionChangedById(session.parentSessionId);

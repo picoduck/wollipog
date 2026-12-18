@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { test } from "node:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   RUNNER_COLD_SESSION_MAP_MAX_ENTRIES,
   RUNNER_RETAINED_RESUMABLE_CACHE_MAX_ENTRIES,
@@ -348,9 +350,154 @@ test("5,000-session runner dataset keeps SessionStore and SessionManager caches 
 
   // Removing a cold session outside the 1,024 hot set triggers accurate recount on next capacityState().
   store.remove("s_00000");
-  const internals = manager as unknown as { forgetCapacityInventorySession(id: string): void };
+  const internals = manager as unknown as {
+    forgetCapacityInventorySession(id: string): void;
+    noteCreatedCapacityInventorySession(id: string): void;
+    refreshCapacityInventorySession(id: string): void;
+  };
   internals.forgetCapacityInventorySession("s_00000");
   const afterRemove = manager.capacityState();
   assert.equal(afterRemove.dimensions?.retainedSessions.used, totalSessions - 1);
   assert.equal(afterRemove.dimensions?.parkedSessions, totalSessions - 1);
+
+  // CR-1.5: consecutive brand-new session launches update exact counts without triggering full rescans.
+  let listScans = 0;
+  const originalListSessions = store.listSessions.bind(store);
+  store.listSessions = () => {
+    listScans += 1;
+    return originalListSessions();
+  };
+  for (let i = 0; i < 3; i++) {
+    const newId = `s_new_launch_${i}`;
+    store.create(makeMeta(newId, { status: "running", agentSessionId: null }));
+    internals.noteCreatedCapacityInventorySession(newId);
+    store.patchMeta(newId, { agentSessionId: `thread_${newId}` });
+    store.flush(newId);
+    internals.refreshCapacityInventorySession(newId);
+    const cap = manager.capacityState();
+    assert.equal(cap.dimensions?.retainedSessions.used, totalSessions + i);
+    assert.equal(cap.dimensions?.parkedSessions, totalSessions + i);
+  }
+  assert.equal(listScans, 0, "new session creations never trigger full inventory rescans");
+});
+
+test("SessionStore keeps a locked session pinned when refreshLock times out on a contended guard (CR-1.4)", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-store-refresh-pin-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const store = new SessionStore(root, undefined, undefined, false, { meta: 2 });
+  for (const id of ["s0", "s1", "s2", "s3"]) {
+    store.create(makeMeta(id, { status: "stopped" }));
+  }
+  assert.equal(store.acquireLock("s0", "runner-1"), true);
+  store.readMeta("s0");
+
+  // Install a live guard held by another live PID (our own PID with a foreign token isn't broken unless
+  // breakAbandonedLockGuards=true; breakAbandonedLockGuards=false fails closed on any existing guard).
+  const guardPath = join(root, "s0", "lock.guard");
+  writeFileSync(guardPath, JSON.stringify({ pid: process.pid, start: "foreign", token: "live-guard" }));
+  try {
+    assert.equal(store.refreshLock("s0", "runner-1"), false, "guard contention causes refreshLock timeout");
+    assert.equal(store.ownsLock("s0", "runner-1"), true, "writer still owns the lock on disk");
+
+    // Apply cache pressure beyond meta limit=2: s0 must stay pinned.
+    for (const id of ["s1", "s2", "s3"]) store.readMeta(id);
+    const privateStore = store as unknown as { cache: Map<string, unknown> };
+    assert.equal(privateStore.cache.has("s0"), true, "locked session stays pinned despite transient refresh timeout");
+  } finally {
+    rmSync(guardPath, { force: true });
+  }
+
+  // Once released, the session unpins and caches stay bounded.
+  store.releaseLock("s0", "runner-1");
+  assert.equal(store.cacheStats().pinnedSessions, 0);
+  assert.ok(store.cacheStats().meta <= 2);
+});
+
+test("5,000-session runner process-level forced-GC retained-byte reduction and RSS envelope (CR-1.6)", (t) => {
+  const dir = dirname(fileURLToPath(import.meta.url));
+  const root = mkdtempSync(join(tmpdir(), "wollipog-runner-gc-5k-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const script = `
+    import { join } from "node:path";
+    import { SessionStore } from ${JSON.stringify(join(dir, "session-store.ts"))};
+    import { SessionManager } from ${JSON.stringify(join(dir, "session-manager.ts"))};
+
+    const N = 5000;
+    const root = ${JSON.stringify(root)};
+    const makeMeta = (i) => ({
+      sessionId: "s_" + String(i).padStart(5, "0"),
+      agentId: "codex-native", workspaceId: "repo", repoPath: "/repo",
+      worktreePath: "/repo/.wt/s_" + i, driver: "codex", command: "codex", args: ["--model", "o3"], env: {},
+      context: { kind: "native" }, agentSessionId: "thread_" + i, status: "stopped",
+      title: "Historical session " + i, config: { model: "default" }, tokensIn: 12000,
+      tokensOut: 4000, costUsd: 0.12, preview: ("Summary for session " + i + " ").repeat(8),
+      pendingApproval: null, seq: 10, createdAt: 1000 + i, updatedAt: 1000 + i,
+    });
+    const seed = new SessionStore(join(root, "sessions"));
+    for (let i = 0; i < N; i++) seed.create(makeMeta(i));
+
+    global.gc();
+    const baselineRss = process.memoryUsage().rss;
+    const h0 = process.memoryUsage().heapUsed;
+    const unboundedStore = new SessionStore(join(root, "sessions"), undefined, undefined, false, { meta: 10000 });
+    unboundedStore.forEachSessionMeta(() => {});
+    const unbSet1 = new Set();
+    const unbSet2 = new Set();
+    for (let i = 0; i < N; i++) {
+      const id = "s_" + String(i).padStart(5, "0");
+      unbSet1.add(id);
+      unbSet2.add(id);
+    }
+    global.gc();
+    const unboundedColdBytes = Math.max(1, process.memoryUsage().heapUsed - h0);
+    unbSet1.clear();
+    unbSet2.clear();
+
+    global.gc();
+    const h1 = process.memoryUsage().heapUsed;
+    const boundedStore = new SessionStore(join(root, "sessions"));
+    const mgr = new SessionManager(
+      () => {}, () => {}, boundedStore, "runner-gc",
+      () => ({ command: "codex", args: [], env: {} }),
+      () => { throw new Error("unexpected spawn"); },
+      join(root, "state"),
+    );
+    boundedStore.forEachSessionMeta(() => {});
+    mgr.capacityState();
+    global.gc();
+    const afterMem = process.memoryUsage();
+    const boundedColdBytes = Math.max(1, afterMem.heapUsed - h1);
+    const rssDeltaBytes = Math.max(0, afterMem.rss - baselineRss);
+    console.log(JSON.stringify({
+      unboundedColdBytes,
+      boundedColdBytes,
+      reductionRatio: unboundedColdBytes / boundedColdBytes,
+      rssDeltaBytes,
+    }));
+    mgr.shutdownAll();
+  `;
+  const output = execFileSync(process.execPath, ["--expose-gc", "--import", "tsx", "-e", script], {
+    encoding: "utf8",
+    timeout: 60_000,
+  });
+  const metrics = JSON.parse(output.trim().split("\n").at(-1)!) as {
+    unboundedColdBytes: number;
+    boundedColdBytes: number;
+    reductionRatio: number;
+    rssDeltaBytes: number;
+  };
+  assert.ok(
+    metrics.reductionRatio >= 5,
+    `expected >= 5x retained-byte reduction on 5,000 sessions, got ${metrics.reductionRatio.toFixed(2)}x (${metrics.unboundedColdBytes} -> ${metrics.boundedColdBytes})`,
+  );
+  assert.ok(
+    metrics.boundedColdBytes < 10 * 1024 * 1024,
+    `expected bounded cold-cache heap < 10 MiB, got ${(metrics.boundedColdBytes / 1048576).toFixed(2)} MiB`,
+  );
+  assert.ok(
+    metrics.rssDeltaBytes < 100 * 1024 * 1024,
+    `expected steady-state RSS delta < 100 MiB, got ${(metrics.rssDeltaBytes / 1048576).toFixed(2)} MiB`,
+  );
 });

@@ -2604,6 +2604,28 @@ export class SessionManager {
     }
   }
 
+  private noteCreatedCapacityInventorySession(sessionId: string): void {
+    if (!this.capacityInventoryInitialized) return;
+    const meta = this.store.readMeta(sessionId);
+    const retained = !!meta && !this.store.isDeleted(sessionId) &&
+      !!meta.agentSessionId && canResumeSession(meta);
+    const previous = this.retainedResumableKnown.get(sessionId);
+    const isLiveCapacitySession = (id: string): boolean => this.active.has(id) || this.closing.has(id);
+    const evicted = this.setBoundedSessionMap(
+      this.retainedResumableKnown,
+      sessionId,
+      retained,
+      RUNNER_RETAINED_RESUMABLE_CACHE_MAX_ENTRIES,
+      isLiveCapacitySession,
+    );
+    if (evicted) this.retainedResumableComplete = false;
+    if (previous === undefined) {
+      if (retained) this.retainedResumableCount += 1;
+    } else {
+      this.retainedResumableCount = Math.max(0, this.retainedResumableCount + (retained ? 1 : 0) - (previous ? 1 : 0));
+    }
+  }
+
   private refreshCapacityInventorySession(sessionId: string): void {
     if (!this.capacityInventoryInitialized) return;
     const meta = this.store.readMeta(sessionId);
@@ -2937,6 +2959,7 @@ export class SessionManager {
     }
     if (spec.campaignBudgetDispatch) {
       const now = Date.now();
+      const existed = this.store.has(spec.sessionId);
       // Persist before asynchronous preparation so a runner crash can return zero-spend capacity
       // on reconnect too. startGeneration replaces this record and clears the checkpoint before
       // any provider can start, so a paid or ambiguous launch cannot replay the zero-spend receipt.
@@ -2949,6 +2972,8 @@ export class SessionManager {
         campaignBudgetCheckpoint: { generation: spec.campaignBudgetDispatch.generation, historyEpoch: 0, throughSeq: 0, costUsd: 0 },
         review: { ...spec.review!, checkout: spec.workspacePath, launchOwner: this.lockOwner, preparing: true },
       });
+      if (!existed) this.noteCreatedCapacityInventorySession(spec.sessionId);
+      else this.refreshCapacityInventorySession(spec.sessionId);
     }
     const driver = spec.driver;
     if (!this.reviewSessions || authorizationError || spec.useWorktree || (spec.context && spec.context.kind !== "native") ||
@@ -8529,8 +8554,10 @@ export class SessionManager {
       createdAt: descriptor.createdAt,
       updatedAt: now,
     };
+    const existed = this.store.has(sessionId);
     this.store.create(meta);
-    this.refreshCapacityInventorySession(sessionId);
+    if (!existed) this.noteCreatedCapacityInventorySession(sessionId);
+    else this.refreshCapacityInventorySession(sessionId);
     this.log(`adopted external session ${sessionId} (${descriptor.driver} ${descriptor.agentSessionId})`);
     this.recoverOrphanedWork(sessionId, false);
     return true;
@@ -9257,7 +9284,9 @@ export class SessionManager {
       // The serialized row transition is the cleanup linearization point. A Restart that
       // supersedes us before this callback preserves the adopted Pi row and copy; after this write,
       // later launches see cleanup-pending state rather than inheriting a directory we may remove.
+      const existed = this.store.has(spec.sessionId);
       this.store.create(meta);
+      if (!existed) this.noteCreatedCapacityInventorySession(spec.sessionId);
       if (restartBackground && (restartBackground.killed.length || restartBackground.delivering.length ||
           restartBackground.undeliverable.length)) {
         this.emitEvent(spec.sessionId, {
@@ -19656,8 +19685,10 @@ export class SessionManager {
           source: "legacy",
         };
         target.worktrees = [targetWorktree];
+        const existed = this.store.has(targetSessionId);
         this.store.create(target);
-        this.refreshCapacityInventorySession(targetSessionId);
+        if (!existed) this.noteCreatedCapacityInventorySession(targetSessionId);
+        else this.refreshCapacityInventorySession(targetSessionId);
         this.store.appendEvent(targetSessionId, { kind: "conversation_forked", sourceSessionId, turn,
           handoff: { sourceAgent: source.agentId ?? source.driver, destinationAgent: handoff.agent.id, disclosure: handoffDraft.disclosure } }, now);
         const setup = await this.prepareWorktreeSetup(target, targetWorktree, undefined, sourceSessionId, true);
@@ -20071,8 +20102,10 @@ export class SessionManager {
         createdAt: now,
         updatedAt: now,
       };
+      const existed = this.store.has(targetSessionId);
       this.store.create(target);
-      this.refreshCapacityInventorySession(targetSessionId);
+      if (!existed) this.noteCreatedCapacityInventorySession(targetSessionId);
+      else this.refreshCapacityInventorySession(targetSessionId);
       const sourceEvents = this.store.readEvents(sourceSessionId);
       const cutoffSeq = point.eventSeq ?? sourceEvents.find(
         (event) => event.payload.kind === "conversation_checkpoint" && event.payload.turn === turn,

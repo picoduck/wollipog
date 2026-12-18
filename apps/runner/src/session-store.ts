@@ -5048,7 +5048,7 @@ export class SessionStore {
         }
       }) ?? false;
       if (refreshed) this.activeLocks.set(id, owner);
-      else if (this.activeLocks.get(id) === owner) {
+      else if (this.activeLocks.get(id) === owner && !this.ownsLock(id, owner)) {
         this.activeLocks.delete(id);
         this.evictOverLimitCaches();
       }

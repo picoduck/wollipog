@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
-import type { ControlPlaneToUi } from "@wollipog/protocol";
+import { fileURLToPath } from "node:url";
+import { PROTOCOL_VERSION, type ControlPlaneToRunner, type ControlPlaneToUi } from "@wollipog/protocol";
 import {
   ControlPlaneDb,
   MAX_PREPARED_ARRAY_STATEMENTS,
@@ -357,4 +360,323 @@ test("5,000-session control-plane dataset avoids archived preloading, keeps cach
   assert.equal(archivedCount, 4_980);
 
   db.close();
+});
+
+test("Hub preserves session_removed delivery at visibleSessionIds overflow without weakening scoped authorization (CR-1.1)", () => {
+  const db = ControlPlaneDb.open(":memory:");
+  registerRunner(db);
+  const local = db.localIdentityContext();
+  const viewer = db.createIdentityMember({
+    userId: "usr_viewer",
+    displayName: "Viewer",
+    organizationId: local.organizationId,
+    role: "viewer",
+    now: 1,
+  });
+  const ownerScope = { organizationId: local.organizationId, owner: { kind: "user" as const, userId: local.userId } };
+  const orgScope = { organizationId: local.organizationId, owner: { kind: "organization" as const, organizationId: local.organizationId } };
+
+  db.createSession({
+    id: "s_first_private",
+    runnerId: "runner-1",
+    workspaceId: "ws-1",
+    agentId: "codex",
+    title: "Private First",
+    useWorktree: false,
+    driver: "codex",
+    config: {},
+    scope: ownerScope,
+    now: 2,
+  });
+  db.createSession({
+    id: "s_second_org",
+    runnerId: "runner-1",
+    workspaceId: "ws-1",
+    agentId: "codex",
+    title: "Org Second",
+    useWorktree: false,
+    driver: "codex",
+    config: {},
+    scope: orgScope,
+    now: 3,
+  });
+
+  const hub = new Hub(db, { maxUiVisibleSessionIds: 1 });
+  const ownerSent: ControlPlaneToUi[] = [];
+  const viewerSent: ControlPlaneToUi[] = [];
+  const ownerSocket: Socket = { send: (data) => ownerSent.push(JSON.parse(data) as ControlPlaneToUi) };
+  const viewerSocket: Socket = { send: (data) => viewerSent.push(JSON.parse(data) as ControlPlaneToUi) };
+  const ownerPrincipal = {
+    kind: "human" as const,
+    actorId: local.userId,
+    userId: local.userId,
+    userName: "Owner",
+    organizationId: local.organizationId,
+    organizationName: local.organizationName,
+    role: "owner" as const,
+    deviceId: null,
+    localBootstrap: true,
+  };
+  const viewerPrincipal = {
+    kind: "human" as const,
+    actorId: viewer.userId,
+    userId: viewer.userId,
+    userName: viewer.userName,
+    organizationId: local.organizationId,
+    organizationName: local.organizationName,
+    role: "viewer" as const,
+    deviceId: null,
+    localBootstrap: false,
+  };
+  assert.equal(hub.addUiClient(ownerSocket, { deviceId: null, principal: ownerPrincipal, close: () => {} }), true);
+  assert.equal(hub.addUiClient(viewerSocket, { deviceId: null, principal: viewerPrincipal, close: () => {} }), true);
+  ownerSent.length = 0;
+  viewerSent.length = 0;
+
+  // Delete s_first_private (which was evicted from owner's 1-entry visibleSessionIds by s_second_org).
+  const svc = new SessionsService(db, hub, { info: () => {}, warn: () => {}, error: () => {} });
+  assert.equal(svc.delete("s_first_private").ok, true);
+
+  assert.equal(
+    ownerSent.some((m) => m.type === "session_removed" && m.sessionId === "s_first_private"),
+    true,
+    "authorized dashboard still receives session_removed after visibleSessionIds overflow",
+  );
+  assert.equal(
+    viewerSent.some((m) => m.type === "session_removed" && m.sessionId === "s_first_private"),
+    false,
+    "unauthorized scoped viewer never receives session_removed for a private session",
+  );
+  db.close();
+});
+
+test("Legacy dashboards keep Someday sessions hidden and reveal them accurately at hidden-ID overflow (CR-1.2)", () => {
+  const db = ControlPlaneDb.open(":memory:");
+  registerRunner(db);
+  const local = db.localIdentityContext();
+  for (const id of ["s_som_1", "s_som_2"]) {
+    db.createSession({
+      id,
+      runnerId: "runner-1",
+      workspaceId: "ws-1",
+      agentId: "codex",
+      title: id,
+      useWorktree: false,
+      driver: "codex",
+      config: {},
+      now: 10,
+    });
+    const setRes = db.setSessionReminder({
+      sessionId: id,
+      userId: local.userId,
+      scheduleKind: "someday",
+      originalExpression: "someday",
+      wakePolicy: "until_activity",
+      now: 20,
+    });
+    assert.equal(setRes.kind, "updated");
+  }
+
+  const hub = new Hub(db, { maxUiHiddenReminderSessionIds: 1 });
+  const legacySent: ControlPlaneToUi[] = [];
+  const legacySocket: Socket = { send: (data) => legacySent.push(JSON.parse(data) as ControlPlaneToUi) };
+  assert.equal(hub.addUiClient(legacySocket, { deviceId: null, uiProtocolVersion: 170, close: () => {} }), true);
+  legacySent.length = 0;
+
+  // s_som_1 was evicted from the 1-entry hidden set, yet its Someday reminder is still pending in DB:
+  // an ordinary session upsert must stay suppressed on the legacy dashboard.
+  hub.sessionChangedById("s_som_1", false);
+  assert.equal(legacySent.length, 0, "evicted Someday session stays suppressed while reminder is pending");
+
+  // Removing the reminder must reveal s_som_1 via session_upsert.
+  const removed = db.removeSessionReminder("s_som_1", local.userId);
+  assert.equal(removed.kind, "removed");
+  hub.sessionReminderRemoved(local.userId, "s_som_1");
+  assert.equal(
+    legacySent.some((m) => m.type === "session_upsert" && m.session.id === "s_som_1"),
+    true,
+    "removing a pending Someday reminder reveals the evicted session",
+  );
+
+  // Re-add Someday reminder on s_som_1 to evict s_som_2, then reschedule s_som_2 to timed and verify reveal.
+  db.setSessionReminder({
+    sessionId: "s_som_1",
+    userId: local.userId,
+    scheduleKind: "someday",
+    originalExpression: "someday",
+    wakePolicy: "until_activity",
+    now: 30,
+  });
+  hub.sessionReminderChanged(local.userId, db.getSessionReminder("s_som_1", local.userId)!);
+  legacySent.length = 0;
+
+  db.setSessionReminder({
+    sessionId: "s_som_2",
+    userId: local.userId,
+    scheduleKind: "timed",
+    scheduledFor: 99_999,
+    timeZone: "UTC",
+    originalExpression: "tomorrow",
+    wakePolicy: "until_activity",
+    now: 40,
+  });
+  hub.sessionReminderChanged(local.userId, db.getSessionReminder("s_som_2", local.userId)!);
+  assert.deepEqual(
+    legacySent.map((m) => m.type),
+    ["session_upsert", "session_reminder_upsert"],
+    "rescheduling an evicted Someday reminder to timed reveals the session before the timed reminder",
+  );
+  db.close();
+});
+
+test("Cold archived sessions still sync runner project memory on Project move and Project deletion (CR-1.3)", () => {
+  const db = ControlPlaneDb.open(":memory:");
+  registerRunner(db);
+  const projectA = db.listProjects(true)[0]!;
+  const locationA = projectA.locations[0]!;
+  const projectB = db.createProject({ name: "Project B", now: 5 });
+
+  db.createSession({
+    id: "s_cold_archived",
+    runnerId: "runner-1",
+    workspaceId: "ws-1",
+    agentId: "codex",
+    title: "Cold Archived",
+    useWorktree: false,
+    driver: "codex",
+    config: {},
+    now: 10,
+  });
+  db.updateSessionStatus("s_cold_archived", "completed", 11);
+  db.setSessionArchived("s_cold_archived", true, 12);
+
+  // Construct Hub AFTER archival so s_cold_archived is absent from sessionProjectState.
+  const hub = new Hub(db);
+  assert.equal(hub.cacheStats().sessionProjectState, 0);
+
+  const runnerFrames: ControlPlaneToRunner[] = [];
+  hub.attachRunner(
+    "runner-1",
+    { send: (data) => runnerFrames.push(JSON.parse(data) as ControlPlaneToRunner) },
+    PROTOCOL_VERSION,
+  );
+
+  // Move Location from Project A to Project B and notify via management route path.
+  const moved = db.moveProjectLocation(locationA.id, projectB.id, 20);
+  assert.ok(moved);
+  hub.sessionChangedById("s_cold_archived");
+
+  const moveSync = [...runnerFrames].reverse().find(
+    (m): m is Extract<ControlPlaneToRunner, { type: "set_session_project_memory" }> =>
+      m.type === "set_session_project_memory" && m.sessionId === "s_cold_archived",
+  );
+  assert.ok(moveSync, "runner received set_session_project_memory on Project move");
+  assert.equal(moveSync.projectMemory.projectId, projectB.id);
+
+  // Delete Project B (setting archived session's projectId to null) from a fresh Hub without cached state.
+  const freshHub = new Hub(db);
+  runnerFrames.length = 0;
+  freshHub.attachRunner(
+    "runner-1",
+    { send: (data) => runnerFrames.push(JSON.parse(data) as ControlPlaneToRunner) },
+    PROTOCOL_VERSION,
+  );
+  const deletedProject = db.deleteProject(projectB.id, 30);
+  assert.ok(deletedProject);
+  for (const sessionId of deletedProject.sessionIds) freshHub.sessionChangedById(sessionId);
+
+  const deleteSync = [...runnerFrames].reverse().find(
+    (m): m is Extract<ControlPlaneToRunner, { type: "set_session_project_memory" }> =>
+      m.type === "set_session_project_memory" && m.sessionId === "s_cold_archived",
+  );
+  assert.ok(deleteSync, "runner received set_session_project_memory on Project deletion");
+  assert.equal(deleteSync.projectMemory.projectId, null);
+  assert.equal(projectA.id !== projectB.id, true);
+
+  db.close();
+});
+
+test("5,000-session control-plane process-level forced-GC retained-byte reduction and RSS envelope (CR-1.6)", () => {
+  const dir = dirname(fileURLToPath(import.meta.url));
+  const script = `
+    import { ControlPlaneDb } from ${JSON.stringify(join(dir, "db.ts"))};
+    import { Hub } from ${JSON.stringify(join(dir, "hub.ts"))};
+    import { SessionsService } from ${JSON.stringify(join(dir, "sessions.ts"))};
+
+    const N = 5000, ACTIVE = 20;
+    const db = ControlPlaneDb.open(":memory:");
+    db.registerRunner({
+      runnerId: "runner-1", hostname: "host", os: "linux", version: "1",
+      workspaces: [{ id: "ws-1", name: "repo", path: "/repo" }],
+      agents: [{ id: "codex", name: "Codex", command: "codex", args: [], env: {}, driver: "codex" }],
+    }, 1);
+    const project = db.listProjects(true)[0];
+    const location = project.locations[0];
+    const raw = db.raw();
+    const local = db.localIdentityContext();
+    const ins = raw.prepare("INSERT INTO sessions (id, runner_id, workspace_id, project_id, project_location_id, agent_id, title, use_worktree, driver, status, archived, archived_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)");
+    const own = raw.prepare("INSERT INTO session_ownership (session_id, organization_id, owner_kind, owner_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)");
+    raw.exec("BEGIN");
+    for (let i = 0; i < N; i++) {
+      const id = "s_" + String(i).padStart(5, "0");
+      const active = i < ACTIVE;
+      ins.run(id, "runner-1", "ws-1", project.id, location.id, "codex", "Session " + id, "codex", active ? "running" : "stopped", active ? 0 : 1, active ? null : 1000 + i, 1000 + i, 1000 + i);
+      own.run(id, local.organizationId, "organization", local.organizationId, 1000 + i, 1000 + i);
+    }
+    raw.exec("COMMIT");
+
+    global.gc();
+    const baselineRss = process.memoryUsage().rss;
+    const h0 = process.memoryUsage().heapUsed;
+    const oldProjectMap = new Map();
+    const oldParentMap = new Map();
+    for (const s of db.listSessions({ includeArchived: true })) {
+      oldProjectMap.set(s.id, (s.projectId ?? "") + "\\u0000" + (s.archived ? 1 : 0) + "\\u00000\\u0000" + (s.projectLocationId ?? ""));
+      oldParentMap.set(s.id, !s.archived && s.status === "running");
+    }
+    global.gc();
+    const unboundedColdBytes = Math.max(1, process.memoryUsage().heapUsed - h0);
+    oldProjectMap.clear();
+    oldParentMap.clear();
+
+    global.gc();
+    const h1 = process.memoryUsage().heapUsed;
+    const hub = new Hub(db);
+    const svc = new SessionsService(db, hub, { info: () => {}, warn: () => {}, error: () => {} });
+    global.gc();
+    const afterMem = process.memoryUsage();
+    const boundedColdBytes = Math.max(1, afterMem.heapUsed - h1);
+    const rssDeltaBytes = Math.max(0, afterMem.rss - baselineRss);
+    console.log(JSON.stringify({
+      unboundedColdBytes,
+      boundedColdBytes,
+      reductionRatio: unboundedColdBytes / boundedColdBytes,
+      rssDeltaBytes,
+      hubStats: hub.cacheStats(),
+      svcStats: svc.ephemeralCacheStats(),
+    }));
+    db.close();
+  `;
+  const output = execFileSync(process.execPath, ["--expose-gc", "--import", "tsx", "-e", script], {
+    encoding: "utf8",
+    timeout: 60_000,
+  });
+  const metrics = JSON.parse(output.trim().split("\n").at(-1)!) as {
+    unboundedColdBytes: number;
+    boundedColdBytes: number;
+    reductionRatio: number;
+    rssDeltaBytes: number;
+  };
+  assert.ok(
+    metrics.reductionRatio >= 5,
+    `expected >= 5x retained-byte reduction on 5,000 sessions, got ${metrics.reductionRatio.toFixed(2)}x (${metrics.unboundedColdBytes} -> ${metrics.boundedColdBytes})`,
+  );
+  assert.ok(
+    metrics.boundedColdBytes < 5 * 1024 * 1024,
+    `expected bounded cold-cache heap < 5 MiB, got ${(metrics.boundedColdBytes / 1048576).toFixed(2)} MiB`,
+  );
+  assert.ok(
+    metrics.rssDeltaBytes < 150 * 1024 * 1024,
+    `expected steady-state RSS delta < 150 MiB, got ${(metrics.rssDeltaBytes / 1048576).toFixed(2)} MiB`,
+  );
 });

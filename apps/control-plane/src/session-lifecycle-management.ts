@@ -272,8 +272,9 @@ export function createSessionLifecycleManagement(deps: {
       hub.sendToRunner(source.runnerId, { type: "delete_session", sessionId: cleanupTargetSessionId });
       const existingTarget = db.getSession(cleanupTargetSessionId);
       if (existingTarget) {
+        const removalAudience = hub.captureSessionRemovalAudience?.(cleanupTargetSessionId);
         db.deleteSession(cleanupTargetSessionId);
-        hub.sessionRemoved(cleanupTargetSessionId, true, existingTarget.projectId);
+        hub.sessionRemoved(cleanupTargetSessionId, true, existingTarget.projectId, removalAudience);
       }
     }
     const message = err instanceof Error ? err.message : String(err);
