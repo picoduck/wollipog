@@ -17,26 +17,29 @@ for (const [width, height, theme] of [[1440, 900, "dark"], [390, 844, "light"], 
           const rect = root.getBoundingClientRect();
           const actions = root.querySelector(".history-access-actions");
           const buttons = Array.from(actions?.children ?? [], el => el.getBoundingClientRect());
-          const controls = panel ? [...panel.querySelectorAll(".btn, select, summary")] : [root];
+          const controls = panel ? [...panel.querySelectorAll(".btn, .ui-select-trigger, .ui-select-option, summary")] : [root];
           const context = document.createElement("canvas").getContext("2d")!;
-          function luminance(color: string) {
-            context.fillStyle = color;
-            context.fillRect(0, 0, 1, 1);
+          function luminance(colors: string[]) {
+            context.clearRect(0, 0, 1, 1);
+            for (const color of colors) {
+              context.fillStyle = color;
+              context.fillRect(0, 0, 1, 1);
+            }
             const [r, g, b] = Array.from(context.getImageData(0, 0, 1, 1).data, c => {
               const n = c / 255;
               return n <= 0.04045 ? n / 12.92 : ((n + 0.055) / 1.055) ** 2.4;
             });
             return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
           }
-          function contrast(a: string, b: string) {
-            const x = luminance(a), y = luminance(b);
+          function contrast(a: string, b: string[]) {
+            const x = luminance([...b, a]), y = luminance(b);
             return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05);
           }
-          function background(element: Element): string {
-            const color = getComputedStyle(element).backgroundColor;
-            return color === "rgba(0, 0, 0, 0)" && element.parentElement ? background(element.parentElement) : color;
+          function background(element: Element): string[] {
+            // Selected options tint their opaque menu with a translucent accent.
+            return [...(element.parentElement ? background(element.parentElement) : []), getComputedStyle(element).backgroundColor];
           }
-          const labels = [root, ...root.querySelectorAll("dt, dd, p, span, summary, .btn, select, .history-access-record")];
+          const labels = [root, ...root.querySelectorAll("dt, dd, p, span, summary, .btn, .ui-select-trigger, .history-access-record")];
           const sizes = controls.map(el => el.getBoundingClientRect());
           return {
             target: Math.min(...sizes.flatMap(box => [box.width, box.height])),
@@ -45,7 +48,7 @@ for (const [width, height, theme] of [[1440, 900, "dark"], [390, 844, "light"], 
             font: Math.min(...labels.map(el => parseFloat(getComputedStyle(el).fontSize))),
             offset: panel ? Math.abs(rect.x + rect.width / 2 - innerWidth / 2) : null,
             text: Math.min(...labels.map(el => contrast(getComputedStyle(el).color, background(el)))),
-            edge: Math.min(...controls.filter(el => !el.matches("summary")).map(el =>
+            edge: Math.min(...controls.filter(el => !el.matches("summary, .ui-select-option")).map(el =>
               contrast(getComputedStyle(el).borderTopColor, background(el.parentElement!)))),
           };
         });
@@ -101,7 +104,13 @@ for (const [width, height, theme] of [[1440, 900, "dark"], [390, 844, "light"], 
       const pane = page.locator(".inbox-list-pane");
       const opener = page.getByRole("button", { name: "Historical Evidence 7 Pending" });
       const dialog = page.getByRole("dialog", { name: "Historical Evidence" });
-      const select = dialog.getByRole("combobox");
+      const select = async (index: number) => {
+        await dialog.getByRole("button", { name: /Evidence Request/ }).click();
+        const option = page.getByRole("option", { name: new RegExp("^" + index + " of 8") });
+        await expect(option).toBeVisible();
+        if (index === 2) await capture("picker");
+        await option.click();
+      };
       await expectFullyInViewport(opener);
       await expectFullyInViewport(pane.getByText("Alpha Session", { exact: true }).first());
       await expectNoHorizontalOverflow(pane);
@@ -114,12 +123,12 @@ for (const [width, height, theme] of [[1440, 900, "dark"], [390, 844, "light"], 
       await dialog.locator("summary").click();
       await expect(dialog.locator(".history-access-record > strong")).toHaveCount(8);
       await expectNoHorizontalOverflow(dialog);
-      await select.selectOption("read-1");
+      await select(2);
       await expect(dialog).toContainText("Selected Screenshot");
       await expect(dialog).toContainText("OpenAI");
       await expect(dialog).toContainText(evidence.sha256);
       await capture("image");
-      await select.selectOption("read-3");
+      await select(4);
       await expect(dialog).toContainText("Check-archived-approval-");
       await expectNoHorizontalOverflow(dialog);
       for (const action of ["Allow Once", "Allow for This Session", "Deny", "Never Allow"]) {
@@ -131,7 +140,7 @@ for (const [width, height, theme] of [[1440, 900, "dark"], [390, 844, "light"], 
         await expectFullyInViewport(dialog.getByText(evidence.sha256, { exact: true }));
         await capture("records");
       }
-      await select.selectOption("read-2");
+      await select(3);
       await expect(dialog.getByRole("alert")).toContainText("unavailable");
       await expect(dialog.getByRole("button", { name: "Allow Once" })).toHaveCount(0);
       await capture("unavailable");
@@ -147,7 +156,7 @@ for (const [width, height, theme] of [[1440, 900, "dark"], [390, 844, "light"], 
       await capture("allowed");
       await dialog.getByRole("button", { name: "Done" }).click();
       await opener.click();
-      await select.selectOption("read-7");
+      await select(8);
       const revoke = dialog.getByRole("button", { name: "Revoke Access" });
       await expectFullyInViewport(revoke);
       await dialogMotionSettled(page);

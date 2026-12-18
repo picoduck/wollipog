@@ -11944,7 +11944,8 @@ button.chip[aria-pressed="true"] { background: var(--surface-selected); }
 .history-access-open { justify-content: space-between; }
 .history-access .modal-body { overflow-wrap: anywhere; }
 .history-access .modal-body > * { flex: none; margin: 0; }
-.history-access select { width: 100%; min-height: var(--queue-action-h); }
+.history-access .ui-select-trigger,
+.history-access .ui-select-option { min-height: var(--queue-action-h); }
 .history-access dl {
   display: grid;
   grid-template-columns: minmax(0, auto) minmax(0, 1fr);
@@ -11958,7 +11959,7 @@ button.chip[aria-pressed="true"] { background: var(--surface-selected); }
   color: var(--text);
   font-weight: var(--weight-semibold);
 }
-.history-access-record { margin-block-start: var(--space-2); }
+.history-access-record { margin-top: var(--space-2); }
 .history-access-actions {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

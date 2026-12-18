@@ -2,6 +2,17 @@ import { expect, test } from "@playwright/test";
 import { installInboxFixture } from "./inbox-production-fixture.js";
 import { encodeResourceId } from "../src/navigation.js";
 
+test("a failed owner notice download keeps the Sessions list usable @production", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await installInboxFixture(page);
+  await page.route("**/assets/HistoricalEvidenceAccess-*.js", route => route.abort("internetdisconnected"));
+  await page.goto("/index.html");
+  await expect(page.getByText("Historical Evidence Couldn't Be Shown")).toBeVisible();
+  await page.getByRole("button", { name: /Synthetic Session 10\b/ }).click();
+  await expect(page.getByRole("grid", { name: "Sessions" })).toHaveAttribute("aria-activedescendant",
+    `inbox-session-${encodeResourceId("synthetic-10")}`);
+});
+
 test("a failed lazy reader keeps the desktop Sessions grid and navigation operable @production", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await installInboxFixture(page);

@@ -1,6 +1,4 @@
 import { LruMap } from "../lru-map.js";
-import { CampaignClosureReports } from "./CampaignClosureReports.js";
-import { HistoricalEvidenceAccess } from "./HistoricalEvidenceAccess.js";
 import type { AssistantThreadConfirmations } from "../assistant-confirmations.js";
 import { AssistantConfirmationsNotice } from "./AssistantConfirmationCard.js";
 import { lazy, Profiler, Suspense, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, memo, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
@@ -109,6 +107,7 @@ import { SessionsListSkeleton, SessionsPreviewSkeleton, SessionsSituationState }
 import { SessionsArrivalFailed, useSessionsArrivalWait } from "./SessionsStates.js";
 import { SessionPlaceholder } from "./SessionPlaceholder.js";
 import { LazySessionBoundary } from "./LazySessionBoundary.js";
+import { ErrorBoundary } from "./ErrorBoundary.js";
 import { sessionsSituation, sessionsSituationOffersNewSession, sessionsSyncingCount } from "../sessions-states.js";
 import { sessionsToRestore } from "../sessions-states.js";
 import { useOpenSearchPalette } from "./search-palette-context.js";
@@ -119,6 +118,8 @@ import { sessionReadingTarget } from "../focus-zones.js";
 import { INBOX_VIEW_PROBE, reportRenderProbe } from "./render-probe.js";
 
 const SessionDetail = lazy(() => import("./SessionDetail.js").then((module) => ({ default: module.SessionDetail })));
+const CampaignClosureReports = lazy(() => import("./CampaignClosureReports.js").then(module => ({ default: module.CampaignClosureReports })));
+const HistoricalEvidenceAccess = lazy(() => import("./HistoricalEvidenceAccess.js").then(module => ({ default: module.HistoricalEvidenceAccess })));
 
 const PROJECT_PIN_KEY = "wollipog.projects.pinned";
 const SEEN_DWELL_MS = 1_500;
@@ -2248,8 +2249,12 @@ export function InboxView({
                 asynchronously loaded recommendations cannot move the already rendered top rows. */}
             <div className="inbox-list-notices" ref={listNoticesRef}>
               <AssistantConfirmationsNotice waiting={assistantConfirmations} />
-              <CampaignClosureReports />
-              <HistoricalEvidenceAccess onFocusLost={focusListZone} />
+              <ErrorBoundary name="Campaign Closure Reports">
+                <Suspense fallback={null}><CampaignClosureReports /></Suspense>
+              </ErrorBoundary>
+              <ErrorBoundary name="Historical Evidence">
+                <Suspense fallback={null}><HistoricalEvidenceAccess onFocusLost={focusListZone} /></Suspense>
+              </ErrorBoundary>
               <SessionsListNotices
                 signIns={machineProviderLogins}
                 machineName={machineName}

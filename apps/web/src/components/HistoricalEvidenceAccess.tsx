@@ -4,6 +4,7 @@ import { useApi } from "../api-context.js";
 import { useOptionalStoreSelector } from "../store.js";
 import { startVisiblePolling } from "../visible-polling.js";
 import { Modal } from "./common.js";
+import { Select } from "./ui/ChoiceControls.js";
 import { useRemovedFocus } from "./useRemovedFocus.js";
 
 const outcomes: Record<HistoricalEvidenceChoice, string> = {
@@ -130,11 +131,10 @@ export function HistoricalEvidenceAccess({ onFocusLost }: { onFocusLost: () => v
           </>}
         </div>}>
       {message ? <p role="status">{message}</p> : error ? <p role="alert">{error}</p> : <>
-        {entries.length > 1 && <select aria-label="Evidence Request" disabled={busy} value={selected} onChange={e => open(e.target.value)}>
-          {entries.map((entry, index) => <option key={entry.id} value={entry.id}>
-            {index + 1} of {entries.length} · {entry.state === "pending" ? "Pending" : "Active"}
-          </option>)}
-        </select>}
+        {entries.length > 1 && <Select label="Evidence Request" disabled={busy} value={selected} onChange={open}
+          options={entries.map((entry, index) => ({
+            value: entry.id, label: `${index + 1} of ${entries.length} · ${entry.state === "pending" ? "Pending" : "Active"}`,
+          }))} />}
         {!online && <p role="alert">Reconnect to review this request.</p>}
         {preview ? <Selection key={selected} preview={preview} /> : <p role="status">Loading request…</p>}
       </>}
