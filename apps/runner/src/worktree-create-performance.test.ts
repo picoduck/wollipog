@@ -4,6 +4,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { performance } from "node:perf_hooks";
 import { test, type TestContext } from "node:test";
 import { captureWorktreeTree } from "./git-ops.js";
 import { SessionManager } from "./session-manager.js";
@@ -301,4 +302,163 @@ test("captureRollbackSnapshotDetails streams multi-chunk admin files asynchronou
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("worktreeRollbackWork detects staged-only index edits made while dirty tree capture runs", { skip: !haveGit() }, async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-5226-rollback-race-"));
+  const repo = join(root, "repo");
+  const wt = join(root, "linked");
+  const original = childProcess.execFile;
+  try {
+    initRepo(repo);
+    git(repo, "worktree", "add", "-qb", "linked", wt);
+    writeFileSync(join(wt, "setup-output.txt"), "created by setup\n");
+    const stagedOid = execFileSync("git", ["hash-object", "-w", "--stdin"], {
+      cwd: wt,
+      input: "staged only content\n",
+      encoding: "utf8",
+    }).trim();
+    const recorded = await captureRollbackSnapshot(wt);
+    assert.ok(recorded);
+
+    let stagedDuringAdd = false;
+    const wrapped = ((
+      file: string,
+      args?: readonly string[] | ExecFileOptions | ((...cbArgs: unknown[]) => void),
+      options?: ExecFileOptions | ((...cbArgs: unknown[]) => void),
+      callback?: (...cbArgs: unknown[]) => void,
+    ) => {
+      if (file === "git" && Array.isArray(args) && args[0] === "add" && args[1] === "-A" && !stagedDuringAdd) {
+        git(wt, "update-index", "--cacheinfo", `100644,${stagedOid},tracked.txt`);
+        stagedDuringAdd = true;
+      }
+      if (Array.isArray(args)) {
+        if (typeof options === "function") return original(file, args, options as never);
+        return original(file, args, options as ExecFileOptions, callback as never);
+      }
+      if (typeof args === "function") return original(file, args as never);
+      return original(file, args as ExecFileOptions, options as never);
+    }) as typeof childProcess.execFile;
+    t.mock.method(childProcess, "execFile", wrapped);
+    syncBuiltinESMExports();
+    t.after(() => {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    });
+
+    const result = await worktreeRollbackWork(wt, recorded);
+    assert.equal(stagedDuringAdd, true);
+    assert.equal(result.state, "changed");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("requestWorktree rejects activation when the newly created checkout disappears before commit", { skip: !haveGit() }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-5226-vanished-wt-"));
+  const repo = join(root, "repo");
+  let manager: SessionManager | undefined;
+  try {
+    initRepo(repo);
+    const harness = createSessionHarness(root, repo);
+    manager = harness.manager;
+
+    let removed = false;
+    await assert.rejects(
+      manager.requestWorktree(harness.sessionId, { baseRef: "HEAD", branch: "fix/vanished-during-activate" }, (phase) => {
+        if (phase !== "activating" || removed) return;
+        const listed = git(repo, "worktree", "list", "--porcelain");
+        const wtPath = [...listed.matchAll(/^worktree (.+)$/gmu)].at(-1)?.[1]?.trim();
+        assert.ok(wtPath && wtPath !== repo);
+        git(repo, "worktree", "remove", "--force", wtPath);
+        removed = true;
+      }),
+    );
+    assert.equal(removed, true);
+    assert.equal(harness.store.readMeta(harness.sessionId)?.worktreePath, null);
+  } finally {
+    manager?.shutdownAll();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("fetchRemoteDefaultBase shares the fetching_remote deadline across tracking-ref probe and fallback fetch", async (t) => {
+  let elapsed = 0;
+  t.mock.method(performance, "now", () => elapsed);
+  const fullOid = "a".repeat(40);
+  const mocked = ((
+    _file: string,
+    args: readonly string[],
+    options: ExecFileOptions,
+    callback: (error: Error | null, stdout: string, stderr: string) => void,
+  ) => {
+    queueMicrotask(() => {
+      if (args[0] === "ls-remote") {
+        elapsed += 90;
+        callback(null, `ref: refs/heads/main\tHEAD\n${fullOid}\tHEAD\n`, "");
+        return;
+      }
+      const timeout = Number(options.timeout ?? 0);
+      elapsed += args.includes("rev-parse") ? Math.min(40, timeout) : timeout;
+      callback(new Error("Git command timed out"), "", "");
+    });
+    return { stdin: null } as childProcess.ChildProcess;
+  }) as typeof childProcess.execFile;
+  t.mock.method(childProcess, "execFile", mocked);
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+
+  await assert.rejects(fetchRemoteDefaultBase("/repo", {}, "origin", { attempts: 1, stepMs: 100 }));
+  assert.ok(elapsed <= 200, `combined lookup + probe + fetch deadline exceeded at ${elapsed} ms`);
+});
+
+test("readRepositoryDefaultBranch ignores symbolic descendants of refs/remotes/<remote>/HEAD", { skip: !haveGit() }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-5226-head-descendant-"));
+  const repo = join(root, "repo");
+  try {
+    initRepo(repo);
+    git(repo, "update-ref", "refs/remotes/origin/main", "HEAD");
+    git(repo, "symbolic-ref", "refs/remotes/origin/HEAD/alias", "refs/remotes/origin/main");
+    assert.equal(await readRepositoryDefaultBranch(repo), undefined);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("captureRollbackSnapshot does not emit unhandledRejection when rev-parse/admin digest fails before ls-files settles", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-5226-no-unhandled-"));
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+  process.on("unhandledRejection", onUnhandled);
+  t.after(() => {
+    process.off("unhandledRejection", onUnhandled);
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const oid = "a".repeat(40);
+  const mocked = ((
+    _file: string,
+    args: readonly string[],
+    _options: ExecFileOptions,
+    callback: (error: Error | null, stdout: string, stderr: string) => void,
+  ) => {
+    if (args[0] === "ls-files") {
+      setTimeout(() => callback(null, "H tracked.txt\n", ""), 80);
+    } else if (args[0] === "rev-parse") {
+      queueMicrotask(() => callback(null, `${join(root, "missing-git-dir")}\n${oid}\n${oid}\n`, ""));
+    } else {
+      queueMicrotask(() => callback(null, "", ""));
+    }
+    return { stdin: null } as childProcess.ChildProcess;
+  }) as typeof childProcess.execFile;
+  t.mock.method(childProcess, "execFile", mocked);
+  syncBuiltinESMExports();
+
+  await assert.rejects(captureRollbackSnapshot(root));
+  assert.deepEqual(unhandled, [], "snapshot failures must not escape as unhandled rejections");
 });

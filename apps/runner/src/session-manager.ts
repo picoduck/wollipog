@@ -315,6 +315,7 @@ import {
   createRecoveredBranchWorktree,
   captureRollbackSnapshot,
   captureRollbackSnapshotDetails,
+  verifyWorktreeCheckoutPresent,
   clearWorktreeRollbackProof,
   releaseUnchangedBranch,
   stampWorktreeRollbackProof,
@@ -4150,9 +4151,14 @@ export class SessionManager {
     // A request can arrive during the current provider turn. Anchor that turn's remaining diff at
     // the newly selected tree so capture/checkpoint logic never compares two different worktrees.
     // Reuse a freshly captured post-setup tree when supplied by `requestWorktree` to avoid a
-    // duplicate full tree snapshot on the identical directory.
-    const baseTree = preCapturedBaseTree ??
-      await withGitExecutionContext(meta.context, () => captureWorktreeTree(worktree.path));
+    // duplicate full tree snapshot, while still proving the checkout did not disappear before commit.
+    let baseTree: string;
+    if (preCapturedBaseTree) {
+      await verifyWorktreeCheckoutPresent(worktree.path, { context: meta.context });
+      baseTree = preCapturedBaseTree;
+    } else {
+      baseTree = await withGitExecutionContext(meta.context, () => captureWorktreeTree(worktree.path));
+    }
     const latest = this.store.readMeta(meta.sessionId);
     if (!latest || !this.sessionCanOpen(meta.sessionId)) {
       throw new Error("session disappeared while its requested worktree was activating");

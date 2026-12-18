@@ -5,7 +5,7 @@ import { worktreeDirtyPaths } from "@wollipog/protocol";
 import { homedir } from "node:os";
 import { performance } from "node:perf_hooks";
 import { basename, dirname, join, posix, resolve, sep, win32 } from "node:path";
-import { lstat, mkdir, open, readdir, rm, rmdir, statfs } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, readFile, rm, rmdir, stat, statfs } from "node:fs/promises";
 import {
   closeSync,
   constants,
@@ -1355,8 +1355,12 @@ export async function fetchRemoteDefaultBase(
   safeGitArgument(remote, "Git remote");
   // Preserve each step's existing 120-second allowance, shared across up to three attempts and
   // 500/1,000 ms backoff. Both steps together stay within a 240-second configured budget.
-  async function retryStep<T>(phase: SessionWorktreeProgressPhase, step: string, run: (timeoutMs: number) => Promise<T>): Promise<T> {
-    const deadline = performance.now() + budget.stepMs;
+  async function retryStep<T>(
+    phase: SessionWorktreeProgressPhase,
+    step: string,
+    run: (timeoutMs: number) => Promise<T>,
+    deadline = performance.now() + budget.stepMs,
+  ): Promise<T> {
     let lastError: unknown;
     for (let attempt = 0; ; attempt++) {
       options.onProgress?.(phase);
@@ -1390,23 +1394,34 @@ export async function fetchRemoteDefaultBase(
   const branch = headRef.slice("refs/heads/".length);
   safeGitArgument(branch, "remote default branch");
   const trackingRef = `refs/remotes/${remote}/${branch}`;
+  // Share the single `fetching_remote` step deadline across the local up-to-date probe and any
+  // fallback `git fetch` so lookup + probe + fetch stay strictly within `2 * budget.stepMs`.
+  const fetchDeadline = performance.now() + budget.stepMs;
   // `ls-remote --symref` already queried the remote in real time for both its default branch name
   // and its exact tip commit OID. When our local tracking ref already resolves to that exact commit
   // object, a second remote round trip via `git fetch` would be a no-op and can be skipped without
   // relaxing freshness guarantees.
   if (advertisedHead.oid) {
-    const localTip = await command(
-      context,
-      repoPath,
-      ["rev-parse", "--verify", "--quiet", "--end-of-options", `${trackingRef}^{commit}`],
-    ).then((value) => value.trim(), () => "");
-    if (localTip === advertisedHead.oid) {
-      options.onProgress?.("fetching_remote");
-      return { ref: `${remote}/${branch}`, branch };
+    const remainingMs = Math.ceil(fetchDeadline - performance.now());
+    if (remainingMs > 0) {
+      const localTip = await command(
+        context,
+        repoPath,
+        ["rev-parse", "--verify", "--quiet", "--end-of-options", `${trackingRef}^{commit}`],
+        remainingMs,
+      ).then((value) => value.trim(), () => "");
+      if (localTip === advertisedHead.oid) {
+        options.onProgress?.("fetching_remote");
+        return { ref: `${remote}/${branch}`, branch };
+      }
     }
   }
-  await retryStep("fetching_remote", "fetching the remote default branch", (timeoutMs) =>
-    command(context, repoPath, ["fetch", "--no-tags", remote, `+${headRef}:${trackingRef}`], timeoutMs));
+  await retryStep(
+    "fetching_remote",
+    "fetching the remote default branch",
+    (timeoutMs) => command(context, repoPath, ["fetch", "--no-tags", remote, `+${headRef}:${trackingRef}`], timeoutMs),
+    fetchDeadline,
+  );
   // The branch is returned alongside the ref because this call just asked the remote itself, which
   // makes it the only authoritative answer available without a second round trip.
   return { ref: `${remote}/${branch}`, branch };
@@ -1436,22 +1451,24 @@ export async function readRepositoryDefaultBranch(
   const context = options.context ?? nativeContext;
   safeGitArgument(remote, "Git remote");
   // Single read-only Git query: `for-each-ref` resolves the symbolic ref AND omits dangling symrefs
-  // whose target tracking ref no longer exists.
-  let entry: string;
+  // whose target tracking ref no longer exists. Match `%(refname)` against the exact remote HEAD
+  // name so a descendant ref such as `refs/remotes/<remote>/HEAD/alias` is never accepted.
+  const exactRef = `refs/remotes/${remote}/HEAD`;
+  let output: string;
   try {
-    entry = (await command(
+    output = await command(
       context,
       repoPath,
-      ["for-each-ref", "--format=%(symref)%09%(objectname)", `refs/remotes/${remote}/HEAD`],
-    )).trim();
+      ["for-each-ref", "--format=%(refname)%09%(symref)%09%(objectname)", exactRef],
+    );
   } catch {
     return undefined;
   }
-  if (!entry) return undefined;
-  const tab = entry.indexOf("\t");
-  if (tab <= 0) return undefined;
-  const symref = entry.slice(0, tab).trim();
-  const objectname = entry.slice(tab + 1).trim();
+  const line = output.split(/\r?\n/u).find((candidate) => candidate.startsWith(`${exactRef}\t`));
+  if (!line) return undefined;
+  const [, symrefRaw = "", objectnameRaw = ""] = line.split("\t");
+  const symref = symrefRaw.trim();
+  const objectname = objectnameRaw.trim();
   if (!symref || !/^[a-f0-9]{40,64}$/u.test(objectname)) return undefined;
   const remotePrefix = `refs/remotes/${remote}/`;
   if (symref.startsWith(remotePrefix)) {
@@ -3640,6 +3657,40 @@ export interface RollbackSnapshotDetails {
   tree: string;
 }
 
+/** Verify that a linked worktree checkout and its Git admin registration still exist on disk before
+ * activating it with a pre-captured tree OID. Avoids spawning a git subprocess on native hosts. */
+export async function verifyWorktreeCheckoutPresent(
+  path: string,
+  options: WorktreeOptions = {},
+): Promise<void> {
+  const context = options.context ?? nativeContext;
+  if (context.kind === "wsl") {
+    const inside = (await command(context, path, ["rev-parse", "--is-inside-work-tree"])).trim();
+    if (inside !== "true") {
+      throw new Error(`worktree checkout is no longer present at ${path}`);
+    }
+    return;
+  }
+  const markerPath = join(path, ".git");
+  const markerStat = await lstat(markerPath);
+  if (!markerStat.isFile()) {
+    throw new Error(`worktree checkout at ${path} is missing its linked Git marker`);
+  }
+  const match = /^gitdir:\s*(.+)\s*$/mu.exec(await readFile(markerPath, "utf8"));
+  if (!match) {
+    throw new Error(`worktree checkout at ${path} has an unrecognized Git marker`);
+  }
+  const gitDir = resolve(path, match[1]!);
+  const headStat = await stat(join(gitDir, "HEAD"));
+  if (!headStat.isFile()) {
+    throw new Error(`worktree admin directory for ${path} is missing HEAD`);
+  }
+  const backPointer = (await readFile(join(gitDir, "gitdir"), "utf8")).replace(/\r?\n$/u, "");
+  if (!backPointer || !sameWorktreePath(context, resolve(gitDir, backPointer), markerPath)) {
+    throw new Error(`worktree admin directory for ${path} no longer points back to this checkout`);
+  }
+}
+
 /** Capture both the full rollback proof snapshot and the captured worktree tree OID in one pass so
  * callers activating the worktree immediately afterward can reuse `tree` without a duplicate
  * `captureWorktreeTree()` invocation. */
@@ -3648,46 +3699,34 @@ export async function captureRollbackSnapshotDetails(
   options: WorktreeOptions = {},
 ): Promise<RollbackSnapshotDetails | null> {
   const context = options.context ?? nativeContext;
-  // Launch the three independent read-only Git queries in parallel and overlap async admin-dir
-  // hashing with `ls-files -v` and `status`. All promises are awaited before returning or throwing
-  // so no background file handles or subprocesses outlive this call.
-  const flaggedPromise = command(context, path, ["ls-files", "-v"]);
-  const revParsePromise = command(context, path, ["rev-parse", "--absolute-git-dir", "HEAD", "HEAD^{tree}"]);
-  const statusPromise = command(
-    context,
-    path,
-    ["--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=normal", "--ignore-submodules=none", "--no-renames"],
-    120_000,
-  ).then((stdout) => ({ ok: true as const, stdout }), () => ({ ok: false as const, stdout: "" }));
-  const adminDigestPromise = revParsePromise.then(
-    async (raw) => {
-      const parsed = parseRevParseGitDirHeadTree(raw);
-      return { ok: true as const, parsed, digest: await adminDirectoryDigest(context, parsed.gitDir) };
-    },
-    (error: unknown) => ({ ok: false as const, error }),
-  );
-
-  let flaggedOutput: string;
-  try {
-    flaggedOutput = await flaggedPromise;
-  } catch (error) {
-    await Promise.allSettled([adminDigestPromise, statusPromise]);
-    throw error;
-  }
-  if (flaggedOutput.split("\n").some((line) => /^[a-zS]/u.test(line))) {
-    await Promise.allSettled([adminDigestPromise, statusPromise]);
+  // Launch the three independent read-only Git queries in parallel via `Promise.allSettled` so
+  // every rejection is handled cleanly and no subprocess outlives this call.
+  const [flaggedResult, revParseResult, statusResult] = await Promise.allSettled([
+    command(context, path, ["ls-files", "-v"]),
+    command(context, path, ["rev-parse", "--absolute-git-dir", "HEAD", "HEAD^{tree}"]),
+    command(
+      context,
+      path,
+      ["--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=normal", "--ignore-submodules=none", "--no-renames"],
+      120_000,
+    ),
+  ]);
+  if (flaggedResult.status === "rejected") throw flaggedResult.reason;
+  if (flaggedResult.value.split("\n").some((line) => /^[a-zS]/u.test(line))) {
     return null;
   }
-  const [adminResult, statusResult] = await Promise.all([adminDigestPromise, statusPromise]);
-  if (!adminResult.ok) throw adminResult.error;
-  const { gitDir, head, headTree } = adminResult.parsed;
+  if (revParseResult.status === "rejected") throw revParseResult.reason;
+  const { gitDir, head, headTree } = parseRevParseGitDirHeadTree(revParseResult.value);
   // Clean worktrees match HEAD^{tree} directly with zero index copies or temp-index writes.
   // Dirty worktrees reuse the already-resolved gitDir and skip re-running status.
-  const tree = statusResult.ok && statusResult.stdout === ""
+  const tree = statusResult.status === "fulfilled" && statusResult.value === ""
     ? headTree
     : await withGitExecutionContext(context, () => captureWorktreeTree(path, { gitDir, skipCleanFastPath: true }));
+  // Hash the admin directory AFTER tree capture finishes so any staged-only index modification
+  // made while the temporary tree capture ran is always observed in the digest.
+  const digest = await adminDirectoryDigest(context, gitDir);
   return {
-    snapshot: `${head}:${tree}:${adminResult.digest}`,
+    snapshot: `${head}:${tree}:${digest}`,
     head,
     tree,
   };
