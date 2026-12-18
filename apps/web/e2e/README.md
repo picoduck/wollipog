@@ -224,6 +224,15 @@ Chromium-measured geometry, so WebKit runs just the specs listed in `WEBKIT_SPEC
   places a wrapping flex row by its first part's baseline as if that part sat at the row's top, so
   without the title and sentence padded to an action's height it lifts a one-line notice with Retry
   out of center, and with 44px actions out of the notice.
+- `mermaid-diagram-isolation.spec.ts`: a Mermaid diagram renders in a sandboxed frame with an
+  opaque origin that can reach neither the app's document nor its storage, under the control
+  plane's app-shell policy, which the frame inherits (#5305). The frame's single classic script is
+  allowed only by a per-frame nonce, because engines serialize a custom scheme's origin differently,
+  so an engine that ignored the nonce or the sandbox would leave every diagram unrendered or exposed.
+- `mermaid-gantt-dates.spec.ts`: a Gantt chart whose excluded dates would have Mermaid step through
+  millions of days falls back, and the page never pauses for a second (#5305). WebKit gives the
+  renderer frame no thread of its own, so the frame's date-step budget is all that keeps that walk
+  from freezing the page; ordinary charts, including one with CRLF line endings, still render.
 
 CI runs them in the **WebKit End-to-End Tests** job, beside the Chromium shards rather than inside
 one, so they add nothing to the browser job's budget. That job is part of the required check: a

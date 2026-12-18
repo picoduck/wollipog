@@ -9,6 +9,7 @@ import { webviewTargets } from "./src/css-support.js";
 import { precompressEmittedAssets } from "./src/precompressed-assets.js";
 import { inboxEntryBudget } from "./src/entry-bundle-budget.js";
 import { jsFloorGuard } from "./src/js-floor.js";
+import { mermaidFrameDevScript } from "./src/mermaid-frame-dev.js";
 
 const appRoot = dirname(fileURLToPath(import.meta.url));
 
@@ -86,7 +87,14 @@ function modelPickerCatalog(): Plugin {
 // The control plane runs separately (default http://127.0.0.1:4317). The web app
 // talks to it directly over CORS + websocket; override via VITE_CONTROL_PLANE_*.
 export default defineConfig(({ mode }) => ({
-  plugins: [react(), modelPickerCatalog(), inboxEntryBudget(), jsFloorGuard(), excludePwaAssetsFromDesktop(), precompressAssets(mode)],
+  plugins: [react(), modelPickerCatalog(), inboxEntryBudget(), jsFloorGuard(), excludePwaAssetsFromDesktop(), precompressAssets(mode),
+    mermaidFrameDevScript(resolve(appRoot, "src/mermaid-frame.ts"))],
+  // The Mermaid renderer frame's script is the only "worker" bundle (#5305): one classic script that
+  // shares nothing with the application's chunks. The frame is sandboxed to an opaque origin, which
+  // cannot load module scripts from the app without CORS; a classic script needs none.
+  worker: {
+    format: "iife",
+  },
   build: {
     target: WOLLIPOG_WEBVIEW_TARGETS,
     cssTarget: WOLLIPOG_WEBVIEW_TARGETS,

@@ -32,6 +32,43 @@ const BLANK_LINE = /^[ \t]*$/;
  * strips from a document's start: these patterns model none of them. */
 const UNUSUAL_TEXT = /[\r\u2028\u2029\uFEFF]/;
 
+/** CommonMark's line endings. */
+const LINE_ENDING = /\r\n|\r|\n/;
+/** A closing fence line as it appears in the source: container markers and indentation, then the
+ * fence. Which of those the line may carry is the parser's business; see `fenceClosedAt`. */
+const CONTAINED_FENCE_CLOSE = /^[ \t>]*(`{3,}|~{3,})[ \t]*$/;
+
+/**
+ * Whether the fenced code block the parser found at `start`–`end` of the still-streaming `text`,
+ * with the code `value` it parsed, is closed by a fence line that a line ending has already ended
+ * (#5305). A closing line still being written is not final ("```" can become "```x", which closes
+ * nothing), and a block the parser could only end where the text or its container ends is still
+ * open. A Mermaid diagram in a streaming reply renders only once this holds, or once the reply
+ * settles, so it is never drawn from half a source.
+ *
+ * The parser decides which line closed the block: a closed block spans its opening line, its code
+ * lines and one closing line, while an open one ends with its last code line. Counting the code's
+ * lines therefore tells the two apart in a block quote or list item too, where a line that only
+ * looks like a fence (indented four spaces past the container, say) is code.
+ */
+export function fenceClosedAt(text: string, start: number, end: number, value: string): boolean {
+  if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end <= start) return false;
+  // The parser drops a leading byte-order mark before it counts offsets.
+  if (text.startsWith("﻿")) {
+    start += 1;
+    end += 1;
+  }
+  if (end >= text.length) return false;
+  if (text[end] !== "\n" && text[end] !== "\r") return false;
+  const lines = text.slice(start, end).split(LINE_ENDING);
+  // One empty code line parses to the same empty value as none.
+  const codeLines = value.split(LINE_ENDING).length;
+  if (lines.length !== codeLines + 2 && !(value === "" && lines.length === 2)) return false;
+  const open = /(`{3,}|~{3,})/.exec(lines[0]!);
+  const close = CONTAINED_FENCE_CLOSE.exec(lines[lines.length - 1]!);
+  return !!open && !!close && close[1]![0] === open[1]![0] && close[1]!.length >= open[1]!.length;
+}
+
 /** The offsets at which `text`'s blocks start; always begins with 0. */
 export function markdownBlockStarts(text: string): number[] {
   return scanMarkdownBlocks(text).starts;
