@@ -1,44 +1,40 @@
+import mermaid from "mermaid";
+import createDOMPurify from "dompurify";
 import {
-  MERMAID_FRAME_MARKER,
+  MERMAID_FRAME_CONNECT,
+  MERMAID_FRAME_READY,
   mermaidConfig,
   mermaidFailureReason,
-  type MermaidFrameHost,
+  type MermaidFrameReply,
   type MermaidFrameRequest,
   type MermaidFrameResult,
 } from "./mermaid-config.js";
 import { sanitizeMermaidSvg } from "./mermaid-svg.js";
 
 /**
- * The Mermaid renderer's entry module (#5305), built as a separate bundle (see
- * `mermaid-frame-url.ts`) and loaded only as a script inside a hidden same-origin iframe whose own
- * Content Security Policy allows nothing but same-origin scripts, inline styles and `data:` images.
- * There, and only there, it loads Mermaid and DOMPurify.
+ * The Mermaid renderer (#5305), built as its own classic script (see `mermaid-frame-url.ts`) and
+ * run only inside a hidden `sandbox="allow-scripts"` iframe. Without `allow-same-origin` the frame
+ * has an opaque origin: it cannot reach the app's document, storage or cookies, and the app reaches
+ * it only through one `MessageChannel`. The frame's own Content Security Policy allows nothing but
+ * this script, inline styles and `data:` images, so every load a diagram asks for is refused.
  *
- * Mermaid measures text in a live document and some diagram shapes fetch images through the global
- * `Image`; in the frame those globals are the frame's own, so every load a diagram asks for is
- * refused by the frame's policy instead of reaching the network. Nothing the diagram contains runs
- * as script: Mermaid's strict mode, the frame's `script-src 'self'` and the sanitizer each stop it.
+ * Mermaid measures text in a live document, which is why it needs a frame rather than a worker.
  */
 
-type MermaidModule = typeof import("mermaid")["default"];
-type PurifyFactory = typeof import("dompurify")["default"];
+// A private instance: its hooks never reach any other DOMPurify user.
+const purify = createDOMPurify(window);
 
-let libraries: Promise<{ mermaid: MermaidModule; purify: ReturnType<PurifyFactory> }> | null = null;
-
-function load() {
-  libraries ??= Promise.all([import("mermaid"), import("dompurify")]).then(([mermaid, dompurify]) => ({
-    mermaid: mermaid.default,
-    // A private instance: its hooks never reach any other DOMPurify user.
-    purify: dompurify.default(window),
-  }));
-  return libraries;
+function isRequest(value: unknown): value is MermaidFrameRequest {
+  if (!value || typeof value !== "object") return false;
+  const request = value as Partial<MermaidFrameRequest>;
+  return typeof request.id === "string" && typeof request.source === "string"
+    && !!request.palette && typeof request.palette === "object";
 }
 
 async function render(request: MermaidFrameRequest): Promise<MermaidFrameResult> {
-  const { mermaid, purify } = await load();
-  // Mermaid's configuration is global; renders arrive one at a time from the page's queue.
-  mermaid.initialize(mermaidConfig(request.palette) as Parameters<MermaidModule["initialize"]>[0]);
   try {
+    // Mermaid's configuration is global; renders arrive one at a time from the page's queue.
+    mermaid.initialize(mermaidConfig(request.palette) as Parameters<typeof mermaid.initialize>[0]);
     const { svg } = await mermaid.render(request.id, request.source);
     return sanitizeMermaidSvg(svg, purify, new XMLSerializer(), request.palette.background);
   } catch (error) {
@@ -49,10 +45,24 @@ async function render(request: MermaidFrameRequest): Promise<MermaidFrameResult>
   }
 }
 
-function connect(): void {
-  const host = window.frameElement as MermaidFrameHost | null;
-  if (!host || host.dataset[MERMAID_FRAME_MARKER] === undefined) return;
-  host.__wollipogMermaidConnect?.({ render });
+function serve(port: MessagePort): void {
+  port.onmessage = (event: MessageEvent<unknown>) => {
+    const request = event.data;
+    if (!isRequest(request)) return;
+    void render(request).then((result) => port.postMessage({ id: request.id, result } satisfies MermaidFrameReply));
+  };
 }
 
-if (typeof window !== "undefined" && window.parent !== window) connect();
+// The page answers this frame's announcement with the port it will talk through, once.
+function onConnect(event: MessageEvent<unknown>): void {
+  const data = event.data as { type?: unknown } | null;
+  const port = event.ports[0];
+  if (event.source !== window.parent || data?.type !== MERMAID_FRAME_CONNECT || !port) return;
+  window.removeEventListener("message", onConnect);
+  serve(port);
+}
+
+if (typeof window !== "undefined" && window.parent !== window) {
+  window.addEventListener("message", onConnect);
+  window.parent.postMessage({ type: MERMAID_FRAME_READY }, "*");
+}

@@ -23,10 +23,18 @@ export function decodeCssEscapes(css: string): string {
   });
 }
 
-/** Whether CSS (a stylesheet, a style attribute or a presentation attribute) could load anything. */
+/**
+ * Whether CSS (a stylesheet, a style attribute or a presentation attribute) could load anything.
+ *
+ * Deliberately not a CSS parser: it reads the whole text, strings and comments included, so no
+ * tokenizing difference (a comment marker inside a string, say) can hide a loading construct from
+ * it. Anything that only looks like one also counts; the cost is a dropped style, never a load.
+ */
 export function cssLoadsResource(css: string): boolean {
-  const text = decodeCssEscapes(css).replace(/\/\*[\s\S]*?\*\//g, "").toLowerCase();
-  if (/@import|@font-face|image-set\(|(?:^|[^a-z0-9-])src\(|expression\(|-moz-binding|behavior\s*:/.test(text)) return true;
+  const text = decodeCssEscapes(css).toLowerCase();
+  if (/@import|@font-face|@namespace|image-set\(|cross-fade\(|element\(|(?:^|[^a-z0-9-])(?:src|image)\(|expression\(|-moz-binding|behavior\s*:/.test(text)) {
+    return true;
+  }
   for (const match of text.matchAll(/url\(\s*(["']?)\s*([^"')\s]*)/g)) {
     if (!match[2]!.startsWith("#")) return true;
   }

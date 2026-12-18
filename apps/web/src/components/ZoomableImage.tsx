@@ -47,6 +47,8 @@ export function pointIn(element: HTMLElement, event: { clientX: number; clientY:
 export interface ZoomControls {
   zoomBy: (factor: number) => void;
   fit: () => void;
+  /** Move the zoomed image by this many pixels, within its bounds; nothing at fit. */
+  panBy: (dx: number, dy: number) => void;
 }
 
 /**
@@ -113,6 +115,10 @@ export function ZoomableImage({ src, alt, controlsRef, onSwipe, wheel = "ctrl", 
     controlsRef.current = {
       zoomBy: (factor) => zoomTo({ x: 0, y: 0 }, transformRef.current.scale * factor),
       fit: () => apply(FIT_TRANSFORM),
+      panBy: (dx, dy) => {
+        const current = transformRef.current;
+        apply({ ...current, x: current.x + dx, y: current.y + dy });
+      },
     };
     return () => { controlsRef.current = null; };
   }, [apply, controlsRef, zoomTo]);

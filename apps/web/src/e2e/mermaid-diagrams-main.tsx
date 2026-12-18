@@ -1,10 +1,11 @@
-import { useMemo, useRef } from "react";
+import { useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import type { SessionEvent, SessionEventPayload } from "@wollipog/protocol";
 import { TimelineBuilder } from "../timeline.js";
 import { EventTimeline } from "../components/EventTimeline.js";
 import { FeedbackProvider } from "../components/FeedbackProvider.js";
 import { applyThemeToDocument } from "../theme.js";
+import { mermaidPendingRenders, mermaidRenderCount } from "../mermaid-diagrams.js";
 import "../styles.css";
 
 /**
@@ -13,8 +14,10 @@ import "../styles.css";
  * The default transcript has a person's diagram, a reply with two diagrams, ordinary code, a
  * malformed diagram and a hostile one. `?gallery` replaces it with one diagram of each supported
  * type; `?plain` with a transcript that has no diagram at all; `?long` puts a person's diagram
- * between two long replies, far from both ends. `?theme=light` starts in the light theme, and `window.mermaidSetTheme`
- * switches it.
+ * between two long replies, far from both ends; `?titled` has one diagram with a long title.
+ * `?theme=light` starts in the light theme, and `window.mermaidSetTheme` switches it.
+ * `?closable` adds a Close Transcript button that unmounts the transcript, and `window.mermaidQueue`
+ * reports the renderer's queue, to show that diagrams no longer shown are never drawn.
  */
 const params = new URLSearchParams(location.search);
 applyThemeToDocument(document, params.get("theme") === "light" ? "light" : "dark");
@@ -31,6 +34,10 @@ if (params.has("sanitize")) {
     });
   });
 }
+
+Object.defineProperty(window, "mermaidQueue", {
+  value: () => ({ pending: mermaidPendingRenders(), rendered: mermaidRenderCount() }),
+});
 
 const fence = (body: string) => `\`\`\`mermaid\n${body}\n\`\`\``;
 
@@ -68,6 +75,11 @@ flowchart TD
 
 const IMAGE_SHAPE_DIAGRAM = `flowchart TD
     A[Start] --> C@{ img: "https://evidence.example/shape.png", label: "Image Shape", pos: "t", w: 60, h: 60, constraint: "on" }`;
+
+const TITLED_DIAGRAM = `flowchart LR
+    accTitle: How a change moves from a claimed issue through implementation, cross-model review and the merge queue to delivery
+    accDescr: Each stage hands its result to the next.
+    Claim --> Build --> Review --> Queue --> Deliver`;
 
 const TYPES: ReadonlyArray<[string, string]> = [
   ["Flowchart", FLOW_DIAGRAM],
@@ -157,6 +169,12 @@ function transcript(): SessionEventPayload[] {
       },
     ];
   }
+  if (params.has("titled")) {
+    return [
+      { kind: "user_message", text: "How does a change ship?" },
+      { kind: "agent_message", messageId: "titled", text: `Like this:\n\n${fence(TITLED_DIAGRAM)}`, final: true },
+    ];
+  }
   if (params.has("long")) {
     const paragraphs = (part: string) => Array.from({ length: 60 }, (_, index) =>
       `${part} paragraph ${index + 1} explains one more detail of the review.`).join("\n\n");
@@ -194,6 +212,7 @@ function transcript(): SessionEventPayload[] {
 
 function Fixture() {
   const scrollRef = useRef<HTMLDivElement>(null);
+  const [open, setOpen] = useState(true);
   const items = useMemo(() => {
     const builder = new TimelineBuilder();
     transcript().forEach((payload, index) => {
@@ -207,9 +226,10 @@ function Fixture() {
       <main style={{ display: "flex", flexDirection: "column", height: "100dvh", background: "var(--bg)" }}>
         <header style={{ borderBottom: "1px solid var(--border)", padding: "14px 20px", background: "var(--surface)" }}>
           <h1 style={{ fontSize: 18, margin: 0 }}>Diagrams in a Transcript</h1>
+          {params.has("closable") && <button type="button" onClick={() => setOpen(false)}>Close Transcript</button>}
         </header>
         <div className="detail-scroll" ref={scrollRef} data-testid="reader" style={{ flex: 1, padding: "20px" }}>
-          <EventTimeline items={items} scrollRef={scrollRef} historyKey="mermaid-e2e" sessionActive={false} />
+          {open && <EventTimeline items={items} scrollRef={scrollRef} historyKey="mermaid-e2e" sessionActive={false} />}
         </div>
       </main>
     </FeedbackProvider>

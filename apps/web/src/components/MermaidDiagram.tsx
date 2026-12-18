@@ -19,7 +19,7 @@ import {
   mermaidSvgBlob,
   mermaidSvgDataUrl,
   mermaidThemeSnapshot,
-  renderMermaidDiagram,
+  requestMermaidDiagram,
   subscribeMermaidTheme,
   type MermaidRenderResult,
 } from "../mermaid-diagrams.js";
@@ -32,7 +32,7 @@ import { useAccessibleMenu } from "./interactions.js";
 import { useFeedback } from "./FeedbackProvider.js";
 import { SegmentedControl } from "./ui/ChoiceControls.js";
 import { ZoomableImage, type ZoomControls } from "./ZoomableImage.js";
-import { DownloadIcon, Maximize2Icon, Minimize2Icon, ZoomInIcon, ZoomOutIcon } from "./Icons.js";
+import { DownloadIcon, Maximize2Icon, Minimize2Icon, PlusIcon } from "./Icons.js";
 
 export const MERMAID_DIAGRAM_COPY = {
   view: "Diagram View",
@@ -44,13 +44,22 @@ export const MERMAID_DIAGRAM_COPY = {
   downloadSvg: "Download SVG",
   downloadPng: "Download PNG",
   zoomIn: "Zoom In",
-  zoomOut: "Zoom Out",
   fit: "Fit to View",
   done: "Done",
   failed: (reason: string) => `Couldn't render this diagram. ${reason} Its source is shown instead.`,
   sourceIntro: "Mermaid source:",
   pngFailed: "Couldn't create the PNG.",
+  svgFailed: "Couldn't create the SVG.",
 } as const;
+
+/** How far an arrow key moves a zoomed diagram: the image moves opposite to the way the reader looks. */
+const PAN_STEP = 48;
+const PAN_KEYS: Readonly<Record<string, [number, number]>> = {
+  ArrowLeft: [PAN_STEP, 0],
+  ArrowRight: [-PAN_STEP, 0],
+  ArrowUp: [0, PAN_STEP],
+  ArrowDown: [0, -PAN_STEP],
+};
 
 /** Mermaid's `aria-roledescription` for each diagram type, as the name a person reads. */
 const DIAGRAM_NAMES: ReadonlyArray<[RegExp, string]> = [
@@ -133,7 +142,10 @@ function DiagramDownloadMenu({ diagram, inline = false }: { diagram: RenderedMer
   };
   const downloadSvg = () => {
     finish();
-    requestBlobDownload(mermaidSvgBlob(diagram), mermaidFileName(diagram, "svg"));
+    mermaidSvgBlob(diagram).then(
+      (blob) => requestBlobDownload(blob, mermaidFileName(diagram, "svg")),
+      () => showToast(MERMAID_DIAGRAM_COPY.svgFailed, { tone: "error" }),
+    );
   };
   const downloadPng = () => {
     finish();
@@ -179,8 +191,9 @@ function DiagramDownloadMenu({ diagram, inline = false }: { diagram: RenderedMer
 
 /**
  * The expanded viewer: the diagram fitted to a full dialog (a full-height sheet on phones), zoomed
- * with the wheel, a pinch, a double click or tap, the toolbar, + and -; dragged to pan once zoomed;
- * and returned to fit with Fit to View or 0.
+ * with the wheel, a pinch, a double click or tap, the toolbar, + and -; dragged, or moved with the
+ * arrow keys, to pan once zoomed; and returned to fit with Fit to View or 0. Its heading names the
+ * kind of diagram, never the diagram's own title, which may be long; the image carries both.
  */
 function MermaidDiagramViewer({ diagram, source, onClose, returnFocusRef }: {
   diagram: RenderedMermaidDiagram;
@@ -193,15 +206,17 @@ function MermaidDiagramViewer({ diagram, source, onClose, returnFocusRef }: {
   const zoom = (factor: number) => zoomRef.current?.zoomBy(factor);
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
+    const pan = PAN_KEYS[event.key];
     if (event.key === "+" || event.key === "=") zoom(STEP_ZOOM);
     else if (event.key === "-") zoom(1 / STEP_ZOOM);
     else if (event.key === "0") zoomRef.current?.fit();
+    else if (pan && !(event.target instanceof Element && event.target.closest('[role="menu"]'))) zoomRef.current?.panBy(...pan);
     else return;
     event.preventDefault();
   };
   return (
     <Modal
-      title={label}
+      title={mermaidDiagramName(diagram.type)}
       onClose={onClose}
       size="full"
       phoneSheet="full"
@@ -217,13 +232,9 @@ function MermaidDiagramViewer({ diagram, source, onClose, returnFocusRef }: {
       footer={(
         <>
           <div className="md-diagram-zoom" role="group" aria-label="Zoom">
-            <button type="button" className="icon-btn" aria-label={MERMAID_DIAGRAM_COPY.zoomOut} title={MERMAID_DIAGRAM_COPY.zoomOut}
-              aria-keyshortcuts="-" onClick={() => zoom(1 / STEP_ZOOM)}>
-              <ZoomOutIcon />
-            </button>
             <button type="button" className="icon-btn" aria-label={MERMAID_DIAGRAM_COPY.zoomIn} title={MERMAID_DIAGRAM_COPY.zoomIn}
               aria-keyshortcuts="+" onClick={() => zoom(STEP_ZOOM)}>
-              <ZoomInIcon />
+              <PlusIcon />
             </button>
             <button type="button" className="btn" aria-keyshortcuts="0" onClick={() => zoomRef.current?.fit()}>
               <Minimize2Icon size={16} />{MERMAID_DIAGRAM_COPY.fit}
@@ -294,10 +305,15 @@ function MermaidDiagramBlock({ source }: { source: string }) {
   useEffect(() => {
     if (result || !near) return;
     let current = true;
-    void renderMermaidDiagram(source, palette).then((next) => {
-      if (current) setSettled({ key, result: next });
+    const request = requestMermaidDiagram(source, palette);
+    void request.promise.then((next) => {
+      if (current && next) setSettled({ key, result: next });
     });
-    return () => { current = false; };
+    // Unmounted, or drawn in a palette no longer shown: the render is dropped if it has not started.
+    return () => {
+      current = false;
+      request.release();
+    };
   }, [key, near, palette, result, source]);
 
   const state = diagram ? (view === "source" ? "source" : "rendered") : result?.status === "failed" ? "failed" : "pending";

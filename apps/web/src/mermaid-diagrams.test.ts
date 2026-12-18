@@ -18,6 +18,8 @@ import {
   MERMAID_PNG_MAX_SIDE,
   MermaidDiagramCache,
   isMermaidLanguage,
+  mermaidFrameDocument,
+  mermaidFrameResult,
   mermaidFileName,
   mermaidPngScale,
   mermaidPreflight,
@@ -25,7 +27,9 @@ import {
   type MermaidRenderResult,
 } from "./mermaid-diagrams.js";
 import { cssLoadsResource, decodeCssEscapes, safeMermaidReference } from "./mermaid-svg.js";
-import { fencedBodyConfirmed } from "./components/markdown-blocks.js";
+import { unified } from "unified";
+import remarkParse from "remark-parse";
+import { fenceClosedAt } from "./components/markdown-blocks.js";
 import { MERMAID_INLINE_MAX_HEIGHT, mermaidDiagramLabel, mermaidDiagramName, mermaidInlineSize } from "./components/MermaidDiagram.js";
 
 const palette: MermaidPalette = { ...FALLBACK_PALETTES.dark, key: paletteKey(FALLBACK_PALETTES.dark) };
@@ -114,6 +118,7 @@ test("a failure reason is one short sentence, never Mermaid's whole parse dump",
   assert.equal(mermaidFailureReason(new Error("No diagram type detected matching given configuration for text: zzz")),
     "Mermaid doesn't recognize this diagram type.");
   assert.equal(mermaidFailureReason(new Error("The source image cannot be decoded.")), "Diagrams can't load images from other sites.");
+  assert.equal(mermaidFailureReason(new Error("Loading error.")), "Diagrams can't load images from other sites.");
   const parse = mermaidFailureReason(new Error("Parse error on line 2:\n...A-->\n---^\nExpecting 'NODE', got 'EOF'"));
   assert.equal(parse, "Parse error on line 2.");
   assert.ok(mermaidFailureReason(new Error("x".repeat(400))).length <= 141);
@@ -121,12 +126,38 @@ test("a failure reason is one short sentence, never Mermaid's whole parse dump",
   assert.equal(mermaidFailureReason(undefined), "Mermaid could not read it.");
 });
 
-test("the renderer frame's policy blocks every fetch and allows only same-origin script", () => {
-  assert.match(MERMAID_FRAME_CSP, /default-src 'none'/);
-  assert.match(MERMAID_FRAME_CSP, /script-src 'self'/);
-  assert.match(MERMAID_FRAME_CSP, /img-src data:/);
-  assert.match(MERMAID_FRAME_CSP, /connect-src 'none'/);
-  assert.doesNotMatch(MERMAID_FRAME_CSP, /unsafe-eval|https?:|\*/);
+test("the renderer frame's document allows only its own script and blocks every fetch", () => {
+  const html = mermaidFrameDocument("https://app.example/assets/mermaid-frame-Ab12.js?v=1");
+  const policy = /content="([^"]*)"/.exec(html)![1]!.replace(/&#39;|&apos;/g, "'");
+  assert.match(policy, /default-src 'none'/);
+  assert.match(policy, /script-src https:\/\/app\.example\/assets\/mermaid-frame-Ab12\.js;/);
+  assert.match(policy, /img-src data:/);
+  assert.match(policy, /connect-src 'none'/);
+  assert.doesNotMatch(policy, /unsafe-eval|'self'|\*/);
+  assert.match(html, /<script src="https:\/\/app\.example\/assets\/mermaid-frame-Ab12\.js\?v=1"><\/script>/);
+  assert.doesNotMatch(html, /type="module"/);
+  // An address cannot break out of the attribute or add a source to the policy.
+  const hostile = mermaidFrameDocument(`https://app.example/a";b c'.js`);
+  assert.doesNotMatch(hostile, /a";b/);
+  assert.match(/content="([^"]*)"/.exec(hostile)![1]!, /script-src https:\/\/app\.example\/a%22%3Bb%20c%27\.js;/);
+  assert.equal(MERMAID_FRAME_CSP.includes("%SCRIPT%"), true);
+});
+
+test("only well-formed plain data from the renderer frame is believed", () => {
+  const diagram = { svg: "<svg width=\"4\" height=\"3\"></svg>", width: 4, height: 3, type: "flowchart-v2", title: "", description: "" };
+  assert.deepEqual(mermaidFrameResult({ ok: true, diagram }), { status: "rendered", diagram });
+  assert.deepEqual(mermaidFrameResult({ ok: false, reason: "Parse error on line 3." }), { status: "failed", reason: "Parse error on line 3." });
+  const unexpected = { status: "failed", reason: "The diagram renderer returned something unexpected." };
+  for (const value of [
+    null, "x", {}, { ok: true }, { ok: true, diagram: { ...diagram, svg: "<script>alert(1)</script>" } },
+    { ok: true, diagram: { ...diagram, width: Number.NaN } }, { ok: true, diagram: { ...diagram, height: 100_000 } },
+    { ok: true, diagram: { ...diagram, title: 5 } }, { ok: true, diagram: { ...diagram, description: "x".repeat(2_000) } },
+    { ok: false, reason: 5 },
+  ]) assert.deepEqual(mermaidFrameResult(value), unexpected, JSON.stringify(value));
+  assert.equal((mermaidFrameResult({ ok: false, reason: "x".repeat(500) }) as { reason: string }).reason.length, 200);
+  // Extra fields from the frame are not carried into the page's copy.
+  const extra = mermaidFrameResult({ ok: true, diagram: { ...diagram, onload: "x" } });
+  assert.deepEqual(extra.status === "rendered" && Object.keys(extra.diagram).sort(), ["description", "height", "svg", "title", "type", "width"]);
 });
 
 test("exported file names come from the diagram's title or type, never its source", () => {
@@ -166,17 +197,51 @@ test("the SVG data URL encodes every character that could end the attribute", ()
   assert.doesNotMatch(url.slice(url.indexOf(",") + 1), /["#<>\s]/);
 });
 
-test("a streaming fence's body counts as complete only once its closing fence line has ended", () => {
-  const body = "flowchart TD\n  A-->B";
-  assert.equal(fencedBodyConfirmed("```mermaid\nflowchart TD\n  A-->B", body), false);
-  assert.equal(fencedBodyConfirmed("```mermaid\nflowchart TD\n  A-->B\n", body), false);
-  assert.equal(fencedBodyConfirmed("```mermaid\nflowchart TD\n  A-->B\n``", body), false);
-  assert.equal(fencedBodyConfirmed("```mermaid\nflowchart TD\n  A-->B\n```", body), false);
-  assert.equal(fencedBodyConfirmed("```mermaid\nflowchart TD\n  A-->B\n```\n", body), true);
-  assert.equal(fencedBodyConfirmed("```mermaid\nflowchart TD\n  A-->B\n```\nMore text", body), true);
-  assert.equal(fencedBodyConfirmed("~~~mermaid\nflowchart TD\n  A-->B\n~~~~\n", body), true);
-  // The body only as a prefix of a longer line is not the block.
-  assert.equal(fencedBodyConfirmed("```mermaid\nflowchart TD\n  A-->BC\n```\n", body), false);
+/** The first fenced code block's extent, as the parser reports it to the renderer. */
+function firstCodeBlock(text: string): { start: number; end: number } | null {
+  const tree = unified().use(remarkParse).parse(text);
+  let found: { start: number; end: number } | null = null;
+  const visit = (node: { type: string; position?: { start: { offset?: number }; end: { offset?: number } }; children?: unknown[] }) => {
+    if (found) return;
+    if (node.type === "code" && node.position) found = { start: node.position.start.offset!, end: node.position.end.offset! };
+    for (const child of (node.children ?? []) as typeof node[]) visit(child);
+  };
+  visit(tree as unknown as Parameters<typeof visit>[0]);
+  return found;
+}
+
+function closed(text: string): boolean {
+  const block = firstCodeBlock(text);
+  return block !== null && fenceClosedAt(text, block.start, block.end);
+}
+
+test("a streaming fence counts as closed only once its closing fence line has ended", () => {
+  assert.equal(closed("```mermaid"), false);
+  assert.equal(closed("```mermaid\n"), false);
+  assert.equal(closed("```mermaid\nflowchart TD\n  A-->B"), false);
+  assert.equal(closed("```mermaid\nflowchart TD\n  A-->B\n"), false);
+  assert.equal(closed("```mermaid\nflowchart TD\n  A-->B\n``"), false);
+  assert.equal(closed("```mermaid\nflowchart TD\n  A-->B\n```"), false, "the closing line may still become ```x");
+  assert.equal(closed("```mermaid\nflowchart TD\n  A-->B\n```\n"), true);
+  assert.equal(closed("```mermaid\nflowchart TD\n  A-->B\n```\nMore text"), true);
+  assert.equal(closed("~~~mermaid\nflowchart TD\n  A-->B\n~~~~\n"), true);
+  assert.equal(closed("````mermaid\nflowchart TD\n```\n"), false, "a shorter fence is body text");
+  assert.equal(closed("```mermaid\n```\n"), true, "an empty fence that is really closed");
+});
+
+test("a fence inside a block quote or list item is confirmed like any other", () => {
+  assert.equal(closed("> ```mermaid\n> flowchart TD\n>   A-->B\n> ```\n"), true);
+  assert.equal(closed("> ```mermaid\n> flowchart TD\n>   A-->B\n"), false);
+  assert.equal(closed("> ```mermaid\n> flowchart TD\n>   A-->B\n> ```"), false);
+  assert.equal(closed("- Plan:\n\n  ```mermaid\n  flowchart TD\n    A-->B\n  ```\n"), true);
+  assert.equal(closed("- ```mermaid\n  flowchart TD\n  ```\n"), true);
+  assert.equal(closed("- Plan:\n\n  ```mermaid\n  flowchart TD\n    A-->B\n"), false);
+});
+
+test("offsets outside the text never count as closed", () => {
+  assert.equal(fenceClosedAt("```\n```\n", -1, -1), false);
+  assert.equal(fenceClosedAt("```\n```\n", 0, 100), false);
+  assert.equal(fenceClosedAt("```\r\nx\r\n```\r\n", 0, 11), false);
 });
 
 test("CSS escapes decode the way a CSS parser reads them", () => {
@@ -195,6 +260,11 @@ test("CSS that could load anything is recognized, fragment references are not", 
     "background-image: image-set('a.png' 1x)",
     "behavior: url(x.htc)",
     "fill: url(/*x*/https://example.com/x)",
+    // A comment marker inside a string must not hide what follows it.
+    `.a { content: "/*" } .b { fill: url(https://example.com/x) } .c { content: "*/" }`,
+    "fill: image('https://example.com/x.png')",
+    "background: cross-fade(url(#a), url(https://example.com/x))",
+    "@namespace svg url(https://example.com/ns);",
   ]) assert.equal(cssLoadsResource(css), true, css);
   for (const css of ["fill: url(#gradient)", "marker-end: url( '#arrow' )", "fill: #fff; stroke: red", ".node rect { fill: #333 }"]) {
     assert.equal(cssLoadsResource(css), false, css);

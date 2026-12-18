@@ -65,7 +65,7 @@ keycap's display key or a multiplication sign in a label, is exempted there by n
 | `ChevronsUpIcon` | Lucide | `ChevronsUp` | Show Answer: Answer Mode's panel opens again. |
 | `CollapseAllIcon` | Lucide | `ChevronsDownUp` | Collapse All: every Campaign Status section folds to its heading. |
 | `ExpandAllIcon` | Lucide | `ChevronsUpDown` | Expand All: every Campaign Status section unfolds. |
-| `PlusIcon` | Lucide | `Plus` | Generic add action. |
+| `PlusIcon` | Lucide | `Plus` | Generic add action; Zoom In in the image and diagram viewers (#5305). |
 | `PinIcon` | Lucide | `Pin` | Pinned session state. |
 | `UnpinIcon` | Lucide | `PinOff` | Unpin Session in the Sessions context menu (#2214). |
 | `ReplyIcon` | Lucide | `Reply` | Reply to a session: open it with the composer focused (#2214). |
@@ -118,8 +118,6 @@ keycap's display key or a multiplication sign in a label, is exempted there by n
 | `PanelBottomIcon` | Lucide | `PanelBottom` | Preview Below, the Sessions preview under the list (#2219). |
 | `Maximize2Icon` | Lucide | `Maximize2` | Show something larger: Expand Panel, where the side panel fills the session's content area (#2845), an artifact preview's Enlarge, which opens an image or HTML preview in a full dialog (#2855), and a Mermaid diagram's Expand Diagram (#5305). |
 | `Minimize2Icon` | Lucide | `Minimize2` | Restore Panel: an expanded side panel returns beside the chat (#2845); an expanded diagram's Fit to View (#5305). |
-| `ZoomInIcon` | Lucide | `ZoomIn` | Zoom In in the expanded diagram viewer (#5305). |
-| `ZoomOutIcon` | Lucide | `ZoomOut` | Zoom Out in the expanded diagram viewer (#5305). |
 | `PanelLeftOpenIcon` | Lucide | `PanelLeftOpen` | Expand Navigation: show names in the desktop rail. |
 | `PanelLeftCloseIcon` | Lucide | `PanelLeftClose` | Collapse Navigation: return the desktop rail to icons. |
 | `CommandLineIcon` | Lucide | `SquareTerminal` | Command-line destination; the session bar's Terminal toggle. |

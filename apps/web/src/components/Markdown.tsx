@@ -29,7 +29,7 @@ import {
   type HighlightNode,
 } from "../markdown-highlight.js";
 import { CopyButton } from "./common.js";
-import { fencedBodyConfirmed, scanMarkdownBlocks } from "./markdown-blocks.js";
+import { fenceClosedAt, scanMarkdownBlocks } from "./markdown-blocks.js";
 import { MermaidDiagram } from "./MermaidDiagram.js";
 import { isMermaidLanguage } from "../mermaid-diagrams.js";
 import { MarkdownContentCache, type MarkdownContentProfile } from "./markdown-content-cache.js";
@@ -130,7 +130,7 @@ const OpenFence = createContext<{ stream?: object; text: string } | undefined>(u
 /**
  * The Markdown of the block that is still streaming, if this is it. A fence there may look closed
  * to the parser before its closing line is final, or be an open fence the block scanner could not
- * isolate; a Mermaid diagram waits for `fencedBodyConfirmed` before it renders (#5305).
+ * isolate; a Mermaid diagram waits for `fenceClosedAt` before it renders (#5305).
  */
 const LiveTail = createContext<string | undefined>(undefined);
 
@@ -144,7 +144,11 @@ function CodeBlockPre(props: ComponentProps<"pre"> & { node?: unknown }) {
   const tail = useContext(LiveTail);
   if (!open && isMermaidLanguage(markdownCodeLanguage(props.children))) {
     const source = markdownCodeText(props.children);
-    if (tail === undefined || fencedBodyConfirmed(tail, source)) return <MermaidDiagram source={source} />;
+    // The parsed block's own extent in the streaming text, offsets into the same string.
+    const position = (props.node as { position?: { start?: { offset?: number }; end?: { offset?: number } } } | undefined)?.position;
+    if (tail === undefined || fenceClosedAt(tail, position?.start?.offset ?? -1, position?.end?.offset ?? -1)) {
+      return <MermaidDiagram source={source} />;
+    }
   }
   return <CodeBlock {...props} />;
 }

@@ -238,15 +238,17 @@ export type MermaidFrameResult =
   | { ok: true; diagram: RenderedMermaidDiagram }
   | { ok: false; reason: string };
 
-export interface MermaidFrameApi {
-  render(request: MermaidFrameRequest): Promise<MermaidFrameResult>;
+/** The frame's answer to one request, over the channel. */
+export interface MermaidFrameReply {
+  id: string;
+  result: MermaidFrameResult;
 }
 
-/** The renderer iframe, through whose one property the frame's module hands the page its API. */
-export interface MermaidFrameHost extends HTMLIFrameElement {
-  __wollipogMermaidConnect?: (api: MermaidFrameApi) => void;
-}
-/** Data attribute marking the renderer iframe, which the frame's module checks before connecting. */
+/** The frame announces itself to its parent with this message... */
+export const MERMAID_FRAME_READY = "wollipog-mermaid-ready";
+/** ...and the page answers with this one, carrying the channel's port. */
+export const MERMAID_FRAME_CONNECT = "wollipog-mermaid-connect";
+/** Data attribute marking the renderer iframe. */
 export const MERMAID_FRAME_MARKER = "wollipogMermaidFrame";
 
 /**
@@ -259,8 +261,9 @@ export function mermaidFailureReason(error: unknown): string {
   const firstLine = raw.split("\n").map((line) => line.trim()).find(Boolean) ?? "";
   // Mermaid's detector error repeats the whole source after its colon.
   if (/^No diagram type detected/i.test(firstLine)) return "Mermaid doesn't recognize this diagram type.";
-  // An image shape whose picture the renderer's policy refused to load (#5305).
-  if (/source image cannot be decoded|image.*(?:failed to load|could not be loaded)/i.test(firstLine)) {
+  // An image shape whose picture the renderer's policy refused to load (#5305): Chromium's and
+  // WebKit's `HTMLImageElement.decode()` rejections, and Mermaid's own wording.
+  if (/source image cannot be decoded|^loading error\.?$|image.*(?:failed to load|could not be loaded)/i.test(firstLine)) {
     return "Diagrams can't load images from other sites.";
   }
   const text = firstLine

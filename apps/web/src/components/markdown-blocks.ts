@@ -32,22 +32,26 @@ const BLANK_LINE = /^[ \t]*$/;
  * strips from a document's start: these patterns model none of them. */
 const UNUSUAL_TEXT = /[\r\u2028\u2029\uFEFF]/;
 
+/** Block quote markers and indentation before a line's content, and a list item's marker. */
+const CONTAINER_PREFIX = /^(?:[ \t]*>)*[ \t]*(?:(?:[-+*]|\d{1,9}[.)])[ \t]+)?/;
+
 /**
- * Whether the still-streaming `text` contains a fenced block with exactly this `body`, closed by a
- * fence line that a newline has already ended (#5305). A closing line still being written is not
- * final: "```" can become "```x", which is no closing fence at all, and a fence the scanner cannot
- * see (inside a list or quote) is not confirmed either. A Mermaid diagram in a streaming reply
- * renders only once this holds, or once the reply settles, so it is never drawn from half a source.
+ * Whether the fenced code block the parser found at `start`–`end` of the still-streaming `text` is
+ * closed by a fence line that a newline has already ended (#5305). The offsets are the parsed
+ * block's own, so a fence inside a block quote or list item counts like any other. A closing line
+ * still being written is not final ("```" can become "```x", which closes nothing), and a block
+ * the parser could only end at the end of the text is still open. A Mermaid diagram in a streaming
+ * reply renders only once this holds, or once the reply settles, so it is never drawn from half a
+ * source.
  */
-export function fencedBodyConfirmed(text: string, body: string): boolean {
-  if (!body.trim()) return true;
-  for (let at = text.indexOf(body); at !== -1; at = text.indexOf(body, at + 1)) {
-    const after = at + body.length;
-    if ((at > 0 && text[at - 1] !== "\n") || text[after] !== "\n") continue;
-    const end = text.indexOf("\n", after + 1);
-    if (end !== -1 && FENCE_CLOSE.test(text.slice(after + 1, end))) return true;
-  }
-  return false;
+export function fenceClosedAt(text: string, start: number, end: number): boolean {
+  if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end <= start || end >= text.length) return false;
+  if (text[end] !== "\n" || UNUSUAL_TEXT.test(text.slice(start, end + 1))) return false;
+  const lines = text.slice(start, end).split("\n");
+  if (lines.length < 2) return false;
+  const open = /(`{3,}|~{3,})/.exec(lines[0]!.replace(CONTAINER_PREFIX, ""));
+  const close = FENCE_CLOSE.exec(lines[lines.length - 1]!.replace(CONTAINER_PREFIX, ""));
+  return !!open && !!close && close[1]![0] === open[1]![0] && close[1]!.length >= open[1]!.length;
 }
 
 /** The offsets at which `text`'s blocks start; always begins with 0. */

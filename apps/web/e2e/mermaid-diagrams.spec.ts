@@ -74,6 +74,21 @@ test("a person's and an agent's diagrams render in a session transcript, and ord
   const frame = page.locator("iframe[data-wollipog-mermaid-frame]");
   await expect(frame).toHaveCount(1);
   await expect(frame).toHaveAttribute("aria-hidden", "true");
+  await expect(frame).toHaveAttribute("sandbox", "allow-scripts");
+  const renderer = page.frames().find((candidate) => candidate !== page.mainFrame());
+  expect(renderer).toBeDefined();
+  // The renderer runs in an opaque origin: it can reach neither the app's document nor its storage.
+  const reach = await renderer!.evaluate(() => {
+    const attempt = (read: () => unknown) => {
+      try { return typeof read(); } catch { return "blocked"; }
+    };
+    return {
+      origin: window.origin,
+      parentDocument: attempt(() => window.parent.document),
+      storage: attempt(() => window.localStorage),
+    };
+  });
+  expect(reach).toEqual({ origin: "null", parentDocument: "blocked", storage: "blocked" });
   expect(reached).toEqual([]);
 });
 
@@ -179,7 +194,7 @@ test("the expanded viewer zooms, pans and fits, by toolbar, keys and wheel, and 
   await dialog.getByRole("button", { name: "Zoom In" }).click();
   await expect.poll(() => stageScale(stage)).toBeGreaterThan(1);
   const zoomed = await stageScale(stage);
-  await dialog.getByRole("button", { name: "Zoom Out" }).click();
+  await page.keyboard.press("-");
   await expect.poll(() => stageScale(stage)).toBeLessThan(zoomed);
   await dialog.getByRole("button", { name: "Fit to View" }).click();
   await expect.poll(() => stageScale(stage)).toBe(1);
@@ -199,6 +214,18 @@ test("the expanded viewer zooms, pans and fits, by toolbar, keys and wheel, and 
   await page.mouse.move(box.x + box.width / 2 + 80, box.y + box.height / 2 + 40, { steps: 5 });
   await page.mouse.up();
   await expect.poll(() => image.evaluate((element) => element.style.transform)).not.toBe(before);
+  // Arrow keys pan a diagram zoomed past the stage in both directions.
+  const offset = async () => {
+    const match = /translate\((-?[\d.]+)px, (-?[\d.]+)px\)/.exec(await image.evaluate((element) => element.style.transform));
+    return { x: Number(match![1]), y: Number(match![2]) };
+  };
+  for (let step = 0; step < 3; step += 1) await page.keyboard.press("+");
+  await expect.poll(() => stageScale(stage)).toBeGreaterThan(4);
+  const centred = await offset();
+  await page.keyboard.press("ArrowRight");
+  await expect.poll(async () => (await offset()).x).toBeLessThan(centred.x);
+  await page.keyboard.press("ArrowDown");
+  await expect.poll(async () => (await offset()).y).toBeLessThan(centred.y);
   await evidence(page, "viewer-zoomed-desktop");
 
   await page.keyboard.press("Escape");
@@ -315,6 +342,45 @@ for (const theme of ["dark", "light"] as const) {
   }
 }
 
+test("a diagram with a long title keeps the viewer's controls on screen on a phone", async ({ page }) => {
+  await page.setViewportSize(PHONE);
+  await openTranscript(page, "?titled");
+  const name = /^Flowchart: How a change moves from a claimed issue/;
+  const diagram = rendered(page).first();
+  await expect(diagram.getByRole("img", { name })).toBeVisible();
+  await diagram.getByRole("button", { name: "Expand Diagram" }).click();
+  const dialog = page.getByRole("dialog", { name: "Flowchart" });
+  await expect(dialog.getByRole("img", { name })).toBeVisible();
+  for (const control of ["Copy Source", "Download", "Zoom In", "Fit to View", "Done"]) {
+    await expect(dialog.getByRole("button", { name: control })).toBeInViewport({ ratio: 1 });
+  }
+  await expectPageNoHorizontalOverflow(page);
+  await evidence(page, "viewer-titled-phone-dark");
+});
+
+test("diagrams a reader closes before they are drawn are dropped from the renderer's queue", async ({ page }) => {
+  // Tall enough that every gallery diagram asks to be drawn at once.
+  await page.setViewportSize({ width: 1440, height: 9_000 });
+  const queue = () => page.evaluate(() =>
+    (window as unknown as { mermaidQueue(): { pending: number; rendered: number } }).mermaidQueue());
+  // Hold the renderer's script until the transcript closes, so every diagram is still waiting.
+  let releaseRenderer!: () => void;
+  const held = new Promise<void>((resolve) => { releaseRenderer = resolve; });
+  await page.route(/mermaid-frame[^/]*\.js/, async (route) => {
+    await held;
+    await route.continue();
+  });
+  await openTranscript(page, "?gallery&closable");
+  await expect.poll(async () => (await queue()).pending).toBeGreaterThan(3);
+  await page.getByRole("button", { name: "Close Transcript" }).click();
+  const atClose = await queue();
+  expect(atClose.pending).toBeGreaterThan(3);
+  releaseRenderer();
+  await expect.poll(async () => (await queue()).pending).toBe(0);
+  // Only the diagram already being drawn when the transcript closed is finished.
+  expect((await queue()).rendered - atClose.rendered).toBeLessThanOrEqual(1);
+});
+
 /* ------------------------------------------------------------------------------------------------
  * Streaming replies, in an Assistant thread and in a session.
  * ---------------------------------------------------------------------------------------------- */
@@ -364,6 +430,24 @@ for (const surface of ["assistant", "session"] as const) {
     await expect(notices).toHaveCount(0);
   });
 }
+
+test("a streamed diagram inside a quote renders once its fence closes, and an unfinished one shows no error", async ({ page }) => {
+  await page.goto(`/assistants-e2e.html?streaming-reply&path=${encodeURIComponent(streamPaths.assistant)}`);
+  await expect(page.getByText("What did you find in the tracker review?", { exact: true })).toBeVisible();
+  const notices = reply(page).locator(".md-diagram-notice");
+  for (const chunk of ["Quoted:\n\n> ```mer", "maid\n", "> flowchart LR\n", ">   Claim --> Ship\n", "> ``", "`"]) {
+    await stream(page, chunk);
+    await page.waitForTimeout(100);
+    await expect(reply(page).locator(".md-diagram")).toHaveCount(0);
+    await expect(notices).toHaveCount(0);
+  }
+  await stream(page, "\n\nStill writing");
+  const diagram = reply(page).locator(".md-diagram");
+  await expect(diagram).toHaveAttribute("data-diagram-state", "rendered");
+  await expect(diagram.getByRole("img", { name: "Flowchart" })).toBeVisible();
+  await expect(reply(page).locator(".md-streaming-caret")).toBeVisible();
+  await expect(notices).toHaveCount(0);
+});
 
 const HOSTILE_SVG = `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="100%" viewBox="0 0 320.5 200" aria-roledescription="flowchart-v2" style="max-width: 320px;" onload="alert(1)">
 <title>Release Flow</title><desc>How a change ships.</desc>

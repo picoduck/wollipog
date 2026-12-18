@@ -1,14 +1,16 @@
 import {
   FALLBACK_PALETTES,
+  MERMAID_FRAME_CONNECT,
   MERMAID_FRAME_MARKER,
+  MERMAID_FRAME_READY,
+  MERMAID_MAX_DIMENSION,
   MERMAID_RENDER_TIMEOUT_MS,
   MERMAID_SOURCE_MAX_CHARS,
+  MERMAID_SVG_MAX_CHARS,
   paletteKey,
   safeFontFamily,
   safePaletteColor,
-  type MermaidFrameApi,
-  type MermaidFrameHost,
-  type MermaidFrameResult,
+  type MermaidFrameRequest,
   type MermaidPalette,
   type MermaidTheme,
   type RenderedMermaidDiagram,
@@ -16,7 +18,7 @@ import {
 
 /**
  * Mermaid diagrams in rendered Markdown (#5305), on the page's side. Mermaid itself never loads in
- * the page: `renderMermaidDiagram` hands each completed fence to an isolated renderer frame (see
+ * the page: `requestMermaidDiagram` hands each completed fence to an isolated renderer frame (see
  * `mermaid-frame.ts`), one at a time, and keeps the sanitized result in a bounded cache keyed by the
  * exact source and the palette it was drawn in. The page shows results only as images.
  */
@@ -218,13 +220,14 @@ export function mermaidPaletteFor(snapshot: string): MermaidPalette {
  * ---------------------------------------------------------------------------------------------- */
 
 /**
- * The frame's own policy, added to whatever the page's policy already enforces. It may run only
- * same-origin scripts (the renderer's chunks), use inline styles, and show `data:` images; every
- * fetch, font, connection, frame, form and base change is refused.
+ * The frame's own policy, added to whatever policy the page's own document passes down. It may run
+ * only the renderer's one script, use inline styles, and show `data:` images; every fetch, font,
+ * connection, frame, form and base change is refused. `script-src` is filled in with the script's
+ * exact URL when the frame is written.
  */
 export const MERMAID_FRAME_CSP = [
   "default-src 'none'",
-  "script-src 'self'",
+  "script-src %SCRIPT%",
   "style-src 'unsafe-inline'",
   "img-src data:",
   "font-src data:",
@@ -239,10 +242,12 @@ export const MERMAID_FRAME_CSP = [
 const FRAME_START_TIMEOUT_MS = 20_000;
 /** An idle renderer is discarded, releasing Mermaid's memory until another diagram needs it. */
 export const MERMAID_IDLE_RELEASE_MS = 120_000;
+const RENDER_TIMED_OUT = "This diagram took too long to render.";
 
 interface RendererFrame {
   element: HTMLIFrameElement;
-  api: Promise<MermaidFrameApi>;
+  port: Promise<MessagePort>;
+  released: boolean;
 }
 
 let frame: RendererFrame | null = null;
@@ -250,10 +255,10 @@ let releaseTimer: ReturnType<typeof setTimeout> | undefined;
 let frameUrl: Promise<string> | null = null;
 
 function escapeAttribute(value: string): string {
-  return value.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
+  return value.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
-function moduleUrl(): Promise<string> {
+function scriptUrl(): Promise<string> {
   frameUrl ??= import("./mermaid-frame-url.js").then((module) => new URL(module.MERMAID_FRAME_SCRIPT_URL, document.baseURI).href).catch((error: unknown) => {
     frameUrl = null;
     throw error;
@@ -261,14 +266,29 @@ function moduleUrl(): Promise<string> {
   return frameUrl;
 }
 
+/**
+ * The frame's document. Its policy names the script by origin and path (a source expression has no
+ * query), so it allows that one file; nothing else on the app's origin can run there.
+ */
+export function mermaidFrameDocument(url: string): string {
+  const parsed = new URL(url);
+  const source = `${parsed.origin}${parsed.pathname}`.replace(/[;,\s'"]/g, (character) => `%${character.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0")}`);
+  const policy = MERMAID_FRAME_CSP.replace("%SCRIPT%", source);
+  return `<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="${escapeAttribute(policy)}">` +
+    `<script src="${escapeAttribute(url)}"></script></head><body></body></html>`;
+}
+
 function releaseFrame(target: RendererFrame | null = frame): void {
   if (!target) return;
+  target.released = true;
   target.element.remove();
   if (frame === target) frame = null;
 }
 
 function startFrame(): RendererFrame {
-  const element = document.createElement("iframe") as MermaidFrameHost;
+  const element = document.createElement("iframe");
+  // Scripts only: an opaque origin, so the renderer can reach nothing of the app's.
+  element.setAttribute("sandbox", "allow-scripts");
   element.dataset[MERMAID_FRAME_MARKER] = "";
   element.setAttribute("aria-hidden", "true");
   element.tabIndex = -1;
@@ -276,109 +296,201 @@ function startFrame(): RendererFrame {
   // Laid out (Mermaid measures text) but never seen, never hit-tested and never in the tab order.
   element.style.cssText = "position:fixed;left:-10000px;top:0;width:1024px;height:768px;border:0;" +
     "visibility:hidden;pointer-events:none;contain:strict";
-  const api = new Promise<MermaidFrameApi>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error("The diagram renderer did not start.")), FRAME_START_TIMEOUT_MS);
-    element.__wollipogMermaidConnect = (connected) => {
-      clearTimeout(timer);
-      resolve(connected);
+  const started: RendererFrame = { element, released: false, port: Promise.resolve(null as unknown as MessagePort) };
+  started.port = new Promise<MessagePort>((resolve, reject) => {
+    let onReady: ((event: MessageEvent) => void) | null = null;
+    const stop = () => {
+      if (onReady) window.removeEventListener("message", onReady);
+      onReady = null;
     };
-    moduleUrl().then((url) => {
+    const timer = setTimeout(() => {
+      stop();
+      reject(new Error("The diagram renderer did not start."));
+    }, FRAME_START_TIMEOUT_MS);
+    scriptUrl().then((url) => {
+      // Released (timed out) while the script's address was still loading: never attach it.
+      if (started.released) return;
+      onReady = (event: MessageEvent) => {
+        const data = event.data as { type?: unknown } | null;
+        if (event.source !== element.contentWindow || !event.source || data?.type !== MERMAID_FRAME_READY) return;
+        stop();
+        clearTimeout(timer);
+        const channel = new MessageChannel();
+        // An opaque origin cannot be named as the target; the source window itself is the check.
+        (event.source as Window).postMessage({ type: MERMAID_FRAME_CONNECT }, "*", [channel.port2]);
+        resolve(channel.port1);
+      };
+      window.addEventListener("message", onReady);
+      element.srcdoc = mermaidFrameDocument(url);
       document.body.append(element);
-      const doc = element.contentDocument;
-      if (!doc) throw new Error("The diagram renderer frame has no document.");
-      // Written as markup so the policy is in force before the parser reaches the script.
-      doc.open();
-      doc.write(`<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="${escapeAttribute(MERMAID_FRAME_CSP)}">` +
-        `<script type="module" src="${escapeAttribute(url)}"></script></head><body></body></html>`);
-      doc.close();
-      const script = doc.querySelector("script");
-      script?.addEventListener("error", () => reject(new Error("The diagram renderer failed to load.")));
     }).catch((error: unknown) => {
+      stop();
       clearTimeout(timer);
       reject(error);
     });
   });
-  const started: RendererFrame = { element, api };
   // A frame that never started is discarded so the next diagram tries again.
-  api.catch(() => releaseFrame(started));
+  started.port.catch(() => releaseFrame(started));
   return started;
 }
 
-let queue: Promise<unknown> = Promise.resolve();
-let pending = 0;
-let renderCount = 0;
-const inFlight = new Map<string, Promise<MermaidRenderResult>>();
+const MAX_TEXT = 1_000;
 
-function timeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  return Promise.race([
-    promise,
-    new Promise<never>((_resolve, reject) => { timer = setTimeout(() => reject(new Error(message)), ms); }),
-  ]).finally(() => clearTimeout(timer));
+/** Only well-formed plain data from the frame is believed; anything else is a failure. */
+export function mermaidFrameResult(value: unknown): MermaidRenderResult {
+  const result = (value && typeof value === "object" ? value : {}) as Record<string, unknown>;
+  if (result.ok === false && typeof result.reason === "string") {
+    return { status: "failed", reason: result.reason.slice(0, 200) };
+  }
+  const diagram = (result.ok === true && result.diagram && typeof result.diagram === "object" ? result.diagram : null) as Record<string, unknown> | null;
+  const dimension = (field: unknown) => typeof field === "number" && Number.isFinite(field) && field > 0 && field <= MERMAID_MAX_DIMENSION;
+  const text = (field: unknown) => typeof field === "string" && field.length <= MAX_TEXT;
+  if (diagram && typeof diagram.svg === "string" && diagram.svg.length <= MERMAID_SVG_MAX_CHARS && /^<svg[\s>]/.test(diagram.svg)
+    && dimension(diagram.width) && dimension(diagram.height) && text(diagram.type) && text(diagram.title) && text(diagram.description)) {
+    return {
+      status: "rendered",
+      diagram: {
+        svg: diagram.svg as string,
+        width: diagram.width as number,
+        height: diagram.height as number,
+        type: diagram.type as string,
+        title: diagram.title as string,
+        description: diagram.description as string,
+      },
+    };
+  }
+  return { status: "failed", reason: "The diagram renderer returned something unexpected." };
 }
 
-/** Let the page handle input and paint between two diagrams. */
-const yieldToPage = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+let renderCount = 0;
 
 async function renderInFrame(source: string, palette: MermaidPalette): Promise<MermaidRenderResult> {
   clearTimeout(releaseTimer);
   frame ??= startFrame();
   const current = frame;
-  let result: MermaidFrameResult;
-  try {
-    const api = await current.api;
-    renderCount += 1;
-    result = await timeout(api.render({ id: `wollipog-mermaid-${renderCount}`, source, palette }), MERMAID_RENDER_TIMEOUT_MS,
-      "This diagram took too long to render.");
-  } catch (error) {
-    // A renderer that hung is replaced: whatever it was doing is abandoned with its document.
-    if (error instanceof Error && error.message === "This diagram took too long to render.") {
-      releaseFrame(current);
-      return { status: "failed", reason: error.message };
-    }
+  const port = await current.port;
+  renderCount += 1;
+  const id = `wollipog-mermaid-${renderCount}`;
+  const started = performance.now();
+  const reply = await new Promise<{ result: unknown } | null>((resolve) => {
+    const timer = setTimeout(() => resolve(null), MERMAID_RENDER_TIMEOUT_MS);
+    port.onmessage = (event: MessageEvent<unknown>) => {
+      const data = event.data as { id?: unknown; result?: unknown } | null;
+      if (data?.id !== id) return;
+      clearTimeout(timer);
+      resolve({ result: data.result });
+    };
+    port.postMessage({ id, source, palette } satisfies MermaidFrameRequest);
+  });
+  port.onmessage = null;
+  // A renderer that hung, or answered only after its deadline (its work held the thread past the
+  // timer), is replaced: whatever it was doing is abandoned with its document.
+  if (!reply || performance.now() - started > MERMAID_RENDER_TIMEOUT_MS) {
     releaseFrame(current);
-    throw error;
+    return { status: "failed", reason: RENDER_TIMED_OUT };
   }
-  // Only plain values cross back from the frame's realm.
-  return result.ok
-    ? { status: "rendered", diagram: { ...result.diagram } }
-    : { status: "failed", reason: String(result.reason) };
+  return mermaidFrameResult(reply.result);
+}
+
+/* ------------------------------------------------------------------------------------------------
+ * The render queue.
+ * ---------------------------------------------------------------------------------------------- */
+
+interface Job {
+  key: string;
+  source: string;
+  palette: MermaidPalette;
+  /** Mounted diagrams still waiting for this result. At zero, a job not yet started is dropped. */
+  consumers: number;
+  promise: Promise<MermaidRenderResult | null>;
+  resolve: (result: MermaidRenderResult | null) => void;
+}
+
+const jobs = new Map<string, Job>();
+const waiting: Job[] = [];
+let pumping = false;
+
+/** Let the page handle input and paint between two diagrams. */
+const yieldToPage = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+function finish(job: Job, result: MermaidRenderResult | null): void {
+  jobs.delete(job.key);
+  job.resolve(result);
+}
+
+async function pump(): Promise<void> {
+  if (pumping) return;
+  pumping = true;
+  clearTimeout(releaseTimer);
+  try {
+    for (let job = waiting.shift(); job; job = waiting.shift()) {
+      await yieldToPage();
+      if (job.consumers === 0) {
+        finish(job, null);
+        continue;
+      }
+      let result: MermaidRenderResult;
+      try {
+        result = await renderInFrame(job.source, job.palette);
+        cache.set(job.palette.key, job.source, result);
+      } catch {
+        result = { status: "failed", reason: MERMAID_RENDERER_UNAVAILABLE };
+      }
+      finish(job, result);
+    }
+  } finally {
+    pumping = false;
+    clearTimeout(releaseTimer);
+    releaseTimer = setTimeout(() => releaseFrame(), MERMAID_IDLE_RELEASE_MS);
+  }
+}
+
+export interface MermaidRenderRequest {
+  /** The result, or null if every requester released it before it started. */
+  promise: Promise<MermaidRenderResult | null>;
+  /** This requester no longer needs the result; call once, when it unmounts or changes. */
+  release: () => void;
 }
 
 /**
- * Render one completed Mermaid fence. Identical requests share one render; renders run one at a
- * time with a pause between them, so a reply with many diagrams never blocks the page for long.
- * A renderer that cannot start yields `MERMAID_RENDERER_UNAVAILABLE`, which is not cached.
+ * Request one completed Mermaid fence. Identical requests share one render; renders run one at a
+ * time with a pause between them, so a reply with many diagrams never blocks the page for long. A
+ * request whose every requester has released it before it starts is dropped, so diagrams a reader
+ * has left, or drawn in a palette no longer shown, never delay the ones on screen. A renderer that
+ * cannot start yields `MERMAID_RENDERER_UNAVAILABLE`, which is not cached.
  */
-export function renderMermaidDiagram(source: string, palette: MermaidPalette): Promise<MermaidRenderResult> {
+export function requestMermaidDiagram(source: string, palette: MermaidPalette): MermaidRenderRequest {
   const cached = cachedMermaidDiagram(source, palette);
-  if (cached) return Promise.resolve(cached);
+  if (cached) return { promise: Promise.resolve(cached), release: () => undefined };
   const key = `${palette.key}\u0000${source}`;
-  const existing = inFlight.get(key);
-  if (existing) return existing;
-  pending += 1;
-  const run = queue.then(yieldToPage).then(async () => {
-    try {
-      const result = await renderInFrame(source, palette);
-      cache.set(palette.key, source, result);
-      return result;
-    } catch {
-      return { status: "failed", reason: MERMAID_RENDERER_UNAVAILABLE } as const;
-    }
-  }).finally(() => {
-    inFlight.delete(key);
-    pending -= 1;
-    if (pending === 0) {
-      clearTimeout(releaseTimer);
-      releaseTimer = setTimeout(() => releaseFrame(), MERMAID_IDLE_RELEASE_MS);
-    }
-  });
-  inFlight.set(key, run);
-  queue = run;
-  return run;
+  let job = jobs.get(key);
+  if (!job) {
+    let resolve!: (result: MermaidRenderResult | null) => void;
+    const promise = new Promise<MermaidRenderResult | null>((settle) => { resolve = settle; });
+    job = { key, source, palette, consumers: 0, promise, resolve };
+    jobs.set(key, job);
+    waiting.push(job);
+    void pump();
+  }
+  const held = job;
+  held.consumers += 1;
+  let released = false;
+  return {
+    promise: held.promise,
+    release: () => {
+      if (released) return;
+      released = true;
+      held.consumers -= 1;
+    },
+  };
 }
 
-/** How many diagrams the renderer has drawn; tests use it to prove cache reuse. */
+/** Requests waiting for the renderer or being drawn; tests use it to prove released work is dropped. */
+export function mermaidPendingRenders(): number {
+  return jobs.size;
+}
+
+/** How many diagrams the renderer has been asked to draw; tests use it to prove cache reuse. */
 export function mermaidRenderCount(): number {
   return renderCount;
 }
@@ -401,8 +513,17 @@ export function mermaidFileName(diagram: Pick<RenderedMermaidDiagram, "title" | 
   return `${base === "diagram" ? "mermaid-diagram" : `${base}-diagram`}.${extension}`;
 }
 
-export function mermaidSvgBlob(diagram: RenderedMermaidDiagram): Blob {
-  return new Blob([`<?xml version="1.0" encoding="UTF-8"?>\n${diagram.svg}\n`], { type: "image/svg+xml" });
+/**
+ * The SVG file. A downloaded file opens on its own, outside the renderer frame's policy, so it is
+ * sanitized again here, with the page's own DOMPurify, whatever the frame returned.
+ */
+export async function mermaidSvgBlob(diagram: RenderedMermaidDiagram): Promise<Blob> {
+  // The background the frame painted on the root, kept as it is.
+  const background = /background-color: (#[0-9a-f]{6})/i.exec(diagram.svg.slice(0, diagram.svg.indexOf(">")))?.[1] ?? "#ffffff";
+  const [{ default: createDOMPurify }, { sanitizeMermaidSvg }] = await Promise.all([import("dompurify"), import("./mermaid-svg.js")]);
+  const sanitized = sanitizeMermaidSvg(diagram.svg, createDOMPurify(window), new XMLSerializer(), background);
+  if (!sanitized.ok) throw new Error(sanitized.reason);
+  return new Blob([`<?xml version="1.0" encoding="UTF-8"?>\n${sanitized.diagram.svg}\n`], { type: "image/svg+xml" });
 }
 
 /** The largest PNG side and area drawn, so a huge diagram cannot exhaust canvas memory. */
