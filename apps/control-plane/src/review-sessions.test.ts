@@ -1340,6 +1340,21 @@ test("a new assessment clears an interrupted review by revision, independent of 
   } finally { h.db.close(); }
 });
 
+test("a stopped requester cannot receive a review that settles after the stop", () => {
+  const h = harness();
+  try {
+    const view = requested(h);
+    h.svc.onSessionStatus("s1", "stopped", undefined, undefined, "r");
+    assert.equal(h.db.getSession("s1")!.status, "stopped");
+    h.svc.onReviewSessionUpdate("r", { type: "review_session_update", sessionId: view.reviewSessionId,
+      state: "completed", output: report(), round: ROUND, verdict: VALID } as never);
+    h.svc.retryDuePrompts();
+    assert.equal(h.db.getSession("s1")!.reviewRuns!.pending, 1, "a held result alone does not establish liveness");
+    assert.equal(continuationCommands(h).size, 0);
+    assert.equal(immediatePrompts(h).length, 0);
+  } finally { h.db.close(); }
+});
+
 test("a requester that ends for good is owed no continuation", () => {
   const h = harness();
   try {

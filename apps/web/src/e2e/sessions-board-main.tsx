@@ -406,6 +406,27 @@ if (new URLSearchParams(location.search).has("no-input")) {
     if (sessions[index]!.column === "input_required") sessions.splice(index, 1);
   }
 }
+if (new URLSearchParams(location.search).has("managed-reviews")) {
+  const at = Date.now() - 60_000;
+  const requester = (id: string, title: string, reviews: Partial<NonNullable<SessionView["reviewRuns"]>>) =>
+    session(id, title, "review", {
+      updatedAt: at, lastEventAt: at,
+      attention: { version: 1, meaningfulAt: at, humanActions: [], result: { revision: id, at, owner: "human" },
+        acknowledgedRevision: null },
+      reviewRuns: { count: 2, active: 0, updatedAt: at + 100, ...reviews },
+    });
+  sessions.splice(0, sessions.length,
+    requester("a", "Review the storage migration and verify backwards compatibility with earlier clients", { active: 2 }),
+    requester("b", "Audit release checks", { pending: 1 }),
+    requester("c", "Validate the mobile layout", { pending: 1, pendingFailed: 1 }),
+    requester("d", "Check the delivery receipt", { interrupted: "blocked" }),
+    requester("e", "Inspect the canceled run", { interrupted: "canceled" }),
+    requester("f", "Assess the final report", {}),
+    requester("g", "Compare two changes", { active: 1, pending: 1 }),
+    requester("h", "Verify the updated documentation", { active: 1 }),
+  );
+}
+
 // At-rest Orchestrator roots in each campaign state (#2938), as a v297 list snapshot sends them: the
 // server's lifecycle column (Review for an idle session) and a Full Control root's campaign status.
 // Each holds an unacknowledged result. An ordinary running session and a question keep their columns.
@@ -443,27 +464,6 @@ if (new URLSearchParams(location.search).has("campaigns")) {
         status: "running", updatedAt: at, lastEventAt: at }),
     );
   }
-}
-
-if (new URLSearchParams(location.search).has("managed-reviews")) {
-  const at = Date.now() - 60_000;
-  const requester = (id: string, title: string, reviews: Partial<NonNullable<SessionView["reviewRuns"]>>) =>
-    session(id, title, "review", {
-      updatedAt: at, lastEventAt: at,
-      attention: { version: 1, meaningfulAt: at, humanActions: [], result: { revision: id, at, owner: "human" },
-        acknowledgedRevision: null },
-      reviewRuns: { count: 2, active: 0, updatedAt: at + 100, ...reviews },
-    });
-  sessions.splice(0, sessions.length,
-    requester("a", "Review the storage migration and verify backwards compatibility with earlier clients", { active: 2 }),
-    requester("b", "Audit release checks", { pending: 1 }),
-    requester("c", "Validate the mobile layout", { pending: 1, pendingFailed: 1 }),
-    requester("d", "Check the delivery receipt", { interrupted: "blocked" }),
-    requester("e", "Inspect the canceled run", { interrupted: "canceled" }),
-    requester("f", "Assess the final report", {}),
-    requester("g", "Compare two changes", { active: 1, pending: 1 }),
-    requester("h", "Verify the updated documentation", { active: 1 }),
-  );
 }
 
 const reminders: SessionReminderView[] = [

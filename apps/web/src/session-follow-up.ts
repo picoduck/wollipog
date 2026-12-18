@@ -1,4 +1,4 @@
-import { sessionCampaignRequests } from "@wollipog/protocol";
+import { isTerminal, sessionCampaignRequests } from "@wollipog/protocol";
 import { attentionRequestRank, columnForStatus, pendingRequests, type BoardColumn, type SessionView } from "@wollipog/protocol";
 
 export type SessionFollowUpGroup = "needs_input" | "ready_for_review" | "working" | "quiet";
@@ -78,7 +78,7 @@ export function sessionBoardColumn(session: Pick<SessionView, "column" | "status
   if (session.status !== "idle" || column !== columnForStatus("idle") || session.stopOperation || reminderFired) return column;
   if ((session.attention?.humanActions?.length ?? 0) > 0 || (sessionCampaignRequests(session)?.human ?? 0) > 0) return column;
   if (reviewInterruption(session) === "blocked") return "input_required";
-  if (reviewWorking(session) || activeFullControlCampaign(session)) return "running";
+  if (workingReviews(session) || activeFullControlCampaign(session)) return "running";
   if (completedFullControlCampaign(session)) return "done";
   return column;
 }
@@ -91,8 +91,10 @@ export function outstandingSessionResult(session: Pick<SessionView, "attention">
     ? facts.result : null;
 }
 
-function reviewWorking({ reviewRuns }: Pick<SessionView, "reviewRuns">) {
-  return (reviewRuns?.active ?? 0) > 0 || (reviewRuns?.pending ?? 0) > 0;
+/** A review can settle after its requester ended, leaving a held delivery that cannot
+ * resume that requester. Keep the record in Cross-Model Reviews without claiming liveness. */
+export function workingReviews({ status, reviewRuns }: Pick<SessionView, "status" | "reviewRuns">) {
+  return reviewRuns && !isTerminal(status) && (reviewRuns.active > 0 || (reviewRuns.pending ?? 0) > 0) ? reviewRuns : null;
 }
 
 /** A canceled review owes no wake. A failed or uncertain delivery needs inspection.
@@ -104,7 +106,7 @@ export function reviewInterruption(session: Pick<SessionView, "reviewRuns" | "st
 /** Foreground work, a pending stop, or background work and reviews still returning to the conversation. */
 export function sessionWorking(session: Pick<SessionView, "status" | "stopOperation" | "backgroundWorkState" | "reviewRuns">) {
   return ["running", "starting", "queued"].includes(session.status) || session.stopOperation?.status === "stop_pending" ||
-    session.backgroundWorkState === "running" || session.backgroundWorkState === "continuation_pending" || reviewWorking(session);
+    session.backgroundWorkState === "running" || session.backgroundWorkState === "continuation_pending" || workingReviews(session) !== null;
 }
 
 /** Ancestors whose work is unfinished, even when intermediate turns or sibling results are at rest.
@@ -140,7 +142,7 @@ export function sessionFollowUp(session: SessionView, { familyWorking = false }:
     session.backgroundDeliveries?.some((delivery) =>
       delivery.watchdogState === "continuation_blocked" || delivery.watchdogState === "accepted_without_result"));
   const interruption = reviewInterruption(session);
-  const result = sessionWorking(session) || familyWorking || interruption ? null : outstandingSessionResult(session);
+  const result = sessionWorking(session) || familyWorking || interruption === "blocked" ? null : outstandingSessionResult(session);
   const group: SessionFollowUpGroup = firstAction || recovery || interruption === "blocked" || (sessionCampaignRequests(session)?.human ?? 0) > 0 ||
     (!session.attention && !session.pendingRequestOwners && session.status === "input_required")
     ? "needs_input" : result ? "ready_for_review" :

@@ -1,4 +1,4 @@
-import { reviewInterruption, sessionFollowUp } from "./session-follow-up.js";
+import { reviewInterruption, sessionFollowUp, workingReviews } from "./session-follow-up.js";
 import { sessionCampaignRequests } from "@wollipog/protocol";
 /**
  * The one status vocabulary (docs/design-system.md §11.2).
@@ -769,8 +769,9 @@ function sessionWaitCondition(wait: SessionWaitCondition): SessionCondition {
 }
 
 function managedReviewWork(session: SessionStatusSource): SessionCondition | null {
-  const { active = 0, pending = 0, pendingFailed = 0 } = session.reviewRuns ?? {};
-  if (!active && !pending) return null;
+  const reviews = workingReviews(session);
+  if (!reviews) return null;
+  const { active, pending = 0, pendingFailed = 0 } = reviews;
   const detail = [];
   if (active) detail.push(`${active} ${plural(active, "review is", "reviews are")} requested or running.`);
   if (pending) detail.push(`${pending} ${plural(pending, "result awaits", "results await")} automatic delivery to this session.`);

@@ -48,6 +48,20 @@ test("managed reviews keep the requester working through the last automatic deli
   assert.equal(sessionBoardColumn(assessed), "review");
 });
 
+test("late reviews of a stopped requester cannot keep its family working", () => {
+  const parent = requester({});
+  for (const status of ["stopped", "failed", "completed"] as const) {
+    for (const reviews of [{ active: 1 }, { pending: 1 }]) {
+      const ended = { ...requester(reviews), id: "ended", parentSessionId: parent.id, status };
+      assert.equal(sessionWorking(ended), false);
+      assert.equal(sessionsWithWorkingDescendants([parent, ended]).has(parent.id), false);
+      assert.notEqual(inboxThreadChildState(ended), "running");
+      assert.doesNotMatch(sessionRowStatus(ended).details, /Review in Progress|Review Result Pending/);
+      assert.ok(sessionHeaderStatusSummary(ended).conditions.every(c => c.kind !== "managed_review"));
+    }
+  }
+});
+
 test("review failure delivery, blocked delivery and cancellation have distinct next steps", () => {
   const failed = requester({ pending: 1, pendingFailed: 1 });
   checkStatus(failed, "Failed Review Pending");
@@ -60,6 +74,10 @@ test("review failure delivery, blocked delivery and cancellation have distinct n
   assert.equal(sessionFollowUp(blocked).group, "needs_input");
   assert.equal(sessionBoardColumn(blocked), "input_required");
   const canceled = requester({ interrupted: "canceled" });
+  assert.equal(sessionFollowUp(canceled).group, "ready_for_review", "cancellation alone does not supersede a result");
+  assert.equal(sessionRowStatus(canceled).lifecycle.meta.label, "Review Canceled");
+  assert.equal(sessionHeaderStatusSummary(canceled).secondary?.meta.label, "Ready for Review");
+  canceled.attention!.acknowledgedRevision = "prior";
   checkStatus(canceled, "Review Canceled");
   assert.equal(sessionFollowUp(canceled).group, "quiet");
   assert.equal(sessionWorking(canceled), false);

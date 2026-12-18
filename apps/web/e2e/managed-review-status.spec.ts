@@ -33,7 +33,8 @@ for (const width of [1280, 390]) for (const theme of ["dark", "light"] as const)
     await expect(row.locator(".row-status")).toHaveText("Review in Progress");
     await expect(page.locator(".inbox-row", { hasText: "Audit release checks" }).locator(".row-status")).toHaveText("Review Result Pending");
     await expect(page.locator(".inbox-row", { hasText: "delivery receipt" }).locator(".row-status")).toHaveText("Review Blocked");
-    await expect(page.locator(".inbox-row", { hasText: "canceled run" }).locator(".row-status")).toHaveText("Review Canceled");
+    await expect(page.locator(".inbox-row", { hasText: "canceled run" }).locator(".row-status .status"))
+      .toHaveText(["Review Canceled", "Ready for Review"]);
     await row.locator(".inbox-row-title").click();
     if (width === 1280) {
       const preview = page.locator(".session-preview-bar .detail-bar-status");
