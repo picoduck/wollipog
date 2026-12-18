@@ -223,6 +223,12 @@ export const UI_CONNECTION_RATE_WINDOW_MS = 10_000;
 export const MAX_UI_BACKGROUND_OBSERVATIONS_PER_CONNECTION = 1_024;
 export const MAX_UI_BACKGROUND_OBSERVATIONS_PER_WINDOW = 128;
 export const UI_BACKGROUND_OBSERVATION_RATE_WINDOW_MS = 10_000;
+/** Upper bounds for Hub's per-session tracking maps and per-UI-client tracking sets (#5224). */
+export const MAX_SESSION_PROJECT_STATE_ENTRIES = 1_024;
+export const MAX_UI_VISIBLE_SESSION_IDS = 512;
+export const MAX_UI_SENT_COMMAND_PERMISSIONS = 512;
+export const MAX_UI_HIDDEN_REMINDER_SESSION_IDS = 512;
+export const MAX_UI_SUBSCRIBED_SESSION_IDS = 4_096;
 export const INDEFINITE_SESSION_REMINDER_UI_PROTOCOL = 174;
 /** The refusal a client older than that protocol receives when it reads a Someday reminder. The
  * versions travel beside it as `requiredClientProtocolVersion` and `clientProtocolVersion` (#3254). */
@@ -263,7 +269,10 @@ function sessionPacingKeys(session: SessionView): SessionPacingKeys {
     streaming.push(rest[field]);
     delete rest[field];
   }
-  return { transition: JSON.stringify(rest), streaming: JSON.stringify(streaming) };
+  return {
+    transition: frameDigest(JSON.stringify(rest)),
+    streaming: frameDigest(JSON.stringify(streaming)),
+  };
 }
 
 interface SessionUpsertPacing {
@@ -280,6 +289,11 @@ interface OutboundFrame {
   coalesceKey?: string;
   sessionUpsert?: SessionUpsertIdentity;
   removedSessionId?: string;
+  /** Session whose queued event, history reset, or removal must be delivered before any later
+   * permission-refresh upsert for that same session (#2760, #5224). */
+  barrierSessionId?: string;
+  /** Monotonic per-client enqueue sequence so deferred refreshes only wait for pre-existing barriers. */
+  outboundSeq?: number;
 }
 
 interface SessionUpsertIdentity {
@@ -288,7 +302,7 @@ interface SessionUpsertIdentity {
   inventoryDigest?: string;
 }
 
-const MAX_SENT_SESSION_UPSERTS = 1024;
+const MAX_SENT_SESSION_UPSERTS = 512;
 
 function frameDigest(data: string): string {
   return createHash("sha256").update(data).digest("base64url");
@@ -319,11 +333,13 @@ interface UiClientInfo {
   uiProtocolVersion?: number | null;
   principal?: AuthPrincipal;
   visibleSessionIds?: Set<string>;
+  visibleSessionIdsOverflowed?: boolean;
   visibleRunnerIds?: Set<string>;
   visibleProjectIds?: Set<string>;
   subscribedSessionIds?: Set<string>;
   close: (code?: number, reason?: string) => void;
   outbound?: OutboundFrame[];
+  nextOutboundSeq?: number;
   queuedBytes?: number;
   sending?: boolean;
   initialFrames?: readonly string[];
@@ -340,9 +356,21 @@ interface UiClientInfo {
   observedBackgroundDeliveryKeys?: Set<string>;
   /** Pending Someday sessions omitted from a legacy UI's compatibility projection. */
   hiddenIndefiniteReminderSessionIds?: Set<string>;
+  hiddenIndefiniteReminderOverflowed?: boolean;
   /** The command-permission verdict and hold advice last sent for each session (#1843, #1875), so
    * a scope change can resend only the sessions whose verdict or advice it changed. */
   sentCommandPermissions?: Map<string, string>;
+  sentCommandPermissionsOverflowed?: boolean;
+  /** Resumable command-permission refresh queue for async sockets after visibility/permission overflow (#5224). */
+  pendingPermissionRefresh?: {
+    ids: string[];
+    index: number;
+    deferred: string[];
+    ready: string[];
+    barrierCutoffSeq: number;
+    preferNext?: boolean;
+    atLimitSkips: number;
+  };
   /** Only dispatched frames are inventory bases. A queued frame can still be coalesced away. */
   sentSessionUpserts?: Map<string, SessionUpsertIdentity>;
   backgroundObservationWindowStartedAt?: number;
@@ -353,7 +381,7 @@ interface UiClientInfo {
 }
 
 /** Bound on one client's cached session access decisions; past it the cache starts over. */
-const MAX_CACHED_SESSION_ACCESS_DECISIONS = 4_096;
+const MAX_CACHED_SESSION_ACCESS_DECISIONS = 512;
 
 interface UiSubscriptionAdmission {
   windowStartedAt: number;
@@ -371,6 +399,12 @@ export interface HubOptions {
   maxUiClientsPerAdmissionKey?: number;
   maxUiConnectionStartsPerWindow?: number;
   maxUiConnectionStartsGlobalPerWindow?: number;
+  /** Per-session and per-UI-client tracking bounds; configurable for deterministic LRU tests. */
+  maxSessionProjectStateEntries?: number;
+  maxUiVisibleSessionIds?: number;
+  maxUiSentCommandPermissions?: number;
+  maxUiHiddenReminderSessionIds?: number;
+  maxUiSubscribedSessionIds?: number;
 }
 
 export type UiSubscriptionApplyResult =
@@ -512,12 +546,20 @@ export class Hub {
     held: boolean;
     activeTurnId?: string;
   }>();
-  /** O(1) projection of the only Session fields that affect Project/Location counts or membership. */
+  /** O(1) bounded LRU projection of the Session fields that affect Project/Location counts or
+   * membership (#5224). Archived sessions are never preloaded and evict before unarchived ones. */
   private readonly sessionProjectState = new Map<string, string>();
-  /** O(1) projection of whether each Session currently occupies a live slot in its parent. */
-  private readonly sessionParentCapacityState = new Map<string, boolean>();
+  private sessionProjectStateOverflowed = false;
+  /** Live non-archived, non-terminal sessions currently occupying a parent capacity slot (#5224). */
+  private readonly sessionParentCapacityState = new Set<string>();
+  private readonly maxSessionProjectStateEntries: number;
+  private readonly maxUiVisibleSessionIds: number;
+  private readonly maxUiSentCommandPermissions: number;
+  private readonly maxUiHiddenReminderSessionIds: number;
+  private readonly maxUiSubscribedSessionIds: number;
   /** Streaming upsert pacing per session, oldest send first so expired entries prune from the head. */
   private readonly sessionUpsertPacing = new Map<string, SessionUpsertPacing>();
+  private sessionUpsertPacingSweepTimer?: ReturnType<typeof setTimeout>;
 
   constructor(private readonly db: ControlPlaneDb, options: HubOptions = {}) {
     this.skillRequestNow = options.skillRequestNow ?? (() => performance.now());
@@ -538,17 +580,177 @@ export class Hub {
       1,
       Math.floor(options.maxUiConnectionStartsGlobalPerWindow ?? MAX_UI_CONNECTION_STARTS_GLOBAL_PER_WINDOW),
     );
+    this.maxSessionProjectStateEntries = Math.max(
+      1,
+      Math.floor(options.maxSessionProjectStateEntries ?? MAX_SESSION_PROJECT_STATE_ENTRIES),
+    );
+    this.maxUiVisibleSessionIds = Math.max(
+      1,
+      Math.floor(options.maxUiVisibleSessionIds ?? MAX_UI_VISIBLE_SESSION_IDS),
+    );
+    this.maxUiSentCommandPermissions = Math.max(
+      1,
+      Math.floor(options.maxUiSentCommandPermissions ?? MAX_UI_SENT_COMMAND_PERMISSIONS),
+    );
+    this.maxUiHiddenReminderSessionIds = Math.max(
+      1,
+      Math.floor(options.maxUiHiddenReminderSessionIds ?? MAX_UI_HIDDEN_REMINDER_SESSION_IDS),
+    );
+    this.maxUiSubscribedSessionIds = Math.max(
+      1,
+      Math.floor(options.maxUiSubscribedSessionIds ?? MAX_UI_SUBSCRIBED_SESSION_IDS),
+    );
     // A held-back background result is not blocked while its parent turn runs (#3073). The queue
     // overlay is the only record of that turn; a disconnect clears it (`clearRunnerQueues`).
     this.db.setLiveTurnSource?.((sessionId) => this.queuedBySession.get(sessionId)?.activeTurnId);
+    this.db.clearPendingProjectMemorySync?.();
     try {
-      for (const session of this.db.listSessions({ includeArchived: true })) {
-        this.sessionProjectState.set(session.id, this.projectStateKey(session));
-        this.sessionParentCapacityState.set(session.id, this.occupiesParentCapacity(session));
+      const initialSessions = typeof this.db.listSessionHubStates === "function"
+        ? this.db.listSessionHubStates(false)
+        : this.db.listSessions({ includeArchived: false });
+      for (const session of initialSessions) {
+        if (session.archived) continue;
+        this.setSessionProjectState(session.id, this.projectStateKey(session));
+        if (this.occupiesParentCapacity(session)) this.sessionParentCapacityState.add(session.id);
       }
     } catch {
       // Narrow test doubles that exercise runner-only behavior intentionally omit session reads.
     }
+  }
+
+  private setSessionProjectState(sessionId: string, state: string): void {
+    this.sessionProjectState.delete(sessionId);
+    this.sessionProjectState.set(sessionId, state);
+    if (this.sessionProjectState.size <= this.maxSessionProjectStateEntries) return;
+    // Evict cold archived entries first before evicting unarchived entries.
+    for (const [candidateId, candidateState] of this.sessionProjectState) {
+      if (this.sessionProjectState.size <= this.maxSessionProjectStateEntries) return;
+      if (candidateState.split("\u0000", 2)[1] !== "1") continue;
+      this.sessionProjectState.delete(candidateId);
+      this.sessionProjectStateOverflowed = true;
+    }
+    while (this.sessionProjectState.size > this.maxSessionProjectStateEntries) {
+      const oldest = this.sessionProjectState.keys().next().value;
+      if (oldest === undefined) break;
+      this.sessionProjectState.delete(oldest);
+      this.sessionProjectStateOverflowed = true;
+    }
+  }
+
+  private addBoundedSet(set: Set<string>, value: string, maxEntries: number): boolean {
+    set.delete(value);
+    set.add(value);
+    let evicted = false;
+    while (set.size > maxEntries) {
+      const oldest = set.values().next().value;
+      if (oldest === undefined) break;
+      set.delete(oldest);
+      evicted = true;
+    }
+    return evicted;
+  }
+
+  /** Capture authorized UI sockets whose visibility set overflowed before a session row is deleted,
+   * so deletion delivery survives bounded visibility sets without relaxing scoped authorization. */
+  captureSessionRemovalAudience(sessionId: string): Set<Socket> | undefined {
+    let audience: Set<Socket> | undefined;
+    for (const [client, info] of this.uiClients) {
+      if (!info.visibleSessionIdsOverflowed) continue;
+      audience ??= new Set();
+      if (info.principal === undefined || this.clientCanAccessSession(info.principal, sessionId, info)) {
+        audience.add(client);
+      }
+    }
+    return audience;
+  }
+
+  /** Capture pre-deletion overflow audiences for every session owned by `runnerId` before bulk
+   * runner or box deletion removes those rows and their ownership records (#5224). */
+  captureRunnerSessionRemovalAudiences(runnerId: string): Map<string, Set<Socket>> | undefined {
+    let hasOverflowed = false;
+    for (const info of this.uiClients.values()) {
+      if (info.visibleSessionIdsOverflowed) {
+        hasOverflowed = true;
+        break;
+      }
+    }
+    if (!hasOverflowed) return undefined;
+    const sessions = typeof this.db.listSessionRouting === "function"
+      ? this.db.listSessionRouting(runnerId)
+      : this.db.listSessions({ includeArchived: true }).filter((session) => session.runnerId === runnerId);
+    const audiences = new Map<string, Set<Socket>>();
+    for (const session of sessions) {
+      audiences.set(session.id, this.captureSessionRemovalAudience(session.id) ?? new Set());
+    }
+    return audiences;
+  }
+
+  private hasPendingSomedayReminder(info: UiClientInfo, sessionId: string): boolean {
+    const reminderUserId = info.principal === undefined
+      ? LOCAL_OWNER_USER_ID
+      : info.principal.kind === "human"
+        ? info.principal.userId
+        : null;
+    if (reminderUserId === null) return false;
+    if (typeof this.db.getSessionReminder === "function") {
+      const reminder = this.db.getSessionReminder(sessionId, reminderUserId);
+      return reminder?.scheduleKind === "someday" && reminder.state === "pending";
+    }
+    if (typeof this.db.listSessionReminders === "function") {
+      return this.db.listSessionReminders(reminderUserId).some(
+        (reminder) => reminder.sessionId === sessionId && reminder.scheduleKind === "someday" && reminder.state === "pending",
+      );
+    }
+    return false;
+  }
+
+  private setBoundedMap<V>(map: Map<string, V>, key: string, value: V, maxEntries: number): boolean {
+    map.delete(key);
+    map.set(key, value);
+    let evicted = false;
+    while (map.size > maxEntries) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+      evicted = true;
+    }
+    return evicted;
+  }
+
+  /** Entry counts of bounded Hub state and per-client tracking sets (for diagnostics and tests). */
+  cacheStats(): {
+    sessionProjectState: number;
+    sessionParentCapacityState: number;
+    sessionUpsertPacing: number;
+    uiClients: number;
+    maxClientVisibleSessionIds: number;
+    maxClientSentCommandPermissions: number;
+    maxClientHiddenReminderSessionIds: number;
+    maxClientSubscribedSessionIds: number;
+  } {
+    let maxClientVisibleSessionIds = 0;
+    let maxClientSentCommandPermissions = 0;
+    let maxClientHiddenReminderSessionIds = 0;
+    let maxClientSubscribedSessionIds = 0;
+    for (const info of this.uiClients.values()) {
+      maxClientVisibleSessionIds = Math.max(maxClientVisibleSessionIds, info.visibleSessionIds?.size ?? 0);
+      maxClientSentCommandPermissions = Math.max(maxClientSentCommandPermissions, info.sentCommandPermissions?.size ?? 0);
+      maxClientHiddenReminderSessionIds = Math.max(
+        maxClientHiddenReminderSessionIds,
+        info.hiddenIndefiniteReminderSessionIds?.size ?? 0,
+      );
+      maxClientSubscribedSessionIds = Math.max(maxClientSubscribedSessionIds, info.subscribedSessionIds?.size ?? 0);
+    }
+    return {
+      sessionProjectState: this.sessionProjectState.size,
+      sessionParentCapacityState: this.sessionParentCapacityState.size,
+      sessionUpsertPacing: this.sessionUpsertPacing.size,
+      uiClients: this.uiClients.size,
+      maxClientVisibleSessionIds,
+      maxClientSentCommandPermissions,
+      maxClientHiddenReminderSessionIds,
+      maxClientSubscribedSessionIds,
+    };
   }
 
   /* ----------------------------- Runners --------------------------------- */
@@ -682,7 +884,10 @@ export class Hub {
 
   syncArtifactUploads(userId?: string, runnerId?: string): void {
     const cache = new Map<string | undefined, ArtifactUploadPreference>();
-    for (const session of this.db.listSessions({ includeArchived: true })) {
+    const sessions = typeof this.db.listSessionRouting === "function"
+      ? this.db.listSessionRouting(runnerId)
+      : this.db.listSessions({ includeArchived: true });
+    for (const session of sessions) {
       if (runnerId && session.runnerId !== runnerId) continue;
       this.syncSessionArtifactUploads(session, userId, cache);
     }
@@ -715,7 +920,10 @@ export class Hub {
   /** After a user saves Agent Questions: their sessions keep their running block and take the new
    * preference at their next launch or resume. */
   syncAgentQuestions(userId: string): void {
-    for (const session of this.db.listSessions({ includeArchived: true })) this.syncSessionAgentQuestions(session, userId);
+    const sessions = typeof this.db.listSessionRouting === "function"
+      ? this.db.listSessionRouting()
+      : this.db.listSessions({ includeArchived: true });
+    for (const session of sessions) this.syncSessionAgentQuestions(session, userId);
   }
 
   sendToRunner(runnerId: string, msg: ControlPlaneToRunner): boolean {
@@ -1073,21 +1281,55 @@ export class Hub {
   private installUiSnapshot(client: Socket, info: UiClientInfo, snapshot: UiSnapshotMessage,
     frames: readonly string[], hiddenIds: Set<string>): void {
     info.visibleRunnerIds = new Set(snapshot.runners.map((runner) => runner.runnerId));
-    info.visibleSessionIds = new Set(snapshot.sessions.map((session) => session.id));
+    info.visibleSessionIds = new Set<string>();
+    info.visibleSessionIdsOverflowed = false;
+    for (const session of snapshot.sessions) {
+      if (this.addBoundedSet(info.visibleSessionIds, session.id, this.maxUiVisibleSessionIds)) {
+        info.visibleSessionIdsOverflowed = true;
+      }
+    }
     info.visibleProjectIds = new Set((snapshot.projects ?? []).map((project) => project.id));
-    info.hiddenIndefiniteReminderSessionIds = new Set(hiddenIds);
-    if (info.principal) info.sentCommandPermissions = new Map([
-      ...snapshot.sessions.map((session) => [session.id,permissionsKey(session)] as const),
-      ...(info.sentCommandPermissions ?? []),
-    ]);
-    for (const [changes,visible] of [
-      [info.snapshotVisibilityChanges?.sessions,info.visibleSessionIds],
-      [info.snapshotVisibilityChanges?.runners,info.visibleRunnerIds],
-      [info.snapshotVisibilityChanges?.projects,info.visibleProjectIds],
+    info.hiddenIndefiniteReminderSessionIds = new Set<string>();
+    info.hiddenIndefiniteReminderOverflowed = false;
+    for (const hiddenId of hiddenIds) {
+      if (this.addBoundedSet(info.hiddenIndefiniteReminderSessionIds, hiddenId, this.maxUiHiddenReminderSessionIds)) {
+        info.hiddenIndefiniteReminderOverflowed = true;
+      }
+    }
+    if (info.principal) {
+      const priorPermissions = info.sentCommandPermissions;
+      const nextPermissions = new Map<string, string>();
+      let overflowed = info.sentCommandPermissionsOverflowed === true;
+      for (const session of snapshot.sessions) {
+        if (this.setBoundedMap(nextPermissions, session.id, permissionsKey(session), this.maxUiSentCommandPermissions)) {
+          overflowed = true;
+        }
+      }
+      for (const [id, key] of priorPermissions ?? []) {
+        if (this.setBoundedMap(nextPermissions, id, key, this.maxUiSentCommandPermissions)) {
+          overflowed = true;
+        }
+      }
+      info.sentCommandPermissions = nextPermissions;
+      info.sentCommandPermissionsOverflowed = overflowed;
+    }
+    for (const [changes, visible, limit, isSession] of [
+      [info.snapshotVisibilityChanges?.sessions, info.visibleSessionIds, this.maxUiVisibleSessionIds, true],
+      [info.snapshotVisibilityChanges?.runners, info.visibleRunnerIds, Number.POSITIVE_INFINITY, false],
+      [info.snapshotVisibilityChanges?.projects, info.visibleProjectIds, Number.POSITIVE_INFINITY, false],
     ] as const) {
-      for (const [id,present] of changes ?? []) {
-        if (present) visible.add(id);
-        else visible.delete(id);
+      for (const [id, present] of changes ?? []) {
+        if (present) {
+          if (Number.isFinite(limit)) {
+            if (this.addBoundedSet(visible, id, limit) && isSession) {
+              info.visibleSessionIdsOverflowed = true;
+            }
+          } else {
+            visible.add(id);
+          }
+        } else {
+          visible.delete(id);
+        }
       }
     }
     for (const [id,present] of info.snapshotVisibilityChanges?.sessions ?? []) {
@@ -1116,12 +1358,19 @@ export class Hub {
     info.snapshotSessionIds = undefined;
     info.snapshotVisibilityChanges = undefined;
     info.visibleSessionIds?.clear();
+    info.visibleSessionIdsOverflowed = false;
     info.visibleRunnerIds?.clear();
     info.visibleProjectIds?.clear();
     info.subscribedSessionIds?.clear();
     info.observedBackgroundDeliveryKeys?.clear();
     info.hiddenIndefiniteReminderSessionIds?.clear();
+    info.hiddenIndefiniteReminderOverflowed = false;
+    info.sentCommandPermissions?.clear();
+    info.sentCommandPermissionsOverflowed = false;
+    info.pendingPermissionRefresh = undefined;
     info.sentSessionUpserts?.clear();
+    info.sessionAccess = undefined;
+    if (this.uiClients.size === 0) this.clearAllSessionUpsertPacing();
   }
 
   /** Replace the high-volume live stream selection. Undefined means a pre-subscription dashboard
@@ -1144,7 +1393,13 @@ export class Hub {
 
     const acceptedSessionIds = [...new Set(info.principal
       ? sessionIds.filter((sessionId) => this.db.canAccessSession(info.principal!, sessionId))
-      : sessionIds)].filter((sessionId) => !info.hiddenIndefiniteReminderSessionIds?.has(sessionId)).sort();
+      : sessionIds)]
+      .filter((sessionId) =>
+        !info.hiddenIndefiniteReminderSessionIds?.has(sessionId) &&
+        !(info.hiddenIndefiniteReminderOverflowed && this.hasPendingSomedayReminder(info, sessionId)),
+      )
+      .slice(0, this.maxUiSubscribedSessionIds)
+      .sort();
     info.subscribedSessionIds = new Set(acceptedSessionIds);
     info.lastSubscriptionRevision = revision;
     this.safeSend(client, {
@@ -1317,21 +1572,183 @@ export class Hub {
     this.refreshSessionCommandPermissions();
   }
 
+  private isHiddenIndefiniteReminderSession(info: UiClientInfo, sessionId: string): boolean {
+    if (this.supportsIndefiniteReminders(info)) return false;
+    return Boolean(info.hiddenIndefiniteReminderSessionIds?.has(sessionId)) ||
+      this.hasPendingSomedayReminder(info, sessionId);
+  }
+
   private refreshSessionCommandPermissions(): void {
+    let unarchivedIds: string[] | undefined;
     for (const [client, info] of this.uiClients) {
       const principal = info.principal;
       if (!principal || !info.sentCommandPermissions) continue;
-      for (const [sessionId, sent] of info.sentCommandPermissions) {
-        if (!info.visibleSessionIds?.has(sessionId) || !this.db.canAccessSession(principal, sessionId)) continue;
-        const session = this.db.getSession(sessionId);
-        if (!session) continue;
-        const view = withSessionCommandPermissions(this.db, principal, this.withQueue(session));
-        const key = permissionsKey(view);
-        if (key === sent) continue;
-        info.sentCommandPermissions.set(sessionId, key);
-        this.safeSend(client, { type: "session_upsert", session: view });
+      if (info.sentCommandPermissionsOverflowed || info.visibleSessionIdsOverflowed) {
+        if (unarchivedIds === undefined) {
+          unarchivedIds = typeof this.db.listSessionHubStates === "function"
+            ? this.db.listSessionHubStates(false).map((row) => row.id)
+            : this.db.listSessions({ includeArchived: false }).map((session) => session.id);
+        }
+        const candidates = new Set<string>();
+        for (const id of info.sentCommandPermissions.keys()) candidates.add(id);
+        for (const id of info.visibleSessionIds ?? []) candidates.add(id);
+        for (const id of unarchivedIds) candidates.add(id);
+        info.pendingPermissionRefresh = {
+          ids: [...candidates],
+          index: 0,
+          deferred: [],
+          ready: [],
+          barrierCutoffSeq: info.nextOutboundSeq ?? 0,
+          preferNext: true,
+          atLimitSkips: 0,
+        };
+        this.pumpUiClient(client, info);
+        continue;
       }
+      const candidates: string[] = [];
+      for (const sessionId of info.sentCommandPermissions.keys()) {
+        if (!info.visibleSessionIds?.has(sessionId)) continue;
+        candidates.push(sessionId);
+      }
+      if (candidates.length === 0) continue;
+      info.pendingPermissionRefresh = {
+        ids: candidates,
+        index: 0,
+        deferred: [],
+        ready: [],
+        barrierCutoffSeq: info.nextOutboundSeq ?? 0,
+        preferNext: true,
+        atLimitSkips: 0,
+      };
+      this.pumpUiClient(client, info);
     }
+  }
+
+  /** Build a single projected permission-refresh upsert frame for `sessionId` if its verdict/view
+   * changed and it is authorized and visible on `info`. Side effects (updating sentCommandPermissions
+   * and splicing a replaced queued upsert) are deferred to `commit()` so callers can verify byte
+   * headroom before committing (#5224). Returns undefined when skipped. */
+  private buildPermissionRefreshFrame(
+    info: UiClientInfo,
+    principal: AuthPrincipal,
+    sessionId: string,
+  ): { frame: OutboundFrame; replacedBytes: number; commit: () => void } | undefined {
+    if (!info.sentCommandPermissions) return undefined;
+    if (!this.db.canAccessSession(principal, sessionId)) return undefined;
+    if (this.isHiddenIndefiniteReminderSession(info, sessionId)) return undefined;
+    const session = this.db.getSession(sessionId);
+    if (!session) return undefined;
+    const view = withSessionCommandPermissions(this.db, principal, this.withQueue(session));
+    const key = permissionsKey(view);
+    if (info.sentCommandPermissions.get(sessionId) === key) return undefined;
+    const upsertMsg: ControlPlaneToUi = { type: "session_upsert", session: view };
+    const projected = projectCampaignStatusForUi(
+      projectBackgroundRetryExhaustionForUi(upsertMsg, info.uiProtocolVersion),
+      info.uiProtocolVersion,
+    );
+    if (projected.type !== "session_upsert") return undefined;
+    const reuseInventory = (info.uiProtocolVersion ?? 0) >= SESSION_UPSERT_BACKGROUND_REUSE_UI_PROTOCOL;
+    const prepared = prepareSessionUpsert(projected, reuseInventory);
+    const { identity, compactData, fullData } = prepared;
+    const coalesceKey = `session:${identity.id}`;
+    const sent = info.sentSessionUpserts?.get(identity.id);
+    const outbound = info.outbound;
+    const queuedIdx = outbound ? outbound.findIndex((frame) => frame.coalesceKey === coalesceKey) : -1;
+    const queued = queuedIdx === -1 ? undefined : outbound![queuedIdx]!;
+    if ((queued?.sessionUpsert ?? sent)?.digest === identity.digest) {
+      // Verdict is already identical to what the dashboard has or will receive; record key so we don't recheck.
+      if (this.setBoundedMap(info.sentCommandPermissions, sessionId, key, this.maxUiSentCommandPermissions)) {
+        info.sentCommandPermissionsOverflowed = true;
+      }
+      return undefined;
+    }
+    const data = compactData && sent?.inventoryDigest === identity.inventoryDigest ? compactData : fullData();
+    const frame: OutboundFrame = { data, bytes: Buffer.byteLength(data, "utf8"), coalesceKey, sessionUpsert: identity };
+    return {
+      frame,
+      replacedBytes: queued?.bytes ?? 0,
+      commit: () => {
+        if (info.sentCommandPermissions) {
+          if (this.setBoundedMap(info.sentCommandPermissions, sessionId, key, this.maxUiSentCommandPermissions)) {
+            info.sentCommandPermissionsOverflowed = true;
+          }
+        }
+        if (queued && info.outbound) {
+          const currentIdx = info.outbound.indexOf(queued);
+          if (currentIdx !== -1) {
+            info.outbound.splice(currentIdx, 1);
+            info.queuedBytes = Math.max(0, (info.queuedBytes ?? 0) - queued.bytes);
+          }
+        }
+      },
+    };
+  }
+
+  /** Pull the next changed command-permission frame on demand so pumpUiClient can fairly interleave
+   * permission refreshes with live outbound traffic without queueing bursts onto outbound (#5224).
+   * Sessions with a pre-existing queued event, history reset, or removal barrier in outbound are
+   * deferred in `pending.deferred` and moved to `pending.ready` once their last pre-existing barrier
+   * shifts out, so refreshes never consume an outbound slot or mutate sentCommandPermissions before send. */
+  private nextPermissionRefreshFrame(
+    client: Socket,
+    info: UiClientInfo,
+    enforceCombinedByteCeiling: boolean,
+  ): { frame?: OutboundFrame; blockedByBytes?: boolean } {
+    const pending = info.pendingPermissionRefresh;
+    const principal = info.principal;
+    if (!pending || !principal || !info.sentCommandPermissions || this.uiClients.get(client) !== info) {
+      return {};
+    }
+    while (pending.ready.length > 0 || pending.index < pending.ids.length) {
+      if (this.uiClients.get(client) !== info || info.pendingPermissionRefresh !== pending) return {};
+      const fromReady = pending.ready.length > 0;
+      const sessionId = fromReady ? pending.ready.shift()! : pending.ids[pending.index++]!;
+      // Preserve pre-existing event/reset/removal ordering (#2760): if this exact session has a
+      // queued barrier from before the refresh began, defer until that last barrier shifts out.
+      if (
+        !fromReady &&
+        info.outbound?.some(
+          (frame) =>
+            frame.barrierSessionId === sessionId &&
+            (frame.outboundSeq ?? 0) <= pending.barrierCutoffSeq,
+        )
+      ) {
+        if (!pending.deferred.includes(sessionId)) pending.deferred.push(sessionId);
+        continue;
+      }
+      const candidate = this.buildPermissionRefreshFrame(info, principal, sessionId);
+      if (!candidate) continue;
+      if (
+        enforceCombinedByteCeiling &&
+        (client.bufferedAmount ?? 0) +
+          Math.max(0, (info.queuedBytes ?? 0) - candidate.replacedBytes) +
+          candidate.frame.bytes >
+          MAX_UI_BUFFERED_BYTES
+      ) {
+        // Defer without committing sentCommandPermissions or splicing outbound until an ordinary frame frees bytes.
+        pending.ready.unshift(sessionId);
+        return { blockedByBytes: true };
+      }
+      candidate.commit();
+      if (
+        pending.ready.length === 0 &&
+        pending.index >= pending.ids.length &&
+        pending.deferred.length === 0 &&
+        info.pendingPermissionRefresh === pending
+      ) {
+        info.pendingPermissionRefresh = undefined;
+      }
+      return { frame: candidate.frame };
+    }
+    if (
+      pending.ready.length === 0 &&
+      pending.index >= pending.ids.length &&
+      pending.deferred.length === 0 &&
+      info.pendingPermissionRefresh === pending
+    ) {
+      info.pendingPermissionRefresh = undefined;
+    }
+    return {};
   }
 
   /** Role changes can turn a socket that connected as admin into a scoped member. Close every
@@ -1409,29 +1826,67 @@ export class Hub {
     this.sessionObservers.push(observer);
   }
 
-  sessionChanged(session: SessionView, refreshProject = true): void {
+  sessionChanged(session: SessionView, refreshProject = true, forceProjectMemorySync = false): void {
     for (const observer of this.sessionObservers) observer.changed(session.id);
     const previousState = this.sessionProjectState.get(session.id);
     const nextState = this.projectStateKey(session);
-    this.sessionProjectState.set(session.id, nextState);
-    const previousParentCapacityState = this.sessionParentCapacityState.get(session.id);
-    const nextParentCapacityState = this.occupiesParentCapacity(session);
-    this.sessionParentCapacityState.set(session.id, nextParentCapacityState);
+    if (session.archived) this.sessionProjectState.delete(session.id);
+    else this.setSessionProjectState(session.id, nextState);
+    const wasOccupyingParentCapacity = this.sessionParentCapacityState.has(session.id);
+    const nowOccupyingParentCapacity = this.occupiesParentCapacity(session);
+    if (nowOccupyingParentCapacity) this.sessionParentCapacityState.add(session.id);
+    else this.sessionParentCapacityState.delete(session.id);
     this.publishSessionUpsert(session);
     // A child's creation, restart, terminal state, or archive transition can change its parent's
     // live-capacity projection. Broadcast the direct parent only for those transitions and only
     // when a dashboard can receive it; the cache still advances while no dashboard is connected.
     if (
       session.parentSessionId &&
-      previousParentCapacityState !== nextParentCapacityState &&
+      wasOccupyingParentCapacity !== nowOccupyingParentCapacity &&
       this.uiClients.size > 0
     ) {
       const parent = this.db.getSession(session.parentSessionId);
       if (parent) this.publishSessionUpsert(parent);
     }
-    if (!refreshProject || previousState === nextState) return;
+    if (!refreshProject) return;
+    const projectMemoryDirty = this.db.consumePendingProjectMemorySync?.(
+      session.id,
+      session.projectId ?? null,
+      session.updatedAt,
+    ) ?? false;
+    const archivedProjectCountDirty = session.archived
+      ? (this.db.consumePendingArchivedProjectRefresh?.(
+          session.id,
+          session.projectId ?? null,
+          session.updatedAt,
+        ) ?? false)
+      : false;
+    if (
+      previousState === nextState &&
+      !projectMemoryDirty &&
+      !forceProjectMemorySync &&
+      !archivedProjectCountDirty
+    ) {
+      return;
+    }
+    if (
+      previousState === undefined &&
+      session.archived &&
+      !projectMemoryDirty &&
+      !forceProjectMemorySync &&
+      !archivedProjectCountDirty
+    ) {
+      return;
+    }
     const previousProjectId = previousState?.split("\u0000", 1)[0] || null;
-    if (previousProjectId !== session.projectId) this.syncSessionProjectMemory(session);
+    if (
+      forceProjectMemorySync || projectMemoryDirty ||
+      (previousState === undefined
+        ? (!session.archived && (this.sessionProjectStateOverflowed || session.projectId !== null))
+        : previousProjectId !== session.projectId)
+    ) {
+      this.syncSessionProjectMemory(session);
+    }
     if (previousProjectId && previousProjectId !== session.projectId) this.projectChangedById(previousProjectId);
     if (session.projectId) this.projectChangedById(session.projectId);
   }
@@ -1447,6 +1902,11 @@ export class Hub {
       return;
     }
     const view = this.withQueue(session);
+    if (view.archived || isTerminal(view.status)) {
+      this.forgetSessionUpsertPacing(view.id);
+      this.broadcastSessionUpsert(view);
+      return;
+    }
     const keys = sessionPacingKeys(view);
     const now = Date.now();
     this.pruneSessionUpsertPacing(now);
@@ -1483,6 +1943,15 @@ export class Hub {
       const view = this.withQueue(session);
       const keys = sessionPacingKeys(view);
       if (pacing.sent.transition === keys.transition && pacing.sent.streaming === keys.streaming) {
+        const now = Date.now();
+        if (now - pacing.sentAt >= SESSION_STREAMING_UPSERT_INTERVAL_MS || view.archived || isTerminal(view.status)) {
+          this.forgetSessionUpsertPacing(sessionId);
+        } else {
+          this.scheduleSessionUpsertPacingSweep(now);
+        }
+        this.broadcastSessionUpsert(view);
+      } else if (view.archived || isTerminal(view.status)) {
+        this.forgetSessionUpsertPacing(sessionId);
         this.broadcastSessionUpsert(view);
       } else {
         this.sendSessionUpsert(view, keys, Date.now());
@@ -1498,7 +1967,46 @@ export class Hub {
     // The newest view supersedes any pending flush, and re-insertion keeps send order for pruning.
     this.forgetSessionUpsertPacing(view.id);
     this.sessionUpsertPacing.set(view.id, { sent: keys, sentAt: now });
+    this.scheduleSessionUpsertPacingSweep(now);
     this.broadcastSessionUpsert(view);
+  }
+
+  private scheduleSessionUpsertPacingSweep(now: number): void {
+    if (this.sessionUpsertPacingSweepTimer || this.sessionUpsertPacing.size === 0) return;
+    let earliestSentAt: number | undefined;
+    for (const pacing of this.sessionUpsertPacing.values()) {
+      if (!pacing.timer) {
+        earliestSentAt = pacing.sentAt;
+        break;
+      }
+    }
+    if (earliestSentAt === undefined) return;
+    const wait = Math.max(
+      0,
+      Math.min(earliestSentAt + SESSION_STREAMING_UPSERT_INTERVAL_MS - now, SESSION_STREAMING_UPSERT_INTERVAL_MS),
+    );
+    this.sessionUpsertPacingSweepTimer = setTimeout(() => {
+      this.sessionUpsertPacingSweepTimer = undefined;
+      if (this.uiClients.size === 0) {
+        this.clearAllSessionUpsertPacing();
+        return;
+      }
+      const tickNow = Date.now();
+      this.pruneSessionUpsertPacing(tickNow);
+      this.scheduleSessionUpsertPacingSweep(tickNow);
+    }, wait);
+    this.sessionUpsertPacingSweepTimer.unref?.();
+  }
+
+  private clearAllSessionUpsertPacing(): void {
+    if (this.sessionUpsertPacingSweepTimer) {
+      clearTimeout(this.sessionUpsertPacingSweepTimer);
+      this.sessionUpsertPacingSweepTimer = undefined;
+    }
+    for (const pacing of this.sessionUpsertPacing.values()) {
+      if (pacing.timer) clearTimeout(pacing.timer);
+    }
+    this.sessionUpsertPacing.clear();
   }
 
   private broadcastSessionUpsert(view: SessionView): void {
@@ -1519,6 +2027,10 @@ export class Hub {
     if (!pacing) return;
     if (pacing.timer) clearTimeout(pacing.timer);
     this.sessionUpsertPacing.delete(sessionId);
+    if (this.sessionUpsertPacing.size === 0 && this.sessionUpsertPacingSweepTimer) {
+      clearTimeout(this.sessionUpsertPacingSweepTimer);
+      this.sessionUpsertPacingSweepTimer = undefined;
+    }
   }
 
   /** An entry outside its interval no longer paces anything: the next change is sent at once. */
@@ -1529,13 +2041,15 @@ export class Hub {
     }
   }
 
-  private projectStateKey(session: SessionView): string {
+  private projectStateKey(
+    session: Pick<SessionView, "projectId" | "archived" | "status" | "projectLocationId">,
+  ): string {
     const active = !session.archived && ["queued", "starting", "running", "input_required"].includes(session.status);
     return `${session.projectId ?? ""}\u0000${session.archived ? 1 : 0}\u0000${active ? 1 : 0}` +
       `\u0000${session.projectLocationId ?? ""}`;
   }
 
-  private occupiesParentCapacity(session: SessionView): boolean {
+  private occupiesParentCapacity(session: Pick<SessionView, "archived" | "status">): boolean {
     return !session.archived && !isTerminal(session.status);
   }
 
@@ -1582,7 +2096,11 @@ export class Hub {
     // Reconnect runs this before credential handshakes can be answered: read only this runner's
     // routing fields, never a full view of every retained session (#2601). Artifact metadata
     // shares the same pass instead of adding another inventory, and so does Agent Questions.
-    const sessions = runnerId ? this.db.runnerSessionInventory(runnerId) : this.db.listSessions({ includeArchived: true });
+    const sessions = runnerId
+      ? this.db.runnerSessionInventory(runnerId)
+      : typeof this.db.listSessionRouting === "function"
+        ? this.db.listSessionRouting()
+        : this.db.listSessions({ includeArchived: true });
     const caches = {
       artifactUploads: new Map<string | undefined, ArtifactUploadPreference>(),
       projectMemory: new Map<string, ProjectMemorySharing>(),
@@ -1666,9 +2184,9 @@ export class Hub {
     });
   }
 
-  sessionChangedById(sessionId: string, refreshProject = true): void {
+  sessionChangedById(sessionId: string, refreshProject = true, forceProjectMemorySync = false): void {
     const session = this.db.getSession(sessionId);
-    if (session) this.sessionChanged(session, refreshProject);
+    if (session) this.sessionChanged(session, refreshProject, forceProjectMemorySync);
   }
 
   /** Reconcile the Project-count cache after a database mutation that can change Project
@@ -1677,15 +2195,75 @@ export class Hub {
    * the transport layer. The state map is updated even with no connected dashboards. */
   synchronizeProjectSessionState(): void {
     const liveSessionIds = new Set<string>();
-    for (const session of this.db.listSessions({ includeArchived: true })) {
-      liveSessionIds.add(session.id);
-      if (this.sessionProjectState.get(session.id) !== this.projectStateKey(session)) {
-        this.sessionChanged(session);
+    const pendingChanges = this.db.consumeProjectMembershipChanges?.() ?? {
+      sessionIds: [],
+      overflowed: false,
+      projectIds: [],
+      projectsOverflowed: false,
+    };
+    const dbUnboundSessionIds = new Set(pendingChanges.sessionIds);
+    const memoryCaches = new Map<string, ProjectMemorySharing>();
+    const processRow = (
+      row: {
+        id: string;
+        runnerId: string;
+        projectId?: string | null;
+        projectLocationId?: string | null;
+        archived: boolean;
+        status: SessionView["status"];
+      },
+      fullSession?: SessionView,
+    ): void => {
+      liveSessionIds.add(row.id);
+      const tracked = this.sessionProjectState.get(row.id);
+      const nextKey = this.projectStateKey(row);
+      if (dbUnboundSessionIds.has(row.id) || (tracked !== undefined && tracked !== nextKey)) {
+        const full = fullSession ?? this.db.getSession(row.id);
+        if (full) this.sessionChanged(full, true, dbUnboundSessionIds.has(row.id));
+      } else if (pendingChanges.overflowed && (row.projectId ?? null) === null) {
+        // An ownership-scope cascade unbound more than 4,096 sessions at once; sync runner project
+        // memory for every unbound session (including cold archived or evicted entries).
+        this.db.consumePendingProjectMemorySync?.(row.id, null);
+        this.syncSessionProjectMemory(row, memoryCaches);
+        if (!row.archived) this.setSessionProjectState(row.id, nextKey);
+        else this.sessionProjectState.delete(row.id);
+        if (this.uiClients.size > 0) {
+          const full = fullSession ?? this.db.getSession(row.id);
+          if (full) this.publishSessionUpsert(full);
+        }
+      } else if (tracked === undefined && !row.archived && !this.sessionProjectStateOverflowed) {
+        const full = fullSession ?? this.db.getSession(row.id);
+        if (full) this.sessionChanged(full);
+      }
+    };
+    if (typeof this.db.listSessionHubStates === "function") {
+      for (const row of this.db.listSessionHubStates(true)) {
+        processRow(row);
+      }
+    } else {
+      for (const session of this.db.listSessions({ includeArchived: true })) {
+        processRow(session, session);
+      }
+    }
+    if (pendingChanges.projectsOverflowed) {
+      if (this.uiClients.size > 0) {
+        for (const project of this.db.listProjects(true)) {
+          this.projectChanged(project);
+        }
+      }
+    } else {
+      for (const projectId of pendingChanges.projectIds) {
+        this.projectChangedById(projectId);
       }
     }
     for (const sessionId of this.sessionProjectState.keys()) {
       if (!liveSessionIds.has(sessionId)) {
         this.sessionProjectState.delete(sessionId);
+        this.sessionParentCapacityState.delete(sessionId);
+      }
+    }
+    for (const sessionId of this.sessionParentCapacityState) {
+      if (!liveSessionIds.has(sessionId)) {
         this.sessionParentCapacityState.delete(sessionId);
       }
     }
@@ -1748,26 +2326,41 @@ export class Hub {
     }
   }
 
-  sessionRemoved(sessionId: string, refreshProject = true): void {
+  sessionRemoved(
+    sessionId: string,
+    refreshProject = true,
+    knownProjectId?: string | null,
+    overflowAuthorizedClients?: ReadonlySet<Socket>,
+  ): void {
     for (const observer of this.sessionObservers) observer.removed(sessionId);
     const previousState = this.sessionProjectState.get(sessionId);
     this.sessionProjectState.delete(sessionId);
     this.sessionParentCapacityState.delete(sessionId);
     this.queuedBySession.delete(sessionId);
     this.forgetSessionUpsertPacing(sessionId);
-    this.broadcast({ type: "session_removed", sessionId }, (_principal, info) => {
+    this.broadcast({ type: "session_removed", sessionId }, (_principal, info, client) => {
       // Archived rows are omitted from snapshots and enter a dashboard through exact REST lookup,
       // but their authorized stream subscription still proves that client knows the id. Deliver a
       // later deletion to either set so an open archived detail cannot remain stale indefinitely.
+      // When visibleSessionIds overflowed its LRU cap, preserve deletion delivery for authorized
+      // clients using the pre-deletion audience (or live authorization when still readable).
+      const overflowVisible = info.visibleSessionIdsOverflowed === true && (
+        overflowAuthorizedClients !== undefined
+          ? overflowAuthorizedClients.has(client)
+          : info.principal === undefined ||
+            this.clientCanAccessSession(info.principal, sessionId, info) ||
+            info.sessionAccess?.decisions.get(sessionId) === true
+      );
       const visible = (info.visibleSessionIds?.has(sessionId) ?? true) ||
-        (info.subscribedSessionIds?.has(sessionId) ?? false);
+        (info.subscribedSessionIds?.has(sessionId) ?? false) ||
+        overflowVisible;
       info.visibleSessionIds?.delete(sessionId);
       info.snapshotVisibilityChanges?.sessions.set(sessionId,false);
       info.hiddenIndefiniteReminderSessionIds?.delete(sessionId);
       return visible;
     });
     if (refreshProject) {
-      const previousProjectId = previousState?.split("\u0000", 1)[0] || null;
+      const previousProjectId = knownProjectId ?? (previousState?.split("\u0000", 1)[0] || null);
       if (previousProjectId) this.projectChangedById(previousProjectId);
     }
   }
@@ -1945,14 +2538,14 @@ export class Hub {
 
   private broadcast(
     msg: ControlPlaneToUi,
-    predicate?: (principal: AuthPrincipal | undefined, info: UiClientInfo) => boolean,
+    predicate?: (principal: AuthPrincipal | undefined, info: UiClientInfo, client: Socket) => boolean,
   ): void {
     if (this.uiClients.size === 0) return;
     let data: string | undefined;
     const preparedUpserts = new Map<string, ReturnType<typeof prepareSessionUpsert>>();
     for (const [client, info] of this.uiClients) {
       if (!this.isSubscribed(info, msg)) continue;
-      if (!(predicate ? predicate(info.principal, info) : this.canReceive(info.principal, msg, info))) continue;
+      if (!(predicate ? predicate(info.principal, info, client) : this.canReceive(info.principal, msg, info))) continue;
       const projectedMessages = this.compatibilityProjection(info, msg);
       for (const compatible of projectedMessages) {
         const projected = projectCampaignStatusForUi(projectBackgroundRetryExhaustionForUi(compatible, info.uiProtocolVersion), info.uiProtocolVersion);
@@ -1966,8 +2559,23 @@ export class Hub {
           const shared = projected === msg ? preparedUpserts.get(key) : undefined;
           const prepared = shared ?? prepareSessionUpsert({ ...projected, session }, reuseInventory);
           if (projected === msg && !shared) preparedUpserts.set(key, prepared);
-          if (info.principal !== undefined) (info.sentCommandPermissions ??= new Map()).set(session.id, permissions);
-          info.visibleSessionIds?.add(session.id);
+          if (info.principal !== undefined) {
+            if (
+              this.setBoundedMap(
+                info.sentCommandPermissions ??= new Map(),
+                session.id,
+                permissions,
+                this.maxUiSentCommandPermissions,
+              )
+            ) {
+              info.sentCommandPermissionsOverflowed = true;
+            }
+          }
+          if (info.visibleSessionIds) {
+            if (this.addBoundedSet(info.visibleSessionIds, session.id, this.maxUiVisibleSessionIds)) {
+              info.visibleSessionIdsOverflowed = true;
+            }
+          }
           info.snapshotVisibilityChanges?.sessions.set(session.id, true);
           this.sendSessionUpsertFrame(client, info, prepared);
           continue;
@@ -1995,8 +2603,15 @@ export class Hub {
           info.visibleProjectIds?.add(projected.project.id);
           info.snapshotVisibilityChanges?.projects.set(projected.project.id,true);
         }
+        const barrierSessionId =
+          projected.type === "session_event" ? projected.event.sessionId
+            : projected.type === "session_events_reset" || projected.type === "session_removed"
+              ? projected.sessionId
+              : undefined;
         this.sendRaw(client, clientData, this.coalesceKey(projected), undefined,
-          projected.type === "session_removed" ? projected.sessionId : undefined);
+          projected.type === "session_removed" ? projected.sessionId : undefined,
+          true,
+          barrierSessionId);
       }
     }
   }
@@ -2017,25 +2632,46 @@ export class Hub {
       if (reminder.scheduleKind === "someday") {
         if (reminder.state === "pending") {
           const wasVisible = info.visibleSessionIds?.delete(reminder.sessionId) ?? false;
-          hidden.add(reminder.sessionId);
-          return wasVisible ? [{ type: "session_removed", sessionId: reminder.sessionId }] : [];
+          if (this.addBoundedSet(hidden, reminder.sessionId, this.maxUiHiddenReminderSessionIds)) {
+            info.hiddenIndefiniteReminderOverflowed = true;
+          }
+          return wasVisible || info.visibleSessionIdsOverflowed
+            ? [{ type: "session_removed", sessionId: reminder.sessionId }]
+            : [];
         }
-        const wasHidden = hidden.delete(reminder.sessionId);
+        const wasHidden = hidden.delete(reminder.sessionId) ||
+          (info.hiddenIndefiniteReminderOverflowed === true && !info.visibleSessionIds?.has(reminder.sessionId));
         const session = wasHidden ? this.db.getSession(reminder.sessionId) : null;
         return session ? [{ type: "session_upsert", session: this.withQueue(session) }] : [];
       }
-      const wasHidden = hidden.delete(reminder.sessionId);
+      const wasHidden = hidden.delete(reminder.sessionId) ||
+        (info.hiddenIndefiniteReminderOverflowed === true && !info.visibleSessionIds?.has(reminder.sessionId));
       const session = wasHidden ? this.db.getSession(reminder.sessionId) : null;
       return session
         ? [{ type: "session_upsert", session: this.withQueue(session) }, msg]
         : [msg];
     }
-    if (msg.type === "session_reminder_removed" && hidden.delete(msg.sessionId)) {
-      const session = this.db.getSession(msg.sessionId);
-      return session ? [{ type: "session_upsert", session: this.withQueue(session) }] : [];
+    if (msg.type === "session_reminder_removed") {
+      if (hidden.delete(msg.sessionId)) {
+        const session = this.db.getSession(msg.sessionId);
+        return session ? [{ type: "session_upsert", session: this.withQueue(session) }] : [];
+      }
+      if (info.hiddenIndefiniteReminderOverflowed === true && !info.visibleSessionIds?.has(msg.sessionId)) {
+        const session = this.db.getSession(msg.sessionId);
+        // On overflow we cannot distinguish an evicted Someday reminder from an ordinary timed
+        // reminder whose session fell out of visibleSessionIds: reveal the session AND forward
+        // session_reminder_removed so dismissed timed reminders are never swallowed (#5224).
+        return session ? [{ type: "session_upsert", session: this.withQueue(session) }, msg] : [msg];
+      }
+      return [msg];
     }
     const sessionId = this.sessionIdForCompatibility(msg);
-    return sessionId && hidden.has(sessionId) ? [] : [msg];
+    const isHidden = Boolean(
+      sessionId &&
+      (hidden.has(sessionId) ||
+        (info.hiddenIndefiniteReminderOverflowed === true && this.hasPendingSomedayReminder(info, sessionId))),
+    );
+    return isHidden ? [] : [msg];
   }
 
   private sessionIdForCompatibility(msg: ControlPlaneToUi): string | undefined {
@@ -2054,20 +2690,25 @@ export class Hub {
     }
   }
 
-  private safeSend(client: Socket, msg: ControlPlaneToUi): void {
+  private safeSend(client: Socket, msg: ControlPlaneToUi, pump = true): void {
     const info = this.uiClients.get(client);
     if (!info) return;
     const { uiProtocolVersion } = info;
     const projected = projectCampaignStatusForUi(projectBackgroundRetryExhaustionForUi(msg, uiProtocolVersion), uiProtocolVersion);
     if (projected.type === "session_upsert") {
       this.sendSessionUpsertFrame(client, info, prepareSessionUpsert(projected,
-        (uiProtocolVersion ?? 0) >= SESSION_UPSERT_BACKGROUND_REUSE_UI_PROTOCOL));
+        (uiProtocolVersion ?? 0) >= SESSION_UPSERT_BACKGROUND_REUSE_UI_PROTOCOL), pump);
       return;
     }
-    this.sendRaw(client, JSON.stringify(projected), this.coalesceKey(projected));
+    this.sendRaw(client, JSON.stringify(projected), this.coalesceKey(projected), undefined, undefined, pump);
   }
 
-  private sendSessionUpsertFrame(client: Socket, info: UiClientInfo, prepared: ReturnType<typeof prepareSessionUpsert>): void {
+  private sendSessionUpsertFrame(
+    client: Socket,
+    info: UiClientInfo,
+    prepared: ReturnType<typeof prepareSessionUpsert>,
+    pump = true,
+  ): void {
     const { identity, compactData, fullData } = prepared;
     const key = `session:${identity.id}`;
     const removing = info.outbound?.some((frame) => frame.removedSessionId === identity.id);
@@ -2075,7 +2716,7 @@ export class Hub {
     const queued = info.outbound?.find((frame) => frame.coalesceKey === key)?.sessionUpsert;
     if (!removing && (queued ?? sent)?.digest === identity.digest) return;
     const data = compactData && sent?.inventoryDigest === identity.inventoryDigest ? compactData : fullData();
-    this.sendRaw(client, data, key, identity);
+    this.sendRaw(client, data, key, identity, undefined, pump);
   }
 
   private coalesceKey(msg: ControlPlaneToUi): string | undefined {
@@ -2101,10 +2742,20 @@ export class Hub {
   }
 
   private sendRaw(client: Socket, data: string, coalesceKey?: string, sessionUpsert?: SessionUpsertIdentity,
-    removedSessionId?: string): void {
+    removedSessionId?: string, pump = true, barrierSessionId?: string): void {
     const info = this.uiClients.get(client);
     if (!info) return;
-    const frame: OutboundFrame = { data, bytes: Buffer.byteLength(data, "utf8"), coalesceKey, sessionUpsert, removedSessionId };
+    const outboundSeq = (info.nextOutboundSeq ?? 0) + 1;
+    info.nextOutboundSeq = outboundSeq;
+    const frame: OutboundFrame = {
+      data,
+      bytes: Buffer.byteLength(data, "utf8"),
+      coalesceKey,
+      sessionUpsert,
+      removedSessionId,
+      barrierSessionId,
+      outboundSeq,
+    };
     const outbound = info.outbound ??= [];
     const queuedBytes = info.queuedBytes ?? 0;
     const replaceIndex = coalesceKey === undefined
@@ -2123,61 +2774,134 @@ export class Hub {
     if (replaceIndex !== -1) outbound.splice(replaceIndex, 1);
     outbound.push(frame);
     info.queuedBytes = nextQueuedBytes;
-    this.pumpUiClient(client, info);
+    if (pump) this.pumpUiClient(client, info);
   }
 
   private pumpUiClient(client: Socket, info: UiClientInfo): void {
-    if (info.preparingSnapshot || info.sending || this.uiClients.get(client) !== info) return;
-    const initial = info.initialFrames?.[info.initialFrameIndex ?? 0];
-    if (initial!==undefined && info.snapshotAccessRevision!==undefined) {
-      const revision = this.db.sessionAccessRevision?.();
-      if (revision !== info.snapshotAccessRevision) {
-        if (info.principal && !this.db.canAccessCapturedSessions(info.principal, info.snapshotSessionIds ?? [])) {
-          this.evictUiClient(client,info,1012,"access changed; reconnect for fresh state");
+    for (;;) {
+      if (info.preparingSnapshot || info.sending || this.uiClients.get(client) !== info) return;
+      const initial = info.initialFrames?.[info.initialFrameIndex ?? 0];
+      if (initial !== undefined && info.snapshotAccessRevision !== undefined) {
+        const revision = this.db.sessionAccessRevision?.();
+        if (revision !== info.snapshotAccessRevision) {
+          if (info.principal && !this.db.canAccessCapturedSessions(info.principal, info.snapshotSessionIds ?? [])) {
+            this.evictUiClient(client, info, 1012, "access changed; reconnect for fresh state");
+            return;
+          }
+          info.snapshotAccessRevision = revision;
+        }
+      }
+      let frame: OutboundFrame | undefined;
+      let fromOutbound = false;
+      if (initial !== undefined) {
+        frame = { data: initial, bytes: Buffer.byteLength(initial) };
+      } else {
+        const hasOutbound = (info.outbound?.length ?? 0) > 0;
+        const pending = info.pendingPermissionRefresh;
+        if (pending && !hasOutbound && pending.deferred.length > 0) {
+          for (const deferredId of pending.deferred.splice(0)) {
+            if (!pending.ready.includes(deferredId)) pending.ready.push(deferredId);
+          }
+        }
+        const atHardQueueLimit =
+          (info.outbound?.length ?? 0) >= MAX_UI_QUEUED_MESSAGES ||
+          (client.bufferedAmount ?? 0) + (info.queuedBytes ?? 0) >= MAX_UI_BUFFERED_BYTES;
+        const hasActionableRefresh = Boolean(
+          pending && (pending.ready.length > 0 || pending.index < pending.ids.length),
+        );
+        const forceAfterLimitStarvation = Boolean(
+          hasActionableRefresh &&
+          atHardQueueLimit &&
+          pending!.preferNext &&
+          pending!.atLimitSkips >= MAX_UI_QUEUED_MESSAGES,
+        );
+        if (pending && (!hasOutbound || (pending.preferNext && (!atHardQueueLimit || forceAfterLimitStarvation)))) {
+          const next = this.nextPermissionRefreshFrame(
+            client,
+            info,
+            hasOutbound && !forceAfterLimitStarvation,
+          );
+          frame = next.frame;
+          if (info.pendingPermissionRefresh === pending) {
+            if (next.blockedByBytes) {
+              pending.atLimitSkips++;
+            } else {
+              if (frame) pending.preferNext = false;
+              pending.atLimitSkips = 0;
+            }
+          }
+        } else if (hasActionableRefresh && hasOutbound && pending!.preferNext && atHardQueueLimit) {
+          pending!.atLimitSkips++;
+        }
+        if (!frame && (info.outbound?.length ?? 0) > 0) {
+          frame = info.outbound!.shift();
+          fromOutbound = true;
+        }
+      }
+      if (!frame) return;
+      if (initial !== undefined) {
+        info.initialFrameIndex = (info.initialFrameIndex ?? 0) + 1;
+        if (info.initialFrameIndex === info.initialFrames?.length) {
+          info.initialFrames = undefined;
+          info.snapshotSessionIds = undefined;
+        }
+      } else if (fromOutbound) {
+        info.queuedBytes = Math.max(0, (info.queuedBytes ?? 0) - frame.bytes);
+        const activePending = info.pendingPermissionRefresh;
+        if (activePending) {
+          if (frame.barrierSessionId && activePending.deferred.length > 0) {
+            const barrierId = frame.barrierSessionId;
+            const deferredIdx = activePending.deferred.indexOf(barrierId);
+            if (
+              deferredIdx !== -1 &&
+              !info.outbound!.some(
+                (queued) =>
+                  queued.barrierSessionId === barrierId &&
+                  (queued.outboundSeq ?? 0) <= activePending.barrierCutoffSeq,
+              )
+            ) {
+              activePending.deferred.splice(deferredIdx, 1);
+              if (!activePending.ready.includes(barrierId)) activePending.ready.push(barrierId);
+            }
+          }
+          if (info.pendingPermissionRefresh === activePending) {
+            activePending.preferNext = true;
+          }
+        }
+      }
+      if ((client.bufferedAmount ?? 0) + frame.bytes > MAX_UI_BUFFERED_BYTES) {
+        this.evictUiClient(client, info, 1013, "client is too slow; reconnect for fresh state");
+        return;
+      }
+      if (frame.removedSessionId) info.sentSessionUpserts?.delete(frame.removedSessionId);
+      if (frame.sessionUpsert) {
+        const upserts = info.sentSessionUpserts ??= new Map();
+        const { id } = frame.sessionUpsert;
+        upserts.delete(id);
+        upserts.set(id, frame.sessionUpsert);
+        if (upserts.size > MAX_SENT_SESSION_UPSERTS) upserts.delete(upserts.keys().next().value!);
+      }
+      info.sending = true;
+      try {
+        if (client.asyncDelivery) {
+          client.send(frame.data, (error?: Error) => {
+            if (this.uiClients.get(client) !== info) return;
+            info.sending = false;
+            if (error) {
+              this.evictUiClient(client, info, 1011, "UI stream send failed");
+              return;
+            }
+            this.pumpUiClient(client, info);
+          });
           return;
         }
-        info.snapshotAccessRevision = revision;
-      }
-    }
-    const frame: OutboundFrame | undefined = initial === undefined ? info.outbound?.shift() : { data: initial, bytes: Buffer.byteLength(initial) };
-    if (!frame) return;
-    if (initial !== undefined) {
-      info.initialFrameIndex = (info.initialFrameIndex ?? 0)+1;
-      if (info.initialFrameIndex === info.initialFrames?.length) {
-        info.initialFrames = undefined;
-        info.snapshotSessionIds = undefined;
-      }
-    } else info.queuedBytes = Math.max(0, (info.queuedBytes ?? 0) - frame.bytes);
-    if ((client.bufferedAmount ?? 0)+frame.bytes > MAX_UI_BUFFERED_BYTES) {
-      this.evictUiClient(client,info,1013,"client is too slow; reconnect for fresh state");
-      return;
-    }
-    if (frame.removedSessionId) info.sentSessionUpserts?.delete(frame.removedSessionId);
-    if (frame.sessionUpsert) {
-      const upserts = info.sentSessionUpserts ??= new Map();
-      const { id } = frame.sessionUpsert;
-      upserts.delete(id);
-      upserts.set(id, frame.sessionUpsert);
-      if (upserts.size > MAX_SENT_SESSION_UPSERTS) upserts.delete(upserts.keys().next().value!);
-    }
-    info.sending = true;
-    const complete = (error?: Error) => {
-      if (this.uiClients.get(client) !== info) return;
-      info.sending = false;
-      if (error) {
+        client.send(frame.data);
+        if (this.uiClients.get(client) !== info) return;
+        info.sending = false;
+      } catch {
         this.evictUiClient(client, info, 1011, "UI stream send failed");
         return;
       }
-      this.pumpUiClient(client, info);
-    };
-    try {
-      if (client.asyncDelivery) client.send(frame.data, complete);
-      else {
-        client.send(frame.data);
-        complete();
-      }
-    } catch {
-      this.evictUiClient(client, info, 1011, "UI stream send failed");
     }
   }
 }

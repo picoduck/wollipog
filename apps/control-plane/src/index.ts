@@ -3860,11 +3860,14 @@ app.delete("/api/boxes/:id", async (req, reply) => {
       code: "LEGACY_DATA_ADOPTION_PENDING",
     });
   }
+  const removalAudiences = box ? hub.captureRunnerSessionRemovalAudiences?.(box.runnerId) : undefined;
   const projectIds = box ? db.projectIdsForRunner(box.runnerId) : [];
   orchestrator.remove(id);
   const res = db.deleteBox(id);
   if (!res) return reply.code(404).send({ error: "box not found" });
-  for (const sid of res.sessionIds) hub.sessionRemoved(sid, false);
+  for (const sid of res.sessionIds) {
+    hub.sessionRemoved(sid, false, undefined, removalAudiences?.get(sid));
+  }
   hub.boxRemoved(id);
   hub.runnerRemoved(res.runnerId);
   for (const projectId of projectIds) hub.projectChangedById(projectId);

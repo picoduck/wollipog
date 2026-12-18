@@ -19,7 +19,7 @@ import {
   type WorktreeRecoveryView,
 } from "@wollipog/protocol";
 import { ControlPlaneDb } from "./db.js";
-import { Hub } from "./hub.js";
+import { Hub, MAX_UI_BUFFERED_BYTES, MAX_UI_QUEUED_MESSAGES } from "./hub.js";
 import type { AgentPrincipal, AuthPrincipal, HumanPrincipal } from "./identity.js";
 import { mutationAuthorizationError, PULL_REQUEST_MERGE_ROUTE } from "./identity.js";
 import { isAgentControlApiRouteAllowed } from "./auth.js";
@@ -1113,4 +1113,753 @@ test("each live client receives its own command permissions for one session chan
   assert.equal(clients.local.length, before.local, "a trusted local client has no verdict to refresh");
   hub.closeScopedUiClients();
   assert.equal(clients.admin.length, before.admin + 1, "an unchanged verdict is not resent");
+});
+
+test("ownership change refreshes admin command permissions for an unassigned session after 1,100 intervening upserts (CR-4.1)", (t) => {
+  const db = ControlPlaneDb.open(":memory:");
+  t.after(() => db.close());
+  const local = db.localIdentityContext();
+  db.registerRunner({
+    runnerId: "runner-1", hostname: "host", os: "linux", version: "1", agents: [],
+    workspaces: [{ id: "ws-1", name: "Repo", path: "/repo" }],
+  }, 1, 55);
+  db.createIdentityMember({ userId: "usr_owner", displayName: "Owner", organizationId: local.organizationId, role: "operator", now: 2 });
+  db.createIdentityMember({ userId: "usr_admin", displayName: "Admin", organizationId: local.organizationId, role: "admin", now: 2 });
+
+  // Target session is unassigned (projectId: null) and owned personally by usr_owner.
+  db.createSession({
+    id: "s_target_unassigned", runnerId: "runner-1", workspaceId: "ws-1", projectId: null, agentId: null,
+    title: "Unassigned Target", useWorktree: false, driver: "claude-code", config: {},
+    scope: { organizationId: local.organizationId, owner: { kind: "user", userId: "usr_owner" } }, now: 3,
+  });
+
+  const hub = new Hub(db);
+  const adminMessages: ControlPlaneToUi[] = [];
+  const adminPrincipal: HumanPrincipal = {
+    ...human("admin", "usr_admin"), organizationId: local.organizationId, organizationName: local.organizationName,
+  };
+  hub.addUiClient({ send: (data: string) => adminMessages.push(JSON.parse(data) as ControlPlaneToUi) }, {
+    deviceId: null, principal: adminPrincipal, close: () => {},
+  });
+
+  const initialSnapshot = adminMessages[0];
+  assert.equal(initialSnapshot?.type, "snapshot");
+  if (initialSnapshot?.type === "snapshot") {
+    assert.deepEqual(
+      initialSnapshot.sessions.find((s) => s.id === "s_target_unassigned")?.commandPermissions,
+      NON_OWNER,
+    );
+  }
+
+  // Push 1,100 distinct intervening session upserts past the per-client visibility & permissions caps.
+  const raw = db.raw();
+  const ins = raw.prepare(
+    "INSERT INTO sessions (id, runner_id, workspace_id, project_id, agent_id, title, use_worktree, driver, status, archived, created_at, updated_at) VALUES (?, 'runner-1', 'ws-1', NULL, NULL, ?, 0, 'claude-code', 'idle', 0, ?, ?)",
+  );
+  const own = raw.prepare(
+    "INSERT INTO session_ownership (session_id, organization_id, owner_kind, owner_id, created_at, updated_at) VALUES (?, ?, 'organization', ?, ?, ?)",
+  );
+  raw.exec("BEGIN");
+  for (let i = 0; i < 1_100; i++) {
+    const id = `s_inter_${String(i).padStart(4, "0")}`;
+    ins.run(id, `Intervening ${i}`, 10 + i, 10 + i);
+    own.run(id, local.organizationId, local.organizationId, 10 + i, 10 + i);
+  }
+  raw.exec("COMMIT");
+  for (let i = 0; i < 1_100; i++) {
+    hub.sessionChangedById(`s_inter_${String(i).padStart(4, "0")}`, false);
+  }
+
+  // Transfer unassigned target session from personal to organization ownership; admin stays connected.
+  adminMessages.length = 0;
+  assert.equal(db.setResourceScope({
+    resource: "session", resourceId: "s_target_unassigned", now: 5_000,
+    scope: { organizationId: local.organizationId, owner: { kind: "organization", organizationId: local.organizationId } },
+  }), true);
+  hub.closeScopedUiClients();
+  hub.synchronizeProjectSessionState();
+
+  const updated = [...adminMessages].reverse().find(
+    (m): m is Extract<ControlPlaneToUi, { type: "session_upsert" }> =>
+      m.type === "session_upsert" && m.session.id === "s_target_unassigned",
+  );
+  assert.ok(updated, "admin socket immediately received refreshed session_upsert for unassigned target");
+  assert.deepEqual(updated.session.commandPermissions, ALL_ALLOWED);
+});
+
+test("async admin socket stays connected during overflowed permission refresh and never reveals hidden Someday sessions (CR-5.1, CR-5.2)", (t) => {
+  const db = ControlPlaneDb.open(":memory:");
+  t.after(() => db.close());
+  const local = db.localIdentityContext();
+  db.registerRunner({
+    runnerId: "runner-1", hostname: "host", os: "linux", version: "1", agents: [],
+    workspaces: [{ id: "ws-1", name: "Repo", path: "/repo" }],
+  }, 1, 55);
+  db.createIdentityMember({ userId: "usr_owner", displayName: "Owner", organizationId: local.organizationId, role: "operator", now: 2 });
+  db.createIdentityMember({ userId: "usr_admin", displayName: "Admin", organizationId: local.organizationId, role: "admin", now: 2 });
+
+  const raw = db.raw();
+  const ins = raw.prepare(
+    "INSERT INTO sessions (id, runner_id, workspace_id, project_id, agent_id, title, use_worktree, driver, status, archived, archived_at, created_at, updated_at) VALUES (?, 'runner-1', 'ws-1', NULL, NULL, ?, 0, 'claude-code', 'idle', ?, ?, ?, ?)",
+  );
+  const own = raw.prepare(
+    "INSERT INTO session_ownership (session_id, organization_id, owner_kind, owner_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+  );
+  raw.exec("BEGIN");
+  // Target personal session + 512 other visible unarchived sessions (513 total > 512 cap) + 600 archived sessions + 1 Someday-hidden session.
+  ins.run("s_async_target", "Async Target", 0, null, 5, 5);
+  own.run("s_async_target", local.organizationId, "user", "usr_owner", 5, 5);
+  ins.run("s_someday_hidden", "Someday Hidden", 0, null, 6, 6);
+  own.run("s_someday_hidden", local.organizationId, "organization", local.organizationId, 6, 6);
+  for (let i = 0; i < 513; i++) {
+    const id = `s_vis_${String(i).padStart(4, "0")}`;
+    ins.run(id, `Visible ${i}`, 0, null, 10 + i, 10 + i);
+    own.run(id, local.organizationId, "organization", local.organizationId, 10 + i, 10 + i);
+  }
+  for (let i = 0; i < 600; i++) {
+    const id = `s_arch_${String(i).padStart(4, "0")}`;
+    ins.run(id, `Archived ${i}`, 1, 1000 + i, 1000 + i, 1000 + i);
+    own.run(id, local.organizationId, "organization", local.organizationId, 1000 + i, 1000 + i);
+  }
+  raw.exec("COMMIT");
+
+  // Pending Someday reminder for admin on s_someday_hidden.
+  db.setSessionReminder({
+    sessionId: "s_someday_hidden",
+    userId: "usr_admin",
+    scheduleKind: "someday",
+    originalExpression: "someday",
+    wakePolicy: "until_activity",
+    now: 2_000,
+  });
+
+  const hub = new Hub(db);
+  const adminPrincipal: HumanPrincipal = {
+    ...human("admin", "usr_admin"), organizationId: local.organizationId, organizationName: local.organizationName,
+  };
+
+  // Case 1 (CR-5.1): asyncDelivery socket completes snapshot then holds send callbacks during permission refresh.
+  let closedCode: number | undefined;
+  let holdCallbacks = false;
+  const received: ControlPlaneToUi[] = [];
+  const heldCallbacks: Array<() => void> = [];
+  const asyncSocket = {
+    asyncDelivery: true,
+    send(data: string, complete?: (error?: Error) => void) {
+      received.push(JSON.parse(data) as ControlPlaneToUi);
+      if (holdCallbacks && complete) heldCallbacks.push(() => complete());
+      else complete?.();
+    },
+  };
+  hub.addUiClient(asyncSocket, {
+    deviceId: null,
+    principal: adminPrincipal,
+    uiProtocolVersion: 170,
+    close: (code?: number) => { closedCode = code ?? 1000; },
+  });
+
+  // Verify snapshot omitted the Someday session for the v170 admin.
+  const snap = received.find((m): m is Extract<ControlPlaneToUi, { type: "snapshot" }> => m.type === "snapshot");
+  assert.ok(snap);
+  assert.equal(snap.sessions.some((s) => s.id === "s_someday_hidden"), false, "snapshot hides Someday session");
+
+  // Transfer s_async_target from personal to org ownership while holding async send callbacks.
+  received.length = 0;
+  holdCallbacks = true;
+  assert.equal(db.setResourceScope({
+    resource: "session", resourceId: "s_async_target", now: 5_000,
+    scope: { organizationId: local.organizationId, owner: { kind: "organization", organizationId: local.organizationId } },
+  }), true);
+  hub.closeScopedUiClients();
+  assert.equal(closedCode, undefined, "healthy async admin socket must not be closed with 1013 during refresh");
+
+  // Drain all held callbacks cleanly until resumable refresh completes.
+  while (heldCallbacks.length > 0) {
+    const next = heldCallbacks.shift()!;
+    next();
+  }
+  assert.equal(closedCode, undefined, "socket stays connected through entire resumable refresh");
+  const targetUpsert = [...received].reverse().find(
+    (m): m is Extract<ControlPlaneToUi, { type: "session_upsert" }> =>
+      m.type === "session_upsert" && m.session.id === "s_async_target",
+  );
+  assert.ok(targetUpsert, "async admin socket received updated verdict for s_async_target");
+  assert.deepEqual(targetUpsert.session.commandPermissions, ALL_ALLOWED);
+
+  // Case 2 (CR-5.2): hidden Someday session must NOT be revealed by permission refresh on v170 admin.
+  assert.equal(
+    received.some((m) => m.type === "session_upsert" && m.session.id === "s_someday_hidden"),
+    false,
+    "permission refresh must never reveal a session hidden by a pending Someday reminder",
+  );
+  // Cold archived sessions omitted from the snapshot are not pushed during refresh either.
+  assert.equal(
+    received.some((m) => m.type === "session_upsert" && m.session.id.startsWith("s_arch_")),
+    false,
+    "archived sessions omitted from the snapshot are not pushed during permission refresh",
+  );
+});
+
+test("multi-batch async permission refresh keeps at most one in-flight send and advances under steady live traffic (CR-6.1, CR-6.2)", (t) => {
+  const db = ControlPlaneDb.open(":memory:");
+  t.after(() => db.close());
+  const local = db.localIdentityContext();
+  db.registerRunner({
+    runnerId: "runner-1", hostname: "host", os: "linux", version: "1", agents: [],
+    workspaces: [{ id: "ws-1", name: "Repo", path: "/repo" }],
+  }, 1, 55);
+  db.createIdentityMember({ userId: "usr_owner", displayName: "Owner", organizationId: local.organizationId, role: "operator", now: 2 });
+  db.createIdentityMember({ userId: "usr_admin", displayName: "Admin", organizationId: local.organizationId, role: "admin", now: 2 });
+
+  const raw = db.raw();
+  const ins = raw.prepare(
+    "INSERT INTO sessions (id, runner_id, workspace_id, project_id, agent_id, title, use_worktree, driver, status, archived, created_at, updated_at) VALUES (?, 'runner-1', 'ws-1', NULL, NULL, ?, 0, 'claude-code', 'idle', 0, ?, ?)",
+  );
+  const own = raw.prepare(
+    "INSERT INTO session_ownership (session_id, organization_id, owner_kind, owner_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+  );
+  raw.exec("BEGIN");
+  // 80 sessions so refresh spans multiple 32-frame chunks; place the changed target near the tail (index 75).
+  for (let i = 0; i < 80; i++) {
+    const id = `s_batch_${String(i).padStart(3, "0")}`;
+    ins.run(id, `Batch ${i}`, 10 + i, 10 + i);
+    own.run(id, local.organizationId, i === 75 ? "user" : "organization", i === 75 ? "usr_owner" : local.organizationId, 10 + i, 10 + i);
+  }
+  raw.exec("COMMIT");
+
+  const hub = new Hub(db, { maxUiVisibleSessionIds: 16, maxUiSentCommandPermissions: 16 });
+  const adminPrincipal: HumanPrincipal = {
+    ...human("admin", "usr_admin"), organizationId: local.organizationId, organizationName: local.organizationName,
+  };
+
+  let closedCode: number | undefined;
+  let holdCallbacks = false;
+  let maxInFlight = 0;
+  const received: ControlPlaneToUi[] = [];
+  const heldCallbacks: Array<() => void> = [];
+  const asyncSocket = {
+    asyncDelivery: true,
+    send(data: string, complete?: (error?: Error) => void) {
+      received.push(JSON.parse(data) as ControlPlaneToUi);
+      if (holdCallbacks && complete) {
+        heldCallbacks.push(() => complete());
+        maxInFlight = Math.max(maxInFlight, heldCallbacks.length);
+      } else {
+        complete?.();
+      }
+    },
+  };
+  hub.addUiClient(asyncSocket, {
+    deviceId: null,
+    principal: adminPrincipal,
+    close: (code?: number) => { closedCode = code ?? 1000; },
+  });
+
+  received.length = 0;
+  holdCallbacks = true;
+  // Prefill 40 small non-coalescing session_events before the scope change so outbound backlog starts > 32 (CR-7.1).
+  let nextEventSeq = 1;
+  for (let i = 0; i < 40; i++) {
+    hub.sessionEvent({
+      id: nextEventSeq,
+      sessionId: "s_batch_000",
+      seq: nextEventSeq,
+      ts: 4_000 + nextEventSeq,
+      payload: { kind: "agent_message", text: `prefill ${nextEventSeq}` },
+    });
+    nextEventSeq += 1;
+  }
+
+  assert.equal(db.setResourceScope({
+    resource: "session", resourceId: "s_batch_075", now: 5_000,
+    scope: { organizationId: local.organizationId, owner: { kind: "organization", organizationId: local.organizationId } },
+  }), true);
+  hub.closeScopedUiClients();
+
+  assert.equal(maxInFlight, 1, "initial refresh batch starts at most one in-flight send");
+
+  // Add one new non-coalescing event on EVERY completion so the backlog stays active until target arrives.
+  const privateHub = hub as unknown as { uiClients: Map<unknown, { outbound?: unknown[] }> };
+  let liveTicks = 0;
+  let targetDeliveredWhileBacklogActive = false;
+  while (heldCallbacks.length > 0 && liveTicks < 250 && !targetDeliveredWhileBacklogActive) {
+    assert.ok(heldCallbacks.length <= 1, `expected at most 1 in-flight send, got ${heldCallbacks.length}`);
+    const next = heldCallbacks.shift()!;
+    next();
+    hub.sessionEvent({
+      id: nextEventSeq,
+      sessionId: "s_batch_000",
+      seq: nextEventSeq,
+      ts: 6_000 + nextEventSeq,
+      payload: { kind: "agent_message", text: `tick ${nextEventSeq}` },
+    });
+    nextEventSeq += 1;
+    assert.ok(heldCallbacks.length <= 1, `at most 1 in-flight send after completion, got ${heldCallbacks.length}`);
+    liveTicks += 1;
+    const backlogSize = privateHub.uiClients.get(asyncSocket)?.outbound?.length ?? 0;
+    if (
+      received.some(
+        (m) => m.type === "session_upsert" && m.session.id === "s_batch_075" && m.session.commandPermissions?.stopBackgroundJob?.allowed === true,
+      )
+    ) {
+      assert.ok(backlogSize >= 35, `expected backlog to remain active when verdict arrived, got ${backlogSize}`);
+      targetDeliveredWhileBacklogActive = true;
+    }
+  }
+
+  assert.equal(closedCode, undefined, "socket stayed connected throughout multi-batch refresh under active 40+ backlog");
+  assert.equal(maxInFlight, 1, "pump remained the sole dispatcher with strictly <= 1 in-flight send");
+  assert.equal(targetDeliveredWhileBacklogActive, true, "tail target session received updated verdict while backlog stayed active");
+});
+
+test("permission refresh advances above 448 queued events, defers same-session barriers without 1013, and respects session_events_reset ordering (CR-8.1, CR-8.2, CR-8.3)", (t) => {
+  const db = ControlPlaneDb.open(":memory:");
+  t.after(() => db.close());
+  const local = db.localIdentityContext();
+  db.registerRunner({
+    runnerId: "runner-1", hostname: "host", os: "linux", version: "1", agents: [],
+    workspaces: [{ id: "ws-1", name: "Repo", path: "/repo" }],
+  }, 1, 55);
+  db.createIdentityMember({ userId: "usr_owner", displayName: "Owner", organizationId: local.organizationId, role: "operator", now: 2 });
+  db.createIdentityMember({ userId: "usr_admin", displayName: "Admin", organizationId: local.organizationId, role: "admin", now: 2 });
+
+  const raw = db.raw();
+  const ins = raw.prepare(
+    "INSERT INTO sessions (id, runner_id, workspace_id, project_id, agent_id, title, use_worktree, driver, status, archived, created_at, updated_at) VALUES (?, 'runner-1', 'ws-1', NULL, NULL, ?, 0, 'claude-code', 'idle', 0, ?, ?)",
+  );
+  const own = raw.prepare(
+    "INSERT INTO session_ownership (session_id, organization_id, owner_kind, owner_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+  );
+  raw.exec("BEGIN");
+  for (let i = 0; i < 80; i++) {
+    const id = `s_p_${String(i).padStart(3, "0")}`;
+    ins.run(id, `Session ${i}`, 10 + i, 10 + i);
+    own.run(id, local.organizationId, i === 75 || i === 76 ? "user" : "organization", i === 75 || i === 76 ? "usr_owner" : local.organizationId, 10 + i, 10 + i);
+  }
+  raw.exec("COMMIT");
+
+  const adminPrincipal: HumanPrincipal = {
+    ...human("admin", "usr_admin"), organizationId: local.organizationId, organizationName: local.organizationName,
+  };
+
+  // Case 1 (CR-8.1): 449 queued unrelated events + 1 replacement per completion; verdict arrives while backlog >= 448.
+  {
+    const hub = new Hub(db, { maxUiVisibleSessionIds: 16, maxUiSentCommandPermissions: 16 });
+    let closedCode: number | undefined;
+    let holdCallbacks = false;
+    const received: ControlPlaneToUi[] = [];
+    const held: Array<() => void> = [];
+    const socket = {
+      asyncDelivery: true,
+      send(data: string, complete?: (error?: Error) => void) {
+        received.push(JSON.parse(data) as ControlPlaneToUi);
+        if (holdCallbacks && complete) held.push(() => complete());
+        else complete?.();
+      },
+    };
+    hub.addUiClient(socket, { deviceId: null, principal: adminPrincipal, close: (c?: number) => { closedCode = c ?? 1000; } });
+    received.length = 0;
+    holdCallbacks = true;
+    let seq = 1;
+    for (let i = 0; i < 449; i++) {
+      hub.sessionEvent({ id: seq, sessionId: "s_p_000", seq, ts: 4_000 + seq, payload: { kind: "agent_message", text: `p${seq}` } });
+      seq += 1;
+    }
+    assert.equal(db.setResourceScope({
+      resource: "session", resourceId: "s_p_075", now: 5_000,
+      scope: { organizationId: local.organizationId, owner: { kind: "organization", organizationId: local.organizationId } },
+    }), true);
+    hub.closeScopedUiClients();
+
+    const privateHub = hub as unknown as { uiClients: Map<unknown, { outbound?: unknown[] }> };
+    let delivered = false;
+    for (let step = 0; step < 40 && held.length > 0 && !delivered; step++) {
+      assert.equal(held.length, 1);
+      held.shift()!();
+      hub.sessionEvent({ id: seq, sessionId: "s_p_000", seq, ts: 6_000 + seq, payload: { kind: "agent_message", text: `r${seq}` } });
+      seq += 1;
+      const backlog = privateHub.uiClients.get(socket)?.outbound?.length ?? 0;
+      if (received.some((m) => m.type === "session_upsert" && m.session.id === "s_p_075" && m.session.commandPermissions?.stopBackgroundJob?.allowed === true)) {
+        assert.ok(backlog >= 448, `expected backlog >= 448 when verdict arrived, got ${backlog}`);
+        delivered = true;
+      }
+    }
+    assert.equal(closedCode, undefined, "socket stays open above 448-event backlog");
+    assert.equal(delivered, true, "changed verdict arrived while backlog stayed >= 448");
+  }
+
+  // Case 2 (CR-8.2): 80 sessions, permission cap=1, 440 events across all 80 sessions -> no 1013 disconnect and events precede refresh upserts.
+  {
+    // Reset s_p_076 ownership to user before connecting, then transfer to org so all 80 need checking with cap=1.
+    const hub = new Hub(db, { maxUiVisibleSessionIds: 1, maxUiSentCommandPermissions: 1 });
+    let closedCode: number | undefined;
+    let holdCallbacks = false;
+    const received: ControlPlaneToUi[] = [];
+    const held: Array<() => void> = [];
+    const socket = {
+      asyncDelivery: true,
+      send(data: string, complete?: (error?: Error) => void) {
+        received.push(JSON.parse(data) as ControlPlaneToUi);
+        if (holdCallbacks && complete) held.push(() => complete());
+        else complete?.();
+      },
+    };
+    hub.addUiClient(socket, { deviceId: null, principal: adminPrincipal, close: (c?: number) => { closedCode = c ?? 1000; } });
+    received.length = 0;
+    holdCallbacks = true;
+    for (let i = 0; i < 440; i++) {
+      const sid = `s_p_${String(i % 80).padStart(3, "0")}`;
+      hub.sessionEvent({ id: i + 1, sessionId: sid, seq: Math.floor(i / 80) + 1, ts: 7_000 + i, payload: { kind: "agent_message", text: `e${i}` } });
+    }
+    assert.equal(db.setResourceScope({
+      resource: "session", resourceId: "s_p_076", now: 8_000,
+      scope: { organizationId: local.organizationId, owner: { kind: "organization", organizationId: local.organizationId } },
+    }), true);
+    hub.closeScopedUiClients();
+    assert.equal(closedCode, undefined, "same-session refresh barriers must not push outbound over 512");
+
+    while (held.length > 0) {
+      assert.equal(held.length, 1);
+      held.shift()!();
+    }
+    assert.equal(closedCode, undefined, "socket drained all 440 events and deferred refresh upserts without 1013");
+    const lastEventIndex = received.reduce(
+      (idx, m, i) => (m.type === "session_event" && m.event.sessionId === "s_p_076" ? i : idx),
+      -1,
+    );
+    const refreshUpsertIndex = received.findIndex(
+      (m) => m.type === "session_upsert" && m.session.id === "s_p_076" && m.session.commandPermissions?.stopBackgroundJob?.allowed === true,
+    );
+    assert.ok(lastEventIndex >= 0 && refreshUpsertIndex > lastEventIndex,
+      `expected s_p_076 refresh upsert (${refreshUpsertIndex}) after its last queued event (${lastEventIndex})`);
+  }
+
+  // Case 3 (CR-8.3): refresh upsert must not overtake a queued session_events_reset for the same session.
+  {
+    assert.equal(db.setResourceScope({
+      resource: "session", resourceId: "s_p_076", now: 9_000,
+      scope: { organizationId: local.organizationId, owner: { kind: "user", userId: "usr_owner" } },
+    }), true);
+    const hub = new Hub(db, { maxUiVisibleSessionIds: 16, maxUiSentCommandPermissions: 16 });
+    let holdCallbacks = false;
+    const received: ControlPlaneToUi[] = [];
+    const held: Array<() => void> = [];
+    const socket = {
+      asyncDelivery: true,
+      send(data: string, complete?: (error?: Error) => void) {
+        received.push(JSON.parse(data) as ControlPlaneToUi);
+        if (holdCallbacks && complete) held.push(() => complete());
+        else complete?.();
+      },
+    };
+    hub.addUiClient(socket, { deviceId: null, principal: adminPrincipal, close: () => {} });
+    received.length = 0;
+    holdCallbacks = true;
+    // Queue unrelated events ahead of session_events_reset + new-epoch upsert for s_p_076.
+    hub.sessionEvent({ id: 1, sessionId: "s_p_000", seq: 1, ts: 9_100, payload: { kind: "agent_message", text: "lead1" } });
+    hub.sessionEvent({ id: 2, sessionId: "s_p_000", seq: 2, ts: 9_101, payload: { kind: "agent_message", text: "lead2" } });
+    hub.sessionEventsReset("s_p_076", [], 2);
+    db.raw().prepare("UPDATE sessions SET event_epoch=2 WHERE id='s_p_076'").run();
+    hub.sessionChangedById("s_p_076", false);
+
+    // Change ownership while reset is still queued behind lead1/lead2.
+    assert.equal(db.setResourceScope({
+      resource: "session", resourceId: "s_p_076", now: 9_200,
+      scope: { organizationId: local.organizationId, owner: { kind: "organization", organizationId: local.organizationId } },
+    }), true);
+    hub.closeScopedUiClients();
+
+    while (held.length > 0) held.shift()!();
+    const resetIdx = received.findIndex((m) => m.type === "session_events_reset" && m.sessionId === "s_p_076");
+    const upsertIdx = received.findIndex(
+      (m) => m.type === "session_upsert" && m.session.id === "s_p_076" && m.session.commandPermissions?.stopBackgroundJob?.allowed === true,
+    );
+    assert.ok(resetIdx >= 0 && upsertIdx > resetIdx,
+      `expected session_events_reset (${resetIdx}) before refreshed session_upsert (${upsertIdx})`);
+  }
+
+  // Case 4 (CR-9.1): continuous streaming on the exact changed session itself delivers refreshed verdict
+  // right after the originally queued event without growing pendingPermissionRefresh.ids.
+  {
+    assert.equal(db.setResourceScope({
+      resource: "session", resourceId: "s_p_076", now: 10_000,
+      scope: { organizationId: local.organizationId, owner: { kind: "user", userId: "usr_owner" } },
+    }), true);
+    const hub = new Hub(db, { maxUiVisibleSessionIds: 16, maxUiSentCommandPermissions: 16 });
+    let closedCode: number | undefined;
+    let holdCallbacks = false;
+    const received: ControlPlaneToUi[] = [];
+    const held: Array<() => void> = [];
+    const socket = {
+      asyncDelivery: true,
+      send(data: string, complete?: (error?: Error) => void) {
+        received.push(JSON.parse(data) as ControlPlaneToUi);
+        if (holdCallbacks && complete) held.push(() => complete());
+        else complete?.();
+      },
+    };
+    hub.addUiClient(socket, { deviceId: null, principal: adminPrincipal, close: (c?: number) => { closedCode = c ?? 1000; } });
+    received.length = 0;
+    holdCallbacks = true;
+    // Start with 1 event in flight (seq 1) and 1 event queued (seq 2) for s_p_076.
+    hub.sessionEvent({ id: 1, sessionId: "s_p_076", seq: 1, ts: 10_100, payload: { kind: "agent_message", text: "ev1" } });
+    hub.sessionEvent({ id: 2, sessionId: "s_p_076", seq: 2, ts: 10_101, payload: { kind: "agent_message", text: "ev2" } });
+
+    assert.equal(db.setResourceScope({
+      resource: "session", resourceId: "s_p_076", now: 10_200,
+      scope: { organizationId: local.organizationId, owner: { kind: "organization", organizationId: local.organizationId } },
+    }), true);
+    hub.closeScopedUiClients();
+
+    const privateHub = hub as unknown as { uiClients: Map<unknown, { pendingPermissionRefresh?: { ids: string[] } }> };
+    const initialIdsLen = privateHub.uiClients.get(socket)?.pendingPermissionRefresh?.ids.length ?? 0;
+    let nextSeq = 3;
+    let delivered = false;
+    for (let step = 0; step < 200 && held.length > 0; step++) {
+      held.shift()!();
+      const currentIdsLen = privateHub.uiClients.get(socket)?.pendingPermissionRefresh?.ids.length ?? 0;
+      assert.ok(currentIdsLen <= initialIdsLen, `pending refresh list must not grow (${currentIdsLen} > ${initialIdsLen})`);
+      hub.sessionEvent({ id: nextSeq, sessionId: "s_p_076", seq: nextSeq, ts: 10_200 + nextSeq, payload: { kind: "agent_message", text: `ev${nextSeq}` } });
+      nextSeq += 1;
+      if (received.some((m) => m.type === "session_upsert" && m.session.id === "s_p_076" && m.session.commandPermissions?.stopBackgroundJob?.allowed === true)) {
+        delivered = true;
+        break;
+      }
+    }
+    assert.equal(closedCode, undefined);
+    assert.equal(delivered, true, "verdict arrived while same-session events continued streaming");
+    const ev2Idx = received.findIndex((m) => m.type === "session_event" && m.event.sessionId === "s_p_076" && m.event.seq === 2);
+    const verdictIdx = received.findIndex((m) => m.type === "session_upsert" && m.session.id === "s_p_076" && m.session.commandPermissions?.stopBackgroundJob?.allowed === true);
+    assert.ok(ev2Idx >= 0 && verdictIdx > ev2Idx, `expected verdict (${verdictIdx}) after originally queued ev2 (${ev2Idx})`);
+  }
+
+  // Case 5 (CR-9.2): 1 send in flight + all 512 outbound slots filled -> refresh + 1 completion + 1 new event stays connected and delivers verdict.
+  {
+    assert.equal(db.setResourceScope({
+      resource: "session", resourceId: "s_p_075", now: 11_000,
+      scope: { organizationId: local.organizationId, owner: { kind: "user", userId: "usr_owner" } },
+    }), true);
+    const hub = new Hub(db, { maxUiVisibleSessionIds: 16, maxUiSentCommandPermissions: 16 });
+    let closedCode: number | undefined;
+    let holdCallbacks = false;
+    const received: ControlPlaneToUi[] = [];
+    const held: Array<() => void> = [];
+    const socket = {
+      asyncDelivery: true,
+      send(data: string, complete?: (error?: Error) => void) {
+        received.push(JSON.parse(data) as ControlPlaneToUi);
+        if (holdCallbacks && complete) held.push(() => complete());
+        else complete?.();
+      },
+    };
+    hub.addUiClient(socket, { deviceId: null, principal: adminPrincipal, close: (c?: number) => { closedCode = c ?? 1000; } });
+    received.length = 0;
+    holdCallbacks = true;
+    // 1 in-flight + 512 queued = 513 events (exact MAX_UI_QUEUED_MESSAGES = 512 queue ceiling).
+    for (let i = 1; i <= 513; i++) {
+      hub.sessionEvent({ id: i, sessionId: "s_p_000", seq: i, ts: 11_100 + i, payload: { kind: "agent_message", text: `f${i}` } });
+    }
+    assert.equal(closedCode, undefined, "filling exactly 512 outbound slots keeps socket open");
+
+    assert.equal(db.setResourceScope({
+      resource: "session", resourceId: "s_p_075", now: 11_800,
+      scope: { organizationId: local.organizationId, owner: { kind: "organization", organizationId: local.organizationId } },
+    }), true);
+    hub.closeScopedUiClients();
+
+    // Complete 1 send and immediately publish 1 more event: pump must have shifted 1 outbound frame first.
+    assert.equal(held.length, 1);
+    held.shift()!();
+    hub.sessionEvent({ id: 514, sessionId: "s_p_000", seq: 514, ts: 11_900, payload: { kind: "agent_message", text: "f514" } });
+    assert.equal(closedCode, undefined, "socket stays connected when an event arrives right after a 512-slot completion");
+
+    while (held.length > 0) held.shift()!();
+    assert.equal(closedCode, undefined);
+    assert.equal(
+      received.some((m) => m.type === "session_upsert" && m.session.id === "s_p_075" && m.session.commandPermissions?.stopBackgroundJob?.allowed === true),
+      true,
+      "changed verdict delivered after draining from hard queue limit",
+    );
+  }
+
+  // Case 6 (CR-10.2): Deferred barrier shifts at 512/512 -> refresh moves to pending.ready (not outbound),
+  // so an immediately arriving event takes slot 512 without 1013 disconnect and the verdict arrives after the barrier.
+  {
+    assert.equal(db.setResourceScope({
+      resource: "session", resourceId: "s_p_075", now: 12_000,
+      scope: { organizationId: local.organizationId, owner: { kind: "user", userId: "usr_owner" } },
+    }), true);
+    const hub = new Hub(db);
+    let closedCode: number | undefined;
+    let holdCallbacks = false;
+    const received: ControlPlaneToUi[] = [];
+    const held: Array<() => void> = [];
+    const socket = {
+      asyncDelivery: true,
+      send(data: string, complete?: (error?: Error) => void) {
+        received.push(JSON.parse(data) as ControlPlaneToUi);
+        if (holdCallbacks && complete) held.push(() => complete());
+        else complete?.();
+      },
+    };
+    hub.addUiClient(socket, { deviceId: null, principal: adminPrincipal, close: (c?: number) => { closedCode = c ?? 1000; } });
+    received.length = 0;
+    holdCallbacks = true;
+    // 1 in-flight + 511 queued: outbound[0] unrelated, outbound[1] is s_p_075's barrier, rest unrelated.
+    hub.sessionEvent({ id: 1, sessionId: "s_p_000", seq: 1, ts: 12_010, payload: { kind: "agent_message", text: "inflight" } });
+    hub.sessionEvent({ id: 2, sessionId: "s_p_000", seq: 2, ts: 12_011, payload: { kind: "agent_message", text: "head" } });
+    hub.sessionEvent({ id: 3, sessionId: "s_p_075", seq: 1, ts: 12_012, payload: { kind: "agent_message", text: "barrier" } });
+    for (let i = 4; i <= 512; i++) {
+      hub.sessionEvent({ id: i, sessionId: "s_p_000", seq: i, ts: 12_010 + i, payload: { kind: "agent_message", text: `q${i}` } });
+    }
+    assert.equal(closedCode, undefined);
+
+    assert.equal(db.setResourceScope({
+      resource: "session", resourceId: "s_p_075", now: 12_800,
+      scope: { organizationId: local.organizationId, owner: { kind: "organization", organizationId: local.organizationId } },
+    }), true);
+    hub.closeScopedUiClients();
+
+    // Complete 1 send: registers s_p_075 deferral and shifts outbound[0] (510 queued).
+    assert.equal(held.length, 1);
+    held.shift()!();
+    // Add 2 unrelated events to fill outbound to 512 with s_p_075's barrier at outbound[0].
+    hub.sessionEvent({ id: 513, sessionId: "s_p_000", seq: 513, ts: 12_901, payload: { kind: "agent_message", text: "fill1" } });
+    hub.sessionEvent({ id: 514, sessionId: "s_p_000", seq: 514, ts: 12_902, payload: { kind: "agent_message", text: "fill2" } });
+    assert.equal(closedCode, undefined);
+
+    // Complete next send (shifts s_p_075 barrier: 512 -> 511) and add 1 more event (511 -> 512).
+    assert.equal(held.length, 1);
+    held.shift()!();
+    hub.sessionEvent({ id: 515, sessionId: "s_p_000", seq: 515, ts: 12_903, payload: { kind: "agent_message", text: "after_barrier" } });
+    assert.equal(closedCode, undefined, "deferred refresh does not steal the freed 512th outbound slot");
+
+    while (held.length > 0) held.shift()!();
+    assert.equal(closedCode, undefined);
+    const barrierIdx = received.findIndex((m) => m.type === "session_event" && m.event.sessionId === "s_p_075" && m.event.seq === 1);
+    const verdictIdx = received.findIndex((m) => m.type === "session_upsert" && m.session.id === "s_p_075" && m.session.commandPermissions?.stopBackgroundJob?.allowed === true);
+    assert.ok(barrierIdx >= 0 && verdictIdx > barrierIdx, `verdict (${verdictIdx}) arrives after barrier (${barrierIdx})`);
+  }
+
+  // Case 7 (CR-10.3, CR-11.4): Tight byte headroom below MAX_UI_BUFFERED_BYTES behind a same-session barrier
+  // with realistic bufferedAmount reporting must respect the combined ceiling (bufferedAmount + queuedBytes + frame),
+  // not disconnect a concurrent small ordinary frame, and still deliver the updated verdict once space frees.
+  {
+    assert.equal(db.setResourceScope({
+      resource: "session", resourceId: "s_p_075", now: 13_000,
+      scope: { organizationId: local.organizationId, owner: { kind: "user", userId: "usr_owner" } },
+    }), true);
+    const hub = new Hub(db);
+    let closedCode: number | undefined;
+    let holdCallbacks = false;
+    const received: ControlPlaneToUi[] = [];
+    const held: Array<() => void> = [];
+    let inFlightBytes = 0;
+    const socket = {
+      asyncDelivery: true,
+      get bufferedAmount() {
+        return inFlightBytes;
+      },
+      send(data: string, complete?: (error?: Error) => void) {
+        const bytes = Buffer.byteLength(data, "utf8");
+        received.push(JSON.parse(data) as ControlPlaneToUi);
+        if (holdCallbacks && complete) {
+          inFlightBytes += bytes;
+          held.push(() => {
+            inFlightBytes = Math.max(0, inFlightBytes - bytes);
+            complete();
+          });
+        } else {
+          complete?.();
+        }
+      },
+    };
+    hub.addUiClient(socket, { deviceId: null, principal: adminPrincipal, close: (c?: number) => { closedCode = c ?? 1000; } });
+    received.length = 0;
+    holdCallbacks = true;
+    // 1 in-flight + short barrier for s_p_075 + large unrelated chunks leaving < 200 bytes headroom.
+    hub.sessionEvent({ id: 1, sessionId: "s_p_000", seq: 1, ts: 13_010, payload: { kind: "agent_message", text: "inflight" } });
+    hub.sessionEvent({ id: 2, sessionId: "s_p_075", seq: 1, ts: 13_011, payload: { kind: "agent_message", text: "b" } });
+    const chunkBytes = 1024 * 1024;
+    for (let i = 0; i < 7; i++) {
+      hub.shellOutput("s_p_000", "sh-1", "stdout", "x".repeat(chunkBytes));
+    }
+    const clientState = (hub as unknown as { uiClients: Map<unknown, { queuedBytes?: number }> }).uiClients.get(socket)!;
+    const remaining = MAX_UI_BUFFERED_BYTES - inFlightBytes - (clientState.queuedBytes ?? 0);
+    const padLen = Math.max(0, remaining - 240);
+    hub.shellOutput("s_p_000", "sh-1", "stdout", "y".repeat(padLen));
+    assert.equal(closedCode, undefined, "queue filled near MAX_UI_BUFFERED_BYTES stays connected");
+
+    assert.equal(db.setResourceScope({
+      resource: "session", resourceId: "s_p_075", now: 13_800,
+      scope: { organizationId: local.organizationId, owner: { kind: "organization", organizationId: local.organizationId } },
+    }), true);
+    hub.closeScopedUiClients();
+
+    // Complete in-flight frame -> shifts s_p_075 barrier (moving s_p_075 to ready); combined byte headroom is
+    // still smaller than the refresh frame, so the next completion must shift a large chunk first rather than
+    // pushing bufferedAmount + queuedBytes past MAX_UI_BUFFERED_BYTES.
+    assert.equal(held.length, 1);
+    held.shift()!(); // completes inflight, starts barrier
+    assert.equal(held.length, 1);
+    held.shift()!(); // completes barrier -> next send MUST NOT exceed combined byte cap
+    assert.ok(inFlightBytes + (clientState.queuedBytes ?? 0) <= MAX_UI_BUFFERED_BYTES, "combined byte ceiling respected");
+    hub.sessionEvent({ id: 3, sessionId: "s_p_000", seq: 2, ts: 13_900, payload: { kind: "agent_message", text: "tiny" } });
+    assert.equal(closedCode, undefined, "small ordinary frame does not hit 1013 while tight-byte backlog drains");
+
+    while (held.length > 0) held.shift()!();
+    assert.equal(closedCode, undefined);
+    const barrierIdx = received.findIndex((m) => m.type === "session_event" && m.event.sessionId === "s_p_075" && m.event.seq === 1);
+    const verdictIdx = received.findIndex((m) => m.type === "session_upsert" && m.session.id === "s_p_075" && m.session.commandPermissions?.stopBackgroundJob?.allowed === true);
+    assert.ok(barrierIdx >= 0 && verdictIdx > barrierIdx, "verdict still delivered after tight byte-headroom barrier drains");
+  }
+
+  // Case 8 (CR-10.1): Sustained 512/512 saturation cannot stall a changed permission refresh forever:
+  // after MAX_UI_QUEUED_MESSAGES consecutive full-queue completions, the refresh is emitted and a
+  // client that still cannot absorb 1 extra frame is closed with 1013 so it reconnects with fresh state.
+  {
+    assert.equal(db.setResourceScope({
+      resource: "session", resourceId: "s_p_075", now: 14_000,
+      scope: { organizationId: local.organizationId, owner: { kind: "user", userId: "usr_owner" } },
+    }), true);
+    const hub = new Hub(db);
+    let closedCode: number | undefined;
+    let holdCallbacks = false;
+    const received: ControlPlaneToUi[] = [];
+    const held: Array<() => void> = [];
+    const socket = {
+      asyncDelivery: true,
+      send(data: string, complete?: (error?: Error) => void) {
+        received.push(JSON.parse(data) as ControlPlaneToUi);
+        if (holdCallbacks && complete) held.push(() => complete());
+        else complete?.();
+      },
+    };
+    hub.addUiClient(socket, { deviceId: null, principal: adminPrincipal, close: (c?: number) => { closedCode = c ?? 1000; } });
+    received.length = 0;
+    holdCallbacks = true;
+    for (let i = 1; i <= MAX_UI_QUEUED_MESSAGES + 1; i++) {
+      hub.sessionEvent({ id: i, sessionId: "s_p_000", seq: i, ts: 14_100 + i, payload: { kind: "agent_message", text: `sat${i}` } });
+    }
+    assert.equal(closedCode, undefined);
+
+    assert.equal(db.setResourceScope({
+      resource: "session", resourceId: "s_p_075", now: 14_800,
+      scope: { organizationId: local.organizationId, owner: { kind: "organization", organizationId: local.organizationId } },
+    }), true);
+    hub.closeScopedUiClients();
+
+    let nextSeq = MAX_UI_QUEUED_MESSAGES + 2;
+    let verdictSeen = false;
+    for (let step = 0; step <= MAX_UI_QUEUED_MESSAGES + 5 && held.length > 0 && closedCode === undefined; step++) {
+      held.shift()!();
+      if (received.some((m) => m.type === "session_upsert" && m.session.id === "s_p_075" && m.session.commandPermissions?.stopBackgroundJob?.allowed === true)) {
+        verdictSeen = true;
+      }
+      hub.sessionEvent({ id: nextSeq, sessionId: "s_p_000", seq: nextSeq, ts: 14_900 + nextSeq, payload: { kind: "agent_message", text: `sat${nextSeq}` } });
+      nextSeq++;
+    }
+    assert.equal(verdictSeen, true, "changed permission verdict is emitted within bounded completions even under 512/512 saturation");
+    assert.equal(closedCode, 1013, "continuously 512/512-saturated client closes with 1013 rather than exceeding MAX_UI_QUEUED_MESSAGES");
+  }
 });

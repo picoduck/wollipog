@@ -433,3 +433,139 @@ test("a paced flush that finds the database closing neither throws nor sends", (
   assert.doesNotThrow(() => t.mock.timers.tick(SESSION_STREAMING_UPSERT_INTERVAL_MS));
   assert.equal(dashboard.frames.length, frames);
 });
+
+test("alternating streaming-only updates across concurrent sessions preserve per-session pacing, ordering, and final views (CR-4.4)", (t) => {
+  const h = harness(t);
+  const dashboard = new Dashboard();
+  h.hub.addUiClient(dashboard);
+  const sessionIds = ["s_rr_0", "s_rr_1", "s_rr_2"];
+  for (const id of sessionIds) startSession(h, id);
+
+  // Alternate 12 streaming-only updates across all 3 sessions within ~400 ms under fake clock.
+  const startedAt = Date.now();
+  for (let round = 0; round < 12; round++) {
+    t.mock.timers.tick(11);
+    const id = sessionIds[round % sessionIds.length]!;
+    const seq = h.db.getHydratedSeq(id) + 1;
+    h.svc.onSessionEvent(id, { kind: "agent_message", text: `chunk ${round}` }, seq, Date.now());
+  }
+  t.mock.timers.tick(SESSION_STREAMING_UPSERT_INTERVAL_MS);
+
+  assert.deepEqual(dashboard.violations, [], "no upsert ever precedes its causing event");
+  for (const id of sessionIds) {
+    const upserts = dashboard.upserts(id);
+    const times = dashboard.upsertTimes(id);
+    const finalSeq = h.db.getHydratedSeq(id);
+    // Streaming pacing bounds rate (initial + at most 1-2 paced sends across ~400 ms, never 4 unpaced sends).
+    const streamingTimes = times.filter((ts) => ts > startedAt);
+    assert.ok(streamingTimes.length <= 3, `${id} streaming upserts stayed paced (got ${streamingTimes.length})`);
+    assert.equal(upserts.at(-1)?.messageCount, finalSeq, `${id} delivered its exact final view`);
+  }
+});
+
+test("expired pacing entries are reclaimed after quiet bursts and on last dashboard disconnect (CR-5.3)", (t) => {
+  const h = harness(t);
+  const dashboard = new Dashboard();
+  h.hub.addUiClient(dashboard);
+  h.hub.attachRunner(RUNNER_ID, { send() {} });
+
+  // Publish 600 nonterminal sessions within one fake-clock pacing interval.
+  const now = Date.now();
+  const raw = h.db.raw();
+  const local = h.db.localIdentityContext();
+  const ins = raw.prepare(
+    "INSERT INTO sessions (id, runner_id, workspace_id, agent_id, title, use_worktree, driver, status, archived, created_at, updated_at) VALUES (?, ?, 'ws', 'agent', ?, 0, 'claude-code', 'running', 0, ?, ?)",
+  );
+  const own = raw.prepare(
+    "INSERT INTO session_ownership (session_id, organization_id, owner_kind, owner_id, created_at, updated_at) VALUES (?, ?, 'organization', ?, ?, ?)",
+  );
+  raw.exec("BEGIN");
+  for (let i = 0; i < 600; i++) {
+    const id = `s_burst_${String(i).padStart(4, "0")}`;
+    ins.run(id, RUNNER_ID, `Burst ${i}`, now, now);
+    own.run(id, local.organizationId, local.organizationId, now, now);
+  }
+  raw.exec("COMMIT");
+
+  for (let i = 0; i < 600; i++) {
+    h.hub.sessionChangedById(`s_burst_${String(i).padStart(4, "0")}`, false);
+  }
+  assert.equal(h.hub.cacheStats().sessionUpsertPacing, 600);
+
+  // Streaming updates on session 0 still pace under the 600-session burst load.
+  const beforeStreamCount = dashboard.upserts("s_burst_0000").length;
+  h.svc.onSessionEvent("s_burst_0000", { kind: "agent_message", text: "a" }, 1, Date.now());
+  h.svc.onSessionEvent("s_burst_0000", { kind: "agent_message", text: "b" }, 2, Date.now());
+  assert.equal(
+    dashboard.upserts("s_burst_0000").length,
+    beforeStreamCount,
+    "streaming updates within the open pacing window remain paced under >512 active sessions",
+  );
+
+  // Advance clock past two pacing intervals with zero new traffic: trailing flush runs, then all expired entries reclaim.
+  t.mock.timers.tick(SESSION_STREAMING_UPSERT_INTERVAL_MS);
+  assert.equal(dashboard.upserts("s_burst_0000").at(-1)?.messageCount, 2, "trailing flush delivered latest view");
+  t.mock.timers.tick(SESSION_STREAMING_UPSERT_INTERVAL_MS);
+  assert.equal(
+    h.hub.cacheStats().sessionUpsertPacing,
+    0,
+    "all expired pacing entries are reclaimed automatically without new traffic",
+  );
+
+  // Repopulate a burst and remove the last UI client: pacing entries clear immediately.
+  for (let i = 0; i < 50; i++) {
+    h.hub.sessionChangedById(`s_burst_${String(i).padStart(4, "0")}`, false);
+  }
+  assert.equal(h.hub.cacheStats().sessionUpsertPacing, 50);
+  h.hub.removeUiClient(dashboard);
+  assert.equal(
+    h.hub.cacheStats().sessionUpsertPacing,
+    0,
+    "disconnecting the last UI client clears all remaining pacing state immediately",
+  );
+});
+
+test("expired pacing entries are reclaimed when trailing flush views match the last send (CR-6.3, CR-7.3)", (t) => {
+  const h = harness(t);
+  const dashboard = new Dashboard();
+  h.hub.addUiClient(dashboard);
+  h.hub.attachRunner(RUNNER_ID, { send() {} });
+
+  const ids: string[] = [];
+  const sentPreviews = new Map<string, string | null>();
+  for (let i = 0; i < 8; i++) {
+    const id = `s_revert_${i}`;
+    ids.push(id);
+    startSession(h, id);
+    // Capture the exact preview actually delivered to the dashboard on the initial send.
+    sentPreviews.set(id, dashboard.upserts(id).at(-1)?.preview ?? null);
+  }
+  assert.equal(h.hub.cacheStats().sessionUpsertPacing, 8);
+
+  // Schedule trailing timers by changing only preview (a streaming field), then restore the exact last-sent preview before flush.
+  t.mock.timers.tick(20);
+  for (let i = 0; i < ids.length; i++) {
+    h.db.raw().prepare("UPDATE sessions SET preview=? WHERE id=?").run(`temp-${i}`, ids[i]!);
+    h.hub.sessionChangedById(ids[i]!, false);
+  }
+  for (const id of ids) {
+    h.db.raw().prepare("UPDATE sessions SET preview=? WHERE id=?").run(sentPreviews.get(id) ?? null, id);
+  }
+
+  const upsertCountBeforeFlush = dashboard.frames.filter((f) => f.type === "session_upsert").length;
+
+  // Keep dashboard connected and advance ONE pacing interval with zero new traffic:
+  // the trailing flush sees the reverted view matching the last send, sends no new upsert, and reclaims all 8 entries.
+  t.mock.timers.tick(SESSION_STREAMING_UPSERT_INTERVAL_MS);
+  const upsertCountAfterFlush = dashboard.frames.filter((f) => f.type === "session_upsert").length;
+  assert.equal(
+    upsertCountAfterFlush,
+    upsertCountBeforeFlush,
+    "trailing flush sends no changed upsert when persisted view matches the last sent view",
+  );
+  assert.equal(
+    h.hub.cacheStats().sessionUpsertPacing,
+    0,
+    "trailing flush immediately reclaims expired pacing entries when persisted view matches the last sent view",
+  );
+});
