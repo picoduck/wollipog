@@ -276,11 +276,34 @@ function startRunner(tokenFile, baseUrl, configPath, dataDir, watch = true) {
   const tsxCli = fileURLToPath(import.meta.resolve("tsx/cli"));
   // Invoke Node + tsx by argv so config paths remain inert on every platform. Only the protected
   // credential-file path enters the child environment; the credential never enters argv or env.
-  return spawn(process.execPath, runnerLaunchArgs(tsxCli, configPath, watch), {
+  return spawnDevelopmentRunner(runnerLaunchArgs(tsxCli, configPath, watch), {
     cwd: repoRoot,
     env: developmentRunnerEnvironment(tokenFile, baseUrl, dataDir),
     stdio: "inherit",
   });
+}
+
+/** Supervise the runner through the same seam used by synthetic process tests. */
+export function spawnDevelopmentRunner(args, options = {}, host = process) {
+  // On POSIX the terminal must signal only the bootstrap. In watch mode signal the
+  // watcher PID, not its group: tsx owns the one relay to the daemon beneath it.
+  const child = spawn(process.execPath, args, {
+    ...options, detached: process.platform !== "win32",
+  });
+  const forward = (signal) => {
+    if (child.exitCode === null && child.signalCode === null) child.kill(signal);
+  };
+  const interrupt = () => forward("SIGINT");
+  const terminate = () => forward("SIGTERM");
+  host.on("SIGINT", interrupt);
+  host.on("SIGTERM", terminate);
+  const removeListeners = () => {
+    host.off("SIGINT", interrupt);
+    host.off("SIGTERM", terminate);
+  };
+  child.once("error", removeListeners);
+  child.once("exit", removeListeners);
+  return child;
 }
 
 export async function main() {
@@ -307,11 +330,6 @@ export async function main() {
     credentialFile.remove();
     throw error;
   }
-  const forward = (signal) => {
-    if (!child.killed) child.kill(signal);
-  };
-  process.once("SIGINT", () => forward("SIGINT"));
-  process.once("SIGTERM", () => forward("SIGTERM"));
   child.on("error", (error) => {
     console.error(`[dev-runner] runner launch failed: ${error.message}`);
     process.exitCode = 1;
