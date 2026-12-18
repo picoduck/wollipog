@@ -6230,6 +6230,11 @@ export class ControlPlaneDb {
     return false;
   }
 
+  clearPendingProjectMemorySync(): void {
+    this.pendingProjectMemorySyncIds.clear();
+    this.pendingProjectMemorySyncOverflows.clear();
+  }
+
   /** Sessions whose project_id was cleared by a DB ownership-scope mutation, pending Hub sync (#5224). */
   private readonly pendingProjectMembershipChanges = new Set<string>();
   private pendingProjectMembershipOverflowed = false;

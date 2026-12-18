@@ -366,8 +366,10 @@ interface UiClientInfo {
     ids: string[];
     index: number;
     deferred: string[];
+    ready: string[];
     barrierCutoffSeq: number;
     preferNext?: boolean;
+    atLimitSkips: number;
   };
   /** Only dispatched frames are inventory bases. A queued frame can still be coalesced away. */
   sentSessionUpserts?: Map<string, SessionUpsertIdentity>;
@@ -601,6 +603,7 @@ export class Hub {
     // A held-back background result is not blocked while its parent turn runs (#3073). The queue
     // overlay is the only record of that turn; a disconnect clears it (`clearRunnerQueues`).
     this.db.setLiveTurnSource?.((sessionId) => this.queuedBySession.get(sessionId)?.activeTurnId);
+    this.db.clearPendingProjectMemorySync?.();
     try {
       const initialSessions = typeof this.db.listSessionHubStates === "function"
         ? this.db.listSessionHubStates(false)
@@ -1594,8 +1597,10 @@ export class Hub {
           ids: [...candidates],
           index: 0,
           deferred: [],
+          ready: [],
           barrierCutoffSeq: info.nextOutboundSeq ?? 0,
           preferNext: true,
+          atLimitSkips: 0,
         };
         this.pumpUiClient(client, info);
         continue;
@@ -1610,8 +1615,10 @@ export class Hub {
         ids: candidates,
         index: 0,
         deferred: [],
+        ready: [],
         barrierCutoffSeq: info.nextOutboundSeq ?? 0,
         preferNext: true,
+        atLimitSkips: 0,
       };
       this.pumpUiClient(client, info);
     }
@@ -1660,31 +1667,50 @@ export class Hub {
 
   /** Pull the next changed command-permission frame on demand so pumpUiClient can fairly interleave
    * permission refreshes with live outbound traffic without queueing bursts onto outbound (#5224).
-   * Sessions with a queued event, history reset, or removal barrier in outbound are deferred in
-   * `pending.deferred` (zero outbound growth) and emitted behind their last barrier once it shifts. */
+   * Sessions with a pre-existing queued event, history reset, or removal barrier in outbound are
+   * deferred in `pending.deferred` and moved to `pending.ready` once their last pre-existing barrier
+   * shifts out, so refreshes never consume an outbound slot or mutate sentCommandPermissions before send. */
   private nextPermissionRefreshFrame(client: Socket, info: UiClientInfo): OutboundFrame | undefined {
     const pending = info.pendingPermissionRefresh;
     const principal = info.principal;
     if (!pending || !principal || !info.sentCommandPermissions || this.uiClients.get(client) !== info) {
       return undefined;
     }
-    while (pending.index < pending.ids.length) {
+    while (pending.ready.length > 0 || pending.index < pending.ids.length) {
       if (this.uiClients.get(client) !== info || info.pendingPermissionRefresh !== pending) return undefined;
-      const sessionId = pending.ids[pending.index++]!;
-      // Preserve event/reset/removal ordering (#2760): if this exact session has a queued barrier
-      // in outbound, defer without growing outbound and place the refresh behind the last pre-existing barrier once it shifts.
-      if (info.outbound?.some((frame) => frame.barrierSessionId === sessionId)) {
+      const fromReady = pending.ready.length > 0;
+      const sessionId = fromReady ? pending.ready.shift()! : pending.ids[pending.index++]!;
+      // Preserve pre-existing event/reset/removal ordering (#2760): if this exact session has a
+      // queued barrier from before the refresh began, defer until that last barrier shifts out.
+      if (
+        !fromReady &&
+        info.outbound?.some(
+          (frame) =>
+            frame.barrierSessionId === sessionId &&
+            (frame.outboundSeq ?? 0) <= pending.barrierCutoffSeq,
+        )
+      ) {
         if (!pending.deferred.includes(sessionId)) pending.deferred.push(sessionId);
         continue;
       }
       const frame = this.buildPermissionRefreshFrame(info, principal, sessionId);
       if (!frame) continue;
-      if (pending.index >= pending.ids.length && pending.deferred.length === 0 && info.pendingPermissionRefresh === pending) {
+      if (
+        pending.ready.length === 0 &&
+        pending.index >= pending.ids.length &&
+        pending.deferred.length === 0 &&
+        info.pendingPermissionRefresh === pending
+      ) {
         info.pendingPermissionRefresh = undefined;
       }
       return frame;
     }
-    if (pending.index >= pending.ids.length && pending.deferred.length === 0 && info.pendingPermissionRefresh === pending) {
+    if (
+      pending.ready.length === 0 &&
+      pending.index >= pending.ids.length &&
+      pending.deferred.length === 0 &&
+      info.pendingPermissionRefresh === pending
+    ) {
       info.pendingPermissionRefresh = undefined;
     }
     return undefined;
@@ -1794,7 +1820,6 @@ export class Hub {
       session.updatedAt,
     ) ?? false;
     if (previousState === nextState && !projectMemoryDirty && !forceProjectMemorySync) return;
-    if (previousState === undefined && session.archived && !projectMemoryDirty && !forceProjectMemorySync) return;
     const previousProjectId = previousState?.split("\u0000", 1)[0] || null;
     if (
       forceProjectMemorySync || projectMemoryDirty ||
@@ -2715,16 +2740,31 @@ export class Hub {
       } else {
         const hasOutbound = (info.outbound?.length ?? 0) > 0;
         const pending = info.pendingPermissionRefresh;
-        if (pending && !hasOutbound && pending.index >= pending.ids.length && pending.deferred.length > 0) {
-          pending.ids = pending.deferred.splice(0);
-          pending.index = 0;
+        if (pending && !hasOutbound && pending.deferred.length > 0) {
+          for (const deferredId of pending.deferred.splice(0)) {
+            if (!pending.ready.includes(deferredId)) pending.ready.push(deferredId);
+          }
         }
         const atHardQueueLimit =
           (info.outbound?.length ?? 0) >= MAX_UI_QUEUED_MESSAGES ||
           (info.queuedBytes ?? 0) >= MAX_UI_BUFFERED_BYTES;
-        if (pending && (!hasOutbound || (pending.preferNext && !atHardQueueLimit))) {
+        const hasActionableRefresh = Boolean(
+          pending && (pending.ready.length > 0 || pending.index < pending.ids.length),
+        );
+        const forceAfterLimitStarvation = Boolean(
+          hasActionableRefresh &&
+          atHardQueueLimit &&
+          pending!.preferNext &&
+          pending!.atLimitSkips >= MAX_UI_QUEUED_MESSAGES,
+        );
+        if (pending && (!hasOutbound || (pending.preferNext && (!atHardQueueLimit || forceAfterLimitStarvation)))) {
           frame = this.nextPermissionRefreshFrame(client, info);
-          if (frame && info.pendingPermissionRefresh === pending) pending.preferNext = false;
+          if (info.pendingPermissionRefresh === pending) {
+            if (frame) pending.preferNext = false;
+            pending.atLimitSkips = 0;
+          }
+        } else if (hasActionableRefresh && hasOutbound && pending!.preferNext && atHardQueueLimit) {
+          pending!.atLimitSkips++;
         }
         if (!frame && (info.outbound?.length ?? 0) > 0) {
           frame = info.outbound!.shift();
@@ -2742,7 +2782,7 @@ export class Hub {
         info.queuedBytes = Math.max(0, (info.queuedBytes ?? 0) - frame.bytes);
         const activePending = info.pendingPermissionRefresh;
         if (activePending) {
-          if (frame.barrierSessionId && activePending.deferred.length > 0 && info.principal) {
+          if (frame.barrierSessionId && activePending.deferred.length > 0) {
             const barrierId = frame.barrierSessionId;
             const deferredIdx = activePending.deferred.indexOf(barrierId);
             if (
@@ -2754,28 +2794,7 @@ export class Hub {
               )
             ) {
               activePending.deferred.splice(deferredIdx, 1);
-              // Place the deferred refresh at the tail of outbound (after any queued events for this
-              // session, preserving #2760, and ahead of future events), keeping outbound.length <= pre-shift count.
-              const refreshFrame = this.buildPermissionRefreshFrame(info, info.principal, barrierId);
-              if (refreshFrame) {
-                const nextBytes = (info.queuedBytes ?? 0) + refreshFrame.bytes;
-                if (
-                  info.outbound!.length < MAX_UI_QUEUED_MESSAGES &&
-                  (client.bufferedAmount ?? 0) + nextBytes <= MAX_UI_BUFFERED_BYTES
-                ) {
-                  info.outbound!.push(refreshFrame);
-                  info.queuedBytes = nextBytes;
-                } else {
-                  activePending.ids.push(barrierId);
-                }
-              }
-              if (
-                activePending.index >= activePending.ids.length &&
-                activePending.deferred.length === 0 &&
-                info.pendingPermissionRefresh === activePending
-              ) {
-                info.pendingPermissionRefresh = undefined;
-              }
+              if (!activePending.ready.includes(barrierId)) activePending.ready.push(barrierId);
             }
           }
           if (info.pendingPermissionRefresh === activePending) {

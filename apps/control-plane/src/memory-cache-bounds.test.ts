@@ -880,6 +880,66 @@ test("Cold archived sessions still sync runner project memory on Project move an
   assert.ok(ownershipSync, "runner received set_session_project_memory after archived ownership transfer");
   assert.equal(ownershipSync.projectMemory.projectId, null);
 
+  // CR-10.4: Archiving a completed unarchived Project session after its sessionProjectState entry was
+  // evicted must still broadcast project_upsert with decremented Project and Location unarchived counts.
+  const projectD = db.createProject({ name: "Project D", now: 49 });
+  const locationD = db.addProjectLocation(projectD.id, { runnerId: "runner-1", workspaceId: "ws-1" }, 49);
+  db.createSession({
+    id: "s_evict_arch_target",
+    runnerId: "runner-1",
+    workspaceId: "ws-1",
+    projectId: projectD.id,
+    projectLocationId: locationD.id,
+    agentId: "codex",
+    title: "Evicted Before Archive",
+    useWorktree: false,
+    driver: "codex",
+    config: {},
+    now: 50,
+  });
+  db.updateSessionStatus("s_evict_arch_target", "completed", 51);
+  db.createSession({
+    id: "s_evict_arch_other",
+    runnerId: "runner-1",
+    workspaceId: "ws-1",
+    agentId: "codex",
+    title: "Evictor",
+    useWorktree: false,
+    driver: "codex",
+    config: {},
+    now: 52,
+  });
+  const countHub = new Hub(db, { maxSessionProjectStateEntries: 1 });
+  // Ensure s_evict_arch_target is evicted from the 1-entry sessionProjectState cache.
+  countHub.sessionChangedById("s_evict_arch_target");
+  countHub.sessionChangedById("s_evict_arch_other");
+  const beforeProj = db.getProject(projectD.id)!;
+  const beforeLocCount = beforeProj.locations.find((loc) => loc.id === locationD.id)!.unarchivedSessionCount!;
+  const uiFrames: ControlPlaneToUi[] = [];
+  countHub.addUiClient(
+    { send: (data) => uiFrames.push(JSON.parse(data) as ControlPlaneToUi) },
+    { deviceId: null, close: () => {} },
+  );
+  uiFrames.length = 0;
+
+  const svc = new SessionsService(db, countHub, { info: () => {}, warn: () => {}, error: () => {} });
+  assert.equal(svc.setArchived("s_evict_arch_target", true).ok, true);
+  const projUpsert = [...uiFrames].reverse().find(
+    (m): m is Extract<ControlPlaneToUi, { type: "project_upsert" }> =>
+      m.type === "project_upsert" && m.project.id === projectD.id,
+  );
+  assert.ok(projUpsert, "dashboard received project_upsert when archiving a session evicted from sessionProjectState");
+  assert.equal(
+    projUpsert.project.unarchivedSessionCount,
+    beforeProj.unarchivedSessionCount - 1,
+    "Project unarchived count decremented by 1",
+  );
+  assert.equal(
+    projUpsert.project.locations.find((loc) => loc.id === locationD.id)?.unarchivedSessionCount,
+    beforeLocCount - 1,
+    "Location unarchived count decremented by 1",
+  );
+
   db.close();
 });
 
