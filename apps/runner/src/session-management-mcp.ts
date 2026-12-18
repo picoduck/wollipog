@@ -1219,12 +1219,14 @@ function mapWorktreeResult(data: Json): Json {
       writableNow: data.isolation.writableNow === true,
       writableAtNextLaunch: data.isolation.writableAtNextLaunch === true,
       continuesAfterRelaunch: data.isolation.continuesAfterRelaunch === true,
-      ...(data.isolation.writableNow === true ? {} : {
-        nextStep: data.isolation.continuesAfterRelaunch === true
-          ? "This session cannot write or commit in this worktree until it relaunches there. End your turn now " +
-            "with a short note. When the turn ends, Wollipog relaunches the session in this worktree and " +
-            "continues the task automatically, so do not ask the user to send a message."
-          : "The session cannot write or commit in this worktree until it relaunches there, which happens when " +
+      ...(data.isolation.continuesAfterRelaunch === true ? {
+        nextStep: (data.isolation.writableNow === true
+          ? "The worktree is writable, but this conversation is bound to its original folder. "
+          : "This session cannot write or commit in this worktree until it relaunches there. ") +
+          "End your turn now with a short note. When the turn ends, Wollipog relaunches the session in this worktree and " +
+          "continues the task automatically, so do not ask the user to send a message.",
+      } : data.isolation.writableNow === true ? {} : {
+        nextStep: "The session cannot write or commit in this worktree until it relaunches there, which happens when " +
             "its current turn ends. The next prompt to the session then runs in this worktree.",
       }),
     },

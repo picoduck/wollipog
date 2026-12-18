@@ -1071,7 +1071,9 @@ process's boundary rather than the configured mode, so a `provider`-mode runner 
 in this boundary reports it too. A worktree counts as writable only when its Git admin directory is,
 which this boundary grants only to the launch worktree and the worktrees bound with it. When the
 session's own turn makes such a switch, the result also reports `continuesAfterRelaunch` (protocol
-v255, #3810). The turn's end relaunches the session in that worktree, and the runner submits one
+v255, #3810). Check this flag independently of `writableNow`. Google Antigravity binds a conversation
+to its starting folder, so even a writable worktree can require a new conversation with the prior
+context (#5282). The turn's end relaunches the session in that worktree, and the runner submits one
 automatic continuation turn there. It does not when a prompt is already waiting (that prompt runs
 instead), the turn was interrupted or stopped, the relaunch failed, or the session is held. A switch
 made by a person or another session relaunches the same way and then waits for the next prompt.
