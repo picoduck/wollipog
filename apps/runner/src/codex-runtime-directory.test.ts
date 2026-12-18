@@ -8,6 +8,7 @@ import { SessionStore, type SessionMeta } from "./session-store.js";
 import { buildCodexTurnParams } from "./drivers/codex-app-server.js";
 import { buildBwrapArgs, bwrapPathWritable } from "./spawn.js";
 import { resolveExecutionIsolation } from "./execution-isolation.js";
+import { privateRuntimeEnvironment } from "./runtime-environment.js";
 import type { DriverOptions } from "./drivers/driver.js";
 
 function row(sessionId: string, repoPath: string): SessionMeta {
@@ -138,9 +139,10 @@ for (const driver of ["claude-code", "acp", "pi"] as const) {
       assert.ok(captured);
       const directory = join(store.sessionPath("session"), "runtime");
       assert.equal(captured.env.XDG_RUNTIME_DIR, directory);
-      if (process.env.DBUS_SESSION_BUS_ADDRESS === undefined) {
-        assert.equal(captured.env.DBUS_SESSION_BUS_ADDRESS, "unix:path=/run/user/1000/bus");
-      }
+      // Configured env is deliberately not persisted in SessionStore. This launch starts with
+      // the runner's inherited runtime, whose UID/path need not match the fixture's original env.
+      assert.equal(captured.env.DBUS_SESSION_BUS_ADDRESS,
+        privateRuntimeEnvironment(directory, store.readMeta("session")!.env).DBUS_SESSION_BUS_ADDRESS);
       assert.equal(captured.codexRuntimeDirectory, undefined);
       assert.equal(lstatSync(directory).mode & 0o7777, 0o700);
       assert.equal(lstatSync(directory).uid, process.getuid!());

@@ -100,7 +100,10 @@ test("session launch passes one resolved isolation boundary to every driver", as
       env: {},
       sessionId: "s1",
       cwd: "/repo",
-      additionalWritableRoots: [await requestedWorktreeBoundary("/repo", "s1", { dataDir }, false)],
+      additionalWritableRoots: [
+        await requestedWorktreeBoundary("/repo", "s1", { dataDir }, false),
+        ...(process.platform === "linux" ? [join(realpathSync.native(store.sessionPath("s1")), "runtime")] : []),
+      ],
       reviewerInstallationPaths: ["/reviewer-installation"],
       reviewerSymlinkPaths: ["/reviewer-link"],
     });
@@ -514,6 +517,9 @@ test("native bwrap Orchestrator binds scratch without a writable project boundar
     assert.deepEqual(isolationInput, {
       driver: "claude-code", dataDir, env: { TMPDIR: scratch }, sessionId: "s1", cwd: scratch,
       orchestratorScratchOnly: true,
+      ...(process.platform === "linux" ? {
+        additionalWritableRoots: [join(realpathSync.native(store.sessionPath("s1")), "runtime")],
+      } : {}),
     });
     manager.shutdownAll();
   } finally {
