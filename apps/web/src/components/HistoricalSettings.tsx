@@ -12,17 +12,32 @@ const initial = { mode: "allow", projectId: null, repository: "", evidence: "scr
 type Scope = Extract<HistoricalPolicy, { mode: "allow" }>;
 type Project = { id: string; name: string };
 
-function description(policy: HistoricalPolicy) {
-  return policy.mode !== "allow" ? labels[policy.mode] :
-    [policy.repository, policy.projectId ?? "No Project", policy.evidence === "all" ? "All UI Evidence" : "Screenshots",
+function useVisibleProjects() {
+  const api = useApi();
+  const [projects, setProjects] = useState<Project[]>([]);
+  useEffect(() => {
+    let active = true;
+    void api.projects?.().then(result => { if (active) setProjects(result.projects); }).catch(() => {});
+    return () => { active = false; };
+  }, [api]);
+  return projects;
+}
+
+function description(policy: HistoricalPolicy, projects: Project[]) {
+  if (policy.mode !== "allow") return labels[policy.mode];
+  const name = projects.find(p => p.id === policy.projectId)?.name;
+  const project = name ? <><bdi>{name}</bdi> ({policy.projectId})</> : policy.projectId ?? "No Project";
+  return <>{policy.repository} · {project} · {[
+      policy.evidence === "all" ? "All UI Evidence" : "Screenshots",
       policy.archived ? "Includes Archives" : "Active Sources Only",
       policy.children ? "Includes Matching Direct Children" : "No Children",
-      policy.requests ? "Requests Allowed" : "No Requests"].join(" · ");
+      policy.requests ? "Requests Allowed" : "No Requests"].join(" · ")}</>;
 }
 
 /** One run's snapshot is history, even after the schedule or its recipient changes. */
 export function HistoricalRunScope({ id }: { id: string }) {
   const api = useApi();
+  const projects = useVisibleProjects();
   const [view, setView] = useState<HistoricalSettings>();
   useEffect(() => {
     let active = true;
@@ -30,9 +45,9 @@ export function HistoricalRunScope({ id }: { id: string }) {
     return () => { active = false; };
   }, [api, id]);
   return <div className="history-run"><dt>Historical Evidence Access</dt>
-    <dd>{view ? <>Scheduled scope · {description(view.scheduled ?? { mode: "ask" })}.
+    <dd>{view ? <>Scheduled scope · {description(view.scheduled ?? { mode: "ask" }, projects)}.
       {view.scheduledRecipient && <> {view.scheduledRecipient.driver === "claude-code" ? "Anthropic" : "OpenAI"} · <bdi>{view.scheduledRecipient.model}</bdi> · <bdi>{view.scheduledRecipient.runnerId}</bdi>.</>}
-      {" "}Current access · {description(view.effective)}.</>
+      {" "}Current access · {description(view.effective, projects)}.</>
       : "Scope unavailable."}</dd></div>;
 }
 
@@ -52,7 +67,7 @@ function HistoricalEditor({ kind, id, opener, onClose }: {
 }) {
   const api = useApi();
   const [view, setView] = useState<HistoricalSettings>();
-  const [projects, setProjects] = useState<Project[]>([]);
+  const projects = useVisibleProjects();
   const [mode, setMode] = useState<HistoricalPolicy["mode"]>("ask");
   const [scope, setScope] = useState<Scope>(initial);
   const [error, setError] = useState("");
@@ -67,7 +82,6 @@ function HistoricalEditor({ kind, id, opener, onClose }: {
       setMode(result.policy.mode);
       if (result.policy.mode === "allow") setScope(result.policy);
     }).catch(() => { if (active) setError("Settings unavailable. Only the owner can manage access on a supported control plane."); });
-    void api.projects().then(result => { if (active) setProjects(result.projects); }).catch(() => {});
     return () => { active = false; };
   }, [api, kind, id]);
   const policy = parseHistoricalPolicy(mode === "allow" ? scope : { mode });
@@ -102,9 +116,9 @@ function HistoricalEditor({ kind, id, opener, onClose }: {
           onClick={() => { if (policy) void save(policy); }}>{busy ? "Saving…" : "Save Access"}</button>
       </div>}>
     {error ? <p role="alert">{error}</p> : !view ? <p role="status">Loading settings…</p> :
-      saved ? <p role="status">Access saved. {description(view.effective)}.</p> :
+      saved ? <p role="status">Access saved. {description(view.effective, projects)}.</p> :
       view.blocked ? <p role="status">Historical evidence is blocked for this session. These settings cannot override that decision.</p> : <>
-        <p><strong>{schedule ? "Next Scheduled Run" : "Current Access"}</strong> · {description(view.effective)}</p>
+        <p><strong>{schedule ? "Next Scheduled Run" : "Current Access"}</strong> · {description(view.effective, projects)}</p>
         {view.inherited && <p>This session inherited access. Saving here replaces it for this session.</p>}
         {view.policy.mode === "allow" && view.effective.mode !== "allow" &&
           <p role="alert">The saved scope is inactive. Review the current recipient before saving again.</p>}

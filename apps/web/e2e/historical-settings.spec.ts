@@ -139,10 +139,13 @@ for (const [width, height, theme] of [[1440, 900, "dark"], [390, 844, "light"], 
       if (width === 360) await capture(page, "projects");
       await list.getByRole("option", { name: /Workspace 1/ }).click();
       await panel.getByRole("button", { name: "Save Access" }).click();
-      await expect(panel).toContainText("example/tracker · proj-1 · Screenshots · Includes Archives · Includes Matching Direct Children");
+      await expect(panel).toContainText("example/tracker · Workspace 1");
+      await expect(panel).toContainText("(proj-1) · Screenshots · Includes Archives · Includes Matching Direct Children");
       if (width === 390) await capture(page, "saved");
       await panel.getByRole("button", { name: "Done" }).click();
       await open.click();
+      await expect(panel).toContainText("Next Scheduled Run · example/tracker · Workspace 1");
+      await capture(page, "next");
       await panel.getByRole("button", { name: "Revoke Standing Access" }).click();
       await expect(panel).toContainText("Access saved. Ask Every Time");
       if (width === 1440) await capture(page, "revoked");
@@ -153,8 +156,9 @@ for (const [width, height, theme] of [[1440, 900, "dark"], [390, 844, "light"], 
       await expect(dialog).toBeVisible();
       await dialogMotionSettled(page);
       await expectNoHorizontalOverflow(dialog, "scheduled session");
-      await expect(dialog).toContainText("Scheduled scope · example/tracker");
-      await dialog.locator(".history-run").scrollIntoViewIfNeeded();
+      await expect(dialog).toContainText("Scheduled scope · example/tracker · Workspace 1");
+      await dialog.locator(".modal-body").evaluate(el => el.scrollTop = el.scrollHeight);
+      await expectFullyInViewport(dialog.locator(".history-run dd"));
       await capture(page, "run");
     });
   });

@@ -168,7 +168,9 @@ export function historicalPlanForRequester(db: ControlPlaneDb, disclosures: Evid
   const scope = { request, requesterId: id, ownerId: owner.userId, organizationId: owner.organizationId, audience: db.sessionScope(id),
     projectId: session.projectId, locationId: session.projectLocationId, membership: session.campaignMembership,
     recipient: to, boundaryDigest: historicalDigest(root.orchestratorPolicy?.control ?? null), sources, ambiguous, revisions,
-    accessGeneration: access?.generation, standing: standing || undefined };
+    // An explicit grant or pending preview pins its own selection, independent of standing
+    // settings. Only a standing read must keep the same policy generation through delivery.
+    accessGeneration: standing ? access?.generation : undefined, standing: standing || undefined };
   return { ...scope, scopeDigest: historicalDigest(scope), requestDigest: historicalDigest(request) };
 }
 

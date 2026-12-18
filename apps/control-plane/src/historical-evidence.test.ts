@@ -526,6 +526,28 @@ test("standing access is explicit, scoped before ambiguity and checked again aft
   assert.equal(ask(pr), null);
 });
 
+test("explicit permissions and pending previews survive unrelated standing revisions", async t => {
+  const { change, ask, choose, read, resume, preview } = settingsFixture(t);
+  assert.ok(ask());
+  assert.ok(choose("session"));
+  assert.equal((await read(issue))?.kind, "summary");
+  assert.ok(ask(pr, "pending"));
+  const pending = preview();
+  assert.ok(pending.scope);
+  change(allow);
+  const explicit = await read(issue);
+  assert.ok(explicit?.kind === "summary" && !explicit.scoped);
+  assert.deepEqual(preview().scope, pending.scope);
+  assert.equal(await read(pr), null, "a pending request cannot use standing permission");
+  assert.ok(choose("once", pending));
+  change({ mode: "ask" });
+  assert.equal((await resume(pr, "pending"))?.kind, "summary");
+  assert.equal(await resume(pr, "pending"), null);
+  assert.equal((await read(issue))?.kind, "summary");
+  change({ mode: "never" });
+  assert.equal(await read(issue), null);
+});
+
 test("explicit denial, revocation and retry identity survive a new standing revision", async t => {
   const { change, ask, choose, resume, read, preview, images, sql } = settingsFixture(t);
   ask();
