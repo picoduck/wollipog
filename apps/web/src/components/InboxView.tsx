@@ -1,6 +1,7 @@
 import { LruMap } from "../lru-map.js";
 import type { AssistantThreadConfirmations } from "../assistant-confirmations.js";
 import { AssistantConfirmationsNotice } from "./AssistantConfirmationCard.js";
+import { createPortal } from "react-dom";
 import { lazy, Profiler, Suspense, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, memo, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { isCampaignHandoffQuestion, presentOwnerQuestionRequest, prioritizedPendingRequests, providerSupportsConversationFork, type BoardColumn, type BoxView, type ProjectView, type RunnerView, type SessionReminderView, type SessionView, type SetSessionReminderRequest, type SnoozeScheduleInput, type SourceLocation } from "@wollipog/protocol";
 import { archiveAndStopMessage, archiveResultMessage, archiveResultTone, sessionArchiveRequiresStop } from "../archive-actions.js";
@@ -1949,6 +1950,9 @@ export function InboxView({
   // under the last whole row, above the divider.
   const listHeadRef = useRef<HTMLDivElement>(null);
   const listNoticesRef = useRef<HTMLDivElement>(null);
+  // Put errors before even a long list of working reports in both visual and keyboard order.
+  const [noticeErrors, setNoticeErrors] = useState<HTMLDivElement | null>(null);
+  const showNoticeError = (notice: ReactNode) => noticeErrors && createPortal(notice, noticeErrors);
   const [listHeadHeight, setListHeadHeight] = useState(0);
   useLayoutEffect(() => {
     const head = listHeadRef.current;
@@ -2248,11 +2252,12 @@ export function InboxView({
             {/* One mounted notice slot: above the list on desktop, below its scroller on a phone so
                 asynchronously loaded recommendations cannot move the already rendered top rows. */}
             <div className="inbox-list-notices" ref={listNoticesRef}>
+              <div className="inbox-notice-errors" ref={setNoticeErrors} />
               <AssistantConfirmationsNotice waiting={assistantConfirmations} />
-              <ErrorBoundary compact name="Campaign Closure Reports">
+              <ErrorBoundary compact name="Campaign Closure Reports" wrapError={showNoticeError}>
                 <Suspense fallback={null}><CampaignClosureReports /></Suspense>
               </ErrorBoundary>
-              <ErrorBoundary compact name="Historical Evidence">
+              <ErrorBoundary compact name="Historical Evidence" wrapError={showNoticeError}>
                 <Suspense fallback={null}><HistoricalEvidenceAccess onFocusLost={focusListZone} /></Suspense>
               </ErrorBoundary>
               <SessionsListNotices

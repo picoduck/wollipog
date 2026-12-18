@@ -11924,7 +11924,8 @@ button.chip[aria-pressed="true"] { background: var(--surface-selected); }
   padding: var(--space-2) var(--space-3) 0;
 }
 .inbox-list-head:empty,
-.inbox-list-notices:empty { display: none; }
+.inbox-list-notices:has(> .inbox-notice-errors:only-child:empty) { display: none; }
+.inbox-notice-errors { display: contents; }
 .campaign-closure-report-material {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -11933,15 +11934,13 @@ button.chip[aria-pressed="true"] { background: var(--surface-selected); }
 .inbox-list-notices > .list-notice-slot { margin: 0; }
 /* Failed owner notices share the list with working notices. Keep expanded diagnostics scrollable
    within the slot, reserving half the row budget after the stacked list's top padding. */
-.inbox-list-notices:has(> .inline-error) {
+.inbox-list-notices:has(> .inbox-notice-errors:not(:empty)) {
   max-height: calc((100% - var(--space-2)) / 2);
   overflow: auto;
   overflow-wrap: anywhere;
   grid-template-columns: minmax(0, 1fr);
   grid-auto-rows: max-content;
 }
-/* A long list of working reports must not bury a failure below the fold. */
-.inbox-list-notices > .inline-error { order: -1; }
 .inline-error .btn:not(.primary) { border-color: var(--control-outline); }
 .inline-error .notice-details-body { min-width: 0; }
 .inline-error .notice-details-body > .btn { justify-self: start; }

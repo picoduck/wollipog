@@ -278,7 +278,7 @@ export const CSS_SURFACE = {
   pseudos: [
   "active", "after", "before", "checked", "disabled", "empty", "first-child", "focus",
   "focus-visible", "focus-within", "has", "hover", "indeterminate", "is", "last-child", "not", "nth-child",
-  "placeholder", "root", "where",
+  "only-child", "placeholder", "root", "where",
   ],
   /** Function names appearing in declaration values. */
   functions: [

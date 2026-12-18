@@ -105,9 +105,16 @@ for (const [width, height] of [[1440, 900], [390, 844], [360, 640]] as const) {
       await expect(buttons).toHaveCount(reports.length);
       const reload = page.getByRole("button", { name: "Reload Page" });
       await expectFullyInViewport(reload);
-      await buttons.last().focus();
-      await expectFullyInViewport(buttons.last());
       await reload.focus();
+      await page.keyboard.press("Tab");
+      await expect(page.getByRole("button", { name: "Show Details" })).toBeFocused();
+      for (const button of await buttons.all()) {
+        await page.keyboard.press("Tab");
+        await expect(button).toBeFocused();
+        await expectFullyInViewport(button);
+      }
+      for (let i = 0; i < reports.length + 1; i++) await page.keyboard.press("Shift+Tab");
+      await expect(reload).toBeFocused();
       await expectFullyInViewport(reload);
       await expectFullyInViewport(page.getByRole("grid", { name: "Sessions", exact: true }));
       await expectNoHorizontalOverflow(page.locator(".inbox-list-pane"));
