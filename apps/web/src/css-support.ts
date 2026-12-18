@@ -255,7 +255,7 @@ export const CSS_SURFACE = {
   "counter-increment", "counter-reset", "cursor", "direction", "display", "field-sizing", "fill", "fill-opacity", "filter", "flex",
   "flex-basis", "flex-direction", "flex-shrink", "flex-wrap", "font", "font-display",
   "font-family", "font-size", "font-style", "font-variant-numeric", "font-weight", "gap",
-  "grid-area", "grid-auto-columns", "grid-auto-flow", "grid-column", "grid-row",
+  "grid-area", "grid-auto-columns", "grid-auto-flow", "grid-auto-rows", "grid-column", "grid-row",
   "grid-template-columns", "grid-template-rows", "height", "image-rendering", "inset", "isolation",
   "inset-inline-end", "inset-inline-start", "justify-content",
   "justify-items", "justify-self", "left", "letter-spacing", "line-height", "list-style",
@@ -278,7 +278,7 @@ export const CSS_SURFACE = {
   pseudos: [
   "active", "after", "before", "checked", "disabled", "empty", "first-child", "focus",
   "focus-visible", "focus-within", "has", "hover", "indeterminate", "is", "last-child", "not", "nth-child",
-  "placeholder", "root", "where",
+  "only-child", "placeholder", "root", "where",
   ],
   /** Function names appearing in declaration values. */
   functions: [

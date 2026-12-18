@@ -4215,8 +4215,9 @@ test("with every option at its default, Role is visible and Options is one close
       assertNoDomNode(fixture.container.querySelector(`[aria-label="${name}"], [aria-label^="${name}:"]`));
     }
     await act(async () => { head.click(); });
-    const titles = [...fixture.container.querySelectorAll(".session-options-body .setting-row-title")].map((title) => title.textContent);
-    assert.deepEqual(titles, ["Harness", "Working Copy", "Permissions"]);
+    const titles = [...fixture.container.querySelectorAll(".session-options-body .setting-row-title")];
+    assert.deepEqual(titles.map(title => title.textContent), ["Harness", "Working Copy", "Permissions", "Historical Evidence Access"]);
+    assert.equal(settingRowOf(titles[3]!).querySelector(".setting-row-value-text")?.textContent, "Ask Every Time");
     const workingCopy = fixture.container.querySelector('[role="radiogroup"][aria-label="Working Copy"]')!;
     assert.equal(settingRowOf(workingCopy).querySelector(".setting-row-desc")?.textContent,
       "A worktree keeps your checkout untouched. Recommended for code changes.");

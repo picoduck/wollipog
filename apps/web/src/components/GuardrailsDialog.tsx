@@ -19,6 +19,7 @@ import { useLiveSession } from "../store.js";
 import { ASSISTANT_DEFAULTS_VIEW, AssistantSettingsLink } from "./AssistantSettingsLink.js";
 import { Notice } from "./Notice.js";
 import { BusyButton } from "./ui/BusyButton.js";
+import { HistoricalSettingsButton } from "./HistoricalSettings.js";
 
 export type GuardrailsDialogSession = Pick<SessionView,
   | "id" | "assistantThreadBudget" | "costBudgetUsd" | "costCheckpointsUsd" | "costCheckpointApprovedUsd" | "costUsd" | "liveUsage"
@@ -220,6 +221,7 @@ export function GuardrailsDialog({
           { placeholder: String(DEFAULT_LIVE_CHILD_LIMIT) })}
         {failure && <Notice tone="danger" role="alert" title="Couldn't Save the Guardrails" noticeRef={failureRef}>{failure}</Notice>}
       </form>
+      {!threadBudget && <HistoricalSettingsButton kind="session" id={session.id} />}
     </Modal>
   );
 }

@@ -155,6 +155,19 @@ test.describe("New Session's height with Orchestrator at 1440px (#2955)", () => 
     expect(height, `${height}px from the description to the footer`).toBeLessThanOrEqual(708);
   });
 
+  test("the access summaries fit the same budget in the wider Linux CI font", async ({ page }) => {
+    // A local system-ui such as Noto Sans can hide a second line in the access summary.
+    await page.addInitScript(() => {
+      document.addEventListener("DOMContentLoaded", () => {
+        document.documentElement.style.setProperty("--font-ui", '"DejaVu Sans", system-ui');
+      });
+    });
+    const height = await descriptionToFooter(page, `${PLAIN}&oneAccount=1`, true);
+    await expect(page.locator(".session-options-access .setting-row-title")).toHaveText(["Permissions", "Historical Evidence Access"]);
+    await expect(page.locator(".session-options-access .setting-row-value-text").last()).toHaveText("Ask Every Time");
+    expect(height, `${height}px from the description to the footer`).toBeLessThanOrEqual(708);
+  });
+
   // Recorded, not asserted: these states are over 700px by their required content (#2955's
   // delivery comment), and the numbers keep that visible.
   test("records the two-account and saved-default heights", async ({ page }, testInfo) => {

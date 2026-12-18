@@ -1,7 +1,7 @@
 import { LruMap } from "../lru-map.js";
-import { CampaignClosureReports } from "./CampaignClosureReports.js";
 import type { AssistantThreadConfirmations } from "../assistant-confirmations.js";
 import { AssistantConfirmationsNotice } from "./AssistantConfirmationCard.js";
+import { createPortal } from "react-dom";
 import { lazy, Profiler, Suspense, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, memo, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { isCampaignHandoffQuestion, presentOwnerQuestionRequest, prioritizedPendingRequests, providerSupportsConversationFork, type BoardColumn, type BoxView, type ProjectView, type RunnerView, type SessionReminderView, type SessionView, type SetSessionReminderRequest, type SnoozeScheduleInput, type SourceLocation } from "@wollipog/protocol";
 import { archiveAndStopMessage, archiveResultMessage, archiveResultTone, sessionArchiveRequiresStop } from "../archive-actions.js";
@@ -108,6 +108,7 @@ import { SessionsListSkeleton, SessionsPreviewSkeleton, SessionsSituationState }
 import { SessionsArrivalFailed, useSessionsArrivalWait } from "./SessionsStates.js";
 import { SessionPlaceholder } from "./SessionPlaceholder.js";
 import { LazySessionBoundary } from "./LazySessionBoundary.js";
+import { ErrorBoundary } from "./ErrorBoundary.js";
 import { sessionsSituation, sessionsSituationOffersNewSession, sessionsSyncingCount } from "../sessions-states.js";
 import { sessionsToRestore } from "../sessions-states.js";
 import { useOpenSearchPalette } from "./search-palette-context.js";
@@ -131,6 +132,8 @@ function loadSessionDetailModule(): Promise<typeof import("./SessionDetail.js")>
   return sessionDetailModule;
 }
 const SessionDetail = lazy(() => loadSessionDetailModule().then((module) => ({ default: module.SessionDetail })));
+const CampaignClosureReports = lazy(() => import("./CampaignClosureReports.js").then(module => ({ default: module.CampaignClosureReports })));
+const HistoricalEvidenceAccess = lazy(() => import("./HistoricalEvidenceAccess.js").then(module => ({ default: module.HistoricalEvidenceAccess })));
 
 const PROJECT_PIN_KEY = "wollipog.projects.pinned";
 const SEEN_DWELL_MS = 1_500;
@@ -1988,6 +1991,9 @@ export function InboxView({
   // under the last whole row, above the divider.
   const listHeadRef = useRef<HTMLDivElement>(null);
   const listNoticesRef = useRef<HTMLDivElement>(null);
+  // Put errors before even a long list of working reports in both visual and keyboard order.
+  const [noticeErrors, setNoticeErrors] = useState<HTMLDivElement | null>(null);
+  const showNoticeError = (notice: ReactNode) => noticeErrors && createPortal(notice, noticeErrors);
   const [listHeadHeight, setListHeadHeight] = useState(0);
   useLayoutEffect(() => {
     const head = listHeadRef.current;
@@ -2009,11 +2015,11 @@ export function InboxView({
   const listHeadRows = stacked && listHeadHeight > 0 && splitGeometry.rowHeight > 0
     ? Math.ceil(listHeadHeight / splitGeometry.rowHeight - 1e-6)
     : 0;
-  // A phone keyboard/rotation can shrink a notice that already holds focus. Keep that control
+  // A resize or expanded error details can shrink a notice that already holds focus. Keep that control
   // inside the notice's own scroller without moving the list or taking focus elsewhere.
   useLayoutEffect(() => {
     const notices = listNoticesRef.current;
-    if (expanded || !isMobile || !notices || typeof ResizeObserver === "undefined") return;
+    if (expanded || !notices || typeof ResizeObserver === "undefined") return;
     const revealFocusedControl = () => {
       const focused = notices.ownerDocument.activeElement;
       if (!(focused instanceof HTMLElement) || !notices.contains(focused)) return;
@@ -2032,7 +2038,7 @@ export function InboxView({
       observer.disconnect();
       notices.removeEventListener("focusin", revealFocusedControl);
     };
-  }, [expanded, isMobile]);
+  }, [expanded]);
   // A list notice that held focus and went (Dismiss All took the last skill) leaves focus in the list.
   const focusListZone = useCallback(() => {
     const target = listRef.current ?? stateRef.current ?? document.getElementById("page-title");
@@ -2287,8 +2293,14 @@ export function InboxView({
             {/* One mounted notice slot: above the list on desktop, below its scroller on a phone so
                 asynchronously loaded recommendations cannot move the already rendered top rows. */}
             <div className="inbox-list-notices" ref={listNoticesRef}>
+              <div className="inbox-notice-errors" ref={setNoticeErrors} />
               <AssistantConfirmationsNotice waiting={assistantConfirmations} />
-              <CampaignClosureReports />
+              <ErrorBoundary compact name="Campaign Closure Reports" wrapError={showNoticeError}>
+                <Suspense fallback={null}><CampaignClosureReports /></Suspense>
+              </ErrorBoundary>
+              <ErrorBoundary compact name="Historical Evidence" wrapError={showNoticeError}>
+                <Suspense fallback={null}><HistoricalEvidenceAccess onFocusLost={focusListZone} /></Suspense>
+              </ErrorBoundary>
               <SessionsListNotices
                 signIns={machineProviderLogins}
                 machineName={machineName}

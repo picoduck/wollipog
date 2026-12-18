@@ -11924,13 +11924,85 @@ button.chip[aria-pressed="true"] { background: var(--surface-selected); }
   padding: var(--space-2) var(--space-3) 0;
 }
 .inbox-list-head:empty,
-.inbox-list-notices:empty { display: none; }
+.inbox-list-notices:has(> .inbox-notice-errors:only-child:empty) { display: none; }
+.inbox-notice-errors { display: contents; }
 .campaign-closure-report-material {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   font: inherit;
 }
 .inbox-list-notices > .list-notice-slot { margin: 0; }
+/* Failed owner notices share the list with working notices. Keep expanded diagnostics scrollable
+   within the slot, reserving half the row budget after the stacked list's top padding. */
+.inbox-list-notices:has(> .inbox-notice-errors:not(:empty)) {
+  max-height: calc((100% - var(--space-2)) / 2);
+  overflow: auto;
+  overflow-wrap: anywhere;
+  grid-template-columns: minmax(0, 1fr);
+  grid-auto-rows: max-content;
+}
+.inline-error .btn:not(.primary) { border-color: var(--control-outline); }
+.inline-error .notice-details-body { min-width: 0; }
+.inline-error .notice-details-body > .btn { justify-self: start; }
+@media (max-width: 760px), (pointer: coarse) {
+  .inline-error .btn.sm { --control-h-sm: var(--queue-action-h); }
+  .inline-error .btn.sm::after { content: none; }
+}
+.btn.history-access-open,
+.history-access .btn {
+  border-color: var(--control-outline);
+  min-height: var(--queue-action-h);
+  height: auto;
+  max-width: none;
+  padding-block: var(--space-1);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.history-access-open { justify-content: space-between; }
+.history-access .modal-body { overflow-wrap: anywhere; }
+.history-access .modal-body > * { flex: none; margin: 0; }
+.history-access .ui-select-trigger,
+.history-access .ui-select-option { min-height: var(--queue-action-h); }
+.history-access dl {
+  display: grid;
+  grid-template-columns: minmax(0, auto) minmax(0, 1fr);
+  gap: var(--space-2) var(--space-3);
+}
+.history-access dt { font: var(--type-body-strong); }
+.history-access dd { margin: 0; }
+.history-access summary {
+  line-height: var(--queue-action-h);
+  cursor: pointer;
+  color: var(--text);
+  font-weight: var(--weight-semibold);
+}
+.history-access-record { margin-top: var(--space-2); }
+.history-access-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-2);
+  width: 100%;
+}
+.history-access-actions .btn { padding-inline: var(--space-2); }
+.history-access .modal-foot { padding-inline: var(--space-5); }
+.history-settings .field,
+.history-settings .ui-select,
+.history-run dd { min-width: 0; overflow-wrap: anywhere; }
+.history-settings input[type="text"],
+.history-settings .ui-select-trigger {
+  min-height: var(--queue-action-h);
+  border-color: var(--control-outline);
+}
+.history-settings input::placeholder { color: var(--text-dim); }
+.history-settings .ui-select-value { white-space: normal; overflow-wrap: anywhere; }
+.history-settings .modal-body { gap: var(--space-3); }
+.history-settings .ui-select-option-desc { font-size: var(--text-sm); }
+.history-settings-grid {
+  display: grid;
+  gap: var(--space-3);
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
+}
+.history-settings-grid .ui-select-trigger { height: auto; }
 .inbox-list-head > .inbox-list-status { padding: 0; }
 /* Late library recommendations take space from the bottom, preserving the phone's top rows.
    Cap and scroll the slot so the list/Board/state keeps room even with a short visual viewport. */
@@ -19261,6 +19333,7 @@ button.setting-row { cursor: pointer; }
 }
 .session-options-meta-icon { display: inline-flex; flex: none; }
 .session-options-body[hidden] { display: none; }
+.session-options-access > .setting-row + .setting-row { border-top: 1px solid var(--border); }
 /* What sits between two rows of a surface, at the rows' inset: the Orchestrator policy under
    Role, the skills notice under Run On. */
 .session-options-inset { padding: var(--space-3) var(--space-4); }
@@ -19289,11 +19362,37 @@ button.setting-row { cursor: pointer; }
    (phones) they stack as every narrow group does. Extra Folders' mono paths keep the row's width, and a row with nothing
    to operate keeps its sentence whole. */
 @container (min-width: 480px) {
-  :is(.session-options-body, .new-session-role) .setting-row:has(> .setting-row-control):not(.setting-row-trailing, .session-options-folders-row) {
+  :is(.session-options-body, .new-session-role) .setting-row:has(> .setting-row-control):not(.setting-row-trailing, .session-options-folders-row, .setting-row-value) {
     grid-template-columns: minmax(0, 1fr) var(--setting-control-w);
     padding-block: var(--space-2);
   }
   .session-options-body .setting-row-value > .setting-row-control { justify-content: flex-end; }
+  /* The two read-only summaries share one band in the desktop dialog. Keep each value
+     beside its label and let its explanation use the full column below them (#2955). */
+  .session-options-access:has(> :nth-child(2)) {
+    display: grid;
+    grid-template-columns: minmax(0, 3fr) minmax(0, 4fr);
+  }
+  .session-options-access > .setting-row-value:has(+ .setting-row-value) { padding-inline-end: var(--space-3); }
+  .session-options-access > .setting-row-value + .setting-row-value {
+    border-top: 0;
+    border-inline-start: 1px solid var(--border);
+    padding-inline-start: var(--space-3);
+  }
+  .session-options-access > .setting-row-value {
+    grid-template-columns: fit-content(65%) minmax(0, 1fr);
+    grid-template-rows: auto 1fr;
+    padding-block: var(--space-2);
+    align-items: start;
+    gap: var(--space-0-5) var(--space-2);
+  }
+  .session-options-access :is(.setting-row-text, .setting-row-label) { display: contents; }
+  /* Field labels and values keep both defaults on one line even in DejaVu Sans.
+     The descriptions retain the full column and longer values can still wrap. */
+  .session-options-access .setting-row-title { font: var(--type-label); }
+  .session-options-access .setting-row-value-text { font: var(--type-small); }
+  .session-options-access .setting-row-control { grid-area: 1 / 2; }
+  .session-options-access .setting-row-desc { grid-column: 1 / -1; }
   .session-options-body .setting-row-number .input-affix { align-self: flex-end; }
 }
 /* Orchestrator Controls (#2192): Child Session Requests, one segmented control per workflow gate,
