@@ -10,8 +10,9 @@ const [configPath, identityPath] = process.argv.slice(2);
 const child = spawn(process.execPath, runnerLaunchArgs(fileURLToPath(import.meta.resolve("tsx/cli")), configPath, false), {
   cwd: process.cwd(), env: process.env, stdio: "inherit",
 });
-const stat = readFileSync(`/proc/${child.pid}/stat`, "utf8").split(") ").at(-1).split(" ");
-writeFileSync(identityPath, JSON.stringify({ pid: child.pid, startedAt: stat[19] }));
+// Record the supervisor root so cleanup covers both it and the directly launched daemon.
+const stat = readFileSync(`/proc/${process.pid}/stat`, "utf8").split(") ").at(-1).split(" ");
+writeFileSync(identityPath, JSON.stringify({ pid: process.pid, startedAt: stat[19] }));
 const forward = (signal) => { if (!child.killed) child.kill(signal); };
 process.once("SIGINT", () => forward("SIGINT"));
 process.once("SIGTERM", () => forward("SIGTERM"));
