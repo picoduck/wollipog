@@ -186,6 +186,30 @@ test("distinguishes missing records, expired or unavailable bytes, corruption an
   }
 });
 
+test("legacy screenshots with no attachment purpose are unsupported, without opening or disclosing their bytes", async t => {
+  const { sql, db, grant, read, images } = fixture(t);
+  sql.exec(`UPDATE artifacts SET metadata=NULL WHERE id='art-0-0';
+    UPDATE artifacts SET metadata='{}' WHERE id='art-0-1';
+    UPDATE artifacts SET metadata='{"purpose":"prompt_image"}' WHERE id='art-0-2';
+    UPDATE artifacts SET metadata=NULL, session_id='other' WHERE id='art-0-3'`);
+  const original = db.readArtifactBytes.bind(db);
+  const opened = new Set<string>();
+  db.readArtifactBytes = id => { opened.add(id); return original(id); };
+  grant(issue);
+  const summary = await read(issue);
+  assert.ok(summary?.kind === "summary");
+  const revision = summary.revisions[0]!;
+  assert.equal(revision.priorApproval, true);
+  assert.deepEqual(revision.evidence.slice(0, 4).map(e => e.integrity),
+    ["unsupported", "unsupported", "missing_record", "missing_record"]);
+  for (const image of images.slice(0, 4)) {
+    const request = { ...issue, image };
+    grant(request);
+    assert.equal(await read(request), null);
+    assert.equal(opened.has(image.artifactId), false);
+  }
+});
+
 test("rechecks recipient, source authority, revocation and runner support before disclosure", async t => {
   const { sql, db, grant, read, principal, images } = fixture(t);
   const selected = { ...issue, image: images[0]! };

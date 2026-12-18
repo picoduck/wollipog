@@ -33,8 +33,10 @@ Archive and worktree cleanup do not erase those links. Pending decisions stay on
   The server reads retained Session screenshots and compares actual bytes to that digest.
   Missing or unrelated attachments give `missing_record`, expired or unreadable content gives
   `bytes_unavailable`, inconsistent hashes give `digest_mismatch`, and external links, video
-  and unsupported formats cannot verify as screenshots. No URL is fetched. A verified image
-  says nothing about what it shows.
+  and unsupported formats cannot verify as screenshots. Older screenshots matching the source,
+  artifact ID, digest and media type without an attachment purpose give `unsupported`. Their
+  bytes stay closed because the attachment retention marker is absent. No URL is fetched.
+  A verified image says nothing about what it shows.
 
 ## Selected Image
 

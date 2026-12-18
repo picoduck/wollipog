@@ -191,7 +191,15 @@ function verify(db: ControlPlaneDb, source: string, item: Revision["evidence"][n
     // Never probe an unrelated blob, prompt image, derived frame or another session's metadata.
     if (!db.raw().prepare(`SELECT 1 FROM artifacts WHERE id=? AND session_id=? AND kind='screenshot'
         AND CASE WHEN json_valid(metadata) THEN json_extract(metadata,'$.purpose') END='session_attachment'`)
-      .get(item.artifactId, source)) return { integrity: "missing_record" };
+      .get(item.artifactId, source)) {
+      // Older attachments can match a decision without a purpose. They lack the retention
+      // marker, so distinguish them without opening their bytes or exposing other purposes.
+      const legacy = db.raw().prepare(`SELECT 1 FROM artifacts WHERE id=? AND session_id=? AND kind='screenshot'
+          AND sha256=? AND mime_type=? AND (metadata IS NULL OR CASE WHEN json_valid(metadata)
+            THEN json_type(metadata)='object' AND json_type(metadata,'$.purpose') IS NULL END)`)
+        .get(item.artifactId, source, item.sha256, item.mediaType);
+      return { integrity: legacy ? "unsupported" : "missing_record" };
+    }
     const artifact = db.artifactExportPreflight(item.artifactId)?.artifact;
     if (!artifact || artifact.sessionId !== source) return { integrity: "missing_record" };
     if (artifact.kind !== "screenshot" || artifact.metadata?.purpose !== "session_attachment" ||
