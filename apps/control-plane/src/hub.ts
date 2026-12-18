@@ -1625,12 +1625,14 @@ export class Hub {
   }
 
   /** Build a single projected permission-refresh upsert frame for `sessionId` if its verdict/view
-   * changed and it is authorized and visible on `info`. Returns undefined when skipped. */
+   * changed and it is authorized and visible on `info`. Side effects (updating sentCommandPermissions
+   * and splicing a replaced queued upsert) are deferred to `commit()` so callers can verify byte
+   * headroom before committing (#5224). Returns undefined when skipped. */
   private buildPermissionRefreshFrame(
     info: UiClientInfo,
     principal: AuthPrincipal,
     sessionId: string,
-  ): OutboundFrame | undefined {
+  ): { frame: OutboundFrame; replacedBytes: number; commit: () => void } | undefined {
     if (!info.sentCommandPermissions) return undefined;
     if (!this.db.canAccessSession(principal, sessionId)) return undefined;
     if (this.isHiddenIndefiniteReminderSession(info, sessionId)) return undefined;
@@ -1639,9 +1641,6 @@ export class Hub {
     const view = withSessionCommandPermissions(this.db, principal, this.withQueue(session));
     const key = permissionsKey(view);
     if (info.sentCommandPermissions.get(sessionId) === key) return undefined;
-    if (this.setBoundedMap(info.sentCommandPermissions, sessionId, key, this.maxUiSentCommandPermissions)) {
-      info.sentCommandPermissionsOverflowed = true;
-    }
     const upsertMsg: ControlPlaneToUi = { type: "session_upsert", session: view };
     const projected = projectCampaignStatusForUi(
       projectBackgroundRetryExhaustionForUi(upsertMsg, info.uiProtocolVersion),
@@ -1656,13 +1655,33 @@ export class Hub {
     const outbound = info.outbound;
     const queuedIdx = outbound ? outbound.findIndex((frame) => frame.coalesceKey === coalesceKey) : -1;
     const queued = queuedIdx === -1 ? undefined : outbound![queuedIdx]!;
-    if ((queued?.sessionUpsert ?? sent)?.digest === identity.digest) return undefined;
-    if (queuedIdx !== -1 && outbound) {
-      outbound.splice(queuedIdx, 1);
-      info.queuedBytes = Math.max(0, (info.queuedBytes ?? 0) - queued!.bytes);
+    if ((queued?.sessionUpsert ?? sent)?.digest === identity.digest) {
+      // Verdict is already identical to what the dashboard has or will receive; record key so we don't recheck.
+      if (this.setBoundedMap(info.sentCommandPermissions, sessionId, key, this.maxUiSentCommandPermissions)) {
+        info.sentCommandPermissionsOverflowed = true;
+      }
+      return undefined;
     }
     const data = compactData && sent?.inventoryDigest === identity.inventoryDigest ? compactData : fullData();
-    return { data, bytes: Buffer.byteLength(data, "utf8"), coalesceKey, sessionUpsert: identity };
+    const frame: OutboundFrame = { data, bytes: Buffer.byteLength(data, "utf8"), coalesceKey, sessionUpsert: identity };
+    return {
+      frame,
+      replacedBytes: queued?.bytes ?? 0,
+      commit: () => {
+        if (info.sentCommandPermissions) {
+          if (this.setBoundedMap(info.sentCommandPermissions, sessionId, key, this.maxUiSentCommandPermissions)) {
+            info.sentCommandPermissionsOverflowed = true;
+          }
+        }
+        if (queued && info.outbound) {
+          const currentIdx = info.outbound.indexOf(queued);
+          if (currentIdx !== -1) {
+            info.outbound.splice(currentIdx, 1);
+            info.queuedBytes = Math.max(0, (info.queuedBytes ?? 0) - queued.bytes);
+          }
+        }
+      },
+    };
   }
 
   /** Pull the next changed command-permission frame on demand so pumpUiClient can fairly interleave
@@ -1670,14 +1689,18 @@ export class Hub {
    * Sessions with a pre-existing queued event, history reset, or removal barrier in outbound are
    * deferred in `pending.deferred` and moved to `pending.ready` once their last pre-existing barrier
    * shifts out, so refreshes never consume an outbound slot or mutate sentCommandPermissions before send. */
-  private nextPermissionRefreshFrame(client: Socket, info: UiClientInfo): OutboundFrame | undefined {
+  private nextPermissionRefreshFrame(
+    client: Socket,
+    info: UiClientInfo,
+    enforceCombinedByteCeiling: boolean,
+  ): { frame?: OutboundFrame; blockedByBytes?: boolean } {
     const pending = info.pendingPermissionRefresh;
     const principal = info.principal;
     if (!pending || !principal || !info.sentCommandPermissions || this.uiClients.get(client) !== info) {
-      return undefined;
+      return {};
     }
     while (pending.ready.length > 0 || pending.index < pending.ids.length) {
-      if (this.uiClients.get(client) !== info || info.pendingPermissionRefresh !== pending) return undefined;
+      if (this.uiClients.get(client) !== info || info.pendingPermissionRefresh !== pending) return {};
       const fromReady = pending.ready.length > 0;
       const sessionId = fromReady ? pending.ready.shift()! : pending.ids[pending.index++]!;
       // Preserve pre-existing event/reset/removal ordering (#2760): if this exact session has a
@@ -1693,8 +1716,20 @@ export class Hub {
         if (!pending.deferred.includes(sessionId)) pending.deferred.push(sessionId);
         continue;
       }
-      const frame = this.buildPermissionRefreshFrame(info, principal, sessionId);
-      if (!frame) continue;
+      const candidate = this.buildPermissionRefreshFrame(info, principal, sessionId);
+      if (!candidate) continue;
+      if (
+        enforceCombinedByteCeiling &&
+        (client.bufferedAmount ?? 0) +
+          Math.max(0, (info.queuedBytes ?? 0) - candidate.replacedBytes) +
+          candidate.frame.bytes >
+          MAX_UI_BUFFERED_BYTES
+      ) {
+        // Defer without committing sentCommandPermissions or splicing outbound until an ordinary frame frees bytes.
+        pending.ready.unshift(sessionId);
+        return { blockedByBytes: true };
+      }
+      candidate.commit();
       if (
         pending.ready.length === 0 &&
         pending.index >= pending.ids.length &&
@@ -1703,7 +1738,7 @@ export class Hub {
       ) {
         info.pendingPermissionRefresh = undefined;
       }
-      return frame;
+      return { frame: candidate.frame };
     }
     if (
       pending.ready.length === 0 &&
@@ -1713,7 +1748,7 @@ export class Hub {
     ) {
       info.pendingPermissionRefresh = undefined;
     }
-    return undefined;
+    return {};
   }
 
   /** Role changes can turn a socket that connected as admin into a scoped member. Close every
@@ -1819,7 +1854,30 @@ export class Hub {
       session.projectId ?? null,
       session.updatedAt,
     ) ?? false;
-    if (previousState === nextState && !projectMemoryDirty && !forceProjectMemorySync) return;
+    const archivedProjectCountDirty = session.archived
+      ? (this.db.consumePendingArchivedProjectRefresh?.(
+          session.id,
+          session.projectId ?? null,
+          session.updatedAt,
+        ) ?? false)
+      : false;
+    if (
+      previousState === nextState &&
+      !projectMemoryDirty &&
+      !forceProjectMemorySync &&
+      !archivedProjectCountDirty
+    ) {
+      return;
+    }
+    if (
+      previousState === undefined &&
+      session.archived &&
+      !projectMemoryDirty &&
+      !forceProjectMemorySync &&
+      !archivedProjectCountDirty
+    ) {
+      return;
+    }
     const previousProjectId = previousState?.split("\u0000", 1)[0] || null;
     if (
       forceProjectMemorySync || projectMemoryDirty ||
@@ -2747,7 +2805,7 @@ export class Hub {
         }
         const atHardQueueLimit =
           (info.outbound?.length ?? 0) >= MAX_UI_QUEUED_MESSAGES ||
-          (info.queuedBytes ?? 0) >= MAX_UI_BUFFERED_BYTES;
+          (client.bufferedAmount ?? 0) + (info.queuedBytes ?? 0) >= MAX_UI_BUFFERED_BYTES;
         const hasActionableRefresh = Boolean(
           pending && (pending.ready.length > 0 || pending.index < pending.ids.length),
         );
@@ -2758,10 +2816,19 @@ export class Hub {
           pending!.atLimitSkips >= MAX_UI_QUEUED_MESSAGES,
         );
         if (pending && (!hasOutbound || (pending.preferNext && (!atHardQueueLimit || forceAfterLimitStarvation)))) {
-          frame = this.nextPermissionRefreshFrame(client, info);
+          const next = this.nextPermissionRefreshFrame(
+            client,
+            info,
+            hasOutbound && !forceAfterLimitStarvation,
+          );
+          frame = next.frame;
           if (info.pendingPermissionRefresh === pending) {
-            if (frame) pending.preferNext = false;
-            pending.atLimitSkips = 0;
+            if (next.blockedByBytes) {
+              pending.atLimitSkips++;
+            } else {
+              if (frame) pending.preferNext = false;
+              pending.atLimitSkips = 0;
+            }
           }
         } else if (hasActionableRefresh && hasOutbound && pending!.preferNext && atHardQueueLimit) {
           pending!.atLimitSkips++;

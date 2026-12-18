@@ -6197,6 +6197,43 @@ export class ControlPlaneDb {
    * archived updates (such as attention reconciliation) do not emit spurious runner frames (#5224). */
   private readonly pendingProjectMemorySyncIds = new Set<string>();
   private readonly pendingProjectMemorySyncOverflows = new Map<string, number>();
+  /** Sessions that just transitioned from unarchived -> archived in SQLite and still need a Project
+   * count refresh on Hub.sessionChanged even if evicted from sessionProjectState, without causing
+   * unchanged archived replays (such as runner reconnect) to rescan the Project (#5224). */
+  private readonly pendingArchivedProjectRefreshIds = new Set<string>();
+  private readonly pendingArchivedProjectRefreshOverflows = new Map<string, number>();
+
+  private notePendingArchivedProjectRefresh(
+    sessionId: string,
+    projectId: string,
+    updatedAt: number,
+  ): void {
+    if (this.pendingArchivedProjectRefreshIds.has(sessionId)) return;
+    if (this.pendingArchivedProjectRefreshIds.size < 4_096) {
+      this.pendingArchivedProjectRefreshIds.add(sessionId);
+      return;
+    }
+    const key = `${projectId}\u0000${updatedAt}`;
+    this.pendingArchivedProjectRefreshOverflows.delete(key);
+    this.pendingArchivedProjectRefreshOverflows.set(key, updatedAt);
+    while (this.pendingArchivedProjectRefreshOverflows.size > 64) {
+      const oldest = this.pendingArchivedProjectRefreshOverflows.keys().next().value;
+      if (oldest === undefined) break;
+      this.pendingArchivedProjectRefreshOverflows.delete(oldest);
+    }
+  }
+
+  consumePendingArchivedProjectRefresh(
+    sessionId: string,
+    projectId: string | null,
+    updatedAt?: number,
+  ): boolean {
+    if (this.pendingArchivedProjectRefreshIds.delete(sessionId)) return true;
+    if (projectId && updatedAt !== undefined && this.pendingArchivedProjectRefreshOverflows.size > 0) {
+      return this.pendingArchivedProjectRefreshOverflows.has(`${projectId}\u0000${updatedAt}`);
+    }
+    return false;
+  }
 
   private notePendingProjectMemorySync(
     sessionId: string,
@@ -6233,6 +6270,8 @@ export class ControlPlaneDb {
   clearPendingProjectMemorySync(): void {
     this.pendingProjectMemorySyncIds.clear();
     this.pendingProjectMemorySyncOverflows.clear();
+    this.pendingArchivedProjectRefreshIds.clear();
+    this.pendingArchivedProjectRefreshOverflows.clear();
   }
 
   /** Sessions whose project_id was cleared by a DB ownership-scope mutation, pending Hub sync (#5224). */
@@ -11139,15 +11178,19 @@ export class ControlPlaneDb {
 
   archiveProjectSessions(projectId: string, archived: boolean, now = Date.now()): SessionView[] {
     const value = archived ? 1 : 0;
-    return this.atomic(() => {
+    const archivedIds: string[] = [];
+    const result = this.atomic(() => {
       const ids = (this.stmt(
         "SELECT id FROM sessions WHERE project_id=? AND archived<>? ORDER BY id",
       ).all(projectId, value) as unknown as Array<{ id: string }>).map((row) => row.id);
       if (ids.length === 0) return [];
       this.stmt("UPDATE sessions SET archived=?, archived_at=?, updated_at=?, agent_control_refused=NULL WHERE project_id=? AND archived<>?")
         .run(value, archived ? now : null, now, projectId, value);
+      if (archived) archivedIds.push(...ids);
       return ids.map((id) => this.getSession(id)!);
     });
+    for (const id of archivedIds) this.notePendingArchivedProjectRefresh(id, projectId, now);
+    return result;
   }
 
   /** `settle` hears what deleting the Project revoked in each campaign (#4319): every unread Location
@@ -22988,12 +23031,20 @@ export class ControlPlaneDb {
   }
 
   setSessionArchived(id: string, archived: boolean, now: number): void {
+    const prev = archived
+      ? (this.stmt("SELECT archived, project_id FROM sessions WHERE id=?").get(id) as
+          | { archived: number; project_id: string | null }
+          | undefined)
+      : undefined;
     // Re-archiving an archived session keeps its archive time, so retention's clock never restarts.
     this.stmt(`UPDATE sessions SET archived=?, updated_at=?,
         agent_control_refused=CASE WHEN ?=1 THEN NULL ELSE agent_control_refused END,
         archived_at=CASE WHEN ?=0 THEN NULL WHEN archived=1 THEN COALESCE(archived_at, ?) ELSE ? END
       WHERE id=?`)
       .run(archived ? 1 : 0, now, archived ? 1 : 0, archived ? 1 : 0, now, now, id);
+    if (archived && prev && prev.archived === 0 && prev.project_id) {
+      this.notePendingArchivedProjectRefresh(id, prev.project_id, now);
+    }
     if (!archived) this.stmt("DELETE FROM orchestrator_campaign_worktree_cleanup WHERE child_session_id=?").run(id);
   }
 
@@ -29406,6 +29457,7 @@ export class ControlPlaneDb {
 
   deleteSession(id: string): void {
     this.pendingProjectMemorySyncIds.delete(id);
+    this.pendingArchivedProjectRefreshIds.delete(id);
     this.deleteSessionRows(id);
     this.collectArtifactBlobs();
   }
@@ -29895,7 +29947,8 @@ export class ControlPlaneDb {
     now: number,
     confirmation: SessionStopConfirmation,
   ): { archived: boolean } {
-    return this.atomic(() => {
+    let archivedProjectId: string | null = null;
+    const outcome = this.atomic(() => {
       const row = this.stmt(
         "SELECT archive_after_stop FROM session_stop_intents WHERE session_id=?",
       ).get(sessionId) as { archive_after_stop: number } | undefined;
@@ -29903,13 +29956,21 @@ export class ControlPlaneDb {
       this.stmt("DELETE FROM session_stop_intents WHERE session_id=?").run(sessionId);
       this.confirmSessionStopInTransaction(sessionId, confirmation, now);
       if (row.archive_after_stop === 1) {
+        const prev = this.stmt("SELECT archived, project_id FROM sessions WHERE id=?").get(sessionId) as
+          | { archived: number; project_id: string | null }
+          | undefined;
         this.stmt(`UPDATE sessions SET archived=1, updated_at=?, agent_control_refused=NULL,
             archived_at=CASE WHEN archived=1 THEN COALESCE(archived_at, ?) ELSE ? END WHERE id=?`)
           .run(now, now, now, sessionId);
+        if (prev && prev.archived === 0 && prev.project_id) archivedProjectId = prev.project_id;
         return { archived: true };
       }
       return { archived: false };
     });
+    if (outcome.archived && archivedProjectId) {
+      this.notePendingArchivedProjectRefresh(sessionId, archivedProjectId, now);
+    }
+    return outcome;
   }
 
   setSessionStopRestartLaunchId(sessionId: string, launchId: string): void {
@@ -36856,6 +36917,8 @@ export class ControlPlaneDb {
     this.arrayStmts.clear();
     this.pendingProjectMemorySyncIds.clear();
     this.pendingProjectMemorySyncOverflows.clear();
+    this.pendingArchivedProjectRefreshIds.clear();
+    this.pendingArchivedProjectRefreshOverflows.clear();
     this.pendingProjectMembershipChanges.clear();
     this.pendingProjectMembershipOverflowed = false;
     this.pendingProjectMembershipProjectIds.clear();

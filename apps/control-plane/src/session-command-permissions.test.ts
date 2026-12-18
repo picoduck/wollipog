@@ -1741,24 +1741,37 @@ test("permission refresh advances above 448 queued events, defers same-session b
     assert.ok(barrierIdx >= 0 && verdictIdx > barrierIdx, `verdict (${verdictIdx}) arrives after barrier (${barrierIdx})`);
   }
 
-  // Case 7 (CR-10.3): Tight byte headroom below MAX_UI_BUFFERED_BYTES behind a same-session barrier must not
-  // mutate sentCommandPermissions early or drop a queued upsert; draining delivers the updated verdict.
+  // Case 7 (CR-10.3, CR-11.4): Tight byte headroom below MAX_UI_BUFFERED_BYTES behind a same-session barrier
+  // with realistic bufferedAmount reporting must respect the combined ceiling (bufferedAmount + queuedBytes + frame),
+  // not disconnect a concurrent small ordinary frame, and still deliver the updated verdict once space frees.
   {
     assert.equal(db.setResourceScope({
       resource: "session", resourceId: "s_p_075", now: 13_000,
       scope: { organizationId: local.organizationId, owner: { kind: "user", userId: "usr_owner" } },
     }), true);
-    const hub = new Hub(db, { maxUiVisibleSessionIds: 16, maxUiSentCommandPermissions: 16 });
+    const hub = new Hub(db);
     let closedCode: number | undefined;
     let holdCallbacks = false;
     const received: ControlPlaneToUi[] = [];
     const held: Array<() => void> = [];
+    let inFlightBytes = 0;
     const socket = {
       asyncDelivery: true,
+      get bufferedAmount() {
+        return inFlightBytes;
+      },
       send(data: string, complete?: (error?: Error) => void) {
+        const bytes = Buffer.byteLength(data, "utf8");
         received.push(JSON.parse(data) as ControlPlaneToUi);
-        if (holdCallbacks && complete) held.push(() => complete());
-        else complete?.();
+        if (holdCallbacks && complete) {
+          inFlightBytes += bytes;
+          held.push(() => {
+            inFlightBytes = Math.max(0, inFlightBytes - bytes);
+            complete();
+          });
+        } else {
+          complete?.();
+        }
       },
     };
     hub.addUiClient(socket, { deviceId: null, principal: adminPrincipal, close: (c?: number) => { closedCode = c ?? 1000; } });
@@ -1771,8 +1784,9 @@ test("permission refresh advances above 448 queued events, defers same-session b
     for (let i = 0; i < 7; i++) {
       hub.shellOutput("s_p_000", "sh-1", "stdout", "x".repeat(chunkBytes));
     }
-    const remaining = MAX_UI_BUFFERED_BYTES - ((hub as unknown as { uiClients: Map<unknown, { queuedBytes?: number }> }).uiClients.get(socket)?.queuedBytes ?? 0);
-    const padLen = Math.max(0, remaining - 180);
+    const clientState = (hub as unknown as { uiClients: Map<unknown, { queuedBytes?: number }> }).uiClients.get(socket)!;
+    const remaining = MAX_UI_BUFFERED_BYTES - inFlightBytes - (clientState.queuedBytes ?? 0);
+    const padLen = Math.max(0, remaining - 240);
     hub.shellOutput("s_p_000", "sh-1", "stdout", "y".repeat(padLen));
     assert.equal(closedCode, undefined, "queue filled near MAX_UI_BUFFERED_BYTES stays connected");
 
@@ -1781,6 +1795,17 @@ test("permission refresh advances above 448 queued events, defers same-session b
       scope: { organizationId: local.organizationId, owner: { kind: "organization", organizationId: local.organizationId } },
     }), true);
     hub.closeScopedUiClients();
+
+    // Complete in-flight frame -> shifts s_p_075 barrier (moving s_p_075 to ready); combined byte headroom is
+    // still smaller than the refresh frame, so the next completion must shift a large chunk first rather than
+    // pushing bufferedAmount + queuedBytes past MAX_UI_BUFFERED_BYTES.
+    assert.equal(held.length, 1);
+    held.shift()!(); // completes inflight, starts barrier
+    assert.equal(held.length, 1);
+    held.shift()!(); // completes barrier -> next send MUST NOT exceed combined byte cap
+    assert.ok(inFlightBytes + (clientState.queuedBytes ?? 0) <= MAX_UI_BUFFERED_BYTES, "combined byte ceiling respected");
+    hub.sessionEvent({ id: 3, sessionId: "s_p_000", seq: 2, ts: 13_900, payload: { kind: "agent_message", text: "tiny" } });
+    assert.equal(closedCode, undefined, "small ordinary frame does not hit 1013 while tight-byte backlog drains");
 
     while (held.length > 0) held.shift()!();
     assert.equal(closedCode, undefined);

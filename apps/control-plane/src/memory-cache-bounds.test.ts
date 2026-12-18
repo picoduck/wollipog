@@ -940,6 +940,28 @@ test("Cold archived sessions still sync runner project memory on Project move an
     "Location unarchived count decremented by 1",
   );
 
+  // CR-11.1: Replaying unchanged archived sessions (e.g. runner reconnect) must NOT rescan Project counts.
+  const origGetProjectForPrincipal = db.getProjectForPrincipal.bind(db);
+  const origGetProject = db.getProject.bind(db);
+  let projectScans = 0;
+  db.getProjectForPrincipal = ((...args: Parameters<typeof db.getProjectForPrincipal>) => {
+    projectScans++;
+    return origGetProjectForPrincipal(...args);
+  }) as typeof db.getProjectForPrincipal;
+  db.getProject = ((...args: Parameters<typeof db.getProject>) => {
+    projectScans++;
+    return origGetProject(...args);
+  }) as typeof db.getProject;
+  try {
+    for (let i = 0; i < 50; i++) {
+      countHub.sessionChangedById("s_evict_arch_target");
+    }
+    assert.equal(projectScans, 0, "unchanged archived session replays perform zero Project rescans");
+  } finally {
+    db.getProjectForPrincipal = origGetProjectForPrincipal;
+    db.getProject = origGetProject;
+  }
+
   db.close();
 });
 
