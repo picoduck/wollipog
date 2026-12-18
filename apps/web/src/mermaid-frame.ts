@@ -1,8 +1,11 @@
 import mermaid from "mermaid";
 import createDOMPurify from "dompurify";
 import {
+  DATE_STEPS_EXCEEDED,
+  limitDateSteps,
   MERMAID_FRAME_CONNECT,
   MERMAID_FRAME_READY,
+  MERMAID_MAX_DATE_STEPS,
   mermaidConfig,
   mermaidFailureReason,
   type MermaidFrameReply,
@@ -23,6 +26,8 @@ import { sanitizeMermaidSvg } from "./mermaid-svg.js";
 
 // A private instance: its hooks never reach any other DOMPurify user.
 const purify = createDOMPurify(window);
+// Only this frame's realm: the page's own dates are never counted.
+const dateSteps = limitDateSteps(Date.prototype, MERMAID_MAX_DATE_STEPS);
 
 function isRequest(value: unknown): value is MermaidFrameRequest {
   if (!value || typeof value !== "object") return false;
@@ -35,11 +40,14 @@ async function render(request: MermaidFrameRequest): Promise<MermaidFrameResult>
   try {
     // Mermaid's configuration is global; renders arrive one at a time from the page's queue.
     mermaid.initialize(mermaidConfig(request.palette) as Parameters<typeof mermaid.initialize>[0]);
+    dateSteps.arm();
     const { svg } = await mermaid.render(request.id, request.source);
+    if (dateSteps.exceeded) return { ok: false, reason: DATE_STEPS_EXCEEDED };
     return sanitizeMermaidSvg(svg, purify, new XMLSerializer(), request.palette.background);
   } catch (error) {
-    return { ok: false, reason: mermaidFailureReason(error) };
+    return { ok: false, reason: dateSteps.exceeded ? DATE_STEPS_EXCEEDED : mermaidFailureReason(error) };
   } finally {
+    dateSteps.disarm();
     // Whatever Mermaid left behind while measuring, including after a failure, goes with this render.
     document.body.replaceChildren();
   }

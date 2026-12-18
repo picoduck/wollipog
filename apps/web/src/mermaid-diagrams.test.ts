@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  DATE_STEPS_EXCEEDED,
   FALLBACK_PALETTES,
+  limitDateSteps,
+  MERMAID_MAX_DATE_STEPS,
   MERMAID_MAX_EDGES,
   MERMAID_SECURE_KEYS,
   MERMAID_SOURCE_MAX_CHARS,
@@ -22,8 +25,6 @@ import {
   isMermaidLanguage,
   mermaidFrameDocument,
   mermaidFrameNonce,
-  mermaidGanttExcludedDays,
-  MERMAID_GANTT_MAX_EXCLUDED_DAYS,
   mermaidFrameResult,
   mermaidFileName,
   mermaidPngScale,
@@ -77,41 +78,31 @@ test("a diagram with more statements than a page can lay out without freezing fa
   assert.equal(MERMAID_MAX_EDGES <= MERMAID_MAX_STATEMENTS, true);
 });
 
-test("a Gantt chart whose excluded dates Mermaid would walk day by day for too long fails before anything loads", () => {
-  const gantt = (body: string) => `gantt\n  dateFormat YYYY-MM-DD\n  excludes weekends\n${body}`;
-  // Without excludes there is no walk, however long the tasks.
-  assert.equal(mermaidGanttExcludedDays("gantt\n  dateFormat YYYY-MM-DD\n  a :2000-01-01, 1000000d"), 0);
-  assert.equal(mermaidGanttExcludedDays("flowchart TD\n  excludes --> 5d"), 0);
-  assert.equal(mermaidGanttExcludedDays(gantt("  Build :a1, 2024-01-01, 3d\n  Test :after a1, 2w\n  Ship :2024-02-01, 2024-03-01")), 17);
-  assert.equal(mermaidGanttExcludedDays(gantt("  a :2024-01-01, 12h\n  b :2024-01-01, 2M\n  c :2024-01-01, 1y")), 0.5 + 62 + 366);
-  assert.equal(mermaidPreflight(gantt("  Build :a1, 2024-01-01, 3d\n  Test :after a1, 2w")), null);
-  assert.equal(mermaidPreflight(gantt(`  a :2000-01-01, ${MERMAID_GANTT_MAX_EXCLUDED_DAYS}d`)), null);
-  const reason = "This chart's excluded dates are too costly to render. They need YYYY-MM-DD dates, no until, and tasks of at most 36,600 days in all.";
-  assert.equal(mermaidPreflight(gantt(`  a :2000-01-01, ${MERMAID_GANTT_MAX_EXCLUDED_DAYS + 1}d`)), reason);
-  assert.equal(mermaidPreflight(gantt(Array.from({ length: 5 }, (_, index) => `  t${index} :2000-01-01, 10000d`).join("\n"))), reason);
-  // An end date in another format, or `until`, is walked too, for a length the source cannot tell.
-  assert.equal(mermaidPreflight("gantt\n  dateFormat YYYY\n  excludes weekends\n  a :0001, 9999"), reason);
-  assert.equal(mermaidPreflight("gantt\n  dateFormat x\n  excludes weekends\n  a :0, 1000000000000"), reason);
-  assert.equal(mermaidPreflight(gantt("  a :a, 2000-01-01, 1d\n  b :1990-01-01, until a")), reason);
-  assert.equal(mermaidPreflight(gantt("  a :a, 2000-01-01, 1d\n  b :until a")), reason);
-  assert.equal(mermaidPreflight(gantt("  a :a, 2000-01-01, 1d\n  b :1990-01-01,\u00a0until a")), reason);
-  // Display text is not read as `until`.
-  assert.equal(mermaidPreflight(`gantt\n  title Support until launch\n  dateFormat YYYY-MM-DD\n  excludes weekends\n  section Hold until launch\n  Wait until launch :a, 2026-12-01, 5d`), null);
-  // Mermaid finds its keywords anywhere and in any case, so the source is searched as a whole. Its own
-  // parser walks the dates of every chart below; it strips the directive before parsing the first.
-  const costly = "  a :2000-01-01, 1000000d";
-  for (const source of [
-    `%%{init: {}}%%gantt\n  dateFormat YYYY-MM-DD\n  excludes weekends\n${costly}`,
-    `gantt excludes weekends\n  dateFormat YYYY-MM-DD\n${costly}`,
-    `gantt\n  topAxis excludes weekends\n${costly}`,
-    `GANTT\n  EXCLUDES weekends\n${costly}`,
-    `gantt\n\texcludes\tweekends\n${costly}`,
-  ]) assert.equal(mermaidPreflight(source), reason, source);
-  // A date format is read up to `#`, `;` or a line ending, and must be exactly YYYY-MM-DD.
-  for (const format of ["DATEFORMAT YYYY", "dateFormat YYYY-MM-DD ", "dateFormat  YYYY-MM-DD", "dateFormat YYYY # note", "gantt dateFormat YYYY"]) {
-    assert.equal(mermaidGanttExcludedDays(`gantt\n  ${format}\n  excludes weekends\n  a :2000-01-01, 1d`), Infinity, format);
-  }
-  assert.equal(mermaidGanttExcludedDays("gantt\n  excludes weekends\n  a :2000-01-01, 2d"), 2);
+test("a render may take only so many day steps, however its source is written", () => {
+  // A class of its own, so the real Date.prototype is never touched.
+  class CountedDate extends Date {}
+  const steps = limitDateSteps(CountedDate.prototype, 3);
+  const date = new CountedDate(2000, 0, 1);
+  // Outside a render nothing counts.
+  for (let day = 2; day < 12; day += 1) date.setDate(day);
+  assert.equal(date.getDate(), 11);
+  steps.arm();
+  date.setDate(1);
+  date.setUTCDate(2);
+  date.setDate(3);
+  assert.throws(() => date.setDate(4), new Error(DATE_STEPS_EXCEEDED));
+  assert.equal(date.getDate(), 3, "the step past the limit does not happen");
+  assert.throws(() => date.setUTCDate(4), new Error(DATE_STEPS_EXCEEDED), "and none after it");
+  assert.equal(steps.exceeded, true);
+  steps.disarm();
+  date.setDate(5);
+  assert.equal(steps.exceeded, true, "the last render's outcome stays readable");
+  steps.arm();
+  assert.equal(steps.exceeded, false);
+  date.setDate(6);
+  assert.equal(date.getDate(), 6);
+  assert.notEqual(CountedDate.prototype.setDate, Date.prototype.setDate);
+  assert.ok(MERMAID_MAX_DATE_STEPS >= 20_000, "room for Mermaid's 10,000 axis ticks and five years of excluded days");
 });
 
 test("the cache is least-recently-used and bounded by entries", () => {

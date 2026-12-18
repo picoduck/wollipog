@@ -14,6 +14,15 @@ export const MERMAID_SVG_MAX_CHARS = 2_000_000;
 export const MERMAID_MAX_DIMENSION = 16_384;
 /** One render may not take longer; the renderer frame is discarded and rebuilt after it. */
 export const MERMAID_RENDER_TIMEOUT_MS = 15_000;
+/**
+ * Day steps one render may take. A Gantt chart that excludes dates has Mermaid step through every
+ * day of its tasks to move their ends past the excluded ones, one `setDate` per day, however short
+ * the source: a task of a million days froze WebKit for about 4 seconds. Mermaid's own limits bound
+ * the rest of its date work (10,000 axis ticks, five years of excluded days drawn), and an ordinary
+ * chart takes a few dozen steps. At this many the walk stops within about a quarter of a second.
+ */
+export const MERMAID_MAX_DATE_STEPS = 50_000;
+export const DATE_STEPS_EXCEEDED = "This chart's dates are too costly to render.";
 
 /**
  * Configuration keys a `%%{init}%%` directive or front-matter `config:` block may not change. Mermaid
@@ -274,4 +283,45 @@ export function mermaidFailureReason(error: unknown): string {
   if (!text) return "Mermaid could not read it.";
   const bounded = text.length > 140 ? `${text.slice(0, 139).trimEnd()}…` : text;
   return /[.!?…]$/.test(bounded) ? bounded : `${bounded}.`;
+}
+
+interface DaySetters {
+  setDate(this: Date, date: number): number;
+  setUTCDate(this: Date, date: number): number;
+}
+
+/**
+ * Counts day steps on a realm's `Date.prototype` (the renderer frame's own), and throws once a
+ * render takes more than `limit`. The count is checked where the work happens, so how a source is
+ * written cannot get past it, as it could a reading of the source. Outside a render nothing counts.
+ */
+export function limitDateSteps(prototype: DaySetters, limit: number) {
+  let remaining = Infinity;
+  let exceeded = false;
+  for (const name of ["setDate", "setUTCDate"] as const) {
+    const original = prototype[name];
+    prototype[name] = function (this: Date, date: number) {
+      remaining -= 1;
+      if (remaining < 0) {
+        exceeded = true;
+        throw new Error(DATE_STEPS_EXCEEDED);
+      }
+      return original.call(this, date);
+    };
+  }
+  return {
+    /** Starts a render's count. */
+    arm(): void {
+      remaining = limit;
+      exceeded = false;
+    },
+    /** Ends it; steps are free again. */
+    disarm(): void {
+      remaining = Infinity;
+    },
+    /** Whether the current or last render ran out, even if Mermaid caught the error. */
+    get exceeded(): boolean {
+      return exceeded;
+    },
+  };
 }

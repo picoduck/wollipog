@@ -464,20 +464,41 @@ test("a fence-like code line in a quote does not close a streaming diagram", asy
   }
 });
 
-test("a Gantt chart that excludes weekends renders, and one whose excluded dates would take too long falls back", async ({ page }) => {
+test("a Gantt chart that excludes weekends renders, and one whose excluded dates would take too long falls back without stalling the page", async ({ page }) => {
   await page.goto(`/assistants-e2e.html?streaming-reply&path=${encodeURIComponent(streamPaths.assistant)}`);
   await expect(page.getByText("What did you find in the tracker review?", { exact: true })).toBeVisible();
-  const ordinary = "gantt\n  dateFormat YYYY-MM-DD\n  excludes weekends\n  Build :a1, 2026-12-01, 5d\n  Review :after a1, 3d";
+  // Words Mermaid reads only as display text here, in a Gantt chart and in a flowchart.
+  const ordinary = "gantt\n  title Support, until launch\n  dateFormat YYYY-MM-DD\n  excludes weekends\n" +
+    "  Support, until launch :a1, 2026-12-01, 5d\n  Review :after a1, 3d";
+  const labels = 'flowchart LR\n  A["Gantt view excludes weekends"] --> B["Set dateFormat to YYYY-MM-DD"]';
+  // A million days to step through, and an end `until` a task 2,000 years after the start.
   const costly = "gantt\n  dateFormat YYYY-MM-DD\n  excludes 2000-01-03\n  Forever :2000-01-01, 1000000d";
-  await stream(page, `Schedules:\n\n\`\`\`mermaid\n${ordinary}\n\`\`\`\n\n\`\`\`mermaid\n${costly}\n\`\`\`\n`);
+  const until = "gantt\n  excludes 2000-01-03\n  a :a, 2000-01-01, 1d\n  b :0001-01-01, until a";
+  await page.evaluate(() => {
+    const state = window as unknown as { gaps: number[] };
+    state.gaps = [];
+    let last = performance.now();
+    setInterval(() => {
+      const now = performance.now();
+      state.gaps.push(now - last);
+      last = now;
+    }, 50);
+  });
+  await stream(page, ["Schedules:", ...[ordinary, labels, costly, until].map((source) => `\`\`\`mermaid\n${source}\n\`\`\``)].join("\n\n") + "\n");
   await stream(page, "", true);
   const diagrams = reply(page).locator(".md-diagram");
-  await expect(diagrams).toHaveCount(2);
-  await expect(diagrams.first()).toHaveAttribute("data-diagram-state", "rendered");
-  await expect(diagrams.first().getByRole("img", { name: "Gantt chart" })).toBeVisible();
-  await expect(diagrams.nth(1).locator(".md-diagram-notice")).toHaveText("Couldn't render this diagram. This chart's excluded dates " +
-    "are too costly to render. They need YYYY-MM-DD dates, no until, and tasks of at most 36,600 days in all. Its source is shown instead.");
-  await expect(diagrams.nth(1).locator("pre code")).toContainText("Forever :2000-01-01, 1000000d");
+  await expect(diagrams).toHaveCount(4);
+  await expect(diagrams.nth(0)).toHaveAttribute("data-diagram-state", "rendered");
+  await expect(diagrams.nth(0).getByRole("img", { name: "Gantt chart" })).toBeVisible();
+  await expect(diagrams.nth(1)).toHaveAttribute("data-diagram-state", "rendered");
+  for (const [index, text] of [[2, "Forever :2000-01-01, 1000000d"], [3, "b :0001-01-01, until a"]] as const) {
+    await expect(diagrams.nth(index).locator(".md-diagram-notice")).toHaveText(
+      "Couldn't render this diagram. This chart's dates are too costly to render. Its source is shown instead.");
+    await expect(diagrams.nth(index).locator("pre code")).toContainText(text);
+  }
+  // The renderer shares this page's thread here, so its walk is the page's: it stops well within a second.
+  const gaps = await page.evaluate(() => (window as unknown as { gaps: number[] }).gaps);
+  expect(Math.max(...gaps)).toBeLessThan(1_000);
 });
 
 test("a diagram in a reply with CRLF line endings renders once its fence closes, while still streaming", async ({ page }) => {

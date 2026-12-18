@@ -63,42 +63,6 @@ export function mermaidStatementCount(source: string): number {
   return count;
 }
 
-/**
- * Days a Gantt chart with `excludes` may give its tasks. To move a task's end past excluded dates,
- * Mermaid steps through every day of the task, whatever the statement count: five tasks of a
- * million days froze WebKit for 20 seconds, while 100,000 days took about a second. It skips only
- * tasks whose end is a literal `YYYY-MM-DD` date. (Its axis is bounded by Mermaid itself, at 10,000
- * ticks, and so is drawing the excluded days, at five years.)
- */
-export const MERMAID_GANTT_MAX_EXCLUDED_DAYS = 36_600;
-
-const DURATION_DAYS: Record<string, number> = { ms: 1 / 86_400_000, s: 1 / 86_400, m: 1 / 1_440, h: 1 / 24, d: 1, w: 7, M: 31, y: 366 };
-
-/**
- * The days Mermaid would step through in a Gantt chart that excludes dates; 0 for any other
- * diagram. Only task durations are walked when dates are `YYYY-MM-DD`, so those are summed, counted
- * generously (every number with a duration unit anywhere). With any other date format, or an end
- * given as `until` another task, an end date is walked too, and its length cannot be told from the
- * source: that is Infinity.
- *
- * Mermaid's lexer finds its keywords anywhere, in any case: after a directive (`%%{…}%%gantt`) or
- * another statement on the same line (`gantt excludes weekends`), not only at the start of a line.
- * So the source is searched as a whole, as generously as that. A date format is read the way
- * Mermaid reads it, up to `#`, `;` or a line ending, and must be exactly `YYYY-MM-DD`. Without one,
- * Mermaid's format is empty, which parses no end date at all, so every end is a duration.
- * `until` counts only where Mermaid reads it: starting a task's data field, after its `:` or a `,`.
- */
-export function mermaidGanttExcludedDays(source: string): number {
-  if (!/gantt/i.test(source) || !/excludes\s/i.test(source)) return 0;
-  const formats = [...source.matchAll(/dateFormat\s[^#\n;]*/gi)].map((match) => match[0].slice("dateFormat ".length));
-  if (formats.some((format) => format !== "YYYY-MM-DD") || /[:,][^\S\n]*until\s/i.test(source)) return Infinity;
-  let days = 0;
-  for (const match of source.matchAll(/(\d+(?:\.\d+)?)\s*(ms|[smhdwMy])(?![A-Za-z])/g)) {
-    days += Number(match[1]) * DURATION_DAYS[match[2]!]!;
-  }
-  return days;
-}
-
 /** A failure decided from the source alone, before anything is loaded; null when it may render. */
 export function mermaidPreflight(source: string): string | null {
   if (!source.trim()) return "This diagram is empty.";
@@ -107,10 +71,6 @@ export function mermaidPreflight(source: string): string | null {
   }
   if (mermaidStatementCount(source) > MERMAID_MAX_STATEMENTS) {
     return `This diagram is too complex to render (over ${MERMAID_MAX_STATEMENTS} statements).`;
-  }
-  if (mermaidGanttExcludedDays(source) > MERMAID_GANTT_MAX_EXCLUDED_DAYS) {
-    return "This chart's excluded dates are too costly to render. They need YYYY-MM-DD dates, no until, " +
-      `and tasks of at most ${MERMAID_GANTT_MAX_EXCLUDED_DAYS.toLocaleString("en-US")} days in all.`;
   }
   return null;
 }
