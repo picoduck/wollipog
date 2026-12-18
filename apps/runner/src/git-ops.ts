@@ -362,14 +362,39 @@ export interface CaptureWorktreeTreeOptions {
   skipCleanFastPath?: boolean;
 }
 
-function parseGitDirAndHeadTree(raw: string): { gitDir: string; headTree: string } | null {
-  const trimmed = raw.replace(/\r?\n$/u, "");
-  const splitAt = trimmed.lastIndexOf("\n");
-  if (splitAt <= 0) return null;
-  const gitDir = trimmed.slice(0, splitAt).replace(/\r$/u, "").trim();
-  const headTree = trimmed.slice(splitAt + 1).trim();
-  if (!gitDir || !GIT_OID_RE.test(headTree)) return null;
-  return { gitDir, headTree };
+function parseGitDirHeadAndTree(raw: string): { gitDir: string; head: string; headTree: string } | null {
+  const lines = raw.replace(/\r?\n$/u, "").split(/\r?\n/u);
+  if (lines.length < 3) return null;
+  const headTree = lines.pop()!.trim();
+  const head = lines.pop()!.trim();
+  const gitDir = lines.join("\n").trim();
+  if (!gitDir || !GIT_OID_RE.test(head) || !GIT_OID_RE.test(headTree)) return null;
+  return { gitDir, head, headTree };
+}
+
+function parseHeadAndTree(raw: string): { head: string; headTree: string } | null {
+  const lines = raw.replace(/\r?\n$/u, "").split(/\r?\n/u);
+  if (lines.length !== 2) return null;
+  const head = lines[0]!.trim();
+  const headTree = lines[1]!.trim();
+  if (!GIT_OID_RE.test(head) || !GIT_OID_RE.test(headTree)) return null;
+  return { head, headTree };
+}
+
+function parseCleanStatusV2Head(stdout: string): string | null {
+  let branchOid: string | null = null;
+  for (const rawLine of stdout.split(/\r?\n/u)) {
+    if (!rawLine) continue;
+    if (rawLine.startsWith("# ")) {
+      if (rawLine.startsWith("# branch.oid ")) {
+        const candidate = rawLine.slice("# branch.oid ".length).trim();
+        if (GIT_OID_RE.test(candidate)) branchOid = candidate;
+      }
+      continue;
+    }
+    return null;
+  }
+  return branchOid;
 }
 
 /**
@@ -378,9 +403,10 @@ function parseGitDirAndHeadTree(raw: string): { gitDir: string; headTree: string
  * Trees are content-addressed, so identical states re-use the same object, and dangling ones are
  * exactly what `git gc` prunes — consumers must treat a missing tree as "snapshot expired".
  *
- * Fast path: when a read-only `--no-optional-locks status --porcelain=v1` confirms zero staged,
- * unstaged, submodule, or non-ignored untracked changes against a valid `HEAD^{tree}`, return
- * `HEAD^{tree}` directly without copying `.git/index` or running `add -A` / `write-tree`.
+ * Fast path: when a read-only `--no-optional-locks status --porcelain=v2 --branch` confirms zero
+ * staged, unstaged, submodule, or non-ignored untracked changes against the exact same `HEAD`
+ * commit whose `HEAD^{tree}` we resolved, return `HEAD^{tree}` directly without copying
+ * `.git/index` or running `add -A` / `write-tree`.
  */
 export async function captureWorktreeTree(
   cwd: string,
@@ -392,28 +418,30 @@ export async function captureWorktreeTree(
   if (!options?.skipCleanFastPath) {
     const statusPromise = git(
       cwd,
-      ["--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=normal", "--ignore-submodules=none", "--no-renames"],
+      ["--no-optional-locks", "status", "--porcelain=v2", "--branch", "--untracked-files=normal", "--ignore-submodules=none", "--no-renames"],
       { timeoutMs: SNAPSHOT_TIMEOUT_MS },
     ).then((stdout) => ({ ok: true as const, stdout }), () => ({ ok: false as const, stdout: "" }));
 
     if (gitDir) {
       const [headTreeRaw, status] = await Promise.all([
-        gitSoft(cwd, ["rev-parse", "--verify", "--quiet", "HEAD^{tree}"]),
+        gitSoft(cwd, ["rev-parse", "HEAD", "HEAD^{tree}"]),
         statusPromise,
       ]);
-      const headTree = headTreeRaw.trim();
-      if (status.ok && status.stdout === "" && GIT_OID_RE.test(headTree)) {
-        return headTree;
+      const parsed = parseHeadAndTree(headTreeRaw);
+      const cleanStatusHead = status.ok ? parseCleanStatusV2Head(status.stdout) : null;
+      if (parsed && cleanStatusHead !== null && cleanStatusHead === parsed.head) {
+        return parsed.headTree;
       }
     } else {
       const [revParseRaw, status] = await Promise.all([
-        gitSoft(cwd, ["rev-parse", "--absolute-git-dir", "HEAD^{tree}"]),
+        gitSoft(cwd, ["rev-parse", "--absolute-git-dir", "HEAD", "HEAD^{tree}"]),
         statusPromise,
       ]);
-      const parsed = parseGitDirAndHeadTree(revParseRaw);
+      const parsed = parseGitDirHeadAndTree(revParseRaw);
       if (parsed) {
         gitDir = parsed.gitDir;
-        if (status.ok && status.stdout === "") {
+        const cleanStatusHead = status.ok ? parseCleanStatusV2Head(status.stdout) : null;
+        if (cleanStatusHead !== null && cleanStatusHead === parsed.head) {
           return parsed.headTree;
         }
       } else {

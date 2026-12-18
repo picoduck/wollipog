@@ -754,8 +754,10 @@ test("verifyWorktreeCheckoutPresent falls back to Git when HEAD uses the reftabl
       queueMicrotask(() => {
         if (args.includes("--symbolic-full-name")) {
           callback(null, `${wt}\n${gitDir}\nrefs/heads/fix/reftable-sim\n`, "");
+        } else if (args[0] === "for-each-ref") {
+          callback(null, `refs/worktree/wollipog-rollback/${proof}\n`, "");
         } else {
-          callback(null, `${head}\n${head}\n`, "");
+          callback(null, `${head}\n`, "");
         }
       });
       return { stdin: null } as ChildProcess;
@@ -866,4 +868,147 @@ test("fetchRemoteDefaultBase caps a timed-out tracking-ref probe so fallback git
   assert.deepEqual(result, { ref: "origin/main", branch: "main" });
   assert.equal(fetchCalled, 1, "fallback git fetch must run after a timed-out local tracking-ref probe");
   assert.ok(elapsed <= 200, `combined lookup + probe + fetch budget exceeded at ${elapsed} ms`);
+});
+
+test("requestWorktree does not pair clean status from commit A with commit B's tree when branch moves mid-snapshot", { skip: !HAVE_GIT }, async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-5226-split-head-"));
+  const repo = join(root, "repo");
+  let manager: SessionManager | undefined;
+  try {
+    await initRepo(repo);
+    const commitA = (await git(repo, "rev-parse", "HEAD")).trim();
+    const treeA = (await git(repo, "rev-parse", "HEAD^{tree}")).trim();
+    writeFileSync(join(repo, "tracked.txt"), "commit B content\n");
+    await git(repo, "add", "tracked.txt");
+    await git(repo, "commit", "-qm", "commit B");
+    const commitB = (await git(repo, "rev-parse", "HEAD")).trim();
+    const treeB = (await git(repo, "rev-parse", "HEAD^{tree}")).trim();
+    assert.notEqual(treeA, treeB);
+
+    const harness = createSessionHarness(root, repo);
+    manager = harness.manager;
+
+    // Gate the snapshot's `rev-parse --absolute-git-dir HEAD HEAD^{tree}` until clean `status`
+    // finishes on commit A and we advance the branch ref in the primary repo to commit B.
+    let releaseRevParse!: () => void;
+    const revParseGate = new Promise<void>((resolve) => { releaseRevParse = resolve; });
+    let intercepted = false;
+    const wrapped = ((
+      file: string,
+      args?: readonly string[] | ExecFileOptions | ((...cbArgs: unknown[]) => void),
+      options?: ExecFileOptions | ((...cbArgs: unknown[]) => void),
+      callback?: (...cbArgs: unknown[]) => void,
+    ) => {
+      const cwd = Array.isArray(args) && typeof options === "object" && options ? String(options.cwd ?? "") : "";
+      const cb = (typeof callback === "function" ? callback : typeof options === "function" ? options : undefined) as ((...cbArgs: unknown[]) => void) | undefined;
+      const opts = (typeof options === "object" ? options : {}) as ExecFileOptions;
+      if (file === "git" && Array.isArray(args) && cwd && cwd !== repo && !intercepted &&
+          args[0] === "rev-parse" && args.includes("HEAD^{tree}")) {
+        void revParseGate.then(() => realExecFile(file, args, opts, cb as never));
+        return { stdin: null } as ChildProcess;
+      }
+      if (file === "git" && Array.isArray(args) && cwd && cwd !== repo && !intercepted && args.includes("status")) {
+        intercepted = true;
+        return realExecFile(file, args, opts, (error, stdout, stderr) => {
+          if (error) {
+            releaseRevParse();
+            cb?.(error, stdout, stderr);
+            return;
+          }
+          void git(repo, "update-ref", "refs/heads/fix/split-head", commitB).then(
+            () => {
+              releaseRevParse();
+              cb?.(null, stdout, stderr);
+            },
+            (err) => {
+              releaseRevParse();
+              cb?.(err, stdout, stderr);
+            },
+          );
+        });
+      }
+      if (Array.isArray(args)) {
+        if (typeof options === "function") return realExecFile(file, args, options as never);
+        return realExecFile(file, args, options as ExecFileOptions, callback as never);
+      }
+      if (typeof args === "function") return realExecFile(file, args as never);
+      return realExecFile(file, args as ExecFileOptions, options as never);
+    }) as typeof childProcess.execFile;
+    t.mock.method(childProcess, "execFile", wrapped);
+    syncBuiltinESMExports();
+    t.after(() => {
+      releaseRevParse?.();
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    });
+
+    const created = await manager.requestWorktree(harness.sessionId, { baseRef: commitA, branch: "fix/split-head" });
+    assert.equal(intercepted, true);
+    const savedBaseTree = harness.store.readMeta(harness.sessionId)?.lastTurnBaseTree;
+    assert.equal(savedBaseTree, treeA, "activation must save commit A's actual working files, never commit B's tree");
+    assert.equal(readFileSync(join(created.worktree.path, "tracked.txt"), "utf8"), "baseline\n");
+  } finally {
+    manager?.shutdownAll();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("verifyWorktreeCheckoutPresent rejects a shared tag matching the rollback proof ref name", { skip: !HAVE_GIT }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-5226-shared-tag-proof-"));
+  const repo = join(root, "repo");
+  const wt = join(root, "linked");
+  try {
+    await initRepo(repo);
+    await git(repo, "worktree", "add", "-qb", "fix/tag-proof", wt);
+    const gitDir = (await git(wt, "rev-parse", "--absolute-git-dir")).trim();
+    const head = (await git(wt, "rev-parse", "HEAD")).trim();
+    const token = "shared-tag-token";
+    // Create ONLY a shared tag whose short name equals the per-worktree proof ref path (no real
+    // per-worktree proof exists in `refs/worktree/wollipog-rollback/<token>`).
+    await git(repo, "tag", `refs/worktree/wollipog-rollback/${token}`, "HEAD");
+
+    await assert.rejects(
+      verifyWorktreeCheckoutPresent(wt, {
+        gitDir,
+        head,
+        branch: "fix/tag-proof",
+        rollbackProof: token,
+      }),
+      /changed before activation/u,
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("verifyWorktreeCheckoutPresent fails promptly instead of hanging when a ref path is replaced by a FIFO", { skip: !HAVE_GIT || process.platform === "win32" }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-5226-fifo-proof-"));
+  const repo = join(root, "repo");
+  const wt = join(root, "linked");
+  try {
+    await initRepo(repo);
+    await git(repo, "worktree", "add", "-qb", "fix/fifo-proof", wt);
+    const gitDir = (await git(wt, "rev-parse", "--absolute-git-dir")).trim();
+    const head = (await git(wt, "rev-parse", "HEAD")).trim();
+    const token = "fifo-token";
+    await git(wt, "update-ref", `refs/worktree/wollipog-rollback/${token}`, "HEAD");
+    const proofFile = join(gitDir, "refs", "worktree", "wollipog-rollback", token);
+    rmSync(proofFile);
+    await new Promise<void>((resolve, reject) => {
+      realExecFile("mkfifo", [proofFile], (error) => (error ? reject(error) : resolve()));
+    });
+
+    const outcome = await Promise.race([
+      verifyWorktreeCheckoutPresent(wt, {
+        gitDir,
+        head,
+        branch: "fix/fifo-proof",
+        rollbackProof: token,
+      }).then(() => "resolved" as const, () => "rejected" as const),
+      new Promise<"timed_out">((resolve) => setTimeout(() => resolve("timed_out"), 2_000)),
+    ]);
+    assert.equal(outcome, "rejected", "FIFO in place of rollback proof must fail promptly without hanging");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
