@@ -62,7 +62,7 @@ import { destination, encodeResourceId, type AttentionTarget, type SessionsTab }
 import { useApi } from "../api-context.js";
 import { useFeedback, type ConfirmationOptions } from "./FeedbackProvider.js";
 import { InboxList, type InboxListEntry } from "./InboxList.js";
-import { CreateProjectDialog } from "./CreateProjectDialog.js";
+import { LazyDialogBoundary } from "./LazyDialogBoundary.js";
 import { ProjectSplitMenu, type ProjectSplitActionsProps } from "./ProjectSplitMenu.js";
 import type { PreviewForkControls, SessionDetailProps } from "./SessionDetail.js";
 import { useStableCallbacks } from "./stable-callbacks.js";
@@ -132,6 +132,8 @@ function loadSessionDetailModule(): Promise<typeof import("./SessionDetail.js")>
   return sessionDetailModule;
 }
 const SessionDetail = lazy(() => loadSessionDetailModule().then((module) => ({ default: module.SessionDetail })));
+// Opened only on demand, so it stays out of the Inbox entry budget (#5222).
+const CreateProjectDialog = lazy(() => import("./CreateProjectDialog.js").then(module => ({ default: module.CreateProjectDialog })));
 const CampaignClosureReports = lazy(() => import("./CampaignClosureReports.js").then(module => ({ default: module.CampaignClosureReports })));
 const HistoricalEvidenceAccess = lazy(() => import("./HistoricalEvidenceAccess.js").then(module => ({ default: module.HistoricalEvidenceAccess })));
 
@@ -2437,16 +2439,18 @@ export function InboxView({
         </>
       )}
       {creatingProject && (
-        <CreateProjectDialog
-          accessScopeManagementSupported={accessScopeManagementSupported}
-          retrySupported={projectCreationRetrySupported}
-          projects={allProjects}
-          onClose={() => setCreatingProject(false)}
-          onCreated={(project) => {
-            setCreatingProject(false);
-            showToast(`Created ${project.name}.`);
-          }}
-        />
+        <LazyDialogBoundary title="New Project" onClose={() => setCreatingProject(false)}>
+          <CreateProjectDialog
+            accessScopeManagementSupported={accessScopeManagementSupported}
+            retrySupported={projectCreationRetrySupported}
+            projects={allProjects}
+            onClose={() => setCreatingProject(false)}
+            onCreated={(project) => {
+              setCreatingProject(false);
+              showToast(`Created ${project.name}.`);
+            }}
+          />
+        </LazyDialogBoundary>
       )}
       {sessionMenu && menuSession && (
         <SessionContextMenu

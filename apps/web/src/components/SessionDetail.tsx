@@ -143,7 +143,7 @@ import { isTimelineSessionActive } from "../timeline-clock.js";
 import { RightPanel, type RightPanelState } from "./RightPanel.js";
 import { useDiffFileFocus } from "../review-focus.js";
 import { useCampaignStatusAvailability } from "./useCampaignStatus.js";
-import { useGitStatus, useGitSummary } from "./useGitStatus.js";
+import { useGitStatus, useGitSummary, type GitSummary } from "./useGitStatus.js";
 import { attachImageDescription, attachmentFileName, attachmentKey, ComposerAttachments, describeAttachmentProblem, modelRefusesImagesSentence, ReadonlyReferenceChip, usePastedImages, type AttachmentProblem } from "./images.js";
 import { PromptImageView } from "./PromptImageView.js";
 import { WorkspaceReferenceDialog } from "./WorkspaceReferenceDialog.js";
@@ -2372,11 +2372,16 @@ function SessionDetailLoaded({
   // container query lays that out; this mirrors it, so the toggle, focus and scrim agree. A body
   // with no layout (width 0) reports nothing.
   const setDetailBody = useBodyWidth(pinnedSummary?.reportBodyWidth);
+  // Status and summary each wait on the other's first read, so opening a session never runs its
+  // local repository read twice at once (#5222). The summary is declared after the status reader.
+  const summaryFirstSettledRef = useRef<GitSummary["whenFirstSettled"]>(undefined);
+  const summaryFirstSettled = useCallback(() => summaryFirstSettledRef.current?.(), []);
   const git = useGitStatus(
     gitConsumerSession,
     runnerOnline,
     richGitSupported,
     recoveryGeneration,
+    summaryFirstSettled,
   );
   const gitSummary = useGitSummary(
     summaryConsumerSession,
@@ -2386,6 +2391,7 @@ function SessionDetailLoaded({
     recoveryGeneration,
     git.whenSettled,
   );
+  summaryFirstSettledRef.current = gitSummary.whenFirstSettled;
   const gitPresentation = useMemo(() => deriveGitPresentation({
     runnerOnline,
     worktreePath: session.worktreePath,

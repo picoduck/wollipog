@@ -95,9 +95,13 @@ function Harness({
   sequenced?: boolean;
   onState: (state: HarnessState) => void;
 }) {
-  const git = useGitStatus(value, online, rich, reconnect);
+  // Wired as SessionDetail wires them: each waits on the other's first read.
+  const summaryFirstSettled = React.useRef<GitSummary["whenFirstSettled"]>(undefined);
+  const beforeStatus = React.useCallback(() => summaryFirstSettled.current?.(), []);
+  const git = useGitStatus(value, online, rich, reconnect, sequenced ? beforeStatus : undefined);
   const gitSummary = useGitSummary(value, online, rich, git.mutationRevision, reconnect,
     sequenced ? git.whenSettled : undefined);
+  summaryFirstSettled.current = gitSummary.whenFirstSettled;
   onState({ status: git, summary: gitSummary });
   return (
     <div>
@@ -927,6 +931,29 @@ test("opening a session starts its summary only after its paired status read set
     assert.equal(log.filter((entry) => entry === "summary start").length, 1);
     await settleNext("summary");
     assert.equal(pending.length, 0);
+
+    // A boundary after the first summary started, before it settled, waits for that summary: its
+    // status read follows it, and the boundary's summary follows that status read.
+    log.length = 0;
+    await act(async () => render(2, "sixth"));
+    await settleNext("status");
+    assert.deepEqual(log, ["status start", "status end", "summary start"]);
+    await act(async () => render(3, "sixth"));
+    assert.deepEqual(log, ["status start", "status end", "summary start"],
+      "no status read beside the first summary");
+    await settleNext("summary");
+    assert.deepEqual(log.slice(3), ["summary end", "status start"]);
+    await settleNext("status");
+    assert.deepEqual(log.slice(3), ["summary end", "status start", "status end", "summary start"]);
+    await settleNext("summary");
+    assert.equal(pending.length, 0);
+    let overlap = 0;
+    let running = 0;
+    for (const entry of log) {
+      running += entry.endsWith("start") ? 1 : -1;
+      overlap = Math.max(overlap, running);
+    }
+    assert.equal(overlap, 1, "the session's reads never ran at once");
   } finally {
     await act(async () => root.unmount());
     container.remove();

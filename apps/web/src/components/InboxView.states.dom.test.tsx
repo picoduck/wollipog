@@ -288,8 +288,23 @@ test("with zero sessions the page shows one first-run state, and the header no N
   assertNoDomNode(headerNewSession(container), "the header hides the New Session the state offers");
   await act(async () => { newSession.click(); });
   assert.equal(created.length, 1);
-  await act(async () => { state.querySelector<HTMLButtonElement>(".actions .btn.lg:not(.primary)")!.click(); });
+  const newProject = state.querySelector<HTMLButtonElement>(".actions .btn.lg:not(.primary)")!;
+  newProject.focus();
+  await act(async () => { newProject.click(); });
   assert.ok(domWindow.document.querySelector('[role="dialog"]'), "New Project… opens Create Project");
+  // Its code loads on demand (#5222): the loaded form replaces the loading dialog, and dismissing it
+  // returns focus to the opener.
+  let cancel: HTMLButtonElement | undefined;
+  for (let attempt = 0; attempt < 100 && !cancel; attempt++) {
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
+    cancel = [...container.ownerDocument.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')]
+      .find((button) => button.textContent?.trim() === "Cancel");
+  }
+  assert.ok(cancel, "the New Project form loads");
+  assert.ok(domWindow.document.querySelector('[role="dialog"] input'), "with its fields");
+  await act(async () => { cancel!.click(); });
+  assertNoDomNode(domWindow.document.querySelector('[role="dialog"]'), "Cancel closes it");
+  assert.equal(domWindow.document.activeElement, newProject, "focus returns to New Project…");
 });
 
 test("a Project with no sessions offers New Session Here in that Project", async () => {

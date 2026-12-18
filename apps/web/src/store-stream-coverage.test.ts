@@ -3,7 +3,7 @@ import { test } from "node:test";
 import type { ControlPlaneToUi, SessionEvent, SessionView } from "@wollipog/protocol";
 import { Store } from "./store.js";
 
-// #5222: a subscription acknowledgement certifies, for each session it newly added, the latest
+// #5222: a subscription acknowledgement certifies, for each session it accepted, the latest
 // persisted seq at the moment it was applied. Every later event arrives live, so a read that
 // already reaches the certificate has nothing left to fetch.
 
@@ -48,15 +48,19 @@ test("the snapshot capability and each acknowledgement's certificate are recorde
   assert.equal(onlineStore({}).store.getState().subscriptionCoverageSupported, false);
 });
 
-test("a kept session keeps its certificate, a dropped one loses it, and an outage clears all", () => {
+test("each acknowledgement replaces every certificate, and an outage clears all", () => {
   const { store } = onlineStore();
   acknowledge(store, 1, ["s1"], [{ sessionId: "s1", eventEpoch: 2, throughSeq: 40 }]);
-  // The control plane certifies only sessions it newly adds; s1's stream never paused.
-  acknowledge(store, 2, ["s1", "s2"], [{ sessionId: "s2", eventEpoch: 0, throughSeq: 3 }]);
-  assert.equal(store.streamCoverageThrough("s1", 2), 40);
+  // The control plane certifies every session it accepts, kept ones included.
+  acknowledge(store, 2, ["s1", "s2"], [
+    { sessionId: "s1", eventEpoch: 2, throughSeq: 44 }, { sessionId: "s2", eventEpoch: 0, throughSeq: 3 },
+  ]);
+  assert.equal(store.streamCoverageThrough("s1", 2), 44);
   assert.equal(store.streamCoverageThrough("s2", 0), 3);
-  acknowledge(store, 3, ["s2"]);
-  assert.equal(store.streamCoverageThrough("s1", 2), undefined, "a dropped stream is no longer continuous");
+  acknowledge(store, 3, ["s1", "s2"], [{ sessionId: "s2", eventEpoch: 0, throughSeq: 3 }]);
+  assert.equal(store.streamCoverageThrough("s1", 2), undefined, "an accepted session without a certificate has none");
+  acknowledge(store, 4, ["s2"], [{ sessionId: "s2", eventEpoch: 0, throughSeq: 3 }]);
+  assert.equal(store.getState().streamCoverage.has("s1"), false, "a dropped stream is no longer continuous");
   store.dispatch({ type: "conn", conn: "offline" });
   assert.equal(store.getState().streamCoverage.size, 0);
   store.dispatch({ type: "conn", conn: "online" });
@@ -70,6 +74,22 @@ test("an acknowledgement for a superseded revision does not certify anything", (
   message(store, { type: "session_subscriptions_applied", revision: 1, sessionIds: ["s1"],
     coverage: [{ sessionId: "s1", eventEpoch: 2, throughSeq: 40 }] });
   assert.equal(store.streamCoverageThrough("s1", 2), undefined);
+  // The superseding acknowledgement certifies the kept session itself.
+  message(store, { type: "session_subscriptions_applied", revision: 2, sessionIds: ["s1"],
+    coverage: [{ sessionId: "s1", eventEpoch: 2, throughSeq: 41 }] });
+  assert.equal(store.streamCoverageThrough("s1", 2), 41);
+});
+
+test("an event the store drops for a session nobody reads revokes its certificate", () => {
+  const { store } = onlineStore();
+  acknowledge(store, 1, ["s1", "s2"], [
+    { sessionId: "s1", eventEpoch: 2, throughSeq: 40 }, { sessionId: "s2", eventEpoch: 0, throughSeq: 3 },
+  ]);
+  // s2 is subscribed (an Inbox row) but neither viewed nor holding events, so its event is dropped.
+  message(store, { type: "session_event", event: { ...event(4), sessionId: "s2" } });
+  assert.equal(store.getState().events.has("s2"), false);
+  assert.equal(store.streamCoverageThrough("s2", 0), undefined, "seq 4 reached the socket but not the store");
+  assert.equal(store.streamCoverageThrough("s1", 2), 40);
 });
 
 test("a complete opening read before the certificate reports exactly the range it missed", () => {
@@ -109,6 +129,20 @@ test("a provisional opening that already reaches the certificate needs no acknow
   // A later live event continues from the certificate.
   message(store, { type: "session_event", event: event(13) });
   assert.deepEqual(store.getState().events.get("s1")!.map((row) => row.seq), [10, 11, 12, 13]);
+});
+
+test("a control plane that certifies coverage but vouched for none leaves the opening's tail to a forward read", () => {
+  const { store, generation } = onlineStore();
+  store.beginEventHistoryLoad("s1", 2, -1, generation);
+  store.loadTurnStartWindow("s1", { events: [userEvent(10), event(11)], eventEpoch: 2, turnStartSeq: 10, nextAfter: 11,
+    tailSeq: 11, hasMoreLater: false, hasMoreOlder: false, turnAligned: true, cacheComplete: true }, -1, generation);
+  // Its cache was still hydrating, so the acknowledgement carries no certificate for s1.
+  acknowledge(store, 1, ["s1"]);
+  store.beginEventHistoryLoad("s1", 2, 1, generation);
+  store.loadTurnStartWindow("s1", { events: [userEvent(10), event(11)], eventEpoch: 2, turnStartSeq: 10, nextAfter: 11,
+    tailSeq: 11, hasMoreLater: false, hasMoreOlder: false, turnAligned: true, cacheComplete: true }, 1, generation);
+  assert.equal(store.streamCoverageThrough("s1", 2), undefined);
+  assert.equal(store.streamCoverageGapAfter("s1", 2), 11, "nothing vouches for what follows seq 11");
 });
 
 test("without a certificate nothing is reported covered", () => {

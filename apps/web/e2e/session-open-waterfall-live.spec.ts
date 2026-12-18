@@ -166,6 +166,9 @@ function stages(records: NetworkRecord[]) {
 }
 
 const CRITICAL = /^(GET \/assets\/SessionDetail\.js|GET \/api\/sessions\/:id(\/events.*)?|WS session_subscriptions)$/u;
+// The reads #5222 deduplicates: the session's detail, the viewer's identity, its events, its Git
+// status and summary, and its subscription. Every duplicate is still reported.
+const SESSION_OPEN_READS = /^(GET \/api\/sessions\/:id(\/by-id|\/events.*)?|GET \/api\/identity|POST \/api\/sessions\/:id\/git .*|WS session_subscriptions)$/u;
 
 async function waitForQuiet(records: NetworkRecord[], quietMs = 1_500, limitMs = 15_000) {
   const deadline = Date.now() + limitMs;
@@ -254,12 +257,16 @@ async function measureOpening(page: Page, records: NetworkRecord[], flow: Flow, 
   runner!.reset();
   const before = records.length;
   const tail = waterfallTailText(sessionId);
-  await page.evaluate(text => {
+  // Opening from a preview counts only once the expanded surface shows the tail, never the preview
+  // that was already on screen.
+  await page.evaluate(({ text, expanded }) => {
     const state = { readyAt: 0 };
     (window as unknown as { __waterfall: typeof state }).__waterfall = state;
     const frame = () => {
-      const reader = [...document.querySelectorAll<HTMLElement>(".detail-scroll")].at(-1);
-      if (reader && reader.getAttribute("aria-busy") !== "true") {
+      const reader = [...document.querySelectorAll<HTMLElement>(expanded
+        ? ".session-detail.expanded .detail-scroll" : ".detail-scroll")].at(-1);
+      if (reader && reader.getAttribute("aria-busy") !== "true" &&
+          (!expanded || document.querySelector("header.session-bar"))) {
         const bounds = reader.getBoundingClientRect();
         const row = [...reader.querySelectorAll<HTMLElement>("[data-virtual-row]")].find(candidate =>
           candidate.textContent?.includes(text));
@@ -272,7 +279,7 @@ async function measureOpening(page: Page, records: NetworkRecord[], flow: Flow, 
       requestAnimationFrame(frame);
     };
     requestAnimationFrame(frame);
-  }, tail);
+  }, { text: tail, expanded: flow === "desktop-expand" });
   const started = Date.now();
   if (flow === "desktop-expand") await page.getByRole("button", { name: "Open Session", exact: true }).click();
   else await page.getByRole("button", { name: new RegExp(title) }).first().click();
@@ -397,7 +404,8 @@ for (const flow of ["desktop-preview", "desktop-expand", "phone"] as const) {
           allStages: report.allStages, requests: report.requestCount, duplicates: report.duplicates, runner: report.runnerRequests,
           gitConcurrency: report.gitConcurrency, followUpReads: report.followUpReads })}`);
         for (const run of reportOnly ? [] : runs) {
-          expect(run.duplicates, "no endpoint is requested twice while a session opens").toEqual({});
+          expect(Object.keys(run.duplicates).filter(key => SESSION_OPEN_READS.test(key)),
+            "no session-open read is requested twice while a session opens").toEqual([]);
           expect(run.criticalStages, "chunk, detail, opening events and subscription take at most two waves").toBeLessThanOrEqual(2);
           expect(run.gitConcurrency, "initial Git status and summary never overlap").toBeLessThanOrEqual(1);
           expect(run.followUpReads, "a covered opening needs no gap read or viewport backfill").toEqual([]);

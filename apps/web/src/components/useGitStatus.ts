@@ -62,8 +62,9 @@ export interface GitStatus {
   /** Changes for imperative status refreshes and mutation-carried status, so the richer summary
    * follows Review actions without duplicating its ordinary paired mount request. */
   mutationRevision: number;
-  /** Settles when no status read is in flight. A session's first summary waits on it, so opening
-   * a session never runs the same local repository read twice on the runner at once (#5222). */
+  /** Settles when no status read is in flight or waiting to start. A session's first summary waits
+   * on it, so opening a session never runs the same local repository read twice on the runner at
+   * once (#5222). */
   whenSettled?: () => Promise<void>;
 }
 
@@ -76,6 +77,9 @@ export interface GitSummary {
   error: string | null;
   errorCode: string | null;
   refresh: () => Promise<void>;
+  /** The session's first summary while it is in flight; undefined once a summary has settled or
+   * while none is running. The paired status reader waits on it at a lifecycle boundary (#5222). */
+  whenFirstSettled?: () => Promise<void> | undefined;
 }
 
 /**
@@ -91,8 +95,15 @@ export function useGitStatus(
   runnerOnline: boolean,
   richGitSupported = false,
   reconnectRevision = 0,
+  /** The paired summary's first read while in flight; a lifecycle status read starts after it. */
+  beforeStatus?: () => Promise<void> | undefined,
 ): GitStatus {
   const api = useApi();
+  const beforeStatusRef = useRef(beforeStatus);
+  beforeStatusRef.current = beforeStatus;
+  // Counts lifecycle reads, so one waiting on the summary knows a newer boundary superseded it.
+  const issuedStatusRef = useRef(0);
+  const deferredStatusRef = useRef<Promise<void> | null>(null);
   const sessionId = session?.id ?? "";
   const worktreePath = session?.worktreePath ?? null;
   const readable = Boolean(session && (worktreePath || richGitSupported));
@@ -290,7 +301,25 @@ export function useGitStatus(
     );
     if (enteredActiveWithoutAnotherBoundary) return;
     const background = read.sessionId === sessionId && read.settled;
-    void requestStatus(true, background);
+    const issued = ++issuedStatusRef.current;
+    deferredStatusRef.current = null;
+    // A boundary that lands while the session's first summary is still running would otherwise
+    // run a second local repository read beside it; start this one when that summary settles
+    // (#5222). A newer boundary, or a change of session, worktree or availability, drops it.
+    const summaryRead = beforeStatusRef.current?.();
+    if (!summaryRead) {
+      void requestStatus(true, background);
+      return;
+    }
+    const deferred: Promise<void> = summaryRead.catch(() => undefined).then(() => {
+      const latest = lifecycleRef.current;
+      if (!mountedRef.current || issuedStatusRef.current !== issued || !latest?.enabled ||
+          latest.sessionId !== sessionId || latest.worktreePath !== worktreePath) return;
+      return requestStatus(true, background);
+    }).finally(() => {
+      if (deferredStatusRef.current === deferred) deferredStatusRef.current = null;
+    });
+    deferredStatusRef.current = deferred;
   }, [enabled, reconnectRevision, requestStatus, sessionId, turnActive, worktreePath]);
 
   // A single timeout is owned only while this rich session is online, idle, and visible.
@@ -365,7 +394,7 @@ export function useGitStatus(
     resetPollWindow();
   }, [resetPollWindow, sessionId]);
 
-  const whenSettled = useCallback(() => inFlightRef.current ?? Promise.resolve(), []);
+  const whenSettled = useCallback(() => deferredStatusRef.current ?? inFlightRef.current ?? Promise.resolve(), []);
 
   const current = read.sessionId === sessionId ? read : emptyRead<GitStatusInfo>(sessionId);
   return useMemo(
@@ -522,6 +551,12 @@ export function useGitSummary(
     () => requestSummary(false),
     [requestSummary],
   );
+  const firstSettledRef = useRef(false);
+  firstSettledRef.current = read.sessionId === sessionId && read.settled;
+  const whenFirstSettled = useCallback(
+    () => firstSettledRef.current ? undefined : inFlightRef.current ?? undefined,
+    [],
+  );
 
   useEffect(() => {
     if (!enabled) {
@@ -592,7 +627,8 @@ export function useGitSummary(
       error: current.error,
       errorCode: current.errorCode,
       refresh,
+      whenFirstSettled,
     }),
-    [current, refresh],
+    [current, refresh, whenFirstSettled],
   );
 }

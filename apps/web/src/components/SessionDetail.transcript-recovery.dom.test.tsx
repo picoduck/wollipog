@@ -451,14 +451,16 @@ for (const certified of [30, 33, null]) test(`a provisional opening then an ackn
   } finally { await unmountFixture(fixture); }
 });
 
-test("an opening served before its subscription applied reads forward the range it missed (#5222)", async () => {
+for (const certified of [true, false]) test(`an opening served before its subscription applied reads forward the range it missed${certified ? "" : " when no certificate vouches for it"} (#5222)`, async () => {
   const pages = pageController();
   let release!: (page: SessionEventsResponse) => void;
   let openings = 0;
-  const fixture = await mountFixture(pages, 0, { acknowledgeSubscription: false,
+  const fixture = await mountFixture(pages, 0, { acknowledgeSubscription: false, subscriptionCoverage: true,
     client: { getSessionTurnStartPage: () => { openings++; return new Promise(resolve => { release = resolve; }); } } });
   try {
-    await acknowledge(fixture, [{ sessionId: fixture.sessionId, eventEpoch: 0, throughSeq: 34 }]);
+    // Without a certificate (the control plane's cache was still hydrating) nothing says where the
+    // stream resumed, so the opening's tail is still followed by a forward read.
+    await acknowledge(fixture, certified ? [{ sessionId: fixture.sessionId, eventEpoch: 0, throughSeq: 34 }] : undefined);
     await act(async () => release(completeOpening(fixture.sessionId, 30)));
     await flushAsyncWork();
     assert.equal(openings, 1, "the acknowledged owner shares the opening already in flight");
@@ -745,6 +747,7 @@ async function mountFixture(
     acknowledgeSubscription = true,
     strictMode = false,
     initialSnapshot = true,
+    subscriptionCoverage = false,
   }: {
     pinnedOpen?: boolean;
     pendingQuestion?: boolean;
@@ -757,6 +760,7 @@ async function mountFixture(
     acknowledgeSubscription?: boolean;
     strictMode?: boolean;
     initialSnapshot?: boolean;
+    subscriptionCoverage?: boolean;
   } = {},
 ): Promise<Fixture> {
   fixtureSequence += 1;
@@ -886,6 +890,7 @@ async function mountFixture(
         paginatedSessionHistory: false,
         currentTurnOpening: clientOverrides?.getSessionTurnStartPage !== undefined,
         projects: true,
+        ...(subscriptionCoverage ? { subscriptionCoverage: true } : {}),
       },
       runners: [runner],
       boxes: [],

@@ -1014,7 +1014,7 @@ test("subscription replacement is acknowledged in writer order and revisions are
   assert.equal(sent.length, 1, "a stale replacement is never acknowledged");
 });
 
-test("subscription acknowledgement certifies stream coverage only for newly added sessions (#5222)", () => {
+test("every subscription acknowledgement certifies stream coverage for each accepted session (#5222)", () => {
   const reads: string[] = [];
   const db = {
     ...snapshotDb,
@@ -1035,16 +1035,18 @@ test("subscription acknowledgement certifies stream coverage only for newly adde
     coverage: [{ sessionId: "s1", eventEpoch: 3, throughSeq: 41 }],
   });
   reads.length = 0;
+  // A kept session is certified again: a reader that ignored the first acknowledgement as
+  // superseded still learns its coverage from this one.
   hub.setUiSessionSubscriptions(socket, 2, ["s1", "s2"], 101);
-  assert.deepEqual(reads, ["s2"], "an uninterrupted stream needs no new certificate");
+  assert.deepEqual(reads, ["s1", "s2"]);
   assert.deepEqual(JSON.parse(sent.at(-1)!), {
     type: "session_subscriptions_applied", revision: 2, sessionIds: ["s1", "s2"],
-    coverage: [{ sessionId: "s2", eventEpoch: 3, throughSeq: 7 }],
+    coverage: [{ sessionId: "s1", eventEpoch: 3, throughSeq: 41 }, { sessionId: "s2", eventEpoch: 3, throughSeq: 7 }],
   });
-  hub.setUiSessionSubscriptions(socket, 3, ["s1", "s2"], 102);
+  hub.setUiSessionSubscriptions(socket, 3, ["missing"], 102);
   assert.deepEqual(JSON.parse(sent.at(-1)!), {
-    type: "session_subscriptions_applied", revision: 3, sessionIds: ["s1", "s2"],
-  });
+    type: "session_subscriptions_applied", revision: 3, sessionIds: ["missing"],
+  }, "a session without a certificate is acknowledged without coverage");
 });
 
 test("subscription admission bounds repeated authorization work per caller", () => {

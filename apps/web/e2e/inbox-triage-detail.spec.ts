@@ -14,7 +14,7 @@ async function fixture(page: Page) {
   // The Inbox starts the reader's first reads alongside its code (#5222); they are part of the same
   // hydration lifecycle, so they are isolated with it.
   await page.route("**/src/session-open-prefetch.ts*", (route) => route.fulfill({
-    contentType: "application/javascript", body: "export function primeSessionOpen() {}",
+    contentType: "application/javascript", body: "export function primeSessionOpen() {}\nexport function clearPrimedSessionOpens() {}",
   }));
   await page.route("**/__inbox-triage-detail/*", async (route) => {
     const id = decodeURIComponent(new URL(route.request().url()).pathname.split("/").at(-1)!);

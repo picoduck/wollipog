@@ -788,20 +788,19 @@ function invalidateRecoveryCursor(
 export interface StreamCoverage { eventEpoch: number; throughSeq: number }
 const EMPTY_STREAM_COVERAGE: ReadonlyMap<string, StreamCoverage> = new Map();
 
-/** An acknowledgement certifies the sessions it newly added. Sessions it kept retain their earlier
- * certificate because their stream never paused; sessions it dropped lose theirs. */
+/** The current acknowledgement certifies every accepted session it can vouch for, so its
+ * certificates replace all earlier ones: a session it accepts without one has none. */
 function acknowledgedStreamCoverage(
-  previous: ReadonlyMap<string, StreamCoverage>,
   accepted: ReadonlySet<string>,
   certified: readonly UiSessionSubscriptionCoverage[] | undefined,
 ): ReadonlyMap<string, StreamCoverage> {
-  const next = new Map([...previous].filter(([sessionId]) => accepted.has(sessionId)));
+  const next = new Map<string, StreamCoverage>();
   for (const entry of Array.isArray(certified) ? certified : []) {
     if (!accepted.has(entry?.sessionId) || !Number.isSafeInteger(entry.eventEpoch) || entry.eventEpoch < 0 ||
         !Number.isSafeInteger(entry.throughSeq) || entry.throughSeq < 0) continue;
     next.set(entry.sessionId, { eventEpoch: entry.eventEpoch, throughSeq: entry.throughSeq });
   }
-  return next.size || previous.size ? next : EMPTY_STREAM_COVERAGE;
+  return next.size ? next : EMPTY_STREAM_COVERAGE;
 }
 
 /** Record which slice a bounded opening-window page loaded. Forward gap-fill pages carry no window
@@ -1373,7 +1372,7 @@ function reducer(state: State, action: Action): State {
             },
             streamRecoveryCursors: new Map([...pending.cursors].filter(([sessionId]) => accepted.has(sessionId))),
             pendingStreamRecovery: null,
-            streamCoverage: acknowledgedStreamCoverage(state.streamCoverage, accepted, msg.coverage),
+            streamCoverage: acknowledgedStreamCoverage(accepted, msg.coverage),
           };
           return next;
         }
@@ -1628,7 +1627,12 @@ function reducer(state: State, action: Action): State {
             ? { ...state }
             : state;
           if (!relevantSessions(state).has(msg.event.sessionId)) {
-            return heartbeatState;
+            // The stream delivered this event but nothing kept it, so this socket's certificate no
+            // longer vouches for what the store holds; a later open reads forward instead (#5222).
+            if (!state.streamCoverage.has(msg.event.sessionId)) return heartbeatState;
+            const streamCoverage = new Map(state.streamCoverage);
+            streamCoverage.delete(msg.event.sessionId);
+            return { ...heartbeatState, streamCoverage };
           }
           // An opening window is in flight and the control-plane cache is still hydrating FORWARD
           // from the runner. Those hydration rows are broadcast exactly like live ones, so
@@ -2963,14 +2967,16 @@ export class Store {
     const coverage = this.state.streamCoverage.get(sessionId);
     return this.state.conn === "online" && coverage?.eventEpoch === eventEpoch ? coverage.throughSeq : undefined;
   };
-  /** Where a forward read must resume when a complete opening window was read before the stream
-   * was certified and stops short of the certificate; null when nothing can be missing. */
+  /** Where a forward read must resume after a complete opening window that may have been read before
+   * the stream was applied: below the certificate, or anywhere when a control plane that certifies
+   * coverage vouched for none. Null when nothing can be missing. */
   streamCoverageGapAfter = (sessionId: string, eventEpoch: number): number | null => {
     const covered = this.streamCoverageThrough(sessionId, eventEpoch);
     const window = this.state.eventWindows.get(sessionId);
     const reached = this.state.streamRecoveryCursors.get(sessionId);
-    if (covered === undefined || reached === undefined || window?.eventEpoch !== eventEpoch || !window.complete ||
+    if (reached === undefined || window?.eventEpoch !== eventEpoch || !window.complete ||
         this.eventEpoch(sessionId) !== eventEpoch) return null;
+    if (covered === undefined) return this.state.subscriptionCoverageSupported ? reached : null;
     return reached < covered ? reached : null;
   };
   eventEpoch = (sessionId: string): number => sessionEventEpoch(this.state.sessions.get(sessionId));

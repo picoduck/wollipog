@@ -1402,14 +1402,13 @@ export class Hub {
       )
       .slice(0, this.maxUiSubscribedSessionIds)
       .sort();
-    // Sessions this replacement adds start streaming now. Persisted events are broadcast only
-    // after they are stored, and this read and the selection change share one synchronous step,
-    // so every later event of the reported epoch reaches the socket (#5222). Sessions that were
-    // already selected keep their uninterrupted stream and need no certificate.
-    const previous = info.subscribedSessionIds;
+    // Every accepted session streams from this point on. Persisted events are broadcast only after
+    // they are stored, and this read and the selection change share one synchronous step, so every
+    // later event of the reported epoch reaches the socket (#5222). Each acknowledgement certifies
+    // every accepted session, including ones the previous selection already held: a reader that
+    // ignores a superseded acknowledgement still receives a certificate from the current one.
     const coverage: UiSessionSubscriptionCoverage[] = [];
     for (const sessionId of acceptedSessionIds) {
-      if (previous?.has(sessionId)) continue;
       const covered = this.db.sessionStreamCoverage(sessionId);
       if (covered) coverage.push({ sessionId, ...covered });
     }
