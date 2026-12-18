@@ -362,23 +362,13 @@ export interface CaptureWorktreeTreeOptions {
   skipCleanFastPath?: boolean;
 }
 
-function parseGitDirHeadAndTree(raw: string): { gitDir: string; head: string; headTree: string } | null {
+function parseGitDirAndHead(raw: string): { gitDir: string; head: string } | null {
   const lines = raw.replace(/\r?\n$/u, "").split(/\r?\n/u);
-  if (lines.length < 3) return null;
-  const headTree = lines.pop()!.trim();
+  if (lines.length < 2) return null;
   const head = lines.pop()!.trim();
   const gitDir = lines.join("\n").trim();
-  if (!gitDir || !GIT_OID_RE.test(head) || !GIT_OID_RE.test(headTree)) return null;
-  return { gitDir, head, headTree };
-}
-
-function parseHeadAndTree(raw: string): { head: string; headTree: string } | null {
-  const lines = raw.replace(/\r?\n$/u, "").split(/\r?\n/u);
-  if (lines.length !== 2) return null;
-  const head = lines[0]!.trim();
-  const headTree = lines[1]!.trim();
-  if (!GIT_OID_RE.test(head) || !GIT_OID_RE.test(headTree)) return null;
-  return { head, headTree };
+  if (!gitDir || !GIT_OID_RE.test(head)) return null;
+  return { gitDir, head };
 }
 
 function parseCleanStatusV2Head(stdout: string): string | null {
@@ -404,8 +394,8 @@ function parseCleanStatusV2Head(stdout: string): string | null {
  * exactly what `git gc` prunes — consumers must treat a missing tree as "snapshot expired".
  *
  * Fast path: when a read-only `--no-optional-locks status --porcelain=v2 --branch` confirms zero
- * staged, unstaged, submodule, or non-ignored untracked changes against the exact same `HEAD`
- * commit whose `HEAD^{tree}` we resolved, return `HEAD^{tree}` directly without copying
+ * staged, unstaged, submodule, or non-ignored untracked changes against an exact commit OID,
+ * resolve `${cleanStatusHead}^{tree}` from that immutable commit OID directly without copying
  * `.git/index` or running `add -A` / `write-tree`.
  */
 export async function captureWorktreeTree(
@@ -422,31 +412,33 @@ export async function captureWorktreeTree(
       { timeoutMs: SNAPSHOT_TIMEOUT_MS },
     ).then((stdout) => ({ ok: true as const, stdout }), () => ({ ok: false as const, stdout: "" }));
 
+    let cleanCommitOid: string | null = null;
     if (gitDir) {
-      const [headTreeRaw, status] = await Promise.all([
-        gitSoft(cwd, ["rev-parse", "HEAD", "HEAD^{tree}"]),
-        statusPromise,
-      ]);
-      const parsed = parseHeadAndTree(headTreeRaw);
-      const cleanStatusHead = status.ok ? parseCleanStatusV2Head(status.stdout) : null;
-      if (parsed && cleanStatusHead !== null && cleanStatusHead === parsed.head) {
-        return parsed.headTree;
-      }
+      const status = await statusPromise;
+      cleanCommitOid = status.ok ? parseCleanStatusV2Head(status.stdout) : null;
     } else {
       const [revParseRaw, status] = await Promise.all([
-        gitSoft(cwd, ["rev-parse", "--absolute-git-dir", "HEAD", "HEAD^{tree}"]),
+        gitSoft(cwd, ["rev-parse", "--absolute-git-dir", "HEAD"]),
         statusPromise,
       ]);
-      const parsed = parseGitDirHeadAndTree(revParseRaw);
+      const parsed = parseGitDirAndHead(revParseRaw);
       if (parsed) {
         gitDir = parsed.gitDir;
-        const cleanStatusHead = status.ok ? parseCleanStatusV2Head(status.stdout) : null;
-        if (cleanStatusHead !== null && cleanStatusHead === parsed.head) {
-          return parsed.headTree;
+        const statusHead = status.ok ? parseCleanStatusV2Head(status.stdout) : null;
+        if (statusHead !== null && statusHead === parsed.head) {
+          cleanCommitOid = parsed.head;
         }
       } else {
         // Unborn HEAD or a test stub that only answers plain `rev-parse --absolute-git-dir`.
         gitDir = (await gitSoft(cwd, ["rev-parse", "--absolute-git-dir"])).trim();
+      }
+    }
+    if (cleanCommitOid) {
+      // Resolve the tree from the immutable commit OID reported by `status`, never from mutable
+      // `HEAD^{tree}`, so a concurrent branch update cannot pair commit A's status with commit B's tree.
+      const commitTree = (await gitSoft(cwd, ["rev-parse", "--verify", "--quiet", `${cleanCommitOid}^{tree}`])).trim();
+      if (GIT_OID_RE.test(commitTree)) {
+        return commitTree;
       }
     }
   } else if (!gitDir) {

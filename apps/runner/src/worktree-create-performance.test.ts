@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import childProcess, { type ChildProcess, type ExecFileOptions } from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
-import { mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
@@ -469,7 +469,7 @@ test("captureRollbackSnapshot does not emit unhandledRejection when rev-parse/ad
     } else if (args[0] === "rev-parse") {
       queueMicrotask(() => callback(
         null,
-        args.includes("HEAD^{tree}") ? `${join(root, "missing-git-dir")}\n${oid}\n${oid}\n` : `${join(root, "missing-git-dir")}\n`,
+        args.includes("HEAD") ? `${join(root, "missing-git-dir")}\n${oid}\n` : `${join(root, "missing-git-dir")}\n`,
         "",
       ));
     } else {
@@ -903,7 +903,7 @@ test("requestWorktree does not pair clean status from commit A with commit B's t
       const cb = (typeof callback === "function" ? callback : typeof options === "function" ? options : undefined) as ((...cbArgs: unknown[]) => void) | undefined;
       const opts = (typeof options === "object" ? options : {}) as ExecFileOptions;
       if (file === "git" && Array.isArray(args) && cwd && cwd !== repo && !intercepted &&
-          args[0] === "rev-parse" && args.includes("HEAD^{tree}")) {
+          args[0] === "rev-parse" && args[1] === "--absolute-git-dir" && args[2] === "HEAD") {
         void revParseGate.then(() => realExecFile(file, args, opts, cb as never));
         return { stdin: null } as ChildProcess;
       }
@@ -1008,6 +1008,84 @@ test("verifyWorktreeCheckoutPresent fails promptly instead of hanging when a ref
       new Promise<"timed_out">((resolve) => setTimeout(() => resolve("timed_out"), 2_000)),
     ]);
     assert.equal(outcome, "rejected", "FIFO in place of rollback proof must fail promptly without hanging");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("clean fast path resolves tree from the immutable commit OID rather than mutable HEAD^{tree}", { skip: !HAVE_GIT }, async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-5226-immutable-tree-"));
+  const repo = join(root, "repo");
+  try {
+    await initRepo(repo);
+    const headOid = (await git(repo, "rev-parse", "HEAD")).trim();
+    const expectedTree = (await git(repo, "rev-parse", `${headOid}^{tree}`)).trim();
+    const calls = spyGitExecFile(t);
+
+    const tree = await captureWorktreeTree(repo);
+    assert.equal(tree, expectedTree);
+    assert.equal(calls.some((args) => args.includes("HEAD^{tree}")), false, "must never resolve mutable HEAD^{tree}");
+    assert.equal(calls.some((args) => args.includes(`${headOid}^{tree}`)), true, "must resolve tree from immutable commit OID");
+
+    calls.length = 0;
+    const details = await captureRollbackSnapshotDetails(repo);
+    assert.ok(details);
+    assert.equal(details.tree, expectedTree);
+    assert.equal(calls.some((args) => args.includes("HEAD^{tree}")), false, "rollback snapshot must never resolve mutable HEAD^{tree}");
+    assert.equal(calls.some((args) => args.includes(`${headOid}^{tree}`)), true, "rollback snapshot must resolve tree from immutable commit OID");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("verifyWorktreeCheckoutPresent fails promptly when a symbolic branch resolves to a FIFO target", { skip: !HAVE_GIT || process.platform === "win32" }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-5226-sym-fifo-"));
+  const repo = join(root, "repo");
+  const wt = join(root, "linked");
+  try {
+    await initRepo(repo);
+    await git(repo, "worktree", "add", "-qb", "fix/sym-fifo", wt);
+    const gitDir = (await git(wt, "rev-parse", "--absolute-git-dir")).trim();
+    const head = (await git(wt, "rev-parse", "HEAD")).trim();
+    await git(repo, "symbolic-ref", "refs/heads/fix/sym-fifo", "refs/heads/main");
+    const targetRefFile = join(repo, ".git", "refs", "heads", "main");
+    rmSync(targetRefFile);
+    await new Promise<void>((resolve, reject) => {
+      realExecFile("mkfifo", [targetRefFile], (error) => (error ? reject(error) : resolve()));
+    });
+
+    const outcome = await Promise.race([
+      verifyWorktreeCheckoutPresent(wt, {
+        gitDir,
+        head,
+        branch: "fix/sym-fifo",
+      }).then(() => "resolved" as const, () => "rejected" as const),
+      new Promise<"timed_out">((resolve) => setTimeout(() => resolve("timed_out"), 2_000)),
+    ]);
+    assert.equal(outcome, "rejected", "FIFO target behind symbolic branch must fail promptly without hanging");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("verifyWorktreeCheckoutPresent rejects a symlinked .git marker pointing to a saved marker file", { skip: !HAVE_GIT || process.platform === "win32" }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-5226-symlink-marker-"));
+  const repo = join(root, "repo");
+  const wt = join(root, "linked");
+  const savedMarker = join(root, "saved-git-marker");
+  try {
+    await initRepo(repo);
+    await git(repo, "worktree", "add", "-qb", "fix/symlink-marker", wt);
+    const gitDir = (await git(wt, "rev-parse", "--absolute-git-dir")).trim();
+    const head = (await git(wt, "rev-parse", "HEAD")).trim();
+    writeFileSync(savedMarker, readFileSync(join(wt, ".git"), "utf8"));
+    rmSync(join(wt, ".git"));
+    symlinkSync(savedMarker, join(wt, ".git"));
+
+    await assert.rejects(
+      verifyWorktreeCheckoutPresent(wt, { gitDir, head, branch: "fix/symlink-marker" }),
+      /cannot be read as a regular file/u,
+    );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

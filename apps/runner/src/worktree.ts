@@ -3642,16 +3642,15 @@ async function adminDirectoryDigest(context: AgentContext, gitDir: string): Prom
   return hash.digest("hex");
 }
 
-function parseRevParseGitDirHeadTree(raw: string): { gitDir: string; head: string; headTree: string } {
+function parseRevParseGitDirAndHead(raw: string): { gitDir: string; head: string } {
   const lines = raw.replace(/\r?\n$/u, "").split(/\r?\n/u);
-  if (lines.length < 3) throw new Error("git rev-parse did not return gitDir, HEAD, and HEAD^{tree}");
-  const headTree = lines.pop()!.trim();
+  if (lines.length < 2) throw new Error("git rev-parse did not return gitDir and HEAD");
   const head = lines.pop()!.trim();
   const gitDir = lines.join("\n").trim();
-  if (!gitDir || !/^[a-f0-9]{40,64}$/u.test(head) || !/^[a-f0-9]{40,64}$/u.test(headTree)) {
+  if (!gitDir || !/^[a-f0-9]{40,64}$/u.test(head)) {
     throw new Error("git rev-parse returned invalid rollback snapshot coordinates");
   }
-  return { gitDir, head, headTree };
+  return { gitDir, head };
 }
 
 export interface RollbackSnapshotDetails {
@@ -3668,9 +3667,20 @@ export interface ExpectedWorktreeCheckout {
   rollbackProof?: string;
 }
 
-/** Read a regular UTF-8 file without blocking on FIFOs or following symlinks. Returns `null` on
- * ENOENT, and throws on symlinks, FIFOs, directories, or unreadable entries. */
+/** Read a regular UTF-8 file without blocking on FIFOs or following symlinks (including on
+ * Windows, where `O_NOFOLLOW` is unavailable). Returns `null` on ENOENT, and throws on symlinks,
+ * FIFOs, directories, or unreadable entries. */
 async function readRegularTextFile(filePath: string): Promise<string | null> {
+  let linkStat: Awaited<ReturnType<typeof lstat>>;
+  try {
+    linkStat = await lstat(filePath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+  if (!linkStat.isFile()) {
+    throw new Error(`${filePath} cannot be read as a regular file`);
+  }
   const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
   let handle: Awaited<ReturnType<typeof open>>;
   try {
@@ -3688,6 +3698,39 @@ async function readRegularTextFile(filePath: string): Promise<string | null> {
   } finally {
     await handle.close().catch(() => {});
   }
+}
+
+/** Resolve a loose ref under `gitDir` (for per-worktree refs) or `commonDir` (for shared refs)
+ * through up to 5 symbolic dereferences (matching Git's `SYMREF_MAXDEPTH`) without blocking on
+ * FIFOs or following symlinks. Returns the OID string when resolved directly, or `null` when a hop
+ * is absent (e.g., packed ref) and must fall back to Git. Throws immediately on FIFOs, symlinks,
+ * or unreadable entries. */
+async function resolveLooseRefOid(
+  gitDir: string,
+  commonDir: string,
+  refName: string,
+): Promise<string | null> {
+  let current = refName;
+  for (let hop = 0; hop < 6; hop++) {
+    const segments = current.split("/");
+    if (!current.startsWith("refs/") || segments.some((part) => !part || part === "." || part === "..")) {
+      return null;
+    }
+    const baseDir =
+      current.startsWith("refs/worktree/") ||
+      current.startsWith("refs/bisect/") ||
+      current.startsWith("refs/rewritten/")
+        ? gitDir
+        : commonDir;
+    const raw = await readRegularTextFile(join(baseDir, ...segments));
+    if (raw === null) return null;
+    const trimmed = raw.trim();
+    if (/^[a-f0-9]{40,64}$/u.test(trimmed)) return trimmed;
+    const symMatch = /^ref:\s*(.+)$/u.exec(trimmed);
+    if (!symMatch) return null;
+    current = symMatch[1]!.trim();
+  }
+  return null;
 }
 
 async function verifyWorktreeCheckoutWithGit(
@@ -3783,9 +3826,8 @@ export async function verifyWorktreeCheckoutPresent(
     return;
   }
   const commonDir = resolve(gitDir, commonDirRaw);
-  const looseBranchRaw = await readRegularTextFile(join(commonDir, ...expectedBranchRef.split("/")));
-  const looseBranchOid = looseBranchRaw?.trim() ?? null;
-  if (looseBranchOid === null || !/^[a-f0-9]{40,64}$/u.test(looseBranchOid)) {
+  const looseBranchOid = await resolveLooseRefOid(gitDir, commonDir, expectedBranchRef);
+  if (looseBranchOid === null) {
     await verifyWorktreeCheckoutWithGit(context, path, expected, expectedBranchRef, proofRef);
     return;
   }
@@ -3793,9 +3835,8 @@ export async function verifyWorktreeCheckoutPresent(
     throw new Error(`worktree checkout at ${path} moved HEAD before activation`);
   }
   if (proofRef) {
-    const looseProofRaw = await readRegularTextFile(join(gitDir, ...proofRef.split("/")));
-    const looseProofOid = looseProofRaw?.trim() ?? null;
-    if (looseProofOid === null || !/^[a-f0-9]{40,64}$/u.test(looseProofOid)) {
+    const looseProofOid = await resolveLooseRefOid(gitDir, commonDir, proofRef);
+    if (looseProofOid === null) {
       await verifyWorktreeCheckoutWithGit(context, path, expected, expectedBranchRef, proofRef);
     }
   }
@@ -3860,7 +3901,7 @@ export async function captureRollbackSnapshotDetails(
   // `--branch` so `status` atomically reports the exact `HEAD` OID it evaluated against.
   const [flaggedResult, revParseResult, statusResult] = await Promise.allSettled([
     command(context, path, ["ls-files", "-v"]),
-    command(context, path, ["rev-parse", "--absolute-git-dir", "HEAD", "HEAD^{tree}"]),
+    command(context, path, ["rev-parse", "--absolute-git-dir", "HEAD"]),
     command(
       context,
       path,
@@ -3873,7 +3914,7 @@ export async function captureRollbackSnapshotDetails(
     return null;
   }
   if (revParseResult.status === "rejected") throw revParseResult.reason;
-  const { gitDir, head, headTree } = parseRevParseGitDirHeadTree(revParseResult.value);
+  const { gitDir, head } = parseRevParseGitDirAndHead(revParseResult.value);
   if (!digestBeforeResult.ok) throw digestBeforeResult.error;
   if (!sameWorktreePath(context, bracketedGitDir, gitDir)) {
     return null;
@@ -3887,9 +3928,18 @@ export async function captureRollbackSnapshotDetails(
   if (parsedStatus?.branchOid && parsedStatus.branchOid !== head) {
     return null;
   }
-  const tree = parsedStatus?.clean && parsedStatus.branchOid === head
-    ? headTree
-    : await withGitExecutionContext(context, () => captureWorktreeTree(path, { gitDir, skipCleanFastPath: true }));
+  let tree: string;
+  if (parsedStatus?.clean && parsedStatus.branchOid === head) {
+    // Resolve the tree from the immutable commit OID `head` (never mutable `HEAD^{tree}`) so no
+    // concurrent branch update can ever pair commit A's clean status with commit B's tree.
+    const commitTree = (await command(context, path, ["rev-parse", "--verify", "--end-of-options", `${head}^{tree}`])).trim();
+    if (!/^[a-f0-9]{40,64}$/u.test(commitTree)) {
+      throw new Error("git rev-parse did not return a valid commit tree OID");
+    }
+    tree = commitTree;
+  } else {
+    tree = await withGitExecutionContext(context, () => captureWorktreeTree(path, { gitDir, skipCleanFastPath: true }));
+  }
   const digestAfter = await adminDirectoryDigest(context, gitDir);
   if (digestBeforeResult.digest !== digestAfter) {
     return null;
