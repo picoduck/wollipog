@@ -39,6 +39,7 @@ interface FakeControlPlane {
 // exact half-open signature (socket readable as OPEN, peer silent) the runner must detect.
 export async function startFakeControlPlane(options: {
   pongAfterPingCount?: number;
+  manualRegistration?: boolean;
   protocolVersion?: (connection: number) => number;
   onMessage?: (socket: import("ws").WebSocket, message: { type: string; sessionId?: string; barrierId?: number; snapshot?: { id: string } }, connection: number) => void;
 } = {}): Promise<FakeControlPlane> {
@@ -83,7 +84,7 @@ export async function startFakeControlPlane(options: {
         } catch {
           return;
         }
-        if (message && typeof message === "object" && (message as { type?: unknown }).type === "register") {
+        if (!options.manualRegistration && message && typeof message === "object" && (message as { type?: unknown }).type === "register") {
           ws.send(JSON.stringify({
             type: "registered",
             ok: true,

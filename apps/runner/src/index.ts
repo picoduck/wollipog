@@ -83,6 +83,7 @@ import {
   type SkillKeptAsideMessage,
   type StartSessionMessage,
   isOrchestratorLaunch,
+  usesOrchestratorPresetPermissions,
 } from "@wollipog/protocol";
 import {
   loadRunnerConfig,
@@ -156,6 +157,15 @@ import {
   sweepAgentControlFiles,
 } from "./agent-control.js";
 import { AgentControlRelaySockets } from "./agent-control-relay.js";
+import {
+  LAUNCH_REGISTRATION_WAIT_NOTICE,
+  type LaunchRegistrationTiming,
+  launchRegistrationDeadline,
+  prepareOnRegisteredConnection,
+  prepareWithNegotiatedProtocol,
+  releaseRelaysUnlessLive,
+  waitForLaunchRegistration,
+} from "./launch-registration-wait.js";
 import { AgentControlFifoRelays, agentControlFifoRelayBase } from "./agent-control-fifo-relay.js";
 import {
   projectOrchestratorPresetForPeer,
@@ -1348,11 +1358,29 @@ const sessions: SessionManager = new SessionManager(() => {}, log, store, config
     } else if (meta.driver === "claude-code") {
       managedWorktreeGuardSocket = await memoryGuardSocket(meta, () => sessions.managedWorktreeGuardProtections(meta));
     }
+    // An Orchestrator with independent provider permissions needs the peer's protocol to launch at
+    // all (#5076). Each of its registration waits shares one deadline, and a launch that runs out of
+    // time releases its relays as preparation against an unknown peer always has, unless a live
+    // provider of the session (an identity check's subject) still owns them.
+    const additiveOrchestrator = isOrchestratorLaunch(meta) && !usesOrchestratorPresetPermissions(meta.config);
+    let registrationDeadline: number | undefined;
+    const registrationTiming = (): LaunchRegistrationTiming => ({
+      assertCurrent: assertPreparationCurrent,
+      deadline: registrationDeadline ??= launchRegistrationDeadline(),
+      onTimeout: releaseRelaysUnlessLive(meta.sessionId, () => sessions.liveSessionIds(), async (sessionId) => {
+        await Promise.all([agentControlRelays.close(sessionId), agentControlFifoRelays?.close(sessionId)]);
+      }),
+      ...(cancellation?.signal ? { signal: cancellation.signal } : {}),
+    });
     if (requiresClaudeManagerHook(meta, claudeHookFeatureEnabled) && controlPlaneProtocolVersion == null) {
       sessions.noticeSessionLaunch(meta.sessionId, "Claude manager policy hooks are waiting for control-plane registration.");
-      while (controlPlaneProtocolVersion == null) {
-        await delay(100);
-        assertPreparationCurrent();
+      if (additiveOrchestrator) {
+        await waitForLaunchRegistration(() => controlPlaneProtocolVersion != null, registrationTiming());
+      } else {
+        while (controlPlaneProtocolVersion == null) {
+          await delay(100);
+          assertPreparationCurrent();
+        }
       }
     }
     const claudeHookConfig = {
@@ -1404,12 +1432,27 @@ const sessions: SessionManager = new SessionManager(() => {}, log, store, config
     assertPreparationCurrent();
     if (antigravity?.launchRefusal) return antigravity;
     let antigravityMcp: SessionLaunchPreparation["antigravityMcp"];
+    // The peer's protocol is unknown while a replacement socket registers (#5076). An Orchestrator
+    // with independent provider permissions prepares its relay and checks those permissions
+    // against one registered connection, preparing again if that connection is replaced meanwhile.
+    // Every other launch keeps the protocol negotiated when its relay preparation began.
+    const { prepared: providerRelay, protocolVersion: launchProtocolVersion } = additiveOrchestrator
+      ? await prepareOnRegisteredConnection({
+          ...registrationTiming(),
+          registeredConnection: () => (registered && ws?.readyState === WebSocket.OPEN ? ws : null),
+          protocolVersion: () => controlPlaneProtocolVersion,
+          prepare: () => providerAgentControlRelay(meta),
+          onWaiting: () => sessions.noticeSessionLaunch(meta.sessionId, LAUNCH_REGISTRATION_WAIT_NOTICE),
+        })
+      : await prepareWithNegotiatedProtocol(() => controlPlaneProtocolVersion, () => providerAgentControlRelay(meta));
+    // A launch cancelled or superseded while its relay was prepared mints no credential.
+    assertPreparationCurrent();
     await provisionAgentControl(
       meta,
       {
         onProcess: (proof) => cancellation?.providerHome?.onProcess(proof),
         controlPlaneUrl: config.controlPlaneUrl,
-        controlPlaneProtocolVersion,
+        controlPlaneProtocolVersion: launchProtocolVersion,
         allowInsecureTransport,
         registerCredential: registerAgentControlCredential,
         registerCredentialAndWait: registerAgentControlCredentialAndWait,
@@ -1417,7 +1460,7 @@ const sessions: SessionManager = new SessionManager(() => {}, log, store, config
         ...(antigravity?.acpCompatibility
           ? { onAntigravityMcp: (server) => { antigravityMcp = server; } } : {}),
         executionIsolationMode: config.executionIsolation.mode,
-        ...await providerAgentControlRelay(meta),
+        ...providerRelay,
         orchestratorProjectPaths: config.workspaces.map((workspace) => workspace.path),
         assistantProxy: assistantProxies,
         assistantConfigDir: claudeHookHost.configDir,
