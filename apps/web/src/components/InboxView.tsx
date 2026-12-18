@@ -2249,7 +2249,7 @@ export function InboxView({
             <div className="inbox-list-notices" ref={listNoticesRef}>
               <AssistantConfirmationsNotice waiting={assistantConfirmations} />
               <CampaignClosureReports />
-              <HistoricalEvidenceAccess />
+              <HistoricalEvidenceAccess onFocusLost={focusListZone} />
               <SessionsListNotices
                 signIns={machineProviderLogins}
                 machineName={machineName}

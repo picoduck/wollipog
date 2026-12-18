@@ -66,11 +66,18 @@ for (const [width, height, theme] of [[1440, 900, "dark"], [390, 844, "light"], 
       const evidence = { evidenceId: "phone-layout", artifactId: "art_8199", mediaType: "image/png", sha256: "1234abcd".repeat(8) };
       const image = { ...evidence, occurrenceId: "decision-1" };
       const decisions: unknown[] = [];
-      await page.route("**/api/historical-evidence-access", route => route.fulfill({ json: { entries } }));
+      let releaseRefresh!: () => void;
+      const refresh = new Promise<void>(resolve => { releaseRefresh = resolve; });
+      await page.route("**/api/historical-evidence-access", async route => {
+        if (!entries.length) await refresh;
+        await route.fulfill({ json: { entries } });
+      });
       await page.route("**/api/historical-evidence-access/*", route => {
         const request = route.request();
         if (request.method() === "POST") {
-          decisions.push(request.postDataJSON());
+          const decision = request.postDataJSON();
+          decisions.push(decision);
+          if (decision.choice === "revoke") entries.length = 0;
           return route.fulfill({ json: { ok: true } });
         }
         const id = request.url().split("/").at(-1);
@@ -132,6 +139,7 @@ for (const [width, height, theme] of [[1440, 900, "dark"], [390, 844, "light"], 
       await expect(dialog).toContainText("Request denied");
       await capture("denied");
       await dialog.getByRole("button", { name: "Done" }).click();
+      await expect(opener).toBeFocused();
       await opener.click();
       await dialog.getByRole("button", { name: "Allow for This Session" }).click();
       await expect(dialog).toContainText("Access granted");
@@ -148,7 +156,11 @@ for (const [width, height, theme] of [[1440, 900, "dark"], [390, 844, "light"], 
       await expect(dialog).toContainText("Access revoked");
       await capture("revoked");
       await dialog.getByRole("button", { name: "Done" }).click();
+      // Return to the opener first, then simulate the poll removing the last entry.
       await expect(opener).toBeFocused();
+      releaseRefresh();
+      await expect(opener).toHaveCount(0);
+      await expect(pane.getByRole("grid", { name: "Sessions", exact: true })).toBeFocused();
       expect(decisions).toEqual([{ choice: "deny", decisionDigest: "exact-read-2" },
         { choice: "session", decisionDigest: "exact-read-0" }, { choice: "revoke", decisionDigest: "exact-read-7" }]);
     });

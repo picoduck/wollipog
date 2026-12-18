@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { HistoricalEvidenceChoice, HistoricalEvidenceEntry, HistoricalEvidencePreview } from "@wollipog/protocol";
 import { useApi } from "../api-context.js";
 import { useOptionalStoreSelector } from "../store.js";
 import { startVisiblePolling } from "../visible-polling.js";
 import { Modal } from "./common.js";
+import { useRemovedFocus } from "./useRemovedFocus.js";
 
 const outcomes: Record<HistoricalEvidenceChoice, string> = {
   once: "Allowed one read. The session can resume its request.",
@@ -54,7 +55,7 @@ function Selection({ preview }: { preview: HistoricalEvidencePreview }) {
 
 /** Like campaign reports, only the owner's Inbox loads these, never the shared session feed.
  * A poll must not switch the card under a person's pointer. Pin the open preview until close. */
-export function HistoricalEvidenceAccess() {
+export function HistoricalEvidenceAccess({ onFocusLost }: { onFocusLost: () => void }) {
   const api = useApi();
   const online = useOptionalStoreSelector(s => s.conn === "online" && s.snapshotLoaded) ?? true;
   const [entries, setEntries] = useState<HistoricalEvidenceEntry[]>([]);
@@ -64,6 +65,10 @@ export function HistoricalEvidenceAccess() {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const opener = useRef<HTMLButtonElement>(null);
+  const removedFocus = useRemovedFocus(opener);
+  useLayoutEffect(() => {
+    if (removedFocus()) onFocusLost();
+  });
   useEffect(() => {
     if (!online || selected) return;
     let active = true, loading = false;
