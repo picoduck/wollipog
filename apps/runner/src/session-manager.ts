@@ -316,6 +316,7 @@ import {
   captureRollbackSnapshot,
   captureRollbackSnapshotDetails,
   verifyWorktreeCheckoutPresent,
+  type ExpectedWorktreeCheckout,
   clearWorktreeRollbackProof,
   releaseUnchangedBranch,
   stampWorktreeRollbackProof,
@@ -4115,10 +4116,10 @@ export class SessionManager {
     meta: SessionMeta,
     worktree: SessionWorktreeView,
     requester?: RequestingTurn,
-    preCapturedBaseTree?: string,
+    preCapturedTree?: { tree: string; checkout: ExpectedWorktreeCheckout },
   ): Promise<{ snapshot: SessionSnapshot; isolation: SessionWorktreeIsolationNotice }> {
     const isolation = await this.worktreeIsolationNotice(meta, worktree.path);
-    const snapshot = await this.activateWorktree(meta, worktree, requester, isolation.writableNow, preCapturedBaseTree);
+    const snapshot = await this.activateWorktree(meta, worktree, requester, isolation.writableNow, preCapturedTree);
     const continuation = this.active.get(meta.sessionId)?.worktreeRebindContinuation;
     return {
       snapshot,
@@ -4133,7 +4134,7 @@ export class SessionManager {
     worktree: SessionWorktreeView,
     continuationRequester?: RequestingTurn,
     writableNow = true,
-    preCapturedBaseTree?: string,
+    preCapturedTree?: { tree: string; checkout: ExpectedWorktreeCheckout },
   ): Promise<SessionSnapshot> {
     // Every worktree switch funnels through here — select, create, and attach alike — so the
     // quarantine guard belongs at this choke point rather than on one entry. The recovery
@@ -4151,11 +4152,12 @@ export class SessionManager {
     // A request can arrive during the current provider turn. Anchor that turn's remaining diff at
     // the newly selected tree so capture/checkpoint logic never compares two different worktrees.
     // Reuse a freshly captured post-setup tree when supplied by `requestWorktree` to avoid a
-    // duplicate full tree snapshot, while still proving the checkout did not disappear before commit.
+    // duplicate full tree snapshot, while proving the exact checkout registration did not disappear
+    // or get replaced before commit.
     let baseTree: string;
-    if (preCapturedBaseTree) {
-      await verifyWorktreeCheckoutPresent(worktree.path, { context: meta.context });
-      baseTree = preCapturedBaseTree;
+    if (preCapturedTree) {
+      await verifyWorktreeCheckoutPresent(worktree.path, preCapturedTree.checkout, { context: meta.context });
+      baseTree = preCapturedTree.tree;
     } else {
       baseTree = await withGitExecutionContext(meta.context, () => captureWorktreeTree(worktree.path));
     }
@@ -4529,12 +4531,14 @@ export class SessionManager {
       // What the runner left in the worktree, read the moment setup ends, however it ended, as a switch
       // reads it (#4209). A rollback after that proves against this, never against a read taken when the
       // activation failed: that would adopt whatever was written meanwhile as the runner's own.
-      let setupEnded: { snapshot?: string; tree?: string } | undefined;
+      let setupEnded: { snapshot?: string; tree?: string; gitDir?: string; head?: string } | undefined;
       try {
         const setup = await this.prepareWorktreeSetup(meta, worktree, report, meta.sessionId, true);
         try {
           const details = await captureRollbackSnapshotDetails(created.path, options);
-          setupEnded = details ? { snapshot: details.snapshot, tree: details.tree } : {};
+          setupEnded = details
+            ? { snapshot: details.snapshot, tree: details.tree, gitDir: details.gitDir, head: details.head }
+            : {};
         } catch (error) {
           // Nothing recorded means keep: a failed read only ever costs a directory.
           setupEnded = {};
@@ -4568,7 +4572,18 @@ export class SessionManager {
             });
           }
         }
-        const activated = await this.activateWorktreeWithNotice(meta, worktree, requester, setupEnded?.tree);
+        const preCapturedTree = setupEnded?.tree && setupEnded.gitDir && setupEnded.head
+          ? {
+            tree: setupEnded.tree,
+            checkout: {
+              gitDir: setupEnded.gitDir,
+              head: setupEnded.head,
+              branch: worktree.branch,
+              ...(requestProof ? { rollbackProof: requestProof } : {}),
+            },
+          }
+          : undefined;
+        const activated = await this.activateWorktreeWithNotice(meta, worktree, requester, preCapturedTree);
         await spendRequestProof();
         return { worktree, ...activated };
       } catch (error) {

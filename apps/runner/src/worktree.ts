@@ -1394,8 +1394,10 @@ export async function fetchRemoteDefaultBase(
   const branch = headRef.slice("refs/heads/".length);
   safeGitArgument(branch, "remote default branch");
   const trackingRef = `refs/remotes/${remote}/${branch}`;
-  // Share the single `fetching_remote` step deadline across the local up-to-date probe and any
-  // fallback `git fetch` so lookup + probe + fetch stay strictly within `2 * budget.stepMs`.
+  // Share the single `fetching_remote` step deadline across the optional local up-to-date probe
+  // and any fallback `git fetch` so lookup + probe + fetch stay strictly within `2 * budget.stepMs`.
+  // Cap the optional probe well below the remaining step budget so a stalled probe can never
+  // starve the fallback `git fetch`.
   const fetchDeadline = performance.now() + budget.stepMs;
   // `ls-remote --symref` already queried the remote in real time for both its default branch name
   // and its exact tip commit OID. When our local tracking ref already resolves to that exact commit
@@ -1403,12 +1405,13 @@ export async function fetchRemoteDefaultBase(
   // relaxing freshness guarantees.
   if (advertisedHead.oid) {
     const remainingMs = Math.ceil(fetchDeadline - performance.now());
-    if (remainingMs > 0) {
+    const probeTimeoutMs = Math.min(5_000, Math.floor(remainingMs / 4));
+    if (probeTimeoutMs > 0) {
       const localTip = await command(
         context,
         repoPath,
         ["rev-parse", "--verify", "--quiet", "--end-of-options", `${trackingRef}^{commit}`],
-        remainingMs,
+        probeTimeoutMs,
       ).then((value) => value.trim(), () => "");
       if (localTip === advertisedHead.oid) {
         options.onProgress?.("fetching_remote");
@@ -3655,19 +3658,44 @@ export interface RollbackSnapshotDetails {
   snapshot: string;
   head: string;
   tree: string;
+  gitDir: string;
 }
 
-/** Verify that a linked worktree checkout and its Git admin registration still exist on disk before
- * activating it with a pre-captured tree OID. Avoids spawning a git subprocess on native hosts. */
+export interface ExpectedWorktreeCheckout {
+  gitDir: string;
+  head: string;
+  branch: string;
+  rollbackProof?: string;
+}
+
+/** Verify that the exact linked worktree checkout and Git admin registration that produced a
+ * pre-captured tree OID are still intact at `path` before activation commits it. Avoids spawning a
+ * git subprocess on native hosts with the standard files ref backend. */
 export async function verifyWorktreeCheckoutPresent(
   path: string,
+  expected: ExpectedWorktreeCheckout,
   options: WorktreeOptions = {},
 ): Promise<void> {
   const context = options.context ?? nativeContext;
+  const expectedBranchRef = `refs/heads/${expected.branch}`;
+  const proofRef = expected.rollbackProof ? `${ROLLBACK_PROOF_REF_PREFIX}/${expected.rollbackProof}` : undefined;
   if (context.kind === "wsl") {
-    const inside = (await command(context, path, ["rev-parse", "--is-inside-work-tree"])).trim();
-    if (inside !== "true") {
-      throw new Error(`worktree checkout is no longer present at ${path}`);
+    const [symbolicRaw, oidsRaw] = await Promise.all([
+      command(context, path, ["rev-parse", "--path-format=absolute", "--show-toplevel", "--absolute-git-dir", "--symbolic-full-name", "HEAD"]),
+      command(context, path, proofRef ? ["rev-parse", "HEAD", proofRef] : ["rev-parse", "HEAD"]),
+    ]);
+    const symbolicLines = symbolicRaw.replace(/\r?\n$/u, "").split(/\r?\n/u);
+    const oidLines = oidsRaw.replace(/\r?\n$/u, "").split(/\r?\n/u).map((line) => line.trim());
+    const toplevel = symbolicLines[0]?.trim() ?? "";
+    const actualGitDir = symbolicLines[1]?.trim() ?? "";
+    const headRef = symbolicLines[2]?.trim() ?? "";
+    const headOid = oidLines[0] ?? "";
+    const proofOid = proofRef ? oidLines[1] ?? "" : undefined;
+    if (!toplevel || !sameWorktreePath(context, toplevel, path) ||
+        !actualGitDir || !sameWorktreePath(context, actualGitDir, expected.gitDir) ||
+        headRef !== expectedBranchRef || headOid !== expected.head ||
+        (proofRef && !/^[a-f0-9]{40,64}$/u.test(proofOid ?? ""))) {
+      throw new Error(`worktree checkout at ${path} changed before activation`);
     }
     return;
   }
@@ -3681,13 +3709,29 @@ export async function verifyWorktreeCheckoutPresent(
     throw new Error(`worktree checkout at ${path} has an unrecognized Git marker`);
   }
   const gitDir = resolve(path, match[1]!);
-  const headStat = await stat(join(gitDir, "HEAD"));
-  if (!headStat.isFile()) {
-    throw new Error(`worktree admin directory for ${path} is missing HEAD`);
+  if (!sameWorktreePath(context, gitDir, expected.gitDir)) {
+    throw new Error(`worktree checkout at ${path} was replaced before activation`);
   }
   const backPointer = (await readFile(join(gitDir, "gitdir"), "utf8")).replace(/\r?\n$/u, "");
   if (!backPointer || !sameWorktreePath(context, resolve(gitDir, backPointer), markerPath)) {
     throw new Error(`worktree admin directory for ${path} no longer points back to this checkout`);
+  }
+  const headContents = (await readFile(join(gitDir, "HEAD"), "utf8")).trim();
+  if (headContents !== `ref: ${expectedBranchRef}`) {
+    throw new Error(`worktree checkout at ${path} moved off branch ${expected.branch} before activation`);
+  }
+  if (proofRef) {
+    // Fast path for the standard files ref backend: the per-worktree proof ref is a loose file
+    // directly under `<gitDir>/refs/worktree/wollipog-rollback/<proof>`. Fall back to Git only
+    // when absent (e.g., reftable ref storage) so replacement checkouts without the proof fail.
+    const looseProofPath = join(gitDir, ...proofRef.split("/"));
+    const looseExists = await stat(looseProofPath).then((st) => st.isFile(), () => false);
+    if (!looseExists) {
+      const found = (await command(context, path, ["for-each-ref", "--format=%(refname)", proofRef])).trim();
+      if (found !== proofRef) {
+        throw new Error(`worktree checkout at ${path} no longer carries its creation rollback proof`);
+      }
+    }
   }
 }
 
@@ -3717,18 +3761,30 @@ export async function captureRollbackSnapshotDetails(
   }
   if (revParseResult.status === "rejected") throw revParseResult.reason;
   const { gitDir, head, headTree } = parseRevParseGitDirHeadTree(revParseResult.value);
-  // Clean worktrees match HEAD^{tree} directly with zero index copies or temp-index writes.
-  // Dirty worktrees reuse the already-resolved gitDir and skip re-running status.
-  const tree = statusResult.status === "fulfilled" && statusResult.value === ""
-    ? headTree
-    : await withGitExecutionContext(context, () => captureWorktreeTree(path, { gitDir, skipCleanFastPath: true }));
-  // Hash the admin directory AFTER tree capture finishes so any staged-only index modification
-  // made while the temporary tree capture ran is always observed in the digest.
-  const digest = await adminDirectoryDigest(context, gitDir);
+  let tree: string;
+  let digest: string;
+  if (statusResult.status === "fulfilled" && statusResult.value === "") {
+    // Clean worktrees match HEAD^{tree} directly with zero index copies or temp-index writes.
+    tree = headTree;
+    digest = await adminDirectoryDigest(context, gitDir);
+  } else {
+    // On dirty worktrees, bracket temporary tree capture with before/after admin-dir digests:
+    // if the real index or any admin file changed while `add -A` ran (for example a staged-only
+    // user edit), fail closed (`null`) so neither baseline capture nor rollback comparison can
+    // silently absorb or miss that change.
+    const digestBefore = await adminDirectoryDigest(context, gitDir);
+    tree = await withGitExecutionContext(context, () => captureWorktreeTree(path, { gitDir, skipCleanFastPath: true }));
+    const digestAfter = await adminDirectoryDigest(context, gitDir);
+    if (digestBefore !== digestAfter) {
+      return null;
+    }
+    digest = digestAfter;
+  }
   return {
     snapshot: `${head}:${tree}:${digest}`,
     head,
     tree,
+    gitDir,
   };
 }
 

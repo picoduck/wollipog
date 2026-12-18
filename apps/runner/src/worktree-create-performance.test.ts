@@ -462,3 +462,171 @@ test("captureRollbackSnapshot does not emit unhandledRejection when rev-parse/ad
   await assert.rejects(captureRollbackSnapshot(root));
   assert.deepEqual(unhandled, [], "snapshot failures must not escape as unhandled rejections");
 });
+
+test("failed activation rollback preserves a worktree when a staged-only edit lands during initial post-setup capture", { skip: !haveGit() }, async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-5226-baseline-race-"));
+  const repo = join(root, "repo");
+  const original = childProcess.execFile;
+  let manager: SessionManager | undefined;
+  try {
+    initRepo(repo);
+    writeFileSync(
+      join(repo, ".wollipog.json"),
+      JSON.stringify({
+        version: 1,
+        setup: [{
+          name: "Write output",
+          command: [process.execPath, "-e", "require('node:fs').writeFileSync('setup-output.txt', 'generated\\n')"],
+          timeoutSeconds: 15,
+        }],
+      }),
+    );
+    git(repo, "add", ".wollipog.json");
+    git(repo, "commit", "-qm", "add setup config");
+    const headCommit = git(repo, "rev-parse", "HEAD").trim();
+
+    const harness = createSessionHarness(root, repo);
+    manager = harness.manager;
+    const loaded = await loadWorktreeSetupConfig({ kind: "native" }, repo, headCommit);
+    assert.ok(loaded);
+    await (manager as unknown as { worktreeSetupTrust: { approve: (repoPath: string, hash: string) => Promise<void> } })
+      .worktreeSetupTrust.approve(repo, loaded.hash);
+
+    const stagedOid = execFileSync("git", ["hash-object", "-w", "--stdin"], {
+      cwd: repo,
+      input: "staged after setup\n",
+      encoding: "utf8",
+    }).trim();
+
+    let createdPath: string | undefined;
+    let injected = false;
+    const wrapped = ((
+      file: string,
+      args?: readonly string[] | ExecFileOptions | ((...cbArgs: unknown[]) => void),
+      options?: ExecFileOptions | ((...cbArgs: unknown[]) => void),
+      callback?: (...cbArgs: unknown[]) => void,
+    ) => {
+      const cwd = Array.isArray(args) && typeof options === "object" && options ? String(options.cwd ?? "") : "";
+      if (file === "git" && Array.isArray(args) && args[0] === "add" && args[1] === "-A" && cwd && cwd !== repo && !injected) {
+        createdPath = cwd;
+        git(cwd, "update-index", "--cacheinfo", `100644,${stagedOid},tracked.txt`);
+        injected = true;
+      }
+      if (Array.isArray(args)) {
+        if (typeof options === "function") return original(file, args, options as never);
+        return original(file, args, options as ExecFileOptions, callback as never);
+      }
+      if (typeof args === "function") return original(file, args as never);
+      return original(file, args as ExecFileOptions, options as never);
+    }) as typeof childProcess.execFile;
+    t.mock.method(childProcess, "execFile", wrapped);
+    syncBuiltinESMExports();
+    t.after(() => {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    });
+
+    // Quarantine the session at the activating phase so activation fails and triggers rollback.
+    await assert.rejects(
+      manager.requestWorktree(harness.sessionId, { baseRef: "HEAD", branch: "fix/baseline-stage-race" }, (phase) => {
+        if (phase !== "activating") return;
+        harness.store.patchMeta(harness.sessionId, {
+          providerHistoryBlock: {
+            version: 1,
+            reason: "oversized_tool_call",
+            detectedAt: Date.now(),
+            detail: { field: "arguments" },
+          },
+        });
+      }),
+      /quarantined/u,
+    );
+
+    assert.equal(injected, true);
+    assert.ok(createdPath, "worktree path was captured during post-setup add -A");
+    const stagedLine = git(createdPath, "ls-files", "--stage", "tracked.txt").trim();
+    assert.ok(stagedLine.includes(stagedOid), `worktree must survive rollback with staged blob intact, got: ${stagedLine}`);
+  } finally {
+    manager?.shutdownAll();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("requestWorktree rejects activation of a replacement checkout at the same path and leaves it intact", { skip: !haveGit() }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-5226-replaced-wt-"));
+  const repo = join(root, "repo");
+  const movedAside = join(root, "moved-original");
+  let manager: SessionManager | undefined;
+  try {
+    initRepo(repo);
+    const harness = createSessionHarness(root, repo);
+    manager = harness.manager;
+
+    let replacedPath: string | undefined;
+    await assert.rejects(
+      manager.requestWorktree(harness.sessionId, { baseRef: "HEAD", branch: "fix/original-branch" }, (phase) => {
+        if (phase !== "activating" || replacedPath) return;
+        const listed = git(repo, "worktree", "list", "--porcelain");
+        const wtPath = [...listed.matchAll(/^worktree (.+)$/gmu)].at(-1)?.[1]?.trim();
+        assert.ok(wtPath && wtPath !== repo);
+        git(repo, "worktree", "move", wtPath, movedAside);
+        git(repo, "worktree", "add", "-qb", "fix/replacement-branch", wtPath, "HEAD");
+        writeFileSync(join(wtPath, "replacement-marker.txt"), "keep me\n");
+        replacedPath = wtPath;
+      }),
+    );
+
+    assert.ok(replacedPath);
+    assert.equal(harness.store.readMeta(harness.sessionId)?.worktreePath, null, "session must not commit replacement checkout");
+    assert.equal(git(replacedPath, "rev-parse", "--abbrev-ref", "HEAD").trim(), "fix/replacement-branch");
+    assert.equal(readFileSync(join(replacedPath, "replacement-marker.txt"), "utf8"), "keep me\n");
+  } finally {
+    manager?.shutdownAll();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("fetchRemoteDefaultBase caps a timed-out tracking-ref probe so fallback git fetch still runs within budget", async (t) => {
+  let elapsed = 0;
+  let fetchCalled = 0;
+  t.mock.method(performance, "now", () => elapsed);
+  const fullOid = "b".repeat(40);
+  const mocked = ((
+    _file: string,
+    args: readonly string[],
+    options: ExecFileOptions,
+    callback: (error: Error | null, stdout: string, stderr: string) => void,
+  ) => {
+    queueMicrotask(() => {
+      if (args[0] === "ls-remote") {
+        elapsed += 90;
+        callback(null, `ref: refs/heads/main\tHEAD\n${fullOid}\tHEAD\n`, "");
+        return;
+      }
+      if (args[0] === "rev-parse") {
+        const timeout = Number(options.timeout ?? 0);
+        elapsed += timeout;
+        callback(new Error("Git command timed out"), "", "");
+        return;
+      }
+      if (args[0] === "fetch") {
+        fetchCalled += 1;
+        callback(null, "", "");
+        return;
+      }
+      callback(new Error(`unexpected git call: ${args.join(" ")}`), "", "");
+    });
+    return { stdin: null } as childProcess.ChildProcess;
+  }) as typeof childProcess.execFile;
+  t.mock.method(childProcess, "execFile", mocked);
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+
+  const result = await fetchRemoteDefaultBase("/repo", {}, "origin", { attempts: 1, stepMs: 100 });
+  assert.deepEqual(result, { ref: "origin/main", branch: "main" });
+  assert.equal(fetchCalled, 1, "fallback git fetch must run after a timed-out local tracking-ref probe");
+  assert.ok(elapsed <= 200, `combined lookup + probe + fetch budget exceeded at ${elapsed} ms`);
+});
