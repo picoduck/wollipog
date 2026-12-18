@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { execFileSync } from "@wollipog/test-support/bounded-child-process";
-import { ANTIGRAVITY_AGENT_ID } from "@wollipog/protocol";
+import { ANTIGRAVITY_AGENT_ID, ANTIGRAVITY_FULL_PERMISSIONS_MODE } from "@wollipog/protocol";
 import type { RunnerToControlPlane, SessionLaunchSpec, SessionWorktreeIsolationNotice } from "@wollipog/protocol";
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -50,15 +50,17 @@ function fakeProvider(options: {
   beforeInitialize?: (launch: number) => Promise<void>;
 }) {
   const prompts: Array<{ cwd: string; text: string }> = [];
+  const handoffs: string[] = [];
   const launchEnvironments: DriverOptions["env"][] = [];
   let launches = 0;
   const factory = (
     driver: unknown,
-    launch: Pick<DriverOptions, "cwd" | "env">,
+    launch: Pick<DriverOptions, "cwd" | "env" | "acpConversationHandoff" | "resumeId">,
     cb: DriverCallbacks,
   ) => {
     launches++;
     launchEnvironments.push(launch.env);
+    let handoff = launch.acpConversationHandoff;
     const generation = launches;
     const relaunch = launches > 1;
     return {
@@ -74,6 +76,11 @@ function fakeProvider(options: {
       close: async () => {},
       prompt: async (text: string) => {
         prompts.push({ cwd: launch.cwd, text });
+        if (handoff) {
+          handoffs.push(handoff);
+          handoff = undefined;
+          cb.onConversationHandoffDelivered?.();
+        }
         cb.onPromptAccepted?.();
         await options.during?.(text);
         cb.onEvent({ kind: "agent_message", text: `answer to: ${text.slice(0, 40)}`, final: true });
@@ -83,10 +90,10 @@ function fakeProvider(options: {
       dispose: () => {},
       setConfig: () => {},
       resolvePermission: () => false,
-      agentSessionId: () => "provider-session-id",
+      agentSessionId: () => launch.resumeId ?? `provider-session-${generation}`,
     };
   };
-  return { factory, prompts, launches: () => launches, launchEnvironments };
+  return { factory, prompts, handoffs, launches: () => launches, launchEnvironments };
 }
 
 function claudeSpec(sessionId: string, repo: string): SessionLaunchSpec {
@@ -114,7 +121,7 @@ async function withSession(
     failRelaunch?: boolean;
     beforeInitialize?: (launch: number) => Promise<void>;
     prepareLaunch?: (meta: SessionMeta) => void;
-    antigravity?: boolean;
+    antigravity?: "auto" | "full";
   },
   body: (harness: Harness) => Promise<void>,
 ): Promise<void> {
@@ -147,7 +154,8 @@ async function withSession(
     harness = { manager, store, sessionId, fake, sent };
     const spec = claudeSpec(sessionId, repo);
     await manager.start(options.antigravity ? {
-      ...spec, driver: "acp", agentId: ANTIGRAVITY_AGENT_ID, command: "agy", config: { permissionMode: "auto" },
+      ...spec, driver: "acp", agentId: ANTIGRAVITY_AGENT_ID, command: "agy",
+      config: { permissionMode: options.antigravity === "full" ? ANTIGRAVITY_FULL_PERMISSIONS_MODE.id : "auto" },
     } : spec);
     if (options.managedGitBoundary !== false) {
       const internals = manager as unknown as { active: Map<string, { managedGitBoundary?: true }> };
@@ -219,7 +227,7 @@ test("Antigravity Auto Mode continues only after rebinding its live workspace, e
 }, async () => {
   let switched: Switched | undefined;
   await withSession("antigravity-auto", {
-    antigravity: true,
+    antigravity: "auto",
     managedGitBoundary: false,
     during: async ({ manager, sessionId, fake }, prompt) => {
       if (prompt !== "start the fix") return;
@@ -234,6 +242,107 @@ test("Antigravity Auto Mode continues only after rebinding its live workspace, e
     assert.deepEqual(switched?.isolation, { writableNow: false, writableAtNextLaunch: true, continuesAfterRelaunch: true });
     assert.equal(fake.launches(), 2);
     assert.equal(fake.prompts[1]?.cwd, switched?.worktree.path);
+  });
+});
+
+const fullPermissions = {
+  antigravity: "full",
+  managedGitBoundary: false,
+  prepareLaunch: () => ({ acpCompatibility: { profile: "antigravity", resumable: true } }),
+} as const;
+
+test("Antigravity continues once with history in an immediately writable worktree (#5282)", { skip: !haveGit() }, async () => {
+  let switched: Switched | undefined;
+  await withSession("writable-handoff", {
+    ...fullPermissions,
+    during: async ({ manager, sessionId }, text) => {
+      if (text !== "start the fix") return;
+      switched = await manager.requestWorktree(sessionId, { baseRef: "HEAD", branch: "fix/writable" }, undefined,
+        { requestedBySession: true });
+    },
+  }, async ({ manager, store, sessionId, fake }) => {
+    manager.prompt(sessionId, "start the fix");
+    await waitFor(() => fake.launches() === 2 && store.readMeta(sessionId)?.status === "idle", "handoff did not settle");
+    await settle();
+    assert.deepEqual(fake.prompts.slice(1), [
+      { cwd: switched!.worktree.path, text: worktreeContinuationPrompt(switched!.worktree) },
+    ]);
+    assert.deepEqual(switched?.isolation, { writableNow: true, writableAtNextLaunch: true, continuesAfterRelaunch: true });
+    assert.equal(fake.launches(), 2);
+    assert.equal(execFileSync("git", ["branch", "--show-current"], { cwd: fake.prompts[1]!.cwd, encoding: "utf8" }).trim(),
+      switched!.worktree.branch);
+    assert.equal(fake.handoffs.length, 1);
+    assert.match(fake.handoffs[0]!, /user: start the fix/);
+    assert.match(fake.handoffs[0]!, /assistant: answer to: start the fix/);
+    assert.equal(store.readMeta(sessionId)?.pendingConversationHandoffFrom, undefined);
+    assert.equal(store.readEvents(sessionId).filter(({ payload }) => payload.kind === "user_message").length, 1);
+  });
+});
+
+for (const action of ["stop", "prompt", "reselect", "fail", "resume"] as const) {
+  test(`Antigravity writable handoff respects ${action} (#5282)`, { skip: !haveGit() }, async () => {
+    const launch = gate();
+    let switched: Switched | undefined;
+    await withSession(`writable-${action}`, {
+      ...fullPermissions,
+      // A changed launch profile may resume directly instead of replacing the conversation.
+      prepareLaunch: meta => action === "resume" && meta.worktreePath ? undefined : fullPermissions.prepareLaunch(),
+      failRelaunch: action === "fail",
+      beforeInitialize: async (generation) => { if (generation === 2) await launch.wait(); },
+      during: async ({ manager, sessionId }, text) => {
+        if (text !== "start the fix") return;
+        switched = await manager.requestWorktree(sessionId, { baseRef: "HEAD", branch: "fix/writable" }, undefined,
+          { requestedBySession: true });
+      },
+    }, async ({ manager, store, sessionId, fake }) => {
+      manager.prompt(sessionId, "start the fix");
+      await launch.arrived;
+      try {
+        assert.equal(switched?.isolation.continuesAfterRelaunch, true);
+        if (action === "stop") manager.stop(sessionId);
+        if (action === "prompt") manager.prompt(sessionId, "new instructions");
+        if (action === "reselect") await manager.selectWorktree(sessionId, switched!.worktree.path);
+      } finally {
+        launch.open();
+      }
+      await waitFor(() => store.readMeta(sessionId)?.status === (action === "stop" ? "stopped" : "idle"),
+        "the replacement did not settle");
+      await settle();
+      assert.deepEqual(fake.prompts.slice(1), action === "prompt"
+        ? [{ cwd: switched!.worktree.path, text: "new instructions" }] : []);
+      if (action === "fail") {
+        assert.ok(store.readEvents(sessionId).some(({ payload }) =>
+          payload.kind === "error" && payload.message.includes("provider failed to start")));
+        assert.ok(stderr(store, sessionId).some(text => text.includes("send a message to retry")));
+      }
+    });
+  });
+}
+
+test("new input wins during the writable handoff's final Git check (#5282)", { skip: !haveGit() }, async () => {
+  let switched: Switched | undefined;
+  await withSession("late-input", {
+    ...fullPermissions,
+    during: async ({ manager, sessionId }, text) => {
+      if (text !== "start the fix") return;
+      switched = await manager.requestWorktree(sessionId, { baseRef: "HEAD", branch: "fix/late" }, undefined,
+        { requestedBySession: true });
+    },
+  }, async ({ manager, store, sessionId, fake }) => {
+    const internals = manager as unknown as { persistedWorktreeFailure: SessionManager["persistedWorktreeFailure"] };
+    const proof = internals.persistedWorktreeFailure.bind(manager);
+    let checks = 0;
+    internals.persistedWorktreeFailure = async (meta, path, branch) => {
+      if (fake.launches() === 2 && switched && path === switched.worktree.path && ++checks === 2) {
+        manager.prompt(sessionId, "new instructions");
+      }
+      return proof(meta, path, branch);
+    };
+    manager.prompt(sessionId, "start the fix");
+    await waitFor(() => fake.prompts.length >= 2 && store.readMeta(sessionId)?.status === "idle",
+      "new instructions did not run");
+    assert.deepEqual(fake.prompts.slice(1), [{ cwd: switched!.worktree.path, text: "new instructions" }]);
+    assert.equal(fake.handoffs.length, 1);
   });
 });
 

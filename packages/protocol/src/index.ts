@@ -11542,9 +11542,9 @@ export interface SessionWorktreeIsolationNotice {
   writableNow: boolean;
   /** True when the session's next launch binds the attached path into its writable boundary. */
   writableAtNextLaunch: boolean;
-  /** Protocol v255: the path is not writable now, the session asked for it from inside its own
-   * turn, and the runner continues that work by itself once the turn ends and the session has
-   * relaunched in the selected worktree (#3810). Absent from older runners. */
+  /** Protocol v255: the session's own switch needs a new writable boundary or a new conversation.
+   * The runner continues the task after relaunch even when the path is already writable (#3810,
+   * #5282). Absent from older runners. */
   continuesAfterRelaunch?: boolean;
 }
 

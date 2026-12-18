@@ -6,7 +6,7 @@ import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { spawnSync } from "@wollipog/test-support/bounded-child-process";
-import { ANTIGRAVITY_AGENT_ID, PROTOCOL_VERSION, WOLLIPOG_AGENT_ACTOR_SESSION_HEADER, type AcpMcpStdioServer } from "@wollipog/protocol";
+import { ANTIGRAVITY_AGENT_ID, ANTIGRAVITY_FULL_PERMISSIONS_MODE, PROTOCOL_VERSION, WOLLIPOG_AGENT_ACTOR_SESSION_HEADER, type AcpMcpStdioServer } from "@wollipog/protocol";
 import { quote } from "shell-quote";
 import { markAgentControlCredentialReady, provisionAgentControl, relayAgentControlRequest, removeAgentControlFiles } from "./agent-control.js";
 import { AgentControlRelaySockets } from "./agent-control-relay.js";
@@ -164,8 +164,13 @@ for (const lane of ["live", "resume"] as const) {
   }, () => antigravityWorktreeAutoScenario(true, true, true, lane));
 }
 
+test("Antigravity Full Permissions continues once in a writable worktree through MCP and ACP (#5282)", {
+  skip: process.platform !== "linux",
+  timeout: 60_000,
+}, () => antigravityWorktreeAutoScenario(true, false, false, "full"));
+
 async function antigravityWorktreeAutoScenario(
-  simulateBoundary: boolean, restricted: boolean, withholdsAuto = false, chooseDefault?: "live" | "resume",
+  simulateBoundary: boolean, restricted: boolean, withholdsAuto = false, modeCase?: "live" | "resume" | "full",
 ): Promise<void> {
   const { root, repoPath, worktreePath: sibling, home } = managedWorktreeFixture(process.cwd());
   const dataDir = join(root, "runner");
@@ -210,7 +215,7 @@ async function antigravityWorktreeAutoScenario(
   Object.defineProperty(manager, "prepareLaunch", {
     value: async (meta: SessionMeta) => {
       meta.env = { HOME: home, FAKE_AGY_STATE: state, FAKE_AGY_EXECUTABLE: agy,
-        FAKE_AGY_MODE: `auto_exec_eperm,worktree_auto_fixture${restricted && chooseDefault !== "resume" ? ",silent_handoff" : ""}${withholdsNativeAuto ? ",auto_unavailable" : ""}` };
+        FAKE_AGY_MODE: `auto_exec_eperm,worktree_auto_fixture${restricted && modeCase !== "resume" ? ",silent_handoff" : ""}${withholdsNativeAuto ? ",auto_unavailable" : ""}` };
       let antigravityMcp: AcpMcpStdioServer | undefined;
       await provisionAgentControl(meta, {
         controlPlaneUrl: "ws://127.0.0.1/runner", controlPlaneProtocolVersion: PROTOCOL_VERSION,
@@ -243,7 +248,7 @@ async function antigravityWorktreeAutoScenario(
     const spec = {
       sessionId, workspaceId: "repo", workspacePath: repoPath, agentId: ANTIGRAVITY_AGENT_ID,
       driver: "acp" as const, command: agy, args: ["acp"], context: { kind: "native" as const }, useWorktree: false,
-      config: { permissionMode: "auto" }, env: {},
+      config: { permissionMode: modeCase === "full" ? ANTIGRAVITY_FULL_PERMISSIONS_MODE.id : "auto" }, env: {},
     };
     assert.equal(await manager.start(spec), true, JSON.stringify(events().slice(-8)));
     if (withholdsAuto) {
@@ -260,8 +265,8 @@ async function antigravityWorktreeAutoScenario(
       assert.equal(store.readMeta(sessionId)?.config.permissionMode, "default");
       assert.equal(store.readMeta(sessionId)?.antigravityAutoFallback, true);
     }
-    if (chooseDefault) {
-      if (chooseDefault === "resume") {
+    if (modeCase === "live" || modeCase === "resume") {
+      if (modeCase === "resume") {
         manager.stop(sessionId);
         await manager["closing"].get(sessionId)?.promise;
         // Select while stopped, so the resume config itself controls the protected launch.
@@ -272,7 +277,7 @@ async function antigravityWorktreeAutoScenario(
       await until(() => store.readMeta(sessionId)?.status === "idle" &&
         events().slice(from).some((event) => event.kind === "agent_response_completed"), "Explicit Default prompt did not complete");
       assert.equal(store.readMeta(sessionId)?.antigravityAutoFallback, undefined);
-      if (chooseDefault === "resume") {
+      if (modeCase === "resume") {
         assert.equal(store.readMeta(sessionId)?.config.permissionMode, "default");
         assert.ok(!events().some((event) => event.kind === "error" && event.source === "antigravity_worktree_auto"));
         return;
@@ -283,12 +288,34 @@ async function antigravityWorktreeAutoScenario(
     const primaryConversation = store.readMeta(sessionId)?.agentSessionId;
     manager.prompt(sessionId, "Fixture create managed worktree");
     const { worktree, isolation } = await until(() => selected, "MCP did not select the managed worktree");
-    if (chooseDefault) {
-      assert.equal(isolation.writableNow, true);
+    if (modeCase) {
+      assert.deepEqual(isolation, { writableNow: true, writableAtNextLaunch: true, continuesAfterRelaunch: true });
+      if (modeCase === "live") {
+        // Default still needs a person's decision on the continuation's first action.
+        const permission = await until(() => events().find(event => event.kind === "permission_request"),
+          "Default did not ask before running the worktree command");
+        assert.equal(permission.title, "git status --short");
+        manager.resolvePermission(sessionId, permission.requestId, "deny");
+      }
       await until(() => {
         const meta = store.readMeta(sessionId);
         return meta?.status === "idle" && !!meta.agentSessionId && meta.agentSessionId !== primaryConversation;
       }, "Managed worktree did not relaunch");
+      if (modeCase === "full") {
+        assert.equal(store.readMeta(sessionId)?.providerConversationCwd, worktree.path);
+        assert.equal(store.readMeta(sessionId)?.config.permissionMode, ANTIGRAVITY_FULL_PERMISSIONS_MODE.id);
+        assert.equal(relayRequests, 1);
+        assert.equal(events().filter(event => event.kind === "user_message").length, 1);
+        assert.ok(events().some(event => event.kind === "tool_call_update" &&
+          event.title === "git status --short" && event.status === "completed"));
+        const prompts = readFileSync(join(state, "calls.jsonl"), "utf8").trim().split("\n")
+          .map(line => JSON.parse(line)).filter(call => call.method === "session/prompt");
+        assert.equal(prompts.length, 2);
+        const [history, continuation] = prompts[1].promptTexts;
+        assert.match(history, /user: Fixture create managed worktree.*writableNow.*true.*End your turn now/su);
+        assert.ok(continuation.includes(worktree.path));
+        return;
+      }
       assert.equal(store.readMeta(sessionId)?.config.permissionMode, "default");
       assert.ok(!events().some((event) => event.kind === "error" && event.source === "antigravity_worktree_auto"));
       return;

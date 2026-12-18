@@ -2762,7 +2762,16 @@ test("every worktree switch tells the agent to end its turn when the work contin
     assert.match(result.isolation.nextStep, /End your turn now/, tool);
     assert.match(result.isolation.nextStep, /do not ask the user to send a message/, tool);
   }
-  // A worktree the live sandbox can already write needs no next step.
+  // Folder-bound providers still replace the conversation when the worktree is writable.
+  const { deps: handoff } = makeDeps(() => ({
+    status: 200,
+    body: { worktree, session, isolation: { writableNow: true, writableAtNextLaunch: true, continuesAfterRelaunch: true } },
+  }));
+  const moved = resultJson(await callTool(handoff, "select_worktree", { path: worktree.path }));
+  assert.equal(moved.isolation.writableNow, true);
+  assert.match(moved.isolation.nextStep, /End your turn now/);
+  assert.doesNotMatch(moved.isolation.nextStep, /cannot write/);
+  // A writable worktree without a conversation change needs no next step.
   const { deps: writable } = makeDeps(() => ({
     status: 200,
     body: { worktree, session, isolation: { writableNow: true, writableAtNextLaunch: true } },

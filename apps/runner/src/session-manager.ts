@@ -748,6 +748,15 @@ interface RequestingTurn {
   selectionIntentRevision: number;
 }
 
+/** Antigravity binds a conversation to its original folder independently of sandbox access.
+ * Unknown folders on older sessions still resume in place. */
+function conversationHandoffSource(
+  meta: SessionMeta, compatibility: DriverOptions["acpCompatibility"], cwd: string,
+): string | undefined {
+  return compatibility?.profile === "antigravity" && meta.providerConversationCwd &&
+    !sameWorktreePath(meta.context, meta.providerConversationCwd, cwd) ? meta.providerConversationCwd : undefined;
+}
+
 /** The runner's turn after the relaunch a session's own worktree switch needed (#3810). */
 export function worktreeContinuationPrompt(worktree: { path: string; branch: string }): string {
   return `Wollipog relaunched this session in the worktree you switched to: ${worktree.path} ` +
@@ -964,10 +973,10 @@ interface ActiveSession {
    * original OS cwd, then the drain resumes the same conversation inside the selected worktree
    * before admitting another turn. */
   pendingWorktreeRebind?: string;
-  /** The selected worktree this process cannot write, which the session's own turn switched to
+  /** The selected worktree that requires a new writable boundary or a fresh conversation
    * (#3810). Once the rebind into exactly that worktree has run, the runner continues the task
    * there with one automatic turn. A later selection, an interrupt, or a stop clears it. */
-  worktreeRebindContinuation?: string;
+  worktreeRebindContinuation?: { path: string; reason: "sandbox" | "conversation" };
   /** This process's bwrap boundary protects a managed worktree's Git registration: only its launch
    * worktree and `boundOwnedWorktrees` have writable Git admin directories, so a worktree created
    * after launch has writable files but cannot be committed in until the next launch. */
@@ -3738,6 +3747,9 @@ export class SessionManager {
    * prompts or approved Location switch continuations (`locationcont_*`). */
   private isStaleWorktreeContinuation(sessionId: string, entry: ActiveSession, queued: QueuedPrompt): boolean {
     if (!queued.id.startsWith("worktreecont_") || !queued.worktreeContinuation) return false;
+    // Until submission, a newer prompt can take the history into the replacement conversation
+    // itself, even if it arrived during the final Git proof after this turn left the queue.
+    if (entry.freshConversation?.handoffFrom && entry.queue.some(prompt => !automaticTurn(prompt))) return true;
     const { path, selectionRevision, selectionIntentRevision } = queued.worktreeContinuation;
     if (selectionRevision !== undefined &&
         (this.worktreeSelectionRevisions.get(sessionId) ?? 0) !== selectionRevision) {
@@ -3841,7 +3853,7 @@ export class SessionManager {
   }
 
   /** Activate a create, attach, or select, and say what the live sandbox can do with it. When the
-   * session's own turn switched to a worktree it cannot write yet, the turn's end relaunches it there
+   * session's own switch needs a new sandbox or conversation, the turn's end relaunches it there
    * and the runner continues the task by itself (#3810); the notice tells the agent so. */
   private async activateWorktreeWithNotice(
     meta: SessionMeta,
@@ -3849,11 +3861,11 @@ export class SessionManager {
     requester?: RequestingTurn,
   ): Promise<{ snapshot: SessionSnapshot; isolation: SessionWorktreeIsolationNotice }> {
     const isolation = await this.worktreeIsolationNotice(meta, worktree.path);
-    const snapshot = await this.activateWorktree(meta, worktree, isolation.writableNow ? undefined : requester);
+    const snapshot = await this.activateWorktree(meta, worktree, requester, isolation.writableNow);
     const continuation = this.active.get(meta.sessionId)?.worktreeRebindContinuation;
     return {
       snapshot,
-      isolation: continuation && sameWorktreePath(meta.context, continuation, worktree.path)
+      isolation: continuation && sameWorktreePath(meta.context, continuation.path, worktree.path)
         ? { ...isolation, continuesAfterRelaunch: true }
         : isolation,
     };
@@ -3863,6 +3875,7 @@ export class SessionManager {
     meta: SessionMeta,
     worktree: SessionWorktreeView,
     continuationRequester?: RequestingTurn,
+    writableNow = true,
   ): Promise<SessionSnapshot> {
     // Every worktree switch funnels through here — select, create, and attach alike — so the
     // quarantine guard belongs at this choke point rather than on one entry. The recovery
@@ -3944,8 +3957,9 @@ export class SessionManager {
       // normally before activation completed with no intervening prompt, interrupt, or selection
       // (#4904). Any other selection, including one back to the launch worktree, supersedes it.
       active.worktreeRebindContinuation = continuationRequester && active.pendingWorktreeRebind &&
+          (!writableNow || conversationHandoffSource(updated, active.acpCompatibility, worktree.path)) &&
           this.worktreeContinuationTurnEligible(meta.sessionId, active, continuationRequester)
-        ? worktree.path
+        ? { path: worktree.path, reason: writableNow ? "conversation" : "sandbox" }
         : undefined;
       if (active.pendingWorktreeRebind && !active.running && !active.providerInitiatedTurnActive) {
         setImmediate(() => this.scheduleDrain(meta.sessionId));
@@ -11150,12 +11164,12 @@ export class SessionManager {
       // an ACP conversation (`restartResumeId`), so it is a new conversation by design, unseeded.
       // Unknown (an older session) keeps resuming.
       const antigravityProfile = launchPreparation?.acpCompatibility?.profile === "antigravity";
-      if (resumeId && antigravityProfile &&
-          meta.providerConversationCwd && !sameWorktreePath(meta.context, meta.providerConversationCwd, cwd)) {
+      const handoffSource = conversationHandoffSource(meta, launchPreparation?.acpCompatibility, cwd);
+      if (resumeId && handoffSource) {
         // Nothing is recorded until the fresh conversation's id is captured (`freshConversation`):
         // a launch that fails first leaves the old conversation, its folder and no pending handoff,
         // so a retry here seeds again and a return to the old folder resumes it untouched.
-        replacedConversationCwd = meta.providerConversationCwd;
+        replacedConversationCwd = handoffSource;
         conversationHandoff = this.conversationHandoff(sessionId, replacedConversationCwd, cwd);
         resumeId = undefined;
         this.emitEvent(sessionId, {
@@ -17721,7 +17735,8 @@ export class SessionManager {
           : retirement
           ? "this provider conversation cannot resume, so the provider keeps its launch sandbox after one of " +
             "its worktrees was retired; restart the session to drop it"
-          : "the selected worktree cannot resume this provider conversation",
+          : "The selected worktree cannot resume this provider conversation. " +
+            "Restart the session in the selected worktree and send the task again.",
       });
       if (entry.queue.length) setImmediate(() => this.scheduleDrain(sessionId));
       return;
@@ -17764,8 +17779,9 @@ export class SessionManager {
     // The session's own switch into exactly this worktree continues once the relaunch has run
     // (#3810). Capture it before the entry retires; prompts already waiting run instead of it.
     const selectedBranch = this.attributedWorktreeForPath(meta, selectedPath)?.branch;
-    const continuation = !queued.length && selectedBranch && entry.worktreeRebindContinuation &&
-        sameWorktreePath(meta.context, entry.worktreeRebindContinuation, selectedPath)
+    const requested = entry.worktreeRebindContinuation;
+    const continuation = !queued.length && selectedBranch && requested &&
+        sameWorktreePath(meta.context, requested.path, selectedPath)
       ? { path: selectedPath, branch: selectedBranch }
       : undefined;
     const continuationRevision = this.worktreeSelectionRevisions.get(sessionId) ?? 0;
@@ -17774,7 +17790,8 @@ export class SessionManager {
     if (continuation) {
       this.emitEvent(sessionId, {
         kind: "stderr",
-        text: `Relaunching this session in worktree ${continuation.branch} so it can write there. ` +
+        text: `Relaunching this session in worktree ${continuation.branch} ` +
+          (requested?.reason === "conversation" ? "to start a conversation in that folder. " : "so it can write there. ") +
           "It continues the task on its own once the relaunch finishes.",
       });
     }
@@ -17922,7 +17939,10 @@ export class SessionManager {
         const hasQueuedWork = (this.preLaunchQueues.get(sessionId)?.length ?? 0) > 0;
         this.activatePreLaunchQueue(sessionId);
         // A selection made (or queued) while the relaunch ran supersedes the switch, even one back to its path.
+        // Launch preparation refreshes the provider profile. A writable switch only needs
+        // another turn if the replacement really did start with a handoff.
         const continued = !hasQueuedWork && !!continuation &&
+          (requested?.reason !== "conversation" || !!reboundEntry?.freshConversation?.handoffFrom) &&
           (this.worktreeSelectionRevisions.get(sessionId) ?? 0) === continuationRevision &&
           (this.worktreeSelectionIntentRevisions.get(sessionId) ?? 0) === continuationIntentRevision &&
           this.queueWorktreeContinuation(sessionId, reboundEntry, {
@@ -17948,6 +17968,12 @@ export class SessionManager {
       const ownsGeneration = this.launchGenerations.get(sessionId) === launchGeneration;
       const retirementPending = this.closing.has(sessionId);
       if (!launched && ownsGeneration && !superseded) {
+        if (continuation && this.store.readMeta(sessionId)?.status !== "stopped") {
+          this.emitEvent(sessionId, {
+            kind: "stderr",
+            text: "The worktree switch failed. Resolve the reported error, then send a message to retry in the selected worktree.",
+          });
+        }
         this.rejectPreLaunchQueue(
           sessionId,
           this.store.readMeta(sessionId)?.status === "stopped"
