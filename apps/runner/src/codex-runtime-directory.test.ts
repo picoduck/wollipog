@@ -138,6 +138,9 @@ for (const driver of ["claude-code", "acp", "pi"] as const) {
       assert.ok(captured);
       const directory = join(store.sessionPath("session"), "runtime");
       assert.equal(captured.env.XDG_RUNTIME_DIR, directory);
+      if (process.env.DBUS_SESSION_BUS_ADDRESS === undefined) {
+        assert.equal(captured.env.DBUS_SESSION_BUS_ADDRESS, "unix:path=/run/user/1000/bus");
+      }
       assert.equal(captured.codexRuntimeDirectory, undefined);
       assert.equal(lstatSync(directory).mode & 0o7777, 0o700);
       assert.equal(lstatSync(directory).uid, process.getuid!());

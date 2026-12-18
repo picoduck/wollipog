@@ -6,6 +6,7 @@ import { artifactGuidance } from "./artifact-guidance.js";
 import { QUESTION_GUIDANCE_RETRACTION, questionGuidance } from "./question-guidance.js";
 import { providerCommandHomeWriteSeparationDiagnostic } from "./provider-command-home-write-separation.js";
 import { shellGuidance } from "./shell-guidance.js";
+import { privateRuntimeEnvironment } from "./runtime-environment.js";
 import { restartResumeId } from "./restart-resume.js";
 import { campaignOperationEvidenceCurrent } from "./campaign-operation-evidence.js";
 import { effectiveProjectMemoryKey, prepareProjectMemory, prepareProjectMemoryArgs, projectMemoryKey, projectMemoryUnavailable } from "./project-memory.js";
@@ -11611,7 +11612,9 @@ export class SessionManager {
         setupEnvironment,
       );
       meta.env = { ...meta.env, ...runtimeSetupEnvironment,
-        ...(runtimeDirectory ? { XDG_RUNTIME_DIR: runtimeDirectory } : {}) };
+        ...(runtimeDirectory ? meta.driver === "codex-app-server"
+          ? { XDG_RUNTIME_DIR: runtimeDirectory }
+          : privateRuntimeEnvironment(runtimeDirectory, meta.env) : {}) };
       isolation = this.worktreeSetupIsolationEnvironment(
         isolation,
         runtimeSetupEnvironment,
