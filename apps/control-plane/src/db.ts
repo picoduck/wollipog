@@ -1430,6 +1430,7 @@ CREATE TABLE IF NOT EXISTS session_attention (
   meaningful_at INTEGER NOT NULL,
   result_revision TEXT,
   result_at INTEGER,
+  result_superseded INTEGER NOT NULL DEFAULT 0,
   pending_response INTEGER NOT NULL DEFAULT 0,
   human_handoff_revision TEXT
 );
@@ -3619,6 +3620,7 @@ interface SessionSummaryRow extends SessionRow {
   summary_meaningful_at: number | null;
   summary_result_revision: string | null;
   summary_result_at: number | null;
+  summary_result_superseded: number | null;
   summary_handoff_revision: string | null;
   summary_ack_revision: string | null;
   summary_ack_counter: number | null;
@@ -3674,7 +3676,8 @@ function summaryRowFromTuple(values: readonly unknown[]): SessionSummaryRow {
     summary_audience: values[i++], summary_owns: values[i++], summary_children: values[i++],
     summary_jobs: values[i++], summary_tool_calls: values[i++], summary_conversion: values[i++],
     summary_worktree: values[i++], summary_attention_revision: values[i++], summary_meaningful_at: values[i++],
-    summary_result_revision: values[i++], summary_result_at: values[i++], summary_handoff_revision: values[i++],
+    summary_result_revision: values[i++], summary_result_at: values[i++],
+    summary_result_superseded: values[i++], summary_handoff_revision: values[i++],
     summary_ack_revision: values[i++], summary_ack_counter: values[i++],
   } as unknown as SessionSummaryRow;
 }
@@ -7285,6 +7288,9 @@ export class ControlPlaneDb {
     db.exec(SCHEMA);
     for (const [table, defaultValue] of [["session_attention", 0], ["session_result_acknowledgments", 1]] as const) {
       const columns = db.prepare(`PRAGMA table_info(${table})`).all() as unknown as Array<{ name: string }>;
+      if (table === "session_attention" && !columns.some((column) => column.name === "result_superseded")) {
+        db.exec("ALTER TABLE session_attention ADD COLUMN result_superseded INTEGER NOT NULL DEFAULT 0");
+      }
       if (!columns.some((column) => column.name === "revision")) {
         db.exec(`ALTER TABLE ${table} ADD COLUMN revision INTEGER NOT NULL DEFAULT ${defaultValue}`);
       }
@@ -14531,7 +14537,7 @@ export class ControlPlaneDb {
         WHERE json_extract(tree.value,'$.path')=session.worktree_path LIMIT 1) END AS summary_worktree,
       attention.revision AS summary_attention_revision, attention.meaningful_at AS summary_meaningful_at,
       attention.result_revision AS summary_result_revision, attention.result_at AS summary_result_at,
-      attention.human_handoff_revision AS summary_handoff_revision,
+      attention.result_superseded AS summary_result_superseded, attention.human_handoff_revision AS summary_handoff_revision,
       ack.result_revision AS summary_ack_revision, ack.revision AS summary_ack_counter
       FROM sessions session JOIN session_ownership ownership ON ownership.session_id=session.id
       LEFT JOIN workspace_overrides workspace_override ON workspace_override.runner_id=session.runner_id AND workspace_override.workspace_id=session.workspace_id
@@ -22094,7 +22100,7 @@ export class ControlPlaneDb {
       this.deleteSessionSearchRows(id);
       this.stmt("DELETE FROM session_events WHERE session_id=?").run(id);
       this.stmt(`UPDATE session_attention SET meaningful_at=(SELECT created_at FROM sessions WHERE id=?),
-        result_revision=NULL,result_at=NULL,pending_response=0,human_handoff_revision=NULL,revision=revision+1
+        result_revision=NULL,result_at=NULL,result_superseded=0,pending_response=0,human_handoff_revision=NULL,revision=revision+1
         WHERE session_id=?`).run(id, id);
       this.stmt("DELETE FROM session_attention_results WHERE session_id=?").run(id);
       this.stmt(`UPDATE session_result_acknowledgments SET result_revision='',revision=revision+1
@@ -31542,30 +31548,49 @@ export class ControlPlaneDb {
   /** Called only for live evidence, including a live frame waiting behind a history gap. */
   observeSessionAttentionEvent(sessionId: string, payload: SessionEventPayload, ts: number, revision: string): void {
     const message = payload.kind === "agent_message" && !payload.parentToolUseId;
-    const observed = (message && (payload.text.trim() || payload.final === true)) ||
-      payload.kind === "agent_response_completed" || (payload.kind === "user_message" && payload.final !== false) ||
-      payload.kind === "question_request" || payload.kind === "permission_request";
-    if (observed && !this.stmt("INSERT OR IGNORE INTO session_attention_results(session_id,revision) VALUES (?,?)")
+    const prompt = payload.kind === "user_message" && payload.final !== false;
+    const tool = payload.kind === "tool_call" && !payload.parentToolUseId;
+    const background = payload.kind === "stderr" && !!payload.backgroundPrompt;
+    const interrupted = payload.kind === "turn_interrupted";
+    const output = message && !!payload.text.trim();
+    const observed = prompt || tool || background || interrupted || output || (message && payload.final === true) ||
+      payload.kind === "agent_response_completed" || payload.kind === "question_request" || payload.kind === "permission_request";
+    if (!observed || !this.stmt("INSERT OR IGNORE INTO session_attention_results(session_id,revision) VALUES (?,?)")
       .run(sessionId, revision).changes) return;
+
+    // A steer belongs to the active response. A verified restart notice is informational.
+    // Review and campaign continuations are ordinary new turns regardless of their display text.
+    const newTurn = background || (prompt && !payload.deliveryIntent && !(payload.commandId && this.stmt(
+      "SELECT 1 FROM session_system_notice_commands WHERE session_id=? AND command_id=?",
+    ).get(sessionId, payload.commandId)));
+    if (newTurn || interrupted) {
+      this.stmt("UPDATE session_attention SET pending_response=0 WHERE session_id=? AND pending_response=1").run(sessionId);
+    }
+    // Some automatic turns have no user bubble. Only live top-level work can retire a result,
+    // never a status replay, a trailing tool update, or a nested worker. Keep its exact revision
+    // for in-flight acknowledgments and leave each viewer's unread state alone.
+    if (newTurn || interrupted || tool || output) {
+      this.stmt(`UPDATE session_attention SET result_superseded=1,revision=revision+1
+        WHERE session_id=? AND result_revision IS NOT NULL AND result_superseded=0`).run(sessionId);
+    }
     // `final` completes a message item, which can precede more tools or commentary. Only the
     // provider's successful response boundary promotes live output into review work.
-    if (message && payload.text.trim()) {
+    if (output) {
       this.stmt(`INSERT INTO session_attention(session_id,meaningful_at,pending_response)
         SELECT id,created_at,1 FROM sessions WHERE id=?
         ON CONFLICT(session_id) DO UPDATE SET pending_response=1`).run(sessionId);
       return;
     }
-    const pending = (this.stmt("SELECT pending_response FROM session_attention WHERE session_id=?")
+    const final = payload.kind === "agent_response_completed" && (this.stmt("SELECT pending_response FROM session_attention WHERE session_id=?")
       .get(sessionId) as { pending_response: number } | undefined)?.pending_response === 1;
-    const final = payload.kind === "agent_response_completed" && pending;
-    const meaningful = final || (payload.kind === "user_message" && payload.final !== false) || payload.kind === "question_request" ||
+    const meaningful = final || prompt || payload.kind === "question_request" ||
       payload.kind === "permission_request";
     if (!meaningful) return;
     this.stmt(`INSERT INTO session_attention(session_id,meaningful_at) VALUES (?,?)
       ON CONFLICT(session_id) DO UPDATE SET meaningful_at=MAX(meaningful_at,excluded.meaningful_at)`)
       .run(sessionId, ts);
     if (final) {
-      this.stmt(`UPDATE session_attention SET result_revision=?,result_at=?,pending_response=0
+      this.stmt(`UPDATE session_attention SET result_revision=?,result_at=?,result_superseded=0,pending_response=0
         WHERE session_id=? AND (result_revision IS NULL OR result_revision<>?)`)
         .run(revision, ts, sessionId, revision);
     }
@@ -31931,6 +31956,7 @@ export class ControlPlaneDb {
         acknowledgedRevision: row.summary_ack_revision ?? null,
         acknowledgmentRevision: row.summary_ack_counter ?? 0,
         result: row.summary_result_revision ? { revision: row.summary_result_revision, at: row.summary_result_at!,
+          ...(row.summary_result_superseded ? { superseded: true as const } : {}),
           owner: controller && row.summary_handoff_revision !== row.summary_result_revision ? "orchestrator" : "human" } : null,
       },
       driver: (row.driver as AgentDriverKind) ?? "acp",
@@ -32226,7 +32252,7 @@ export class ControlPlaneDb {
       } : pending,
       attention: (() => {
         const facts = this.stmt("SELECT * FROM session_attention WHERE session_id=?").get(row.id) as
-          { revision: number; meaningful_at: number; result_revision: string | null; result_at: number | null; human_handoff_revision: string | null } | undefined;
+          { revision: number; meaningful_at: number; result_revision: string | null; result_at: number | null; result_superseded: number; human_handoff_revision: string | null } | undefined;
         return {
           version: 1 as const,
           revision: facts?.revision ?? 0,
@@ -32237,6 +32263,7 @@ export class ControlPlaneDb {
                 (isPolicyApproval(request) ? this.getPolicyHookApproval(row.id, request.requestId)?.createdAt : undefined) ?? row.created_at })),
           meaningfulAt: facts?.meaningful_at ?? row.created_at,
           result: facts?.result_revision ? { revision: facts.result_revision, at: facts.result_at!,
+            ...(facts.result_superseded ? { superseded: true as const } : {}),
             owner: facts.human_handoff_revision !== facts.result_revision && this.sessionResultOrchestrator(row.id)
               ? "orchestrator" as const : "human" as const } : null,
         };

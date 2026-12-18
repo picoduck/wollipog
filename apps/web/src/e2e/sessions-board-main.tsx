@@ -9,6 +9,7 @@ import {
   type RunnerView,
   type ProviderLoginView,
   type SessionReminderView,
+  type SessionEventPayload,
   type SessionView,
   type UiSnapshotMessage,
 } from "@wollipog/protocol";
@@ -445,6 +446,31 @@ if (new URLSearchParams(location.search).has("campaigns")) {
   }
 }
 
+// Same transcript before and after delivery of the superseding attention fact (#5289).
+const unfinished = new URLSearchParams(location.search).has("unfinished");
+const migrationHistory: SessionEventPayload[] = unfinished ? [
+  { kind: "user_message", text: "Check the migration and request review." },
+  { kind: "agent_message", text: "The migration is waiting for review.", final: true },
+  { kind: "agent_response_completed" },
+  { kind: "user_message", text: "Review returned four findings.", campaignContinuation: true },
+  { kind: "tool_call", title: "Inspect review findings", toolCallId: "check", status: "failed", text: "Command refused" },
+  { kind: "turn_interrupted" },
+] : [];
+if (unfinished) {
+  const at = Date.now() - 60_000;
+  sessions.splice(0, sessions.length, ...[
+    "Check the migration", "Compare the release candidates on every supported operating system and architecture",
+    "Verify the upgrade", "Review logs", "Audit browser tests", "Update screenshots",
+  ].map((title, index) => session(`migration-${index}`, title, "review", {
+    createdAt: at - 5000, updatedAt: at - index, lastEventAt: at - index,
+    ...(index ? {} : { messageCount: migrationHistory.length, preview: "Inspect review findings",
+      attention: { version: 1, revision: 1, meaningfulAt: at, humanActions: [], acknowledgedRevision: null,
+        result: { revision: "first", at, owner: "human" } } }),
+  })));
+}
+const fixtureEvents = (sessionId: string) => sessionId === "migration-0"
+  ? migrationHistory.map((payload, index) => ({ id: index + 1, sessionId, seq: index + 1, ts: sessions[0]!.createdAt + index * 1000, payload })) : [];
+
 const reminders: SessionReminderView[] = [
   {
     reminderId: "reminder-s-snoozed",
@@ -657,8 +683,12 @@ const client = {
       eventEpoch, children: [], attentionOwners: [], unidentifiedChildren: 0, nextAfter: null, truncated: false,
     }),
   } : {}),
-  getSessionEventPage: async () => ({ events: [], hasOlder: false }) as never,
-  getSessionEventTailPage: async () => ({ events: [], hasOlder: false }) as never,
+  getSessionEventPage: async (id: string, after: number) => unfinished
+    ? { eventEpoch: 0, cacheComplete: true, events: fixtureEvents(id).filter(event => event.seq > after) }
+    : { events: [], hasOlder: false },
+  getSessionEventTailPage: async (id: string) => unfinished
+    ? { eventEpoch: 0, cacheComplete: true, events: fixtureEvents(id), nextBefore: 1, hasMoreOlder: false }
+    : { events: [], hasOlder: false },
   git: async () => ({}),
   gitSummary: async () => ({}),
   reviewFindings: async () => ({ findings: [], summary: {

@@ -172,3 +172,16 @@ test("an at-rest Full Control root sits in the Board column its campaign state i
   assert.equal(sessionBoardColumn(summary("active"), { reminderFired: true }), "review", "a fired reminder is the person's own follow-up");
   assert.equal(sessionBoardColumn(summary("verified_complete"), { reminderFired: true }), "review");
 });
+
+test("a superseded unread result never becomes ready again after work stops", () => {
+  const session = root({ orchestratorCampaign: undefined,
+    attention: { ...attention, result: { ...attention.result, superseded: true } } });
+  for (const status of ["idle", "failed", "stopped", "completed"] as const) {
+    assert.equal(outstandingSessionResult({ ...session, status }), null);
+    assert.equal(sessionFollowUp({ ...session, status }).group, "quiet");
+  }
+  assert.equal(sessionFollowUp({ ...session, attention: { ...session.attention!,
+    humanActions: [{ requestId: "permission", rank: 1, requestedAt: 2 }] } }).group, "needs_input");
+  assert.equal(sessionFollowUp({ ...session, attention: { ...attention,
+    result: { ...attention.result, revision: "r2" } } }).group, "ready_for_review");
+});
