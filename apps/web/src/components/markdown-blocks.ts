@@ -52,7 +52,13 @@ const CONTAINED_FENCE_CLOSE = /^[ \t>]*(`{3,}|~{3,})[ \t]*$/;
  * looks like a fence (indented four spaces past the container, say) is code.
  */
 export function fenceClosedAt(text: string, start: number, end: number, value: string): boolean {
-  if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end <= start || end >= text.length) return false;
+  if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end <= start) return false;
+  // The parser drops a leading byte-order mark before it counts offsets.
+  if (text.startsWith("﻿")) {
+    start += 1;
+    end += 1;
+  }
+  if (end >= text.length) return false;
   if (text[end] !== "\n" && text[end] !== "\r") return false;
   const lines = text.slice(start, end).split(LINE_ENDING);
   // One empty code line parses to the same empty value as none.

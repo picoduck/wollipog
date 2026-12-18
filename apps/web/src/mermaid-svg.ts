@@ -12,14 +12,19 @@ import { MERMAID_MAX_DIMENSION, MERMAID_SVG_MAX_CHARS, safePaletteColor, type Re
  * nothing else that loads.
  */
 
-/** CSS text with its escapes decoded, so `u\72 l(` reads as the `url(` the CSS parser would see. */
-export function decodeCssEscapes(css: string): string {
+/**
+ * CSS text with its escapes decoded, so `u\72 l(` reads as the `url(` the CSS parser would see. An
+ * escaped quote is never a string delimiter to CSS, only a character of the value, so it decodes to
+ * `escapedQuote` when one is given: `url(\"#x)` is the relative address `"#x`, not a fragment.
+ */
+export function decodeCssEscapes(css: string, escapedQuote?: string): string {
   return css.replace(/\\([0-9a-f]{1,6})[ \t\n\r\f]?|\\([^\n\r\f0-9a-f])|\\[\n\r\f]/gi, (_match, hex: string | undefined, char: string | undefined) => {
+    let decoded = char ?? "";
     if (hex) {
       const code = Number.parseInt(hex, 16);
-      return code > 0 && code <= 0x10ffff && !(code >= 0xd800 && code <= 0xdfff) ? String.fromCodePoint(code) : "�";
+      decoded = code > 0 && code <= 0x10ffff && !(code >= 0xd800 && code <= 0xdfff) ? String.fromCodePoint(code) : "�";
     }
-    return char ?? "";
+    return escapedQuote !== undefined && (decoded === "\"" || decoded === "'") ? escapedQuote : decoded;
   });
 }
 
@@ -31,7 +36,8 @@ export function decodeCssEscapes(css: string): string {
  * it. Anything that only looks like one also counts; the cost is a dropped style, never a load.
  */
 export function cssLoadsResource(css: string): boolean {
-  const text = decodeCssEscapes(css).toLowerCase();
+  // U+FFFD for an escaped quote: a value starting with it is never read as a fragment.
+  const text = decodeCssEscapes(css, "�").toLowerCase();
   if (/@import|@font-face|@namespace|image-set\(|cross-fade\(|element\(|(?:^|[^a-z0-9-])(?:src|image)\(|expression\(|-moz-binding|behavior\s*:/.test(text)) {
     return true;
   }

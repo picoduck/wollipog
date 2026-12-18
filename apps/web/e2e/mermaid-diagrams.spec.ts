@@ -464,6 +464,22 @@ test("a fence-like code line in a quote does not close a streaming diagram", asy
   }
 });
 
+test("a Gantt chart that excludes weekends renders, and one whose excluded dates would take too long falls back", async ({ page }) => {
+  await page.goto(`/assistants-e2e.html?streaming-reply&path=${encodeURIComponent(streamPaths.assistant)}`);
+  await expect(page.getByText("What did you find in the tracker review?", { exact: true })).toBeVisible();
+  const ordinary = "gantt\n  dateFormat YYYY-MM-DD\n  excludes weekends\n  Build :a1, 2026-12-01, 5d\n  Review :after a1, 3d";
+  const costly = "gantt\n  dateFormat YYYY-MM-DD\n  excludes 2000-01-03\n  Forever :2000-01-01, 1000000d";
+  await stream(page, `Schedules:\n\n\`\`\`mermaid\n${ordinary}\n\`\`\`\n\n\`\`\`mermaid\n${costly}\n\`\`\`\n`);
+  await stream(page, "", true);
+  const diagrams = reply(page).locator(".md-diagram");
+  await expect(diagrams).toHaveCount(2);
+  await expect(diagrams.first()).toHaveAttribute("data-diagram-state", "rendered");
+  await expect(diagrams.first().getByRole("img", { name: "Gantt chart" })).toBeVisible();
+  await expect(diagrams.nth(1).locator(".md-diagram-notice")).toHaveText("Couldn't render this diagram. This chart's excluded dates " +
+    "are too costly to render. They need YYYY-MM-DD dates, no until, and tasks of at most 36,600 days in all. Its source is shown instead.");
+  await expect(diagrams.nth(1).locator("pre code")).toContainText("Forever :2000-01-01, 1000000d");
+});
+
 test("a diagram in a reply with CRLF line endings renders once its fence closes, while still streaming", async ({ page }) => {
   await page.goto(`/assistants-e2e.html?streaming-reply&path=${encodeURIComponent(streamPaths.session)}`);
   await expect(page.getByText("What did you find in the tracker review?", { exact: true })).toBeVisible();
@@ -549,6 +565,7 @@ test("sanitizing drops a reference that only looks like a fragment behind a non-
 <rect class="a" width="10" height="10" fill="url( #g)" style="stroke: url(' #g')"/>
 <use href=" #g"/>
 <rect class="keep" width="10" height="10" fill="url( #g)"/>
+<rect class="escaped" width="10" height="10" fill="url(\\&quot;#g)" style="stroke: url(\\22 #g)"/>
 </svg>`;
   const result = await sanitize(page, markup);
   expect(result.ok).toBe(true);
@@ -558,6 +575,10 @@ test("sanitizing drops a reference that only looks like a fragment behind a non-
   expect(result.diagram.svg).not.toMatch(/<use[\s>]/);
   expect(result.diagram.svg).not.toMatch(/url\(\s*["']?\s*[^#\s"'][^)]*#g/);
   expect(result.diagram.svg).toMatch(/class="keep"[^>]*fill="url\( #g\)"|fill="url\( #g\)"[^>]*class="keep"/);
+  // An escaped quote is part of the address, so `"#g` is a relative path, not a fragment.
+  const escaped = /<rect[^>]*class="escaped"[^>]*>/.exec(result.diagram.svg)?.[0] ?? "";
+  expect(escaped).toContain('class="escaped"');
+  expect(escaped).not.toMatch(/fill=|style=/);
 });
 
 test("sanitizing refuses markup that is not one sized SVG, or is too large to show", async ({ page }) => {

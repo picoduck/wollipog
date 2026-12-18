@@ -22,6 +22,8 @@ import {
   isMermaidLanguage,
   mermaidFrameDocument,
   mermaidFrameNonce,
+  mermaidGanttExcludedDays,
+  MERMAID_GANTT_MAX_EXCLUDED_DAYS,
   mermaidFrameResult,
   mermaidFileName,
   mermaidPngScale,
@@ -73,6 +75,24 @@ test("a diagram with more statements than a page can lay out without freezing fa
   assert.equal(mermaidPreflight(`block-beta\n${Array.from({ length: MERMAID_MAX_STATEMENTS }, (_, index) => `b${index}`).join(" ")}`), reason);
   assert.equal(mermaidPreflight(lines("mindmap\n  root", MERMAID_MAX_STATEMENTS, (index) => `    n${index}`)), reason);
   assert.equal(MERMAID_MAX_EDGES <= MERMAID_MAX_STATEMENTS, true);
+});
+
+test("a Gantt chart whose excluded dates Mermaid would walk day by day for too long fails before anything loads", () => {
+  const gantt = (body: string) => `gantt\n  dateFormat YYYY-MM-DD\n  excludes weekends\n${body}`;
+  // Without excludes there is no walk, however long the tasks.
+  assert.equal(mermaidGanttExcludedDays("gantt\n  dateFormat YYYY-MM-DD\n  a :2000-01-01, 1000000d"), 0);
+  assert.equal(mermaidGanttExcludedDays("flowchart TD\n  excludes --> 5d"), 0);
+  assert.equal(mermaidGanttExcludedDays(gantt("  Build :a1, 2024-01-01, 3d\n  Test :after a1, 2w\n  Ship :2024-02-01, 2024-03-01")), 17);
+  assert.equal(mermaidGanttExcludedDays(gantt("  a :2024-01-01, 12h\n  b :2024-01-01, 2M\n  c :2024-01-01, 1y")), 0.5 + 62 + 366);
+  assert.equal(mermaidPreflight(gantt("  Build :a1, 2024-01-01, 3d\n  Test :after a1, 2w")), null);
+  assert.equal(mermaidPreflight(gantt(`  a :2000-01-01, ${MERMAID_GANTT_MAX_EXCLUDED_DAYS}d`)), null);
+  const reason = "This chart's excluded dates are too costly to render. They need YYYY-MM-DD dates, no until, and tasks of at most 36,600 days in all.";
+  assert.equal(mermaidPreflight(gantt(`  a :2000-01-01, ${MERMAID_GANTT_MAX_EXCLUDED_DAYS + 1}d`)), reason);
+  assert.equal(mermaidPreflight(gantt(Array.from({ length: 5 }, (_, index) => `  t${index} :2000-01-01, 10000d`).join("\n"))), reason);
+  // An end date in another format, or `until`, is walked too, for a length the source cannot tell.
+  assert.equal(mermaidPreflight("gantt\n  dateFormat YYYY\n  excludes weekends\n  a :0001, 9999"), reason);
+  assert.equal(mermaidPreflight("gantt\n  dateFormat x\n  excludes weekends\n  a :0, 1000000000000"), reason);
+  assert.equal(mermaidPreflight(gantt("  a :a, 2000-01-01, 1d\n  b :1990-01-01, until a")), reason);
 });
 
 test("the cache is least-recently-used and bounded by entries", () => {
@@ -287,7 +307,11 @@ test("a fence counts as closed with any CommonMark line ending", () => {
   assert.equal(closed("> ```mermaid\r\n> flowchart TD\r\n> ```\r\n"), true);
   assert.equal(closed("```mermaid\n\n```\n"), true, "one empty code line, closed");
   assert.equal(closed("```mermaid\n\n"), false);
-  assert.equal(closed("﻿```mermaid\nflowchart TD\n```\n"), false, "offsets past a byte-order mark stay unconfirmed until the reply settles");
+  // The parser drops a leading byte-order mark before counting offsets.
+  assert.equal(closed("\uFEFF```mermaid\nflowchart TD\n```\n"), true);
+  assert.equal(closed("\uFEFF```mermaid\nflowchart TD\n```"), false);
+  assert.equal(closed("\uFEFF```mermaid\nflowchart TD\n"), false);
+  assert.equal(closed("\uFEFF> ```mermaid\n> flowchart TD\n>     ```\n"), false);
 });
 
 test("no prefix of a streaming reply is confirmed with a source the finished reply does not have", () => {
@@ -298,6 +322,7 @@ test("no prefix of a streaming reply is confirmed with a source the finished rep
     "```mermaid\r\nflowchart TD\r\n  A-->B\r\n````\r\n```\r\nDone\r\n",
     "~~~~mermaid\nflowchart TD\n~~~\n  A-->B\n~~~~~\n",
     "> - ```mermaid\n>   flowchart TD\n>   A-->B\n>   ```\n",
+    "\uFEFF```mermaid\r\nflowchart TD\r\n  A-->B\r\n```\r\nDone\r\n",
   ];
   for (const reply of replies) {
     const final = firstCodeBlock(reply)!;
@@ -320,6 +345,8 @@ test("CSS escapes decode the way a CSS parser reads them", () => {
   assert.equal(decodeCssEscapes("u\\72 l("), "url(");
   assert.equal(decodeCssEscapes("\\75\\72\\6c("), "url(");
   assert.equal(decodeCssEscapes("\\@import"), "@import");
+  assert.equal(decodeCssEscapes("url(\\\"#x) \\27 "), "url(\"#x) '", "an escaped quote decodes as itself by default");
+  assert.equal(decodeCssEscapes("url(\\\"#x) \\27 ", "�"), "url(�#x) �");
 });
 
 test("CSS that could load anything is recognized, fragment references are not", () => {
@@ -347,9 +374,18 @@ test("CSS that could load anything is recognized, fragment references are not", 
     "fill: url(\"\ufffd#gradient\")",
     "fill: url(\"\u0000#gradient\")",
     "fill: url(/**/#gradient)",
+    // An escaped quote is a character of an unquoted URL, never its delimiter: `"#gradient` is a
+    // relative address.
+    "fill: url(\\\"#gradient)",
+    "fill: url(\\'#gradient)",
+    "fill: url(\\22 #gradient)",
+    "fill: url(\\000027#gradient)",
+    "fill: url(\"\\\"#gradient\")",
   ]) assert.equal(cssLoadsResource(css), true, JSON.stringify(css));
   for (const css of ["fill: url(#gradient)", "marker-end: url( '#arrow' )", "fill: #fff; stroke: red", ".node rect { fill: #333 }",
-    "fill: url(\t\n\f#gradient)", "fill: url(' \t#gradient')", "fill: url(\"\u0001#gradient\")", "fill: URL(#Gradient)"]) {
+    "fill: url(\t\n\f#gradient)", "fill: url(' \t#gradient')", "fill: url(\"\u0001#gradient\")", "fill: URL(#Gradient)",
+    // An escaped `#` is still a fragment marker, and an escaped quote inside a string is only text.
+    "fill: url(\\23 gradient)", "fill: url(\"#a\\\"b\")"]) {
     assert.equal(cssLoadsResource(css), false, css);
   }
 });
