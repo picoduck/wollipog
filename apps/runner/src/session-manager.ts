@@ -11611,7 +11611,7 @@ export class SessionManager {
         setupEnvironment,
       );
       meta.env = { ...meta.env, ...runtimeSetupEnvironment,
-        ...(codexRuntimeDirectory ? { XDG_RUNTIME_DIR: codexRuntimeDirectory, TMPDIR: codexRuntimeDirectory } : {}) };
+        ...(codexRuntimeDirectory ? { XDG_RUNTIME_DIR: codexRuntimeDirectory } : {}) };
       isolation = this.worktreeSetupIsolationEnvironment(
         isolation,
         runtimeSetupEnvironment,

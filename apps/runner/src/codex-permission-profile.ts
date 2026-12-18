@@ -201,10 +201,12 @@ function tomlString(value: string): string {
 export function codexPermissionProfileOverrides(
   base: CodexPermissionProfileBase,
   hookStateDir: string,
+  runtimeDirectory?: string,
 ): [string, string] {
   return [
     `${PERMISSIONS_PREFIX}{extends=${tomlString(base)},` +
-      `filesystem={${tomlString(hookStateDir)}="deny"}}`,
+      `filesystem={${tomlString(hookStateDir)}="deny"` +
+      (base === ":workspace" && runtimeDirectory ? `,${tomlString(runtimeDirectory)}="write"` : "") + "}}",
     `${DEFAULT_PERMISSIONS_PREFIX}${tomlString(CODEX_GUARD_PERMISSION_PROFILE_ID)}`,
   ];
 }
@@ -391,6 +393,7 @@ export async function verifyCodexPermissionProfileDeny(
     command: string;
     base: CodexPermissionProfileBase;
     hookStateDir: string;
+    runtimeDirectory?: string;
     cwd: string;
     /** The environment the PROVIDER will launch with. `CODEX_HOME` and `PATH` decide which binary
      * runs and which configuration it resolves, so proving the deny under a different environment
@@ -412,7 +415,7 @@ export async function verifyCodexPermissionProfileDeny(
     return { ok: false, reason: `probe file could not be written: ${(error as Error).message}` };
   }
   try {
-    const [profileOverride] = codexPermissionProfileOverrides(launch.base, launch.hookStateDir);
+    const [profileOverride] = codexPermissionProfileOverrides(launch.base, launch.hookStateDir, launch.runtimeDirectory);
     // A POSITIVE signal is required, because an exit code cannot tell a real denial from a CLI that
     // never ran the probe at all. Measured on codex-cli 0.155.1: a genuine deny exits 1, an
     // undefined profile exits 1, and an unsupported flag — what a build predating permission
@@ -687,6 +690,7 @@ export function provenCodexPermissionProfile(
     legacy: CodexLegacySandbox;
     base: CodexPermissionProfileBase;
     hookStateDir: string;
+    runtimeDirectory?: string;
     cwd: string;
     env: NodeJS.ProcessEnv;
     onProcess?: CodexProbeObserver["onProcess"];
@@ -700,7 +704,7 @@ export function provenCodexPermissionProfile(
   }
   const key = JSON.stringify([
     identity, launch.args, launch.cwd, launch.env.CODEX_HOME ?? "", launch.env.HOME ?? "",
-    launch.env.PATH ?? "", launch.legacy.kind, launch.base, launch.hookStateDir,
+    launch.env.PATH ?? "", launch.legacy.kind, launch.base, launch.hookStateDir, launch.runtimeDirectory,
   ]);
   const now = deps.now();
   const cached = provenProfileLaunches.get(key);
@@ -729,6 +733,7 @@ export function provenCodexPermissionProfile(
     return deps.verifyDeny({
       onProcess,
       command: launch.command, base: launch.base, hookStateDir: launch.hookStateDir,
+      runtimeDirectory: launch.runtimeDirectory,
       cwd: launch.cwd, env: launch.env,
     });
   })().catch((error: unknown) => ({ ok: false as const, reason: `profile proof failed: ${String(error)}` }));
@@ -758,6 +763,7 @@ export async function decideCodexPermissionProfile(
     args: readonly string[];
     legacy: CodexLegacySandbox;
     hookStateDir: string | undefined;
+    runtimeDirectory?: string;
     cwd: string;
     /** The environment the provider will launch with; every probe must resolve the same way. */
     env: NodeJS.ProcessEnv;
@@ -806,7 +812,7 @@ export async function decideCodexPermissionProfile(
   }
   let overrides: [string, string];
   try {
-    overrides = codexPermissionProfileOverrides(base, launch.hookStateDir);
+    overrides = codexPermissionProfileOverrides(base, launch.hookStateDir, launch.runtimeDirectory);
   } catch (error) {
     return { active: false, reason: (error as Error).message };
   }
@@ -823,7 +829,7 @@ export async function decideCodexPermissionProfile(
   if (prove !== provenCodexPermissionProfile) launch.onProcess?.(Promise.resolve(false));
   const proof = await prove({
     command: launch.command, args: launch.args, legacy: launch.legacy, base,
-    hookStateDir: launch.hookStateDir, cwd: launch.cwd, env: launch.env, onProcess: launch.onProcess,
+    hookStateDir: launch.hookStateDir, runtimeDirectory: launch.runtimeDirectory, cwd: launch.cwd, env: launch.env, onProcess: launch.onProcess,
   });
   if (!proof.ok) return { active: false, reason: proof.reason };
   return { active: true, base, args };

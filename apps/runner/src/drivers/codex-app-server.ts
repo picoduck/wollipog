@@ -353,8 +353,8 @@ export function buildCodexTurnParams(
   const gitWritableRoots = selectedGitRoots.length
     ? [...selectedGitRoots, ...ownedWorktreeWritableRoots(cwd, ownedWorktrees)]
     : selectedGitRoots;
-  // A carried :workspace profile already grants TMPDIR (set to the private runtime leaf at
-  // launch). Keep it carried: a legacy policy would suppress its hook-state deny.
+  // A carried :workspace profile grants the runtime leaf at launch. Keep it carried:
+  // a legacy policy would suppress its hook-state deny.
   const workspaceWritableRoots = [...gitWritableRoots, ...(runtimeDirectory ? [runtimeDirectory] : [])];
   const configuredMode = cfg.permissionMode || AUTO_REVIEW_MODE;
   // Full access would let the provider unlink the worktree root or its shared Git registration
@@ -1115,6 +1115,7 @@ export class CodexAppServerDriver implements Driver {
       env: { ...process.env, ...this.opts.env },
       nativeHostLaunch: this.opts.context.kind === "native" && !this.opts.isolation,
       hookStateDir: this.opts.hookStateDir,
+      runtimeDirectory: this.opts.codexRuntimeDirectory,
       cwd: this.cwd,
     }));
     if (profile && (this.disposed || this.promptGeneration !== generationBeforeProof)) {
