@@ -2672,7 +2672,29 @@ CREATE TABLE IF NOT EXISTS session_launchers (
 );
 CREATE INDEX IF NOT EXISTS idx_session_launchers_user ON session_launchers(user_id, session_id);
 
--- Exact historical reads only. No HTTP/agent grant writer or implicit grants on upgrade.
+-- Exact historical reads only. A request records no grant and contains no source data
+-- beyond the caller's own coordinates. Retain request ids to fence late retries.
+CREATE TABLE IF NOT EXISTS historical_evidence_requests (
+  id TEXT PRIMARY KEY,
+  requester_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  owner_id TEXT NOT NULL REFERENCES identity_users(user_id) ON DELETE CASCADE,
+  organization_id TEXT NOT NULL,
+  request_id TEXT NOT NULL,
+  purpose TEXT NOT NULL,
+  request_json TEXT NOT NULL,
+  request_digest TEXT NOT NULL,
+  scope_digest TEXT NOT NULL,
+  expires_at INTEGER NOT NULL,
+  session_expires_at INTEGER NOT NULL,
+  state TEXT NOT NULL CHECK(state IN ('pending','once','session','denied','revoked','never')),
+  UNIQUE(requester_id, request_id)
+);
+CREATE INDEX IF NOT EXISTS idx_historical_requests_owner
+  ON historical_evidence_requests(owner_id, organization_id, state, expires_at);
+CREATE INDEX IF NOT EXISTS idx_historical_requests_target
+  ON historical_evidence_requests(requester_id, state, request_digest);
+
+-- No implicit grants on upgrade.
 CREATE TABLE IF NOT EXISTS historical_evidence_grants (
   id TEXT PRIMARY KEY,
   requester_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -7223,6 +7245,9 @@ export class ControlPlaneDb {
   /** Persist a thread's owner limits and the matching backing session cap together. */
   assistantThreadLimitsTransaction<T>(work: () => T): T { return this.atomic(work); }
 
+  /** Compare the private evidence preview and persist its decision/grant atomically. */
+  historicalEvidenceTransaction<T>(work: () => T): T { return this.atomic(work); }
+
   private migrateAssistantThreadBudgets(): void {
     const key = "assistant_thread_budgets_unified";
     const applied = this.db.prepare("SELECT 1 FROM control_plane_metadata WHERE key=?");
@@ -9044,6 +9069,26 @@ export class ControlPlaneDb {
     db.exec(
       "CREATE INDEX IF NOT EXISTS idx_session_stop_intents_runner ON session_stop_intents(runner_id, created_at, session_id)",
     );
+    // Session ids survive a restart. Retire live requests and grants at the event itself,
+    // even when no read occurs between stop and restart or a recipient changes back.
+    for (const [name, event, id] of [
+      ["ended", `UPDATE OF status,archived,provider_account_id,model,resolved_model,agent_id,driver,runner_id ON sessions
+        WHEN NEW.status IN ('completed','failed','stopped') OR NEW.archived=1 OR
+          NEW.provider_account_id IS NOT OLD.provider_account_id OR NEW.model IS NOT OLD.model OR
+          NEW.resolved_model IS NOT OLD.resolved_model OR NEW.agent_id IS NOT OLD.agent_id OR
+          NEW.driver IS NOT OLD.driver OR NEW.runner_id IS NOT OLD.runner_id`, "NEW.id"],
+      ["stopping", "INSERT ON session_stop_intents", "NEW.session_id"],
+      ["replaced", "UPDATE OF token_hash ON agent_control_credentials WHEN OLD.token_hash<>NEW.token_hash", "NEW.session_id"],
+      ["retired", "DELETE ON agent_control_credentials", "OLD.session_id"],
+    ]) {
+      db.exec(`CREATE TRIGGER IF NOT EXISTS historical_evidence_${name} AFTER ${event} BEGIN
+        UPDATE historical_evidence_grants SET revoked_at=unixepoch()*1000
+          WHERE requester_id=${id} AND revoked_at IS NULL AND consumed_at IS NULL
+            AND id IN (SELECT id FROM historical_evidence_requests WHERE requester_id=${id});
+        UPDATE historical_evidence_requests SET state='revoked'
+          WHERE requester_id=${id} AND state IN ('pending','once','session');
+      END`);
+    }
     // A runner-typed reason the session's last launch failed (#3843), for campaign recovery to read.
     // It lives only while that failure is the session's state: any later status clears it.
     db.exec(

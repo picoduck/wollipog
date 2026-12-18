@@ -1,5 +1,6 @@
 import { LruMap } from "../lru-map.js";
 import { CampaignClosureReports } from "./CampaignClosureReports.js";
+import { HistoricalEvidenceAccess } from "./HistoricalEvidenceAccess.js";
 import type { AssistantThreadConfirmations } from "../assistant-confirmations.js";
 import { AssistantConfirmationsNotice } from "./AssistantConfirmationCard.js";
 import { lazy, Profiler, Suspense, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, memo, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
@@ -2248,6 +2249,7 @@ export function InboxView({
             <div className="inbox-list-notices" ref={listNoticesRef}>
               <AssistantConfirmationsNotice waiting={assistantConfirmations} />
               <CampaignClosureReports />
+              <HistoricalEvidenceAccess />
               <SessionsListNotices
                 signIns={machineProviderLogins}
                 machineName={machineName}

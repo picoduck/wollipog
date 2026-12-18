@@ -1,9 +1,40 @@
 # Historical UI Evidence
 
 `read_historical_ui_evidence` is a read-only MCP tool for an ordinary session or a campaign
-participant. Both the control plane and the requesting runner need protocol 432 or later.
-Upgrading creates no access. The foundation in #5301 has no grant writer or owner setting.
-Until the permission flow or standing policy supplies a grant, requests are refused.
+participant. The original silent read needs protocol 432. On-demand access needs protocol
+433 or later on the control plane, requesting runner and owner's web client. Upgrading
+creates no access. Ordinary sessions default to **Ask Every Time**.
+
+## Asking the Owner
+
+First try a silent read with the target below. When a task needs owner permission, add an
+explicit `access` object to the same tool call. Use a new request ID for a new operation.
+Keep the purpose concise and free of secrets.
+
+```json
+{"target":{"kind":"issue","repository":"example/project","number":5199},"access":{"requestId":"audit-5199","purpose":"Check the archived layout review."}}
+```
+
+The current session owner opens **Historical Evidence** in the Sessions Inbox. If multiple
+requests are waiting, select one and review the requester, purpose, source, recipient,
+audience, expiry and **Requested Records**. Only the authorized human owner can decide,
+including in Full Control. No grant gives more access than that person has.
+
+- **Allow Once** permits the waiting read once, within 15 minutes of the original request.
+- **Allow for This Session** also permits silent reads of that same selection until the
+  session ends or 24 hours from the original request, whichever comes first. Open its active
+  entry and use **Revoke Access** to stop further reads. Session grants do not pass to children.
+- **Deny** suppresses further requests for that selection from the session, even with a new ID.
+- **Never Allow** blocks all historical evidence reads and requests from that session and
+  revokes its other live permissions. It applies to that session ID even across restarts.
+
+The tool waits in place for up to 45 seconds per call. If it returns `pending`, repeat the
+identical arguments promptly. A decision can arrive between calls. The request expires after
+15 minutes without a decision. No task restart is needed. A lost response after disclosure
+cannot be replayed. Do not change the ID or purpose to retry. A refusal is deliberately
+generic. A pending result does not establish that the requested records exist.
+The Inbox supports up to 64 live entries per owner in an organization, including up to 16
+pending entries per session. When full, new requests fail closed.
 
 ## Verification
 
@@ -54,21 +85,26 @@ or `.../image`. The two audited routes keep target details in the request body. 
 mutation audit records the caller, operation, time and outcome without storing that body or
 any bytes. Owner credentials cannot act as the receiving runtime.
 
-1. Parse with `parseHistoricalEvidenceRequest`. Use `planHistoricalEvidence` on the server
-   for the owner preview. Keep the plan private. It contains the actual recipient, audiences,
+1. Parse with `parseHistoricalEvidenceRead`. Only explicit requests pass through
+   `requestHistoricalAccess`. The authenticated agent and the owner preview share
+   `historicalRequester` and `historicalPlanForRequester` with `planHistoricalEvidence`.
+   Keep the plan private. It contains the actual recipient, audiences,
    projects, source assignments, decision revisions and exact request. The active operating
    owner must have access and the entire receiving audience must fit both source audiences.
    Unresolved models and unsupported recipients fail closed. Image reads additionally require
    the audited image tool transport and compliance with applicable campaign disclosures.
-2. #5302 can persist an exact authenticated owner decision in `historical_evidence_grants`
-   after rebuilding and comparing the plan. Bind the requester, owner, canonical request
-   digest, scope digest, expiry and one-time flag. The request digest only screens requests
-   before lookup. The scope digest binds the complete plan. No client-supplied digest grants
-   access. Revocation and lifecycle handling must invalidate outstanding grants.
-3. #5303 should evaluate standing policy at the same admission and final authorization points
-   in `readHistoricalEvidence`, including the pre-lookup screen. Restrict eligible sources before
+2. Only the human routes at `/api/historical-evidence-access` and `/:id` list, preview and
+   resolve these requests. They do not use the delegated workflow decision system. The
+   server rebuilds the plan before granting access and compares the preview digest inside
+   the transaction. Only the original session's exact retry can use a one-time grant.
+   Stop, archive, termination and recipient or credential replacement retire live access.
+3. For #5303, join the effective standing policy to `historicalEvidenceBlocked` and the
+   request and read admission paths. Keep the explicit session veto. Evaluate standing
+   policy again before delivery in `readHistoricalEvidence`. Restrict eligible sources before
    resolving ambiguity and building the plan. Recheck effective policy on every read. Never
    infer permission from ancestry, an automation run, a past approval or Full Control.
+   Preserve the pending read's grant ID across retries. Never let a standing permission
+   substitute for a consumed or denied request.
 4. The server rebuilds the plan before delivery and consumes a one-time grant with a conditional
    update. A lost response after consumption does not authorize replay. A refusal cannot tell
    an agent whether a private source exists. Keep prior approval, integrity and independent

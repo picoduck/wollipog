@@ -88,3 +88,53 @@ export function parseHistoricalEvidenceRequest(value: unknown): HistoricalEviden
       typeof sha256 !== "string" || !/^[a-f0-9]{64}$/u.test(sha256)) return null;
   return { target, image: { occurrenceId, evidenceId, artifactId, sha256 } };
 }
+
+export interface HistoricalEvidenceAccess {
+  requestId: string;
+  purpose: string;
+}
+
+/** An explicit prompt is distinct from a silent read. An invalid prompt cannot fall
+ * through to a broader grant or downgrade an image request to verification. */
+export function parseHistoricalEvidenceRead(value: unknown) {
+  if (!record(value)) return null;
+  const { access, ...coordinates } = value;
+  const request = parseHistoricalEvidenceRequest(coordinates);
+  if (!request) return null;
+  if (!("access" in value)) return { request };
+  if (!record(access) || Object.keys(access).length !== 2 || typeof access.requestId !== "string" ||
+      !/^[A-Za-z0-9_-]{1,128}$/u.test(access.requestId) || typeof access.purpose !== "string" ||
+      !access.purpose.trim() || access.purpose.length > 512 || /[\p{Cc}\p{Cf}]/u.test(access.purpose)) return null;
+  return { request, access: { requestId: access.requestId, purpose: access.purpose } };
+}
+
+export type HistoricalEvidenceChoice = "once" | "session" | "deny" | "never" | "revoke";
+
+export interface HistoricalEvidenceEntry {
+  id: string;
+  state: "pending" | "once" | "session";
+  requesterId: string;
+  expiresAt: number;
+}
+
+/** Returned only to the current human owner. No URLs, accounts, or image data. */
+export interface HistoricalEvidencePreview extends HistoricalEvidenceEntry {
+  decisionDigest: string;
+  purpose: string;
+  request: HistoricalEvidenceRequest;
+  sessionExpiresAt: number;
+  scope: {
+    campaignId?: string;
+    audience: string;
+    driver: string;
+    model: string;
+    runnerId: string;
+    ambiguous: boolean;
+    records: Array<{
+      sourceSessionId: string;
+      archived: boolean;
+      occurrenceId: string;
+      evidence: Omit<HistoricalEvidenceItem, "integrity">[];
+    }>;
+  } | null;
+}

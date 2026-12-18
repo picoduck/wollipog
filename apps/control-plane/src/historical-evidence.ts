@@ -15,7 +15,8 @@ import { campaignEvidenceDisclosuresCurrent, type EvidenceAuthorityDisclosures }
 import type { AgentPrincipal, HumanPrincipal } from "./identity.js";
 import { evaluateUiEvidenceItems, evaluateUiEvidenceReviewClient, MAX_UI_EVIDENCE_REVIEW_BYTES } from "./ui-evidence-review.js";
 
-const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+export const historicalDigest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+
 type Revision = Omit<HistoricalEvidenceRevision, "evidence"> & {
   evidence: Omit<HistoricalEvidenceItem, "integrity">[];
 };
@@ -65,7 +66,7 @@ function recipient(db: ControlPlaneDb, session: SessionView, image: boolean) {
   if (!selected || (selected.providerResolvedModelId && selected.providerResolvedModelId !== model)) return null;
   if (image && evaluateUiEvidenceReviewClient(db.uiEvidenceReviewClient(session, "orchestrator")).effectiveOwner !== "orchestrator") return null;
   return { runnerId: session.runnerId, agentId: session.agentId, driver, model, selectedModel: session.model,
-    accountDigest: digest(session.providerAccountId ?? null),
+    accountDigest: historicalDigest(session.providerAccountId ?? null),
     providerRevision: CAMPAIGN_EVIDENCE_PROVIDER_DISCLOSURE_REVISION,
     retention: CAMPAIGN_EVIDENCE_RETENTION_DISCLOSURE,
     destinationRevision: CAMPAIGN_SESSION_ARTIFACT_DISCLOSURE_REVISION };
@@ -96,6 +97,14 @@ export function planHistoricalEvidence(db: ControlPlaneDb, disclosures: Evidence
   principal: AgentPrincipal, request: HistoricalEvidenceRequest) {
   const id = principal.credentialSessionId;
   if (!id || !db.canAccessSession(principal, id)) return null;
+  const requester = historicalRequester(db, disclosures, id, request);
+  return requester && historicalPlanForRequester(db, disclosures, requester);
+}
+
+/** Call only for an authenticated self read or a verified owner preview. */
+export function historicalRequester(db: ControlPlaneDb, disclosures: EvidenceAuthorityDisclosures,
+  id: string, request: HistoricalEvidenceRequest) {
+  if (historicalEvidenceBlocked(db, id) || db.isAssistantSession(id)) return null;
   const session = db.getSession(id, { includeCampaignProjection: false });
   const personal = db.sessionPersonalUser(id);
   const owner = personal && db.operatingHumanPrincipal(personal.userId, personal.organizationId);
@@ -107,6 +116,11 @@ export function planHistoricalEvidence(db: ControlPlaneDb, disclosures: Evidence
   const root = session.campaignMembership ? db.getSession(session.campaignMembership.campaignSessionId,
     { includeCampaignProjection: false }) : session;
   if (!root || (request.image && !permitsDisclosure(root, to, owner.organizationId, disclosures))) return null;
+  return { id, session, owner, root, to, request };
+}
+
+export function historicalPlanForRequester(db: ControlPlaneDb, disclosures: EvidenceAuthorityDisclosures,
+  { id, session, owner, root, to, request }: NonNullable<ReturnType<typeof historicalRequester>>) {
   if (request.target.kind === "session" && !visible(db, owner, id, request.target.sessionId)) return null;
 
   // Filter before bounding or deciding ambiguity. Hidden sources cannot displace visible ones.
@@ -134,7 +148,7 @@ export function planHistoricalEvidence(db: ControlPlaneDb, disclosures: Evidence
     if (!controller || !source || (request.image && !permitsDisclosure(controller, to, owner.organizationId, disclosures))) continue;
     if (row.ambiguous) { ambiguous = true; continue; }
     const d = db.workflowDecisionByOccurrence(row.occurrence_id);
-    if (!d || d.resourceSnapshot.category !== "ui_evidence_approval" || digest(d.resourceSnapshot) !== d.resourceDigest) {
+    if (!d || d.resourceSnapshot.category !== "ui_evidence_approval" || historicalDigest(d.resourceSnapshot) !== d.resourceDigest) {
       ambiguous = true;
       continue;
     }
@@ -145,9 +159,9 @@ export function planHistoricalEvidence(db: ControlPlaneDb, disclosures: Evidence
     if (items > 256) return null;
     sources.push({ sourceSessionId: source.id, projectId: source.projectId, controllerId: controller.id,
       attemptId: row.attempt_id, scope: db.sessionScope(source.id), controllerScope: db.sessionScope(controller.id),
-      controllerArchived: controller.archived, boundaryDigest: digest(controller.orchestratorPolicy?.control ?? null) });
+      controllerArchived: controller.archived, boundaryDigest: historicalDigest(controller.orchestratorPolicy?.control ?? null) });
     revisions.push({ sourceSessionId: source.id, archived: source.archived, occurrenceId: d.occurrenceId,
-      resourceDigest: d.resourceDigest, seriesDigest: digest([source.id, d.resourceKey]),
+      resourceDigest: d.resourceDigest, seriesDigest: historicalDigest([source.id, d.resourceKey]),
       policyRevision: d.policyRevision, createdAt: d.createdAt, decisionAuthority: d.authority,
       resolvedAt: d.resolvedAt, consumedAt: d.consumedAt, decisionStatus: d.status,
       priorApproval: d.status === "approved" || d.status === "consumed", evidence });
@@ -156,26 +170,37 @@ export function planHistoricalEvidence(db: ControlPlaneDb, disclosures: Evidence
   const image = request.image;
   if (image && !revisions.some(r => r.occurrenceId === image.occurrenceId && r.evidence.some(e =>
       e.evidenceId === image.evidenceId && e.artifactId === image.artifactId && e.sha256 === image.sha256))) return null;
-  const scope = { request, requesterId: id, ownerId: owner.userId, audience: db.sessionScope(id),
+  const scope = { request, requesterId: id, ownerId: owner.userId, organizationId: owner.organizationId, audience: db.sessionScope(id),
     projectId: session.projectId, locationId: session.projectLocationId, membership: session.campaignMembership,
-    recipient: to, boundaryDigest: digest(root.orchestratorPolicy?.control ?? null), sources, ambiguous, revisions };
-  return { ...scope, scopeDigest: digest(scope), requestDigest: digest(request) };
+    recipient: to, boundaryDigest: historicalDigest(root.orchestratorPolicy?.control ?? null), sources, ambiguous, revisions };
+  return { ...scope, scopeDigest: historicalDigest(scope), requestDigest: historicalDigest(request) };
 }
 
 export type HistoricalEvidencePlan = NonNullable<ReturnType<typeof planHistoricalEvidence>>;
 
-/** Only server-side owner grants can match. One-time use is a compare-and-set at disclosure,
- * never a reservation by the lookup. No client input is an authorization or a grant id. */
-function grantFor(db: ControlPlaneDb, plan: HistoricalEvidencePlan) {
-  const now = Date.now();
-  return db.raw().prepare(`SELECT id,once_only FROM historical_evidence_grants
-    WHERE requester_id=? AND request_digest=? AND owner_id=? AND scope_digest=? AND expires_at>?
-      AND revoked_at IS NULL AND consumed_at IS NULL ORDER BY once_only,id LIMIT 1`)
-    .get(plan.requesterId, plan.requestDigest, plan.ownerId, plan.scopeDigest, now) as { id: string; once_only: number } | undefined;
+/** Never Allow is a session-wide veto, including existing grants. Check before any source lookup. */
+export function historicalEvidenceBlocked(db: ControlPlaneDb, id: string) {
+  return !!db.raw().prepare("SELECT 1 FROM historical_evidence_requests WHERE requester_id=? AND state='never'").get(id);
 }
 
-function authorizeDelivery(db: ControlPlaneDb, plan: HistoricalEvidencePlan, grantId: string) {
-  const grant = grantFor(db, plan);
+/** Only server-side owner grants can match. One-time use is a compare-and-set at disclosure,
+ * never a reservation by the lookup. No client input is an authorization or a grant id. */
+function grantFor(db: ControlPlaneDb, plan: HistoricalEvidencePlan, resume?: string) {
+  const now = Date.now();
+  const grant = db.raw().prepare(`SELECT g.id,g.once_only,r.state FROM historical_evidence_grants g
+    LEFT JOIN historical_evidence_requests r ON r.id=g.id
+    WHERE g.requester_id=? AND g.request_digest=? AND g.owner_id=? AND g.scope_digest=? AND g.expires_at>?
+      AND g.revoked_at IS NULL AND g.consumed_at IS NULL
+      AND (CASE WHEN ? IS NULL THEN r.id IS NULL OR r.state='session' ELSE g.id=? AND r.state IN ('once','session') END)
+    ORDER BY g.once_only,g.id LIMIT 1`)
+    .get(plan.requesterId, plan.requestDigest, plan.ownerId, plan.scopeDigest, now, resume ?? null, resume ?? null) as
+      { id: string; once_only: number; state: string | null } | undefined;
+  if (grant?.state && !runnerSupportsProtocol(db.getRunner(plan.recipient.runnerId)?.protocolVersion, "historicalEvidenceAccess")) return;
+  return grant;
+}
+
+function authorizeDelivery(db: ControlPlaneDb, plan: HistoricalEvidencePlan, grantId: string, resume?: string) {
+  const grant = grantFor(db, plan, resume);
   if (!grant || grant.id !== grantId) return false;
   if (!grant.once_only) return true;
   const now = Date.now();
@@ -221,15 +246,16 @@ function verify(db: ControlPlaneDb, source: string, item: Revision["evidence"][n
 }
 
 export async function readHistoricalEvidence(db: ControlPlaneDb, disclosures: EvidenceAuthorityDisclosures,
-  principal: AgentPrincipal, request: HistoricalEvidenceRequest, credentialCurrent: () => boolean):
+  principal: AgentPrincipal, request: HistoricalEvidenceRequest, credentialCurrent: () => boolean, resume?: string):
     Promise<HistoricalEvidenceSummary | HistoricalImageDelivery | null> {
   // No grant: identical query and refusal for absent, private and visible targets, before lookup.
-  if (!principal.credentialSessionId || !db.raw().prepare(`SELECT 1 FROM historical_evidence_grants
+  if (!principal.credentialSessionId || historicalEvidenceBlocked(db, principal.credentialSessionId) ||
+      !db.raw().prepare(`SELECT 1 FROM historical_evidence_grants
       WHERE requester_id=? AND request_digest=? AND expires_at>? AND revoked_at IS NULL AND consumed_at IS NULL LIMIT 1`)
-    .get(principal.credentialSessionId, digest(request), Date.now())) return null;
+    .get(principal.credentialSessionId, historicalDigest(request), Date.now())) return null;
   const plan = planHistoricalEvidence(db, disclosures, principal, request);
   if (!plan) return null;
-  const grant = grantFor(db, plan);
+  const grant = grantFor(db, plan, resume);
   if (!grant) return null;
   const revisions: HistoricalEvidenceRevision[] = [];
   const image = request.image;
@@ -239,7 +265,7 @@ export async function readHistoricalEvidence(db: ControlPlaneDb, disclosures: Ev
       for (const item of revision.evidence) {
         // Yield between bounded blob reads. Never retain a gallery of bytes or deliver a partial result.
         await setImmediate();
-        if (grantFor(db, plan)?.id !== grant.id) return null;
+        if (grantFor(db, plan, resume)?.id !== grant.id) return null;
         const { integrity } = verify(db, revision.sourceSessionId, item, plan.recipient);
         evidence.push({ ...item, integrity });
       }
@@ -252,14 +278,14 @@ export async function readHistoricalEvidence(db: ControlPlaneDb, disclosures: Ev
   const current = planHistoricalEvidence(db, disclosures, principal, request);
   if (!current || plan.scopeDigest !== current.scopeDigest) return null;
   if (!image) {
-    if (!authorizeDelivery(db, current, grant.id)) return null;
+    if (!authorizeDelivery(db, current, grant.id, resume)) return null;
     return { kind: "summary", linkage: plan.ambiguous ? "ambiguous" : revisions.length ? "recorded" : "missing_record",
       revisions, freshInspection: "not_performed" };
   }
   const revision = current.revisions.find(r => r.occurrenceId === image.occurrenceId)!;
   const item = revision.evidence.find(e => e.evidenceId === image.evidenceId)!;
   const { bytes } = verify(db, revision.sourceSessionId, item, current.recipient);
-  if (!bytes || !item.mediaType || !authorizeDelivery(db, current, grant.id)) return null;
+  if (!bytes || !item.mediaType || !authorizeDelivery(db, current, grant.id, resume)) return null;
   return { kind: "image", image, mimeType: item.mediaType, data: bytes.toString("base64"),
     sizeBytes: bytes.length, freshInspection: "not_performed" };
 }

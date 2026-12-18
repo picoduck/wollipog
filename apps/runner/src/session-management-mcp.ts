@@ -11,7 +11,7 @@ import type { Readable, Writable } from "node:stream";
 import {
   CAMPAIGN_FORGE_OPERATIONS,
   campaignRepositoryLocation,
-  parseHistoricalEvidenceRequest,
+  parseHistoricalEvidenceRead,
   MAX_PROMPT_IMAGE_BYTES,
   PROMPT_IMAGE_MIME_TYPES,
   type HistoricalImageDelivery,
@@ -2770,7 +2770,7 @@ export const TOOLS: McpTool[] = [
   },
   {
     name: "read_historical_ui_evidence",
-    description: "Verify historical UI evidence for an authorized issue, pull_request (repository and number), or session (sessionId). Omit image for a summary of recorded decisions and server-checked hashes. An ambiguous link, hash match or prior approval cannot prove visual coverage. To inspect one screenshot, supply its exact occurrenceId, evidenceId, artifactId and sha256 under image with separate permission. Delivery alone never establishes inspection or approves anything.",
+    description: "Verify historical UI evidence for an issue, pull_request (repository and number), or session (sessionId). Omit image for a summary of recorded decisions and server-checked hashes. To inspect one screenshot, supply its exact occurrenceId, evidenceId, artifactId and sha256 under image with separate permission. Neither hash match, approval nor delivery proves inspection. Without access, check existing permission silently. To ask the human owner, include access with a new requestId and purpose. This waits up to 45 seconds and resumes the read on approval. While pending, repeat identical arguments without ending the turn. Never change the id to retry or repeat a denied request.",
     inputSchema: {
       type: "object",
       properties: {
@@ -2778,6 +2778,10 @@ export const TOOLS: McpTool[] = [
           kind: { type: "string", enum: ["issue", "pull_request", "session"] },
           repository: { type: "string" }, number: { type: "integer", minimum: 1 }, sessionId: { type: "string" },
         }, required: ["kind"], additionalProperties: false },
+        access: { type: "object", properties: {
+          requestId: { type: "string", pattern: "^[A-Za-z0-9_-]{1,128}$" },
+          purpose: { type: "string", minLength: 1, maxLength: 512 },
+        }, required: ["requestId", "purpose"], additionalProperties: false },
         image: { type: "object", properties: {
           occurrenceId: { type: "string" }, evidenceId: { type: "string" }, artifactId: { type: "string" }, sha256: { type: "string" },
         }, required: ["occurrenceId", "evidenceId", "artifactId", "sha256"], additionalProperties: false },
@@ -2786,16 +2790,27 @@ export const TOOLS: McpTool[] = [
     },
     handler: async (args, deps) => {
       if (!deps.selfSessionId) return errorResult("this tool requires a session identity");
-      const request = parseHistoricalEvidenceRequest(args);
-      if (!request) return errorResult("invalid historical evidence request");
+      const parsed = parseHistoricalEvidenceRead(args);
+      if (!parsed) return errorResult("invalid historical evidence request");
+      const { request, access } = parsed;
       const compatibility = deps.controlPlaneProtocolVersion === undefined ? await cpFetch(deps, "GET", "/api/compatibility") : null;
       const version = deps.controlPlaneProtocolVersion ?? (compatibility?.ok ? compatibility.data?.protocolVersion : undefined);
-      const required = RUNNER_CAPABILITY_MIN_PROTOCOL.historicalEvidence;
+      const required = access ? RUNNER_CAPABILITY_MIN_PROTOCOL.historicalEvidenceAccess : RUNNER_CAPABILITY_MIN_PROTOCOL.historicalEvidence;
       if (!Number.isSafeInteger(version) || version < required) {
         return controlPlaneUpdateRequired("Historical evidence needs a newer version of Wollipog. Nothing was sent.", required, version);
       }
       const operation = request.image ? "image" : "verify";
-      const r = await cpFetch(deps, "POST", `/api/sessions/${encodeURIComponent(deps.selfSessionId)}/historical-evidence/${operation}`, request);
+      const path = `/api/sessions/${encodeURIComponent(deps.selfSessionId)}/historical-evidence/${operation}`;
+      const body = access ? { ...request, access } : request;
+      const now = deps.now ?? Date.now;
+      const deadline = now() + 45_000;
+      let r = await cpFetch(deps, "POST", path, body);
+      while (access && r.ok && r.data?.kind === "pending") {
+        if (now() + 2_000 > deadline) return textResult({ kind: "pending",
+          next: "Waiting for the human owner in Inbox. Repeat identical arguments now to resume this read." });
+        if (!await cancellableSleep(deps, 2_000)) return errorResult("request cancelled");
+        r = await cpFetch(deps, "POST", path, body);
+      }
       if (!r.ok) return errorResult(r.message);
       if (!request.image) {
         return r.data?.kind === "summary" && Array.isArray(r.data.revisions) && !("data" in r.data)
