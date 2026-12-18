@@ -346,12 +346,16 @@ export function buildCodexTurnParams(
    * policy, because the boundary would let it write.
    */
   outerSandbox: CodexOuterSandbox | null = null,
+  runtimeDirectory?: string,
 ): Json {
   const protectManagedWorktrees = managedWorktreeProtections.length > 0;
   const selectedGitRoots = managedWorktreeGitWritableRoots(cwd, managedWorktreeProtections);
   const gitWritableRoots = selectedGitRoots.length
     ? [...selectedGitRoots, ...ownedWorktreeWritableRoots(cwd, ownedWorktrees)]
     : selectedGitRoots;
+  // A carried :workspace profile grants the runtime leaf at launch. Keep it carried:
+  // a legacy policy would suppress its hook-state deny.
+  const workspaceWritableRoots = [...gitWritableRoots, ...(runtimeDirectory ? [runtimeDirectory] : [])];
   const configuredMode = cfg.permissionMode || AUTO_REVIEW_MODE;
   // Full access would let the provider unlink the worktree root or its shared Git registration
   // without crossing an approval boundary. Preserve every restricted mode, but narrow this one
@@ -367,7 +371,7 @@ export function buildCodexTurnParams(
       sandbox_approval: false,
       skill_approval: false,
     } }, approvalsReviewer: "auto_review", sandboxPolicy: outerSandbox ? externalSandboxPolicy(outerSandbox) : {
-      type: "workspaceWrite", writableRoots: [cwd, ...gitWritableRoots], networkAccess: true,
+      type: "workspaceWrite", writableRoots: [cwd, ...workspaceWritableRoots], networkAccess: true,
       excludeTmpdirEnvVar: true, excludeSlashTmp: true,
     }, cwd,
       ...(cfg.model && cfg.model !== "default" ? { model: cfg.model } : {}),
@@ -388,10 +392,10 @@ export function buildCodexTurnParams(
     codexPermissionProfileBase(mode) === activeProfileBase;
   const sandboxPolicy = {
     type: sandboxType,
-    ...(sandboxType === "workspaceWrite" && (gitWritableRoots.length > 0 || projectSharedWritableRoots.length > 0)
+    ...(sandboxType === "workspaceWrite" && (workspaceWritableRoots.length > 0 || projectSharedWritableRoots.length > 0)
       // An explicit root list is a complete workspace declaration at the App Server boundary.
       // Keep the selected worktree alongside its narrowly selected Git admin descendants.
-      ? { writableRoots: [cwd, ...gitWritableRoots, ...projectSharedWritableRoots] }
+      ? { writableRoots: [cwd, ...workspaceWritableRoots, ...projectSharedWritableRoots] }
       : {}),
   };
   // A profile carried by the launch cannot express the outer boundary, so this turn sends it.
@@ -1111,6 +1115,7 @@ export class CodexAppServerDriver implements Driver {
       env: { ...process.env, ...this.opts.env },
       nativeHostLaunch: this.opts.context.kind === "native" && !this.opts.isolation,
       hookStateDir: this.opts.hookStateDir,
+      runtimeDirectory: this.opts.codexRuntimeDirectory,
       cwd: this.cwd,
     }));
     if (profile && (this.disposed || this.promptGeneration !== generationBeforeProof)) {
@@ -1300,7 +1305,7 @@ export class CodexAppServerDriver implements Driver {
     const bwrap = isolation?.backend === "bwrap" ? isolation : undefined;
     const turn = buildCodexTurnParams(this.config, null, this.cwd, [], this.opts.capabilities,
       this.opts.managedWorktreeProtections?.() ?? [], this.permissionProfileBase, this.managedWorktreeGuardActive,
-      bwrap?.protectedWorktree?.ownedWorktrees, bwrap?.projectSharedWritableRoots);
+      bwrap?.protectedWorktree?.ownedWorktrees, bwrap?.projectSharedWritableRoots, null, this.opts.codexRuntimeDirectory);
     const policy = turn.sandboxPolicy;
     // No sandbox of Codex's own to start; omitting the policy probes the profile the launch carries.
     if (policy?.type === "dangerFullAccess") return;
@@ -1770,6 +1775,7 @@ export class CodexAppServerDriver implements Driver {
         this.opts.isolation?.backend === "bwrap" ? this.opts.isolation.protectedWorktree?.ownedWorktrees : undefined,
         this.opts.isolation?.backend === "bwrap" ? this.opts.isolation.projectSharedWritableRoots : undefined,
         this.outerSandbox,
+        this.opts.codexRuntimeDirectory,
       );
       if (this.opts.review) {
         // A review turn is read-only with network access off, never asks, and must return the

@@ -30,6 +30,30 @@ import {
 
 const HOOK_DIR = "/data/hooks/abc123";
 
+test("the denial proof includes the provider's runtime grant", async () => {
+  const directory = tempDir();
+  const runtime = join(directory, "runtime");
+  try {
+    const proof = await verifyCodexPermissionProfileDeny({ command: "codex", base: ":workspace",
+      hookStateDir: directory, runtimeDirectory: runtime, cwd: directory, env: {} }, async (_command, args) => {
+      const override = args[args.indexOf("-c") + 1]!;
+      assert.ok(override.includes(`"${directory}"="deny"`));
+      assert.ok(override.includes(`"${runtime}"="write"`));
+      return { status: 1, stdout: "WOLLIPOG_PROBE_DENIED", stderr: "" };
+    });
+    assert.deepEqual(proof, { ok: true });
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("a runtime grant preserves the hook-state deny and read-only profiles", () => {
+  const runtime = "/data/sessions/session/runtime";
+  const overrides = codexPermissionProfileOverrides(":workspace", HOOK_DIR, runtime);
+  assert.ok(overrides[0].includes(`"${HOOK_DIR}"="deny"`));
+  assert.ok(overrides[0].includes(`"${runtime}"="write"`));
+  assert.deepEqual(codexPermissionProfileOverrides(":read-only", HOOK_DIR, runtime),
+    codexPermissionProfileOverrides(":read-only", HOOK_DIR));
+});
+
 function tempDir(): string {
   return mkdtempSync(join(tmpdir(), "wollipog-profile-test-"));
 }
@@ -473,15 +497,23 @@ test("concurrent launches share one proof while it runs", async () => {
   resetCodexPermissionProfileVerification();
 });
 
-test("a different working directory, CODEX_HOME, or argument list is proven separately", async () => {
+test("a different working directory, CODEX_HOME, argument list, or runtime grant is proven separately", async () => {
   resetCodexPermissionProfileVerification();
   const counter = countingDeps();
   await provenCodexPermissionProfile(proofLaunch(), counter.deps);
   await provenCodexPermissionProfile(proofLaunch({ cwd: "/other" }), counter.deps);
   await provenCodexPermissionProfile(proofLaunch({ env: { CODEX_HOME: "/h2" } }), counter.deps);
   await provenCodexPermissionProfile(proofLaunch({ args: ["-c", "model=\"o3\""] }), counter.deps);
+  await provenCodexPermissionProfile(proofLaunch({ runtimeDirectory: "/private/runtime" }), {
+    ...counter.deps,
+    verifyDeny: async (launch) => {
+      assert.equal(launch.runtimeDirectory, "/private/runtime");
+      counter.calls.deny++;
+      return { ok: true };
+    },
+  });
   await provenCodexPermissionProfile(proofLaunch(), counter.deps);
-  assert.equal(counter.calls.deny, 4);
+  assert.equal(counter.calls.deny, 5);
   resetCodexPermissionProfileVerification();
 });
 
