@@ -1458,7 +1458,8 @@ test("at 390px Machine Settings is a bottom sheet: two 48px footer buttons, Dele
   const dialog = settingsDialog(page);
   const footer = dialog.locator(".modal-foot > .btn");
   await expect(footer).toHaveText(["Cancel", "Save Changes"]);
-  for (const height of await footer.evaluateAll((buttons) => buttons.map((button) => button.getBoundingClientRect().height))) {
+  // Measure layout height: the opening sheet transform can give bounding boxes fractional heights.
+  for (const height of await footer.evaluateAll((buttons) => buttons.map((button) => (button as HTMLElement).offsetHeight))) {
     expect(height).toBe(48);
   }
   const last = dialog.locator(".modal-body > :last-child");
