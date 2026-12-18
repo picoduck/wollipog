@@ -1232,10 +1232,8 @@ export class AcpClient {
 
   private reportTerminalActivity(): void {
     if (this.compatibility?.profile !== "antigravity" || !this.sessionId) return;
-    const running = this.terminals.hasRunning(this.sessionId);
-    // A foreground terminal is only background work once it outlives the prompt or wakeup.
-    // Its exit, on the other hand, can clear a previous observation during either turn.
-    if (!running || (!this.promptInFlight && !this.providerTurnId)) this.ev.onProviderActivity?.(running);
+    const betweenTurns = !this.promptInFlight && !this.providerTurnId;
+    this.ev.onProviderActivity?.(this.terminals.reconcileBackgroundActivity(this.sessionId, betweenTurns));
   }
 
   private noteProviderTurnUpdate(

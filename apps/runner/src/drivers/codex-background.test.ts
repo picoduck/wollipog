@@ -68,6 +68,42 @@ test("Codex rejects mismatched reads and stale replies after teardown (#5291)", 
   assert.deepEqual(stale.changes, []);
 });
 
+test("a deadline defers unsampled children without claiming liveness, then stops after a full pass (#5291)", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  const reads: string[] = [];
+  let busy = true;
+  let alive = true;
+  const { activity, changes } = observe(async (method, params) => {
+    const { threadId } = params as { threadId: string };
+    if (method === "thread/read") {
+      reads.push(threadId);
+      if (threadId !== "oldest") {
+        await setImmediate();
+        t.mock.timers.tick(3_001);
+      }
+      return { thread: { id: threadId, status: { type: "idle" } } };
+    }
+    return { data: threadId === "oldest" && alive ? [{ processId: "1" }] : [] };
+  }, () => busy);
+  for (const id of ["oldest", "next", "last"]) activity.bind("root", id);
+  busy = false;
+  activity.refresh();
+  await setImmediate();
+  assert.deepEqual(changes, []);
+  assert.equal(reads.length, 2);
+  t.mock.timers.tick(5_000);
+  await setImmediate();
+  assert.deepEqual(changes, [true]);
+  alive = false;
+  t.mock.timers.tick(5_000);
+  await setImmediate();
+  assert.deepEqual(changes, [true, false]);
+  t.mock.timers.tick(5_000);
+  await setImmediate();
+  assert.equal(reads.length, 4);
+  activity.close();
+});
+
 test("an idle bound child can still own a terminal, but unrelated or excess receivers never authorize probes (#5291)", async () => {
   let alive = true;
   const checked = new Set<string>();

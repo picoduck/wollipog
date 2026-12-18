@@ -296,7 +296,7 @@ neither creates a result nor acknowledges one.
 | Source | Evidence and behavior |
 | --- | --- |
 | Claude Code | Managed tasks, terminal receipts and the runner's durable continuation ledger support **Waiting on External Job**, pending, queued and blocked follow-ups, job controls and recovery. See §2 for the exact rules. |
-| Codex App Server | A nonempty process id from [`thread/backgroundTerminals/list`](https://developers.openai.com/codex/app-server/#clean-background-terminals) for the session's loaded root or an observed child proves a background terminal. This experimental method may be unavailable. The runner asks for one entry, never inspects OS processes and never calls clean or terminate. |
+| Codex App Server | A nonempty [string process id](https://github.com/openai/codex/blob/360319d8dee62d87e2d59fc0c21805d79519cfed/codex-rs/app-server-protocol/src/protocol/v2/thread.rs#L1243-L1277) from [`thread/backgroundTerminals/list`](https://developers.openai.com/codex/app-server/#clean-background-terminals) for the session's loaded root or an observed child proves a background terminal. This experimental method may be unavailable. The runner asks for one entry, never inspects OS processes and never calls clean or terminate. |
 | Codex threads | A turn or thread status notification prompts a fresh `thread/read` without turns. Only an exact id match and `status.type: active` count. A root turn outside a runner prompt can show activity without adopting it for steering or permissions. Child reads require a successful structured spawn, resume or send-input from the root or a bound child on the same transport. The first 64 distinct children can be observed. Unrelated loaded threads, old transcript items and unbound children are excluded. |
 | Antigravity via ACP | A live [client terminal](https://agentclientprotocol.com/protocol/terminals) belonging to the current ACP session that survives a prompt or wakeup counts until exit, release or teardown. Kill alone is a request. A retained output handle or a process left behind by an exited command does not count. Adapter-internal tools such as `run_command` can bypass the client terminal service entirely. Daemon flags, a tool id, a completed launch call and text about backgrounding cannot establish ongoing activity. |
 | ACP wakeups | An unsolicited execution update or request can open a provider turn (**Running**, or awaiting input). Its lifecycle and cancellation remain as in §4.3. ACP v1 supplies no general detached-job inventory or advance guarantee that a wakeup will arrive. |
@@ -309,10 +309,11 @@ crosses the boundary. The provider's durable tracking capability remains `untrac
 There is no inferred external wait, job control, blocked state, automatic prompt or delivery
 receipt. Older peers retain their previous behavior.
 
-Codex observations refresh after a turn, on resume and on owned lifecycle signals. While
-activity is confirmed, a five-second timer requests another sample. A three-second deadline
-bounds a sample, with at most two concurrent thread checks plus the root terminal lookup. The timer
-never supplies evidence. Empty, malformed, unsupported or failed reads clear the corresponding
+Codex observations refresh after a turn, on resume and on owned lifecycle signals.
+A three-second deadline bounds a sample, with at most two concurrent thread checks plus
+the root terminal lookup. While activity is confirmed or there are still threads to check,
+a five-second timer requests another sample, starting with any threads the deadline left
+unchecked. The timer never supplies evidence. Empty, malformed, unsupported or failed reads clear the corresponding
 claim. Cancellation rechecks what survived. An interrupted foreground turn alone cannot
 prove that a separate task ended.
 

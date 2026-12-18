@@ -9,7 +9,7 @@ export class CodexBackgroundActivity {
   private closed = false;
   private running = false;
   private readonly children = new Set<string>();
-  private readonly candidates = new Set<string>();
+  private candidates = new Set<string>();
 
   constructor(
     private readonly peer: Pick<JsonRpcPeer, "requestWithDeadline">,
@@ -53,7 +53,7 @@ export class CodexBackgroundActivity {
       if (this.dirty) {
         this.dirty = false;
         this.refresh();
-      } else if (this.running) {
+      } else if (this.running || (!this.foreground() && this.candidates.size > 0)) {
         this.timer = setTimeout(() => this.refresh(), 5_000);
         this.timer.unref();
       }
@@ -93,7 +93,9 @@ export class CodexBackgroundActivity {
     // During a prompt, hints accumulate for settlement. A read already in flight
     // cannot consume them, and the busy root is not itself background work.
     if (this.foreground()) active.delete(this.root);
-    else for (const id of this.candidates) if (!active.has(id)) this.candidates.delete(id);
+    // pop() takes the last id first. Give children the deadline prevented us
+    // from sampling priority next time, without reporting them as active.
+    else this.candidates = new Set([...active, ...threads]);
     this.publish(terminal || active.size > 0);
   }
 
