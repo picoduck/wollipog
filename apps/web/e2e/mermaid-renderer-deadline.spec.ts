@@ -4,8 +4,9 @@ import { expect, test } from "@playwright/test";
  * The Mermaid renderer's deadline (#5305), with Chromium's process isolation for sandboxed frames.
  * The renderer frame's origin is opaque, so a browser that gives such frames their own process
  * keeps the page running while a render is stuck, and the page's deadline then discards the frame.
- * Without that isolation, as in WebKit, the frame shares the page's thread, and only the source
- * limits (20,000 characters, 500 edges) bound a render's work.
+ * Without that isolation, as in WebKit, the frame shares the page's thread and no deadline can
+ * interrupt a render; there the source limits (20,000 characters, 200 statements, 200 edges) bound
+ * its work, and a source that still runs past the deadline is never drawn again in that page.
  */
 test.use({ launchOptions: { args: ["--enable-features=IsolateSandboxedIframes", "--site-per-process"] } });
 
@@ -34,4 +35,15 @@ test("a renderer stuck in synchronous work never stalls the page, and its diagra
   const gaps = await page.evaluate(() => (window as unknown as { gaps: number[] }).gaps);
   expect(gaps.length).toBeGreaterThan(100);
   expect(Math.max(...gaps)).toBeLessThan(1_000);
+
+  // The earlier theme's drawing is still kept, and a source that ran past the deadline is never
+  // handed to a renderer again, in any theme: where the renderer shares the page's thread, that
+  // would freeze the page a second time.
+  const setTheme = (theme: string) => page.evaluate((theme) => (window as unknown as { mermaidSetTheme(theme: string): void }).mermaidSetTheme(theme), theme);
+  await setTheme("dark");
+  await expect(diagram).toBeVisible();
+  await setTheme("light");
+  await expect(page.locator(".md-diagram-notice")).toContainText("This diagram took too long to render.");
+  await page.waitForTimeout(500);
+  await expect(page.locator("iframe[data-wollipog-mermaid-frame]")).toHaveCount(0);
 });

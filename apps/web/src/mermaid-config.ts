@@ -6,8 +6,8 @@
 
 /** Longer sources fall back to their text without ever reaching the renderer. */
 export const MERMAID_SOURCE_MAX_CHARS = 20_000;
-/** Mermaid's own edge ceiling, applied to every diagram type that counts edges. */
-export const MERMAID_MAX_EDGES = 500;
+/** Mermaid's own edge ceiling, applied to every diagram type that counts edges; see `MERMAID_MAX_STATEMENTS`. */
+export const MERMAID_MAX_EDGES = 200;
 /** A sanitized SVG larger than this is refused rather than kept, shown or cached. */
 export const MERMAID_SVG_MAX_CHARS = 2_000_000;
 /** Either side of a laid-out diagram beyond this is refused as too complex to read or rasterize. */

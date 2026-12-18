@@ -373,8 +373,10 @@ test("diagrams a reader closes before they are drawn are dropped from the render
   await openTranscript(page, "?gallery&closable");
   await expect.poll(async () => (await queue()).pending).toBeGreaterThan(3);
   await page.getByRole("button", { name: "Close Transcript" }).click();
+  // The released diagrams leave the queue at once, while the renderer is still held: only the one
+  // it had already started on remains.
+  await expect.poll(async () => (await queue()).pending).toBe(1);
   const atClose = await queue();
-  expect(atClose.pending).toBeGreaterThan(3);
   releaseRenderer();
   await expect.poll(async () => (await queue()).pending).toBe(0);
   // Only the diagram already being drawn when the transcript closed is finished.
@@ -449,7 +451,37 @@ test("a streamed diagram inside a quote renders once its fence closes, and an un
   await expect(notices).toHaveCount(0);
 });
 
-const HOSTILE_SVG = `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="100%" viewBox="0 0 320.5 200" aria-roledescription="flowchart-v2" style="max-width: 320px;" onload="alert(1)">
+test("a fence-like code line in a quote does not close a streaming diagram", async ({ page }) => {
+  await page.goto(`/assistants-e2e.html?streaming-reply&path=${encodeURIComponent(streamPaths.assistant)}`);
+  await expect(page.getByText("What did you find in the tracker review?", { exact: true })).toBeVisible();
+  const notices = reply(page).locator(".md-diagram-notice");
+  // Four spaces past the quote marker: CommonMark reads this line as code, so the fence stays open.
+  for (const chunk of ["Quoted:\n\n> ```mermaid\n> flowchart LR\n>   Claim --> Ship\n", ">     ```\n", "> More"]) {
+    await stream(page, chunk);
+    await page.waitForTimeout(150);
+    await expect(reply(page).locator(".md-diagram")).toHaveCount(0);
+    await expect(notices).toHaveCount(0);
+  }
+});
+
+test("a diagram in a reply with CRLF line endings renders once its fence closes, while still streaming", async ({ page }) => {
+  await page.goto(`/assistants-e2e.html?streaming-reply&path=${encodeURIComponent(streamPaths.session)}`);
+  await expect(page.getByText("What did you find in the tracker review?", { exact: true })).toBeVisible();
+  const notices = reply(page).locator(".md-diagram-notice");
+  for (const chunk of ["The plan:\r\n\r\n```mermaid\r\nflowchart LR\r\n", "  Claim --> Ship\r\n", "```"]) {
+    await stream(page, chunk);
+    await page.waitForTimeout(100);
+    await expect(reply(page).locator(".md-diagram")).toHaveCount(0);
+  }
+  await stream(page, "\r\n\r\nStill writing");
+  const diagram = reply(page).locator(".md-diagram");
+  await expect(diagram).toHaveAttribute("data-diagram-state", "rendered");
+  await expect(diagram.getByRole("img", { name: "Flowchart" })).toBeVisible();
+  await expect(reply(page).locator(".md-streaming-caret")).toBeVisible();
+  await expect(notices).toHaveCount(0);
+});
+
+const HOSTILE_SVG =`<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="100%" viewBox="0 0 320.5 200" aria-roledescription="flowchart-v2" style="max-width: 320px;" onload="alert(1)">
 <title>Release Flow</title><desc>How a change ships.</desc>
 <style>@import url(https://example.com/a.css); .node { fill: url(https://example.com/x) }</style>
 <style>.edge { stroke: #888; marker-end: url(#arrow) }</style>
@@ -507,6 +539,25 @@ test("sanitizing a hostile SVG keeps only drawing that loads nothing", async ({ 
     /<img/i, /<iframe/i, /<animate/i, /<set[\s>]/i, /@import/i]) {
     expect(svg).not.toMatch(forbidden);
   }
+});
+
+test("sanitizing drops a reference that only looks like a fragment behind a non-CSS space", async ({ page }) => {
+  await openSanitizer(page);
+  const markup = `<svg xmlns="http://www.w3.org/2000/svg" width="40" height="30">
+<style>.a { fill: url( #g) } .b { stroke: url(" #g") }</style>
+<defs><linearGradient id="g"/></defs>
+<rect class="a" width="10" height="10" fill="url( #g)" style="stroke: url(' #g')"/>
+<use href=" #g"/>
+<rect class="keep" width="10" height="10" fill="url( #g)"/>
+</svg>`;
+  const result = await sanitize(page, markup);
+  expect(result.ok).toBe(true);
+  if (!result.ok) return;
+  // The serialized SVG is what an exported file holds and what opens with no policy around it.
+  expect(result.diagram.svg).not.toMatch(/[  ]/);
+  expect(result.diagram.svg).not.toMatch(/<use[\s>]/);
+  expect(result.diagram.svg).not.toMatch(/url\(\s*["']?\s*[^#\s"'][^)]*#g/);
+  expect(result.diagram.svg).toMatch(/class="keep"[^>]*fill="url\( #g\)"|fill="url\( #g\)"[^>]*class="keep"/);
 });
 
 test("sanitizing refuses markup that is not one sized SVG, or is too large to show", async ({ page }) => {

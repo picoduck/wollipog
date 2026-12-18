@@ -53,4 +53,22 @@ test("a diagram renders in a sandboxed frame that cannot reach the app, under th
   });
   expect(reach).toEqual({ origin: "null", parentDocument: "blocked", storage: "blocked" });
   expect(refused).toEqual([]);
+
+  // Only the script element carrying the frame's nonce runs: one added later, as markup a diagram
+  // smuggled in would be, does not: neither inline code nor the renderer's own file loaded again.
+  const injected = await renderer!.evaluate(async () => {
+    const ran = window as unknown as { injectedRan?: boolean };
+    const inline = document.createElement("script");
+    inline.textContent = "window.injectedRan = true";
+    document.head.append(inline);
+    const loaded = document.createElement("script");
+    const outcome = new Promise<string>((resolve) => {
+      loaded.onload = () => resolve("loaded");
+      loaded.onerror = () => resolve("refused");
+    });
+    loaded.src = document.querySelector<HTMLScriptElement>("script[nonce]")!.src;
+    document.head.append(loaded);
+    return { inline: ran.injectedRan === true, loaded: await outcome };
+  });
+  expect(injected).toEqual({ inline: false, loaded: "refused" });
 });

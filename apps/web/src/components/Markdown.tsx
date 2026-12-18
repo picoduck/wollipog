@@ -146,7 +146,7 @@ function CodeBlockPre(props: ComponentProps<"pre"> & { node?: unknown }) {
     const source = markdownCodeText(props.children);
     // The parsed block's own extent in the streaming text, offsets into the same string.
     const position = (props.node as { position?: { start?: { offset?: number }; end?: { offset?: number } } } | undefined)?.position;
-    if (tail === undefined || fenceClosedAt(tail, position?.start?.offset ?? -1, position?.end?.offset ?? -1)) {
+    if (tail === undefined || fenceClosedAt(tail, position?.start?.offset ?? -1, position?.end?.offset ?? -1, source)) {
       return <MermaidDiagram source={source} />;
     }
   }

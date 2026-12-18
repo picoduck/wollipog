@@ -34,11 +34,43 @@ export function isMermaidLanguage(language: string): boolean {
   return language.toLowerCase() === "mermaid";
 }
 
+/**
+ * How many statements a diagram may hold. Mermaid lays a diagram out in one synchronous step, and
+ * the time that takes grows faster than the diagram: in WebKit a tangled 300-edge flowchart took
+ * 5 seconds and a 500-edge one 25, against about a second at 200. Safari and the desktop webviews
+ * run the renderer frame on the page's own thread, so that time is a frozen page; no deadline can
+ * interrupt it, and only bounding the work keeps it short.
+ */
+export const MERMAID_MAX_STATEMENTS = 200;
+
+/**
+ * The statements in a diagram's source, counted generously: every line that is not blank or a
+ * comment, every `;` that may separate two statements on one line, every word of a block diagram,
+ * which lists its blocks side by side, and every event of a timeline, which lists a period's events
+ * on one line.
+ */
+export function mermaidStatementCount(source: string): number {
+  const lines = source.split(/\r\n|\r|\n/).map((line) => line.trim()).filter((line) => line && !line.startsWith("%%"));
+  // Any line that could declare one of those diagrams counts so; counting too many only refuses.
+  const blocks = lines.some((line) => /^block(?:-beta)?\b/i.test(line));
+  const timeline = lines.some((line) => /^timeline\b/i.test(line));
+  let count = 0;
+  for (const line of lines) {
+    count += blocks ? line.split(/\s+/).length : 1;
+    count += line.split(";").length - 1;
+    if (timeline) count += line.split(":").length - 1;
+  }
+  return count;
+}
+
 /** A failure decided from the source alone, before anything is loaded; null when it may render. */
 export function mermaidPreflight(source: string): string | null {
   if (!source.trim()) return "This diagram is empty.";
   if (source.length > MERMAID_SOURCE_MAX_CHARS) {
     return `This diagram is too large to render (over ${MERMAID_SOURCE_MAX_CHARS.toLocaleString("en-US")} characters).`;
+  }
+  if (mermaidStatementCount(source) > MERMAID_MAX_STATEMENTS) {
+    return `This diagram is too complex to render (over ${MERMAID_MAX_STATEMENTS} statements).`;
   }
   return null;
 }
@@ -108,7 +140,20 @@ const cache = new MermaidDiagramCache();
 export function cachedMermaidDiagram(source: string, palette: MermaidPalette): MermaidRenderResult | undefined {
   const preflight = mermaidPreflight(source);
   if (preflight) return { status: "failed", reason: preflight };
-  return cache.get(palette.key, source);
+  return cache.get(palette.key, source) ?? (tooSlow.has(source) ? { status: "failed", reason: RENDER_TIMED_OUT } : undefined);
+}
+
+/**
+ * Sources that ran past the deadline, whatever palette they were drawn in. Where the renderer
+ * shares the page's thread that time was a frozen page, so a theme change never pays for it again.
+ */
+const tooSlow = new Set<string>();
+const TOO_SLOW_ENTRIES = 32;
+
+function rememberTooSlow(source: string): void {
+  tooSlow.delete(source);
+  tooSlow.add(source);
+  if (tooSlow.size > TOO_SLOW_ENTRIES) tooSlow.delete(tooSlow.values().next().value!);
 }
 
 /* ------------------------------------------------------------------------------------------------
@@ -222,8 +267,8 @@ export function mermaidPaletteFor(snapshot: string): MermaidPalette {
 /**
  * The frame's own policy, added to whatever policy the page's own document passes down. It may run
  * only the renderer's one script, use inline styles, and show `data:` images; every fetch, font,
- * connection, frame, form and base change is refused. `script-src` is filled in with the script's
- * exact URL when the frame is written.
+ * connection, frame, form and base change is refused. `script-src` is filled in with a nonce made
+ * for that frame when it is written, so only the one script element the app wrote can run there.
  */
 export const MERMAID_FRAME_CSP = [
   "default-src 'none'",
@@ -266,16 +311,23 @@ function scriptUrl(): Promise<string> {
   return frameUrl;
 }
 
+/** A fresh, unguessable nonce for one renderer frame. */
+export function mermaidFrameNonce(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(18));
+  return btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_");
+}
+
 /**
- * The frame's document. Its policy names the script by origin and path (a source expression has no
- * query), so it allows that one file; nothing else on the app's origin can run there.
+ * The frame's document. Its policy allows exactly the script element carrying this frame's nonce.
+ * It cannot name the script by address instead: the packaged desktop app serves the page from a
+ * custom scheme (`tauri://localhost` on macOS and Linux) whose origin is opaque, so a source
+ * expression built from it would match nothing and the renderer would never start.
  */
-export function mermaidFrameDocument(url: string): string {
-  const parsed = new URL(url);
-  const source = `${parsed.origin}${parsed.pathname}`.replace(/[;,\s'"]/g, (character) => `%${character.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0")}`);
-  const policy = MERMAID_FRAME_CSP.replace("%SCRIPT%", source);
+export function mermaidFrameDocument(url: string, nonce: string): string {
+  if (!/^[A-Za-z0-9_-]{16,}$/.test(nonce)) throw new Error("A renderer frame nonce must be base64url.");
+  const policy = MERMAID_FRAME_CSP.replace("%SCRIPT%", `'nonce-${nonce}'`);
   return `<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="${escapeAttribute(policy)}">` +
-    `<script src="${escapeAttribute(url)}"></script></head><body></body></html>`;
+    `<script nonce="${nonce}" src="${escapeAttribute(url)}"></script></head><body></body></html>`;
 }
 
 function releaseFrame(target: RendererFrame | null = frame): void {
@@ -321,7 +373,7 @@ function startFrame(): RendererFrame {
         resolve(channel.port1);
       };
       window.addEventListener("message", onReady);
-      element.srcdoc = mermaidFrameDocument(url);
+      element.srcdoc = mermaidFrameDocument(url, mermaidFrameNonce());
       document.body.append(element);
     }).catch((error: unknown) => {
       stop();
@@ -402,6 +454,7 @@ interface Job {
   palette: MermaidPalette;
   /** Mounted diagrams still waiting for this result. At zero, a job not yet started is dropped. */
   consumers: number;
+  started: boolean;
   promise: Promise<MermaidRenderResult | null>;
   resolve: (result: MermaidRenderResult | null) => void;
 }
@@ -423,16 +476,17 @@ async function pump(): Promise<void> {
   pumping = true;
   clearTimeout(releaseTimer);
   try {
-    for (let job = waiting.shift(); job; job = waiting.shift()) {
+    for (;;) {
       await yieldToPage();
-      if (job.consumers === 0) {
-        finish(job, null);
-        continue;
-      }
+      // Released jobs have already left the queue; whatever is first now is wanted.
+      const job = waiting.shift();
+      if (!job) break;
+      job.started = true;
       let result: MermaidRenderResult;
       try {
         result = await renderInFrame(job.source, job.palette);
         cache.set(job.palette.key, job.source, result);
+        if (result.status === "failed" && result.reason === RENDER_TIMED_OUT) rememberTooSlow(job.source);
       } catch {
         result = { status: "failed", reason: MERMAID_RENDERER_UNAVAILABLE };
       }
@@ -467,7 +521,7 @@ export function requestMermaidDiagram(source: string, palette: MermaidPalette): 
   if (!job) {
     let resolve!: (result: MermaidRenderResult | null) => void;
     const promise = new Promise<MermaidRenderResult | null>((settle) => { resolve = settle; });
-    job = { key, source, palette, consumers: 0, promise, resolve };
+    job = { key, source, palette, consumers: 0, started: false, promise, resolve };
     jobs.set(key, job);
     waiting.push(job);
     void pump();
@@ -481,6 +535,13 @@ export function requestMermaidDiagram(source: string, palette: MermaidPalette): 
       if (released) return;
       released = true;
       held.consumers -= 1;
+      // Nobody wants a job that has not started: it leaves the queue now, so it neither holds its
+      // source nor delays the diagrams still on screen.
+      if (held.consumers === 0 && !held.started) {
+        const index = waiting.indexOf(held);
+        if (index !== -1) waiting.splice(index, 1);
+        finish(held, null);
+      }
     },
   };
 }

@@ -35,18 +35,34 @@ export function cssLoadsResource(css: string): boolean {
   if (/@import|@font-face|@namespace|image-set\(|cross-fade\(|element\(|(?:^|[^a-z0-9-])(?:src|image)\(|expression\(|-moz-binding|behavior\s*:/.test(text)) {
     return true;
   }
-  for (const match of text.matchAll(/url\(\s*(["']?)\s*([^"')\s]*)/g)) {
-    if (!match[2]!.startsWith("#")) return true;
+  for (const match of text.matchAll(/url\(([^)]*)/g)) {
+    if (!cssUrlIsFragment(match[1]!)) return true;
   }
   return false;
 }
+
+/**
+ * Whether the text after `url(` names a fragment of this document. Whitespace is CSS's own (space,
+ * tab and line breaks) before the value, and inside quotes only what the URL parser strips from a
+ * URL's start (controls and space; a NUL is already U+FFFD to CSS). Any other leading character,
+ * a non-breaking space say, makes the value a relative address that merely contains a fragment.
+ */
+function cssUrlIsFragment(argument: string): boolean {
+  const value = argument.replace(/^[ \t\n\r\f]+/, "");
+  if (value.startsWith("\"") || value.startsWith("'")) return value.slice(1).replace(/^[\u0001- ]+/, "").startsWith("#");
+  return value.startsWith("#");
+}
+
+/** What the URL parser strips from both ends of an address: C0 controls and space, nothing else. */
+const URL_EDGE_SPACE = /^[\u0000- ]+|[\u0000- ]+$/g;
 
 const SAFE_IMAGE_DATA = /^data:image\/(?:png|jpe?g|gif|webp);base64,[a-z0-9+/=\s]*$/i;
 const URL_ATTRIBUTES = new Set(["href", "xlink:href", "src", "srcset", "action", "formaction", "background", "poster", "data"]);
 
 /** An `href` that stays inside this document, or an inline raster on an `<image>`. */
 export function safeMermaidReference(element: string, value: string): boolean {
-  const trimmed = value.trim();
+  // Not `trim()`: it also drops a non-breaking space, which the URL parser keeps as a path.
+  const trimmed = value.replace(URL_EDGE_SPACE, "");
   if (/^#[^\s]*$/.test(trimmed)) return true;
   return element === "image" && SAFE_IMAGE_DATA.test(trimmed);
 }
