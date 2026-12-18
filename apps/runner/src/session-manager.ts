@@ -11600,7 +11600,7 @@ export class SessionManager {
       const unavailableMemory = projectMemoryUnavailable(meta);
       if (unavailableMemory && meta.projectMemory?.sharing === "separate") this.noticeSessionLaunch(sessionId, unavailableMemory);
       const projectMemoryDirectory = meta.review ? undefined : await prepareProjectMemory(meta, this.stateDir, this.runnerOwnerHash);
-      codexRuntimeDirectory = await this.prepareCodexRuntimeDirectory(meta);
+      codexRuntimeDirectory = this.prepareCodexRuntimeDirectory(meta);
       isolation = await this.resolveLaunchIsolation(meta, cwd, launchGeneration, projectMemoryDirectory, "provider", codexRuntimeDirectory);
       if (meta.antigravityFullControlChild) await this.proveAntigravityCampaignBroker(isolation, cwd);
       preparedProjectMemoryDirectory = projectMemoryDirectory;
@@ -12632,20 +12632,20 @@ export class SessionManager {
 
   /** Reuse the session row's scratch lifecycle, outside all user repositories. Only the runtime
    * leaf is exposed to the provider; SessionStore.remove retires it with the other session state. */
-  async prepareCodexRuntimeDirectory(meta: SessionMeta): Promise<string | undefined> {
+  prepareCodexRuntimeDirectory(meta: SessionMeta): string | undefined {
     if (process.platform !== "linux" || meta.context.kind !== "native" || meta.review ||
         meta.driver !== "codex-app-server" || meta.executionTarget?.adapter === "container" ||
         meta.executionTarget?.adapter === "cloud") return undefined;
     if (meta.config.permissionMode === "danger-full-access" && this.managedWorktreeProtections(meta).length === 0 &&
         this.executionIsolation.mode === "provider") return undefined;
-    const directory = join(await realpath(this.store.sessionPath(meta.sessionId)), "runtime");
-    try { await mkdir(directory, { mode: 0o700 }); }
+    const directory = join(realpathSync.native(this.store.sessionPath(meta.sessionId)), "runtime");
+    try { mkdirSync(directory, { mode: 0o700 }); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
     const info = lstatSync(directory);
     if (!info.isDirectory() || info.isSymbolicLink() || info.uid !== process.getuid!() ||
         (info.mode & 0o7777) !== 0o700) throw new Error("Codex runtime directory is not private");
     if (!this.store.has(meta.sessionId)) {
-      await rm(this.store.sessionPath(meta.sessionId), { recursive: true, force: true });
+      rmSync(this.store.sessionPath(meta.sessionId), { recursive: true, force: true });
       throw new Error("session disappeared while Codex runtime was being prepared");
     }
     return directory;

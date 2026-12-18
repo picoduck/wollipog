@@ -117,7 +117,9 @@ test("real session launch emits truthful separation disclosure without changing 
       const options = captured as { command: string; args: string[]; env: Record<string, string>; isolation?: unknown };
       assert.equal(options.command, spec.command);
       assert.deepEqual(options.args, spec.args);
-      assert.deepEqual(options.env, {}, "existing preparation has no configured agent env in this fixture");
+      assert.deepEqual(options.env, process.platform === "linux" && driver === "codex-app-server"
+        ? { XDG_RUNTIME_DIR: join(store.sessionPath("fixture"), "runtime") }
+        : {}, "only sandboxed native Codex adds its private runtime environment");
       assert.equal(options.isolation, undefined, "disclosure does not enable an isolation policy");
     } finally {
       manager.shutdownAll(); rmSync(root, { recursive: true, force: true });

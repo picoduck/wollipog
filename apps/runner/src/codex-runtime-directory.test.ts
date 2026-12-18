@@ -90,10 +90,10 @@ test("runtime preparation refuses unsafe leaves and preserves unsandboxed and ot
   try {
     const directory = (await manager.prepareCodexRuntimeDirectory(session))!;
     chmodSync(directory, 0o755);
-    await assert.rejects(manager.prepareCodexRuntimeDirectory(session), /not private/);
+    assert.throws(() => manager.prepareCodexRuntimeDirectory(session), /not private/);
     rmSync(directory, { recursive: true });
     symlinkSync(root, directory);
-    await assert.rejects(manager.prepareCodexRuntimeDirectory(session), /not private/);
+    assert.throws(() => manager.prepareCodexRuntimeDirectory(session), /not private/);
     for (const unchanged of [
       { ...session, config: { permissionMode: "danger-full-access" } },
       { ...session, driver: "claude-code" as const },
