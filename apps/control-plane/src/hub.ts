@@ -74,6 +74,7 @@ import type {
   SessionReminderView,
   SessionReminderWakeReason,
   SessionView,
+  UiSessionSubscriptionCoverage,
   UiSnapshotMessage,
   UiSessionUpsertMessage,
   SubscriptionUsageRefreshResultMessage,
@@ -1237,6 +1238,7 @@ export class Hub {
         boundedDelivery: true,
         paginatedSessionHistory: true,
         currentTurnOpening: true,
+        subscriptionCoverage: true,
         projects: true,
         createProjectLocations: true,
         idempotentProjectCreation: true,
@@ -1400,12 +1402,24 @@ export class Hub {
       )
       .slice(0, this.maxUiSubscribedSessionIds)
       .sort();
+    // Sessions this replacement adds start streaming now. Persisted events are broadcast only
+    // after they are stored, and this read and the selection change share one synchronous step,
+    // so every later event of the reported epoch reaches the socket (#5222). Sessions that were
+    // already selected keep their uninterrupted stream and need no certificate.
+    const previous = info.subscribedSessionIds;
+    const coverage: UiSessionSubscriptionCoverage[] = [];
+    for (const sessionId of acceptedSessionIds) {
+      if (previous?.has(sessionId)) continue;
+      const covered = this.db.sessionStreamCoverage(sessionId);
+      if (covered) coverage.push({ sessionId, ...covered });
+    }
     info.subscribedSessionIds = new Set(acceptedSessionIds);
     info.lastSubscriptionRevision = revision;
     this.safeSend(client, {
       type: "session_subscriptions_applied",
       revision,
       sessionIds: acceptedSessionIds,
+      ...(coverage.length ? { coverage } : {}),
     });
     return { ok: true, sessionIds: acceptedSessionIds };
   }

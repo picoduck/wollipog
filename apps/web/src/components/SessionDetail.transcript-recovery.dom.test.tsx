@@ -403,6 +403,74 @@ test("a very long turn first renders its start and shares the opening across soc
   } finally { await unmountFixture(fixture); }
 });
 
+// #5222: the acknowledgement certifies the seq its stream continues from. An opening that already
+// reaches it needs no post-acknowledgement read; one served before the subscription was applied
+// reads forward exactly the range it missed; without a certificate the read is unchanged.
+function openingRows(sessionId: string, first: number, last: number): SessionEvent[] {
+  return Array.from({ length: last - first + 1 }, (_, i) => ({
+    id: first + i, seq: first + i, sessionId, ts: i,
+    payload: first + i === 1 ? { kind: "user_message", text: "Current prompt" }
+      : { kind: "agent_message", text: `Step ${first + i}`, final: true },
+  }));
+}
+const completeOpening = (sessionId: string, tail: number): SessionEventsResponse => ({
+  events: openingRows(sessionId, 1, tail), eventEpoch: 0, turnStartSeq: 1, nextAfter: tail, tailSeq: tail,
+  hasMoreLater: false, hasMoreOlder: false, turnAligned: true, cacheComplete: true,
+});
+async function acknowledge(fixture: Fixture, coverage?: Array<{ sessionId: string; eventEpoch: number; throughSeq: number }>) {
+  const revision = fixture.socket.sent.filter(message => message.type === "session_subscriptions").at(-1)?.revision;
+  assert.ok(revision != null);
+  await act(async () => fixture.socket.push({ type: "session_subscriptions_applied", revision,
+    sessionIds: [fixture.sessionId], ...(coverage ? { coverage } : {}) }));
+  await flushAsyncWork();
+}
+
+for (const certified of [30, 33, null]) test(`a provisional opening then an acknowledgement ${certified === null ? "without a certificate" : `certified through ${certified}`} reads only what is missing (#5222)`, async () => {
+  const pages = pageController();
+  let openings = 0;
+  const fixture = await mountFixture(pages, 0, { acknowledgeSubscription: false,
+    client: { getSessionTurnStartPage: async id => { openings++; return completeOpening(id, 30); } } });
+  try {
+    await flushAsyncWork();
+    assert.equal(fixture.readLoadedEvents()?.length, 30, "the provisional opening painted first");
+    await acknowledge(fixture, certified === null ? undefined : [{ sessionId: fixture.sessionId, eventEpoch: 0, throughSeq: certified }]);
+    assert.equal(openings, 1);
+    assert.equal(pages.tailCalls.length, 0, "no viewport backfill follows a complete opening");
+    if (certified === 30) {
+      assert.equal(pages.forwardCalls(), 0, "the opening already reaches the certificate");
+    } else {
+      assert.deepEqual(pages.forwardAfters, [30], "one forward read from the opening's tail");
+      await act(async () => pages.releaseForward({ events: openingRows(fixture.sessionId, 31, certified ?? 30), eventEpoch: 0,
+        hasMore: false, nextAfter: certified ?? 30, cacheComplete: true } as SessionEventsResponse));
+      await flushAsyncWork();
+    }
+    await act(async () => fixture.socket.push({ type: "session_event", event: openingRows(fixture.sessionId, (certified ?? 30) + 1, (certified ?? 30) + 1)[0]! }));
+    assert.deepEqual(fixture.readLoadedEvents()!.map(row => row.seq),
+      Array.from({ length: (certified ?? 30) + 1 }, (_, i) => i + 1), "contiguous through the first live row");
+    assert.equal(fixture.container.textContent!.includes("could not be loaded"), false);
+  } finally { await unmountFixture(fixture); }
+});
+
+test("an opening served before its subscription applied reads forward the range it missed (#5222)", async () => {
+  const pages = pageController();
+  let release!: (page: SessionEventsResponse) => void;
+  let openings = 0;
+  const fixture = await mountFixture(pages, 0, { acknowledgeSubscription: false,
+    client: { getSessionTurnStartPage: () => { openings++; return new Promise(resolve => { release = resolve; }); } } });
+  try {
+    await acknowledge(fixture, [{ sessionId: fixture.sessionId, eventEpoch: 0, throughSeq: 34 }]);
+    await act(async () => release(completeOpening(fixture.sessionId, 30)));
+    await flushAsyncWork();
+    assert.equal(openings, 1, "the acknowledged owner shares the opening already in flight");
+    assert.deepEqual(pages.forwardAfters, [30]);
+    await act(async () => pages.releaseForward({ events: openingRows(fixture.sessionId, 31, 34), eventEpoch: 0,
+      hasMore: false, nextAfter: 34, cacheComplete: true } as SessionEventsResponse));
+    await flushAsyncWork();
+    assert.equal(fixture.readLoadedEvents()!.at(-1)!.seq, 34);
+    assert.equal(pages.forwardCalls(), 1);
+  } finally { await unmountFixture(fixture); }
+});
+
 for (const count of [300, 1_000]) test(`Jump from a ${count}-event opening retires the gap and retains racing live rows`, async () => {
   const pages = pageController();
   const rows = (id: string, first: number, last: number): SessionEvent[] => Array.from({ length: last - first + 1 }, (_, i) => ({

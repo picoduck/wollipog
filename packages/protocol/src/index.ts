@@ -13090,6 +13090,8 @@ export interface UiSnapshotMessage {
     paginatedSessionHistory?: boolean;
     /** Bounded initial page at the current semantic turn's start, with explicit unread range. */
     currentTurnOpening?: boolean;
+    /** `session_subscriptions_applied` certifies newly added sessions with `coverage` (#5222). */
+    subscriptionCoverage?: boolean;
     /** The snapshot carries an authoritative durable Project inventory and live Project events. */
     projects?: boolean;
     /** The control plane can register a browsed folder as a new Project Location. */
@@ -13260,6 +13262,17 @@ export interface UiSessionSubscriptionsAppliedMessage {
   revision: number;
   /** Exact authorized selection accepted by the control plane. */
   sessionIds: string[];
+  /** For each session this replacement newly added, the latest persisted event seq at the moment
+   * the selection was applied (#5222). Every later event of that epoch reaches this socket over the
+   * stream, so a history read whose contiguous tail reaches `throughSeq` needs no forward gap read.
+   * Older control planes omit it; dashboards then keep their post-acknowledgement read. */
+  coverage?: UiSessionSubscriptionCoverage[];
+}
+
+export interface UiSessionSubscriptionCoverage {
+  sessionId: string;
+  eventEpoch: number;
+  throughSeq: number;
 }
 
 /** The organization's member directory changed without changing this viewer's access (#2606): a

@@ -11,6 +11,11 @@ async function fixture(page: Page) {
   await page.route("**/src/components/SessionDetail.tsx*", (route) => route.fulfill({
     contentType: "application/javascript", body: "export function SessionDetail() { return null; }",
   }));
+  // The Inbox starts the reader's first reads alongside its code (#5222); they are part of the same
+  // hydration lifecycle, so they are isolated with it.
+  await page.route("**/src/session-open-prefetch.ts*", (route) => route.fulfill({
+    contentType: "application/javascript", body: "export function primeSessionOpen() {}",
+  }));
   await page.route("**/__inbox-triage-detail/*", async (route) => {
     const id = decodeURIComponent(new URL(route.request().url()).pathname.split("/").at(-1)!);
     const session = await page.evaluate((id) => window.__WOLLIPOG_INBOX_TRIAGE_E2E__.detail(id), id);

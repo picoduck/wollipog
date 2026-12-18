@@ -1586,6 +1586,7 @@ test("real /ui route advertises and acknowledges targeted bounded subscriptions"
     boundedDelivery: true,
     paginatedSessionHistory: true,
     currentTurnOpening: true,
+    subscriptionCoverage: true,
     projects: true,
     createProjectLocations: true,
     idempotentProjectCreation: true,
@@ -2028,6 +2029,8 @@ test("real /ui route advertises and acknowledges targeted bounded subscriptions"
       type: "session_subscriptions_applied",
       revision: 7,
       sessionIds: ["session-target"],
+      // Nothing is stored yet, so every event after seq 0 reaches this socket live (#5222).
+      coverage: [{ sessionId: "session-target", eventEpoch: 0, throughSeq: 0 }],
     },
   );
 

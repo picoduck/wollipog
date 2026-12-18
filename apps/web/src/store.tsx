@@ -24,6 +24,7 @@ import type {
   SessionView,
   ShellOutputChunk,
   ShellStatus,
+  UiSessionSubscriptionCoverage,
   UiToControlPlane,
 } from "@wollipog/protocol";
 import { pendingRequests, UI_SUBSCRIPTION_RATE_WINDOW_MS } from "@wollipog/protocol";
@@ -347,6 +348,8 @@ export const ASSISTANT_THREAD_EVENTS_KEPT = 64;
 export interface State {
   conn: ConnState;
   currentTurnOpeningSupported: boolean;
+  /** The control plane certifies newly subscribed streams with `coverage` (#5222). */
+  subscriptionCoverageSupported: boolean;
   /** Latched by a policy-closed (1008) /ui socket; cleared only by a successful connect. Keeps
    * the pairing card mounted (draft intact) across the background retries, whose transient
    * "connecting"/"offline" states would otherwise unmount it every cycle. */
@@ -423,6 +426,9 @@ export interface State {
    * revision is acknowledged. Live post-ack events must never advance outage recovery past gaps. */
   streamRecoveryCursors: Map<string, number>;
   pendingStreamRecovery: { revision: number; cursors: Map<string, number> } | null;
+  /** Each acknowledged stream's certificate: every event of this epoch after `throughSeq` reaches
+   * the socket live (#5222). Kept while the session stays continuously subscribed on this socket. */
+  streamCoverage: ReadonlyMap<string, StreamCoverage>;
   view: View;
   /** In-memory origin for Escape from Settings. Browser history remains an independent push stack. */
   settingsReturnView: View | null;
@@ -779,6 +785,25 @@ function invalidateRecoveryCursor(
   return { streamRecoveryCursors, pendingStreamRecovery };
 }
 
+export interface StreamCoverage { eventEpoch: number; throughSeq: number }
+const EMPTY_STREAM_COVERAGE: ReadonlyMap<string, StreamCoverage> = new Map();
+
+/** An acknowledgement certifies the sessions it newly added. Sessions it kept retain their earlier
+ * certificate because their stream never paused; sessions it dropped lose theirs. */
+function acknowledgedStreamCoverage(
+  previous: ReadonlyMap<string, StreamCoverage>,
+  accepted: ReadonlySet<string>,
+  certified: readonly UiSessionSubscriptionCoverage[] | undefined,
+): ReadonlyMap<string, StreamCoverage> {
+  const next = new Map([...previous].filter(([sessionId]) => accepted.has(sessionId)));
+  for (const entry of Array.isArray(certified) ? certified : []) {
+    if (!accepted.has(entry?.sessionId) || !Number.isSafeInteger(entry.eventEpoch) || entry.eventEpoch < 0 ||
+        !Number.isSafeInteger(entry.throughSeq) || entry.throughSeq < 0) continue;
+    next.set(entry.sessionId, { eventEpoch: entry.eventEpoch, throughSeq: entry.throughSeq });
+  }
+  return next.size || previous.size ? next : EMPTY_STREAM_COVERAGE;
+}
+
 /** Record which slice a bounded opening-window page loaded. Forward gap-fill pages carry no window
  * meaning and leave the map untouched. */
 function applyWindowBase(
@@ -912,6 +937,7 @@ function reducer(state: State, action: Action): State {
           streamSubscriptions: EMPTY_UI_SUBSCRIPTION_DELIVERY,
           streamRecoveryCursors: new Map<string, number>(),
           pendingStreamRecovery: null,
+          streamCoverage: EMPTY_STREAM_COVERAGE,
         }),
         // A successful connect proves the credential works; otherwise latch an explicit flag
         // and carry the previous one through the retry cycle's connecting/offline states.
@@ -1291,8 +1317,10 @@ function reducer(state: State, action: Action): State {
             // only newly acknowledged targeted streams need an observation barrier.
             streamRecoveryCursors: new Map(),
             pendingStreamRecovery: null,
+            streamCoverage: EMPTY_STREAM_COVERAGE,
             snapshotLoaded: msg.sessionsComplete !== false,
             currentTurnOpeningSupported: msg.capabilities?.currentTurnOpening === true,
+            subscriptionCoverageSupported: msg.capabilities?.subscriptionCoverage === true,
             sessionSummarySnapshots: msg.sessionsComplete !== undefined,
             snapshotRevision: state.snapshotRevision + 1,
             pendingSnapshotSessionIds: msg.sessionsComplete === false ? new Set(msg.sessions.map((session) => session.id)) : undefined,
@@ -1345,6 +1373,7 @@ function reducer(state: State, action: Action): State {
             },
             streamRecoveryCursors: new Map([...pending.cursors].filter(([sessionId]) => accepted.has(sessionId))),
             pendingStreamRecovery: null,
+            streamCoverage: acknowledgedStreamCoverage(state.streamCoverage, accepted, msg.coverage),
           };
           return next;
         }
@@ -1740,6 +1769,7 @@ function initialState(
     authRequired: false,
     snapshotLoaded: false,
     currentTurnOpeningSupported: false,
+    subscriptionCoverageSupported: false,
     sessionSummarySnapshots: false,
     snapshotRevision: 0,
     identityDirectoryRevision: 0,
@@ -1777,6 +1807,7 @@ function initialState(
     streamSubscriptions: EMPTY_UI_SUBSCRIPTION_DELIVERY,
     streamRecoveryCursors: new Map(),
     pendingStreamRecovery: null,
+    streamCoverage: EMPTY_STREAM_COVERAGE,
     view,
     // A direct/deep-link Settings entry has no trustworthy same-app predecessor.
     settingsReturnView: view.name === "settings" ? { name: "inbox" } : null,
@@ -1839,6 +1870,8 @@ interface StoreValue extends State {
   eventHighWater: (sessionId: string) => number;
   recoveryAfter: (sessionId: string) => number;
   recoveryReadAfter: (sessionId: string, eventEpoch: number, recoveryGeneration: number) => number;
+  streamCoverageThrough: Store["streamCoverageThrough"];
+  streamCoverageGapAfter: Store["streamCoverageGapAfter"];
   eventEpoch: (sessionId: string) => number;
   reconcileShellOutputs: (sessionId: string, shellIds: string[]) => void;
   loadShellHistory: (
@@ -2924,6 +2957,22 @@ export class Store {
     const contiguous = contiguousEventHighWater(events, window.baseSeq - 1);
     return contiguous >= receipt.seq ? Math.max(frozen, receipt.seq) : frozen;
   };
+  /** The seq through which this socket's acknowledged stream is certified for `eventEpoch`: every
+   * later event reaches the store live. Undefined without a current certificate (#5222). */
+  streamCoverageThrough = (sessionId: string, eventEpoch: number): number | undefined => {
+    const coverage = this.state.streamCoverage.get(sessionId);
+    return this.state.conn === "online" && coverage?.eventEpoch === eventEpoch ? coverage.throughSeq : undefined;
+  };
+  /** Where a forward read must resume when a complete opening window was read before the stream
+   * was certified and stops short of the certificate; null when nothing can be missing. */
+  streamCoverageGapAfter = (sessionId: string, eventEpoch: number): number | null => {
+    const covered = this.streamCoverageThrough(sessionId, eventEpoch);
+    const window = this.state.eventWindows.get(sessionId);
+    const reached = this.state.streamRecoveryCursors.get(sessionId);
+    if (covered === undefined || reached === undefined || window?.eventEpoch !== eventEpoch || !window.complete ||
+        this.eventEpoch(sessionId) !== eventEpoch) return null;
+    return reached < covered ? reached : null;
+  };
   eventEpoch = (sessionId: string): number => sessionEventEpoch(this.state.sessions.get(sessionId));
   prepareSubscriptionRecovery = (revision: number, sessionIds: string[]): void =>
     this.dispatch({ type: "subscription_requested", revision, sessionIds });
@@ -3310,7 +3359,7 @@ export function useHasStore(): boolean {
 }
 
 /** Stable action handles (never cause re-renders). */
-export function useStoreActions(): Pick<Store, "dispatch" | "navigate" | "setInboxPersistenceEnabled" | "setInboxSelection" | "setInboxSplit" | "setInboxRatio" | "setFilters" | "loadEvents" | "loadTurnStartWindow" | "loadHistoryPreviewHandoff" | "loadOlderEvents" | "beginOlderEventsLoad" | "failOlderEventsLoad" | "eventWindowBase" | "loadSession" | "beginSessionDetailLoad" | "getSession" | "beginSessionsBackfill" | "beginEventHistoryLoad" | "failEventHistoryLoad" | "isEventGapRecoveryCurrent" | "beginEventGapRecovery" | "cancelEventGapRecovery" | "finishEventGapRecovery" | "loadEventGapWindow" | "deferEventTail" | "beginLaterEventsLoad" | "loadLaterEvents" | "failLaterEventsLoad" | "promoteDeferredEventTail" | "watchEventReader" | "eventHighWater" | "recoveryAfter" | "recoveryReadAfter" | "eventEpoch" | "reconcileShellOutputs" | "loadShellHistory" | "removeShellOutput" | "reconnectNow"> {
+export function useStoreActions(): Pick<Store, "dispatch" | "navigate" | "setInboxPersistenceEnabled" | "setInboxSelection" | "setInboxSplit" | "setInboxRatio" | "setFilters" | "loadEvents" | "loadTurnStartWindow" | "loadHistoryPreviewHandoff" | "loadOlderEvents" | "beginOlderEventsLoad" | "failOlderEventsLoad" | "eventWindowBase" | "loadSession" | "beginSessionDetailLoad" | "getSession" | "beginSessionsBackfill" | "beginEventHistoryLoad" | "failEventHistoryLoad" | "isEventGapRecoveryCurrent" | "beginEventGapRecovery" | "cancelEventGapRecovery" | "finishEventGapRecovery" | "loadEventGapWindow" | "deferEventTail" | "beginLaterEventsLoad" | "loadLaterEvents" | "failLaterEventsLoad" | "promoteDeferredEventTail" | "watchEventReader" | "eventHighWater" | "recoveryAfter" | "recoveryReadAfter" | "streamCoverageThrough" | "streamCoverageGapAfter" | "eventEpoch" | "reconcileShellOutputs" | "loadShellHistory" | "removeShellOutput" | "reconnectNow"> {
   return useStoreHandle();
 }
 
@@ -3461,6 +3510,8 @@ export function useStore(): StoreValue {
     eventHighWater: store.eventHighWater,
     recoveryAfter: store.recoveryAfter,
     recoveryReadAfter: store.recoveryReadAfter,
+    streamCoverageThrough: store.streamCoverageThrough,
+    streamCoverageGapAfter: store.streamCoverageGapAfter,
     eventEpoch: store.eventEpoch,
     reconcileShellOutputs: store.reconcileShellOutputs,
     loadShellHistory: store.loadShellHistory,

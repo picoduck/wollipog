@@ -33418,6 +33418,16 @@ export class ControlPlaneDb {
     };
   }
 
+  /** The cached transcript's current epoch and latest persisted seq, read in one statement so a
+   * live subscription can certify which events its stream will carry (#5222). */
+  sessionStreamCoverage(sessionId: string): { eventEpoch: number; throughSeq: number } | undefined {
+    const row = this.stmt(
+      `SELECT event_epoch, (SELECT MAX(seq) FROM session_events WHERE session_id=sessions.id) AS seq
+       FROM sessions WHERE id=?`,
+    ).get(sessionId) as { event_epoch: number; seq: number | null } | undefined;
+    return row ? { eventEpoch: Number(row.event_epoch), throughSeq: Number(row.seq ?? 0) } : undefined;
+  }
+
   /** Point-in-time boundary and preflight size for operational transcript exports. */
   sessionEventSnapshot(sessionId: string): { throughSeq: number; eventCount: number; sourceBytes: number } {
     const row = this.stmt(

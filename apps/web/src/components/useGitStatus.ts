@@ -62,6 +62,9 @@ export interface GitStatus {
   /** Changes for imperative status refreshes and mutation-carried status, so the richer summary
    * follows Review actions without duplicating its ordinary paired mount request. */
   mutationRevision: number;
+  /** Settles when no status read is in flight. A session's first summary waits on it, so opening
+   * a session never runs the same local repository read twice on the runner at once (#5222). */
+  whenSettled?: () => Promise<void>;
 }
 
 export interface GitSummary {
@@ -362,6 +365,8 @@ export function useGitStatus(
     resetPollWindow();
   }, [resetPollWindow, sessionId]);
 
+  const whenSettled = useCallback(() => inFlightRef.current ?? Promise.resolve(), []);
+
   const current = read.sessionId === sessionId ? read : emptyRead<GitStatusInfo>(sessionId);
   return useMemo(
     () => ({
@@ -376,8 +381,9 @@ export function useGitStatus(
       refreshStatusOnly,
       install,
       mutationRevision,
+      whenSettled,
     }),
-    [current, install, mutationRevision, refresh, refreshStatusOnly],
+    [current, install, mutationRevision, refresh, refreshStatusOnly, whenSettled],
   );
 }
 
@@ -388,8 +394,19 @@ export function useGitSummary(
   richGitSupported = false,
   mutationRevision = 0,
   reconnectRevision = 0,
+  /** The paired status reader's settlement; a session's first summary starts after it. */
+  afterStatus?: () => Promise<void>,
 ): GitSummary {
   const api = useApi();
+  const afterStatusRef = useRef(afterStatus);
+  afterStatusRef.current = afterStatus;
+  // Counts summaries this reader's lifecycle has issued, so a waiting one knows it was superseded.
+  const issuedSummaryRef = useRef(0);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
   const sessionId = session?.id ?? "";
   const worktreePath = session?.worktreePath ?? null;
   const readable = Boolean(session && (worktreePath || richGitSupported));
@@ -537,7 +554,23 @@ export function useGitSummary(
     );
     if (enteredActiveWithoutAnotherBoundary) return;
     const background = read.sessionId === sessionId && read.settled;
-    void requestSummary(background);
+    const issued = ++issuedSummaryRef.current;
+    // Opening a session reads its status and summary together, and both run the session's local
+    // repository status on the runner. Until this reader has a settled summary for the session,
+    // start the summary once the status read settles, so the forge lookup is the only work it adds
+    // (#5222). Refreshing settled facts at later boundaries keeps both reads concurrent. A newer
+    // boundary's summary, or a change of session, worktree or availability, drops a waiting one.
+    const statusRead = background ? undefined : afterStatusRef.current?.();
+    if (!statusRead) {
+      void requestSummary(background);
+      return;
+    }
+    void statusRead.catch(() => undefined).then(() => {
+      const latest = lifecycleRef.current;
+      if (!mountedRef.current || issuedSummaryRef.current !== issued || !latest?.enabled ||
+          latest.sessionId !== sessionId || latest.worktreePath !== worktreePath) return;
+      void requestSummary(background);
+    });
   }, [enabled, reconnectRevision, requestSummary, sessionId, turnActive, worktreePath]);
 
   // A mutation-carried status is already the latest local read. It refreshes only the unique

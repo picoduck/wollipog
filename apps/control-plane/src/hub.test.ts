@@ -223,6 +223,7 @@ const snapshotDb = {
   listProjectsForPrincipal: () => [],
   listSessionReminders: () => [],
   worktreeSetupNoticeDismissals: () => [],
+  sessionStreamCoverage: () => undefined,
 } as unknown as ControlPlaneDb;
 
 test("worktree setup notice dismissals snapshot and fan out only to the owning user", () => {
@@ -1011,6 +1012,39 @@ test("subscription replacement is acknowledged in writer order and revisions are
     ok: false, reason: "stale_revision",
   });
   assert.equal(sent.length, 1, "a stale replacement is never acknowledged");
+});
+
+test("subscription acknowledgement certifies stream coverage only for newly added sessions (#5222)", () => {
+  const reads: string[] = [];
+  const db = {
+    ...snapshotDb,
+    sessionStreamCoverage: (sessionId: string) => {
+      reads.push(sessionId);
+      return sessionId === "missing" ? undefined : { eventEpoch: 3, throughSeq: sessionId === "s1" ? 41 : 7 };
+    },
+  } as unknown as ControlPlaneDb;
+  const hub = new Hub(db);
+  const sent: string[] = [];
+  const socket: Socket = { send: (data) => sent.push(data) };
+  hub.addUiClient(socket);
+  sent.length = 0;
+
+  hub.setUiSessionSubscriptions(socket, 1, ["s1", "missing"], 100);
+  assert.deepEqual(JSON.parse(sent.at(-1)!), {
+    type: "session_subscriptions_applied", revision: 1, sessionIds: ["missing", "s1"],
+    coverage: [{ sessionId: "s1", eventEpoch: 3, throughSeq: 41 }],
+  });
+  reads.length = 0;
+  hub.setUiSessionSubscriptions(socket, 2, ["s1", "s2"], 101);
+  assert.deepEqual(reads, ["s2"], "an uninterrupted stream needs no new certificate");
+  assert.deepEqual(JSON.parse(sent.at(-1)!), {
+    type: "session_subscriptions_applied", revision: 2, sessionIds: ["s1", "s2"],
+    coverage: [{ sessionId: "s2", eventEpoch: 3, throughSeq: 7 }],
+  });
+  hub.setUiSessionSubscriptions(socket, 3, ["s1", "s2"], 102);
+  assert.deepEqual(JSON.parse(sent.at(-1)!), {
+    type: "session_subscriptions_applied", revision: 3, sessionIds: ["s1", "s2"],
+  });
 });
 
 test("subscription admission bounds repeated authorization work per caller", () => {

@@ -116,8 +116,21 @@ import { StaleContent } from "./StaleContent.js";
 import { useRemovedFocus } from "./useRemovedFocus.js";
 import { sessionReadingTarget } from "../focus-zones.js";
 import { INBOX_VIEW_PROBE, reportRenderProbe } from "./render-probe.js";
+import { scheduleIdleWork } from "../deferred-load.js";
+import { clearPrimedSessionOpens, primeSessionOpen } from "../session-open-prefetch.js";
+import { hasSavedFollowTailAnchor } from "../useFollowTail.js";
 
-const SessionDetail = lazy(() => import("./SessionDetail.js").then((module) => ({ default: module.SessionDetail })));
+// One shared load, so the list can fetch the session surface's code while the browser is idle and
+// the first open does not wait for it (#5222). A failed load is forgotten and retried on next use.
+let sessionDetailModule: Promise<typeof import("./SessionDetail.js")> | null = null;
+function loadSessionDetailModule(): Promise<typeof import("./SessionDetail.js")> {
+  sessionDetailModule ??= import("./SessionDetail.js").catch((error: unknown) => {
+    sessionDetailModule = null;
+    throw error;
+  });
+  return sessionDetailModule;
+}
+const SessionDetail = lazy(() => loadSessionDetailModule().then((module) => ({ default: module.SessionDetail })));
 
 const PROJECT_PIN_KEY = "wollipog.projects.pinned";
 const SEEN_DWELL_MS = 1_500;
@@ -1124,6 +1137,34 @@ export function InboxView({
     clearHeldOrder();
   }, [boardMode, clearHeldOrder, expanded]);
   const surfaceSessionId = expandedSessionId ?? selectedSession?.id ?? null;
+  // The session the preview pane or expanded surface renders below; null while only the list shows.
+  const detailSurfaceSessionId = !boardMode && !pageState && (!isMobile || expanded) && !listSkeleton
+    ? surfaceSessionId : null;
+
+  // Opening a session from the list must not wait on its code, then its detail, then its history
+  // (#5222). While only the list shows, fetch that code in idle time; once a surface is chosen,
+  // start its detail and opening reads alongside the subscription the selection already sends.
+  const listOnly = detailSurfaceSessionId === null;
+  useEffect(() => {
+    if (!listOnly) return;
+    return scheduleIdleWork(() => { void loadSessionDetailModule().catch(() => undefined); });
+  }, [listOnly]);
+  // A layout effect: a surface whose code is already loaded mounts in this same commit, and its
+  // reads start in passive effects, which React runs only after every layout effect.
+  useLayoutEffect(() => {
+    if (!detailSurfaceSessionId) return;
+    primeSessionOpen(detailSurfaceSessionId, {
+      api,
+      state: storeState.read(),
+      beginSessionDetailLoad,
+      hasSavedReadingPosition: hasSavedFollowTailAnchor(instanceScope, detailSurfaceSessionId),
+    });
+  }, [api, beginSessionDetailLoad, detailSurfaceSessionId, instanceScope, storeState]);
+  // A read primed before the connection dropped answers for a stream that no longer exists.
+  const connectionOnline = useStoreSelector((state) => state.conn === "online");
+  useEffect(() => {
+    if (!connectionOnline) clearPrimedSessionOpens(api);
+  }, [api, connectionOnline]);
 
   useLayoutEffect(() => {
     cancelListRevealRef.current?.();

@@ -205,6 +205,8 @@ import {
   shouldReadOpeningWindow,
 } from "../history-recovery.js";
 import { routedSessionPlaceholder, shouldHydrateRoutedSession } from "../detail-placeholder.js";
+import { readSessionDetail, takePrimedSessionDetail, takePrimedSessionOpening, trackSessionDetailRead } from "../session-open-prefetch.js";
+import { readViewerIdentity } from "../viewer-identity-read.js";
 import { composerActionError, type ComposerAction, type ComposerActionError } from "../composer-action-errors.js";
 import { transcriptPresentation } from "../transcript-presentation.js";
 import { OrchestratorControlsDialog, orchestratorControlsSummary } from "./OrchestratorControlsDialog.js";
@@ -816,6 +818,7 @@ export function SessionDetail(props: SessionDetailProps) {
   const snapshotLoaded = useStoreSelector((s) => s.snapshotLoaded);
   const isMobile = useIsMobile();
   const lastLookupKeyRef = useRef<string | null>(null);
+  const hydratedRef = useRef<string | null>(null);
   // The phone top bar titles the page from the same lookup (#2202).
   const sessionLookup = useRoutedSessionLookup(sessionId);
   // Retry reissues the lookup for the same route, snapshot and connection.
@@ -831,9 +834,12 @@ export function SessionDetail(props: SessionDetailProps) {
     lastLookupKeyRef.current = lookupKey;
     let current = true;
     let complete = false;
-    const detailLoad=beginSessionDetailLoad(sessionId);
+    // The Inbox starts this lookup with the surface's code (#5222). Adopt it with the fence it was
+    // started under, so a live change since then still rejects it and retries below.
+    const primed = lookupAttempt === 0 ? takePrimedSessionDetail(api, sessionId) : undefined;
+    const detailLoad = primed?.load ?? beginSessionDetailLoad(sessionId);
     setRoutedSessionLookup({ sessionId, complete: false, error: null });
-    void api.session(sessionId)
+    void (primed?.request ?? trackSessionDetailRead(api, sessionId, api.session(sessionId)))
       .then(({ session: loaded }) => {
         if (!current) return;
         complete = true;
@@ -841,6 +847,7 @@ export function SessionDetail(props: SessionDetailProps) {
           setLookupAttempt((attempt) => attempt+1);
           return;
         }
+        hydratedRef.current = JSON.stringify([sessionId, snapshotRevision]);
         setRoutedSessionLookup({ sessionId, complete: true, error: null });
       })
       .catch((cause: unknown) => {
@@ -880,7 +887,10 @@ export function SessionDetail(props: SessionDetailProps) {
     );
   }
 
-  return <SessionDetailLoaded {...props} session={presentedSession ?? session} />;
+  // This snapshot's metadata read belongs to the lookup above while it is due or once it applied.
+  const routedMetadataFresh = shouldHydrateRoutedSession(session, snapshotRevision, conn, summarySnapshot) ||
+    hydratedRef.current === JSON.stringify([sessionId, snapshotRevision]);
+  return <SessionDetailLoaded {...props} session={presentedSession ?? session} routedMetadataFresh={routedMetadataFresh} />;
 }
 
 const DESCENDANT_REQUEST_POLL_INTERVAL_MS = 2_000;
@@ -1205,7 +1215,12 @@ function SessionDetailLoaded({
   composerDraftLoader = loadComposerDraft,
   composerDraftCleanup = deleteComposerDraftIfMatches,
   session,
-}: SessionDetailProps & { session: SessionView }) {
+  routedMetadataFresh = false,
+}: SessionDetailProps & {
+  session: SessionView;
+  /** The routed lookup has just read, or is reading, this row's detail in this snapshot (#5222). */
+  routedMetadataFresh?: boolean;
+}) {
   const privacy = useAccountEmailPrivacy();
   const api = useApi();
   const guardrailsRoute = useStoreSelector((state) =>
@@ -1261,6 +1276,8 @@ function SessionDetailLoaded({
     getSession,
     navigate,
     recoveryReadAfter,
+    streamCoverageThrough,
+    streamCoverageGapAfter,
     beginEventHistoryLoad,
     failEventHistoryLoad,
     isEventGapRecoveryCurrent,
@@ -1472,7 +1489,7 @@ function SessionDetailLoaded({
     let retryTimer: number | undefined;
     let retryDelayMs = 1_000;
     const loadIdentity = () => {
-      void api.getIdentity().then(({ context }) => {
+      void readViewerIdentity(api).then(({ context }) => {
         if (cancelled) return;
         const nextAccountKey = queuedEditRecoveryAccountKey(context.organizationId, context.userId);
         const priorAccountKey = queuedEditAccountKeyRef.current;
@@ -1604,6 +1621,14 @@ function SessionDetailLoaded({
   const viewGenerationRef = useRef(0);
   const [historyRetry, setHistoryRetry] = useState(0);
   const openingReadScope = useRef({});
+  const routedMetadataFreshRef = useRef(routedMetadataFresh);
+  routedMetadataFreshRef.current = routedMetadataFresh;
+  // The Inbox may already have issued this reader's first opening read (#5222); adopt it once.
+  const openingGenerationRef = useRef(recoveryGeneration);
+  openingGenerationRef.current = recoveryGeneration;
+  const fetchOpening = useCallback((id: string, epoch: number, limit: number) =>
+    takePrimedSessionOpening(api, id, epoch, openingGenerationRef.current, limit) ??
+      api.getSessionTurnStartPage(id, epoch, limit), [api]);
   const turnStartReadKeyRef = useRef<string | null>(null);
   const openingReadKey = `${instanceScope}:${sessionId}:${recoveryEventEpoch}:${recoveryGeneration}:${historyRetry}`;
   const [unsupportedOpeningKey, setUnsupportedOpeningKey] = useState<string | null>(null);
@@ -2359,6 +2384,7 @@ function SessionDetailLoaded({
     richGitSupported,
     git.mutationRevision,
     recoveryGeneration,
+    git.whenSettled,
   );
   const gitPresentation = useMemo(() => deriveGitPresentation({
     runnerOnline,
@@ -2894,7 +2920,7 @@ function SessionDetailLoaded({
       const requestedRow = getSession(sessionId);
       if (cancelled || !requestedRow || (metadataAttempts > 0 && requestedRow.status !== "starting")) return;
       metadataAttempts++;
-      void api.session(sessionId).then(({ session: refreshed }) => {
+      void readSessionDetail(api, sessionId).then(({ session: refreshed }) => {
         if (cancelled || refreshed.id !== sessionId) return;
         const latest = getSession(sessionId);
         if (!latest) return;
@@ -2910,7 +2936,14 @@ function SessionDetailLoaded({
         }
       }).catch(() => { /* Preserve the latest row; the transcript reports its REST failure below. */ });
     };
-    refreshMetadata();
+    if (routedMetadataFreshRef.current) {
+      // The routed lookup owns this snapshot's first metadata read; reading it again here would
+      // duplicate that request (#5222). Only a Starting row keeps its readiness recheck.
+      metadataAttempts = 1;
+      if (getSession(sessionId)?.status === "starting") metadataRetryTimer = window.setTimeout(refreshMetadata, 2_000);
+    } else {
+      refreshMetadata();
+    }
     // Follow transitions only retry this owner's history read; they cannot restart metadata.
     // Keep one live read even if pause/resume happens before its HTTP response has settled.
     let historyInFlight = false;
@@ -2937,7 +2970,7 @@ function SessionDetailLoaded({
         {
           scope: openingReadScope.current,
           readKey: openingReadKey,
-          fetchOpening: turnStartOpeningAvailable ? api.getSessionTurnStartPage : undefined,
+          fetchOpening: turnStartOpeningAvailable ? fetchOpening : undefined,
           onUnsupported: () => { if (!cancelled) setUnsupportedOpeningKey(openingReadKey); },
           applyOpening: (page) => canApply() && loadTurnStartWindow(sessionId, page, revision, generation),
           applyPreview: (page) => canApply() && historyPreview.accept(page),
@@ -2994,7 +3027,7 @@ function SessionDetailLoaded({
       if (metadataRetryTimer !== undefined) window.clearTimeout(metadataRetryTimer);
     };
   }, [api, instanceScope, sessionId, conn, recoveryRevision, recoveryEventEpoch, recoveryGeneration,
-    historyRetry, beginEventHistoryLoad, failEventHistoryLoad, loadEvents, loadTurnStartWindow, loadSession, getSession, cacheCannotFill, openingReadKey, turnStartOpeningAvailable]);
+    historyRetry, beginEventHistoryLoad, failEventHistoryLoad, loadEvents, loadTurnStartWindow, loadSession, getSession, cacheCannotFill, openingReadKey, turnStartOpeningAvailable, fetchOpening]);
 
   // Opening a session reads a bounded prefix at the current turn's start. Reopening after an
   // outage instead backfills only the gap
@@ -3047,18 +3080,34 @@ function SessionDetailLoaded({
       hasSavedReadingPosition: !canReplaceWithWindow(),
     });
     beginEventHistoryLoad(sessionId, epoch, recoveryRevision, generation);
+    // The acknowledgement certifies that every event after `certified` reaches this socket live.
+    // A contiguous cursor (a provisional opening that finished first, or rows kept from before)
+    // that already reaches it has nothing left to read, so settle exactly as an empty forward page
+    // would instead of issuing that read (#5222). Without a certificate the read still runs.
+    const certified = streamCoverageThrough(sessionId, epoch);
+    if (!openWindow && certified !== undefined && after > 0 && after >= certified) {
+      loadEvents(sessionId, [], epoch, recoveryRevision, true, generation);
+      return () => { cancelled = true; };
+    }
+    // An opening read can be issued before the subscription it pairs with was applied. Its window
+    // then ends at the tail it observed, and anything stored between that read and the certificate
+    // reached neither it nor the stream: read forward from the window's tail to close that range.
+    const closeCertifiedGap = () => {
+      const gapAfter = isCurrent() ? streamCoverageGapAfter(sessionId, epoch) : null;
+      return gapAfter === null ? true : recoverSessionHistory({ ...request, after: gapAfter }, historyOptions);
+    };
     if (openWindow && turnStartOpeningAvailable) turnStartReadKeyRef.current = openingReadKey;
     const gapFence = openWindow && turnStartOpeningAvailable ? null : beginEventGapRecovery(sessionId, epoch, recoveryRevision, generation,
       () => hasSavedFollowTailAnchor(instanceScope, sessionId));
     const load = openWindow
       ? recoverSessionTurnStartWindow(request, { ...windowOptions,
         scope: openingReadScope.current, readKey: openingReadKey,
-        fetchOpening: turnStartOpeningAvailable ? api.getSessionTurnStartPage : undefined,
+        fetchOpening: turnStartOpeningAvailable ? fetchOpening : undefined,
         onUnsupported: () => { if (isCurrent()) setUnsupportedOpeningKey(openingReadKey); },
         applyOpening: (page) => isCurrent() && loadTurnStartWindow(sessionId, page, recoveryRevision, generation),
         applyPreview: (page) => isCurrent() && historyPreview.accept(page),
       })
-        .then((result) => (result.supported ? result.complete : forwardRecovery()))
+        .then((result) => (result.supported ? result.complete && closeCertifiedGap() : forwardRecovery()))
       : recoverSessionHistoryGap(request, {
         history: historyOptions,
         window: windowOptions,
@@ -3085,7 +3134,7 @@ function SessionDetailLoaded({
       if (gapFence) cancelEventGapRecovery(gapFence);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [api, sessionId, loadEvents, loadTurnStartWindow, conn, recoveryRevision, recoveryReadAfter, recoveryEventEpoch, recoveryGeneration, historyRetry, beginEventHistoryLoad, failEventHistoryLoad, isEventGapRecoveryCurrent, beginEventGapRecovery, cancelEventGapRecovery, finishEventGapRecovery, loadEventGapWindow, deferEventTail, cacheCannotFill, openingReadKey, turnStartOpeningAvailable]);
+  }, [api, sessionId, loadEvents, loadTurnStartWindow, conn, recoveryRevision, recoveryReadAfter, recoveryEventEpoch, recoveryGeneration, historyRetry, beginEventHistoryLoad, failEventHistoryLoad, isEventGapRecoveryCurrent, beginEventGapRecovery, cancelEventGapRecovery, finishEventGapRecovery, loadEventGapWindow, deferEventTail, cacheCannotFill, openingReadKey, turnStartOpeningAvailable, streamCoverageThrough, streamCoverageGapAfter, fetchOpening]);
 
   const loadLater = useCallback(() => {
     if (historyPreview.active) return historyPreview.loadLater();
@@ -3789,7 +3838,7 @@ function SessionDetailLoaded({
   useEffect(() => {
     if (!refusalShown) return;
     let live = true;
-    api.getIdentity().then(
+    readViewerIdentity(api).then(
       (identity) => { if (live) setRecoverProfileAllowed(canManageProviderProfiles(identity.context)); },
       () => { if (live) setRecoverProfileAllowed(false); },
     );
