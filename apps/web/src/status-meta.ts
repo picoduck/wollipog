@@ -1,4 +1,4 @@
-import { sessionFollowUp } from "./session-follow-up.js";
+import { reviewInterruption, sessionFollowUp, workingReviews } from "./session-follow-up.js";
 import { sessionCampaignRequests } from "@wollipog/protocol";
 /**
  * The one status vocabulary (docs/design-system.md §11.2).
@@ -45,6 +45,7 @@ type Entry = Omit<StatusMeta, "pulse"> & { pulse?: boolean };
 
 const neutral = (label: string, extra: Partial<Entry> = {}): Entry => ({ label, tone: "neutral", ...extra });
 const info = (label: string, extra: Partial<Entry> = {}): Entry => ({ label, tone: "info", ...extra });
+const progress = (label: string): Entry => info(label, { pulse: true });
 const success = (label: string, extra: Partial<Entry> = {}): Entry => ({ label, tone: "success", ...extra });
 const warning = (label: string, extra: Partial<Entry> = {}): Entry => ({ label, tone: "warning", ...extra });
 const danger = (label: string, extra: Partial<Entry> = {}): Entry => ({ label, tone: "danger", ...extra });
@@ -62,14 +63,19 @@ const VOCABULARY = {
   /** Session lifecycle, including the Stop and quarantine states derived beside it. */
   session: {
     queued: neutral("Queued"),
-    starting: info("Starting", { pulse: true }),
-    running: info("Running", { pulse: true }),
-    stopping: info("Stopping", { pulse: true }),
+    starting: progress("Starting"),
+    running: progress("Running"),
+    stopping: progress("Stopping"),
     input_required: warning("Awaiting Input", { aliases: ["Input Required"] }),
     idle: neutral("Awaiting Prompt", { aliases: ["Idle"] }),
-    children_working: info("Children Working", { pulse: true }),
+    children_working: progress("Children Working"),
     children_pending: neutral("Child Work Pending"),
     ready_for_review: { label: "Ready for Review", tone: "review" },
+    review_active: info("Review in Progress"),
+    review_pending: info("Review Result Pending"),
+    review_failed: warning("Failed Review Pending"),
+    review_blocked: warning("Review Blocked"),
+    review_canceled: neutral("Review Canceled"),
     /** A Full Control campaign's verified normal completion: informational, not review work (#2940). */
     campaign_complete: success("Campaign Complete"),
     /** An at-rest Full Control root whose campaign continues automatically: informational, not
@@ -89,7 +95,7 @@ const VOCABULARY = {
     snoozed: neutral("Snoozed"),
     quarantined: danger("Quarantined"),
     /** The Stop is being delivered to a connected runner. */
-    stop_pending: info("Stop Pending", { pulse: true }),
+    stop_pending: progress("Stop Pending"),
     /** The Stop is still pending, but its runner is offline: nothing is progressing until it
      * reconnects, and runtime capacity may still be held (#208). */
     stop_waiting_for_runner: neutral("Stop Waiting for Runner"),
@@ -101,8 +107,8 @@ const VOCABULARY = {
     connecting: info("Connecting"),
     offline: neutral("Offline", { hollow: true }),
     saved: neutral("Saved"),
-    bootstrapping: info("Bootstrapping", { pulse: true }),
-    deploying: info("Deploying Runner", { pulse: true }),
+    bootstrapping: progress("Bootstrapping"),
+    deploying: progress("Deploying Runner"),
     update_required: warning("Update Required"),
     /** A Registry agent on the machine waits for its exact launch to be approved. */
     approval_required: warning("Approval Required"),
@@ -134,7 +140,7 @@ const VOCABULARY = {
   automation: {
     enabled: success("Enabled"),
     paused: neutral("Paused"),
-    running: info("Running", { pulse: true }),
+    running: progress("Running"),
     failed: danger("Failed"),
     target_unavailable: warning("Target Unavailable"),
     /** The automation page's badge when its latest run failed (#2968): attention outranks Enabled
@@ -153,7 +159,7 @@ const VOCABULARY = {
    * ("HTTP 500", "Connection Refused") in place of this label. */
   outbound_delivery: {
     pending: neutral("Pending"),
-    sending: info("Sending", { pulse: true }),
+    sending: progress("Sending"),
     delivered: success("Delivered"),
     failed: danger("Failed"),
     dropped: neutral("Dropped"),
@@ -162,8 +168,8 @@ const VOCABULARY = {
    * History and Run Details (#2970). Expired is a warning: no machine ran it before its time ran out.
    * Ceiling Paused means runner governance cancelled work that may have produced output. */
   automation_run: {
-    dispatching: info("Starting", { pulse: true }),
-    running: info("Running", { pulse: true }),
+    dispatching: progress("Starting"),
+    running: progress("Running"),
     succeeded: success("Succeeded"),
     failed: danger("Failed"),
     skipped: neutral("Skipped"),
@@ -177,7 +183,7 @@ const VOCABULARY = {
     pending: neutral("Queued"),
     sent: info("Sent"),
     accepted: info("Accepted"),
-    started: info("Running", { pulse: true }),
+    started: progress("Running"),
     completed: success("Done"),
     rejected: danger("Failed"),
     uncertain: warning("Unconfirmed"),
@@ -185,7 +191,7 @@ const VOCABULARY = {
   },
   tool: {
     pending: neutral("Pending"),
-    running: info("Running", { pulse: true }),
+    running: progress("Running"),
     completed: success("Completed"),
     failed: danger("Failed"),
   },
@@ -199,8 +205,8 @@ const VOCABULARY = {
    * domain has no Working, Waiting or Input Required. */
   job: {
     queued: neutral("Queued"),
-    starting: info("Starting", { pulse: true }),
-    running: info("Running", { pulse: true }),
+    starting: progress("Starting"),
+    running: progress("Running"),
     completed: success("Completed"),
     failed: danger("Failed"),
     canceled: neutral("Canceled"),
@@ -230,7 +236,7 @@ const VOCABULARY = {
   },
   /** A session's aggregate background work, as its header shows it. */
   background_work: {
-    running: info("Waiting on External Job", { pulse: true }),
+    running: progress("Waiting on External Job"),
     continuation_pending: neutral("Follow-Up Pending"),
     follow_up_queued: neutral("Follow-Up Queued"),
     follow_up_blocked: warning("Follow-Up Blocked"),
@@ -244,12 +250,12 @@ const VOCABULARY = {
    */
   queuedMessage: {
     pending: neutral("Pending"),
-    sent: info("Sending", { pulse: true }),
+    sent: progress("Sending"),
     accepted: info("Accepted"),
     queued: neutral("Queued"),
-    started: info("Starting", { pulse: true }),
+    started: progress("Starting"),
     pending_delivery: info("Pending Delivery"),
-    steering: info("Steering…", { pulse: true }),
+    steering: progress("Steering…"),
     held: warning("Held"),
     uncertain: warning("Delivery Uncertain"),
     failed: danger("Delivery Failed"),
@@ -282,13 +288,13 @@ const VOCABULARY = {
    * passing checks are not a status worth a chip. */
   checks: {
     failing: danger("Checks Failing"),
-    pending: info("Checks Running", { pulse: true }),
+    pending: progress("Checks Running"),
   },
   /** A cross-model review in Review's Cross-Model Reviews (#3369): where it is, then its verdict once
    * it ends. Only a valid report votes; Stale is a separate fact, not one of these. */
   reviewRun: {
     requested: neutral("Requested"),
-    running: info("Reviewing", { pulse: true }),
+    running: progress("Reviewing"),
     upvote: success("Upvote"),
     downvote: warning("Downvote"),
     /** Completed on a runner that does not check reports against the review contract. */
@@ -301,8 +307,8 @@ const VOCABULARY = {
    * Cross-Model Reviews section's summary. An attempt that did not vote keeps its reviewRun state. */
   reviewPhase: {
     requested: neutral("Review Requested"),
-    reviewing: info("Reviewing", { pulse: true }),
-    re_reviewing: info("Re-Reviewing", { pulse: true }),
+    reviewing: progress("Reviewing"),
+    re_reviewing: progress("Re-Reviewing"),
     delivering: info("Delivering Findings"),
     fixing: warning("Fixing"),
     settled: success("Settled"),
@@ -352,7 +358,7 @@ const VOCABULARY = {
     approved: success("Approved"),
     rejected: neutral("Rejected"),
     queued: neutral("Queued"),
-    running: info("Running", { pulse: true }),
+    running: progress("Running"),
     waiting_gate: warning("Awaiting Decision"),
     succeeded: success("Succeeded"),
     failed: danger("Failed"),
@@ -360,7 +366,7 @@ const VOCABULARY = {
   },
   /** A Wollipog Assistant thread (#4664). Needs You is a confirmation or approval waiting in it. */
   assistantThread: {
-    working: info("Working", { pulse: true }),
+    working: progress("Working"),
     needs_you: warning("Needs You"),
     done: success("Done"),
     archived: neutral("Archived"),
@@ -387,7 +393,7 @@ const VOCABULARY = {
   campaignWork: {
     planned: neutral("Planned"),
     queued: neutral("Queued"),
-    running: info("Running", { pulse: true }),
+    running: progress("Running"),
     waiting: warning("Waiting"),
     blocked: danger("Blocked"),
     delivered: success("Delivered"),
@@ -404,7 +410,7 @@ const VOCABULARY = {
     signed_in: success("Signed In"),
     sign_in_required: warning("Sign-In Required"),
     /** A sign-in for the account is running on the machine (#2995). */
-    signing_in: info("Signing In", { pulse: true }),
+    signing_in: progress("Signing In"),
     signed_out: neutral("Signed Out"),
     /** The machine could not confirm the account's sign-in; using it rechecks first (#2208). */
     status_unknown: neutral("Status Unknown"),
@@ -458,14 +464,14 @@ const VOCABULARY = {
   },
   /** Google Antigravity setup on a machine (#4780), by `antigravitySetupPresentation()`. */
   antigravitySetup: {
-    checking: info("Checking", { pulse: true }),
-    installing: info("Installing", { pulse: true }),
-    updating: info("Updating", { pulse: true }),
+    checking: progress("Checking"),
+    installing: progress("Installing"),
+    updating: progress("Updating"),
     missing_runtime: neutral("Not Installed", { hollow: true }),
     unsupported: neutral("Not Available"),
     update_runner: warning("Update Runner"),
     sign_in_required: warning("Sign-In Required"),
-    signing_in: info("Signing In", { pulse: true }),
+    signing_in: progress("Signing In"),
     verification_failed: danger("Check Failed"),
     ready: success("Ready"),
   },
@@ -569,6 +575,7 @@ export type SessionConditionKind =
   | "background_work"
   /** A background result that has not come back to the conversation. */
   | "background_delivery"
+  | "managed_review"
   /** The session's machine is offline. */
   | "disconnected"
   | "agent_control_refused"
@@ -638,7 +645,7 @@ export type SessionStatusSource = Pick<SessionView, "status" | "pendingApproval"
   Partial<Pick<SessionView, "attention" | "orchestratorCampaign" | "orchestratorPolicy" | "parentSessionId" |
     "fullControlCampaignStatus" | "campaignRequests" | "pendingRequestOwners" | "archived" |
     "archiveStatus" | "archiveOperation" | "stopOperation" | "historyQuarantine" | "capacityWait" |
-    "queueHold" | "holds" | "backgroundWorkState" | "backgroundFollowUp" | "backgroundDeliveries" |
+    "queueHold" | "holds" | "backgroundWorkState" | "backgroundFollowUp" | "backgroundDeliveries" | "reviewRuns" |
     "agentControlRefused" | "providerHomeWait" | "worktreeSwitch" | "waits" | "pullRequestWatch">>;
 
 const FOLLOW_UP_BLOCKERS: Record<NonNullable<NonNullable<SessionView["backgroundFollowUp"]>["blocker"]>, string> = {
@@ -762,6 +769,29 @@ function sessionWaitCondition(wait: SessionWaitCondition): SessionCondition {
   return { kind: "session_wait", meta: wait.meta, description: wait.description, needsYou: false };
 }
 
+function reviewCondition(value: Extract<StatusValue<"session">, `review_${string}`>, description: string): SessionCondition {
+  return { kind: "managed_review", meta: statusMeta("session", value), needsYou: value === "review_blocked", description };
+}
+
+function managedReviewWork(session: SessionStatusSource): SessionCondition | null {
+  const reviews = workingReviews(session);
+  if (!reviews) return null;
+  const { active, pending = 0, pendingFailed = 0 } = reviews;
+  const detail = [];
+  if (active) detail.push(`${active} ${plural(active, "review is", "reviews are")} requested or running.`);
+  if (pending) detail.push(`${pending} ${plural(pending, "result awaits", "results await")} automatic delivery to this session.`);
+  if (pendingFailed) detail.push("A review failed. See Cross-Model Reviews for details.");
+  return reviewCondition(active ? "review_active" : pendingFailed ? "review_failed" : "review_pending", detail.join(" "));
+}
+
+function managedReviewInterruption(session: SessionStatusSource): SessionCondition | null {
+  const interruption = reviewInterruption(session);
+  if (interruption === "blocked") return reviewCondition("review_blocked",
+    "The review could not start or its delivery was not confirmed. Check Cross-Model Reviews and the conversation before continuing.");
+  return interruption === "canceled" ? reviewCondition("review_canceled",
+    "The review was canceled. No result will arrive for that attempt. Ask the session to request another review if needed.") : null;
+}
+
 export function sessionStatusSummary(
   session: SessionStatusSource,
   context: SessionStatusContext = {},
@@ -857,7 +887,16 @@ export function sessionStatusSummary(
   const switching = worktreeSwitchCondition(session);
   if (switching) conditions.push(switching);
   // Listed even under a request, so the popover still says the agent is Running (#3073).
-  conditions.push({ kind: "lifecycle", meta: lifecycle, description: session.stopOperation?.failure?.message ?? session.archiveOperation?.failure?.message ?? lifecycleDescription(lifecycle), needsYou: false });
+  const review = managedReviewWork(session);
+  const interruption = managedReviewInterruption(session);
+  const idleReview = awaitingPrompt && (review ?? interruption);
+  if (idleReview) {
+    if (review && interruption?.needsYou) conditions.push(interruption);
+    conditions.push({ ...idleReview, kind: "lifecycle" });
+  } else {
+    conditions.push({ kind: "lifecycle", meta: lifecycle, description: session.stopOperation?.failure?.message ?? session.archiveOperation?.failure?.message ?? lifecycleDescription(lifecycle), needsYou: false });
+    if (review) conditions.push(review);
+  }
   for (const wait of waits) if (!wait.broken) conditions.push(sessionWaitCondition(wait));
   if (background && !background.needsYou && background !== lost && background !== waiting) conditions.push(background);
   if (delivery && !delivery.needsYou) conditions.push(delivery);

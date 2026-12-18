@@ -537,9 +537,15 @@ test("different pull requests run concurrently and each delivers its own continu
     assert.equal(h.svc.requestReviewSession("s1", request()).status, 409);
     assert.equal(h.svc.requestReviewSession("s1", request({ pullRequest: { ...pr, repository: "Picoduck/Wollipog" } })).status, 409);
     assert.equal(h.db.reviewSessions.history("s1", pr).validRounds, 0);
+    assert.equal(h.db.getSession("s1")!.reviewRuns!.active, 2);
     for (const id of [a.reviewSessionId, b.data.reviewSessionId]) {
       h.svc.onReviewSessionUpdate("r", { type: "review_session_update", sessionId: id, state: "failed" });
       assert.equal(h.db.reviewSessions.view(id)!.terminal, true);
+      const summary = h.db.getSession("s1")!.reviewRuns!;
+      assert.equal(summary.active, id === a.reviewSessionId ? 1 : 0);
+      assert.equal(summary.pending, 2 - summary.active);
+      assert.equal(summary.pendingFailed, summary.pending);
+      assert.deepEqual(h.db.reviewSessions.summaryProjectionData('["s1"]').summaries.get("s1"), summary);
     }
     h.db.updateSessionStatus("s1", "idle", Date.now());
     h.svc.retryDuePrompts();
@@ -552,6 +558,8 @@ test("different pull requests run concurrently and each delivers its own continu
     }
     assert.equal(h.db.reviewSessions.view(a.reviewSessionId)!.continuation, "delivered");
     assert.equal(h.db.reviewSessions.view(b.data.reviewSessionId)!.continuation, "delivered");
+    assert.equal(h.db.getSession("s1")!.reviewRuns!.pending, undefined);
+    assert.equal(h.db.getSession("s1")!.reviewRuns!.pendingFailed, undefined);
   } finally { h.db.close(); }
 });
 
@@ -1200,6 +1208,14 @@ for (const delivery of ["uncertain", "user-event", "human-cancelled"] as const) 
     h.svc.retryDuePrompts();
     assert.equal(h.db.reviewSessions.view(view.reviewSessionId)!.continuation,
       delivery === "uncertain" ? "uncertain" : "failed");
+    const summary = h.db.getSession("s1")!.reviewRuns!;
+    assert.equal(summary.interrupted, "blocked");
+    assert.equal(summary.pending, undefined);
+    assert.deepEqual(h.db.reviewSessions.summaryProjectionData('["s1"]').summaries.get("s1"), summary);
+    evidenceAttempt(h, "other-pr", { pr: 123, state: "cancelled" });
+    assert.equal(h.db.reviewSessions.summaryFor("s1")!.interrupted, "blocked");
+    evidenceAttempt(h, "retry", { state: "requested" });
+    assert.equal(h.db.reviewSessions.summaryFor("s1")!.interrupted, "canceled");
     assert.equal(continuationCommands(h).size, 1);
   } finally { h.db.close(); }
 });
@@ -1251,6 +1267,8 @@ test("a finished review owes its idle requester exactly one continuation, delive
     assert.equal(h.db.getSession(view.reviewSessionId)!.archived, false, "the report still owes a continuation");
     assert.equal(continuationCommands(h).size, 0);
     const heldSummary = h.db.reviewSessions.summaryFor("s1")!;
+    assert.equal(heldSummary.pending, 1);
+    assert.deepEqual(h.db.reviewSessions.summaryProjectionData('["s1"]').summaries.get("s1"), heldSummary);
     h.db.updateSessionStatus("s1", "idle", 10);
     h.svc.retryDuePrompts();
     assert.ok(h.db.reviewSessions.summaryFor("s1")!.updatedAt > heldSummary.updatedAt, "staging refreshes the summary");
@@ -1267,6 +1285,7 @@ test("a finished review owes its idle requester exactly one continuation, delive
     h.svc.retryDuePrompts();
     assert.deepEqual([...continuationCommands(h).keys()], [commandId]);
     const pendingSummary = h.db.reviewSessions.summaryFor("s1")!;
+    assert.equal(pendingSummary.pending, 1, "staged work still awaits a receipt");
     h.svc.onDurablePromptReceipt("r", {
       type: "durable_session_command_update", commandId, sessionId: "s1", state: "started", revision: 5,
     } as never);
@@ -1276,6 +1295,7 @@ test("a finished review owes its idle requester exactly one continuation, delive
     assert.equal(h.db.getSession(view.reviewSessionId)!.archived, true, "runner settlement completes disposal");
     assert.equal(h.db.getSession(view.reviewSessionId)!.parentSessionId, "s1", "archival retains ancestry");
     assert.equal(h.svc.reviewSessionView("s1", view.reviewSessionId).data?.output, report(), "the report remains readable");
+    assert.equal(h.db.getSession("s1")!.reviewRuns!.pending, undefined);
     assert.ok(h.db.getSession("s1")!.reviewRuns!.updatedAt > pendingSummary.updatedAt, "the published session invalidates the pending panel");
     h.svc.retryDuePrompts();
     assert.equal(continuationCommands(h).size, 1);
@@ -1299,7 +1319,39 @@ test("a failed review is reported to its requester; one it cancelled is not", ()
       reason: "the review was cancelled" });
     h.svc.retryDuePrompts();
     assert.equal(h.db.reviewSessions.view(cancelled.reviewSessionId)!.continuation, null);
+    assert.equal(h.db.getSession("s1")!.reviewRuns!.interrupted, "canceled");
     assert.equal(continuationCommands(h).size, 1);
+  } finally { h.db.close(); }
+});
+
+test("a new assessment clears an interrupted review by revision, independent of clock order", () => {
+  const h = harness();
+  try {
+    const finish = (revision: string) => {
+      h.db.observeSessionAttentionEvent("s1", { kind: "agent_message", text: "Assessment" }, 1, revision + "-message");
+      h.db.observeSessionAttentionEvent("s1", { kind: "agent_response_completed" }, 2, revision);
+    };
+    finish("old");
+    evidenceAttempt(h, "canceled", { state: "cancelled" });
+    assert.equal(h.db.getSession("s1")!.reviewRuns!.interrupted, "canceled");
+    finish("new");
+    assert.equal(h.db.getSession("s1")!.reviewRuns!.interrupted, undefined);
+    assert.equal(h.db.reviewSessions.summaryProjectionData('["s1"]').summaries.get("s1")!.interrupted, undefined);
+  } finally { h.db.close(); }
+});
+
+test("a stopped requester cannot receive a review that settles after the stop", () => {
+  const h = harness();
+  try {
+    const view = requested(h);
+    h.svc.onSessionStatus("s1", "stopped", undefined, undefined, "r");
+    assert.equal(h.db.getSession("s1")!.status, "stopped");
+    h.svc.onReviewSessionUpdate("r", { type: "review_session_update", sessionId: view.reviewSessionId,
+      state: "completed", output: report(), round: ROUND, verdict: VALID } as never);
+    h.svc.retryDuePrompts();
+    assert.equal(h.db.getSession("s1")!.reviewRuns!.pending, 1, "a held result alone does not establish liveness");
+    assert.equal(continuationCommands(h).size, 0);
+    assert.equal(immediatePrompts(h).length, 0);
   } finally { h.db.close(); }
 });
 
@@ -1312,6 +1364,7 @@ test("a requester that ends for good is owed no continuation", () => {
     assert.equal(h.db.hasOpenReviewContinuations("s1"), true);
     assert.equal(h.db.abandonReviewContinuations("s1", 20), 1);
     assert.equal(h.db.reviewSessions.view(view.reviewSessionId)!.continuation, "abandoned");
+    assert.equal(h.db.getSession("s1")!.reviewRuns!.pending, undefined);
     h.db.updateSessionStatus("s1", "idle", 21);
     h.svc.retryDuePrompts();
     assert.equal(immediatePrompts(h).length, 0);
@@ -1327,8 +1380,10 @@ test("an undelivered review launch leaves no active review behind", () => {
     assert.equal(h.db.reviewSessions.activeFor("s1"), null);
     assert.deepEqual(h.svc.reviewSessionsPage("s1", {}).data?.reviews.map((review) => [review.state, review.reason]),
       [["failed", "the review session could not be launched"]], "the undelivered review stays on record, settled");
+    assert.equal(h.db.reviewSessions.summaryFor("s1")!.interrupted, "blocked");
     h.setDeliver(true);
     assert.ok(h.svc.requestReviewSession("s1", request()).ok, "the requester can retry at once");
+    assert.equal(h.db.reviewSessions.summaryFor("s1")!.interrupted, undefined);
   } finally { h.db.close(); }
 });
 

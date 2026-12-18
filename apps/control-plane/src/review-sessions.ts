@@ -21,6 +21,39 @@ type Row = {
 const TERMINAL = new Set<string>(["completed", "failed", "cancelled"]);
 const UPDATE_STATES = new Set<string>(["running", "completed", "failed", "cancelled"]);
 const ACTIVE = "('requested','running')";
+const PENDING = "('held','delivering')";
+// The empty string records no result yet. NULL is a historical attempt without evidence.
+// Compare revisions, since runner message times and receipt times use different clocks.
+// A new attempt replaces a prior interruption for that PR only. Keep counting every
+// owed continuation, even when the requester has already started its next round.
+const CURRENT_INTERRUPTION = `r.interruption_revision = COALESCE(
+  (SELECT result_revision FROM session_attention WHERE session_id=r.requester_session_id), '')
+  AND NOT EXISTS (SELECT 1 FROM review_sessions newer
+  WHERE newer.requester_session_id=r.requester_session_id AND newer.repository=r.repository COLLATE NOCASE
+    AND newer.pr_number=r.pr_number AND newer.rowid>r.rowid)`;
+const SUMMARY = `COUNT(*) AS count, SUM(state IN ${ACTIVE}) AS active,
+  COUNT(*) FILTER (WHERE continuation_state IN ${PENDING}) AS pending,
+  COUNT(*) FILTER (WHERE state='failed' AND continuation_state IN ${PENDING}) AS pending_failed,
+  COUNT(*) FILTER (WHERE (continuation_state IN ('failed','uncertain') OR
+    (state='failed' AND continuation_state IS NULL AND NOT cancel_requested)) AND ${CURRENT_INTERRUPTION}) AS blocked,
+  COUNT(*) FILTER (WHERE (state='cancelled' OR
+    (state='failed' AND continuation_state IS NULL AND cancel_requested)) AND ${CURRENT_INTERRUPTION}) AS canceled,
+  MAX(MAX(updated_at, COALESCE(continuation_updated_at, 0))) AS updated_at`;
+
+type SummaryRow = {
+  count: number; active: number; pending: number; pending_failed: number;
+  blocked: number; canceled: number; updated_at: number;
+};
+
+function summary(row: SummaryRow): ReviewRunsSummary {
+  return {
+    count: row.count, active: row.active, updatedAt: row.updated_at,
+    ...(row.pending ? { pending: row.pending } : {}),
+    ...(row.pending_failed ? { pendingFailed: row.pending_failed } : {}),
+    ...(row.blocked || row.canceled ? { interrupted: row.blocked ? "blocked" : "canceled" } : {}),
+  };
+}
+
 const SHA = /^[0-9a-f]{40}$/u;
 const MODES = new Set<string>(["full", "delta", "rebase", "equivalent"]);
 const VOTES = new Set<string>(["UPVOTE", "DOWNVOTE", "INVALID"]);
@@ -177,7 +210,8 @@ export class ReviewSessions {
     if (!columns.has("round_budget")) sql.exec("ALTER TABLE review_sessions ADD COLUMN round_budget INTEGER NOT NULL DEFAULT 4");
     // #3369: the one continuation each finished review owes its requester, and the durable prompt
     // command that carries it: held -> delivering -> delivered | uncertain | failed, or abandoned.
-    for (const column of ["round_json", "verdict_json", "findings_json", "continuation_state", "continuation_command_id", "admission_json", "snapshot_failure_json"]) {
+    for (const column of ["round_json", "verdict_json", "findings_json", "continuation_state", "continuation_command_id",
+      "admission_json", "snapshot_failure_json", "interruption_revision"]) {
       if (!columns.has(column)) sql.exec(`ALTER TABLE review_sessions ADD COLUMN ${column} TEXT`);
     }
     if (!columns.has("continuation_updated_at")) sql.exec("ALTER TABLE review_sessions ADD COLUMN continuation_updated_at INTEGER");
@@ -230,14 +264,12 @@ export class ReviewSessions {
     const idsJson = typeof sessionIdsJson === "function" ? sessionIdsJson() : sessionIdsJson;
     const links = this.queryLinks(idsJson);
     const rows = this.stmt(
-      `SELECT requester_session_id, COUNT(*) AS count, COALESCE(SUM(state IN ${ACTIVE}), 0) AS active,
-        MAX(MAX(updated_at, COALESCE(continuation_updated_at, 0))) AS updated_at
-        FROM review_sessions
+      `SELECT requester_session_id, ${SUMMARY} FROM review_sessions r
         WHERE requester_session_id IN (SELECT value FROM json_each(?))
         GROUP BY requester_session_id`,
-    ).all(idsJson) as Array<{ requester_session_id: string; count: number; active: number; updated_at: number | null }>;
+    ).all(idsJson) as Array<SummaryRow & { requester_session_id: string }>;
     for (const row of rows) {
-      summaries.set(row.requester_session_id, { count: row.count, active: row.active, updatedAt: row.updated_at ?? 0 });
+      summaries.set(row.requester_session_id, summary(row));
     }
     return { links, summaries };
   }
@@ -288,10 +320,9 @@ export class ReviewSessions {
 
   /** The requester's reviews summarized for its own view, or null when it has none. */
   summaryFor(requesterSessionId: string): ReviewRunsSummary | null {
-    const row = this.stmt(`SELECT COUNT(*) AS count, COALESCE(SUM(state IN ${ACTIVE}), 0) AS active,
-      MAX(MAX(updated_at, COALESCE(continuation_updated_at, 0))) AS updated_at FROM review_sessions WHERE requester_session_id=?`)
-      .get(requesterSessionId) as { count: number; active: number; updated_at: number | null };
-    return row.count > 0 ? { count: row.count, active: row.active, updatedAt: row.updated_at ?? 0 } : null;
+    const row = this.stmt(`SELECT ${SUMMARY} FROM review_sessions r WHERE requester_session_id=?`)
+      .get(requesterSessionId) as SummaryRow;
+    return row.count > 0 ? summary(row) : null;
   }
 
   isReviewSession(sessionId: string): boolean {
@@ -581,11 +612,14 @@ export class ReviewSessions {
     // The requester is owed one continuation, recorded with the outcome so a crash cannot lose it.
     // A cancellation is the requester's own, so it is owed nothing.
     this.stmt(`UPDATE review_sessions SET state=?, output=?, output_truncated=?, reason=?, round_json=?, verdict_json=?,
-      findings_json=?, snapshot_failure_json=?, continuation_state=?, continuation_updated_at=?, updated_at=? WHERE review_session_id=?`).run(
+      findings_json=?, snapshot_failure_json=?, continuation_state=?, continuation_updated_at=?, updated_at=?,
+      interruption_revision=CASE WHEN ?='cancelled' THEN COALESCE(
+        (SELECT result_revision FROM session_attention WHERE session_id=requester_session_id), '') END
+      WHERE review_session_id=?`).run(
       state, state === "completed" ? output!.text : null, truncated ? 1 : 0, reason,
       round ? JSON.stringify(round) : null, verdict ? JSON.stringify(verdict) : null, findings.length ? JSON.stringify(findings) : null,
       snapshotFailure ? JSON.stringify(snapshotFailure) : null,
-      state === "cancelled" ? null : "held", now, now, row.review_session_id,
+      state === "cancelled" ? null : "held", now, now, state, row.review_session_id,
     );
     return true;
   }
@@ -631,8 +665,10 @@ export class ReviewSessions {
    * continuation unless the requester ended it (`owed` false). */
   abandon(reviewSessionId: string, reason: string, now: number, owed = true): boolean {
     return this.stmt(`UPDATE review_sessions SET state='failed', reason=?, continuation_state=?, continuation_updated_at=?,
+      interruption_revision=CASE WHEN ?=0 THEN COALESCE(
+        (SELECT result_revision FROM session_attention WHERE session_id=requester_session_id), '') END,
       updated_at=? WHERE review_session_id=? AND state IN ${ACTIVE}`)
-      .run(sanitizedReviewSessionReason(reason), owed ? "held" : null, now, now, reviewSessionId).changes > 0;
+      .run(sanitizedReviewSessionReason(reason), owed ? "held" : null, now, Number(owed), now, reviewSessionId).changes > 0;
   }
 
   /** The finished reviews still owed to this requester as a continuation, oldest first. */
