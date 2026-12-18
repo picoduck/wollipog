@@ -1299,3 +1299,100 @@ test("async admin socket stays connected during overflowed permission refresh an
     "archived sessions omitted from the snapshot are not pushed during permission refresh",
   );
 });
+
+test("multi-batch async permission refresh keeps at most one in-flight send and advances under steady live traffic (CR-6.1, CR-6.2)", (t) => {
+  const db = ControlPlaneDb.open(":memory:");
+  t.after(() => db.close());
+  const local = db.localIdentityContext();
+  db.registerRunner({
+    runnerId: "runner-1", hostname: "host", os: "linux", version: "1", agents: [],
+    workspaces: [{ id: "ws-1", name: "Repo", path: "/repo" }],
+  }, 1, 55);
+  db.createIdentityMember({ userId: "usr_owner", displayName: "Owner", organizationId: local.organizationId, role: "operator", now: 2 });
+  db.createIdentityMember({ userId: "usr_admin", displayName: "Admin", organizationId: local.organizationId, role: "admin", now: 2 });
+
+  const raw = db.raw();
+  const ins = raw.prepare(
+    "INSERT INTO sessions (id, runner_id, workspace_id, project_id, agent_id, title, use_worktree, driver, status, archived, created_at, updated_at) VALUES (?, 'runner-1', 'ws-1', NULL, NULL, ?, 0, 'claude-code', 'idle', 0, ?, ?)",
+  );
+  const own = raw.prepare(
+    "INSERT INTO session_ownership (session_id, organization_id, owner_kind, owner_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+  );
+  raw.exec("BEGIN");
+  // 80 sessions so refresh spans multiple 32-frame chunks; place the changed target near the tail (index 75).
+  for (let i = 0; i < 80; i++) {
+    const id = `s_batch_${String(i).padStart(3, "0")}`;
+    ins.run(id, `Batch ${i}`, 10 + i, 10 + i);
+    own.run(id, local.organizationId, i === 75 ? "user" : "organization", i === 75 ? "usr_owner" : local.organizationId, 10 + i, 10 + i);
+  }
+  raw.exec("COMMIT");
+
+  const hub = new Hub(db, { maxUiVisibleSessionIds: 16, maxUiSentCommandPermissions: 16 });
+  const adminPrincipal: HumanPrincipal = {
+    ...human("admin", "usr_admin"), organizationId: local.organizationId, organizationName: local.organizationName,
+  };
+
+  let closedCode: number | undefined;
+  let holdCallbacks = false;
+  let maxInFlight = 0;
+  const received: ControlPlaneToUi[] = [];
+  const heldCallbacks: Array<() => void> = [];
+  const asyncSocket = {
+    asyncDelivery: true,
+    send(data: string, complete?: (error?: Error) => void) {
+      received.push(JSON.parse(data) as ControlPlaneToUi);
+      if (holdCallbacks && complete) {
+        heldCallbacks.push(() => complete());
+        maxInFlight = Math.max(maxInFlight, heldCallbacks.length);
+      } else {
+        complete?.();
+      }
+    },
+  };
+  hub.addUiClient(asyncSocket, {
+    deviceId: null,
+    principal: adminPrincipal,
+    close: (code?: number) => { closedCode = code ?? 1000; },
+  });
+
+  received.length = 0;
+  holdCallbacks = true;
+  assert.equal(db.setResourceScope({
+    resource: "session", resourceId: "s_batch_075", now: 5_000,
+    scope: { organizationId: local.organizationId, owner: { kind: "organization", organizationId: local.organizationId } },
+  }), true);
+  hub.closeScopedUiClients();
+
+  assert.equal(maxInFlight, 1, "initial refresh batch starts at most one in-flight send");
+
+  // Keep unrelated live traffic queued across completions so outbound is never empty while draining.
+  let liveTicks = 0;
+  let targetDelivered = false;
+  while (heldCallbacks.length > 0 && liveTicks < 400) {
+    assert.ok(heldCallbacks.length <= 1, `expected at most 1 in-flight send, got ${heldCallbacks.length}`);
+    if (!targetDelivered && liveTicks < 120) {
+      hub.sessionEvent({
+        id: liveTicks + 1,
+        sessionId: "s_batch_000",
+        seq: liveTicks + 1,
+        ts: 6_000 + liveTicks,
+        payload: { kind: "agent_message", text: `tick ${liveTicks}` },
+      });
+    }
+    const next = heldCallbacks.shift()!;
+    next();
+    assert.ok(heldCallbacks.length <= 1, `at most 1 in-flight send after completion, got ${heldCallbacks.length}`);
+    liveTicks += 1;
+    if (
+      received.some(
+        (m) => m.type === "session_upsert" && m.session.id === "s_batch_075" && m.session.commandPermissions?.stopBackgroundJob?.allowed === true,
+      )
+    ) {
+      targetDelivered = true;
+    }
+  }
+
+  assert.equal(closedCode, undefined, "socket stayed connected throughout multi-batch refresh under live traffic");
+  assert.equal(maxInFlight, 1, "pump remained the sole dispatcher with strictly <= 1 in-flight send");
+  assert.equal(targetDelivered, true, "tail target session received updated verdict despite continuous live traffic");
+});

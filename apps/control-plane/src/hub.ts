@@ -1593,8 +1593,9 @@ export class Hub {
   }
 
   /** Drain queued command-permission refreshes in bounded chunks so async sockets never overflow
-   * MAX_UI_QUEUED_MESSAGES during large admin refreshes (#5224). */
-  private drainPermissionRefresh(client: Socket, info: UiClientInfo): void {
+   * MAX_UI_QUEUED_MESSAGES during large admin refreshes (#5224). When `dispatch` is false, caller
+   * (`pumpUiClient`) remains the sole dispatcher so at most one async send is ever in flight. */
+  private drainPermissionRefresh(client: Socket, info: UiClientInfo, dispatch = true): void {
     const pending = info.pendingPermissionRefresh;
     const principal = info.principal;
     if (!pending || pending.draining || !principal || !info.sentCommandPermissions || this.uiClients.get(client) !== info) {
@@ -1607,7 +1608,7 @@ export class Hub {
       while (pending.index < pending.ids.length) {
         if (this.uiClients.get(client) !== info || info.pendingPermissionRefresh !== pending) return;
         if ((info.outbound?.length ?? 0) >= MAX_REFRESH_QUEUED || (info.queuedBytes ?? 0) >= MAX_REFRESH_BYTES) {
-          return;
+          break;
         }
         const sessionId = pending.ids[pending.index++]!;
         if (!this.db.canAccessSession(principal, sessionId)) continue;
@@ -1620,13 +1621,16 @@ export class Hub {
         if (this.setBoundedMap(info.sentCommandPermissions, sessionId, key, this.maxUiSentCommandPermissions)) {
           info.sentCommandPermissionsOverflowed = true;
         }
-        this.safeSend(client, { type: "session_upsert", session: view });
+        this.safeSend(client, { type: "session_upsert", session: view }, false);
       }
-      if (info.pendingPermissionRefresh === pending) {
+      if (pending.index >= pending.ids.length && info.pendingPermissionRefresh === pending) {
         info.pendingPermissionRefresh = undefined;
       }
     } finally {
       pending.draining = false;
+    }
+    if (dispatch && this.uiClients.get(client) === info) {
+      this.pumpUiClient(client, info);
     }
   }
 
@@ -1792,6 +1796,15 @@ export class Hub {
       const view = this.withQueue(session);
       const keys = sessionPacingKeys(view);
       if (pacing.sent.transition === keys.transition && pacing.sent.streaming === keys.streaming) {
+        const now = Date.now();
+        if (now - pacing.sentAt >= SESSION_STREAMING_UPSERT_INTERVAL_MS || view.archived || isTerminal(view.status)) {
+          this.forgetSessionUpsertPacing(sessionId);
+        } else {
+          this.scheduleSessionUpsertPacingSweep(now);
+        }
+        this.broadcastSessionUpsert(view);
+      } else if (view.archived || isTerminal(view.status)) {
+        this.forgetSessionUpsertPacing(sessionId);
         this.broadcastSessionUpsert(view);
       } else {
         this.sendSessionUpsert(view, keys, Date.now());
@@ -1867,6 +1880,10 @@ export class Hub {
     if (!pacing) return;
     if (pacing.timer) clearTimeout(pacing.timer);
     this.sessionUpsertPacing.delete(sessionId);
+    if (this.sessionUpsertPacing.size === 0 && this.sessionUpsertPacingSweepTimer) {
+      clearTimeout(this.sessionUpsertPacingSweepTimer);
+      this.sessionUpsertPacingSweepTimer = undefined;
+    }
   }
 
   /** An entry outside its interval no longer paces anything: the next change is sent at once. */
@@ -2518,20 +2535,25 @@ export class Hub {
     }
   }
 
-  private safeSend(client: Socket, msg: ControlPlaneToUi): void {
+  private safeSend(client: Socket, msg: ControlPlaneToUi, pump = true): void {
     const info = this.uiClients.get(client);
     if (!info) return;
     const { uiProtocolVersion } = info;
     const projected = projectCampaignStatusForUi(projectBackgroundRetryExhaustionForUi(msg, uiProtocolVersion), uiProtocolVersion);
     if (projected.type === "session_upsert") {
       this.sendSessionUpsertFrame(client, info, prepareSessionUpsert(projected,
-        (uiProtocolVersion ?? 0) >= SESSION_UPSERT_BACKGROUND_REUSE_UI_PROTOCOL));
+        (uiProtocolVersion ?? 0) >= SESSION_UPSERT_BACKGROUND_REUSE_UI_PROTOCOL), pump);
       return;
     }
-    this.sendRaw(client, JSON.stringify(projected), this.coalesceKey(projected));
+    this.sendRaw(client, JSON.stringify(projected), this.coalesceKey(projected), undefined, undefined, pump);
   }
 
-  private sendSessionUpsertFrame(client: Socket, info: UiClientInfo, prepared: ReturnType<typeof prepareSessionUpsert>): void {
+  private sendSessionUpsertFrame(
+    client: Socket,
+    info: UiClientInfo,
+    prepared: ReturnType<typeof prepareSessionUpsert>,
+    pump = true,
+  ): void {
     const { identity, compactData, fullData } = prepared;
     const key = `session:${identity.id}`;
     const removing = info.outbound?.some((frame) => frame.removedSessionId === identity.id);
@@ -2539,7 +2561,7 @@ export class Hub {
     const queued = info.outbound?.find((frame) => frame.coalesceKey === key)?.sessionUpsert;
     if (!removing && (queued ?? sent)?.digest === identity.digest) return;
     const data = compactData && sent?.inventoryDigest === identity.inventoryDigest ? compactData : fullData();
-    this.sendRaw(client, data, key, identity);
+    this.sendRaw(client, data, key, identity, undefined, pump);
   }
 
   private coalesceKey(msg: ControlPlaneToUi): string | undefined {
@@ -2565,7 +2587,7 @@ export class Hub {
   }
 
   private sendRaw(client: Socket, data: string, coalesceKey?: string, sessionUpsert?: SessionUpsertIdentity,
-    removedSessionId?: string): void {
+    removedSessionId?: string, pump = true): void {
     const info = this.uiClients.get(client);
     if (!info) return;
     const frame: OutboundFrame = { data, bytes: Buffer.byteLength(data, "utf8"), coalesceKey, sessionUpsert, removedSessionId };
@@ -2587,64 +2609,77 @@ export class Hub {
     if (replaceIndex !== -1) outbound.splice(replaceIndex, 1);
     outbound.push(frame);
     info.queuedBytes = nextQueuedBytes;
-    this.pumpUiClient(client, info);
+    if (pump) this.pumpUiClient(client, info);
   }
 
   private pumpUiClient(client: Socket, info: UiClientInfo): void {
-    if (info.preparingSnapshot || info.sending || this.uiClients.get(client) !== info) return;
-    const initial = info.initialFrames?.[info.initialFrameIndex ?? 0];
-    if (initial!==undefined && info.snapshotAccessRevision!==undefined) {
-      const revision = this.db.sessionAccessRevision?.();
-      if (revision !== info.snapshotAccessRevision) {
-        if (info.principal && !this.db.canAccessCapturedSessions(info.principal, info.snapshotSessionIds ?? [])) {
-          this.evictUiClient(client,info,1012,"access changed; reconnect for fresh state");
+    const MAX_REFRESH_QUEUED = 32;
+    const MAX_REFRESH_BYTES = Math.floor(MAX_UI_BUFFERED_BYTES / 4);
+    for (;;) {
+      if (info.preparingSnapshot || info.sending || this.uiClients.get(client) !== info) return;
+      const initial = info.initialFrames?.[info.initialFrameIndex ?? 0];
+      if (initial !== undefined && info.snapshotAccessRevision !== undefined) {
+        const revision = this.db.sessionAccessRevision?.();
+        if (revision !== info.snapshotAccessRevision) {
+          if (info.principal && !this.db.canAccessCapturedSessions(info.principal, info.snapshotSessionIds ?? [])) {
+            this.evictUiClient(client, info, 1012, "access changed; reconnect for fresh state");
+            return;
+          }
+          info.snapshotAccessRevision = revision;
+        }
+      }
+      if (
+        initial === undefined &&
+        info.pendingPermissionRefresh &&
+        (info.outbound?.length ?? 0) < MAX_REFRESH_QUEUED &&
+        (info.queuedBytes ?? 0) < MAX_REFRESH_BYTES
+      ) {
+        this.drainPermissionRefresh(client, info, false);
+      }
+      const frame: OutboundFrame | undefined = initial === undefined
+        ? info.outbound?.shift()
+        : { data: initial, bytes: Buffer.byteLength(initial) };
+      if (!frame) return;
+      if (initial !== undefined) {
+        info.initialFrameIndex = (info.initialFrameIndex ?? 0) + 1;
+        if (info.initialFrameIndex === info.initialFrames?.length) {
+          info.initialFrames = undefined;
+          info.snapshotSessionIds = undefined;
+        }
+      } else info.queuedBytes = Math.max(0, (info.queuedBytes ?? 0) - frame.bytes);
+      if ((client.bufferedAmount ?? 0) + frame.bytes > MAX_UI_BUFFERED_BYTES) {
+        this.evictUiClient(client, info, 1013, "client is too slow; reconnect for fresh state");
+        return;
+      }
+      if (frame.removedSessionId) info.sentSessionUpserts?.delete(frame.removedSessionId);
+      if (frame.sessionUpsert) {
+        const upserts = info.sentSessionUpserts ??= new Map();
+        const { id } = frame.sessionUpsert;
+        upserts.delete(id);
+        upserts.set(id, frame.sessionUpsert);
+        if (upserts.size > MAX_SENT_SESSION_UPSERTS) upserts.delete(upserts.keys().next().value!);
+      }
+      info.sending = true;
+      try {
+        if (client.asyncDelivery) {
+          client.send(frame.data, (error?: Error) => {
+            if (this.uiClients.get(client) !== info) return;
+            info.sending = false;
+            if (error) {
+              this.evictUiClient(client, info, 1011, "UI stream send failed");
+              return;
+            }
+            this.pumpUiClient(client, info);
+          });
           return;
         }
-        info.snapshotAccessRevision = revision;
-      }
-    }
-    if (initial === undefined && (info.outbound?.length ?? 0) === 0 && info.pendingPermissionRefresh) {
-      this.drainPermissionRefresh(client, info);
-    }
-    const frame: OutboundFrame | undefined = initial === undefined ? info.outbound?.shift() : { data: initial, bytes: Buffer.byteLength(initial) };
-    if (!frame) return;
-    if (initial !== undefined) {
-      info.initialFrameIndex = (info.initialFrameIndex ?? 0)+1;
-      if (info.initialFrameIndex === info.initialFrames?.length) {
-        info.initialFrames = undefined;
-        info.snapshotSessionIds = undefined;
-      }
-    } else info.queuedBytes = Math.max(0, (info.queuedBytes ?? 0) - frame.bytes);
-    if ((client.bufferedAmount ?? 0)+frame.bytes > MAX_UI_BUFFERED_BYTES) {
-      this.evictUiClient(client,info,1013,"client is too slow; reconnect for fresh state");
-      return;
-    }
-    if (frame.removedSessionId) info.sentSessionUpserts?.delete(frame.removedSessionId);
-    if (frame.sessionUpsert) {
-      const upserts = info.sentSessionUpserts ??= new Map();
-      const { id } = frame.sessionUpsert;
-      upserts.delete(id);
-      upserts.set(id, frame.sessionUpsert);
-      if (upserts.size > MAX_SENT_SESSION_UPSERTS) upserts.delete(upserts.keys().next().value!);
-    }
-    info.sending = true;
-    const complete = (error?: Error) => {
-      if (this.uiClients.get(client) !== info) return;
-      info.sending = false;
-      if (error) {
+        client.send(frame.data);
+        if (this.uiClients.get(client) !== info) return;
+        info.sending = false;
+      } catch {
         this.evictUiClient(client, info, 1011, "UI stream send failed");
         return;
       }
-      this.pumpUiClient(client, info);
-    };
-    try {
-      if (client.asyncDelivery) client.send(frame.data, complete);
-      else {
-        client.send(frame.data);
-        complete();
-      }
-    } catch {
-      this.evictUiClient(client, info, 1011, "UI stream send failed");
     }
   }
 }

@@ -524,3 +524,39 @@ test("expired pacing entries are reclaimed after quiet bursts and on last dashbo
     "disconnecting the last UI client clears all remaining pacing state immediately",
   );
 });
+
+test("expired pacing entries are reclaimed when trailing flush views match the last send (CR-6.3)", (t) => {
+  const h = harness(t);
+  const dashboard = new Dashboard();
+  h.hub.addUiClient(dashboard);
+  h.hub.attachRunner(RUNNER_ID, { send() {} });
+
+  const ids: string[] = [];
+  for (let i = 0; i < 8; i++) {
+    const id = `s_revert_${i}`;
+    ids.push(id);
+    startSession(h, id);
+    h.db.raw().prepare("UPDATE sessions SET preview=? WHERE id=?").run(`orig-${i}`, id);
+    h.hub.sessionChangedById(id, false);
+  }
+  assert.equal(h.hub.cacheStats().sessionUpsertPacing, 8);
+
+  // Schedule trailing timers by changing only preview (a streaming field), then restore original preview before flush.
+  t.mock.timers.tick(20);
+  for (let i = 0; i < ids.length; i++) {
+    h.db.raw().prepare("UPDATE sessions SET preview=? WHERE id=?").run(`temp-${i}`, ids[i]!);
+    h.hub.sessionChangedById(ids[i]!, false);
+  }
+  for (let i = 0; i < ids.length; i++) {
+    h.db.raw().prepare("UPDATE sessions SET preview=? WHERE id=?").run(`orig-${i}`, ids[i]!);
+  }
+
+  // Keep dashboard connected and advance two pacing intervals with zero new traffic.
+  t.mock.timers.tick(SESSION_STREAMING_UPSERT_INTERVAL_MS);
+  t.mock.timers.tick(SESSION_STREAMING_UPSERT_INTERVAL_MS);
+  assert.equal(
+    h.hub.cacheStats().sessionUpsertPacing,
+    0,
+    "trailing flush reclaims expired pacing entries even when persisted view reverted to the last sent view",
+  );
+});

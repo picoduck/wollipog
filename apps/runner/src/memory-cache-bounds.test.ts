@@ -586,7 +586,7 @@ test("SessionStore bounds lock-guard retry work per eviction and maintenance pas
   for (const id of failedIds) rmSync(join(root, id, "lock.guard"), { force: true });
 });
 
-test("SessionStore exponential per-session backoff prevents an older busy guard from starving a recovered release (CR-5.4)", (t) => {
+test("SessionStore rotating round-robin release order prevents an older busy guard from starving a recovered release (CR-5.4, CR-6.4)", (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
   const root = mkdtempSync(join(tmpdir(), "wollipog-store-guard-fairness-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -610,15 +610,16 @@ test("SessionStore exponential per-session backoff prevents an older busy guard 
   // Keep older s0's guard busy while clearing newer s1's guard.
   rmSync(join(root, "s1", "lock.guard"), { force: true });
 
-  // Trigger over-limit evictions across 1-second advances without calling maintainHistories.
-  storeA.readMeta("s2"); // retries s0 (busy -> backoff 1s)
+  // Advance past s0's backoff intervals (1s, then 2s) so s0 is eligible again on every read:
+  // rotating unverifiedLockReleases order must still allocate the next retry to s1 while locks are fresh.
+  storeA.readMeta("s2"); // retries s0 (busy -> rotates s0 to tail)
   t.mock.timers.tick(1_000);
-  storeA.readMeta("s3"); // retries s0 (busy -> backoff 2s)
-  t.mock.timers.tick(1_000);
-  storeA.readMeta("s4"); // s0 is still backed off for 1s more -> reconciles and releases s1!
+  storeA.readMeta("s3"); // head of unverifiedLockReleases is now s1 -> reconciles and releases s1!
+  t.mock.timers.tick(2_000);
+  storeA.readMeta("s4"); // s0 remains busy/pinned while s1 is already gone
 
   assert.equal(storeA.cacheStats().pinnedSessions, 1, "recovered s1 unpinned while chronically busy s0 stays pinned");
-  assert.equal(storeB.acquireLock("s1", "runner-b"), true, "s1 abandoned lock was released without waiting for maintenance");
+  assert.equal(storeB.acquireLock("s1", "runner-b"), true, "s1 abandoned lock was released while fresh without waiting for maintenance");
   storeB.releaseLock("s1", "runner-b");
 
   rmSync(join(root, "s0", "lock.guard"), { force: true });

@@ -1070,12 +1070,21 @@ export class SessionStore {
     mkdirSync(this.deletedRoot(), { recursive: true });
   }
 
-  private withReconcilePass<T>(guardBudget: number, run: () => T): T {
+  private withReconcilePass<T>(guardBudget: number, run: () => T, preReconcileRoundRobin = true): T {
     if (this.reconcilePassActive) return run();
     this.reconcilePassActive = true;
     this.reconcileGuardBudget = Math.max(0, guardBudget);
     this.reconcileAttemptedThisPass.clear();
     try {
+      // Allocate the pass's guard-retry budget in rotating unverifiedLockReleases order rather than
+      // fixed cache LRU order so a chronically busy older entry cannot starve a recovered newer entry.
+      if (preReconcileRoundRobin && this.reconcileGuardBudget > 0 && this.unverifiedLockReleases.size > 0) {
+        for (const sessionId of [...this.unverifiedLockReleases]) {
+          if (this.reconcileGuardBudget <= 0) break;
+          if (this.maintenanceReconcileRemaining !== null && this.maintenanceReconcileRemaining <= 0) break;
+          this.reconcileUnverifiedLock(sessionId);
+        }
+      }
       return run();
     } finally {
       this.reconcilePassActive = false;
@@ -1323,7 +1332,7 @@ export class SessionStore {
 
   /** Drop read-through caches for a cold unpinned session. Never evicts locked or dirty sessions. */
   evictColdSession(id: string): boolean {
-    if (this.withReconcilePass(1, () => this.isPinnedSession(id))) return false;
+    if (this.withReconcilePass(1, () => this.isPinnedSession(id), false)) return false;
     let evicted = false;
     if (this.cache.delete(id)) evicted = true;
     if (this.checkpointCache.delete(id)) evicted = true;
