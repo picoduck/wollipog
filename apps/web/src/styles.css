@@ -11931,6 +11931,43 @@ button.chip[aria-pressed="true"] { background: var(--surface-selected); }
   font: inherit;
 }
 .inbox-list-notices > .list-notice-slot { margin: 0; }
+.btn.history-access-open,
+.history-access .btn {
+  border-color: var(--control-outline);
+  min-height: var(--queue-action-h);
+  height: auto;
+  max-width: none;
+  padding-block: var(--space-1);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.history-access-open { justify-content: space-between; }
+.history-access .modal-body { overflow-wrap: anywhere; }
+.history-access .modal-body > * { flex: none; margin: 0; }
+.history-access .ui-select-trigger,
+.history-access .ui-select-option { min-height: var(--queue-action-h); }
+.history-access dl {
+  display: grid;
+  grid-template-columns: minmax(0, auto) minmax(0, 1fr);
+  gap: var(--space-2) var(--space-3);
+}
+.history-access dt { font: var(--type-body-strong); }
+.history-access dd { margin: 0; }
+.history-access summary {
+  line-height: var(--queue-action-h);
+  cursor: pointer;
+  color: var(--text);
+  font-weight: var(--weight-semibold);
+}
+.history-access-record { margin-top: var(--space-2); }
+.history-access-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-2);
+  width: 100%;
+}
+.history-access-actions .btn { padding-inline: var(--space-2); }
+.history-access .modal-foot { padding-inline: var(--space-5); }
 .inbox-list-head > .inbox-list-status { padding: 0; }
 /* Late library recommendations take space from the bottom, preserving the phone's top rows.
    Cap and scroll the slot so the list/Board/state keeps room even with a short visual viewport. */

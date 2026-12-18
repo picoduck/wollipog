@@ -1635,6 +1635,8 @@ const PROTOCOL_VERSION_HISTORY: readonly number[] = [
   // 432: Read-only historical UI evidence verification and selected image delivery (#5301).
   432,
   // v433 slot
+  // 433: Owner-only on-demand historical evidence access and exact read resumption (#5302).
+  433,
   // v434 slot
   // v435 slot
   // v436 slot

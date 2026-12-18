@@ -9,10 +9,13 @@ import { startControlPlaneProcess } from "@wollipog/test-support/control-plane-p
 import { executeManagerTool } from "../../runner/src/session-management-mcp.js";
 import { hashToken } from "./auth.js";
 import {
+  DEFAULT_ORCHESTRATOR_DEFAULTS, WOLLIPOG_AGENT_ACTOR_SESSION_HEADER, type HistoricalEvidencePreview,
   PROTOCOL_VERSION, RUNNER_CAPABILITY_MIN_PROTOCOL, type AgentDefinition, type HistoricalEvidenceRequest,
   type WorkflowDecisionResourceSnapshot,
 } from "@wollipog/protocol";
 import { ControlPlaneDb } from "./db.js";
+import { resolveOrchestratorCampaignPolicy } from "./orchestrator-settings.js";
+import { decideHistoricalAccess, historicalAccessInbox, historicalAccessPreview, requestHistoricalAccess } from "./historical-evidence-access.js";
 import { planHistoricalEvidence, readHistoricalEvidence } from "./historical-evidence.js";
 import { hostingEvidenceAuthorityDisclosures } from "./hosting-evidence-disclosures.js";
 import type { AgentPrincipal } from "./identity.js";
@@ -87,7 +90,7 @@ function fixture(t: TestContext, rounds = 1, db = ControlPlaneDb.open(":memory:"
   }
   const read = (request: HistoricalEvidenceRequest, caller = principal, current = true) =>
     readHistoricalEvidence(db, disclosures, caller, request, () => current);
-  return { db, sql, grant, read, principal, images };
+  return { db, sql, grant, read, principal, images, disclosures };
 }
 
 test("isolated runner to control plane: a summary cannot deliver images or issue a permission", async t => {
@@ -123,6 +126,38 @@ test("isolated runner to control plane: a summary cannot deliver images or issue
     AND target_id='audit' AND status_code=200`).all();
   assert.equal(successful.length, 2);
   assert.doesNotMatch(JSON.stringify(successful), /archived|project|5199|art-0|sha256/);
+
+  const url = `http://127.0.0.1:${cp.port}/api/historical-evidence-access`;
+  const { userId, organizationId } = db.localIdentityContext();
+  db.createDevice({ id: "fixture-owner", name: "Synthetic", tokenHash: hashToken("fixture-device"), userId, organizationId, now: Date.now() });
+  const owner = { authorization: "Bearer fixture-device", "content-type": "application/json", "x-wollipog-ui-protocol": String(PROTOCOL_VERSION) };
+  const agent = { authorization: `Bearer ${token}`, "content-type": "application/json",
+    [WOLLIPOG_AGENT_ACTOR_SESSION_HEADER]: "audit", "x-wollipog-ui-protocol": String(PROTOCOL_VERSION) };
+  let waits = 0;
+  const ask = () => executeManagerTool("read_historical_ui_evidence", { ...pr, access }, {
+    cpUrl: `http://127.0.0.1:${cp.port}`, selfSessionId: "audit", fetch, token,
+    sleep: async () => {
+      assert.equal(++waits, 1);
+      const listing = await fetch(url, { headers: owner });
+      assert.equal(listing.status, 200);
+      const { entries } = await listing.json() as { entries: { id: string }[] };
+      assert.equal(entries.length, 1);
+      const detail = url + "/" + entries[0]!.id;
+      const preview = await (await fetch(detail, { headers: owner })).json() as HistoricalEvidencePreview;
+      assert.equal(preview.scope?.records[0]?.sourceSessionId, "archived");
+      const body = JSON.stringify({ choice: "once", decisionDigest: preview.decisionDigest });
+      assert.equal((await fetch(detail, { headers: agent })).ok, false);
+      assert.equal((await fetch(detail, { method: "POST", headers: agent, body })).ok, false);
+      const older = { ...owner, "x-wollipog-ui-protocol": String(RUNNER_CAPABILITY_MIN_PROTOCOL.historicalEvidenceAccess - 1) };
+      assert.equal((await fetch(detail, { method: "POST", headers: older, body })).ok, false);
+      assert.equal((await fetch(detail, { method: "POST", headers: owner, body })).status, 200);
+    },
+  });
+  const resumed = await ask();
+  assert.ok(!resumed.isError, resumed.content[0].text);
+  assert.equal(JSON.parse(resumed.content[0].text).kind, "summary");
+  assert.equal(waits, 1, "the pending MCP invocation resumed in place");
+  assert.equal((await ask()).isError, true);
 });
 
 test("archived #5199 pattern: every approval round and screenshot survives repeated names and evidence ids", async t => {
@@ -278,4 +313,144 @@ test("a live gate stays private and an otherwise verifiable denied revision is n
   assert.equal(await read({ ...source, image: images.at(-1)! }), null);
   sql.exec("UPDATE historical_evidence_grants SET expires_at=1");
   assert.equal(await read(source), null);
+});
+
+const access = { requestId: "audit-1", purpose: "Check the archived review for this report." };
+
+function permissionFixture(t: TestContext) {
+  const f = fixture(t);
+  const { db, disclosures, principal } = f;
+  const human = db.operatingHumanPrincipal(db.localIdentityContext().userId, principal.organizationId)!;
+  const ask = (request: HistoricalEvidenceRequest = issue, requestId = access.requestId, purpose = access.purpose) =>
+    requestHistoricalAccess(db, disclosures, principal, request, { requestId, purpose });
+  const inbox = () => historicalAccessInbox(db, human);
+  const preview = (id = inbox()[0]!.id) => historicalAccessPreview(db, disclosures, human, id)!;
+  const choose = (choice: string, entry = preview()) =>
+    decideHistoricalAccess(db, disclosures, human, entry.id, { decisionDigest: entry.decisionDigest, choice });
+  const resume = (request: HistoricalEvidenceRequest = issue, requestId = access.requestId) => {
+    const permission = ask(request, requestId);
+    return permission?.resume ? readHistoricalEvidence(db, disclosures, principal, request, () => true, permission.resume) : null;
+  };
+  return { ...f, human, ask, inbox, preview, choose, resume };
+}
+
+test("owner only: exact pending read is idempotent and races deliver just once", async t => {
+  const { ask, preview, choose, read, resume, inbox, db, human, disclosures } = permissionFixture(t);
+  assert.deepEqual(ask(), { pending: true });
+  assert.deepEqual(ask(), { pending: true });
+  assert.equal(ask(pr), null);
+  assert.equal(ask(issue, access.requestId, "different"), null);
+  assert.equal(ask(issue, "duplicate"), null);
+  assert.equal(inbox().length, 1);
+  const entry = preview();
+  assert.equal(entry.scope?.records[0]?.sourceSessionId, "archived");
+  assert.equal(entry.scope?.model, "vision");
+  assert.equal(entry.purpose, access.purpose);
+  for (const other of [{ ...human, userId: "other" }, { ...human, role: "viewer" as const }]) {
+    assert.deepEqual(historicalAccessInbox(db, other), []);
+    assert.equal(historicalAccessPreview(db, disclosures, other, entry.id), null);
+    assert.equal(decideHistoricalAccess(db, disclosures, other, entry.id, { choice: "once", decisionDigest: entry.decisionDigest }), false);
+  }
+  assert.equal(choose("once", { ...entry, decisionDigest: "wrong" }), false);
+  assert.equal(choose("once", entry), true);
+  assert.equal(choose("session", entry), false);
+  assert.equal(await read(issue), null, "a silent read cannot steal the pending read");
+  assert.equal(await resume(pr), null);
+  const results = await Promise.all([resume(), resume()]);
+  assert.equal(results.filter(r => r?.kind === "summary").length, 1);
+  assert.equal(await resume(), null, "lost response cannot be replayed");
+  assert.deepEqual(inbox(), []);
+});
+
+test("denial survives a changed id and purpose, Never Allow vetoes every live grant and request", async t => {
+  const { ask, choose, inbox, images, read, sql } = permissionFixture(t);
+  ask();
+  assert.ok(choose("deny"));
+  assert.equal(ask(), null);
+  assert.equal(ask(issue, "retry", "new reason"), null);
+  assert.deepEqual(inbox(), []);
+  ask(pr, "report");
+  assert.ok(choose("session"));
+  assert.equal((await read(pr))?.kind, "summary");
+  assert.equal(await read({ ...pr, image: images[0]! }), null);
+  ask(source, "inspect");
+  const reading = read(pr);
+  assert.ok(choose("never"));
+  assert.equal(await reading, null);
+  assert.equal(await read(pr), null);
+  assert.deepEqual(inbox(), []);
+  const before = sql.prepare("SELECT COUNT(*) AS n FROM historical_evidence_requests").get();
+  assert.equal(ask({ ...pr, image: images[0]! }, "image"), null);
+  assert.deepEqual(sql.prepare("SELECT COUNT(*) AS n FROM historical_evidence_requests").get(), before);
+});
+
+test("unavailable targets look alike to callers and never become approvable by changing evidence", t => {
+  const { ask, preview, choose, sql, inbox, images } = permissionFixture(t);
+  sql.exec("UPDATE session_ownership SET owner_id='other-user' WHERE session_id='archived'");
+  assert.deepEqual(ask(source), { pending: true });
+  const hidden = preview();
+  assert.equal(hidden.scope, null);
+  assert.deepEqual(ask({ target: { kind: "session", sessionId: "missing" } }, "unknown"), { pending: true });
+  assert.deepEqual(ask({ ...issue, image: images[0]! }, "private-image"), { pending: true });
+  assert.equal(inbox().length, 3);
+  sql.exec("UPDATE session_ownership SET owner_id='usr_local_owner' WHERE session_id='archived'");
+  assert.equal(choose("once", hidden), false);
+  assert.equal(preview(hidden.id).scope, null);
+});
+
+test("stale previews, expiry, changed recipient, downgrade and restart cannot revive authority", async t => {
+  const { ask, preview, choose, sql, db, resume, read, inbox } = permissionFixture(t);
+  sql.prepare("UPDATE runners SET protocol_version=?").run(RUNNER_CAPABILITY_MIN_PROTOCOL.historicalEvidenceAccess - 1);
+  assert.equal(ask(), null);
+  sql.prepare("UPDATE runners SET protocol_version=?").run(PROTOCOL_VERSION);
+  ask();
+  const stale = preview();
+  sql.exec("UPDATE workflow_decisions SET status='denied'");
+  assert.equal(choose("once", stale), false);
+  assert.equal(preview().scope, null);
+  assert.ok(choose("deny"));
+  ask(pr, "expired");
+  const expired = preview();
+  sql.exec("UPDATE historical_evidence_requests SET expires_at=1");
+  assert.equal(choose("session", expired), false);
+  assert.equal(ask(pr, "expired"), null);
+  ask(pr, "new");
+  assert.ok(choose("session"));
+  assert.equal((await resume(pr, "new"))?.kind, "summary");
+  sql.prepare("UPDATE runners SET protocol_version=?").run(RUNNER_CAPABILITY_MIN_PROTOCOL.historicalEvidenceAccess - 1);
+  assert.equal(await read(pr), null);
+  sql.prepare("UPDATE runners SET protocol_version=?").run(PROTOCOL_VERSION);
+  sql.exec("UPDATE sessions SET provider_account_id='changed' WHERE id='audit'; UPDATE sessions SET provider_account_id=NULL WHERE id='audit'");
+  assert.equal(await read(pr), null);
+  ask(pr, "last");
+  assert.ok(choose("session"));
+  ask(source, "pending");
+  db.updateSessionStatus("audit", "stopped", Date.now(), { cause: "requested" });
+  db.updateSessionStatus("audit", "running", Date.now() + 10);
+  assert.deepEqual(inbox(), []);
+  assert.equal(await read(pr), null);
+  assert.equal(ask(source, "pending"), null);
+});
+
+test("a campaign member can request a selected image, with no implicit sibling access", async t => {
+  const { db, sql, images, read, ask, preview, choose, resume, principal } = permissionFixture(t);
+  db.createSession({ id: "root", runnerId: "runner", workspaceId: null, title: "Root", driver: "codex-app-server",
+    agentId: "native", scope: db.sessionScope("audit")!, useWorktree: false, config: { model: "vision" }, now: 1,
+    role: "orchestrator", orchestratorPolicy: resolveOrchestratorCampaignPolicy(DEFAULT_ORCHESTRATOR_DEFAULTS, "system_default") });
+  db.updateSessionStatus("root", "running", 2);
+  sql.exec("UPDATE sessions SET parent_session_id='root' WHERE id IN ('audit','other')");
+  const image = { ...issue, image: images[3]! };
+  ask(image);
+  const entry = preview();
+  assert.equal(entry.scope?.campaignId, "root");
+  assert.equal(entry.scope?.records[0]?.evidence.length, 1);
+  assert.ok(choose("session"));
+  assert.equal((await resume(image))?.kind, "image");
+  assert.equal((await read(image))?.kind, "image");
+  assert.equal(await read(image, { ...principal, actorId: "other", credentialSessionId: "other" }), null);
+  assert.equal(await read({ ...issue, image: images[2]! }), null);
+  assert.equal(await read(issue), null);
+  assert.ok(choose("revoke"));
+  assert.equal(await read(image), null);
+  assert.equal(await resume(image), null);
 });

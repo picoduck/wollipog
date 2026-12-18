@@ -240,8 +240,9 @@ import { CampaignLocations, registerCampaignLocationRoutes } from "./campaign-lo
 import { campaignBoundaryRepositoryAt } from "./campaign-repository-boundary.js";
 import { CampaignRepositoryAdditions, registerCampaignRepositoryAdditionRoutes } from "./campaign-repository-additions.js";
 import { hostingEvidenceAuthorityDisclosures } from "./hosting-evidence-disclosures.js";
-import { parseHistoricalEvidenceRequest } from "@wollipog/protocol";
+import { parseHistoricalEvidenceRead } from "@wollipog/protocol";
 import { readHistoricalEvidence } from "./historical-evidence.js";
+import { decideHistoricalAccess, historicalAccessInbox, historicalAccessPreview, requestHistoricalAccess } from "./historical-evidence-access.js";
 import { composeHostingVideoEvidence, registerHostingVideoEvidenceRoutes } from "./hosting-video-evidence.js";
 import { registerRunnerAttestationRoute } from "./runner-attestation-route.js";
 import {
@@ -4558,17 +4559,50 @@ for (const operation of ["verify", "image"] as const) {
     if (principal?.kind !== "agent" || principal.credentialSessionId !== id) {
       return reply.code(403).send({ error: "a matching session credential is required" });
     }
-    const request = parseHistoricalEvidenceRequest(req.body);
-    if (!request || Boolean(request.image) !== (operation === "image")) {
+    const parsed = parseHistoricalEvidenceRead(req.body);
+    if (!parsed || Boolean(parsed.request.image) !== (operation === "image")) {
       return reply.code(400).send({ error: "invalid historical evidence request" });
     }
+    const { request, access } = parsed;
+    const refused = () => reply.code(403).send({ error: "insufficient historical evidence permission or unavailable selection" });
+    const permission = access && requestHistoricalAccess(db, evidenceAuthorityDisclosures, principal, request, access);
+    if (access && !permission) return refused();
+    if (permission?.pending) return reply.code(202).send({ kind: "pending" });
     const result = await readHistoricalEvidence(db, evidenceAuthorityDisclosures, principal, request, () => {
       const current = requestPrincipal(req);
       return !req.raw.aborted && !reply.raw.destroyed && current?.kind === "agent" && current.credentialSessionId === id;
-    });
-    return result ?? reply.code(403).send({ error: "insufficient historical evidence permission or unavailable selection" });
+    }, permission?.resume);
+    return result ?? refused();
   });
 }
+
+// Keep the human preview off session snapshots, transcripts and all agent routes.
+function evidenceAccessOwner(req: FastifyRequest) {
+  const version = Number(req.headers["x-wollipog-ui-protocol"]);
+  return Number.isSafeInteger(version) && runnerSupportsProtocol(version, "historicalEvidenceAccess") ? requestHuman(req) : null;
+}
+app.get("/api/historical-evidence-access", (req, reply) => {
+  reply.header("cache-control", "no-store");
+  const human = evidenceAccessOwner(req);
+  if (!human) return reply.code(403).send({ error: "human owner required" });
+  return { entries: historicalAccessInbox(db, human) };
+});
+app.get("/api/historical-evidence-access/:id", (req, reply) => {
+  reply.header("cache-control", "no-store");
+  const human = evidenceAccessOwner(req);
+  const { id } = req.params as { id: string };
+  return (human && historicalAccessPreview(db, evidenceAuthorityDisclosures, human, id))
+    ?? reply.code(404).send({ error: "request unavailable" });
+});
+app.post("/api/historical-evidence-access/:id", (req, reply) => {
+  reply.header("cache-control", "no-store");
+  const human = evidenceAccessOwner(req);
+  const { id } = req.params as { id: string };
+  if (!human || !decideHistoricalAccess(db, evidenceAuthorityDisclosures, human, id, req.body)) {
+    return reply.code(409).send({ error: "request unavailable or changed" });
+  }
+  return { ok: true };
+});
 
 // Live review bytes leave the control plane here only to the exact controlling Orchestrator's
 // own credential, and only for a pending decision it currently owns. The body is never logged.
