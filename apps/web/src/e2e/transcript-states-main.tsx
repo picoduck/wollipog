@@ -42,6 +42,10 @@ import "../styles.css";
  * - `agent-logs`: a stopped session whose complete history is one hidden Agent Log (#2773).
  * - `empty-opening-race`: a held complete empty current-turn opening and acknowledged live
  *   subscription; the browser controls delivery and response release to exercise recovery (#3042).
+ * - `renegotiated-opening`: a running session with 20 earlier turns whose current-turn openings are
+ *   held. The browser delivers the current turn live, makes another session busy so the live
+ *   subscription is replaced, then releases the openings (#1728). `?opening=fail` rejects the first
+ *   held opening instead, so Retry must recover the same history.
  *
  * `?theme=light|dark` picks the theme and `?mode=preview` renders the Inbox preview. The right
  * panel records the mode it was asked to show in `body[data-right-panel-mode]`. `?failed=1` adds a
@@ -52,6 +56,10 @@ const params = new URLSearchParams(window.location.search);
 document.documentElement.setAttribute("data-theme", params.get("theme") === "light" ? "light" : "dark");
 const state = params.get("state") ?? "awaiting";
 const emptyOpeningRace = state === "empty-opening-race";
+const renegotiatedOpening = state === "renegotiated-opening";
+const failFirstOpening = renegotiatedOpening && params.get("opening") === "fail";
+/** States whose fixture socket negotiates targeted live subscriptions. */
+const targetedDelivery = emptyOpeningRace || renegotiatedOpening;
 const older = params.get("older") ?? "resolve";
 const oneTurnOpening = state === "earlier" && params.get("opening") === "one-turn";
 const mode = params.get("mode") === "preview" ? ("preview" as const) : ("expanded" as const);
@@ -60,6 +68,8 @@ const failedPrompt = params.get("failed") === "1";
 const runnerStatus = params.get("runner") === "offline" ? "offline" : "online";
 
 const SESSION_ID = "transcript-states-session";
+/** `renegotiated-opening`: another session whose work changes the busy set, and a place to switch to. */
+const OTHER_SESSION_ID = "busy-elsewhere-session";
 const PROJECT_ID = "project-wollipog";
 
 const statusByState: Record<string, SessionStatus> = {
@@ -71,7 +81,7 @@ const statusByState: Record<string, SessionStatus> = {
   pruned: "stopped",
   "prune-scheduled": "stopped",
 };
-const status: SessionStatus = statusByState[state] ?? "idle";
+const status: SessionStatus = renegotiatedOpening ? "running" : statusByState[state] ?? "idle";
 /** `pruned`: archived-history retention kept only the prompts and the final response (#2777).
  * `prune-scheduled`: archived under a 90-day policy that has not reached it yet. */
 const archivedState = state === "archived" || state === "pruned" || state === "prune-scheduled";
@@ -127,7 +137,22 @@ for (let turn = 0; turn < 20; turn += 1) {
 const events: SessionEvent[] = payloads.map((payload, index) => ({
   id: index + 1, sessionId: SESSION_ID, seq: index + 1, ts: 1_760_000_000_000 + index * 1000, payload,
 }));
-const hasEvents = state === "earlier" || state === "history-partial" || state === "prune-scheduled";
+/** `renegotiated-opening`: the running current turn after the 20 earlier ones. */
+const currentTurn: SessionEvent[] = ([
+  { kind: "user_message", text: "Current turn: keep the earlier activity after the subscription changes.", images: [] },
+  { kind: "agent_message", text: "The current turn is streaming its first answer.", messageId: "current-2", final: true },
+  { kind: "agent_message", text: "The current turn keeps streaming while history loads.", messageId: "current-3", final: true },
+  { kind: "agent_message", text: "A later live answer lands after the history recovered.", messageId: "current-4", final: true },
+] as SessionEvent["payload"][]).map((payload, index) => ({
+  id: events.length + index + 1, sessionId: SESSION_ID, seq: events.length + index + 1,
+  ts: 1_760_000_000_000 + (events.length + index) * 1000, payload,
+}));
+// Timed relative to page load, a minute apart, so the running turn's Working timer reads seconds.
+const renegotiatedLogStart = Date.now() - (events.length + 1) * 60_000;
+const renegotiatedLog = [...events, ...currentTurn].map((event, index) => ({
+  ...event, ts: index < events.length ? renegotiatedLogStart + index * 60_000 : Date.now() - (currentTurn.length - (index - events.length)) * 1_000,
+}));
+const hasEvents = state === "earlier" || state === "history-partial" || state === "prune-scheduled" || renegotiatedOpening;
 // What a prune keeps of a streamed session: every prompt and the final response, the last answer.
 const finalResponse = events.filter((event) => event.payload.kind === "agent_message").at(-1)!;
 const keptEvents = events.filter((event) => event.payload.kind === "user_message" || event === finalResponse);
@@ -183,10 +208,16 @@ const session = {
   }] : undefined,
 } as SessionView;
 
+let otherSessionRevision = 1;
+const otherSession = (otherStatus: SessionStatus): SessionView => ({
+  ...session, id: OTHER_SESSION_ID, title: "Busy Elsewhere", status: otherStatus, messageCount: 0,
+  updatedAt: ++otherSessionRevision,
+});
+
 const snapshotMessage: ControlPlaneToUi = {
   type: "snapshot",
-  capabilities: { sessionSubscriptionsV2: emptyOpeningRace, boundedDelivery: emptyOpeningRace, paginatedSessionHistory: emptyOpeningRace, projects: true,
-    currentTurnOpening: emptyOpeningRace || oneTurnOpening },
+  capabilities: { sessionSubscriptionsV2: targetedDelivery, boundedDelivery: targetedDelivery, paginatedSessionHistory: targetedDelivery, projects: true,
+    currentTurnOpening: targetedDelivery || oneTurnOpening },
   runners: [runner],
   boxes: [],
   projects: [project],
@@ -206,13 +237,14 @@ class FixtureSocket implements UiSocket {
     }, 0);
   }
   send(data: string) {
-    if (!emptyOpeningRace) return;
+    if (!targetedDelivery) return;
     const message = JSON.parse(data) as UiToControlPlane;
     if (message.type !== "session_subscriptions") return;
     setTimeout(() => {
       this.onmessage?.({ data: JSON.stringify({ type: "session_subscriptions_applied", revision: message.revision,
         sessionIds: message.sessionIds }) });
       document.body.dataset.subscriptionApplied = "true";
+      document.body.dataset.subscriptionRevision = String(message.revision);
     }, 0);
   }
   close() {}
@@ -246,8 +278,46 @@ declare global {
   interface Window {
     __releaseEarlierHistory?: () => void;
     __emptyOpeningRace: { emit: (seqs: number[]) => void; release: () => void; sequences: () => number[] };
+    __renegotiatedOpening: {
+      emit: (seqs: number[]) => void;
+      emitLiveOnly: (seqs: number[]) => void;
+      busyElsewhere: () => void;
+      idleElsewhere: () => void;
+      switchTo: (sessionId: string) => void;
+      capture: () => void;
+      release: () => void;
+      sequences: () => number[];
+    };
   }
 }
+/** `renegotiated-opening`: the durable tail grows as the browser delivers the current turn live, and
+ * every current-turn opening waits for `release()`. With `?opening=fail` the held openings reject.
+ * `capture()` assembles the held response at that moment, so rows emitted afterwards reach the
+ * browser live while that response is still in flight. */
+let durableTail = events.length;
+let failHeldOpenings = failFirstOpening;
+let openingsReleased = false;
+let openingRequestCount = 0;
+let capturedOpening: SessionEventsResponse | undefined;
+const heldOpenings: { resolve: (page: SessionEventsResponse) => void; reject: (error: Error) => void }[] = [];
+const durableLog = () => renegotiatedLog.filter((event) => event.seq <= durableTail);
+const renegotiatedOpeningPage = (): SessionEventsResponse => {
+  const log = durableLog();
+  const turnStart = log.filter((event) => event.payload.kind === "user_message").at(-1)!;
+  const turn = log.filter((event) => event.seq >= turnStart.seq);
+  return { events: turn, eventEpoch: 0, turnStartSeq: turnStart.seq, nextAfter: durableTail, tailSeq: durableTail,
+    hasMoreLater: false, hasMoreOlder: turnStart.seq > 1, turnAligned: true, cacheComplete: true };
+};
+const releaseRenegotiatedOpenings = () => {
+  const reject = failHeldOpenings;
+  failHeldOpenings = false;
+  openingsReleased = true;
+  for (const held of heldOpenings.splice(0)) {
+    if (reject) held.reject(new Error("GET /api/sessions/transcript-states-session/events/turn-start failed: 502 Bad Gateway"));
+    else held.resolve(capturedOpening ?? renegotiatedOpeningPage());
+  }
+  capturedOpening = undefined;
+};
 let tailRequestCount = 0;
 let earlierRequestCount = 0;
 const pendingPromptActions: string[] = [];
@@ -255,8 +325,23 @@ const client = {
   ...api,
   getSessionEventPage: emptyOpeningRace
     ? async () => ({ events: racingEvents.slice(0, 3), eventEpoch: 0, nextAfter: 3, hasMoreCached: false, cacheComplete: true })
-    : never,
-  getSessionTurnStartPage: async (): Promise<SessionEventsResponse> => {
+    : renegotiatedOpening
+      ? async (id: string, after: number, eventEpoch: number, limit: number) => {
+        const page = id === OTHER_SESSION_ID ? [] : durableLog().filter((event) => event.seq > after).slice(0, limit);
+        return { events: page, eventEpoch, nextAfter: page.at(-1)?.seq ?? after,
+          hasMoreCached: id !== OTHER_SESSION_ID && (page.at(-1)?.seq ?? after) < durableTail, cacheComplete: true };
+      }
+      : never,
+  getSessionTurnStartPage: async (id: string): Promise<SessionEventsResponse> => {
+    if (renegotiatedOpening && id === OTHER_SESSION_ID) {
+      return { events: [], eventEpoch: 0, turnStartSeq: 0, nextAfter: 0, tailSeq: 0,
+        hasMoreLater: false, hasMoreOlder: false, cacheComplete: true };
+    }
+    if (renegotiatedOpening) {
+      document.body.dataset.openingRequestCount = String(++openingRequestCount);
+      if (openingsReleased) return renegotiatedOpeningPage();
+      return new Promise((resolve, reject) => { heldOpenings.push({ resolve, reject }); });
+    }
     if (oneTurnOpening) {
       const turn = events.slice(-3);
       return { events: turn, eventEpoch: 0, turnStartSeq: turn[0]!.seq,
@@ -282,11 +367,17 @@ const client = {
     document.body.dataset.pendingPromptActions = pendingPromptActions.join(" ");
     return session;
   },
-  getSessionEventTailPage: (_id: string, before: number | undefined, eventEpoch: number) => {
+  getSessionEventTailPage: (id: string, before: number | undefined, eventEpoch: number) => {
     tailRequestCount += 1;
     document.body.dataset.tailRequestCount = String(tailRequestCount);
     if (emptyOpeningRace) return Promise.resolve({ events: racingEvents.slice(0, 3), eventEpoch, nextBefore: 1,
       hasMoreOlder: false, turnAligned: true, cacheComplete: true });
+    if (renegotiatedOpening) {
+      const log = id === OTHER_SESSION_ID ? [] : durableLog();
+      const page = before === undefined ? log.slice(-24) : log.filter((event) => event.seq < before).slice(-12);
+      return new Promise((resolve) => window.setTimeout(() => resolve({ events: page, eventEpoch,
+        nextBefore: page[0]?.seq ?? 0, hasMoreOlder: (page[0]?.seq ?? 1) > 1, turnAligned: true, cacheComplete: true }), 80));
+    }
     if (state === "loading" || state === "unpaired") return never();
     if (state === "incomplete" || state === "agent-logs") {
       return Promise.resolve({
@@ -338,7 +429,7 @@ const client = {
 function EventSeeder() {
   const ready = useStoreSelector((current) => current.sessions.has(SESSION_ID));
   const rendered = useStoreSelector((current) => current.events.get(SESSION_ID));
-  const { dispatch } = useStoreActions();
+  const { dispatch, navigate } = useStoreActions();
   React.useEffect(() => {
     if (!ready || !emptyOpeningRace) return;
     window.__emptyOpeningRace = {
@@ -350,12 +441,53 @@ function EventSeeder() {
     };
   }, [dispatch, ready, rendered]);
   React.useEffect(() => {
+    if (!ready || !renegotiatedOpening) return;
+    window.__renegotiatedOpening = {
+      emit: (seqs) => {
+        for (const seq of seqs) {
+          const event = renegotiatedLog[seq - 1]!;
+          durableTail = Math.max(durableTail, seq);
+          dispatch({ type: "msg", msg: { type: "session_event", event } });
+        }
+      },
+      // Live delivery only: no later read can return these rows, so the reader shows them only
+      // when it kept the copy that arrived live.
+      emitLiveOnly: (seqs) => {
+        for (const seq of seqs) dispatch({ type: "msg", msg: { type: "session_event", event: renegotiatedLog[seq - 1]! } });
+      },
+      // Another session starting or finishing work changes the busy set, so the live subscription
+      // is replaced.
+      busyElsewhere: () => dispatch({ type: "msg", msg: { type: "session_upsert", session: otherSession("running") } }),
+      idleElsewhere: () => dispatch({ type: "msg", msg: { type: "session_upsert", session: otherSession("idle") } }),
+      switchTo: (id) => navigate({ name: "session", id }),
+      capture: () => { capturedOpening = renegotiatedOpeningPage(); },
+      release: releaseRenegotiatedOpenings,
+      sequences: () => (rendered ?? []).map((event) => event.seq),
+    };
+  }, [dispatch, navigate, ready, rendered]);
+  React.useEffect(() => {
     if (!ready) return;
     if (state === "unpaired") dispatch({ type: "conn", conn: "unauthorized" });
     if (state !== "history-partial") return;
     for (const event of events.slice(-9)) dispatch({ type: "msg", msg: { type: "session_event", event } });
   }, [dispatch, ready]);
   return null;
+}
+
+/** The open session follows the store's view, keyed like the Inbox's detail, so the fixture can
+ * switch away and back (`renegotiated-opening`). Every other state keeps its one session. */
+function ActiveSessionDetail() {
+  const sessionId = useStoreSelector((current) => current.view.name === "session" ? current.view.id : SESSION_ID);
+  return (
+    <SessionDetail
+      key={sessionId}
+      sessionId={sessionId}
+      mode={mode}
+      rightPanel={rightPanel}
+      onOpenTerminal={() => {}}
+      composerDraftLoader={async () => null}
+    />
+  );
 }
 
 const recordMode = (panelMode: string) => {
@@ -390,13 +522,7 @@ if (params.get("scenario") === "antigravity") {
     <StoreProvider connection={connection} navigation={navigation}>
       <EventSeeder />
       <div id="frame" style={{ height: "100vh", width: "100vw", display: "flex", flexDirection: "column", overflow: "hidden" }}>
-        <SessionDetail
-          sessionId={SESSION_ID}
-          mode={mode}
-          rightPanel={rightPanel}
-          onOpenTerminal={() => {}}
-          composerDraftLoader={async () => null}
-        />
+        <ActiveSessionDetail />
       </div>
     </StoreProvider>
   </ApiProvider>,
