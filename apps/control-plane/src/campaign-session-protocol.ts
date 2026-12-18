@@ -37,6 +37,8 @@ export const CAMPAIGN_SESSION_PROTOCOL_ROUTES = [
 
 /** Residual scope: each exact route independently refuses the owner credential in production. */
 export const RESIDUAL_SESSION_PROTOCOL_ROUTES = [
+  "POST /api/sessions/:id/historical-evidence/verify",
+  "POST /api/sessions/:id/historical-evidence/image",
   "POST /api/sessions/:id/automation-proposals",
   "POST /api/sessions/:id/automation-proposals/:occurrenceId/execute",
   "POST /api/sessions/:id/campaign-command",

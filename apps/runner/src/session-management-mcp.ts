@@ -11,6 +11,10 @@ import type { Readable, Writable } from "node:stream";
 import {
   CAMPAIGN_FORGE_OPERATIONS,
   campaignRepositoryLocation,
+  parseHistoricalEvidenceRequest,
+  MAX_PROMPT_IMAGE_BYTES,
+  PROMPT_IMAGE_MIME_TYPES,
+  type HistoricalImageDelivery,
   parseCampaignForge,
   DELEGATED_IMAGE_REVIEW_BRIEF_MAX_CHARS,
   DELEGATED_IMAGE_REVIEW_DEFECT_MAX_CHARS,
@@ -1562,6 +1566,7 @@ const WORKFLOW_DECISION_RESOURCE_SCHEMA: Json = {
 const CAMPAIGN_WORK_LEDGER_TOOLS = ["record_campaign_plan", "update_campaign_work_item", "assign_campaign_work_item",
   "record_campaign_work_item_delivery", "adjudicate_campaign_recommendation", "get_campaign_work_items"];
 const ORCHESTRATOR_TOOLS = new Set(["list_runners", "get_agent_capabilities", "get_provider_account_selection", "list_sessions", "get_session", "get_session_events",
+  "read_historical_ui_evidence",
   "request_automation_creation", "get_automation_creation", "execute_automation_creation",
   "allocate_campaign_budget",
   "get_campaign", "record_campaign_follow_up", "verify_campaign_child", ...CAMPAIGN_WORK_LEDGER_TOOLS,
@@ -2761,6 +2766,58 @@ export const TOOLS: McpTool[] = [
       const r = await cpFetch(deps, "POST", `/api/sessions/${encodeURIComponent(deps.selfSessionId)}/video-evidence-review/provenance`,
         { reviewId: args.reviewId });
       return r.ok ? textResult(r.data) : errorResult(r.message);
+    },
+  },
+  {
+    name: "read_historical_ui_evidence",
+    description: "Verify historical UI evidence for an authorized issue, pull_request (repository and number), or session (sessionId). Omit image for a summary of recorded decisions and server-checked hashes. An ambiguous link, hash match or prior approval cannot prove visual coverage. To inspect one screenshot, supply its exact occurrenceId, evidenceId, artifactId and sha256 under image with separate permission. Delivery alone never establishes inspection or approves anything.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        target: { type: "object", properties: {
+          kind: { type: "string", enum: ["issue", "pull_request", "session"] },
+          repository: { type: "string" }, number: { type: "integer", minimum: 1 }, sessionId: { type: "string" },
+        }, required: ["kind"], additionalProperties: false },
+        image: { type: "object", properties: {
+          occurrenceId: { type: "string" }, evidenceId: { type: "string" }, artifactId: { type: "string" }, sha256: { type: "string" },
+        }, required: ["occurrenceId", "evidenceId", "artifactId", "sha256"], additionalProperties: false },
+      },
+      required: ["target"], additionalProperties: false,
+    },
+    handler: async (args, deps) => {
+      if (!deps.selfSessionId) return errorResult("this tool requires a session identity");
+      const request = parseHistoricalEvidenceRequest(args);
+      if (!request) return errorResult("invalid historical evidence request");
+      const compatibility = deps.controlPlaneProtocolVersion === undefined ? await cpFetch(deps, "GET", "/api/compatibility") : null;
+      const version = deps.controlPlaneProtocolVersion ?? (compatibility?.ok ? compatibility.data?.protocolVersion : undefined);
+      const required = RUNNER_CAPABILITY_MIN_PROTOCOL.historicalEvidence;
+      if (!Number.isSafeInteger(version) || version < required) {
+        return controlPlaneUpdateRequired("Historical evidence needs a newer version of Wollipog. Nothing was sent.", required, version);
+      }
+      const operation = request.image ? "image" : "verify";
+      const r = await cpFetch(deps, "POST", `/api/sessions/${encodeURIComponent(deps.selfSessionId)}/historical-evidence/${operation}`, request);
+      if (!r.ok) return errorResult(r.message);
+      if (!request.image) {
+        return r.data?.kind === "summary" && Array.isArray(r.data.revisions) && !("data" in r.data)
+          ? textResult(r.data) : errorResult("invalid historical evidence summary");
+      }
+      const result = r.data as HistoricalImageDelivery;
+      const { image } = request;
+      if (result?.kind !== "image" || result.image?.occurrenceId !== image.occurrenceId ||
+          result.image.evidenceId !== image.evidenceId || result.image.artifactId !== image.artifactId ||
+          result.image.sha256 !== image.sha256 || typeof result.data !== "string" ||
+          !(PROMPT_IMAGE_MIME_TYPES as readonly string[]).includes(result.mimeType)) {
+        return errorResult("historical evidence selection mismatch");
+      }
+      const bytes = Buffer.from(result.data, "base64");
+      if (!bytes.length || bytes.length !== result.sizeBytes || bytes.length > MAX_PROMPT_IMAGE_BYTES ||
+          bytes.toString("base64") !== result.data || createHash("sha256").update(bytes).digest("hex") !== image.sha256) {
+        return errorResult("historical evidence byte verification failed");
+      }
+      return { content: [
+        { type: "text", text: JSON.stringify({ image, mimeType: result.mimeType, sizeBytes: bytes.length, freshInspection: "not_performed" }) },
+        { type: "image", data: result.data, mimeType: result.mimeType },
+      ] };
     },
   },
   {

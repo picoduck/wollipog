@@ -1632,6 +1632,8 @@ const PROTOCOL_VERSION_HISTORY: readonly number[] = [
   // 431: Live, observation-only provider background activity in session snapshots (#5291).
   431,
   // v432 slot
+  // 432: Read-only historical UI evidence verification and selected image delivery (#5301).
+  432,
   // v433 slot
   // v434 slot
   // v435 slot

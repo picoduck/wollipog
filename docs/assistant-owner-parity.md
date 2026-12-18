@@ -53,8 +53,12 @@ reviewer image/video delivery and attestations, and managed-worktree ref cleanup
 its own credential-specific owner-403 production proof; media refusal tests do not establish
 actual evidence inspection or production video readiness.
 
-The inventory rejects every route outside the two original wait/watch entries and these 49
-explicit entries. A production HTTP test exercises every added route with an authenticated owner
+Later additions to the explicit inventory include the two historical evidence reads (#5301).
+Both require the exact recipient's session credential. They cannot run as the owner or as an
+Assistant connection. See [Historical UI Evidence](historical-evidence.md).
+
+The inventory rejects every route outside the two original wait/watch entries and the explicit
+protocol list. A production HTTP test exercises every added route with an authenticated owner
 who can read the target session, requires the credential-specific 403 and no protocol-domain
 effects, and checks every campaign classification against that verified set. There is no prefix
 or category exemption. The two original wait/watch entries retain their exact registered

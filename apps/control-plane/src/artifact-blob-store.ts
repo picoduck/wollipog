@@ -24,6 +24,9 @@ export class ArtifactBlobIntegrityError extends Error {
   }
 }
 
+/** Present but corrupt content is distinct from a missing or unreadable blob. */
+export class ArtifactContentMismatchError extends ArtifactBlobIntegrityError {}
+
 export interface ArtifactBlobStore {
   put(key: string, bytes: Buffer): void;
   /** `put` for callers on the event loop: hashing, writes, flushes and the publishing link run on
@@ -63,19 +66,19 @@ export function artifactBlobFilePath(root: string, key: string): string {
 
 function verifyBytes(key: string, bytes: Buffer, expectedSize: number): void {
   if (!Number.isSafeInteger(expectedSize) || expectedSize < 0 || bytes.byteLength !== expectedSize) {
-    throw new ArtifactBlobIntegrityError("artifact blob size does not match metadata");
+    throw new ArtifactContentMismatchError("artifact blob size does not match metadata");
   }
   if (artifactBlobSha256(bytes) !== key) {
-    throw new ArtifactBlobIntegrityError("artifact blob digest does not match its content key");
+    throw new ArtifactContentMismatchError("artifact blob digest does not match its content key");
   }
 }
 
 async function verifyBytesAsync(key: string, bytes: Buffer, expectedSize: number): Promise<void> {
   if (!Number.isSafeInteger(expectedSize) || expectedSize < 0 || bytes.byteLength !== expectedSize) {
-    throw new ArtifactBlobIntegrityError("artifact blob size does not match metadata");
+    throw new ArtifactContentMismatchError("artifact blob size does not match metadata");
   }
   if (await artifactBlobSha256Async(bytes) !== key) {
-    throw new ArtifactBlobIntegrityError("artifact blob digest does not match its content key");
+    throw new ArtifactContentMismatchError("artifact blob digest does not match its content key");
   }
 }
 
@@ -231,7 +234,7 @@ export class FileArtifactBlobStore implements ArtifactBlobStore {
     if (!stat.isFile() || stat.isSymbolicLink()) {
       throw new ArtifactBlobIntegrityError("artifact blob is not a regular file");
     }
-    if (stat.size !== expectedSize) throw new ArtifactBlobIntegrityError("artifact blob size does not match metadata");
+    if (stat.size !== expectedSize) throw new ArtifactContentMismatchError("artifact blob size does not match metadata");
     // The digest equals the key, which is the digest of the caller's bytes: same content.
     await verifyBytesAsync(key, await readFile(finalPath), expectedSize);
     try { await chmod(finalPath, 0o600); } catch { /* Best effort on Windows. */ }
@@ -285,7 +288,7 @@ export class FileArtifactBlobStore implements ArtifactBlobStore {
       try { await chmod(finalPath, 0o600); } catch { /* Best effort on Windows. */ }
       const stat = await lstat(finalPath);
       if (!stat.isFile() || stat.size !== bytes.byteLength) {
-        throw new ArtifactBlobIntegrityError("artifact blob size does not match metadata");
+        throw new ArtifactContentMismatchError("artifact blob size does not match metadata");
       }
     } catch (error) {
       if (handle !== null) {
@@ -308,7 +311,7 @@ export class FileArtifactBlobStore implements ArtifactBlobStore {
     if (!stat.isFile() || stat.isSymbolicLink()) {
       throw new ArtifactBlobIntegrityError("artifact blob is not a regular file");
     }
-    if (stat.size !== expectedSize) throw new ArtifactBlobIntegrityError("artifact blob size does not match metadata");
+    if (stat.size !== expectedSize) throw new ArtifactContentMismatchError("artifact blob size does not match metadata");
     const bytes = readFileSync(path);
     verifyBytes(key, bytes, expectedSize);
     return bytes;

@@ -642,6 +642,40 @@ test("descendant decision resolution and child verification return a compact chi
   assert.equal(verified.child.backgroundJobs, undefined);
 });
 
+test("historical evidence binds the caller, checks peers and only releases a selected digest-verified screenshot", async () => {
+  const name = "read_historical_ui_evidence";
+  const target = { kind: "issue", repository: "test/project", number: 5199 };
+  const bytes = Buffer.from("synthetic");
+  const image = { occurrenceId: "round-two", evidenceId: "desktop", artifactId: "art",
+    sha256: createHash("sha256").update(bytes).digest("hex") };
+  let response: unknown = { kind: "summary", revisions: [], freshInspection: "not_performed", linkage: "missing_record" };
+  const { deps, calls } = makeDeps(() => ({ status: 200, body: response }));
+  deps.controlPlaneProtocolVersion = RUNNER_CAPABILITY_MIN_PROTOCOL.historicalEvidence - 1;
+  assert.equal((await callTool(deps, name, { target })).isError, true);
+  deps.controlPlaneProtocolVersion = PROTOCOL_VERSION;
+  for (const args of [{ target, sessionId: "other" }, { target, provider: "untrusted" }, { target, image: {} },
+    { target: { ...target, sessionId: "other" } }, { target, image: { ...image, sha256: "short" } }]) {
+    assert.equal((await callTool(deps, name, args)).isError, true);
+  }
+  assert.equal(calls.length, 0);
+  const summary = await callTool(deps, name, { target });
+  assert.deepEqual(resultJson(summary), response);
+  assert.equal(summary.content.length, 1);
+  assert.equal(calls[0]!.url, `${CP_URL}/api/sessions/${SELF_ID}/historical-evidence/verify`);
+  assert.deepEqual(calls[0]!.body, { target });
+  deps.orchestrator = true;
+  const delivery = { kind: "image", image, mimeType: "image/png", data: bytes.toString("base64"), sizeBytes: bytes.length };
+  response = delivery;
+  assert.equal((await callTool(deps, name, { target })).isError, true, "summary never accepts image responses");
+  const selected = await callTool(deps, name, { target, image });
+  assert.equal(calls.at(-1)!.url, `${CP_URL}/api/sessions/${SELF_ID}/historical-evidence/image`);
+  assert.deepEqual(selected.content[1], { type: "image", data: delivery.data, mimeType: "image/png" });
+  assert.equal(resultJson(selected).data, undefined);
+  for (response of [{ ...delivery, data: "bad" }, { ...delivery, image: { ...image, occurrenceId: "other" } }]) {
+    assert.equal((await callTool(deps, name, { target, image })).isError, true);
+  }
+});
+
 test("review_descendant_ui_evidence returns the verified image and refuses bytes that miss the bound digest", async () => {
   const bytes = Buffer.from("exact evidence bytes");
   const receipt = {
@@ -1063,6 +1097,7 @@ test("tools/list returns the curated session and typed decision tools with schem
       "get_agent_capabilities",
       "list_sessions",
       "get_session",
+      "read_historical_ui_evidence",
       "request_workflow_decision",
       "get_workflow_decision",
       "list_workflow_decisions",

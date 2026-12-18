@@ -105,6 +105,8 @@ export function isPolicyHookApiRouteAllowed(method: string, routePath: string): 
  * the HTTP method so a newly-added API is denied until it is deliberately added here.
  */
 const AGENT_CONTROL_API_ROUTES = new Set([
+  "POST /api/sessions/:id/historical-evidence/verify",
+  "POST /api/sessions/:id/historical-evidence/image",
   "POST /api/sessions/:id/automation-proposals",
   "GET /api/sessions/:id/automation-proposals/:occurrenceId",
   "POST /api/sessions/:id/automation-proposals/:occurrenceId/execute",
@@ -177,6 +179,8 @@ const AGENT_CONTROL_API_ROUTES = new Set([
 
 const ORCHESTRATOR_API_ROUTES = new Set([
   "POST /api/sessions/:id/temporary-branches",
+  "POST /api/sessions/:id/historical-evidence/verify",
+  "POST /api/sessions/:id/historical-evidence/image",
   "POST /api/sessions/:id/automation-proposals",
   "GET /api/sessions/:id/automation-proposals/:occurrenceId",
   "POST /api/sessions/:id/automation-proposals/:occurrenceId/execute",

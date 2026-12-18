@@ -240,6 +240,8 @@ import { CampaignLocations, registerCampaignLocationRoutes } from "./campaign-lo
 import { campaignBoundaryRepositoryAt } from "./campaign-repository-boundary.js";
 import { CampaignRepositoryAdditions, registerCampaignRepositoryAdditionRoutes } from "./campaign-repository-additions.js";
 import { hostingEvidenceAuthorityDisclosures } from "./hosting-evidence-disclosures.js";
+import { parseHistoricalEvidenceRequest } from "@wollipog/protocol";
+import { readHistoricalEvidence } from "./historical-evidence.js";
 import { composeHostingVideoEvidence, registerHostingVideoEvidenceRoutes } from "./hosting-video-evidence.js";
 import { registerRunnerAttestationRoute } from "./runner-attestation-route.js";
 import {
@@ -4546,7 +4548,29 @@ app.post("/api/sessions/:id/descendant-requests/resolve", async (req, reply) => 
   ));
 });
 
-// Evidence bytes leave the control plane only here, only to the exact controlling Orchestrator's
+// Distinct POST routes keep target and evidence coordinates out of logs. The existing durable
+// intent/completion audit records the authenticated requester, operation, time and outcome.
+for (const operation of ["verify", "image"] as const) {
+  app.post(`/api/sessions/:id/historical-evidence/${operation}`, async (req, reply) => {
+    reply.header("cache-control", "no-store");
+    const id = (req.params as { id: string }).id;
+    const principal = requestPrincipal(req);
+    if (principal?.kind !== "agent" || principal.credentialSessionId !== id) {
+      return reply.code(403).send({ error: "a matching session credential is required" });
+    }
+    const request = parseHistoricalEvidenceRequest(req.body);
+    if (!request || Boolean(request.image) !== (operation === "image")) {
+      return reply.code(400).send({ error: "invalid historical evidence request" });
+    }
+    const result = await readHistoricalEvidence(db, evidenceAuthorityDisclosures, principal, request, () => {
+      const current = requestPrincipal(req);
+      return !req.raw.aborted && !reply.raw.destroyed && current?.kind === "agent" && current.credentialSessionId === id;
+    });
+    return result ?? reply.code(403).send({ error: "insufficient historical evidence permission or unavailable selection" });
+  });
+}
+
+// Live review bytes leave the control plane here only to the exact controlling Orchestrator's
 // own credential, and only for a pending decision it currently owns. The body is never logged.
 app.post("/api/sessions/:id/descendant-requests/review-ui-evidence", async (req, reply) => {
   const id = (req.params as { id: string }).id;

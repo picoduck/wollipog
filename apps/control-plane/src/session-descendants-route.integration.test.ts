@@ -383,6 +383,18 @@ test("HTTP agent management scopes descendants and composes governance policy vi
           ...(method === "POST" ? { body: JSON.stringify(body) } : {}),
         });
       const other = mode === "normal" ? "orchestrator" : "normal";
+      const history = "historical-evidence/verify";
+      const denied = await request(mode, history, { target: { kind: "session", sessionId: mode + "-hidden" } });
+      assert.equal(denied.status, 403);
+      assert.equal(denied.headers.get("cache-control"), "no-store");
+      const unknown = await request(mode, history, { target: { kind: "session", sessionId: "unknown" } });
+      assert.deepEqual(await denied.json(), await unknown.json());
+      assert.equal((await request(mode + "-child", history, {})).status, 403, "no acting for another recipient");
+      assert.equal((await request(mode, "historical-evidence/image", { target: { kind: "session", sessionId: mode } })).status, 400);
+      const audit = liveDb.raw().prepare("SELECT * FROM mutation_audit WHERE route=? AND target_id=? AND status_code=403")
+        .get("/api/sessions/:id/historical-evidence/verify", mode);
+      assert.ok(audit);
+      assert.doesNotMatch(JSON.stringify(audit), /-hidden|unknown/);
       if (mode === "normal") {
         assert.equal((await request(mode, "descendant-requests", undefined, "GET")).status, 401,
           "ordinary agent credentials never gain Parent Control routes");
