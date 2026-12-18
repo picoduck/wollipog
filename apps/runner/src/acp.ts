@@ -1597,7 +1597,12 @@ export class AcpClient {
       : { tool: params.toolCall };
     const managedRefusal = this.antigravityManagedWorktreeRefusal(correlated);
     if (managedRefusal) {
-      this.ev.onStderr(managedRefusal);
+      // ACP can end without another message after a rejection. Surface the guard's reason
+      // now, outside Agent Log, without failing the turn or offering to retry it (#5290).
+      this.ev.onEvent({
+        kind: "error", nonFatal: true,
+        message: `${managedRefusal} If work stops here, ask the agent to continue with other permitted steps.`,
+      });
       const reject = params.options?.find((option) => option.kind === "reject_once");
       refreshPermissionActivity();
       return Promise.resolve({ outcome: reject

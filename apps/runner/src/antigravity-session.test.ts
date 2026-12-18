@@ -34,7 +34,7 @@ import { AntigravitySetupSupervisor, antigravityCredentialContext } from "./anti
 import { AcpDriver } from "./drivers/acp-driver.js";
 import type { AcpSessionState, DriverOptions } from "./drivers/driver.js";
 import { MANAGED_WORKTREE_BRANCH_SWITCH_REFUSAL, MANAGED_WORKTREE_ESCAPE_REFUSAL,
-  MANAGED_WORKTREE_UNINSPECTABLE_REFUSAL } from "./managed-worktree-protection.js";
+  MANAGED_WORKTREE_UNINSPECTABLE_REFUSAL, MANAGED_WORKTREE_UNRESOLVED_REFUSAL } from "./managed-worktree-protection.js";
 import { spawnAgent } from "./spawn.js";
 
 // Google's CLI is the credential-free fixture fixtures/antigravity/fake-agy.mjs, which models the
@@ -1030,6 +1030,53 @@ test("Antigravity recovers a missing cwd only from consistent earlier updates fo
   assert.equal((await request(saturated)).context?.operation, undefined, "a partial request still needs matching evidence");
 });
 
+for (const afterDenial of ["empty", "continue", "wait", "exit", "no-reject", "human"] as const) {
+  test(`Antigravity managed refusal stays visible without replay or forced settlement (${afterDenial})`, {
+    skip: process.platform === "win32", timeout: 15_000,
+  }, async () => {
+    signIn();
+    const cwd = realpathSync.native(mkdtempSync(join(root, "protected-")));
+    const human = afterDenial === "human";
+    const { driver, seen } = launchDriver(setup({ executable: { path: agy } }), PROVIDER, cwd, undefined, {
+      config: { permissionMode: human ? "default" : ANTIGRAVITY_FULL_PERMISSIONS_MODE.id },
+      managedWorktreeProtections: () => [{ worktreePath: cwd, repoPath: root, pinnedBranch: "agent/session" }],
+    });
+    await driver.initialize();
+    await driver.newSession(cwd);
+    // Fixture permission only transmits the frame. Its stub never executes the command.
+    const input = { CommandLine: human ? "pwd" : 'rm -rf "$UNKNOWN_FIXTURE_TARGET"', Cwd: cwd };
+    const omitReject = afterDenial === "no-reject";
+    const turn = driver.prompt(`Fixture permission ${JSON.stringify({ input, title: "Run command", afterDenial, omitReject })}`);
+    if (human) {
+      const request = await waitFor(() => seen.events.find((e) => e.kind === "permission_request"));
+      assert.equal(driver.resolvePermission(request.requestId, "deny"), true);
+    }
+    if (afterDenial === "wait") {
+      await waitFor(() => seen.events.find((e) => e.kind === "tool_call_update" && e.status === "failed"));
+      driver.cancel();
+    }
+    if (afterDenial === "exit") await assert.rejects(turn, { message: "agent process exited", transportFailure: true });
+    else assert.equal(await turn, afterDenial === "wait" || omitReject ? "cancelled" : "end_turn");
+    const continued = afterDenial === "continue";
+    assert.equal(calls().filter((c) => c.method === "session/prompt").length, 1);
+    assert.deepEqual(calls().filter((c) => c.method === "permission_response").map((c) => c.outcome), [
+      omitReject ? { outcome: "cancelled" } : { outcome: "selected", optionId: "deny" },
+      ...(continued ? [{ outcome: "selected", optionId: "allow" }] : []),
+    ]);
+    assert.equal(seen.events.some((e) => e.kind === "permission_request"), human);
+    assert.ok(seen.events.some((e) => e.kind === "tool_call_update" && e.status === "failed"));
+    assert.equal(seen.events.some((e) => e.kind === "agent_response_completed"), continued || human);
+    if (continued) assert.ok(seen.events.some((e) => e.kind === "tool_call_update" && e.status === "completed"));
+    const notices = seen.events.filter((e) => e.kind === "error");
+    assert.equal(notices.length, human ? 0 : 1);
+    if (!human) {
+      assert.equal(notices[0]?.nonFatal, true);
+      assert.ok(notices[0]?.message.includes(MANAGED_WORKTREE_UNRESOLVED_REFUSAL));
+      assert.doesNotMatch(notices[0]!.message, /UNKNOWN_FIXTURE_TARGET/u);
+    }
+  });
+}
+
 // agy 1.5.29's run_command has no Cwd: it runs where its conversation was created. This is the exact
 // frame Full Control live check #4973 Step 3 denied ("missing Cwd").
 const AGY_1_5_29_PWD = { CommandLine: "pwd", WaitMsBeforeAsync: 5000, toolSummary: "Print working directory" };
@@ -1063,7 +1110,6 @@ for (const mode of ["default", ANTIGRAVITY_FULL_PERMISSIONS_MODE.id, "auto", "wo
       refusal?: string; priorUpdates?: object[]; permissionTool?: object; autoAllows?: boolean;
     } = {}) {
       const eventStart = seen.events.length;
-      const stderrStart = seen.stderr.length;
       const turn = driver.prompt(`Fixture permission ${JSON.stringify({ input, priorUpdates, permissionTool })}`);
       let finished = false;
       const markFinished = () => { finished = true; };
@@ -1078,7 +1124,8 @@ for (const mode of ["default", ANTIGRAVITY_FULL_PERMISSIONS_MODE.id, "auto", "wo
       assert.equal(result !== "finished", expectCard, "a veto must bypass the permission card");
       assert.deepEqual(calls().filter(({ method }) => method === "permission_response").at(-1)?.outcome,
         { outcome: "selected", optionId: refusal ? "deny" : "allow" });
-      if (refusal) assert.ok(seen.stderr.slice(stderrStart).includes(refusal));
+      if (refusal) assert.ok(seen.events.slice(eventStart).some((event) =>
+        event.kind === "error" && event.nonFatal && event.message.includes(refusal)));
     }
 
     const branchRefusal = { refusal: MANAGED_WORKTREE_BRANCH_SWITCH_REFUSAL };

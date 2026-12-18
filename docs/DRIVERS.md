@@ -1839,7 +1839,15 @@ setup (§4.2), and `apps/runner/src/acp-compatibility.ts` holds the only agent-s
   runner applies the managed-worktree command guard to `run_command`. It refuses commands that
   would switch, detach or rename the session's pinned branch with the existing worktree guidance,
   including in Full Permissions Mode. A separate worktree created for another branch stays
-  unpinned. The runner can opt a profiled launch into campaign
+  unpinned. A guard refusal appears immediately as a nonfatal **Problem During Turn** with
+  recovery guidance. The runner selects `reject_once` when offered, otherwise it returns
+  `cancelled`. The same ACP reply can represent a human decision, so only the guard itself
+  emits this notice. The fake ACP fixture can follow rejection with a failed tool update and
+  an empty `end_turn`, which normally settles to idle without an assistant message. This
+  reproduces the missing explanation without establishing why a live provider stopped.
+  The runner neither resends the command nor prompts again. The provider can continue.
+
+  The runner can opt a profiled launch into campaign
   operation attestation using the permission's correlated tool call name and raw input. This
   evidence uses the existing worktree containment contract. An attested launch answers calls to
   its own per-launch Agent Control MCP registration with allow once instead of delegating them,
