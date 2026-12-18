@@ -119,6 +119,8 @@ export interface AcpEvents {
   /** The ACP adapter emitted unsolicited turn activity after `session/prompt` returned
    * (for example, a background-task completion wakeup in `agy acp`, #4905). */
   onProviderInitiatedTurn?: (state: "started" | "settled", turnId: string) => void;
+  /** Live observation only, without a durable job, stop authority or delivery promise. */
+  onProviderActivity?: (running: boolean) => void;
   onAuthStatus?: (status: "authenticated" | "unauthenticated") => void;
   onAcpCapabilities?: (capabilities: AcpRuntimeCapabilities) => void;
   onAcpSessionState?: (state: AcpSessionState) => void;
@@ -325,6 +327,7 @@ export class AcpClient {
     this.filesystem = new AcpFilesystemService(opts.cwd, context);
     this.terminals = new AcpTerminalService(this.filesystem, context, opts.isolation, {
       cgroup: opts.reviewWriterCgroup,
+      onActivity: id => { if (id === this.sessionId) this.reportTerminalActivity(); },
       managedWorktreeProtections: launch.compatibility?.profile === "antigravity"
         ? undefined
         : opts.managedWorktreeProtections,
@@ -1046,6 +1049,7 @@ export class AcpClient {
       // User-write barriers exist only to reject stale notifications racing the write/next turn.
       this.cancelElicitations();
       this.promptInFlight = false;
+      this.reportTerminalActivity();
       this.promptCancelling = false;
       this.modeBarrier = null;
       this.configBarriers.clear();
@@ -1222,7 +1226,14 @@ export class AcpClient {
     if (emitResponseCompleted && streamed) {
       this.ev.onEvent({ kind: "agent_response_completed" });
     }
+    this.reportTerminalActivity();
     this.ev.onProviderInitiatedTurn?.("settled", turnId);
+  }
+
+  private reportTerminalActivity(): void {
+    if (this.compatibility?.profile !== "antigravity" || !this.sessionId) return;
+    const betweenTurns = !this.promptInFlight && !this.providerTurnId;
+    this.ev.onProviderActivity?.(this.terminals.reconcileBackgroundActivity(this.sessionId, betweenTurns));
   }
 
   private noteProviderTurnUpdate(

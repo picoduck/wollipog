@@ -869,6 +869,8 @@ interface ActiveSession {
   /** Claude began a provider-owned turn while the runner queue was idle. Kept separate from
    * `running`, whose ownership includes the queue drain and its process-wide lock. */
   providerInitiatedTurnActive?: boolean;
+  /** Process-local only. Never enter the durable Claude continuation or job controls. */
+  providerActivity?: boolean;
   /** Opaque coordinate published to the control plane so a provider-owned turn can use the same
    * stale-safe Stop contract without aliasing a queued runner prompt id. */
   providerInitiatedTurnId?: string;
@@ -5021,6 +5023,10 @@ export class SessionManager {
     if (releaseLease) this.releaseActiveWorktreeLease(active);
     const deleted = this.active.delete(sessionId);
     if (deleted) {
+      if (active.providerActivity && runnerSupportsProtocol(this.controlPlaneProtocolVersion(), "providerBackgroundActivity")) {
+        const current = this.store.readMeta(sessionId);
+        if (current) this.send({ type: "session_runtime_updated", snapshot: this.snapshot(current) });
+      }
       // Only the provider process that answered `unconfirmed` can carry that stop out late (#1849).
       this.unconfirmedJobStops.delete(sessionId);
       this.cancelActiveTurnWait(sessionId);
@@ -7569,7 +7575,7 @@ export class SessionManager {
   sessionSnapshots(exactEventSeq = false) {
     const protocolVersion = this.controlPlaneProtocolVersion();
     return this.store.snapshots(protocolVersion, exactEventSeq).map((snapshot) => {
-      const projected = this.overlayQueueHold(this.overlayRuntimeSteering(
+      const projected = this.overlayQueueHold(this.overlayRuntimeFacts(
         this.sessionCommandAuthority.overlaySnapshot(snapshot, protocolVersion),
         protocolVersion,
       ), protocolVersion);
@@ -7597,7 +7603,7 @@ export class SessionManager {
     const protocolVersion = this.controlPlaneProtocolVersion();
     const snapshot = this.store.sessionSnapshot(id, protocolVersion, true);
     if (!snapshot) return null;
-    const projected = this.overlayQueueHold(this.overlayRuntimeSteering(
+    const projected = this.overlayQueueHold(this.overlayRuntimeFacts(
       this.sessionCommandAuthority.overlaySnapshot(snapshot, protocolVersion), protocolVersion), protocolVersion);
     const meta = runnerSupportsProtocol(protocolVersion, "backgroundFollowUp") ? this.store.readMeta(id) : null;
     return meta ? { ...projected, backgroundFollowUp: this.backgroundFollowUp(meta) } : projected;
@@ -7611,7 +7617,7 @@ export class SessionManager {
 
   private snapshot(meta: SessionMeta) {
     const protocolVersion = this.controlPlaneProtocolVersion();
-    const snapshot = this.overlayQueueHold(this.overlayRuntimeSteering(
+    const snapshot = this.overlayQueueHold(this.overlayRuntimeFacts(
       this.sessionCommandAuthority.overlaySnapshot(metaToSnapshot(meta, protocolVersion), protocolVersion),
       protocolVersion,
     ), protocolVersion);
@@ -7749,7 +7755,12 @@ export class SessionManager {
     return { ...snapshot, queueHold: hold };
   }
 
-  private overlayRuntimeSteering(snapshot: SessionSnapshot, protocolVersion: number | null): SessionSnapshot {
+  private overlayRuntimeFacts(snapshot: SessionSnapshot, protocolVersion: number | null): SessionSnapshot {
+    if (runnerSupportsProtocol(protocolVersion, "providerBackgroundActivity") &&
+        this.active.get(snapshot.id)?.providerActivity &&
+        !isTerminal(snapshot.status)) {
+      snapshot = { ...snapshot, backgroundWorkState: "provider_running" };
+    }
     if (!runnerSupportsProtocol(protocolVersion, "nativeSteeringOverlay")) return snapshot;
     const available = this.active.get(snapshot.id)?.steeringAvailable;
     if (available === undefined) return snapshot;
@@ -11839,6 +11850,14 @@ export class SessionManager {
           if (accepted) this.deliveredHandoffs.set(sessionId, accepted);
           this.store.patchMeta(sessionId, { pendingConversationHandoffFrom: undefined });
           this.deliveredHandoffs.delete(sessionId);
+        },
+        onProviderActivity: (running) => {
+          const live = this.active.get(sessionId);
+          if (!live || live.client !== client || !!live.providerActivity === running) return;
+          live.providerActivity = running;
+          if (!runnerSupportsProtocol(this.controlPlaneProtocolVersion(), "providerBackgroundActivity")) return;
+          const current = this.store.readMeta(sessionId);
+          if (current) this.send({ type: "session_runtime_updated", snapshot: this.snapshot(current) });
         },
         onBackgroundWork: (update) => {
           // A retiring driver may emit an exit/null callback after a replacement owns the session.

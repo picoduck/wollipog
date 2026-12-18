@@ -9171,6 +9171,7 @@ export class ControlPlaneDb {
     this.atomic(() => {
       // Nothing is connected at startup — reset stale online flags.
       this.stmt("UPDATE runners SET status = 'offline', connected_at = NULL").run();
+      this.stmt("UPDATE sessions SET background_work_state=NULL WHERE background_work_state='provider_running'").run();
       // Boxes likewise start offline; the orchestrator re-bootstraps auto_reconnect ones.
       this.stmt("UPDATE boxes SET status = 'offline'").run();
       // Sessions that were mid-flight when the control plane stopped are orphaned
@@ -11264,6 +11265,7 @@ export class ControlPlaneDb {
   }
 
   markOffline(runnerId: string, now: number): void {
+    this.stmt("UPDATE sessions SET background_work_state=NULL WHERE runner_id=? AND background_work_state='provider_running'").run(runnerId);
     this.stmt(
         "UPDATE runners SET status='offline', connected_at=NULL, last_seen=?, updated_at=? WHERE runner_id=?",
       )
@@ -20652,7 +20654,7 @@ export class ControlPlaneDb {
         snap.title,
         snap.titleSource ?? "generated",
         snap.providerUpdatedAt ?? null,
-        backgroundWorkStateForStorage(snap.backgroundWorkState),
+        backgroundWorkStateForStorage(snap),
         JSON.stringify(normalizeBackgroundFollowUp(snap.backgroundFollowUp)) ?? null,
         snap.backgroundWorkTracking ?? null,
         snap.historyQuarantine ? JSON.stringify(snap.historyQuarantine) : null,
@@ -21026,7 +21028,7 @@ export class ControlPlaneDb {
       titleSource,
       semanticTitle,
       snap.providerUpdatedAt ?? null,
-      backgroundWorkStateForStorage(snap.backgroundWorkState),
+      backgroundWorkStateForStorage(snap, status),
       JSON.stringify(normalizeBackgroundFollowUp(snap.backgroundFollowUp)) ?? null,
       snap.backgroundWorkTracking ?? null,
       // Three-valued, matching the snapshot field: SQL NULL carries no information and preserves
@@ -22596,6 +22598,9 @@ export class ControlPlaneDb {
     this.stmt(`UPDATE sessions SET status=?, capacity_wait=NULL,
       provider_home_wait=CASE WHEN ?='starting' THEN provider_home_wait ELSE NULL END, updated_at=? WHERE id=?`)
       .run(effectiveStatus, effectiveStatus, now, id);
+    if (isTerminal(effectiveStatus)) {
+      this.stmt("UPDATE sessions SET background_work_state=NULL WHERE id=? AND background_work_state='provider_running'").run(id);
+    }
     // A typed launch failure explains only the failed state it arrived with (#3843).
     if (effectiveStatus !== "failed") this.setSessionLaunchFailure(id, null);
     // The overloads require provenance for `stopped`; an untyped caller still records a stop that
@@ -37540,15 +37545,18 @@ function pendingApprovalWithOccurrenceIds(
 }
 
 function parseBackgroundWorkState(raw: string | null): BackgroundWorkState | undefined {
-  return raw === "running" || raw === "continuation_pending" || raw === "orphaned"
+  return raw === "provider_running" || raw === "running" || raw === "continuation_pending" || raw === "orphaned"
     ? raw
     : undefined;
 }
 
 /** A pre-v106 runner may still report the historical `resumed` sentinel. The delivery rows retain
  * that event durably; the current-state column deliberately clears it. */
-function backgroundWorkStateForStorage(raw: BackgroundWorkState | undefined): string | null {
-  return raw === "running" || raw === "continuation_pending" || raw === "orphaned" ? raw : null;
+function backgroundWorkStateForStorage(snap: SessionSnapshot, status = snap.status): string | null {
+  const state = snap.backgroundWorkState;
+  if (state === "provider_running" &&
+      (isTerminal(status) || (snap.driver !== "codex-app-server" && snap.driver !== "acp"))) return null;
+  return parseBackgroundWorkState(state ?? null) ?? null;
 }
 
 function parseBackgroundWorkTracking(raw: string | null): BackgroundWorkTracking | undefined {

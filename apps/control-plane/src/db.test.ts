@@ -11080,3 +11080,32 @@ test("pre-acceptance exhaustion cannot be fabricated from incomplete job lifecyc
       "an already accepted snapshot cannot introduce a pre-acceptance marker");
   } finally { db.close(); }
 });
+
+test("provider activity is a live projection, cleared on disconnect, restart, legacy snapshots and stop (#5291)", () => {
+  const db = withRunner();
+  const snap = snapshot({ driver: "codex-app-server", backgroundWorkState: "provider_running", backgroundWorkTracking: "untracked" });
+  const summary = () => db.listSessionSummaries().find(session => session.id === snap.id)!;
+  try {
+    db.createSessionFromSnapshot(snap, "runner-1", 2000);
+    assert.equal(summary().backgroundWorkState, "provider_running");
+    assert.equal(db.getSession(snap.id)?.backgroundWorkState, "provider_running");
+    db.markOffline("runner-1", 3000);
+    assert.equal(summary().backgroundWorkState, undefined);
+    db.updateSessionFromSnapshot(snap.id, snap, 4000);
+    db.settleStartupState(5000);
+    assert.equal(summary().backgroundWorkState, undefined);
+    db.updateSessionFromSnapshot(snap.id, snap, 6000);
+    db.updateSessionFromSnapshot(snap.id, { ...snap, backgroundWorkState: undefined }, 7000);
+    assert.equal(summary().backgroundWorkState, undefined);
+    db.updateSessionFromSnapshot(snap.id, snap, 8000);
+    db.updateSessionStatus(snap.id, "stopped", 9000, { cause: "requested" });
+    assert.equal(summary().backgroundWorkState, undefined);
+    assert.equal(summary().backgroundWorkTracking, "untracked");
+    db.updateSessionFromSnapshot(snap.id, { ...snap, status: "stopped" }, 10_000);
+    assert.equal(summary().backgroundWorkState, undefined, "late terminal snapshot cannot restore activity");
+    db.createSessionFromSnapshot({ ...snap, id: "finished", status: "completed" }, "runner-1", 11_000);
+    assert.equal(db.getSession("finished")?.backgroundWorkState, undefined);
+    db.createSessionFromSnapshot({ ...snap, id: "other-driver", driver: "claude-code" }, "runner-1", 12_000);
+    assert.equal(db.getSession("other-driver")?.backgroundWorkState, undefined);
+  } finally { db.close(); }
+});

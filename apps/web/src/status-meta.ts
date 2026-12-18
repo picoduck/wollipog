@@ -32,6 +32,8 @@ export type StatusTone = "info" | "success" | "warning" | "danger" | "neutral" |
 
 export interface StatusMeta {
   label: string;
+  /** Short visible text for rows and cards. Keep the full label in the accessible name. */
+  compactLabel?: string;
   tone: StatusTone;
   /** The dot pulses. Only work that is actively progressing pulses (§11.1). */
   pulse: boolean;
@@ -46,6 +48,8 @@ type Entry = Omit<StatusMeta, "pulse"> & { pulse?: boolean };
 const neutral = (label: string, extra: Partial<Entry> = {}): Entry => ({ label, tone: "neutral", ...extra });
 const info = (label: string, extra: Partial<Entry> = {}): Entry => ({ label, tone: "info", ...extra });
 const progress = (label: string): Entry => info(label, { pulse: true });
+const running = progress("Running");
+const starting = progress("Starting");
 const success = (label: string, extra: Partial<Entry> = {}): Entry => ({ label, tone: "success", ...extra });
 const warning = (label: string, extra: Partial<Entry> = {}): Entry => ({ label, tone: "warning", ...extra });
 const danger = (label: string, extra: Partial<Entry> = {}): Entry => ({ label, tone: "danger", ...extra });
@@ -63,8 +67,8 @@ const VOCABULARY = {
   /** Session lifecycle, including the Stop and quarantine states derived beside it. */
   session: {
     queued: neutral("Queued"),
-    starting: progress("Starting"),
-    running: progress("Running"),
+    starting,
+    running,
     stopping: progress("Stopping"),
     input_required: warning("Awaiting Input", { aliases: ["Input Required"] }),
     idle: neutral("Awaiting Prompt", { aliases: ["Idle"] }),
@@ -140,7 +144,7 @@ const VOCABULARY = {
   automation: {
     enabled: success("Enabled"),
     paused: neutral("Paused"),
-    running: progress("Running"),
+    running,
     failed: danger("Failed"),
     target_unavailable: warning("Target Unavailable"),
     /** The automation page's badge when its latest run failed (#2968): attention outranks Enabled
@@ -168,8 +172,8 @@ const VOCABULARY = {
    * History and Run Details (#2970). Expired is a warning: no machine ran it before its time ran out.
    * Ceiling Paused means runner governance cancelled work that may have produced output. */
   automation_run: {
-    dispatching: progress("Starting"),
-    running: progress("Running"),
+    dispatching: starting,
+    running,
     succeeded: success("Succeeded"),
     failed: danger("Failed"),
     skipped: neutral("Skipped"),
@@ -183,7 +187,7 @@ const VOCABULARY = {
     pending: neutral("Queued"),
     sent: info("Sent"),
     accepted: info("Accepted"),
-    started: progress("Running"),
+    started: running,
     completed: success("Done"),
     rejected: danger("Failed"),
     uncertain: warning("Unconfirmed"),
@@ -191,7 +195,7 @@ const VOCABULARY = {
   },
   tool: {
     pending: neutral("Pending"),
-    running: progress("Running"),
+    running,
     completed: success("Completed"),
     failed: danger("Failed"),
   },
@@ -205,8 +209,8 @@ const VOCABULARY = {
    * domain has no Working, Waiting or Input Required. */
   job: {
     queued: neutral("Queued"),
-    starting: progress("Starting"),
-    running: progress("Running"),
+    starting,
+    running,
     completed: success("Completed"),
     failed: danger("Failed"),
     canceled: neutral("Canceled"),
@@ -236,6 +240,7 @@ const VOCABULARY = {
   },
   /** A session's aggregate background work, as its header shows it. */
   background_work: {
+    provider_running: info("Background Work Running", { pulse: true, compactLabel: "In Background" }),
     running: progress("Waiting on External Job"),
     continuation_pending: neutral("Follow-Up Pending"),
     follow_up_queued: neutral("Follow-Up Queued"),
@@ -253,7 +258,7 @@ const VOCABULARY = {
     sent: progress("Sending"),
     accepted: info("Accepted"),
     queued: neutral("Queued"),
-    started: progress("Starting"),
+    started: starting,
     pending_delivery: info("Pending Delivery"),
     steering: progress("Steering…"),
     held: warning("Held"),
@@ -358,7 +363,7 @@ const VOCABULARY = {
     approved: success("Approved"),
     rejected: neutral("Rejected"),
     queued: neutral("Queued"),
-    running: progress("Running"),
+    running,
     waiting_gate: warning("Awaiting Decision"),
     succeeded: success("Succeeded"),
     failed: danger("Failed"),
@@ -393,7 +398,7 @@ const VOCABULARY = {
   campaignWork: {
     planned: neutral("Planned"),
     queued: neutral("Queued"),
-    running: progress("Running"),
+    running,
     waiting: warning("Waiting"),
     blocked: danger("Blocked"),
     delivered: success("Delivered"),
@@ -664,10 +669,11 @@ export function backgroundWorkCondition(
   runnerOnline = true,
 ): SessionCondition | null {
   const state = session.backgroundWorkState;
-  if (!state || state === "resumed") return null;
+  if (!state || state === "resumed" || (state === "provider_running" && !runnerOnline)) return null;
   if (state !== "continuation_pending") return {
     kind: "background_work", meta: statusMeta("background_work", state), needsYou: false,
-    description: state === "orphaned" ? "Managed background work was lost and will not return its result."
+    description: state === "provider_running" ? "The provider is working. A follow-up isn’t guaranteed."
+      : state === "orphaned" ? "Managed background work was lost and will not return its result."
       : "A background job is still running, and its result returns to this conversation when it finishes.",
   };
   const followUp = runnerOnline ? session.backgroundFollowUp : undefined;
@@ -798,7 +804,8 @@ export function sessionStatusSummary(
 ): SessionStatusSummary {
   const runnerOnline = context.runnerOnline ?? true;
   const needs: SessionCondition[] = [];
-  const humanCampaignRequests = sessionCampaignRequests(session)?.human ?? 0;
+  const requests = sessionCampaignRequests(session);
+  const humanCampaignRequests = requests?.human ?? 0;
   const groups = sessionAttentionBreakdown(session)
     // With no request of the person's own, the breakdown falls back to the campaign's "Needs Your
     // Input", which is the campaign-request condition below.
@@ -818,7 +825,7 @@ export function sessionStatusSummary(
   }
   // A campaign's request counts already include its descendants' requests, and come from the same
   // projection as its notices; without a campaign, the descendant poll is the count.
-  const childRequests = sessionCampaignRequests(session)
+  const childRequests = requests
     ? humanCampaignRequests
     : context.descendantRequests ?? 0;
   if (childRequests > 0) {
@@ -857,10 +864,9 @@ export function sessionStatusSummary(
     historyQuarantine: session.historyQuarantine,
     runnerOnline,
   });
-  const backgroundState = session.backgroundWorkState === "resumed" ? undefined : session.backgroundWorkState;
   const background = backgroundWorkCondition(session, runnerOnline);
   if (background?.needsYou) needs.push(background);
-  const lost = backgroundState === "orphaned" ? background : null;
+  const lost = session.backgroundWorkState === "orphaned" ? background : null;
   const disconnected: SessionCondition | null = !(context.disconnected ?? !runnerOnline) ? null : {
     kind: "disconnected",
     meta: { label: "Disconnected", tone: "danger", pulse: false },
@@ -868,7 +874,10 @@ export function sessionStatusSummary(
     needsYou: false,
   };
   const awaitingPrompt = lifecycle.label === statusMeta("session", "idle").label;
-  const waiting = !lost && !background?.needsYou && awaitingPrompt ? background : null;
+  const review = managedReviewWork(session);
+  const interruption = managedReviewInterruption(session);
+  const idleReview = awaitingPrompt && (review ?? interruption);
+  const waiting = !lost && !background?.needsYou && awaitingPrompt && !idleReview ? background : null;
 
   // A broken wait ranks with the other recovery conditions, ahead of passive context; a healthy one
   // is the lifecycle's own context, ahead of background work (#1280, #4249).
@@ -887,9 +896,6 @@ export function sessionStatusSummary(
   const switching = worktreeSwitchCondition(session);
   if (switching) conditions.push(switching);
   // Listed even under a request, so the popover still says the agent is Running (#3073).
-  const review = managedReviewWork(session);
-  const interruption = managedReviewInterruption(session);
-  const idleReview = awaitingPrompt && (review ?? interruption);
   if (idleReview) {
     if (review && interruption?.needsYou) conditions.push(interruption);
     conditions.push({ ...idleReview, kind: "lifecycle" });

@@ -266,6 +266,8 @@ interface LiveTerminal {
   outputCursor: number;
   outputLimit: number;
   truncated: boolean;
+  /** Ends at process exit. `exited` exposes the final status only after output drains. */
+  activity: "foreground" | "background" | "ended";
   exited: boolean;
   closed: boolean;
   exitCode: number | null;
@@ -293,6 +295,7 @@ export class AcpTerminalService {
     private readonly isolation?: SpawnIsolation,
     private readonly deps: {
       spawn?: typeof spawnAgent;
+      onActivity?: (sessionId: string) => void;
       cgroup?: import("./linux-cgroup.js").LinuxCgroupGroup;
       managedWorktreeProtections?: () => readonly ManagedWorktreeProtection[];
     } = {},
@@ -351,7 +354,7 @@ export class AcpTerminalService {
       const wait = new Promise<void>((resolve) => { settle = resolve; });
       const live: LiveTerminal = {
         sessionId, descendantOwner, child, output: "", outputBytes: 0, outputCursor: 0,
-        outputLimit, truncated: false, exited: false, closed: false,
+        outputLimit, truncated: false, activity: "foreground", exited: false, closed: false,
         exitCode: null, signal: null, wait, settle,
       };
       this.terminals.set(terminalId, live);
@@ -361,18 +364,27 @@ export class AcpTerminalService {
       ]);
       child.stdin.on("error", () => {});
       child.stdin.end();
+      const ended = () => {
+        if (live.activity === "ended") return;
+        live.activity = "ended";
+        if (this.terminals.has(terminalId)) this.deps.onActivity?.(sessionId);
+      };
       child.once("error", (error) => {
+        ended();
         this.append(live, `terminal failed to start: ${error.message}\n`);
         live.closed = true;
         this.finish(live, null, null);
       });
       child.once("exit", (code, signal) => {
+        ended();
         void settleAfterDrain(outputDone, 250).finally(() => this.finish(live, code, signal));
       });
       child.once("close", (code, signal) => {
+        ended();
         live.closed = true;
         void outputDone.finally(() => this.finish(live, code, signal));
       });
+      this.deps.onActivity?.(sessionId);
       return { terminalId };
     } finally {
       const remaining = (this.pendingBySession.get(sessionId) ?? 1) - 1;
@@ -411,6 +423,7 @@ export class AcpTerminalService {
     const terminal = this.get(sessionId, terminalId);
     this.terminals.delete(terminalId);
     this.endTree(terminal);
+    this.deps.onActivity?.(sessionId);
   }
 
   releaseSession(sessionId: string): void {
@@ -423,7 +436,9 @@ export class AcpTerminalService {
   dispose(): void {
     this.disposed = true;
     for (const terminal of this.terminals.values()) this.endTree(terminal);
+    const sessions = new Set([...this.terminals.values()].map(t => t.sessionId));
     this.terminals.clear();
+    for (const session of sessions) this.deps.onActivity?.(session);
     this.pendingBySession.clear();
     this.sessionEpoch.clear();
   }
@@ -451,6 +466,18 @@ export class AcpTerminalService {
       if (proven) this.treeEndings.delete(work);
       else this.treesUnprovable = true;
     });
+  }
+
+  /** Classify each terminal independently. A new foreground command must not
+   * prolong the activity of an older background command that just exited. */
+  reconcileBackgroundActivity(sessionId: string, betweenTurns: boolean): boolean {
+    let running = false;
+    for (const terminal of this.terminals.values()) {
+      if (terminal.sessionId !== sessionId || terminal.activity === "ended") continue;
+      if (betweenTurns) terminal.activity = "background";
+      if (terminal.activity === "background") running = true;
+    }
+    return running;
   }
 
   private count(sessionId: string): number {

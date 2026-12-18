@@ -179,6 +179,8 @@ export interface DriverCallbacks {
   /** A persistent provider began or settled a turn without a runner prompt owning it. The session
    * manager uses this to keep status, approvals, and governance aligned with the live turn. */
   onProviderInitiatedTurn?: (state: "started" | "settled", turnId: string) => void;
+  /** Live observation only, without a durable job, stop authority or delivery promise. */
+  onProviderActivity?: (running: boolean) => void;
   /** The provider proved that its resumable conversation coordinate exists. Drivers must not
    * emit this for a locally minted id until provider initialization confirms it. */
   onSessionEstablished?: (providerSessionId: string) => void;

@@ -167,7 +167,7 @@ export function PinnedSummary({
   ].filter(Boolean).join(" · ");
   // Background work in the status vocabulary; untracked detached work is a fact about the provider.
   const backgroundWorkState = session.backgroundWorkState === "resumed" ? undefined : session.backgroundWorkState;
-  const backgroundWorkMeta = backgroundWorkState === "running"
+  const backgroundWorkMeta = backgroundWorkState === "running" || (backgroundWorkState === "provider_running" && runnerOnline)
     ? statusMeta("job", "running")
     : backgroundWorkState === "orphaned"
       ? statusMeta("job", "lost")

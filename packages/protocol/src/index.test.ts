@@ -544,6 +544,8 @@ test("public runner capability floors retain their recorded version boundaries",
   assert.equal(RUNNER_CAPABILITY_MIN_PROTOCOL.gitlabClosureCampaignPullRequests, 426);
   assert.equal(runnerSupportsProtocol(425, "gitlabClosureCampaignPullRequests"), false);
   assert.equal(runnerSupportsProtocol(426, "gitlabClosureCampaignPullRequests"), true);
+  assert.equal(runnerSupportsProtocol(430, "providerBackgroundActivity"), false);
+  assert.equal(runnerSupportsProtocol(431, "providerBackgroundActivity"), true);
   assert.equal(runnerSupportsProtocol(235, "agentAutomationCreation"), false);
   assert.equal(runnerSupportsProtocol(236, "agentAutomationCreation"), true);
   // A v238 runner cannot answer the GitLab merge preflight (#3602).

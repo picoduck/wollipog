@@ -1173,3 +1173,71 @@ test("governance-tripped ACP prompt cancels a post-prompt permission wakeup clea
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("Antigravity terminals outlive foreground turns only on the owning live runner (#5291)", async () => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-acp-term-"));
+  const store = new SessionStore(join(root, "sessions"));
+  const sent: RunnerToControlPlane[] = [];
+  const fake = fakeAcpFactory({ autoRespond: () => false });
+  const manager = new SessionManager(msg => { sent.push(msg); }, () => {}, store, "runner", undefined,
+    ((driver, opts, cb) => fake.factory(driver, { ...opts, acpCompatibility: { profile: "antigravity", resumable: false } }, cb)),
+    root, 1);
+  const id = "s_acp_term";
+  const snapshot = () => manager.republishSessionSnapshot(id)!;
+  try {
+    await manager.start(acpSpec(id, root));
+    manager.prompt(id, "run");
+    await waitFor(() => !!fake.processes[0]?.hasPendingPrompt(), "prompt not submitted");
+    const proc = fake.processes[0]!;
+    let sequence = 55;
+    let replies = "";
+    proc.child.stdin.on("data", chunk => { replies += String(chunk); });
+    const rpc = (method: string, params: object) => (proc.child.stdout as PassThrough).write(
+      JSON.stringify({ jsonrpc: "2.0", id: sequence++, method, params: { sessionId: "acp-session-1", ...params } }) + "\n");
+    const create = { command: process.execPath, args: ["-e", "setTimeout(() => {}, 30000)", "private-argument"] };
+    rpc("terminal/create", { ...create, sessionId: "other" });
+    rpc("terminal/create", create);
+    rpc("terminal/create", create);
+    await waitFor(() => replies.includes("acp_term_1") && replies.includes("acp_term_2"), "terminals not created");
+    assert.equal(snapshot().status, "running");
+    assert.equal(snapshot().backgroundWorkState, undefined);
+    proc.respondPrompt();
+    await waitFor(() => snapshot().status === "idle", "turn did not settle");
+    assert.equal(manager.sessionSnapshots()[0]?.backgroundWorkState, "provider_running");
+    assert.equal(snapshot().backgroundWorkTracking, "untracked");
+    assert.equal(snapshot().backgroundJobs, undefined);
+    assert.doesNotMatch(JSON.stringify(snapshot()), /private-argument|acp_term_/);
+    assert.equal(manager.registrationSessionSnapshots()[0]?.backgroundWorkState, undefined);
+    const restarted = new SessionManager(() => {}, () => {}, store, "runner");
+    assert.equal(restarted.republishSessionSnapshot(id)?.backgroundWorkState, undefined);
+    const version = manager as unknown as { controlPlaneProtocolVersion: () => number };
+    const current = version.controlPlaneProtocolVersion;
+    version.controlPlaneProtocolVersion = () => 430;
+    assert.equal(snapshot().backgroundWorkState, undefined);
+    version.controlPlaneProtocolVersion = current;
+    rpc("terminal/release", { terminalId: "acp_term_1" });
+    await waitFor(() => replies.includes('"id":58'), "terminal not released");
+    assert.equal(snapshot().backgroundWorkState, "provider_running", "second live terminal remains");
+    await waitFor(() => snapshot().status === "idle", "release wakeup did not settle");
+    manager.prompt(id, "second prompt");
+    await waitFor(() => proc.hasPendingPrompt(), "second prompt not submitted");
+    rpc("terminal/create", create);
+    await waitFor(() => replies.includes("acp_term_3"), "foreground terminal not created");
+    rpc("terminal/release", { terminalId: "acp_term_2" });
+    await waitFor(() => replies.includes('"id":60'), "older terminal not released");
+    assert.equal(snapshot().backgroundWorkState, undefined, "a new foreground terminal cannot extend an older observation");
+    proc.respondPrompt();
+    await waitFor(() => snapshot().status === "idle", "second prompt did not settle");
+    assert.equal(snapshot().backgroundWorkState, "provider_running");
+    rpc("terminal/kill", { terminalId: "acp_term_3" });
+    await waitFor(() => snapshot().backgroundWorkState === undefined, "exit left a live claim");
+    await waitFor(() => snapshot().status === "idle", "provider wakeup did not settle");
+    assert.equal(proc.prompts.length, 2);
+    assert.ok(sent.some(msg => msg.type === "session_runtime_updated" && msg.snapshot.backgroundWorkState === "provider_running"));
+    manager.stop(id);
+    await manager.delete(id);
+  } finally {
+    manager.shutdownAll();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

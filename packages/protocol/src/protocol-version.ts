@@ -1629,6 +1629,8 @@ const PROTOCOL_VERSION_HISTORY: readonly number[] = [
   // 430: Revalidate live Agent Control registrations and report refusals (Refs #5188).
   430,
   // v431 slot
+  // 431: Live, observation-only provider background activity in session snapshots (#5291).
+  431,
   // v432 slot
   // v433 slot
   // v434 slot

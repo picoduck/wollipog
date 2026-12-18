@@ -50,8 +50,11 @@ export function fullControlRootStatus(session: CampaignFacts) {
  * and blocked work as Waiting for a Person or Blocked, which also keep it. */
 export function activeFullControlCampaign(session: CampaignFacts): boolean {
   return fullControlRootStatus(session) === "active" && session.status !== "failed" && session.status !== "stopped" &&
-    (session.attention?.humanActions?.length ?? 0) === 0 &&
-    (sessionCampaignRequests(session)?.human ?? 0) === 0;
+    !hasHumanRequest(session);
+}
+
+function hasHumanRequest(session: CampaignFacts) {
+  return (session.attention?.humanActions?.length ?? 0) > 0 || (sessionCampaignRequests(session)?.human ?? 0) > 0;
 }
 
 /**
@@ -73,22 +76,22 @@ export function activeFullControlCampaign(session: CampaignFacts): boolean {
  * the server's column.
  */
 export function sessionBoardColumn(session: Pick<SessionView, "column" | "status"> &
-  Partial<Pick<SessionView, "stopOperation" | "reviewRuns">> & CampaignFacts, { reminderFired = false }: { reminderFired?: boolean } = {}): BoardColumn {
+  Partial<Pick<SessionView, "stopOperation" | "reviewRuns" | "backgroundWorkState">> & CampaignFacts, { reminderFired = false }: { reminderFired?: boolean } = {}): BoardColumn {
   const column = session.column;
   if (session.status !== "idle" || column !== columnForStatus("idle") || session.stopOperation || reminderFired) return column;
-  if ((session.attention?.humanActions?.length ?? 0) > 0 || (sessionCampaignRequests(session)?.human ?? 0) > 0) return column;
+  if (hasHumanRequest(session)) return column;
   if (reviewInterruption(session) === "blocked") return "input_required";
-  if (workingReviews(session) || activeFullControlCampaign(session)) return "running";
+  if (workingReviews(session) || session.backgroundWorkState === "provider_running" || activeFullControlCampaign(session)) return "running";
   if (completedFullControlCampaign(session)) return "done";
   return column;
 }
 
 export function outstandingSessionResult(session: Pick<SessionView, "attention"> & CampaignFacts) {
-  const facts = session.attention;
-  return facts?.result?.owner === "human" && !facts.result.superseded && facts.result.revision !== facts.acknowledgedRevision &&
-    (facts.result.revision === FIRED_REMINDER_RESULT_REVISION ||
+  const result = session.attention?.result;
+  return result?.owner === "human" && !result.superseded && result.revision !== session.attention?.acknowledgedRevision &&
+    (result.revision === FIRED_REMINDER_RESULT_REVISION ||
       !completedFullControlCampaign(session) && !activeFullControlCampaign(session))
-    ? facts.result : null;
+    ? result : null;
 }
 
 /** A review can settle after its requester ended, leaving a held delivery that cannot
@@ -106,7 +109,7 @@ export function reviewInterruption(session: Pick<SessionView, "reviewRuns" | "st
 /** Foreground work, a pending stop, or background work and reviews still returning to the conversation. */
 export function sessionWorking(session: Pick<SessionView, "status" | "stopOperation" | "backgroundWorkState" | "reviewRuns">) {
   return ["running", "starting", "queued"].includes(session.status) || session.stopOperation?.status === "stop_pending" ||
-    session.backgroundWorkState === "running" || session.backgroundWorkState === "continuation_pending" || workingReviews(session) !== null;
+    ["running", "provider_running", "continuation_pending"].includes(session.backgroundWorkState ?? "") || workingReviews(session) !== null;
 }
 
 /** Ancestors whose work is unfinished, even when intermediate turns or sibling results are at rest.
@@ -142,11 +145,12 @@ export function sessionFollowUp(session: SessionView, { familyWorking = false }:
     session.backgroundDeliveries?.some((delivery) =>
       delivery.watchdogState === "continuation_blocked" || delivery.watchdogState === "accepted_without_result"));
   const interruption = reviewInterruption(session);
-  const result = sessionWorking(session) || familyWorking || interruption === "blocked" ? null : outstandingSessionResult(session);
+  const working = sessionWorking(session) || familyWorking;
+  const result = working || interruption === "blocked" ? null : outstandingSessionResult(session);
   const group: SessionFollowUpGroup = firstAction || recovery || interruption === "blocked" || (sessionCampaignRequests(session)?.human ?? 0) > 0 ||
     (!session.attention && !session.pendingRequestOwners && session.status === "input_required")
     ? "needs_input" : result ? "ready_for_review" :
-      sessionWorking(session) || familyWorking || session.status === "input_required" ? "working" : "quiet";
+      working || session.status === "input_required" ? "working" : "quiet";
   return { group, priority: { needs_input: 3, ready_for_review: 2, working: 1, quiet: 0 }[group],
     requestRank: firstAction?.rank ?? (recovery ? 0 : 6),
     at: firstAction?.requestedAt ?? result?.at ?? session.attention?.meaningfulAt ?? session.createdAt ?? 0,

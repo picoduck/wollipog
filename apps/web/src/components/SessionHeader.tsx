@@ -219,7 +219,8 @@ export function SessionHeader({
   const restartRefusal = sessionCommandRefusal(session, "restart");
   const archiveRefusal = sessionArchiveActionRefusal(session);
   const renameRefusal = sessionCommandRefusal(session, "rename");
-  const visibleBackgroundWorkState = session.backgroundWorkState === "resumed"
+  const visibleBackgroundWorkState = session.backgroundWorkState === "resumed" ||
+    (session.backgroundWorkState === "provider_running" && !runnerOnline)
     ? undefined
     : session.backgroundWorkState;
   const reprocessSupported = runnerSupportsProtocol(runnerProtocolVersion, "sessionReprocess");

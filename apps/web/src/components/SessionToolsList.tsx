@@ -291,7 +291,7 @@ function SessionToolsListView({
       case "background": {
         // No jobs to count: an inventory still loading, a server that does not report one, or only
         // the runner's aggregate state, as the Background Work panel says. Never "nothing has run".
-        const gap = backgroundInventoryGap(session, backgroundInventoryError);
+        const gap = backgroundInventoryGap(session, backgroundInventoryError, runnerOnline);
         if (gap) return { text: backgroundFact(gap) };
         // The Background Work panel's own job states, so only a verified job counts as running.
         const inventorySupported = runnerSupportsProtocol(runnerProtocolVersion, "managedBackgroundInventory");
