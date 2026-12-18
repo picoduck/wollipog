@@ -1106,13 +1106,16 @@ export class SessionStore {
    * takes over and releases the stale lock. No-op on healthy active locks (zero syscalls).
    * Lock-guard retries are non-blocking (0 ms wait), budgeted per pass, and exponentially backed off
    * per session so one chronically busy guard cannot starve unrelated recovered releases. */
-  private reconcileUnverifiedLock(id: string): void {
+  private reconcileUnverifiedLock(id: string, respectBackoff = true): void {
     if (this.reconcilingUnverifiedLock || !this.unverifiedLockReleases.has(id)) return;
     const owner = this.activeLocks.get(id);
     if (owner === undefined) {
       this.clearUnverifiedLockRelease(id);
       return;
     }
+    const now = Date.now();
+    const backoff = this.unverifiedLockRetryAfter.get(id);
+    if (respectBackoff && backoff && backoff.until > now) return;
     this.reconcilingUnverifiedLock = true;
     try {
       if (this.lockDefinitivelyLost(id, owner)) {
@@ -1121,9 +1124,6 @@ export class SessionStore {
         return;
       }
       if (this.reconcileAttemptedThisPass.has(id)) return;
-      const now = Date.now();
-      const backoff = this.unverifiedLockRetryAfter.get(id);
-      if (backoff && backoff.until > now) return;
       if (this.maintenanceReconcileRemaining !== null && this.maintenanceReconcileRemaining <= 0) return;
       if (this.reconcilePassActive) {
         if (this.reconcileGuardBudget <= 0) return;
@@ -1347,6 +1347,9 @@ export class SessionStore {
 
   /** Drop read-through caches for a cold unpinned session. Never evicts locked or dirty sessions. */
   evictColdSession(id: string): boolean {
+    if (this.unverifiedLockReleases.has(id)) {
+      this.withReconcilePass(1, () => this.reconcileUnverifiedLock(id, false), false);
+    }
     if (this.withReconcilePass(1, () => this.isPinnedSession(id), false)) return false;
     let evicted = false;
     if (this.cache.delete(id)) evicted = true;

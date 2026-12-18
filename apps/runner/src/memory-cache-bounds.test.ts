@@ -583,32 +583,82 @@ test("SessionStore bounds lock-guard retry work per eviction and maintenance pas
   );
   assert.equal(store.cacheStats().pinnedSessions, 5, "affected entries remain pinned while guards are busy");
 
-  // Case 2 (CR-7.2): when all caches are below their limits and failed releases are in backoff,
-  // flushing metadata on an unrelated session must perform zero probes of those lock files.
-  const underLimitStore = new SessionStore(root, undefined, undefined, false, { meta: 16 });
-  for (const id of failedIds) {
-    underLimitStore.acquireLock(id, "runner-b");
-    underLimitStore.releaseLock(id, "runner-b"); // fails because busy guard is still installed -> unverified
+  // Case 2 (CR-7.2, CR-8.4, CR-8.5): separate sessions acquired before busy guards and placed into backoff;
+  // both under-limit AND over-limit unrelated metadata flushes perform zero probes of backed-off lock files.
+  const backoffRoot = mkdtempSync(join(tmpdir(), "wollipog-store-backoff-probes-"));
+  t.after(() => rmSync(backoffRoot, { recursive: true, force: true }));
+  t.mock.timers.enable({ apis: ["Date"], now: 2_000_000 });
+  const backoffIds = ["u0", "u1", "u2", "u3", "u4"];
+  const backoffStore = new SessionStore(backoffRoot, undefined, undefined, false, { meta: 16 });
+  for (const id of [...backoffIds, "u5", "u6"]) {
+    backoffStore.create(makeMeta(id, { status: "stopped" }));
   }
-  // Put all 5 failed releases into backoff via one reconciliation attempt each.
-  for (const id of failedIds) underLimitStore.evictColdSession(id);
+  for (const id of backoffIds) {
+    assert.equal(backoffStore.acquireLock(id, "runner-b"), true, `acquired fresh lock for ${id}`);
+    backoffStore.readMeta(id);
+    writeFileSync(
+      join(backoffRoot, id, "lock.guard"),
+      JSON.stringify({ pid: process.pid, start: "foreign", token: `busy-${id}` }),
+    );
+    backoffStore.releaseLock(id, "runner-b");
+  }
+  assert.equal(backoffStore.cacheStats().pinnedSessions, 5, "all 5 failed releases remain pinned");
+  for (const id of backoffIds) {
+    assert.equal(backoffStore.evictColdSession(id), false, `${id} enters retry backoff`);
+  }
 
-  const failedLockPaths = new Set(failedIds.map((id) => join(root, id, "lock")));
-  let lockFileReads = 0;
+  const backoffLockPaths = new Set(backoffIds.map((id) => join(backoffRoot, id, "lock")));
+  let underLimitLockReads = 0;
   const originalReadFileSync = fs.readFileSync;
   fs.readFileSync = ((path: fs.PathOrFileDescriptor, options?: unknown) => {
-    if (failedLockPaths.has(String(path))) lockFileReads += 1;
+    if (backoffLockPaths.has(String(path))) underLimitLockReads += 1;
     return originalReadFileSync(path, options as never);
   }) as typeof fs.readFileSync;
   syncBuiltinESMExports();
   try {
-    underLimitStore.patchMeta("s6", { title: "Unrelated Flush" });
-    underLimitStore.flush("s6");
+    backoffStore.patchMeta("u5", { title: "Under-limit Unrelated Flush" });
+    backoffStore.flush("u5");
   } finally {
     fs.readFileSync = originalReadFileSync;
     syncBuiltinESMExports();
   }
-  assert.equal(lockFileReads, 0, "unrelated metadata flush performs zero lock probes when caches are within limits");
+  assert.equal(underLimitLockReads, 0, "under-limit unrelated flush performs zero probes of backed-off locks");
+
+  // Now shrink meta limit to 5 (already holding u0..u4 pinned + u5) and force an over-limit eviction scan on u6:
+  // backed-off entries must still incur zero lock-file probes during the eviction scan (CR-8.4).
+  const overLimitStore = new SessionStore(backoffRoot, undefined, undefined, false, { meta: 5 });
+  const overIds = ["o0", "o1", "o2", "o3", "o4"];
+  for (const id of [...overIds, "o5", "o6"]) {
+    overLimitStore.create(makeMeta(id, { status: "stopped" }));
+  }
+  for (const id of overIds) {
+    assert.equal(overLimitStore.acquireLock(id, "runner-c"), true, `acquired fresh lock for ${id}`);
+    overLimitStore.readMeta(id);
+    writeFileSync(
+      join(backoffRoot, id, "lock.guard"),
+      JSON.stringify({ pid: process.pid, start: "foreign", token: `busy-${id}` }),
+    );
+    overLimitStore.releaseLock(id, "runner-c");
+  }
+  assert.equal(overLimitStore.cacheStats().pinnedSessions, 5);
+  for (const id of overIds) assert.equal(overLimitStore.evictColdSession(id), false);
+  overLimitStore.readMeta("o5");
+
+  const overLockPaths = new Set(overIds.map((id) => join(backoffRoot, id, "lock")));
+  let overLimitLockReads = 0;
+  fs.readFileSync = ((path: fs.PathOrFileDescriptor, options?: unknown) => {
+    if (overLockPaths.has(String(path))) overLimitLockReads += 1;
+    return originalReadFileSync(path, options as never);
+  }) as typeof fs.readFileSync;
+  syncBuiltinESMExports();
+  try {
+    overLimitStore.patchMeta("o6", { title: "Over-limit Unrelated Flush" });
+    overLimitStore.flush("o6");
+  } finally {
+    fs.readFileSync = originalReadFileSync;
+    syncBuiltinESMExports();
+  }
+  assert.equal(overLimitLockReads, 0, "over-limit eviction scan performs zero probes of backed-off locks");
 
   for (const id of failedIds) rmSync(join(root, id, "lock.guard"), { force: true });
 });
