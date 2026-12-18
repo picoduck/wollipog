@@ -19316,6 +19316,7 @@ button.setting-row { cursor: pointer; }
 }
 .session-options-meta-icon { display: inline-flex; flex: none; }
 .session-options-body[hidden] { display: none; }
+.session-options-access > .setting-row + .setting-row { border-top: 1px solid var(--border); }
 /* What sits between two rows of a surface, at the rows' inset: the Orchestrator policy under
    Role, the skills notice under Run On. */
 .session-options-inset { padding: var(--space-3) var(--space-4); }
@@ -19344,11 +19345,33 @@ button.setting-row { cursor: pointer; }
    (phones) they stack as every narrow group does. Extra Folders' mono paths keep the row's width, and a row with nothing
    to operate keeps its sentence whole. */
 @container (min-width: 480px) {
-  :is(.session-options-body, .new-session-role) .setting-row:has(> .setting-row-control):not(.setting-row-trailing, .session-options-folders-row) {
+  :is(.session-options-body, .new-session-role) .setting-row:has(> .setting-row-control):not(.setting-row-trailing, .session-options-folders-row, .setting-row-value) {
     grid-template-columns: minmax(0, 1fr) var(--setting-control-w);
     padding-block: var(--space-2);
   }
   .session-options-body .setting-row-value > .setting-row-control { justify-content: flex-end; }
+  /* The two read-only summaries share one band in the desktop dialog. Keep each value
+     beside its label and let its explanation use the full column below them (#2955). */
+  .session-options-access:has(> :nth-child(2)) {
+    display: grid;
+    grid-template-columns: minmax(0, 3fr) minmax(0, 4fr);
+  }
+  .session-options-access > .setting-row-value:has(+ .setting-row-value) { padding-inline-end: var(--space-3); }
+  .session-options-access > .setting-row-value + .setting-row-value {
+    border-top: 0;
+    border-inline-start: 1px solid var(--border);
+    padding-inline-start: var(--space-3);
+  }
+  .session-options-access > .setting-row-value {
+    grid-template-columns: fit-content(65%) minmax(0, 1fr);
+    grid-template-rows: auto 1fr;
+    padding-block: var(--space-2);
+    align-items: start;
+    gap: var(--space-0-5) var(--space-2);
+  }
+  .session-options-access :is(.setting-row-text, .setting-row-label) { display: contents; }
+  .session-options-access .setting-row-control { grid-area: 1 / 2; }
+  .session-options-access .setting-row-desc { grid-column: 1 / -1; }
   .session-options-body .setting-row-number .input-affix { align-self: flex-end; }
 }
 /* Orchestrator Controls (#2192): Child Session Requests, one segmented control per workflow gate,

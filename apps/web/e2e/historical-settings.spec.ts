@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Page, type Route } from "@playwright/test";
 import { dialogMotionSettled } from "./dialog-motion.js";
 import { waitForSessionPreview } from "./session-readiness.js";
 import { expectFullyInViewport, expectNoHorizontalOverflow, expectTextContrast } from "./layout-invariants.js";
@@ -10,7 +10,7 @@ const directory = process.env.CAPTURE_5303;
 async function capture(page: Page, state: string) {
   const { width, height } = page.viewportSize()!;
   await dialogMotionSettled(page);
-  const root = state === "launch" ? page.locator(".session-options-body .setting-row").last() :
+  const root = state === "launch" || state === "campaign" ? page.locator(".session-options-access") :
     state === "run" ? page.locator(".history-run") :
       state === "session" || state === "schedule" ? page.locator(".history-access-open") : page.locator(".history-settings");
   await expectNoHorizontalOverflow(root);
@@ -31,7 +31,8 @@ async function capture(page: Page, state: string) {
       });
       return r! * 0.2126 + g! * 0.7152 + b! * 0.0722;
     };
-    const edges = all.filter(el => el.matches(".btn:enabled, .ui-select-trigger, input, .ui-select-caret")).map(el => {
+    const edges = all.filter(el => el.matches(".btn, .ui-select-trigger, input, .ui-select-caret") &&
+      !el.closest(':disabled, [aria-disabled="true"]')).map(el => {
       const bg = [];
       for (let parent = el.parentElement; parent; parent = parent.parentElement) bg.unshift(getComputedStyle(parent).backgroundColor);
       const ink = el.matches(".ui-select-caret") ? getComputedStyle(el).color : getComputedStyle(el).borderTopColor;
@@ -55,6 +56,49 @@ async function capture(page: Page, state: string) {
   expect(metrics.edge ?? 3).toBeGreaterThanOrEqual(3);
   if (!directory) return;
   await page.screenshot({ path: directory + "/" + width + "x" + height + "-" + state + ".png", animations: "disabled" });
+}
+
+async function submitAndCheckProgress(page: Page, state: "saving" | "revoking" | "blocking") {
+  const revoke = state === "revoking";
+  const panel = page.locator(".history-settings");
+  const action = panel.getByRole("button", { name: revoke ? "Revoke Standing Access" : "Save Access", exact: true });
+  const path = "**/api/historical-evidence-settings/*/*";
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  let submissions = 0;
+  const hold = async (route: Route) => {
+    if (route.request().method() === "POST") {
+      submissions++;
+      await pending;
+    }
+    await route.fallback();
+  };
+  await page.route(path, hold);
+  try {
+    await action.scrollIntoViewIfNeeded();
+    await action.focus();
+    const idle = await action.boundingBox();
+    await action.click();
+    await expect(action).toHaveAttribute("aria-busy", "true");
+    await expect(action).toHaveAttribute("aria-disabled", "true");
+    await expect(action).toBeFocused();
+    await expect(action.locator(".spinner")).toBeVisible();
+    await expect(panel.getByRole("status").filter({ hasText: /\S/ }))
+      .toHaveText(revoke ? "Revoking standing access…" : "Saving access…");
+    await expect(panel.getByRole("button", { name: "Cancel" })).toBeDisabled();
+    if (revoke) await expect(panel.getByRole("button", { name: "Save Access" })).toBeDisabled();
+    await action.dispatchEvent("click");
+    await page.keyboard.press("Enter");
+    await expect.poll(() => submissions).toBe(1);
+    await expectFullyInViewport(action);
+    expect(await action.boundingBox()).toEqual(idle);
+    await capture(page, state);
+  } finally {
+    release();
+    await page.unroute(path, hold);
+  }
+  await expect(panel).toContainText("Access saved.");
+  expect(submissions).toBe(1);
 }
 
 for (const [width, height, theme] of [[1440, 900, "dark"], [390, 844, "light"], [360, 640, "dark"]] as const) {
@@ -106,13 +150,27 @@ for (const [width, height, theme] of [[1440, 900, "dark"], [390, 844, "light"], 
       if (width === 1440) await capture(page, "default");
       await select(page, "Access", "Never Allow");
       if (width === 390) await capture(page, "never");
-      await panel.getByRole("button", { name: "Save Access" }).click();
+      await submitAndCheckProgress(page, "blocking");
       await expect(panel).toContainText("Access saved. Never Allow");
       await panel.getByRole("button", { name: "Done" }).click();
       await page.route("**/api/historical-evidence-settings/*/*", r => r.fulfill({ status: 403, json: {} }));
       await trigger.click();
       await expect(panel).toContainText("Settings unavailable");
       if (width === 360) await capture(page, "unavailable");
+    });
+    test("campaign launch shows both access summaries", async ({ page }) => {
+      await page.goto("/new-session-choices-e2e.html?policy=1&role=1&nativeTui=1&oneAccount=1&theme=" + theme);
+      const dialog = page.getByRole("dialog", { name: "New Session" });
+      const head = dialog.getByRole("button", { name: "Options", exact: true });
+      if ((await head.getAttribute("aria-expanded")) !== "true") await head.click();
+      await dialog.getByRole("radiogroup", { name: "Role" }).getByRole("radio", { name: "Orchestrator" }).click();
+      await dialogMotionSettled(page);
+      const summaries = dialog.locator(".session-options-access");
+      await expect(summaries.locator(".setting-row-title")).toHaveText(["Permissions", "Historical Evidence Access"]);
+      await expect(summaries.locator(".setting-row-value-text").last()).toHaveText("Ask Every Time");
+      await summaries.scrollIntoViewIfNeeded();
+      await expectFullyInViewport(summaries);
+      await capture(page, "campaign");
     });
     test("schedule and scheduled run", async ({ page }) => {
       await page.goto("/automations-e2e.html?theme=" + theme + "&route=" + route + "&run-history");
@@ -138,7 +196,7 @@ for (const [width, height, theme] of [[1440, 900, "dark"], [390, 844, "light"], 
       await expectNoHorizontalOverflow(list);
       if (width === 360) await capture(page, "projects");
       await list.getByRole("option", { name: /Workspace 1/ }).click();
-      await panel.getByRole("button", { name: "Save Access" }).click();
+      await submitAndCheckProgress(page, "saving");
       await expect(panel).toContainText("example/tracker · Workspace 1");
       await expect(panel).toContainText("(proj-1) · Screenshots · Includes Archives · Includes Matching Direct Children");
       if (width === 390) await capture(page, "saved");
@@ -146,7 +204,7 @@ for (const [width, height, theme] of [[1440, 900, "dark"], [390, 844, "light"], 
       await open.click();
       await expect(panel).toContainText("Next Scheduled Run · example/tracker · Workspace 1");
       await capture(page, "next");
-      await panel.getByRole("button", { name: "Revoke Standing Access" }).click();
+      await submitAndCheckProgress(page, "revoking");
       await expect(panel).toContainText("Access saved. Ask Every Time");
       if (width === 1440) await capture(page, "revoked");
       await panel.getByRole("button", { name: "Done" }).click();

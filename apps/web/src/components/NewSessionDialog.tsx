@@ -1962,9 +1962,11 @@ export function NewSessionDialog({
                   )}
                 />
               )}
-              {!antigravityPermissionMode && <ValueRow title="Permissions" value={permissionsValue} description={permissionsDescription} />}
-              <ValueRow title="Historical Evidence Access" value="Ask Every Time"
-                description="Start without standing access. After launch, use Guardrails to authorize the exact recipient." />
+              <div className="session-options-access">
+                {!antigravityPermissionMode && <ValueRow title="Permissions" value={permissionsValue} description={permissionsDescription} wrap />}
+                <ValueRow title="Historical Evidence Access" value="Ask Every Time" wrap
+                  description="Start without standing access. After launch, use Guardrails to authorize the exact recipient." />
+              </div>
             </SettingsGroup>
             {providerPermissionsPreset && (
               <Notice tone="warning" title="Permissions Set by the Orchestrator Preset">

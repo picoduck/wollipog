@@ -4,6 +4,7 @@ import {
 } from "@wollipog/protocol";
 import { useApi } from "../api-context.js";
 import { Modal } from "./common.js";
+import { BusyButton } from "./ui/BusyButton.js";
 import { Select } from "./ui/ChoiceControls.js";
 
 const labels = { ask: "Ask Every Time", allow: "Allow Within Scope", never: "Never Allow" };
@@ -72,7 +73,8 @@ function HistoricalEditor({ kind, id, opener, onClose }: {
   const [scope, setScope] = useState<Scope>(initial);
   const [error, setError] = useState("");
   const [saved, setSaved] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const [pending, setPending] = useState<"save" | "revoke" | null>(null);
+  const busy = pending !== null;
   const schedule = kind === "automation";
   useEffect(() => {
     let active = true;
@@ -88,16 +90,16 @@ function HistoricalEditor({ kind, id, opener, onClose }: {
   const to = view?.recipient;
   const invalid = !policy || (mode === "allow" && (!to || (scope.projectId !== null &&
     !projects.some(p => p.id === scope.projectId))));
-  async function save(value: HistoricalPolicy) {
+  async function save(value: HistoricalPolicy, action: "save" | "revoke") {
     if (!view || busy) return;
-    setBusy(true);
+    setPending(action);
     try {
       const response = await api.historicalSettings(kind, id, { digest: view.digest, policy: value });
       setView(response);
       setSaved(true);
     } catch {
       setError("Could not confirm the change. Reopen settings and check the current scope and recipient.");
-    } finally { setBusy(false); }
+    } finally { setPending(null); }
   }
   function choice(label: string, key: "archived" | "children" | "requests", yes: string, no: string) {
     return <div className="field"><strong>{label}</strong>
@@ -112,8 +114,9 @@ function HistoricalEditor({ kind, id, opener, onClose }: {
     footer={done ? <button type="button" className="btn" onClick={onClose}>Done</button> :
       view && <div className="history-access-actions">
         <button type="button" className="btn" disabled={busy} onClick={onClose}>Cancel</button>
-        <button type="button" className="btn primary" disabled={busy || invalid}
-          onClick={() => { if (policy) void save(policy); }}>{busy ? "Saving…" : "Save Access"}</button>
+        <BusyButton className="btn primary" busy={pending === "save"} progress="Saving access…"
+          disabled={invalid || pending === "revoke"}
+          onClick={() => { if (policy) void save(policy, "save"); }}>Save Access</BusyButton>
       </div>}>
     {error ? <p role="alert">{error}</p> : !view ? <p role="status">Loading settings…</p> :
       saved ? <p role="status">Access saved. {description(view.effective, projects)}.</p> :
@@ -154,8 +157,9 @@ function HistoricalEditor({ kind, id, opener, onClose }: {
             {scope.children && <p>Only new direct children with the same recipient, account, audience and placement qualify.</p>}
           </>}
         {schedule && <p>Applies to future scheduled sessions on the primary target. Editing this schedule deactivates standing access.</p>}
-        {view.policy.mode === "allow" && <button className="btn" type="button" disabled={busy}
-          onClick={() => void save({ mode: "ask" })}>Revoke Standing Access</button>}
+        {view.policy.mode === "allow" && <BusyButton className="btn" busy={pending === "revoke"}
+          progress="Revoking standing access…" disabled={pending === "save"}
+          onClick={() => void save({ mode: "ask" }, "revoke")}>Revoke Standing Access</BusyButton>}
       </>}
   </Modal>;
 }
